@@ -23,6 +23,8 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import numpy as np
 
+from .geometry import DRAW_SPACE_ASSEMBLY, DRAW_SPACE_LOCAL
+
 if TYPE_CHECKING:  # pragma: no cover - typing only, never executed
     from atreeviewer.core.model import Geometry, RepresentationId  # noqa: F401
     from atreeviewer.core.materials import (  # noqa: F401
@@ -235,7 +237,7 @@ def tetra_geometry(
     return FakeGeometry(
         cluster=cluster,
         kind="mesh",
-        space="part",
+        space=DRAW_SPACE_LOCAL,
         lod_error=0.0,
         positions=positions,
         indices=indices,
@@ -313,7 +315,7 @@ def cube_geometry(
     return FakeGeometry(
         cluster=cluster,
         kind="mesh",
-        space="part",
+        space=DRAW_SPACE_LOCAL,
         lod_error=0.0,
         positions=positions,
         indices=indices,
@@ -352,7 +354,7 @@ def brick_voxel_geometry(
     cluster: int = 0,
     lod_error: float = 0.1,
     bricks: Optional[List[Any]] = None,
-    space: str = "part",
+    space: str = DRAW_SPACE_LOCAL,
     voxel_ndf: int = 1,
 ) -> FakeGeometry:
     """A voxel cluster built from explicit bricks.
@@ -370,8 +372,8 @@ def brick_voxel_geometry(
     have kept the material split looking correct while no real asset was shaped that way.
 
     ``space`` selects the transform rule: ``"assembly"`` stands in for a BVH voxel proxy
-    that is already in world coordinates, ``"part"`` for geometry the node transform
-    places.
+    that is already in world coordinates, ``"local"`` (the retired ``part`` spelling)
+    for geometry the node transform places.
 
     ``voxel_ndf`` is the asset header field, and it defaults to 1 because every shipped
     asset sets it: the colour A lane of these records then means the NDF anisotropy,
@@ -530,13 +532,17 @@ def fake_scene():
 
     Two objects that together cover everything a real asset exercises: a cube
     with tangents, vertex colors and four UV sets, and a voxel cluster built
-    from the bricks in ``DEFAULT_BRICKS``. The cube is a mesh cluster in part
+    from the bricks in ``DEFAULT_BRICKS``. The cube is a mesh cluster in local
     space, so its transform carries a translation; the voxel cluster stands in
     for a BVH node proxy in assembly space and therefore gets the identity,
-    which is the rule the contract sets for node proxies.
+    which is the rule the contract sets for node proxies. The two therefore also
+    cover both values of draw lane 21, which is the only way this scene tests
+    the space field at all -- the shader treats it as informational, so the
+    pixels of the two records cannot differ because of it.
     """
     cube = cube_geometry(cluster=1, half=0.8, with_uv=4)
-    voxels = brick_voxel_geometry(cluster=2, lod_error=0.12)
+    voxels = brick_voxel_geometry(cluster=2, lod_error=0.12,
+                                  space=DRAW_SPACE_ASSEMBLY)
     # Same convention as camera_util.translate and the shaders: column vector
     # matrices with the translation in the last column, because mesh.wgsl
     # multiplies Draw.transform * local. Putting it in row 3 would end up in w.
@@ -637,7 +643,7 @@ def uv_plane_geometry(
     return FakeGeometry(
         cluster=cluster,
         kind="mesh",
-        space="part",
+        space=DRAW_SPACE_LOCAL,
         lod_error=0.0,
         positions=positions,
         indices=indices,

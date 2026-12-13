@@ -74,7 +74,7 @@ from . import icons, theme
 from .facade import (
     can_control_draw, choose_representation, clear_drawn_nodes, controller_target,
     draw_all_nodes, draw_nodes, drawn_node_ids, draw_state, hierarchy_bundle,
-    mips_agree, derived_mips, render_triples, representation_items,
+    lod_index_of, mips_agree, derived_mips, render_triples, representation_items,
     toggle_drawn_nodes, undraw_nodes,
 )
 
@@ -106,8 +106,14 @@ ZONE_GAP = 6
 EDGE_PAD = 4
 #: Vertical padding inside a row, on top of the font height.
 ROW_PAD = 3
-#: Deepest mip a selection walk will name (ruling 10.43).  The shipped trees span 9 to 11
-#: bands, so this only exists to bound a malformed one.
+#: Deepest mip a selection walk will name (ruling 10.43).  Measured with
+#: ``py tools/_mip_scan.py`` on the shipped assets: ``PackedNode.mip_level`` equals the
+#: height derived from the child links on every node of all four files (2361/2361,
+#: 1573/1573, 1235/1235, 291/291), and the deepest tree is tier B at mip 17, so the four
+#: trees span 11 to 18 bands.  32 clears the real maximum by about twice and still bounds
+#: a malformed tree, which is all this constant is for.  The count is a band ceiling, not
+#: a ladder ceiling: the most voxel levels any single node owns is 13 (14 rows in the
+#: representation chooser once its mesh is appended), which is a different axis.
 MAX_MIPS = 32
 
 # ---------------------------------------------------------------------------
@@ -152,6 +158,23 @@ def label(text: str) -> str:
     wiring separately, which is why ``filter``/``locate`` stay lower case in the model.
     """
     return theme.title_case(text)
+
+
+def _ladder_sort_key(pair):
+    """Menu order for one ``(position, representation)`` pair: LOD 0 first, mesh last.
+
+    The slot comes from :func:`~atreeviewer.ui.facade.lod_index_of`, i.e. from the row's
+    ``lod_error``, and never from the position the session happened to list it at.  Under
+    the v4 stored order the two answers coincide -- rulings C and D make ``representations``
+    come back LOD 0 (finest) first with the mesh appended last, so the ladder is not
+    monotonic -- but a producer that still returns the retired coarse-to-fine list gets a
+    menu that reads the same way here as everywhere else.  Rows with no slot, which means a
+    mesh or anything the session refused to number, sort after every LOD and keep their
+    relative order, because ``sorted`` is stable and the position is in the key.
+    """
+    position, rep = pair
+    slot = lod_index_of(rep)
+    return (1, 0, position) if slot is None else (0, slot, position)
 
 
 #: Roles the delegate reads.  DisplayRole and ToolTipRole stay real so a test, an
@@ -749,6 +772,14 @@ class HierarchyOutlineModel(QAbstractItemModel):
         Ruling 10.43 selects on this instead of on the distance below a clicked row.  A mip is
         a property of the node, so "the same layer" names the same nodes whoever asked, and it
         is the layer the viewport's debug overlay labels ``m<n>``.
+
+        Do not read it as an LOD number.  A mip counts up the *tree* (0 = the deepest, most
+        detailed nodes); a representation's ``lod_index`` counts up one node's *ladder*
+        (0 = that node's finest voxel level).  Both now agree that zero is the fine end,
+        which is the whole of proposed ruling 10.79's UI consequence, and both are measured:
+        ``PackedNode.mip_level`` matches the child-link height on all 2361 nodes of tier A,
+        while the ladder of the same node peaks at 13 voxel levels.  Two different axes, so
+        :data:`MAX_MIPS` bounds only this one.
         """
         return int(self._mip[row]) if 0 <= row < len(self._mip) else 0
 
@@ -1603,9 +1634,14 @@ class HierarchyOutline(QTreeView):
         if not matches:
             return -1
         if self._match_cursor < 0:
-            self._match_cursor = len(matches) - 1 if backward else 0
+            # ``-1`` is Python's own name for the far end, so the cold backward step
+            # reads the last match without computing its index.  It is normalised back
+            # to a stored position before it leaves, because ``-1`` in the cursor means
+            # "cold" and the next step would restart from the same end.
+            cursor = -1 if backward else 0
         else:
-            self._match_cursor = (self._match_cursor + (-1 if backward else 1)) % len(matches)
+            cursor = self._match_cursor + (-1 if backward else 1)
+        self._match_cursor = cursor % len(matches)
         row = matches[self._match_cursor]
         self.focus_row(row, fly=fly, reason="locate")
         return row
@@ -2090,7 +2126,14 @@ class HierarchyOutline(QTreeView):
                 "node {0}: no representation reported".format(node))
             action.setEnabled(False)
         current = self._model.representation_ref(row)
-        for rep in rows:
+        # Listed by ladder slot, not by arrival order: LOD 0 (the finest level) at the
+        # top, the coarser levels below it, the exact mesh last because a mesh is not a
+        # level of the ladder.  The number itself is the session's label, byte for byte --
+        # NAMING.md Q9 asked whether the string moves; the wave 2 ruling is that it stays
+        # byte for byte and only what its integer means changes, so the menu reorders
+        # without relabelling and never counts positions itself.
+        ordered = sorted(enumerate(rows), key=_ladder_sort_key)
+        for _position, rep in ordered:
             cluster = int(rep.get("cluster", -1)) if isinstance(rep, dict) else -1
             label_text = str(rep.get("label") or "%s %s" % (rep.get("kind", "?"), cluster)) \
                 if isinstance(rep, dict) else str(rep)
