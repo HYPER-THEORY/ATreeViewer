@@ -110,15 +110,24 @@ shots are pictures of the *asset*: the outliner paints one row per node of the t
 the selection grab holds the node the run put on the frame.  The committed copies of those two were
 cut from a bake the current asset set does not contain, which is measurable rather than arguable --
 the archive's own root row badge prints a subtree count, and against the four tiers of this bake the
-same id drifts by four different amounts while the three asset-free ids stay byte identical or under
-0.0005 per cent.  Those two ids are therefore withdrawn from the compared set for this round with
-the evidence written under :data:`BASELINE_ASSET_SCOPED`, they are still photographed, still
-measured against the archive and the number is still printed and kept in
-``pixel_baseline.drift_measured``, and the picture they used to gate is gated instead by
-:meth:`Capture.regrab_proof`: the same state, grabbed twice in one run, held to the same tolerance
-the archive was.  A third rule sits behind that: an asset scoped id that is back in the subset is
-compared only when the run loads the asset named in :data:`BASELINE_ARCHIVE_ASSET`, and says
-``not comparable`` out loud when it does not.
+same id drifts by four different amounts while the three asset-free ids stay byte
+identical or under 0.0005 per cent.  Those two ids are therefore **pending
+re-record** (:data:`BASELINE_PENDING_RERECORD`):
+they are still photographed, still measured against the archive and the number is still printed and
+kept in ``pixel_baseline.pending_measured``, and they are not counted as a pass or a failure while the
+reference behind them is stale.  That is a third state, and it is not the same thing as being
+**withdrawn** (:data:`BASELINE_WITHDRAWN`), which is for an archive of a state the product has been
+*ruled* away from and may therefore never be re-cut by ``--update-baseline``.  A pending id may be
+re-cut, exactly once, at the freeze point: the build paints both frames reproducibly
+(the re-grab pair of :meth:`Capture.regrab_proof` measures ``0.0`` for both on every
+tier), so the requirement stands and only the reference is old.  The third rule sits
+behind both tables: an asset scoped id that is back in the compared set is measured
+only when the run loads the asset named in
+:data:`BASELINE_ARCHIVE_ASSET`, and says ``not comparable`` out loud when it does not.
+
+A run whose only problem is that a picture moved now says so with its exit code:
+:data:`EXIT_BASELINE_DRIFT` (7) when checks failed and no step raised, :data:`EXIT_CAPTURE_FAILED` (6)
+when a step or the archive machinery actually broke.
 
 The window this tool builds is not allowed to be the product's memory
 ---------------------------------------------------------------------
@@ -134,6 +143,7 @@ replaced the dock layout of whoever is developing the product.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -152,6 +162,16 @@ EXIT_NO_ENVIRONMENT = 3
 EXIT_NO_ASSET = 4
 EXIT_BUDGET = 5
 EXIT_CAPTURE_FAILED = 6
+#: A picture that moved is not a capture that broke, and while both answer ``6`` an operator
+#: cannot tell them apart from the code alone.  Measured on the round-3 tree: a clean
+#: ``--only 02,03`` comparison against the two stale asset archives returned ``rc=6`` with
+#: ``errors: []`` in its manifest (docs/review/w3_merged_gate.md 4.5), which is the same number
+#: a step returns when it raises.  7 is the answer ``a pixel or gate ceiling was not met and
+#: nothing crashed``: every step finished, no exception was recorded, and the run refused to
+#: sign a frame off.  The classification lives in :meth:`Capture.run`, and it is the reason
+#: :data:`BASELINE_PENDING_RERECORD` and the gate lane have to be counted here rather than only
+#: printed.
+EXIT_BASELINE_DRIFT = 7
 
 #: Total wall clock ceiling for the whole tool.  A person waits on this program with a
 #: visible window on the desktop, so 10.8's 60 s envelope binds it as it binds the self
@@ -177,6 +197,21 @@ EXIT_CAPTURE_FAILED = 6
 #: (``full_frame.compute_probe.wide_frame.catch_up.catch_up_ms``), where the unbounded request this
 #: replaced stalled 75.25 s on tier A (``cache/w3_va/A/visual_acceptance.json``, the same command
 #: without ``--budget 240``).
+#: The gate lane moves that picture, so it is worth the numbers it costs.  On the tree this round
+#: delivers (``cache/w5_final``, 16 steps and 122 checks, the eight gate frames included) the same
+#: command reads 47.16 / 54.04 / 53.58 / 45.19 s on tiers A-D, all exit 0, so the default clears every
+#: tier by 1.0-9.8 s rather than sitting under every one of them.  The margin is thin in both senses:
+#: tier B's retry took 54.04 s, ninety-six hundredths under the guard, and two of this round's eleven
+#: desktop sittings lost a real interaction to the window manager and exited ``EXIT_CAPTURE_FAILED``
+#: for it -- a first sitting of tier A never grabbed the Channel submenu (52.4 s), a first sitting of
+#: tier B never orbited the camera (48.0 s), and both were green on a retry with no code change.  The
+#: four sittings that ran earlier in the round, on a tree whose gate door failed tiers A and B, cost
+#: 63.23 / 60.79 / 54.67 / 56.05 s (``cache/w5_va1``) -- up to 12 s more than the delivered code,
+#: which is not attributed to the door (nothing in a failing drift check re-measures a frame) and says
+#: only that one machine's sittings spread by that much.  The proof sittings land inside the same
+#: envelope -- 45.1 s against a doctored archive, 44.6 s under ``--update-baseline`` and 40.1 s for
+#: a copy that crashed in step 06 -- so the number stays where 10.55 put it on this machine, and the
+#: ruling question above is what it becomes on a slower one.
 DEFAULT_BUDGET_S = 55.0
 #: No single wait may eat more than this, however much budget is left.
 STEP_CAP_S = 12.0
@@ -265,10 +300,17 @@ BASELINE_DIR = os.path.join(REPO_ROOT, "tools", "pixel_baseline")
 #: keep a drawn frame inside the gate.
 #: Three of those five are compared today.  ``02_hierarchy_outliner`` and
 #: ``03_selection_single_viewport`` left the subset for this round, for the reason written under
-#: :data:`BASELINE_WITHDRAWN`: their archives are pictures of a bake the current asset set does not
-#: contain, so the compare measures the asset and calls the difference a regression.  Both stay
+#: :data:`BASELINE_PENDING_RERECORD`: their archives are pictures of a bake the current asset set does
+#: not contain, so a compare measures the asset and calls the difference a regression.  Both stay
 #: inside :data:`BASELINE_ASSET_SCOPED`, which is the rule that retired them and has to outlive the
-#: withdrawal: an archive of either id is only a reference for the asset it was cut from.
+#: state change: an archive of either id is only a reference for the asset it was cut from.
+#: What the three ids above actually cost, over the twenty-six desktop sittings of this tree
+#: (``cache/w3_va6``, ``cache/w3_va7``, ``cache/w5_va1``, ``cache/w5_va2``, ``cache/w5_va3``,
+#: ``cache/w5_final``): ``02_viewport_after_load`` and ``09_material_editor`` answer
+#: ``mean_abs 0.000`` every single time, and ``01_empty_viewport`` answers 0.000 or 0.006 with at
+#: most 0.020 per cent of pixels shifted -- about eighty times headroom on the mean and ten on the
+#: shift ratio.  That is the number the same table would have to reach to look like the two ids of
+#: :data:`BASELINE_PENDING_RERECORD`, which measure 0.31-0.75 and 1.80-2.72.
 BASELINE_SUBSET = ("01_empty_viewport", "02_viewport_after_load", "09_material_editor")
 #: The ids whose picture *is* asset content, and what part of the picture that is.  Measured rather
 #: than assumed, on the committed archive against the four current assets -- ``py -X utf8
@@ -334,60 +376,171 @@ BASELINE_MAX_SHIFT_RATIO = 0.002
 #: differs at all); this is eighty-nine times that, and a uniform eleven level shift of a
 #: viewport (the all black case against the empty gradient) measures 11.2 and is refused.
 BASELINE_MAX_MEAN_ABS = 0.5
-#: Subset entries that are recorded for a person to look at but deliberately *not* compared,
-#: with the reason they were withdrawn.  An archived picture is a requirement only if it shows
-#: the requirement, so this holds the ids whose archive was made from a state the product has
-#: since been ruled away from.  It held ``01_empty_viewport`` while the product answered an empty
-#: session with a refusal; CONTRACT.md 10.22 made an empty session a renderable state, the gradient
-#: rule (:meth:`Capture.empty_gradient_pair`) proves the shipped build really draws it, and
-#: ``--update-baseline`` re-archived the shot from a visible window, so that id sits in
-#: :data:`BASELINE_SUBSET` again.  The two entries below are the same debt in the other direction:
-#: withdrawn *because the archive is older than the asset it photographs*, which is a fact about the
-#: round, not a ruling about the product, so they come with the gate that stands in for them and
-#: with the measurement :meth:`Capture.record_baseline` still takes on every run.  Withdrawing an
-#: entry needs a reason written here, and a reason that goes away has to take the entry with it back
-#: into the compared set.
-BASELINE_WITHDRAWN = {
+#: The third state, and the reason two states were not enough.  An id sits here when its
+#: archive is stale because the **shipped bytes moved**, not because the requirement was
+#: ruled away: the picture is still a picture of a state this build must draw, so the shot
+#: stays taken, stays measured against the archive, and is neither passed nor failed while
+#: the reference is old -- ``SKIP pending re-record``, which
+#: :meth:`Capture.baseline_verdict` counts so a green run cannot be read as a signed one.
+#: The distinction was reviewer2's (docs/review/w3_merged_gate.md 4.4) and it is measurable:
+#: both ids below reproduce themselves at :data:`BASELINE_MAX_MEAN_ABS`'s own tolerance
+#: inside one run (``pixel_baseline.regrab``, ``mean_abs 0.0`` on all four tiers of
+#: ``cache/w3_va7``), so nothing about the frame is unstable -- what differs is the bake.
+#: Placing them in :data:`BASELINE_WITHDRAWN` instead would have been wrong on this file's
+#: own terms: the archive machinery refuses to write a withdrawn id under
+#: ``--update-baseline``, so the freeze re-record could not have rewritten them without a
+#: second edit, and the requirement they carry would have been erased rather than deferred.
+#: Moving an id out of here is a re-record and nothing else, and the row is deleted in the
+#: same edit that cuts the new picture -- the discipline :data:`BASELINE_WITHDRAWN`'s
+#: comment asks of a reason that goes away.
+BASELINE_PENDING_RERECORD = {
     "02_hierarchy_outliner": "the archive photographs a bake this build cannot reproduce, and the "
                              "row identity text is the proof: its seven rows number the branches "
-                             "#121, #248, #249, #260 with subtree counts 247/119/127/43/11/31, the "
-                             "same rows of the same node count now read #59, #206, #207, #244 with "
-                             "205/57/147/85/37/47 (cache/w3_crop.py D 02_hierarchy_outliner writes "
-                             "the archive strip and the run strip of each drifting band, and "
-                             "cache/w3_drift_map.py prints the bands).  git log dates the archive to "
-                             "0b2dc9c (contract 10.68), and seven commits touched the outliner after "
-                             "it, of which 70636a6 and a27be5a are the vocabulary rename HEAD merged "
-                             "at 33abbc1.  The asset moved under it too, and that is the part a run "
-                             "can prove without a hash: the green sitting the archive was cut from "
+                             "#121, #248, #249, #260 with subtree counts 247/119/127/43/11/31, "
+                             "the same rows of the same node count now read #59, #206, #207, #244 "
+                             "with 205/57/147/85/37/47 (cache/w3_crop.py D 02_hierarchy_outliner "
+                             "writes the archive strip and the run strip of each drifting band, "
+                             "and cache/w3_drift_map.py prints the bands).  git log dates the "
+                             "archive to 0b2dc9c (contract 10.68), and seven commits touched the "
+                             "outliner after it, of which 70636a6 and a27be5a are the vocabulary "
+                             "rename HEAD merged at 33abbc1.  The asset moved under it too, and "
+                             "that is the part a run can prove without a hash: the green sitting "
+                             "the archive was cut from "
                              "(cache/visual_acceptance/visual_acceptance.json, generated "
                              "2026-12-12T09:49:22Z, compared 5, failed 0) names "
-                             "Tree_Yoshino_Cherry_01_D.atree at 6 561 763 bytes, while the file on "
-                             "disk is 6 567 570 and every manifest since writes that number into "
-                             "asset.bytes.  An archive of a 6 561 763 byte asset is not a "
-                             "requirement on a 6 567 570 byte one.  Rebuilding archives is out of "
-                             "this round's scope, so the "
-                             "shot is still taken, still measured against the archive into "
-                             "pixel_baseline.drift_measured, and the picture is gated instead by the "
-                             "row proof of step 02 (:meth:`Capture._outline_row_proof`), the bundle "
-                             "counts the container agrees with, and the re-grab pair "
-                             "(:meth:`Capture.regrab_proof`).  Put it back in BASELINE_SUBSET with "
-                             "an archive cut from the current bake and its asset named in "
+                             "Tree_Yoshino_Cherry_01_D.atree at 6 561 763 bytes, while the file "
+                             "on disk is 6 567 570 and every manifest since writes that number "
+                             "into asset.bytes.  An archive of a 6 561 763 byte asset is not a "
+                             "requirement on a 6 567 570 byte one.  Re-cutting the archive "
+                             "belongs to the freeze point and not to this round, so the shot is "
+                             "still taken, still measured against the archive into "
+                             "pixel_baseline.pending_measured, and the picture is gated instead "
+                             "by the row proof of step 02 (:meth:`Capture._outline_row_proof`), "
+                             "the bundle counts the container agrees with, and the re-grab pair "
+                             "(:meth:`Capture.regrab_proof`).  Delete this row in the same edit "
+                             "that cuts the new archive, and name its asset in "
                              "BASELINE_ARCHIVE_ASSET.",
-    "03_selection_single_viewport": "the same archive problem on the canvas: the block that moved is "
-                                    "the drawn node itself, 434 rows by 518 columns of the 1411x1239 "
-                                    "grab (38 894 px, mean channel delta 92.7 of a 139 maximum, "
-                                    "cache/w3_drift_map.py D), and the two crops of it are the same "
-                                    "silhouette at a finer voxel tessellation -- the node the run "
-                                    "put on the frame is now drawn at a different representation, "
-                                    "which is the default-representation ruling (CONTRACT.md 10.77) "
-                                    "showing up in the picture, not a regression in it.  The shot "
-                                    "stays taken and measured, and the state it photographs stays "
-                                    "under two non-pixel gates that a black frame cannot pass: "
+    "03_selection_single_viewport": "the same archive problem on the canvas: the block that moved "
+                                    "is the drawn node itself, 434 rows by 518 columns of the "
+                                    "1411x1239 grab (38 894 px, mean channel delta 92.7 of a 139 "
+                                    "maximum, cache/w3_drift_map.py D), and the two crops of it "
+                                    "are the same silhouette at a finer voxel tessellation.  The "
+                                    "tessellation is asset content: the re-bake left node 434 "
+                                    "with a different representation set (tier D 177 -> 165 "
+                                    "representations, mesh rows [0, 11, 22] -> [0, 7, 14] per "
+                                    "docs/review/w3_merged_gate.md 2.1), and CONTRACT.md 10.77 "
+                                    "only decides *which* row of that set a bare pick resolves "
+                                    "to, so the picture moved with the bake rather than with the "
+                                    "rule.  Measured against the archive on the merged tree it "
+                                    "drifts by four different amounts across four tiers (mean_abs "
+                                    "2.724 / 2.442 / 2.694 / 1.805 for A / B / C / D, "
+                                    "cache/w3_va7), which is the signature of per-asset content "
+                                    "rather than of an unstable frame -- the re-grab pair of the "
+                                    "same state is 0.0 on every one of them.  The shot stays "
+                                    "taken and measured, and the state it photographs stays under "
+                                    "two non-pixel gates that a black frame cannot pass: "
                                     ":data:`GEOMETRY_MIN_SHARE_OF_FRAME` on the grab and the "
                                     "session/tab/viewport item agreement asserted in step 03.  "
-                                    "Re-archive from the asset named in BASELINE_ARCHIVE_ASSET and "
-                                    "bring the id back with it.",
+                                    "Delete this row in the same edit that re-cuts the archive "
+                                    "from the asset named in BASELINE_ARCHIVE_ASSET.",
 }
+#: Subset entries that are recorded for a person to look at but deliberately *not* compared, with
+#: the reason they were withdrawn.  An archived picture is a requirement only if it shows the
+#: requirement, so this holds the ids whose archive was made from a state the product has since been
+#: **ruled** away from -- the difference from :data:`BASELINE_PENDING_RERECORD` is the cause, and it
+#: decides whether a re-record is even allowed: ``--update-baseline`` refuses a withdrawn id and
+#: writes a pending one. It held ``01_empty_viewport`` while the product answered an empty session
+#: with a refusal; CONTRACT.md 10.22 made an empty session a renderable state, the gradient rule
+#: (:meth:`Capture.empty_gradient_pair`) proves the shipped build really draws it, and
+#: ``--update-baseline`` re-archived the shot from a visible window, so that id sits in
+#: :data:`BASELINE_SUBSET` again.  It held the two ids above for one round as well, which was the
+#: two states conflated: their archives are old photographs of shipped bytes, not photographs of a
+#: withdrawn requirement, and the freeze point needs them kept.  An empty table here is therefore
+#: the honest state of this tree, and check 90 is what keeps it empty by demand rather than by
+#: accident: every declared entry must have been photographed, reasoned and measured by the run that
+#: reads it, and ``withdrawn == declared`` fails the moment an id is taken without being declared or
+#: declared without being taken.  Withdrawing an entry needs a reason written here, and a reason
+#: that goes away has to take the entry with it back into the compared set.
+BASELINE_WITHDRAWN = {}
+
+# ---------------------------------------------------------------------------
+# the eight GPU gate frames (docs/review/w3_merged_gate.md 4, thresholds from
+# docs/review/w3_gate.md 3.4)
+# ---------------------------------------------------------------------------
+
+#: Frame size the gate renders at.  The floors below are **only** valid at this size, because
+#: ``pixels.coverage`` is a share of the frame: the same D root measures 0.04326 at 640x480 and
+#: 0.05859 at 64x64 (docs/review/w3_gate.md 3.4).  A size change has to re-measure all eight rows.
+GATE_FRAME_SIZE = (640, 480)
+#: The two recipes, per asset.  R0 proves "the device drew this asset's root as one item"; R64
+#: proves "the device drew 64 nodes of it, and the pixel variety scales with the draw set".  Four
+#: assets times two recipes is the eight frames the thresholds were calibrated on, and one run of
+#: this tool contributes the two frames of the asset it loaded, so a four tier sitting covers the
+#: whole table without loading four assets into one process (a tier A draw of that size is the case
+#: :data:`WIDE_DRAW_NODES` exists to bound).
+GATE_RECIPES = (
+    {"name": "R0", "nodes": 1, "items": 1,
+     "min_coverage": 0.010, "min_covered_pixels": 3072,
+     "min_foreground_levels": 16, "min_background_deviation": 16},
+    {"name": "R64", "nodes": 64, "items": 64,
+     "min_coverage": 0.015, "min_covered_pixels": 4608,
+     "min_foreground_levels": 48, "min_background_deviation": 16},
+)
+#: Ceilings on the *warm* frame only.  Measured on this tree, one acceptance run per tier
+#: (``cache/w5_va1``, eight stages): warm ``ms`` 49.4-151.1 and warm ``gpu_ms`` 0.34-4.31, the R64
+#: recipe always the slower pair and tier A's 64-node draw (3 941 414 vertices) the worst row at 151
+#: ms -- 1.65x under this ceiling.  The cold pass in the same lane cost 51.9-128.4 ms, which is close
+#: enough to warm here only because the lane runs after a session that has already rendered: a first
+#: render of a fresh D root session measured 138.5 ms and then 78.8 ms in the same process.  A number
+#: that depends on what happened before it cannot gate anything, so the lane renders twice and grades
+#: the second, and keeps the first as information.
+GATE_MAX_WARM_MS = 250.0
+GATE_MAX_WARM_GPU_MS = 50.0
+#: 75 per cent of the 1 GiB geometry cache, the line docs/review/w3_gate.md 3.4 sets for a dedicated
+#: gate process, and it is kept here as the line this tool *reports* rather than the line it fails on.
+#: Measured on this tree, one acceptance run per tier (``cache/w5_va1``): ``geometry_evictions`` 0 at
+#: both reads of the lane, and ``geometry_live_bytes`` unchanged across the lane at A 963 289 300,
+#: B 881 867 700, C 398 049 016, D 345 716 068 -- so the gate asked the cache for nothing the run had
+#: not already made resident, and the absolute number belongs to this tool's own earlier steps (the
+#: wide frame and the selection), not to the gate.  That is why the same field reads 573 156 624 on
+#: tier A in the spec's measurement and 89.7 per cent of the shipped cap here, and why failing a run
+#: at this line would report the acceptance tool's draw set as a product defect.  The hard door this
+#: lane does grade is: nothing evicted, no growth across the lane, and the resident set under the cap
+#: ``metrics()["geometry_max_bytes"]`` reports.  A run that crosses this line says so in a note with
+#: its fraction, and keeps the numbers in ``gpu_gate.device`` and ``gpu_gate.device_after``.
+#: It is also only meaningful while nothing is evicted: with a 4 MiB ceiling the same counter reads
+#: 9 190 396 live against ``geometry_max_bytes`` 4 194 304, so a bare ``live <= max`` assertion fails
+#: a healthy run.
+GATE_MAX_LIVE_GEOMETRY_BYTES = 805306368
+#: The device identity a GPU stage has to show to sign off.  ``stub`` is a failure rather than an
+#: absence: :mod:`atreeviewer.cli._stub_renderer` splats points and, by its own docstring, cannot
+#: prove a level selection, so a frame it drew proves nothing about the device.
+GATE_RENDERER = "ViewerRenderer"
+#: Matched against the *frame reply*'s ``backend``, which names the runtime that produced the pixels.
+#: ``metrics()["backend"]`` in the device block is a different string on purpose: on this machine the
+#: same run answers ``"Vulkan"`` there, because that field is the platform driver wgpu selected.  Both
+#: halves go into the manifest side by side so a reader can tell the runtime from its driver instead
+#: of having to know which field of which door carries which.
+GATE_BACKEND = "wgpu"
+#: The one material disclosure a gate frame is allowed to carry, matched on the words the product
+#: itself prints: ``atreeviewer/render/materials_gpu.py`` 893-910 reports a texture the upload cap
+#: resized as "texture X is 4096x4096 in the file and bound as 2048x2048: every texel on screen is
+#: the mean of a stored block (upload cap N, 0 means no cap)".  That is the policy the asset is
+#: graded under, not a renderer standing in for another one, and it is present on every gate frame
+#: of this bake -- tier D names the two 4096 bark textures, twice, in both recipes.  The same lane's
+#: other sentences *are* substitutions ("... their draws use row 0", "the packed defaults are
+#: used", "%s map missing", "the global default ... is used"), and those refuse the gate.
+GATE_UPLOAD_CAP_NOTE = "in the file and bound as"
+#: The determinism verdict is per path, not one assertion written twice.  Measured
+#: (docs/review/w3_merged_gate.md 4.2, and this tree's first gate run): three renders of one session
+#: in one process and two in separate processes wrote the same 101 590 bytes with the same sha256,
+#: and the frame statistics repeated exactly.  A desktop grab of the same state does **not**: two
+#: runs differed at 88 px on ``02_viewport_after_load`` and 288 px on
+#: ``03_selection_single_viewport``, all inside the frame-time readout band.  So the CLI frames are
+#: graded by digest and the desktop frames by pixels outside that
+#: outside that band, and one assertion is never written for both paths.
+GATE_CLI_DETERMINISM = "bytes"
+GATE_DESKTOP_DETERMINISM = "pixels"
 #: The one band a viewport comparison leaves out, and why.  Kept as a constant so the manifest
 #: states the policy without a reader having to open the code: see :func:`hud_readout_geometry`
 #: for the derivation, :func:`compare_images` for the use and
@@ -837,6 +990,10 @@ STEPS = (
     ("10", "tabs, split_h, split_v, grid and a dragged arrangement", "step_layouts"),
     ("11", "File, tab visibility and Render menus open, and the export writes its PNG",
      "step_menus"),
+    # Last on purpose: the lane clears and repopulates the session's draw book, and a step that
+    # changes what is on the frame cannot run before the steps that photograph it.
+    ("12", "eight GPU gate frames: device, evidence, draw set, lanes, floors, time, determinism",
+     "step_gate_frames"),
 )
 
 _RADIUS_RE = re.compile(r"border-radius:\s*([0-9.]+)")
@@ -1054,6 +1211,49 @@ def _fwd(path) -> str:
 
 def _ascii(text) -> str:
     return str(text).encode("ascii", "backslashreplace").decode("ascii")[:400]
+
+
+def _sha256_file(path: str) -> str:
+    """The whole-file digest, or ``""`` when the file is not there to be read.
+
+    The gate needs this in exactly one place and for one reason: a CLI frame of one state, rendered
+    twice, is byte reproducible (docs/review/w3_merged_gate.md 4.2 measured three renders in one
+    process and two in separate processes all at the same 101 590 bytes and the same sha256), so on
+    that path the digest *is* the determinism answer, and it is cheaper than a second pixel pass.  A
+    desktop grab is not, which is why :meth:`Capture.regrab_proof` refuses to use this function as
+    its verdict and records the digests beside a pixel comparison instead.
+    """
+    try:
+        with open(path, "rb") as handle:
+            return hashlib.sha256(handle.read()).hexdigest()
+    except OSError:
+        return ""
+
+
+def _archive_fingerprint(directory: str) -> dict:
+    """Name, size and digest of every archived PNG, as one dict a run can compare against itself.
+
+    The gate lane borrows the session's draw book and reads the archive, and spec 4.6 asks it to
+    *prove* that a comparing pass left the archive alone rather than claim it.  A fingerprint of the
+    whole directory is that proof: it catches a write, a deletion and a same-size rewrite, and it
+    costs one pass over five files.
+    """
+    out = {}
+    try:
+        names = sorted(os.listdir(directory))
+    except OSError:
+        return out
+    for name in names:
+        path = os.path.join(directory, name)
+        if not os.path.isfile(path):
+            continue
+        try:
+            stamp = os.stat(path)
+        except OSError:
+            continue
+        out[name] = [int(stamp.st_size), int(stamp.st_mtime_ns),
+                     _sha256_file(path) if name.endswith(".png") else ""]
+    return out
 
 
 def _rect(qrect) -> list:
@@ -1456,6 +1656,13 @@ class Capture:
                           "readout_row_excluded": READOUT_MASK_POLICY},
             "update": bool(getattr(args, "update_baseline", False)),
             "withdrawn": dict(BASELINE_WITHDRAWN),
+            #: The three states, declared in the manifest rather than only in the source, so a
+            #: reader of one JSON can tell "compared and passed" from "compared and stale" from
+            #: "not comparable by ruling" without opening the tool.
+            "pending_rerecord": dict(BASELINE_PENDING_RERECORD),
+            "valid": [item for item in list(self.baseline_subset)
+                      if item not in BASELINE_WITHDRAWN
+                      and item not in BASELINE_PENDING_RERECORD],
             "retired": dict(BASELINE_RETIRED),
             "retired_left": [],
             "asset_scoped": dict(BASELINE_ASSET_SCOPED),
@@ -1470,13 +1677,49 @@ class Capture:
             "masked": 0, "results": {}, "shots": [],
             "withdrawn_shots": [], "withdrawn_refused": [], "not_comparable": [],
             "drift_measured": {}, "regrab": {},
+            "pending_shots": [], "pending_measured": {}, "pending_archived": [],
+            "pending_errors": [], "pending_left": [],
+        }
+        # The GPU gate lane, a sibling of the baseline block rather than a field inside it: a reader
+        # of one manifest should be able to see what was *signed off* next to what was tolerated, and
+        # :meth:`Capture.step_gate_frames` writes device facts, asset identity and per stage evidence
+        # that no pixel comparison produces.  The shape is the one docs/review/w3_merged_gate.md 4.3
+        # specifies.
+        self.manifest["gpu_gate"] = {
+            "required": False, "reason": "the gate lane has not run",
+            "device": {}, "asset": {}, "stages": {},
+            "frames": {"recipes": [item["name"] for item in GATE_RECIPES],
+                       "size": list(GATE_FRAME_SIZE),
+                       "expected_per_run": 2 * len(GATE_RECIPES),
+                       "expected_full_table": 2 * len(GATE_RECIPES) * 4},
+            "determinism": {"cli": GATE_CLI_DETERMINISM, "desktop": GATE_DESKTOP_DETERMINISM},
+            "ceilings": {"warm_ms": GATE_MAX_WARM_MS, "warm_gpu_ms": GATE_MAX_WARM_GPU_MS,
+                         "geometry_hard_cap": "metrics()[geometry_max_bytes], read at the lane",
+                         "geometry_report_line": GATE_MAX_LIVE_GEOMETRY_BYTES,
+                         "geometry_line_is": "the 75 per cent line of docs/review/w3_gate.md 3.4, "
+                                             "named in a note when crossed; the run is gated on "
+                                             "zero evictions and the shipped cap"},
+            "refusals": [], "stub_frames": [], "signed_off": False,
+            "variety": {}, "stub_environment": _ascii(str(os.environ.get("ATREEVIEWER_RENDERER")
+                                                       or ""))[:40],
+            "archive_untouched": True,
         }
 
     # ---------------------------------------------------------- recording
-    def check(self, name: str, ok: bool, detail: str = "") -> bool:
+    def check(self, name: str, ok: bool, detail: str = "", drift: bool = False) -> bool:
+        """One assertion, recorded and printed.
+
+        ``drift`` marks the assertion as a *picture or device ceiling* rather than a broken capture,
+        which is what :meth:`Capture.run` needs to answer :data:`EXIT_BASELINE_DRIFT` instead of
+        :data:`EXIT_CAPTURE_FAILED`: an operator reading the exit code has to be able to tell "the
+        capture broke" from "the picture moved", and both used to print 6.  A check that fails for a
+        bookkeeping reason -- a debt row nobody measured, an archive a comparing run rewrote -- is not
+        drift and stays 6, because the thing that broke was the run.
+        """
         passed = bool(ok)
         self.manifest["checks"].append({"name": name, "ok": passed,
-                                        "detail": _ascii(detail)})
+                                        "detail": _ascii(detail),
+                                        "drift": bool(drift)})
         print("check %-52s %s  %s" % (name, "PASS" if passed else "FAIL",
                                       _ascii(detail)[:90]))
         if not passed:
@@ -1560,6 +1803,27 @@ class Capture:
             return out
         delta = compare_images(out["first"], out["second"], hud=entry.get("hud_row") or {})
         out.update(delta)
+        # The path decides what "reproducible" means, and the two answers are recorded separately so
+        # neither can be mistaken for the other.  This is the desktop path: a real window, a real
+        # HUD, and a frame-time row that *must* differ between two grabs of one state because it
+        # prints a measurement.  Byte identity is therefore false here by construction -- reviewer2
+        # measured 88 and 288 differing pixels on two runs of one build, all inside the masked band
+        # (docs/review/w3_merged_gate.md 4.2) -- and the verdict is the pixel comparison over
+        # everything outside it.  The digests go into the record as information, never as the gate:
+        # the CLI frames of :meth:`Capture.step_gate_frames` are the path where a digest is the
+        # answer.
+        out["kind"] = GATE_DESKTOP_DETERMINISM
+        out["first_sha256"] = _sha256_file(out["first"])
+        out["second_sha256"] = _sha256_file(out["second"])
+        out["bytes_equal"] = bool(out["first_sha256"]
+                                 and out["first_sha256"] == out["second_sha256"])
+        if not out["bytes_equal"] and not delta.get("error") \
+                and float(delta["mean_abs"]) == 0.0:
+            self.note("regrab %s: the two PNGs differ as files (sha256 %s against %s) and agree at "
+                      "every pixel outside the frame-time row, which is the desktop path's answer -- "
+                      "a digest test would fail a stable frame"
+                      % (step_id, (out["first_sha256"] or "")[:12],
+                         (out["second_sha256"] or "")[:12]))
         state.setdefault("regrab", {})[step_id] = out
         ok = (not delta.get("error")
               and float(delta["mean_abs"]) <= BASELINE_MAX_MEAN_ABS
@@ -1571,18 +1835,107 @@ class Capture:
         print("regrab %-30s %s  %s" % (step_id, "PASS" if ok else "FAIL", detail))
         return out
 
+    def _archive_write(self, step_id: str, source: str, entry: dict) -> dict:
+        """Replace one archived reference with this run's picture, and say what was written.
+
+        Shared by the subset update path and the pending re-record path of
+        :meth:`record_baseline`, because the two must not disagree about what an archive
+        *is*: the same bytes, the same size, the same derived mask, and the same statement
+        of the band a future run leaves out of its comparison.  An ``error`` key replaces
+        the fields when the write itself failed.  Nothing is printed here: the two callers
+        read the same write differently, and that difference is the whole point of having
+        two states.
+        """
+        target = os.path.join(self.baseline_dir, "%s.png" % step_id)
+        record = {"id": step_id, "shot": source, "reference": _fwd(target)}
+        try:
+            os.makedirs(self.baseline_dir, exist_ok=True)
+            with open(source, "rb") as handle:
+                blob = handle.read()
+            with open(target, "wb") as handle:
+                handle.write(blob)
+        except OSError as exc:
+            record["error"] = "archive: %s: %s" % (type(exc).__name__, exc)
+            return record
+        record["bytes"] = len(blob)
+        record["sha256"] = _sha256_file(target)
+        size = _plain(entry.get("size") or [])
+        record["size"] = [int(value) for value in size][:2] if len(size) >= 2 else []
+        record["mask"] = hud_device_rect(entry.get("hud_row") or {},
+                                         record["size"][0] if record["size"] else 0,
+                                         record["size"][1] if len(record["size"]) > 1 else 0)
+        return record
+
     def record_baseline(self, entry: dict) -> None:
         """Compare one finished shot with the archive, or write the archive.
 
-        ``--update-baseline`` is the only mode that writes, and it writes only the ids in
-        the subset.  A tool that refreshed its own reference on every run could never fail
-        again, which is precisely the failure a pixel baseline exists to prevent: the
-        operator has to look at the diff, decide the new picture is the right one, and say
-        so with a flag.
+        ``--update-baseline`` is the only mode that writes, and it writes the ids in the subset plus
+        the
+        ids in :data:`BASELINE_PENDING_RERECORD` -- and refuses the ids in :data:`BASELINE_WITHDRAWN`.
+        That asymmetry is the three states made executable: a stale reference may be re-cut, a
+        requirement that was ruled away may not.  A tool that refreshed its own reference on every run
+        could never fail again, which is precisely the failure a pixel baseline exists to prevent: the
+        operator has to look at the diff, decide the new picture is the right one, and say so with a
+        flag.
         """
         step_id = str(entry.get("id") or "")
         source = str(entry.get("file") or "")
         state = self.manifest["pixel_baseline"]
+        if step_id in BASELINE_PENDING_RERECORD:
+            # The stale reference, not the withdrawn requirement.  Still photographed, still compared
+            # and printed, and still neither a PASS nor a FAIL: the difference this measure finds
+            # belongs to the bake, and grading a build against it would be grading the bake.  The
+            # measurement is kept under its own key rather than ``drift_measured`` so a reader cannot
+            # mistake the two states' evidence for one list of failures waiting to be forgiven.
+            state.setdefault("pending_rerecord", {})[step_id] = BASELINE_PENDING_RERECORD[step_id]
+            state.setdefault("results", {})[step_id] = "pending re-record"
+            if source:
+                state.setdefault("pending_shots", []).append(step_id)
+            if self.args.update_baseline:
+                record = self._archive_write(step_id, source, entry)
+                record["reason"] = BASELINE_PENDING_RERECORD[step_id][:200]
+                if record.get("error"):
+                    state.setdefault("pending_errors", []).append(record)
+                    state["failed"] += 1
+                    state["results"][step_id] = "error"
+                    self.check("90 pixel baseline %s re-cut" % step_id, False, record["error"])
+                    return
+                state.setdefault("pending_archived", []).append(record)
+                state["archived"] += 1
+                state["results"][step_id] = "archived (pending row to delete)"
+                print("baseline %-30s RE-CUT %s (%d bytes, sha256 %s, mask %s)"
+                      % (step_id, record["reference"], record["bytes"],
+                         (record.get("sha256") or "")[:16], record["mask"] or "none"))
+                # Writing the picture does not retire the row, and a row whose picture has already
+                # been re-cut is the dead gate 10.23 names.  Check 90 says which id that is.
+                self.note("pixel baseline: %s was re-cut under --update-baseline; delete it from "
+                          "BASELINE_PENDING_RERECORD in the same commit, or the next run compares a "
+                          "fresh picture against a row that says it is stale" % step_id)
+                return
+            if source:
+                target = os.path.join(self.baseline_dir, "%s.png" % step_id)
+                measured = (compare_images(source, target, hud=entry.get("hud_row") or {})
+                            if os.path.isfile(target)
+                            else {"error": "no archive at %s" % _fwd(target)})
+                measured["shot"] = source
+                measured["reference"] = _fwd(target)
+                measured["asset"] = self.asset_stem()
+                measured["asset_scoped"] = step_id in BASELINE_ASSET_SCOPED
+                # A pending row is a claim about the *archive*, so the archive's own bytes are read
+                # here: if this run's picture and the reference are the same file content, the
+                # reference is current and the row is a lie.  That is how a re-cut whose row was never
+                # deleted gets caught on the next run rather than sitting out the round.
+                measured["identical_to_archive"] = bool(
+                    os.path.isfile(target) and source
+                    and _sha256_file(source) == _sha256_file(target))
+                if measured["identical_to_archive"]:
+                    state.setdefault("pending_left", []).append(step_id)
+                state.setdefault("pending_measured", {})[step_id] = measured
+                print("gate %-30s SKIP pending re-record: %s"
+                      % (step_id, BASELINE_PENDING_RERECORD[step_id][:88]))
+                print("baseline %-30s measured against a stale reference, not gated: %s"
+                      % (step_id, self.baseline_measure_line(measured)))
+            return
         if step_id in BASELINE_WITHDRAWN:
             # Say so, and say why: a shot that is taken but not compared has to look
             # different from one nobody remembered to gate, and the reason here is the archive,
@@ -1635,35 +1988,21 @@ class Capture:
         state["shots"].append(record)
         target = os.path.join(self.baseline_dir, "%s.png" % step_id)
         if self.args.update_baseline:
-            try:
-                os.makedirs(self.baseline_dir, exist_ok=True)
-                with open(source, "rb") as handle:
-                    blob = handle.read()
-                with open(target, "wb") as handle:
-                    handle.write(blob)
-            except OSError as exc:
+            record.update(self._archive_write(step_id, source, entry))
+            if record.get("error"):
                 record["action"] = "error"
-                record["error"] = "archive: %s: %s" % (type(exc).__name__, exc)
                 state["failed"] += 1
                 state["results"][step_id] = "error"
-                self.check("90 pixel baseline %s archived" % step_id, False,
-                           record["error"])
+                self.check("90 pixel baseline %s archived" % step_id, False, record["error"])
                 return
             record["action"] = "archived"
-            record["reference"] = _fwd(target)
-            record["bytes"] = len(blob)
             # What a future run will leave out of this comparison, stated at the moment the
             # reference is written: an archive whose mask nobody remembered is how a baseline
             # starts hiding a panel.
-            size = _plain(entry.get("size") or [])
-            record["size"] = [int(value) for value in size][:2] if len(size) >= 2 else []
-            record["mask"] = hud_device_rect(entry.get("hud_row") or {},
-                                             record["size"][0] if record["size"] else 0,
-                                             record["size"][1] if len(record["size"]) > 1 else 0)
             state["archived"] += 1
             state["results"][step_id] = "archived"
             print("baseline %-30s archived %s (%d bytes, %s, mask %s)"
-                  % (step_id, _fwd(target), len(blob),
+                  % (step_id, record["reference"], record["bytes"],
                      "%dx%d" % tuple(record["size"] or [0, 0]),
                      record["mask"] or "none"))
             return
@@ -1708,7 +2047,7 @@ class Capture:
                                                             * int(delta["size"][1]))),
                           mask.get("text") or ""))
             state["masked"] = int(state.get("masked") or 0) + 1
-        self.check("90 pixel baseline %s" % step_id, ok, detail)
+        self.check("90 pixel baseline %s" % step_id, ok, detail, drift=not ok)
         print("baseline %-30s %s  %s"
               % (step_id, "PASS" if ok else "FAIL", detail))
 
@@ -1759,6 +2098,43 @@ class Capture:
                        % (declared, withdrawn, sorted(state.get("drift_measured") or {}),
                           len(silent)))
         skipped = list(state.get("not_comparable") or [])
+        # A pending re-record is the same debt with the opposite remedy.  The id has to have been
+        # photographed and measured (or re-cut, in the one mode allowed to), it has to carry a
+        # written reason, and its reference has to still be stale: a picture byte identical to the
+        # archive it is called stale against means the freeze already happened and somebody left the
+        # row behind, which is an archive nobody compares with nobody saying so -- the dead gate
+        # 10.23 forbids.
+        declared_pending = sorted(BASELINE_PENDING_RERECORD)
+        if declared_pending or state.get("pending_shots"):
+            pending = sorted(state.get("pending_shots") or [])
+            silent_pending = [name for name in declared_pending
+                              if not str(BASELINE_PENDING_RERECORD.get(name) or "").strip()]
+            if self.args.update_baseline:
+                unhandled = [name for name in declared_pending
+                             if name not in [item.get("id")
+                                             for item in (state.get("pending_archived") or [])]]
+                self.check("90 a pending re-record is re-cut under --update-baseline",
+                           not unhandled and not silent_pending,
+                           "declared %r, re-cut %r, written into %s"
+                           % (declared_pending,
+                              [item.get("id") for item in
+                               (state.get("pending_archived") or [])],
+                              _fwd(self.baseline_dir)))
+            elif not self.args.only:
+                unmeasured = [name for name in declared_pending
+                              if name not in (state.get("pending_measured") or {})]
+                self.check("90 a pending re-record shot is still taken, reasoned and measured",
+                           not silent_pending and not unmeasured and pending == declared_pending
+                           and not (state.get("pending_left") or []),
+                           "declared %r, photographed %r, measured %r, %d with an empty reason, "
+                           "%d already identical to its archive"
+                           % (declared_pending, pending,
+                              sorted(state.get("pending_measured") or {}), len(silent_pending),
+                              len(state.get("pending_left") or [])))
+                for name in state.get("pending_left") or []:
+                    self.note("pixel baseline: %s is byte identical to its archive, so its row in "
+                              "BASELINE_PENDING_RERECORD is stale -- move the id back into "
+                              "BASELINE_SUBSET" % name)
         if skipped:
             self.note("pixel baseline: %r are asset scoped and this run loaded %r, not the "
                       "archive's asset %r, so they were not compared"
@@ -1798,14 +2174,16 @@ class Capture:
                    and counts["drift"] == 0,
                    "%d compared, %d drifted, %d errors, %d with no archive of %d subset "
                    "shots%s (tolerance mean_abs<=%.1f, shifted<=%.3f%% at span %d%s; "
-                   "%d withdrawn and measured, %d not comparable, %d re-grab pairs; "
-                   "--update-baseline re-archives)"
+                   "%d withdrawn and measured, %d pending re-record, %d not comparable, "
+                   "%d re-grab pairs; --update-baseline re-archives)"
                    % (counts["ok"], counts["drift"], counts["error"],
                       counts["no archive"], len(seen), suffix,
                       BASELINE_MAX_MEAN_ABS, 100.0 * BASELINE_MAX_SHIFT_RATIO,
                       BASELINE_CHANNEL_SPAN, mask_note,
-                      len(state.get("drift_measured") or {}), len(skipped),
-                      len(state.get("regrab") or {})))
+                      len(state.get("drift_measured") or {}),
+                      len(BASELINE_PENDING_RERECORD), len(skipped),
+                      len(state.get("regrab") or {})),
+                      drift=counts["drift"] > 0)
 
     # ------------------------------------------------------------ accessors
     def viewport(self):
@@ -5572,6 +5950,483 @@ class Capture:
         self._menu_export_proof(win)
 
     # ------------------------------------------------------------- the run
+    # --------------------------------------------------------- the GPU gate lane
+    def gate_asset_identity(self) -> dict:
+        """Which bytes this run graded, so a pixel gate has a referent (spec 4.7).
+
+        The shipped ``.atree`` files are untracked -- ``.gitignore`` gives ``assets/`` -- so the
+        only way a later reader can check "this baseline belongs to these bytes" is if the run wrote
+        the bytes and the counts it read into its own manifest.  Every count here is the container's
+        answer (:meth:`atreeviewer.core.resource.AtreeResource.summary`), not a number remembered in
+        this file, and the digest is read before any frame is drawn so no stage of the run can have
+        touched the file.
+        """
+        stem = self.asset_stem()
+        path = str((self.manifest.get("asset") or {}).get("path") or "")
+        out = {"tier": stem.rsplit("_", 1)[-1] if stem else "",
+               "stem": stem, "path": _fwd(path), "bytes": 0, "sha256": "",
+               "format_version": None, "container_version": None, "counts": {}}
+        if path and os.path.isfile(path):
+            out["bytes"] = int(os.path.getsize(path))
+            out["sha256"] = _sha256_file(path)
+        summary = None
+        resource = getattr(self.controller, "resource", None)
+        try:
+            summary = resource.summary() if resource is not None else None
+        except Exception as exc:
+            out["summary_error"] = _ascii("%s: %s" % (type(exc).__name__, exc))[:160]
+        if isinstance(summary, dict):
+            for key in ("format_version", "container_version"):
+                out[key] = summary.get(key)
+            for key in ("nodes", "leaf_nodes", "internal_nodes", "representations",
+                        "voxel_representations", "mesh_representations", "bricks",
+                        "triangles", "voxels"):
+                out["counts"][key] = summary.get(key)
+        self.manifest["gpu_gate"]["asset"] = _plain(out)
+        return out
+
+    def gate_device_facts(self, key: str = "device") -> dict:
+        """What the device reports for itself, from contract 9.5's reporter and nothing else.
+
+        A GPU stage signs off for a *named* device or not at all: the adapter string, how the
+        runtime reached it, and the surface format decide whether the frame is evidence about a real
+        renderer. ``metrics()`` answers ``None`` for a thing it never measured, which is the
+        distinction 10.71 requires, so an absent ``sample_format`` here reads as absent rather than
+        as a zero.  The geometry counters are only meaningful at the end of a session, which is why
+        the lane reads this twice under two keys.
+        """
+        out = {}
+        try:
+            metrics = dict(self.controller.metrics() or {})
+        except Exception as exc:
+            metrics = {"error": "%s: %s" % (type(exc).__name__, exc)}
+        selection = metrics.get("adapter_selection")
+        out.update({
+            "adapter": _ascii(metrics.get("adapter") or ""),
+            "backend": _ascii(metrics.get("gpu_backend") or ""),
+            "selection_path": _ascii(selection.get("path") or "")
+                              if isinstance(selection, dict) else "",
+            "sample_format": _ascii(metrics.get("sample_format") or ""),
+            "srgb_target": metrics.get("srgb_target"),
+            "renderer_alpha_clip": metrics.get("renderer_alpha_clip"),
+            "geometry_evictions": metrics.get("geometry_evictions"),
+            "geometry_live_bytes": metrics.get("geometry_live_bytes"),
+            "geometry_max_bytes": metrics.get("geometry_max_bytes"),
+        })
+        if metrics.get("error"):
+            out["metrics_error"] = _ascii(metrics["error"])[:160]
+        self.manifest["gpu_gate"][key] = _plain(out)
+        return out
+
+    def gate_refuse(self, stage: str, code: str, message: str) -> None:
+        """One refusal, in the format spec 4.5 asks for: greppable, numbered, never only a trace.
+
+        The printable line carries the numbers and the ceiling; ``check`` truncates its detail to 90
+        characters by contract, so the untruncated sentence is what lands in
+        ``gpu_gate.refusals`` in the manifest.
+        """
+        self.manifest["gpu_gate"].setdefault("refusals", []).append(
+            {"stage": stage, "code": code, "message": _ascii(message)})
+        print("gate %-30s FAIL %-6s %s" % (stage, code, _ascii(message)[:150]))
+
+    def gate_check(self, name: str, ok: bool, detail: str = "") -> bool:
+        """One gate condition, recorded as the kind of failure :data:`EXIT_BASELINE_DRIFT` answers.
+
+        Every condition of :meth:`gate_stage` is an assertion about the frame the device produced:
+        the renderer that drew it, the pixels it measured, the draw set it held, the time the warm
+        frame took, and whether the same state came out the same twice.  None of those is a broken
+        capture, so none of them should answer with :data:`EXIT_CAPTURE_FAILED`, which is the number
+        a step that raises already uses.
+        """
+        return self.check(name, ok, detail, drift=True)
+
+    def gate_stage(self, recipe: dict) -> dict:
+        """One recipe of the gate: set the draw book, render the state twice, grade the pair.
+
+        R0 asks "did the device draw this asset's root as one item"; R64 asks "did it draw 64 nodes
+        of it, and does the pixel variety scale with the draw set".  The renders go through the
+        product's own frame door (:meth:`atreeviewer.cli.controller.HeadlessController.render`),
+        which writes the readback PNG and the statistics block: that is the **CLI path** of spec 4.2
+        -- no window, no HUD, and therefore byte reproducible, so the determinism answer for these
+        frames is a digest comparison.  The desktop path is graded by :meth:`regrab_proof` on pixels
+        outside the frame-time row instead, and this lane never asks a desktop grab for a digest.
+
+        The stage record is written even when a condition fails, because a refusal that hides the
+        numbers it refused on is the failure this whole file exists to prevent.
+        """
+        gate = self.manifest["gpu_gate"]
+        name = str(recipe["name"])
+        size = GATE_FRAME_SIZE
+        stage = "gate_%s" % name
+        record = {"recipe": name, "reproduced": "not-probed", "nodes": 0,
+                  "renderer": "", "backend": "", "items": None, "vertices": None,
+                  "indices": None, "pixel_evidence": False, "lanes": {},
+                  "geometry_notes": [], "frames": {}, "determinism": {},
+                  "failures": []}
+        gate["stages"][stage] = record
+        controller = self.controller
+        drawn_before = list((controller.state() or {}).get("drawn") or [])
+        record["drawn_before"] = len(drawn_before)
+        node_count = int(getattr(controller.resource, "node_count", lambda: 0)())
+        nodes = list(range(min(int(recipe["nodes"]), max(1, node_count))))
+        record["nodes"] = len(nodes)
+        if self.deadline.left_s() < 3.0:
+            self.gate_refuse(stage, "budget", "no run time left to render this recipe")
+            record["failures"].append("budget")
+            return record
+        try:
+            controller.undraw_nodes([], everything=True)
+            draw_reply = controller.draw_nodes(nodes)
+        except Exception as exc:
+            self.gate_refuse(stage, "drawset", "setting the draw book failed: %s: %s"
+                             % (type(exc).__name__, exc))
+            record["failures"].append("drawset")
+            return record
+        record["draw_reply_ok"] = bool(draw_reply.get("ok"))
+        record["draw_reply_items"] = len(draw_reply.get("data") or []) \
+            if isinstance(draw_reply.get("data"), list) else None
+        paths = {}
+        replies = {}
+        for pass_name in ("cold", "warm"):
+            path = os.path.join(self.out_dir, "gate_%s_%s.png" % (name.lower(), pass_name))
+            try:
+                reply = controller.render(int(size[0]), int(size[1]), path)
+            except Exception as exc:
+                self.gate_refuse(stage, "render", "%s render raised %s: %s"
+                                 % (pass_name, type(exc).__name__, exc))
+                record["failures"].append("render")
+                return record
+            paths[pass_name] = path
+            replies[pass_name] = reply
+        warm = replies["warm"]
+        pixels = warm.get("pixels") or {}
+        lanes = warm.get("renderer_notes") or {}
+        record.update({"renderer": _ascii(warm.get("renderer") or ""),
+                       "backend": _ascii(warm.get("backend") or ""),
+                       "items": warm.get("items"),
+                       "vertices": warm.get("vertices"),
+                       "indices": warm.get("indices"),
+                       "pixel_evidence": bool(warm.get("pixel_evidence")),
+                       "geometry_notes": [_ascii(note)[:120]
+                                          for note in (warm.get("geometry_notes") or [])],
+                       "channel": _ascii(warm.get("channel") or ""),
+                       "voxel_backend": _ascii(str(warm.get("voxel_backend") or "")),
+                       "warm_ms": warm.get("ms"), "warm_gpu_ms": warm.get("gpu_ms"),
+                       "cold_ms": replies["cold"].get("ms"),
+                       "cold_gpu_ms": replies["cold"].get("gpu_ms")})
+        for lane in ("frame", "runtime", "material", "voxel_compute", "overlay"):
+            value = lanes.get(lane) if isinstance(lanes, dict) else None
+            # 200 rather than the 120 the other note fields use: the upload-cap sentence this lane is
+            # allowed to carry ends with its own number, and a record that cut it off could not be
+            # re-read later to ask what cap the frame was graded under.
+            record["lanes"][lane] = None if value is None else [
+                _ascii(item)[:200] for item in (value if isinstance(value, list) else [value])]
+        for pass_name in ("cold", "warm"):
+            reply = replies[pass_name]
+            evidence = reply.get("pixels") or {}
+            record["frames"][pass_name] = {
+                "png": _fwd(paths.get(pass_name, "")),
+                "sha256": _sha256_file(paths.get(pass_name, "")),
+                "bytes": int(os.path.getsize(paths[pass_name]))
+                         if os.path.isfile(paths.get(pass_name, "")) else 0,
+                "size": [int(reply.get("width") or 0), int(reply.get("height") or 0)],
+                "signature": _ascii(evidence.get("signature") or ""),
+                "foreground_signature": _ascii(evidence.get("foreground_signature") or ""),
+                "coverage": evidence.get("coverage"),
+                "covered_pixels": evidence.get("covered_pixels"),
+                "foreground_levels": evidence.get("foreground_levels"),
+                "max_background_deviation": evidence.get("max_background_deviation"),
+                "items": reply.get("items"),
+                "ms": reply.get("ms"), "gpu_ms": reply.get("gpu_ms"),
+            }
+        # ---- determinism: the CLI path answers with a digest (spec 4.2) ----
+        cold_frame, warm_frame = record["frames"]["cold"], record["frames"]["warm"]
+        same_bytes = bool(cold_frame["sha256"]
+                          and cold_frame["sha256"] == warm_frame["sha256"])
+        pixel_delta = {}
+        if cold_frame["png"] and warm_frame["png"]:
+            pixel_delta = compare_images(cold_frame["png"], warm_frame["png"], hud={})
+        record["determinism"] = {"kind": GATE_CLI_DETERMINISM,
+                                 "equal": same_bytes,
+                                 "cold_sha256": cold_frame["sha256"][:16],
+                                 "warm_sha256": warm_frame["sha256"][:16],
+                                 "pixels": {key: pixel_delta.get(key)
+                                            for key in ("mean_abs", "shift_ratio", "max_abs",
+                                                        "sampled", "method", "error")},
+                                 "signatures_equal": bool(
+                                     cold_frame["signature"]
+                                     and cold_frame["signature"] == warm_frame["signature"])}
+        record["reproduced"] = "bytes" if same_bytes else "drift"
+
+        # ---- the six conditions, each its own check ----
+        checks = []
+        checks.append(self.gate_check(
+            "12 gate %s drew on the named GPU renderer" % name,
+            record["renderer"] == GATE_RENDERER and record["backend"] == GATE_BACKEND,
+            "renderer %r, backend %r, device %r (want %r / %r)"
+            % (record["renderer"], record["backend"],
+               (gate.get("device") or {}).get("adapter"), GATE_RENDERER, GATE_BACKEND)))
+        checks.append(self.gate_check(
+            "12 gate %s measured the frame it wrote" % name,
+            record["pixel_evidence"] and cold_frame["bytes"] > 0 and warm_frame["bytes"] > 0
+            and warm_frame["size"] == [int(size[0]), int(size[1])],
+            "pixel_evidence %s, png %d/%d bytes, size %r of %dx%d"
+            % (record["pixel_evidence"], cold_frame["bytes"], warm_frame["bytes"],
+               warm_frame["size"], size[0], size[1])))
+        checks.append(self.gate_check(
+            "12 gate %s drew the draw set it asked for" % name,
+            record["items"] == int(recipe["items"]) and record["nodes"] == int(recipe["nodes"])
+            and record["vertices"] is not None and record["indices"] is not None,
+            "items %r of %d, nodes asked %d, vertices %r, indices %r (null is not zero: 10.71)"
+            % (record["items"], int(recipe["items"]), record["nodes"],
+               record["vertices"], record["indices"])))
+        live_lanes = [lane for lane in ("frame", "runtime", "material")]
+        lanes = record["lanes"] or {}
+        unreported = [lane for lane in live_lanes if lanes.get(lane) is None]
+        # A lane that does not exist answers ``None`` (10.71), and the two lanes this run never
+        # requested are allowed to: the gate selects no compute backend and toggles no debug
+        # layer.  What is not allowed is a lane that says the frame was drawn by something other
+        # than what the asset declared.  The material lane needs the distinction spelled out,
+        # because on this asset it is never empty: the upload cap resizes the two 4096 bark
+        # textures to 2048 and discloses it (``atreeviewer/render/materials_gpu.py`` 893-910),
+        # which is the policy the frames are graded under rather than a substitution.  Any other
+        # material note -- a missing map, unreadable shading parameters, a table that overflowed
+        # the bound rows -- names a stand-in, and that refuses the gate.
+        substitutions = {}
+        for lane in ("frame", "runtime", "voxel_compute", "overlay"):
+            if lanes.get(lane):
+                substitutions[lane] = list(lanes[lane])[:2]
+        allowed = [text for text in list(lanes.get("material") or [])
+                   if GATE_UPLOAD_CAP_NOTE in text]
+        refused = [text for text in list(lanes.get("material") or [])
+                   if GATE_UPLOAD_CAP_NOTE not in text]
+        if refused:
+            substitutions["material"] = refused[:2]
+        record["upload_cap_notes"] = [_ascii(text)[:120] for text in allowed]
+        record["substitutions"] = {lane: [_ascii(text)[:120] for text in texts]
+                                   for lane, texts in substitutions.items()}
+        checks.append(self.gate_check(
+            "12 gate %s disclosed no substitution" % name,
+            not substitutions and not unreported and not record["geometry_notes"],
+            "substitutions %r, unreported %r, notes %r; allowed %d upload-cap disclosure(s) %r "
+            "(frame/runtime/material must be lists, not null: 10.71)"
+            % (substitutions, unreported, record["geometry_notes"][:2], len(allowed),
+               [text.split(" is ")[0][:38] for text in allowed][:2])))
+        floors = []
+        if float(warm_frame["coverage"] or 0.0) < float(recipe["min_coverage"]):
+            floors.append("coverage %.5f < %.3f" % (float(warm_frame["coverage"] or 0.0),
+                                                    float(recipe["min_coverage"])))
+        if int(warm_frame["covered_pixels"] or 0) < int(recipe["min_covered_pixels"]):
+            floors.append("covered_pixels %s < %d" % (warm_frame["covered_pixels"],
+                                                      int(recipe["min_covered_pixels"])))
+        if int(warm_frame["foreground_levels"] or 0) < int(recipe["min_foreground_levels"]):
+            floors.append("levels %s < %d" % (warm_frame["foreground_levels"],
+                                              int(recipe["min_foreground_levels"])))
+        if int(warm_frame["max_background_deviation"] or 0) < int(recipe["min_background_deviation"]):
+            floors.append("background deviation %s < %d" % (warm_frame["max_background_deviation"],
+                                                            int(recipe["min_background_deviation"])))
+        checks.append(self.gate_check(
+            "12 gate %s clears its pixel floors" % name, not floors,
+            "coverage %s, covered %s, levels %s, maxdev %s at %dx%d; ceilings %s"
+            % (warm_frame["coverage"], warm_frame["covered_pixels"],
+               warm_frame["foreground_levels"], warm_frame["max_background_deviation"],
+               size[0], size[1], floors or "all met (floors are for this size only)")))
+        slow = []
+        if float(record["warm_ms"] or 0.0) > GATE_MAX_WARM_MS:
+            slow.append("warm ms %.1f > %.1f" % (float(record["warm_ms"] or 0.0),
+                                                 GATE_MAX_WARM_MS))
+        if record["warm_gpu_ms"] is not None and float(record["warm_gpu_ms"]) > GATE_MAX_WARM_GPU_MS:
+            slow.append("warm gpu_ms %.2f > %.2f" % (float(record["warm_gpu_ms"]),
+                                                     GATE_MAX_WARM_GPU_MS))
+        checks.append(self.gate_check(
+            "12 gate %s warm frame fits its time ceilings" % name, not slow,
+            "warm ms %.2f / gpu_ms %s against %.1f / %.1f; cold ms %.2f (information only: first "
+            "frame time is compile noise)" % (float(record["warm_ms"] or 0.0),
+                                              record["warm_gpu_ms"], GATE_MAX_WARM_MS,
+                                              GATE_MAX_WARM_GPU_MS,
+                                              float(record["cold_ms"] or 0.0))))
+        if not same_bytes:
+            self.gate_refuse(
+                stage, "repro",
+                "two renders of one state differ as files (cold %s against warm %s), and outside the "
+                "frame-time row they differ at mean_abs %s over %s px -- the CLI path owes byte "
+                "identity, so this frame is not reproducible"
+                % (record["determinism"]["cold_sha256"], record["determinism"]["warm_sha256"],
+                   record["determinism"]["pixels"].get("mean_abs"),
+                   record["determinism"]["pixels"].get("sampled")))
+        checks.append(self.gate_check(
+            "12 gate %s reproduces itself byte for byte (CLI path)" % name, same_bytes,
+            "cold sha256 %s, warm %s, pixels %s; the desktop path is graded on unmasked pixels by "
+            "the re-grab pair instead" % (record["determinism"]["cold_sha256"],
+                                          record["determinism"]["warm_sha256"],
+                                          record["determinism"]["pixels"])))
+        record["failures"] = [lane for lane, ok in zip(
+            ("device", "evidence", "drawset", "lanes", "floors", "time", "repro"), checks)
+            if not ok]
+        print("gate %-30s %s  %s" % (stage, "PASS" if not record["failures"] else "FAIL",
+                                     "items %s, coverage %s, levels %s, warm ms %.1f, %s"
+                                     % (record["items"], warm_frame["coverage"],
+                                        warm_frame["foreground_levels"],
+                                        float(record["warm_ms"] or 0.0),
+                                        "bytes identical" if same_bytes else "NOT reproducible")))
+        return record
+
+    def step_gate_frames(self) -> None:
+        """The GPU gate lane: eight frames, four assets times two recipes, two frames per run.
+
+        The lane is a *tool* that drives the product, never a product feature, and it never runs
+        inside ``tests/selftest.py`` (``tests/test_static_checks.py`` forbids both, and the self
+        test would answer :data:`EXIT_NO_ENVIRONMENT` offscreen anyway).  It reads the frame reply
+        rather than ``stats.metrics`` for the surface, because that is where ruling 10.32 put the
+        geometry counters, and it grades the device, the evidence, the draw set, the disclosure
+        lanes, the pixel floors, the warm frame time and the reproducibility of each frame -- one
+        check per condition, so a failure names the condition rather than the step.
+
+        Two things are asserted about the run itself, not about the picture: the gate lane writes no
+        reference into the archive directory (spec 4.6 -- in ``--update-baseline`` the directory has
+        already been re-cut by the shot steps when this lane runs, so the lane is measured against
+        its own snapshot rather than against the shipped tree), and the draw book the lane borrowed
+        is given back, because a gate that ends by leaving 64 nodes on the frame has changed the
+        product state the next step would photograph.
+        """
+        gate = self.manifest["gpu_gate"]
+        gate["required"] = True
+        environment = self.manifest.get("environment") or {}
+        started = time.monotonic()
+        gate["archive_before"] = _archive_fingerprint(self.baseline_dir)
+        #: The draw book as the rest of the run left it.  The lane clears and repopulates it, so this
+        #: is the state the restore has to return to, and it is read before any stage touches it.
+        drawn_before = [int(node) for node in
+                        ((self.controller.state() or {}).get("drawn") or [])]
+        self.gate_device_facts()
+        identity = self.gate_asset_identity()
+        stub = str(os.environ.get("ATREEVIEWER_RENDERER") or "").strip().lower()
+        records = []
+        for recipe in GATE_RECIPES:
+            records.append(self.gate_stage(recipe))
+        after = self.gate_device_facts("device_after")
+        # The relation the two recipes exist to establish: a bigger draw set has to put *more* of
+        # the asset on the same 640x480 surface, or the second frame proves nothing about the draw
+        # book beyond what the first already proved.  Measured on this tree, tier D: levels 111 ->
+        # 285 and coverage 0.04289 -> 0.04839 going from one node to sixty-four.  A stage that never
+        # produced a frame is refused by its own recipe check, so this one stays silent rather than
+        # failing twice.
+        by_recipe = {str(item["recipe"]): item for item in records}
+        pair = [by_recipe.get("R0"), by_recipe.get("R64")]
+        if all(item is not None and (item.get("frames") or {}).get("warm") for item in pair):
+            small, big = pair[0]["frames"]["warm"], pair[1]["frames"]["warm"]
+            gate["variety"] = {"levels": [small.get("foreground_levels"),
+                                          big.get("foreground_levels")],
+                               "coverage": [small.get("coverage"), big.get("coverage")],
+                               "items": [pair[0].get("items"), pair[1].get("items")]}
+            self.gate_check(
+                "12 gate pixel variety scales with the draw set",
+                int(big.get("foreground_levels") or 0) > int(small.get("foreground_levels") or 0)
+                and float(big.get("coverage") or 0.0) >= float(small.get("coverage") or 0.0),
+                "levels %r and coverage %r going from items %r to items %r at %dx%d"
+                % (gate["variety"]["levels"], gate["variety"]["coverage"],
+                   pair[0].get("items"), pair[1].get("items"),
+                   GATE_FRAME_SIZE[0], GATE_FRAME_SIZE[1]))
+        gate["stub_frames"] = [str(item["recipe"]) for item in records if stub == "stub"]
+        if stub == "stub":
+            self.gate_refuse("lane", "device",
+                             "ATREEVIEWER_RENDERER=%s: a placeholder frame cannot sign off a GPU "
+                             "stage" % stub)
+        evictions = after.get("geometry_evictions")
+        live = after.get("geometry_live_bytes")
+        cap = after.get("geometry_max_bytes")
+        live_before = (gate.get("device") or {}).get("geometry_live_bytes")
+        evict_before = (gate.get("device") or {}).get("geometry_evictions")
+        # Measured, not assumed: the lane's own two reads of ``metrics()`` (the frame reply
+        # publishes no cache counters at all, so this is the only geometry door there is).  In a
+        # full four tier run the pair is identical -- A 963 289 300, B 881 867 700, C 398 049 016, D
+        # 345 716 068 -- because the wide frame step has already made these representations
+        # resident.  It is not a law of the lane: run it with fewer steps before it (``--only
+        # 01,02,12``, cache/w5_smoke/A6) and tier A's 64-node recipe costs 573 156 624 resident
+        # bytes from a cold cache, which is the figure docs/review/w3_gate.md 3.4 measured.  What the
+        # pair proves either way is the eviction counter: 0 at both reads.
+        gate["geometry"] = {"before": live_before, "after": live, "cap": cap,
+                            "evictions_before": evict_before, "evictions_after": evictions,
+                            "delta": (live - live_before) if isinstance(live, int)
+                            and isinstance(live_before, int) else None}
+        self.check("12 gate geometry evicted nothing while its frames were drawn",
+                   evictions == 0 and evict_before == 0 and live is not None,
+                   "evictions %r then %r, live bytes %r then %r (delta %r) of reported cap %r"
+                   % (evict_before, evictions, live_before, live, gate["geometry"]["delta"], cap),
+                   drift=True)
+        self.check("12 gate geometry stayed under the shipped cache ceiling",
+                   live is not None and isinstance(cap, int) and cap > 0 and live <= cap,
+                   "live %r of geometry_max_bytes %r (%s of it)"
+                   % (live, cap, "%.1f%%" % (100.0 * live / cap)
+                      if isinstance(live, int) and isinstance(cap, int) and cap else "unreadable"),
+                   drift=True)
+        if isinstance(live, int) and isinstance(cap, int) and cap:
+            fraction = 100.0 * live / cap
+            if live > GATE_MAX_LIVE_GEOMETRY_BYTES:
+                # Named out loud instead of forgiven: the spec's 75 per cent line is crossed, and a
+                # reader of a green run should still see the number and who put it there.  In a full
+                # run the lane's own delta is 0 (the wide frame made these rows resident first), so
+                # the level is this tool's draw set rather than a product regression -- but the
+                # sentence says which of the two it found, because that is the part worth reading.
+                self.note("gpu gate: %d bytes resident at the end of the lane is %.1f per cent of "
+                          "the shipped geometry cap, past the 75 per cent line of docs/review/"
+                          "w3_gate.md 3.4; this lane added %r bytes of it and evicted %r, so the "
+                          "level is %s and the line is a ruling question about the acceptance draw "
+                          "set rather than a product failure"
+                          % (live, fraction, gate["geometry"]["delta"], evictions,
+                             "this tool's own earlier steps"
+                             if not gate["geometry"]["delta"] else "partly the gate recipe itself"))
+        # ``archive_before`` is taken inside this lane, so what the pair proves is the narrow claim
+        # the spec makes: *this step* wrote no reference.  ``--update-baseline`` re-cuts the archive
+        # from the shot steps, which run before this lane, so a mode that is allowed to re-archive
+        # must not be failed for the state of the directory; the re-cut of a pending id and the
+        # refusal of a withdrawn one are step 90's assertions and stay there.
+        gate["archive_after"] = _archive_fingerprint(self.baseline_dir)
+        moved = [name for name in gate["archive_after"]
+                 if gate["archive_before"].get(name) != gate["archive_after"][name]]
+        gate["archive_untouched"] = not moved
+        state = self.manifest["pixel_baseline"]
+        recut = sorted(str(row.get("id")) for row in (state.get("pending_archived") or [])
+                       if isinstance(row, dict))
+        self.check("12 gate wrote no reference into the pixel archive",
+                   gate["archive_untouched"],
+                   "%d archive files, changed by this lane %r (mode %s; this run re-cut %r, which "
+                   "is what step 90 asserts on)"
+                   % (len(gate["archive_after"]), moved[:4],
+                      "update-baseline" if self.args.update_baseline else "compare", recut[:6]))
+        # Give the session its draw book back and force a frame, so the teardown sees the state the
+        # rest of the run built rather than the gate's last recipe.
+        restored = ""
+        try:
+            self.controller.undraw_nodes([], everything=True)
+            if drawn_before:
+                self.controller.draw_nodes(drawn_before)
+            now = [int(node) for node in ((self.controller.state() or {}).get("drawn") or [])]
+            self.ensure_frame()
+            restored = ("restored %d of %d drawn nodes" % (len(now), len(drawn_before))
+                        if sorted(now) == sorted(drawn_before)
+                        else "restore differs: %d nodes before, %d after (%r)"
+                             % (len(drawn_before), len(now),
+                                sorted(set(drawn_before) - set(now))[:6]))
+            gate["drawn_restored"] = sorted(now)[:8]
+        except Exception as exc:
+            restored = "restore failed: %s" % _ascii("%s: %s" % (type(exc).__name__, exc))[:120]
+        gate["restored"] = restored
+        failures = [name for item in records for name in (item.get("failures") or [])]
+        gate["elapsed_s"] = round(time.monotonic() - started, 2)
+        gate["refusal_count"] = len(gate.get("refusals") or [])
+        gate["signed_off"] = bool(records) and not failures and not gate.get("stub_frames") \
+            and bool(environment.get("visible_desktop")) and not self.args.allow_offscreen
+        gate["reason"] = ("%s; %d stages of %d frames, %d refusals, %s, asset %s %d bytes, "
+                          "%d checks used in %.2f s"
+                          % ("signed off" if gate["signed_off"] else
+                             "not signed off (%s)" % (failures or "see refusals"),
+                             len(records), len(records) * 2, gate["refusal_count"],
+                             restored, identity.get("tier"), int(identity.get("bytes") or 0),
+                             len(failures), gate["elapsed_s"]))
+        print("gate summary %s  %s" % ("PASS" if gate["signed_off"] else "FAIL",
+                                       gate["reason"][:150]))
+
     def run(self) -> int:
         code = self.start()
         if code != EXIT_OK:
@@ -5630,6 +6485,18 @@ class Capture:
                   % (len(failed_checks),
                      ", ".join(str(item["name"])
                                for item in failed_checks[:8])))
+            # Two different answers, and an operator used to get one code for both.  A step that
+            # raised, a step that is missing, or a debt row that was never measured is a broken
+            # capture: 6. Nothing crashed and the only assertions that failed are ceilings on the
+            # picture or the device is a drift: 7.  ``errors`` is checked as well as ``failed``
+            # because an error recorded outside the step loop must not read as a moved picture.
+            drift_only = (all(item.get("drift") for item in failed_checks)
+                          and not self.manifest["errors"])
+            if drift_only:
+                print("visual_acceptance: exit %d -- the picture or the gate ceiling moved, nothing "
+                      "crashed (%d failed checks, errors %d)"
+                      % (EXIT_BASELINE_DRIFT, len(failed_checks), len(self.manifest["errors"])))
+                return EXIT_BASELINE_DRIFT
             return EXIT_CAPTURE_FAILED
         return EXIT_OK
 
