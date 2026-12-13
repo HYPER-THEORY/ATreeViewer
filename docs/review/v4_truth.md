@@ -19,14 +19,14 @@ Where this document and the viewer disagree, one of them is wrong and this docum
 * the guard is load-bearing: the round-1 unmasked expression popcounts 0xDEADBEEF's reversal to 35 bits where the true value is 24, which is how brick `num_voxels` stopped matching.
 * `rev32(0) == 0` and `rev32(1) == 0x80000000`, so the mask words are bit-reversed wholesale, not byte-reversed.
 * `sigma_max` (closed-form eigenvalues of the Gram matrix) reproduces 5 hand-checked singular values, including a shear and a rotation, to 1e-9, so the non-uniform-scale measurements below are not an artefact of the eigensolver.
-* Two defects were found in **this** script while writing it and are recorded here so the numbers are not read as if they had always been right. (a) The mesh-cluster fields at `PackedCluster` +20 are `num_verts, pos_off, num_tris, idx_off`, and an earlier draft unpacked three ints from +24, silently using `num_tris` as the vertex count; per part the sums then exceeded `counts[mesh_positions]` (asset D: 213076 against 151558) and the scans ran past their own arrays, inventing 'leaf box clips the geometry 1181/1181'. `part_verts` now reads all four words and asserts `pos_off + num_verts <= counts[mesh_positions]`. (b) 'unreferenced clusters' was computed against mesh reps and internal singletons only, ignoring the leaf ladders, and reported a phantom 76 per asset; the definition now walks every span of every node.
+* Two defects were found in **this** script while writing it and are recorded here so the numbers are not read as if they had always been right. (a) The mesh-row fields at `PackedCluster` +20 are `num_verts, pos_off, num_tris, idx_off`, and an earlier draft unpacked three ints from +24, silently using `num_tris` as the vertex count; per source mesh the sums then exceeded `counts[mesh_positions]` (asset D: 213076 against 151558) and the scans ran past their own arrays, inventing 'leaf box clips the geometry 1181/1181'. `part_verts` now reads all four words and asserts `pos_off + num_verts <= counts[mesh_positions]`. (b) 'unreferenced rows' was computed against mesh reps and internal singletons only, ignoring the leaf ladders, and reported a phantom 76 per asset; the definition now walks every span of every node.
 * Records are keyed by `str(Path.resolve())`, not `Path.name`: the round-1 probe's v4 directory and its `2026.6.5/` v3 archive held the same four file names, and a name-keyed dict mixed the v3 payload into the v4 pass without raising anything. The archive is still on disk one level down (section 13 measures it), and this script's `glob("*.atree")` is deliberately non-recursive so it never sees it; `load` also asserts `format == 4`, so a v3 file cannot be decoded with v4 offsets at all.
 * `NormalBytes` is the constant 4; `normal_bits // 8` is 1 for these assets and would shift every attribute offset.
 * Slicing returns `(offset, count, byte_length)`; the round-1 probe divided a count by 12 twice and reported phantom out-of-range errors.
-* Array offsets are **cumulative**, not `index * element_size`: the name table is element 0 and 108 bytes of names sit before `instances`. A probe that computed `nbase = instances * 52` reads node records 108 bytes late and returns noise that still looks like a census. The offsets used here are clusters=276508, instances=108, nodes=61520, voxel_cluster_indices=240956 for the first asset, and the array order is the declaration order in `AssemblyTreeDefinitions.h`: material_names, instances, nodes, voxel_cluster_indices, clusters, material_ranges, decode, mesh_positions, mesh_triangles, mesh_material_indices, bricks, part_instance_ranges.
-* **The round-2 baseline describes a different bake of these files, and this run does not reproduce its numbers.** The bytes under the same four paths were replaced between the two runs, and the filesystem dates say so: the last writes here are Tree_Yoshino_Cherry_01_A.atree 2026-12-13 15:51:49, Tree_Yoshino_Cherry_01_B.atree 2026-12-13 15:59:32, Tree_Yoshino_Cherry_01_C.atree 2026-12-13 16:05:36, Tree_Yoshino_Cherry_01_D.atree 2026-12-13 16:07:40, the round-2 document recorded file sizes 66397859, 64016143, 11518886, 7663326 for those same paths, and no `.atree` in the workspace has any of those sizes now (the only other set is the `2026.6.5/` v3 archive of section 13, which is a different format and a different size again). A run made after those writes could only have recorded the current sizes, so the round-2 run read the files before them; round 2 branched from `4d19774`, committed 14:35:50, so its read window is 14:35:50 to before the first of the times above, and the bytes it measured are gone from this workspace and cannot be re-checked. The tree is the same (`instances` and `nodes` are unchanged: 1181/2361, 787/1573, 618/1235, 146/291), the *ladders* are not: every part baked shallower, so the `voxel_cluster_indices` table, the cluster count and the brick count all moved together. Section 4a counts entries in that table, and `MAX_MIPS` follows from it. The round-2 figure 13549 summed consistently against *its* header `vci`, which no file here has; on the bytes in the repo now the equation holds with the values in the table. Nothing about the old run was a mis-parse - it was stale, and the old document carried no file hash, so nothing could prove it. Section 2 now pins the exact bytes with a per-file sha256, mtime and size, and section 11 turns the equation into a hard guard. The old numbers are quoted here once, as history: file bytes 66397859/64016143/11518886/7663326, vci 13549/8803/6511/1504, clusters 1263/869/649/177, bricks 442037/395080/105922/51149, census max 13/13/10/10, coarse-end ties 416/318/264/27. The example rows in the old section 5 (clusters 71/72 at error 0.008521 with 732/568 voxels, identical on all four assets) describe clusters that do not exist in this file: cluster 71 is 0.013901 and cluster 72 is 0.011553 here. Anyone holding a number from the round-2 document must re-read it from this run.
+* Array offsets are **cumulative**, not `index * element_size`: the name table is element 0 and 108 bytes of names sit before `instances`. A probe that computed `nbase = instances * 52` reads node records 108 bytes late and returns noise that still looks like a census. The offsets used here are instances=108, nodes=61520, representations=276508, voxel_representation_indices=240956 for the first asset, and the array order is the declaration order in `AssemblyTreeDefinitions.h`: material_names, instances, nodes, voxel_cluster_indices, clusters, material_ranges, decode, mesh_positions, mesh_triangles, mesh_material_indices, bricks, part_instance_ranges.
+* **The round-2 baseline describes a different bake of these files, and this run does not reproduce its numbers.** The bytes under the same four paths were replaced between the two runs, and the filesystem dates say so: the last writes here are Tree_Yoshino_Cherry_01_A.atree 2026-12-13 15:51:49, Tree_Yoshino_Cherry_01_B.atree 2026-12-13 15:59:32, Tree_Yoshino_Cherry_01_C.atree 2026-12-13 16:05:36, Tree_Yoshino_Cherry_01_D.atree 2026-12-13 16:07:40, the round-2 document recorded file sizes 66397859, 64016143, 11518886, 7663326 for those same paths, and no `.atree` in the workspace has any of those sizes now (the only other set is the `2026.6.5/` v3 archive of section 13, which is a different format and a different size again). A run made after those writes could only have recorded the current sizes, so the round-2 run read the files before them; round 2 branched from `4d19774`, committed 14:35:50, so its read window is 14:35:50 to before the first of the times above, and the bytes it measured are gone from this workspace and cannot be re-checked. The tree is the same (`instances` and `nodes` are unchanged: 1181/2361, 787/1573, 618/1235, 146/291), the *ladders* are not: every source mesh baked shallower, so the `voxel_representation_indices` table, the representation count and the brick count all moved together. Section 4a counts entries in that table, and `MAX_MIPS` follows from it. The round-2 figure 13549 summed consistently against *its* header `vci`, which no file here has; on the bytes in the repo now the equation holds with the values in the table. Nothing about the old run was a mis-parse - it was stale, and the old document carried no file hash, so nothing could prove it. Section 2 now pins the exact bytes with a per-file sha256, mtime and size, and section 11 turns the equation into a hard guard. The old numbers are quoted here once, as history: file bytes 66397859/64016143/11518886/7663326, vci 13549/8803/6511/1504, reps 1263/869/649/177, bricks 442037/395080/105922/51149, census max 13/13/10/10, coarse-end ties 416/318/264/27. The example rows in the old section 5 (rows 71/72 at error 0.008521 with 732/568 voxels, identical on all four assets) describe rows that do not exist in this file: row 71 is 0.013901 and row 72 is 0.011553 here. Anyone holding a number from the round-2 document must re-read it from this run.
 * Each asset is re-read here and independently asserted: `magic == ATRE`, `container == 2`, `format == 4`, LZ4 frame magic at `168`, and `sum(counts * element_size) == payload_size == len(decompressed)`. A run that prints this document passed all of those.
-* Vertex/bounds checks are interval-filtered (section 9): an instance is 'clean' only when the exact affine image of its part's bounding box is inside the header box, otherwise every one of its vertices is tested. So a zero is a proof, not a sample. The same filtering is applied to the LOD-sphere check, and `sigma_max` is validated against a direct grid maximisation before any asset is opened.
+* Vertex/bounds checks are interval-filtered (section 9): an instance is 'clean' only when the exact affine image of its source mesh's bounding box is inside the header box, otherwise every one of its vertices is tested. So a zero is a proof, not a sample. The same filtering is applied to the LOD-sphere check, and `sigma_max` is validated against a direct grid maximisation before any asset is opened.
 
 ## 1. Offsets this document reads
 
@@ -53,7 +53,7 @@ Where this document and the viewer disagree, one of them is wrong and this docum
 
 ## 2. Header facts
 
-| asset | cont | fmt | flags | file bytes | payload_size | names | instances | nodes | vci | clusters | mat_rng | decode | bricks | nmat | mask | nrm_bits/prec | uv/tex | tan/col | rays/ndf/op |
+| asset | cont | fmt | flags | file bytes | payload_size | names | instances | nodes | vci | reps | mat_rng | decode | bricks | nmat | mask | nrm_bits/prec | uv/tex | tan/col | rays/ndf/op |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | Tree_Yoshino_Cherry_01_A.atree | 2 | 4 | 1 | 56686507 | 75679092 | 108B | 1181 | 2361 | 8888 | 1236 | 2472 | 1236 | 299451 | 2 | 0x3 | 8/-1 | 16/1 | 0/0 | 64/1/0 |
 | Tree_Yoshino_Cherry_01_B.atree | 2 | 4 | 1 | 54330066 | 72576144 | 108B | 787 | 1573 | 5656 | 842 | 1684 | 842 | 253500 | 2 | 0x3 | 8/-1 | 16/1 | 0/0 | 64/1/0 |
@@ -97,8 +97,8 @@ The assets differ in their material name table, 2 entries: `/Tree_Yoshino_Cherry
 
 Two different quantities are counted, and conflating them is the trap this section exists to close:
 
-* **(a) node span** - the interval `voxel_cluster_indices[voxel_index_offset, +voxel_index_count)` that one node names. This is what a viewer walks at runtime, so it is the only thing that can size `MAX_MIPS`.
-* **(b) part ladder** - the run of voxel cluster records the *cluster array* stores immediately after a part's mesh cluster, bounded by the next mesh cluster. It is a property of the bake, not of any node, and for the last part it is not even bounded by the cluster table alone (the internal nodes' single clusters follow it with nothing to separate them; only the node table says where they start).
+* **(a) node span** - the interval `voxel_representation_indices[voxel_index_offset, +voxel_index_count)` that one node names. This is what a viewer walks at runtime, so it is the only thing that can size `MAX_MIPS`.
+* **(b) source-mesh ladder** - the run of voxel representation records the *representation array* stores immediately after a source mesh's mesh row, bounded by the next mesh row. It is a property of the bake, not of any node, and for the last source mesh it is not even bounded by the representation table alone (the internal nodes' single rows follow it with nothing to separate them; only the node table says where they start).
 
 ### (a) node spans
 
@@ -109,11 +109,11 @@ Two different quantities are counted, and conflating them is the trap this secti
 | Tree_Yoshino_Cherry_01_C.atree | 618 | 617 | {1: 617, 5: 286, 6: 332} | 4039 | 4039 | 6 | {1: 617} |
 | Tree_Yoshino_Cherry_01_D.atree | 146 | 145 | {1: 145, 5: 101, 6: 45} | 920 | 920 | 6 | {1: 145} |
 
-The two middle columns are the equation the census has to satisfy: `sum(voxel_index_count)` must equal the length of the `voxel_cluster_indices` table. It does on all four assets (A 8888, B 5656, C 4039, D 920 against table lengths 8888, 5656, 4039, 920). Over the same interval, entries claimed more than once: A 0, B 0, C 0, D 0; never-claimed entries: A 0, B 0, C 0, D 0. So each table slot belongs to exactly one node, which is what proves `voxel_index_count` is being read from the right field.
+The two middle columns are the equation the census has to satisfy: `sum(voxel_index_count)` must equal the length of the `voxel_representation_indices` table. It does on all four assets (A 8888, B 5656, C 4039, D 920 against table lengths 8888, 5656, 4039, 920). Over the same interval, entries claimed more than once: A 0, B 0, C 0, D 0; never-claimed entries: A 0, B 0, C 0, D 0. So each table slot belongs to exactly one node, which is what proves `voxel_index_count` is being read from the right field.
 
-### (b) part ladders, read off the cluster array
+### (b) source-mesh ladders, read off the representation array
 
-| asset | mesh rep | ladder bound | cluster run | length (b) | leaf span length (a) | (a) == (b) |
+| asset | mesh rep | ladder bound | row run | length (b) | leaf span length (a) | (a) == (b) |
 |---|---|---|---|---|---|---|
 | A | 0 | next mesh rep | 1..9 (9) | 9 | 9 | yes |
 | A | 10 | next mesh rep | 11..18 (8) | 8 | 8 | yes |
@@ -136,14 +136,14 @@ The two middle columns are the equation the census has to satisfy: `sum(voxel_in
 | D | 7 | next mesh rep | 8..13 (6) | 6 | 6 | yes |
 | D | 14 | internal tail (needs nodes) | 15..19 (5) | 5 | 5 | yes |
 
-**Maxima: node span (a) = 9 across all four assets, part ladder (b) = 9.** They agree: on every part of every asset, the leaf span is exactly the whole cluster-array ladder (parts where it is not: 0). `MAX_MIPS` must be at least 9; per-asset maxima are A=9, B=9, C=6, D=6 for (a) and A=9, B=9, C=6, D=6 for (b). The format itself promises no bound: `voxel_index_count` is a `u32`.
+**Maxima: node span (a) = 9 across all four assets, source-mesh ladder (b) = 9.** They agree: on every source mesh of every asset, the leaf span is exactly the whole representation-array ladder (source meshes where it is not: 0). `MAX_MIPS` must be at least 9; per-asset maxima are A=9, B=9, C=6, D=6 for (a) and A=9, B=9, C=6, D=6 for (b). The format itself promises no bound: `voxel_index_count` is a `u32`.
 
 Two structural facts fall out of the census, both needed by the model layer:
 
 * **Every internal node, the root included, carries exactly one voxel level** (internal-node census, last column). The round-1 reading of the v3 layout was three on the root; the archive is on disk but this run reads only its header (section 13), so only the v4 half of that contrast is reproducible here. Any root special-case, or any code that finds "the multi-level nodes" by testing `count > 1`, now selects only leaves - and silently mis-ranks the root if it was written around v3.
-* **Every leaf carries its part's whole ladder** - measured, not assumed: the leaf span equals the cluster-array run in every part of every asset (table (b) above). Leaves are the only multi-level nodes, and all leaves of one part store the identical span (section 6), so a leaf's level count is a property of the part, and the number of *distinct* ladders is the number of parts, not the number of leaves.
+* **Every leaf carries its source mesh's whole ladder** - measured, not assumed: the leaf span equals the representation-array run in every source mesh of every asset (table (b) above). Leaves are the only multi-level nodes, and all leaves of one source mesh store the identical span (section 6), so a leaf's level count is a property of the source mesh, and the number of *distinct* ladders is the number of source meshes, not the number of leaves.
 
-Duplicate `lod_error` values *within one ladder* (statistic (b), independent of any node): 2 of the 20 part ladders in this bake contain one. Measured shape: run lengths [2], runs per ladder [1], and the run reaches the coarse end (`span[-1]`) in 2 of 2 tied ladders: A/part0: 9 levels, tail indices [7, 8] share error 0.025890 (run of 2), B/part0: 9 levels, tail indices [7, 8] share error 0.025890 (run of 2). A level count derived from a ladder is a count of levels, not of distinct error values.
+Duplicate `lod_error` values *within one ladder* (statistic (b), independent of any node): 2 of the 20 source-mesh ladders in this bake contain one. Measured shape: run lengths [2], runs per ladder [1], and the run reaches the coarse end (`span[-1]`) in 2 of 2 tied ladders: A mesh-row 0: 9 levels, tail indices [7, 8] share error 0.025890 (run of 2), B mesh-row 0: 9 levels, tail indices [7, 8] share error 0.025890 (run of 2). A level count derived from a ladder is a count of levels, not of distinct error values.
 
 ## 5. Value rule vs positional rule
 
@@ -156,15 +156,15 @@ Value rule: `coarsest = index of the first entry equal to max(span)`, `finest = 
 | Tree_Yoshino_Cherry_01_C.atree | 0 | 0 | 0 | **0** | 0 |
 | Tree_Yoshino_Cherry_01_D.atree | 0 | 0 | 0 | **0** | 0 |
 
-**Yes - the coarse-end tie survives the re-bake, and where it survives the two rules still select different representations.** 95 of 5460 nodes (1.7%) carry a duplicate coarse-end value (A 94, B 1, C 0, D 0). The nodes where the two rules pick different LOD indices number 95 (A 94, B 1, C 0, D 0); the two counts are equal, which is only possible when every tie is a trailing pair, so value-rule and positional-rule disagree on every tied node and on no others. A viewer that ranks levels by value selects the first occurrence of the maximum, the positional one selects `span[-1]`: different cluster index, different voxel count, different brick count. Which part causes it is a ladder-level (statistic (b)) fact: A part 0: levels 7..8 of 9 share error 0.025890; B part 0: levels 7..8 of 9 share error 0.025890. Per asset the node-level tie count equals the number of leaves of the tied part(s): A ties 94 vs tied-part leaves 94 -> equal, B ties 1 vs tied-part leaves 1 -> equal, C ties 0 vs tied-part leaves 0 -> equal, D ties 0 vs tied-part leaves 0 -> equal. An asset whose ladders are all strictly decreasing shows 0 ties and 0 disagreements, so this is a property of the ladder content, not of the decode.
+**Yes - the coarse-end tie survives the re-bake, and where it survives the two rules still select different representations.** 95 of 5460 nodes (1.7%) carry a duplicate coarse-end value (A 94, B 1, C 0, D 0). The nodes where the two rules pick different LOD indices number 95 (A 94, B 1, C 0, D 0); the two counts are equal, which is only possible when every tie is a trailing pair, so value-rule and positional-rule disagree on every tied node and on no others. A viewer that ranks levels by value selects the first occurrence of the maximum, the positional one selects `span[-1]`: different representation index, different voxel count, different brick count. Which source mesh causes it is a ladder-level (statistic (b)) fact: A mesh-row 0: levels 7..8 of 9 share error 0.025890; B mesh-row 0: levels 7..8 of 9 share error 0.025890. Per asset the node-level tie count equals the number of leaves of the tied source mesh(es): A ties 94 vs tied-mesh leaves 94 -> equal, B ties 1 vs tied-mesh leaves 1 -> equal, C ties 0 vs tied-mesh leaves 0 -> equal, D ties 0 vs tied-mesh leaves 0 -> equal. An asset whose ladders are all strictly decreasing shows 0 ties and 0 disagreements, so this is a property of the ladder content, not of the decode.
 
 Measured shape of the ties: trailing equal-value run lengths {2: 95} - a run of exactly 2 on 95 spans and never longer, which is why the two rule outcomes are always 1 apart and the positional pick is never more than one level off. Redundant entries (span length minus distinct values, summed over every node) total 95, and every one of them (95) is the second element of a trailing coarse pair; 0 spans hold a duplicate that is not part of a trailing run; 0 spans duplicate something other than the maximum. The fine end is unique on every node (0 ties out of 5460), so `span[0]` is unambiguous and the coarse end is the only place the two rules diverge.
 
-The two tied entries are **not the same representation** - two different clusters that happen to carry the same error. Over all 95 tied spans the later cluster has strictly fewer voxels in 95 cases, the same count in 0, more in 0; the earlier cluster of a tied pair holds 661 voxels and the later one 472, so the positional pick is always the cheaper of the two.
+The two tied entries are **not the same representation** - two different rows that happen to carry the same error. Over all 95 tied spans the later row has strictly fewer voxels in 95 cases, the same count in 0, more in 0; the earlier row of a tied pair holds 661 voxels and the later one 472, so the positional pick is always the cheaper of the two.
 
-Example 1 - the whole ladder of that part, read straight off the cluster array (statistic (b), no node involved). Tree_Yoshino_Cherry_01_A.atree, mesh rep 0, span 1..9 (9):
+Example 1 - the whole ladder of that source mesh, read straight off the representation array (statistic (b), no node involved). Tree_Yoshino_Cherry_01_A.atree, mesh rep 0, span 1..9 (9):
 
-| LOD index (position) | cluster | lod_error | num_voxels | num_bricks |
+| LOD index (position) | row | lod_error | num_voxels | num_bricks |
 |---|---|---|---|---|
 | 0 | 1 | 0.001795 | 221829 | 35592 |
 | 1 | 2 | 0.002628 | 94828 | 15627 |
@@ -176,9 +176,9 @@ Example 1 - the whole ladder of that part, read straight off the cluster array (
 | 7 | 8 | 0.025890 | 661 | 140 |
 | 8 | 9 | 0.025890 | 472 | 111 |
 
-Example 2 - the same part through one leaf's own span record (statistic (a)); `voxel_index_offset`/`_count` at byte 68/72, so these are the rows a decoder actually walks. All 94 leaves of the part share the span, so the two examples are the same 9 clusters seen two ways:
+Example 2 - the same source mesh through one leaf's own span record (statistic (a)); `voxel_index_offset`/`_count` at byte 68/72, so these are the rows a decoder actually walks. All 94 leaves of that source mesh share the span, so the two examples are the same 9 rows seen two ways:
 
-| node | mesh rep | LOD index | cluster | lod_error | num_voxels | num_bricks |
+| node | mesh rep | LOD index | row | lod_error | num_voxels | num_bricks |
 |---|---|---|---|---|---|---|
 | 55 | 0 | 0 | 1 | 0.001795 | 221829 | 35592 |
 | 55 | 0 | 1 | 2 | 0.002628 | 94828 | 15627 |
@@ -190,15 +190,15 @@ Example 2 - the same part through one leaf's own span record (statistic (a)); `v
 | 55 | 0 | 7 | 8 | 0.025890 | 661 | 140 |
 | 55 | 0 | 8 | 9 | 0.025890 | 472 | 111 |
 
-The only duplicate error value in that ladder is (0.025890), shared by LOD indices 7 and 8. The value rule takes the first, the positional rule the last, so on every leaf of A/part0 the two rules name clusters 8 and 9 - 661 vs 472 voxels, 140 vs 111 bricks - while printing the same error.
+The only duplicate error value in that ladder is (0.025890), shared by LOD indices 7 and 8. The value rule takes the first, the positional rule the last, so on every leaf of A mesh-row 0 the two rules name rows 8 and 9 - 661 vs 472 voxels, 140 vs 111 bricks - while printing the same error.
 
 Consequences for the wave: an error value is **not** a key. Anything that maps `lod_error -> level` (a dict, a bisect, a rank derived from the value, a cache key, a label) collapses the two levels into one on those nodes. Rank must be the position in the stored span, and any sort keyed on the error must be stable. `span[-1]` happens to be the cheaper tied level, while the value rule asks for the first, so the two rules differ in identity and memory cost even though the displayed error is the same number.
 
 Two more facts the truth table has to carry, both from this bake:
 
-* `MAX_MIPS` is sized from statistic (a), and (a) counts **levels**, not distinct error values: anything that sizes an array by the number of different `lod_error`s it sees in a ladder is one short on the tied parts. Both maxima are in section 4: node-span maximum (a) A=9, B=9, C=6, D=6 versus ladder maximum (b) A=9, B=9, C=6, D=6, giving MAX_MIPS >= 9. The tie changes the *identity* of the top level on 95 nodes, not the array size.
-* Nodes in one part share one span exactly: inconsistent parts 0 across 20 parts, so the ladder is a per-part table with a per-node pointer into it, not a per-node allocation.
-* Ladder content is shared *between* assets in this bake, and that is a bake artifact, not a format fact: the 20 parts across the four files collapse to 10 distinct (span, error) ladders, and 10 of those ladders appear in more than one asset (e.g. 7 levels in A/B; 5 levels in A/B; 6 levels in A/B). Within a single file the parts already differ in ladder length (section 4b), so a decode path that caches "the" ladder globally will work on this data and be wrong on the next bake. Key any cache on the span, not on the asset or the part index.
+* `MAX_MIPS` is sized from statistic (a), and (a) counts **levels**, not distinct error values: anything that sizes an array by the number of different `lod_error`s it sees in a ladder is one short on the tied source meshes. Both maxima are in section 4: node-span maximum (a) A=9, B=9, C=6, D=6 versus ladder maximum (b) A=9, B=9, C=6, D=6, giving MAX_MIPS >= 9. The tie changes the *identity* of the top level on 95 nodes, not the array size.
+* Nodes of one source mesh share one span exactly: inconsistent groups 0 across 20 source meshes, so the ladder is a per-source-mesh table with a per-node pointer into it, not a per-node allocation.
+* Ladder content is shared *between* assets in this bake, and that is a bake artifact, not a format fact: the 20 source meshes across the four files collapse to 10 distinct (span, error) ladders, and 10 of those ladders appear in more than one asset (e.g. 7 levels in A/B; 5 levels in A/B; 6 levels in A/B). Within a single file the source meshes already differ in ladder length (section 4b), so a decode path that caches "the" ladder globally will work on this data and be wrong on the next bake. Key any cache on the span, not on the asset or the source mesh.
 
 * Tree_Yoshino_Cherry_01_A.atree: 94 nodes, first ones: 55, 57-58, 125, 161, 170, 198, 232, 234, 241, 257-258 ... (85 ranges total)
 * Tree_Yoshino_Cherry_01_B.atree: 1 nodes, first ones: 1432
@@ -209,7 +209,7 @@ A node's span and error tuple determine its length, both tie classes, and both r
 
 ### Tree_Yoshino_Cherry_01_A.atree
 
-| mesh rep | span (cluster indices) | level count | lod_error tuple (fine -> coarse) | nodes | coarsest value/pos | finest value/pos |
+| mesh rep | span (representation ids) | level count | lod_error tuple (fine -> coarse) | nodes | coarsest value/pos | finest value/pos |
 |---|---|---|---|---|---|---|
 | 36 | 37..42 (6) | 6 | (0.001741, 0.002548, 0.003731, 0.005463, 0.007998, 0.009677) | 260 | 5/5 | 0/0 |
 | 50 | 51..55 (5) | 5 | (0.001627, 0.002382, 0.003488, 0.005107, 0.006797) | 251 | 4/4 | 0/0 |
@@ -224,7 +224,7 @@ Single-level error values, ascending: 0.016111, 0.025509, 0.013141, 0.010657, 0.
 
 ### Tree_Yoshino_Cherry_01_B.atree
 
-| mesh rep | span (cluster indices) | level count | lod_error tuple (fine -> coarse) | nodes | coarsest value/pos | finest value/pos |
+| mesh rep | span (representation ids) | level count | lod_error tuple (fine -> coarse) | nodes | coarsest value/pos | finest value/pos |
 |---|---|---|---|---|---|---|
 | 36 | 37..42 (6) | 6 | (0.001741, 0.002548, 0.003731, 0.005463, 0.007998, 0.009677) | 209 | 5/5 | 0/0 |
 | 43 | 44..49 (6) | 6 | (0.001757, 0.002573, 0.003767, 0.005515, 0.008074, 0.008881) | 204 | 5/5 | 0/0 |
@@ -239,7 +239,7 @@ Single-level error values, ascending: 0.008947, 0.010733, 0.012681, 0.009222, 0.
 
 ### Tree_Yoshino_Cherry_01_C.atree
 
-| mesh rep | span (cluster indices) | level count | lod_error tuple (fine -> coarse) | nodes | coarsest value/pos | finest value/pos |
+| mesh rep | span (representation ids) | level count | lod_error tuple (fine -> coarse) | nodes | coarsest value/pos | finest value/pos |
 |---|---|---|---|---|---|---|
 | 14 | 15..19 (5) | 5 | (0.001627, 0.002382, 0.003488, 0.005107, 0.006797) | 286 | 4/4 | 0/0 |
 | 7 | 8..13 (6) | 6 | (0.001757, 0.002573, 0.003767, 0.005515, 0.008074, 0.008881) | 264 | 5/5 | 0/0 |
@@ -250,7 +250,7 @@ Single-level error values, ascending: 0.007739, 0.008798, 0.008996, 0.009295, 0.
 
 ### Tree_Yoshino_Cherry_01_D.atree
 
-| mesh rep | span (cluster indices) | level count | lod_error tuple (fine -> coarse) | nodes | coarsest value/pos | finest value/pos |
+| mesh rep | span (representation ids) | level count | lod_error tuple (fine -> coarse) | nodes | coarsest value/pos | finest value/pos |
 |---|---|---|---|---|---|---|
 | 14 | 15..19 (5) | 5 | (0.001627, 0.002382, 0.003488, 0.005107, 0.006797) | 101 | 4/4 | 0/0 |
 | 7 | 8..13 (6) | 6 | (0.001757, 0.002573, 0.003767, 0.005515, 0.008074, 0.008881) | 27 | 5/5 | 0/0 |
@@ -278,16 +278,16 @@ Measured properties, all four assets, zero exceptions:
 
 Rebuilt from `PackedNode.instance_index` (60) and `PackedNode.mesh_index` (64) only. `part_index` does not exist in v4.
 
-| asset | instances | leaves | leaves without an instance | instances with no owner | with > 1 owner | distinct mesh reps | mesh clusters by `flags` bit 0 |
+| asset | instances | leaves | leaves without an instance | instances with no owner | with > 1 owner | distinct mesh reps | mesh rows by `flags` bit 0 |
 |---|---|---|---|---|---|---|---|
 | Tree_Yoshino_Cherry_01_A.atree | 1181 | 1181 | 0 | 0 | 0 | 7 | 7 |
 | Tree_Yoshino_Cherry_01_B.atree | 787 | 787 | 0 | 0 | 0 | 7 | 7 |
 | Tree_Yoshino_Cherry_01_C.atree | 618 | 618 | 0 | 0 | 0 | 3 | 3 |
 | Tree_Yoshino_Cherry_01_D.atree | 146 | 146 | 0 | 0 | 0 | 3 | 3 |
 
-`instances == leaves` and the owner map is a bijection on all four assets, so *instance i is identified with leaf i's record* - there is exactly one leaf per instance and it carries both the part index and the level ladder.
+`instances == leaves` and the owner map is a bijection on all four assets, so *instance i is identified with leaf i's record* - there is exactly one leaf per instance and it carries both the mesh row index and the level ladder.
 
-### Cluster array layout, per part
+### Representation array layout, per source mesh
 
 | asset | mesh rep | its voxel span | levels | leaves | instance index block | block contiguous |
 |---|---|---|---|---|---|---|
@@ -314,11 +314,11 @@ Rebuilt from `PackedNode.instance_index` (60) and `PackedNode.mesh_index` (64) o
 
 Laws that hold for every leaf of every asset, measured:
 
-* `mesh_index == span[0] - 1`: a part's mesh cluster sits immediately before its voxel ladder, so the cluster array is laid out part by part (`mesh, level0 .. levelL-1, next mesh, ...`). Violations: 0.
-* Spans are contiguous ascending runs: non-contiguous spans = 0. Internal nodes' single clusters come after all part ladders (see the last row of each table in section 6).
-* Instance indices are grouped by part and the groups appear in mesh-index order: contiguous = True, monotone = True. **This is a build artifact, not a format guarantee** - the boundaries are only visible by walking the nodes, so `part_index` still cannot be recovered from the instance array alone, which is the point of removing it.
+* `mesh_index == span[0] - 1`: a source mesh's mesh row sits immediately before its voxel ladder, so the representation array is laid out mesh by mesh (`mesh, level0 .. levelL-1, next mesh, ...`). Violations: 0.
+* Spans are contiguous ascending runs: non-contiguous spans = 0. Internal nodes' single rows come after all source-mesh ladders (see the last row of each table in section 6).
+* Instance indices are grouped by source mesh and the groups appear in mesh-index order: contiguous = True, monotone = True. **This is a build artifact, not a format guarantee** - the boundaries are only visible by walking the nodes, so `part_index` still cannot be recovered from the instance array alone, which is the point of removing it.
 
-The per-instance rows (owner node, depth, mesh rep, level count, LOD0 cluster, coarsest cluster, value-rule index) are in section 14, and every one of them is in the `--csv` dump: this section states the laws, the appendix carries the bulk.
+The per-instance rows (owner node, depth, mesh rep, level count, LOD0 row, coarsest row, value-rule index) are in section 14, and every one of them is in the `--csv` dump: this section states the laws, the appendix carries the bulk.
 
 ## 9. Boxes and spheres
 
@@ -329,7 +329,7 @@ The per-instance rows (owner node, depth, mesh rep, level count, LOD0 cluster, c
 | Tree_Yoshino_Cherry_01_C.atree | 1 | 0 | 542 | 75 | 0 | 0 | 11/1235 | 1.389 (median 1.171) | 22/22 | 1/22 | +0.000006 (dist/r 1.0000) | 22/22 | 10 | 10 | 3 | 1.090e-07 |
 | Tree_Yoshino_Cherry_01_D.atree | 1 | 0 | 140 | 5 | 0 | 0 | 3/291 | 1.297 (median 1.158) | 21/21 | 1/21 | +0.000001 (dist/r 1.0000) | 21/21 | 12 | 12 | 5 | 7.062e-08 |
 
-* Header-box coverage is proved, not sampled, wherever it can be: each part's local vertex box is computed exactly, mapped by the instance affine in interval arithmetic, and an instance whose conservative image still fits inside the header box needs no vertex scan. Per asset: A 1172/1181 proven, 9 escaping the filter (9 fully scanned), B 774/787 proven, 13 escaping the filter (13 fully scanned), C 608/618 proven, 10 escaping the filter (10 fully scanned), D 134/146 proven, 12 escaping the filter (12 fully scanned). The cap `MAX_EXACT_SCANS = 32` was not reached on any asset (max escapes = 13), so the `scanned` column equals the `escaped` column and the vertex statement below is exhaustive over every instance the filter could not already prove clean.
+* Header-box coverage is proved, not sampled, wherever it can be: each source mesh's local vertex box is computed exactly, mapped by the instance affine in interval arithmetic, and an instance whose conservative image still fits inside the header box needs no vertex scan. Per asset: A 1172/1181 proven, 9 escaping the filter (9 fully scanned), B 774/787 proven, 13 escaping the filter (13 fully scanned), C 608/618 proven, 10 escaping the filter (10 fully scanned), D 134/146 proven, 12 escaping the filter (12 fully scanned). The cap `MAX_EXACT_SCANS = 32` was not reached on any asset (max escapes = 13), so the `scanned` column equals the `escaped` column and the vertex statement below is exhaustive over every instance the filter could not already prove clean.
 * Taken together the header box IS exhaustively covered by the geometry, on every instance of every asset: 2688 instances proved inside by the interval filter plus 44 escaped instances checked vertex-by-vertex = 2732 = all instances, and the scans finished (44 of 44, nothing left unscanned).
 * Of the fully scanned instances, 13 vertices in total fall outside the header `meshBounds`, by at most 3.236e-07 world units, i.e. 1.688e-08 of the largest header-box diagonal (19.176). That is float32 round-off at the box face, not a broken box: the header box is written from the mesh side while node boxes grow from the voxel side, and the two are not forced equal. Consequence for the viewer: do **not** derive a frustum or an error normaliser from the header box and then assert it contains every decoded vertex; use it as a bound only with a margin. The root `PackedNode` box is exactly equal to the header box on all four assets (column 1 of the table), so it inherits the same caveat.
 *   Tree_Yoshino_Cherry_01_A.atree: inst 581 / node 906: 1 pts out, overshoot 7.174e-09; inst 166 / node 1812: 1 pts out, overshoot 2.102e-07; inst 93 / node 1407: 1 pts out, overshoot 3.236e-07; inst 90 / node 232: 1 pts out, overshoot 6.433e-08
@@ -348,14 +348,14 @@ The per-instance rows (owner node, depth, mesh rep, level count, LOD0 cluster, c
 | D | 146 | 0.000813 | 8.04e-04 | 0.000918 | 145 (99.3%) | 0.000419 | 4.08e-04 |
 
 * **The instance 3x3 is NOT an exact similarity transform, and `max_scale` is not a rigorous upper bound on it.** The three rows agree with `max_scale` to about `1e-3` in absolute terms but not to float32 noise, and they are not orthogonal to float32 noise either: the residual is real shear / per-axis scale in the imported placements, i.e. asset data rather than a format change. Note that almost every instance shows `sigma_max > max_scale`; for a near-orthogonal float32 matrix that is the expected sign of the rounding, and what matters is the size, which the table bounds at about `1e-3` relative. Three viewer consequences. (1) Any code that assumes `transform == scale * rotation` - decomposing it to a quaternion, or inverting it by transpose-over-scale-squared - is wrong at the `1e-3` level. (2) Scaling a bounding sphere by `max_scale` under-covers the transformed geometry by that amount, which is exactly the residual seen in the vertex-vs-sphere column above. (3) `node.lod_error == max(span) * max_scale` (verified on every leaf, section 11) therefore under-states the true worst-case error by up to the relative figure above; if LOD selection is meant to be conservative, add a margin rather than trusting the product, and do not treat `max_scale` as an exact uniform scale.
-* Leaf boxes: the box stored on a leaf is the box of *the subtree and the node's own representations* (builder docstring), not necessarily of the triangle mesh, so containment is a measured property, not an assumption: it held in 113 of the 113 exhaustively scanned instances, worst shortfall 0.000000 world units. The scan set is the instances whose conservative box image escaped the header box plus up to 4 spread over each part; it is a sample, and a viewer that needs a proof should re-run this script, not trust the count.
-* **`bounding_sphere` is a good *culling* volume, not an exact geometry bound and not a box bound.** Three measurements, stated separately, because they answer different questions. (a) Nesting: over 5456 parent-child edges the sphere-vs-children-sphere test is violated 0 times, so the containment the builder docstring promises between a node and its children holds. (b) Box corners: a sphere that contains a point set need **not** contain the corners of that set's AABB - two points at +-x give r = 1 while the box corner (1,1,1) sits at sqrt(3) - and that is exactly what is observed here: only 90 of 5460 node spheres cover their own box corners, worst corner distance 1.442 times the radius (median 1.165). That is geometry, not corruption, and it is why a sphere-vs-AABB-corner test is the wrong way to validate these spheres. (c) The direct test, which is the one to code against: over every vertex of the sampled leaves' parts (113 instances, exhaustive per instance), 113 of 113 leaves keep all transformed mesh vertices inside their own LOD sphere **within a 1e-3 absolute tolerance**, but only 81 of 113 do it with no tolerance at all - 32 leaves have at least one vertex strictly outside the radius. The worst excess is +0.000824 world units and the worst vertex-distance / radius is 1.001307, i.e. 1.3e-03 of the radius - the same order as the +1.25e-03 maximum off-diagonal cosine in 9a, which says the misses are round-off and shear in the imported placements rather than a systematically undersized sphere. Consequences for the team: cull with a margin (about 1e-3 relative is this data's own worst overshoot, and is cheap), and do **not** write an assertion that a node sphere contains all of its geometry, because these bytes fail it in 32 of the 113 sampled cases. The earlier revision of this section claimed containment outright from a 1e-3-tolerant counter; that was an overclaim and the tolerance is now shown in the column header. The header `mesh_sphere` is the same kind of object and behaves the same way: its own box corners reach 0.960-1.232 times its radius, so it does not contain the header box either, and `root sphere == header sphere` is 0 for every asset because the root's LOD sphere is built bottom-up from representations, not from the mesh AABB.
+* Leaf boxes: the box stored on a leaf is the box of *the subtree and the node's own representations* (builder docstring), not necessarily of the triangle mesh, so containment is a measured property, not an assumption: it held in 113 of the 113 exhaustively scanned instances, worst shortfall 0.000000 world units. The scan set is the instances whose conservative box image escaped the header box plus up to 4 spread over each source mesh; it is a sample, and a viewer that needs a proof should re-run this script, not trust the count.
+* **`bounding_sphere` is a good *culling* volume, not an exact geometry bound and not a box bound.** Three measurements, stated separately, because they answer different questions. (a) Nesting: over 5456 parent-child edges the sphere-vs-children-sphere test is violated 0 times, so the containment the builder docstring promises between a node and its children holds. (b) Box corners: a sphere that contains a point set need **not** contain the corners of that set's AABB - two points at +-x give r = 1 while the box corner (1,1,1) sits at sqrt(3) - and that is exactly what is observed here: only 90 of 5460 node spheres cover their own box corners, worst corner distance 1.442 times the radius (median 1.165). That is geometry, not corruption, and it is why a sphere-vs-AABB-corner test is the wrong way to validate these spheres. (c) The direct test, which is the one to code against: over every vertex of the sampled leaves' source meshes (113 instances, exhaustive per instance), 113 of 113 leaves keep all transformed mesh vertices inside their own LOD sphere **within a 1e-3 absolute tolerance**, but only 81 of 113 do it with no tolerance at all - 32 leaves have at least one vertex strictly outside the radius. The worst excess is +0.000824 world units and the worst vertex-distance / radius is 1.001307, i.e. 1.3e-03 of the radius - the same order as the +1.25e-03 maximum off-diagonal cosine in 9a, which says the misses are round-off and shear in the imported placements rather than a systematically undersized sphere. Consequences for the team: cull with a margin (about 1e-3 relative is this data's own worst overshoot, and is cheap), and do **not** write an assertion that a node sphere contains all of its geometry, because these bytes fail it in 32 of the 113 sampled cases. The earlier revision of this section claimed containment outright from a 1e-3-tolerant counter; that was an overclaim and the tolerance is now shown in the column header. The header `mesh_sphere` is the same kind of object and behaves the same way: its own box corners reach 0.960-1.232 times its radius, so it does not contain the header box either, and `root sphere == header sphere` is 0 for every asset because the root's LOD sphere is built bottom-up from representations, not from the mesh AABB.
 
 ## 10. LOD0, default representation and label strings
 
 Identities pinned by the bytes, per node: `LOD0 = span[0]` (finest), `coarsest_value_rule = index of first max`, `coarsest_positional = len - 1`. **What a node should show by default is a contract decision, not a byte fact**, so this section lists the candidates with their byte values instead of choosing one.
 
-| asset | node | kind | levels | LOD0 cluster | LOD0 error (finest) | coarsest (value rule) cluster / error | positional len-1 cluster / error |
+| asset | node | kind | levels | LOD0 row | LOD0 error (finest) | coarsest (value rule) row / error | positional len-1 row / error |
 |---|---|---|---|---|---|---|---|
 | A | 0 | root | 1 | 1235 | 0.351936 | 1235 / 0.351936 | 1235 / 0.351936 |
 | A | 55 | leaf, longest span | 9 | 1 | 0.001795 | 8 / 0.025890 | 9 / 0.025890 |
@@ -372,14 +372,14 @@ Expected label strings, using the format named in the assignment brief (`node %d
   - A longest-span leaf -> `node 55 voxel LOD 0 (0.0018)`
   - A longest-span leaf -> `node 55 voxel LOD 7 (0.0259)`
   - A longest-span leaf -> `node 55 voxel LOD 8 (0.0259)`
-  - A tied leaf 55 (value rule vs positional) -> `node 55 voxel LOD 7 (0.0259)`  [cluster 8]
-  - A tied leaf 55 (value rule vs positional) -> `node 55 voxel LOD 8 (0.0259)`  [cluster 9]
+  - A tied leaf 55 (value rule vs positional) -> `node 55 voxel LOD 7 (0.0259)`  [row 8]
+  - A tied leaf 55 (value rule vs positional) -> `node 55 voxel LOD 8 (0.0259)`  [row 9]
   - B root -> `node 0 voxel LOD 0 (0.2380)`
   - B longest-span leaf -> `node 1432 voxel LOD 0 (0.0018)`
   - B longest-span leaf -> `node 1432 voxel LOD 7 (0.0259)`
   - B longest-span leaf -> `node 1432 voxel LOD 8 (0.0259)`
-  - B tied leaf 1432 (value rule vs positional) -> `node 1432 voxel LOD 7 (0.0259)`  [cluster 8]
-  - B tied leaf 1432 (value rule vs positional) -> `node 1432 voxel LOD 8 (0.0259)`  [cluster 9]
+  - B tied leaf 1432 (value rule vs positional) -> `node 1432 voxel LOD 7 (0.0259)`  [row 8]
+  - B tied leaf 1432 (value rule vs positional) -> `node 1432 voxel LOD 8 (0.0259)`  [row 9]
   - C root -> `node 0 voxel LOD 0 (0.1298)`
   - C longest-span leaf -> `node 8 voxel LOD 0 (0.0017)`
   - C longest-span leaf -> `node 8 voxel LOD 5 (0.0097)`
@@ -391,20 +391,20 @@ Expected label strings, using the format named in the assignment brief (`node %d
 
 Counts of *violations*; 0 means the invariant holds for every object checked.
 
-| asset | payload equation | brick popcount != num_voxels | vertex_offset chain breaks | vattr anchor break | stride mismatches | material_index out of range | mesh range violations | node vci out of range | span lengths != table length | vci slots claimed twice | vci slots never claimed | node id != DFS preorder row | part ladder != leaf span | unreferenced clusters | mesh cluster inside a voxel span | vci chain breaks | unused vci tail | max_scale != max row length | negative max_scale | leaf own_lod != max(span) * max_scale | child.parent_min_error != parent.lod_error |
+| asset | payload equation | brick popcount != num_voxels | vertex_offset chain breaks | vattr anchor break | stride mismatches | material_index out of range | mesh range violations | node vci out of range | span lengths != table length | vci slots claimed twice | vci slots never claimed | node id != DFS preorder row | source-mesh ladder != leaf span | unreferenced rows | mesh row inside a voxel span | vci chain breaks | unused vci tail | max_scale != max row length | negative max_scale | leaf own_lod != max(span) * max_scale | child.parent_min_error != parent.lod_error |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | Tree_Yoshino_Cherry_01_A.atree | ok | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | Tree_Yoshino_Cherry_01_B.atree | ok | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | Tree_Yoshino_Cherry_01_C.atree | ok | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | Tree_Yoshino_Cherry_01_D.atree | ok | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 
-* `span lengths != table length` is `sum(voxel_index_count) - counts[3]`; zero means the node spans exactly tile the `voxel_cluster_indices` table. `vci slots claimed twice` / `never claimed` check the same tiling per slot rather than per total, so overlapping or gapped intervals cannot hide behind a correct sum. Both were missing from the round-2 document; they are what makes the census in section 4 trustworthy independently of the header.
-* `node id != DFS preorder row` walks child0-before-child1 from the single root and compares the visit order to the array order: A ok, B ok, C ok, D ok. `part ladder != leaf span` counts parts whose cluster-array run (section 4 (b)) differs from the span its leaves name (section 4 (a)): A 0, B 0, C 0, D 0.
-* `part ladder != leaf span` needs the internal tail boundary, and that boundary is **not** readable from the cluster array: only 16 of the 20 part ladders are delimited by the next mesh cluster; the highest mesh rep of each asset runs into the internal nodes' single clusters with nothing between them, so its end comes from the node table (`min voxel_cluster_indices[i]` over internal nodes). Statistic (b) is therefore *not* a cluster-array-only measurement, even though it is a property of the cluster array: the tail starts at cluster A 56, B 56, C 20, D 20, and the internal nodes name exactly one cluster each, contiguously from there: A 1180 internal nodes name 1180 distinct clusters, ids unique True, contiguous tail True, B 786 internal nodes name 786 distinct clusters, ids unique True, contiguous tail True, C 617 internal nodes name 617 distinct clusters, ids unique True, contiguous tail True, D 145 internal nodes name 145 distinct clusters, ids unique True, contiguous tail True.
-* `unreferenced clusters` counts cluster records that no node names, either as its `mesh_index` or as an entry of its voxel span. A previous version of this probe compared only against mesh reps and internal singletons and therefore reported a phantom 76 unreferenced clusters per asset; the definition here walks every span of every node, and the residual is 0.
-* `vci chain breaks` tests whether the `voxel_cluster_indices` array is exactly the concatenation of the node spans in node order: for every node, `voxel_index_offset == sum of the previous nodes' voxel_index_count`. Per asset A 0 breaks / tail 0 of 8888 entries (8888 slots used), B 0 breaks / tail 0 of 5656 entries (5656 slots used), C 0 breaks / tail 0 of 4039 entries (4039 slots used), D 0 breaks / tail 0 of 920 entries (920 slots used). If this holds, the array can be walked as a stream without reading the offset field at all; it is an observation about this builder, not a documented promise, so a reader should still honour `voxel_index_offset`.
+* `span lengths != table length` is `sum(voxel_index_count) - counts[3]`; zero means the node spans exactly tile the `voxel_representation_indices` table. `vci slots claimed twice` / `never claimed` check the same tiling per slot rather than per total, so overlapping or gapped intervals cannot hide behind a correct sum. Both were missing from the round-2 document; they are what makes the census in section 4 trustworthy independently of the header.
+* `node id != DFS preorder row` walks child0-before-child1 from the single root and compares the visit order to the array order: A ok, B ok, C ok, D ok. `source-mesh ladder != leaf span` counts source meshes whose representation-array run (section 4 (b)) differs from the span its leaves name (section 4 (a)): A 0, B 0, C 0, D 0.
+* `source-mesh ladder != leaf span` needs the internal tail boundary, and that boundary is **not** readable from the representation array: only 16 of the 20 source-mesh ladders are delimited by the next mesh row; the highest mesh rep of each asset runs into the internal nodes' single rows with nothing between them, so its end comes from the node table (`min voxel_representation_indices[i]` over internal nodes). Statistic (b) is therefore *not* a representation-array-only measurement, even though it is a property of the representation array: the tail starts at row A 56, B 56, C 20, D 20, and the internal nodes name exactly one row each, contiguously from there: A 1180 internal nodes name 1180 distinct rows, ids unique True, contiguous tail True, B 786 internal nodes name 786 distinct rows, ids unique True, contiguous tail True, C 617 internal nodes name 617 distinct rows, ids unique True, contiguous tail True, D 145 internal nodes name 145 distinct rows, ids unique True, contiguous tail True.
+* `unreferenced rows` counts representation records that no node names, either as its `mesh_index` or as an entry of its voxel span. A previous version of this probe compared only against mesh reps and internal singletons and therefore reported a phantom 76 unreferenced rows per asset; the definition here walks every span of every node, and the residual is 0.
+* `vci chain breaks` tests whether the `voxel_representation_indices` array is exactly the concatenation of the node spans in node order: for every node, `voxel_index_offset == sum of the previous nodes' voxel_index_count`. Per asset A 0 breaks / tail 0 of 8888 entries (8888 slots used), B 0 breaks / tail 0 of 5656 entries (5656 slots used), C 0 breaks / tail 0 of 4039 entries (4039 slots used), D 0 breaks / tail 0 of 920 entries (920 slots used). If this holds, the array can be walked as a stream without reading the offset field at all; it is an observation about this builder, not a documented promise, so a reader should still honour `voxel_index_offset`.
 
-The payload equation is an `assert` in `load`, so it cannot be nonzero here. Attribute stride expectations from the header are mesh 8 and voxel 12 bytes (normal 4 + uv 4 x 1, plus a constant 4 for the colour word on voxel clusters). `child.parent_min_error == parent.lod_error` holds everywhere, but only because internal nodes carry a single level; the builder derives the two from different functions, so the field must stay (`layout_audit.md` finding C).
+The payload equation is an `assert` in `load`, so it cannot be nonzero here. Attribute stride expectations from the header are mesh 8 and voxel 12 bytes (normal 4 + uv 4 x 1, plus a constant 4 for the colour word on voxel rows). `child.parent_min_error == parent.lod_error` holds everywhere, but only because internal nodes carry a single level; the builder derives the two from different functions, so the field must stay (`layout_audit.md` finding C).
 
 ## 12. Digests for post-merge regression
 
@@ -422,7 +422,7 @@ sha256 over the per-node CSV (15 columns: file, node, voxel_index_offset, span, 
 ## 13. Not established by these bytes
 
 * **Tangent decode.** `has_tangents = 0` in all four assets, so the tangent stream is absent. The claimed layout (two coordinates plus a sign byte plus padding) is a comment, not a measurement, and no viewer tangent path is validated by these files.
-* **Vertex colours.** `has_vertex_colors = 0` everywhere, so the per-part colour stream and any 'white default' fallback are unexercised.
+* **Vertex colours.** `has_vertex_colors = 0` everywhere, so the per-source-mesh colour stream and any 'white default' fallback are unexercised.
 * **Opacity / coverage.** `voxel_opacity = 0` in all four, so the 'B channel carries coverage' behaviour cannot be reached. (That behaviour is also not new in v4; it is documented at builder `c213d3b9`.)
 * **Single-instance assets.** The documented 'its leaf is the root' shape has no sample: the smallest asset here has 146 instances.
 * **Uncompressed payload.** `flags == 1` on all four, so the bit-0-clear read path has no data behind it.
@@ -454,7 +454,7 @@ Rejection is exercised, not just described: pointing this script at the archive 
 
 ## 14. Appendix: one row per instance
 
-Kept out of section 8 so the readable part of the document stays readable. `levels` is the length of the owner leaf's span, i.e. statistic (a); `LOD0` is `span[0]`, the finest cluster; `last` is `span[-1]`, the positional coarse end; `coarsest_value_rule` is the value-rule index, and wherever it differs from `levels - 1` the node is one of section 5's ties. The same rows are in the `--csv` dump.
+Kept out of section 8 so the readable part of the document stays readable. `levels` is the length of the owner leaf's span, i.e. statistic (a); `LOD0` is `span[0]`, the finest row; `last` is `span[-1]`, the positional coarse end; `coarsest_value_rule` is the value-rule index, and wherever it differs from `levels - 1` the node is one of section 5's ties. The same rows are in the `--csv` dump.
 
 <details><summary>Tree_Yoshino_Cherry_01_A.atree - 1181 instances</summary>
 

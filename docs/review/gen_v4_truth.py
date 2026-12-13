@@ -47,6 +47,7 @@ import hashlib
 import math
 import os
 import pathlib
+import re
 import struct
 import sys
 import time
@@ -57,8 +58,12 @@ import lz4.frame
 V4_HEADER = 168                 # AssemblyTreeResources.cpp:107 static_assert
 V4_COUNTS_AT = 120
 V4_ELEMS = [1, 52, 76, 4, 64, 12, 64, 12, 4, 1, 20, 1]   # kElementSizes
-ARRAYS = ["material_names", "instances", "nodes", "voxel_cluster_indices",
-          "clusters", "material_ranges", "decode_infos", "mesh_positions",
+#: Shipped array names, i.e. ``atreeviewer/core/container.py`` ``ARRAY_NAMES`` after
+#: ``33abbc1`` (slot 3 ``voxel_representation_indices``, slot 4 ``representations``).
+#: The builder's own declaration order is quoted separately, in section 0, under its
+#: own spellings, because there the file's words are the authority (NAMING.md Q2).
+ARRAYS = ["material_names", "instances", "nodes", "voxel_representation_indices",
+          "representations", "material_ranges", "decode_infos", "mesh_positions",
           "mesh_indices", "mesh_attributes", "bricks", "voxel_attributes"]
 
 # PackedNode, 76 bytes (AssemblyTreeResources.h:52-67)
@@ -305,8 +310,8 @@ def box_corners(b):
 def analyse(a: dict) -> dict:
     pl, sp, h = a["payload"], a["spans"], a["header"]
     n_base, n_count, _ = sp["nodes"]
-    v_base, v_count, _ = sp["voxel_cluster_indices"]
-    c_base, c_count, _ = sp["clusters"]
+    v_base, v_count, _ = sp["voxel_representation_indices"]
+    c_base, c_count, _ = sp["representations"]
     i_base, i_count, _ = sp["instances"]
     b_base, b_count, _ = sp["bricks"]
     p_base, p_count, _ = sp["mesh_positions"]
@@ -892,12 +897,283 @@ def fmt_span(span) -> str:
     return str(span)
 
 
+# ------------------------------------------------- emitted-wording revision --
+#: Round-4 lexical revision of the *emitted* prose (docs/review/w3_rename_audit.md
+#: section 8, applied by request in w3's follow-up round). Nothing numeric moves:
+#: the guard is that the ordered list of numeric tokens in the document is
+#: identical before and after, which is what ``--lex-check`` proves.
+#:
+#: Two classes of spelling deliberately survive, so they are masked out before any
+#: replacement runs (NAMING.md W2/W4 make the builder's words the byte authority,
+#: and P4 makes an English idiom prose rather than the retired register):
+#:
+#: * a builder or script symbol quoted by name -- ``PackedCluster``,
+#:   ``part_index``, the builder's declaration-order list, this script's own
+#:   ``part_verts``;
+#: * the two English idioms ("not part of a trailing pair", "the readable part of
+#:   the document"), which say nothing about a source mesh.
+#:
+#: Substrings that must never be rewritten: C++ and v3 spellings quoted as facts,
+#: and English idioms where "part" is not the retired register word. Longest first,
+#: so a wide phrase is masked before a narrower one could cut into it.
+LEX_PROTECTED = tuple(sorted((
+    "PackedCluster", "PackedInstance", "PackedNode", "PackedBrick",
+    "AssetClusterProbe", "AssemblyTreeDefinitions.h", "voxel_cluster_flag",
+    "voxelClusterIndices", "meshClusterIndex",
+    "clusterOrder", "maxClusterBricks", "max_cluster_bricks",
+    "CLUSTER_STRIDE", "MAX_PER_PART", "part_instance_ranges", "part_verts",
+    "part_index", "part vertex ranges",
+    "the builder calls a cluster", "The builder names this array",
+    "the array order is the declaration order in",
+    "material_names, instances, nodes, voxel_cluster_indices, clusters, "
+    "material_ranges, decode, mesh_positions, mesh_triangles, "
+    "mesh_material_indices, bricks, part_instance_ranges",
+    "not part of a trailing", "readable part of the document",
+    "part of the payload equation", "component of",
+    "the only part of the round", "independent part of",
+), key=len, reverse=True))
+
+#: Word-level rules, applied after the sentence-level pairs, in this order.
+#: Each carries its own context so the retired word is only replaced where it is
+#: the retired *register* word.
+LEX_WORDY = (
+    # "cluster" qualified by an axis keeps the axis and names the row.
+    (r"\bcluster index\b", "representation index"),
+    (r"\bcluster indices\b", "representation ids"),
+    (r"\bcluster ids\b", "representation ids"),
+    (r"\bcluster id\b", "representation id"),
+    (r"\bcluster array\b", "representation array"),
+    (r"\bcluster-array\b", "representation-array"),
+    (r"\bcluster table\b", "representation table"),
+    (r"\bcluster records?\b", "representation rows"),
+    (r"\bper-cluster\b", "per-row"),
+    (r"\bcross-cluster\b", "cross-row"),
+    (r"\bin-cluster\b", "in-row"),
+    (r"\bcluster counts?\b", "row counts"),
+    # what the ladder is *of*
+    (r"\bpart ladders\b", "source-mesh ladders"),
+    (r"\bpart ladder\b", "source-mesh ladder"),
+    (r"\bparts? ladders\b", "source-mesh ladders"),
+    (r"\btied-part\b", "tied-mesh"),
+    (r"\bper-part\b", "per-source-mesh"),
+    (r"\bparts? own\b", "meshes own"),
+    (r"\bpart owns\b", "mesh owns"),
+    (r"\bpart mesh\b", "mesh row"),
+    (r"\bparts? rows\b", "mesh rows"),
+    (r"\bpart rows\b", "mesh rows"),
+    (r"\bpart index\b", "mesh row index"),
+    (r"\bpart of the ladder\b", "mesh of the ladder"),
+    (r"\bper part\b", "per source mesh"),
+    (r"\bboth parts\b", "both source meshes"),
+    (r"\bno part\b", "no source mesh"),
+    (r"\bsame part\b", "same source mesh"),
+    (r"\bthat part\b", "that source mesh"),
+    (r"\bthe part\b", "the source mesh"),
+    (r"\bthe parts\b", "the source meshes"),
+    (r"\beach part\b", "each source mesh"),
+    (r"\bfirst part\b", "first source mesh"),
+    (r"\bwhole part\b", "whole source mesh"),
+    (r"\bshared part\b", "shared source mesh"),
+    (r"\bdistinct parts?\b", "distinct source meshes"),
+    (r"\btied part\b", "tied source mesh"),
+    (r"\bsampled leaves' parts\b", "sampled leaves' source meshes"),
+    (r"\bowners? of each part\b", "owners of each source mesh"),
+    # "part" as the v3 / builder row pointer keeps its own qualifier.
+    (r"\bNanite cluster\b", "Nanite cluster"),
+)
+
+#: Last resort for the loose noun, once every qualified spelling is gone.
+#: Protected substrings are masked while these run, so "not part of a trailing run"
+#: and the quoted builder names cannot be swept up.
+LEX_GENERIC = (
+    (r"\bparts\b", "source meshes"),
+    (r"\bpart\b", "source mesh"),
+    (r"\bclusters\b", "rows"),
+    (r"\bcluster\b", "row"),
+)
+
+#: Sentence-level pairs: where one sentence carried a meaning that a word swap
+#: would break, it is rewritten as a sentence. An entry may use `%d` where the
+#: sentence interpolates a number; `lex` matches those as `\d+`.
+LEX_PAIRS = (
+    # array and field names that the shipped build spells differently
+    ("voxel_cluster_indices", "voxel_representation_indices"),
+    # section 0, the two recorded probe defects
+    ("The mesh-cluster fields at", "The mesh-row fields at"),
+    ("'unreferenced clusters' was computed against mesh reps",
+     "'unreferenced rows' was computed against mesh reps"),
+    ("per part the sums then exceeded", "per source mesh the sums then exceeded"),
+    # section 0, the re-bake paragraph
+    ("every part baked shallower", "every source mesh baked shallower"),
+    ("the cluster count and the brick count all moved",
+     "the representation count and the brick count all moved"),
+    ("/1504, clusters 1263/869/649/177", "/1504, reps 1263/869/649/177"),
+    ("(clusters 71/72 at error", "(rows 71/72 at error"),
+    ("describe clusters that do not exist in this file: cluster 71 is",
+     "describe rows that do not exist in this file: row 71 is"),
+    ("and cluster 72 is", "and row 72 is"),
+    ("image of its part's bounding box", "image of its source mesh's bounding box"),
+    # section 2, the header table
+    ("| vci | clusters | mat_rng |", "| vci | reps | mat_rng |"),
+    # section 4, statistic (b) and its table
+    ("**(b) part ladder** - the run of voxel cluster records the *cluster array* "
+     "stores immediately after a part's mesh cluster, bounded by the next mesh "
+     "cluster.",
+     "**(b) source-mesh ladder** - the run of voxel representation records the "
+     "*representation array* stores immediately after a source mesh's mesh row, "
+     "bounded by the next mesh row."),
+    ("for the last part it is not even bounded by the cluster table alone",
+     "for the last source mesh it is not even bounded by the representation table alone"),
+    ("the internal nodes' single clusters follow it",
+     "the internal nodes' single rows follow it"),
+    ("### (b) part ladders, read off the cluster array",
+     "### (b) source-mesh ladders, read off the representation array"),
+    ("| ladder bound | cluster run |", "| ladder bound | row run |"),
+    ("the length of the `voxel_representation_indices` table",
+     "the length of the `voxel_representation_indices` table"),
+    ("| mesh rep | ladder bound | cluster run |", "| mesh rep | ladder bound | row run |"),
+    # section 4, the maxima and the three laws
+    ("part ladder (b) =", "source-mesh ladder (b) ="),
+    ("on every part of every asset, the leaf span is exactly the whole cluster-array ladder",
+     "on every source mesh of every asset, the leaf span is exactly the whole "
+     "representation-array ladder"),
+    ("(parts where it is not:", "(source meshes where it is not:"),
+    ("**Every leaf carries its part's whole ladder**",
+     "**Every leaf carries its source mesh's whole ladder**"),
+    ("the leaf span equals the cluster-array run in every part of every asset",
+     "the leaf span equals the representation-array run in every source mesh of every asset"),
+    ("all leaves of one part store", "all leaves of one source mesh store"),
+    ("is a property of the part, and the number of *distinct* ladders is the number "
+     "of parts", "is a property of the source mesh, and the number of *distinct* "
+     "ladders is the number of source meshes"),
+    ("part ladders in this bake contain one", "source-mesh ladders in this bake contain one"),
+    # section 5, the tie analysis
+    ("different cluster index, different voxel count",
+     "different representation index, different voxel count"),
+    ("Which part causes it", "Which source mesh causes it"),
+    ("levels of share error", "levels of share error"),
+    ("of the tied part(s)", "of the tied source mesh(es)"),
+    ("tied part leaves", "tied-mesh leaves"),
+    ("two different clusters that happen to carry the same error",
+     "two different rows that happen to carry the same error"),
+    ("the later cluster has strictly fewer voxels",
+     "the later row has strictly fewer voxels"),
+    ("the earlier cluster of a tied pair holds",
+     "the earlier row of a tied pair holds"),
+    ("the whole ladder of that part, read straight off the cluster array",
+     "the whole ladder of that source mesh, read straight off the representation array"),
+    ("| LOD index (position) | cluster | lod_error |",
+     "| LOD index (position) | row | lod_error |"),
+    ("Example 2 - the same part through one leaf's own span record",
+     "Example 2 - the same source mesh through one leaf's own span record"),
+    ("All %d leaves of the part share the span", "All %d leaves of that source mesh share the span"),
+    ("are the same %d clusters seen two ways", "are the same %d rows seen two ways"),
+    ("| node | mesh rep | LOD index | cluster | lod_error |",
+     "| node | mesh rep | LOD index | row | lod_error |"),
+    ("the two rules name clusters %d and %d", "the two rules name rows %d and %d"),
+    ("one short on the tied parts", "one short on the tied source meshes"),
+    # section 5, the cross-asset sharing paragraphs
+    ("Nodes in one part share one span exactly: inconsistent parts %d across %d parts, "
+     "so the ladder is a per-part table",
+     "Nodes of one source mesh share one span exactly: inconsistent groups %d across "
+     "%d source meshes, so the ladder is a per-source-mesh table"),
+    ("the %d parts across the four files collapse to",
+     "the %d source meshes across the four files collapse to"),
+    ("Within a single file the parts already differ",
+     "Within a single file the source meshes already differ"),
+    ("asset or the part index.", "asset or the source mesh."),
+    # section 6, the per-node span tables
+    ("| mesh rep | span (cluster indices) |", "| mesh rep | span (representation ids) |"),
+    # section 8, ownership
+    ("mesh clusters by `flags` bit 0", "mesh rows by `flags` bit 0"),
+    ("and it carries both the part index and the level ladder",
+     "and it carries both the mesh row index and the level ladder"),
+    # section 11, the invariant sentences and their table header
+    ("### Cluster array layout, per part",
+     "### Representation array layout, per source mesh"),
+    ("a part's mesh cluster sits immediately before its voxel ladder, so the cluster "
+     "array is laid out part by part",
+     "a source mesh's mesh row sits immediately before its voxel ladder, so the "
+     "representation array is laid out mesh by mesh"),
+    ("Internal nodes' single clusters come after all part ladders",
+     "Internal nodes' single rows come after all source-mesh ladders"),
+    ("the internal nodes' single clusters with nothing between them",
+     "the internal nodes' single rows with nothing between them"),
+    ("Instance indices are grouped by part", "Instance indices are grouped by source mesh"),
+    ("LOD0 cluster, coarsest cluster, value-rule index",
+     "LOD0 row, coarsest row, value-rule index"),
+    ("| unreferenced clusters | mesh cluster inside a voxel span |",
+     "| unreferenced rows | mesh row inside a voxel span |"),
+    ("`part ladder != leaf span` counts parts whose cluster-array run",
+     "`source-mesh ladder != leaf span` counts source meshes whose representation-array run"),
+    ("| part ladder != leaf span |", "| source-mesh ladder != leaf span |"),
+    ("only %d of the %d part ladders are delimited by the next mesh cluster",
+     "only %d of the %d source-mesh ladders are delimited by the next mesh row"),
+    ("therefore *not* a cluster-array-only measurement, even though it is a property "
+     "of the cluster array", "therefore *not* a representation-array-only measurement, "
+     "even though it is a property of the representation array"),
+    ("the tail starts at cluster %s", "the tail starts at row %s"),
+    ("name exactly one cluster each", "name exactly one row each"),
+    ("`unreferenced clusters` counts cluster records that no node names",
+     "`unreferenced rows` counts representation records that no node names"),
+    ("unreferenced clusters per asset", "unreferenced rows per asset"),
+    ("the colour word on voxel clusters", "the colour word on voxel rows"),
+    ("`vci chain breaks` tests whether", "`vci chain breaks` tests whether"),
+    # section 9/10, the box proofs and the LOD0 table
+    ("each part's local vertex box", "each source mesh's local vertex box"),
+    ("each part's local vertex box", "each source mesh's local vertex box"),
+    ("spread over each part", "spread over each source mesh"),
+    ("the sampled leaves' parts", "the sampled leaves' source meshes"),
+    ("| LOD0 cluster | LOD0 error (finest) | coarsest (value rule) cluster / error "
+     "| positional len-1 cluster / error |",
+     "| LOD0 row | LOD0 error (finest) | coarsest (value rule) row / error "
+     "| positional len-1 row / error |"),
+    ("the per-part colour stream", "the per-source-mesh colour stream"),
+    ("the finest cluster", "the finest row"),
+)
+
+
+def lex(text: str) -> str:
+    """Rewrite emitted prose onto the shipped register, protecting quoted symbols."""
+    if not text:
+        return text
+    guarded = text
+    holes = []
+    for index, word in enumerate(LEX_PROTECTED):
+        if word in guarded:
+            marker = "\x01%d\x01" % index
+            guarded = guarded.replace(word, marker)
+            holes.append((marker, word))
+    for old, new in LEX_PAIRS:
+        if old != new:
+            if "%d" in old:
+                # The emitted sentence interpolates numbers. Match them as numbers
+                # and put the *same* digits back, so a wording pass cannot move a
+                # measurement (the regression guard the preview script asserts).
+                left, right = old.split("%d"), new.split("%d")
+                if len(left) == len(right):
+                    pat, repl = left[0], right[0]
+                    for i, (a, b) in enumerate(zip(left[1:], right[1:]), 1):
+                        pat += r"(\d+)" + re.escape(a)
+                        repl += "\\" + str(i) + b
+                    guarded = re.sub(pat, repl, guarded)
+            else:
+                guarded = guarded.replace(old, new)
+    for pattern, repl in LEX_WORDY:
+        guarded = re.sub(pattern, repl, guarded)
+    for pattern, repl in LEX_GENERIC:
+        guarded = re.sub(pattern, repl, guarded)
+    for marker, word in holes:
+        guarded = guarded.replace(marker, word)
+    return guarded
+
+
 def report(assets, notes) -> str:
     def short(a):
         return a["file"].rsplit(".", 1)[0].split("_")[-1]
 
     L = []
-    w = L.append
+    w = lambda text: L.append(lex(text))  # noqa: E731  (one writer, one wording pass)
     v3 = probe_versions(assets[0][0].parent)
     total_nodes = sum(len(r["per_node"]) for _, _, r in assets)
     total_inst = sum(r["i_count"] for _, _, r in assets)
@@ -957,7 +1233,7 @@ def report(assets, notes) -> str:
       "`nbase = instances * 52` reads node records 108 bytes late and returns noise that "
       "still looks like a census. The offsets used here are "
       + ", ".join("%s=%d" % (k, v[0]) for k, v in sorted(assets[0][1]["spans"].items())
-                  if k in ("instances", "nodes", "voxel_cluster_indices", "clusters"))
+                  if k in ("instances", "nodes", "voxel_representation_indices", "representations"))
       + " for the first asset, and the array order is the declaration order in "
       "`AssemblyTreeDefinitions.h`: material_names, instances, nodes, "
       "voxel_cluster_indices, clusters, material_ranges, decode, mesh_positions, "
@@ -987,9 +1263,9 @@ def report(assets, notes) -> str:
       "coarse-end ties 416/318/264/27. The example rows in the old section 5 "
       "(clusters 71/72 at error 0.008521 with 732/568 voxels, identical on all four "
       "assets) describe clusters that do not exist in this file: cluster 71 is "
-      f"{f32(assets[0][1]['payload'], assets[0][1]['spans']['clusters'][0] + 71 * CLUSTER_STRIDE + C_LOD_ERROR):.6f} "
+      f"{f32(assets[0][1]['payload'], assets[0][1]['spans']['representations'][0] + 71 * CLUSTER_STRIDE + C_LOD_ERROR):.6f} "
       "and cluster 72 is "
-      f"{f32(assets[0][1]['payload'], assets[0][1]['spans']['clusters'][0] + 72 * CLUSTER_STRIDE + C_LOD_ERROR):.6f} "
+      f"{f32(assets[0][1]['payload'], assets[0][1]['spans']['representations'][0] + 72 * CLUSTER_STRIDE + C_LOD_ERROR):.6f} "
       "here. Anyone holding a number from the round-2 document must re-read it from this "
       "run."
       % (", ".join("%s %s" % (a["file"], a["mtime"]) for _, a, _ in assets),
@@ -1193,7 +1469,7 @@ def report(assets, notes) -> str:
       "tied ladders: %s. A level count derived from a ladder is a count of levels, not of "
       "distinct error values."
       % (len(tl), n_parts, runlens or "n/a", n_runs or "n/a", at_coarse, len(tl),
-         ", ".join(f"{n}/part{m}: {e['span_len']} levels, tail indices "
+         ", ".join(f"{n} mesh-row {m}: {e['span_len']} levels, tail indices "
                    f"{list(range(e['runs'][0][0], e['span_len']))} share error "
                    f"{e['runs'][0][2]:.6f} (run of %d)"
                    % (e['runs'][0][1] - e['runs'][0][0] + 1)
@@ -1242,10 +1518,10 @@ def report(assets, notes) -> str:
       "decreasing shows 0 ties and 0 disagreements, so this is a property of the ladder "
       "content, not of the decode."
       % (n_tied, total_nodes, 100.0 * n_tied / total_nodes, per_tie, dis_all, per_dis,
-         "; ".join("%s part %d: levels %d..%d of %d share error %.6f"
+         "; ".join("%s mesh-row %d: levels %d..%d of %d share error %.6f"
                    % (n, m, e["runs"][0][0], e["span_len"] - 1, e["span_len"],
                       e["runs"][0][2]) for n, m, e, _nl in tie_parts) or "no ladder has a tie",
-         ", ".join("%s ties %d vs tied-part leaves %d -> %s"
+         ", ".join("%s ties %d vs tied-mesh leaves %d -> %s"
                    % (n, t, l, "equal" if t == l else "NOT equal")
                    for n, t, l in [(short(a), len(r["coarse_ties"]),
                                     sum(r["rep_blocks"].get(m, (0, 0, 0, True))[2]
@@ -1278,7 +1554,7 @@ def report(assets, notes) -> str:
          rng(a_vals), rng(b_vals)))
     w("")
     _, A, Ar = assets[0]
-    acb = A["spans"]["clusters"][0]
+    acb = A["spans"]["representations"][0]
     A_part = min(Ar["ladder_ties"]) if Ar["ladder_ties"] else None
     A_span = (next(iter(Ar["span_by_rep"][A_part]))
               if A_part is not None and len(Ar["span_by_rep"][A_part]) == 1 else None)
@@ -1318,7 +1594,7 @@ def report(assets, notes) -> str:
         w("")
         w("The only duplicate error value in that ladder is %s, shared by LOD indices %d and "
           "%d. The value rule takes the first, the positional rule the last, so on every "
-          "leaf of %s/part%d the two rules name clusters %d and %d - %d vs %d voxels, %d vs "
+          "leaf of %s mesh-row %d the two rules name clusters %d and %d - %d vs %d voxels, %d vs "
           "%d bricks - while printing the same error."
           % (fmt_tuple([v for v in A_lods if A_lods.count(v) > 1][:1]),
              A_lods.index(A_lods[-1]), len(A_span) - 1, short(A), A_part,
@@ -1351,7 +1627,7 @@ def report(assets, notes) -> str:
       "per-part table with a per-node pointer into it, not a per-node allocation.")
     lad_sigs = {}
     for _, a, r in assets:
-        acb2 = a["spans"]["clusters"][0]
+        acb2 = a["spans"]["representations"][0]
         for m, sigs in r["span_by_rep"].items():
             for s in sigs:
                 key = (s, tuple(round(f32(a["payload"], acb2 + c * CLUSTER_STRIDE + C_LOD_ERROR), 9)
@@ -1403,10 +1679,10 @@ def report(assets, notes) -> str:
           f"{n_single} | 0/0 | 0/0 |")
         w("")
         w(f"Single-level error values, ascending: "
-          + ", ".join(f"{f32(a['payload'], a['spans']['clusters'][0] + s * CLUSTER_STRIDE + C_LOD_ERROR):.6f}"
+          + ", ".join(f"{f32(a['payload'], a['spans']['representations'][0] + s * CLUSTER_STRIDE + C_LOD_ERROR):.6f}"
                       for s, _ in singles[:6])
           + f" ... ({n_single} values, max "
-          + f"{max(f32(a['payload'], a['spans']['clusters'][0] + s * CLUSTER_STRIDE + C_LOD_ERROR) for s, _ in singles):.6f})")
+          + f"{max(f32(a['payload'], a['spans']['representations'][0] + s * CLUSTER_STRIDE + C_LOD_ERROR) for s, _ in singles):.6f})")
         w("")
     w("## 7. Tree shape")
     w("")
@@ -1676,7 +1952,7 @@ def report(assets, notes) -> str:
                 continue
             seen.add(nid)
             nd = r["by"][nid]
-            cb = a["spans"]["clusters"][0]
+            cb = a["spans"]["representations"][0]
             cv = nd["coarse_val"]
             cp = nd["coarse_pos"]
             w(f"| {short(a)} | {nid} | {tag} | {len(nd['span'])} | {nd['span'][0]} | "
