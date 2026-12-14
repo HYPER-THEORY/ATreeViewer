@@ -888,6 +888,14 @@ class HierarchyProjection(object):
                 % (row, int(offsets[row]), int(offsets[row] + levels[row]), int(flat.size))
             )
         if flat.size and bool((flat < 0).any()):
+            # Signedness comes from the caller, never from a file: ``array_dtypes`` makes
+            # this column an unsigned read in both readers, so the cast above cannot go
+            # negative for anything a container hands over. A caller that builds the array
+            # in process can, and silently: without this refusal the value lands in a
+            # uint32 result column, wraps to the invalid marker, and the node then reports
+            # no representation and no voxels instead of failing. The range check keeps
+            # priority above this one because a span that runs past the array is the
+            # actionable finding whatever the entries hold.
             raise AtreeFormatError("voxel representation index array holds a negative entry")
         return flat
 
@@ -1278,6 +1286,12 @@ class HierarchyProjection(object):
         # type: (int) -> int
         index = int(row)
         if index < 0 or index >= self.row_count:
+            # The bound is the inclusive admissible range, which is the truth for every
+            # projection that has a row. An empty projection has no such range, so the
+            # clamped lower edge prints "0..0" and names a row zero that does not exist:
+            # the refusal is right, the sentence is only misleading, and the wording is
+            # inside the outward copy freeze. tests/test_refusal_surfaces.py pins it as it
+            # reads and docs/review/w6_refusal_surfaces.md carries the change request.
             raise AtreeFormatError(
                 "row %d out of range 0..%d" % (index, max(0, self.row_count - 1))
             )

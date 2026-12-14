@@ -1374,6 +1374,11 @@ class FallbackResource(object):
         out: List[Dict[str, object]] = []
         levels = self.node_voxel_representations(index)
         table = self.representation_rows
+        # The two label literals below are two of the three places the published label is
+        # spelled (the third is ``ui/facade.py``), and they are kept byte equal by
+        # tests/test_refusal_surfaces.py, which reads this function's own source: change one
+        # of them and that case goes red before the outward copy gate does, because the
+        # freeze only proves the string set, not that three sites agree on one member of it.
         for lod_index, representation in enumerate(levels):
             representation = int(representation)
             lod = float(table[representation]["lod_error"])
