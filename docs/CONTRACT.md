@@ -985,11 +985,11 @@ instead of 15 s and 5 s above the sum of its slices. The surface is dev4's five 
 plus the prose here and in the README: no `atreeviewer/**` module, no dev2 file and no dev3
 test file moved, which is the boundary 10.30 keeps.
 
-One consequence is on the printed side rather than the gate: `guard_note` compares a ledger
-record's `budget_s` with the tier's current guard, so the runs recorded here against 45 s -
-which stay quoted as measured throughout this document and in the README - now print
-`under a lower --budget 45.00 rather than the tier guard 50` instead of being labelled
-raised. The wording follows the direction of the difference; the figures are the history.
+One consequence is on the printed side rather than the gate: `guard_note` compares a ledger record's
+`budget_s` with the tier's current guard, so the runs recorded here against 45 s -- quoted as measured
+throughout this file -- now print `under a lower --budget 45.00 rather than the tier guard 50`.  The
+guard no longer sits above the tier it bounds: three default runs of `e11385d` on 2026-12-14 stopped at
+55.68, 52.41 and 52.38 s with exit 3.  10.92 is the ruling, the evidence, and the rule for both outcomes.
 
 ### 10.9 Blocked reasons must be re-derived, and three of them are now stale
 
@@ -7081,13 +7081,13 @@ other side, which is why the freeze covers the test's expectation as a consequen
 second rule.
 
 **What the freeze costs, measured.**  Nothing that the rename wave still owes. The lead verified that
-no outward key is spelled `rank`, and the scan agrees: the quoted name appears only in
-`tools/_rename.py` -- `POLICY_NAMES` at `:341` and its self-check cases -- and in one dated review log,
-never in a dict literal, a verb table or a message. `py tools/_rename.py --policy` judges all six remaining `rank`
-sites as source locals -- four in `atreeviewer/ui/facade.py:_voxel_reps`, where the published key is
-already `lod_index`, and two in `tests/test_core_format.py` -- and every other occurrence it meets as
-exempt array arithmetic. So 10.90 forbids a class of edit nobody is currently asking for, which is
-exactly what makes it cheap to honour.
+no outward key is spelled `rank`, and the scan agrees on `e11385d` (2026-12-14): `py tools/_rename.py
+--policy` judges 0 sites as the rule's own violation class -- 15 exempt, all array arithmetic and line
+anchors in `atreeviewer/core/model.py`, and 9 unjudged prose occurrences, 24 in total.  The tool states
+the rule at `tools/_rename.py:POLICY_NAMES` (`:364`) and `tools/_rename.py:SELFCHECK_CASES` (`:3308`).
+The six sites this paragraph named are gone: the counter at `facade.py:FakeController._voxel_reps`
+(`:2509`) is `lod_index`, published at `:2544`, and `tests/test_core_format.py` holds no `rank` word.
+10.90 therefore forbids a class of edit nobody is asking for, which is what makes it cheap to honour.
 
 **The one exception, and who signs it.**  dev7's single pixel-baseline re-record -- the frame set whose
 content the ordering rulings changed -- is permitted, and only on the lead's personal approval, because
@@ -7142,12 +7142,15 @@ record of the round that wrote them, and rewriting them to follow a later merge 
 the log is for. `docs/review/bake_manifest.md` and `docs/review/v4_truth.md` are shipped measurements,
 so they are held to the live rule.
 
-**Measured on this commit.**  The live gate prints 18 files, 137 symbol anchors, 904 bare numeric
-cites, 816 in-line locators, 30 history-labelled cites, 51 scratch cites, 0 live defects, and 86 cites
-still dead inside the dated logs, which only `--strict` counts against the exit status.  The same
-command over the seven manuals as they stood at 2e39fa7 counted 21 symbol anchors and 57 live
-defects, so this round converted 116 anchors, and every defect it cleared was a bare number in a file
-somebody else had edited -- which is why the rule is that a commit converts the cites it walks past.
+**Measured on this commit.**  The live gate over the round-6 base prints 20 files, 152 symbol anchors,
+909 bare numeric cites, 858 in-line locators, 32 history-labelled cites, 53 scratch cites, 0 live defects,
+and 98 cites still dead inside the dated logs, which only `--strict` counts against the exit status.  The
+figure this paragraph used to print -- 18 files, 137 anchors, 904 bare cites, 0 live defects -- was true of
+the commit it was cut at and false of the tree it merged into: `e11385d` measured 18 live defects across the
+seven manuals (README 1, CONTRACT 6, NAMING 4, `docs/order_impact.md` 7), and this round converted them.
+Every one was a number in a file somebody else had edited since its paragraph was cut, which is why 10.93
+makes the gate a per-commit requirement instead of a convention, and why the rule stays that a commit
+converts the cites it walks past.
 
 **What 10.77 deferred is now here.**  10.77's "Not claimed" paragraph closed by saying the durable fix
 was a tool that resolves the cites a commit touches, and that shipping it inside a behaviour fix would
@@ -7161,3 +7164,88 @@ sentence is *true*: a number inside the named function's block and a line that i
 describe the wrong clause. Only a reader can catch that, which is why the round that re-measures the
 manuals re-reads the facts behind the cites it touches -- `docs/FORMAT.md` item 6 states the same
 division from the format side.
+
+## 10.92 The 50 s guard sits inside the delivered tier's own measured spread
+
+**What was run, and on what.**  Four commands on 2026-12-14 from `worktrees/dev8`, all on the round-6
+base `e11385d` unless named otherwise, all recorded in `docs/review/w6_budget_position.md` with their
+load witnesses: `py -X utf8 tests/selftest.py` three times, the same command with `--budget 70` twice,
+and the same two forms on the previous base `724b55f`.  The numbers are the point of this section, so
+they are stated before any conclusion: `e11385d` default stopped at **55.68, 52.41 and 52.38 s, exit 3**
+in all three, each with its load witness inside the 1.60 quiet band; `e11385d` at `--budget 70` finished
+at **47.92 and 49.25 s** and exited **1**; `724b55f` default finished at **45.93, 47.10 and 49.05 s, exit
+0**; `724b55f` at `--budget 70` finished at **51.32 and 57.08 s, exit 0** with both runs labelled above
+the band.  Nothing here was measured offscreen and no figure is a model.
+
+**Fact 1: the guard is a clock, not a ceiling, on the delivered tree.**  10.8 justified moving 45 s to
+50 s because a guard below the tier's finished spread "reports a clock and not a regression".  On
+`e11385d` the guard is *inside* the finished spread: the tier completes in 47.92-49.25 s when it is
+allowed to finish, and 50 s is below the 52.38 s it took when it was not.  That is the same defect 10.8
+named, one step further along, and the text of 10.8 has to say so rather than repeat "45-50 s of a 60 s
+ceiling" as though the margin were intact.
+
+**Fact 2: the slices, not the total, are where the overrun lives.**  Group maxima on `e11385d` measured
+core 3.94 s, render 5.31 s, ui 16.18 s (16.59 s with the warmup case), cli 15.63 s, static 4.95 s, steps
+0.42 s, plus `test_gates_wired` at 1.08 s, which no slice bills.  Against the binding cut (core 4, render
+4, ui 11, cli 20, static 3, steps 3) three groups are over and two of them carry cases 10.8 has never
+seen: `test_gates_wired` arrived with `13e1feb` and `test_ui_warmup` with `1a25c62`.  A re-cut of the
+slices alone accounts for 10.7 s of the 4.05 s overrun; a guard move without the re-cut spends money on a
+group nobody measured.
+
+**Fact 3: "default not recorded" is a consequence, not a claim about the tier.**  `main` pops the ledger
+entry and prints `tiers: default not recorded` when the run stops at the guard (`tests/selftest.py:main`,
+refusal at `:1210-1218`), and the ledger itself is `ROOT/cache/selftest/tier_ledger.json` -- gitignored,
+per worktree, absent on a fresh checkout.  Neither is evidence that no delivered tier exists.  What the
+same code path does prove is worse: a stopped run prints `TOTAL 4 pass, 0 fail`, because the suites that
+finished are counted and the suite that was running is not, so the summary line cannot be read as
+coverage.  That print is dev5's file to fix; this round documents it instead of touching it.
+
+**The ruling.**  The guard stays at 50 s and the ceiling stays at 60 s.  This section does not move a
+number, does not default `--budget`, does not skip or retry a tier, and does not relax an assertion -- all
+five of which 10.30 keeps out of a run's own discretion.  What it changes is the obligation:
+
+1. the tier owes the guard, not the reverse.  dev5's wave is to bring `e11385d` back inside 50 s, and a
+   red tier is the first fact to establish, because the three machine-absolute paths the static gate
+   refuses on `e11385d` make any timing claim about that tree provisional;
+2. a guard re-base is a decision the lead signs, on the evidence set written in
+   `docs/review/w6_budget_position.md` section 7 (two quiet-band runs whose burst medians agree, one
+   finished run under a raised `--budget` with its `guard_note`, a per-suite table naming the group that
+   moved, and the slices re-cut to the new observed maxima before the total moves);
+3. 10.8's slice paragraph is now wrong in one respect that is not a rounding error: it sums to 45 s while
+   the guard reads 50 s.  The sum stays quoted as history and every new reader is pointed here;
+4. `steps 3 s` is over-provisioned by 2.58 s against its measured cost and the freed allowance is
+   reported as freed, not silently spent.
+
+**What this round did not decide.**  Whether the ui group or the static group is the one that gets
+trimmed is dev5's and dev6's call, not a docs ruling; whether `test_gates_wired` and `test_ui_warmup`
+should be inside the delivered tier at all is a scope question for the lead.  Both are named here so the
+next reader finds them in the contract rather than in a scratch log.
+
+## 10.93 A commit that edits a manual runs the anchor gate, and the gate is measured, not assumed
+
+**The requirement.**  Any commit that changes `README.md`, `docs/CONTRACT.md`, `docs/ARCHITECTURE.md`,
+`docs/FORMAT.md`, `docs/NAMING.md`, `docs/order_impact.md` or `docs/v4_gaplist.md` runs
+`py -X utf8 docs/review/check_anchors.py` and reports its exit status, and it converts the defects it
+walks past in the files it owns.  10.91 shipped the checker and described the convention; this section
+makes it a gate, because a convention that nobody is asked to satisfy is a preference.  The measured
+reason is on the record: the round-6 base carried **18 live defects** across those seven manuals (README
+1, CONTRACT 6, NAMING 4, `docs/order_impact.md` 7), and 10.91's own "Measured on this commit" paragraph
+claimed 0.  The claim was true of the commit it was cut at and false of the tree it landed on, which is
+exactly the failure mode a per-commit gate catches.
+
+**Line-count discipline is part of the gate.**  `docs/CONTRACT.md` cites itself by line number in prose
+the checker cannot see (`:15`, `:49`, `:180-184`, `:345`, `:529`, `:720-723`, `:4280`, `:4810`, `:6806`),
+and `docs/order_impact.md` is cited that way from 10.87, 10.89 and 10.90 (`:528`, `:566`, `:574`,
+`:580`).  Editing those files therefore has to be line-neutral, or every cite below the edit moves by one
+and the file gets quietly worse while the gate stays green.  New material goes at the end of the file.
+A paragraph that describes an older tree takes the `(older tree)` marker, which is what 10.81's
+inventory table now carries in its site column.
+
+**What the gate cannot see, and who has to wire it.**  `check_anchors.py` is not invoked by
+`tests/selftest.py`, not listed in `tests/test_gates_wired.py`, and not a `tools/` gate, so nothing stops
+a manual commit from skipping it; `tests/**` is outside this round's ownership, so the wiring is a
+proposal rather than a change.  The smallest honest case, for whoever owns `tests/test_gates_wired.py`:
+one that runs `py -X utf8 docs/review/check_anchors.py --strict` over the delivered manuals and asserts
+exit 0, mirroring how the ASCII and rename gates are pinned -- `--strict` because the dated logs are
+allowed to rot and the manuals are not.  Until that exists, the requirement is honoured by pasting the
+command output into the report, which is what this round's report does.

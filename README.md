@@ -133,10 +133,10 @@ python -m atreeviewer --cli --info         # same facade, one command from argv
 python -m atreeviewer.cli --load assets/yoshino_cherry_01/Tree_Yoshino_Cherry_01_D.atree \
     --json-stdio
 python -m atreeviewer.cli --command "load path/to/tree.atree" --command info
-python -m tests.selftest                   # the whole self test, 41.26 s against a 45 s guard
-                                           # on a desktop measuring load witness 1.19x stall at the
-                                           # start and 1.02x when the run ended (the guard that run
-                                           # answered to is 45 s; contract 10.8 sets it to 50 s now)
+python -m tests.selftest                   # the whole self test: 41.26 s against the 45 s guard
+                                           # it answered to on that tree (contract 10.8 moved the guard
+                                           # to 50 s, and contract 10.92 records that the delivered tier
+                                           # stops past it on e11385d: 52.38-55.68 s, exit 3, 2026-12-14)
 ```
 
 Paths may be quoted (`load "C:/some path/tree.atree"`) and several commands may
@@ -406,10 +406,10 @@ decorator on the case it describes, a row that cites no case running in the deli
 tier, a grammar verb nobody maps, or a README row
 that drifts from the data fails the build. The table below is generated from that data.
 
-The delivered run is the default tier: `python tests/selftest.py` inside the 50 s budget
-is the number this repository reports green, `--quick` is the same suite with the shipped
-assets taken away and `--full` is the same suite with the extra asset tier added back, and
-the summary prints exactly which cases the default excludes and what each of them costs.
+The delivered run is the default tier: `python tests/selftest.py` against the 50 s guard is the number
+this repository is held to, and on `e11385d` it is red -- three runs stopped at 52.38, 52.41 and 55.68 s,
+exit 3 (contract 10.92; the runs are in `docs/review/w6_budget_position.md`). `--quick` drops the shipped
+assets, `--full` adds the extra tier back, and the summary prints which cases the default excludes and their cost.
 `tier` names the run this row's proof needs: `delivered` means every case the row cites
 runs inside the delivered self test, and a row that also leans on cases only `--full` runs
 says so with their count instead of reading as covered. Ruling 10.23 is why that cell is
@@ -892,7 +892,7 @@ below are quoted from the recorded 41.26 s run unless a paragraph names the tree
 
 `--full` now carries its own 120 s guard by default (`FULL_BUDGET_S` in
 `tests/selftest.py`, `--budget` still overrides): the delivered run is what contract 10.8
-budgets at 45 s, and asking the wider tier to fit the narrower tier's clock would only
+budgets at 50 s, and asking the wider tier to fit the narrower tier's clock would only
 produce a run that stops half way. A run that does stop at its budget exits **3** and
 refuses to record its tier, because a prefix of a tier is not that tier:
 
@@ -923,11 +923,11 @@ arrive with the condition that produced them. Contract 10.31 made it a **pair**:
 reading before its first case and a second one when it stops sampling -- at the guard trip when the
 guard is what stopped it, otherwise after the last suite -- and prints and records both. The ledger
 schema stayed additive: `witness` is still the start reading and `witness_end` joins it with the same
-shape, which is why a phase 14 record still reads here. Nothing about the gate changed: the guard is still
-45 s, `--budget` still only raises it, a stopped run still exits 3 and still refuses its tier, and
-no figure in this page is divided by the witness. The witness explains a number and never cancels
-one: `LoadWitnessWiringTest.test_the_guard_and_the_exit_codes_are_untouched` fails the run if the
-45 s guard, the 120 s `--full` guard or any of the five exit codes moves,
+shape, which is why a phase 14 record still reads here. Nothing about the gate changed in that wave: the
+guard was still 45 s (contract 10.8 has since moved it to 50 s), `--budget` still only raises it, a stopped
+run still exits 3 and still refuses its tier, and no figure in this page is divided by the witness. The
+witness explains a number and never cancels one: `LoadWitnessWiringTest.test_the_guard_and_the_exit_codes_are_untouched`
+fails the run if the 50 s guard, the 60 s ceiling, the 120 s `--full` guard or any of the five exit codes moves,
 `test_the_record_carries_the_witness_and_refuses_without_one` fails it if a default ratio ever
 appears in `record_tier`, and `test_the_end_sample_never_buys_the_run_more_time` fails it if the
 second reading can move a verdict: `tests/selftest.py` snapshots `budget.exceeded()` into
@@ -985,7 +985,7 @@ variable, no CPU count and no directory
 listing; `test_the_witness_itself_is_bounded_and_reads_no_environment` asserts that
 `load_witness` touches none of `os.environ`, `subprocess`, `cpu_count`, `getloadavg`, `os.listdir`
 or `platform.uname` and holds its 0.30 s cost ceiling,
-and `test_the_guard_and_the_exit_codes_are_untouched` asserts the same for the 45 s guard, the
+and `test_the_guard_and_the_exit_codes_are_untouched` asserts the same for the 50 s guard, the
 `FULL_BUDGET_S` figure and all five exit codes, so a
 later phase cannot quietly turn the explanation into an excuse.
 
@@ -1172,7 +1172,8 @@ the wave A run's own `tiers` block [cache/tmp/p16_tier_final.txt]:
 
 The slices that bind are the contract 10.8 re-cut taken on the merged `d1c86f9` tree, which 10.26
 restates as the ruling: core 4 s, render 4 s, ui 11 s, cli 20 s, static 3 s and steps 3 s, summing
-to the 45 s the default tier guards, and the numbers below are quoted against them. The older
+to 45 s against the 50 s guard the delivered tier now answers to -- 10.8 keeps that 5 s as slack on the
+clock, not an allowance -- and the numbers below are quoted against them. The older
 phase 8 line in the same section (ui 16 s, cli 16 s, steps 2 s) is marked superseded there and
 spends nothing here. `test_cli_vram_pressure` is not a separate line: its
 default cases are inside the cli figure.
@@ -1697,7 +1698,7 @@ the ruling names (`EmptySessionFrameRuleTest`, seven rules). Phase 14 added the 
 contract 10.30 (`LoadWitnessWiringTest`, five rules then): the witness is sampled before the run reports
 or discovers anything, `record_tier` is called with it and refuses a tier without one, the printed
 tier line names both the witness and the guard the record actually ran under, `load_witness` reads
-no environment and no process table and holds its 0.30 s ceiling, and the 45 s guard, the 120 s
+no environment and no process table and holds its 0.30 s ceiling, and the 45 s guard then shipped, the 120 s
 `--full` guard, the five exit codes and the `budget.exceeded()` call the refusal runs through are
 still the shipped ones. This phase takes that class from five rules to ten and adds
 `Phase15CostRuleTest` with four: the run samples the machine at both ends and says which moment each
