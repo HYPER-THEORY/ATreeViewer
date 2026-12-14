@@ -1386,4 +1386,4 @@ is what the pinned text said before that happened.
    are quoted by `synth_atree.py:1009-1017` and compared in full by `test_core_format.py:2588`,
    while no case pins the version sentence, so that half of the agreement rests on
    inspection alone. 10.82 asks for one frozen message shape on the ladder check; the two
-   sentences match at `validate_tree` `:766-776`, `_check_voxel_spans` `:1106-1111`; gaplist 4 owns it.
+   sentences match at `validate_tree` `:766-776`, `_check_voxel_spans` `:1106-1111`; the retired gap list's item 4 owned it.

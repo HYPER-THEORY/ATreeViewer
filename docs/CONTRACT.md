@@ -2822,7 +2822,7 @@ invariant, and the helper says so): O(rows), no recursion, no depth to overflow.
 is preferred when the session carries one, and trusted only after `mips_agree` has checked it
 against the tree beside it: a leaf at 0, an interior node strictly above every child, nothing
 negative.  That check is not paranoia about a malformed file, it is what the fallback reader is --
-`atreeviewer/core/_fallback.py` declares `mip_level` in its `NODE_DTYPE` and can answer 0 for
+`atreeviewer/cli/_fallback.py` declares `mip_level` in its `NODE_DTYPE` and can answer 0 for
 every node, which taken at face value is one band containing the whole asset: the menu would show
 a single count and Alt+click would select the world.  The stand-in controller fails the same test
 deliberately (`facade.py` fakes the column as a depth), so the model derives honest heights from
