@@ -194,14 +194,17 @@ saw is real but belongs to the other table: `num_material_ranges` per representa
 1236 / 842 / 637 / 165 rows, which is section 2.1 above. Both readings are true, they are different
 fields, and the fixture now carries both.
 
-**Correction to `docs/review/w6_fixture_shape.md` section 4.** That note attributes the value 1 to
-leaves and the ladder to internal nodes, and gives `{1: 1180, 5..9: ...}` as one undivided histogram.
-The split is the other way round: `child0 == 0xFFFFFFFF` marks the leaf (docs/FORMAT.md:316), and a
-leaf is where the LOD chain lives because it names an instance (`instance_index`, offset 60), while an
-internal node reaches one row per level down the branch. The aggregate numbers in that section are
-correct; the sentence assigning them to node kinds is not. I did not edit `w6_fixture_shape.md` --
-it is round-6 evidence, and rewriting evidence is worse than superseding it. This section is the
-correction; `w6_fixture_shape.md` is left as written.
+**Correction to `docs/review/w6_fixture_shape.md` section 4.** That note (lines 82-84) states "a leaf
+stores **one** index (1180 nodes in tier A, 786 in B, 617 in C, 145 in D) and an internal node stores
+its [ladder]". The split is the other way round, and the counts belong to the other kind: with
+`child0 == 0xFFFFFFFF` marking the leaf (docs/FORMAT.md:316), tier A has 1181 leaves storing ladders of
+5 to 9 rows and 1180 internal nodes storing one row each. A leaf is where the LOD chain lives because it
+names an instance (`instance_index`, offset 60), while an internal node reaches one row per level down
+the branch. The aggregate numbers in that section are correct; the sentence assigning them to node kinds
+is not. I did not edit `w6_fixture_shape.md` -- it is round-6 evidence and outside this round's scope,
+and rewriting evidence is worse than superseding it. This section is the correction. Two other claims in
+the same paragraph stand and are re-measured here: `voxel_index_count` is the ladder length, and no tier
+has a 2 in it (`twos=0` on all eight rows above).
 
 ### What was added to make it a gate
 
