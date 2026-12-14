@@ -1,0 +1,32 @@
+probe:  docs/review/w8_ladder_shape.py
+assets: ../../assets/yoshino_cherry_01
+rule:   a leaf stores its archetype ladder, a branch node stores 1, the value 2 is not a shipped span length
+
+tier A real    nodes=2361  leaf n=1181  hist={5: 251, 6: 509, 7: 63, 8: 264, 9: 94}
+tier A real    branch n=1180  hist={1: 1180}              branch_stores_one=ok leaf_stores_a_ladder=ok no_node_stores_two=ok spans_sum_to_the_array=ok kinds_partition_nodes=ok
+tier A replica leaf n=1181  hist={5: 251, 6: 509, 7: 63, 8: 264, 9: 94}
+tier A replica branch n=1180  hist={1: 1180}              branch_stores_one=ok leaf_stores_a_ladder=ok no_node_stores_two=ok spans_sum_to_the_array=ok kinds_partition_nodes=ok
+tier A replica_matches_shipped_histogram=True indices=8888/8888
+tier A as recorded by the writer: leaves={5: 251, 6: 509, 7: 63, 8: 264, 9: 94} branches={1: 1180} matches_shipped=True indices=8888/8888
+
+tier B real    nodes=1573  leaf n=787   hist={5: 200, 6: 413, 7: 1, 8: 172, 9: 1}
+tier B real    branch n=786   hist={1: 786}               branch_stores_one=ok leaf_stores_a_ladder=ok no_node_stores_two=ok spans_sum_to_the_array=ok kinds_partition_nodes=ok
+tier B replica leaf n=787   hist={5: 200, 6: 413, 7: 1, 8: 172, 9: 1}
+tier B replica branch n=786   hist={1: 786}               branch_stores_one=ok leaf_stores_a_ladder=ok no_node_stores_two=ok spans_sum_to_the_array=ok kinds_partition_nodes=ok
+tier B replica_matches_shipped_histogram=True indices=5656/5656
+tier B as recorded by the writer: leaves={5: 200, 6: 413, 7: 1, 8: 172, 9: 1} branches={1: 786} matches_shipped=True indices=5656/5656
+
+tier C real    nodes=1235  leaf n=618   hist={5: 286, 6: 332}                
+tier C real    branch n=617   hist={1: 617}               branch_stores_one=ok leaf_stores_a_ladder=ok no_node_stores_two=ok spans_sum_to_the_array=ok kinds_partition_nodes=ok
+tier C replica leaf n=618   hist={5: 286, 6: 332}                
+tier C replica branch n=617   hist={1: 617}               branch_stores_one=ok leaf_stores_a_ladder=ok no_node_stores_two=ok spans_sum_to_the_array=ok kinds_partition_nodes=ok
+tier C replica_matches_shipped_histogram=True indices=4039/4039
+tier C as recorded by the writer: leaves={5: 286, 6: 332} branches={1: 617} matches_shipped=True indices=4039/4039
+
+tier D real    nodes=291   leaf n=146   hist={5: 101, 6: 45}                 
+tier D real    branch n=145   hist={1: 145}               branch_stores_one=ok leaf_stores_a_ladder=ok no_node_stores_two=ok spans_sum_to_the_array=ok kinds_partition_nodes=ok
+tier D replica leaf n=146   hist={5: 101, 6: 45}                 
+tier D replica branch n=145   hist={1: 145}               branch_stores_one=ok leaf_stores_a_ladder=ok no_node_stores_two=ok spans_sum_to_the_array=ok kinds_partition_nodes=ok
+tier D replica_matches_shipped_histogram=True indices=920/920
+tier D as recorded by the writer: leaves={5: 101, 6: 45} branches={1: 145} matches_shipped=True indices=920/920
+
