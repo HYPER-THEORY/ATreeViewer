@@ -460,14 +460,26 @@ in section 4.2 (`> 300`, "one label column") are measured against it.
 
 ## 7. Reproduce this round
 
+The order of these two lines is the whole finding, so they are written in the order that shows it. In a
+cmd window:
+
     cd worktrees/dev6 && git checkout dev/6-w8
     set ATREEVIEWER_ASSETS=<the shipped asset folder>
-    py -X utf8 -m unittest tests.test_ui_docks                  -> 15 failures
-    set QT_QPA_PLATFORM=offscreen
-    py -X utf8 -m unittest tests.test_ui_docks                  -> OK
-    py -X utf8 docs/review/w8_surface_probe.py                  -> the shared-variable table
+    py -X utf8 -m unittest tests.test_ui_docks
+        -> Ran 275 tests ... OK                 (the setdefault in section 0.1 put it on offscreen)
+    set QT_QPA_PLATFORM=windows
+    py -X utf8 -m unittest tests.test_ui_docks
+        -> Ran 275 tests ... FAILED (failures=15)
 
-and once per environment for the matrix: `QT_STYLE_OVERRIDE=Fusion`, `QT_ENABLE_HIGHDPI_SCALING=0`.
+Both lines were re-run on the delivered commit `184fa79` and gave exactly the results above: 0 `FAIL:`
+lines bare, 15 with the desktop platform exported. The 15 are the names in section 1; the deliverable is
+docs-only, so no code path these two lines execute has changed since the inventory was taken.
+
+For the environment matrix in section 4.1, add one of these to the exported-desktop run:
+
+    set QT_STYLE_OVERRIDE=Fusion
+    set QT_ENABLE_HIGHDPI_SCALING=0
+
 The four probe invocations that produced sections 4.1 and 4.2, verbatim from the delivery shell (Bash on
 Windows, so the env prefix form works; a cmd window needs `set` lines instead):
 
@@ -485,6 +497,9 @@ module imports it. The three hygiene checks that bound this deliverable:
                                    -> Ran 18 tests, FAILED (failures=1)
 
 and that one failure is the pre-existing machine-path case about `docs/review/w5_dev4_*`, which dev4
-owns; the probe adds none. The outward freeze was not touched either: the fingerprint the round-6
-close-out recorded, `2a5bbe44ca8133ce`, is what the delivered tree still prints.
+owns; the probe adds none. The outward freeze was not touched either -- `py tools/_rename.py --freeze`
+on the delivered tree prints:
+
+    outward copy: 1343 strings in 35 files, 60555 characters, fingerprint 2a5bbe44ca8133ce
+    verdict: outward copy matches the frozen point (2a5bbe44ca8133ce), 1343 strings
 
