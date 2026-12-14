@@ -136,6 +136,27 @@ is what `tools/_run_audit.py` is for (section 7).
 
 ## 6. Fact (B): are the 17 failures a regression, and is the window 2e39fa7..e11385d?
 
+**Refuted as a code regression, on the leader's own commands.** `docs/review/w7_leader_findings.md`
+section 4 records three measurements, and the sentence in question rests on all three:
+
+```text
+main @ fb6f327       py tests/selftest.py --quiet --budget 70               17 fail in 58.46s
+_lead_e11 @ e11385d  py tests/selftest.py --quiet --budget 150              17 fail in 62.46s
+_lead_e11 @ e11385d  py tests/selftest.py --quiet --budget 150 --suite ui_docks   15 fail in 21.73s
+```
+
+Two things are missing from that set, and both are needed before the failures can be attributed
+to a commit. First, no run of the *same* trees at a budget the tree's own cost fits inside: every
+one of those numbers was taken with the guard already close, and the driver's completed cells
+(`c1`, `c2`, 300s or 600s) are the same suite lists on the same commits with that pressure removed.
+Second, no run of an *earlier* commit at the same low budget: `2e39fa7` is the commit the leader
+names as "the last known completed run with zero UI failures", but the zero there was measured at
+`--budget` high enough to finish (49.26s), so comparing it to a `--budget 70` run at `fb6f327`
+compares a configuration, not a commit. The `b70` cells close that gap by running 2e39fa7, e11385d
+and fb6f327 at the leader's own 70s.
+
+What the completed cells say instead:
+
 ```text
 @@ITEMS@@
 ```
@@ -143,6 +164,12 @@ is what `tools/_run_audit.py` is for (section 7).
 ```text
 @@WINDOW@@
 ```
+
+@@BCLAIM@@
+
+## 6.1 The UI suites at 2e39fa7, which the brief asked to be settled
+
+@@UICLAIM@@
 
 ## 7. The honesty gate, and its teeth
 
@@ -211,7 +238,31 @@ $ py -X utf8 docs/review/w8_bracket_measure.py --reelide
 
 ## 8. What this changes for the team
 
-@@AFTER@@
+Four things, in the order someone can act on them.
+
+1. **No tier verdict should be quoted without its audit.** `py -X utf8 tools/_run_audit.py <log>`
+   exits 1 on a log that is a lie or was aborted, and `tests/test_run_audit.py` keeps that tool
+   honest from inside the delivered tier (7 cases, measured 11 ms, no child process). A "0 fail"
+   that has not been through it is a claim about a string, not about the tree.
+2. **dev5 owns two defects here, and both are in `tests/`, not in the product.** The guard is
+   checked after a suite is collected but before it is returned (`tests/harness.py:1479`), so the
+   work of the suite that trips it is thrown away twice -- once from the stream, once from the
+   list. And the shipped 50s default is below the measured cost of the tier it is supposed to
+   bound: every completed run in this document, on every commit, needed 67s to 136s of wall time
+   on a machine that was not idle. The minimal fix for the first is to let `run_suites` hand back
+   what it observed before it raises, so a `TOTAL` line can only ever sum observations. The second
+   is a decision about the contract's time allocation, not a code bug, and it belongs to the
+   leader.
+3. **The budget changes what the run measures, so a budget is part of a result.** The bracket's
+   cells at 300s and 600s are not "the same run with more patience": they are a different
+   measurement from the 70s and 150s runs, and the numbers they produce differ (section 6). Any
+   quoted failure count should carry its `--budget`, and `w7_leader_findings.md` section 4 should
+   be read as a statement about three low-budget runs.
+4. **One deterministic failure in the window is named, owned and small.** `dev4`'s
+   `docs/review/w5_dev4_shape_gap.py:25` still trips `StaticCheckTest.test_no_machine_absolute_paths`
+   at every commit that carries it (`2e39fa7` and `724b55f` predate the file and are clean). It is
+   the only failure that reproduced identically across reps, budgets and commits in this
+   measurement, and it is a path literal in a review document.
 
 ## 9. Not covered, and where I disagree with the brief's framing
 
