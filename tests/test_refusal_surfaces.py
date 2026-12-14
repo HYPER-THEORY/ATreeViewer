@@ -37,9 +37,11 @@ Item 3, three producers of one LOD label sentence
     so the pin is shown to be able to fail without editing the product.
 
 Cost policy: contract 10.8 bills the delivered tier 50 s, so this module measures itself.
-``CostGuardTest`` fails if the work below costs 150 ms or more, and ``tearDownModule``
-prints the split between import cost and case cost. The shipped assets stay closed: every
-array here is hand built or comes from dev4's small synthetic writer.
+``CostGuardTest`` replays the whole cost of the module once and fails if that replay
+reaches 150 ms; ``tearDownModule`` then prints the sum of the case bodies, which is what
+the tier pays, separately from the cold import cost and from the wall clock the harness
+spends between the two. The shipped assets stay closed: every array here is hand built or
+comes from dev4's small synthetic writer.
 """
 
 from __future__ import annotations
@@ -99,6 +101,11 @@ _PCT_SPEC = re.compile(r"%(?:[-+ #0]*\d*(?:\.\d+)?)[dfeEgG]")
 
 _WORK_T0 = time.perf_counter()
 _TIMINGS: List[Tuple[str, float]] = []
+#: Summed test body time, which is what the tier actually pays for. A wall clock between
+#: the module import and its teardown is not: under ``tests/selftest.py`` the suites run
+#: one after another, so that span measures the harness, not this file (20.5 s of it in
+#: the round 6 recording, against 45 ms of cases).
+_CASE_SECONDS = [0.0]
 
 _FIXTURE: Dict[str, Any] = {}
 
@@ -260,25 +267,33 @@ def tearDownModule() -> None:
     holder = _FIXTURE.pop("holder", None)
     if holder is not None:
         holder.cleanup()
-    work = time.perf_counter() - _WORK_T0
-    total = _IMPORT_SECONDS + work
+    cases = _CASE_SECONDS[0]
+    elapsed = time.perf_counter() - _WORK_T0
     sys.stdout.write(os.linesep)
     sys.stdout.write("tests/test_refusal_surfaces.py measured cost" + os.linesep)
     for label, seconds in _TIMINGS:
         sys.stdout.write("    %-52s %7.1f ms" % (label, seconds * 1000.0) + os.linesep)
-    sys.stdout.write("    %-52s %7.1f ms" % ("case work, all classes", work * 1000.0) + os.linesep)
+    sys.stdout.write("    %-52s %7.1f ms" % ("case bodies, summed (the tier pays this)",
+                                             cases * 1000.0) + os.linesep)
     sys.stdout.write("    %-52s %7.1f ms" % ("module imports (cold on this interpreter)",
                                              _IMPORT_SECONDS * 1000.0) + os.linesep)
-    sys.stdout.write("    %-52s %7.1f ms" % ("module total", total * 1000.0) + os.linesep)
+    sys.stdout.write("    %-52s %7.1f ms" % ("wall clock import to teardown (harness, not cost)",
+                                             elapsed * 1000.0) + os.linesep)
     sys.stdout.write("    quick tier allowance for this file: 150.0 ms of case work" + os.linesep)
-    if work * 1000.0 >= 150.0:
-        sys.stdout.write("    BUDGET EXCEEDED: case work is %.1f ms over the allowance"
-                         % (work * 1000.0 - 150.0) + os.linesep)
+    if cases * 1000.0 >= 150.0:
+        sys.stdout.write("    BUDGET EXCEEDED: case bodies are %.1f ms over the allowance"
+                         % (cases * 1000.0 - 150.0) + os.linesep)
     sys.stdout.flush()
 
 
 class _RefusalSurfaceTest(unittest.TestCase):
     """Shared assertion for the two text rules a refusal sentence has to keep."""
+
+    def setUp(self) -> None:
+        self._body_t0 = time.perf_counter()
+
+    def tearDown(self) -> None:
+        _CASE_SECONDS[0] += time.perf_counter() - self._body_t0
 
     def assertSingleLineAscii(self, text: str, what: str) -> None:
         self.assertNotIn("\n", text, "%s must stay one line" % what)
@@ -339,7 +354,7 @@ class NegativeVoxelEntryGuardTest(_RefusalSurfaceTest):
         self.assertEqual(int(wrapped[0]), int(C.K_INVALID_INDEX))
 
     def test_the_range_check_still_speaks_first(self):
-        # Ordering is part of the contract: a span that runs past the array is the more
+        # The order is fixed on purpose: a span that runs past the array is the more
         # actionable finding, so it keeps priority over the sign of an entry inside it.
         nodes, representations = leaf_tree(1)
         nodes["voxel_index_count"][:] = 2

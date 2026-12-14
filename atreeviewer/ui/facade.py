@@ -2529,6 +2529,14 @@ class FakeController:
         # than one level on purpose: no shipped asset does (every internal node of all
         # four files carries exactly one), which is precisely why the coarsest-selection
         # branch of ``default_representation`` below is only ever exercised here.
+        # The label literal below is the third spelling of the published label, after
+        # ``core/model.py:voxel_label`` and ``cli/_fallback.py``; it is written with
+        # ``str.format`` where the other two use ``%``, which is why the lockstep is pinned
+        # by rendering rather than by text equality -- tests/test_refusal_surfaces.py reads
+        # this function's source and compares what all three produce. The mesh label right
+        # after it is deliberately shorter than the shipped pair: this double has no
+        # triangle row to count, and the divergence is recorded in
+        # docs/review/w6_refusal_surfaces.md instead of being asserted as parity.
         for lod_index in range(levels):
             step = levels - lod_index
             err = round(0.25 * (0.5 ** (depth + step)), 6)
