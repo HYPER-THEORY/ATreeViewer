@@ -511,5 +511,136 @@ class WholeTreeNamingGateTest(unittest.TestCase):
             "the used row set is not a subset of the table")
 
 
+class TruncatedRunVerdictTest(unittest.TestCase):
+    """10.23 turned on the runner: a stopped run may not report better than the rows it saw.
+
+    The gate this case guards is the one every other claim in this repository leans on. Until
+    ``4082ce3`` a run the 50 s guard stopped printed ``TOTAL 4 pass, 0 fail, 0 error, 0 skip`` while
+    the same log, tens of lines above, showed ``test_static_checks 17 pass 1 fail`` and
+    ``test_cli_empty_session 13 pass 2 error`` (``cache/w8/repro_prefix.log`` on this box). The
+    cause was structural: ``harness.run_suites`` collects a suite, then asks the budget, then
+    raises -- and raising unwinds the frame that held the finished results. Every "0 fail" quoted
+    from a truncated run in the last two rounds described nothing.
+
+    So this case does not read the source, it runs the loop. It builds a suite that fails, a
+    synthetic guard that says "spent" the moment that suite is back, and asserts three separate
+    claims: the failure survives the abort, the suites that never started are named rather than
+    counted as skips, and the conclusion line refuses the verdict while still stating the counts.
+    A runner that only collected results *after* consulting the clock, or that spelled the
+    stranded suites ``SKIP``, or that printed the old headline, fails here.
+
+    Cost, measured on this tree from the delivered tier's own per case rows: the three cases below
+    together 3 ms, because each runs one trivial ``unittest`` case through the real collector.
+    """
+
+    def _suites(self):
+        """One suite that fails, one that passes, one that must never be reached.
+
+        The probe classes are built inside the case on purpose: ``harness.discover`` collects every
+        ``TestCase`` subclass in a test module, so a module level synthetic failure would run in
+        the delivered tier and red it for the wrong reason.
+        """
+        class BrokenProbe(unittest.TestCase):
+            def test_invented_failure(self):
+                self.fail("synthetic failure invented by TruncatedRunVerdictTest")
+
+        class CleanProbe(unittest.TestCase):
+            def test_invented_pass(self):
+                pass
+
+        return [
+            ("probe_failing", unittest.TestSuite([BrokenProbe("test_invented_failure")])),
+            ("probe_clean", unittest.TestSuite([CleanProbe("test_invented_pass")])),
+            ("probe_never_reached", unittest.TestSuite([CleanProbe("test_invented_pass")])),
+        ]
+
+    class TripAfter(harness.Budget):
+        """A guard whose readings are counted instead of timed, so the trip is deterministic.
+
+        ``exceeded()`` is asked twice per suite by the runner loop (once before, once after), so
+        ``after`` suites are the ones allowed to finish before the guard claims the budget is spent.
+        """
+
+        def __init__(self, label: str, after: int) -> None:
+            harness.Budget.__init__(self, 3600.0, label)
+            self.after = after
+            self.asks = 0
+
+        def exceeded(self) -> bool:
+            self.asks += 1
+            return self.asks > 2 * self.after
+
+    def test_a_failure_observed_before_the_trip_survives_it(self):
+        import selftest as runner
+
+        results: list = []
+        budget = self.TripAfter("synthetic", 1)
+        with self.assertRaises(harness.BudgetExceeded) as caught:
+            runner.run_suites(self._suites(), budget, io.StringIO(), results)
+        rows = harness.summary_rows(results)
+        counts = harness.count_statuses(rows)
+        self.assertEqual(
+            counts["FAIL"], 1,
+            "the abort discarded the failure this run had already observed: rows %s" % (rows,))
+        self.assertEqual(
+            [outcome.name for outcome in results if not getattr(outcome, "unrun", False)],
+            ["probe_failing"],
+            "a suite that never ran may not be recorded as one that did")
+        self.assertEqual(
+            counts["SKIP"], 0,
+            "the suites that never started are placeholders, not skips: %s" % (rows,))
+        self.assertEqual(
+            counts.get("UNRUN", 0), 2,
+            "both suites after the trip have to be named as never started: %s" % (rows,))
+        self.assertIn(
+            "probe_clean", str(caught.exception),
+            "the guard message has to name the suite it stopped at: %s" % caught.exception)
+
+    def test_the_conclusion_refuses_the_verdict_and_states_what_it_saw(self):
+        import selftest as runner
+
+        results: list = []
+        budget = self.TripAfter("synthetic", 1)
+        with self.assertRaises(harness.BudgetExceeded) as caught:
+            runner.run_suites(self._suites(), budget, io.StringIO(), results)
+        rows = harness.summary_rows(results)
+        lines = runner.verdict_lines(
+            harness.count_statuses(rows), len(harness.count_blocked(rows)), results, budget,
+            1234.0, str(caught.exception))
+        text = "".join(lines)
+        self.assertIn("NOT A VERDICT", text, "a stopped run printed a conclusion anyway: %r" % text)
+        self.assertIn("probe_never_reached", text, "the suites that did not run are not named: %r" % text)
+        self.assertIn("1 fail", text, "the headline hid the failure the run had already seen: %r" % text)
+        self.assertNotIn("0 fail", text, "a stopped run printed an unqualified clean count: %r" % text)
+        total = [line for line in lines if "TOTAL" in line]
+        self.assertEqual(len(total), 1, "exactly one conclusion line, whatever else it prints: %r" % lines)
+        self.assertIn("not a verdict", total[0], "the count line still read as a verdict: %r" % total[0])
+        self.assertEqual(
+            int(runner.EXIT_BUDGET), 3,
+            "10.30 keeps the truncation exit code at 3; honesty is not a new code")
+
+    def test_a_run_that_finished_keeps_the_delivered_headline_byte_for_byte(self):
+        """The green path is what every log and tool parses; it may not gain a word.
+
+        Without this the fix could satisfy the two cases above by rewriting the headline for every
+        run, which would move the delivered number rather than tell the truth about a stopped one.
+        """
+        import selftest as runner
+
+        results: list = []
+        budget = self.TripAfter("synthetic", 3)
+        ok = runner.run_suites(self._suites(), budget, io.StringIO(), results)
+        rows = harness.summary_rows(results)
+        counts = harness.count_statuses(rows)
+        self.assertFalse(ok, "a suite that failed has to make the run not-ok")
+        self.assertEqual(counts.get("UNRUN", 0), 0, "a run that got through every suite strands nothing")
+        lines = runner.verdict_lines(
+            counts, len(harness.count_blocked(rows)), results, budget, 1234.0, "")
+        self.assertEqual(
+            lines,
+            ["\n  TOTAL 2 pass, 1 fail, 0 error, 0 skip (0 blocked) in 1.23s of the 3600s budget\n"],
+            "the delivered headline changed its wording or its order: %r" % (lines,))
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main(verbosity=2)
