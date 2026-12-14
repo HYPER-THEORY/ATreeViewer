@@ -461,8 +461,9 @@ POLICY_RULES = (
                 "(LOD 0 is the finest)",
         "why": "the ladder position is an LOD index, not a rank: Q9 froze the label "
                "string and moved what its number means, and D02 says the produced value "
-               "is the LOD index of the level. The parameter name still says rank, so a "
-               "reader of the call site reads the retired positional meaning back in.",
+               "is the LOD index of the level. Any symbol still spelled rank where the "
+               "ladder is the subject reads the retired positional meaning back in, and "
+               "wave 6 renamed the last of them.",
     },
 )
 
@@ -3416,12 +3417,18 @@ SELFCHECK_CASES = (
 
 
 #: The A42 judgement, pinned both ways, in the same spirit as :data:`SELFCHECK_CASES`.
-#: Rows are ``(path, run, head, line, window, want_state, want_basis, want_kind)`` and
-#: every string is copied from the live tree, so a case that passes is a statement about
-#: the code the rule was written for -- with one deliberate exception, the facade line
-#: ``"lod_index": rank,``, which is what ``atreeviewer/ui/facade.py`` said before dev/3-w6
-#: renamed the counter, and is kept precisely because the tree no longer contains it. The
-#: first block is the ladder meaning (the rule must
+#: Rows are ``(path, run, head, line, window, want_state, want_basis, want_kind)``.
+#:
+#: Each string was transcribed from the live tree when the case was written, and it is pinned
+#: as text rather than re-read from the file: that is what lets a case survive the rename it
+#: demanded. Wave 6 is the proof -- ``def voxel_label(node, rank, lod_error)``,
+#: ``"lod_index": rank,``, ``for rank, level in enumerate(levels)`` and ``offset = rank + 1``
+#: have all been renamed out of the tree by dev/1-w6, dev/3-w6 and dev/5-w6, and the case still
+#: passes because it is a statement about *that shape*, not about a line number. One case is
+#: still live text, ``node_at_row[rank]``, deliberately: both meanings meet on that line and the
+#: rule has to report the collision instead of guessing.
+#:
+#: The first block is the ladder meaning (the rule must
 #: fire), the second is the DFS preorder rank at ``model.py`` 535 / 840-852 / 1043-1073
 #: (it must not), and the third is what the rule deliberately refuses to judge.
 #: The positive block asks for :data:`KIND_POLICY`, the action class, because A42 is
