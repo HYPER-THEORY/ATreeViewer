@@ -88,9 +88,9 @@ weakest, plus the accessor:
        resource.py:782    "mesh_clusters": self.cluster_count() - int(np.count_nonzero(voxel_mask)),
     == cluster_bounds ==
        protocol.py:78     DEBUG_LAYERS = ("bvh_box", "lod_sphere", "cluster_bounds", ...)   # a token, not a key
-       debug_overlay.py:79  "cluster_bounds": (1.00, 0.40, 0.80, 1.0),                        # a palette key
+       render/debug_overlay.py:79  "cluster_bounds": (1.00, 0.40, 0.80, 1.0),                        # a palette key
     == voxel_cluster ==
-       channels.py:627      "voxel_cluster": bool(voxel) if voxel is not None else None,     # a reply key
+       render/channels.py:627  "voxel_cluster": bool(voxel) if voxel is not None else None,     # a reply key
     == node_mesh_cluster ==
        resource.py:299      def node_mesh_cluster(self, node):
        _fallback.py:1004    def node_mesh_cluster(self, node: int) -> Optional[int]:
@@ -111,50 +111,69 @@ of the repo object store without touching any branch:
     c04c55f fix(tests): the projection cache gate prices the reads it means to, ...
 
 Five sessions: the four archived format 3 assets under
-`assets/yoshino_cherry_01/2026.6.5/` (`A B C D`, 25 reply lines each) and that build's own
-synthetic fixture -- `ensure_default_asset` in that build's
-`tests/fixtures/synth_assets.py` -- written into `tiny_tree.atree` (8016 bytes) and loaded
-the same way. Each line was decoded by the merged tree's
-`atreeviewer.cli.protocol.strict_loads`, then compared against the payload's own key set:
+`assets/yoshino_cherry_01/2026.6.5/` (`A B C D`) and that build's own synthetic fixture --
+`ensure_default_asset` in that build's `tests/fixtures/synth_assets.py`, which writes a
+5-node `tiny_tree.atree` (8016 bytes) -- loaded the same way. Each line was decoded by the
+merged tree's `atreeviewer.cli.protocol.strict_loads`, then compared against the payload's
+own key set. The first pass sent the *current* grammar's command names, so the old build
+answered 18 of its 25 lines per session with `unknown command`; that capture measures the
+probe rather than the door, and it is kept here because the difference is the lesson:
 
-    A   lines=25 refused=6 keys=builder_version cluster cluster_bounds clusters mesh_clusters parts voxel_cluster_indices voxel_clusters
-    B   lines=25 refused=6 keys=builder_version cluster cluster_bounds clusters mesh_clusters parts voxel_cluster_indices voxel_clusters
-    C   lines=25 refused=6 keys=builder_version cluster cluster_bounds clusters mesh_clusters parts voxel_cluster_indices voxel_clusters
-    D   lines=25 refused=6 keys=builder_version cluster cluster_bounds clusters mesh_clusters parts voxel_cluster_indices voxel_clusters
-    SYN lines=25 refused=6 keys=builder_version cluster cluster_bounds clusters mesh_clusters parts voxel_cluster_indices voxel_clusters
-    UNION lines=125 refused=30 distinct-table-keys=8
-    witnessed  -> builder_version cluster cluster_bounds clusters mesh_clusters parts voxel_cluster_indices voxel_clusters
-    unwitnessed -> cluster_count cluster_summary mesh_cluster part published_cluster voxel_cluster
+    pass 1: A B C D SYN  lines=25 refused=6 each
+            UNION lines=125 refused=30 distinct-table-keys=8
+            unwitnessed -> cluster_count cluster_summary mesh_cluster part published_cluster voxel_cluster
+
+The second pass sent the old build's own served commands --
+
+    ping; info; describe; describe 5; describe 5 0; nodes 200; node drawn; representations 5;
+    select 5; pick 5 0; channel; vertex_color raw; voxel_backend hardware;
+    voxel_granularity voxel; debug all on; debug mip_label off; camera fit; stats; tab list;
+    layout tabs; material list; help
+
+which is what its own `help` reply lists -- and the door then sees what the wire carried:
+
+    A   lines=23 ok=true=22 refused=11 keys=builder_version cluster cluster_bounds cluster_summary clusters mesh_cluster mesh_clusters part parts published_cluster voxel_cluster voxel_cluster_indices voxel_clusters
+    B   lines=23 ok=true=22 refused=11 keys=builder_version cluster cluster_bounds cluster_summary clusters mesh_cluster mesh_clusters part parts published_cluster voxel_cluster voxel_cluster_indices voxel_clusters
+    C   lines=23 ok=true=22 refused=11 keys=(identical to A)
+    D   lines=23 ok=true=22 refused=11 keys=(identical to A)
+    SYN lines=23 ok=true=17 refused= 7 keys=builder_version cluster cluster_bounds clusters mesh_cluster mesh_clusters part parts voxel_cluster voxel_cluster_indices voxel_clusters
+    TOTAL lines=115 served=105 refused=51 distinct-table-keys=13
+    unwitnessed -> cluster_count
     accepted although carrying a table key: 0
     refused although carrying none: 0
     table size: 14
 
-`SYN` is the old build's own synthetic fixture. The per-session key set is identical across
-all five sessions because the same 25 commands run on each: refusal stops at the first
-retired key a line carries, so a line is counted once, while the key set here is read off
-the decoded payload.
+`SYN` answers six lines with errors because that fixture has 5 nodes, so every `node 5`
+command is out of range; `debug all on` is the one error the real assets share
+(`StubRenderer has no set_debug`). The per-session key set is identical across the four
+archived assets because the same commands run on each; refusal stops at the first retired
+key a line carries, so a line is counted once, while the key set is read off the decoded
+payload.
 
-Which reply carried which key, from the same capture (first occurrence, tier A):
+Which reply carried which key, first occurrence, tier A of the second pass:
 
-    builder_version -> cmd info      | cluster_bounds -> cmd stats
-    mesh_clusters   -> cmd load      | parts              -> cmd info
-    voxel_clusters  -> cmd load      | voxel_cluster_indices -> cmd info
-    clusters        -> cmd load      | cluster            -> cmd representations
+    builder_version       -> cmd info           | cluster_bounds    -> cmd describe
+    clusters              -> cmd load           | cluster_summary   -> cmd describe
+    mesh_clusters         -> cmd load           | mesh_cluster      -> cmd describe
+    voxel_clusters        -> cmd load           | part              -> cmd describe
+    cluster               -> cmd describe       | published_cluster -> cmd describe
+    voxel_cluster_indices -> cmd info           | voxel_cluster     -> cmd channel
+    parts                 -> cmd info           | cluster_count     -> NEVER SEEN
 
 ### Verdicts for protocol.py
 
 | # | anchor | quoted text | authority / evidence | verdict |
 | --- | --- | --- | --- | --- |
-| P1 | :162-163 | "what this table refuses are the fourteen names that were reply keys at ``4d19774``" | table size is 14 (:200-214), but the census gives a key witness for 11 of them; `cluster_count`, `voxel_cluster`, `cluster_bounds` have none in the writer files. `voxel_cluster` does exist as a reply key in `channels.py:627`, `cluster_bounds` as a palette/layer key in `debug_overlay.py:79` and the replay, `cluster_count` as neither | **CORRECTED** |
+| P1 | :162-163 | "what this table refuses are the fourteen names that were reply keys at ``4d19774``" | thirteen were, by two independent bases: the key-syntax census gives a witness in the writer files for 11 (`cluster_count`, `voxel_cluster`, `cluster_bounds` have none there), and the whole tree at that commit carries `voxel_cluster` as a row key (`atreeviewer/render/channels.py:627`, `"voxel_cluster": bool(voxel) ...`) and `cluster_bounds` as a debug-layer name the session echoed on the wire (`atreeviewer/render/channels.py:647` `DEBUG_LAYER_NAMES`, `atreeviewer/render/debug_overlay.py:79` palette), both of which the replay then saw as reply keys: `data.state.debug_layers.cluster_bounds`. `cluster_count` is the one name that was never a key anywhere and never reached the door | **CORRECTED** (by one name) |
 | P2 | :163-165 | "the commit's ``protocol.py`` carries none of them as a key, so the side this door refuses never wrote them" | census column `protocol.py` = 0+0 for all 14; the only old word in that file at that commit is `cluster_bounds` as a `DEBUG_LAYERS` tuple member (:78), which is a grammar token and is refused today by `RETIRED_COMMAND_WORDS:281` | **HELD** |
 | P3 | :165-166 | "``tools/_apply_naming.py`` applied 8 of the 14 as ``KEYS``" | `tools/_apply_naming.py:153-162` lists exactly `cluster`, `clusters`, `part`, `parts`, `mesh_cluster`, `voxel_cluster`, `voxel_clusters`, `mesh_clusters` = 8, all present in the table | **HELD** |
-| P4 | :167-170 | "this table also refuses the six the rewriter left alone -- ``builder_version``, ``cluster_bounds`` and ``cluster_count`` are refused as reply keys, as are ``cluster_summary``, ``published_cluster`` and ``voxel_cluster_indices``" | the set is exactly table minus `KEYS` = those six; the clause "are refused as reply keys" is true of `builder_version`, `cluster_summary`, `published_cluster`, `voxel_cluster_indices`, `cluster_bounds` (layer-key map on the `stats` reply, witnessed in the replay), and false of `cluster_count` | **CORRECTED** (one clause) |
-| P5 | :171-173 | "it wrote ``cluster`` 19 times, ``part`` 9 and ``voxel_cluster`` 8 in ``atreeviewer/cli/controller.py``" | controller.py alone: cluster 6+8=14, part 2+0=2, voxel_cluster 0. 19 is the three-file total for `cluster` (14+2+3); nothing yields 9 for `part` (3 across those files, 8 tree-wide) and `voxel_cluster` never appears as a bare key anywhere except `channels.py:627` | **CORRECTED** |
+| P4 | :167-170 | "this table also refuses the six the rewriter left alone -- ``builder_version``, ``cluster_bounds`` and ``cluster_count`` are refused as reply keys, as are ``cluster_summary``, ``published_cluster`` and ``voxel_cluster_indices``" | the set is exactly table minus `KEYS` = those six; the clause "are refused as reply keys" is true of five of them (`builder_version` from `info`, `cluster_bounds` as `data.state.debug_layers.cluster_bounds` on the `describe` reply, `cluster_summary` and `published_cluster` from `describe`, `voxel_cluster_indices` from `info` -- all five witnessed on the replay), and false of `cluster_count` | **CORRECTED** (one clause) |
+| P5 | :171-173 | "it wrote ``cluster`` 19 times, ``part`` 9 and ``voxel_cluster`` 8 in ``atreeviewer/cli/controller.py``" | controller.py alone, key syntax: `cluster` 6+8=14, `part` 2+0=2, `voxel_cluster` 0. The three figures are three different bases: 19 is the *three-file* key total for `cluster` (14+2+3); 8 is the number of *lines* in controller.py containing the substring `voxel_cluster`, all of them `voxel_clusters` or `voxel_cluster_indices` and none a bare key; no basis reproduced for 9 (`part` is 2 keys there, 3 across the writer files, 8 tree-wide). The sentence attributes to one file what two of its numbers measured across three | **CORRECTED** |
 | P6 | :174-178 | "A ``None`` value is a key the rename deleted rather than moved: ... no column in a format 4 container (B07, B14) or no field in the fixed header (B15), whose size and per field offsets are dev6's single source (``HEADER_SIZE`` and the derived ``HEADER_FIELD_OFFSETS``, cross-checked against ``DOCUMENTED_OFFSETS`` at import)" | `container.py:34` `HEADER_SIZE = 168`, `:114` `assert HEADER_DTYPE.itemsize == HEADER_SIZE`, `:122` `HEADER_FIELD_OFFSETS = _field_offsets()`, `:126-160` `DOCUMENTED_OFFSETS` + the two import-time asserts. `HEADER_DTYPE` (`:88-112`) has no `builder_version` field; `ARRAY_ELEMENT_SIZES` (`:84`) has
 `52` at the instances position, which matches `static_assert(sizeof(PackedInstance) == 52)`
 (Resources.h:37), whose two members are the matrix and the scale only -- no part column | **HELD** |
-| P7 | :182-185 | "Thirteen of the fourteen have been seen on a real reply stream: ... refused 10 of 24 replies and named 13 distinct retired keys, with no line that carries a retired key accepted and no clean line refused" | the replay measures 30 refused of 125 lines and **8** distinct table keys on the refused payloads. The perfect-match half is exactly true: 0 accepted-with-key, 0 refused-without-key | **CORRECTED** (counts) / **HELD** (coverage property) |
-| P8 | :186-188 | "``cluster_count`` is the exception, and this table refuses it defensively rather than measurably: at ``4d19774`` ``atreeviewer/core/resource.py`` and the fallback reader wrote it" | they did not write it as a key: `resource.py:271 def cluster_count`, `_fallback.py:958 def cluster_count`, `model.py:270` `__slots__`. The count they computed went out under `clusters` and `mesh_clusters` (`resource.py:780,782`). The defensive refusal is still right, for a different reason | **CORRECTED** |
+| P7 | :182-185 | "Thirteen of the fourteen have been seen on a real reply stream: ... refused 10 of 24 replies and named 13 distinct retired keys, with no line that carries a retired key accepted and no clean line refused" | the coverage half is exactly right: the grammar-matched replay refused 51 of 115 served lines and named **13** distinct table keys, with `cluster_count` the sole name it never saw. The perfect-match half is exactly true: 0 accepted-with-key, 0 refused-without-key. Only the volume figure is off -- 10 of 24 is a smaller capture than the same door answers today, and the ratio that matters (every retired-key line refused) is the claim the numbers support | **HELD** (coverage and property) / **CORRECTED** (10 of 24 -> 51 of 115) |
+| P8 | :186-188 | "``cluster_count`` is the exception, and this table refuses it defensively rather than measurably: at ``4d19774`` ``atreeviewer/core/resource.py`` and the fallback reader wrote it" | the exception half is right and is now the only wrong-name in the table: `cluster_count` is the sole key neither census nor replay ever witnessed. But they did not write it *as a key*: `resource.py:271 def cluster_count`, `_fallback.py:958 def cluster_count`, `model.py:270` `__slots__`. The number they computed went out under `clusters` and `mesh_clusters` (`resource.py:780,782`). The defensive refusal is still right, for a different reason | **CORRECTED** |
 | P9 | :191-193 | "It refuses neither ``part_index`` nor ``mesh_cluster_index``: those are dtype field reads inside the controller (3 hits at ``4d19774``)" | exactly 3: `controller.py:871` `instances["part_index"]`, `:989` `instances["part_index"]`, `:980` `_row_int(row, "mesh_cluster_index")`. The authority agrees they are columns, not wire keys: `partIndex` exists only builder-side (`ATreeBuilder.h:38`, `AssemblyTree.cpp:34`), and `meshClusterIndex` is a `PackedNode` field (Resources.h:63) | **HELD** |
 | P10 | :193-194 | "it refuses ``node_mesh_cluster`` because the resource exposed that one as an accessor rather than as a key the wire carried" | `resource.py:299` and `_fallback.py:1004` both `def node_mesh_cluster`; the 0 key witnesses above confirm it never crossed as a key | **HELD** |
 | P11 | :196-199 | "this table refuses neither ``rep_cluster``, ``clusters_own`` nor ``chosen_cluster``, and it refuses no ``cluster_space`` here ... ``atreeviewer.ui.facade`` is the door that refuses those four names" | none of the four is in `RETIRED_WIRE_KEYS` (:200-214); all four are in `facade.RETIRED_ROW_KEYS` (section 3) | **HELD** |
