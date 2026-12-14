@@ -4,7 +4,9 @@ Owner: dev6 (full stack), line: independent localisation and counter-verificatio
 Base: `main` at `4082ce3`. Branch: `dev/6-w8`. **No product, test or tool file is edited here**:
 this round delivers this record plus one read-only probe under `docs/review/`. The task is to
 bracket the introducing commit with my own method, to answer whether the 15 failures share one
-cause, and to say whether a pixel baseline re-record is safe now.
+cause, and to say whether a pixel baseline re-record is safe now. Section 8 then reconciles this pass with
+the UI lane's own round-7 record, which became readable from `dev/3-w8` only after sections 3 to 5 were
+measured and written.
 
 ## 0. Environment of every number below
 
