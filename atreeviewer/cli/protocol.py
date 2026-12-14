@@ -159,22 +159,26 @@ ENVELOPE_KEYS = ("ok", "cmd", "data", "ms", "err")
 
 #: Every name a reply used to carry for the thing this build calls a representation,
 #: mapped to the name it carries now.  This is NAMING.md 2.B read back off the tree, and
-#: the reading was re-measured rather than trusted. Thirteen of the fourteen names here
+#: the reading was re-measured rather than trusted.  Thirteen of the fourteen names here
 #: were reply keys at ``4d19774``, not the grammar's own spellings; the fourteenth is
-#: ``cluster_count``, which this table itself flags as the defensive entry below. The commit's
-#: ``protocol.py`` carries none of them as a key, so the side this door refuses never wrote
-#: them.  ``tools/_apply_naming.py`` applied 8 of the 14 as ``KEYS``
-#: because it rewrote source and reached only what appears in code; this table also
-#: refuses the six the rewriter left alone -- ``builder_version``, ``cluster_bounds``,
-#: ``cluster_summary``, ``published_cluster`` and ``voxel_cluster_indices``, each of which the
-#: replay below saw as a key on a reply the old build served, and ``cluster_count``, which it
-#: never saw.  A rewriter that only edits source had no reason to touch a wire name.  The
-#: refused counts come off the same commit, on the two key syntaxes only (``"name":`` and
-#: ``["name"]``): ``cluster`` 14 times in ``atreeviewer/cli/controller.py`` and 19 across it
-#: with ``atreeviewer/core/resource.py`` and ``atreeviewer/cli/_fallback.py``; ``part`` 2 there
-#: and 3 across those three. ``voxel_cluster`` has no key in any of the three: its eight
-#: controller hits are the ``voxel_clusters`` and ``voxel_cluster_indices`` spellings, and its
-#: one witness is the channel row at ``atreeviewer/render/channels.py:627``.
+#: ``cluster_count``, which the paragraph below says this table refuses on a rule and not a
+#: recording.  The commit's ``protocol.py`` carries none of them as a key, so the side this door
+#: refuses never
+#: wrote them.  ``tools/_apply_naming.py`` applied 8 of the 14 as ``KEYS`` because it rewrote
+#: source and reached only what appears in code; this table also refuses the six the rewriter
+#: left alone: this table refuses ``builder_version``, ``cluster_bounds`` and
+#: ``cluster_summary``, and it refuses ``published_cluster`` and ``voxel_cluster_indices``,
+#: because the replay below saw each of those spellings as a key on a reply the old build
+#: served.  A rewriter that only edits source had no reason to touch a wire name.  The refused
+#: counts come off the same commit, on the two
+#: key syntaxes only (``"name":`` and ``["name"]``).  This table refuses ``cluster`` for the 14
+#: keys ``atreeviewer/cli/controller.py`` wrote there and the 19 it reaches with
+#: ``atreeviewer/core/resource.py`` and ``atreeviewer/cli/_fallback.py``; it refuses ``part`` for
+#: its 2 keys there and 3 across those three; and it refuses the ``voxel_cluster`` spelling on a
+#: witness outside them, because its eight controller hits are the
+#: ``voxel_clusters`` and ``voxel_cluster_indices`` spellings, which this table refuses under
+#: their own names, while its one real reply-key witness is the channel row at
+#: ``atreeviewer/render/channels.py:627``.
 #: A ``None`` value is a key the rename deleted rather than moved: the value it carried has no
 #: column in a format 4 container (B07, B14) or no field in the fixed header (B15), whose size
 #: and per field offsets are dev6's single source (``atreeviewer.core.container.HEADER_SIZE``
@@ -187,14 +191,15 @@ ENVELOPE_KEYS = ("ok", "cmd", "data", "ms", "err")
 #: ``bf5df80^`` build over the commands its own ``help`` reply serves -- on the four archived
 #: format 3 assets and on that build's synthetic fixture, 115 lines of which 105 are successful
 #: replies -- through :func:`strict_loads` refused 51 and named 13 distinct retired keys, with no
-#: line that carries a retired key accepted and no clean line refused. Four commands carry the
-#: thirteen: ``load``, ``info``, ``describe`` and ``channel``. A command list written against the
-#: *new* grammar earns ``unknown command`` replies instead and reaches only 8.
-#: ``cluster_count`` is the exception, and this table refuses it defensively rather than
-#: measurably: at ``4d19774`` ``atreeviewer/core/resource.py`` and the fallback reader defined a
-#: ``cluster_count`` method and published the number it returned under ``clusters`` and
-#: ``mesh_clusters``, so no reply stream can witness the key, and a refusal needs a rule, not a
-#: recording.
+#: line that carries a retired key accepted and no clean line refused.  Four commands carry the
+#: thirteen, and the door refuses their keys: ``load``, ``info``, ``describe`` and ``channel``.  A
+#: command list written against the *new* grammar earns ``unknown command`` replies instead and
+#: reaches only 8 of the thirteen.
+#: ``cluster_count`` is that exception, and this table refuses it on a rule rather than a
+#: recording: the ``4d19774`` ``atreeviewer/core/resource.py`` and its fallback reader both
+#: defined a ``cluster_count`` method, so this door refuses a key no reply ever carried.  The
+#: number that method returned went out under two names instead, and this table refuses both:
+#: it refuses ``clusters`` and ``mesh_clusters`` as the keys the old reply really carried.
 #:
 #: Only names that could actually be *keys* of a reply belong here, so this door refuses no
 #: other old spelling.  It refuses neither ``part_index`` nor ``mesh_cluster_index``: those
