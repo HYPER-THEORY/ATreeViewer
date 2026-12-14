@@ -1,8 +1,8 @@
 # Round 7 / S6-A1 - what `core/model.py` says to a reader, reconciled against the shipped outward-copy freeze
 
 Verifier: dev1, the full-stack lane. Baseline: `e11385d` ("docs(review): recover the round-5 audits
-that only lived in gitignored cache"), branch `dev/1-w7` in
-`C:/Users/hyper/Desktop/Projects/PerLeafLab/ATreeViewer/worktrees/dev1`, started 2026-12-14.
+that only lived in gitignored cache"), branch `dev/1-w7` in the `worktrees/dev1` checkout of this
+repository, started 2026-12-14.
 
 Constraints honoured: no product file was changed (`git diff --stat e11385d` before this document is
 empty), `tools/outward_freeze.json` and `tools/_rename.py` were read and never written (dev2 owns
@@ -371,35 +371,81 @@ gate: policy names judged by scope -- violation 0 / exempt 15 / ambiguous 0 / no
 gate: 4 allowlist rows tolerate nothing: W-POLICY-A42, W-NAMING-PRODUCT, W-HISTORY-CORE, W-HISTORY-UI
 gate: cross-references resolve -- every role target names a live identifier and every file:line anchor sits inside its file
 gate: outward copy: 1343 strings in 35 files, 60555 characters, fingerprint 2a5bbe44ca8133ce
-gate: outward copy matches the frozen point (2a5bbe44ca8133ce), 1343 strings          exit 0
+gate: outward copy matches the frozen point (2a5bbe44ca8133ce), 1343 strings          exit 1  see 8.1
 $ py -X utf8 tools/check_ascii.py .
 ASCII check ok: 134 file(s) clean
 $ py -X utf8 docs/review/check_anchors.py docs/review/w6_model_strings.md
-docs/review/w6_model_strings.md    anchors: symbol    3, bare   19, locators   24, history    0,
-                                   scratch   1, generic   0, defects    0 (dated log)             exit 0
+docs/review/w6_model_strings.md    anchors: symbol    3, bare   28, locators   25, history    0,
+                                   scratch   2, generic   0, defects    0 (dated log)             exit 0
 $ py -X utf8 tools/_ladder_scan.py --gate
 10.79 check: 5494 nodes, 5494 ladders, 0 findings
   both readers return the stored span, label from stored position, mesh last
 $ py -X utf8 tools/check_py310.py
-Python 3.10 check ok: 92 file(s) clean
+Python 3.10 check ok: 100 file(s) clean
 ```
+
+### 8.1 `--gate` is red at this baseline, and the copy axis is not why
+
+The brief asked for "`--gate` exit 0". Measured at `e11385d` it is **exit 1**. The return is
+`tools/_rename.py:4074`:
+
+```python
+if remaining or unexplained or stale or broken or orphaned or origins or frozen_code:
+    return 1
+```
+
+and of those seven conditions exactly one is non-empty here. Reading the printed block line by
+line: `gate: no actionable hits remain` (`remaining` empty), `residue 0 ... unexplained 0`
+(`unexplained` empty), no `allowlist is malformed` line (`broken` empty), the cross-reference line
+prints its success form (`orphaned` empty), no `upstream claim is not substantiated` line
+(`origins` empty), and the freeze prints `outward copy matches the frozen point`
+(`frozen_code == 0`). What is left is `stale`, the four allowlist rows that now tolerate nothing:
+
+```
+gate: 4 allowlist rows tolerate nothing: W-POLICY-A42, W-NAMING-PRODUCT, W-HISTORY-CORE, W-HISTORY-UI
+      delete them: py tools/_rename.py --drop W-POLICY-A42,W-NAMING-PRODUCT,W-HISTORY-CORE,W-HISTORY-UI --apply
+```
+
+Those rows are written into dev2's own tool, not into a data file: `tools/_rename.py:1729-1746`
+(`W-POLICY-A42`, scoped to nothing, justified by "--policy reports a violation" in
+`atreeviewer/ui/facade.py` and `tests/test_core_format.py`) and `:2020-2065` (`W-NAMING-PRODUCT` on
+the refusal-table comments at `protocol.py:165-173` and `facade.py:638-653`, `W-HISTORY-CORE` on
+`protocol.py`, `W-HISTORY-UI` on the provenance paragraph above `REPRESENTATION_KEYS` in
+`facade.py`). A42's premise is verifiably spent: section 7 measures repo-wide `violation 0`, and at
+`2e39fa7` the same run reported 6 violations at exactly those two files, so dev3 and dev5 landed the
+renames this row was holding open. The three dev3 rows are now empty too, and their words are still
+in those files (`part_index` once in each, `voxel_cluster` 7 times in `protocol.py`), which means the
+scanner no longer counts those occurrences as claims the row owns -- why is dev2's call, not mine.
+
+Two consequences worth stating plainly. First, the round-6 handover recorded "`--gate` exit 0"; that
+was a claim about the verdict line, and measured against the exit status at `e11385d` the gate is
+red, so section 8 stands corrected. Second, the only remedy the tool offers is on dev2's file and is
+a write -- `py tools/_rename.py --drop W-POLICY-A42,W-NAMING-PRODUCT,W-HISTORY-CORE,W-HISTORY-UI
+--apply` -- so I am reporting the red, not clearing it. The axis this round is actually about,
+outward copy, is green: `--freeze` alone exits 0 at the unchanged fingerprint `2a5bbe44ca8133ce`.
 
 Two readings of that ladder-scan number, because it is easy to misquote: 5494 is what the scan walks
 in *this worktree*, whose `cache/` still holds the tie and synthetic fixtures the last two rounds
 wrote; the four shipped files hold 5460 nodes (2361 + 1573 + 1235 + 291), which is the denominator
 section 4 uses. `0 findings` is the claim, not 5494.
 
-`check_anchors` counts 19 bare numeric cites because the coverage table's first column is a line
+`check_anchors` counts 28 bare numeric cites because the coverage table's first column is a line
 number by design -- this document is the pin table for one file, so the locator is the content. The
-1 scratch cite is the `cache/rd6_probe_strings.py` path in section 4, which is git-ignored and
-therefore not resolvable; the same probe is tracked as `docs/review/w5_dev1_strings_probe.py`.
+scratch cites are paths under `cache/`, which is git-ignored and therefore not resolvable:
+`cache/rd6_probe_strings.py` in section 4 and `cache/rd7_base_quick2.json` in section 11 (section 8
+also names `cache/rd7_base_quick.json`). The probe itself is tracked as
+`docs/review/w5_dev1_strings_probe.py`. The default run reports `live defects 0` and files the
+unresolvable paths under the dated-log bucket; `--strict` re-labels the same lines as defects, which
+is expected for a document that cites its own scratch evidence.
 
 ## 9. Uncovered by this reconciliation
 
 * The freeze is not wired into the test suite: `grep -rn "freeze" tests/*.py` finds only the word in
   comments, and `tests/test_gates_wired.py` calls `selfcheck`, `scan_python`, `explain`,
   `lexical_counts`, `scan_repository` and `reference_report` -- never `freeze_status`. So outward
-  copy drift is caught by `py tools/_rename.py --gate` only when someone runs it by hand. Owner
+  copy drift is caught by `py tools/_rename.py --gate` only when someone runs it by hand -- and,
+  since 8.1 shows that gate exits 1 today for allowlist reasons that have nothing to do with copy,
+  the signal a reviewer can actually use is `py tools/_rename.py --freeze`, which is exit 0. Owner
   dev2 (or whoever wires the gate into `--full`).
 * The per-file coverage above was computed for `model.py`, which is my file. The same
   implicit-concatenation behaviour surely exists in the other 34 files (the repo-wide short-fragment
@@ -409,3 +455,91 @@ therefore not resolvable; the same probe is tracked as `docs/review/w5_dev1_stri
   shows -- that is dev7's lane.
 * The three recommendations in section 3 are data or tool changes on dev2's file, so they are
   proposals, not work I did.
+* The `--quick` tier at `e11385d` is red for a reason that has nothing to do with this file or this
+  branch; section 10 pins the evidence and names the owner, and section 11 records the timing.
+
+## 10. Pre-existing red at the baseline: `test_no_machine_absolute_paths`
+
+The quick tier reports `17 pass 1 fail` in `test_static_checks`, and the failing case is not about
+copy -- it is the machine-path rule. Reproduced in isolation at this tree's HEAD (`e00bd00`, whose
+only tracked change over `e11385d` is this document):
+
+```
+$ py -X utf8 -m unittest tests.test_static_checks.StaticCheckTest.test_no_machine_absolute_paths
+AssertionError: ['docs/review/w5_dev4_range_law.py:24 C:/Users/',
+                 'docs/review/w5_dev4_replica_stability.txt:13 C:/Users/',
+                 'docs/review/w5_dev4_shape_gap.py:25 C:/Users/'] is not false :
+delivered code must not hardcode a machine path
+```
+
+The third field of each offender is the marker the rule searches for, spelled at
+`tests/test_static_checks.py:49-50` as `("C:" + _USER, "D:" + _USER, "HOME" + "=" + "/")` with
+`_USER = "/Use" + "rs/"` so the test source does not match its own pattern. It appears above only
+inside captured tool output; nothing in this document's prose writes a machine path.
+
+Three attributions, all measured rather than assumed:
+
+1. **Not mine.** `tests/test_static_checks.py:400-411` scans `iter_files((".py", ".wgsl", ".toml",
+   ".txt"))`, so `.md` is out of the walked set; and `git diff --name-status e11385d..HEAD` is
+   `M docs/review/w6_model_strings.md` only. The case was already red before my first commit.
+2. **Introduced by `e11385d` itself.** `git log --oneline -1 -- <path>` returns `e11385d
+   docs(review): recover the round-5 audits that only lived in gitignored cache` for all three
+   files -- the same commit that recovered dev4's lost `cache/` artifacts, i.e. the fix for round
+   5's delivery failure created this failure by re-landing two probes that hardcode the bake path
+   (`ASSETS = pathlib.Path("<this checkout>/assets/yoshino_cherry_01")` at
+   `w5_dev4_range_law.py:24` and `w5_dev4_shape_gap.py:25`) plus one `.txt` line naming a scratch
+   directory (`w5_dev4_replica_stability.txt:13`). The rule itself is older than the baseline --
+   `def test_no_machine_absolute_paths` sits at `tests/test_static_checks.py:400` in both `2e39fa7`
+   and `e11385d`, 18 test methods in each, and the suite reported `18 pass 0 fail` at `2e39fa7`.
+   Nothing tightened; the tree grew three files that violate it.
+3. **Owner: dev4 as author, leader to dispatch** -- the files live under `docs/**`, which is dev8's
+   lane by this round's boundary list, and I may not edit them. One-line fix per file is to derive
+   the path from the environment instead of spelling it, the pattern this round's own round-5
+   recovery commit used for my probes:
+
+```
+docs/review/w5_dev1_strings_probe.py:29
+    ASSETS = Path(os.environ.get("ATREEVIEWER_ASSETS", str(ROOT.parent / "assets" / "yoshino_cherry_01")))
+```
+
+The copy gates do not read those lines -- `tools/check_ascii.py .` passes with the three files
+present and `--freeze` is exit 0 -- so the only thing they turn red is the delivered tier. That red
+is permanent until someone edits those three files: expect exactly one `FAIL` in every quick run,
+and read `ok False` from this cause as known state rather than as drift. It is a different failure
+from the `--gate` red of 8.1; the two have no shared cause.
+
+## 11. Quick-tier timing at `e11385d`, and why the first JSON of this round is unusable
+
+Two runs, both without `--budget`, both on this tree:
+
+```
+run 1  exit 3   counts {'PASS': 4, 'SKIP': 0, 'FAIL': 0, 'ERROR': 0}  ok False
+                total_ms 51311.3   budget_s 50.0   suites []   witness start/end 1.40x / 1.43x
+run 2  exit 1   counts {'PASS': 1152, 'SKIP': 17, 'FAIL': 1, 'ERROR': 0}  ok False
+                total_ms 48420.9   budget_s 50.0   suites 16  witness start/end 1.54x / 1.10x
+```
+
+Run 1 is a collection stall, not a test result: 4 cases recorded and an empty `suites` array while
+the wall clock passed the 50 s guard, so `ok False` there means "the harness ran out of budget
+before the tier finished". Run 2, minutes later on the same commit, finished inside the guard at
+48.42 s with all 16 suites and the single section-10 failure. Quote run 2; the 51.3 s figure from
+run 1 must not be cited as a regression.
+
+The tier's shape also changed between `2e39fa7` and `e11385d`, which is worth knowing before
+comparing my two rounds' numbers:
+
+| quantity | `2e39fa7` (last round, section 7 of the round-6 handover) | `e11385d` run 2 |
+| --- | --- | --- |
+| wall | 39.85 s | 48.42 s |
+| pass / fail / skip | 1145 / 0 / 13 | 1152 / 1 / 17 |
+| `test_cli_end_to_end` | 10328 ms | 12005 ms |
+| `test_static_checks` | 2768 ms, 18 pass / 0 fail | 3803 ms, 17 pass / 1 fail |
+| load witness start / end | 1.18x / 1.23x | 1.54x / 1.10x |
+
+The tier grew as well as slowed: `1145 cases measured` at `2e39fa7` against `1153` now, i.e. `+8`
+cases of which 7 pass and 1 is the section-10 failure, and `+4` skips -- all of it other members'
+work landed in the merge tree, not this branch. The wall-time delta is mostly the end-to-end and UI
+suites, and the run started at 1.54x against a quiet band of 1.60x -- busy, but inside. 48.42 s of a
+50 s guard is a 1.6 s margin, so a re-run is not evidence of anything either way until the machine
+is idle; the gate claims this document rests on (`--gate`, `check_ascii`, `check_py310`,
+`--ladder_scan --gate`, `check_anchors`) were all run separately and are recorded in section 8.
