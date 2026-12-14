@@ -59,7 +59,7 @@ did not measure, and every recorded number prints with the load witness pair of 
 ### Format and vocabulary scope
 
 Read this before the command tables and the captured replies below, because the rulings
-it lists are frozen and every one of the five points is landed code; the rest is in the gaplist.
+it lists are frozen and every one of the five points is landed code; the rest was the wave-1 gap list, retired by the docs prune in `56b44a5`.
 
 * **Format 4 only.** `SUPPORTED_FORMAT_VERSIONS = (4,)` in both readers
   (`atreeviewer/core/container.py:37`, `atreeviewer/cli/_fallback.py:54`), so format 3 is

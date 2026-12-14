@@ -6676,7 +6676,7 @@ file cannot be misread as a v4 one, alongside the version gate itself
 `decreasing_spans` = 0: it is `container.py:validate_tree` stage 4 at `:766-778` and
 `_fallback.py:_check_voxel_spans` stage 4 at `:1106-1112`.  The stage *counts* the two
 docstrings state do differ -- `container.py:validate_tree` says six at `:616`, listing them to `:656`,
-and `cli/_fallback.py:_check_hierarchy` five at `:1121-1132` -- gaplist Q6 files it; texts match.
+and `cli/_fallback.py:_check_hierarchy` five at `:1121-1132` -- the retired gap list's item Q6; texts match.
 
 ## 10.83 A pick integer is a list index, and every reply names what it chose
 
