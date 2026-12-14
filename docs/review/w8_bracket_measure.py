@@ -100,10 +100,13 @@ def load_audit():
 
 
 def build_command(cell):
+    """``cut`` = the shipped guard, ``b70`` = that guard at a named budget, else the high budget."""
     argv = [sys.executable, "-X", "utf8", "tests/selftest.py", "--quiet"]
-    if cell != "cut":
-        argv += ["--budget", HIGH_BUDGET]
-    return argv
+    if cell == "cut":
+        return argv
+    if cell.startswith("b") and cell[1:].isdigit():
+        return argv + ["--budget", cell[1:]]
+    return argv + ["--budget", HIGH_BUDGET]
 
 
 def run_cell(commit, cell):
@@ -227,13 +230,22 @@ def emit_items(audit_module):
             print("    %s" % name)
 
 
+def finished(report):
+    """Decide from the log's own numbers, not its file name, whether it ran to the end."""
+    headline = report["headline"]
+    if report["abort_markers"] or headline is None:
+        return False
+    return headline["seconds"] < headline["budget"]
+
+
 def emit_window(audit_module):
     print("is the failure set the same at both ends of the window?\n")
     sets = {}
     for commit, cell, path in logs():
-        if not cell.startswith("c"):
+        report = audit_module.audit(read(path))
+        if not finished(report):
             continue
-        sets["%s %s" % (commit, cell)] = set(audit_module.audit(read(path))["failing_items"])
+        sets["%s %s" % (commit, cell)] = set(report["failing_items"])
     keys = sorted(sets)
     if not keys:
         print("no completed logs on disk")
@@ -282,21 +294,27 @@ def reelide():
 
 
 def check():
-    """The claims this driver makes about its own evidence."""
+    """The claims this driver makes about its own evidence.
+
+    Judged from each log's numbers, so a cell named ``c1`` that turned out to be cut off cannot
+    pass by keeping its name, and a ``b70`` probe is held to the same rule as any other run.
+    """
     audit_module = load_audit()
     problems = []
     seen = set()
     for commit, cell, path in logs():
         seen.add((commit, cell))
         report = audit_module.audit(read(path))
-        if cell.startswith("c"):
+        if finished(report):
             if report["verdict"] == audit_module.VERDICT_LIE:
-                problems.append("%s %s: a completed run's log does not match itself"
+                problems.append("%s %s: a run that finished does not match its own lines"
                                 % (commit, cell))
         else:
-            if report["verdict"] not in (audit_module.VERDICT_LIE, audit_module.VERDICT_ABORTED):
-                problems.append("%s %s: the default tier finished, so it proves nothing about "
-                                "the guard" % (commit, cell))
+            if report["base"] == audit_module.VERDICT_GREEN:
+                problems.append("%s %s: an unfinished run classed green at the base level"
+                                % (commit, cell))
+        if cell == "cut" and finished(report):
+            print("note %s cut: the shipped guard did not truncate this run" % commit)
     for commit, _ in BRACKET:
         for cell in CELLS:
             if (commit, cell) not in seen:
