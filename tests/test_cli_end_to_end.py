@@ -36,6 +36,7 @@ import atexit
 import ast
 import importlib.util
 import io
+import itertools
 import json
 import math
 import os
@@ -739,8 +740,25 @@ def reply_value(reply: dict, *keys):
     return node
 
 
+#: Scratch artifact names are unique by construction, not by scanning the directory.
+#: ``harness.unique_path`` probes ``stem.png``, ``stem_1.png``, ... until it reaches a free
+#: slot, so every call paid one filesystem probe per artifact the earlier runs of this tier
+#: left behind: measured 41.9 ms per call once ``cache/selftest/png`` held 2325 ``measure``
+#: frames, and the figure grows with every run because nothing retires them.  A pid plus a
+#: per process counter names an unused file in the same directory for one increment, and
+#: ``tests/selftest.py`` bounds the directory itself by retiring the oldest scratch per name.
+_ARTIFACT_SEQ = itertools.count(1)
+
+
+def artifact(name: str, sub: str = "png") -> str:
+    """An unused path under ``cache/selftest/<sub>``, without listing that directory."""
+    stem, ext = os.path.splitext(name)
+    leaf = "%s-%d-%d%s" % (stem, os.getpid(), next(_ARTIFACT_SEQ), ext)
+    return os.path.join(harness.cache_dir(sub), leaf)
+
+
 def png(name: str) -> str:
-    return harness.unique_path(name, "png").replace("\\", "/")
+    return artifact(name, "png").replace("\\", "/")
 
 
 def real_resource(path: str):
@@ -3253,7 +3271,7 @@ class ControllerBehaviourTest(unittest.TestCase):
 
         renderer.set_materials = refuse
         try:
-            png = harness.unique_path("broken_materials.png", "png").replace("\\", "/")
+            png = artifact("broken_materials.png", "png").replace("\\", "/")
             replies = self.controller.run_line("render 32 32 %s" % png)
         finally:
             renderer.set_materials = original
@@ -3287,7 +3305,7 @@ class ControllerBehaviourTest(unittest.TestCase):
                 "the map is still assigned, so the channel stays available: %s" % channel_reply[4],
             )
             self.assertIn("base_color", (channel_reply[2] or {}).get("available") or [], channel_reply[2])
-            png = harness.unique_path("vanished_frame.png", "png").replace("\\", "/")
+            png = artifact("vanished_frame.png", "png").replace("\\", "/")
             replies = self.controller.run_line("render 32 32 %s" % png)
             ok, _name, data, _ms, err = replies[0]
             self.assertTrue(ok, "a missing texture file degrades, it does not fail the frame: %s" % err)
@@ -3810,7 +3828,7 @@ class ControllerBehaviourTest(unittest.TestCase):
         import numpy as np
         from PIL import Image
 
-        path = harness.unique_path("row_order_probe.png", "maps")
+        path = artifact("row_order_probe.png", "maps")
         array = np.zeros((4, 2, 4), np.uint8)
         array[:2] = (240, 30, 30, 255)
         array[2:] = (30, 60, 240, 255)
@@ -4106,7 +4124,7 @@ class MalformedContainerTest(CliSessionCase):
         with open(source, "rb") as handle:
             blob = bytearray(handle.read())
         blob[offset : offset + len(raw)] = raw
-        target = harness.unique_path(name, "broken")
+        target = artifact(name, "broken")
         with open(target, "wb") as handle:
             handle.write(bytes(blob))
         return target.replace("\\", "/")
@@ -4132,7 +4150,7 @@ class MalformedContainerTest(CliSessionCase):
         self.assertIn("1", err)
 
     def test_truncated_file(self):
-        target = harness.unique_path("truncated.atree", "broken")
+        target = artifact("truncated.atree", "broken")
         with open(harness.synthetic_assets()["default_raw"], "rb") as source:
             blob = source.read(120)
         with open(target, "wb") as handle:
@@ -4143,7 +4161,7 @@ class MalformedContainerTest(CliSessionCase):
 
     def test_payload_cut_short(self):
         source = harness.synthetic_assets()["default_raw"]
-        target = harness.unique_path("cut_payload.atree", "broken")
+        target = artifact("cut_payload.atree", "broken")
         with open(source, "rb") as handle:
             blob = handle.read()
         # Cut the payload in half, keeping the whole 168 byte header (C.HEADER_SIZE).
@@ -4157,7 +4175,7 @@ class MalformedContainerTest(CliSessionCase):
         self.assertIn("bytes", err.lower(), "contract 9.5 wants the payload size in bytes quoted")
 
     def test_payload_larger_than_the_file(self):
-        target = harness.unique_path("short_payload.atree", "broken")
+        target = artifact("short_payload.atree", "broken")
         source = harness.synthetic_assets()["default_raw"]
         size = os.path.getsize(source)
         with open(source, "rb") as handle:
@@ -4181,7 +4199,7 @@ class MalformedContainerTest(CliSessionCase):
             )
 
     def test_inconsistent_array_table(self):
-        target = harness.unique_path("bad_table.atree", "broken")
+        target = artifact("bad_table.atree", "broken")
         with open(harness.synthetic_assets()["default_raw"], "rb") as handle:
             blob = bytearray(handle.read())
         # docs/FORMAT.md 2: the twelve u4 array lengths start at the counts word (offset
@@ -4203,7 +4221,7 @@ class MalformedContainerTest(CliSessionCase):
             )
 
     def test_empty_file(self):
-        target = harness.unique_path("empty.atree", "broken")
+        target = artifact("empty.atree", "broken")
         with open(target, "wb") as handle:
             handle.write(b"")
         err = self._load_error(target.replace("\\", "/"))
@@ -5918,7 +5936,7 @@ def _make_map(name: str, colours) -> str:
     """A 4x4 checkerboard in two colours, used as a material map."""
     from PIL import Image
 
-    path = harness.unique_path(name, "maps")
+    path = artifact(name, "maps")
     image = Image.new("RGBA", (4, 4), (0, 0, 0, 0))
     for row in range(4):
         for column in range(4):

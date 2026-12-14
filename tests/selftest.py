@@ -55,6 +55,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -808,6 +809,62 @@ def step_assets(budget: harness.Budget, refresh: bool, stream) -> Tuple[List[Lis
     return rows, paths
 
 
+#: Contract 10.8 gives the delivered tier 50 s, and every run of it writes scratch frames,
+#: maps and broken containers under ``cache/selftest``.  Nothing retired them, so the
+#: directories grew for ever: once ``png`` held 2325 ``measure`` files a single free-name
+#: probe cost 42 ms, and the whole checkout walk the ascii rule does reads the same tree.
+#: A run therefore keeps the newest ``ARTIFACT_KEEP`` files under each name and retires the
+#: rest, so the cache holds the last few runs of evidence rather than every run since the
+#: branch opened.  It is bounded to the three scratch directories the suites write, never
+#: touches an asset, the tier ledger or the ``synth`` fixtures ``step_assets`` reuses, and it
+#: happens before the budget clock starts -- beside the gpu probe in ``header``, which the
+#: contract already treats as setup rather than as a tier second.
+ARTIFACT_KEEP = 24
+ARTIFACT_SUBDIRS = ("png", "maps", "broken")
+
+#: ``frame.png``, ``frame_7.png`` and ``frame-31208-4.png`` are one name with one suffix.
+_ARTIFACT_STEM = re.compile(r"([-_]\d+)+(\.[A-Za-z0-9]+)$")
+
+
+def artifact_stem(name: str) -> str:
+    """The name a scratch artifact was written under, without its uniqueness suffix."""
+    return _ARTIFACT_STEM.sub(r"\2", name)
+
+
+def prune_artifacts(keep: int = ARTIFACT_KEEP) -> Tuple[int, int]:
+    """Retire the oldest scratch artifact per name.  Returns (files removed, bytes freed)."""
+    removed = 0
+    freed = 0
+    for sub in ARTIFACT_SUBDIRS:
+        base = os.path.join(harness.TEST_CACHE, sub)
+        groups: Dict[str, List[str]] = {}
+        try:
+            entries = os.listdir(base)
+        except OSError:
+            continue
+        for entry in entries:
+            full = os.path.join(base, entry)
+            if os.path.isfile(full):
+                groups.setdefault(artifact_stem(entry), []).append(full)
+        for paths in groups.values():
+            dated = []
+            for full in paths:
+                try:
+                    dated.append((os.path.getmtime(full), full))
+                except OSError:
+                    continue
+            dated.sort(key=lambda pair: (-pair[0], pair[1]))
+            for _mtime, full in dated[keep:]:
+                try:
+                    size = os.path.getsize(full)
+                    os.remove(full)
+                except OSError:
+                    continue
+                removed += 1
+                freed += size
+    return removed, freed
+
+
 def _demo_map() -> str:
     """A 4x4 two tone base colour map the demo binds to material 0.
 
@@ -1047,6 +1104,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         budget_limit = FULL_BUDGET_S if tier_name(args) == "full" else harness.DEFAULT_BUDGET_S
 
     header(stream, probe_gpu=not args.list_only and not args.assets_check)
+    if not args.list_only and not args.assets_check:
+        #: Bounded before the clock starts, so the tier is billed for the work it does and not
+        #: for the housekeeping that keeps that work from growing run over run.
+        pruned, prune_bytes = prune_artifacts()
+        if pruned:
+            stream.write(
+                "  scratch artifacts retired: %d files, %.1f MiB (the newest %d per name are kept)\n"
+                % (pruned, prune_bytes / 1048576.0, ARTIFACT_KEEP)
+            )
     budget = harness.Budget(budget_limit, "selftest")
 
     if args.assets_check:
