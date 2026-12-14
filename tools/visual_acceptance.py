@@ -46,12 +46,18 @@ Usage
     python tools/visual_acceptance.py --budget 40 --only 01,05,08
     python tools/visual_acceptance.py --asset path/to/x.atree --out elsewhere
     python tools/visual_acceptance.py --update-baseline   # re-archive the subset
+    python tools/visual_acceptance.py --desktop-signoff --only 02,03 --budget 120
 
 Exit codes: ``0`` captured with every check passing, ``2`` bad usage, ``3`` no
 visible desktop, ``4`` asset unusable, ``5`` budget exhausted, ``6`` a capture
-step raised.  ``--allow-offscreen`` exists for debugging this file on a machine
-with no desktop; it records ``visible_desktop: false`` and is never the mode the
-acceptance list is signed off from.
+step raised or an assertion about the run itself failed, ``7`` every step finished and the only
+failures were ceilings on the picture or the device (:data:`EXIT_BASELINE_DRIFT`).
+``--allow-offscreen`` exists for debugging this file on a machine with no desktop; it records
+``visible_desktop: false`` and is never the mode the acceptance list is signed off from.
+``--desktop-signoff`` is the desktop path's own gate: it refuses ``--allow-offscreen``'s excuse
+(exit ``3``), requires the re-grab pair of :data:`DESKTOP_SIGNOFF_PAIR_STEPS` to have been measured
+(exit ``6`` when nothing was), and holds that pair to :data:`DESKTOP_SIGNOFF_MAX_MEAN_ABS` and
+:data:`DESKTOP_SIGNOFF_MAX_SHIFT_RATIO` (exit ``7`` when it crossed).
 
 The empty viewport frames
 ------------------------
@@ -128,6 +134,22 @@ only when the run loads the asset named in
 A run whose only problem is that a picture moved now says so with its exit code:
 :data:`EXIT_BASELINE_DRIFT` (7) when checks failed and no step raised, :data:`EXIT_CAPTURE_FAILED` (6)
 when a step or the archive machinery actually broke.
+
+The desktop path is signed off by a number of its own, and the name is the point.  Two grabs of one
+desktop state are compared over every pixel outside the frame-time row, and the ceiling they are held
+to is :data:`DESKTOP_SIGNOFF_MAX_MEAN_ABS` with :data:`DESKTOP_SIGNOFF_MAX_SHIFT_RATIO` -- the
+archive's numbers under the desktop path's own name, so tightening the gate is one edit with one
+comment, and the calibration distribution is written next to it (52 re-grab pairs over the desktop
+sets this tree has produced, every one at ``mean_abs 0.000000`` and ``shifted 0.000000`` per cent, and
+the reason they cannot be asked for byte identity is the same 88/288 pixel band above).  Check
+``90 the desktop path is signed off on unmasked pixels`` prints the pair count, the worst pair, the
+ceiling and the share of pairs that excluded a frame-time row, so a green desktop run states what it
+owed rather than leaving it in a constant, and ``--desktop-signoff`` turns that lane into an explicit
+request: without a visible monitor it exits ``3`` even under ``--allow-offscreen``, and a run that
+measured no pair at all cannot sign anything off and exits ``6``.  Crossing that ceiling is drift: ``7``.  A pair that was
+never measured -- no second grab, an unreadable PNG, two different sizes -- is still a broken capture
+and still answers ``6``, because the thing that broke was the run.  The CLI path is not graded here:
+its frames are digests, asserted in step 12 (:data:`GATE_CLI_DETERMINISM`).
 
 The window this tool builds is not allowed to be the product's memory
 ---------------------------------------------------------------------
@@ -376,6 +398,58 @@ BASELINE_MAX_SHIFT_RATIO = 0.002
 #: differs at all); this is eighty-nine times that, and a uniform eleven level shift of a
 #: viewport (the all black case against the empty gradient) measures 11.2 and is refused.
 BASELINE_MAX_MEAN_ABS = 0.5
+# ---------------------------------------------------------------------------
+# the desktop path's own sign-off ceiling
+# ---------------------------------------------------------------------------
+#: The ceiling a desktop re-grab pair has to clear for this run to be signed off, named apart from
+#: :data:`BASELINE_MAX_MEAN_ABS` so the path that has *no* reference picture still has a gate with a
+#: written source.  The archive compares this run's picture against a committed requirement;
+#: :meth:`Capture.regrab_proof` compares this run's picture against itself, and for the two ids of
+#: :data:`BASELINE_PENDING_RERECORD` that pair is the only pixel gate the desktop path has at all,
+#: because their archives photograph a bake this build cannot reproduce.  Naming it separately is not
+#: a licence to be softer: the two numbers below *are* the archive's, and a reviewer who wants to
+#: tighten the desktop path changes them here and nowhere else.
+#:
+#: Calibrated, not invented.  Measured on this machine (NVIDIA GeForce RTX 4060 Laptop GPU
+#: (DiscreteGPU) via Vulkan, panel TL140ADXP02-0 at 1463x914 logical with device_pixel_ratio 1.75,
+#: one visible desktop sitting per asset) across the desktop sets this tree has produced
+#: (``cache/w3_va6``, ``cache/w3_va7``, ``cache/w5_va1``, ``cache/w5_va2``, ``cache/w5_va3``,
+#: ``cache/w5_final`` and the round-6 sets of ``docs/review/w6_gpu_evidence.md``), read back out of
+#: their manifests by ``py -X utf8 docs/review/gen_gpu_evidence.py --stats`` -- no Qt, no GPU, nothing
+#: re-run, and the summary is committed rather than left in a gitignored directory.  52 re-grab pairs:
+#: every one reports ``mean_abs 0.000000`` and ``shift_ratio 0.000000`` at ``max_abs 0``, over
+#: 972 072 and 1 740 243 unmasked pixels, and the resolution of that statement is the rounding of
+#: :func:`compare_images` itself (``mean_abs`` to 4 decimals, ``shift_ratio`` to 6), so the
+#: distribution is bounded by 5e-4 of a channel level as a mean and by 1e-6 as a shifted ratio.  The
+#: same sets' 78 compares against the committed archive are worst ``mean_abs 0.0056`` / ``0.0199``
+#: per cent shifted / worst channel delta 50, all seven nonzero rows of them the single id
+#: ``01_empty_viewport`` at that same value.
+#:
+#: Two facts set the numbers.  The measurement is a *floor* on the ceiling, not the ceiling: an
+#: identical build on another driver, another DPR or another font-hinting setting is allowed to move
+#: a few pixels and this file cannot know how many, so the gate stays at the archive's 0.5 / 0.2 per
+#: cent, which is about a thousand times the observed pair distribution and about ninety times the
+#: observed archive one.  And the *masked* band is why the pair path is graded on pixels at all:
+#: two grabs of one desktop state differ by 88 px on ``02_viewport_after_load`` and 288 px on
+#: ``03_selection_single_viewport``, every one of them inside the HUD's frame-time row
+#: (docs/review/w3_merged_gate.md 4.2), which :func:`hud_device_rect` sets aside -- a byte or digest
+#: test would fail a stable frame there, and the CLI frames of :meth:`Capture.step_gate_frames`
+#: (GATE_CLI_DETERMINISM) are where a digest is the answer.
+#:
+#: Crossing either number fails the run as *drift*, which :meth:`Capture.run` answers
+#: :data:`EXIT_BASELINE_DRIFT` (7): the picture moved and nothing crashed.  A pair that was never
+#: measured -- no first picture, a failed second grab, an unreadable PNG, two different sizes -- is a
+#: broken capture and stays :data:`EXIT_CAPTURE_FAILED` (6); those are separate branches of
+#: :meth:`Capture.regrab_proof`, which is the whole reason the exit codes were split.
+DESKTOP_SIGNOFF_MAX_MEAN_ABS = BASELINE_MAX_MEAN_ABS
+DESKTOP_SIGNOFF_MAX_SHIFT_RATIO = BASELINE_MAX_SHIFT_RATIO
+#: The only steps that photograph a state twice, so the only steps a desktop sign-off pair can come
+#: from: :meth:`Capture.step_hierarchy` grabs ``02_hierarchy_outliner`` and
+#: :meth:`Capture.step_selection` grabs ``03_selection_single_viewport``, each immediately followed by
+#: :meth:`Capture.regrab_proof` with nothing touched in between.  Spelled out as a list so
+#: ``--desktop-signoff`` can *require* the lane instead of discovering three steps later that the
+#: ceiling was never exercised, and so a third pair has one place to be declared.
+DESKTOP_SIGNOFF_PAIR_STEPS = ("02_hierarchy_outliner", "03_selection_single_viewport")
 #: The third state, and the reason two states were not enough.  An id sits here when its
 #: archive is stale because the **shipped bytes moved**, not because the requirement was
 #: ruled away: the picture is still a picture of a state this build must draw, so the shot
@@ -537,8 +611,9 @@ GATE_UPLOAD_CAP_NOTE = "in the file and bound as"
 #: and the frame statistics repeated exactly.  A desktop grab of the same state does **not**: two
 #: runs differed at 88 px on ``02_viewport_after_load`` and 288 px on
 #: ``03_selection_single_viewport``, all inside the frame-time readout band.  So the CLI frames are
-#: graded by digest and the desktop frames by pixels outside that
-#: outside that band, and one assertion is never written for both paths.
+#: graded by digest and the desktop frames by the unmasked pixels outside that band, against the
+#: ceilings of :data:`DESKTOP_SIGNOFF_MAX_MEAN_ABS`, and one assertion is never written for both
+#: paths.
 GATE_CLI_DETERMINISM = "bytes"
 GATE_DESKTOP_DETERMINISM = "pixels"
 #: The one band a viewport comparison leaves out, and why.  Kept as a constant so the manifest
@@ -1049,6 +1124,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--update-baseline", action="store_true",
                         help="write the subset shots into the archive instead of "
                              "comparing them; the only mode that touches the archive")
+    parser.add_argument("--desktop-signoff", dest="desktop_signoff", action="store_true",
+                        help="ask for the desktop path to be signed off: a visible monitor is "
+                             "required (no desktop exits %d), the re-grab pair of %s must actually "
+                             "be measured (an unexercised ceiling exits %d), and crossing "
+                             "DESKTOP_SIGNOFF_MAX_MEAN_ABS or DESKTOP_SIGNOFF_MAX_SHIFT_RATIO is "
+                             "drift (exits %d)"
+                             % (EXIT_NO_ENVIRONMENT, " + ".join(DESKTOP_SIGNOFF_PAIR_STEPS),
+                                EXIT_CAPTURE_FAILED, EXIT_BASELINE_DRIFT))
     return parser
 
 
@@ -1653,7 +1736,16 @@ class Capture:
                           "max_shift_ratio": BASELINE_MAX_SHIFT_RATIO,
                           "max_mean_abs": BASELINE_MAX_MEAN_ABS,
                           "fallback_stride": BASELINE_FALLBACK_STRIDE,
-                          "readout_row_excluded": READOUT_MASK_POLICY},
+                          "readout_row_excluded": READOUT_MASK_POLICY,
+                          #: The desktop path's sign-off ceiling, in the manifest for the same reason
+                          #: the three states are: a reader of one JSON should be able to see which
+                          #: number a re-grab pair was held to, and on which path a digest is the
+                          #: answer, without opening the tool.
+                          "desktop_signoff": {
+                              "mean_abs": DESKTOP_SIGNOFF_MAX_MEAN_ABS,
+                              "shift_ratio": DESKTOP_SIGNOFF_MAX_SHIFT_RATIO,
+                              "graded_on": GATE_DESKTOP_DETERMINISM,
+                              "cli_path_graded_on": GATE_CLI_DETERMINISM}},
             "update": bool(getattr(args, "update_baseline", False)),
             "withdrawn": dict(BASELINE_WITHDRAWN),
             #: The three states, declared in the manifest rather than only in the source, so a
@@ -1676,7 +1768,7 @@ class Capture:
             "seen": [], "archived": 0, "compared": 0, "failed": 0, "missing": 0,
             "masked": 0, "results": {}, "shots": [],
             "withdrawn_shots": [], "withdrawn_refused": [], "not_comparable": [],
-            "drift_measured": {}, "regrab": {},
+            "drift_measured": {}, "regrab": {}, "desktop_signoff": {},
             "pending_shots": [], "pending_measured": {}, "pending_archived": [],
             "pending_errors": [], "pending_left": [],
         }
@@ -1778,11 +1870,15 @@ class Capture:
         say nothing about whether *this* build paints a stable frame; a second grab of state nobody
         changed can, and it is the failure mode a baseline is really guarding -- a picture that
         arrives half drawn, a selection overlay that lands a frame late, a panel that repaints on
-        a timer.  The comparison is :func:`compare_images` with the same tolerance and the same HUD
-        band as a live gate would use, so the pair is held to the standard the archive was, not to a
-        softer one.  Measured on this build the panel grabs are byte identical between two desktop
-        runs of one build (:data:`BASELINE_MAX_SHIFT_RATIO`'s note), so the only thing this can
-        catch is a frame that stops being one.
+        a timer.  The comparison is :func:`compare_images` with the same HUD band a live gate would
+        use and the ceiling of :data:`DESKTOP_SIGNOFF_MAX_MEAN_ABS`, so the pair is held to the
+        standard the archive was, not to a softer one, and the ceiling is a sign-off gate rather than
+        an observation: crossing it fails as drift (:data:`EXIT_BASELINE_DRIFT`), failing to produce
+        the second picture at all stays a broken capture (:data:`EXIT_CAPTURE_FAILED`).  Measured on
+        this build the panel grabs are identical outside the frame-time row between two grabs of one
+        state and byte identical between two desktop runs of one build
+        (:data:`DESKTOP_SIGNOFF_MAX_MEAN_ABS`'s note), so the only thing this can catch is a frame
+        that stops being one.
         """
         state = self.manifest["pixel_baseline"]
         out = {"id": step_id, "first": str(entry.get("file") or ""), "second": ""}
@@ -1825,13 +1921,24 @@ class Capture:
                       % (step_id, (out["first_sha256"] or "")[:12],
                          (out["second_sha256"] or "")[:12]))
         state.setdefault("regrab", {})[step_id] = out
-        ok = (not delta.get("error")
-              and float(delta["mean_abs"]) <= BASELINE_MAX_MEAN_ABS
-              and float(delta["shift_ratio"]) <= BASELINE_MAX_SHIFT_RATIO)
-        detail = "%s against %s: %s" % (os.path.basename(out["first"].replace("/", os.sep)),
-                                        os.path.basename(out["second"].replace("/", os.sep)),
-                                        self.baseline_measure_line(delta))
-        self.check("90 %s reproduces itself" % step_id, ok, detail)
+        measured = not delta.get("error")
+        ok = (measured
+              and float(delta["mean_abs"]) <= DESKTOP_SIGNOFF_MAX_MEAN_ABS
+              and float(delta["shift_ratio"]) <= DESKTOP_SIGNOFF_MAX_SHIFT_RATIO)
+        out["ceiling"] = {"mean_abs": DESKTOP_SIGNOFF_MAX_MEAN_ABS,
+                          "shift_ratio": DESKTOP_SIGNOFF_MAX_SHIFT_RATIO,
+                          "over": bool(measured and not ok)}
+        detail = ("%s against %s: %s; desktop ceiling mean_abs<=%.1f, shifted<=%.3f%%"
+                  % (os.path.basename(out["first"].replace("/", os.sep)),
+                     os.path.basename(out["second"].replace("/", os.sep)),
+                     self.baseline_measure_line(delta),
+                     DESKTOP_SIGNOFF_MAX_MEAN_ABS,
+                     100.0 * DESKTOP_SIGNOFF_MAX_SHIFT_RATIO))
+        # Two different failures, and the exit code tells them apart.  Pixels that moved past the
+        # ceiling are drift (7); a pair that was never measured is this tool failing to photograph
+        # the frame, which is what 6 has always meant.
+        self.check("90 %s reproduces itself" % step_id, ok, detail,
+                   drift=bool(measured and not ok))
         print("regrab %-30s %s  %s" % (step_id, "PASS" if ok else "FAIL", detail))
         return out
 
@@ -2140,6 +2247,74 @@ class Capture:
                       "archive's asset %r, so they were not compared"
                       % ([item.get("id") for item in skipped], self.asset_stem(),
                          BASELINE_ARCHIVE_ASSET))
+        # The desktop path signs off on pixels, and it signs off as an assertion of its own.  The per
+        # pair checks above say that one id reproduced itself; this says what the *run* owes a reader
+        # who has no archive to consult -- how many pairs were measured, what the worst of them cost,
+        # and which ceiling they were measured against -- so that "the desktop gate passed" is a
+        # numbered claim in the manifest instead of a property of somebody's memory.  It runs before
+        # the ``seen`` early return on purpose: a ``--only 02,03`` sitting compares nothing against
+        # the archive and is still expected to hold its re-grab pairs to the ceiling.
+        grabbed = state.get("regrab") or {}
+        measured = dict(sorted(grabbed.items()))
+        measured = {name: row for name, row in measured.items() if not row.get("error")}
+        over = sorted(name for name, row in measured.items()
+                      if float(row.get("mean_abs") or 0.0) > DESKTOP_SIGNOFF_MAX_MEAN_ABS
+                      or float(row.get("shift_ratio") or 0.0) > DESKTOP_SIGNOFF_MAX_SHIFT_RATIO)
+        offpath = sorted(name for name, row in measured.items()
+                         if row.get("kind") != GATE_DESKTOP_DETERMINISM)
+        worst_mean = max([float(row.get("mean_abs") or 0.0)
+                          for row in measured.values()] or [0.0])
+        worst_shift = max([float(row.get("shift_ratio") or 0.0)
+                           for row in measured.values()] or [0.0])
+        band = sum(1 for row in measured.values() if row.get("masked"))
+        requested = bool(getattr(self.args, "desktop_signoff", False))
+        # The pair steps that this run never photographed.  Measured pairs alone are not coverage: an
+        # ``--only 02`` sitting has a green ceiling and no gate on the selection frame at all, which is
+        # exactly the difference between a lane that ran and a lane that was mentioned.
+        absent = [name for name in DESKTOP_SIGNOFF_PAIR_STEPS if name not in grabbed]
+        state["desktop_signoff"] = {
+            "pairs": len(measured), "ids": sorted(measured), "over": over,
+            "requested": requested, "missing_pair_steps": absent,
+            "worst_mean_abs": worst_mean, "worst_shift_ratio": worst_shift,
+            "ceiling_mean_abs": DESKTOP_SIGNOFF_MAX_MEAN_ABS,
+            "ceiling_shift_ratio": DESKTOP_SIGNOFF_MAX_SHIFT_RATIO,
+            "frame_time_band_excluded": band, "off_path": offpath,
+            "calibrated_by": "the desktop sets named under DESKTOP_SIGNOFF_MAX_MEAN_ABS, read back "
+                             "with py -X utf8 docs/review/gen_gpu_evidence.py --stats"}
+        if not measured:
+            unexercised = ("this run measured no re-grab pair, so the desktop ceiling was not "
+                           "exercised (pairs come from steps %s; the CLI path's digest gate is step "
+                           "12, and a pair needs a visible desktop grab to exist)"
+                           % ", ".join(DESKTOP_SIGNOFF_PAIR_STEPS))
+            if requested:
+                # ``--desktop-signoff`` is a request for the gate, not a licence to mention it.  A run
+                # that never photographed a second frame measured nothing about the desktop path, so
+                # it may not leave the machine looking signed off.  Not drift either -- no picture
+                # failed -- so this stays :data:`EXIT_CAPTURE_FAILED` (6), which is what an assertion
+                # about the run itself has always answered.
+                self.check("90 the desktop sign-off lane measured a re-grab pair", False,
+                           unexercised, drift=False)
+                print("signoff %-30s FAIL  %s" % ("desktop unmasked pixels", unexercised))
+            else:
+                self.note("desktop sign-off: %s" % unexercised)
+        else:
+            line = ("%d re-grab pairs %r: worst mean_abs %.4f of %.1f, worst shifted %.4f%% of "
+                    "%.3f%%, %d over ceiling, frame-time row excluded in %d of them, %d pair(s) not "
+                    "on the %r path%s"
+                    % (len(measured), sorted(measured), worst_mean,
+                       DESKTOP_SIGNOFF_MAX_MEAN_ABS, 100.0 * worst_shift,
+                       100.0 * DESKTOP_SIGNOFF_MAX_SHIFT_RATIO, len(over), band, len(offpath),
+                       GATE_DESKTOP_DETERMINISM,
+                       "" if not (requested and absent) else
+                       ", requested pair steps missing %r" % (absent,)))
+            # A pair that crossed the ceiling is drift and answers 7; a pair graded on the wrong
+            # quantity, or a requested lane that skipped one of its two steps, is this tool failing to
+            # do the run it advertised, which stays 6.
+            ok = not over and not offpath and not (requested and absent)
+            self.check("90 the desktop path is signed off on unmasked pixels", ok, line,
+                       drift=bool(over))
+            print("signoff %-30s %s  %s" % ("desktop unmasked pixels",
+                                            "PASS" if ok else "FAIL", line))
         seen = list(state["seen"])
         if not seen:
             self.note("pixel baseline: no subset shot was taken in this run, so nothing "
@@ -3084,13 +3259,19 @@ class Capture:
         import atreeviewer.app as app_module
 
         platform = str(os.environ.get("QT_QPA_PLATFORM", "")).strip()
-        if (platform.lower() in ("offscreen", "minimal")
-                and not self.args.allow_offscreen):
+        # ``--allow-offscreen`` is a licence to debug this file where no monitor exists, and nothing
+        # more.  ``--desktop-signoff`` asks for the opposite thing -- a real desktop path -- so the
+        # licence is withdrawn while that request is open, and the exit says 3 rather than reporting a
+        # sign-off nobody could have seen.
+        debug_only = bool(self.args.allow_offscreen) and not bool(self.args.desktop_signoff)
+        if platform.lower() in ("offscreen", "minimal") and not debug_only:
             self.manifest["environment"] = {
                 "qt_qpa_platform": platform, "platform_name": "",
                 "visible_desktop": False, "screens": [],
                 "reason": "QT_QPA_PLATFORM=%s cannot show a window; unset it or "
-                          "pass --allow-offscreen to debug this tool" % platform}
+                          "pass --allow-offscreen to debug this tool%s"
+                          % (platform, "" if not self.args.desktop_signoff else
+                             "; --desktop-signoff asks for a monitor and is not served by a stub")}
             return EXIT_NO_ENVIRONMENT
 
         self.app = QApplication.instance() or app_module.create_application([])
@@ -3117,7 +3298,10 @@ class Capture:
         if not env["visible_desktop"]:
             env["reason"] = "no screen is attached to a %s session" % env[
                 "platform_name"]
-            if not self.args.allow_offscreen:
+            if self.args.desktop_signoff:
+                env["reason"] += "; --desktop-signoff asks for a real monitor"
+                return EXIT_NO_ENVIRONMENT
+            if not debug_only:
                 return EXIT_NO_ENVIRONMENT
             # The flag exists for exactly this: debugging the tool where no desktop is
             # reachable.  It is still not a sign off, and it says so in the record --
