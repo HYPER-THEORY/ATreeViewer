@@ -448,7 +448,7 @@ v4's real `num_materials`, so an obviously sane number appears where a retired f
 
 ## 3. Top ten gaps, severity ordered
 
-1. **The version gate rejects every shipped asset** (`core/container.py:25`
+1. **The version gate rejected every shipped asset** (older tree: `core/container.py:25`
    `SUPPORTED_FORMAT_VERSIONS = (3,)`, gate at `:290-293`; `cli/_fallback.py:423-424`).
    Nothing else in this list is reachable until it is. Blocking, trivially findable.
 2. **`HEADER_SIZE = 240` plus the whole `HEADER_DTYPE`** (`core/container.py:23,60-91`,
@@ -458,7 +458,7 @@ v4's real `num_materials`, so an obviously sane number appears where a retired f
    Coupled: `cli/_fallback.py:29,61,413-492`, `tests/fixtures/synth_atree.py:45,822-841`.
 3. **The voxel span order is reversed, 35 % of leaf spans tie, and the position arithmetic
    that reads "coarsest" from an index is duplicated** (evidence 1.5). Four independent
-   places decide the answer by stored position: `core/model.py:479-519` (`argsort(-errors)`
+   places decided by stored position at the snapshot: `core/model.py:479-519` (`argsort(-errors)`
    plus the docstring that claims the container stores descending), `core/model.py:917-967`
    (`_build_representatives`, scans stored positions with strict `>` / `<=` tie breaks), and
    the `default_representation` copies (`core/resource.py:329-348`, `:344` `reps[0]`, `:348`
@@ -511,8 +511,8 @@ landed in most files, and those cells say `landed`. Risk: blocker / high / mediu
 
 | file | what pinned v3 at the 2026-12-12 snapshot | lines | status 2026-12-13 |
 | --- | --- | --- | --- |
-| `core/container.py` | landed (dev3): `HEADER_SIZE = 168` :34, `SUPPORTED_FORMAT_VERSIONS = (4,)` :37, `ARRAY_ELEMENT_SIZES` (1, 52, 76, ...) :84, v4 `ARRAY_NAMES` :60, version gate :322-331, ladder gate :639-667, `array_views` :706; `builder_version`, `max_cluster_bricks` and `tail_pad` are out of `HEADER_DTYPE` | 34, 37, 60, 84, 322-331, 639-667, 706 | closed for the layout |
-| `core/model.py` | landed (dev2): `SPACE_LOCAL` / `SPACE_ASSEMBLY` :26-27 replace `SPACE_PART`, `space_name` :585-606 refuses a row no node references, `representations` :638-657 returns the stored order and forbids a sort at :646-647; `part_index` survives only in prose at :322 | 26-27, 585-606, 638-657 | closed; retired words remain in comments |
+| `core/container.py` | landed (dev3): `HEADER_SIZE = 168` :34, `SUPPORTED_FORMAT_VERSIONS = (4,)` :37, `ARRAY_NAMES` :60, `ARRAY_ELEMENT_SIZES` (1, 52, 76, ...) :84, version gate in `ContainerHeader.validate` (def :303) :322-333, ladder gate in `validate_tree` stage 4 :747-776, `array_views` :911; `builder_version`, `max_cluster_bricks` and `tail_pad` are out of `HEADER_DTYPE` | 34, 37, 60, 84, 322-331, 747-776, 911 | closed for the layout |
+| `core/model.py` | landed (dev2): `SPACE_LOCAL` / `SPACE_ASSEMBLY` :26-27 replace `SPACE_PART`, `space_name` (def :636) refuses a row no node references, `HierarchyIndex.representations` :689-707 returns the stored order and forbids a sort at :697-698; `part_index` survives only in prose at :373 | 26-27, 636, 689-707, 373 | closed; retired words remain in comments |
 | `core/resource.py` | landed (dev2): no `builder_version` property (the only mention, :802, explains that the 168 byte header dropped it), `format_version` :167, `default_representation` no longer reads `reps[0]` as the coarsest, `cluster_space` and `part_of_mesh_cluster` are gone, and the summary publishes representation counts | 167, 802 | closed (dev2); `coarsest_voxel` / `finest_voxel` are the helpers |
 | `core/decode.py` | landed: re-grepped 2026-12-13, zero `cluster` or `part` hits; brick and voxel decode were always layout clean | (naming) | closed |
 | `core/materials.py` | `PRESET_FORMAT_VERSION = 2`, independent of the asset format | 74 | low |
@@ -521,8 +521,8 @@ landed in most files, and those cells say `landed`. Risk: blocker / high / mediu
 
 | file | what pinned v3 at the 2026-12-12 snapshot | lines | status 2026-12-13 |
 | --- | --- | --- | --- |
-| `cli/_fallback.py` | landed (dev6): `HEADER_SIZE = 168` :46, `SUPPORTED_FORMAT_VERSIONS = (4,)` :52, `ARRAY_NAMES` :74, `ELEMENT_SIZES` :92, `_RECORD_DTYPES` :249, version gate :666-672, span check :990-1005. **Open:** `representations` still sorts at :1255-1258 and its docstrings at :33 and :1245-1249 claim the core sorts, which `core/model.py:662-663` forbids | 46, 52, 74, 92, 249, 666-672, 990-1005, 1255-1258 | high (dev6; order_impact R7) |
-| `cli/controller.py` | landed: no `builder_version` and no `parts` output key anywhere; `_derive_summary` publishes `representations`, `voxel_representations`, `mesh_representations` :784-786, :1007-1009, and the fallback reader is opt in :503-514 | 784-786, 1007-1009, 503-514 | medium: a CLI reply still carries no `lod_index` (order_impact R1, Q9) |
+| `cli/_fallback.py` | landed (dev6): `HEADER_SIZE = 168` :48, `SUPPORTED_FORMAT_VERSIONS = (4,)` :54, `ARRAY_NAMES` :76, `ELEMENT_SIZES` :94, `_RECORD_DTYPES` :251, version gate in `_parse_header` :743-749, span refusals in `_check_voxel_spans` :1092-1111. **Closed here (dev8 round 5):** `representations` (`:1357`) walks the stored span, its docstrings at `:31-35` and `:1358-1371` state that order, and the file's only `sorted(` is :611, an error message's key list | 48, 54, 76, 94, 251, 611, 743-749, 1092-1111, 1357 | closed (dev6 layout, dev4 sort, dev8 recheck) |
+| `cli/controller.py` | landed: no `builder_version` and no `parts` output key anywhere; `_derive_summary` publishes `representations`, `voxel_representations`, `mesh_representations` :1269-1271, `_adopt` copies them :1046-1048, and the degraded reader is imported lazily by `_resource_loader` :771 and `_camera_module` :783 | 771, 783, 1046-1048, 1269-1271 | medium: a CLI reply still carries no `lod_index` (order_impact R1, Q9) |
 | `cli/protocol.py` | landed: re-grepped 2026-12-13, zero `cluster` hits and the `coarse voxel to mesh` command prose is gone | - | closed |
 
 ### 4.3 ui
@@ -559,14 +559,14 @@ test_` methods in 15 files - `test_ui_docks` 275, `test_core_format` 192, `test_
 
 | file | what pinned v3 at the 2026-12-12 snapshot | lines | status 2026-12-13 |
 | --- | --- | --- | --- |
-| `tests/fixtures/synth_atree.py` | landed (dev4): `FORMAT_VERSION = 4` :126, `HEADER_SIZE = 168` :128 with the extent assert at :287, no `part_index` lane (:290 says so in words), `add_group(mesh_representation, voxel_representations)` :2194, and the writer fixes each voxel span by `(lod_error, index)` at :681-699 so the bytes carry fine to coarse (order_impact R12) | 126, 128, 287, 290, 681-699, 2194 | closed for the layout |
-| `tests/test_core_format.py` | layout asserts inverted; see 5.1 for what is still pinned | 405-414, 660-680, 2499-2560, 2961-2981, 3657-3671, 3835 | closed: `TRUTH` sits at :415-420 and pins 1236 / 842 / 637 / 165, with :405-414 filing 1263 / 869 / 649 / 177 as the pre-dedup bake; `docs/review/bake_manifest.md` and `v4_truth.md:58-61` agree. `ErrorWordingTest` (:2499) passes 4 of 4 at `93b3663` against the landed sentences, so the two that failed on 2026-12-12 (`:2535`, `:2553`) closed; what is open is the ordering self-contradiction at :3657-3658 with the assert at :3671, which is dev1's |
+| `tests/fixtures/synth_atree.py` | landed (dev4): `FORMAT_VERSION = 4` :126, `HEADER_SIZE = 168` :128 with the extent assert at :287, no `part_index` lane (:290 says so in words), `add_group(mesh_representation, voxel_representations)` :2194, and the writer fixes each voxel span by `(lod_error, index)` at :683-700 so the bytes carry fine to coarse (order_impact R12) | 126, 128, 287, 290, 683-700, 2194 | closed for the layout |
+| `tests/test_core_format.py` | layout asserts inverted; see 5.1 for what is still pinned | 405-414, 660-680, 2499-2560, 2961-2981, 3657-3671, 3835 | closed: `TRUTH` sits at :415-420 and pins 1236 / 842 / 637 / 165, with :405-414 filing 1263 / 869 / 649 / 177 as the pre-dedup bake; `docs/review/bake_manifest.md` and `v4_truth.md:58-61` agree. `ErrorWordingTest` (`:2554`) passes 4 of 4 at `93b3663` against the landed text, so the two that failed on 2026-12-12 (2535, 2553) closed; what is open is the ordering self-contradiction at :3657-3658 with the assert at :3671, which is dev1's |
 | `tests/test_cli_end_to_end.py` | `ASSET_D` truth dict, tier sweep tuples, reply `format_version`, `test_wrong_format_version`, `ELEMENT_SIZES` parity | 334-350, 2394, 2572-2576, 4051-4052, 3747 | high: `ASSET_D` at :334-350 now declares itself format 4 (:336) and pins 177 rows / 51149 bricks / 288735 voxels, with the v3 numbers commented as "was" (:345-347); `v4_truth.md:61` measures the shipped tier D at 165 rows / 34853 bricks. This worktree carries no `assets/`, so dev8 records the two spellings rather than re-running the comparison |
 | `tests/test_format_synthetic.py` | landed: the parity assert now reads the shipped table `(1, 52, 76, 4, 64, 12, 64, 12, 4, 1, 20, 1)` at :110, and the raw-offset cases follow `HEADER_SIZE` | 110, 147, 157 | closed |
 | `tests/test_static_rules.py` | `assertEqual(errors, sorted(errors, reverse=True), "representations must arrive coarse to fine")`; the batch-vs-owner comparison the rule depends on | 1126, 1048-1075, 1099-1127 | high, and measured: :1126 passes at `93b3663` because the `resource` it reads is the **fallback** one (the test hides the strict role at :1086, and `FallbackResource.representations` hands coarse-first dicts), so the rule pins the order 10.79 retires and cannot see the strict reader's rows. It moves in dev4's commit, not before it |
 | `tests/test_cli_vram_pressure.py` | the module docstring :3-17 now reads the format 4 container (2361 nodes, 1236 rows, 299451 bricks, 1582185 voxels, 1916371 triangles at `:5-6`) and files the retired bake (1263/442037/2382467, 25.9 GB) at `:11-12` as past, so "quotes the retired bake as current" is no longer the defect | 4-6, 11-12, 81, 251 | closed: the docstring reads 1236 / 1582185 (`:5-6`); `bake_manifest.md` carries 56686507, which the test does not restate; 4 MiB ceilings are dev4's call. |
 | `tests/test_render_voxel.py` | :1650-1651 still repeat the v3 flattening ratios (17804 of 198670, 221460 of 1574331); :1988 says 145 of 177 tree-referenced representations are assembly space, self-consistent (145 + 32) but built on the pre-rebake count | 1650-1651, 1988 | closed on the split: `:1993` and `:2168` assert 145 assembly / 20 local over the shipped 165 rows, and `:1650-1651` now label their ratios as the previous containers |
-| `tests/test_channels_synthetic.py`, `tests/fixtures/synth_assets.py` | landed: the fixture takes the coarsest with `max(...)` at :223 and again at :326-327, no fixture adds a `part` ladder, and `synth_atree.py:681-699` is where the span order is fixed; the tie machinery is new at synth_assets :446, :544, :560 | 223, 326-327 (synth_atree 681-699) | low (order_impact R12) |
+| `tests/test_channels_synthetic.py`, `tests/fixtures/synth_assets.py` | landed: the fixture takes the coarsest with `max(...)` at :223 and again at :326-327, no fixture adds a `part` ladder, and `synth_atree.py:order_voxel_chain` (`:683-700`) is where the span order is fixed; the tie machinery is new at synth_assets :446, :544, :560 | 223, 326-327 (synth_atree 683-700) | low (order_impact R12) |
 | `tests/harness.py` | `assets_dir()` walk-up and `asset_file()` non-recursive matching already tolerate the layout; `DEFAULT_BUDGET_S` | 111-154 | low |
 | `tests/selftest.py` | 50 s default guard, 120 s `--full`, ledger | 13-15, 79-83 | medium (see 6.3) |
 
@@ -583,7 +583,7 @@ test_` methods in 15 files - `test_ui_docks` 275, `test_core_format` 192, `test_
 
 | file | what pinned v3 at the 2026-12-12 snapshot | lines | status 2026-12-13 |
 | --- | --- | --- | --- |
-| `tools/visual_acceptance.py` | asset path built from `REPO_ROOT/assets/yoshino_cherry_01` (still correct), baseline subset ids at `:272` and `:350` | 186, 210-212, 652 | medium |
+| `tools/visual_acceptance.py` | asset path built from `REPO_ROOT/assets/yoshino_cherry_01` (still correct), baseline subset ids at `BASELINE_SUBSET` (`:314`) and `BASELINE_RETIRED` `:350` | 186, 210-212, 652 | medium |
 | `tools/_nvab.py`, `tools/_nvdata.py` | **closed:** both read `representation_index` now (`_nvab.py:192-197`, `_nvdata.py:74-85`), so the retired word is gone from the two files | 186, 199, 65-80 | low (order_impact R13; measurement tools, not product code) |
 | `tools/_v4survey.py` | new, read only, holds both size tables deliberately | - | none |
 
@@ -619,7 +619,7 @@ test_` methods in 15 files - `test_ui_docks` 275, `test_core_format` 192, `test_
 | `test_format_synthetic.py:72, 87, 90, 98` | `ELEMENT_SIZES == (1,56,...)`, `unpack_from("<I",header,132) == 4`, `header[236:240] == NUL`, `unpack_from("<12I",header,188)` | inverted at `:110`, which asserts the shipped table `(1, 52, 76, 4, 64, 12, 64, 12, 4, 1, 20, 1)` |
 | `test_static_rules.py:1126` | "representations must arrive coarse to fine" | **closed.** `core/model.py:689-707` returns the stored order and forbids the sort at `:697-698`; the descending pin is gone and `:1183-1186` asserts the stored span (R11) |
 | `test_cli_vram_pressure.py:4-5, 393` | 2361/1237/1574331/1916340/25.9 GB, "167 clusters over 291 nodes" | the header is at `:4-17` and quotes 1236 / 1582185 (`:5-6`); 56686507 is the file size `docs/review/bake_manifest.md` re-derives from the bytes (see 6.3) |
-| `test_render_voxel.py:1642-1643, 1980` | flattening ratios, "147 of 167 clusters, 88 percent assembly" | sites moved to `:1650-1651` and `:1988`; the shipped tier D has 165 representations and `representation_space` answers 145 assembly / 20 local, so 145 survives and 177 does not |
+| `test_render_voxel.py:1642-1643, 1980` | flattening ratios, "147 of 167 clusters, 88 percent assembly" | sites moved to `test_render_voxel.py:1650-1651` and `:1988`; the shipped tier D has 165 representations and `representation_space` answers 145 assembly / 20 local, so 145 survives and 177 does not |
 | `test_core_format.py:4160, 4727` | asset path endswith `assets/yoshino_cherry_01`, needle `yoshino_cherry_01` | still true; keep |
 
 ### 5.2 Pixel baselines and cache artifacts
@@ -794,11 +794,11 @@ closed, which half still waits on code, and what is genuinely left for the user 
   `coarsest_voxel` and `finest_voxel` reach an end of the ladder by value, never by position.
 * **Q3 Does `representations()` stay coarse-to-fine, or become stored order?** Decided by 10.79
   against wave 1's recommendation: stored order, and the descending sort is retired.
-  `core/model.py:689-707` returns the stored order and forbids the sort at `:697-698`; the
-  `cli/_fallback.py:1269` is the degraded half, landed. The sentence wave
-  1 pointed at is now `docs/CONTRACT.md:721-723`. A reader that re-orders cannot report a disorder
-  it repaired, so the mirror had to land before the CLI could claim the core guarantee. The sort
-  is no longer what protects the six files listed in gap 3 from the direction flip.
+  `core/model.py:representations` at `:689-707` returns the stored order and forbids a sort
+  at `:697-698`; `cli/_fallback.py:representations` at `:1357` is the degraded half, landed,
+  and the errata line wave 1 pointed at is now `docs/CONTRACT.md` 9.3's stored-order bullet.
+  A reader that re-orders cannot report a disorder it repaired, so the mirror had to land
+  before the CLI could claim the core guarantee; the sort protects none of gap 3's six now.
 * **Q4 LOD numbering in user-visible strings, answered with Q3.** `voxel_label` prints the stored
   rank, so "voxel LOD 0" is the **finest** level and agrees with the builder's own numbering
   (`core/model.py:1304-1312`); `docs/FORMAT.md` 8.1 states the rule once for both readers. The
@@ -808,4 +808,16 @@ closed, which half still waits on code, and what is genuinely left for the user 
   blocks as [9,10,10] with a last voxel run 626 wide; the shipped bake has 5 and 6 level ladders
   (key `span_census`), so those widths belong to the retired pre-dedup file. Ownership resolved
   either way because leaves carry `mesh_representation_index`, but run walking is not a valid
-  ownership algorithm: 10.85 and 10.87 take it from the node table, as `_fallback.py:1106` does.
+  ownership algorithm: 10.85 and 10.87 read the node table, as the oracle's span pass does.
+
+* **Q6 Which stage list is the contract's?**  `atreeviewer/core/container.py:validate_tree` opens at
+  `:610`, says "Six stages, in this order" at `:614` and lists them at `:618-654`; the disagreement
+  sits in the fallback oracle, whose own sentence is the one to read: `cli/_fallback.py`
+  `_check_hierarchy` lists five at `:1121-1130` and says at `:1132` that all five are the core's
+  too.  The two sentences cannot both hold: the rules are the same set and the grouping is not.
+  The oracle's item 5 is the whole reference pass -- the decode info scan at `:1161-1167` and the
+  one node walk over instance ids, mesh ids, span entry bounds and shared claims -- which is
+  `container.py:validate_tree` `:778` stage 5 and `:791` stage 6.  No asset, test or message
+  depends on the count and the shared texts match word for word, so this is a docstring fix
+  for dev6 rather than a behavioural gap; `docs/CONTRACT.md` 10.82 now states both counts
+  instead of repeating either sentence.
