@@ -45,7 +45,9 @@ Everything in sections 3 to 6 came out of `docs/review/w8_bracket_measure.py`, r
 worktree:
 
 ```text
-$ py -X utf8 docs/review/w8_bracket_measure.py --all      # 12 selftest invocations, sequential
+$ py -X utf8 docs/review/w8_bracket_measure.py --all       # 15 selftest invocations, sequential
+$ py -X utf8 docs/review/w8_bracket_measure.py --run e11385d b70    # one cell, leader's budget
+$ py -X utf8 docs/review/w8_bracket_measure.py --run 2e39fa7 ui150  # one cell, ui_docks alone
 $ py -X utf8 docs/review/w8_bracket_measure.py --reelide   # re-apply path elision, no run
 $ py -X utf8 docs/review/w8_bracket_measure.py --report matrix
 $ py -X utf8 docs/review/w8_bracket_measure.py --check     # what the driver claims about its own evidence
@@ -84,8 +86,9 @@ rather than an address this machine owns; section 9 says what that costs the rea
 
 Every log on disk, re-audited by `tools/_run_audit.py`, and the headline each one printed. The
 `cell` column is the configuration, not a run number: `c1`/`c2` are the two completed reps, `cut`
-is the shipped 50s guard, and `b70`/`b150` reproduce the two budgets the leader's 17 failures were
-measured at. The witness column is the run's own statement about how loaded the machine was, which
+is the shipped 50s guard, `b70`/`b150` reproduce the two budgets the leader's 17 failures were
+measured at, and `ui150` reproduces the leader's isolation probe on one suite at one of those
+budgets. The witness column is the run's own statement about how loaded the machine was, which
 is why the seconds vary and the failure sets do not.
 
 ```text
@@ -161,7 +164,9 @@ Second, no run of an *earlier* commit at the same low budget: `2e39fa7` is the c
 names as "the last known completed run with zero UI failures", but the zero there was measured at
 `--budget` high enough to finish (49.26s), so comparing it to a `--budget 70` run at `fb6f327`
 compares a configuration, not a commit. The `b70` cells close that gap by running 2e39fa7, e11385d
-and fb6f327 at the leader's own 70s.
+and fb6f327 at the leader's own 70s, and the `ui150` cells take the leader's third command --
+`--suite ui_docks` alone at 150s -- at both ends of the window, because that is the one measurement
+in the set that claims to have excluded ordering.
 
 What the completed cells say instead:
 
@@ -284,6 +289,18 @@ Four things, in the order someone can act on them.
   and why one cell spent 297.63s of a 300s budget. The *seconds* in this document therefore
   describe a loaded machine and are not comparable to a quiet window's; the *failure sets* are,
   because they repeated across reps.
+* **Two of my own chains collided, and the matrix caught it.** After the first batch of cells was
+  committed, one tracked log (`4082ce3 cut`) was found on disk holding a *different* run than its
+  committed twin: different suite timings, and paths elided by the older revision of the driver.
+  The cause was mine -- a follow-up chain was launched while the `--all` chain was still writing.
+  All five `cut` cells were therefore re-taken by a single script that first waits until no driver
+  process is alive, so every cell in section 3 comes from one serialized writer. The overwritten
+  copy is kept outside the delivered tree rather than deleted, because it is a real run whose only
+  fault is that it is not the one being cited.
+* **`--check` was broken until the day it was cited.** The missing-log sweep unpacked `BRACKET`
+  rows as pairs, so the pass raised `ValueError` and reported nothing. It exits 0 now, on the
+  evidence in section 3, which is the same lesson as section 5 restated about my own tool: a
+  command that cannot fail has not checked anything.
 * **Only the default suite list was measured.** `--full`, `--quick`, `--assets-check` and the
   recorded tier ledger are out of scope; nothing here says whether the 17-item effect exists at
   those tiers.
