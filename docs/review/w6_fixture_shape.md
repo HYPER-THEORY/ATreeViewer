@@ -131,8 +131,8 @@ QT_QPA_PLATFORM=offscreen py -X utf8 tests/selftest.py --quick --quiet
     TOTAL 1163 pass, 1 fail, 0 error, 21 skip (0 blocked) in 44.56s of the 50s budget
 ```
 
-The suite costs 20 ms of that tier, which is the number the round asked for: 11 of its 15 cases run
-in quick, and the four that rebuild a shipped replica are the ones that skip there.
+The suite costs 20 ms of that tier: 11 of its 15 cases run in quick, and the four that rebuild a
+shipped replica are the ones that skip there, which is the <300 ms condition the round set.
 
 `tools/_rename.py --gate` exits 1 on this branch and on its base for the same reason: four
 allowlist rows that tolerate nothing.
@@ -221,7 +221,9 @@ e2c4aba docs(review): state the shipped material range law the fixture now repro
 6dfe446 fixtures(wip): make a synthetic bake carry the shipped material range law
 ```
 
-The generator half, the suite half and this note are separate commits, so `git show --stat` names
-one concern per commit: `6dfe446` touches `tests/fixtures/synth_assets.py` (130 insertions,
+A note cannot contain the hash of the commit that carries it, so the line above stays a placeholder
+on purpose: `git log --oneline e11385d..dev/4-w7` prints the tip, and the three hashes below it are
+fixed. The generator half, the suite half and this note are separate commits, so `git show --stat`
+names one concern per commit: `6dfe446` touches `tests/fixtures/synth_assets.py` (130 insertions,
 7 deletions), `0601627` adds `tests/test_fixture_shape.py` (540 lines) and `e2c4aba` adds this file.
 Nothing is pushed, `main` is untouched, and no commit contains a file outside those three paths.
