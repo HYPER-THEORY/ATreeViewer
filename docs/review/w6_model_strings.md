@@ -373,10 +373,26 @@ gate: cross-references resolve -- every role target names a live identifier and 
 gate: outward copy: 1343 strings in 35 files, 60555 characters, fingerprint 2a5bbe44ca8133ce
 gate: outward copy matches the frozen point (2a5bbe44ca8133ce), 1343 strings          exit 0
 $ py -X utf8 tools/check_ascii.py .
-ASCII check ok: <n> file(s) clean          (this document included; see the answer for the count)
+ASCII check ok: 134 file(s) clean
+$ py -X utf8 docs/review/check_anchors.py docs/review/w6_model_strings.md
+docs/review/w6_model_strings.md    anchors: symbol    3, bare   19, locators   24, history    0,
+                                   scratch   1, generic   0, defects    0 (dated log)             exit 0
 $ py -X utf8 tools/_ladder_scan.py --gate
-10.79 check: ... 0 findings   order=0 labels=0 mesh=0 spans=0 readers=0
+10.79 check: 5494 nodes, 5494 ladders, 0 findings
+  both readers return the stored span, label from stored position, mesh last
+$ py -X utf8 tools/check_py310.py
+Python 3.10 check ok: 92 file(s) clean
 ```
+
+Two readings of that ladder-scan number, because it is easy to misquote: 5494 is what the scan walks
+in *this worktree*, whose `cache/` still holds the tie and synthetic fixtures the last two rounds
+wrote; the four shipped files hold 5460 nodes (2361 + 1573 + 1235 + 291), which is the denominator
+section 4 uses. `0 findings` is the claim, not 5494.
+
+`check_anchors` counts 19 bare numeric cites because the coverage table's first column is a line
+number by design -- this document is the pin table for one file, so the locator is the content. The
+1 scratch cite is the `cache/rd6_probe_strings.py` path in section 4, which is git-ignored and
+therefore not resolvable; the same probe is tracked as `docs/review/w5_dev1_strings_probe.py`.
 
 ## 9. Uncovered by this reconciliation
 
