@@ -34,7 +34,16 @@ and "a round-5 merge introduced them" is unsupported. Two members reached the sa
 independently: `dev/3-w8` (docs/review/w8_ui_regression.md sections 4-7) ran the anchor by hand and
 recorded that a scripted bisect reports first-bad at the direct child of the declared-good anchor,
 which is the signature of a false anchor; `dev/8-w8` (docs/CONTRACT.md 10.94) measured the same
-commit red under `QT_QPA_PLATFORM=windows` and green with the variable unset.
+commit red under `QT_QPA_PLATFORM=windows` and green with the variable unset; and `dev/2-w8`
+(docs/review/w8_bracket_measure.md section 6) refuted the regression reading on the ground that my
+three numbers were taken at budgets the tier did not fit, so they compare a configuration rather
+than a commit. Its own completed cells name exactly one commit-attributable failure across the
+window, `StaticCheckTest.test_no_machine_absolute_paths`, which is dev4's and is now fixed.
+
+One caveat about that third corroboration: every cell in dev2's bracket table was run with the
+platform unnamed, and its logs show `offscreen`. The table is therefore sound evidence about the
+offscreen machine and silent about the desktop - the same condition gap described below - so it
+corroborates the "not a commit regression" conclusion without measuring the windowed failures.
 
 The actual mechanism is a condition, not a regression: the UI geometry assertions read device
 pixels as if the ratio were 1, while the delivery desktop paints at DPR 1.75 (material chip 15 vs

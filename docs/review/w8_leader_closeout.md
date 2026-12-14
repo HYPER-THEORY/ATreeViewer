@@ -90,6 +90,12 @@ runner, with the red/green cases in its own gate output.
   lines in `tests/test_ui_docks.py` and `main_window.py` so two citations now land on blank lines, dev4
   reshaped `synth_assets.py`, dev7 grew `visual_acceptance.py`. No member caused this alone and no
   behaviour depends on it, but the anchor rule is dev8's and its owner must re-point it.
+- `docs/review/w8_bracket_measure.md`, dev2's four-commit bracket table that round 7 dispatched to
+  test the regression claim, is unlabeled as to platform: its logs print `offscreen` in every cell.
+  Under dev8's new 10.94 rule a tier figure has to name the plugin, so the table needs either a
+  `QT_QPA_PLATFORM=windows` column or an explicit "offscreen only" heading before anyone quotes it as
+  the delivered tier's cost. It already refutes my round-6 reading on its own terms (section 6 there),
+  which is why the correction in `w7_leader_findings.md` section 0 cites it.
 - `docs/review/w8_ui_regression.md` section 8 ("Fix") is still the stub `(to be filled as the fix lands)`
   although the branch carries 114 lines of product-code change in `atreeviewer/ui/`. The tree is green and
   I verified that myself, but the reason the windowed assertions are now honest - as opposed to divided
