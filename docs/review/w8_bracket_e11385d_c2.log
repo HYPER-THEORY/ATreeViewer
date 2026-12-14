@@ -2,11 +2,11 @@
 # cwd: <WORKSPACE>/worktrees/_dev2_c_e113
 # captured: a raw run, only paths elided; the two indented lines at the end are added by docs/review/w8_bracket_measure.py
 ATreeViewer self test
-  worktree   <HOME>/Desktop/Projects/PerLeafLab/ATreeViewer/worktrees/_dev2_c_e113
+  worktree   <WORKSPACE>/worktrees/_dev2_c_e113
   interpreter python.exe (3.13.11)
   qt platform <unset>
   gpu         NVIDIA GeForce RTX 4060 Laptop GPU (DiscreteGPU) via Vulkan [Vulkan]
-  assets     <HOME>/Desktop/Projects/PerLeafLab/ATreeViewer/assets/yoshino_cherry_01 [A,B,C,D]
+  assets     <WORKSPACE>/assets/yoshino_cherry_01 [A,B,C,D]
 
   load witness (at the start of the run, before the first case) 1.65x stall (cpu ratio 1.06x, 40 bursts of 20000 iters, median 2.014 ms worst 3.318 ms, wall 82.6 ms against cpu 78.1 ms) -- above the 1.60 quiet band, this run's seconds describe a loaded machine
   synthetic assets ready in 5 ms: default_lz4, default_raw, torture_lz4, torture_raw
@@ -17,7 +17,7 @@ per node parity: 291 nodes, 1066 published representations, 146 leaves, 146 mesh
   suite test_cli_end_to_end          15074 ms   127 pass  0 fail  0 error  2 skip
   suite test_format_synthetic           88 ms   31 pass  0 fail  0 error  0 skip
   suite test_static_checks            3715 ms   17 pass  1 fail  0 error  0 skip
-      StaticCheckTest.test_no_machine_absolute_paths: docs/review/w5_dev4_shape_gap.py:25 C:/Users/
+      StaticCheckTest.test_no_machine_absolute_paths: docs/review/w5_dev4_shape_gap.py:25 <HOME>
   suite test_channels_synthetic        150 ms   27 pass  0 fail  0 error  0 skip
   suite test_cli_empty_session          20 ms   31 pass  0 fail  0 error  0 skip
 cache default budget: 1024 MiB
@@ -210,9 +210,9 @@ suite  item  owner  contract  waiting for
   load witness pair: start (1.65x stall, 40 bursts, median 2.014 ms, cpu ratio 1.06x), end (1.23x stall, 40 bursts, median 4.187 ms, cpu ratio 1.15x) -- the start sample was above the 1.60 band and the end sample was inside it, so this machine got quieter while the run was going
 
   tiers (the delivered number is the default run: python tests/selftest.py)
-    quick    unmeasured (no recorded run of this tier in <HOME>/Desktop/Projects/PerLeafLab/ATreeViewer/worktrees/_dev2_c_e113/cache/selftest/tier_ledger.json)
+    quick    unmeasured (no recorded run of this tier in <WORKSPACE>/worktrees/_dev2_c_e113/cache/selftest/tier_ledger.json)
     default   62.23 s wall, 1170 cases measured, recorded 2026-12-14T14:14:05Z on python 3.13.11, load witness 1.65x stall at the start and 1.23x when the run ended (band 1.60: the machine got quieter while it ran), 40/40 bursts, median 2.014/4.187 ms, under a raised --budget 300.00 rather than the tier guard 50 <- this run
-    full     unmeasured (no recorded run of this tier in <HOME>/Desktop/Projects/PerLeafLab/ATreeViewer/worktrees/_dev2_c_e113/cache/selftest/tier_ledger.json)
+    full     unmeasured (no recorded run of this tier in <WORKSPACE>/worktrees/_dev2_c_e113/cache/selftest/tier_ledger.json)
     cases the delivered default run does not measure: 10, and they cost 0.00 s of measured case time in the full tier
 case                                                                                                                             seconds in the full tier                 state
 -------------------------------------------------------------------------------------------------------------------------------  ---------------------------------------  -----
@@ -226,9 +226,9 @@ test_cli_vram_pressure.UnboundedCacheControlTest.test_an_unbounded_budget_grows_
 test_gates_wired.WholeTreeNamingGateTest.test_no_file_fell_out_of_the_syntactic_scan                                             no recorded full run measures it either  -    
 test_gates_wired.WholeTreeNamingGateTest.test_the_cross_reference_gate_resolves                                                  no recorded full run measures it either  -    
 test_gates_wired.WholeTreeNamingGateTest.test_the_gate_states_its_own_counts                                                     no recorded full run measures it either  -    
-    the default to full distance is unmeasured until a run of both tiers is recorded in <HOME>/Desktop/Projects/PerLeafLab/ATreeViewer/worktrees/_dev2_c_e113/cache/selftest/tier_ledger.json
+    the default to full distance is unmeasured until a run of both tiers is recorded in <WORKSPACE>/worktrees/_dev2_c_e113/cache/selftest/tier_ledger.json
 
-  shipped asset evidence: tiers A,B,C,D read from <HOME>/Desktop/Projects/PerLeafLab/ATreeViewer/assets/yoshino_cherry_01
+  shipped asset evidence: tiers A,B,C,D read from <WORKSPACE>/assets/yoshino_cherry_01
 
   run exit 1
   wall 67.20 s
