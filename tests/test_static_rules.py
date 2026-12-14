@@ -156,16 +156,42 @@ NO_ASSET_REFUSAL = "no asset loaded, run 'load <path>' first"
 FORBIDDEN_STARTUP_CALLS = ("get_device", "request_adapter_sync", "request_device_sync", "ViewerRenderer")
 
 
+def _shared_checks():
+    """``test_static_checks`` as a live module, or ``None`` when this run never loaded it.
+
+    The delivered tier imports every test module once and then runs the suites in one process,
+    and the static checks suite runs before this one. That suite already read and parsed every
+    module in the checkout for its own rules and parked both in a module cache, so re-reading
+    and re-parsing the same bytes here costs 10.8's guard twice for one fact. A filtered run
+    (``--suite static_rules``) has no such module loaded, and every helper below then does what
+    it always did: open the file and parse it here.
+    """
+    return sys.modules.get("atreeviewer_tests_test_static_checks")
+
+
+def _relative(path: str) -> str:
+    """The name the shared caches key on: repository relative, forward slashed."""
+    return os.path.relpath(path, ROOT).replace("\\", "/")
+
+
 def _source(path: str) -> str:
     """One file's text, read once per run.
 
     Every rule here reads the same handful of shipped files, and 10.8 bills this group 3 s of
     the delivered guard, so the read is shared the way ``_tree`` shares the parse. Nothing in
     this module writes a file it reads, so a cached string is the same bytes a second open
-    would return.
+    would return. A borrowed string is only accepted when it carries no replacement marker,
+    because the checks module decodes with ``errors="replace"`` and a strict read here must
+    still see the error it used to see.
     """
     text = _SOURCES.get(path)
     if text is None:
+        checks = _shared_checks()
+        if checks is not None:
+            borrowed = checks._SOURCE_CACHE.get(_relative(path))
+            if borrowed is not None and "\ufffd" not in borrowed:
+                _SOURCES[path] = borrowed
+                return borrowed
         with open(path, "r", encoding="utf-8") as handle:
             text = handle.read()
         _SOURCES[path] = text
@@ -173,9 +199,21 @@ def _source(path: str) -> str:
 
 
 def _tree(path: str):
+    """One syntax tree per file, reused from the static checks suite when it is warm.
+
+    The checks module parses at the contract 7 syntax level and reports a failure as ``(None,
+    error)``, so a borrowed ``None`` is not an answer here: this rule falls back to its own
+    parse and still raises the way it raised before.
+    """
     tree = _TREES.get(path)
     if tree is None:
-        tree = ast.parse(_source(path), filename=path)
+        checks = _shared_checks()
+        if checks is not None:
+            cached = checks._TREE_CACHE.get(_relative(path))
+            if cached and cached[0] is not None:
+                tree = cached[0]
+        if tree is None:
+            tree = ast.parse(_source(path), filename=path)
         _TREES[path] = tree
     return tree
 

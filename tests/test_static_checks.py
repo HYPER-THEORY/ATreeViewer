@@ -415,7 +415,7 @@ class StaticCheckTest(unittest.TestCase):
             tree = tree_for(path)
             if tree is None:
                 continue
-            for node in walk_nodes(tree):
+            for node in import_nodes(tree):
                 root = None
                 if isinstance(node, ast.Import):
                     root = next((alias.name.split(".")[0] for alias in node.names if alias.name.split(".")[0] == _PYTEST), None)
@@ -701,7 +701,7 @@ def _has_future_annotations(tree: ast.AST) -> bool:
 
 def _imported_roots(tree: ast.AST):
     names = set()
-    for node in walk_nodes(tree):
+    for node in import_nodes(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 names.add(alias.name.split(".")[0])
