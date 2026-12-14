@@ -129,8 +129,11 @@ AUTO_EXIT_MAX_MS = 5000
 #: widget work behind a ~350 ms interpreter and import start, so 350 ms of visible
 #: uptime is more than the window needs to exist and stay a tenth of the 15 second
 #: budget CONTRACT.md section 10.7 gives a GUI child.  Proving that a real frame is
-#: produced is not this value's job: that is what ``tests/test_ui_app.py``'s loaded
-#: canvas child does, with an asset and a selection.
+#: produced is not this value's job: the live window that starts, loads and closes on a
+#: shipped asset is ``test_cli_end_to_end.GuiLinkageTest``, and the frame it hands its
+#: canvas was pinned by a loaded-canvas child in the process suite that round 9 retired,
+#: so the visible-window frames in ``tools/visual_acceptance.py`` are what shows a frame
+#: landing today.
 UNATTENDED_EXIT_MS = 350
 
 #: Sentinel for "never close on my behalf", on any platform.

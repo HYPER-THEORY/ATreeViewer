@@ -497,7 +497,7 @@ REQUIREMENT_MAP: tuple = (
             "test_cli_vram_pressure.TightBudgetPressureTest.test_the_session_still_answers_after_the_pressure",
             "test_render_channels.RenderChannelTest.test_background_gradient_endpoints",
             "test_render_channels.EmptyViewportFrameTest.test_the_empty_ramp_is_dithered_and_repeats",
-            "test_ui_app.TestEmptySessionCameraDrag.test_a_drag_of_an_empty_viewport_moves_the_session_camera",
+            "test_ui_docks.TestEmptyViewportResize.test_an_idle_empty_viewport_repaints_the_gradient_once_after_a_resize",
         ),
         "basis": "docs/CONTRACT.md 10.20 quotes requirement 4.3 for the gradient, 10.38 fixes its math, 10.39 its camera door and 10.40 its banding",
     },
@@ -642,7 +642,7 @@ UNMAPPED_COMMANDS: dict = {}
 #: is named here so the map reports a real gap instead of a passing row that quietly
 #: asserts less than the requirement asks for.
 REQUIREMENT_GAPS: dict = {
-    "1": "the window itself is a ui object; the CLI carries the session and tab state, and the shell itself is covered by GuiLinkageTest.test_offscreen_window_starts_loads_and_closes and by the windowed cases in tests/test_ui_app.py",
+    "1": "the window itself is a ui object; the CLI carries the session and tab state, and the shell itself is covered by GuiLinkageTest.test_offscreen_window_starts_loads_and_closes and by the windowed cases in tests/test_ui_docks.py",
     "4.4": "stopping the render loop on an idle view is a ui and render behaviour; the CLI reports measured frame cost and never asserts a frame rate",
     "7.1": "Qt binding selection is decided by the ui process; the CLI reports which bindings and backend it resolved",
 }
@@ -700,22 +700,28 @@ REQUIREMENT_TIERS: dict = {
 #: bug; 10.24 then required that empty state to state itself in the shell (the status bar
 #: sentence and the overlay word, not only the pixels) and 10.25 stopped the archived pixel
 #: baseline from gating the frame-time readout. Phase 8 landed the CLI half of rows 1 and
-#: 4.3, phase 9 landed the ui half on 418f9dc, so this dict is empty by history rather than
-#: by omission. What each of those two rows now rests on, so the flip is auditable:
+#: 4.3, phase 9 landed the ui half on 418f9dc, and round 9 moved that ui half onto the suites
+#: that outlived the process suite, so this dict is empty by history rather than by omission.
+#: What each of those two rows now rests on, so the flip is auditable:
 #:
 #: * row `1`, CLI side (phase 8): EmptySessionWireTest.test_the_wire_refuses_data_verbs_and_answers_frame_verbs
 #:   draws 1280x800 out of a session holding no asset across the real ``--json-stdio`` boundary, and
 #:   EmptySessionFrameTest.test_the_png_is_the_gradient_row_by_row measures that png row by row.
-#:   UI side (phase 9, tests/test_ui_app.py): TestRealAssetLaunch.test_an_untouched_window_reads_as_an_empty_session
-#:   asserts an untouched window reports an empty ``frame_error``, ``frames >= 1``, ``presented >= 1``,
-#:   ``tab.frame_source() == "render_to_target"`` and ``frame["asset"] is None``, then reads the
-#:   gradient row by row; TestCanvasLifetimeProbe.test_offscreen_launch_with_canvas_exits_clean now
-#:   pins single values (``empty_word == "presented"``, ``empty_debt == "0"``,
-#:   ``target_settled == "presented"``, ``target_unmet == "0"``, ``target_idle_note == NO_ASSET_HINT``,
-#:   ``loaded_asset ==`` the asset name) instead of the frameless posture phase 8 replaced.
-#:   Frames: ``01_empty_window``, whose manifest records the status bar sentence
-#:   "no asset loaded - use File > Load atree, or drop an .atree file here" at 1280x800 and dpr 1.75,
-#:   and ``01_empty_viewport``.
+#:   UI side: tests/test_ui_docks.py, whose window cases hold the shell half -- the opening case of
+#:   TestFirstFrameAfterClose mounts a real canvas in a real window and reads ``settled`` and
+#:   ``presented_frames`` off it, and TestEmptySessionWording pins the status bar sentence and the
+#:   overlay hint on the snapshot the shell publishes.  Frames: ``01_empty_window``, whose manifest
+#:   records the status bar sentence "no asset loaded - use File > Load atree, or drop an .atree
+#:   file here" at 1280x800 and dpr 1.75, and ``01_empty_viewport``.  Round 9 retired the process
+#:   suite phase 9 landed this half in, so the untouched launched window is now shown by those
+#:   shipped-asset frames rather than by a case here.  What has no live case after round 9 is the
+#:   readback of that window's own posture: the retired TestRealAssetLaunch asserted an empty
+#:   ``frame_error``, ``frames >= 1``, ``presented >= 1``,
+#:   ``tab.frame_source() == "render_to_target"`` and ``frame["asset"] is None`` on a window that
+#:   never got a click, and the retired TestCanvasLifetimeProbe pinned single values (``empty_word
+#:   == "presented"``, ``empty_debt == "0"``, ``target_settled == "presented"``, ``target_unmet ==
+#:   "0"``, ``target_idle_note == NO_ASSET_HINT``, ``loaded_asset ==`` the asset name) instead of
+#:   the frameless posture phase 8 replaced.
 #: * row `4.3`, render side: EmptyViewportFrameTest.test_the_frame_after_the_last_geometry_is_pure_gradient
 #:   in tests/test_render_channels.py. CLI side, since phase 8:
 #:   EmptySessionFrameTest.test_the_ui_door_returns_the_same_frame_as_the_verb, which shows the facade
@@ -4929,7 +4935,7 @@ class PackageEntryTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("suites", proc.stdout)
         self.assertIn("test_cli_end_to_end", proc.stdout)
-        for foreign in ("test_core_format", "test_ui_app", "test_render_voxel"):
+        for foreign in ("test_core_format", "test_ui_docks", "test_render_voxel"):
             self.assertNotIn(foreign, proc.stdout, "--suite cli has to reach the child selftest: %s" % proc.stdout[:400])
 
     def test_unknown_argument_is_a_usage_error(self):

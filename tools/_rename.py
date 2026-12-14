@@ -1975,10 +1975,11 @@ ALLOWLIST = (
         ("tests/",),
         KIND_ANNOTATED,
         "dev5",
-        "the three trailing ``# naming:keep`` markers added in round 3 "
-        "(test_render_channels.py, test_render_voxel.py, test_ui_app.py): a test "
+        "the two trailing ``# naming:keep`` markers round 3 left standing "
+        "(test_render_channels.py, test_render_voxel.py): a test "
         "name or token that must keep the retired spelling to prove the refusal. "
-        "Deleted together with the pin, never on its own",
+        "Deleted together with the pin, never on its own; the third pin retired "
+        "with the process suite in round 9 and the row stayed for the two here",
         "next merge: dev5's test-side old-name pins",
     ),
     # <<< allow W-ANNOT-TESTS
@@ -3287,7 +3288,7 @@ SELFCHECK_CASES = (
      False, False, False, False, KIND_SELF),
     ("docs/ARCHITECTURE.md", "part", "only the three direction lanes take part",
      False, False, False, False, KIND_ENGLISH),
-    ("tests/test_ui_app.py", "clustering", "# instead of clustering at one edge",
+    ("tests/test_ui_docks.py", "clustering", "# instead of clustering at one edge",
      False, True, False, False, KIND_ENGLISH),
     # ---- round 3 additions: the four rules the execution pass needed
     ("atreeviewer/core/container.py", "part_index",
