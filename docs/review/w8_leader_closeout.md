@@ -90,6 +90,10 @@ runner, with the red/green cases in its own gate output.
   lines in `tests/test_ui_docks.py` and `main_window.py` so two citations now land on blank lines, dev4
   reshaped `synth_assets.py`, dev7 grew `visual_acceptance.py`. No member caused this alone and no
   behaviour depends on it, but the anchor rule is dev8's and its owner must re-point it.
+- dev7's three round-7 documents are tracked, but the raw evidence they cite is not: `w8_signoff.md`
+  line 43-44 quotes `cache/w8_signoff_D` and `cache/w8_gpu/A`, and `cache/` is gitignored. That is the
+  round-5 loss waiting to repeat, and the anchor checker already counts it (`scratch 60` on the merged
+  tree). The sign-off and GPU logs belong beside the documents, as dev2 did with its 26 bracket logs.
 - `docs/review/w8_bracket_measure.md`, dev2's four-commit bracket table that round 7 dispatched to
   test the regression claim, is unlabeled as to platform: its logs print `offscreen` in every cell.
   Under dev8's new 10.94 rule a tier figure has to name the plugin, so the table needs either a
@@ -111,3 +115,29 @@ runner, with the red/green cases in its own gate output.
 - Offscreen versus desktop tier costs are still reported as one number by older documents; dev8's 10.94
   now requires a platform name with any tier figure, but sections written before that rule were not
   retro-annotated.
+
+## 6. Leader-run desktop acceptance on the merged tree
+
+The user's standing requirement is real GPU acceptance with pixel evidence, not unit counts, so I ran
+the sign-off lane myself on `main` rather than relying on dev7's branch record:
+
+```
+ATREEVIEWER_ASSETS=<shipped asset root> QT_QPA_PLATFORM=windows \
+py -X utf8 tools/visual_acceptance.py --desktop-signoff --json cache/lead_signoff.json
+exit 0
+shots 66 ok / 0 failed / 0 blocked, steps missing 0, checks failed 0, 49.2 s of 55.0 s
+baseline compare: 3 compared, 0 drifted or errored, 0 with no archive, 0 archived
+  (subset 01_empty_viewport, 02_viewport_after_load, 09_material_editor)
+signoff desktop unmasked pixels PASS  2 re-grab pairs [02_hierarchy_outliner, 03_selection_single_viewport]
+  worst mean_abs 0.0000 of 0.5, worst shifted 0.0000% of 0.200%, 0 over ceiling
+check 91 the run wrote nothing to the product dock store PASS  scratch keys left [], new product keys []
+```
+
+Two consequences. dev7's round-7 report records an intermittent desktop failure I had not seen
+before - a `QMenu` that does not pop up in the first sitting of a batch (`check 04` menu geometry,
+`check 11` File menu not grabbable). In this sitting, on the merged tree, both passed and `checks
+failed 0`, so the flakiness is either fixed by dev3's `atreeviewer/ui/` change or is genuinely rare;
+it is not closed, and the honest state is "not reproduced once", which is weaker than "fixed". The
+re-grab pairs for the two `BASELINE_PENDING_RERECORD` ids measure `0.0000` against themselves, which
+means the lane can photograph those frames reproducibly - the freeze dev7 argued for was about what
+the frames *claim*, not whether the tool can capture them, and that distinction survives this run.
