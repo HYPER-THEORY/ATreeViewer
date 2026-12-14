@@ -344,7 +344,9 @@ can honestly do about a race it does not own.
 
 **6.5  the geometry the UI tier argues about was not measured by anything at all.**  Four new checks,
 in the `00` theme group, need no archive and no baseline write - they ink the shipped glyph factory
-and count pixels.  Verbatim from `cache/w8d_gpu/A`:
+and count pixels.  Recorded in `cache/w8d_gpu/A`, re-wrapped here and with two elisions - each glyph
+cell also prints `1 colour(s)`, and the eye and fold lines end with the `docs/CONTRACT.md` ruling they
+come from (10.44 and 10.47).  `docs/review/w8_gpu_evidence.md` section 8.1 carries the untrimmed text:
 
 ```
 00 the eye's two states are two shapes, not one fill      open 'ink 51, box 15x11 at 1,4' closed
