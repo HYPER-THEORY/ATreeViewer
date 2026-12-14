@@ -763,6 +763,37 @@ class EmptyProjectionRangeSentenceTest(_StringAuthorityTest):
     def test_the_sentence_is_inside_the_outward_copy(self):
         self.assertIn(self.SENTENCE, freeze_document()["copy"]["atreeviewer/core/model.py"])
 
+    def test_the_product_already_prints_an_empty_range_unclamped_elsewhere(self):
+        # "0..-1" is not a new spelling this round would introduce: every sibling range refusal
+        # passes ``count - 1`` without a clamp, so an empty table already reads "0..-1" today.
+        # model.py:_check_row is the only one of the five that clamps, which is the whole defect.
+        index = ladder([], with_mesh=False, extra_rows=1)
+        self.assertEqual(index.representation_count, 1)
+        self.assertEqual(self._space_refusal(index, 9), "representation index 9 out of range 0..0")
+        empty_nodes = leaf_node(1)
+        empty_nodes["voxel_index_count"][:] = 0
+        empty = HierarchyIndex(empty_nodes, np.zeros(0, dtype=C.REPRESENTATION_DTYPE),
+                               np.zeros(1, dtype=C.INSTANCE_DTYPE), np.zeros(0, dtype=np.uint32))
+        self.assertEqual(empty.representation_count, 0)
+        self.assertEqual(self._space_refusal(empty, 3),
+                         "representation index 3 out of range 0..-1")
+
+    def test_an_unclamped_bound_would_not_move_the_frozen_text(self):
+        # The recommended candidate changes the argument, not the literal, so the outward copy is
+        # byte for byte what dev2 froze: same template, same string count, same fingerprint.
+        entries = freeze_document()["copy"]["atreeviewer/core/model.py"]
+        self.assertEqual(entries.count(self.SENTENCE), 1)
+        self.assertEqual(render(self.SENTENCE, (3, 0 - 1)), "row 3 out of range 0..-1")
+        self.assertRegex("row 3 out of range 0..-1", re.compile(r"^row -?\d+ out of range 0\.\.-?\d+$"))
+
+    def _space_refusal(self, index, row):
+        # type: (HierarchyIndex, int) -> str
+        try:
+            index.space_name(row)
+        except AtreeFormatError as error:
+            return str(error)
+        raise AssertionError("index %d was accepted by a table that must refuse it" % row)
+
     def _refusal(self, projection, row):
         # type: (HierarchyProjection, int) -> str
         try:
