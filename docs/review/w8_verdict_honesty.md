@@ -188,6 +188,24 @@ D_r50_2  TOTAL (observed, not a verdict) 1181 pass, 1 fail, 0 error, 11 skip in 
          stopped while running suite test_ui_docks,   witness 1.33x / 1.23x (both inside the band)
 ```
 
+`W_tip_full` / `W_tip_50` are the same two commands on the committed tip (`32b2276`, i.e. with this
+document in `docs/review/`), so the numbers are attached to a named tree and not to a working state,
+and the gates were re-run against that tree:
+
+```
+W_tip_full  1212 pass, 1 fail, 0 error, 11 skip (0 blocked)  75.50 s  exit 1  witness 1.15x / 1.23x (both inside)
+W_tip_50    TOTAL (observed, not a verdict) 906 pass, 1 fail, 0 error, 11 skip in 57.13s  exit 3
+            stopped while running suite test_ui_app; 16 of 18 suites ran; 2 never started:
+            test_ui_docks, test_ui_warmup                        witness inside the 1.60 band
+
+py tools/_rename.py --gate                                        exit 0
+py tools/_ladder_scan.py --gate                                   exit 0
+py tests/selftest.py --suite static_checks --suite static_rules --suite gates_wired --quiet
+  test_static_checks   17 pass  1 fail   (dev4's file, the pre-existing one)
+  test_static_rules    58 pass  0 fail   (the witness wiring pins hold against the new runner)
+  test_gates_wired     12 pass  0 fail   tier exit 1, from the single failure above
+```
+
 Per suite, the four complete runs (`ms`, suite rows as printed):
 
 ```
