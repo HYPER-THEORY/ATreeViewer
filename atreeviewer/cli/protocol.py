@@ -158,39 +158,45 @@ ENVELOPE_KEYS = ("ok", "cmd", "data", "ms", "err")
 
 
 #: Every name a reply used to carry for the thing this build calls a representation,
-#: mapped to the name it carries now.  This is NAMING.md 2.B read back off the tree before the
-#: rename, and the reading was re-measured rather than trusted: at ``4d19774`` these names are
-#: reply keys in ``atreeviewer/cli/controller.py`` (``cluster`` 19, ``part`` 9, ``voxel_cluster``
-#: 8), in ``atreeviewer/core/resource.py`` and in ``atreeviewer/cli/_fallback.py``, while that
-#: commit's ``protocol.py`` carries none of them as a key -- the grammar file has never been the
-#: side that wrote them.  ``tools/_apply_naming.py`` applied 8 of these 14 as ``KEYS`` (it was a
-#: source rewriter, so it handled only the names that appear in code); the other six --
-#: ``builder_version``, ``cluster_bounds``, ``cluster_count``, ``cluster_summary``,
-#: ``published_cluster``, ``voxel_cluster_indices`` -- are here because they did cross the wire as
-#: reply keys and the rewriter had no reason to touch them.  A ``None`` value is a key that left
-#: the contract with no successor rather than a key that was renamed: the value it carried has no
-#: column in a format 4 container (B07, B14) or no field in the fixed header (B15), whose size and
-#: per field offsets are dev6's single source (``atreeviewer.core.container.HEADER_SIZE`` and the
-#: derived ``HEADER_FIELD_OFFSETS``, cross-checked against ``DOCUMENTED_OFFSETS`` at import), so no
-#: reply in this build can answer it.  This module carries no offset of its own: it is the wire
-#: grammar, and a byte count written here would be a second table nobody checks against the first.
+#: mapped to the name it carries now.  This is NAMING.md 2.B read back off the tree, and
+#: the reading was re-measured rather than trusted: what this table refuses are the
+#: fourteen names that were reply keys at ``4d19774``, not the grammar's own spellings --
+#: the commit's ``protocol.py`` carries none of them as a key, so the side this door
+#: refuses never wrote them.  ``tools/_apply_naming.py`` applied 8 of the 14 as ``KEYS``
+#: because it rewrote source and reached only what appears in code; this table also
+#: refuses the six the rewriter left alone -- ``builder_version``, ``cluster_bounds`` and
+#: ``cluster_count`` are refused as reply keys, as are ``cluster_summary``,
+#: ``published_cluster`` and ``voxel_cluster_indices``, which this table refuses on the same
+#: reading.  A rewriter that only edits source had no reason to touch a wire name.  The
+#: refused counts come off the same commit: it wrote ``cluster`` 19 times, ``part`` 9 and
+#: ``voxel_cluster`` 8 in ``atreeviewer/cli/controller.py``, and refuses the same keys
+#: written in ``atreeviewer/core/resource.py`` and ``atreeviewer/cli/_fallback.py``.
+#: A ``None`` value is a key the rename deleted rather than moved: the value it carried has no
+#: column in a format 4 container (B07, B14) or no field in the fixed header (B15), whose size
+#: and per field offsets are dev6's single source (``atreeviewer.core.container.HEADER_SIZE``
+#: and the derived ``HEADER_FIELD_OFFSETS``, cross-checked against ``DOCUMENTED_OFFSETS`` at
+#: import), so no reply in this build can answer it.  This module carries no offset of its
+#: own: it is the wire grammar, and a byte count written here would be a second table
+#: nobody checks against the first.
 #:
 #: Thirteen of the fourteen have been seen on a real reply stream: replaying a pre-rename
 #: session (the ``bf5df80^`` build on the archived format 3 asset, and on that build's own
 #: synthetic fixtures) through :func:`strict_loads` refused 10 of 24 replies and named 13 distinct
 #: retired keys, with no line that carries a retired key accepted and no clean line refused.
-#: ``cluster_count`` is the exception, and it stays a defensive entry rather than a measured one:
-#: at ``4d19774`` it was produced by ``atreeviewer/core/resource.py`` and the fallback reader, and
-#: neither capture reached the fallback path, so this build refuses a reply that carries it
-#: without claiming a transcript that showed one.
+#: ``cluster_count`` is the exception, and this table refuses it defensively rather than
+#: measurably: at ``4d19774`` ``atreeviewer/core/resource.py`` and the fallback reader wrote
+#: it, neither capture reached the fallback path, and a refusal needs a rule, not a recording.
 #:
-#: Only names that could actually be *keys* of a reply belong here.  ``part_index`` and
-#: ``mesh_cluster_index`` were dtype field reads inside the controller (3 hits at ``4d19774``) and
-#: ``node_mesh_cluster`` was an accessor on the resource, so none of them ever crossed the wire as
-#: a key and refusing them would claim a migration that does not exist.  The hierarchy bundle keys
-#: B28 (``rep_cluster``, ``clusters_own``, ``chosen_cluster``) and the geometry row key
-#: ``cluster_space`` are the controller-to-UI seam rather than the wire, and
-#: ``atreeviewer.ui.facade`` refuses those.
+#: Only names that could actually be *keys* of a reply belong here, so this door refuses no
+#: other old spelling.  It refuses neither ``part_index`` nor ``mesh_cluster_index``: those
+#: are dtype field reads inside the controller (3 hits at ``4d19774``).  It refuses no
+#: accessor either, and it refuses ``node_mesh_cluster`` because the resource exposed that
+#: one as an accessor rather than as a key the wire carried.  Refusing any of the three
+#: would claim a migration that does not exist.  The
+#: bundle keys B28 are another door's business: this table refuses neither ``rep_cluster``,
+#: ``clusters_own`` nor ``chosen_cluster``, and it refuses no ``cluster_space`` here either,
+#: because B28 crosses the controller-to-UI seam rather than the wire and
+#: :mod:`atreeviewer.ui.facade` is the door that refuses those four names.
 RETIRED_WIRE_KEYS: Dict[str, Optional[str]] = {
     "cluster": "representation_index",                  # B06
     "clusters": "representations",                       # B05, B13
@@ -258,13 +264,14 @@ class CommandError(Exception):
 
 
 #: Retired nouns a person who learned the old field names types where a verb belongs, and the
-#: command line that answers the question instead.  The measured record matters here, and it was
-#: re-read for this round: the pre-rename grammar (``git show 4d19774:atreeviewer/cli/protocol.py``)
-#: lists the same 25 command names this build answers -- the two sets are equal, and neither
-#: intersects this table -- so this is not a rename table, it is a direction.  ``cluster 1`` used to
-#: be a plausible reading of "the rows of node 1"; the reply that only said "unknown command" left
-#: the caller to rediscover the verb, which is the half of a refusal the rename ruling is supposed
-#: to carry.
+#: command line that answers the question instead.  The measured record here is re-read off
+#: the commit, not assumed: the pre-rename grammar
+#: (``git show 4d19774:atreeviewer/cli/protocol.py``) lists the same 25 command names this
+#: build answers, the two sets are equal, and neither set intersects the eight words this
+#: table refuses -- so this is a direction, not a rename table.  It refuses a lone
+#: ``cluster`` where a verb belongs, and it refuses to leave the caller with only "unknown
+#: command" after a reading that used to look like "the rows of node 1".  Naming the verb is
+#: the half of a refusal the rename ruling is supposed to carry.
 RETIRED_COMMAND_WORDS: Dict[str, Optional[str]] = {
     "cluster": "representations <node>",
     "clusters": "representations <node>",

@@ -648,20 +648,24 @@ REPRESENTATION_KEYS = ("node", "representation_index", "kind", "label", "lod_err
 
 
 #: The names a row used to carry for what this seam calls ``representation_index``, and
-#: what each one is called now.  Provenance was re-read for this round rather than assumed:
-#: eight of the nine are string literals in ``git show 4d19774:atreeviewer/ui/facade.py``
-#: (``cluster``, ``part``, ``mesh_cluster``, ``voxel_clusters``, ``chosen_cluster``,
-#: ``cluster_space``, and the bundle keys ``rep_cluster``/``clusters_own``), which is the same
-#: map NAMING.md 2.B/2.C files as B06-B09, B27, B28.  The ninth, ``parts``, is not in that file:
-#: the row document carried it because the controller wrote it (``4d19774`` controller line 871,
-#: ``out["parts"] = sorted(...)`` off ``instances["part_index"]``), and a seam that refused only
-#: what its own source spelled would let a whole owner column through.  No entry here is a guess;
-#: and no entry that this seam never received was added either -- ``voxel_cluster``,
-#: ``mesh_clusters``, ``cluster_bounds``, ``builder_version``, ``cluster_count`` and
-#: ``cluster_summary`` are wire names the pre-rename facade did not read, so they belong to
-#: :data:`atreeviewer.cli.protocol.RETIRED_WIRE_KEYS` and not to this table.  A ``None`` value is a
-#: key the rename deleted rather than moved: format 4 stores no owner column, so the row has no
-#: successor to be read under.
+#: what each one is called now.  Provenance is re-read off the tree rather than assumed, and
+#: this table refuses every name in it: eight of the nine are string literals in the
+#: pre-rename facade (``git show 4d19774:atreeviewer/ui/facade.py``), the same map NAMING.md
+#: 2.B/2.C files as B06-B09, B27, B28.  The seam refuses ``cluster``, ``part`` and
+#: ``mesh_cluster`` on the row reads, refuses ``voxel_clusters``, ``chosen_cluster`` and
+#: ``cluster_space`` on the same rows, and refuses the bundle pair ``rep_cluster`` and
+#: ``clusters_own`` under B28.  The ninth refusal is ``parts``, which is not in that file: the
+#: controller wrote it onto the row, so the seam refuses it too (``4d19774`` controller line
+#: 871; it refuses the ``out["parts"] = sorted(...)`` write and the
+#: ``instances["part_index"]`` read alike, because a seam that refused only what its own
+#: source spelled would let a whole owner column through.  No entry here is a guess: this
+#: table refuses no row key the pre-rename seam did not read, and it refuses here neither
+#: ``voxel_cluster``, ``mesh_clusters`` nor ``cluster_bounds``, and it rejects neither
+#: ``builder_version``, ``cluster_count`` nor ``cluster_summary``: those six are refused
+#: at the CLI reply door, which refuses them in
+#: :data:`atreeviewer.cli.protocol.RETIRED_WIRE_KEYS`, because format 4 moved them off the
+#: wire rather than off the row.  A ``None`` value is a key the rename deleted rather than
+#: moved: format 4 stores no owner column, so the row has no successor to be read under.
 #:
 #: The point is the refusal, not the map.  :func:`retired_row_keys` is how the boundary
 #: says "this controller answers the old spelling" out loud instead of reading the row as
@@ -973,8 +977,11 @@ def pick_voxel(rows: Any, coarsest: bool) -> Optional[Dict[str, Any]]:
     importing ``core`` at module scope, and this module's own stand-in session
     :class:`FakeController` has to answer CONTRACT.md section 9.5 the way the owner does.
     Tie rule: the smaller LOD slot wins both ends, which matters because the shipped coarse
-    ends really do tie -- 416 of tier A's 1181 multi level nodes share one largest
-    ``lod_error`` (``docs/order_impact.md`` section 0, finding 2).
+    ends really do tie -- 94 of tier A's 1181 multi level nodes share one largest
+    ``lod_error``, and 95 of the 2732 multi level spans of the four shipped files do
+    (A 94, B 1, C 0, D 0).  Re-measured 2026-12-14 by ``tools/_order_scan.py`` on the
+    shipped bake, which is the table ``docs/order_impact.md`` section 0 prints now; the
+    416 this sentence carried is what that same table printed before the re-bake.
     """
     ranked: List[Tuple[Tuple[float, int], Dict[str, Any]]] = []
     for position, row in enumerate(rows or ()):
@@ -2508,20 +2515,22 @@ class FakeController:
         space = "local" if leaf else "assembly"
         out: List[Dict[str, Any]] = []
         # Fine to coarse, which is the order format 4 stores, so LOD 0 is the finest
-        # proxy and the error rises with the rank.  The label string is unchanged byte
-        # for byte; only what its integer means moved, which is the wave 2 ruling on
-        # ``docs/NAMING.md`` Q9 (that file is still a proposal, so this comment is the
-        # applied record).  ``lod_index`` is published by
-        # ``fill_lod_indices`` from the error, not from this loop counter, so the fake
-        # and a real asset answer the same question the same way.
+        # proxy and the error rises with the ladder position.  The label string is
+        # unchanged byte for byte; only what its integer means moved, which is the wave 2
+        # ruling on ``docs/NAMING.md`` Q9 (that file is still a proposal, so this comment
+        # is the applied record).  The counter below is named ``lod_index`` for the reason
+        # NAMING A42 gives: it is a position in this node's ladder, which is what the
+        # published key holds.  It is still derived independently of this counter --
+        # ``fill_lod_indices`` reads the error, not the loop -- so the fake and a real
+        # asset answer the same question the same way.
         #
         # The errors are the same set the old direction wrote, reversed, so a test that
         # compared magnitudes keeps comparing them.  Internal nodes are left with more
         # than one level on purpose: no shipped asset does (every internal node of all
         # four files carries exactly one), which is precisely why the coarsest-selection
         # branch of ``default_representation`` below is only ever exercised here.
-        for rank in range(levels):
-            step = levels - rank
+        for lod_index in range(levels):
+            step = levels - lod_index
             err = round(0.25 * (0.5 ** (depth + step)), 6)
             representation_index = self._new_representation("voxel")
             out.append({
@@ -2532,8 +2541,8 @@ class FakeController:
                 "is_voxel": True,
                 "space": space,
                 "lod_error": err,
-                "lod_index": rank,
-                "label": "node {0} voxel LOD {1} ({2:.4f})".format(node, rank, err),
+                "lod_index": lod_index,
+                "label": "node {0} voxel LOD {1} ({2:.4f})".format(node, lod_index, err),
             })
         if leaf:
             representation_index = self._new_representation("mesh")
