@@ -4,6 +4,15 @@ This file is the binding interface contract for all worktrees. Do not change a
 public name or signature here without coordinating with the project manager;
 additive changes are fine. All source files must be pure ASCII.
 
+Record status: rulings below quote measurements taken during the adaptation waves, and
+some of those citations name paths that no longer exist. The `docs/review/` forensic tree
+(audit reports, probe scripts, bracket logs), `docs/order_impact.md` and `docs/v4_gaplist.md`
+were retired on 2026-12-14 and are readable in git at commit `c8ed955`; `tests/test_ui_app.py`
+was retired on 2026-12-15 because it started a fleet of independent GUI child processes, and
+its requirement evidence was re-pointed to the suites that survived. A citation of a retired
+path is a record of what was measured, not a claim that the file is present. See `README.md`
+section "Record status".
+
 ## 1. Directory layout
 
 ```

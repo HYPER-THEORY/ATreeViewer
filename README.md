@@ -5,6 +5,25 @@ tree stored as a binary hierarchy whose nodes carry **representations** -- voxel
 levels and triangle meshes, which the builder calls clusters -- decoded with numpy
 and drawn through wgpu.
 
+## Record status
+
+Two families of references in this file and under `docs/` name retired paths. They are
+history, not live pointers, and they are left in place because they record what was
+measured rather than what is currently runnable:
+
+- The forensic record set was removed: the whole `docs/review/` tree (audit reports,
+  one-shot probe scripts, bracket logs), plus `docs/order_impact.md` and
+  `docs/v4_gaplist.md`. The four standing documents are `ARCHITECTURE.md`,
+  `CONTRACT.md`, `FORMAT.md` and `NAMING.md`. The retired text is readable in git at
+  commit `c8ed955`.
+- `tests/test_ui_app.py` was retired by the user's decision, because it started a fleet
+  of independent GUI child processes. Sentences that name it, its 104 cases or its
+  timings describe the tree before that change. Its requirement evidence was moved:
+  requirement row 4.3 now points at `test_ui_docks.TestEmptyViewportResize`, row 1's gap
+  note now points at `test_ui_docks`, and the launched-window posture readback that the
+  retired suite carried has no live case (recorded in
+  `tests/test_cli_end_to_end.py`'s `REQUIREMENT_GAPS` commentary).
+
 This repository is built by four parallel worktrees against
 [`docs/CONTRACT.md`](docs/CONTRACT.md), which is the binding interface
 specification. `atreeviewer/cli`, `tests/harness.py`, `tests/selftest.py`,

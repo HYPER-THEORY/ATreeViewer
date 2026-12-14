@@ -5,6 +5,13 @@ and this revision writes those rulings back. Implementation members follow this
 table; nothing here is applied to product code yet, and the rename itself runs as
 the serial pass described in section 5 rule 6.
 
+Record status: this document quotes the forensic reports of the rename waves, and that
+tree (`docs/review/`, plus `docs/v4_gaplist.md` and `docs/order_impact.md`) was retired on
+2026-12-14 and is readable in git at commit `c8ed955`. It also cites test files that no
+longer exist -- `tests/test_ui_app.py` was retired on 2026-12-15. Those citations are the
+provenance of a ruling, not a pointer to a present file; the binding lexicon itself, the
+gate rows and `tools/_rename.py` are unchanged by either retirement.
+
 Scope: retire the viewer terms `part` and `cluster` completely and replace them with
 `representation`, with no backward compatibility. This covers code identifiers, CLI
 command and argument tokens, JSON keys, the on-disk array and record field names the
