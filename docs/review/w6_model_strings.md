@@ -176,11 +176,14 @@ pieces of 11 implicit-concatenation groups that carry 10 distinct sentences = 46
   either fragment pair joins to a sentence a reader can receive.
 * **The 4 vocabulary words and the `REP_KIND_NAMES` mapping are not pinned at all.** This is the
   documented exclusion ("a literal with no whitespace in it ... is the contract surface, and it is
-  already pinned by other machinery"), so it is not a bug. The claim was checked: for `mesh` and
-  `voxel` it holds (`tests/test_cli_end_to_end.py:1377`, `tests/test_core_format.py:946` and 150+
-  other test lines compare `kind` against the literal), for `local` and `assembly` it holds only
-  partly (`tests/test_format_synthetic.py:50-51` and `tests/test_render_voxel.py:2056-2082` assert
-  the literals, while most call sites alias `MODEL.SPACE_LOCAL`). Six product files retype these
+  already pinned by other machinery"), so it is not a bug. The claim was checked by counting literal
+  occurrences in `tests/*.py`: `"voxel"` appears in 88 test lines and `"mesh"` in 60 (for example
+  `tests/test_cli_end_to_end.py:1377`, `tests/test_core_format.py:946`), so the two kind words are
+  genuinely pinned outside the freeze. `"local"` appears in 10 test lines and `"assembly"` in 8, and
+  whole suites alias the constant instead of the word (`tests/test_channels_synthetic.py:109-110`,
+  `tests/test_cli_end_to_end.py:260-261`), so for the two space words the pin is thinner -- the
+  literal is asserted mainly by `tests/test_format_synthetic.py:50-51` and
+  `tests/test_render_voxel.py:2056-2082`. Six product files retype these
   two words as their own literals: `model.py:26,27`, `atreeviewer/cli/controller.py:100,101`,
   `atreeviewer/cli/_fallback.py:1221`, `atreeviewer/render/geometry.py:91,92`,
   `atreeviewer/ui/facade.py:2515`, `atreeviewer/ui/viewport_tab.py:2251`. None of those six is
@@ -205,7 +208,8 @@ last point is a data change so it moves the fingerprint):
 ## 4. What the LOD number actually looks like on the shipped bakes
 
 `ATREEVIEWER_ASSETS=<repo>/assets/yoshino_cherry_01`, all 5460 nodes and 22235 labels, no filtering
-(`cache/rd6_probe_strings.py`, landed as `docs/review/w5_dev1_strings_probe.py`):
+(the probe is `cache/rd6_probe_strings.py`, landed by the leader as
+`docs/review/w5_dev1_strings_probe.py`; re-run at this baseline):
 
 | tier | nodes | voxel rows | mesh rows | LOD numbers printed | rows per LOD number | longest label | regex misses | duplicate labels |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -221,8 +225,9 @@ pattern in section 1 must be `\d+` and `\d+\.\d{4}`.
 
 "LOD 0 = finest" is **not carried by the text**. The label asserts only "this is the n-th stored
 level" (`lod_index` is `enumerate()` over the stored span); what makes n=0 the finest is the pair of
-span refusals in the readers (`atreeviewer/core/container.py` and `atreeviewer/cli/_fallback.py`,
-message `node %d voxel span is not stored fine to coarse: lod_error %g then %g at representation %d,
+span refusals in the readers (`atreeviewer/core/container.py:766` and
+`atreeviewer/cli/_fallback.py:1108`, both verified present at this baseline, message
+`node %d voxel span is not stored fine to coarse: lod_error %g then %g at representation %d,
 payload byte %d`). Measured on the bake: ladders whose LOD 0 row is not the least error 0, decreasing
 ladders 0, voxel rows with error exactly 0.0 equal 0, labels rounding to `(0.0000)` equal 0.
 
@@ -246,6 +251,11 @@ one emitted sentence, and the freeze pins each spelling in its own file (`model.
 three changed; it cannot prove they still agree. `atreeviewer/core/container.py:1108` also mentions
 "one mesh or one voxel LOD level" in a comment, which is outside the rule (comments excluded) and
 correctly absent from the pin.
+
+The sentence that must stay voxel-scoped is already shipped in the CLI help:
+`atreeviewer/cli/protocol.py:61` reads "representations of one node, in stored order: voxel levels
+from LOD0 (finest), then the mesh appended after them", and it *is* pinned by the freeze as one
+whole-sentence entry in that file.
 
 ## 6. Last round's report-only findings, re-checked and dispositioned
 
@@ -290,16 +300,25 @@ None of these were changed by me; `model.py` is byte-identical at this baseline.
    **accepted-as-documentation, no fix needed**, and section 4 of this document is the statement to
    cite if a future gate wants to compare errors across the whole ladder.
 4. **The tie citation in `model.py:88-97` is accurate** (94/1/0/0 coarse end, 0 fine end), re-
-   measured in section 4. Disposition: accepted-as-documentation.
+   measured in section 4. Disposition: accepted-as-documentation. The UI's independent copy of the
+   ruling agrees with it in wording and in number: `atreeviewer/ui/facade.py:979` states "the smaller
+   LOD slot wins both ends", which is the same rule as `model.py:85-87` ("the *first* member of a tie
+   group is kept ... where the first member is the smallest LOD number"), so no second ruling is
+   hiding in the UI.
 5. **Three producers of the identical sentence, and the line numbers drifted** for one of them:
    `facade.py` moved 2536 -> 2545. Disposition: reported to you; dev6's lockstep pin should key on
    the emitted pattern rather than the three literals, because only two of the three literals are
    even equal as text (section 5).
-6. **Carried over, still open, not mine to touch:** `atreeviewer/ui/facade.py:965` still states "416
-   of tier A's 1181 multi level nodes" where the measured value is 94. Re-checked at `e11385d`: the
-   line moved but the stale figure is still there (owner dev3). Also the A42 row in
-   `py tools/_rename.py --policy` still ends with "expires next merge: dev3 facade.py rank, dev5
-   test_core_format.py rank" although `violation 0` -- the note is stale text in dev2's own file.
+6. **The stale 416 in the UI is FIXED on the merged tree.** Last round I reported
+   `atreeviewer/ui/facade.py:965` as still claiming "416 of tier A's 1181 multi level nodes". At
+   `e11385d` dev3's `pick_voxel` docstring (`atreeviewer/ui/facade.py:979-984`) states the measured
+   values -- 94 of tier A's 1181, and 95 of the 2732 multi level spans of the four shipped files
+   (A 94, B 1, C 0, D 0) -- cites `tools/_order_scan.py` (which exists) and `docs/order_impact.md`
+   section 0, and keeps 416 explicitly as history: "the 416 this sentence carried is what that same
+   table printed before the re-bake". Cross-checked against my independent measurement in section 4:
+   identical. Disposition: **closed, no action**. One stale note remains, and it is dev2's own file:
+   the A42 row of `py tools/_rename.py --policy` still ends with "expires next merge: dev3 facade.py
+   rank, dev5 test_core_format.py rank" although the same run reports `violation 0`.
 
 ## 7. rank census close-out for `model.py`
 
