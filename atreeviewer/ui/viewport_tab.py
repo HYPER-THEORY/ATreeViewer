@@ -1444,7 +1444,9 @@ class ViewportTab(QWidget):
             # settled yet, and this is the one ask that presents that frame.  The test is
             # :meth:`_blit_bitmap`'s own, lifted to the call site so the pump stops asking twice per
             # frame and the counters say what they mean (CONTRACT.md 10.32; gated in
-            # ``tests/test_ui_app.py`` against ``presented``).
+            # tests/test_ui_docks.py by TestInteractiveFrameEvidence, which counts one door
+            # call and one GPU readback per frame -- the presented-counter twin retired with
+            # the process suite in round 9).
             self._blit_bitmap()
 
     def _present_now(self) -> bool:
@@ -2775,8 +2777,10 @@ class ViewportTab(QWidget):
             # therefore have to happen *before* the widget goes away: detach drops the
             # attachment, mark_target_destroyed records that the texture is about to be
             # gone, and only then may Qt take the widget down.  Disposal is last, and
-            # only for a renderer this tab was handed.  The ordering test in
-            # tests/test_ui_app.py fails if any step moves.
+            # only for a renderer this tab was handed.  The ordering gate is in-process
+            # in tests/test_ui_docks.py (TestTabDisposal), which pins exactly these three
+            # calls in this order; the child-process twin that used to pin it retired with
+            # the process suite in round 9.
             self._release_targets()
             self._mark_targets_destroyed()
             try:

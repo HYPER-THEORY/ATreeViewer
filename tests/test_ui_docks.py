@@ -127,11 +127,13 @@ def _settle(milliseconds: float = 30.0, times: int = 6) -> None:
     ``processEvents`` alone does not advance the clock, so a ``QTimer`` interval that
     has not expired yet will not fire no matter how often the loop is pumped.  Anything
     that waits for the viewport pump therefore needs wall clock time, which is what this
-    is for.  It stays short: CONTRACT.md section 10.8 pays the two UI suites 16 s of the
-    45 s default run together (phase 8 re-cut: core 4 s, render 4 s, ui 16 s, cli 16 s,
-    static 3 s, steps 2 s; requirement 8.2's ceiling for the whole default run is 60 s),
-    and this file is the cheaper half of that (3.02-3.21 s measured against 11.54 s for
-    ``test_ui_app``).
+    is for.  It stays short: CONTRACT.md section 10.8 pays the UI tier 16 s of the
+    45 s default run (phase 8 re-cut: core 4 s, render 4 s, ui 16 s, cli 16 s,
+    static 3 s, steps 2 s; requirement 8.2's ceiling for the whole default run is 60 s).
+    That allocation was written for two files and the second one was retired in round 9,
+    so this file and ``test_ui_warmup`` now carry it alone; the delivered tier at 56b44a5
+    measured 17.7 s here and 0.6 s there, which is the pair's share gone over on the
+    strength of the pixel gates round 8 added, not of this helper.
     """
     deadline = time.perf_counter() + max(0.0, float(milliseconds)) / 1000.0
     while time.perf_counter() < deadline:
@@ -1821,8 +1823,10 @@ class _RefusingRenderer(FakeRenderer):
     makes this the case that exercises the bound on the CONTRACT.md 10.20 ask.  It is
     deliberately NOT a picture of startup: CONTRACT.md 10.22 rules that an empty session draws
     requirement 4.3's gradient and then stands down, so this double stands for the failure path
-    the bound exists to contain.  The ruled empty session -- gradient presented, then quiet --
-    is pinned in ``tests/test_ui_app.py::TestFirstFrameObligation``.
+    the bound exists to contain.  The ruled empty session is pinned in this file after all: the
+    opening case of ``TestFirstFrameAfterClose`` holds the ask-one-frame-then-quiet half at the
+    shell, ``TestEmptyViewportResize`` holds the 4.3 endpoints on the pixels, and the tab level
+    twin that used to hold both retired with the process suite in round 9.
     """
 
     def render(self):
@@ -1832,9 +1836,11 @@ class _RefusingRenderer(FakeRenderer):
 class TestFirstFrameAfterClose(unittest.TestCase):
     """CONTRACT.md 10.20 through the shell: closing a tab re-arms the viewport ask.
 
-    The ruling names two moments -- a target attached (proved at tab level in
-    ``tests/test_ui_app.py``) and the last tab closed -- and the second one only exists in
-    the window: the dock geometry is redistributed when a panel goes away, so the surviving
+    The ruling names two moments -- a target attached and the last tab closed.  Both are proved
+    here, the first as the opening case below; what retired with the process suite in round 9 is
+    the same claim taken at tab level with no window around it, which is the half that could
+    separate a shell bug from a tab bug.  The close moment only exists in the window: the dock
+    geometry is redistributed when a panel goes away, so the surviving
     viewport is showing a surface it has never been drawn into.  This is the level where the
     shell's close handler, the cached panel reference and the tab that owns the canvas meet,
     which is why it is asserted on presented state and frame counts rather than on a pixel
@@ -1979,9 +1985,12 @@ class TestFirstFrameAfterClose(unittest.TestCase):
         self.assertTrue(tab.is_disposed(), self.window.tab_titles())
         state = tab.base_frame_state()
         # A frame the tab already presented is not rewritten by the close.  "disposed" is
-        # reserved for a frame that died with the widget -- that branch is proved on a tab
-        # that never got one, in tests/test_ui_app.py -- because a shell reporting the close
-        # over a met obligation would hide that the viewport did show something.
+        # reserved for a frame that died with the widget, which the tab settles on the way
+        # through ``dispose``, and that branch has no live case after round 9:
+        # it was proved on a tab that never got a frame in the retired process suite, and
+        # re-pinning it here would mean mounting a second window per case.  Stated rather
+        # than dropped because a shell reporting the close over a met obligation would hide
+        # that the viewport did show something.
         self.assertEqual(state["owed"], 0, state)
         self.assertEqual(state["settled"], "presented", state)
         self.assertEqual(state["reason"], armed, state)
@@ -8282,10 +8291,11 @@ class TestModuleHygiene(unittest.TestCase):
         os.path.join(UI_DIR, "material_editor.py"),
         os.path.join(_PKG_ROOT, "tests", "test_ui_docks.py"),
     )
-    #: The two modules the UI tier ships, both audited for dead gates below.
+    #: The test modules this owner's UI tier ships, audited for dead gates below.  The second
+    #: entry was retired in round 9, so the audit reads one module and says so rather than
+    #: pointing at a path that no longer resolves.
     TEST_FILES = (
         os.path.join(_PKG_ROOT, "tests", "test_ui_docks.py"),
-        os.path.join(_PKG_ROOT, "tests", "test_ui_app.py"),
     )
 
     def test_all_owned_files_exist(self):
@@ -8363,7 +8373,7 @@ class TestModuleHygiene(unittest.TestCase):
         """A check that raises AttributeError is a check that never asserted anything.
 
         Phase 8 found one here: the canvas exit filter read ``self.probe_ok``, an attribute no
-        code in either UI test module ever assigned, so on the runs where the rendercanvas exit
+        code in the UI suites ever assigned, so on the runs where the rendercanvas exit
         race actually appeared the tolerated line became an error, and on every other run the
         filter's three real rules -- exact text, after the child's marker, under the cap --
         were never executed.  That shape is invisible to a green suite and easy to miss in a
@@ -9878,18 +9888,19 @@ class _TimedResult(unittest.TextTestResult):
 #: Set to 2 for a normal run, 1 when only the timing summary matters.
 VERBOSITY = 2
 #: Hard ceiling for the whole offscreen UI process, in seconds.  CONTRACT.md section
-#: 10.8 pays the two UI suites 16 s of the 45 s default run together; this one carries no GPU
-#: child, so it holds itself far below its share and leaves the rest to ``test_ui_app``,
-#: whose own ceiling tracks the measured canvas child.  3.0 s was set when the file last
-#: measured 2.3 s.  The CONTRACT.md 10.20 close-path cases (``TestFirstFrameAfterClose``)
+#: 10.8 pays the UI tier 16 s of the 45 s default run; this file carries no GPU child, so it
+#: has always held itself well inside its share.  Every pair figure quoted below is history:
+#: this file shared that allocation with a second UI suite until round 9 retired it, and the
+#: tier's UI seconds are now this module plus dev6's warm-up suite.  3.0 s was set when the
+#: file last measured 2.3 s.  The CONTRACT.md 10.20 close-path cases (``TestFirstFrameAfterClose``)
 #: and the empty-resize pixel case (``TestEmptyViewportResize``) build real windows with a
 #: mounted canvas, which put the measured run at 3.02-3.21 s, so the ceiling moved to 3.4 s
 #: rather than cutting an assertion.  When the row sweeps and the alpha_clip case were added
 #: the run crossed the ceiling, so the same commit trimmed waits instead of assertions: the
 #: idle-stop confirmation window went 250 ms -> 160 ms (still 16 ticks at the 10 ms interval
 #: and still longer than the 150 ms idle threshold it is checking) and the two resume cases
-#: idle at 60 ms instead of 120 ms, which measures 3.10-3.17 s.  The pair still sits inside
-#: the 10.8 allocation, and a change here has to be checked against the other file.
+#: idle at 60 ms instead of 120 ms, which measures 3.10-3.17 s.  The pair sat inside the 10.8
+#: allocation then, and a change here had to be checked against the other file.
 #: Requirement 1's two entry point gates (phase 12) cost 110 ms for the pair, paid for by
 #: retuning the idle stop case rather than moving an assertion: it now drops to the 60 ms
 #: threshold the two resume cases already use *after* a frame has landed, so no window a
@@ -9902,8 +9913,8 @@ VERBOSITY = 2
 #: delivered tier says the same thing from the other side - it times this suite at 3.195 s
 #: in one process and the merged phase 11 run recorded 3.621 s of process wall for it - so
 #: the ceiling moves to 3.8 s instead of an assertion being cut.
-#: The pair still sits inside the 10.8 allocation: 3.8 s here plus the 5.49 s the same run
-#: measured for ``test_ui_app`` is 9.3 s of the 16 s the two UI suites share.  What this
+#: The pair sat inside the 10.8 allocation then: 3.8 s here plus the 5.49 s the same run
+#: measured for the retired suite is 9.3 s of the 16 s they shared.  What this
 #: number does not bound is contention - a deliberately saturated box (24 spinners plus two
 #: concurrent delivered runs) took 18.70 s and reported only this ceiling.
 #: Ruling 10.36 replaced the graph panel and the picker with the outliner, and the suite
@@ -9913,10 +9924,10 @@ VERBOSITY = 2
 #: camera flight), so the honest option was the ceiling, not a shorter wait: five standalone
 #: runs of the finished file measured 4.26-4.48 s with 190 tests, 0 failures and 0 errors
 #: every time, and the ten runs taken while the work was still landing reached 4.55 s.  The
-#: ceiling moves to 4.6 s on that evidence.  It is a ceiling, not a share: the delivered run
-#: bills this file 4.03 s and ``test_ui_app`` 5.55 s, which is 9.58 s of the 11 s the 10.26
-#: re-cut gives the pair (the 16 s in the paragraph above predates that re-cut, and
-#: ``test_ui_app``'s ceiling note carries the current split).
+#: ceiling moves to 4.6 s on that evidence.  It is a ceiling, not a share: that delivered run
+#: billed this file 4.03 s and the retired suite 5.55 s, which is 9.58 s of the 11 s the 10.26
+#: re-cut gave the pair (the 16 s in the paragraph above predates that re-cut, and the retired
+#: suite's own ceiling note carried the current split).
 #: The material editor grew a shading model picker, one widget row per authored parameter
 #: and the .T3D load door, so the panel is built four more times per run: five standalone
 #: runs of the finished file measured 4.32-5.00 s with 194 tests, 0 failures and 0 errors
@@ -9924,6 +9935,13 @@ VERBOSITY = 2
 #: The spread between the fastest and slowest of those five is larger than the class cost,
 #: which is the same box noise the paragraphs above record, so the ceiling moves to 5.2 s
 #: rather than a case being cut.
+#: Round 9 retired the suite every pair figure above compares this file to, and left this
+#: number alone on purpose.  Measured on 56b44a5 with no platform exported, a direct run of the
+#: finished file takes 7.90 s for 281 tests, 0 failures and 0 errors, and the delivered tier
+#: times the same module at 17.72 s with QT_QPA_PLATFORM=windows: the guard is complaining about
+#: the pixel gates round 8 added, not about a case, and it only ever bites on a direct run,
+#: because the tier loader measures the suite against its own budget and never reads this
+#: constant.  Re-cutting it is a CONTRACT.md 10.8 allocation decision with a different owner.
 TIME_BUDGET_S = 5.2
 #: Live top level widgets after the suite.  Every fixture owns the windows it builds
 #: and destroys them through ``_destroy``, and the count is taken after a DeferredDelete
