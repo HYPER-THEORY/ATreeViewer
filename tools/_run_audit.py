@@ -12,7 +12,7 @@ never raises, so the log prints ``suite test_static_checks ... 1 fail`` and, six
 learns the opposite of what that run observed. Round 6 recorded the same shape; round 7 asked for a
 check instead of a recollection, and this is it.
 
-Three classes, exactly as the brief asks for them:
+Four classes, three of them a statement about the run and one about the log itself:
 
 * ``COMPLETED_GREEN`` / ``COMPLETED_RED`` -- the run reached its TOTAL line and the headline agrees
   with everything the log printed above it. Red is not a defect of the tool: a truthful red log has
