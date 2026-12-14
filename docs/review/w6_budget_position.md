@@ -1,7 +1,11 @@
-# Round 6 -- the budget position of the delivered tier
+# Rounds 6 and 7 -- the budget position of the delivered tier
 
-Written by dev8 on `dev/8-w7`, cut from `e11385d`, 2026-12-14.  This is a dated measurement record:
-every number below belongs to the commit it names, and the commands that print them are printed too.
+Written by dev8, 2026-12-14.  Sections 1-10 are the round-6 record: they were cut on `dev/8-w7` from the
+base `e11385d`.  Section 11 is the round-7 re-measure on the round-7 base `4082ce3`, run from `dev/8-w8`
+at tip `d86ff82`, and it withdraws one conclusion of sections 1-10 and names the condition sections 1-10
+left unnamed.  This is a dated measurement record: every number below belongs to the commit it names, and
+the commands that print them are printed too.  Round 7's withdrawals are 11.1: the delivered tier is not
+"inside" its guard, and the seconds of a run the guard stopped are not the tier's cost.
 It changes nothing that enforces a budget.  `tests/selftest.py`, `tests/harness.py`, every budget
 constant and every slice figure are dev5's to move, and the decision rule in section 7 is written so
 that it works whichever way dev5 lands.
@@ -27,8 +31,10 @@ py -X utf8 tests/selftest.py --full          # the wider tier, 120 s guard
 py -X utf8 tests/selftest.py --tier quick    # the narrow tier, 50 s guard
 ```
 
-All three were run on the desktop, not under `QT_QPA_PLATFORM=offscreen`, on python 3.13.11, from this
-worktree.  Each run prints its own per-suite table and its load-witness pair, which is what sections 4
+All three ran on python 3.13.11, from this worktree, with `QT_QPA_PLATFORM` unset.  Round 6 read that as
+"the desktop"; 11.2 shows it is the opposite -- `tests/harness.py` gives every suite child the offscreen
+plugin when the caller does not name one, so sections 3-5 measure the offscreen tier and not the tier a
+real window costs.  Each run prints its own per-suite table and its load-witness pair, which is what sections 4
 and 6 transcribe; the raw output of the three runs quoted below is `cache/tmp/dev8/w7_default_run1.txt`,
 `w7_default_run2.txt`, `w7_default_run3.txt` (scratch, gitignored -- the numbers are in this file
 precisely so that they do not live only there).
@@ -51,6 +57,11 @@ precisely so that they do not live only there).
 | `724b55f` | 2026-12-14 05:01:50 | 1170 pass 0 fail 10 skip | 51.32 | 70 (`--budget`) | 0 | dev8, A/B | **1.66x / 1.79x, both above band** |
 | `724b55f` | 2026-12-14 05:02:51 | 1170 pass 0 fail 10 skip | 57.08 | 70 (`--budget`) | 0 | dev8, A/B | **1.64x start above band** / 1.40x |
 
+Read the exit column before the seconds column.  The three `e11385d` rows whose exit is **3** are guard
+truncations: their 52.38, 52.41 and 55.68 s say when the clock was stopped, not what the tier costs, and
+CONTRACT 10.94 class 3 forbids quoting them as a tier figure.  The rows that exit 0 or 1 are the finished
+ones, and they are the only tier costs this file carries; 11.3 adds the round-7 finished rows to them.
+
 Four things in that table are load-bearing.
 
 1. **The delivered tier does not finish green on the round-6 base.**  Under its own 50 s guard it
@@ -59,7 +70,7 @@ Four things in that table are load-bearing.
    `StaticCheckTest.test_no_machine_absolute_paths ... ['docs/review/w5_dev4_range_law.py:24 C:/Users/',
    'docs/review/w5_dev4_replica_stability.txt:13 C:/Users/', 'docs/review/w5_dev4_shape_gap.py:25
    C:/Users/'] is not false`.  All three files arrived in `e11385d`, the recovery commit, and the rule
-   that refuses them is `tests/test_static_checks.py:test_no_machine_absolute_paths` (`:400`).  The
+   that refuses them is `tests/test_static_checks.py:test_no_machine_absolute_paths` (`:440`).  The
    budget question is therefore second in line: this tier is red before it is slow, and the fix belongs
    to whoever owns the recovered files, not to dev5.
 2. **The guard sits inside the tier's own finished spread.**  Five runs of one command at two adjacent
@@ -174,17 +185,17 @@ group 10.8 tells a member to trim.
 
 ## 6. What the tier honesty machinery actually refuses, and why it said "not recorded"
 
-The ledger is `cache/selftest/tier_ledger.json` (`tests/selftest.py:TIER_LEDGER`, `:423`), and `cache`
+The ledger is `cache/selftest/tier_ledger.json` (`tests/selftest.py:TIER_LEDGER`, `:425`), and `cache`
 is gitignored and per-worktree.  A fresh checkout therefore has no tier history at all, and that is by
 design rather than a defect.  There are four distinct "not recorded" paths, and they mean different
 things:
 
 | printed by | condition | consequence |
 | --- | --- | --- |
-| `tests/selftest.py:main` (`:1207`) | the run was filtered by `--suite` | a filtered run is not a tier, nothing is written |
-| `:main` (`:1210-1218`) | the run exceeded the guard | **the tier entry is popped from the ledger**, and the run prints `stopped at the 50s budget` |
-| `tests/selftest.py:record_tier` (`:457`, print at `:489`) | a load witness sample is missing | the entry is refused: "its %.2fs has no stated condition" |
-| `tests/selftest.py:guard_note` (`:586`) | a recorded entry's `budget_s` differs from today's guard | the entry prints `under a raised/lower --budget N rather than the tier guard 50` |
+| `tests/selftest.py:main` (`:1286`) | the run was filtered by `--suite` | a filtered run is not a tier, nothing is written |
+| `:main` (`:1289-1298`) | the run exceeded the guard | **the tier entry is popped from the ledger**, and the run prints `stopped at the 50s budget` |
+| `tests/selftest.py:record_tier` (`:459`, print at `:491`) | a load witness sample is missing | the entry is refused: "its %.2fs has no stated condition" |
+| `tests/selftest.py:guard_note` (`:588`) | a recorded entry's `budget_s` differs from today's guard | the entry prints `under a raised/lower --budget N rather than the tier guard 50` |
 
 This is the correction the round-6 brief needs: on a machine whose run exits 3, `default not recorded` is
 the *consequence* of the guard trip, printed with the reason "this run stopped at the 50s budget, so its
@@ -281,7 +292,11 @@ that is the only part of the budget a reader can check without a machine.
   round was cut against, finished at 45.93, 47.10 and 49.05 s exit 0 -- that pair of bases is the reason
   the brief and my measurements disagree by seven seconds and the same exit code is not the same event.
   Anyone who needs the exact magnitude load-bearing should paste the run's load-witness pair, because that
-  pair is exactly what distinguishes a slow machine from a slow tier.
+  pair is exactly what distinguishes a slow machine from a slow tier.  Round 7 found the second variable
+  the pair cannot see: the same tier run with a real Qt window finished at 78.13 s (11.3), so 57.73 s and
+  64.78 s sit inside the cost of that condition while my 52.38-55.68 s aborts sit inside the cost of the
+  offscreen one.  The brief and this file were never in conflict about the tree; they measured two plugins
+  and neither log said which one it was using.
 - **49.26 s / 1161 cases at `2e39fa7`, from dev7's `docs/review/w5_baseline.md`.**  I did not run that
   commit.  Note while quoting it: the same log prints "of the 180s budget" and "of the 300s budget"
   beside commands that are the shipped tiers, and no shipped guard is 180 s or 300 s (50/50/120, pinned)
@@ -293,7 +308,8 @@ that is the only part of the budget a reader can check without a machine.
 | party | owes | gate |
 | --- | --- | --- |
 | dev5 | the tier back inside 50 s, or the two-run + per-suite evidence of 7.B | `py -X utf8 tests/selftest.py` exit 0 |
-| dev8 (this round) | 10.8's stale prose corrected to measured reality, the README's 45 s sentences, the anchor defects in the manuals it owns, and this record | `py -X utf8 docs/review/check_anchors.py` exit 0 on the files it owns |
+| dev8 (round 6) | 10.8's stale prose corrected to measured reality, the README's 45 s sentences, the anchor defects in the manuals it owns, and this record | `py -X utf8 docs/review/check_anchors.py` exit 0 on the files it owns |
+| dev8 (round 7) | the withdrawn 10.8 margin sentence, CONTRACT 10.94 (the three-outcome rule and its sample requirement), the 28 live anchor defects the round-7 base carries in the manuals, and section 11 below | `py -X utf8 docs/review/check_anchors.py` exit 0, `py -X utf8 tools/_rename.py --gate` exit 0 on fingerprint `2a5bbe44ca8133ce` |
 | dev4 | the three recovered files the base is red on: `docs/review/w5_dev4_range_law.py:24`, `w5_dev4_replica_stability.txt:13`, `w5_dev4_shape_gap.py:25` each carry a `C:/Users/` literal that `StaticCheckTest.test_no_machine_absolute_paths` refuses, and the same scripts import a module (`dev4_w6_census`) that the recovery commit did not deliver | `py -X utf8 tests/selftest.py static` exit 0 |
 | lead | the signer for a guard re-base, and the ruling on whether ui or static gets trimmed | -- |
 
@@ -310,14 +326,14 @@ this file.
 
 | item | what it asserts about the tree | status | settled by |
 | --- | --- | --- | --- |
-| every 10.x item, cite layer | each `.py` anchor in the manuals names a symbol that exists at the cited line | **verified, 0 live defects** | `py -X utf8 docs/review/check_anchors.py` exit 0, and `--strict --summary` over the seven delivered manuals (README, CONTRACT, NAMING, FORMAT, ARCHITECTURE, order_impact, v4_gaplist) exit 0 with 7 files, 143 symbol anchors, 305 bare cites, 509 locators, 19 history-labelled, 0 defects -- the whole-tree `--strict` still exits 1 on 98 dead cites inside *other* rounds' dated logs, which is by design and is not this round's to rewrite |
+| every 10.x item, cite layer | each `.py` anchor in the manuals names a symbol that exists at the cited line | **verified twice; round 7 repaired the 26 live defects the base carries, and 6 more in this log** | round 7: `py -X utf8 docs/review/check_anchors.py` exits **0** on the whole tree (`TOTAL files 28, symbol anchors 181, bare numeric cites 993, in-line locators 950, historical cites 36, scratch cites 57, generic cites 5, live defects 0, log cites 105`), and `--strict` over the eight files this round owns exits **0** (`files 8, symbol anchors 169, bare numeric cites 315, in-line locators 560, historical cites 22, scratch cites 18, generic cites 5, live defects 0`).  Whole-tree `--strict` still exits 1 on 105 dead cites inside *other* rounds' dated logs, which is by design and is not this round's to rewrite.  Round 6's run of the same gate, kept as history: exit 0 with 143 symbol anchors, 305 bare cites, 509 locators, 19 history-labelled, 0 defects over the seven manuals |
 | 10.79 | v4 stores a node's span fine to coarse, LOD 0 is the finest, no reader sorts, the mesh row is appended last | **verified** | `model.py:HierarchyIndex.representations` def `:689`; `:696-697` reads "There is therefore no sort here, and none may be added"; mesh-appended-after-every-level `:701`; the same sentence in `resource.py:345-346` and `:857` |
 | 10.80 | coarsest and finest are named by value over voxel rows, with one tie-break: smallest LOD number, i.e. earliest stored | **verified in code** | `model.py:_voxel_end_by_error` def `:76` with the mesh skip at `:104` and **strict** comparisons at `:108` and `:110` -- a strict compare keeps the *first* member of a tie group, and every caller passes the stored order -- so a ladder whose errors are all equal answers one entry from both ends (`finest_voxel` `:143`, `coarsest_voxel` `:154`) |
 | 10.80 | the external builder witness `AssemblyTreeResources.h:57` | **not verifiable here** | the file is outside this repository.  10.80 keeps it as a reported claim; no number this round wrote depends on it |
 | 10.81 | no positional read of a representation list survives outside the stand-ins it names | **verified** | census of `atreeviewer/**` for `(reps\|rep_ids\|ladder\|representations)[0]`/`[-1]`: no end-of-ladder read anywhere outside the tolerated `controller.py:_coarsest_voxel` `:538` (used `:1566`) and `facade.py:pick_voxel` `:972`, `:1012`, `:1020`; `dict_rows[0]` in `facade.py` is a comment (`:864`, `:1030`) and a type message (`:1053`), not a read |
 | 10.82 | one ASCII refusal line, byte-identical in both readers; a decrease is refused, a tie is not | **verified** | the literal `"node %d voxel span is not stored fine to coarse: lod_error %g then %g "` at `container.py:766` and `atreeviewer/cli/_fallback.py:1108`; `_check_voxel_spans` def `:1062`; the gate-order cites land on the raises they name: `container.py:validate` container gates `:312-338` and array-table agreement `:371-391`, `model.py:node_voxel_representations` out-of-range span `:682-686` |
-| 10.8 / 10.92 | what the delivered tier costs and where the 50 s guard sits in it | **verified, and red** | three default-tier runs aborted at 52.38, 52.41 and 55.68 s with exit 3 (section 3), in-band load witnesses, not offscreen |
-| 10.90 | this round adds, rewords and renames no outward-visible string | **verified** | `py tools/_rename.py --gate` still prints fingerprint `2a5bbe44ca8133ce` (1343 strings, 35 files, 60555 chars).  It exits **1**, on four allowlist rows that tolerate nothing -- reproduced identically in a detached worktree at the base `e11385d`, so it is not this round's prose |
+| 10.8 / 10.92 | what the delivered tier costs and where the 50 s guard sits in it | **re-measured in round 7; neither the 45 s slice sum nor the 50 s guard holds** | three offscreen runs of the delivered tier finished at 54.19, 60.85 and 61.55 s with exit 1 (1209 pass / 1 fail / 11 skip), and the same command under its own 50 s guard aborted at 61.45 s with exit 3 (11.3).  The round-6 aborts at 52.38, 52.41 and 55.68 s in section 3 are truncations and are not tier costs |
+| 10.90 | this round adds, rewords and renames no outward-visible string | **verified on the round-7 base; the round-6 exit-1 finding is superseded** | `py -X utf8 tools/_rename.py --gate` on `dev/8-w8` exits **0** and prints fingerprint `2a5bbe44ca8133ce` (1343 strings, 35 files, 60555 chars), so the four allowlist rows that made round 6 report exit 1 no longer refuse anything on this base.  Round 6's exit 1 was measured at `e11385d` and in a detached worktree of it, and is kept here as the record of that tree |
 | 10.91 / 10.93 | the anchor gate's own counts, and that the gate is required | **verified; the gate is unwired** | `tests/selftest.py` and `tests/test_gates_wired.py` never invoke `docs/review/check_anchors.py` (grep of both).  10.93 states the requirement and the smallest honest case that would satisfy it; `tests/**` is outside this round's write set, so it is reported, not fixed |
 
 The census that backs the tie and decrease numbers quoted in 10.80-10.82 and in FORMAT 8.1 was re-run on
@@ -340,4 +356,196 @@ Two findings from this pass are not mine to fix, and are reported rather than ed
 - 10.82's oracle cite read `_fallback.py:_check_voxel_spans`, which is ambiguous: that basename exists only
   under `atreeviewer/cli/`, never under `atreeviewer/core/`.  I pathed it (same line, one edit) so the next
   reader does not go looking in `core/`.
+
+## 11. Round 7: the same tier on base `4082ce3`, measured under both Qt conditions
+
+Round 7 exists because this file and the lead's log disagreed.  The lead reports two *completed* runs of
+the delivered tier with **17 failures** apiece; sections 1-10 report **one** failure and a tier that
+finishes near 47 s.  Both were measured.  They differ by two commits of base and by one condition that
+sections 1-10 never named, which is which Qt plugin the suite children ran under.  Everything below was
+run on `dev/8-w8` at tip `d86ff82` (the five round-6 docs commits, cherry-picked onto `4082ce3` at
+13:47:07Z), in this worktree, on python 3.13.11, and the raw logs are `cache/tmp/dev8/w8_run_1.txt`,
+`w8_run_2.txt`, `w8_run_3.txt`, `w8_default.txt`, `w8_windows_full.txt`, `w8_win_suite.txt`,
+`w8_staticcase2.txt` (scratch, gitignored; the numbers are transcribed here so they do not live only there).
+
+### 11.1 What round 7 withdraws
+
+1. **CONTRACT 10.8's "the delivered run now sits 10.8 s inside that guard and 25.8 s inside the user's
+   60 s ceiling" is withdrawn, in place.**  Both differences were computed from runs that the guard
+   stopped: exit 3, `tiers: default not recorded`, headline `TOTAL 4 pass, 0 fail`.  A stopped run has no
+   finished cost, so that sentence was arithmetic on a truncated prefix.  No *completed* run of the
+   delivered tier recorded anywhere in this repository costs the 34.2 s the sentence implies (11.6), and
+   11.3's three completed runs cost 54.19, 60.85 and 61.55 s under the cheapest of the two conditions.
+2. **Aborted seconds are not tier costs, including in this file.**  Section 3's `e11385d` rows
+   (52.38, 52.41, 55.68 s, exit 3) and section 8's abort stand as evidence that the 50 s guard trips and
+   as nothing else; section 3 now says so directly above its load-bearing list, and CONTRACT 10.94 makes
+   it a rule rather than a reading habit.
+3. **Section 2's "not under `QT_QPA_PLATFORM=offscreen`" was wrong**, so sections 3-5 measured the
+   offscreen tier.  That is the cheaper tier by roughly 14 s and the one that cannot see 16 ui cases.
+   Nothing in sections 3-5 is discarded on that account -- the numbers are what they measured -- but they
+   are labelled offscreen from here on.
+
+### 11.2 The condition that decides what the ui tier can see
+
+`tests/selftest.py:header` echoes the caller's variable and nothing else (`:693`), so a log line reading
+`qt platform <unset>` describes the *parent* process.  The suites do not run in the parent:
+`tests/harness.py:child_env` (def `:98`, plugin line `:105`) sets `QT_QPA_PLATFORM` to `offscreen` with
+`setdefault` for every child, which a caller can only override by naming a plugin itself.  Four runs of the
+delivered command on one commit, three with the variable unset and one with `QT_QPA_PLATFORM=windows`:
+
+| suite | offscreen | windows | what the difference is |
+| --- | --- | --- | --- |
+| `test_ui_app` | 7314 ms, 104 pass, 0 fail | 9364 ms, 103 pass, **1 fail** | one case needs a real window to be measurable |
+| `test_ui_docks` | 12127 ms, 275 pass, 0 fail | 22093 ms, 260 pass, **15 fail** | 15 cases flip colour, and the suite costs 9.9 s more |
+| `test_ui_warmup` | 431 ms, 30 pass, 0 fail | 850 ms, 30 pass, 0 fail | cost only, no colour change |
+| `test_static_checks` | 3473 ms, 17 pass, 1 fail | 5810 ms, 17 pass, 1 fail | the same one failure, 2.3 s more |
+
+The counts add up in both columns (104 = 103 + 1, 275 = 260 + 15), so no case was skipped or filtered into
+the gap: **16 ui cases change colour with the plugin, and the whole tier costs about 14 s more with a
+window.**  A claim of the form "the delivered tier costs N seconds" or "the delivered tier is green" is
+incomplete until it names the plugin, which is why 10.94 puts the condition inside the sample requirement
+instead of in a footnote.
+
+### 11.3 Completed runs, plus the one truncation, all on `d86ff82`
+
+| # | command | condition | printed TOTAL | wall s | guard s | exit | 10.94 class | load witness pair (start / end) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | `py -X utf8 tests/selftest.py --quiet --budget 90` | offscreen | `1209 pass, 1 fail, 0 error, 11 skip (0 blocked)` | 54.19 | 90 | 1 | 2 finished, red | 1.43x / 1.29x, medians 2.611 / 3.013 ms, 13:48:43Z |
+| 2 | same | offscreen | same counts | 61.55 | 90 | 1 | 2 | 1.34x / 1.58x, medians 2.362 / 3.081 ms, 13:49:49Z |
+| 3 | same | offscreen | same counts | 60.85 | 90 | 1 | 2 | 1.58x / 1.56x, medians 2.592 / 3.350 ms, 13:50:55Z |
+| 4 | `py -X utf8 tests/selftest.py --quiet` | offscreen | `4 pass, 0 fail, 0 error, 0 skip` -- over 16 streamed `suite` lines, one of which prints `test_static_checks ... 1 fail` | **61.45** | **50** | **3** | **3 truncated** | 1.23x / 1.56x, medians 2.507 / 2.002 ms, both in band |
+| 5 | `QT_QPA_PLATFORM=windows py -X utf8 tests/selftest.py --quiet --budget 200` | windows | `1193 pass, 17 fail, 0 error, 11 skip (0 blocked)` | 78.13 | 200 | 1 | 2 | 1.41x / 1.32x, medians 2.525 / 3.210 ms, 14:07:38Z |
+| 6 | `QT_QPA_PLATFORM=windows py -X utf8 tests/selftest.py --quiet --budget 200 --suite ui_docks --suite ui_app --suite ui_warmup` | windows | `398 pass, 16 fail, 0 error, 0 skip` | 31.20 | 200 | 1 | **not a tier** -- the run itself prints `tiers: not recorded, this run was filtered by --suite ui_docks,ui_app,ui_warmup` | in band |
+
+Reading of that table, stated as arithmetic and not as opinion:
+
+* Run 4 is the *delivered* invocation, and it is class 3: `BUDGET EXCEEDED: selftest budget 50.0s exceeded
+  while running suite test_ui_docks`, then `the budget was exceeded, this run fails`, then
+  `tiers: default not recorded, this run stopped at the 50s budget`.  Its 61.45 s is the moment the guard
+  was noticed, not the tier's cost, and its `4 pass` headline is the empty-list artefact 10.92 Fact 3
+  describes mechanically.
+* The cheapest **finished** run of the delivered tier is 54.19 s (run 1).  The 50 s guard therefore sits
+  below the tier's own observed minimum, in the cheaper of the two conditions: the delivered command
+  cannot reach class 1 on this tree by waiting for a quieter machine, and runs 1-3 spread 7.36 s while all
+  six of their witness samples stayed inside the 1.60 band.
+* The real-window condition finishes at 78.13 s (run 5), which is **18.13 s past the user's 60 s ceiling**.
+  One finished observation, so the spread of that condition is unmeasured (11.7), but a single 78.13 s
+  finish is enough to show that no guard value in `(0, 60]` makes the delivered tier acceptable in it.
+* Runs 1-3 and 5 all print `under a raised --budget N rather than the tier guard 50` in the ledger, which
+  is the behaviour section 6 documents: a raised-guard run does write the default entry, carrying its own
+  `budget_s`.  Quoting one of those seconds figures without `budget_s` misstates the delivered tier.
+* The three finished offscreen runs and the finished windows run all exit **1**, never 0.  The tier is red
+  before it is slow in both conditions, which is what section 7's Case 0 said about `e11385d` and what
+  11.4 shows is still true two commits later.
+
+### 11.4 The 17 failures, and which of them are the same failure
+
+`test_static_checks` costs one case in every run, in both conditions, and it is not a timing artefact:
+
+```
+py -X utf8 -m unittest -v tests.test_static_checks.StaticCheckTest.test_no_machine_absolute_paths
+AssertionError: ['docs/review/w5_dev4_range_law.py:24 C:/Users/',
+'docs/review/w5_dev4_replica_stability.txt:13 C:/Users/',
+'docs/review/w5_dev4_shape_gap.py:25 C:/Users/'] is not false : delivered code must not hardcode a
+machine path:
+Ran 1 test in 0.087s
+FAILED (failures=1)          exit 1
+```
+
+The three offending files are the recovered round-5 audit files, the guard is
+`tests/test_static_checks.py:test_no_machine_absolute_paths` (`:440`), and the files are not in this
+round's write set, so dev4's owner fixes them and dev8 does not.
+
+The other 16 appear only under a real window (run 5; the same 16 in run 6, which is why the filtered run
+prints `16 fail`):
+
+| suite | case |
+| --- | --- |
+| `test_ui_app` | `TestRealAssetLaunch.test_a_load_in_flight_is_not_reported_as_a_render_failure` |
+| `test_ui_docks` | `TestEmptyViewportResize.test_an_idle_empty_viewport_repaints_the_gradient_once_after_a_resize` |
+| `test_ui_docks` | `TestHierarchyOutline.test_a_selected_row_still_paints_its_fold_mark` |
+| `test_ui_docks` | `TestHierarchyOutline.test_the_eye_mark_follows_the_frame_and_not_the_selection` |
+| `test_ui_docks` | `TestHierarchyOutline.test_the_row_paints_one_fold_mark_in_two_orientations` |
+| `test_ui_docks` | `TestHierarchyOutline.test_the_tab_fits_a_dock_the_window_can_actually_hand_out` |
+| `test_ui_docks` | `TestHudControlAlignment.test_the_four_control_rows_share_one_label_column` |
+| `test_ui_docks` | `TestMaterialEditorGrid.test_a_colour_row_chips_its_colour_on_the_control_column` |
+| `test_ui_docks` | `TestMaterialEditorGrid.test_the_list_is_divided_from_the_picker_by_one_rule` |
+| `test_ui_docks` | `TestMenuCheckBoxInset.test_a_checkable_row_insets_the_box_as_much_as_it_pads_it` |
+| `test_ui_docks` | `TestMenuCheckBoxInset.test_the_layout_menu_of_a_live_window_is_inset_too` |
+| `test_ui_docks` | `TestThemedIcons.test_a_panel_carries_the_glyph_from_the_moment_it_is_built` |
+| `test_ui_docks` | `TestThemedIcons.test_an_unarmed_dock_under_the_old_properties_loses_the_corner` |
+| `test_ui_docks` | `TestThemedIcons.test_the_combo_arrow_tapers_and_carries_the_accent` |
+| `test_ui_docks` | `TestThemedIcons.test_the_dock_corner_carries_a_visible_drawn_glyph` |
+| `test_ui_docks` | `TestThemedIcons.test_the_platform_answer_is_not_a_theme_glyph` |
+
+Fifteen are geometry, glyph or theme measurements taken from a painted dock, and one is a load-in-flight
+reporting case.  They are dev3's and dev6's subject, not dev8's: `atreeviewer/**` and `tests/**` are
+outside this round's write set, and this record states the list without predicting what either of them
+lands.  The lead's stated regression window for them is `2e39fa7..e11385d`; I did not bisect it, so I
+record it as the lead's, and 11.3 is the first measurement of these cases on `4082ce3`.
+
+### 11.5 The sample rule these numbers actually support
+
+CONTRACT 10.94 states the rule; what belongs here is why that shape and not a stricter or looser one.
+
+* **At least three finished runs of one command on one commit.**  Runs 1-3 are three of one command and
+  spread 7.36 s, which is larger than every budget decision this project has taken on the tier (the 45 to
+  50 s move was 5 s).  Two runs would have shown 54.19 and 61.55 s and invited a guard at 55 s.
+* **The plugin must be part of the identity of the run, not an environment detail.**  Runs 1-3 and run 5
+  are the same command, same commit, same desktop, and differ by 16.58 s of wall and 16 cases.
+* **Both witness samples inside the 1.60 band, plus their burst medians.**  All six samples of runs 1-3 and
+  both of run 5 and run 4 are inside the band, and run 4 still cost 13.6 s more than run 1.  Section 3's
+  conclusion holds on the round-7 base: the band says "not overloaded", never "comparable", so it cannot
+  be the thing that legitimises comparing two seconds figures.  11.3 therefore prints the medians beside
+  every ratio.
+* **A run is void as evidence of cost when the guard stops it, whatever its headline says.**  Run 4 is the
+  delivered invocation and prints the greenest-looking `TOTAL` in this file.
+* **A guard is defensible only at or above the worst of three quiet finished runs plus the observed
+  spread of those runs.**  On this tree that is 61.55 + 7.36 = 68.91 s offscreen and, in the windowed
+  condition, one observation of 78.13 s with an unmeasured spread.  Both exceed the user's 60 s ceiling.
+  Stated as a consequence for the lead, not as a pre-emption of dev3 or dev5: no guard value below the
+  ceiling fits the delivered tier today in either condition, so the choice is between shrinking the tier,
+  re-ruling the ceiling, or ruling which plugin *is* the delivered tier.  Section 7's Case A and Case B
+  both presume a finished spread, and neither is reachable from a guard move alone.
+
+### 11.6 Reported to me, and not reproduced here
+
+* 1193 pass / **17 fail** in **58.46 s** at `fb6f327` under `--budget 70`, and 1153 pass / 17 fail in
+  **62.46 s** at `e11385d` under `--budget 150`, both from the round-7 brief.  I did not run `fb6f327`, and
+  my `e11385d` runs are the round-6 ones in section 3.  Their 17-fail counts agree with run 5's list, and
+  their seconds are *below* run 5's, which is what an offscreen-plus-windows mix or a different desktop
+  would produce; the brief does not state the plugin, so I record both as reported-not-reproduced and
+  quote them only as agreement about the failure count.
+* The lead's A1 list in `docs/review/w7_leader_findings.md` names twelve delivered-run seconds figures
+  "across the same tree family": 34.2, 47.92, 49.25, 52.38, 52.41, 55.68, 57.73, 58.13, 58.46, 60.16,
+  62.46, 64.78 s.  Sorted by 10.94's classes, seven of the twelve are truncations rather than costs: 58.13
+  and 60.16 s print exit 3 with `TOTAL 4 pass, 0 fail` in the lead's own block, 52.38, 52.41 and 55.68 s do
+  so in section 3 above, and 57.73 and 64.78 s were reported to round 6 as exit 3 on merged main (section 3
+  rows 6-7, section 8).  What is left is a finished set of five: 34.2 s (the unreproduced figure above),
+  47.92 and 49.25 s from section 3, and 58.46 and 62.46 s from the lead.  Add the three runs of 11.3 and the
+  A/B pair of section 3, and nine finished observations of the delivered tier spread **47.92 to 62.46 s with
+  seven of them above 50 s.**  They were taken on four adjacent commits under four raised guards, each with
+  its own `budget_s` printed beside it, which is what makes them a distribution of the tier rather than of a
+  machine.  A1's conclusion therefore survives being stated only with class-2 seconds,
+  which is the strongest form of the argument and needs no truncated run in it.  I do not own that file and
+  have not edited it; this is the reading I would offer it.
+* The **34.2 s** completed run that made 10.8's "10.8 s inside that guard" arithmetic look plausible.  I
+  have no log of it and none of my finished runs is within 20 s of it.  It is the number this round cannot
+  reproduce, and 11.1 removes its conclusion from 10.8 regardless.
+* dev7's 49.26 s / 1161 cases at `2e39fa7` (section 8, unchanged): still unrun by me, still printed beside
+  a guard the shipped code does not have.
+
+### 11.7 What this section does not cover
+
+* The windowed condition has **n=1** (run 5).  Its spread, and therefore whether 78.13 s is typical or a
+  high sample, is unmeasured.  Run 6 is the only other windowed observation and it is a filtered slice, so
+  it constrains the ui group's cost (31.20 s for three suites) and nothing else.
+* `--full` and `--tier quick` were not re-run this round.  The quick/full figures in sections 3-6 are
+  round-6 ledger lines at earlier commits, and the `full 64.27 s` entry quoted there is already past the
+  60 s ceiling under its own 120 s guard, which nobody has re-measured since.
+* No attempt was made to attribute the 14 s plugin gap to a mechanism (Qt's own window composition, real
+  expose events, or the case that paints and then measures).  Naming a mechanism would be dev3's call.
+* The docs edits this round are prose inside `docs/` only; `tests/`, `atreeviewer/` and `tools/` were not
+  touched, and every run above printed `test_static_checks 17 pass 1 fail`, which is the suite that reads
+  `docs/`, so the prose did not move a case either way.
 
