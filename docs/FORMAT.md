@@ -976,9 +976,9 @@ order the container stores them, and that order is meaningful:
   a range of more than one level, 1087 strictly increasing and 94 whose two
   coarsest entries tie -- always the tail of the archetype-0 ladder: `...,
   0.017683, 0.0258899592, 0.0258899592` at node 55 -- and none decreasing anywhere;
-  B gives 786 strictly increasing and 1 tied, C 618/0 and D 146/0 -- re-proved byte
-  for byte by `docs/review/w3_numbers_check.md` 5. Two levels can therefore share an
-  error, so a rank a reader prints comes from the stored position, not from a sort.
+  B gives 786 strictly increasing and 1 tied, C 618/0 and D 146/0 -- counts one wave-3
+  probe printed. Two levels can therefore share an error, so a rank a reader prints comes
+  from the stored position, not from a sort.
 * a leaf that owns a mesh gets that mesh appended after all of its voxel levels.
   The mesh is not in the node's voxel range at all -- `PackedNode:64` names it and
   the range is filled from the node's voxel levels only
@@ -1025,8 +1025,8 @@ looking for a span whose count is greater than one.
 
 The labels a UI shows for the pick list are the `label` field of those records,
 `"node %d voxel LOD %d (%.4f)"`, and the number in it is now the rank from the
-fine end: LOD0 is the level with the smallest error. `docs/order_impact.md`
-enumerates the places that print or compute from that rank.
+fine end: LOD0 is the level with the smallest error. The places that print or compute
+from that rank are pinned by contract 10.80; the wave-1 enumeration of them was retired.
 
 ### 8.2 JSON safe summaries
 
@@ -1271,7 +1271,7 @@ that happened later, and would hide the fact that a 168 byte header can legitima
 | array count and order | 12, table order | unchanged | `:40-55`, `:264-275` |
 
 The four shipped v4 assets, measured through the header and the payload decompression
-(keys in `cache/w3_numbers/constants.json`, 2026-12-13): the table and `payload_size` agree in every row.
+(dumped 2026-12-13; every figure re-derives from the bytes with `py -X utf8 tools/v4_layout.py <file>`): the table and `payload_size` agree in every row.
 
 | Asset | File bytes | `payload_size` | instances | nodes | voxel indices | rows | bricks | voxels |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -1386,4 +1386,4 @@ is what the pinned text said before that happened.
    are quoted by `synth_atree.py:1009-1017` and compared in full by `test_core_format.py:2588`,
    while no case pins the version sentence, so that half of the agreement rests on
    inspection alone. 10.82 asks for one frozen message shape on the ladder check; the two
-   sentences match at `validate_tree` `:766-776`, `_check_voxel_spans` `:1106-1111`; gaplist 4 owns it.
+   sentences match at `validate_tree` `:766-776`, `_check_voxel_spans` `:1106-1111`; the retired gap list's item 4 owned it.

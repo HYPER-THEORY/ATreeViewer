@@ -639,7 +639,7 @@ with sections 1 to 8, this section wins.
 3. Payload mismatch wording, frozen to one canonical short sentence carrying the literal
    word `bytes` beside both numbers and no header offsets: `payload_size %d bytes does not
    match the array table, which needs %d bytes`, raised by `container.py:validate` at `:389`
-   and `_fallback.py:_parse_header` at `:753`. Owner dev1, 2 cases; `docs/v4_gaplist.md` 4.5 pins it.
+   and `_fallback.py:_parse_header` at `:753`. Owner dev1, 2 cases; the sentence above is the pin.
 4. `test_qt_only_in_ui_layer` flags `tests/test_ui_docks.py` for importing
    PySide6. The rule is wrong, not the test. Qt imports are legal in
    `atreeviewer/ui/**`, `atreeviewer/app.py` and `tests/test_ui_*`; the checker
@@ -2822,7 +2822,7 @@ invariant, and the helper says so): O(rows), no recursion, no depth to overflow.
 is preferred when the session carries one, and trusted only after `mips_agree` has checked it
 against the tree beside it: a leaf at 0, an interior node strictly above every child, nothing
 negative.  That check is not paranoia about a malformed file, it is what the fallback reader is --
-`atreeviewer/core/_fallback.py` declares `mip_level` in its `NODE_DTYPE` and can answer 0 for
+`atreeviewer/cli/_fallback.py` declares `mip_level` in its `NODE_DTYPE` and can answer 0 for
 every node, which taken at face value is one band containing the whole asset: the menu would show
 a single count and Alt+click would select the world.  The stand-in controller fails the same test
 deliberately (`facade.py` fakes the column as a depth), so the model derives honest heights from
@@ -3210,7 +3210,7 @@ tests, 16 failures and 7 skips, and none of the 16 is in a file this ruling edit
 scheduler probe and `None` is its documented failure mode, and the rest compare a shipped `.atree`
 decoder table against itself (198,463 voxels against 198,670, 34,866 bricks against 34,897) or
 assert `_deps` path shape.  They are recorded as not-reproduced-at-baseline, not resolved,
-`assets/` being untracked; `docs/review/bake_manifest.md` fingerprints the four bakes.
+`assets/` being untracked; the retired bake manifest fingerprinted the four bakes, and `py -X utf8 tools/v4_layout.py <file>` re-derives their byte accounting.
 
 **Not claimed.**  No label text was changed by hand in a call site: everything goes through the two
 functions, so a future renaming is a vocabulary edit and not a sweep, and the suites that quote
@@ -6490,7 +6490,7 @@ now: `HierarchyIndex.representations` and `FallbackResource.representations` eac
   mesh's zero error and calls it a voxel level.
 
 **The evidence that storage order is the fine end first.**  Measured on the four shipped assets
-by `cache/w3_numbers/constants.json` (key `order`, dev5's byte re-read of the 2026-12-13 bake):
+by dev5's byte re-read of the 2026-12-13 bake (keys under `order`, an untracked dump; `tests/test_core_format.py` asserts the same direction on the shipped bytes):
 asset A has 1181 multi-level spans, 1087 strictly increasing and 94 whose two coarsest entries
 tie, and **zero** decreasing or fine-end ties; B 787/786/1, C 618/618/0, D 146/146/0.  A's ladder
 lengths are `{5: 251, 6: 509, 7: 63, 8: 264, 9: 94}`, its 1180 internal spans are length 1, and
@@ -6551,8 +6551,8 @@ viewer side.  0.0 is the minimum of every ladder, so including the mesh would ma
 the "finest level" and every branch node default to a mesh it does not own.
 
 **The only entry points.**  `atreeviewer/core/model.py:finest_voxel` (def `:115`) and
-`coarsest_voxel` (def `:146`), landed, are the names dev7 proposed at
-`docs/order_impact.md:528-529`.  No other call site computes an extremum: a second
+`coarsest_voxel` (def `:146`), landed, are the names dev7 proposed in its retired
+order-impact report.  No other call site computes an extremum: a second
 implementation is a second opinion, which section 10.2 already forbids for this rule.
 Two stand-ins are tolerated, `cli/controller.py:_coarsest_voxel` and `ui/facade.py:pick_voxel`.
 
@@ -6567,7 +6567,7 @@ and `:1607`, `atreeviewer/ui/facade.py:2678` and `:2683` -- which is what 10.81 
 **Parity is part of the ruling.**  `AtreeResource.default_representation`
 (`atreeviewer/core/resource.py:326`) and `HierarchyProjection._build_representatives`
 (`atreeviewer/core/model.py:1134`) must resolve to the same row for every node of every fixture.
-This is dev7's requirement (`docs/order_impact.md:580-587`) and it survives the merge: the
+This is dev7's requirement from the retired order-impact report and it survives the merge: the
 parity is what proves the two sites were rewritten the same way, and the fixture it needs is
 one whose ladder has at least two levels and a *repeated coarsest* value, because that is the
 shape on which a slot read and a value read disagree.  It cannot be caught today on the
@@ -6676,7 +6676,7 @@ file cannot be misread as a v4 one, alongside the version gate itself
 `decreasing_spans` = 0: it is `container.py:validate_tree` stage 4 at `:766-778` and
 `_fallback.py:_check_voxel_spans` stage 4 at `:1106-1112`.  The stage *counts* the two
 docstrings state do differ -- `container.py:validate_tree` says six at `:616`, listing them to `:656`,
-and `cli/_fallback.py:_check_hierarchy` five at `:1121-1132` -- gaplist Q6 files it; texts match.
+and `cli/_fallback.py:_check_hierarchy` five at `:1121-1132` -- the retired gap list's item Q6; texts match.
 
 ## 10.83 A pick integer is a list index, and every reply names what it chose
 
@@ -6714,7 +6714,7 @@ renamed or removed by this ruling, which keeps it out of 10.87's way.
 **Why the reply is the mitigation for a recorded session.**  A pick is persisted as a representation
 id (`atreeviewer/cli/controller.py:1732-1738`), so an in-place upgrade of a settings file cannot
 mis-resolve; what can go stale is a *transcript* -- the CLI lines a report or a bug file quotes,
-where `pick 2` is a position (`docs/order_impact.md:566` calls this risk R1).  A reply that names
+where `pick 2` is a position (the retired order-impact report's risk R1).  A reply that names
 `index`, `lod_index` and `lod_error` together lets an old line be re-read against the asset it
 came from instead of guessed at.
 
@@ -6747,7 +6747,7 @@ printed vocabulary: `tools/_nvab.py:196-197` labels the column `rep=` and reads
 `r["representation_index"]`, and `:212` passes that id to `assembly_bounds`, so neither tool
 asks a v4 reply for a `cluster` it no longer carries.  New ladder ends go through 10.80.
 
-**One correction to the draft this ruling merges.**  `docs/order_impact.md` asks for an owner of
+**One correction to the draft this ruling merges.**  dev7's retired order-impact report asks for an owner of
 the synthetic fixture that derives a node's `lod_error` from its levels, citing
 `tests/fixtures/synth_assets.py:258` at the snapshot.  On the merged tree, that derivation is
 already value-based: `tests/fixtures/synth_assets.py:261-264` computes
@@ -6774,7 +6774,7 @@ builder fills `voxelClusterIndices` "in node order" and the representation table
 part's mesh then its voxel levels fine to coarse, then the voxel levels of the BVH's nodes in node
 order" (`AssemblyTreeResources.h:161-164`), and the result is that every one of asset A's 2361
 spans is a contiguous ascending run.  Measured on the shipped 2026-12-13 bake, byte for byte
-(`cache/w3_numbers/constants.json`, asset keys `order` and `guards`): the 1180 internal spans each
+(dev5's untracked byte dump, asset keys `order` and `guards`): the 1180 internal spans each
 own exactly one row, the 1181 leaf spans run 5 to 9 rows long, and rows are reused -- **49** of
 A's rows are named by more than one node, the most-named of them by **260** nodes; B 33/209,
 C 17/286, D 17/101.  No row is shared between an internal node and a leaf, because
@@ -6802,7 +6802,7 @@ tree.
 it must not retire is the *relationship* the noun was carrying: a mesh row belongs to a part in the
 builder's sense, and the only way a viewer can name that group today is "the set of nodes that
 reference this mesh row".  So the API consequence dev7 asked to be priced in
-(`docs/review/layout_audit.md:226-229`) is: a group is obtained by walking nodes, and any helper
+(the retired layout audit asked for it) is: a group is obtained by walking nodes, and any helper
 that hands back "the part of a cluster" is a node-derived answer with a stale name, not a lookup
 into the index array.
 
@@ -7004,7 +7004,7 @@ with the other, and the viewer keeps them apart: `("lod_error", "<f4")` at offse
 **Why the temptation exists now.**  The equality `child.parentMinError == parent.lodError` holds on
 every internal edge of every shipped v4 asset -- 2360/2360, 1572/1572, 1234/1234, 290/290 -- and it
 **fails twice per archived asset**, exactly at the two children of those files' three-level root
-(`docs/review/layout_audit.md:186-195`, finding C).  The equality is therefore a *consequence* of
+(the retired layout audit's finding C).  The equality is therefore a *consequence* of
 the one-level-per-internal-node shape, not a definition: with a single level, the builder's
 `getMaxError` and `getMinError` return the same number.  A change that dropped offset 44 and read
 the parent's offset 40 instead would pass every test the current data can write and be wrong the
@@ -7022,13 +7022,13 @@ two children and its own voxel level", where
 plus the extra levels above it."  Measured, the shape change is real: the v4 internal spans are
 `{1: 1180}`, `{1: 786}`, `{1: 617}`, `{1: 145}` for A/B/C/D -- every internal node, root included,
 one level -- while the archived files were `{1: 1179, 3: 1}`, `{1: 785, 3: 1}`, `{1: 616, 3: 1}`,
-`{1: 144, 3: 1}` (`docs/review/layout_audit.md:164-184`, finding B).  Leaves are where the ladders
+`{1: 144, 3: 1}` (the retired layout audit's finding B).  Leaves are where the ladders
 live: A's 1181 leaf spans have lengths `{9: 251, 10: 572, 12: 264, 13: 94}`.
 
 So a viewer may *expect* one level per internal node and be right about every byte it has, and it
 still may not *assume* it: an assumption written as a special case ("internal node -> take index 0")
 is a silent wrong-representation bug under the next bake, which is precisely the failure class the
-audit names at `docs/review/layout_audit.md:179-184` ("it silently picks the wrong representation").
+retired audit names ("it silently picks the wrong representation"), quoted there verbatim.
 The rule is: iterate the node's span, and let 10.80's helpers pick the end.  `default_representation`
 for a branch node and for the root are the two sites most likely to take the shortcut, since both
 are correct today under it.
@@ -7050,7 +7050,7 @@ was written.  Fixture work follows `docs/CONTRACT.md:54`: the harness is dev4's 
 its own files, and the writer this needs is `tests/fixtures/synth_atree.py`, which is dev1's.  It is
 also the fixture 10.80's tie-break parity needs.
 
-**Numbering note.**  10.79-10.89 are dev7's draft (`docs/order_impact.md:574-613`) merged with the
+**Numbering note.**  10.79-10.89 are dev7's draft from its retired order-impact report, merged with the
 lead's eight decisions, and the merge kept every slot dev7 asked for: 10.79-10.82 are dev7's numbers
 with the decisions strengthened (the sole-entry-point rule, the value-only wording of the tie-break,
 the byte offset in the refusal message), 10.83 and 10.84 are dev7's unchanged in meaning, and the
@@ -7096,7 +7096,7 @@ believes a second re-record is needed brings it to the lead before it touches a 
 `--record` path and call the diff expected. Nothing else in this ruling has an exception clause.
 
 **Not covered, and that is deliberate.**  Documentation prose, including the stage list that
-`docs/v4_gaplist.md` Q6 files as a real disagreement between `atreeviewer/core/container.py:validate_tree`
+the retired wave-1 gap list's item Q6 files as a real disagreement between `atreeviewer/core/container.py:validate_tree`
 and `atreeviewer/cli/_fallback.py:_check_hierarchy`, is not an outward-visible string: it moves under
 10.91's rules and its owners' schedules. Neither does a synthetic fixture's internal key, which is
 `tests/**` and therefore dev1's, nor a `tools/**` allowlist row, which is dev2's.
@@ -7117,50 +7117,50 @@ and `atreeviewer/cli/_fallback.py:_check_hierarchy`, is not an outward-visible s
    `file:NNN`, so a rule about anchors cannot be read as one dead anchor.
 5. A manual citing a manual names the ruling number or the section, never a line: this file is changed
    by appending, and 10.89's numbering note is the reason that still works. The one exception is a
-   shipped measurement whose rows *are* the fact -- `docs/review/v4_truth.md` section 2's asset table,
-   `docs/review/bake_manifest.md` -- because those files record a round and do not move under a merge.
+   shipped measurement whose rows *are* the fact: the retired v4 truth table's asset section and the
+   retired bake manifest were such files, and a round's measurement does not move under a merge.
 
-**The checker.**  `docs/review/check_anchors.py` (module docstring there; `scan_document` is its
-driver) indexes every `.py` in the tree -- `cache`, `build`, `dist`, `.git`, `worktrees`,
-`__pycache__`, `.venv`, `node_modules` excluded -- resolves a cited path by relative path, then by
-suffix, then by a unique basename, and reports a file it cannot place instead of guessing. Its defects
-are `file`, `range`, `blank`, `symbol` and `locator`: the cited file is missing, the number is past the
-end or runs backwards, the line is empty (the signature of a cite that survived a move), the named
-symbol is no `def`, `class` or module constant, or the number contradicts the block on the same line.
-Run it from the root with `py -X utf8 docs/review/check_anchors.py`; it exits 0 with no live defect, 1
-with any, 2 on a usage error, and takes a path list, `--summary`, `--verbose` and `--strict`. It reads
-`.py` only, so a shader line (`atreeviewer/render/shaders/common.wgsl:84`) or a builder line is held by
-the sentence around it and by 10.90's string freeze, not by this tool.
+**The checker.**  The `check_anchors.py` this ruling shipped was a script under the forensic tree,
+and the docs prune in `56b44a5` deleted it with that tree, so this paragraph records what it did
+rather than giving a command to run. It indexed every `.py` in the tree -- `cache`, `build`, `dist`,
+`.git`, `worktrees`, `__pycache__`, `.venv`, `node_modules` excluded -- resolved a cited path by
+relative path, then by suffix, then by a unique basename, and reported a file it could not place
+instead of guessing. Its defects were `file`, `range`, `blank`, `symbol` and `locator`: a missing
+file, a number past the end or running backwards, an empty line (a cite that survived a move), a
+named symbol that is no `def`, `class` or module constant, a number contradicting its own block. It
+exited 0 clean, 1 with any defect, 2 on a usage error, taking a path list, `--summary`, `--verbose`
+and `--strict`. It read `.py` only, so a shader line (`atreeviewer/render/shaders/common.wgsl:84`) or
+a builder line was held by the sentence around it and by 10.90's string freeze, not by this tool.
 
 **What it exempts, and why that is not a loophole.**  A paragraph that labels itself a snapshot ("at
 the snapshot", "the older tree", "predates", "was deleted") is evidence rather than an anchor, so its
 numbers are counted as history and not held; a cite under `cache/` is the throwaway probe a ruling said
 was deleted; a bare name that states a file kind (`__init__.py`) or the placeholder (`file.py`) names no
-one file. A named symbol is never exempt, because the name is the promise. A dated log under
-`docs/review/` is reported and, without `--strict`, kept out of the exit status: its numbers are the
+one file. A named symbol is never exempt, because the name is the promise. A dated log under the
+forensic tree was reported and, without `--strict`, kept out of the exit status: its numbers are the
 record of the round that wrote them, and rewriting them to follow a later merge would destroy the thing
-the log is for. `docs/review/bake_manifest.md` and `docs/review/v4_truth.md` are shipped measurements,
-so they are held to the live rule.
+the log is for. The bake manifest and the v4 truth table were shipped measurements, so they were held to
+the live rule; no shipped measurement of that kind survives the prune to be cited by line today.
 
-**Measured on this commit.**  The live gate over the round-6 base prints 20 files, 159 symbol anchors,
+**Measured on that commit.**  The gate over the round-6 base printed 20 files, 159 symbol anchors,
 915 bare numeric cites, 880 in-line locators, 32 history-labelled cites, 53 scratch cites, 0 live defects,
-and 98 cites still dead inside the dated logs, which only `--strict` counts against the exit status.  The
+and 98 cites still dead inside the dated logs, which only `--strict` counted against the exit status.  The
 figure this paragraph used to print -- 18 files, 137 anchors, 904 bare cites, 0 live defects -- was true of
 the commit it was cut at and false of the tree it merged into: `e11385d` measured 18 live defects across the
-seven manuals (README 1, CONTRACT 6, NAMING 4, `docs/order_impact.md` 7), and this round converted them.
-Every one was a number in a file somebody else had edited since its paragraph was cut, which is why 10.93
-makes the gate a per-commit requirement instead of a convention, and why the rule stays that a commit
-converts the cites it walks past.  Measured on this tree, `--strict` over the seven delivered manuals exits
-0 with 0 defects; the whole-tree `--strict` still reports the 98 dated-log cites above.
+seven manuals of that round (README 1, CONTRACT 6, NAMING 4, the order-impact report 7), and this round
+converted them. Every one was a number in a file somebody else had edited since its paragraph was cut, which
+is why 10.93 makes the gate a per-commit requirement instead of a convention, and why the rule stays that a
+commit converts the cites it walks past.  Measured on that tree, `--strict` over the seven manuals then
+delivered exited 0 with 0 defects; the whole-tree `--strict` reported the 98 dated-log cites above.
 
 **What 10.77 deferred is now here.**  10.77's "Not claimed" paragraph closed by saying the durable fix
 was a tool that resolves the cites a commit touches, and that shipping it inside a behaviour fix would
 have hidden the behaviour fix. It is shipped on its own, as this section, and the rename gate keeps
 its own half of the job: `py tools/_rename.py --gate` still prints "cross-references resolve -- every
 role target names a live identifier and every file:line anchor sits inside its file", which is the
-code-side check that `docs/review/check_anchors.py` does for the manuals.
+code-side check the retired anchor checker did for the manuals, which no live tool now repeats.
 
-**The limit that has to be said out loud.**  The checker proves a cite is *alive*, not that the
+**The limit that has to be said out loud.**  That checker proved a cite was *alive*, not that the
 sentence is *true*: a number inside the named function's block and a line that is not blank can still
 describe the wrong clause. Only a reader can catch that, which is why the round that re-measures the
 manuals re-reads the facts behind the cites it touches -- `docs/FORMAT.md` item 6 states the same
@@ -7169,7 +7169,7 @@ division from the format side.
 ## 10.92 The 50 s guard sits inside the delivered tier's own measured spread
 
 **What was run, and on what.**  Four commands on 2026-12-14 from `worktrees/dev8`, all on the round-6
-base `e11385d` unless named otherwise, all recorded in `docs/review/w6_budget_position.md` with their
+base `e11385d` unless named otherwise, all recorded in the retired budget-position log with their
 load witnesses: `py -X utf8 tests/selftest.py` three times, the same command with `--budget 70` twice,
 and the same two forms on the previous base `724b55f`.  The numbers are the point of this section, so
 they are stated before any conclusion: `e11385d` default stopped at **55.68, 52.41 and 52.38 s, exit 3**
@@ -7199,7 +7199,7 @@ refusal at `:1293-1297`), and the ledger itself is `ROOT/cache/selftest/tier_led
 per worktree, absent on a fresh checkout.  Neither is evidence that no delivered tier exists.  What the
 same code path does prove is worse, and the mechanism is now read rather than inferred: a stopped run
 printed `TOTAL 4 pass, 0 fail` at 13:50Z while its own log carried **16 suite lines and one failure**
-above that headline (`cache/tmp/dev8/w8_default.txt` lines 16-205 in this worktree).  Every result object
+above that headline (lines 16-205 of dev8's untracked copy of that run's log).  Every result object
 is dropped, not one: `BudgetExceeded` leaves `run_suite` through the check at
 `tests/harness.py:run_suite` `:1479`, so the local list at `:1489` is never returned and never reaches
 `main`, which had initialised `results` as empty at `tests/selftest.py:main` `:1186`; the verdict is then
@@ -7216,7 +7216,7 @@ five of which 10.30 keeps out of a run's own discretion.  What it changes is the
    red tier is the first fact to establish, because the three machine-absolute paths the static gate
    refuses on `e11385d` make any timing claim about that tree provisional;
 2. a guard re-base is a decision the lead signs, on the evidence set written in
-   `docs/review/w6_budget_position.md` section 7 (two quiet-band runs whose burst medians agree, one
+   the retired budget-position log, section 7 (two quiet-band runs whose burst medians agree, one
    finished run under a raised `--budget` with its `guard_note`, a per-suite table naming the group that
    moved, and the slices re-cut to the new observed maxima before the total moves);
 3. 10.8's slice paragraph is now wrong in one respect that is not a rounding error: it sums to 45 s while
@@ -7232,36 +7232,36 @@ next reader finds them in the contract rather than in a scratch log.
 ## 10.93 A commit that edits a manual runs the anchor gate, and the gate is measured, not assumed
 
 **The requirement.**  Any commit that changes `README.md`, `docs/CONTRACT.md`, `docs/ARCHITECTURE.md`,
-`docs/FORMAT.md`, `docs/NAMING.md`, `docs/order_impact.md` or `docs/v4_gaplist.md` runs
-`py -X utf8 docs/review/check_anchors.py` and reports its exit status, and it converts the defects it
-walks past in the files it owns.  10.91 shipped the checker and described the convention; this section
-makes it a gate, because a convention that nobody is asked to satisfy is a preference.  The measured
-reason is on the record: the round-6 base carried **18 live defects** across those seven manuals (README
-1, CONTRACT 6, NAMING 4, `docs/order_impact.md` 7), and 10.91's own "Measured on this commit" paragraph
-claimed 0.  The claim was true of the commit it was cut at and false of the tree it landed on, which is
-exactly the failure mode a per-commit gate catches.
+`docs/FORMAT.md` or `docs/NAMING.md` runs an anchor gate over those manuals and reports its exit status,
+and it converts the defects it walks past in the files it owns.  10.91 shipped the checker and described
+the convention; this section makes it a gate, because a convention that nobody is asked to satisfy is a
+preference.  The measured reason is on the record: the round-6 base carried **18 live defects** across the
+seven manuals of that round (README 1, CONTRACT 6, NAMING 4, the order-impact report 7), and 10.91's own
+"Measured on that commit" paragraph claimed 0.  The claim was true of the commit it was cut at and false
+of the tree it landed on, which is exactly the failure mode a per-commit gate catches.  The docs prune
+in `56b44a5` retired the two wave-1 manuals and that checker, so the gate has no command today: until a
+replacement lands under `tools/`, a manual commit reads its own diff against 10.91's forms and says so.
 
-**Line-count discipline is part of the gate.**  `docs/CONTRACT.md` cites itself by line number in prose
-the checker cannot see (`:15`, `:49`, `:180-184`, `:345`, `:529`, `:720-723`, `:4280`, `:4810`, `:6806`),
-and `docs/order_impact.md` is cited that way from 10.87, 10.89 and 10.90 (`:528`, `:566`, `:574`,
-`:580`).  Editing those files therefore has to be line-neutral, or every cite below the edit moves by one
-and the file gets quietly worse while the gate stays green.  New material goes at the end of the file.
-A paragraph that describes an older tree takes the `(older tree)` marker, which is what 10.81's
-inventory table now carries in its site column.
+**Line-count discipline is part of the gate.**  `docs/CONTRACT.md` cites itself by line number in prose no
+checker can see any more (`:15`, `:49`, `:180-184`, `:345`, `:529`, `:720-723`, `:4280`, `:4810`, `:6806`),
+and `docs/FORMAT.md` is cited by line from this file, from `docs/NAMING.md` and from
+`tests/test_fixture_shape.py`.  Editing them has to be line-neutral, or every cite below moves by one
+and the file gets quietly worse while nothing notices.  New material goes at the end of the file.  A
+paragraph that describes an older tree takes the `(older tree)` marker, as 10.81's inventory table does.
 
-**What the gate cannot see, and who has to wire it.**  `check_anchors.py` is not invoked by
-`tests/selftest.py`, not listed in `tests/test_gates_wired.py`, and not a `tools/` gate, so nothing stops
-a manual commit from skipping it; `tests/**` is outside this round's ownership, so the wiring is a
-proposal rather than a change.  The smallest honest case, for whoever owns `tests/test_gates_wired.py`:
-one that runs `py -X utf8 docs/review/check_anchors.py --strict` over the delivered manuals and asserts
-exit 0, mirroring how the ASCII and rename gates are pinned -- `--strict` because the dated logs are
-allowed to rot and the manuals are not.  Until that exists, the requirement is honoured by pasting the
-command output into the report, which is what this round's report does.
+**What the gate cannot see, and who has to wire it.**  The retired checker was never invoked by
+`tests/selftest.py`, never listed in `tests/test_gates_wired.py`, and never a `tools/` gate, so nothing
+ever stopped a manual commit from skipping it; `tests/**` was outside that round's ownership, so the
+wiring stayed a proposal rather than a change.  The smallest honest case, for whoever owns
+`tests/test_gates_wired.py`: a gate script under `tools/` that scans the five surviving manuals against
+10.91's forms and asserts exit 0, mirroring how the ASCII and rename gates are pinned -- and no
+`--strict` dated-log mode, because the dated logs are what the prune deleted.  Until that exists the
+requirement is an honour-system, and the live cross-reference check is the code-side half of the rename gate.
 
 ## 10.94 A delivered run has three outcomes, and only one of them can carry an acceptance claim
 
 **Why this section exists.**  10.8 carried a sentence, cut on `d1c86f9`, that read one quiet window as a
-standing margin against the guard.  `docs/review/w7_leader_findings.md` measured completed runs at 58.46 s
+standing margin against the guard.  The retired leader findings report measured completed runs at 58.46 s
 and 62.46 s with 17 failing cases and stopped runs printing `TOTAL 4 pass, 0 fail`.  Both reports were
 honest; neither was a distribution; and they were not taken in the same condition.  That sentence is
 withdrawn above, and this section is the rule that replaces it.  Nothing here moves a number: the guard
@@ -7313,8 +7313,8 @@ tier's own finished spread is a clock, which is the sentence 10.8 already used f
 
 **What the delivered tier measured on the round-7 base, in both conditions.**  All numbers below are
 class 2 or class 3 runs of `py -X utf8 tests/selftest.py --quiet` at `d86ff82`, taken one at a time on a
-desktop with nothing else driving the GPU, and the tables with their witnesses are in
-`docs/review/w6_budget_position.md` section 11:
+desktop with nothing else driving the GPU, and the full tables with their witnesses were in the
+retired budget-position log; what each claim needs to stand is stated in the claim's own bullet:
 
 - platform unset (offscreen), guard raised to 90 s: **54.19 s, 60.85 s, 61.55 s**, each printing
   `TOTAL 1209 pass, 1 fail, 0 error, 11 skip (0 blocked)`, exit 1 -- class 2, one failure, and none of the
@@ -7333,17 +7333,47 @@ desktop with nothing else driving the GPU, and the tables with their witnesses a
   the 50 s guard, windowed it misses the ceiling, and no guard move fixes a tier that costs more than the
   ceiling allows.
 
-**What is red right now, and who owns it.**  The one failure every condition shares is
-`StaticCheckTest.test_no_machine_absolute_paths`, which refuses three machine-absolute paths in
-`docs/review/w5_dev4_range_law.py`, `docs/review/w5_dev4_replica_stability.txt` and
-`docs/review/w5_dev4_shape_gap.py` -- files the lead recovered into the tree in `e11385d`.  It is not a UI
-case, not a timing case, and not in a file this round owns; the smallest reproduction is
-`py -X utf8 -m unittest tests.test_static_checks.StaticCheckTest.test_no_machine_absolute_paths`, exit 1.
+**What was red at the round-7 base.**  The failure every condition shared was `StaticCheckTest.test_no_machine_absolute_paths`,
+which refused three machine-absolute paths in three probe files the lead had recovered into the tree in
+`e11385d`, all under the forensic directory the docs prune deleted in `56b44a5`.  Re-run on this tree the
+case passes: the deletion closed it, and nothing in this file rested on those three paths.  It was not a
+UI case, not a timing case, and not in a file this round owns; the reproduction is `py -X utf8 -m unittest
+tests.test_static_checks.StaticCheckTest.test_no_machine_absolute_paths`, which exits 0 here.
 The sixteen windowed UI cases are dev3's, and the verdict semantics of a truncated run are dev5's.  This
-section records their state as measured and presupposes no outcome for either, and the regression window
-the lead bracketed (`2e39fa7..e11385d`) is quoted from that file rather than re-derived here.
+section records their state as measured and presupposes no outcome for either.  The regression window the
+lead bracketed (`2e39fa7..e11385d`) is quoted from the retired leader report, not re-derived here.
 
 **What this section does not do.**  It does not raise or lower a guard, does not default `--budget`, does
 not skip or retry a tier, does not relax an assertion and does not decide which group gets trimmed -- 10.30
 keeps four of those out of a run's own discretion and 10.92 keeps the fifth with the lead.  It removes a
 claim that was not true of the tree it landed on, and it makes the surviving claims carry their condition.
+
+## Appendix C. The documentation prune, and where a retired pointer went
+
+Commit `56b44a5` deleted 93 tracked paths: 91 under the forensic review directory (33 markdown reports,
+28 probe scripts, 28 run logs and 4 text dumps), plus the two wave-1 manuals -- the order-impact report
+(dev7) and the wave-1 gap list (dev5). The five standing manuals, `README.md` and the four files under
+`docs/`, survived, and every ruling kept its measured numbers. Where a sentence pointed at a deleted file
+it now names the round and the owner instead, because the pointer located a transcript while the claim is
+the figures written into the ruling itself.
+
+Nothing is unrecoverable. `git show --name-status 56b44a5` lists all 93 paths, and any one of them reads
+back with `git show 56b44a5^:<path>`. The nicknames the rulings above use name those files by what they
+were: the layout audit, the bake manifest, the v4 truth table, the anchor checker (dev8's, the tool 10.91
+shipped), the budget-position log, the leader findings report and the wave-3 numbers check lived under
+the review directory along with the dated run logs.
+
+What is still checkable without reaching into history: `py tools/_rename.py --gate` resolves every code
+cross-reference a manual cites and prints the outward fingerprint; `py tools/_run_audit.py --gate` judges
+a tier log against its own headline, which is the fact 10.92's third finding and 10.94's third class
+restate; `py -X utf8 tools/v4_layout.py <file>` prints the header, array and payload accounting the bake
+manifest recorded for whatever asset is on disk; and `tests/test_core_format.py` asserts on the shipped
+bytes the fine-to-coarse direction 10.79 rests on. What has no live re-deriver: the anchor checker, the
+gpu-evidence, bake-manifest and truth-table generators, and the run-log transcripts. So 10.91's "Measured
+on that commit" figures and 10.93's gate stand as a record of a round, not a command to run, until a
+checker ships under `tools/`.
+
+Two trees still name retired paths and were left alone on purpose. `docs/NAMING.md` carries the wave-1
+disposition ledger those counts came from, and `tests/**` and `tools/**` quote retired probe paths in
+comments and in one runtime refusal string. Both are outside this round's scope, so they are reported to
+the lead to reconcile rather than edited here.
