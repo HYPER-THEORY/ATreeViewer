@@ -53,6 +53,7 @@ this worktree and every line of this file is ASCII.
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import re
@@ -771,10 +772,22 @@ def pending_rows() -> List[List[str]]:
 
 
 def print_table(rows: Sequence[Sequence[Any]], headers: Sequence[str], stream, limit: int = 0) -> None:
+    """One block per table, written once.
+
+    ``harness.table`` formats line by line, and the delivered run prints the per item timing of
+    every case -- 1180 rows, plus the slowest, blocked, subsystem and matrix tables. Measured on
+    this box the whole per item table costs 6 ms of the guard against a file and 2 ms written as
+    one block, so this is not a claimed second and it is reported as nothing in the before/after
+    table. It is here because ``sys.stdout`` is line buffered in a terminal, where every row
+    would be its own console flush and the tier would be billed for the desktop's text path
+    instead of for its own work; one write per table removes that dependency. Same bytes.
+    """
     shown = list(rows)[:limit] if limit else list(rows)
-    harness.table(shown, headers, stream)
+    buffer = io.StringIO()
+    harness.table(shown, headers, buffer)
     if limit and len(rows) > limit:
-        stream.write("  ... %d more\n" % (len(rows) - limit))
+        buffer.write("  ... %d more\n" % (len(rows) - limit))
+    stream.write(buffer.getvalue())
 
 
 # -----------------------------------------------------------------------------
