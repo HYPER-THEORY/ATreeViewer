@@ -2251,8 +2251,13 @@ def policy_lines(hits):
         # residue now". Keeping the block status-dependent instead of status-gated means
         # enforcing a rule cannot blind the report that has to say what to do about it.
         violations = [row for row in sites if row[3] == "violation"]
-        verdict = ("residue: rename them, one commit per file" if rule["status"] == "enforced"
-                   else "deferred by row W-POLICY-%s until the named merge" % rule["rule"])
+        if rule["status"] != "enforced":
+            verdict = "deferred by row W-POLICY-%s until the named merge" % rule["rule"]
+        elif violations:
+            verdict = "residue: rename them, one commit per file"
+        else:
+            verdict = ("closed: no occurrence of %r is in the violation class, so a new one is "
+                       "residue the moment it appears" % rule["name"])
         out.append("")
         out.append("%s  %s -> %s   status %s (%s)   default owner %s   expires %s"
                    % (rule["rule"], rule["name"], rule["becomes"], rule["status"],
