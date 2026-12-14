@@ -1,0 +1,233 @@
+# command: python.exe -X utf8 tests/selftest.py --quiet --budget 300
+# cwd: <WORKSPACE>/worktrees/_dev2_b_724b
+# captured: a raw run, only paths elided; the two indented lines at the end are added by docs/review/w8_bracket_measure.py
+ATreeViewer self test
+  worktree   <HOME>/Desktop/Projects/PerLeafLab/ATreeViewer/worktrees/_dev2_b_724b
+  interpreter python.exe (3.13.11)
+  qt platform <unset>
+  gpu         NVIDIA GeForce RTX 4060 Laptop GPU (DiscreteGPU) via Vulkan [Vulkan]
+  assets     <HOME>/Desktop/Projects/PerLeafLab/ATreeViewer/assets/yoshino_cherry_01 [A,B,C,D]
+
+  load witness (at the start of the run, before the first case) 1.68x stall (cpu ratio 1.03x, 40 bursts of 20000 iters, median 2.746 ms worst 4.612 ms, wall 112.6 ms against cpu 109.4 ms) -- above the 1.60 quiet band, this run's seconds describe a loaded machine
+  synthetic assets ready in 5 ms: default_lz4, default_raw, torture_lz4, torture_raw
+
+  running 16 suite(s) with a 300s budget
+value parity: 11 arrays, 4733960 elements, row counts taken from the container table
+per node parity: 291 nodes, 1066 published representations, 146 leaves, 146 mesh owners, 920 span entries, 165 rows spaced, 146 ladders numbered off the span
+  suite test_cli_end_to_end          16401 ms   127 pass  0 fail  0 error  2 skip
+  suite test_format_synthetic          119 ms   31 pass  0 fail  0 error  0 skip
+  suite test_static_checks            5049 ms   18 pass  0 fail  0 error  0 skip
+  suite test_channels_synthetic        205 ms   27 pass  0 fail  0 error  0 skip
+  suite test_cli_empty_session          21 ms   31 pass  0 fail  0 error  0 skip
+cache default budget: 1024 MiB
+evicted 15 entries / 47.0 MiB, 1 entries / 8.0 MiB live against a 4 MiB ceiling
+three frames over 40 uploads and 39 evictions, signature 35020970cf4db64e, 0.06239 coverage each
+budget 4 MiB: 48 uploads, 0 hits, 47 evictions, 8379304 bytes live, coverage 0.06239
+recovered: empty frame is the gradient (top [115, 127, 138] bottom [62, 78, 95]), then 3 nodes at 0.06223 coverage, process alive
+  suite test_cli_vram_pressure        2795 ms   7 pass  0 fail  0 error  5 skip
+  suite test_core_format              3522 ms   192 pass  0 fail  0 error  0 skip
+ladder gate: asset D 291 nodes, 291 ladders, 0 findings
+ladder gate: 16 nodes, 16 ladders, 0 findings over 4 synthetic fixtures
+test side naming ledger: 70 hits, residue 0, exempt 69, deferred 1, explained by 5 rows
+  suite test_gates_wired              1698 ms   9 pass  0 fail  0 error  3 skip
+  suite test_material_columns         2246 ms   11 pass  0 fail  0 error  0 skip
+empty viewport 1280x800: worst row 1 LSB from the gradient, top [168, 175, 181] bottom [65, 81, 97], frame 0.31 ms
+dither at 1280x800: solid rows 14 -> 0, longest run 19 -> 10, colors 276 -> 320
+two sided culling: front 144000 px, back single sided 0 px, back two sided 144000 px
+  suite test_render_channels          5560 ms   119 pass  0 fail  0 error  0 skip
+wrote <WORKSPACE>\_dev2_b_724b\cache\shots\debug_all_layers.png 320x200 16101 bytes
+wrote <WORKSPACE>\_dev2_b_724b\cache\shots\debug_none.png 320x200 1600 bytes
+layer bvh_box         family  2809 px, exact  2809 px
+layer lod_sphere      family  3565 px, exact  3565 px
+layer representation_bounds family   978 px, exact   978 px
+layer mip_label       family   402 px, exact   336 px
+layer selection_hull  family  1119 px, exact  1119 px
+layer voxel_grid_hint family   870 px, exact   870 px
+overlay frame cost (320x200, 12 frames, encode and submit): plain 0.22 ms, all layers 0.26 ms, delta 0.04 ms
+overlay worst case: rebuild every frame 5.35 ms, one frame with a pixel readback plain 0.79 ms, all layers 0.75 ms
+overlay backend independence: hardware 8466 px, compute 8466 px, iou 1.0000
+real asset Tree_Yoshino_Cherry_01_D.atree: 291 nodes, 49 uploaded, 98 draws, 850747 vertices, load 14.6 ms, upload 359.5 ms
+real asset layer pixels: bvh_box=7882 lod_sphere=10610 representation_bounds=4549 mip_label=3958 selection_hull=2221 voxel_grid_hint=8167, all layers 18773 px
+real asset voxel_grid_hint: 60 voxel draws, pitch 0.0084 .. 0.0752, 29 kinds
+  suite test_render_debug             1789 ms   52 pass  0 fail  0 error  0 skip
+  eye just outside the near face: hardware=32643 compute=32643 lost=0 extra=0 near_plane_ranges=2 eye_ranges=0
+  camera inside the representation: hardware=28152 compute=28152 lost=0 extra=0 eye_ranges=2 eye_voxels=5 near_plane_ranges=2
+  head on face: hardware=4660 compute=4660 lost=0 fallbacks=0 mad=0.00 LSB
+  consistency vertex_normal  hardware=  7324 compute=  7325 xor=    1 coverage=0.01% mad=1.00 LSB frame=3.7 ms
+  consistency vertex_color   hardware=  7324 compute=  7325 xor=    1 coverage=0.01% mad=0.00 LSB frame=4.0 ms
+  consistency material_id    hardware=  7324 compute=  7325 xor=    1 coverage=0.01% mad=0.00 LSB frame=3.7 ms
+  consistency uv0            hardware=  7324 compute=  7325 xor=    1 coverage=0.01% mad=0.00 LSB frame=3.0 ms
+  consistency uv1            hardware=  7324 compute=  7325 xor=    1 coverage=0.01% mad=0.00 LSB frame=2.7 ms
+  consistency base_color     hardware=  7324 compute=  7325 xor=    1 coverage=0.01% mad=0.00 LSB frame=3.3 ms
+  image cache\shots\voxel_backend_hardware.png 1372 bytes 480x300
+  image cache\shots\voxel_backend_compute.png 1372 bytes 480x300
+  mixed scene coverage=0.00% mad=0.00 LSB
+  coincident pair: hardware=30276 compute=30276 lost=0 interior=0 mad=0.00 LSB (voxels 2, workgroups 1)
+  single occupied brick: cull box short of the drawn box by 3.00 cells
+  brick in the cone: with the drawn hull 144000 px, with the half cell margin 0 px (representations 0, culled 1)
+  brick frame: coverage=0.00% lost=0 fallbacks=0 mad=0.00 LSB over 4661 px
+  no band aim(0.0, 0.0, 0.0) d2.0    hardware=1225  frame0=0     last=1225  armed=True fallbacks=1
+  no band aim(0.5, 0.5, 0.5) d2.0    hardware=1156  frame0=1156  last=1156  armed=False fallbacks=0
+  no band aim(0.5, 0.5, 0.5) d1.0    hardware=5184  frame0=0     last=5184  armed=True fallbacks=1
+  no band: 2 of 3 face-on poses lost pixels the shipped band protects; every one of them was handed to hardware and written down
+  head on 1x1x1 voxel aim000 d2.0 head on    hardware=256    compute=256    lost=0 fallbacks=0
+  head on 1x1x1 voxel aim111 d2.0 head on    hardware=256    compute=256    lost=0 fallbacks=0
+  head on 1x1x1 voxel aim111 d1.0 head on    hardware=1156   compute=1156   lost=0 fallbacks=0
+  head on 1x1x1 voxel_brick aim000 d2.0 head on hardware=256    compute=256    lost=0 fallbacks=0
+  head on 1x1x1 voxel_brick aim111 d2.0 head on hardware=256    compute=256    lost=0 fallbacks=0
+  head on 1x1x1 voxel_brick aim111 d1.0 head on hardware=1156   compute=1156   lost=0 fallbacks=0
+  head on 2x2x2 voxel aim000 d2.0 head on    hardware=1225   compute=1225   lost=0 fallbacks=0
+  head on 2x2x2 voxel aim111 d2.0 head on    hardware=1156   compute=1156   lost=0 fallbacks=0
+  head on 2x2x2 voxel aim111 d1.0 head on    hardware=5184   compute=5184   lost=0 fallbacks=0
+  head on 2x2x2 voxel_brick aim000 d2.0 head on hardware=1225   compute=1225   lost=0 fallbacks=0
+  head on 2x2x2 voxel_brick aim111 d2.0 head on hardware=1156   compute=1156   lost=0 fallbacks=0
+  head on 2x2x2 voxel_brick aim111 d1.0 head on hardware=5184   compute=5184   lost=0 fallbacks=0
+  head on 4x4x1 voxel aim000 d2.0 head on    hardware=4356   compute=4356   lost=0 fallbacks=0
+  head on 4x4x1 voxel aim111 d2.0 head on    hardware=4356   compute=4356   lost=0 fallbacks=0
+  head on 4x4x1 voxel aim111 d1.0 head on    hardware=18496  compute=18496  lost=0 fallbacks=0
+  head on 4x4x1 voxel_brick aim000 d2.0 head on hardware=4356   compute=4356   lost=0 fallbacks=0
+  head on 4x4x1 voxel_brick aim111 d2.0 head on hardware=4356   compute=4356   lost=0 fallbacks=0
+  head on 4x4x1 voxel_brick aim111 d1.0 head on hardware=18496  compute=18496  lost=0 fallbacks=0
+  head on 4x4x2 voxel aim000 d2.0 head on    hardware=4900   compute=4900   lost=0 fallbacks=0
+  head on 4x4x2 voxel aim111 d2.0 head on    hardware=4624   compute=4624   lost=0 fallbacks=0
+  head on 4x4x2 voxel aim111 d1.0 head on    hardware=20164  compute=20164  lost=0 fallbacks=0
+  head on 4x4x2 voxel_brick aim000 d2.0 head on hardware=4900   compute=4900   lost=0 fallbacks=0atreeviewer.app: controller 'no.such.Class' unavailable: ModuleNotFoundError: No module named 'no'
+
+  head on 4x4x2 voxel_brick aim111 d2.0 head on hardware=4624   compute=4624   lost=0 fallbacks=0
+  head on 4x4x2 voxel_brick aim111 d1.0 head on hardware=20164  compute=20164  lost=0 fallbacks=0
+  head on 3x3x3 voxel aim000 d2.0 head on    hardware=3025   compute=3025   lost=0 fallbacks=0
+  head on 3x3x3 voxel aim111 d2.0 head on    hardware=2704   compute=2704   lost=0 fallbacks=0
+  head on 3x3x3 voxel aim111 d1.0 head on    hardware=12996  compute=12996  lost=0 fallbacks=0
+  head on 3x3x3 voxel_brick aim000 d2.0 head on hardware=3025   compute=3025   lost=0 fallbacks=0
+  head on 3x3x3 voxel_brick aim111 d2.0 head on hardware=2704   compute=2704   lost=0 fallbacks=0
+  head on 3x3x3 voxel_brick aim111 d1.0 head on hardware=12996  compute=12996  lost=0 fallbacks=0
+  head on 4x4x4 voxel aim000 d2.0 head on    hardware=6084   compute=6084   lost=0 fallbacks=0
+  head on 4x4x4 voxel aim111 d2.0 head on    hardware=5184   compute=5184   lost=0 fallbacks=0
+  head on 4x4x4 voxel aim111 d1.0 head on    hardware=25600  compute=25600  lost=0 fallbacks=0
+  head on 4x4x4 voxel_brick aim000 d2.0 head on hardware=6084   compute=6084   lost=0 fallbacks=0
+  head on 4x4x4 voxel_brick aim111 d2.0 head on hardware=5184   compute=5184   lost=0 fallbacks=0
+  head on 4x4x4 voxel_brick aim111 d1.0 head on hardware=25600  compute=25600  lost=0 fallbacks=0
+  head on family: 36 cases, 0 pixels lost in total
+  witness: armed after 3 frames, 2 undisclosed, voxels=8 cells=2252 published=0 fallbacks=1 hardware=1225 pixels
+  srgb cell ladder: hardware=[5] compute=[5] over 7324 px
+  real broad byte vertex_normal: broad=0.37 overlap=4838 delta med 0.0 p95 0.4 max 65.5
+  real broad byte world_normal: broad=0.37 overlap=4838 delta med 0.0 p95 0.4 max 65.5
+  real material split hardware: coverage=4842 mat0=4414 mat1=428 worst=1 LSB share=8.8%
+  real material split compute: coverage=4842 mat0=4414 mat1=428 worst=0 LSB share=8.8%
+  orphan asset: 12 rows, 1 unreferenced [11], asked from node 2
+  real D rows by space: {'local': 20, 'assembly': 145}
+  real D default picks by space: {'assembly': 145, 'local': 146}
+  real D representations by space: {'local': 20, 'assembly': 145}
+  real D default picks placed by space: {'assembly': 145, 'local': 146}
+  suite test_render_voxel             1008 ms   74 pass  0 fail  0 error  0 skip
+ownership: 8 nodes where the CLI's degraded LOD rule equals dev1's
+stated partial CLI coverage: 1, 4.4, 7.1
+requirement map: 70 cited tests resolve to live methods, 17 rows are proven in the delivered default tier alone, 1 row names its --full only cases (4.2)
+acceptance frames: 23 citations across 14 rows, 4 rows state a reason instead (4.5, 6, 7.1, 8.1)
+requirement map: 11 rows tied to a contract ruling, 7 inferred from the API they exercise (2, 3.1, 4.1, 5.3, 7.1, 7.2, 8.2)
+acceptance in flight: 
+cited frames with more than one covering family: 3 of 23 (01_empty_viewport_gradient_*, 06_channel_*, 06_channel_vertex_color)
+requirement map: 18 rows for 1, 2, 3.1, 3.2, 4.1, 4.2, 4.3, 4.4, 4.5, 5.1, 5.2, 5.3, 5.4, 6, 7.1, 7.2, 8.1, 8.2
+  suite test_static_rules             2854 ms   58 pass  0 fail  0 error  0 skip
+async (a) real asset: open_path returned in 0.6 ms, worker window 140.8 ms, tick window 230.0 ms, 8 ticks inside spread over 119.4 ms (beat 9.90 ms, median gap 11.30 ms, max gap 49.31 ms), 3 after, 7 readiness polls
+async (b) reentrancy: load refused: Tree_Yoshino_Cherry_01_A.atree is still loading
+async (b) fixed window: worker window 301.4 ms, 30 ticks inside a 372.4 ms tick window spread over 360.4 ms (beat 9.90 ms, mean gap 12.43 ms, median gap 9.93 ms, max gap 82.17 ms), 1 after, single shot delivered 41 ms in
+async load evidence (visible child): load_start_ms=0.878  load_window_ms=33.526  load_tick_window_ms=105.422  load_mode=async  load_phase=ready  load_worker=atreeviewer-load  load_polls=2  load_ticks_inside=5  load_tick_spread_ms=18.92  load_tick_mean_gap_ms=4.73  load_tick_max_gap_ms=9.811  load_ticks_after=2  load_spin_ms=122.94  load_rejections=0
+  suite test_ui_app                   9849 ms   104 pass  0 fail  0 error  0 skip
+  suite test_ui_docks                15061 ms   275 pass  0 fail  0 error  0 skip
+  suite test_ui_warmup                 459 ms   30 pass  0 fail  0 error  0 skip
+
+  slowest items
+suite                   item                                                                    status  ms      note                                                                                                                                                                                                    
+----------------------  ----------------------------------------------------------------------  ------  ------  --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+steps                   demo                                                                    PASS    2823.8  child fired at the start of the run, row ms is its lifetime (contract 10.8); reader core; base_color offered with a bound map; frame 0 vertex_normal coverage 0.1042; frame 1 vertex_normal coverage 0.1
+test_cli_end_to_end     GuiLinkageTest.test_exit_after_bounds_the_live_shell                    PASS    2583.7                                                                                                                                                                                                          
+test_cli_end_to_end     RealAssetTest.test_drawn_real_nodes_render                              PASS    2410.4                                                                                                                                                                                                          
+test_material_columns   ElementRangesColumnTest.test_asset_A_columns_agree                      PASS    2029.3                                                                                                                                                                                                          
+test_render_channels    RenderChannelTest.test_the_adapter_selection_says_how_it_was_made       PASS    2020.7                                                                                                                                                                                                          
+test_cli_vram_pressure  TightBudgetPressureTest.test_crossing_the_budget_evicts_and_reports_it  PASS    1987.5                                                                                                                                                                                                          
+test_static_checks      StaticCheckTest.test_future_annotation_import                           PASS    1861.1                                                                                                                                                                                                          
+test_cli_end_to_end     NewVerbTest.test_debug_layer_grammar                                    PASS    1859.7                                                                                                                                                                                                          
+
+  suites
+suite                    pass  fail  error  skip  ms     state    
+-----------------------  ----  ----  -----  ----  -----  ---------
+test_cli_end_to_end      127   0     0      2     16401  ok       
+test_format_synthetic    31    0     0      0     119    ok       
+test_static_checks       18    0     0      0     5049   ok       
+test_channels_synthetic  27    0     0      0     205    ok       
+test_cli_empty_session   31    0     0      0     21     ok       
+test_cli_vram_pressure   7     0     0      5     2795   ok       
+test_core_format         192   0     0      0     3522   ok       
+test_gates_wired         9     0     0      3     1698   ok       
+test_material_columns    11    0     0      0     2246   ok       
+test_render_channels     119   0     0      0     5560   ok       
+test_render_debug        52    0     0      0     1789   ok       
+test_render_voxel        74    0     0      0     1008   ok       
+test_static_rules        58    0     0      0     2854   ok       
+test_ui_app              104   0     0      0     9849   ok       
+test_ui_docks            275   0     0      0     15061  ok       
+test_ui_warmup           30    0     0      0     459    ok       
+steps                    5     0     0      0     5      see above
+
+  subsystems (the members the default path really uses)
+role              module                          state    note                                                                            
+----------------  ------------------------------  -------  --------------------------------------------------------------------------------
+resource loader   atreeviewer.core.resource       PRESENT  load, describe and render read the asset through this class [dev1]              
+container reader  atreeviewer.core.container      PRESENT  header, array table and lz4 frame [dev1]                                        
+camera            atreeviewer.core.camera         PRESENT  camera_state composes target, distance, yaw, pitch and up from it [dev1]        
+materials         atreeviewer.core.materials      PRESENT  the material verb edits this table and the bind groups read it [dev1]           
+channel provider  atreeviewer.render.channels     PRESENT  channel, vertex_color and debug ask this module what the asset can show [dev2]  
+camera utilities  atreeviewer.render.camera_util  PRESENT  the view and projection matrices handed to the renderer come from here [dev2]   
+device            atreeviewer.render.device       PRESENT  the process wide adapter, device and queue singleton [dev2]                     
+geometry          atreeviewer.render.geometry     PRESENT  vertex and index buffers the CLI uploads [dev2]                                 
+gpu renderer      atreeviewer.render.renderer     PRESENT  the default render path, pixels come back through read_pixels [dev2]            
+offscreen png     atreeviewer.render.offscreen    PRESENT  render <w> <h> <png> writes through this module [dev2]                          
+viewer facade     atreeviewer.ui.facade           PRESENT  HeadlessController is required to satisfy this interface [dev3]                 
+gui               atreeviewer.ui.main_window      PRESENT  the offscreen smoke test drives this window with the headless controller [dev3] 
+cli facade        atreeviewer.cli.controller      PRESENT  the one controller the REPL and the GUI share [dev4]                            
+cli protocol      atreeviewer.cli.protocol        PRESENT  the grammar the README documents [dev4]                                         
+
+  contract members still owed (probed live, RESOLVED means the sibling landed)
+capability                         probe                                                                                                                           state     owner                    
+---------------------------------  ------------------------------------------------------------------------------------------------------------------------------  --------  -------------------------
+node and representation summaries  atreeviewer.core.resource:AtreeResource.node_summary,AtreeResource.representation_summary,AtreeResource.default_representation  RESOLVED  owner dev1, contract 9.5 
+per material double sided flag     atreeviewer.core.materials:MaterialTable.set_double_sided                                                                       RESOLVED  owner dev1, contract 9.5 
+representation lod_error           atreeviewer.core.model:RepresentationId.lod_error                                                                               RESOLVED  owner dev1, contract 9.5 
+six debug layer names              atreeviewer.render.channels:len(DEBUG_LAYER_NAMES)==6                                                                           RESOLVED  owner dev2, contract 9.2 
+renderer debug overlay             atreeviewer.render.renderer:ViewerRenderer.set_debug_layers                                                                     RESOLVED  owner dev2, contract 9.2 
+compute voxel backend              atreeviewer.render.renderer:ViewerRenderer.set_voxel_backend                                                                    RESOLVED  owner dev2, contract 9.2 
+render target attach               atreeviewer.render.renderer:ViewerRenderer.attach_target,ViewerRenderer.detach_target                                           RESOLVED  owner dev2, contract 9.2 
+gui application shell              atreeviewer.app:main                                                                                                            RESOLVED  owner dev3, contract 9.6 
+
+  blocked tests (0, each one is a full assertion waiting on a sibling module)
+suite  item  owner  contract  waiting for
+-----  ----  -----  --------  -----------
+
+  TOTAL 1170 pass, 0 fail, 0 error, 10 skip (0 blocked) in 69.15s of the 300s budget
+  load witness (when the run ended) 1.30x stall (cpu ratio 1.10x, 40 bursts of 20000 iters, median 3.803 ms worst 4.943 ms, wall 155.2 ms against cpu 140.6 ms) -- inside the 1.60 quiet band
+  load witness pair: start (1.68x stall, 40 bursts, median 2.746 ms, cpu ratio 1.03x), end (1.30x stall, 40 bursts, median 3.803 ms, cpu ratio 1.10x) -- the start sample was above the 1.60 band and the end sample was inside it, so this machine got quieter while the run was going
+
+  tiers (the delivered number is the default run: python tests/selftest.py)
+    quick    unmeasured (no recorded run of this tier in <HOME>/Desktop/Projects/PerLeafLab/ATreeViewer/worktrees/_dev2_b_724b/cache/selftest/tier_ledger.json)
+    default   69.15 s wall, 1170 cases measured, recorded 2026-12-14T14:10:53Z on python 3.13.11, load witness 1.68x stall at the start and 1.30x when the run ended (band 1.60: the machine got quieter while it ran), 40/40 bursts, median 2.746/3.803 ms, under a raised --budget 300.00 rather than the tier guard 50 <- this run
+    full     unmeasured (no recorded run of this tier in <HOME>/Desktop/Projects/PerLeafLab/ATreeViewer/worktrees/_dev2_b_724b/cache/selftest/tier_ledger.json)
+    cases the delivered default run does not measure: 10, and they cost 0.00 s of measured case time in the full tier
+case                                                                                                                             seconds in the full tier                 state
+-------------------------------------------------------------------------------------------------------------------------------  ---------------------------------------  -----
+test_cli_end_to_end.RealAssetTest.test_other_tiers_load                                                                          no recorded full run measures it either  -    
+test_cli_end_to_end.TierSweepTest.test_every_shipped_tier_loads_and_frames_through_the_cli                                       no recorded full run measures it either  -    
+test_cli_vram_pressure.EvictionChurnSurvivalTest.test_rotating_selections_under_a_256_kib_ceiling_keep_the_child_alive           no recorded full run measures it either  -    
+test_cli_vram_pressure.FullSelectionEvictionTest.test_every_node_of_the_asset_evicts_and_the_scene_still_clears_to_the_gradient  no recorded full run measures it either  -    
+test_cli_vram_pressure.FullSelectionPressureTest.test_selecting_every_node_states_its_limit_and_the_session_recovers             no recorded full run measures it either  -    
+test_cli_vram_pressure.UnboundedCacheControlTest.test_a_repeat_frame_is_served_from_the_cache_when_nothing_is_retired            no recorded full run measures it either  -    
+test_cli_vram_pressure.UnboundedCacheControlTest.test_an_unbounded_budget_grows_and_retires_nothing                              no recorded full run measures it either  -    
+test_gates_wired.WholeTreeNamingGateTest.test_no_file_fell_out_of_the_syntactic_scan                                             no recorded full run measures it either  -    
+test_gates_wired.WholeTreeNamingGateTest.test_the_cross_reference_gate_resolves                                                  no recorded full run measures it either  -    
+test_gates_wired.WholeTreeNamingGateTest.test_the_gate_states_its_own_counts                                                     no recorded full run measures it either  -    
+    the default to full distance is unmeasured until a run of both tiers is recorded in <HOME>/Desktop/Projects/PerLeafLab/ATreeViewer/worktrees/_dev2_b_724b/cache/selftest/tier_ledger.json
+
+  shipped asset evidence: tiers A,B,C,D read from <HOME>/Desktop/Projects/PerLeafLab/ATreeViewer/assets/yoshino_cherry_01
+
+  run exit 0
+  wall 74.28 s
