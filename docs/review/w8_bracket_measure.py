@@ -53,6 +53,8 @@ BRACKET = (
     ("2e39fa7", "_dev2_a_2e39", "the commit the window is claimed to start after"),
     ("724b55f", "_dev2_b_724b", "mid window"),
     ("e11385d", "_dev2_c_e113", "round-6 base: the 17 failures were reported here"),
+    ("fb6f327", "_dev2_e_fb6f", "main one commit before the round-7 base: the exact commit the "
+                                "17 failures were quoted from"),
     ("4082ce3", "_dev2_d_4082", "round-7 base, current main"),
 )
 CELLS = ("c1", "c2", "cut")
