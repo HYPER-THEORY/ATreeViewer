@@ -57,6 +57,12 @@ named it reads the six sets of ``STAT_SETS``)::
     py -X utf8 docs/review/gen_gpu_evidence.py --stats cache/w7_gpu cache/w7_gpu2
     py -X utf8 docs/review/gen_gpu_evidence.py --stats
 
+Prove that no sitting of the named sets wrote to ``tools/pixel_baseline/`` (the archive is hashed here
+and compared three ways -- now, ``gpu_gate.archive_before`` and ``gpu_gate.archive_after`` -- and a
+disagreement exits non-zero; manifests plus five hashes, so again no Qt and no GPU)::
+
+    py -X utf8 docs/review/gen_gpu_evidence.py --archives cache/w7_gpu cache/w8_gpu
+
 There is deliberately no ``#!/usr/bin/env python3`` line: the Windows ``py`` launcher honours a shebang
 and would pick an interpreter this file does not need, matching ``docs/review/gen_bake_manifest.py``.
 The ``__future__`` import is required by ``docs/CONTRACT.md`` section 7 and is what lets the signatures
@@ -67,6 +73,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -498,6 +505,71 @@ def stats(roots: list) -> int:
     return 0
 
 
+def check_archives(roots: list) -> int:
+    """Hash `tools/pixel_baseline/` and prove no sitting in the named sets wrote to it.
+
+    ``--stats`` proves the tolerances; this proves the *archive itself* did not move, which is the
+    property a round that promises "no new baseline" has to make re-checkable with one command instead
+    of three ``git`` invocations and a hand-written table.  Each sitting carries the tool's own
+    ``gpu_gate.archive_before`` / ``archive_after`` digest pair, so the check is three-way: the file on
+    disk now, the digest taken before the sitting's first shot, and the digest taken after its last.
+    Any disagreement exits non-zero with the sitting and the file named.  Manifests plus five hashes,
+    so no Qt and no GPU, and it is safe to run while a sitting is in flight (the in-flight one simply
+    has no ``archive_after`` yet and is reported as such rather than skipped silently).
+    """
+    here = pathlib.Path.cwd()
+    disk = {}
+    for name in BASELINE_FILES:
+        path = here / "tools" / "pixel_baseline" / name
+        if not path.is_file():
+            raise SystemExit("no %s to fingerprint" % path.as_posix())
+        disk[name] = digest(path)
+    print("tools/pixel_baseline on disk: %s"
+          % " ".join("%s=%s" % (name.split(".")[0], disk[name][:12]) for name in BASELINE_FILES))
+    sittings, bad = 0, []
+    for root in roots:
+        base = pathlib.Path(root)
+        if not base.is_dir():
+            print("skip %s: no such directory" % root)
+            continue
+        for sitting in stats_roots(base):
+            with (sitting / MANIFEST).open(encoding="utf-8") as handle:
+                manifest = json.load(handle)
+            gate = manifest.get("gpu_gate") or {}
+            before, after = gate.get("archive_before"), gate.get("archive_after")
+            where = sitting.parent.name + "/" + sitting.name
+            if not before or not after:
+                bad.append("%s: no archive digest pair recorded" % where)
+                continue
+            sittings += 1
+            cells = []
+            for name in BASELINE_FILES:
+                pre = archive_digest(before, name, "%s gpu_gate.archive_before" % where)
+                post = archive_digest(after, name, "%s gpu_gate.archive_after" % where)
+                if pre != post:
+                    bad.append("%s: %s changed during the sitting (%s -> %s)"
+                               % (where, name, pre[:12], post[:12]))
+                if pre[:12] != disk[name][:12]:
+                    bad.append("%s: %s was %s in that sitting and is %s now"
+                               % (where, name, pre[:12], disk[name][:12]))
+                cells.append(post[:12])
+            untouched = gate.get("archive_untouched")
+            print("   %-16s before==after %s, disk %s, untouched %s"
+                  % (where, "yes" if all(
+                        archive_digest(before, n, where) == archive_digest(after, n, where)
+                        for n in BASELINE_FILES) else "NO",
+                     "yes" if all(c == disk[n][:12] for c, n in zip(cells, BASELINE_FILES)) else "NO",
+                     untouched))
+            if untouched is False:
+                bad.append("%s: gpu_gate.archive_untouched is false" % where)
+    print("%d sittings checked against %d archive files" % (sittings, len(BASELINE_FILES)))
+    for line in bad:
+        print("MISMATCH %s" % line)
+    print("RESULT %s" % ("archive untouched in every sitting" if not bad
+                         else "%d PROBLEMS" % len(bad)))
+    return 0 if not bad else 1
+
+
 def archive_digest(entries: dict, name: str, where: str) -> str:
     """The sha256 out of one ``gpu_gate.archive_before`` / ``archive_after`` row.
 
@@ -594,6 +666,13 @@ def collect(set_dir: pathlib.Path) -> dict:
             # as the ``KeyError`` that killed the round-3 reviewer's generator, only pointed the other way.
             "glyphs": manifest.get("glyphs") or {},
             "sensitivity": dict(baseline.get("sensitivity") or {}),
+            # Round 7's second wave of additions, read the same optional way: a compare row records
+            # where it moved and whether the two files differ at all, and a manifest from before that
+            # records neither.
+            "moved": [(shot_id, row) for shot_id, row in sorted(compare_rows(manifest, tier).items())
+                      if (row.get("region") or {}).get("px")],
+            "region_known": any("region" in row for row in compare_rows(manifest, tier).values()),
+            "thumbs": dict(((manifest.get("materials") or {}).get("thumbs")) or {}),
             # ``Session.data(key, value)`` writes at the top level of the manifest, so the menu records
             # are ``manifest["menus_open"]`` -- verified against the round-7 manifests, because reading a
             # path that is not there is precisely the mistake this file's history is full of.
@@ -625,13 +704,14 @@ def collect(set_dir: pathlib.Path) -> dict:
 def has_lane_rows(data: dict) -> bool:
     """Whether every tier of this set records the round-7 lane fields.
 
-    All four, or none: a set where only two tiers carry the glyph probe or the sensitivity block is a
-    partially-measured set, and printing a half a table would be exactly the "silently describes a build
-    it did not measure" failure.  The refusal is deliberately *not* a ``SystemExit`` -- an older set is a
-    legitimate thing to render -- but a set that carries some of the fields and not others says so here.
+    All four, or none: a set where only two tiers carry the glyph probe, the sensitivity block or the
+    compare's moved-region box is a partially-measured set, and printing half a table would be exactly
+    the "silently describes a build it did not measure" failure.  A set that carries *none* of them is
+    the legitimate older case and renders the older document -- that is section 10's byte-identity
+    proof -- so the refusal below fires only on a mixture.
     """
     present = [bool(data[tier]["glyphs"].get("glyphs") and data[tier]["sensitivity"]
-                    and data[tier]["lane_check"]) for tier in data]
+                    and data[tier]["lane_check"] and data[tier]["region_known"]) for tier in data]
     if any(present) and not all(present):
         raise SystemExit("the round-7 lane fields are present in %r of the four tiers; this document "
                          "renders them for all four or none" % sum(present))
@@ -843,6 +923,65 @@ why the desktop lane is stated as a bound rather than as equality.
 
 The two ids still in `BASELINE_PENDING_RERECORD` are absent from this table on purpose -- they are
 measured, not compared, and section 8 carries their numbers and their reasons.
+""")
+    # Round 7's second addition: a compare that fails now says *where* it moved and whether the two
+    # files differ as bytes.  A set recorded before that field exists prints no subsection at all, which
+    # is what keeps section 10's byte-identity claim about the round-6 document true.
+    if any(data[tier]["region_known"] for tier in tiers):
+        w("")
+        w("### 4.1 where a compare moved, and whether the file moved with it")
+        w("")
+        moved = [(tier, shot_id, row) for tier in tiers
+                 for shot_id, row in data[tier]["moved"]]
+        if moved:
+            w("| tier | shot id | `mean_abs / shifted % / channel` | moved region (device px) |"
+              " shifted px | of its box | bytes equal |")
+            w("| --- | --- | --- | --- | --- | --- | --- |")
+            for tier, shot_id, row in moved:
+                region = row.get("region") or {}
+                w("| %s | `%s` | %s | [%d, %d, %d, %d] | %d | %.1f%% | %s |"
+                  % (tier, shot_id, delta(row, "moved compare"),
+                     int(region["x0"]), int(region["y0"]), int(region["x1"]), int(region["y1"]),
+                     int(region["px"]), 100.0 * float(region.get("fill") or 0.0),
+                     fmt(bool(row.get("bytes_equal")))))
+        else:
+            w("No compare in this set shifted a pixel past `BASELINE_CHANNEL_SPAN`, so the table is"
+              " empty: every graded frame reproduced the archive at `0.0 / 0.000000 / 0`.")
+        w("")
+        prose(out, """
+The region is the bounding box of the pixels that moved, `of its box` is how much of that box they
+fill, and `bytes equal` compares the two PNG files.  The three together answer the question a
+`mean_abs` alone cannot: a box filled to ~100 % is one widget whose content arrived or left, a box a
+few pixels wide with a low fill is anti-aliasing on an edge, and `bytes equal` yes against a nonzero
+mean is a file that re-encoded without repainting.  A drift is therefore locatable from the manifest,
+without decoding two PNGs by hand.
+""")
+    if any(data[tier]["thumbs"] for tier in tiers):
+        w("")
+        w("### 4.2 the panel content that arrives on a worker")
+        w("")
+        w("| tier | waited ms | blank before the wait | blank after the wait | chip size |")
+        w("| --- | --- | --- | --- | --- |")
+        for tier in tiers:
+            thumbs = data[tier]["thumbs"]
+            if not thumbs:
+                w("| %s | no record | - | - | - |" % tier)
+                continue
+            after = thumbs.get("after") or {}
+            w("| %s | %s | %s | %s | %s |"
+              % (tier, fmt(need(thumbs, "waited_ms", "%s materials.thumbs" % tier)),
+                 sorted(thumbs.get("blank_before_wait") or []) or "none",
+                 sorted(thumbs.get("blank_after_wait") or []) or "none",
+                 " ".join("%s %s" % (key.split("_")[0], after[key].get("size"))
+                          for key in sorted(after)) or "-"))
+        w("")
+        prose(out, """
+Both texture chips of the material panel are decoded on the product's texture pool, and the panel
+clears a chip and says `no picture yet` until the worker answers, so `09_material_editor` photographs
+a race unless the run waits for it.  The wait is `THUMB_WAIT_MS` inside the shared deadline and it is
+a measurement, not an assertion: a session whose facade cannot hand back pixels draws no thumbnail by
+design.  What the row proves is that the frame the archive holds was taken with both chips painted --
+which is the property a re-record has to be able to state about *its* frames before freezing them.
 """)
     w("")
     w("## 5. The desktop sign-off lane")
@@ -1318,16 +1457,26 @@ def write_document(path: pathlib.Path, text: str) -> None:
     refusal in the middle of ``> docs/review/wX_gpu_evidence.md`` (a moved manifest field, an archive
     digest mismatch, the tier-disagreement guards in sections 5.2 and 8.1) therefore leaves a partial
     file where a complete artifact used to be, which is the worst possible outcome for the tool that
-    exists to keep evidence honest.  ``--out`` writes the file only after the whole document has been
-    emitted, and refuses two situations rather than papering over them: stdout is itself redirected (the
-    same hazard stays live if ``--out`` is passed *and* the shell opens a file), and the target is dirty
-    in ``git status``, which is somebody else's uncommitted work.  Line endings are the platform default
-    because that is what a redirect produced, so a ``cmp`` against a committed rendering stays clean.
+    exists to keep evidence honest.  ``--out`` therefore never opens the target for writing: the whole
+    document is emitted into a sibling temporary file and moved onto the path with ``os.replace`` only
+    once it is complete, so a refusal cannot truncate anything.  Two situations are still refused rather
+    than papered over: the target *is* stdout (``--out x.md > x.md`` asks us to rename a file onto the
+    handle the shell is still holding, which is the one case where the redirect hazard survives the
+    temporary file), and the target carries *uncommitted changes to tracked content*, which is somebody
+    else's work in progress.  An untracked target is this generator's own output and is rewritten, with a
+    note, because refusing there would make the artifact impossible to regenerate.  Line endings are the
+    platform default because that is what a redirect produced, so a ``cmp`` against a committed rendering
+    stays clean.
     """
-    if not sys.stdout.isatty():
-        raise SystemExit("--out writes the document itself, so it refuses to run while stdout is "
-                         "redirected: a refusal after a shell redirect truncates the file it points at. "
-                         "Drop the '>' or drop '--out'.")
+    if path.exists():
+        try:
+            if (os.fstat(1).st_dev, os.fstat(1).st_ino) == (path.stat().st_dev, path.stat().st_ino):
+                raise SystemExit("--out %s refuses because stdout is that very file: the shell already "
+                                 "truncated it, so nothing can be written that a refusal has not already "
+                                 "destroyed.  Drop the '>' or drop '--out'." % path.as_posix())
+        except OSError as exc:
+            sys.stderr.write("note: cannot compare stdout with %s (%s); writing via a temporary file "
+                             "and a rename, which is safe either way\n" % (path.as_posix(), exc))
     if path.exists() and path.read_text(encoding="utf-8") == text:
         sys.stderr.write("%s already carries these bytes\n" % path.as_posix())
         return
@@ -1340,13 +1489,27 @@ def write_document(path: pathlib.Path, text: str) -> None:
         if tracked.returncode != 0:
             raise SystemExit("git status failed for %s: %s"
                              % (path.as_posix(), (tracked.stderr or "").strip()[:200]))
-        if tracked.stdout.strip():
-            raise SystemExit("%s has uncommitted changes (%r); this generator will not overwrite work "
-                             "in progress -- render to cache/ and compare, or commit the file first"
-                             % (path.as_posix(), tracked.stdout.splitlines()[0][:120]))
+        # ``??`` means the file is not in the index at all, which is the normal state of a rendering
+        # this generator made a minute ago and of the empty file a self-redirect leaves behind; refusing
+        # in that case is a deadlock, because the only way to produce the artifact is to write it.  A
+        # letter in either column means somebody has committed or staged content at this path and then
+        # edited it without committing, and that is the work in progress this guard exists to protect.
+        state = tracked.stdout.splitlines()[0][:2] if tracked.stdout.strip() else ""
+        if state and state != "??":
+            raise SystemExit("%s has uncommitted changes to tracked content (%r); this generator will "
+                             "not overwrite work in progress -- render to cache/ and compare, or commit "
+                             "the file first" % (path.as_posix(), state))
+        if state == "??":
+            sys.stderr.write("note: %s is untracked, so this write replaces generated output rather "
+                             "than committed work%s\n"
+                             % (path.as_posix(),
+                                " (it is empty: a shell redirect truncated it)" if not path.stat().st_size
+                                else ""))
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as handle:
+    tmp = path.with_name(path.name + ".writing")
+    with tmp.open("w", encoding="utf-8") as handle:
         handle.write(text)
+    os.replace(tmp, path)
     sys.stderr.write("wrote %s (%d lines)\n" % (path.as_posix(), text.count("\n") + 1))
 
 
@@ -1365,6 +1528,8 @@ def main(argv: list) -> int:
             run = True
         elif item == "--stats":
             mode = "stats"
+        elif item == "--archives":
+            mode = "archives"
         elif item in ("--manifests", "--assets", "--out", "--title"):
             index += 1
             if index >= len(rest):
@@ -1379,7 +1544,7 @@ def main(argv: list) -> int:
                 title = rest[index]
         elif item.startswith("-"):
             raise SystemExit("unknown flag %r; pass --help" % item)
-        elif mode == "stats":
+        elif mode in ("stats", "archives"):
             roots.append(item)
         else:
             raise SystemExit("unexpected argument %r; pass --help" % item)
@@ -1388,6 +1553,8 @@ def main(argv: list) -> int:
         set_dir = pathlib.Path("cache") / "w7_gpu"
     if mode == "stats":
         return stats(roots or list(STAT_SETS))
+    if mode == "archives":
+        return check_archives(roots or list(STAT_SETS))
     here = pathlib.Path.cwd()
     assets = asset_dir(assets or "")
     if run:

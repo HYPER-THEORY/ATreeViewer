@@ -10,7 +10,8 @@ by two other members of this team*, and that the tool doing the freezing cannot 
 a correct build from a re-record of a build whose eye glyph has no pupil.  Sections 2 and 3 are the
 evidence for that, and section 4 is the checklist a re-record has to pass first, one command per row.
 
-Nothing in this round wrote to `tools/pixel_baseline/`.  Section 5 proves it three ways.
+Nothing in this round wrote to `tools/pixel_baseline/`.  Section 6 proves it three ways, and section 2.1
+adds the measured reason the freeze needs waiting for.
 
 ## 1. The state of the archive, and what "pending" actually means here
 
@@ -45,6 +46,40 @@ between a number a widget *reports* and the ink it *draws*, plus properties of s
 frames do not contain at all.  If both pending ids were re-cut today, the lane would gain two graded
 frames, still grade zero geometry claims, and print a greener `90 pixel baseline compared` line over the
 same 17 red assertions.  A gate that gets greener without getting stronger is the wrong direction.
+
+### 2.1 The three graded ids are not as frozen as that sentence sounds
+
+Twenty desktop sittings across five sets (`cache/w7_gpu`, `cache/w8_gpu`, `cache/w8b_gpu`,
+`cache/w8c_gpu`, `cache/w8d_gpu`) put 60 archive compares and 40 re-grab pairs on the record.  Six of
+the compares were nonzero and none of the pairs were, and the six are two different kinds of event, both
+of which the lane could count and neither of which it could locate until this round:
+
+| id | nonzero compares | what moved | why |
+| --- | --- | --- | --- |
+| `01_empty_viewport` | 5 of 20 sittings across the five sets of this round, and 7 of the 78 compares of the older population (`gen_gpu_evidence.py --stats`) | 551 px in `[2020, 53, 2217, 93]`, 6.8 % of its box, worst channel 50, ~4 px in each of 41 rows - measured in the one of the five that recorded a box (`cache/w8d_gpu/B`), because the field is new; the identical `0.0056 / 0.019900 % / 50` of the other four says the same region moved | the accent text of the HUD card's `Hardware` row, one line under the masked frame-time row: the archive holds it at `(0,179,125)`, the wobble runs hold it at `(0,229,160)`.  Not a moved widget and not a cold frame either: of the 44 tier sittings, 12 wobbled, and the 7 of them that recorded a frame time ran their first warm frame at 49.42-81.73 ms and 0.350-1.033 ms of GPU while the quiet sittings ran 45.82-102.14 ms and 0.314-0.696 ms - overlapping on both axes, so nothing in the manifest explains it |
+| `09_material_editor` | 1 of 20 (w8c D) | 1 764 px, 100 % of its 42x42 box `[289, 338, 330, 379]`, worst channel 85 - so the whole chip, not a border | the normal-map thumbnail did not paint: the chip is blank white in *both* frames of that sitting (`48_09_material_editor`, `49_09_materials_window`), while the same manifest's `materials.maps.normal_map` reads `ok: true` with the stored path and no editor error |
+
+Both are the same underlying fact, and it is the fact that decides this document's judgement: **a frame
+this lane freezes can contain content that arrives on a worker or depends on a HUD state, and the
+archive does not know which variant it caught.**  `09_material_editor` is in `BASELINE_SUBSET` today, so
+the team has already frozen one such frame; the round-7 fix (`THUMB_WAIT_MS`, and the wait recorded as
+`materials.thumbs` in every manifest) makes the *material* frame a picture of a settled state, and the
+four sittings of `cache/w8d_gpu` are the first evidence of what "settled" costs: `waited_ms 0.0` with
+both chips at `64x64` in all four, and `09_material_editor` `bytes_equal: true` against the archive in
+all four.  Those four are the only sittings that can say so - the file digest went into the tool after
+`cache/w8c_gpu` was recorded, so the sixteen earlier compares have `mean_abs` and no `bytes_equal`, and
+the honest statement about them is that 19 of the 20 reproduce that frame to the *pixel ceiling* and the
+one that does not is the blank chip above.  The wait has not been *observed* rescuing a frame, because
+the frame it would have rescued has not come back; what it buys is that the next occurrence is
+attributable from the manifest.  `01_empty_viewport` and `02_viewport_after_load` are `bytes_equal: false`
+in every one of those four sittings including the ones at `mean_abs 0.0`, which is the same distinction
+in the other direction: those two frames carry the HUD frame-time row, the mask sets it aside, and a
+digest test would fail a stable picture.  So the honest statement about a re-record is not "the pictures
+are stable and the claims are not".  It is: *the pictures are stable enough to compare, and not stable
+enough to freeze without first proving which state each frame is a photograph of.*  That is what rows 7
+and 8 of the checklist below now require, and it is why the checklist grew a row rather than staying at
+nine.
+
 
 ## 3. What the two pending frames *would* freeze, measured this round
 
@@ -84,8 +119,8 @@ the argument, not for the archive.
 ## 4. The executable precondition checklist
 
 Every row is a command from the repository root of the tree that is about to be re-recorded, plus the
-answer it has to give.  A re-record is safe exactly when all nine rows pass on the *same* sha, in one
-sitting, and the write is a single commit.  Rows 1-7 are gates; 8 is the write; 9 is the proof after it.
+answer it has to give.  A re-record is safe exactly when all ten rows pass on the *same* sha, in one
+sitting, and the write is a single commit.  Rows 1-8 are gates; 9 is the write; 10 is the proof after it.
 
 | # | precondition | command | must print |
 | --- | --- | --- | --- |
@@ -96,10 +131,11 @@ sitting, and the write is a single commit.  Rows 1-7 are gates; 8 is the write; 
 | 5 | the shipped copy has not moved | `py tools/_rename.py --gate` | exit 0 and `fingerprint 2a5bbe44ca8133ce`; a re-record under a new outward fingerprint freezes pictures of a UI whose text also changed |
 | 6 | the lane can grade the geometry it is about to freeze | `py -X utf8 tools/visual_acceptance.py --asset ../../assets/yoshino_cherry_01/Tree_Yoshino_Cherry_01_D.atree --desktop-signoff --budget 180 --out cache/wX_gate` | the four `00` glyph checks green *and* `90 the pixel lane states which ids it can fail on` green, with `geometry_claims_graded` still 0 read as "the claims are graded elsewhere, on purpose" |
 | 7 | the two frames reproduce themselves before being frozen | same manifest, `pixel_baseline.regrab` | `mean_abs 0.0` and `shifted 0.0` on both ids, `0 over ceiling`, and `bytes_equal` yes - an unstable frame must not become a requirement |
-| 8 | the write, narrowed to the two ids | `py -X utf8 tools/visual_acceptance.py --asset ../../assets/yoshino_cherry_01/Tree_Yoshino_Cherry_01_D.atree --update-baseline --baseline-subset 02_hierarchy_outliner,03_selection_single_viewport --desktop-signoff --budget 240 --out cache/wX_rerecord` | exit 0, and `git status --porcelain tools/pixel_baseline/` lists exactly those two PNGs as modified - not five.  `--baseline-subset` is what keeps the three already-compared archives out of the write |
-| 9 | the same commit moves the tables, and the tool agrees | `py -X utf8 docs/review/gen_gpu_evidence.py --manifests cache/wX_rerecord` | renders with five ids in section 4 and *no* section 8 rows; `BASELINE_SUBSET`/`SUBSET_IDS` in `tools/visual_acceptance.py:336` and `docs/review/gen_gpu_evidence.py` both name five ids, both `BASELINE_PENDING_RERECORD` rows deleted, and `90 a pending re-record shot is still taken, reasoned and measured` is no longer emitted because the table is empty |
+| 8 | and no frame photographs content that was still arriving | same manifest: `materials.thumbs`, plus `pixel_baseline.shots[].region` of every compare | `blank_after_wait: []` and `waited_ms` printed, and no compare whose `region.fill` is above 0.5.  Row 7 cannot catch this class: the round-7 blank thumbnail was blank in *both* grabs of its sitting, so a pair passes a frame whose content never arrived.  Only the box and the chip record separate "reproduced" from "settled" |
+| 9 | the write, narrowed to the two ids | `py -X utf8 tools/visual_acceptance.py --asset ../../assets/yoshino_cherry_01/Tree_Yoshino_Cherry_01_D.atree --update-baseline --baseline-subset 02_hierarchy_outliner,03_selection_single_viewport --desktop-signoff --budget 240 --out cache/wX_rerecord` | exit 0, and `git status --porcelain tools/pixel_baseline/` lists exactly those two PNGs as modified - not five.  `--baseline-subset` is what keeps the three already-compared archives out of the write |
+| 10 | the same commit moves the tables, and the tool agrees | `py -X utf8 docs/review/gen_gpu_evidence.py --manifests cache/wX_rerecord` | renders with five ids in section 4 and *no* section 8 rows; `BASELINE_SUBSET`/`SUBSET_IDS` in `tools/visual_acceptance.py:336` and `docs/review/gen_gpu_evidence.py` both name five ids, both `BASELINE_PENDING_RERECORD` rows deleted, and `90 a pending re-record shot is still taken, reasoned and measured` is no longer emitted because the table is empty |
 
-Row 9 is a real coupling, not a courtesy: the generator compares each manifest's recorded subset against
+Row 10 is a real coupling, not a courtesy: the generator compares each manifest's recorded subset against
 its own `SUBSET_IDS` and exits non-zero on a difference ("`BASELINE_SUBSET is %r, this document
 describes %r`").  A re-record that edits `tools/visual_acceptance.py` without editing
 `docs/review/gen_gpu_evidence.py` does not silently pass - it refuses to render.  That is the property
@@ -107,7 +143,7 @@ this wave wanted from its gates, and it is the reason the checklist can be execu
 
 ## 5. The moment it becomes safe, named
 
-A re-record is safe at the first sha on `main` where rows 1-7 pass together, and the honest expectation
+A re-record is safe at the first sha on `main` where rows 1-8 pass together, and the honest expectation
 is that this is *after* the round-7 UI fixes merge, not during them.  Three things have to land first:
 
 1. **The 17 UI failures are fixed and green in a completed run** (rows 1-3).  Until then the frames
@@ -159,6 +195,6 @@ directory agreed.
 | `03_selection_single_viewport.png` | `525cb090371b` | `525cb090371b` |
 | `09_material_editor.png` | `0f531eec0321` | `0f531eec0321` |
 
-Still owed by the round that does re-record: the same nine rows run on its own sha, a one-line note in
+Still owed by the round that does re-record: the same ten rows run on its own sha, a one-line note in
 `docs/review/` naming the commit that froze them, and a re-render of the evidence document so section 8
 becomes empty by construction rather than by omission.

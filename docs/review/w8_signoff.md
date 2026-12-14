@@ -173,9 +173,300 @@ were named from, unchanged on the new trunk: `re-grab pairs: 52 pairs, 0 above z
 `byte-identical file pairs: 36 of 52`, `archive compares (subset ids): 78 pairs, 7 above zero`,
 worst archive `0.005600 / 0.019900% / 50` at `01_empty_viewport`.
 
+**The round-7 artifact, and the three ways the writer refuses to damage one.**  Every committed
+rendering before this round was produced by a shell redirect, and a redirect truncates its target
+*before* the generator knows whether it will succeed - which is how a generator that is supposed to
+keep evidence honest can be the thing that destroys it.  `--out` now never opens the target: it writes a
+sibling temporary file and moves it into place with `os.replace` only after the whole document has been
+emitted, and it keeps three distinct behaviours, each of which was run against a real file rather than
+reasoned about:
+
+```
+$ py -X utf8 docs/review/gen_gpu_evidence.py --manifests cache/w8d_gpu --title "Round 7 / S7-Q1 - the desktop sign-off lane on the merged trunk, with teeth" --out docs/review/w8_gpu_evidence.md
+note: docs/review/w8_gpu_evidence.md is untracked, so this write replaces generated output rather than
+committed work (it is empty: a shell redirect truncated it)
+wrote docs/review/w8_gpu_evidence.md (501 lines)                                                        exit 0
+$ py -X utf8 docs/review/gen_gpu_evidence.py --manifests cache/w8d_gpu --title "..." --out docs/review/w8_gpu_evidence.md
+docs/review/w8_gpu_evidence.md already carries these bytes                                              exit 0
+$ py -X utf8 docs/review/gen_gpu_evidence.py --manifests cache/w8d_gpu --out docs/review/w8_signoff.md
+docs/review/w8_signoff.md has uncommitted changes to tracked content (' M'); this generator will not
+overwrite work in progress -- render to cache/ and compare, or commit the file first                    exit 1
+$ py -X utf8 docs/review/gen_gpu_evidence.py --manifests cache/w8d_gpu --out docs/review/w8_gpu_evidence.md > docs/review/w8_gpu_evidence.md
+--out docs/review/w8_gpu_evidence.md refuses because stdout is that very file: the shell already
+truncated it, so nothing can be written that a refusal has not already destroyed.  Drop the '>' or
+drop '--out.'                                                                                           exit 1
+$ py -X utf8 docs/review/gen_gpu_evidence.py --manifests cache/w8d_gpu > cache/w8d_again.md
+$ cmp cache/w8d_again.md docs/review/w8_gpu_evidence.md                                                 identical bytes
+```
+
+The fourth invocation is the one that was earned: it is the old failure mode, run on purpose, and the
+file it destroyed is the reason the writer no longer writes through stdout - the empty
+`docs/review/w8_gpu_evidence.md` it left behind is what the first invocation above rebuilt, byte for
+byte the same as the redirect render of the same manifests.  An untracked target is rewritten with a
+note rather than refused, because the only way to produce the artifact is to write it; a target with
+uncommitted changes to *tracked* content is refused, because that is somebody else's work in progress.
+Section 10 of the generated document still quotes the round-6 commands, and `cmp` against
+`docs/review/w6_gpu_evidence.md` is still clean after every edit this round made to the generator:
+
+```
+$ py -X utf8 docs/review/gen_gpu_evidence.py --manifests cache/w7_gpu > cache/w8_render_r6b.md
+$ cmp cache/w8_render_r6b.md docs/review/w6_gpu_evidence.md                                             identical
+```
+
+`docs/review/w8_gpu_evidence.md` is the tracked round-7 rendering, and it is the first version of this
+document that carries two new subsections: section 4.1 prints every archive compare that shifted a
+pixel with its box, its fill and whether the file itself changed, and section 4.2 prints what the
+material panel had to wait for before it was photographed (both are empty-by-design in the round-6
+document, which is why they are conditional rather than unconditional - the generator refuses to render
+a set whose manifests carry some of the new fields and not others, so a document cannot be half-new and
+half-inferred).
+
 ## 5. Is a re-record safe now?  No.
 
 See `docs/review/w8_baseline_rerecord.md` for the precondition list and the moment it becomes safe.
 Short version: the two pending ids are the two frames whose pixels *do* describe the UI geometry
 that `dev3`/`dev6` are changing, and round 7's rule is that `tools/pixel_baseline/` gets no write.
 Nothing in this round wrote to it, which section 7 of this document proves from the manifests.
+
+## 6. What the channel was blind to, and the six things this round gave it
+
+The acceptance brief asks for more than a green line: it asks the lane to be *about something*.
+Seventeen desktop sittings of the merged trunk were run for this answer - one alone, then four each in
+`cache/w8_gpu`, `cache/w8b_gpu`, `cache/w8c_gpu` and `cache/w8d_gpu` - plus two isolated step-9 probes,
+and the four round-6 sittings of `cache/w7_gpu` that the same read-only commands re-measure.  They
+turned up five separate blindnesses, and the sixth is the one this round had to go looking for.  Each
+entry below is a defect, the field or check that closes it, and the sitting that proves it.  Nothing here
+changed an exit code: `EXIT_OK 0`, `EXIT_USAGE 2`, `EXIT_NO_ENVIRONMENT 3`, `EXIT_NO_ASSET 4`,
+`EXIT_BUDGET 5`, `EXIT_CAPTURE_FAILED 6`, `EXIT_BASELINE_DRIFT 7` are the same numbers and the same
+meanings as in round 6, and the new checks were added inside the groups that already existed.
+
+**6.1  a pending measurement was counted as a comparison, and four healthy tiers went red on it.**
+The first run of the new coverage check failed all four tiers of `cache/w8b_gpu`:
+
+```
+[RED] 90 the pixel lane states which ids it can fail on :: 3 ids can fail against the reference
+  ['01_empty_viewport', '02_viewport_after_load', '09_material_editor'], 2 are photographed and
+  measured against nothing [...], 2 reproduce themselves only [...], 0 grade a geometry claim,
+  0 popup frames are in the reference set, ids compared outside the declared subset
+  ['02_hierarchy_outliner', '03_selection_single_viewport']
+```
+
+There is no contradiction in the sentence, only in the predicate behind it: `pixel_baseline.results`
+holds an entry for every id the lane photographs, and the two pending ids are in it with the outcome
+`pending re-record`, so a test of "which ids did I compare that the declared subset does not name"
+was really testing "which ids are pending".  The fix restricts that question to outcomes that *are*
+comparisons (`ok`, `drift`, `error`) and says the rest in words instead of failing on them
+(`cef41b0`).  The same check on the same build is now green and reads, verbatim from
+`cache/w8d_gpu/A`:
+
+```
+3 ids can fail against the reference [...], 2 are photographed and measured against nothing [...],
+2 reproduce themselves only [...], so 5 ids in total have a pixel ceiling that can fail this run
+['01_empty_viewport', '02_hierarchy_outliner', '02_viewport_after_load',
+ '03_selection_single_viewport', '09_material_editor'] and 0 crossed it now []; 0 grade a geometry
+claim, 0 popup frames are in the reference set
+```
+
+The added `gradable_ids` / `over_ceiling_now` fields are the point: the lane states which ids it can
+fail on, which of them it failed just now, and - unchanged from round 6 - that the number is *five*,
+not three, because the pending ids are still measured against their own re-grab pair.
+
+**6.2  a drift said "the picture moved" and not where.**  Both round-7 drifts - the tier D
+`09_material_editor` drift of section 3 and the long-standing `01_empty_viewport` wobble - arrived as
+three scalars (`mean_abs`, `shift_ratio`, `max_abs`) and a filename.  `compare_images` now returns a
+`region` (bounding box, pixel count, and the fraction of that box the change fills) on *both* of its
+paths, and `record_baseline` compares now records `shot_sha256` / `reference_sha256` / `bytes_equal`
+next to the delta.  The two facts are different, and the manifest can finally tell them apart: in the
+final set, `01_empty_viewport` reports `mean_abs 0.0 / shift 0.0 / max 0` *and* `bytes_equal: false`
+in three of four tiers, because the HUD frame-time row changed bytes inside the rectangle the mask
+excludes.  A digest equality test would have failed a picture the ceilings call identical; a pixel
+delta alone would have hidden the blank thumbnail.  The numbers for the tier B wobble, which is the
+only sitting that had the region field when it drifted:
+
+```
+90 pixel baseline 01_empty_viewport  FAIL  mean_abs 0.0056 of 0.5, shifted 0.01990% of 0.200%,
+  worst channel 50, 2767374 px, numpy full, moved region [2020, 53, 2217, 93]: 551 px filling
+  6.8% of a 197x41 box, bytes_equal False
+```
+
+Those five numbers are exactly the wobble of round 5 (`0.0056 / 0.019900 % / 50`), now localised: the
+box is the HUD card's `Hardware` row, one line under the masked frame-time row, and the archive holds
+that text at `(0,179,125)` where the wobble runs hold it at `(0,229,160)`.  It is a repaint of accent
+text, not a moved widget, and it is *not* a cold frame: the five sittings that wobbled ran their first
+warm frame at 50.18, 56.49, 70.47, 80.12 and 81.73 ms while the seven that sat at `0.0` ran at 55.20,
+55.72, 59.80, 66.30, 75.06, 84.21 and 102.14 ms - overlapping ranges, so nothing in the manifest
+explains it.  `01_empty_viewport` is a graded id, so this round learned what freezing a frame whose
+content arrives asynchronously actually costs; see section 2.1 of
+`docs/review/w8_baseline_rerecord.md`.
+
+**6.3  the lane could photograph a panel before its worker had painted it.**  Tier D of
+`cache/w8c_gpu` drifted `09_material_editor` by `0.1239 / 0.252000 % / 85` - the first nonzero
+material compare in sixteen sittings - and the cache-only differ (`cache/w8_pngdiff.py`, reads two
+PNGs with zlib, writes nothing) located it at `x 289..330, y 338..379`, `1 764 px`, 100 % of a
+`42x42` box, which is the normal-map thumbnail chip.  The crop (`cache/w8_pngcrop.py`) shows the chip
+*blank white in both frames of that sitting*, while `materials.maps.normal_map` in the same manifest
+reads `ok: true` with the stored path and no editor error.  That is the product's asynchronous
+`QThreadPool` decode (`_request_thumb` / `_on_thumb_ready` in `atreeviewer/ui/material_editor.py`)
+losing a race with the grab, and until this round the lane could not tell that from a repaint.  Step 09
+now gives the worker its window before the photograph and records what it spent, as `THUMB_WAIT_MS =
+FRAME_WAIT_MS` (1 500 ms, the ceiling the step already uses for the model) and `materials.thumbs`:
+
+```
+$ py -X utf8 - <<'EOF'   # the record of the four final sittings
+cache/w8d_gpu/A  waited_ms 0.0  blank_before_wait []  blank_after_wait []  both chips 64x64
+cache/w8d_gpu/B  waited_ms 0.0  blank_before_wait []  blank_after_wait []  both chips 64x64
+cache/w8d_gpu/C  waited_ms 0.0  blank_before_wait []  blank_after_wait []  both chips 64x64
+cache/w8d_gpu/D  waited_ms 0.0  blank_before_wait []  blank_after_wait []  both chips 64x64
+EOF
+```
+
+The wait cost nothing where the decode had already landed, and it is the first version of this gate
+that can distinguish "the thumbnail is blank" from "the thumbnail is blank and the tool waited 1 500 ms
+for it" - which is the difference between a product bug and a harness race.  The blank chip did not
+reproduce in the five desktop sittings that followed it, so the honest claim is *attributable*, not
+*fixed*.
+
+**6.4  a popup refusal could not be told from a popup bug.**  `open_menu` retries, and round 6 could
+only print the retry count.  Each step-04 read now carries an `activation` block - the OS foreground
+window and its title before the read, the app's own winId, and the same pair after one
+`ask_foreground()` - which turns "the desktop refused" into a measurement.  Across the twelve sittings
+of `cache/w8b_gpu`, `cache/w8c_gpu` and `cache/w8d_gpu` that is 48 menu reads: 27 already had the
+foreground, and 21 did not.  Of those 21, **15 belonged to this very process** (the title was
+`ATreeViewer`, i.e. the main window was foreground and only the popup was not - a Qt detail, not a
+desktop fight), and **6 were foreign**: four reads saw a browser tab (`BMBrain and 81 more pages -
+Personal - Microsoft ...`, stored escaped because the repository is ASCII-only) and two saw an IME
+candidate window.  Every one of the 21 recovered after exactly one ask, and the not-ours count per set
+falls with the machine settling down: 11 (`w8b`) / 6 (`w8c`) / 4 (`w8d`).  What this buys is the tier A
+failure of `cache/w8_gpu`: `hidden when grabbed: ['File'], popup attempts {'File': 3, ...}` with *no*
+attribution, versus `hidden when grabbed: []` in all twelve attributed sittings.  A future red on that
+check can be read as either the product or the desktop from the manifest, which is the most this round
+can honestly do about a race it does not own.
+
+**6.5  the geometry the UI tier argues about was not measured by anything at all.**  Four new checks,
+in the `00` theme group, need no archive and no baseline write - they ink the shipped glyph factory
+and count pixels.  Verbatim from `cache/w8d_gpu/A`:
+
+```
+00 the eye's two states are two shapes, not one fill      open 'ink 51, box 15x11 at 1,4' closed
+   'ink 24, box 15x4 at 1,9': weight above its seam 10/0 (any alpha 29/2), centre 3x3 4/3   PASS
+00 an eye leaves the row its name needs                   open inks 15 of a 18 wide zone, closed
+   inks 15 of 18                                          PASS
+00 the two fold states are one glyph turned a quarter      right 'ink 51, box 9x11 at 5,4' vs down
+   'ink 51, box 11x9 at 4,5'                              PASS
+00 the glyph factory inks theme colours and nothing else   4 glyphs painted, colours seen
+   ['#000000', '#00e5a0'], anything off-theme {}           PASS
+```
+
+These are the invariants of the eye and the fold mark - the two things `TestHierarchyOutline` fails on
+and the two things `02_hierarchy_outliner` photographs without grading.  They also record the icon
+sizes that `TestThemedIcons` disputes as *measurements* rather than requirements, which is why
+`pixel_baseline.regrab` and the new `glyphs` block are information, and the ceiling for a claimed
+24 px pixmap is still `dev3`'s and `dev6`'s call in `tests/test_ui_docks.py`.  The check count moves
+123 -> 128, all five additions named in the artifact rather than hidden in a total: the four above plus
+the coverage line of 6.1.  `docs/review/gen_gpu_evidence.py` now prints that difference as added /
+removed / moved instead of asserting a frozen count, and it *refuses* to render a set whose manifests
+carry some of the new fields and not others, so a document cannot be half-new and half-inferred.
+
+**6.6  a run that never reached the budget could still report a green manifest.**  The exit-code
+contract was written from the full-run path, and the isolated probe exposed the gap: `--only 09` (the
+first probe, `cache/w8d_only09`) skipped step 09 with "the controller reports no materials" because
+step 02 is what loads the material editor, yet the manifest reported no error for a run that produced
+no sign-off pair.  The manifest field and the process exit code are now the same decision, and both
+isolated runs agree with the shell:
+
+```
+$ py -X utf8 tools/visual_acceptance.py --asset <D> --only 09 --desktop-signoff --budget 120 --out cache/w8d_only09    -> exit 6
+   manifest: exit_code 6, ok false, 1 red: "90 the desktop sign-off lane measured a re-grab pair ::
+             this run measured no re-grab pair, so the desktop ceiling was not exercised"
+$ py -X utf8 tools/visual_acceptance.py --asset <D> --only 02,09 --desktop-signoff --budget 120 --out cache/w8d_only09b -> exit 6
+   manifest: exit_code 6, ok false, red: "90 pixel baseline 09_material_editor :: size 828x1174 vs 565x1239"
+```
+
+The second line is worth as much as the first: a narrowed run changes the window geometry, so its
+pixels are not comparable to the archive, and the lane says so instead of grading it.  That is why the
+re-record checklist in `docs/review/w8_baseline_rerecord.md` is written against full four-tier sittings
+only.
+
+**6.7  the final set, and what the population looks like with the new fields in it.**  Four tiers, one
+command shape, everything above measured on it (`cache/w8d_gpu`, the round's last word):
+
+| sitting | exit | checks | failed | errors | shots | re-grab pairs | sign-off over ceiling | wall |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `cache/w8d_gpu/A` | 0 | 128 | 0 | 0 | 66/0/0 | 2 | [] | 52.17 s |
+| `cache/w8d_gpu/B` | 0 | 128 | 0 | 0 | 66/0/0 | 2 | [] | 52.94 s |
+| `cache/w8d_gpu/C` | 0 | 128 | 0 | 0 | 66/0/0 | 2 | [] | 47.53 s |
+| `cache/w8d_gpu/D` | 0 | 128 | 0 | 0 | 66/0/0 | 2 | [] | 51.76 s |
+
+The population of the five desktop sets this round and last one ran through (`w7_gpu`, `w8_gpu`,
+`w8b_gpu`, `w8c_gpu`, `w8d_gpu`) is the calibration row the checklist needs, and it is re-derivable:
+
+```
+$ py -X utf8 docs/review/gen_gpu_evidence.py --stats cache/w7_gpu cache/w8_gpu cache/w8b_gpu cache/w8c_gpu cache/w8d_gpu
+re-grab pairs (desktop sign-off lane): 40 pairs, 0 above zero at all
+   byte-identical file pairs: 40 of 40
+archive compares (subset ids): 60 pairs, 6 above zero at all
+   worst mean_abs  0.123900  (cache/w8c_gpu/D 09_material_editor)
+   nonzero cache/w8c_gpu/D 09_material_editor         mean_abs 0.123900 shift 0.252000% max 85
+   nonzero cache/w8b_gpu/A 01_empty_viewport          mean_abs 0.005600 shift 0.019900% max 50
+   nonzero cache/w8b_gpu/B 01_empty_viewport          mean_abs 0.005600 shift 0.019900% max 50
+   nonzero cache/w8c_gpu/A 01_empty_viewport          mean_abs 0.005600 shift 0.019900% max 50
+   nonzero cache/w8c_gpu/D 01_empty_viewport          mean_abs 0.005600 shift 0.019900% max 50
+   nonzero cache/w8d_gpu/B 01_empty_viewport          mean_abs 0.005600 shift 0.019900% max 50
+```
+
+Forty re-grab pairs at exactly zero, and 54 of 60 archive compares at exactly zero: the ceiling is not
+the problem, the *coverage* is, which is what section 5 says and what the 6.1 line now prints instead of
+leaving to the reader.
+
+## 7. The archive was not written, in five independent ways
+
+```
+$ git status --porcelain tools/pixel_baseline/ | wc -l
+0
+$ git log --oneline 4082ce3..HEAD -- tools/pixel_baseline/ | wc -l
+0
+$ git diff --name-only 4082ce3..HEAD | grep -c pixel_baseline
+0
+$ git diff --name-only 4082ce3..HEAD
+docs/review/gen_gpu_evidence.py
+docs/review/w8_baseline_rerecord.md
+docs/review/w8_signoff.md
+tools/visual_acceptance.py
+```
+
+The fourth is the strongest: the branch touches four files, and `tools/pixel_baseline/` is not one of
+them, so no `--update-baseline` was ever committed from this branch.  The fifth is from the manifests
+themselves, and it is now one command rather than a table somebody typed: every desktop sitting hashed
+the directory before its first shot and after its last, and `--archives` compares those two digests
+against the directory as it stands, exiting non-zero on any disagreement.
+
+```
+$ py -X utf8 docs/review/gen_gpu_evidence.py --archives cache/w7_gpu cache/w8_gpu cache/w8b_gpu cache/w8c_gpu cache/w8d_gpu
+tools/pixel_baseline on disk: 01_empty_viewport=ac771b717d86 02_viewport_after_load=1a14b385ebe4
+  02_hierarchy_outliner=e83298ff7e71 03_selection_single_viewport=525cb090371b 09_material_editor=0f531eec0321
+   w7_gpu/A         before==after yes, disk yes, untouched True
+   ... (twenty sittings, all four columns identical) ...
+   w8d_gpu/D        before==after yes, disk yes, untouched True
+20 sittings checked against 5 archive files
+RESULT archive untouched in every sitting                                                       exit 0
+```
+
+Two controls, both on a throwaway copy of a manifest under `cache/`, both removed afterwards: mangling
+one `archive_before` digest prints `MISMATCH w8_arch_bad/D: 01_empty_viewport.png changed during the
+sitting (000000000000 -> ac771b717d86)` plus the disk line and exits 1; planting a *consistent* wrong
+pair (before == after, neither on disk) prints only `was ffffffffffff in that sitting and is 0f531eec0321
+now` and exits 1.  The check therefore distinguishes a sitting that rewrote a file from a document that
+describes a different archive than the tree has, which are the two ways a "no new baseline" promise can
+be false.
+
+| file | sha256 (12) |
+| --- | --- |
+| `01_empty_viewport.png` | `ac771b717d86` |
+| `02_viewport_after_load.png` | `1a14b385ebe4` |
+| `02_hierarchy_outliner.png` | `e83298ff7e71` |
+| `03_selection_single_viewport.png` | `525cb090371b` |
+| `09_material_editor.png` | `0f531eec0321` |
+
+Both tables are re-derivable: section 9 of `docs/review/w8_gpu_evidence.md` re-hashes all five PNGs in
+whichever checkout renders it against the `archive_before` / `archive_after` pair of each sitting, and
+exits non-zero on any mismatch, so the document cannot be rendered from a tree whose archive moved.

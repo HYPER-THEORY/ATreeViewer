@@ -269,6 +269,19 @@ REGRAB_SETTLE_MS = 350.0
 #: that lands in the settle, not a product refusal, and the reason the wait is inside the retry
 #: loop of :meth:`Capture.open_menu` rather than after it.
 MENU_HOLD_MS = 280.0
+#: How long step 09 waits for the material panel's two texture thumbnails to paint before it
+#: photographs the panel.  The chips are decoded on the product's texture pool
+#: (``atreeviewer/ui/material_editor.py`` ``_request_thumb``, which clears the widget and says
+#: "no picture yet" until the worker answers), so a grab taken too early is a picture of a race.
+#: Round 7 measured that race on a *graded* id: of sixteen desktop sittings across four sets,
+#: fifteen wrote ``09_material_editor`` byte identical to the archive and one (``cache/w8c_gpu/D``)
+#: wrote the same frame with the normal-map chip blank -- 1 764 pixels filling 100 % of a 42x42
+#: box, while the same run's ``materials.maps.normal_map`` reported ``ok: true`` with the stored
+#: path and no editor error.  Waiting is cheaper than freezing that: the ceiling is
+#: :data:`FRAME_WAIT_MS` because a decode of one 64 px thumbnail is a millisecond-scale job on a
+#: warm pool, and the wait is a measurement, never an assertion -- a session whose facade cannot
+#: hand back pixels draws no thumbnail by design, and that stays the product's documented rule.
+THUMB_WAIT_MS = FRAME_WAIT_MS
 #: How many nodes to look at while hunting a multi representation node.
 REP_SCAN_LIMIT = 400
 #: Slack allowed between a popup's top left and the row zone it was opened at.  Qt clamps a
@@ -958,6 +971,29 @@ def hud_device_rect(hud: dict, image_width: int, image_height: int) -> dict:
         return {}
 
 
+def region_text(delta: dict) -> str:
+    """Where a delta says the picture moved, in the one spelling both printers use.
+
+    A drift that only says ``mean_abs 0.124`` is a number the reader has to go and locate by
+    hand: the round-7 tier D sitting failed ``09_material_editor`` on 1 764 pixels of a 700 035
+    pixel frame, and the only way to ask *which* 1 764 was to write a PNG decoder.  The bounding
+    box and the fill ratio answer the question that decides the diagnosis -- a box that is a whole
+    widget with ``fill`` near 1.0 is content that arrived or left (a thumbnail that never painted),
+    a box one pixel wide repeated over a band is anti-aliasing, and a box that spans the picture is
+    a layout change.  Empty when nothing shifted past :data:`BASELINE_CHANNEL_SPAN`.
+    """
+    region = delta.get("region") or {}
+    if not region.get("px"):
+        return "no pixel shifted past the channel span"
+    text = ("moved region [%d, %d, %d, %d]: %d px filling %.1f%% of a %dx%d box"
+            % (region["x0"], region["y0"], region["x1"], region["y1"], region["px"],
+               100.0 * float(region.get("fill") or 0.0), int(region.get("w") or 0),
+               int(region.get("h") or 0)))
+    if "grid" in str(delta.get("method") or ""):
+        text += " (box corners are sampled points, not exact edges)"
+    return text
+
+
 def compare_images(path_a: str, path_b: str, hud: dict = None) -> dict:
     """Difference statistics between two PNGs, as ``{mean_abs, shift_ratio, ...}``.
 
@@ -1009,15 +1045,25 @@ def compare_images(path_a: str, path_b: str, hud: dict = None) -> dict:
         out["method"] = "numpy full"
         out["sampled"] = kept
         out["mean_abs"] = round(float(delta[keep].mean()), 4)
-        out["shift_ratio"] = round(float(
-            (per_pixel[keep] > BASELINE_CHANNEL_SPAN).mean()), 6)
+        shifted = (per_pixel > BASELINE_CHANNEL_SPAN) & keep
+        out["shift_ratio"] = round(float(shifted.sum() / float(kept)), 6)
         out["max_abs"] = int(per_pixel[keep].max())
         out["masked"] = mask
+        ys, xs = np.nonzero(shifted)
+        region = {"px": int(len(xs))}
+        if len(xs):
+            x0, x1 = int(xs.min()), int(xs.max())
+            y0, y1 = int(ys.min()), int(ys.max())
+            region.update({"x0": x0, "y0": y0, "x1": x1, "y1": y1,
+                           "w": x1 - x0 + 1, "h": y1 - y0 + 1,
+                           "fill": len(xs) / float((x1 - x0 + 1) * (y1 - y0 + 1))})
+        out["region"] = region
         return out
     total = 0
     summed = 0
     moved = 0
     worst = 0
+    box = [width, height, -1, -1]
     step = max(1, int(BASELINE_FALLBACK_STRIDE))
     y = 0
     while y < height:
@@ -1038,6 +1084,14 @@ def compare_images(path_a: str, path_b: str, hud: dict = None) -> dict:
                     channel_max = delta
             if channel_max > BASELINE_CHANNEL_SPAN:
                 moved += 1
+                if x < box[0]:
+                    box[0] = x
+                if y < box[1]:
+                    box[1] = y
+                if x > box[2]:
+                    box[2] = x
+                if y > box[3]:
+                    box[3] = y
             if channel_max > worst:
                 worst = channel_max
             total += 1
@@ -1049,6 +1103,13 @@ def compare_images(path_a: str, path_b: str, hud: dict = None) -> dict:
     out["shift_ratio"] = round(moved / float(max(1, total)), 6)
     out["max_abs"] = int(worst)
     out["masked"] = mask
+    region = {"px": moved}
+    if moved:
+        region.update({"x0": box[0], "y0": box[1], "x1": box[2], "y1": box[3],
+                       "w": box[2] - box[0] + 1, "h": box[3] - box[1] + 1,
+                       "fill": moved / float(max(1, (box[2] - box[0] + 1)
+                                                 * (box[3] - box[1] + 1)))})
+    out["region"] = region
     return out
 
 
@@ -1927,6 +1988,8 @@ class Capture:
         if mask:
             line += ", frame-time row [%d, %d, %d, %d] excluded" % (
                 mask["x0"], mask["y0"], mask["x1"], mask["y1"])
+        if delta.get("region", {}).get("px"):
+            line += ", %s" % region_text(delta)
         return line
 
     def regrab_proof(self, step_id: str, widget, entry: dict,
@@ -2197,6 +2260,17 @@ class Capture:
             self.check("90 pixel baseline %s" % step_id, False, delta["error"])
             return
         record.update(delta)
+        # A file digest and a pixel delta are two different facts, and until now the lane could only
+        # state one of them.  The ``01_empty_viewport`` wobble measured since round 5 (mean_abs
+        # 0.0056, 0.0199 % shifted, worst channel 50) and the round-7 tier D ``09_material_editor``
+        # drift (mean_abs 0.1239, 0.2520 % shifted, worst channel 85) are different *kinds* of
+        # event -- one is a hairline repaint, the other a 42x42 widget that stopped painting -- and
+        # both read as "the picture moved" without the box and the digests.  Information only, never
+        # the gate, exactly as regrab_proof records its pair.
+        record["shot_sha256"] = _sha256_file(source)
+        record["reference_sha256"] = _sha256_file(target)
+        record["bytes_equal"] = bool(record["shot_sha256"]
+                                     and record["shot_sha256"] == record["reference_sha256"])
         ok = (float(delta["mean_abs"]) <= BASELINE_MAX_MEAN_ABS
               and float(delta["shift_ratio"]) <= BASELINE_MAX_SHIFT_RATIO)
         record["ok"] = ok
@@ -2221,6 +2295,10 @@ class Capture:
                                                             * int(delta["size"][1]))),
                           mask.get("text") or ""))
             state["masked"] = int(state.get("masked") or 0) + 1
+        if not ok:
+            # A failing picture has to say *where* it failed, or the reader has to decode two PNGs by
+            # hand to find out whether the lane caught a layout change or one blank widget.
+            detail += ", %s, bytes_equal %s" % (region_text(delta), record["bytes_equal"])
         self.check("90 pixel baseline %s" % step_id, ok, detail, drift=not ok)
         print("baseline %-30s %s  %s"
               % (step_id, "PASS" if ok else "FAIL", detail))
@@ -5787,6 +5865,62 @@ class Capture:
                    % moving["new_frames"])
 
     # --------------------------------------------------------------- step 9
+    def _thumb_state(self, editor) -> dict:
+        """What the two texture rows' chips hold right now, as the widget paints it.
+
+        Read from the labels themselves rather than from :data:`THUMB_WAIT_MS`'s assumption: a
+        ``QLabel`` whose pixmap is null is the picture the grab will freeze, whatever the model
+        says about the map it stores.
+        """
+        out = {}
+        for key, name in (("base_color_map", "bc_thumb"), ("normal_map", "normal_thumb")):
+            widget = getattr(editor, name, None)
+            if widget is None:
+                out[key] = {"widget": _ascii(name), "painted": False, "reason": "no such widget"}
+                continue
+            try:
+                pixmap = widget.pixmap()
+                tip = _ascii(str(widget.toolTip()))[:64]
+            except Exception as exc:
+                out[key] = {"widget": _ascii(name), "painted": False,
+                            "reason": _ascii("%s: %s" % (type(exc).__name__, exc))}
+                continue
+            if pixmap is None or pixmap.isNull():
+                out[key] = {"widget": _ascii(name), "painted": False, "tooltip": tip}
+            else:
+                out[key] = {"widget": _ascii(name), "painted": True,
+                            "size": [int(pixmap.width()), int(pixmap.height())]}
+        return out
+
+    def _thumbnail_proof(self, editor) -> dict:
+        """Wait out the decode before the panel is photographed, and record what it cost.
+
+        See :data:`THUMB_WAIT_MS`: this is the round-7 finding turned into a wait.  The frame the
+        lane freezes for ``09_material_editor`` contains two chips that arrive on a worker pool, so
+        without this the archive is a coin toss about timing -- and the archive already is, because
+        the id is in :data:`BASELINE_SUBSET`.  Informational by design: the run notes a chip that
+        stayed blank, and whether a blank chip is a product failure stays a contract question
+        (:data:`THUMB_WAIT_MS`'s "no picture yet" rule is documented in the panel itself), not
+        something this lane answers by asserting.
+        """
+        before = self._thumb_state(editor)
+        pending = [key for key, entry in before.items() if not entry.get("painted")]
+        started = time.monotonic()
+        if pending and self.deadline.left_s() > 0.5:
+            self.wait_for(lambda: all(bool((self._thumb_state(editor).get(key) or {})
+                                           .get("painted")) for key in pending),
+                          THUMB_WAIT_MS)
+        after = self._thumb_state(editor)
+        blank = [key for key, entry in after.items() if not entry.get("painted")]
+        waited_ms = round(1000.0 * (time.monotonic() - started), 1)
+        if blank:
+            self.note("material thumbnails still blank after %.0f ms: %r; the graded frame of "
+                      "09_material_editor shows an empty chip, so any archive of it photographs a "
+                      "decode that did not land" % (waited_ms, blank))
+        return {"blank_before_wait": pending, "waited_ms": waited_ms,
+                "blank_after_wait": blank, "ceiling_ms": THUMB_WAIT_MS,
+                "before": before, "after": after}
+
     def _shading_switch_proof(self, editor, index: int, rows: int) -> dict:
         """Flipping the shading switch has to move one row and no other.
 
@@ -5990,10 +6124,14 @@ class Capture:
                                           "error": "%s: %s" % (type(exc).__name__, exc)}
             self.settle(200.0)
             self.ensure_frame()
+        # Photograph the panel only after the decode door has been given its chance, and say in the
+        # record how long that took -- see _thumbnail_proof and THUMB_WAIT_MS.
+        state["thumbs"] = self._thumbnail_proof(editor)
         self.data("materials", state)
         self.shot("09_material_editor", editor, "widget", "material editor tab",
                   {"material_count": len(rows),
                    "alpha_clip": after_clip, "maps": applied,
+                   "thumbs": state["thumbs"]["after"],
                    "loaded_material": state["load_material"].get("model", "")})
         self.shot("09_materials_window", win, "widget",
                   "whole window on the material tab", {"index": index})
