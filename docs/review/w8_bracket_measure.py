@@ -77,7 +77,7 @@ def elide(text):
     """
     for native in (WORKSPACE.replace("/", os.sep), WORKSPACE):
         text = text.replace(native, "<WORKSPACE>")
-    text = re.sub(r"[A-Za-z]:[\\/]{1,2}[Uu]sers[\\/]{1,2}\w+", "<HOME>", text)
+    text = re.sub(r"[A-Za-z]:[\\/]{1,2}[Uu]sers[\\/]{1,2}\w*", "<HOME>", text)
     # an earlier capture of this driver elided only the drive-home prefix; re-eliding a log
     # that is already on disk must not leave the project path behind
     return text.replace("<HOME>/Desktop/Projects/PerLeafLab/ATreeViewer", "<WORKSPACE>")

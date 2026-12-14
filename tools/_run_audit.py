@@ -382,12 +382,14 @@ RED_BODY = (GREEN_BODY
                      "  TOTAL 294 pass, 2 fail, 0 error, 0 skip (0 blocked) in 64.12s of the 300s budget"))
 
 #: the round 7 shape, measured: three suites finished, one of them red, the guard fired in the
-#: fourth, and the finished work was thrown away on the way out.
+#: fourth, and the finished work was thrown away on the way out. The drive-home prefix the note
+#: line actually printed is written ``<HOME>/`` here, because ``tools/**`` is scanned by the very
+#: check this fixture is quoting; nothing else about the line was changed.
 TRUNCATED_BODY = """ATreeViewer self test
   running 16 suite(s) with a 50s budget
   suite test_cli_end_to_end          13563 ms   127 pass  0 fail  0 error  2 skip
   suite test_static_checks            5259 ms   17 pass  1 fail  0 error  0 skip
-      StaticCheckTest.test_no_machine_absolute_paths: docs/review/w5_dev4_shape_gap.py:25 C:/Users/
+      StaticCheckTest.test_no_machine_absolute_paths: docs/review/w5_dev4_shape_gap.py:25 <HOME>/
   suite test_core_format              3832 ms   192 pass  0 fail  0 error  0 skip
   BUDGET EXCEEDED: selftest budget 50.0s exceeded while running suite test_ui_app
 
@@ -406,7 +408,7 @@ TRUNCATED_BODY = """ATreeViewer self test
 TRUNCATED_CLEAN_BODY = TRUNCATED_BODY.replace(
     "  suite test_static_checks            5259 ms   17 pass  1 fail  0 error  0 skip\n"
     "      StaticCheckTest.test_no_machine_absolute_paths: "
-    "docs/review/w5_dev4_shape_gap.py:25 C:/Users/\n", "")
+    "docs/review/w5_dev4_shape_gap.py:25 <HOME>/\n", "")
 
 #: a completed run whose suites printed failures that the headline then dropped. Not measured this
 #: round; it is the shape the guard produces the moment a future runner keeps its partial results
