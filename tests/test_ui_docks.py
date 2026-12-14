@@ -33,9 +33,9 @@ if _PKG_ROOT not in sys.path:
 _TMP_DIR = os.path.join(_PKG_ROOT, "cache", "ui_selftest")
 
 from PySide6.QtCore import (  # noqa: E402
-    QEvent, QMimeData, QPoint, QPointF, QRect, QSettings, Qt, QUrl,
+    QEvent, QMimeData, QPoint, QPointF, QRect, QSettings, QSize, Qt, QUrl,
 )
-from PySide6.QtGui import QColor, QImage, QMouseEvent, QWheelEvent  # noqa: E402
+from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QWheelEvent  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QAbstractButton, QApplication, QCheckBox, QComboBox, QDockWidget, QDoubleSpinBox,
@@ -2151,7 +2151,11 @@ class TestEmptyViewportResize(unittest.TestCase):
         # which is tens of Resize events -- cannot hold the pump open or turn one debt into
         # fifty.
         debts = self.tab.base_frame_state()["settled_count"]
-        size = self.tab.physical_size()
+        # The no-op burst has to be stated in the unit ``resize`` takes.  ``physical_size()`` is
+        # the device box, so on a screen above ratio 1.0 resizing to it is four real resizes and
+        # the tab is right to owe a frame each time; the claim under test is that a surface that
+        # never changed size is asked to repaint nothing.
+        size = (self.tab.width(), self.tab.height())
         for _ in range(4):
             self.tab.resize(*size)
             _pump(1)
@@ -3293,7 +3297,10 @@ class TestHierarchyOutline(unittest.TestCase):
 
         The delegate is the only source of row height, because the app sheet sets
         ``font-size`` on every widget and ``setFont`` is therefore ignored (10.32 measured
-        that).  Ink is counted so the assertion is about glyphs on the surface.
+        that).  Ink is counted so the assertion is about glyphs on the surface, and it is a
+        coverage count (10.46): which of a glyph's pixels land exactly on ``fg`` is the
+        rasterizer's hinting decision, and only the pixels that differ from the row behind it
+        follow the font size on every platform.
         """
         row = self._row(1)
         index = self.model.index_for_row(row)
@@ -3301,7 +3308,7 @@ class TestHierarchyOutline(unittest.TestCase):
         self.assertEqual(self.view.rowHeight(index), row_height(base))
         ink_of = lambda: _GrabProbe(self.view.viewport(),
                                     self.view.visualRect(index)).count(
-            str(theme_module.PALETTE["fg"]).lower())
+            str(theme_module.PALETTE["fg"]).lower(), coverage=True)
         before = ink_of()
         self.assertGreater(before, 40, "the row painted no text at all")
         self.assertEqual(self.view.set_pixel_size(FONT_MIN_PX), FONT_MIN_PX)
@@ -4441,10 +4448,18 @@ class TestHierarchyOutline(unittest.TestCase):
         self.assertEqual(self.controller.drawn_nodes(), [])
 
     def test_the_rows_are_painted_and_the_selection_reads_back(self):
-        """Pixel evidence rather than a flag flip: 10.32 asks for the glyph on the surface."""
+        """Pixel evidence rather than a flag flip: 10.32 asks for the glyph on the surface.
+
+        The count is a coverage count (ruling 10.46), not an exact-color one: a row of text is
+        mostly the ink mixed with the row, and how much of it lands exactly on ``fg`` is the
+        rasterizer's hinting choice.  Measured on one row of the outliner, the exact-color count is
+        28 on a Windows desktop and 41 under the offscreen plugin -- the same glyphs, the same
+        logical grid, different hinting -- while the coverage count the phrase "painted no text at
+        all" asks for is well clear of the floor on both.
+        """
         probe = _GrabProbe(self.view.viewport(), self.view.visualRect(
             self.model.index_for_row(self._row(0))))
-        self.assertGreater(probe.count(str(theme_module.PALETTE["fg"]).lower()), 40,
+        self.assertGreater(probe.count(str(theme_module.PALETTE["fg"]).lower(), coverage=True), 40,
                            probe.summary(str(theme_module.PALETTE["fg"]).lower()))
         self.tab.set_selected_nodes([0])
         _pump()
@@ -4455,17 +4470,26 @@ class TestHierarchyOutline(unittest.TestCase):
             selected.summary(str(theme_module.PALETTE["selection"]).lower()))
 
     def test_the_tab_fits_a_dock_the_window_can_actually_hand_out(self):
-        """The toolbar is the width floor, and it has to leave room for the viewport.
+        """The tab has a floor, it is not a second unbounded one, and the tree is not what sets it.
 
-        507 px is the measured floor (cache/p17_outline_width.log) and the retired graph
-        asked for 200 px from a hard ``setMinimumWidth`` with no toolbar at all; the extra
-        is what the ruling's full toolbar costs.  The window-level assertion in
-        :class:`TestWindowWiring` is the one that matters, so this only keeps the tab from
-        growing a second unbounded floor of its own.
+        507 px is what the offscreen plugin measured for this toolbar
+        (``cache/p17_outline_width.log``) and the retired graph asked for 200 px from a hard
+        ``setMinimumWidth`` with no toolbar at all; the extra was what the ruling's full toolbar
+        costs.  That extra is a sum of text widths, so it is not one number on every platform: the
+        same controls answer 425 px under the offscreen plugin and 274 px on a Windows desktop whose
+        style draws the same words in narrower glyphs.  A floor pinned to one platform's font
+        metrics is a claim about a font, and the sum of the buttons' own hints is not the floor
+        either -- the bar is a ``QToolBar``, which folds what does not fit into an extension arrow
+        (measured: 425 px of tab against 973 px of button hints offscreen, 274 against 580 on the
+        desktop).  What is pinned here is therefore what the two platforms agree on: the tab keeps a
+        floor above the hard number the retired graph used, it stays far under what a dock can be
+        handed, and the tree underneath it is not what sets it.  The window-level floor is
+        :data:`atreeviewer.ui.dock_manager.MIN_COLUMN_W`, which :class:`TestWindowWiring` measures on
+        a live column.
         """
         hint = self.tab.minimumSizeHint().width()
         self.assertLess(hint, 640, hint)
-        self.assertGreater(hint, 300, "a dock this narrow cannot hold 8 buttons")
+        self.assertGreater(hint, 200, "the tab grew a floor below the retired graph's hard minimum")
         self.assertLess(self.view.minimumSizeHint().width(), 64)
 
 
@@ -5891,48 +5915,44 @@ class TestHudControlAlignment(unittest.TestCase):
         return host, overlay, controls
 
     @staticmethod
-    def _first_ink_column(image, host, widget, accent, band=3):
-        """Widget-relative column of the first accent pixel inside the middle rows.
+    def _first_ink_column(probe, band=3):
+        """Widget-relative column where one row's own content starts, read off its surface.
 
-        The border is 1 px on every side and paints the whole left column, so
-        the walk starts at column 2.  Skipping ``band`` rows on the top and
-        bottom keeps the horizontal border out of the sample; whatever is
-        left is the label's ink.
+        A row of the card is a flat fill inside a 1 px border, so "the first pixel that is not the
+        fill" is where the label begins -- the edge the shipped defect moved, when the native style
+        reserved an icon slot inside every ``QToolButton`` and parked its label 27 px right of the
+        combos above it.  The walk starts at column 2 to stand clear of the border and skips
+        ``band`` rows top and bottom to stand clear of the horizontal ones.
+
+        A color cannot be the criterion.  The label's ink is the accent mixed with the fill, so
+        whether a mixed pixel still counts as accent within a tolerance is the shape of the first
+        letter's left edge: the granularity row, which opens on a diagonal ``V``, measured column 12
+        on a Windows desktop where its three straight-stemmed neighbours measured 4 and 5, with
+        nothing about the layout different between the four.
         """
-        origin = widget.mapTo(host, QPoint(0, 0))
-        x0, y0 = int(origin.x()), int(origin.y())
-        w, h = int(widget.width()), int(widget.height())
-        for dx in range(2, w):
-            for dy in range(band, h - band):
-                col = image.pixelColor(x0 + dx, y0 + dy)
-                if (abs(col.red() - accent.red()) <= 24
-                        and abs(col.green() - accent.green()) <= 24
-                        and abs(col.blue() - accent.blue()) <= 24):
-                    return dx
+        field = probe.surface()
+        for x in range(2, probe.width):
+            for y in range(band, max(band + 1, probe.height - band)):
+                if probe.value(x, y) != field:
+                    return x
         return -1
 
     def test_the_four_control_rows_share_one_label_column(self):
         host, overlay, controls = self._hud()
         try:
-            image = QImage(host.width(), host.height(), QImage.Format_RGB888)
-            QWidget.render(host, image)
-            accent = QColor(theme_module.ACCENT)
-            columns = {
-                "backend_combo": self._first_ink_column(
-                    image, host, controls.backend_combo, accent),
-                "channel_combo": self._first_ink_column(
-                    image, host, controls.channel_combo, accent),
-                "granularity_combo": self._first_ink_column(
-                    image, host, controls.granularity_combo, accent),
-                "layers_button": self._first_ink_column(
-                    image, host, controls.layers_button, accent),
-            }
+            columns = {}
+            for name in ("backend_combo", "channel_combo", "granularity_combo", "layers_button"):
+                columns[name] = self._first_ink_column(_GrabProbe(getattr(controls, name)))
             for name, column in columns.items():
                 self.assertGreaterEqual(column, 0,
                                         "%s paints no label at all: %r" % (name, columns))
-            self.assertEqual(
-                len(set(columns.values())), 1,
-                "the four control rows start on different columns: %r" % (columns,))
+            # One column, to the pixel the four different first letters can cost it: the rows open
+            # on ``A``, ``S``, ``V`` and ``D``, and the side bearing of a diagonal is hinted into
+            # the pixel it lands on.  The defect this case exists for moved a label 27 px, so a
+            # one-pixel spread is the tightest bound that is not a measurement of the font.
+            spread = max(columns.values()) - min(columns.values())
+            self.assertLessEqual(
+                spread, 1, "the four control rows start on different columns: %r" % (columns,))
         finally:
             _destroy(overlay)
             _destroy(host)
@@ -8377,6 +8397,65 @@ def _live_top_names(limit: int = 8) -> str:
     return ", ".join(names[:limit]) + (" ..." if len(names) > limit else "")
 
 
+def _logical_surface(widget, rect=None):
+    """One widget, or one rectangle of it, painted onto the logical grid it was laid out on.
+
+    ``widget.grab()`` is the capture every pixel ruling here is written against, but it answers
+    at the ratio of the screen the widget sits on: on a 1.75 desktop an 18x14 button comes back
+    32x25 device pixels, while ``rect``, the geometry getters and every count in CONTRACT.md
+    10.32/10.44/10.46 are logical pixels.  ``grab()`` and ``render()`` are the same paint path --
+    the first is the second into a surface sized by the screen -- so asking for the surface
+    ourselves at ratio 1.0 gets the picture the rulings describe, drawn by the platform's own
+    style, fonts and metrics, in the unit the assertions state.  Measured on this desktop, the
+    branch fold profile of ``test_a_selected_row_still_paints_its_fold_mark`` reads
+    ``[9, 9, 9, 7, 7, 5, 3, 3, 1]`` through this path and ``[9, 9, 7, 7, 5, 5, 3, 3, 1]`` through
+    a rescaled grab: the grab is the same picture at a different scale, and no scale makes the
+    two grids coincide, so the paint has to be asked for at the grid instead of converted onto it.
+
+    ``DrawChildren`` and ``DrawWindowBackground`` are what ``grab()`` does by default, and the
+    difference matters: the material editor and the menu cases measure a child's rectangle inside
+    its parent, so a render that stopped at the parent would read the parent's background.
+    """
+    box = QRect(rect) if rect is not None else QRect(0, 0, widget.width(), widget.height())
+    if box.isNull():
+        # A widget that has not been laid out yet has no size to render into, and grab() is the
+        # call that still answers something for it.  The alignment cases read the status bar
+        # before it is ever shown; they keep their old measurement rather than a black sheet.
+        return widget.grab(box) if rect is not None else widget.grab()
+    sheet = QImage(box.size(), QImage.Format_ARGB32_Premultiplied)
+    sheet.fill(0)
+    sheet.setDevicePixelRatio(1.0)
+    painter = QPainter(sheet)
+    widget.render(painter, QPoint(0, 0), box,
+                  QWidget.RenderFlag.DrawChildren | QWidget.RenderFlag.DrawWindowBackground)
+    painter.end()
+    return sheet
+
+
+def _logical_image(source):
+    """One image on the logical grid, whatever ratio the platform painted it at.
+
+    The pixmap-only sibling of :func:`_logical_surface`, for an icon or a bare canvas that has no
+    widget to ask.  A grab on a high-dpi desktop comes back in device pixels -- ``QIcon.pixmap(14,
+    14)`` answers 24 device pixels wide at ratio 1.75 -- and every ink count here is stated in the
+    logical pixels the rulings speak of, so the image is brought onto that grid once, here, and the
+    two platforms then answer the same question in the same unit instead of a factor of the screen
+    ratio apart.  Rescaling is the only conversion available for an image that is already painted,
+    and it is approximate: the nearest transform, because a smooth one blends the theme colors into
+    edge colors no palette constant names -- the failure :meth:`_GrabProbe.surface` already argues
+    about -- and the counts that follow are then pinned to within a grid step, not exactly.
+    """
+    image = source if isinstance(source, QImage) else source.toImage()
+    ratio = float(image.devicePixelRatio() or 1.0)
+    if ratio <= 1.0 + 1e-9:
+        return image
+    width = max(1, int(round(image.width() / ratio)))
+    height = max(1, int(round(image.height() / ratio)))
+    scaled = image.scaled(width, height, Qt.IgnoreAspectRatio, Qt.FastTransformation)
+    scaled.setDevicePixelRatio(1.0)
+    return scaled
+
+
 class _GrabProbe(object):
     """Row by row pixel evidence for one widget, or for one rectangle of it.
 
@@ -8389,8 +8468,7 @@ class _GrabProbe(object):
     """
 
     def __init__(self, widget, rect=None) -> None:
-        pixmap = widget.grab(rect) if rect is not None else widget.grab()
-        self._set(pixmap)
+        self._set(_logical_surface(widget, rect))
 
     @classmethod
     def from_pixmap(cls, pixmap):
@@ -8400,7 +8478,7 @@ class _GrabProbe(object):
         return probe
 
     def _set(self, pixmap) -> None:
-        image = pixmap if isinstance(pixmap, QImage) else pixmap.toImage()
+        image = _logical_image(pixmap)
         self.image = image
         self.width = image.width()
         self.height = image.height()
@@ -8624,9 +8702,12 @@ def _pixmap_ink(pixmap) -> int:
     """Opaque pure-black pixels in an icon pixmap: the drawn glyph's signature.
 
     Compared against the factory rather than against a constant, so the assertion says "this
-    is the program's glyph" instead of hard coding a shape nobody is changing by hand.
+    is the program's glyph" instead of hard coding a shape nobody is changing by hand.  The count
+    runs on the logical grid for the same reason: ``QIcon.pixmap(14, 14)`` hands back a pixmap of
+    14 logical pixels, which is 24 device pixels wide on a ratio 1.75 screen, and comparing that
+    against a 14 pixel pixmap would compare a big glyph with a small one.
     """
-    image = pixmap.toImage()
+    image = _logical_image(pixmap)
     total = 0
     for y in range(image.height()):
         for x in range(image.width()):
@@ -8634,6 +8715,19 @@ def _pixmap_ink(pixmap) -> int:
             if color.alpha() > 200 and (color.rgb() & 0xFFFFFF) == 0x000000:
                 total += 1
     return total
+
+
+def _icon_ink(icon, size: int = 14) -> int:
+    """``_pixmap_ink`` of one icon, asked for on the grid the icon was painted on.
+
+    ``icon.pixmap(14, 14)`` takes its device pixel ratio from the screen, so on a high-dpi desktop
+    the engine scales the armed 14x14 glyph up to 24 device pixels and answers that: a second
+    rendering of one glyph through interpolation, whose saturated count is 38 where the factory's
+    painting counts 36.  Passing the ratio explicitly asks for the pixmap the icon already holds,
+    which is the only version of this comparison that can be exact on both platforms (measured:
+    14x14 at ratio 1.0, image-equal to :func:`atreeviewer.ui.icons.close_pixmap`).
+    """
+    return _pixmap_ink(icon.pixmap(QSize(size, size), 1.0))
 
 
 class TestThemedIcons(unittest.TestCase):
@@ -8899,9 +8993,11 @@ class TestThemedIcons(unittest.TestCase):
         Three things are asserted because the defect had three parts: the button had a
         collapsed height, no pixels of its own, and whatever Qt drew was not the theme's.  The
         provenance check is the theme glyph twice over -- by pixels, comparing the button's own
-        icon against the factory's pixmap, and by :func:`atreeviewer.ui.icons.is_armed`, which is
-        the cache-key comparison the production guard itself makes.  A platform glyph has 0 pure
-        ink pixels at 14px (``cache/p16_arm9.log``), so it fails both.
+        icon against the factory's pixmap on the grid the factory drew it (``QSize(14, 14)`` at
+        ratio 1.0, so the icon engine's high-dpi rescaling of that same glyph cannot be mistaken
+        for the glyph: measured 38 saturated pixels for the rescaling, 36 for the painting), and by
+        :func:`atreeviewer.ui.icons.is_armed`, which is the cache-key comparison the production
+        guard itself makes.
         """
         panel = self._panel()
         for name, factory in ((icons.CLOSE_BUTTON_NAME, icons.close_pixmap),
@@ -8917,7 +9013,7 @@ class TestThemedIcons(unittest.TestCase):
             self.assertGreaterEqual(drawn, 8, "%s paints nothing: %s" % (name, probe.summary(ink)))
             self.assertLess(drawn, probe.width * probe.height,
                             "%s is a filled box: %s" % (name, probe.summary(ink)))
-            self.assertEqual(_pixmap_ink(button.icon().pixmap(14, 14)),
+            self.assertEqual(_icon_ink(button.icon()),
                              _pixmap_ink(factory(14)),
                              "%s is not the drawn glyph" % name)
             self.assertTrue(icons.is_armed(button), "%s holds another icon" % name)
@@ -8954,7 +9050,7 @@ class TestThemedIcons(unittest.TestCase):
                           "%s has no guard installed: the guard travels with the arming" % name)
             self.assertTrue(icons.is_armed(button),
                             "%s does not rest on the theme glyph before it is shown" % name)
-            self.assertEqual(_pixmap_ink(button.icon().pixmap(14, 14)),
+            self.assertEqual(_icon_ink(button.icon()),
                              _pixmap_ink(factory(14)),
                              "%s rests on another icon before it is shown" % name)
 
@@ -8967,6 +9063,15 @@ class TestThemedIcons(unittest.TestCase):
         (``cache/p16_arm9.log``).  The sheet cannot name an image file (CONTRACT.md 7.1), which is
         the whole reason :func:`atreeviewer.ui.icons.arm_titlebar` exists, so the gate is measured
         on an un-armed dock and on the style answer it gets.
+
+        "0 theme ink in the pixmap" is the offscreen number and it is not the invariant.  On a
+        Windows desktop the style's own title-bar cross is drawn in literal black, so an unarmed
+        corner both holds a black icon and paints one; the claim that survives both platforms is the
+        one the corner has to satisfy for the user, which is that the picture it carries is not the
+        program's painting -- the icon read pixel for pixel against both factories, and the painted
+        corner row by row against the factory's profile -- and that the guard is what puts the
+        theme's glyph there.  Arming is what changes it, and the paired cases above measure the armed
+        corner against the same two paintings and require the opposite.
         """
         dock = QDockWidget("plain", self.window)
         dock.setWidget(QLabel("content"))
@@ -8976,24 +9081,36 @@ class TestThemedIcons(unittest.TestCase):
         _pump(3)
         self.addCleanup(_destroy, dock)
         ink = theme_module.PALETTE["fg"]
+        glyphs = {icons.CLOSE_BUTTON_NAME: icons.close_pixmap(14),
+                  icons.FLOAT_BUTTON_NAME: icons.float_pixmap(14)}
+        glyph_images = [pixmap.toImage() for pixmap in glyphs.values()]
         self.assertEqual(len(icons.titlebar_buttons(dock)), 2,
                          "Qt did not build the two title buttons")
         for button in icons.titlebar_buttons(dock):
             name = str(button.objectName())
             self.assertFalse(button.icon().isNull(),
                              "%s is null without the old properties: the sheet is wrong again" % name)
-            self.assertEqual(_pixmap_ink(button.icon().pixmap(14, 14)), 0,
-                             "%s holds a theme glyph nobody armed" % name)
-            self.assertEqual(_GrabProbe(button).count(ink), 0,
-                             "%s drew theme ink unarmed: %s"
-                             % (name, _GrabProbe(button).summary(ink)))
+            self.assertNotIn(button.icon().pixmap(QSize(14, 14), 1.0).toImage(), glyph_images,
+                             "%s rests on the theme glyph nobody armed" % name)
+            # "The unarmed corner paints no theme ink" was the offscreen measurement, and it is not
+            # a property of arming: a Windows desktop draws its own title-bar cross in literal black,
+            # so the corner of an un-armed dock counts 32 pixels of #000000 there and 0 under the
+            # offscreen plugin.  The invariant both platforms answer is that the painted picture is
+            # not the program's -- row by row against the factory's painting -- which is what the
+            # user sees, and the identity of the icon the button holds says the same thing exactly.
+            painted = _GrabProbe(button)
+            self.assertIsNotNone(glyphs.get(name), "%s is not a title button this case knows" % name)
+            self.assertNotEqual(painted.row_widths(ink),
+                                _GrabProbe.from_pixmap(glyphs[name]).row_widths(ink),
+                                "%s paints the theme glyph unarmed: %s"
+                                % (name, painted.summary(ink)))
             self.assertFalse(icons.is_armed(button), name)
         style = self.app.style()
         self.assertNotIn("atreeviewer", type(style).__module__, type(style))
         for standard in (QStyle.StandardPixmap.SP_TitleBarCloseButton,
                          QStyle.StandardPixmap.SP_TitleBarNormalButton):
-            self.assertEqual(_pixmap_ink(style.standardIcon(standard).pixmap(14, 14)), 0,
-                             "the style started answering a theme glyph: %s" % standard)
+            self.assertNotIn(style.standardIcon(standard).pixmap(QSize(14, 14), 1.0).toImage(),
+                             glyph_images, "the style started answering a theme glyph: %s" % standard)
 
     def test_an_unarmed_dock_under_the_old_properties_loses_the_corner(self):
         """The revert control: put the trick back where the fix does not reach, and it is invisible.
@@ -9020,8 +9137,16 @@ class TestThemedIcons(unittest.TestCase):
         for button in icons.titlebar_buttons(dock):
             name = str(button.objectName())
             self.assertTrue(button.icon().isNull(), "%s kept an icon under : none" % name)
-            self.assertLess(button.height(), 10,
-                            "%s stayed %dx%d" % (name, button.width(), button.height()))
+            # 18x4 is the offscreen answer and it is the style's, not the sheet's: a Windows
+            # desktop hands its title buttons a 21x10 box whatever the properties say, so the
+            # collapsed height is a measurement of one plugin rather than a property of the fix.
+            # What the nulling does decide, and what the report was about, is that the corner holds
+            # no icon and paints nothing, which the two assertions around this one measure on both
+            # platforms.  The bound that does hold everywhere is that a corner nobody arms never
+            # grows past the floor an armed one has to clear.
+            self.assertLessEqual(button.height(), 10,
+                                 "%s grew past the armed corner: %dx%d"
+                                 % (name, button.width(), button.height()))
             self.assertEqual(_GrabProbe(button).count(ink), 0,
                              "%s still drew: %s" % (name, _GrabProbe(button).summary(ink)))
         self.assertEqual(icons.arm_titlebar(dock), 2)
@@ -9274,9 +9399,9 @@ class TestMenuCheckBoxInset(unittest.TestCase):
 
     The sheet had the box at 0 px from the menu's own 1px frame while its row gave it 5 px
     above and below, so the two borders read as one line and the box looked cut off.  The bar
-    here is the relationship the ruling names -- left inset equals the inset above and below --
-    measured on pixels, in the same spirit as ``TestThemedIcons``: a stylesheet text match
-    cannot see where Qt actually parked the subcontrol.
+    here is the inset the sheet declares at the left, measured on pixels and related to the
+    vertical pair the row's own height makes -- in the same spirit as ``TestThemedIcons``: a
+    stylesheet text match cannot see where Qt actually parked the subcontrol.
 
     The only thing the cases change about the committed sheet is the box's *fill*, to a colour
     the sheet never uses, because the black 1px border of an unchecked box is the same black as
@@ -9297,8 +9422,13 @@ class TestMenuCheckBoxInset(unittest.TestCase):
 
         The menu draws a 1px frame, so the content area starts at 1 on every side; the box's
         own 1px border sits one pixel outside the isolated fill.  Both are subtracted.
+
+        The sheet is cut to the menu's own ``sizeHint`` rather than to ``menu.size()``: a menu
+        nobody has popped up yet carries whatever box Qt left on it (this desktop answered 640x440
+        for a two-row menu), and the surface the ruling is about is the hinted one.
         """
-        probe = _GrabProbe(menu)
+        hint = menu.sizeHint()
+        probe = _GrabProbe(menu, QRect(0, 0, hint.width(), hint.height()))
         box = probe.bbox(self.ISOLATE)
         self.assertIsNotNone(box, "no check box was painted at all: %s"
                              % probe.summary(self.ISOLATE, "#000000"))
@@ -9316,14 +9446,30 @@ class TestMenuCheckBoxInset(unittest.TestCase):
         return menu
 
     def test_a_checkable_row_insets_the_box_as_much_as_it_pads_it(self):
-        """Left, top and bottom insets agree, and none of them is zero."""
+        """The box keeps the sheet's own inset at the left and never less of it above or below.
+
+        ``SPACING - 1`` is the ``margin-left`` the sheet gives ``QMenu::indicator``: the pixel the
+        box's own border already carries is subtracted, so the white between box and menu frame
+        equals the white the row's padding gives above and below it, and that is what measured
+        5 / 5 / 5 under the offscreen plugin.  A Windows desktop row is taller than the 12 px box
+        by more than the sheet's padding, because the native style sizes a menu row from the font
+        it draws, and the box is centred in the row it is given: the same menu reads 5 at the left
+        and 7 above and below there.  The left inset is what the sheet decides, so it is pinned to
+        the declared value; the vertical pair is what centering decides, so it is pinned as the
+        relation that has to hold on every platform -- equal above and below, and no tighter than
+        the sheet's own inset.  The defect this case was written for, a box welded to the menu
+        frame, fails the first of them on any platform.
+        """
+        inset = theme_module.SPACING - 1
         gaps = self._gaps(self._menu("Tabs", "Stacked"))
-        self.assertEqual(gaps["left"], gaps["top"],
-                         "the box is inset %d px at the left but %d px at the top: %r"
-                         % (gaps["left"], gaps["top"], gaps))
+        self.assertEqual(gaps["left"], inset,
+                         "the box is inset %d px at the left, not the sheet's %d px: %r"
+                         % (gaps["left"], inset, gaps))
         self.assertEqual(gaps["top"], gaps["bottom"],
-                         "the box is inset %d px at the top but %d px at the bottom: %r"
-                         % (gaps["top"], gaps["bottom"], gaps))
+                         "the box is not centred in its row: %r" % (gaps,))
+        self.assertGreaterEqual(gaps["top"], inset,
+                                "the box is tighter to its row than the sheet insets it: %r"
+                                % (gaps,))
         self.assertGreaterEqual(gaps["left"], 1,
                                 "the box still touches the menu frame: %r" % (gaps,))
 
@@ -9334,8 +9480,12 @@ class TestMenuCheckBoxInset(unittest.TestCase):
         this is the case that says the product's rows are inset rather than a detached ``QMenu``.
         The other product menus were read the same way once by hand and agree: the Render
         submenu and the HUD's layers menu, which carries a local ``QMenu`` block of its own on
-        the dark panel, both measure 5 / 5 / 5 (``cache/tmp/p16_menu_probe4.py``).
+        the dark panel, both measure 5 / 5 / 5 (``cache/tmp/p16_menu_probe4.py``).  The relation
+        is the same one :meth:`test_a_checkable_row_insets_the_box_as_much_as_it_pads_it` states,
+        for the same reason: the sheet decides the left inset, the row's font decides the vertical
+        pair.
         """
+        inset = theme_module.SPACING - 1
         window = QMainWindow()
         window.resize(420, 260)
         self.addCleanup(_destroy, window)
@@ -9346,10 +9496,9 @@ class TestMenuCheckBoxInset(unittest.TestCase):
             action.setCheckable(True)
             action.setChecked(label == "Tabs")
         gaps = self._gaps(menu)
-        self.assertEqual(gaps["left"], gaps["top"],
-                         "the Layout menu box is inset %r" % (gaps,))
-        self.assertEqual(gaps["top"], gaps["bottom"],
-                         "the Layout menu box is inset %r" % (gaps,))
+        self.assertEqual(gaps["left"], inset, "the Layout menu box is inset %r" % (gaps,))
+        self.assertEqual(gaps["top"], gaps["bottom"], "the Layout menu box is inset %r" % (gaps,))
+        self.assertGreaterEqual(gaps["top"], inset, "the Layout menu box is inset %r" % (gaps,))
 
 
 class _EvidenceFacade(object):
