@@ -43,19 +43,70 @@ precisely so that they do not live only there).
 | `724b55f` | 2026-12-14 04:41 | 1170 pass 10 skip | 45.93 | 50 | 0 | dev8, run 3 | 1.28x start / **1.84x end, above the 1.60 band** |
 | `main @ 724b55f` | round 6 brief | not stated | 57.73 | 50 | 3 | lead, reported | not stated |
 | `main @ 724b55f` | round 6 brief | 4 pass 0 fail | 64.78 | 50 | 3 | lead, reported | not stated |
-| `e11385d` | this round | see 3a | see 3a | 50 | see 3a | dev8 | see 3a |
+| `e11385d` | 2026-12-14 04:54:00 | aborted: `4 pass 0 fail` | 55.68 | 50 | **3** | dev8 | 1.40x / 1.56x, both inside 1.60 |
+| `e11385d` | 2026-12-14 04:54:57 | aborted: `4 pass 0 fail` | 52.41 | 50 | **3** | dev8 | 1.50x / 1.47x, both inside 1.60 |
+| `e11385d` | 2026-12-14 04:55:53 | aborted: `4 pass 0 fail` | 52.38 | 50 | **3** | dev8 | 1.38x / 1.57x, both inside 1.60 |
+| `e11385d` | 2026-12-14 04:59:40 | 1169 pass **1 fail** 10 skip | 47.92 | 70 (`--budget`) | **1** | dev8 | 1.27x / 1.34x, both inside 1.60 |
+| `e11385d` | 2026-12-14 05:00:33 | 1169 pass **1 fail** 10 skip | 49.25 | 70 (`--budget`) | **1** | dev8 | 1.46x / **1.78x end above band** |
+| `724b55f` | 2026-12-14 05:01:50 | 1170 pass 0 fail 10 skip | 51.32 | 70 (`--budget`) | 0 | dev8, A/B | **1.66x / 1.79x, both above band** |
+| `724b55f` | 2026-12-14 05:02:51 | 1170 pass 0 fail 10 skip | 57.08 | 70 (`--budget`) | 0 | dev8, A/B | **1.64x start above band** / 1.40x |
 
-Three things in that table are load-bearing.  The three runs I own finish between 45.93 s and 49.05 s,
-so the worst fully-quiet finish is 49.05 s and the guard clears it by 0.95 s -- the margin is real but
-it is inside a second, which is not a signal.  The fastest of my runs is the one whose end sample left
-the quiet band, so the 45.93 s figure is *not* the clean-machine number and must not be quoted as one.
-And the two exit-3 reports are not reproducible on this tree from this worktree; section 8 keeps them
-as reported.
+Four things in that table are load-bearing.
 
-## 3a. Re-measured on the round-6 base
+1. **The delivered tier does not finish green on the round-6 base.**  Under its own 50 s guard it
+   aborted all three times (`BUDGET EXCEEDED: selftest budget 50.0s exceeded while running suite
+   test_ui_docks`, exit 3), and when the clock is lifted the run still exits **1**: the item row reads
+   `StaticCheckTest.test_no_machine_absolute_paths ... ['docs/review/w5_dev4_range_law.py:24 C:/Users/',
+   'docs/review/w5_dev4_replica_stability.txt:13 C:/Users/', 'docs/review/w5_dev4_shape_gap.py:25
+   C:/Users/'] is not false`.  All three files arrived in `e11385d`, the recovery commit, and the rule
+   that refuses them is `tests/test_static_checks.py:test_no_machine_absolute_paths` (`:400`).  The
+   budget question is therefore second in line: this tier is red before it is slow, and the fix belongs
+   to whoever owns the recovered files, not to dev5.
+2. **The guard sits inside the tier's own finished spread.**  Five runs of one command at two adjacent
+   commits finished or aborted between 47.92 s and 57.08 s.  Three of the five crossed 50 s while two
+   did not, and the ones that crossed were not the ones whose load witness said the machine was busy.
+   That is precisely the condition 10.8 cites when it moved the guard from 45 s to 50 s: "a guard that
+   sits below the tier's own finished spread reports a clock and not a regression".
+3. **The A/B does not attribute the overrun to `e11385d`'s nine files, and it does not clear them
+   either.**  The two A/B rows were taken six minutes after the `e11385d` raised-guard runs, on the same
+   desktop, and both were slower (51.32 s, 57.08 s) while both were also labelled by their own witness as
+   a loaded machine -- so they are not a clean control.  Restricting the comparison to runs whose pair sat
+   inside the 1.60 band: `724b55f` finished at 47.10 s and 49.05 s, `e11385d` finished at 47.92 s and
+   aborted at 52.38, 52.41 and 55.68 s.  Four in-band observations of the delivered tier at the new base
+   and three of them crossed 50 s; two at the old base and neither did.  That is a real signal and a
+   sample of four, which is not enough to bill `e11385d` for it: its only mechanism is the file walks in
+   `test_static_checks` and `test_gates_wired` over 1202 added lines, and the drift between my own runs
+   25 minutes apart at one commit is larger than that.
+4. **The quiet band does not resolve this.**  The 52.38 s and 52.41 s aborts both printed a pair inside
+   the 1.60 band, and the 47.92 s finish printed a pair inside it too, yet the two measurements differ by
+   more than four seconds.  The band says "not overloaded", not "comparable", so a clause that reads
+   "both runs were quiet, therefore the tree moved" is not sound at this resolution -- the burst medians
+   (1.972 ms to 2.924 ms at the start of the same commit) move more than the ratio does.  Section 7's
+   evidence clause therefore asks for the pair *and* the medians *and* the per-suite table.
 
-Appended after the `e11385d` runs landed; section 4 keeps the `724b55f` decomposition because that is
-where the per-suite table was transcribed.
+## 3a. The same decomposition on the round-6 base
+
+From `cache/tmp/dev8/e11385d_raised_run1.txt` (`py -X utf8 tests/selftest.py --budget 70`, 04:59:40Z,
+1169 pass / 1 fail / 10 skip, 47.92 s, pair 1.27x -> 1.34x).  The `1 fail` is the absolute-path case of
+section 3, not a timing artefact, and it costs 59.3 ms of the 3243 ms `test_static_checks` line.
+
+| group | measured | 10.8 slice | overrun |
+| --- | --- | --- | --- |
+| core = `test_core_format` 2483 + `test_format_synthetic` 84 + `test_channels_synthetic` 126 + `test_material_columns` 1249 | 3.94 | 4 | -0.06 |
+| render = `test_render_channels` 3737 + `test_render_debug` 1040 + `test_render_voxel` 535 | 5.31 | 4 | **+1.31** |
+| ui = `test_ui_app` 7418 + `test_ui_docks` 8766 | 16.18 | 11 | **+5.18** |
+| ui with `test_ui_warmup` 403 added | 16.59 | 11 | **+5.59** |
+| cli = `test_cli_end_to_end` 13375 + `test_cli_empty_session` 18 + `test_cli_vram_pressure` 2235 | 15.63 | 20 | -4.37 |
+| static = `test_static_checks` 3243 + `test_static_rules` 1707 | 4.95 | 3 | **+1.95** |
+| `test_gates_wired` 1081 | 1.08 | none | **+1.08 unbudgeted** |
+| steps, i.e. wall not attributed to a suite | 0.42 | 3 | -2.58 |
+| **sum (ui without warmup)** | **47.92** | **45** | **+2.92** |
+
+The shape is unchanged from `724b55f`: ui is over by about 5 s, static by about 2 s, render by about
+1.5 s, `test_gates_wired` is unbudgeted at about 1.1 s, and the cli slice carries about 4.4 s of slack it
+was never asked to carry.  In other words the delivered tier is not four seconds over a correct budget;
+it is a correct total badly distributed over six groups, and the guard happens to fall inside the noise
+of that distribution.
 
 ## 4. Where the delivered 47-49 s goes, measured per suite
 
@@ -143,38 +194,71 @@ delivered tier is unmeasured or does not exist.  On this tree the ledger does ho
 records 64.27 s against 120.0.  Any claim of the form "the tier ledger admits there is no delivered
 tier" must therefore name which of the four paths printed it, or it is unfalsifiable.
 
+Two more behaviours of the same machinery were measured on this base and both matter to anyone reading a
+ledger line rather than a log:
+
+* **A stopped run hides a case failure behind its own headline.**  All three aborts printed
+  `TOTAL 4 pass, 0 fail, 0 error, 0 skip (0 blocked)` while the suite table eleven lines earlier printed
+  `suite test_static_checks 3243 ms 17 pass 1 fail`.  The guard aborts before the item table is built, so
+  the `TOTAL` counts only the `steps` rows -- README's phase-16 section documents the same masking for the
+  `4 pass` runs.  Read a stopped tier from its `suite` lines, never from its `TOTAL` line.
+* **A raised-guard run writes the default tier anyway, and only the note distinguishes it.**  The
+  `--budget 70` run recorded `default 47.92 s ... under a raised --budget 70.00 rather than the tier
+  guard 50`, and the ledger entry carries `"budget_s": 70.0` where the honest entry carries `50.0`.  This
+  worktree's ledger now ends with `default 57.08 budget_s 70.0 2026-12-14T05:02:51Z` -- a number 7.08 s
+  past the guard it never answered to, sitting in the field a later reader treats as the delivered tier.
+  That is the printed consequence 10.8's closing paragraph describes, and it is why quoting "the ledger
+  says the default tier is X" has to quote `budget_s` with it.
+
 ## 7. The decision rule, for both outcomes
 
 dev5 is shrinking the tier under the same 50 s guard and under the same prohibition on editing the
 guard.  This round presumes neither outcome; the rule below is what each outcome requires, and it is
 written so nobody has to invent a rationale afterwards.
 
+**Case 0, which is the state of the base.**  Before either case is argued, the delivered tier has to
+*finish*: `py -X utf8 tests/selftest.py` exits 1 on `e11385d` because three recovered audit files carry a
+machine-absolute path (`docs/review/w5_dev4_range_law.py` 24, `docs/review/w5_dev4_replica_stability.txt`
+13, `docs/review/w5_dev4_shape_gap.py` 25), which `test_no_machine_absolute_paths` refuses.  A budget
+discussion built on a red tier is moot, the fix is a two-line change in dev4's own files, and it is not
+dev5's suite to trim.  Until it lands, every "the tier costs N seconds" claim must name whether it came
+from the `TOTAL` line (which the abort masks) or from the suite lines.
+
 **Case A -- dev5 brings the delivered tier back under 50 s on a quiet machine.**  Then record it, do
 not "fix" the stale prose by deleting it.  10.8 gains a dated re-cut paragraph stating the commit, the
-command, the finished spread of at least two runs, the load-witness pair of each, and a slice table
-whose every slice is at or above its highest observed group value -- which is 10.8's own standing rule
-and the one the current table breaks.  The guard stays 50.0.  The README's 45 s sentences are corrected
-to the 50 s guard and the 60 s ceiling (they are false on merged main today: `README.md:894` and the
-two sentences at `:926` and `:929` still describe a 45 s guard, while `bfb4261` moved it and
-`test_static_rules.py` pins 50).  No `--budget` default is introduced, per 10.30.
+command, the finished spread of at least two runs, the load-witness pair of each with its burst medians,
+and a slice table whose every slice is at or above its highest observed group value -- which is 10.8's own
+standing rule and the one the current table breaks.  The guard stays 50.0.  The README's present-tense 45 s
+sentences are corrected to the 50 s guard and the 60 s ceiling (they are false on merged main today: the
+`--full` paragraph, the two sentences in the load-witness paragraph, the `test_the_guard_and_the_exit_codes_are_untouched`
+sentence, and the slice paragraph that says the four slices sum "to the 45 s the default tier guards",
+while `test_static_rules.py:LoadWitnessWiringTest` pins 50).  No `--budget` default is introduced, per
+10.30.
 
 **Case B -- dev5 cannot get the tier under 50 s, and the tier's own quiet-machine spread straddles the
-guard.**  Then the guard is the thing that is wrong, and it may be re-based only on evidence:
+guard.**  This is what the base measures today: of the four in-band observations of `e11385d`, three
+crossed 50 s and the fourth finished at 47.92 s.  It is *not yet* grounds to move anything, because a
+tier that is red exits 1 before the clock is decided.  Should it become the state of a green tier, the
+guard may be re-based only on evidence:
 
 1. at least two runs of `py -X utf8 tests/selftest.py` on the candidate commit whose load-witness *pair*
-   is inside the 1.60 quiet band, both finishing above 50 s -- a single overrun, or an overrun whose end
-   sample is outside the band, is a loaded machine and re-bases nothing;
-2. a per-suite table showing which group moved and by how much, since a re-base that does not name the
+   is inside the 1.60 quiet band **and whose burst medians agree to within about 10%**, both finishing
+   above 50 s -- a single overrun, or an overrun whose end sample is outside the band, is a loaded machine
+   and re-bases nothing, and section 3's measurements show the ratio alone cannot separate a 47.92 s run
+   from a 52.38 s one;
+2. one run of the same commit under a `--budget` high enough to finish, so the evidence quotes a *finished*
+   tier rather than a truncated prefix, with its `guard_note` line printed beside it;
+3. a per-suite table showing which group moved and by how much, since a re-base that does not name the
    group is a budget increase wearing a measurement's clothes;
-3. the slices re-cut to the new observed maxima *before* the guard moves, because 10.8's principle is
+4. the slices re-cut to the new observed maxima *before* the guard moves, because 10.8's principle is
    "every slice at or above its highest observed value, so a slice overrun is a signal" -- on today's
    tree that alone accounts for 10.7 s of the 4.05 s overrun, and a slice re-cut may not raise the total
    above the new guard;
-4. the user's 60 s ceiling untouched, and the new guard strictly below it, which is what
+5. the user's 60 s ceiling untouched, and the new guard strictly below it, which is what
    `test_the_guard_and_the_exit_codes_are_untouched` pins;
-5. the assertion count, the case list and the five exit codes untouched -- the guard moves so the tier
+6. the assertion count, the case list and the five exit codes untouched -- the guard moves so the tier
    can keep its assertions, never so it can drop them;
-6. **signer: the lead.**  A guard re-base is the one budget act this project has never taken on a
+7. **signer: the lead.**  A guard re-base is the one budget act this project has never taken on a
    member's own authority (`bfb4261` was made "on the user's instruction after wave A"), and 10.30
    already put "raising the guard" outside a run's own discretion.  dev8 and dev5 both file the evidence;
    the lead decides, and the decision is recorded in 10.8 the way the 50 s move was.
@@ -187,13 +271,17 @@ that is the only part of the budget a reader can check without a machine.
 
 ## 8. Reports I could not reproduce
 
-- **57.73 s and 64.78 s exit 3 on merged main, from the round-6 brief.**  Three runs of the same command
-  on the same tree from `worktrees/dev8` finished at 45.93, 47.10 and 49.05 s, exit 0.  64.78 s is 15 s
-  past the guard, which is a different machine's load or a different tree, and the brief's own second
-  line ("TOTAL 4 pass, 0 fail ... in 64.78s") reads like a filtered or partially-recorded run rather
-  than the delivered tier's 1170 cases.  Recorded as reported, not reproduced.  Anyone who needs this
-  claim load-bearing should paste the run's load-witness pair, because that pair is exactly what
-  distinguishes a slow machine from a slow tier.
+- **64.78 s exit 3 on merged main, from the round-6 brief.**  The *shape* is reproduced and the magnitude
+  is not.  Three runs of `py -X utf8 tests/selftest.py` on the round-6 base `e11385d` from this worktree
+  aborted at 55.68, 52.41 and 52.38 s with exit 3 and the same `TOTAL 4 pass, 0 fail` line, so the brief's
+  report is not a different tree and not a filtered run -- it is the delivered guard tripping.  64.78 s is
+  14 s past my worst abort and I have no observation of it, and the brief's other figure (57.73 s) sits
+  just above my worst, so I record the two magnitudes as reported-not-reproduced while treating the exit
+  code and the masked summary as measured here.  Three earlier runs of `724b55f`, the commit the previous
+  round was cut against, finished at 45.93, 47.10 and 49.05 s exit 0 -- that pair of bases is the reason
+  the brief and my measurements disagree by seven seconds and the same exit code is not the same event.
+  Anyone who needs the exact magnitude load-bearing should paste the run's load-witness pair, because that
+  pair is exactly what distinguishes a slow machine from a slow tier.
 - **49.26 s / 1161 cases at `2e39fa7`, from dev7's `docs/review/w5_baseline.md`.**  I did not run that
   commit.  Note while quoting it: the same log prints "of the 180s budget" and "of the 300s budget"
   beside commands that are the shipped tiers, and no shipped guard is 180 s or 300 s (50/50/120, pinned)
@@ -206,4 +294,5 @@ that is the only part of the budget a reader can check without a machine.
 | --- | --- | --- |
 | dev5 | the tier back inside 50 s, or the two-run + per-suite evidence of 7.B | `py -X utf8 tests/selftest.py` exit 0 |
 | dev8 (this round) | 10.8's stale prose corrected to measured reality, the README's 45 s sentences, the anchor defects in the manuals it owns, and this record | `py -X utf8 docs/review/check_anchors.py` exit 0 on the files it owns |
+| dev4 | the three recovered files the base is red on: `docs/review/w5_dev4_range_law.py:24`, `w5_dev4_replica_stability.txt:13`, `w5_dev4_shape_gap.py:25` each carry a `C:/Users/` literal that `StaticCheckTest.test_no_machine_absolute_paths` refuses, and the same scripts import a module (`dev4_w6_census`) that the recovery commit did not deliver | `py -X utf8 tests/selftest.py static` exit 0 |
 | lead | the signer for a guard re-base, and the ruling on whether ui or static gets trimmed | -- |
