@@ -223,6 +223,67 @@ high-dpi screen, and every "0 fail" the UI tiers ever reported (including the 11
 `2e39fa7`) is a statement about that machine.  The close-out's finding A2 -- a guard-aborted run
 printing `TOTAL 4 pass, 0 fail` -- then hid even the runs that did export the platform.
 
-## 6. Fix
+## 6. The bisect that was asked for, run and recorded
+
+The range was bisected anyway, with a scripted predicate so git drove the steps rather than
+guesswork.  `cache/w8_pred.sh` (gitignored scratch, listed here) runs the docks suite with the
+desktop platform exported and maps selftest's own exit codes onto bisect's:
+
+```
+#!/bin/sh
+export QT_QPA_PLATFORM=windows
+export ATREEVIEWER_ASSETS="<the shipped asset root>"
+py tests/selftest.py --quiet --budget 150 --suite ui_docks > cache/w8_bisect_run.log 2>&1
+rc=$?
+if [ "$rc" = "1" ]; then exit 1; fi     # failures observed -> bad
+if [ "$rc" = "0" ]; then exit 0; fi     # clean -> good
+exit 125                                  # harness or guard abort -> untestable
+```
+
+```
+git bisect start e11385d 2e39fa7
+# bad: 3f2977d merge dev/2-w6: round-5 close-out
+# bad: e019c01 facade: cite the tie figures to the table row that holds them
+# bad: 5788bb8 facade: correct the tie figure to the shipped bake
+# bad: 8a61f74 facade: name the LOD counter by what it counts (NAMING A42)
+# first bad commit: [8a61f7473ec72850201f7a3707bfd195461a5403] facade: name the LOD counter by what it counts (NAMING A42)
+bisect found first bad commit
+  suite test_ui_docks                22340 ms   260 pass  15 fail  0 error  0 skip
+  TOTAL 265 pass, 15 fail, 0 error, 0 skip (0 blocked) in 22.89s of the 150s budget
+```
+
+Four of the five tested commits are doc or comment commits (`e019c01`, `5788bb8`, `8a61f74` touch
+`atreeviewer/ui/facade.py` prose and one in-source rename of a loop variable in the fake controller;
+`3f2977d` is a merge of `tools/_rename.py`), and `git bisect` reports the boundary at the first of
+them -- the direct child of the declared good anchor -- because every commit in the range tests
+bad.  That is the signature of a false anchor, not of an introducing commit, and it is why the
+anchor was measured by hand in section 4: `2e39fa7` itself returns 16 docks failures on this
+platform.  `git bisect reset` was run immediately after; no commit of this branch depends on that
+result.
+
+## 7. How old the failures really are: they were red the day they were written
+
+`class TestThemedIcons` entered the docks module in `0d27372` ("phase 16 wave A: draw the icons the
+sheet cannot, and keep interactive frames out of the pixel evidence (contract 10.32)", 2026-12-01),
+and `class TestMenuCheckBoxInset` in `1753524` (2026-12-03).  Both dates precede the round-5 merge
+window.  On the birth commit itself, the module was run directly, twice, changing only the
+platform:
+
+```
+0d27372   QT_QPA_PLATFORM=windows   Ran 183 tests in 14.585s   FAILED (failures=8)
+0d27372   platform unset            Ran 183 tests in  5.814s   OK
+```
+
+The failing set there is the same families (an unarmed dock corner, the combo arrow, the drawn dock
+corner, the platform answer, the transparent-border control, a resize repaint, a label width).  So
+the pixel evidence these classes ask for has never once held on a desktop at ratio 1.75 with the
+native style: it has only ever held under the offscreen plugin that the module installs for itself
+when the caller says nothing.  That is the "why nobody noticed" answer, and it is structural rather
+than a one-run accident: the suites pick their own platform, so a member who does not export
+`QT_QPA_PLATFORM` measures ratio 1.0 and a synthetic style, and every UI number in rounds 4-6 was
+of that kind.
+
+## 8. Fix
 
 (to be filled as the fix lands)
+
