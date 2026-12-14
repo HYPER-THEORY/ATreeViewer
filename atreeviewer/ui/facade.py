@@ -903,7 +903,7 @@ def lod_index_of(row: Any) -> Optional[int]:
     The number is derived from ``lod_error`` and not from a position, and that is the
     whole point.  All 2732 multi level ladders measured across the four shipped assets
     are non-decreasing in ``lod_error``, so once the reader refuses a decreasing ladder
-    (proposed ruling 10.82) the value ranking and the stored order are the same
+    (CONTRACT.md 10.82, landed there) the value ranking and the stored order are the same
     integers -- but a position-derived number is wrong for as long as any producer
     still sorts the list, and a value-derived one is not.  Every consumer that used to
     mean "an LOD" by taking the first or the last entry of the list reads this instead,
@@ -2515,13 +2515,14 @@ class FakeController:
         space = "local" if leaf else "assembly"
         out: List[Dict[str, Any]] = []
         # Fine to coarse, which is the order format 4 stores, so LOD 0 is the finest
-        # proxy and the error rises with the ladder position.  The label string is
-        # unchanged byte for byte; only what its integer means moved, which is the wave 2
-        # ruling on ``docs/NAMING.md`` Q9 (that file is still a proposal, so this comment
-        # is the applied record).  The counter below is named ``lod_index`` for the reason
-        # NAMING A42 gives: it is a position in this node's ladder, which is what the
-        # published key holds.  It is still derived independently of this counter --
-        # ``fill_lod_indices`` reads the error, not the loop -- so the fake and a real
+        # proxy and the error does not fall as the ladder position rises.  The label string is
+        # unchanged byte for byte; only what its integer means moved, which is the wave 2 ruling
+        # on ``docs/NAMING.md`` Q9 -- that file is adjudicated and binding, and this comment is
+        # where this seam records applying it.  The counter below is named ``lod_index`` because
+        # A42 landed that spelling for exactly this quantity: it is a position in this node's
+        # ladder, which is what the published key holds.  It is still derived independently of
+        # this counter -- ``fill_lod_indices`` reads the error, not the loop -- so the fake
+        # and a real
         # asset answer the same question the same way.
         #
         # The errors are the same set the old direction wrote, reversed, so a test that

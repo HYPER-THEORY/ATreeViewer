@@ -52,11 +52,13 @@ MAX_MATERIAL_NAME_BLOB = 1 << 24
 #: :func:`attribute_dtype`), and CONTRACT.md section 2 records the field as always 8.
 NORMAL_BITS_STORED = 8
 
-#: Payload section names, in ``kArrayIndex`` order. The builder still calls the two
-#: representation sections ``voxel_representation_indices`` and ``representations``; the viewer
-#: vocabulary retired that noun (docs/NAMING.md A01/A02), and a section name here is a
-#: viewer name, not a transcription of the C++ symbol: the payload is located by
-#: position, so the rename moves no byte and both spellings read the same file.
+#: Payload section names, in the builder's ``ArrayIndex`` enum order, whose two
+#: representation members are ``kArrayVoxelClusterIndices`` and ``kArrayClusters``
+#: (AssemblyTreeResources.cpp:41-55). The viewer spells the same two sections
+#: ``voxel_representation_indices`` and ``representations`` because its vocabulary retired that
+#: noun (docs/NAMING.md A01/A02), so a section name here is a viewer name and not a
+#: transcription of the C++ symbol: the payload is located by position, which means the rename
+#: moves no byte and both spellings read the same file.
 ARRAY_NAMES = (
     "material_names",
     "instances",
