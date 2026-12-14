@@ -1299,6 +1299,67 @@ def _ascii(text) -> str:
     return str(text).encode("ascii", "backslashreplace").decode("ascii")[:400]
 
 
+def _fwd_glyph(row: dict) -> str:
+    """One glyph measurement on one line, for a check detail that has to be readable in a log."""
+    if not row or not row.get("measured"):
+        return "unmeasured(%s)" % _ascii(row.get("error") or row.get("absent") or "no record")
+    return "ink %s, box %sx%s at %s,%s, %s colour(s)" % (
+        row.get("ink"), row.get("ink_w"), row.get("ink_h"),
+        row.get("ink_x"), row.get("ink_y"), len(row.get("colors") or []))
+
+
+def _measure_glyph(image, ink: str, accent: str) -> dict:
+    """Count and locate the pixels a glyph put down, on a transparent field, with no reference.
+
+    Alpha is the ink answer here (the canvas is transparent rather than black), and a colour counts
+    as *seen* only at full weight, because an anti-aliased edge is a blend of two colours and
+    neither half of that blend is the theme.  ``above_seam`` and ``centre`` are where the eye
+    ruling is decided: undrawn inks nothing above its seam, drawn carries a pupil in the 3x3 at the
+    centre.  Nothing in this function knows what the glyph is supposed to look like, which is what
+    makes it usable as a witness to a change rather than as a second copy of a picture.
+    """
+    width, height = int(image.width()), int(image.height())
+    cx, cy = width // 2, height // 2
+    colors = set()
+    ink_count = above = above_solid = centre = 0
+    left = top = width
+    right = bottom = -1
+    for y in range(height):
+        for x in range(width):
+            color = image.pixelColor(x, y)
+            if int(color.alpha()) < 128:
+                continue
+            solid = int(color.alpha()) >= 250
+            ink_count += 1
+            if solid:
+                colors.add("#%02x%02x%02x" % (int(color.red()), int(color.green()),
+                                              int(color.blue())))
+            left, top = min(left, x), min(top, y)
+            right, bottom = max(right, x), max(bottom, y)
+            if y < cy:
+                above += 1
+                if solid:
+                    above_solid += 1
+            if abs(x - cx) <= 1 and abs(y - cy) <= 1:
+                centre += 1
+    empty = right < 0
+    allowed = {str(ink).lower(), str(accent).lower()}
+    return {
+        "measured": True,
+        "canvas": [width, height],
+        "ink": ink_count,
+        "ink_x": 0 if empty else left,
+        "ink_y": 0 if empty else top,
+        "ink_w": 0 if empty else right - left + 1,
+        "ink_h": 0 if empty else bottom - top + 1,
+        "above_seam": above,
+        "above_seam_solid": above_solid,
+        "centre": centre,
+        "colors": sorted(colors),
+        "outside_theme": sorted(colour for colour in colors if colour not in allowed),
+    }
+
+
 def _sha256_file(path: str) -> str:
     """The whole-file digest, or ``""`` when the file is not there to be read.
 
@@ -1715,6 +1776,9 @@ class Capture:
         self.asset = ""
         self.tops_at_start = (-1, -1)
         self._sequence = 0
+        # What the last :meth:`open_menu` saw of the desktop's activation, so a menu that would not
+        # stay can be attributed to the window that owned the foreground instead of called broken.
+        self.open_menu_report = {}
         # Shot numbers are assigned in capture order, and a shot that never produced a file
         # consumes none, so the PNG names in the output folder always count the evidence a
         # reviewer can open.
@@ -2318,6 +2382,42 @@ class Capture:
                        drift=bool(over))
             print("signoff %-30s %s  %s" % ("desktop unmasked pixels",
                                             "PASS" if ok else "FAIL", line))
+        # What the lane can actually fail on, written into the artifact instead of left to the
+        # reader's memory of the tables.  Round 7 is the reason: the merged trunk carries 17 UI-tier
+        # geometry failures while every number this section prints is 0.0, and that is correct --
+        # a re-grab pair grades reproducibility and an archive compare grades one bake, neither
+        # grades a widget's claim about itself, and no popup frame is in the reference set at all.
+        # A green line that cannot say so is the gate's real defect, so the bound is now a field.
+        results = state.get("results") or {}
+        graded = sorted(name for name, outcome in results.items() if outcome in ("ok", "drift"))
+        unbacked = sorted(name for name, outcome in results.items() if outcome == "no archive")
+        informational = sorted(state.get("pending_measured") or {})
+        stray = sorted(name for name in results if name not in self.baseline_subset)
+        double = sorted(set(self.baseline_subset) & set(informational))
+        state["sensitivity"] = {
+            "reference_backed": list(self.baseline_subset),
+            "reference_backed_and_compared": graded,
+            "measured_without_a_reference": informational,
+            "self_comparison_only": sorted(measured),
+            "missing_reference": unbacked,
+            "graded_by_this_lane": len(graded) + len([name for name in over]),
+            "geometry_claims_graded": 0,
+            "popup_frames_in_the_reference_set": 0,
+            "determinism": {GATE_CLI_DETERMINISM: "step 12 file digests",
+                            GATE_DESKTOP_DETERMINISM: "this lane's unmasked pixels"},
+            "bound": ("reference-backed ids grade pixels against a bake; self-comparison ids grade "
+                      "pixels against themselves; neither grades a claim a widget makes about its "
+                      "own geometry, and no popup frame is in the reference set")}
+        self.check("90 the pixel lane states which ids it can fail on",
+                   not stray and not double and not unbacked,
+                   "%d ids can fail against the reference %r, %d are photographed and measured "
+                   "against nothing %r, %d reproduce themselves only %r, %d grade a geometry claim, "
+                   "%d popup frames are in the reference set%s%s"
+                   % (len(graded), sorted(graded), len(informational), informational,
+                      len(measured), sorted(measured), 0, 0,
+                      "" if not stray else ", ids compared outside the declared subset %r" % stray,
+                      "" if not double else ", ids both graded and declared pending %r" % double),
+                   drift=False)
         seen = list(state["seen"])
         if not seen:
             self.note("pixel baseline: no subset shot was taken in this run, so nothing "
@@ -3363,6 +3463,67 @@ class Capture:
                    % (theme.get("window_background"), theme.get("window_foreground"),
                       theme.get("highlight")))
         self.tops_at_start = _live_tops()
+        # The glyph factory is measured in the group that already owns the theme's rules, because it
+        # is the one class of UI fact the pixel lane structurally cannot see: a mark that reports one
+        # size and inks another, or a shape that has lost the stroke that made it a shape, leaves
+        # every archived frame comparable to the byte and every re-grab pair at 0.0.  Round 7's 17
+        # UI-tier failures are that class, and this tool called them invisible for two rounds
+        # without ever saying which classes it can see.  These four checks are reference-free -- they
+        # compare a glyph with the ruling that names it, never with a picture -- so they cannot be
+        # absorbed by a re-record, which is exactly the property the archive lane lacks.
+        self.manifest["glyphs"] = self.glyph_probe()
+        glyphs = self.manifest["glyphs"].get("glyphs") or {}
+        eye_open = glyphs.get("eye_open") or {}
+        eye_closed = glyphs.get("eye_closed") or {}
+        # Two ink definitions, because one of them is a lie about a stroke: a lid whose path starts
+        # half a pixel under the seam lays a blended fringe one row up, and counting that as "inks
+        # above its seam" would call the shipped glyph broken for anti-aliasing.  Weight is what the
+        # ruling forbids above the seam, so the assertion reads the solid count and the log prints
+        # both.  The centre 3x3 is graded as "carries a pupil" rather than as a pixel count on
+        # purpose: the exact count is dev3/dev6's claim to set in tests/test_ui_docks.py, and this
+        # lane's job is to notice when the pupil is *gone*, not to compete with their number.
+        self.check("00 the eye's two states are two shapes, not one fill",
+                   bool(eye_open.get("measured")) and bool(eye_closed.get("measured"))
+                   and int(eye_closed.get("above_seam_solid") or 0) == 0
+                   and int(eye_open.get("above_seam_solid") or 0) > 0
+                   and int(eye_open.get("ink") or 0) > int(eye_closed.get("ink") or 0)
+                   and int(eye_open.get("centre") or 0) > 0
+                   and int(eye_closed.get("centre") or 9) < 9,
+                   "open %r closed %r: ink %r/%r, weight above its seam %r/%r (any alpha %r/%r), "
+                   "centre 3x3 %r/%r (CONTRACT.md 10.44: undrawn inks nothing above its seam, "
+                   "drawn carries a pupil)"
+                   % (_fwd_glyph(eye_open), _fwd_glyph(eye_closed), eye_open.get("ink"),
+                      eye_closed.get("ink"), eye_open.get("above_seam_solid"),
+                      eye_closed.get("above_seam_solid"), eye_open.get("above_seam"),
+                      eye_closed.get("above_seam"), eye_open.get("centre"),
+                      eye_closed.get("centre")))
+        self.check("00 an eye leaves the row its name needs",
+                   bool(eye_open.get("measured")) and bool(eye_closed.get("measured"))
+                   and int(eye_open.get("ink_w") or 99) < int(eye_open.get("zone_w") or 0)
+                   and int(eye_closed.get("ink_w") or 99) < int(eye_closed.get("zone_w") or 0),
+                   "the glyph that fills its zone is the glyph that steals the row's text: open "
+                   "inks %r of a %r wide zone, closed inks %r of %r"
+                   % (eye_open.get("ink_w"), eye_open.get("zone_w"),
+                      eye_closed.get("ink_w"), eye_closed.get("zone_w")))
+        fold = glyphs.get("fold_right") or {}
+        down = glyphs.get("arrow_down") or {}
+        self.check("00 the two fold states are one glyph turned a quarter",
+                   bool(fold.get("measured")) and bool(down.get("measured"))
+                   and int(fold.get("ink") or -1) == int(down.get("ink") or -2)
+                   and [fold.get("ink_w"), fold.get("ink_h")] == [down.get("ink_h"),
+                                                                  down.get("ink_w")],
+                   "right %r vs down %r: one triangle in two orientations has the same ink count "
+                   "and a box that swaps its sides (CONTRACT.md 10.47)"
+                   % (_fwd_glyph(fold), _fwd_glyph(down)))
+        offtheme = dict((name, row.get("colors")) for name, row in glyphs.items()
+                        if row.get("measured") and row.get("outside_theme"))
+        self.check("00 the glyph factory inks theme colours and nothing else",
+                   bool(glyphs) and not offtheme and not self.manifest["glyphs"].get("errors"),
+                   "%d glyphs painted, colours seen %r, anything off-theme %r, errors %r"
+                   % (len([1 for row in glyphs.values() if row.get("measured")]),
+                      sorted({colour for row in glyphs.values()
+                              for colour in (row.get("colors") or [])}),
+                      offtheme, self.manifest["glyphs"].get("errors")))
         self.window.show()
         self.settle(300.0)
         env["window_visible_after_show"] = bool(self.window.isVisible())
@@ -3406,6 +3567,92 @@ class Capture:
                                        int(self.window.font().pointSize()))
             probe = self.window.menuBar()
             out["menubar_height"] = int(probe.height()) if probe is not None else 0
+        return out
+
+    def glyph_probe(self) -> dict:
+        """Paint the factory's glyphs alone on a transparent field and measure what they ink.
+
+        The pixel lane grades a frame against a bake or against itself; neither question has an
+        answer for "the mark that says this row is on the frame".  A glyph whose pupil is gone, or
+        whose two states collapsed into one fill, keeps every archived frame byte comparable, so the
+        only way the acceptance run can see it is to measure the drawing rather than the screenshot.
+        Everything recorded here is a relationship between the glyph and the ruling that names it --
+        ink inside the zone, one triangle in two orientations, theme colour and nothing else -- which
+        means no re-record can absorb it and no invented tolerance is load bearing.
+
+        :attr:`ICON_SIZES` and the shipped ``row_height`` are read from the product, so the probe
+        follows a legitimate geometry change instead of freezing one.
+        """
+        out = {"glyphs": {}, "errors": [], "titlebar": {}}
+        try:
+            from atreeviewer.ui import icons, theme
+            from PySide6.QtCore import QRect, Qt
+            from PySide6.QtGui import QImage
+        except Exception as exc:
+            out["errors"].append("import: %s" % _ascii(exc))
+            return out
+        ink = str((getattr(theme, "PALETTE", None) or {}).get("fg", "#000000")).lower()
+        accent = str(getattr(theme, "ACCENT", "#00e5a0")).lower()
+        out["theme_colors"] = {"ink": ink, "accent": accent}
+        try:
+            from atreeviewer.ui.hierarchy_outline import EYE_W, row_height
+            height = int(row_height(int(getattr(theme, "FONT_SIZE", 12))))
+            eye_w = int(EYE_W)
+        except Exception as exc:
+            out["errors"].append("row geometry: %s" % _ascii(exc))
+            height, eye_w = 20, 18
+        out["row_height"] = height
+        out["eye_zone"] = [eye_w, height]
+        plan = (
+            ("eye_open", getattr(icons, "paint_eye", None), (eye_w, height), ink,
+             {"open": True}),
+            ("eye_closed", getattr(icons, "paint_eye", None), (eye_w, height), ink,
+             {"open": False}),
+            ("fold_right", getattr(icons, "paint_right_arrow", None), (height, height), ink, {}),
+            ("arrow_down", getattr(icons, "paint_arrow", None), (height, height), accent, {}),
+        )
+        for name, draw, (zone_w, zone_h), colour, kwargs in plan:
+            if draw is None:
+                out["glyphs"][name] = {"absent": "no paint function for %s" % name}
+                continue
+            try:
+                canvas = QImage(zone_w, zone_h, QImage.Format_ARGB32_Premultiplied)
+                canvas.fill(Qt.transparent)
+                draw(canvas, QRect(0, 0, zone_w, zone_h), colour, **kwargs)
+                row = _measure_glyph(canvas, ink, accent)
+                row["zone_w"], row["zone_h"] = zone_w, zone_h
+                out["glyphs"][name] = row
+            except Exception as exc:
+                out["glyphs"][name] = {"error": _ascii(exc)}
+        # The dock corners as the factory hands them out: what a button is *told* to draw, beside
+        # what the pixels are.  That pair is a claim about the product's numbers, not about a
+        # picture, so it is recorded here and graded by nobody -- yet.  Naming its ceiling is the
+        # next round's job and needs more than one machine's distribution to be worth a number.
+        for name in ("close", "float", "arrow"):
+            factory = getattr(icons, "%s_icon" % name, None)
+            if factory is None:
+                out["titlebar"][name] = {"absent": True}
+                continue
+            try:
+                icon = factory()
+                probes = []
+                for asked in list(getattr(icons, "ICON_SIZES", (12, 14, 16, 20, 24))):
+                    pixmap = icon.pixmap(int(asked), int(asked))
+                    image = pixmap.toImage()
+                    if image.isNull():
+                        probes.append({"asked": int(asked), "error": "null pixmap"})
+                        continue
+                    row = _measure_glyph(image, ink, accent)
+                    row["asked"] = int(asked)
+                    row["reported"] = [int(pixmap.width()), int(pixmap.height())]
+                    row["dpr"] = round(float(pixmap.devicePixelRatio()), 4)
+                    probes.append(row)
+                out["titlebar"][name] = {
+                    "available_sizes": [int(size.width())
+                                        for size in icon.availableSizes()],
+                    "probes": probes}
+            except Exception as exc:
+                out["titlebar"][name] = {"error": _ascii(exc)}
         return out
 
     def toolbar_audit(self) -> dict:
@@ -4690,15 +4937,26 @@ class Capture:
         self.open_menu(menu, view.viewport().mapToGlobal(QPoint(*anchor)))
         inline["placed"] = self.context_placement(menu, view, row)
         inline["menu_visible"] = bool(menu.isVisible())
+        # Read again, not inferred from the placement: this is the check that went red on the merged
+        # trunk with the same menu rectangle the passing runs recorded, so the only new information
+        # a reader needs from it is whether this process owned the desktop when it looked.
+        inline["activation"] = {"asks": int((self.open_menu_report or {}).get("activation_asks")
+                                            or 0),
+                                "foreground": _ascii(((self.open_menu_report or {}).get(
+                                    "foreground_last") or {}).get("os_foreground") or ""),
+                                "ours": (self.open_menu_report or {}).get("foreground_last", {})
+                                        .get("ours")}
         offset = list(inline["placed"].get("offset_from_row") or [])
         self.check("04 the menu opens at the row it belongs to",
                    inline["menu_visible"] and len(offset) == 2
                    and abs(offset[0]) <= PLACEMENT_TOLERANCE_PX
                    and abs(offset[1]) <= PLACEMENT_TOLERANCE_PX,
                    "menu top left sits %r px from the row centre (allowed %r), menu %r, "
-                   "row %r, visible %r" % (offset, PLACEMENT_TOLERANCE_PX,
-                                           inline["placed"].get("menu_global"),
-                                           inline["row_zone"], inline["menu_visible"]))
+                   "row %r, visible %r, foreground %r (ours %r after %r activation ask(s))"
+                   % (offset, PLACEMENT_TOLERANCE_PX,
+                      inline["placed"].get("menu_global"), inline["row_zone"],
+                      inline["menu_visible"], inline["activation"]["foreground"],
+                      inline["activation"]["ours"], inline["activation"]["asks"]))
         # A menu that is wide enough for its own text is the whole reason this control is worth
         # the click it costs, so the measurement happens while it is actually on screen.
         readable = {"rep_menu": _label_elision(menu, inline["entry_texts"])}
@@ -5970,6 +6228,78 @@ class Capture:
         self.data("menu_export", facts)
         return facts
 
+    def foreground_state(self) -> dict:
+        """Who owns the desktop's input, as the OS answers and as Qt believes.
+
+        ``QMenu.popup`` is a request, not a command.  On Windows the shell gives an override
+        window's activation to the process that already owns the foreground, so a popup asked for
+        while a console, an IDE, or a *leftover window of this same tool from a killed sitting* is
+        frontmost can be created, sized and dismissed inside the 280 ms the tool holds it.  Both of
+        round 7's red sittings read exactly like that (`cache/w8_gpu/A` burned all three attempts on
+        ``File``; `cache/w8_signoff_D` painted a menu at the row's own coordinates and found it
+        hidden), and neither could be attributed from the manifest, because the manifest recorded
+        that the menu was not visible and never who was instead.  Two independent answers cost
+        nothing to ask and make a refused popup a fact about the desktop rather than a mystery.
+        """
+        from PySide6.QtWidgets import QApplication
+        out = {"ours": None, "os_foreground": "", "os_foreground_pid": -1,
+               "own_pid": int(os.getpid()), "qt_active_window": "", "qt_active_popup": ""}
+        app = QApplication.instance()
+        if app is not None:
+            try:
+                active = app.activeWindow()
+                out["qt_active_window"] = _ascii(active.windowTitle()) if active is not None else ""
+                popup = app.activePopupWidget()
+                if popup is not None:
+                    out["qt_active_popup"] = _ascii(popup.objectName()
+                                                    or popup.metaObject().className())
+            except Exception as exc:
+                out["qt_error"] = _ascii(exc)
+        if self.window is None or not sys.platform.startswith("win"):
+            if self.window is not None:
+                out["os_foreground"] = "not queried on %s" % sys.platform
+            return out
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            hwnd = int(user32.GetForegroundWindow() or 0)
+            if not hwnd:
+                out["os_foreground"] = "no foreground window"
+                return out
+            buffer = ctypes.create_unicode_buffer(256)
+            user32.GetWindowTextW(hwnd, buffer, 256)
+            pid = ctypes.c_ulong(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            out["os_foreground"] = _ascii(buffer.value)[:80]
+            out["os_foreground_pid"] = int(pid.value or 0)
+            out["ours"] = bool(hwnd == int(self.window.winId() or 0))
+        except Exception as exc:
+            out["os_error"] = _ascii(exc)
+        return out
+
+    def ask_foreground(self) -> dict:
+        """Raise this tool's window and ask the shell for the foreground; report both sides.
+
+        Only the retry path calls it, so a run whose menus behave pays nothing for the question.
+        """
+        before = self.foreground_state()
+        if before.get("ours"):
+            return {"asked": False, "before": before, "after": before}
+        asked = True
+        try:
+            self.window.raise_()
+            self.window.activateWindow()
+        except Exception as exc:
+            before["raise_error"] = _ascii(exc)
+        if sys.platform.startswith("win"):
+            try:
+                import ctypes
+                ctypes.windll.user32.SetForegroundWindow(int(self.window.winId() or 0))
+            except Exception as exc:
+                before["set_foreground_error"] = _ascii(exc)
+        self.settle(120.0)
+        return {"asked": asked, "before": before, "after": self.foreground_state()}
+
     def open_menu(self, menu, position, attempts: int = 3) -> int:
         """Put a real Qt menu on screen without blocking the loop, and report how many tries it took.
 
@@ -5988,10 +6318,30 @@ class Capture:
         the state is waited for, and where it does not arrive the popup is asked again -- up to
         ``attempts`` times, with the count written into the shot's record so a menu that needs three
         tries to appear is visible in the manifest instead of passing as normal.
+
+        Round 7 added the other half of the same honesty: the tool now records whether *its own*
+        window owned the foreground, and asks the shell for it between attempts.  Two sittings on
+        the merged trunk lost a popup -- one at step 04, one after three attempts at step 11 -- on
+        menu geometry that was byte for byte the geometry the passing runs recorded, and the
+        manifest could say "hidden" but not "hidden while a console held the keyboard".  The counts
+        and the two titles ride into :meth:`menu_info`, so a refusal by the desktop and a refusal by
+        the product are different findings in the artifact and not the same line in a log.
         """
         used = 1
+        first = self.foreground_state()
+        last = first
+        asks = 0
+        self.open_menu_report = {"foreground_first": first, "foreground_last": last,
+                                 "activation_asks": 0, "stayed": None}
         for attempt in range(max(1, int(attempts))):
             used = attempt + 1
+            if not last.get("ours"):
+                # The popup cannot be held by a process the shell did not activate, so ask for the
+                # activation the retry is about to rely on instead of asking the same door a third
+                # time while somebody else holds it.
+                gained = self.ask_foreground()
+                asks += 1 if gained.get("asked") else 0
+                last = gained.get("after") or last
             try:
                 menu.popup(position)
             except Exception:
@@ -6008,11 +6358,17 @@ class Capture:
                 # says so.
                 self.settle(MENU_HOLD_MS)
                 if bool(menu.isVisible()):
+                    self.open_menu_report.update({"activation_asks": asks,
+                                                  "foreground_last": self.foreground_state(),
+                                                  "stayed": True, "attempts": used})
                     return used
             # Let whatever closed it finish closing before asking the same door again, or the retry
             # is dismissed by the same teardown that dismissed this attempt.
             self.close_menu(menu)
         self.settle(MENU_HOLD_MS)
+        self.open_menu_report.update({"activation_asks": asks,
+                                      "foreground_last": self.foreground_state(),
+                                      "stayed": bool(menu.isVisible()), "attempts": used})
         return used
 
     def close_menu(self, menu) -> None:
@@ -6036,6 +6392,16 @@ class Capture:
         where = _below(parent_widget, action)
         heights = [int(parent_widget.actionGeometry(item).height())
                    for item in menu.actions() if not item.isSeparator()]
+        report = dict(self.open_menu_report or {})
+        first = report.get("foreground_first") or {}
+        last = report.get("foreground_last") or {}
+        activation = {
+            "ours_first": first.get("ours"), "ours_last": last.get("ours"),
+            "activation_asks": int(report.get("activation_asks") or 0),
+            "foreground_when_read": _ascii(last.get("os_foreground") or ""),
+            "owner_is_this_process": bool(last.get("os_foreground_pid", -1)
+                                          == last.get("own_pid", -2)),
+        }
         return {"entries": len(menu.actions()),
                 "entry_texts": [_ascii(item.text()) for item in menu.actions()][:18],
                 "separators": sum(1 for item in menu.actions() if item.isSeparator()),
@@ -6043,6 +6409,7 @@ class Capture:
                                  if item.isCheckable()),
                 "visible": bool(menu.isVisible()),
                 "open_attempts": int(attempts),
+                "activation": activation,
                 "active_text": _ascii(active.text()) if active is not None else "",
                 "geometry": [geometry.x(), geometry.y(), geometry.width(),
                              geometry.height()],
@@ -6125,12 +6492,25 @@ class Capture:
         # next reader can see the difference in the manifest.
         tried = dict((key, int(value.get("open_attempts") or 1)) for key, value in opened.items()
                      if isinstance(value, dict) and value.get("open_attempts"))
+        # And when it still fails, the manifest says who was holding the keyboard.  Round 7's two
+        # red sittings were exactly this line, and neither could be attributed: the menu geometry
+        # recorded was the geometry the passing runs recorded, so the only honest reading was
+        # "unknown".  Attributable is not the same as passed, and a refusal by the desktop is a
+        # finding about the run conditions while a refusal by the product is a finding about the
+        # product -- the detail line is where that distinction now lives.
+        owners = dict((key, "%s%s of %s asks"
+                       % (((value.get("activation") or {}).get("foreground_when_read") or "?")[:24],
+                          " ours" if (value.get("activation") or {}).get("ours_last") else " not ours",
+                          (value.get("activation") or {}).get("activation_asks")))
+                      for key, value in opened.items()
+                      if isinstance(value, dict) and not value.get("visible"))
         self.check("11 every menu that should open was grabbable",
                    not ungrabbable,
-                   "opened %r, hidden when grabbed: %r, popup attempts %r (a menu that needs "
-                   "more than one attempt is the desktop refusing the activation, which is why "
-                   "the retry is in :meth:`open_menu` and the count is in the manifest)"
-                   % (sorted(opened), ungrabbable, tried))
+                   "opened %r, hidden when grabbed: %r, popup attempts %r, foreground while hidden "
+                   "%r (a menu that needs more than one attempt is the desktop refusing the "
+                   "activation, which is why the retry is in :meth:`open_menu`, why it asks for the "
+                   "foreground between attempts, and why both counts are in the manifest)"
+                   % (sorted(opened), ungrabbable, tried, owners))
         # Requirement 6 puts the common functions in the menu bar, and the export is the one
         # whose whole product is a file: it is driven here through the menu action and judged
         # on the PNG that action leaves on disk.
@@ -6790,6 +7170,14 @@ class Capture:
                          if not shot.get("ok") and shot.get("blocked")]
         failed_shots = [shot for shot in self.manifest["shots"]
                         if not shot.get("ok") and not shot.get("blocked")]
+        # A picture-less run has not exercised the pixel lane, so it is a broken capture
+        # even when every assertion it could reach passed; ``--only 09`` is the everyday
+        # case.  Escalate before the manifest is written, not only on the return path,
+        # because a ``exit_code: 0`` field next to a process that answered 6 is the same
+        # class of defect as a green headline over a red table: whatever reads the field
+        # instead of the shell must read the same verdict.
+        if not ok_shots and code == EXIT_OK:
+            code = EXIT_CAPTURE_FAILED
         checks_failed = [item for item in self.manifest["checks"] if not item["ok"]]
         self.manifest["summary"] = {
             "shots_ok": len(ok_shots),
@@ -6833,8 +7221,8 @@ class Capture:
                  self.manifest["summary"]["steps_missing"],
                  self.manifest["summary"]["checks_failed"],
                  self.manifest["budget"]["used_s"], self.deadline.limit, code))
-        if not ok_shots and code == EXIT_OK:
-            return EXIT_CAPTURE_FAILED
+        # The picture-less escalation happens above, before the manifest is written, so
+        # the field and the shell answer carry the same verdict by construction.
         return int(code)
 
 
