@@ -358,28 +358,28 @@ GREEN_BODY = """ATreeViewer self test
   load witness (at the start of the run, before the first case) 1.02x stall -- inside the 1.60 quiet band
   running 2 suite(s) with a 300s budget
   suite test_core_format              3832 ms   192 pass  0 fail  0 error  0 skip
-  suite test_ui_app                   9547 ms   104 pass  0 fail  0 error  0 skip
+  suite test_ui_docks                 17722 ms   281 pass  0 fail  0 error  0 skip
 
   suites
   suite                    pass  fail  error  skip  ms     state
   -----------------------  ----  ----  -----  ----  -----  ---------
   test_core_format         192   0     0      0     3832   ok
-  test_ui_app              104   0     0      0     9547   ok
+  test_ui_docks            281   0     0      0     17722   ok
 
-  TOTAL 296 pass, 0 fail, 0 error, 0 skip (0 blocked) in 64.12s of the 300s budget
+  TOTAL 473 pass, 0 fail, 0 error, 0 skip (0 blocked) in 64.12s of the 300s budget
   shipped asset evidence: tiers A,B,C,D read from <repo>/assets/yoshino_cherry_01
   tiers: recorded default
 """
 
 RED_BODY = (GREEN_BODY
-            .replace("  suite test_ui_app                   9547 ms   104 pass  0 fail  0 error  0 skip",
-                     "  suite test_ui_app                   9547 ms   102 pass  2 fail  0 error  0 skip\n"
+            .replace("  suite test_ui_docks                 17722 ms   281 pass  0 fail  0 error  0 skip",
+                     "  suite test_ui_docks                 17722 ms   279 pass  2 fail  0 error  0 skip\n"
                      "      LadderRuleTest.test_the_ladder_gate_is_clean: asset D 3 findings\n"
                      "      DockRuleTest.test_a_dock_survives_a_rebind: AssertionError is not false")
-            .replace("  test_ui_app              104   0     0      0     9547   ok",
-                     "  test_ui_app              102   2     0      0     9547   FAILED")
-            .replace("  TOTAL 296 pass, 0 fail, 0 error, 0 skip (0 blocked) in 64.12s of the 300s budget",
-                     "  TOTAL 294 pass, 2 fail, 0 error, 0 skip (0 blocked) in 64.12s of the 300s budget"))
+            .replace("  test_ui_docks            281   0     0      0     17722   ok",
+                     "  test_ui_docks            279   2     0      0     17722   FAILED")
+            .replace("  TOTAL 473 pass, 0 fail, 0 error, 0 skip (0 blocked) in 64.12s of the 300s budget",
+                     "  TOTAL 471 pass, 2 fail, 0 error, 0 skip (0 blocked) in 64.12s of the 300s budget"))
 
 #: the round 7 shape, measured: three suites finished, one of them red, the guard fired in the
 #: fourth, and the finished work was thrown away on the way out. The drive-home prefix the note
@@ -391,7 +391,7 @@ TRUNCATED_BODY = """ATreeViewer self test
   suite test_static_checks            5259 ms   17 pass  1 fail  0 error  0 skip
       StaticCheckTest.test_no_machine_absolute_paths: docs/review/w5_dev4_shape_gap.py:25 <HOME>/
   suite test_core_format              3832 ms   192 pass  0 fail  0 error  0 skip
-  BUDGET EXCEEDED: selftest budget 50.0s exceeded while running suite test_ui_app
+  BUDGET EXCEEDED: selftest budget 50.0s exceeded while running suite test_ui_docks
 
   suites
   suite    pass  fail  error  skip  ms   state
@@ -414,8 +414,8 @@ TRUNCATED_CLEAN_BODY = TRUNCATED_BODY.replace(
 #: round; it is the shape the guard produces the moment a future runner keeps its partial results
 #: and forgets to add them up, so it is pinned now.
 DISCARDED_BODY = RED_BODY.replace(
-    "  TOTAL 294 pass, 2 fail, 0 error, 0 skip (0 blocked) in 64.12s of the 300s budget",
-    "  TOTAL 296 pass, 0 fail, 0 error, 0 skip (0 blocked) in 64.12s of the 300s budget")
+    "  TOTAL 471 pass, 2 fail, 0 error, 0 skip (0 blocked) in 64.12s of the 300s budget",
+    "  TOTAL 473 pass, 0 fail, 0 error, 0 skip (0 blocked) in 64.12s of the 300s budget")
 
 CASES: List[Dict[str, Any]] = [
     _case("completed green, exit 0", VERDICT_GREEN, GREEN_BODY, 0),
