@@ -7,6 +7,48 @@ Nothing here was pushed. Every number below was produced by the command printed 
 this machine (RTX 4060 Laptop, Vulkan, 1463x914 logical, DPR 1.75, `QT_QPA_PLATFORM=windows`).
 A number that came from a member report instead of a leader run is labelled **reported**.
 
+## 0. CORRECTION, written at the round-7 close-out (2026-12-14, later same day)
+
+Finding B below is **withdrawn as to cause**. Its measurements were real; the inference drawn
+from them was wrong, and the error was mine.
+
+What I claimed: the 17 UI-tier failures were "introduced by the round-5 wave", bracketed to
+`2e39fa7..e11385d`, resting on `2e39fa7` being "the last known completed run with zero UI
+failures (1161 pass / 0 fail, dev7, reported)".
+
+What a leader run on this machine says, at that very anchor commit, with the desktop plugin
+exported instead of inherited:
+
+```
+worktrees/_lead_2e3 @ 2e39fa7
+  ATREEVIEWER_ASSETS=... QT_QPA_PLATFORM=windows \
+  py -X utf8 tests/selftest.py --quiet --budget 200 --suite ui_docks
+  exit 1
+  suite test_ui_docks  21402 ms  260 pass  15 fail  0 error  0 skip
+  TOTAL 265 pass, 15 fail, 0 error, 0 skip (0 blocked) in 22.14s of the 200s budget
+```
+
+`2e39fa7` is **not** green on the delivery desktop; the same 15 dock failures are there. So the
+bracket `2e39fa7..e11385d` is empty as a causal window, the bisect premise built on it was false,
+and "a round-5 merge introduced them" is unsupported. Two members reached the same conclusion
+independently: `dev/3-w8` (docs/review/w8_ui_regression.md sections 4-7) ran the anchor by hand and
+recorded that a scripted bisect reports first-bad at the direct child of the declared-good anchor,
+which is the signature of a false anchor; `dev/8-w8` (docs/CONTRACT.md 10.94) measured the same
+commit red under `QT_QPA_PLATFORM=windows` and green with the variable unset.
+
+The actual mechanism is a condition, not a regression: the UI geometry assertions read device
+pixels as if the ratio were 1, while the delivery desktop paints at DPR 1.75 (material chip 15 vs
+26, close glyph ink 36 vs 102 which is the ratio squared). Those assertions were red the day they
+were written. What hid them is that `tests/test_ui_docks.py` and `tests/test_ui_app.py` install the
+offscreen plugin themselves when the caller names no platform, so every historical "UI tier 0 fail"
+-including dev7's 1161-pass figure that I relayed as evidence- is a statement about a machine with
+no high-DPI screen, not about the shipping one.
+
+Finding A1 and A2 stand, with A2 now fixed on `main`: an aborted run prints its observed failures
+and refuses to call them a verdict (`tests/selftest.py` on `df2c8f6`+), demonstrated below at the
+round-7 merged tip. A1 is still open and is now a decision for the user rather than a patch: the
+delivered invocation on the desktop costs 58.96 s against a 50 s guard.
+
 ## 1. Merged this round
 
 Seven branches merged with zero conflicts, each `--no-ff` into local `main`:
