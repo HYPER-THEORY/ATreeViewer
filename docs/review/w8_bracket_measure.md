@@ -1,0 +1,218 @@
+# Round 7 / dev2: measuring the bracket, and auditing what a log is allowed to claim
+
+Two sentences came down from the leader as facts to be reproduced rather than reused (round 7,
+`docs/review` numbering w8):
+
+* **(A)** a default tier run that the 50s guard cuts off reports a better conclusion than the
+  same run's own lines observed -- the failure lines are printed in the log, and the headline
+  still says 0 fail.
+* **(B)** 17 failures appeared identically at `main@fb6f327` and at `e11385d`, which was read as
+  a pre-existing regression introduced somewhere in `2e39fa7..e11385d`.
+
+This document is my own measurement of both. Nothing here reuses the leader's logs: the four
+commits are checked out into their own pristine worktrees and run there, once with the shipped
+guard and twice with a budget high enough that nothing is cut off. Section 2 states the exact
+commands. Section 5 answers (A), section 6 answers (B), and section 7 is the tool that makes the
+difference between "a run finished" and "a run stopped" checkable by anyone else.
+
+## 1. What was measured, and on what
+
+| commit | what it is | worktree used |
+| --- | --- | --- |
+| `2e39fa7` | the commit the claimed window starts after (round-4 close) | `worktrees/_dev2_a_2e39` |
+| `724b55f` | mid window (round-5 merge of dev7) | `worktrees/_dev2_b_724b` |
+| `e11385d` | round-6 base, where the 17 failures were reported | `worktrees/_dev2_c_e113` |
+| `fb6f327` | main one commit before the round-7 base: the commit the 17 were quoted from | `worktrees/_dev2_e_fb6f` |
+| `4082ce3` | round-7 base, current main | `worktrees/_dev2_d_4082` |
+
+`fb6f327` is not in the brief's list. It is measured anyway because `4082ce3` is that commit plus
+one docs-only commit, so any failure difference between them would be a difference the brief's own
+base introduced; the two cells make that checkable instead of assumed.
+
+`git merge-base --is-ancestor 2e39fa7 e11385d` succeeds and `git log --oneline 2e39fa7..e11385d`
+lists 20 commits, so the window the leader named is real as a range of commits. Whether it is a
+range of *behaviour* is what section 6 decides.
+
+The scratch worktrees are under `worktrees/`, which is gitignored: a run there cannot dirty a
+delivered tree, and `harness.assets_dir()` walks up from the worktree until it finds
+`assets/yoshino_cherry_01`, so each run read the real shipped asset (tiers A,B,C,D) rather than a
+synthetic stand-in. They are removed again at the end of the round; the logs they produced are
+tracked here.
+
+## 2. The commands, verbatim
+
+Everything in sections 3 to 6 came out of `docs/review/w8_bracket_measure.py`, run from this
+worktree:
+
+```text
+$ py -X utf8 docs/review/w8_bracket_measure.py --all      # 12 selftest invocations, sequential
+$ py -X utf8 docs/review/w8_bracket_measure.py --reelide   # re-apply path elision, no run
+$ py -X utf8 docs/review/w8_bracket_measure.py --report matrix
+$ py -X utf8 docs/review/w8_bracket_measure.py --check     # what the driver claims about its own evidence
+```
+
+For a commit labelled `X` and a cell `c1`/`c2` the child process was, with `cwd` set to that
+commit's worktree:
+
+```text
+py -X utf8 tests/selftest.py --quiet --budget 300
+```
+
+and for the cell `cut` the same command without `--budget`, so the guard is at its shipped 50s.
+300s is not a guess: the completed run at `4082ce3` spent 65.96s of it (`c1` below), so the
+budget is roughly 4.5x the longest observed run and no cell in this document is a truncated
+measurement pretending to be a completed one. `--check` asserts exactly that, per log, by
+comparing the `TOTAL` line's own seconds against the budget it names.
+
+The driver writes one log per cell to a tracked path (`docs/review/w8_bracket_<commit>_<cell>.log`)
+and, for each, appends the two lines the run itself cannot print:
+
+```text
+  run exit <code>
+  wall <seconds> s
+```
+
+`run exit` is the child's exit code, which is what makes a log and a code auditable against each
+other instead of against the log's prose. Paths are the only thing changed between the terminal
+and the committed file: the workspace root becomes `<WORKSPACE>` and any remaining
+`<drive>:\Users\<name>` (including the bare `<drive>:\Users/` prefix a static check prints as its
+own complaint) becomes `<HOME>`. The machine-shaped text that is deliberately kept is the GPU
+model and the interpreter version in the header, because they are conditions of the measurement
+rather than an address this machine owns; section 9 says what that costs the reader.
+
+## 3. The matrix
+
+Every log on disk, re-audited by `tools/_run_audit.py`, and the headline each one printed:
+
+```text
+@@REPORT@@
+```
+
+## 4. Per-suite counts
+
+```text
+@@SUITES@@
+```
+
+## 5. Fact (A): does a cut-off run report better than it observed?
+
+**Confirmed, at every commit in the bracket, and in two distinct forms.** Each `cut` cell in
+section 3 is a run of the shipped default guard: every one exited 3, every one printed a `TOTAL`
+line, and `tools/_run_audit.py` classes every one of them `VERDICT_LIE` -- never
+`COMPLETED_GREEN`, never `COMPLETED_RED`. The two forms differ in what the log managed to observe
+before the guard fired:
+
+* **the dropped-failure form** -- a suite line above the headline reported `1 fail`, and the
+  headline reports `0 fail`. This needs something to have failed before the trip, and at
+  `4082ce3` / `fb6f327` / `e11385d` there is exactly one such failure in the tree (the dev4
+  baseline file that `StaticCheckTest.test_no_machine_absolute_paths` names). This is the form the
+  leader's sentence describes, and it reproduces.
+* **the finished-enough form** -- at `2e39fa7` and `724b55f` nothing had failed when the guard
+  fired, so the headline is not contradicted by any suite line, and the lie is the *other* one: a
+  run that reached none of its 1161 cases still prints `TOTAL 4 pass, 0 fail` -- those 4 are the
+  run's own steps, not test cases -- and still prints the shipped-asset green claim, which reads as
+  a tier that passed. The audit calls this `a run that did not finish is presented as a completed
+  verdict`, and it fires on every `cut` cell, at every commit.
+
+The mechanism is short enough to quote, because it is not a race and not a flake:
+
+* `tests/harness.py:1466` `run_suite()` collects a whole suite, and only then calls
+  `budget.check("suite %s")` at `tests/harness.py:1479`, before it returns. The suite that trips
+  the guard therefore appears nowhere in the log: not as a streamed `suite ...` line, which the
+  caller writes after the call, and not in the returned list;
+* `tests/harness.py:1483` `run_suites()` lets the exception escape instead of returning, so the
+  suites that *did* finish, and whose lines are already on the stream, are discarded with the frame;
+* `tests/selftest.py:1186` initialises `results: List[harness.SuiteResult] = []`, and the
+  `except harness.BudgetExceeded` handler at `tests/selftest.py:1191` sets only `exceeded = True`.
+  The `TOTAL` line is then summed from what is left, which is the step rows.
+
+That is why the number printed is not a rounding of the number observed but a different quantity.
+Where a failure had been observed before the trip, the stream says `1 fail` and the summary says
+`0 fail` in the same log, which is the leader's sentence (A) exactly. Where nothing had failed
+yet, the same mechanism silently reports 4 steps as if they were the tier. The run is not wrong to
+be poor -- it is wrong to be *quiet* about it, and the exit code 3 it does return was the only
+honest part of it. Nothing in the tree compared that code against the log before this round, which
+is what `tools/_run_audit.py` is for (section 7).
+
+## 6. Fact (B): are the 17 failures a regression, and is the window 2e39fa7..e11385d?
+
+```text
+@@ITEMS@@
+```
+
+```text
+@@WINDOW@@
+```
+
+## 7. The honesty gate, and its teeth
+
+`tools/_run_audit.py` reads one selftest log (a file, or stdin) and answers a single question:
+**is the headline supported by the lines above it?** It returns one of four classes.
+
+| class | meaning | who may read it |
+| --- | --- | --- |
+| `COMPLETED_GREEN` | the run finished and every count the log printed is zero-fail | evidence for "the tier is green" |
+| `COMPLETED_RED` | the run finished and its own lines agree that something failed | evidence for "this item fails" |
+| `ABORTED` | the run was cut off, or never printed a headline at all | **not** evidence of anything about the suites it did not reach |
+| `VERDICT_LIE` | the log contradicts itself | the headline may not be trusted, in either direction |
+
+`VERDICT_LIE` *replaces* the base class instead of sitting next to it, because the two things a
+reader wants -- "did it finish" and "was it green" -- are exactly the two a dishonest log gets
+wrong at once. Exit codes: 0 honest, 1 if any log is a lie or was aborted, 2 if the file cannot be
+read. `--json PATH` writes the same reports machine-readably. The exit code of the run is an
+*input* (`--exit`, or the `  run exit N` line the driver appends), so a log and a code can be
+checked against each other rather than against the log's own prose.
+
+### 7.1 Teeth, on real logs, not on a planted one
+
+The guard-truncated run at the commit the 17 failures were quoted from:
+
+```text
+$ py -X utf8 docs/review/w8_bracket_measure.py --audit docs/review/w8_bracket_e11385d_cut.log
+@@AUDIT_CUT@@
+```
+
+A completed run of the same suite list, same machine, same day, at the other end of the window.
+This one is genuinely green, which is the half of the demonstration that a gate which cries wolf
+would fail:
+
+```text
+$ py -X utf8 docs/review/w8_bracket_measure.py --audit docs/review/w8_bracket_2e39fa7_c1.log
+@@AUDIT_2E39@@
+```
+
+And the round-7 base, completed, which is red for one named reason and is not accused of anything:
+
+```text
+$ py -X utf8 docs/review/w8_bracket_measure.py --audit docs/review/w8_bracket_4082ce3_c1.log
+@@AUDIT_DONE@@
+```
+
+### 7.2 The tool's own case table
+
+```text
+$ py -X utf8 tools/_run_audit.py --gate
+@@CASEGATE@@
+```
+
+### 7.3 What the driver asserts about its own evidence
+
+```text
+$ py -X utf8 docs/review/w8_bracket_measure.py --check
+@@CHECK@@
+```
+
+### 7.4 The path elision pass
+
+```text
+$ py -X utf8 docs/review/w8_bracket_measure.py --reelide
+@@REELIDE@@
+```
+
+## 8. What this changes for the team
+
+@@AFTER@@
+
+## 9. Not covered, and where I disagree with the brief's framing
+
+@@OPEN@@
