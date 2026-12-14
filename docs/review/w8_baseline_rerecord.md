@@ -10,7 +10,7 @@ by two other members of this team*, and that the tool doing the freezing cannot 
 a correct build from a re-record of a build whose eye glyph has no pupil.  Sections 2 and 3 are the
 evidence for that, and section 4 is the checklist a re-record has to pass first, one command per row.
 
-Nothing in this round wrote to `tools/pixel_baseline/`.  Section 6 proves it three ways, and section 2.1
+Nothing in this round wrote to `tools/pixel_baseline/`.  Section 6 proves it five ways, and section 2.1
 adds the measured reason the freeze needs waiting for.
 
 ## 1. The state of the archive, and what "pending" actually means here
@@ -185,7 +185,14 @@ $ git diff --name-only 4082ce3..dev/7-w8 | grep -c pixel_baseline
 and the fourth is `docs/review/w8_gpu_evidence.md` section 9, which re-hashes all five PNGs in this
 checkout against the `gpu_gate.archive_before` / `archive_after` digest pair each sitting recorded, and
 exits non-zero on any mismatch - so the table exists only because four sittings, five files and one
-directory agreed.
+directory agreed.  The fifth is the same property as one command, run over every desktop sitting of the
+five sets rather than one, and tested against two planted lies:
+
+```
+$ py -X utf8 docs/review/gen_gpu_evidence.py --archives cache/w7_gpu cache/w8_gpu cache/w8b_gpu cache/w8c_gpu cache/w8d_gpu
+20 sittings checked against 5 archive files
+RESULT archive untouched in every sitting                                                                exit 0
+```
 
 | file | sha256 (12) before this round's sittings | sha256 (12) after them |
 | --- | --- | --- |

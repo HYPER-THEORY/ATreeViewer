@@ -430,15 +430,17 @@ $ git diff --name-only 4082ce3..HEAD | grep -c pixel_baseline
 $ git diff --name-only 4082ce3..HEAD
 docs/review/gen_gpu_evidence.py
 docs/review/w8_baseline_rerecord.md
+docs/review/w8_gpu_evidence.md
 docs/review/w8_signoff.md
 tools/visual_acceptance.py
 ```
 
-The fourth is the strongest: the branch touches four files, and `tools/pixel_baseline/` is not one of
-them, so no `--update-baseline` was ever committed from this branch.  The fifth is from the manifests
-themselves, and it is now one command rather than a table somebody typed: every desktop sitting hashed
-the directory before its first shot and after its last, and `--archives` compares those two digests
-against the directory as it stands, exiting non-zero on any disagreement.
+The fourth is the strongest: the branch touches five files, all of them in the ownership this round was
+given, and `tools/pixel_baseline/` is not one of them - so no `--update-baseline` was ever committed from
+this branch.  The fifth is from the manifests themselves, and it is now one command rather than a table
+somebody typed: every desktop sitting hashed the directory before its first shot and after its last, and
+`--archives` compares those two digests against the directory as it stands, exiting non-zero on any
+disagreement.
 
 ```
 $ py -X utf8 docs/review/gen_gpu_evidence.py --archives cache/w7_gpu cache/w8_gpu cache/w8b_gpu cache/w8c_gpu cache/w8d_gpu
