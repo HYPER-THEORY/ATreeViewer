@@ -158,3 +158,83 @@ Which reply carried which key, from the same capture (first occurrence, tier A):
 | P9 | :191-193 | "It refuses neither ``part_index`` nor ``mesh_cluster_index``: those are dtype field reads inside the controller (3 hits at ``4d19774``)" | exactly 3: `controller.py:871` `instances["part_index"]`, `:989` `instances["part_index"]`, `:980` `_row_int(row, "mesh_cluster_index")`. The authority agrees they are columns, not wire keys: `partIndex` exists only builder-side (`ATreeBuilder.h:38`, `AssemblyTree.cpp:34`), and `meshClusterIndex` is a `PackedNode` field (Resources.h:63) | **HELD** |
 | P10 | :193-194 | "it refuses ``node_mesh_cluster`` because the resource exposed that one as an accessor rather than as a key the wire carried" | `resource.py:299` and `_fallback.py:1004` both `def node_mesh_cluster`; the 0 key witnesses above confirm it never crossed as a key | **HELD** |
 | P11 | :196-199 | "this table refuses neither ``rep_cluster``, ``clusters_own`` nor ``chosen_cluster``, and it refuses no ``cluster_space`` here ... ``atreeviewer.ui.facade`` is the door that refuses those four names" | none of the four is in `RETIRED_WIRE_KEYS` (:200-214); all four are in `facade.RETIRED_ROW_KEYS` (section 3) | **HELD** |
+
+## 2. atreeviewer/core/container.py -- the ARRAY_NAMES provenance comment (:55-59)
+
+Quoted, as merged:
+
+    :55  #: Payload section names, in ``kArrayIndex`` order. The builder still calls the two
+    :56  #: representation sections ``voxel_representation_indices`` and ``representations``; the viewer
+    :57  #: vocabulary retired that noun (docs/NAMING.md A01/A02), and a section name here is a
+    :58  #: viewer name, not a transcription of the C++ symbol: the payload is located by
+    :59  #: position, so the rename moves no byte and both spellings read the same file.
+
+The builder's own names, from the authority the sentence speaks about:
+
+    Resources.cpp:41  enum ArrayIndex : uint32_t
+    Resources.cpp:45      kArrayVoxelClusterIndices, ///< uint32_t.
+    Resources.cpp:46      kArrayClusters,            ///< PackedCluster.
+    Resources.h:202       std::vector<uint32_t> voxelClusterIndices;
+    Resources.h:203       std::vector<PackedCluster> clusters;
+
+And docs/NAMING.md, which the same sentence cites two rows from:
+
+    | A01 | ARRAY_NAMES[4] == "clusters"        | "representations" (Q2, not a proposal any more) |
+    | A02 | ARRAY_NAMES[3] == "voxel_cluster_indices" | "voxel_representation_indices" (Q2) |
+
+### Verdicts for container.py
+
+| # | anchor | quoted text | evidence | verdict |
+| --- | --- | --- | --- | --- |
+| C1 | :55 | "in ``kArrayIndex`` order" | no such symbol. The enum type is `ArrayIndex` (Resources.cpp:41) and its members are `kArray*` | **CORRECTED** |
+| C2 | :55-56 | "The builder still calls the two representation sections ``voxel_representation_indices`` and ``representations``" | the builder calls them `kArrayVoxelClusterIndices` / `kArrayClusters` and stores them as `voxelClusterIndices` / `clusters`; the two names in the sentence are the *viewer* spellings, which is what the rest of the same sentence says they are not. NAMING A01/A02 record the direction: `"clusters"` -> `"representations"` | **CORRECTED** (subject and object swapped) |
+| C3 | :55-59 order claim | the 12 `ARRAY_NAMES` entries (`:60-72`) sit in the enum's order | positional match, entry by entry: material_names/kArrayMaterialNames, instances, nodes, voxel_representation_indices/kArrayVoxelClusterIndices, representations/kArrayClusters, material_ranges, decode_infos, mesh_positions, mesh_indices, mesh_attributes, bricks, voxel_attributes | **HELD** |
+| C4 | :59 | "the payload is located by position, so the rename moves no byte and both spellings read the same file" | Resources.cpp:257-260 sums `header.counts[i] * kElementSizes[i]` over the enum indices and Resources.cpp:330-337 re-checks it on read -- offsets come from the counts, and no section name is ever read from the file | **HELD** |
+| C5 | :79-80 | "``kElementSizes`` in AssemblyTreeResources.cpp" | the symbol is there, Resources.cpp:59 | **HELD** |
+| C6 | :84 | `ARRAY_ELEMENT_SIZES = (1, 52, 76, 4, 64, 12, 64, 12, 4, 1, 20, 1)` | one-to-one with Resources.cpp:59-71 under the format's own asserts -- `sizeof(PackedInstance)` 52 (Resources.h:37), `sizeof(PackedNode)` 76 (:67), `uint32_t` 4, `sizeof(PackedCluster)` 64 (:103), `sizeof(PackedMaterialRange)` 12 (:112), `sizeof(PackedDecodeInfo)` 64 (:121), `sizeof(float3)` 12 (Resources.cpp:57), 4, 1, `sizeof(PackedBrick)` 20 (Resources.h:138), 1. And on the shipped bytes: `sum(count * size) == header.payload_size` for all four files | **HELD** |
+| C7 | :84-85 | "Format 4 shrank the instance record from 56 to 52 bytes by dropping its ``part_index`` column" | v3 reader at `3e7734b`: `ARRAY_ELEMENT_SIZES = (1, 56, ...)` and `INSTANCE_DTYPE` names `('part_index', 'transform', 'max_scale')`; v4 authority has two members and `static_assert(... == 52)`. Re-measured on the archived format 3 tier D file with that old reader: `HEADER_SIZE 240`, `payload_size 8729392 == sum(count*size) 8729392`, `instances dtype names ('part_index','transform','max_scale') itemsize 56` | **HELD** |
+| C8 | :8-9 (module docstring) | "the header shrank from 240 to 168 bytes and ``PackedInstance`` lost its ``part_index`` field" | same measurement: `3e7734b` `HEADER_SIZE = 240` vs `container.py:34` `HEADER_SIZE = 168`; Resources.cpp:108 `static_assert(sizeof(FileHeader) == 168, ...)` | **HELD** |
+| C9 | :87-88 | "the C++ FileHeader has no padding either, and the static_assert in the builder pins it to 168 bytes" | Resources.cpp:108, quoted above | **HELD** |
+| C10 | :1094-1097 | "``meshClusterIndex`` of ``PackedNode`` (``AssemblyTreeResources.h:63``), whose own condition is 'Leaf only, else InvalidIndex'" | Resources.h:63 is exactly that field with exactly that comment; Definitions.h:80-82 names the same condition. This is the site `--gate` called an unsubstantiated origin claim last round; it now cites a line that says what is quoted | **HELD** |
+| C11 | :1174 | "Format 3 stored ``part_index`` first; the v4 instance record starts at the matrix" + `assert tuple(INSTANCE_DTYPE.names) == ("transform", "max_scale")` | v3 names above put `part_index` at offset 0 of the record; the assert runs at import | **HELD** |
+| C12 | :1177-1179 | "the 240 byte layout had a trailing pad word, the 168 byte one does not" + `assert HEADER_FIELD_OFFSETS["counts"] + 4 * MAX_ARRAYS == HEADER_SIZE` | 168 = offsets + 12 counts with no tail, checked at import; the v3 dtype at `3e7734b` ends its documented offsets one word after the counts | **HELD** |
+| C13 | :19-21 | "It is stated here rather than only in the layer above so this reader and ``atreeviewer.cli._fallback`` refuse the same file for the same reason at the same point" | one identical ASCII sentence in both readers, found at `container.py:766` (stage 4 of `validate_tree`, `:610`) and `_fallback.py:1108` (in `_check_voxel_spans`, `:1062`), both on the load path | **HELD** |
+
+## 3. atreeviewer/ui/facade.py -- the A42 block, the tie figure, the provenance paragraph
+
+    $ py -X utf8 "$TEMP/s6_bytes.py"
+    A nodes=2361  reps=1236  vci=8888  multi=1181  descending=0 coarse-ties=94 fine-ties=0
+      voxel levels per leaf: [(5, 251), (6, 509), (7, 63), (8, 264), (9, 94)]   per internal: [(1, 1180)]
+    B nodes=1573  reps=842   vci=5656  multi=787   descending=0 coarse-ties=1  fine-ties=0
+      voxel levels per leaf: [(5, 200), (6, 413), (7, 1), (8, 172), (9, 1)]     per internal: [(1, 786)]
+    C nodes=1235  reps=637   vci=4039  multi=618   descending=0 coarse-ties=0  fine-ties=0
+      voxel levels per leaf: [(5, 286), (6, 332)]                              per internal: [(1, 617)]
+    D nodes=291   reps=165   vci=920   multi=146   descending=0 coarse-ties=0  fine-ties=0
+      voxel levels per leaf: [(5, 101), (6, 45)]                               per internal: [(1, 145)]
+    FLEET nodes=5460 multi-level=2732 descending=0 coarse-ties=95 fine-ties=0 vci=19503
+
+    A size=56686507 sha=20311c3d8aa7   B size=54330066 sha=71ad639df4ec
+    C size=10462304 sha=06fea5620e63   D size=6567570  sha=80568f377664
+    A payload_size=75679092 == sum(count*size)=75679092 (and for B, C, D alike)
+
+The probe uses nothing but `atreeviewer.core.container`: it reads `voxel_index_offset` and
+`voxel_index_count` off the node rows and `lod_error` off the representation rows they index,
+so the numbers are the file's, not a layer's summary of the file.
+
+### Verdicts for facade.py
+
+| # | anchor | quoted text | evidence | verdict |
+| --- | --- | --- | --- | --- |
+| F1 | :979-981 | "the shipped coarse ends really do tie -- 94 of tier A's 1181 multi level nodes share one largest ``lod_error``, and 95 of the 2732 multi level spans of the four shipped files do (A 94, B 1, C 0, D 0)" | measured off the bytes above: A multi 1181 / coarse-ties 94, B 787 / 1, C 618 / 0, D 146 / 0, fleet 2732 / 95; and `nodes 2361 / reps 1236 / vci 8888` match the delivered figures | **HELD** |
+| F2 | :982-984 | "Re-measured 2026-12-14 by ``tools/_order_scan.py`` on the shipped bake, which is the table ``docs/order_impact.md`` section 0 prints now" | `docs/order_impact.md:30-35` prints A 2361 1236 8888 1181 1087 0 94, B 787 1, C 618 0, D 146 0, and `py tools/_order_scan.py` on the four shipped files printed the same figures this session. The table's own date line (:28) still reads 2026-12-13; the numbers are what it prints now | **HELD** |
+| F3 | :904-905 | "All 2732 multi level ladders measured across the four shipped assets are non-decreasing in ``lod_error``" | descending=0 in all four files, on 2732 multi-level spans | **HELD** |
+| F4 | :906 | "(proposed ruling 10.82)" | 10.82 is not proposed: `docs/CONTRACT.md:6635` "## 10.82 A node span whose lod_error decreases is refused; a tie is not", "**The message, landed.**", with both readers' anchors | **CORRECTED** |
+| F5 | :2517-2518 | "Fine to coarse, which is the order format 4 stores, so LOD 0 is the finest proxy" | Resources.h:65 "ordered fine to coarse: LOD0 is the finest"; Resources.h:162-163 states the same for the cluster order; the measured ladders never decrease | **HELD** |
+| F6 | :2518-2519 | "and the error rises with the ladder position" | non-decreasing, not strictly rising: 95 of the 2732 spans repeat the coarse-end value, and Resources.h:76 makes `lod_error` the voxel size, which two levels can share | **CORRECTED** (one word) |
+| F7 | :2519-2521 | "which is the wave 2 ruling on ``docs/NAMING.md`` Q9 (that file is still a proposal, so this comment is the applied record)" | `docs/NAMING.md:3` "Status: **adjudicated and binding.**", and Q9 at :34 is the rule the sentence describes. The parenthetical is false | **CORRECTED** |
+| F8 | :2521-2523 | "The counter below is named ``lod_index`` for the reason NAMING A42 gives: it is a position in this node's ladder, which is what the published key holds" | A42 (`docs/NAMING.md:271`) states a scope, not that reason: "the `rank` parameter of `voxel_label` becomes `lod_index` (Q9) -- **landed** at `model.py:voxel_label`". The reason is Q9's | **CORRECTED** (attribution) |
+| F9 | :2523-2525 | "It is still derived independently of this counter -- ``fill_lod_indices`` reads the error, not the loop" | `facade.py:921-948`: mesh rows are skipped, a stated ``lod_index`` outranks a derived one, the sort key is `float(row["lod_error"])`, and the published slot comes from `enumerate(voxels)` after that sort | **HELD** |
+| F10 | :2528-2530 | "no shipped asset does (every internal node of all four files carries exactly one)" | internal-node histograms above: every internal node in A/B/C/D has `voxel_index_count == 1` (1180, 786, 617, 145 of them), while leaves carry 5 to 9 | **HELD** |
+| F11 | :650-653 | "this table refuses every name in it: eight of the nine are string literals in the pre-rename facade (``git show 4d19774:atreeviewer/ui/facade.py``)" | `RETIRED_ROW_KEYS` (`:678-688`) has exactly 9 entries. Literal census in `git show 4d19774:atreeviewer/ui/facade.py`: `cluster` 19, `part` 10, `rep_cluster` 5, `clusters_own` 3, `mesh_cluster` 2, `chosen_cluster` 1, `cluster_space` 1, `voxel_clusters` 1 = 8 names with a witness; only `parts` has none there (0) and the comment says so and cites its real witness, `out["parts"] = sorted(...)` at ``4d19774`` controller:871 | **HELD** |
+| F12 | :663-665 | "it refuses neither ``voxel_cluster``, ``mesh_clusters`` nor ``cluster_bounds``, and it rejects neither ``builder_version``, ``cluster_count`` nor ``cluster_summary``: those six are refused at the CLI reply door" | all six are members of `protocol.RETIRED_WIRE_KEYS` (`protocol.py:200-214`, table size 14) and none is in `facade.RETIRED_ROW_KEYS` (9 keys); the door that refuses them raises `RetiredWireNameError` from `refuse_retired_key` | **HELD** |
+| F13 | protocol.py:196-199 <-> facade | the four B28 names are the facade's door, not the wire's | `rep_cluster`, `clusters_own`, `chosen_cluster`, `cluster_space`: present in `RETIRED_ROW_KEYS` (True x4), absent from `RETIRED_WIRE_KEYS` (False x4); NAMING.md:415 B28 lists the pair the bundle keys moved from | **HELD** |
