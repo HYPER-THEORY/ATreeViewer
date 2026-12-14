@@ -61,6 +61,16 @@ whole ladder block. Four calls state that shape:
     ``tied_archetypes``, ``tie_groups``, the span and reply list censuses, and
     ``reply_list_sample`` -- the reply list of one leaf as the reader states it.
 
+Every representation row of a bake asset carries ``SHIPPED_RANGE_COUNT`` material ranges whose
+``material_index`` values are the ordered tuple ``(0, 1)``, both non empty, tiling the row's own
+elements. That is the shipped law, counted on the four bakes in ``docs/review/w6_fixture_shape.md``:
+``num_material_ranges`` is 2 on all 1236 / 842 / 637 / 165 rows there and the range table is exactly
+twice the row count. Before it, the writer cycled materials over a row's elements, so roughly 97 per
+cent of rows collapsed onto a single range and the corpus never took the two range path a shipped
+file always takes. ``shipped_range_bricks`` and ``shipped_range_materials`` lay elements out to
+order, ``_check_bake_manifest`` measures the result from the written arrays, and the histogram lands
+in ``bake_case["material_range_law"]``.
+
 ``BAKE_EVIDENCE`` / ``bake_evidence_kwargs(tag)``
     the layout of ``Tree_Yoshino_Cherry_01_{A,B,C,D}.atree`` measured off the shipped
     bytes, and the kwargs that rebuild that row through ``write_bake_asset`` alone.
@@ -223,6 +233,53 @@ def pattern_bricks(count: int, material_count: int, start: int = 0) -> List[Bric
             offsets = full_brick_offsets()
         bricks.append(BrickSpec(position, offsets, material=(start + index) % material_count))
     return bricks
+
+
+#: How many material ranges one shipped representation row carries.  Measured on the four
+#: bakes by ``docs/review/w6_fixture_shape.md``: ``num_material_ranges`` (docs/FORMAT.md 5, the
+#: 12 byte ``PackedMaterialRange`` row group of the representation record at offset 16) is 2 on
+#: every one of the 1236 / 842 / 637 / 165 rows, the two ``material_index`` values are always
+#: the ordered pair (0, 1), and no row holds a zero length range.  That is ``num_materials == 2``
+#: and ``voxel_materials_mask == 0x3`` expressed as a tiling: the builder splits a row's elements
+#: once per material, so a row with a single element cannot exist in a shipped file.
+SHIPPED_RANGE_COUNT = 2
+
+
+def shipped_range_bricks(count: int, start: int = 0) -> List[BrickSpec]:
+    """Bricks laid out the way a shipped representation row lays its elements out.
+
+    ``pattern_bricks`` cycles the material index, which is what the hand built fixtures want:
+    cycling three materials over four bricks yields three or four runs, and those assets are the
+    multi segment material sample (``tests/test_format_synthetic.py`` counts it).  A bake row is
+    not that shape.  It is two runs, material 0 then material 1, both non empty, so that
+    ``_runs_from_elements`` in the writer turns them into the two ``PackedMaterialRange`` rows the
+    shipped table carries.  The split moves with ``start`` so two rows of one ladder do not share
+    the same element count by accident, which would make a range length assertion vacuous.
+    """
+    if count < SHIPPED_RANGE_COUNT:
+        raise ValueError(
+            "a row holding %d non empty material ranges needs %d elements, got %d"
+            % (SHIPPED_RANGE_COUNT, SHIPPED_RANGE_COUNT, count)
+        )
+    split = 1 + (int(start) % (count - 1))
+    bricks: List[BrickSpec] = []
+    for index in range(count):
+        position, offsets = BRICK_PATTERNS[(start + index) % len(BRICK_PATTERNS)]
+        if offsets is None:
+            offsets = full_brick_offsets()
+        bricks.append(BrickSpec(position, offsets, material=int(index >= split)))
+    return bricks
+
+
+def shipped_range_materials(total: int, start: int = 0) -> List[int]:
+    """The triangle material list of a shipped shaped mesh row: two runs, ``(0, 1)``."""
+    if total < SHIPPED_RANGE_COUNT:
+        raise ValueError(
+            "a mesh row holding %d non empty material ranges needs %d triangles, got %d"
+            % (SHIPPED_RANGE_COUNT, SHIPPED_RANGE_COUNT, total)
+        )
+    split = 1 + (int(start) % (total - 1))
+    return [0] * split + [1] * (total - split)
 
 
 def rotation_y(angle: float) -> np.ndarray:
@@ -1467,10 +1524,14 @@ def write_bake_asset(
                 )
 
     def _bake_mesh_spec(archetype):
-        # One cube per archetype, with both materials used, so an archetype is distinguishable in the
-        # material range table as well as by its row id.
+        # One cube per archetype, split into the two material runs a shipped mesh row carries:
+        # material 0 then material 1, both non empty, so the row's two ranges are the ordered
+        # pair (0, 1) exactly as the four shipped bakes store them. The split moves with the
+        # archetype so an archetype is still distinguishable in the range table as well as by its
+        # row id, which is what the old cycling spelling bought and what the law leaves room for.
         return MeshSpec(
-            CUBE_POSITIONS, CUBE_TRIANGLES, [archetype % 2] * 8 + [(archetype + 1) % 2] * 4
+            CUBE_POSITIONS, CUBE_TRIANGLES,
+            shipped_range_materials(len(CUBE_TRIANGLES), archetype),
         )
 
     plan = plan_bake_layout(
@@ -1589,7 +1650,7 @@ def write_bake_asset(
         for step, error in enumerate(errors):
             rows.append(
                 builder.add_voxel_representation(
-                    VoxelSpec(error, pattern_bricks(1 + (step % 2), 2, archetype + step)),
+                    VoxelSpec(error, shipped_range_bricks(2 + (step % 2), archetype + step)),
                     space=SPACE_LOCAL,
                 )
             )
@@ -1624,7 +1685,7 @@ def write_bake_asset(
             error = 4.0 + 2.0 * (step % 7) + 1.0 * level
             rows.append(
                 builder.add_voxel_representation(
-                    VoxelSpec(error, [BrickSpec((step % 5 - 2, level - 1, -step % 3), ((0, 0, 0), (1, 1, 1)), material=step % 2)]),
+                    VoxelSpec(error, shipped_range_bricks(2, step + level)),
                     space=SPACE_ASSEMBLY,
                 )
             )
@@ -1655,7 +1716,7 @@ def write_bake_asset(
             builder.add_voxel_representation(
                 VoxelSpec(
                     ceiling + 8.0 + 4.0 * step,
-                    [BrickSpec((step % 3 - 1, 1, -step % 2), ((0, 0, 0), (1, 1, 1)), material=1)],
+                    shipped_range_bricks(2, 1 + step),
                 ),
                 space=SPACE_ASSEMBLY,
             )
@@ -1673,7 +1734,7 @@ def write_bake_asset(
             builder.add_voxel_representation(
                 VoxelSpec(
                     ceiling + 64.0 + 4.0 * step,
-                    [BrickSpec((step % 3 - 1, 0, -step % 2), ((0, 0, 0), (1, 1, 1)), material=0)],
+                    shipped_range_bricks(2, 4 + step),
                 ),
                 space=SPACE_ASSEMBLY,
             )
@@ -2032,6 +2093,53 @@ def _check_bake_manifest(
             "rows claimed by a leaf and an internal node are %s, the plan said %s"
             % (conflicts, plan["shared_rows"])
         )
+    # The material range law of a shipped bake, measured on the rows this writer just made.
+    # Every one of the 1236 / 842 / 637 / 165 representation rows in the four files carries
+    # SHIPPED_RANGE_COUNT ranges, their material indices are the ordered pair (0, 1), no range is
+    # empty, and a row's ranges tile that row's own elements from element 0 upward without a gap
+    # (docs/FORMAT.md 5, and the count is in docs/review/w6_fixture_shape.md). Before this
+    # measurement the writer cycled materials instead of splitting once, so most rows landed on one
+    # range and the corpus never exercised the two range path the product takes on shipped data.
+    range_rows = manifest["arrays"]["material_ranges"]
+    range_hist: Dict[int, int] = {}
+    range_tuples: Dict[Tuple[int, ...], int] = {}
+    range_empty = 0
+    range_untilled: List[int] = []
+    for index, row in enumerate(rows):
+        owned = int(row["num_material_ranges"])
+        first = int(row["first_material_range"])
+        mine = [range_rows[first + offset] for offset in range(owned)]
+        range_hist[owned] = range_hist.get(owned, 0) + 1
+        key = tuple(int(r["material_index"]) for r in mine)
+        range_tuples[key] = range_tuples.get(key, 0) + 1
+        range_empty += sum(1 for r in mine if int(r["num_elements"]) == 0)
+        elements = (
+            int(row["num_bricks"]) if int(row["flags"]) & 1 else int(row["num_tris"])
+        )
+        cursor = 0
+        tiled = True
+        for r in mine:
+            if int(r["first_element"]) != cursor:
+                tiled = False
+                break
+            cursor += int(r["num_elements"])
+        if not tiled or cursor != elements:
+            range_untilled.append(index)
+    if range_hist != {SHIPPED_RANGE_COUNT: len(rows)}:
+        problems.append(
+            "material ranges per representation row are %s, the shipped law is %d on every row"
+            % (sorted(range_hist.items()), SHIPPED_RANGE_COUNT)
+        )
+    off_law = {k: v for k, v in range_tuples.items() if k != tuple(range(SHIPPED_RANGE_COUNT))}
+    if off_law:
+        problems.append("material index tuples %s, the shipped law is %s"
+                        % (sorted(off_law.items()), tuple(range(SHIPPED_RANGE_COUNT))))
+    if range_empty:
+        problems.append("%d material ranges are empty, and no shipped row holds one" % range_empty)
+    if range_untilled:
+        problems.append(
+            "ranges of rows %s do not tile their own elements once" % range_untilled[:6]
+        )
     if problems:
         raise RuntimeError("bake asset does not match its plan: " + "; ".join(problems))
     groups = [
@@ -2131,6 +2239,21 @@ def _check_bake_manifest(
             "voxel" if int(rows[row]["flags"]) & REPRESENTATION_FLAG_VOXEL else "mesh"
             for row in range(int(counts["representations"]))
         ],
+        # The measured range law of this file, published so a test and the review document read
+        # the same numbers the writer enforced. ``histogram`` is ``num_material_ranges`` per
+        # representation row, which is the field a shipped bake pins at 2; ``material_tuples``
+        # shows how the rows of the table split their elements; ``tiling_breaks`` counts rows
+        # whose ranges do not cover their own elements exactly once. The shipped file reports the
+        # same four numbers in docs/review/w6_fixture_shape.md next to the replica.
+        "material_range_law": {
+            "rows": len(rows),
+            "histogram": sorted(range_hist.items()),
+            "material_tuples": sorted((list(k), v) for k, v in range_tuples.items()),
+            "empty_ranges": range_empty,
+            "tiling_breaks": len(range_untilled),
+            "ranges": int(counts["material_ranges"]),
+            "law": SHIPPED_RANGE_COUNT,
+        },
         # The span census of the file. A bake tree has no empty span and no span that
         # reaches past the index array, so a nonzero entry here is the reader's evidence that
         # a knob landed rather than a claim about the format.
