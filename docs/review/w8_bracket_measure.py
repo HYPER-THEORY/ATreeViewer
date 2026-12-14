@@ -315,7 +315,7 @@ def check():
                                 % (commit, cell))
         if cell == "cut" and finished(report):
             print("note %s cut: the shipped guard did not truncate this run" % commit)
-    for commit, _ in BRACKET:
+    for commit, _, _ in BRACKET:
         for cell in CELLS:
             if (commit, cell) not in seen:
                 problems.append("missing log: %s %s" % (commit, cell))
