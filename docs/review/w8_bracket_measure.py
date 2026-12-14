@@ -8,12 +8,13 @@ the log of a stopped run prints a TOTAL line that reads like one. Every log this
 driver writes is therefore pushed through ``tools/_run_audit.py`` before it is
 allowed into the report, and the report says which of the two it is.
 
-Four commits are in scope, each checked out into its own pristine worktree under
+Five commits are in scope, each checked out into its own pristine worktree under
 ``worktrees/`` (gitignored, so the runs cannot dirty a delivered tree):
 
     2e39fa7  the commit the regression window is said to start after
     724b55f  mid window
     e11385d  the round-6 base, where 17 failures were reported
+    fb6f327  main one commit before the round-7 base, the commit the 17 were quoted from
     4082ce3  the round-7 base, current main
 
 For each of them this driver runs the default suite list twice with a budget high
@@ -29,7 +30,7 @@ Usage:
     py -X utf8 docs/review/w8_bracket_measure.py --check
     py -X utf8 docs/review/w8_bracket_measure.py --audit docs/review/w8_bracket_e11385d_cut.log
 
-``--all`` is the slow path (twelve selftest invocations, sequential on purpose so
+``--all`` is the slow path (fifteen selftest invocations, sequential on purpose so
 two runs never share the machine and skew each other's seconds). ``--report``,
 ``--reelide`` and ``--check`` read only the logs that are already on disk, so the
 document can be regenerated, and its paths re-scrubbed, without running anything.
@@ -58,7 +59,11 @@ BRACKET = (
     ("4082ce3", "_dev2_d_4082", "round-7 base, current main"),
 )
 CELLS = ("c1", "c2", "cut")
-HIGH_BUDGET = "300"
+# 300s was enough on a quiet machine (the same tree completes in 66s). It was not enough at
+# 22:34 with three other members' runs in flight: that cell spent 297.63s of 300s. The value is
+# therefore settable, and every log records the budget its own TOTAL line names, so a raised
+# number cannot be mistaken for the shipped guard.
+HIGH_BUDGET = os.environ.get("W8_BUDGET", "300")
 PREFIX = "w8_bracket_"
 NOTE = re.compile(r"^ {6}(\S+): (.*)$")
 WITNESS = re.compile(r"^ {2}load witness .*?\) (?P<ratio>\d+\.\d+)x stall .*? -- (?P<band>.*?)\s*$")
@@ -156,25 +161,30 @@ def total_line(text):
     return hit or "no TOTAL line: the run never printed one"
 
 
+WALL = re.compile(r"^wall (\d+\.\d+) s$")
+
+
 def emit_matrix(audit_module):
     print("every log this driver wrote, audited\n")
     print("commit   cell  exit  wall     verdict           findings  start witness / end witness")
-    print("TOTAL line and abort markers\n")
+    print("TOTAL line, abort markers, and the reason for any lie\n")
     for commit, cell, path in logs():
         text = read(path)
         parsed = audit_module.parse_log(text)
         report = audit_module.audit(text)
         bands = band_lines(text)
-        wall = next((line.strip() for line in text.splitlines()
-                     if line.strip().startswith("wall ")), "wall ?")
+        wall = next((match.group(1) for line in text.splitlines()
+                     if (match := WALL.match(line.strip()))), "?")
         exit_code = "?" if parsed["exit_code"] is None else parsed["exit_code"]
         print("%-8s  %-3s  %4s  %-8s  %-17s  %2d       %s"
-              % (commit, cell, exit_code, wall.replace("wall ", ""), report["verdict"],
+              % (commit, cell, exit_code, wall + " s", report["verdict"],
                  len(report["findings"]),
                  ", ".join("%sx %s" % (ratio, band) for ratio, band in bands) or "no witness line"))
         print("    %s" % total_line(text))
         for marker in report["abort_markers"]:
             print("    abort marker: %s" % marker)
+        for finding, detail in zip(report["findings"], report["details"]):
+            print("    why: %s -- %s" % (finding, detail))
 
 
 def emit_suites(audit_module):
