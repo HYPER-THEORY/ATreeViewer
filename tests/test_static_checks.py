@@ -55,6 +55,9 @@ _FILE_CACHE: dict = {}
 _SOURCE_CACHE: dict = {}
 _TREE_CACHE: dict = {}
 
+#: Key under which ``iter_files`` parks the one directory listing every suffix set filters.
+_ALL_FILES = "*"
+
 #: Contract 7 pins the syntax level, and every AST rule in this module reads it from
 #: one shared parse per file at that level. ``parsed`` caches the tree and the syntax
 #: error together, so the suite costs one read and one parse per module instead of
@@ -100,12 +103,49 @@ def walk_nodes(tree: ast.AST) -> list:
     return found
 
 
+_IMPORT_SCANS: dict = {}
+
+
+def import_nodes(tree: ast.AST) -> list:
+    """Every ``import`` and ``from`` statement of a parsed file, in ``ast.walk`` order.
+
+    Three rules want exactly this list from the same trees -- the pytest import ban, the Qt
+    binding scan and the tools boundary -- and each walked the whole module to find it.  A
+    5900 line test module holds about 30 000 nodes and a dozen imports, so the filter runs
+    once per parse and the rules read its result.  Only the walk is shared; every rule still
+    reads every import node it read before.
+    """
+    if tree is None:
+        return []
+    found = _IMPORT_SCANS.get(tree)
+    if found is None:
+        found = [
+            node for node in walk_nodes(tree)
+            if isinstance(node, (ast.Import, ast.ImportFrom))
+        ]
+        _IMPORT_SCANS[tree] = found
+    return found
+
+
 def iter_files(suffixes=SOURCE_SUFFIXES):
-    """The file set is stable inside one run, so the nine rules share it."""
+    """The file set is stable inside one run, so the nine rules share it.
+
+    One directory listing answers every suffix set: the tool's own scan asks git for the
+    tracked tree and then filters, so asking it five times (``.py``, the source suffixes,
+    the four prose suffixes, ``.wgsl``) costed five ``git ls-files`` children at about
+    100 ms each. Filtering the cached listing returns the same paths in the same order --
+    the tool sorts the listing before it filters -- and the unfiltered key is the listing
+    itself, so no rule sees a wider or narrower file set than it read before.
+    """
     key = tuple(suffixes)
     if key not in _FILE_CACHE:
         scan = _load_tool("_scan")
-        _FILE_CACHE[key] = list(scan.iter_source_files(ROOT, suffixes))
+        every = _FILE_CACHE.get(_ALL_FILES)
+        if every is None:
+            every = list(scan.iter_source_files(ROOT, None))
+            _FILE_CACHE[_ALL_FILES] = every
+        wanted = tuple(s.lower() for s in suffixes)
+        _FILE_CACHE[key] = [path for path in every if path.lower().endswith(wanted)]
     return _FILE_CACHE[key]
 
 
@@ -375,7 +415,7 @@ class StaticCheckTest(unittest.TestCase):
             tree = tree_for(path)
             if tree is None:
                 continue
-            for node in walk_nodes(tree):
+            for node in import_nodes(tree):
                 root = None
                 if isinstance(node, ast.Import):
                     root = next((alias.name.split(".")[0] for alias in node.names if alias.name.split(".")[0] == _PYTEST), None)
@@ -661,7 +701,7 @@ def _has_future_annotations(tree: ast.AST) -> bool:
 
 def _imported_roots(tree: ast.AST):
     names = set()
-    for node in walk_nodes(tree):
+    for node in import_nodes(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 names.add(alias.name.split(".")[0])

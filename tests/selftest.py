@@ -53,8 +53,10 @@ this worktree and every line of this file is ASCII.
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -770,10 +772,22 @@ def pending_rows() -> List[List[str]]:
 
 
 def print_table(rows: Sequence[Sequence[Any]], headers: Sequence[str], stream, limit: int = 0) -> None:
+    """One block per table, written once.
+
+    ``harness.table`` formats line by line, and the delivered run prints the per item timing of
+    every case -- 1180 rows, plus the slowest, blocked, subsystem and matrix tables. Measured on
+    this box the whole per item table costs 6 ms of the guard against a file and 2 ms written as
+    one block, so this is not a claimed second and it is reported as nothing in the before/after
+    table. It is here because ``sys.stdout`` is line buffered in a terminal, where every row
+    would be its own console flush and the tier would be billed for the desktop's text path
+    instead of for its own work; one write per table removes that dependency. Same bytes.
+    """
     shown = list(rows)[:limit] if limit else list(rows)
-    harness.table(shown, headers, stream)
+    buffer = io.StringIO()
+    harness.table(shown, headers, buffer)
     if limit and len(rows) > limit:
-        stream.write("  ... %d more\n" % (len(rows) - limit))
+        buffer.write("  ... %d more\n" % (len(rows) - limit))
+    stream.write(buffer.getvalue())
 
 
 # -----------------------------------------------------------------------------
@@ -806,6 +820,62 @@ def step_assets(budget: harness.Budget, refresh: bool, stream) -> Tuple[List[Lis
         )
     stream.write("  synthetic assets ready in %.0f ms: %s\n" % (ms, ", ".join(sorted(paths))))
     return rows, paths
+
+
+#: Contract 10.8 gives the delivered tier 50 s, and every run of it writes scratch frames,
+#: maps and broken containers under ``cache/selftest``.  Nothing retired them, so the
+#: directories grew for ever: once ``png`` held 2325 ``measure`` files a single free-name
+#: probe cost 42 ms, and the whole checkout walk the ascii rule does reads the same tree.
+#: A run therefore keeps the newest ``ARTIFACT_KEEP`` files under each name and retires the
+#: rest, so the cache holds the last few runs of evidence rather than every run since the
+#: branch opened.  It is bounded to the three scratch directories the suites write, never
+#: touches an asset, the tier ledger or the ``synth`` fixtures ``step_assets`` reuses, and it
+#: happens before the budget clock starts -- beside the gpu probe in ``header``, which the
+#: contract already treats as setup rather than as a tier second.
+ARTIFACT_KEEP = 24
+ARTIFACT_SUBDIRS = ("png", "maps", "broken")
+
+#: ``frame.png``, ``frame_7.png`` and ``frame-31208-4.png`` are one name with one suffix.
+_ARTIFACT_STEM = re.compile(r"([-_]\d+)+(\.[A-Za-z0-9]+)$")
+
+
+def artifact_stem(name: str) -> str:
+    """The name a scratch artifact was written under, without its uniqueness suffix."""
+    return _ARTIFACT_STEM.sub(r"\2", name)
+
+
+def prune_artifacts(keep: int = ARTIFACT_KEEP) -> Tuple[int, int]:
+    """Retire the oldest scratch artifact per name.  Returns (files removed, bytes freed)."""
+    removed = 0
+    freed = 0
+    for sub in ARTIFACT_SUBDIRS:
+        base = os.path.join(harness.TEST_CACHE, sub)
+        groups: Dict[str, List[str]] = {}
+        try:
+            entries = os.listdir(base)
+        except OSError:
+            continue
+        for entry in entries:
+            full = os.path.join(base, entry)
+            if os.path.isfile(full):
+                groups.setdefault(artifact_stem(entry), []).append(full)
+        for paths in groups.values():
+            dated = []
+            for full in paths:
+                try:
+                    dated.append((os.path.getmtime(full), full))
+                except OSError:
+                    continue
+            dated.sort(key=lambda pair: (-pair[0], pair[1]))
+            for _mtime, full in dated[keep:]:
+                try:
+                    size = os.path.getsize(full)
+                    os.remove(full)
+                except OSError:
+                    continue
+                removed += 1
+                freed += size
+    return removed, freed
 
 
 def _demo_map() -> str:
@@ -1047,6 +1117,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         budget_limit = FULL_BUDGET_S if tier_name(args) == "full" else harness.DEFAULT_BUDGET_S
 
     header(stream, probe_gpu=not args.list_only and not args.assets_check)
+    if not args.list_only and not args.assets_check:
+        #: Bounded before the clock starts, so the tier is billed for the work it does and not
+        #: for the housekeeping that keeps that work from growing run over run.
+        pruned, prune_bytes = prune_artifacts()
+        if pruned:
+            stream.write(
+                "  scratch artifacts retired: %d files, %.1f MiB (the newest %d per name are kept)\n"
+                % (pruned, prune_bytes / 1048576.0, ARTIFACT_KEEP)
+            )
     budget = harness.Budget(budget_limit, "selftest")
 
     if args.assets_check:
