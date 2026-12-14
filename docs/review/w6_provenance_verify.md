@@ -257,3 +257,123 @@ so the numbers are the file's, not a layer's summary of the file.
 | F11 | :650-653 | "this table refuses every name in it: eight of the nine are string literals in the pre-rename facade (``git show 4d19774:atreeviewer/ui/facade.py``)" | `RETIRED_ROW_KEYS` (`:678-688`) has exactly 9 entries. Literal census in `git show 4d19774:atreeviewer/ui/facade.py`: `cluster` 19, `part` 10, `rep_cluster` 5, `clusters_own` 3, `mesh_cluster` 2, `chosen_cluster` 1, `cluster_space` 1, `voxel_clusters` 1 = 8 names with a witness; only `parts` has none there (0) and the comment says so and cites its real witness, `out["parts"] = sorted(...)` at ``4d19774`` controller:871 | **HELD** |
 | F12 | :663-665 | "it refuses neither ``voxel_cluster``, ``mesh_clusters`` nor ``cluster_bounds``, and it rejects neither ``builder_version``, ``cluster_count`` nor ``cluster_summary``: those six are refused at the CLI reply door" | all six are members of `protocol.RETIRED_WIRE_KEYS` (`protocol.py:200-214`, table size 14) and none is in `facade.RETIRED_ROW_KEYS` (9 keys); the door that refuses them raises `RetiredWireNameError` from `refuse_retired_key` | **HELD** |
 | F13 | protocol.py:196-199 <-> facade | the four B28 names are the facade's door, not the wire's | `rep_cluster`, `clusters_own`, `chosen_cluster`, `cluster_space`: present in `RETIRED_ROW_KEYS` (True x4), absent from `RETIRED_WIRE_KEYS` (False x4); NAMING.md:415 B28 lists the pair the bundle keys moved from | **HELD** |
+
+## 4. What this round changed in the three files
+
+Anchors in sections 1-3 are the merged state at `e11385d`, because that is the text under
+verification; the corrected blocks shift them by a handful of lines (the accessor sentence this
+round leaves alone, for instance, moved from :193-194 to :206-208).
+
+Comment prose only.  No label template, no refusal sentence, no identifier, no statement moved:
+
+    $ git diff --stat e11385d..HEAD -- atreeviewer/
+     atreeviewer/cli/protocol.py   | 52 +++++++++++++++++++++++++++----------------
+     atreeviewer/core/container.py | 12 +++++-----
+     atreeviewer/ui/facade.py      | 17 +++++++-------
+     3 files changed, 49 insertions(+), 32 deletions(-)
+
+protocol.py, five sentences (rows P1, P4, P5, P7, P8): fourteen -> thirteen names that were
+reply keys, with `cluster_count` named as the one that was not; the six the rewriter left alone
+are now listed as five witnessed plus one unwitnessed, instead of three of them being called
+reply keys; the controller census now states its syntax and its per-file basis (14 keys in the
+controller, 19 across the three writer files, 0 for `voxel_cluster`, whose eight controller hits
+are the two longer spellings); the replay volume is the grammar-matched one (51 of 105 served
+replies, 13 distinct keys) with the four commands that carry them; and the resource/fallback
+contribution is stated as the `cluster_count` method whose value went out under the two names
+the table also refuses.
+
+container.py, one sentence (rows C1, C2): the enum is `ArrayIndex` with `kArray*` members, and
+the two representation sections are the *builder's* `kArrayVoxelClusterIndices`/`kArrayClusters`
+while `voxel_representation_indices`/`representations` are the viewer's -- which is what the rest
+of the same paragraph had been arguing.  The scanner now resolves those two names to the
+authority by itself:
+
+    atreeviewer/core/container.py:56 keep:upstream-name -- builder symbol,
+      Builder/AssemblyTreeResources.cpp:45 enum kArrayVoxelClusterIndices (W2/W4)
+    atreeviewer/core/container.py:56 keep:upstream-name -- builder symbol,
+      Builder/AssemblyTreeResources.cpp:46 enum kArrayClusters (W2/W4)
+
+facade.py, three clauses (rows F4, F6, F7, F8): 10.82 is landed in CONTRACT.md rather than
+proposed, NAMING.md is adjudicated and binding rather than a proposal, A42 landed the `lod_index`
+spelling rather than arguing for it, and the error is non-decreasing along the ladder rather than
+rising, since 95 of the 2732 spans repeat their coarse-end value.
+
+## 5. Gate state after the change, and what this round could not close
+
+    $ py tools/_rename.py --gate ; echo rc=$?
+      allowlisted old words, each row with a reason and an owner  2922
+      kept but unexplained -- add a row to ALLOWLIST                0
+      todo -- actionable                                            0
+      rows used / rows in the table                             23 / 27
+      residue        0  retired vocabulary the tree still uses (none)
+      gate: no actionable hits remain
+      gate: the audit's split -- domain residue 0 in 0 files, retained technical names 2918,
+            deferred 4, unexplained 0
+      gate: policy names judged by scope -- violation 0 / exempt 15 / ambiguous 0 / none 9
+      gate: 4 allowlist rows tolerate nothing: W-POLICY-A42, W-NAMING-PRODUCT,
+            W-HISTORY-CORE, W-HISTORY-UI
+            delete them: py tools/_rename.py --drop W-POLICY-A42,W-NAMING-PRODUCT,
+                         W-HISTORY-CORE,W-HISTORY-UI --apply
+      gate: cross-references resolve -- every role target names a live identifier and every
+            file:line anchor sits inside its file
+      gate: outward copy: 1343 strings in 35 files, 60555 characters,
+            fingerprint 2a5bbe44ca8133ce
+      gate: outward copy matches the frozen point (2a5bbe44ca8133ce), 1343 strings
+      rc=1
+
+The exit code is not a claim of this round and it is not a regression: the same command on the
+same three files at `e11385d` reports the same four rows and the same rc=1 (see the baseline run
+pasted in the round report).  What changed is the deferred column: 15 sites at the base, 4 now,
+and the 4 that remain are `W-NAMING-TESTS` (1) and `W-ANNOT-TESTS` (3), both dev5's.  Every
+dev3-owned row is now empty, which is the state the gate itself says should be deleted.  Dropping
+them edits `tools/_rename.py`, which this round does not own, so the closure needs dev2 to run
+the printed command.
+
+    $ py tools/_ladder_scan.py --gate | tail -2
+      10.79 check: 5476 nodes, 5476 ladders, 0 findings
+        both readers return the stored span, label from stored position, mesh last      rc=0
+
+    $ py tools/check_ascii.py .
+      ASCII check ok: 134 file(s) clean
+    $ py tools/check_py310.py
+      Python 3.10 check ok: 100 file(s) clean
+
+    $ py tests/selftest.py --quick --quiet        # 16 suites
+      suite test_static_checks   2820 ms   17 pass  1 fail  0 error  0 skip
+      (all other suites 0 fail 0 error)
+
+`test_static_checks.test_no_machine_absolute_paths` fails, and it is not this round's file:
+
+    docs/review/w5_dev4_range_law.py:24 C:/Users/
+    docs/review/w5_dev4_replica_stability.txt:13 C:/Users/
+    docs/review/w5_dev4_shape_gap.py:25 C:/Users/
+
+`git log --oneline -1 -- docs/review/w5_dev4_range_law.py` prints `e11385d`, so the three
+offenders came in with the round-5 recovery and belong to dev4.  The check scans
+`.py/.wgsl/.toml/.txt` and not `.md`, so this document's own absolute paths are not a fourth
+offender -- but the same three files are why `--quick` exits 1 today, and dev4 should be told.
+
+### Things found false or thin that this round did not change
+
+| finding | why it stayed |
+| --- | --- |
+| The `W-HISTORY-UI` and `W-HISTORY-CORE` rows describe their basis as "next merge: dev3 verifies the two refusal-table comments", and the `W-HISTORY-UI` row anchors `protocol.py:194` -- six lines off in the merged file, at :194 the merged file is prose inside the sentence about `node_mesh_cluster`, whose accessor claim sits at :193-194 and :198; the row's own anchor lands one line into that sentence either way | the rows live in `tools/_rename.py` (dev2).  Verified here so dev2 can drop them; an anchor fix would be an edit to a file this round may not touch |
+| `docs/NAMING.md` A42 still reads "the six locals still spelled `rank` are dev3's `facade.py` and dev5's `test_core_format.py`, deferred as W-POLICY-A42" -- dev3's half is empty (the scanner judges policy names by scope with "violation 0", and the row tolerates nothing in `facade.py`) | `docs/NAMING.md` is dev2's; recorded so the row and the doc can be dropped together |
+| `docs/NAMING.md` still carries a "nothing here is applied to product code yet" style line next to a Status line that reads "adjudicated and binding" | same ownership; the facade correction in section 4 removed the product-side half of the confusion |
+| `docs/order_impact.md:28` dates its own table 2026-12-13 while `facade.py:982` says the figures were re-measured 2026-12-14 | both are true -- the numbers did not move between the two dates -- and the doc is dev1's.  Left alone rather than "fixed" to a date that would then disagree with the re-bake note above it |
+| `tools/_ladder_scan.py` reports 5476 nodes against this document's 5460 | different bases, both correct: 5460 is the four shipped files counted off the bytes, 5476 is what the gate's file set covers.  No comment in the tree equates them, so nothing was corrected |
+| No `CODE-IS-WRONG` verdict was reached in any of the 37 claims | nothing to escalate: the behaviour the comments describe is the behaviour the shipped bytes and the authority specify |
+
+### Uncovered by this round
+
+* The pre-rename `4d19774` replay reached 13 of 14 wire names; `cluster_count` remains unverifiable
+  on a stream because the name was never one, so its refusal stays a rule rather than a record.
+* `RETIRED_ROW_VALUES` (facade.py:696-698, one entry, `space: {part: local}`) was checked for
+  membership only; the dispatch named the provenance paragraph, not the value table, and the
+  value ruling itself is CONTRACT.md's 10.5x territory (dev8).
+* The `bf5df80^` build's `describe`/`channel` replies were replayed for their keys, not for their
+  values; a value-level diff of the two grammars is dev4/dev5 test territory and this round was
+  told not to add test time.
+* Section 0's authority path correction was applied to this document only.  If any tracked file
+  elsewhere cites `Desktop/Projects/GitHub/ARP`, that citation is unverifiable on this machine and
+  was not searched for exhaustively.
