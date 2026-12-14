@@ -123,8 +123,8 @@ Tier A, full row list (B, C and D move the same way; their figures are in the tr
 | sum_m_tris | 1916371 | 1916371 | 84 | 84 | unchanged |
 | file bytes (header line) | 56686507 | 56686507 | 541428 | 1106660 | replica moved |
 
-The other three tiers, replica side, old -> new (measured from `cache/selftest/w8_old`, whose three
-files are the pre-round-7 outputs verbatim):
+The other three tiers, replica side, old -> new (old column read from
+`git show 4082ce3:docs/review/w5_dev4_shape_gap.txt`, new from this branch):
 
 | slot | B old -> new | C old -> new | D old -> new |
 |---|---|---|---|
@@ -138,7 +138,9 @@ files are the pre-round-7 outputs verbatim):
 Everything else in those three blocks -- `material_names` 108/24, `instances`, `nodes`,
 `voxel_representation_indices`, `representations`, `decode_infos`, `mesh_positions`, `mesh_indices`,
 `mesh_attributes`, `sum_m_verts`, `sum_m_tris` -- is identical old to new on the replica side, and the
-real halves are unchanged in every column of all four tiers.
+real halves are unchanged in every column of all four tiers. Every figure in the two tables above is
+quoted from `git show 4082ce3:docs/review/w5_dev4_shape_gap.txt` against the file on this branch, so
+the comparison is reproducible from the repository alone and needs no scratch directory.
 
 Why these and only these: the round-6 law makes every representation row carry two ranges instead of
 collapsing to one, and a range carries a material count, so the row count is unchanged while
@@ -160,8 +162,9 @@ still match the real file is the point of the probe.
 | `bytes_match` | False x4 | False x4 | unchanged, and still the honest answer: a replica is a shape replica, not a byte replica |
 | `scratch kept under ...` | `C:/Users/.../worktrees/dev4/cache/selftest/dev4_w6_stability` | `cache/selftest/dev4_w6_stability` | the offender, now relative |
 
-The digests had to move: they hash the bytes the fixture writes, and those bytes changed in round 6.
-They are stable across two runs on this branch, which is the property the probe exists to check.
+The digests had to move: they hash the bytes the fixture writes, and those bytes changed when the
+range law landed on `main` at `4082ce3`. They are stable across two runs on this branch, which is the
+property the probe exists to check.
 
 ## 3. Goal 3 -- what the node side actually holds, and the correction to round 6
 
