@@ -581,6 +581,14 @@ tier on a machine with no visible monitor would have exited 3 before it photogra
 `02b`, `90` and `91` are the theme audit, the dock-split probe, the baseline verdict and the teardown
 group -- not extra steps.
 """)
+    prose(out, """
+The check count is the round-5 record plus exactly one row.  `docs/review/w5_baseline.md` section 4
+tabulates 122 checks per tier for this build; these sittings print %s for A/B/C/D, and the one addition is the lane
+this document is about, `90 the desktop path is signed off on unmasked pixels` -- asserted present and
+unique in every manifest by section 5, so a tier that had not run the gate would show a different count
+here and no row there.  Nothing was renamed, renumbered or retargeted: the existing exits still mean
+what they meant, and the step ids are the same twelve plus the same four groups.
+""" % " / ".join(fmt(data[tier]["checks"]) for tier in tiers))
     w("")
     w("## 4. Pixel baseline: the archive compares")
     w("")
@@ -694,6 +702,42 @@ CLI path is digests, asserted in step 12, and is not this lane's business:
           % (tier, need(row["determinism"], "cli", "gpu_gate.determinism"),
              need(row["determinism"], "desktop", "gpu_gate.determinism"), fmt(row["signed_off"]),
              fmt(row["refusals"])))
+    w("")
+    prose(out, """
+### 5.1 the three refusal branches, and how to reproduce them
+
+The four rows above are the lane passing.  It is only a gate if the three ways it refuses still refuse,
+and none of those runs leaves a four-tier set worth archiving -- a run that exits before it photographs,
+or one that fails only because a ceiling was hand-broken, measures nothing.  They were therefore verified
+by hand on this machine during round 6 and are recorded here as commands and recorded strings rather
+than as tables:
+
+```
+# 3 -- a stub platform is asked to sign a desktop path off
+QT_QPA_PLATFORM=offscreen py -X utf8 tools/visual_acceptance.py --asset <assets>/Tree_Yoshino_Cherry_01_D.atree --only 02 --budget 60 --desktop-signoff --out <out>
+# 6 -- same stub, same platform, WITHOUT the sign-off request: debugging is still allowed
+QT_QPA_PLATFORM=offscreen py -X utf8 tools/visual_acceptance.py --asset <assets>/Tree_Yoshino_Cherry_01_D.atree --only 02 --budget 60 --allow-offscreen --out <out>
+# 6 -- a real desktop, but the pair steps are not in the selection, so no ceiling was exercised
+py -X utf8 tools/visual_acceptance.py --asset <assets>/Tree_Yoshino_Cherry_01_D.atree --only 01 --budget 180 --desktop-signoff --out <out>
+# 7 -- the same desktop run with DESKTOP_SIGNOFF_MAX_SHIFT_RATIO pinned below zero, i.e. drift
+py -X utf8 tools/visual_acceptance.py --asset <assets>/Tree_Yoshino_Cherry_01_D.atree --only 02,03 --budget 180 --desktop-signoff --out <out>
+```
+
+What round 6 measured, in that order.  The stub plus request exited 3 with
+`environment.reason` = "QT_QPA_PLATFORM=offscreen cannot show a window; unset it or pass
+--allow-offscreen to debug this tool; --desktop-signoff asks for a monitor and is not served by a
+stub", and it photographed nothing (`shots 0 ok`).  The stub without the request still ran and exited 6
+on its own account (`no screen is attached to a offscreen session`, then
+`90 pixel baseline 02_viewport_after_load` and `90 pixel baseline compared` failed), which is the
+contrast that shows the new flag did not take the old escape away.  The `--only 01` run on the real
+monitor exited 6 with the single failure `90 the desktop sign-off lane measured a re-grab pair` and
+`drift: false` -- an unexercised ceiling is a broken capture, not a moved picture.  The pinned-ceiling
+run exited 7 with three failures, every one of them `drift: true`
+(`90 02_hierarchy_outliner reproduces itself`, `90 03_selection_single_viewport reproduces itself`,
+`90 the desktop path is signed off on unmasked pixels`) and `errors: 0`, which is exactly the branch
+that separates 7 from 6.  The last one needs a source edit and a revert, so it is deliberately not part
+of `--run`; the three above it are single commands.
+""")
     w("")
     w("## 6. Frames, pixels and geometry as the GPU gate measured them")
     w("")
