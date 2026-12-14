@@ -407,8 +407,8 @@ tier, a grammar verb nobody maps, or a README row
 that drifts from the data fails the build. The table below is generated from that data.
 
 The delivered run is the default tier: `python tests/selftest.py` against the 50 s guard is the number
-this repository is held to, and on `e11385d` it is red -- three runs stopped at 52.38, 52.41 and 55.68 s,
-exit 3 (contract 10.92; the runs are in `docs/review/w6_budget_position.md`). `--quick` drops the shipped
+this repository is held to, and on `4082ce3` it is neither green nor finished -- the delivered command
+stopped at 61.45 s with exit 3, finished runs of it cost 54.19, 60.85 and 61.55 s with 1 fail, and one finished run with a real Qt window cost 78.13 s with 17 fails, so contract 10.94 is the reading rule and `docs/review/w6_budget_position.md` section 11 the measurements. `--quick` drops the shipped
 assets, `--full` adds the extra tier back, and the summary prints which cases the default excludes and their cost.
 `tier` names the run this row's proof needs: `delivered` means every case the row cites
 runs inside the delivered self test, and a row that also leans on cases only `--full` runs
@@ -1172,8 +1172,11 @@ the wave A run's own `tiers` block [cache/tmp/p16_tier_final.txt]:
 
 The slices that bind are the contract 10.8 re-cut taken on the merged `d1c86f9` tree, which 10.26
 restates as the ruling: core 4 s, render 4 s, ui 11 s, cli 20 s, static 3 s and steps 3 s, summing
-to 45 s against the 50 s guard the delivered tier now answers to -- 10.8 keeps that 5 s as slack on the
-clock, not an allowance -- and the numbers below are quoted against them. The older
+to 45 s against the 50 s guard the delivered tier answers to. 10.8 keeps that 5 s as slack on the clock,
+not an allowance, and 10.8's round-7 paragraph records what a finished run actually costs on `4082ce3`:
+54.19, 60.85 and 61.55 s with the harness's own offscreen plugin, and 78.13 s with a real window. Neither
+figure fits the sum or the guard, so the numbers below are quoted against the slices as a distribution and
+not against a claim that the tier clears them. The older
 phase 8 line in the same section (ui 16 s, cli 16 s, steps 2 s) is marked superseded there and
 spends nothing here. `test_cli_vram_pressure` is not a separate line: its
 default cases are inside the cli figure.
@@ -1424,6 +1427,9 @@ pre-witness tree (37.07 to 39.02 s, the leader's measurements) the same requirem
 s. `--full` runs against its own 120 s budget and is quoted in the tier table above at 62.95 s, which is
 above requirement 8.2's 60 s and is not the number 8.2 asks about: 8.2 and 10.16 both sign off on the
 default invocation.
+The margin arithmetic in this subsection is phase-15 history at the 45 s guard, and two of its sentences
+take a stopped run's seconds as a finished cost; contract 10.94 is the rule that makes that reading invalid,
+and `docs/review/w6_budget_position.md` section 11 carries the round-7 finished runs of the same tier.
 Contract 10.8's rule for a member is unchanged: the group that grows past its figure trims setup and
 child process cost, not assertions, and says so in the report, and nobody spends the freed seconds
 on more child processes.
