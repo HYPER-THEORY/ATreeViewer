@@ -215,12 +215,13 @@ The replica is still a small stand in for a shipped bake, and two gaps stay open
 
 ```
 git log --oneline e11385d..dev/4-w7
+<tip>   docs(review): name the commit shas the delivery record had left as a placeholder
+e2c4aba docs(review): state the shipped material range law the fixture now reproduces
 0601627 tests: pin the shipped material range law on the synthetic bake
 6dfe446 fixtures(wip): make a synthetic bake carry the shipped material range law
-<tip>   docs(review): state the shipped material range law the fixture now reproduces
 ```
 
-The generator half and the suite half are separate commits, and this note is the third, so
-`git show --stat` names one concern per commit. Nothing is pushed, `main` is untouched, and no
-commit contains a file outside `tests/fixtures/synth_assets.py`, `tests/test_fixture_shape.py` and
-`docs/review/w6_fixture_shape.md`.
+The generator half, the suite half and this note are separate commits, so `git show --stat` names
+one concern per commit: `6dfe446` touches `tests/fixtures/synth_assets.py` (130 insertions,
+7 deletions), `0601627` adds `tests/test_fixture_shape.py` (540 lines) and `e2c4aba` adds this file.
+Nothing is pushed, `main` is untouched, and no commit contains a file outside those three paths.
