@@ -82,13 +82,21 @@ rather than an address this machine owns; section 9 says what that costs the rea
 
 ## 3. The matrix
 
-Every log on disk, re-audited by `tools/_run_audit.py`, and the headline each one printed:
+Every log on disk, re-audited by `tools/_run_audit.py`, and the headline each one printed. The
+`cell` column is the configuration, not a run number: `c1`/`c2` are the two completed reps, `cut`
+is the shipped 50s guard, and `b70`/`b150` reproduce the two budgets the leader's 17 failures were
+measured at. The witness column is the run's own statement about how loaded the machine was, which
+is why the seconds vary and the failure sets do not.
 
 ```text
 @@REPORT@@
 ```
 
 ## 4. Per-suite counts
+
+One column per commit, taken from the first completed run of each. This is the table that settles
+the question the brief singled out, because it is the suite list and not the headline: if a UI
+suite failed at a commit, its fail count is in this grid.
 
 ```text
 @@SUITES@@
