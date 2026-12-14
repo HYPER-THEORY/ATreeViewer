@@ -100,10 +100,17 @@ runner, with the red/green cases in its own gate output.
   `QT_QPA_PLATFORM=windows` column or an explicit "offscreen only" heading before anyone quotes it as
   the delivered tier's cost. It already refutes my round-6 reading on its own terms (section 6 there),
   which is why the correction in `w7_leader_findings.md` section 0 cites it.
-- `docs/review/w8_ui_regression.md` section 8 ("Fix") is still the stub `(to be filled as the fix lands)`
-  although the branch carries 114 lines of product-code change in `atreeviewer/ui/`. The tree is green and
-  I verified that myself, but the reason the windowed assertions are now honest - as opposed to divided
-  by 1.75 and therefore self-confirming - is not on the record.
+- Closed after this file was first committed: `dev/3-w8` gained `74d42d9` and I merged it (`3ce220b`), so
+  the "Fix" section of `docs/review/w8_ui_regression.md` is no longer a stub, and it is the strongest part
+  of the round. It separates three things that "the UI tier went green" would otherwise blur: the
+  measuring instrument (`widget.grab()` answers in device pixels, so the probes were rebuilt on
+  `widget.render()` onto a logical-size sheet, and a new `TestProbeGrid` class pins which unit the
+  instrument itself reports, measured on both platforms), the assertion (one case asserted "no black ink",
+  which holds only offscreen because the Windows title-bar cross is painted in literal black), and the
+  icon's own ratio. It also records what was deliberately *not* changed: dev3 left
+  `os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")` in the two UI suites, arguing the harness header
+  already prints the platform it measured. That is a design judgement about where the condition belongs,
+  not an oversight, and it is the main question the reviewers still have to answer.
 - Pixel baselines `02_hierarchy_outliner` and `03_selection_single_viewport` remain
   `BASELINE_PENDING_RERECORD`. The UI tier being green removes the objection dev7 recorded last round,
   but the re-record itself has not been done, and it must be taken under `QT_QPA_PLATFORM=windows`,
