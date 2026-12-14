@@ -242,7 +242,7 @@ Four things, in the order someone can act on them.
 
 1. **No tier verdict should be quoted without its audit.** `py -X utf8 tools/_run_audit.py <log>`
    exits 1 on a log that is a lie or was aborted, and `tests/test_run_audit.py` keeps that tool
-   honest from inside the delivered tier (7 cases, measured 11 ms, no child process). A "0 fail"
+   honest from inside the delivered tier (8 cases, measured 0.058 s standalone). A "0 fail"
    that has not been through it is a claim about a string, not about the tree.
 2. **dev5 owns two defects here, and both are in `tests/`, not in the product.** The guard is
    checked after a suite is collected but before it is returned (`tests/harness.py:1479`), so the
@@ -266,4 +266,28 @@ Four things, in the order someone can act on them.
 
 ## 9. Not covered, and where I disagree with the brief's framing
 
-@@OPEN@@
+* **Every log is committed in the same step as it is written.** The fifteen cells are recorded one
+  commit per run, not batched at the end, because a measurement that exists only in a working tree
+  has been observed to not survive the round it was taken in (round 6, `cache/`). Nothing here is
+  reconstructed from a transcript: `--report` re-derives every number in sections 3 to 6 from the
+  committed logs, so an edit to a log after the fact shows up as a disagreement with the document.
+* **Concurrency is not controlled, only measured.** Other members were running their own selftests
+  while this matrix ran, which is why the load witness band is printed for every cell in section 3
+  and why one cell spent 297.63s of a 300s budget. The *seconds* in this document therefore
+  describe a loaded machine and are not comparable to a quiet window's; the *failure sets* are,
+  because they repeated across reps.
+* **Only the default suite list was measured.** `--full`, `--quick`, `--assets-check` and the
+  recorded tier ledger are out of scope; nothing here says whether the 17-item effect exists at
+  those tiers.
+* **The 50s guard itself was not fixed, only shown.** `tests/selftest.py` and `tests/harness.py`
+  belong to dev5, and the brief forbids me from touching them. Section 8 states the two-line change
+  that would make a truncated run honest; it is dev5's to make or refuse.
+* **I disagree with the brief's premise for goal 1.** The brief asks whether the regression window
+  is `2e39fa7..e11385d`, which presumes the failures are located in commits. On this machine the
+  same commits produce different failure counts depending on the `--budget` they are given, so a
+  window cannot be named until a budget is fixed at which every commit in the bracket completes.
+  Section 6 gives that budget for these five commits; a window should be argued from it, not from
+  three low-budget runs.
+* **Not proven either way:** whether the 17 failures are reachable at all on a quiet machine at a
+  high budget. My completed cells say no; that is a measurement of this machine on this day, and
+  the leader's runs were taken while other work was in flight.

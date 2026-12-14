@@ -20,11 +20,10 @@ Three things are asserted here, in increasing order of what they cost:
 so the module is loaded by path exactly the way ``test_gates_wired.py`` loads the naming and
 ladder gates: one ``spec_from_file_location``, memoised, no child process.
 
-Measured cost, from the recorded default tier run in the dev2 worktree: this file contributes
-one suite whose cases are 2 ms, 1 ms and 0 ms per log, so the module costs well under 0.02 s
-of the 50s guard and no case touches an asset or a child process. It therefore fits the
-delivered tier, which matters: a gate that only runs in ``--full`` is a gate the default tier
-cannot vouch for.
+Measured cost, from a standalone run of this module: 8 cases in 0.058 s, of which the CLI case (one
+temporary file) is most; the other four classes together are 11 ms. No case reads an asset, starts
+a child process, or scans the tree, so the module fits the delivered 50s guard with room to spare,
+which matters: a gate that only runs in ``--full`` is a gate the default tier cannot vouch for.
 
 """
 
@@ -133,6 +132,35 @@ class RunAuditSensitivityTest(unittest.TestCase):
                                                  "probe proves nothing")
         self.assertIn(report["verdict"], (self.audit.VERDICT_ABORTED, self.audit.VERDICT_LIE),
                       "a log with no readable headline was accepted as a completed verdict")
+
+
+class RunAuditCliTest(unittest.TestCase):
+    """The command line, entered as a function, because that is how a reader meets this tool.
+
+    Pinned after the fact: the first version of the entry point passed ``sys.argv`` instead of
+    ``sys.argv[1:]``, so ``py tools/_run_audit.py <log>`` silently audited the tool's own source
+    as if it were a run log and printed a verdict for it. The assertion below is about the name in
+    the first line, which is the only place that mistake was visible.
+    """
+
+    def test_a_named_log_is_the_log_that_gets_audited(self):
+        import contextlib
+        import io
+        import tempfile
+
+        module = _tool("_run_audit")
+        with tempfile.TemporaryDirectory(prefix="w8-audit-") as room:
+            path = os.path.join(room, "honest.log")
+            with open(path, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(module.GREEN_BODY)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = module.main([path])
+            printed = out.getvalue()
+        self.assertEqual(code, 0, "an honest log made the CLI exit %d: %s" % (code, printed[:200]))
+        self.assertIn("log honest.log: verdict %s" % module.VERDICT_GREEN, printed.splitlines()[0],
+                      "the CLI audited something other than the file it was handed")
+        self.assertNotIn("_run_audit", printed, "the tool audited its own source again")
 
 
 class RunAuditEvidenceTest(unittest.TestCase):

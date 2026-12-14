@@ -538,4 +538,4 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 if __name__ == "__main__":  # pragma: no cover
-    raise SystemExit(main(sys.argv))
+    raise SystemExit(main(sys.argv[1:]))
