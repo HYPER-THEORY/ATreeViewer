@@ -557,18 +557,22 @@ class TruncatedRunVerdictTest(unittest.TestCase):
     class TripAfter(harness.Budget):
         """A guard whose readings are counted instead of timed, so the trip is deterministic.
 
-        ``exceeded()`` is asked twice per suite by the runner loop (once before, once after), so
-        ``after`` suites are the ones allowed to finish before the guard claims the budget is spent.
+        The runner asks ``exceeded()`` twice per suite: once before it starts, once when it is
+        back. Asking it to be spent at reading 2 is the exact shape that lost the results at
+        ``4082ce3`` -- a suite finishes late, the check that follows it raises, and the unwinding
+        frame takes every completed suite with it. A wall clock cannot produce that moment on
+        demand, and a test that only tripped between two suites would exercise the branch the old
+        loop already handled.
         """
 
-        def __init__(self, label: str, after: int) -> None:
+        def __init__(self, label: str, spent_at: int) -> None:
             harness.Budget.__init__(self, 3600.0, label)
-            self.after = after
+            self.spent_at = spent_at
             self.asks = 0
 
         def exceeded(self) -> bool:
             self.asks += 1
-            return self.asks > 2 * self.after
+            return self.asks > self.spent_at
 
     def test_a_failure_observed_before_the_trip_survives_it(self):
         import selftest as runner
@@ -593,8 +597,8 @@ class TruncatedRunVerdictTest(unittest.TestCase):
             counts.get("UNRUN", 0), 2,
             "both suites after the trip have to be named as never started: %s" % (rows,))
         self.assertIn(
-            "probe_clean", str(caught.exception),
-            "the guard message has to name the suite it stopped at: %s" % caught.exception)
+            "while running suite probe_failing", str(caught.exception),
+            "the guard message has to name the suite that overran: %s" % caught.exception)
 
     def test_the_conclusion_refuses_the_verdict_and_states_what_it_saw(self):
         import selftest as runner
@@ -628,7 +632,7 @@ class TruncatedRunVerdictTest(unittest.TestCase):
         import selftest as runner
 
         results: list = []
-        budget = self.TripAfter("synthetic", 3)
+        budget = self.TripAfter("synthetic", 99)
         ok = runner.run_suites(self._suites(), budget, io.StringIO(), results)
         rows = harness.summary_rows(results)
         counts = harness.count_statuses(rows)
