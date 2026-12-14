@@ -935,16 +935,16 @@ cli 15.30 / 15.30 s (`test_cli_end_to_end` 11252, `test_cli_empty_session` 2560,
 retired: dev3's `3b2033a` pre-starts the shared child processes for the unittest
 runner rather than only for `main()`, which took ui from 17.67 s to 8.79 s and the
 total from 44.65 s to 34.2 s while the case count went up (742 + 2 failing to 754
-passing). Restoring the internal target to 45 s therefore needs no code change -
-`tests/selftest.py` has printed 45 s throughout and dev4's sync task is cancelled -
-and the delivered run now sits 10.8 s inside that guard and 25.8 s inside the user's
-60 s ceiling. Slices: core 4 s, render 4 s, ui 11 s, cli 20 s, static 3 s, steps 3 s
-- 45 s total, every slice at or above its highest observed value, with the deliberate
-slack parked on cli because that is the group that spawns child processes and has the
-widest cross-run variance (dev4 separately observed 14.20-15.60 s for it). The rule
-for a member is unchanged: the group that grows past its figure trims setup and child
-process cost, not assertions, and says so in the report. Nobody may spend the freed
-seconds on more child processes.
+passing). Restoring the internal target to 45 s therefore needed no code change -
+`tests/selftest.py` had printed 45 s throughout and dev4's sync task is cancelled -
+and those two quiet-window runs were then read as a standing margin. That reading
+is withdrawn: three completed runs of the delivered tier on the round-7 base
+`4082ce3` measure 54.19, 60.85 and 61.55 s, so the tier fits neither the 45 s
+figure here nor the 50 s guard below, and a run the guard stops is not evidence
+about the tier at all (10.94). Slices as history: core 4 s, render 4 s, ui 11 s,
+cli 20 s, static 3 s, steps 3 s - 45 s total, each at or above the highest value
+observed on the tree that cut them. The rule for a member is unchanged: a group
+that grows past its figure trims setup and child process cost, not assertions.
 
 Six more delivered-tier runs on the merged phase 10 tree (`4d92264`), taken to sample
 the 10.26 flake, widen the observed spread without changing any slice: totals 34.77 to
@@ -985,11 +985,11 @@ instead of 15 s and 5 s above the sum of its slices. The surface is dev4's five 
 plus the prose here and in the README: no `atreeviewer/**` module, no dev2 file and no dev3
 test file moved, which is the boundary 10.30 keeps.
 
-One consequence is on the printed side rather than the gate: `guard_note` compares a ledger
-record's `budget_s` with the tier's current guard, so the runs recorded here against 45 s -
-which stay quoted as measured throughout this document and in the README - now print
-`under a lower --budget 45.00 rather than the tier guard 50` instead of being labelled
-raised. The wording follows the direction of the difference; the figures are the history.
+One consequence is on the printed side rather than the gate: `guard_note` compares a ledger record's
+`budget_s` with the tier's current guard, so the runs recorded here against 45 s -- quoted as measured
+throughout this file -- now print `under a lower --budget 45.00 rather than the tier guard 50`.  The
+guard no longer sits above the tier it bounds: three default runs of `e11385d` on 2026-12-14 stopped at
+55.68, 52.41 and 52.38 s with exit 3.  10.92 is the ruling and the evidence; 10.94 is the round-7 re-measure.
 
 ### 10.9 Blocked reasons must be re-derived, and three of them are now stale
 
@@ -1350,12 +1350,12 @@ was not in it.
 
 Verified on the merged tree by my own runs, not dev4's report. `ACCEPTANCE_IN_FLIGHT`
 is `{}`, and the closure text that replaced the two refusals was checked citation by
-citation: every test name the map and README now point at resolves to a live method
-(`GuiLinkageTest.test_offscreen_window_starts_loads_and_closes` at
-`tests/test_cli_end_to_end.py:3520`, class at `:3221`;
+citation: every test name the map and README now point at resolves to a live method (numbers refreshed
+on the round-7 base `4082ce3`, read in this worktree, not carried from an older tree):
+`GuiLinkageTest.test_offscreen_window_starts_loads_and_closes` at `tests/test_cli_end_to_end.py:5816`, class at `:5522`;
 `TestRealAssetLaunch.test_an_untouched_window_reads_as_an_empty_session` at
-`tests/test_ui_app.py:1734`;
-`TestCanvasLifetimeProbe.test_offscreen_launch_with_canvas_exits_clean` at `:5417`;
+`tests/test_ui_app.py:2172`, class at `:1662`;
+`TestCanvasLifetimeProbe.test_offscreen_launch_with_canvas_exits_clean` at `tests/test_ui_app.py:5417`;
 the four `test_cli_empty_session` / `test_render_channels` / `PixelEvidenceTest` cases
 named in the comment). Every frame id in `REQUIREMENT_FRAMES` exists in
 `tools/visual_acceptance.py`, including the `01_empty_viewport_gradient_*` family the
@@ -1380,14 +1380,14 @@ Three of the four points dev4 raised are ruled here:
 * The matrix's `test that runs it` column keeps its CLI-verb scope and 10.21 is not
   amended. The column means "the cases that actually drive the CLI verbs this row
   claims", and `test_a_mapped_verb_is_actually_sent_where_the_row_points`
-  (`tests/test_static_rules.py:640`) is what stops it becoming decoration. ui-side
+  (`tests/test_static_rules.py:731`) is what stops it becoming decoration. ui-side
   proof for a row lives in `REQUIREMENT_GAPS` and the README bullets under the table,
   where rows 1 and 4.3 now carry it verbatim. Widening the column would force the
   static rule to assert less, and that trade is not worth one tidy cell.
 
 The fourth point is a product defect and it is dev3's, so it is dispatched rather than
 argued. `TestHudReadoutMask.test_the_band_covers_the_ink_the_readout_actually_paints`
-(`tests/test_ui_docks.py:3297`, added in dev3's `165e7c5`) failed on 1 of dev4's 6
+(`tests/test_ui_docks.py:5684`, added in dev3's `165e7c5`) failed on 1 of dev4's 6
 delivered-tier runs with `AssertionError: 0 not greater than 40 : nothing was printed
 where the readout should be`. My sample on `4d92264`: six full delivered-tier runs green
 (754 pass / 0 fail / 0 error / 7 skip at 36.62, 37.42, 35.93, 34.77, 39.11 and 38.25 s,
@@ -6307,7 +6307,7 @@ it is what changed the shape of this ruling: `facade.ControllerBridge.add_select
 (`facade.py:2938`) has **no caller anywhere in `atreeviewer`** -- the AST walk in the new
 `TestModuleHygiene` case proves it -- because the outliner pushes its rows and reads them back from its
 own model, which is 10.42's one-way door.  So the honest fix is not a longer whitelist.  One name,
-`facade.SELECTION_EVENT` (`facade.py:3211`), now says which channel the bridge forwards, and it is the
+`facade.SELECTION_EVENT` (`facade.py:3260`), now says which channel the bridge forwards, and it is the
 name `HeadlessController.notify` already routes into `_selection_listeners` (`controller.py:837`,
 `:846`); the pairing is pinned by `test_the_ui_forwards_the_event_the_controller_publishes`, because
 `atreeviewer/ui/facade.py` imports nothing from `atreeviewer.cli` -- module scope or otherwise -- and
@@ -6333,7 +6333,7 @@ missing `voxel_grid_hint`.  Section 4 now lists six and names the ruling that fr
 
 **The gate.**  Thirteen new cases and one rewrite, and each behavior above has one on the real controller
 rather than on the stand-in, because 10.70's diagnosis still holds: `facade.py:FakeController.choose`
-at `:2835` answers `ref is None` (`:2847`) by calling `default_representation` and counts
+at `:2853` answers `ref is None` (`:2865`) by calling `default_representation` and counts
 `set_selection` calls, so it has always behaved the way the product was documented to.  That is why the
 UI case `test_the_controller_default_entry_gives_the_default_back` fails on HEAD only on its status line
 (`representation None` where the restored representation belongs, `hierarchy_outline.py:1872`) and why the
@@ -6411,7 +6411,7 @@ so a shell may not persist until `restore()` has read (`dock_manager.py:211-220`
 the geometry a window applies is the one the *previous writer* left instead of the one the same session
 had just stamped with its own defaults.  That is what 10.68 ruled, and it has a consequence nobody
 measured there: the previous writer is not always a window that held the panels this one holds.  The
-self test is such a writer.  Three startup cases built their shells with
+self test is such a writer (older tree).  Three startup cases built their shells with
 `make_window(..., restore_layout=False)` and no `settings=` (then `tests/test_ui_app.py:1224`, `:1880`,
 `:4477`), and one CLI smoke driver built `MainWindow(controller=controller)` the same way (then
 `tests/test_cli_end_to_end.py:4389`), so they wrote the product's own `PerLeafLab`/`ATreeViewer` keys --
@@ -6439,7 +6439,7 @@ empty note means the archive was applied as written.  This is 10.71's rule -- a 
 was taken -- read at the one seam where a fallback had been made of geometry instead of a value.
 
 **The writers.**  Those four sites now pass a scratch store (`tests/test_ui_app.py:1225`, `:1882`,
-`:4482`, `tests/test_cli_end_to_end.py:4395`), so the suite cannot leave a window nobody opened in
+`:4482`, `tests/test_cli_end_to_end.py:4991`), so the suite cannot leave a window nobody opened in
 somebody's arrangement.  `TestProcessExitCodes` still writes the real keys and is left that way on
 purpose: it launches the product in a child through `run_gui`, the product owns that store, and what it
 archives is a complete self-consistent window.  Keeping a person's arrangement out of the test run
@@ -6511,7 +6511,7 @@ mesh as the "finest" thing a node has.  That is why 10.80 names its helpers afte
 **What this retires, and what has landed.**  `docs/CONTRACT.md:180` and `docs/CONTRACT.md:721-723`
 are marked in place as superseded by this ruling, and `docs/FORMAT.md` 8.1 is restated on values.
 The core reader has moved: its docstring at `atreeviewer/core/model.py:689-707` states the stored
-order and says no sort may be added there, and `voxel_label` at `:1304-1312` prints the rank from
+order and says no sort may be added there, and `voxel_label` at `:1318-1326` prints the rank from
 the stored span with LOD 0 named as the finest level.  The degraded reader agrees: its mirror
 opens "The node's representations in the order the container stores them" and walks the span
 with no sort, so it hands back the same rank the core reader does for the same node and level.
@@ -6590,7 +6590,7 @@ wants the row the user chose reads the recorded representation id.
 **The inventory this ruling named, and where each read stands now.**  Eight reads and two
 comments on the tree this section was cut at; the merged tree answers every one of them:
 
-| site as named | the merged tree |
+| site as named (older tree) | the merged tree |
 |------|------|
 | `atreeviewer/core/resource.py:344` | was `return reps[0]`; now `default_representation` takes `coarsest_voxel(reps)` at `:357` |
 | `atreeviewer/core/resource.py:348` | was `return reps[-1]`; now the same method returns `finest_voxel(reps)` at `:365` |
@@ -6598,14 +6598,14 @@ comments on the tree this section was cut at; the merged tree answers every one 
 | `atreeviewer/cli/controller.py:1125` | was `picked = reps[0]`, the branch rule; now `_coarsest_voxel(reps, index)` in `default_representation` |
 | `atreeviewer/cli/controller.py:1129` | was `picked = reps[-1]`, the finest; now `_finest_voxel(reps, index)` in the same method |
 | `atreeviewer/cli/controller.py:1154` | was `return reps[-1]` with no default match; now `_finest_voxel(reps, int(node))` in `_match_representation` |
-| `atreeviewer/ui/facade.py:2266` | was `return dict(rows[0])`; now `coarsest_voxel(voxels)` in `FakeController.default_representation` at `:2718` |
-| `atreeviewer/ui/facade.py:2270` | was `return dict(rows[-1])`; now `finest_voxel(voxels)` in the same method at `:2723` |
+| `atreeviewer/ui/facade.py:2266` | was `return dict(rows[0])`; now `coarsest_voxel(voxels)` in `FakeController.default_representation` at `:2736` |
+| `atreeviewer/ui/facade.py:2270` | was `return dict(rows[-1])`; now `finest_voxel(voxels)` in the same method at `:2741` |
 | `atreeviewer/cli/controller.py:1118-1119` | comment gone; `default_representation` states the value rule at `:1560-1564` |
 | `atreeviewer/cli/_fallback.py:1082-1083` | comment gone; `_fallback.py:representations` at `:1357` states the order it walks |
 
-**What replaces the stand-ins.**  `atreeviewer/ui/facade.py:2678` and `:2683` answer a
-session that has no pick and no default by value, through `coarsest_voxel` and
-`finest_voxel` with `sole_row` (`:1016`) behind them; `dict_rows[0]` is a comment at `:860`.  A node
+**What replaces the stand-ins.**  `atreeviewer/ui/facade.py:FakeController.default_representation`
+(`:2718`) answers a session that has no pick and no default by value, through `coarsest_voxel` (`:1007`) and
+`finest_voxel` (`:1015`) with `sole_row` (`:1023`) behind them; `dict_rows[0]` is a comment at `:864`.  A node
 whose representation the session cannot resolve reports that it cannot resolve it, per 10.71's
 rule that a value the asset never stated is reported as unstated: the answer is `None` plus a
 note, and the draw set skips the node, which is the shape 10.42 already gives a node that is on
@@ -6623,7 +6623,7 @@ source-shaped rules, that fails on any banned form whose receiver names a repres
 (`reps`, or `entries`/`rows` produced by a `representations` boundary) outside the two helpers.
 It is paired with the fixture rule of 10.80, and the same file gates the degraded branch as
 an assertion today: `test_the_degraded_lod_rule_still_picks_the_finest_voxel_for_a_meshless_leaf`
-(`tests/test_static_rules.py:1190`) fails if a meshless leaf stops answering with the least
+(`tests/test_static_rules.py:1220`) fails if a meshless leaf stops answering with the least
 `lod_error` voxel row, which is the case that had to move with the sort.
 
 **What landed of this.**  dev1's two helpers exist and every read in the table above was
@@ -6641,7 +6641,7 @@ tree, so the reader and its rule moved in one commit as this section asked.
 **The message, landed.**  One ASCII line, identical in both readers: `node %d voxel span is not
 stored fine to coarse: lod_error %g then %g at representation %d, payload byte %d`
 `atreeviewer/core/container.py:validate_tree` at `:766` (stage 4), mirrored by its oracle
-`_fallback.py:_check_voxel_spans` at `:1108`; `single_line_ascii` keeps each one a single
+`atreeviewer/cli/_fallback.py:_check_voxel_spans` at `:1108`; `single_line_ascii` keeps each one a single
 line.  It names the node id, both values and the byte offset of the offending `lod_error`
 lane, and adds the representation id, because an unpointable refusal is one no builder hears.
 
@@ -6673,9 +6673,9 @@ file cannot be misread as a v4 one, alongside the version gate itself
 (`SUPPORTED_FORMAT_VERSIONS = (4,)`, `atreeviewer/core/container.py:37`).
 
 **Waiting on code.**  Nothing for the refusal, and the four shipped assets clear it with
-`decreasing_spans` = 0: it is `container.py:validate_tree` stage 4 at `:764-776` and
+`decreasing_spans` = 0: it is `container.py:validate_tree` stage 4 at `:766-778` and
 `_fallback.py:_check_voxel_spans` stage 4 at `:1106-1112`.  The stage *counts* the two
-docstrings state do differ -- `container.py:validate_tree` says six at `:614`, listing them to `:654`,
+docstrings state do differ -- `container.py:validate_tree` says six at `:616`, listing them to `:656`,
 and `cli/_fallback.py:_check_hierarchy` five at `:1121-1132` -- gaplist Q6 files it; texts match.
 
 ## 10.83 A pick integer is a list index, and every reply names what it chose
@@ -6883,8 +6883,8 @@ how far each of them reaches.  `docs/NAMING.md` owns the *spellings* (dev2); thi
 
 - The twelve array names (`atreeviewer/core/container.py:60-73`, where `representations` sits at
   `:65` and `voxel_representation_indices` at `:64` in place of the retired spellings), the
-  record dtype fields (`NODE_DTYPE` at `:878` with `mesh_representation_index` at `:892` and
-  `REPRESENTATION_DTYPE` at `:901` with `num_verts` at `:908`) and the second reader's copies
+  record dtype fields (`NODE_DTYPE` at `:1085` with `mesh_representation_index` at `:1103` and
+  `REPRESENTATION_DTYPE` at `:1112` with `num_verts` at `:1119`) and the second reader's copies
   (`atreeviewer/cli/_fallback.py:76`, `:249-256`) all moved in **one** commit, as this ruling
   required, because a half-renamed tree is invisible at import and worse than either endpoint.
 - `docs/FORMAT.md` keeps the builder's identifiers as the byte authority and does not follow the
@@ -6938,7 +6938,7 @@ the only evidence that the file and its table disagree.  This half is landed in 
 after refusing a short payload (`container.py:decompress_payload` `:552-556`) the strict reader
 refuses an over-long one at `:564-569` with "payload holds %d bytes, header promises %d bytes:
 %d trailing bytes past the array table", and `cli/_fallback.py:_parse_payload` `:848-853` carries the
-same sentence there, so `container.py:read_container` (def `:592`) never slices a tail silently.
+same sentence there, so `container.py:read_container` (def `:594`) never slices a tail silently.
 
 **A limitation that has to be said out loud, or the rule is a lie.**  For a *compressed* asset the
 bytes in hand are whatever the LZ4 frame decoder returns, and measured on this interpreter
@@ -7081,13 +7081,13 @@ other side, which is why the freeze covers the test's expectation as a consequen
 second rule.
 
 **What the freeze costs, measured.**  Nothing that the rename wave still owes. The lead verified that
-no outward key is spelled `rank`, and the scan agrees: the quoted name appears only in
-`tools/_rename.py` -- `POLICY_NAMES` at `:341` and its self-check cases -- and in one dated review log,
-never in a dict literal, a verb table or a message. `py tools/_rename.py --policy` judges all six remaining `rank`
-sites as source locals -- four in `atreeviewer/ui/facade.py:_voxel_reps`, where the published key is
-already `lod_index`, and two in `tests/test_core_format.py` -- and every other occurrence it meets as
-exempt array arithmetic. So 10.90 forbids a class of edit nobody is currently asking for, which is
-exactly what makes it cheap to honour.
+no outward key is spelled `rank`, and the scan agrees on `e11385d` (2026-12-14): `py tools/_rename.py
+--policy` judges 0 sites as the rule's own violation class -- 15 exempt, all array arithmetic and line
+anchors in `atreeviewer/core/model.py`, and 9 unjudged prose occurrences, 24 in total.  The tool states
+the rule at `tools/_rename.py:POLICY_NAMES` (`:364`) and `tools/_rename.py:SELFCHECK_CASES` (`:3308`).
+The six sites this paragraph named are gone: the counter at `facade.py:FakeController._voxel_reps`
+(`:2509`) is `lod_index`, published at `:2544`, and `tests/test_core_format.py` holds no `rank` word.
+10.90 therefore forbids a class of edit nobody is asking for, which is what makes it cheap to honour.
 
 **The one exception, and who signs it.**  dev7's single pixel-baseline re-record -- the frame set whose
 content the ordering rulings changed -- is permitted, and only on the lead's personal approval, because
@@ -7142,12 +7142,16 @@ record of the round that wrote them, and rewriting them to follow a later merge 
 the log is for. `docs/review/bake_manifest.md` and `docs/review/v4_truth.md` are shipped measurements,
 so they are held to the live rule.
 
-**Measured on this commit.**  The live gate prints 18 files, 137 symbol anchors, 904 bare numeric
-cites, 816 in-line locators, 30 history-labelled cites, 51 scratch cites, 0 live defects, and 86 cites
-still dead inside the dated logs, which only `--strict` counts against the exit status.  The same
-command over the seven manuals as they stood at 2e39fa7 counted 21 symbol anchors and 57 live
-defects, so this round converted 116 anchors, and every defect it cleared was a bare number in a file
-somebody else had edited -- which is why the rule is that a commit converts the cites it walks past.
+**Measured on this commit.**  The live gate over the round-6 base prints 20 files, 159 symbol anchors,
+915 bare numeric cites, 880 in-line locators, 32 history-labelled cites, 53 scratch cites, 0 live defects,
+and 98 cites still dead inside the dated logs, which only `--strict` counts against the exit status.  The
+figure this paragraph used to print -- 18 files, 137 anchors, 904 bare cites, 0 live defects -- was true of
+the commit it was cut at and false of the tree it merged into: `e11385d` measured 18 live defects across the
+seven manuals (README 1, CONTRACT 6, NAMING 4, `docs/order_impact.md` 7), and this round converted them.
+Every one was a number in a file somebody else had edited since its paragraph was cut, which is why 10.93
+makes the gate a per-commit requirement instead of a convention, and why the rule stays that a commit
+converts the cites it walks past.  Measured on this tree, `--strict` over the seven delivered manuals exits
+0 with 0 defects; the whole-tree `--strict` still reports the 98 dated-log cites above.
 
 **What 10.77 deferred is now here.**  10.77's "Not claimed" paragraph closed by saying the durable fix
 was a tool that resolves the cites a commit touches, and that shipping it inside a behaviour fix would
@@ -7161,3 +7165,185 @@ sentence is *true*: a number inside the named function's block and a line that i
 describe the wrong clause. Only a reader can catch that, which is why the round that re-measures the
 manuals re-reads the facts behind the cites it touches -- `docs/FORMAT.md` item 6 states the same
 division from the format side.
+
+## 10.92 The 50 s guard sits inside the delivered tier's own measured spread
+
+**What was run, and on what.**  Four commands on 2026-12-14 from `worktrees/dev8`, all on the round-6
+base `e11385d` unless named otherwise, all recorded in `docs/review/w6_budget_position.md` with their
+load witnesses: `py -X utf8 tests/selftest.py` three times, the same command with `--budget 70` twice,
+and the same two forms on the previous base `724b55f`.  The numbers are the point of this section, so
+they are stated before any conclusion: `e11385d` default stopped at **55.68, 52.41 and 52.38 s, exit 3**
+in all three, each with its load witness inside the 1.60 quiet band; `e11385d` at `--budget 70` finished
+at **47.92 and 49.25 s** and exited **1**; `724b55f` default finished at **45.93, 47.10 and 49.05 s, exit
+0**; `724b55f` at `--budget 70` finished at **51.32 and 57.08 s, exit 0** with both runs labelled above
+the band.  Nothing here was measured offscreen and no figure is a model.
+
+**Fact 1: the guard is a clock, not a ceiling, on the delivered tree.**  10.8 justified moving 45 s to
+50 s because a guard below the tier's finished spread "reports a clock and not a regression".  On
+`e11385d` the guard is *inside* the finished spread: the tier completes in 47.92-49.25 s when it is
+allowed to finish, and 50 s is below the 52.38 s it took when it was not.  That is the same defect 10.8
+named, one step further along, and the text of 10.8 has to say so rather than repeat "45-50 s of a 60 s
+ceiling" as though the margin were intact.
+
+**Fact 2: the slices, not the total, are where the overrun lives.**  Group maxima on `e11385d` measured
+core 3.94 s, render 5.31 s, ui 16.18 s (16.59 s with the warmup case), cli 15.63 s, static 4.95 s, steps
+0.42 s, plus `test_gates_wired` at 1.08 s, which no slice bills.  Against the binding cut (core 4, render
+4, ui 11, cli 20, static 3, steps 3) three groups are over and two of them carry cases 10.8 has never
+seen: `test_gates_wired` arrived with `13e1feb` and `test_ui_warmup` with `1a25c62`.  A re-cut of the
+slices alone accounts for 10.7 s of the 4.05 s overrun; a guard move without the re-cut spends money on a
+group nobody measured.
+
+**Fact 3: "default not recorded" is a consequence, not a claim about the tier.**  `main` pops the ledger
+entry and prints `tiers: default not recorded` when the run stops at the guard (`tests/selftest.py:main`,
+refusal at `:1293-1297`), and the ledger itself is `ROOT/cache/selftest/tier_ledger.json` -- gitignored,
+per worktree, absent on a fresh checkout.  Neither is evidence that no delivered tier exists.  What the
+same code path does prove is worse, and the mechanism is now read rather than inferred: a stopped run
+printed `TOTAL 4 pass, 0 fail` at 13:50Z while its own log carried **16 suite lines and one failure**
+above that headline (`cache/tmp/dev8/w8_default.txt` lines 16-205 in this worktree).  Every result object
+is dropped, not one: `BudgetExceeded` leaves `run_suite` through the check at
+`tests/harness.py:run_suite` `:1479`, so the local list at `:1489` is never returned and never reaches
+`main`, which had initialised `results` as empty at `tests/selftest.py:main` `:1186`; the verdict is then
+`summary_rows(results) + step_rows` at `:1211` counted at `:1212` and printed by the `TOTAL` line at
+`:1263`.  The per-suite numbers do reach the stream, at `tests/harness.py:run_suites` `:1502-1505`, which
+is why the same log can print a failure and a clean headline two hundred lines apart.  The headline is not
+a coverage claim and 10.94 forbids reading it as one; the print itself is dev5's file to change.
+
+**The ruling.**  The guard stays at 50 s and the ceiling stays at 60 s.  This section does not move a
+number, does not default `--budget`, does not skip or retry a tier, and does not relax an assertion -- all
+five of which 10.30 keeps out of a run's own discretion.  What it changes is the obligation:
+
+1. the tier owes the guard, not the reverse.  dev5's wave is to bring `e11385d` back inside 50 s, and a
+   red tier is the first fact to establish, because the three machine-absolute paths the static gate
+   refuses on `e11385d` make any timing claim about that tree provisional;
+2. a guard re-base is a decision the lead signs, on the evidence set written in
+   `docs/review/w6_budget_position.md` section 7 (two quiet-band runs whose burst medians agree, one
+   finished run under a raised `--budget` with its `guard_note`, a per-suite table naming the group that
+   moved, and the slices re-cut to the new observed maxima before the total moves);
+3. 10.8's slice paragraph is now wrong in one respect that is not a rounding error: it sums to 45 s while
+   the guard reads 50 s.  The sum stays quoted as history and every new reader is pointed here;
+4. `steps 3 s` is over-provisioned by 2.58 s against its measured cost and the freed allowance is
+   reported as freed, not silently spent.
+
+**What this round did not decide.**  Whether the ui group or the static group is the one that gets
+trimmed is dev5's and dev6's call, not a docs ruling; whether `test_gates_wired` and `test_ui_warmup`
+should be inside the delivered tier at all is a scope question for the lead.  Both are named here so the
+next reader finds them in the contract rather than in a scratch log.
+
+## 10.93 A commit that edits a manual runs the anchor gate, and the gate is measured, not assumed
+
+**The requirement.**  Any commit that changes `README.md`, `docs/CONTRACT.md`, `docs/ARCHITECTURE.md`,
+`docs/FORMAT.md`, `docs/NAMING.md`, `docs/order_impact.md` or `docs/v4_gaplist.md` runs
+`py -X utf8 docs/review/check_anchors.py` and reports its exit status, and it converts the defects it
+walks past in the files it owns.  10.91 shipped the checker and described the convention; this section
+makes it a gate, because a convention that nobody is asked to satisfy is a preference.  The measured
+reason is on the record: the round-6 base carried **18 live defects** across those seven manuals (README
+1, CONTRACT 6, NAMING 4, `docs/order_impact.md` 7), and 10.91's own "Measured on this commit" paragraph
+claimed 0.  The claim was true of the commit it was cut at and false of the tree it landed on, which is
+exactly the failure mode a per-commit gate catches.
+
+**Line-count discipline is part of the gate.**  `docs/CONTRACT.md` cites itself by line number in prose
+the checker cannot see (`:15`, `:49`, `:180-184`, `:345`, `:529`, `:720-723`, `:4280`, `:4810`, `:6806`),
+and `docs/order_impact.md` is cited that way from 10.87, 10.89 and 10.90 (`:528`, `:566`, `:574`,
+`:580`).  Editing those files therefore has to be line-neutral, or every cite below the edit moves by one
+and the file gets quietly worse while the gate stays green.  New material goes at the end of the file.
+A paragraph that describes an older tree takes the `(older tree)` marker, which is what 10.81's
+inventory table now carries in its site column.
+
+**What the gate cannot see, and who has to wire it.**  `check_anchors.py` is not invoked by
+`tests/selftest.py`, not listed in `tests/test_gates_wired.py`, and not a `tools/` gate, so nothing stops
+a manual commit from skipping it; `tests/**` is outside this round's ownership, so the wiring is a
+proposal rather than a change.  The smallest honest case, for whoever owns `tests/test_gates_wired.py`:
+one that runs `py -X utf8 docs/review/check_anchors.py --strict` over the delivered manuals and asserts
+exit 0, mirroring how the ASCII and rename gates are pinned -- `--strict` because the dated logs are
+allowed to rot and the manuals are not.  Until that exists, the requirement is honoured by pasting the
+command output into the report, which is what this round's report does.
+
+## 10.94 A delivered run has three outcomes, and only one of them can carry an acceptance claim
+
+**Why this section exists.**  10.8 carried a sentence, cut on `d1c86f9`, that read one quiet window as a
+standing margin against the guard.  `docs/review/w7_leader_findings.md` measured completed runs at 58.46 s
+and 62.46 s with 17 failing cases and stopped runs printing `TOTAL 4 pass, 0 fail`.  Both reports were
+honest; neither was a distribution; and they were not taken in the same condition.  That sentence is
+withdrawn above, and this section is the rule that replaces it.  Nothing here moves a number: the guard
+stays 50 s, the ceiling stays 60 s, and re-basing either is the lead's decision on the evidence set below.
+
+**The three outcomes.**  Every tier report in this project names which of these it is reporting, and a
+reader may not have to infer it from an exit code:
+
+1. **completed and green** -- the run finished inside its guard, `TOTAL` prints `0 fail, 0 error`, and the
+   tier is recorded in the ledger (exit 0).  **Only this class supports "the delivered tier passed"**, and
+   it supports it only for the condition the run was taken in: a green offscreen tier says nothing about
+   the windowed one, and a green tier on an idle machine says nothing about a loaded one.
+2. **completed with failures** -- the run finished, cases failed, the tier is recorded, exit 1.  This is a
+   *red* record, and it is the only class that measures the tier's cost honestly: its wall seconds are
+   seconds the whole tier took.  It supports "the tier costs N seconds and these cases fail", and nothing
+   else.
+3. **guard-truncated** -- the run stopped at the guard: exit 3 (`tests/selftest.py:main`, `return
+   EXIT_BUDGET` at `:1381`), the ledger entry is popped, and the log prints `tiers: <name> not recorded`
+   (`:1293-1297`).  **This class proves nothing.**  Its wall seconds are not the tier's cost -- the work
+   was cut off, so the number is a measurement of the guard, not of the suite -- and its case list is a
+   prefix, so its counts are not coverage.  Truncation is never green, and 10.92's Fact 3 shows why the
+   headline cannot be trusted to say either way: `tests/harness.py:run_suite` raises from its guard check,
+   and `run_suite` `:1479` unwinds before `tests/harness.py:run_suites` returns the list it built at `:1489`,
+   so `tests/selftest.py:main` counts the empty `results` initialised at `:1186` into the `TOTAL` printed at
+   `:1263`, while `tests/harness.py:run_suites` streamed the failures at `:1502-1505` already.
+
+"Finished inside the guard" and "is green" are two propositions, and a run has to be reported against both
+separately.  A round-7 run of the delivered command on this base is class 3 while three runs of the same
+command with a raised guard are class 2: the tier does not fit its guard today, so the delivered invocation
+cannot be class 1 at all until either the tier is trimmed or the lead re-bases the guard on the rule below.
+
+**The sample rule for any guard or ceiling figure quoted in this file.**  A seconds figure may only be
+stated as the tier's cost, or used to justify a guard, if the report or section carries:
+
+- **three completed runs minimum**, same commit, same command, no `--suite` filter, each with its wall
+  seconds and exit code; a single run is an anecdote, and two quiet runs are what produced this section;
+- the **condition** of those runs: Qt platform plugin (unset means offscreen, because
+  `tests/harness.py:105` defaults it), interpreter, GPU, and the load-witness pair the harness prints at
+  the start and at the end of the run;
+- the **band**: a run whose start witness crosses the 1.60 stall the harness itself labels quiet is kept
+  as a *loaded* sample and never averaged into a re-base; the three samples below are at 1.43x, 1.34x and
+  1.58x, all inside the band, and they still spread 54.19 to 61.55 s -- 7.36 s, which is 15% of the guard;
+- **what voids a sample**: a different commit, a filtered run, a truncated run, a run taken while another
+  selftest was in flight, and any number that arrives without the command that prints it.
+
+A guard set from a distribution is then placed above the worst qualifying completed sample, and the gap to
+the user's ceiling is stated with it, because a guard with no headroom is a coin flip and a guard below the
+tier's own finished spread is a clock, which is the sentence 10.8 already used for the 45 s case.
+
+**What the delivered tier measured on the round-7 base, in both conditions.**  All numbers below are
+class 2 or class 3 runs of `py -X utf8 tests/selftest.py --quiet` at `d86ff82`, taken one at a time on a
+desktop with nothing else driving the GPU, and the tables with their witnesses are in
+`docs/review/w6_budget_position.md` section 11:
+
+- platform unset (offscreen), guard raised to 90 s: **54.19 s, 60.85 s, 61.55 s**, each printing
+  `TOTAL 1209 pass, 1 fail, 0 error, 11 skip (0 blocked)`, exit 1 -- class 2, one failure, and none of the
+  three fits the 50 s guard;
+- the delivered command itself, guard 50 s: **61.45 s, exit 3**, `TOTAL 4 pass, 0 fail` printed above a
+  log that had already streamed sixteen suites including a failing one -- class 3, and the reason this
+  section exists;
+- platform `windows`, the whole tier, guard raised to 200 s so the run finishes: **78.13 s, exit 1,
+  `TOTAL 1193 pass, 17 fail, 0 error, 11 skip`**, start witness 1.41x and end 1.32x -- both inside the
+  quiet band.  Those 17 are the lead's 17: sixteen window-only UI cases (5 `TestThemedIcons`, 4
+  `TestHierarchyOutline`, 2 `TestMenuCheckBoxInset`, 2 `TestMaterialEditorGrid`, 1 `TestHudControlAlignment`,
+  1 `TestEmptyViewportResize`, 1 `TestRealAssetLaunch`) plus the static check below.  The same commit run
+  with the variable unset prints 16 of them as passes, so the UI tier's colour is a function of the platform
+  plugin and a tier claim that does not name the plugin claims nothing.  And 78.13 s is 18.13 s over the
+  user's 60 s ceiling, which is the number the re-base decision has to answer: offscreen the tier misses
+  the 50 s guard, windowed it misses the ceiling, and no guard move fixes a tier that costs more than the
+  ceiling allows.
+
+**What is red right now, and who owns it.**  The one failure every condition shares is
+`StaticCheckTest.test_no_machine_absolute_paths`, which refuses three machine-absolute paths in
+`docs/review/w5_dev4_range_law.py`, `docs/review/w5_dev4_replica_stability.txt` and
+`docs/review/w5_dev4_shape_gap.py` -- files the lead recovered into the tree in `e11385d`.  It is not a UI
+case, not a timing case, and not in a file this round owns; the smallest reproduction is
+`py -X utf8 -m unittest tests.test_static_checks.StaticCheckTest.test_no_machine_absolute_paths`, exit 1.
+The sixteen windowed UI cases are dev3's, and the verdict semantics of a truncated run are dev5's.  This
+section records their state as measured and presupposes no outcome for either, and the regression window
+the lead bracketed (`2e39fa7..e11385d`) is quoted from that file rather than re-derived here.
+
+**What this section does not do.**  It does not raise or lower a guard, does not default `--budget`, does
+not skip or retry a tier, does not relax an assertion and does not decide which group gets trimmed -- 10.30
+keeps four of those out of a run's own discretion and 10.92 keeps the fifth with the lead.  It removes a
+claim that was not true of the tree it landed on, and it makes the surviving claims carry their condition.

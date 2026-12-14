@@ -811,7 +811,7 @@ closed, which half still waits on code, and what is genuinely left for the user 
   ownership algorithm: 10.85 and 10.87 read the node table, as the oracle's span pass does.
 
 * **Q6 Which stage list is the contract's?**  `atreeviewer/core/container.py:validate_tree` opens at
-  `:610`, says "Six stages, in this order" at `:614` and lists them at `:618-654`; the disagreement
+  `:612`, says "Six stages, in this order" at `:616` and lists them at `:620-656`; the disagreement
   sits in the fallback oracle, whose own sentence is the one to read: `cli/_fallback.py`
   `_check_hierarchy` lists five at `:1121-1130` and says at `:1132` that all five are the core's
   too.  The two sentences cannot both hold: the rules are the same set and the grouping is not.
