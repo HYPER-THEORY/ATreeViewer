@@ -60,6 +60,15 @@ correctly:
   does not have (``clusterIndex``) both walked out as ``keep:upstream-name``. See
   :data:`UPSTREAM_SOURCES` and :func:`marked_origin`.
 
+Round 5 adds an axis the word scan cannot see at all, because the text is spelled correctly
+and the sentence is still not the one that was agreed:
+
+* the outward-copy freeze -- every string literal a user can read in shipped code is collected
+  into the tracked baseline ``tools/outward_freeze.json``, and ``--freeze`` / ``--gate`` fail
+  when that copy changes without the baseline being regenerated with it. A reworded refusal,
+  a swapped UI label and a softened help sentence are invisible to a vocabulary gate. See
+  :func:`freeze_entries` for what counts as outward copy and what is left out on purpose.
+
 Run::
 
     py tools/_rename.py                    # summary + per-file table + couplings
@@ -72,6 +81,8 @@ Run::
     py tools/_rename.py --policy           # a name retired inside one meaning only (A42)
     py tools/_rename.py --upstream         # which builder names this tool can cite, which not
     py tools/_rename.py --refs             # role targets and file:line anchors vs the tree
+    py tools/_rename.py --freeze           # outward copy vs its frozen point
+    py tools/_rename.py --freeze --write   # regenerate tools/outward_freeze.json
     py tools/_rename.py --project          # what the gate expects at the next merge
     py tools/_rename.py --drop W-ANNOT-TESTS          # dry run of one row's deletion
     py tools/_rename.py --drop W-ANNOT-TESTS --apply  # remove it from this file
@@ -110,7 +121,9 @@ twice and comparing the rows to the bytes.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
+import json
 import os
 import re
 import sys
@@ -123,6 +136,16 @@ try:  # script execution
 except ImportError:  # pragma: no cover - imported as tools._rename
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import _scan  # type: ignore
+
+#: ``tokenize.FSTRING_START`` / ``_MIDDLE`` / ``_END`` exist only on 3.12 and newer; on 3.10
+#: an f-string arrives as a single ``STRING`` token. They are read through ``getattr`` with a
+#: sentinel so this file runs on every interpreter the contract allows instead of raising
+#: ``AttributeError`` on the first scan. Neither scanner needs the pieces: :func:`scan_python`
+#: wants the literal's text and :func:`freeze_entries` slices the source span, and both spans
+#: are the same bytes whichever tokenizer produced them.
+_T_FSTRING_START = getattr(tokenize, "FSTRING_START", -1)
+_T_FSTRING_MIDDLE = getattr(tokenize, "FSTRING_MIDDLE", -1)
+_T_FSTRING_END = getattr(tokenize, "FSTRING_END", -1)
 
 # ---------------------------------------------------------------------------
 # the vocabulary being retired
@@ -411,7 +434,7 @@ POLICY_RULES = (
             ("tests/", "dev5"),
             ("tools/", "dev2"),
         ),
-        "expires": "dev/1-w5 merge",
+        "expires": "next merge: dev3 facade.py rank, dev5 test_core_format.py rank",
         "status": "pending",
         "cite": "docs/NAMING.md A42 (open), D02, Q9; CONTRACT 10.79 (LOD 0 is the finest)",
         "why": "the ladder position is an LOD index, not a rank: Q9 froze the label "
@@ -1330,9 +1353,9 @@ def scan_python(path, text):
             kind, note = classify(path, tok.string, near, False, False, False, False,
                                   near, block_of(lines, tok.start[0]))
             hits.append(Hit(path, tok.start[0], tok.string, kind, note))
-        elif tok.type in (tokenize.STRING, tokenize.FSTRING_MIDDLE, tokenize.FSTRING_START):
+        elif tok.type in (tokenize.STRING, _T_FSTRING_MIDDLE, _T_FSTRING_START):
             raw = tok.string
-            if tok.type == tokenize.FSTRING_MIDDLE:
+            if tok.type == _T_FSTRING_MIDDLE:
                 raw = "{...}" + raw
             doc_block = _is_docstring(tok, doc_lines)
             context = _context_of(lines, tok.start[0])
@@ -1709,13 +1732,16 @@ ALLOWLIST = (
         "W-POLICY-A42",
         (),
         KIND_POLICY_PENDING,
-        "dev1",
+        "dev3/dev5 by file",
         "NAMING A42/D02: ``rank`` where it means a position in a node's LOD ladder is "
         "a policy violation, not a retired noun, so the word scan cannot see it at all. "
-        "dev1 is landing the rename on dev/1-w5 this round; until that merge the sites "
-        "are counted here with their file owner, and flipping A42 to enforced moves "
-        "every one of them into residue",
-        "dev/1-w5 merge",
+        "dev1's dev/1-w5 merge is in and its model.py and cli sites are gone; what this "
+        "row still tolerates is whatever --policy reports as a violation, and the owner "
+        "of each one is POLICY_RULES.file_owners: atreeviewer/ui/facade.py is dev3, "
+        "tests/test_core_format.py is dev5, both renaming their sites this round. "
+        "Flipping A42 to enforced makes the identical sites residue and this row stale in "
+        "the same run, which is what stops pending from becoming a bin",
+        "next merge: dev3 facade.py rank, dev5 test_core_format.py rank",
     ),
     # <<< allow W-POLICY-A42
     # >>> allow W-BUILDER
@@ -2020,19 +2046,23 @@ ALLOWLIST = (
         "next merge: dev3 verifies the two refusal-table comments",
     ),
     # <<< allow W-HISTORY-CORE
-    # >>> allow W-ANNOT-REVIEW
+    # >>> allow W-HISTORY-UI
     (
-        "W-ANNOT-REVIEW",
-        ("docs/review/",),
-        KIND_ANNOTATED,
-        "dev8",
-        "naming:keep blocks in the review tree: w2_checklist.md quotes the old spelling "
-        "because it is measuring how much of it was left, w3_gate.md cites the "
-        "pre-rename gate line. Recorded, not renamed -- but recorded only until the "
-        "audit passes, which is why this row expires instead of being permanent",
-        "next merge: dev8 rewrites w2_checklist.md and w3_gate.md",
+        "W-HISTORY-UI",
+        ("atreeviewer/ui/facade.py",),
+        KIND_HISTORY,
+        "dev3",
+        "the provenance paragraph above REPRESENTATION_KEYS, which records the wire "
+        "names this seam never received and sends them to the refusal table instead. "
+        "Hard evidence, not a judgement: atreeviewer/cli/protocol.py:194 "
+        "RETIRED_WIRE_KEYS carries voxel_cluster, mesh_clusters, cluster_bounds, "
+        "builder_version, cluster_count and cluster_summary as keys, so the sentence "
+        "quotes live data, and rewriting the spelling would assert that the facade read "
+        "a name it is only recording as absent. dev3 owns the paragraph and re-reads it "
+        "against the table before the next merge",
+        "next merge: dev3 re-reads the facade provenance paragraph",
     ),
-    # <<< allow W-ANNOT-REVIEW
+    # <<< allow W-HISTORY-UI
 )
 
 #: Every disposition the scanner may answer with that is not an action.
@@ -2112,11 +2142,11 @@ ROW_CLASS = {
     "W-NAMING-TESTS": (LEX_DEFERRED, "B/E: stale test seams, dev5 deletes them"),
     "W-NAMING-PRODUCT": (LEX_DEFERRED, "R2: one of the two blocks is stale, dev3"),
     "W-HISTORY-CORE": (LEX_DEFERRED, "R2: same paragraph as W-NAMING-PRODUCT, dev3"),
+    "W-HISTORY-UI": (LEX_DEFERRED, "R2: provenance paragraph, dev3 reads it back"),
     "W-EXECUTOR": (LEX_EXEMPT, "none: the rewriter's own map"),
     "W-ANNOT-SELF": (LEX_EXEMPT, "none: marker grammar in NAMING.md"),
     "W-ANNOT-DOCS": (LEX_EXEMPT, "C: author-witnessed regions in the contract"),
     "W-ANNOT-TESTS": (LEX_DEFERRED, "B/E: pinned with the test seam, dev5"),
-    "W-ANNOT-REVIEW": (LEX_DEFERRED, "R7: review prose that still quotes the old name"),
 }
 
 
@@ -2353,8 +2383,30 @@ def origin_lines(hits):
     out.append("")
     out.append("false origin claims, which are residue: %d" % len(origin))
     for hit in sorted(origin, key=lambda item: (normalise(item.path), item.line)):
+        hint = nearest_cited(hit.run)
         out.append("  %-52s %s" % ("%s:%d" % (normalise(hit.path), hit.line), hit.run))
+        if hint:
+            out.append("      the declaration it was reaching for: %s" % hint)
     return out
+
+
+def nearest_cited(run):
+    # type: (str) -> str
+    """The cited declaration a misclaimed name was most likely reaching for, or "".
+
+    A false origin claim is residue, and the owner's fix is usually one word: ``clusterIndex``
+    is not in the builder, ``meshClusterIndex`` is. Suggesting the shortest cited name that
+    contains the claim (or is contained by it) turns the gate line into the correction instead
+    of only the complaint. It is a suggestion, never an exemption: the disposition stands and
+    the sentence still has to be read by the person who wrote it.
+    """
+    key = run.lower()
+    matches = [name for name in sorted(UPSTREAM_SOURCES)
+               if key in name.lower() or name.lower() in key]
+    if not matches:
+        return ""
+    best = min(matches, key=lambda name: (len(name), name.lower()))
+    return "%s (%s)" % (best, UPSTREAM_SOURCES[best])
 
 
 def origin_problems(hits):
@@ -2382,6 +2434,394 @@ def origin_problems(hits):
 #: inside the product, because a second one teaches a reader that the old noun is still a
 #: live field. :func:`origin_problems` is that bound, and the count is printed.
 W5_PRODUCT_CAP = 1
+
+
+# ---------------------------------------------------------------------------
+# the outward-copy freeze (round 5, task 2: a frozen point that is data)
+#
+# Until now "the wording is frozen" was a promise in a document. Nothing in the tree could
+# tell a reviewer that a refusal sentence had been softened or a UI label swapped unless they
+# happened to read that hunk. This turns the frozen point into a set plus a digest, so
+# "someone changed the outward text" is a red gate and not an observation.
+#
+# What is in the corpus, and what is deliberately not:
+#
+# * in -- every string literal in shipped code (:data:`FREEZE_PRODUCT`) whose text a reader
+#   can see: it contains whitespace and is at least :data:`FREEZE_MIN` characters. That is
+#   the CLI replies and refusals, the help and usage sentences, the status overlay, the
+#   widget labels and tooltips, the material names and their descriptions.
+# * out -- docstrings and comments. They document, and this rename's documentation is still
+#   moving on several branches at once; a copy gate that red-lights on a reworded comment
+#   trains members to ignore the gate. Documentation is judged for *vocabulary* by the word
+#   scan above, which is the question that has an owner.
+# * out -- a literal with no whitespace in it: wire keys, dtype codes, enum names, paths,
+#   flags. That is the contract surface, and it is already pinned by other machinery:
+#   ``--refs`` refuses a sentence that points at a name the tree does not define, the
+#   refusal tables in ``atreeviewer/cli/protocol.py`` carry the retired spellings as data,
+#   and the CLI tests assert the flags. Freezing them here would report one change twice.
+#
+# The frozen value is the literal's source text between the quotes, prefix and quotes removed
+# and escapes left exactly as written -- not the decoded value. That is what makes the corpus
+# interpreter independent: python 3.10 hands one ``STRING`` token for an f-string where 3.12
+# hands ``FSTRING_START`` / ``FSTRING_MIDDLE`` / ``FSTRING_END``, but the literal's *span* in
+# the file is the same bytes either way, so :func:`freeze_entries` recovers an f-string by
+# slicing the source instead of trusting the token stream.
+#
+# An entry is addressed by (path, position in that file's ordered list) and never by line
+# number, so moving a sentence to another line of the same file is not a copy change.
+# Rewording one, adding one, deleting one, splitting one across two literals, or moving one
+# between files is.
+#
+# The baseline is the tracked file :data:`FREEZE_BASELINE` and it has exactly one generator::
+#
+#     py tools/_rename.py --freeze --write    # regenerate the baseline
+#     py tools/_rename.py --freeze            # check it, exit 1 on drift
+#
+# Outward copy can therefore only change together with a regenerated baseline, which is what
+# makes the act visible in review instead of invisible in a diff. The baseline is scanned for
+# vocabulary like any other tracked file: it quotes the shipped sentences verbatim, so if a
+# future change puts a retired word back into user-visible text, the word gate sees it there
+# too. That is the two gates agreeing, not one of them malfunctioning.
+
+FREEZE_FORMAT = "atreeviewer-outward-freeze/1"
+
+#: Where the frozen point lives, relative to the repository root. Tracked on purpose: a
+#: baseline nobody can read is a secret and one nobody can diff is not a freeze.
+FREEZE_BASELINE = "tools/outward_freeze.json"
+
+#: Only shipped code speaks to a user. tests/ and docs/ quote the same sentences to check
+#: them, which is a different kind of promise with a different owner.
+FREEZE_PRODUCT = "atreeviewer/"
+
+#: Under this, a literal that happens to hold a space is a format fragment, not a sentence.
+FREEZE_MIN = 6
+
+#: How much of a drifted sentence is printed in a report before it is cut.
+FREEZE_HEAD = 96
+
+_FREEZE_LITERAL_HEAD = re.compile(r"\A([bBuUfFrR]{0,2})('''|\"\"\"|'|\")")
+
+
+def freeze_body(raw):
+    # type: (str) -> str
+    """The text of one literal as it was written, without its prefix and quotes."""
+    text = raw.strip()
+    match = _FREEZE_LITERAL_HEAD.match(text)
+    if match is None:
+        return text
+    quote = match.group(2)
+    body = text[match.end():]
+    if body.endswith(quote) and len(body) >= len(quote):
+        body = body[:-len(quote)]
+    return body
+
+
+def _slice_span(lines, span):
+    # type: (Sequence[str], Tuple[int, int, int, int]) -> str
+    """The source text of one token span, which is what a frozen string records."""
+    first, start, last, end = span
+    if first == last:
+        return lines[first - 1][start:end] if first - 1 < len(lines) else ""
+    parts = [lines[first - 1][start:] if first - 1 < len(lines) else ""]
+    parts.extend(lines[number - 1] for number in range(first + 1, last)
+                 if number - 1 < len(lines))
+    parts.append(lines[last - 1][:end] if last - 1 < len(lines) else "")
+    return "\n".join(parts)
+
+
+def freeze_entries(text):
+    # type: (str) -> Tuple[List[Tuple[int, str]], Optional[str]]
+    """``((line, body), problem)`` for the outward strings of one python file.
+
+    The line is carried for the report and is never part of the key. A file that will not
+    tokenize is reported as a problem rather than as an empty corpus: dropping it silently
+    would let a syntax error delete a frozen sentence from the record.
+    """
+    lines = text.splitlines()
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
+    except (tokenize.TokenError, IndentationError, SyntaxError) as exc:
+        return [], "tokenize failed: %s" % exc.__class__.__name__
+    doc_lines = _docstring_lines(text)
+    out = []  # type: List[Tuple[int, str]]
+    opened = None  # type: Optional[Tuple[int, int]]
+    for tok in tokens:
+        if tok.type == tokenize.STRING:
+            span = (tok.start[0], tok.start[1], tok.end[0], tok.end[1])
+        elif tok.type == _T_FSTRING_START:
+            opened = (tok.start[0], tok.start[1])
+            continue
+        elif tok.type == _T_FSTRING_END and opened is not None:
+            span = (opened[0], opened[1], tok.end[0], tok.end[1])
+            opened = None
+        elif tok.type == _T_FSTRING_MIDDLE:
+            continue
+        else:
+            continue
+        if span[0] in doc_lines:
+            continue
+        body = freeze_body(_slice_span(lines, span))
+        if len(body) >= FREEZE_MIN and (" " in body or "\n" in body):
+            out.append((span[0], body))
+    return out, None
+
+
+def collect_freeze(root):
+    # type: (str) -> Tuple[Dict[str, List[str]], List[str]]
+    """``({path: [body, ...]}, degraded)`` for a tree, in file order."""
+    files = {}  # type: Dict[str, List[str]]
+    degraded = []  # type: List[str]
+    for rel in _scan.iter_source_files(root, (".py",)):
+        rel = normalise(rel)
+        if not rel.startswith(FREEZE_PRODUCT):
+            continue
+        full = os.path.join(root, rel.replace("/", os.sep))
+        try:
+            with open(full, "rb") as handle:
+                data = handle.read()
+        except OSError as exc:
+            degraded.append("%s: %s" % (rel, exc.__class__.__name__))
+            continue
+        found, problem = freeze_entries(data.decode("utf-8", "replace"))
+        if problem:
+            degraded.append("%s: %s" % (rel, problem))
+        elif found:
+            files[rel] = [body for _line, body in found]
+    return files, degraded
+
+
+def freeze_head(body, limit=FREEZE_HEAD):
+    # type: (str, int) -> str
+    """One line of report text for a frozen sentence, newlines shown rather than emitted."""
+    flat = body.replace("\r", "\\r").replace("\n", "\\n")
+    return flat if len(flat) <= limit else flat[:limit - 1] + ">"
+
+
+def freeze_file_digest(bodies):
+    # type: (Sequence[str]) -> str
+    digest = hashlib.sha256()
+    for body in bodies:
+        digest.update(body.encode("utf-8", "replace"))
+        digest.update(b"\x00")
+    return digest.hexdigest()[:16]
+
+
+def freeze_fingerprint(files):
+    # type: (Mapping[str, Sequence[str]]) -> str
+    digest = hashlib.sha256()
+    for rel in sorted(files):
+        digest.update(("%s\t%s\n" % (rel, freeze_file_digest(files[rel]))).encode("utf-8"))
+    return digest.hexdigest()[:16]
+
+
+def freeze_document(root):
+    # type: (str) -> Tuple[Dict[str, object], List[str]]
+    """The baseline document for a tree, plus the files it could not read."""
+    files, degraded = collect_freeze(root)
+    doc = {
+        "format": FREEZE_FORMAT,
+        "generated_by": "py tools/_rename.py --freeze --write",
+        "rule": ("non-docstring string literal under %s whose text contains whitespace "
+                 "and at least %d characters" % (FREEZE_PRODUCT, FREEZE_MIN)),
+        "files": len(files),
+        "strings": sum(len(bodies) for bodies in files.values()),
+        "characters": sum(len(body) for bodies in files.values() for body in bodies),
+        "fingerprint": freeze_fingerprint(files),
+        "copy": dict((rel, list(files[rel])) for rel in sorted(files)),
+    }  # type: Dict[str, object]
+    return doc, degraded
+
+
+def freeze_diff(base, current):
+    # type: (Sequence[str], Sequence[str]) -> List[Tuple[int, str, str, str]]
+    """Positional drift of one file's frozen strings.
+
+    ``(ordinal, "changed" | "added" | "removed", frozen text, live text)``. Positional on
+    purpose: the freeze is an ordered record of what the product says, so reordering two
+    sentences is reported as two changes rather than being waved through as a match.
+    """
+    out = []  # type: List[Tuple[int, str, str, str]]
+    shared = min(len(base), len(current))
+    for index in range(shared):
+        if base[index] != current[index]:
+            out.append((index, "changed", base[index], current[index]))
+    for index in range(shared, len(current)):
+        out.append((index, "added", "", current[index]))
+    for index in range(shared, len(base)):
+        out.append((index, "removed", base[index], ""))
+    return out
+
+
+def freeze_status(root, baseline=None, write=False):
+    # type: (str, Optional[str], bool) -> Tuple[List[str], int]
+    """``(report, exit code)``: compare the tree's outward copy with its frozen point."""
+    path = baseline or os.path.join(root, FREEZE_BASELINE.replace("/", os.sep))
+    doc, degraded = freeze_document(root)
+    out = [
+        "outward copy: %d strings in %d files, %d characters, fingerprint %s"
+        % (doc["strings"], doc["files"], doc["characters"], doc["fingerprint"]),
+        "  what is frozen: %s" % doc["rule"],
+        "  baseline: %s" % path,
+    ]  # type: List[str]
+    if degraded:
+        out.append("  %d shipped file(s) could not be read or tokenized, so their copy is "
+                   "unknown, not unchanged:" % len(degraded))
+        for entry in degraded[:6]:
+            out.append("      " + entry)
+        return out, 1
+    if write:
+        text = json.dumps(doc, indent=1, sort_keys=True, ensure_ascii=True) + "\n"
+        try:
+            parent = os.path.dirname(path)
+            if parent and not os.path.isdir(parent):
+                os.makedirs(parent)
+            with open(path, "wb") as handle:
+                handle.write(text.encode("utf-8"))
+        except (OSError, TypeError) as exc:
+            out.append("  refused to write the baseline: %s" % exc)
+            return out, 1
+        out.append("  froze %d strings in %d files, %d bytes written"
+                   % (doc["strings"], doc["files"], len(text)))
+        out.append("  commit the baseline together with the change that moved the copy")
+        return out, 0
+    try:
+        with open(path, "rb") as handle:
+            stored = json.loads(handle.read().decode("utf-8"))
+    except OSError:
+        out.append("  there is no frozen point yet: %s does not exist" % path)
+        out.append("      create it: py tools/_rename.py --freeze --write")
+        return out, 1
+    except ValueError as exc:
+        out.append("  the baseline is not readable json (%s); regenerate it with --write"
+                   % exc.__class__.__name__)
+        return out, 1
+    if not isinstance(stored, dict) or stored.get("format") != FREEZE_FORMAT:
+        out.append("  the baseline says format %r, this tool writes %r; regenerate it"
+                   % (stored.get("format") if isinstance(stored, dict) else stored,
+                      FREEZE_FORMAT))
+        return out, 1
+    frozen = stored.get("copy")
+    if not isinstance(frozen, dict):
+        out.append("  the baseline carries no copy list; regenerate it with --write")
+        return out, 1
+    malformed = [rel for rel, bodies in frozen.items()
+                 if not isinstance(bodies, list)
+                 or any(not isinstance(body, str) for body in bodies)]
+    if malformed:
+        out.append("  the baseline is malformed for %s; regenerate it with --freeze --write"
+                   % ", ".join(sorted(malformed)[:3]))
+        return out, 1
+    live = doc["copy"]  # type: Mapping[str, Sequence[str]]
+    drifted = 0
+    for rel in sorted(set(frozen) | set(live)):
+        base = frozen.get(rel) or []
+        current = list(live.get(rel) or [])
+        if freeze_file_digest(base) == freeze_file_digest(current):
+            continue
+        drifted += 1
+        if not base:
+            out.append("  %s: %d outward string(s) no file had before" % (rel, len(current)))
+        elif not current:
+            out.append("  %s: all %d frozen strings left the shipped code" % (rel, len(base)))
+        changes = freeze_diff(base, current)
+        for index, kind, was, now in changes[:12]:
+            out.append("  %s entry %d %s" % (rel, index, kind))
+            if was:
+                out.append("      frozen: %s" % freeze_head(was))
+            if now:
+                out.append("      now:    %s" % freeze_head(now))
+        if len(changes) > 12:
+            out.append("      ... %d more in this file" % (len(changes) - 12))
+    if drifted:
+        out.append("  verdict: outward copy drifted from the frozen point in %d file(s)"
+                   % drifted)
+        out.append("      restore the wording, or regenerate after an approved change:")
+        out.append("      py tools/_rename.py --freeze --write")
+        return out, 1
+    out.append("  verdict: outward copy matches the frozen point (%s), %d strings"
+               % (stored.get("fingerprint"), doc["strings"]))
+    return out, 0
+
+
+#: What :func:`freeze_body` must strip, pinned the way the reference grammar is pinned: a
+#: change here silently rewrites every frozen string without touching a sentence.
+FREEZE_CASES = (
+    ('"the ladder has no coarse end"', "the ladder has no coarse end"),
+    ("'quoted words here'", "quoted words here"),
+    ('f"node {row} has no end"', "node {row} has no end"),
+    ('F"node {row} has no end"', "node {row} has no end"),
+    ('fr"node {row} stays raw \\t"', "node {row} stays raw \\t"),
+    ('r"raw \\t words stay"', "raw \\t words stay"),
+    ('"""triple quoted words"""', "triple quoted words"),
+    ("'''triple quoted words'''", "triple quoted words"),
+    ('"escapes stay \\n written"', "escapes stay \\n written"),
+    ('""', ""),
+)
+
+
+def freeze_selfcheck():
+    # type: () -> List[str]
+    """Proof that the copy gate can go red, decided without reading the tree.
+
+    A green freeze line means nothing if the extraction cannot fail. These cases pin the
+    four properties the gate depends on: a docstring is not copy, an f-string is copy and is
+    read as its source span, a moved line is not a change, and one character is.
+    """
+    problems = []  # type: List[str]
+    for raw, want in FREEZE_CASES:
+        got = freeze_body(raw)
+        if got != want:
+            problems.append("literal %r froze as %r, want %r" % (raw, got, want))
+
+    one = (
+        '"""Module docstring: these words are documentation, %s."""\n' % ("x" * 20)
+        + "LABEL = \"node %d has no representation %s\\n\"\n"
+        + "KEY = \"representation_index\"\n"
+        + "SHORT = \"a b\"\n"
+        + "def reply(node, index):\n"
+        + "    \"\"\"A docstring inside a function, long enough to be a sentence.\"\"\"\n"
+        + "    return f\"node {node} LOD {index} is the coarse end of the ladder\"\n"
+    )
+    entries, problem = freeze_entries(one)
+    if problem:
+        problems.append("in-memory corpus did not tokenize: %s" % problem)
+    bodies = [body for _line, body in entries]
+    want = ["node %d has no representation %s\\n",
+            "node {node} LOD {index} is the coarse end of the ladder"]
+    if bodies != want:
+        problems.append("corpus is %r, want %r" % (bodies, want))
+
+    moved = "\n\n\n" + one
+    moved_entries, _ = freeze_entries(moved)
+    if [body for _line, body in moved_entries] != bodies:
+        problems.append("adding blank lines changed the corpus, so a line shift is a "
+                        "freeze break")
+    if freeze_fingerprint({"a.py": bodies}) != freeze_fingerprint({"a.py": [
+        body for _line, body in moved_entries]}):
+        problems.append("the fingerprint moved because a sentence moved down the file")
+
+    changed = list(bodies)
+    changed[0] = changed[0].replace("has no", "has one")
+    if freeze_fingerprint({"a.py": changed}) == freeze_fingerprint({"a.py": bodies}):
+        problems.append("rewording a frozen sentence left the fingerprint alone")
+    drift = freeze_diff(bodies, changed)
+    if [(index, kind) for index, kind, _was, _now in drift] != [(0, "changed")]:
+        problems.append("a one character rewording reported %r, want [(0, 'changed')]" % drift)
+    if freeze_diff(bodies, bodies):
+        problems.append("an identical corpus reported drift")
+    tail = freeze_diff(bodies, bodies + ["one more sentence here"])
+    if [(index, kind) for index, kind, _was, _now in tail] != [(2, "added")]:
+        problems.append("an added sentence reported %r, want [(2, 'added')]" % tail)
+    gone = freeze_diff(bodies, bodies[:1])
+    if [(index, kind) for index, kind, _was, _now in gone] != [(1, "removed")]:
+        problems.append("dropping the last sentence reported %r, want one removal at 1" % gone)
+    wide = ["first sentence here", "second sentence here",
+            "third sentence here", "fourth sentence here"]
+    cut = freeze_diff(wide, wide[:2])
+    if [(index, kind) for index, kind, _was, _now in cut] != [(2, "removed"),
+                                                              (3, "removed")]:
+        problems.append("two dropped sentences reported %r, want removals at 2 and 3" % cut)
+    return problems
 
 
 # ---------------------------------------------------------------------------
@@ -3122,6 +3562,117 @@ def policy_selfcheck():
     return problems
 
 
+# ---------------------------------------------------------------------------
+# the injected counterexamples, as cases instead of as a claim (round 5, task 3)
+#
+# Round 4 closed a bypass reviewer1 had *demonstrated* by planting a viewer name into a
+# temporary repository: ``is_upstream`` accepted any camelCase run without an underscore, so
+# ``meshPartId`` left the gate as ``keep:upstream-name``. The fix shipped, and the proof of it
+# lived in a scratch file that nothing runs. These cases are that proof moved into
+# ``--selfcheck``: the same source text is planted in memory, run through the real
+# :func:`scan_python`, and every disposition it produces is demanded by name.
+#
+# Each case carries the opposite direction too. A scanner that reported every camelCase name
+# as residue would pass a test that only plants bypasses, so the last case cites the mirrored
+# builder and requires the exemption to still work, through the evidence and not through the
+# shape. Nothing here reads a file: the planted text is the whole input, which is what makes
+# the case survive a merge.
+
+INJECTION_CASES = (
+    {
+        "title": "the bypass reviewer1 walked through: a viewer name in builder case",
+        "path": "atreeviewer/core/ladder_probe.py",
+        "source": (
+            "def pick_ladder(meshPartId, rows):\n"
+            "    \"\"\"Reader for a ladder keyed by meshPartId.\"\"\"\n"
+            "    out = []\n"
+            "    for row in rows:\n"
+            "        if row.get(\"meshPartId\") == meshPartId:\n"
+            "            out.append(row)\n"
+            "    return out\n"
+        ),
+        # the same word, four readings, all of them work somebody owes
+        "must": (("meshPartId", KIND_IDENTIFIER),
+                 ("meshPartId", KIND_DOCSTRING),
+                 ("meshPartId", KIND_JSON_KEY)),
+        "spared": (),
+    },
+    {
+        "title": "a retired noun worn by an ordinary viewer name, no citation anywhere",
+        "path": "atreeviewer/core/bounds_probe.py",
+        "source": (
+            "def _bounds(voxelClusterName, partLadder):\n"
+            "    return voxelClusterName + len(partLadder)\n"
+        ),
+        "must": (("voxelClusterName", KIND_IDENTIFIER),
+                 ("partLadder", KIND_IDENTIFIER)),
+        "spared": (),
+    },
+    {
+        "title": "the snake_case twin, which no case rule was ever going to see",
+        "path": "atreeviewer/core/row_probe.py",
+        "source": (
+            "def _row_of(mesh_part_id, cluster_count):\n"
+            "    return mesh_part_id + cluster_count\n"
+        ),
+        "must": (("mesh_part_id", KIND_IDENTIFIER),
+                 ("cluster_count", KIND_IDENTIFIER)),
+        "spared": (),
+    },
+    {
+        "title": "what the rule must still let through, because the builder declares it",
+        "path": "atreeviewer/core/sourced_probe.py",
+        "source": (
+            "# naming:upstream Builder/AssemblyTreeResources.h:63\n"
+            "LEAF_MESH = meshClusterIndex\n"
+            "ARRAYS = voxelClusterIndices\n"
+        ),
+        "must": (),
+        "spared": (("meshClusterIndex", KIND_UPSTREAM),
+                   ("voxelClusterIndices", KIND_UPSTREAM)),
+    },
+)
+
+
+def injection_selfcheck():
+    # type: () -> List[str]
+    """Plant each counterexample in memory and demand the disposition, not a paraphrase."""
+    problems = []  # type: List[str]
+    for case in INJECTION_CASES:
+        title = str(case["title"])
+        hits, problem = scan_python(str(case["path"]), str(case["source"]))
+        if problem:
+            problems.append("  injection: %s: the planted file does not tokenize (%s), so "
+                            "the scan fell back to lines and proves nothing"
+                            % (title, problem))
+            continue
+        got = set((hit.run, hit.kind) for hit in hits)
+        for run, kind in case["must"]:
+            if (run, kind) not in got:
+                found = sorted(k for r, k in got if r == run) or ["nothing"]
+                problems.append("  injection: %s: planted %r came out %s, want %s"
+                                % (title, run, ", ".join(found), kind))
+                continue
+            if LEX_ROLE[kind][0] != LEX_RESIDUE:
+                problems.append("  injection: %s: %r is classed %s, which is not residue"
+                                % (title, kind, LEX_ROLE[kind][0]))
+            if run in UPSTREAM_SOURCES or is_upstream(run):
+                problems.append("  injection: %s: %r was let through as an upstream name; "
+                                "the mirrored builder has no such symbol" % (title, run))
+        for run, kind in case["spared"]:
+            if (run, kind) not in got:
+                found = sorted(k for r, k in got if r == run) or ["nothing"]
+                problems.append("  injection: %s: sourced %r came out %s, want %s -- the "
+                                "bypass fix must not take real builder names with it"
+                                % (title, run, ", ".join(found), kind))
+            elif not is_upstream(run):
+                problems.append("  injection: %s: %r was exempted without the table or a "
+                                "marker behind it" % (title, run))
+        if not case["must"] and not case["spared"]:
+            problems.append("  injection: %s asks for nothing" % title)
+    return problems
+
+
 def _selfcheck_cases():
     # type: () -> List[Tuple[str, str, str, bool, bool, bool, bool, str, Optional[str]]]
     """The cases normalised to nine fields, so older eight-field rows keep working."""
@@ -3196,6 +3747,15 @@ def allowlist_selfcheck():
         if not is_candidate(name):
             problems.append("UPSTREAM_REFUSED[%s] is a name the scanner would never read"
                             % name)
+    # :func:`nearest_cited` is what turns a false origin claim into a one word fix on the gate
+    # line, so the table has to keep being able to offer it. These two checks fail if the cited
+    # declarations drift away from the names the tree actually misclaims.
+    if not [name for name in sorted(UPSTREAM_REFUSED) if nearest_cited(name)]:
+        problems.append("no refused name has a cited neighbour to suggest, so a false origin "
+                        "claim is reported without the fix the sentence needs")
+    if nearest_cited("clusterIndex").split(" ")[0] != "meshClusterIndex":
+        problems.append("the refused claim clusterIndex no longer suggests the declaration it "
+                        "was reaching for: %r" % nearest_cited("clusterIndex"))
     for kind in sorted(KEEP_KINDS - {row[2] for row in ALLOWLIST}):
         problems.append("no row tolerates %s" % kind)
     for kind in sorted(set(DISPOSITIONS) - set(LEX_ROLE)):
@@ -3245,15 +3805,20 @@ def selfcheck():
         failures.append(problem)
     for problem in reference_selfcheck():
         failures.append("  references: " + problem)
+    for problem in freeze_selfcheck():
+        failures.append("  copy freeze: " + problem)
+    for problem in injection_selfcheck():
+        failures.append(problem)
     if failures:
         sys.stdout.write("selfcheck FAILED (%d of %d)\n"
                          % (len(failures), len(SELFCHECK_CASES) + len(POLICY_CASES) + 1))
         sys.stdout.write("\n".join(failures) + "\n")
         return 1
     sys.stdout.write("selfcheck ok: %d classification cases, %d policy-name cases, "
-                     "%d allowlist rows, %d reference forms\n"
+                     "%d allowlist rows, %d reference forms, %d freeze forms, "
+                     "%d injected files\n"
                      % (len(SELFCHECK_CASES), len(POLICY_CASES), len(ALLOWLIST),
-                        len(REFERENCE_CASES)))
+                        len(REFERENCE_CASES), len(FREEZE_CASES), len(INJECTION_CASES)))
     return 0
 
 
@@ -3314,6 +3879,13 @@ def main(argv=None):
                         help="print which upstream names this tool can cite, and which claims it refuses")
     parser.add_argument("--refs", action="store_true",
                         help="check role targets and file:line anchors against the live tree")
+    parser.add_argument("--freeze", action="store_true",
+                        help="compare shipped outward copy with its frozen point, exit 1 on drift")
+    parser.add_argument("--write", action="store_true",
+                        help="with --freeze only: regenerate the baseline instead of reading it")
+    parser.add_argument("--freeze-file", default=None, metavar="PATH",
+                        help="freeze baseline to read or write (default: %s under the root)"
+                             % FREEZE_BASELINE)
     parser.add_argument("--project", nargs="?", const="next merge", default=None,
                         metavar="LABEL",
                         help="project the actionable count once rows expiring at LABEL go")
@@ -3354,6 +3926,19 @@ def main(argv=None):
     if args.upstream:
         sys.stdout.write("\n".join(origin_lines(hits)) + "\n")
         return 0
+
+    if args.write and not args.freeze:
+        # The write path is the one that can erase a finding, so it is never reachable by a
+        # flag nobody asked for: --write on its own does not also run a scan and pretend the
+        # baseline was untouched.
+        sys.stdout.write("refused: --write only regenerates the copy baseline, and it has to "
+                         "be asked for by name\n"
+                         "      py tools/_rename.py --freeze --write\n")
+        return 2
+    if args.freeze and not args.gate:
+        report, code = freeze_status(root, args.freeze_file, write=args.write)
+        sys.stdout.write("\n".join(report) + "\n")
+        return code
 
     if args.refs:
         report, failures = reference_report(root)
@@ -3438,7 +4023,10 @@ def main(argv=None):
                              "exist -- cite a declaration or fix the sentence\n"
                              % len(claimed))
             for hit in claimed[:6]:
-                sys.stdout.write("  %s:%d %s\n" % (normalise(hit.path), hit.line, hit.run))
+                hint = nearest_cited(hit.run)
+                sys.stdout.write("  %s:%d %s%s\n"
+                                 % (normalise(hit.path), hit.line, hit.run,
+                                    " -> cite " + hint if hint else ""))
         if origins:
             for problem in origins:
                 sys.stdout.write("gate: upstream claim is not substantiated: %s\n" % problem)
@@ -3471,7 +4059,19 @@ def main(argv=None):
             sys.stdout.write("gate: cross-references resolve -- every role target names "
                              "a live identifier and every file:line anchor sits inside "
                              "its file\n")
-        if remaining or unexplained or stale or broken or orphaned or origins:
+        # The outward copy is judged on its own axis: not whether a retired word survives,
+        # but whether the shipped sentences are the ones that were frozen. A file that
+        # changed wording without a regenerated baseline is a red gate even when every word
+        # in it is spelled correctly.
+        frozen, frozen_code = freeze_status(root, args.freeze_file)
+        sys.stdout.write("gate: %s\n" % frozen[0])
+        if frozen_code:
+            sys.stdout.write("gate: outward copy is not at its frozen point\n")
+            for entry in frozen[3:]:
+                sys.stdout.write("%s\n" % entry)
+        else:
+            sys.stdout.write("gate: %s\n" % frozen[-1].strip().replace("verdict: ", ""))
+        if remaining or unexplained or stale or broken or orphaned or origins or frozen_code:
             return 1
         sys.stdout.write("gate: %d hits tolerated by %d explained rows, %d double claims\n"
                          % (len(hits) - len(remaining), len(counts), len(overlaps)))
