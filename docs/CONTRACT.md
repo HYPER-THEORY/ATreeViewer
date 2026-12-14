@@ -6641,7 +6641,7 @@ tree, so the reader and its rule moved in one commit as this section asked.
 **The message, landed.**  One ASCII line, identical in both readers: `node %d voxel span is not
 stored fine to coarse: lod_error %g then %g at representation %d, payload byte %d`
 `atreeviewer/core/container.py:validate_tree` at `:766` (stage 4), mirrored by its oracle
-`_fallback.py:_check_voxel_spans` at `:1108`; `single_line_ascii` keeps each one a single
+`atreeviewer/cli/_fallback.py:_check_voxel_spans` at `:1108`; `single_line_ascii` keeps each one a single
 line.  It names the node id, both values and the byte offset of the offending `lod_error`
 lane, and adds the representation id, because an unpointable refusal is one no builder hears.
 
@@ -7142,15 +7142,16 @@ record of the round that wrote them, and rewriting them to follow a later merge 
 the log is for. `docs/review/bake_manifest.md` and `docs/review/v4_truth.md` are shipped measurements,
 so they are held to the live rule.
 
-**Measured on this commit.**  The live gate over the round-6 base prints 20 files, 152 symbol anchors,
-909 bare numeric cites, 858 in-line locators, 32 history-labelled cites, 53 scratch cites, 0 live defects,
+**Measured on this commit.**  The live gate over the round-6 base prints 20 files, 159 symbol anchors,
+915 bare numeric cites, 880 in-line locators, 32 history-labelled cites, 53 scratch cites, 0 live defects,
 and 98 cites still dead inside the dated logs, which only `--strict` counts against the exit status.  The
 figure this paragraph used to print -- 18 files, 137 anchors, 904 bare cites, 0 live defects -- was true of
 the commit it was cut at and false of the tree it merged into: `e11385d` measured 18 live defects across the
 seven manuals (README 1, CONTRACT 6, NAMING 4, `docs/order_impact.md` 7), and this round converted them.
 Every one was a number in a file somebody else had edited since its paragraph was cut, which is why 10.93
 makes the gate a per-commit requirement instead of a convention, and why the rule stays that a commit
-converts the cites it walks past.
+converts the cites it walks past.  Measured on this tree, `--strict` over the seven delivered manuals exits
+0 with 0 defects; the whole-tree `--strict` still reports the 98 dated-log cites above.
 
 **What 10.77 deferred is now here.**  10.77's "Not claimed" paragraph closed by saying the durable fix
 was a tool that resolves the cites a commit touches, and that shipping it inside a behaviour fix would

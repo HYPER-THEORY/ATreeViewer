@@ -296,3 +296,48 @@ that is the only part of the budget a reader can check without a machine.
 | dev8 (this round) | 10.8's stale prose corrected to measured reality, the README's 45 s sentences, the anchor defects in the manuals it owns, and this record | `py -X utf8 docs/review/check_anchors.py` exit 0 on the files it owns |
 | dev4 | the three recovered files the base is red on: `docs/review/w5_dev4_range_law.py:24`, `w5_dev4_replica_stability.txt:13`, `w5_dev4_shape_gap.py:25` each carry a `C:/Users/` literal that `StaticCheckTest.test_no_machine_absolute_paths` refuses, and the same scripts import a module (`dev4_w6_census`) that the recovery commit did not deliver | `py -X utf8 tests/selftest.py static` exit 0 |
 | lead | the signer for a guard re-base, and the ruling on whether ui or static gets trimmed | -- |
+
+## 10. The 10.x series, re-verified against the merged tree
+
+`docs/CONTRACT.md` carries **92** headed 10.x items on this tree (10.1-10.93 with no 10.28; counted with
+`py -X utf8 -c` over the `^## 10.N` headers, not from memory).  Two layers of them are checkable from the
+repository: the **cite layer** -- does a named symbol still live at the cited line -- which is mechanical
+and covers every item, and the **fact layer** -- is the sentence itself true of the tree -- which is
+per-item work.  This round re-measured the fact layer for the items the round is about (10.79-10.82, 10.8
+with 10.92, and 10.90-10.93) and settled the rest by the cite layer, because what remains of them is a
+ruling, a dispatch record, or a measurement already transcribed with its date and condition elsewhere in
+this file.
+
+| item | what it asserts about the tree | status | settled by |
+| --- | --- | --- | --- |
+| every 10.x item, cite layer | each `.py` anchor in the manuals names a symbol that exists at the cited line | **verified, 0 live defects** | `py -X utf8 docs/review/check_anchors.py` exit 0, and `--strict --summary` over the seven delivered manuals (README, CONTRACT, NAMING, FORMAT, ARCHITECTURE, order_impact, v4_gaplist) exit 0 with 7 files, 143 symbol anchors, 305 bare cites, 509 locators, 19 history-labelled, 0 defects -- the whole-tree `--strict` still exits 1 on 98 dead cites inside *other* rounds' dated logs, which is by design and is not this round's to rewrite |
+| 10.79 | v4 stores a node's span fine to coarse, LOD 0 is the finest, no reader sorts, the mesh row is appended last | **verified** | `model.py:HierarchyIndex.representations` def `:689`; `:696-697` reads "There is therefore no sort here, and none may be added"; mesh-appended-after-every-level `:701`; the same sentence in `resource.py:345-346` and `:857` |
+| 10.80 | coarsest and finest are named by value over voxel rows, with one tie-break: smallest LOD number, i.e. earliest stored | **verified in code** | `model.py:_voxel_end_by_error` def `:76` with the mesh skip at `:104` and **strict** comparisons at `:108` and `:110` -- a strict compare keeps the *first* member of a tie group, and every caller passes the stored order -- so a ladder whose errors are all equal answers one entry from both ends (`finest_voxel` `:143`, `coarsest_voxel` `:154`) |
+| 10.80 | the external builder witness `AssemblyTreeResources.h:57` | **not verifiable here** | the file is outside this repository.  10.80 keeps it as a reported claim; no number this round wrote depends on it |
+| 10.81 | no positional read of a representation list survives outside the stand-ins it names | **verified** | census of `atreeviewer/**` for `(reps\|rep_ids\|ladder\|representations)[0]`/`[-1]`: no end-of-ladder read anywhere outside the tolerated `controller.py:_coarsest_voxel` `:538` (used `:1566`) and `facade.py:pick_voxel` `:972`, `:1012`, `:1020`; `dict_rows[0]` in `facade.py` is a comment (`:864`, `:1030`) and a type message (`:1053`), not a read |
+| 10.82 | one ASCII refusal line, byte-identical in both readers; a decrease is refused, a tie is not | **verified** | the literal `"node %d voxel span is not stored fine to coarse: lod_error %g then %g "` at `container.py:766` and `atreeviewer/cli/_fallback.py:1108`; `_check_voxel_spans` def `:1062`; the gate-order cites land on the raises they name: `container.py:validate` container gates `:312-338` and array-table agreement `:371-391`, `model.py:node_voxel_representations` out-of-range span `:682-686` |
+| 10.8 / 10.92 | what the delivered tier costs and where the 50 s guard sits in it | **verified, and red** | three default-tier runs aborted at 52.38, 52.41 and 55.68 s with exit 3 (section 3), in-band load witnesses, not offscreen |
+| 10.90 | this round adds, rewords and renames no outward-visible string | **verified** | `py tools/_rename.py --gate` still prints fingerprint `2a5bbe44ca8133ce` (1343 strings, 35 files, 60555 chars).  It exits **1**, on four allowlist rows that tolerate nothing -- reproduced identically in a detached worktree at the base `e11385d`, so it is not this round's prose |
+| 10.91 / 10.93 | the anchor gate's own counts, and that the gate is required | **verified; the gate is unwired** | `tests/selftest.py` and `tests/test_gates_wired.py` never invoke `docs/review/check_anchors.py` (grep of both).  10.93 states the requirement and the smallest honest case that would satisfy it; `tests/**` is outside this round's write set, so it is reported, not fixed |
+
+The census that backs the tie and decrease numbers quoted in 10.80-10.82 and in FORMAT 8.1 was re-run on
+this tree, from bytes and without importing `atreeviewer`: `py -X utf8 docs/review/w4_tie_census.py
+assets/yoshino_cherry_01` on 2026-12-14 printed A `20311c3d8aa70546` spans 2361 / single 1180 /
+coarse_ties 94 / fine_ties 0 / non_nondecreasing 0; B `71ad639df4ecf719` 1573 / 786 / 1 / 0 / 0;
+C `06fea5620e634684` 1235 / 617 / 0 / 0 / 0; D `80568f377664f445` 291 / 145 / 0 / 0 / 0; total 5460 spans,
+95 coarse-end ties, 0 fine-end, 0 decreasing.  Two reading notes, because they have caused confusion
+before: the multi-level denominators in 10.80 ("94 of the 1181", "1 of the 787") are spans minus single
+level, and this script's key names are the *renamed* ones -- `docs/review/w3_numbers_diff.py:19-21` maps
+`ties_coarse_end` to `coarse_ties` and `ties_fine_end` to `fine_ties`, which is why the manuals print the
+canonical names and this table prints the probe's.
+
+Two findings from this pass are not mine to fix, and are reported rather than edited:
+
+- `model.py:138` (the `finest_voxel` docstring) says the argument is in the order
+  ":meth:`HierarchyIndex.rep_ids` returns it".  `HierarchyIndex` has no `rep_ids`; the method is
+  `representations` (`model.py:689`).  The sentence names the right thing and cites a symbol that does not
+  exist.  It is already on record at `docs/NAMING.md:1409-1410`, and `atreeviewer/**` is dev3/dev6's set.
+- 10.82's oracle cite read `_fallback.py:_check_voxel_spans`, which is ambiguous: that basename exists only
+  under `atreeviewer/cli/`, never under `atreeviewer/core/`.  I pathed it (same line, one edit) so the next
+  reader does not go looking in `core/`.
+
