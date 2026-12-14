@@ -25,10 +25,17 @@ measured rather than asserted.
 Usage:
     py -X utf8 docs/review/w8_bracket_measure.py --all
     py -X utf8 docs/review/w8_bracket_measure.py --run e11385d c1
+    py -X utf8 docs/review/w8_bracket_measure.py --run e11385d b70
+    py -X utf8 docs/review/w8_bracket_measure.py --run 2e39fa7 ui150
     py -X utf8 docs/review/w8_bracket_measure.py --report matrix
     py -X utf8 docs/review/w8_bracket_measure.py --reelide
     py -X utf8 docs/review/w8_bracket_measure.py --check
     py -X utf8 docs/review/w8_bracket_measure.py --audit docs/review/w8_bracket_e11385d_cut.log
+
+Cell names carry the configuration they were taken with, and every log records the budget its
+own TOTAL line names: ``c1``/``c2`` are completed reps at ``HIGH_BUDGET``, ``cut`` is the
+shipped 50s guard, ``b70``/``b150`` are the leader's budgets over the whole default suite list,
+and ``ui150`` is one of those budgets with only the ``ui_docks`` suite selected.
 
 ``--all`` is the slow path (fifteen selftest invocations, sequential on purpose so
 two runs never share the machine and skew each other's seconds). ``--report``,
@@ -100,10 +107,16 @@ def load_audit():
 
 
 def build_command(cell):
-    """``cut`` = the shipped guard, ``b70`` = that guard at a named budget, else the high budget."""
+    """``cut`` = the shipped guard, ``b70`` = that guard at a named budget, else the high budget.
+
+    ``ui150`` is the leader's isolation probe verbatim: one suite at a named budget, which is
+    how a run distinguishes "this suite fails" from "the suite before it left something behind".
+    """
     argv = [sys.executable, "-X", "utf8", "tests/selftest.py", "--quiet"]
     if cell == "cut":
         return argv
+    if cell.startswith("ui") and cell[2:].isdigit():
+        return argv + ["--budget", cell[2:], "--suite", "ui_docks"]
     if cell.startswith("b") and cell[1:].isdigit():
         return argv + ["--budget", cell[1:]]
     return argv + ["--budget", HIGH_BUDGET]
