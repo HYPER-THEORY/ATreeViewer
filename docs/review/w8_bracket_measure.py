@@ -35,7 +35,9 @@ Usage:
 Cell names carry the configuration they were taken with, and every log records the budget its
 own TOTAL line names: ``c1``/``c2`` are completed reps at ``HIGH_BUDGET``, ``cut`` is the
 shipped 50s guard, ``b70``/``b150`` are the leader's budgets over the whole default suite list,
-and ``ui150`` is one of those budgets with only the ``ui_docks`` suite selected.
+and ``ui150`` is one of those budgets with only the ``ui_docks`` suite selected. ``v150`` is
+that same suite without ``--quiet``, the only cell shape that prints case names, so a claim
+about named failures can be answered name by name.
 
 ``--all`` is the slow path (fifteen selftest invocations, sequential on purpose so
 two runs never share the machine and skew each other's seconds). ``--report``,
@@ -115,6 +117,11 @@ def build_command(cell):
     argv = [sys.executable, "-X", "utf8", "tests/selftest.py", "--quiet"]
     if cell == "cut":
         return argv
+    if cell.startswith("v") and cell[1:].isdigit():
+        # verbose, one suite: the only cell shape that prints case names, which is what a claim
+        # about 17 named failures has to be checked against
+        return [sys.executable, "-X", "utf8", "tests/selftest.py", "--budget", cell[1:],
+                "--suite", "ui_docks"]
     if cell.startswith("ui") and cell[2:].isdigit():
         return argv + ["--budget", cell[2:], "--suite", "ui_docks"]
     if cell.startswith("b") and cell[1:].isdigit():
@@ -275,7 +282,81 @@ def emit_window(audit_module):
             print("    only in %s: %s" % (base, name))
 
 
-SECTIONS = ("matrix", "suites", "items", "window")
+# The six classes docs/review/w7_leader_findings.md names as the 17 failures. Quoted from that
+# document, not invented here, so the count below is an answer to a stated claim.
+NAMED = ("TestThemedIcons", "TestHierarchyOutline", "TestMenuCheckBoxInset",
+         "TestMaterialEditorGrid", "TestHudControlAlignment", "TestEmptyViewportResize")
+CASE = re.compile(r"^test_\S+\s+(?P<item>[A-Za-z_]\w*\.[A-Za-z_]\w*)\s+"
+                  r"(?P<state>PASS|FAIL|ERROR|SKIP)\b")
+SLOWEST = re.compile(r"^slowest items\b")
+
+
+def case_rows(path):
+    """The streamed case rows of a verbose log, without the trailing ``slowest items`` table.
+
+    selftest prints a slow case once while it runs and again in that table, so counting both
+    would report 282 rows for a suite that ran 275 cases. Only the run's own observations are
+    counted here; the table is a re-presentation of them.
+    """
+    rows = []
+    for line in read(path).splitlines():
+        stripped = line.strip()
+        if SLOWEST.match(stripped):
+            break
+        match = CASE.match(stripped)
+        if match:
+            rows.append((match.group("item"), match.group("state")))
+    return rows
+
+
+def emit_names(audit_module):
+    """Read the verbose cells back case by case, so a named failure is checked by name."""
+    print("the classes the leader named, counted from the verbose (non --quiet) cells\n")
+    print("a class with no line here was never collected, which is a different fact from passing")
+    print("class                     " + "  ".join("%-14s" % c for c, _, _ in BRACKET))
+    seen, verbose = {}, {}
+    for commit, cell, path in logs():
+        if not (cell.startswith("v") and cell[1:].isdigit()):
+            continue
+        verbose[commit] = (cell, path)
+        tally = {}
+        for name, state in case_rows(path):
+            cls = name.split(".")[0]
+            tally.setdefault(cls, {}).setdefault(state, 0)
+            tally[cls][state] += 1
+        seen[commit] = tally
+    for cls in NAMED:
+        cells = []
+        for commit, _, _ in BRACKET:
+            tally = seen.get(commit, {}).get(cls)
+            if tally is None:
+                cells.append("-")
+                continue
+            bad = sum(v for k, v in tally.items() if k != "PASS")
+            cells.append("%d pass %d bad" % (tally.get("PASS", 0), bad))
+        print("%-25s " % cls + "  ".join("%-14s" % c for c in cells))
+    for commit, _, _ in BRACKET:
+        if commit not in seen:
+            continue
+        cell, path = verbose[commit]
+        rows = case_rows(path)
+        bad = sorted(name for name, state in rows if state != "PASS")
+        report = audit_module.audit(read(path))
+        parsed = audit_module.parse_log(read(path))
+        suite_pass = sum(row["pass"] + row["fail"] + row["error"] + row["skip"]
+                         for row in parsed["suites"])
+        headline = report["headline"]
+        print("\n%s %s: %d streamed case row(s), %d distinct, %d not a pass%s"
+              % (commit, cell, len(rows), len(set(name for name, _ in rows)), len(bad),
+                 ":" if bad else " (none)"))
+        for name in bad:
+            print("    NOT PASS %s" % name)
+        print("    suite rows carry %d case(s), the TOTAL line says %d pass: the %d extra are the "
+              "run's own steps, not test cases"
+              % (suite_pass, headline["pass"], headline["pass"] - suite_pass))
+
+
+SECTIONS = ("matrix", "suites", "items", "window", "names")
 
 
 def report(section="all"):
@@ -290,6 +371,8 @@ def report(section="all"):
         emit_items(audit_module)
     if section in ("all", "window"):
         emit_window(audit_module)
+    if section in ("all", "names"):
+        emit_names(audit_module)
 
 
 def reelide():
