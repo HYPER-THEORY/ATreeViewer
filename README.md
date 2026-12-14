@@ -75,16 +75,16 @@ it lists are frozen and every one of the five points is landed code; the rest is
   holds four format 3 files kept for reference. The scan is one directory deep:
   `find_assets` globs `ASSET_GLOB = "*.atree"` (`resource.py:46`, `find_assets` at `:1003`),
   so it returns the four top-level v4 files and cannot see a subdirectory, and
-  `tests/test_core_format.py:4782` (`test_find_assets`) pins that count at four. Nothing in the
+  `tests/test_core_format.py:test_find_assets` at `:4787` pins that count at four. Nothing in the
   suites, the harness or the pixel baselines walks that folder.
 * **LOD 0 is the finest level.** A node's representation list comes back in container
   storage order, fine to coarse, with the node's mesh appended after every voxel level,
   so the list is not monotonic in `lod_error` and its last element is not its finest
   (`docs/CONTRACT.md` 10.79). Both ends are named by value through `finest_voxel` and
   `coarsest_voxel`, ties broken by the smallest LOD index, and a positional read of the
-  list is banned (10.80, 10.81). That is landed code in both readers: `core/model.py:689-707`
-  returns the stored order and forbids a sort in its own docstring, and the degraded mirror at
-  `cli/_fallback.py:1269-1314` now walks the span the same way, so nothing re-orders it.
+  list is banned (10.80, 10.81). That is landed code in both readers, and each half names
+  the order it walks: `core/model.py:HierarchyIndex.representations` (def `:689`) returns the
+  stored order and forbids a sort, and `cli/_fallback.py:representations` (def `:1357`) walks it.
 * **`part` and `cluster` are retired as viewer nouns.** The viewer-facing word for a
   drawable thing is `representation`; the file's rows keep the builder's names, and
   `docs/FORMAT.md` section 3.1 is the mapping between the two (`docs/NAMING.md` owns the
@@ -658,7 +658,7 @@ window that moved at a walk: the reading was true of the draw call and false of 
 
 All three now carry one number: the end to end wall clock of the frame this controller produced, timed
 from the moment the frame is asked for (`controller.py:3417`, `:3454`).
-`tests/test_cli_end_to_end.py:3675` still pins `last_frame_ms() == payload["ms"]`, so the HUD and the
+`tests/test_cli_end_to_end.py:3678` still pins `last_frame_ms() == payload["ms"]`, so the HUD and the
 wire cannot drift apart, and `test_cli_empty_session.py:707` still pins it above zero for a presented
 frame.
 
