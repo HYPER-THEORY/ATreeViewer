@@ -134,12 +134,15 @@ def run_cell(commit, cell):
 
 
 def logs():
-    out = []
+    order = dict((commit, at) for at, (commit, _, _) in enumerate(BRACKET))
+    found = []
     for path in sorted(glob.glob(os.path.join(HERE, PREFIX + "*.log"))):
         name = os.path.basename(path)[len(PREFIX):-len(".log")]
         commit, _, cell = name.rpartition("_")
-        out.append((commit, cell, path))
-    return out
+        found.append((commit, cell, path))
+    # chronological, not alphabetical: the point of the table is the window
+    found.sort(key=lambda row: (order.get(row[0], len(order)), row[1]))
+    return found
 
 
 def read(path):
