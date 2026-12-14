@@ -12,11 +12,13 @@ Three things are asserted here, in increasing order of what they cost:
 * the tool's own pinned case table still behaves (``selfcheck``, no file reads);
 * two sensitivity probes -- a failure removed from a headline, and selftest rewording its
   TOTAL line -- so the gate is shown to bite on the two ways it could go blind;
-* the round-7 bracket evidence: every ``docs/review/w8_bracket_*.log`` in this checkout is
-  re-audited against the numbers that log itself prints, which makes the committed logs and the
-  report that cites them one fact rather than two. A cell named ``cut`` is not promised a
-  truncation -- the guard stopped four of the five round-7 cells and missed the fifth by 0.43s --
-  so the file name is read as a configuration and the verdict is read from the headline.
+* the round-7 bracket evidence: every ``docs/review/w8_bracket_*.log`` present is re-audited
+  against the numbers that log itself prints, which makes the committed logs and the report that
+  cites them one fact rather than two. A cell named ``cut`` is not promised a truncation -- the
+  guard stopped four of the five round-7 cells and missed the fifth by 0.43s -- so the file name is
+  read as a configuration and the verdict is read from the headline. The forensic reports under
+  ``docs/review`` were retired by the documentation prune, so this class now finds no logs and
+  skips; the mechanism stays wired so any future bracket measurement dropped there is audited.
 
 ``tools/**`` stays off the import path (contract section 7, pinned by ``test_static_checks``),
 so the module is loaded by path exactly the way ``test_gates_wired.py`` loads the naming and
@@ -24,9 +26,11 @@ ladder gates: one ``spec_from_file_location``, memoised, no child process.
 
 Measured cost, in the delivered tier: ``suite test_run_audit 24 ms 8 pass 0 fail 0 error 0 skip``,
 from ``py -X utf8 tests/selftest.py --quiet --budget 600`` on 2026-12-14 (a standalone run of this
-module measures 0.058 s, the difference being a warm import). Most of it is the evidence class,
-which reads the 27 committed ``docs/review/w8_bracket_*.log`` files; the CLI case is the only one
-that touches a temporary file. No case reads an asset, starts a child process, or walks the tree, so
+module measures 0.058 s, the difference being a warm import). Most of it was the evidence class,
+which used to read the 27 committed ``docs/review/w8_bracket_*.log`` files; the documentation prune
+retained no forensic reports, so those two cases now skip and the class costs a directory glob. The
+CLI case is the only one that touches a temporary file. No case reads an asset, starts a child
+process, or walks the tree, so
 the module fits inside a guard it exists to police, which matters: a gate that only runs in ``--full``
 is a gate the default tier cannot vouch for.
 
@@ -169,11 +173,12 @@ class RunAuditCliTest(unittest.TestCase):
 
 
 class RunAuditEvidenceTest(unittest.TestCase):
-    """The committed round-7 logs still audit the way the report says they do.
+    """Any bracket log dropped under the evidence directory audits against itself.
 
-    ``docs/review/w8_bracket_measure.md`` cites verdicts. This case re-derives them from the
-    logs on disk, so a log edited after the fact turns the suite red instead of quietly
-    keeping the document's sentence true.
+    The round-7 logs and ``w8_bracket_measure.md`` were retired with the rest of
+    ``docs/review``, so the class currently finds nothing to read and skips. What it holds is
+    the rule, not the transcripts: re-derive the verdict from each log on disk, so a log edited
+    after the fact turns the suite red instead of quietly keeping some report's sentence true.
     """
 
     @classmethod
@@ -185,7 +190,7 @@ class RunAuditEvidenceTest(unittest.TestCase):
         completed = [path for path in self.logs
                      if re.search(r"_[ct]\d\.log$", os.path.basename(path))]
         if not completed:
-            self.skipTest("no w8 completed log is in this checkout yet")
+            self.skipTest("no w8 completed log exists under the evidence directory")
         bad = []  # type: list
         for path in completed:
             report = self.audit.audit(_read(path))
@@ -205,7 +210,7 @@ class RunAuditEvidenceTest(unittest.TestCase):
         cut = [path for path in self.logs
                if os.path.basename(path).endswith("_cut.log")]
         if not cut:
-            self.skipTest("no w8 cut log is in this checkout yet")
+            self.skipTest("no w8 cut log exists under the evidence directory")
         stopped, fitted = [], []
         for path in cut:
             report = self.audit.audit(_read(path))

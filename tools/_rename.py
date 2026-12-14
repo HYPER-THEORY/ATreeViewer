@@ -633,17 +633,6 @@ DTYPE_FILES = frozenset(
     ]
 )
 
-#: Wave 1 forensic reports. They describe the retired layout on purpose, so
-#: rewriting their wording would falsify the evidence. Scope line, not a fact:
-#: NAMING.md section 7 puts them out of scope and the leader can move that.
-FORENSIC_REPORTS = ("docs/v4_gaplist.md", "docs/order_impact.md")
-
-#: Round 3 scope line, from the leader: docs/review/** is reviewer1's tree this
-#: round, so a hit there is recorded and skipped, never rewritten. The files are
-#: evidence about the rename, not part of it, exactly like the two forensic reports,
-#: and gen_v4_truth.py in particular *generates* the truth table it is checking.
-REVIEW_PREFIXES = ("docs/review/",)
-
 #: Throwaway forensic probes. They read a retired layout on purpose.
 PROBE_PREFIXES = ("tools/_nv", "tools/_scan", "tools/_order_scan", "tools/_v4survey",
                   "tools/_mip_scan", "tools/_ladder_scan")
@@ -685,8 +674,6 @@ KIND_BUILDER_WORD = "keep:upstream-word"
 KIND_ENGLISH = "keep:english"
 KIND_BYTE = "keep:byte-authority"
 KIND_PROBE = "keep:forensic-probe"
-KIND_FORENSIC = "keep:forensic-report"
-KIND_REVIEW = "keep:review-record"
 KIND_SELF = "keep:naming-table"
 #: Round 3 additions. ``keep:executor-map`` is the rename tool's own old/new table,
 #: which has to spell both sides to do its job; ``keep:annotated`` is a line the
@@ -735,8 +722,6 @@ DISPOSITIONS = (
     KIND_ENGLISH,
     KIND_BYTE,
     KIND_PROBE,
-    KIND_FORENSIC,
-    KIND_REVIEW,
     KIND_SELF,
     KIND_EXECUTOR,
     KIND_ANNOTATED,
@@ -1009,10 +994,6 @@ def classify(
         return KIND_SELF, "contract table lists both spellings"
     if any(path.replace("\\", "/").startswith(pre) for pre in PROBE_PREFIXES):
         return KIND_PROBE, "ad-hoc probe of a retired layout"
-    if path.replace("\\", "/") in FORENSIC_REPORTS:
-        return KIND_FORENSIC, "wave 1 evidence of the retired layout"
-    if any(path.replace("\\", "/").startswith(pre) for pre in REVIEW_PREFIXES):
-        return KIND_REVIEW, "reviewer1's tree this round, skipped by the scope line"
     if path.replace("\\", "/") in EXECUTOR_FILES:
         return KIND_EXECUTOR, "the rename map spells both sides (section 7)"
     if ANNOTATION.search(context):
@@ -1909,28 +1890,6 @@ ALLOWLIST = (
         None,
     ),
     # <<< allow W-PROBE
-    # >>> allow W-FORENSIC
-    (
-        "W-FORENSIC",
-        ("docs/",),
-        KIND_FORENSIC,
-        "dev8/reviewers",
-        "scope 7: docs/order_impact.md and docs/v4_gaplist.md are measurement "
-        "records of the pre-rename state and stay verbatim",
-        None,
-    ),
-    # <<< allow W-FORENSIC
-    # >>> allow W-REVIEW
-    (
-        "W-REVIEW",
-        ("docs/review/",),
-        KIND_REVIEW,
-        "reviewers",
-        "scope 2: review records quote what the code said before the rename so the "
-        "diff they describe stays checkable",
-        None,
-    ),
-    # <<< allow W-REVIEW
     # >>> allow W-NAMING-DOC
     (
         "W-NAMING-DOC",
@@ -2062,8 +2021,6 @@ LEX_ROLE = {
     KIND_ENGLISH: (LEX_EXEMPT, "english-idiom"),
     KIND_BYTE: (LEX_EXEMPT, "byte-authority"),
     KIND_PROBE: (LEX_EXEMPT, "forensic-probe"),
-    KIND_FORENSIC: (LEX_EXEMPT, "recorded-mention"),
-    KIND_REVIEW: (LEX_EXEMPT, "recorded-mention"),
     KIND_SELF: (LEX_EXEMPT, "recorded-mention"),
     KIND_EXECUTOR: (LEX_EXEMPT, "naming-table"),
     KIND_ANNOTATED: (LEX_EXEMPT, "author-marked"),
@@ -2098,8 +2055,6 @@ ROW_CLASS = {
     "W-REFUSAL-TESTS": (LEX_EXEMPT, "gate defect, not audit A-G: fixture refusal list"),
     "W-HISTORY-DOCS": (LEX_EXEMPT, "none: past tense record of a deleted name"),
     "W-PROBE": (LEX_EXEMPT, "R3/R7: the probes are retired-layout readers"),
-    "W-FORENSIC": (LEX_EXEMPT, "none: wave 1 measurement records"),
-    "W-REVIEW": (LEX_EXEMPT, "R7: w3_gate.md cites the pre-rename line"),
     "W-NAMING-DOC": (LEX_EXEMPT, "none: the rename contract itself (W7)"),
     "W-NAMING-EXEC": (LEX_EXEMPT, "none: this scanner names what it hunts"),
     "W-NAMING-CONTRACT": (LEX_EXEMPT, "C: contract wording that quotes both names"),
@@ -2827,7 +2782,7 @@ REF_ANCHOR = re.compile(
 
 #: Files that quote retired names and old line numbers on purpose. A dead reference here
 #: would be a historical record being corrected, which is not what this check is for.
-REFERENCE_RECORDS = tuple(REVIEW_PREFIXES) + tuple(FORENSIC_REPORTS) + ("docs/NAMING.md",)
+REFERENCE_RECORDS = ("docs/NAMING.md",)
 
 #: Only these directories define the names a live cross-reference may point at.
 DEFINING_PREFIXES = ("atreeviewer/", "tests/", "tools/")
@@ -3185,9 +3140,9 @@ def summarise(hits):
         "deletions (no rename)": [KIND_DELETE, KIND_COMPAT],
         "user visible text": [KIND_MESSAGE],
         "comments / docstrings / prose": [KIND_COMMENT, KIND_DOCSTRING, KIND_DOC_PROSE],
-        "kept by allowlist": [KIND_UPSTREAM, KIND_ENGLISH, KIND_BYTE, KIND_PROBE, KIND_FORENSIC,
+        "kept by allowlist": [KIND_UPSTREAM, KIND_ENGLISH, KIND_BYTE, KIND_PROBE,
                               KIND_EXECUTOR, KIND_ANNOTATED, KIND_REFUSAL, KIND_HISTORY,
-                          KIND_REVIEW, KIND_SELF],
+                          KIND_SELF],
     }
     for label, members in groups.items():
         count = sum(kinds.get(member, 0) for member in members)
@@ -3263,8 +3218,6 @@ def _describe(kind):
         KIND_ENGLISH: "P4",
         KIND_BYTE: "Q2",
         KIND_PROBE: "scratch",
-        KIND_FORENSIC: "scope 7",
-        KIND_REVIEW: "scope 2",
         KIND_SELF: "W7",
         KIND_EXECUTOR: "section 7",
         KIND_ANNOTATED: "9.7",
@@ -3320,12 +3273,6 @@ SELFCHECK_CASES = (
      False, False, False, True, KIND_UPSTREAM),
     ("docs/FORMAT.md", "clusters", "the `clusters` array",
      False, False, False, True, KIND_BYTE),
-    ("docs/v4_gaplist.md", "cluster", "cluster count drift",
-     False, False, False, True, KIND_FORENSIC),
-    ("docs/review/naming_risk.md", "cluster", "cluster count drift",
-     False, False, False, True, KIND_REVIEW),
-    ("docs/review/gen_v4_truth.py", "CLUSTER_STRIDE", "CLUSTER_STRIDE = 64",
-     False, False, False, False, KIND_REVIEW),
     ("tools/_v4survey.py", "clusters", "clusters = hdr['clusters']",
      True, False, False, False, KIND_PROBE),
     ("docs/NAMING.md", "cluster", "| A01 | clusters |",
