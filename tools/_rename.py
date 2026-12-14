@@ -69,6 +69,18 @@ and the sentence is still not the one that was agreed:
   a swapped UI label and a softened help sentence are invisible to a vocabulary gate. See
   :func:`freeze_entries` for what counts as outward copy and what is left out on purpose.
 
+Round 6 closes what those two rounds opened, on the tree as merged rather than as promised:
+
+* ``A42`` is ``enforced`` and ``W-POLICY-A42`` is gone, because the six sites that row carried
+  were renamed (``facade.py`` counts ``lod_index`` now, ``test_core_format.py`` has no ``rank``)
+  and ``--policy`` reports ``violation 0``. ``W-NAMING-PRODUCT``, ``W-HISTORY-CORE`` and
+  ``W-HISTORY-UI`` are gone too: their 28 occurrences are still in the tree, but they are
+  refusal-table data now, which ``W-REFUSAL-CORE`` owns permanently on the keys themselves.
+* a gate has to be shown to bite, not asserted to. ``INJECTION_CASES`` pins that in the tool,
+  and ``docs/review/w6_gate_teeth.md`` holds the end-to-end transcript -- a planted retired
+  name, a planted one-word rewording of shipped copy and a planted ``rank`` each turn the
+  corresponding axis red, and all three go green again when the plants come out.
+
 Run::
 
     py tools/_rename.py                    # summary + per-file table + couplings
@@ -415,12 +427,19 @@ POLICY_PATHS = ("atreeviewer/", "tests/", "tools/")
 #: ``status`` is the enforcement switch, and it is the whole answer to "how does the
 #: gate say 'this is A42's todo' instead of just going red?". While a rule is
 #: ``pending`` every violation it finds is filed under :data:`KIND_POLICY_PENDING`,
-#: which row :data:`ALLOWLIST` entry ``W-POLICY-A42`` tolerates by naming the owner and
-#: the merge that owes the change, so it lands in the *deferred* class with a name
-#: attached. Flipping the one word to ``enforced`` makes the identical site a
-#: :data:`KIND_POLICY` action (residue) and its row then tolerates nothing, which
-#: :func:`allowlist_selfcheck` reports until the row is dropped -- so the rule cannot be
-#: left pending by inattention, and it cannot be enforced by deleting the evidence.
+#: which a ``W-POLICY-*`` row tolerates by naming the owner and the merge that owes the
+#: change, so it lands in the *deferred* class with a name attached. Flipping the one word
+#: to ``enforced`` makes the identical site a :data:`KIND_POLICY` action (residue) and its
+#: row then tolerates nothing, which :func:`allowlist_selfcheck` reports until the row is
+#: dropped -- so the rule cannot be left pending by inattention, and it cannot be enforced
+#: by deleting the evidence.
+#:
+#: A42 was flipped to ``enforced`` in wave 6, and the evidence for the flip is the tree, not
+#: a decision: :func:`policy_lines` counts ``violation 0`` over 24 ``rank`` occurrences, the
+#: four sites this row carried in ``atreeviewer/ui/facade.py`` are now ``for lod_index in
+#: range(levels)`` (dev/3-w6) and the two in ``tests/test_core_format.py`` are gone (dev/5-w6).
+#: ``expires`` therefore reads as the instruction a *new* violation gets, since there is no
+#: outstanding rename left to wait for.
 POLICY_RULES = (
     {
         "rule": "A42",
@@ -434,9 +453,12 @@ POLICY_RULES = (
             ("tests/", "dev5"),
             ("tools/", "dev2"),
         ),
-        "expires": "next merge: dev3 facade.py rank, dev5 test_core_format.py rank",
-        "status": "pending",
-        "cite": "docs/NAMING.md A42 (open), D02, Q9; CONTRACT 10.79 (LOD 0 is the finest)",
+        "expires": "enforced: rename it to lod_index (NAMING A42/D02), or add a "
+                   "keep:policy-pending row and say which merge owes the rename",
+        "status": "enforced",
+        "cite": "docs/NAMING.md A42 (enforced by this gate since dev/2-w7; the NAMING row "
+                "still says deferred and owes an update), D02, Q9; CONTRACT 10.79 "
+                "(LOD 0 is the finest)",
         "why": "the ladder position is an LOD index, not a rank: Q9 froze the label "
                "string and moved what its number means, and D02 says the produced value "
                "is the LOD index of the level. The parameter name still says rank, so a "
@@ -1727,23 +1749,6 @@ ALLOW_BEGIN = "# >>> allow "
 ALLOW_END = "# <<< allow "
 
 ALLOWLIST = (
-    # >>> allow W-POLICY-A42
-    (
-        "W-POLICY-A42",
-        (),
-        KIND_POLICY_PENDING,
-        "dev3/dev5 by file",
-        "NAMING A42/D02: ``rank`` where it means a position in a node's LOD ladder is "
-        "a policy violation, not a retired noun, so the word scan cannot see it at all. "
-        "dev1's dev/1-w5 merge is in and its model.py and cli sites are gone; what this "
-        "row still tolerates is whatever --policy reports as a violation, and the owner "
-        "of each one is POLICY_RULES.file_owners: atreeviewer/ui/facade.py is dev3, "
-        "tests/test_core_format.py is dev5, both renaming their sites this round. "
-        "Flipping A42 to enforced makes the identical sites residue and this row stale in "
-        "the same run, which is what stops pending from becoming a bin",
-        "next merge: dev3 facade.py rank, dev5 test_core_format.py rank",
-    ),
-    # <<< allow W-POLICY-A42
     # >>> allow W-BUILDER
     (
         "W-BUILDER",
@@ -2017,52 +2022,6 @@ ALLOWLIST = (
         "next merge: dev5's test-side old-name pins",
     ),
     # <<< allow W-ANNOT-TESTS
-    # >>> allow W-NAMING-PRODUCT
-    (
-        "W-NAMING-PRODUCT",
-        ("atreeviewer/cli/protocol.py", "atreeviewer/ui/facade.py"),
-        KIND_SELF,
-        "dev3",
-        "the comment blocks above the two refusal tables: they quote the retired "
-        "identifiers to say which ones the table holds and which ones it deliberately "
-        "does not (protocol.py 165-173, facade.py 638-653). Only the entries of a "
-        "refusal table are permanently unrenamable; the prose about them is a claim "
-        "about the code and reviewer1's R2 says one of the two blocks is stale, so "
-        "this row expires and dev3 re-reads both before the next merge",
-        "next merge: dev3 verifies the two refusal-table comments",
-    ),
-    # <<< allow W-NAMING-PRODUCT
-    # >>> allow W-HISTORY-CORE
-    (
-        "W-HISTORY-CORE",
-        ("atreeviewer/cli/protocol.py",),
-        KIND_HISTORY,
-        "dev3",
-        "one past-tense sentence in the same refusal-table comment: ``part_index`` and "
-        "``mesh_cluster_index`` were dtype reads so they were never wire keys, and "
-        "``node_mesh_cluster`` was an accessor. Historical claims about deleted names; "
-        "renaming them would invent symbols the tree does not have. Same expiry as the "
-        "row above, because it is the same paragraph",
-        "next merge: dev3 verifies the two refusal-table comments",
-    ),
-    # <<< allow W-HISTORY-CORE
-    # >>> allow W-HISTORY-UI
-    (
-        "W-HISTORY-UI",
-        ("atreeviewer/ui/facade.py",),
-        KIND_HISTORY,
-        "dev3",
-        "the provenance paragraph above REPRESENTATION_KEYS, which records the wire "
-        "names this seam never received and sends them to the refusal table instead. "
-        "Hard evidence, not a judgement: atreeviewer/cli/protocol.py:194 "
-        "RETIRED_WIRE_KEYS carries voxel_cluster, mesh_clusters, cluster_bounds, "
-        "builder_version, cluster_count and cluster_summary as keys, so the sentence "
-        "quotes live data, and rewriting the spelling would assert that the facade read "
-        "a name it is only recording as absent. dev3 owns the paragraph and re-reads it "
-        "against the table before the next merge",
-        "next merge: dev3 re-reads the facade provenance paragraph",
-    ),
-    # <<< allow W-HISTORY-UI
 )
 
 #: Every disposition the scanner may answer with that is not an action.
@@ -2122,7 +2081,11 @@ LEX_ROLE = {
 ROW_CLASS = {
     "W-BUILDER": (LEX_EXEMPT, "none: builder spelling, cited by UPSTREAM_SOURCES"),
     "W-BUILDER-WORD": (LEX_EXEMPT, "W5: quoted builder word, capped at one in the product"),
-    "W-POLICY-A42": (LEX_DEFERRED, "R6/A42: rank-as-LOD-index, dev1 lands it on dev/1-w5"),
+    # Wave 6 retired four rows, and where their sites went is the reason they can stay gone:
+    # W-POLICY-A42 flipped with the rule (violation 0 over 24 ``rank`` occurrences, dev/3-w6
+    # renamed the facade counter and dev/5-w6 the test pins), and W-NAMING-PRODUCT,
+    # W-HISTORY-CORE and W-HISTORY-UI lost their 28 sites to the refusal tables, which
+    # W-REFUSAL-CORE covers permanently on data rather than on prose.
     "W-ENGLISH-CORE": (LEX_EXEMPT, "none: not a domain term (P4)"),
     "W-ENGLISH-TESTS": (LEX_EXEMPT, "none: not a domain term (P4)"),
     "W-ENGLISH-DOCS": (LEX_EXEMPT, "none: not a domain term (P4)"),
@@ -2140,9 +2103,6 @@ ROW_CLASS = {
     "W-NAMING-EXEC": (LEX_EXEMPT, "none: this scanner names what it hunts"),
     "W-NAMING-CONTRACT": (LEX_EXEMPT, "C: contract wording that quotes both names"),
     "W-NAMING-TESTS": (LEX_DEFERRED, "B/E: stale test seams, dev5 deletes them"),
-    "W-NAMING-PRODUCT": (LEX_DEFERRED, "R2: one of the two blocks is stale, dev3"),
-    "W-HISTORY-CORE": (LEX_DEFERRED, "R2: same paragraph as W-NAMING-PRODUCT, dev3"),
-    "W-HISTORY-UI": (LEX_DEFERRED, "R2: provenance paragraph, dev3 reads it back"),
     "W-EXECUTOR": (LEX_EXEMPT, "none: the rewriter's own map"),
     "W-ANNOT-SELF": (LEX_EXEMPT, "none: marker grammar in NAMING.md"),
     "W-ANNOT-DOCS": (LEX_EXEMPT, "C: author-witnessed regions in the contract"),
@@ -2285,8 +2245,13 @@ def policy_lines(hits):
     ]
     for rule in POLICY_RULES:
         sites = [row for row in POLICY_LOG if row[2] == rule["name"]]
-        pending = [row for row in sites if row[3] == "violation"
-                   and rule["status"] == "pending"]
+        # Every violation is listed and dispatched whichever way the switch sits; what the
+        # status changes is whether the reader is being told "someone owes this" or "this is
+        # residue now". Keeping the block status-dependent instead of status-gated means
+        # enforcing a rule cannot blind the report that has to say what to do about it.
+        violations = [row for row in sites if row[3] == "violation"]
+        verdict = ("residue: rename them, one commit per file" if rule["status"] == "enforced"
+                   else "deferred by row W-POLICY-%s until the named merge" % rule["rule"])
         out.append("")
         out.append("%s  %s -> %s   status %s (%s)   default owner %s   expires %s"
                    % (rule["rule"], rule["name"], rule["becomes"], rule["status"],
@@ -2298,17 +2263,18 @@ def policy_lines(hits):
                    "C line anchors, D window anchors")
         out.append("  exempt anchors: %s" % ", ".join(_pattern_tokens(POLICY_DFS_ANCHOR.pattern)))
         out.append("  violation anchors: %s" % ", ".join(_pattern_tokens(POLICY_LOD_ANCHOR.pattern)))
-        out.append("  sites (%d judged as the rule's own violation class)" % len(pending))
+        out.append("  sites (%d judged as the rule's own violation class -- %s)"
+                   % (len(violations), verdict))
         for path, line, _run, _state, basis, owner in sorted(
-                pending, key=lambda row: (row[0], row[1])):
+                violations, key=lambda row: (row[0], row[1])):
             out.append("    %-46s %4d  owner %-6s  %s" % (path, line, owner, basis))
         by_file = {}  # type: Dict[str, int]
-        for path, _line, _run, _state, _basis, owner in pending:
+        for path, _line, _run, _state, _basis, owner in violations:
             by_file[path] = by_file.get(path, 0) + 1
         if by_file:
             out.append("  dispatch, one commit per file")
             for path in sorted(by_file):
-                owner = [row[5] for row in pending if row[0] == path][0]
+                owner = [row[5] for row in violations if row[0] == path][0]
                 out.append("    %-46s %3d  %s" % (path, by_file[path], owner))
     out.append("")
     out.append("every occurrence the scanner met, with the basis that decided it")
@@ -3452,29 +3418,35 @@ SELFCHECK_CASES = (
 #: The A42 judgement, pinned both ways, in the same spirit as :data:`SELFCHECK_CASES`.
 #: Rows are ``(path, run, head, line, window, want_state, want_basis, want_kind)`` and
 #: every string is copied from the live tree, so a case that passes is a statement about
-#: the code the rule was written for: the first block is the ladder meaning (the rule must
+#: the code the rule was written for -- with one deliberate exception, the facade line
+#: ``"lod_index": rank,``, which is what ``atreeviewer/ui/facade.py`` said before dev/3-w6
+#: renamed the counter, and is kept precisely because the tree no longer contains it. The
+#: first block is the ladder meaning (the rule must
 #: fire), the second is the DFS preorder rank at ``model.py`` 535 / 840-852 / 1043-1073
 #: (it must not), and the third is what the rule deliberately refuses to judge.
+#: The positive block asks for :data:`KIND_POLICY`, the action class, because A42 is
+#: ``enforced``: the same source line that was a named deferral in wave 5 is residue now, and
+#: :func:`policy_selfcheck` refuses either direction of the switch being half-applied.
 POLICY_CASES = (
     # ---- positive: ``rank`` standing for a position in a node's LOD span
     ("atreeviewer/core/model.py", "rank",
      "def voxel_label(node, rank, lod_error):",
      '    return "node %d voxel LOD %d (%.4f)" % (node, rank, lod_error)',
-     "", "violation", "A function name", KIND_POLICY_PENDING),
+     "", "violation", "A function name", KIND_POLICY),
     ("atreeviewer/core/model.py", "rank", "",
      "                        label=voxel_label(node, int(rank), float(errors[rank])),",
-     "", "violation", "C line anchors", KIND_POLICY_PENDING),
+     "", "violation", "C line anchors", KIND_POLICY),
     ("atreeviewer/ui/facade.py", "rank", "",
      '                    "lod_index": rank,',
-     "", "violation", "C line anchors", KIND_POLICY_PENDING),
+     "", "violation", "C line anchors", KIND_POLICY),
     ("atreeviewer/cli/_fallback.py", "rank", "",
      "            for rank, level in enumerate(levels):",
-     "", "violation", "C line anchors", KIND_POLICY_PENDING),
+     "", "violation", "C line anchors", KIND_POLICY),
     # basis D: the line alone says nothing, the enclosing ladder does.
     ("atreeviewer/core/model.py", "rank", "",
      "                offset = rank + 1",
      "def _voxel_ladder(node):\n    errors = levels['lod_error']\n    offset = rank + 1",
-     "violation", "D window anchors", KIND_POLICY_PENDING),
+     "violation", "D window anchors", KIND_POLICY),
     # both meanings on one line is reported, not guessed.
     ("atreeviewer/core/model.py", "rank", "",
      "        node_at_row[rank] = np.arange(count, dtype=np.int64) + errors[rank]",
@@ -3756,7 +3728,14 @@ def allowlist_selfcheck():
     if nearest_cited("clusterIndex").split(" ")[0] != "meshClusterIndex":
         problems.append("the refused claim clusterIndex no longer suggests the declaration it "
                         "was reaching for: %r" % nearest_cited("clusterIndex"))
-    for kind in sorted(KEEP_KINDS - {row[2] for row in ALLOWLIST}):
+    # Every kind the scanner can produce as a keep has to be owned by a row, or a site wearing
+    # it leaves the gate with no explanation. :data:`KIND_POLICY_PENDING` is exempt from that
+    # demand only while no rule is ``pending``, because then nothing produces it: the kind
+    # stays registered so a future policy rule can still be introduced as a named deferral.
+    owed = set(KEEP_KINDS) - {row[2] for row in ALLOWLIST}
+    if not [rule for rule in POLICY_RULES if rule["status"] == "pending"]:
+        owed.discard(KIND_POLICY_PENDING)
+    for kind in sorted(owed):
         problems.append("no row tolerates %s" % kind)
     for kind in sorted(set(DISPOSITIONS) - set(LEX_ROLE)):
         problems.append("disposition %s has no lexical class" % kind)
