@@ -1,7 +1,7 @@
 # command: python.exe -X utf8 tests/selftest.py --quiet
 # cwd: <WORKSPACE>/worktrees/_dev2_e_fb6f
 # captured: a raw run, only paths elided; the two indented lines at the end are added by docs/review/w8_bracket_measure.py
-fixture_shape: replicas of tiers D built in 0.39 s (delivered tier; --print rebuilds all four and --full covers A,B,C)
+fixture_shape: replicas of tiers D built in 0.17 s (delivered tier; --print rebuilds all four and --full covers A,B,C)
 ATreeViewer self test
   worktree   <WORKSPACE>/worktrees/_dev2_e_fb6f
   interpreter python.exe (3.13.11)
@@ -10,52 +10,52 @@ ATreeViewer self test
   assets     <WORKSPACE>/assets/yoshino_cherry_01 [A,B,C,D]
   scratch artifacts retired: 35 files, 0.1 MiB (the newest 24 per name are kept)
 
-  load witness (at the start of the run, before the first case) 1.61x stall (cpu ratio 1.11x, 40 bursts of 20000 iters, median 2.044 ms worst 3.300 ms, wall 86.8 ms against cpu 78.1 ms) -- above the 1.60 quiet band, this run's seconds describe a loaded machine
+  load witness (at the start of the run, before the first case) 1.06x stall (cpu ratio 0.97x, 40 bursts of 20000 iters, median 3.624 ms worst 3.844 ms, wall 136.8 ms against cpu 140.6 ms) -- inside the 1.60 quiet band
   synthetic assets ready in 4 ms: default_lz4, default_raw, torture_lz4, torture_raw
 
   running 18 suite(s) with a 50s budget
 value parity: 11 arrays, 4733960 elements, row counts taken from the container table
 per node parity: 291 nodes, 1066 published representations, 146 leaves, 146 mesh owners, 920 span entries, 165 rows spaced, 146 ladders numbered off the span
-  suite test_cli_end_to_end          17896 ms   127 pass  0 fail  0 error  2 skip
-  suite test_format_synthetic          154 ms   31 pass  0 fail  0 error  0 skip
-  suite test_static_checks            4968 ms   17 pass  1 fail  0 error  0 skip
+  suite test_cli_end_to_end          16162 ms   127 pass  0 fail  0 error  2 skip
+  suite test_format_synthetic          144 ms   31 pass  0 fail  0 error  0 skip
+  suite test_static_checks            5492 ms   17 pass  1 fail  0 error  0 skip
       StaticCheckTest.test_no_machine_absolute_paths: docs/review/w5_dev4_shape_gap.py:25 <HOME>
-  suite test_channels_synthetic        240 ms   27 pass  0 fail  0 error  0 skip
-  suite test_cli_empty_session          21 ms   31 pass  0 fail  0 error  0 skip
+  suite test_channels_synthetic        176 ms   27 pass  0 fail  0 error  0 skip
+  suite test_cli_empty_session          18 ms   31 pass  0 fail  0 error  0 skip
 cache default budget: 1024 MiB
 evicted 15 entries / 47.0 MiB, 1 entries / 8.0 MiB live against a 4 MiB ceiling
 three frames over 40 uploads and 39 evictions, signature 35020970cf4db64e, 0.06239 coverage each
 budget 4 MiB: 48 uploads, 0 hits, 47 evictions, 8379304 bytes live, coverage 0.06239
 recovered: empty frame is the gradient (top [115, 127, 138] bottom [62, 78, 95]), then 3 nodes at 0.06223 coverage, process alive
-  suite test_cli_vram_pressure        2679 ms   7 pass  0 fail  0 error  5 skip
-  suite test_core_format              2457 ms   192 pass  0 fail  0 error  0 skip
-  suite test_fixture_shape             469 ms   15 pass  0 fail  0 error  0 skip
+  suite test_cli_vram_pressure        2235 ms   7 pass  0 fail  0 error  5 skip
+  suite test_core_format              2378 ms   192 pass  0 fail  0 error  0 skip
+  suite test_fixture_shape             217 ms   15 pass  0 fail  0 error  0 skip
 ladder gate: asset D 291 nodes, 291 ladders, 0 findings
 ladder gate: 16 nodes, 16 ladders, 0 findings over 4 synthetic fixtures
 test side naming ledger: 70 hits, residue 0, exempt 69, deferred 1, explained by 5 rows
-  suite test_gates_wired              1469 ms   9 pass  0 fail  0 error  3 skip
-  suite test_material_columns          228 ms   10 pass  0 fail  0 error  1 skip
+  suite test_gates_wired              1420 ms   9 pass  0 fail  0 error  3 skip
+  suite test_material_columns          241 ms   10 pass  0 fail  0 error  1 skip
 
 
 tests/test_refusal_surfaces.py measured cost
 
-    fixtures (bake, both readers, the fake controller)      19.1 ms
+    fixtures (bake, both readers, the fake controller)      21.0 ms
 
-    cost probe (bake, both readers, pin, renders, baseline)    31.1 ms
+    cost probe (bake, both readers, pin, renders, baseline)    23.7 ms
 
-    case bodies, summed (the tier pays this)                60.8 ms
+    case bodies, summed (the tier pays this)                50.8 ms
 
-    module imports (cold on this interpreter)                5.2 ms
+    module imports (cold on this interpreter)                5.8 ms
 
-    wall clock import to teardown (harness, not cost)    30973.2 ms
+    wall clock import to teardown (harness, not cost)    28840.7 ms
 
     quick tier allowance for this file: 150.0 ms of case work
 
-  suite test_refusal_surfaces           82 ms   26 pass  0 fail  0 error  0 skip
-empty viewport 1280x800: worst row 1 LSB from the gradient, top [168, 175, 181] bottom [65, 81, 97], frame 0.38 ms
+  suite test_refusal_surfaces           74 ms   26 pass  0 fail  0 error  0 skip
+empty viewport 1280x800: worst row 1 LSB from the gradient, top [168, 175, 181] bottom [65, 81, 97], frame 0.42 ms
 dither at 1280x800: solid rows 14 -> 0, longest run 19 -> 10, colors 276 -> 320
 two sided culling: front 144000 px, back single sided 0 px, back two sided 144000 px
-  suite test_render_channels          5797 ms   119 pass  0 fail  0 error  0 skip
+  suite test_render_channels          5022 ms   119 pass  0 fail  0 error  0 skip
 wrote <WORKSPACE>\worktrees\_dev2_e_fb6f\cache\shots\debug_all_layers.png 320x200 16101 bytes
 wrote <WORKSPACE>\worktrees\_dev2_e_fb6f\cache\shots\debug_none.png 320x200 1600 bytes
 layer bvh_box         family  2809 px, exact  2809 px
@@ -64,22 +64,22 @@ layer representation_bounds family   978 px, exact   978 px
 layer mip_label       family   402 px, exact   336 px
 layer selection_hull  family  1119 px, exact  1119 px
 layer voxel_grid_hint family   870 px, exact   870 px
-overlay frame cost (320x200, 12 frames, encode and submit): plain 0.29 ms, all layers 0.33 ms, delta 0.04 ms
-overlay worst case: rebuild every frame 5.22 ms, one frame with a pixel readback plain 0.63 ms, all layers 0.69 ms
+overlay frame cost (320x200, 12 frames, encode and submit): plain 0.30 ms, all layers 0.30 ms, delta -0.00 ms
+overlay worst case: rebuild every frame 5.42 ms, one frame with a pixel readback plain 0.54 ms, all layers 0.76 ms
 overlay backend independence: hardware 8466 px, compute 8466 px, iou 1.0000
-real asset Tree_Yoshino_Cherry_01_D.atree: 291 nodes, 49 uploaded, 98 draws, 850747 vertices, load 11.1 ms, upload 322.3 ms
+real asset Tree_Yoshino_Cherry_01_D.atree: 291 nodes, 49 uploaded, 98 draws, 850747 vertices, load 10.6 ms, upload 278.7 ms
 real asset layer pixels: bvh_box=7882 lod_sphere=10610 representation_bounds=4549 mip_label=3958 selection_hull=2221 voxel_grid_hint=8167, all layers 18773 px
 real asset voxel_grid_hint: 60 voxel draws, pitch 0.0084 .. 0.0752, 29 kinds
-  suite test_render_debug             1713 ms   52 pass  0 fail  0 error  0 skip
+  suite test_render_debug             1453 ms   52 pass  0 fail  0 error  0 skip
   eye just outside the near face: hardware=32643 compute=32643 lost=0 extra=0 near_plane_ranges=2 eye_ranges=0
   camera inside the representation: hardware=28152 compute=28152 lost=0 extra=0 eye_ranges=2 eye_voxels=5 near_plane_ranges=2
   head on face: hardware=4660 compute=4660 lost=0 fallbacks=0 mad=0.00 LSB
-  consistency vertex_normal  hardware=  7324 compute=  7325 xor=    1 coverage=0.01% mad=1.00 LSB frame=4.5 ms
-  consistency vertex_color   hardware=  7324 compute=  7325 xor=    1 coverage=0.01% mad=0.00 LSB frame=4.7 ms
-  consistency material_id    hardware=  7324 compute=  7325 xor=    1 coverage=0.01% mad=0.00 LSB frame=3.9 ms
-  consistency uv0            hardware=  7324 compute=  7325 xor=    1 coverage=0.01% mad=0.00 LSB frame=4.4 ms
-  consistency uv1            hardware=  7324 compute=  7325 xor=    1 coverage=0.01% mad=0.00 LSB frame=3.7 ms
-  consistency base_color     hardware=  7324 compute=  7325 xor=    1 coverage=0.01% mad=0.00 LSB frame=3.8 ms
+  consistency vertex_normal  hardware=  7324 compute=  7325 xor=    1 coverage=0.01% mad=1.00 LSB frame=3.2 ms
+  consistency vertex_color   hardware=  7324 compute=  7325 xor=    1 coverage=0.01% mad=0.00 LSB frame=2.7 ms
+  consistency material_id    hardware=  7324 compute=  7325 xor=    1 coverage=0.01% mad=0.00 LSB frame=2.3 ms
+  consistency uv0            hardware=  7324 compute=  7325 xor=    1 coverage=0.01% mad=0.00 LSB frame=1.9 ms
+  consistency uv1            hardware=  7324 compute=  7325 xor=    1 coverage=0.01% mad=0.00 LSB frame=1.8 ms
+  consistency base_color     hardware=  7324 compute=  7325 xor=    1 coverage=0.01% mad=0.00 LSB frame=2.0 ms
   image cache\shots\voxel_backend_hardware.png 1372 bytes 480x300
   image cache\shots\voxel_backend_compute.png 1372 bytes 480x300
   mixed scene coverage=0.00% mad=0.00 LSB
@@ -139,7 +139,7 @@ real asset voxel_grid_hint: 60 voxel draws, pitch 0.0084 .. 0.0752, 29 kinds
   real D default picks by space: {'assembly': 145, 'local': 146}
   real D representations by space: {'local': 20, 'assembly': 145}
   real D default picks placed by space: {'assembly': 145, 'local': 146}
-  suite test_render_voxel             1069 ms   74 pass  0 fail  0 error  0 skip
+  suite test_render_voxel              828 ms   74 pass  0 fail  0 error  0 skip
 atreeviewer.app: controller 'no.such.Class' unavailable: ModuleNotFoundError: No module named 'no'
 ownership: 8 nodes where the CLI's degraded LOD rule equals dev1's
 stated partial CLI coverage: 1, 4.4, 7.1
@@ -149,12 +149,12 @@ requirement map: 11 rows tied to a contract ruling, 7 inferred from the API they
 acceptance in flight: 
 cited frames with more than one covering family: 3 of 23 (01_empty_viewport_gradient_*, 06_channel_*, 06_channel_vertex_color)
 requirement map: 18 rows for 1, 2, 3.1, 3.2, 4.1, 4.2, 4.3, 4.4, 4.5, 5.1, 5.2, 5.3, 5.4, 6, 7.1, 7.2, 8.1, 8.2
-  suite test_static_rules             1069 ms   58 pass  0 fail  0 error  0 skip
-async (a) real asset: open_path returned in 0.6 ms, worker window 108.9 ms, tick window 194.8 ms, 9 ticks inside spread over 91.0 ms (beat 10.00 ms, median gap 9.83 ms, max gap 32.76 ms), 3 after, 6 readiness polls
+  suite test_static_rules              809 ms   58 pass  0 fail  0 error  0 skip
+async (a) real asset: open_path returned in 0.6 ms, worker window 94.0 ms, tick window 178.8 ms, 7 ticks inside spread over 71.6 ms (beat 9.98 ms, median gap 9.87 ms, max gap 25.54 ms), 2 after, 5 readiness polls
 async (b) reentrancy: load refused: Tree_Yoshino_Cherry_01_A.atree is still loading
-async (b) fixed window: worker window 301.6 ms, 30 ticks inside a 359.4 ms tick window spread over 348.8 ms (beat 10.00 ms, mean gap 12.03 ms, median gap 10.06 ms, max gap 68.42 ms), 3 after, single shot delivered 39 ms in
-async load evidence (visible child): load_start_ms=0.6  load_window_ms=18.054  load_tick_window_ms=67.492  load_mode=async  load_phase=ready  load_worker=atreeviewer-load  load_polls=1  load_ticks_inside=3  load_tick_spread_ms=62.343  load_tick_mean_gap_ms=31.171  load_tick_max_gap_ms=56.868  load_ticks_after=1  load_spin_ms=79.511  load_rejections=0
-  suite test_ui_app                   8731 ms   104 pass  0 fail  0 error  0 skip
+async (b) fixed window: worker window 300.6 ms, 30 ticks inside a 353.4 ms tick window spread over 343.4 ms (beat 9.98 ms, mean gap 11.84 ms, median gap 10.01 ms, max gap 63.39 ms), 2 after, single shot delivered 42 ms in
+async load evidence (visible child): load_start_ms=0.571  load_window_ms=15.823  load_tick_window_ms=57.942  load_mode=async  load_phase=ready  load_worker=atreeviewer-load  load_polls=1  load_ticks_inside=3  load_tick_spread_ms=52.65  load_tick_mean_gap_ms=26.325  load_tick_max_gap_ms=47.39  load_ticks_after=1  load_spin_ms=70.083  load_rejections=0
+  suite test_ui_app                   7318 ms   104 pass  0 fail  0 error  0 skip
 
   BUDGET EXCEEDED: selftest budget 50.0s exceeded while running suite test_ui_docks
 
@@ -205,14 +205,14 @@ gui application shell              atreeviewer.app:main                         
 suite  item  owner  contract  waiting for
 -----  ----  -----  --------  -----------
 
-  TOTAL 4 pass, 0 fail, 0 error, 0 skip (0 blocked) in 63.00s of the 50s budget
-  load witness (when the guard stopped the run) 1.51x stall (cpu ratio 1.13x, 40 bursts of 20000 iters, median 3.354 ms worst 5.052 ms, wall 140.9 ms against cpu 125.0 ms) -- inside the 1.60 quiet band
-  load witness pair: start (1.61x stall, 40 bursts, median 2.044 ms, cpu ratio 1.11x), end (1.51x stall, 40 bursts, median 3.354 ms, cpu ratio 1.13x) -- the start sample was above the 1.60 band and the end sample was inside it, so this machine got quieter while the run was going
+  TOTAL 4 pass, 0 fail, 0 error, 0 skip (0 blocked) in 56.34s of the 50s budget
+  load witness (when the guard stopped the run) 1.25x stall (cpu ratio 1.07x, 40 bursts of 20000 iters, median 3.710 ms worst 4.651 ms, wall 150.9 ms against cpu 140.6 ms) -- inside the 1.60 quiet band
+  load witness pair: start (1.06x stall, 40 bursts, median 3.624 ms, cpu ratio 0.97x), end (1.25x stall, 40 bursts, median 3.710 ms, cpu ratio 1.07x) -- both inside the 1.60 quiet band
   the budget was exceeded, this run fails
 
   tiers: default not recorded, this run stopped at the 50s budget, so its case list is a prefix of the tier rather than the tier
     raise the guard with --budget 110 or run the narrower tier
-    load witness pair: start (1.61x stall, 40 bursts, median 2.044 ms, cpu ratio 1.11x), end (1.51x stall, 40 bursts, median 3.354 ms, cpu ratio 1.13x) -- the start sample was above the 1.60 band and the end sample was inside it, so this machine got quieter while the run was going
+    load witness pair: start (1.06x stall, 40 bursts, median 3.624 ms, cpu ratio 0.97x), end (1.25x stall, 40 bursts, median 3.710 ms, cpu ratio 1.07x) -- both inside the 1.60 quiet band
 
   tiers (the delivered number is the default run: python tests/selftest.py)
     quick    unmeasured (no recorded run of this tier in <WORKSPACE>/worktrees/_dev2_e_fb6f/cache/selftest/tier_ledger.json)
@@ -226,4 +226,4 @@ case  seconds in the full tier  state
   shipped asset evidence: tiers A,B,C,D read from <WORKSPACE>/assets/yoshino_cherry_01
 
   run exit 3
-  wall 66.38 s
+  wall 59.26 s
