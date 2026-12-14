@@ -503,3 +503,93 @@ on the delivered tree prints:
     outward copy: 1343 strings in 35 files, 60555 characters, fingerprint 2a5bbe44ca8133ce
     verdict: outward copy matches the frozen point (2a5bbe44ca8133ce), 1343 strings
 
+## 8. Reconciliation with the UI lane (dev3, `dev/3-w8`)
+
+dev3's round-7 record is `docs/review/w8_ui_regression.md` on `dev/3-w8` (commits `d0c3ddf`, `e9b1f70`,
+`cc6ff26`). I read it from the object store with `git show` after my own sections 3 and 4 were measured
+and written, so this is a comparison of two independent passes rather than a correction of one by the
+other. The commands and captures in sections 1 to 5 are mine and were not edited to match.
+
+### 8.1 Where the two passes agree, and how each of us got there
+
+| claim | dev3 | dev6 (this record) |
+| ----- | ---- | ------------------ |
+| the brackets hold no introducing commit | states the good anchor is red on the desktop and that git cannot order the range | ran the search anyway: 4 steps, all `FAILED (failures=15)` |
+| `8a61f74` is an artifact of the search, not an introducer | yes, same bisect log | yes, plus `8a61f74^ == 2e39fa7` measured by hand, byte-identical |
+| the cases fail at the commits that wrote them | `0d27372` run on both platforms: desktop 8 fail, unset-platform green | `0d27372` 7 fails; `1753524` fails its own inset assertion with the same payload dict |
+| the mechanism that hid it is `tests/test_ui_docks.py:25` setting `QT_QPA_PLATFORM` by `setdefault` | yes, and `test_ui_app.py:49` too | yes; the banner at `tests/selftest.py:693` already prints which surface ran |
+| the product is not drawing wrong pixels | "they are drawn at the device ratio, and the assertions read the pixels as if the ratio were 1" | same, with the icon control in section 4.2 as the measurement |
+
+dev3 also produced one piece of direct evidence I did not have: the same commit writes
+`cache/resize_gradient_1330x749.png` on the desktop and `cache/resize_gradient_760x436.png` offscreen,
+and `atreeviewer/ui/viewport_tab.py:1953-1986` is the seam that decides it -- the tab asks the canvas for
+`get_physical_size()` and only falls back to `logical * devicePixelRatioF()`. 1330/760 = 1.75. That is the
+ratio group of section 4.2 measured from the product side instead of from the probe side, and I adopt it.
+
+Their `0d27372` count (8) and mine (7) differ by one case. Both runs printed a failing set whose names are
+in the icon and resize families; mine is the list in section 3.3. One extra case in a birth-commit run of a
+183-test module is not a disagreement about the conclusion, and I am not reconciling it by assumption.
+
+### 8.2 Where the two passes disagree, stated as a difference and not as a tie
+
+**One: dev3's set is sixteen and the mechanism is one ratio. My set is fifteen pixel cases and the
+mechanism is three switches.** The count difference is not a counting accident: dev3's sixteenth case is
+`tests/test_ui_app.py:TestRealAssetLaunch.test_a_load_in_flight_is_not_reported_as_a_render_failure`, which
+their section 3 reports as `1 fail` in a ui_app tier run at `4082ce3`. I measured that case nine times on
+this tree, and it is not stable enough to belong to the same set as the fifteen:
+
+```
+QT_QPA_PLATFORM=windows   whole module          -> FAIL, then OK      (104 tests, 9.60s / 10.62s)
+QT_ENABLE_HIGHDPI_SCALING=0  that case alone    -> FAIL, FAIL, FAIL   (3.04s, 2.87s, 2.86s)
+no export (offscreen)      that case alone       -> OK, OK            (0.484s, 0.501s)
+full selftest tier         in tier              -> 0 fail once, 1 fail once
+```
+
+It is desktop-only (green offscreen twice) and ratio-independent (red at 1.0 three times out of three), and
+its own payload says the load was already over when the assertion looked: `'flight': {'flights': 0,
+'running': False}` against the loading wording. So it is a real desktop failure with a fourth mechanism,
+ordering- and timing-sensitive, and it is not one of the fifteen grid cases. Whatever fixes the grid will
+not clear it, and a report that folds it into the sixteen invites exactly that mistake.
+
+**Two: the arithmetic dev3 prints for the non-ratio rows does not fit 1.75.** Their table gives `menu
+check box left inset 14 -> 11` and `eye pupil 9 -> 7` the annotations "style metrics differ" and "row band
+shifted" while the section heading reads "the ratio between them is the screen ratio 1.75". Measured, those
+rows move differently from the ratio:
+
+| switch | dev3's single-ratio reading | my measurement |
+| ------ | --------------------------- | -------------- |
+| Fusion, ratio still 1.75 | ratio story predicts no change | clears exactly 2 cases (unarmed dock corner, platform answer) and leaves the other 13 |
+| ratio forced to 1.0, native style | ratio story predicts all 16 clear | 6 of the 15 survive (the tab hint, the HUD columns, both insets, the platform answer, the unarmed corner) and 2 cases that are green at 1.75 turn red, for 8 failures |
+| both switched | -- | the insets stay unequal at every combination (`5 != 7` at ratio 1.0) |
+
+`11 != 14` is 0.79, not 1.75; `274 not greater than 300` is a text-width threshold that barely moves with
+either switch (273 at ratio 1.0, 274 under Fusion, 425 offscreen). Six of the fifteen are therefore not
+ratio cases, and a single normalisation of the grab grid would leave them red. This matters for the fix
+plan, not for the diagnosis.
+
+**Three: `17 not less than 17` is not "a bound met exactly".** dev3's table records the combo arrow as
+ratio 1.00. The probe read says the bound is met because two grids are being compared: the style rect is
+17 logical px wide and the grab of it is 30 physical px, and the widest accent run inside that grab is 17
+physical px. The assertion asks for taper inside a strip whose width it takes from the logical grid. It
+behaves as a ratio case in every environment: it disappears when the ratio is forced to 1.0 and survives
+Fusion.
+
+**Four: their run of `git bisect start e11385d 2e39fa7` is reported as refused; mine ran to completion.**
+I used manual `git bisect bad/good` steps rather than a scripted `bisect run` predicate. Git printed
+`first bad commit: 8a61f74` after four bad steps. The refusal they describe is what a `bisect run` does when
+the predicate returns non-zero at the good anchor, which is a fact about the driver, not about the range --
+and it does not change the conclusion either of us reached, which is that the range has no boundary to find.
+
+### 8.3 What each lane still needs from the other
+
+* For dev3, from this pass: the two currently-green cases in section 4.4 are ratio-dependent in the
+  opposite direction (`> 40` ink measured 27 and 25 at ratio 1.0), so a grid decision has to be tested at
+  both ratios and not only at 1.75; and `app.style().objectName()` prints the empty string in all four
+  environments, so a fix that keys on the style name will silently key on nothing.
+* From dev3, before section 5 of this record can be closed: which grid the UI lane chooses for the
+  probes. The pixel baseline ruling here is "not yet" partly because that decision is still open, and the
+  answer changes what an archive taken at 1.75 means on a machine at 1.0.
+* For the leader: the ui_app case in 8.2/one needs an owner. It is not mine to fix (this round may not
+  edit `tests/**`), it is not a grid case, and it is currently carried inside the dispatch's "sixteen" as
+  if it were.
+
