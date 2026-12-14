@@ -980,8 +980,8 @@ def pick_voxel(rows: Any, coarsest: bool) -> Optional[Dict[str, Any]]:
     ends really do tie -- 94 of tier A's 1181 multi level nodes share one largest
     ``lod_error``, and 95 of the 2732 multi level spans of the four shipped files do
     (A 94, B 1, C 0, D 0).  Re-measured 2026-12-14 by ``tools/_order_scan.py`` on the
-    shipped bake, which are the numbers ``docs/order_impact.md`` section 0, finding 2
-    records; the 416 this sentence carried came from the retired pre-rename bake.
+    shipped bake, which is the table ``docs/order_impact.md`` section 0 prints now; the
+    416 this sentence carried is what that same table printed before the re-bake.
     """
     ranked: List[Tuple[Tuple[float, int], Dict[str, Any]]] = []
     for position, row in enumerate(rows or ()):
