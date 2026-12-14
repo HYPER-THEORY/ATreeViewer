@@ -648,20 +648,24 @@ REPRESENTATION_KEYS = ("node", "representation_index", "kind", "label", "lod_err
 
 
 #: The names a row used to carry for what this seam calls ``representation_index``, and
-#: what each one is called now.  Provenance was re-read for this round rather than assumed:
-#: eight of the nine are string literals in ``git show 4d19774:atreeviewer/ui/facade.py``
-#: (``cluster``, ``part``, ``mesh_cluster``, ``voxel_clusters``, ``chosen_cluster``,
-#: ``cluster_space``, and the bundle keys ``rep_cluster``/``clusters_own``), which is the same
-#: map NAMING.md 2.B/2.C files as B06-B09, B27, B28.  The ninth, ``parts``, is not in that file:
-#: the row document carried it because the controller wrote it (``4d19774`` controller line 871,
-#: ``out["parts"] = sorted(...)`` off ``instances["part_index"]``), and a seam that refused only
-#: what its own source spelled would let a whole owner column through.  No entry here is a guess;
-#: and no entry that this seam never received was added either -- ``voxel_cluster``,
-#: ``mesh_clusters``, ``cluster_bounds``, ``builder_version``, ``cluster_count`` and
-#: ``cluster_summary`` are wire names the pre-rename facade did not read, so they belong to
-#: :data:`atreeviewer.cli.protocol.RETIRED_WIRE_KEYS` and not to this table.  A ``None`` value is a
-#: key the rename deleted rather than moved: format 4 stores no owner column, so the row has no
-#: successor to be read under.
+#: what each one is called now.  Provenance is re-read off the tree rather than assumed, and
+#: this table refuses every name in it: eight of the nine are string literals in the
+#: pre-rename facade (``git show 4d19774:atreeviewer/ui/facade.py``), the same map NAMING.md
+#: 2.B/2.C files as B06-B09, B27, B28.  The seam refuses ``cluster``, ``part`` and
+#: ``mesh_cluster`` on the row reads, refuses ``voxel_clusters``, ``chosen_cluster`` and
+#: ``cluster_space`` on the same rows, and refuses the bundle pair ``rep_cluster`` and
+#: ``clusters_own`` under B28.  The ninth refusal is ``parts``, which is not in that file: the
+#: controller wrote it onto the row, so the seam refuses it too (``4d19774`` controller line
+#: 871; it refuses the ``out["parts"] = sorted(...)`` write and the
+#: ``instances["part_index"]`` read alike, because a seam that refused only what its own
+#: source spelled would let a whole owner column through.  No entry here is a guess: this
+#: table refuses no row key the pre-rename seam did not read, and it refuses here neither
+#: ``voxel_cluster``, ``mesh_clusters`` nor ``cluster_bounds``, and it rejects neither
+#: ``builder_version``, ``cluster_count`` nor ``cluster_summary``: those six are refused
+#: at the CLI reply door, which refuses them in
+#: :data:`atreeviewer.cli.protocol.RETIRED_WIRE_KEYS`, because format 4 moved them off the
+#: wire rather than off the row.  A ``None`` value is a key the rename deleted rather than
+#: moved: format 4 stores no owner column, so the row has no successor to be read under.
 #:
 #: The point is the refusal, not the map.  :func:`retired_row_keys` is how the boundary
 #: says "this controller answers the old spelling" out loud instead of reading the row as
