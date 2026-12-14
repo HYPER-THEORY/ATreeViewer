@@ -2508,20 +2508,22 @@ class FakeController:
         space = "local" if leaf else "assembly"
         out: List[Dict[str, Any]] = []
         # Fine to coarse, which is the order format 4 stores, so LOD 0 is the finest
-        # proxy and the error rises with the rank.  The label string is unchanged byte
-        # for byte; only what its integer means moved, which is the wave 2 ruling on
-        # ``docs/NAMING.md`` Q9 (that file is still a proposal, so this comment is the
-        # applied record).  ``lod_index`` is published by
-        # ``fill_lod_indices`` from the error, not from this loop counter, so the fake
-        # and a real asset answer the same question the same way.
+        # proxy and the error rises with the ladder position.  The label string is
+        # unchanged byte for byte; only what its integer means moved, which is the wave 2
+        # ruling on ``docs/NAMING.md`` Q9 (that file is still a proposal, so this comment
+        # is the applied record).  The counter below is named ``lod_index`` for the reason
+        # NAMING A42 gives: it is a position in this node's ladder, which is what the
+        # published key holds.  It is still derived independently of this counter --
+        # ``fill_lod_indices`` reads the error, not the loop -- so the fake and a real
+        # asset answer the same question the same way.
         #
         # The errors are the same set the old direction wrote, reversed, so a test that
         # compared magnitudes keeps comparing them.  Internal nodes are left with more
         # than one level on purpose: no shipped asset does (every internal node of all
         # four files carries exactly one), which is precisely why the coarsest-selection
         # branch of ``default_representation`` below is only ever exercised here.
-        for rank in range(levels):
-            step = levels - rank
+        for lod_index in range(levels):
+            step = levels - lod_index
             err = round(0.25 * (0.5 ** (depth + step)), 6)
             representation_index = self._new_representation("voxel")
             out.append({
@@ -2532,8 +2534,8 @@ class FakeController:
                 "is_voxel": True,
                 "space": space,
                 "lod_error": err,
-                "lod_index": rank,
-                "label": "node {0} voxel LOD {1} ({2:.4f})".format(node, rank, err),
+                "lod_index": lod_index,
+                "label": "node {0} voxel LOD {1} ({2:.4f})".format(node, lod_index, err),
             })
         if leaf:
             representation_index = self._new_representation("mesh")
