@@ -618,13 +618,53 @@ w8_bracket_4082ce3_ui150.log: already clean, 4 placeholder hit(s), 0 remaining d
 w8_bracket_4082ce3_v150.log: already clean, 13 placeholder hit(s), 0 remaining drive letter(s)
 ```
 
+That pass reports "already clean" because it has been run since. The pass that was *not* a no-op
+changed three logs (`724b55f c2`, `e11385d c1`, `e11385d c2`), which had kept the project path
+because the driver computed `WORKSPACE` one directory too shallow when they were captured; it is
+commit `86cc2a1`, and only path text moved in it.
+
+### 7.5 The gate inside the delivered tier
+
+The point of `tests/test_run_audit.py` is that the gate runs where a `0 fail` is produced, not
+beside it. Measured in this checkout, on `dev/2-w8`, with the command the brief uses for acceptance:
+
+```text
+$ py -X utf8 tests/selftest.py --quiet --budget 600
+  suite test_static_checks            2803 ms   17 pass  1 fail  0 error  0 skip
+  suite test_run_audit                  24 ms   8 pass  0 fail  0 error  0 skip
+  TOTAL 1217 pass, 1 fail, 0 error, 11 skip (0 blocked) in 41.53s of the 600s budget
+```
+
+and that run, archived as `docs/review/w8_dev2_tier.log`, audited by the tool it is the test for:
+
+```text
+$ py -X utf8 tools/_run_audit.py --exit 1 docs/review/w8_dev2_tier.log
+log w8_dev2_tier.log: verdict COMPLETED_RED
+  observed (suite lines) fail 1 error 0 over 19 finished suite(s)
+  suites table           fail 0 error 0 over 0 row(s)
+  headline (TOTAL line)  fail 1 error 0 in 41.53s of a 600s budget
+  exit code              1
+  abort markers          none
+  base class             COMPLETED_RED
+  failing items named by the log (1)
+    test_static_checks StaticCheckTest.test_no_machine_absolute_paths
+  findings               none: the headline is the observations
+```
+
+That is the delivered tier agreeing with itself: red, saying so, and naming the one item. The
+suite line above is also the honest cost statement -- 8 cases in 24 ms inside the tier, where the
+module's own docstring quoted 0.058 s from a standalone run. The bracket's evidence made me rewrite
+that case once already: the first version asserted every `cut` log had been truncated, the re-taken
+cells showed one that was not, and the case now asserts the invariant that survived the refutation.
+A test that cannot be wrong about a run is not testing the run.
+
 ## 8. What this changes for the team
 
 Four things, in the order someone can act on them.
 
 1. **No tier verdict should be quoted without its audit.** `py -X utf8 tools/_run_audit.py <log>`
    exits 1 on a log that is a lie or was aborted, and `tests/test_run_audit.py` keeps that tool
-   honest from inside the delivered tier (8 cases, measured 0.058 s standalone). A "0 fail"
+   honest from inside the delivered tier (8 cases, 24 ms, quoted verbatim in section 7.5). A "0 fail"
    that has not been through it is a claim about a string, not about the tree.
 2. **dev5 owns two defects here, and both are in `tests/`, not in the product.** The guard is
    checked after a suite is collected but before it is returned (`tests/harness.py:1479`), so the
