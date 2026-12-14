@@ -564,8 +564,13 @@ class LodLabelLockstepTest(_RefusalSurfaceTest):
                                  "node %d mesh label" % node)
                 checked += 1
         self.assertGreaterEqual(checked, 1, "the synthetic asset carries no mesh row to compare")
-        self.assertIn("node %d mesh (%d tris)", frozen_copy("atreeviewer/core/model.py"))
-        self.assertIn("node %d mesh (%d tris)", frozen_copy("atreeviewer/cli/_fallback.py"))
+        # The pair is pinned the same way the LOD triple is: read the live template out of the
+        # product, then require that same live text in the frozen copy of both producers. A
+        # copy of the sentence in this file would stay green while both sites drifted, which is
+        # reviewer 2's objection, so the constant never appears here.
+        template, _origin = shared_template("core model mesh", MODEL.mesh_label, needle="tris")
+        self.assertIn(template, frozen_copy("atreeviewer/core/model.py"))
+        self.assertIn(template, frozen_copy("atreeviewer/cli/_fallback.py"))
 
     # ---- sensitivity probes: the pin has to be able to fail (reviewer 2's rule).
     def test_the_comparison_rejects_a_wording_drift(self):
