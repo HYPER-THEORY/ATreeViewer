@@ -71,6 +71,12 @@ import pathlib
 import subprocess
 import sys
 
+#: The document's own first line.  It is the one piece of prose here the operator supplies, because it
+#: names the round the evidence belongs to, and a manifest cannot know that: nothing in `argv` records
+#: which review wave asked for the sitting.  It stays the default when no `--title` is passed so that
+#: re-rendering an older set still reproduces the committed round-6 bytes (section 10).
+TITLE_DEFAULT = "Round 6 / S6-F1 - the four shipped tiers, measured on the merged tree"
+
 #: The four bakes, in the tier order the review docs use.  Slot 2 is the sha256 prefix
 #: ``docs/review/bake_manifest.md`` records for that file: pinning it here means a rebake fails the
 #: generation instead of quietly printing a new row.
@@ -108,6 +114,144 @@ ENV_KEYS = ("platform", "python", "qt", "qpa", "visible", "panel", "geometry", "
 #: and the only population this document asserts is the four tiers of section 7.
 STAT_SETS = ("cache/w3_va6", "cache/w3_va7", "cache/w5_va1", "cache/w5_va2", "cache/w5_va3",
              "cache/w5_final")
+
+
+#: The 123 check names the acceptance tool recorded on the merged trunk at ``4082ce3``, verbatim and in
+#: run order, measured across eight manifests of two independent four-tier sets (``cache/w7_gpu`` of
+#: round 6 and ``cache/w8_gpu`` of round 7) that agreed name-for-name and position-for-position.  This is
+#: the freeze that answers the round-3 reviewer failure mode: a tool that silently loses or renames a
+#: check used to be able to print the same document, because every section reads its own rows by prefix.
+#: Section 3 now diffs each manifest against this list and prints what appeared and what disappeared, so
+#: "123 checks" is a claim about identity and not only about a count.  Adding a check needs no edit here;
+#: removing or renaming one shows up as a disappeared row, which is the finding the reviewer asked for.
+CHECKS_AT_ROUND6 = (
+    '00 no rounded corners anywhere in the theme',
+    '00 the accent color is the requested green',
+    '00 the widget palette is the black/white/accent theme',
+    '01 every toolbar action is drawn as something clickable',
+    '01 geometry equals the requested size',
+    '01 the window is visible on the desktop',
+    '01 nothing is loaded yet',
+    '90 pixel baseline 01_empty_viewport',
+    '01 empty viewport at the startup size [1280, 800] draws the 4.3 gradient',
+    '01 empty viewport at the resize size [760, 520] draws the 4.3 gradient',
+    '01 empty viewport at the resize size [1040, 700] draws the 4.3 gradient',
+    "02 the load ran on the controller's worker thread",
+    '02 open_path returned while the load was still running',
+    '02 the load reached ready',
+    '02 the hierarchy tab is the outliner and it has rows',
+    '02 the rows came from one projection read, not a node sweep',
+    '02 the outliner opens to two levels, not to every row',
+    '02 the selection ceiling is the guard ruling 10.36 names',
+    '02 a fresh load leaves the frame empty',
+    '02 the frame is the wider half and the column keeps its floor',
+    '02 the frame takes its share of the width from the column',
+    '02 the outliner is the tab on top after a load',
+    '90 02_hierarchy_outliner reproduces itself',
+    "02b a row's click targets are the rectangles painted for it",
+    '02b the row paints its zones in one order, never on top of each other',
+    '02b a squeezed row gives up the count before it gives up the name',
+    '02b a squeezed row never drops a click target',
+    '02b a squeezed row keeps both click targets and its name floor',
+    '02b the count is the field a real row gives up first',
+    '02b the squeezed row still reports its full text and its facts',
+    '90 pixel baseline 02_viewport_after_load',
+    '03 selecting a node does not put it on the frame',
+    '03 drawing the selection reaches the viewport',
+    '03 the draw list has one owner, not a panel keeping its own copy',
+    '90 03_selection_single_viewport reproduces itself',
+    '03 the outliner holds a selection of at least three nodes',
+    '03 drawing three nodes gives each its own render pair',
+    '03 ctrl clicking rows accumulates the selection instead of replacing it',
+    '03 alt clicking a row takes the finest mip band under the ceiling',
+    '03 select all stops at the ceiling and says how many it dropped',
+    '03 clearing the frame leaves nothing to render',
+    '03 drawing one row with its subtree reaches past the row',
+    '03 a drawn branch reaches the viewport the same way as a picked row',
+    '03 undrawing a branch takes its subtree off the frame',
+    '03 an undrawn row is still a row a person can pick',
+    '03 drawing every root answers for the whole asset',
+    '03 drawing everything paints geometry, not only the 4.3 ramp',
+    '03 the frame verb leaves the selection where it was',
+    '04 a multi representation node exists in this asset',
+    '04 the representation chooser hangs off the row itself',
+    '04 every entry of the row menu says what it is',
+    '04 the menu ticks the representation the session is drawing',
+    '04 the representation menu lists every representation of the row',
+    '04 the menu opens at the row it belongs to',
+    '04 the menu is wide enough to read the names',
+    '04 choosing another representation is not refused',
+    '04 choosing the other representation reaches the renderer',
+    "04 the row's menu tick follows the choice",
+    "04 the controller default line restores and ticks the node's default",
+    '05 the shipped launch path attached a render canvas',
+    '05 the shipped HUD box is wide enough for the render time',
+    '05 the HUD reports a non zero render time',
+    '05 the HUD sits in the top right corner',
+    '05 frames actually reach the canvas widget',
+    '05 the default channel is one the asset offers',
+    '05 a presenting viewport reports no stale error',
+    '06 every offered channel was captured with a frame',
+    '06 every offered channel is a Render menu item',
+    '06 every captured channel became the active one',
+    '06 unoffered channels are named in the manifest',
+    '06 the HUD can name every channel it is asked to show',
+    '06 the HUD budget covers the longest channel id',
+    '07 synthetic mouse events moved the camera',
+    '07 the camera behind the mouse is the orbit camera',
+    '07 orbit, pan and zoom each moved a different camera freedom',
+    "07 the outliner's ask becomes a scheduled flight, not a camera write",
+    '07 the flight carries the camera through more than one pose',
+    '07 the flight lands on the box the row reported',
+    '08 no new frames while the view is still',
+    '08 the HUD says IDLE once it stopped',
+    '08 with the switch off frames keep coming',
+    '09 the shading switch writes one material row only',
+    '90 pixel baseline 09_material_editor',
+    '09 alpha clip moved off its default',
+    '09 both maps were accepted or refused with a reason',
+    '09 each map row paints the file name without clipping',
+    '09 the whole stored path is reachable from its row',
+    '09 the material panel opens one .T3D door and no preset door',
+    '09 Load Material reached the row it was aimed at',
+    '10 all four layout modes applied',
+    '10 the four modes differ in panel geometry',
+    '10 the HUD still fits its channel name in every layout',
+    '11 the File menu offers a load action',
+    '11 the View menu carries the tab visibility toggles',
+    '11 every menu that should open was grabbable',
+    '11 the File menu offers a render image export entry',
+    '11 the export menu item wrote a readable PNG',
+    '11 an export failure is never worded as a render failure',
+    '11 the exported PNG carries the rendered model',
+    '12 gate R0 drew on the named GPU renderer',
+    '12 gate R0 measured the frame it wrote',
+    '12 gate R0 drew the draw set it asked for',
+    '12 gate R0 disclosed no substitution',
+    '12 gate R0 clears its pixel floors',
+    '12 gate R0 warm frame fits its time ceilings',
+    '12 gate R0 reproduces itself byte for byte (CLI path)',
+    '12 gate R64 drew on the named GPU renderer',
+    '12 gate R64 measured the frame it wrote',
+    '12 gate R64 drew the draw set it asked for',
+    '12 gate R64 disclosed no substitution',
+    '12 gate R64 clears its pixel floors',
+    '12 gate R64 warm frame fits its time ceilings',
+    '12 gate R64 reproduces itself byte for byte (CLI path)',
+    '12 gate pixel variety scales with the draw set',
+    '12 gate geometry evicted nothing while its frames were drawn',
+    '12 gate geometry stayed under the shipped cache ceiling',
+    '12 gate wrote no reference into the pixel archive',
+    '90 no archive is kept for a retired shot',
+    '90 a pending re-record shot is still taken, reasoned and measured',
+    '90 the desktop path is signed off on unmasked pixels',
+    '90 every baseline subset shot was compared',
+    '90 pixel baseline compared',
+    '91 the run wrote nothing to the product dock store',
+)
+
+#: The ids the round-7 glyph probe measures, in the order section 8.1 prints them.
+GLYPH_IDS = ("eye_open", "eye_closed", "fold_right", "arrow_down")
 
 
 def repo_root() -> pathlib.Path:
@@ -443,12 +587,55 @@ def collect(set_dir: pathlib.Path) -> dict:
             "archive_untouched": need(gpu, "archive_untouched", where),
             "reported_sha": str(need(asset, "sha256", "%s gpu_gate.asset" % where)),
             "reported_bytes": need(asset, "bytes", "%s gpu_gate.asset" % where),
+            # Round 7's three additions are read with ``get`` and not through :func:`need`, which is the
+            # one deliberate exception to "exits non-zero when a field moves".  A set recorded before them
+            # has to stay renderable, because section 10's proof is that this generator reproduces the
+            # round-6 document byte for byte; refusing an older manifest would be the same one-way door
+            # as the ``KeyError`` that killed the round-3 reviewer's generator, only pointed the other way.
+            "glyphs": manifest.get("glyphs") or {},
+            "sensitivity": dict(baseline.get("sensitivity") or {}),
+            # ``Session.data(key, value)`` writes at the top level of the manifest, so the menu records
+            # are ``manifest["menus_open"]`` -- verified against the round-7 manifests, because reading a
+            # path that is not there is precisely the mistake this file's history is full of.
+            "menus_open": dict(manifest.get("menus_open") or {}),
+            "popup04": next((row.get("state") or {} for row in manifest.get("shots") or []
+                             if row.get("id") == "04_representation_inline"), {}),
+            "check_names": [str(need(row, "name", "%s check" % where)) for row in checks],
+            "lane_check": next((row for row in checks
+                                if str(row.get("name")).startswith("90 the pixel lane")), None),
         }
     for tier in data:
         if data[tier]["subset"] != list(SUBSET_IDS):
             raise SystemExit("tier %s: BASELINE_SUBSET is %r, this document describes %r"
                              % (tier, data[tier]["subset"], list(SUBSET_IDS)))
+        names = data[tier]["check_names"]
+        if len(names) != len(set(names)):
+            raise SystemExit("tier %s: %d checks in %d names, so one row is recorded twice"
+                             % (tier, len(names), len(set(names))))
+        data[tier]["added"] = [name for name in names if name not in CHECKS_AT_ROUND6]
+        data[tier]["dropped"] = [name for name in CHECKS_AT_ROUND6 if name not in names]
+        # Order is part of the claim: a check that moved position is a run that now asserts things in a
+        # different causal order, which a count cannot see and this comparison can.
+        kept = [name for name in names if name in CHECKS_AT_ROUND6]
+        data[tier]["reordered"] = kept != [name for name in CHECKS_AT_ROUND6
+                                           if name in set(kept)]
     return data
+
+
+def has_lane_rows(data: dict) -> bool:
+    """Whether every tier of this set records the round-7 lane fields.
+
+    All four, or none: a set where only two tiers carry the glyph probe or the sensitivity block is a
+    partially-measured set, and printing a half a table would be exactly the "silently describes a build
+    it did not measure" failure.  The refusal is deliberately *not* a ``SystemExit`` -- an older set is a
+    legitimate thing to render -- but a set that carries some of the fields and not others says so here.
+    """
+    present = [bool(data[tier]["glyphs"].get("glyphs") and data[tier]["sensitivity"]
+                    and data[tier]["lane_check"]) for tier in data]
+    if any(present) and not all(present):
+        raise SystemExit("the round-7 lane fields are present in %r of the four tiers; this document "
+                         "renders them for all four or none" % sum(present))
+    return all(present)
 
 
 def bake_rows(path: pathlib.Path) -> dict:
@@ -489,13 +676,14 @@ def prose(out: list[str], text: str) -> None:
     out.extend(line.rstrip() for line in text.strip("\n").split("\n"))
 
 
-def emit(out: list, data: dict, bakes: dict, assets: str, measured: dict) -> None:
+def emit(out: list, data: dict, bakes: dict, assets: str, measured: dict,
+         title: str = TITLE_DEFAULT) -> None:
     """Write the document.  Every number comes from ``data`` or ``measured``, never from prose."""
     tiers = [tier for tier, _fname, _prefix in TIERS]
     env = dict(zip(ENV_KEYS, same_environment([(tier, data[tier]["env"]) for tier in tiers])))
     w = out.append
 
-    w("# Round 6 / S6-F1 - the four shipped tiers, measured on the merged tree")
+    w("# %s" % title)
     w("")
     w("Generated by `py -X utf8 docs/review/gen_gpu_evidence.py` (source of this document:")
     w("`docs/review/gen_gpu_evidence.py`).  Regenerate rather than hand-edit; a hand-edit that")
@@ -581,7 +769,9 @@ tier on a machine with no visible monitor would have exited 3 before it photogra
 `02b`, `90` and `91` are the theme audit, the dock-split probe, the baseline verdict and the teardown
 group -- not extra steps.
 """)
-    prose(out, """
+    added = data[tiers[0]]["added"]
+    if not added:
+        prose(out, """
 The check count is the round-5 record plus exactly one row.  `docs/review/w5_baseline.md` section 4
 tabulates 122 checks per tier for this build; these sittings print %s for A/B/C/D, and the one addition is the lane
 this document is about, `90 the desktop path is signed off on unmasked pixels` -- asserted present and
@@ -589,6 +779,39 @@ unique in every manifest by section 5, so a tier that had not run the gate would
 here and no row there.  Nothing was renamed, renumbered or retargeted: the existing exits still mean
 what they meant, and the step ids are the same twelve plus the same four groups.
 """ % " / ".join(fmt(data[tier]["checks"]) for tier in tiers))
+    else:
+        counts = " / ".join(fmt(data[tier]["checks"]) for tier in tiers)
+        disagree = [tier for tier in tiers if data[tier]["added"] != added
+                    or data[tier]["dropped"] != data[tiers[0]]["dropped"]]
+        prose(out, """
+The check *names* are now diffed against `CHECKS_AT_ROUND6` at the top of this file -- the 123 rows the
+merged trunk recorded before this round's gate work, verified identical in run order across eight
+manifests of two independent sets.  These sittings print %s for A/B/C/D, which is %d added and %d
+removed against that freeze:
+
+```
+added    %s
+removed  %s
+moved    %s
+```
+
+An added row is a check a later reader has to be able to find in the tool, and a removed one is the
+failure this paragraph exists to catch: the count alone would still print a plausible document.  A count
+is not an identity, and the reason this generator used to assert %r in prose is that it had nothing to
+assert it against.  Nothing was renamed, renumbered or retargeted: the existing exits still mean what
+they meant, the step ids are the same twelve plus the same four groups, and the rows above are printed by
+name from each manifest's own `checks` list.
+""" % (counts, len(added), len(data[tiers[0]]["dropped"]),
+       "\n         ".join(added) or "(none)",
+       "\n         ".join(data[tiers[0]]["dropped"]) or "(none)",
+       "no: every kept row is still in its frozen position"
+       if not data[tiers[0]]["reordered"] else "yes: see the ordering of the kept rows",
+       "the same 123 rows"))
+        if disagree:
+            w("")
+            w("Tiers disagree on the added or removed rows: %r.  One build was not measured."
+              % disagree)
+
     w("")
     w("## 4. Pixel baseline: the archive compares")
     w("")
@@ -739,6 +962,106 @@ that separates 7 from 6.  The last one needs a source edit and a revert, so it i
 of `--run`; the three above it are single commands.
 """)
     w("")
+    if has_lane_rows(data):
+        w("### 5.2 the bound this lane carries, and the ids it can actually fail")
+        w("")
+        prose(out, """
+Round 7 asked how a green sign-off line could coexist with 17 red UI-tier assertions.  The answer is that
+the line never said what it graded: a re-grab pair grades *reproducibility* (one build photographed
+twice) and an archive compare grades *one bake* (this build against one old picture), and neither grades a
+widget's claim about itself.  The tool now writes that bound into the artifact as
+`pixel_baseline.sensitivity`, so the reader of a green run reads the limitation with the green, instead of
+reconstructing it from the tables below it.  One row per tier, read out of the field:
+""")
+        w("")
+        w("| tier | reference-backed | compared and gradable | photographed, no reference | "
+          "reproduces itself only | missing reference | ids with a live ceiling | crossed one in this "
+          "run | geometry claims graded | popup frames in the reference set |")
+        w("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+        for tier in tiers:
+            sens = data[tier]["sensitivity"]
+            w("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |"
+              % (tier, len(need(sens, "reference_backed", "sensitivity")),
+                 len(need(sens, "reference_backed_and_compared", "sensitivity")),
+                 len(need(sens, "measured_without_a_reference", "sensitivity")),
+                 len(need(sens, "self_comparison_only", "sensitivity")),
+                 len(need(sens, "missing_reference", "sensitivity")),
+                 len(need(sens, "gradable_ids", "sensitivity")),
+                 len(need(sens, "over_ceiling_now", "sensitivity")),
+                 fmt(need(sens, "geometry_claims_graded", "sensitivity")),
+                 fmt(need(sens, "popup_frames_in_the_reference_set", "sensitivity"))))
+        w("")
+        prose(out, """
+The two columns a reader will ask about are the last two: this lane grades *zero* geometry claims and
+*zero* popup frames, and it says so in the same artifact that prints `0 over ceiling`.  The check that
+asserts the bookkeeping is new, and its rows are the tool's own words:
+""")
+        w("")
+        w("```")
+        for tier in tiers:
+            row = data[tier]["lane_check"]
+            w('tier %s  name="%s"' % (tier, row["name"]))
+            w("         ok=%s drift=%s"
+              % ("true" if row["ok"] else "false", "true" if row.get("drift") else "false"))
+            w('         detail="%s"' % row["detail"])
+        w("```")
+        w("")
+        bounds = {str(need(data[tier]["sensitivity"], "bound", "sensitivity")) for tier in tiers}
+        if len(bounds) != 1:
+            raise SystemExit("the tiers disagree on what the pixel lane can fail on: %r" % sorted(bounds))
+        w("The bound, as the manifest states it (identical in all four):")
+        w("")
+        w("```")
+        w(sorted(bounds)[0])
+        w("```")
+        w("")
+        prose(out, """
+Popup geometry is not unmeasured, it is un*graded*: steps 04 and 11 photograph every menu they open
+(`11_menu_*`, `04_representation_menu`), no popup id is in `BASELINE_SUBSET`, and the two ids that are in
+`BASELINE_PENDING_RERECORD` are measured against a stale archive without being passed or failed by it.
+Section 8.1 is what this round added for the half a picture cannot answer, and the table below is what it
+added for the run conditions that made two of round 7's five sittings red:
+""")
+        w("")
+        w("| tier | popup | visible when read | open attempts | activation asks | foreground ours at first attempt | at last | OS foreground when read |")
+        w("| --- | --- | --- | --- | --- | --- | --- | --- |")
+        labels = sorted({label for tier in tiers
+                         for label, info in data[tier]["menus_open"].items()
+                         if isinstance(info, dict) and "visible" in info})
+        for tier in tiers:
+            for label in labels + ["representation menu (step 04)"]:
+                if label == "representation menu (step 04)":
+                    state = data[tier]["popup04"]
+                    if not state:
+                        continue
+                    act, visible, attempts = state.get("activation") or {}, state.get("menu_visible"), ""
+                else:
+                    info = data[tier]["menus_open"].get(label)
+                    if not isinstance(info, dict) or "visible" not in info:
+                        continue
+                    act, visible, attempts = info.get("activation") or {}, info["visible"], \
+                        fmt(info.get("open_attempts"))
+                foreground = str(act.get("foreground_when_read") or act.get("foreground") or "")
+                # A window title is arbitrary text and this is a markdown table: the Chrome title that
+                # held the foreground during round 7's sittings contains a pipe character.
+                foreground = foreground.replace("|", "\\|")
+                w("| %s | `%s` | %s | %s | %s | %s | %s | %s |"
+                  % (tier, label, fmt(bool(visible)), attempts,
+                     fmt(act.get("asks", act.get("activation_asks"))),
+                     fmt(act.get("ours_first")) if "ours_first" in act else "-",
+                     fmt(act.get("ours_last", act.get("ours"))),
+                     "`%s`" % foreground if act.get("ours_last", act.get("ours"))
+                     else "**not this process: %s**" % foreground))
+        w("")
+        prose(out, """
+`activation asks` counts the times `open_menu` had to raise this window and request the foreground from
+the shell before the popup stayed up; a menu that needed three attempts and an ask is the desktop refusing
+activation, and a menu that needed one with `ours` true both times is the product.  Round 7's two red
+sittings were the first case and could not be told apart from the second in the manifest, which is the
+defect this table closes.  `foreground_when_read` is the window title the OS reported as foreground at the
+moment the grab ran, so a reader can see who was holding the keyboard.
+""")
+        w("")
     w("## 6. Frames, pixels and geometry as the GPU gate measured them")
     w("")
     w("| tier | frame size | frames per run / full table | stage | items | vertices | indices | pixel evidence |")
@@ -864,6 +1187,80 @@ both ids against `BASELINE_ARCHIVE_ASSET` (`Tree_Yoshino_Cherry_01_D`), with bot
 document is the measurement they will be compared against when that single re-record happens.
 """)
     w("")
+    if has_lane_rows(data):
+        w("### 8.1 the inks the archive cannot grade, measured with no reference at all")
+        w("")
+        prose(out, """
+This section is the round-7 answer to the question "what can the pixel lane fail without a re-record?".
+The checks below paint the product's own glyphs (`atreeviewer.ui.icons`) onto a transparent image and
+count the ink, so a check goes red on a *property of the drawing* -- an eye whose closed state carries
+weight above its seam, a fold glyph whose two states are not one triangle turned a quarter, an eye that
+fills its whole zone, a glyph inked in a colour outside the theme -- and none of them needs an archived
+picture, a tolerance, or this machine.  The rows are the measurement, identical in all four sittings,
+which the generator asserts before it prints:
+""")
+        w("")
+        glyph_rows = {tier: tuple(sorted((str(name), json.dumps(row, sort_keys=True))
+                                         for name, row in
+                                         data[tier]["glyphs"]["glyphs"].items()))
+                      for tier in tiers}
+        if len(set(glyph_rows.values())) != 1:
+            raise SystemExit("the glyph probe disagrees across tiers: %r"
+                             % {tier: len(value) for tier, value in glyph_rows.items()})
+        w("| glyph | canvas | ink px | ink box (WxH at x,y) | solid px above its seam | any-alpha px above | centre 3x3 ink | colours inked |")
+        w("| --- | --- | --- | --- | --- | --- | --- | --- |")
+        for name, encoded in sorted(glyph_rows[tiers[0]]):
+            row = json.loads(encoded)
+            w("| `%s` | %sx%s | %s | %sx%s at %s,%s | %s | %s | %s | %s |"
+              % (name, row["canvas"][0], row["canvas"][1], fmt(row["ink"]),
+                 fmt(row["ink_w"]), fmt(row["ink_h"]), fmt(row["ink_x"]), fmt(row["ink_y"]),
+                 fmt(row["above_seam_solid"]), fmt(row["above_seam"]), fmt(row["centre"]),
+                 " ".join("`%s`" % colour for colour in row["colors"])))
+        w("")
+        prose(out, """
+`solid px above its seam` is the count that carries the ruling (CONTRACT.md 10.44: an undrawn eye is a
+lid with no weight above the centre line), and `any-alpha px above` is printed next to it because the
+supersampled lid leaks one row of anti-aliasing across the seam at alpha 128-249 -- two pixels on the
+closed eye of this build.  An assertion on the loose count would fail a drawing that is correct, so the
+check reads the solid count and the log carries both.  The centre 3x3 is graded as "carries a pupil", not
+as a pixel count: `tests/test_ui_docks.py` claims 9 and this build inks 7 in the middle of an 18x20
+canvas at 4, and whose number is right is dev3/dev6's argument to settle, not one this gate invents.
+""")
+        w("")
+        prose(out, """
+The titlebar and combo glyphs are recorded as measurements and deliberately *not* asserted.  They are the
+subject of five of round 6's 17 failures -- a dock close button that reports 102 px where the drawn cross
+is 36 -- and the honest reading of that class is a mismatch between a reported size and an inked one,
+which is a claim about the widget API and belongs in `tests/test_ui_docks.py`.  What this lane can do is
+keep the numbers in a manifest so the next round can see whether a fix moved the ink or only the report:
+""")
+        w("")
+        w("| glyph | asked size | reported pixmap | dpr | ink px | ink box (WxH at x,y) | off-theme colours |")
+        w("| --- | --- | --- | --- | --- | --- | --- |")
+        title_rows = {tier: tuple(sorted((str(name), json.dumps(row, sort_keys=True))
+                                         for name, row in
+                                         data[tier]["glyphs"].get("titlebar", {}).items()))
+                      for tier in tiers}
+        if len(set(title_rows.values())) != 1:
+            raise SystemExit("the titlebar probe disagrees across tiers: %r"
+                             % {tier: len(value) for tier, value in title_rows.items()})
+        for name, _encoded in sorted(title_rows[tiers[0]]):
+            probes = data[tiers[0]]["glyphs"]["titlebar"][name]["probes"]
+            for probe in probes:
+                w("| `%s` | %s | %sx%s | %s | %s | %sx%s at %s,%s | %s |"
+                  % (name, fmt(probe.get("asked")), probe["canvas"][0], probe["canvas"][1],
+                     fmt(probe.get("dpr")), fmt(probe["ink"]), fmt(probe["ink_w"]),
+                     fmt(probe["ink_h"]), fmt(probe["ink_x"]), fmt(probe["ink_y"]),
+                     " ".join("`%s`" % colour for colour in probe["outside_theme"]) or "none"))
+        w("")
+        prose(out, """
+`reported pixmap` is the size the icon factory says the pixmap is, `ink px` is what a person can see, and
+the gap between the two at `asked` 24 is the shape of the open `TestThemedIcons` failure -- recorded here
+because a gate that prints a number it has not measured is worth less than one that prints a number it
+has.  The probe ran inside each sitting, through the shipped `atreeviewer.ui.icons` import, with the
+theme's own colours; `glyphs.errors` is asserted empty by the fourth check of the group.
+""")
+        w("")
     w("## 9. Proof the archive was not written")
     w("")
     w("| file | sha256 (12) on disk | per tier: before/after digest (12) | untouched |")
@@ -913,9 +1310,50 @@ generator is the bug; if it moves *with* one, the row is the finding.
 """)
 
 
+def write_document(path: pathlib.Path, text: str) -> None:
+    """Put the rendered document at ``path``, and never damage what was already there.
+
+    Why this exists at all: every committed rendering of this document was produced by a shell redirect,
+    and a redirect truncates its target *before* the generator knows whether it will succeed.  One
+    refusal in the middle of ``> docs/review/wX_gpu_evidence.md`` (a moved manifest field, an archive
+    digest mismatch, the tier-disagreement guards in sections 5.2 and 8.1) therefore leaves a partial
+    file where a complete artifact used to be, which is the worst possible outcome for the tool that
+    exists to keep evidence honest.  ``--out`` writes the file only after the whole document has been
+    emitted, and refuses two situations rather than papering over them: stdout is itself redirected (the
+    same hazard stays live if ``--out`` is passed *and* the shell opens a file), and the target is dirty
+    in ``git status``, which is somebody else's uncommitted work.  Line endings are the platform default
+    because that is what a redirect produced, so a ``cmp`` against a committed rendering stays clean.
+    """
+    if not sys.stdout.isatty():
+        raise SystemExit("--out writes the document itself, so it refuses to run while stdout is "
+                         "redirected: a refusal after a shell redirect truncates the file it points at. "
+                         "Drop the '>' or drop '--out'.")
+    if path.exists() and path.read_text(encoding="utf-8") == text:
+        sys.stderr.write("%s already carries these bytes\n" % path.as_posix())
+        return
+    if path.exists():
+        try:
+            tracked = subprocess.run(["git", "status", "--porcelain", "--", path.as_posix()],
+                                     capture_output=True, text=True, timeout=30)
+        except OSError as exc:
+            raise SystemExit("cannot ask git about %s: %s" % (path.as_posix(), exc))
+        if tracked.returncode != 0:
+            raise SystemExit("git status failed for %s: %s"
+                             % (path.as_posix(), (tracked.stderr or "").strip()[:200]))
+        if tracked.stdout.strip():
+            raise SystemExit("%s has uncommitted changes (%r); this generator will not overwrite work "
+                             "in progress -- render to cache/ and compare, or commit the file first"
+                             % (path.as_posix(), tracked.stdout.splitlines()[0][:120]))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        handle.write(text)
+    sys.stderr.write("wrote %s (%d lines)\n" % (path.as_posix(), text.count("\n") + 1))
+
+
 def main(argv: list) -> int:
     """``--run`` measures on the GPU, ``--stats`` prints a distribution, and neither is the document."""
-    set_dir, assets, run, mode, roots = None, None, False, "render", []
+    set_dir, assets, run, mode, roots, doc_path = None, None, False, "render", [], None
+    title = TITLE_DEFAULT
     rest = list(argv)
     index = 0
     while index < len(rest):
@@ -927,14 +1365,18 @@ def main(argv: list) -> int:
             run = True
         elif item == "--stats":
             mode = "stats"
-        elif item in ("--manifests", "--assets"):
+        elif item in ("--manifests", "--assets", "--out", "--title"):
             index += 1
             if index >= len(rest):
                 raise SystemExit("%s needs a value" % item)
             if item == "--manifests":
                 set_dir = pathlib.Path(rest[index])
-            else:
+            elif item == "--assets":
                 assets = rest[index]
+            elif item == "--out":
+                doc_path = pathlib.Path(rest[index])
+            else:
+                title = rest[index]
         elif item.startswith("-"):
             raise SystemExit("unknown flag %r; pass --help" % item)
         elif mode == "stats":
@@ -964,8 +1406,12 @@ def main(argv: list) -> int:
             raise SystemExit("no %s to fingerprint" % path.as_posix())
         measured["baseline"][name] = digest(path)
     out = []
-    emit(out, data, bake_rows(repo_root() / BAKE_DOC), assets, measured)
-    sys.stdout.write("\n".join(out) + "\n")
+    emit(out, data, bake_rows(repo_root() / BAKE_DOC), assets, measured, title)
+    text = "\n".join(out) + "\n"
+    if doc_path is not None:
+        write_document(doc_path, text)
+    else:
+        sys.stdout.write(text)
     return 0
 
 

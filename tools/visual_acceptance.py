@@ -2390,9 +2390,16 @@ class Capture:
         # A green line that cannot say so is the gate's real defect, so the bound is now a field.
         results = state.get("results") or {}
         graded = sorted(name for name, outcome in results.items() if outcome in ("ok", "drift"))
+        drifted = sorted(name for name, outcome in results.items() if outcome == "drift")
         unbacked = sorted(name for name, outcome in results.items() if outcome == "no archive")
         informational = sorted(state.get("pending_measured") or {})
-        stray = sorted(name for name in results if name not in self.baseline_subset)
+        # ``stray`` is about a *comparison*, not a measurement: the two pending ids appear in
+        # ``results`` with the outcome ``pending re-record`` and belong there, which the first
+        # four-tier run of this check proved by failing all four tiers of a healthy build.  An
+        # id graded against an archive that the declared subset does not name is the defect.
+        stray = sorted(name for name, outcome in results.items()
+                       if outcome in ("ok", "drift", "error")
+                       and name not in self.baseline_subset)
         double = sorted(set(self.baseline_subset) & set(informational))
         state["sensitivity"] = {
             "reference_backed": list(self.baseline_subset),
@@ -2400,7 +2407,9 @@ class Capture:
             "measured_without_a_reference": informational,
             "self_comparison_only": sorted(measured),
             "missing_reference": unbacked,
-            "graded_by_this_lane": len(graded) + len([name for name in over]),
+            "gradable_ids": sorted(set(graded) | set(measured)),
+            "graded_by_this_lane": len(graded),
+            "over_ceiling_now": sorted(set(drifted) | set(over)),
             "geometry_claims_graded": 0,
             "popup_frames_in_the_reference_set": 0,
             "determinism": {GATE_CLI_DETERMINISM: "step 12 file digests",
@@ -2411,10 +2420,15 @@ class Capture:
         self.check("90 the pixel lane states which ids it can fail on",
                    not stray and not double and not unbacked,
                    "%d ids can fail against the reference %r, %d are photographed and measured "
-                   "against nothing %r, %d reproduce themselves only %r, %d grade a geometry claim, "
-                   "%d popup frames are in the reference set%s%s"
+                   "against nothing %r, %d reproduce themselves only %r, so %d ids in total have a "
+                   "pixel ceiling that can fail this run %r and %d crossed it now %r; %d grade a "
+                   "geometry claim, %d popup frames are in the reference set%s%s"
                    % (len(graded), sorted(graded), len(informational), informational,
-                      len(measured), sorted(measured), 0, 0,
+                      len(measured), sorted(measured),
+                      len(state["sensitivity"]["gradable_ids"]),
+                      state["sensitivity"]["gradable_ids"],
+                      len(state["sensitivity"]["over_ceiling_now"]),
+                      state["sensitivity"]["over_ceiling_now"], 0, 0,
                       "" if not stray else ", ids compared outside the declared subset %r" % stray,
                       "" if not double else ", ids both graded and declared pending %r" % double),
                    drift=False)
