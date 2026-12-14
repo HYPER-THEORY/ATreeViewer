@@ -2323,6 +2323,24 @@ class _SessionStateFacade:
         return self.render_to_target(width, height)
 
 
+class _LoadingSessionFacade(_SessionStateFacade):
+    """A 10.22 frame source that also answers the readiness door of a running load.
+
+    The reply says the session holds nothing and the report says a worker is still decoding -- the
+    exact pair a window shows during a background load.  The accessor name is the first one
+    :data:`atreeviewer.ui.facade.ASYNC_PENDING_MEMBERS` hunts for, so the tab reads this the same
+    way it reads the merged controller, and :meth:`_SessionStateFacade` stays the no-door case.
+    """
+
+    def __init__(self, asset=None, *, report=None, **kwargs) -> None:
+        super().__init__(asset, **kwargs)
+        self.pending_report = dict(report) if report else {}
+
+    def pending_load(self) -> dict:
+        """The readiness report, empty when the case wants a load that already ended."""
+        return dict(self.pending_report)
+
+
 class TestEmptySessionWording(unittest.TestCase):
     """Ruling R10: an empty session must read as empty, never as a failed render.
 
@@ -2334,6 +2352,11 @@ class TestEmptySessionWording(unittest.TestCase):
     frame that *succeeded* on a session holding nothing, which has to keep saying "no asset
     loaded" from the reply's ``asset`` field while ``frame_error`` stays empty.  ``status_text``
     owns the strings so no second copy can drift, which the last test in this class asserts.
+
+    "Nothing to show" is two states, so the class pins the pair from the session rather than from a
+    refusal's wording: a source reporting a running decode says wait, one reporting no load running
+    keeps the file offer, a loaded session is neither, and the re-read door a load start knocks on
+    changes the sentence without asking for a frame.
     """
 
     NOT_LOADED = "no asset loaded, run 'load <path>' first"
@@ -2511,6 +2534,85 @@ class TestEmptySessionWording(unittest.TestCase):
         self.assertNotIn(status_text.RENDER_FAILED, tab.idle_note(), snap)
         self.assertNotIn("failed", tab.idle_note(), snap)
         self.assertEqual(signals, [], snap)
+
+    def test_a_drawn_empty_session_with_a_load_running_says_wait(self):
+        """The second empty state, told apart from the session rather than from a refusal.
+
+        The desktop build answers a decode in flight by drawing 10.22's background instead of
+        refusing, so the wait sentence that :func:`status_text.not_loaded_note` picks out of a
+        refusal's wording never arrives, and the frame path writes the file offer.  Both halves of
+        the report are present here -- ``asset`` is ``None`` and a worker is running -- so this is
+        the pair the tab has to read as a wait, on every platform and whatever the renderer does
+        with an empty scene.
+        """
+        facade = _LoadingSessionFacade(asset=None, report={
+            "running": True, "state": "running", "path": "a.atree"})
+        tab = self._tab(facade)
+        signals: list = []
+        tab.render_failed.connect(lambda text: signals.append(text))
+        tab.step(1)
+        snap = tab.snapshot()
+        self.assertEqual(snap["frames"], 1, snap)
+        self.assertEqual(tab.frame_error(), "", snap)
+        self.assertEqual(tab.idle_note(), status_text.ASSET_LOADING, snap)
+        self.assertNotIn("load atree", tab.idle_note(), snap)
+        self.assertNotIn("load a file", tab.idle_note().lower(), snap)
+        self.assertEqual(signals, [], snap)
+
+    def test_a_running_report_about_loaded_content_is_not_read_as_an_empty_session(self):
+        """The wait is asked only after emptiness: a load that landed is not a stall.
+
+        Content and a stale-running report can coexist for the tick between the worker finishing
+        and the window collecting it.  Returning :data:`status_text.ASSET_LOADING` there would
+        retire the note of a viewport that is showing the asset, so the order of the two questions
+        is what this pins.
+        """
+        facade = _LoadingSessionFacade(asset="C:/data/a.atree", report={
+            "running": True, "state": "running", "path": "a.atree"})
+        tab = self._tab(facade)
+        tab.step(1)
+        snap = tab.snapshot()
+        self.assertEqual(snap["frames"], 1, snap)
+        self.assertTrue(tab._load_in_flight(), snap)
+        self.assertEqual(tab.idle_note(), "", snap)
+
+    def test_the_note_follows_the_load_without_another_frame_being_asked(self):
+        """:meth:`ViewportTab.refresh_idle_note` re-reads the sentence and draws nothing.
+
+        The pump has no reason to draw during a decode, so whatever was written before the load
+        started stands on screen for the whole wait unless the window's load state machine
+        re-derives it.  The re-read runs both ways -- a finished wait returns to the file offer --
+        and it costs no frame, which is why the facade's call list is the second assertion.
+        """
+        facade = _LoadingSessionFacade(asset=None)
+        tab = self._tab(facade)
+        tab.step(1)
+        calls = list(facade.calls)
+        self.assertEqual(tab.idle_note(), status_text.NO_ASSET_HINT, tab.snapshot())
+        facade.pending_report = {"running": True, "state": "running", "path": "a.atree"}
+        self.assertEqual(tab.refresh_idle_note(), status_text.ASSET_LOADING)
+        self.assertEqual(tab.idle_note(), status_text.ASSET_LOADING, tab.snapshot())
+        self.assertEqual(tab.snapshot()["idle_note"], status_text.ASSET_LOADING, tab.snapshot())
+        self.assertEqual(facade.calls, calls, "a re-read may not ask for a frame")
+        facade.pending_report = {}
+        self.assertEqual(tab.refresh_idle_note(), status_text.NO_ASSET_HINT)
+        self.assertEqual(tab.idle_note(), status_text.NO_ASSET_HINT, tab.snapshot())
+
+    def test_a_refresh_never_rewrites_an_attempt_line(self):
+        """Only the empty-session pair is re-read; a frame failure is that attempt's report.
+
+        A poll landing on a broken frame source must not turn ``render failed`` into a neutral
+        sentence, nor an empty note into a wait: the fields written by ``_apply_frame`` stay as
+        that call left them, which is the guard the re-read's membership test exists for.
+        """
+        broken = _RefusingFacade(self.DRIVER_ERROR, loaded_path="a.atree")
+        tab = self._tab(broken)
+        tab.step(1)
+        snap = tab.snapshot()
+        self.assertIn(status_text.RENDER_FAILED, tab.frame_error(), snap)
+        self.assertEqual(tab.idle_note(), "", snap)
+        self.assertEqual(tab.refresh_idle_note(), "", snap)
+        self.assertEqual(tab.snapshot()["idle_note"], "", snap)
 
     def test_the_hint_leaves_when_the_reply_names_an_asset(self):
         """No residue: the sentence is session state, so an asset retires it."""

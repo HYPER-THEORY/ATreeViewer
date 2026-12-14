@@ -940,6 +940,10 @@ class MainWindow(QMainWindow):
         self._load_state = state
         self.report_status("loading {0} ...".format(
             os.path.basename(str(path))), 0)
+        # The viewport has to hear about this even though nothing about it is drawn: its idle
+        # note is written by its frame paths, a running decode gives the pump no reason to draw,
+        # and the sentence standing there is the offer to load the file this call just started.
+        self._refresh_viewport_note()
         if not async_capable:
             self._report_sync_fallback()
             self._load_sync(path)
@@ -1029,6 +1033,22 @@ class MainWindow(QMainWindow):
         except Exception:  # pragma: no cover - status bar gone with the window
             pass
 
+    def _refresh_viewport_note(self) -> None:
+        """Ask the viewport to re-read its empty-session sentence; nothing is drawn.
+
+        :meth:`ViewportTab.refresh_idle_note` is the door: the tab's note follows the session, and
+        the session's answer about a load changes when *this* window starts or ends one.  Both ends
+        of the wait are covered -- a started load must stop offering the file it is opening, and a
+        load that ended in a refusal must stop promising a frame that is never coming.
+        """
+        tab = self._viewport
+        if tab is None:
+            return
+        try:
+            tab.refresh_idle_note()
+        except Exception:  # pragma: no cover - a tab torn down under the window has no note
+            pass
+
     def _fail_load(self, error: Any) -> None:
         """Turn any load rejection into exactly one readable status line."""
         if isinstance(error, BaseException):
@@ -1046,6 +1066,7 @@ class MainWindow(QMainWindow):
         state["elapsed_ms"] = self._load_elapsed_ms()
         self._last_error = line
         self._stop_load_timer()
+        self._refresh_viewport_note()
         self.report_status(status_text.load_failure(line), 8000)
 
     def _finish_load(self, summary: Dict[str, Any]) -> None:

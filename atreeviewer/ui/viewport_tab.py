@@ -59,9 +59,10 @@ from PySide6.QtWidgets import (
 
 from . import icons, status_text, theme
 from .facade import (
-    FallbackOrbitCamera, box_numbers, camera_frame_box, default_available_channels,
-    default_channel_name, facade_attempt, facade_call, facade_probe, facade_value,
-    focus_camera, frame_ms, frame_pixels, warmup_is_running, warmup_state_reader,
+    FallbackOrbitCamera, async_load_pending, box_numbers, camera_frame_box,
+    default_available_channels, default_channel_name, facade_attempt, facade_call,
+    facade_probe, facade_value, focus_camera, frame_ms, frame_pixels,
+    warmup_is_running, warmup_state_reader,
 )
 from .status_overlay import StatusOverlay, MARGIN
 
@@ -94,6 +95,12 @@ EVIDENCE_KWARG = "pixel_evidence"
 #: be asked again. One second costs no measurable exception traffic and no drag longer
 #: than that can end up on the wrong camera.
 CAMERA_PROBE_RETRY_SECONDS = 1.0
+#: The two sentences that say only "this session has nothing to show": the file offer and the
+#: wait.  They are the idle note's empty-session pair, and the pair a re-read may replace --
+#: :meth:`ViewportTab.refresh_idle_note`.  A note carrying a refusal's reason, a warm-up wait or
+#: anything a frame attempt wrote is that attempt's report, not a session state, so it is left
+#: alone.
+EMPTY_SESSION_NOTES = (status_text.NO_ASSET_HINT, status_text.ASSET_LOADING)
 
 
 class ViewportTab(QWidget):
@@ -1488,7 +1495,7 @@ class ViewportTab(QWidget):
                 # acceptance report -- means "the renderer broke" when it sees them.  The pump
                 # keeps running: an asset can arrive at any moment and the first frame after it
                 # has to be drawn without anybody re-arming the tab.
-                self._idle_note = status_text.not_loaded_note(error)
+                self._idle_note = self._not_loaded_note(error)
                 self._frame_error = ""
                 self._canvas_error = ""
                 self._reported_error = ""
@@ -1680,6 +1687,39 @@ class ViewportTab(QWidget):
             return 0.0, RuntimeError(status_text.NO_RENDER_PATH)
         return 0.0, RuntimeError("no renderer and no controller")
 
+    def _load_in_flight(self) -> bool:
+        """True while the frame source reports a background load that has not landed.
+
+        The answer is the session's own readiness report, read through the documented optional
+        door :data:`atreeviewer.ui.facade.ASYNC_PENDING_MEMBERS` -- the same door
+        :meth:`MainWindow._poll_load` collects on, so the tab asks the question the window is
+        already asking rather than keeping a second copy of the answer.  An injected renderer, a
+        facade without the door and a report that raised all answer ``False``, which leaves the
+        empty-viewport sentence exactly what it was before a worker could be running: the offer to
+        load a file.
+        """
+        if self._facade is None:
+            return False
+        try:
+            return bool(async_load_pending(self._facade).get("running"))
+        except Exception:  # pragma: no cover - a report that raised is no report
+            return False
+
+    def _not_loaded_note(self, error: Exception) -> str:
+        """The neutral line for a draw that found nothing to show, with the wait asked first.
+
+        :func:`status_text.not_loaded_note` reads the refusal sentence, which is the frame
+        source's wording: it spells the wait as a wait when the caller names the running decode
+        and as an empty session when it only says nothing is loaded.  Both are honest claims about
+        that sentence and neither is a claim about the session, so the session is asked directly:
+        a load the controller still reports running is a wait whatever its refusal text says,
+        because telling a user to open the file they are already waiting for is exactly what
+        :data:`status_text.ASSET_LOADING` exists to avoid.
+        """
+        if self._load_in_flight():
+            return status_text.ASSET_LOADING
+        return status_text.not_loaded_note(error)
+
     def _empty_session_note(self) -> str:
         """:data:`status_text.NO_ASSET_HINT` while the session holds nothing, else ``""``.
 
@@ -1698,13 +1738,27 @@ class ViewportTab(QWidget):
           folded into "empty": a viewport must not tell a user to load a file when the answer is
           simply unknown.
 
+        Nothing to show is two different states, and the offer differs between them, so a third
+        question is asked once the session is known to be empty: :meth:`_load_in_flight`.  A
+        session with a worker running is empty *temporarily*, and
+        :data:`status_text.ASSET_LOADING` is the sentence written for that state; a session with
+        no load running is the one the file offer is for.  The order matters for honesty in both
+        directions: the in-flight check runs only after emptiness is established, so a load that
+        lands content cannot be reported as a wait, and a wait is not read from the reply's
+        ``asset`` field alone because a frame drawn from nothing is exactly what 10.22 asks for.
+
         No error text is read here, and nothing is suppressed to make the line appear: the
         failure fields stay exactly as :meth:`_apply_frame` left them.
         """
         reply = self._last_frame if isinstance(self._last_frame, dict) else {}
         if "asset" in reply:
-            return "" if reply.get("asset") is not None else status_text.NO_ASSET_HINT
-        return "" if self._asset_state() is not False else status_text.NO_ASSET_HINT
+            empty = reply.get("asset") is None
+        else:
+            empty = self._asset_state() is False
+        if not empty:
+            return ""
+        return (status_text.ASSET_LOADING if self._load_in_flight()
+                else status_text.NO_ASSET_HINT)
 
     def _asset_state(self) -> Optional[bool]:
         """``True`` loaded, ``False`` nothing to draw, ``None`` the facade does not say.
@@ -1887,12 +1941,35 @@ class ViewportTab(QWidget):
         """Why the last frame failed, "" while frames are being produced."""
         return self._frame_error
 
+    def refresh_idle_note(self) -> str:
+        """Re-read the empty-session sentence, without asking for a frame; the note now shown.
+
+        The idle note is written by the frame paths, and a decode in flight gives the pump no
+        reason to draw: the surface already holds the background the CONTRACT.md 10.20 obligation
+        was closed with, so a load started afterwards leaves whatever sentence was set *before* it
+        -- the file offer -- standing through the whole wait.  That sentence is not a lie about the
+        renderer and not a lie about the frame, but it is a lie about what the user should do next,
+        which is the one thing requirement 1 exists to get right.
+
+        The window's load state machine is the moment the answer changes, so this is the door it
+        knocks on: the tab re-asks :meth:`_empty_session_note`, which reads the session (asset in
+        hand? load running?) instead of a refusal's wording, and the frame paths stay untouched.
+        Only :data:`EMPTY_SESSION_NOTES` is eligible; anything else the field carries was written
+        by an attempt and belongs to that attempt.
+        """
+        if self._disposed or self._idle_note not in EMPTY_SESSION_NOTES:
+            return self._idle_note
+        self._idle_note = self._empty_session_note()
+        return self._idle_note
+
     def idle_note(self) -> str:
         """The neutral state line: what the session holds, not what the renderer did.
 
         Empty sessions keep :data:`status_text.NO_ASSET_HINT` even while they render the 4.3
-        background (CONTRACT.md 10.22 made the frame and the hint independent), and the line
-        goes back to ``""`` as soon as the session has content in it.  Kept apart from
+        background (CONTRACT.md 10.22 made the frame and the hint independent), an empty session
+        with a load running keeps :data:`status_text.ASSET_LOADING` instead of offering a file the
+        user is already opening, and the line goes back to ``""`` as soon as the session has
+        content in it.  Kept apart from
         :meth:`frame_error` on purpose: an empty session has to be readable as an empty session,
         and every consumer of ``frame_error`` treats a line there as a renderer that failed.
         """
