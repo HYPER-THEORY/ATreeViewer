@@ -39,6 +39,7 @@ import io
 import json
 import math
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -118,6 +119,11 @@ NODE_MESH_FIELD = C.NODE_DTYPE.names[9]
 INSTANCE_COUNT_SLOT = 1
 #: B06: the row key inside every representation-shaped reply row and notification.
 KEY_ROW = "representation_index"
+#: 10.79 claim 2, read off the outward label: ``node 7 voxel LOD 1 (0.0625)`` states the LOD
+#: index the CLI accepts as a pick argument. ``tools/_ladder_scan.py`` compiles the same shape
+#: from outside the suite, and contract 7 keeps ``tests/**`` from importing ``tools``, so the
+#: pattern is restated here and anchored to the bytes rather than to either reader.
+LABEL_LOD = re.compile(r" voxel LOD (\d+) \(")
 #: The reply keys the format 4 boundary freezes (NAMING B05..B20). Keys the refusal tables
 #: reject outright -- B14 ``parts``, B15 ``builder_version``, B07 the summary space key --
 #: have no entry, so a reply that still carries one fails the freeze instead of matching.
@@ -197,6 +203,23 @@ def rep_rows(res):
     # type: (object) -> object
     """The representation row table of a resource, by its reader attribute name."""
     return getattr(res, REPRESENTATION_ROWS)
+
+
+def stated_lods(entries):
+    # type: (object) -> list
+    """The LOD index each published label states, ``None`` where it states none.
+
+    10.79 claim 2 makes this list a fact about the bytes: the number in a pick label is the
+    row's position in the node's stored span. Read here from either row shape, because the two
+    readers publish one ladder as objects and as dicts, and a cross reader equality alone
+    cannot see both of them numbering off a sort instead (round 5 teeth probe).
+    """
+    out = []
+    for entry in entries:
+        label = entry["label"] if isinstance(entry, dict) else entry.label
+        match = LABEL_LOD.search(str(label))
+        out.append(None if match is None else int(match.group(1)))
+    return out
 
 
 def voxel_ids(res):
@@ -4660,6 +4683,16 @@ class FallbackParityTest(unittest.TestCase):
         oracle publishes no ``default_representation``, so the pick rule is not part of this
         parity and is not asserted here; the core side of it is pinned in
         ``tests/test_core_format.py``.
+
+        Round 5 widened the loop from agreement to the ladder itself, because agreement cannot
+        see a defect the two implementations share: a reader that numbers the LOD off a
+        descending error sort lands here on its own (its ids and labels differ from the other
+        reader's), but the same sort in *both* readers keeps every equality above intact and
+        still means the coarsest level is called LOD 0. So the label numbers are now checked
+        against the stored span position for each reader separately, the published ladder is
+        checked never to fall in ``lod_error``, and the mesh row is checked last on both. The
+        shared sort is what the round 5 teeth probe measured as the only survivor of the
+        earlier loop.
         """
         from atreeviewer.cli import _fallback
         from tests.fixtures import synth_atree
@@ -4685,6 +4718,7 @@ class FallbackParityTest(unittest.TestCase):
         leaves = 0
         mesh_owners = 0
         span_entries = 0
+        ladders = 0
         users = {}
         for node in range(len(node_rows)):
             row = node_rows[node]
@@ -4737,6 +4771,40 @@ class FallbackParityTest(unittest.TestCase):
                              "node %d: a published error is not the stored one" % node)
             self.assertEqual([round(float(entry["lod_error"]), 9) for entry in right], errors,
                              "node %d: the oracle's published error is not the stored one" % node)
+
+            # 10.79 claim 2 on the bytes: the LOD number in a pick label is the row's position
+            # in the stored span, so LOD 0 is the finest level. The span is the witness, not the
+            # other reader, which is why a defect both readers share still lands here.
+            want_numbers = list(range(len(want_span)))
+            if want_mesh is not None:
+                want_numbers.append(None)
+            self.assertEqual(
+                stated_lods(left), want_numbers,
+                "node %d: the reader labels %s, the stored span is %s"
+                % (node, stated_lods(left), want_span))
+            self.assertEqual(
+                stated_lods(right), want_numbers,
+                "node %d: the oracle labels %s against the same span %s"
+                % (node, stated_lods(right), want_span))
+            # 10.79's direction, read off the rows the label number just anchored: entry 0 is the
+            # finest level, so the errors along a published ladder may stay level, never fall.
+            if len(want_span) > 1:
+                ladders += 1
+            ladder = errors[:len(want_span)]
+            for at in range(1, len(ladder)):
+                self.assertLessEqual(
+                    ladder[at - 1], ladder[at],
+                    "node %d: the ladder the readers publish falls at entry %d: %s"
+                    % (node, at, ladder))
+            # 10.79 claim 3 on both readers: a node's mesh row is published after every level.
+            for side, entries in (("reader", left), ("oracle", right)):
+                kinds = [str(entry.kind) if not isinstance(entry, dict) else str(entry["kind"])
+                         for entry in entries]
+                self.assertEqual(
+                    [at for at, kind in enumerate(kinds) if kind == "mesh"],
+                    [] if want_mesh is None else [len(kinds) - 1],
+                    "node %d: %s publishes its mesh row within the ladder: %s"
+                    % (node, side, kinds))
             published += len(left)
 
         for representation in range(len(rep_table)):
@@ -4763,9 +4831,12 @@ class FallbackParityTest(unittest.TestCase):
         self.assertGreater(leaves, 0, "the reference asset has no leaf to test")
         self.assertGreater(mesh_owners, 0, "the reference asset has no mesh owning node to test")
         self.assertGreater(span_entries, leaves, "the reference asset has no ladder to read")
+        self.assertGreater(ladders, 0, "no node of the reference asset published two levels, so "
+                                      "the label numbering and the direction claims were never tried")
         print("per node parity: %d nodes, %d published representations, %d leaves, %d mesh "
-              "owners, %d span entries, %d rows spaced"
-              % (len(node_rows), published, leaves, mesh_owners, span_entries, len(rep_table)))
+              "owners, %d span entries, %d rows spaced, %d ladders numbered off the span"
+              % (len(node_rows), published, leaves, mesh_owners, span_entries, len(rep_table),
+                 ladders))
 
 
 # -----------------------------------------------------------------------------

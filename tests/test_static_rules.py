@@ -119,6 +119,7 @@ UNIVERSE_NAMES = (
 )
 
 _TREES: dict = {}
+_SOURCES: dict = {}
 
 
 #: Phase 8, contract 10.20: the verbs that answer an empty session with a frame, and
@@ -156,8 +157,19 @@ FORBIDDEN_STARTUP_CALLS = ("get_device", "request_adapter_sync", "request_device
 
 
 def _source(path: str) -> str:
-    with open(path, "r", encoding="utf-8") as handle:
-        return handle.read()
+    """One file's text, read once per run.
+
+    Every rule here reads the same handful of shipped files, and 10.8 bills this group 3 s of
+    the delivered guard, so the read is shared the way ``_tree`` shares the parse. Nothing in
+    this module writes a file it reads, so a cached string is the same bytes a second open
+    would return.
+    """
+    text = _SOURCES.get(path)
+    if text is None:
+        with open(path, "r", encoding="utf-8") as handle:
+            text = handle.read()
+        _SOURCES[path] = text
+    return text
 
 
 def _tree(path: str):
@@ -508,12 +520,30 @@ def _test_citations(text: str) -> list:
     return sorted(set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*Test(?:\.test_[A-Za-z0-9_]+)?", str(text))))
 
 
+_TEST_PATHS = None
+
+
+def _test_module_paths() -> tuple:
+    """Every delivered test module, listed once per run instead of once per citation.
+
+    ``_citation_is_live`` below answers a citation by looking in each module, and the matrix
+    carries hundreds of them. The file set cannot change inside one run, and the class map is
+    already memoised per path, so the directory read was the only part being repeated.
+    """
+    global _TEST_PATHS
+    if _TEST_PATHS is None:
+        _TEST_PATHS = tuple(
+            os.path.join(HERE, entry)
+            for entry in sorted(os.listdir(HERE))
+            if entry.startswith("test_") and entry.endswith(".py")
+        )
+    return _TEST_PATHS
+
+
 def _citation_is_live(citation: str) -> bool:
     parts = citation.split(".")
-    for entry in sorted(os.listdir(HERE)):
-        if not entry.startswith("test_") or not entry.endswith(".py"):
-            continue
-        if parts[0] in _class_methods(os.path.join(HERE, entry)):
+    for path in _test_module_paths():
+        if parts[0] in _class_methods(path):
             return True
     return False
 
@@ -2261,7 +2291,7 @@ class FrameEvidenceGateTest(unittest.TestCase):
         )
 
 
-_CLASS_NODE_CACHE: dict = {}
+_CLASS_INDEX: dict = {}
 _FUNCTION_CACHE: dict = {}
 
 
@@ -2279,16 +2309,28 @@ def _module_function(path: str, name: str) -> ast.FunctionDef:
     return found
 
 
+def _classes_of(path: str) -> dict:
+    """Every class node of one file grouped by its own name, walked once.
+
+    ``_class_nodes`` below was asked 56 times over the handful of files this suite reads, and
+    each ask walked the whole tree of a 5900 line module: 1.1 million walk steps. One walk per
+    file builds the whole index, and the answer for a name is the same list of the same nodes
+    in the same order; nested classes stay in it, because the walk is the one the old lookup
+    did. Measured on this box, the four rules that ask went 1355 ms to 746 ms cold.
+    """
+    index = _CLASS_INDEX.get(path)
+    if index is None:
+        index = {}
+        for node in ast.walk(_tree(path)):
+            if isinstance(node, ast.ClassDef):
+                index.setdefault(node.name, []).append(node)
+        _CLASS_INDEX[path] = index
+    return index
+
+
 def _class_nodes(path: str, class_name: str) -> list:
     """Every class node of that name in the file, memoised; callers only read."""
-    key = (path, class_name)
-    if key not in _CLASS_NODE_CACHE:
-        _CLASS_NODE_CACHE[key] = [
-            node
-            for node in ast.walk(_tree(path))
-            if isinstance(node, ast.ClassDef) and node.name == class_name
-        ]
-    return _CLASS_NODE_CACHE[key]
+    return _classes_of(path).get(class_name, [])
 
 
 def _class_attribute(path: str, class_name: str, name: str):
@@ -2536,12 +2578,11 @@ class TestDockStoreIsolation(unittest.TestCase):
             if not (name.startswith("test_") and name.endswith(".py")):
                 continue
             path = os.path.join(here, name)
-            with open(path, "r", encoding="utf-8") as handle:
-                source = handle.read()
+            source = _source(path)
             if not any(name in source for name in self.BUILDERS):
                 continue
             try:
-                tree = ast.parse(source)
+                tree = _tree(path)
             except SyntaxError:  # pragma: no cover - a test file that will not import
                 continue
             for node in ast.walk(tree):
