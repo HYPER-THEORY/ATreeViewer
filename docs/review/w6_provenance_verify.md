@@ -377,3 +377,24 @@ offender -- but the same three files are why `--quick` exits 1 today, and dev4 s
 * Section 0's authority path correction was applied to this document only.  If any tracked file
   elsewhere cites `Desktop/Projects/GitHub/ARP`, that citation is unverifiable on this machine and
   was not searched for exhaustively.
+
+## 6. The probes behind the numbers, and their disposal
+
+Five scratch probes produced every figure above.  They ran from `worktrees/dev3` or the
+extracted old tree, read nothing but the shipped and archived assets, and are deleted with the
+`%TEMP%` scratch that held them -- the method is written out so the next reader can rebuild any
+of them from the section that cites it:
+
+| probe | what it did | section |
+| --- | --- | --- |
+| counts of one word at a commit | `git show <commit>:<file>`, then three explicit bases: word-boundary, exact quoted string literal, and `["name"]` assignment | 1 |
+| per-name key census | `git show <commit>:<file>` for the four writer files, counting only `"name":` and `["name"]`, so prose cannot inflate a number | 1 |
+| reply replay | `git archive c04c55f \| tar -x` into a scratch dir, run that build with `--cli --json-stdio --stub-renderer --commands <list>`, decode every line twice from the merged tree -- once with `strict_loads`, once leniently -- and compare the door's answer with the payload's own key set | 1 |
+| byte ladder census | `atreeviewer.core.container.read_container` + `array_views` only, no model and no facade: walk `voxel_index_offset`/`voxel_index_count` into `representations`, read `lod_error`, and count spans, descents, coarse-end ties, fine-end ties and the per-leaf / per-internal level histograms | 2, 3 |
+| v3 comparison reader | the same extraction for `3e7734b`, whose `HEADER_SIZE` is 240 and whose `INSTANCE_DTYPE` starts with `part_index`, run against the archived format 3 tier D | 2 |
+
+One correction of method is worth keeping in the record rather than only in the commit message:
+the first replay used a command list written against the current grammar, so the old build
+answered most of it with `unknown command`, and the 8 keys that pass reported are a measurement
+of the probe.  Replayed on the old build's own served commands the same door named 13.  A replay
+proves the door, not the wire, unless the commands are the wire's own.
