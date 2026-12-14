@@ -231,7 +231,7 @@ The viewer renamed `part` and `cluster` away (decision recorded in
 position: `array_views` walks the twelve arrays in header order and multiplies
 `counts[i]` by the pinned element size, so a viewer-side identifier cannot change what
 a file contains (`atreeviewer/core/container.py:ARRAY_NAMES` at `:60` for the names, and the
-`ARRAY_ELEMENT_SIZES` asserts at `:1163-1169` for the positions). This document keeps the
+`ARRAY_ELEMENT_SIZES` asserts at `:1169-1175` for the positions). This document keeps the
 builder's words wherever it is quoting a byte, and this table is the bridge.
 
 | Byte it describes | Builder's name (authoritative for the bytes) | Viewer name after the rename | NAMING.md row |
