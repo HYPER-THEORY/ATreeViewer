@@ -244,6 +244,41 @@ def pattern_bricks(count: int, material_count: int, start: int = 0) -> List[Bric
 #: once per material, so a row with a single element cannot exist in a shipped file.
 SHIPPED_RANGE_COUNT = 2
 
+#: How many levels a shipped node stores, by node kind, and the shortest ladder a leaf carries.
+#: Measured on the four bakes by ``docs/review/w8_ladder_shape.py``, which reads
+#: ``voxel_index_count`` (docs/FORMAT.md 4, the 76 byte node record at offset 72) and splits it by
+#: ``child0`` (offset 52, ``0xFFFFFFFF`` for a leaf, docs/FORMAT.md:316):
+#:
+#: * a leaf stores the ladder of the archetype it draws -- {5: 251, 6: 509, 7: 63, 8: 264, 9: 94}
+#:   in tier A, {5: 101, 6: 45} in tier D;
+#: * a branch node stores one proxy level in every shipped tier, because ``BAKE_EVIDENCE`` lays one
+#:   assembly row per branch;
+#: * the value 2 names no shipped span at all, and the spans of all nodes sum to
+#:   ``voxel_representation_indices`` (8888 / 5656 / 4039 / 920).
+#:
+#: This is the node side of the same census whose row side is ``SHIPPED_RANGE_COUNT``. A round of
+#: review read the row histogram as a per node claim, so the two are named apart here.
+SHIPPED_BRANCH_LEVELS = 1
+SHIPPED_LADDER_MIN = 2
+
+
+def ladder_span_expectation(plan, is_leaf, archetype=None, claims_shared=0):
+    # type: (Dict[str, object], bool, Optional[int], int) -> int
+    """How many ``voxel_index_count`` a node of this plan has to store, in one place.
+
+    The bake writer lays a leaf's chain as its archetype's ladder and a branch node's chain as its
+    proxy levels; ``shared_levels`` rows are then named a second time by one leaf and by the root,
+    which adds ``claims_shared`` to whichever node claims them. A caller that wants the shipped
+    reading asks for a plan with ``internal_levels == SHIPPED_BRANCH_LEVELS``; the shape assets in
+    ``write_shape_asset`` deliberately do not, and that is their point.
+    """
+    if is_leaf:
+        base = int(plan["ladders"][archetype]) if archetype is not None else SHIPPED_LADDER_MIN
+    else:
+        base = int(plan["internal_levels"])
+    return base + int(claims_shared)
+
+
 
 def shipped_range_bricks(count: int, start: int = 0) -> List[BrickSpec]:
     """Bricks laid out the way a shipped representation row lays its elements out.
@@ -2140,6 +2175,85 @@ def _check_bake_manifest(
         problems.append(
             "ranges of rows %s do not tile their own elements once" % range_untilled[:6]
         )
+    # The node shape law of a shipped bake, measured on the nodes this writer just made. The
+    # representation range law above is a statement about ROWS; this one is the statement about
+    # NODES, and the two are easy to confuse because both are read out of the same census. A shipped
+    # file (docs/review/w8_ladder_shape.py, all four tiers) splits ``voxel_index_count`` by node
+    # kind: a leaf stores the ladder of the archetype it draws, 5 to 9 rows in tier A and 5 or 6 in
+    # tier D, and a branch node stores one row, its proxy. The value 2 names no shipped span at all.
+    # Here the same three facts are measured from ``arrays["nodes"]``, which is the record that went
+    # into the file, so a plan that stops laying chains out this way fails the write instead of
+    # leaving the reading to a document.
+    node_rows = manifest["arrays"]["nodes"]
+    mesh_to_archetype = {int(row): p for p, row in enumerate(plan["mesh_rows"])}
+    claim_levels = len(plan["shared_rows"])
+    claim_leaves = {
+        int(n) for row in plan["shared_rows"] for n in leaf_users.get(int(row), [])
+    }
+    claim_branches = {
+        int(n) for row in plan["shared_rows"] for n in internal_users.get(int(row), [])
+    }
+    shape_leaf: Dict[int, int] = {}
+    shape_branch: Dict[int, int] = {}
+    shape_total = 0
+    shape_wrong_span: List[int] = []
+    shape_wrong_ladder: List[int] = []
+    shape_wrong_branch: List[int] = []
+    shape_empty: List[int] = []
+    written_of = {int(f["node"]): [int(v) for v in f["written"]] for f in facts}
+    for index in range(len(node_rows)):
+        row = node_rows[index]
+        count = int(row["voxel_index_count"])
+        shape_total += count
+        is_leaf = int(row["child0"]) == K_INVALID_INDEX
+        bucket = shape_leaf if is_leaf else shape_branch
+        bucket[count] = bucket.get(count, 0) + 1
+        if count == 0:
+            shape_empty.append(index)
+            continue
+        # the span the node table names and the words in the index array are one fact read twice
+        if count != len(written_of.get(index, [])):
+            shape_wrong_span.append(index)
+        if is_leaf:
+            archetype = mesh_to_archetype.get(int(row["mesh_representation_index"]))
+            want = ladder_span_expectation(plan, True, archetype,
+                                           claim_levels if index in claim_leaves else 0)
+            if want != count:
+                shape_wrong_ladder.append(index)
+        else:
+            want = ladder_span_expectation(plan, False, None,
+                                           claim_levels if index in claim_branches else 0)
+            if want != count:
+                shape_wrong_branch.append(index)
+    shape_indices = int(counts["voxel_representation_indices"])
+    if shape_total != shape_indices:
+        problems.append(
+            "node spans hold %d voxel representation indices, the index array holds %d"
+            % (shape_total, shape_indices)
+        )
+    if shape_wrong_span:
+        problems.append(
+            "voxel_index_count disagrees with the words its span names at nodes %s"
+            % shape_wrong_span[:6]
+        )
+    if shape_empty:
+        problems.append("nodes %s store no voxel representation index" % shape_empty[:6])
+    if shape_wrong_ladder:
+        problems.append(
+            "leaf spans at nodes %s do not store the ladder of the archetype they draw"
+            % shape_wrong_ladder[:6]
+        )
+    if shape_wrong_branch:
+        problems.append(
+            "branch node spans at nodes %s do not store %d proxy levels%s"
+            % (shape_wrong_branch[:6], plan["internal_levels"],
+               (" plus %d claimed rows" % claim_levels) if claim_levels else "")
+        )
+    if shape_leaf and min(shape_leaf) < SHIPPED_LADDER_MIN:
+        problems.append(
+            "the shortest leaf span is %d rows, and a ladder has to hold a fine and a coarse row"
+            % min(shape_leaf)
+        )
     if problems:
         raise RuntimeError("bake asset does not match its plan: " + "; ".join(problems))
     groups = [
@@ -2253,6 +2367,36 @@ def _check_bake_manifest(
             "tiling_breaks": len(range_untilled),
             "ranges": int(counts["material_ranges"]),
             "law": SHIPPED_RANGE_COUNT,
+        },
+        # The node side of the same census, published for the same reason: the ladder length a node
+        # stores is not the range count a row carries, and a review round confused the two.
+        # ``leaf_histogram`` and ``internal_histogram`` are ``voxel_index_count`` over the node table
+        # split by ``child0``, ``span_total`` is their sum and ``index_array`` is the header count
+        # the two must equal. ``matches_shipped`` is the shipped reading (docs/review/w8_ladder_shape.py):
+        # one proxy level per branch node and a ladder of two or more per leaf. ``write_shape_asset``
+        # deliberately breaks the first half, so the flag is a measurement, not a promise.
+        "node_shape_law": {
+            "nodes": len(node_rows),
+            "leaf_histogram": sorted(shape_leaf.items()),
+            "internal_histogram": sorted(shape_branch.items()),
+            "leaf_nodes": sum(shape_leaf.values()),
+            "internal_nodes": sum(shape_branch.values()),
+            "span_total": shape_total,
+            "index_array": shape_indices,
+            "empty_spans": len(shape_empty),
+            "wrong_leaf_spans": len(shape_wrong_ladder),
+            "wrong_branch_spans": len(shape_wrong_branch),
+            "short_ladders": sorted(k for k in shape_leaf if k < SHIPPED_LADDER_MIN),
+            "twos": shape_leaf.get(2, 0) + shape_branch.get(2, 0),
+            "branch_levels": plan["internal_levels"],
+            "shipped_branch_levels": SHIPPED_BRANCH_LEVELS,
+            "shipped_ladder_min": SHIPPED_LADDER_MIN,
+            "matches_shipped": (
+                set(shape_branch) in ({SHIPPED_BRANCH_LEVELS}, set())
+                and all(k >= SHIPPED_LADDER_MIN for k in shape_leaf)
+                and shape_total == shape_indices
+                and not shape_empty
+            ),
         },
         # The span census of the file. A bake tree has no empty span and no span that
         # reaches past the index array, so a nonzero entry here is the reader's evidence that

@@ -1,13 +1,16 @@
-uncompressed A run1=c56a3a827a05b958 run2=c56a3a827a05b958 deterministic=True manifest_equal=True
-uncompressed B run1=9a2938433674b6d2 run2=9a2938433674b6d2 deterministic=True manifest_equal=True
-uncompressed C run1=2e533fc55e182266 run2=2e533fc55e182266 deterministic=True manifest_equal=True
-uncompressed D run1=99cca4260a8f268c run2=99cca4260a8f268c deterministic=True manifest_equal=True
-lz4          A run1=5fed7780a54482fa run2=5fed7780a54482fa deterministic=True manifest_equal=True
-lz4          A real_sha =20311c3d8aa70546 replica_bytes=178328 real_bytes=56686507 bytes_match=False
-lz4          B run1=78481e7ac46d5c6c run2=78481e7ac46d5c6c deterministic=True manifest_equal=True
-lz4          B real_sha =71ad639df4ecf719 replica_bytes=125425 real_bytes=54330066 bytes_match=False
-lz4          C run1=202c6fc086f1df47 run2=202c6fc086f1df47 deterministic=True manifest_equal=True
-lz4          C real_sha =06fea5620e634684 replica_bytes=91512 real_bytes=10462304 bytes_match=False
-lz4          D run1=afa676e254eb6253 run2=afa676e254eb6253 deterministic=True manifest_equal=True
-lz4          D real_sha =80568f377664f445 replica_bytes=27962 real_bytes=6567570 bytes_match=False
-scratch kept under C:/Users/hyper/Desktop/Projects/PerLeafLab/ATreeViewer/worktrees/dev4/cache/selftest/dev4_w6_stability
+probe: docs/review/w5_dev4_replica_stability.py
+
+uncompressed A run1=f5d816786ba7cb41 run2=f5d816786ba7cb41 deterministic=True manifest_equal=True
+uncompressed B run1=8e181386d9beaa26 run2=8e181386d9beaa26 deterministic=True manifest_equal=True
+uncompressed C run1=100813a8ff906cad run2=100813a8ff906cad deterministic=True manifest_equal=True
+uncompressed D run1=f4a574620b5c3bcd run2=f4a574620b5c3bcd deterministic=True manifest_equal=True
+lz4          A run1=feb95f82887d0a2b run2=feb95f82887d0a2b deterministic=True manifest_equal=True
+lz4          A real_sha =20311c3d8aa70546 replica_bytes=626255 real_bytes=56686507 bytes_match=False
+lz4          B run1=2377c2acbcaa10a3 run2=2377c2acbcaa10a3 deterministic=True manifest_equal=True
+lz4          B real_sha =71ad639df4ecf719 replica_bytes=425587 real_bytes=54330066 bytes_match=False
+lz4          C run1=5eeb03027e8b6ff5 run2=5eeb03027e8b6ff5 deterministic=True manifest_equal=True
+lz4          C real_sha =06fea5620e634684 replica_bytes=321280 real_bytes=10462304 bytes_match=False
+lz4          D run1=c3b6c44f9a7f7545 run2=c3b6c44f9a7f7545 deterministic=True manifest_equal=True
+lz4          D real_sha =80568f377664f445 replica_bytes=85524 real_bytes=6567570 bytes_match=False
+scratch kept under cache/selftest/dev4_w6_stability
+(the run subdirectories are deleted after measuring; cache is gitignored)
