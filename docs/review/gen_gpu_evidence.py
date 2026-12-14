@@ -48,9 +48,11 @@ Render from manifests that already exist, without touching the GPU::
     py -X utf8 docs/review/gen_gpu_evidence.py --manifests cache/w7_gpu > docs/review/w6_gpu_evidence.md
 
 Print the desktop tolerance distribution of every set named, which is the calibration provenance the
-sign-off ceilings cite (manifests only -- no Qt, no GPU, safe while a sitting is in flight)::
+sign-off ceilings cite (manifests only -- no Qt, no GPU, safe while a sitting is in flight; with no set
+named it reads the six sets of ``STAT_SETS``)::
 
     py -X utf8 docs/review/gen_gpu_evidence.py --stats cache/w7_gpu cache/w7_gpu2
+    py -X utf8 docs/review/gen_gpu_evidence.py --stats
 
 There is deliberately no ``#!/usr/bin/env python3`` line: the Windows ``py`` launcher honours a shebang
 and would pick an interpreter this file does not need, matching ``docs/review/gen_bake_manifest.py``.
@@ -96,6 +98,13 @@ SUBSET_IDS = ("01_empty_viewport", "02_viewport_after_load", "09_material_editor
 PENDING_IDS = ("02_hierarchy_outliner", "03_selection_single_viewport")
 #: ``environment`` fields that must be identical across the four tiers, and the order section 1 prints.
 ENV_KEYS = ("platform", "python", "qt", "qpa", "visible", "panel", "geometry", "dpr")
+
+#: The desktop sets whose manifests carry the calibration population the sign-off ceilings quote
+#: (``docs/review/w5_baseline.md`` section 3.4).  This is a convenience list for ``--stats`` with no
+#: arguments, not a claim: ``cache/`` is gitignored, a box that has deleted folders prints fewer rows,
+#: and the only population this document asserts is the four tiers of section 7.
+STAT_SETS = ("cache/w3_va6", "cache/w3_va7", "cache/w5_va1", "cache/w5_va2", "cache/w5_va3",
+             "cache/w5_final")
 
 
 def repo_root() -> pathlib.Path:
@@ -265,6 +274,23 @@ def run_sittings(set_dir: pathlib.Path, assets: str) -> None:
         sys.stderr.flush()
 
 
+def stats_roots(base: pathlib.Path) -> list:
+    """Every sitting folder under ``base`` that holds a manifest, sorted, retries included.
+
+    The document walks the fixed ``TIERS`` table so it cannot gain a row; this diagnostic must not be
+    that narrow, because a set's *retry* folders (``cache/w5_final/B_try1``, ``cache/w5_va2/A_try1``)
+    carry re-grab pairs too and leaving them out undercounts the calibration population by two pairs a
+    tier.  Sorted by name, so the same cache still prints the same numbers.
+    """
+    found = []
+    if (base / MANIFEST).is_file():
+        found.append(base)
+    for child in sorted(base.iterdir()):
+        if (child / MANIFEST).is_file():
+            found.append(child)
+    return found
+
+
 def stats(roots: list) -> int:
     """Every desktop re-grab pair and archive compare in the named sets -- the calibration evidence.
 
@@ -279,23 +305,22 @@ def stats(roots: list) -> int:
         if not base.is_dir():
             print("skip %s: no such directory" % root)
             continue
-        for tier, _fname, _prefix in TIERS:
-            path = base / tier / MANIFEST
-            if not path.is_file():
-                continue
+        for sitting in stats_roots(base):
+            path = sitting / MANIFEST
             with path.open(encoding="utf-8") as handle:
                 manifest = json.load(handle)
+            where = path.parent.as_posix()
             baseline = manifest.get("pixel_baseline") or {}
             for step_id, row in sorted((baseline.get("regrab") or {}).items()):
                 if row.get("error"):
                     continue
-                pairs.append(("%s/%s %s" % (root, tier, step_id), float(row.get("mean_abs") or 0.0),
+                pairs.append(("%s %s" % (where, step_id), float(row.get("mean_abs") or 0.0),
                               float(row.get("shift_ratio") or 0.0), int(row.get("max_abs") or 0),
                               row.get("sampled"), bool(row.get("bytes_equal"))))
             for row in baseline.get("shots") or []:
                 if row.get("action") != "compared" or row.get("error"):
                     continue
-                compares.append(("%s/%s %s" % (root, tier, row.get("id")),
+                compares.append(("%s %s" % (where, row.get("id")),
                                  float(row.get("mean_abs") or 0.0),
                                  float(row.get("shift_ratio") or 0.0), int(row.get("max_abs") or 0),
                                  row.get("sampled"), None))
@@ -665,11 +690,20 @@ CLI path is digests, asserted in step 12, and is not this lane's business:
     prose(out, """
 The wider history the ceilings were named from is the 52 desktop re-grab pairs and 78 archive compares
 listed in `docs/review/w5_baseline.md` section 3.4: all 52 pairs at `mean_abs 0.000000` and
-`shifted 0.000000` per cent, and 7 of the 78 compares above zero, all of them `01_empty_viewport` at
-`0.0056 / 0.0199 % / 50`.  Those sets live under `cache/`, which is gitignored, so they are quoted as
-history; the two rows above are the tracked, re-runnable half, and
-`py -X utf8 docs/review/gen_gpu_evidence.py --stats <set> ...` re-derives whatever sets a machine still
-has.  The ceiling stays at 0.5 / 0.2 per cent rather than being tightened to the measurement on
+`shifted 0.000000` per cent, 36 of them with the two PNGs recorded byte identical, and 7 of the 78
+compares above zero, all of them `01_empty_viewport` at `0.0056 / 0.0199 % / 50`.  That population is
+re-derivable on a machine that still has the folders:
+
+```
+py -X utf8 docs/review/gen_gpu_evidence.py --stats
+```
+
+with no arguments it reads `STAT_SETS` at the top of this file -- the six desktop sets of section 3.4,
+every sitting directory of each, retry folders (`cache/w5_final/B_try1`, `cache/w5_va2/A_try1`)
+included, because they carry two pairs and three compares apiece.  Those sets live under `cache/`,
+which is gitignored, so they are quoted as history; the two rows above are the tracked, re-runnable
+half, and `py -X utf8 docs/review/gen_gpu_evidence.py --stats <set> ...` prints whatever sets a machine
+still has.  The ceiling stays at 0.5 / 0.2 per cent rather than being tightened to the measurement on
 purpose: another driver, DPR or font-hinting set is allowed to move a few pixels, and what the lane is
 for is a frame that stops being a frame.
 """)
@@ -757,6 +791,9 @@ def main(argv: list) -> int:
     index = 0
     while index < len(rest):
         item = rest[index]
+        if item in ("-h", "--help"):
+            sys.stdout.write(__doc__)
+            return 0
         if item == "--run":
             run = True
         elif item == "--stats":
@@ -770,16 +807,16 @@ def main(argv: list) -> int:
             else:
                 assets = rest[index]
         elif item.startswith("-"):
-            raise SystemExit("unknown flag %r" % item)
+            raise SystemExit("unknown flag %r; pass --help" % item)
         elif mode == "stats":
             roots.append(item)
         else:
-            raise SystemExit("unexpected argument %r" % item)
+            raise SystemExit("unexpected argument %r; pass --help" % item)
         index += 1
     if set_dir is None:
         set_dir = pathlib.Path("cache") / "w7_gpu"
     if mode == "stats":
-        return stats(roots or [set_dir.as_posix()])
+        return stats(roots or list(STAT_SETS))
     here = pathlib.Path.cwd()
     assets = asset_dir(assets or "")
     if run:

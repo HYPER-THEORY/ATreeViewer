@@ -139,7 +139,7 @@ The desktop path is signed off by a number of its own, and the name is the point
 desktop state are compared over every pixel outside the frame-time row, and the ceiling they are held
 to is :data:`DESKTOP_SIGNOFF_MAX_MEAN_ABS` with :data:`DESKTOP_SIGNOFF_MAX_SHIFT_RATIO` -- the
 archive's numbers under the desktop path's own name, so tightening the gate is one edit with one
-comment, and the calibration distribution is written next to it (52 re-grab pairs over the desktop
+comment, and the calibration distribution is written next to it (52 re-grab pairs over the six desktop
 sets this tree has produced, every one at ``mean_abs 0.000000`` and ``shifted 0.000000`` per cent, and
 the reason they cannot be asked for byte identity is the same 88/288 pixel band above).  Check
 ``90 the desktop path is signed off on unmasked pixels`` prints the pair count, the worst pair, the
@@ -416,14 +416,17 @@ BASELINE_MAX_MEAN_ABS = 0.5
 #: (``cache/w3_va6``, ``cache/w3_va7``, ``cache/w5_va1``, ``cache/w5_va2``, ``cache/w5_va3``,
 #: ``cache/w5_final`` and the round-6 sets of ``docs/review/w6_gpu_evidence.md``), read back out of
 #: their manifests by ``py -X utf8 docs/review/gen_gpu_evidence.py --stats`` -- no Qt, no GPU, nothing
-#: re-run, and the summary is committed rather than left in a gitignored directory.  52 re-grab pairs:
+#: re-run, and the summary of what the gate then measured is committed in
+#: ``docs/review/w6_gpu_evidence.md`` rather than left in a gitignored directory.  52 re-grab pairs:
 #: every one reports ``mean_abs 0.000000`` and ``shift_ratio 0.000000`` at ``max_abs 0``, over
 #: 972 072 and 1 740 243 unmasked pixels, and the resolution of that statement is the rounding of
 #: :func:`compare_images` itself (``mean_abs`` to 4 decimals, ``shift_ratio`` to 6), so the
 #: distribution is bounded by 5e-4 of a channel level as a mean and by 1e-6 as a shifted ratio.  The
 #: same sets' 78 compares against the committed archive are worst ``mean_abs 0.0056`` / ``0.0199``
 #: per cent shifted / worst channel delta 50, all seven nonzero rows of them the single id
-#: ``01_empty_viewport`` at that same value.
+#: ``01_empty_viewport`` at that same value.  Both totals include the sets' retry folders
+#: (``cache/w5_final/B_try1``, ``cache/w5_va2/A_try1``), which is why ``--stats`` walks every sitting
+#: directory of a set rather than only the four tier letters: two pairs and three compares apiece.
 #:
 #: Two facts set the numbers.  The measurement is a *floor* on the ceiling, not the ceiling: an
 #: identical build on another driver, another DPR or another font-hinting setting is allowed to move
