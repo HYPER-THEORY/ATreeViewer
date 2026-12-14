@@ -99,5 +99,130 @@ Two of the four acceptance items are already met at the base, and one premise is
   on a machine where they are absent, and into hardening whatever in the two suites is
   environment-fragile, rather than into editing pixels to chase a report.
 
-Sections 3 onward record the anchor measurements at `2e39fa7` and `e11385d`, the bisect itself, the
-mechanism, and the gate state.
+Sections 3 onward record the anchor measurements, the bisect attempt, the mechanism, and the fix.
+
+## 3. The reported failures do reproduce -- once the platform is the desktop's
+
+The two interface modules carry this line near their top, and it is the whole story:
+
+```
+tests/test_ui_docks.py:25    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+tests/test_ui_app.py:49      os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+```
+
+`setdefault` means the suite runs on the offscreen plugin unless the caller exports a platform,
+and the offscreen plugin paints at device pixel ratio 1.0 whatever the screen is.  Every run
+listed in section 2 was such a run, which is why it was green: it never measured the desktop the
+close-out describes.  Exporting the platform the close-out measured (its own findings file opens
+with `QT_QPA_PLATFORM=windows`, ratio 1.75) makes the reported set appear, complete, on the merged
+tip of round 6:
+
+```
+QT_QPA_PLATFORM=windows py tests/selftest.py --quiet --budget 150 --suite ui_docks
+  qt platform windows
+  suite test_ui_docks                21594 ms   260 pass  15 fail  0 error  0 skip
+  TOTAL 265 pass, 15 fail, 0 error, 0 skip (0 blocked) in 22.03s of the 150s budget
+
+QT_QPA_PLATFORM=windows py tests/selftest.py --quiet --budget 150 --suite ui_app
+  qt platform windows
+  suite test_ui_app                  10175 ms   103 pass  1 fail  0 error  0 skip
+  TOTAL 108 pass, 1 fail, 0 error, 0 skip (0 blocked) in 10.61s of the 150s budget
+```
+
+Fifteen in the docks suite and one in the app suite, which is the sixteen the dispatch names, and
+the fifteen carry the numbers the dispatch quotes (the first two of these lines are the only ones
+that are not `AssertionError` text in the harness's own rendering):
+
+```
+      TestEmptyViewportResize.test_an_idle_empty_viewport_repaints_the_gradient_once_after_a_resize: AssertionError: 1 != 0 : {'owed': 1, 'reason': 'viewport resized', 'attempts': 0, 'gate': '', 'settled': '', 'note': '', 'requests': 4, 'presented': 2, 'route': 'bitmap', 'settled_count': 2, ...
+      TestHierarchyOutline.test_a_selected_row_still_paints_its_fold_mark: + [9, 9, 9, 7, 7, 5, 3, 3, 1] : [0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 16, 16, 14, 13, 12, ...
+      TestHierarchyOutline.test_the_eye_mark_follows_the_frame_and_not_the_selection: AssertionError: 7 != 9 : a drawn eye has no pupil: [0, 0, 0, 0, 0, 0, 0, 0, 6, 4, 4, 3, 2, 2, 6, 9, 10, 8, 6, 5, 3, 3, 3, 4, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+      TestHierarchyOutline.test_the_row_paints_one_fold_mark_in_two_orientations: AssertionError: 2 != 1 : {'open': [(0, 87), (1, 87), (2, 87)], 'closed': [(3, 80), (4, 80), (5, 80), (6, 80)]}
+      TestHierarchyOutline.test_the_tab_fits_a_dock_the_window_can_actually_hand_out: AssertionError: 274 not greater than 300 : a dock this narrow cannot hold 8 buttons
+      TestHudControlAlignment.test_the_four_control_rows_share_one_label_column: AssertionError: 3 != 1 : the four control rows start on different columns: {'backend_combo': 5, 'channel_combo': 4, 'granularity_combo': 12, 'layers_button': 4}
+      TestMaterialEditorGrid.test_a_colour_row_chips_its_colour_on_the_control_column: AssertionError: 26 != 15 : the chip is not the width it claims
+      TestMaterialEditorGrid.test_the_list_is_divided_from_the_picker_by_one_rule: '#ffffdb' : the list still wears a frame on its left edge
+      TestMenuCheckBoxInset.test_a_checkable_row_insets_the_box_as_much_as_it_pads_it: AssertionError: 11 != 14 : the box is inset 11 px at the left but 14 px at the top: {'left': 11, 'top': 14, 'bottom': 15, 'box': (13, 16, 32, 84)}
+      TestMenuCheckBoxInset.test_the_layout_menu_of_a_live_window_is_inset_too: AssertionError: 11 != 14 : the Layout menu box is inset {'left': 11, 'top': 14, 'bottom': 15, 'box': (13, 16, 32, 84)}
+      TestThemedIcons.test_a_panel_carries_the_glyph_from_the_moment_it_is_built: AssertionError: 102 != 36 : qt_dockwidget_closebutton rests on another icon before it is shown
+      TestThemedIcons.test_an_unarmed_dock_under_the_old_properties_loses_the_corner: AssertionError: 10 not less than 10 : qt_dockwidget_closebutton stayed 21x10
+      TestThemedIcons.test_the_combo_arrow_tapers_and_carries_the_accent: AssertionError: 17 not less than 17 : the arrow spans the whole strip: probe 30x60 #00e5a0=130
+      TestThemedIcons.test_the_dock_corner_carries_a_visible_drawn_glyph: AssertionError: 102 != 36 : qt_dockwidget_closebutton is not the drawn glyph
+      TestThemedIcons.test_the_platform_answer_is_not_a_theme_glyph: AssertionError: 56 != 0 : qt_dockwidget_closebutton holds a theme glyph nobody armed
+```
+
+and the app-suite one:
+
+```
+      TestRealAssetLaunch.test_a_load_in_flight_is_not_reported_as_a_render_failure:  : {'frames': 1, 'last_ms': 116.338, 'idle': False, 'pump': Tr...
+```
+
+## 4. The bisect premise is false: the same commit is green or red on the platform alone
+
+The dispatch bracketed the failures inside `2e39fa7..e11385d` because `2e39fa7` was the last
+recorded zero-fail run.  That run was an unset-platform run, so it measured the offscreen plugin.
+The two anchors of the window were therefore measured here on both platforms, with every other
+condition identical (same machine, same worktree, same shipped asset root, `--budget 150`, the two
+interface suites together):
+
+```
+2e39fa7   platform unset (module forces offscreen)
+              suite test_ui_app    12045 ms  104 pass  0 fail
+              suite test_ui_docks  16316 ms  275 pass  0 fail
+              TOTAL 384 pass, 0 fail, 0 error, 0 skip (0 blocked) in 28.80s of the 150s budget
+2e39fa7   QT_QPA_PLATFORM=windows
+              suite test_ui_app    12270 ms  102 pass  2 fail
+              suite test_ui_docks  19898 ms  259 pass 16 fail
+              TOTAL 366 pass, 18 fail, 0 error, 0 skip (0 blocked) in 32.74s of the 150s budget
+4082ce3   QT_QPA_PLATFORM=windows   15 fail (docks) + 1 fail (app), section 3
+e11385d   QT_QPA_PLATFORM=windows   section 5
+```
+
+`2e39fa7` -- the commit the close-out calls the last zero-fail point -- is *worse* on the desktop
+platform than the merged tip of round 6: 16 docks failures and 2 app failures there, against 15
+and 1 now.  The two extra cases at `2e39fa7` are
+
+```
+      TestAsyncLoad.test_the_event_loop_keeps_answering_through_a_long_load: AssertionError: 96.60079999594018 not less than or equal to ...
+      TestWindowWiring.test_a_panel_the_user_put_away_stays_away_after_a_restart: AssertionError: False is not true
+```
+
+and both are green at `4082ce3`, so the round-5 wave *removed* failures rather than adding any.
+The fifteen named families are present, unchanged and with identical numbers, at both ends of the
+window.  A commit that is red at the good anchor cannot have been introduced inside that range, so
+`git bisect start e11385d 2e39fa7` cannot be run against this predicate: its good anchor is not
+good, and git refuses to bisect a range whose endpoints it cannot order.  What was run instead is
+recorded in section 5.
+
+## 5. Where the failures actually come from
+
+Each measured number is a logical-pixel expectation met by a device-pixel observation, and the
+ratio between them is the screen ratio 1.75:
+
+| case family | expected | measured | ratio |
+| --- | --- | --- | --- |
+| material editor chip width | 15 | 26 | 1.73 |
+| dock close glyph ink | 36 | 102 | 2.83 (= 1.75 squared) |
+| combo arrow strip | under 17 | 17 | 1.00 (a bound met exactly) |
+| menu check box left inset | 14 | 11 | style metrics differ |
+| hierarchy eye pupil | 9 | 7 | row band shifted |
+| HUD label column | one column | 5, 4, 12, 4 | style metrics differ |
+
+The product side is not broken by this: the widget geometry, the painted glyphs and the readback
+all exist and are drawn -- they are drawn at the device ratio, and the assertions read the pixels
+as if the ratio were 1.  `atreeviewer/ui/viewport_tab.py:1955-1986` is the seam that shows the
+same split: the tab asks the canvas for `get_physical_size()` and only falls back to
+`logical * devicePixelRatioF()` when the canvas cannot answer, which is why the resize case wrote
+`cache/resize_gradient_1330x749.png` on a desktop run and `cache/resize_gradient_760x436.png` on an
+offscreen run of the very same commit.
+
+The mechanism that hid it is therefore not the truncated-report defect alone.  It is this:
+`tests/test_ui_docks.py` and `tests/test_ui_app.py` install the offscreen plugin themselves when
+the caller says nothing, so a member who never exports a platform measures a machine that has no
+high-dpi screen, and every "0 fail" the UI tiers ever reported (including the 1161 pass at
+`2e39fa7`) is a statement about that machine.  The close-out's finding A2 -- a guard-aborted run
+printing `TOTAL 4 pass, 0 fail` -- then hid even the runs that did export the platform.
+
+## 6. Fix
+
+(to be filled as the fix lands)
