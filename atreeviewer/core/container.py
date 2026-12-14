@@ -1093,11 +1093,11 @@ NODE_DTYPE = np.dtype(
         ("instance_index", "<u4"),
         # ``meshClusterIndex`` of ``PackedNode`` (``AssemblyTreeResources.h:63``), whose own
         # condition is "Leaf only, else InvalidIndex": the representation row that holds this
-        # leaf's mesh, and ``K_INVALID_INDEX`` on the rows above it. The viewer word for the row
-        # it names is representation (docs/NAMING.md). The reader enforces the range, not the
-        # leaf test: :func:`validate_tree` refuses an index past the table on any node and takes
-        # its mesh claim from ``leaf & (mesh_all != marker)``, so a non-leaf row that still points
-        # inside the table is read as written rather than refused.
+        # leaf's mesh, and ``K_INVALID_INDEX`` on every node that is not a leaf. The viewer
+        # word for the row it names is representation (docs/NAMING.md). The reader enforces the
+        # range, not the leaf test: :func:`validate_tree` refuses an index past the table on any
+        # node and takes its mesh claim from ``leaf & (mesh_all != marker)``, so a non-leaf row
+        # that still points inside the table is read as written rather than refused.
         ("mesh_representation_index", "<u4"),
         ("voxel_index_offset", "<u4"),
         ("voxel_index_count", "<u4"),
