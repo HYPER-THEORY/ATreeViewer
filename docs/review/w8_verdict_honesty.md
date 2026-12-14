@@ -254,6 +254,35 @@ measured at 8.4 s, and `V_full4`'s start witness was 4.00x. Best observed comple
 mine can make it fit: 14.1 s of the overrun is in dev3's ui fixtures and 4.7 s in dev6's render
 suites, which are exactly the paths this round is forbidden to touch.
 
+## 5.1 Do the round-7 optimizations still hold on this base
+
+PM asked for the optimizations to be re-measured on a run whose verdict semantics are fixed, and not
+in a truncated run. All four are in the base (`2f86908`, `a553ada`, `af37432`, `c08c112` are ancestors
+of `4082ce3`) and each was answered with a measurement on this tree:
+
+```
+2f86908 shipped tier A decodes only under --full
+        py tests/selftest.py --suite material_columns --quiet                 286 ms  10 pass 1 skip  exit 0
+        ATREEVIEWER_FULL=1 py tests/selftest.py --suite material_columns --quiet
+                                                                             1444 ms  11 pass 0 skip  exit 0
+        the 1.16 s difference is the asset A decode, still outside the delivered run.
+af37432 one parse per file for the rule suites
+        test_static_rules 482 ms (round 6, quiet box) to 871-1215 ms here, against the 1722 ms the
+        change replaced. Still under the pre-fix figure on a box that is running every suite 1.6x
+        to 2x slower; the borrow itself is proven by test_static_rules 58 pass 0 fail.
+c08c112 bounded scratch artifact names
+        a run prints "scratch artifacts retired: 87 files, 0.2 MiB (the newest 24 per name are kept)",
+        so the directory is still bounded; test_cli_end_to_end still builds its names from
+        _ARTIFACT_SEQ = itertools.count(1) (tests/test_cli_end_to_end.py:750-760) and probes the
+        filesystem once, not once per existing artifact.
+a553ada one write per report table  unchanged, and the report is 0.44 s of a run either way.
+```
+
+`py tests/selftest.py --quick --quiet` on this tree: 1160 pass, 1 fail, 22 skip in 52.61 s of the 50 s
+guard, exit 3, witness 1.55x / 1.38x (both inside the band) -- the shipped-asset-free tier does not fit
+today either, and it too prints the refusal rather than a pass count. Round 6 measured the same tier at
+40.14 s exit 0 on a quieter moment of this box.
+
 ## 6. Checks run on this branch
 
 Exit codes measured by writing the output to a file, not through a pipe, because `cmd | tail` reports
