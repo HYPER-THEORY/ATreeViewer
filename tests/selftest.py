@@ -78,6 +78,15 @@ EXIT_HARNESS = 2
 EXIT_BUDGET = 3
 EXIT_ASSETS = 4
 
+#: The item row a suite gets when the guard stopped the run before its first case, and the status
+#: that row carries. The status is deliberately not spelled ``SKIP``: a placeholder counted as a
+#: case would turn the skip number into a number no test ever produced, which is the same class of
+#: claim as a ``0 fail`` headline that hides a failure the same log printed earlier. Nothing that
+#: decides a tier reads this status -- ``harness.count_blocked``, ``tier_report`` and the record all
+#: key on ``SKIP`` -- and a truncated run is refused a record before any of them can disagree.
+UNRUN_ROW = "<suite not run>"
+UNRUN_STATUS = "UNRUN"
+
 #: Contract 10.8 budgets the delivered (default) tier at 50 s of a 60 s hard cap. The
 #: full tier runs strictly more cases (assets A, B and C plus the select all eviction
 #: pressure), so it gets its own guard instead of failing a budget it was never given.
@@ -1095,9 +1104,136 @@ def step_demo(budget: harness.Budget, paths: Dict[str, str], stream, quiet: bool
 
 
 # -----------------------------------------------------------------------------
-# main
+# the suite loop, and the conclusion it owes
 # -----------------------------------------------------------------------------
 
+
+def strand(results: List[harness.SuiteResult], names: Sequence[str]) -> None:
+    """Record the suites this run never started, as themselves.
+
+    They are appended, not substituted: a caller that only sees the suites which ran cannot tell
+    "nothing failed" from "nothing ran", and that is exactly the confusion this loop exists to end.
+    """
+    for name in names:
+        outcome = harness.SuiteResult(name)
+        #: ``harness.SuiteResult`` is an open object, and the mark belongs to this runner's report
+        #: rather than to the harness's result type, so it is set here instead of in harness.py.
+        outcome.unrun = True
+        outcome.notes.append("suite %s never started, the guard had already been spent" % name)
+        outcome.rows = [[UNRUN_ROW, UNRUN_STATUS, 0.0, "the guard stopped the run before its first case"]]
+        results.append(outcome)
+
+
+def run_suites(
+    suites: Sequence[Tuple[str, Any]],
+    budget: harness.Budget,
+    stream,
+    results: List[harness.SuiteResult],
+) -> bool:
+    """Run every suite into ``results``, and keep what was seen when the guard stops the run.
+
+    ``harness.run_suites`` cannot do this, and the reason is the shape of its loop rather than a
+    missing flag: ``run_suite`` collects a suite in full and only *then* asks the budget whether it
+    survived, so the ``BudgetExceeded`` it raises unwinds a frame holding a finished ``results``
+    list. The caller started from an empty list and caught into it, so every suite the run had
+    already printed vanished from the aggregates, and the headline below them could say "0 fail"
+    about failures the same log had shown tens of lines earlier. Measured on ``4082ce3`` with
+    ``--budget 24`` (``cache/w8/repro_prefix.log``): ``test_static_checks 17 pass 1 fail`` and
+    ``test_cli_empty_session 13 pass 2 error`` on screen, headline
+    ``TOTAL 4 pass, 0 fail, 0 error, 0 skip in 28.76s of the 24s budget``, exit 3.
+
+    So the accumulator is passed in, and each outcome is appended *before* the clock is consulted.
+    Where the run stops is unchanged: the guard still ends it in the same iteration it trips, so a
+    truncated run's seconds stay comparable with the ones this loop replaced. The raise is
+    re-raised on purpose -- the caller keeps its exit code 3, its trip-time witness sample and its
+    refusal to record a tier it did not finish; all that changes is that it catches into a list
+    that is no longer empty.
+    """
+    ok = True
+    names = [name for name, _suite in suites]
+    for index, (name, suite) in enumerate(suites):
+        if budget.exceeded():
+            strand(results, names[index:])
+            raise harness.BudgetExceeded(
+                "%s budget %.1fs exceeded before suite %s" % (budget.label, budget.limit, name)
+            )
+        #: No budget argument, deliberately: ``harness.run_suite`` uses it for nothing but the
+        #: trailing check that raises away the outcome it has just built. The check belongs here,
+        #: after the outcome is safe in ``results``. Child processes are unaffected -- the budget
+        #: is never threaded through the collector, ``CliProcess`` takes its own argument.
+        outcome = harness.run_suite(name, suite)
+        results.append(outcome)
+        ok = ok and outcome.ok
+        stream.write(
+            "  suite %-26s %7.0f ms   %d pass  %d fail  %d error  %d skip\n"
+            % (name, outcome.elapsed, outcome.passed, outcome.failed, outcome.errored, outcome.skipped)
+        )
+        for note in outcome.notes:
+            stream.write("      %s\n" % note)
+        if budget.exceeded():
+            strand(results, names[index + 1:])
+            raise harness.BudgetExceeded(
+                "%s budget %.1fs exceeded while running suite %s" % (budget.label, budget.limit, name)
+            )
+    return ok
+
+
+def verdict_lines(
+    counts: Dict[str, int],
+    blocked_count: int,
+    results: Sequence[harness.SuiteResult],
+    budget: harness.Budget,
+    total_ms: float,
+    stopped: str = "",
+) -> List[str]:
+    """The lines that close a run, worded no better than the rows that earned them.
+
+    A run that got through every suite prints the delivered number. A run that was stopped prints
+    a refusal first -- how it stopped, which suites never started, and the observed counts labelled
+    as observations -- because a pass count from a prefix of the tier is not a verdict about the
+    tier, and it certainly is not one when the same run already saw a failure.
+    """
+    ran = [outcome for outcome in results if not getattr(outcome, "unrun", False)]
+    unrun = [outcome.name for outcome in results if getattr(outcome, "unrun", False)]
+    total = (
+        "\n  TOTAL %d pass, %d fail, %d error, %d skip (%d blocked) in %.2fs of the %.0fs budget\n"
+        % (
+            counts.get("PASS", 0),
+            counts.get("FAIL", 0),
+            counts.get("ERROR", 0),
+            counts.get("SKIP", 0),
+            blocked_count,
+            total_ms / 1000.0,
+            budget.limit,
+        )
+    )
+    if not stopped:
+        return [total]
+    observed = counts.get("FAIL", 0) + counts.get("ERROR", 0)
+    lines = [
+        "\n  NOT A VERDICT: this run was stopped, so it does not answer for the tier (%s)\n" % stopped,
+        "    it ran %d of %d suites; %d never started%s\n"
+        % (
+            len(ran),
+            len(results),
+            len(unrun),
+            ": " + ", ".join(unrun) if unrun else " (the stop happened inside the last suite)",
+        ),
+    ]
+    if observed:
+        lines.append(
+            "    and it observed %d failure%s and %d error%s before it stopped, which are facts of this "
+            "tree and not of the truncation\n"
+            % (counts.get("FAIL", 0), "" if counts.get("FAIL", 0) == 1 else "s", counts.get("ERROR", 0),
+               "" if counts.get("ERROR", 0) == 1 else "s")
+        )
+    lines.append(total.replace("  TOTAL ", "  TOTAL (observed, not a verdict) ", 1))
+    return lines
+
+
+# -----------------------------------------------------------------------------
+# main
+# -----------------------------------------------------------------------------
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
@@ -1186,10 +1322,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     results: List[harness.SuiteResult] = []
     ok = True
     exceeded = False
+    stopped = ""
     try:
-        results, ok = harness.run_suites(suites, budget, stream)
+        ok = run_suites(suites, budget, stream, results)
     except harness.BudgetExceeded as exc:
         exceeded = True
+        stopped = str(exc)
         stream.write("\n  BUDGET EXCEEDED: %s\n" % exc)
         #: Contract 10.31: the trip is the moment a second reading matters most, because it says
         #: what the desktop was doing when the guard stopped the work.  It is sampled here, at
@@ -1199,6 +1337,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except Exception as exc:  # pragma: no cover - harness itself broke
         stream.write("\n  HARNESS ERROR: %s: %s\n" % (type(exc).__name__, exc))
         traceback.print_exc(file=stream)
+        #: The same rule as the guard path, and for the same reason: an abort may not leave a
+        #: better story than the rows already collected. This run observed whatever it observed,
+        #: and the suites it never reached have to be named before exit code 2 is returned.
+        broken_rows = harness.summary_rows(results) + step_rows
+        for line in verdict_lines(
+            harness.count_statuses(broken_rows),
+            len(harness.count_blocked(broken_rows)),
+            results,
+            budget,
+            budget.elapsed() * 1000.0,
+            "the harness raised %s: %s" % (type(exc).__name__, exc),
+        ):
+            stream.write(line)
         return EXIT_HARNESS
 
     if paths and args.demo and not exceeded:
@@ -1228,7 +1379,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "%d" % outcome.errored,
                 "%d" % outcome.skipped,
                 "%.0f" % outcome.elapsed,
-                "ok" if outcome.ok else "FAILED",
+                #: "ok" for a suite that never ran would be the same lie as "0 fail", one table
+                #: earlier, so an empty suite is named as empty instead of counted as clean.
+                "not run" if getattr(outcome, "unrun", False) else ("ok" if outcome.ok else "FAILED"),
             ]
             for outcome in results
         ]
@@ -1259,18 +1412,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         #: Contract 10.31: the pair is two readings of one workload, taken before the first case
         #: and after the last one.  A run stopped by the guard already sampled at the trip.
         witness_end = harness.load_witness()
-    stream.write(
-        "\n  TOTAL %d pass, %d fail, %d error, %d skip (%d blocked) in %.2fs of the %.0fs budget\n"
-        % (
-            counts.get("PASS", 0),
-            counts.get("FAIL", 0),
-            counts.get("ERROR", 0),
-            counts.get("SKIP", 0),
-            len(blocked),
-            total_ms / 1000.0,
-            budget.limit,
-        )
-    )
+    #: The conclusion, and on an abort it is a refusal rather than a count. See ``verdict_lines``.
+    for line in verdict_lines(counts, len(blocked), results, budget, total_ms, stopped):
+        stream.write(line)
     stream.write("  %s\n" % harness.describe_witness(witness_end, label=end_label))
     stream.write("  %s\n" % harness.witness_pair_note(witness, witness_end))
     if over_guard:
@@ -1327,6 +1471,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.json:
         payload = {
             "ok": bool(ok and not exceeded and not verdict["blocks_green"]),
+            #: A consumer that reads the json instead of the text gets the same refusal: the run
+            #: that was stopped is not a verdict, and which suites are missing is stated, not left
+            #: to be inferred from a shorter list.
+            "stopped": stopped,
+            "verdict": "not a verdict" if stopped else "verdict",
+            "unrun_suites": [outcome.name for outcome in results if getattr(outcome, "unrun", False)],
             "total_ms": round(total_ms, 1),
             "budget_s": budget.limit,
             "witness": witness,
@@ -1348,6 +1498,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "failed": outcome.failed,
                     "errored": outcome.errored,
                     "skipped": outcome.skipped,
+                    "unrun": bool(getattr(outcome, "unrun", False)),
                     "notes": outcome.notes,
                 }
                 for outcome in results
