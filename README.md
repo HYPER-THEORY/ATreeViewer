@@ -408,7 +408,7 @@ that drifts from the data fails the build. The table below is generated from tha
 
 The delivered run is the default tier: `python tests/selftest.py` against the 50 s guard is the number
 this repository is held to, and on `4082ce3` it is neither green nor finished -- the delivered command
-stopped at 61.45 s with exit 3, finished runs of it cost 54.19, 60.85 and 61.55 s with 1 fail, and one finished run with a real Qt window cost 78.13 s with 17 fails, so contract 10.94 is the reading rule and `docs/review/w6_budget_position.md` section 11 the measurements. `--quick` drops the shipped
+stopped at 61.45 s with exit 3, finished runs of it cost 54.19, 60.85 and 61.55 s with 1 fail, and one finished run with a real Qt window cost 78.13 s with 17 fails, so contract 10.94 is the reading rule and this sentence the surviving record, because the dated run log that held those measurements was retired by the docs prune in `56b44a5`. `--quick` drops the shipped
 assets, `--full` adds the extra tier back, and the summary prints which cases the default excludes and their cost.
 `tier` names the run this row's proof needs: `delivered` means every case the row cites
 runs inside the delivered self test, and a row that also leans on cases only `--full` runs
@@ -1429,7 +1429,7 @@ above requirement 8.2's 60 s and is not the number 8.2 asks about: 8.2 and 10.16
 default invocation.
 The margin arithmetic in this subsection is phase-15 history at the 45 s guard, and two of its sentences
 take a stopped run's seconds as a finished cost; contract 10.94 is the rule that makes that reading invalid,
-and `docs/review/w6_budget_position.md` section 11 carries the round-7 finished runs of the same tier.
+and 10.94's own tables carry the round-7 finished runs of that tier; the dated log that held them is retired.
 Contract 10.8's rule for a member is unchanged: the group that grows past its figure trims setup and
 child process cost, not assertions, and says so in the report, and nobody spends the freed seconds
 on more child processes.
