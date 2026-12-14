@@ -4555,9 +4555,9 @@ class TestHierarchyOutline(unittest.TestCase):
         The count is a coverage count (ruling 10.46), not an exact-color one: a row of text is
         mostly the ink mixed with the row, and how much of it lands exactly on ``fg`` is the
         rasterizer's hinting choice.  Measured on one row of the outliner, the exact-color count is
-        28 on a Windows desktop and 41 under the offscreen plugin -- the same glyphs, the same
-        logical grid, different hinting -- while the coverage count the phrase "painted no text at
-        all" asks for is well clear of the floor on both.
+        28 on a Windows desktop and 198 under the offscreen plugin -- the same glyphs on the same
+        logical grid, counted at different hinting -- while the coverage count the phrase "painted no
+        text at all" asks for is 392 there and 375 here, well clear of the floor on both.
         """
         probe = _GrabProbe(self.view.viewport(), self.view.visualRect(
             self.model.index_for_row(self._row(0))))
@@ -9788,6 +9788,75 @@ class TestInteractiveFrameEvidence(unittest.TestCase):
         self.assertEqual(renderer.read_count, 3, renderer.read_count)
         tab.dispose()
         self.assertIsNone(tab._readback_memo, "a disposed tab still holds a frame")
+
+
+class TestProbeGrid(unittest.TestCase):
+    """The instruments are measured too, so a green pixel ruling means what it claims.
+
+    Every ink ruling in this file is taken through :func:`_logical_surface` and
+    :func:`_logical_image`, both of which convert.  A probe that answered in device pixels would not
+    fail loudly: it would report twice the rows and half the runs, and the shape assertions written
+    against the logical grid would start measuring a picture that no ruling describes.  These two
+    cases pin the unit of the ruler rather than the thing it measures.
+    """
+
+    def setUp(self):
+        self.app = _app()
+
+    def test_a_widget_probe_answers_the_grid_the_widget_was_laid_out_on(self):
+        """40x24 logical is 40x24 to the probe, and a rectangle of it is that rectangle.
+
+        A child at a fixed geometry, because that is what every ruling here measures -- a
+        viewport, a button, a combo -- and a top-level window is not the same object: the window
+        manager hands a shown bare ``QWidget`` its own minimum width (measured 121 px for a widget
+        asked to be 40), so the number asserted would be the platform's floor rather than the grid.
+        ``QWidget.grab()`` is asked for alongside, because on a screen whose ratio is not one the
+        two differ by that factor -- and that difference is the whole reason the probe does not use
+        the grab.  Where the platform answers ratio 1.0 the pair coincides, which is asserted
+        rather than assumed so the case still reports something honest on a plain display.
+        """
+        host = QWidget()
+        child = QWidget(host)
+        self.addCleanup(_destroy, child, host)
+        child.setGeometry(6, 4, 40, 24)
+        host.resize(240, 160)
+        host.show()
+        _pump(2)
+        probe = _GrabProbe(child)
+        self.assertEqual((probe.width, probe.height), (40, 24), probe.summary("ink"))
+        sub = _GrabProbe(child, QRect(2, 2, 20, 12))
+        self.assertEqual((sub.width, sub.height), (20, 12), sub.summary("ink"))
+        raw = child.grab()
+        ratio = float(child.devicePixelRatioF())
+        if ratio > 1.0 + 1e-9:
+            self.assertGreater(raw.width(), probe.width,
+                               "ratio %s grab came back at the logical width" % ratio)
+        else:
+            self.assertEqual(raw.width(), probe.width, (raw.width(), ratio))
+
+    def test_an_image_probe_untags_a_ratio_and_leaves_a_plain_image_alone(self):
+        """A device-pixel-tagged image is brought to the grid; a ratio 1.0 image is untouched.
+
+        :func:`_logical_image` is the only conversion available for a pixmap that is already
+        painted, and it rounds: 24 device pixels at ratio 1.75 answer 14 logical ones, and the
+        image keeps a ratio of 1.0 afterwards so nothing downstream scales it a second time.  An
+        image already on the grid is returned as it came -- the icons in this suite are drawn at
+        ratio 1.0, and a conversion that resized them would make every glyph measurement wrong in
+        the same direction on one platform only.
+        """
+        tagged = QImage(24, 24, QImage.Format_ARGB32_Premultiplied)
+        tagged.fill(QColor("#20242a"))
+        tagged.setDevicePixelRatio(1.75)
+        moved = _logical_image(tagged)
+        self.assertEqual((moved.width(), moved.height()), (14, 14), (moved.width(), moved.height()))
+        self.assertAlmostEqual(float(moved.devicePixelRatio()), 1.0, places=6)
+        flat = QImage(14, 14, QImage.Format_ARGB32_Premultiplied)
+        flat.fill(QColor("#20242a"))
+        kept = _logical_image(flat)
+        self.assertEqual((kept.width(), kept.height()), (14, 14), (kept.width(), kept.height()))
+        self.assertAlmostEqual(float(kept.devicePixelRatio()), 1.0, places=6)
+        probe = _GrabProbe.from_pixmap(tagged)
+        self.assertEqual((probe.width, probe.height), (14, 14), probe.summary("ink"))
 
 
 class _TimedResult(unittest.TextTestResult):
