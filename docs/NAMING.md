@@ -459,12 +459,12 @@ new spellings. Measured, the set is small and it is fully enumerated here -- the
 found 3 hits on 2 lines, and the tree holds 47 `first_of`/`facade_value` lines (facade
 24, `viewport_tab.py` 20, `main_window.py` 3, two of them the definitions), so this was a 2 line change:
 
-* landed at `atreeviewer/ui/facade.py:representation_space` (def `:1072`, tuple `:1082`):
+* landed at `atreeviewer/ui/facade.py:representation_space` (def `:1079`, tuple `:1089`):
   the tuple is `("space",)` alone, and a retired *value* is reported rather than translated
-  (`facade.py:RETIRED_ROW_VALUES` `:692-694`), so a `part` row answers `""` with one note.
-* the old `facade.py:2949` line is `node_info` `:3424`, kept its shape: `_positive(first_of(row,`
+  (`facade.py:RETIRED_ROW_VALUES` `:696-698`), so a `part` row answers `""` with one note.
+* the old `facade.py:2949` line (older tree) is `node_info` `:3433`, kept its shape: `_positive(first_of(row,`
   ("mesh_representation",), None))` under the new key (B08).  The synthesised `part` key is
-  gone (B07) and its spelling now lives only in the refusal table, at `:671` and `:682`.
+  gone (B07) and its spelling now lives only in the refusal table, at `:678` and `:681`.
 
 Out of scope for the same reason `("node", "id")`, `("leaf", "is_leaf")`,
 `("name", "material")` and `("debug_layers_offered", "debug_layers")` are out of scope:
@@ -1398,7 +1398,7 @@ function-locals and projection columns only.  Re-read at `93b3663`: that is what
 | --- | --- | --- | --- |
 | A95 | `pack_draw_params(..., rep_index=-1)` | `representation_index: int = -1`, `geometry.py:878` | a public keyword argument is canonical by 1.4; one vocabulary across controller -> facade -> packer -> shader |
 | A113 | `rep_index: i32` in `common.wgsl` | `representation_index: i32,  // lane 29`, `common.wgsl:84` | a struct field is canonical by 1.4; the lane number and order are untouched |
-| A104 | `_representation_kind(row, rep_index)` | `_representation_kind(row, representation_index)`, `facade.py:_representation_kind` (`:3873`) | same rule; the call site `_chosen_entry` `:3466` passes the canonical name |
+| A104 | `_representation_kind(row, rep_index)` | `_representation_kind(row, representation_index)`, `facade.py:_representation_kind` (`:3882`) | same rule; the call site `_chosen_entry` `:3475` passes the canonical name |
 | A119 | `world_positions(rep_index)` | `world_positions(representation_index)`, `fixtures/synth_atree.py:world_positions` `:2312` | a method parameter is canonical by 1.4 |
 | A105 / B28 | bundle keys `rep_index`, `reps_own` | as proposed, `facade.py:HIERARCHY_BUNDLE_KEYS` `:1257-1282` | these are projection columns, which 1.4 puts in the short register, and the row is also where `rep_kind` lives |
 | D15 | shader comments and the `common.wgsl` field list | as proposed | comment text only; no lane, binding or buffer size moved |
@@ -1442,7 +1442,8 @@ case that pins it (42 cases now, from the 28 round 2 ended with).
    rename; a use-before-store site is reported rather than renamed, because inventing a
    binding is how a rename produces an `AttributeError` three layers away.
 10. G5-style prose guard: "the part 10.55 withdraws" is a ruling citation, and both
-    spellings on one line are intentional in the retirement tables (`tools/_rename.py:2237`, with `:1601`).
+    spellings on one line are intentional in the refusal tables, which `tools/_rename.py:REFUSAL_TARGET`
+    (`:306`) exempts by name -- `atreeviewer/cli/protocol.py:RETIRED_WIRE_KEYS` (`:200`) is one of them.
 
 ### 9.6 The gates re-measured on the delivery
 

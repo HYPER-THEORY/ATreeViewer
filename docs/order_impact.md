@@ -321,7 +321,7 @@ the brick offset rule is at `core/resource.py:615-626`, and `_fill_voxel_space` 
 
 ### R9. UI text, menus and the pick list order -- landed, and the stand-ins are retired
 `ui/hierarchy_outline.py:2139-2191` (`build_representation_menu`), reached through
-`representations_of` `:1922` and `facade.representation_items` `facade.py:1021-1051`.
+`representations_of` `:1922` and `facade.representation_items` `facade.py:1039-1069`.
 
 * dev7's worry was that the menu listed rows in list order with no sort of its own, so a
   reader going top-to-bottom would flip ends with the stored order. It no longer does: the key applies at `:2171`
@@ -332,47 +332,47 @@ the brick offset rule is at `core/resource.py:615-626`, and `_fill_voxel_space` 
   number, sorts after every LOD and keeps its relative order, because `sorted` is stable.
 * The label string is unchanged byte for byte; only what its integer means moved. That is the
   ruling NAMING.md Q9 asked for, and the menu never counts positions to build one.
-* `representation_items` stopped stamping `index` with the list position (`facade.py:1047-1050`
+* `representation_items` stopped stamping `index` with the list position (`facade.py:1065-1068`
   records the reason): after the flip that key read as "the LOD number" and is not, because the
-  mesh row sits in the same list. `facade.py:2379` and `:2388` still stamp `index`, but for material rows.
+  mesh row sits in the same list. `facade.py:2426` and `:2435` still stamp `index`, but for material rows.
 * All three list-end stand-ins are gone. `ui/facade.py:default_representation` answers `None` and
-  reports (`:880`, note at `:886`); `ControllerBridge.default_representation` (def `:3483`)
+  reports (`:880`, note at `:886`); `ControllerBridge.default_representation` (def `:3492`)
   reads the door plus `chosen_representation` instead of falling to `entries[0]`.
 * The badge is representation-based (`hierarchy_outline.py:417-420`: `"vox {0}"` and
   `"mesh {0}"` of `representation_index`), so it never named a ladder end and is order blind.
   Nothing in this item waits on code; R7 closed the degraded half in `cli/_fallback.py`.
 
 ### R10. The in-process fake tree follows the new rule and records it in comments
-`ui/facade.py:FakeController._voxel_reps` (`:2502-2555`, fine-to-coarse note `:2510-2516`,
-`for rank in range(levels)` with a rising error at `:2523-2525`, `"lod_index": rank` at
-`:2535`) and `ui/facade.py:FakeController.default_representation`.
+`ui/facade.py:FakeController._voxel_reps` (`:2509-2564`, fine-to-coarse note `:2517-2525`,
+`for lod_index in range(levels)` with a rising error at `:2532-2534`, `"lod_index": lod_index` at
+`:2544`) and `ui/facade.py:FakeController.default_representation`.
 
 * dev7's warning comment -- "every consumer that trusts section 3 ... takes the list end for the
   finest level and draws the coarsest one" -- was the clearest statement of the hazard in the
   repository. The fake now writes the stored direction, so the hazard moved to any test that
   still hard-codes the old reading, which is R11's list.
 * `default_representation` no longer picks an end of the list: a branch goes through
-  `coarsest_voxel` (`:2678`), a meshless leaf through `finest_voxel` (`:2683`), and a row set
+  `coarsest_voxel` (`:2727`), a meshless leaf through `finest_voxel` (`:2732`), and a row set
   that states no error is answered only by `sole_row` when it holds exactly one candidate.
   The three branches match the owner's, which is what CONTRACT 10.2 asks of a stand-in.
 * Still worth adding here, and not open in the product: mirror R8's tie shape (one duplicated
   coarsest value) so the UI exercises the shape the shipped assets have. Internal nodes keep
-  more than one level on purpose (`:2479-2482`) -- every internal node of all four files
+  more than one level on purpose (levels at `:2510`, comment `:2528-2531`) -- every internal node of all four files
   carries exactly one -- which is why the coarsest branch is only ever exercised by this fake.
 
 ### R11. Tests that assert the retired direction, or that will pass for the wrong reason
 Full list in section 4. Two deserve a call-out here.
 
 * Loud, and three of the four are inverted rather than deleted:
-  `tests/test_cli_end_to_end.py:1355` reads "voxel levels must be listed fine to
+  `tests/test_cli_end_to_end.py:1381` reads "voxel levels must be listed fine to
   coarse", `tests/test_core_format.py:1755` asserts that direction per node, and
   `tests/test_format_synthetic.py:420-432` replaced a set-vs-own-sort check with one.
-* **Quiet, and one of the two is now a real guard**: `tests/test_cli_end_to_end.py:2773-2774`
-  asserts `reps[-1]["kind"] == "mesh"` and `reps[0]["kind"] == "voxel"`, which hold under
+* **Quiet, and one of the two is now a real guard**: `tests/test_cli_end_to_end.py:2763-2765`
+  asserts `kinds[-1] == "mesh"` and refuses a second mesh row, which hold under
   either direction, so that pair proves nothing about order. What dev7 called a tautology
-is a check now: `:2752` compares the reader's levels against the `stored` slice of the
-id array and `:2753` against `sorted(stored)`, and no `rep.cluster` read survives in the
-file, because A11 landed. The fallback-sort pin is gone too: `:1183-1186` is the new one.
+is a check now: `:2778` compares the reader's levels against the `stored` slice of the
+id array and `:2779` against `sorted(stored)`, and no `rep.cluster` read survives in the
+file, because A11 landed. The fallback-sort pin is gone too: `test_the_fallback_never_replaces_the_default_reader` `:4621` is the new one.
 
 ### R12. The fixture corpus now writes an **ascending** span, which was the gate's blocker
 `tests/fixtures/synth_assets.py:294-298` builds `branch_levels` as `[0.125, 0.25, 0.5]` and
@@ -535,7 +535,7 @@ routes the question here at its D02 and Q9): "LOD n" is a **rank in the stored
 order**, so `RepresentationId` deserves an explicit integer field rather than
 leaving the number only inside the label string. That landed halfway: the rank is
 published at the UI boundary by `lod_index_of` and `fill_lod_indices`
-(`ui/facade.py:lod_index_of` `:891`, `fill_lod_indices` `:917`); 10.83 keeps `lod_index` (0 = finest).
+(`ui/facade.py:lod_index_of` `:895`, `fill_lod_indices` `:921`); 10.83 keeps `lod_index` (0 = finest).
 It is still absent from a CLI reply, where only `index` -- the list place that
 `pick <number>` resolves -- is published, so the second half of R1 is open.
 
@@ -589,7 +589,7 @@ coarsest error. Status: the rule is implemented at `core/model.py:76-133` and
 **10.81 -- No positional read of a representation list survives in `atreeviewer/`.**
 `reps[0]`, `reps[-1]` and `index == len(reps) - 1` are banned outside the two named
 helpers of 10.80. Status: every stand-in is gone -- `ui/facade.py:default_representation` answers
-None at `:880`, `representations` (`:3444`) reports, `representation_items` stopped inventing `index`,
+None at `:880`, `representations` (`:3453`) reports, `representation_items` stopped inventing `index`,
 and the last positional read, `_fallback.py`'s sort, is the one R7 item that has since landed.
 
 **10.82 -- A decreasing ladder is corrupt, a tied ladder is not.** The reader

@@ -658,7 +658,8 @@ window that moved at a walk: the reading was true of the draw call and false of 
 
 All three now carry one number: the end to end wall clock of the frame this controller produced, timed
 from the moment the frame is asked for (`controller.py:3417`, `:3454`).
-`tests/test_cli_end_to_end.py:3678` still pins `last_frame_ms() == payload["ms"]`, so the HUD and the
+`tests/test_cli_end_to_end.py:test_frame_surface_reports_measured_numbers` (assert `:3701`) still pins
+`last_frame_ms() == payload["ms"]`, so the HUD and the
 wire cannot drift apart, and `test_cli_empty_session.py:707` still pins it above zero for a presented
 frame.
 

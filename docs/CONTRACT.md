@@ -1350,11 +1350,11 @@ was not in it.
 
 Verified on the merged tree by my own runs, not dev4's report. `ACCEPTANCE_IN_FLIGHT`
 is `{}`, and the closure text that replaced the two refusals was checked citation by
-citation: every test name the map and README now point at resolves to a live method
-(`GuiLinkageTest.test_offscreen_window_starts_loads_and_closes` at
-`tests/test_cli_end_to_end.py:3520`, class at `:3221`;
+citation: every test name the map and README now point at resolves to a live method (numbers refreshed
+to `e11385d`, verified on `4d92264`): `GuiLinkageTest.test_offscreen_window_starts_loads_and_closes` at
+`tests/test_cli_end_to_end.py:5798`, class at `:5504`;
 `TestRealAssetLaunch.test_an_untouched_window_reads_as_an_empty_session` at
-`tests/test_ui_app.py:1734`;
+`tests/test_ui_app.py:2172`, class at `:1662`;
 `TestCanvasLifetimeProbe.test_offscreen_launch_with_canvas_exits_clean` at `:5417`;
 the four `test_cli_empty_session` / `test_render_channels` / `PixelEvidenceTest` cases
 named in the comment). Every frame id in `REQUIREMENT_FRAMES` exists in
@@ -1380,14 +1380,14 @@ Three of the four points dev4 raised are ruled here:
 * The matrix's `test that runs it` column keeps its CLI-verb scope and 10.21 is not
   amended. The column means "the cases that actually drive the CLI verbs this row
   claims", and `test_a_mapped_verb_is_actually_sent_where_the_row_points`
-  (`tests/test_static_rules.py:640`) is what stops it becoming decoration. ui-side
+  (`tests/test_static_rules.py:731`) is what stops it becoming decoration. ui-side
   proof for a row lives in `REQUIREMENT_GAPS` and the README bullets under the table,
   where rows 1 and 4.3 now carry it verbatim. Widening the column would force the
   static rule to assert less, and that trade is not worth one tidy cell.
 
 The fourth point is a product defect and it is dev3's, so it is dispatched rather than
 argued. `TestHudReadoutMask.test_the_band_covers_the_ink_the_readout_actually_paints`
-(`tests/test_ui_docks.py:3297`, added in dev3's `165e7c5`) failed on 1 of dev4's 6
+(`tests/test_ui_docks.py:5684`, added in dev3's `165e7c5`) failed on 1 of dev4's 6
 delivered-tier runs with `AssertionError: 0 not greater than 40 : nothing was printed
 where the readout should be`. My sample on `4d92264`: six full delivered-tier runs green
 (754 pass / 0 fail / 0 error / 7 skip at 36.62, 37.42, 35.93, 34.77, 39.11 and 38.25 s,
@@ -6307,7 +6307,7 @@ it is what changed the shape of this ruling: `facade.ControllerBridge.add_select
 (`facade.py:2938`) has **no caller anywhere in `atreeviewer`** -- the AST walk in the new
 `TestModuleHygiene` case proves it -- because the outliner pushes its rows and reads them back from its
 own model, which is 10.42's one-way door.  So the honest fix is not a longer whitelist.  One name,
-`facade.SELECTION_EVENT` (`facade.py:3211`), now says which channel the bridge forwards, and it is the
+`facade.SELECTION_EVENT` (`facade.py:3260`), now says which channel the bridge forwards, and it is the
 name `HeadlessController.notify` already routes into `_selection_listeners` (`controller.py:837`,
 `:846`); the pairing is pinned by `test_the_ui_forwards_the_event_the_controller_publishes`, because
 `atreeviewer/ui/facade.py` imports nothing from `atreeviewer.cli` -- module scope or otherwise -- and
@@ -6333,7 +6333,7 @@ missing `voxel_grid_hint`.  Section 4 now lists six and names the ruling that fr
 
 **The gate.**  Thirteen new cases and one rewrite, and each behavior above has one on the real controller
 rather than on the stand-in, because 10.70's diagnosis still holds: `facade.py:FakeController.choose`
-at `:2835` answers `ref is None` (`:2847`) by calling `default_representation` and counts
+at `:2844` answers `ref is None` (`:2856`) by calling `default_representation` and counts
 `set_selection` calls, so it has always behaved the way the product was documented to.  That is why the
 UI case `test_the_controller_default_entry_gives_the_default_back` fails on HEAD only on its status line
 (`representation None` where the restored representation belongs, `hierarchy_outline.py:1872`) and why the
@@ -6439,7 +6439,7 @@ empty note means the archive was applied as written.  This is 10.71's rule -- a 
 was taken -- read at the one seam where a fallback had been made of geometry instead of a value.
 
 **The writers.**  Those four sites now pass a scratch store (`tests/test_ui_app.py:1225`, `:1882`,
-`:4482`, `tests/test_cli_end_to_end.py:4395`), so the suite cannot leave a window nobody opened in
+`:4482`, `tests/test_cli_end_to_end.py:4991`), so the suite cannot leave a window nobody opened in
 somebody's arrangement.  `TestProcessExitCodes` still writes the real keys and is left that way on
 purpose: it launches the product in a child through `run_gui`, the product owns that store, and what it
 archives is a complete self-consistent window.  Keeping a person's arrangement out of the test run
@@ -6590,7 +6590,7 @@ wants the row the user chose reads the recorded representation id.
 **The inventory this ruling named, and where each read stands now.**  Eight reads and two
 comments on the tree this section was cut at; the merged tree answers every one of them:
 
-| site as named | the merged tree |
+| site as named (older tree) | the merged tree |
 |------|------|
 | `atreeviewer/core/resource.py:344` | was `return reps[0]`; now `default_representation` takes `coarsest_voxel(reps)` at `:357` |
 | `atreeviewer/core/resource.py:348` | was `return reps[-1]`; now the same method returns `finest_voxel(reps)` at `:365` |
@@ -6598,14 +6598,14 @@ comments on the tree this section was cut at; the merged tree answers every one 
 | `atreeviewer/cli/controller.py:1125` | was `picked = reps[0]`, the branch rule; now `_coarsest_voxel(reps, index)` in `default_representation` |
 | `atreeviewer/cli/controller.py:1129` | was `picked = reps[-1]`, the finest; now `_finest_voxel(reps, index)` in the same method |
 | `atreeviewer/cli/controller.py:1154` | was `return reps[-1]` with no default match; now `_finest_voxel(reps, int(node))` in `_match_representation` |
-| `atreeviewer/ui/facade.py:2266` | was `return dict(rows[0])`; now `coarsest_voxel(voxels)` in `FakeController.default_representation` at `:2718` |
-| `atreeviewer/ui/facade.py:2270` | was `return dict(rows[-1])`; now `finest_voxel(voxels)` in the same method at `:2723` |
+| `atreeviewer/ui/facade.py:2266` | was `return dict(rows[0])`; now `coarsest_voxel(voxels)` in `FakeController.default_representation` at `:2727` |
+| `atreeviewer/ui/facade.py:2270` | was `return dict(rows[-1])`; now `finest_voxel(voxels)` in the same method at `:2732` |
 | `atreeviewer/cli/controller.py:1118-1119` | comment gone; `default_representation` states the value rule at `:1560-1564` |
 | `atreeviewer/cli/_fallback.py:1082-1083` | comment gone; `_fallback.py:representations` at `:1357` states the order it walks |
 
-**What replaces the stand-ins.**  `atreeviewer/ui/facade.py:2678` and `:2683` answer a
-session that has no pick and no default by value, through `coarsest_voxel` and
-`finest_voxel` with `sole_row` (`:1016`) behind them; `dict_rows[0]` is a comment at `:860`.  A node
+**What replaces the stand-ins.**  `atreeviewer/ui/facade.py:FakeController.default_representation`
+(`:2709`) answers a session that has no pick and no default by value, through `coarsest_voxel` (`:1007`) and
+`finest_voxel` (`:1015`) with `sole_row` (`:1023`) behind them; `dict_rows[0]` is a comment at `:864`.  A node
 whose representation the session cannot resolve reports that it cannot resolve it, per 10.71's
 rule that a value the asset never stated is reported as unstated: the answer is `None` plus a
 note, and the draw set skips the node, which is the shape 10.42 already gives a node that is on
@@ -6623,7 +6623,7 @@ source-shaped rules, that fails on any banned form whose receiver names a repres
 (`reps`, or `entries`/`rows` produced by a `representations` boundary) outside the two helpers.
 It is paired with the fixture rule of 10.80, and the same file gates the degraded branch as
 an assertion today: `test_the_degraded_lod_rule_still_picks_the_finest_voxel_for_a_meshless_leaf`
-(`tests/test_static_rules.py:1190`) fails if a meshless leaf stops answering with the least
+(`tests/test_static_rules.py:1220`) fails if a meshless leaf stops answering with the least
 `lod_error` voxel row, which is the case that had to move with the sort.
 
 **What landed of this.**  dev1's two helpers exist and every read in the table above was
