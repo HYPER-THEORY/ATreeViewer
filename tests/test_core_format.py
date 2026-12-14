@@ -2338,10 +2338,10 @@ class SyntheticHierarchyTest(unittest.TestCase):
                     "%s node %d levels are not fine to coarse: %s"
                     % (res, node, errors),
                 )
-                for rank, rep in enumerate(voxels):
+                for lod_index, rep in enumerate(voxels):
                     self.assertEqual(
                         rep.label,
-                        "node %d voxel LOD %d (%.4f)" % (node, rank, rep.lod_error),
+                        "node %d voxel LOD %d (%.4f)" % (node, lod_index, rep.lod_error),
                     )
                     self.assertEqual(
                         rep.lod_error, float(rep_rows(res)["lod_error"][row_of(rep)])
