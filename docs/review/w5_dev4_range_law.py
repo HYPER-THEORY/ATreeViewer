@@ -1,16 +1,30 @@
 """Round-6 / S5-D1 task 2: is ``material_ranges`` two rows per representation a bake law?
 
 The header counts say ``material_ranges`` is exactly ``2 * representations`` on all four shipped
-assets (2472/1236, 1684/842, 1274/637, 330/165), while a fixture replica of the same layout writes
-1266/872/648/176.  One number per representation row settles which of the two is the rule: the
-``num_material_ranges`` column of ``PackedCluster`` (docs/FORMAT.md, offset 16) is read for every
-row of every representation table, in both the shipped files and the replicas, by the same code.
+assets (2472/1236, 1684/842, 1274/637, 330/165).  One number per representation row settles
+whether that arithmetic is the rule: the ``num_material_ranges`` column of ``PackedCluster``
+(docs/FORMAT.md, offset 16) is read for every row of every representation table, in both the
+shipped files and the replicas, by the same code.
 
-usage: py -X utf8 cache/dev4_w6_range_law.py
+This file was recovered from round 6 scratch into ``docs/review/``, where it had to be re-wired
+before it could run: it imported a sibling module that is not tracked and read its assets and
+replicas from two absolute paths, one of which named a machine.  Both now come from
+``w5_dev4_census``, which resolves them the way ``tests/fixtures/synth_atree`` does.
+
+History the numbers in ``w5_dev4_range_law.txt`` carry: the first run of this probe, on round 5,
+found the fixture replica at 1266/872/648/176 ranges -- 97.7 per cent of tier A rows took a one
+range path, because the writer cycled materials down a row.  The round 6 change to
+``tests/fixtures/synth_assets.py`` (branch ``dev/4-w7``, merged into ``main``) made the bake rows
+obey the shipped law, so a run today prints ``hist={2: rows}`` for the replica too.  See
+``docs/review/w6_fixture_shape.md`` sections 2 and 3, and ``w8_dev4_paths.md`` for the side by side
+re-run of this probe before and after that change.
+
+usage: py -X utf8 docs/review/w5_dev4_range_law.py [--assets DIR]
 """
 from __future__ import annotations
 
 import collections
+import os
 import pathlib
 import struct
 import sys
@@ -18,10 +32,16 @@ import sys
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from dev4_w6_census import measure  # noqa: E402
+from w5_dev4_census import (  # noqa: E402
+    TIERS,
+    assets_dir,
+    measure,
+    relative,
+    replica_path,
+    scratch_dir,
+)
 
-INV = 0xFFFFFFFF
-ASSETS = pathlib.Path("C:/Users/hyper/Desktop/Projects/PerLeafLab/ATreeViewer/assets/yoshino_cherry_01")
+PROBE = "docs/review/w5_dev4_range_law.py"
 
 
 def histogram(path):
@@ -38,7 +58,7 @@ def histogram(path):
         # why the same reader code has to branch here instead of assuming the shipped frame
         blob = raw[168:]
     # table starts are cumulative in header order; reconstruct from the element sizes
-    from dev4_w6_census import SLOTS
+    from w5_dev4_census import SLOTS
 
     off, cursor = {}, 0
     for name, stride in SLOTS:
@@ -60,13 +80,23 @@ def histogram(path):
     for (f0, n0), (f1, _n1) in zip(ordered, ordered[1:]):
         if f0 + n0 != f1:
             gaps += 1
+    rng_lo, rng_hi = off["material_ranges"], off["material_ranges"] + counts["material_ranges"] * 12
+    assert 0 <= rng_lo <= rng_hi <= len(blob), "material range table runs past the payload"
     return hist, covered, gaps
 
 
-def main():
-    for tag in ("A", "B", "C", "D"):
-        real = str(ASSETS / ("Tree_Yoshino_Cherry_01_%s.atree" % tag))
-        rep = str(HERE / "selftest" / ("dev4_w6_replica_%s.atree" % tag))
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    explicit = argv[argv.index("--assets") + 1] if "--assets" in argv else None
+    root = assets_dir(explicit)
+    print("probe:   %s" % PROBE)
+    print("assets:  %s" % relative(root))
+    print("scratch: %s (replicas written by tests/fixtures/synth_assets.write_bake_asset, compress=False)"
+          % relative(scratch_dir()))
+    print("")
+    for tag in TIERS:
+        real = os.path.join(root, "Tree_Yoshino_Cherry_01_%s.atree" % tag)
+        rep = replica_path(tag)
         for label, path in (("real   ", real), ("replica", rep)):
             hist, covered, gaps = histogram(path)
             print("%s %s rows=%-5d hist=%-26s sum(num)=%-8d table=%-8d contiguous=%s"

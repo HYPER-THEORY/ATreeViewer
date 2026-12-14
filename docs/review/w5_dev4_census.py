@@ -1,6 +1,10 @@
 """S5-D1 task 1 and 3: a fourth witness for the shipped numbers, and a shape diff of my own fixture.
 
-Run: py -X utf8 cache/dev4_w6_census.py [--assets DIR] [--twice]
+Run: py -X utf8 docs/review/w5_dev4_census.py [--assets DIR] [--twice]
+
+``--assets DIR`` is optional: with no argument the shipped directory is resolved by
+``assets_dir`` below, which is the same rule ``tests/fixtures/synth_atree.assets_dir`` uses, so
+the probe runs from any checkout or worktree on any machine and prints no absolute root.
 
 Three things happen here, deliberately with three different amounts of trust:
 
@@ -33,7 +37,7 @@ import struct
 import sys
 import time
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tests", "fixtures"))
 
@@ -53,6 +57,63 @@ SLOTS = [
     ("voxel_attributes", 1),
 ]
 INV = 0xFFFFFFFF
+
+#: The three sibling probes (``w5_dev4_range_law.py``, ``w5_dev4_shape_gap.py``,
+#: ``w5_dev4_replica_stability.py``) measure the same two populations: a shipped bake and the
+#: uncompressed replica this writer builds from ``BAKE_EVIDENCE``. They are here rather than in a
+#: fourth file because the answer each probe prints has to come from one resolution rule, and a
+#: machine path in a tracked review file is a static-rule violation (``tests/test_static_checks.py``
+#: ``test_no_machine_absolute_paths``), so no probe may spell one out.
+TIERS = ("A", "B", "C", "D")
+
+
+def assets_dir(explicit=None):
+    # type: (Optional[str]) -> str
+    """The shipped asset directory, resolved by argument, then environment, then the fixture rule.
+
+    ``--assets DIR`` wins, then ``ATREEVIEWER_ASSETS``, then ``synth_atree.assets_dir``, which walks
+    up from the checkout looking for ``assets/yoshino_cherry_01``. The last one is what makes a
+    linked worktree and the primary checkout agree without a constant: ``assets/`` is gitignored, so
+    a worktree sees the parent checkout's copy.
+    """
+    import synth_atree as S
+
+    return S.assets_dir(explicit)
+
+
+def scratch_dir():
+    # type: () -> str
+    """Where a probe writes its scratch: ``cache/selftest``, which is gitignored."""
+    target = os.path.join(ROOT, "cache", "selftest")
+    if not os.path.isdir(target):
+        os.makedirs(target)
+    return target
+
+
+def replica_path(tag, regenerate=True):
+    # type: (str, bool) -> str
+    """The uncompressed replica of one tier, written by the fixture writer and returned by path.
+
+    Uncompressed on purpose: the byte arithmetic of ``measure`` is then direct, and the payload
+    needs no frame decode. A replica is regenerated rather than reused by default, because the
+    point of these probes is what the writer emits today.
+    """
+    import synth_assets as A
+
+    path = os.path.join(scratch_dir(), "dev4_w6_replica_%s.atree" % tag)
+    if regenerate or not os.path.isfile(path):
+        A.write_bake_asset(path, compress=False, **A.bake_evidence_kwargs(tag))
+    return path
+
+
+def relative(path):
+    # type: (str) -> str
+    """A path in a probe's own output, with no machine root in it."""
+    try:
+        return os.path.relpath(str(path), ROOT).replace("\\", "/")
+    except ValueError:
+        return str(path).replace("\\", "/")
+
 
 #: docs/review/gen_bake_manifest.py quotes these per tier; part 3 checks them without reading
 #: that file, so a disagreement says which of the two derivations moved.
@@ -302,17 +363,15 @@ def fixture_vs_real():
               "format_version", "flags")
     for tag in sorted(A.BAKE_EVIDENCE):
         evidence = A.BAKE_EVIDENCE[tag]
-        real_path = os.path.join(S.assets_dir(None), "Tree_Yoshino_Cherry_01_%s.atree" % tag)
+        real_path = os.path.join(assets_dir(None), "Tree_Yoshino_Cherry_01_%s.atree" % tag)
         if not os.path.isfile(real_path):
-            out.append("  %s SHIPPED FILE ABSENT %s" % (tag, real_path))
+            out.append("  %s SHIPPED FILE ABSENT %s" % (tag, relative(real_path)))
             continue
         real = S.asset_layout(real_path)
-        replica_path = os.path.join(ROOT, "cache", "selftest", "dev4_w6_replica_%s.atree" % tag)
-        os.makedirs(os.path.dirname(replica_path), exist_ok=True)
-        A.write_bake_asset(replica_path, compress=False, **A.bake_evidence_kwargs(tag))
-        rep = S.asset_layout(replica_path)
-        out.append("  %s real=%s replica=%s" % (tag, real_path.replace("\\", "/"),
-                                                os.path.basename(replica_path)))
+        rep_at = replica_path(tag)
+        rep = S.asset_layout(rep_at)
+        out.append("  %s real=%s replica=%s" % (tag, relative(real_path),
+                                                os.path.basename(rep_at)))
         for name in keys:
             got_r = int(real["counts"][name]) if name in real["counts"] else None
             out.append("    count %-28s real=%-8s replica=%-8s table=%-8s %s" % (
@@ -493,12 +552,13 @@ def main():
     if "--assets" in argv:
         assets = argv[argv.index("--assets") + 1]
     if not assets:
-        import synth_atree as S
-        assets = S.assets_dir(None)
+        assets = assets_dir(None)
     paths = sorted(glob.glob(os.path.join(assets, "Tree_Yoshino_Cherry_01_?.atree")))
     if not paths:
-        print("no shipped assets under %s" % assets)
+        print("no shipped assets under %s" % relative(assets))
+        print("  pass --assets DIR or set ATREEVIEWER_ASSETS; see tests/fixtures/synth_atree.assets_dir")
         return 2
+    print("assets: %s (%d files)" % (relative(assets), len(paths)))
 
     def run_once():
         lines = ["== independent parse (stdlib + lz4, no atreeviewer, no fixtures)"]

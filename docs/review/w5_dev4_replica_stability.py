@@ -6,28 +6,35 @@ Two questions the shipped-asset checks cannot answer on their own:
    replica across runs only works if the writer is deterministic, and the writer is mine
    (``tests/fixtures/``), so this is a defect report against my own file, not against the bake.
 2. How far is a replica from the shipped file it claims to reproduce?  The layout census in
-   ``dev4_w6_census.py`` says the *fields* agree; this file measures the *bytes*, which is what a
+   ``w5_dev4_census.py`` says the *fields* agree; this file measures the *bytes*, which is what a
    test that hashes an asset would see.
 
-Writes only under ``cache/``.  Nothing in ``assets/`` is opened for writing.
+Writes only under ``cache/``.  Nothing in ``assets/`` is opened for writing.  The scratch tree is
+named by a repository relative path, because a review document that prints a machine root is a
+violation of the static rule it is reviewing (``tests/test_static_checks.py``).
 
-usage: py -X utf8 cache/dev4_w6_replica_stability.py
+Recovered from round 6 scratch into ``docs/review/``, where its ``ROOT`` was one directory too
+shallow (it pointed at ``docs/``), so the fixture packages were unimportable and its scratch landed
+inside the tracked tree.  Both come from ``w5_dev4_census`` now.
+
+usage: py -X utf8 docs/review/w5_dev4_replica_stability.py
 """
 from __future__ import annotations
 
 import hashlib
-import os
 import pathlib
 import shutil
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
-ROOT = HERE.parent
-sys.path.insert(0, str(ROOT / "tests" / "fixtures"))
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(HERE))
+
+from w5_dev4_census import ROOT, TIERS, relative, scratch_dir  # noqa: E402
 
 import synth_assets as A  # noqa: E402
 import synth_atree as S  # noqa: E402
+
+PROBE = "docs/review/w5_dev4_replica_stability.py"
 
 
 def digest(path):
@@ -42,13 +49,15 @@ def one(tag, out_dir, compress):
 
 
 def main():
-    root = HERE / "selftest" / "dev4_w6_stability"
+    print("probe: %s" % PROBE)
+    print("")
+    root = pathlib.Path(scratch_dir()) / "dev4_w6_stability"
     if root.exists():
         shutil.rmtree(root)
     for compress in (False, True):
         name = "uncompressed" if not compress else "lz4"
         first, second = root / ("run1_" + name), root / ("run2_" + name)
-        for tag in ("A", "B", "C", "D"):
+        for tag in TIERS:
             p1, m1 = one(tag, first, compress)
             p2, m2 = one(tag, second, compress)
             d1, d2 = digest(p1), digest(p2)
@@ -65,7 +74,9 @@ def main():
         # scratch tree goes away as soon as it has been measured
         shutil.rmtree(first)
         shutil.rmtree(second)
-    print("scratch kept under %s" % str(root).replace("\\", "/"))
+    print("scratch kept under %s" % relative(root))
+    print("(the run subdirectories are deleted after measuring; %s is gitignored)"
+          % relative(pathlib.Path(ROOT) / "cache"))
     return 0
 
 
