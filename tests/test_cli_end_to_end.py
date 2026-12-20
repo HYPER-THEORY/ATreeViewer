@@ -1390,7 +1390,7 @@ class SyntheticSessionTest(CliSessionCase):
         reps = self.ok("representations 2", "representations")["items"]
         # The default fixture (tests/fixtures/synth_atree.py) gives node 2 the mesh
         # representation 0 and the voxel chain [1, 2, 3], and the mesh is appended after
-        # every voxel level (docs/order_impact.md ruling 8), so the row shape is fixed.
+        # every voxel level (docs/CONTRACT.md 10.79), so the row shape is fixed.
         self.assertEqual([rep["kind"] for rep in reps], ["voxel", "voxel", "voxel", "mesh"])
         for rep in reps:
             # Contract 9.1: a RepresentationId is read by attribute, never
@@ -2772,14 +2772,18 @@ class RealAssetTest(unittest.TestCase):
     def test_representations_follow_the_stored_order(self):
         """Contract 9.3 as re-ruled for format 4: finest voxel first, mesh appended last.
 
-        docs/order_impact.md 0 measured the flip in the bytes with a probe that imports
-        nothing from atreeviewer: ``v3 D`` stored 147 strictly descending ladder spans,
-        ``v4 D`` stores 146 ascending ones, A/B/C are 100 percent ascending, and 27 of
-        D's spans repeat the *coarsest* value in their last two slots, so the gate is
-        non-decreasing rather than increasing (ruling E: a strict gate rejects a
-        quarter of a real asset). The mesh append staying last is ruling 8 in the same
-        document. The old body asserted ``levels == [levels]``, which cannot fail; the
-        ladder and the stored id run are now both checked against the bytes.
+        The order-impact probe that first measured the flip imported nothing from
+        atreeviewer, and it is retired with the review tree; its readings survive here as
+        dated history of the old bakes, not as numbers anyone can re-derive: ``v3 D``
+        stored 147 strictly descending ladder spans, the v4 bake stored 146 ascending ones,
+        A/B/C were 100 percent ascending, and 27 of D's spans repeated the *coarsest* value
+        in their last two slots, which is why the gate was written non-decreasing rather
+        than increasing (ruling E: a strict gate would have rejected a quarter of that
+        asset; the tie leg now lives in docs/CONTRACT.md 10.82). On the shipped files no
+        span repeats a value at all -- docs/CONTRACT.md 10.80 records that re-read and the
+        body below walks D's bytes on every run. The mesh append staying last is
+        docs/CONTRACT.md 10.79. The old body asserted ``levels == [levels]``, which cannot
+        fail; the ladder and the stored id run are now both checked against the bytes.
         """
         resource = real_resource(harness.asset_file("D"))
         rows = rep_rows(resource)

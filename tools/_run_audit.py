@@ -384,7 +384,10 @@ RED_BODY = (GREEN_BODY
 #: the round 7 shape, measured: three suites finished, one of them red, the guard fired in the
 #: fourth, and the finished work was thrown away on the way out. The drive-home prefix the note
 #: line actually printed is written ``<HOME>/`` here, because ``tools/**`` is scanned by the very
-#: check this fixture is quoting; nothing else about the line was changed.
+#: check this fixture is quoting; nothing else about the line was changed. The violation it
+#: quotes names a probe under the retired ``docs/review/`` forensic tree: this transcript is kept
+#: as printed and is history, not a re-runnable example -- the record that produced it has no
+#: live re-deriver.
 TRUNCATED_BODY = """ATreeViewer self test
   running 16 suite(s) with a 50s budget
   suite test_cli_end_to_end          13563 ms   127 pass  0 fail  0 error  2 skip

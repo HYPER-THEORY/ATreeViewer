@@ -24,8 +24,9 @@ Item 2, the row range sentence on an empty projection (``model.py:_check_row``)
     The refusal is right and the text is misleading: ``max(0, row_count - 1)`` prints a
     bound of ``0`` when there is no row ``0``, so an empty projection says "row 3 out of
     range 0..0". The wording sits inside the outward copy freeze, so it is pinned as it
-    is and the fix-or-accept call is written up in ``docs/review/w6_refusal_surfaces.md``
-    for the leader. ``EmptyProjectionRowRangeTest`` is the pin.
+    is. The fix-or-accept write-up ``docs/review/w6_refusal_surfaces.md`` retired with the
+    review tree; what it carried -- accept the misleading bound for now, pin the bytes --
+    is what ``EmptyProjectionRowRangeTest`` is.
 
 Item 3, three producers of one LOD label sentence
     ``model.voxel_label``, the CLI degraded reader and the UI fake controller each spell
@@ -565,8 +566,9 @@ class LodLabelLockstepTest(_RefusalSurfaceTest):
 
     def test_the_mesh_label_pair_still_agrees(self):
         # The mesh sentence has two producers, not three, and they are in lockstep today. The
-        # fake controller spells its own shorter mesh label; that divergence is recorded in
-        # docs/review/w6_refusal_surfaces.md instead of being asserted away here.
+        # fake controller spells its own shorter mesh label; the round 6 review record that
+        # first wrote that divergence up retired with the docs/review tree, so it stands
+        # recorded here instead of being asserted away.
         resource = _loaded_resource(self)
         fallback = _loaded_fallback(self)
         checked = 0
@@ -603,7 +605,8 @@ class LodLabelLockstepTest(_RefusalSurfaceTest):
             anchor,
             "the anchor template no longer prints four decimals, so this probe has nothing "
             "to move: the label precision moved in place, which is the finding the "
-            "lockstep exists to see (docs/review/w6_refusal_surfaces.md)",
+            "lockstep exists to see (item 3 of the retired round 6 refusal-surfaces "
+            "record, the review note this module replaced)",
         )
         narrowed = anchor.replace("%.4f", "%.3f")
         self.assertNotEqual(render_template(narrowed), render_template(anchor))
