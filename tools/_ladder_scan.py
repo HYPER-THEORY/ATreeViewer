@@ -16,7 +16,7 @@ the same rule and rulings 10.82 and 10.88 require the two readers to answer iden
 3. a node's mesh row, when it has one, comes after every voxel level;
 4. the two readers answer the same ladder with the same rows and the same labels.
 
-The stored direction itself is ``tools/_order_scan.py``'s question (it proves format 4
+The stored direction itself is ``tools/_order_scan.py``'s question (it proves format 5
 spans are non-decreasing in ``lod_error``). This file assumes that answer and asks whether
 the *viewers* of those bytes kept the order.
 

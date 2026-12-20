@@ -1,18 +1,21 @@
-"""Read only probe: does the shipped v4 asset store a node's voxel levels fine
-to coarse, or coarse to fine?
+"""Read only probe: does the shipped format 5 asset store a node's voxel levels
+fine to coarse, or coarse to fine?
 
-Written for the order impact analysis in docs/order_impact.md. It deliberately
-does NOT import atreeviewer: the question has to be answered from the bytes and
-from the builder's own field table, so that the answer cannot be produced by the
-reader that is under change.
+Written for the LOD order ruling 10.82 of ``docs/CONTRACT.md`` (recorded in
+docs/FORMAT.md section 3 and section 7): the stored span walks from the finest
+level to the coarsest, so ``lod_error`` is non-decreasing along a node's span.
+It deliberately does NOT import atreeviewer: the question has to be answered
+from the bytes and from the builder's own field table, so that the answer cannot
+be produced by the reader that is under change.
 
 Layout sources (both independent of this repo):
   ARP/Source/AssemblyTree/Builder/AssemblyTreeResources.cpp  struct FileHeader
-  ARP/Source/AssemblyTree/Builder/AssemblyTreeResources.h    PackedNode, PackedCluster
+  ARP/Source/AssemblyTree/Builder/AssemblyTreeResources.h    PackedNode, PackedRepresentation
 
 Usage:
   py tools/_order_scan.py [path ...]
-With no arguments it scans the four new assets in assets/yoshino_cherry_01.
+  py tools/_order_scan.py --gate
+With no arguments it scans the four shipped assets in assets/yoshino_cherry_01.
 """
 
 from __future__ import annotations
@@ -22,14 +25,13 @@ from pathlib import Path
 
 import numpy as np
 
-LAYOUTS = {
-    # name: (header size, counts offset, element size table)
-    "v4": (168, 120, (1, 52, 76, 4, 64, 12, 64, 12, 4, 1, 20, 1)),
-    # The retired layout, kept here only so the same probe can be run against the
-    # archived assets and show that the stored direction really flipped.
-    "v3": (240, 188, (1, 56, 76, 4, 64, 12, 64, 12, 4, 1, 20, 1)),
-}
-HEADER_SIZE, COUNTS_OFFSET, ELEMENT_SIZES = LAYOUTS["v4"]
+# Format 5 container: 168 byte header, eleven counts at byte 120, element sizes
+# ``kElementSizes`` (AssemblyTreeResources.cpp:58), the payload the eleven arrays
+# concatenated in table order. There is no other layout to select: this build
+# reads format 5 only, and the archived bakes are not part of the deliverable.
+HEADER_SIZE = 168
+COUNTS_OFFSET = 120
+ELEMENT_SIZES = (1, 52, 76, 4, 56, 12, 64, 12, 4, 20, 1)
 PAYLOAD_SIZE_OFFSET = 16
 FORMAT_VERSION_OFFSET = 8
 FLAGS_OFFSET = 12
@@ -38,15 +40,14 @@ ARRAY_NAMES = (
     "material_names",
     "instances",
     "nodes",
-    "voxel_cluster_indices",
-    "clusters",
+    "voxel_representation_indices",
+    "representations",
     "material_ranges",
     "decode_infos",
     "mesh_positions",
     "mesh_indices",
-    "mesh_attributes",
     "bricks",
-    "voxel_attributes",
+    "attributes",
 )
 
 NODE_DTYPE = np.dtype(
@@ -60,14 +61,17 @@ NODE_DTYPE = np.dtype(
         ("child0", "<u4"),
         ("child1", "<u4"),
         ("instance_index", "<u4"),
-        ("mesh_cluster_index", "<u4"),
+        ("mesh_representation_index", "<u4"),
         ("voxel_index_offset", "<u4"),
         ("voxel_index_count", "<u4"),
     ]
 )
-CLUSTER_DTYPE = np.dtype(
+# PackedRepresentation, 56 bytes (AssemblyTreeResources.h:82-104). ``type`` is a
+# plain enum -- 0 mesh, 1 voxel -- not a flag word, and the one attribute stream
+# leaves the row with a single ``attribute_offset``/``attribute_stride`` pair.
+REPRESENTATION_DTYPE = np.dtype(
     [
-        ("flags", "<u4"),
+        ("type", "<u4"),
         ("lod_error", "<f4"),
         ("decode_info_index", "<u4"),
         ("first_material_range", "<u4"),
@@ -76,31 +80,32 @@ CLUSTER_DTYPE = np.dtype(
         ("position_offset", "<u4"),
         ("num_tris", "<u4"),
         ("index_offset", "<u4"),
-        ("attribute_offset", "<u4"),
-        ("attribute_stride", "<u4"),
         ("num_voxels", "<u4"),
         ("brick_offset", "<u4"),
         ("num_bricks", "<u4"),
-        ("voxel_attribute_offset", "<u4"),
-        ("voxel_attribute_stride", "<u4"),
+        ("attribute_offset", "<u4"),
+        ("attribute_stride", "<u4"),
     ]
 )
-FLAG_VOXEL = 1
+REPRESENTATION_TYPE_MESH = 0
+REPRESENTATION_TYPE_VOXEL = 1
 
 
-def read_payload(path: Path, layout: str = "v4"):
-    header_size, counts_offset, element_sizes = LAYOUTS[layout]
+def read_payload(path: Path):
     raw = path.read_bytes()
     if raw[:4] != b"ATRE":
         raise SystemExit("%s: magic is %r, not ATRE" % (path.name, raw[:4]))
-    if len(raw) < header_size:
+    if len(raw) < HEADER_SIZE:
         raise SystemExit("%s: file is %d bytes, shorter than the %d byte header"
-                         % (path.name, len(raw), header_size))
+                         % (path.name, len(raw), HEADER_SIZE))
     format_version = int(np.frombuffer(raw, "<u4", 1, FORMAT_VERSION_OFFSET)[0])
+    if format_version != 5:
+        raise SystemExit("%s: format version %d is not supported, this probe reads format 5"
+                         % (path.name, format_version))
     flags = int(np.frombuffer(raw, "<u4", 1, FLAGS_OFFSET)[0])
     payload_size = int(np.frombuffer(raw, "<u8", 1, PAYLOAD_SIZE_OFFSET)[0])
-    counts = np.frombuffer(raw, "<u4", 12, counts_offset).astype(np.int64)
-    tail = raw[header_size:]
+    counts = np.frombuffer(raw, "<u4", len(ELEMENT_SIZES), COUNTS_OFFSET).astype(np.int64)
+    tail = raw[HEADER_SIZE:]
     if flags & FLAG_LZ4:
         import lz4.frame
 
@@ -109,24 +114,22 @@ def read_payload(path: Path, layout: str = "v4"):
         payload = np.frombuffer(tail, dtype=np.uint8)
     return {
         "name": path.name,
-        "layout": layout,
         "format_version": format_version,
         "flags": flags,
         "payload_size": payload_size,
         "counts": counts,
         "payload": payload,
-        "expected": int(sum(c * s for c, s in zip(counts, element_sizes))),
+        "expected": int(sum(c * s for c, s in zip(counts, ELEMENT_SIZES))),
     }
 
 
 def slice_arrays(info):
     payload = info["payload"]
-    _, _, element_sizes = LAYOUTS[info["layout"]]
     cursor = 0
     out = {}
     for index, name in enumerate(ARRAY_NAMES):
         count = int(info["counts"][index])
-        size = count * element_sizes[index]
+        size = count * ELEMENT_SIZES[index]
         out[name] = payload[cursor:cursor + size]
         cursor += size
     return out
@@ -150,27 +153,23 @@ def classify(sequence):
     return "flat"
 
 
-def scan(path: Path, show: int, layout: str = "v4"):
-    info = read_payload(path, layout)
+def scan(path: Path, show: int):
+    info = read_payload(path)
     arrays = slice_arrays(info)
     nodes = np.frombuffer(arrays["nodes"], dtype=NODE_DTYPE)
-    clusters = np.frombuffer(arrays["clusters"], dtype=CLUSTER_DTYPE)
-    vci = np.frombuffer(arrays["voxel_cluster_indices"], dtype="<u4")
+    representations = np.frombuffer(arrays["representations"], dtype=REPRESENTATION_DTYPE)
+    vci = np.frombuffer(arrays["voxel_representation_indices"], dtype="<u4")
     print("=" * 78)
-    # Reviewer1 R7: this probe keeps the builder's pre-rename column names in its own
-    # dtype and array tables, on purpose, so the same code can read an archived v3 asset
-    # and show that the stored direction flipped. Everything it *prints* now uses the
-    # live viewer names, so a pasted line cannot be mistaken for current vocabulary:
-    # ``representations`` and ``voxel_representation_indices`` (NAMING A01/A02), with the
-    # offsets and element sizes being the v4 ones.
-    print("  NOTE printed names are v4; the probe's own tables keep the builder spelling")
-    print("%s  [%s] format_version=%d flags=0x%x"
-          % (info["name"], info["layout"], info["format_version"], info["flags"]))
+    print("%s  format_version=%d flags=0x%x"
+          % (info["name"], info["format_version"], info["flags"]))
     print("  payload_size header=%d  computed=%d  actual=%d  %s"
           % (info["payload_size"], info["expected"], payload_len(info),
              "OK" if info["payload_size"] == info["expected"] else "MISMATCH"))
     print("  nodes=%d representations=%d voxel_representation_indices=%d"
-          % (nodes.size, clusters.size, vci.size))
+          % (nodes.size, representations.size, vci.size))
+    print("  representation rows: %d voxel, %d mesh"
+          % (int(np.count_nonzero(representations["type"] == REPRESENTATION_TYPE_VOXEL)),
+             int(np.count_nonzero(representations["type"] == REPRESENTATION_TYPE_MESH))))
 
     leaf = (nodes["child0"] == 0xFFFFFFFF)
     tally = {"ascending": 0, "descending": 0, "flat": 0, "mixed": 0}
@@ -193,7 +192,7 @@ def scan(path: Path, show: int, layout: str = "v4"):
             continue
         ids = vci[offset:offset + count]
         offsets.add(offset)
-        seq = [float(clusters["lod_error"][int(c)]) for c in ids]
+        seq = [float(representations["lod_error"][int(c)]) for c in ids]
         kind = classify(seq)
         tally[kind] += 1
         by_kind["leaf" if bool(leaf[node]) else "internal"][kind] += 1
@@ -234,7 +233,7 @@ def scan(path: Path, show: int, layout: str = "v4"):
         if offset + count > vci.size:
             continue
         ids = vci[offset:offset + count]
-        seq = [float(clusters["lod_error"][int(c)]) for c in ids]
+        seq = [float(representations["lod_error"][int(c)]) for c in ids]
         own = float(nodes["lod_error"][node])
         tol = 1e-4 * max(1.0, abs(own))
         checked += 1
@@ -258,13 +257,10 @@ def payload_len(info):
 
 
 def main(argv):
-    layout = "v4"
     gate = False
     positional = []
     for arg in argv[1:]:
-        if arg == "--v3":
-            layout = "v3"
-        elif arg == "--gate":
+        if arg == "--gate":
             gate = True
         elif arg.startswith("-"):
             raise SystemExit("unknown option %s" % arg)
@@ -276,22 +272,17 @@ def main(argv):
         base = Path(__file__).resolve().parents[1] / "assets" / "yoshino_cherry_01"
         if not base.is_dir():
             base = Path("../../assets/yoshino_cherry_01")
-        if layout == "v3":
-            base = base / "2026.6.5"
         paths = sorted(base.glob("*.atree"))
     if not paths:
         raise SystemExit("no .atree files found")
     for path in paths:
-        tally = scan(path, show=3, layout=layout)
+        tally = scan(path, show=3)
         if not gate:
             continue
-        # The gate is the sentence 10.82 will freeze: format 4 spans are
-        # non-decreasing, format 3 spans were non-increasing, and "mixed" is
-        # never legal in either generation.
-        expected = "ascending" if layout == "v4" else "descending"
-        wrong = sum(v for k, v in tally.items() if k != expected and k != "flat")
-        print("GATE %s: %d node span(s) are not %s"
-              % (path.name, wrong, "non-decreasing" if layout == "v4" else "non-increasing"))
+        # The gate is the sentence 10.82 froze and section 7 restates: format 5
+        # spans are non-decreasing in lod_error, and "mixed" is never legal.
+        wrong = sum(v for k, v in tally.items() if k != "ascending" and k != "flat")
+        print("GATE %s: %d node span(s) are not non-decreasing" % (path.name, wrong))
         if wrong:
             raise SystemExit(1)
 

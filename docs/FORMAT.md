@@ -134,10 +134,13 @@ Two consequences, both of which the reader has to respect rather than discover:
   reader looks at, right after the magic, before a single field is interpreted.
   Earlier formats have no readers in this repository and no compatibility branch:
   the gate rejects them outright.
-* **Rejection text names the version, never the byte count.** "uses format version
-  4, expected 5" is a claim about the file; "expected a 168 byte header" is a claim
-  about one tool's output. Error strings, fixtures and tests state the number they
-  refuse (section 7).
+* **Rejection text names the version, never the byte count.** The shipped gate
+  answers a wrong-version file with "format version %d is not supported, this
+  build reads format %s" -- the number the file carries and the set this build
+  reads, the same wording in both readers, deliberately generic because a stale
+  asset and a corrupt header earn the same refusal. "expected a 168 byte header"
+  is by contrast a claim about one tool's output. Error strings, fixtures and
+  tests state the version they refuse (section 7).
 
 ### 2.2 Header fields the viewer must not over-read
 
@@ -1266,9 +1269,12 @@ format; the row id says where to look and the decision stays there.
    keeps `tools/_v4survey.py` and `tools/_order_scan.py` in a count, the two grep
    recipes in 5 that carry `--exclude='_v4survey.py'`, and the bullets in 7 that call
    those probes out-of-scope evidence and ask whether a shipped-asset scan recurses
-   into an archived asset tree. This branch deletes the probes as history (the README
-   tool list is where they are documented today), and no document points at an
-   archived asset directory any more, so both halves of those rows go with the files.
+   into an archived asset tree. This branch deletes the v4 probes outright --
+   `tools/_v4survey.py`, `tools/v4_layout.py`, `tools/_nvab.py` and `tools/_nvdata.py`,
+   recorded as history in `README.md` -- and no shipped tool points at an archived
+   asset directory any more, so both halves of those rows go with the files; the
+   NAMING rows and the CONTRACT sentences still citing the deleted probes are residue
+   for those files' owners to reap.
 
 <!-- naming:keep-end -->
 
@@ -1328,17 +1334,7 @@ format; the row id says where to look and the decision stays there.
    because `container.py`, `resource.py`, `model.py` and `cli/_fallback.py` are being
    rewritten around format 5 while this document is rewritten around the builder.
    `docs/CONTRACT.md` 10.91 freezes the form, 10.90 the visible strings.
-7. **One refusal wording, to be re-landed.** The version gate has to answer with the
-   number it refuses: "uses format version 4, expected 5" for the archived-round files and
-   "uses container version 1, expected 2" for a container mismatch, in both readers
-   (`ContainerHeader.validate` is the core site, `cli/_fallback.py:_parse_header` restates
-   it). The format 4 strings are what the previous round froze, so the two sentences, the
-   fixture that quotes them and the suite that compares them move together in this round;
-   the tests name the symbols rather than the numbers, and 10.90 is the ruling that keeps
-   the visible text in one place. The size and ladder sentences are the halves that have a
-   test; the version sentence historically had none, so the agreement rests on inspection
-   until a case pins it.
-8. **The normal-agreement statistics in section 5 are not re-run.** Section 5.1 to 5.2
+7. **The normal-agreement statistics in section 5 are not re-run.** Section 5.1 to 5.2
    now carry only what the format 5 bytes show directly: the alpha distribution, the
    share of rows whose octahedral pair decodes to an axis, and the absence of the
    `byte == 128` case. The older measurements -- voxel normal versus the mesh normal of the
@@ -1347,7 +1343,7 @@ format; the row id says where to look and the decision stays there.
    interpreter used for the gate runs cannot do (no `scipy` there). Either add that
    dependency to the measurement recipe or drop the comparison from the contract of
    section 5; the documented rules do not depend on it, only the emphasis does.
-9. **Version archaeology is gone by decision.** The section that tracked "what is still
+8. **Version archaeology is gone by decision.** The section that tracked "what is still
    true of the previous format" and the one-table v3-to-v4 comparison are deleted rather
    than updated: format 4 and format 3 have no readers in this repository, the gate refuses
    them outright, and the archived asset directories those sections measured are not

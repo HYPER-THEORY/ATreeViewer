@@ -1,4 +1,4 @@
-"""Read only probe for the render and UI side of the v4 change.
+"""Read only probe for the render and UI side of the format 5 layout.
 
 Three questions, all answered from the bytes rather than from the reader under
 change, because the constants being checked here are ceilings the UI and the
@@ -33,9 +33,9 @@ from pathlib import Path
 import numpy as np
 
 from _order_scan import (
-    CLUSTER_DTYPE,
-    FLAG_VOXEL,
     NODE_DTYPE,
+    REPRESENTATION_DTYPE,
+    REPRESENTATION_TYPE_VOXEL,
     read_payload,
     slice_arrays,
 )
@@ -74,11 +74,11 @@ def heights_by_links(nodes):
 
 
 def scan(path: Path) -> None:
-    info = read_payload(path, "v4")
+    info = read_payload(path)
     arrays = slice_arrays(info)
     nodes = np.frombuffer(arrays["nodes"], dtype=NODE_DTYPE)
-    clusters = np.frombuffer(arrays["clusters"], dtype=CLUSTER_DTYPE)
-    vci = np.frombuffer(arrays["voxel_cluster_indices"], dtype="<u4")
+    reps = np.frombuffer(arrays["representations"], dtype=REPRESENTATION_DTYPE)
+    vci = np.frombuffer(arrays["voxel_representation_indices"], dtype="<u4")
     counts = info["counts"]
 
     leaf = nodes["child0"] == INVALID
@@ -102,16 +102,16 @@ def scan(path: Path) -> None:
         ids = []
         if count and offset != INVALID and offset + count <= vci.size:
             ids = [int(c) for c in vci[offset:offset + count]]
-        mesh = int(nodes["mesh_cluster_index"][node])
-        if mesh != INVALID and 0 <= mesh < clusters.size:
+        mesh = int(nodes["mesh_representation_index"][node])
+        if mesh != INVALID and 0 <= mesh < reps.size:
             ids.append(mesh)
-        for cluster in ids:
-            claimed = seen.get(cluster)
+        for rep in ids:
+            claimed = seen.get(rep)
             if claimed is not None and claimed != owner_is_leaf:
                 # A row referenced by both an internal node and a leaf would make the
                 # space rule ambiguous; the reader refuses exactly that.
                 claimed = None
-            seen[cluster] = claimed if claimed is not None else owner_is_leaf
+            seen[rep] = claimed if claimed is not None else owner_is_leaf
     for value in seen.values():
         if value is None:
             unowned += 1
@@ -120,17 +120,13 @@ def scan(path: Path) -> None:
         else:
             assembly += 1
 
-    voxel_rows = int(np.count_nonzero((clusters["flags"] & FLAG_VOXEL) != 0))
+    voxel_rows = int(np.count_nonzero(reps["type"] == REPRESENTATION_TYPE_VOXEL))
     print("=" * 78)
-    # Reviewer1 R7, same note as tools/_order_scan.py: this probe keeps the builder's
-    # pre-rename column names in its own dtype and array tables on purpose, so the same
-    # code can read an archived v3 asset too. Everything it *prints* now uses the live
-    # viewer names, so a pasted line cannot be mistaken for current vocabulary:
-    # ``representations`` and ``voxel_representation_indices`` (NAMING A01/A02), with the
-    # offsets and element sizes being the v4 ones.
-    print("  NOTE printed names are v4; the probe's own tables keep the builder spelling")
+    # The row and index arrays are printed under the live viewer names,
+    # ``representations`` and ``voxel_representation_indices`` (NAMING A01/A02),
+    # and every offset and element size below is the format 5 one.
     print("%s  fmt=%d  nodes=%d  representations=%d  voxel_representation_indices=%d"
-          % (info["name"], info["format_version"], nodes.size, clusters.size, vci.size))
+          % (info["name"], info["format_version"], nodes.size, reps.size, vci.size))
     print("  mip_level stated : max %d, distinct %d, value counts %s"
           % (int(stated.max()), len(set(stated.tolist())),
              ", ".join("%d:%d" % (k, v) for k, v in sorted(Counter(stated.tolist()).items()))))
@@ -145,11 +141,11 @@ def scan(path: Path) -> None:
     print("  internal nodes with a >= 2 level ladder : %d"
           % int(np.count_nonzero((depth >= 2) & (~leaf))))
     print("  leaves with no mesh : %d"
-          % int(np.count_nonzero(leaf & (nodes["mesh_cluster_index"] == INVALID))))
+          % int(np.count_nonzero(leaf & (nodes["mesh_representation_index"] == INVALID))))
     print("  space split by owner rule : assembly %d, local %d, ambiguous %d, "
           "referenced %d of %d rows (%d voxel, %d mesh)"
-          % (assembly, local, unowned, len(seen), clusters.size,
-             voxel_rows, int(clusters.size) - voxel_rows))
+          % (assembly, local, unowned, len(seen), reps.size,
+             voxel_rows, int(reps.size) - voxel_rows))
 
 
 def main(argv):
