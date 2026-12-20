@@ -19,8 +19,9 @@ viewer uses to address those bytes, the keys already written to disk by the wind
 layout and the acceptance manifest, user-visible copy, and the wording of
 `README.md` and `docs/`.
 
-Evidence base: re-measured on `dev/2` at `4d19774` (main: v4 container, v4 oracle,
-v4 synthetic writer, FORMAT.md on version 4) with the interpreter `py`. The round 1
+Evidence base: re-measured on `dev/2` at `4d19774` (main at that commit still held the
+pre-rename container, oracle and synthetic writer, and `docs/FORMAT.md` before the port)
+with the interpreter `py`. The round 1
 figures were taken at `c04c55f` and are superseded; section 4 carries the current
 ones. The machine-readable version of that measurement is `tools/_rename.py`, the
 dry-run scanner added with this revision (section 5 rule 5, gate G4).
@@ -48,8 +49,8 @@ Rulings applied, in one line each. Section 6 records the wording and where it la
 ### 1.1 What a representation is
 
 A **representation** is one geometric form that a node can be displayed as. It is
-exactly one row of the file's representation table (the array the builder declares
-as `PackedCluster`), and it is one of two kinds:
+exactly one row of the file's representation table (the row the builder's source
+declares as `PackedRepresentation`), and it is one of two kinds:
 
 * a **mesh representation** -- the exact source surface, `lod_error == 0.0`,
   carrying triangles, indexed by `node.mesh_representation_index`;
@@ -82,7 +83,7 @@ and it stays non-iterable (contract 10.1), so `for part in rep` remains a
 | term | keeps its name | why |
 | --- | --- | --- |
 | `node` | yes | a BVH node; owns 0..1 mesh representations and 0..N voxel representations |
-| `instance` | yes | v4 still stores `PackedInstance` (52 bytes: 3x4 transform + max_scale); a leaf node names one |
+| `instance` | yes | the file still stores `PackedInstance` (52 bytes: 3x4 transform + max_scale); a leaf node names one |
 | `brick` | yes | a 4x4x4 group of voxels *inside* one voxel representation; independent of packaging |
 | `material`, `material_range`, `decode_info` | yes | unchanged roles; a material range is a run of elements of one representation |
 | `element` | yes | the draw unit of a representation: one triangle for a mesh, one brick for a voxel |
@@ -95,8 +96,8 @@ space proxies and must be drawn with an identity transform.
 
 ### 1.3 What `part` meant, and what replaces each meaning
 
-`part` was the builder's identity for one source mesh that many instances share. v4
-removes `PackedInstance::part_index`, so the file no longer names parts at all. The
+`part` was the builder's identity for one source mesh that many instances share. The
+shipped `PackedInstance` has no `part_index`, so the file no longer names parts at all. The
 surviving viewer uses of the word decompose into four distinct things, and each gets
 its own name rather than one overloaded replacement:
 
@@ -170,7 +171,8 @@ the `rep_` family, beside `rep_kind`), while `AtreeResource.cluster(index)` beco
 ### 1.5 Builder-native names: the wording convention for FORMAT.md
 
 `docs/FORMAT.md` describes a file that the builder emits, and the builder's C++
-source still says `PackedCluster`, `partIndex`, "part space". The viewer must not
+source names its records `PackedRepresentation`, `PackedInstance`, `PackedNode` and its
+fields `meshRepresentationIndex`, `voxelIndexCount`. The viewer must not
 acquire a second vocabulary, so the builder names are quarantined.
 
 * **W1 -- viewer vocabulary is the subject.** Every sentence about what the viewer
@@ -180,7 +182,7 @@ acquire a second vocabulary, so the builder names are quarantined.
   section 4 opens with the viewer name and one quoted source symbol, in exactly this
   form:
 
-  `### Representation record (64 bytes; builder source name: `PackedCluster`)`
+  `### Representation record (56 bytes; builder source name: `PackedRepresentation`)`
 
   After that heading the section uses `representation` only.
 * **W3 -- builder prose needs a marker.** A sentence that must report the builder's
@@ -232,8 +234,8 @@ because Q2 ruled that the on-disk names change with them):
 | A01 | `ARRAY_NAMES[4] == "clusters"` | `"representations"` (Q2, not a proposal any more) |
 | A02 | `ARRAY_NAMES[3] == "voxel_cluster_indices"` | `"voxel_representation_indices"` (Q2) |
 | A03 | `CLUSTER_DTYPE` | `REPRESENTATION_DTYPE` |
-| A04 | `CLUSTER_FLAG_VOXEL` | `REPRESENTATION_FLAG_VOXEL` |
-| A05 | `__all__` entries for A03/A04 | the new names, kept sorted |
+| A04 | `CLUSTER_FLAG_VOXEL` | **no constant replaces it**: the representation row carries a `type` field instead of a flag bitmask, `REPRESENTATION_TYPE_MESH` 0 and `REPRESENTATION_TYPE_VOXEL` 1 (`container.py:1167-1168`) |
+| A05 | `__all__` entries for A03/A04 | `REPRESENTATION_DTYPE` plus the `REPRESENTATION_ARRAY` and two `REPRESENTATION_TYPE_*` entries that replace the flag constant, kept sorted (they are at `container.py:1213-1217`) |
 | A06 | `NODE_DTYPE` field `mesh_cluster_index` | `mesh_representation_index` (Q2). Byte offset 60 in the 76 byte node record is unchanged, and so is `ARRAY_ELEMENT_SIZES[2] == NODE_DTYPE.itemsize == 76` |
 | A07 | `array_dtypes()` dict keys, and the `views["clusters"]` / `views["voxel_cluster_indices"]` subscripts that read them | follow A01/A02 -- this is the coupling that breaks the oracle if it moves alone (section 4 coupling report) |
 | A08 | comments and docstrings: "per cluster strides keep working", "one cluster", the `attribute_dtype` docstring | representation wording. Out of the rename: `HEADER_DTYPE` field names (`counts`, `mesh_sphere`, ...) and the `ARRAY_ELEMENT_SIZES` values carry no retired word, and `builder_version`, `max_cluster_bricks` and the tail pad are already gone at `9a0f03b`, so this contract has nothing left to say about them |
@@ -254,7 +256,7 @@ core/model.py:
 | A18 | `HierarchyIndex.cluster_space` | `representation_space` |
 | A19 | `HierarchyIndex.cluster_owner_nodes` | `representation_owner_node` (scalar int64, -1 when unreferenced; Q3) |
 | A20 | `HierarchyIndex.mesh_owner_instance` | `representation_owner_instance` (Q4) |
-| A21 | `HierarchyIndex.mesh_owner_part` | DELETE (no v4 source) |
+| A21 | `HierarchyIndex.mesh_owner_part` | DELETE (no such accessor in the shipped model) |
 | A22 | locals `owner_part`, `part` in `__init__` | DELETE |
 | A23 | `HierarchyIndex.__init__(nodes, clusters, instances, voxel_cluster_indices)` | `(nodes, representations, instances, voxel_representation_indices)` |
 | A24 | `HierarchyIndex.space_name(cluster)` | `space_name(representation_index)` |
@@ -309,7 +311,7 @@ core/resource.py:
 | A68 | `representation_dict(rep)` | unchanged name; keys in B06 |
 | A69 | `_check_decode_infos(clusters, decode_infos)` | `(representations, decode_infos)` |
 | A70 | `from .model import SPACE_PART` | `SPACE_LOCAL` |
-| A71 | `AtreeResource.builder_version` property, and `summary()["builder_version"]` | DELETE. Confirmed dead at `4d19774`, not hypothetical: dev3's v4 header has no such field, so the property raises `AttributeError` on first call (resource.py:175-177 and :760 as they stood there; both are gone from the merged tree). It joins A21/A67 as a load-path break, see section 4 |
+| A71 | `AtreeResource.builder_version` property, and `summary()["builder_version"]` | DELETE. Confirmed dead at `4d19774`, not hypothetical: the shipped header has no such field, so the property raises `AttributeError` on first call (resource.py:175-177 and :760 as they stood there; both are gone from the merged tree). It joins A21/A67 as a load-path break, see section 4 |
 | A72 | module docstring "one Geometry per cluster; clusters are shared between sibling nodes of the same part" | "one Geometry per representation; a representation is shared between the sibling leaves that reference it" |
 
 core/decode.py: docstring prose only (`cluster decode info`, `cluster's first
@@ -383,7 +385,7 @@ render layer:
 | A120 | `synth_atree.CLUSTER_DTYPE`, `CLUSTER_FLAG_VOXEL`, `cluster_space` list | A03/A04 forms; the space *values* it holds are `"part"` today and become `"local"` (Q1) |
 | A121 | `synth_atree.INSTANCE_DTYPE` field `part_index` | **already deleted at `f7681cb`** (52 byte instance, and the file says so at :161). No name is needed |
 | A122 | `synth_atree.NODE_DTYPE` field `mesh_cluster_index` | `mesh_representation_index` (Q2), in the same commit as A06 so `write()`/`read_back`/`verify_written` stay consistent with the reader |
-| A123 | `synth_atree.ARRAY_NAMES`, `ELEMENT_SIZES` | follow A01/A02; `ELEMENT_SIZES` values are already v4 (`(1, 52, 76, ...)` at :99) |
+| A123 | `synth_atree.ARRAY_NAMES`, `ELEMENT_SIZES` | follow A01/A02; `ELEMENT_SIZES` is the eleven-entry tuple `(1, 52, 76, 4, 56, 12, 64, 12, 4, 20, 1)` and must stay equal to `container.ARRAY_ELEMENT_SIZES` |
 | A124 | `synth_atree.read_back`/`verify_written` array keys | follow A01/A02. The strings at :669, :698, :945, :1138 are dtype field reads by name -- invisible to an AST pass, listed in the scanner as `rename-dtype-name` |
 | A125 | `synth_assets.py` locals `part_branch`, `part_leaf`, `branch_levels`, `cube_mesh` | `source_branch`, `source_leaf`, rest unchanged (P3 fixture names) |
 | A126 | test helpers `cluster_has_brick`, `cluster_at`, `projection_cluster_table`, `EMPTY_BUILDER_CLUSTERS`, `REAL_VOXEL_CLUSTER` | `representation_has_brick`, `representation_at`, `projection_representation_table`, `EMPTY_BUILDER_REPRESENTATIONS`, `REAL_VOXEL_REPRESENTATION` |
@@ -406,7 +408,7 @@ render layer:
 | B12 | `node_summary` key | `space` | unchanged; its value set becomes `local` / `assembly` with A09, and any other value is refused (P2-reject) |
 | B13 | `summary()` keys | `clusters`, `voxel_clusters`, `mesh_clusters` | `representations`, `voxel_representations`, `mesh_representations` |
 | B14 | `summary()` key | `parts` | DELETE |
-| B15 | `summary()` key | `builder_version` | DELETE (v4 header, dev3) |
+| B15 | `summary()` key | `builder_version` | DELETE (no such field in the shipped header) |
 | B16 | `describe` reply keys | `cluster`, `cluster_summary`, `published_cluster` | **`representations`** (Q7 ruling, not the round 1 proposal `representation`), `representation_summary`, `published_representation`. Reading recorded: `representations` is the *top level* key of the `describe` reply (controller.py:3854) and its value stays the bare integer row, exactly as `node` beside it stays an integer; the per-row key inside `representations[]`, `pick` and the summaries stays `representation_index` (B06), and `node_summary.representations` stays the list (B11). If the ruling meant the summary dict instead, only this row and the README sample change -- say so and the pass is one line |
 | B17 | `representation_summary()` keys | `cluster`, `owner_node`, `owner_instance`, `space`, `kind`, `label`, `elements`, `bricks`, `voxels`, `material_runs`, ... | `representation_index`, `owner_node` / `owner_instance` per Q3/Q4, `space` values per A09, rest unchanged. Round 1 wrote `representation` here; it now matches B06, because the plural `representations` is reserved for B16 |
 | B18 | `Geometry.to_info()` keys | `cluster`, `space`, `elements`, `bricks` | `representation_index`, `space` (`local`/`assembly`), rest unchanged |
@@ -500,7 +502,7 @@ the decision forbids, which is the whole point of Q5.
 | D14 | `ui/viewport_tab.py` debug-layer menu | built from the controller's offered layer list, so B03 renames the entry text it receives. Its `facade_value(facade, ("debug_layers_offered", "debug_layers"))` tuple names no retired spelling and is **not** a C-note instance (see the scope line there) | `representation bounds` |
 | D15 | shader comments | `common.wgsl:67` "// 0 = part, 1 = assembly", `:66` "// cluster lod error, voxel box size", `:75` `cluster: i32`, `:550`, `:640`; `voxel.wgsl` and `voxel_compute.wgsl` header comments (24 action hits across `render/shaders/` at the snapshot) | **all landed at `93b3663`**: `common.wgsl:76` reads `// lane 21: 0 = local, 1 = assembly`, `:75` is the `lod_error` lane ("voxel box size") and `:84` is `representation_index: i32` at lane 29, and the seven programs under `atreeviewer/render/shaders/` now hold 0 hits for `cluster` or any spelling of `part`. The English-verb sentence this row protected is gone by rewording rather than by a keep: what the snapshot printed at `:623` as "t > 1 clusters the normals" is `:632` "t > 1 pulls the normals together on the axis", so the shaders need no `keep:english` row |
 | D16 | `docs/FORMAT.md` section 6 | was "Spaces: part versus assembly" at `c04c55f` | **already retitled at `1d55246`** to "Spaces: what a representation lives in" -- keep it (W5), and make sure the body states the two values as `local` / `assembly` once dev1 lands A09, with the single W3-marked builder sentence. The scanner reports 154 hits in the file at 4d19774, keeps 100 of them as builder names or byte authority (W2/W4/Q2), and leaves the other 54 -- 43 identifier-shaped, 11 prose -- as the wording pass dev8 owns |
-| D17 | `docs/FORMAT.md` section 4 headings | `### PackedInstance (56 bytes)` | now `### PackedInstance (52 bytes)` and `### PackedCluster (64 bytes) -- one row per representation`. That is the W2 intent already; under W8 it stays the builder's struct name as the heading subject, because section 4 is about the bytes. The viewer-facing sentence inside each section uses `representation` only |
+| D17 | `docs/FORMAT.md` section 4 headings | `### PackedInstance (56 bytes)` | the headings carry the shipped sizes and the builder's struct names: `### PackedInstance (52 bytes)`, and 56 bytes for the representation record, one row per representation. That is the W2 intent already; under W8 it stays the builder's struct name as the heading subject, because section 4 is about the bytes. The viewer-facing sentence inside each section uses `representation` only |
 | D18 | `docs/CONTRACT.md` | 229 hits in `tools/_rename.py`, 215 of them action (150 prose, 65 identifier-shape) on 203 lines; rulings 10.1 (key freeze), 10.6 (sibling key rule), 10.12, 10.67, 10.71 quote keys | viewer vocabulary per W6; the key lists follow B06/B17/B27/B28. A0 freezes the file: it changes by ruling number, so which of these 203 lines move is 6.11 item 2, not a sweep |
 | D19 | `README.md` | 19 `cluster` lines, including literal JSON samples with `"clusters": 9`, `"cluster": 7`, `"cluster_summary"`, `"voxel_cluster": null`, and the 3.1 requirement row "mesh clusters and voxel clusters" | JSON samples follow B; requirement row 3.1 becomes "mesh representations and voxel representations" -- and `tests/test_static_rules.py::test_the_readme_matrix_mirrors_the_map_row_for_row` compares README against `REQUIREMENT_MAP` literally, so README and the map must move in one commit |
 | D20 | `docs/ARCHITECTURE.md` | 15 `cluster` lines | W6 vocabulary pass |
@@ -613,7 +615,8 @@ the same shape -- see the Q3 cost measurement in 3.3.
 
 ### 3.3 The ownership queries that replace the `part_index` hole
 
-v3 answered "which source mesh is this?" from `instances["part_index"]`. v4 has no
+The builder answered "which source mesh is this?" from `instances["part_index"]`. The
+shipped instance record has no
 such column, so the only honest answer is "which nodes reference this row of the
 representation table", and everything else is derived from that. Three members, in
 increasing cost:
@@ -658,22 +661,22 @@ def representation_owner_instance(self, index):
 ```
 
 **Q3 accepted, with the cost measured.** The concern was that `representation_nodes`
-needs a CSR pass at load time on a path whose timing is pinned. Re-run 2026-12-13 against the
-four shipped v4 assets with the current reader, best of 20, `py` 3.13:
+needs a CSR pass at load time on a path whose timing is pinned. Re-run against the
+four shipped assets with this tree's container and model layers, best of 20, `py` 3.13:
 
 | tier | nodes | representations | referencing pairs | CSR pass | read + array views |
 | --- | --- | --- | --- | --- | --- |
-| A | 2361 | 1236 | 10069 | 0.437 ms | 63 ms |
-| B | 1573 | 842 | 6443 | 0.296 ms | 56 ms |
-| C | 1235 | 637 | 4657 | 0.224 ms | 13 ms |
-| D | 291 | 165 | 1066 | 0.087 ms | 8 ms |
+| A | 2367 | 1231 | 8473 | 0.305 ms | 54 ms |
+| B | 1579 | 837 | 5488 | 0.176 ms | 53 ms |
+| C | 1240 | 639 | 4044 | 0.139 ms | 9 ms |
+| D | 296 | 167 | 925 | 0.048 ms | 7 ms |
 
 The pass is one `lexsort` over the `(row, node)` pairs plus a `bincount` and a `cumsum`
-(`model.py:_build_owner_index` `:560-563`), and its input is the pair count: leaves plus every voxel index entry
-the spans read -- 10069 on A, which is 1181 mesh pairs and the 8888 index entries. That is
-0.69 per cent of asset A's load time and two orders of magnitude below the noise in the
+(`model.py:_build_owner_index` `:555-564`), and its input is the pair count: leaves plus every voxel index entry
+the spans read -- 8473 on A, which is 1181 mesh pairs and the 7292 index entries. That is
+0.57 per cent of asset A's load time and two orders of magnitude below the noise in the
 selftest guard (contract 10.8 gives 50 s delivered, 120 s full). Memory is a uint32 row of
-10069 entries plus an int64 `indptr` of 1237: about 50 KB on A. The asset scale is not going
+8473 entries plus an int64 `indptr` of 1232: about 44 KB on A. The asset scale is not going
 to grow by 100x, so both members ship, and `representation_owner_node` is `indptr`-derived rather than a
 separate cache: one structure answers both questions.
 
@@ -754,10 +757,13 @@ full, strictly -- the on-disk names change too". So the rule now is:
   `array_dtypes()` keys and every `views["clusters"]` / `row["mesh_cluster_index"]`
   subscript that reads them (A07, A91b, A122/A124).
 * **Names that carry no retired word are not collateral.** `num_tris`, `num_voxels`,
-  `num_bricks`, `lod_error`, `flags`, `position_offset`, `attribute_stride`,
+  `num_bricks`, `lod_error`, `position_offset`, `attribute_offset`, `attribute_stride`,
   `brick_offset`, `material_index` stay exactly as they are: they are not `part` or
   `cluster` wearing a builder hat, they are field names, and renaming them would be the
-  unrequested architecture expansion this contract forbids. If the leader wants the whole
+  unrequested architecture expansion this contract forbids. `flags` stays too, but only
+  where it is the header's container-flag word: the representation row has no `flags`, it
+  has `type` (A04), and the separate mesh and voxel attribute columns collapsed into the
+  `attribute_offset` / `attribute_stride` pair above. If the leader wants the whole
   record vocabulary viewer-shaped, that is a second contract with its own table, not an
   implication of this one.
 * **The bytes do not move.** A dtype field name is a *label on an offset*: numpy takes the
@@ -925,7 +931,7 @@ Two readings of that table change how the next round should be planned.
   `tools/visual_acceptance.py`, which is C06/C06b (Q8) and does change. The allowlist
   deliberately keeps `tools/_v4survey.py` (26), `tools/_order_scan.py` (18),
   `tools/_nvdata.py` (11) and `tools/_nvab.py` (3) as `keep:forensic-probe`: they read
-  the retired v3 layout on purpose, and renaming them destroys the evidence. Nothing in
+  a retired layout on purpose, and renaming them destroys the evidence. Nothing in
   this worktree's `tools/` counts retired-word occurrences as an enforced baseline, and the
   warning round 1 raised about a static baseline counter has no target here: it does not exist
   in this tree, and would apply only if a merge brought `check_static_baselines.py` in.
@@ -990,9 +996,10 @@ Widest single names, one commit each wherever they appear, by files touched: `cl
   files, so this document and every documentation pass must stay ASCII. It is the reason
   the Q2 ruling is quoted as a translation in 3.5 rather than in its original wording.
 * **The baseline could not load an asset.** `atreeviewer/core/model.py` once indexed the
-  instance row with `instances["part_index"]`, a field v4 removed, so `AssetModel` raised
+  instance row with `instances["part_index"]`, a field the shipped instance record does not
+  have, so `AssetModel` raised
   `ValueError` inside the loader, and that round's `core/resource.py:760` in the older tree read a field the
-  v4 header does not define. Both are dealt with: no product site reads either name, and
+  shipped header does not define. Both are dealt with: no product site reads either name, and
   the two mentions left are prose that explains the removal (`resource.py:802-805`). So
   the serial rename is validated by loading an asset, not only by the format and oracle
   tests -- the 2026-12-13 re-read loaded all four shipped files through `core/resource.py`
@@ -1120,9 +1127,9 @@ delivery had to add and why each one is allowed.
    ```
 
    returns 6 lines on the 2026-12-13 re-read (51 with the backticked ones included), and they
-   are listed one by one in 9.7: two unbackticked `PackedCluster` rows, one `cluster element`
-   size row, the quoted requirement-matrix sentence, the README builder attribution, and one line
-   of the marked ruling region that quotes the stale name. The format-3 header dump line left
+   are listed one by one in 9.7: two unbackticked builder-struct rows, one element-size
+   row, the quoted requirement-matrix sentence, the README builder attribution, and one line
+   of the marked ruling region that quotes the stale name. The retired header dump line left
    the list when `docs/CONTRACT.md` section 2 was rewritten against the shipped headers. The
    filter is case-insensitive on purpose: an uppercase builder constant inside backticks is
    still a quotation, and a case-sensitive filter would report `CLUSTER_DTYPE` as residue.
@@ -1151,7 +1158,7 @@ delivery had to add and why each one is allowed.
    Baselines, measured on `4d19774` before any rename, so the gates are known to detect
    something: **G1 2406 lines, G2 47 lines, G3 257 lines, G4 3443 action hits in 49
    files.** Round 1 quoted 2263 / 55 / 264 on `c04c55f`; the differences are the merge
-   of the v4 byte work, not a measurement change. On the round 3 delivery the same four
+   of the byte-layout work, not a measurement change. On the round 3 delivery the same four
    recipes read **G1 0 (76 with the probes included), G2 0 (21), G3 8 unquoted of 56, G4
    2039 hits with 0 actions in 60 files** -- 9.6 has the run and the `d34650c` re-read.
 
@@ -1220,7 +1227,7 @@ and what it commits the next round to. Nothing below is still open unless it is 
 | --- | --- | --- | --- |
 | Q1 | The first space value is **`local`**; `assembly` is unchanged. The change came with a loud rejection of any other value in the same round. | 1.3 (P2, P2-reject), 2.A A09/A114/A115, 3.1, 3.2, 5 rule 1 | landed at `93b3663`: the silent default is gone -- `DRAW_SPACE_LANES` (`geometry.py:91-93`) holds two rows, `normalize_draw_space` (`:842-858`) raises `GeometryUploadError` on any other token, `draw_space_lane` (`:861-865`) is the only road to lane 21, and `GeometryCache.upload` defaults the row at `:1352-1353` to `DRAW_SPACE_LOCAL`.  The `rename-space-value` class reports 0 residue here (`--lexicon` prints no `space-value` subkind); the two sites that still spell the retired token are refusal-table entries, classed `keep:refusal-table` by `--all`: `facade.py:682` and `fixtures/synth_atree.py:164` |
 | Q2 | **Full change, on-disk field names included** -- the online names move too. The document must state that the bytes stay positional and that FORMAT.md keeps the builder's names as the authority. Mappings: `clusters` -> `representations`, `voxel_cluster_indices` -> `voxel_representation_indices`, `mesh_cluster_index` -> `mesh_representation_index`. | 1.5 W8, 2.A A01/A02/A06/A07, 2.B B05, 2.C intro, 3.5 | 105 `rename-dtype-name` hits. No offset and no `ARRAY_ELEMENT_SIZES` number moves; those assertions keep their values and lose the retired words. Both readers move in the same commit (4. Coupling, A91b) |
-| Q3 | Accept the CSR cost, with a measurement paragraph on asset scale and build time. | 3.3, at "Q3 accepted, with the cost measured" | Table of tier / nodes / representations / pairs / CSR time / read time; the CSR pass is 0.34 % of asset A's read time, so the cost argument closes rather than being outvoted |
+| Q3 | Accept the CSR cost, with a measurement paragraph on asset scale and build time. | 3.3, at "Q3 accepted, with the cost measured" | Table of tier / nodes / representations / pairs / CSR time / read time; the CSR pass is 0.57 % of asset A's read time, so the cost argument closes rather than being outvoted |
 | Q4 | Accept the owner-instance semantic change, written as a new contract rather than a rename. | 3.3 (NA-1..NA-5) | 5 assertions. `representation_owner_nodes` is indptr-derived, so both the list and the scalar ship. Ruling number in CONTRACT.md is still to be assigned (6.11) |
 | Q5 | Delete the multi-key compat readers. No compatibility. | 2.C rule C-note | Exactly 3 hits, both sites in `atreeviewer/ui/facade.py` (:826, :2949). 41 multi-key call sites exist in the tree; only these name a retired spelling, so the deletion is enumerable and small |
 | Q6 | Keep the `pick` token as written; change the prose. | 2.B B02 | No grammar change, so `test_static_rules.py`'s README mirror stays row-for-row except for the keys in 2.B |
@@ -1264,16 +1271,19 @@ itself, and each one blocks a specific commit.
 * Voxel span ordering coarse-to-fine versus fine-to-coarse, and the LOD0-is-finest
   claim D02/D03 now encode: dev7 (`docs/order_impact.md`). Q9 fixes the *string*, not
   the ordering.
-* Whether the shipped asset scan recurses into `assets/yoshino_cherry_01/2026.6.5`: the
-  user ruled "top level only"; `resource.find_assets` already globs one level, and that
-  is a behaviour change, not a naming one.
-* The retired-format rejection path itself (`SUPPORTED_FORMAT_VERSIONS`, and the error
-  text a v3 file produces): dev3, then dev5's gap list. Q5 says the *compat readers*
+* Whether the shipped asset scan recurses into a subdirectory of
+  `assets/yoshino_cherry_01`: the user ruled "top level only"; `resource.find_assets`
+  already globs one level and the four shipped assets sit at that level, so this is a
+  behaviour question, not a naming one.
+* The format-version gate itself (`SUPPORTED_FORMAT_VERSIONS`, and the refusal text an
+  unsupported file produces): the container layer, with the fallback reader keeping its own
+  copy. Q5 says the *compat readers*
   go; it does not say the *compat diagnostic* goes.
 * `docs/CONTRACT.md`'s frozen text, except through ruling numbers (A0, 6.11 item 2).
 * The `tools/` ad-hoc probes (`_v4survey.py`, `_order_scan.py`, `_nvdata.py`, `_nvab.py`):
-  the first two read the retired v3 layout on purpose, so renaming them destroys wave 1
-  evidence; the last two call the v4 API and break on the renamed row keys (`audit R3`).
+  the first two read a retired layout on purpose, so renaming them destroys wave 1
+  evidence; the last two call the pre-rename row API and break on the renamed row keys
+  (`audit R3`). Their names are file names, so they are not naming residue either.
 * Anything that moves a byte: no offset, no element size, no `DrawParams` lane index,
   no header field order. 1.5 W8 and 3.5 bound the change to names.
 
@@ -1307,12 +1317,15 @@ nothing there pre-empt these rulings. Here is the answer to each, in its numberi
    (`facade.py:fill_lod_indices` `:942`, read by `lod_index_of` `:913`), and A42's shipped half landed with it.
 5. **`CLUSTER_DTYPE`, `CLUSTER_FLAG_VOXEL`, `ARRAY_NAMES`, `KIND_*`, `parent_lod_error`.**
    All of them change (Q2, "full change, online names too"): `REPRESENTATION_DTYPE`,
-   `REPRESENTATION_FLAG_VOXEL`, `representations`, `voxel_representation_indices`.
+   `representations`, `voxel_representation_indices`. The flag constant disappears rather
+   than being renamed, because the row now has a `type` field (A04).
    `KIND_MESH` / `KIND_VOXEL` name no retired word and stay. `parent_lod_error` already
    uses the viewer's word and stays too; the builder's `parentMinError` stays in
    FORMAT.md as the authority (W8), which is the answer to the last clause.
-6. **The stored-record convention.** FORMAT.md is right to keep `PackedCluster` /
-   `PackedInstance` and the builder's "part" as the builder's words, and that stays. The
+6. **The stored-record convention.** FORMAT.md is right to keep the builder's struct names
+   (`PackedRepresentation`, `PackedInstance`) as the builder's words, and that stays; the
+   builder's "part" is not a column the shipped instance record carries, so it is a history
+   word rather than a heading word. The
    viewer-facing name for the row a representation points at is **the representation row**
    (or, when the packaging matters, **the packaged row**); 1.1 forbids `part row`,
    `cluster row` and any new noun for it. So Appendix B6 has exactly one paragraph to
@@ -1499,18 +1512,19 @@ classifier, with no scratch file in the scan.  The `docs` column holds this file
 | `keep:review-record` | 0 | 0 | 0 | 0 | 0 | 791 | `docs/review/**`, another member's tree, recorded and never rewritten (`93b3663`) |
 | **total** | **9** | **159** | **268** | **341** | **368** | **826** | 2489 hits over 64 files at `93b3663`; 119 actionable and 46 keeps with no row, none of the actions in a document |
 
-The six documentation lines G3 leaves, in order of appearance and each with the rule that
-allows it:
+The documentation lines G3 leaves, each with the rule that allows it. The byte-layout
+rewrite moves the `docs/FORMAT.md` ones, so they are named by their place in that document
+rather than by a line number:
 
 | line | content | allowed by |
 | --- | --- | --- |
-| `README.md:5` | "which the builder calls clusters" | W2, the attribution form |
-| `docs/FORMAT.md:384` | `### PackedCluster (64 bytes) -- one row per representation` | Q2, struct name in a heading |
-| `docs/FORMAT.md:1204` | table row `4 PackedCluster \| holds \| 64 bytes ...` | Q2, same |
-| `docs/FORMAT.md:1268` | size row `cluster element` | Q2, the element the array stores |
-| `docs/FORMAT.md:1316` | quoted requirement-matrix sentence | inside the marked Appendix B region, G5 |
-| (was `docs/CONTRACT.md:89`) | the `offset 116 u32 max_cluster_bricks` dump line | gone with section 2's 2026-12-13 rewrite, so the list is six rows |
-| `docs/CONTRACT.md:6806` | quotes "the part of a cluster" as the stale name | inside the marked ruling region 6762..6925, G5 |
+| `docs/FORMAT.md` section 4, representation heading | the builder's struct name as the heading subject, one row per representation | Q2, W2, struct name in a heading |
+| `docs/FORMAT.md` array table, representation row | the same struct name with the element size it stores | Q2, same |
+| `docs/FORMAT.md` element-size row | the element the representation array stores | Q2, the element the array stores |
+| `docs/FORMAT.md`, quoted requirement-matrix sentence | inside the marked Appendix B region | G5 |
+| (was `README.md:5`) | the builder attribution clause -- gone: this tree's opener names representations only | -- |
+| (was `docs/CONTRACT.md:89`) | the retired header dump line | gone with section 2's 2026-12-13 rewrite |
+| `docs/CONTRACT.md`, marked ruling region | quotes the stale name as the stale name | inside the ruling region, G5 |
 
 The 119 actionable hits at `93b3663` are all code: 78 plus 4 in `tests/fixtures/`, 21 in
 `cli/protocol.py`, 12 in `ui/facade.py`, 4 in `ui/dock_manager.py`.  No document is one.
@@ -1531,10 +1545,12 @@ The 119 actionable hits at `93b3663` are all code: 78 plus 4 in `tests/fixtures/
   could run (1128 / 10 / 4 / 13) into seven classes; class D's five stale pins are the
   only numeric ones, and none of the seven is a document.  This worktree carries no
   `assets/`, so dev8 states the gate residue it can measure (9.6, 9.7) and not the run.
-* **`docs/CONTRACT.md` section 2 stated container 2, format 3, a 240 byte header and 56 byte
-  instances** while rows 3 and 4 of the same table carried the v4 array names. That is closed
-  on 2026-12-13: section 2 now reads the four shipped headers back -- container 2, format 4,
-  the 168 byte header, the twelve-array table -- and names the four files it measured.
+* **`docs/CONTRACT.md` section 2 once stated container 2, a retired format version, a 240 byte
+  header and 56 byte instances** while rows 3 and 4 of the same table carried the retired
+  array names. That was closed on 2026-12-13 against the headers of that day: section 2 read
+  them back and named the four files it measured. The shipped headers now read container 2
+  and format version 5 over the eleven-array table with a 168 byte header, so section 2 is due
+  the same re-read -- it is not this contract's file to edit (A0).
 * **The recorded default-tier manifest** still names cases by their pre-rename functions, so
   cases that only run in the default tier are attributed to old names until someone re-runs
   that tier with `--refresh`.
