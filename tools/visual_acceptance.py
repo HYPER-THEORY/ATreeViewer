@@ -197,6 +197,7 @@ import re
 import sys
 import time
 import traceback
+from typing import Optional
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(HERE)
@@ -599,31 +600,33 @@ BASELINE_WITHDRAWN = {}
 #: record's pair for this sentence (0.04326 against 0.05859 for the D root)
 #: cannot be re-used: the root row is empty in format 5, see :data:`GATE_RECIPES`.
 GATE_FRAME_SIZE = (640, 480)
-#: The two recipes, per asset.  R0 proves "the device drew this asset's root as one item"; R64
-#: proves "the device drew 64 nodes of it, and the pixel variety scales with the draw set".  Four
-#: assets times two recipes is the eight frames the thresholds were calibrated on, and one run of
-#: this tool contributes the two frames of the asset it loaded, so a four tier sitting covers the
-#: whole table without loading four assets into one process (a tier A draw of that size is the case
+#: The two recipes, per asset.  R0 proves "the device drew one item of this asset and the frame is not
+#: the bare background ramp"; R64 proves "it drew 64 items of it, and the pixel variety scales with the
+#: draw set".  Four assets times two recipes is the eight frames the thresholds were calibrated on, and
+#: one run of this tool contributes the two frames of the asset it loaded, so a four tier sitting covers
+#: the whole table without loading four assets into one process (a tier A draw of that size is the case
 #: :data:`WIDE_DRAW_NODES` exists to bound).
-#: R0's premise is a format 4 fact and the shipped bake refuses it: on the format 5 container the root
-#: row is a proxy whose own representation is empty.  Measured on tier D, ``node draw 0`` answers 1 item
-#: with 0 vertices, and both frames it renders measure coverage 0.0, 0 covered pixels, 0 foreground
-#: levels (640x480 and 64x64, ``cache/probe_d_r0*.png``; the same reading through the lane in
-#: ``cache/va_drift_D`` and ``cache/va_record_D``, where the two R0 frames are still byte identical to
-#: each other and to the same stage of the proof sitting ``cache/va_proof_D`` (one digest
-#: ``75dcd4cdb32e13f7`` in all three);
-#: tier A answers the same way, 1 item at 0 vertices and coverage 0.0 with 0 levels in
-#: ``cache/va_smoke_A``, so this is the container's shape and not one tier's).  The container says why:
-#: representation 166 -- node 0's only row, assembly space -- carries
-#: 0 voxels, 0 bricks and 0 elements.  So R0 is the one stage of this table that a format 5 run cannot
-#: clear at its present floors, and a full twelve-step sitting exits :data:`EXIT_BASELINE_DRIFT` on
-#: ``12 gate R0 clears its pixel floors`` while every pixel baseline id passes.  The remedy is a ruling
-#: about what R0 is for -- the empty root row is exactly what the whole-asset verb descends past -- and
-#: not an edit to these numbers from a baseline round.
+#: Both recipes name the first N nodes whose chosen representation *stores* geometry, not the first N
+#: node ids.  That distinction is the container's, not a preference: format 5 closes each tree with a
+#: coarse proxy row -- tier D's node 0 resolves to representation 166, which carries 0 voxels, 0 bricks
+#: and 0 elements -- so an id-order draw set uploads an empty item and measures coverage 0.0, 0 covered
+#: pixels and 0 foreground levels (measured at 640x480 and 64x64 in ``cache/probe_d_r0*.png``, and again
+#: through the lane in ``cache/va_drift_D``, ``cache/va_record_D`` and ``cache/va_proof_D``, where the
+#: two R0 frames were byte identical to each other and to the empty frame; tier A answered the same way
+#: in ``cache/va_smoke_A``).  The empty root row is what ``HeadlessController.draw_all`` descends past,
+#: and it is what a gate that asks "did the device draw something" has to step over too.
+#: The floors are re-measured from that selection on all four shipped tiers through the CLI path at
+#: :data:`GATE_FRAME_SIZE` (2026-12-21, one cold process per tier, warm frame): one storing node reads
+#: coverage 0.03388 / 10 409 px / 11 levels / maxdev 113 on tier A, 0.03618 / 11 114 / 15 / 120 on B,
+#: 0.03870 / 11 888 / 17 / 113 on C and 0.03900 / 11 981 / 18 / 104 on D.  Every floor sits at least a
+#: quarter under the weakest of those, because the gate has to clear on the tier that reads worst.
+#: R64's floors were calibrated against the id-order draw set and hold for the storing-node one too:
+#: the same lane at 64 nodes reads coverage 0.04085, 12 548 covered pixels and 55 levels on tier D and
+#: 0.04393 / 13 495 / 77 on tier A, and its 64x64 pair is the 0.05444 / 223 px / 19 levels row above.
 GATE_RECIPES = (
     {"name": "R0", "nodes": 1, "items": 1,
-     "min_coverage": 0.010, "min_covered_pixels": 3072,
-     "min_foreground_levels": 16, "min_background_deviation": 16},
+     "min_coverage": 0.020, "min_covered_pixels": 7000,
+     "min_foreground_levels": 8, "min_background_deviation": 64},
     {"name": "R64", "nodes": 64, "items": 64,
      "min_coverage": 0.015, "min_covered_pixels": 4608,
      "min_foreground_levels": 48, "min_background_deviation": 16},
@@ -3228,7 +3231,10 @@ class Capture:
         ``wide_frame`` then repeats the reading on a frame that has ranges to cull, because one root
         item is a frame with nothing to cull: kept and total agree by construction, and this build
         measures ``voxel_ranges_planned: 0`` on the roots-only frame of every one of the four assets
-        (the root's own representation is a triangle mesh, so the compute raster has no job to plan).
+        (a format 5 root carries the coarse proxy row that closes its branch, which stores no voxels,
+        no bricks and no elements, so the compute raster has no job to plan -- the same row
+        :meth:`atreeviewer.cli.controller.HeadlessController.draw_all` and :meth:`geometry_nodes` step
+        over).
         That frame is bounded by :data:`WIDE_DRAW_NODES` rather than by the asset, for the reason the
         constant records: past a few hundred nodes of tier A the device refuses the upload and the
         refusal is terminal.  The result is scoped by its own keys -- it describes the compute frames,
@@ -4865,17 +4871,28 @@ class Capture:
         everything = _plain(view.draw_everything()) or {}
         self.settle(250.0)
         self.ensure_frame()
-        roots = drawn()
-        want = sorted(int(model.node_at(r)) for r in model.roots())
-        self.shot("03_outline_draw_all", win, "widget", "every root drawn from the outliner", roots)
-        self.check("03 drawing every root answers for the whole asset",
-                   not everything.get("refusal") and roots["pairs"] > 0
-                   and set(want).issubset(set(roots["drawn"]))
-                   and roots["tab_items"] == roots["pairs"],
-                   "the frame holds %r of the %r root nodes the tree reports, with %r pairs and "
-                   "%r items the tab reads back; the panel said: %s"
-                   % (len(set(want) & set(roots["drawn"])), len(want), roots["pairs"],
-                      roots["tab_items"], _ascii(everything.get("refusal") or "no refusal")))
+        asset_frame = drawn()
+        roots = sorted(int(model.node_at(r)) for r in model.roots())
+        stores = self.geometry_nodes()
+        self.shot("03_outline_draw_all", win, "widget",
+                  "the whole asset drawn from the outliner, one row per node that stores",
+                  asset_frame)
+        # "Draw everything" and "draw the roots" are different answers on format 5, and the outliner is
+        # where the difference shows: a root carries the coarse proxy row that closes its branch and
+        # stores nothing, while every node under it has a row of its own, so tier D's button names 294
+        # of its 296 nodes and node 0 is not among them.  The check pins the set the panel put on the
+        # frame against the nodes that store geometry -- the same rule tests/test_cli_draw_cover.py
+        # holds on the CLI side -- and that naming them did put rows on the session's book.
+        self.check("03 drawing everything names every node that stores geometry",
+                   not everything.get("refusal") and asset_frame["pairs"] > 0
+                   and sorted(asset_frame["drawn"]) == stores
+                   and len(stores) >= len(roots)
+                   and asset_frame["tab_items"] == asset_frame["pairs"],
+                   "the frame holds %r of the %r nodes that store geometry, against the %r root nodes "
+                   "the tree reports, with %r pairs and %r items the tab reads back; the panel said: %s"
+                   % (len(set(stores) & set(asset_frame["drawn"])), len(stores), len(roots),
+                      asset_frame["pairs"], asset_frame["tab_items"],
+                      _ascii(everything.get("refusal") or "no refusal")))
         # The check above proves the session handed the renderer a row per drawn pair.  It does not
         # prove a person sees the model, which is what the acceptance list signs off, so the same
         # state is measured on its pixels with the counts named apart (FRAME_METRIC_LENS): a
@@ -4884,7 +4901,7 @@ class Capture:
         canvas = self.viewport()
         on_screen = self.shot("03_draw_all_viewport_only", canvas, "widget",
                               "the drawn set as the viewport paints it, panel chrome outside",
-                              roots)
+                              asset_frame)
         full_frame = {"metric_lens": FRAME_METRIC_LENS,
                       "draw_table": self.draw_table_evidence(),
                       "geometry": self.geometry_evidence(
@@ -4943,7 +4960,7 @@ class Capture:
             "subtree": subtree,
             "frame": {"row": eye, "node": branch_node, "size": model.subtree_size_of(eye),
                       "empty": empty, "drawn": wider, "undrawn": after,
-                      "roots": roots, "refusal": _ascii(draw.get("refusal") or ""),
+                      "draw_all": asset_frame, "refusal": _ascii(draw.get("refusal") or ""),
                       "cleared": back},
             "pool": scan["nodes_with_representations"][:12],
             "scanned": scan["scanned"],
@@ -6875,11 +6892,33 @@ class Capture:
         """
         return self.check(name, ok, detail, drift=True)
 
+    def geometry_nodes(self, limit: Optional[int] = None) -> list:
+        """The nodes whose chosen representation actually stores something, ascending, cut at ``limit``.
+
+        Node 0 of a format 5 tree does not answer "did the device draw something": its row is the coarse
+        proxy that closes the branch and stores no vertices, no voxels and no bricks, so an id-order draw
+        set of one node uploads an empty item and the frame is the background ramp.  This walks the same
+        descent :meth:`atreeviewer.cli.controller.HeadlessController.draw_all` makes, bounded by the
+        recipe's count.  A short answer is not padded out to the count; it fails the draw-set check and
+        names the numbers it refused on, which is the only way an asset with too few painted nodes shows
+        up as anything other than a passing frame.
+        """
+        controller = self.controller
+        nodes = []
+        for node in range(int(controller.node_count())):
+            if controller._row_stores_geometry(node):
+                nodes.append(node)
+                if limit is not None and len(nodes) >= int(limit):
+                    break
+        return nodes
+
     def gate_stage(self, recipe: dict) -> dict:
         """One recipe of the gate: set the draw book, render the state twice, grade the pair.
 
-        R0 asks "did the device draw this asset's root as one item"; R64 asks "did it draw 64 nodes
-        of it, and does the pixel variety scale with the draw set".  The renders go through the
+        R0 asks "did the device draw one item of this asset, and is the frame something other than the
+        bare background ramp"; R64 asks "did it draw 64 items of it, and does the pixel variety scale
+        with the draw set".  Both counts come from :meth:`geometry_nodes`, so they count nodes that carry
+        geometry rather than node ids.  The renders go through the
         product's own frame door (:meth:`atreeviewer.cli.controller.HeadlessController.render`),
         which writes the readback PNG and the statistics block: that is the **CLI path** of spec 4.2
         -- no window, no HUD, and therefore byte reproducible, so the determinism answer for these
@@ -6903,7 +6942,7 @@ class Capture:
         drawn_before = list((controller.state() or {}).get("drawn") or [])
         record["drawn_before"] = len(drawn_before)
         node_count = int(getattr(controller.resource, "node_count", lambda: 0)())
-        nodes = list(range(min(int(recipe["nodes"]), max(1, node_count))))
+        nodes = self.geometry_nodes(min(int(recipe["nodes"]), max(1, node_count)))
         record["nodes"] = len(nodes)
         if self.deadline.left_s() < 3.0:
             self.gate_refuse(stage, "budget", "no run time left to render this recipe")
