@@ -110,10 +110,10 @@ def import_nodes(tree: ast.AST) -> list:
     """Every ``import`` and ``from`` statement of a parsed file, in ``ast.walk`` order.
 
     Three rules want exactly this list from the same trees -- the pytest import ban, the Qt
-    binding scan and the tools boundary -- and each walked the whole module to find it.  A
-    5900 line test module holds about 30 000 nodes and a dozen imports, so the filter runs
-    once per parse and the rules read its result.  Only the walk is shared; every rule still
-    reads every import node it read before.
+    binding scan and the tools boundary -- and each walked the whole module to find it.  The
+    biggest test module here is about nine thousand lines, seventy thousand nodes and three
+    dozen imports, so the filter runs once per parse and the rules read its result.  Only
+    the walk is shared; every rule still reads every import node it read before.
     """
     if tree is None:
         return []
@@ -241,7 +241,8 @@ class StaticCheckTest(unittest.TestCase):
         # CONTRACT.md 10.32: the icons QSS cannot produce.  Painting a QPixmap and re-putting it on
         # the widgets that lose it (a dock title button, a combo arrow) is the file's whole job, so
         # the binding is not an escape from the boundary; it carries no style proxy, because an
-        # application-wide one costs every style query in the ui (cache/p16_paired.log).
+        # application-wide one costs every style query in the ui (ruled in CONTRACT.md 10.32,
+        # measured in the same pass -- the scratch log that recorded it is long gone).
         "atreeviewer/ui/icons.py": "dev3: the drawn icon factory, the dock title arming and the themed combo box",
         "atreeviewer/ui/main_window.py": "dev3: the window, its tabs, its status bar and the readiness QTimer",
         "atreeviewer/ui/material_editor.py": "dev3: the material editing widgets",
@@ -465,7 +466,7 @@ class StaticCheckTest(unittest.TestCase):
         in the suite already does, so this is a level rule and not a standard rule: it
         never asks a test to assert less.
 
-        Cost, measured: 930 ms of walks over the 20 test modules before the two cuts below,
+        Cost, measured: 930 ms of walks over every test module before the two cuts below,
         74 ms after.  A reply envelope is only ever bound by a call that spells ``send(``, so
         a module without that text has nothing here to flag, and the surviving modules are
         walked once, collecting both halves, instead of twice.
@@ -512,6 +513,25 @@ class StaticCheckTest(unittest.TestCase):
             offenders,
             "a send reply is the ok/cmd/data/ms/err envelope, unwrap data with harness.assert_ok before "
             "reading a payload key:" + os.linesep + os.linesep.join(offenders),
+        )
+
+    def test_the_envelope_list_is_what_the_protocol_actually_writes(self):
+        """The rule above is only as good as its list, so the list is read, not remembered.
+
+        ``REPLY_ENVELOPE_KEYS`` decides what this module refuses to flag.  A key the protocol
+        adds and this tuple does not know turns every honest read of it into a violation, and a
+        key this tuple keeps after the protocol dropped it makes the rule blind at that name --
+        the failure nobody sees, because a wider whitelist never complains.  One call and one
+        parse, no child process.
+        """
+        import json
+
+        from atreeviewer.cli import protocol
+
+        written = tuple(json.loads(protocol.envelope(True, "probe")))
+        self.assertEqual(
+            written, REPLY_ENVELOPE_KEYS,
+            "cli/protocol.py writes a reply envelope this module's rule does not describe",
         )
 
 

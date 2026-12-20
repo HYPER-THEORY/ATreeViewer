@@ -1391,9 +1391,11 @@ class DebugOverlayPixelTest(unittest.TestCase):
 
 
 #: Reference asset for the real data overlay evidence. Asset D is the smallest
-#: shipped tree, and only every ``REAL_NODE_STEP`` th node is uploaded: drawing all
-#: 291 default representations costs about 166 MB of vertex buffers and two seconds,
-#: every sixth one still covers both a mesh leaf and a voxel proxy path.
+#: shipped tree: 296 nodes over 167 representation rows, three of them mesh rows.
+#: Every node has a default representation, and drawing all 296 of them costs about
+#: 870 MB of vertex and index buffers and a couple of seconds, so only every
+#: ``REAL_NODE_STEP`` th one is uploaded -- 50 uploads, about 150 MB, which still
+#: covers a mesh leaf, a voxel level and node 0's coarse proxy row.
 REAL_ASSET = "D"
 REAL_NODE_STEP = 6
 #: Layers contract section 10 asks to see painted on a real tree.
@@ -1642,6 +1644,229 @@ class RealAssetOverlayTest(unittest.TestCase):
         self.assertEqual(int(mips.shape[0]), self.resource.node_count())
         levels = sorted(set(int(v) for v in mips))
         self.assertGreaterEqual(len(levels), 2, "one mip level cannot show a label")
+
+    def test_representation_rows_match_the_core_dtype(self):
+        """The representation mirror in ``_fake`` is pinned to dev1's 56 byte row.
+
+        ``channels.representation_is_voxel`` answers from the ``type`` column of a
+        representation table, so a column that only one side renamed changes what a fixture
+        says a row *is* without any call failing -- the same silent degradation the node pin
+        above exists for. Every width here is read off ``container``, not remembered here.
+        """
+        from atreeviewer.core.container import (
+            ARRAY_ELEMENT_SIZES,
+            ARRAY_NAMES,
+            REPRESENTATION_DTYPE,
+        )
+
+        names = list(REPRESENTATION_DTYPE.names or ())
+        self.assertEqual(
+            names, [entry[0] for entry in _fake.REPRESENTATION_COLUMNS],
+            "core.REPRESENTATION_DTYPE and _fake.REPRESENTATION_COLUMNS disagree",
+        )
+        # docs/NAMING.md W8: the size assertion carries the builder's width, so the three
+        # numbers have to agree rather than each be typed in by hand.
+        self.assertEqual(
+            ARRAY_ELEMENT_SIZES[ARRAY_NAMES.index("representations")],
+            REPRESENTATION_DTYPE.itemsize,
+            "the element size table and the record dtype disagree",
+        )
+        self.assertEqual(REPRESENTATION_DTYPE.itemsize, 56,
+                         "the representation row moved off the builder's 56 bytes")
+        mirror = np.dtype(_fake.REPRESENTATION_COLUMNS)
+        self.assertEqual(mirror.itemsize, REPRESENTATION_DTYPE.itemsize)
+        self.assertEqual(
+            [REPRESENTATION_DTYPE.fields[name][1] for name in names],
+            [mirror.fields[name][1] for name in names],
+            "the field offsets moved",
+        )
+        self.assertEqual(
+            [REPRESENTATION_DTYPE.fields[name][0].shape for name in names],
+            [mirror.fields[name][0].shape for name in names],
+            "a fixed width column changed shape",
+        )
+        # The format 5 half: one attribute pair for both kinds and no flag word. A row
+        # that still split the mesh and voxel streams would carry four attribute columns.
+        self.assertEqual(
+            [name for name in names if "attribute" in name],
+            ["attribute_offset", "attribute_stride"],
+            "the representation row carries more than the one shared attribute pair",
+        )
+        self.assertNotIn("flags", names, "the row grew a flag word back")
+        for column in ("type", "lod_error", "decode_info_index", "num_verts", "num_voxels",
+                       "num_bricks"):
+            self.assertIn(column, names, "the row lost a column the layers read")
+        table = _fake.representation_table()
+        self.assertEqual(list(table.dtype.names or ()), names)
+        self.assertEqual(table.dtype.itemsize, REPRESENTATION_DTYPE.itemsize)
+        # A fixture row answers the kind question the way a file does: one ``type`` column.
+        self.assertEqual(
+            [int(row["type"]) for row in table],
+            [_fake.REPRESENTATION_TYPE_MESH, _fake.REPRESENTATION_TYPE_VOXEL],
+        )
+
+    def test_both_kinds_read_one_attribute_stream_at_one_width(self):
+        """Format 5 has ONE attribute stream, so every row declares the same record width.
+
+        The width comes from the header flags -- normal, the optional tangent, the
+        unconditional colour slot, then ``num_tex_coords`` UV pairs -- and a representation
+        row repeats it in ``attribute_stride``. Checked on a shipped tree: the table's
+        distinct widths collapse to the header's number for mesh rows and voxel rows alike,
+        and the rows tile the stream byte for byte. A file that still kept two streams
+        would answer with two widths here and a table that did not tile.
+        """
+        header = self.resource.header
+        want = 4 + (4 if header.has_tangents else 0) + 4 + 4 * header.num_tex_coords
+        self.assertEqual(want, header.attribute_stride,
+                         "the stride the header derives is not the field tuple above")
+        rows = self.resource.representation_rows
+        self.assertEqual(sorted(set(int(row["attribute_stride"]) for row in rows)), [want],
+                         "the representation table declares more than one record width")
+        from atreeviewer.core.container import (
+            REPRESENTATION_TYPE_MESH,
+            REPRESENTATION_TYPE_VOXEL,
+        )
+
+        mesh_rows = rows[rows["type"] == REPRESENTATION_TYPE_MESH]
+        voxel_rows = rows[rows["type"] == REPRESENTATION_TYPE_VOXEL]
+        self.assertTrue(len(mesh_rows) and len(voxel_rows),
+                        "asset %s has one kind only, so the shared stream is unproven"
+                        % REAL_ASSET)
+        for label, subset in (("mesh", mesh_rows), ("voxel", voxel_rows)):
+            self.assertEqual(
+                sorted(set(int(row["attribute_stride"]) for row in subset)), [want],
+                "the %s rows do not use the one shared width" % label,
+            )
+        offsets = [int(row["attribute_offset"]) for row in rows]
+        self.assertFalse([at for at in offsets if at % want],
+                         "an attribute offset lands mid record")
+        spans = sorted(
+            (int(row["attribute_offset"]),
+             int(row["attribute_offset"])
+             + (int(row["num_verts"]) + int(row["num_voxels"])) * want)
+            for row in rows
+        )
+        cursor = 0
+        for low, high in spans:
+            self.assertEqual(low, cursor,
+                             "the attribute ranges do not tile the stream: row starts at %d, "
+                             "the previous one ended at %d" % (low, cursor))
+            cursor = high
+        self.assertEqual(cursor, self.resource.attributes.nbytes,
+                         "the rows account for %d of the %d bytes the shared stream holds"
+                         % (cursor, self.resource.attributes.nbytes))
+
+    def test_the_shared_record_names_a_colour_field_whatever_the_flags_say(self):
+        """The colour slot is part of the record, so ``has_vertex_colors`` cannot remove it.
+
+        ``container.attribute_dtype`` builds one layout for both representation kinds, and the
+        header flag only says whether those four bytes are the asset's own colour or the white
+        the builder writes for an input that had none. The mesh/voxel record width the shipped
+        assets store is 12 bytes here: normal, colour, one UV pair.
+        """
+        from atreeviewer.core.container import attribute_dtype
+
+        header = self.resource.header
+        width = header.attribute_stride
+        names = ["normal"] + (["tangent"] if header.has_tangents else []) + ["color"]
+        names += ["uv%d" % index for index in range(header.num_tex_coords)]
+        record = attribute_dtype(
+            width, bool(header.has_tangents), True, header.num_tex_coords, header.uv_bits
+        )
+        self.assertEqual(list(record.names), names)
+        self.assertEqual(record.itemsize, width)
+        cursor = 0
+        for name in names:
+            self.assertEqual(record.fields[name][1], cursor,
+                             "%s is not where the field tuple above puts it" % name)
+            cursor += 4
+        self.assertEqual(cursor, width,
+                         "the field tuple is %d bytes wide, the header says %d" % (cursor, width))
+        # A flag that turns the asset's own colours off leaves the field in place: only the
+        # decoded geometry's channel changes, never the record.
+        off = attribute_dtype(
+            width, bool(header.has_tangents), False, header.num_tex_coords, header.uv_bits
+        )
+        self.assertEqual(list(off.names), list(record.names))
+        self.assertEqual(off.itemsize, record.itemsize)
+
+    def test_a_proxy_row_with_no_element_decodes_empty(self):
+        """A representation row may hold nothing at all, and that decodes empty not refuses.
+
+        Every shipped tree does this at the root: the coarse BVH proxy row stores no
+        vertices, no voxels and no bricks, and the renderer uploads it as an empty unit --
+        which is what lets ``_real_state`` draw node 0 at all. The counts are a property of
+        the row, not a corruption the reader has to talk back to.
+        """
+        rows = self.resource.representation_rows
+        bare = [
+            index for index in range(len(rows))
+            if int(rows[index]["num_verts"]) == 0
+            and int(rows[index]["num_voxels"]) == 0
+            and int(rows[index]["num_bricks"]) == 0
+        ]
+        self.assertTrue(bare, "no row of asset %s is empty, so this case proves nothing"
+                        % REAL_ASSET)
+        root = self.resource.default_representation(0)
+        self.assertIsNotNone(root, "the root node has no default representation")
+        self.assertIn(int(root.representation_index), bare,
+                      "the root's default row %d is not one of the empty rows %s"
+                      % (int(root.representation_index), bare))
+        geometry = self.resource.geometry(int(root.representation_index))
+        self.assertEqual((geometry.vertex_count, geometry.brick_count), (0, 0))
+        self.assertEqual(int(np.asarray(geometry.positions).shape[0]), 0)
+        self.assertEqual(int(np.asarray(geometry.indices).shape[0]), 0)
+        self.assertEqual(int(np.asarray(geometry.normals).shape[0]), 0)
+        entry = self.renderer.geometry_cache.upload(geometry, np.eye(4, dtype=np.float32))
+        self.assertEqual(entry.vertex_count, 0, "the empty row uploaded as something")
+        self.assertEqual(int(self.renderer.stats()["draws"]), len(self.renderer._draws),
+                         "the renderer's own draw count disagrees with the records")
+
+    def test_mesh_and_voxel_rows_decode_the_same_channels(self):
+        """One record layout, so both kinds decode to the same channel list.
+
+        ``num_tex_coords`` belongs to the file rather than to a representation kind, so a
+        mesh row of a shipped tree carries exactly the UV sets its voxel rows do, and the
+        colour field is in both records because it is one record. ``has_vertex_colors``
+        only decides whether a mesh's white fill is reported as a channel at all.
+        """
+        from atreeviewer.core.container import (
+            REPRESENTATION_TYPE_MESH,
+            REPRESENTATION_TYPE_VOXEL,
+        )
+
+        rows = self.resource.representation_rows
+        mesh_index = int(np.flatnonzero(rows["type"] == REPRESENTATION_TYPE_MESH)[0])
+        voxel_index = int(np.flatnonzero(rows["type"] == REPRESENTATION_TYPE_VOXEL)[0])
+        mesh = self.resource.geometry(mesh_index)
+        voxel = self.resource.geometry(voxel_index)
+        sets = self.resource.num_tex_coords
+        self.assertGreaterEqual(sets, 1, "asset %s stores no UV set, so the shared record "
+                                         "cannot be shown here" % REAL_ASSET)
+        self.assertEqual(len(mesh.uv_sets), sets)
+        self.assertEqual(len(voxel.uv_sets), sets)
+        for label, geometry, count in (("mesh", mesh, mesh.vertex_count),
+                                       ("voxel", voxel, voxel.vertex_count)):
+            self.assertGreater(count, 0, "the %s row is empty" % label)
+            self.assertEqual(geometry.normals.shape, (count, 3),
+                             "%s normals do not line up with its vertices" % label)
+            for index, uv in enumerate(geometry.uv_sets):
+                self.assertEqual(uv.shape, (count, 2),
+                                 "%s uv%d is not one pair per element" % (label, index))
+            finite = np.asarray(uv)
+            self.assertTrue(bool(np.all(np.isfinite(finite))),
+                            "%s decoded a UV outside the dequantized range" % label)
+        # The colour slot is in both records; the flag decides whose bytes are real.
+        self.assertEqual(int(np.asarray(voxel.colors).shape[1]), 4,
+                         "a voxel record lost the colour channel it stores its data in")
+        self.assertEqual(voxel.tangents is None, mesh.tangents is None,
+                         "the tangent flag is applied per representation kind")
+        if not self.resource.has_vertex_colors:
+            self.assertIsNone(
+                mesh.colors,
+                "a mesh row of an asset that declares no vertex colours reported the "
+                "builder's white fill as its own colour channel",
+            )
 
 
 if __name__ == "__main__":

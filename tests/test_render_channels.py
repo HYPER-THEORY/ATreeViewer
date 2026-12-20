@@ -6,9 +6,15 @@ Runnable three ways, no pytest:
     python tests/test_render_channels.py -v
     python -m unittest tests.test_render_channels    # from the worktree root
 
-Every case here uses the fake geometries in ``atreeviewer/render/_fake.py``, so
-the render branch is testable before ``atreeviewer.core`` is merged. A real GPU
-device is required; when wgpu cannot create one the whole module skips with a
+Every case here uses the fake geometries in ``atreeviewer/render/_fake.py``, which
+stand in for what ``atreeviewer.core.decode`` produces from one representation row,
+so the render ABI is pinned without a ``.atree`` file on disk. What that means for
+format 5: a mesh representation and a voxel representation share one attribute
+record and one ``attribute_stride``, and the record always names a colour field, so
+a geometry either carries the asset's own colours or it carries the builder's filler
+-- presence of the column is never the answer, only ``bHasVertexColors`` is. Cases
+here that exercise the filler side say so in the fixture, not in the layout. A real
+GPU device is required; when wgpu cannot create one the whole module skips with a
 reason instead of failing, so a machine without a working backend still gets a
 clean self-test line.
 
@@ -63,7 +69,9 @@ from atreeviewer.render.geometry import (  # noqa: E402
     MODEL_STANDARD,
     MODEL_TRUNK,
     RenderItem,
+    build_vertex_block,
     pack_material,
+    vertex_attributes,
     VERTEX_STRIDE,
 )
 from atreeviewer.render.materials_gpu import (  # noqa: E402
@@ -814,10 +822,10 @@ class RenderChannelTest(unittest.TestCase):
         a measurement, and the normal channels used to publish it as though the asset
         had answered. ``MISSING_STREAM`` is painted instead, in the four places an
         absent input is otherwise indistinguishable from a real one: a degenerate
-        vertex normal, the world normal derived from it, a draw with no colour
-        stream, and a draw with no tangent stream. Each is checked against the same
-        fixture with the stream present, so the magenta cannot be what the channel
-        always paints.
+        vertex normal, the world normal derived from it, a draw whose colour column is
+        filler rather than data, and a draw with no tangent frame. Each is checked
+        against the same fixture with the input real, so the magenta cannot be what the
+        channel always paints.
         """
         magenta = np.asarray(channels.MISSING_STREAM_RGB, np.int16)
         aspect = float(WIDTH) / float(HEIGHT)
@@ -863,8 +871,9 @@ class RenderChannelTest(unittest.TestCase):
         centre = pixels[HEIGHT // 2, WIDTH // 2, :3].astype(np.int16)
         self.assertTrue(
             bool(np.all(np.abs(centre - magenta) <= 1)),
-            "vertex_color painted %s for a draw with no colour stream; black would "
-            "read the same as an asset that really stored (0,0,0)" % (centre.tolist(),),
+            "vertex_color painted %s for a draw whose colour field is filler rather than "
+            "data; black would read the same as an asset that really stored (0,0,0)"
+            % (centre.tolist(),),
         )
         coloured = _fake.cube_geometry(representation_index=27, half=0.7)
         keep.append(coloured)
@@ -1075,8 +1084,11 @@ class RenderChannelTest(unittest.TestCase):
         finally:
             library.dispose()
         source = renderer_module.read_source_file("common")
-        # The accessor, not the raw struct lane: the record is 256 bytes now and the
-        # threshold sits inside a packed vec4, so only the accessor names it.
+        # The accessor, not the raw struct lane: the record is MATERIAL_SIZE bytes and
+        # the threshold sits inside a packed vec4, so only the accessor names it.
+        self.assertEqual(MATERIAL_SIZE, MATERIAL_FLOATS * 4)
+        self.assertGreater(MATERIAL_ALPHA_CLIP_INDEX * 4, 0)
+        self.assertLess(MATERIAL_ALPHA_CLIP_INDEX * 4, MATERIAL_SIZE)
         self.assertIn("mat_alpha_clip(mat) >= 0.0", source)
         self.assertNotIn("mat_alpha_clip(mat) > 0.0", source)
         # The default stays what core calls the default, wherever it is applied.
@@ -1920,7 +1932,15 @@ class RenderChannelTest(unittest.TestCase):
     # -- availability table ------------------------------------------------
 
     def test_available_channels_hides_what_the_asset_lacks(self):
-        """The shipped assets have no tangents, no colors and only UV0."""
+        """The shipped assets declare no tangents, no vertex colours and one UV set.
+
+        Two of the three are layout facts the header states and the record obeys: a
+        tangent field exists only when ``bHasTangents`` is on, and there is only one uv
+        record's worth of room. The colour one is not -- the shared record carries the
+        field whatever the flag says and the builder fills it white, so the channel is
+        hidden because the bytes are not colours, not because there is no column. That
+        distinction is what the reason text has to say, since it is what the user reads.
+        """
         shipped = _fake.FakeResourceFlags(
             has_tangents=False, has_vertex_colors=False, num_tex_coords=1
         )
@@ -1933,6 +1953,17 @@ class RenderChannelTest(unittest.TestCase):
                        *channels.MATERIAL_CHANNELS):
             self.assertIn(always, got)
         self.assertEqual(got, channels.available_channels(shipped))  # stable order
+
+        reasons = {row["name"]: row["reason"]
+                   for row in channels.describe_channels(shipped)}
+        self.assertIn("tangent", reasons[channels.VERTEX_TANGENT].lower())
+        self.assertIn("fill", reasons[channels.VERTEX_COLOR])
+        self.assertNotIn(
+            "stream", reasons[channels.VERTEX_COLOR],
+            "the colour channel is hidden because the field is not data, and a reason "
+            "that says the stream is missing describes a layout the file does not have",
+        )
+        self.assertIn("1 UV set", reasons[channels.UV1])
 
         full = _fake.FakeResourceFlags(
             has_tangents=True, has_vertex_colors=True, num_tex_coords=4
@@ -2447,16 +2478,20 @@ class _StubDevice:
 class GeometryCacheBudgetTest(unittest.TestCase):
     """Audit 5-A3: the upload cache has to stop growing at some point.
 
-    Measured on ``Tree_Yoshino_Cherry_01_A.atree``: two hundred single node
-    selections left 1970 MiB of buffers and 502 live GPU buffers in the cache, and
-    a sweep across the tree died at 6657 MiB / 1659 buffers with
-    ``GPUValidationError: Not enough memory left`` raised inside
-    ``wgpuDeviceCreateBuffer``. Every node carries its own instance transform, so
-    the (geometry, transform) key space is the whole tree, and no budget means no
-    ceiling.
+    The audit found no budget, and the arithmetic says why one is not optional: every
+    node here carries its own instance transform, so the (geometry, transform) key space
+    is the whole tree, and the tree's default set is far past what a device keeps. Read
+    off ``Tree_Yoshino_Cherry_01_A.atree``'s own header, the 2367 node defaults are 23 GiB
+    of vertex and index bytes -- 197 of them non empty and 3.6 GiB in the first two hundred
+    -- against a default budget of 1 GiB, so an unbudgeted sweep dies inside
+    ``wgpuDeviceCreateBuffer`` with ``GPUValidationError: Not enough memory left``. No
+    budget means no ceiling.
 
-    The bound is in bytes rather than entries because one voxel representation here costs
-    267 MiB while one small mesh costs kilobytes; an entry count would let a single
+    The bound is in bytes rather than entries because the two kinds of representation do
+    not cost the same order of magnitude: the largest voxel representation of tier A holds
+    221 829 voxels, and a voxel is a box of :data:`VERTS_PER_VOXEL` vertices at
+    :data:`VERTEX_STRIDE` bytes plus :data:`INDICES_PER_VOXEL` uint32 indices, so that one
+    entry is 247 MiB while one small mesh costs kilobytes. An entry count would let a single
     selection empty the device. And eviction retires without destroying, which is
     the other half of the audit: a buffer that a submitted command still reads
     aborts the process inside ``wgpuQueueSubmit``, so a cache under pressure must
@@ -3374,9 +3409,11 @@ class VoxelNormalByteTest(unittest.TestCase):
         """A voxel fixture whose colour alpha is ``byte`` on every voxel.
 
         The rgb stays white so nothing in the frame has to depend on a lit colour;
-        the byte rule itself is written to stay silent for a draw whose geometry
-        carries no colour stream at all, which ``geometry`` now decides from the
-        presence of the stream rather than from its rgb. ``away_share`` of the axes
+        the byte rule itself is written to stay silent for a mesh draw whose colour field
+        holds no data, which ``geometry`` decides from the header's
+        ``bHasVertexColors`` rather than from the bytes -- in format 5 the field exists
+        for both kinds, and for a voxel the alpha lane is the payload whatever the flag
+        says. ``away_share`` of the axes
         are negated, which is the shape a solver produces: an axis, not a direction.
         ``axis`` is the stored direction itself, because what the viewer paints from a
         lobe depends on how that lobe lies against the camera: an axis across the frame
@@ -4281,10 +4318,11 @@ class BackgroundRecordCostTest(unittest.TestCase):
         asset     50      0.0040     0.0062      0.0033     0.0048
 
     The whole frame around it, background on minus off, 9 repeats of the same build
-    interleaved so clock drift hits both halves equally (``cache/tmp_dev2_bg.py``,
-    noise is the half-split floor of the same run; 1280x800 then 800x500. The
-    ``shade`` rows name the channel requirement 3.3 removed, and stay because they
-    are the readings that set the bound; a re-measurement uses ``base_color``)::
+    interleaved so clock drift hits both halves equally (from a scratch probe that ran
+    outside the tree and is gone; noise is the half-split floor of the same run; 1280x800
+    then 800x500. The ``shade`` rows name the channel requirement 3.3 removed, and stay
+    because they are the readings that set the bound; a re-measurement uses
+    ``base_color``)::
 
         scene  backend  channel       on      off    delta    noise
         empty  hardware shade       0.135   0.123  +0.011   0.022
@@ -4305,14 +4343,14 @@ class BackgroundRecordCostTest(unittest.TestCase):
         asset  compute  base_color  2.057   2.070  -0.013   0.134
 
     Every empty-scene delta is 10 to 30 microseconds, the same three render pass
-    calls at the roughly 5 microseconds each that ``cache/tmp_dev2_ranges.py``
-    measured per record, and none of them separates from its own noise floor. The
+    calls at the roughly 5 microseconds each the same pass measured per record, and
+    none of them separates from its own noise floor. The
     only negative readings are the two cells whose noise is a quarter to one and a
     quarter millisecond, which is GPU queue depth, not this record. So contract 10.20
     stands as written: the extra record is real and it is free to keep.
 
-    What the bound covers was checked by injection, not assumed
-    (``cache/tmp_dev2_negative.py``): one extra per-frame ``create_bind_group``,
+    What the bound covers was checked by injection, not assumed: one extra per-frame
+    ``create_bind_group``,
     ``create_buffer``, ``write_buffer``, ``create_command_encoder`` or ``submit``
     inside the bracket moves the median to 0.0079, 0.0110, 0.0115, 0.0079 and
     0.0324 ms -- a 2 to 9x jump each, and the deterministic cases below fail on
@@ -4597,9 +4635,10 @@ class PresentedFrameGateTest(unittest.TestCase):
 
     The controller pushes the whole scene description on every presented frame and
     then reads the target twice, once for its pixel evidence and once for the viewport
-    bitmap. On the phase 15 build that cost, per frame at 1280x720 with 291 selected
-    representations (``cache/tmp_dev2_waveA.py``, ``cache/waveA/baseline_probe.log``
-    against ``cache/waveA/working_probe.log``, both on a quiet machine)::
+    bitmap. On the phase 15 build that cost, per frame at 1280x720 with a 291 item
+    selection (the count the probe pushed, not a fact about any file), measured by a
+    scratch probe outside the tree that is gone, baseline against working, both on a quiet
+    machine)::
 
         cost per presented frame     baseline  working
         create_buffer                2.0      0
@@ -4629,9 +4668,9 @@ class PresentedFrameGateTest(unittest.TestCase):
     last case below pins the other half, a map whose file only appears after the table
     was first read.
 
-    Each case is the report of one broken chain. ``cache/tmp_dev2_waveA_gates.py`` runs
-    this class in seven subprocesses, keeps the tracebacks in
-    ``cache/waveA/gates_matrix.log`` and prints the first failure of each; restoring the
+    Each case is the report of one broken chain. A scratch probe outside the tree ran this
+    class in seven subprocesses, kept the tracebacks in its own log and printed the first
+    failure of each; restoring the
     mechanism returns the class to five passes and no errors:
 
     * the whole wave off, i.e. the phase 15 build: all five cases fail, the rebuild case
@@ -6058,6 +6097,105 @@ class MaterialAbiPinTest(unittest.TestCase):
                 MODEL_CODES[model],
                 "%s reaches the shader as another model" % model,
             )
+
+
+class ColorFieldGateTest(unittest.TestCase):
+    """The colour field is layout; whether it holds colours is a value.
+
+    Format 5 gives a mesh representation and a voxel representation one attribute record
+    read at one ``attribute_stride``, and that record names a colour field
+    unconditionally, so the only thing entitled to answer "this asset has no colours" is
+    the header flag. A renderer that asks the column instead gets two wrong readings from
+    one shortcut: ``vertex_color`` paints the white fill the builder wrote, and -- with
+    ``has_color`` down -- the opacity gate, the semantic blue lane and the voxel normal
+    byte all stop working. All four shipped assets are exactly that case
+    (``bHasVertexColors`` off), which is why the distinction has to be pinned here rather
+    than left to whichever fixture happens to carry colours.
+
+    Nothing here needs a device: ``build_vertex_block`` is where the decision is made, and
+    the slot the answer lands in is read out of ``common.wgsl`` and out of
+    ``vertex_attributes`` rather than remembered as a number.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.common = renderer_module.read_source_file("common")
+
+    def color_slot(self):
+        """The vertex location the shader reads colour at, and its width in floats."""
+        found = re.search(r"@location\((\d+)\)\s+color:\s*vec4<f32>", self.common)
+        self.assertTrue(found, "common.wgsl reads no vec4 colour attribute")
+        slot = int(found.group(1))
+        attributes = vertex_attributes()
+        self.assertEqual(
+            attributes[slot]["offset"] % 16, 0,
+            "the colour slot the shader names is not a 16 byte boundary of the block",
+        )
+        self.assertEqual(attributes[slot]["format"], "float32x4")
+        return slot
+
+    def test_a_filled_field_uploads_and_reports_no_data(self):
+        slot = self.color_slot()
+        fill = _fake.cube_geometry(representation_index=91, half=0.6, with_colors="fill")
+        self.assertIsNotNone(fill.colors, "the fixture is the format 5 case")
+        self.assertTrue(bool(np.all(fill.colors == 1.0)),
+                        "the fill is what the builder writes: every byte 255")
+        block, indices, meta = build_vertex_block(fill, has_vertex_colors=False)
+        self.assertFalse(
+            meta["has_color"],
+            "the gate reported the builder's white fill as asset colour data, so every "
+            "shader rule keyed off has_color would read a stream the asset never authored",
+        )
+        self.assertEqual(block.shape[1] * 4, VERTEX_STRIDE)
+        self.assertEqual(
+            block[:, slot * 4:slot * 4 + 4].tolist(),
+            np.ones((block.shape[0], 4), np.float32).tolist(),
+            "a field the gate calls filler stopped being uploaded, which changes the "
+            "vertex layout -- the field is layout, the flag is a value",
+        )
+        self.assertEqual(indices.size, fill.indices.size)
+
+    def test_the_flag_alone_turns_the_same_field_into_data(self):
+        slot = self.color_slot()
+        authored = _fake.cube_geometry(representation_index=92, half=0.6)
+        authored.colors = np.ones((authored.colors.shape[0], 4), np.float32)
+        block, _indices, meta = build_vertex_block(authored, has_vertex_colors=True)
+        self.assertTrue(
+            meta["has_color"],
+            "an asset that declares colours lost them because the bytes happened to be "
+            "uniform -- presence of the data was asked, not whether the asset declared it",
+        )
+        self.assertEqual(block[:, slot * 4:slot * 4 + 4].sum(), block.shape[0] * 4.0)
+
+    def test_a_voxel_field_is_data_whatever_the_flag_says(self):
+        voxels = _fake.brick_voxel_geometry(representation_index=93, lod_error=0.12)
+        _block, _indices, meta = build_vertex_block(voxels, has_vertex_colors=False)
+        self.assertTrue(
+            meta["has_color"],
+            "a voxel's colour column is rgb plus the normal byte in alpha, so the mesh "
+            "flag cannot speak for it",
+        )
+        _block, _indices, default = build_vertex_block(voxels)
+        self.assertEqual(meta["has_color"], default["has_color"])
+
+    def test_an_absent_column_is_absent_even_when_the_flag_lies(self):
+        bare = _fake.cube_geometry(representation_index=94, half=0.6, with_colors=False)
+        self.assertIsNone(bare.colors, "no column at all")
+        _block, _indices, meta = build_vertex_block(bare, has_vertex_colors=True)
+        self.assertFalse(
+            meta["has_color"],
+            "the gate raised has_color for a geometry with nothing to read",
+        )
+
+    def test_without_the_flag_presence_is_all_the_answer_gets(self):
+        """The fallback the loader has to know about: no flag, no opinion."""
+        fill = _fake.cube_geometry(representation_index=95, half=0.6, with_colors="fill")
+        _block, _indices, meta = build_vertex_block(fill)
+        self.assertTrue(
+            meta["has_color"],
+            "with no flag named, the column's presence decides, which is the reading a "
+            "builder intends -- so a caller that has the header has to pass it on",
+        )
 
 
 class _TimingResult(unittest.TextTestResult):

@@ -3338,7 +3338,8 @@ class TestHierarchyOutline(unittest.TestCase):
         """One source for the painted rectangles and for the hit test, and no overlap.
 
         A name sized to the badge rather than to the first surviving right hand zone ran
-        86 px through the material tag (cache/p17_outline_width.log).  That is the exact
+        86 px through the material tag (measured in a scratch log outside the tree, since
+        deleted).  That is the exact
         defect the user reported as "the layout is a mess", so it is pinned here at every
         depth and at every width the dock can be resized to.
         """
@@ -3379,7 +3380,8 @@ class TestHierarchyOutline(unittest.TestCase):
             for (first, a), (second, b) in zip(kept, kept[1:]):
                 self.assertLess(a.right(), b.left(), (width, [k for k, _z in kept]))
         # And on the widget it paints on, at the rectangle Qt handed the delegate.  Node 3 is
-        # the depth 2 row the 700 px dock shows without scrolling (cache/tmp/_why3.log).
+        # the depth 2 row the 700 px dock shows without scrolling, read back from the
+        # rectangle the delegate was handed.
         zones = self._zones(3)
         self.assertEqual(self.model.depth_at(self._row(3)), 2)
         self.assertGreaterEqual(zones["name"].width(), NAME_MIN_W, zones)
@@ -3465,7 +3467,7 @@ class TestHierarchyOutline(unittest.TestCase):
         self.assertEqual(self.view.open_nodes(), sorted(internal))
         # Closing to a depth has to collapse what the user had opened past it, or the button
         # labelled "2 deep" leaves a fully expanded tree on screen (measured pre-fix:
-        # 10 branches still open while the status line claimed 3, cache/tmp/_why.log).
+        # 10 branches still open while the status line claimed 3).
         self.assertEqual(self.view.expand_depth(EXPAND_DEPTH), 3)
         self.assertEqual(self.view.open_nodes(), [0, 1, 2])
         self.assertEqual(self.view.collapse_all(), 0)
@@ -4583,8 +4585,8 @@ class TestHierarchyOutline(unittest.TestCase):
     def test_the_tab_fits_a_dock_the_window_can_actually_hand_out(self):
         """The tab has a floor, it is not a second unbounded one, and the tree is not what sets it.
 
-        507 px is what the offscreen plugin measured for this toolbar
-        (``cache/p17_outline_width.log``) and the retired graph asked for 200 px from a hard
+        507 px is what the offscreen plugin measured for this toolbar, and the retired
+        graph asked for 200 px from a hard
         ``setMinimumWidth`` with no toolbar at all; the extra was what the ruling's full toolbar
         costs.  That extra is a sum of text widths, so it is not one number on every platform: the
         same controls answer 425 px under the offscreen plugin and 274 px on a Windows desktop whose
@@ -4990,8 +4992,11 @@ class TestViewportTab(unittest.TestCase):
         bare = {"has_tangents": False, "has_vertex_colors": False, "num_tex_coords": 1}
         names = default_available_channels(bare)
         self.assertEqual(names, list(channels.available_channels(bare)))
-        # The vertex half follows the asset: one UV set, no tangents, no colors.  The
-        # material half is unconditional, because a channel that reads the shading model
+        # The vertex half follows what the asset *declares*: one UV set, no tangents, and
+        # no authored colours -- the last of those is a value, not a hole in the layout,
+        # because format 5 stores a colour field for every vertex and the flag alone says
+        # whether the bytes are the asset's. The material half is unconditional, because
+        # a channel that reads the shading model
         # has something to show even when no texture is bound (CONTRACT.md section 5).
         self.assertEqual(names, ["vertex_normal", "uv0", "material_id",
                                 "base_color", "world_normal", "roughness", "metallic",
@@ -5024,6 +5029,21 @@ class TestViewportTab(unittest.TestCase):
                          "asset has only 2 UV set(s)")
         self.assertEqual(channel_reason(bare, "vertex_tangent"),
                          "asset stream carries no tangents")
+        # The colour reason is a different kind of sentence from the tangent one: format 5
+        # gives a mesh the same colour field a voxel has, so nothing is missing from the
+        # layout -- the bytes are the builder's fill. A reason that claimed a missing stream
+        # would promise the user a file shape the container does not have.
+        color_reason = channel_reason(bare, "vertex_color")
+        self.assertEqual(
+            color_reason,
+            [row for row in channels.describe_channels(bare)
+             if row["name"] == channels.VERTEX_COLOR][0]["reason"])
+        self.assertIn("fill", color_reason)
+        self.assertNotIn("stream", color_reason)
+        self.assertEqual(
+            channel_reason(dict(bare, has_vertex_colors=True), "vertex_color"), "",
+            "an asset that declares colours lost the channel over what the bytes are",
+        )
         self.assertEqual(channel_reason(bare, "base_color"), "")
 
     def test_mouse_maps_to_orbit_camera(self):
@@ -8914,7 +8934,7 @@ class TestThemedIcons(unittest.TestCase):
 
         An earlier shape of this fix installed a ``QProxyStyle`` so ``standardIcon`` answered the
         drawn glyphs.  That puts a Python override under every style query the whole ui makes, and
-        a paired run measured it at +52 ms on 1.3 s of widget-heavy cases (``cache/p16_paired.log``)
+        a paired run measured it at +52 ms on 1.3 s of widget-heavy cases
         inside a file that has no 0.3 s of slack against its own budget.  Two corner buttons are
         not worth that, so the theme writes the icons on the buttons and leaves the style alone --
         which is what this checks from both sides, including that arming is idempotent, because the
@@ -8945,7 +8965,7 @@ class TestThemedIcons(unittest.TestCase):
 
         The multi-size pixmap is not decoration: ``QIcon`` resamples a lone pixmap smoothly,
         and a resampled edge keeps no exact theme color, which is what every gate below counts
-        (``cache/p16_probe4.log`` measured a 14px pixmap at icon size 16 losing all of them).
+        (a 14px pixmap at icon size 16 loses all of them).
         """
         ink = theme_module.PALETTE["fg"]
         # The two file doors of a texture row are here too (10.52): they replaced the words
@@ -9138,11 +9158,11 @@ class TestThemedIcons(unittest.TestCase):
         Qt's.  Nothing is dispatched by this fixture: the panel is parented to a widget that stays
         hidden, so the icon and the guard that is installed with it can only have come from the
         arming at construction.  That is a weaker claim than it looks, and it is measured: Qt
-        delivers a ``Polish`` to a hidden dock during its own construction (``cache/p16_arm11.log``
-        records events QChildEvent, Polish, FontChange, PaletteChange on a never-shown panel), so
+        delivers a ``Polish`` to a hidden dock during its own construction (a never-shown
+        panel is handed QChildEvent, Polish, FontChange and PaletteChange), so
         the dock-level hook in :mod:`atreeviewer.ui.dock_manager` reaches the same state and either
         site alone turns the paired source revert green.  The revert that discriminates the corner
-        is the mechanism itself (``cache/p16_revert3.log``: the arming mechanism off leaves five RED
+        is the mechanism itself (switching the arming mechanism off leaves five RED
         cases), and the resting state asserted here is what the product guarantees.
         """
         host = QWidget()
@@ -9171,8 +9191,8 @@ class TestThemedIcons(unittest.TestCase):
 
         Under the committed sheet an ordinary ``QDockWidget`` still shows *something* in the
         corner, but it is the platform glyph -- 92 anti-aliased pixels whose top colors are
-        ``#2b2a29`` and ``#161515``, none of them in the palette, and 0 of them theme ink
-        (``cache/p16_arm9.log``).  The sheet cannot name an image file (CONTRACT.md 7.1), which is
+        ``#2b2a29`` and ``#161515``, none of them in the palette, and 0 of them theme ink.
+        The sheet cannot name an image file (CONTRACT.md 7.1), which is
         the whole reason :func:`atreeviewer.ui.icons.arm_titlebar` exists, so the gate is measured
         on an un-armed dock and on the style answer it gets.
 
@@ -9230,10 +9250,10 @@ class TestThemedIcons(unittest.TestCase):
         A dock the ui does not arm, under the two ``none`` properties the theme used to carry, is
         exactly the reported defect: ``QStyleSheetStyle`` answers the properties itself and never
         asks the style below it, so both buttons hold a null icon, their size hint collapses to
-        18x4 and the corner paints nothing but the title bar (``cache/p16_probe3.log``).  Arming
+        18x4 and the corner paints nothing but the title bar.  Arming
         that same dock under that same sheet is the GREEN half, which is the half a stylesheet edit
         on its own never delivered -- and it is why the committed ``TabPanel`` keeps its glyph even
-        with these properties re-applied (``cache/p16_arm9.log``).
+        with these properties re-applied.
         """
         self._sheet(self.OLD_TITLEBAR)
         dock = QDockWidget("unarmed", self.window)
@@ -9281,9 +9301,9 @@ class TestThemedIcons(unittest.TestCase):
 
         ``QDockWidget`` re-reads its style's title pixmaps inside ``setFloating``, after the last
         event the dock itself is handed, so arming from ``TabPanel.event()`` loses that race: a
-        dock armed once and floated came back with 0 ink pixels on both buttons (row C of
-        ``cache/p16_arm5.log``; widening the dock-level event list to ParentChange and
-        LayoutRequest changed nothing, row A).  :func:`arm_titlebar` therefore leaves a filter on
+        dock armed once and floated came back with 0 ink pixels on both buttons; widening the
+        dock-level event list to ParentChange and
+        LayoutRequest changed nothing.  :func:`arm_titlebar` therefore leaves a filter on
         each button that re-puts the glyph before it paints.  That filter has to be able to say
         "already armed" cheaply, because ``setIcon`` posts an ``update``: the test is on
         ``QIcon.cacheKey()``, since PySide6 compares a ``QIcon`` by wrapper identity, which is true
@@ -9317,12 +9337,12 @@ class TestThemedIcons(unittest.TestCase):
         """The corner is armed, not asked for: re-polishing cannot take it back.
 
         An icon set on a button once used to be wiped by the next polish, which is what the sheet
-        re-asking its style on every theme change did to the corner (``cache/p16_probe3.log``:
-        ``null=True``, geometry back to 18x4).  Arming after the event is what the fix is built on,
+        re-asking its style on every theme change did to the corner (the icon came back ``null``
+        and the geometry collapsed to 18x4).  Arming after the event is what the fix is built on,
         and the second half of this case is the proof it works through the *reason* the corner went
         missing: the two ``none`` properties are re-applied to the live app, and the panel keeps the
-        theme's glyph, because the dock re-puts it there instead of asking the sheet (measured in
-        the ``: none applied`` row of ``cache/p16_arm9.log``).
+        theme's glyph, because the dock re-puts it there instead of asking the sheet, which is the
+        case a re-applied ``none`` property still holds the corner.
         """
         panel = self._panel()
         before = _dock_button(panel, icons.CLOSE_BUTTON_NAME)
@@ -9592,7 +9612,7 @@ class TestMenuCheckBoxInset(unittest.TestCase):
         this is the case that says the product's rows are inset rather than a detached ``QMenu``.
         The other product menus were read the same way once by hand and agree: the Render
         submenu and the HUD's layers menu, which carries a local ``QMenu`` block of its own on
-        the dark panel, both measure 5 / 5 / 5 (``cache/tmp/p16_menu_probe4.py``).  The relation
+        the dark panel, both measure 5 / 5 / 5.  The relation
         is the same one :meth:`test_a_checkable_row_insets_the_box_as_much_as_it_pads_it` states,
         for the same reason: the sheet decides the left inset, the row's font decides the vertical
         pair.
