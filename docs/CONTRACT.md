@@ -4812,15 +4812,17 @@ sitting on an axis lane, one a bucketed agreement against the mesh the voxels we
 described one picture and nothing in the tree said which of them a reader should quote. The measuring is what
 survived the comparison; the rules it was brought to prove are settled by the geometry sections above.
 
-**The rule.**  `tools/_nvab.py` and `tools/_nvdata.py` land as scratch, not as gates. `_nvab.py [asset]
-[node]` draws every representation of one node into the same 800x600 frame, decodes a normal byte with the
-shader's own inverse `(v / 255 - 0.5) * 2`, and prints for `vertex_normal` and `world_normal` the mean
+**The rule.**  `tools/_nvab.py` and `tools/_nvdata.py` landed as scratch, not as gates, and this tree
+no longer holds either: both were deleted with the format 4 probes in `c1a2a01`, so the paragraphs
+below are a measurement on the retired bake with no live re-deriver. `_nvab.py [asset]
+[node]` drew every representation of one node into the same 800x600 frame, decoded a normal byte with the
+shader's own inverse `(v / 255 - 0.5) * 2`, and printed for `vertex_normal` and `world_normal` the mean
 direction of the foreground, the p5/50/95 of its three channels, the share facing away from the eye, the
 axis-aligned share over the six lanes, and then the comparison that decides: for every pixel both a voxel
 representation and the mesh painted, one angle each, reported as a median, a p90, the share under 20 degrees and
-under 45, the share that agrees up to sign, and the share that made no claim at all. `_nvdata.py` is the CPU
-half and takes no device: for every voxel of a node's voxel representations it finds the nearest vertex of that
-node's mesh representation and reports the dot product raw, unsigned, and after the turn toward the eye, split by
+under 45, the share that agrees up to sign, and the share that made no claim at all. `_nvdata.py` was the CPU
+half and took no device: for every voxel of a node's voxel representations it found the nearest vertex of that
+node's mesh representation and reported the dot product raw, unsigned, and after the turn toward the eye, split by
 the byte.
 
 **What that buys.**  A mean direction is not a picture. On the merged tree, asset A's node 11 -- voxel
@@ -4832,24 +4834,28 @@ at the coarse end. A frame can average to the right vector and still disagree wi
 it shows.  10.66 re-measured both columns on the tree that keeps the record's own lobe, where the same six
 levels answer 33.3 down to 12.5 degrees with a p90 of 73.7 at the coarse end. `world_normal` runs 44.9 down to 11.1 over the same six, closer to the mesh at every step, which is
 10.54's turn toward the eye doing what it claims rather than what a mean would suggest. The sequence falling
-with the lod error is the finding; no single value in it is.
+with the lod error is the finding; no single value in it is. The values in this paragraph are the ones the
+two deleted probes printed on that bake; this tree has no tool that reruns them.
 
 **Evidence.**  The no-claim column reads 0.000 for all six voxel representations in both channels, which 10.66
 re-measured under the record's own rule: the branch this instrument came in with found the placeholder covering
 0.299 to 0.396 of every one of the nine voxel levels of the woody node 1981 in both normal channels, and the
-merged tree paints a direction on those pixels instead. `_nvdata.py` on node 11's six voxel representations, 66128
-voxels, puts 0.505 of them below 0.25, 0.531 below 0.50 and 0.371 above 0.85. The low bucket averages 0.934
+merged tree paints a direction on those pixels instead. `_nvdata.py`, before it was retired with the
+format 4 probes, on node 11's six voxel representations, 66128
+voxels, put 0.505 of them below 0.25, 0.531 below 0.50 and 0.371 above 0.85. The low bucket averages 0.934
 to 0.963 absolute dot with the nearest mesh normal, 0.54 to 0.57 of it above +0.9 and 0.31 to 0.35 below
 -0.9; the high bucket averages 0.132 to 0.269 with 0.83 to 0.93 under 0.5 absolute. A small byte is an axis
 that is the normal, up to the sign 5.1 says carries nothing; a byte near 1 is an axis that is systematically
 in the surface. That is 10.65's arithmetic sorted on an asset rather than worked on paper.
 
-**Not claimed.**  Nothing gates on these two files: the selftest does not run them, no case fails if a
-number moves, and both want an asset path by hand. The facing-away share and the six lanes describe what a
+**Not claimed.**  Nothing ever gated on these two files: the selftest did not run them, no case failed when a
+number moved, and both wanted an asset path by hand. Both are now deleted with the format 4 probes in
+`c1a2a01`, so no figure in 10.64 can be re-run from this tree; the readings stand as what was measured on
+that bake. The facing-away share and the six lanes describe what a
 frame paints under 10.54 and 10.52 and say nothing about which direction rule is right. The per-pixel
 sequence above is one node of one asset at one camera; the branch that built the instrument pointed it at a
-second node and got the same shape with different numbers, and a reader who wants another shape should point
-it somewhere else. Neither tool asserts the equality it prints: the two halves agree here because the asset
+second node and got the same shape with different numbers, and that second reading was never written down
+here. Neither tool asserted the equality it printed: the two halves agree because the asset
 is the same one, not because the code checks them against each other.
 
 ## 10.65 The builder's branch, not its threshold, says what the byte means
@@ -4970,7 +4976,8 @@ builder's own branch and it is what `t` is inverted from.  And 10.56 stands enti
 still not opacity.
 
 **Evidence.**  Asset A's node 11, its six voxel representations against its own mesh at 800x600 with
-`tools/_nvab.py`, coarsest level first in the order 10.79 retires (10.84), measured per pixel over the pixels both representations paint:
+`tools/_nvab.py` -- the probe deleted with the format 4 probes in `c1a2a01`, so this table and the
+prose under it have no live re-deriver -- coarsest level first in the order 10.79 retires (10.84), measured per pixel over the pixels both representations paint:
 
 | lod error | median | p90 | under 20 deg | no claim |
 |-----------|--------|-----|--------------|----------|
@@ -6772,13 +6779,18 @@ rule pointed at prose.  Historical rulings are not rewritten -- 10.60's measurem
 record of what was measured then -- but each quoted rank gets a marker naming the order in force at
 the time of the measurement, so a reader cannot mistake it for the order in force now.
 
-**The tools are the part that can be checked mechanically.**  `tools/_nvab.py` and
-`tools/_nvdata.py` print per-representation tables, and their level selection is kind-based
+**The tools were the part that could be checked mechanically.**  `tools/_nvab.py` and
+`tools/_nvdata.py` printed per-representation tables, and their level selection was kind-based
 rather than slot-based: `[r for r in reps if r["kind"] == "mesh"]`
-(`tools/_nvab.py:198`) and the same shape at `tools/_nvdata.py:70-71`.  What also moved is the
-printed vocabulary: `tools/_nvab.py:196-197` labels the column `rep=` and reads
-`r["representation_index"]`, and `:212` passes that id to `assembly_bounds`, so neither tool
-asks a v4 reply for a `cluster` it no longer carries.  New ladder ends go through 10.80.
+(`tools/_nvab.py:198` at the snapshot) and the same shape at `tools/_nvdata.py:70-71`.  What also moved is the
+printed vocabulary: `tools/_nvab.py:196-197` labelled the column `rep=` and read
+`r["representation_index"]`, and `:212` passed that id to `assembly_bounds`, so neither tool
+asked a retired reply for a `cluster` it no longer carries.  Those four line citations are dead pointers
+now: both files were deleted with the format 4 probes in `c1a2a01`, so the locators above name the tree
+the check ran on and no live file answers them.  What is live is the scan set --
+`tools/_order_scan.py`, `tools/_mip_scan.py`, `tools/_ladder_scan.py` -- all reading the format 5 layout,
+and `tools/_order_scan.py --gate` reports no offending node span on any of the four shipped tiers.
+New ladder ends go through 10.80.
 
 **One correction to the draft this ruling merges.**  dev7's retired order-impact report asks for an owner of
 the synthetic fixture that derives a node's `lod_error` from its levels, citing

@@ -1265,16 +1265,18 @@ format; the row id says where to look and the decision stays there.
    format 5 as well, it has no `part_index`, and the header has no builder-version
    field (`AssemblyTreeResources.h:82`, section 2), so the sentences are true about
    the format but point at the wrong version.
-7. **The tooling rows that name the v4 forensic probes** -- the note in 5's Scope that
-   keeps `tools/_v4survey.py` and `tools/_order_scan.py` in a count, the two grep
-   recipes in 5 that carry `--exclude='_v4survey.py'`, and the bullets in 7 that call
-   those probes out-of-scope evidence and ask whether a shipped-asset scan recurses
+7. **The tooling rows that named the v4 forensic probes** -- as this list was written, the
+   note in 5's Scope kept `tools/_v4survey.py` and `tools/_order_scan.py` in a count, the two grep
+   recipes in 5 carried `--exclude='_v4survey.py'`, and the bullets in 7 called
+   those probes out-of-scope evidence and asked whether a shipped-asset scan recurses
    into an archived asset tree. This branch deletes the v4 probes outright --
    `tools/_v4survey.py`, `tools/v4_layout.py`, `tools/_nvab.py` and `tools/_nvdata.py`,
    recorded as history in `README.md` -- and no shipped tool points at an archived
    asset directory any more, so both halves of those rows go with the files; the
-   NAMING rows and the CONTRACT sentences still citing the deleted probes are residue
-   for those files' owners to reap.
+   NAMING rows and the CONTRACT sentences that cited the deleted probes have since been
+   reaped -- dev/21 turned the two grep recipes and the exemption counts in `docs/NAMING.md`
+   and the instrument paragraphs in `docs/CONTRACT.md` 10.64 and 10.84 into dated readings, and
+   the four names now appear in those files only as retired tools.
 
 <!-- naming:keep-end -->
 
