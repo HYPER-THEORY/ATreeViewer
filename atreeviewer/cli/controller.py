@@ -1558,8 +1558,10 @@ class HeadlessController(object):
         # takes the two endpoints from dev1's helpers: a branch takes the coarsest voxel level,
         # a leaf that owns a mesh takes that mesh, anything else takes its finest voxel level.
         # Which row is coarsest or finest is an answer about ``lod_error`` values, never a place
-        # in the list, because the file stores voxel levels fine to coarse and appends the mesh after
-        # them, and because equal errors on adjacent levels are common (docs/order_impact.md).
+        # in the list, because the file stores voxel levels fine to coarse and appends the mesh
+        # after them (docs/CONTRACT.md 10.79), and because equal errors on adjacent levels are
+        # what the tie-break of 10.80 exists for -- common on the retired bake, absent from the
+        # shipped tiers, both readings recorded there.
         # tests/test_static_rules.py compares this branch against the owner's answer node by
         # node, so the copy cannot drift into a second opinion.
         if not bool(resource.is_leaf(index)):

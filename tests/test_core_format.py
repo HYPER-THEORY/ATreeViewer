@@ -204,8 +204,9 @@ def _coarsest(reps):
     # type: (list) -> object
     """The coarsest of an LOD band: greatest lod_error, ties to the smallest LOD index.
 
-    This is the ruling of docs/order_impact.md 6 written out as an expression, on the
-    list in the order the container stored it. It shares no code with the viewer, which
+    This is the ruling of docs/CONTRACT.md 10.80 written out as an expression, on the
+    list in the order the container stored it (the stored order and the mesh-last append
+    are 10.79). It shares no code with the viewer, which
     is the point: a viewer that sorts the band the other way round picks a different
     row here instead of agreeing with itself.
     """
@@ -1022,13 +1023,15 @@ class StructureTest(unittest.TestCase):
         """Format 4 stores a node's voxel span LOD0 first, mesh appended last.
 
         docs/FORMAT.md 4 says ``voxel_index_count`` is "ordered fine to coarse: LOD0 is
-        the finest", and 787 states the mesh append is last rather than deriving it from
-        the errors. The v3 build of this test asserted the opposite direction, which is
-        exactly the inversion docs/order_impact.md 1 tracks. Measured over all 2361/1573/
-        1235/291 nodes of the four shipped assets through cli/_fallback.py: every span is
-        non decreasing in lod_error, and D leaf 4 ends in a real tie (rows 20 and 21 are
-        both 0.008520646952092648), which is why the assertion is non decreasing and not
-        strictly increasing (decision E: a tie is legal, a descent is corrupt).
+        the finest", and 8.1 states the mesh append is last rather than deriving it from
+        the errors; docs/CONTRACT.md 10.79 freezes both for the reader. The v3 build of
+        this test asserted the opposite direction, which is the inversion 10.79 records.
+        Re-measured over all 2367/1579/1240/296 nodes of the four shipped assets through
+        cli/_fallback.py: every span is strictly increasing in lod_error. The retired bake
+        was not so clean -- D leaf 4 ended in a real tie (rows 20 and 21 both
+        0.008520646952092648), a reading with no live re-deriver -- and that is why the
+        assertion is non decreasing and not strictly increasing (decision E, now
+        docs/CONTRACT.md 10.82: a tie is legal, a descent is corrupt).
         """
         res = loaded("D")
         labels = []  # type: list
@@ -2071,7 +2074,7 @@ class DefaultRepresentationTest(unittest.TestCase):
         # type: () -> None
         """The format 4 band rule, over every node of all four shipped tiers.
 
-        Ruling (docs/order_impact.md 5 and 6, proposed CONTRACT 10.79..10.84):
+        Ruling (docs/CONTRACT.md 10.79 and 10.80, with 10.82 keeping the tie leg legal):
         ``representations(node)`` is the node's stored order with LOD 0 the finest
         level, and the default is the coarsest member, ties broken towards the
         smallest LOD index. Both ends are therefore computed from the values here,
@@ -2082,9 +2085,12 @@ class DefaultRepresentationTest(unittest.TestCase):
         Derivation of the expectation: PackedNode::voxelIndexOffset/Count address one
         run of the flat representation id array (docs/FORMAT.md 4), and the builder
         writes that run non decreasing in PackedCluster::lod_error, which is the voxel
-        size. Measured on the four shipped files with cli/_fallback.py straight off the
-        bytes: 1181/787/618/146 multi level chains, 0 of them decreasing, 416/318/264/27
-        of them tied at the coarse end, so ties are load bearing rather than a corner.
+        size. Re-measured straight off the bytes of the four shipped files with
+        cli/_fallback.py: 1181/787/618/146 multi level chains, 0 of them decreasing and
+        0 of them tied anywhere, so every ladder on disk today ascends strictly. The
+        416/318/264/27 chains tied at the coarse end were a reading of the retired
+        format 4 bake taken with its own probe, and that probe has no live re-deriver;
+        the gate stays non decreasing either way because 10.82 keeps a tie legal.
         """
         for key in FILES:
             res = loaded(key)
@@ -2796,9 +2802,9 @@ class SyntheticHierarchyTest(unittest.TestCase):
         self.assertEqual(res.node_children(ids["bare"]), [ids["mesh_leaf"], ids["voxel_leaf"]])
         # The summary lists the stored chain, and the stored chain is fine to coarse
         # whatever order the caller passed: ``write_rules_asset`` asked for
-        # ``[coarse, fine]``, and ``synth_atree.order_voxel_chain`` (fixtures file, lines
-        # 681..699) sorts a node's levels by lod_error ascending before writing them,
-        # which is docs/order_impact.md ruling 10.79 in the writer. So the answer is
+        # ``[coarse, fine]``, and ``synth_atree.order_voxel_chain`` (fixtures file, def
+        # ``order_voxel_chain``) sorts a node's levels by lod_error ascending before
+        # writing them, which is docs/CONTRACT.md 10.79 in the writer. So the answer is
         # ``[fine, coarse]`` from the bytes, not a restatement of what the reader returns.
         self.assertEqual(
             res.node_summary(ids["mesh_leaf"])["voxel_representations"],
@@ -4311,16 +4317,15 @@ class HierarchyProjectionShapeTest(unittest.TestCase):
         # type: () -> None
         """Interior nodes pick the coarsest level, leaves the finest, owners the mesh.
 
-        Every pick above the tie group is named by ``lod_error`` (docs/order_impact.md 6,
-        rulings 10.79/10.80); none of them is a slot read off the end of a span, which is
-        the shape 10.81 bans. The tie group itself is dev1's region in this wave (the PM
-        holds it together with ``core/model.py``), so its two pins are left exactly as they
-        were at 33abbc1 and the last assertion of this case is the one that stays red until
-        he lands. It is red because the pin is the stale half, not the answer: ruling 10.80
-        makes the tie-break the same at both ends -- the smallest LOD index, i.e. the earliest
-        stored entry -- so node 0's span {0,1} answers 0 (pinned below, agrees) and node 1's
-        span {1,2} answers 1, which is what the product says today, while the 33abbc1 pin
-        still demands 2 from the retired "finest keeps the last stored" reading.
+        Every pick above the tie group is named by ``lod_error`` (docs/CONTRACT.md
+        10.79 and 10.80); none of them is a slot read off the end of a span, which is
+        the shape 10.81 bans. The tie group was dev1's region in that wave: at 33abbc1
+        the last assertion of this case was the stale half, pinned to the retired
+        "finest keeps the last stored" reading, and it went green when the ruling
+        landed. Ruling 10.80 makes the tie-break the same at both ends -- the smallest
+        LOD index, i.e. the earliest stored entry -- which is what the tie block at the
+        end of this case now pins: node 0's span {3,1} answers 3 and node 1's span
+        {0,2} answers 0, both as representation ids, never as positions in the list.
         """
         # 0 is interior with children 1 and 2; 1 is interior with child 3; 2 and 3 are
         # leaves. The voxel spans are set below, after the tables exist.

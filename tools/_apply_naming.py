@@ -191,7 +191,9 @@ CASE_PAIRS = (
     ("cluster", "representation"),
 )
 
-#: Files and directories this pass may never write, whatever --only says.
+#: Files and directories this pass may never write, whatever --only says. The
+#: ``docs/review/`` entry stays on purpose after that forensic tree was retired: the guard
+#: must keep shielding the retired path, not bless it.
 FORBIDDEN = (
     "docs/review/",
     "assets/",
