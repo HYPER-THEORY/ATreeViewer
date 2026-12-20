@@ -308,19 +308,21 @@ def record_view(asset, representation_index):
     # type: (dict, int) -> tuple
     """``(records, stride, count, base)`` from the raw attribute stream.
 
-    Built with the public layout helper and the representation's own stride and offset,
-    so it is an independent witness of the bytes the decoder was handed.
+    Built with the public layout helper and the representation's own offset, so it is an
+    independent witness of the bytes the decoder was handed. FORMAT 5 has one stream and one
+    stride, so the only choice this helper makes per representation is whether the row count
+    is triangles' vertices or voxels.
     """
     res = asset["res"]
     rec = rep_rows(res)[int(representation_index)]
     voxel = res.is_voxel_representation(int(representation_index))
-    stride = int(rec["voxel_attribute_stride"] if voxel else rec["attribute_stride"])
-    offset = int(rec["voxel_attribute_offset"] if voxel else rec["attribute_offset"])
+    stride = int(rec["attribute_stride"])
+    offset = int(rec["attribute_offset"])
     count = int(rec["num_voxels"] if voxel else rec["num_verts"])
-    stream = res.voxel_attributes if voxel else res.mesh_attributes
-    has_colors = True if voxel else asset["has_vertex_colors"]
+    stream = res.attributes
     dtype = attribute_dtype(
-        stride, asset["has_tangents"], has_colors, asset["num_tex_coords"], res.uv_bits
+        stride, asset["has_tangents"], asset["has_vertex_colors"],
+        asset["num_tex_coords"], res.uv_bits,
     )
     records = np.frombuffer(stream, dtype=dtype, count=count, offset=offset)
     return records, stride, count, offset // stride
@@ -330,18 +332,19 @@ def _expected_channel_list(num_tex_coords, has_tangents, has_vertex_colors, voxe
     # type: (int, bool, bool, bool) -> list
     """Contract 9.2/9.3 restated independently of ``channels``.
 
-    ``vertex_normal`` and ``material_id`` are unconditional, ``vertex_tangent`` needs
-    the header flag, ``vertex_color`` needs the flag *or* a voxel representation, ``uvN`` needs
-    ``num_tex_coords > N``, and the six material channels stay because contract 5 degrades
-    a missing map to the constant color or the vertex normal instead of hiding the channel.
+    ``vertex_normal``, ``vertex_color`` and ``material_id`` are unconditional in FORMAT 5: the
+    one merged attribute stream gives every record an RGBA lane, and ``has_vertex_colors``
+    only says whether the lane carries source data or the white default. ``vertex_tangent``
+    needs the header flag, ``uvN`` needs ``num_tex_coords > N``, and the six material channels
+    stay because contract 5 degrades a missing map to the constant color or the vertex normal
+    instead of hiding the channel. A mesh and a voxel of the same asset therefore offer the
+    same list, which is what the unused ``voxel`` argument records.
     The list is spelled out in dropdown order and never assembled from the module's own
     tuples, so a reordered ``ALL_CHANNELS`` fails here instead of moving with it.
     """
-    out = ["vertex_normal"]
+    out = ["vertex_normal", "vertex_color"]
     if has_tangents:
         out.append("vertex_tangent")
-    if has_vertex_colors or voxel:
-        out.append("vertex_color")
     out.extend("uv%d" % index for index in range(num_tex_coords))
     out.append("material_id")
     out.extend(
@@ -595,43 +598,43 @@ class TangentDecodeTest(SynthCase):
             self.assertIsNone(self.geom(asset, representation).tangents, "representation %d" % representation)
             self.assertFalse(self.geom(asset, representation).to_info()["has_tangents"], "representation_index %d" % representation)
             rec = rep_rows(asset["res"])[int(representation)]
-            voxel = asset["res"].is_voxel_representation(int(representation))
-            # Exactly the flags the decoder is allowed to pass for this representation:
-            # a voxel representation always has a color lane, a mesh has the header flag.
+            # Exactly the flags the decoder is allowed to pass for this representation: the
+            # colour lane is unconditional, the tangent lane follows the header flag only.
             names = attribute_dtype(
-                int(rec["voxel_attribute_stride"] if voxel else rec["attribute_stride"]),
-                False,
-                bool(voxel),
-                1,
-                asset["res"].uv_bits,
+                int(rec["attribute_stride"]), False, False, 1, asset["res"].uv_bits
             ).names
             self.assertNotIn("tangent", names, "representation %d invented a tangent lane" % representation)
-            self.assertEqual("color" in names, bool(voxel), "representation %d color lane" % representation)
+            self.assertIn("color", names, "representation %d lost its colour lane" % representation)
 
 
 @NeedsSynth
-class VoxelColorSlotTest(SynthCase):
-    """A4: stride 12 voxels keep a readable color lane, stride 8 meshes do not."""
+class ColorLaneTest(SynthCase):
+    """A4: one stride for both kinds, and the colour lane is there even when it is white.
 
-    def test_bare_asset_uses_the_documented_strides(self):
+    This class used to be ``VoxelColorSlotTest``, because in FORMAT 4 a voxel row had a colour
+    lane a mesh row of the same asset did not: two streams with two strides. FORMAT 5 merged
+    them, so the interesting case moved -- it is now whether a viewer can tell a lane that
+    carries source colours from a lane the builder filled with white, which is what
+    ``has_vertex_colors`` is for.
+    """
+
+    def test_bare_asset_uses_one_documented_stride(self):
         # type: () -> None
         asset = self.A["uv1_bare"]
         manifest = asset["manifest"]
-        self.assertEqual(manifest["mesh_attribute_stride"], 8)
-        self.assertEqual(manifest["voxel_attribute_stride"], 12)
         self.assertEqual(manifest["num_tex_coords"], 1)
         self.assertFalse(manifest["has_tangents"])
         self.assertFalse(manifest["has_vertex_colors"])
-        for representation in asset["mesh_representations"]:
-            self.assertEqual(int(rep_rows(asset["res"])[representation]["attribute_stride"]), 8, representation)
-            self.assertEqual(asset["res"].representation_summary(representation)["attribute_stride"], 8, representation)
-        for representation in asset["voxel_representations"]:
-            self.assertEqual(int(rep_rows(asset["res"])[representation]["voxel_attribute_stride"]), 12, representation)
-            self.assertEqual(asset["res"].representation_summary(representation)["attribute_stride"], 12, representation)
-        records, _stride, _count, _base = record_view(asset, asset["mesh_representations"][0])
-        self.assertEqual(records.dtype.itemsize, 8, "mesh record is not 8 bytes")
-        records, _stride, _count, _base = record_view(asset, asset["voxel_representations"][0])
-        self.assertEqual(records.dtype.itemsize, 12, "voxel record is not 12 bytes")
+        self.assertEqual(manifest["attribute_stride"], 12)
+        for representation in asset["representations"]:
+            self.assertEqual(
+                int(rep_rows(asset["res"])[representation]["attribute_stride"]), 12, representation
+            )
+            self.assertEqual(
+                asset["res"].representation_summary(representation)["attribute_stride"], 12, representation
+            )
+            records, _stride, _count, _base = record_view(asset, representation)
+            self.assertEqual(records.dtype.itemsize, 12, "representation %d record is not 12 bytes" % representation)
 
     def test_voxel_color_lane_exists_and_is_readable(self):
         # type: () -> None
@@ -649,39 +652,59 @@ class VoxelColorSlotTest(SynthCase):
                 decoded, np.ones((count, 4), np.float32), rtol=0.0, atol=1e-6,
                 err_msg="representation %d color slot is not readable" % representation,
             )
-            self.assertTrue(asset["res"].representation_summary(representation)["has_colors"], representation)
-            self.assertTrue(geo.to_info()["has_colors"], representation)
 
-    def test_mesh_color_lane_is_absent_at_stride_eight(self):
+    def test_mesh_color_lane_exists_and_is_the_white_default(self):
         # type: () -> None
+        """``has_vertex_colors`` is 0 here, so the lane is present and white, not absent."""
         asset = self.A["uv1_bare"]
         representation_index = asset["mesh"]
-        self.assertNotIn(
-            "color",
-            attribute_dtype(8, False, False, 1, asset["res"].uv_bits).names,
-            "a stride 8 mesh dtype invented a color lane",
+        self.assertIn("color", attribute_dtype(12, False, False, 1, asset["res"].uv_bits).names)
+        records, _stride, count, _base = record_view(asset, representation_index)
+        self.assertIn("color", records.dtype.names, representation_index)
+        np.testing.assert_array_equal(
+            np.asarray(records["color"], dtype=np.uint8), np.full((count, 4), 255, np.uint8)
         )
-        self.assertIn(
-            "color",
-            attribute_dtype(12, False, True, 1, asset["res"].uv_bits).names,
-            "a stride 12 voxel dtype has no color lane",
+        geo = self.geom(asset, representation_index)
+        self.assertIsNotNone(geo.colors, "a mesh with no source colours lost its colour field")
+        np.testing.assert_allclose(
+            np.asarray(geo.colors, dtype=np.float32), np.ones((count, 4), np.float32),
+            rtol=0.0, atol=1e-6, err_msg="representation %d mesh colour lane" % representation_index,
         )
-        records, _stride, _count, _base = record_view(asset, representation_index)
-        self.assertNotIn("color", records.dtype.names, representation_index)
-        self.assertIsNone(self.geom(asset, representation_index).colors, representation_index)
-        self.assertFalse(asset["res"].representation_summary(representation_index)["has_colors"], representation_index)
+        self.assertFalse(
+            asset["res"].representation_summary(representation_index)["has_vertex_colors"],
+            "the summary says this asset carries source colours, and it does not",
+        )
+        self.assertTrue(
+            asset["res"].representation_summary(representation_index)["has_colors"],
+            "has_vertex_colors is 0 so the lane is white, and a white lane is still a lane",
+        )
 
-    def test_bare_voxel_still_offers_the_vertex_color_channel(self):
+    def test_both_kinds_offer_the_vertex_color_channel(self):
         # type: () -> None
         asset = self.A["uv1_bare"]
-        mesh_channels = channels.available_channels(asset["res"], asset["mesh"])
-        self.assertNotIn(channels.VERTEX_COLOR, mesh_channels)
+        self.assertIn(
+            channels.VERTEX_COLOR, channels.available_channels(asset["res"], asset["mesh"])
+        )
         for representation in asset["voxel_representations"]:
             self.assertIn(
                 channels.VERTEX_COLOR,
                 channels.available_channels(asset["res"], representation),
                 "voxel representation %d hid vertex_color" % representation,
             )
+
+    def test_the_colour_flag_answers_the_data_not_the_field(self):
+        # type: () -> None
+        """An asset with source colours differs from a bare one only in the lane contents."""
+        bare = self.A["uv1_bare"]
+        full = self.A["uv4_full"]
+        self.assertFalse(bare["manifest"]["has_vertex_colors"])
+        self.assertTrue(full["manifest"]["has_vertex_colors"])
+        for asset in (bare, full):
+            for representation in asset["representations"]:
+                self.assertIsNotNone(self.geom(asset, representation).colors, representation)
+        for asset in (bare, full):
+            summary = asset["res"].representation_summary(asset["mesh"])
+            self.assertEqual(summary["has_vertex_colors"], asset["manifest"]["has_vertex_colors"])
 
 
 @NeedsSynth

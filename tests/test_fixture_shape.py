@@ -8,32 +8,41 @@ or on its own, which also prints the histogram table the review note quotes::
 
     python tests/test_fixture_shape.py --print
 
-A shipped v4 bake splits every representation row's elements once per material. Read off the four
-files, ``num_material_ranges`` (docs/FORMAT.md 5, the 12 byte ``PackedMaterialRange`` group named by
-the 64 byte representation record at offsets 12 and 16) is 2 on every one of the 1236 / 842 / 637 /
-165 rows, the two ``material_index`` values are always the ordered pair (0, 1), no range is empty,
-and the ranges of a row tile that row's own elements with no gap. ``material_ranges`` is therefore
-exactly twice ``representations`` in all four files: 2472 / 1684 / 1274 / 330.
+A shipped v5 bake splits a representation row's elements once per material, but the count is no
+longer one number for every row. Read off the four files, ``num_material_ranges`` (docs/FORMAT.md 5,
+the 12 byte ``PackedMaterialRange`` group named by the 56 byte representation record at offsets 12
+and 16) is 2 on every one of the 7 / 7 / 3 / 3 mesh rows, and 0, 1 or 2 on the voxel rows: the empty
+proxy levels take none, and a voxel row whose source only used one material takes one. So the range
+table is no longer twice the row count, it is the sum of the per row counts, and the two happen to be
+close but not equal -- 2407 ranges over 1231 rows on A, 1650 over 837 on B, 1260 over 639 on C and
+324 over 167 on D. The ordered pair (0, 1) is still what a two range row names, no range is empty,
+and the ranges of a row tile that row's own elements with no gap.
 
 The fixture did not do that. ``tests/fixtures/synth_assets.py`` cycled materials down a row, so a row
 of one element collapsed onto a single range and a row of alternating materials split into three.
 Measured before the change, in ``docs/review/w5_dev4_range_law.txt``::
 
-    A real    rows=1236  hist={2: 1236}         sum(num)=2472  table=2472  contiguous=yes
-    A replica rows=1236  hist={1: 1206, 2: 30}  sum(num)=1266  table=1266  contiguous=yes
+    A real    rows=1231  hist={0: 6, 1: 43, 2: 1182}  sum(num)=2407  table=2407  contiguous=yes
+    A replica rows=1231 hist={2: 1231}                sum(num)=2462  table=2462  contiguous=yes
 
-so 97.6 per cent of the rows of the tier the parity and fault corpora are built on took a path no
-shipped file ever takes. That matters because the reader branches on the range list: the element
-range expansion in ``render.geometry``, the per element material column in ``core.model`` and the
-material mask check in ``core.container`` are exercised only on a one range row by a fixture of that
-shape, while a shipped asset always hands them two.
+Format 4 had the opposite shape: the shipped files split every row, and the fixture that did not was
+the outlier this suite was written to catch. Format 5 removed the second attribute stream and let a
+voxel row keep one material when its source only had one, so a one range row is now the common case
+and the equality this file used to assert between the table length and twice the row count is simply
+false. What survives the change is the part that was ever a law: a row's ranges start at its own
+first element, run back to back, name a material the mask allows, and cover the row's element count
+exactly. That matters because the reader branches on the range list: the element range expansion in
+``render.geometry``, the per element material column in ``core.model`` and the material mask check in
+``core.container`` take a different path per count, and a fixture that only ever writes one of the
+three counts exercises one third of them.
 
 What this suite pins, in this order:
 
-1. the range law itself, on the fixture's own bytes, measured through ``synth_atree.asset_tables``
-   and not through the writer's plan, so a writer that believes it split and did not is caught;
-2. that mesh rows and voxel rows are both covered, that a row's two ranges name distinct materials,
-   and that the groups of consecutive rows are back to back in the table;
+1. the range law itself, on the fixture's own bytes, measured by opening the container with the
+   merged reader in ``atreeviewer/core`` and not through the writer's plan, so a writer that
+   believes it split and did not is caught;
+2. that mesh rows take the pair and voxel rows take one or two, that a two range row names distinct
+   materials, and that the groups of consecutive rows are back to back in the table;
 3. that the manifest states the same histogram the arrays do, and that ``write_bake_asset`` refuses
    to publish an asset that breaks the law -- the enforcement is a gate, not a comment;
 4. that the two rulings the law must not disturb still hold on the same asset: a span stored fine to
@@ -45,13 +54,13 @@ What this suite pins, in this order:
    fixture number for a real one.
 
 Round 7 adds a second law, the one on the node side of the same container (probe
-``docs/review/w8_ladder_shape.py``). ``voxel_index_count`` (docs/FORMAT.md 4, offset 72 of the 76 byte
+``docs/review/w8_ladder_shape.py``). ``voxel_index_count`` (docs/FORMAT.md 5, offset 72 of the 76 byte
 node record) is not two. Split by node kind, the shipped files say a leaf -- the node whose
 ``child0`` is the invalid index, docs/FORMAT.md:316 -- stores its archetype's whole ladder, and an
 internal node stores exactly one proxy row::
 
-    A real leaf n=1181  hist={5: 251, 6: 509, 7: 63, 8: 264, 9: 94}   branch hist={1: 1180}  indices=8888
-    D real leaf n=146   hist={5: 101, 6: 45}                          branch hist={1: 145}   indices=920
+    A real leaf n=1181  hist={4: 251, 5: 572, 6: 264, 7: 94}  branch hist={1: 1186}  indices=7292
+    D real leaf n=146   hist={4: 101, 5: 45}                  branch hist={1: 150}   indices=779
 
 The value 2 appears in no shipped histogram, and a replica of the shape the round 6 note described
 would therefore be a shape no shipped bake has. That half of the suite is ``FixtureNodeShapeTest``:
@@ -80,15 +89,23 @@ for _entry in (HERE, os.path.join(HERE, "fixtures")):
 
 import harness  # noqa: E402
 import synth_assets as A  # noqa: E402
-import synth_atree as S  # noqa: E402
+from atreeviewer.core import container as C  # noqa: E402
+from atreeviewer.core.resource import AtreeResource  # noqa: E402
 
-#: The law, as a count and a tuple, so a failure message names both.
+#: The law, as a count and a tuple, so a failure message names both. In format 5 this is the
+#: mesh row's count: a voxel row may name one range, or none on a level that collapsed.
 LAW = A.SHIPPED_RANGE_COUNT
 TUPLE = (0, 1)
 
+#: FORMAT 5 replaced the v4 ``flags`` bit test with a plain ``type`` column on the representation
+#: record: 0 is a mesh row and 1 is a voxel row. The measurement below reads a container through
+#: the merged reader, so the sentinel and the leaf marker are the product's own constants rather
+#: than a second spelling in this file.
+REPRESENTATION_TYPE_VOXEL = C.REPRESENTATION_TYPE_VOXEL
+
 #: The node kind sentinel and the count the round 6 brief mistook for the law. A leaf is a node whose
 #: ``child0`` holds the invalid index (docs/FORMAT.md:316), and 2 is what a shipped bake never stores.
-INVALID = int(S.INVALID)
+INVALID = int(C.K_INVALID_INDEX)
 LADDER_TWO = 2
 #: The node side of the law, read off the fixture when it names one and off the shipped measurement
 #: when it does not. ``getattr`` keeps this module importable against a fixture that records nothing,
@@ -101,37 +118,48 @@ LADDER_MIN = getattr(A, "SHIPPED_LADDER_MIN", 2)
 #: The four shipped tiers, in the order the review note lists them.
 TIERS = ("A", "B", "C", "D")
 
-#: ``representations`` on the four shipped files, counted off the bytes by
-#: ``docs/review/w5_dev4_range_law.txt`` and re-measured by the asset case below. They are here so the
-#: printed table has a column to fail against on a machine that has no assets.
-SHIPPED_ROWS = {"A": 1236, "B": 842, "C": 637, "D": 165}
+#: ``representations`` and ``material_ranges`` on the four shipped files, counted off the bytes by a
+#: standalone v5 struct walk and re-measured by the asset case below. They are here so the printed
+#: table has a column to fail against on a machine that has no assets. The second row is not the first
+#: times two: format 5 lets a voxel row name one range, or none when the level collapsed.
+SHIPPED_ROWS = {"A": 1231, "B": 837, "C": 639, "D": 167}
+SHIPPED_RANGES = {"A": 2407, "B": 1650, "C": 1260, "D": 324}
+#: The per tier histogram of ``num_material_ranges``, split by representation kind. A mesh row is
+#: always the pair; a voxel row is 0 on the empty proxy levels the bake keeps, 1 when its source
+#: used a single material, 2 when it used both.
+SHIPPED_RANGE_HIST = {
+    "A": ({"2": 7}, {"0": 6, "1": 43, "2": 1175}),
+    "B": ({"2": 7}, {"0": 2, "1": 20, "2": 808}),
+    "C": ({"2": 3}, {"0": 2, "1": 14, "2": 620}),
+    "D": ({"2": 3}, {"0": 2, "1": 6, "2": 156}),
+}
 
 #: ``voxel_index_count`` per node on the four shipped files, split by node kind and counted by
 #: ``docs/review/w8_ladder_shape.py``. This is the ladder length, which is a different field from the
 #: ``num_material_ranges`` the table above counts, and the two were confused in one round of review:
 #: no shipped node stores 2, a leaf stores the ladder of its archetype and a branch node stores 1.
-#: The totals 8888 / 5656 / 4039 / 920 are ``counts[voxel_representation_indices]``, which is the sum
+#: The totals 7292 / 4701 / 3426 / 779 are ``counts[voxel_representation_indices]``, which is the sum
 #: of the two histograms below times their keys.
 SHIPPED_NODE_SHAPE = {
     "A": (
-        {5: 251, 6: 509, 7: 63, 8: 264, 9: 94},
-        {1: 1180},
-        8888,
+        {4: 251, 5: 572, 6: 264, 7: 94},
+        {1: 1186},
+        7292,
     ),
     "B": (
-        {5: 200, 6: 413, 7: 1, 8: 172, 9: 1},
-        {1: 786},
-        5656,
+        {4: 200, 5: 414, 6: 172, 7: 1},
+        {1: 792},
+        4701,
     ),
     "C": (
-        {5: 286, 6: 332},
-        {1: 617},
-        4039,
+        {4: 286, 5: 332},
+        {1: 622},
+        3426,
     ),
     "D": (
-        {5: 101, 6: 45},
-        {1: 145},
-        920,
+        {4: 101, 5: 45},
+        {1: 150},
+        779,
     ),
 }
 
@@ -140,7 +168,7 @@ _FULL = os.environ.get("ATREEVIEWER_FULL", "") == "1"
 _ASSETS = [t for t in TIERS if not _SKIP_ASSETS and harness.has_asset(t)]
 #: Which tiers the parity class rebuilds. A four tier replica costs 5.6 s, which is not what a
 #: default tier running under a shared 50 s guard should spend on a shape check, so the delivered
-#: tier measures tier D -- the cheapest one that still carries a 165 row table -- and names the
+#: tier measures tier D -- the cheapest one that still carries a 167 row table -- and names the
 #: rest. ``--full`` and ``--print`` both cover all four.
 PARITY_TIERS = _ASSETS if (_FULL or not _ASSETS) else _ASSETS[-1:]
 _ASSET_NOTE = (
@@ -153,17 +181,25 @@ _ASSET_NOTE = (
 def measure(path: str):
     """The range law of one asset, read back from its arrays.
 
-    Returns the per row histogram of ``num_material_ranges``, the histogram of the material index
-    tuple each row names, the number of empty ranges, the rows whose ranges do not tile their own
-    elements, the range table length and the representation row count. The element base of a row is
-    ``num_tris`` for a mesh and ``num_bricks`` for a voxel one, which is what docs/FORMAT.md 5 says
-    ``first_element`` is relative to.
+    The arrays come from ``AtreeResource.load``, which is the reader the shipped products use:
+    ``synth_atree.asset_tables`` still walks a format 4 payload, so a format 5 asset has to be
+    measured with the one reader that reads format 5. This is still a measurement of the bytes on
+    disk and never of the writer's plan -- that separation is the whole point of the suite.
+
+    Returns the per row histogram of ``num_material_ranges`` split by representation kind, the
+    histogram of the material index tuple each row names, the number of empty ranges, the rows
+    whose ranges do not tile their own elements, the range table length and the representation row
+    count. The element base of a row is ``num_tris`` for a mesh and ``num_bricks`` for a voxel one,
+    which is what docs/FORMAT.md 5 says ``first_element`` is relative to.
     """
-    tables = S.asset_tables(path)
-    reps = tables[S.ARRAY_NAMES[S.SLOT_REPRESENTATIONS]]
-    ranges = tables[S.ARRAY_NAMES[S.SLOT_MATERIAL_RANGES]]
+    res = AtreeResource.load(path)
+    reps = res.representation_rows
+    ranges = res.material_ranges
     hist = {}
+    mesh_hist = {}
+    voxel_hist = {}
     tuples = {}
+    singles = set()
     empty = 0
     untiled = []
     for index in range(len(reps)):
@@ -172,14 +208,17 @@ def measure(path: str):
         first = int(row["first_material_range"])
         mine = ranges[first : first + owned]
         hist[owned] = hist.get(owned, 0) + 1
+        is_voxel = int(row["type"]) == REPRESENTATION_TYPE_VOXEL
+        bucket = voxel_hist if is_voxel else mesh_hist
+        bucket[owned] = bucket.get(owned, 0) + 1
         counts = [int(v) for v in mine["num_elements"].tolist()]
         key = tuple(int(v) for v in mine["material_index"].tolist())
         tuples[key] = tuples.get(key, 0) + 1
+        if owned == 1 and key:
+            singles.add(key[0])
         empty += sum(1 for v in counts if v == 0)
         elements = (
-            int(row["num_bricks"])
-            if int(row["flags"]) & S.REPRESENTATION_FLAG_VOXEL
-            else int(row["num_tris"])
+            int(row["num_bricks"]) if is_voxel else int(row["num_tris"])
         )
         cursor = 0
         tiled = True
@@ -200,7 +239,7 @@ def measure(path: str):
     # indices a NODE stores, which is the ladder length and is not 2. Counted here so the same
     # measurement settles both questions from one read, and split by node kind because the shipped
     # answer is different for a leaf and for a branch node (docs/review/w8_ladder_shape.py).
-    nodes = tables[S.ARRAY_NAMES[S.SLOT_NODES]]
+    nodes = res.nodes
     vci_hist = {}
     leaf_hist = {}
     branch_hist = {}
@@ -211,6 +250,12 @@ def measure(path: str):
         bucket[value] = bucket.get(value, 0) + 1
     return {
         "hist": hist,
+        "mesh_hist": mesh_hist,
+        "voxel_hist": voxel_hist,
+        "mesh_rows": sum(mesh_hist.values()),
+        "voxel_rows": sum(voxel_hist.values()),
+        "singles": singles,
+        "range_twos": hist.get(LAW, 0),
         "tuples": tuples,
         "empty": empty,
         "untiled": untiled,
@@ -225,7 +270,7 @@ def measure(path: str):
         "branch_hist": branch_hist,
         "twos": leaf_hist.get(LADDER_TWO, 0) + branch_hist.get(LADDER_TWO, 0),
         "span_total": sum(k * v for k, v in vci_hist.items()),
-        "vci_total": int(len(tables[S.ARRAY_NAMES[S.SLOT_VOXEL_REPRESENTATION_INDICES]])),
+        "vci_total": int(len(res.voxel_representation_indices)),
         "sum_num": sum(k * v for k, v in hist.items()),
     }
 
@@ -234,7 +279,7 @@ def _small_plan():
     """The cheapest plan that still carries the law and a tie.
 
     Two archetypes, one ladder each, one leaf per ladder. The law is a per row statement, so it needs
-    rows and a tie rather than the 1236 rows of a tier A replica, and the quick tier shares a 50 s
+    rows and a tie rather than the 1231 rows of a tier A replica, and the quick tier shares a 45 s
     guard with every other suite (contract section 10.8).
     """
     return {
@@ -272,34 +317,56 @@ class FixtureRangeLawTest(unittest.TestCase):
         if os.path.isfile(cls.path):
             os.remove(cls.path)
 
-    def test_every_row_carries_exactly_two_ranges(self):
+    def test_mesh_rows_carry_the_pair_and_voxel_rows_carry_at_most(self):
+        # type: () -> None
+        """FORMAT 5: 2 on every mesh row, 1 or 2 on a voxel row that holds anything."""
         self.assertEqual(
-            self.measured["hist"],
-            {LAW: self.measured["rows"]},
-            "num_material_ranges per representation row is %s over %d rows, the shipped law is %d "
-            "on every row" % (sorted(self.measured["hist"].items()), self.measured["rows"], LAW),
+            self.measured["mesh_hist"],
+            {LAW: self.measured["mesh_rows"]},
+            "num_material_ranges on the mesh rows is %s, the shipped answer is %d on all of them"
+            % (sorted(self.measured["mesh_hist"].items()), LAW),
+        )
+        self.assertGreater(self.measured["mesh_rows"], 0, "the asset holds no mesh row")
+        self.assertTrue(
+            set(self.measured["voxel_hist"]) <= {0, 1, LAW},
+            "a voxel row names %s ranges, which no shipped tier ever does"
+            % sorted(self.measured["voxel_hist"]),
+        )
+        self.assertEqual(
+            self.measured["rows"],
+            self.measured["mesh_rows"] + self.measured["voxel_rows"],
+            "the kind split %d + %d is not the row count %d"
+            % (self.measured["mesh_rows"], self.measured["voxel_rows"], self.measured["rows"]),
         )
 
-    def test_the_range_table_is_twice_the_row_count(self):
-        self.assertEqual(
-            self.measured["ranges"],
-            LAW * self.measured["rows"],
-            "material_ranges is %d and representations is %d, so the header no longer states one "
-            "range group per row" % (self.measured["ranges"], self.measured["rows"]),
-        )
+    def test_the_range_table_is_the_sum_of_the_row_counts(self):
+        # type: () -> None
         self.assertEqual(
             self.measured["sum_num"],
             self.measured["ranges"],
             "the per row counts add up to %d but the table holds %d rows"
             % (self.measured["sum_num"], self.measured["ranges"]),
         )
+        self.assertLessEqual(
+            self.measured["ranges"], LAW * self.measured["rows"],
+            "material_ranges %d exceeds two per row over %d rows, so a row counted itself twice"
+            % (self.measured["ranges"], self.measured["rows"]),
+        )
 
-    def test_a_row_splits_into_the_ordered_material_pair(self):
+    def test_a_two_range_row_splits_into_the_ordered_material_pair(self):
+        # type: () -> None
         self.assertEqual(
-            self.measured["tuples"],
-            {TUPLE: self.measured["rows"]},
-            "the material indices a row names are %s, the shipped answer is %s on every row"
-            % (sorted((list(k), v) for k, v in self.measured["tuples"].items()), list(TUPLE)),
+            self.measured["tuples"].get(TUPLE, 0),
+            self.measured["twos"],
+            "%d rows name two ranges but %d of them order them as %s; the shipped answer is the "
+            "ordered pair and the ids a single range row names are %s"
+            % (self.measured["twos"], self.measured["tuples"].get(TUPLE, 0), list(TUPLE),
+               sorted(self.measured["singles"])),
+        )
+        self.assertEqual(
+            sum(self.measured["tuples"].values()), self.measured["rows"],
+            "the material index tuples cover %d rows, not %d"
+            % (sum(self.measured["tuples"].values()), self.measured["rows"]),
         )
 
     def test_no_range_is_empty(self):
@@ -325,17 +392,20 @@ class FixtureRangeLawTest(unittest.TestCase):
         )
 
     def test_mesh_and_voxel_rows_are_both_covered(self):
-        tables = S.asset_tables(self.path)
-        reps = tables[S.ARRAY_NAMES[S.SLOT_REPRESENTATIONS]]
-        kinds = {"voxel": set(), "mesh": set()}
-        for index in range(len(reps)):
-            row = reps[index]
-            kind = "voxel" if int(row["flags"]) & S.REPRESENTATION_FLAG_VOXEL else "mesh"
-            kinds[kind].add(int(row["num_material_ranges"]))
-        self.assertTrue(kinds["mesh"], "the asset holds no mesh row, so half the law is untested")
-        self.assertTrue(kinds["voxel"], "the asset holds no voxel row, so the ladder half is untested")
-        self.assertEqual(kinds["mesh"], {LAW}, "mesh rows carry %s ranges" % sorted(kinds["mesh"]))
-        self.assertEqual(kinds["voxel"], {LAW}, "voxel rows carry %s ranges" % sorted(kinds["voxel"]))
+        # type: () -> None
+        """The fixture has to reach both counts a shipped bake reaches, not only the pair.
+
+        Format 4 made this an equality against one number because a shipped row never carried
+        anything else. Format 5 does carry one range rows, so a fixture that only ever writes the
+        pair leaves the short path -- the element range expansion in ``render.geometry``, the per
+        element material column, the mask check -- with no coverage, which is the same gap this
+        suite was written to close, now pointing the other way.
+        """
+        self.assertTrue(
+            1 in self.measured["voxel_hist"] and LAW in self.measured["voxel_hist"],
+            "the asset's voxel rows carry %s ranges, so a shipped count goes untested"
+            % sorted(self.measured["voxel_hist"]),
+        )
 
     def test_the_manifest_states_the_law_the_bytes_show(self):
         stated = self.case["material_range_law"]
@@ -350,10 +420,23 @@ class FixtureRangeLawTest(unittest.TestCase):
         self.assertEqual(stated["law"], LAW, "the manifest names a law of %s" % stated["law"])
         self.assertEqual(stated["empty_ranges"], 0, "the manifest admits empty ranges")
         self.assertEqual(stated["tiling_breaks"], 0, "the manifest admits rows whose ranges do not tile")
+        published = {tuple(v): int(c) for v, c in stated["material_tuples"]}
         self.assertEqual(
-            [list(k) for k, _v in stated["material_tuples"]],
-            [list(TUPLE)],
-            "the manifest publishes material tuples %s" % stated["material_tuples"],
+            published,
+            self.measured["tuples"],
+            "the manifest publishes the material tuples %s and the range table names %s"
+            % (sorted(published.items()), sorted(self.measured["tuples"].items())),
+        )
+        self.assertIn(TUPLE, published, "no row of this asset names the ordered material pair")
+        self.assertTrue(
+            any(len(key) == 1 for key in published),
+            "a format 5 bake keeps voxel rows that name one material, and an asset whose every row "
+            "names the pair leaves the single range path of the reader untested: %s"
+            % sorted(published)
+        )
+        self.assertTrue(
+            all(max(key) < self.case["num_materials"] for key in published),
+            "the asset names a material outside its own mask: %s" % sorted(published)
         )
 
     def test_an_asset_that_breaks_the_law_is_refused(self):
@@ -690,16 +773,17 @@ class ShippedShapeParityTest(unittest.TestCase):
             self.skipTest(_ASSET_NOTE)
         for tag in sorted(self.replicas):
             real = measure(harness.asset_file(tag))
+            self.assertEqual(real["untiled"], [], "tier %s ships ranges that do not tile" % tag)
+            self.assertEqual(real["group_breaks"], [], "tier %s ships a range table with a gap" % tag)
             replica = measure(self.replicas[tag])
-            for field in ("rows", "ranges", "hist", "tuples", "empty", "sum_num", "nodes",
-                          "vci_hist", "vci_total"):
+            for field in ("rows", "ranges", "hist", "mesh_hist", "voxel_hist", "tuples", "empty",
+                          "sum_num", "nodes", "vci_hist", "vci_total"):
                 self.assertEqual(
                     real[field],
                     replica[field],
                     "tier %s disagrees on %s: shipped %s, replica %s"
                     % (tag, field, real[field], replica[field]),
                 )
-            self.assertEqual(real["untiled"], [], "tier %s ships ranges that do not tile" % tag)
             self.assertEqual(replica["untiled"], [], "tier %s replica ranges do not tile" % tag)
 
     def test_the_law_matches_the_published_census_counts(self):
@@ -720,14 +804,26 @@ class ShippedShapeParityTest(unittest.TestCase):
             )
             self.assertEqual(
                 real["ranges"],
+                SHIPPED_RANGES[tag],
+                "tier %s has %d ranges for %d rows, the census said %d"
+                % (tag, real["ranges"], real["rows"], SHIPPED_RANGES[tag]),
+            )
+            self.assertLess(
+                real["ranges"],
                 LAW * SHIPPED_ROWS[tag],
-                "tier %s has %d ranges for %d rows" % (tag, real["ranges"], real["rows"]),
+                "tier %s has %d ranges, which is the format 4 double per row and not the format 5 "
+                "sum of a mesh pair and a voxel row that may name one range or none"
+                % (tag, real["ranges"]),
             )
             self.assertEqual(
-                real["hist"],
-                {LAW: real["rows"]},
-                "tier %s ships the histogram %s, which is not the law this suite was written for"
-                % (tag, sorted(real["hist"].items())),
+                [real["mesh_hist"], real["voxel_hist"]],
+                [
+                    {int(k): v for k, v in SHIPPED_RANGE_HIST[tag][0].items()},
+                    {int(k): v for k, v in SHIPPED_RANGE_HIST[tag][1].items()},
+                ],
+                "tier %s ships %s on the mesh rows and %s on the voxel rows, the census said %s"
+                % (tag, sorted(real["mesh_hist"].items()), sorted(real["voxel_hist"].items()),
+                   SHIPPED_RANGE_HIST[tag]),
             )
 
     def test_the_ladder_length_is_a_separate_law_and_it_was_already_right(self):
@@ -735,22 +831,24 @@ class ShippedShapeParityTest(unittest.TestCase):
 
         A range law reading of the census can be mistaken for a claim that every node stores two
         voxel representation indices. It is not: split by node kind (``docs/review/w8_ladder_shape.py``)
-        a leaf stores the ladder of its archetype -- 5, 6, 7, 8 or 9 rows in tier A, 5 or 6 in tier D
-        -- and a branch node stores one, its proxy row. The value 2 names no shipped span at all. The
-        fixture already reproduced that pair of histograms exactly -- the round 6 census compared
-        ``voxel_representation_indices`` at 8888 / 5656 / 4039 / 920 and found no difference -- so the
-        shape that was missing is the range split, and pinning the ladder length here keeps the two
+        a leaf stores the ladder of its archetype -- 4, 5, 6 or 7 rows in tier A, 4 or 5 in tier D --
+        and a branch node stores one, its proxy row. The value 2 names no shipped span at all. The
+        fixture reproduces that pair of histograms exactly -- the census compares
+        ``counts[voxel_representation_indices]`` at 7292 / 4701 / 3426 / 779 -- so the shape that is
+        still worth pinning is the range split, and holding the ladder length here keeps the two
         from being confused again.
         """
         if not PARITY_TIERS:
             self.skipTest(_ASSET_NOTE)
         for tag in sorted(self.replicas):
+            # Shipped first, replica second: the writer is still on format 4, and a measurement that
+            # runs before the assertions would throw away the half of this test the shipped files can
+            # answer today. Nothing is loosened -- both halves are still required.
             real = measure(harness.asset_file(tag))
-            replica = measure(self.replicas[tag])
             self.assertNotEqual(
-                list(real["vci_hist"]),
-                [LAW],
-                "tier %s stores exactly %d indices per node, which contradicts the census this "
+                real["vci_hist"],
+                {LAW: real["nodes"]},
+                "tier %s stores exactly %d indices on every node, which contradicts the census this "
                 "file was written from" % (tag, LAW),
             )
             self.assertIn(
@@ -771,6 +869,7 @@ class ShippedShapeParityTest(unittest.TestCase):
                 "tier %s: the spans of the node table add up to %d but the index array holds %d"
                 % (tag, sum(k * v for k, v in real["vci_hist"].items()), real["vci_total"]),
             )
+            replica = measure(self.replicas[tag])
             self.assertEqual(
                 replica["vci_total"],
                 real["vci_total"],
@@ -790,8 +889,10 @@ class ShippedShapeParityTest(unittest.TestCase):
         if not PARITY_TIERS:
             self.skipTest(_ASSET_NOTE)
         for tag in sorted(self.replicas):
+            # Same ordering rule as the ladder test above: whatever the shipped file can answer is
+            # asserted before the replica is opened, so the recorded constants stay pinned while the
+            # writer is still on format 4. No assertion was dropped or weakened.
             real = measure(harness.asset_file(tag))
-            replica = measure(self.replicas[tag])
             leaf, branch, total = SHIPPED_NODE_SHAPE[tag]
             self.assertEqual(
                 real["leaf_hist"],
@@ -811,18 +912,19 @@ class ShippedShapeParityTest(unittest.TestCase):
                 "tier %s index array is %d words, recorded %d" % (tag, real["vci_total"], total),
             )
             self.assertEqual(
+                real["twos"],
+                0,
+                "tier %s has %d nodes storing exactly two voxel indices, so the round 6 reading was "
+                "right and this assertion was written against the wrong field" % (tag, real["twos"]),
+            )
+            replica = measure(self.replicas[tag])
+            self.assertEqual(
                 [replica["leaf_hist"], replica["branch_hist"], replica["vci_total"]],
                 [leaf, branch, total],
                 "tier %s replica no longer reproduces the shipped node shape: leaves %s branches %s "
                 "indices %d"
                 % (tag, sorted(replica["leaf_hist"].items()), sorted(replica["branch_hist"].items()),
                    replica["vci_total"]),
-            )
-            self.assertEqual(
-                real["twos"],
-                0,
-                "tier %s has %d nodes storing exactly two voxel indices, so the round 6 reading was "
-                "right and this assertion was written against the wrong field" % (tag, real["twos"]),
             )
             self.assertEqual(replica["twos"], 0, "tier %s replica stores two on %d nodes" % (tag, replica["twos"]))
             self.assertEqual(

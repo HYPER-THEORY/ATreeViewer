@@ -23,7 +23,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -77,7 +77,7 @@ FILES = {
 }
 
 # ---------------------------------------------------------------------------
-# v4 wire names
+# v5 wire names
 #
 # Round 3 retired the last of the representation vocabulary (docs/NAMING.md rows A01,
 # A02, A122, B06, B13, B20, B27), and it left two kinds of name behind. A payload array
@@ -99,11 +99,11 @@ FILES = {
 REPRESENTATION_ROWS = "representation_rows"
 VOXEL_ROW_ID_RUN = C.ARRAY_NAMES[3]         # A02: the voxel id run, slot 3
 NODE_MESH_FIELD = C.NODE_DTYPE.names[9]     # A122: the node's single mesh row, field 9
-#: A03 and A04 renamed the record constant and its flag alongside the array. The element
-#: size and the flag bit are the format facts (docs/FORMAT.md 3 and 5); the identifier is
-#: the rename's to move, so this module binds both once.
+#: FORMAT 5 replaced the v4 ``flags`` bit test with a plain ``type`` column: 0 is a mesh
+#: row and 1 is a voxel row. Both spellings come from the reader, not from this file.
 REPRESENTATION_DTYPE = C.REPRESENTATION_DTYPE
-REPRESENTATION_FLAG_VOXEL = C.REPRESENTATION_FLAG_VOXEL
+REPRESENTATION_TYPE_MESH = C.REPRESENTATION_TYPE_MESH
+REPRESENTATION_TYPE_VOXEL = C.REPRESENTATION_TYPE_VOXEL
 KEY_ROW = "representation_index"            # B06: the row key inside every rep shaped reply
 FACADE_ROW_KEYS = (                          # B27, the 10.1 boundary freeze
     "node",
@@ -151,7 +151,7 @@ PROJECTION_COLUMNS = (
 
 def column(holder, name):
     # type: (object, str) -> np.ndarray
-    """One projection column by its format 4 name."""
+    """One projection column by its frozen name."""
     return getattr(holder, name)
 
 
@@ -176,7 +176,7 @@ INDEX_COLUMNS = ("representation_space", "representation_owner_node")
 
 def index_column(index, name):
     # type: (object, str) -> np.ndarray
-    """One HierarchyIndex column by its format 4 name (A18, A19)."""
+    """One HierarchyIndex column by its frozen name (A18, A19)."""
     if name not in INDEX_COLUMNS:
         raise KeyError("unknown HierarchyIndex column: %s" % name)
     return getattr(index, name)
@@ -245,7 +245,7 @@ FACADE_METHODS = (
 
 def facade(res, new_name):
     # type: (AtreeResource, str) -> object
-    """One resource query by its format 4 name (NAMING.md 3.1).
+    """One resource query by its frozen name (NAMING.md 3.1).
 
     A missing query is refused with an AssertionError rather than an AttributeError, so
     a member the rename owes reads as a missing contract entry in the failure output.
@@ -290,7 +290,7 @@ ASSEMBLY_SPACE = MODEL.SPACE_ASSEMBLY
 
 def class_attr(cls, new_name):
     # type: (type, str) -> str
-    """Check this class carries a facade query, and say so by its format 4 name.
+    """Check this class carries a facade query, and say so by its frozen name.
 
     Tests that patch or list members by name need the spelling rather than the value.
     A11 removed the old member names outright, so a class without the query is a real
@@ -326,8 +326,8 @@ def owner_nodes(res):
 
 # The node summary keys are viewer contract: adding a key is allowed, renaming or
 # dropping one breaks the UI inspector and the CLI describe output. This is the
-# format 4 set: the boundary refuses ``part`` outright (NAMING B20, because v4 has no
-# source index on an instance and nothing else states it), and the two keys that named the
+# format 5 set: the boundary refuses ``part`` outright (NAMING B20, because the 52 byte
+# instance record has no source index and nothing else states it), and the two keys that named the
 # retired representation vocabulary take the new names.
 NODE_SUMMARY_KEYS = {
     "node",
@@ -396,27 +396,67 @@ REPRESENTATION_KEYS = {
     "is_voxel",
 }
 
-# Ground truth for the four shipped format 4 tiers. Derivation, in this order:
-# the container's own array table (header ``counts``), read straight off the bytes of
-# the current bake by ``py -X utf8 cache/w3_numbers/w3_probe.py``, published as
-# ``cache/w3_numbers/constants.json`` (keys ``nodes``, ``instances``,
-# ``representations`` per tier) and as the table in ``cache/w3_numbers/constants.md``
-# section 1. docs/FORMAT.md appendix A and the viewer are deliberately not the source:
-# the appendix still quotes the pre-dedup bake, and the viewer is what these cases test.
-# ``representations`` is the row count of one representation record, one row per mesh or
-# voxel representation: A 7 mesh + 1229 voxel = 1236, B 7 + 835 = 842, C 3 + 634 = 637,
-# D 3 + 162 = 165. Format 3 counted 1237/843/639/167, and the bake before this one
-# counted 1263/869/649/177: the builder now dedups a source mesh's LOD ladder per
-# archetype instead of emitting one ladder per leaf, so the leaf side of the row table
-# shrank while every internal node still owns exactly one proxy. The split, straight off
-# the bytes with ``py -X utf8 cache/w3_tests/probe.py layout A B C D``: A has 49 leaf-side
-# voxel rows and 1180 interior ones (49 + 1180 = 1229), B 49 and 786 (= 835), C 17 and 617
-# (= 634), D 17 and 145 (= 162), and the two sides are disjoint on every tier.
+# Ground truth for the four shipped format 5 tiers. Every number was read off the bytes of
+# the current bake by a standalone v5 struct walk (eleven counts, 56 byte representation
+# record, 20 byte brick, one attribute stream), not from docs/FORMAT.md appendix A and not
+# from the viewer these cases test. ``representations`` is the row count of one
+# representation record, one row per mesh or voxel representation; ``mesh_rows`` is the
+# subset whose ``type`` is 0. The split is the point of the column: a mesh row is the part,
+# and a part can be placed by many leaves, so the mesh row count is the part count and not
+# the leaf count. A and B carry seven parts, C and D three.
 TRUTH = {
-    "A": {"instances": 1181, "nodes": 2361, "representations": 1236},
-    "B": {"instances": 787, "nodes": 1573, "representations": 842},
-    "C": {"instances": 618, "nodes": 1235, "representations": 637},
-    "D": {"instances": 146, "nodes": 291, "representations": 165},
+    "A": {"instances": 1181, "nodes": 2367, "representations": 1231,
+          "mesh_rows": 7, "leaves": 1181, "payload": 71976932},
+    "B": {"instances": 787, "nodes": 1579, "representations": 837,
+          "mesh_rows": 7, "leaves": 787, "payload": 71139228},
+    "C": {"instances": 618, "nodes": 1240, "representations": 639,
+          "mesh_rows": 3, "leaves": 618, "payload": 9720896},
+    "D": {"instances": 146, "nodes": 296, "representations": 167,
+          "mesh_rows": 3, "leaves": 146, "payload": 8179312},
+}
+
+# The array table of each tier, straight off the header, weighted by the v5 element sizes
+# (1, 52, 76, 4, 56, 12, 64, 12, 4, 20, 1). Stated per tier so a payload that agrees with
+# its own header but not with the bake is still caught.
+COUNTS = {
+    "A": (108, 1181, 2367, 7292, 1231, 2407, 1231, 1362151, 5749113, 180974, 28568004),
+    "B": (108, 787, 1579, 4701, 837, 1650, 837, 1362151, 5749113, 169142, 28114044),
+    "C": (108, 618, 1240, 3426, 639, 1260, 639, 151558, 639228, 37004, 4373220),
+    "D": (108, 146, 296, 779, 167, 324, 167, 151558, 639228, 21401, 3318444),
+}
+
+# Which representation rows are mesh rows, in table order, and how many leaves each one
+# carries. Format 5 lays the table out one block per part (mesh, then its voxel ladder),
+# so the mesh rows are spread through the head of the table rather than packed at 0, 1, 2.
+MESH_ROWS = {
+    "A": [0, 8, 15, 22, 28, 34, 40],
+    "B": [0, 8, 15, 22, 28, 34, 40],
+    "C": [0, 6, 12],
+    "D": [0, 6, 12],
+}
+MESH_ROW_LEAVES = {
+    "C": {0: 68, 6: 264, 12: 286},
+    "D": {0: 18, 6: 27, 12: 101},
+}
+# Voxel rows the bake left with no voxels at all. FORMAT 5 writes a representation row for
+# every level the splitter was asked for, including one that collapsed to nothing, so a
+# reader that assumes ``num_voxels > 0`` on a voxel row dies on a shipped asset. Every one of
+# these is a BVH proxy level at the tail of the table, which is where the coarsest levels are
+# the emptiest: A loses one level on a leaf chain and five on its proxies.
+EMPTY_VOXEL_ROWS = {
+    "A": [1221, 1226, 1227, 1228, 1229, 1230],
+    "B": [835, 836],
+    "C": [636, 638],
+    "D": [165, 166],
+}
+#: Voxel rows holding exactly one voxel. A row this thin has one alpha sample, so a claim
+#: about the anisotropy lane varying cannot be made about it; naming the rows keeps that
+#: exemption honest instead of leaving it to a length test that would also skip real cases.
+SINGLE_VOXEL_ROWS = {
+    "A": [1213, 1225],
+    "B": [834],
+    "C": [],
+    "D": [],
 }
 
 _TIMINGS = []  # type: list
@@ -665,28 +705,47 @@ def representation_material_ranges(res, representation_index):
 class HeaderLayoutTest(unittest.TestCase):
     def test_header_is_exactly_168_bytes(self):
         # type: () -> None
-        # docs/FORMAT.md 2: the format 4 header is 168 bytes. The two u32 format 3
-        # carried ahead of num_rays (builder_version's 64 char array aside, the
-        # ``max_cluster_bricks`` word at 116) are gone, so everything from num_rays on
-        # moved down and the trailing pad word that ended the old layout at 240
-        # disappeared with it.
+        # docs/FORMAT.md 2: the format 5 header is 168 bytes. The eleven counts end at
+        # byte 164 and the last four bytes are neither named nor read, so the table
+        # width is the length of ARRAY_NAMES while the header width stays HEADER_SIZE.
         self.assertEqual(C.HEADER_DTYPE.itemsize, 168)
         self.assertEqual(C.HEADER_SIZE, 168)
         self.assertEqual(C.MAGIC, b"ATRE")
         self.assertEqual(C.CONTAINER_VERSION, 2)
-        self.assertEqual(C.SUPPORTED_FORMAT_VERSIONS, (4,))
+        self.assertEqual(C.SUPPORTED_FORMAT_VERSIONS, (5,))
 
     def test_documented_field_offsets(self):
         # type: () -> None
         for name, offset in C.DOCUMENTED_OFFSETS.items():
             self.assertEqual(C.HEADER_FIELD_OFFSETS[name], offset, "offset of " + name)
-        # FORMAT 2 has no tail pad any more: the twelve counts are the last thing in
-        # the header and they end exactly at HEADER_SIZE. This is the assertion the
-        # 236 byte tail_pad slot carried, restated for the layout that replaced it.
+        # FORMAT 2 has no tail pad slot: the eleven counts end at byte 164 and the four
+        # bytes that close the 168 byte header belong to no array, so the reader names
+        # the table by its length rather than by the header width.
         self.assertNotIn("tail_pad", C.HEADER_FIELD_OFFSETS)
         self.assertEqual(C.HEADER_FIELD_OFFSETS["counts"], 120)
-        self.assertEqual(C.HEADER_FIELD_OFFSETS["counts"] + 4 * C.MAX_ARRAYS, C.HEADER_SIZE)
-        self.assertEqual(C.MAX_ARRAYS, 12)
+        self.assertEqual(len(C.ARRAY_NAMES), 11)
+        self.assertEqual(
+            C.HEADER_FIELD_OFFSETS["counts"] + 4 * len(C.ARRAY_NAMES), 164
+        )
+        self.assertEqual(C.HEADER_SIZE - 164, 4, "four header bytes past the counts")
+
+    def test_the_four_bytes_past_the_counts_are_zero(self):
+        # type: () -> None
+        """The v5 tail pad is unused, and every shipped asset leaves it zeroed.
+
+        FORMAT 5 shortened the array table to eleven counts, which end at byte 164 of a 168
+        byte header. The builder's ``Resources`` has no field there, so the four bytes are
+        whatever the frame happened to hold; a bake that started writing something into them
+        would make the header mean two different things at the same offset. The reader names
+        no field at 164, so the only honest check is against the bytes on disk.
+        """
+        for key in FILES:
+            blob = (ASSETS / FILES[key]).read_bytes()[: C.HEADER_SIZE]
+            self.assertEqual(len(blob), C.HEADER_SIZE, key)
+            self.assertEqual(
+                bytes(blob[164:168]), b"\x00\x00\x00\x00",
+                "%s carries %r in the four bytes past the array table" % (key, bytes(blob[164:168])),
+            )
 
     def test_element_sizes_match_structured_dtypes(self):
         # type: () -> None
@@ -696,32 +755,47 @@ class HeaderLayoutTest(unittest.TestCase):
         self.assertEqual(C.ARRAY_ELEMENT_SIZES[4], REPRESENTATION_DTYPE.itemsize)
         self.assertEqual(C.ARRAY_ELEMENT_SIZES[5], C.MATERIAL_RANGE_DTYPE.itemsize)
         self.assertEqual(C.ARRAY_ELEMENT_SIZES[6], C.DECODE_INFO_DTYPE.itemsize)
-        self.assertEqual(C.ARRAY_ELEMENT_SIZES[10], C.BRICK_DTYPE.itemsize)
+        # FORMAT 2 moved bricks one slot earlier when the second attribute stream left.
+        self.assertEqual(C.ARRAY_ELEMENT_SIZES[9], C.BRICK_DTYPE.itemsize)
+        self.assertEqual(C.ARRAY_ELEMENT_SIZES[10], 1)
         self.assertEqual(C.ARRAY_ELEMENT_SIZES[7], 12)
         self.assertEqual(C.ARRAY_ELEMENT_SIZES[3], 4)
         self.assertEqual(C.ARRAY_ELEMENT_SIZES[8], 4)
+        self.assertEqual(len(C.ARRAY_ELEMENT_SIZES), len(C.ARRAY_NAMES))
 
-    def test_attribute_stride_formulas(self):
+    def test_attribute_stride_formula(self):
         # type: () -> None
+        """FORMAT 5 has one record for both kinds: normal, tangent?, colour, uv sets."""
         res = loaded("D")
         header = res.header
-        self.assertEqual(header.mesh_attribute_stride, 4 + 4 * header.num_tex_coords)
-        self.assertEqual(
-            header.voxel_attribute_stride, 4 + 4 + 4 * header.num_tex_coords
+        derived = (
+            4
+            + (4 if header.has_tangents else 0)
+            + 4
+            + 4 * int(header.num_tex_coords)
         )
+        self.assertEqual(header.attribute_stride, derived)
+        self.assertEqual(derived, 12)
         for representation in range(facade(res, "representation_count")()):
             rec = rep_rows(res)[representation]
-            if facade(res, "is_voxel_representation")(representation):
-                self.assertEqual(int(rec["voxel_attribute_stride"]), 12)
-            else:
-                self.assertEqual(int(rec["attribute_stride"]), 8)
+            self.assertEqual(int(rec["attribute_stride"]), 12, str(representation))
 
     def test_attribute_dtype_shapes(self):
         # type: () -> None
-        plain = C.attribute_dtype(8, False, False, 1, 16)
-        self.assertEqual(list(plain.names), ["normal", "uv0"])
-        self.assertEqual(plain.itemsize, 8)
-        self.assertEqual(plain.fields["normal"][0].shape, (2,))
+        # FORMAT 5 gives every record the same four lanes: octahedral normal, optional
+        # octahedral tangent, RGBA colour, then one 2x16 bit lane per UV set. The colour
+        # lane is always there; has_vertex_colors only says whether it carries real data.
+        bare = C.attribute_dtype(8, False, False, 0, 16)
+        self.assertEqual(list(bare.names), ["normal", "color"])
+        self.assertEqual(bare.itemsize, 8)
+        self.assertEqual(bare.fields["normal"][0].shape, (2,))
+        self.assertEqual(bare.fields["color"][0].shape, (4,))
+        plain = C.attribute_dtype(12, False, False, 1, 16)
+        self.assertEqual(list(plain.names), ["normal", "color", "uv0"])
+        self.assertEqual(plain.itemsize, 12)
+        self.assertEqual(
+            [plain.fields[name][1] for name in plain.names], [0, 4, 8]
+        )
         full = C.attribute_dtype(28, True, True, 4, 16)
         self.assertEqual(
             list(full.names),
@@ -733,20 +807,37 @@ class HeaderLayoutTest(unittest.TestCase):
         self.assertEqual(full.fields["uv3"][0].shape, (2,))
         offsets = [full.fields[name][1] for name in full.names]
         self.assertEqual(offsets, [0, 4, 8, 12, 16, 20, 24])
-        # A stride that cannot hold the requested fields is refused, not padded.
+        # The colour lane is not conditional, so the two has_colors arguments cannot
+        # change the shape: only tangents and UV sets move the stride.
+        self.assertEqual(
+            list(C.attribute_dtype(12, False, True, 1, 16).names), list(plain.names)
+        )
+        self.assertEqual(
+            [full.fields[name][1] for name in full.names],
+            [C.attribute_dtype(28, True, False, 4, 16).fields[name][1] for name in full.names],
+        )
+        # A stride that cannot hold the requested fields is refused, not padded. The floor is the
+        # normal pair plus the colour quad -- 8 bytes, and only with zero UV sets -- so one set
+        # needs 12, and the widest record the header flags can describe (tangent plus four sets)
+        # is 28. 24 and 20 below are therefore a record with a UV lane missing, and 8 at one set
+        # is the same mistake at the other end.
         with self.assertRaises(AtreeFormatError):
             C.attribute_dtype(24, True, True, 4, 16)
         with self.assertRaises(AtreeFormatError):
-            C.attribute_dtype(8, False, False, 5, 16)
+            C.attribute_dtype(20, True, True, 4, 16)
         with self.assertRaises(AtreeFormatError):
-            C.attribute_dtype(8, False, False, 1, 8)
+            C.attribute_dtype(8, False, False, 1, 16)
+        with self.assertRaises(AtreeFormatError):
+            C.attribute_dtype(12, False, False, 5, 16)
+        with self.assertRaises(AtreeFormatError):
+            C.attribute_dtype(12, False, False, 1, 8)
 
     def test_array_spans_tile_the_payload(self):
         # type: () -> None
         for key in FILES:
             res = loaded(key)
             spans = res.header.spans
-            self.assertEqual(len(spans), 12)
+            self.assertEqual(len(spans), 11)
             cursor = 0
             for span in spans:
                 self.assertEqual(span.byte_offset, cursor, span.name)
@@ -769,7 +860,7 @@ class ContainerLoadTest(unittest.TestCase):
                 file_bytes[C.HEADER_SIZE : C.HEADER_SIZE + 4] == LZ4_FRAME_MAGIC,
             )
             self.assertEqual(res._payload.size, header.payload_size, key)
-            self.assertEqual(len(header.counts), 12)
+            self.assertEqual(len(header.counts), len(C.ARRAY_NAMES), key)
             for span in header.spans:
                 self.assertEqual(int(span.count), int(header.counts[span.index]), span.name)
             self.assertEqual(len(res.material_names), header.num_materials)
@@ -783,15 +874,18 @@ class ContainerLoadTest(unittest.TestCase):
             self.assertEqual(res.decode_infos.shape[0], int(header.counts[6]))
             self.assertEqual(res.mesh_positions.shape[0], int(header.counts[7]))
             self.assertEqual(res.mesh_indices.size, int(header.counts[8]))
-            self.assertEqual(res.mesh_attributes.size, int(header.counts[9]))
-            self.assertEqual(res.bricks.shape[0], int(header.counts[10]))
-            self.assertEqual(res.voxel_attributes.size, int(header.counts[11]))
+            # FORMAT 2 slot 9 is the brick array and slot 10 the one attribute stream;
+            # v4 held mesh_attributes at 9, bricks at 10 and voxel_attributes at 11.
+            self.assertEqual(res.bricks.shape[0], int(header.counts[9]))
+            self.assertEqual(res.attributes.size, int(header.counts[10]))
+            self.assertFalse(hasattr(res, "mesh_attributes"), "v4 stream name is gone")
+            self.assertFalse(hasattr(res, "voxel_attributes"), "v4 stream name is gone")
 
     def test_arrays_are_zero_copy_views_of_the_payload(self):
         # type: () -> None
         res = loaded("D")
         base = int(res._payload.__array_interface__["data"][0])
-        for index in (8, 10):
+        for index in (8, 9, 10):
             span = res.header.spans[index]
             name = span.name
             view = getattr(res, name)
@@ -803,21 +897,16 @@ class ContainerLoadTest(unittest.TestCase):
         """The shipped tiers against the array table each container carries.
 
         Every number here is read off the bytes by a struct level walk of the header and
-        the array table (``py -X utf8 cache/w3_numbers/w3_probe.py``, published as
-        ``cache/w3_numbers/constants.json``), which is why it is safe to state it as an
-        expectation while ``core.resource`` is mid change. docs/FORMAT.md appendix A is
-        NOT the source for this revision: it still lists the pre-dedup bake
-        (1263/869/649/177 rows), and this case is what notices.
+        the array table, which is why it is safe to state it as an expectation while
+        ``core.resource`` is mid change. docs/FORMAT.md appendix A is NOT the source for
+        this revision, and this case is what notices when it drifts.
         """
         d = loaded("D")
-        # instances/nodes: the container's own array table (constants.json D.instances
-        # D.nodes, and the two header count words asserted below). Rows: 3 mesh + 162
-        # voxel = 165 (constants.json D.representations, D.mesh_rows, D.voxel_rows). The
-        # bake before this one said 177 and format 3 said 167, because the builder now
-        # emits one shared LOD ladder per source mesh instead of one per leaf.
+        # instances/nodes: the container's own array table, and the two header count words
+        # asserted below. Rows: 3 mesh + 164 voxel = 167.
         self.assertEqual(d.instance_count(), 146)
-        self.assertEqual(d.node_count(), 291)
-        self.assertEqual(rep_count(d), 165)
+        self.assertEqual(d.node_count(), 296)
+        self.assertEqual(rep_count(d), 167)
         # Header scalars, identical on all four shipped files (FORMAT 2 and appendix A):
         # num_materials 2, num_tex_coords 1, has_tangents 0, has_vertex_colors 0,
         # normal_bits 8, uv_bits 16, num_rays 64, separable 0, voxel_ndf 1,
@@ -826,29 +915,30 @@ class ContainerLoadTest(unittest.TestCase):
         self.assertEqual(d.num_tex_coords, 1)
         self.assertFalse(d.has_tangents)
         self.assertFalse(d.has_vertex_colors)
-        # Format 3 is not a supported container any more (gap 1): a v3 file cannot be
-        # read at these offsets, because PackedInstance lost its ``part_index`` field.
-        self.assertEqual(d.format_version, 4)
+        self.assertEqual(d.format_version, 5)
         self.assertEqual(d.container_version, 2)
         self.assertEqual(d.normal_bits, 8)
         self.assertEqual(d.uv_bits, 16)
         self.assertEqual(d.header.num_rays, 64)
         self.assertEqual(d.voxel_materials_mask, 0x3)
-        # payload_size is the decompressed byte count, so it pins the whole array
-        # table at once: 12 arrays, 8734432 bytes for D (constants.json D.payload_actual,
-        # which is header counts 108+146+291+920+165+330+165+151558+639228+1212464+34853
-        # +2390724 weighted by their element sizes).
-        self.assertEqual(d.payload_size, 8734432)
-        # The two attribute strides are header derived, not per row guesses: FORMAT 5
-        # gives mesh 4 + 4*has_tangents + 4*has_vertex_colors + 4*num_tex_coords = 8 and
-        # voxel 4 + 4 + 4*num_tex_coords = 12 for the shipped flags.
-        self.assertEqual(d.header.mesh_attribute_stride, 8)
-        self.assertEqual(d.header.voxel_attribute_stride, 12)
+        self.assertEqual(d.header.flags, 1)
+        self.assertEqual(d.header.separable, 0)
+        self.assertEqual(d.header.voxel_ndf, 1)
+        self.assertEqual(d.header.voxel_opacity, 0)
+        self.assertEqual(d.header.normal_precision, -1)
+        self.assertEqual(d.header.ray_backup, 0.0)
+        # payload_size is the decompressed byte count, so it pins the whole array table at
+        # once: 11 arrays, 8179312 bytes for D, which is the D row of COUNTS weighted by
+        # the v5 element sizes.
+        self.assertEqual(d.payload_size, 8179312)
+        # One record shape for both kinds, header derived: 4 normal + 0 tangent + 4 colour
+        # + 4*1 uv = 12, and the shipped rows all agree with the header.
+        self.assertEqual(d.header.attribute_stride, 12)
         a = loaded("A")
         self.assertEqual(a.instance_count(), 1181)
-        self.assertEqual(a.node_count(), 2361)
-        self.assertEqual(rep_count(a), 1236)
-        self.assertEqual(a.payload_size, 75679092)
+        self.assertEqual(a.node_count(), 2367)
+        self.assertEqual(rep_count(a), 1231)
+        self.assertEqual(a.payload_size, 71976932)
         self.assertEqual(a.material_names[0], "/Tree_Yoshino_Cherry_01_A/Materials/TwoSided_Material")
         self.assertEqual(a.material_names[1], "/Tree_Yoshino_Cherry_01_A/Materials/Tileable_Material")
         for key, truth in TRUTH.items():
@@ -856,6 +946,14 @@ class ContainerLoadTest(unittest.TestCase):
             self.assertEqual(res.instance_count(), truth["instances"], key)
             self.assertEqual(res.node_count(), truth["nodes"], key)
             self.assertEqual(rep_count(res), truth["representations"], key)
+            self.assertEqual(res.payload_size, truth["payload"], key)
+            self.assertEqual(
+                tuple(int(x) for x in res.header.counts), COUNTS[key], key
+            )
+            self.assertEqual(
+                sum(c * s for c, s in zip(COUNTS[key], C.ARRAY_ELEMENT_SIZES)),
+                truth["payload"], key,
+            )
             self.assertEqual(res.num_materials, 2, key)
             # The two material names carry the tier letter, so a tier that loads
             # another tier's name blob is visible here rather than in a pixel.
@@ -962,57 +1060,168 @@ class StructureTest(unittest.TestCase):
 
     def test_voxels_have_error_and_mesh_does_not(self):
         # type: () -> None
+        # FORMAT 5 keeps a representation row for every level the splitter was asked for, and a
+        # level can collapse to nothing: ``EMPTY_VOXEL_ROWS`` is the census of the rows that did,
+        # all of them BVH proxies. An empty voxel row still has a voxel edge -- the reader needs
+        # a pitch to describe the emptiness with -- and still has no triangles.
         for key in FILES:
             res = loaded(key)
+            empties = set(EMPTY_VOXEL_ROWS.get(key, []))
+            measured = set()
             for representation in range(facade(res, "representation_count")()):
                 rec = rep_rows(res)[representation]
                 if facade(res, "is_voxel_representation")(representation):
                     self.assertGreater(float(rec["lod_error"]), 0.0, key)
-                    self.assertGreater(int(rec["num_bricks"]), 0, key)
                     self.assertEqual(int(rec["num_tris"]), 0, key)
+                    self.assertEqual(int(rec["position_offset"]), 0, key)
+                    if int(rec["num_bricks"]) == 0:
+                        measured.add(representation)
+                        # An empty proxy is empty in every column, not in one.
+                        self.assertEqual(int(rec["num_voxels"]), 0, key)
+                        self.assertEqual(int(rec["num_verts"]), 0, key)
+                        self.assertEqual(int(rec["num_material_ranges"]), 0, key)
+                        self.assertEqual(
+                            res.geometry(representation).vertex_count, 0, key
+                        )
+                        continue
+                    self.assertGreater(int(rec["num_bricks"]), 0, key)
+                    self.assertGreaterEqual(int(rec["num_voxels"]), 1, key)
+                    self.assertEqual(
+                        int(rec["num_voxels"]),
+                        int(np.asarray(res.geometry(representation).brick_counts).sum()),
+                        "%s voxel row %d counts its bricks and its voxels apart" % (key, representation),
+                    )
                 else:
                     self.assertEqual(float(rec["lod_error"]), 0.0, key)
                     self.assertGreater(int(rec["num_tris"]), 0, key)
                     self.assertEqual(int(rec["num_bricks"]), 0, key)
                     self.assertGreater(int(rec["num_verts"]), 0, key)
+            self.assertEqual(
+                measured, empties,
+                "%s reads its empty voxel rows as %s, the census says %s"
+                % (key, sorted(measured), sorted(empties)),
+            )
 
     def test_brick_masks_and_vertex_offsets(self):
         # type: () -> None
-        res = loaded("D")
-        stride = int(res.header.voxel_attribute_stride)
-        checked = 0
-        for representation in range(facade(res, "representation_count")()):
-            if not facade(res, "is_voxel_representation")(representation):
-                continue
-            rec = rep_rows(res)[representation]
-            bricks = res.bricks[
-                int(rec["brick_offset"]) : int(rec["brick_offset"]) + int(rec["num_bricks"])
-            ]
-            mask = D.brick_voxel_mask64(
-                bricks["voxel_mask"][:, 0], bricks["voxel_mask"][:, 1]
-            )
-            counts = D.brick_voxel_counts(mask)
+        """FORMAT 5: a brick's vertex_offset is relative to its own representation.
+
+        The v4 record put the row's ``voxel_attribute_offset`` divided by its stride in
+        this column, so the first brick of a voxel row named the attribute base of the
+        whole stream, and a viewer that treated it as a global index was right. Format 5
+        dropped that column's second meaning along with the second attribute stream: the
+        first brick of every voxel row is 0, and the global row is
+        ``attribute_offset // stride + brick.vertex_offset + rank_in_mask``. Both halves
+        are asserted here, on all four tiers rather than on D alone, because the base is
+        only visible on a row that is not the first one.
+        """
+        for key in FILES:
+            res = loaded(key)
+            stride = int(res.header.attribute_stride)
+            rows = rep_rows(res)
+            walked = 0
+            for representation in range(facade(res, "representation_count")()):
+                if not facade(res, "is_voxel_representation")(representation):
+                    continue
+                rec = rows[representation]
+                num_bricks = int(rec["num_bricks"])
+                if int(rec["num_voxels"]) == 0:
+                    # Format 5 keeps a representation row whose voxelisation collapsed to
+                    # nothing: the shipped bake has six on A and two each on B, C and D, all
+                    # of them BVH proxy levels at the end of the table. An empty row has to
+                    # be empty all the way down, or the first-brick rule below has nothing to
+                    # stand on. Its ``brick_offset`` is the write cursor where the row would
+                    # have started, which is one past the last real brick, so the bound is
+                    # inclusive.
+                    self.assertEqual(num_bricks, 0, "%s row %d" % (key, representation))
+                    self.assertLessEqual(
+                        int(rec["brick_offset"]), res.bricks.shape[0], "%s row %d" % (key, representation)
+                    )
+                    self.assertEqual(int(rec["num_material_ranges"]), 0, "%s row %d" % (key, representation))
+                    self.assertLessEqual(
+                        int(rec["first_material_range"]), len(res.material_ranges),
+                        "%s row %d points its empty range run past the table" % (key, representation),
+                    )
+                    self.assertGreater(float(rec["lod_error"]), 0.0, "%s row %d" % (key, representation))
+                    continue
+                bricks = res.bricks[
+                    int(rec["brick_offset"]) : int(rec["brick_offset"]) + num_bricks
+                ]
+                walked += 1
+                self.assertEqual(bricks.shape[0], num_bricks, key)
+                mask = D.brick_voxel_mask64(
+                    bricks["voxel_mask"][:, 0], bricks["voxel_mask"][:, 1]
+                )
+                counts = D.brick_voxel_counts(mask)
+                self.assertEqual(
+                    int(counts.sum()), int(rec["num_voxels"]), "representation_index %d mask popcount" % representation
+                )
+                base = int(rec["attribute_offset"]) // stride
+                offsets = bricks["vertex_offset"].astype(np.int64)
+                self.assertEqual(
+                    int(offsets[0]), 0,
+                    "representation %d first brick vertex_offset is %d, format 5 stores "
+                    "it relative to the row's first voxel" % (representation, int(offsets[0])),
+                )
+                self.assertTrue(bool(np.all(np.diff(offsets) > 0)), "representation %d order" % representation)
+                self.assertTrue(bool(np.all(offsets >= 0)), "representation %d lower bound" % representation)
+                self.assertTrue(
+                    bool(np.all(offsets + counts - 1 < int(rec["num_voxels"]))),
+                    "representation %d brick exceeds its own range" % representation,
+                )
+                self.assertTrue(bool(np.all(counts > 0)), "representation %d has an empty brick" % representation)
+                self.assertTrue(bool(np.all(counts <= 64)), "representation %d brick overflows 4x4x4" % representation)
+                # The global row the reader must land on, asserted where a wrong base
+                # would be visible: a row whose attribute base is not the stream start.
+                if base:
+                    last = int(offsets[-1]) + int(counts[-1]) - 1
+                    self.assertLess(last, int(rec["num_voxels"]), key)
+                    self.assertLessEqual(base + last, res.attributes.size // stride - 1, key)
+            # Three numbers have to agree: the rows this loop walked with bricks, the rows it
+            # skipped because they are empty, and the tier's voxel row count. A loop that fell
+            # out early would otherwise look identical to one that finished.
             self.assertEqual(
-                int(counts.sum()), int(rec["num_voxels"]), "representation_index %d mask popcount" % representation
+                walked + len(EMPTY_VOXEL_ROWS[key]),
+                TRUTH[key]["representations"] - TRUTH[key]["mesh_rows"],
+                "%s brick walk covered %d rows plus %d empty ones" % (key, walked, len(EMPTY_VOXEL_ROWS[key])),
             )
-            base = int(rec["voxel_attribute_offset"]) // stride
-            offsets = bricks["vertex_offset"].astype(np.int64)
-            self.assertEqual(int(offsets[0]), base, "representation %d first brick" % representation)
-            self.assertTrue(bool(np.all(np.diff(offsets) > 0)), "representation %d order" % representation)
-            self.assertTrue(bool(np.all(offsets >= base)), "representation %d lower bound" % representation)
-            self.assertTrue(
-                bool(np.all(offsets + counts - 1 < base + int(rec["num_voxels"]))),
-                "representation %d brick exceeds its own range" % representation,
-            )
-            self.assertTrue(bool(np.all(counts > 0)), "representation %d has an empty brick" % representation)
-            self.assertTrue(bool(np.all(counts <= 64)), "representation %d brick overflows 4x4x4" % representation)
-            checked += 1
-        # checked counts the voxel rows of D, because the loop skips the mesh rows.
-        # The array table of asset D holds 165 rows, 3 of them mesh (constants.json
-        # D.representations and D.mesh_rows), so 162 rows carry bricks -- which is the
-        # same number as D.voxel_rows and as D.rows_with_bricks: every voxel row of this
-        # bake has its own brick span. The v3 build said 164 = 167 - 3.
-        self.assertEqual(checked, 162)
+
+    def test_empty_voxel_rows_are_real_rows_the_reader_answers(self):
+        # type: () -> None
+        """A voxel level that collapsed to nothing is still addressable, and still on the tree.
+
+        FORMAT 5 writes one representation row per requested level, so a level whose bricks all
+        merged away survives as a row with no voxels, no bricks and no material ranges. The
+        shipped bake has twelve of them across the four tiers and the root's own coarsest level
+        is one of them on every tier -- so an empty row is not an edge case a caller can avoid
+        by asking only about leaves, and a reader that divides by ``num_voxels`` or indexes
+        ``bricks[0]`` unconditionally dies on the default camera position.
+        """
+        for key in FILES:
+            res = loaded(key)
+            rows = rep_rows(res)
+            owners = owner_nodes(res)
+            empties = [
+                index
+                for index in range(len(rows))
+                if facade(res, "is_voxel_representation")(index)
+                and int(rows[index]["num_voxels"]) == 0
+            ]
+            self.assertEqual(empties, EMPTY_VOXEL_ROWS[key], key)
+            root_rows = [index for index in empties if 0 in owners.get(index, ())]
+            self.assertEqual(root_rows, [EMPTY_VOXEL_ROWS[key][-1]], key)
+            for index in empties:
+                self.assertIn(index, owners, "%s empty row %d belongs to no node" % (key, index))
+                geo = res.geometry(index)
+                self.assertEqual(geo.vertex_count, 0, "%s row %d voxel count" % (key, index))
+                self.assertEqual(int(geo.brick_counts.shape[0]), 0, "%s row %d brick count" % (key, index))
+                self.assertEqual(int(geo.element_material.size), 0, "%s row %d elements" % (key, index))
+                summary = res.representation_summary(index)
+                self.assertEqual(summary["voxels"], 0, "%s row %d" % (key, index))
+                self.assertEqual(summary["bricks"], 0, "%s row %d" % (key, index))
+                self.assertEqual(summary["material_runs"], 0, "%s row %d" % (key, index))
+                self.assertEqual(summary["elements"], 0, "%s row %d" % (key, index))
+                self.assertGreater(summary["lod_error"], 0.0, "%s row %d" % (key, index))
 
     def test_representation_spaces(self):
         # type: () -> None
@@ -1045,8 +1254,8 @@ class StructureTest(unittest.TestCase):
                 "row %d" % row,
             )
         root_rows = facade(res, "node_voxel_representations")(0)
-        # The root carries one proxy row and it is the last of the table: measured 164 of
-        # 0..164 for D, 841 for B, 636 for C, 1235 for A, i.e. count - 1 in every
+        # The root carries one proxy row and it is the last of the table: measured 166 of
+        # 0..166 for D, 836 for B, 638 for C, 1230 for A, i.e. count - 1 in every
         # asset (docs/FORMAT.md 4 says the proxy run is emitted last, bottom-up).
         self.assertEqual(root_rows, [len(rows) - 1])
         self.assertEqual(facade(res, "representation_space")(root_rows[0]), ASSEMBLY_SPACE)
@@ -1060,11 +1269,11 @@ class StructureTest(unittest.TestCase):
             self.assertEqual(facade(res, "representation_space")(mesh), LOCAL_SPACE)
             for row in facade(res, "node_voxel_representations")(node):
                 self.assertEqual(facade(res, "representation_space")(row), LOCAL_SPACE)
-            # The retired half of this test read ``instances["part_index"]``, which format
-            # 4 does not ship (docs/FORMAT.md 4: PackedInstance is transform,
-            # world_matrix, world_offset, world_extent, max_radius, max_scale). What
-            # survives is the placement: the leaf's own instance row is reachable from
-            # the node table alone, so an instance is never invented for a leaf.
+            # The retired half of this test read ``instances["part_index"]``, which the
+            # 52 byte record does not ship (docs/FORMAT.md 4: PackedInstance is the three
+            # transform rows plus max_scale). What survives is the placement: the leaf's
+            # own instance row is reachable from the node table alone, so an instance is
+            # never invented for a leaf.
             self.assertGreaterEqual(res.node_instance(node), 0)
             self.assertLess(res.node_instance(node), len(res.instances))
         self.assertEqual(leaf_count, 146)
@@ -1073,25 +1282,22 @@ class StructureTest(unittest.TestCase):
 
     def test_mesh_rows_are_shared_by_leaf_nodes(self):
         # type: () -> None
-        """Instancing in v4: one mesh row, many leaves, and the owner is the lowest leaf.
+        """Instancing in v5: one mesh row, many leaves, and the owner is the lowest leaf.
 
-        The v3 form of this test asked the reader a question format 4 cannot answer, and the
-        boundary refuses the vocabulary that asked it: ``part`` and ``parts`` are refusal
-        table entries with no replacement (NAMING B07/B14), the instance record carries no
-        source index column, and NAMING 4.4 deletes the lookup method outright. NAMING 3.3
-        replaces the question with three node-table queries, so the expected values here are the
-        CSR of the current bake, recomputed from the node table alone by
-        ``py -X utf8 cache/w3_tests/probe.py layout D`` (the
-        same walk published as ``cache/w3_numbers/rows.json``): asset D's three mesh rows
-        are 0, 7 and 14, referenced by 18, 27 and 101 leaves (146 in total), owned by
-        nodes 11, 5 and 12, whose instances are 0, 26 and 138. The leaf side adds 17
-        shared voxel rows and the 145 interior nodes one proxy row each, which together
-        with the 3 mesh rows is the whole 165 row table.
+        The boundary refuses the vocabulary the v3 form of this test asked with: ``part``
+        and ``parts`` are refusal table entries with no replacement (NAMING B07/B14), the
+        instance record carries no source index column, and NAMING 4.4 deletes the lookup
+        method outright. NAMING 3.3 replaces the question with three node-table queries,
+        so the expected values here are the CSR of the current bake, recomputed from the
+        node table alone: asset D's three mesh rows are 0, 6 and 12, referenced by 18, 27
+        and 101 leaves (146 in total), owned by nodes 90, 39 and 8, whose instances are 9,
+        23 and 118. The leaf side adds 14 shared voxel rows and the 150 interior nodes one
+        proxy row each, which together with the 3 mesh rows is the whole 167 row table.
         """
         res = loaded("D")
         rows = rep_rows(res)
         mesh = [i for i in range(len(rows)) if not facade(res, "is_voxel_representation")(i)]
-        self.assertEqual(mesh, [0, 7, 14])
+        self.assertEqual(mesh, [0, 6, 12])
         owners = owner_nodes(res)
         by_row = {}  # type: dict
         for node in range(res.node_count()):
@@ -1102,8 +1308,8 @@ class StructureTest(unittest.TestCase):
         self.assertEqual(
             [len(by_row[row]) for row in mesh], [18, 27, 101], "leaves per mesh row"
         )
-        expected_owner = {0: 11, 7: 5, 14: 12}
-        expected_instance = {0: 0, 7: 26, 14: 138}
+        expected_owner = {0: 90, 6: 39, 12: 8}
+        expected_instance = {0: 9, 6: 23, 12: 118}
         for row, nodes in by_row.items():
             first_leaf = min(nodes)
             self.assertEqual(first_leaf, expected_owner[row], "row %d" % row)
@@ -1129,14 +1335,14 @@ class StructureTest(unittest.TestCase):
         # "a shared mesh representation maps to one source mesh" asserted, restated
         # without the retired grouping word.
         self.assertEqual(
-            sorted(expected_instance[r] for r in mesh), [0, 26, 138]
+            sorted(expected_instance[r] for r in mesh), [9, 23, 118]
         )
         # The other half of the retired pair of assertions asked whether a voxel row
-        # had an owning instance or source index. In v4 the answer is structural:
+        # had an owning instance or source index. In v5 the answer is structural:
         # proxies belong to exactly one node each and have no instance, while the leaf
         # voxel rows are the shared LOD bands. Measured on D from the node table:
-        # 145 interior rows for 145 interior nodes, 17 leaf rows, no row in both, and
-        # no unreferenced row (the same layout walk, and cache/w3_numbers/rows.json).
+        # 150 interior rows for 150 interior nodes, 14 leaf rows, no row in both, and
+        # no unreferenced row.
         interior_rows, leaf_rows_by_kind = set(), set()
         for row, nodes in owners.items():
             if not facade(res, "is_voxel_representation")(row):
@@ -1147,31 +1353,86 @@ class StructureTest(unittest.TestCase):
             # decides whether this is a leaf band or an interior proxy.
             (leaf_rows_by_kind if res.is_leaf(nodes[0]) else interior_rows).add(row)
         self.assertEqual(len(interior_rows), res.node_count() - 146)
-        self.assertEqual(len(leaf_rows_by_kind), 17)
+        self.assertEqual(len(leaf_rows_by_kind), 14)
         self.assertFalse(interior_rows & leaf_rows_by_kind)
         self.assertEqual(len(interior_rows | leaf_rows_by_kind), len(rows) - len(mesh))
         for row in interior_rows:
             self.assertEqual(len(owners[row]), 1, "interior row %d" % row)
             # ``owner_nodes`` yields node ids, so the single owner is read directly. The
-            # v4 proxy row belongs to an interior node, and interior nodes carry no
+            # proxy row belongs to an interior node, and interior nodes carry no
             # instance of their own (docs/FORMAT.md 4: instances are leaves' placements).
             self.assertIsNone(res.node_instance(min(owners[row])))
+
+    def test_mesh_row_count_is_the_part_count_not_the_leaf_count(self):
+        # type: () -> None
+        """Rows and leaves are different numbers on every tier, and the map is not ordered.
+
+        A format that emitted one mesh per leaf would make ``representation_count`` track
+        ``leaf count``; format 5 shares a part's mesh across every leaf that places it, so
+        A puts 1181 leaves on 7 mesh rows and C puts 618 on 3. The leaf order does not walk
+        the mesh rows either: D's first leaf points at row 12 and a later one at row 0, so
+        anything downstream that assumed "row index rises with leaf index" is wrong here.
+        """
+        for key in FILES:
+            res = loaded(key)
+            rows = rep_rows(res)
+            truth = TRUTH[key]
+            leaves = [n for n in range(res.node_count()) if res.is_leaf(n)]
+            self.assertEqual(len(leaves), truth["leaves"], key)
+            mesh = [i for i in range(len(rows)) if not facade(res, "is_voxel_representation")(i)]
+            self.assertEqual(mesh, MESH_ROWS[key], key)
+            self.assertEqual(len(mesh), truth["mesh_rows"], key)
+            self.assertLess(
+                len(mesh), len(leaves),
+                "%s has %d mesh rows for %d leaves, so sharing is the whole point"
+                % (key, len(mesh), len(leaves)),
+            )
+            # Every mesh row is actually used, and no leaf is left without one.
+            used = set(node_mesh_row(res, n) for n in leaves)
+            self.assertEqual(used, set(mesh), key)
+            order = [node_mesh_row(res, n) for n in leaves]
+            self.assertNotEqual(
+                order, sorted(order),
+                "%s leaf to mesh row is not monotone, so slot order carries no meaning" % key,
+            )
+            counts = {}
+            for row in order:
+                counts[row] = counts.get(row, 0) + 1
+            self.assertEqual(sum(counts.values()), len(leaves), key)
+            if key in MESH_ROW_LEAVES:
+                self.assertEqual(counts, MESH_ROW_LEAVES[key], key)
 
     def test_material_ranges_cover_elements(self):
         # type: () -> None
         res = loaded("D")
+        empties = set(EMPTY_VOXEL_ROWS["D"])
         for representation in range(facade(res, "representation_count")()):
             ids = facade(res, "material_ids_of_representation")(representation)
             rec = rep_rows(res)[representation]
+            voxel = facade(res, "is_voxel_representation")(representation)
             expected = (
-                int(rec["num_bricks"]) if facade(res, "is_voxel_representation")(representation) else int(rec["num_tris"])
+                int(rec["num_bricks"]) if voxel else int(rec["num_tris"])
             )
             self.assertEqual(ids.dtype, np.dtype("uint32"))
             self.assertEqual(ids.size, expected, "representation %d element ids" % representation)
             self.assertTrue(bool(np.all(ids < res.num_materials)))
             ranges = res._material_ranges_of(representation)
             self.assertEqual(len(ranges), int(rec["num_material_ranges"]))
+            if representation in empties or expected == 0:
+                # FORMAT 5: a row that collapsed to no elements owns no range either, which is
+                # how the six and two empty proxy rows of A and D reach ``num_material_ranges``
+                # 0 without leaving a gap in the running table.
+                self.assertEqual(
+                    len(ranges), 0,
+                    "representation %d is empty and still names %d ranges"
+                    % (representation, len(ranges)),
+                )
+                continue
             self.assertGreater(len(ranges), 0, "representation %d has no material range" % representation)
+            self.assertEqual(
+                int(np.sum(ranges["num_elements"])), expected,
+                "representation %d ranges do not cover its %d elements" % (representation, expected),
+            )
 
     def test_material_ids_match_cached_geometry(self):
         # type: () -> None
@@ -1216,15 +1477,22 @@ class NumericTest(unittest.TestCase):
         # type: () -> None
         res = loaded("D")
         worst = 0.0
+        checked = 0
         for representation in range(facade(res, "representation_count")()):
             geo = res.geometry(representation)
             self.assertEqual(geo.normals.dtype, np.dtype("float32"))
             self.assertEqual(geo.normals.shape, (geo.vertex_count, 3))
+            if geo.vertex_count == 0:
+                # An empty BVH proxy row has no vector to normalise; the shape check above is
+                # the whole claim, and a reduction over nothing has no maximum.
+                continue
             length = np.linalg.norm(geo.normals, axis=1)
             worst = max(worst, float(np.abs(length - 1.0).max()))
             self.assertTrue(
                 bool(np.all(np.abs(length - 1.0) <= 1e-3)), "representation %d normals" % representation
             )
+            checked += 1
+        self.assertGreater(checked, 100, "the tier holds almost nothing to measure")
         self.assertLess(worst, 1e-3)
 
     def test_uvs_stay_in_the_dequantized_range(self):
@@ -1245,22 +1513,79 @@ class NumericTest(unittest.TestCase):
                 self.assertTrue(bool(np.all(uv >= low - eps)), "representation %d uv low" % representation)
                 self.assertTrue(bool(np.all(uv <= high + eps)), "representation %d uv high" % representation)
 
-    def test_colors_in_zero_one(self):
+    def test_colors_are_a_lane_in_every_record_and_a_field_only_when_real(self):
         # type: () -> None
+        """FORMAT 5: the RGBA lane is in every record, the colour channel only where it is data.
+
+        The v4 mesh record was normal plus UV only, so a mesh geometry had no colour to report
+        and this case asserted ``colors is None`` for it. Format 5 merged the two streams into
+        one shape, so the colour lane is in a mesh row's record like any other -- that is a
+        statement about :func:`container.attribute_dtype`, which names ``color`` whatever the
+        header says. What the geometry reports is the other half: ``core/resource.py`` decodes
+        a mesh row with ``has_vertex_colors`` and a voxel row with ``True``, because the builder
+        forces the colour on the voxel representation and derives the header flag from the mesh
+        surfaces alone (``Representation.cpp:151``). On the shipped tiers the flag is 0, so a
+        mesh ``Geometry`` carries no colour channel and a voxel one carries its baked shading
+        and NDF alpha. Tangents stay conditional on their own header flag, which the shipped
+        assets clear at 0.
+        """
         res = loaded("D")
-        voxels = [c for c in range(facade(res, "representation_count")()) if facade(res, "is_voxel_representation")(c)]
-        self.assertTrue(voxels)
-        for representation in voxels:
+        count = facade(res, "representation_count")()
+        voxels = [c for c in range(count) if facade(res, "is_voxel_representation")(c)]
+        meshes = [c for c in range(count) if c not in set(voxels)]
+        self.assertTrue(voxels and meshes)
+        self.assertFalse(res.has_vertex_colors, "the shipped tiers carry no real mesh colours")
+        # One record layout for the whole stream, and it names the lane for both kinds.
+        lanes = C.attribute_dtype(
+            res.header.attribute_stride, res.has_tangents, False,
+            res.num_tex_coords, res.uv_bits,
+        )
+        self.assertIn("color", list(lanes.names))
+        self.assertEqual(lanes.fields["color"][0].shape, (4,))
+        for representation in range(count):
             geo = res.geometry(representation)
-            self.assertIsNotNone(geo.colors, "voxels always carry a color")
-            self.assertEqual(geo.colors.dtype, np.dtype("float32"))
-            self.assertEqual(geo.colors.shape, (geo.vertex_count, 4))
-            self.assertTrue(bool(np.all(geo.colors >= 0.0)))
-            self.assertTrue(bool(np.all(geo.colors <= 1.0)))
-        for representation in range(facade(res, "representation_count")()):
-            if not facade(res, "is_voxel_representation")(representation):
-                self.assertIsNone(res.geometry(representation).colors)
-                self.assertIsNone(res.geometry(representation).tangents)
+            voxel = facade(res, "is_voxel_representation")(representation)
+            self.assertIsNone(geo.tangents, "representation %d has no tangents" % representation)
+            if not voxel:
+                # The flag says the mesh lane holds the white the builder substituted for a
+                # source without colours, so the reader withholds the channel rather than
+                # hand a renderer a tint made of nothing.
+                self.assertIsNone(
+                    geo.colors,
+                    "mesh representation %d reports a colour channel while the header says "
+                    "has_vertex_colors is 0" % representation,
+                )
+                self.assertFalse(geo.to_info()["has_colors"], str(representation))
+                continue
+            self.assertIsNotNone(
+                geo.colors,
+                "representation %d has no colour field: a voxel's RGBA lane carries the "
+                "ray-baked shading and the NDF alpha regardless of the header flag"
+                % representation,
+            )
+            self.assertEqual(geo.colors.dtype, np.dtype("float32"), str(representation))
+            self.assertEqual(geo.colors.shape, (geo.vertex_count, 4), str(representation))
+            self.assertTrue(bool(np.all(geo.colors >= 0.0)), str(representation))
+            self.assertTrue(bool(np.all(geo.colors <= 1.0)), str(representation))
+            self.assertTrue(geo.to_info()["has_colors"], str(representation))
+            if geo.vertex_count == 0:
+                continue
+            # A voxel record shares the mesh lane layout, so the colour is white too, but the
+            # builder overwrites alpha with the NDF anisotropy when voxel_ndf is set -- which it
+            # is on every shipped tier. Reading alpha as opacity here would make the tree fade
+            # out, so the split is asserted rather than the whole vector.
+            np.testing.assert_array_equal(
+                geo.colors[:, :3], np.ones((geo.vertex_count, 3), dtype=np.float32),
+                err_msg="voxel representation %d is not the white default" % representation,
+            )
+            if representation in SINGLE_VOXEL_ROWS["D"]:
+                continue
+            self.assertGreater(
+                len(np.unique(np.round(geo.colors[:, 3], 6))), 1,
+                "voxel representation %d alpha lane is flat: the shipped bake carries a real "
+                "anisotropy per voxel (voxel_ndf 1), so the alpha lane is not the colour alpha"
+                % representation,
+            )
 
     def test_geometry_fields_are_consistent(self):
         # type: () -> None
@@ -1321,12 +1646,15 @@ class NumericTest(unittest.TestCase):
         counts = D.brick_voxel_counts(
             D.brick_voxel_mask64(bricks["voxel_mask"][:, 0], bricks["voxel_mask"][:, 1])
         )
-        stride = int(rec["voxel_attribute_stride"])
-        base = int(rec["voxel_attribute_offset"]) // stride
+        stride = int(rec["attribute_stride"])
+        base = int(rec["attribute_offset"]) // stride
         lod = float(rec["lod_error"])
         first_brick = int(counts[0])
         manual = (origin[0].astype(np.float32) + offsets[:first_brick].astype(np.float32) + 0.5) * np.float32(lod)
-        start = int(bricks["vertex_offset"][0]) - base
+        # The offset is relative to the row's first voxel, so it indexes the geometry
+        # directly; v4 had to subtract the row's attribute base here.
+        start = int(bricks["vertex_offset"][0])
+        self.assertEqual(start, 0, "representation %d first brick" % representation_index)
         np.testing.assert_allclose(geo.positions[start : start + first_brick], manual, rtol=1e-5, atol=1e-6)
 
     def test_transformed_positions_apply_the_instance_matrix(self):
@@ -1478,7 +1806,11 @@ class DecodeUnitTest(unittest.TestCase):
 
     def test_decode_attributes_handles_empty_records(self):
         # type: () -> None
-        dtype = C.attribute_dtype(8, False, False, 1, 16)
+        # FORMAT 5's narrowest record is 12 bytes: the octahedral normal, the always present
+        # RGBA lane and one UV pair. A zero length view of it is what an empty representation
+        # hands the decoder, so the call has to answer with empty channels rather than fail
+        # on a reduction over nothing.
+        dtype = C.attribute_dtype(12, False, False, 1, 16)
         empty = np.zeros(0, dtype=dtype)
         scale = np.zeros((4, 2), dtype=np.float32)
         bias = np.zeros((4, 2), dtype=np.float32)
@@ -1490,6 +1822,20 @@ class DecodeUnitTest(unittest.TestCase):
         self.assertIsNone(colors)
         self.assertEqual(len(uv_sets), 1)
         self.assertEqual(uv_sets[0].shape, (0, 2))
+        # A voxel row of an asset that left ``has_vertex_colors`` off still decodes its lane,
+        # because the caller asks for it explicitly (``core/resource.py`` passes True for a
+        # voxel); the empty case has to stay empty rather than grow a row.
+        _n, _t, colors, uv_sets = D.decode_attributes(
+            empty, scale, bias, 1, False, True, 8
+        )
+        self.assertEqual(colors.shape, (0, 4))
+        self.assertEqual(uv_sets[0].shape, (0, 2))
+        wide = C.attribute_dtype(28, True, False, 4, 16)
+        _n, tangents, _c, uv_sets = D.decode_attributes(
+            np.zeros(0, dtype=wide), scale, bias, 4, True, False, 8
+        )
+        self.assertEqual(tangents.shape, (0, 4))
+        self.assertEqual([uv.shape for uv in uv_sets], [(0, 2)] * 4)
 
 
 @unittest.skipUnless(assets_ready(), "test assets are not present")
@@ -1581,7 +1927,7 @@ class BrickRoundTripTest(unittest.TestCase):
     def test_real_bricks_match_hand_computation(self):
         # type: () -> None
         res = loaded("D")
-        stride = int(res.header.voxel_attribute_stride)
+        stride = int(res.header.attribute_stride)
         picks = [c for c in range(facade(res, "representation_count")()) if facade(res, "is_voxel_representation")(c)][:3]
         self.assertEqual(len(picks), 3)
         checked = 0
@@ -1590,7 +1936,6 @@ class BrickRoundTripTest(unittest.TestCase):
             bricks = res.bricks[
                 int(rec["brick_offset"]) : int(rec["brick_offset"]) + int(rec["num_bricks"])
             ]
-            base = int(rec["voxel_attribute_offset"]) // stride
             lod = float(rec["lod_error"])
             positions = res.geometry(representation).positions
             for local in (0, bricks.shape[0] // 2, int(bricks.shape[0]) - 1):
@@ -1631,7 +1976,7 @@ class BrickRoundTripTest(unittest.TestCase):
                     ],
                     dtype=np.float32,
                 )
-                index = int(brick["vertex_offset"]) - base
+                index = int(brick["vertex_offset"])
                 np.testing.assert_allclose(
                     positions[index], center, rtol=1e-5, atol=1e-6,
                     err_msg="representation %d brick %d" % (representation, local),
@@ -1774,32 +2119,23 @@ class DefaultRepresentationTest(unittest.TestCase):
         # type: () -> None
         """Why the meshless branch above is never taken on the shipped tiers.
 
-        Measured off the array table and the node table of the current bake
-        (``cache/w3_numbers/constants.json`` keys ``leaves``, ``instances``,
-        ``mesh_rows``; ``py -X utf8 cache/w3_tests/probe.py layout`` reproduces the row
-        ids): the leaf count and the number of leaves naming a mesh representation agree
-        on every tier (1181/1181, 787/787, 618/618, 146/146), and the mesh rows themselves
-        are 7/7/3/3, because the tiers share their source meshes.
+        Measured off the array table and the node table of the current bake: the leaf count
+        and the number of leaves naming a mesh representation agree on every tier
+        (1181/1181, 787/787, 618/618, 146/146), and the mesh rows themselves are 7/7/3/3,
+        because the tiers share their source meshes.
 
-        The mesh row ids are not 0, 1, 2 ... : v4 lays the representation table out one
-        block per source mesh, the mesh row first and then the shared voxel ladder that
-        belongs to it (docs/FORMAT.md 3, and the archetype walk in
-        ``cache/w3_numbers/rows.json``), so A and B answer 0, 10, 19, 28, 36, 43, 50 and
-        C and D answer 0, 7, 14. The old assertion of contiguity was a v3 accident of the
-        writer, and it is the reason a re-bake that dedups ladders per archetype reads as
-        a failure here while the product answers correctly. What the format actually
+        The mesh row ids are not 0, 1, 2 ... : format 5 lays the representation table out
+        one block per source mesh, the mesh row first and then the shared voxel ladder that
+        belongs to it (docs/FORMAT.md 3), so A and B answer 0, 8, 15, 22, 28, 34, 40 and
+        C and D answer 0, 6, 12. The gaps are the ladders: each part carries 7, 6, 7, 6, 6,
+        6 and 5 voxel rows on A before the next mesh row opens. What the format actually
         promises is weaker and stronger at once: the leaves reach every mesh row of the
         table exactly once each, in table order. Stating it as its own case means the
         branch rule above fails loudly if a future bake ever ships a leaf without a mesh,
         instead of the else branch quietly becoming reachable with no coverage.
         """
         mesh_rows = {"A": 7, "B": 7, "C": 3, "D": 3}
-        mesh_row_ids = {
-            "A": [0, 10, 19, 28, 36, 43, 50],
-            "B": [0, 10, 19, 28, 36, 43, 50],
-            "C": [0, 7, 14],
-            "D": [0, 7, 14],
-        }
+        mesh_row_ids = MESH_ROWS
         for key in FILES:
             res = loaded(key)
             leaves = [n for n in range(res.node_count()) if res.is_leaf(n)]
@@ -1953,13 +2289,21 @@ class SummaryContractTest(unittest.TestCase):
                     rep.label,
                 )
                 self.assertEqual(
-                    by_rep["attribute_stride"],
-                    int(rec["voxel_attribute_stride"] if voxel else rec["attribute_stride"]),
+                    by_rep["attribute_stride"], int(rec["attribute_stride"]), rep.label
                 )
+                # FORMAT 5: the colour lane exists in every record, so ``has_colors`` is the
+                # flag the decoded geometry obeys -- the header's for a mesh row, always on for
+                # a voxel row, whose lane carries the baked shading and the NDF alpha.
                 self.assertEqual(
                     by_rep["has_colors"],
-                    res.geometry(row_of(rep)).colors is not None,
+                    bool(res.has_vertex_colors) or voxel,
                     rep.label,
+                )
+                self.assertEqual(
+                    res.geometry(row_of(rep)).colors is not None,
+                    by_rep["has_colors"],
+                    "representation %s summary and geometry disagree about the colour channel"
+                    % rep.label,
                 )
                 self.assertEqual(
                     len(by_rep["uv_scale"]), min(4, res.num_tex_coords), rep.label
@@ -2023,6 +2367,7 @@ class VoxelBrickIndexTest(unittest.TestCase):
         # type: () -> None
         res = loaded("D")
         checked = 0
+        empty = 0
         for representation in range(facade(res, "representation_count")()):
             if not facade(res, "is_voxel_representation")(representation):
                 continue
@@ -2035,6 +2380,14 @@ class VoxelBrickIndexTest(unittest.TestCase):
             self.assertEqual(geo.voxel_brick_index.size, geo.vertex_count, representation)
             self.assertEqual(geo.element_material.size, geo.brick_count, representation)
             self.assertTrue(np.all(np.diff(geo.voxel_brick_index) >= 0), representation)
+            if geo.brick_count == 0:
+                # A BVH proxy that collapsed has no brick to bound, so the per brick claims are
+                # vacuous and the emptiness is the assertion.
+                self.assertEqual(geo.brick_counts.size, 0, representation)
+                self.assertEqual(geo.vertex_count, 0, representation)
+                self.assertEqual(geo.element_material.size, 0, representation)
+                empty += 1
+                continue
             self.assertGreaterEqual(int(geo.brick_counts.min()), 1, representation)
             self.assertLessEqual(int(geo.brick_counts.max()), 64, representation)
             np.testing.assert_array_equal(
@@ -2048,7 +2401,8 @@ class VoxelBrickIndexTest(unittest.TestCase):
                 err_msg="representation %d" % representation,
             )
             checked += 1
-        self.assertEqual(checked, facade(res, "representation_count")() - 3, "D has three mesh representations")
+        self.assertEqual(checked + empty, facade(res, "representation_count")() - 3, "D has three mesh representations")
+        self.assertEqual(empty, len(EMPTY_VOXEL_ROWS["D"]), "the empty proxy rows moved")
 
     def test_brick_index_matches_the_bit_reversed_occupancy_mask(self):
         # type: () -> None
@@ -2199,68 +2553,126 @@ class SyntheticAttributeTest(unittest.TestCase):
             self.assertEqual(res.compressed, True)
             self.assertEqual(res.material_names, manifest["material_names"])
 
-    def test_mesh_geometry_follows_the_flags(self):
+    def test_geometry_stride_follows_the_header_for_both_kinds(self):
         # type: () -> None
-        for (num_uv, tang, colors), (_path, manifest, res) in self.assets.items():
-            representation_index = manifest["mesh"]
-            rec = rep_rows(res)[representation_index]
-            geo = res.geometry(representation_index)
-            self.assertEqual(int(rec["attribute_stride"]), manifest["mesh_attribute_stride"])
-            self.assertEqual(
-                manifest["mesh_attribute_stride"],
-                4 + (4 if tang else 0) + (4 if colors else 0) + 4 * num_uv,
-            )
-            self.assertEqual(geo.tangents is not None, tang)
-            self.assertEqual(geo.colors is not None, colors)
-            self.assertEqual(len(geo.uv_sets), num_uv)
-            self.assertEqual(geo.normals.shape, (geo.vertex_count, 3))
-            if tang:
-                self.assertEqual(geo.tangents.shape, (geo.vertex_count, 4))
-                w = np.unique(np.round(np.asarray(geo.tangents)[:, 3], 6))
-                self.assertTrue(set(w).issubset({-1.0, 1.0}), w)
-            if colors:
-                self.assertEqual(geo.colors.shape, (geo.vertex_count, 4))
-                self.assertGreaterEqual(float(geo.colors.min()), 0.0)
-                self.assertLessEqual(float(geo.colors.max()), 1.0)
-            for uv in geo.uv_sets:
-                self.assertEqual(uv.shape, (geo.vertex_count, 2))
+        """FORMAT 5 has one record shape: normal, tangent?, colour, then one lane per UV set.
 
-    def test_voxel_geometry_always_carries_a_color_slot(self):
+        The colour lane is unconditional, so the stride never depends on
+        ``has_vertex_colors``. What the flag decides is whether a mesh row hands back a colour
+        field; a voxel row always does, because its alpha lane is real data (NDF and coverage).
+        The four mixes of the loop are the only place the viewer sees 8, 12, 20 and 28 byte
+        records, because the shipped tiers are all 12.
+        """
+        for (num_uv, tang, colors), (_path, manifest, res) in self.assets.items():
+            derived = 4 + (4 if tang else 0) + 4 + 4 * num_uv
+            for representation in range(facade(res, "representation_count")()):
+                rec = rep_rows(res)[representation]
+                geo = res.geometry(representation)
+                voxel = bool(facade(res, "is_voxel_representation")(representation))
+                self.assertEqual(int(rec["attribute_stride"]), derived, str(representation))
+                self.assertEqual(manifest["attribute_stride"], derived, str(representation))
+                self.assertEqual(geo.tangents is not None, tang, str(representation))
+                self.assertEqual(
+                    geo.colors is not None, bool(colors) or voxel,
+                    "uv%d t%d c%d row %d disagrees with the flag about the colour field"
+                    % (num_uv, int(tang), int(colors), representation),
+                )
+                self.assertEqual(len(geo.uv_sets), num_uv, str(representation))
+                self.assertEqual(geo.normals.shape, (geo.vertex_count, 3), str(representation))
+                if tang:
+                    self.assertEqual(geo.tangents.shape, (geo.vertex_count, 4))
+                    w = np.unique(np.round(np.asarray(geo.tangents)[:, 3], 6))
+                    self.assertTrue(set(w).issubset({-1.0, 1.0}), w)
+                if geo.colors is None:
+                    continue
+                self.assertEqual(geo.colors.shape, (geo.vertex_count, 4), str(representation))
+                if colors:
+                    self.assertGreaterEqual(float(geo.colors.min()), 0.0)
+                    self.assertLessEqual(float(geo.colors.max()), 1.0)
+                else:
+                    # The flag off case is white, not absent: the lane is there either way.
+                    # Only the three colour channels, though -- the alpha lane of a voxel
+                    # record is the NDF anisotropy and the coverage flag, so a file built
+                    # with either on carries real numbers there with no source colours.
+                    np.testing.assert_array_equal(
+                        geo.colors[:, :3], np.ones((geo.vertex_count, 3), dtype=np.float32),
+                        err_msg="uv%d t%d colour is not the white default" % (num_uv, tang),
+                    )
+                    self.assertGreaterEqual(float(geo.colors[:, 3].min()), 0.0)
+                    self.assertLessEqual(float(geo.colors[:, 3].max()), 1.0)
+            mesh = manifest["mesh"]
+            for uv in res.geometry(mesh).uv_sets:
+                self.assertEqual(uv.shape, (res.geometry(mesh).vertex_count, 2))
+
+    def test_voxel_rows_share_the_mesh_record_and_the_stream(self):
         # type: () -> None
+        """One stream, one stride, mesh rows first: the row's attribute base is its own."""
         for (num_uv, tang, _colors), (_path, manifest, res) in self.assets.items():
+            derived = 4 + (4 if tang else 0) + 4 + 4 * num_uv
+            mesh = rep_rows(res)[manifest["mesh"]]
+            self.assertEqual(int(mesh["attribute_stride"]), derived)
+            # The mesh block and the voxel ladders are consecutive runs of one stream:
+            # walking them in row order must land on the next row's byte offset exactly.
+            cursor = int(mesh["attribute_offset"]) + int(mesh["num_verts"]) * derived
             for representation in manifest["levels"]:
                 rec = rep_rows(res)[representation]
                 geo = res.geometry(representation)
+                self.assertEqual(int(rec["attribute_stride"]), derived, str(representation))
                 self.assertEqual(
-                    int(rec["voxel_attribute_stride"]), manifest["voxel_attribute_stride"]
+                    int(rec["attribute_offset"]), cursor,
+                    "row %d does not continue the one attribute stream" % representation,
                 )
-                self.assertEqual(
-                    manifest["voxel_attribute_stride"],
-                    4 + (4 if tang else 0) + 4 + 4 * num_uv,
-                )
+                cursor += int(rec["num_voxels"]) * derived
                 self.assertIsNotNone(geo.colors, "voxel color slot vanished at uv%d" % num_uv)
                 self.assertEqual(geo.colors.shape, (geo.vertex_count, 4))
                 self.assertEqual(geo.tangents is not None, tang)
                 self.assertEqual(len(geo.uv_sets), num_uv)
                 self.assertEqual(geo.brick_count, int(rec["num_bricks"]))
                 self.assertEqual(int(geo.brick_counts.sum()), geo.vertex_count)
+                # The row's first brick starts at 0 inside the row, not at its base.
+                bricks = res.bricks[
+                    int(rec["brick_offset"]) : int(rec["brick_offset"]) + int(rec["num_bricks"])
+                ]
+                self.assertEqual(int(bricks["vertex_offset"][0]), 0, str(representation))
+                self.assertEqual(
+                    int(bricks["vertex_offset"][-1]) + int(geo.brick_counts[-1]),
+                    int(rec["num_voxels"]),
+                    "row %d last brick does not close its own voxel count" % representation,
+                )
                 summary = facade(res, "representation_summary")(representation)
                 self.assertTrue(summary["has_colors"])
                 self.assertEqual(summary["kind"], "voxel")
                 self.assertEqual(summary["space"], LOCAL_SPACE)
                 self.assertEqual(summary["has_vertex_colors"], res.has_vertex_colors)
+            self.assertEqual(
+                cursor, res.attributes.size, "the stream holds more rows than the rows claim"
+            )
 
     def test_vertex_color_flag_is_the_header_answer(self):
         # type: () -> None
+        """The flag says whether the colour lane holds real data, on a mesh row.
+
+        Format 5 always carries the lane in the record, so the flag cannot remove bytes from the
+        stream; what it decides is whether the reader hands back a colour field for a mesh row.
+        A voxel row's colour is real even when the flag is off (the alpha channel is the NDF or
+        the occupancy), which is the other half of the same rule.
+        """
         for (_num_uv, _tang, colors), (_path, _manifest, res) in self.assets.items():
             self.assertEqual(res.has_vertex_colors, colors)
-            mesh = [
+            meshes = [
                 c for c in range(facade(res, "representation_count")()) if not facade(res, "is_voxel_representation")(c)
-            ][0]
-            summary = facade(res, "representation_summary")(mesh)
+            ]
+            voxels = [
+                c for c in range(facade(res, "representation_count")()) if facade(res, "is_voxel_representation")(c)
+            ]
+            summary = facade(res, "representation_summary")(meshes[0])
             self.assertEqual(summary["has_vertex_colors"], colors)
-            self.assertEqual(summary["has_colors"], colors)
-            self.assertEqual(res.geometry(mesh).colors is not None, colors)
+            self.assertEqual(summary["has_colors"], bool(colors))
+            self.assertEqual(res.geometry(meshes[0]).colors is not None, bool(colors))
+            for row in voxels:
+                voxel_summary = facade(res, "representation_summary")(row)
+                self.assertTrue(voxel_summary["has_colors"])
+                self.assertIsNotNone(res.geometry(row).colors, "voxel colour lane was dropped")
 
     def test_tangent_and_uv_values_survive_the_round_trip(self):
         # type: () -> None
@@ -2559,18 +2971,70 @@ class ErrorWordingTest(unittest.TestCase):
     shorter than the header promises, and a payload that cannot hold every declared
     array. The wording is a contract, so the whole sentence is compared, not a
     keyword, and the filename prefix must stay.
+
+    The base is a container this file builds from ``container.HEADER_DTYPE`` rather than an
+    asset the synthetic writer produced. That is not a shortcut: all three refusals fire in
+    ``parse_header`` and ``decompress_payload``, before a single array element is read, so the
+    only thing a base has to carry is a header whose eleven count words, ``payload_size`` and
+    bit widths agree with each other and with the format gate. Building it here also keeps the
+    contract pinned on a machine whose asset set is absent, and keeps the byte arithmetic in the
+    small -- an uncompressed table of a few hundred bytes, so ``needs N bytes`` is checkable by
+    hand rather than by a second reader.
     """
+
+    #: The eleven count words of the base's array table, in ``ARRAY_NAMES`` order. Nothing here
+    #: is a valid node or brick row; they are widths, chosen so the table runs past the 168 byte
+    #: header (which is what makes a truncated payload observable) and so the material name blob
+    #: is at least ``4 * num_materials``.
+    WORDS = (108, 4, 5, 6, 4, 6, 4, 60, 120, 30, 480)
 
     def setUp(self):
         # type: () -> None
-        if SYNTH is None:
-            raise unittest.SkipTest("synthetic asset writer is not present")
         self.tmp = tempfile.TemporaryDirectory(prefix="atree_words_")
         self.addCleanup(self.tmp.cleanup)
-        synth_assets, _synth_atree = SYNTH
         self.base = Path(self.tmp.name) / "words_base.atree"
-        synth_assets.write_default_asset(str(self.base), compress=False)
+        self.base.write_bytes(self.container_bytes(self.WORDS))
         self.raw = self.base.read_bytes()
+        self.table_bytes = sum(
+            int(c) * int(s) for c, s in zip(self.WORDS, C.ARRAY_ELEMENT_SIZES)
+        )
+        # Guard the base itself: a scaffold the reader would not accept would let every case
+        # below pass on the wrong refusal, which is worse than a red.
+        header, payload = C.read_container(str(self.base))
+        self.assertEqual(header.payload_size, self.table_bytes)
+        self.assertEqual(payload.nbytes, self.table_bytes)
+        self.assertFalse(header.compressed)
+
+    def payload_size_bytes(self, raw):
+        # type: (bytes) -> int
+        at = C.DOCUMENTED_OFFSETS["payload_size"]
+        return int(np.frombuffer(bytes(raw[at : at + 8]), dtype="<u8")[0])
+
+    def container_bytes(self, counts, payload_size=None, flags=0):
+        # type: (tuple, Optional[int], int) -> bytes
+        """A format 5 header for ``counts`` plus a payload of exactly that table's width."""
+        total = sum(
+            int(c) * int(s) for c, s in zip(counts, C.ARRAY_ELEMENT_SIZES)
+        )
+        rec = np.zeros(1, dtype=C.HEADER_DTYPE)[0]
+        rec["magic"] = C.MAGIC
+        rec["container_version"] = C.CONTAINER_VERSION
+        rec["format_version"] = C.SUPPORTED_FORMAT_VERSIONS[0]
+        rec["flags"] = flags
+        rec["payload_size"] = int(total if payload_size is None else payload_size)
+        rec["voxel_materials_mask"] = 3
+        rec["num_rays"] = 64
+        rec["separable"] = 1
+        rec["voxel_ndf"] = 1
+        rec["normal_bits"] = C.NORMAL_BITS_STORED
+        rec["uv_bits"] = C.UV_FIELD_BITS
+        rec["num_tex_coords"] = 1
+        rec["num_materials"] = 2
+        rec["counts"] = tuple(int(c) for c in counts)
+        width = int(rec["payload_size"])
+        filler = bytes(bytearray(range(256))) * (width // 256)
+        filler += bytes(bytearray(range(width % 256)))
+        return rec.tobytes() + filler
 
     def write_case(self, name, mutate=None):
         # type: (str, Optional[object]) -> Path
@@ -2589,58 +3053,66 @@ class ErrorWordingTest(unittest.TestCase):
 
     def test_array_table_contradiction_names_bytes(self):
         # type: () -> None
-        # docs/CONTRACT.md 9.1 item 3 (line 639..642) is the authority for this sentence,
-        # and the ruling that froze it has landed: neither reader splices the two field
-        # offsets into the message any more ("at header offset" matches no raise in the
-        # package now, only the import-time layout assertion at container.py:155). The
-        # assertions below are the contract text, and they are green because the product
-        # says it -- the two documents still spelling the retired long form are contract
-        # line 639..642 itself and docs/FORMAT.md 937, which are docs to correct, not a
-        # matcher to satisfy.
-        promised = int(np.frombuffer(bytes(self.raw[16:24]), dtype="<Q")[0])
+        # docs/CONTRACT.md 9.1 item 3 is the authority for this sentence, and the ruling that
+        # froze it has landed: neither reader splices the two field offsets into the message any
+        # more ("at header offset" matches no raise in the package now, only the import-time
+        # layout assertion at container.py:162). The assertions below are the contract text, and
+        # they are green because the product says it -- any document still spelling the retired
+        # long form is docs to correct, not a matcher to satisfy.
+        promised = self.payload_size_bytes(self.raw)
 
         def mutate(raw):
-            # The count words are the tail of the 168 byte header, starting at the
+            # The eleven count words are the tail of the 168 byte header, starting at the
             # documented offset 120 (docs/FORMAT.md 2, asserted byte for byte by
-            # test_documented_field_offsets). Word 1 is the instance array, the same
-            # array the v3 build reached at 188 + 4 in its longer header.
+            # test_documented_field_offsets). Word 1 is the instance array, so widening it
+            # raises the table total by 52 bytes per added row.
             word = C.DOCUMENTED_OFFSETS["counts"] + 4 * 1
             raw[word : word + 4] = (9999).to_bytes(4, "little")
 
-        message = self.message_of(self.write_case("bad_table_4.atree", mutate))
-        self.assertTrue(message.startswith("bad_table_4.atree: "), message)
+        message = self.message_of(self.write_case("bad_table_5.atree", mutate))
+        self.assertTrue(message.startswith("bad_table_5.atree: "), message)
         self.assertIn("payload_size %d bytes" % promised, message)
         self.assertIn("does not match the array table, which needs ", message)
         self.assertRegex(message, r"needs \d+ bytes$")
+        # And the second number is the whole table, not one element size: the base's own
+        # width plus the 9995 instances the mutated word now claims.
+        self.assertEqual(
+            message,
+            "bad_table_5.atree: payload_size %d bytes does not match the array table, which "
+            "needs %d bytes"
+            % (promised, self.table_bytes + 9995 * C.ARRAY_ELEMENT_SIZES[1]),
+        )
 
     def test_the_contract_sentence_is_exact(self):
         # type: () -> None
-        # The whole-string form of the same ruling: no offset clause, no trailing
-        # text, and the basename prefix kept. The two producers are core/container.py:374-383
-        # (ContainerHeader.validate) and cli/_fallback.py:740-749 (FallbackResource
-        # ._parse_header); both raise the short sentence, so this equality is the guard
-        # against a third wording sneaking into either one.
-        promised = self.base.stat().st_size * 4
+        # The whole-string form of the same ruling: no offset clause, no trailing text, and the
+        # basename prefix kept. The two producers are core/container.py (ContainerHeader
+        # .validate) and cli/_fallback.py (FallbackResource._parse_header); both raise the short
+        # sentence, so this equality is the guard against a third wording sneaking into either
+        # one. ``payload_size`` is the only field touched, so the array table keeps its own
+        # honest total and the two numbers in the message are the claim and the truth.
+        promised = self.table_bytes + 4096
 
         def mutate(raw):
-            raw[16:24] = int(promised).to_bytes(8, "little")
+            at = C.DOCUMENTED_OFFSETS["payload_size"]
+            raw[at : at + 8] = int(promised).to_bytes(8, "little")
 
         self.assertEqual(
-            self.message_of(self.write_case("short_payload_4.atree", mutate)),
-            "short_payload_4.atree: payload_size %d bytes does not match the array "
-            "table, which needs %d bytes"
-            % (promised, self.base.stat().st_size - C.HEADER_SIZE),
+            self.message_of(self.write_case("wrong_promise_5.atree", mutate)),
+            "wrong_promise_5.atree: payload_size %d bytes does not match the array table, "
+            "which needs %d bytes" % (promised, self.table_bytes),
         )
 
     def test_truncated_payload_keeps_the_promises_wording(self):
         # type: () -> None
-        path = self.write_case("cut_payload_4.atree")
-        path.write_bytes(self.raw[: C.HEADER_SIZE + (len(self.raw) - C.HEADER_SIZE) // 2])
-        # This one is raised while the payload is being sized, before any filename is
-        # attached, so only the sentence itself is contract.
-        self.assertRegex(
+        path = self.write_case("cut_payload_5.atree")
+        path.write_bytes(self.raw[: C.HEADER_SIZE + self.table_bytes // 2])
+        # This one is raised while the payload is being sized, after the header prefix has
+        # already been dropped, so only the sentence itself is contract.
+        self.assertEqual(
             self.message_of(path),
-            r"^payload holds \d+ bytes, header promises \d+ bytes$",
+            "payload holds %d bytes, header promises %d bytes"
+            % (self.table_bytes // 2, self.table_bytes),
         )
 
     def test_array_span_message_names_bytes(self):
@@ -2648,9 +3120,17 @@ class ErrorWordingTest(unittest.TestCase):
         header, payload = C.read_container(str(self.base))
         with self.assertRaises(AtreeFormatError) as caught:
             C.array_views(payload[: C.HEADER_SIZE], header)
-        self.assertRegex(
+        # The first array (the material name blob) still fits in 168 bytes, so the refusal names
+        # the second one and all three of its numbers.
+        self.assertEqual(
             str(caught.exception),
-            r"^array \w+ needs \d+ bytes at offset \d+, the payload holds \d+ bytes$",
+            "array %s needs %d bytes at offset %d, the payload holds %d bytes"
+            % (
+                C.ARRAY_NAMES[1],
+                self.WORDS[1] * C.ARRAY_ELEMENT_SIZES[1],
+                self.WORDS[0] * C.ARRAY_ELEMENT_SIZES[0],
+                C.HEADER_SIZE,
+            ),
         )
 
 
@@ -2687,6 +3167,23 @@ class FailurePathTest(unittest.TestCase):
         path = self.write_tmp(data, name)
         with self.assertRaises(AtreeFormatError) as caught:
             AtreeResource.load(str(path))
+        self.assert_single_line_ascii(caught.exception)
+        return str(caught.exception)
+
+    def decode_expect_format_error(self, data, row, name):
+        # type: (bytes, int, str) -> str
+        """Load a patched file, then refuse it where the reader actually inspects a brick.
+
+        FORMAT 5 moved the brick chain check out of the container walk and into the voxel
+        decode: ``core/resource.py::_decode_voxel_representation`` is what reads a
+        ``vertex_offset``, and ``AtreeResource.load`` decodes nothing. A test that only loads
+        therefore watches the wrong door -- the file is accepted and the row is refused when
+        someone asks for its geometry, which is also when ``cli/_fallback.py`` refuses it.
+        """
+        path = self.write_tmp(data, name)
+        res = AtreeResource.load(str(path))
+        with self.assertRaises(AtreeFormatError) as caught:
+            res.geometry(row)
         self.assert_single_line_ascii(caught.exception)
         return str(caught.exception)
 
@@ -2749,7 +3246,7 @@ class FailurePathTest(unittest.TestCase):
     def test_bogus_tex_coord_count(self):
         # type: () -> None
         def mutate(raw):
-            # num_tex_coords sits at 64 in the format 4 header (docs/FORMAT.md 2),
+            # num_tex_coords sits at 64 in the format 5 header (docs/FORMAT.md 2),
             # where the v3 header had it at 132 before the mesh bounds moved up.
             raw[C.DOCUMENTED_OFFSETS["num_tex_coords"] : 68] = (9).to_bytes(4, "little")
 
@@ -2795,18 +3292,92 @@ class FailurePathTest(unittest.TestCase):
         path = self.write_tmp(bytes(raw) + payload.tobytes(), "raw.atree")
         res = AtreeResource.load(str(path))
         self.assertFalse(res.compressed)
-        self.assertEqual(res.node_count(), 291)
-        # The same asset read uncompressed must report the same table: 291 nodes and 165
-        # representation rows (constants.json D.nodes and D.representations, i.e. header
-        # count words 2 and 4 of asset D). The bake before this one said 177 and v3 said
-        # 167; both were row counts, not a different rule.
-        self.assertEqual(facade(res, "representation_count")(), 165)
+        self.assertEqual(res.node_count(), 296)
+        # The same asset read uncompressed must report the same table: 296 nodes and 167
+        # representation rows, i.e. header count words 2 and 4 of asset D.
+        self.assertEqual(facade(res, "representation_count")(), 167)
         reference = loaded("D")
         self.assertEqual(res.geometry(0).vertex_count, reference.geometry(0).vertex_count)
         np.testing.assert_array_equal(
             res.geometry(0).positions, reference.geometry(0).positions
         )
         self.assertEqual(res.material_names, reference.material_names)
+
+    def raw_payload(self):
+        # type: () -> Tuple[object, np.ndarray, Dict[str, np.ndarray]]
+        """Asset D as ``(header, uncompressed payload bytes, array views)``.
+
+        The shipped file is lz4 framed, so a payload edit has to travel through the
+        container's own decode step and back out with the compression flag at offset 12
+        cleared; that way no frame decoder stands between the edit and the reader.
+        """
+        header, payload = C.read_container(str(self.sample))
+        views = C.array_views(payload, header)
+        return header, payload.tobytes(), views
+
+    def first_voxel_row(self, rows):
+        # type: (np.ndarray, ) -> int
+        """The lowest representation row whose ``type`` says voxels."""
+        for index in range(rows.shape[0]):
+            if int(rows[index]["type"]) == C.REPRESENTATION_TYPE_VOXEL:
+                return index
+        self.fail("asset D carries no voxel representation")
+
+    def brick_offset_asset(self, row, step):
+        # type: (int, int) -> bytes
+        """Asset D raw with ``step`` written into the first brick of representation ``row``.
+
+        Format 5 makes a brick's ``vertex_offset`` local to its representation row, so the
+        first brick of every voxel row sits at row zero. The word is located through the
+        container's own span table and brick dtype rather than a literal offset here.
+        """
+        header, blob, views = self.raw_payload()
+        rows = views[C.ARRAY_NAMES[4]]
+        bricks = views[C.ARRAY_NAMES[9]]
+        slot = int(rows[row]["brick_offset"])
+        self.assertLess(slot, bricks.shape[0], "representation %d names no brick" % row)
+        self.assertEqual(int(bricks[slot]["vertex_offset"]), 0)
+        span = header.spans[9]  # slot 9 of the v5 array table is the brick array
+        # ``vertex_offset`` is the last word of the 20 byte brick record, not its first: the
+        # two words before it are the bit reversed occupancy mask and the packed position, so a
+        # write at the record start corrupts the mask and earns a mask count refusal instead of
+        # the offset refusal this case is about.
+        word = (
+            span.byte_offset
+            + C.BRICK_DTYPE.itemsize * slot
+            + C.BRICK_DTYPE.fields["vertex_offset"][1]
+        )
+        blob = bytearray(blob)
+        blob[word : word + 4] = (step).to_bytes(4, "little")
+        raw = bytearray(self.sample.read_bytes()[: C.HEADER_SIZE])
+        raw[12:16] = (0).to_bytes(4, "little")
+        return bytes(raw) + bytes(blob)
+
+    def test_a_nonzero_first_brick_offset_is_refused(self):
+        # type: () -> None
+        _header, _blob, views = self.raw_payload()
+        row = self.first_voxel_row(views[C.ARRAY_NAMES[4]])
+        message = self.decode_expect_format_error(
+            self.brick_offset_asset(row, 1), row, "brick_offset.atree"
+        )
+        self.assertIn("instead of the reserved row", message, message)
+
+    def test_a_first_brick_offset_inside_the_row_is_still_refused(self):
+        # type: () -> None
+        """The rule is "first brick starts the row", not "first brick is in range"."""
+        _header, _blob, views = self.raw_payload()
+        rows = views[C.ARRAY_NAMES[4]]
+        row = self.first_voxel_row(rows)
+        num_voxels = int(rows[row]["num_voxels"])
+        self.assertGreater(num_voxels, 2, "representation %d is one brick" % row)
+        message = self.decode_expect_format_error(
+            self.brick_offset_asset(row, num_voxels - 1), row, "brick_offset_in.atree"
+        )
+        self.assertIn("instead of the reserved row", message, message)
+        # The claimed row is inside the representation's own range, which is exactly why a
+        # bound check would let it through: it lands on the last voxel of the row rather than
+        # the first, so every record after it is read one voxel late.
+        self.assertIn("brick 0 offset %d plus rank 0" % (num_voxels - 1), message, message)
 
     def test_error_types_share_a_base(self):
         # type: () -> None
@@ -3325,7 +3896,7 @@ def projection_representation_table(triangles=(), voxels=(), bricks=(), errors=(
     if rows == 0:
         return representations
     representations["num_tris"][: len(triangles)] = list(triangles)
-    representations["flags"][len(triangles) :] = REPRESENTATION_FLAG_VOXEL
+    representations["type"][len(triangles) :] = REPRESENTATION_TYPE_VOXEL
     representations["num_voxels"][len(triangles) :] = list(voxels)
     representations["num_bricks"][len(triangles) :] = list(bricks)
     representations["lod_error"][len(triangles) :] = list(errors)
@@ -4166,7 +4737,7 @@ class HierarchyProjectionAssetTest(unittest.TestCase):
         for key in ("A", "B", "C", "D"):
             res = loaded(key)
             counts = res.header.counts
-            self.assertEqual(len(counts), 12)
+            self.assertEqual(len(counts), 11)
             self.assertEqual(int(counts[node_index]), res.node_count(), key)
             self.assertEqual(int(counts[0]), int(res.material_name_blob.shape[0]), key)
             self.assertGreater(int(counts[0]), res.num_materials, key)
@@ -4491,7 +5062,7 @@ class FallbackHeaderSymmetryTest(unittest.TestCase):
     #: than spelled here. That table is pinned byte for byte to docs/FORMAT.md 2 by
     #: ``HeaderLayoutTest.test_documented_field_offsets``, so a header reshuffle moves
     #: each probe with the format instead of quietly poking a neighbouring field -- the
-    #: v3 build of this list pointed normal_bits at 124, which in format 4 is the second
+    #: v3 build of this list pointed normal_bits at 124, which in format 5 is the second
     #: count word, and the mutation was caught by the payload size check first.
     CASES = (
         ("flags", 0x04, "unknown container flag bits 0x4 set"),
@@ -4572,8 +5143,8 @@ class FallbackHeaderSymmetryTest(unittest.TestCase):
         blob = int(header.counts[0])
         self.assertGreater(blob, 1, "asset D has no material names to overflow")
         fragment = "num_materials %d exceeds the %d byte material name blob" % (blob + 1, blob)
-        # num_materials is at 116 in the format 4 header (docs/FORMAT.md 2), where v3
-        # kept it at 184 in the wider header; 184 is payload bytes in a 168 byte frame.
+        # num_materials is at 116 in the format 5 header, the last word before the eleven
+        # count words; 184 is payload bytes in a 168 byte frame.
         self.read_both(
             self.patch(raw, C.DOCUMENTED_OFFSETS["num_materials"], blob + 1),
             fragment,
@@ -4716,11 +5287,17 @@ class EmptyBrickRefusalTest(unittest.TestCase):
             counts[i] * C.ARRAY_ELEMENT_SIZES[i] for i in range(index)
         )
 
+    def bricks_start(self):
+        # type: () -> int
+        # Spelled through the array table rather than a slot number: format 4 carried twelve
+        # arrays and put ``bricks`` at 10, format 5 has eleven and puts it at 9.
+        return self.array_start(C.ARRAY_NAMES.index("bricks"))
+
     def test_an_empty_brick_is_named_by_both_readers(self):
         # type: () -> None
         raw = bytearray(self.raw)
         last = self.brick_offset + self.brick_count - 1
-        at = self.array_start(10) + C.BRICK_DTYPE.itemsize * last
+        at = self.bricks_start() + C.BRICK_DTYPE.itemsize * last
         mask = (
             int.from_bytes(bytes(raw[at:at + 4]), "little")
             | int.from_bytes(bytes(raw[at + 4:at + 8]), "little") << 32
@@ -4729,10 +5306,15 @@ class EmptyBrickRefusalTest(unittest.TestCase):
         self.assertGreater(held, 0, "the last brick of representation %d was already empty" % self.representation_index)
         self.assertLess(held, self.num_voxels, "emptying it removed the whole representation")
         raw[at:at + 8] = b"\0" * 8
-        representation_at = self.array_start(4) + REPRESENTATION_DTYPE.itemsize * self.representation_index
-        # Representation field 44 is ``num_voxels``; lowering it keeps the mask sum rule intact so
-        # this test cannot pass on the wrong refusal.
-        raw[representation_at + 44:representation_at + 48] = int(self.num_voxels - held).to_bytes(4, "little")
+        representation_at = self.array_start(C.ARRAY_NAMES.index("representations"))
+        # ``num_voxels`` is addressed by name for the same reason the brick array is: format 4 kept
+        # it at field offset 44 of a wider record, and the 44 of a 56 byte format 5 row is
+        # ``num_bricks``, which would have left the mask sum rule broken and the test green on the
+        # wrong refusal.
+        num_voxels_at = REPRESENTATION_DTYPE.fields["num_voxels"][1]
+        raw[representation_at + num_voxels_at:representation_at + num_voxels_at + 4] = int(
+            self.num_voxels - held
+        ).to_bytes(4, "little")
         self.assertEqual(len(raw), len(self.raw))
         path = str(Path(self._tmp.name) / "empty_brick.atree")
         Path(path).write_bytes(bytes(raw))
