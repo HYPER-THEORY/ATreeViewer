@@ -257,43 +257,26 @@ def setUpModule() -> None:
     path = os.path.join(holder.name, "refusal_default.atree")
     _FIXTURE["path"] = path
     _FIXTURE["facade"] = FakeController(node_count=9)
-    # The default synthetic asset is baked by tests/fixtures/synth_assets.py, which the
-    # fixture lane is porting to format 5 right now. Until that writer emits format 5, the
-    # bake below is a format 4 file and the merged reader refuses it. The hand built cases
-    # in this module never touch it, so the module still loads; only the cases that read the
-    # loaded asset stop with a named BLOCKED skip (contract 9.4: keep the assertion, skip the
-    # debt, do not loosen it). When the v5 writer lands the bake reads and no case skips.
-    try:
-        _FIXTURE["manifest"] = SA.write_default_asset(path)
-        _FIXTURE["resource"] = AtreeResource.load(path)
-        _FIXTURE["fallback"] = FB.FallbackResource(path)
-    except AtreeFormatError as error:
-        _FIXTURE["blocked"] = str(error)
+    # The default synthetic asset is baked by tests/fixtures/synth_assets.py, which emits
+    # format 5. A refusal here is a real regression in the fixture layer or the reader and
+    # surfaces as a module load error, not a skip: the named-skip shield that used to absorb
+    # it was retired when the v5 writer landed (793a0f0).
+    _FIXTURE["manifest"] = SA.write_default_asset(path)
+    _FIXTURE["resource"] = AtreeResource.load(path)
+    _FIXTURE["fallback"] = FB.FallbackResource(path)
     _record("fixtures (bake, both readers, the fake controller)", time.perf_counter() - start)
 
 
 def _loaded_resource(test):
     # type: (Any) -> Any
-    """The baked resource, or a BLOCKED skip while the fixture writer still emits format 4."""
-    resource = _FIXTURE.get("resource")
-    if resource is None:
-        test.skipTest(
-            "BLOCKED(owner dev4, tests/fixtures/synth_assets v5 writer): %s"
-            % _FIXTURE.get("blocked", "no readable default synthetic asset")
-        )
-    return resource
+    """The baked resource, loaded once by ``setUpModule``."""
+    return _FIXTURE["resource"]
 
 
 def _loaded_fallback(test):
     # type: (Any) -> Any
-    """The degraded reader over the same bake, or the same BLOCKED skip."""
-    fallback = _FIXTURE.get("fallback")
-    if fallback is None:
-        test.skipTest(
-            "BLOCKED(owner dev4, tests/fixtures/synth_assets v5 writer): %s"
-            % _FIXTURE.get("blocked", "no readable default synthetic asset")
-        )
-    return fallback
+    """The degraded reader over the same bake."""
+    return _FIXTURE["fallback"]
 
 
 def tearDownModule() -> None:
@@ -666,13 +649,7 @@ class CostGuardTest(_RefusalSurfaceTest):
         try:
             path = os.path.join(holder.name, "probe.atree")
             SA.write_default_asset(path)
-            try:
-                resource = AtreeResource.load(path)
-            except AtreeFormatError as error:
-                # The cost probe replays a real load, which the format 4 bake cannot give
-                # until the fixture lane ships its v5 writer. Skip rather than time a stub.
-                self.skipTest(
-                    "BLOCKED(owner dev4, tests/fixtures/synth_assets v5 writer): %s" % error)
+            resource = AtreeResource.load(path)
             fallback = FB.FallbackResource(path)
             fake = FakeController(node_count=9)
         finally:

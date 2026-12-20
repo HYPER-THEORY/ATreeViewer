@@ -142,7 +142,6 @@ class LadderGateTest(unittest.TestCase):
         """
         nodes = 0
         ladders = 0
-        self._require_readable_synthetic()
         for name in sorted(self.assets):
             counts = self._clean(name, self.assets[name])
             nodes += counts["nodes"]
@@ -180,25 +179,6 @@ class LadderGateTest(unittest.TestCase):
     def _sensitivity_path(self):
         return self.assets[SENSITIVITY_ASSET]
 
-    def _require_readable_synthetic(self):
-        """Skip the three synthetic-ladder cases while the fixture writer emits format 4.
-
-        tests/fixtures is being ported to the v5 writer on its own lane, so until that lands
-        the merged reader refuses the generated bake and these three cases -- which exercise
-        the ladder gate against the fixture's planted ties and defects -- have nothing to
-        read. They stop with a greppable BLOCKED skip rather than an error (contract 9.4: the
-        assertion stays, only its subject is not there yet). The reference-asset ladder case
-        reads the shipped container, so the gate's wiring is still proven on the delivered tier.
-        """
-        from atreeviewer.core.errors import AtreeFormatError
-        from atreeviewer.core.resource import AtreeResource
-
-        try:
-            AtreeResource.load(self.assets[SENSITIVITY_ASSET])
-        except AtreeFormatError as error:
-            self.skipTest(
-                "BLOCKED(owner dev4, tests/fixtures/synth_atree v5 writer): %s" % error)
-
     def _published(self):
         """The oracle's own ``representations``, read before a case patches it away."""
         from atreeviewer.cli import _fallback
@@ -214,7 +194,6 @@ class LadderGateTest(unittest.TestCase):
         the counters it requires so a future refactor that makes the gate blind fails here
         rather than in a review.
         """
-        self._require_readable_synthetic()
         published = self._published()
         self._patch_reader(lambda self, node: list(reversed(published(self, int(node)))))
         report = []  # type: list
@@ -242,7 +221,6 @@ class LadderGateTest(unittest.TestCase):
         the LOD number to the stored span, so this probe puts the retired anchor back in its
         place and the count has to move.
         """
-        self._require_readable_synthetic()
         published = self._published()
         self._patch_reader(_sorted_labels(published))
         report = []  # type: list
