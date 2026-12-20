@@ -388,6 +388,18 @@ ASSET_D = {
     "mesh_triangles": 213076,        # unchanged for the same reason
 }
 
+#: The representation rows that store neither vertices nor voxels, per tier.  A format 5 tree is
+#: closed by one of these coarse proxy rows, so the length is the number of trees the asset carries:
+#: six for tier A, two each for B, C and D.  They are why ``node draw all`` names 2361 of tier A's
+#: 2367 nodes, 1577 of B's 1579, 1238 of C's 1240 and 294 of D's 296 rather than naming the roots,
+#: and why the roots alone paint nothing on the shipped bake.
+EMPTY_PROXY_ROWS = {
+    "A": [1221, 1226, 1227, 1228, 1229, 1230],
+    "B": [835, 836],
+    "C": [636, 638],
+    "D": [165, 166],
+}
+
 
 def synthetic(name: str = "default_lz4") -> str:
     return harness.synthetic_assets()[name].replace("\\", "/")
@@ -2940,11 +2952,11 @@ class RealAssetTest(unittest.TestCase):
         """The three larger containers, counted from their header words.
 
         ``{tier: (instances, nodes, representations)}``. The counts are the u32 words at
-        ``C.DOCUMENTED_OFFSETS["counts"]`` (offset 120, twelve entries in
+        ``C.DOCUMENTED_OFFSETS["counts"]`` (offset 120, eleven entries in
         ``C.ARRAY_NAMES`` order), slots 1, 2 and 4 of which are instances, nodes and
-        representation rows. ``cache/w3_numbers/constants.json`` records them per tier and
-        ``py -X utf8 cache/w3_tests/probe.py A B C`` re-reads them from the shipped files.
-        The third column is the current bake: 1236/842/637 rows. The numbers this pin
+        representation rows; the same three numbers the shipped ``info`` reply publishes.
+
+        The row counts are the current bake: 1231/837/639 rows for A/B/C. The numbers this pin
         carried before (1263/869/649) belonged to the bake the builder produced before it
         started deduping a source mesh's LOD ladder, so the row table shrank by 27/27/12
         rows while the node and instance words did not move at all.
@@ -2966,18 +2978,32 @@ class RealAssetTest(unittest.TestCase):
             # The mesh/voxel split is the row table's type word (FORMAT.md 5): tier D
             # and C ship three source meshes, A and B seven, and a mesh row is the only
             # kind that carries triangles. The ids are the heads of those mesh blocks in the
-            # row table, read off the shipped bytes by
-            # ``py -X utf8 cache/w3_tests/probe.py A B C`` (each line's ``mesh rows``), and
-            # are not consecutive because every mesh now owns its own deduped ladder.
+            # row table, and they are not consecutive because every mesh owns its own
+            # deduped ladder.
             rows = rep_rows(resource)
             mesh = [i for i in range(len(rows)) if int(rows[i]["type"]) == C.REPRESENTATION_TYPE_MESH]
             mesh_set = set(mesh)
             self.assertEqual(mesh, [0, 6, 12] if tier in ("C", "D") else [0, 8, 15, 22, 28, 34, 40], tier)
+            # A format 5 tree closes with a coarse proxy row that stores no vertices and no
+            # voxels, so "every voxel row carries voxels" is a format 4 sentence. The empty
+            # rows are pinned by id because they are the reason ``node draw all`` names 2361
+            # of tier A's 2367 nodes rather than its roots: A has six (rows 1221, 1226..1230,
+            # the heads of its six trees), C and B two each.
+            empty = [i for i in range(len(rows))
+                     if int(rows[i]["num_tris"]) == 0 and int(rows[i]["num_voxels"]) == 0]
+            self.assertEqual(empty, EMPTY_PROXY_ROWS[tier], "%s proxy rows" % tier)
+            empty_set = set(empty)
             for i in range(len(rows)):
                 tris, voxels = int(rows[i]["num_tris"]), int(rows[i]["num_voxels"])
                 if i in mesh_set:
                     self.assertGreater(tris, 0, "%s row %d" % (tier, i))
                     self.assertEqual(voxels, 0, "%s row %d" % (tier, i))
+                elif i in empty_set:
+                    self.assertEqual(int(rows[i]["num_verts"]), 0, "%s proxy row %d" % (tier, i))
+                    self.assertEqual(int(rows[i]["num_bricks"]), 0, "%s proxy row %d" % (tier, i))
+                    self.assertGreater(float(rows[i]["lod_error"]), 0.0,
+                                       "%s proxy row %d is finer than the level under it"
+                                       % (tier, i))
                 else:
                     self.assertEqual(tris, 0, "%s row %d" % (tier, i))
                     self.assertGreater(voxels, 0, "%s row %d" % (tier, i))
@@ -3012,7 +3038,7 @@ class TierSweepTest(CliSessionCase):
             info = self.fresh(path)
             load_ms = (time.perf_counter() - started) * 1000.0
             reported = harness.assert_ok(self.send("info"), "info %s" % tier)
-            nodes = harness.assert_ok(self.send("nodes 1"), "nodes %s" % tier)
+            nodes = harness.assert_ok(self.send("nodes 24"), "nodes %s" % tier)
             self.assertEqual(int(reported["nodes"]), int(nodes["count"]), "tier %s: info and nodes disagree about the tree size" % tier)
             # B05: the ``info`` reply publishes the row count as ``representations``.
             # This is a sanity floor rather than a name freeze, so it reads through the
@@ -3022,17 +3048,31 @@ class TierSweepTest(CliSessionCase):
                     int(wire_value(reported, key, "info reply")), 0, "tier %s reported a negative %s" % (tier, key)
                 )
             leaf = [int(row["node"]) for row in (nodes.get("items") or []) if row.get("leaf")]
-            pick_node = leaf[0] if leaf else 0
-            self.ok("select %d" % pick_node, "select a leaf of tier %s" % tier)
-            # Ruling 10.42: a selection is a cursor, so the frame has to be asked for by name
-            # or every tier of this sweep renders an empty gradient and proves nothing.
-            self.ok("node draw %d" % pick_node, "draw that leaf of tier %s" % tier)
+            self.assertTrue(leaf, "tier %s listed %d rows and called none of them a leaf"
+                            % (tier, nodes.get("shown")))
+            self.ok("select %d" % leaf[0], "select a leaf of tier %s" % tier)
+            # Ruling 10.42: a selection is a cursor, so the frame has to be asked for by name.
+            # The node it asks for is the first one the asset's own whole-asset verb names, not the
+            # first row of the listing.  A format 5 listing begins with node 0, and node 0 carries
+            # the coarse proxy that stores nothing, so naming it renders the background ramp; a leaf
+            # does store, but one leaf of a 2367 node tree is a speck -- measured on this bake, tier
+            # A's leaf 11 covers 0.00012 of a 128x128 frame and tier D's leaf 8 covers 0.00067, both
+            # under the 0.001 the sweep holds a *frame* to, because a leaf row is one branch's surface
+            # rather than the asset.  Asking the verb costs no upload: it names rows and the geometry
+            # moves on the first render, which is the laziness 10.42 records.
+            every = harness.assert_ok(self.send("node draw all"), "node draw all %s" % tier)
+            carriers = [int(node) for node in (every.get("drawn") or [])]
+            self.assertEqual(int(every["drawn_count"]), len(carriers),
+                             "tier %s: the verb truncated the set it named" % tier)
+            self.ok("node draw none", "clear the naming draw of tier %s" % tier)
+            self.ok("node draw %d" % carriers[0],
+                    "draw a node that stores geometry of tier %s" % tier)
             pixels = harness.pixels_of(self.send("render 128 128"), "tier %s frame" % tier)
             coverage = harness.assert_geometry_drawn(pixels, what="tier %s frame" % tier)
-            seen.append((tier, int(reported["nodes"]), int(wire_value(reported, "representations", "reply")), round(load_ms, 1), round(coverage, 5)))
+            seen.append((tier, int(reported["nodes"]), int(wire_value(reported, "representations", "reply")), len(carriers), round(load_ms, 1), round(coverage, 5)))
         self.assertEqual(len(seen), len(tiers), "not every tier was driven: %s" % (seen,))
         for row in seen:
-            print("tier %s: %d nodes, %d representations, load %.1f ms, coverage %.5f" % row)
+            print("tier %s: %d nodes, %d representations, %d nodes storing geometry, load %.1f ms, coverage %.5f" % row)
 
 
 # -----------------------------------------------------------------------------
