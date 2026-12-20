@@ -483,7 +483,7 @@ Input bindings, per tab:
   keyboard in the search field, Alt+Left/Right fold and unfold without moving the cursor.
 - The outliner's commands are also menu items, under `Hierarchy`, and each one calls the same
   panel method its button calls: Find `Ctrl+F`, Focus the outliner `Ctrl+Alt+H`, Draw the
-  selection `Ctrl+D`, Undraw the selection `Ctrl+Shift+D`, Draw every root `Ctrl+Alt+D`, Clear
+  selection `Ctrl+D`, Undraw the selection `Ctrl+Shift+D`, Draw the whole asset `Ctrl+Alt+D`, Clear
   the frame `Ctrl+Alt+X`, Fly to the selection `Ctrl+Alt+F`.
 - Material editor: the wheel scrolls the property list, edits nothing in it and focuses nothing in
   it.  A field or a dropdown the pointer merely passes over keeps its value and keeps the cursor
@@ -2723,7 +2723,7 @@ Ctrl+Insert and the row menu, which is what the user re-confirmed.  Ctrl+click a
 click replaces, and a click on empty space clears the selection and deliberately not the frame.
 Space toggles the row under the cursor.  The `Hierarchy` menu carries Find in the outliner `Ctrl+F`,
 Focus the outliner `Ctrl+Alt+H`, Draw the selection `Ctrl+D`, Undraw the selection `Ctrl+Shift+D`,
-Draw every root `Ctrl+Alt+D`, Clear the frame `Ctrl+Alt+X` and Fly to the selection `Ctrl+Alt+F`;
+Draw the whole asset `Ctrl+Alt+D`, Clear the frame `Ctrl+Alt+X` and Fly to the selection `Ctrl+Alt+F`;
 every one of them calls the same `HierarchyOutlineTab` method the toolbar button calls, so the menu,
 the shortcut and the button cannot drift into three behaviours.  The shortcuts are all Ctrl modified
 because a bare letter is what a person types into the search field.  After a load the keyboard goes
@@ -2736,8 +2736,11 @@ that pressing `draw` after `select level N` put levels N, N+1, N+2 on the screen
 otherwise and `test_one_band_selected_and_drawn_stays_one_band` pins it: the mip-2 band of node 0 in
 the 20 node stand-in is nodes 2, 3, 4, and the header button pressed after that selection leaves
 those three nodes on the frame with every other row still unlit.  What the report measured is the
-asset.  A branch's one representation is a voxel cover of its whole subtree, which is the same fact
-`draw all` leans on when it names the roots and means the whole asset.  Measured at 320x320 on tier
+asset.  A branch's one representation is a voxel cover of its whole subtree, which is what let the
+roots stand for the asset on that bake.  Format 5 does not give the same answer for free: a tree
+closes with a coarse proxy row that stores nothing and every other node carries a row of its own, so
+`draw all` names each node whose row stores geometry rather than naming the roots, which is what
+`tests/test_cli_draw_cover.py` pins on tier D.  Measured at 320x320 on tier
 D under the band rule of 10.43, on an earlier bake: D now holds 11 bands and its root is the only
 node at the top one (`constants.json` keys `mip_max`, `mip_by_class`), so read the band numbers as
 that run's.  Its root's mip-6 band was 2 nodes and 9,504 renderer vertices against the 6,484,923

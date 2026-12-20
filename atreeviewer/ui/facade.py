@@ -1880,7 +1880,7 @@ def toggle_drawn_nodes(facade: Any, nodes: Sequence[int], subtree: bool = False)
 
 
 def draw_all_nodes(facade: Any) -> Tuple[Any, str]:
-    """The toolbar's Draw all: every root, which is the whole asset at its own level."""
+    """The toolbar's Draw all: every node that stores geometry, each at its own level."""
     return _session_door(facade, ("draw_all",))
 
 
@@ -2892,7 +2892,16 @@ class FakeController:
         return self.draw_state()
 
     def draw_all(self) -> Dict[str, Any]:
-        return self.draw_nodes(self.root_nodes())
+        """Every node this double has a row for, mirroring the real verb on format 5.
+
+        ``HeadlessController.draw_all`` names every node whose chosen row stores geometry and
+        keeps the roots only as the answer for a tree that stores nothing.  Every row this double
+        builds carries geometry -- it has no coarse proxy row, which is exactly the thing format 5
+        puts on top of a shipped tree -- so naming the rows and naming the nodes come to the same
+        list here.
+        """
+        targets = [node for node in sorted(self.nodes) if self.reps.get(node)]
+        return self.draw_nodes(targets or self.root_nodes())
 
     def clear_drawn(self) -> Dict[str, Any]:
         return self.undraw_nodes([], everything=True)

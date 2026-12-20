@@ -1301,7 +1301,7 @@ class TestMainWindow(unittest.TestCase):
         self.assertEqual([a.text().replace("&", "") or "--" for a in menu.actions()],
                          ["Find in the Outliner", "Focus the Outliner", "--",
                           "Draw the Selection", "Undraw the Selection",
-                          "Draw Every Root", "Clear the Frame", "--",
+                          "Draw the Whole Asset", "Clear the Frame", "--",
                           "Fly to the Selection", "Open Every Branch",
                           "Close Every Branch"])
         self.assertTrue(all(a.isEnabled() for a in menu.actions()),
@@ -1329,10 +1329,10 @@ class TestMainWindow(unittest.TestCase):
         self.assertEqual(self.window.viewport_tab().render_items(), [])
         self.window.action_outline_all.trigger()
         _pump()
-        # "Draw every root" is the whole asset at the level the asset chose for itself, which
-        # is one item here rather than the 21 uploads the old ceiling was written to stop.
+        # "Draw the whole asset" is 21 items here: every row of the stand-in stores geometry, and
+        # the draw set is uncapped on purpose (10.42), so the button's answer is the tree.
         self.assertEqual([node for node, _c, _k in
-                          self.window.viewport_tab().render_items()], [0])
+                          self.window.viewport_tab().render_items()], list(range(21)))
         self.window.action_outline_clear.trigger()
         _pump()
         self.assertEqual(self.window.viewport_tab().render_items(), [])
@@ -3672,7 +3672,7 @@ class TestHierarchyOutline(unittest.TestCase):
     def test_the_ceiling_gates_the_selection_only(self):
         """The user's ruling: the cap stays on selection, so a big draw set is not blocked.
 
-        Moving the ceiling to the draw set would make "draw all" refuse on a tree of 2361
+        Moving the ceiling to the draw set would make "draw all" refuse on a tree of 2367
         nodes; drawing is bounded by what a person can afford to upload, which is a different
         question from how many rows one click may hold.
         """
@@ -4469,11 +4469,12 @@ class TestHierarchyOutline(unittest.TestCase):
         self.tab.undraw_button.click()
         _pump()
         self.assertEqual(self.controller.drawn_nodes(), [])
-        # "all" is every root, which is the whole asset at the level the asset chose for
-        # itself -- not all 2361 rows, which is the upload the ceiling was ever about.
+        # "all" is the whole asset at the level each node carries, which on this stand-in means
+        # every row: 20 nodes, not the 1 root the format-4 answer used to be.
         self.tab.all_button.click()
         _pump()
-        self.assertEqual(self.controller.drawn_nodes(), self.controller.root_nodes())
+        self.assertEqual(self.controller.drawn_nodes(),
+                         sorted(self.controller.nodes), "every row of the stand-in")
         self.tab.clear_button.click()
         _pump()
         self.assertEqual(self.controller.drawn_nodes(), [])

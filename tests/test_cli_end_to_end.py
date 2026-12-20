@@ -1604,16 +1604,19 @@ class NodeDrawSetTest(CliSessionCase):
         roots = sorted({int(row["node"]) for row in rows}
                        - {int(child) for row in rows for child in row["children"]})
         self.assertTrue(roots, roots)
-        every = self.ok("node draw all", "the toolbar's every-root button")
+        every = self.ok("node draw all", "the toolbar's whole-asset button")
         self.assertEqual(every["action"], "draw", every)
-        # Every root, not every node: a root's own representation covers its branch, and
-        # 2361 uploads is the cost this ruling refuses to pay for a button.
-        self.assertTrue(set(roots).issubset(set(every["drawn"])), every)
-        # The extra row is the one this case drew by hand: the button adds the roots, it does
-        # not wipe what the user had already put on the frame.
-        self.assertEqual(set(every["drawn"]) - set(roots), {4}, every)
-        self.assertEqual(every["changed"], [0], every)
-        self.assertLess(every["drawn_count"], every["nodes"], "roots are not the whole tree")
+        # The 5-row stand-in stores geometry in every one of its rows, so naming the asset means
+        # naming all 5 of them.  A shipped tier is not like this -- its root closes with a coarse
+        # proxy row that stores nothing -- and that split is pinned against the real asset in
+        # tests/test_cli_draw_cover.py rather than assumed about this one.
+        self.assertEqual(every["drawn"], list(range(every["nodes"])), every)
+        self.assertEqual(every["changed"], [0, 1, 2, 3], every)
+        # The extra row is the one this case drew by hand: the button adds to the frame, it does
+        # not wipe what the user had already put on it.
+        self.assertIn(4, every["drawn"], every)
+        again = self.ok("node draw all", "the same button a second time")
+        self.assertEqual(again["changed"], [], "naming the asset twice is not a change")
         cleared = self.ok("node draw none", "the clear button")
         self.assertEqual(cleared["action"], "clear", cleared)
         self.assertEqual(cleared["drawn"], [], cleared)

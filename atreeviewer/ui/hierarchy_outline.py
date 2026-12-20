@@ -2375,8 +2375,8 @@ class HierarchyOutlineTab(QWidget):
         self.draw_button = self._button("draw", "put the selected nodes on the frame", bar)
         self.undraw_button = self._button("undraw",
                                          "take the selected nodes off the frame", bar)
-        self.all_button = self._button("all", "draw every root: the whole asset, "
-                                              "each at its own level", bar)
+        self.all_button = self._button("all", "draw the whole asset: every node that stores "
+                                              "geometry, each at its own level", bar)
         self.clear_button = self._button("clear", "draw nothing", bar)
         # ``clicked`` carries the button's checked state, and the first parameter of
         # ``draw_selection``/``undraw_selection`` is ``subtree``.  Connected straight, a

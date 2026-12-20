@@ -254,10 +254,11 @@ class MainWindow(QMainWindow):
         self.action_outline_undraw.triggered.connect(
             lambda: self._outline_command("undraw_selection"))
 
-        self.action_outline_all = QAction(_label("draw every root"), self)
+        self.action_outline_all = QAction(_label("draw the whole asset"), self)
         self.action_outline_all.setShortcut(QKeySequence("Ctrl+Alt+D"))
         self.action_outline_all.setToolTip(
-            "one row per root: the session picks the level, the whole asset is on the frame")
+            "one row per node that stores geometry: the session picks the level, "
+            "the whole asset is on the frame")
         self.action_outline_all.triggered.connect(
             lambda: self._outline_command("draw_everything"))
 

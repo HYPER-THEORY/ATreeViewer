@@ -1903,36 +1903,24 @@ class HeadlessController(object):
         return int(record["num_verts"]) > 0 or int(record["num_voxels"]) > 0
 
     def draw_all(self) -> Dict[str, Any]:
-        """Put the whole asset on the frame: every root, plus a stand-in where a root is empty.
+        """Put the whole asset on the frame: every node whose row stores something.
 
-        Deliberately not "every node".  Taken in full, a 2367 node asset is 2367 geometry
-        uploads -- the cost the old selection ceiling existed to stop.
-        The roots were the cheap answer while a root's own representation carried the asset;
-        format 5 puts a coarse proxy above each tree and that proxy stores nothing, so the
-        roots alone are one empty upload and a blank frame.  A node whose chosen row is empty
-        therefore also brings its children onto the frame, and the substitution repeats until
-        the frontier holds geometry, which keeps the upload count at the level that covers the
-        asset rather than at the whole tree.  The roots stay in the answer either way: this is
-        the button that draws the asset's roots, and an empty proxy is still what the root
-        stores.  The walk is bounded by the node count so a tree of nothing but empty proxies
-        finishes instead of cycling.
+        Format 4 closed a tree with the representation the root itself carried, so naming the
+        roots named the asset.  Format 5 closes each tree with a coarse proxy row that stores
+        zero vertices and zero voxels, and it gives every other node a row of its own: measured
+        on the shipped bake, 1238 of tier C's 1240 nodes and 294 of tier D's 296 store geometry,
+        and the ones that do not are the proxies.  Descending from the roots and stopping at the
+        first row that stores anything therefore names 4 of D's 296 nodes and leaves the asset
+        two thirds unpainted, so the nodes are named one by one.  A row that stores nothing is
+        skipped because it uploads an empty geometry and answers no question about the asset.
         """
         self.require_resource()
-        frontier: List[int] = [int(node) for node in self._root_nodes()]
-        seen: set = set(frontier)
-        targets: List[int] = list(frontier)
-        while frontier and len(seen) <= self.node_count():
-            below: List[int] = []
-            for node in frontier:
-                if self._row_stores_geometry(node):
-                    continue
-                for child in self._child_links(int(node)):
-                    if int(child) not in seen:
-                        seen.add(int(child))
-                        targets.append(int(child))
-                        below.append(int(child))
-            frontier = below
-        return self.draw_nodes(sorted(set(targets)))
+        targets: List[int] = [
+            node for node in range(self.node_count()) if self._row_stores_geometry(node)
+        ]
+        if not targets:
+            targets = [int(node) for node in self._root_nodes()]
+        return self.draw_nodes(sorted(targets))
 
     def _draw_reply(self, action: str, changed: List[int], subtree: bool) -> Dict[str, Any]:
         drawn = self.drawn_nodes()
