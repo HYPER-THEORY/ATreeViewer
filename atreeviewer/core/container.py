@@ -4,15 +4,16 @@ The binary layout is reproduced field for field from the builder sources in
 ``ARP/Source/AssemblyTree/Builder`` (``AssemblyTreeResources.h`` and
 ``AssemblyTreeResources.cpp``). See ``docs/FORMAT.md`` for a prose description.
 
-This is the format 4 layout only. Format 3 is retired by decision rather than
-by decay: the header shrank from 240 to 168 bytes and ``PackedInstance`` lost
-its ``part_index`` field, so a v3 file has no reading under these offsets. The
-version gate in :meth:`ContainerHeader.validate` refuses it before any byte is
-interpreted, and there is no compatibility branch or toggle to remove later.
+This is the format 5 layout. Mesh vertices and voxels share one ``attributes``
+stream, so the header carries eleven array counts, and the four bytes at
+offset 164 are the alignment tail of the builder's 8-byte-aligned ``FileHeader``,
+never read and never validated. The version gate in :meth:`ContainerHeader.validate`
+refuses any other ``formatVersion`` before a byte is interpreted, and there is no
+compatibility branch or toggle to remove later.
 
 Everything here stays at the byte level: :func:`read_container` returns the
 parsed header plus the uncompressed payload as a single ``uint8`` numpy array,
-and :func:`array_views` carves zero copy ``np.frombuffer`` views of the twelve
+and :func:`array_views` carves zero copy ``np.frombuffer`` views of the eleven
 arrays out of it. No element of a geometry stream is ever decoded in a Python loop.
 The one walk :func:`array_views` does run is over the node table (:func:`validate_tree`),
 which counts rows rather than vertices: a node table that is not one pre-order tree, or a
@@ -33,12 +34,13 @@ from .errors import AtreeFormatError, AtreeIoError, single_line_ascii
 MAGIC = b"ATRE"
 HEADER_SIZE = 168
 CONTAINER_VERSION = 2
-#: ``FormatVersion`` in AssemblyTreeDefinitions.h. Format 3 has no reader here.
-SUPPORTED_FORMAT_VERSIONS = (4,)
+#: ``FormatVersion`` in AssemblyTreeDefinitions.h:78. The gate reads that one number.
+SUPPORTED_FORMAT_VERSIONS = (5,)
 FLAG_COMPRESSED = 1
 FLAG_KNOWN_BITS = FLAG_COMPRESSED
-#: Bits the fixed attribute record can carry, per FORMAT 5: the octahedral pair is
-#: two single bytes, a UV pair is two u16. A header claiming more describes values
+#: Bits the fixed attribute record can carry: ``appendNormal`` packs the octahedral
+#: pair into two single bytes and ``appendUVs`` packs a UV pair into two u16
+#: (AssemblyTreeEncode.cpp:114-152). A header claiming more describes values
 #: the file has nowhere to store.
 OCTAHEDRAL_FIELD_BITS = 8
 UV_FIELD_BITS = 16
@@ -46,19 +48,17 @@ UV_FIELD_BITS = 16
 #: per set: a fifth set has no slot in the stride either reader derives.
 MAX_TEX_COORDS = 4
 K_INVALID_INDEX = 0xFFFFFFFF
-MAX_ARRAYS = 12
+MAX_ARRAYS = 11
 MAX_MATERIAL_NAME_BLOB = 1 << 24
 #: ``appendNormal`` packs the octahedral pair into two ``u8`` lanes (see
 #: :func:`attribute_dtype`), and CONTRACT.md section 2 records the field as always 8.
 NORMAL_BITS_STORED = 8
 
-#: Payload section names, in the builder's ``ArrayIndex`` enum order, whose two
-#: representation members are ``kArrayVoxelClusterIndices`` and ``kArrayClusters``
-#: (AssemblyTreeResources.cpp:41-55). The viewer spells the same two sections
-#: ``voxel_representation_indices`` and ``representations`` because its vocabulary retired that
-#: noun (docs/NAMING.md A01/A02), so a section name here is a viewer name and not a
-#: transcription of the C++ symbol: the payload is located by position, which means the rename
-#: moves no byte and both spellings read the same file.
+#: Payload section names, in the builder's ``ArrayIndex`` enum order
+#: (AssemblyTreeResources.cpp:40-53), which spells the representation sections
+#: ``kArrayVoxelRepresentationIndices`` and ``kArrayRepresentations`` just as the
+#: viewer does (docs/NAMING.md A01/A02). The payload is located by position, so a
+#: name here documents a slot rather than addressing it.
 ARRAY_NAMES = (
     "material_names",
     "instances",
@@ -69,9 +69,8 @@ ARRAY_NAMES = (
     "decode_infos",
     "mesh_positions",
     "mesh_indices",
-    "mesh_attributes",
     "bricks",
-    "voxel_attributes",
+    "attributes",
 )
 #: The representation sections, spelled once so the tree checks and the error texts
 #: cannot drift apart from the table order they index.
@@ -79,14 +78,16 @@ VOXEL_INDEX_ARRAY = ARRAY_NAMES[3]
 REPRESENTATION_ARRAY = ARRAY_NAMES[4]
 
 # Byte size of one element of each array, in payload order: ``kElementSizes`` in
-# AssemblyTreeResources.cpp. The two attribute streams and the material name blob
-# are byte arrays, so their element size is 1 and their real stride is derived
-# from the header flags (see attribute_stride). Format 4 shrank the instance
-# record from 56 to 52 bytes by dropping its ``part_index`` column.
-ARRAY_ELEMENT_SIZES = (1, 52, 76, 4, 64, 12, 64, 12, 4, 1, 20, 1)
+# AssemblyTreeResources.cpp:58. The material name blob and the single attribute
+# stream are byte arrays, so their element size is 1 and the real attribute stride
+# is derived from the header flags (see attribute_stride). The instance record is
+# 52 bytes, the representation record 56.
+ARRAY_ELEMENT_SIZES = (1, 52, 76, 4, 56, 12, 64, 12, 4, 20, 1)
 
 # Little endian, no implicit padding: the C++ FileHeader has no padding either,
-# and the static_assert in the builder pins it to 168 bytes.
+# and the static_assert in the builder pins it to 168 bytes. The eleven counts
+# end at 164; the four trailing bytes are the alignment pad of the builder's
+# 8-byte-aligned struct, spelled as a field only so the dtype keeps that size.
 HEADER_DTYPE = np.dtype(
     [
         ("magic", "S4"),
@@ -111,6 +112,7 @@ HEADER_DTYPE = np.dtype(
         ("mesh_sphere", "<f4", (4,)),
         ("num_materials", "<u4"),
         ("counts", "<u4", (MAX_ARRAYS,)),
+        ("unused_tail", "<u4"),
     ]
 )
 assert HEADER_DTYPE.itemsize == HEADER_SIZE, "header dtype must stay 168 bytes"
@@ -152,6 +154,9 @@ DOCUMENTED_OFFSETS = {
     "mesh_sphere": 100,
     "num_materials": 116,
     "counts": 120,
+    # Pinned so the pad's position is documented, not interpreted: nothing reads
+    # these bytes and no rule depends on their value.
+    "unused_tail": 164,
 }
 for _name, _offset in DOCUMENTED_OFFSETS.items():
     assert HEADER_FIELD_OFFSETS[_name] == _offset, "header offset drift: " + _name
@@ -286,20 +291,16 @@ class ContainerHeader(object):
         return (self.flags & FLAG_COMPRESSED) != 0
 
     @property
-    def mesh_attribute_stride(self):
+    def attribute_stride(self):
         # type: () -> int
-        """Bytes per mesh vertex: normal, optional tangent, optional color, UVs."""
-        return (
-            4
-            + (4 if self.has_tangents else 0)
-            + (4 if self.has_vertex_colors else 0)
-            + 4 * self.num_tex_coords
-        )
+        """Bytes per vertex or voxel: normal, optional tangent, color, UVs.
 
-    @property
-    def voxel_attribute_stride(self):
-        # type: () -> int
-        """Bytes per voxel: normal, optional tangent, always a color, UVs."""
+        ``Resources::getAttributeStride`` (AssemblyTreeResources.h:221-224): the color
+        slot is unconditional, so ``has_vertex_colors`` only says whether those four
+        bytes are real data or the white the builder writes for inputs that lacked
+        colors. This is the value every representation record's ``attribute_stride``
+        column is expected to equal.
+        """
         return 4 + (4 if self.has_tangents else 0) + 4 + 4 * self.num_tex_coords
 
     def validate(self):
@@ -323,9 +324,9 @@ class ContainerHeader(object):
             )
         if self.format_version not in SUPPORTED_FORMAT_VERSIONS:
             # Both numbers are spelled out: the one the file actually carries and
-            # the one this build reads. Format 3 is retired rather than pending, so
-            # a reader that only sees "not supported" cannot tell a stale asset from
-            # a truncated or corrupted header.
+            # the one this build reads. The message stays generic about versions
+            # because "not supported" is also what a truncated or corrupted header
+            # earns, and a stale asset is not a reading the viewer offers.
             raise AtreeFormatError(
                 "format version %d is not supported, this build reads format %s"
                 % (
@@ -338,8 +339,8 @@ class ContainerHeader(object):
                 "unknown container flag bits 0x%x set, only 0x%x is defined"
                 % (self.flags & ~FLAG_KNOWN_BITS, FLAG_COMPRESSED)
             )
-        # Both limits come from the record layout, not from a preference: FORMAT 5
-        # packs an octahedral pair as two single bytes and a UV pair as two u16, so
+        # Both limits come from the record layout, not from a preference: the attribute
+        # record packs an octahedral pair as two single bytes and a UV pair as two u16, so
         # a header that claims more bits than the field holds describes values the
         # file cannot contain. Checked here rather than left to the first decode
         # because a stride that is merely wide enough still reads (contract 9.1), and
@@ -430,8 +431,7 @@ class ContainerHeader(object):
             "mesh_sphere": [float(v) for v in self.mesh_sphere],
             "num_materials": self.num_materials,
             "counts": [int(c) for c in self.counts],
-            "mesh_attribute_stride": self.mesh_attribute_stride,
-            "voxel_attribute_stride": self.voxel_attribute_stride,
+            "attribute_stride": self.attribute_stride,
         }
 
     def __repr__(self):
@@ -571,7 +571,7 @@ def decompress_payload(header, tail):
         )
     # The two checks above compare decoded bytes to the promise, so on the compressed path they
     # cannot see a stream that is longer than its frame: ``payload_size`` is the uncompressed size
-    # (``AssemblyTreeResources.cpp:82``), the frame holds fewer bytes than that, and the decoder
+    # (``AssemblyTreeResources.cpp:80``), the frame holds fewer bytes than that, and the decoder
     # stops at the end mark. The builder never produces such a file -- it writes one frame and
     # stops -- so a tail means the bytes after the frame belong to a layout this reader has no
     # way to verify: an appended or an overwritten-but-longer earlier bake, or garbage. The raw
@@ -631,8 +631,9 @@ def validate_tree(nodes, indices, representation_rows, instances, decode_infos, 
     3. voxel span against the index array length, the same relation
        ``core.model.HierarchyIndex._fill_voxel_space`` states for the whole table. Refused
        before the LOD step below, which cannot otherwise read the span safely.
-    4. the LOD step inside one node's span. Format 4 stores a node's voxel levels fine to
-       coarse, so ``lod_error`` never falls along the span; equal neighbours are legal and
+    4. the LOD step inside one node's span. A node's voxel levels are stored fine to
+       coarse (``voxelIndexCount`` in AssemblyTreeResources.h:63), so ``lod_error`` never
+       falls along the span; equal neighbours are legal and
        expected (the shipped assets hold hundreds of ties and no decreasing step), and a
        fall is a span whose rows came from two different orders. The refusal names the byte
        the second value sits at, because "which of these two numbers is wrong" is the
@@ -957,7 +958,7 @@ def array_dtypes(header=None):
     # type: (Optional[ContainerHeader]) -> Dict[str, np.dtype]
     """Element dtype of every payload array, keyed by array name.
 
-    ``header`` is accepted for symmetry with the attribute dtypes; the twelve
+    ``header`` is accepted for symmetry with the attribute dtypes; the eleven
     array layouts are version pinned and never depend on the flags. The
     ``mesh_positions`` dtype is a bare float32 because the view is reshaped to
     ``(count, 3)`` afterwards, while the header element size stays 12.
@@ -972,22 +973,23 @@ def array_dtypes(header=None):
         "decode_infos": DECODE_INFO_DTYPE,
         "mesh_positions": np.dtype("<f4"),
         "mesh_indices": np.dtype("<u4"),
-        "mesh_attributes": np.dtype("u1"),
         "bricks": BRICK_DTYPE,
-        "voxel_attributes": np.dtype("u1"),
+        "attributes": np.dtype("u1"),
     }
 
 
 def attribute_dtype(stride, has_tangents, has_colors, num_tex_coords, uv_bits=16):
     # type: (int, bool, bool, int, int) -> np.dtype
-    """Strided record dtype for one vertex or voxel of an attribute stream.
+    """Strided record dtype for one mesh vertex or one voxel of the attribute stream.
 
     ``stride`` is taken from the representation record, so a file may give each
     representation its own width.
     Field layout follows ``appendNormal`` / ``appendTangent`` / ``appendColor`` /
-    ``appendUVs`` in the builder: 4 byte octahedral normal, optional 4 byte
-    tangent, optional (always for voxels) 4 byte RGBA8 color, then
-    ``num_tex_coords`` pairs of quantized u16.
+    ``appendUVs`` in the builder (AssemblyTreeEncode.cpp:114-152): 4 byte octahedral
+    normal, optional 4 byte tangent, 4 byte RGBA8 color, then
+    ``num_tex_coords`` pairs of quantized u16. The color slot is unconditional:
+    ``has_colors`` only records whether those bytes carry real data or the white
+    written for inputs without colors, so the field is named in every dtype.
     """
     if uv_bits != 16:
         raise AtreeFormatError("only 16 bit UV quantization is supported, got %d" % uv_bits)
@@ -1004,11 +1006,10 @@ def attribute_dtype(stride, has_tangents, has_colors, num_tex_coords, uv_bits=16
         formats.append((np.dtype("u1"), (3,)))
         offsets.append(cursor)
         cursor += 4
-    if has_colors:
-        names.append("color")
-        formats.append((np.dtype("u1"), (4,)))
-        offsets.append(cursor)
-        cursor += 4
+    names.append("color")
+    formats.append((np.dtype("u1"), (4,)))
+    offsets.append(cursor)
+    cursor += 4
     for uv_index in range(num_tex_coords):
         names.append("uv%d" % uv_index)
         formats.append((np.dtype("<u2"), (2,)))
@@ -1072,9 +1073,9 @@ def split_material_names(blob, num_materials):
     return names
 
 
-#: ``PackedInstance``: the three transform rows and the largest axis scale. The
-#: ``part_index`` format 3 stored before them is gone, so a mesh representation is
-#: reached through its node and no longer through the instance.
+#: ``PackedInstance`` (AssemblyTreeResources.h:32): the three transform rows and
+#: the largest axis scale. A mesh representation is reached through the node,
+#: not through the instance.
 INSTANCE_DTYPE = np.dtype(
     [
         ("transform", "<f4", (3, 4)),
@@ -1093,10 +1094,9 @@ NODE_DTYPE = np.dtype(
         ("child0", "<u4"),
         ("child1", "<u4"),
         ("instance_index", "<u4"),
-        # ``meshClusterIndex`` of ``PackedNode`` (``AssemblyTreeResources.h:63``), whose own
+        # ``meshRepresentationIndex`` of ``PackedNode`` (``AssemblyTreeResources.h:61``), whose own
         # condition is "Leaf only, else InvalidIndex": the representation row that holds this
-        # leaf's mesh, and ``K_INVALID_INDEX`` on every node that is not a leaf. The viewer
-        # word for the row it names is representation (docs/NAMING.md). The reader enforces the
+        # leaf's mesh, and ``K_INVALID_INDEX`` on every node that is not a leaf. The reader enforces the
         # range, not the leaf test: :func:`validate_tree` refuses an index past the table on any
         # node and takes its mesh claim from ``leaf & (mesh_all != marker)``, so a non-leaf row
         # that still points inside the table is read as written rather than refused.
@@ -1106,12 +1106,16 @@ NODE_DTYPE = np.dtype(
     ]
 )
 
-#: The 64 byte representation row (``PackedCluster`` in the builder source, the section
-#: named ``representations`` here): one mesh or one voxel LOD level, with the ranges it
-#: owns in the position, index, attribute, material range and brick arrays.
+#: The 56 byte representation row (``PackedRepresentation`` in the builder source,
+#: AssemblyTreeResources.h:82-104, the section named ``representations`` here): one mesh
+#: or one voxel level, with the ranges it owns in the position, index, material range,
+#: brick and shared attribute arrays. ``type`` is 0 for a mesh row and 1 for a voxel
+#: row, a plain enum rather than a bit set; a mesh row's ``lod_error`` is zero and a
+#: voxel row's is its voxel edge length. ``attribute_offset`` is a byte offset into the
+#: single attribute stream and ``attribute_stride`` the record width within it.
 REPRESENTATION_DTYPE = np.dtype(
     [
-        ("flags", "<u4"),
+        ("type", "<u4"),
         ("lod_error", "<f4"),
         ("decode_info_index", "<u4"),
         ("first_material_range", "<u4"),
@@ -1120,13 +1124,11 @@ REPRESENTATION_DTYPE = np.dtype(
         ("position_offset", "<u4"),
         ("num_tris", "<u4"),
         ("index_offset", "<u4"),
-        ("attribute_offset", "<u4"),
-        ("attribute_stride", "<u4"),
         ("num_voxels", "<u4"),
         ("brick_offset", "<u4"),
         ("num_bricks", "<u4"),
-        ("voxel_attribute_offset", "<u4"),
-        ("voxel_attribute_stride", "<u4"),
+        ("attribute_offset", "<u4"),
+        ("attribute_stride", "<u4"),
     ]
 )
 
@@ -1149,13 +1151,21 @@ BRICK_DTYPE = np.dtype(
     [
         ("voxel_mask", "<u4", (2,)),
         ("position_and_max", "<u4", (2,)),
+        # ``vertexOffset`` of ``PackedBrick`` (AssemblyTreeResources.h:126-141): the index,
+        # relative to the representation's FIRST voxel in the shared attribute stream, of this
+        # brick's first voxel; the voxels follow in mask order. It is not a stream-global
+        # index: a brick row alone locates nothing, and only ``attribute_offset +
+        # vertex_offset * attribute_stride`` inside the owning representation row does.
+        # Highest-risk column in this table, because the 4-byte layout invites a reader to
+        # keep an older global reading of it.
         ("vertex_offset", "<u4"),
     ]
 )
 
-# The builder's ``PackedCluster::flags`` bit 0, per AssemblyTreeDefinitions.h: the row
-# is a voxel level rather than a mesh.
-REPRESENTATION_FLAG_VOXEL = 1
+#: ``PackedRepresentation::type`` (AssemblyTreeResources.h:84): a representation row is
+#: exactly one of these two values, not a bit field.
+REPRESENTATION_TYPE_MESH = 0
+REPRESENTATION_TYPE_VOXEL = 1
 #: Byte of ``lod_error`` inside a representation record. The voxel span step refusal
 #: points at the value it complains about, so the offset is derived here rather than
 #: written as a literal in two readers.
@@ -1168,16 +1178,17 @@ del _name, _dtype
 
 assert ARRAY_ELEMENT_SIZES[1] == INSTANCE_DTYPE.itemsize == 52
 assert ARRAY_ELEMENT_SIZES[2] == NODE_DTYPE.itemsize == 76
-assert ARRAY_ELEMENT_SIZES[4] == REPRESENTATION_DTYPE.itemsize == 64
+assert ARRAY_ELEMENT_SIZES[4] == REPRESENTATION_DTYPE.itemsize == 56
+assert REPRESENTATION_DTYPE.names[0] == "type"
 assert ARRAY_ELEMENT_SIZES[5] == MATERIAL_RANGE_DTYPE.itemsize == 12
 assert ARRAY_ELEMENT_SIZES[6] == DECODE_INFO_DTYPE.itemsize == 64
 assert ARRAY_ELEMENT_SIZES[7] == 12
-assert ARRAY_ELEMENT_SIZES[10] == BRICK_DTYPE.itemsize == 20
-# Format 3 stored ``part_index`` first; the v4 instance record starts at the matrix.
+assert ARRAY_ELEMENT_SIZES[9] == BRICK_DTYPE.itemsize == 20
 assert tuple(INSTANCE_DTYPE.names) == ("transform", "max_scale")
-# The 12 counts are the last thing in the header and nothing follows them: the
-# 240 byte layout had a trailing pad word, the 168 byte one does not.
-assert HEADER_FIELD_OFFSETS["counts"] + 4 * MAX_ARRAYS == HEADER_SIZE
+# The eleven counts end at 164; the builder's 8-byte-aligned struct pads the last
+# four bytes, and nothing in the reader consumes them.
+assert HEADER_FIELD_OFFSETS["counts"] + 4 * MAX_ARRAYS == HEADER_FIELD_OFFSETS["unused_tail"]
+assert HEADER_FIELD_OFFSETS["unused_tail"] + 4 == HEADER_SIZE
 
 __all__ = [
     "ARRAY_ELEMENT_SIZES",
@@ -1201,8 +1212,9 @@ __all__ = [
     "OCTAHEDRAL_FIELD_BITS",
     "REPRESENTATION_ARRAY",
     "REPRESENTATION_DTYPE",
-    "REPRESENTATION_FLAG_VOXEL",
     "REPRESENTATION_LOD_ERROR_OFFSET",
+    "REPRESENTATION_TYPE_MESH",
+    "REPRESENTATION_TYPE_VOXEL",
     "SUPPORTED_FORMAT_VERSIONS",
     "UV_FIELD_BITS",
     "VOXEL_INDEX_ARRAY",
