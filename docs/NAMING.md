@@ -929,9 +929,15 @@ Two readings of that table change how the next round should be planned.
 * **tools**: 29 hits on 28 lines, and this is a trap rather than a workload. All 17
   `rename-archive-key` hits in the repository are `parts_lost_below` in
   `tools/visual_acceptance.py`, which is C06/C06b (Q8) and does change. The allowlist
-  deliberately keeps `tools/_v4survey.py` (26), `tools/_order_scan.py` (18),
-  `tools/_nvdata.py` (11) and `tools/_nvab.py` (3) as `keep:forensic-probe`: they read
-  a retired layout on purpose, and renaming them destroys the evidence. Nothing in
+  deliberately keeps the `tools/` probes as `keep:forensic-probe`: they quote the retired
+  spellings on purpose, and renaming them destroys the evidence. The four files this row
+  counted on the audited tree were
+  `tools/_order_scan.py` (18), `tools/_v4survey.py` (26), `tools/_nvdata.py` (11) and
+  `tools/_nvab.py` (3). Only `tools/_order_scan.py` is still in this tree; it now reads
+  the format 5 header and carries the class on its own account, as do the surviving
+  `tools/_mip_scan.py` and `tools/_scan.py`. The other three were deleted with the
+  format 4 probes in `c1a2a01`, so those three counts are a record of the bake this table
+  was measured on and have no live re-deriver here. Nothing in
   this worktree's `tools/` counts retired-word occurrences as an enforced baseline, and the
   warning round 1 raised about a static baseline counter has no target here: it does not exist
   in this tree, and would apply only if a merge brought `check_static_baselines.py` in.
@@ -1056,27 +1062,31 @@ delivery had to add and why each one is allowed.
    that the form below drops on purpose, 21 in the `cli/protocol.py` refusal table, 10 in
    the facade's; one exclusion is dead, `common.wgsl` has no cluster line at any path.
 
-   As run on the delivery (`66e79e3`), and this is the form the next round should use:
+   As run on the delivery (`66e79e3`) but without the excludes `c1a2a01` made dead (the note
+   under the recipe names them), and this is the form the next round should use:
 
    ```
    grep -rniIE 'cluster' atreeviewer tests tools \
-     --exclude='_rename.py' --exclude='_apply_naming.py' --exclude='_v4survey.py' \
-     --exclude='_order_scan.py' --exclude='_nvdata.py' --exclude='_nvab.py' \
-     --exclude='_mip_scan.py' \
+     --exclude='_rename.py' --exclude='_apply_naming.py' \
+     --exclude='_order_scan.py' --exclude='_mip_scan.py' \
      | grep -vE 'common\.wgsl:623|test_ui_app\.py:2672' \
      | grep -viE 'Packed[A-Za-z]*|AssemblyTree|clusterOrder|clusterIndex|meshCluster' \
      | grep -viE '`[^`]*cluster[^`]*`'
    ```
 
-   returns nothing. Four additions, each one a class rather than a wish (9.7 counts them):
-   the executor and the five `tools/_` probes are the section 7 forensics, which report the
+   returned nothing on the tree it was run on. Four additions, each one a class rather than
+   a wish (9.7 counts them):
+   the executor and the `tools/` probes are the section 7 forensics, which report the
    retired spellings as their subject and are refused by the tool itself; `Packed[A-Za-z]*`,
    `clusterIndex` and `meshCluster` are builder struct and column names the byte tables
    quote; the last filter is the W3 convention, a retired spelling inside backticks is a
    quotation and not a use. Measured stage by stage on the delivered tree: 133 lines with
    only the round 2 `--exclude='_rename.py'`, 76 with the executor out too, 14 with the
-   section 7 probes out, 0 after the two added classes. The 62 probe lines are why the
-   recipe names files rather than raising a count threshold.
+   section 7 probes out, 0 after the two added classes. The 62 probe lines counted there are
+   why the recipe names files rather than raising a count threshold. That run excluded
+   `_v4survey.py`, `_nvdata.py` and `_nvab.py` by name as well; the three were deleted with
+   the format 4 probes in `c1a2a01`, so their flags are gone from the form above and the
+   stage counts quoted here belong to the tree they were taken on.
 
    G2 -- no retired part identifier survives as a name:
 
@@ -1087,23 +1097,26 @@ delivery had to add and why each one is allowed.
 
    prints 31 lines today, all quotations or the executor; the form below is the real gate.
 
-   As run on the delivery it needs one filter, and the reason is Q2 rather than convenience:
+   As run on the delivery it needed one filter, and the reason is Q2 rather than convenience;
+   the form below is that recipe with the three probe excludes `c1a2a01` made dead removed:
 
    ```
    grep -rnIE '(^|[^A-Za-z0-9_])(part_index|add_part|mesh_owner_part|owner_part|_part_ids|part_of_mesh_cluster|instance_of_cluster|SPACE_PART)([^A-Za-z0-9_]|$)' \
      atreeviewer tests tools \
-     --exclude='_rename.py' --exclude='_apply_naming.py' --exclude='_v4survey.py' \
-     --exclude='_order_scan.py' --exclude='_nvdata.py' --exclude='_nvab.py' \
-     --exclude='_mip_scan.py' \
+     --exclude='_rename.py' --exclude='_apply_naming.py' \
+     --exclude='_order_scan.py' --exclude='_mip_scan.py' \
      | grep -viE '`[^`]*part'
    ```
 
-   returns nothing on the tree it was written on: 21 lines there, 20 on `d34650c`, because the
+   returned nothing on the tree it was written on: 21 lines there, 20 on `d34650c`, because the
    filter is single-backtick and the tree now quotes the column as `` ``part_index`` ``.  All 20
    spell the stored column as the builder names it, the byte authority the round 3 brief protects
    ("the C++ record and the format tables keep their spelling").  `SPACE_PART` needs no allowance:
    seam F deleted the constant, and the surviving `model.py:26` mention is a comment that says the
-   builder calls the space that, which is not the constant name.
+   builder calls the space that, which is not the constant name.  The delivery run also excluded
+   `_v4survey.py`, `_nvdata.py` and `_nvab.py`; those probes were deleted in `c1a2a01` and their
+   flags are gone above, which changes nothing -- the form printed here still returns nothing on
+   the format 5 tree.
 
    G3 -- docs carry the retired word only in an allowed form. Its first reading subtracted
    the builder's own spellings from every `Cluster` under the shipped documents and expected
@@ -1280,10 +1293,13 @@ itself, and each one blocks a specific commit.
   copy. Q5 says the *compat readers*
   go; it does not say the *compat diagnostic* goes.
 * `docs/CONTRACT.md`'s frozen text, except through ruling numbers (A0, 6.11 item 2).
-* The `tools/` ad-hoc probes (`_v4survey.py`, `_order_scan.py`, `_nvdata.py`, `_nvab.py`):
-  the first two read a retired layout on purpose, so renaming them destroys wave 1
-  evidence; the last two call the pre-rename row API and break on the renamed row keys
-  (`audit R3`). Their names are file names, so they are not naming residue either.
+* The `tools/` ad-hoc probes this round left alone. `tools/_v4survey.py` and
+  `tools/_order_scan.py` read a retired layout on purpose, so renaming them destroyed wave 1
+  evidence; `tools/_nvdata.py` and `tools/_nvab.py` called the pre-rename row API and broke on
+  the renamed row keys (`audit R3`). Of those four only `_order_scan.py` is still in the tree,
+  ported to the format 5 header and still out of scope here; the other three were deleted with
+  the format 4 probes in `c1a2a01`, so there is no file left to rename. Probe names are file
+  names, so they are not naming residue either.
 * Anything that moves a byte: no offset, no element size, no `DrawParams` lane index,
   no header field order. 1.5 W8 and 3.5 bound the change to names.
 

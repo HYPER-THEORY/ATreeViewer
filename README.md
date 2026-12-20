@@ -26,8 +26,9 @@ measured rather than what is currently runnable:
   `tools/check_py310.py`, `tools/visual_acceptance.py`, `tools/pixel_baseline/`,
   `tools/outward_freeze.json`); the historical naming ledgers `tools/_rename.py` and
   `tools/_apply_naming.py` stay as the record of the rename. The deleted probes are
-  readable in git at commit `cb81dee`, and the naming and contract rows that still
-  name them are those files' own residue.
+  readable in git at commit `cb81dee`; the naming and contract rows that quoted them
+  as runnable have since been reaped, so the four names stand in `docs/NAMING.md` and
+  `docs/CONTRACT.md` only as retired tools.
 - `tests/test_ui_app.py` was retired by the user's decision, because it started a fleet
   of independent GUI child processes. Sentences that name it, its 104 cases or its
   timings describe the tree before that change. Its requirement evidence was moved:
