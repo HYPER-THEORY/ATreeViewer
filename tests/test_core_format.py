@@ -3324,20 +3324,27 @@ class FailurePathTest(unittest.TestCase):
                 return index
         self.fail("asset D carries no voxel representation")
 
-    def brick_offset_asset(self, row, step):
-        # type: (int, int) -> bytes
-        """Asset D raw with ``step`` written into the first brick of representation ``row``.
+    def brick_offset_asset(self, row, step, brick=0):
+        # type: (int, int, int) -> bytes
+        """Asset D raw with ``step`` written into brick ``brick`` of representation ``row``.
 
         Format 5 makes a brick's ``vertex_offset`` local to its representation row, so the
-        first brick of every voxel row sits at row zero. The word is located through the
-        container's own span table and brick dtype rather than a literal offset here.
+        first brick of every voxel row sits at row zero and each later one starts where its
+        predecessor's voxels end. The word is located through the container's own span table
+        and brick dtype rather than a literal offset here.
         """
         header, blob, views = self.raw_payload()
         rows = views[C.ARRAY_NAMES[4]]
         bricks = views[C.ARRAY_NAMES[9]]
-        slot = int(rows[row]["brick_offset"])
+        slot = int(rows[row]["brick_offset"]) + brick
         self.assertLess(slot, bricks.shape[0], "representation %d names no brick" % row)
-        self.assertEqual(int(bricks[slot]["vertex_offset"]), 0)
+        if brick:
+            self.assertGreater(
+                int(bricks[slot]["vertex_offset"]), 0,
+                "representation %d brick %d does not start after a predecessor" % (row, brick),
+            )
+        else:
+            self.assertEqual(int(bricks[slot]["vertex_offset"]), 0)
         span = header.spans[9]  # slot 9 of the v5 array table is the brick array
         # ``vertex_offset`` is the last word of the 20 byte brick record, not its first: the
         # two words before it are the bit reversed occupancy mask and the packed position, so a
@@ -3361,7 +3368,8 @@ class FailurePathTest(unittest.TestCase):
         message = self.decode_expect_format_error(
             self.brick_offset_asset(row, 1), row, "brick_offset.atree"
         )
-        self.assertIn("instead of the reserved row", message, message)
+        self.assertIn("starts its bricks at voxel 1", message, message)
+        self.assertIn("counts from the representation's own first voxel", message, message)
 
     def test_a_first_brick_offset_inside_the_row_is_still_refused(self):
         # type: () -> None
@@ -3374,11 +3382,52 @@ class FailurePathTest(unittest.TestCase):
         message = self.decode_expect_format_error(
             self.brick_offset_asset(row, num_voxels - 1), row, "brick_offset_in.atree"
         )
-        self.assertIn("instead of the reserved row", message, message)
         # The claimed row is inside the representation's own range, which is exactly why a
         # bound check would let it through: it lands on the last voxel of the row rather than
-        # the first, so every record after it is read one voxel late.
-        self.assertIn("brick 0 offset %d plus rank 0" % (num_voxels - 1), message, message)
+        # the first, so every record after it is read one voxel late.  The offset rule names the
+        # value it refused rather than where the voxel ended up, so the sentence carries the
+        # number the file claims.
+        self.assertIn("starts its bricks at voxel %d" % (num_voxels - 1), message, message)
+        self.assertIn("counts from the representation's own first voxel", message, message)
+
+    def test_a_later_brick_that_skips_its_predecessors_occupancy_is_refused(self):
+        # type: () -> None
+        """Each brick starts where the previous one's voxels end, and both readers say so.
+
+        A jump leaves voxels with no record while still landing inside the row's bound, so a
+        range check passes it; the advance is the second ordering rule of the brick table, and
+        the core reader states it in the oracle's words.
+        """
+        from atreeviewer.cli import _fallback
+
+        _header, _blob, views = self.raw_payload()
+        rows = views[C.ARRAY_NAMES[4]]
+        bricks = views[C.ARRAY_NAMES[9]]
+        row = self.first_voxel_row(rows)
+        num_bricks = int(rows[row]["num_bricks"])
+        self.assertGreater(num_bricks, 1, "representation %d is one brick" % row)
+        first = int(rows[row]["brick_offset"])
+        mask0 = bricks[first]["voxel_mask"]
+        held = bin(int(mask0[0]) | int(mask0[1]) << 32).count("1")
+        self.assertGreater(held, 0, "representation %d starts with an empty brick" % row)
+        step = held + 2
+        fragment = "brick 1 starts %d voxels after brick 0, which holds %d" % (step, held)
+        path = self.write_tmp(
+            self.brick_offset_asset(row, step, brick=1), "brick_offset_gap.atree"
+        )
+        core = AtreeResource.load(str(path))
+        with self.assertRaises(AtreeFormatError) as caught:
+            core.geometry(row)
+        self.assert_single_line_ascii(caught.exception)
+        self.assertIn(fragment, str(caught.exception), str(caught.exception))
+        mirror = _fallback.FallbackResource.load(str(path))
+        with self.assertRaises(_fallback.AtreeFormatError) as caught:
+            mirror.geometry(row)
+        self.assertIn(
+            fragment, str(caught.exception),
+            "the fallback reader ordered a brick table the core reader refuses: %s"
+            % str(caught.exception),
+        )
 
     def test_error_types_share_a_base(self):
         # type: () -> None
@@ -5313,7 +5362,11 @@ class EmptyBrickRefusalTest(unittest.TestCase):
         # ``num_bricks``, which would have left the mask sum rule broken and the test green on the
         # wrong refusal.
         num_voxels_at = REPRESENTATION_DTYPE.fields["num_voxels"][1]
-        raw[representation_at + num_voxels_at:representation_at + num_voxels_at + 4] = int(
+        # Addressed by row as well as by name: the head of the array is representation 0, which a
+        # format 5 bake fills with a mesh row, so an offset from the array start alone would lower
+        # the count of a row this case never emptied and leave the mutated row's claim standing.
+        row_at = representation_at + self.representation_index * REPRESENTATION_DTYPE.itemsize
+        raw[row_at + num_voxels_at : row_at + num_voxels_at + 4] = int(
             self.num_voxels - held
         ).to_bytes(4, "little")
         self.assertEqual(len(raw), len(self.raw))
