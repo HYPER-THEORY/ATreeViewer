@@ -2839,6 +2839,109 @@ def write_empty_ladder_asset(path: str, compress: bool = False, faults=None, **k
     return manifest
 
 
+def write_hollow_asset(path: str, leaves: int = 3, compress: bool = False) -> Dict[str, object]:
+    # type: (str, int, bool) -> Dict[str, object]
+    """A tree in which every node has a chosen row and no chosen row stores anything.
+
+    The whole-asset verb has two answers and only one kind of file tells them apart: name every
+    node whose row holds vertices or voxels, or, when no node does, name the roots.  No other
+    writer in this file reaches the second answer.  ``write_bake_asset`` gives each of its leaves
+    a mesh row and every ladder level some bricks, and ``write_empty_ladder_asset`` is mesh only,
+    so on either of them "the nodes that store" and "the whole tree" are the same set and a
+    fallback case passes by accident.  Format 5 refuses neither half of a hollow tree: the mesh
+    lane is optional on a leaf (``FAULT_EXPECTATIONS["leaf_without_mesh"]`` reads "accept") and a
+    voxel row may name no brick at all, which is what the root's proxy row of every shipped tier
+    does.  This writer takes both halves together, on the same full binary tree the bake lays its
+    proxies on.
+
+    One empty row per node, so every node has a choice to resolve and no choice holds anything:
+    an assembly space proxy on each branch node, a local space level on each leaf, errors falling
+    from the root down so the parent coarser than child relation of a real bake still holds.
+    ``manifest["hollow_case"]`` states the tree, and the writer refuses a file whose rows turn out
+    to store a vertex or a voxel, because a fallback measured on a tree that stores something is
+    not a fallback.
+    """
+    leaf_total = int(leaves)
+    if leaf_total < 2:
+        raise ValueError(
+            "a hollow tree needs two leaves to have a branch node above them, got %d" % leaf_total
+        )
+    branches: List[Tuple[int, int, int]] = []
+    _emit_binary_tree(leaf_total, 0, branches)
+    branch_order = sorted(branches)
+    branch_children = {node: (child0, child1) for node, child0, child1 in branch_order}
+    parent_of: Dict[int, int] = {}
+    for node, child0, child1 in branch_order:
+        parent_of[child0] = node
+        parent_of[child1] = node
+    total = leaf_total + len(branch_order)
+
+    builder = AtreeBuilder(num_tex_coords=1)
+    builder.add_material("MAT_HOLLOW")
+    rows: Dict[int, int] = {}
+    for step, (node, _child0, _child1) in enumerate(branch_order):
+        error = 4.0 + 2.0 * (len(branch_order) - step)
+        rows[node] = int(
+            builder.add_voxel_representation(VoxelSpec(error, []), space=SPACE_ASSEMBLY)
+        )
+    leaf_nodes = [index for index in range(total) if index not in branch_children]
+    instances: Dict[int, int] = {}
+    for step, node in enumerate(leaf_nodes):
+        rows[node] = int(
+            builder.add_voxel_representation(VoxelSpec(0.125 * (1 + step), []), space=SPACE_LOCAL)
+        )
+        instances[node] = builder.add_instance(
+            make_transform(rotation_y(0.3 * step), (1.0, 1.0, 1.0), (0.6 * step, 0.0, 0.0))
+        )
+    for index in range(total):
+        row = rows[index]
+        parent = parent_of.get(index)
+        fields = {
+            "voxel_representations": [row],
+            "lod_error": np.float32(builder.voxel_specs[row].lod_error),
+            "parent_lod_error": np.float32(
+                K_ROOT_PARENT_LOD_ERROR if parent is None
+                else builder.voxel_specs[rows[parent]].lod_error
+            ),
+            "mip_level": np.uint32(_subtree_height(index, branch_children)),
+        }
+        if index in branch_children:
+            child0, child1 = branch_children[index]
+            builder.add_node(child0=np.uint32(child0), child1=np.uint32(child1), **fields)
+        else:
+            builder.add_node(instance_index=np.uint32(instances[index]), **fields)
+
+    manifest = builder.write(path, compress=compress)
+    table = projection_representation_table(manifest)
+    storing = [
+        int(row["representation_index"]) for row in table
+        if int(row["num_verts"]) or int(row["num_voxels"])
+    ]
+    if storing:
+        raise RuntimeError("a hollow asset wrote rows that store geometry: %s" % storing)
+    if len(table) != total:
+        raise RuntimeError("the hollow tree holds %d rows, expected one per node of %d" % (len(table), total))
+    claimed = sorted({node for row in table for node in row["users"]})
+    unclaimed = [index for index in range(total) if index not in claimed]
+    if unclaimed:
+        raise RuntimeError("nodes %s name no row at all, so the file is not hollow on every node" % unclaimed)
+    manifest["name"] = "hollow_tree"
+    manifest["hollow_case"] = {
+        "nodes": total,
+        "roots": [int(branch_order[0][0])],
+        "branch_nodes": [int(node) for node, _child0, _child1 in branch_order],
+        "leaf_nodes": leaf_nodes,
+        "rows": [int(rows[index]) for index in range(total)],
+        "mesh_rows": [],
+        "empty_rows": len(table),
+        "store_rows": storing,
+        "counts": {
+            key: int(manifest["counts"][key]) for key in ("nodes", "representations", "instances")
+        },
+    }
+    return manifest
+
+
 def _bake_builder(plan, **kw):
     # type: (Dict[str, object], **object) -> AtreeBuilder
     """A builder whose mesh row error lane matches what the plan states.
