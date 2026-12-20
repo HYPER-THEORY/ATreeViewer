@@ -7,7 +7,7 @@ and drawn through wgpu.
 
 ## Record status
 
-Three families of references in this file and under `docs/` name retired paths. They are
+Four families of references in this file and under `docs/` name retired paths. They are
 history, not live pointers, and they are left in place because they record what was
 measured rather than what is currently runnable:
 
@@ -36,6 +36,12 @@ measured rather than what is currently runnable:
   note now points at `test_ui_docks`, and the launched-window posture readback that the
   retired suite carried has no live case (recorded in
   `tests/test_cli_end_to_end.py`'s `REQUIREMENT_GAPS` commentary).
+- The `[cache/tmp/pNN_*.txt]` tags the timing narrative carries are scratch run logs, not
+  an archive. Only the four `p10_test_*.txt` files are still on disk; the `p14`, `p15` and
+  `p16` logs this page quotes were written into a working directory that has since been
+  cleaned, so every bracketed tag below names the run a figure came from rather than a file
+  a reader can open. Where this wave could re-take a reading it did, and the sentence says
+  which tree the numbers belong to.
 
 This repository is built by four parallel worktrees against
 [`docs/CONTRACT.md`](docs/CONTRACT.md), which is the binding interface
@@ -123,7 +129,7 @@ it lists are frozen and every one of the five points is landed code; the rest wa
   payload is located by the header's eleven counts and a fixed element-size table, never
   by a name.
 * **Draw space values are `local` and `assembly`.** `render/geometry.py:91-93` is the lane
-  table and `normalize_draw_space` (`:842-858`) refuses anything else rather than quietly
+  table and `normalize_draw_space` (`:909-925`) refuses anything else rather than quietly
   treating it as the other space, in the same commit as the rename above (10.86).
 
 Two consequences for the material below this list: the captured JSON replies and the
@@ -164,10 +170,12 @@ python -m atreeviewer --cli --info         # same facade, one command from argv
 python -m atreeviewer.cli --load assets/yoshino_cherry_01/Tree_Yoshino_Cherry_01_D.atree \
     --json-stdio
 python -m atreeviewer.cli --command "load path/to/tree.atree" --command info
-python -m tests.selftest                   # the whole self test: 41.26 s against the 45 s guard
-                                           # it answered to on that tree (contract 10.8 moved the guard
-                                           # to 50 s, and contract 10.92 records that the delivered tier
-                                           # stops past it on e11385d: 52.38-55.68 s, exit 3, 2026-12-14)
+python -m tests.selftest                   # the whole self test: 1217 pass, 0 fail, 0 error, 12 skip
+                                           # in 36.12 s of the 50 s guard contract 10.8 set for it,
+                                           # measured 2026-12-21 offscreen (the 41.26 s this line
+                                           # carried was the older 45 s one, and contract 10.92 still
+                                           # records the run that stopped past the guard on e11385d:
+                                           # 52.38-55.68 s, exit 3, 2026-12-14)
 ```
 
 Paths may be quoted (`load "C:/some path/tree.atree"`) and several commands may
@@ -225,6 +233,7 @@ failure naming the field that held it.
 | `channel` | `[name]` | read or set the visualization channel |
 | `vertex_color` | `<raw\|semantic>` | how the vertex color channel is interpreted |
 | `voxel_backend` | `<hardware\|compute>` | how voxel representations are drawn |
+| `voxel_granularity` | `<voxel\|voxel_brick>` | what a drawn voxel box stands for: one cell or one stored brick |
 | `debug` | `<layer\|all\|none> [on\|off]` | toggle a debug overlay layer |
 | `camera` | `fit\|orbit <dx> <dy>\|pan <dx> <dy>\|zoom <delta>` | drive the orbit camera |
 | `render` | `<width> <height> [png_path]` | draw one frame offscreen and measure the pixels; answers with nothing loaded, and the frame is the background gradient |
@@ -322,8 +331,11 @@ first frame in a process also pays the adapter and shader set-up. Re-probed on t
 `--json-stdio` children, that first `render` command measures 1.95 s at 96x64 and 2.14 to 3.08 s at
 1280x800 with a cold driver cache, and the same command measured 1.13 to 1.15 s in the earlier
 probes of this round taken back to back, when the driver had already built the pipeline: the size
-barely matters, the device state does. Each frame after it costs 0.06 to 0.08 s at 1280x800 (the
-draw itself 0.25 to 0.29 ms) and about 0.002 s at 96x64.
+barely matters, the device state does. This tree's children (offscreen, four fresh children,
+2026-12-20) answer the first frame at 3.25 to 3.46 s at 1280x800 and 3.35 s at 96x64, of which
+`submit_ms` is 81.1 ms, so the set-up is the wait rather than the draw. Each frame after it costs
+0.136 to 0.139 s at 1280x800 on this build, where that probe read 0.06 to 0.08 s (the draw itself
+0.25 to 0.29 ms then, `submit_ms` 0.341 ms now) and about 0.002 s at 96x64, which holds here too.
 The histogram step packs each quantized RGB triple into one `int64`
 (`(r << 32) | (g << 16) | b`) and takes the unique rows in one dimension, because
 `numpy.unique(axis=0, return_counts=True)` on that buffer was the only step over
@@ -354,7 +366,8 @@ signature. The fourteen data verbs (`channel`, `debug`, `describe`, `info`, `mat
 is exactly `HeadlessController.REQUIRES_ASSET`) keep the refusal word for word, `no asset loaded,
 run 'load <path>' first`, and a frame asked while the *first* decode is still running refuses with
 `a load is still running, run 'wait' first`. No wgpu device exists until a frame is asked for: an
-empty REPL session opens in 0.17 s and stays at zero devices however many verbs it answers, which
+empty REPL session answers its first reply in 0.20 s here (the phase 10 probe below reads 0.17 s)
+and stays at zero devices however many verbs it answers, which
 `EmptySessionPostureTest` checks against the device cache, and on a machine that cannot enumerate
 an adapter both frame doors answer one line naming the cause (`no wgpu device (a missing driver or
 adapter is a failure, not a skip): RuntimeError: ...`) with no traceback, no png and no renderer,
@@ -399,7 +412,7 @@ A complete session, with the real replies from this checkout (data truncated):
 ```
 $ python -m atreeviewer.cli --json-stdio
 load cache/selftest/synth/default_lz4.atree
-{"ok": true, "cmd": "load", "data": {"backend": "core", "format_version": 4, "path": "cache/selftest/synth/default_lz4.atree", "nodes": 5, "representations": 9, "mesh_representations": 2, "voxel_representations": 7, "instances": 3, "leaf_nodes": 3, "materials": ["MAT_BARK_A", ...], "channels": ["vertex_normal", ...], "load_ms": 6.44}, "ms": 13.02, "err": ""}
+{"ok": true, "cmd": "load", "data": {"backend": "core", "format_version": 5, "path": "cache/selftest/synth/default_lz4.atree", "nodes": 5, "representations": 9, "mesh_representations": 2, "voxel_representations": 7, "instances": 3, "leaf_nodes": 3, "materials": ["MAT_BARK_A", ...], "channels": ["vertex_normal", ...], "load_ms": 6.44}, "ms": 13.02, "err": ""}
 select 0 1
 {"ok": true, "cmd": "select", "data": {"added": [0, 1], "count": 2, "selected": [0, 1]}, "ms": 0.02, "err": ""}
 node draw 0 1
@@ -534,15 +547,18 @@ earlier narrative on this page -- a 1280x701 widget grab, a run that exited 6, a
 `01_empty_viewport.png` that was uniform `#0a0a0a` -- described the tree before phase 9. The
 baseline has since been re-recorded against the gradient frame, so the size check and the content
 check agree instead of one of them freezing the defect the fix removes, and `--allow-offscreen` is
-no longer how either row is evidenced (Known limitations). What has not been re-recorded is the
-pixel archive: `tools/pixel_baseline/01_empty_viewport.png` and `02_viewport_after_load.png` still
-hold the superseded 10.35 band bytes, and 10.23 will not let an offscreen session sign a baseline
-off (it captures at dpr 1.0 against the archive's 1.75), so both shots owe one real-desktop run of
-`tools/visual_acceptance.py --update-baseline --baseline-subset 01_empty_viewport,02_viewport_after_load`
-before they gate anything again.  That debt has since been paid: both archives were re-recorded from a
-visible-desktop run (ruling 10.23's condition, not the `--allow-offscreen` one), and the gate now
-compares all five subset shots at 0.000 mean absolute difference (contract 10.68 records the four
-that moved when the dock split started landing inside the call that asked for it).
+no longer how either row is evidenced (Known limitations). The pixel archive has been re-recorded too:
+a visible-desktop run of `tools/visual_acceptance.py --update-baseline` on the shipped
+`Tree_Yoshino_Cherry_01_D.atree` (5 889 654 bytes, format 5, 296 nodes, 167 representations, 146
+instances) re-archived all five ids `BASELINE_SUBSET` names -- `01_empty_viewport`,
+`02_viewport_after_load`, `02_hierarchy_outliner`, `03_selection_single_viewport` and
+`09_material_editor` -- under 10.23's desktop condition rather than the `--allow-offscreen` one
+(`tools/pixel_baseline`, commit `5d81117`). Three of those ids are asset-free and moved only inside the
+masked frame-time row, `09_material_editor.png` came back byte for byte identical, and the outliner and
+the selection grab are new pictures of the shipped bytes. The 0.000 mean absolute difference this page
+quoted is contract 10.68's measurement over the four ids that subset held when the dock split started
+landing inside the call that asked for it; this tree has not re-taken the desktop compare that would
+date a replacement figure.
 
 That figure is the 10.68 measurement, not this tree's. Ruling 10.71 says in its own **Not claimed**
 that it did not re-grade the archive, and its changes reach the pixels the five shots hold: the
@@ -576,7 +592,7 @@ load_async cache/selftest/synth/default_lz4.atree
 stats
 {"ok": true, "cmd": "stats", "data": {"loaded": "", "pending_load": {"error": "", "path": "cache/selftest/synth/default_lz4.atree", "running": true, "state": "running"}, ...}, "ms": 0.07, "err": ""}
 wait 2
-{"ok": true, "cmd": "wait", "data": {"backend": "core", "pending": false, "state": "ready", "waited_ms": 8.11, "format_version": 4, "nodes": 5, "representations": 9, "mesh_representations": 2, "voxel_representations": 7, "channels": ["vertex_normal", "vertex_tangent", "vertex_color", "uv0", "uv1", "uv2", "uv3", "material_id", "base_color", "world_normal", "roughness", "metallic", "specular", "subsurface_color"], ...}, "ms": 8.35, "err": ""}
+{"ok": true, "cmd": "wait", "data": {"backend": "core", "pending": false, "state": "ready", "waited_ms": 8.11, "format_version": 5, "nodes": 5, "representations": 9, "mesh_representations": 2, "voxel_representations": 7, "channels": ["vertex_normal", "vertex_tangent", "vertex_color", "uv0", "uv1", "uv2", "uv3", "material_id", "base_color", "world_normal", "roughness", "metallic", "specular", "subsurface_color"], ...}, "ms": 8.35, "err": ""}
 stats
 {"ok": true, "cmd": "stats", "data": {"loaded": "C:/.../default_lz4.atree", "pending_load": null, ...}, "ms": 0.07, "err": ""}
 ```
@@ -612,7 +628,7 @@ The recipe, in words:
 ### Pixel evidence on demand
 
 Contract 10.32 interface 3. Both frame doors, the `render` verb and the facade method the viewport
-tab calls, run through one body, `HeadlessController.render` (`atreeviewer/cli/controller.py:3389`),
+tab calls, run through one body, `HeadlessController.render` (`atreeviewer/cli/controller.py:3425`),
 and that body now takes `pixel_evidence`. The keyword decides whether a frame is only *drawn* or
 drawn *and measured*:
 
@@ -624,10 +640,10 @@ drawn *and measured*:
 The default is `True` on purpose, so nothing that asks for a frame today has to change: the wire,
 the empty-session suite, the VRAM suite and the acceptance tool still receive the same `pixels`
 block with the same keys. A caller opts out by naming the keyword, and the reply then carries an
-explicit `"pixel_evidence": false` (`controller.py:3474`) with the two stages it did not run set to
+explicit `"pixel_evidence": false` (`controller.py:3510`) with the two stages it did not run set to
 `null` -- contract 9.5's rule that an unmeasured stage is never dressed up as a zero -- and no
-`pixels` key at all (`controller.py:3450`). The `rendered` notification still strips the block
-(`controller.py:3499`), so the event shape does not change either way.
+`pixels` key at all (`controller.py:3525`). The `rendered` notification still strips the block
+(`controller.py:3535`), so the event shape does not change either way.
 `FrameEvidenceGateTest` in `tests/test_static_rules.py` is the red-on-break half of this: the reply
 has to name the evidence it owes, and a `0` standing in for `false` fails.
 
@@ -637,7 +653,7 @@ the offscreen copy second: `draws: 2, attached: true, readback submits: 1` with 
 overwritten by the offscreen reply anyway. That is dev2's "one readback per presented frame" note
 expressed as a count.
 
-What the keyword buys, on a loaded asset (`default_lz4.atree`, 6654 bytes) at 1280x800 on an
+What the keyword buys, on a loaded asset (`default_lz4.atree`, 6323 bytes) at 1280x800 on an
 NVIDIA GeForce RTX 4060 Laptop GPU via Vulkan, six interleaved rounds, load witness pair 1.01x and
 1.04x stall -- both inside the 1.60 quiet band [cache/tmp/p16_probe2.txt]:
 
@@ -678,7 +694,7 @@ screenshot contract, so the saving here is the statistics pass, not the blit.
 ### What the HUD reports now
 
 `stats.metrics.last_render_ms`, `HeadlessController.last_frame_ms()`
-(`atreeviewer/cli/controller.py:4205`) and the reply's own `ms` used to be one short clock: the
+(`atreeviewer/cli/controller.py:4241`) and the reply's own `ms` used to be one short clock: the
 baseline started its timer immediately before `renderer.render()` and stopped it immediately after
 (`7471529`, `controller.py:1980`, `1985` and `1988`), so the number was the CPU wall clock of the submit
 alone
@@ -688,8 +704,8 @@ then took `max()` of that and the renderer's figure. That is why a HUD reading "
 window that moved at a walk: the reading was true of the draw call and false of the frame.
 
 All three now carry one number: the end to end wall clock of the frame this controller produced, timed
-from the moment the frame is asked for (`controller.py:3417`, `:3454`).
-`tests/test_cli_end_to_end.py:test_frame_surface_reports_measured_numbers` (assert `:3701`) still pins
+from the moment the frame is asked for (`controller.py:3453`, `:3490`).
+`tests/test_cli_end_to_end.py:test_frame_surface_reports_measured_numbers` (assert `:3776`) still pins
 `last_frame_ms() == payload["ms"]`, so the HUD and the
 wire cannot drift apart, and `test_cli_empty_session.py:707` still pins it above zero for a presented
 frame.
@@ -729,7 +745,7 @@ with the load witness of the run that measured it.
 Two consequences a reader of this page has to hold at once. The reply transcripts quoted further up
 are transcripts of the runs they cite, recorded before the clock moved, so their `ms` still shows the
 old submit-only width and sits equal to `gpu_ms`; a frame drawn on this tree answers with the wider
-number instead [cache/tmp/p16_probe2.txt]. And `docs/CONTRACT.md:371`, the bullet in dev3's section 5
+number instead [cache/tmp/p16_probe2.txt]. And `docs/CONTRACT.md:515`, the bullet in dev3's section 5
 that says the overlay shows `last_frame_ms`, "which is CPU wall clock around submit", was true of the
 controller when it was written and is not true of it now -- ruling 10.32 is what moved the clock, the
 contract is not dev4's to edit in this wave, and the sentence is flagged here rather than quietly
@@ -776,8 +792,10 @@ resolved assets directory, and whether any item was skipped with a note saying a
 asset was absent or suppressed. The assertions that go away are the real asset ones:
 `RealAssetTest` (channel availability, tier counts, stats, materials, pixels),
 `FallbackParityTest` (oracle parity on a real container), `GuiLinkageTest` (the
-offscreen window over asset D and its 1024 px frame), `test_render_debug`'s
-`RealAssetOverlayTest` and `test_ui_app`'s `TestRealAssetLaunch`. `--quick` (or
+live offscreen window over asset D, which is where the reader, the worker thread and the
+canvas teardown meet), `test_render_debug`'s
+`RealAssetOverlayTest` and, until it was retired, `test_ui_app`'s `TestRealAssetLaunch`.
+`--quick` (or
 `ATREEVIEWER_SKIP_ASSETS=1`) is the only way to accept their absence and still be
 green, and the run says so out loud. `--assets-check` prints just that verdict and
 returns its code, which is what the negative test in
@@ -1274,7 +1292,7 @@ ratifies (core 4 s, render 4 s, ui 11 s, cli 20 s, static 3 s, steps 3 s):
 | `test_render_channels` (dev2) | 81 pass | 1433 | 1517 | render 4 s |
 | `test_render_debug` (dev2) | 45 pass | 1424 | 1380 | render 4 s |
 | `test_render_voxel` (dev2) | 29 pass | 332 | 344 | render 4 s |
-| `test_ui_app` (dev3) | 78 pass | 6571 | 6246 | ui 11 s |
+| `test_ui_app` (dev3, a suite this tree no longer has) | 78 pass | 6571 | 6246 | ui 11 s |
 | `test_ui_docks` (dev3) | 167 pass | 4029 | 3681 | ui 11 s |
 | steps, the four assets and the JSON demo | 5 pass | 1545 | 1752 | steps 3 s |
 
@@ -1284,9 +1302,19 @@ asked for. Two belong to the merged baseline `7471529` this branch started from 
 measurement noise: `test_core_format` 129 to 139 is dev1's and `test_ui_app` 75 to 78 is dev3's, both
 carried in from main. The loaded column's 128733 and 434 ms belong to the 96-case and 37-case
 shapes of the phase 14 tree, which is one reason that column is labelled as a log rather than a
-comparison. No sibling suite changed count on this tree beyond those two, and the seconds every sibling row reports moved by 0 to 24% between the two
+comparison. No sibling suite changed count between those two columns beyond those two, and the seconds every sibling row reports moved by 0 to 24% between the two
 columns above while `test_cli_end_to_end` moved by 7.4x, because the loaded column is the column
 where the Qt and CLI child processes stop getting a core.
+
+The format 5 wave moved the items column wholesale, which the table above does not carry: a default run
+of this tree measures 1217 cases -- `test_cli_end_to_end` 127 (2 skip), `test_cli_empty_session` 31,
+`test_cli_vram_pressure` 7 pass and 5 skip, `test_static_rules` 58, `test_static_checks` 19,
+`test_format_synthetic` 32, `test_core_format` 198, `test_material_columns` 11 (2 skip),
+`test_channels_synthetic` 28, `test_render_channels` 124, `test_render_debug` 57, `test_render_voxel` 77,
+`test_ui_docks` 281, `test_ui_warmup` 30, `test_fixture_shape` 24, `test_model_strings` 55,
+`test_refusal_surfaces` 26, `test_gates_wired` 12 (3 skip), `test_run_audit` 6, `test_cli_draw_cover` 4
+and `test_cli_draw_proxy` 5, plus the five steps and demo rows -- with `tests/test_ui_app.py`'s 78 rows
+retired rather than redistributed. The seconds columns above stay where the phase 16 record put them.
 
 The same machine, the same command, the two sides of interface 3 side by side, because "what did this
 change buy the suite" is a question only a tier can answer: with the baseline `atreeviewer/cli/
@@ -1417,7 +1445,7 @@ rows are dominated by classes that spend their time in a real child process or a
 1765.4 `--exit-after` bounded shell), one Qt child each; `PixelEvidenceTest` 3121.8 ms, of which 1862.9 ms is
 `test_channels_are_mutually_exclusive` (1088.8) and `test_alpha_clip_discards_fragments` (774.1), two GL
 programs whose assertion *is* their read-back pixels; `RealAssetTest` 2315.9 ms with 1737.7 ms in
-`test_drawn_real_nodes_render`, the only case that decodes the shipped 291-node asset and paints a
+`test_drawn_real_nodes_render`, the only case that decodes the shipped 296-node asset and paints a
 selection through the real upload path; `NewVerbTest` 1565.2 ms with 1418.9 ms in `test_debug_layer_grammar`;
 `PackageEntryTest` 1430.1 ms, four more children after the one above (320.9 `--cli`, 276.7 `--info`,
 273.4 json stdio, 445.2 the narrowed `--selftest`); `TightBudgetPressureTest` 1229.2 ms with 1181.4 ms in
@@ -1565,24 +1593,45 @@ seven and 17.98 s of case time together [cache/tmp/p15_full.txt]):
 `test_other_tiers_load` decodes A, B and C in process and compares instance, node and
 representation counts (134.3 ms);
 `TierSweepTest` loads all four tiers through the live CLI session, cross checks `info`
-against `nodes` and draws a 128 px frame on each (176.9 ms; measured loads 61.4, 61.1, 20.1
-and 12.4 ms for A, B, C and D over the retired bake's 1237, 843, 639 and 167 representations, coverage 0.04327,
-0.03687, 0.05994 and 0.05652);
-`FullSelectionPressureTest` selects all 2361 nodes of tier A on the shipped 1 GiB cache
-budget, which today ends in a stated refusal at 1009.5 MiB live and 354
-evictions, then proves the session still draws (10351.2 ms, of which the run prints the pressuring frame
+against `nodes`, selects a leaf of its `nodes 24` listing, and draws the first node the asset's own
+`node draw all` names, after asserting that the verb named every node that stores (176.9 ms in that run,
+which measured loads of 61.4, 61.1, 20.1 and 12.4 ms for A, B, C and D over the retired bake's 1237, 843,
+639 and 167 representations, coverage 0.04327, 0.03687, 0.05994 and 0.05652; the `--full` run taken for
+this page on 2026-12-21 answers 57.8, 60.7, 14.2 and 10.0 ms of load over 1231, 837, 639 and 167 rows,
+with 2361, 1577, 1238 and 294 of each tree's nodes storing geometry, at coverage 0.04492, 0.04816, 0.05157
+and 0.05194 of a 128 px frame). What the case
+drew before this wave was the first row of its own listing, and that premise came
+from the retired format: `nodes 1` answers node 0 on any container, and on format 5 node 0 carries the
+coarse proxy row that closes each tree, which stores 0 vertices and 0 voxels and paints nothing behind it
+-- all four tiers came back at 0.00000 coverage and the run printed
+`tier A frame covered 0.00000 of the frame, expected more than 0.00100 of geometry`. A leaf does store,
+but one leaf is one branch's surface rather than the asset -- tier A's leaf 11 covers 0.00012 of the same
+frame and tier D's leaf 8 covers 0.00067, both under the 0.001 floor the sweep holds a frame to -- which
+is why the frame is now asked of the whole-asset verb's first carrier);
+`FullSelectionPressureTest` selects all 2367 nodes of tier A on the shipped 1 GiB cache
+budget, which today ends in a stated refusal at 978.9 MiB live and 160 evictions naming representation 15
+(five runs of the case print the pressuring frame at 4.37 to 5.54 s, `select 2367 nodes in 0.04 s` and
+recovery to 0.05782 coverage over 193 uploads); the recorded run printed 1009.5 MiB live and 354
+evictions, then proved the session still draws (10351.2 ms, of which the run prints the pressuring frame
 itself at 9.63 s, recovering to 0.05232 coverage over 421 uploads); `FullSelectionEvictionTest` selects
-all 291 nodes of tier D under a 2 MiB ceiling and asserts the eviction counters and the
-gradient after the clear (3088.1 ms, select 0.00 s and frame 3.06 s, 291 uploads, 290 evictions,
+all 296 nodes of tier D under a 2 MiB ceiling and asserts the eviction counters and the
+gradient after the clear (this tree: select 0.00 s and frame 1.88 to 2.14 s, 296 uploads, 295 evictions,
+824.1 MiB retired, the pressuring frame covering 0.09528; the recorded run printed 3088.1 ms, select 0.00 s
+and frame 3.06 s, 291 uploads, 290 evictions,
 900.5 MiB retired, the pressuring
 frame covering 0.07092);
 `EvictionChurnSurvivalTest` rotates 24 node windows over
 12 frames under a 256 KiB ceiling (2969.6 ms, `churn survived: 12 frames in 2.96 s, 0 refusals, 288
-uploads, 287 evictions and 911.5 MiB retired` in that run, no refusal, the child exiting 0);
+uploads, 287 evictions and 911.5 MiB retired` in that run; this tree's case prints 2081.1 ms and
+`churn survived: 12 frames in 2.08 s, 0 refusals, 288 uploads, 287 evictions, 665.0 MiB retired, 1 entries
+/ 0.3 MiB live`, no refusal, the child exiting 0);
 `UnboundedCacheControlTest` is the negative control in two parts, a
 cache with `ATREEVIEWER_GPU_CACHE_BYTES=-1` that grows to 5.2 MiB over 8 entries and retires
 nothing, and a repeat of the same unchanged selection that is served from those entries
-(`unbounded reuse: uploads=8 / cache_hits=16`), together 1264.9 ms (1261.4 and 3.5 ms). The name therefore means "the
+(`unbounded reuse: uploads=8 / cache_hits=16`), together 1264.9 ms (1261.4 and 3.5 ms); the same two
+cases on this bake print `unbounded: 13 entries, 21.8 MiB live, 0 evictions, 0.00163 coverage` and
+`unbounded reuse: uploads=8 / cache_hits=16 / cache_stale=0 / evictions=0 / evicted_bytes=0 /
+cache_entries=8 / live_bytes=928000`. The name therefore means "the
 expensive tiers", not "deeper assertions", and the delivered default run keeps every claim it
 makes provable inside its guard: the select-all eviction case stays in `--full` because its
 3.09 s would take dev4's cli trio from the recorded 21.34 s to 24.43 s against the 20 s
@@ -1595,13 +1644,17 @@ time, plus the 342.4 ms of class fixture the case rows do not charge; the same c
 1594.7 ms suite in the 41.42 s delivered run and 1300.5 to 1322.0 ms of a 1677.9 to 1689.1 ms suite on the
 before tree, where the phase 13 record had the suite between 1.64 s and 1.76 s in all six finished runs).
 All five default-tier `test_cli_vram_pressure` skips are those tier gates and none is an asset gap or a
-sibling's debt -- each note names the work it waits for (`the churn control is part of the --full tier`,
-`selecting all 291 nodes of tier D under a 2 MiB ceiling costs 2.5 s in the tier, see the module docstring`,
-`the 2361 node sweep is the --full tier, the tight budget case covers it by proxy`, and
+sibling's debt -- each note names the work it waits for (`the churn control is part of the --full tier, 12 frames under a 256 KiB ceiling`,
+`selecting all 296 nodes of tier D under a 2 MiB ceiling costs about 2.2 s in the tier, see the module docstring`,
+`the 2367 node sweep is the --full tier, the tight budget case covers it by proxy`, and
 `the negative control is part of the --full tier` twice) -- and `--full` runs all five with 0 skip; the other
-two skips in the recorded run are `RealAssetTest.test_other_tiers_load` (`only asset D is loaded by default,
+two of the seven are `RealAssetTest.test_other_tiers_load` (`only asset D is loaded by default,
 pass --full for A/B/C`) and `TierSweepTest.test_every_shipped_tier_loads_and_frames_through_the_cli`
 (`the tier sweep is the --full tier, the default run answers on tier D`), which together are the seven.
+The run this tree measures prints five skips beyond those seven, to the 12 its TOTAL line reports, and all
+five are 10.8 tier gates rather than asset gaps: three `test_gates_wired.WholeTreeNamingGateTest` cases
+(`10.8: the whole tree scan costs 3.3 s, so it runs under --full only`) and two `test_material_columns` ones
+(`10.8: decoding asset A costs 1.20 s and the default run answers on tier D`).
 `--quick` never reads the
 shipped assets.
 Suites are plain `unittest`, pytest is not used anywhere
@@ -1612,12 +1665,14 @@ existed before phase 8: `harness.require_gpu` raises and the pixel suites report
 machine cannot produce the evidence. `tests/test_cli_empty_session.py` is the exception the
 phase 8 dispatch asked for: its two drawing classes call `harness.gpu_adapter_present()` in
 `setUpClass` and raise `SkipTest` naming that helper and contract 9.4 when no adapter is
-enumerated, which costs 13 of the suite's 20 cases on a GPU-less box and leaves the seven
-`EmptySessionPostureTest` cases running anywhere (the exact data refusals, the refusal that
-built no renderer and touched no device, the adapter-less one line refusal at both frame doors,
-the in flight answer, the state verbs, the gradient constants, the bad size and incomplete line
-errors). The two policies disagree and dev4 does
-not own contract 9.4; on the machine this page measures, which enumerates an adapter, all 20
+enumerated, which costs 16 of the suite's 31 cases on a GPU-less box and leaves the twelve
+`EmptySessionPostureTest` cases and the three `FrameReplyDisclosureTest` ones running anywhere
+(the exact data refusals, the refusal that built no renderer and touched no device, the adapter-less one line
+refusal at both frame doors, the in flight answer, the non-finite camera argument that changes nothing, the
+adopted and the failed async load, one refusal costing exactly one error, the empty-session camera move, the
+state verbs, the gradient constants, the bad size and incomplete line errors, and the three disclosure rows
+that draw against a stubbed renderer). The two policies disagree and dev4 does
+not own contract 9.4; on the machine this page measures, which enumerates an adapter, all 31
 cases run and the suite reports no skip. Exit code 0 with no asset loaded is proven by
 `EnvelopeTest.test_ping_and_preload`, which needs no device.
 An assertion that needs a contract member another owner has not landed keeps its
@@ -1649,10 +1704,10 @@ every file is read back and verified by the writer itself.
 
 | asset | bytes | instances | nodes | representations | bricks | voxels | verts | tris | ranges | materials | uv sets | tangents | colors |
 |-------|-------|-----------|-------|----------|--------|--------|-------|------|--------|-----------|---------|----------|--------|
-| `default_raw` | 8016 | 3 | 5 | 9 | 15 | 171 | 12 | 16 | 20 | 3 | 4 | yes | yes |
-| `default_lz4` | 6654 | 3 | 5 | 9 | 15 | 171 | 12 | 16 | 20 | 3 | 4 | yes | yes |
-| `torture_raw` | 7532 | 2 | 3 | 4 | 73 | 201 | 4 | 4 | 63 | 2 | 2 | yes | no |
-| `torture_lz4` | 5693 | 2 | 3 | 4 | 73 | 201 | 4 | 4 | 63 | 2 | 2 | yes | no |
+| `default_raw` | 7860 | 3 | 5 | 9 | 15 | 171 | 12 | 16 | 20 | 3 | 4 | yes | yes |
+| `default_lz4` | 6323 | 3 | 5 | 9 | 15 | 171 | 12 | 16 | 20 | 3 | 4 | yes | yes |
+| `torture_raw` | 7436 | 2 | 3 | 4 | 73 | 201 | 4 | 4 | 63 | 2 | 2 | yes | no |
+| `torture_lz4` | 5944 | 2 | 3 | 4 | 73 | 201 | 4 | 4 | 63 | 2 | 2 | yes | no |
 
 `torture_*` carries one brick per blockMax combination, `default_*` carries the
 wider attribute matrix. Both are cross read by `tests/test_format_synthetic.py`
@@ -1765,8 +1820,8 @@ that used to be a blocked refusal. `python -m atreeviewer --exit-after MS` is la
 now, so the blocked row that named it is gone and the default self test reports zero
 blocked assertions. What is left is outside files dev4 owns.
 
-* `tests/test_ui_app.py` (owner dev3) has one timing-sensitive assertion that fails
-  intermittently *inside* the default self test and passes standalone:
+* `tests/test_ui_app.py` (owner dev3) was retired on this tree, so the one timing-sensitive
+  assertion this bullet existed to report no longer runs in any tier:
   `TestAsyncLoad.test_a_real_asset_loads_without_the_ui_thread_waiting_for_it`. Its own
   evidence line explains the mechanism: it ticks a 10 ms `QTimer` across the decode and
   requires `window_ms // 10 - 2` callbacks to land while the load is still running, so a
@@ -1784,12 +1839,13 @@ blocked assertions. What is left is outside files dev4 owns.
   each `cache/tmp/p15_tier*.txt`, `p15_quick.txt`, `p15_full.txt`]. The phase 14
   readings of the same case were 682.0 and 722.9 ms in its two finished runs, 720.8 ms in the 35.29 s
   `--quick` run, 957.7 ms in the 66.22 s `--full` run and 773.0 ms under the 6.22x witness, and its 45.26 s
-  stop finished the suite at 6663 ms while its 45.86 s and 46.46 s stops never reached a summary. So this is
+  stop finished the suite at 6663 ms while its 45.86 s and 46.46 s stops never reached a summary. So this was
   a named risk with twelve green suite observations behind it rather than an observed failure; the
-  window itself has not been re-timed, and the spread above (676.7 to 848.2 ms for the same code) is the
+  window itself was never re-timed, and the spread above (676.7 to 848.2 ms for the same code) is the
   size of the movement a 10 ms `QTimer` sees on this desktop. The dropped ticks are GIL scheduling while the controller's decode thread runs,
   and the number of chances to drop one grows with the window, so a fixed tolerance of two
-  cannot hold at every decode time. dev4 does not edit this file; the numbers are for dev3.
+  cannot hold at every decode time. The file is gone rather than fixed, so what is above is the
+  measurement record dev3 has to reopen it against; dev4 did not edit it.
 * `tests/test_ui_docks.py` (owner dev3) does not carry an intermittent case any more, and this
   page retires the one it used to report:
   `TestHudReadoutMask.test_the_band_covers_the_ink_the_readout_actually_paints` counted accent
@@ -1824,12 +1880,16 @@ blocked assertions. What is left is outside files dev4 owns.
   the band`, and the run that lost the guard in this suite says it got busier.
 * Phase 9 closed the dev3 items phase 8 dispatched. The two `tests/test_ui_app.py` cases that used
   to fail in every tier -- `TestCanvasLifetimeProbe.test_offscreen_launch_with_canvas_exits_clean`
-  and `TestRealAssetLaunch.test_an_untouched_window_reads_as_an_empty_session` -- now pin the
+  and `TestRealAssetLaunch.test_an_untouched_window_reads_as_an_empty_session` -- then pinned the
   windowed posture (a presented gradient frame, `frame_source() == "render_to_target"`, single
   settled, debt and unmet values) instead of the status hint the refusal used to print, and the
   `self.probe_ok` attribute error that turned tolerated rendercanvas exit noise into three `--full`
-  errors is replaced by a pure `_exit_noise_findings` helper that `TestExitNoiseClassifier` feeds
+  errors was replaced by a pure `_exit_noise_findings` helper that `TestExitNoiseClassifier` fed
   with child output on purpose -- the shape contract 10.23 requires of a branch that tolerates.
+  That file is retired and both classes with it, so the posture this page can still point at lives
+  in `tests/test_ui_docks.py`, whose cases answer `tab.frame_source() == "render_to_target"` off the
+  live tab (`tests/test_ui_docks.py:2521` and `:9741`) and assert the idle refusal answers `""`
+  (`:2449`).
   `tests/test_ui_docks.py` asserts the same gradient shape (its own double paints a top colour on
   row 0 and a bottom colour on the last row and the tab is checked against that) rather than
   describing an undrawn viewport, so the stale-prose note this page carried is retired with it.
@@ -1926,50 +1986,59 @@ blocked assertions. What is left is outside files dev4 owns.
   inversion. The hardware and compute silhouettes agree, each of the six overlay layers
   changes the frame, and `render_to_target` reports measured coverage, so none of
   those verbs is grammar-only coverage any more.
-* Selecting every node of tier A (2361 nodes over 1236 representations) is still refused by the
-  device, now as a stated error instead of a dead process: `select` of all 2361 nodes
+* Selecting every node of tier A (2367 nodes over 1231 representations) is still refused by the
+  device, now as a stated error instead of a dead process: `select` of all 2367 nodes
   answers in 0.03 s, `render 256 256` answers
-  `geometry upload failed for representation 42: GPUValidationError: ... Not enough
-  memory left.` after 9.08 s, `stats` shows the shipped 1 GiB budget engaged (354 evictions
-  at the refusal, 1009.5 MiB live against the 1024 MiB budget), and the same run prints the
-  frame the session draws after the refusal at 0.05232 coverage over 421 uploads with the
-  child alive. An earlier phase quoted 3.09 GB retired over
-  67 entries for the same refusal; the suite does not print those two fields, so this page
-  drops them rather than carrying a number it could not read off this tree. The bound limits the
+  `geometry upload failed for representation 15: GPUValidationError: ... Not enough
+  memory left.` after 6.68 s in process and after 4.37 to 4.60 s in the child the suite drives,
+  `stats` shows the shipped 1 GiB budget engaged (160 evictions
+  at the refusal, 978.9 MiB live against the 1024 MiB budget, 33 entries and 2584.0 MiB retired),
+  and the same suite run prints the frame the session draws after the refusal at 0.05782 coverage
+  over 193 uploads with the child alive. An earlier phase quoted 3.09 GB retired over
+  67 entries for the same refusal, and the recorded `--full` run of the retired bake printed
+  354 evictions, 1009.5 MiB live, 421 uploads and a 0.05232 recovery coverage; this tree's `stats`
+  prints the retired bytes and the entry count, which is where the two figures above come from. The bound limits the
   *cache*, not the allocations still in flight: the driver runs out while the cache is legally
   sitting on its ceiling after already retiring several times the ceiling on the way (the tier D
-  eviction case in the same run retires 900.5 MiB against a 2 MiB budget),
+  eviction case in the same run retires 824.1 MiB against a 2 MiB budget where that record printed
+  900.5 MiB),
   so eviction alone does not return the memory. For
   dev2, with numbers: `tests/test_cli_vram_pressure.FullSelectionPressureTest`.
 * Byte budget and cross frame reuse interact in a way only dev2 can settle, so the probe
   states both halves as measured facts. With `ATREEVIEWER_GPU_CACHE_BYTES=-1` a repeated
   8 node selection of tier D is served from the cache: over three frames the counters end at
   `geometry_cache_hits` 16 against `geometry_uploads` 8, `geometry_cache_entries` 8,
-  `geometry_evictions` 0 and 5504720 live bytes, which is what the `--full` run taken for this
-  page prints. Under a 4 MiB ceiling the same shape of selection reports `geometry_cache_hits`
-  0 and re-uploads every frame (48 uploads, 43 evictions, 3862784 bytes live over the three
-  frames the run prints), although the same ceiling's eviction case ends a frame with
-  5 entries and 3.7 MiB resident. Reuse appears to stop entirely once eviction starts instead of
+  `geometry_evictions` 0 and 928000 live bytes on this bake (the `--full` run taken for this
+  page printed 5504720 for the same counters). Under a 4 MiB ceiling the same shape of selection reports `geometry_cache_hits`
+  0 and re-uploads every frame (this tree: three frames over 25 uploads and 24 evictions at 0.00163
+  coverage each, and the single frame line reads 33 uploads, 0 hits, 25 evictions and 928000 bytes live
+  at 0.05393; that run printed 48 uploads, 43 evictions and 3862784 bytes live), although the same ceiling's eviction case ends a frame with
+  1 entries and 4.2 MiB resident, against 5 entries and 3.7 MiB there. Reuse appears to stop entirely once eviction starts instead of
   degrading to the resident subset. The pressure suite therefore asserts growth, bounds and
   survival under pressure and reuse only where the budget cannot interfere, so a future fix
   is not pinned to today's behaviour.
 * Under a deliberately tight ceiling, eviction itself never kills the session: no route
   found so far produces exit 127 or a traceback on stderr. `select` of every node of a
   real asset at a 2 MiB budget answers, `stats` reports nonzero `geometry_evictions` and
-  `geometry_evicted_bytes`, and the frames before and after are correct. The recorded `--full`
-  run measured it directly: all 291 nodes of tier D under a 2 MiB ceiling drew 0.07092 of the
-  frame with 291 uploads, 290 evictions and 900.5 MiB retired, and the frame after the clear is
-  the gradient (`FullSelectionEvictionTest`, 3.02 s). The churn control rotates 24 node windows
-  over 12 frames under a 256 KiB ceiling, 288 uploads and 287 evictions and 911.5 MiB retired
-  without a single refusal, the child exiting 0 (`EvictionChurnSurvivalTest`, 2.85 s). The
+  `geometry_evicted_bytes`, and the frames before and after are correct. Both `--full` cases were
+  re-run on this bake: all 296 nodes of tier D under a 2 MiB ceiling drew 0.09528 of the
+  frame with 296 uploads, 295 evictions and 824.1 MiB retired, and the frame after the clear is
+  the gradient (`FullSelectionEvictionTest`, pressuring frame 1.88 to 2.14 s; the recorded run
+  measured 291 nodes, 0.07092, 291 uploads, 290 evictions and 900.5 MiB retired in 3.02 s). The
+  churn control rotates 24 node windows
+  over 12 frames under a 256 KiB ceiling, 288 uploads and 287 evictions and 665.0 MiB retired
+  without a single refusal, the child exiting 0 (`EvictionChurnSurvivalTest`, 1.96 to 2.08 s of
+  frames where that record printed 911.5 MiB retired in 2.85 s). The
   25.9 GB the retired suite header quoted for asset A (1574331 voxels and 1916340 triangles if
-  nothing were ever retired; the shipped container reads 1582185 voxels and 1916371 triangles) is
+  nothing were ever retired; the shipped container reads 1018516 voxels and 1916371 triangles) is
   a sizing, not a printed counter, so this page quotes the eviction bytes. Both are
   `--full` cases; the delivered default tier keeps `TightBudgetPressureTest`, which asserts
   the same three properties (nonzero `geometry_evictions` and `geometry_evicted_bytes`, a
   frame that really drew, and the gradient after the selection is cleared) over 8 nodes at a
   4 MiB ceiling. The remaining bound is
   dev2's: the cache cannot retire the entry the current frame is drawing, so a single
-  representation larger than the ceiling stays resident until the frame ends, which the same run
-  printed as `1 entries / 4.2 MiB live` against a 2 MiB ceiling.
+  representation larger than the ceiling stays resident until the frame ends, which this tree
+  prints as `one 8379304 byte entry sits above the 2097152 byte ceiling (live 8379304, entries 1)`
+  beside `1 entries / 8.0 MiB live`, where the recorded run printed `1 entries / 4.2 MiB live`
+  against the same 2 MiB ceiling.
 
