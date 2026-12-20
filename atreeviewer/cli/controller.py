@@ -1915,6 +1915,12 @@ class HeadlessController(object):
         first row that stores anything therefore names 4 of D's 296 nodes and leaves the asset
         two thirds unpainted, so the nodes are named one by one.  A row that stores nothing is
         skipped because it uploads an empty geometry and answers no question about the asset.
+
+        What the frame can then hold is the device's question, not this verb's: the draw set is
+        uncapped on purpose (ruling 10.42), and an upload that does not fit refuses with the
+        representation it reached.  Measured on this machine, tier D's 151 distinct rows render,
+        while tier C's 623 and tier A's 1187 overflow device memory; the session still answers a
+        smaller draw afterwards, which is the recovery 10.35 states.
         """
         self.require_resource()
         targets: List[int] = [
