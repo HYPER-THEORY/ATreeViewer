@@ -674,6 +674,39 @@ class AtreeResource(object):
                 "representation %d attributes start at byte %d, mid record of a %d byte "
                 "stride" % (representation_index, attr_off, stride)
             )
+        # The two ordering rules of ``docs/FORMAT.md`` section 4, stated before the landing check
+        # below and worded as the CLI oracle words them so both readers refuse one corrupt brick
+        # table with one sentence. The builder fills ``vertex_offset`` with the voxel count already
+        # emitted for that representation (``Representation.cpp:582``), which is what makes the
+        # first brick start at 0 and every later brick advance by exactly its predecessor's
+        # occupancy -- measured on all four shipped assets over 180974 / 169142 / 37004 / 21401
+        # bricks without exception. A file that breaks either rule has a brick table and an
+        # attribute range that do not describe each other, and naming the invariant the builder
+        # guarantees says which of the two stopped being true; the row arithmetic below can only
+        # report where a voxel ended up.
+        vertex_offsets = bricks["vertex_offset"]
+        if num_bricks:
+            first = int(vertex_offsets[0])
+            if first != 0:
+                raise AtreeFormatError(
+                    "representation %d starts its bricks at voxel %d, a vertex offset counts from "
+                    "the representation's own first voxel" % (representation_index, first)
+                )
+            if num_bricks > 1:
+                gaps = np.diff(vertex_offsets.astype(np.int64))
+                misplaced_gap = np.flatnonzero(gaps != counts[:-1].astype(np.int64))
+                if misplaced_gap.size:
+                    at = int(misplaced_gap[0])
+                    raise AtreeFormatError(
+                        "representation %d brick %d starts %d voxels after brick %d, which holds %d"
+                        % (
+                            representation_index,
+                            at + 1,
+                            int(gaps[at]),
+                            at,
+                            int(counts[at]),
+                        )
+                    )
         base = attr_off // stride
         # Format 5 states ``vertexOffset`` against the representation, not against the
         # stream: "the index, relative to the representation's first voxel in attributes,
