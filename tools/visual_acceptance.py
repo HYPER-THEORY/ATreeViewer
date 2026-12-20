@@ -104,14 +104,19 @@ The self test does not
 run this tool (section 10.13) and this section does not change that.
 
 One band is left out of a comparison, and it is exactly one band: the frame-time row of the HUD.
-Those digits print a measurement of the machine, so the same build on the same desktop reported
-``73.59 ms`` against an archive written at ``0.26 ms`` and moved 0.338 per cent of the picture --
-over the ceiling, and evidence about nothing the product did.  The rectangle comes from the widget
+Those digits print a measurement of the machine.  Re-measured on the format 5 tree, three sittings of
+one build on one desktop (``cache/va_drift_D``, ``cache/va_record_D``, ``cache/va_proof_D``) differ
+there pairwise by 184-305 pixels of a 38x15 box -- ``mean_abs 0.0052-0.0083`` and up to 0.011 per cent
+shifted unmasked, ``mean_abs 0.000`` and 0.000 per cent with the band set aside -- so the
+band is excluded because live machine text is not a picture the product owes, not because this build
+crosses a ceiling on it.  (The 0.338 per cent that used to be quoted here, ``73.59 ms`` against an
+archive written at ``0.26 ms``, was a reading of the retired bake.)  The rectangle comes from the widget
 itself (:meth:`atreeviewer.ui.status_overlay.StatusOverlay.readout_geometry`, widened to the card
 because the card is right anchored and its left edge travels with the widest line, and tall only
 as the label plus half the layout spacing) and is converted to device pixels by
 :func:`atreeviewer.ui.status_overlay.readout_device_rect` at the ratio the PNG was actually
-written at (1280 logical to 2240 pixels here, i.e. 1.75).  The channel name, the idle line, the
+written at (1280 logical to 2240 pixels here, i.e. 1.75, which is what the shipped archive of
+``01_empty_viewport`` is: 2 240x1 239, band ``[1998, 15, 2240, 48]`` = 7 986 px = 0.2877 per cent).  The channel name, the idle line, the
 two drop-downs, the debug layer button and the stop-when-still box live in the same card and are
 *not* excluded; they stay under the same tolerance as every other pixel, and a shot with no HUD in
 it is compared whole.  Each comparison prints the band and what share of the picture it is, so a
@@ -119,20 +124,32 @@ mask that ever grew past one text row is visible on the run output instead of on
 
 An archive is only a reference for the picture it is a photograph of, and two of the five subset
 shots are pictures of the *asset*: the outliner paints one row per node of the tree that loaded, and
-the selection grab holds the node the run put on the frame.  The committed copies of those two were
-cut from a bake the current asset set does not contain, which is measurable rather than arguable --
-the archive's own root row badge prints a subtree count, and against the four tiers of this bake the
-same id drifts by four different amounts while the three asset-free ids stay byte
-identical or under 0.0005 per cent.  Those two ids are therefore **pending
-re-record** (:data:`BASELINE_PENDING_RERECORD`):
-they are still photographed, still measured against the archive and the number is still printed and
-kept in ``pixel_baseline.pending_measured``, and they are not counted as a pass or a failure while the
-reference behind them is stale.  That is a third state, and it is not the same thing as being
+the selection grab holds the node the run put on the frame.  Those two ids left
+:data:`BASELINE_SUBSET` for one round as **pending re-record** (:data:`BASELINE_PENDING_RERECORD`)
+because their committed copies were cut from the retired format 4 bake, which was measurable rather
+than arguable: against that archive the format 5 build measured ``mean_abs 0.431`` / 0.383 per cent
+shifted on ``02_hierarchy_outliner`` and ``mean_abs 3.550`` / 4.954 per cent on
+``03_selection_single_viewport`` (tier D, ``cache/va_drift_D``), while the three asset-free ids stayed
+at ``mean_abs 0.000`` / worst channel 0 over 2 767 374, 1 740 243 and 700 035 sampled pixels.  Both
+rows are now paid: the five archives in :data:`BASELINE_DIR` were re-cut in one
+visible-desktop ``--update-baseline`` sitting of tier D (``cache/va_record_D``, dpr 1.75,
+``visible_desktop: true``), both pending rows were deleted in that same edit, and a third sitting
+with no update flag (``cache/va_proof_D``, 66 shots, 0 failed) compares all five ids at
+``mean_abs 0.000`` / 0.000 per cent shifted / worst channel delta 0, two of them --
+``02_hierarchy_outliner`` and ``09_material_editor`` -- byte for byte against their archives.  The
+re-record is why the format 4
+``n<subtree>`` badge named in the retired rows no longer appears in their prose either: the shipped
+outliner badges a row ``vox <index>`` or ``mesh <index>``
+(``atreeviewer/ui/hierarchy_outline.py`` 420-431), so "read the subtree count off the root row" is not
+a question this build answers, and the container is -- tier D loads 296 nodes, 167 representations
+(164 voxel, 3 mesh) and 146 instances from 5 889 654 bytes.
+
+A pending row is the stale-reference state, and it is not the same thing as being
 **withdrawn** (:data:`BASELINE_WITHDRAWN`), which is for an archive of a state the product has been
 *ruled* away from and may therefore never be re-cut by ``--update-baseline``.  A pending id may be
-re-cut, exactly once, at the freeze point: the build paints both frames reproducibly
-(the re-grab pair of :meth:`Capture.regrab_proof` measures ``0.0`` for both on every
-tier), so the requirement stands and only the reference is old.  The third rule sits
+re-cut, exactly once: the build paints both frames reproducibly
+(the re-grab pair of :meth:`Capture.regrab_proof` measured ``0.0000`` for both on the format 5 tier D
+sitting), so the requirement stands and only the reference is old.  The third rule sits
 behind both tables: an asset scoped id that is back in the compared set is measured
 only when the run loads the asset named in
 :data:`BASELINE_ARCHIVE_ASSET`, and says ``not comparable`` out loud when it does not.
@@ -146,8 +163,10 @@ desktop state are compared over every pixel outside the frame-time row, and the 
 to is :data:`DESKTOP_SIGNOFF_MAX_MEAN_ABS` with :data:`DESKTOP_SIGNOFF_MAX_SHIFT_RATIO` -- the
 archive's numbers under the desktop path's own name, so tightening the gate is one edit with one
 comment, and the calibration distribution is written next to it (52 re-grab pairs over the six desktop
-sets this tree has produced, every one at ``mean_abs 0.000000`` and ``shifted 0.000000`` per cent, and
-the reason they cannot be asked for byte identity is the same 88/288 pixel band above).  Check
+sets of the retired bake, plus the 6 pairs of this bake's three tier D sittings, every one at
+``mean_abs 0.000000`` and ``shifted 0.000000`` per cent).  The reason the lane is not a byte test is the
+frame-time row: the retired pair measured 88 and 288 pixels of it, and sittings of this bake differ there
+by 184 to 305 pixels even though all six of its own pairs came back byte identical.  Check
 ``90 the desktop path is signed off on unmasked pixels`` prints the pair count, the worst pair, the
 ceiling and the share of pairs that excluded a frame-time row, so a green desktop run states what it
 owed rather than leaving it in a constant, and ``--desktop-signoff`` turns that lane into an explicit
@@ -208,7 +227,7 @@ EXIT_BASELINE_DRIFT = 7
 #: the outliner: a bulk pick announced itself once per row, so Ctrl+A at the 256-row
 #: ceiling re-read the half-built selection and mirrored it to the session once per row.
 #: Announcing it once (10.55) brings the same pass to 46-47.5 s, so the number goes back to
-#: 55.0: 12.5 s inside the ceiling, and 7.5 s above the worst sample this tree gives.
+#: 55.0: 12.5 s inside the ceiling, and 7.5 s above the worst sample that bake gave.
 #: Those four samples are the previous bake and a shorter step list.  Re-measured as four
 #: independent four tier desktop sittings of the current asset set, one run per asset,
 #: ``py -X utf8 tools/visual_acceptance.py --asset <file> --budget 240 --out <dir>``, read out of
@@ -221,7 +240,9 @@ EXIT_BASELINE_DRIFT = 7
 #: the default can end in ``EXIT_BUDGET`` for a reason that is not the product.  That is a ruling
 #: question about 10.55 and the 60 s envelope quoted above, not a number to edit here.  What moved
 #: the cost is the wide frame both times: its bounded draw set catches up in 0.51-2.46 s before the
-#: merge and 0.93-2.88 s after it
+#: merge and 0.93-2.88 s after it, all of them readings of the retired bake, and on this one tier D
+#: takes 0.375 s and 0.765 s for its 96 row ask (98 nodes on the frame, 97 voxel ranges) against tier
+#: A's 3.18 s for the same ask at 103 nodes
 #: (``full_frame.compute_probe.wide_frame.catch_up.catch_up_ms``), where the unbounded request this
 #: replaced stalled 75.25 s on tier A (``cache/w3_va/A/visual_acceptance.json``, the same command
 #: without ``--budget 240``).
@@ -236,10 +257,18 @@ EXIT_BASELINE_DRIFT = 7
 #: four sittings that ran earlier in the round, on a tree whose gate door failed tiers A and B, cost
 #: 63.23 / 60.79 / 54.67 / 56.05 s (``cache/w5_va1``) -- up to 12 s more than the delivered code,
 #: which is not attributed to the door (nothing in a failing drift check re-measures a frame) and says
-#: only that one machine's sittings spread by that much.  The proof sittings land inside the same
-#: envelope -- 45.1 s against a doctored archive, 44.6 s under ``--update-baseline`` and 40.1 s for
-#: a copy that crashed in step 06 -- so the number stays where 10.55 put it on this machine, and the
-#: ruling question above is what it becomes on a slower one.
+#: only that one machine's sittings spread by that much.  Those four tiers and those proof sittings
+#: (45.1 s against a doctored archive, 44.6 s under ``--update-baseline``, 40.1 s for a copy that
+#: crashed in step 06) are readings of the retired format 4 bake.  Measured on the format 5 tree, the
+#: same full twelve-step desktop command on tier D costs 60.32 s and 46.75 s in compare mode
+#: (``cache/va_drift_D``, ``cache/va_proof_D``) and 57.55 s under ``--update-baseline``
+#: (``cache/va_record_D``), all three with 66 shots, 0 failed shots and 0 missing steps: the sitting
+#: straddles the 55.0 default instead of sitting under every tier of it, and one run in three of this
+#: set needed ``--budget`` to finish, so the guard is inside this machine's own spread rather than
+#: above it.  The number still stays where 10.55 put
+#: it on this machine -- raising it is the ruling question above, not an edit here -- and the format 5
+#: proof sittings stay quoted for what they are: 57.55 s to re-cut five archives, 60.32 s and 46.75 s to
+#: compare them, on one machine, with the gate lane's two stages inside the total.
 DEFAULT_BUDGET_S = 55.0
 #: No single wait may eat more than this, however much budget is left.
 STEP_CAP_S = 12.0
@@ -248,19 +277,28 @@ STEP_CAP_S = 12.0
 LOAD_WAIT_MS = 8000.0
 #: The idle-stop evidence: two samples this far apart with nothing touched between them.
 IDLE_SAMPLE_MS = 450.0
-#: What a frame costs on this build, measured rather than remembered, over the four desktop
-#: sittings named under :data:`DEFAULT_BUDGET_S`.  Before the merge (``cache/w3_va4``) a steady
-#: frame of the roots-only set was 0.307-0.364 ms (``full_frame.draw_table.renderer_last_frame_ms``)
-#: with the HUD printing 0.924-0.998 ms (``full_frame.frame_time.median_ms`` of six samples), and the
-#: compute frame of the 96 node wide set 3.608-4.243 ms.  After it (``cache/w3_va6`` and
-#: ``cache/w3_va7``) the same three read 0.444-0.610 ms, 1.223-1.655 ms and 5.786-13.116 ms, which
-#: is the merged tree's own cost and another reason the budget note above is a ruling question.  The
+#: What a frame costs on this build, measured rather than remembered.  The four desktop sittings named
+#: under :data:`DEFAULT_BUDGET_S` are of the retired bake, and so are the pairs they left here: before
+#: the merge (``cache/w3_va4``) a steady frame of the roots-only set was 0.307-0.364 ms
+#: (``full_frame.draw_table.renderer_last_frame_ms``) with the HUD printing 0.924-0.998 ms
+#: (``full_frame.frame_time.median_ms`` of six samples) and the compute frame of the 96 node wide set
+#: 3.608-4.243 ms; after it (``cache/w3_va6``, ``cache/w3_va7``) the same three read 0.444-0.610 ms,
+#: 1.223-1.655 ms and 5.786-13.116 ms.  Re-measured on tier D of the format 5 bake, three
+#: visible-desktop sittings (``cache/va_record_D``, ``cache/va_drift_D``, ``cache/va_proof_D``): 0.447,
+#: 0.495 and 0.450 ms for the roots-only frame,
+#: HUD medians 1.644, 1.435 and 0.995 ms over six samples, and 5.54, 7.84 and 5.44 ms for the frame of
+#: the 96 node
+#: wide set -- the same shape as the merged post-merge pair, which is why nothing here moves.  The
 #: number a wait on a state change actually has to survive is the first frame a session presents --
-#: device and pipeline init inside it -- and it is bimodal rather than one value: the empty viewport
-#: HUD line reads 81.07-87.39 ms before the merge and 112.99-145.39 ms after it when nothing had
-#: presented yet, and 0.95-1.39 ms on the tiers whose device was already warm by the time that shot
-#: ran.  It is read out of ``pixel_baseline.shots[].masked.text``, the HUD line the compare itself
-#: sets aside.  1.5 s is therefore about ten of the cold frames or two thousand of the warm ones;
+#: device and pipeline init inside it -- and it is bimodal rather than one value.  The retired readings
+#: (81.07-87.39 ms of the empty viewport HUD line before the merge, 112.99-145.39 after it when nothing
+#: had presented yet, 0.95-1.39 ms where the device was already warm) are history, not the current
+#: spread; the current readings are the same shape -- ``pixel_baseline.shots`` prints
+#: ``RENDER 83.07 ms`` and ``RENDER 87.00 ms`` for ``01_empty_viewport``, the first frame the sitting
+#: presented, against ``RENDER 1.23 ms`` and ``RENDER 1.38 ms`` for ``02_viewport_after_load`` on a
+#: device the earlier steps had already warmed.
+#: It is read out of ``pixel_baseline.shots[].masked.text``, the HUD line the compare itself
+#: sets aside.  1.5 s is therefore about eighteen of the cold frames or a thousand of the warm ones;
 #: the "three frames" this note counted from "about 25 ms" described no frame this build produces.
 FRAME_WAIT_MS = 1500.0
 #: How long a re-grab waits before it photographs, so the pump has had a tick to change something
@@ -339,54 +377,65 @@ BASELINE_DIR = os.path.join(REPO_ROOT, "tools", "pixel_baseline")
 #: old behaviour, an empty gradient under the new one -- which is exactly the kind of change a
 #: baseline exists to catch, so the id stays and ``03_selection_single_viewport`` is added to
 #: keep a drawn frame inside the gate.
-#: Three of those five are compared today.  ``02_hierarchy_outliner`` and
-#: ``03_selection_single_viewport`` left the subset for this round, for the reason written under
-#: :data:`BASELINE_PENDING_RERECORD`: their archives are pictures of a bake the current asset set does
-#: not contain, so a compare measures the asset and calls the difference a regression.  Both stay
+#: All five are compared today.  ``02_hierarchy_outliner`` and ``03_selection_single_viewport`` left
+#: the subset for one round as :data:`BASELINE_PENDING_RERECORD`, because their archives were pictures
+#: of the retired format 4 bake and a compare measured the asset rather than the build.  Both rows are
+#: paid: the format 5 archive was cut from one visible-desktop tier D sitting, the two ids came back
+#: here in the same edit that deleted those rows, and a sitting with no update flag compares all five
+#: (``cache/va_proof_D``: 5 compared, 0 drifted, 0 errors, every id at ``mean_abs 0.000``, 0.000 per
+#: cent shifted and ``max_abs 0`` over its sampled pixels; see
+#: :data:`BASELINE_ARCHIVE_ASSET` for the asset they belong to).  Both stay
 #: inside :data:`BASELINE_ASSET_SCOPED`, which is the rule that retired them and has to outlive the
 #: state change: an archive of either id is only a reference for the asset it was cut from.
-#: What the three ids above actually cost, over the twenty-six desktop sittings of this tree
-#: (``cache/w3_va6``, ``cache/w3_va7``, ``cache/w5_va1``, ``cache/w5_va2``, ``cache/w5_va3``,
+#: What the three asset-free ids actually cost, over the twenty-six desktop sittings of the retired
+#: bake (``cache/w3_va6``, ``cache/w3_va7``, ``cache/w5_va1``, ``cache/w5_va2``, ``cache/w5_va3``,
 #: ``cache/w5_final``): ``02_viewport_after_load`` and ``09_material_editor`` answer
 #: ``mean_abs 0.000`` every single time, and ``01_empty_viewport`` answers 0.000 or 0.006 with at
 #: most 0.020 per cent of pixels shifted -- about eighty times headroom on the mean and ten on the
-#: shift ratio.  That is the number the same table would have to reach to look like the two ids of
-#: :data:`BASELINE_PENDING_RERECORD`, which measure 0.31-0.75 and 1.80-2.72.
-BASELINE_SUBSET = ("01_empty_viewport", "02_viewport_after_load", "09_material_editor")
-#: The ids whose picture *is* asset content, and what part of the picture that is.  Measured rather
-#: than assumed, on the committed archive against the four current assets -- the wave-3 drift-map
-#: pass localised every pixel above :data:`BASELINE_CHANNEL_SPAN` into row bands and the crop pass
-#: wrote the archive strip and the run strip of each band side by side (both scripts sat in the
-#: retired ``cache/w3`` working set).  The outliner's drift
-#: is six bands of 13-16 rows at the 35 px row pitch, and the two strips of its row block name it:
-#: the archive's seven rows read ``#0 root n291``, ``#1 branch n247``, ``#2 branch n119``,
-#: ``#121 branch n127``, ``#248 branch n43``, ``#249 branch n11``, ``#260 branch n31``, while the run
-#: of the asset with the *same* root count reads ``n291``, ``n205``, ``n57``, ``n147``, ``n85``,
-#: ``n37``, ``n47`` and numbers the same three slots ``#59``, ``#206``, ``#244``.  Same tree size,
-#: different node numbering, so no tier of this bake reproduces that picture.  The selection grab's
-#: drift is one 434x518 block of the drawn node (38 894 px, mean channel delta 92.7 of a 139
-#: maximum) plus 262 px of the HUD accent row the frame-time mask already sets aside, and the two
-#: crops of that block are the same silhouette drawn at a finer voxel tessellation: what a pick
-#: draws changed under the default-representation ruling.  Neither is a picture the build can be
-#: graded against: the three ids that stayed in :data:`BASELINE_SUBSET` carry no asset content, and
-#: that is exactly why they measure ``0.0`` (``09_material_editor``, all four tiers) or under 0.0005
-#: per cent (``01_empty_viewport``, ``02_viewport_after_load``) against every tier of this bake.
+#: shift ratio.  The format 5 sittings agree with them: all three of those ids measure
+#: ``mean_abs 0.000`` / ``shifted 0.000%`` / ``worst channel 0`` against the shipped archive on tier D
+#: (2 767 374, 1 740 243 and 700 035 sampled pixels), and re-cutting them changed only
+#: ``01_empty_viewport`` and ``02_viewport_after_load`` by a few hundred PNG bytes apiece -- the live
+#: frame-time digits inside the masked band, since their compared pixels are identical.
+#: The two asset-scoped ids are why the state existed at all: against the format 4 archive they read
+#: 0.431 and 3.550 mean, 25 to 640 times the headroom the paragraph above calls eighty-fold, and
+#: against the re-cut archive both read 0.000.
+BASELINE_SUBSET = ("01_empty_viewport", "02_viewport_after_load", "02_hierarchy_outliner",
+                   "03_selection_single_viewport", "09_material_editor")
+#: The ids whose picture *is* asset content, and which region of the picture it fixes.  Stated from the
+#: shipped build rather than from the retired archive: an outliner row paints ``#<node id> <role>`` and
+#: a representation badge -- ``vox <index>`` / ``mesh <index>`` / ``<n> rep`` / ``none``, the rule at
+#: ``atreeviewer/ui/hierarchy_outline.py`` 411-437, measured through step 02's row proof as the name
+#: ``#0 root`` on a 296 row tree -- and the selection grab paints the one node the run put on the
+#: frame at the representation that node defaults to.  Both quantities come out of the loaded
+#: container, so a bake change moves the picture: the wave-3 drift-map pass of the retired bake
+#: localized the outliner's drift into six bands of 13-16 rows at the 35 px row pitch and the
+#: selection's into one 434x518 block of the drawn node (38 894 px, mean channel delta 92.7 of a 139
+#: maximum), and the format 5 re-record found the same two shapes again -- 3 721 px over a 792x294
+#: band of rows on the outliner, 86 216 px filling 48.1 per cent of a 469x382 box on the canvas
+#: (``cache/va_drift_D``, the stale archive against the new bake).  The three asset-free ids carry no
+#: asset content, which is why tier D's copies of them measured ``0.000`` against the stale archive and
+#: again against the re-cut one.
 BASELINE_ASSET_SCOPED = {
     "02_hierarchy_outliner": "one row per node of the loaded tree, labelled with its node id, "
-                             "its row state and its per row counts",
+                             "its row state and its representation badge",
     "03_selection_single_viewport": "the one node the run put on the frame, drawn at the "
                                     "representation that node defaults to",
 }
-#: Which asset the committed archives of :data:`BASELINE_ASSET_SCOPED` belong to, read off the
-#: archive instead of remembered: its first row is the root and its badge prints the subtree count,
-#: ``n291`` (the top band of the archive strip as the wave-3 crop pass read it), and a
-#: root subtree count is the container's node count -- the numbers table of the bake archived then
-#: gave 2 361 / 1 573 / 1 235 / 291 for A / B / C / D, which is what attributed that picture to
-#: tier D.  Note what that does *not* buy:
-#: loading D again does not reproduce the picture either, because the numbering of the rows moved
-#: (the same three slots read ``#59``/``#206``/``#244`` now), so the archive is stale as a bake and
-#: not merely as a selection.  A future ``--update-baseline`` of an asset scoped shot has to name
-#: the asset it loaded here in the same breath, or the next run inherits this dead comparison.
+#: Which asset the committed archives of :data:`BASELINE_ASSET_SCOPED` belong to, and how that is
+#: known.  It is not readable off the picture any more: the row badge prints a representation index,
+#: not a subtree count, so the retired bake's trick -- "the root row says ``n291``, a root subtree count
+#: is the container's node count, and the bake's numbers table gave 2 361 / 1 573 / 1 235 / 291 for
+#: A / B / C / D" -- is a method this build does not have.  It is recorded from the run that cut them
+#: instead: one visible-desktop ``--update-baseline`` sitting of ``Tree_Yoshino_Cherry_01_D.atree`` at
+#: 5 889 654 bytes (format 5, container 2), which loads 296 nodes, 167 representations (164 voxel and
+#: 3 mesh) and 146 instances.  The same four files measured today give 2 367 / 1 579 / 1 240 / 296
+#: nodes and 1 231 / 837 / 639 / 167 representations for A / B / C / D, so the tier that owns these
+#: pictures is still the small one, and no tier of this bake shares the retired table.
+#: What the asset name buys: a run that loads A, B or C cannot be graded against a picture of D's
+#: tree, and says ``not comparable`` instead of failing for the asset's own content.  A future
+#: ``--update-baseline`` of an asset scoped shot has to name the asset it loaded here in the same
+#: breath, or the next run inherits a dead comparison.
 BASELINE_ARCHIVE_ASSET = "Tree_Yoshino_Cherry_01_D"
 #: The retired graph id, kept out of the archive directory on purpose: see the note above.
 BASELINE_RETIRED = {"02_hierarchy_tab": "the hierarchy graph was deleted by ruling 10.36"}
@@ -442,10 +491,15 @@ BASELINE_MAX_MEAN_ABS = 0.5
 #: every one reports ``mean_abs 0.000000`` and ``shift_ratio 0.000000`` at ``max_abs 0``, over
 #: 972 072 and 1 740 243 unmasked pixels, and the resolution of that statement is the rounding of
 #: :func:`compare_images` itself (``mean_abs`` to 4 decimals, ``shift_ratio`` to 6), so the
-#: distribution is bounded by 5e-4 of a channel level as a mean and by 1e-6 as a shifted ratio.  The
+#: distribution is bounded by 5e-4 of a channel level as a mean and by 1e-6 as a shifted ratio.  This
+#: bake adds six pairs of its own (the two ids of :data:`DESKTOP_SIGNOFF_PAIR_STEPS` in each of
+#: ``cache/va_record_D``, ``cache/va_drift_D`` and ``cache/va_proof_D``), every one at ``mean_abs 0.0``
+#: over 972 072 and 1 740 243 pixels and every one byte-identical between its two grabs.  The
 #: same sets' 78 compares against the committed archive are worst ``mean_abs 0.0056`` / ``0.0199``
 #: per cent shifted / worst channel delta 50, all seven nonzero rows of them the single id
-#: ``01_empty_viewport`` at that same value.  Both totals include the sets' retry folders
+#: ``01_empty_viewport`` at that same value -- an archive of the retired bake, and the current id sits
+#: at 0.000 against the re-cut one (see :data:`BASELINE_SUBSET`).  Both totals include the sets' retry
+#: folders
 #: (``cache/w5_final/B_try1``, ``cache/w5_va2/A_try1``), which is why ``--stats`` walks every sitting
 #: directory of a set rather than only the four tier letters: two pairs and three compares apiece.
 #:
@@ -454,9 +508,13 @@ BASELINE_MAX_MEAN_ABS = 0.5
 #: a few pixels and this file cannot know how many, so the gate stays at the archive's 0.5 / 0.2 per
 #: cent, which is about a thousand times the observed pair distribution and about ninety times the
 #: observed archive one.  And the *masked* band is why the pair path is graded on pixels at all:
-#: two grabs of one desktop state differ by 88 px on ``02_viewport_after_load`` and 288 px on
-#: ``03_selection_single_viewport``, every one of them inside the HUD's frame-time row
-#: (section 4.2 of the round-3 merged-gate record, retired with that forensic set), which
+#: the round-3 record measured two grabs of one desktop state differing by 88 px on
+#: ``02_viewport_after_load`` and 288 px on ``03_selection_single_viewport``, every one of them inside
+#: the HUD's frame-time row (that forensic set is retired, and its numbers name it), and the same band
+#: is what separates *sittings* of this bake -- 184 to 305 pixels of the ``01_empty_viewport`` row,
+#: ``mean_abs 0.0083`` unmasked against 0.000 masked.  A pair taken inside one sitting can still agree
+#: with itself there, so the mask is not a tolerance this file grants; it is the acknowledgement that
+#: one row of the picture carries a counter, which
 #: :func:`hud_device_rect` sets aside -- a byte or digest
 #: test would fail a stable frame there, and the CLI frames of :meth:`Capture.step_gate_frames`
 #: (GATE_CLI_DETERMINISM) are where a digest is the answer.
@@ -482,10 +540,9 @@ DESKTOP_SIGNOFF_PAIR_STEPS = ("02_hierarchy_outliner", "03_selection_single_view
 #: the reference is old -- ``SKIP pending re-record``, which
 #: :meth:`Capture.baseline_verdict` counts so a green run cannot be read as a signed one.
 #: The distinction came from the round-3 review pass (section 4.4 of its merged-gate record, since
-#: retired) and it is measurable:
-#: both ids below reproduce themselves at :data:`BASELINE_MAX_MEAN_ABS`'s own tolerance
-#: inside one run (``pixel_baseline.regrab``, ``mean_abs 0.0`` on all four tiers of
-#: ``cache/w3_va7``), so nothing about the frame is unstable -- what differs is the bake.
+#: retired) and it was measurable: the two ids that sat here reproduced themselves inside one run
+#: (``pixel_baseline.regrab``, ``mean_abs 0.0`` on all four tiers of the retired bake), so nothing
+#: about the frame was unstable -- what differed was the bake.
 #: Placing them in :data:`BASELINE_WITHDRAWN` instead would have been wrong on this file's
 #: own terms: the archive machinery refuses to write a withdrawn id under
 #: ``--update-baseline``, so the freeze re-record could not have rewritten them without a
@@ -493,57 +550,18 @@ DESKTOP_SIGNOFF_PAIR_STEPS = ("02_hierarchy_outliner", "03_selection_single_view
 #: Moving an id out of here is a re-record and nothing else, and the row is deleted in the
 #: same edit that cuts the new picture -- the discipline :data:`BASELINE_WITHDRAWN`'s
 #: comment asks of a reason that goes away.
-BASELINE_PENDING_RERECORD = {
-    "02_hierarchy_outliner": "the archive photographs a bake this build cannot reproduce, and the "
-                             "row identity text is the proof: its seven rows number the branches "
-                             "#121, #248, #249, #260 with subtree counts 247/119/127/43/11/31, "
-                             "the same rows of the same node count now read #59, #206, #207, #244 "
-                             "with 205/57/147/85/37/47 (cache/w3_crop.py D 02_hierarchy_outliner "
-                             "writes the archive strip and the run strip of each drifting band, "
-                             "and cache/w3_drift_map.py prints the bands).  git log dates the "
-                             "archive to 0b2dc9c (contract 10.68), and seven commits touched the "
-                             "outliner after it, of which 70636a6 and a27be5a are the vocabulary "
-                             "rename HEAD merged at 33abbc1.  The asset moved under it too, and "
-                             "that is the part a run can prove without a hash: the green sitting "
-                             "the archive was cut from "
-                             "(cache/visual_acceptance/visual_acceptance.json, generated "
-                             "2026-12-12T09:49:22Z, compared 5, failed 0) names "
-                             "Tree_Yoshino_Cherry_01_D.atree at 6 561 763 bytes, while the file "
-                             "on disk is 6 567 570 and every manifest since writes that number "
-                             "into asset.bytes.  An archive of a 6 561 763 byte asset is not a "
-                             "requirement on a 6 567 570 byte one.  Re-cutting the archive "
-                             "belongs to the freeze point and not to this round, so the shot is "
-                             "still taken, still measured against the archive into "
-                             "pixel_baseline.pending_measured, and the picture is gated instead "
-                             "by the row proof of step 02 (:meth:`Capture._outline_row_proof`), "
-                             "the bundle counts the container agrees with, and the re-grab pair "
-                             "(:meth:`Capture.regrab_proof`).  Delete this row in the same edit "
-                             "that cuts the new archive, and name its asset in "
-                             "BASELINE_ARCHIVE_ASSET.",
-    "03_selection_single_viewport": "the same archive problem on the canvas: the block that moved "
-                                    "is the drawn node itself, 434 rows by 518 columns of the "
-                                    "1411x1239 grab (38 894 px, mean channel delta 92.7 of a 139 "
-                                    "maximum, cache/w3_drift_map.py D), and the two crops of it "
-                                    "are the same silhouette at a finer voxel tessellation.  The "
-                                    "tessellation is asset content: the re-bake left node 434 "
-                                    "with a different representation set (tier D 177 -> 165 "
-                                    "representations, mesh rows [0, 11, 22] -> [0, 7, 14] per "
-                                    "section 2.1 of the retired round-3 merged-gate record), and CONTRACT.md 10.77 "
-                                    "only decides *which* row of that set a bare pick resolves "
-                                    "to, so the picture moved with the bake rather than with the "
-                                    "rule.  Measured against the archive on the merged tree it "
-                                    "drifts by four different amounts across four tiers (mean_abs "
-                                    "2.724 / 2.442 / 2.694 / 1.805 for A / B / C / D, "
-                                    "cache/w3_va7), which is the signature of per-asset content "
-                                    "rather than of an unstable frame -- the re-grab pair of the "
-                                    "same state is 0.0 on every one of them.  The shot stays "
-                                    "taken and measured, and the state it photographs stays under "
-                                    "two non-pixel gates that a black frame cannot pass: "
-                                    ":data:`GEOMETRY_MIN_SHARE_OF_FRAME` on the grab and the "
-                                    "session/tab/viewport item agreement asserted in step 03.  "
-                                    "Delete this row in the same edit that re-cuts the archive "
-                                    "from the asset named in BASELINE_ARCHIVE_ASSET.",
-}
+#: The table is empty because that debt is paid.  ``02_hierarchy_outliner`` and
+#: ``03_selection_single_viewport`` were re-cut from one visible-desktop tier D sitting of the format 5
+#: bake (``cache/va_record_D``, 5 889 654 bytes, 296 nodes), came back into
+#: :data:`BASELINE_SUBSET` in the same edit that deleted their rows, and measure ``mean_abs 0.000``
+#: against the archive on the next sitting with no update flag (``cache/va_proof_D``, where the two
+#: re-grab pairs came back byte identical too).  Against the format 4 archive they had
+#: measured 0.431 and 3.550, and their evidence named a row badge this build no longer paints (the
+#: ``n<subtree>`` count is retired -- a row badges ``vox <index>`` / ``mesh <index>`` / ``<n> rep`` and
+#: the subtree count moved to the tooltip) and a representation count that no longer holds: the retired
+#: prose read tier D at 165 representations after its re-bake, the shipped file answers 167 (164 voxel
+#: and 3 mesh).  A future stale archive goes in here with its measurement, not its memory.
+BASELINE_PENDING_RERECORD = {}
 #: Subset entries that are recorded for a person to look at but deliberately *not* compared, with
 #: the reason they were withdrawn.  An archived picture is a requirement only if it shows the
 #: requirement, so this holds the ids whose archive was made from a state the product has since been
@@ -569,9 +587,17 @@ BASELINE_WITHDRAWN = {}
 # ---------------------------------------------------------------------------
 
 #: Frame size the gate renders at.  The floors below are **only** valid at this size, because
-#: ``pixels.coverage`` is a share of the frame: the same D root measures 0.04326 at 640x480 and
-#: 0.05859 at 64x64 (measured in section 3.4 of the round-3 gate record, since retired).  A size
-#: change has to re-measure all eight rows.
+#: ``pixels.coverage`` is a share of the frame.  Re-measured on the shipped bake rather than quoted from
+#: the retired one: tier D's 64-node draw reads coverage 0.04085 (12 548 covered pixels, 54 foreground
+#: levels) at 640x480 and 0.05444 (223 pixels, 19 levels) at 64x64 from one cold CLI process at the
+#: controller's own camera, so the share moves with the size even though the draw set does not (the same
+#: 64 items, 995 813 vertices, 4 181 625 indices) -- which is the reason a size change has to re-measure
+#: all eight rows.  The number is also path dependent, not only size dependent: the same recipe inside
+#: the desktop lane reads 0.04744 and 14 573 covered pixels at 640x480 with 48 levels, because that frame
+#: is shot at the camera the earlier steps left the session in.  Both readings clear the R64 floors and
+#: neither is a substitute for the other, so the floors are quoted with this size named.  The retired
+#: record's pair for this sentence (0.04326 against 0.05859 for the D root)
+#: cannot be re-used: the root row is empty in format 5, see :data:`GATE_RECIPES`.
 GATE_FRAME_SIZE = (640, 480)
 #: The two recipes, per asset.  R0 proves "the device drew this asset's root as one item"; R64
 #: proves "the device drew 64 nodes of it, and the pixel variety scales with the draw set".  Four
@@ -579,6 +605,21 @@ GATE_FRAME_SIZE = (640, 480)
 #: this tool contributes the two frames of the asset it loaded, so a four tier sitting covers the
 #: whole table without loading four assets into one process (a tier A draw of that size is the case
 #: :data:`WIDE_DRAW_NODES` exists to bound).
+#: R0's premise is a format 4 fact and the shipped bake refuses it: on the format 5 container the root
+#: row is a proxy whose own representation is empty.  Measured on tier D, ``node draw 0`` answers 1 item
+#: with 0 vertices, and both frames it renders measure coverage 0.0, 0 covered pixels, 0 foreground
+#: levels (640x480 and 64x64, ``cache/probe_d_r0*.png``; the same reading through the lane in
+#: ``cache/va_drift_D`` and ``cache/va_record_D``, where the two R0 frames are still byte identical to
+#: each other and to the same stage of the proof sitting ``cache/va_proof_D`` (one digest
+#: ``75dcd4cdb32e13f7`` in all three);
+#: tier A answers the same way, 1 item at 0 vertices and coverage 0.0 with 0 levels in
+#: ``cache/va_smoke_A``, so this is the container's shape and not one tier's).  The container says why:
+#: representation 166 -- node 0's only row, assembly space -- carries
+#: 0 voxels, 0 bricks and 0 elements.  So R0 is the one stage of this table that a format 5 run cannot
+#: clear at its present floors, and a full twelve-step sitting exits :data:`EXIT_BASELINE_DRIFT` on
+#: ``12 gate R0 clears its pixel floors`` while every pixel baseline id passes.  The remedy is a ruling
+#: about what R0 is for -- the empty root row is exactly what the whole-asset verb descends past -- and
+#: not an edit to these numbers from a baseline round.
 GATE_RECIPES = (
     {"name": "R0", "nodes": 1, "items": 1,
      "min_coverage": 0.010, "min_covered_pixels": 3072,
@@ -587,12 +628,17 @@ GATE_RECIPES = (
      "min_coverage": 0.015, "min_covered_pixels": 4608,
      "min_foreground_levels": 48, "min_background_deviation": 16},
 )
-#: Ceilings on the *warm* frame only.  Measured on this tree, one acceptance run per tier
-#: (``cache/w5_va1``, eight stages): warm ``ms`` 49.4-151.1 and warm ``gpu_ms`` 0.34-4.31, the R64
-#: recipe always the slower pair and tier A's 64-node draw (3 941 414 vertices) the worst row at 151
-#: ms -- 1.65x under this ceiling.  The cold pass in the same lane cost 51.9-128.4 ms, which is close
-#: enough to warm here only because the lane runs after a session that has already rendered: a first
-#: render of a fresh D root session measured 138.5 ms and then 78.8 ms in the same process.  A number
+#: Ceilings on the *warm* frame only.  The pair quoted here (warm ``ms`` 49.4-151.1, warm ``gpu_ms``
+#: 0.34-4.31, tier A's 64-node draw at 3 941 414 vertices the worst row at 151 ms, cold 51.9-128.4 ms,
+#: eight stages of ``cache/w5_va1``) is a reading of the retired format 4 bake.  Measured on the shipped
+#: container, tier A's 64-node draw uploads 3 608 569 vertices and 15 266 559 indices and renders at
+#: 640x480 in 574.16 ms cold then 41.69 ms warm (``gpu_ms`` 1.01 then 1.042) inside the lane of a
+#: ``--only 01,02,12`` sitting (``cache/va_smoke_A``), so the cold frame is the one that pays the upload
+#: and the warm frame is a third of the retired worst row.  The lane's
+#: own two stages on the format 5 tree read warm 50.8 / 69.1 / 81.4 ms for R0 and 61.7 / 87.2 / 101.3 ms
+#: for R64 across three tier D sittings (``cache/va_proof_D``, ``cache/va_record_D``,
+#: ``cache/va_drift_D``; ``gpu_ms`` 1.343 / 1.723 / 4.981 on those R64 warm frames), so R64 is still the
+#: slower pair and the worst row of this bake sits 2.5x under this ceiling rather than 1.65x.  A number
 #: that depends on what happened before it cannot gate anything, so the lane renders twice and grades
 #: the second, and keeps the first as information.
 GATE_MAX_WARM_MS = 250.0
@@ -600,13 +646,17 @@ GATE_MAX_WARM_GPU_MS = 50.0
 #: 75 per cent of the 1 GiB geometry cache, the line section 3.4 of the round-3 gate record set for
 #: a dedicated
 #: gate process, and it is kept here as the line this tool *reports* rather than the line it fails on.
-#: Measured on this tree, one acceptance run per tier (``cache/w5_va1``): ``geometry_evictions`` 0 at
-#: both reads of the lane, and ``geometry_live_bytes`` unchanged across the lane at A 963 289 300,
-#: B 881 867 700, C 398 049 016, D 345 716 068 -- so the gate asked the cache for nothing the run had
-#: not already made resident, and the absolute number belongs to this tool's own earlier steps (the
-#: wide frame and the selection), not to the gate.  That is why the same field reads 573 156 624 on
-#: tier A in the spec's measurement and 89.7 per cent of the shipped cap here, and why failing a run
-#: at this line would report the acceptance tool's draw set as a product defect.  The hard door this
+#: The per-tier pair that used to justify the sentence (``cache/w5_va1``: ``geometry_evictions`` 0 at
+#: both reads, ``geometry_live_bytes`` unchanged across the lane at A 963 289 300, B 881 867 700,
+#: C 398 049 016, D 345 716 068, which is 89.7 per cent of the shipped cap on tier A) belongs to the
+#: retired bake.  Measured on the shipped container, tier D's lane reads 240 942 004 live bytes at both
+#: reads -- 22.4 per cent of ``geometry_max_bytes`` 1 073 741 824, and under this line rather than past
+#: it -- with ``geometry_evictions`` 0 at both reads, so the gate still asks the cache for nothing the
+#: run has not already made resident and the absolute number still belongs to this tool's own earlier
+#: steps (the wide frame and the selection) rather than to the gate.  A cold tier A 64-node draw reads
+#: 523 483 756 resident in its own process, which is the number the retired record's 573 156 624 stood
+#: for; tiers B and C were not re-measured this round, so no current figure is offered for them.  Failing
+#: a run at this line would report the acceptance tool's draw set as a product defect.  The hard door this
 #: lane does grade is: nothing evicted, no growth across the lane, and the resident set under the cap
 #: ``metrics()["geometry_max_bytes"]`` reports.  A run that crosses this line says so in a note with
 #: its fraction, and keeps the numbers in ``gpu_gate.device`` and ``gpu_gate.device_after``.
@@ -633,12 +683,23 @@ GATE_BACKEND = "wgpu"
 #: other sentences *are* substitutions ("... their draws use row 0", "the packed defaults are
 #: used", "%s map missing", "the global default ... is used"), and those refuse the gate.
 GATE_UPLOAD_CAP_NOTE = "in the file and bound as"
-#: The determinism verdict is per path, not one assertion written twice.  Measured
-#: (section 4.2 of the retired round-3 merged-gate record, and this tree's first gate run): three renders of one session
-#: in one process and two in separate processes wrote the same 101 590 bytes with the same sha256,
-#: and the frame statistics repeated exactly.  A desktop grab of the same state does **not**: two
-#: runs differed at 88 px on ``02_viewport_after_load`` and 288 px on
-#: ``03_selection_single_viewport``, all inside the frame-time readout band.  So the CLI frames are
+#: The determinism verdict is per path, not one assertion written twice.  The reading that named it
+#: (section 4.2 of the retired round-3 merged-gate record: three renders of one session in one process
+#: and two in separate processes writing the same 101 590 bytes with the same sha256) is a dated figure
+#: of the retired bake, and the shipped file size is different.  What is not dated is the verdict: the
+#: format 5 lane wrote 119 375 bytes for R0 and 123 287 for R64, each recipe's cold and warm frames
+#: carry the same sha256, and three independent sittings agree digest for digest (tier D,
+#: ``cache/va_record_D``, ``cache/va_drift_D`` and ``cache/va_proof_D``: ``75dcd4cdb32e13f7`` in all
+#: three for R0, ``d48f5563910a31d4`` in all three for R64), so the CLI frames stay byte reproducible
+#: in one process and across three.  A desktop grab of the same state is **not**: its frame-time row
+#: differs between sittings -- 305 pixels of the ``01_empty_viewport`` band, ``mean_abs 0.0083``
+#: unmasked and 0.000 with :func:`hud_device_rect` set aside.  Inside one sitting the masked band can
+#: match itself -- the two re-grab pairs of tier D ``cache/va_record_D`` came back byte identical, the
+#: outliner pair at the same sha256 and the selection pair at ``mean_abs 0.0`` even with the band
+#: included --
+#: so a same-run pair proves the grab is stable, not that the band is read-only, and it is the
+#: sitting-to-sitting reading above that says why a desktop frame cannot be graded by digest.  So the
+#: CLI frames are
 #: graded by digest and the desktop frames by the unmasked pixels outside that band, against the
 #: ceilings of :data:`DESKTOP_SIGNOFF_MAX_MEAN_ABS`, and one assertion is never written for both
 #: paths.
@@ -683,32 +744,52 @@ GRADIENT_MIN_SPAN = 24.0
 #: dither (contract 10.40, one byte peak to peak) stays on the safe side of the door.
 GEOMETRY_PIXEL_TOLERANCE = 6
 #: The floor a whole-asset frame has to clear before this tool is allowed to say the model is on
-#: screen.  The ends it separates are measured, not assumed: the empty ramp CONTRACT.md 10.42 rules
-#: correct after a load measures 0.0 here, and the four shipped assets measure between 0.0499 and
-#: 0.0819 on the two doors this floor gates -- the viewport grab of step 03 and the exported PNG of
-#: step 11, written into ``data.full_frame.geometry`` and ``data.menu_export.geometry_evidence`` of
-#: each manifest.  Wave 3, tier A / B / C / D, ``py -X utf8 tools/visual_acceptance.py --asset
-#: <file> --budget 220 --out cache/w3_va/<tier>``:
-#:
-#: * step 03 viewport: 0.06263 / 0.061352 / 0.079729 / 0.075424
-#: * step 11 export: 0.052859 / 0.049855 / 0.081928 / 0.065486
-#:
-#: 0.05 was the first guess and it is wrong by a hair: tier B's export measures 0.049855, so the
-#: floor rejected a frame with the entire tree on it.  0.02 keeps a 4x margin under the lowest
-#: measured whole-asset frame and a 20x margin over the single node frames, so a viewport holding
-#: nothing but the 4.3 ramp still fails the door -- which is the whole point of the lens.
+#: screen.  The ends it separates are measured, not assumed: a frame that holds nothing but the ramp
+#: measures 0.0 here -- the shipped format 5 root proxy row is exactly that frame, and the gate lane
+#: writes ``coverage: 0.0``, ``covered_pixels: 0``, ``foreground_levels: 0`` for it at both sizes --
+#: and a whole-asset frame clears the floor by a wide margin on the two doors this floor gates: the
+#: viewport grab of step 03 and the exported PNG of step 11, written into ``data.full_frame.geometry``
+#: and ``data.menu_export.geometry_evidence`` of each manifest.  Wave 3 read the four shipped assets at
+#: 0.0499 to 0.0819 there (tier A / B / C / D at 0.06263 / 0.061352 / 0.079729 / 0.075424 on step 03
+#: and 0.052859 / 0.049855 / 0.081928 / 0.065486 on step 11, ``cache/w3_va/<tier>``), and that table is
+#: a reading of the retired bake: format 5 rebuilt every asset and one of its numbers, tier B's export
+#: at 0.049855, sat a hair under the 0.05 first guess, which is why the floor is 0.02 at all.
+#: Re-measured on tier D of the current bake (``cache/va_record_D``, one visible-desktop sitting,
+#: 1 411x1 239 and 1 082x1 239 frames): step 03 0.081007 (140 971 of 1 748 229 pixels) and step 11
+#: 0.0874 (117 168 of 1 340 598), both to the last digit in the proof sitting ``cache/va_proof_D``.
+#: Tiers A, B and C were not re-run this round, so no current figure is offered for them and the floor stays where the retired low reading put it: 0.02 is a 2.5x margin
+#: under that 0.049855 and a 4x margin under either of today's tier D numbers, and a 20x-plus margin
+#: over the ramp-only frame, so a viewport holding nothing but the 4.3 ramp still fails the door --
+#: which is the whole point of the lens.
 GEOMETRY_MIN_SHARE_OF_FRAME = 0.02
 #: How many nodes the wide frame asks the outliner for.  Not a guess at a budget: the same adapter
 #: (RTX 4060 Laptop, Vulkan) uploads tier A's first 100 nodes as 935 MB of device buffers, already
 #: evicting inside the geometry cache's own 1024 MB at 200 nodes, and refuses 300 outright with
-#: ``wgpuDeviceCreateBuffer ... Not enough memory left``.  A refusal of that size is also not free
-#: afterwards: measured this tree, the refused sweep left the device tight enough that the next
-#: multi-megabyte upload in the same session was refused too, even though the session itself kept
-#: answering (the full-selection case of tests/test_cli_vram_pressure.py).  96 nodes is one
-#: ladder step below the measured acceptance of the largest asset, so the probe that needs many voxel
-#: ranges gets them without ending the run.  The whole-asset cascade is deliberately not asked for:
-#: reviewer1's dispute is about the cull's *standard*, and a standard that wedges the device cannot be
-#: measured four times in one sitting.
+#: ``wgpuDeviceCreateBuffer ... Not enough memory left`` -- all three readings are of the retired bake
+#: and none of them survives the format 5 rebuild.  The same adapter measured through the shipped step
+#: 03 with this constant overridden per rung (one offscreen process each, ``controller.metrics()`` read
+#: at the wide frame) on the 51 651 231-byte tier A file:
+#:
+#: * 96 nodes -- 103 on the frame, ``geometry_live_bytes`` 1 068 339 744 against the reported
+#:   ``geometry_max_bytes`` 1 073 741 824 (99.5 per cent), ``geometry_evictions`` 125 at that read and
+#:   434 after the second wide grab.
+#: * 100 nodes -- 107 on the frame, 1 068 603 684 live, 144 then 465 evictions, 3.9 s of catch-up.
+#: * 200 nodes -- 207 on the frame, 1 070 094 536 live, 302 evictions, and no refusal at all.
+#: * 300 nodes -- still no refusal: the cache pins itself under the cap (1 063 205 964 live, 468 then
+#:   918 evictions) and the draw set stops converging, so this tool's own shrink path halves the ask
+#:   and 150 nodes land on the frame.
+#:
+#: So the cache, not the driver, is the binding limit on this bake: it evicts at 96 nodes rather than
+#: at 200, and 300 is a stall instead of a ``Not enough memory left``.  What is unchanged is why the
+#: number is small: an ask this size already spends the whole 1 GiB, and a refusal of that size is not
+#: free afterwards either -- the refused sweep this tree measured left the device tight enough that the
+#: next multi-megabyte upload in the same session was refused too, even though the session kept
+#: answering (the full-selection case of tests/test_cli_vram_pressure.py, a reading of the retired bake
+#: like the three numbers above).  96 nodes is therefore kept: it is the rung that gives the cull
+#: probe more than a hundred voxel ranges (102 on today's tier A frame, 97 on tier D's) while the frame
+#: still converges in one ask, and the whole-asset cascade stays unasked for -- reviewer1's dispute is
+#: about the cull's *standard*, and a standard that spends the device's whole cache cannot be measured
+#: four times in one sitting.
 WIDE_DRAW_NODES = 96
 #: How many frames the full frame pass times before it reports a median.  One frame is a
 #: machine hiccup; the shipped pump is a timer, so a handful of them is what a person
@@ -723,8 +804,12 @@ FRAME_TIME_SAMPLES = 6
 #: frame reports ``voxel_ranges_near_plane: 0`` and ``voxel_ranges_reach_eye: 0`` -- no range
 #: crosses the near plane and none reaches the eye, the two classes where a sphere and a box
 #: can part company, and the two the compute pass says it declines (the note at
-#: voxel_compute.py 936-940) -- so kept equals total under both tests, 104 of 104 on tier A
-#: and 100 of 100 on B, C and D.  That is a property of this asset set and pose, not a proof
+#: voxel_compute.py 936-940) -- so kept equals total under both tests.  The pair this comment used to
+#: quote (104 of 104 on tier A, 100 of 100 on B, C and D) is a reading of the retired bake; the format 5
+#: wide frames read 97 of 97 on tier D (``cache/va_record_D``, 96 rows requested, 98 nodes on the frame,
+#: the same count and the same two zeros in ``cache/va_proof_D``)
+#: and 102 of 102 on tier A (96 rows, 103 nodes on the frame), each with the same two zero readings, and
+#: tiers B and C were not re-run this round.  That is a property of this asset set and pose, not a proof
 #: that the two tests always agree, so the keys stay separate.  Both readings are honest, but
 #: written as one word they are indistinguishable, and a gate that prints ``coverage == all``
 #: cannot tell a black viewport from a full one.  So every count this tool reports carries its own
@@ -750,8 +835,10 @@ FRAME_TIME_SAMPLES = 6
 #:
 #: :func:`rgb_stats`' ``nonblack_ratio`` is deliberately absent from that list.  It is a
 #: sampled grid share of "not near black", and the empty frame CONTRACT.md 10.42 rules
-#: correct after a load is the 4.3 ramp, which is bright: every viewport grab of this build
-#: measures 0.98 with nothing but sky in it, so a gate on that number passes a black screen.
+#: correct after a load is the 4.3 ramp, which is bright: the 168 ``nonblack_ratio`` readings of
+#: this bake's three tier D sittings (``cache/va_record_D``, ``cache/va_drift_D``, ``cache/va_proof_D``)
+#: run 0.9346 to 1.0 over 252 readings,
+#: including every grab that holds nothing but sky, so a gate on that number passes a black screen.
 #: It stays in the manifest as a panel readability hint and as a tripwire against a dead
 #: canvas, and it is never the geometry claim.
 FRAME_METRIC_LENS = (
@@ -1440,7 +1527,9 @@ def _sha256_file(path: str) -> str:
     The gate needs this in exactly one place and for one reason: a CLI frame of one state, rendered
     twice, is byte reproducible (section 4.2 of the retired round-3 merged-gate record measured three
     renders in one
-    process and two in separate processes all at the same 101 590 bytes and the same sha256), so on
+    process and two in separate processes all at the same 101 590 bytes and the same sha256; the same
+    lane on this bake writes 119 375 bytes for R0 and 123 287 for R64, and all four frames of two
+    separate processes (``cache/va_record_D``, ``cache/va_drift_D``) carry the same two digests), so on
     that path the digest *is* the determinism answer, and it is cheaper than a second pixel pass.  A
     desktop grab is not, which is why :meth:`Capture.regrab_proof` refuses to use this function as
     its verdict and records the digests beside a pixel comparison instead.
@@ -3199,9 +3288,11 @@ class Capture:
                     wide["nodes_in_tree"] = total_rows
                     wide["nodes_requested"] = len(rows)
                     wide["why_not_the_whole_asset"] = (
-                        "the full %d node cascade is a request this adapter answers with "
-                        "\"Not enough memory left\" past ~200 nodes of tier A, and the refusal ends "
-                        "the render session; see WIDE_DRAW_NODES" % total_rows)
+                        "the full %d node cascade is not asked for: measured on this bake, tier A at "
+                        "96 nodes already reads 1068339744 live bytes of the 1073741824 the cache "
+                        "reports and evicts inside that cap, and 300 nodes does not refuse outright but "
+                        "stops the draw set converging, so this tool halves the ask. See "
+                        "WIDE_DRAW_NODES" % total_rows)
                     wide["draw_reply"] = _plain(
                         view.set_draw(rows, True, subtree=False)) or {}
                     caught = self.wait_for_draw_set(timeout_ms=6000.0)
@@ -4194,18 +4285,25 @@ class Capture:
         # ``_bundle_from_rows`` is the fallback that sweeps ``node_info`` one node at a time.
         # Both paths were timed in one process, best of three reads each, by the wave-3 sweep
         # probe (retired with that working set), with the rows taken from the container's own
-        # counts of the bake archived then.  Before this branch merged main the sweep cost
-        # 160.81 ms on tier A's 2 361 rows, 108.83 on B's 1 573, 84.07 on C's 1 235 and 17.58 on D's
-        # 291, which was 33 to 47 times the projection read of the same tree (3.42 / 2.54 / 2.30 /
+        # counts of the bake archived then -- 2 361 / 1 573 / 1 235 / 291 rows, where format 5 answers
+        # 2 367 / 1 579 / 1 240 / 296 (``load.outline_rows`` of each sitting; tier D's shipped run reads
+        # 296 model rows against the container's 296, ``cache/va_record_D``).  Before this branch merged
+        # main the sweep cost
+        # 160.81 ms on tier A's rows, 108.83 on B's, 84.07 on C's and 17.58 on D's,
+        # which was 33 to 47 times the projection read of the same tree (3.42 / 2.54 / 2.30 /
         # 0.53 ms).  On the merged tree the same probe reads 242.39 / 186.01 / 111.84 / 24.50 ms
         # against a projection read of 3.96 / 5.23 / 2.34 / 0.48 ms -- 36 to 61 times, and 84-118 us
-        # per row instead of 60-68 (recorded in the retired wave-3 working set).  So the fallback this step
-        # refuses is not getting cheaper, and the ratio ruling 10.36 deleted the graph over is now
-        # about half again worse than the day it was measured here.  This step's own single cold read
+        # per row instead of 60-68 (recorded in the retired wave-3 working set).  The sweep probe went
+        # out with that working set, so those milliseconds are history on this bake and are not
+        # restated here; the current projection half of the pair is measured: tier D's bundle read is
+        # 2.342 ms for its 296 rows (``load.bundle_read_ms`` of ``cache/va_record_D``).  So the fallback
+        # this step refuses was not getting cheaper, and the ratio ruling 10.36 deleted the graph over
+        # was about half again worse than the day it was measured here.  This step's own single cold read
         # is slower still than the warm best-of-three (14.48 / 8.95 / 7.97 / 1.93 ms in the
         # pre-merge sitting and 30.00 / 11.18 / 10.09 / 2.60 ms in the merged one, tiers A-D,
         # ``load.bundle_read_ms`` of ``cache/w3_va4/<tier>/visual_acceptance.json`` and the same key
-        # of ``cache/w3_va7/<tier>/``), so the two are quoted separately rather than merged into one
+        # of ``cache/w3_va7/<tier>/`` -- retired readings, of which only tier D's 2.342 ms has a current
+        # counterpart), so the two are quoted separately rather than merged into one
         # number.  The wave 2 note also carried
         # "332 ms once scene building was wrapped around it (phase 15)": that path is not in this
         # build's step list, so the figure is withdrawn here instead of being handed down
@@ -4236,8 +4334,10 @@ class Capture:
                       summary["outline_max_depth"], summary["outline_open_nodes"],
                       summary["outline_within_default"], EXPAND_DEPTH,
                       summary["outline_visible"], summary["outline_rows"]))
-        # A subtree pick on the largest tree of the current bake -- 2 361 nodes, and 1 573 /
-        # 1 235 / 291 for B / C / D, from ``counts.nodes`` of cache/w3_numbers/constants.json --
+        # A subtree pick on the largest tree of this bake -- 2 367 nodes, and 1 579 /
+        # 1 240 / 296 for B / C / D, read out of ``AtreeResource.summary()["nodes"]`` of the four
+        # shipped files (the retired bake's table read 2 361 / 1 573 / 1 235 / 291, which is what
+        # cache/w3_numbers/constants.json recorded) --
         # has to stop somewhere, and where it stops is the
         # guard the ruling named -- not a number this tool makes up to match whatever shipped.
         self.check("02 the selection ceiling is the guard ruling 10.36 names",
@@ -7042,8 +7142,14 @@ class Capture:
         after = self.gate_device_facts("device_after")
         # The relation the two recipes exist to establish: a bigger draw set has to put *more* of
         # the asset on the same 640x480 surface, or the second frame proves nothing about the draw
-        # book beyond what the first already proved.  Measured on this tree, tier D: levels 111 ->
-        # 285 and coverage 0.04289 -> 0.04839 going from one node to sixty-four.  A stage that never
+        # book beyond what the first already proved.  Measured on this bake, tier D: levels 0 -> 48
+        # and coverage 0.0 -> 0.04744 (0 -> 14 573 covered pixels) going from one item to sixty-four,
+        # the same pair in each of the three independent tier D sittings ``cache/va_record_D``,
+        # ``cache/va_drift_D`` and ``cache/va_proof_D``.  The retired bake read 111 -> 285 levels and
+        # 0.04289 -> 0.04839, which
+        # is what a root row with geometry in it looked like; format 5 gives node 0 a proxy row with
+        # none, so the low end of this pair is now a hard zero and the floor problem is written into
+        # :data:`GATE_RECIPES` rather than hidden here.  A stage that never
         # produced a frame is refused by its own recipe check, so this one stays silent rather than
         # failing twice.
         by_recipe = {str(item["recipe"]): item for item in records}
@@ -7074,12 +7180,13 @@ class Capture:
         evict_before = (gate.get("device") or {}).get("geometry_evictions")
         # Measured, not assumed: the lane's own two reads of ``metrics()`` (the frame reply
         # publishes no cache counters at all, so this is the only geometry door there is).  In a
-        # full four tier run the pair is identical -- A 963 289 300, B 881 867 700, C 398 049 016, D
-        # 345 716 068 -- because the wide frame step has already made these representations
-        # resident.  It is not a law of the lane: run it with fewer steps before it (``--only
-        # 01,02,12``, cache/w5_smoke/A6) and tier A's 64-node recipe costs 573 156 624 resident
-        # bytes from a cold cache, which is the figure section 3.4 of the retired round-3 gate
-        # record measured.  What the
+        # full run the pair is identical because the earlier steps made these representations resident
+        # first: on this bake tier D reads 240 942 004 at both reads in each of its three sittings
+        # (``cache/va_record_D``, ``cache/va_drift_D``, ``cache/va_proof_D``).  The retired bake's full table -- A 963 289 300,
+        # B 881 867 700, C 398 049 016, D 345 716 068 -- is a reading of the retired container, and so
+        # is its cold pairing: it is not a law of the lane, and running fewer steps before it
+        # (``--only 01,02,12``) starts the lane from an empty cache, where tier A's 64-node recipe reads
+        # 523 483 756 resident on this bake against the retired record's 573 156 624.  What the
         # pair proves either way is the eviction counter: 0 at both reads.
         gate["geometry"] = {"before": live_before, "after": live, "cap": cap,
                             "evictions_before": evict_before, "evictions_after": evictions,
