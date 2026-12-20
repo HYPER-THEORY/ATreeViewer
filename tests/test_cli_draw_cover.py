@@ -4,8 +4,8 @@ Format 5 closes every tree with a coarse proxy row that stores no vertices, and 
 other node a row of its own, so "draw the asset" cannot mean "draw the roots and stop".  Measured
 on this bake, 1238 of tier C's 1240 nodes and 294 of tier D's 296 store geometry; the ones that
 do not are the proxies.  These cases read the shipped tiers through the command path, so they
-hold without the synthetic fixture layer, and they draw tier D because it is the tier whose whole
-frame is affordable inside the delivered budget.
+hold without the synthetic fixture layer, and they draw tier D: it is the smallest of the four, and
+naming its 294 geometry-bearing nodes costs this module about two seconds on this machine.
 """
 from __future__ import annotations
 
