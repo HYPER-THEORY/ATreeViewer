@@ -85,7 +85,7 @@ File starts with a 168-byte little-endian header, then the payload
 ```
 offset 0   char[4]  magic 'ATRE'
 offset 4   u32      container_version (2)
-offset 8   u32      format_version    (4)
+offset 8   u32      format_version    (5)
 offset 12  u32      flags             (bit0 = lz4 frame compressed)
 offset 16  u64      payload_size      (uncompressed byte total)
 offset 24  u64      voxel_materials_mask
@@ -104,13 +104,16 @@ offset 76  f32[3]   mesh_bounds_min
 offset 88  f32[3]   mesh_bounds_max
 offset 100 f32[4]   mesh_sphere (center xyz, radius)
 offset 116 u32      num_materials
-offset 120 u32[12]  element count of each array, in the order below
+offset 120 u32[11]  element count of each array, in the order below
+offset 164 u32      unused tail
 ```
 
-The payload starts at offset 168, so this header has no tail padding, and both
-readers pin every offset above (`container.py:88-113`, `:126-153`; `_fallback.py:100-129`).
+The payload starts at offset 168. The eleven counts end at 164 and the last four bytes are
+the builder's alignment pad: nothing reads them and this contract states no rule about their
+value. Both readers pin every offset above (`container.py`'s `HEADER_DTYPE` and
+`DOCUMENTED_OFFSETS`; `_fallback.py`'s `HEADER_SCALARS`).
 
-Payload arrays, concatenated in this order, material names first (widths: `container.py:84`):
+Payload arrays, concatenated in this order, material names first (widths: `ARRAY_ELEMENT_SIZES`):
 
 | # | array | element size | layout |
 |---|-------|--------------|--------|
@@ -118,19 +121,19 @@ Payload arrays, concatenated in this order, material names first (widths: `conta
 | 1 | instances | 52 | f32[3][4] transform rows, f32 max_scale; no source index column (10.87) |
 | 2 | nodes | 76 | f32[3] bounds_min, f32[3] bounds_max, f32[4] lod_sphere, f32 lod_error, f32 parent_lod_error, u32 mip_level, u32 child0, u32 child1, u32 instance_index, u32 mesh_representation_index, u32 voxel_index_offset, u32 voxel_index_count |
 | 3 | voxel_representation_indices | 4 | u32 |
-| 4 | representations | 64 | u32 flags, f32 lod_error, u32 decode_info_index, u32 first_material_range, u32 num_material_ranges, u32 num_verts, u32 position_offset, u32 num_tris, u32 index_offset, u32 attribute_offset, u32 attribute_stride, u32 num_voxels, u32 brick_offset, u32 num_bricks, u32 voxel_attribute_offset, u32 voxel_attribute_stride |
+| 4 | representations | 56 | u32 type, f32 lod_error, u32 decode_info_index, u32 first_material_range, u32 num_material_ranges, u32 num_verts, u32 position_offset, u32 num_tris, u32 index_offset, u32 num_voxels, u32 brick_offset, u32 num_bricks, u32 attribute_offset, u32 attribute_stride |
 | 5 | material_ranges | 12 | u32 first_element, u32 num_elements, u32 material_index |
 | 6 | decode_infos | 64 | f32[4][2] uv_scale then f32[4][2] uv_bias |
-| 7 | mesh_positions | 12 | f32[3] |
+| 7 | mesh_positions | 12 | f32[3]; this count is a vertex count, not a float count |
 | 8 | mesh_indices | 4 | u32 |
-| 9 | mesh_attributes | 1 | byte stream, stride = 4 + 4*has_tangents + 4*has_vertex_colors + 4*num_tex_coords |
-| 10 | bricks | 20 | u32[2] voxel_mask, u32[2] position_and_max, u32 vertex_offset |
-| 11 | voxel_attributes | 1 | byte stream, stride = 4 + 4*has_tangents + 4 + 4*num_tex_coords |
+| 9 | bricks | 20 | u32[2] voxel_mask, u32[2] position_and_max, u32 vertex_offset |
+| 10 | attributes | 1 | one byte stream for both representation types, stride = 4 + 4*has_tangents + 4 + 4*num_tex_coords; this count is a byte count and the sum of rows * attribute_stride over the representation table equals it exactly |
 
-Attribute byte layout inside one vertex/voxel: normal (4 bytes: octahedral x, y,
-2 pad), tangent (4 bytes: octahedral tangentX x/y, byte 0xFF when tangent.w >= 0
-else 0x00, 1 pad), color (4 bytes RGBA8, only for vertex colors and always for
-voxels), then num_tex_coords UV sets of 2 x u16.
+Attribute byte layout inside one vertex/voxel of the shared stream: normal (4 bytes:
+octahedral x, y, 2 pad), tangent (4 bytes: octahedral tangentX x/y, byte 0xFF when tangent.w >= 0
+else 0x00, 1 pad), color (4 bytes RGBA8, in every record whether or not `has_vertex_colors` is
+set -- that flag only says whether the bytes carry real data or the white the builder writes for
+an input without colors), then num_tex_coords UV sets of 2 x u16.
 
 Brick unpack:
 - `voxel_mask = bitreverse32(mask[0]) << 32 | bitreverse32(mask[1])`, voxel bit
@@ -139,11 +142,14 @@ Brick unpack:
   | (x<<6) | (y<<25)`, `position_and_max[1] = (y>>7) | (z<<12)`; x, y, z are
   19-bit signed.
 - voxels of a brick are stored consecutively starting at `vertex_offset`, in
-  ascending mask bit order.
+  ascending mask bit order. `vertex_offset` counts vertices from the owning
+  representation's own first voxel rather than through the stream, so a voxel's byte
+  address is `attribute_offset + vertex_offset * attribute_stride`.
 - voxel center = (brick_position + voxel_index_xyz + 0.5) * representation.lod_error.
 
 Representation semantics:
-- flags bit 0 set means voxel representation, clear means mesh representation.
+- the row's `type` is `container.REPRESENTATION_TYPE_VOXEL` (1) for a voxel representation and
+  `container.REPRESENTATION_TYPE_MESH` (0) for a mesh one; the record carries no flag word.
 - mesh representation: positions are f32 local space, indices u32 local to the representation,
   lod_error 0. One mesh representation per source mesh, shared by all its instances.
 - a leaf's voxel levels are local space; BVH node voxel representations are assembly space
@@ -155,11 +161,14 @@ Representation semantics:
 - internal node: instance_index and mesh_representation_index are invalid, its own voxel
   representations are the proxy levels.
 
-Measured facts for the shipped assets, re-read off the four headers on 2026-12-13:  container 2,
-format 4, flags 1, num_tex_coords 1, has_tangents 0, has_vertex_colors 0, normal_bits 8, uv_bits 16,
-num_rays 64, 2 materials per file (`/Tree_.../Materials/TwoSided_Material` and
-`/Tree_.../Materials/Tileable_Material`), Y is the up axis, D = 146 instances / 291 nodes /
-165 representations, C = 618 / 1235 / 637, B = 787 / 1573 / 842, A = 1181 / 2361 / 1236.
+Measured facts for the shipped assets, re-read off the four headers on 2026-12-20:  container 2,
+format 5, flags 1, num_tex_coords 1, has_tangents 0, has_vertex_colors 0, normal_bits 8, uv_bits 16,
+num_rays 64, voxel_ndf 1, separable 0, voxel_opacity 0, normal_precision -1,
+voxel_materials_mask 3, 2 materials per file (`/Tree_.../Materials/TwoSided_Material` and
+`/Tree_.../Materials/Tileable_Material`), Y is the up axis, D = 146 instances / 296 nodes /
+167 representations, C = 618 / 1240 / 639, B = 787 / 1579 / 837, A = 1181 / 2367 / 1231.  Every one
+of the four carries one shared attribute stream whose byte count is the sum of rows *
+attribute_stride over its representation table, and one `attribute_stride` of 12 on every row.
 Because the shipped assets carry no tangents, no vertex colors and only UV0, the
 tangent, vertex color, UV1..UV3 and multi-material code paths must be covered by
 `tests/fixtures/synth_atree.py`, which writes a valid file through the same
@@ -178,7 +187,7 @@ res.bounds_min / bounds_max: np.ndarray  # (3,) float32, assembly space
 res.lod_sphere: np.ndarray               # (4,) float32
 res.nodes / representations / instances / material_ranges / decode_infos /
 res.voxel_representation_indices / res.mesh_positions / res.mesh_indices /
-res.bricks / res.mesh_attributes / res.voxel_attributes      # numpy arrays
+res.bricks / res.attributes                                  # numpy arrays
 
 res.node_count() -> int
 res.is_leaf(node: int) -> bool
@@ -188,7 +197,7 @@ res.node_instance(node: int) -> int | None
 res.node_transform(node: int) -> np.ndarray   # (4,4) float32, identity for internal
 res.representations(node: int) -> list[RepresentationId]  # stored fine-to-coarse, mesh last: 10.79
 res.representation_owner_instance(representation_index: int) -> int | None       # owning leaf's, for mesh
-# 10.87 deletes the source-index query with no replacement: format 4 stores no
+# 10.87 deletes the source-index query with no replacement: format 5 stores no
 # source index on an instance, so nothing can answer for a row that is not a mesh.
 res.representation_space(representation_index: int) -> str                    # "local" or "assembly": 10.86
 
@@ -265,7 +274,7 @@ because a UV pair is two u16; a `flags` bit outside `FLAG_KNOWN_BITS`, because a
 unknown flag is a format this reader has no rules for; a `decode_info_index` past
 the decode info row count; a per-representation `attribute_stride` that disagrees with
 the header stride it is supposed to inherit; a voxel attribute block that does not
-start on a stride boundary; and a brick whose `voxel_offset` does not equal the
+start on a stride boundary; and a brick whose `vertex_offset` does not equal the
 previous brick's offset plus its own voxel count, which is the tiling the
 attribute stream depends on. Out of range node, representation and material range indices
 are stated the same way rather than reaching numpy's negative wrap or a bare
@@ -718,13 +727,14 @@ ViewerRenderer.detach_target() -> None      # render_to_view stays as an alias
 ### 9.3 Container errata accepted from dev4
 
 - `counts[0]` is the **byte length** of the material name blob, not the number of
-  names; the name count is `num_materials` at header offset 184.
+  names; the name count is `num_materials` at header offset 116.
 - `mesh_indices` are local to the representation, not global.
 - Column 3 of an instance transform is the assembly space translation and does not
   take part in scale composition; `max_scale` is separate.
-- The mesh attribute stream omits the color slot when `has_vertex_colors` is
-  false, the voxel stream always carries one, hence strides 8 and 12 on the
-  shipped assets.
+- One attribute stream serves both representation types and its record layout does not
+  vary between them: the color slot is there whether or not `has_vertex_colors` is set,
+  so `attribute_stride` is `4 + 4*has_tangents + 4 + 4*num_tex_coords` = 12 on the
+  shipped assets, for a mesh row and for a voxel row alike.
 - Y up is a viewer convention for this asset family, it is not derivable from the
   format.
 - The stored `voxel_representation_indices` order is **fine to coarse**, LOD0 first, mesh last.
@@ -1618,7 +1628,7 @@ Two consequences are recorded rather than fixed:
 - The guards change behaviour only for a file that was already wrong. A real asset with a
   dangling node reference now fails to load instead of loading with a node that quietly owns
   no mesh; that is the ratified reading of "a wrong file must not read as a right one", and
-  A (2361 nodes) and D (291) carry none, which the shipped asset tiers re-prove on main.
+  A (2367 nodes) and D (296) carry none, which the shipped asset tiers re-prove on main.
 - `atreeviewer/cli/_fallback.py` is a deliberately independent oracle and still decodes name
   bytes with `errors="ascii" + replace` at line 336. The production reader now refuses what
   the oracle launders. `FallbackParityTest` only compares the two over well formed synthetic
@@ -2842,7 +2852,7 @@ way on all four shipped tiers.  Its mip fill sits in its own `try` rather than i
 one, because a table without a mip column must not also cost the outline its bounds.
 
 **What the panel does now.**  `MAX_LEVELS` is `MAX_MIPS = 32`, and it exists only to bound a
-malformed tree: the shipped assets span 11 bands (tier D) to 17 (tiers A and B), key `mip_max`.
+malformed tree: the shipped assets span 9 bands (tier D) to 12 (tier A), key `mip_max`.
 `subtree_levels`, `best_subtree_level` and the unreferenced `subtree_nodes` are gone; `mip_at`,
 `mip_band(row, mip)`, `subtree_mips(row)` and `best_subtree_mip(row, limit)` are here, a band
 being the contiguous pre-order slice `[row, row + subtree_size[row])` filtered on one mip.
@@ -2852,7 +2862,7 @@ branch is the leaves of it.  The row menu lists every band in that subtree with 
 a band that cannot fit is shown and disabled as
 `select mip 0 (1181 nodes) - over the ceiling of 256`: taking its first 256 rows in row order
 would be exactly the silent truncation 10.36 forbids, wearing a number nobody asked for.  The
-status line was rewritten shorter, to `mip 3: 149 of 149 rows (ceiling 256)`, and the row's own
+status line was rewritten shorter, to `mip 3: 148 of 148 rows (ceiling 256)`, and the row's own
 mip moved into the tooltip's first line (`node 0  root  depth 0  mip 8`) where the depth already
 lived.  Selecting a band neither moves the view nor expands the ancestors of what it selected: the
 menu counts and the status line are the notice, and a band a fold hides is still a band the frame
@@ -2860,14 +2870,14 @@ will take.  `EXPAND_DEPTH` folds the *view* by distance from the root and stays 
 is a painting decision, this ruling is about a selection one.  The CLI keeps the verbs it has:
 `node draw` already takes an explicit list, and no `mip` verb was added.
 
-**The measured bands (2026-12-13 bake, keys `mip_max` and `nodes`).**  Tier D, 291 rows, 11 bands
-of 146, 57, 35, 20, 13, 7, 4, 4, 3, 1 and 1, read from the asset column: Alt+click on the root
-takes the 146 leaves and prints `mip 0: 146 of 146 rows (ceiling 256)`, and `select all` prints the
-same count: `select all: 146 of 291 rows picked, ceiling 256`.  Tier A, 2361 rows, 17 bands whose
-four finest are 1181, 408, 246 and 163: the same gesture takes mip 2 and prints `mip 2: 246 of 246
-rows (ceiling 256)` -- the 1181 leaves and the 408 mip-1 rows are both over the ceiling, and the
-menu says so two entries earlier.  Tier B, 1573 rows, 17 bands, first fit at mip 2 (168); tier C,
-1235 rows, 14 bands, first fit at mip 1 (210).
+**The measured bands (re-read off the four shipped assets on 2026-12-20, keys `mip_max` and
+`nodes`).**  Tier D, 296 rows, 9 bands of 146, 73, 37, 19, 10, 5, 3, 2 and 1, read from the asset
+column: Alt+click on the root takes the 146 leaves and prints `mip 0: 146 of 146 rows (ceiling 256)`, and `select all` prints the
+same count: `select all: 146 of 296 rows picked, ceiling 256`.  Tier A, 2367 rows, 12 bands whose
+four finest are 1181, 591, 296 and 148: the same gesture takes mip 3 and prints `mip 3: 148 of 148
+rows (ceiling 256)` -- the 1181 leaves, the 591 of mip 1 and the 296 of mip 2 are all over the
+ceiling, and the menu says so three entries earlier.  Tier B, 1579 rows, 11 bands, first fit at
+mip 2 (197); tier C, 1240 rows, 11 bands, first fit at mip 2 (155).
 
 **Evidence, and all of it moved in this commit.**  `derived_mips`, `mips_agree`, `mip_at`,
 `mip_band`, `subtree_mips` and `best_subtree_mip` carry the band rules in their docstrings, and
@@ -3219,7 +3229,8 @@ tests, 16 failures and 7 skips, and none of the 16 is in a file this ruling edit
 scheduler probe and `None` is its documented failure mode, and the rest compare a shipped `.atree`
 decoder table against itself (198,463 voxels against 198,670, 34,866 bricks against 34,897) or
 assert `_deps` path shape.  They are recorded as not-reproduced-at-baseline, not resolved,
-`assets/` being untracked; the retired bake manifest fingerprinted the four bakes, and `py -X utf8 tools/v4_layout.py <file>` re-derives their byte accounting.
+`assets/` being untracked; the retired bake manifest fingerprinted the four bakes, and the retired
+v4 layout tool re-derived their byte accounting.
 
 **Not claimed.**  No label text was changed by hand in a call site: everything goes through the two
 functions, so a future renaming is a vocabulary edit and not a sweep, and the suites that quote
@@ -4586,7 +4597,7 @@ mosaic, not a promise of a gradient.  The area weight was measured on one leaf o
 lane is optional, so a surface handed over without it is averaged as 10.59 averaged it, and no test yet
 covers a caller that supplies it to a representation whose triangles are all degenerate.  Nothing here improves a
 node whose ladder has no mesh beside it: for those the source order is still transfer, lattice sheet, frame
-axis, and 145 of the reference asset's 291 nodes default to their coarsest level.
+axis, and 150 of the reference asset's 296 nodes default to their coarsest level.
 
 ## 10.61 A trust step the shader tests on its own value is a coin toss drawn from the barycentrics
 
@@ -6498,33 +6509,34 @@ now: `HierarchyIndex.representations` and `FallbackResource.representations` eac
   not the finest level.  A consumer that reads the end of the list as "the finest" gets the
   mesh's zero error and calls it a voxel level.
 
-**The evidence that storage order is the fine end first.**  Measured on the four shipped assets
-by dev5's byte re-read of the 2026-12-13 bake (keys under `order`, an untracked dump; `tests/test_core_format.py` asserts the same direction on the shipped bytes):
-asset A has 1181 multi-level spans, 1087 strictly increasing and 94 whose two coarsest entries
-tie, and **zero** decreasing or fine-end ties; B 787/786/1, C 618/618/0, D 146/146/0.  A's ladder
-lengths are `{5: 251, 6: 509, 7: 63, 8: 264, 9: 94}`, its 1180 internal spans are length 1, and
-the deepest span of any asset is 9.  Stored order and ascending `lod_error` are the same order on
+**The evidence that storage order is the fine end first.**  Re-read off the four shipped assets on
+2026-12-20 through the merged reader (dev5's dump keys under `order` are untracked; `tests/test_core_format.py` asserts the same direction on the shipped bytes):
+asset A has 1181 multi-level spans, **all 1181** strictly increasing, and **zero** coarse-end or
+fine-end ties and zero descents; B 787/787/0, C 618/618/0, D 146/146/0.  A's ladder
+lengths are `{4: 251, 5: 572, 6: 264, 7: 94}`, its 1186 internal spans are length 1, and
+the deepest span of any asset is 7.  Stored order and ascending `lod_error` are the same order on
 every span, which is why the sort 10.79 removed from `HierarchyIndex.representations` was
 reordering an already-sorted list; the disagreement hid in a label, not in the picture.
 
 **The evidence that the mesh is not a rung.**  A mesh row is a different kind of row, and the
-file says so twice.  Every representation row a voxel span references has `flags` bit 0 set and no
-referenced mesh row does: on A the 1229 rows reached through `voxel_index_offset` carry
-`flags == 1` and the 7 rows reached only through `mesh_representation_index` carry `flags == 0`
-(same split on B 835/7, C 634/3, D 162/3 -- keys `rows_referenced` and `mesh_rows`).  And a mesh
+file says so twice.  Every representation row a voxel span references has `type` 1 and no
+referenced mesh row does: on A the 1224 rows reached through `voxel_index_offset` carry
+`type == REPRESENTATION_TYPE_VOXEL` and the 7 rows reached only through `mesh_representation_index` carry
+`type == REPRESENTATION_TYPE_MESH`
+(same split on B 830/7, C 636/3, D 164/3 -- keys `rows_referenced` and `mesh_rows`).  And a mesh
 row's stored `lod_error` is 0.0 on all 20 of those rows across the four assets, while the voxel
-rows of the same tables span 0.001627 to 0.351936 (A), 0.238013 (B), 0.129758 (C) and 0.075182
-(D) (key `voxel_row_lod_error`).  A value-only rule over the whole list therefore selects the
+rows of the same tables span 0.001627 to 19.793034 (A), 0.001627 to 13.340306 (B), 0.001627 to
+5.583223 (C) and 0.001627 to 3.505415 (D) (key `voxel_row_lod_error`).  A value-only rule over the whole list therefore selects the
 mesh as the "finest" thing a node has.  That is why 10.80 names its helpers after voxels.
 
 **What this retires, and what has landed.**  `docs/CONTRACT.md:180` and `docs/CONTRACT.md:721-723`
 are marked in place as superseded by this ruling, and `docs/FORMAT.md` 8.1 is restated on values.
-The core reader has moved: its docstring at `atreeviewer/core/model.py:689-707` states the stored
-order and says no sort may be added there, and `voxel_label` at `:1318-1326` prints the rank from
+The core reader has moved: its docstring at `atreeviewer/core/model.py:686-703` states the stored
+order and says no sort may be added there, and `voxel_label` at `:1314-1322` prints the rank from
 the stored span with LOD 0 named as the finest level.  The degraded reader agrees: its mirror
 opens "The node's representations in the order the container stores them" and walks the span
 with no sort, so it hands back the same rank the core reader does for the same node and level.
-Its own docstring records what the sort cost -- 146 of D's 291 nodes labelled the wrong way --
+Its own docstring records what the sort cost -- 146 of D's 296 nodes labelled the wrong way --
 and that is the disagreement 10.81's parity gate refuses to let come back, so nothing here
 waits on the deletion of a sort any more; the deletion is the merged tree.
 
@@ -6555,7 +6567,7 @@ ask for a reorder, and its label numbers the stored rank; `docs/CONTRACT.md:180`
 
 The comparison is over the node's **voxel** representations.  A mesh row is excluded, not
 because it is unimportant but because its `lod_error` is a placeholder: 0.0 in the file
-(`docs/FORMAT.md` section 5), and `atreeviewer/core/model.py:733` sets the same value on the
+(`docs/FORMAT.md` section 5), and `atreeviewer/core/model.py:729` sets the same value on the
 viewer side.  0.0 is the minimum of every ladder, so including the mesh would make every mesh
 the "finest level" and every branch node default to a mesh it does not own.
 
@@ -6570,11 +6582,11 @@ Two stand-ins are tolerated, `cli/controller.py:_coarsest_voxel` and `ui/facade.
 mesh takes the mesh, any other node takes its finest voxel level, `None` only when there is no
 geometry.  Only the *resolution* of "coarsest" and "finest" moves, from a slot to a value.  In
 the merged code calls the helpers instead of a slot --
-`atreeviewer/core/resource.py:357` and `:365`, `atreeviewer/cli/controller.py:1566` and `:1570`
-and `:1607`, `atreeviewer/ui/facade.py:2678` and `:2683` -- which is what 10.81 asked for.
+`atreeviewer/core/resource.py:366` and `:374`, `atreeviewer/cli/controller.py:1566` and `:1570`
+and `:1607`, `atreeviewer/ui/facade.py:2782` and `:2787` -- which is what 10.81 asked for.
 
 **Parity is part of the ruling.**  `AtreeResource.default_representation`
-(`atreeviewer/core/resource.py:326`) and `HierarchyProjection._build_representatives`
+(`atreeviewer/core/resource.py:328`) and `HierarchyProjection._build_representatives`
 (`atreeviewer/core/model.py:1134`) must resolve to the same row for every node of every fixture.
 This is dev7's requirement from the retired order-impact report and it survives the merge: the
 parity is what proves the two sites were rewritten the same way, and the fixture it needs is
@@ -6583,10 +6595,16 @@ shape on which a slot read and a value read disagree.  It cannot be caught today
 shipped assets' branch nodes, which carry exactly one level each (10.89), so the fixture is the
 only place this is testable.
 
-**Ties are not hypothetical.**  94 of A's 1181 multi-level spans end with two levels sharing a
-`lod_error` (keys `ties_coarse_end`, `tied_spans_first20`); 1 of B's 787 does, and C and D have
-none.  A's tied pair reads 0.0258899592 at 661 voxels then the same value at 472.  A tie-break
-is therefore load-bearing on shipped data, and "earliest in storage order" needs no second key.
+**Ties are not hypothetical, but they are no longer on disk.**  On the retired format 4 bake,
+94 of A's 1181 multi-level spans ended with two levels sharing a `lod_error` (that report's keys
+`ties_coarse_end`, `tied_spans_first20`), 1 of B's 787 did, and C and D had none; A's tied pair
+read 0.0258899592 at 661 voxels then the same value at 472.  The shipped format 5 tiers carry no
+tie anywhere -- A's 1181, B's 787, C's 618 and D's 146 multi-level spans each repeat a value in
+no position, and the smallest gap between two levels of a span is 0.00092955 on all four -- so
+the tie-break is load-bearing only where a ladder can still repeat a level: a bake one rung
+longer than the quantum grid separates, and the synthetic fixture this ruling asks for.  "Earliest in
+storage order" therefore needs no second key today, and no shipped file can show which end a
+different key would pick.
 
 ## 10.81 No positional read of a representation list survives
 
@@ -6601,16 +6619,16 @@ comments on the tree this section was cut at; the merged tree answers every one 
 
 | site as named (older tree) | the merged tree |
 |------|------|
-| `atreeviewer/core/resource.py:344` | was `return reps[0]`; now `default_representation` takes `coarsest_voxel(reps)` at `:357` |
-| `atreeviewer/core/resource.py:348` | was `return reps[-1]`; now the same method returns `finest_voxel(reps)` at `:365` |
+| `atreeviewer/core/resource.py:344` | was `return reps[0]`; now `default_representation` takes `coarsest_voxel(reps)` at `:366` |
+| `atreeviewer/core/resource.py:348` | was `return reps[-1]`; now the same method returns `finest_voxel(reps)` at `:374` |
 | `atreeviewer/cli/controller.py:1046` | was `index == len(reps) - 1`; now `representations` compares the recorded id at `:1474` |
 | `atreeviewer/cli/controller.py:1125` | was `picked = reps[0]`, the branch rule; now `_coarsest_voxel(reps, index)` in `default_representation` |
 | `atreeviewer/cli/controller.py:1129` | was `picked = reps[-1]`, the finest; now `_finest_voxel(reps, index)` in the same method |
 | `atreeviewer/cli/controller.py:1154` | was `return reps[-1]` with no default match; now `_finest_voxel(reps, int(node))` in `_match_representation` |
-| `atreeviewer/ui/facade.py:2266` | was `return dict(rows[0])`; now `coarsest_voxel(voxels)` in `FakeController.default_representation` at `:2736` |
-| `atreeviewer/ui/facade.py:2270` | was `return dict(rows[-1])`; now `finest_voxel(voxels)` in the same method at `:2741` |
+| `atreeviewer/ui/facade.py:2266` | was `return dict(rows[0])`; now `coarsest_voxel(voxels)` in `FakeController.default_representation` at `:2782` |
+| `atreeviewer/ui/facade.py:2270` | was `return dict(rows[-1])`; now `finest_voxel(voxels)` in the same method at `:2787` |
 | `atreeviewer/cli/controller.py:1118-1119` | comment gone; `default_representation` states the value rule at `:1560-1564` |
-| `atreeviewer/cli/_fallback.py:1082-1083` | comment gone; `_fallback.py:representations` at `:1357` states the order it walks |
+| `atreeviewer/cli/_fallback.py:1082-1083` | comment gone; `_fallback.py:representations` at `:1406` states the order it walks |
 
 **What replaces the stand-ins.**  `atreeviewer/ui/facade.py:FakeController.default_representation`
 (`:2718`) answers a session that has no pick and no default by value, through `coarsest_voxel` (`:1007`) and
@@ -6643,49 +6661,55 @@ tree, so the reader and its rule moved in one commit as this section asked.
 
 ## 10.82 A node span whose lod_error decreases is refused; a tie is not
 
-**The decision.**  A v4 file whose `voxel_index_offset` span, read in stored order, drops in
+**The decision.**  A file whose `voxel_index_offset` span, read in stored order, drops in
 `lod_error` anywhere is corrupt, and the reader refuses it.  Strict increase is explicitly
-**not** required: equal adjacent values are legal and common.
+**not** required: equal adjacent values are legal, and they are what the retired format 4
+bake was full of.
 
 **The message, landed.**  One ASCII line, identical in both readers: `node %d voxel span is not
 stored fine to coarse: lod_error %g then %g at representation %d, payload byte %d`
 `atreeviewer/core/container.py:validate_tree` at `:766` (stage 4), mirrored by its oracle
-`atreeviewer/cli/_fallback.py:_check_voxel_spans` at `:1108`; `single_line_ascii` keeps each one a single
+`atreeviewer/cli/_fallback.py:_check_voxel_spans` at `:1150`; `single_line_ascii` keeps each one a single
 line.  It names the node id, both values and the byte offset of the offending `lod_error`
 lane, and adds the representation id, because an unpointable refusal is one no builder hears.
 
-**Why ties must not trip it.**  Measured on the shipped 2026-12-13 bake: 94 of A's multi-level
-spans end in a tied pair, 1 of B's does, and C and D have none; no span decreases anywhere
-(keys `ties_coarse_end` and `decreasing_spans`).  A strict-increase gate would reject A and B
-outright, so the only way to learn "increasing" from "non-decreasing" on real data is to run it.
+**Why ties must not trip it.**  Measured on the retired format 4 bake of 2026-12-13: 94 of A's
+multi-level spans ended in a tied pair, 1 of B's did, and C and D had none, and no span
+decreased anywhere (that report's keys `ties_coarse_end` and `decreasing_spans`), so a
+strict-increase gate would have rejected A and B outright.  Re-read off the shipped format 5
+assets on 2026-12-20, no span repeats a value at all: A has 1181 multi-level spans, B 787, C
+618, D 146, and every one of them increases strictly, the closest two levels anywhere
+0.00092955 apart.  Current data therefore cannot separate "increasing" from "non-decreasing";
+only a synthetic span can, which is what the repeated-coarsest fixture 10.80 asks for is for.  The rule stays as
+written because the retired bake is the proof that a builder emits a tie, and 10.80's
+tie-break needs a legal tie to break.
 
 **The mirror rule.**  `atreeviewer/cli/_fallback.py` is an independent reader and must be
 neither looser nor stricter, for the reason 10.79 made concrete: a reader that sorts cannot
 report a disorder it repaired.  Both halves are code now: the refusal sits in
-`_check_voxel_spans` (def `:1062`) at `:1106-1111`, and `FallbackResource.representations`
-at `:1357` walks the stored order with no sort, so the open half of 10.79 is a closed half.
+`_check_voxel_spans` (def `:1106`) at `:1149-1156`, and `FallbackResource.representations`
+at `:1406` walks the stored order with no sort, so the open half of 10.79 is a closed half.
 
 **Where it sits in the gate order.**  After the container and version gates
 (`atreeviewer/core/container.py:validate`: container gates `:312-338`, array-table agreement
 `:371-391`), and inside the node-table pass that already refuses a span reaching outside the
-index array (`atreeviewer/core/model.py:node_voxel_representations` at `:682-686`, and
-`validate_tree` stage 3 at `container.py:742-745`).  A falling span is a *node* property, so
+index array (`atreeviewer/core/model.py:node_voxel_representations` at `:677-681`, and
+`validate_tree` stage 3 at `container.py:743-748`).  A falling span is a *node* property, so
 the node id is in hand there; `ContainerHeader.validate` has none, which is why it is stage 4.
 
-**Why refusing is cheaper than repairing.**  `docs/FORMAT.md` section 7 lists the conditions
+**Why refusing is cheaper than repairing.**  `docs/FORMAT.md` lists the conditions
 this reader refuses rather than guesses at, and the ladder belongs there for the same reason the
 others do: the alternative is a viewer that renders a tree whose LOD selection is the reverse of
 the builder's, which produces a picture that looks plausible at every distance and wrong at all
-of them.  The archived format 3 assets under `assets/yoshino_cherry_01/2026.6.5/` are the
-demonstration -- they store the same ladder descending -- and this gate is one more reason a v3
-file cannot be misread as a v4 one, alongside the version gate itself
-(`SUPPORTED_FORMAT_VERSIONS = (4,)`, `atreeviewer/core/container.py:37`).
+of them.  A file from a retired builder stores the same ladder the other way round, and this
+gate is one more reason such a file cannot be misread as a supported one, alongside the version
+gate itself (`SUPPORTED_FORMAT_VERSIONS = (5,)`, `atreeviewer/core/container.py:38`).
 
 **Waiting on code.**  Nothing for the refusal, and the four shipped assets clear it with
 `decreasing_spans` = 0: it is `container.py:validate_tree` stage 4 at `:766-778` and
-`_fallback.py:_check_voxel_spans` stage 4 at `:1106-1112`.  The stage *counts* the two
+`_fallback.py:_check_voxel_spans` stage 4 at `:1149-1156`.  The stage *counts* the two
 docstrings state do differ -- `container.py:validate_tree` says six at `:616`, listing them to `:656`,
-and `cli/_fallback.py:_check_hierarchy` five at `:1121-1132` -- the retired gap list's item Q6; texts match.
+and `cli/_fallback.py:_check_hierarchy` five at `:1158-1176` -- the retired gap list's item Q6; texts match.
 
 ## 10.83 A pick integer is a list index, and every reply names what it chose
 
@@ -6729,7 +6753,7 @@ came from instead of guessed at.
 
 **Waiting on code.**  dev4 owns `atreeviewer/cli` (`docs/CONTRACT.md:49`).  The `protocol.py` prose
 landed with the order, and the UI boundary already publishes the rank through `lod_index_of` and
-`fill_lod_indices` (`atreeviewer/ui/facade.py:880-932`); the CLI replies themselves still do not.
+`fill_lod_indices` (`atreeviewer/ui/facade.py:919` and `:945`); the CLI replies themselves still do not.
 
 ## 10.84 Measurement prose states its end, not its slot
 
@@ -6781,18 +6805,18 @@ rows arrived in ascending order.
 **Why anybody would have been tempted.**  Because on the shipped files it looks derivable.  The
 builder fills `voxelClusterIndices` "in node order" and the representation table "part by part, each
 part's mesh then its voxel levels fine to coarse, then the voxel levels of the BVH's nodes in node
-order" (`AssemblyTreeResources.h:161-164`), and the result is that every one of asset A's 2361
-spans is a contiguous ascending run.  Measured on the shipped 2026-12-13 bake, byte for byte
-(dev5's untracked byte dump, asset keys `order` and `guards`): the 1180 internal spans each
-own exactly one row, the 1181 leaf spans run 5 to 9 rows long, and rows are reused -- **49** of
-A's rows are named by more than one node, the most-named of them by **260** nodes; B 33/209,
-C 17/286, D 17/101.  No row is shared between an internal node and a leaf, because
+order" (`AssemblyTreeResources.h:161-164`), and the result is that every one of asset A's 2367
+spans is a contiguous ascending run.  Re-read on the shipped assets on 2026-12-20 through the
+merged reader, against the same untracked dump keys `order` and `guards`: the 1186 internal spans each
+own exactly one row, the 1181 leaf spans run 4 to 7 rows long, and rows are reused -- **38** of
+A's rows are named by more than one node, the most-named of them by **260** nodes; B 26/209,
+C 14/286, D 14/101.  No row is shared between an internal node and a leaf, because
 `rows_owned_by_both_classes` is 0 on all four assets.  reviewer1's audit records the same shape,
 plus the two halves that make ownership *sound*: every instance is named by exactly one leaf
 (`unreferenced = 0`, `referenced_more_than_once = 0`) and the mesh rows number 7 for A/B and 3
-for C/D (`guards.distinct_leaf_mesh_rows`).  The same file closes the arithmetic: the spans
-reference 1229 of A's 1236 rows (`guards.rows_referenced`), 835/842 on B, 634/637 on C and
-162/165 on D, and the unreferenced remainder is exactly the mesh rows on all four.
+for C/D (`guards.distinct_leaf_mesh_rows`).  The same arithmetic closes: the spans
+reference 1224 of A's 1231 rows (`guards.rows_referenced`), 830/837 on B, 636/639 on C and
+164/167 on D, and the unreferenced remainder is exactly the mesh rows on all four.
 
 **Why the shortcut is nevertheless refused.**  Because the repetition *is* the reason.  A leaf
 ladder reused by 260 leaves is a run whose length describes a source mesh, not a node, so grouping by
@@ -6866,8 +6890,9 @@ representation, because "guessing would silently render the geometry in the wron
 onto it change, and the set of strings that reach it.  Nor does this ruling rename the *noun*
 "part" where it was a label for the builder's source-mesh concept: the node row key and the
 summary counts are 10.87's business and they moved -- `cli/controller.py:1418` publishes
-`mesh_representation`, `ui/facade.py:3384` reads it, and `core/resource.py:805-809` explains
-that `part_index` has no v4 source.  One change is a value of a space field, the other the name
+`mesh_representation`, `ui/facade.py:3490` reads it, and `ui/facade.py:684-686` records that the
+owner column `part_index` was a dtype field read, never a wire key, and has no source in the
+shipped format.  One change is a value of a space field, the other the name
 of a thing.  The disk format has no space field at all: version 4 removed the per-instance part
 index, so the space is a *derived* answer (`core/model.py`, `HierarchyProjection.space_name`), not a stored one.
 
@@ -6877,8 +6902,8 @@ row) answers from `SPACES = (SPACE_LOCAL, SPACE_ASSEMBLY)` at `:100-102`, and an
 string is refused at `:114-122`.  `docs/CONTRACT.md:184` carries the corrected API sketch.
 
 **Landed.**  `render/geometry.py:91-93` is the `DRAW_SPACE_*` table, `normalize_draw_space`
-(`:842-858`) raises `GeometryUploadError` (`:207`) on a value outside the table, and `draw_space_lane`
-is `:861-865`; `pack_draw_params` defaults `space=DRAW_SPACE_LOCAL` at `:870`.  dev2 owned `render`,
+(`:850-866`) raises `GeometryUploadError` (`:207`) on a value outside the table, and `draw_space_lane`
+is `:869-871`; `pack_draw_params` defaults `space=DRAW_SPACE_LOCAL` at `:878`.  dev2 owned `render`,
 `core/model.py` constants, dev4 the CLI rows, dev3 the UI rows; the commit closed 2026-12-13.
 
 ## 10.87 The representation rename moves names, and it moves no bytes
@@ -6890,11 +6915,11 @@ how far each of them reaches.  `docs/NAMING.md` owns the *spellings* (dev2); thi
 
 **The decision.**
 
-- The twelve array names (`atreeviewer/core/container.py:60-73`, where `representations` sits at
-  `:65` and `voxel_representation_indices` at `:64` in place of the retired spellings), the
-  record dtype fields (`NODE_DTYPE` at `:1085` with `mesh_representation_index` at `:1103` and
-  `REPRESENTATION_DTYPE` at `:1112` with `num_verts` at `:1119`) and the second reader's copies
-  (`atreeviewer/cli/_fallback.py:76`, `:249-256`) all moved in **one** commit, as this ruling
+- The eleven array names (`atreeviewer/core/container.py:62-74`, where `representations` sits at
+  `:67` and `voxel_representation_indices` at `:66` in place of the retired spellings), the
+  record dtype fields (`NODE_DTYPE` at `:1086` with `mesh_representation_index` at `:1103` and
+  `REPRESENTATION_DTYPE` at `:1116` with `num_verts` at `:1123`) and the second reader's copies
+  (`atreeviewer/cli/_fallback.py:93-105`, `:235-255`) all moved in **one** commit, as this ruling
   required, because a half-renamed tree is invisible at import and worse than either endpoint.
 - `docs/FORMAT.md` keeps the builder's identifiers as the byte authority and does not follow the
   rename.  Its "Names" paragraph says so already (`docs/FORMAT.md:42-50`): "`PackedCluster` is the
@@ -6902,25 +6927,25 @@ how far each of them reaches.  `docs/NAMING.md` owns the *spellings* (dev2); thi
   ever means the builder's source mesh concept".  Section 3.1 of that document is the map between
   the two vocabularies, and it is the place a reader goes to translate a disk name into a viewer
   name.
-- The rename moves **no bytes**.  The payload carries no names at all: the header's twelve counts
+- The rename moves **no bytes**.  The payload carries no names at all: the header's eleven counts
   (`AssemblyTreeResources.cpp:106`, header offset 120) and the fixed element-size table
-  (`AssemblyTreeResources.cpp:59-72`, mirrored at `atreeviewer/core/container.py:84`) are the only
+  (`AssemblyTreeResources.cpp:59-72`, mirrored at `atreeviewer/core/container.py:85`) are the only
   description of where each array starts, and the builder states the arrays "are written in a
   fixed order" (`AssemblyTreeResources.h:158-159`).  `array_views` carves by span
-  (`atreeviewer/core/container.py:819`), so a Python identifier cannot move a byte.
+  (`atreeviewer/core/container.py:914`), so a Python identifier cannot move a byte.
 - Wire-visible keys move with the names, in the same commit.  `summary()` publishes the array
-  counts under the array names (`atreeviewer/core/resource.py:836`,
-  `atreeviewer/cli/controller.py:1130-1151`, `atreeviewer/cli/_fallback.py:718`), so the
+  counts under the array names (`atreeviewer/core/resource.py:873`,
+  `atreeviewer/cli/controller.py:1295-1316`, `atreeviewer/cli/_fallback.py:1902`), so the
   JSON a report reads changes too.  This is the part that is easy to miss and impossible to
   recover afterwards: an unchanged key with a renamed constant leaves two spellings of one thing
   in two different layers.
 
 **What protects the change.**  Both readers already assert name-set agreement at import, which is
 why a half-done rename fails rather than misreads: `assert set(array_dtypes()) == set(ARRAY_NAMES)`
-(`atreeviewer/core/container.py:703`), the header's `assert HEADER_FIELD_OFFSETS[_name] == _offset,
-"header offset drift: " + _name` and field-set equality (`:134`, `:139-140`), and the second
+(`atreeviewer/core/container.py:1176`), the header's `assert HEADER_FIELD_OFFSETS[_name] == _offset,
+"header offset drift: " + _name` and field-set equality (`:161-162`, `:167-169`), and the second
 reader's table cross-check that raises `unknown array in the record table: %s`
-(`atreeviewer/cli/_fallback.py:268-269`).  The builder pins the sizes the same way it always has
+(`atreeviewer/cli/_fallback.py:310-319`).  The builder pins the sizes the same way it always has
 (`AssemblyTreeResources.cpp:108` `static_assert(sizeof(FileHeader) == 168, "FileHeader layout
 changed.");`), and a name change cannot disturb a `sizeof`.
 
@@ -6944,9 +6969,9 @@ this condition -- `AssemblyTreeResources.cpp:401`,
 `FALCOR_CHECK(cursor == payload.data() + payload.size(), "Assembly Tree file '{}' has trailing
 payload data.", path.string());` -- and a reader that silently truncates instead has thrown away
 the only evidence that the file and its table disagree.  This half is landed in both readers;
-after refusing a short payload (`container.py:decompress_payload` `:552-556`) the strict reader
-refuses an over-long one at `:564-569` with "payload holds %d bytes, header promises %d bytes:
-%d trailing bytes past the array table", and `cli/_fallback.py:_parse_payload` `:848-853` carries the
+after refusing a short payload (`container.py:decompress_payload` `:554-558`) the strict reader
+refuses an over-long one at `:566-571` with "payload holds %d bytes, header promises %d bytes:
+%d trailing bytes past the array table", and `cli/_fallback.py:_parse_payload` `:883-899` carries the
 same sentence there, so `container.py:read_container` (def `:594`) never slices a tail silently.
 
 **A limitation that has to be said out loud, or the rule is a lie.**  For a *compressed* asset the
@@ -6954,23 +6979,27 @@ bytes in hand are whatever the LZ4 frame decoder returns, and measured on this i
 (python-lz4, `py` 3.13.11): `lz4.frame.decompress(frame + b"JUNKBYTES")` returns the correct 11
 bytes and reports nothing, and appending a *second whole frame* also decodes to the first frame's
 11 bytes.  The container records no compressed length (`AssemblyTreeResources.cpp:82`, `payloadSize`, is the only
-size the header carries), so trailing bytes after a frame end are not observable through this
-decoder.  The rule is therefore: refuse the over-long payload wherever the reader can see it, which
-is every uncompressed file and every compressed file whose decoded length exceeds the promise, and
-state in `docs/FORMAT.md` section 7 that a compressed stream's tail is unchecked rather than claim a
-guarantee the reader does not have.  That is 10.71's honesty rule applied to a check instead of a
-value.  Locating the frame end marker to close the gap is possible and is *not* required here.
+size the header carries), so the decoder itself cannot show a byte past the frame end, which is
+what the two measurements above demonstrate.  The gap is closed by walking the frame rather
+than asking the library -- `lz4_frame_length` (def `container.py:461`, in `__all__` at `:1227`)
+finds the end mark from the format itself, and both readers refuse a stream longer than its frame
+with "compressed stream holds %d bytes, its frame ends at %d: %d trailing bytes past the array
+table" (`container.py:580-587`, `cli/_fallback.py:900-917`).  The rule therefore holds for every
+file this reader opens, compressed or not, and `docs/FORMAT.md` carries it in the rejection list
+rather than as a promise with an exception.  That is 10.71's honesty rule applied to a check instead
+of a value.
 
 **Two: a `flags` bit the format does not define is refused.**  The builder declares exactly one
 header bit, `kFlagCompressed = 1` (`AssemblyTreeResources.cpp:31`), sets it only when it compresses
 (`:219`), and reads it back the same way (`:345`).  The viewer already refuses anything else --
-`if self.flags & ~FLAG_KNOWN_BITS` at `atreeviewer/core/container.py:334-338` with
-`FLAG_KNOWN_BITS = FLAG_COMPRESSED` at `:39`, mirrored at `atreeviewer/cli/_fallback.py:694-698`.
+`if self.flags & ~FLAG_KNOWN_BITS` at `atreeviewer/core/container.py:337-341` with
+`FLAG_KNOWN_BITS = FLAG_COMPRESSED` at `:40`, mirrored at `atreeviewer/cli/_fallback.py:802-806`.
 This ruling does not change code; it freezes the existing behavior so that a future bit is added
 deliberately, with the constant extended in both readers in the same commit.  Measured: `flags` is
-`1` in all eight shipped files, the four version 4 assets and the four archived version 3 ones
-(`2026.6.5/`), so no shipped file distinguishes the two readings of this rule -- which is exactly
-why it needs a fixture rather than an asset.
+`1` in all four shipped assets, read off the four headers on 2026-12-20, and the retired format 4
+measurement reported `1` for those four and for the four archived version 3 files as well, so no
+shipped file distinguishes the two readings of this rule -- which is exactly why it needs a fixture
+rather than an asset.
 
 **Three: a `voxel_materials_mask` bit at or above `num_materials` is NOT refused, and nobody may add
 that check.**  The header field is documented as "Materials used by voxel representations,
@@ -6981,12 +7010,12 @@ unconditional union over the ranges the voxel material ranges actually reference
 dense: nothing says material 5 cannot be absent while material 7 is present.  Rejecting a hole would
 be inventing a requirement the builder never states, and it would do so in the one direction that
 breaks silently -- a file the builder wrote happily becomes unreadable.  Measured on the shipped
-data: `num_materials` is 2 and the mask is `0x3` in all four v4 assets and all four archived ones,
+data: `num_materials` is 2 and the mask is `0x3` in all four shipped assets and all four archived ones,
 so the case is unexercised rather than forbidden; the *adjacent* check that the material name blob is
 big enough for the declared materials is a different matter and stays refused
-(`atreeviewer/core/container.py:336-339`).
+(`atreeviewer/core/container.py:367-370`).
 
-**Where the doc side lives.**  `docs/FORMAT.md` section 7 is the rejection list, and it carries all
+**Where the doc side lives.**  `docs/FORMAT.md` carries the rejection list, and it holds all
 three of these already, with the byte-offset citations this ruling quotes.
 
 ## 10.89 parent_lod_error keeps the parent's finest error, and one level per internal node is an observation
@@ -7008,10 +7037,10 @@ RootParentLODError at the root."  The root sentinel is a real value, not a zero:
 parent error is 1e10."
 (`ARP/Source/Samples/AssemblyTreeBaker/UnitTest/UnitTests.cpp:766-770`).  Neither field is redundant
 with the other, and the viewer keeps them apart: `("lod_error", "<f4")` at offset 40 and
-`("parent_lod_error", "<f4")` at offset 44 (`atreeviewer/core/container.py:996-997`).
+`("parent_lod_error", "<f4")` at offset 44 (`atreeviewer/core/container.py:1091-1092`).
 
 **Why the temptation exists now.**  The equality `child.parentMinError == parent.lodError` holds on
-every internal edge of every shipped v4 asset -- 2360/2360, 1572/1572, 1234/1234, 290/290 -- and it
+every internal edge of every shipped asset -- 2366/2366, 1578/1578, 1239/1239, 295/295 -- and it
 **fails twice per archived asset**, exactly at the two children of those files' three-level root
 (the retired layout audit's finding C).  The equality is therefore a *consequence* of
 the one-level-per-internal-node shape, not a definition: with a single level, the builder's
@@ -7028,11 +7057,11 @@ error".
 **The second half, with its numbers.**  `AssemblyTreeResources.h:44-45` says "An internal node names
 two children and its own voxel level", where
 `c213d3b9:AssemblyTreeResources.h:46-48` said "its own voxel levels: one, or for the root its proxy
-plus the extra levels above it."  Measured, the shape change is real: the v4 internal spans are
-`{1: 1180}`, `{1: 786}`, `{1: 617}`, `{1: 145}` for A/B/C/D -- every internal node, root included,
+plus the extra levels above it."  Measured, the shape change is real: the shipped internal spans are
+`{1: 1186}`, `{1: 792}`, `{1: 622}`, `{1: 150}` for A/B/C/D -- every internal node, root included,
 one level -- while the archived files were `{1: 1179, 3: 1}`, `{1: 785, 3: 1}`, `{1: 616, 3: 1}`,
 `{1: 144, 3: 1}` (the retired layout audit's finding B).  Leaves are where the ladders
-live: A's 1181 leaf spans have lengths `{9: 251, 10: 572, 12: 264, 13: 94}`.
+live: A's 1181 leaf spans have lengths `{4: 251, 5: 572, 6: 264, 7: 94}`.
 
 So a viewer may *expect* one level per internal node and be right about every byte it has, and it
 still may not *assume* it: an assumption written as a special case ("internal node -> take index 0")
@@ -7044,16 +7073,19 @@ are correct today under it.
 
 **Bounds, from the same shape change.**  `AssemblyTreeResources.h:48-50` now states that "A node's
 box and LOD sphere are the union of its children's and of every representation the node carries
-itself", and the shipped data shows the extra contribution: 58 of A's 1180 internal boxes are
-strictly wider than the union of their children's (worst slack 0.11404 at node 3), 77 of C's 617,
-10 of D's 145, with 335/127/43 LOD spheres larger than the children require.  A child box never
-leaves its parent's box, and a child sphere never leaves its parent's.  `docs/FORMAT.md` section 8.5
-carries the table; the reader rule is that bounds and spheres are **read**, never re-derived from the
+itself", and the shipped data shows the extra contribution.  A box counts as wider when any axis
+extends past the children's union box, and a sphere counts as larger when its radius exceeds the
+smallest sphere about its own centre that holds the children's spheres: 20 of A's 1186 internal
+boxes are strictly wider than the union of their children's (worst slack 0.86225 at node 834), 20 of
+B's 792, 21 of C's 622, 1 of D's 150, with 270/184/101/32 LOD spheres larger than the children
+require.  A child box never
+leaves its parent's box, and a child sphere never leaves its parent's.  `docs/FORMAT.md` carries the
+table; the reader rule is that bounds and spheres are **read**, never re-derived from the
 children, and that a test may assert containment but never equality.
 
 **The gate.**  A synthetic asset with a two-level internal node whose `lod_error` and its children's
 `parent_lod_error` disagree (the writer's node record takes both as arguments:
-`tests/fixtures/synth_atree.py`, `NODE_DTYPE` fields at `atreeviewer/core/container.py:996-997`),
+`tests/fixtures/synth_atree.py`, `NODE_DTYPE` fields at `atreeviewer/core/container.py:1091-1092`),
 asserting that the LOD walk visits both levels and that `parent_lod_error` survives as the value that
 was written.  Fixture work follows `docs/CONTRACT.md:54`: the harness is dev4's and each developer owns
 its own files, and the writer this needs is `tests/fixtures/synth_atree.py`, which is dev1's.  It is
@@ -7067,9 +7099,9 @@ five items dev7 did not draft -- ownership, the draw-space values, the rename's 
 boundary conditions, and the parent error field -- take 10.85 through 10.89.  Nothing here is a
 retraction of 10.78, and no number below 10.79 moves, so the citations in the earlier sections and in
 `docs/FORMAT.md` stay valid.  The two places in this file that contradicted 10.79 -- the API sketch at
-line 180 and the container errata at 720-722 -- are marked in place rather than rewritten, and those
-markers were written without adding a line, so every line number this file cites still points where
-it said.
+line 180 and the container errata at 720-722 -- are marked in place rather than rewritten.  Those
+numbers are the tree this ruling was cut on: the format 5 corrections in this pass added lines above
+them, so each one names a region and the quoted text, not a byte, and a reader follows the words.
 
 ## 10.90 From this round no outward-visible string is added, reworded or renamed
 
@@ -7081,8 +7113,8 @@ stay free -- locals, private helpers, module constants, parameters, docstrings a
 may be renamed by whoever pays for it, because nothing outside the repository reads them.
 
 **Why a freeze and not a review.**  A visible string is the only thing in this build that a second
-machine compares instead of reads. `tools/visual_acceptance.py:BASELINE_DIR` (`:277`) holds the shipped
-frames, `BASELINE_SUBSET` (`:314`) names the ones that must match and `BASELINE_RETIRED` (`:350`)
+machine compares instead of reads. `tools/visual_acceptance.py:BASELINE_DIR` (`:312`) holds the shipped
+frames, `BASELINE_SUBSET` (`:349`) names the ones that must match and `BASELINE_RETIRED` (`:385`)
 records the frames that were deleted on purpose, so a reworded label is indistinguishable in that gate
 from a regression -- and the honest response to a diff there is to revert the wording, never to
 re-record. `tests/test_core_format.py:ErrorWordingTest` (def `:2554`) pins the same sentences from the
@@ -7093,9 +7125,9 @@ second rule.
 no outward key is spelled `rank`, and the scan agrees on `e11385d` (2026-12-14): `py tools/_rename.py
 --policy` judges 0 sites as the rule's own violation class -- 15 exempt, all array arithmetic and line
 anchors in `atreeviewer/core/model.py`, and 9 unjudged prose occurrences, 24 in total.  The tool states
-the rule at `tools/_rename.py:POLICY_NAMES` (`:364`) and `tools/_rename.py:SELFCHECK_CASES` (`:3308`).
+the rule at `tools/_rename.py:POLICY_NAMES` (`:376`) and `tools/_rename.py:SELFCHECK_CASES` (`:3234`).
 The six sites this paragraph named are gone: the counter at `facade.py:FakeController._voxel_reps`
-(`:2509`) is `lod_index`, published at `:2544`, and `tests/test_core_format.py` holds no `rank` word.
+(`:2551`) is `lod_index`, published at `:2595`, and `tests/test_core_format.py` holds no `rank` word.
 10.90 therefore forbids a class of edit nobody is asking for, which is what makes it cheap to honour.
 
 **The one exception, and who signs it.**  dev7's single pixel-baseline re-record -- the frame set whose
@@ -7375,8 +7407,8 @@ the review directory along with the dated run logs.
 What is still checkable without reaching into history: `py tools/_rename.py --gate` resolves every code
 cross-reference a manual cites and prints the outward fingerprint; `py tools/_run_audit.py --gate` judges
 a tier log against its own headline, which is the fact 10.92's third finding and 10.94's third class
-restate; `py -X utf8 tools/v4_layout.py <file>` prints the header, array and payload accounting the bake
-manifest recorded for whatever asset is on disk; and `tests/test_core_format.py` asserts on the shipped
+restate; the retired v4 layout tool printed the header, array and payload accounting the bake
+manifest recorded for a format 4 asset; and `tests/test_core_format.py` asserts on the shipped
 bytes the fine-to-coarse direction 10.79 rests on. What has no live re-deriver: the anchor checker, the
 gpu-evidence, bake-manifest and truth-table generators, and the run-log transcripts. So 10.91's "Measured
 on that commit" figures and 10.93's gate stand as a record of a round, not a command to run, until a
