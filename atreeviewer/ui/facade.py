@@ -43,20 +43,44 @@ except ImportError:  # pragma: no cover - defensive for odd toolchains
 # asset path bootstrap
 # ---------------------------------------------------------------------------
 
+def _archive_asset_dir(path: str) -> Optional[str]:
+    """The asset directory when ``path`` is a date-stamped archive inside it.
+
+    Mirrors the guard in :func:`atreeviewer._deps.assets_dir` (which owns the
+    pattern); ``re`` is deliberately not imported here, so the shape test is
+    spelled out.  Returns ``None`` for anything that is not such an archive.
+    """
+    norm = os.path.normpath(path)
+    head = os.path.basename(norm)
+    parent = os.path.dirname(norm)
+    if os.path.basename(parent) != "yoshino_cherry_01":
+        return None
+    parts = head.split(".")
+    if len(parts) != 3 or not all(p.isdigit() and p for p in parts):
+        return None
+    if len(parts[0]) != 4:
+        return None
+    return parent
+
+
 def assets_dir() -> str:
     """Directory holding ``yoshino_cherry_01`` test assets.
 
     TODO(dev3/integration): delete this helper once dev1's
     ``atreeviewer/_deps.py`` is merged and call ``_deps.assets_dir()`` from
     ``main_window`` instead.  It duplicates only the resolution order from
-    CONTRACT.md section 7: ``ATREEVIEWER_ASSETS``, then the first existing
+    CONTRACT.md section 7, including its archive guard: an override naming a
+    date-stamped subdirectory of the asset folder is corrected to the folder
+    itself, because those archives reuse the shipped file names in a format this
+    build cannot read, and a dialog that started there is one click from loading
+    one.  Order: ``ATREEVIEWER_ASSETS``, then the first existing
     ``assets/yoshino_cherry_01`` found while walking up from the package
     directory (worktrees are nested under the repository root), then the
     repository-root path anyway.
     """
     env = os.environ.get("ATREEVIEWER_ASSETS")
     if env:
-        return env
+        return _archive_asset_dir(env) or env
     here = os.path.dirname(os.path.abspath(__file__))
     rel = os.path.join("assets", "yoshino_cherry_01")
     current = here
@@ -663,9 +687,9 @@ REPRESENTATION_KEYS = ("node", "representation_index", "kind", "label", "lod_err
 #: ``voxel_cluster``, ``mesh_clusters`` nor ``cluster_bounds``, and it rejects neither
 #: ``builder_version``, ``cluster_count`` nor ``cluster_summary``: those six are refused
 #: at the CLI reply door, which refuses them in
-#: :data:`atreeviewer.cli.protocol.RETIRED_WIRE_KEYS`, because format 4 moved them off the
+#: :data:`atreeviewer.cli.protocol.RETIRED_WIRE_KEYS`, because format 5 moved them off the
 #: wire rather than off the row.  A ``None`` value is a key the rename deleted rather than
-#: moved: format 4 stores no owner column, so the row has no successor to be read under.
+#: moved: format 5 stores no owner column, so the row has no successor to be read under.
 #:
 #: The point is the refusal, not the map.  :func:`retired_row_keys` is how the boundary
 #: says "this controller answers the old spelling" out loud instead of reading the row as
@@ -689,7 +713,7 @@ RETIRED_ROW_KEYS: Dict[str, Optional[str]] = {
 
 
 #: Retired *values*, keyed by the field that carries them.  The local token used to name an owner
-#: column, and format 4 has none, so the value moved with the column it described (the round-2
+#: column, and format 5 has none, so the value moved with the column it described (the round-2
 #: ruling on the space spelling); ``assembly`` never moved, which is why it is absent.  A retired
 #: value decides which transform the renderer applies, so translating it at the seam would be the
 #: alias NAMING.md 5 rule 7 forbids *and* a transform the row never asked for.
@@ -720,7 +744,7 @@ def report_retired_row(row: Any, source: str, facade: Any = None) -> None:
     for retired, current in retired_row_keys(row):
         if current is None:
             boundary_shape_note(
-                "NAMING 2.B: %s carries the retired key '%s', which no v4 reply answers"
+                "NAMING 2.B: %s carries the retired key '%s', which no v5 reply answers"
                 % (source, retired), facade=facade)
         else:
             boundary_shape_note(
@@ -1141,7 +1165,7 @@ _K_INVALID_INDEX = 0xFFFFFFFF
 def representation_slot(value: Any) -> Optional[int]:
     """The representation a caller named, or ``None`` when it named none.
 
-    v4 retires the ``-1`` this module used to keep for "the node has no representation".
+    Format 5 retires the ``-1`` this module used to keep for "the node has no representation".
     The number is a legal Python index, so one reader that forgets to test it lands on the
     last row of the table -- which is why :meth:`atreeviewer.cli.controller.HeadlessController.chosen_representation`
     answers ``None`` from the session side and why the ``nodes`` reply publishes
@@ -2263,7 +2287,8 @@ class FakeController:
     """Deterministic stand-in for ``HeadlessController``.
 
     Builds a binary BVH of ``node_count`` nodes where leaves carry voxel LODs
-    plus a mesh and internal nodes carry only assembly-space voxel proxies, which
+    plus a mesh row drawn from a small shared table (format 5: leaves reuse geometry
+    rows) and internal nodes carry only assembly-space voxel proxies, which
     matches the representation semantics in CONTRACT.md section 2.  Selection,
     materials, tabs and stats are all in-memory so the UI suite needs no
     renderer, no GPU and no ``.atree`` file.
@@ -2297,6 +2322,9 @@ class FakeController:
         self._pending_lock = threading.Lock()
         self.nodes: Dict[int, Dict[str, Any]] = {}
         self.reps: Dict[int, List[Dict[str, Any]]] = {}
+        #: Mesh rows shared across leaves, so a leaf-to-row map is many-to-few here too.
+        self._mesh_rows: List[int] = []
+        self._leaf_seq = 0
         #: Explicit draw choices, mirroring the controller's owner (ruling 10.42).
         self._drawn: set = set()
         #: node -> chosen representation, so the stand-in answers ``render_items`` the way
@@ -2474,6 +2502,20 @@ class FakeController:
         self._representation_seq += 1
         return self._representation_seq
 
+    def _shared_mesh_row(self, leaf: int) -> int:
+        """The mesh row a leaf draws, from a handful of rows shared across leaves.
+
+        Format 5 stores one mesh row per distinct geometry, not per leaf (the real asset
+        answers 618 leaves out of 3 rows, in a leaf-to-row order that is not sorted by
+        row), so the stand-in recycles a small row table too.  A UI seam that assumed
+        "one mesh row per node" would pass here and fail on the asset; this keeps the
+        assumption from re-forming in tests.
+        """
+        slot = leaf % 3
+        while len(self._mesh_rows) <= slot:
+            self._mesh_rows.append(self._new_representation("mesh"))
+        return self._mesh_rows[slot]
+
     def _build_tree(self, count: int) -> None:
         # A complete binary tree is filled level by level, then truncated.
         for node in range(count):
@@ -2514,7 +2556,7 @@ class FakeController:
         # dev2 can pick a transform.
         space = "local" if leaf else "assembly"
         out: List[Dict[str, Any]] = []
-        # Fine to coarse, which is the order format 4 stores, so LOD 0 is the finest
+        # Fine to coarse, which is the order format 5 stores, so LOD 0 is the finest
         # proxy and the error does not fall as the ladder position rises.  The label string is
         # unchanged byte for byte; only what its integer means moved, which is the wave 2 ruling
         # on ``docs/NAMING.md`` Q9 -- that file is adjudicated and binding, and this comment is
@@ -2554,7 +2596,11 @@ class FakeController:
                 "label": "node {0} voxel LOD {1} ({2:.4f})".format(node, lod_index, err),
             })
         if leaf:
-            representation_index = self._new_representation("mesh")
+            # Format 5 shares mesh rows across leaves, so this is a recycled row number
+            # rather than a fresh one; the label stays per node because the UI names the
+            # node it is showing, not the geometry table.
+            representation_index = self._shared_mesh_row(self._leaf_seq)
+            self._leaf_seq += 1
             out.append({
                 "node": node,
                 "representation_index": representation_index,
@@ -3044,7 +3090,9 @@ class FakeController:
         }
 
     def summary(self) -> Dict[str, Any]:
-        return {"format_version": 3, "container_version": 2, **self.stats()}
+        # The stand-in pretends to have loaded a shipped asset, and the shipped
+        # assets are format 5; the number is what the about/status surfaces echo.
+        return {"format_version": 5, "container_version": 2, **self.stats()}
 
 
 class FakeRenderer:

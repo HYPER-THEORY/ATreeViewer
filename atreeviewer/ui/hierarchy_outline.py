@@ -7,8 +7,8 @@ constants are documented with the measurement they came from and the degraded pa
 report themselves instead of quietly getting slower.
 
 Why the graph lost (phase 15, ``cache/phase15_merged_selftest.json``)
-    One ``QGraphicsRectItem`` plus two ``QGraphicsSimpleTextItem`` per node, i.e. 2361
-    nodes became 7083 scene items and 95 ``node_info`` round trips, and the layout pass
+    One ``QGraphicsRectItem`` plus two ``QGraphicsSimpleTextItem`` per node -- three scene
+    items and a ``node_info`` round trip per tree row -- and the layout pass
     that placed them was the expensive part of every rebuild.  A tree view asks the model
     for the ~35 rows it can actually see and nothing else, so the same tree costs one
     ``HierarchyProjection`` read (0.8 ms measured, ``cache/p11_bundle.log``) plus a paint
@@ -50,7 +50,7 @@ Interaction, as the user answered it in 10.42
     Alt+click and Ctrl+Insert on the body still select one *mip band* of the subtree under
     :data:`MAX_SELECT_DEFAULT` -- equal distance to the leaves, not equal distance below the
     clicked row, so the answer is a property of the branch rather than of where the cursor
-    landed (ruling 10.43).  A subtree pick over a 2361 node asset must not be an act of faith,
+    landed (ruling 10.43).  A subtree pick over a 2367 node asset must not be an act of faith,
     so the context menu lists every band with its count.  The camera flies only when asked
     (Enter, the Locate action, or the context menu).
 """
@@ -95,7 +95,7 @@ GLYPH_GAP = 6
 EYE_W = 18
 #: Smallest room the name column may be squeezed to before the count is dropped.
 NAME_MIN_W = 72
-#: Width of the subtree count, the only right hand zone ruling 10.42 leaves.  ``n2361`` is
+#: Width of the subtree count, the only right hand zone ruling 10.42 leaves.  ``n2367`` is
 #: the widest string the shipped assets produce, and a zone sized to it never elides, which
 #: is the difference between a column and a truncation artifact.
 COUNT_W = 46
@@ -108,11 +108,11 @@ EDGE_PAD = 4
 ROW_PAD = 3
 #: Deepest mip a selection walk will name (ruling 10.43).  Measured with
 #: ``py tools/_mip_scan.py`` on the shipped assets: ``PackedNode.mip_level`` equals the
-#: height derived from the child links on every node of all four files (2361/2361,
-#: 1573/1573, 1235/1235, 291/291), and the deepest tree is tier B at mip 17, so the four
-#: trees span 11 to 18 bands.  32 clears the real maximum by about twice and still bounds
+#: height derived from the child links on every node of all four files (2367/2367,
+#: 1579/1579, 1240/1240, 296/296), and the deepest tree is tier A at mip 11, so the
+#: four trees span 9 to 12 bands.  32 clears the real maximum by about twice and still bounds
 #: a malformed tree, which is all this constant is for.  The count is a band ceiling, not
-#: a ladder ceiling: the most voxel levels any single node owns is 13 (14 rows in the
+#: a ladder ceiling: the most voxel levels any single node owns is 7 (8 rows in the
 #: representation chooser once its mesh is appended), which is a different axis.
 MAX_MIPS = 32
 
@@ -168,8 +168,10 @@ def _representation_route(rep: Any, representation_index: int) -> Any:
     table.  ``pick`` reads a bare integer as a slot, because that is what
     :mod:`atreeviewer.cli.protocol` documents and what a person typing ``pick 2 3`` means, while this
     panel, :meth:`OutlineModel.representation_ref` and the projection's ``rep_index`` all speak ids --
-    and on a v4 ladder the mesh row is stored last, so every id sits one slot away from itself.
-    Measured on the shipped trees, tier C node 8 answers a different row for all 7 of its entries.
+    and on a v5 ladder the voxel span starts at the table's low rows while the mesh row is appended
+    last and shared across the part's leaves, so slot and id part ways on every entry.  Measured on
+    the shipped trees, tier C leaf 20 answers a different row for all 6 of its entries
+    (voxel rows 7, 8, 9, 10, 11 then the shared mesh row 6).
 
     The label is the one reference both shipped sessions resolve before they read a number -- the
     controller matches it first and so does :meth:`atreeviewer.ui.facade.FakeController.choose`, the
@@ -191,7 +193,7 @@ def _ladder_sort_key(pair):
 
     The slot comes from :func:`~atreeviewer.ui.facade.lod_index_of`, i.e. from the row's
     ``lod_error``, and never from the position the session happened to list it at.  Under
-    the v4 stored order the two answers coincide -- rulings C and D make ``representations``
+    the v5 stored order the two answers coincide -- rulings C and D make ``representations``
     come back LOD 0 (finest) first with the mesh appended last, so the ladder is not
     monotonic -- but a producer that still returns the retired coarse-to-fine list gets a
     menu that reads the same way here as everywhere else.  Rows with no slot, which means a
@@ -279,7 +281,7 @@ class HierarchyOutlineModel(QAbstractItemModel):
 
     Every structure is a plain ``list`` the length of the tree, indexed by row: the bundle
     arrives that way, pre-order means a parent's row is smaller than its children's, and a
-    flat list is what keeps a 2361 node tree out of per node Python objects.  Index
+    flat list is what keeps a 2367 node tree out of per node Python objects.  Index
     identity is the row number, carried in ``internalId``; :meth:`row_of_index` reads it
     back in one step, so a paint costs one decode and not a walk to the root.
 
@@ -803,8 +805,8 @@ class HierarchyOutlineModel(QAbstractItemModel):
         detailed nodes); a representation's ``lod_index`` counts up one node's *ladder*
         (0 = that node's finest voxel level).  Both now agree that zero is the fine end,
         which is the whole of proposed ruling 10.79's UI consequence, and both are measured:
-        ``PackedNode.mip_level`` matches the child-link height on all 2361 nodes of tier A,
-        while the ladder of the same node peaks at 13 voxel levels.  Two different axes, so
+        ``PackedNode.mip_level`` matches the child-link height on all 2367 nodes of tier A,
+        while the ladder of the same node peaks at 7 voxel levels.  Two different axes, so
         :data:`MAX_MIPS` bounds only this one.
         """
         return int(self._mip[row]) if 0 <= row < len(self._mip) else 0
@@ -827,8 +829,8 @@ class HierarchyOutlineModel(QAbstractItemModel):
 
         Every band and not just the ones that fit: the menu's purpose is to show that the leaf
         band of a tier A root is 1181 rows against a ceiling of 256, which only reads next to
-        the 149 that do.  The bands come from the values that are present, so a deep tree costs
-        one scan of the subtree rather than one scan per level.
+        the 148 of mip 3 that do.  The bands come from the values that are present, so a deep
+        tree costs one scan of the subtree rather than one scan per level.
         """
         if not 0 <= row < self.rows:
             return []
@@ -1530,8 +1532,8 @@ class HierarchyOutline(QTreeView):
         The band reaches Qt as one :class:`QItemSelection` in one ``select`` call rather than
         one call per row.  Every ``select`` emits ``selectionChanged``, and this view answers
         that signal by reading the *settled* selection back through the model, so a per row
-        loop cost a full sweep of the tree per row: the 295 row ``Draw Mip 2`` band of tier A
-        was 295 sweeps over 2361 rows, measured at 22.7 s of the 23 s the menu took.  Folded
+        loop cost a full sweep of the tree per row: the 296 row ``Draw Mip 2`` band of tier A
+        was 296 sweeps over 2367 rows, which is most of the 23 s the menu took.  Folded
         into one command the sweep happens once, and the sync flag held over it keeps the
         announcement to one per intention -- a 200 row Ctrl+A used to freeze the panel for
         seconds re-reading a selection that was still half built.  The flag is saved rather
@@ -2234,7 +2236,7 @@ class HierarchyOutline(QTreeView):
         # Every band of this subtree, with its count, which is what makes "draw the subtree"
         # something a user can decide instead of discover.  Mip 0 is listed: the leaves are the
         # band a user usually means, and 1181 of them against a ceiling of 256 is what explains
-        # the 149 two entries further down.  A band that cannot fit is shown and disabled --
+        # the 148 further down.  A band that cannot fit is shown and disabled --
         # taking its first 256 rows in row order would be a truncation nobody asked for.
         profile = self._model.subtree_mips(row)
         for mip, count in profile:
