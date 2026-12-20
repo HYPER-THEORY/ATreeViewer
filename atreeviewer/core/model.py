@@ -1287,7 +1287,8 @@ class HierarchyProjection(object):
             # clamped lower edge prints "0..0" and names a row zero that does not exist:
             # the refusal is right, the sentence is only misleading, and the wording is
             # inside the outward copy freeze. tests/test_refusal_surfaces.py pins it as it
-            # reads and docs/review/w6_refusal_surfaces.md carries the change request.
+            # reads; the change request this note carried lived in the forensic record that
+            # has since been retired from the tree.
             raise AtreeFormatError(
                 "row %d out of range 0..%d" % (index, max(0, self.row_count - 1))
             )

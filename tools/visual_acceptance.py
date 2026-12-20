@@ -79,6 +79,12 @@ that build out, and a gate that reports a defect as a footnote is a dead gate (1
 
 The pixel baseline
 ------------------
+One note on citations before anything else: every ``cache/`` path named in this file is
+a provenance tag, the gitignored working directory a measurement was recorded in on the
+calibration machine; those directories are not committed and most were cleaned after the
+run, so a name there dates a measurement rather than pointing at a file to open. The
+committed reference lives under :data:`BASELINE_DIR` alone.
+
 The shots named in :data:`BASELINE_SUBSET` are compared, channel by channel,
 with the archived copies under :data:`BASELINE_DIR`
 (``tools/pixel_baseline/``, committed, and outside ``cache/`` precisely because the
@@ -187,7 +193,7 @@ EXIT_CAPTURE_FAILED = 6
 #: A picture that moved is not a capture that broke, and while both answer ``6`` an operator
 #: cannot tell them apart from the code alone.  Measured on the round-3 tree: a clean
 #: ``--only 02,03`` comparison against the two stale asset archives returned ``rc=6`` with
-#: ``errors: []`` in its manifest (docs/review/w3_merged_gate.md 4.5), which is the same number
+#: ``errors: []`` in its manifest, which is the same number
 #: a step returns when it raises.  7 is the answer ``a pixel or gate ceiling was not met and
 #: nothing crashed``: every step finished, no exception was recorded, and the run refused to
 #: sign a frame off.  The classification lives in :meth:`Capture.run`, and it is the reason
@@ -206,7 +212,7 @@ EXIT_BASELINE_DRIFT = 7
 #: Those four samples are the previous bake and a shorter step list.  Re-measured as four
 #: independent four tier desktop sittings of the current asset set, one run per asset,
 #: ``py -X utf8 tools/visual_acceptance.py --asset <file> --budget 240 --out <dir>``, read out of
-#: ``budget.used_s`` of each manifest (``py -X utf8 cache/w3_table.py <dir>``).  On this branch
+#: ``budget.used_s`` of each manifest.  On this branch
 #: before the merge (``cache/w3_va3``, ``cache/w3_va4``): 58.45 / 53.68 / 55.54 / 50.31 s and
 #: 47.12 / 46.97 / 46.22 / 45.16 s.  After main at 93b3663 merged (``cache/w3_va6``,
 #: ``cache/w3_va7``): 60.60 / 63.51 / 61.93 / 61.54 s and 66.07 / 59.38 / 63.01 / 61.16 s.  On the
@@ -348,10 +354,10 @@ BASELINE_DIR = os.path.join(REPO_ROOT, "tools", "pixel_baseline")
 #: :data:`BASELINE_PENDING_RERECORD`, which measure 0.31-0.75 and 1.80-2.72.
 BASELINE_SUBSET = ("01_empty_viewport", "02_viewport_after_load", "09_material_editor")
 #: The ids whose picture *is* asset content, and what part of the picture that is.  Measured rather
-#: than assumed, on the committed archive against the four current assets -- ``py -X utf8
-#: cache/w3_drift_map.py <tier>`` localises every pixel above :data:`BASELINE_CHANNEL_SPAN` into row
-#: bands, ``py -X utf8 cache/w3_crop.py <tier>`` writes the archive strip and the run strip of each
-#: band side by side (``W3_RUN=cache/w3_va3`` points either at an older set).  The outliner's drift
+#: than assumed, on the committed archive against the four current assets -- the wave-3 drift-map
+#: pass localised every pixel above :data:`BASELINE_CHANNEL_SPAN` into row bands and the crop pass
+#: wrote the archive strip and the run strip of each band side by side (both scripts sat in the
+#: retired ``cache/w3`` working set).  The outliner's drift
 #: is six bands of 13-16 rows at the 35 px row pitch, and the two strips of its row block name it:
 #: the archive's seven rows read ``#0 root n291``, ``#1 branch n247``, ``#2 branch n119``,
 #: ``#121 branch n127``, ``#248 branch n43``, ``#249 branch n11``, ``#260 branch n31``, while the run
@@ -373,9 +379,10 @@ BASELINE_ASSET_SCOPED = {
 }
 #: Which asset the committed archives of :data:`BASELINE_ASSET_SCOPED` belong to, read off the
 #: archive instead of remembered: its first row is the root and its badge prints the subtree count,
-#: ``n291`` (``cache/w3_crop.py D 02_hierarchy_outliner``, the top band of the archive strip), and a
-#: root subtree count is the container's node count -- ``cache/w3_numbers/constants.json`` gives
-#: 2 361 / 1 573 / 1 235 / 291 for A / B / C / D.  291 is tier D.  Note what that does *not* buy:
+#: ``n291`` (the top band of the archive strip as the wave-3 crop pass read it), and a
+#: root subtree count is the container's node count -- the numbers table of the bake archived then
+#: gave 2 361 / 1 573 / 1 235 / 291 for A / B / C / D, which is what attributed that picture to
+#: tier D.  Note what that does *not* buy:
 #: loading D again does not reproduce the picture either, because the numbering of the rows moved
 #: (the same three slots read ``#59``/``#206``/``#244`` now), so the archive is stale as a bake and
 #: not merely as a selection.  A future ``--update-baseline`` of an asset scoped shot has to name
@@ -391,9 +398,9 @@ BASELINE_CHANNEL_SPAN = 32
 #: and re-calibrated, because the numbers here were the previous bake's: "385 of 2 555 840"
 #: is a picture size this build never takes.  Two desktop runs of this build (main at
 #: 33abbc1), tier A, ``cache/w3_va/A`` from before the wave 3 compute probe and
-#: ``cache/w3_va3/A`` from after it, compared id by id with :func:`compare_images` itself --
-#: ``py -X utf8 cache/w3_pair_compare.py cache/w3_va/A/visual_acceptance.json
-#: cache/w3_va3/A/visual_acceptance.json``, 63 shot ids present in both.  Every panel level
+#: ``cache/w3_va3/A`` from after it, compared id by id with :func:`compare_images` itself by the
+#: wave-3 pair-compare pass -- 63 shot ids
+#: present in both.  Every panel level
 #: grab is byte identical: the viewport after load, the selection grabs, the outliner, the
 #: material editor, all nine channel grabs, the camera and idle pairs, the four popup grabs
 #: and the exported PNG measure ``mean_abs 0.0`` and 0.000 per cent shifted.  The worst is
@@ -427,10 +434,11 @@ BASELINE_MAX_MEAN_ABS = 0.5
 #: (DiscreteGPU) via Vulkan, panel TL140ADXP02-0 at 1463x914 logical with device_pixel_ratio 1.75,
 #: one visible desktop sitting per asset) across the desktop sets this tree has produced
 #: (``cache/w3_va6``, ``cache/w3_va7``, ``cache/w5_va1``, ``cache/w5_va2``, ``cache/w5_va3``,
-#: ``cache/w5_final`` and the round-6 sets of ``docs/review/w6_gpu_evidence.md``), read back out of
-#: their manifests by ``py -X utf8 docs/review/gen_gpu_evidence.py --stats`` -- no Qt, no GPU, nothing
-#: re-run, and the summary of what the gate then measured is committed in
-#: ``docs/review/w6_gpu_evidence.md`` rather than left in a gitignored directory.  52 re-grab pairs:
+#: ``cache/w5_final``) and the round-6 sets that lived in the retired ``docs`` forensic
+#: record), read back out of
+#: their manifests by the evidence stats reader that was retired with that record -- no Qt, no GPU, nothing
+#: re-run.  The committed summary the sentence used to point at is gone from the tree; the
+#: distribution below is what those manifests measured.  52 re-grab pairs:
 #: every one reports ``mean_abs 0.000000`` and ``shift_ratio 0.000000`` at ``max_abs 0``, over
 #: 972 072 and 1 740 243 unmasked pixels, and the resolution of that statement is the rounding of
 #: :func:`compare_images` itself (``mean_abs`` to 4 decimals, ``shift_ratio`` to 6), so the
@@ -448,7 +456,8 @@ BASELINE_MAX_MEAN_ABS = 0.5
 #: observed archive one.  And the *masked* band is why the pair path is graded on pixels at all:
 #: two grabs of one desktop state differ by 88 px on ``02_viewport_after_load`` and 288 px on
 #: ``03_selection_single_viewport``, every one of them inside the HUD's frame-time row
-#: (docs/review/w3_merged_gate.md 4.2), which :func:`hud_device_rect` sets aside -- a byte or digest
+#: (section 4.2 of the round-3 merged-gate record, retired with that forensic set), which
+#: :func:`hud_device_rect` sets aside -- a byte or digest
 #: test would fail a stable frame there, and the CLI frames of :meth:`Capture.step_gate_frames`
 #: (GATE_CLI_DETERMINISM) are where a digest is the answer.
 #:
@@ -472,7 +481,8 @@ DESKTOP_SIGNOFF_PAIR_STEPS = ("02_hierarchy_outliner", "03_selection_single_view
 #: stays taken, stays measured against the archive, and is neither passed nor failed while
 #: the reference is old -- ``SKIP pending re-record``, which
 #: :meth:`Capture.baseline_verdict` counts so a green run cannot be read as a signed one.
-#: The distinction was reviewer2's (docs/review/w3_merged_gate.md 4.4) and it is measurable:
+#: The distinction came from the round-3 review pass (section 4.4 of its merged-gate record, since
+#: retired) and it is measurable:
 #: both ids below reproduce themselves at :data:`BASELINE_MAX_MEAN_ABS`'s own tolerance
 #: inside one run (``pixel_baseline.regrab``, ``mean_abs 0.0`` on all four tiers of
 #: ``cache/w3_va7``), so nothing about the frame is unstable -- what differs is the bake.
@@ -518,7 +528,7 @@ BASELINE_PENDING_RERECORD = {
                                     "tessellation is asset content: the re-bake left node 434 "
                                     "with a different representation set (tier D 177 -> 165 "
                                     "representations, mesh rows [0, 11, 22] -> [0, 7, 14] per "
-                                    "docs/review/w3_merged_gate.md 2.1), and CONTRACT.md 10.77 "
+                                    "section 2.1 of the retired round-3 merged-gate record), and CONTRACT.md 10.77 "
                                     "only decides *which* row of that set a bare pick resolves "
                                     "to, so the picture moved with the bake rather than with the "
                                     "rule.  Measured against the archive on the merged tree it "
@@ -554,13 +564,14 @@ BASELINE_PENDING_RERECORD = {
 BASELINE_WITHDRAWN = {}
 
 # ---------------------------------------------------------------------------
-# the eight GPU gate frames (docs/review/w3_merged_gate.md 4, thresholds from
-# docs/review/w3_gate.md 3.4)
+# the eight GPU gate frames (the round-3 gate records that calibrated these
+# thresholds and set the ceilings are retired with the rest of that forensic set)
 # ---------------------------------------------------------------------------
 
 #: Frame size the gate renders at.  The floors below are **only** valid at this size, because
 #: ``pixels.coverage`` is a share of the frame: the same D root measures 0.04326 at 640x480 and
-#: 0.05859 at 64x64 (docs/review/w3_gate.md 3.4).  A size change has to re-measure all eight rows.
+#: 0.05859 at 64x64 (measured in section 3.4 of the round-3 gate record, since retired).  A size
+#: change has to re-measure all eight rows.
 GATE_FRAME_SIZE = (640, 480)
 #: The two recipes, per asset.  R0 proves "the device drew this asset's root as one item"; R64
 #: proves "the device drew 64 nodes of it, and the pixel variety scales with the draw set".  Four
@@ -586,7 +597,8 @@ GATE_RECIPES = (
 #: the second, and keeps the first as information.
 GATE_MAX_WARM_MS = 250.0
 GATE_MAX_WARM_GPU_MS = 50.0
-#: 75 per cent of the 1 GiB geometry cache, the line docs/review/w3_gate.md 3.4 sets for a dedicated
+#: 75 per cent of the 1 GiB geometry cache, the line section 3.4 of the round-3 gate record set for
+#: a dedicated
 #: gate process, and it is kept here as the line this tool *reports* rather than the line it fails on.
 #: Measured on this tree, one acceptance run per tier (``cache/w5_va1``): ``geometry_evictions`` 0 at
 #: both reads of the lane, and ``geometry_live_bytes`` unchanged across the lane at A 963 289 300,
@@ -622,7 +634,7 @@ GATE_BACKEND = "wgpu"
 #: used", "%s map missing", "the global default ... is used"), and those refuse the gate.
 GATE_UPLOAD_CAP_NOTE = "in the file and bound as"
 #: The determinism verdict is per path, not one assertion written twice.  Measured
-#: (docs/review/w3_merged_gate.md 4.2, and this tree's first gate run): three renders of one session
+#: (section 4.2 of the retired round-3 merged-gate record, and this tree's first gate run): three renders of one session
 #: in one process and two in separate processes wrote the same 101 590 bytes with the same sha256,
 #: and the frame statistics repeated exactly.  A desktop grab of the same state does **not**: two
 #: runs differed at 88 px on ``02_viewport_after_load`` and 288 px on
@@ -689,8 +701,10 @@ GEOMETRY_MIN_SHARE_OF_FRAME = 0.02
 #: How many nodes the wide frame asks the outliner for.  Not a guess at a budget: the same adapter
 #: (RTX 4060 Laptop, Vulkan) uploads tier A's first 100 nodes as 935 MB of device buffers, already
 #: evicting inside the geometry cache's own 1024 MB at 200 nodes, and refuses 300 outright with
-#: ``wgpuDeviceCreateBuffer ... Not enough memory left`` -- and a refusal is terminal for the rest of
-#: that session (``cache/l7_vram_forensic.py``, ``cache/l7_vram_recover.py``).  96 nodes is one
+#: ``wgpuDeviceCreateBuffer ... Not enough memory left``.  A refusal of that size is also not free
+#: afterwards: measured this tree, the refused sweep left the device tight enough that the next
+#: multi-megabyte upload in the same session was refused too, even though the session itself kept
+#: answering (the full-selection case of tests/test_cli_vram_pressure.py).  96 nodes is one
 #: ladder step below the measured acceptance of the largest asset, so the probe that needs many voxel
 #: ranges gets them without ending the run.  The whole-asset cascade is deliberately not asked for:
 #: reviewer1's dispute is about the cull's *standard*, and a standard that wedges the device cannot be
@@ -765,9 +779,8 @@ FRAME_METRIC_LENS = (
 #: pictures this build takes is 173 600 samples of a 2240x1239 grab (6.26 per cent of it),
 #: 109 430 of a 1411x1239 viewport grab and 196 000 of a 2240x1400 window grab.  What the
 #: grid is allowed to claim was measured by calling :func:`compare_images` twice on one pair,
-#: once with numpy and once with the import blocked -- ``py -X utf8 cache/w3_stride_probe.py
-#: tools/pixel_baseline/03_selection_single_viewport.png
-#: cache/w3_va3/A/12_03_selection_single_viewport.png`` -- and on the two drifts this round
+#: once with numpy and once with the import blocked -- the wave-3 stride probe over the committed
+#: ``03_selection_single_viewport`` archive against a run grab of the same state -- and on the two drifts this round
 #: reports it reads 2.7247 against 2.7113 mean and 3.4990 against 3.4853 per cent shifted for
 #: the selection viewport, 0.7490 against 0.7254 and 0.7113 against 0.6606 per cent for the
 #: outliner.  So a grid pass finds a drift of this size and states its magnitude to about
@@ -1425,7 +1438,8 @@ def _sha256_file(path: str) -> str:
     """The whole-file digest, or ``""`` when the file is not there to be read.
 
     The gate needs this in exactly one place and for one reason: a CLI frame of one state, rendered
-    twice, is byte reproducible (docs/review/w3_merged_gate.md 4.2 measured three renders in one
+    twice, is byte reproducible (section 4.2 of the retired round-3 merged-gate record measured three
+    renders in one
     process and two in separate processes all at the same 101 590 bytes and the same sha256), so on
     that path the digest *is* the determinism answer, and it is cheaper than a second pixel pass.  A
     desktop grab is not, which is why :meth:`Capture.regrab_proof` refuses to use this function as
@@ -1903,8 +1917,8 @@ class Capture:
         # The GPU gate lane, a sibling of the baseline block rather than a field inside it: a reader
         # of one manifest should be able to see what was *signed off* next to what was tolerated, and
         # :meth:`Capture.step_gate_frames` writes device facts, asset identity and per stage evidence
-        # that no pixel comparison produces.  The shape is the one docs/review/w3_merged_gate.md 4.3
-        # specifies.
+        # that no pixel comparison produces.  The shape is the one section 4.3 of the retired
+        # round-3 merged-gate record specifies.
         self.manifest["gpu_gate"] = {
             "required": False, "reason": "the gate lane has not run",
             "device": {}, "asset": {}, "stages": {},
@@ -1916,7 +1930,8 @@ class Capture:
             "ceilings": {"warm_ms": GATE_MAX_WARM_MS, "warm_gpu_ms": GATE_MAX_WARM_GPU_MS,
                          "geometry_hard_cap": "metrics()[geometry_max_bytes], read at the lane",
                          "geometry_report_line": GATE_MAX_LIVE_GEOMETRY_BYTES,
-                         "geometry_line_is": "the 75 per cent line of docs/review/w3_gate.md 3.4, "
+                         "geometry_line_is": "the 75 per cent line of section 3.4 of the retired "
+                                             "round-3 gate record, "
                                              "named in a note when crossed; the run is gated on "
                                              "zero evictions and the shipped cap"},
             "refusals": [], "stub_frames": [], "signed_off": False,
@@ -2034,7 +2049,8 @@ class Capture:
         # HUD, and a frame-time row that *must* differ between two grabs of one state because it
         # prints a measurement.  Byte identity is therefore false here by construction -- reviewer2
         # measured 88 and 288 differing pixels on two runs of one build, all inside the masked band
-        # (docs/review/w3_merged_gate.md 4.2) -- and the verdict is the pixel comparison over
+        # (section 4.2 of the retired round-3 merged-gate record) -- and the verdict is the pixel
+        # comparison over
         # everything outside it.  The digests go into the record as information, never as the gate:
         # the CLI frames of :meth:`Capture.step_gate_frames` are the path where a digest is the
         # answer.
@@ -2425,7 +2441,7 @@ class Capture:
             "ceiling_shift_ratio": DESKTOP_SIGNOFF_MAX_SHIFT_RATIO,
             "frame_time_band_excluded": band, "off_path": offpath,
             "calibrated_by": "the desktop sets named under DESKTOP_SIGNOFF_MAX_MEAN_ABS, read back "
-                             "with py -X utf8 docs/review/gen_gpu_evidence.py --stats"}
+                             "from their run manifests; the collecting script is retired"}
         if not measured:
             unexercised = ("this run measured no re-grab pair, so the desktop ceiling was not "
                            "exercised (pairs come from steps %s; the CLI path's digest gate is step "
@@ -4176,14 +4192,14 @@ class Capture:
                       type(view).__name__ if view is not None else "",
                       summary["outline_rows"], summary["bundle_rows"]))
         # ``_bundle_from_rows`` is the fallback that sweeps ``node_info`` one node at a time.
-        # Both paths were timed in one process, best of three reads each -- ``py -X utf8
-        # cache/w3_sweep_probe.py`` -- with the rows taken from the container's own counts
-        # (``cache/w3_numbers/constants.json``).  Before this branch merged main the sweep cost
+        # Both paths were timed in one process, best of three reads each, by the wave-3 sweep
+        # probe (retired with that working set), with the rows taken from the container's own
+        # counts of the bake archived then.  Before this branch merged main the sweep cost
         # 160.81 ms on tier A's 2 361 rows, 108.83 on B's 1 573, 84.07 on C's 1 235 and 17.58 on D's
         # 291, which was 33 to 47 times the projection read of the same tree (3.42 / 2.54 / 2.30 /
         # 0.53 ms).  On the merged tree the same probe reads 242.39 / 186.01 / 111.84 / 24.50 ms
         # against a projection read of 3.96 / 5.23 / 2.34 / 0.48 ms -- 36 to 61 times, and 84-118 us
-        # per row instead of 60-68 (``cache/w3_sweep_probe_merged.txt``).  So the fallback this step
+        # per row instead of 60-68 (recorded in the retired wave-3 working set).  So the fallback this step
         # refuses is not getting cheaper, and the ratio ruling 10.36 deleted the graph over is now
         # about half again worse than the day it was measured here.  This step's own single cold read
         # is slower still than the warm best-of-three (14.48 / 8.95 / 7.97 / 1.93 ms in the
@@ -4200,9 +4216,9 @@ class Capture:
                    and not summary["bundle_note"]
                    and summary["bundle_rows"] == summary["outline_rows"],
                    "source %r, note %r: %d rows read in %.2f ms into %d model rows.  The "
-                   "node-by-node sweep this replaces costs 24.5-242.4 ms on the four current "
-                   "assets (84-118 us per row against 0.5-5.2 ms for this read, "
-                   "cache/w3_sweep_probe.py; CONTRACT.md 10.32, 10.36), and falling back to it "
+                   "node-by-node sweep this replaces cost 24.5-242.4 ms on the shipped assets as "
+                   "baked at wave 3 (84-118 us per row against 0.5-5.2 ms for this read, "
+                   "the retired wave-3 sweep probe; CONTRACT.md 10.32, 10.36), and falling back to it "
                    "is only acceptable with a note saying so"
                    % (summary["bundle_source"], summary["bundle_note"],
                       summary["bundle_rows"], summary["bundle_read_ms"],
@@ -7062,7 +7078,8 @@ class Capture:
         # 345 716 068 -- because the wide frame step has already made these representations
         # resident.  It is not a law of the lane: run it with fewer steps before it (``--only
         # 01,02,12``, cache/w5_smoke/A6) and tier A's 64-node recipe costs 573 156 624 resident
-        # bytes from a cold cache, which is the figure docs/review/w3_gate.md 3.4 measured.  What the
+        # bytes from a cold cache, which is the figure section 3.4 of the retired round-3 gate
+        # record measured.  What the
         # pair proves either way is the eviction counter: 0 at both reads.
         gate["geometry"] = {"before": live_before, "after": live, "cap": cap,
                             "evictions_before": evict_before, "evictions_after": evictions,
@@ -7088,8 +7105,9 @@ class Capture:
                 # the level is this tool's draw set rather than a product regression -- but the
                 # sentence says which of the two it found, because that is the part worth reading.
                 self.note("gpu gate: %d bytes resident at the end of the lane is %.1f per cent of "
-                          "the shipped geometry cap, past the 75 per cent line of docs/review/"
-                          "w3_gate.md 3.4; this lane added %r bytes of it and evicted %r, so the "
+                          "the shipped geometry cap, past the 75 per cent line of section 3.4 of "
+                          "the retired round-3 gate "
+                          "record; this lane added %r bytes of it and evicted %r, so the "
                           "level is %s and the line is a ruling question about the acceptance draw "
                           "set rather than a product failure"
                           % (live, fraction, gate["geometry"]["delta"], evictions,
