@@ -15,7 +15,7 @@ walks, representation lists, representation space rules, instance transforms and
 geometry decode (bricks, octahedral normals, tangents, RGBA8 colors, quantized
 UVs). Only the standard library and numpy are used; no Qt, no wgpu.
 
-Format 4 only. The container layout here is re-derived field by field from
+Format 5 only. The container layout here is re-derived field by field from
 ``ARP/Source/AssemblyTree/Builder/AssemblyTreeResources.cpp`` (``struct FileHeader``
 with its ``static_assert(sizeof(FileHeader) == 168)``, the ``kElementSizes`` table and
 ``FormatVersion`` in ``AssemblyTreeDefinitions.h``), and it is deliberately spelled as a
@@ -25,11 +25,20 @@ the two implementations agree only if the layout really is what the builder writ
 header tiling is asserted at import (see ``HEADER_TILING``), which is the oracle's side of
 the same ``static_assert``.
 
-Two v4 facts are semantic rather than arithmetical, and both are stated where they are
-used: ``PackedInstance`` no longer carries a ``part_index`` (the record is 52 bytes, the
-transform rows and the max scale), and a node's ``voxel_index_offset`` range is stored
-**fine to coarse**, LOD0 first, where format 3 stored it coarse to fine. The viewer order
-is that same stored order (ruling D), so :meth:`FallbackResource.representations` walks the
+Three v5 facts are semantic rather than arithmetical, and each is stated where it is used.
+A representation row says what it is with a plain ``type`` enum -- 0 for a mesh, 1 for
+voxels -- and not with one bit of a flag word, so nothing here masks that field. Mesh
+vertices and voxels share the eleventh array and one record layout, so a row's
+``attribute_offset`` and ``attribute_stride`` answer for both kinds and there is one stream
+base to find rather than two. ``PackedBrick``'s ``vertexOffset`` counts from the
+representation's own first voxel, which is why the first brick of every voxel representation
+in a written file starts at 0; the record index into the shared stream is that offset plus
+the row's own base. The header itself is unchanged through ``counts``: the table lost its
+twelfth entry, so the block ends at 164 and the struct's last four bytes hold nothing this
+reader reads.
+
+A node's ``voxel_index_offset`` range is stored **fine to coarse**, LOD0 first. The viewer
+order is that same stored order (ruling D), so :meth:`FallbackResource.representations` walks the
 span as the container wrote it and adds no sort, exactly as ``core.model.HierarchyIndex``
 does; a reader that sorts the errors invents an order the file never stated and cannot
 recover a stored tie.
@@ -47,15 +56,20 @@ import numpy as np
 MAGIC = b"ATRE"
 HEADER_SIZE = 168
 CONTAINER_VERSION = 2
-#: Format 3 is retired: the builder writes 4 and nothing in this repository reads an
-#: older container (the v3 assets under ``assets/yoshino_cherry_01/2026.6.5`` exist to
-#: prove a reader refuses them, not to be supported). Spelled out as a tuple with the
-#: number in it because the refusal message quotes the accepted set.
-SUPPORTED_FORMAT_VERSIONS = (4,)
+#: The one format version this build reads, spelled as a tuple because the refusal message
+#: quotes the accepted set. A container of any other version gets that one generic sentence:
+#: there is no second path here for an older layout and no older-format wording to tell apart.
+SUPPORTED_FORMAT_VERSIONS = (5,)
 FLAG_COMPRESSED = 1
 FLAG_KNOWN_BITS = FLAG_COMPRESSED
 INVALID_INDEX = 0xFFFFFFFF
-MAX_ARRAYS = 12
+MAX_ARRAYS = 11
+
+#: ``PackedRepresentation::type`` in ``AssemblyTreeDefinitions.h`` through the builder's
+#: ``PackedRepresentation``: an ordinary enum, so a row is one kind and nothing masks bits
+#: out of this field to decide it.
+REPRESENTATION_TYPE_MESH = 0
+REPRESENTATION_TYPE_VOXEL = 1
 
 #: The header rules ``core.container.Header.validate`` enforces on the fields this
 #: reader used to take on trust, restated with the numbers spelled out for the same
@@ -71,8 +85,11 @@ MAX_MATERIAL_NAME_BLOB = 1 << 24
 #: (ARRAY_NAMES and ARRAY_ELEMENT_SIZES live there too): an oracle that reuses the
 #: production table cannot disagree with it, and the point of this file is to read the
 #: header twice. FallbackParityTest asserts the two tables still say the same thing.
-#: The twelve counts are read in this order and the payload is a concatenation of the
-#: twelve arrays in it, per ``kArrayIndex`` in the builder.
+#: The eleven counts are read in this order and the payload is a concatenation of the
+#: eleven arrays in it, which is the order ``serialize`` appends them and ``kElementSizes``
+#: is indexed in ``AssemblyTreeResources.cpp``. ``attributes`` is one byte blob shared by
+#: mesh vertices and voxels: the two streams this replaced were merged, so there is one
+#: array after ``bricks`` and not two.
 ARRAY_NAMES = (
     "material_names",
     "instances",
@@ -83,20 +100,21 @@ ARRAY_NAMES = (
     "decode_infos",
     "mesh_positions",
     "mesh_indices",
-    "mesh_attributes",
     "bricks",
-    "voxel_attributes",
+    "attributes",
 )
 #: ``kElementSizes`` in ``AssemblyTreeResources.cpp``: 1, sizeof(PackedInstance) == 52,
-#: sizeof(PackedNode) == 76, 4, sizeof(PackedCluster) == 64, 12, 64, 12, 4, 1,
-#: sizeof(PackedBrick) == 20, 1. Instance 56 -> 52 is the format 4 change: the record
-#: dropped ``part_index``, so a placement is a transform and a scale and nothing else.
-ELEMENT_SIZES = (1, 52, 76, 4, 64, 12, 64, 12, 4, 1, 20, 1)
+#: sizeof(PackedNode) == 76, 4, sizeof(PackedRepresentation) == 56,
+#: sizeof(PackedMaterialRange) == 12, sizeof(PackedDecodeInfo) == 64, sizeof(float3) == 12,
+#: sizeof(uint32_t) == 4, sizeof(PackedBrick) == 20, 1. The representation record is 56 and
+#: not 64: it carries one ``type`` where the wider record carried a flag word and two
+#: attribute-stream fields, because there is one stream and one layout for both kinds.
+ELEMENT_SIZES = (1, 52, 76, 4, 56, 12, 64, 12, 4, 20, 1)
 
 #: ``(name, struct code, byte offset)`` for each header scalar, in header order. The
-#: two 64 bit fields sit at 16 and 24 and the ``char[64] builder_version`` and the
-#: ``max_cluster_bricks`` u32 that format 3 had at 32 and 116 are gone, which is why
-#: everything from ``num_rays`` on shifted down and the header ended at 168 bytes.
+#: two 64 bit fields sit at 16 and 24, ``numMaterials`` follows the bounds block at 116,
+#: and the eleven counts of the array table start at 120; ``static_assert(sizeof(FileHeader)
+#: == 168)`` leaves the last four bytes with no named field in the builder struct.
 HEADER_SCALARS = (
     ("container_version", "<I", 4),
     ("format_version", "<I", 8),
@@ -126,10 +144,15 @@ COUNTS_OFFSET = 120
 _COUNT_SIZE = 4
 
 #: Every byte of the header, as ``(name, offset, size)``, including the magic and the
-#: twelve counts. ``struct FileHeader`` has no padding, so these have to tile ``[0,
+#: eleven counts. ``struct FileHeader`` has no padding, so these have to tile ``[0,
 #: HEADER_SIZE)`` exactly: a gap or an overlap here means this table and the builder
 #: struct disagree even when every single field offset was copied correctly, which is
-#: the mistake a per field assert cannot catch.
+#: the mistake a per field assert cannot catch. The four bytes after the count block are
+#: the struct's own tail -- ``counts[kArrayCount]`` ends at 164 and the assert says 168 --
+#: and they are tiled here so the tiling stays honest about it. They are never read and
+#: never validated: a writer is free to leave them as anything, and refusing a value this
+#: format assigns them no meaning would be the reader inventing a rule.
+UNCOUNTED_TAIL_BYTES = 4
 HEADER_TILING = (
     ("magic", 0, 4),
     ("container_version", 4, 4),
@@ -152,7 +175,8 @@ HEADER_TILING = (
     ("mesh_bounds_max", 88, 12),
     ("mesh_sphere", 100, 16),
     ("num_materials", 116, 4),
-    ("counts", 120, 48),
+    ("counts", 120, _COUNT_SIZE * MAX_ARRAYS),
+    ("unused_tail", 164, UNCOUNTED_TAIL_BYTES),
 )
 
 
@@ -186,16 +210,27 @@ def _assert_layout() -> None:
                 "header layout: %s is read at offset %d width %d, the tiling says %r"
                 % (name, offset, width, named)
             )
-    if struct.calcsize("<12I") != _COUNT_SIZE * MAX_ARRAYS:
-        raise AtreeFormatError("header layout: the count block is not 12 u32")
-    if HEADER_TILING[-1][1] + HEADER_TILING[-1][2] != COUNTS_OFFSET + _COUNT_SIZE * MAX_ARRAYS:
-        raise AtreeFormatError("header layout: the count block does not end the header")
+    if struct.calcsize("<%dI" % MAX_ARRAYS) != _COUNT_SIZE * MAX_ARRAYS:
+        raise AtreeFormatError(
+            "header layout: the count block is not %d u32" % MAX_ARRAYS
+        )
+    # The unread tail is all that stands between the last count and the end of the struct, so
+    # a table that drops it or stretches it disagrees with the builder's ``static_assert`` even
+    # though every named field still lands where the header says.
+    tail = HEADER_TILING[-1]
+    if tail[0] != "unused_tail" or tail[1] != COUNTS_OFFSET + _COUNT_SIZE * MAX_ARRAYS:
+        raise AtreeFormatError("header layout: the count block does not end where the tail begins")
+    if tail[2] != UNCOUNTED_TAIL_BYTES:
+        raise AtreeFormatError(
+            "header layout: the unread tail is %d bytes, the builder leaves %d"
+            % (tail[2], UNCOUNTED_TAIL_BYTES)
+        )
 
 
 #: Element records of the payload arrays, restated from the builder structs:
-#: ``PackedInstance`` (52: ``transform[3][4]`` then ``maxScale``, no ``part_index``),
-#: ``PackedNode`` (76), ``PackedCluster`` (64), ``PackedMaterialRange`` (12),
-#: ``PackedDecodeInfo`` (64), ``PackedBrick`` (20).
+#: ``PackedInstance`` (52: ``transform[3][4]`` then ``maxScale``), ``PackedNode`` (76),
+#: ``PackedRepresentation`` (56), ``PackedMaterialRange`` (12), ``PackedDecodeInfo`` (64),
+#: ``PackedBrick`` (20).
 INSTANCE_DTYPE = np.dtype([("transform", "<f4", (3, 4)), ("max_scale", "<f4")])
 NODE_DTYPE = np.dtype(
     [
@@ -213,14 +248,20 @@ NODE_DTYPE = np.dtype(
         ("instance_index", "<u4"),
         ("mesh_representation_index", "<u4"),
         # ``voxelIndexOffset``/``voxelIndexCount``: the node's voxel levels in the
-        # shared index array, stored fine to coarse (LOD0 first) in format 4.
+        # shared index array, stored fine to coarse (LOD0 first).
         ("voxel_index_offset", "<u4"),
         ("voxel_index_count", "<u4"),
     ]
 )
+#: ``PackedRepresentation`` (``AssemblyTreeResources.h`` with its
+#: ``static_assert(sizeof(PackedRepresentation) == 56)``): one mesh or one voxel LOD level,
+#: fourteen explicit 32 bit fields and one float. ``type`` is the kind -- 0 mesh, 1 voxel --
+#: an ordinary enum rather than a bit to mask. The mesh group is zero for a voxel row and the
+#: voxel group zero for a mesh row, and ``attribute_offset``/``attribute_stride`` place the
+#: row's records in the one shared ``attributes`` array for both kinds.
 REPRESENTATION_DTYPE = np.dtype(
     [
-        ("flags", "<u4"),
+        ("type", "<u4"),
         ("lod_error", "<f4"),
         ("decode_info_index", "<u4"),
         ("first_material_range", "<u4"),
@@ -229,13 +270,11 @@ REPRESENTATION_DTYPE = np.dtype(
         ("position_offset", "<u4"),
         ("num_tris", "<u4"),
         ("index_offset", "<u4"),
-        ("attribute_offset", "<u4"),
-        ("attribute_stride", "<u4"),
         ("num_voxels", "<u4"),
         ("brick_offset", "<u4"),
         ("num_bricks", "<u4"),
-        ("voxel_attribute_offset", "<u4"),
-        ("voxel_attribute_stride", "<u4"),
+        ("attribute_offset", "<u4"),
+        ("attribute_stride", "<u4"),
     ]
 )
 MATERIAL_RANGE_DTYPE = np.dtype(
@@ -247,6 +286,13 @@ DECODE_INFO_DTYPE = np.dtype(
 BRICK_DTYPE = np.dtype(
     [("voxel_mask", "<u4", (2,)), ("position_and_max", "<u4", (2,)), ("vertex_offset", "<u4")]
 )
+#: ``PackedBrick`` keeps its bit layout: ``voxelMask`` is the 64 bit occupancy mask
+#: bit-reversed per word, ``[0]`` holding slots 63..32 and ``[1]`` slots 31..0, and
+#: ``positionAndMax`` is UE's ``PositionAndBrickMax`` -- max x, y, z minus one in two bits
+#: each, then x, y, z in 19 signed bits. What changed is what ``vertexOffset`` counts: it is
+#: the index of the brick's first voxel **relative to the representation's own first voxel**,
+#: so it is 0 for the first brick of every voxel representation, and the position in the
+#: shared attribute stream is the row's base plus this number.
 
 _RECORD_DTYPES = {
     "instances": INSTANCE_DTYPE,
@@ -261,7 +307,7 @@ _RECORD_DTYPES = {
 def _assert_tables() -> None:
     """The record widths have to be the widths ``ELEMENT_SIZES`` claims."""
     if len(ARRAY_NAMES) != MAX_ARRAYS or len(ELEMENT_SIZES) != MAX_ARRAYS:
-        raise AtreeFormatError("the array table is not twelve entries long")
+        raise AtreeFormatError("the array table is not eleven entries long")
     if len(set(ARRAY_NAMES)) != MAX_ARRAYS:
         raise AtreeFormatError("the array table names an array twice")
     for name, width in _RECORD_DTYPES.items():
@@ -276,7 +322,7 @@ def _assert_tables() -> None:
     if ELEMENT_SIZES[ARRAY_NAMES.index("mesh_positions")] != 12:
         raise AtreeFormatError("mesh positions are not three floats per entry")
     for index, name in enumerate(ARRAY_NAMES):
-        if name in ("material_names", "mesh_attributes", "voxel_attributes"):
+        if name in ("material_names", "attributes"):
             if ELEMENT_SIZES[index] != 1:
                 raise AtreeFormatError("byte array %s is not one byte per element" % name)
 
@@ -462,8 +508,8 @@ def _decode_cstring(blob: bytes) -> str:
     through :func:`_single_line_ascii`, which drops every byte outside printable ASCII, so
     a header string can never put a newline or a U+FFFD into the one line CLI envelope.
     The field is normalized rather than refused: an unusable value reads back as the empty
-    string, which is what the summary says for an unset field either way. Format 4 deleted
-    the only field that used it (``builder_version``), so nothing in this module calls it
+    string, which is what the summary says for an unset field either way. The 168 byte header
+    of the format this reader takes is every byte numeric, so nothing in this module calls it
     any more; it stays because ``FallbackTextDecodingTest`` in ``tests/test_core_format.py``
     pins the two readers to one normalization, and it goes when that pin does.
     """
@@ -730,11 +776,11 @@ class FallbackResource(object):
         self.uv_bits = int(self.uv_bits)
         self.num_tex_coords = int(self.num_tex_coords)
         self.num_materials = int(self.num_materials)
-        # The gate the whole v4 migration rests on. Format 3 files still exist on disk
-        # (assets/yoshino_cherry_01/2026.6.5), and reading one with these offsets would
-        # answer with numbers off the wrong bytes rather than an error, so the version is
-        # refused by name before a single payload field is interpreted. The message quotes
-        # both numbers the way ``core.container.Header.validate`` does.
+        # The gate every other rule in this file depends on. A container of another format
+        # version shares these offsets with nothing this reader knows, and reading one with
+        # them would answer with numbers off the wrong bytes rather than an error, so the
+        # version is refused by name before a single payload field is interpreted. The message
+        # quotes both numbers the way ``core.container.Header.validate`` does.
         if self.container_version != CONTAINER_VERSION:
             raise AtreeFormatError(
                 "container version %d is not supported, expected %d"
@@ -789,7 +835,7 @@ class FallbackResource(object):
         self.bounds_min = self.mesh_bounds_min
         self.bounds_max = self.mesh_bounds_max
         self.lod_sphere = self.mesh_sphere
-        counts = [int(c) for c in struct.unpack_from("<12I", header, COUNTS_OFFSET)]
+        counts = [int(c) for c in struct.unpack_from("<%dI" % MAX_ARRAYS, header, COUNTS_OFFSET)]
         self.counts = dict(zip(ARRAY_NAMES, counts))
         # Both material limits are the core reader's, for the core reader's reasons: a
         # name count the byte blob cannot hold walks off the end of it into the next array,
@@ -876,8 +922,8 @@ class FallbackResource(object):
             views[name] = (cursor, count)
             cursor += count * size
         self._views = views
-        # 168 byte header, the counts, and no tail pad: format 3's last u32 is gone, so a
-        # reader that still skipped it would start the payload four bytes late.
+        # 168 byte header and no payload pad: the four unread bytes are inside the header, so
+        # a reader that skipped past the count block into them would start the payload late.
         self.material_names = self._read_material_names(raw, views["material_names"][0], counts[0], self.num_materials)
         self._check_hierarchy()
 
@@ -886,18 +932,15 @@ class FallbackResource(object):
         return (self.flags & FLAG_COMPRESSED) != 0
 
     @property
-    def mesh_attribute_stride(self) -> int:
-        """Bytes per mesh vertex: normal, optional tangent, optional color, UVs."""
-        return (
-            4
-            + (4 if self.has_tangents else 0)
-            + (4 if self.has_vertex_colors else 0)
-            + 4 * self.num_tex_coords
-        )
+    def attribute_stride(self) -> int:
+        """Bytes per record of the one shared attribute stream: normal, optional tangent,
+        color, UVs.
 
-    @property
-    def voxel_attribute_stride(self) -> int:
-        """Bytes per voxel: normal, optional tangent, always a color, UVs."""
+        ``Resources::getAttributeStride`` in the builder. The color term is unconditional:
+        ``appendColor`` runs for every record of either kind, so a header that reports no vertex
+        colors still pays four bytes per vertex for the field, which is why the shipped tiers
+        read 12 here with ``ntc=1``, ``tan=0`` and ``vc=0``.
+        """
         return 4 + (4 if self.has_tangents else 0) + 4 + 4 * self.num_tex_coords
 
     def _slice(self, name: str) -> np.ndarray:
@@ -969,12 +1012,13 @@ class FallbackResource(object):
         return self._array("bricks", BRICK_DTYPE)
 
     @property
-    def mesh_attributes(self) -> np.ndarray:
-        return self._array("mesh_attributes", np.dtype("u1"))
+    def attributes(self) -> np.ndarray:
+        """The one byte stream the mesh vertices and the voxels share.
 
-    @property
-    def voxel_attributes(self) -> np.ndarray:
-        return self._array("voxel_attributes", np.dtype("u1"))
+        Format 5's eleventh array: a row's ``attribute_offset`` is a byte position in this blob
+        for either kind, so a decode finds one base rather than the two it used to keep.
+        """
+        return self._array("attributes", np.dtype("u1"))
 
     def _lod_error_byte(self, representation: int) -> int:
         """Payload byte of one representation's ``lod_error`` field.
@@ -1062,18 +1106,18 @@ class FallbackResource(object):
     def _check_voxel_spans(self, nodes: np.ndarray) -> None:
         """Tree stages 3 and 4: span bounds against the array length, then the LOD step.
 
-        Format 4 writes a node's voxel levels fine to coarse, so ``lod_error`` may stay level
+        The container writes a node's voxel levels fine to coarse, so ``lod_error`` may stay level
         along a span but may never fall: a fall means two rows of one span came from two
         different orderings, and the stored position is what the LOD number in
         :meth:`representations` reports, so no reader may recover those LOD indices afterwards.
 
         The level step is therefore ordinary data, which is why the test below refuses ``<`` and
-        not ``<=``: the four shipped tiers hold 95 equal steps, 94 of tier A's 1181 multi level
-        nodes and 1 of tier B's 787, each one the last step of its span, and none in tier C's
-        618 or tier D's 146 (``docs/CONTRACT.md`` 10.82, measured keys ``ties_coarse_end`` and
-        ``decreasing_spans`` of ``docs/order_impact.md``).  ``py tools/_ladder_scan.py --gate``
-        walks the same spans through both readers: 2361 + 1573 + 1235 + 291 = 5460 shipped nodes,
-        no span that decreases, no ladder the two readers disagree on.
+        not ``<=``: contract 10.82 rules a tie legal rather than corrupt. Measured on the four
+        shipped tiers as they stand -- 2367 + 1579 + 1240 + 296 = 5482 nodes, every one of them
+        with a span, 1181 + 787 + 618 + 146 of them multi level -- the walk finds no step that
+        falls and, in this bake, none that ties either, so the lenient half of the rule is a
+        ruling and not an observation. ``py tools/_ladder_scan.py --gate`` walks the same spans
+        through both readers.
         """
         total = int(nodes.shape[0])
         if total == 0:
@@ -1123,7 +1167,7 @@ class FallbackResource(object):
         2. the edges spell one pre-order tree, root first, every node reached once;
         3. a node's voxel span fits the index array it indexes
            (:meth:`_check_voxel_spans`);
-        4. ``lod_error`` never falls along one span, ties included;
+        4. ``lod_error`` never falls along one span, and a tie there is legal (contract 10.82);
         5. the reference pass: a representation naming a decode info row that does not exist, a
            node naming an instance or a mesh representation past its table, a span naming a
            representation past the representation table, and a representation claimed by both a
@@ -1287,7 +1331,7 @@ class FallbackResource(object):
         return None if value == INVALID_INDEX else value
 
     def node_voxel_representations(self, node: int) -> List[int]:
-        """The node's voxel levels in **stored** order, which format 4 writes fine to coarse.
+        """The node's voxel levels in **stored** order, which the container writes fine to coarse.
 
         It is also the display order: :meth:`representations` emits this span unchanged and
         appends the node's mesh after it. The span itself is refused rather than clipped, the
@@ -1322,11 +1366,11 @@ class FallbackResource(object):
     def representation_owner_instance(self, representation: int) -> Optional[int]:
         """The instance of the leaf that owns ``representation`` as its mesh, else ``None``.
 
-        Format 4 removed ``part_index`` from ``PackedInstance``, so an owning placement is the
-        only ownership the container still states: a voxel level belongs to its node's space,
-        not to a source surface, and the production answer is ``mesh_owner_instance``, which is set for
-        mesh representations alone. Matching that is the point; the old scan that also answered for a
-        leaf's voxel representations was a second, different rule.
+        ``PackedInstance`` is a transform and a max scale and nothing else, so an owning placement
+        is the only ownership the container still states: a voxel level belongs to its node's
+        space, not to a source surface, and the production answer is ``mesh_owner_instance``,
+        which is set for mesh representations alone. Matching that is the point; the old scan that
+        also answered for a leaf's voxel representations was a second, different rule.
         """
         index = self._check_representation(representation)
         owner = int(self._representation_owner_instance.get(index, -1))
@@ -1352,18 +1396,23 @@ class FallbackResource(object):
         return value
 
     def is_voxel_representation(self, representation: int) -> bool:
-        return (int(self.representation_rows[self._check_representation(representation)]["flags"]) & 1) != 0
+        # ``PackedRepresentation::type`` is an ordinary enum, not a bit field: a row is a voxel
+        # representation when it says so, and nothing here masks the column to find out.
+        return (
+            int(self.representation_rows[self._check_representation(representation)]["type"])
+            == REPRESENTATION_TYPE_VOXEL
+        )
 
     def representations(self, node: int) -> List[Dict[str, object]]:
         """The node's representations in the order the container stores them, then its mesh.
 
-        Format 4 writes a node's ``voxel_representation_indices`` span **fine to coarse**, so
+        The container writes a node's ``voxel_representation_indices`` span **fine to coarse**, so
         entry 0 is LOD 0, the finest voxel level, and the largest error is last. This reader is
         the independent reimplementation of that stored order, so it walks the span as it is and
         never sorts it, exactly as ``core.model.HierarchyIndex.representations`` does: the LOD
         number in the label is the stored position, and two levels may share a ``lod_error``, so
         no sort of the errors can recover which row was which. A sort here used to label the
-        coarsest level LOD 0, which made this reader and production disagree on 146 of D's 291
+        coarsest level LOD 0, which made this reader and production disagree on most of a tier's
         nodes and inverted the meaning of ``pick <label>`` for every asset.
 
         A leaf that owns a mesh gets that mesh appended after every voxel level, so the list is
@@ -1524,7 +1573,12 @@ class FallbackResource(object):
             tangents = np.concatenate([base, tw.reshape(-1, 1)], axis=1).astype(np.float32)
         colors = None
         color_slot = 8 if self.has_tangents else 4
-        if count and (self.has_vertex_colors or uv_start > color_slot):
+        # The color lane is there whether or not the header says the asset had vertex colors:
+        # ``getAttributeStride`` counts ``ColorBytes`` unconditionally and ``appendColor`` runs for
+        # every record, writing white where the source had none. So this reads the four bytes
+        # whenever a record exists, and ``has_vertex_colors`` stays what it is -- a fact about the
+        # source surface, not about whether the field is in the record.
+        if count:
             colors = records[:, color_slot : color_slot + 4].astype(np.float32) / np.float32(255.0)
         uv_sets: List[np.ndarray] = []
         bias = np.asarray(decode_info["uv_bias"], dtype=np.float32)
@@ -1558,10 +1612,10 @@ class FallbackResource(object):
         # stored zero into the header's own number and made the disagreement invisible.
         # ``core.resource._decode_mesh_representation`` checks the stride first for the same reason.
         stride = int(row["attribute_stride"])
-        want = self.mesh_attribute_stride
+        want = self.attribute_stride
         if stride != want:
             raise AtreeFormatError(
-                "representation %d declares a mesh attribute stride of %d, the header flags make it %d"
+                "representation %d declares an attribute stride of %d, the header flags make it %d"
                 % (representation, stride, want)
             )
         # Every range is checked against the array it indexes before it is sliced, which is
@@ -1581,7 +1635,9 @@ class FallbackResource(object):
             )
         positions = self.mesh_positions[start : start + count].astype(np.float32)
         indices = self.mesh_indices[index_start : index_start + tri_count * 3].astype(np.uint32)
-        stream = self.mesh_attributes
+        # One stream for both kinds: a mesh row's vertices sit in the same blob as every
+        # representation's voxels, so the base is the row's own ``attribute_offset``.
+        stream = self.attributes
         if count:
             if attr_start < 0 or attr_start + stride * count > stream.nbytes:
                 raise AtreeFormatError(
@@ -1687,34 +1743,33 @@ class FallbackResource(object):
         # on the wrong bytes and still decodes into plausible vectors (contract 10.71). The
         # old code wrote ``or`` here, which turned a stored zero into the header's own number
         # and made the disagreement invisible.
-        stride = int(row["voxel_attribute_stride"])
-        want = self.voxel_attribute_stride
+        stride = int(row["attribute_stride"])
+        want = self.attribute_stride
         if stride != want:
             raise AtreeFormatError(
-                "representation %d declares a voxel attribute stride of %d, the header flags make "
+                "representation %d declares an attribute stride of %d, the header flags make "
                 "it %d" % (representation, stride, want)
             )
-        attr_off = int(row["voxel_attribute_offset"])
+        attr_off = int(row["attribute_offset"])
         if attr_off % stride:
             raise AtreeFormatError(
                 "representation %d voxel attributes start at byte %d, mid record of a %d byte stride"
                 % (representation, attr_off, stride)
             )
         base = attr_off // stride
-        # ``vertex_offset`` is a global voxel record index, as the builder writes it, so the
-        # first brick of a representation starts on the representation's own attribute base. When it did not,
-        # this used to subtract the base from every record and hope the result was the local
-        # numbering: a repair that could go negative, and a negative index into ``gathered``
-        # reads from the end of the array, so a representation whose stream ran off one end answered
-        # with the attributes of a representation at the other. Now the disagreement is what it is --
-        # a file whose two tables do not describe each other -- and it is refused by name.
+        # ``vertex_offset`` counts from this representation's first voxel, as the builder writes
+        # it, so the first brick of a representation starts at 0 and the stream position of a
+        # voxel is the row's own base plus that number. A file whose first brick starts elsewhere
+        # has a brick table and an attribute range that do not describe each other, and anything
+        # short of refusing it -- subtracting a base, adding one -- is the reader inventing the
+        # numbering the container withheld.
         first = int(bricks["vertex_offset"][0]) if brick_count else 0
-        if first != base:
+        if first != 0:
             raise AtreeFormatError(
-                "representation %d starts at voxel %d but its attribute stream starts at %d"
-                % (representation, first, base)
+                "representation %d starts its bricks at voxel %d, a vertex offset counts from "
+                "the representation's own first voxel" % (representation, first)
             )
-        local = bricks["vertex_offset"].astype(np.int64) - base
+        local = bricks["vertex_offset"].astype(np.int64)
         if brick_count > 1:
             gaps = np.diff(local)
             wrong = np.flatnonzero(gaps != counts[:-1].astype(np.int64))
@@ -1741,11 +1796,10 @@ class FallbackResource(object):
         positions = (
             origin[brick_order].astype(np.float32) + offsets.astype(np.float32) + np.float32(0.5)
         ) * np.float32(lod)
-        # Global record indices, straight off the stored ``vertex_offset``, so the gather below
-        # indexes the whole stream the way the file lays it out rather than trusting the base
-        # this function just derived from the representation's own offset field.
-        record = bricks["vertex_offset"].astype(np.int64)[brick_order] + inner
-        all_attributes = self.voxel_attributes
+        # Representation relative record indices, plus the base this row's ``attribute_offset``
+        # puts them on, so the gather indexes the shared stream the way the file lays it out.
+        record = base + bricks["vertex_offset"].astype(np.int64)[brick_order] + inner
+        all_attributes = self.attributes
         limit = int(all_attributes.shape[0])
         if attr_off + total * stride > limit:
             raise AtreeFormatError(
@@ -1807,8 +1861,8 @@ class FallbackResource(object):
 
     def summary(self) -> Dict[str, object]:
         representation_rows = self.representation_rows
-        flags = representation_rows["flags"] if representation_rows.shape[0] else np.zeros(0, dtype="<u4")
-        is_voxel = (flags & 1) != 0
+        types = representation_rows["type"] if representation_rows.shape[0] else np.zeros(0, dtype="<u4")
+        is_voxel = types == REPRESENTATION_TYPE_VOXEL
         voxel_reps = int(np.count_nonzero(is_voxel)) if representation_rows.shape[0] else 0
         mesh_reps = int(representation_rows.shape[0]) - voxel_reps
         voxels = int(sum(int(v) for v in representation_rows["num_voxels"][is_voxel])) if representation_rows.shape[0] else 0
@@ -1817,12 +1871,9 @@ class FallbackResource(object):
         )
         instances = self.instances
         leaf_nodes = int(sum(1 for i in range(self.node_count()) if self.is_leaf(i)))
-        # ``builder_version`` and the instance source-surface column are gone because format 4
-        # deleted both fields: the
-        # header no longer carries a builder version string, and ``PackedInstance`` no longer
-        # carries ``part_index``, so a source-surface id list is no longer something a container states.
-        # The oracle invents neither; ``core.resource.summary`` has to drop them too, and the
-        # parity loops that read them belong to whoever migrates that key.
+        # There is no builder version key and no source-surface id list: the header carries no
+        # string field, and ``PackedInstance`` is a transform and a scale, so a per instance part
+        # id is not something a container states. The oracle invents neither.
         return {
             "path": self.path.replace("\\", "/"),
             "backend": "fallback",

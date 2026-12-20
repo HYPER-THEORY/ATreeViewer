@@ -86,7 +86,7 @@ WARMUP_JOIN_TIMEOUT_S = 5.0
 #: window is up.  A release that never comes has to stop costing the first frame.
 WARMUP_ARM_TIMEOUT_S = 2.0
 
-#: The space values a representation may carry, in the words the v4 contract uses.  The second
+#: The space values a representation may carry, in the words the format contract uses.  The second
 #: wave's ruling fixes the pair: the retired space value becomes ``"local"`` and ``"assembly"``
 #: is unchanged.  (NAMING 3.2/A09 offers ``"representation"`` for the same slot, so the pair is
 #: stated here as constants and in one place: whichever word the leader settles on, dev1's
@@ -146,7 +146,7 @@ _COLLABORATORS: Tuple[Tuple[str, str, str, str], ...] = (
     ("geometry", "atreeviewer.render.geometry", "RenderItem", "dev2"),
     ("renderer", "atreeviewer.render.renderer", "ViewerRenderer", "dev2"),
     ("offscreen", "atreeviewer.render.offscreen", "save_png", "dev2"),
-    # The LOD endpoints of one node's ladder.  Ruling D of the v4 wave: an .atree file stores
+    # The LOD endpoints of one node's ladder.  Ruling D: an .atree file stores
     # voxel levels fine to coarse (LOD0 finest) and appends the mesh after them, so which row
     # is coarsest is the reader's answer and never a position a caller may assume.  dev1 owns
     # the answer; the CLI asks for it.
@@ -508,7 +508,7 @@ def _voxel_endpoint(reps: Sequence[Any], coarsest: bool) -> Optional[Any]:
     :func:`~atreeviewer.core.model.finest_voxel` are not importable, which is the standalone
     and degraded-reader paths.  Two rules of ruling D are visible in the arithmetic: the
     comparison is strict, so a tie keeps the row the ladder lists first -- the smaller LOD
-    index, which is what v4's fine-to-coarse storage order makes the finest of the tied pair --
+    index, which is what the stored fine-to-coarse order makes the finest of the tied pair --
     and nothing here reads an index off either end of the list.
 
     It takes the rows :func:`_ladder_rows` produced, so every candidate states a kind and a
@@ -1204,7 +1204,7 @@ class HeadlessController(object):
         for key in (
             "container_version",
             "format_version",
-            # NAMING B15: no builder version.  The v4 header has no such field, so the CLI does
+            # NAMING B15: no builder version.  The header has no such field, so the CLI does
             # not ask for one and does not carry a key that can only ever be null.
             "flags",
             "compressed",
@@ -1227,8 +1227,8 @@ class HeadlessController(object):
         put("nodes", lambda: int(resource.node_count()))
         # NAMING B13: the summary counts the representation table three ways.  dev1 owns the
         # table (``representation_count``, ``is_voxel_representation`` and the row reader
-        # ``representation``), and the CLI reads only those: there is no attribute name a v4
-        # reader is required to publish for the whole table, so a per row read is the one door
+        # ``representation``), and the CLI reads only those: there is no attribute name a reader
+        # is required to publish for the whole table, so a per row read is the one door
         # that cannot be a second opinion about the layout.
         rep_total = None
         try:
@@ -1272,9 +1272,9 @@ class HeadlessController(object):
             if summed:
                 out["voxels"] = voxels
                 out["triangles"] = triangles
-        # NAMING B14 and 3.3: the retired inventory is deleted, not re-expressed.  v4 dropped the
-        # column it counted, so the question it answered -- how many distinct source surfaces does
-        # this asset instance -- is already ``mesh_representations``.  Where a caller needs the
+        # NAMING B14 and 3.3: the retired inventory is deleted, not re-expressed.  The format has
+        # no such column, so the question it once answered -- how many distinct source surfaces
+        # does this asset instance -- is already ``mesh_representations``.  Where a caller needs the
         # nodes that reference one row, the answer is ``representation_nodes``, published under a
         # plural node name, and never as a set of ids under a retired one.
         bricks = getattr(resource, "bricks", None)
@@ -1385,7 +1385,7 @@ class HeadlessController(object):
         table, and the span is the whole of the answer -- ``voxel_index_offset`` for
         ``voxel_index_count`` rows, in stored order -- so reading those two columns states the
         same fact instead of adding a second opinion.  Nothing here reaches for a retired
-        spelling: the fallback is the v4 column pair, not the old member name.
+        spelling: the fallback is the stored column pair, not the old member name.
         """
         getter = getattr(resource, "node_voxel_representations", None)
         if callable(getter):
@@ -1558,7 +1558,7 @@ class HeadlessController(object):
         # takes the two endpoints from dev1's helpers: a branch takes the coarsest voxel level,
         # a leaf that owns a mesh takes that mesh, anything else takes its finest voxel level.
         # Which row is coarsest or finest is an answer about ``lod_error`` values, never a place
-        # in the list, because v4 stores voxel levels fine to coarse and appends the mesh after
+        # in the list, because the file stores voxel levels fine to coarse and appends the mesh after
         # them, and because equal errors on adjacent levels are common (docs/order_impact.md).
         # tests/test_static_rules.py compares this branch against the owner's answer node by
         # node, so the copy cannot drift into a second opinion.
@@ -1600,7 +1600,7 @@ class HeadlessController(object):
         if ref is None:
             # ``representations`` already marked which row is this node's default, and that row
             # is the answer -- the alternative of taking an end of the list is exactly what
-            # ruling D forbids, because v4 stores fine to coarse and appends the mesh last.
+            # ruling D forbids, because the stored order runs fine to coarse with the mesh last.
             for rep in reps:
                 if rep.get("default"):
                     return rep
@@ -4312,10 +4312,9 @@ class HeadlessController(object):
         """One representation row, rebuilt from the names dev1 publishes (NAMING A74, B17).
 
         The row's own record answers the counts; the two ``owner_`` keys come from the node
-        table, because that is the only place v4 states who references a representation.  The
-        retired instance-table column is not consulted anywhere, and no fallback reads it: an
-        asset whose reader still answers ownership from an instance column is a v3 reader, and
-        this build refuses those files before a row is ever reached.
+        table, because that is the only place the format states who references a representation.
+        The instance table carries no ownership column, so nothing here consults one: the
+        version gate admits this format's rows and nothing else.
         """
         resource = self.require_resource()
         own = getattr(resource, "representation_summary", None)
@@ -4344,7 +4343,7 @@ class HeadlessController(object):
             "num_bricks": int(rec["num_bricks"]),
             "num_material_ranges": int(rec["num_material_ranges"]),
             "attribute_stride": int(rec["attribute_stride"]),
-            "voxel_attribute_stride": int(rec["voxel_attribute_stride"]),
+            "attribute_offset": int(rec["attribute_offset"]),
             "decode_info_index": int(rec["decode_info_index"]),
             "materials": [],
             "decoded": index in getattr(resource, "_geometry_cache", {}),

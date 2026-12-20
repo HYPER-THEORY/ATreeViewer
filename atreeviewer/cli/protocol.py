@@ -180,7 +180,7 @@ ENVELOPE_KEYS = ("ok", "cmd", "data", "ms", "err")
 #: their own names, while its one real reply-key witness is the channel row at
 #: ``atreeviewer/render/channels.py:627``.
 #: A ``None`` value is a key the rename deleted rather than moved: the value it carried has no
-#: column in a format 4 container (B07, B14) or no field in the fixed header (B15), whose size
+#: column in a format 5 container (B07, B14) or no field in the fixed header (B15), whose size
 #: and per field offsets are dev6's single source (``atreeviewer.core.container.HEADER_SIZE``
 #: and the derived ``HEADER_FIELD_OFFSETS``, cross-checked against ``DOCUMENTED_OFFSETS`` at
 #: import), so no reply in this build can answer it.  This module carries no offset of its
@@ -250,8 +250,8 @@ def retired_key_note(key: str) -> str:
     if current is None:
         return (
             "a reply may not carry the retired key '%s'; the column or header field that "
-            "answered it is gone from a v4 container, so no reply in this build carries "
-            "that value under any name" % key
+            "answered it is gone from the format this build reads, so no reply in this build "
+            "carries that value under any name" % key
         )
     return (
         "a reply may not carry the retired key '%s'; this build names it '%s' and reads "
