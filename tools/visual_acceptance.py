@@ -6489,6 +6489,15 @@ class Capture:
         # holding nothing but sky, which is how an empty picture passed this gate.  Colour buckets
         # stay as the flat clear colour tripwire, and ``nonblack_ratio`` stays in the record as the
         # dead canvas tripwire -- the two claims are different, and the check says which is which.
+        #
+        # On the shipped bake this check is green for tier D (0.240938 of the frame) and red for
+        # tier A (0.000248 with ``--allow-offscreen``, 0.0 with only steps 02 and 11 run), and the
+        # reason is in the table printed beside it: the draw set at this point is every node that
+        # stores, 2361 of them on tier A, and the device retires most of that before the frame
+        # reaches it (``draw_records`` 2, ``render_items`` 1 there against 582 and 294 on D).  That
+        # is the refusal 10.42 measures on the draw verb, arriving through the export door instead
+        # of the CLI one, so the tier A reading is a fact about the asset rather than a defect this
+        # lane hides.  The delivered flow runs the default asset, where it is green.
         buckets = int(entry.get("color_buckets") or 0)
         sampled = float(entry.get("nonblack_ratio") or 0.0)
         exported = self.geometry_evidence(entry.get("file") or target)
