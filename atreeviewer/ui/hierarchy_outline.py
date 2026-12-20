@@ -1850,7 +1850,7 @@ class HierarchyOutline(QTreeView):
         return self._after_draw(action, nodes, subtree, value, refusal)
 
     def draw_everything(self) -> Dict[str, Any]:
-        """Every root on the frame, which is the whole asset at its own level."""
+        """Every node that stores geometry on the frame, each at the level it carries."""
         value, refusal = draw_all_nodes(self._controller)
         return self._after_draw("draw all", [], False, value, refusal)
 

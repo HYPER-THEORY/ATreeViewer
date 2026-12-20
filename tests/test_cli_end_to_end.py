@@ -330,48 +330,46 @@ CONTROLLER_FACADE_NAMES = (
     "double_sided_gap",
 )
 
-# Ground truth for the shipped tier D container, format 4.
+# Ground truth for the shipped tier D container, format 5.
 #
 # Every value is derived from the bytes, not from what the viewer prints today, because the
 # product is repaired in parallel and a reader bug must not be able to move a pinned asset
-# fact. Three independent readings agree and each row names its own:
+# fact. Two independent readings agree and each row names its own:
 #
 #   * docs/FORMAT.md 2 -- the header field offsets, checked against
 #     ``C.DOCUMENTED_OFFSETS`` by the header walk in this class,
-#   * docs/FORMAT.md 3..7 -- the twelve payload arrays, their element sizes and the
+#   * docs/FORMAT.md 3..7 -- the eleven payload arrays, their element sizes and the
 #     brick occupancy mask, counted by ``cli/_fallback.py`` (a reader that shares no
-#     code with ``atreeviewer/core``),
-#   * cache/w3_numbers/constants.json -- the wave-3 stage-1 dump of those header words and
-#     row counts per tier, which ``py -X utf8 cache/w3_tests/probe.py [layout|owners] A B
-#     C D`` re-derives from the shipped files without importing the product.
+#     code with ``atreeviewer/core``).
+#
+# The words below were re-read from the file against the array table in
+# ``atreeviewer/core/container.py`` (``ARRAY_NAMES``, ``ARRAY_ELEMENT_SIZES``) for this checkout,
+# which is the route that keeps a stale number visible instead of inherited.
 #
 # Header words for tier D, read at their documented offsets: container_version 2,
-# format_version 4, flags 1, payload_size 8734432, voxel_materials_mask 0x3,
+# format_version 5, flags 1, payload_size 8179312, voxel_materials_mask 0x3, num_rays 64,
+# separable 0, voxel_ndf 1, voxel_opacity 0, normal_precision -1, normal_bits 8, uv_bits 16,
 # num_tex_coords 1, has_tangents 0, has_vertex_colors 0, num_materials 2, and the
-# counts word 120 that begins the twelve u4 array lengths. The file is 6567570 bytes
+# counts word 120 that begins the eleven u4 array lengths. The file is 5889654 bytes
 # on disk, shorter than payload_size, and the four bytes at ``C.HEADER_SIZE`` are the
 # lz4 frame magic -- which is what ``compressed`` reports.
 #
-# Row counts, the current bake (``cache/w3_numbers/constants.json`` tier D row, and
-# ``py -X utf8 cache/w3_tests/probe.py D`` re-derives them from the container bytes):
-# 146 instances, 291 nodes, 165 representation rows (of which 3 carry flags == 0 and
-# 162 flags == 1), 34853 bricks, 151558 mesh positions, 639228 mesh indices, 1212464
-# mesh attribute bytes and 2390724 voxel attribute bytes. mesh_triangles is the index
-# count over three, voxels is the popcount of each brick's 64 bit occupancy mask summed
-# over the bricks. The fallback reader reaches the same numbers by its own route
-# (atreeviewer/cli/_fallback.py sums ``num_voxels`` over the flags==1 rows and ``num_tris``
-# over the rest), which is the cross-check that makes the table trustworthy: two
-# independent derivations, one file. Both routes give 199227 voxels and 213076 triangles
-# here, which is also what the weighted count sum
-# (108+146*52+291*76+920*4+165*64+330*12+165*64+151558*12+639228*4+1212464+34853*20+2390724)
-# is inside: the payload_size above.
+# Row counts, the shipped bake: 146 instances, 296 nodes, 167 representation rows, of which 3
+# carry vertices (the mesh rows) and 164 are voxel rows -- 2 of those 167 store neither vertices
+# nor voxels, one being the root's coarse proxy, which is the shape ``node draw all`` answers.
+# 21401 brick rows, 324 material ranges, 167 decode info rows (one per representation, not one per
+# ladder), 151558 mesh positions, 639228 mesh indices and 3318444 attribute bytes at the uniform
+# stride 12 the header implies. Summing the rows gives 124979 voxels and 213076 triangles; the
+# voxels are the popcount of each brick's 64 bit occupancy mask, which is what a row's
+# ``num_voxels`` states for a voxel row. The fallback reader reaches the same numbers by its own
+# route (atreeviewer/cli/_fallback.py sums ``num_voxels`` over the voxel rows and ``num_tris``
+# over the rest), which is the cross-check that makes the table trustworthy: two independent
+# derivations, one file.
 #
-# The ``was`` notes on the rows below are history with a named dump, not a claim a case
-# re-derives: the bake this table pinned before the current one measured 177 rows, 51149
-# bricks and 288735 voxels (cache/tmp/dev5_t6_facts.json), and the archived format 3
-# container counted 167 rows and 34897 bricks (cache/tmp/dev5_v3_final.json, slots 4 and 10
-# of its counts word).  Neither container is what this checkout loads, so only the values in
-# the dict are checkable now: constants.json, or ``py -X utf8 cache/w3_tests/probe.py D``.
+# The keys a case actually pins are the ones the load and tree walks above read: nodes,
+# representations, instances, the two version words, ``compressed``, ``num_tex_coords`` and
+# ``num_materials``. The rest of this dict is a recorded reading a person can check against the
+# file, stated here so the whole container is in one place rather than re-derived per case.
 ASSET_D = {
     "container_version": 2,
     "format_version": 5,
@@ -384,8 +382,8 @@ ASSET_D = {
     "instances": 146,
     "nodes": 296,
     "representations": 167,          # 3 mesh rows (type == mesh) + 164 voxel rows
-    "bricks": 34853,                 # was 51149
-    "voxels": 199227,                # was 288735
+    "bricks": 21401,
+    "voxels": 124979,
     "mesh_vertices": 151558,         # unchanged: the mesh arrays are shared by all tiers
     "mesh_triangles": 213076,        # unchanged for the same reason
 }

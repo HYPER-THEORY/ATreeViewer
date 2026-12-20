@@ -2910,9 +2910,13 @@ was re-archived for this ruling.
 **Not claimed.**  No mip door was added to `HierarchyProjection`, which belongs to dev1: the band
 enters through `hierarchy_bundle` and is re-validated by the model, so a projection that grows the
 column later needs nothing here.  No frame rate for the band walk -- it is one pass over the rows
-of a subtree, and those rows are contiguous, so its cost is bounded by the same 291 rows 10.36
-counts.  Nothing here changes what a band *draws*: 10.42's finding that one branch's representation is a
-cover of its whole subtree stands untouched, and the coarsest band still paints most of the frame.
+of a subtree, and those rows are contiguous, so its cost is bounded by the same rows 10.36
+counts.  Nothing here changes what a band *draws*: a band is a set of nodes, and drawing a band names
+exactly those nodes.  What one row *covers* did move with the format -- 10.42, read on the retired
+bake, took a branch's one representation to be a cover of its whole subtree, while format 5 gives
+every node a row of its own and closes a branch with a coarse proxy row that stores nothing.  The
+coarsest band of a branch is therefore not that branch on the frame, and `tests/test_cli_draw_cover.py`
+pins what naming the whole asset means instead.
 
 ## 10.44 Four things a person pointed at in the shipped window: two marks, a blank menu line,
 the tab on top, and an equal split
