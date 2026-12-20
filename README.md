@@ -2,7 +2,7 @@
 
 Viewer and tooling for baked Assembly Tree `.atree` assets: a 146 instance cherry
 tree stored as a binary hierarchy whose nodes carry **representations** -- voxel LOD
-levels and triangle meshes, which the builder calls clusters -- decoded with numpy
+levels and triangle meshes -- decoded with numpy
 and drawn through wgpu.
 
 ## Record status
@@ -80,35 +80,34 @@ did not measure, and every recorded number prints with the load witness pair of 
 Read this before the command tables and the captured replies below, because the rulings
 it lists are frozen and every one of the five points is landed code; the rest was the wave-1 gap list, retired by the docs prune in `56b44a5`.
 
-* **Format 4 only.** `SUPPORTED_FORMAT_VERSIONS = (4,)` in both readers
-  (`atreeviewer/core/container.py:37`, `atreeviewer/cli/_fallback.py:54`), so format 3 is
-  **retired, not pending**, and the refusal names both numbers: `format version 3 is not
-  supported, this build reads format 4` (`ContainerHeader.validate`, `FallbackResource._parse_header`).
+* **One format version.** `SUPPORTED_FORMAT_VERSIONS = (5,)` in the reader
+  (`atreeviewer/core/container.py:38`), with the bundled fallback reader keeping its own
+  copy in `atreeviewer/cli/_fallback.py`, so a file carrying any other version is
+  **refused, not downgraded**, and the refusal names both numbers -- the one the file
+  actually carries and the one this build reads, `... this build reads format 5`
+  (`ContainerHeader.validate`, `FallbackResource._parse_header`).
   There is no downgrade path, no compatibility branch and no plan to read an old asset.
-  The header length is not a discriminator for this either: the 168 byte header
-  landed in the builder at commit `b5a40087`, which still wrote `format_version` 3,
-  so a file with the current header and the retired payload layout exists in
-  principle, and the version field alone is what refuses it (`docs/FORMAT.md`
-  section 2.1).
-* **The archived assets are out of automation.** `assets/yoshino_cherry_01/2026.6.5/`
-  holds four format 3 files kept for reference. The scan is one directory deep:
-  `find_assets` globs `ASSET_GLOB = "*.atree"` (`resource.py:46`, `find_assets` at `:1003`),
-  so it returns the four top-level v4 files and cannot see a subdirectory, and
-  `tests/test_core_format.py:test_find_assets` at `:4787` pins that count at four. Nothing in the
-  suites, the harness or the pixel baselines walks that folder.
+  The header length is not a discriminator for this either: eleven counts and a fixed
+  element-size table can describe a payload this build does not read, so the version
+  field alone is what refuses a stale file (`docs/FORMAT.md` is the byte level authority).
+* **The shipped assets are four files.** The scan is one directory deep:
+  `find_assets` globs `ASSET_GLOB = "*.atree"` (`resource.py:ASSET_GLOB`, `find_assets`)
+  inside `assets/yoshino_cherry_01`, so it returns the four top-level assets and cannot
+  see a subdirectory, and `tests/test_core_format.py:test_find_assets` pins that count at
+  four. Every suite, harness call and pixel baseline walks exactly that set of four.
 * **LOD 0 is the finest level.** A node's representation list comes back in container
   storage order, fine to coarse, with the node's mesh appended after every voxel level,
   so the list is not monotonic in `lod_error` and its last element is not its finest
   (`docs/CONTRACT.md` 10.79). Both ends are named by value through `finest_voxel` and
   `coarsest_voxel`, ties broken by the smallest LOD index, and a positional read of the
   list is banned (10.80, 10.81). That is landed code in both readers, and each half names
-  the order it walks: `core/model.py:HierarchyIndex.representations` (def `:689`) returns the
-  stored order and forbids a sort, and `cli/_fallback.py:representations` (def `:1357`) walks it.
+  the order it walks: `core/model.py:HierarchyIndex.representations` (def `:684`) returns the
+  stored order and forbids a sort, and `cli/_fallback.py:representations` walks it.
 * **`part` and `cluster` are retired as viewer nouns.** The viewer-facing word for a
   drawable thing is `representation`; the file's rows keep the builder's names, and
-  `docs/FORMAT.md` section 3.1 is the mapping between the two (`docs/NAMING.md` owns the
+  `docs/FORMAT.md` is the mapping between the two (`docs/NAMING.md` owns the
   spellings, `docs/CONTRACT.md` 10.87 owns the bundling). The rename moves no bytes: the
-  payload is located by the header's twelve counts and a fixed element-size table, never
+  payload is located by the header's eleven counts and a fixed element-size table, never
   by a name.
 * **Draw space values are `local` and `assembly`.** `render/geometry.py:91-93` is the lane
   table and `normalize_draw_space` (`:842-858`) refuses anything else rather than quietly
@@ -117,7 +116,7 @@ it lists are frozen and every one of the five points is landed code; the rest wa
 Two consequences for the material below this list: the captured JSON replies and the
 command descriptions quoted from `atreeviewer/cli/protocol.py` were recorded before the
 10.79 order flip and the 10.86 space rename, so a reply that prints `"space": "assembly"`
-next to a `cluster` key, or a `node %d voxel LOD %d` label whose number still counts from
+next to a retired row key, or a `node %d voxel LOD %d` label whose number still counts from
 the coarse end, is an honest record of the tree this page measured and not the target
 vocabulary. dev4 re-records them in the flip commit; the requirement matrix rows are
 pinned by `tests/test_static_rules.py` against the map data in
@@ -1649,7 +1648,7 @@ the format, not a shipping code path: its own docstring says so, the CLI reaches
 only when `atreeviewer.core` cannot be imported at all, and `stats` reports the live
 backend either way. It duplicates dev1's `ARRAY_NAMES` and element sizes on purpose,
 and `tests/test_cli_end_to_end.FallbackParityTest` compares the two readers on a real
-container down to the values, not the shapes: every element of all twelve arrays, the
+container down to the values, not the shapes: every element of all eleven arrays, the
 brick origin, blockMax, count, occupancy mask and voxel offsets of sampled bricks, the
 decoded material name blob, and one voxel representation decoded into positions, indices,
 per brick materials, sizes and lod error (normals and colours within one stored byte).
