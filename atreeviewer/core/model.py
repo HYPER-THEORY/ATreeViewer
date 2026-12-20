@@ -20,10 +20,10 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .container import K_INVALID_INDEX, REPRESENTATION_FLAG_VOXEL
+from .container import K_INVALID_INDEX, REPRESENTATION_TYPE_MESH, REPRESENTATION_TYPE_VOXEL
 from .errors import AtreeFormatError
 
-SPACE_LOCAL = "local"  # format 4 name; the builder calls it part space
+SPACE_LOCAL = "local"  # the viewer name for what the builder calls part space
 SPACE_ASSEMBLY = "assembly"
 KIND_MESH = "mesh"
 KIND_VOXEL = "voxel"
@@ -89,12 +89,9 @@ def _voxel_end_by_error(rep_ids, least):
     equal-error ladder answers the *same* entry whether it is asked for its coarsest or its
     finest level. Reading the last entry on the way down (which is what naming the finest
     "the last of the list" would do) would answer a different representation on a tied
-    ladder, and a tied ladder is ordinary data, not a corner: 94 of tier A's 1181
-    multi-level nodes and 1 of tier B's 787 repeat their coarsest error, always as the tail
-    of the ladder, while no tier repeats its finest error (``docs/FORMAT.md`` 8.1 for the
-    stored order, ``docs/order_impact.md`` 50 for the measured keys ``ties_coarse_end`` and
-    ``ties_fine_end``).  One rule therefore costs nothing at the fine end and is the only
-    answer at the coarse one.
+    ladder. The shipped format 5 assets never tie -- ``lod_error`` strictly rises along every
+    stored span of all four files (``docs/FORMAT.md`` 8.1 for the stored order) -- so the
+    rule is a floor for producers that do, not a coin toss over real data.
     """
     picked = None  # type: Optional[RepresentationId]
     for position, rep in enumerate(rep_ids):
@@ -117,7 +114,7 @@ def finest_voxel(rep_ids):
     """The voxel representation with the least ``lod_error``, ``None`` without voxels.
 
     This and :func:`coarsest_voxel` are the **only** legal way to name an end of a
-    representation ladder. Format 4 stores a node's voxel span fine to coarse (LOD 0
+    representation ladder. The format stores a node's voxel span fine to coarse (LOD 0
     is the finest level), and a leaf's mesh row is appended after every voxel level,
     so the list is not monotonic in ``lod_error`` and neither end of the list means
     anything: the last entry is the mesh, and the first is the finest voxel only while
@@ -127,12 +124,10 @@ def finest_voxel(rep_ids):
     On a tie at either end the member with the smallest LOD number wins, i.e. the
     earliest stored entry of the tie group, because that is the entry the container
     lists first; the two ends share the rule, so a ladder whose voxel errors are all
-    equal has one answer, not two. The tie is real, not hypothetical: 94 of the 1181
-    multi level nodes of tier A and 1 of the 787 of tier B repeat their coarsest
-    ``lod_error`` (``docs/FORMAT.md`` 8.1, and the fixture's own tie control
-    ``tests/fixtures/synth_assets.py:write_tie_asset``, which is also written with the
-    tied pair listed the other way round to prove the answer comes from the stored order
-    and not from ranking representation indices).
+    equal has one answer, not two. The shipped assets do not exercise the tie: along
+    every stored span of all four files ``lod_error`` strictly increases (``docs/FORMAT.md``
+    8.1), so the rule is a floor for a producer that does emit one, and the ladder
+    helpers ``tests/fixtures/synth_assets.py`` bakes exist to keep that floor tested.
 
     The argument is a representation list in the order
     :meth:`HierarchyIndex.rep_ids` returns it, which is the container's order, and every
@@ -369,16 +364,16 @@ class HierarchyIndex(object):
     All fields are numpy arrays indexed by node or representation id, built in one
     vectorized pass at load time.
 
-    Ownership is read off the node table and nowhere else. Format 4 deleted the
-    ``part_index`` column of ``PackedInstance``, so the file no longer names the
-    source surface a
-    representation belongs to: the only thing it states is which node points at which
+    Ownership is read off the node table and nowhere else. The instance record stores
+    three transform rows and the largest axis scale and names no source surface, so the
+    only thing the file states is which node points at which
     row, either through a leaf's mesh slot or through the node's voxel span. Every
     owner answer below is therefore derived from those two columns (:attr:`representation_nodes`,
     :attr:`representation_owner_node`, :attr:`representation_owner_instance`), and
-    nothing here walks the representation table, its runs or its array order to guess a group,
-    because a leaf's voxel span is contiguous with the internal proxies of the
-    same source surface in ``docs/v4_gaplist.md`` 1.6 asset C.
+    nothing here walks the representation table, its runs or its array order to guess a group:
+    a mesh row is shared by every leaf of its part -- tier C's 618 leaves name three
+    mesh rows -- and the leaf-to-mesh mapping is not monotonic, so representation order
+    carries no group structure to read off.
     """
 
     __slots__ = (
@@ -408,7 +403,7 @@ class HierarchyIndex(object):
 
         self.leaf_mask = np.ascontiguousarray(nodes["child0"] == _INVALID)
         self.representation_is_voxel = np.ascontiguousarray(
-            (representation_rows["flags"] & np.uint32(REPRESENTATION_FLAG_VOXEL)) != 0
+            representation_rows["type"] == REPRESENTATION_TYPE_VOXEL
         )
 
         space = np.full(self.representation_count, -1, dtype=np.int8)
@@ -690,20 +685,21 @@ class HierarchyIndex(object):
         # type: (int) -> List[RepresentationId]
         """The node's representations in the order the container stores them.
 
-        Format 4 stores a node's ``voxel_representation_indices`` span **fine to coarse**, so
-        entry 0 is LOD 0, the finest voxel level, and the largest error is last
-        (``docs/FORMAT.md`` 8.1). The stored order is non-decreasing in ``lod_error``
-        but not strictly so: two levels can share an error, and the LOD number is the
-        stored position, which no sort of the errors can recover. There is therefore no
-        sort here, and none may be added: a caller that wants an end of the ladder
-        takes it by value through :func:`finest_voxel` or :func:`coarsest_voxel`.
+        The format stores a node's ``voxel_representation_indices`` span **fine to coarse**,
+        so entry 0 is LOD 0, the finest voxel level, and the largest error is last
+        (``docs/FORMAT.md`` 8.1). Along every stored span of the shipped assets the errors
+        strictly increase, so no sort is needed and none may be added: the stored position
+        is the LOD number, and a caller that wants an end of the ladder takes it by value
+        through :func:`finest_voxel` or :func:`coarsest_voxel`.
 
         A leaf that owns a mesh gets that mesh appended after every voxel level, which
         is why the returned list is deliberately not monotonic in ``lod_error``: a mesh
         is exact, so its error is ``0.0`` and it is the finest thing the node has, yet
         it sits at the end. The last entry of the list is therefore never "the finest
         voxel", and the first is only the finest voxel while the file keeps its
-        direction.
+        direction. The mesh row is shared by every leaf of its part, so a leaf's mesh
+        id is one of the asset's few mesh rows, never the leaf's own successor in the
+        table.
         """
         node = int(node)
         voxel_ids = self.node_voxel_representations(node)
@@ -742,7 +738,7 @@ class HierarchyProjection(object):
     The Hierarchy tab has to fill one row per node on every rebuild. The per node
     accessors on :class:`~atreeviewer.core.resource.AtreeResource` are correct but
     each one allocates a dict, a list of ``RepresentationId`` and a run of numpy
-    scalar reads: one sweep of the 2361 rows of tier A through
+    scalar reads: one sweep of the tier A tree through
     ``controller.node_info()`` measures 88 to 95 ms on the development machine, and
     the phase 15 report put the whole ``hierarchy_graph.rebuild()`` that wraps such a
     sweep at 332.89 ms. Building this class for the same tree measures about 0.8 ms.
@@ -937,16 +933,16 @@ class HierarchyProjection(object):
         """
         rows = int(representation_rows.shape[0]) if representation_rows.ndim == 1 else 0
         if representation_rows.ndim == 1 and representation_rows.dtype.names:
-            flags = representation_rows["flags"]
+            kinds = representation_rows["type"]
             triangles = representation_rows["num_tris"].astype(np.int64)
             voxels = representation_rows["num_voxels"].astype(np.int64)
             bricks = representation_rows["num_bricks"].astype(np.int64)
         else:
-            flags = np.zeros(rows, dtype=np.uint32)
+            kinds = np.full(rows, REPRESENTATION_TYPE_MESH, dtype=np.uint32)
             triangles = np.zeros(rows, dtype=np.int64)
             voxels = np.zeros(rows, dtype=np.int64)
             bricks = np.zeros(rows, dtype=np.int64)
-        is_voxel = np.ascontiguousarray((flags & np.uint32(REPRESENTATION_FLAG_VOXEL)) != 0)
+        is_voxel = np.ascontiguousarray(kinds == REPRESENTATION_TYPE_VOXEL)
         self.representation_is_voxel = is_voxel
         self.representation_triangles = np.ascontiguousarray(triangles)
         self.representation_voxels = np.ascontiguousarray(voxels)
@@ -1149,16 +1145,16 @@ class HierarchyProjection(object):
         coarsest, any node with a mesh and no voxel level gets the mesh, a leaf gets its
         mesh when it owns one and otherwise its finest voxel level.
 
-        Both ends are named by ``lod_error``, never by a position, because format 4
+        Both ends are named by ``lod_error``, never by a position, because the format
         stores a span fine to coarse and appends the mesh last, so neither end of the
         stored list means anything. The scan walks the span in stored order and compares
         strictly on both sides, which makes the *earliest* member of a tie group win,
         the same tie-break :func:`finest_voxel` and :func:`coarsest_voxel` apply to a
         representation list: the smallest LOD number, one rule for both ends. The two are
-        then provably the same entry for every node, including a ladder whose coarsest
-        value repeats, which is 94 of the 1181 multi level nodes of tier A and 1 of the
-        787 of tier B (measured on the shipped bytes; tier C and tier D have none). The
-        scan runs once per LOD level (13 on tier A), never once per node.
+        then provably the same entry for every node. The shipped format 5 assets never tie
+        -- ``lod_error`` strictly rises along every stored span of all four files -- so the
+        tie-break is a floor for a producer that emits one, not a case the real data hits.
+        The scan runs once per LOD level (the tallest shipped span is 7), never once per node.
         """
         coarse = np.full(count, K_INVALID_INDEX, dtype=np.uint32)
         fine = np.full(count, K_INVALID_INDEX, dtype=np.uint32)

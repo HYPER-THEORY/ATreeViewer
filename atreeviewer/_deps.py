@@ -11,7 +11,9 @@ the checkout sits on disk:
 ``assets_dir``
     ``assets/`` is gitignored, so the git worktrees under ``worktrees/`` have no
     copy of the test assets. The real copy lives at the repository root, and the
-    worktrees are nested below it, so walking up from this file finds it.
+    worktrees are nested below it, so walking up from this file finds it. The
+    asset directory also parents archived builds of the trees under date-named
+    subdirectories; those are never assets (see :func:`asset_files`).
 
 Neither function imports Qt or wgpu.
 """
@@ -20,6 +22,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import re
 import sys
 from pathlib import Path
 from typing import List, Optional
@@ -29,6 +32,12 @@ from .core.errors import AtreeIoError
 PACKAGE_DIR = Path(__file__).resolve().parent
 
 _ASSET_SUBPATH = Path("assets") / "yoshino_cherry_01"
+
+#: Date-named subdirectories of the asset directory hold archived builds of the
+#: trees, written by a superseded format and carrying the very file names the
+#: shipped assets use.  Nothing may mistake one of them for the asset directory,
+#: so the pattern lives in one place instead of being re-guessed per caller.
+_ARCHIVE_DIR_PATTERN = re.compile(r"^\d{4}\.\d{1,2}\.\d{1,2}$")
 
 
 def _ancestors(start):
@@ -83,6 +92,26 @@ def repo_root():
     return found
 
 
+def _drop_archive_dir(path):
+    # type: (Path) -> Path
+    """Resolve ``path`` away from an archived-build directory, if it names one.
+
+    The archives sit one level inside the asset directory and duplicate the file
+    names of the shipped assets in a retired format, so a directory whose own
+    name is a date under ``yoshino_cherry_01`` is corrected to its parent.  This
+    only catches the archive shape; an unrelated directory is passed through
+    untouched because guessing about it would break a legitimate override.
+    """
+    resolved = Path(path)
+    try:
+        name = resolved.resolve().name
+    except OSError:  # pragma: no cover - unreadable link target
+        name = resolved.name
+    if _ARCHIVE_DIR_PATTERN.match(name) and resolved.parent.name == _ASSET_SUBPATH.name:
+        return resolved.parent
+    return resolved
+
+
 def assets_dir():
     # type: () -> Path
     """Directory holding the shipped ``.atree`` test assets.
@@ -91,15 +120,36 @@ def assets_dir():
     the first existing ``assets/yoshino_cherry_01`` found while walking up from
     the package directory, otherwise that path under the repository root even
     when it does not exist (callers report the missing file).
+
+    An override that lands in an archived-build subdirectory (``2026.6.5`` and
+    friends) is corrected to the asset directory itself: the archives hold a
+    retired format under the same file names, and the version check belongs to
+    the loader, not to a directory pick that was meant to point at assets.
     """
     override = os.environ.get("ATREEVIEWER_ASSETS")
     if override:
-        return Path(override)
+        return _drop_archive_dir(Path(override))
     for anc in _ancestors(PACKAGE_DIR):
         cand = anc / _ASSET_SUBPATH
         if cand.is_dir():
             return cand
     return repo_root() / _ASSET_SUBPATH
+
+
+def asset_files(directory=None):
+    # type: (Optional[Path]) -> List[Path]
+    """The shipped ``.atree`` files sitting directly in ``directory``.
+
+    Deliberately one level deep, never recursive: the archive subdirectories of
+    the asset directory carry same-named files of a retired format, and an
+    ascending walk would serve those to a caller that asked for the assets.
+    """
+    base = Path(directory) if directory is not None else assets_dir()
+    base = _drop_archive_dir(base)
+    try:
+        return sorted(p for p in base.glob("*.atree") if p.is_file())
+    except OSError:  # pragma: no cover - unreadable directory
+        return []
 
 
 def pydeps_dirs():

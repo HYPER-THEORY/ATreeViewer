@@ -120,7 +120,7 @@ def retired_token_note(names: Sequence[str]) -> str:
                 continue
             current = RETIRED_STORE_TOKENS[token]
             if current is None:
-                hits.append("'%s', which no v4 store answers" % token)
+                hits.append("'%s', which no v5 store answers" % token)
             else:
                 hits.append("'%s', which this build spells '%s'" % (token, current))
         parts.append("%s (%s)" % (name, "; ".join(sorted(hits))))
