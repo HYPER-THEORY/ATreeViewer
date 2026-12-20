@@ -94,8 +94,10 @@ def brick_fields(mask0, mask1, pm0, pm1):
 
     Returns ``(origin, block_max, voxel_offsets, brick_index, voxel_counts, mask)``
     where ``voxel_offsets`` and ``brick_index`` are the flattened per voxel
-    forms in storage order. This is the internal workhorse;
-    :func:`unpack_brick` is the contract facing wrapper around it.
+    forms in storage order -- brick order, then ascending mask bit -- which is also
+    the order the representation's records occupy in the shared attribute stream
+    (:func:`voxel_attribute_rows` turns that order into row numbers). This is the
+    internal workhorse; :func:`unpack_brick` is the contract facing wrapper around it.
     """
     low = _as_1d(pm0, np.uint32)
     high = _as_1d(pm1, np.uint32)
@@ -139,13 +141,25 @@ def unpack_brick(mask0, mask1, pm0, pm1):
     For arrays of N bricks ``origin`` and ``block_max`` become (N, 3) and
     ``voxel_offsets`` becomes the concatenation of every brick's offsets in
     brick order and ascending mask bit order, shape (K_total, 3). That flat form
-    is exactly the order the voxels occupy in the voxel attribute stream, which
-    is why no per brick padding exists: ``PackedBrick`` says "the vertex offset is
-    the global index, in voxelAttributes, of the brick's first voxel; the voxels
-    follow in mask order", and the brick builder walks ``i`` from 0 to 63 with
-    ``x = i % 4``, ``y = i / 4 % 4``, ``z = i / 16``, setting bit ``i`` and appending
-    that voxel's attributes in the same loop (``Representation.cpp``). Bricks
-    themselves are stored by strictly increasing ``vertex_offset`` (FORMAT.md 4).
+    is exactly the order the voxels occupy in the representation's slice of the
+    shared attribute stream, which is why no per brick padding exists:
+    ``PackedBrick`` says "the vertex offset is the index, relative to the
+    representation's first voxel in attributes, of the brick's first voxel; the
+    voxels follow in mask order" (``AssemblyTreeResources.h:129-131``), and the
+    brick builder walks ``i`` from 0 to 63 with ``x = i % 4``, ``y = i / 4 % 4``,
+    ``z = i / 16``, setting bit ``i`` and appending that voxel's attributes in the
+    same loop, having opened each brick with ``brick.vertexOffset =
+    newVertices.num()`` (``Representation.cpp:582``) -- the number of voxels this
+    representation has already emitted. So the first brick of a voxel representation
+    carries 0, and a caller that wants the row inside the stream has to add the
+    representation's own base: see :func:`voxel_attribute_rows`. Bricks themselves
+    are stored by strictly increasing ``vertex_offset``, and mesh and voxel
+    representations are appended to one stream in representation order
+    (``Encode/AssemblyTreeEncode.cpp:696`` and ``:725``), which is the order the encoder
+    walks the tree -- "every part's mesh and fine to coarse voxel levels, then the internal
+    nodes' own levels", with the table row set to that walk position
+    (``Encode/AssemblyTreeEncode.cpp:565-567``, ``:668`` and ``:747``). A leaf's mesh row therefore
+    precedes its own voxel levels inside the stream, and the base is what separates them.
     None of this orders representations: inside one node the ladder is named by
     ``lod_error``, never by a place in an array. Use :func:`brick_fields` when the
     per brick counts and the owning brick of every voxel are also needed.
@@ -193,9 +207,10 @@ def brick_voxels(mask):
     """Expand occupancy masks into ``(voxel_offsets, brick_index, voxel_counts)``.
 
     ``voxel_offsets`` is (K_total, 3) uint8 with the offsets inside each brick,
-    ordered by brick then by ascending mask bit, which is the storage order of
-    the voxel attribute stream (see :func:`unpack_brick` for the builder sentence
-    this mirrors). ``brick_index`` is (K_total,) int64 mapping each voxel back to
+    ordered by brick then by ascending mask bit, which is the storage order of the
+    representation's records in the shared attribute stream (see
+    :func:`unpack_brick` for the builder sentence this mirrors). ``brick_index`` is
+    (K_total,) int64 mapping each voxel back to
     its brick. Both arrays are one row per set bit of ``mask``, so a caller that
     needs the coarsest or finest level of a node has to ask the resource: ordering
     voxels within one representation says nothing about ordering representations.
@@ -210,6 +225,34 @@ def brick_voxels(mask):
     offsets[:, 2] = (bit_index >> 4) & np.uint8(3)
     counts = occupied.sum(axis=1).astype(np.int32)
     return offsets, brick_index, counts
+
+
+def voxel_attribute_rows(vertex_offset, voxel_counts, attribute_base=0):
+    # type: (object, object, int) -> np.ndarray
+    """Absolute row of the shared attribute stream for every voxel of a representation.
+
+    ``vertex_offset`` is the ``PackedBrick`` column of the representation's bricks, in
+    stored order, and ``voxel_counts`` is the per brick occupancy count of those same
+    bricks in the same order (:func:`brick_fields` answers it as its fifth value).
+    ``attribute_base`` is ``attribute_offset // attribute_stride`` of the representation
+    record, the row its first voxel sits on: format 5 makes ``vertexOffset`` relative
+    to that row rather than being a global index into the stream, so the base is what
+    a caller must add. The result is int64, (K_total,), in the flattened order of
+    :func:`brick_voxels` -- so a representation whose offsets are the running total of
+    its own brick counts, which is what the builder writes, answers ``base + arange``.
+    """
+    offsets = _as_1d(vertex_offset, np.int64)
+    counts = _as_1d(voxel_counts, np.int64)
+    if offsets.shape != counts.shape:
+        raise AtreeFormatError("brick vertex offset and count arrays must have equal length")
+    total = int(counts.sum())
+    if total == 0:
+        return np.zeros(0, dtype=np.int64)
+    if np.any(counts < 0) or np.any(offsets < 0):
+        raise AtreeFormatError("brick vertex offsets and counts must be non negative")
+    first_of_brick = counts.cumsum() - counts
+    rank = np.arange(total, dtype=np.int64) - np.repeat(first_of_brick, counts)
+    return np.repeat(offsets + np.int64(int(attribute_base)), counts) + rank
 
 
 def decode_uv_range(scale, bias, uv_bits=16):
@@ -297,10 +340,15 @@ def rgba8_to_float32(color_bytes):
     """Normalize packed RGBA8 records to (N, 4) float32 in 0..1.
 
     ``ColorBits`` is 8 "per channel regardless of the normal precision", and for a
-    voxel ``AssemblyTreeDefinitions.h`` states that "the alpha channel carries the
-    NDF anisotropy (or the coverage when opacity voxels are enabled)". This function
+    voxel ``AssemblyTreeDefinitions.h:27-29`` states that "the alpha channel carries
+    the NDF anisotropy (or the coverage when opacity voxels are enabled)". This function
     only normalizes the four bytes; what the fourth lane means is the caller's
     question, and for a voxel it is not opacity by default.
+
+    ``appendColor`` runs for every record of either representation type, so a field
+    reaching here exists whether or not the asset declares colors; the ``hasColors``
+    flag only says whether the source supplied it or the builder wrote white
+    (``Encode/AssemblyTreeEncode.cpp:709`` and ``:738``).
     """
     arr = np.asarray(color_bytes, dtype=np.uint8)
     if arr.ndim != 2 or arr.shape[1] != 4:
@@ -333,6 +381,14 @@ def decode_attributes(
     :func:`atreeviewer.core.container.attribute_dtype`; ``uv_scale`` and
     ``uv_bias`` are the (4, 2) halves of the representation decode info.
     Returns ``(normals, tangents, colors, uv_sets)``.
+
+    The stream is shared by both representation types, so the record layout is the same
+    for a mesh vertex and a voxel: normal, optional tangent, color, UVs. ``has_colors``
+    therefore does not select a layout here, it selects whether the color field is
+    reported as a channel of the geometry -- a mesh of an asset that set
+    ``hasVertexColors`` off holds the white the builder substituted for its source
+    colors, and returning that as a vertex color would tell a renderer to tint its
+    surface with nothing.
     """
     if "normal" not in records.dtype.names:
         raise AtreeFormatError("attribute records carry no normal field")
@@ -371,6 +427,10 @@ def voxel_centers(origin, brick_index, offsets, lod_error):
     are the ``positions`` a ``Geometry`` carries, not world positions. The node
     transform is what moves them, and ``+ 0.5`` is the cell centre because a stored
     grid coordinate names the corner of a ``lod_error`` wide cell.
+
+    No representation base belongs here, unlike in :func:`voxel_attribute_rows`: a
+    brick origin is already an absolute grid coordinate, while a brick's vertex offset
+    is relative to the representation, so only the attribute rows need the base.
     """
     base = origin[brick_index].astype(np.float32) + offsets.astype(np.float32)
     base += np.float32(0.5)

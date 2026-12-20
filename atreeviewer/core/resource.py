@@ -18,7 +18,7 @@ import numpy as np
 from . import decode as D
 from .container import (
     ARRAY_NAMES,
-    REPRESENTATION_FLAG_VOXEL,
+    REPRESENTATION_TYPE_VOXEL,
     K_INVALID_INDEX,
     array_views,
     attribute_dtype,
@@ -107,7 +107,7 @@ class AtreeResource(object):
         self._payload = payload
         self._views = views
         self._geometry_cache = {}  # type: Dict[int, Geometry]
-        self._attr_dtype_cache = {}  # type: Dict[Tuple[int, bool, bool], np.dtype]
+        self._attr_dtype_cache = {}  # type: Dict[Tuple[int, bool], np.dtype]
         self._hierarchy_projection = None  # type: Optional[HierarchyProjection]
 
         self.path = str(path) if path is not None else None
@@ -121,9 +121,11 @@ class AtreeResource(object):
         self.voxel_representation_indices = views["voxel_representation_indices"]
         self.mesh_positions = views["mesh_positions"]
         self.mesh_indices = views["mesh_indices"]
-        self.mesh_attributes = views["mesh_attributes"]
+        # Format 5 holds one attribute stream for both representation types; a
+        # representation reaches its own records through its ``attribute_offset`` and
+        # ``attribute_stride``, which is the only place the split is recorded.
+        self.attributes = views["attributes"]
         self.bricks = views["bricks"]
-        self.voxel_attributes = views["voxel_attributes"]
         self.material_name_blob = views["material_names"]
         _check_decode_infos(self.representation_rows, self.decode_infos)
 
@@ -333,21 +335,28 @@ class AtreeResource(object):
         gets the mesh, because the mesh is exact; any other node gets its finest
         voxel level. ``None`` only when the node carries no geometry at all.
 
-        The shipped version 4 assets give every internal node exactly one voxel level,
-        so a branch's coarsest answer is its only level there. No branch of this method
+        The shipped assets give every internal node exactly one voxel level, so a branch's
+        coarsest answer is its only level there. No branch of this method
         depends on that: the rule is stated by value, so an internal node that carries a
-        ladder -- which one generation of the builder did produce, see
-        ``docs/order_impact.md`` 7 -- gets the coarsest member of it, and the root is not
+        ladder gets the coarsest member of it, and the root is not
         special in either direction.
 
         The ends are named by ``lod_error`` through :func:`~atreeviewer.core.model.finest_voxel`
         and :func:`~atreeviewer.core.model.coarsest_voxel`, never by a list position.
-        Version 4 stores a span fine to coarse and appends the mesh last, so the first
+        A node's voxel span is stored with strictly increasing ``lod_error``, fine to coarse,
+        and :meth:`HierarchyIndex.representations` appends the mesh last, so the first
         entry is the coarsest answer only by accident and the last entry is the mesh;
         reading an end of the list is the failure the two helpers exist to make
         impossible, and it is why the batch twin
         :meth:`HierarchyProjection._build_representatives` scans the same values with the
         same tie-break instead of indexing either end.
+
+        An answer is not a promise of cells. A voxel row is allowed to hold nothing, and
+        the shipped assets carry 6 / 2 / 2 / 2 such rows, each of them the only level of an
+        internal node -- the root's own proxy among them -- never a rung of a leaf's ladder.
+        The root therefore answers with a :class:`RepresentationId` whose ``Geometry`` has
+        zero positions, which is the file's statement about that node rather than a gap this
+        method could fill by picking a different rung.
         """
         index = self._check_node(node)
         reps = self.hierarchy.representations(index)
@@ -395,11 +404,13 @@ class AtreeResource(object):
         when the tree never reaches the row, which is a file the reader still loads but
         reports through :meth:`representation_owner_node` as ``None``.
 
-        This is the only ownership evidence version 4 leaves. ``PackedInstance`` no
-        longer stores a ``part_index`` column, so "which source mesh is this?" is answered by the node
+        This is the only ownership evidence the container leaves. ``PackedInstance`` is a
+        transform and a scale, so "which source mesh is this?" is answered by the node
         records, and nothing else: neither the run structure of the representation table nor
-        the array order separates one surface's levels from the neighbouring BVH proxies
-        (asset C's last voxel run is 626 wide for exactly that reason).
+        the array order separates one surface's levels from the neighbouring BVH proxies.
+        Rows are shared outright, both kinds: asset C draws its 618 leaves from 3 mesh
+        representations, asset A its 1181 from 7, and C's 2804 leaf voxel references land on
+        14 rows, the widest of which stands for 286 leaves.
         """
         return self.hierarchy.representation_nodes(self._check_representation(representation_index))
 
@@ -408,9 +419,8 @@ class AtreeResource(object):
         """``min(representation_nodes(representation))``, ``None`` when the row is unreferenced.
 
         Lowest, not first seen, so the answer is stable across loads and across a
-        reordered payload. This is what the retired source-index caller of a mesh row
-        actually wanted: one stable node id for a representation shared by several
-        leaves.
+        reordered payload. It matters most for a mesh row, which several leaves share and
+        which therefore has no single owning node to name.
         """
         owner = int(self.hierarchy.representation_owner_node[self._check_representation(representation_index)])
         return None if owner < 0 else owner
@@ -419,20 +429,30 @@ class AtreeResource(object):
         # type: (int) -> Optional[int]
         """The instance row of :meth:`representation_owner_node`, ``None`` without one.
 
-        ``representation_owner_instance`` filled this for mesh representations only, because the
-        instance was reached through the retired ``part_index`` column of the instance record.
-        Here the owner is a node
-        in every case, so the answer is uniform: an internal node's voxel proxy has no
-        instance and returns ``None``, which is the correct statement about an assembly
-        space proxy rather than a gap, and a leaf's voxel row now answers with that leaf's
-        instance where the old method said ``None``.
+        The owner is a node in every case, so the answer is uniform: an internal node's voxel
+        proxy has no instance and returns ``None``, which is the correct statement about an
+        assembly space proxy rather than a gap, and a leaf's voxel row answers with that
+        leaf's instance.
         """
         owner = int(self.hierarchy.representation_owner_instance[self._check_representation(representation_index)])
         return None if owner < 0 else owner
 
+    def representation_type(self, representation_index):
+        # type: (int) -> int
+        """The stored kind of a row: ``REPRESENTATION_TYPE_MESH`` or ``..._VOXEL``.
+
+        Format 5 puts the discriminator in a field of its own, so nothing here has to
+        know which bit of what used to be a flag word meant a voxel.
+        """
+        return int(
+            self.representation_rows["type"][self._check_representation(representation_index)]
+        )
+
     def is_voxel_representation(self, representation_index):
         # type: (int) -> bool
-        return bool(self.hierarchy.representation_is_voxel[self._check_representation(representation_index)])
+        return (
+            self.representation_type(representation_index) == REPRESENTATION_TYPE_VOXEL
+        )
 
     def representation(self, index):
         # type: (int) -> np.void
@@ -503,28 +523,44 @@ class AtreeResource(object):
         self._geometry_cache[representation_index] = geo
         return geo
 
-    def _representation_attribute_dtype(self, stride, has_tangents, has_colors):
-        # type: (int, bool, bool) -> np.dtype
-        key = (int(stride), bool(has_tangents), bool(has_colors))
+    def _representation_attribute_dtype(self, stride, has_tangents):
+        # type: (int, bool) -> np.dtype
+        """One record layout for the whole stream, at the width a record claims.
+
+        ``has_colors`` is not part of the key and is passed on as ``True`` because format 5
+        writes the color field for every record of either type
+        (``Encode/AssemblyTreeEncode.cpp:709`` and ``:738``): the header flag says where the
+        bytes came from, not whether they are there, so spelling the layout out beats
+        inferring it from a flag that does not control it.
+        """
+        key = (int(stride), bool(has_tangents))
         dtype = self._attr_dtype_cache.get(key)
         if dtype is None:
             dtype = attribute_dtype(
-                stride, has_tangents, has_colors, self.num_tex_coords, self.uv_bits
+                stride, has_tangents, True, self.num_tex_coords, self.uv_bits
             )
             self._attr_dtype_cache[key] = dtype
         return dtype
 
-    def _attribute_records(self, stream, stride, count, offset, has_colors):
-        # type: (np.ndarray, int, int, int, bool) -> np.ndarray
-        dtype = self._representation_attribute_dtype(stride, self.has_tangents, has_colors)
+    def _attribute_records(self, stride, count, offset):
+        # type: (int, int, int) -> np.ndarray
+        """``count`` records of one representation, from the single shared stream."""
+        if stride <= 0:
+            raise AtreeFormatError("attribute stride %d is not a record width" % int(stride))
+        dtype = self._representation_attribute_dtype(stride, self.has_tangents)
         if count == 0:
             return np.zeros(0, dtype=dtype)
-        if offset < 0 or offset + count * stride > stream.nbytes:
+        if offset < 0 or offset + count * stride > self.attributes.nbytes:
             raise AtreeFormatError(
                 "attribute range [%d, %d) is outside the %d byte stream"
-                % (offset, offset + count * stride, stream.nbytes)
+                % (offset, offset + count * stride, self.attributes.nbytes)
             )
-        return np.frombuffer(stream, dtype=dtype, count=count, offset=offset)
+        if offset % stride:
+            raise AtreeFormatError(
+                "attributes start at byte %d, mid record of a %d byte stride"
+                % (offset, stride)
+            )
+        return np.frombuffer(self.attributes, dtype=dtype, count=count, offset=offset)
 
     def _decode_mesh_representation(self, representation_index):
         # type: (int) -> Geometry
@@ -534,10 +570,10 @@ class AtreeResource(object):
         pos_off = int(rec["position_offset"])
         idx_off = int(rec["index_offset"])
         stride = int(rec["attribute_stride"])
-        want = self._header.mesh_attribute_stride
+        want = self._header.attribute_stride
         if stride != want:
             raise AtreeFormatError(
-                "representation %d declares a mesh attribute stride of %d, the header "
+                "representation %d declares an attribute stride of %d, the header "
                 "flags make it %d" % (representation_index, stride, want)
             )
         if pos_off + num_verts > self.mesh_positions.shape[0]:
@@ -559,11 +595,7 @@ class AtreeResource(object):
         info = self.decode_info(representation_index)
         normals, tangents, colors, uv_sets = D.decode_attributes(
             self._attribute_records(
-                self.mesh_attributes,
-                stride,
-                num_verts,
-                int(rec["attribute_offset"]),
-                self.has_vertex_colors,
+                stride, num_verts, int(rec["attribute_offset"])
             ),
             info["uv_scale"],
             info["uv_bias"],
@@ -612,70 +644,75 @@ class AtreeResource(object):
                 "representation %d brick masks hold %d voxels, its header says %d"
                 % (representation_index, int(counts.sum()), num_voxels)
             )
-        # FORMAT.md 4: the bricks of a representation are ordered by strictly increasing
-        # ``vertex_offset``, and a brick's voxels occupy ``[vertex_offset, vertex_offset +
-        # popcount(mask))``. A mask holding nothing therefore cannot be placed -- it would
-        # start on the same index as its predecessor -- so an empty brick is refused here, at
-        # the point the file states it, rather than reaching the renderer as a brick box whose
-        # averaged attributes describe no cell (render/voxel.py checks the same shape again
-        # because it may be handed a ``Geometry`` from anywhere).
+        # A brick whose mask holds nothing has no cell to place. The renderer expands one
+        # box per occupied cell and averages the brick's attributes over them, so an empty
+        # row of ``brick_counts`` reaches it as a brick box that describes nothing
+        # (render/voxel.py checks the same shape again because it may be handed a
+        # ``Geometry`` from anywhere). The builder never writes one: it opens a brick only
+        # after it has found a voxel to put in it (``Representation.cpp:601``). A row that
+        # holds no bricks at all is a different thing and is legal -- the coarsest rung of
+        # an internal node can voxelize to nothing -- and decodes to an empty ``Geometry``.
         empty = np.flatnonzero(counts == 0)
         if empty.size:
             at = int(empty[0])
             raise AtreeFormatError(
-                "representation %d brick %d holds no voxel, which the strictly increasing "
-                "vertex_offset rule forbids" % (representation_index, at)
+                "representation %d brick %d holds no voxel" % (representation_index, at)
             )
-        stride = int(rec["voxel_attribute_stride"])
-        want = self._header.voxel_attribute_stride
+        stride = int(rec["attribute_stride"])
+        want = self._header.attribute_stride
         if stride != want:
             # The record layout comes from the header flags, so a representation that
             # claims a different stride describes a record this file cannot hold:
             # reading it at the claimed width lands every field on the wrong bytes.
             raise AtreeFormatError(
-                "representation %d declares a voxel attribute stride of %d, the header "
+                "representation %d declares an attribute stride of %d, the header "
                 "flags make it %d" % (representation_index, stride, want)
             )
-        if stride <= 0:
-            raise AtreeFormatError("representation %d has a zero voxel attribute stride" % representation_index)
-        attr_off = int(rec["voxel_attribute_offset"])
+        attr_off = int(rec["attribute_offset"])
         if attr_off % stride:
             raise AtreeFormatError(
-                "representation %d voxel attributes start at byte %d, mid record of a "
-                "%d byte stride" % (representation_index, attr_off, stride)
+                "representation %d attributes start at byte %d, mid record of a %d byte "
+                "stride" % (representation_index, attr_off, stride)
             )
         base = attr_off // stride
-        first = int(bricks["vertex_offset"][0]) if num_bricks else 0
-        if first != base:
+        # Format 5 states ``vertexOffset`` against the representation, not against the
+        # stream: "the index, relative to the representation's first voxel in attributes,
+        # of the brick's first voxel" (``AssemblyTreeResources.h:129-131``), and the builder
+        # fills it with the voxel count already emitted for that representation
+        # (``Representation.cpp:582``). The row a voxel's record occupies is therefore the
+        # base this representation's own ``attribute_offset`` names, plus its brick's
+        # relative offset, plus its rank in the mask -- and because mesh vertices are appended
+        # to the same stream ahead of them (``Encode/AssemblyTreeEncode.cpp:696`` for a mesh
+        # row, ``:725`` for a voxel one), an offset read as a stream wide index would land
+        # every attribute of a leaf's fine levels on some mesh vertex's bytes.
+        rows = D.voxel_attribute_rows(bricks["vertex_offset"], counts, base)
+        # The rows must also be consecutive, since that is what lets the records be read as
+        # one slice below. An exactly increasing gap is not enough: a jump of three extra
+        # voxels shifts every later record away from the voxel it describes while still
+        # decoding, and a repeated one silently borrows a neighbour's attributes.
+        misplaced = np.flatnonzero(rows != base + np.arange(num_voxels))
+        if misplaced.size:
+            at = int(misplaced[0])
+            brick = int(brick_index[at])
+            rank = at - int(counts[:brick].sum())
             raise AtreeFormatError(
-                "representation %d starts at voxel %d but its attribute stream starts at %d"
-                % (representation_index, first, base)
-            )
-        local = bricks["vertex_offset"].astype(np.int64) - base
-        # Each brick's first vertex follows every voxel of the brick before it,
-        # because that is the order the attribute stream is written in. An exactly
-        # increasing gap is not enough: a jump of three extra voxels shifts every
-        # later attribute record away from its position while still decoding. The
-        # step is compared to the brick's own count rather than to one, and a count
-        # of zero cannot pass it: an empty brick would have to start its successor
-        # on the same index, which is the shape FORMAT.md 4 forbids and the refusal
-        # above rejects, so no gap of zero reaches here to be called legitimate.
-        if num_bricks > 1:
-            gaps = np.diff(local)
-            wrong = np.flatnonzero(gaps != counts[:-1].astype(np.int64))
-            if wrong.size:
-                at = int(wrong[0])
-                raise AtreeFormatError(
-                    "representation %d brick %d starts %d voxels after brick %d, which "
-                    "holds %d"
-                    % (representation_index, at + 1, int(gaps[at]), at, int(counts[at]))
+                "representation %d voxel %d of its mask order lands on row %d instead of "
+                "the reserved row %d (brick %d offset %d plus rank %d)"
+                % (
+                    representation_index,
+                    at,
+                    int(rows[at]),
+                    int(base) + at,
+                    brick,
+                    int(bricks["vertex_offset"][brick]),
+                    rank,
                 )
-
+            )
         lod_error = float(rec["lod_error"])
         # ``lod_error`` is the voxel edge: it scales both the centers below and the box
         # side the renderer expands from them, and it is the only pitch the container
         # stores, so the ``voxel_size`` this representation's ``Geometry`` carries is a copy of
-        # this number rather than a measurement of its own (FORMAT.md 4). A zero or
+        # this number rather than a measurement of its own. A zero or
         # negative value collapses the whole representation onto one point, and a representation that
         # no longer occupies the volume its bricks describe is a decode error rather
         # than an empty look.
@@ -690,14 +727,13 @@ class AtreeResource(object):
         ) * np.float32(lod_error)
 
         info = self.decode_info(representation_index)
+        # A voxel representation's color is real data even in an asset whose
+        # ``has_vertex_colors`` is off: the builder forces the format on the voxel
+        # representation (``Representation.cpp:151``, ``AssemblyTree.cpp:340``) and derives
+        # the header flag from the mesh surfaces alone, so the lane carries ray-baked
+        # shading and the NDF anisotropy rather than the white a mesh record holds.
         normals, tangents, colors, uv_sets = D.decode_attributes(
-            self._attribute_records(
-                self.voxel_attributes,
-                stride,
-                num_voxels,
-                int(rec["voxel_attribute_offset"]),
-                True,
-            ),
+            self._attribute_records(stride, num_voxels, attr_off),
             info["uv_scale"],
             info["uv_bias"],
             self.num_tex_coords,
@@ -798,22 +834,23 @@ class AtreeResource(object):
         # type: () -> Dict[str, object]
         """JSON friendly description of the file, used by the CLI ``info``.
 
-        Two keys the version 3 reader carried are deleted rather than re-expressed.
-        ``builder_version`` had no v4 source at all: the 168 byte header dropped the
-        build string, nothing in the builder writes or reads one, and the slot it used
-        to hold now carries ``num_rays``, so the only way to answer it would be to print
-        a number as a version stamp. ``part_index`` named a column of ``PackedInstance`` that
-        version 4 removed; a caller that wants "how many distinct source surfaces does
-        this asset instance" reads ``mesh_representations``, which the mesh/voxel split already
-        computes, and a caller that wants which nodes reach one row reads
-        :meth:`representation_nodes`.
+        No key answers "which builder wrote this": format 5's 168 byte header carries no
+        build string, and the slot a reader once put a version stamp in holds ``num_rays``.
+        Nor does one say which source surface a representation came from, because
+        ``PackedInstance`` is a transform and a scale and nothing else; a caller that wants
+        "how many distinct surfaces does this asset instance" reads ``mesh_representations``,
+        which the type split already computes, and a caller that wants which nodes reach one
+        row reads :meth:`representation_nodes`.
+
+        ``counts`` and ``arrays`` are keyed and ordered by ``ARRAY_NAMES``, so they name the
+        one merged attribute stream rather than a mesh and a voxel stream.
         """
         voxels = (
             int(self.representation_rows["num_voxels"].astype(np.int64).sum())
             if self.representation_count()
             else 0
         )
-        voxel_mask = self.hierarchy.representation_is_voxel
+        voxel_mask = self.representation_rows["type"] == REPRESENTATION_TYPE_VOXEL
         tris = int(self.representation_rows["num_tris"].astype(np.int64).sum())
         leaf = int(np.count_nonzero(self.hierarchy.leaf_mask))
         return {
@@ -858,18 +895,18 @@ class AtreeResource(object):
         ``representation_labels``), and ``default_representation`` is the plain
         dict form of :meth:`default_representation`, ``None`` for a node without
         geometry. ``child0``, ``child1``, ``instance`` and ``mesh_representation`` are
-        ``None`` when the container marks them absent. The node summary's retired
-        source-surface key is deleted, not
-        re-expressed: version 4 removed the instance column that carried it, and
-        the node-derived replacement is :meth:`representation_owner_node`.
+        ``None`` when the container marks them absent. No key names a source surface,
+        because ``PackedInstance`` carries no such column; the node-derived answer to
+        "which node reaches this representation" is
+        :meth:`representation_owner_node`.
 
         ``lod_error`` and ``parent_lod_error`` stay two keys with two meanings: the first
         is the error of this node's **coarsest** representation, the second is the
         **finest** error of its parent's representations (``1e10`` at the root). On the
-        shipped version 4 assets a child's ``parent_lod_error`` equals its parent's
-        ``lod_error`` on all 2360 / 1572 / 1234 / 290 links, because every internal node
-        carries exactly one voxel level there, so the finest and the coarsest of that
-        ladder are the same row. That is a property of this build of the baker, not a
+        shipped assets a child's ``parent_lod_error`` equals its parent's ``lod_error`` on
+        every one of the 2366 / 1578 / 1239 / 295 parent links, bit for bit, because every
+        internal node carries exactly one voxel level there, so the finest and the coarsest
+        of that ladder are the same row. That is a property of this build of the baker, not a
         definition: neither key is derived from the other and neither is an alias for it.
         """
         index = self._check_node(node)
@@ -908,9 +945,15 @@ class AtreeResource(object):
         inspector can describe the picked representation and the CLI can describe
         a representation it only knows by number. Everything comes from the representation
         record, its material ranges and the header flags, which keeps the call
-        cheap enough to run on hover. ``has_colors`` is the flag the decoded
-        :class:`Geometry` obeys: voxel representations always carry a color slot, mesh
-        representations only when the header says so.
+        cheap enough to run on hover. ``kind`` is the record's own ``type`` field and
+        ``attribute_stride`` is the single width every representation shares, so the two
+        answer for a mesh row and a voxel row in the same terms.
+
+        ``has_colors`` is the flag the decoded :class:`Geometry` obeys: the color field is in
+        every record of either type, but a mesh whose asset left ``has_vertex_colors`` off
+        holds the white the builder substituted, and reporting that as a vertex color would
+        tint the surface with nothing. A voxel's color is always real, because its alpha lane
+        carries the NDF anisotropy or the coverage.
 
         ``elements`` is the element count of :attr:`Geometry.element_material`
         under the contract 3 rule for that array: one entry per triangle for a
@@ -940,7 +983,7 @@ class AtreeResource(object):
             label = None
         representation_index = self._check_representation(representation_index)
         rec = self.representation_rows[representation_index]
-        voxel = bool(self.hierarchy.representation_is_voxel[representation_index])
+        voxel = int(rec["type"]) == REPRESENTATION_TYPE_VOXEL
         ranges = self._material_ranges_of(representation_index)
         materials = sorted(set(int(row["material_index"]) for row in ranges))
         owner = int(self.hierarchy.representation_owner_node[representation_index])
@@ -962,9 +1005,7 @@ class AtreeResource(object):
             "voxels": int(rec["num_voxels"]),
             "bricks": bricks,
             "elements": bricks if voxel else triangles,
-            "attribute_stride": int(
-                rec["voxel_attribute_stride"] if voxel else rec["attribute_stride"]
-            ),
+            "attribute_stride": int(rec["attribute_stride"]),
             "owner_node": owner if owner >= 0 else None,
             "owner_instance": instance if instance >= 0 else None,
             "materials": materials,
