@@ -15,8 +15,11 @@ never modified) and proves, record by record:
 * A2 decoded vertex colors equal the written RGBA bytes, channel by channel.
 * A3 decoded tangents equal the written octahedral pair and the sign flag keeps
   the parity the builder derived it from.
-* A4 a voxel representation always has a readable color lane (stride 12) even when the
-  asset declares no vertex colors, while a mesh at stride 8 has none.
+* A4 the merged format 5 stream lays a colour field into every record of both kinds:
+  a voxel always decodes a readable colour lane (when the header enables the NDF its
+  alpha carries that payload even on an asset without vertex colours), while a mesh of
+  such an asset holds the builder's white fill in the field and reports no decoded
+  colours -- the flag answers the data, not the field.
 * A5 per brick material attribution at the core layer: one id per brick, plus
   the ``brick_counts`` / ``voxel_brick_index`` expansion into per voxel ids.
 * A6 ``render.channels.available_channels`` returns the contract list for those
@@ -330,21 +333,27 @@ def record_view(asset, representation_index):
 
 def _expected_channel_list(num_tex_coords, has_tangents, has_vertex_colors, voxel):
     # type: (int, bool, bool, bool) -> list
-    """Contract 9.2/9.3 restated independently of ``channels``.
+    """Contract 9.2 and 10.41 ruling 3 restated independently of ``channels``.
 
-    ``vertex_normal``, ``vertex_color`` and ``material_id`` are unconditional in FORMAT 5: the
-    one merged attribute stream gives every record an RGBA lane, and ``has_vertex_colors``
-    only says whether the lane carries source data or the white default. ``vertex_tangent``
-    needs the header flag, ``uvN`` needs ``num_tex_coords > N``, and the six material channels
-    stay because contract 5 degrades a missing map to the constant color or the vertex normal
-    instead of hiding the channel. A mesh and a voxel of the same asset therefore offer the
-    same list, which is what the unused ``voxel`` argument records.
-    The list is spelled out in dropdown order and never assembled from the module's own
-    tuples, so a reordered ``ALL_CHANNELS`` fails here instead of moving with it.
+    FORMAT 5 merged the two attribute streams, so every record of either kind carries a
+    colour field -- that is a byte fact the reader never denies. What the flags decide is
+    whether the field is *offered* as a channel: ``vertex_normal`` and ``material_id`` are
+    unconditional, ``vertex_color`` is offered for every voxel (its lane holds the baked
+    colour with the NDF payload in alpha) and for a mesh only when ``has_vertex_colors``
+    says the bytes are source data, because a mesh of an asset without the flag holds the
+    white fill and the channel would paint the placeholder (contract 9.2, 10.41 ruling 3).
+    ``vertex_tangent`` needs the header flag, ``uvN`` needs ``num_tex_coords > N``, and the
+    six material channels stay because contract 5 degrades a missing map to the constant
+    color or the vertex normal instead of hiding the channel.
+    The list is spelled out in dropdown order (docs/CONTRACT.md section 4: normal, tangent,
+    color, uv0..uv3, material) and never assembled from the module's own tuples, so a
+    reordered ``ALL_CHANNELS`` fails here instead of moving with it.
     """
-    out = ["vertex_normal", "vertex_color"]
+    out = ["vertex_normal"]
     if has_tangents:
         out.append("vertex_tangent")
+    if has_vertex_colors or voxel:
+        out.append("vertex_color")
     out.extend("uv%d" % index for index in range(num_tex_coords))
     out.append("material_id")
     out.extend(
@@ -498,7 +507,20 @@ class VertexColorDecodeTest(SynthCase):
 
     def test_voxel_colors_equal_the_written_rgba(self):
         # type: () -> None
+        """The decoded lane equals the written bytes at both ends of every voxel row.
+
+        Format 5 gives the voxel white rgb with the NDF anisotropy in alpha when the
+        header enables it, so distinct RGBA tuples are bounded by the 128 alpha values
+        the builder's payload range holds: a per-voxel-uniqueness demand is a format 4
+        memory (there the mesh lane could carry per-vertex rgb). What "equal the written
+        rgba" means now is anchored on the bytes the writer reported: first record and
+        last record of each row, plus the alpha lane answering per record.
+        """
         asset = self.A["uv4_full"]
+        lane = asset["color_lane"]
+        by_representation = {}
+        for entry in asset["manifest"]["attributes"]:
+            by_representation[int(entry["representation_index"])] = entry
         for representation in asset["voxel_representations"]:
             geo = self.geom(asset, representation)
             self.assertIsNotNone(geo.colors, "voxel %d lost its colors" % representation)
@@ -511,7 +533,23 @@ class VertexColorDecodeTest(SynthCase):
                 decoded, raw.astype(np.float32) * np.float32(1.0 / 255.0),
                 rtol=0.0, atol=1e-7, err_msg="voxel representation %d colors" % representation,
             )
-            self.assertEqual(int(len(np.unique(raw, axis=0))), int(count), "voxel %d colors are a flat fill" % representation)
+            entry = by_representation[representation]
+            self.assertEqual(
+                raw[0].tolist(), list(entry["bytes"][lane : lane + 4]),
+                "voxel %d first color is not the byte the writer reported" % representation,
+            )
+            self.assertEqual(
+                raw[count - 1].tolist(), list(entry["last_bytes"][lane : lane + 4]),
+                "voxel %d last color is not the byte the writer reported" % representation,
+            )
+            self.assertEqual(
+                int(len(np.unique(raw, axis=0))), int(len(np.unique(raw[:, 3]))),
+                "voxel %d rgb lane is not the constant the alpha payload rides in" % representation,
+            )
+            self.assertGreater(
+                int(len(np.unique(raw[:, 3]))), 1,
+                "voxel %d alpha is a flat fill, not the NDF payload" % representation,
+            )
 
     def test_colors_absent_for_a_mesh_without_the_flag(self):
         # type: () -> None
@@ -638,6 +676,14 @@ class ColorLaneTest(SynthCase):
 
     def test_voxel_color_lane_exists_and_is_readable(self):
         # type: () -> None
+        """A bare asset's voxels still answer: white rgb carrying the per voxel NDF in alpha.
+
+        The field is physically present in every record (the merged stream), and for a
+        voxel it holds data even when ``has_vertex_colors`` is off: the builder writes the
+        material colour in rgb and the NDF anisotropy in alpha when the header enables it,
+        which is what the shipped v5 assets measure (``AssemblyTreeResources.h`` states
+        "A is the NDF anisotropy ... white when the input has no colors").
+        """
         asset = self.A["uv1_bare"]
         for representation in asset["voxel_representations"]:
             geo = self.geom(asset, representation)
@@ -645,17 +691,43 @@ class ColorLaneTest(SynthCase):
             self.assertIn("color", records.dtype.names, representation)
             raw = np.asarray(records["color"], dtype=np.uint8)
             self.assertEqual(raw.shape, (count, 4), representation)
-            np.testing.assert_array_equal(raw, np.full((count, 4), 255, np.uint8))
+            np.testing.assert_array_equal(
+                raw[:, :3], np.full((count, 3), 255, np.uint8),
+                err_msg="representation %d voxel rgb is not the white default" % representation,
+            )
+            if asset["res"].voxel_ndf:
+                self.assertGreater(
+                    int(len(np.unique(raw[:, 3]))), 1,
+                    "representation %d alpha carries no NDF payload" % representation,
+                )
+            else:
+                np.testing.assert_array_equal(
+                    raw[:, 3], np.full(count, 255, np.uint8),
+                    err_msg="representation %d invented an alpha the header does not ask for" % representation,
+                )
             decoded = np.asarray(geo.colors, dtype=np.float32)
             self.assertEqual(decoded.shape, (count, 4), representation)
             np.testing.assert_allclose(
-                decoded, np.ones((count, 4), np.float32), rtol=0.0, atol=1e-6,
+                decoded, raw.astype(np.float32) * np.float32(1.0 / 255.0),
+                rtol=0.0, atol=1e-6,
                 err_msg="representation %d color slot is not readable" % representation,
+            )
+            self.assertTrue(
+                asset["res"].representation_summary(representation)["has_colors"],
+                "a voxel colour is data even in an asset without the flag",
             )
 
     def test_mesh_color_lane_exists_and_is_the_white_default(self):
         # type: () -> None
-        """``has_vertex_colors`` is 0 here, so the lane is present and white, not absent."""
+        """``has_vertex_colors`` is 0 here: the field is in every record and holds white.
+
+        The lane is a byte fact of the merged stream, so this proves it at the record
+        level with ``attribute_dtype`` and the raw stream. The decoded ``Geometry`` then
+        answers the *data* question, not the field question: a mesh whose asset declared
+        no vertex colours holds the builder's ``kWhite`` substitution, and reporting those
+        255s as a vertex colour would tint the surface with nothing (contract 9.2; the
+        same law ``tests/test_render_channels.py`` pins for the renderer).
+        """
         asset = self.A["uv1_bare"]
         representation_index = asset["mesh"]
         self.assertIn("color", attribute_dtype(12, False, False, 1, asset["res"].uv_bits).names)
@@ -665,43 +737,87 @@ class ColorLaneTest(SynthCase):
             np.asarray(records["color"], dtype=np.uint8), np.full((count, 4), 255, np.uint8)
         )
         geo = self.geom(asset, representation_index)
-        self.assertIsNotNone(geo.colors, "a mesh with no source colours lost its colour field")
-        np.testing.assert_allclose(
-            np.asarray(geo.colors, dtype=np.float32), np.ones((count, 4), np.float32),
-            rtol=0.0, atol=1e-6, err_msg="representation %d mesh colour lane" % representation_index,
+        self.assertIsNone(
+            geo.colors,
+            "the white fill is not a decoded vertex colour stream (contract 9.2)",
         )
         self.assertFalse(
             asset["res"].representation_summary(representation_index)["has_vertex_colors"],
             "the summary says this asset carries source colours, and it does not",
         )
-        self.assertTrue(
+        self.assertFalse(
             asset["res"].representation_summary(representation_index)["has_colors"],
-            "has_vertex_colors is 0 so the lane is white, and a white lane is still a lane",
+            "has_vertex_colors is 0 and the mesh lane holds only the white fill, "
+            "so the geometry reports no colours",
         )
 
     def test_both_kinds_offer_the_vertex_color_channel(self):
         # type: () -> None
-        asset = self.A["uv1_bare"]
+        """Both kinds carry the colour field in the stream; the dropdown follows the data.
+
+        On an asset that carries source colours the channel is offered for the mesh and
+        the voxel alike. On a bare asset the merged stream still gives both kinds a colour
+        field -- the byte-level fact the first loop proves -- and only the voxel, whose
+        field holds baked colour and the NDF payload, keeps ``vertex_color`` in its list;
+        the mesh whose field is the white fill is hidden (contract 9.2, 10.41 ruling 3).
+        """
+        full = self.A["uv4_full"]
         self.assertIn(
-            channels.VERTEX_COLOR, channels.available_channels(asset["res"], asset["mesh"])
+            channels.VERTEX_COLOR, channels.available_channels(full["res"], full["mesh"])
         )
-        for representation in asset["voxel_representations"]:
+        for representation in full["voxel_representations"]:
             self.assertIn(
                 channels.VERTEX_COLOR,
-                channels.available_channels(asset["res"], representation),
+                channels.available_channels(full["res"], representation),
                 "voxel representation %d hid vertex_color" % representation,
+            )
+        bare = self.A["uv1_bare"]
+        self.assertFalse(bare["res"].has_vertex_colors)
+        for representation in bare["representations"]:
+            records, _stride, _count, _base = record_view(bare, representation)
+            self.assertIn(
+                "color", records.dtype.names,
+                "representation %d of the merged stream lost its colour field" % representation,
+            )
+        self.assertNotIn(
+            channels.VERTEX_COLOR, channels.available_channels(bare["res"], bare["mesh"]),
+            "the white fill is offered as a colour the viewer cannot show",
+        )
+        for representation in bare["voxel_representations"]:
+            self.assertIn(
+                channels.VERTEX_COLOR, channels.available_channels(bare["res"], representation),
+                "voxel representation %d hid its NDF lane" % representation,
             )
 
     def test_the_colour_flag_answers_the_data_not_the_field(self):
         # type: () -> None
-        """An asset with source colours differs from a bare one only in the lane contents."""
+        """The field is in every record of both assets; only the data decides what decodes.
+
+        A bare asset and a coloured one share the stride, so ``attribute_dtype`` names
+        ``color`` for every representation of both. What differs is whether the decoder
+        reports the lane: a mesh answers the header flag, a voxel always answers because
+        its field carries the baked colour and the NDF payload.
+        """
         bare = self.A["uv1_bare"]
         full = self.A["uv4_full"]
         self.assertFalse(bare["manifest"]["has_vertex_colors"])
         self.assertTrue(full["manifest"]["has_vertex_colors"])
         for asset in (bare, full):
             for representation in asset["representations"]:
-                self.assertIsNotNone(self.geom(asset, representation).colors, representation)
+                records, _stride, _count, _base = record_view(asset, representation)
+                self.assertIn(
+                    "color", records.dtype.names,
+                    "%s/%d lost the colour field the merged stream must carry"
+                    % (asset["tag"], representation),
+                )
+                voxel = asset["res"].is_voxel_representation(representation)
+                decoded = self.geom(asset, representation).colors
+                self.assertEqual(
+                    decoded is not None, voxel or asset["has_vertex_colors"],
+                    "%s/%d reported colours %r for a lane the flag says is %r"
+                    % (asset["tag"], representation, decoded is not None,
+                       voxel or asset["has_vertex_colors"]),
+                )
         for asset in (bare, full):
             summary = asset["res"].representation_summary(asset["mesh"])
             self.assertEqual(summary["has_vertex_colors"], asset["manifest"]["has_vertex_colors"])
@@ -941,7 +1057,10 @@ class ChannelAvailabilityTest(SynthCase):
         self.assertFalse(rows["vertex_tangent"]["available"])
         self.assertEqual(rows["vertex_tangent"]["reason"], "asset stream carries no tangents")
         self.assertFalse(rows["vertex_color"]["available"])
-        self.assertEqual(rows["vertex_color"]["reason"], "asset stream carries no vertex colors")
+        self.assertEqual(
+            rows["vertex_color"]["reason"],
+            "asset declares no vertex colors, the mesh color field holds the white fill",
+        )
         for name in ("uv1", "uv2", "uv3"):
             self.assertFalse(rows[name]["available"], name)
             self.assertEqual(rows[name]["reason"], "asset has only 1 UV set(s)", name)
