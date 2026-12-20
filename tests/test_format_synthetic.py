@@ -46,12 +46,12 @@ K_INVALID = 0xFFFFFFFF
 #: ``atreeviewer`` (the writer and the reader have to agree by construction, not by
 #: sharing a constant), so the tags are named once here. A09/Q1 is settled and the
 #: value is ``"local"`` (A114/A115 landed with the wave 2 integration), so a file
-#: that still writes the retired tag is a broken fixture rather than a legal v4.
+#: that still writes the retired tag is a broken fixture rather than a legal file.
 SPACE_ASSEMBLY = "assembly"
 LOCAL_SPACE = "local"
 
 # ---------------------------------------------------------------------------
-# v4 wire names (docs/NAMING.md A01, A02, A122)
+# v5 wire names (docs/NAMING.md A01, A02, A122)
 #
 # The retired representation vocabulary was renamed in round 3, and the fixture writer
 # carries the same table (A123/A124), so this suite addresses the renamed PackedNode
@@ -101,16 +101,19 @@ class ContainerLayoutTest(unittest.TestCase):
         cls.info = read_back(cls.path)
 
     def test_element_sizes_match_the_contract_table(self):
-        # FORMAT 4 record widths (docs/FORMAT.md 4, cross read from the shipped
+        # FORMAT 5 record widths (docs/FORMAT.md 4, cross read from the shipped
         # files' array table): ``PackedInstance`` is 52 because the v3 u32 ``part_index``
-        # ahead of the transform matrix is gone, PackedNode is 76 and PackedCluster
-        # is 64 as before, and the small arrays are the same byte counts. dev4's
+        # ahead of the transform matrix is gone, PackedNode is 76 as before, and
+        # ``PackedRepresentation`` is 56: the v4 64 byte record carried a ``flags`` word plus
+        # both attribute stream bases, and format 5 replaced all three with one plain
+        # ``type`` column and one shared stream. The brick array moved up a slot when the
+        # second stream went, so the small arrays keep their byte counts. dev4's
         # writer declares the same table (synth_atree.ELEMENT_SIZES), which is why
         # this is checkable without the production reader at all.
-        self.assertEqual(ELEMENT_SIZES, (1, 52, 76, 4, 64, 12, 64, 12, 4, 1, 20, 1))
-        self.assertEqual(len(ARRAY_NAMES), 12)
+        self.assertEqual(ELEMENT_SIZES, (1, 52, 76, 4, 56, 12, 64, 12, 4, 20, 1))
+        self.assertEqual(len(ARRAY_NAMES), 11)
         self.assertEqual(HEADER_SIZE, 168)
-        self.assertEqual(FORMAT_VERSION, 4)
+        self.assertEqual(FORMAT_VERSION, 5)
         self.assertEqual(CONTAINER_VERSION, 2)
 
     def test_header_fields_sit_at_their_offsets(self):
@@ -132,15 +135,18 @@ class ContainerLayoutTest(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<I", header, 64)[0], 4)
         self.assertNotEqual(struct.unpack_from("<I", header, 68)[0], 0)
         self.assertNotEqual(struct.unpack_from("<I", header, 72)[0], 0)
-        # Format 3 closed the header with a pad word at 236. Format 4 has none: the
-        # twelve counts are the last field and they end exactly at HEADER_SIZE, which
-        # is the structural promise the pad slot used to stand in for.
-        self.assertEqual(120 + 4 * len(ARRAY_NAMES), HEADER_SIZE)
+        # Format 3 closed the header with a pad word at 236 and format 4 ended it with the
+        # twelve counts at 168. Format 5 has eleven counts that close at byte 164 with four
+        # bytes past them belonging to no field, so the last count word sits at 160 and the
+        # pad is the structural fact the count table has to leave alone.
+        self.assertEqual(120 + 4 * len(ARRAY_NAMES), 164)
+        self.assertEqual(HEADER_SIZE - 164, 4)
         self.assertEqual(
-            struct.unpack_from("<I", header, HEADER_SIZE - 4)[0],
-            int(self.info["counts"][ARRAY_NAMES[11]]),
-            "the count table must be the last thing in a format 4 header",
+            struct.unpack_from("<I", header, 160)[0],
+            int(self.info["counts"][ARRAY_NAMES[10]]),
+            "the attribute byte count is the last entry of a format 5 array table",
         )
+        self.assertEqual(header[164:HEADER_SIZE], b"\x00\x00\x00\x00")
 
     def test_array_table_is_self_consistent(self):
         counts = [int(self.info["counts"][name]) for name in ARRAY_NAMES]
@@ -148,8 +154,9 @@ class ContainerLayoutTest(unittest.TestCase):
         self.assertEqual(total, self.info["payload_size"])
         with open(self.path, "rb") as handle:
             header = handle.read(HEADER_SIZE)
-        # FORMAT 2: the count table begins at byte 120 (it began at 188 of 240).
-        table = struct.unpack_from("<12I", header, 120)
+        # FORMAT 2: the count table begins at byte 120 (it began at 188 of 240) and runs
+        # for one word per array, which is 164 bytes in and four bytes of pad out.
+        table = struct.unpack_from("<11I", header, 120)
         self.assertEqual(list(table), counts)
 
     def test_ranges_tile_the_payload_without_gaps(self):
@@ -182,21 +189,27 @@ class ContainerLayoutTest(unittest.TestCase):
         self.assertGreater(sphere[3], 0.0)
         self.assertTrue(all(minimum[i] - 1e-3 <= sphere[i] <= maximum[i] + 1e-3 for i in range(3)))
 
-    def test_strides_follow_the_attribute_rules(self):
-        mesh_stride = 4 + 4 + 4 + 4 * self.info["num_tex_coords"]
-        voxel_stride = 4 + 4 + 4 + 4 * self.info["num_tex_coords"]
+    def test_one_stride_covers_both_kinds(self):
+        # type: () -> None
+        """FORMAT 5 derives one record width from the header and gives it to every row.
+
+        The v4 writer published a mesh stride and a voxel stride, because the two kinds had
+        two streams and the mesh lane could skip the colour field. One stream and one
+        unconditional colour lane later there is one width, and the row's own ``type`` column
+        is the only thing that separates the two kinds.
+        """
+        derived = 4 + 4 + 4 + 4 * self.info["num_tex_coords"]
         representations = self.manifest["arrays"][ARRAY_NAMES[4]]
-        mesh = [row for row in representations if int(row["flags"]) & 1 == 0]
-        voxel = [row for row in representations if int(row["flags"]) & 1]
+        mesh = [row for row in representations if int(row["type"]) == 0]
+        voxel = [row for row in representations if int(row["type"]) == 1]
         self.assertTrue(mesh and voxel)
         for row in mesh:
-            self.assertEqual(int(row["attribute_stride"]), mesh_stride)
+            self.assertEqual(int(row["attribute_stride"]), derived)
             self.assertEqual(float(row["lod_error"]), 0.0)
         for row in voxel:
-            self.assertEqual(int(row["voxel_attribute_stride"]), voxel_stride)
+            self.assertEqual(int(row["attribute_stride"]), derived)
             self.assertGreater(float(row["lod_error"]), 0.0)
-        self.assertEqual(self.manifest["mesh_attribute_stride"], mesh_stride)
-        self.assertEqual(self.manifest["voxel_attribute_stride"], voxel_stride)
+        self.assertEqual(self.manifest["attribute_stride"], derived)
 
 
 class BrickBitFieldTest(unittest.TestCase):
@@ -298,10 +311,20 @@ class TortureAssetTest(unittest.TestCase):
         self.assertEqual(len(combos), 64, "expected the full 4x4x4x4 blockMax sweep")
 
     def test_full_brick_and_attribute_accounting(self):
+        # type: () -> None
+        """The one stream holds mesh vertices and voxels together.
+
+        FORMAT 4 could balance the voxel stream on its own because it was a separate array;
+        with the streams merged the byte count only closes when the mesh rows are added in,
+        so this is where a writer that still emits two runs shows up.
+        """
         counts = [len(record["offsets"]) for record in self.manifest["bricks"]]
         self.assertIn(64, counts)
-        stride = self.manifest["voxel_attribute_stride"]
-        self.assertEqual(sum(counts) * stride, self.manifest["counts"]["voxel_attributes"])
+        stride = self.manifest["attribute_stride"]
+        rows = self.manifest["arrays"][ARRAY_NAMES[4]]
+        verts = sum(int(row["num_verts"]) for row in rows if int(row["type"]) == 0)
+        self.assertGreater(verts, 0, "the torture asset carries no mesh vertices")
+        self.assertEqual((sum(counts) + verts) * stride, self.manifest["counts"]["attributes"])
         self.assertEqual(self.manifest["counts"]["bricks"], len(counts))
         for record in self.manifest["bricks"]:
             self.assertEqual(len(record["offsets"]), bin(int(record["mask"])).count("1"))
@@ -317,32 +340,62 @@ class AttributeStreamTest(unittest.TestCase):
         cls.info = read_back(cls.path)
 
     def test_record_spot_check(self):
+        # type: () -> None
         records = self.manifest["attributes"]
         self.assertTrue(records)
+        base = self.info["ranges"]["attributes"][0]
         for record in records[:8]:
-            base = self.info["ranges"]["mesh_attributes" if record["kind"] == "mesh" else "voxel_attributes"][0]
             start = base + int(record["offset"])
             blob = self.info["payload"][start : start + int(record["stride"])]
             self.assertEqual(len(blob), record["stride"])
             self.assertEqual(blob, bytes(record["bytes"]), "record for %s differs on disk" % record["kind"])
 
-    def test_mesh_record_layout(self):
-        record = next(r for r in self.manifest["attributes"] if r["kind"] == "mesh")
-        blob = bytes(record["bytes"])
-        uv_bytes = 4 * self.info["num_tex_coords"]
-        self.assertEqual(len(blob), 4 + 4 + 4 + uv_bytes)
-        self.assertEqual(blob[2:4], b"\x00\x00", "the octahedral normal carries two pad bytes")
-        self.assertIn(blob[7], (0x00, 0xFF), "the tangent sign byte must be 0x00 or 0xFF")
-        self.assertEqual(len(blob) - 12, uv_bytes, "uv sets start right after normal, tangent and color")
-        self.assertNotEqual(blob[8:12], b"\x00\x00\x00\x00", "vertex colors are enabled in this fixture")
+    def test_mesh_and_voxel_records_share_one_layout(self):
+        # type: () -> None
+        """One stream means one record: normal, tangent?, colour, then the UV sets.
 
-    def test_voxel_record_always_carries_a_color(self):
-        record = next(r for r in self.manifest["attributes"] if r["kind"] == "voxel")
-        blob = bytes(record["bytes"])
-        self.assertEqual(len(blob), self.manifest["voxel_attribute_stride"])
-        self.assertEqual(blob[2:4], b"\x00\x00")
-        self.assertEqual(len(blob[8:12]), 4, "RGBA8 follows the normal and tangent")
-        self.assertNotEqual(blob[8:12], b"\x00\x00\x00\x00")
+        The v4 writer had a mesh layout without a colour lane, so this test used to compare
+        two different shapes. Format 5 gives both kinds the same width and the same lane
+        order, and only the data in the colour lane separates them.
+        """
+        mesh = next(r for r in self.manifest["attributes"] if r["kind"] == "mesh")
+        voxel = next(r for r in self.manifest["attributes"] if r["kind"] == "voxel")
+        uv_bytes = 4 * self.info["num_tex_coords"]
+        width = 4 + 4 + 4 + uv_bytes
+        self.assertEqual(int(mesh["stride"]), int(voxel["stride"]))
+        self.assertEqual(int(mesh["stride"]), width)
+        self.assertEqual(self.manifest["attribute_stride"], width)
+        for record in (mesh, voxel):
+            blob = bytes(record["bytes"])
+            self.assertEqual(len(blob), width)
+            self.assertEqual(blob[2:4], b"\x00\x00", "the octahedral normal carries two pad bytes")
+            self.assertIn(blob[7], (0x00, 0xFF), "the tangent sign byte must be 0x00 or 0xFF")
+            self.assertEqual(len(blob) - 12, uv_bytes, "uv sets start after normal, tangent and color")
+            self.assertNotEqual(blob[8:12], b"\x00\x00\x00\x00", "vertex colors are enabled in this fixture")
+
+    def test_the_sampled_records_all_live_in_one_array(self):
+        # type: () -> None
+        """Every spot check offsets from the same base, which is what a merged stream means.
+
+        ``manifest["attributes"]`` is a sample, one record per representation, so this cannot
+        look for the absence of gaps. What it can do is require that the mesh samples and the
+        voxel samples are drawn from a single address space whose length is the row count of
+        both kinds times the one stride.
+        """
+        stride = self.manifest["attribute_stride"]
+        offsets = [int(record["offset"]) for record in self.manifest["attributes"]]
+        self.assertTrue(offsets)
+        self.assertEqual(len(set(offsets)), len(offsets), "two records claim one slot")
+        self.assertTrue(all(entry % stride == 0 for entry in offsets), "an offset is mid record")
+        rows = self.manifest["arrays"][ARRAY_NAMES[4]]
+        total = sum(
+            int(row["num_verts"]) if int(row["type"]) == 0 else int(row["num_voxels"])
+            for row in rows
+        )
+        self.assertEqual(total * stride, self.manifest["counts"]["attributes"])
+        self.assertLessEqual(max(offsets) + stride, self.manifest["counts"]["attributes"])
+        _start, length = self.info["ranges"]["attributes"]
+        self.assertEqual(length, self.manifest["counts"]["attributes"])
 
     def test_decode_infos_hold_the_bias_and_scale(self):
         entries = self.manifest["decode_infos"]
@@ -399,6 +452,46 @@ class HierarchySemanticsTest(unittest.TestCase):
                 self.assertEqual(int(row["instance_index"]), K_INVALID)
                 self.assertEqual(int(row[NODE_MESH_FIELD]), K_INVALID)
                 self.assertGreaterEqual(int(row["mip_level"]), 1)
+
+    def test_brick_offsets_are_relative_to_their_own_row(self):
+        # type: () -> None
+        """FORMAT 5 changed the meaning of ``vertex_offset``: it counts from the row, not the stream.
+
+        A v4 writer could put the attribute base in this column and stay consistent with the
+        global row formula the viewer used; format 5 must see 0 first and a strictly increasing
+        run that never leaves ``num_voxels``. The writer is the only place that decides, so this
+        is where the rule is caught before the production reader has to guess.
+        """
+        rows = self.arrays[ARRAY_NAMES[4]]
+        bricks = self.arrays[ARRAY_NAMES[9]]
+        self.assertTrue(len(rows), "the fixture writes no representations")
+        self.assertTrue(len(bricks), "the fixture writes no bricks")
+        checked = 0
+        for index, row in enumerate(rows):
+            if int(row["type"]) != 1:
+                continue
+            slot = int(row["brick_offset"])
+            span = bricks[slot : slot + int(row["num_bricks"])]
+            self.assertGreater(len(span), 0, "voxel row %d has no bricks" % index)
+            offsets = [int(entry["vertex_offset"]) for entry in span]
+            self.assertEqual(
+                offsets[0], 0,
+                "voxel row %d starts at %d, not at its own first voxel" % (index, offsets[0]),
+            )
+            self.assertTrue(
+                all(low < high for low, high in zip(offsets, offsets[1:])),
+                "voxel row %d brick offsets are not strictly increasing: %s" % (index, offsets),
+            )
+            filled = [
+                bin(int(entry["voxel_mask"][0])).count("1") + bin(int(entry["voxel_mask"][1])).count("1")
+                for entry in span
+            ]
+            self.assertTrue(
+                all(offset + n - 1 < int(row["num_voxels"]) for offset, n in zip(offsets, filled)),
+                "voxel row %d has a brick past its own range" % index,
+            )
+            checked += 1
+        self.assertGreater(checked, 1, "one voxel row proves nothing about the base")
 
     def test_instances_carry_rotation_and_anisotropic_scale(self):
         scales = []
@@ -465,14 +558,14 @@ class HierarchySemanticsTest(unittest.TestCase):
         for row in leaf_rows:
             self.assertEqual(spaces[row], LOCAL_SPACE, "row %d" % row)
         for row in range(len(rows)):
-            if int(rows[row]["flags"]) & 1:
+            if int(rows[row]["type"]) == 1:
                 self.assertGreater(float(rows[row]["lod_error"]), 0.0, "row %d" % row)
             else:
                 self.assertEqual(float(rows[row]["lod_error"]), 0.0, "row %d" % row)
 
     def test_one_mesh_representation_per_source_and_decode_info_per_representation(self):
         representations = self.arrays[ARRAY_NAMES[4]]
-        mesh = [row for row in representations if int(row["flags"]) & 1 == 0]
+        mesh = [row for row in representations if int(row["type"]) == 0]
         self.assertEqual(len(mesh), 2, "the fixture has two mesh rows")
         decode_indices = [int(row["decode_info_index"]) for row in representations]
         self.assertEqual(decode_indices, list(range(len(representations))))
@@ -484,10 +577,11 @@ class HierarchySemanticsTest(unittest.TestCase):
         used = {int(row["material_index"]) for row in ranges}
         self.assertGreaterEqual(len(used), 3)
         self.assertTrue(all(int(row["num_elements"]) > 0 for row in ranges))
-        for representation in self.arrays[ARRAY_NAMES[4]]:
+        for index, representation in enumerate(self.arrays[ARRAY_NAMES[4]]):
             first = int(representation["first_material_range"])
             owned = [int(row["first_element"]) for row in ranges[first : first + int(representation["num_material_ranges"])]]
-            self.assertEqual(owned, sorted(owned), "ranges of representation_index %s are not ordered" % representation["flags"])
+            self.assertEqual(owned, sorted(owned), "row %d ranges are not ordered by first_element" % index)
+            self.assertTrue(all(entry >= 0 for entry in owned), "row %d has a negative first_element" % index)
 
     def test_voxel_materials_mask_covers_the_voxel_ranges(self):
         mask = int(self.manifest["voxel_materials_mask"])
@@ -495,7 +589,7 @@ class HierarchySemanticsTest(unittest.TestCase):
         ranges = self.arrays["material_ranges"]
         used = set()
         for index, row in enumerate(representations):
-            if int(row["flags"]) & 1 == 0:
+            if int(row["type"]) == 0:
                 continue
             first = int(row["first_material_range"])
             for offset in range(int(row["num_material_ranges"])):
