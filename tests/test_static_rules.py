@@ -1031,6 +1031,68 @@ class RequirementMatrixTest(unittest.TestCase):
             self.assertEqual(cells[6], "in flight", "README row %s is labelled %s while it is in flight" % (cells[0], cells[6]))
 
 
+def _container_format_version(path):
+    # type: (str) -> int
+    """The ``format_version`` a written container declares, read from the header bytes.
+
+    The offset and the width come from ``core.container``'s own header dtype rather than a
+    literal, so the reader of a cached asset cannot drift away from the writer that made it.
+    Only the first ``HEADER_SIZE`` bytes are touched; the payload is never decoded here.
+    """
+    from atreeviewer.core import container as core_container
+
+    offset = int(core_container.HEADER_FIELD_OFFSETS["format_version"])
+    width = int(core_container.HEADER_DTYPE.fields["format_version"][1])
+    with open(path, "rb") as handle:
+        raw = handle.read(offset + width)
+    if len(raw) < offset + width:
+        raise AssertionError(
+            "%s is %d bytes, shorter than the field at %d the header declares"
+            % (os.path.basename(path), len(raw), offset)
+        )
+    return int.from_bytes(raw[offset : offset + width], "little")
+
+
+def supported_synthetic_assets():
+    # type: () -> dict
+    """``harness.synthetic_assets``, guaranteed to hand back a container this build reads.
+
+    ``harness.synthetic_assets`` rewrites only when the file is absent, and ``cache/`` is
+    gitignored, so a checkout that ran the suite before this build's format was settled keeps a
+    stale ``default_lz4.atree`` on disk and every case below dies inside ``load`` for a reason
+    that has nothing to do with the rule under test.  Asking the cached header which format it
+    declares and refreshing once through the harness's own ``refresh`` flag turns that into a
+    regenerated asset.  A file that still declares an unsupported version after a rewrite is a
+    fixture defect, so this refuses rather than skipping: the parity gate below has to stay red
+    when the synthetic layer cannot answer.
+    """
+    from atreeviewer.core import container as core_container
+
+    assets = harness.synthetic_assets()
+    stale = [
+        name
+        for name, path in sorted(assets.items())
+        if _container_format_version(path) not in core_container.SUPPORTED_FORMAT_VERSIONS
+    ]
+    if stale:
+        assets = harness.synthetic_assets(refresh=True)
+        still = [
+            name
+            for name, path in sorted(assets.items())
+            if _container_format_version(path) not in core_container.SUPPORTED_FORMAT_VERSIONS
+        ]
+        if still:
+            raise AssertionError(
+                "the synthetic writer rebuilt %s and they still declare a format version this "
+                "build refuses (%s supported); the fixture layer is not ported yet"
+                % (
+                    sorted(still),
+                    ", ".join(str(v) for v in core_container.SUPPORTED_FORMAT_VERSIONS),
+                )
+            )
+    return assets
+
+
 class OwnershipBoundaryTest(unittest.TestCase):
     """Ruling 10.21, second half: the CLI forwards, and what it copies is pinned."""
 
@@ -1215,8 +1277,9 @@ class OwnershipBoundaryTest(unittest.TestCase):
         """
         from atreeviewer.cli import controller as cli_controller
 
-        assets = harness.synthetic_assets()
+        assets = supported_synthetic_assets()
         checked = 0
+        walked = 0
         for name in sorted(assets):
             if not name.endswith("lz4"):
                 continue
@@ -1227,6 +1290,7 @@ class OwnershipBoundaryTest(unittest.TestCase):
             for node in range(real.resource.node_count()):
                 row = real.default_representation(node)
                 owner[node] = None if row is None else (row["representation_index"], row["kind"])
+            walked += len(owner)
             original = cli_controller._optional
             degraded = cli_controller.HeadlessController(fallback_reader=True)
 
@@ -1241,17 +1305,35 @@ class OwnershipBoundaryTest(unittest.TestCase):
                     None,
                     "the fallback reader grew the owner's method, so the degraded copy is dead code",
                 )
+                # Both halves have to walk the same tree.  Reading the degraded side's own
+                # node_count below silently checked a subset whenever the fallback reader
+                # parsed fewer rows than the owner, and the parity claim is worth nothing
+                # unless it covers every node the owner answered for.
+                self.assertEqual(
+                    degraded.resource.node_count(),
+                    len(owner),
+                    "%s: the fallback reader counts %d nodes where dev1 counts %d, so the "
+                    "node by node comparison below is not the whole tree"
+                    % (name, degraded.resource.node_count(), len(owner)),
+                )
                 for node in range(degraded.resource.node_count()):
                     row = degraded.default_representation(node)
                     mine = None if row is None else (row["representation_index"], row["kind"])
                     self.assertEqual(
                         mine,
                         owner[node],
-                        "node %d: the CLI's degraded choice %r is not dev1's choice %r" % (node, mine, owner[node]),
+                        "%s node %d: the CLI's degraded choice %r is not dev1's choice %r"
+                        % (name, node, mine, owner[node]),
                     )
                     checked += 1
             finally:
                 cli_controller._optional = original
+        self.assertEqual(
+            checked,
+            walked,
+            "the parity loop answered %d nodes but the owner answered %d, so a node went "
+            "uncompared" % (checked, walked),
+        )
         self.assertGreaterEqual(checked, 8, "the parity check saw too few nodes to mean anything")
         print("ownership: %d nodes where the CLI's degraded LOD rule equals dev1's" % checked)
 
@@ -1270,7 +1352,7 @@ class OwnershipBoundaryTest(unittest.TestCase):
         """
         from atreeviewer.cli import controller as cli_controller
 
-        path = harness.synthetic_assets()["default_lz4"]
+        path = supported_synthetic_assets()["default_lz4"]
         original = cli_controller._optional
         degraded = cli_controller.HeadlessController(fallback_reader=True)
 
@@ -1293,6 +1375,11 @@ class OwnershipBoundaryTest(unittest.TestCase):
                     rows = [row for row in rows if str(row.get("kind")) != "mesh"]
                 return rows
 
+        # Bound before the try.  The teardown below only has to undo a patch that happened,
+        # and an unbound name there used to replace the load's own refusal with
+        # ``UnboundLocalError: cannot access local variable 'resource'``, which hid the reason
+        # the case failed while still failing for the right one.
+        resource = None
         cli_controller._optional = hidden
         try:
             degraded.load(path)
@@ -1331,7 +1418,8 @@ class OwnershipBoundaryTest(unittest.TestCase):
             )
             self.assertAlmostEqual(float(row["lod_error"]), least, places=6)
         finally:
-            degraded.resource = resource
+            if resource is not None:
+                degraded.resource = resource
             cli_controller._optional = original
 
 

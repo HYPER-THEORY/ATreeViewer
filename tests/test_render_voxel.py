@@ -1309,10 +1309,14 @@ REAL_VOXEL_REPRESENTATION = 1
 #: distance alone. ``base_color`` reads the material constant with no lighting term.
 SPLIT_COLORS = ((0.90, 0.15, 0.15, 1.0), (0.12, 0.85, 0.25, 1.0))
 
-#: dev4's published fixture writer, imported the way ``tests/test_core_format.py`` imports it:
+#: The published fixture writer, imported the way ``tests/test_core_format.py`` imports it:
 #: consumed as a black box, never modified here, and only needed by the cases that have to
 #: hold a shape no shipped bake carries. The shipped tree stores what it stores, so a rule
 #: about a file the format allows but no asset ships is only testable through the writer.
+#: It is the format 5 writer: it stamps ``FORMAT_VERSION`` into the header the container
+#: module reads, publishes the eleven ``ARRAY_NAMES`` and the 56 byte representation row, and
+#: its manifest states one ``attribute_stride`` for the whole file, so a case below can ask
+#: what the stream is worth without repeating a byte width.
 _FIXTURES_DIR = os.path.join(_HERE, "fixtures")
 if _FIXTURES_DIR not in sys.path:
     sys.path.insert(0, _FIXTURES_DIR)
@@ -1330,6 +1334,32 @@ def _synth_assets():
 
 SYNTH = _synth_assets()
 NeedsSynth = unittest.skipIf(SYNTH is None, "the synthetic asset writer is not importable")
+
+
+def require_supported_writer():
+    # type: () -> int
+    """The format version the fixture writer stamps, refused when this build cannot read it.
+
+    A fault asset is written to a temporary directory and handed straight to the reader, so
+    the only thing between one of these cases and a green run is the version the writer
+    declares. Asking the writer and the container directly, instead of letting the load fail
+    deep inside ``read_container``, names the blocker as the fixture layer rather than the
+    rule under test. The comparison is against ``SUPPORTED_FORMAT_VERSIONS`` so it moves with
+    the library and never needs a number edited here.
+    """
+    from atreeviewer.core import container as core_container
+
+    import synth_atree
+
+    declared = int(synth_atree.FORMAT_VERSION)
+    if declared not in core_container.SUPPORTED_FORMAT_VERSIONS:
+        raise AssertionError(
+            "the fixture writer declares format version %d and this build reads %s, so no "
+            "synthetic shape is decodable; the case is blocked by the writer, not by the "
+            "rule it pins"
+            % (declared, ", ".join(str(v) for v in core_container.SUPPORTED_FORMAT_VERSIONS))
+        )
+    return declared
 
 
 def _real_resource():
@@ -2011,17 +2041,21 @@ def _unit_normals(rgb):
 class VoxelSpaceRuleTest(unittest.TestCase):
     """Contract section 4 and docs/FORMAT.md: local places, assembly never does.
 
-    ``core.hierarchy.space_name`` raises for a representation no node references, and the comment
-    there says why: guessing draws the geometry in the wrong space.  Measured on the current
-    format 4 bake of asset D, all 145 assembly rows belong to interior nodes and 146 of the
-    165 rows are leaf owned, of which 20 answer local (``py tools/_mip_scan.py``, which
-    derives the split from the owner rule in ``docs/FORMAT.md`` section 6;
-    ``test_real_asset_spaces_follow_the_same_rule`` below reads the same split back out of
-    the product reader, and ``test_real_asset_refuses_a_node_outside_the_tree`` pins the row
-    and pick counts).  The archived v3 build of the same tree read 147 assembly to 20 local
-    of 167, which is the pair this docstring carried before the reauthor.  Almost all of the
-    geometry on screen depends on this rule being read rather than assumed, which is why an
-    unreadable space stays an error and never becomes a default.
+    ``core.model.HierarchyIndex.space_name`` raises for a representation no node references,
+    and the comment there says why: guessing draws the geometry in the wrong space.  The
+    container stores no space column at all -- the 56 byte representation row names the lanes
+    in ``core.container.REPRESENTATION_DTYPE`` and none of them is a space -- so the answer is
+    derived from who references the row, which is what makes the split measurable rather than
+    declared.  Measured on the format 5 bake of asset D, all 150 assembly rows belong to
+    interior nodes and 17 of the 167 rows are leaf owned, and those 17 are exactly the rows
+    that answer local (``py tools/_mip_scan.py``, which derives the split from the owner rule
+    in ``docs/FORMAT.md`` section 6; ``test_real_asset_spaces_follow_the_same_rule`` below
+    reads the same split back out of the product reader, and
+    ``test_real_asset_refuses_a_node_outside_the_tree`` pins the row and pick counts and
+    re-derives each token from its owner rather than trusting a stored field).  Asset A gives
+    the same rule at 45 local to 1186 assembly of 1231 rows.  Almost all of the geometry on
+    screen depends on this rule being read rather than assumed, which is why an unreadable
+    space stays an error and never becomes a default.
     """
 
     class _Stub:
@@ -2168,10 +2202,11 @@ class VoxelSpaceRuleTest(unittest.TestCase):
         # The second half of this case used to walk asset D for a representation whose
         # space token fell outside ``DRAW_SPACE_LANES`` and pinned the refusal on it. That
         # premise did not go stale with the re-bake, it went impossible with the format:
-        # v4 stores no space column at all, the answer is derived from who references the
-        # row (``core/model.py`` ``space_name`` -> local for a leaf owner, assembly for an
-        # interior owner, and it refuses a row no node reaches). So no v4 container can
-        # answer a third token, and a shipped bake holds no unreferenced row either: the
+        # format 5 stores no space column at all -- ``REPRESENTATION_DTYPE`` has fourteen
+        # lanes and none of them is a space -- so the answer is derived from who references
+        # the row (``core/model.py`` ``space_name`` -> local for a leaf owner, assembly for
+        # an interior owner, and it refuses a row no node reaches). So no format 5 container
+        # can answer a third token, and a shipped bake holds no unreferenced row either: the
         # counter-example reviewer2 opened loads and answers, because the refusal is asked
         # for and not read at ``core/resource.py`` ``summary`` time. Two things are pinned
         # instead of a number -- the rows this asset does hold are checked against the rule
@@ -2229,22 +2264,52 @@ class VoxelSpaceRuleTest(unittest.TestCase):
         row of the same file keeps working -- which is what the old version of this half got
         backwards when it waited for a load-time error and never got one.
 
-        The file is dev4's published ``unreferenced_representation`` fault and its published
-        verdict, so the shape is not invented here: ``SHAPE_VERDICTS["bake_orphans"]`` and
+        The file is the fixture writer's published ``unreferenced_representation`` fault and
+        its published verdict, so the shape is not invented here:
+        ``SHAPE_VERDICTS["bake_orphans"]`` and
         ``FAULT_READER_VERDICTS["unreferenced_representation_raw"]`` both put the answer in
         the model layer, lazily, and the fragment asserted below is their string rather than
         a copy of it. The honest sibling written into the same directory is the control:
         without it, a refusal that came from an unreadable file would look like the rule.
         """
+        from atreeviewer.core import container as core_container
         from atreeviewer.core.errors import AtreeFormatError
         from atreeviewer.core.resource import AtreeResource
 
+        require_supported_writer()
         tmp = tempfile.TemporaryDirectory(prefix="atree_orphan_")
         self.addCleanup(tmp.cleanup)
         path = os.path.join(tmp.name, "orphan_raw.atree")
         manifest = SYNTH.write_fault_asset(path, "unreferenced_representation")
         self.assertEqual(manifest["fault_expectation"], "refuse",
                          "the fault table no longer calls an unreferenced row a refusal")
+        # The writer and the reader have to agree on the row they are arguing about, and the
+        # row is a format 5 fact: it lives in the array the container publishes under
+        # ``REPRESENTATION_ARRAY``, at the element width the container's own dtype states, and
+        # every one of its rows carries the file's single attribute stride. Nothing below
+        # restates a byte count or an array name; each is read off the table the other side
+        # parses with, so a rename or a widened row fails here instead of silently passing.
+        representation_name = core_container.REPRESENTATION_ARRAY
+        self.assertEqual(
+            int(core_container.ARRAY_ELEMENT_SIZES[
+                list(core_container.ARRAY_NAMES).index(representation_name)]),
+            int(core_container.REPRESENTATION_DTYPE.itemsize),
+            "the array table says a representation row is %d bytes, the dtype the reader "
+            "parses with says %d"
+            % (core_container.ARRAY_ELEMENT_SIZES[
+                list(core_container.ARRAY_NAMES).index(representation_name)],
+               core_container.REPRESENTATION_DTYPE.itemsize),
+        )
+        rows_written = manifest["arrays"][representation_name]
+        self.assertEqual(len(rows_written), int(manifest["counts"][representation_name]),
+                         "the manifest names %d representations and laid out %d"
+                         % (manifest["counts"][representation_name], len(rows_written)))
+        strides = {int(row["attribute_stride"]) for row in rows_written}
+        self.assertEqual(
+            strides, {int(manifest["attribute_stride"])},
+            "the file states one attribute stride (%s) but its rows carry %s -- a second "
+            "stream is back" % (manifest["attribute_stride"], sorted(strides)),
+        )
         layer, detail = SYNTH.FAULT_READER_VERDICTS["unreferenced_representation_raw"]
         self.assertEqual(layer, "lazy", "the published verdict moved off the lazy answer")
         self.assertTrue(detail.startswith("model:"), detail)
@@ -2395,6 +2460,141 @@ class VoxelSpaceRuleTest(unittest.TestCase):
         self.assertNotIn("INDICES_PER_VOXEL = ", source,
                          "voxel_compute restates the constant instead of importing it")
         self.assertIn("from .voxel import INDICES_PER_VOXEL", source)
+
+
+class EmptyProxyRepresentationTest(unittest.TestCase):
+    """A representation row that stores nothing decodes to an empty geometry, not an error.
+
+    Format 5 stores one representation row per level, holding the mesh, voxel and attribute
+    lanes side by side (``core.container.REPRESENTATION_DTYPE``, whose itemsize this class
+    reads rather than restates), so a row is genuinely allowed to carry
+    ``num_verts = num_tris = num_voxels = num_bricks = 0``: the coarse BVH proxies at the top of
+    an assembly tree bound their children and draw nothing of their own. Every shipped bake
+    has such rows, and they are the rows the render loop reaches most often, because a node's
+    default pick is the coarsest level the error budget allows.
+
+    Refusing them -- or uploading them as a half-initialised buffer -- is the difference between
+    a tree that renders and an asset that will not open, so this walks every row of the shipped
+    asset, derives the empty set from the table rather than naming an index, and pins three
+    separate things: the decode, the upload, and the element ranges the material split reads.
+    The row counts are printed rather than asserted as literals, because the number of proxies
+    is a property of the bake and not of the format.
+    """
+
+    def empty_rows(self, resource):
+        # type: (object) -> list
+        """Row indices whose representation stores no vertices, no triangles and no voxels."""
+        from atreeviewer.core import container as core_container
+
+        rows = resource.representation_rows
+        lanes = ("num_verts", "num_tris", "num_voxels", "num_bricks")
+        for lane in lanes:
+            self.assertIn(lane, rows.dtype.names,
+                          "the representation table lost lane %r: %s" % (lane, rows.dtype.names))
+        # The table the product reader hands over and the table the container parses have to be
+        # the same row, lane for lane and byte for byte, or "stores nothing" means two things.
+        self.assertEqual(
+            tuple(rows.dtype.names), tuple(core_container.REPRESENTATION_DTYPE.names),
+            "the reader's representation row is %s, the container parses %s"
+            % (rows.dtype.names, core_container.REPRESENTATION_DTYPE.names),
+        )
+        self.assertEqual(
+            int(rows.dtype.itemsize), int(core_container.REPRESENTATION_DTYPE.itemsize),
+            "the reader's representation row is %d bytes, the container's is %d"
+            % (rows.dtype.itemsize, core_container.REPRESENTATION_DTYPE.itemsize),
+        )
+        mask = np.ones(int(rows.shape[0]), dtype=bool)
+        for lane in lanes:
+            mask &= np.asarray(rows[lane], dtype=np.int64) == 0
+        return [int(i) for i in np.flatnonzero(mask)]
+
+    def test_the_shipped_asset_carries_empty_proxies(self):
+        # type: () -> None
+        """The premise itself: a real bake has rows that store no geometry."""
+        resource = _real_resource()
+        empties = self.empty_rows(resource)
+        self.assertTrue(
+            empties,
+            "no representation row of asset %s stores nothing, so the case below proves "
+            "nothing about the empty-proxy rule" % REAL_ASSET,
+        )
+        # Every one of them is reached from the tree, and the split of the table into the two
+        # kinds still adds up -- the row type lane is the only thing that tells them apart.
+        total = int(resource.representation_count())
+        voxel_flags = np.asarray(resource.hierarchy.representation_is_voxel).astype(bool)
+        self.assertEqual(int(voxel_flags.shape[0]), total,
+                         "asset %s: the voxel flag column counts %d rows, the table counts %d"
+                         % (REAL_ASSET, int(voxel_flags.shape[0]), total))
+        self.assertEqual(
+            total, int(voxel_flags.sum()) + int((~voxel_flags).sum()),
+            "asset %s: %d rows do not split into %d voxel and %d mesh"
+            % (REAL_ASSET, total, int(voxel_flags.sum()), int((~voxel_flags).sum())),
+        )
+        self.assertEqual(int(resource.node_count()), int(np.asarray(resource.nodes).shape[0]),
+                         "asset %s: node_count disagrees with the node table" % REAL_ASSET)
+        print("  real %s: %d rows (%d voxel / %d mesh), %d store no geometry %s"
+              % (REAL_ASSET, total, int(voxel_flags.sum()), int((~voxel_flags).sum()),
+                 len(empties), empties))
+
+    def test_an_empty_proxy_uploads_as_an_empty_geometry(self):
+        # type: () -> None
+        """Decode, upload and element ranges all answer "nothing", and none of them raises."""
+        resource = _real_resource()
+        for row in self.empty_rows(resource):
+            geo = resource.geometry(row)
+            self.assertEqual(int(geo.vertex_count), 0, "empty proxy %d has vertices" % row)
+            self.assertEqual(int(geo.brick_count), 0, "empty proxy %d has bricks" % row)
+            self.assertEqual(int(np.asarray(geo.positions).size), 0,
+                             "empty proxy %d has position bytes" % row)
+            self.assertEqual(int(np.asarray(geo.indices).size), 0,
+                             "empty proxy %d has an index stream" % row)
+            block, indices, _meta = build_vertex_block(geo)
+            self.assertEqual(int(np.asarray(block).nbytes), 0,
+                             "empty proxy %d uploaded %d bytes of vertex block"
+                             % (row, int(np.asarray(block).nbytes)))
+            self.assertEqual(int(np.asarray(indices).size), 0,
+                             "empty proxy %d uploaded %d indices" % (row, int(np.asarray(indices).size)))
+            ranges = element_ranges(geo, int(np.asarray(indices).size))
+            self.assertEqual(
+                len(ranges), 1,
+                "empty proxy %d answered %d element ranges; the honest answer for a stream of "
+                "nothing is one empty run" % (row, len(ranges)),
+            )
+            self.assertEqual(int(ranges[0].first_element), 0, "empty proxy %d starts elsewhere" % row)
+            self.assertEqual(int(ranges[0].count), 0, "empty proxy %d claims elements" % row)
+            summary = resource.representation_summary(row)
+            for field in ("vertices", "triangles", "indices", "voxels", "bricks", "elements"):
+                self.assertEqual(
+                    int(summary[field]), 0,
+                    "empty proxy %d reports %d in summary field %r" % (row, summary[field], field),
+                )
+
+    def test_an_empty_proxy_still_has_a_space_answer(self):
+        # type: () -> None
+        """An empty row is still a row: the transform rule applies to it like any other.
+
+        Drawing nothing does not exempt a representation from the space law, because the pick
+        that reaches it came from a real node, and a proxy that answered with a third token
+        would take the ``transform_for`` branch that raises rather than contributing no pixels.
+        """
+        resource = _real_resource()
+        rows = int(resource.representation_count())
+        empties = set(self.empty_rows(resource))
+        seen = 0
+        for row in sorted(empties):
+            token = str(resource.representation_space(row))
+            self.assertIn(token, DRAW_SPACE_LANES, "empty proxy %d answers %r" % (row, token))
+            owner = resource.representation_owner_node(row)
+            self.assertIsNotNone(owner, "empty proxy %d is reached by no node" % row)
+            matrix = transform_for(resource, int(owner), row)
+            self.assertEqual(matrix.shape, (4, 4), "empty proxy %d placed with %s" % (row, matrix.shape))
+            if token == DRAW_SPACE_ASSEMBLY:
+                np.testing.assert_array_equal(
+                    matrix, np.eye(4, dtype=np.float32),
+                    "assembly proxy %d got a non identity placement" % row,
+                )
+            seen += 1
+        self.assertEqual(seen, len(empties), "the loop skipped empty proxies")
 
 
 class DrawSpaceAbiTest(unittest.TestCase):

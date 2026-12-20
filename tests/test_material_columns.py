@@ -57,6 +57,7 @@ if str(ROOT) not in sys.path:
 import numpy as np  # noqa: E402
 
 from atreeviewer import _deps  # noqa: E402
+from atreeviewer.core import container as core_container  # noqa: E402
 from atreeviewer.core.model import Geometry  # noqa: E402
 from atreeviewer.core.resource import AtreeResource  # noqa: E402
 from atreeviewer.render import geometry as render_geometry  # noqa: E402
@@ -262,7 +263,7 @@ class ElementRangesColumnTest(unittest.TestCase):
             self.assertEqual(int(drawn.size), elements, representation)
             if not np.array_equal(drawn, want):
                 # Built only on failure: the message walks the column, and the
-                # happy path must not pay for it 1237 times.
+                # happy path must not pay for it once per representation.
                 self.fail(report_mismatch(key, representation, geo.kind, drawn, want))
             if elements:
                 self.assertEqual(
@@ -325,6 +326,162 @@ class ElementRangesColumnTest(unittest.TestCase):
         # type: () -> None
         stats = self.cross_check("D")
         self.assertGreater(stats["boxes"], stats["bricks"], "D never exercises the expansion")
+
+
+@unittest.skipUnless(resources_ready(), "the shipped assets are not present")
+class AttributeStreamLawTest(unittest.TestCase):
+    """The one stream these columns are read out of, measured on the shipped containers.
+
+    Format 5 stores a single attribute array and one file-wide ``attribute_stride``, so a mesh
+    vertex and a voxel are records of the same stream. That is what makes the material columns
+    above comparable at all: ``element_ranges`` walks index runs of a stream that carries both
+    kinds, and a second per-kind stream would let the two sides of this file disagree without
+    any run going untiled.
+
+    Every width below is derived from ``core.container.attribute_dtype`` -- the same function
+    the decoder reads its records through -- rather than written as a byte literal, so a
+    re-ordered record or a lane that changes width fails here with the field named instead of
+    silently shrinking a check. Three claims, all measurable on a shipped bake:
+
+    * the record is ``normal``, an optional ``tangent``, ``color``, then ``uv0..uvN``, in uniform
+      slots, and the slots tile the stride with no gap and no overrun;
+    * the ``color`` slot is in the record even on an asset whose ``has_vertex_colors`` is false,
+      which is the "colour is present but uniform" law -- ``has_vertex_colors`` reports what
+      the bytes say, not whether they exist;
+    * the stream is sized by mesh vertices AND voxels together, which is only true of one
+      shared array; two per-kind streams would each come out short.
+
+    A mesh record also carries a uv lane here, because ``num_tex_coords`` is a file-level field
+    and the record has no per-kind variant.
+    """
+
+    def law(self, key):
+        # type: (str) -> dict
+        res = resource(key)
+        rows = res.representation_rows
+        strides = sorted({int(value) for value in rows["attribute_stride"]})
+        self.assertEqual(
+            len(strides), 1,
+            "asset %s has %d distinct attribute strides %s; format 5 publishes one stream and "
+            "one record width for the whole file" % (key, len(strides), strides),
+        )
+        stride = strides[0]
+        self.assertGreaterEqual(
+            int(res.num_tex_coords), 1,
+            "asset %s stores no uv lane, so a mesh record carries no texture set" % key,
+        )
+        dtype = core_container.attribute_dtype(
+            stride, res.has_tangents, res.has_vertex_colors, res.num_tex_coords
+        )
+        want_names = (
+            ["normal"]
+            + (["tangent"] if res.has_tangents else [])
+            + ["color"]
+            + ["uv%d" % i for i in range(int(res.num_tex_coords))]
+        )
+        self.assertEqual(
+            list(dtype.names), want_names,
+            "asset %s decodes its attribute record as %s, the format 5 order is %s"
+            % (key, list(dtype.names), want_names),
+        )
+        offsets = [int(dtype.fields[name][1]) for name in want_names]
+        widths = [int(dtype.fields[name][0].itemsize) for name in want_names]
+        slots = [b - a for a, b in zip(offsets, offsets[1:])] + [stride - offsets[-1]]
+        self.assertTrue(all(off >= 0 for off in offsets), "asset %s has a negative field offset" % key)
+        self.assertEqual(
+            len(set(slots)), 1,
+            "asset %s packs its record into %d slots %s; the stream is uniform, so a lane that "
+            "moved changes the record for both kinds at once" % (key, len(slots), slots),
+        )
+        slot = slots[0]
+        self.assertEqual(
+            slot, max(widths),
+            "asset %s has a %d byte slot holding a %d byte lane -- a field either overruns its "
+            "slot or leaves bytes no field claims" % (key, slot, max(widths)),
+        )
+        self.assertEqual(
+            stride, slot * len(want_names),
+            "asset %s: stride %d is not %d records of %d byte slots; the header's own "
+            "attribute_stride law is broken" % (key, stride, len(want_names), slot),
+        )
+        self.assertEqual(
+            stride, int(res.header.attribute_stride),
+            "asset %s: the header derives %d and the rows state %d"
+            % (key, res.header.attribute_stride, stride),
+        )
+        self.assertIn(
+            "color", want_names,
+            "asset %s has no colour lane at all, so the shader's has_color flag and this file's "
+            "colour checks have nothing to read" % key,
+        )
+        self.assertEqual(
+            int(dtype.fields["color"][0].itemsize),
+            slot,
+            "asset %s: the colour lane is %d bytes in a %d byte slot even though "
+            "has_vertex_colors is %s -- the lane is not the full record slot the shaders read"
+            % (key, int(dtype.fields["color"][0].itemsize), slot, res.has_vertex_colors),
+        )
+        # One stream, sized by both kinds. This is the claim the whole file rests on.
+        counts = (
+            np.asarray(rows["num_verts"], dtype=np.int64)
+            + np.asarray(rows["num_voxels"], dtype=np.int64)
+        )
+        records = int(counts.sum())
+        stream_bytes = int(np.asarray(res.attributes).shape[0])
+        self.assertEqual(
+            records * stride,
+            stream_bytes,
+            "asset %s: %d mesh vertices plus %d voxels at stride %d need %d bytes, the array is "
+            "%d -- a per-kind stream is back"
+            % (key, int(np.asarray(rows["num_verts"]).sum()),
+               int(np.asarray(rows["num_voxels"]).sum()), stride, records * stride, stream_bytes),
+        )
+        # The row spans do more than fit: sorted by start they TILE the stream, with no gap, no
+        # overlap and no overrun. A representation that stores no records sits at the end offset
+        # with a zero length span, which is why the bound is asked of each row's own count rather
+        # than of a bare ``offset + stride`` -- that form reads the last proxy as an overrun.
+        offsets = np.asarray(rows["attribute_offset"], dtype=np.int64)
+        spans = sorted(
+            (int(offsets[i]), int(offsets[i] + counts[i] * stride))
+            for i in range(int(counts.shape[0])) if int(counts[i]) > 0
+        )
+        self.assertTrue(spans, "asset %s has no non-empty attribute span" % key)
+        cursor = 0
+        for start, end in spans:
+            self.assertEqual(
+                start, cursor,
+                "asset %s: attribute spans do not tile the stream -- a span starts at %d where "
+                "the previous one ended at %d" % (key, start, cursor),
+            )
+            cursor = end
+        self.assertEqual(
+            cursor, stream_bytes,
+            "asset %s: the row spans cover %d of %d stream bytes" % (key, cursor, stream_bytes),
+        )
+        return {
+            "stride": stride,
+            "slot": slot,
+            "lanes": len(want_names),
+            "records": records,
+            "rows": int(rows.shape[0]),
+            "spans": len(spans),
+        }
+
+    def test_asset_D_attribute_stream_is_one_stream_with_one_law(self):
+        # type: () -> None
+        facts = self.law("D")
+        self.assertGreater(facts["rows"], 1, "D is too small to prove the stream law")
+        self.assertGreater(facts["records"], 0, "D stores no attribute records at all")
+        print("  asset D stream: %d rows, %d records, stride %d = %d slots x %d lanes"
+              % (facts["rows"], facts["records"], facts["stride"], facts["slot"], facts["lanes"]))
+
+    def test_asset_A_attribute_stream_is_one_stream_with_one_law(self):
+        # type: () -> None
+        """The larger container, on the tier that is documented to decode it (see ``SHIPPED_KEYS``)."""
+        if not FULL:
+            raise unittest.SkipTest("10.8: decoding asset A costs 1.20 s and the default run answers on tier D")
+        facts = self.law("A")
+        self.assertGreater(facts["records"], 1000000, "A no longer carries a large shared stream")
 
 
 class ColorStreamPresenceTest(unittest.TestCase):

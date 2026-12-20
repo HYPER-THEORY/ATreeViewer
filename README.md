@@ -7,7 +7,7 @@ and drawn through wgpu.
 
 ## Record status
 
-Two families of references in this file and under `docs/` name retired paths. They are
+Three families of references in this file and under `docs/` name retired paths. They are
 history, not live pointers, and they are left in place because they record what was
 measured rather than what is currently runnable:
 
@@ -16,6 +16,18 @@ measured rather than what is currently runnable:
   `docs/v4_gaplist.md`. The four standing documents are `ARCHITECTURE.md`,
   `CONTRACT.md`, `FORMAT.md` and `NAMING.md`. The retired text is readable in git at
   commit `c8ed955`.
+- The one-off forensic probes of the format 4 investigation were retired from
+  `tools/` with the format 5 migration: `tools/_v4survey.py` and `tools/v4_layout.py`
+  (the v3/v4 layout surveys), `tools/_nvab.py` and `tools/_nvdata.py` (the
+  normal-channel scratch comparisons). None had a live consumer. The checks that
+  survived are the gates (`tools/_scan.py`, `tools/_order_scan.py`,
+  `tools/_mip_scan.py`, `tools/_ladder_scan.py`, `tools/_run_audit.py`, all reading
+  the format 5 layout) and the maintained utilities (`tools/check_ascii.py`,
+  `tools/check_py310.py`, `tools/visual_acceptance.py`, `tools/pixel_baseline/`,
+  `tools/outward_freeze.json`); the historical naming ledgers `tools/_rename.py` and
+  `tools/_apply_naming.py` stay as the record of the rename. The deleted probes are
+  readable in git at commit `cb81dee`, and the naming and contract rows that still
+  name them are those files' own residue.
 - `tests/test_ui_app.py` was retired by the user's decision, because it started a fleet
   of independent GUI child processes. Sentences that name it, its 104 cases or its
   timings describe the tree before that change. Its requirement evidence was moved:
