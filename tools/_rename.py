@@ -2839,7 +2839,7 @@ def reference_report(root):
         by_name.setdefault(rel.rsplit("/", 1)[-1], []).append(rel)
         if rel.startswith(DEFINING_PREFIXES):
             defined.update(name_tokens(text))
-            # A module's own name is not spelled inside itself, so ``:mod:`tools.v4_layout```
+            # A module's own name is not spelled inside itself, so ``:mod:`tools._ladder_scan```
             # would read as dead without these: the file stem and every component of the
             # dotted path are part of what the tree defines.
             defined.update(part for part in rel[:-3].split("/") if part)
