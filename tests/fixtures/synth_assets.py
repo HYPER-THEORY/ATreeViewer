@@ -61,15 +61,23 @@ whole ladder block. Four calls state that shape:
     ``tied_archetypes``, ``tie_groups``, the span and reply list censuses, and
     ``reply_list_sample`` -- the reply list of one leaf as the reader states it.
 
-Every representation row of a bake asset carries ``SHIPPED_RANGE_COUNT`` material ranges whose
-``material_index`` values are the ordered tuple ``(0, 1)``, both non empty, tiling the row's own
-elements. That is the shipped law, counted on the four bakes in ``docs/review/w6_fixture_shape.md``:
-``num_material_ranges`` is 2 on all 1236 / 842 / 637 / 165 rows there and the range table is exactly
-twice the row count. Before it, the writer cycled materials over a row's elements, so roughly 97 per
-cent of rows collapsed onto a single range and the corpus never took the two range path a shipped
-file always takes. ``shipped_range_bricks`` and ``shipped_range_materials`` lay elements out to
-order, ``_check_bake_manifest`` measures the result from the written arrays, and the histogram lands
-in ``bake_case["material_range_law"]``.
+Format 5 states the range law per representation kind, and the writer keeps that split. A mesh
+row carries ``SHIPPED_RANGE_COUNT`` material ranges whose ``material_index`` values are the
+ordered tuple ``(0, 1)``, both non empty, tiling the row's own elements. A voxel row carries 2
+ranges when its source used both materials, 1 when the source used a single material, and none
+on an empty proxy level. That is the shipped law, counted on the four bakes in
+``docs/review/w6_fixture_shape.md``: ``num_material_ranges`` is 2 on all 7 / 7 / 3 / 3 mesh rows
+and {0: 6, 1: 43, 2: 1175} / {0: 2, 1: 20, 2: 808} / {0: 2, 1: 14, 2: 620} / {0: 2, 1: 6,
+2: 156} on the 1224 / 830 / 636 / 164 voxel rows, so the range table is the sum of the per row
+counts -- 2407 / 1650 / 1260 / 324 over 1231 / 837 / 639 / 167 rows -- and not twice anything.
+The bake asset reaches all three voxel counts on purpose: the coarsest level of every ladder is
+a single material row (``single_range_bricks``) and the root's proxy level is an empty row,
+which is the shape the shipped files carry for the root row that stores zero voxels. Before the
+law, the writer cycled materials over a row's elements, so roughly 97 per cent of rows collapsed
+onto a single range and the corpus never took the two range path a shipped file always takes;
+``shipped_range_bricks``, ``single_range_bricks`` and ``shipped_range_materials`` lay elements
+out to order, ``_check_bake_manifest`` measures the result from the written arrays, and the
+histogram lands in ``bake_case["material_range_law"]``.
 
 ``BAKE_EVIDENCE`` / ``bake_evidence_kwargs(tag)``
     the layout of ``Tree_Yoshino_Cherry_01_{A,B,C,D}.atree`` measured off the shipped
@@ -237,13 +245,14 @@ def pattern_bricks(count: int, material_count: int, start: int = 0) -> List[Bric
     return bricks
 
 
-#: How many material ranges one shipped representation row carries.  Measured on the four
-#: bakes by ``docs/review/w6_fixture_shape.md``: ``num_material_ranges`` (docs/FORMAT.md 5, the
-#: 12 byte ``PackedMaterialRange`` row group of the representation record at offset 16) is 2 on
-#: every one of the 1236 / 842 / 637 / 165 rows, the two ``material_index`` values are always
-#: the ordered pair (0, 1), and no row holds a zero length range.  That is ``num_materials == 2``
-#: and ``voxel_materials_mask == 0x3`` expressed as a tiling: the builder splits a row's elements
-#: once per material, so a row with a single element cannot exist in a shipped file.
+#: How many material ranges a shipped MESH representation row carries, which is the only count
+#: format 5 pins to one number. Measured on the four bakes by ``docs/review/w6_fixture_shape.md``:
+#: ``num_material_ranges`` (docs/FORMAT.md 5, the 12 byte ``PackedMaterialRange`` row group named by
+#: the representation record) is 2 on every one of the 7 / 7 / 3 / 3 mesh rows, the two
+#: ``material_index`` values are the two mask materials (the shipped pair rows are ``(0, 1)`` apart
+#: from two tier C rows the census recorded as ``(1, 0)``), and no range is zero length. A voxel row
+#: carries the same 2 when its source used both materials, 1 when it used one, and none on an empty
+#: level, so the table is the sum of the per row counts, not this number times the row count.
 SHIPPED_RANGE_COUNT = 2
 
 #: How many levels a shipped node stores, by node kind, and the shortest ladder a leaf carries.
@@ -290,8 +299,12 @@ def shipped_range_bricks(count: int, start: int = 0) -> List[BrickSpec]:
     multi segment material sample (``tests/test_format_synthetic.py`` counts it).  A bake row is
     not that shape.  It is two runs, material 0 then material 1, both non empty, so that
     ``_runs_from_elements`` in the writer turns them into the two ``PackedMaterialRange`` rows the
-    shipped table carries.  The split moves with ``start`` so two rows of one ladder do not share
-    the same element count by accident, which would make a range length assertion vacuous.
+    shipped table carries.  The bake writer uses it for every mesh row, every middle ladder level
+    and every non empty proxy level; the coarsest ladder level is the single range case of
+    ``single_range_bricks`` and the root's proxy level carries no bricks at all, which together
+    reach the {0, 1, 2} voxel histogram the shipped files carry.  The split moves with ``start`` so
+    two rows of one ladder do not share the same element count by accident, which would make a
+    range length assertion vacuous.
     """
     if count < SHIPPED_RANGE_COUNT:
         raise ValueError(
@@ -305,6 +318,30 @@ def shipped_range_bricks(count: int, start: int = 0) -> List[BrickSpec]:
         if offsets is None:
             offsets = full_brick_offsets()
         bricks.append(BrickSpec(position, offsets, material=int(index >= split)))
+    return bricks
+
+
+def single_range_bricks(count: int, start: int = 0) -> List[BrickSpec]:
+    """Bricks of a shipped single range voxel row: one run, every brick names material 0.
+
+    Format 5 lets a voxel row keep a single range when its source mesh used one material, and the
+    four bakes carry 43 / 20 / 14 / 6 such rows (``docs/review/w6_fixture_shape.md``). The bake
+    writer lays the coarsest level of every ladder this way, so the reader's short path -- the
+    element range expansion, the per element material column, the mask check -- runs on bake bytes
+    and not only on the hand built fixtures. The row is non empty either way: a level that holds
+    nothing is the 0 range case, not a 1 range case, and the writer builds that as an empty brick
+    list on the root's proxy row instead.
+    """
+    if count < 1:
+        raise ValueError(
+            "a row holding 1 non empty material range needs 1 element, got %d" % count
+        )
+    bricks: List[BrickSpec] = []
+    for index in range(count):
+        position, offsets = BRICK_PATTERNS[(start + index) % len(BRICK_PATTERNS)]
+        if offsets is None:
+            offsets = full_brick_offsets()
+        bricks.append(BrickSpec(position, offsets, material=0))
     return bricks
 
 
@@ -1154,9 +1191,16 @@ def verify_bake_evidence(out_dir=None, assets_dir=None, write_replicas=True):
 
     ``replica``  ``write_bake_asset`` on ``bake_evidence_kwargs(tag)`` and the same census over
     the file it wrote. This is the half that proves the writer can state the bake's shape: the
-    counts, the mesh rows, the row the proxies start at, the archetypes that tie and the number of
-    nodes that tie all have to come out as the shipped asset reports them, from the published
-    numbers alone.
+    mesh rows, the row the proxies start at, the archetypes that tie and the number of nodes that
+    tie all have to come out as the shipped asset reports them, from the published numbers alone.
+    The three counts that read off the tree shape -- ``nodes``, ``representations``,
+    ``voxel_representation_indices`` -- are compared against their replica derivation instead:
+    ``_emit_binary_tree`` lays a full binary tree with one internal node per pair of children,
+    while the shipped BVHs keep a handful of single-child interior nodes (tier D: 150 branch nodes
+    for 146 leaves), which is a fact about their bake, not about the format. What still has to
+    hold is the arithmetic between the two: every extra shipped branch node adds itself once to
+    each of the three counts, and a drift that is not that difference means the per-kind shape
+    law moved. The shipped absolutes stay published in ``evidence`` for the measured half.
 
     Replicas go to ``out_dir/replica`` so they do not join the asset census of the caller's
     directory. Raises when a published number is wrong; returns the rows so a caller can print them.
@@ -1236,7 +1280,8 @@ def verify_bake_evidence(out_dir=None, assets_dir=None, write_replicas=True):
             row["measured"] = "missing"
         if write_replicas:
             replica = os.path.join(out_root, "replica_%s.atree" % tag)
-            manifest = write_bake_asset(replica, compress=False, **bake_evidence_kwargs(tag))
+            kwargs = bake_evidence_kwargs(tag)
+            manifest = write_bake_asset(replica, compress=False, **kwargs)
             mine = asset_layout(replica)
             case = manifest["bake_case"]
             got = {
@@ -1259,10 +1304,21 @@ def verify_bake_evidence(out_dir=None, assets_dir=None, write_replicas=True):
             }
             order = sorted(range(len(got["mesh_rows"])), key=lambda i: got["mesh_rows"][i])
             got["mesh_rows"] = [got["mesh_rows"][i] for i in order]
+            # The replica's own reading of the three tree-shape counts, from the published
+            # layout columns and the binary tree law stated above: leaves, plus one internal
+            # node per pair of children, plus one row and one word per internal node.
+            leaves_total = sum(int(v) for v in evidence["leaves"])
+            replica_branches = leaves_total - 1
+            ladder_words = sum(
+                int(l) * int(v) for l, v in zip(evidence["ladders"], evidence["leaves"])
+            )
+            proxy_levels = int(kwargs["internal_levels"])
             want = {
-                "nodes": evidence["nodes"],
-                "representations": evidence["representations"],
-                "voxel_representation_indices": evidence["voxel_representation_indices"],
+                "nodes": leaves_total + replica_branches,
+                "representations": len(evidence["mesh_rows"])
+                + sum(int(v) for v in evidence["ladders"])
+                + replica_branches * proxy_levels,
+                "voxel_representation_indices": ladder_words + replica_branches * proxy_levels,
                 "instances": evidence["instances"],
                 "mesh_rows": evidence["mesh_rows"],
                 "internal_first_row": evidence["internal_first_row"],
@@ -1279,8 +1335,25 @@ def verify_bake_evidence(out_dir=None, assets_dir=None, write_replicas=True):
             }
             for key in sorted(want):
                 if got[key] != want[key]:
-                    problems.append("%s replica %s is %s, the shipped asset says %s" % (tag, key, got[key], want[key]))
+                    problems.append("%s replica %s is %s, the published plan says %s" % (tag, key, got[key], want[key]))
+            # The shipped file's surplus over its own replica is the single-child interior nodes
+            # of its BVH, and each one moves all three tree-shape counts by the same amount: one
+            # node, one proxy row, one index word. A surplus that is not that difference would
+            # mean a leaf stopped storing its ladder or a branch stopped storing its levels, which
+            # is the per-kind law this census exists to hold.
+            branch_difference = (int(evidence["nodes"]) - leaves_total) - replica_branches
+            surpluses = {
+                key: int(evidence[key]) - int(want[key])
+                for key in ("nodes", "representations", "voxel_representation_indices")
+            }
+            if any(value != branch_difference for value in surpluses.values()):
+                problems.append(
+                    "%s: the shipped file exceeds its replica by %s over nodes, representations and "
+                    "index words, which is not the %d extra branch nodes times %d of the per-kind law"
+                    % (tag, sorted(surpluses.items()), branch_difference, SHIPPED_BRANCH_LEVELS)
+                )
             row["replica"] = got
+            row["branch_difference"] = branch_difference
             row["replica_path"] = replica.replace("\\", "/")
         rows[tag] = row
     return {"rows": rows, "problems": problems, "dir": out_root.replace("\\", "/")}
@@ -1691,9 +1764,18 @@ def write_bake_asset(
                 errors = [errors[0]] * pairs + errors[pairs:]
         rows = []
         for step, error in enumerate(errors):
+            # The coarsest level of a ladder is the single material row of the format 5 range law:
+            # a source that used one material bakes its coarse levels with one range, and the
+            # reader's short path has to run on bake bytes, not only on the hand built fixtures.
+            # Every finer level keeps the pair, so one ladder states both halves of the law.
+            level_bricks = (
+                single_range_bricks(2 + (step % 2), archetype + step)
+                if step == count - 1
+                else shipped_range_bricks(2 + (step % 2), archetype + step)
+            )
             rows.append(
                 builder.add_voxel_representation(
-                    VoxelSpec(error, shipped_range_bricks(2 + (step % 2), archetype + step)),
+                    VoxelSpec(error, level_bricks),
                     space=SPACE_LOCAL,
                 )
             )
@@ -1726,9 +1808,18 @@ def write_bake_asset(
             # the order knob. A tie on a branch span is a separate shape, which
             # write_shape_asset(internal_tie=...) makes on purpose rather than by accident.
             error = 4.0 + 2.0 * (step % 7) + 1.0 * level
+            # The root's proxy is the empty row of the format 5 range law: every shipped tier
+            # keeps a root whose chosen representation row stores zero vertices and zero voxels
+            # (the all-zero decode rows A 1230, C 638 and D 165-166), and such a row names no
+            # material range at all. Only the root and only its first level, so every other
+            # branch keeps a pair row and internal_levels stays a real knob.
+            level_bricks = (
+                [] if (step == 0 and level == 0)
+                else shipped_range_bricks(2, step + level)
+            )
             rows.append(
                 builder.add_voxel_representation(
-                    VoxelSpec(error, shipped_range_bricks(2, step + level)),
+                    VoxelSpec(error, level_bricks),
                     space=SPACE_ASSEMBLY,
                 )
             )
@@ -2136,29 +2227,45 @@ def _check_bake_manifest(
             "rows claimed by a leaf and an internal node are %s, the plan said %s"
             % (conflicts, plan["shared_rows"])
         )
-    # The material range law of a shipped bake, measured on the rows this writer just made.
-    # Every one of the 1236 / 842 / 637 / 165 representation rows in the four files carries
-    # SHIPPED_RANGE_COUNT ranges, their material indices are the ordered pair (0, 1), no range is
-    # empty, and a row's ranges tile that row's own elements from element 0 upward without a gap
-    # (docs/FORMAT.md 5, and the count is in docs/review/w6_fixture_shape.md). Before this
-    # measurement the writer cycled materials instead of splitting once, so most rows landed on one
-    # range and the corpus never exercised the two range path the product takes on shipped data.
+    # The material range law of a shipped v5 bake, measured on the rows this writer just made.
+    # A mesh row carries SHIPPED_RANGE_COUNT ranges, the pair of mask materials in the order
+    # (0, 1), both non empty, tiling the row's own elements from element 0 upward without a gap
+    # (docs/FORMAT.md 5). A voxel row carries the same 2 when its source used both materials, 1
+    # when it used a single material, and none on an empty level: counted on the four files as
+    # {0: 6, 1: 43, 2: 1175} on A, {0: 2, 1: 20, 2: 808} on B, {0: 2, 1: 14, 2: 620} on C and
+    # {0: 2, 1: 6, 2: 156} on D, so the table is the sum of the per row counts and not twice the
+    # row count. The gate used to demand 2 on every row of either kind -- true of the format 4
+    # bakes it was written from, false of the merged reader's own v5 census -- and what it refuses
+    # now is what stays illegal: a mesh row off the pair, a voxel row naming a count no shipped
+    # file reaches, a pair row that names one material twice, a row whose ranges and elements
+    # disagree about holding anything, empty ranges, and untiled ranges.
     range_rows = manifest["arrays"]["material_ranges"]
     range_hist: Dict[int, int] = {}
+    mesh_range_hist: Dict[int, int] = {}
+    voxel_range_hist: Dict[int, int] = {}
     range_tuples: Dict[Tuple[int, ...], int] = {}
     range_empty = 0
     range_untilled: List[int] = []
+    range_hollow: List[int] = []
+    range_double: List[Tuple[int, ...]] = []
     for index, row in enumerate(rows):
         owned = int(row["num_material_ranges"])
         first = int(row["first_material_range"])
         mine = [range_rows[first + offset] for offset in range(owned)]
+        is_voxel = int(row["type"]) == REPRESENTATION_TYPE_VOXEL
         range_hist[owned] = range_hist.get(owned, 0) + 1
+        bucket = voxel_range_hist if is_voxel else mesh_range_hist
+        bucket[owned] = bucket.get(owned, 0) + 1
         key = tuple(int(r["material_index"]) for r in mine)
         range_tuples[key] = range_tuples.get(key, 0) + 1
         range_empty += sum(1 for r in mine if int(r["num_elements"]) == 0)
         elements = (
-            int(row["num_bricks"]) if int(row["type"]) == REPRESENTATION_TYPE_VOXEL else int(row["num_tris"])
+            int(row["num_bricks"]) if is_voxel else int(row["num_tris"])
         )
+        if (owned == 0) != (elements == 0):
+            range_hollow.append(index)
+        if owned == SHIPPED_RANGE_COUNT and len(set(key)) != owned:
+            range_double.append(key)
         cursor = 0
         tiled = True
         for r in mine:
@@ -2168,15 +2275,28 @@ def _check_bake_manifest(
             cursor += int(r["num_elements"])
         if not tiled or cursor != elements:
             range_untilled.append(index)
-    if range_hist != {SHIPPED_RANGE_COUNT: len(rows)}:
+    if mesh_range_hist != {SHIPPED_RANGE_COUNT: sum(mesh_range_hist.values())}:
         problems.append(
-            "material ranges per representation row are %s, the shipped law is %d on every row"
-            % (sorted(range_hist.items()), SHIPPED_RANGE_COUNT)
+            "material ranges per representation row are %s on the mesh rows, the shipped law is "
+            "%d on every mesh row and 0, 1 or %d on a voxel row"
+            % (sorted(mesh_range_hist.items()), SHIPPED_RANGE_COUNT, SHIPPED_RANGE_COUNT)
         )
-    off_law = {k: v for k, v in range_tuples.items() if k != tuple(range(SHIPPED_RANGE_COUNT))}
-    if off_law:
-        problems.append("material index tuples %s, the shipped law is %s"
-                        % (sorted(off_law.items()), tuple(range(SHIPPED_RANGE_COUNT))))
+    if set(voxel_range_hist) - {0, 1, SHIPPED_RANGE_COUNT}:
+        problems.append(
+            "voxel rows carry %s ranges, and a shipped voxel row names none on an empty level, "
+            "one on a single material source or two on a pair" % sorted(voxel_range_hist)
+        )
+    if range_double:
+        problems.append(
+            "pair rows naming %s repeat a material index, and the shipped pair names the two "
+            "mask materials with two distinct ids" % sorted(set(range_double))
+        )
+    if range_hollow:
+        problems.append(
+            "rows %s hold elements with no range, or name a range over nothing: an empty row is "
+            "the 0 range case and a row that holds anything tiles it with at least one non empty "
+            "range" % range_hollow[:6]
+        )
     if range_empty:
         problems.append("%d material ranges are empty, and no shipped row holds one" % range_empty)
     if range_untilled:
@@ -2362,17 +2482,27 @@ def _check_bake_manifest(
             for row in range(int(counts["representations"]))
         ],
         # The measured range law of this file, published so a test and the review document read
-        # the same numbers the writer enforced. ``histogram`` is ``num_material_ranges`` per
-        # representation row, which is the field a shipped bake pins at 2; ``material_tuples``
-        # shows how the rows of the table split their elements; ``tiling_breaks`` counts rows
-        # whose ranges do not cover their own elements exactly once. The shipped file reports the
-        # same four numbers in docs/review/w6_fixture_shape.md next to the replica.
+        # the same numbers the writer enforced. ``num_materials`` is the material table the mask
+        # bits are cut from, so a tuple can be checked against it without reopening the names.
+        # ``histogram`` is ``num_material_ranges`` over every
+        # representation row, ``mesh_histogram`` and ``voxel_histogram`` are the same split by kind:
+        # format 5 pins the mesh rows at ``law`` and lets a voxel row name 0 (an empty level), 1
+        # (a single material source) or 2; ``material_tuples`` shows how the rows of the table split
+        # their elements, ``empty_rows`` counts the voxel rows that name none, and ``tiling_breaks``
+        # counts rows whose ranges do not cover their own elements exactly once. The shipped files
+        # report the same numbers in docs/review/w6_fixture_shape.md next to the replica.
         "material_range_law": {
             "rows": len(rows),
+            "num_materials": int(counts["material_names"]),
             "histogram": sorted(range_hist.items()),
+            "mesh_histogram": sorted(mesh_range_hist.items()),
+            "voxel_histogram": sorted(voxel_range_hist.items()),
             "material_tuples": sorted((list(k), v) for k, v in range_tuples.items()),
             "empty_ranges": range_empty,
+            "empty_rows": voxel_range_hist.get(0, 0),
+            "single_rows": voxel_range_hist.get(1, 0),
             "tiling_breaks": len(range_untilled),
+            "hollow_rows": len(range_hollow),
             "ranges": int(counts["material_ranges"]),
             "law": SHIPPED_RANGE_COUNT,
         },
