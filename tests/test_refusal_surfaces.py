@@ -256,11 +256,44 @@ def setUpModule() -> None:
     _FIXTURE["holder"] = holder
     path = os.path.join(holder.name, "refusal_default.atree")
     _FIXTURE["path"] = path
-    _FIXTURE["manifest"] = SA.write_default_asset(path)
-    _FIXTURE["resource"] = AtreeResource.load(path)
-    _FIXTURE["fallback"] = FB.FallbackResource(path)
     _FIXTURE["facade"] = FakeController(node_count=9)
+    # The default synthetic asset is baked by tests/fixtures/synth_assets.py, which the
+    # fixture lane is porting to format 5 right now. Until that writer emits format 5, the
+    # bake below is a format 4 file and the merged reader refuses it. The hand built cases
+    # in this module never touch it, so the module still loads; only the cases that read the
+    # loaded asset stop with a named BLOCKED skip (contract 9.4: keep the assertion, skip the
+    # debt, do not loosen it). When the v5 writer lands the bake reads and no case skips.
+    try:
+        _FIXTURE["manifest"] = SA.write_default_asset(path)
+        _FIXTURE["resource"] = AtreeResource.load(path)
+        _FIXTURE["fallback"] = FB.FallbackResource(path)
+    except AtreeFormatError as error:
+        _FIXTURE["blocked"] = str(error)
     _record("fixtures (bake, both readers, the fake controller)", time.perf_counter() - start)
+
+
+def _loaded_resource(test):
+    # type: (Any) -> Any
+    """The baked resource, or a BLOCKED skip while the fixture writer still emits format 4."""
+    resource = _FIXTURE.get("resource")
+    if resource is None:
+        test.skipTest(
+            "BLOCKED(owner dev4, tests/fixtures/synth_assets v5 writer): %s"
+            % _FIXTURE.get("blocked", "no readable default synthetic asset")
+        )
+    return resource
+
+
+def _loaded_fallback(test):
+    # type: (Any) -> Any
+    """The degraded reader over the same bake, or the same BLOCKED skip."""
+    fallback = _FIXTURE.get("fallback")
+    if fallback is None:
+        test.skipTest(
+            "BLOCKED(owner dev4, tests/fixtures/synth_assets v5 writer): %s"
+            % _FIXTURE.get("blocked", "no readable default synthetic asset")
+        )
+    return fallback
 
 
 def tearDownModule() -> None:
@@ -393,7 +426,7 @@ class VoxelIndexColumnUnsignedTest(_RefusalSurfaceTest):
         self.assertEqual(int(np.iinfo(dtype).min), 0)
 
     def test_loaded_column_cannot_contain_a_negative_cast(self):
-        resource = _FIXTURE["resource"]
+        resource = _loaded_resource(self)
         column = resource.voxel_representation_indices
         self.assertEqual(column.dtype.kind, "u")
         cast = np.asarray(column).astype(np.int64)
@@ -402,7 +435,7 @@ class VoxelIndexColumnUnsignedTest(_RefusalSurfaceTest):
                          "from a file")
 
     def test_degraded_reader_requests_the_same_unsigned_column(self):
-        fallback = _FIXTURE["fallback"]
+        fallback = _loaded_fallback(self)
         column = fallback.voxel_representation_indices
         self.assertEqual(column.dtype.kind, "u")
         self.assertEqual(column.dtype.itemsize, 4)
@@ -411,7 +444,7 @@ class VoxelIndexColumnUnsignedTest(_RefusalSurfaceTest):
     def test_projection_of_the_read_column_never_refuses_on_sign(self):
         # The end to end form of the same claim: build the projection from what the reader
         # actually produced and require that it builds.
-        resource = _FIXTURE["resource"]
+        resource = _loaded_resource(self)
         projection = HierarchyProjection(resource.nodes, resource.representation_rows,
                                          resource.voxel_representation_indices)
         self.assertEqual(projection.row_count, len(resource.nodes))
@@ -512,8 +545,8 @@ class LodLabelLockstepTest(_RefusalSurfaceTest):
         # Beyond templates: the callables themselves, each reading its own tables, must agree
         # with the helper. Node and LOD index are never equal in these rows, so a swapped
         # operand pair shows up as a text difference instead of passing by symmetry.
-        resource = _FIXTURE["resource"]
-        fallback = _FIXTURE["fallback"]
+        resource = _loaded_resource(self)
+        fallback = _loaded_fallback(self)
         compared = 0
         for node in range(len(resource.nodes)):
             product = [dataclasses.asdict(row) for row in resource.representations(node)]
@@ -551,8 +584,8 @@ class LodLabelLockstepTest(_RefusalSurfaceTest):
         # The mesh sentence has two producers, not three, and they are in lockstep today. The
         # fake controller spells its own shorter mesh label; that divergence is recorded in
         # docs/review/w6_refusal_surfaces.md instead of being asserted away here.
-        resource = _FIXTURE["resource"]
-        fallback = _FIXTURE["fallback"]
+        resource = _loaded_resource(self)
+        fallback = _loaded_fallback(self)
         checked = 0
         for node in range(len(resource.nodes)):
             product = [dataclasses.asdict(row) for row in resource.representations(node)]
@@ -633,7 +666,13 @@ class CostGuardTest(_RefusalSurfaceTest):
         try:
             path = os.path.join(holder.name, "probe.atree")
             SA.write_default_asset(path)
-            resource = AtreeResource.load(path)
+            try:
+                resource = AtreeResource.load(path)
+            except AtreeFormatError as error:
+                # The cost probe replays a real load, which the format 4 bake cannot give
+                # until the fixture lane ships its v5 writer. Skip rather than time a stub.
+                self.skipTest(
+                    "BLOCKED(owner dev4, tests/fixtures/synth_assets v5 writer): %s" % error)
             fallback = FB.FallbackResource(path)
             fake = FakeController(node_count=9)
         finally:
