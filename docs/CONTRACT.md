@@ -2807,6 +2807,13 @@ the frame and 0 items in the viewport, `select 0` leaving the same, `draw` putti
 on it, one row's subtree (node 7, 3 nodes) reaching 3 nodes and 3 pairs and its undraw taking all 3
 back off, `draw all` answering for the 1 root, and the clear leaving the selection on row 7.
 
+Those are the retired format 4 bake's readings, kept as the run that made the ruling.  On the
+shipped format 5 assets the same lane reports 296 nodes for tier D, and `draw all` answers with the
+294 whose rows store geometry instead of with the 1 root -- the root carries the coarse proxy row
+that stores nothing.  :meth:`HeadlessController.draw_all` and 10.43's closing note carry the
+correction; `tests/test_cli_draw_cover.py` and `tools/visual_acceptance.py`'s `geometry_nodes` are
+what hold it now.
+
 **Not claimed.**  No frame rate for the panel: the row cost is bounded structurally (7 of 291 rows
 painted, the delegate drawing only what Qt hands it), and 10.34's limit on drag measurement still
 applies.  The draw set is uncapped on purpose, which means the overflow path is 10.35's stated and
@@ -7132,11 +7139,11 @@ stay free -- locals, private helpers, module constants, parameters, docstrings a
 may be renamed by whoever pays for it, because nothing outside the repository reads them.
 
 **Why a freeze and not a review.**  A visible string is the only thing in this build that a second
-machine compares instead of reads. `tools/visual_acceptance.py:BASELINE_DIR` (`:312`) holds the shipped
-frames, `BASELINE_SUBSET` (`:349`) names the ones that must match and `BASELINE_RETIRED` (`:385`)
+machine compares instead of reads. `tools/visual_acceptance.py:BASELINE_DIR` (`:357`) holds the shipped
+frames, `BASELINE_SUBSET` (`:404`) names the ones that must match and `BASELINE_RETIRED` (`:442`)
 records the frames that were deleted on purpose, so a reworded label is indistinguishable in that gate
 from a regression -- and the honest response to a diff there is to revert the wording, never to
-re-record. `tests/test_core_format.py:ErrorWordingTest` (def `:2554`) pins the same sentences from the
+re-record. `tests/test_core_format.py:ErrorWordingTest` (def `:2973`) pins the same sentences from the
 other side, which is why the freeze covers the test's expectation as a consequence rather than a
 second rule.
 

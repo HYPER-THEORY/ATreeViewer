@@ -1918,9 +1918,15 @@ class HeadlessController(object):
 
         What the frame can then hold is the device's question, not this verb's: the draw set is
         uncapped on purpose (ruling 10.42), and an upload that does not fit refuses with the
-        representation it reached.  Measured on this machine, tier D's 151 distinct rows render,
-        while tier C's 623 and tier A's 1187 overflow device memory; the session still answers a
-        smaller draw afterwards, which is the recovery 10.35 states.
+        representation it reached.  Measured on this machine at the shipped 1 GiB cache, tier D's
+        naming renders (its 294 nodes share 151 rows, and tests/test_cli_draw_cover.py paints them),
+        while tier C's 623 distinct rows refuse after the cache has evicted 894 records and sits at
+        1 072 110 336 of its 1 073 741 824 bytes, and tier A's 1187 refuse after 157 evictions at
+        1 026 487 440.  The representation a refusal names is not stable across runs -- 0, 15 and 22
+        in three reads of tier A -- because the cache reaches the ceiling from whichever end the
+        renderer uploads last.  The session keeps answering afterwards: the same tier A process then
+        drew 3 storing nodes for coverage 0.04199 and 64 for 0.04427, and refused again at 256, which
+        is the recovery 10.35 states and the reason this verb names a set rather than sizing one.
         """
         self.require_resource()
         targets: List[int] = [

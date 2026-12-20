@@ -90,8 +90,10 @@ from atreeviewer.core.model import HierarchyIndex, HierarchyProjection  # noqa: 
 
 #: The fingerprint of the outward copy freeze, i.e. dev2's ``tools/outward_freeze.json``. A
 #: different value means somebody changed an outward sentence, which the contract reserves to the
-#: leader, so this is a pin on purpose and not a stale number.
-FROZEN_FINGERPRINT = "2a5bbe44ca8133ce"
+#: leader, so this is a pin on purpose and not a stale number.  Re-frozen for the format 5 wording:
+#: the reader's refusal sentences now name eleven arrays and the header tail, and the menu carries
+#: the whole-asset verb (1349 strings in 35 files, 61 019 characters).
+FROZEN_FINGERPRINT = "c628dde52b7429d9"
 
 #: The label byte bound measured over every label of the four shipped bakes in round 6 and
 #: re-measured by round 7's probe (retired with that forensic record). It is a property of those
