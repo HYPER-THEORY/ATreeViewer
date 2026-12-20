@@ -6893,7 +6893,7 @@ summary counts are 10.87's business and they moved -- `cli/controller.py:1418` p
 `mesh_representation`, `ui/facade.py:3490` reads it, and `ui/facade.py:684-686` records that the
 owner column `part_index` was a dtype field read, never a wire key, and has no source in the
 shipped format.  One change is a value of a space field, the other the name
-of a thing.  The disk format has no space field at all: version 4 removed the per-instance part
+of a thing.  The disk format has no space field at all: the instance row carries no per-source-mesh
 index, so the space is a *derived* answer (`core/model.py`, `HierarchyProjection.space_name`), not a stored one.
 
 **Wire-visible consequence, landed.**  The `space` key in a `representations` row
