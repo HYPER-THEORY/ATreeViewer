@@ -16,7 +16,8 @@ Three kinds of checks live here:
 Where a requirement belongs to a sibling module that has not landed yet, the test
 keeps its full assertion body and stops with a ``BLOCKED(owner devX, contract 9.y)``
 skip (harness.skip_blocked), so the debt is counted in the summary instead of being
-hidden by a loosened assertion.
+hidden by a loosened assertion.  No case in this module rests on that stop: the shipped
+tiers and the format 5 fixture bake are both readable here.
 
 Contract 10.9 decides what the stop text may say: it is built from a probe of the
 module that is imported in this very run and it names the object that is actually

@@ -1042,7 +1042,7 @@ def _container_format_version(path):
     from atreeviewer.core import container as core_container
 
     offset = int(core_container.HEADER_FIELD_OFFSETS["format_version"])
-    width = int(core_container.HEADER_DTYPE.fields["format_version"][1])
+    width = int(core_container.HEADER_DTYPE.fields["format_version"][0].itemsize)
     with open(path, "rb") as handle:
         raw = handle.read(offset + width)
     if len(raw) < offset + width:

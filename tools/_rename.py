@@ -1885,8 +1885,8 @@ ALLOWLIST = (
         ("tools/", "docs/"),
         KIND_PROBE,
         "dev2",
-        "scope 7: the one-off probes (_v4survey, _mip_scan, _order_scan, _nvdata, "
-        "_scan) read the retired array keys on purpose to measure old bakes",
+        "scope 7: the one-off probes (_mip_scan, _order_scan, _scan) read the array table of the "
+        "bake they were run on; the v4 survey probes this row used to name are retired with the format",
         None,
     ),
     # <<< allow W-PROBE

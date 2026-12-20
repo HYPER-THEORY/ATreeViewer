@@ -60,7 +60,6 @@ for entry in (ROOT, FIXTURES):
 from atreeviewer.core.container import attribute_dtype  # noqa: E402
 from atreeviewer.core import container as C  # noqa: E402
 from atreeviewer.core import model as MODEL  # noqa: E402
-from atreeviewer.core.errors import AtreeFormatError  # noqa: E402
 from atreeviewer.core.resource import AtreeResource  # noqa: E402
 from atreeviewer.render import channels  # noqa: E402
 
@@ -288,22 +287,12 @@ def assets():
     # type: () -> dict
     """Build and load every synthetic asset once for the whole module.
 
-    The whole suite reads format through dev4's writer. While that writer still emits a
-    container the merged reader refuses (it is being ported to format 5 on the fixture
-    lane), the bake is not a property of any case here: stop the class with a greppable
-    BLOCKED skip rather than an error, so the debt is counted and the suite stays honest
-    (contract 9.4). Once the v5 writer lands the bake loads and every case runs.
+    The suite reads format through the fixture writer, so a container this build refuses is a
+    defect in that layer and every case here loses its subject at once.  It raises.
     """
     if not _ASSETS:
-        try:
-            for tag, num_tex_coords, has_tangents, has_vertex_colors in ASSET_PLAN:
-                _ASSETS[tag] = _write_asset(tag, num_tex_coords, has_tangents, has_vertex_colors)
-        except AtreeFormatError as error:
-            _ASSETS.clear()
-            raise unittest.SkipTest(
-                "BLOCKED(owner dev4, tests/fixtures/synth_atree v5 writer): "
-                "the synthetic bake is refused by the reader: %s" % error
-            )
+        for tag, num_tex_coords, has_tangents, has_vertex_colors in ASSET_PLAN:
+            _ASSETS[tag] = _write_asset(tag, num_tex_coords, has_tangents, has_vertex_colors)
     return _ASSETS
 
 
