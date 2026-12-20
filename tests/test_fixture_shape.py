@@ -15,8 +15,10 @@ and 16) is 2 on every one of the 7 / 7 / 3 / 3 mesh rows, and 0, 1 or 2 on the v
 proxy levels take none, and a voxel row whose source only used one material takes one. So the range
 table is no longer twice the row count, it is the sum of the per row counts, and the two happen to be
 close but not equal -- 2407 ranges over 1231 rows on A, 1650 over 837 on B, 1260 over 639 on C and
-324 over 167 on D. The ordered pair (0, 1) is still what a two range row names, no range is empty,
-and the ranges of a row tile that row's own elements with no gap.
+324 over 167 on D. A two range row names the two mask materials, in the fixture always as the ordered
+pair (0, 1); the shipped files carry that order apart from two tier C rows the census recorded as
+(1, 0), which is a fact about that bake, not a licence for a reader to demand one order. No range is
+empty, and the ranges of a row tile that row's own elements with no gap.
 
 The fixture did not do that. ``tests/fixtures/synth_assets.py`` cycled materials down a row, so a row
 of one element collapsed onto a single range and a row of alternating materials split into three.
@@ -41,17 +43,21 @@ What this suite pins, in this order:
 1. the range law itself, on the fixture's own bytes, measured by opening the container with the
    merged reader in ``atreeviewer/core`` and not through the writer's plan, so a writer that
    believes it split and did not is caught;
-2. that mesh rows take the pair and voxel rows take one or two, that a two range row names distinct
-   materials, and that the groups of consecutive rows are back to back in the table;
+2. that mesh rows take the pair and voxel rows take none, one or two, that a two range row names
+   distinct materials, and that the groups of consecutive rows are back to back in the table;
 3. that the manifest states the same histogram the arrays do, and that ``write_bake_asset`` refuses
    to publish an asset that breaks the law -- the enforcement is a gate, not a comment;
 4. that the two rulings the law must not disturb still hold on the same asset: a span stored fine to
    coarse, and a tie answered by the earliest stored row;
 5. on the shipped assets, when they are checked out, that the replica built from
-   ``bake_evidence_kwargs`` matches the real file on the range law row for row. The delivered tier
-   rebuilds tier D only and says so; ``--full`` and ``python tests/test_fixture_shape.py --print``
-   cover all four. Without the assets that half says so out loud and skips; it never substitutes a
-   fixture number for a real one.
+   ``bake_evidence_kwargs`` obeys the same range law as the real file. Parity of a small replica
+   against a shipped bake cannot mean equal counts -- the writer lays a full binary tree where the
+   shipped BVH keeps single-child interior nodes, so tier D has 162 rows against 167 and 774 index
+   words against 779 -- so the comparison is stated as the laws both sides hold, per kind, with the
+   shipped absolute constants still pinned on the real half. The delivered tier rebuilds tier D
+   only and says so; ``--full`` and ``python tests/test_fixture_shape.py --print`` cover all four.
+   Without the assets that half says so out loud and skips; it never substitutes a fixture number
+   for a real one.
 
 Round 7 adds a second law, the one on the node side of the same container (probe
 ``docs/review/w8_ladder_shape.py``). ``voxel_index_count`` (docs/FORMAT.md 5, offset 72 of the 76 byte
@@ -89,7 +95,9 @@ for _entry in (HERE, os.path.join(HERE, "fixtures")):
 
 import harness  # noqa: E402
 import synth_assets as A  # noqa: E402
+import synth_atree as S  # noqa: E402
 from atreeviewer.core import container as C  # noqa: E402
+from atreeviewer.core.errors import AtreeFormatError  # noqa: E402
 from atreeviewer.core.resource import AtreeResource  # noqa: E402
 
 #: The law, as a count and a tuple, so a failure message names both. In format 5 this is the
@@ -181,16 +189,19 @@ _ASSET_NOTE = (
 def measure(path: str):
     """The range law of one asset, read back from its arrays.
 
-    The arrays come from ``AtreeResource.load``, which is the reader the shipped products use:
-    ``synth_atree.asset_tables`` still walks a format 4 payload, so a format 5 asset has to be
-    measured with the one reader that reads format 5. This is still a measurement of the bytes on
-    disk and never of the writer's plan -- that separation is the whole point of the suite.
+    The arrays come from ``AtreeResource.load``, which is the reader the shipped products use.
+    That is the right second opinion for every asset the model gate accepts; an asset it refuses
+    -- a double-claimed row is a refusal at load since CONTRACT.md 10.86 entered the container --
+    is measured by ``measure_bytes`` on this file's own arrays instead. Neither route reads the
+    writer's plan, and that separation is the whole point of the suite.
 
     Returns the per row histogram of ``num_material_ranges`` split by representation kind, the
     histogram of the material index tuple each row names, the number of empty ranges, the rows
-    whose ranges do not tile their own elements, the range table length and the representation row
-    count. The element base of a row is ``num_tris`` for a mesh and ``num_bricks`` for a voxel one,
-    which is what docs/FORMAT.md 5 says ``first_element`` is relative to.
+    whose ranges do not tile their own elements, the rows whose range count and element count
+    disagree about holding anything (``hollow``), the pair rows naming one material twice
+    (``dup_pairs``), the range table length and the representation row count. The element base of
+    a row is ``num_tris`` for a mesh and ``num_bricks`` for a voxel one, which is what
+    docs/FORMAT.md 5 says ``first_element`` is relative to.
     """
     res = AtreeResource.load(path)
     reps = res.representation_rows
@@ -202,6 +213,8 @@ def measure(path: str):
     singles = set()
     empty = 0
     untiled = []
+    hollow = 0
+    dup_pairs = 0
     for index in range(len(reps)):
         row = reps[index]
         owned = int(row["num_material_ranges"])
@@ -216,10 +229,13 @@ def measure(path: str):
         tuples[key] = tuples.get(key, 0) + 1
         if owned == 1 and key:
             singles.add(key[0])
+        if owned == LAW and len(set(key)) != owned:
+            dup_pairs += 1
         empty += sum(1 for v in counts if v == 0)
         elements = (
             int(row["num_bricks"]) if is_voxel else int(row["num_tris"])
         )
+        hollow += int((owned == 0) != (elements == 0))
         cursor = 0
         tiled = True
         for offset in range(owned):
@@ -239,16 +255,7 @@ def measure(path: str):
     # indices a NODE stores, which is the ladder length and is not 2. Counted here so the same
     # measurement settles both questions from one read, and split by node kind because the shipped
     # answer is different for a leaf and for a branch node (docs/review/w8_ladder_shape.py).
-    nodes = res.nodes
-    vci_hist = {}
-    leaf_hist = {}
-    branch_hist = {}
-    for row in nodes:
-        value = int(row["voxel_index_count"])
-        vci_hist[value] = vci_hist.get(value, 0) + 1
-        bucket = leaf_hist if int(row["child0"]) == INVALID else branch_hist
-        bucket[value] = bucket.get(value, 0) + 1
-    return {
+    out = {
         "hist": hist,
         "mesh_hist": mesh_hist,
         "voxel_hist": voxel_hist,
@@ -259,10 +266,35 @@ def measure(path: str):
         "tuples": tuples,
         "empty": empty,
         "untiled": untiled,
+        "hollow": hollow,
+        "dup_pairs": dup_pairs,
         "group_breaks": breaks,
         "ranges": int(len(ranges)),
         "rows": int(len(reps)),
-        "nodes": int(len(nodes)),
+        "sum_num": sum(k * v for k, v in hist.items()),
+    }
+    out.update(_node_shape(res.nodes, len(res.voxel_representation_indices)))
+    return out
+
+
+def _node_shape(rows, index_words):
+    # type: (object, int) -> dict
+    """The ``voxel_index_count`` census of a node table, split by node kind.
+
+    A leaf is the node whose ``child0`` holds the invalid index, and the same walk has to settle
+    the census whether the rows came from ``AtreeResource`` or from the fixture's own dtype view,
+    because the one asset whose record must be checked against its bytes is refused by the reader.
+    """
+    vci_hist = {}
+    leaf_hist = {}
+    branch_hist = {}
+    for row in rows:
+        value = int(row["voxel_index_count"])
+        vci_hist[value] = vci_hist.get(value, 0) + 1
+        bucket = leaf_hist if int(row["child0"]) == INVALID else branch_hist
+        bucket[value] = bucket.get(value, 0) + 1
+    return {
+        "nodes": int(len(rows)),
         "leaves": sum(leaf_hist.values()),
         "internals": sum(branch_hist.values()),
         "vci_hist": vci_hist,
@@ -270,9 +302,22 @@ def measure(path: str):
         "branch_hist": branch_hist,
         "twos": leaf_hist.get(LADDER_TWO, 0) + branch_hist.get(LADDER_TWO, 0),
         "span_total": sum(k * v for k, v in vci_hist.items()),
-        "vci_total": int(len(res.voxel_representation_indices)),
-        "sum_num": sum(k * v for k, v in hist.items()),
+        "vci_total": int(index_words),
     }
+
+
+def measure_bytes(path: str):
+    # type: (str) -> dict
+    """The node half of ``measure`` for files the merged reader refuses to model.
+
+    Since CONTRACT.md 10.86 moved into the container, a representation row claimed by both a leaf
+    and an internal node raises at load (``FixtureNodeShapeTest`` pins that refusal as the format 5
+    law it is). The rows on disk are unmoved by the refusal, and ``synth_atree.asset_tables`` walks
+    the format 5 payload with the fixture's own dtypes and no model gate, so the record-versus-
+    bytes comparison stays possible on exactly the asset that proves it.
+    """
+    tables = S.asset_tables(path)
+    return _node_shape(tables["nodes"], len(tables["voxel_representation_indices"]))
 
 
 def _small_plan():
@@ -357,16 +402,24 @@ class FixtureRangeLawTest(unittest.TestCase):
         # type: () -> None
         self.assertEqual(
             self.measured["tuples"].get(TUPLE, 0),
-            self.measured["twos"],
+            self.measured["range_twos"],
             "%d rows name two ranges but %d of them order them as %s; the shipped answer is the "
             "ordered pair and the ids a single range row names are %s"
-            % (self.measured["twos"], self.measured["tuples"].get(TUPLE, 0), list(TUPLE),
+            % (self.measured["range_twos"], self.measured["tuples"].get(TUPLE, 0), list(TUPLE),
                sorted(self.measured["singles"])),
         )
         self.assertEqual(
             sum(self.measured["tuples"].values()), self.measured["rows"],
             "the material index tuples cover %d rows, not %d"
             % (sum(self.measured["tuples"].values()), self.measured["rows"]),
+        )
+        # A count named "twos" elsewhere in this file means NODES storing two indices, which is
+        # the ladder confusion round 7 was written to end; pair rows are counted by ``range_twos``.
+        self.assertNotEqual(
+            self.measured["range_twos"],
+            self.measured["twos"],
+            "the asset has the same number of pair rows as of nodes storing two indices, so the "
+            "two laws this suite keeps apart can no longer be told apart by measurement",
         )
 
     def test_no_range_is_empty(self):
@@ -393,18 +446,32 @@ class FixtureRangeLawTest(unittest.TestCase):
 
     def test_mesh_and_voxel_rows_are_both_covered(self):
         # type: () -> None
-        """The fixture has to reach both counts a shipped bake reaches, not only the pair.
+        """The fixture has to reach every count a shipped bake reaches, not only the pair.
 
         Format 4 made this an equality against one number because a shipped row never carried
-        anything else. Format 5 does carry one range rows, so a fixture that only ever writes the
-        pair leaves the short path -- the element range expansion in ``render.geometry``, the per
-        element material column, the mask check -- with no coverage, which is the same gap this
-        suite was written to close, now pointing the other way.
+        anything else. Format 5 carries one range rows and empty rows too, so a fixture that only
+        ever writes the pair leaves the short paths -- the element range expansion in
+        ``render.geometry``, the per element material column, the mask check -- with no coverage,
+        which is the same gap this suite was written to close, now pointing the other way.
         """
         self.assertTrue(
             1 in self.measured["voxel_hist"] and LAW in self.measured["voxel_hist"],
             "the asset's voxel rows carry %s ranges, so a shipped count goes untested"
             % sorted(self.measured["voxel_hist"]),
+        )
+        self.assertIn(
+            0,
+            self.measured["voxel_hist"],
+            "the asset's voxel rows carry %s ranges; a shipped bake also keeps a level that names "
+            "no range at all -- the empty proxy row behind the root's zero-voxel choice -- and the "
+            "fixture is the only place the reader meets one outside the shipped files"
+            % sorted(self.measured["voxel_hist"]),
+        )
+        self.assertEqual(
+            self.measured["hollow"],
+            0,
+            "%d rows name a range over nothing, or hold something and name none: 0 ranges is the "
+            "empty row and nothing else" % self.measured["hollow"],
         )
 
     def test_the_manifest_states_the_law_the_bytes_show(self):
@@ -435,8 +502,9 @@ class FixtureRangeLawTest(unittest.TestCase):
             % sorted(published)
         )
         self.assertTrue(
-            all(max(key) < self.case["num_materials"] for key in published),
-            "the asset names a material outside its own mask: %s" % sorted(published)
+            all(max(key, default=-1) < stated["num_materials"] for key in published),
+            "the asset names a material outside its own mask of %d: %s"
+            % (stated["num_materials"], sorted(published))
         )
 
     def test_an_asset_that_breaks_the_law_is_refused(self):
@@ -455,7 +523,7 @@ class FixtureRangeLawTest(unittest.TestCase):
                 _write(path)
             message = str(caught.exception)
             self.assertIn("material ranges per representation row", message)
-            self.assertIn("the shipped law is 2 on every row", message)
+            self.assertIn("the shipped law is 2 on every mesh row", message)
         finally:
             A.shipped_range_materials = original
             if os.path.isfile(path):
@@ -472,6 +540,13 @@ class FixtureRangeLawTest(unittest.TestCase):
                 call(LAW - 1)
             self.assertIn("non empty material ranges", str(caught.exception))
             self.assertIn(fragment, str(caught.exception))
+        # the single range helper has its own, shorter floor: a one range row is legal from one
+        # element up, and the nothing-to-name case is the empty row, written as an empty list
+        with self.assertRaises(ValueError) as caught:
+            A.single_range_bricks(0)
+        self.assertIn("non empty material range", str(caught.exception))
+        self.assertIn("needs 1 element", str(caught.exception))
+        self.assertEqual(len(A.single_range_bricks(1)), 1, "a one brick single range row is refused")
 
     def test_fine_to_coarse_and_the_tie_ruling_survive_the_split(self):
         """The law must not move the two rulings the ladder is the home of.
@@ -660,6 +735,13 @@ class FixtureNodeShapeTest(unittest.TestCase):
         ``ladders`` says every leaf of an archetype stores the same count, so an asset whose record
         was copied off the plan would still print {3: 1, 2: 1} here. It does not: the claiming leaf
         and the claiming branch each carry one extra row, which is only in the file.
+
+        Format 5 added a second half to the same fact. The double claim is now refused AT LOAD by
+        stage 6 of ``core.container.validate_tree`` (CONTRACT.md 10.86), so ``AtreeResource.load``
+        will not hand this file's arrays back at all. The record is therefore cross-checked against
+        ``measure_bytes`` -- the fixture's own dtype walk of the payload, independent of the product
+        reader -- and the refusal itself is asserted on the same bytes, because a plan the reader
+        cannot model is exactly the case where "record equals plan" would be a lie.
         """
         path = harness.unique_path("fixture_shape_node_shared", "shape")
         try:
@@ -668,7 +750,7 @@ class FixtureNodeShapeTest(unittest.TestCase):
             self.assertIsNotNone(
                 law, "the claimed row asset carries no node shape record either"
             )
-            got = measure(path)
+            got = measure_bytes(path)
             self.assertEqual(
                 dict(law["leaf_histogram"]),
                 got["leaf_hist"],
@@ -690,6 +772,26 @@ class FixtureNodeShapeTest(unittest.TestCase):
             )
             self.assertEqual(
                 law["span_total"], law["index_array"], "claims broke the span arithmetic"
+            )
+            self.assertEqual(
+                got["span_total"],
+                got["vci_total"],
+                "the bytes' spans add to %d and the index array holds %d words"
+                % (got["span_total"], got["vci_total"]),
+            )
+            self.assertEqual(
+                law["twos"],
+                got["twos"],
+                "the recorded count of nodes storing two indices %d is not the node table's %d"
+                % (law["twos"], got["twos"]),
+            )
+            with self.assertRaises(AtreeFormatError) as caught:
+                measure(path)
+            self.assertIn(
+                "claimed by both a leaf and an internal node",
+                str(caught.exception),
+                "the merged reader refused the double claim asset for a reason other than the "
+                "ambiguous space: %s" % caught.exception,
             )
         finally:
             if os.path.isfile(path):
@@ -769,22 +871,99 @@ class ShippedShapeParityTest(unittest.TestCase):
                 os.remove(path)
 
     def test_replica_and_shipped_asset_agree_on_the_range_law(self):
+        """What parity with a shipped bake can honestly state, measured on both sides.
+
+        The original form compared ten fields for equality between the real tier and the replica.
+        That was already false arithmetic under format 4 -- ``write_bake_asset`` lays a full binary
+        tree (one internal node per pair of children) where the shipped BVH keeps single-child
+        interior nodes, so tier D is 145 branches and 162 rows against the shipped 150 and 167 --
+        and equality of COUNTS was never the law the range table states. What this asserts instead:
+        the range law holds on the shipped bytes exactly as the census records it (mesh rows the
+        pair, voxel rows the {0, 1, 2} split, tiling, distinct pair ids, nothing hollow), the replica
+        holds the same law over its own smaller table, the replica reaches every count the shipped
+        tier reaches so the reader's branches are exercised on both populations, and the shipped
+        side keeps its one order-defiance on record: the two tier C pair rows read (1, 0), which a
+        law that demanded (0, 1) on shipped data would have to get wrong.
+        """
         if not PARITY_TIERS:
             self.skipTest(_ASSET_NOTE)
         for tag in sorted(self.replicas):
             real = measure(harness.asset_file(tag))
             self.assertEqual(real["untiled"], [], "tier %s ships ranges that do not tile" % tag)
             self.assertEqual(real["group_breaks"], [], "tier %s ships a range table with a gap" % tag)
+            self.assertEqual(real["empty"], 0, "tier %s ships a zero length range" % tag)
+            self.assertEqual(
+                real["hollow"], 0,
+                "tier %s ships rows whose range count and element count disagree about holding "
+                "anything (%d of them)" % (tag, real["hollow"]),
+            )
+            self.assertEqual(
+                real["dup_pairs"], 0,
+                "tier %s ships a two range row that names one material twice" % tag,
+            )
+            self.assertEqual(
+                real["mesh_hist"],
+                {LAW: real["mesh_rows"]},
+                "tier %s ships %s across its mesh rows, the law is %d on every mesh row"
+                % (tag, sorted(real["mesh_hist"].items()), LAW),
+            )
+            self.assertEqual(
+                set(real["voxel_hist"]),
+                {0, 1, LAW},
+                "tier %s voxel rows reach %s of the counts a v5 bake reaches"
+                % (tag, sorted(real["voxel_hist"])),
+            )
+            self.assertEqual(
+                real["tuples"].get(tuple(reversed(TUPLE)), 0),
+                2 if tag == "C" else 0,
+                "tier %s ships %d reversed pair rows; the census recorded exactly two, on tier C, "
+                "and any other count means the shipped files were re-baked"
+                % (tag, real["tuples"].get(tuple(reversed(TUPLE)), 0)),
+            )
             replica = measure(self.replicas[tag])
-            for field in ("rows", "ranges", "hist", "mesh_hist", "voxel_hist", "tuples", "empty",
-                          "sum_num", "nodes", "vci_hist", "vci_total"):
-                self.assertEqual(
-                    real[field],
-                    replica[field],
-                    "tier %s disagrees on %s: shipped %s, replica %s"
-                    % (tag, field, real[field], replica[field]),
-                )
             self.assertEqual(replica["untiled"], [], "tier %s replica ranges do not tile" % tag)
+            self.assertEqual(
+                replica["group_breaks"], [], "tier %s replica range table has a gap" % tag,
+            )
+            self.assertEqual(replica["empty"], 0, "tier %s replica ships a zero length range" % tag)
+            self.assertEqual(
+                replica["hollow"], 0, "tier %s replica holds an empty row that names a range" % tag
+            )
+            self.assertEqual(
+                replica["dup_pairs"], 0,
+                "tier %s replica has a two range row naming one material twice" % tag,
+            )
+            self.assertEqual(
+                replica["mesh_hist"],
+                {LAW: replica["mesh_rows"]},
+                "tier %s replica carries %s on its mesh rows" % (tag, sorted(replica["mesh_hist"].items())),
+            )
+            self.assertEqual(
+                set(replica["voxel_hist"]),
+                set(real["voxel_hist"]),
+                "tier %s replica voxel rows reach %s of the counts and the shipped file reaches %s; "
+                "the writer built this half so the short paths run on bake bytes too"
+                % (tag, sorted(replica["voxel_hist"]), sorted(real["voxel_hist"])),
+            )
+            self.assertTrue(
+                set(replica["tuples"]) <= {TUPLE, (TUPLE[0],), ()},
+                "tier %s replica names material tuples %s; the writer orders its pairs, singles "
+                "material 0 and empty levels nothing, so anything else means a new path appeared"
+                % (tag, sorted(replica["tuples"])),
+            )
+            self.assertEqual(
+                replica["sum_num"],
+                replica["ranges"],
+                "tier %s replica: per row counts add to %d, the table holds %d"
+                % (tag, replica["sum_num"], replica["ranges"]),
+            )
+            self.assertLess(
+                replica["rows"],
+                real["rows"],
+                "tier %s replica now claims %d rows against the shipped %d; a full binary tree has "
+                "fewer branch nodes than the shipped BVH, so growing past it means a plan moved"
+                % (tag, replica["rows"], real["rows"]),
+            )
 
     def test_the_law_matches_the_published_census_counts(self):
         """The numbers of ``docs/review/w5_dev4_range_law.txt``, re-measured rather than quoted.
@@ -833,17 +1012,17 @@ class ShippedShapeParityTest(unittest.TestCase):
         voxel representation indices. It is not: split by node kind (``docs/review/w8_ladder_shape.py``)
         a leaf stores the ladder of its archetype -- 4, 5, 6 or 7 rows in tier A, 4 or 5 in tier D --
         and a branch node stores one, its proxy row. The value 2 names no shipped span at all. The
-        fixture reproduces that pair of histograms exactly -- the census compares
-        ``counts[voxel_representation_indices]`` at 7292 / 4701 / 3426 / 779 -- so the shape that is
-        still worth pinning is the range split, and holding the ladder length here keeps the two
-        from being confused again.
+        shipped file's index array is its own count -- 7292 / 4701 / 3426 / 779 -- and the replica's
+        is smaller, because its tree is: what the two populations have in common, and what stayed
+        after the round 7 equality was retired, is that the SPANS sum to each array and the ladder
+        LENGTHS per node kind are the same set of numbers on both sides.
         """
         if not PARITY_TIERS:
             self.skipTest(_ASSET_NOTE)
         for tag in sorted(self.replicas):
-            # Shipped first, replica second: the writer is still on format 4, and a measurement that
-            # runs before the assertions would throw away the half of this test the shipped files can
-            # answer today. Nothing is loosened -- both halves are still required.
+            # Shipped first, replica second: the shipped half of this measurement stands on its own,
+            # so it is asserted before the replica is even opened. Nothing is loosened -- both
+            # halves are still required.
             real = measure(harness.asset_file(tag))
             self.assertNotEqual(
                 real["vci_hist"],
@@ -869,29 +1048,51 @@ class ShippedShapeParityTest(unittest.TestCase):
                 "tier %s: the spans of the node table add up to %d but the index array holds %d"
                 % (tag, sum(k * v for k, v in real["vci_hist"].items()), real["vci_total"]),
             )
+            self.assertEqual(real["twos"], 0, "tier %s shipped nodes store two on %d" % (tag, real["twos"]))
             replica = measure(self.replicas[tag])
             self.assertEqual(
+                replica["span_total"],
                 replica["vci_total"],
-                real["vci_total"],
-                "tier %s replica index array is %d words, shipped is %d"
-                % (tag, replica["vci_total"], real["vci_total"]),
+                "tier %s replica: its node spans add to %d but its own index array holds %d words"
+                % (tag, replica["span_total"], replica["vci_total"]),
             )
+            self.assertEqual(
+                set(replica["leaf_hist"]),
+                set(real["leaf_hist"]),
+                "tier %s replica leaves reach ladder lengths %s and the shipped file reaches %s; "
+                "the ladders come from BAKE_EVIDENCE, so a new length or a missing one means the "
+                "replica no longer states the shipped ladder set"
+                % (tag, sorted(replica["leaf_hist"]), sorted(real["leaf_hist"])),
+            )
+            self.assertEqual(
+                set(replica["branch_hist"]),
+                set(real["branch_hist"]),
+                "tier %s branch nodes store proxy spans %s and the replica stores %s, and one level "
+                "per branch is the shipped reading both sides have to share"
+                % (tag, sorted(real["branch_hist"]), sorted(replica["branch_hist"])),
+            )
+            self.assertEqual(replica["twos"], 0, "tier %s replica stores two on %d nodes" % (tag, replica["twos"]))
 
     def test_the_shipped_node_shape_and_its_replica_agree_by_kind(self):
         """The ladder distribution of ``docs/review/w8_ladder_shape.py``, asserted on both sides.
 
         Three things at once, all of them measurements rather than prose: the shipped file still has
-        the histogram the probe recorded, this writer's replica reproduces it exactly, and neither one
-        of them is the ``{2: nodes}`` reading the round 6 brief carried. The recorded constants are
-        compared as ``{str: int}`` because a JSON style key set is what a reviewer can copy out of the
-        probe output.
+        the histogram the probe recorded -- leaf, branch and total, exactly, and that pin does not
+        depend on the replica at all -- the replica reproduces the LEAF half exactly, because the
+        ladders and leaf counts come out of ``BAKE_EVIDENCE`` itself, and the branch half agrees in
+        its per-kind law with the only count the writer cannot reproduce: a shipped BVH keeps
+        single-child interior nodes (tier D: 150 of them for 146 leaves) where
+        ``_emit_binary_tree`` lays a full binary tree with leaves minus one, so the difference
+        between the two populations is stated AS arithmetic -- every extra shipped branch node
+        contributes exactly one proxy row and one index word -- instead of hidden behind an equality
+        that was false the day it was written.
         """
         if not PARITY_TIERS:
             self.skipTest(_ASSET_NOTE)
         for tag in sorted(self.replicas):
             # Same ordering rule as the ladder test above: whatever the shipped file can answer is
-            # asserted before the replica is opened, so the recorded constants stay pinned while the
-            # writer is still on format 4. No assertion was dropped or weakened.
+            # asserted before the replica is opened, so the recorded constants stay pinned
+            # regardless of what the writer does.
             real = measure(harness.asset_file(tag))
             leaf, branch, total = SHIPPED_NODE_SHAPE[tag]
             self.assertEqual(
@@ -919,20 +1120,42 @@ class ShippedShapeParityTest(unittest.TestCase):
             )
             replica = measure(self.replicas[tag])
             self.assertEqual(
-                [replica["leaf_hist"], replica["branch_hist"], replica["vci_total"]],
-                [leaf, branch, total],
-                "tier %s replica no longer reproduces the shipped node shape: leaves %s branches %s "
-                "indices %d"
-                % (tag, sorted(replica["leaf_hist"].items()), sorted(replica["branch_hist"].items()),
-                   replica["vci_total"]),
+                replica["leaf_hist"],
+                leaf,
+                "tier %s replica leaves store %s, the shipped file and the probe say %s; the ladder "
+                "lengths and leaf counts are published in BAKE_EVIDENCE and rebuilt from them, so "
+                "this half of the shape is a promise the writer can keep exactly"
+                % (tag, sorted(replica["leaf_hist"].items()), sorted(leaf.items())),
             )
-            self.assertEqual(replica["twos"], 0, "tier %s replica stores two on %d nodes" % (tag, replica["twos"]))
             self.assertEqual(
-                [real["leaf_hist"], real["branch_hist"]],
-                [replica["leaf_hist"], replica["branch_hist"]],
-                "tier %s: the two populations differ by node kind, real %s/%s replica %s/%s"
-                % (tag, sorted(real["leaf_hist"].items()), sorted(real["branch_hist"].items()),
-                   sorted(replica["leaf_hist"].items()), sorted(replica["branch_hist"].items())),
+                replica["twos"],
+                0,
+                "tier %s replica stores two on %d nodes" % (tag, replica["twos"]),
+            )
+            self.assertTrue(
+                all(value == BRANCH_LEVELS for value in replica["branch_hist"]),
+                "tier %s replica branch nodes store %s, and a proxy span is %d level%s"
+                % (tag, sorted(replica["branch_hist"].items()), BRANCH_LEVELS,
+                   "s" if BRANCH_LEVELS != 1 else ""),
+            )
+            # The writer's tree law, stated on the replica's own numbers: full binary means the
+            # branch nodes are exactly the leaves minus one, which is the one structural fact the
+            # shipped BVHs do not carry and the reason the counts below differ.
+            self.assertEqual(
+                replica["internals"],
+                replica["leaves"] - 1,
+                "tier %s replica has %d branch nodes for %d leaves, so it is no longer the full "
+                "binary tree whose difference from the shipped BVH the next assertion computes"
+                % (tag, replica["internals"], replica["leaves"]),
+            )
+            self.assertEqual(
+                real["vci_total"] - replica["vci_total"],
+                (real["internals"] - replica["internals"]) * BRANCH_LEVELS,
+                "tier %s: the index arrays differ by %d words for %d extra branch nodes at %d word"
+                "s each -- the whole gap has to be the shipped BVH's single-child interiors, and a"
+                " remainder means a span stopped storing its ladder or its proxy"
+                % (tag, real["vci_total"] - replica["vci_total"], real["internals"] - replica["internals"],
+                   BRANCH_LEVELS),
             )
 
     def test_replica_cost_is_stated_for_the_ledger(self):
