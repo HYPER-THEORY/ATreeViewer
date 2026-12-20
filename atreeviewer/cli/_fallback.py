@@ -1551,7 +1551,8 @@ class FallbackResource(object):
         cache[representation] = geo
         return geo
 
-    def _decode_attributes(self, records: np.ndarray, decode_info: np.ndarray) -> Dict[str, object]:
+    def _decode_attributes(self, records: np.ndarray, decode_info: np.ndarray,
+                           report_colors: bool = True) -> Dict[str, object]:
         count = int(records.shape[0])
         stride = int(records.shape[1]) if count else 0
         uv_start = stride - 4 * self.num_tex_coords
@@ -1573,12 +1574,19 @@ class FallbackResource(object):
             tangents = np.concatenate([base, tw.reshape(-1, 1)], axis=1).astype(np.float32)
         colors = None
         color_slot = 8 if self.has_tangents else 4
-        # The color lane is there whether or not the header says the asset had vertex colors:
-        # ``getAttributeStride`` counts ``ColorBytes`` unconditionally and ``appendColor`` runs for
-        # every record, writing white where the source had none. So this reads the four bytes
-        # whenever a record exists, and ``has_vertex_colors`` stays what it is -- a fact about the
-        # source surface, not about whether the field is in the record.
-        if count:
+        # The color lane is in every record whether or not the header says the asset had vertex
+        # colors: ``getAttributeStride`` counts ``ColorBytes`` unconditionally and ``appendColor``
+        # runs for every record, writing white where the source had none. That is a fact about the
+        # bytes, not about the channel this mirror reports. ``core.resource._decode_mesh_representation``
+        # hands the same record array to ``core.decode.decode_attributes`` with
+        # ``has_colors=self.has_vertex_colors``, so a mesh of an asset that left the flag off comes
+        # back with ``colors=None`` there; reporting the filler as a column here would make the two
+        # readers disagree on the one question the render layer asks -- ``has_color`` gates the
+        # ``vertex_color`` channel, and contract 9.3 refuses tinting a surface with nothing. A
+        # voxel's colour is data either way (``resource.py`` passes ``True``), rgb being the
+        # material-facing colour and alpha the ``voxel_ndf`` payload, so the caller decides which
+        # rule applies by passing ``mesh_colors``.
+        if count and report_colors:
             colors = records[:, color_slot : color_slot + 4].astype(np.float32) / np.float32(255.0)
         uv_sets: List[np.ndarray] = []
         bias = np.asarray(decode_info["uv_bias"], dtype=np.float32)
@@ -1647,7 +1655,10 @@ class FallbackResource(object):
             records = stream[attr_start : attr_start + stride * count].reshape(count, stride)
         else:
             records = np.zeros((0, stride), dtype=np.uint8)
-        attrs = self._decode_attributes(records, self.decode_infos[int(row["decode_info_index"])])
+        attrs = self._decode_attributes(
+            records, self.decode_infos[int(row["decode_info_index"])],
+            bool(self.has_vertex_colors),
+        )
         return FallbackGeometry(
             representation_index=representation,
             kind="mesh",
@@ -1753,7 +1764,7 @@ class FallbackResource(object):
         attr_off = int(row["attribute_offset"])
         if attr_off % stride:
             raise AtreeFormatError(
-                "representation %d voxel attributes start at byte %d, mid record of a %d byte stride"
+                "representation %d attributes start at byte %d, mid record of a %d byte stride"
                 % (representation, attr_off, stride)
             )
         base = attr_off // stride
@@ -1815,6 +1826,10 @@ class FallbackResource(object):
                     % (representation, lowest, highest, limit)
                 )
         gathered = all_attributes[(record * stride)[:, None] + np.arange(stride)[None, :]]
+        # ``report_colors`` stays True here and only here: the core reader hands a voxel
+        # representation's records to ``decode_attributes`` with the colour flag forced on
+        # (``core/resource.py``), because the builder writes real shading into that lane for a
+        # voxel whatever the header says about mesh surfaces.
         attrs = self._decode_attributes(gathered, self.decode_infos[int(row["decode_info_index"])])
         per_brick = self._per_brick_material(representation, row)
         bounds = positions_bounds(positions)
