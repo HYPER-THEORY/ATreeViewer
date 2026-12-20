@@ -401,9 +401,9 @@ REPRESENTATION_KEYS = {
 # record, 20 byte brick, one attribute stream), not from docs/FORMAT.md appendix A and not
 # from the viewer these cases test. ``representations`` is the row count of one
 # representation record, one row per mesh or voxel representation; ``mesh_rows`` is the
-# subset whose ``type`` is 0. The split is the point of the column: a mesh row is the part,
-# and a part can be placed by many leaves, so the mesh row count is the part count and not
-# the leaf count. A and B carry seven parts, C and D three.
+# subset whose ``type`` is 0. The split is the point of the column: a mesh row is one source
+# mesh, and one source mesh is placed by many leaves, so the mesh row count is the count of
+# distinct source meshes and not the leaf count. A and B carry seven, C and D three.
 TRUTH = {
     "A": {"instances": 1181, "nodes": 2367, "representations": 1231,
           "mesh_rows": 7, "leaves": 1181, "payload": 71976932},
@@ -426,8 +426,9 @@ COUNTS = {
 }
 
 # Which representation rows are mesh rows, in table order, and how many leaves each one
-# carries. Format 5 lays the table out one block per part (mesh, then its voxel ladder),
-# so the mesh rows are spread through the head of the table rather than packed at 0, 1, 2.
+# carries. Format 5 lays the table out one block per source mesh (mesh row, then its voxel
+# ladder), so the mesh rows are spread through the head of the table rather than packed at
+# 0, 1, 2.
 MESH_ROWS = {
     "A": [0, 8, 15, 22, 28, 34, 40],
     "B": [0, 8, 15, 22, 28, 34, 40],
@@ -1363,13 +1364,13 @@ class StructureTest(unittest.TestCase):
             # instance of their own (docs/FORMAT.md 4: instances are leaves' placements).
             self.assertIsNone(res.node_instance(min(owners[row])))
 
-    def test_mesh_row_count_is_the_part_count_not_the_leaf_count(self):
+    def test_mesh_row_count_is_the_source_mesh_count_not_the_leaf_count(self):
         # type: () -> None
         """Rows and leaves are different numbers on every tier, and the map is not ordered.
 
         A format that emitted one mesh per leaf would make ``representation_count`` track
-        ``leaf count``; format 5 shares a part's mesh across every leaf that places it, so
-        A puts 1181 leaves on 7 mesh rows and C puts 618 on 3. The leaf order does not walk
+        ``leaf count``; format 5 shares one source mesh's row across every leaf that places
+        it, so A puts 1181 leaves on 7 mesh rows and C puts 618 on 3. The leaf order does not walk
         the mesh rows either: D's first leaf points at row 12 and a later one at row 0, so
         anything downstream that assumed "row index rises with leaf index" is wrong here.
         """
