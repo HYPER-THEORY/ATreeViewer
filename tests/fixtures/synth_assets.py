@@ -10,8 +10,8 @@ non trivial instance transforms.
 blockMax combinations, fully occupied masks and 19 bit signed positions that
 cross the sign boundary and the two word split of the Y component.
 
-Both write container format 4. A node's voxel levels are listed here fine to
-coarse, which is the order format 4 stores them in; the writer reorders a chain
+Both write container format 5. A node's voxel levels are listed here fine to
+coarse, which is the order format 5 stores them in; the writer reorders a chain
 that arrives the other way round, so the level lists below are documentation
 rather than a second place the rule has to be remembered.
 
@@ -116,7 +116,8 @@ try:  # imported as a package by the harness
         K_ROOT_PARENT_LOD_ERROR,
         NODE_MESH_FIELD,
         REFUSAL_TEXTS,
-        REPRESENTATION_FLAG_VOXEL,
+        REPRESENTATION_TYPE_MESH,
+        REPRESENTATION_TYPE_VOXEL,
         SPACE_ASSEMBLY,
         SPACE_LOCAL,
         SPACE_TOKENS,
@@ -148,7 +149,8 @@ except ImportError:  # executed with tests/fixtures on sys.path
         K_ROOT_PARENT_LOD_ERROR,
         NODE_MESH_FIELD,
         REFUSAL_TEXTS,
-        REPRESENTATION_FLAG_VOXEL,
+        REPRESENTATION_TYPE_MESH,
+        REPRESENTATION_TYPE_VOXEL,
         SPACE_ASSEMBLY,
         SPACE_LOCAL,
         SPACE_TOKENS,
@@ -383,7 +385,7 @@ def write_default_asset(path: str, compress: bool = False, faults=None) -> Dict[
     cube_mesh = builder.add_mesh_representation(
         MeshSpec(CUBE_POSITIONS, CUBE_TRIANGLES, [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2])
     )
-    # Fine to coarse, the order format 4 stores a node's levels in.
+    # Fine to coarse, the order format 5 stores a node's levels in.
     branch_levels = [
         builder.add_voxel_representation(VoxelSpec(0.125, pattern_bricks(4, 3, 4)), space="local"),
         builder.add_voxel_representation(VoxelSpec(0.25, pattern_bricks(3, 3, 2)), space="local"),
@@ -400,7 +402,7 @@ def write_default_asset(path: str, compress: bool = False, faults=None) -> Dict[
     ]
     source_leaf = builder.add_group(leaf_mesh, leaf_levels)
 
-    # An instance is a placement only: format 4 carries no source index on it, so
+    # An instance is a placement only: format 5 carries no source index on it, so
     # which representations it draws comes from the leaf nodes that name it.
     instance_a = builder.add_instance(
         make_transform(rotation_y(0.5236), (1.0, 1.3, 0.7), (0.2, 0.0, -0.1))
@@ -436,7 +438,7 @@ def write_default_asset(path: str, compress: bool = False, faults=None) -> Dict[
     if (root, inner, leaf_a, leaf_b, leaf_c) != (0, 1, 2, 3, 4):
         raise RuntimeError("nodes were not emitted in DFS preorder")
 
-    # Ownership is only knowable once the leaves exist: v4 has no source index on an
+    # Ownership is only knowable once the leaves exist: v5 has no source index on an
     # instance, so the leaf nodes that name it are what says what it draws.
     for instance, mesh, levels in (
         (instance_a, cube_mesh, branch_levels),
@@ -505,7 +507,7 @@ def write_torture_asset(path: str, compress: bool = False) -> Dict[str, object]:
         VoxelSpec(1.0, [BrickSpec((4, -5, 6), ((0, 0, 0), (1, 1, 1)), material=1)]),
         space="assembly",
     )
-    # fine to coarse, as format 4 stores the chain
+    # fine to coarse, as format 5 stores the chain
     builder.add_group(mesh, [fine, coarse])
 
     instance_a = builder.add_instance(
@@ -581,8 +583,9 @@ def write_tie_asset(
 
     ``end`` picks where the equal steps sit:
 
-    ``"coarse"``  0.125, 0.5, 1.0, 1.0   the shape every shipped v4 asset carries
-                                          (order_impact.md section 0 counted the ties)
+    ``"coarse"``  0.125, 0.5, 1.0, 1.0   the end a bake knob duplicates, because
+                                          ``BAKE_EVIDENCE`` shows no shipped v5 asset
+                                          repeating a step at either end
     ``"fine"``    0.125, 0.125, 0.5      legal, and never measured in the shipped trees
     ``"both"``    0.125, 0.125, 0.5, 1.0, 1.0
 
@@ -719,9 +722,10 @@ def write_shape_asset(
 ) -> Dict[str, object]:
     """A tree whose internal node does not carry exactly one voxel level.
 
-    Every shipped v4 asset has exactly one assembly space proxy on each internal
-    node and at least one level plus a mesh on each leaf (order_impact.md section 0).
-    Nothing in FORMAT.md section 7 requires that, so these are legal shapes a reader
+    Every shipped v5 asset has exactly one assembly space proxy on each internal node and at
+    least one level plus a mesh on each leaf, which ``synth_atree.asset_layout`` measures as an
+    empty ``empty_spans``, ``mesh_in_span`` and ``claim_conflicts`` on all four files. Nothing in
+    FORMAT.md section 7 requires that, so these are legal shapes a reader
     that assumes them breaks on:
 
     ``internal_levels=0``  the root names no voxel level at all, so its
@@ -888,45 +892,49 @@ def write_shape_asset(
 # -----------------------------------------------------------------------------
 # the shape the current bake actually writes
 #
-# docs/review/v4_truth.md section 8 states how the shipped representation array is
-# laid out, and it is not "all the meshes then all the levels": an archetype writes its mesh
-# row, then its voxel levels fine to coarse, then the next archetype's mesh row opens, and
-# the internal node proxies are appended after every archetype ladder. That makes the mesh
-# rows non contiguous (measured on asset A: rows 0, 10, 19, 28, 36, 43, 50), makes
-# ``mesh_index == span[0] - 1`` a build artefact rather than a format law, and makes a
+# The shipped representation array is not laid out "all the meshes then all the levels": an
+# archetype writes its mesh row, then its voxel levels fine to coarse, then the next
+# archetype's mesh row opens, and the internal node proxies are appended after every archetype
+# ladder. That is what the bytes of the four v5 files say (measured with
+# ``synth_atree.asset_layout``, which groups the leaves by the exact mesh row and span they
+# name), and it makes the mesh rows non contiguous (asset A: rows 0, 8, 15, 22, 28, 34, 40),
+# makes ``mesh_index == span[0] - 1`` a build artefact rather than a format law, and makes a
 # leaf's reply list end on a row whose error is 0.0 while the span before it rose. None
 # of the three is expressible with the older writers, which add one mesh and then its
 # levels in the order the caller listed them and put the proxies wherever the tree walk
 # reached them, so a test of the rules that depend on those shapes could not be written.
 # -----------------------------------------------------------------------------
 
-#: The four shipped assets, measured from their own bytes at 93b3663 by
-#: ``synth_atree.asset_layout``, which is the same census the bake plan reproduces. Part order
-#: here is mesh row order, because that is the order the bake lays the ladder block out in:
-#: ``mesh_rows[i]`` is archetype i's mesh row, ``ladders[i]`` how many voxel levels that archetype has,
-#: ``leaves[i]`` how many leaf nodes draw it, and ``runs[i]`` which of ``BAKE_LADDER_RUNS`` its
-#: ``lod_error`` values are. The last four numbers are the counts the container carries, the row
-#: the assembly proxies start at, and the stage 6 census: no shipped bake reaches a representation
-#: off the table, and none has a row a leaf and an internal node both claim.
+#: The four shipped assets, measured from their own bytes by ``synth_atree.asset_layout``, which
+#: is the same census the bake plan reproduces. Archetype order here is mesh row order, because
+#: that is the order the bake lays the ladder block out in: ``mesh_rows[i]`` is archetype i's mesh
+#: row, ``ladders[i]`` how many voxel levels that archetype has, ``leaves[i]`` how many leaf nodes
+#: draw it, and ``runs[i]`` which of ``BAKE_LADDER_RUNS`` its ``lod_error`` values are. The next
+#: four numbers are the counts the container carries and the row the assembly proxies start at;
+#: the rest is the stage 6 and ladder-order census, which says no shipped bake reaches a
+#: representation off the table, none has a row a leaf and an internal node both claim, and none
+#: has a ladder that repeats an error.
 #:
-#: Round 3 quoted 1656/1228/345 nodes for B/C/D. Those are not what the files hold: B is 1573,
-#: C is 1235 and D is 291, and the four together are the 5460 nodes the tie census counts over.
-#: The numbers below are the bytes, and ``verify_bake_evidence`` re-measures them.
+#: The node counts are 2367, 1579, 1240 and 296, so the four files together are 5482 nodes and
+#: not one of them ties. An earlier round of this table quoted counts from the pre-v5 bakes; the
+#: numbers below are the current bytes, and ``verify_bake_evidence`` re-measures them.
 BAKE_EVIDENCE = {
     "A": {
-        "mesh_rows": [0, 10, 19, 28, 36, 43, 50],
-        "ladders": [9, 8, 8, 7, 6, 6, 5],
+        "mesh_rows": [0, 8, 15, 22, 28, 34, 40],
+        "ladders": [7, 6, 6, 5, 5, 5, 4],
         "leaves": [94, 97, 167, 63, 260, 249, 251],
         "runs": [0, 1, 2, 3, 4, 5, 6],
-        "nodes": 2361,
-        "representations": 1236,
-        "voxel_representation_indices": 8888,
+        "nodes": 2367,
+        "representations": 1231,
+        "voxel_representation_indices": 7292,
         "instances": 1181,
-        "voxel_rows": 1229,
-        "internal_first_row": 56,
-        "tied_archetypes": [0],
-        "tied_nodes": 94,
-        "rule_split_nodes": 94,
+        "voxel_rows": 1224,
+        "internal_first_row": 45,
+        # No shipped v5 ladder repeats an error, so the tie census of the bytes is empty and a
+        # replica has to reach a tie by knob, never by these values.
+        "tied_archetypes": [],
+        "tied_nodes": 0,
+        "rule_split_nodes": 0,
         "claim_conflicts": 0,
         "span_entries_out_of_range": 0,
         # Item 5, counted over the leaf nodes of this asset. Every leaf reply list is
@@ -940,19 +948,19 @@ BAKE_EVIDENCE = {
         "reply_lists_mesh_last_by_index": 0,
     },
     "B": {
-        "mesh_rows": [0, 10, 19, 28, 36, 43, 50],
-        "ladders": [9, 8, 8, 7, 6, 6, 5],
+        "mesh_rows": [0, 8, 15, 22, 28, 34, 40],
+        "ladders": [7, 6, 6, 5, 5, 5, 4],
         "leaves": [1, 58, 114, 1, 209, 204, 200],
         "runs": [0, 1, 2, 3, 4, 5, 6],
-        "nodes": 1573,
-        "representations": 842,
-        "voxel_representation_indices": 5656,
+        "nodes": 1579,
+        "representations": 837,
+        "voxel_representation_indices": 4701,
         "instances": 787,
-        "voxel_rows": 835,
-        "internal_first_row": 56,
-        "tied_archetypes": [0],
-        "tied_nodes": 1,
-        "rule_split_nodes": 1,
+        "voxel_rows": 830,
+        "internal_first_row": 45,
+        "tied_archetypes": [],
+        "tied_nodes": 0,
+        "rule_split_nodes": 0,
         "claim_conflicts": 0,
         "span_entries_out_of_range": 0,
         # Item 5, counted over the leaf nodes of this asset. Every leaf reply list is
@@ -966,16 +974,16 @@ BAKE_EVIDENCE = {
         "reply_lists_mesh_last_by_index": 0,
     },
     "C": {
-        "mesh_rows": [0, 7, 14],
-        "ladders": [6, 6, 5],
+        "mesh_rows": [0, 6, 12],
+        "ladders": [5, 5, 4],
         "leaves": [68, 264, 286],
         "runs": [4, 5, 6],
-        "nodes": 1235,
-        "representations": 637,
-        "voxel_representation_indices": 4039,
+        "nodes": 1240,
+        "representations": 639,
+        "voxel_representation_indices": 3426,
         "instances": 618,
-        "voxel_rows": 634,
-        "internal_first_row": 20,
+        "voxel_rows": 636,
+        "internal_first_row": 17,
         "tied_archetypes": [],
         "tied_nodes": 0,
         "rule_split_nodes": 0,
@@ -992,16 +1000,16 @@ BAKE_EVIDENCE = {
         "reply_lists_mesh_last_by_index": 0,
     },
     "D": {
-        "mesh_rows": [0, 7, 14],
-        "ladders": [6, 6, 5],
+        "mesh_rows": [0, 6, 12],
+        "ladders": [5, 5, 4],
         "leaves": [18, 27, 101],
         "runs": [4, 5, 6],
-        "nodes": 291,
-        "representations": 165,
-        "voxel_representation_indices": 920,
+        "nodes": 296,
+        "representations": 167,
+        "voxel_representation_indices": 779,
         "instances": 146,
-        "voxel_rows": 162,
-        "internal_first_row": 20,
+        "voxel_rows": 164,
+        "internal_first_row": 17,
         "tied_archetypes": [],
         "tied_nodes": 0,
         "rule_split_nodes": 0,
@@ -1021,25 +1029,24 @@ BAKE_EVIDENCE = {
 
 #: The seven distinct ``lod_error`` runs the four shipped assets share, in the order the mesh
 #: rows of asset A meet them. The values are what the container stores, read back as float32 and
-#: written here in the shortest form that round trips. The bake uses one run per archetype, so an
-#: asset with seven archetypes states all seven (A, B) and one with three states the last three (C, D).
+#: written here in the shortest decimal that lands on the same 32 bit value, so the bake and the
+#: bytes agree lane for lane. The bake uses one run per archetype, so an asset with seven
+#: archetypes states all seven (A, B) and one with three states the last three (C, D).
 #:
-#: Run 0 is the only run that ties: its coarsest value repeats, which is the whole 95 node tie
-#: census of docs/review/v4_truth.md 3 (A has 94 leaves on run 0, B has 1, C and D have no archetype on
-#: it). A replica built from these numbers therefore reproduces the tie census without any tie
-#: knob, which is the difference between a fixture that forces a shape and one that states it.
+#: Every run strictly increases: measured over the 2361 ladders of the four shipped v5 files, no
+#: two levels of any node carry the same ``lod_error``, so ``tied_nodes`` is 0 and
+#: ``voxel_rule_split_nodes`` is 0 for all four. A tie is therefore not a shape a v5 bake
+#: reproduces from these numbers; it is a shape only ``tie_end`` and ``tie_archetypes`` create,
+#: which is the opposite of what the bake used to carry and the reason the tie assets state the
+#: duplicated error out loud instead of inheriting it.
 BAKE_LADDER_RUNS = (
-    (0.00179529574, 0.00262849242, 0.00384837599, 0.00563440798, 0.00824933685, 0.0120778559,
-     0.0176831894, 0.0258899592, 0.0258899592),
-    (0.00176637992, 0.00258615706, 0.00378639274, 0.00554365758, 0.00811646972, 0.0118833259,
-     0.019138217, 0.0231572427),
-    (0.00178603292, 0.00261493097, 0.00382852089, 0.00560533814, 0.00820677541, 0.0120155411,
-     0.0175919551, 0.0193511508),
-    (0.00183511199, 0.00268678786, 0.00393372681, 0.00575937051, 0.00843229517, 0.0123457238,
-     0.0149383266),
-    (0.00174054177, 0.00254832744, 0.00373100652, 0.00546256732, 0.00799774565, 0.00967727322),
-    (0.00175713911, 0.00257262774, 0.00376658444, 0.00551465666, 0.00807400979, 0.00888141058),
-    (0.00162716093, 0.00238232641, 0.00348796463, 0.00510672899, 0.00679705665),
+    (0.0017952957, 0.0028212904, 0.004631117, 0.007842865, 0.013815592, 0.025528468, 0.049613),
+    (0.0017663799, 0.0027736237, 0.0045481585, 0.007697503, 0.013528093, 0.024909426),
+    (0.0017860329, 0.002802588, 0.0045949942, 0.007767843, 0.013648, 0.025145704),
+    (0.001835112, 0.0028722682, 0.0046830215, 0.007869918, 0.013800253),
+    (0.0017405418, 0.0027318092, 0.0044803526, 0.007594429, 0.0133917425),
+    (0.0017571391, 0.0027592767, 0.004524887, 0.007655571, 0.013538456),
+    (0.0016271609, 0.002556709, 0.004200942, 0.0071243485),
 )
 
 
@@ -1049,8 +1056,9 @@ def bake_evidence_kwargs(tag: str) -> Dict[str, object]:
 
     A caller gets ``archetypes``, ``ladders``, ``leaves``, ``internal_levels``, ``interleave`` and the
     per archetype ``ladder_errors``, all read out of ``BAKE_EVIDENCE`` and ``BAKE_LADDER_RUNS``. No tie
-    knob appears, because the tie lives in the values: archetype 0's run repeats its coarsest error, and
-    a bake that writes those values writes that tie on exactly the archetypes that carry the run.
+    knob appears, because the shipped files hold no tie to reproduce: every measured run strictly
+    increases, so a bake of these numbers writes the ladder order the bytes show and a test that
+    wants equal steps has to ask for one.
     """
     evidence = BAKE_EVIDENCE[tag]
     return {
@@ -1426,7 +1434,7 @@ def plan_bake_layout(
         # separates them. The check publishes both; only the layout form is a plan promise.
         "law_mesh_is_span_minus_one": interleave == "bake_interleaved",
         "law_mesh_rows_contiguous": interleave == "meshes_first",
-        "evidence_source": "BAKE_EVIDENCE[A] (cache/w3_numbers/constants.json, docs/review/v4_truth.md 8)",
+        "evidence_source": "BAKE_EVIDENCE[A] (synth_atree.asset_layout on the shipped v5 bytes)",
     }
 
 
@@ -2149,7 +2157,7 @@ def _check_bake_manifest(
         range_tuples[key] = range_tuples.get(key, 0) + 1
         range_empty += sum(1 for r in mine if int(r["num_elements"]) == 0)
         elements = (
-            int(row["num_bricks"]) if int(row["flags"]) & 1 else int(row["num_tris"])
+            int(row["num_bricks"]) if int(row["type"]) == REPRESENTATION_TYPE_VOXEL else int(row["num_tris"])
         )
         cursor = 0
         tiled = True
@@ -2350,7 +2358,7 @@ def _check_bake_manifest(
         ),
         "mesh_row_errors": sorted({float(rows[row]["lod_error"]) for row in plan["mesh_rows"]}),
         "representation_kinds": [
-            "voxel" if int(rows[row]["flags"]) & REPRESENTATION_FLAG_VOXEL else "mesh"
+            "voxel" if int(rows[row]["type"]) == REPRESENTATION_TYPE_VOXEL else "mesh"
             for row in range(int(counts["representations"]))
         ],
         # The measured range law of this file, published so a test and the review document read
@@ -2563,7 +2571,7 @@ def write_orphan_asset(path: str, compress: bool = False, **kw):
     manifest["orphan_case"] = {
         "orphan_rows": unreferenced,
         "kinds": [
-            "voxel" if int(manifest["arrays"]["representations"][row]["flags"]) & REPRESENTATION_FLAG_VOXEL else "mesh"
+            "voxel" if int(manifest["arrays"]["representations"][row]["type"]) == REPRESENTATION_TYPE_VOXEL else "mesh"
             for row in unreferenced
         ],
         "lod_errors": [float(manifest["arrays"]["representations"][row]["lod_error"]) for row in unreferenced],
@@ -2629,7 +2637,7 @@ def write_claim_conflict_asset(path: str, compress: bool = False, **kw):
         "internal_users": {str(entry["row"]): entry["internal_nodes"] for entry in users},
         "lod_errors": [float(rows[entry["row"]]["lod_error"]) for entry in users],
         "kinds": [
-            "voxel" if int(rows[entry["row"]]["flags"]) & REPRESENTATION_FLAG_VOXEL else "mesh"
+            "voxel" if int(rows[entry["row"]]["type"]) == REPRESENTATION_TYPE_VOXEL else "mesh"
             for entry in users
         ],
         "rule": "docs/CONTRACT.md 10.86: two transforms make the space ambiguous",
