@@ -1000,12 +1000,14 @@ def pick_voxel(rows: Any, coarsest: bool) -> Optional[Dict[str, Any]]:
     puts in ``core.model``.  It has to live here too: section 4 forbids the UI from
     importing ``core`` at module scope, and this module's own stand-in session
     :class:`FakeController` has to answer CONTRACT.md section 9.5 the way the owner does.
-    Tie rule: the smaller LOD slot wins both ends, which matters because the shipped coarse
-    ends really do tie -- 94 of tier A's 1181 multi level nodes share one largest
-    ``lod_error``, and 95 of the 2732 multi level spans of the four shipped files do
-    (A 94, B 1, C 0, D 0).  Re-measured 2026-12-14 by ``tools/_order_scan.py`` on the
-    shipped bake, which is the table ``docs/order_impact.md`` section 0 prints now; the
-    416 this sentence carried is what that same table printed before the re-bake.
+    Tie rule: the smaller LOD slot wins both ends, which matters because a ladder can
+    repeat an error.  The bake archived 2026-12-14 tied at the coarse end: ``tools/
+    _order_scan.py`` read 94 of that bake's 1181 tier A multi level nodes sharing one
+    largest ``lod_error``, 95 over its 2732 multi level spans (A 94, B 1, C 0, D 0); the
+    416 this sentence carried before is what the retired order table printed ahead of that
+    re-bake.  Measured over the shipped bakes of this tree, the multi level counts are the
+    same -- 1181 / 787 / 618 / 146 for A / B / C / D, 2732 in all -- and none repeats its
+    coarsest ``lod_error``, so the rule guards a case no current bake takes.
     """
     ranked: List[Tuple[Tuple[float, int], Dict[str, Any]]] = []
     for position, row in enumerate(rows or ()):
@@ -2578,8 +2580,8 @@ class FakeController:
         # by rendering rather than by text equality -- tests/test_refusal_surfaces.py reads
         # this function's source and compares what all three produce. The mesh label right
         # after it is deliberately shorter than the shipped pair: this double has no
-        # triangle row to count, and the divergence is recorded in
-        # docs/review/w6_refusal_surfaces.md instead of being asserted as parity.
+        # triangle row to count, and the divergence is recorded in the retired round-6
+        # refusal-surfaces record instead of being asserted as parity.
         for lod_index in range(levels):
             step = levels - lod_index
             err = round(0.25 * (0.5 ** (depth + step)), 6)

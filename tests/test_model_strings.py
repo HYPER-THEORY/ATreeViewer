@@ -4,10 +4,11 @@ Run it directly, no pytest needed::
 
     py -X utf8 -m unittest tests.test_model_strings
 
-Round 6 produced an *audit* of the sentences ``atreeviewer/core/model.py`` prints outward
-(``docs/review/w6_model_strings.md``). Round 7 turns the parts of that audit that are still true
-into constraints the tree enforces, and records the part that needs the leader's decision in
-``docs/review/w8_string_findings.md``.
+Round 6 produced an *audit* of the sentences ``atreeviewer/core/model.py`` prints outward, and
+round 7 turned the parts of that audit that are still true into the constraints this module
+enforces. The audit itself and the findings note holding the part that needs the leader's
+decision lived in a forensic record that has since been retired from the tree; what survives is
+pinned here.
 
 What this module owns, and why it is not a copy of ``tests/test_refusal_surfaces.py``
     dev6's module pins three *call sites*: it resolves a named function and reads the literal
@@ -48,8 +49,9 @@ What this module owns, and why it is not a copy of ``tests/test_refusal_surfaces
 Red outside the suite, which is the "change one character in a copy" demonstration
     ``ATREEVIEWER_PRODUCT_TREE`` re-points the census at another copy of the ``atreeviewer`` tree
     while the assertions still come from this file, so the red can be produced out of band without
-    editing the repository. ``tools/`` is not writable by this round, so the copy script lives in
-    ``docs/review/w8_label_red_demo.py``.
+    editing the repository. ``tools/`` is not writable by this round, and the copy script that
+    produced the demonstration lived in the forensic record that has since been retired; a tree
+    copy plus the environment variable is enough to reproduce it.
 
 Cost policy
     The delivered quick tier already runs past its own 50 s guard on this machine without this file, so
@@ -58,8 +60,9 @@ Cost policy
     about refusals are parsed, with the parse memoised. What that costs is stated in
     ``CostGuardTest``: 92.5 to 198 ms for the cold census and 219.5 to 437 ms of case bodies across the
     runs of round 7, which is the price of a whole tree subject rather than three named call sites, and
-    185 ms of the tier's 52.5 s for it. The shipped asset sweep this round needs lives in the tracked
-    probe ``docs/review/w8_string_probe.py``, not here.
+    185 ms of the tier's 52.5 s for it. The shipped asset sweep this round needs ran from a probe in
+    the forensic record that has since been retired, so its readings are quoted below as dated
+    measurements rather than re-runnable from this tree.
 """
 
 from __future__ import annotations
@@ -91,7 +94,8 @@ from atreeviewer.core.model import HierarchyIndex, HierarchyProjection  # noqa: 
 FROZEN_FINGERPRINT = "2a5bbe44ca8133ce"
 
 #: The label byte bound measured over every label of the four shipped bakes in round 6 and
-#: re-measured by ``docs/review/w8_string_probe.py``. It is a property of those assets, not of the
+#: re-measured by round 7's probe (retired with that forensic record). It is a property of those
+#: assets, not of the
 #: format: ``test_the_bound_is_a_measurement_not_a_guarantee`` keeps it that way.
 LABEL_BYTE_BOUND_ON_SHIPPED_BAKES = 30
 
