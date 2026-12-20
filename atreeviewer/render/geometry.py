@@ -637,8 +637,16 @@ def _expand_voxel_attributes(geo: Any, count: int, unit: str = "voxel"
     normals = np.repeat(normals, voxel_module.VERTS_PER_VOXEL, axis=0)
     tangents = np.repeat(tangents, voxel_module.VERTS_PER_VOXEL, axis=0)
     colors = np.repeat(colors, voxel_module.VERTS_PER_VOXEL, axis=0)
-    uv_sets = [np.repeat(uv.reshape(units, -1), voxel_module.VERTS_PER_VOXEL, axis=0)
-               for uv in uv_sets]
+    if units:
+        uv_sets = [np.repeat(uv.reshape(units, -1), voxel_module.VERTS_PER_VOXEL, axis=0)
+                   for uv in uv_sets]
+    else:
+        # A representation that stores no unit (the coarse BVH proxies do not) has no
+        # row width for ``-1`` to read out of a zero sized array, and numpy refuses the
+        # reshape outright.  The columns are simply empty at the width the block has
+        # room for, which is what the repeat above would have produced.
+        uv_sets = [np.zeros((0, int(uv.shape[-1]) if getattr(uv, "ndim", 0) > 1 else 2),
+                            np.float32) for uv in uv_sets]
     return positions, indices, normals, tangents, colors, uv_sets
 
 
