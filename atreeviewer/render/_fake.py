@@ -126,7 +126,12 @@ class FakeMaterialTable:
 
 @dataclass
 class FakeResourceFlags:
-    """The three attributes ``channels.available_channels`` reads."""
+    """The three header attributes the render layer asks an asset about.
+
+    ``channels.available_channels`` reads all three; ``geometry.GeometryCache.upload`` reads
+    ``has_vertex_colors`` too, because format 5 stores a colour field for every mesh vertex
+    and only this flag says whether the asset authored it or the builder filled it white.
+    """
 
     has_tangents: bool = False
     has_vertex_colors: bool = False
@@ -135,17 +140,23 @@ class FakeResourceFlags:
 
 @dataclass
 class FakeResource:
-    """The two things ``render.debug_overlay`` reads off a loaded resource.
+    """The things ``render.debug_overlay`` and ``render.channels`` read off a loaded resource.
 
     ``nodes`` is the structured table and ``node_transform`` maps a node row to the
     local to assembly matrix a *geometry* upload needs. Render code is not allowed to
     import core, so this stand-in is what the debug layer tests walk. The node rows
     stay assembly space either way (docs/FORMAT.md), which is why no overlay layer
     multiplies them by this matrix; ``tests/test_render_debug.py`` pins that.
+
+    ``representations`` is the format 5 record table :func:`representation_table` builds, and
+    it is what lets a fixture answer "is this representation a voxel one" the way a real file
+    does -- one ``type`` column, no ``flags`` word to mask. ``None`` leaves the question
+    unanswered, which is a state the channel table has to survive.
     """
 
     nodes: Any
     transforms: Optional[List[np.ndarray]] = None
+    representations: Any = None
 
     def node_transform(self, index: int) -> np.ndarray:
         if self.transforms is not None and 0 <= int(index) < len(self.transforms):
@@ -169,6 +180,79 @@ NODE_COLUMNS = [
     ("mesh_representation_index", "<u4"),
     ("voxel_index_offset", "<u4"),
     ("voxel_index_count", "<u4"),
+]
+
+
+#: Representation columns in the format 5 order, field for field with the builder's
+#: ``PackedRepresentation`` (``AssemblyTreeResources.h:82-100``). Declared here rather than
+#: imported because ``atreeviewer.render`` must not depend on core, and the channel table
+#: reads the record's ``type`` column, so a fixture has to be able to name one. There is one
+#: attribute pair (``attribute_offset``/``attribute_stride``) because format 5 merged the two
+#: streams: the builder says "mesh vertices and voxels share one attribute stream and one
+#: layout, so the offset and stride apply to both kinds" (``AssemblyTreeResources.h:79-80``),
+#: which is why the format 4 ``voxelAttributeOffset``/``voxelAttributeStride`` pair and the
+#: ``flags`` word this record replaced are both absent.
+REPRESENTATION_COLUMNS = [
+    ("type", "<u4"),
+    ("lod_error", "<f4"),
+    ("decode_info_index", "<u4"),
+    ("first_material_range", "<u4"),
+    ("num_material_ranges", "<u4"),
+    # Mesh payload, zero for a voxel representation.
+    ("num_verts", "<u4"),
+    ("position_offset", "<u4"),
+    ("num_tris", "<u4"),
+    ("index_offset", "<u4"),
+    # Voxel payload, zero for a mesh representation.
+    ("num_voxels", "<u4"),
+    ("brick_offset", "<u4"),
+    ("num_bricks", "<u4"),
+    # Shared payload.
+    ("attribute_offset", "<u4"),
+    ("attribute_stride", "<u4"),
+]
+
+#: Bytes per record, the ``static_assert`` of ``AssemblyTreeResources.h:101``: fourteen
+#: 32 bit fields, no padding.
+REPRESENTATION_SIZE = 14 * 4
+
+#: ``PackedRepresentation::type`` values, mirrored from ``channels`` for the same reason the
+#: columns are: a fixture must not import core to say what kind of row it is building.
+REPRESENTATION_TYPE_MESH = 0
+REPRESENTATION_TYPE_VOXEL = 1
+
+
+def representation_table(rows: Optional[List[Any]] = None) -> np.ndarray:
+    """Structured ``representations`` view of the format 5 record.
+
+    ``rows`` is a list of mappings; a missing column is zero, which is what the builder
+    writes for the payload a representation does not carry. ``kind`` is accepted as a
+    spelling of ``type`` so a fixture can say ``{"kind": "voxel"}`` instead of remembering
+    the number. ``attribute_stride`` defaults to the width of one shared record for a
+    normal, a colour and one UV set, because that is what the shipped assets store.
+    """
+    dtype = np.dtype(REPRESENTATION_COLUMNS)
+    rows = list(rows if rows is not None else _DEFAULT_REPRESENTATIONS)
+    table = np.zeros(len(rows), dtype=dtype)
+    for index, source in enumerate(rows):
+        row = dict(source)
+        kind = row.pop("kind", None)
+        if kind is not None and "type" not in row:
+            row["type"] = (REPRESENTATION_TYPE_VOXEL
+                           if str(kind) == "voxel" else REPRESENTATION_TYPE_MESH)
+        row.setdefault("attribute_stride", 12)
+        for name, _format in REPRESENTATION_COLUMNS:
+            if name in row:
+                table[index][name] = row[name]
+    return table[:len(rows)] if rows else table[:0]
+
+
+#: One mesh row and one voxel row, the shape :func:`fake_scene` uploads.
+_DEFAULT_REPRESENTATIONS = [
+    {"kind": "mesh", "num_verts": 24, "num_tris": 12, "attribute_offset": 0,
+     "attribute_stride": 12},
+    {"kind": "voxel", "lod_error": 0.12, "num_voxels": 5, "num_bricks": 2,
+     "attribute_offset": 288, "attribute_stride": 12},
 ]
 
 
@@ -256,12 +340,21 @@ def cube_geometry(
     half: float = 1.0,
     with_uv: int = 1,
     with_tangents: bool = True,
-    with_colors: bool = True,
+    with_colors: Any = True,
 ) -> FakeGeometry:
     """An axis aligned cube, 24 verts (4 per face) / 12 triangles.
 
     Has tangents and vertex colors and up to ``with_uv`` UV sets, so every
     visualization channel is exercised by one object.
+
+    ``with_colors`` takes three values because format 5 gives a mesh representation a colour
+    field whether or not the asset has colours: ``True`` is a real per vertex colour set,
+    ``False`` is no column at all (what a format 4 mesh of an asset without colours decoded),
+    and ``"fill"`` is the format 5 case of a column the builder filled with white. The last
+    two differ only in whether the attribute exists, which is exactly the distinction
+    ``geometry.build_vertex_block`` has to make from ``has_vertex_colors``: an existing field
+    that is not data must still upload, and must still leave ``has_color`` false. Pair a
+    ``"fill"`` cube with ``FakeResourceFlags(has_vertex_colors=False)``.
     """
     h = float(half)
     # Each ring is counter clockwise seen from outside, so the triangle winding
@@ -312,6 +405,11 @@ def cube_geometry(
     tangents = np.zeros((24, 4), np.float32)
     tangents[:, 0] = 1.0
     tangents[:, 3] = 1.0
+    if str(with_colors).lower() == "fill":
+        # The format 5 white fill: the field exists and every byte of it is 255, which is
+        # what the builder writes for a mesh whose input carried no colours
+        # (``AssemblyTreeResources.h:184``, ``:218``). Nothing in the column is authored.
+        colors[:, :] = 1.0
     return FakeGeometry(
         representation_index=representation_index,
         kind="mesh",
@@ -527,7 +625,7 @@ def as_dict(geometry: Any) -> Dict[str, Any]:
     return out
 
 
-def fake_scene():
+def fake_scene(mesh_colors: Any = True):
     """Return ``(geometries, transforms, materials, flags)`` for a small scene.
 
     Two objects that together cover everything a real asset exercises: a cube
@@ -539,8 +637,14 @@ def fake_scene():
     cover both values of draw lane 21, which is the only way this scene tests
     the space field at all -- the shader treats it as informational, so the
     pixels of the two records cannot differ because of it.
+
+    ``mesh_colors`` is handed to :func:`cube_geometry` and independently decides the
+    resource's ``has_vertex_colors``, because in format 5 those are two questions: the colour
+    field of a mesh record exists whatever the asset authored, and only the header says
+    whether its bytes are colours. Pass ``"fill"`` for an asset without vertex colours.
     """
-    cube = cube_geometry(representation_index=1, half=0.8, with_uv=4)
+    cube = cube_geometry(representation_index=1, half=0.8, with_uv=4,
+                         with_colors=mesh_colors)
     voxels = brick_voxel_geometry(representation_index=2, lod_error=0.12,
                                   space=DRAW_SPACE_ASSEMBLY)
     # Same convention as camera_util.translate and the shaders: column vector
@@ -553,7 +657,7 @@ def fake_scene():
     flags = FakeResourceFlags(
         num_tex_coords=len(cube.uv_sets),
         has_tangents=cube.tangents is not None,
-        has_vertex_colors=cube.colors is not None,
+        has_vertex_colors=bool(mesh_colors) and str(mesh_colors).lower() != "fill",
     )
     return (cube, voxels), (cube_shift, identity), materials, flags
 

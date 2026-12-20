@@ -69,6 +69,20 @@ CHANNEL_CODE = {
 #: Reverse lookup, used when reporting errors.
 CHANNEL_NAME = {code: name for name, code in CHANNEL_CODE.items()}
 
+# ---------------------------------------------------------------------------
+# Representation kinds (format 5)
+# ---------------------------------------------------------------------------
+
+#: ``PackedRepresentation::type`` of ``AssemblyTreeResources.h:84``: a representation is
+#: either a mesh or a voxel level, never both, and format 5 replaced the format 4
+#: ``flags`` bit 0 with this field. ``core.container`` owns the numbers; they are restated
+#: here because ``atreeviewer.render`` may not import core, and ``_fake`` mirrors the
+#: record so the restatement is checkable against the dtype it keys.
+REPRESENTATION_TYPE_MESH = 0
+REPRESENTATION_TYPE_VOXEL = 1
+#: The record column the kind is read from.
+REPRESENTATION_TYPE_COLUMN = "type"
+
 #: Every channel in display order (top to bottom in the UI dropdown).
 ALL_CHANNELS = list(CHANNEL_CODE.keys())
 
@@ -525,10 +539,10 @@ def representation_is_voxel(resource, representation_index):
             pass
     representations = getattr(resource, "representations", None)
     try:
-        flags = representations["flags"]
-        if index < 0 or index >= int(flags.shape[0]):
+        types = representations[REPRESENTATION_TYPE_COLUMN]
+        if index < 0 or index >= int(types.shape[0]):
             return None
-        return (int(flags[index]) & 1) != 0
+        return int(types[index]) == REPRESENTATION_TYPE_VOXEL
     except Exception:
         return None
 
@@ -548,10 +562,13 @@ def _vertex_capability_reason(resource, representation_index, name) -> str:
     if name == VERTEX_TANGENT and not has_tangents:
         return "asset stream carries no tangents"
     if name == VERTEX_COLOR:
-        # A voxel representation's color slot exists by construction; only a mesh representation
-        # is gated on the header flag (contract 9.3).
+        # Format 5 gives both kinds the same record, so the color field always exists and
+        # always uploads; what the flag decides is whether the bytes are the asset's own.
+        # A voxel's are (rgb is the material-facing colour, alpha the NDF payload), a
+        # mesh's are the white fill the builder writes when ``bHasVertexColors`` is off
+        # (contract 9.3).
         if voxel is not True and not has_vertex_colors:
-            return "asset stream carries no vertex colors"
+            return "asset declares no vertex colors, the mesh color field holds the white fill"
     if name in UV_CHANNELS:
         uv_index = int(name[2])
         if uv_index >= num_tex_coords:
@@ -576,11 +593,14 @@ def available_channels(resource, representation_index=None) -> list:
     * ``vertex_normal`` is always present, every representation carries decoded
       normals, and it is the channel a viewport starts on.
     * ``vertex_tangent`` needs ``has_tangents``.
-    * ``vertex_color`` is present for every **voxel** representation because the voxel
-      builder always writes the color slot, even when the mesh attribute stream
-      has none (contract 9.3). A **mesh** representation needs ``has_vertex_colors``.
-      Without a representation argument the header flag decides.
-    * ``uvN`` needs ``num_tex_coords > N``.
+    * ``vertex_color`` is present for every **voxel** representation: the format 5 attribute
+      record is shared, it always carries a colour field, and for a voxel that field holds
+      the material colour with the NDF payload in alpha. A **mesh** representation needs
+      ``has_vertex_colors``, because when the asset declares no vertex colours the builder
+      fills the same field with white (contract 9.3). Without a representation argument the
+      header flag decides for both kinds.
+    * ``uvN`` needs ``num_tex_coords > N``. Format 5 gives a mesh representation the same
+      UV fields as a voxel one, so the rule is identical on both sides.
     * ``material_id`` is always present: every representation resolves to at least
       one material row, so the channel has something to colour.
     * All six material channels are always present. They read the evaluated material,
