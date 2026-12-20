@@ -214,8 +214,8 @@ acquire a second vocabulary, so the builder names are quarantined.
   authority for what the builder's `kArrayNames` order means, and where this contract
   renames a name that also appears there, FORMAT.md carries both: the builder's name as
   the definition, the viewer's name as the alias. That is why the element-size
-  assertions (`ARRAY_ELEMENT_SIZES[4] == CLUSTER_DTYPE.itemsize == 64`) keep their
-  numbers while losing their words.
+  assertions (`ARRAY_ELEMENT_SIZES[4] == REPRESENTATION_DTYPE.itemsize == 56`) carry the
+  builder's width rather than a remembered one.
 
 --------------------------------------------------------------------------------
 ## 2. Mapping tables
