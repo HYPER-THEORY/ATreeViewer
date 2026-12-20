@@ -397,8 +397,10 @@ def voxel_cull_bounds(bounds: Any, voxel_size: float, lod_error: float = 0.0,
     ``brick_extent * voxel_size / 2`` per axis, so a brick whose cells reach four deep
     stands two cells proud of the centre it was counted from, and a box inflated by half a
     cell does not contain it. Culling on that smaller box drops a representation whose bricks cover
-    screen pixels, with nothing said about it. Ruling 10.67 measured the shipped assets at
-    zero over-reach per representation because their bricks fill their lattice, which is a property
+    screen pixels, with nothing said about it. Ruling 10.67 only holds while the bricks fill
+    their lattice, and the shipped format 5 assets do: the worst brick hull of 180,974 bricks in
+    tier A, 169,142 in B, 37,004 in C and 21,401 in D sits exactly on the inflated centre box.
+    That is a property
     of the bake rather than a rule: a single occupied cell at offset ``(3, 3, 3)`` of a
     four wide brick puts its centre at ``3.5 * pitch``, draws a box from ``0`` to
     ``4 * pitch``, and leaves the inflated centre box short by three cells on the low side.
@@ -426,8 +428,9 @@ def voxel_cull_bounds(bounds: Any, voxel_size: float, lod_error: float = 0.0,
         return bounds
     # Exactly enough and no more. A cell box is ``voxel_size`` wide on an occupied centre, so
     # the centre span grown by half an edge is the union of the cells, to the last bit of the
-    # arithmetic: ruling 10.67's measurement of four shipped assets puts the worst per representation
-    # over-reach of the drawn boxes at 0.5000 cell against an inflation of exactly 0.5. That is
+    # arithmetic: the format 5 assets put the worst per representation over-reach of the drawn
+    # boxes at 0.5000 cell against an inflation of exactly 0.5, with zero brick hull on either
+    # side of its own cells in any of the 408,521 bricks of the four tiers. That is
     # 10.67's "the union of the brick boxes is the union of the cells they wrap" read as a margin
     # instead of as a box. The margin is therefore zero, and a few of those representations come back a
     # hair above half a cell in float32 -- ULP scale at the asset's own coordinates, not a fact
@@ -514,6 +517,7 @@ class ViewerRenderer:
         alpha_clip: float = DEFAULT_ALPHA_CLIP,
         materials: Optional[MaterialLibrary] = None,
         depth_format: str = DEPTH_FORMAT,
+        has_vertex_colors: Optional[bool] = None,
     ) -> None:
         self._device = device
         self._queue = device.queue
@@ -524,7 +528,11 @@ class ViewerRenderer:
         self._alpha_clip = float(alpha_clip)
         self._srgb_target = 1 if srgb_target_is_linearizing(self._sample_format) else 0
 
-        self._cache = GeometryCache(device)
+        #: The asset's ``bHasVertexColors`` for every upload this renderer's cache serves;
+        #: ``geometry_cache.has_vertex_colors`` is the door for a renderer that outlives its
+        #: asset. Format 5 stores a colour field per mesh vertex either way, so the flag is
+        #: what tells a real colour from the builder's white fill (AssemblyTreeResources.h:184).
+        self._cache = GeometryCache(device, has_vertex_colors=has_vertex_colors)
         self._materials = materials or MaterialLibrary(device)
         self._owns_materials = materials is None
 

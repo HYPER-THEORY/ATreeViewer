@@ -21,9 +21,9 @@ expects; only what one box stands for changes. ``VOXEL_BOX_MODE`` is the single
 switch for a different producer.
 
 A voxel unit is one occupied cell: ``atreeviewer.core.decode`` computes its center as
-``(brick_position + voxel_xyz + 0.5) * representation.lod_error`` and hands the result to
-``Geometry.positions``, so this module inflates centers into boxes of side
-``Geometry.voxel_size`` and never touches bricks.
+``(brick_position + voxel_xyz + 0.5) * representation.lod_error``, the rule of
+``AssemblyTreeResources.h:75-77``, and hands the result to ``Geometry.positions``, so this
+module inflates centers into boxes of side ``Geometry.voxel_size`` and never touches bricks.
 
 A brick unit is one ``PackedBrick`` at the range the file gives it:
 ``origin .. origin + block_max`` per axis, from ``Geometry.brick_origin`` and
@@ -306,9 +306,11 @@ def brick_runs(geo: Any) -> Tuple[np.ndarray, np.ndarray]:
 
     ``core.model.Geometry`` guarantees the two orders agree -- ``positions`` runs in
     stored brick order and ``brick_counts`` is one occupancy count per brick -- so a
-    grouped reduction over ``starts`` is the whole mapping, and FORMAT.md 4 records it
-    as the reason no per brick padding exists. Returns two empty int64 rows when the
-    representation carries no brick counts.
+    grouped reduction over ``starts`` is the whole mapping. ``AssemblyTreeResources.h:131``
+    is what that follows: the stored vertex offset is the index of the brick's first voxel
+    within the representation's own voxel range and the voxels follow in mask order, so the
+    rows are contiguous and no per brick padding exists. Returns two empty int64 rows when
+    the representation carries no brick counts.
     """
     counts = getattr(geo, "brick_counts", None)
     if counts is None:
@@ -353,10 +355,11 @@ def reduce_to_bricks(geo: Any, values: Any, direction: bool = False) -> np.ndarr
             % (getattr(geo, "representation_index", -1), int(counts.sum()), int(rows.shape[0]))
         )
     if int(counts.min(initial=1)) <= 0:
-        # FORMAT.md 4 stores no empty brick: a mask with no set bit would make the
-        # brick's vertex range empty and break the increasing vertex_offset rule. A row
-        # of zeros here means the arrays disagree, and grouping by it would put a box
-        # on the screen whose attributes belong to no cell at all.
+        # A brick's vertex offset is the index of its first voxel inside the
+        # representation's own voxel range (AssemblyTreeResources.h:131), so an empty mask
+        # would leave that range empty and break the offsets tiling ``numVoxels``. A row of
+        # zeros here means the arrays disagree, and grouping by it would put a box on the
+        # screen whose attributes belong to no cell at all.
         raise ValueError(
             "representation %s stores a brick with no occupied voxel, so its averaged "
             "attributes would describe an empty range" % getattr(geo, "representation_index", -1)

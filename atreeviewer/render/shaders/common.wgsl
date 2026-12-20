@@ -624,9 +624,9 @@ fn material_id_color(index: i32) -> vec3<f32> {
 ///
 /// The builder keeps two statements per voxel: the principal axis of the SGGX
 /// tensor, and in the colour's alpha how flat the distribution is around it.
-/// `SGGX::fitIsotropic` (Builder/SGGX.cpp 141-173) finds the most isotropic eigen
+/// `SGGX::fitIsotropic` (Utils/SGGX.h 128-165) finds the most isotropic eigen
 /// pair, collapses it to one scale X, and keeps the leftover axis with its scale Y
-/// as the stored normal; Builder/Representation.cpp 563-573 writes
+/// as the stored normal; Builder/Representation.cpp 497 writes
 /// a = 0.5 * X / Y when X <= Y and a = 1 - 0.5 * Y / X when X > Y. Both branches
 /// invert to the same ratio t = Y / X, so the byte is a scale ratio and nothing
 /// more: t > 1 pulls the normals together on the axis, t = 1 is a sphere, t < 1

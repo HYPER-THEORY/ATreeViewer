@@ -382,6 +382,39 @@ def _declared(geo: Any, name: str, count: int) -> bool:
     return int(size) > 0
 
 
+def _colors_are_asset_data(geo: Any, count: int,
+                           has_vertex_colors: Optional[bool] = None) -> bool:
+    """Whether ``geo``'s colour column is the asset's own colour data.
+
+    Format 5 gives a mesh representation and a voxel representation one shared attribute
+    record -- normal, optional tangent, colour, then the UV sets -- so a colour field exists
+    for a mesh even when the asset has no vertex colours, and column presence alone can no
+    longer answer the question. The header's ``bHasVertexColors`` does: with it off the
+    builder writes a white fill into every mesh row (measured on all four reference assets,
+    where the colour bytes are 255). Multiplying that into a material colour is a no-op, but
+    it makes the ``vertex_color`` channel paint a filler the asset never
+    authored, which is the reading contract 9.3 refuses and the one ``shaders/common.wgsl``
+    answers with ``MISSING_STREAM`` for exactly that reason. So the field stays decoded and
+    uploaded at its reserved offset, and only the gate says whether it means anything.
+
+    A voxel representation always passes: its colour column is data regardless of the flag,
+    rgb being the material-facing colour and alpha the ``voxel_ndf`` payload.
+
+    ``has_vertex_colors`` is the caller's chance to name the header fact, which a decoded
+    ``Geometry`` does not carry. The attribute of the same name is the next answer, and when
+    neither is known the column's presence decides, so a geometry built without the flag
+    keeps the reading its builder intended.
+    """
+    if not _declared(geo, "colors", count):
+        return False
+    if getattr(geo, "kind", "mesh") == "voxel":
+        return True
+    flag = has_vertex_colors
+    if flag is None:
+        flag = getattr(geo, "has_vertex_colors", None)
+    return True if flag is None else bool(flag)
+
+
 def _uv_rows(array: np.ndarray, count: int, index: int, kind: str) -> None:
     """Reject a uv set that does not line up with the representation's vertices.
 
@@ -544,17 +577,42 @@ def pack_voxel_records(geo: Any, unit: str = "voxel"
     block[:, 4:7] = normals
     block[:, 8:12] = tangents
     block[:, 12:16] = colors
-    for index, pairs in enumerate(uv_sets):
+    for index, uv in enumerate(uv_sets[:4]):
+        pairs = _uv_pairs(uv, rows, index, "units")
         block[:, 16 + index * 2:18 + index * 2] = pairs
     block[:, 24:27] = extents
     return np.ascontiguousarray(block), float(side)
+
+
+def attribute_columns(geo: Any, rows: int, kind_label: str = "vertices"
+                      ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, List[np.ndarray]]:
+    """Read one representation's decoded attribute record as float columns.
+
+    Format 5 gives mesh vertices and voxels a single shared attribute stream with a single
+    record layout -- normal, optional tangent, colour, then the UV sets -- so this is the
+    only reader either kind needs, and what separates them is only what the caller does with
+    the rows afterwards: a mesh uploads them as they stand, a voxel box expansion repeats
+    each row eight times (or, at brick granularity, reduces a brick's rows to one first).
+    Keeping one reader is what stops a new attribute from being decoded for one kind and
+    forgotten for the other.
+
+    ``rows`` is the number of attribute rows the representation has, which is
+    ``positions.shape[0]`` for both kinds, and ``kind_label`` names them in the error a
+    misaligned column raises.
+    """
+    normals = _zeros(geo, "normals", rows, 3)
+    tangents = _zeros(geo, "tangents", rows, 4)
+    colors = _zeros(geo, "colors", rows, 4)
+    return normals, tangents, colors, _uv_sets(geo, rows, kind_label)
 
 
 def _unit_attributes(geo: Any, voxels: int, units: int, unit: str
                      ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, List[np.ndarray]]:
     """Per unit normals, tangents, colors and uv pairs, in ``(units, width)`` rows.
 
-    At cell granularity a unit *is* a voxel, so the stored columns are the answer. At
+    The columns start at :func:`attribute_columns`, the reader a mesh representation uses
+    unchanged, so the only work here is the reduction the box granularity asks for. At cell
+    granularity a unit *is* a voxel, so the stored columns are the answer. At
     brick granularity each column is reduced to one row per brick first, which is the
     only reading a box that covers several cells can paint: one draw element carries one
     normal, one colour and one uv pair.
@@ -565,11 +623,7 @@ def _unit_attributes(geo: Any, voxels: int, units: int, unit: str
     would otherwise reach the record block as a bare numpy broadcast error. Naming the
     representation here is what keeps the failure attributable.
     """
-    normals = _zeros(geo, "normals", voxels, 3)
-    tangents = _zeros(geo, "tangents", voxels, 4)
-    colors = _zeros(geo, "colors", voxels, 4)
-    uv_sets = [_uv_pairs(uv, voxels, index, "voxels")
-               for index, uv in enumerate((getattr(geo, "uv_sets", None) or [])[:4])]
+    normals, tangents, colors, uv_sets = attribute_columns(geo, voxels, "voxels")
     if _unit_name(unit) != "voxel_brick":
         return normals, tangents, colors, uv_sets
     from . import voxel as voxel_module
@@ -589,8 +643,8 @@ def _unit_attributes(geo: Any, voxels: int, units: int, unit: str
         )
     if counts.size and int(counts.min()) <= 0:
         raise GeometryUploadError(
-            "representation %s stores a brick with no occupied voxel, which FORMAT.md 4 forbids "
-            "and a box cannot paint" % representation_index
+            "representation %s stores a brick with no occupied voxel, which the stored brick "
+            "ranges leave no room for and a box cannot paint" % representation_index
         )
     # A tangent is an axis *and* the chirality of the frame that axis belongs to, and only
     # the axis has a mean. Folding all four columns treats the +-1 handedness lane as a
@@ -642,7 +696,8 @@ def _expand_voxel_attributes(geo: Any, count: int, unit: str = "voxel"
     return positions, indices, normals, tangents, colors, uv_sets
 
 
-def build_vertex_block(geo: Any, unit: str = "voxel"
+def build_vertex_block(geo: Any, unit: str = "voxel",
+                       has_vertex_colors: Optional[bool] = None
                        ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
     """Return ``(vertex_block, indices, meta)`` for a decoded ``Geometry``.
 
@@ -654,6 +709,12 @@ def build_vertex_block(geo: Any, unit: str = "voxel"
     representation of five cells in two bricks is ``80`` vertices at ``voxel`` and ``16`` at
     ``voxel_brick``. ``meta`` records ``has_tangent`` / ``has_color`` and any
     degradation notes.
+
+    Both kinds read their attributes through :func:`attribute_columns`, because format 5
+    stores mesh vertices and voxels in one stream with one record layout
+    (``AssemblyTreeResources.h:79-80``); the kind only decides whether the rows are repeated
+    into boxes. ``has_vertex_colors`` is the asset header's answer for the colour field of a
+    mesh representation, which exists either way -- see :func:`_colors_are_asset_data`.
     """
     meta: Dict[str, Any] = {"notes": [], "has_tangent": False, "has_color": False}
     centers = np.asarray(getattr(geo, "positions", np.zeros((0, 3), np.float32)))
@@ -674,18 +735,17 @@ def build_vertex_block(geo: Any, unit: str = "voxel"
         indices = np.asarray(
             getattr(geo, "indices", np.zeros((0,), np.uint32)), dtype=np.uint32
         ).reshape(-1)
-        normals = _zeros(geo, "normals", count, 3)
-        tangents = _zeros(geo, "tangents", count, 4)
-        colors = _zeros(geo, "colors", count, 4)
-        uv_sets = _uv_sets(geo, count, "vertices")
+        normals, tangents, colors, uv_sets = attribute_columns(geo, count, "vertices")
 
     # Read from the attribute the header declared, never from what the values happen
     # to be: the semantic vertex color encoding scales rgb by (0.6, 0.6, 0.15), so a
     # content test reads a real color set as "no colors" and switches off every gate
     # that reads the flag -- ``vertex_color`` availability and the 10.66 anisotropy
-    # lobe among them.
+    # lobe among them. The color gate then asks the second half of the same question,
+    # whether a field that exists holds data, which for a mesh representation only
+    # ``bHasVertexColors`` can say.
     meta["has_tangent"] = _declared(geo, "tangents", count)
-    meta["has_color"] = _declared(geo, "colors", count)
+    meta["has_color"] = _colors_are_asset_data(geo, count, has_vertex_colors)
 
     indices = indices.astype(np.uint32, copy=False)
     if indices.size and int(indices.max()) >= positions.shape[0]:
@@ -718,9 +778,13 @@ def _voxel_element_material(
     * ``brick_counts``: one occupancy count per brick in stored order, expanded
       with ``np.repeat``.
 
-    Both were measured element for element against every voxel representation of the two
-    reference assets (1230 representations, 1574331 voxels in A; 164 representations, 198670
-    voxels in D) and they agree everywhere.
+    Both describe one order, and the file fixes it: ``AssemblyTreeResources.h:131-132``
+    stores a brick's voxels in mask order starting at the brick's own vertex offset, so the
+    rows of ``brick_counts`` in stored brick order and the per voxel ``voxel_brick_index``
+    are the same mapping read two ways. Measured against the brick tables of all four
+    reference assets under format 5, where they agree element for element (A 1 224
+    representations over 1 018 516 voxels, B 830 over 980 686, C 636 over 212 877, D 164
+    over 124 979).
 
     A representation that carries neither is a shape this layer may not guess through:
     falling back to material 0 would paint the whole representation in one colour and
@@ -813,25 +877,20 @@ def element_ranges(geo: Any, index_count: int) -> List[ElementRange]:
             )
         )
 
-    ranges: List[ElementRange] = []
-    current = int(material_ids[0])
-    start = 0
-    for position in range(1, int(material_ids.size)):
-        value = int(material_ids[position])
-        if value != current:
-            ranges.append(
-                ElementRange(start * per_element, (position - start) * per_element, current)
-            )
-            current = value
-            start = position
-    ranges.append(
+    # Runs, not elements: the column is one id per triangle or per brick, and the largest
+    # representation of the reference assets has over two hundred thousand of them, so the
+    # split is found by comparing neighbours in one pass and only the boundaries are walked.
+    boundaries = np.flatnonzero(material_ids[1:] != material_ids[:-1]) + 1
+    starts = np.concatenate(([0], boundaries))
+    stops = np.concatenate((boundaries, [int(material_ids.size)]))
+    return [
         ElementRange(
-            start * per_element,
-            (int(material_ids.size) - start) * per_element,
-            current,
+            int(start) * per_element,
+            (int(stop) - int(start)) * per_element,
+            int(material_ids[int(start)]),
         )
-    )
-    return ranges
+        for start, stop in zip(starts.tolist(), stops.tolist())
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -1098,25 +1157,32 @@ class GeometryCache:
 
     The byte budget bounds how much device memory that identity map may hold.
     An asset's representation set is far larger than any usable selection
-    history: measured on the biggest tree of the current asset set -- tier A,
-    2 361 nodes and 1 236 representations, the container's own header counts in
-    ``cache/w3_numbers/constants.json`` (``counts`` of its ``A`` entry, read off
-    the file headers by the wave 3 forensics) -- one uploaded node averages
-    10.5 MiB of buffers, a 256 node
-    selection already costs 2.1 GiB, and an unbounded cache was still holding
-    6.5 GiB after 638 of those 2361 nodes when the device started refusing new
-    buffers with ``GPUValidationError: Not enough memory left``. Extrapolated
-    over every node of that asset that is about 24 GiB. Eviction is LRU by
+    history, and the size is header arithmetic rather than a measured accident:
+    the biggest tree of the current asset set -- tier A, whose counts are read off
+    its own ``ATRE`` header -- has 2 367 nodes, 1 231 representations, 1 362 151
+    mesh vertices and 1 018 516 voxels. One interleaved vertex is
+    :data:`VERTEX_STRIDE` bytes and one voxel costs the box of
+    :data:`atreeviewer.render.voxel.INDICES_PER_VOXEL` indices plus its
+    :data:`VOXEL_RECORD_SIZE` compute record on top of its eight vertices, so the
+    asset is 1.4 GiB of buffers even with the part meshes shared and counted once.
+    What a selection pays is per node: summed over each node's own mesh and voxel
+    levels, the 1 372 nodes of that asset that carry geometry average 17.8 MiB and
+    peak at 270.8 MiB, a 256 node selection is several GiB, and the whole node set
+    extrapolates to 24 GiB. An unbounded cache was still holding gigabytes when the
+    device started refusing new buffers with
+    ``GPUValidationError: Not enough memory left``. Eviction is LRU by
     insertion order, which is the order the user touched the geometry in.
     """
 
     #: Default device bytes one cache may hold before it retires old entries.
-    #: One GiB keeps roughly a hundred clicks of the largest tree resident while
-    #: staying inside the memory a shared laptop GPU has to spare. A negative
-    #: budget means "no bound", which is what the audit measured the failure of.
+    #: One GiB keeps some dozens of clicks of the largest tree resident, at the
+    #: per node average its headers imply, while staying inside the memory a shared
+    #: laptop GPU has to spare. A negative budget means "no bound", which is what the
+    #: audit measured the failure of.
     DEFAULT_MAX_BYTES = 1 << 30
 
-    def __init__(self, device: Any, max_bytes: Optional[int] = None) -> None:
+    def __init__(self, device: Any, max_bytes: Optional[int] = None,
+                 has_vertex_colors: Optional[bool] = None) -> None:
         self._device = device
         self._entries: Dict[Tuple[int, bytes, str], GpuGeometry] = {}
         self._stats = {
@@ -1130,6 +1196,27 @@ class GeometryCache:
         }
         self._live_bytes = 0
         self._max_bytes = self._resolve_max_bytes(max_bytes)
+        #: The loaded asset's ``bHasVertexColors``, for uploads that do not name one.
+        #: Format 5 stores a colour field for every mesh vertex whether or not the asset
+        #: has colours, so this is the difference between gating on data and gating on a
+        #: column that always exists. ``None`` means nobody said, which is what keeps a
+        #: caller written before the flag reached here uploading what it always uploaded.
+        self._has_vertex_colors = None if has_vertex_colors is None else bool(has_vertex_colors)
+
+    @property
+    def has_vertex_colors(self) -> Optional[bool]:
+        """The asset-level colour answer this cache defaults to, or ``None``."""
+        return self._has_vertex_colors
+
+    @has_vertex_colors.setter
+    def has_vertex_colors(self, value: Optional[bool]) -> None:
+        """Record the loaded asset's colour fact for the uploads that follow.
+
+        Setting it does not retire the entries made under the previous answer: the gate
+        only decides the ``has_color`` lane of a ``DrawParams``, so a caller that switches
+        assets clears the cache the way it already does for a device change.
+        """
+        self._has_vertex_colors = None if value is None else bool(value)
 
     @classmethod
     def _resolve_max_bytes(cls, max_bytes: Optional[int]) -> Optional[int]:
@@ -1229,8 +1316,8 @@ class GeometryCache:
         matrix = np.ascontiguousarray(np.asarray(transform, np.float32).reshape(4, 4))
         return (id(geo), matrix.tobytes(), _unit_name(unit))
 
-    def upload(self, geo: Any, transform: np.ndarray, unit: str = "voxel"
-               ) -> GpuGeometry:
+    def upload(self, geo: Any, transform: np.ndarray, unit: str = "voxel",
+               has_vertex_colors: Optional[bool] = None) -> GpuGeometry:
         """Return the ``GpuGeometry`` for ``geo`` at ``transform``, drawn as ``unit``.
 
         The key holds ``id(geo)``, which CPython recycles once an object dies,
@@ -1244,6 +1331,13 @@ class GeometryCache:
         records -- served from one geometry object, so one entry per
         (geometry, transform, unit) is the honest shape of the cache. Switching back is
         then a hit rather than a second expansion, which is what the LRU is for.
+
+        ``has_vertex_colors`` is the asset header's answer for the colour field of a mesh
+        representation, which format 5 stores whether or not the asset has colours. Left at
+        ``None`` the cache's own answer serves, and when that is ``None`` too the column's
+        presence decides. It needs no place in the key because it is a fact about the asset
+        rather than about the buffers: two calls that name it differently for one object
+        disagree about the asset, and the second is not a picture anyone can look at.
 
         A new entry is placed at the most recent end of the LRU order and may
         retire older entries to stay inside the byte budget; a hit only refreshes
@@ -1277,7 +1371,10 @@ class GeometryCache:
             self._touch(key)
             return hit
 
-        block, indices, meta = build_vertex_block(geo, unit)
+        colors_declared = (
+            self._has_vertex_colors if has_vertex_colors is None else has_vertex_colors
+        )
+        block, indices, meta = build_vertex_block(geo, unit, colors_declared)
         device = self._device
         vertex_buffer = None
         if block.shape[0]:

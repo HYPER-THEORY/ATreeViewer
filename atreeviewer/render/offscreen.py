@@ -90,14 +90,19 @@ def render_scene(
     materials: Any = None,
     device: Any = None,
     background: bool = True,
+    has_vertex_colors: Optional[bool] = None,
 ) -> Tuple[np.ndarray, ViewerRenderer]:
     """One shot helper used by tests and the CLI ``render`` command.
 
     Builds a renderer, uploads nothing extra, sets items/camera/channel/materials,
     renders and returns ``(pixels, renderer)``. The caller owns the renderer and
-    must call ``dispose()``.
+    must call ``dispose()``. ``has_vertex_colors`` is the asset's header answer, which
+    the renderer hands to its cache and the cache applies to every upload -- pass it when
+    the items came from a format 5 asset whose mesh colour field is the builder's white
+    fill, so the picture is the one the asset authorised.
     """
-    renderer = make_renderer(width, height, device=device)
+    renderer = make_renderer(width, height, device=device,
+                             has_vertex_colors=has_vertex_colors)
     renderer.set_background_enabled(background)
     renderer.set_channel(channel)
     if materials is not None:
