@@ -1889,16 +1889,50 @@ class HeadlessController(object):
             self._drawn.discard(node)
         return self._draw_reply("toggle", turned_on + turned_off, subtree=bool(subtree))
 
-    def draw_all(self) -> Dict[str, Any]:
-        """Put every root on the frame: the whole asset, each at its own level.
+    def _row_stores_geometry(self, node: int) -> bool:
+        """Whether the row this node would draw holds any vertices at all.
 
-        Deliberately not "every node".  Taken in full, a 2361 node asset is 2361 geometry
-        uploads -- the cost the old selection ceiling existed to stop -- and a root's own
-        representation already covers its subtree, so the roots are the cheapest answer
-        that is still the whole asset.
+        "Has a chosen row" and "puts something on the frame" are different questions under
+        format 5: a coarse proxy row is a legal representation that stores zero voxels and
+        zero vertices, and it is what sits on top of every shipped tree.
+        """
+        chosen = self.chosen_representation(node)
+        if chosen is None:
+            return False
+        record = self.resource.representation(int(chosen))
+        return int(record["num_verts"]) > 0 or int(record["num_voxels"]) > 0
+
+    def draw_all(self) -> Dict[str, Any]:
+        """Put the whole asset on the frame: every root, plus a stand-in where a root is empty.
+
+        Deliberately not "every node".  Taken in full, a 2367 node asset is 2367 geometry
+        uploads -- the cost the old selection ceiling existed to stop.
+        The roots were the cheap answer while a root's own representation carried the asset;
+        format 5 puts a coarse proxy above each tree and that proxy stores nothing, so the
+        roots alone are one empty upload and a blank frame.  A node whose chosen row is empty
+        therefore also brings its children onto the frame, and the substitution repeats until
+        the frontier holds geometry, which keeps the upload count at the level that covers the
+        asset rather than at the whole tree.  The roots stay in the answer either way: this is
+        the button that draws the asset's roots, and an empty proxy is still what the root
+        stores.  The walk is bounded by the node count so a tree of nothing but empty proxies
+        finishes instead of cycling.
         """
         self.require_resource()
-        return self.draw_nodes(self._root_nodes())
+        frontier: List[int] = [int(node) for node in self._root_nodes()]
+        seen: set = set(frontier)
+        targets: List[int] = list(frontier)
+        while frontier and len(seen) <= self.node_count():
+            below: List[int] = []
+            for node in frontier:
+                if self._row_stores_geometry(node):
+                    continue
+                for child in self._child_links(int(node)):
+                    if int(child) not in seen:
+                        seen.add(int(child))
+                        targets.append(int(child))
+                        below.append(int(child))
+            frontier = below
+        return self.draw_nodes(sorted(set(targets)))
 
     def _draw_reply(self, action: str, changed: List[int], subtree: bool) -> Dict[str, Any]:
         drawn = self.drawn_nodes()
