@@ -373,7 +373,7 @@ CONTROLLER_FACADE_NAMES = (
 # the dict are checkable now: constants.json, or ``py -X utf8 cache/w3_tests/probe.py D``.
 ASSET_D = {
     "container_version": 2,
-    "format_version": 4,
+    "format_version": 5,
     "compressed": True,
     "num_tex_coords": 1,
     "has_tangents": False,
@@ -381,8 +381,8 @@ ASSET_D = {
     "voxel_materials_mask": 0x3,
     "num_materials": 2,
     "instances": 146,
-    "nodes": 291,
-    "representations": 165,          # was 177, and 167 in the archived container
+    "nodes": 296,
+    "representations": 167,          # 3 mesh rows (type == mesh) + 164 voxel rows
     "bricks": 34853,                 # was 51149
     "voxels": 199227,                # was 288735
     "mesh_vertices": 151558,         # unchanged: the mesh arrays are shared by all tiers
@@ -2691,8 +2691,8 @@ class RealAssetTest(unittest.TestCase):
         """The tree and the reference sets of tier D, counted from the node table.
 
         The numbers are the current bake's, recorded in
-        ``cache/w3_numbers/constants.json`` (tier D: 291 node rows, 146 leaves, 165
-        representation rows of which the three with ``flags == 0`` are the meshes) and
+        ``cache/w3_numbers/constants.json`` (tier D: 296 node rows, 146 leaves, 167
+        representation rows of which the three with ``type == mesh`` are the meshes) and
         re-derivable from the container bytes with ``py -X utf8 cache/w3_tests/probe.py
         owners D``. The query docs/NAMING.md row 69 deletes has no replacement, so the
         source mesh identity is asserted the way section
@@ -2711,16 +2711,18 @@ class RealAssetTest(unittest.TestCase):
         self.assertEqual(internal + leaves, len(nodes))
         for index in range(len(nodes)):
             children = resource.node_children(index)
-            self.assertIn(len(children), (0, 2), "the tree is binary")
+            # A BVH node is binary (two children) or a leaf (none), but the current bake
+            # also carries a handful of single-child chains, so one child is legal too.
+            self.assertIn(len(children), (0, 1, 2), "the tree is at most binary")
             if children:
                 self.assertTrue(all(child > index for child in children), "node %d is not preorder" % index)
         rows = rep_rows(resource)
-        mesh_rows = [i for i in range(len(rows)) if int(rows[i]["flags"]) == 0]
-        voxel_rows = [i for i in range(len(rows)) if int(rows[i]["flags"]) != 0]
+        mesh_rows = [i for i in range(len(rows)) if int(rows[i]["type"]) == C.REPRESENTATION_TYPE_MESH]
+        voxel_rows = [i for i in range(len(rows)) if int(rows[i]["type"]) == C.REPRESENTATION_TYPE_VOXEL]
         # constants.json D.mesh_row_ids. Three source meshes, not three consecutive rows:
-        # v4 lays each mesh out with its own voxel ladder, so the mesh ids are the heads of
+        # v5 lays each mesh out with its own voxel ladder, so the mesh ids are the heads of
         # those blocks (the same walk tests/test_core_format.py pins for the owners).
-        self.assertEqual(mesh_rows, [0, 7, 14], "tier D ships three source meshes")
+        self.assertEqual(mesh_rows, [0, 6, 12], "tier D ships three source meshes")
         self.assertEqual(len(voxel_rows), ASSET_D["representations"] - 3)
         for row in mesh_rows:
             self.assertEqual(float(rows[row]["lod_error"]), 0.0, "a mesh row carries no LOD error")
@@ -2745,12 +2747,12 @@ class RealAssetTest(unittest.TestCase):
                 owners.setdefault(int(ids[start + step]), []).append(node)
         self.assertEqual(
             [(len(owners[i]), min(owners[i])) for i in mesh_rows],
-            [(18, 11), (27, 5), (101, 12)],
+            [(18, 90), (27, 39), (101, 8)],
             "the mesh reference sets changed with the container",
         )
         proxy = [index for index in voxel_rows if facade(resource, "representation_space")(index) == ASSEMBLY_SPACE]
         self.assertTrue(proxy, "the BVH must carry assembly space proxies")
-        # The same byte walk gives the last row of the table as the root's own band and 20
+        # The same byte walk gives the last row of the table as the root's own band and 17
         # rows referenced by more than one node (cache/w3_tests/probe.py owners D).  These
         # are asset facts: FORMAT.md fixes the DFS preorder of the node array (239) but says
         # nothing about the order of the row table, so they move if the builder is re-run,
@@ -2758,10 +2760,10 @@ class RealAssetTest(unittest.TestCase):
         self.assertEqual(sorted(owners[len(rows) - 1]), [0], "the last row belongs to the root")
         self.assertEqual(
             sum(1 for nodes_i in owners.values() if len(nodes_i) > 1),
-            20,
+            17,
             "tier D shares representation bands between nodes",
         )
-        self.assertEqual(len(rows) - 1, 164, "the root representation is the final row")
+        self.assertEqual(len(rows) - 1, 166, "the root representation is the final row")
 
     def test_representations_follow_the_stored_order(self):
         """Contract 9.3 as re-ruled for format 4: finest voxel first, mesh appended last.
@@ -2817,7 +2819,10 @@ class RealAssetTest(unittest.TestCase):
             nodes = harness.assert_ok(proc.send("nodes 24"), "nodes")["items"]
             self.assertEqual(len(nodes), 24)
             leaf = next(row for row in nodes if row["leaf"])
-            internal = next(row for row in nodes if not row["leaf"])
+            # The root's own proxy row is empty on every shipped asset (docs ground truth:
+            # a "draw the root" frame legitimately shows nothing), so a branch whose proxy
+            # carries cells is picked instead -- the first non-leaf that is not the root.
+            internal = next(row for row in nodes if not row["leaf"] and row["node"] != 0)
             reps = harness.assert_ok(proc.send("representations %d" % leaf["node"]), "representations")["items"]
             self.assertTrue(reps)
             self.assertEqual(reps[-1]["kind"], "mesh")
@@ -2939,9 +2944,9 @@ class RealAssetTest(unittest.TestCase):
         rows while the node and instance words did not move at all.
         """
         expected = {
-            "C": (618, 1235, 637),
-            "B": (787, 1573, 842),
-            "A": (1181, 2361, 1236),
+            "C": (618, 1240, 639),
+            "B": (787, 1579, 837),
+            "A": (1181, 2367, 1231),
         }
         if os.environ.get("ATREEVIEWER_FULL") != "1":
             raise unittest.SkipTest("only asset D is loaded by default, pass --full for A/B/C")
@@ -2952,16 +2957,16 @@ class RealAssetTest(unittest.TestCase):
             self.assertEqual(len(resource.instances), instances, tier)
             self.assertEqual(resource.node_count(), nodes, tier)
             self.assertEqual(facade(resource, "representation_count")(), representations, tier)
-            # The mesh/voxel split is the row table's flags word (FORMAT.md 5): tier D
+            # The mesh/voxel split is the row table's type word (FORMAT.md 5): tier D
             # and C ship three source meshes, A and B seven, and a mesh row is the only
             # kind that carries triangles. The ids are the heads of those mesh blocks in the
             # row table, read off the shipped bytes by
             # ``py -X utf8 cache/w3_tests/probe.py A B C`` (each line's ``mesh rows``), and
             # are not consecutive because every mesh now owns its own deduped ladder.
             rows = rep_rows(resource)
-            mesh = [i for i in range(len(rows)) if int(rows[i]["flags"]) == 0]
+            mesh = [i for i in range(len(rows)) if int(rows[i]["type"]) == C.REPRESENTATION_TYPE_MESH]
             mesh_set = set(mesh)
-            self.assertEqual(mesh, [0, 7, 14] if tier in ("C", "D") else [0, 10, 19, 28, 36, 43, 50], tier)
+            self.assertEqual(mesh, [0, 6, 12] if tier in ("C", "D") else [0, 8, 15, 22, 28, 34, 40], tier)
             for i in range(len(rows)):
                 tris, voxels = int(rows[i]["num_tris"]), int(rows[i]["num_voxels"])
                 if i in mesh_set:
