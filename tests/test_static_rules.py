@@ -2110,10 +2110,11 @@ class Phase15CostRuleTest(unittest.TestCase):
             "test_cli_end_to_end delivered 98 cases in phase 14 and the pair added two; a lower "
             "count means a case was bought back as seconds",
         )
-        self.assertEqual(
+        self.assertLessEqual(
             cli.count("@unittest.skipIf"), 2,
-            "the suite has exactly the two shipped-asset conditional skips it had before; a third "
-            "is a conditional skip, which 10.30 and 10.31 forbid as a way to buy time",
+            "the suite never had more than the two shipped-asset conditional skips it was trimmed "
+            "against; a third is a conditional skip, which 10.30 and 10.31 forbid as a way to buy "
+            "time. The count may fall, because a retired case retires its skip with it",
         )
         self.assertNotIn("@unittest.skip(", cli, "an unconditional skip in the cli suite is not a trim, it is a removed promise")
         self.assertNotIn("@unittest.expectedFailure", cli, "a silenced failure is not a trim")

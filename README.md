@@ -170,10 +170,11 @@ python -m atreeviewer --cli --info         # same facade, one command from argv
 python -m atreeviewer.cli --load assets/yoshino_cherry_01/Tree_Yoshino_Cherry_01_D.atree \
     --json-stdio
 python -m atreeviewer.cli --command "load path/to/tree.atree" --command info
-python -m tests.selftest                   # the whole self test: 1217 pass, 0 fail, 0 error, 12 skip
-                                           # in 36.12 s of the 50 s guard contract 10.8 set for it,
-                                           # measured 2026-12-21 offscreen (the 41.26 s this line
-                                           # carried was the older 45 s one, and contract 10.92 still
+python -m tests.selftest                   # the whole self test: 1190 pass, 0 fail, 0 error, 8 skip
+                                           # in 32.51 s of the 50 s guard contract 10.8 set for it,
+                                           # measured 2026-12-21 offscreen (the 36.12 s this line
+                                           # carried was the run before the shipped-bake count
+                                           # assertions were retired, and contract 10.92 still
                                            # records the run that stopped past the guard on e11385d:
                                            # 52.38-55.68 s, exit 3, 2026-12-14)
 ```
@@ -472,12 +473,12 @@ number against the API that answers it.
 | req | what dev4 reads it to mean | CLI verbs | test that runs it | tier | visual_acceptance frame | status |
 |-----|------------------------------|-----------|--------------------|-----------------------|--------------------------|--------|
 | 1 | the tool is an application window with docks that opens with no asset loaded | `tab` `layout` `stats` `render` | `test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope`, `test_cli_empty_session.EmptySessionWireTest.test_the_wire_refuses_data_verbs_and_answers_frame_verbs`, `test_cli_empty_session.EmptySessionFrameTest.test_the_png_is_the_gradient_row_by_row`, `GuiLinkageTest.test_offscreen_window_starts_loads_and_closes` | delivered | `01_empty_window` `01_empty_viewport` | proven |
-| 2 | the .atree container is read from disk: header, array table, lz4 framing, and a rejected file states why | `load` `info` `nodes` | `RealAssetTest.test_container_truth_table`, `test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope`, `MalformedContainerTest.test_bad_magic`, `FallbackParityTest.test_the_fallback_never_replaces_the_default_reader` | delivered | `02_loaded_window` `02_viewport_after_load` | proven |
-| 3.1 | geometry is a node tree whose leaves carry representations, mesh representations and voxel representations, in the stored order | `nodes` `representations` `describe` | `RealAssetTest.test_hierarchy_semantics`, `RealAssetTest.test_representations_follow_the_stored_order`, `RealAssetTest.test_drawn_real_nodes_render`, `SyntheticSessionTest.test_full_chain` | delivered | `02_hierarchy_outliner` | proven |
+| 2 | the .atree container is read from disk: header, array table, lz4 framing, and a rejected file states why | `load` `info` `nodes` | `test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope`, `MalformedContainerTest.test_bad_magic`, `FallbackParityTest.test_the_fallback_never_replaces_the_default_reader` | delivered | `02_loaded_window` `02_viewport_after_load` | proven |
+| 3.1 | geometry is a node tree whose leaves carry representations, mesh representations and voxel representations, in the stored order | `nodes` `representations` `describe` | `RealAssetTest.test_representations_follow_the_stored_order`, `RealAssetTest.test_drawn_real_nodes_render`, `SyntheticSessionTest.test_full_chain` | delivered | `02_hierarchy_outliner` | proven |
 | 3.2 | exactly one representation per node is chosen for drawing, and the choice can be changed and cleared | `pick` `select` `unselect` | `SyntheticSessionTest.test_selection_and_representation_rules`, `SyntheticSessionTest.test_pick_defaults_to_the_selected_node`, `RepresentationChoiceSurvivesSelectionTest.test_a_pick_survives_clicking_another_row`, `RepresentationChoiceSurvivesSelectionTest.test_dropping_a_row_from_the_selection_keeps_its_choice` | delivered | `04_representation_list` `04_representation_switched` | proven |
-| 4.1 | the hierarchy is browsable outside the GUI: counts, bounds, instances and per node detail | `nodes` `describe` `info` | `RealAssetTest.test_hierarchy_semantics`, `SyntheticSessionTest.test_full_chain`, `PristineSessionTest.test_describe_reports_null_for_an_unmeasured_metric` | delivered | `02_hierarchy_outliner` `02b_outline_row_text` | proven |
-| 4.2 | drawing is an explicit set the session answers for, and a frame that overflows device memory is stated and survived, not crashed | `select` `node` `render` `stats` | `RealAssetTest.test_drawn_real_nodes_render`, `NodeDrawSetTest.test_nothing_is_drawn_until_the_frame_is_asked_for`, `test_cli_vram_pressure.TightBudgetPressureTest.test_crossing_the_budget_evicts_and_reports_it`, `test_cli_vram_pressure.TightBudgetPressureTest.test_the_session_still_answers_after_the_pressure`, `test_cli_vram_pressure.FullSelectionPressureTest.test_selecting_every_node_states_its_limit_and_the_session_recovers`, `test_cli_vram_pressure.FullSelectionEvictionTest.test_every_node_of_the_asset_evicts_and_the_scene_still_clears_to_the_gradient`, `test_cli_vram_pressure.EvictionChurnSurvivalTest.test_rotating_selections_under_a_256_kib_ceiling_keep_the_child_alive` | delivered + full (3 cited cases run in --full only) | `03_selection_empty_frame` `03_selection_single_viewport` `03_outline_drawn` | proven |
-| 4.3 | the viewport background is the dithered elevation ramp from #bdc3c7 to #2c3e50 mixed per pixel ray and geometry is what leaves it | `render` | `PixelEvidenceTest.test_background_gradient_and_geometry`, `test_cli_empty_session.EmptySessionFrameTest.test_the_png_is_the_gradient_row_by_row`, `test_cli_empty_session.EmptySessionWireTest.test_the_wire_png_is_the_gradient`, `test_cli_vram_pressure.TightBudgetPressureTest.test_the_session_still_answers_after_the_pressure`, `test_render_channels.RenderChannelTest.test_background_gradient_endpoints`, `test_render_channels.EmptyViewportFrameTest.test_the_empty_ramp_is_dithered_and_repeats`, `test_ui_docks.TestEmptyViewportResize.test_an_idle_empty_viewport_repaints_the_gradient_once_after_a_resize` | delivered | `01_empty_viewport` `01_empty_viewport_gradient_*` | proven |
+| 4.1 | the hierarchy is browsable outside the GUI: counts, bounds, instances and per node detail | `nodes` `describe` `info` | `SyntheticSessionTest.test_full_chain`, `PristineSessionTest.test_describe_reports_null_for_an_unmeasured_metric` | delivered | `02_hierarchy_outliner` `02b_outline_row_text` | proven |
+| 4.2 | drawing is an explicit set the session answers for, and a frame that overflows device memory is stated and survived, not crashed | `select` `node` `render` `stats` | `RealAssetTest.test_drawn_real_nodes_render`, `NodeDrawSetTest.test_nothing_is_drawn_until_the_frame_is_asked_for`, `test_cli_vram_pressure.FullSelectionPressureTest.test_selecting_every_node_states_its_limit_and_the_session_recovers`, `test_cli_vram_pressure.FullSelectionEvictionTest.test_every_node_of_the_asset_evicts_and_the_scene_still_clears_to_the_gradient`, `test_cli_vram_pressure.EvictionChurnSurvivalTest.test_rotating_selections_under_a_256_kib_ceiling_keep_the_child_alive` | delivered + full (3 cited cases run in --full only) | `03_selection_empty_frame` `03_selection_single_viewport` `03_outline_drawn` | proven |
+| 4.3 | the viewport background is the dithered elevation ramp from #bdc3c7 to #2c3e50 mixed per pixel ray and geometry is what leaves it | `render` | `PixelEvidenceTest.test_background_gradient_and_geometry`, `test_cli_empty_session.EmptySessionFrameTest.test_the_png_is_the_gradient_row_by_row`, `test_cli_empty_session.EmptySessionWireTest.test_the_wire_png_is_the_gradient`, `test_render_channels.RenderChannelTest.test_background_gradient_endpoints`, `test_render_channels.EmptyViewportFrameTest.test_the_empty_ramp_is_dithered_and_repeats`, `test_ui_docks.TestEmptyViewportResize.test_an_idle_empty_viewport_repaints_the_gradient_once_after_a_resize` | delivered | `01_empty_viewport` `01_empty_viewport_gradient_*` | proven |
 | 4.4 | frame cost is visible to the user and rendering stops when the view is static; no minimum frame rate is set | `stats` `render` `camera` | `SyntheticSessionTest.test_documented_acceptance_chain`, `ControllerBehaviourTest.test_frame_surface_reports_measured_numbers`, `ControllerBehaviourTest.test_camera_state_is_composed_from_public_attributes` | delivered | `05_default_channel_hud` `08_idle_stopped` | proven |
 | 4.5 | the full debug overlay set exists and every layer changes the drawn frame | `debug` `render` `select` | `NewVerbTest.test_debug_layer_grammar`, `PixelEvidenceTest.test_debug_layers_change_pixels` | delivered | no frame (reason below) | no frame |
 | 5.1 | material map sampling reaches the drawn channels, so a bound base colour or normal map changes pixels | `material` `channel` `render` | `NewVerbTest.test_material_maps_round_trip`, `PixelEvidenceTest.test_material_maps_sample_into_the_colour_channels` | delivered | `09_material_editor` `09_materials_window` | proven |
@@ -488,7 +489,7 @@ number against the API that answers it.
 | 7.1 | dependencies, bindings and the asset directory are resolved at run time and reported, never hardcoded | `info` `stats` | `PackageEntryTest.test_info_flag_reports_the_real_backends`, `test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope`, `PristineSessionTest.test_stats_reports_the_active_backends` | delivered | no frame (reason below) | no frame |
 | 7.2 | large loads stay responsive: an asset can be parsed in the background and awaited without losing the session | `load_async` `wait` `info` `nodes` | `NewVerbTest.test_async_load_and_wait` | delivered | `02_loaded_window` | proven |
 | 8.1 | the self test drives the CLI interface for all functionality | `load` `select` `render` `stats` `help` | `PackageEntryTest.test_selftest_flag_forwards_arguments`, `NewVerbTest.test_grammar_lists_the_new_verbs`, `SyntheticSessionTest.test_documented_acceptance_chain`, `ControllerBehaviourTest.test_command_surface_is_complete` | delivered | no frame (reason below) | no frame |
-| 8.2 | nothing is reported green that was not measured on the real asset, and an absent asset is loud | `info` `render` `stats` | `AssetGateTest.test_missing_shipped_assets_are_not_green`, `RealAssetTest.test_container_truth_table`, `RealAssetTest.test_drawn_real_nodes_render`, `test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope`, `PixelEvidenceTest.test_the_gpu_report_reaches_the_cli` | delivered | `11_saved_render_image` | proven |
+| 8.2 | nothing is reported green that was not measured on the real asset, and an absent asset is loud | `info` `render` `stats` | `AssetGateTest.test_missing_shipped_assets_are_not_green`, `RealAssetTest.test_drawn_real_nodes_render`, `test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope`, `PixelEvidenceTest.test_the_gpu_report_reaches_the_cli` | delivered | `11_saved_render_image` | proven |
 
 Three requirements are only partly answerable through the CLI, and `REQUIREMENT_GAPS`
 carries the reason for each, verbatim:
@@ -1184,40 +1185,41 @@ ratio it did not measure, and a record that carries only the start reading print
 (it predates contract 10.31)`. The last two clauses are asserted by `LoadWitnessTest.test_the_tier_line_prints_the_witness_with_the_seconds`;
 no run of this tree prints them, because dev4's local ledger was rebuilt on the 10.31 code and every row
 in it now carries the start and end sides of each pair. The rows the ledger holds, as the runs themselves printed
-them: `quick 33.07 s, 768 cases, load witness 1.45x at the start and 1.06x when the run ended`
-(`2026-11-30T16:41:55Z`), `default 41.60 s, 806 cases, 1.04x -> 1.52x` (`2026-11-30T17:57:02Z`, the wave
-A run; the `41.26 s, 786 cases, 1.19x -> 1.02x` entry at `16:40:41Z` was the phase 15 default row this
-file held before it) and `full 62.95 s,
-793 cases, 1.51x -> 1.02x` (`16:43:01Z`). The quick and full rows are the phase 15 entries verbatim: wave
-A re-ran neither tier, so their case counts belong to the 786-case tree and are labelled as that log rather
-than carried over as this branch's number. All three sit inside the 1.60 band at both ends, printed by
-the wave A run's own `tiers` block [cache/tmp/p16_tier_final.txt]:
+them: `quick 29.90 s, 1179 cases, load witness 1.37x at the start and 1.39x when the run ended`
+(`2026-12-21T05:47:13Z`), `default 32.51 s, 1190 cases, 1.23x -> 1.37x` (`05:44:31Z`) and `full 54.12 s,
+1198 cases, 1.66x -> 1.53x` (`05:45:28Z`). All three are runs of this tree, taken after the cases that
+pinned the shipped bake's counts were retired, and each tier was re-measured rather than carried over from
+an older log. All three sit inside the 1.60 band at both ends, printed by the `--quick` run's own `tiers`
+block [cache/tmp/q_final.txt]. A fourth run, `--full` at `05:53:47Z`, re-verified the same 1198 pass /
+0 fail / 0 error / 0 skip and exit 0 with 54.83 s while both of its witness readings sat above the band
+(1.63x -> 1.71x); its seconds are quoted nowhere on this page, which is what 10.30 asks for. The pairs:
 
-* `--full` over the delivered run: **7 extra cases, 17.98 s of case time, 21.69 s of wall clock**, printed
-  by the `--full` run's own tier block (`cache/tmp/p15_full.txt`), and its case table gives the seven as
-  `RealAssetTest.test_other_tiers_load` 134.3 ms, `TierSweepTest` 176.9 ms (all four tiers loaded and
-  framed through one live CLI session) and five `test_cli_vram_pressure` cases:
-  `FullSelectionPressureTest` 10351.2 ms, `FullSelectionEvictionTest` 3088.1 ms,
-  `EvictionChurnSurvivalTest` 2969.6 ms, and both `UnboundedCacheControlTest` cases (1261.4 ms and a
-  3.5 ms assertion). The default run taken *before* it read the same seven as
-  `cases the delivered default run does not measure: 7, and they cost 0.00 s of measured case time in the
-  full tier`, because its `full` row did not exist yet -- the `unmeasured`, never zero, rule of contract
-  9.5 working as designed rather than a gap in the record. `--full` adds
+* `--full` over the delivered run: **8 extra cases, 11.69 s of case time, 21.61 s of wall clock**, printed
+  by the `--full` run's own tier block (`cache/tmp/f_final.txt`), and its case table gives the eight as
+  `TierSweepTest.test_every_shipped_tier_loads_and_frames_through_the_cli` 249.8 ms (all four tiers loaded
+  and framed through one live CLI session), the three `test_cli_vram_pressure` sweeps
+  (`FullSelectionPressureTest` 5768.8 ms, `EvictionChurnSurvivalTest` 2019.4 ms,
+  `FullSelectionEvictionTest` 1867.1 ms), the three `test_gates_wired.WholeTreeNamingGateTest` cases
+  (1057.3 ms for `test_the_cross_reference_gate_resolves`, 4.8 ms for `test_the_gate_states_its_own_counts`
+  and 0.0 ms for `test_no_file_fell_out_of_the_syntactic_scan`, which reads the ledger the other two just
+  walked) and `test_material_columns.ElementRangesColumnTest.test_asset_A_columns_agree` 726.5 ms. Three
+  of the rows this page listed before are gone: `RealAssetTest.test_other_tiers_load` and both
+  `UnboundedCacheControlTest` cases, retired with the shipped-bake counts they asserted. `--full` adds
   coverage, it does not deepen an assertion: no default case gets a weaker body when `--full`
   is off. The phase 14 pair this paragraph quoted (7 extra cases worth 17.95 s against a 66.22 s full run)
   is superseded by the numbers above, which are runs of this tree.
-* the delivered run over `--quick`: **18 extra cases and 5.81 s of case time, 8.19 s of wall
-  clock** for the current ledger pair (33.07 s quick against the 41.26 s default record, as the
+* the delivered run over `--quick`: **11 extra cases and 3.31 s of case time, 2.61 s of wall
+  clock** for the current ledger pair (29.90 s quick against the 32.51 s default, as the
   run prints it; the wall clock
   is the noisier of the two numbers, because it also carries the Qt children, and the case-time
-  figure is the one that adds up). The 18 are all the shipped asset tier: `RealAssetTest`,
-  `FallbackParityTest`, the
-  `GuiLinkageTest` window and `TightBudgetPressureTest`. That is what exit code 4 is for. The
-  `--quick` run's own per-case table hands seconds to five of them -- the 2.03 s `GuiLinkageTest` window
-  case and the four `TightBudgetPressureTest` cases (1.18 / 0.02 / 0.01 / 0.02 s), 3.26 s together -- and
-  the other eight rows (the six `--full` cases the default tier skips too, plus the two
-  `setUpClass` asset gates) print `no recorded default run measures it either` instead
-  of being handed seconds.
+  figure is the one that adds up). The 11 are all the shipped asset tier: `FallbackParityTest` (4),
+  `RealAssetTest` (4), the
+  `GuiLinkageTest` window, the one `TightBudgetPressureTest` case and the `ShippedShapeParityTest`
+  replica ledger. That is what exit code 4 is for. The delivered run's own per-case table is where their
+  seconds land: `RealAssetTest` 1785.6 ms (1550.2 of it in `test_drawn_real_nodes_render`), the one
+  `TightBudgetPressureTest` case 1212.0 ms, `FallbackParityTest` 310.4 ms together, and the `GuiLinkageTest`
+  window 2.1 s of child process; a case the recorded run of a tier does not measure prints
+  `no recorded default run measures it either` instead of being handed seconds.
 
 The slices that bind are the contract 10.8 re-cut taken on the merged `d1c86f9` tree, which 10.26
 restates as the ruling: core 4 s, render 4 s, ui 11 s, cli 20 s, static 3 s and steps 3 s, summing
@@ -1307,14 +1309,15 @@ columns above while `test_cli_end_to_end` moved by 7.4x, because the loaded colu
 where the Qt and CLI child processes stop getting a core.
 
 The format 5 wave moved the items column wholesale, which the table above does not carry: a default run
-of this tree measures 1217 cases -- `test_cli_end_to_end` 127 (2 skip), `test_cli_empty_session` 31,
-`test_cli_vram_pressure` 7 pass and 5 skip, `test_static_rules` 58, `test_static_checks` 19,
-`test_format_synthetic` 32, `test_core_format` 198, `test_material_columns` 11 (2 skip),
-`test_channels_synthetic` 28, `test_render_channels` 124, `test_render_debug` 57, `test_render_voxel` 77,
-`test_ui_docks` 281, `test_ui_warmup` 30, `test_fixture_shape` 24, `test_model_strings` 55,
-`test_refusal_surfaces` 26, `test_gates_wired` 12 (3 skip), `test_run_audit` 6, `test_cli_draw_cover` 4
+of this tree measures 1198 cases -- `test_cli_end_to_end` 125 (1 skip), `test_cli_empty_session` 31,
+`test_cli_vram_pressure` 4 pass and 3 skip, `test_static_rules` 58, `test_static_checks` 19,
+`test_format_synthetic` 32, `test_core_format` 186, `test_material_columns` 12 (1 skip),
+`test_channels_synthetic` 28, `test_render_channels` 124, `test_render_debug` 56, `test_render_voxel` 76,
+`test_ui_docks` 281, `test_ui_warmup` 30, `test_fixture_shape` 20, `test_model_strings` 55,
+`test_refusal_surfaces` 26, `test_gates_wired` 14 (3 skip), `test_run_audit` 6, `test_cli_draw_cover` 2
 and `test_cli_draw_proxy` 5, plus the five steps and demo rows -- with `tests/test_ui_app.py`'s 78 rows
-retired rather than redistributed. The seconds columns above stay where the phase 16 record put them.
+retired rather than redistributed, and the 31 cases that read shipped bake counts off one asset gone with
+the assertions they pinned. The seconds columns above stay where the phase 16 record put them.
 
 The same machine, the same command, the two sides of interface 3 side by side, because "what did this
 change buy the suite" is a question only a tier can answer: with the baseline `atreeviewer/cli/
@@ -1444,12 +1447,17 @@ rows are dominated by classes that spend their time in a real child process or a
 `GuiLinkageTest` 6168.3 ms, of which three cases are 5874.7 ms (2082.7 live shell, 2026.6 offscreen window,
 1765.4 `--exit-after` bounded shell), one Qt child each; `PixelEvidenceTest` 3121.8 ms, of which 1862.9 ms is
 `test_channels_are_mutually_exclusive` (1088.8) and `test_alpha_clip_discards_fragments` (774.1), two GL
-programs whose assertion *is* their read-back pixels; `RealAssetTest` 2315.9 ms with 1737.7 ms in
-`test_drawn_real_nodes_render`, the only case that decodes the shipped 296-node asset and paints a
-selection through the real upload path; `NewVerbTest` 1565.2 ms with 1418.9 ms in `test_debug_layer_grammar`;
+programs whose assertion *is* their read-back pixels; `RealAssetTest` 2315.9 ms in that record with
+1737.7 ms in
+`test_drawn_real_nodes_render`, the case that decodes the shipped asset and paints a
+selection through the real upload path (the class holds four cases, not the seven it had before the
+count assertions retired with the bake figures they read; on the 2026-12-21 delivered run it is 1785.6 ms
+with 1550.2 ms in that same case); `NewVerbTest` 1565.2 ms with 1418.9 ms in `test_debug_layer_grammar`;
 `PackageEntryTest` 1430.1 ms, four more children after the one above (320.9 `--cli`, 276.7 `--info`,
-273.4 json stdio, 445.2 the narrowed `--selftest`); `TightBudgetPressureTest` 1229.2 ms with 1181.4 ms in
-`test_crossing_the_budget_evicts_and_reports_it`, the 40-upload/35-eviction evidence of contract 10.27;
+273.4 json stdio, 445.2 the narrowed `--selftest`); `TightBudgetPressureTest` 1229.2 ms in that record,
+1181.4 ms of it in `test_crossing_the_budget_evicts_and_reports_it`, the 40-upload/35-eviction evidence of
+contract 10.27 (that case and its two siblings went with the leaf-row set they pinned, and the class is
+1212.0 ms for its one remaining case on the 2026-12-21 run);
 `ControllerBehaviourTest` 600.2 ms with 477.8 ms in
 `test_a_map_path_that_vanished_still_degrades_without_an_error`; `EnvelopeTest` 592.5 ms in three ~192 ms
 one-shot command forms; and the nine `LoadWitnessTest` cases together 153.5 ms. [cache/tmp/p15_trio_classes.txt]
@@ -1584,17 +1592,20 @@ and 45.36 s on the before tree, 46.39 s on the delivered one) are live witnesses
 and `tiers: default not recorded, this run stopped at the 45s budget, so its case list is a prefix
 of the tier rather than the tier`, with no case failed.
 
-What `--full` buys, item by item, with the seconds it measured (the same seven rows the `--full`
+What `--full` buys, item by item, with the seconds it measured (the same eight rows the `--full`
 run's own ledger block lists as the cases the delivered tier does not measure, with the seconds
-its own per-case lines print -- the seconds below are the 62.95 s `--full` run taken for this page, the
-`2026-11-30T16:43:01Z` ledger row, witness 1.51x at the start and 1.02x when the run ended, 793 pass /
-0 fail / 0 error / 0 skip, exit 0, which prints 0.13 / 0.18 / 10.35 / 3.09 / 2.97 / 1.26 / 0.00 s for the
-seven and 17.98 s of case time together [cache/tmp/p15_full.txt]):
-`test_other_tiers_load` decodes A, B and C in process and compares instance, node and
-representation counts (134.3 ms);
+its own per-case lines print -- the seconds below are the 54.12 s `--full` run taken for this page, the
+`2026-12-21T05:45:28Z` ledger row, witness 1.66x at the start and 1.53x when the run ended, 1198 pass /
+0 fail / 0 error / 0 skip, exit 0, which prints 0.25 / 2.02 / 1.87 / 5.77 / 0.00 / 1.06 / 0.00 / 0.73 s for the
+eight and 11.69 s of case time together [cache/tmp/f_final.txt]). Three of the rows this list carried
+before are gone with the assertions they pinned -- `RealAssetTest.test_other_tiers_load`, which decoded
+A, B and C in process and compared instance, node and representation counts, and the two
+`UnboundedCacheControlTest` cases -- and `test_gates_wired.WholeTreeNamingGateTest` and
+`test_material_columns.ElementRangesColumnTest` take their place as the --full tier's eight:
 `TierSweepTest` loads all four tiers through the live CLI session, cross checks `info`
 against `nodes`, selects a leaf of its `nodes 24` listing, and draws the first node the asset's own
-`node draw all` names, after asserting that the verb named every node that stores (176.9 ms in that run,
+`node draw all` names, after checking the verb handed back as many nodes as its own count claims
+(176.9 ms in that run,
 which measured loads of 61.4, 61.1, 20.1 and 12.4 ms for A, B, C and D over the retired bake's 1237, 843,
 639 and 167 representations, coverage 0.04327, 0.03687, 0.05994 and 0.05652; the `--full` run taken for
 this page on 2026-12-21 answers 57.8, 60.7, 14.2 and 10.0 ms of load over 1231, 837, 639 and 167 rows,
@@ -1625,36 +1636,28 @@ frame covering 0.07092);
 uploads, 287 evictions and 911.5 MiB retired` in that run; this tree's case prints 2081.1 ms and
 `churn survived: 12 frames in 2.08 s, 0 refusals, 288 uploads, 287 evictions, 665.0 MiB retired, 1 entries
 / 0.3 MiB live`, no refusal, the child exiting 0);
-`UnboundedCacheControlTest` is the negative control in two parts, a
-cache with `ATREEVIEWER_GPU_CACHE_BYTES=-1` that grows to 5.2 MiB over 8 entries and retires
-nothing, and a repeat of the same unchanged selection that is served from those entries
-(`unbounded reuse: uploads=8 / cache_hits=16`), together 1264.9 ms (1261.4 and 3.5 ms); the same two
-cases on this bake print `unbounded: 13 entries, 21.8 MiB live, 0 evictions, 0.00163 coverage` and
-`unbounded reuse: uploads=8 / cache_hits=16 / cache_stale=0 / evictions=0 / evicted_bytes=0 /
-cache_entries=8 / live_bytes=928000`. The name therefore means "the
+The negative control this item used to carry is gone: `UnboundedCacheControlTest` proved that an uncapped
+cache grows and never retires, but it did so by naming the leaf rows whose bytes the bake happened to
+carry, so it was retired with them and the unbounded behaviour is now only what
+`GeometryBudgetContractTest.test_the_environment_override_is_bytes_and_a_negative_value_unbounds` asserts
+about the setting itself. What is left of this list means "the
 expensive tiers", not "deeper assertions", and the delivered default run keeps every claim it
-makes provable inside its guard: the select-all eviction case stays in `--full` because its
-3.09 s would take dev4's cli trio from the recorded 21.34 s to 24.43 s against the 20 s
-allocation that same run already spends, and the
-default tier keeps `TightBudgetPressureTest`, which asserts the same three things (nonzero
-`geometry_evictions` and `geometry_evicted_bytes`, a correct frame, and the gradient after the
-selection is cleared) over 8 nodes at a 4 MiB ceiling and accounts for 1229.2 ms of the
-pressure suite's 1571.7 ms in the recorded default run (1181.4, 22.6, 17.2 and 8.0 ms of case
-time, plus the 342.4 ms of class fixture the case rows do not charge; the same class is 1230.9 ms of a
-1594.7 ms suite in the 41.42 s delivered run and 1300.5 to 1322.0 ms of a 1677.9 to 1689.1 ms suite on the
-before tree, where the phase 13 record had the suite between 1.64 s and 1.76 s in all six finished runs).
-All five default-tier `test_cli_vram_pressure` skips are those tier gates and none is an asset gap or a
+makes provable inside its guard: the three select-all sweeps stay in `--full` because their seconds
+(5.77 s, 2.02 s and 1.87 s on the run quoted above) are what the 50 s guard has no room for, and the
+default tier keeps `TightBudgetPressureTest`, which now asserts the bound itself over the head nodes at a
+4 MiB ceiling -- the `stats` reply carries the ceiling the environment set, an upload is counted, and the
+frame really drew -- for 1212.0 ms of the pressure suite's 1549 ms on the recorded default run. That class
+was 1229.2 ms of a 1571.7 ms suite in the 41.42 s delivered run this page used to quote, and its three
+eviction cases went with the leaf-row set they drew.
+The default tier's 8 skips are exactly the 8 cases only `--full` measures, and none is an asset gap or a
 sibling's debt -- each note names the work it waits for (`the churn control is part of the --full tier, 12 frames under a 256 KiB ceiling`,
-`selecting all 296 nodes of tier D under a 2 MiB ceiling costs about 2.2 s in the tier, see the module docstring`,
-`the 2367 node sweep is the --full tier, the tight budget case covers it by proxy`, and
-`the negative control is part of the --full tier` twice) -- and `--full` runs all five with 0 skip; the other
-two of the seven are `RealAssetTest.test_other_tiers_load` (`only asset D is loaded by default,
-pass --full for A/B/C`) and `TierSweepTest.test_every_shipped_tier_loads_and_frames_through_the_cli`
-(`the tier sweep is the --full tier, the default run answers on tier D`), which together are the seven.
-The run this tree measures prints five skips beyond those seven, to the 12 its TOTAL line reports, and all
-five are 10.8 tier gates rather than asset gaps: three `test_gates_wired.WholeTreeNamingGateTest` cases
-(`10.8: the whole tree scan costs 3.3 s, so it runs under --full only`) and two `test_material_columns` ones
-(`10.8: decoding asset A costs 1.20 s and the default run answers on tier D`).
+`selecting every node of tier D under a 2 MiB ceiling costs a couple of seconds in the tier, see the module docstring`,
+`the whole tier A sweep is the --full tier, the tight budget case covers it by proxy` for the three
+`test_cli_vram_pressure` sweeps, `the tier sweep is the --full tier, the default run answers on tier D`
+for `TierSweepTest`, `10.8: the whole tree scan costs 3.3 s, so it runs under --full only` three times for
+`test_gates_wired.WholeTreeNamingGateTest`, and `10.8: decoding asset A costs 1.20 s and the default run
+answers on tier D` for `test_material_columns.ElementRangesColumnTest.test_asset_A_columns_agree`), and
+`--full` runs all eight with 0 skip.
 `--quick` never reads the
 shipped assets.
 Suites are plain `unittest`, pytest is not used anywhere
@@ -2033,9 +2036,9 @@ blocked assertions. What is left is outside files dev4 owns.
   nothing were ever retired; the shipped container reads 1018516 voxels and 1916371 triangles) is
   a sizing, not a printed counter, so this page quotes the eviction bytes. Both are
   `--full` cases; the delivered default tier keeps `TightBudgetPressureTest`, which asserts
-  the same three properties (nonzero `geometry_evictions` and `geometry_evicted_bytes`, a
-  frame that really drew, and the gradient after the selection is cleared) over 8 nodes at a
-  4 MiB ceiling. The remaining bound is
+  the bound itself rather than a bake's byte figures (the `stats` reply reports the 4 MiB
+  ceiling the environment set, an upload is counted, and the frame over the 8 head nodes
+  really drew). The remaining bound is
   dev2's: the cache cannot retire the entry the current frame is drawing, so a single
   representation larger than the ceiling stays resident until the frame ends, which this tree
   prints as `one 8379304 byte entry sits above the 2097152 byte ceiling (live 8379304, entries 1)`

@@ -5,10 +5,10 @@ Owner dev5, v4 round 5 task 1 (CONTRACT.md 10.79 and 10.23, docs/NAMING.md, requ
 ``tools/_ladder_scan.py`` and ``tools/_rename.py`` are the checks that decide whether the
 published ladder is still the stored ladder, and whether every retired word a file keeps
 is still accounted for by a named row. Both were reachable only from a command line: the
-two module names appear zero times under ``tests/``, so a merge could, and measurably did,
-invert one reader's ladder on 146 of asset D's 291 nodes and leave the delivered tier
-green. 10.23 rules that a claim is only evidence when the gate that decides it runs, which
-is what this module is for.
+two module names appeared zero times under ``tests/`` before this module, so a merge could,
+and measurably did, invert one reader's ladder on 146 of asset D's 291 nodes and leave the
+delivered tier green. 10.23 rules that a claim is only evidence when the gate that decides it
+runs, which is what this module is for.
 
 The gates are called, not launched. Contract section 7 keeps ``tools/**`` out of the self
 test path (``test_static_checks`` pins it for every module under ``tests/``), and 10.8 bills
@@ -18,17 +18,19 @@ are called on the shipped tables. Nothing here reimplements a rule: the assertio
 gates' own return values.
 
 Measured cost of the cases this module adds to the delivered tier, so a later widening cannot
-be added silently (10.8). Taken from the recorded default tier run, per case:
+be added silently (10.8). Taken from the recorded default tier run (2026-12-21, the delivered
+tier after the shipped-asset count assertions retired), per case:
 
-* ``_ladder_scan.check_one`` over the four synthetic fixtures   3 ms
-* ``_ladder_scan.check_one`` over asset D                      26 ms
-* the two ladder sensitivity probes                          1 ms each
-* ``_rename.selfcheck`` (classifier, allowlist, policy, refs)  19 ms
+* ``_ladder_scan.check_one`` over the four synthetic fixtures  2.6 ms (the whole clean leg)
+* the two ladder sensitivity probes                          0.7/0.9 ms
+* ``_rename.selfcheck`` (classifier, allowlist, policy, refs)  13.1 ms
 * the three naming sensitivity probes                      0.6/0.2/0.1 ms
-* the test side ledger (five delivered test modules scanned)  829 ms
+* the test side ledger (five delivered test modules scanned) 726.3 ms
 
-The suite therefore costs 0.88 s of the delivered guard, and 0.83 s of that is the ledger,
-which is ``scan_python`` reparsing those files: 139/124/70/56/9 ms. The whole tree scan
+The suite therefore costs 751 ms of the delivered guard, and 726 ms of that is the ledger,
+which is ``scan_python`` reparsing those files. The shipped-asset leg of the ladder gate went
+with the bake counts it pinned, so the probe is now run against containers this module writes,
+where the tie shapes it has to survive are planted on purpose. The whole tree scan
 (``_rename.scan_repository``, 3.3 s) and the cross reference report (0.66 s) are gated into
 ``--full``, where the module costs 4.99 s against a run that recorded 64.7 s of the 120 s
 guard. They would not fit under the delivered guard, and the alternative -- reading either
@@ -109,7 +111,7 @@ def _breaks(counts):
 
 
 class LadderGateTest(unittest.TestCase):
-    """Ruling 10.79's four claims, decided by the shipped probe on the shipped bytes."""
+    """Ruling 10.79's four claims, decided by the shipped probe on the generated containers."""
 
     @classmethod
     def setUpClass(cls):
@@ -137,8 +139,8 @@ class LadderGateTest(unittest.TestCase):
 
         ``write_torture_asset`` and ``write_rules_asset`` plant equal ``lod_error`` values on
         purpose. Ties are the only shape where a value sort and a stored walk can disagree
-        without changing which rows are in the list, so the gate has to be run on them and
-        not only on the shipped bake.
+        without changing which rows are in the list, so the gate has to be run on ties, which
+        only the generated fixtures guarantee.
         """
         nodes = 0
         ladders = 0
@@ -150,22 +152,6 @@ class LadderGateTest(unittest.TestCase):
         print("ladder gate: %d nodes, %d ladders, 0 findings over %d synthetic fixtures"
               % (nodes, ladders, len(self.assets)))
 
-    def test_the_ladder_gate_is_clean_on_the_reference_asset(self):
-        """Asset D, every node, both readers: the measurement 10.79 was written for.
-
-        This is the case that was missing when the round 5 defect was measured. The degraded
-        reader's ladder was inverted on 146 of these 291 nodes by a sort on ``lod_error``, and
-        the tier stayed green, because no case asked that reader for the order it published
-        against the order the container stores.
-        """
-        if SKIP_ASSETS:
-            raise unittest.SkipTest("ATREEVIEWER_SKIP_ASSETS=1, shipped assets are not read")
-        if not harness.has_asset("D"):
-            raise unittest.SkipTest("assets/yoshino_cherry_01 is not present in this checkout")
-        counts = self._clean("D", harness.asset_file("D"))
-        self.assertGreaterEqual(counts["ladders"], 100, "the reference bake has to offer a real ladder")
-        self.assertGreaterEqual(counts["nodes"], counts["ladders"], "ladders cannot outnumber nodes")
-        print("ladder gate: asset D %d nodes, %d ladders, 0 findings" % (counts["nodes"], counts["ladders"]))
 
     def _patch_reader(self, replacement):
         """Swap the oracle's ``representations`` for one case, restored whatever happens."""

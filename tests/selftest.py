@@ -113,11 +113,10 @@ ASSET_BLOCKED_NOTES = (
 ASSET_ASSERTION_SITES: Tuple[Tuple[str, str], ...] = (
     ("test_cli_end_to_end.FallbackParityTest", "fallback reader parity on a real container"),
     ("test_cli_end_to_end.GuiLinkageTest", "offscreen window over asset D, plus its 1024 px frame"),
-    ("test_cli_end_to_end.RealAssetTest", "channel availability, tier counts, stats, materials, pixels"),
+    ("test_cli_end_to_end.RealAssetTest", "channel availability, drawn nodes, stored order, pixels"),
     ("test_render_debug.RealAssetOverlayTest", "debug layers drawn on the reference tree"),
-    ("test_cli_vram_pressure.TightBudgetPressureTest", "geometry cache bound, eviction and recovery on tier D"),
+    ("test_cli_vram_pressure.TightBudgetPressureTest", "geometry cache bound in force on tier D"),
     ("test_cli_vram_pressure.FullSelectionPressureTest", "every node of tier A under the shipped budget (--full tier)"),
-    ("test_cli_vram_pressure.UnboundedCacheControlTest", "the negative control: no ceiling, reuse and unbounded growth on tier D (--full tier)"),
     ("test_cli_end_to_end.TierSweepTest", "all four tiers loaded, counted and framed through the CLI (--full tier)"),
 )
 

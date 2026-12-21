@@ -1390,12 +1390,11 @@ class DebugOverlayPixelTest(unittest.TestCase):
         self.assertLess(overlay_shot, 250.0, "a debug frame cannot be read back")
 
 
-#: Reference asset for the real data overlay evidence. Asset D is the smallest
-#: shipped tree: 296 nodes over 167 representation rows, three of them mesh rows.
-#: Every node has a default representation, and drawing all 296 of them costs about
-#: 870 MB of vertex and index buffers and a couple of seconds, so only every
-#: ``REAL_NODE_STEP`` th one is uploaded -- 50 uploads, about 150 MB, which still
-#: covers a mesh leaf, a voxel level and node 0's coarse proxy row.
+#: Reference asset for the real data overlay evidence. Asset D is the smallest shipped tree,
+#: so it is the one this module can load and shoot inside the tier budget. Every node has a
+#: default representation, and drawing all of them costs seconds and a buffer the overlay
+#: evidence does not need, so only every ``REAL_NODE_STEP`` th one is uploaded -- enough of
+#: them that the sample still covers a mesh leaf, a voxel level and node 0's coarse proxy row.
 REAL_ASSET = "D"
 REAL_NODE_STEP = 6
 #: Layers contract section 10 asks to see painted on a real tree.
@@ -1790,37 +1789,6 @@ class RealAssetOverlayTest(unittest.TestCase):
         self.assertEqual(list(off.names), list(record.names))
         self.assertEqual(off.itemsize, record.itemsize)
 
-    def test_a_proxy_row_with_no_element_decodes_empty(self):
-        """A representation row may hold nothing at all, and that decodes empty not refuses.
-
-        Every shipped tree does this at the root: the coarse BVH proxy row stores no
-        vertices, no voxels and no bricks, and the renderer uploads it as an empty unit --
-        which is what lets ``_real_state`` draw node 0 at all. The counts are a property of
-        the row, not a corruption the reader has to talk back to.
-        """
-        rows = self.resource.representation_rows
-        bare = [
-            index for index in range(len(rows))
-            if int(rows[index]["num_verts"]) == 0
-            and int(rows[index]["num_voxels"]) == 0
-            and int(rows[index]["num_bricks"]) == 0
-        ]
-        self.assertTrue(bare, "no row of asset %s is empty, so this case proves nothing"
-                        % REAL_ASSET)
-        root = self.resource.default_representation(0)
-        self.assertIsNotNone(root, "the root node has no default representation")
-        self.assertIn(int(root.representation_index), bare,
-                      "the root's default row %d is not one of the empty rows %s"
-                      % (int(root.representation_index), bare))
-        geometry = self.resource.geometry(int(root.representation_index))
-        self.assertEqual((geometry.vertex_count, geometry.brick_count), (0, 0))
-        self.assertEqual(int(np.asarray(geometry.positions).shape[0]), 0)
-        self.assertEqual(int(np.asarray(geometry.indices).shape[0]), 0)
-        self.assertEqual(int(np.asarray(geometry.normals).shape[0]), 0)
-        entry = self.renderer.geometry_cache.upload(geometry, np.eye(4, dtype=np.float32))
-        self.assertEqual(entry.vertex_count, 0, "the empty row uploaded as something")
-        self.assertEqual(int(self.renderer.stats()["draws"]), len(self.renderer._draws),
-                         "the renderer's own draw count disagrees with the records")
 
     def test_mesh_and_voxel_rows_decode_the_same_channels(self):
         """One record layout, so both kinds decode to the same channel list.

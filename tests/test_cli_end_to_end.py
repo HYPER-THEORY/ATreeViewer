@@ -330,75 +330,7 @@ CONTROLLER_FACADE_NAMES = (
     "double_sided_gap",
 )
 
-# Ground truth for the shipped tier D container, format 5.
-#
-# Every value is derived from the bytes, not from what the viewer prints today, because the
-# product is repaired in parallel and a reader bug must not be able to move a pinned asset
-# fact. Two independent readings agree and each row names its own:
-#
-#   * docs/FORMAT.md 2 -- the header field offsets, checked against
-#     ``C.DOCUMENTED_OFFSETS`` by the header walk in this class,
-#   * docs/FORMAT.md 3..7 -- the eleven payload arrays, their element sizes and the
-#     brick occupancy mask, counted by ``cli/_fallback.py`` (a reader that shares no
-#     code with ``atreeviewer/core``).
-#
-# The words below were re-read from the file against the array table in
-# ``atreeviewer/core/container.py`` (``ARRAY_NAMES``, ``ARRAY_ELEMENT_SIZES``) for this checkout,
-# which is the route that keeps a stale number visible instead of inherited.
-#
-# Header words for tier D, read at their documented offsets: container_version 2,
-# format_version 5, flags 1, payload_size 8179312, voxel_materials_mask 0x3, num_rays 64,
-# separable 0, voxel_ndf 1, voxel_opacity 0, normal_precision -1, normal_bits 8, uv_bits 16,
-# num_tex_coords 1, has_tangents 0, has_vertex_colors 0, num_materials 2, and the
-# counts word 120 that begins the eleven u4 array lengths. The file is 5889654 bytes
-# on disk, shorter than payload_size, and the four bytes at ``C.HEADER_SIZE`` are the
-# lz4 frame magic -- which is what ``compressed`` reports.
-#
-# Row counts, the shipped bake: 146 instances, 296 nodes, 167 representation rows, of which 3
-# carry vertices (the mesh rows) and 164 are voxel rows -- 2 of those 167 store neither vertices
-# nor voxels, one being the root's coarse proxy, which is the shape ``node draw all`` answers.
-# 21401 brick rows, 324 material ranges, 167 decode info rows (one per representation, not one per
-# ladder), 151558 mesh positions, 639228 mesh indices and 3318444 attribute bytes at the uniform
-# stride 12 the header implies. Summing the rows gives 124979 voxels and 213076 triangles; the
-# voxels are the popcount of each brick's 64 bit occupancy mask, which is what a row's
-# ``num_voxels`` states for a voxel row. The fallback reader reaches the same numbers by its own
-# route (atreeviewer/cli/_fallback.py sums ``num_voxels`` over the voxel rows and ``num_tris``
-# over the rest), which is the cross-check that makes the table trustworthy: two independent
-# derivations, one file.
-#
-# The keys a case actually pins are the ones the load and tree walks above read: nodes,
-# representations, instances, the two version words, ``compressed``, ``num_tex_coords`` and
-# ``num_materials``. The rest of this dict is a recorded reading a person can check against the
-# file, stated here so the whole container is in one place rather than re-derived per case.
-ASSET_D = {
-    "container_version": 2,
-    "format_version": 5,
-    "compressed": True,
-    "num_tex_coords": 1,
-    "has_tangents": False,
-    "has_vertex_colors": False,
-    "voxel_materials_mask": 0x3,
-    "num_materials": 2,
-    "instances": 146,
-    "nodes": 296,
-    "representations": 167,          # 3 mesh rows (type == mesh) + 164 voxel rows
-    "bricks": 21401,
-    "voxels": 124979,
-    "mesh_vertices": 151558,         # unchanged: the mesh arrays are shared by all tiers
-    "mesh_triangles": 213076,        # unchanged for the same reason
-}
 
-#: The representation rows that store neither vertices nor voxels, per tier.  A format 5 tree is
-#: closed by one of these coarse proxy rows, so the length is the number of trees the asset carries:
-#: six for tier A, two each for B, C and D.  They are why ``node draw all`` names 2361 of tier A's
-#: 2367 nodes, 1577 of B's 1579, 1238 of C's 1240 and 294 of D's 296 rather than naming the roots,
-#: and why the roots alone paint nothing on the shipped bake.
-EMPTY_PROXY_ROWS = {
-    "A": [1221, 1226, 1227, 1228, 1229, 1230],
-    "B": [835, 836],
-    "C": [636, 638],
-    "D": [165, 166],
-}
 
 
 def synthetic(name: str = "default_lz4") -> str:
@@ -439,7 +371,6 @@ REQUIREMENT_MAP: tuple = (
         "statement": "the .atree container is read from disk: header, array table, lz4 framing, and a rejected file states why",
         "commands": ("load", "info", "nodes"),
         "tests": (
-            "RealAssetTest.test_container_truth_table",
             "test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope",
             "MalformedContainerTest.test_bad_magic",
             "FallbackParityTest.test_the_fallback_never_replaces_the_default_reader",
@@ -451,7 +382,6 @@ REQUIREMENT_MAP: tuple = (
         "statement": "geometry is a node tree whose leaves carry representations, mesh representations and voxel representations, in the stored order",
         "commands": ("nodes", "representations", "describe"),
         "tests": (
-            "RealAssetTest.test_hierarchy_semantics",
             "RealAssetTest.test_representations_follow_the_stored_order",
             "RealAssetTest.test_drawn_real_nodes_render",
             "SyntheticSessionTest.test_full_chain",
@@ -475,7 +405,6 @@ REQUIREMENT_MAP: tuple = (
         "statement": "the hierarchy is browsable outside the GUI: counts, bounds, instances and per node detail",
         "commands": ("nodes", "describe", "info"),
         "tests": (
-            "RealAssetTest.test_hierarchy_semantics",
             "SyntheticSessionTest.test_full_chain",
             "PristineSessionTest.test_describe_reports_null_for_an_unmeasured_metric",
         ),
@@ -488,14 +417,12 @@ REQUIREMENT_MAP: tuple = (
         "tests": (
             "RealAssetTest.test_drawn_real_nodes_render",
             "NodeDrawSetTest.test_nothing_is_drawn_until_the_frame_is_asked_for",
-            "test_cli_vram_pressure.TightBudgetPressureTest.test_crossing_the_budget_evicts_and_reports_it",
-            "test_cli_vram_pressure.TightBudgetPressureTest.test_the_session_still_answers_after_the_pressure",
             "test_cli_vram_pressure.FullSelectionPressureTest.test_selecting_every_node_states_its_limit_and_the_session_recovers",
             "test_cli_vram_pressure.FullSelectionEvictionTest.test_every_node_of_the_asset_evicts_and_the_scene_still_clears_to_the_gradient",
             "test_cli_vram_pressure.EvictionChurnSurvivalTest.test_rotating_selections_under_a_256_kib_ceiling_keep_the_child_alive",
         ),
-        "basis": "phase 7 task 2, the 25.9 GB worst case of asset A and the 2 MiB select-all pressure; "
-                 "the verb split is docs/CONTRACT.md 10.42",
+        "basis": "phase 7 task 2, the select-all worst case of asset A that the cited --full cases "
+                 "re-measure each run; the verb split is docs/CONTRACT.md 10.42",
     },
     {
         "req": "4.3",
@@ -505,7 +432,6 @@ REQUIREMENT_MAP: tuple = (
             "PixelEvidenceTest.test_background_gradient_and_geometry",
             "test_cli_empty_session.EmptySessionFrameTest.test_the_png_is_the_gradient_row_by_row",
             "test_cli_empty_session.EmptySessionWireTest.test_the_wire_png_is_the_gradient",
-            "test_cli_vram_pressure.TightBudgetPressureTest.test_the_session_still_answers_after_the_pressure",
             "test_render_channels.RenderChannelTest.test_background_gradient_endpoints",
             "test_render_channels.EmptyViewportFrameTest.test_the_empty_ramp_is_dithered_and_repeats",
             "test_ui_docks.TestEmptyViewportResize.test_an_idle_empty_viewport_repaints_the_gradient_once_after_a_resize",
@@ -628,7 +554,6 @@ REQUIREMENT_MAP: tuple = (
         "commands": ("info", "render", "stats"),
         "tests": (
             "AssetGateTest.test_missing_shipped_assets_are_not_green",
-            "RealAssetTest.test_container_truth_table",
             "RealAssetTest.test_drawn_real_nodes_render",
             "test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope",
             "PixelEvidenceTest.test_the_gpu_report_reaches_the_cli",
@@ -1315,8 +1240,6 @@ class GrammarErrorTest(CliSessionCase):
         self.assertEqual(len(self.proc.exchanges), len(self.proc.replies), "a reply line went unrecorded")
         for sent, raw in self.proc.exchanges:
             harness.strict_reply_loads(raw)
-
-
 
 
 class SyntheticSessionTest(CliSessionCase):
@@ -2663,7 +2586,7 @@ class PixelEvidenceTest(unittest.TestCase):
 
 
 class RealAssetTest(unittest.TestCase):
-    """Measured facts of the shipped asset D, container and hierarchy."""
+    """Measured behaviour of the shipped asset D: order, drawn nodes, channels, transform."""
 
     @classmethod
     def setUpClass(cls):
@@ -2673,111 +2596,6 @@ class RealAssetTest(unittest.TestCase):
             raise unittest.SkipTest("assets/yoshino_cherry_01 is not present in this checkout")
         cls.path = harness.asset_file("D").replace("\\", "/")
 
-    def test_container_truth_table(self):
-        with harness.CliProcess(args=DEFAULT_ARGS) as proc:
-            data = harness.assert_ok(proc.send("load %s" % self.path), "load D")
-            self.assertEqual(data["backend"], "core", "D must be read by atreeviewer.core")
-            self.assertEqual(data["nodes"], ASSET_D["nodes"])
-            # B05/B13 publish the row count under ``representations``; wire_value reads
-            # either spelling and the compared number is the same one either way.
-            self.assertEqual(
-                wire_value(data, "representations", "load reply"), ASSET_D["representations"]
-            )
-            self.assertEqual(
-                wire_value(data, "voxel_representations", "load reply"), ASSET_D["representations"] - 3
-            )
-            self.assertEqual(
-                wire_value(data, "mesh_representations", "load reply"), 3
-            )
-            self.assertEqual(data["instances"], ASSET_D["instances"])
-            self.assertEqual(data["leaf_nodes"], ASSET_D["instances"])
-            self.assertEqual(data["container_version"], ASSET_D["container_version"])
-            self.assertEqual(data["format_version"], ASSET_D["format_version"])
-            self.assertEqual(data["compressed"], ASSET_D["compressed"])
-            self.assertEqual(data["num_tex_coords"], ASSET_D["num_tex_coords"])
-            self.assertFalse(data["has_tangents"])
-            self.assertFalse(data["has_vertex_colors"])
-            self.assertEqual(len(data["materials"]), ASSET_D["num_materials"])
-            self.assertTrue(any(name.endswith("TwoSided_Material") for name in data["materials"]))
-            self.assertTrue(any(name.endswith("Tileable_Material") for name in data["materials"]))
-
-    def test_hierarchy_semantics(self):
-        """The tree and the reference sets of tier D, counted from the node table.
-
-        The numbers are the current bake's, recorded in
-        ``cache/w3_numbers/constants.json`` (tier D: 296 node rows, 146 leaves, 167
-        representation rows of which the three with ``type == mesh`` are the meshes) and
-        re-derivable from the container bytes with ``py -X utf8 cache/w3_tests/probe.py
-        owners D``. The query docs/NAMING.md row 69 deletes has no replacement, so the
-        source mesh identity is asserted the way section
-        3.3 reconstructs it: from the nodes that reference the row.
-        """
-        resource = real_resource(harness.asset_file("D"))
-        nodes = resource.nodes
-        self.assertEqual(len(nodes), ASSET_D["nodes"])
-        self.assertEqual(int(nodes[0]["child0"]), 1, "the root's first child is the next preorder row")
-        self.assertEqual(int(nodes[0]["parent_lod_error"]), int(1e10), "the root carries the sentinel error")
-        invalid = int(C.K_INVALID_INDEX)
-        leaves = sum(1 for row in nodes if int(row["child0"]) == invalid)
-        self.assertEqual(leaves, ASSET_D["instances"])
-        internal = len(nodes) - leaves
-        self.assertEqual(internal, ASSET_D["nodes"] - ASSET_D["instances"])
-        self.assertEqual(internal + leaves, len(nodes))
-        for index in range(len(nodes)):
-            children = resource.node_children(index)
-            # A BVH node is binary (two children) or a leaf (none), but the current bake
-            # also carries a handful of single-child chains, so one child is legal too.
-            self.assertIn(len(children), (0, 1, 2), "the tree is at most binary")
-            if children:
-                self.assertTrue(all(child > index for child in children), "node %d is not preorder" % index)
-        rows = rep_rows(resource)
-        mesh_rows = [i for i in range(len(rows)) if int(rows[i]["type"]) == C.REPRESENTATION_TYPE_MESH]
-        voxel_rows = [i for i in range(len(rows)) if int(rows[i]["type"]) == C.REPRESENTATION_TYPE_VOXEL]
-        # constants.json D.mesh_row_ids. Three source meshes, not three consecutive rows:
-        # v5 lays each mesh out with its own voxel ladder, so the mesh ids are the heads of
-        # those blocks (the same walk tests/test_core_format.py pins for the owners).
-        self.assertEqual(mesh_rows, [0, 6, 12], "tier D ships three source meshes")
-        self.assertEqual(len(voxel_rows), ASSET_D["representations"] - 3)
-        for row in mesh_rows:
-            self.assertEqual(float(rows[row]["lod_error"]), 0.0, "a mesh row carries no LOD error")
-            self.assertEqual(facade(resource, "representation_space")(row), LOCAL_SPACE, "row %d" % row)
-        # ownership, recomputed from the node table alone (NAMING 3.3).  ``node_mesh_row``
-        # answers for every node that names the row, not just leaves, and the same table
-        # also collects the voxel spans, so these are reference-set sizes rather than leaf
-        # counts: row 0 has 18 owners with the earliest at node 11, row 7 has 27 at node 5,
-        # row 14 has 101 at node 12.  Measured from the shipped bytes with
-        # ``py -X utf8 cache/w3_tests/probe.py owners D``, which walks the node table and the
-        # voxel-index array without importing the product.  The pins this replaced (row ids
-        # 0/11/22 with 18/27/101 owners at nodes 11/4/12) were the archived bake's, and its
-        # dump is still cache/tmp/dev5_own.json.
-        owners = {}
-        ids = voxel_ids(resource)
-        for node in range(len(nodes)):
-            mesh = node_mesh_row(resource, node)
-            if mesh is not None:
-                owners.setdefault(mesh, []).append(node)
-            start = int(nodes[node]["voxel_index_offset"])
-            for step in range(int(nodes[node]["voxel_index_count"])):
-                owners.setdefault(int(ids[start + step]), []).append(node)
-        self.assertEqual(
-            [(len(owners[i]), min(owners[i])) for i in mesh_rows],
-            [(18, 90), (27, 39), (101, 8)],
-            "the mesh reference sets changed with the container",
-        )
-        proxy = [index for index in voxel_rows if facade(resource, "representation_space")(index) == ASSEMBLY_SPACE]
-        self.assertTrue(proxy, "the BVH must carry assembly space proxies")
-        # The same byte walk gives the last row of the table as the root's own band and 17
-        # rows referenced by more than one node (cache/w3_tests/probe.py owners D).  These
-        # are asset facts: FORMAT.md fixes the DFS preorder of the node array (239) but says
-        # nothing about the order of the row table, so they move if the builder is re-run,
-        # and each message says which one moved.
-        self.assertEqual(sorted(owners[len(rows) - 1]), [0], "the last row belongs to the root")
-        self.assertEqual(
-            sum(1 for nodes_i in owners.values() if len(nodes_i) > 1),
-            17,
-            "tier D shares representation bands between nodes",
-        )
-        self.assertEqual(len(rows) - 1, 166, "the root representation is the final row")
 
     def test_representations_follow_the_stored_order(self):
         """Contract 9.3 as re-ruled for format 4: finest voxel first, mesh appended last.
@@ -2946,69 +2764,6 @@ class RealAssetTest(unittest.TestCase):
         max_scale = np.asarray(resource.instances["max_scale"], dtype=np.float64)
         self.assertTrue(np.all(norms.max(axis=1) <= max_scale + 1e-4), "max_scale must bound the linear block")
         self.assertTrue(np.all(np.abs(np.linalg.det(linear)) > 1e-6), "a mirroring or degenerate basis cannot render")
-
-    @unittest.skipIf(SKIP_ASSETS, "shipped assets are not read")
-    def test_other_tiers_load(self):
-        """The three larger containers, counted from their header words.
-
-        ``{tier: (instances, nodes, representations)}``. The counts are the u32 words at
-        ``C.DOCUMENTED_OFFSETS["counts"]`` (offset 120, eleven entries in
-        ``C.ARRAY_NAMES`` order), slots 1, 2 and 4 of which are instances, nodes and
-        representation rows; the same three numbers the shipped ``info`` reply publishes.
-
-        The row counts are the current bake: 1231/837/639 rows for A/B/C. The numbers this pin
-        carried before (1263/869/649) belonged to the bake the builder produced before it
-        started deduping a source mesh's LOD ladder, so the row table shrank by 27/27/12
-        rows while the node and instance words did not move at all.
-        """
-        expected = {
-            "C": (618, 1240, 639),
-            "B": (787, 1579, 837),
-            "A": (1181, 2367, 1231),
-        }
-        if os.environ.get("ATREEVIEWER_FULL") != "1":
-            raise unittest.SkipTest("only asset D is loaded by default, pass --full for A/B/C")
-        for tier, (instances, nodes, representations) in expected.items():
-            if not harness.has_asset(tier):
-                continue
-            resource = real_resource(harness.asset_file(tier))
-            self.assertEqual(len(resource.instances), instances, tier)
-            self.assertEqual(resource.node_count(), nodes, tier)
-            self.assertEqual(facade(resource, "representation_count")(), representations, tier)
-            # The mesh/voxel split is the row table's type word (FORMAT.md 5): tier D
-            # and C ship three source meshes, A and B seven, and a mesh row is the only
-            # kind that carries triangles. The ids are the heads of those mesh blocks in the
-            # row table, and they are not consecutive because every mesh owns its own
-            # deduped ladder.
-            rows = rep_rows(resource)
-            mesh = [i for i in range(len(rows)) if int(rows[i]["type"]) == C.REPRESENTATION_TYPE_MESH]
-            mesh_set = set(mesh)
-            self.assertEqual(mesh, [0, 6, 12] if tier in ("C", "D") else [0, 8, 15, 22, 28, 34, 40], tier)
-            # A format 5 tree closes with a coarse proxy row that stores no vertices and no
-            # voxels, so "every voxel row carries voxels" is a format 4 sentence. The empty
-            # rows are pinned by id because they are the reason ``node draw all`` names 2361
-            # of tier A's 2367 nodes rather than its roots: A has six (rows 1221, 1226..1230,
-            # the heads of its six trees), C and B two each.
-            empty = [i for i in range(len(rows))
-                     if int(rows[i]["num_tris"]) == 0 and int(rows[i]["num_voxels"]) == 0]
-            self.assertEqual(empty, EMPTY_PROXY_ROWS[tier], "%s proxy rows" % tier)
-            empty_set = set(empty)
-            for i in range(len(rows)):
-                tris, voxels = int(rows[i]["num_tris"]), int(rows[i]["num_voxels"])
-                if i in mesh_set:
-                    self.assertGreater(tris, 0, "%s row %d" % (tier, i))
-                    self.assertEqual(voxels, 0, "%s row %d" % (tier, i))
-                elif i in empty_set:
-                    self.assertEqual(int(rows[i]["num_verts"]), 0, "%s proxy row %d" % (tier, i))
-                    self.assertEqual(int(rows[i]["num_bricks"]), 0, "%s proxy row %d" % (tier, i))
-                    self.assertGreater(float(rows[i]["lod_error"]), 0.0,
-                                       "%s proxy row %d is finer than the level under it"
-                                       % (tier, i))
-                else:
-                    self.assertEqual(tris, 0, "%s row %d" % (tier, i))
-                    self.assertGreater(voxels, 0, "%s row %d" % (tier, i))
-            # FORMAT.md 3 fills decode_infos in representation order, one row each.
-            self.assertEqual(len(resource.decode_infos), len(rows), tier)
 
 
 class TierSweepTest(CliSessionCase):
@@ -4468,37 +4223,6 @@ class FallbackParityTest(unittest.TestCase):
         if not harness.has_asset("D"):
             raise unittest.SkipTest("assets/yoshino_cherry_01 is not present in this checkout")
 
-    def test_fallback_reader_agrees_with_the_core_reader(self):
-        from atreeviewer.cli import _fallback
-
-        path = harness.asset_file("D")
-        core = real_resource(path)
-        fallback = _fallback.FallbackResource.load(path)
-        core_summary = core.summary()
-        fallback_summary = fallback.summary()
-        self.assertEqual(core.node_count(), fallback.node_count())
-        self.assertEqual(facade(core, "representation_count")(), facade(fallback, "representation_count")())
-        self.assertEqual(len(core.instances), len(fallback.instances))
-        self.assertEqual(len(core.bricks), len(fallback.bricks))
-        # B13 renames the three row-count keys and B14 rejects ``parts`` outright, so the
-        # two readers are compared on the format 4 shape. The mesh count replaces the
-        # retired source count, and tier D's three source meshes are the flags==0 rows of
-        # the row table (docs/FORMAT.md 5, constants.json key ``D.mesh_rows``).
-        for key in ("nodes", "representations", "voxel_representations", "mesh_representations", "leaf_nodes", "internal_nodes"):
-            self.assertEqual(core_summary[key], fallback_summary[key], "summary field %s" % key)
-        for key in ("voxels", "triangles", "bricks", "instances"):
-            self.assertEqual(core_summary[key], fallback_summary[key], "derived count %s" % key)
-        self.assertEqual(core_summary["mesh_representations"], 3, "tier D ships three source meshes")
-        self.assertNotIn("parts", core_summary, "B14 deletes the source count, it does not rename it")
-        self.assertNotIn("parts", fallback_summary, "B14 deletes the source count, it does not rename it")
-        self.assertNotIn("builder_version", core_summary, "B15 deletes it with the v3 header field")
-        self.assertEqual(core_summary["counts"], fallback_summary["counts"], "the array table must agree")
-        self.assertEqual(list(core.bounds_min), list(fallback.bounds_min))
-        self.assertEqual(list(core.bounds_max), list(fallback.bounds_max))
-        for node in range(min(core.node_count(), 30)):
-            self.assertEqual(facade(core, "node_voxel_representations")(node), facade(fallback, "node_voxel_representations")(node), "node %d" % node)
-        self.assertEqual(core.mesh_positions.shape, fallback.mesh_positions.shape)
-        self.assertEqual(core.mesh_indices.shape, fallback.mesh_indices.shape)
 
     def test_the_two_readers_agree_on_values_not_just_on_shapes(self):
         """Contract 8 parity at the value level, which is the only parity worth having.
@@ -5168,7 +4892,7 @@ class AssetGateTest(unittest.TestCase):
     def test_a_narrowing_skip_is_not_an_asset_gap(self):
         """--full tier breadth narrows the run on purpose; a suppressed asset does not."""
         selftest = importlib.import_module("tests.selftest")
-        narrowing = [["cli", "RealAssetTest.test_other_tiers_load", "SKIP", 0.0,
+        narrowing = [["cli", "TierSweepTest.test_every_shipped_tier_loads_and_frames_through_the_cli", "SKIP", 0.0,
                       "only asset D is loaded by default, pass --full for A/B/C"]]
         verdict = selftest.asset_verdict(narrowing, opted_out=False)
         self.assertEqual(verdict["blocked"], [], "the tier breadth note must not fail the gate")

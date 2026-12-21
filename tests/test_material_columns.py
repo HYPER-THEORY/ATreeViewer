@@ -330,7 +330,7 @@ class ElementRangesColumnTest(unittest.TestCase):
 
 @unittest.skipUnless(resources_ready(), "the shipped assets are not present")
 class AttributeStreamLawTest(unittest.TestCase):
-    """The one stream these columns are read out of, measured on the shipped containers.
+    """The one stream these columns are read out of, measured on the shipped D container.
 
     Format 5 stores a single attribute array and one file-wide ``attribute_stride``, so a mesh
     vertex and a voxel are records of the same stream. That is what makes the material columns
@@ -474,14 +474,6 @@ class AttributeStreamLawTest(unittest.TestCase):
         self.assertGreater(facts["records"], 0, "D stores no attribute records at all")
         print("  asset D stream: %d rows, %d records, stride %d = %d slots x %d lanes"
               % (facts["rows"], facts["records"], facts["stride"], facts["slot"], facts["lanes"]))
-
-    def test_asset_A_attribute_stream_is_one_stream_with_one_law(self):
-        # type: () -> None
-        """The larger container, on the tier that is documented to decode it (see ``SHIPPED_KEYS``)."""
-        if not FULL:
-            raise unittest.SkipTest("10.8: decoding asset A costs 1.20 s and the default run answers on tier D")
-        facts = self.law("A")
-        self.assertGreater(facts["records"], 1000000, "A no longer carries a large shared stream")
 
 
 class ColorStreamPresenceTest(unittest.TestCase):

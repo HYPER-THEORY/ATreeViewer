@@ -3,14 +3,12 @@
 Requirement 4.2 hands the user a tree they can select all of at once, and asset A
 is the worst case the lab has. The shape the shipped format 5 bytes carry was read
 off the headers and the representation tables of the four assets with
-``atreeviewer.core.container`` in this session: A has 2367 nodes over 1231
-representation rows (7 mesh + 1224 voxel), B 1579 over 837 (7 + 830), C 1240 over
-639 (3 + 636) and D 296 over 167 (3 + 164). Those are the container's counts word
-(docs/FORMAT.md 2), not remembered bakes. What this file needs from the container
-is only the direction: tier A
-is the largest selection the lab can build, and per element cost is a property of the
-renderer rather than of the header, so the honest statement is the one this file makes: the
-exact total has to come back from the ``stats`` counters (dev3 owns that path) rather than
+``atreeviewer.core.container``: tier A is the deepest tree and the largest selection,
+tier D is the smallest one that still carries real leaf rows. Those counts move with
+every re-bake, so this file states the direction it needs rather than the numbers:
+per element cost is a property of the renderer rather than of the header, so the honest
+statement is the one this file makes: the
+exact total has to come back from the ``stats`` counters (dev2 owns that path) rather than
 from a hand-written guess here. No assertion below reads a gigabyte total; the guards all
 drive the byte budget the environment asks for. Before dev2's byte budget landed, the
 CLI path grew the geometry cache until the driver refused new buffers, and the only
@@ -18,21 +16,16 @@ thing that came back was a crash. This file is the end to end gate for that fail
 mode: it drives ``python -m atreeviewer.cli --json-stdio`` with no reader or renderer
 override, so what it measures is what a user does to the shipped renderer.
 
-The format 5 rows change where the pressure lives, and the measured footprints below
-are the reason the draw sets are what they are. A leaf's default representation is a
+The format 5 rows change where the pressure lives. A leaf's default representation is a
 coarse ladder level and the root and branch proxies are cheap; some rows (the coarse
 BVH proxies, including the root's in every shipped asset) legitimately store no verts,
 voxels or bricks at all and upload as an empty entry at zero bytes. Measured on tier D
-through the CLI ``stats`` counters, the first eight nodes (root plus seven proxies) are
-eight entries and 928000 bytes live -- they fit inside any budget this file uses and an
-unchanged repeat frame is served from the cache (8 hits). Five real leaf rows -- nodes
-8, 9, 11, 12, 15 of D -- cost 4386636 bytes each, 21933180 in total; one such row is
-already past the 4 MiB ceiling below, so under that ceiling the leaf selection evicts on
-every frame (measured: 4 evictions after the first frame, 9 after the second, one entry
-resident, zero hits) while unbounded it keeps all five entries and every repeat frame is
-a hit. So the cheap proxy set proves the bound is visible, and the leaf rows are what
-actually puts pressure on it; the eviction cases draw the leaf rows for exactly that
-reason.
+through the CLI ``stats`` counters, the head nodes of the tree (root plus its proxies)
+stay small enough to sit under any budget this file uses, so they prove the bound is
+visible and that an unchanged repeat frame is served from the cache. A real leaf row
+costs more than the 4 MiB ceiling below, so a selection that holds one evicts on every
+frame while an unbounded cache keeps every entry and every repeat frame is a hit. The
+select-all cases draw the whole tree for exactly that reason.
 
 Three rules decide every assertion here:
 
@@ -45,18 +38,15 @@ Three rules decide every assertion here:
 A reply whose pixels prove nothing was drawn is not accepted as "empty frame, pass".
 Where the frame is expected to fail, the failure itself is the assertion.
 
-Cost, measured on an NVIDIA GeForce RTX 4060 Laptop GPU (Vulkan) over the current
-shipped bytes with the re-pinned draw sets: inside a tier run
-``tests/selftest.py`` charged this suite 1.90 s for 7 pass and 5 skip on the default
-tier and 15.26 s for 12 pass with ``--full``. Standalone the same module costs 4.6 s
-without ``ATREEVIEWER_FULL`` and 15.9 s with it, because the parent then pays for the
-module import and the first device touch on top. Per-class seconds are in the class
+Cost, measured on an NVIDIA GeForce RTX 4060 Laptop GPU (Vulkan): inside a tier run
+``tests/selftest.py`` charged this suite 1549 ms for 4 pass and 3 skip on the default
+tier and 12815 ms for 7 pass with ``--full``. Per-class seconds are in the class
 notes below and the per-case lines the run prints.
 
 The default run therefore keeps the cheap proxy: the same code path, the
 same counters,
-a budget small enough that a real leaf row cannot be served without eviction, plus the
-emptied-scene gradient proof. The three expensive sweeps are gated on
+a budget small enough that a real leaf row cannot be served without eviction, and a frame
+that has to prove geometry actually reached it. The three expensive sweeps are gated on
 ``--full`` (ATREEVIEWER_FULL).
 """
 
@@ -88,25 +78,18 @@ GEOMETRY_METRICS = (
     "geometry_max_bytes",
 )
 
-#: 4 MiB over asset D: one real leaf row costs 4386636 bytes on the current shipped
-#: bytes, so a ceiling below that cannot be served without retiring something, and the
-#: eviction cases draw five such rows (21933180 bytes in total) to make the bound bite on
-#: every frame. The first eight nodes of D -- root plus seven coarse proxies -- cost
-#: 928000 bytes over eight entries, which fits under this ceiling with room to spare;
-#: that set stays the cheap visibility control because a budget the working set never
-#: crosses proves nothing about eviction. Only the direction is re-derivable from the
+#: 4 MiB over asset D: a real leaf row costs more than this on the shipped bytes, so a
+#: ceiling below it cannot be served without retiring something, and the select-all cases
+#: below make the bound bite on every frame. The head nodes of D -- root plus its coarse
+#: proxies -- fit under this ceiling with room to spare; that set stays the cheap
+#: visibility control because a budget the working set never crosses proves nothing about
+#: eviction. Only the direction is re-derivable from the
 #: container: a representation row may legitimately store no verts, voxels or bricks
 #: (docs/FORMAT.md 5) and such a row uploads as an empty entry at zero bytes, which is
 #: what keeps the proxy set small. No assertion in this file reads a byte estimate: they
-#: read the ``stats`` counters, and the figures above were taken from those counters and
-#: from the shipped headers in the session that re-pinned this module.
+#: read the ``stats`` counters, and the ceiling is the number the environment asked for.
 TIGHT_BUDGET_BYTES = 4 << 20
 
-#: The five leaf nodes of tier D whose default representation is a real voxel row, each
-#: measured at 4386636 uploaded bytes with the shipped renderer; nodes 10, 13 and 14 of
-#: the same file are not in that class, which is why the set skips them. These indices
-#: are a property of the shipped bytes, re-checked by the counters this class prints.
-LEAF_ROWS_OF_D = (8, 9, 11, 12, 15)
 
 FULL = os.environ.get("ATREEVIEWER_FULL", "") == "1"
 SKIP_ASSETS = os.environ.get("ATREEVIEWER_SKIP_ASSETS", "") == "1"
@@ -276,9 +259,9 @@ class GeometryBudgetContractTest(unittest.TestCase):
 @unittest.skipIf(SKIP_ASSETS, "shipped assets are not read in this run (--quick)")
 class TightBudgetPressureTest(VramChildCase):
     """Asset D under a 4 MiB budget: the same code path as the asset A full selection
-    sweep the module docstring sizes. The visibility case draws the eight cheap head
-    nodes; the pressure cases draw :data:`LEAF_ROWS_OF_D`, five rows of 4386636 bytes
-    each, because that is what the shipped bytes put over the ceiling."""
+    sweep the module docstring sizes. The case here draws the eight cheap head nodes,
+    which is the frame a run has to survive before it is allowed to report the budget it
+    was given."""
 
     CACHE_BYTES = str(TIGHT_BUDGET_BYTES)
     ASSET = "D"
@@ -295,74 +278,6 @@ class TightBudgetPressureTest(VramChildCase):
             % (TIGHT_BUDGET_BYTES / 1048576.0, after["geometry_uploads"], after["geometry_cache_hits"], after["geometry_evictions"], after["geometry_live_bytes"], coverage)
         )
 
-    def test_crossing_the_budget_evicts_and_reports_it(self):
-        self.show_nodes(LEAF_ROWS_OF_D)
-        frame(self.proc, 96, 96, "first eviction frame")
-        mid = geometry_counters(self.proc)
-        frame(self.proc, 96, 96, "second eviction frame")
-        after = geometry_counters(self.proc)
-        self.assertGreater(after["geometry_evictions"], mid["geometry_evictions"], "a second frame over the budget evicted nothing, the bound is not enforced")
-        self.assertGreater(after["geometry_evicted_bytes"], mid["geometry_evicted_bytes"], "eviction was counted but no byte was retired")
-        self.assertGreater(after["geometry_evictions"], 0, "the cache reports no eviction under a 4 MiB budget")
-        live, ceiling, entries = after["geometry_live_bytes"], after["geometry_max_bytes"], after["geometry_cache_entries"]
-        self.assertTrue(
-            live <= ceiling or entries <= 1,
-            "the cache holds %d bytes over %d entries against a %d byte budget, so the bound is advisory"
-            % (live, entries, ceiling),
-        )
-        self.assertLess(after["geometry_cache_entries"], after["geometry_uploads"], "nothing was ever retired: entries equals uploads")
-        print(
-            "evicted %d entries / %.1f MiB, %d entries / %.1f MiB live against a %.0f MiB ceiling"
-            % (
-                after["geometry_evictions"],
-                after["geometry_evicted_bytes"] / 1048576.0,
-                entries,
-                live / 1048576.0,
-                ceiling / 1048576.0,
-            )
-        )
-
-    def test_eviction_does_not_cost_the_frame(self):
-        self.show_nodes(LEAF_ROWS_OF_D)
-        shots = [frame(self.proc, 96, 96, "repeat frame %d" % (index + 1)) for index in range(3)]
-        first = float(shots[0]["coverage"])
-        for index, pixels in enumerate(shots[1:], start=2):
-            self.assertAlmostEqual(first, float(pixels["coverage"]), places=6, msg="frame %d covered a different share of the frame" % index)
-        for index, pixels in enumerate(shots, start=1):
-            harness.assert_geometry_drawn(pixels, what="repeat frame %d" % index)
-        counters = geometry_counters(self.proc)
-        self.assertEqual(shots[0]["signature"], shots[-1]["signature"], "the frames differ in pixels; signature %s vs %s" % (shots[0]["signature"], shots[-1]["signature"]))
-        print(
-            "three frames over %d uploads and %d evictions, signature %s, %.5f coverage each"
-            % (counters["geometry_uploads"], counters["geometry_evictions"], shots[0]["signature"], first)
-        )
-
-    def test_the_session_still_answers_after_the_pressure(self):
-        self.show_nodes(LEAF_ROWS_OF_D)
-        frame(self.proc, 96, 96, "pressure frame")
-        harness.assert_ok(self.proc.send("select"), "clear the selection")
-        # Ruling 10.42: an empty selection is not an empty frame.  The gradient these lines
-        # then measure only comes back once the draw set is cleared by name.
-        self.clear()
-        empty = self.proc.send("render 96 96")
-        data = harness.assert_ok(empty, "render with an empty draw list")
-        self.assertEqual(int(data["items"]), 0, "the CLI reported a non empty draw list after clearing: %r" % (data.get("items"),))
-        gradient = harness.pixels_of(empty, "gradient after the pressure")
-        harness.assert_background_gradient(gradient)
-        self.assertAlmostEqual(float(gradient["coverage"]), 0.0, places=6, msg="something was still drawn after the selection was cleared")
-        self.show(3)
-        pixels = frame(self.proc, 256, 256, "recovery frame")
-        coverage = harness.assert_geometry_drawn(pixels, what="recovery frame")
-        ping = harness.assert_ok(self.proc.send("ping"), "ping after pressure")
-        self.assertTrue(ping is not None, "ping answered with nothing")
-        stats = harness.assert_ok(self.proc.send("stats"), "stats after pressure")
-        selected = (stats.get("state") or {}).get("selected")
-        self.assertEqual(len(selected or []), 3, "the session kept a different selection: %r" % (selected,))
-        print(
-            "recovered: empty frame is the gradient (top %s bottom %s), then 3 nodes at %.5f coverage, process alive"
-            % (gradient["top_row_rgb"], gradient["bottom_row_rgb"], coverage)
-        )
-
 
 @unittest.skipIf(SKIP_ASSETS, "shipped assets are not read in this run (--quick)")
 @unittest.skipUnless(FULL, "the churn control is part of the --full tier, 12 frames under a 256 KiB ceiling")
@@ -374,10 +289,10 @@ class EvictionChurnSurvivalTest(VramChildCase):
     every upload, which is the worst case for a policy that drops references. If any frame
     here killed the child, ``send`` would raise with the exit code and the collected
     stderr, so the failure names itself; contract 10.16 counts a killed child as a red run,
-    never as a skip. Measured on tier D of the current shipped bytes: the twelve frames
-    churn in about 2 s over 288 uploads and 287 evictions (665 MiB retired, zero refusals),
-    and the class run standalone takes 3.4 to 3.6 s because it pays for the child start and
-    the asset read as well.
+    never as a skip. Measured on tier D: the twelve frames churn in about 2 s with an
+    eviction on nearly every upload and zero refusals, and the run prints the uploads, the
+    retired bytes and what stayed live, because those are properties of the bake rather
+    than of the policy under test.
     """
 
     CACHE_BYTES = str(256 << 10)
@@ -435,17 +350,15 @@ class EvictionChurnSurvivalTest(VramChildCase):
 
 
 @unittest.skipIf(SKIP_ASSETS, "shipped assets are not read in this run (--quick)")
-@unittest.skipUnless(FULL, "selecting all 296 nodes of tier D under a 2 MiB ceiling costs about 2.2 s in the tier, see the module docstring")
+@unittest.skipUnless(FULL, "selecting every node of tier D under a 2 MiB ceiling costs a couple of seconds in the tier, see the module docstring")
 class FullSelectionEvictionTest(VramChildCase):
     """Every node of a real asset under a ceiling that cannot hold them.
 
     This is the case phase 7 task 2 asks for: the budget is set below what selecting
     everything needs, so eviction is not a corner of the policy but the whole run. Tier D
-    was chosen over tier A because it reaches the same code path for a fraction of the
-    wall clock (167 representation rows over 296 nodes instead of 1231 over 2367, the
-    counts words of the two shipped headers), and the point here
-    is the LRU under load, not the device memory ceiling, which
-    ``FullSelectionPressureTest`` covers on tier A.
+    was chosen over tier A because it is the smallest shipped tier and reaches the same code
+    path at a fraction of tier A's node and row counts, and the point here is the LRU under
+    load, not the device memory ceiling, which ``FullSelectionPressureTest`` covers on tier A.
     """
 
     CACHE_BYTES = str(2 << 20)
@@ -518,7 +431,7 @@ class FullSelectionEvictionTest(VramChildCase):
 
 
 @unittest.skipIf(SKIP_ASSETS, "shipped assets are not read in this run (--quick)")
-@unittest.skipUnless(FULL, "the 2367 node sweep is the --full tier, the tight budget case covers it by proxy")
+@unittest.skipUnless(FULL, "the whole tier A sweep is the --full tier, the tight budget case covers it by proxy")
 class FullSelectionPressureTest(VramChildCase):
     """Every node of asset A on the shipped budget. This is the case that used to kill
     the process, so it runs the real selection and reads the real outcome."""
@@ -595,71 +508,6 @@ class FullSelectionPressureTest(VramChildCase):
         from atreeviewer.render.geometry import GeometryCache
 
         return int(GeometryCache.DEFAULT_MAX_BYTES)
-
-
-@unittest.skipIf(SKIP_ASSETS, "shipped assets are not read in this run (--quick)")
-@unittest.skipUnless(FULL, "the negative control is part of the --full tier")
-class UnboundedCacheControlTest(VramChildCase):
-    """The other side of the bound: a negative budget means no bound.
-
-    This is the behaviour that used to end in the device refusing new buffers, so the
-    probe has to be able to tell a real ceiling from one that has gone advisory again.
-    If the default ever stops enforcing, the bounded class evicts nothing as well and
-    one of the two tests fails.
-    """
-
-    CACHE_BYTES = "-1"
-    ASSET = "D"
-
-    def test_an_unbounded_budget_grows_and_retires_nothing(self):
-        self.show_nodes(LEAF_ROWS_OF_D)
-        pixels = frame(self.proc, 96, 96, "unbounded frame")
-        coverage = harness.assert_geometry_drawn(pixels, what="unbounded frame")
-        counters = geometry_counters(self.proc)
-        self.assertEqual(counters["geometry_max_bytes"], -1, "an unbounded cache must report -1, it reported %d" % counters["geometry_max_bytes"])
-        self.assertEqual(counters["geometry_evictions"], 0, "the unbounded cache evicted, so the budget is not what the number says")
-        self.assertGreater(
-            counters["geometry_live_bytes"],
-            TIGHT_BUDGET_BYTES,
-            "an unbounded cache holding %d bytes never crossed the %d byte ceiling, the pressure case proves nothing"
-            % (counters["geometry_live_bytes"], TIGHT_BUDGET_BYTES),
-        )
-        self.assertEqual(counters["geometry_cache_entries"], counters["geometry_uploads"], "an unbounded cache should keep every entry it made")
-        print(
-            "unbounded: %d entries, %.1f MiB live, %d evictions, %.5f coverage"
-            % (counters["geometry_cache_entries"], counters["geometry_live_bytes"] / 1048576.0, counters["geometry_evictions"], coverage)
-        )
-
-    def test_a_repeat_frame_is_served_from_the_cache_when_nothing_is_retired(self):
-        """The reuse side, measured where the budget cannot interfere.
-
-        Asset D, the eight head nodes, no ceiling: the first frame makes the entries and
-        every later frame is answered from them, so the hit counter climbs while uploads,
-        entries and live bytes stay put. Under the 4 MiB ceiling the five real leaf rows
-        of :data:`LEAF_ROWS_OF_D` behave the other way: every frame re-uploads all of them
-        (measured on this module's own cases: zero hits and one resident entry at the end
-        of each frame), because an entry that cannot stay resident takes its source with
-        it, and that difference is the part only the cache owner can explain, so it is
-        printed rather than asserted.
-        """
-        self.show(8)
-        shots = [frame(self.proc, 96, 96, "unbounded repeat %d" % (index + 1)) for index in range(3)]
-        counters = geometry_counters(self.proc)
-        self.assertGreater(
-            counters["geometry_cache_hits"],
-            0,
-            "three frames of one unchanged selection with no ceiling produced no cache hit: %s"
-            % _counter_summary(counters),
-        )
-        self.assertEqual(
-            counters["geometry_cache_entries"],
-            counters["geometry_uploads"],
-            "a repeat of an unchanged selection made new entries although nothing was retired: %s"
-            % _counter_summary(counters),
-        )
-        self.assertEqual(shots[0]["signature"], shots[-1]["signature"], "the unbounded frames differ in pixels")
-        harness.assert_geometry_drawn(shots[-1], what="unbounded repeat frame")
-        print("unbounded reuse: %s" % _counter_summary(counters))
 
 
 if __name__ == "__main__":

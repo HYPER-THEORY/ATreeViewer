@@ -1371,7 +1371,7 @@ Verified on the merged tree by my own runs, not dev4's report. `ACCEPTANCE_IN_FL
 is `{}`, and the closure text that replaced the two refusals was checked citation by
 citation: every test name the map and README now point at resolves to a live method (numbers refreshed
 on the round-7 base `4082ce3`, read in this worktree, not carried from an older tree):
-`GuiLinkageTest.test_offscreen_window_starts_loads_and_closes` at `tests/test_cli_end_to_end.py:5816`, class at `:5522`;
+`GuiLinkageTest.test_offscreen_window_starts_loads_and_closes` at `tests/test_cli_end_to_end.py:5597`, class at `:5303`;
 `TestRealAssetLaunch.test_an_untouched_window_reads_as_an_empty_session` at
 `tests/test_ui_app.py:2172`, class at `:1662`;
 `TestCanvasLifetimeProbe.test_offscreen_launch_with_canvas_exits_clean` at `tests/test_ui_app.py:5417`;
