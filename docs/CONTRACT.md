@@ -2868,10 +2868,12 @@ malformed tree: the shipped assets span 9 bands (tier D) to 12 (tier A), key `mi
 being the contiguous pre-order slice `[row, row + subtree_size[row])` filtered on one mip.
 Alt+click, Ctrl+Insert, `select all` and the menu's default entry all take the **finest band whose
 count fits the ceiling** -- not the coarsest, because the band a person means when they point at a
-branch is the leaves of it.  The row menu lists every band in that subtree with its own count, and
-a band that cannot fit is shown and disabled as
-`select mip 0 (1181 nodes) - over the ceiling of 256`: taking its first 256 rows in row order
-would be exactly the silent truncation 10.36 forbids, wearing a number nobody asked for.  The
+branch is the leaves of it.  The row menu lists the bands of that subtree that fit the ceiling,
+each with its own count, and names no band that does not.  The earlier sentence here -- a band
+that cannot fit is *shown and disabled* as `select mip 0 (1181 nodes) - over the ceiling of 256`
+-- is superseded by the menu trim: taking its first 256 rows in row order would still be exactly
+the silent truncation 10.36 forbids, and the greyed line said nothing the cap menu does not
+already say.  The
 status line was rewritten shorter, to `mip 3: 148 of 148 rows (ceiling 256)`, and the row's own
 mip moved into the tooltip's first line (`node 0  root  depth 0  mip 8`) where the depth already
 lived.  Selecting a band neither moves the view nor expands the ancestors of what it selected: the
@@ -2886,7 +2888,7 @@ column: Alt+click on the root takes the 146 leaves and prints `mip 0: 146 of 146
 same count: `select all: 146 of 296 rows picked, ceiling 256`.  Tier A, 2367 rows, 12 bands whose
 four finest are 1181, 591, 296 and 148: the same gesture takes mip 3 and prints `mip 3: 148 of 148
 rows (ceiling 256)` -- the 1181 leaves, the 591 of mip 1 and the 296 of mip 2 are all over the
-ceiling, and the menu says so three entries earlier.  Tier B, 1579 rows, 11 bands, first fit at
+ceiling, and the row menu lists none of them.  Tier B, 1579 rows, 11 bands, first fit at
 mip 2 (197); tier C, 1240 rows, 11 bands, first fit at mip 2 (155).
 
 **Evidence, and all of it moved in this commit.**  `derived_mips`, `mips_agree`, `mip_at`,
@@ -3154,8 +3156,9 @@ dropdowns in the top right of the viewport should look the same as each other.  
 `UPPER_WORDS`, `AS_IS_WORDS` -- are the whole vocabulary, so a second component cannot invent a
 second style.  A small word keeps its case in the middle of a label and loses it at the front, which
 is what makes `fly to the selection` read `Fly to the Selection`.  `_split_word` peels punctuation
-before it looks a word up, so `cap: 4096 rows` lands on `Cap: 4096 Rows` and `- over the ceiling of
-2` on `- Over the Ceiling of 2` rather than capitalizing a hyphen.  `UPPER_WORDS` carries an optional
+before it looks a word up, so `cap: 4096 rows` lands on `Cap: 4096 Rows` and the row menu's retired
+`- over the ceiling of 2` landed on `- Over the Ceiling of 2` rather than capitalizing a hyphen.
+`UPPER_WORDS` carries an optional
 numeric tail, which is how the format spells its own channels: `bvh_box` -> `BVH Box`, `uv0` ->
 `UV0`, `lod` -> `LOD`, `copy node id` -> `Copy Node ID`.  `AS_IS_WORDS` hands back `atree`, so File
 still says `Load atree...` the way the extension is written everywhere else.  The map is idempotent,
@@ -3188,8 +3191,8 @@ entry `Draw Subtree (Best Mip)`, and both go through `HierarchyOutlineTab.draw_s
 selects the band *and* puts it on the frame; the ask said `Draw N Mip`, and the count was left where
 10.43's band identity reads best -- one `label("draw mip {0} ({1} node{2})".format(mip, count,
 plural))` call site, if the other order is wanted.  What the entries route on is
-`action.setData(mip)`, and the overflow suffix `- Over the Ceiling of 2` is the same 10.43 sentence,
-labeled.
+`action.setData(mip)`; the suffix that used to hang off it, `- Over the Ceiling of 2`, was the same
+10.43 sentence labeled, and 10.95 retires it.
 
 **The marks are paths now, so 10.44's counts became bounds.**  Both `paint_arrow` and `paint_eye` go
 through `_vector_painter_for`, which turns antialiasing on when it is handed a canvas it does not own
@@ -7414,6 +7417,50 @@ lead bracketed (`2e39fa7..e11385d`) is quoted from the retired leader report, no
 not skip or retry a tier, does not relax an assertion and does not decide which group gets trimmed -- 10.30
 keeps four of those out of a run's own discretion and 10.92 keeps the fifth with the lead.  It removes a
 claim that was not true of the tree it landed on, and it makes the surviving claims carry their condition.
+
+## 10.95 The outliner menu trim: the mesh leads the ladder, an over-cap band names nothing, three verbs go
+
+**The ask, and the authority it came with.**  Four items, all of them about lines a person reads in
+the Hierarchy Outliner: put `Mesh` in front of the `Voxel LOD` entries of the Representation submenu;
+stop spelling `- Over the Ceiling of N` in the row menu and leave out a band that cannot fit instead;
+drop `Flip This Node` and `Locate This Row`; drop `2 Deep (Default)` from the `...` overflow menu.
+This is the lead's own instruction, so it is the one case 10.90 contemplates rather than forbids: the
+outward strings moved because the person the freeze serves asked for it, and the baseline was
+regenerated in the same commit -- `py tools/_rename.py --freeze --write` answers **1344 strings in 35
+files, 60 934 characters, fingerprint `e6a9ac833ceb8cbb`**, down from 1349 and `c628dde52b7429d9`.
+`tests/test_model_strings.py:FROZEN_FINGERPRINT` carries the new number.
+
+**The mesh leads the menu; the list it reads is untouched.**  10.79 freezes the *stored* order -- LOD 0
+finest first, the mesh row appended last -- and every producer still answers that way, so
+`representations(node)`, the CLI reply and the badge all keep their bytes. What changed is one sort:
+`hierarchy_outline.py:_ladder_sort_key` puts a row whose `kind` is `mesh` in front of the numbered
+ladder, then the slots ascending, then anything the session refused to number. The mesh is the exact
+geometry rather than a rung, and a person looking for it should not have to read past every rung first.
+
+**A band the cap will not take has no line.**  The row menu used to list every band of the subtree and
+grey out the ones over `self._max_select` under a `- Over the Ceiling of N` tail, so that the truncation
+10.36 forbids could not happen quietly. That is now one mechanism rather than two: the loop skips the
+band, and the cap lives only in the `Cap: N Rows` group of the overflow menu. `subtree_mips` still
+reports all of them, because `best_subtree_mip` and `select_all` need the bands that do not fit to know
+they do not fit; only the menu stopped naming them.
+
+**Two verbs that restated their neighbour, and one depth nobody picks.**  `Flip This Node` called
+`toggle_draw` on a row whose line above it had already decided the state, and `toggle_draw` keeps its
+keyboard and mouse paths (`Space`, `Shift+Space`, the eye glyph) plus the CLI's `node toggle`.
+`Locate This Row` was a third spelling of `Fly to This Node`, which routes on `request_focus`; the
+row-level door `focus_row` stays for the locate walk and the Alt+Left/Up parent hop. `2 Deep (Default)`
+was a menu entry that asked for the state the tree already opens in, so the tab's
+overflow menu now offers the two extremes and nothing between them. `expand_default` itself is kept --
+it is one of the names `MainWindow` and the acceptance tool are ruled to find on the tab -- with no menu
+surface, which the pin at `test_the_tab_exposes_the_names_the_shell_calls` still asserts.
+
+**Evidence.**  `test_the_representation_menu_is_a_submenu_not_a_glyph` gained the leaf-row case: node 10's
+mesh leads the four entries the session lists with the mesh last. `test_the_row_menu_lists_the_draw_verbs_and_the_bands`
+now refuses the two retired verbs, reads the narrowed band list as
+`Draw Mip 2 (2 Nodes)` and `Draw Mip 3 (1 Node)` under a cap of 2, and asserts no label of the menu
+carries the word `ceiling` at all. `test_the_toolbar_holds_every_command_the_ruling_asks_for` states the
+overflow menu without the depth entry. `py tests/selftest.py --full --budget 300` is green on all
+1198 cases with this change in.
 
 ## Appendix C. The documentation prune, and where a retired pointer went
 

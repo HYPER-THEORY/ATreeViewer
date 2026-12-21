@@ -188,21 +188,29 @@ def _representation_route(rep: Any, representation_index: int) -> Any:
     return int(representation_index)
 
 
-def _ladder_sort_key(pair):
-    """Menu order for one ``(position, representation)`` pair: LOD 0 first, mesh last.
+def _is_mesh(rep: Any) -> bool:
+    """Whether one representation row is the exact mesh rather than a voxel level."""
+    return isinstance(rep, dict) and str(rep.get("kind") or "") == "mesh"
 
-    The slot comes from :func:`~atreeviewer.ui.facade.lod_index_of`, i.e. from the row's
-    ``lod_error``, and never from the position the session happened to list it at.  Under
-    the v5 stored order the two answers coincide -- rulings C and D make ``representations``
-    come back LOD 0 (finest) first with the mesh appended last, so the ladder is not
-    monotonic -- but a producer that still returns the retired coarse-to-fine list gets a
-    menu that reads the same way here as everywhere else.  Rows with no slot, which means a
-    mesh or anything the session refused to number, sort after every LOD and keep their
-    relative order, because ``sorted`` is stable and the position is in the key.
+
+def _ladder_sort_key(pair):
+    """Menu order for one ``(position, representation)`` pair: the mesh first, then LOD 0.
+
+    The mesh is the exact geometry rather than a level of the ladder, so it leads the list
+    instead of being read as its coarsest rung.  The slot comes from
+    :func:`~atreeviewer.ui.facade.lod_index_of`, i.e. from the row's ``lod_error``, and never
+    from the position the session happened to list it at.  Under the v5 stored order the two
+    answers coincide -- rulings C and D make ``representations`` come back LOD 0 (finest) first
+    with the mesh appended last -- so this key moves the mesh to the front of a list the reader
+    built the other way round.  Rows with no slot and no mesh kind, which means anything the
+    session refused to number, sort after every LOD and keep their relative order, because
+    ``sorted`` is stable and the position is in the key.
     """
     position, rep = pair
     slot = lod_index_of(rep)
-    return (1, 0, position) if slot is None else (0, slot, position)
+    if slot is not None:
+        return (1, slot, position)
+    return (0, 0, position) if _is_mesh(rep) else (2, 0, position)
 
 
 #: Roles the delegate reads.  DisplayRole and ToolTipRole stay real so a test, an
@@ -2164,9 +2172,9 @@ class HierarchyOutline(QTreeView):
                 "node {0}: no representation reported".format(node))
             action.setEnabled(False)
         current = self._model.representation_ref(row)
-        # Listed by ladder slot, not by arrival order: LOD 0 (the finest level) at the
-        # top, the coarser levels below it, the exact mesh last because a mesh is not a
-        # level of the ladder.  The number itself is the session's label, byte for byte --
+        # Listed by ladder slot, not by arrival order: the exact mesh at the top because a
+        # mesh is not a level of the ladder, then LOD 0 (the finest level) with the coarser
+        # levels below it.  The number itself is the session's label, byte for byte --
         # NAMING.md Q9 asked whether the string moves; the wave 2 ruling is that it stays
         # byte for byte and only what its integer means changes, so the menu reorders
         # without relabelling and never counts positions itself.
@@ -2212,10 +2220,8 @@ class HierarchyOutline(QTreeView):
             return menu
         if self._model.is_drawn(row):
             menu.addAction(label("undraw this node"), lambda: self.set_draw([row], False))
-            menu.addAction(label("flip this node"), lambda: self.toggle_draw([row]))
         else:
             menu.addAction(label("draw this node"), lambda: self.set_draw([row], True))
-            menu.addAction(label("flip this node"), lambda: self.toggle_draw([row]))
         if self._model.all_children_of(row):
             if self._model.is_drawn(row):
                 menu.addAction(label("undraw this branch"),
@@ -2231,21 +2237,19 @@ class HierarchyOutline(QTreeView):
                        lambda: self.request_focus([row], reason="menu"))
         if self.selected_rows():
             menu.addAction(label("fly to the selection"), lambda: self.fly_selection("menu"))
-        menu.addAction(label("locate this row"), lambda: self.focus_row(row, reason="menu"))
         menu.addSeparator()
-        # Every band of this subtree, with its count, which is what makes "draw the subtree"
-        # something a user can decide instead of discover.  Mip 0 is listed: the leaves are the
-        # band a user usually means, and 1181 of them against a ceiling of 256 is what explains
-        # the 148 further down.  A band that cannot fit is shown and disabled --
-        # taking its first 256 rows in row order would be a truncation nobody asked for.
+        # Every band of this subtree that the cap allows, with its count, which is what makes
+        # "draw the subtree" something a user can decide instead of discover.  Mip 0 is listed
+        # when it fits: the leaves are the band a user usually means.  A band that cannot fit is
+        # not offered at all -- taking its first rows in row order would be a truncation nobody
+        # asked for, and a greyed line that explains the cap is a second way to say the same
+        # thing the cap menu already says.
         profile = self._model.subtree_mips(row)
         for mip, count in profile:
-            text = label("draw mip {0} ({1} node{2})".format(
-                mip, count, "" if count == 1 else "s"))
             if count > self._max_select:
-                text += " " + label("- over the ceiling of {0}".format(self._max_select))
-            action = menu.addAction(text)
-            action.setEnabled(count <= self._max_select)
+                continue
+            action = menu.addAction(label("draw mip {0} ({1} node{2})".format(
+                mip, count, "" if count == 1 else "s")))
             action.setData(mip)
             action.triggered.connect(
                 lambda _checked=False, target=row, at_mip=mip:
@@ -2437,7 +2441,6 @@ class HierarchyOutlineTab(QWidget):
         menu.setObjectName("hierarchyMoreMenu")
         menu.addAction(label("open every branch"), self.open_every_branch)
         menu.addAction(label("close every branch"), self.close_every_branch)
-        menu.addAction(label("%d deep (default)" % EXPAND_DEPTH), self.expand_default)
         menu.addSeparator()
         menu.addAction(label("locate the selection"), self.locate_selection)
         menu.addSeparator()

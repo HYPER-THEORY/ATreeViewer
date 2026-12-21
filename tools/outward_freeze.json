@@ -1,5 +1,5 @@
 {
- "characters": 61019,
+ "characters": 60934,
  "copy": {
   "atreeviewer/__main__.py": [
    "python -m atreeviewer",
@@ -1030,17 +1030,13 @@
    "controller default",
    "no node under the cursor",
    "undraw this node",
-   "flip this node",
    "draw this node",
-   "flip this node",
    "undraw this branch",
    "draw this branch",
    "clear the frame",
    "fly to this node",
    "fly to the selection",
-   "locate this row",
    "draw mip {0} ({1} node{2})",
-   "- over the ceiling of {0}",
    "draw subtree (best mip)",
    "copy node id",
    "copied node id {0}",
@@ -1056,7 +1052,6 @@
    "no asset",
    "open every branch",
    "close every branch",
-   "%d deep (default)",
    "locate the selection",
    "cap: %d rows",
    "draw subtree: no row is under the cursor",
@@ -1422,9 +1417,9 @@
   ]
  },
  "files": 35,
- "fingerprint": "c628dde52b7429d9",
+ "fingerprint": "e6a9ac833ceb8cbb",
  "format": "atreeviewer-outward-freeze/1",
  "generated_by": "py tools/_rename.py --freeze --write",
  "rule": "non-docstring string literal under atreeviewer/ whose text contains whitespace and at least 6 characters",
- "strings": 1349
+ "strings": 1344
 }

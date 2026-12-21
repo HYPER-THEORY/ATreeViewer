@@ -4087,6 +4087,19 @@ class TestHierarchyOutline(unittest.TestCase):
                          [theme_module.option_label(r["label"]) for r in reps])
         self.assertEqual([a.data() for a in checkable],
                          [int(r["representation_index"]) for r in reps])
+        # A leaf's exact mesh leads the ladder instead of trailing it, and the voxel levels
+        # under it stay fine to coarse.  The session lists the mesh last, so this is the menu's
+        # own ordering rule rather than the order the reply arrived in.
+        leaf_row = self._row(10)
+        leaf_reps = self.view.representations_of(leaf_row)
+        self.assertEqual([r["kind"] for r in leaf_reps][-1], "mesh", leaf_reps)
+        self.assertEqual(
+            [a.text() for a in self.view.build_representation_menu(leaf_row).actions()
+             if a.isCheckable()],
+            [theme_module.option_label("node 10 mesh")]
+            + [theme_module.option_label(r["label"]) for r in leaf_reps
+               if r["kind"] != "mesh"],
+            "the mesh does not lead the representation menu")
         shown = int(self.controller.default_representation(0)["representation_index"])
         self.assertEqual([a.data() for a in checkable if a.isChecked()], [shown],
                          "the tick must sit on the representation the session shows")
@@ -4292,13 +4305,17 @@ class TestHierarchyOutline(unittest.TestCase):
         # The band entries draw (ruling 10.46): the verb is what the click does -- select the band
         # *and* put it on the frame -- and the count in parentheses is what makes it a decision
         # instead of a discovery.
-        for wanted in ("Draw This Node", "Flip This Node", "Draw This Branch",
+        for wanted in ("Draw This Node", "Draw This Branch",
                        "Clear the Frame", "Fly to This Node",
-                       "Locate This Row", "Draw Subtree (Best Mip)",
+                       "Draw Subtree (Best Mip)",
                        "Copy Node ID", "Draw Mip 0 (6 Nodes)",
                        "Draw Mip 1 (3 Nodes)", "Draw Mip 2 (2 Nodes)",
                        "Draw Mip 3 (1 Node)"):
             self.assertIn(wanted, texts, texts)
+        # One verb per state, one focus verb per target: "flip this node" restated the line
+        # above it and "locate this row" was a third spelling of "fly to this node".
+        for gone in ("Flip This Node", "Locate This Row"):
+            self.assertNotIn(gone, texts, texts)
         self.assertTrue(all(text.isascii() for text in texts), texts)
         # Every entry the user sees says something, submenus included: the representation chooser
         # was the blank line in the middle of this menu, and filtering on ``a.text()`` is what let
@@ -4308,21 +4325,20 @@ class TestHierarchyOutline(unittest.TestCase):
         # Nothing that hides, greys or "shows" is offered: those words described the retired
         # deny-list, and a menu item whose verb does not match the row's real action lies.
         self.assertEqual([t for t in texts if "hide" in t or "show" in t], [], texts)
-        # The ceiling is named where it bites, and a band that cannot fit is offered disabled:
-        # taking its first rows in row order would be a truncation nobody asked for.
+        # The ceiling decides which bands appear rather than which bands are greyed out: a band
+        # that cannot fit takes no line of the menu at all, because its wording would only say
+        # what the cap menu already says.
         self.view.set_max_select(2)
-        over = [a for a in self.view.build_context_menu(self._row(1)).actions()
-                if (a.text() or "").startswith("Draw Mip")]
+        narrow = self.view.build_context_menu(self._row(1))
+        over = [a for a in narrow.actions() if (a.text() or "").startswith("Draw Mip")]
         self.assertEqual([a.text() for a in over],
-                         ["Draw Mip 0 (6 Nodes) - Over the Ceiling of 2",
-                          "Draw Mip 1 (3 Nodes) - Over the Ceiling of 2",
-                          "Draw Mip 2 (2 Nodes)",
-                          "Draw Mip 3 (1 Node)"], over)
-        self.assertEqual([a.text() for a in over if not a.isEnabled()],
-                         ["Draw Mip 0 (6 Nodes) - Over the Ceiling of 2",
-                          "Draw Mip 1 (3 Nodes) - Over the Ceiling of 2"], over)
+                         ["Draw Mip 2 (2 Nodes)", "Draw Mip 3 (1 Node)"], over)
+        self.assertEqual([a for a in over if not a.isEnabled()], [], over)
+        # The word the suffix used to carry is gone from the row menu, submenu included.
+        self.assertEqual([t for t in _menu_texts(narrow) if "ceiling" in t.lower()], [],
+                         _menu_texts(narrow))
         # The band number rides on the action, so the routing does not read the wording.
-        self.assertEqual([a.data() for a in over], [0, 1, 2, 3], over)
+        self.assertEqual([a.data() for a in over], [2, 3], over)
         self.view.set_max_select(MAX_SELECT_DEFAULT)
 
     def test_a_drawn_row_menu_offers_the_way_back(self):
@@ -4402,9 +4418,11 @@ class TestHierarchyOutline(unittest.TestCase):
             self.assertTrue(button.toolTip(), shown)
             self.assertTrue(button.toolTip().isascii())
         texts = [a.text() for a in self.tab.more_button.menu().actions() if a.text()]
+        # The default fold depth is what a fresh asset already shows, so it is not a command a
+        # person can pick; the two extremes are.  ``expand_default`` stays for the shell.
         self.assertEqual(texts,
                          ["Open Every Branch", "Close Every Branch",
-                          "%d Deep (Default)" % EXPAND_DEPTH, "Locate the Selection"]
+                          "Locate the Selection"]
                          + ["Cap: %d Rows" % value for value in CAP_PRESETS])
         self.assertTrue(all(text.isascii() for text in texts), texts)
         self.assertEqual(self.tab.counts.sizePolicy().horizontalPolicy(),
