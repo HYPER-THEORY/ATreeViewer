@@ -7,8 +7,9 @@ repository and prints one line per hit::
 
 It never rewrites the vocabulary of a scanned file. The only write path is
 ``--drop --apply``, which deletes rows from :data:`ALLOWLIST` in this file once
-their sites are gone. The renames themselves are done by hand, commit by commit,
-with this report as the checklist.
+their sites are gone, together with each row's :data:`ROW_CLASS` entry so the
+retirement leaves no class claim behind. The renames themselves are done by hand,
+commit by commit, with this report as the checklist.
 
 Why a tool and not a grep: ``grep 'cluster'`` cannot tell an identifier from a
 JSON key from an English noun, and the three have different owners. A bare word
@@ -42,8 +43,6 @@ do (see :data:`LEX_ROLE` for the classes they produce):
   spelling and reject it (``RETIRED_WIRE_KEYS`` and friends). Renaming the key does not
   retire a word, it deletes the refusal. Prose about such a table is not exempt: a
   comment can describe a code state that no longer exists, which is reviewer1's R2.
-* ``keep:history-mention``  a past-tense sentence that quotes the old spelling to record
-  what it used to report.
 
 Round 4 added the two classes that answer *why* rather than *how it is spelled*, because
 the round 3 gate could be walked through twice, both times by text that was spelled
@@ -328,17 +327,6 @@ REFUSAL_VERB = re.compile(
     # this file keeps passing tools/check_ascii.py -- the same gate that has to prove no
     # retired spelling was smuggled into the tree as an untranslatable comment.
     r"|\u62D2",
-    re.I,
-)
-
-#: A line that reports the word as something the tree *used* to spell. Recording the
-#: history of a name once is evidence, not live vocabulary. Also narrow: a past-tense
-#: copula or an explicit renaming adverb has to sit next to the run.
-HISTORY_MENTION = re.compile(
-    r"\b(?:was|were|formerly|previously|originally|once)\b"
-    # CJK "former name", "old name", "once named", "previously spelled as", escaped for
-    # the ASCII gate reason given above.
-    r"|\u539F\u540D|\u65E7\u540D|\u66FE\u540D|\u6B64\u524D\u62FC\u4F5C",
     re.I,
 )
 
@@ -687,11 +675,6 @@ KIND_ANNOTATED = "keep:annotated"
 #: do, which made the actionable count a measure of the table's completeness
 #: rather than of the vocabulary's retirement.
 KIND_REFUSAL = "keep:refusal-table"
-#: A sentence in prose that reports the old spelling as a thing the tree used to write
-#: ("``part`` was the builder noun"), which records history instead of using the
-#: vocabulary. Same shape test as the refusal claim: the run has to be quoted and the
-#: line has to be past-tense, so residue prose stays actionable.
-KIND_HISTORY = "keep:history-mention"
 
 #: Round 4 additions. ``rename-policy-name`` is a policy rule whose owner has already
 #: delivered (see :data:`POLICY_RULES`); ``keep:policy-pending`` is the same site while
@@ -726,7 +709,6 @@ DISPOSITIONS = (
     KIND_EXECUTOR,
     KIND_ANNOTATED,
     KIND_REFUSAL,
-    KIND_HISTORY,
     KIND_POLICY,
     KIND_POLICY_PENDING,
     KIND_ORIGIN,
@@ -1032,9 +1014,6 @@ def classify(
     if (in_comment or in_string or doc_block or path.endswith(".md")) \
             and quoted_run(context, run) and REFUSAL_VERB.search(context):
         return KIND_REFUSAL, "sentence that refuses the spelling it quotes"
-    if (in_comment or doc_block or path.endswith(".md")) \
-            and quoted_run(context, run) and HISTORY_MENTION.search(context):
-        return KIND_HISTORY, "past tense mention of the old spelling, quoted"
     if _quoted_builder(context, run) and (in_comment or in_string or doc_block):
         # Gate G5 (NAMING.md 9.6): a backticked name in prose quotes an identifier, it
         # does not use the retired vocabulary. Rewriting the quote would invent a symbol
@@ -1868,17 +1847,6 @@ ALLOWLIST = (
         None,
     ),
     # <<< allow W-REFUSAL-TESTS
-    # >>> allow W-HISTORY-DOCS
-    (
-        "W-HISTORY-DOCS",
-        ("docs/",),
-        KIND_HISTORY,
-        "dev8",
-        "a document that records what a retired name used to report (FORMAT.md on "
-        "part_of_mesh_cluster). Rewriting it would rewrite the measurement it cites",
-        None,
-    ),
-    # <<< allow W-HISTORY-DOCS
     # >>> allow W-PROBE
     (
         "W-PROBE",
@@ -2026,7 +1994,6 @@ LEX_ROLE = {
     KIND_EXECUTOR: (LEX_EXEMPT, "naming-table"),
     KIND_ANNOTATED: (LEX_EXEMPT, "author-marked"),
     KIND_REFUSAL: (LEX_EXEMPT, "refusal-table"),
-    KIND_HISTORY: (LEX_EXEMPT, "history-mention"),
     KIND_POLICY: (LEX_RESIDUE, "policy-name"),
     KIND_POLICY_PENDING: (LEX_DEFERRED, "policy-name-pending"),
     KIND_ORIGIN: (LEX_RESIDUE, "origin-claim"),
@@ -2045,6 +2012,11 @@ ROW_CLASS = {
     # renamed the facade counter and dev/5-w6 the test pins), and W-NAMING-PRODUCT,
     # W-HISTORY-CORE and W-HISTORY-UI lost their 28 sites to the refusal tables, which
     # W-REFUSAL-CORE covers permanently on data rather than on prose.
+    # W-HISTORY-DOCS retired the same way in wave 5: translating FORMAT.md's history sentence
+    # Chinese left the row no site (it needed the English copula of HISTORY_MENTION), and the
+    # one sentence it was written for is owned by W-BYTE-DOCS, which keeps a quoted name in the
+    # byte authority on Q2 grounds. The history kind retired with it, so a past-tense record of
+    # a deleted spelling now reads as the quoted identifier it is (G5).
     "W-ENGLISH-CORE": (LEX_EXEMPT, "none: not a domain term (P4)"),
     "W-ENGLISH-TESTS": (LEX_EXEMPT, "none: not a domain term (P4)"),
     "W-ENGLISH-DOCS": (LEX_EXEMPT, "none: not a domain term (P4)"),
@@ -2054,7 +2026,6 @@ ROW_CLASS = {
     "W-BYTE-TESTS": (LEX_EXEMPT, "none: on-disk name (Q2)"),
     "W-REFUSAL-CORE": (LEX_EXEMPT, "gate defect, not audit A-G: 21+14+15 refusal keys"),
     "W-REFUSAL-TESTS": (LEX_EXEMPT, "gate defect, not audit A-G: fixture refusal list"),
-    "W-HISTORY-DOCS": (LEX_EXEMPT, "none: past tense record of a deleted name"),
     "W-PROBE": (LEX_EXEMPT, "R3/R7: the probes are retired-layout readers"),
     "W-NAMING-DOC": (LEX_EXEMPT, "none: the rename contract itself (W7)"),
     "W-NAMING-EXEC": (LEX_EXEMPT, "none: this scanner names what it hunts"),
@@ -3050,9 +3021,30 @@ def _split_lines(text):
     return text.split(newline), newline
 
 
+def row_class_span(lines, rule):
+    # type: (Sequence[str], str) -> Optional[Tuple[int, int]]
+    """The inclusive line span of ``rule``'s entry in :data:`ROW_CLASS`, if it has one.
+
+    ``ROW_CLASS`` is keyed by row name, and an entry whose row is gone is a reported
+    problem, so a drop that removed only the bracketed row would trade a stale row for a
+    dangling class claim. Entries are usually one line; a wrapped tuple is followed until
+    its parentheses close.
+    """
+    needle = '"%s": (' % rule
+    for index, line in enumerate(lines):
+        if needle not in line:
+            continue
+        end = index
+        while end + 1 < len(lines) and line.count("(") > line.count(")"):
+            end += 1
+            line = lines[end]
+        return index, end
+    return None
+
+
 def drop_rows(rules, apply_changes=False, target=None):
     # type: (Sequence[str], bool, Optional[str]) -> Tuple[int, List[str]]
-    """Remove bracketed rows from this file.  Returns ``(changed, lines)``.
+    """Remove bracketed rows from this file, with their ``ROW_CLASS`` entries.
 
     Refuses a rule it cannot bracket exactly once, and refuses to write anything
     the interpreter will not compile, so a half deleted table is not survivable.
@@ -3072,6 +3064,11 @@ def drop_rows(rules, apply_changes=False, target=None):
             out.append("drop: '%s' is bracketed more than once" % rule)
             continue
         drops.append((span[0], span[1], rule))
+        klass = row_class_span(lines, rule)
+        if klass is None:
+            out.append("drop: '%s' has no ROW_CLASS entry to follow it out" % rule)
+        else:
+            drops.append((klass[0], klass[1], rule + " in ROW_CLASS"))
     if not drops:
         return 0, out
     keep = [True] * len(lines)
@@ -3084,14 +3081,14 @@ def drop_rows(rules, apply_changes=False, target=None):
         compile(rebuilt, path, "exec")
     except SyntaxError as exc:
         return 0, ["drop: refused, the result does not compile: %s" % exc]
+    rows = sum(1 for _, _, name in drops if not name.endswith(" in ROW_CLASS"))
     if not apply_changes:
-        out.append("drop: dry run, %d row(s); repeat with --apply to write"
-                   % len(drops))
+        out.append("drop: dry run, %d row(s); repeat with --apply to write" % rows)
         return 0, out
     with open(path, "w", encoding="utf-8", newline="") as handle:
         handle.write(rebuilt)
     out.append("drop: wrote %s" % normalise(path))
-    return len(drops), out
+    return rows, out
 
 
 def summarise(hits):
@@ -3142,8 +3139,8 @@ def summarise(hits):
         "user visible text": [KIND_MESSAGE],
         "comments / docstrings / prose": [KIND_COMMENT, KIND_DOCSTRING, KIND_DOC_PROSE],
         "kept by allowlist": [KIND_UPSTREAM, KIND_ENGLISH, KIND_BYTE, KIND_PROBE,
-                              KIND_EXECUTOR, KIND_ANNOTATED, KIND_REFUSAL, KIND_HISTORY,
-                          KIND_SELF],
+                              KIND_EXECUTOR, KIND_ANNOTATED, KIND_REFUSAL,
+                              KIND_SELF],
     }
     for label, members in groups.items():
         count = sum(kinds.get(member, 0) for member in members)
@@ -3223,7 +3220,6 @@ def _describe(kind):
         KIND_EXECUTOR: "section 7",
         KIND_ANNOTATED: "9.7",
         KIND_REFUSAL: "gate regrade: refusal data",
-        KIND_HISTORY: "gate regrade: past tense",
     }.get(kind, "")
 
 
@@ -3338,10 +3334,12 @@ SELFCHECK_CASES = (
     ("atreeviewer/cli/protocol.py", "cluster",
      "#: names the keys this build refuses to answer, ``cluster`` among them",
      False, True, False, False, KIND_REFUSAL),
-    # Past tense plus a quoted name is a record of a deleted spelling.
+    # Past tense plus a quoted name is a record of a deleted spelling, which is what the
+    # quoted-identifier class G5 already records; the separate history kind retired with
+    # the row that tolerated it.
     ("docs/FORMAT.md", "part_of_mesh_cluster",
      "the grouping, which is what the retired `part_of_mesh_cluster` was reporting",
-     False, False, False, False, KIND_HISTORY),
+     False, False, False, False, KIND_SELF),
     # Present tense residue is still residue even next to the word "retired".
     ("docs/FORMAT.md", "cluster", "each cluster holds the voxel bricks under it",
      False, False, False, False, KIND_DOC_PROSE),
@@ -3829,7 +3827,8 @@ def main(argv=None):
                         metavar="LABEL",
                         help="project the actionable count once rows expiring at LABEL go")
     parser.add_argument("--drop", action="append", default=None, metavar="RULE[,RULE]",
-                        help="delete allowlist rows; dry run unless --apply is given")
+                        help="delete allowlist rows and their ROW_CLASS entries; dry run "
+                             "unless --apply is given")
     parser.add_argument("--apply", action="store_true",
                         help="let --drop write this file")
     args = parser.parse_args(argv)
