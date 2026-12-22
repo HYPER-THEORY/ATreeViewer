@@ -38,10 +38,7 @@
   于哪个代码库。
 
 本仓库由四个并行的 worktree 按 [`docs/CONTRACT.md`](docs/CONTRACT.md) 构建，这份
-契约是有约束力的接口规格。`atreeviewer/cli`、`tests/harness.py`、
-`tests/selftest.py`、`tests/fixtures`、`tools`、`pyproject.toml`、
-`requirements.txt` 与本 README 归 dev4 所有。`atreeviewer/core` 归 dev1，
-`atreeviewer/render` 归 dev2，`atreeviewer/ui` 与 `atreeviewer/app.py` 归 dev3。
+契约是有约束力的接口规格。
 
 ## 状态
 
@@ -1536,8 +1533,8 @@ CLI 子进程，全都在绘制空帧，走的是这个进程缓存的那唯一�
   ms，那六次之间为 1851 到 2884 ms），各自启动一个真实的 Qt 子进程。把两者合并
   成一个能同时回答两个问题的子进程，能省下约 1.9 s，而文件是 dev4 的；dev4 没有
   取这一项，因为那两个用例是对 shell 和它的退出码各做一次独立的活启动；把它们压
-  成一个用例，属于一条池化裁定，应由 10.8 的归属方作出，而不是 dev4 在交付时自行
-  假设。契约 10.30 作出了那条裁定：拒绝。那 1.9 s 便维持为已买到；
+  成一个用例，属于一条池化裁定，应由 10.8 的归属方作出，而不是在交付时自行假设。
+  契约 10.30 作出了那条裁定：拒绝。那 1.9 s 便维持为已买到；
 * `RealAssetTest.test_drawn_real_nodes_render`（记录在案的那次运行里 1686.4 ms，
   另一次完成的运行里 1667.0 ms，phase 13 的记录里 1624.0 ms）是第一个在活的子进
   程里选中正式版资产节点的用例，行 4.2 的全部证据都由它给出，文件是 dev4 的。砍
@@ -1793,8 +1790,8 @@ RESOLVED，受阻表则是空的。`material <i> double_sided <on|off>` 如今�
 是受阻时的拒绝。`python -m atreeviewer --exit-after MS` 已经落地，原本点名它的受
 阻行随之消失，默认自检报告零条受阻断言。剩下的都在 dev4 负责的文件之外。
 
-* `tests/test_ui_app.py`（归属方 dev3）在本 worktree 已经退役，所以这条要点当初
-  要报告的那唯一一条时间敏感断言，如今在任何层级都不再运行：
+* `tests/test_ui_app.py` 在本 worktree 已经退役，所以这条要点当初要报告的那唯一
+  一条时间敏感断言，如今在任何层级都不再运行：
   `TestAsyncLoad.test_a_real_asset_loads_without_the_ui_thread_waiting_for_it`。
   这个用例自己的证据行解释了机制：解码期间驱动一个 10 ms 的 `QTimer`，并要求在加
   载仍在进行时就送达 `window_ms // 10 - 2` 次回调 -- 也就是说，一个 93 ms 的窗口
@@ -1822,8 +1819,7 @@ RESOLVED，受阻表则是空的。`material <i> double_sided <on|off>` 如今�
   固定的两次容差无法在任意解码时长下成立。这个文件是被删掉的，不是被修好的。上面
   这些测量记录，是 dev3 若想重新启用就得依据的东西；dev4 没有改过这个文件。
 
-* `tests/test_ui_docks.py`（归属方 dev3）不再有时好时坏的用例，本页也撤下了此前
-  报告的那一个：
+* `tests/test_ui_docks.py` 不再有时好时坏的用例，本页也撤下了此前报告的那一个：
   `TestHudReadoutMask.test_the_band_covers_the_ink_the_readout_actually_paints`
   统计过离屏 `host.grab()` 读数带内的强调色像素；为第 10 阶段页面取的四次默认运
   行里，有一次一个都没抓回来，于是这个用例打印

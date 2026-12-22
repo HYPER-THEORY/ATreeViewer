@@ -1,7 +1,7 @@
 # ATreeViewer 架构
 
-归属方：dev1，负责 `atreeviewer/core` 与本文档。`docs/CONTRACT.md` 中的接口契约
-具有约束力；本文档解释代码为何按当前方式拆分，接缝又在哪里。
+`docs/CONTRACT.md` 中的接口契约具有约束力；本文档解释代码为何按当前方式拆分，接
+缝又在哪里。
 
 ## 1. 分层
 

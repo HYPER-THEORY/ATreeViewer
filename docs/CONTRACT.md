@@ -571,12 +571,12 @@ quit
 - 依赖：PySide6、wgpu、rendercanvas、numpy、Pillow、lz4。测试代码不得导入
   pytest，用 `unittest` 加 `tests/selftest.py`。
 - `lz4` 导入策略：`lz4 4.4.5` 经用户批准装在 Python 3.13 的全局环境里，直接
-  `import lz4.frame` 就能用。`atreeviewer/_deps.py`（归属方 dev1）仍然导出
-  `ensure_lz4()` 和 `assets_dir()`。`ensure_lz4()` 先试 `import lz4.frame`，失败
-  时按顺序插入两条路径再重试：先是 `ATREEVIEWER_PYDEPS` 指向的目录，然后是从包目
-  录逐级向上找到的每个 `<ancestor>/cache/pydeps`；仍然失败就抛 `AtreeIoError`，
-  提示用户运行 `pip install lz4`。保留这个回退；未经用户批准，不要往系统解释器里
-  安装任何其他东西。
+  `import lz4.frame` 就能用。`atreeviewer/_deps.py` 仍然导出 `ensure_lz4()` 和
+  `assets_dir()`。`ensure_lz4()` 先试 `import lz4.frame`，失败时按顺序插入两条路
+  径再重试：先是 `ATREEVIEWER_PYDEPS` 指向的目录，然后是从包目录逐级向上找到的每
+  个 `<ancestor>/cache/pydeps`；仍然失败就抛 `AtreeIoError`，提示用户运行
+  `pip install lz4`。保留这个回退；未经用户批准，不要往系统解释器里安装任何其他
+  东西。
 - `assets_dir()` 按顺序返回：设了 `ATREEVIEWER_ASSETS` 就用它；否则从包目录逐级
   向上，取第一个存在的 `assets/yoshino_cherry_01`（worktree 嵌套在仓库根之下，这
   样能解析到）；再否则，仍然返回仓库根下的这个路径。所有测试都必须从这个函数取资
@@ -614,23 +614,21 @@ stub 放在导入方自己的包里，绝不放进兄弟包的目录，因此不
 1. `TypeError: 'RepresentationId' object is not iterable`。`RepresentationId` 是
    冻结的 dataclass，有 `node`、`representation_index`、`kind`、`label`、
    `is_voxel` 这几个属性。每个消费者都**按属性**读取，绝不做元组解包或下标访问。
-   归属方 dev4，7 个用例。
+   7 个用例。
 2. `AttributeError: 'OrbitCamera' object has no attribute 'projection_matrix'`
    和 `... no attribute 'state'`。`atreeviewer/core/camera.py` 刻意只放视图矩
    阵。投影走 `atreeviewer/render/camera_util.py`（`perspective`、`fit_view`、
    `look_at`），裁剪约定和深度范围只以这个模块为准。CLI 的相机状态由公开属性
    `target`、`distance`、`yaw`、`pitch`、`up` 拼出来；不要指望相机上有序列化器。
-   归属方 dev4。
 3. 载荷失配的报错措辞冻结为一句标准短句：两个数字旁边都带字面词 `bytes`，也不带
    头部偏移 --
    `payload_size %d bytes does not match the array table, which needs %d bytes`
    。这条报错由 `container.py:validate` 在 `:389` 抛出，或由
-   `_fallback.py:_parse_header` 在 `:753` 抛出。归属方 dev1，2 个用例；上面这句
-   就是硬性锁定的基准。
+   `_fallback.py:_parse_header` 在 `:753` 抛出。2 个用例；上面这句就是硬性锁定的
+   基准。
 4. `test_qt_only_in_ui_layer` 报 `tests/test_ui_docks.py` 导入了 PySide6。问题出
    在规则上，而不是测试。在 `atreeviewer/ui/**`、`atreeviewer/app.py` 和
-   `tests/test_ui_*` 里，Qt 导入合法；检查器必须恰好把这几处列入白名单。归属方
-   dev4。
+   `tests/test_ui_*` 里，Qt 导入合法；检查器必须恰好把这几处列入白名单。
 5. `atreeviewer/app.py` 当时并不存在。这个文件指派给 **dev3**，负责
    `QApplication` 引导、主题安装、`MainWindow` 构造，以及进程干净退出所需的清理
    顺序。
@@ -761,7 +759,7 @@ s，耗在一个挂死的子进程上的就有 120 s。下面逐条列出，每�
   `representations(node)` 已经返回的条目一致。元组和裸 dataclass 不得越过控制器
   边界，因为 JSON 协议和 UI 消费的都是 dict。实测到的破损是：控制器返回了
   `(node, representation_index, kind)`，`tests/test_ui_app.py` 随之失败，报
-  `'tuple' object has no attribute 'get'`。归属方 dev4。
+  `'tuple' object has no attribute 'get'`。
 - UI 和 CLI 都不许直接读 `RepresentationId`。
 
 ### 10.2 控制器是唯一的门面，因此必须完整
@@ -793,7 +791,7 @@ s，耗在一个挂死的子进程上的就有 120 s。下面逐条列出，每�
 的 `debug <layer> on` 都会改变像素。
 `PixelEvidenceTest.test_debug_layers_change_pixels` 当前失败，报
 `debug layer bvh_box produced an identical frame (signature 56adcb48d44aac58)`
-；这个用例必须继续是真断言。归属方 dev4。
+；这个用例必须继续是真断言。
 
 ### 10.4 材质表的形态
 
@@ -807,7 +805,7 @@ dev1 刻意让 `MaterialTable` 可迭代（`__iter__`、`__getitem__`、`materia
 - dev1 加上 `MaterialTable.set_double_sided(index, enabled)`，让 CLI 动词
   `material <i> double_sided <on|off>` 和 UI 复选框能直接翻转已经解析出的标志，
   不必再拿显式值跑一遍名称推断。实测破损：
-  `no per-material double_sided has been resolved yet`。归属方 dev1。
+  `no per-material double_sided has been resolved yet`。
 
 ### 10.5 探针辅助函数要按同一性判定，不能按相等性
 
@@ -820,7 +818,7 @@ dataclass 字段与 `False` 相等，`RepresentationId.lod_error` 被报成 `BLO
 `0.0` 默认值应探测为已解析。改用 `== False` 比较仍然是错的：已声明的
 `is_voxel: bool = False`，默认值读出来照样算缺失。这一改动由
 `tests/harness.py::resolve_member` 落实：返回 `(value, stopped)`，用来标明阻塞中
-的行缺在哪一环。归属方 dev4，阶段 3 报告之后修订过。
+的行缺在哪一环。阶段 3 报告之后修订过。
 
 ### 10.6 键集合以兄弟包为准，不要凭记忆
 
@@ -828,7 +826,6 @@ dataclass 字段与 `False` 相等，`RepresentationId.lod_error` 被报成 `BLO
 `representation_labels`、`default_representation` 和 `space`。
 `test_resource_reporting_fields_stay_optional` 因多余的键而失败
 （`- 'voxel_levels']`）。冻结的键集合归 dev1 定夺，所以要改的是测试里那份清单。
-归属方 dev4。
 
 ### 10.7 任何测试都不许把预算挂死
 
@@ -837,7 +834,7 @@ dataclass 字段与 `False` 相等，`RepresentationId.lod_error` 被报成 `BLO
 今已经在了，子进程便打开真实事件循环，耗尽测试框架自身的 120 s 超时；仅这一项就
 突破了用户设定的 60 s 上限。凡是启动 GUI 的测试，都必须设置
 `ATREEVIEWER_GUI_EXIT_AFTER_MS`（dev3 已导出），并给子进程传入至多 15 s 的超时。
-“外壳缺失”这个用例还要显式把模块藏起来，不能依赖它不存在。归属方 dev4。
+“外壳缺失”这个用例还要显式把模块藏起来，不能依赖它不存在。
 
 ### 10.8 合并后 main 的时间边界
 
@@ -979,8 +976,7 @@ change"。`test_material_double_sided_switch` 确实由 dev1 阻塞
 `MainWindow.wait_for_load(timeout_ms)` 或轮询 `load_state()["phase"]` 给等待设置
 上限，让子进程留在 10.7 的 15 s 上限之内；断言的是异步证据，而不是只看终态：
 `mode == "async"`、`phase == "ready"`、`polls >= 1`、非空的工作线程名，外加同步
-回退的状态行不存在。固定的空转循环不算等待。驱动的归属方是 dev4，窗口 API 是
-dev3。
+回退的状态行不存在。固定的空转循环不算等待。
 
 ### 10.11 10.9 节在合并后的 main 上已关闭
 
@@ -994,9 +990,9 @@ dev3。
 PASS 721 ms，在真实资产上把六层中的每一层都画了出来。这个代码库已不再只有语法覆
 盖，因此 10.9 的规则可视为已满足。剩下的 BLOCKED 条目只有
 `TestProcessExitCodes.test_module_entry_forwards_the_launch_switches_it_accepts`
-，归属 dev4，在等 `python -m atreeviewer` 接受 `--exit-after`。这个开关已在阶段
-5 交付，这个测试在合并后的 main 上也已变绿，因此 10.9 与 10.11 合起来不再留有任
-何 blocked。
+，在等 `python -m atreeviewer` 接受 `--exit-after`。这个开关已在阶段 5 交付，这
+个测试在合并后的 main 上也已变绿，因此 10.9 与 10.11 合起来不再留有任何
+blocked。
 
 ### 10.12 体素材质 id 按砖块存储，到达 GPU 时必须按体素展开
 
@@ -1011,7 +1007,6 @@ PASS 721 ms，在真实资产上把六层中的每一层都画了出来。这个
 `render/_fake.FakeGeometry` 必须带有 `brick_counts` / `voxel_brick_index` /
 `brick_count`，因为省略这些字段的 fixture 只能证明那个破损的形状。至少一个测试必
 须断言：真实体素表示产生多于一个 `ElementRange`，并且这些范围要画出不同的结果。
-归属方 dev2。
 
 ### 10.13 ``tools/visual_acceptance.py`` 是 ``ui`` 之外唯一使用 Qt 的模块
 
@@ -1020,7 +1015,7 @@ Qt 隔离规则是为了把 wgpu 与 PySide6 挡在 `core`、`render` 与 `cli` 
 框架本身以带注释的显式单文件形式列进白名单。三道检查压住这个例外的代价：
 `atreeviewer/` 之下的任何东西不得从 `tools/` 导入；默认自测不得启动这套测试框
 架；白名单保持逐条枚举，不用 glob 或目录规则。想靠把工具挪进 `ui` 来绕开检查，是
-错的修法；那等于把一个桌面截图驱动放进交付的包内。归属方 dev4。
+错的修法；那等于把一个桌面截图驱动放进交付的包内。
 
 ### 10.14 ``alpha_clip`` 0.0 是一个取值，不是哨兵值
 
@@ -1029,7 +1024,7 @@ Qt 隔离规则是为了把 wgpu 与 PySide6 挡在 `core`、`render` 与 `cli` 
 规则：0.0 的含义是“什么都不裁剪”，且必须真正参与比较；未设置的标记由打包侧选定，
 取负值，绝不是一个合法设置。`DEFAULT_ALPHA_CLIP` 位于 `core/materials.py`，`ui`
 与 `shaders` 读到的那个 0.333 写法仍以它为唯一来源。必须有一个测试证明：在真实贴
-图上，0.0 保留的片元严格多于 0.333。归属方 dev2。
+图上，0.0 保留的片元严格多于 0.333。
 
 ### 10.15 节点标签跟随投影尺寸，空会话不是错误
 
@@ -1038,11 +1033,10 @@ Qt 隔离规则是为了把 wgpu 与 PySide6 挡在 `core`、`render` 与 `cli` 
 经为选中外形算出的投影盒宽度当判定门限，且始终绘制选中与悬停节点的标签。需求 1
 是一个以空白启动的窗口，因此没加载任何资产的会话是正常状态：状态行不得为这种会话
 报 `render failed`。"Nothing loaded yet" 与 "the renderer threw" 必须是可区分的
-字符串。归属方 dev3（两者都是），标签规则的范围限于 `ui/hierarchy_graph.py`。交
-付后的更正：本节最初写的是 `render/overlay.py`，这个路径在本仓库中并不存在。
-dev3 用 `git ls-files` 核实了这一点，并在层次图内部以投影设备像素盒宽度
-（`LABEL_MIN_BOX_PX`）设门限，把 `LABEL_ZOOM` 改为仅作回退。要找标签规则，应当去
-`ui` 里找，而不是 `render`。
+字符串。标签规则的范围限于 `ui/hierarchy_graph.py`。交付后的更正：本节最初写的是
+`render/overlay.py`，这个路径在本仓库中并不存在。dev3 用 `git ls-files` 核实了
+这一点，并在层次图内部以投影设备像素盒宽度（`LABEL_MIN_BOX_PX`）设门限，把
+`LABEL_ZOOM` 改为仅作回退。要找标签规则，应当去 `ui` 里找，而不是 `render`。
 
 ### 10.16 自测通过意味着真实资产确实画过
 
@@ -1050,7 +1044,7 @@ dev3 用 `git ls-files` 核实了这一点，并在层次图内部以投影设�
 A 档，每条真实资产像素断言又全部跳过。那不算验收。规则：随附资产缺失、或每条真
 实资产像素断言都跳过时，默认运行必须失败并返回一个独有的退出码；显式的 `--quick`
 开关是唯一出路。反面情形本身就是一个测试。正是这一点，让用户那句“交付前所有测试
-都通过”有了意义。归属方 dev4。
+都通过”有了意义。
 
 交付值：那个独特的码是 `EXIT_ASSETS = 4`，不是 3，因为 3 已经是 `EXIT_BUDGET`；
 dev4 选的数字胜过我建议的那个，这是正确的决定。项目经理在合并后的 main 上实测：
@@ -1067,7 +1061,7 @@ dev4 选的数字胜过我建议的那个，这是正确的决定。项目经理
 材质表，以便 9.2 节的 10.13 能够决定两个贴图通道。在 RTX 4060 上实测吞吐为 17.4
 fps（5.3 million 体素用例），空闲检测器让呈现次数减少了 57 per cent。需求 4.4 要
 求帧时间可见，也要求视图静止时停止渲染；这条需求没有设定最低帧率，因此任何测试都
-不得断言帧率目标。归属方 dev4（控制器接线）、dev3（门面委托）。
+不得断言帧率目标。
 
 ### 10.18 关闭标签页必须释放 GPU 表面
 
@@ -1076,7 +1070,7 @@ fps（5.3 million 体素用例），空闲检测器让呈现次数减少了 57 p
 吞掉了。反复打开与关闭多个可视化标签页后，渲染器会留下一个不属于任何窗口的表面，
 这正是 10.7 要防的那类进程级崩溃。规则：关闭标签页要走与 `closeEvent` 相同的
 dispose 路径；裸 except 收窄到文档所述的形状差异；失败要记录下来，而不是吞掉。回
-归测试跑在那个已能检测退出码 139 特征的测试框架上。归属方 dev3。
+归测试跑在那个已能检测退出码 139 特征的测试框架上。
 
 ### 10.19 阶段 6 在合并后的 main 上验收通过
 
@@ -1130,10 +1124,9 @@ dispose 路径；裸 except 收窄到文档所述的形状差异；失败要记�
 人察觉中丢失。规则：`tests/test_cli_end_to_end.py` 带一张显式的需求映射表，原始
 任务书里每条带编号的需求占一行，每行至少点名一条 CLI 命令和跑它的测试。一旦表里
 的某条命令从 `cli/protocol.py` 消失，或者某条需求行已经没有在用的测试，静态检查
-就必须失败。归属方 dev4，范围只限 `cli`、`tests/selftest.py`、
-`tests/harness.py`、`tests/test_static_checks.py`、
-`tests/test_cli_end_to_end.py` 和 `README.md`，不得触碰任何 `ui` 或 `render` 文
-件。
+就必须失败。范围只限 `cli`、`tests/selftest.py`、`tests/harness.py`、
+`tests/test_static_checks.py`、`tests/test_cli_end_to_end.py` 和 `README.md`，不
+得触碰任何 `ui` 或 `render` 文件。
 
 第 8 阶段批准了 dev4 的交付内容（f9e83c6、fa4c765），也批准了四条规则，防止这张
 表退化成摆设：
@@ -1157,8 +1150,8 @@ dispose 路径；裸 except 收窄到文档所述的形状差异；失败要记�
 上，因为使用者第一眼看到这个应用时，看到的就是文件还不存在时的这个窗口。数据动词
 继续拒绝 -- `summary`、`nodes`、`tree`、`select` 和材质类动词确实无物可描述，这
 种场合还给一个无声的空回答，是更危险的误判。`fa4c765` 让空的*选择*变得可渲染，这
-必要但不充分：那个状态是资产已经加载、什么都没选中，和本条说的不是一种状态。归属
-方 dev4，范围 `atreeviewer/cli/**` 与 `tests/test_cli_*`。
+必要但不充分：那个状态是资产已经加载、什么都没选中，和本条说的不是一种状态。范围
+是 `atreeviewer/cli/**` 与 `tests/test_cli_*`。
 
 还有两条推论，成员必须遵守、不得绕开：
 
@@ -1167,8 +1160,8 @@ dispose 路径；裸 except 收窄到文档所述的形状差异；失败要记�
   也绝不能是 exit 127；
 - 空会话现在会先绘制，到达 400 ms 的空闲预算就停。凡是措辞为 "frame requests
   went unanswered" 或 "burns no frame budget" 的 ui 断言，说的都是旧的拒绝行为，
-  必须改成 "produces the gradient frame, then stops"。归属方 dev3，范围
-  `atreeviewer/ui/**` 与 `tests/test_ui_*`。
+  必须改成 "produces the gradient frame, then stops"。范围 `atreeviewer/ui/**`
+  与 `tests/test_ui_*`。
 
 ### 10.23 跑不起来的门禁就是红线，基线不等于需求
 
@@ -1190,7 +1183,7 @@ dispose 路径；裸 except 收窄到文档所述的形状差异；失败要记�
   让真正修好的代码反而通不过。规则：基线记录的是满足某条需求的状态。状态已知有缺
   陷时，截图只做记录、只加注，不做门禁；需求本身要由像素形状来断言（取文档化的水
   平姿态：顶行 `#bdc3c7`，底行 `#2c3e50`，沿列单调递减）。section 10.35 继续保留
-  那份逐字节证据，另外加一道门禁，管的是俯仰姿态下地平线的滑动。归属方 dev3。
+  那份逐字节证据，另外加一道门禁，管的是俯仰姿态下地平线的滑动。
 
 ### 10.24 只因拒绝才存在的提示语，拒绝修好后必须依然存在
 
@@ -1210,7 +1203,7 @@ file here" 这句引导。
 示就恢复为空。给团队的规则：一个修复移除了一处拒绝，就要 grep 出那处拒绝打出来的
 每一条消息、提示和状态字符串，给每一条找到一个基于状态的来源，找不到就删掉这条提
 示语。一段提示语如果只因某件事失败才存在，本身就是缺陷；失败被修好的那天，它就暴
-露出来。归属方 dev3。
+露出来。
 
 这一条已在 d1c86f9 满足。`viewport_tab._empty_session_note()`（第 1290 行，写入
 发生在第 1171 行）先查帧回复里的 `asset` 字段，查不到再回退到 `_asset_state()`；
@@ -1297,7 +1290,7 @@ dev4 提出的四点，三点在本节裁定：
   逐字载着这条证明。拓宽这一列，只会迫使静态规则少做断言，换来的不过是一个整齐的
   小格，并不值。
 
-第四点是产品缺陷，归属 dev3，直接派发，不必争论。
+第四点是产品缺陷，直接派发，不必争论。
 `TestHudReadoutMask.test_the_band_covers_the_ink_the_readout_actually_paints`
 （`tests/test_ui_docks.py:5684`，添加于 dev3 的 `165e7c5`）在 dev4 的 6 次交付档
 运行中失败了 1 次，报
@@ -1318,9 +1311,9 @@ error / 7 skip，用时 36.62、37.42、35.93、34.77、39.11 和 38.25 s，每�
 是一次确定性重绘与预算失败之间只剩 84 ms。要求的修复：给这个用例一次确定性的绘制
 -- 强制叠加层同步重绘，或渲染进一个由测试自己拥有、设备比已知的 `QImage`，让墨
 迹在统计像素之前必然存在。两个 `> 40` 断言和内侧/外侧条带断言至少和现在一样强，
-用故意破坏条带的方法证明门禁仍有区分力，并报告这个用例修复前后的自身开销。归属方
-dev3，文件是 `tests/test_ui_docks.py`；不要把范围扩大到 `status_overlay.py` --
-除非最后证实缺陷出在生产绘制的路径里，那种情况要在报告中说明，而不是悄悄改掉。
+用故意破坏条带的方法证明门禁仍有区分力，并报告这个用例修复前后的自身开销。文件是
+`tests/test_ui_docks.py`；不要把范围扩大到 `status_overlay.py` -- 除非最后证实
+缺陷出在生产绘制的路径里，那种情况要在报告中说明，而不是悄悄改掉。
 
 ### 10.27 第 11 阶段已合并；审计结论与需求 1 的最后一个缺口已派发
 
@@ -1370,14 +1363,14 @@ dev1 当天交回了对 `c6651f1` 的只读最终审计，其结论并入如下�
 门禁，所以这个缺口是记账问题，不是证据问题。单一平台的证据风险依然成立，最终结论
 里还要重申这一点。
 
-派发(第 12 阶段，归属方 dev3，参照 36a3d8bd)：给用户需求 1 补上两个接线校验关
-卡。一个是拿一个携带 .atree 文件 URL 的合成拖放去驱动真实的 `dropEvent`，断言加
-载按文档化的状态启动，外加一个不支持后缀的反向用例；另一个是触发 `action_load`，
-给文件对话框打桩、让它返回一个真实资产路径，断言 `open_path` 收到了这个路径，外
-加一个取消用例：取消时不启动加载，也不会凭空报错。只改测试；只有接线确实坏了，才
-允许在 `atreeviewer/ui/main_window.py` 里做最小修复，并附上有区分力的反向证明。
-不许削弱，不许跳过；ui 预算与 45 s 档依然有约束力；ASCII 与 3.10 门禁依然有约束
-力。交付返回后，我负责验证、以 `--no-ff` 合并，然后才发布最终的逐需求结论。
+派发(第 12 阶段，参照 36a3d8bd)：给用户需求 1 补上两个接线校验关卡。一个是拿一个
+携带 .atree 文件 URL 的合成拖放去驱动真实的 `dropEvent`，断言加载按文档化的状态
+启动，外加一个不支持后缀的反向用例；另一个是触发 `action_load`，给文件对话框打
+桩、让它返回一个真实资产路径，断言 `open_path` 收到了这个路径，外加一个取消用
+例：取消时不启动加载，也不会凭空报错。只改测试；只有接线确实坏了，才允许在
+`atreeviewer/ui/main_window.py` 里做最小修复，并附上有区分力的反向证明。不许削
+弱，不许跳过；ui 预算与 45 s 档依然有约束力；ASCII 与 3.10 门禁依然有约束力。交
+付返回后，我负责验证、以 `--no-ff` 合并，然后才发布最终的逐需求结论。
 
 10.28 第 12 阶段 -- 两个加载入口都补上了接线测试，需求 1 的证据已经完备。dev3 交
 付了两个提交(`e35fef1`、`e0678b3`)，改动只落在 `tests/test_ui_docks.py`
@@ -6270,11 +6263,11 @@ docstring 写明存储顺序，并声明那里不许再加排序；`:1314-1322` 
 10.83 是缓解措施 -- 每条回复同时写明取值和槽位，一行旧记录因此能对照它出自的那个
 文件重新解读。
 
-**此前待办与现已闭合的事项。** `atreeviewer/core` 归 dev1 所有，
-`atreeviewer/cli` 归 dev4 所有（`docs/CONTRACT.md:15`、`:49`）；两处排序都已在合
-并后的代码库里消失，所以上面那段以"待代码落地"开头的文字，记录的是"谁拥有哪一半
-"，不是一个未结事项。`cli/_fallback.py` 的 `representations` 原先要求重排，如今
-在同一处写明存储顺序，标签也按存储的等级编号；`docs/CONTRACT.md:180` 说法相同。
+**此前待办与现已闭合的事项。** `atreeviewer/core` 与 `atreeviewer/cli` 各管一半
+（`docs/CONTRACT.md:15`、`:49`）；两处排序都已在合并后的代码库里消失，所以上面那
+段以"待代码落地"开头的文字，记录的是"谁拥有哪一半"，不是一个未结事项。
+`cli/_fallback.py` 的 `representations` 原先要求重排，如今在同一处写明存储顺序，
+标签也按存储的等级编号；`docs/CONTRACT.md:180` 说法相同。
 
 ## 10.80 最粗与最细按取值定义，只论体素行，并列另有裁决
 

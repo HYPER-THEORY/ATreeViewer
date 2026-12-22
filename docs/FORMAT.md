@@ -1153,11 +1153,11 @@ format 5 这一轮在这里改的是那份契约的一组*值*，不是它的词
    这一行也已经把这一点记成 `"part"` 变为 `"local"`。
 4. **A123** -- 句子 "`ELEMENT_SIZES` values are already v4 (`(1, 52, 76, ...)`
    at :99)"。定位符已经漂移（本分支上 fixture 的表位于
-   `tests/fixtures/synth_atree.py:228`，归属方为 dev8），而且这些值是十二个尺
-   寸，对应的布局已不存在。format 5 有十一个数组，元组
-   `(1, 52, 76, 4, 56, 12, 64, 12, 4, 20, 1)` 逐字等于 `kElementSizes`
-   （`AssemblyTreeResources.cpp:58-70`），也正是 section 3 打印的内容。载荷只有
-   一个属性流，所以 `mesh_attributes` 和 `voxel_attributes` 不在这个列表上。
+   `tests/fixtures/synth_atree.py:228`），而且这些值是十二个尺寸，对应的布局已不
+   存在。format 5 有十一个数组，元组 `(1, 52, 76, 4, 56, 12, 64, 12, 4, 20, 1)`
+   逐字等于 `kElementSizes` （`AssemblyTreeResources.cpp:58-70`），也正是
+   section 3 打印的内容。载荷只有一个属性流，所以 `mesh_attributes` 和
+   `voxel_attributes` 不在这个列表上。
 5. **W2 与 D17** -- 两张仍以 64 byte 的 `PackedCluster` 作标题的记录表。v5 的记
    录是 56 bytes 的 `PackedRepresentation`（`AssemblyTreeResources.h:82-105`）：
    选网格半边还是体素半边，看的是 `type` 字面量，不是标志；两个属性字段则指向同
@@ -1200,9 +1200,8 @@ format 5 这一轮在这里改的是那份契约的一组*值*，不是它的词
    （`AssemblyTreeResources.h:196-197`），而唯一的写入方也只是对这些范围做一次无
    条件 `|=`（`Encode/AssemblyTreeEncode.cpp:743-744`）。随附的四个文件掩码都是
    `0x3`、`num_materials` 都是 2，所以 10.88 的两半各自需要的都不是资产，而是一
-   个 fixture。fixture 归 dev8 所有；format 5 的属性数组如今就是 section 3 的那
-   十一个，所以 fixture 表必须删去两行和一个尺寸
-   （`tests/fixtures/synth_atree.py:ELEMENT_SIZES`）。
+   个 fixture。format 5 的属性数组如今就是 section 3 的那十一个，所以 fixture 表
+   必须删去两行和一个尺寸（`tests/fixtures/synth_atree.py:ELEMENT_SIZES`）。
 3. **文件尾部多余字节。** 10.88 已裁定，也已经落地：两侧都直接拒绝，消息里点明全
    部三个数值（`container.py:decompress_payload`、
    `cli/_fallback.py:_parse_payload`），同时如实写明了边界 -- 压缩尾部经

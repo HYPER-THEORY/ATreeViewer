@@ -318,7 +318,7 @@ cli/controller.py：
 cli/protocol.py：`COMMANDS` 的描述字符串与 `DEBUG_LAYERS` 由 B/D 条目负责；命令
 切分器里的局部变量 `parts`/`part` 是 P4，保持不变。
 
-cli/_fallback.py（这个文件归 dev6；名称必须与核心一致）：
+cli/_fallback.py（名称必须与核心一致）：
 
 | id | 旧 | 新 |
 | --- | --- | --- |
@@ -1203,8 +1203,7 @@ JSON 键 + 归档键 + 空间取值；**删除** = 符号删除 + 兼容读取�
 这些不是命名问题，而是本文档无法自行产出的输入，每一项都阻塞一个特定提交。
 
 1. **CONTRACT.md 中 NA-1..NA-5 的裁定编号**（Q4）。2.A A0 写明：契约只随裁定变
-   动，不随批量清扫变动。提交 3 要引用 3.3 中的五条断言，得先给它们编好号。归属
-   方：leader。
+   动，不随批量清扫变动。提交 3 要引用 3.3 中的五条断言，得先给它们编好号。
 2. **哪些 CONTRACT.md 行会变动** -- 这要在合并后的 main 上定案，而非由本文档决
    定。第 3 轮的清扫取走了全部 215 处需动作命中，它们落在那次清扫数出的 203 行
    上；G4 如今不再针对任何文档立案；10.79 处仍未决的是 dev4 的那一半，不是一个名
@@ -1212,12 +1211,11 @@ JSON 键 + 归档键 + 空间取值；**删除** = 符号删除 + 兼容读取�
 3. **B16 背后的 `describe` 键解读。** `representations` 已裁定。记录下来的解读是
    "the key names the section that lists representation rows"。如果 leader 的本
    意是 "plural because it holds a list"，B16 只留了一行逃生通道，改起来不费分
-   毫。归属方：leader，至多一句话。
+   毫，至多一句话。
 4. **排查报告最终会不会重命名。** `docs/v4_gaplist.md`（在 `93b3663` 上有 104 处
    命中）与 `docs/order_impact.md`（8 处）获准记为 `keep:forensic-report`：它们
    记录的是已退役的布局，改写会摧毁证据。团队若想为了一致性重命名它们，那是范围
-   变更、不是重命名，应当在门禁通过之后单独做一个提交。归属方：leader 会同
-   dev5/dev7。
+   变更、不是重命名，应当在门禁通过之后单独做一个提交。
 5. **`docs/FORMAT.md` 附录 C 的问题**归 dev8 与 leader，不在这里。本文档回答完附
    录 B（第 8 节）就到此为止。
 
