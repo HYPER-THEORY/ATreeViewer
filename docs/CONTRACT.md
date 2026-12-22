@@ -1,19 +1,18 @@
-# ATreeViewer shared contract
+# ATreeViewer 共享契约
 
-This file is the binding interface contract for all worktrees. Do not change a
-public name or signature here without coordinating with the project manager;
-additive changes are fine. All source files must be pure ASCII.
+本文件对所有 worktree 都具有约束力，是各方共同遵守的接口契约。这里的公开名称与签
+名不许改动；需要改动时，先找项目经理协调。允许纯追加的改动。源文件一律纯 ASCII，
+中文文档是例外，豁免范围见第 7 节。
 
-Record status: rulings below quote measurements taken during the adaptation waves, and
-some of those citations name paths that no longer exist. The `docs/review/` forensic tree
-(audit reports, probe scripts, bracket logs), `docs/order_impact.md` and `docs/v4_gaplist.md`
-were retired on 2026-12-14 and are readable in git at commit `c8ed955`; `tests/test_ui_app.py`
-was retired on 2026-12-15 because it started a fleet of independent GUI child processes, and
-its requirement evidence was re-pointed to the suites that survived. A citation of a retired
-path is a record of what was measured, not a claim that the file is present. See `README.md`
-section "Record status".
+记录状态：下文的裁定引用了适配波次期间的测量结果，其中一些路径现在已经不存在。排
+查快照 `docs/review/`（审计报告、探针脚本、方括号日志）与
+`docs/order_impact.md`、`docs/v4_gaplist.md` 已于 2026-12-14 退役，在 git 提交
+`c8ed955` 里仍然能读到；`tests/test_ui_app.py` 于 2026-12-15 退役，因为它会启动
+一批独立的 GUI 子进程，它对应的 requirement 证据已改为指向存留的测试套件。引用已
+退役的路径只是记录当时测了什么，并不表示这些文件现在还在。见 `README.md` 的
+“Record status”一节。
 
-## 1. Directory layout
+## 1. 目录结构
 
 ```
 ATreeViewer/
@@ -71,16 +70,16 @@ ATreeViewer/
   docs/                    ARCHITECTURE.md (dev1), FORMAT.md (dev1)
   pyproject.toml           dev4, single source of dependency truth
   requirements.txt         dev4
-  README.md                dev4, English, ASCII
+  README.md                dev4, Chinese, ASCII exempt
 ```
 
-No file at the repository root except `.gitignore`, `pyproject.toml`,
-`requirements.txt`, `README.md`, `AGENTS.md`.
+仓库根目录除 `.gitignore`、`pyproject.toml`、`requirements.txt`、`README.md`、
+`AGENTS.md` 之外不得有其他文件。
 
-## 2. Container facts (verified against assets/yoshino_cherry_01)
+## 2. 容器实况（已对照 assets/yoshino_cherry_01 核验）
 
-File starts with a 168-byte little-endian header, then the payload
-(LZ4 frame stream when flags bit 0 is set, otherwise raw bytes).
+文件开头是一个 168 字节的小端头部，后面接载荷：flags 的 bit 0 置位时，载荷是 LZ4
+frame 流，未置位时就是原始字节。
 
 ```
 offset 0   char[4]  magic 'ATRE'
@@ -108,73 +107,72 @@ offset 120 u32[11]  element count of each array, in the order below
 offset 164 u32      unused tail
 ```
 
-The payload starts at offset 168. The eleven counts end at 164 and the last four bytes are
-the builder's alignment pad: nothing reads them and this contract states no rule about their
-value. Both readers pin every offset above (`container.py`'s `HEADER_DTYPE` and
-`DOCUMENTED_OFFSETS`; `_fallback.py`'s `HEADER_SCALARS`).
+载荷从偏移 168 开始。十一个计数字段到偏移 164 结束，最后四个字节是构建器填的对齐
+填充：没有代码读它们，本契约也不规定它们的取值。上面每个偏移都由两个读取器硬性锁
+定： `container.py` 用 `HEADER_DTYPE` 和 `DOCUMENTED_OFFSETS`，`_fallback.py` 用
+`HEADER_SCALARS`。
 
-Payload arrays, concatenated in this order, material names first (widths: `ARRAY_ELEMENT_SIZES`):
+载荷数组按这个顺序拼接，材质名称在最前（宽度见 `ARRAY_ELEMENT_SIZES`）：
 
-| # | array | element size | layout |
+| # | 数组 | 元素大小 | 布局 |
 |---|-------|--------------|--------|
-| 0 | material_names | 1 | each name NUL terminated, blob padded with NUL to a multiple of 4 |
-| 1 | instances | 52 | f32[3][4] transform rows, f32 max_scale; no source index column (10.87) |
+| 0 | material_names | 1 | 每个名称以 NUL 结尾，整块用 NUL 补齐到 4 的倍数 |
+| 1 | instances | 52 | f32[3][4] 变换行，f32 max_scale；没有源索引列（10.87） |
 | 2 | nodes | 76 | f32[3] bounds_min, f32[3] bounds_max, f32[4] lod_sphere, f32 lod_error, f32 parent_lod_error, u32 mip_level, u32 child0, u32 child1, u32 instance_index, u32 mesh_representation_index, u32 voxel_index_offset, u32 voxel_index_count |
 | 3 | voxel_representation_indices | 4 | u32 |
 | 4 | representations | 56 | u32 type, f32 lod_error, u32 decode_info_index, u32 first_material_range, u32 num_material_ranges, u32 num_verts, u32 position_offset, u32 num_tris, u32 index_offset, u32 num_voxels, u32 brick_offset, u32 num_bricks, u32 attribute_offset, u32 attribute_stride |
 | 5 | material_ranges | 12 | u32 first_element, u32 num_elements, u32 material_index |
-| 6 | decode_infos | 64 | f32[4][2] uv_scale then f32[4][2] uv_bias |
-| 7 | mesh_positions | 12 | f32[3]; this count is a vertex count, not a float count |
+| 6 | decode_infos | 64 | 先 f32[4][2] uv_scale，再 f32[4][2] uv_bias |
+| 7 | mesh_positions | 12 | f32[3]；这个计数是顶点数，不是浮点数个数 |
 | 8 | mesh_indices | 4 | u32 |
 | 9 | bricks | 20 | u32[2] voxel_mask, u32[2] position_and_max, u32 vertex_offset |
-| 10 | attributes | 1 | one byte stream for both representation types, stride = 4 + 4*has_tangents + 4 + 4*num_tex_coords; this count is a byte count and the sum of rows * attribute_stride over the representation table equals it exactly |
+| 10 | attributes | 1 | 两种表示类型共用一条字节流，stride = 4 + 4*has_tangents + 4 + 4*num_tex_coords；这个计数是字节数，等于表示表各行 rows * attribute_stride 之和 |
 
-Attribute byte layout inside one vertex/voxel of the shared stream: normal (4 bytes:
-octahedral x, y, 2 pad), tangent (4 bytes: octahedral tangentX x/y, byte 0xFF when tangent.w >= 0
-else 0x00, 1 pad), color (4 bytes RGBA8, in every record whether or not `has_vertex_colors` is
-set -- that flag only says whether the bytes carry real data or the white the builder writes for
-an input without colors), then num_tex_coords UV sets of 2 x u16.
+共享流里，一个顶点或体素的属性字节这样排布：normal 占 4 字节（八面体 x、y，外加
+2 字节填充）；tangent 占 4 字节（八面体 tangentX 的 x/y，tangent.w >= 0 时这一字
+节写 0xFF，否则写 0x00，外加 1 字节填充）；color 占 4 字节 RGBA8，每条记录都带着
+这 4 字节，与 `has_vertex_colors` 是否置位无关 -- 这个标志只说明字节里装的是真实
+数据，还是构建器为无颜色的输入写入的白色；最后是 num_tex_coords 组 UV，每组 2 x
+u16。
 
-Brick unpack:
-- `voxel_mask = bitreverse32(mask[0]) << 32 | bitreverse32(mask[1])`, voxel bit
-  index is `x | y << 2 | z << 4`.
-- `position_and_max[0] = (blockMax.x-1) | (blockMax.y-1)<<2 | (blockMax.z-1)<<4
-  | (x<<6) | (y<<25)`, `position_and_max[1] = (y>>7) | (z<<12)`; x, y, z are
-  19-bit signed.
-- voxels of a brick are stored consecutively starting at `vertex_offset`, in
-  ascending mask bit order. `vertex_offset` counts vertices from the owning
-  representation's own first voxel rather than through the stream, so a voxel's byte
-  address is `attribute_offset + vertex_offset * attribute_stride`.
-- voxel center = (brick_position + voxel_index_xyz + 0.5) * representation.lod_error.
+砖块解包：
+- `voxel_mask = bitreverse32(mask[0]) << 32 | bitreverse32(mask[1])`，体素的位索
+  引是 `x | y << 2 | z << 4`。
+- `position_and_max[0] = (blockMax.x-1) | (blockMax.y-1)<<2 | (blockMax.z-1)<<4 | (x<<6) | (y<<25)`
+  ，`position_and_max[1] = (y>>7) | (z<<12)`；x、y、z 是 19 位有符号数。
+- 同一砖块内的各体素从 `vertex_offset` 开始连续存储，按掩码位升序。
+  `vertex_offset` 从所属表示的第一个体素开始数顶点，而不是沿整条流数，所以一个体
+  素的字节地址是 `attribute_offset + vertex_offset * attribute_stride`。
+- 体素中心 = (brick_position + voxel_index_xyz + 0.5) *
+  representation.lod_error。
 
-Representation semantics:
-- the row's `type` is `container.REPRESENTATION_TYPE_VOXEL` (1) for a voxel representation and
-  `container.REPRESENTATION_TYPE_MESH` (0) for a mesh one; the record carries no flag word.
-- mesh representation: positions are f32 local space, indices u32 local to the representation,
-  lod_error 0. One mesh representation per source mesh, shared by all its instances.
-- a leaf's voxel levels are local space; BVH node voxel representations are assembly space
-  proxies and must not get an instance transform.
-- node 0 is the root, nodes are DFS preorder, kInvalidIndex is 0xFFFFFFFF.
-- leaf node: child0/child1 are invalid, instance_index and mesh_representation_index are
-  valid, its voxel levels come from the owning leaf and are read through
-  voxel_index_offset/voxel_index_count.
-- internal node: instance_index and mesh_representation_index are invalid, its own voxel
-  representations are the proxy levels.
+表示语义：
+- 这一行的 `type`：体素表示取 `container.REPRESENTATION_TYPE_VOXEL`（1），网格表
+  示取 `container.REPRESENTATION_TYPE_MESH`（0）；记录本身不带标志字。
+- 网格表示：positions 是 f32 的局部空间坐标，indices 是 u32 且相对本表示计数，
+  lod_error 为 0。每个源网格对应一个网格表示，由这个网格的所有实例共用。
+- 叶节点的体素层级在局部空间；BVH 节点的体素表示是装配空间的代理，不得再叠加实例
+  变换。
+- 节点 0 是根，节点按 DFS 前序排列，kInvalidIndex 为 0xFFFFFFFF。
+- 叶节点：child0/child1 无效，instance_index 与 mesh_representation_index 有效；
+  体素层级取自所属叶节点，按 voxel_index_offset/voxel_index_count 读取。
+- 内部节点：instance_index 与 mesh_representation_index 无效，自己的体素表示就是
+  代理层级。
 
-Measured facts for the shipped assets, re-read off the four headers on 2026-12-20:  container 2,
-format 5, flags 1, num_tex_coords 1, has_tangents 0, has_vertex_colors 0, normal_bits 8, uv_bits 16,
-num_rays 64, voxel_ndf 1, separable 0, voxel_opacity 0, normal_precision -1,
-voxel_materials_mask 3, 2 materials per file (`/Tree_.../Materials/TwoSided_Material` and
-`/Tree_.../Materials/Tileable_Material`), Y is the up axis, D = 146 instances / 296 nodes /
-167 representations, C = 618 / 1240 / 639, B = 787 / 1579 / 837, A = 1181 / 2367 / 1231.  Every one
-of the four carries one shared attribute stream whose byte count is the sum of rows *
-attribute_stride over its representation table, and one `attribute_stride` of 12 on every row.
-Because the shipped assets carry no tangents, no vertex colors and only UV0, the
-tangent, vertex color, UV1..UV3 and multi-material code paths must be covered by
-`tests/fixtures/synth_atree.py`, which writes a valid file through the same
-layout using uncompressed payload or lz4 if importable.
+已发布资产的实测值，2026-12-20 从四个文件的头部重新读出：container 2、format 5、
+flags 1、num_tex_coords 1、has_tangents 0、has_vertex_colors 0、normal_bits 8、
+uv_bits 16、num_rays 64、voxel_ndf 1、separable 0、voxel_opacity 0、
+normal_precision -1、voxel_materials_mask 3，每个文件 2 个材质
+（`/Tree_.../Materials/TwoSided_Material` 与
+`/Tree_.../Materials/Tileable_Material`），Y 是上轴，D = 146 instances / 296
+nodes / 167 representations，C = 618 / 1240 / 639，B = 787 / 1579 / 837，A =
+1181 / 2367 / 1231。四个文件各带一条共享属性流，每条流的字节数等于该文件表示表各
+行 rows * attribute_stride 之和，且每行的 `attribute_stride` 都是 12。已发布的资
+产没有切线、没有顶点颜色，也只有 UV0，所以切线、顶点颜色、UV1..UV3 与多材质的代
+码路径，必须由 `tests/fixtures/synth_atree.py` 覆盖：这个脚本按同一布局写出一个
+有效文件，载荷不压缩，lz4 可导入时就压缩。
 
-## 3. core public API (dev1)
+## 3. core 公开 API（dev1）
 
 ```python
 AtreeResource.load(path: str | Path) -> AtreeResource     # raises AtreeFormatError
@@ -231,9 +229,10 @@ class Geometry:
     bounds: np.ndarray           # (2,3) float32 min,max
 ```
 
-`decode.py` must expose `octahedron_decode_xy(x, y, bits) -> (N,3) float32` and
-`unpack_brick(mask0, mask1, pm0, pm1) -> (origin(3,) int32, block_max(3,) int32,
-voxel_offsets (K,3) uint8)` and be usable on numpy batches, not only scalars.
+`decode.py` 必须导出两个函数：
+`octahedron_decode_xy(x, y, bits) -> (N,3) float32` 和
+`unpack_brick(mask0, mask1, pm0, pm1) -> (origin(3,) int32, block_max(3,) int32, voxel_offsets (K,3) uint8)`
+。两个函数都要能直接处理 numpy 批量数据，不能只支持标量。
 
 ```python
 @dataclass
@@ -258,29 +257,25 @@ class MaterialTable:
     def load(self, path: str) -> None
 ```
 
-Map kinds are the strings in `materials.MAP_KINDS`; any other spelling is an
-`AtreeFormatError`. `"bc"` is a CLI slot label only, resolved to
-`MAP_BASE_COLOR` before it reaches the table.
+贴图类型只能取 `materials.MAP_KINDS` 里的字符串，写成别的拼法就抛
+`AtreeFormatError`。`"bc"` 只是 CLI 上的槽位标签，存进表之前会先解析成
+`MAP_BASE_COLOR`。
 
-Map conventions: base color map RGB is color and A is opacity; normal map RG is
-the normal XY in `-1..1`, Z is reconstructed as `sqrt(saturate(1 - x*x - y*y))`,
-BA is ignored. A missing map degrades to a constant white base color and to
-vertex normals, it is never an error.
+贴图约定：基础色贴图的 RGB 是颜色，A 是不透明度；法线贴图的 RG 存放法线 XY，取值
+在 `-1..1` 之内，Z 用 `sqrt(saturate(1 - x*x - y*y))` 重建，BA 忽略。缺少贴图时
+会退化成恒定的白色基础色和顶点法线，任何时候都不算错误。
 
-`load` refuses a header or index table the payload cannot satisfy, each with an
-`AtreeFormatError` that names the row and the limit: `normal_bits` outside
-`1..8`, because the octahedral pair is two single bytes; `uv_bits` other than 16,
-because a UV pair is two u16; a `flags` bit outside `FLAG_KNOWN_BITS`, because an
-unknown flag is a format this reader has no rules for; a `decode_info_index` past
-the decode info row count; a per-representation `attribute_stride` that disagrees with
-the header stride it is supposed to inherit; a voxel attribute block that does not
-start on a stride boundary; and a brick whose `vertex_offset` does not equal the
-previous brick's offset plus its own voxel count, which is the tiling the
-attribute stream depends on. Out of range node, representation and material range indices
-are stated the same way rather than reaching numpy's negative wrap or a bare
-`IndexError`.
+`load` 只要发现头部或索引表和载荷对不上就拒绝加载，每种情况都抛
+`AtreeFormatError`，报错里写出行数与上限。拒绝的情况包括：`normal_bits` 超出
+`1..8` -- 八面体对是两个单字节；`uv_bits` 不是 16 -- 一对 UV 是两个 u16；
+`flags` 里有 `FLAG_KNOWN_BITS` 之外的位 -- 本读取器没有处理未知标志的规则；
+`decode_info_index` 越过 decode info 的行数；某个表示的 `attribute_stride` 和它
+本应继承的头部步长不符；体素属性块没有落在步长边界上；某个砖块的 `vertex_offset`
+不等于前一个砖块的偏移加上前者的体素数 -- 属性流依赖的正是这种平铺。节点、表示
+和材质范围的索引越界时照样明确报错，既不会退化成 numpy 的负索引回绕，也不会只抛
+出一个不带说明的 `IndexError`。
 
-## 4. render public API (dev2)
+## 4. render 公开 API（dev2）
 
 ```python
 VisChannel: str constants in channels.py, in dropdown order and with the same
@@ -335,77 +330,68 @@ renderer.py
       representation_index: int
 ```
 
-Background is a sky/ground ramp anchored to the world rather than to the screen: the
-colour far above the horizon is `#bdc3c7` and far below it is `#2c3e50`. A level
-camera (world up straight up the screen, no pitch) reads as the historical vertical
-gradient, `#bdc3c7` on the top row to `#2c3e50` on the bottom; pitching the camera
-slides that band up or down the frame and rolling it tilts the band, so looking far
-enough down fills the view with ground and looking up with sky. The exact bytes are
-pinned at the documented level pose; section 10.35 records the as-built band model
-and its formula.
+背景是一条从天空到地面的渐变，锚定在世界里而不是屏幕里：地平线以上的远处显示
+`#bdc3c7`，地平线以下的远处显示 `#2c3e50`。相机水平朝向时（世界 up 方向正对屏幕
+上方、没有俯仰），看到的就是以往那条竖直渐变，顶行 `#bdc3c7`、底行 `#2c3e50`；俯
+仰会让色带在画面里上下移动，翻滚会让色带倾斜，所以朝下俯得足够深就全是地面，朝上
+仰得足够高就全是天空。这几个确切的字节是针对文档里记录的那个水平姿态锁定的；实际
+建成的色带模型和它的公式记在 section 10.35。
 
-Channel semantics that are fixed by the decisions round:
-- Channels are mutually exclusive, `vertex_normal` is the default; no channel
-  stacking. (`shade` was the default until requirement 3.3 deleted it: with a real
-  shading model an albedo pass and a `base_color` pass are the same picture twice.)
-- Alpha clip (default 0.333) applies **only** to the six material channels, and only
-  where a shading model produces an opacity: the standard model honours it, the two
-  Megaplant ports write opacity 1 like the reference materials do. `vertex_normal`,
-  `vertex_tangent`, `vertex_color`, `uv0..uv3` and `material_id` must ignore clipping
-  so they stay fully visible.
-- UV channels: `r = uv.x`, `g = uv.y`, `b = 0`, multiplied by a checkerboard
-  derived from `fract(uv * k)` with `k` a named constant, so overlapping and
-  stretched UV regions are visible. UV1..UV3 use the same formula. (`b = 0` holds
-  only for a coordinate inside [0, 1]; 10.71 below makes the lane a clipping flag,
-  because an eight bit ramp cannot show `u` past 1.0.)
-- `vertex_color` has a sub-mode set through `set_vertex_color_mode`: `raw` shows
-  the stored RGBA as is, `semantic` treats `a` as the NDF anisotropy of the
-  voxel builder and shows it separately from the color.
-- LOD is fully manual: whatever representation the UI picked is drawn, and a pick with no
-  argument restores the node's own default (10.77 below). The
-  renderer must not cull by `lod_error`; the field stays in the uniform only for
-  a future automatic pass.
+下面是决策那一轮定下的通道语义：
+- 通道互斥，`vertex_normal` 是默认值，通道之间不做叠加。（`shade` 原本是默认值，
+  后来 requirement 3.3 把它删了：真有了着色模型之后，albedo 通道和 `base_color`
+  通道画的本来就是同一幅画面，各画一遍只是重复。）
+- Alpha clip（默认 0.333）**只**作用于六个材质通道，也只有着色模型写出不透明度的
+  地方才生效：标准模型按这个值处理，两个 Megaplant 移植版像参考材质那样，把不透
+  明度直接写成 1。`vertex_normal`、`vertex_tangent`、`vertex_color`、`uv0..uv3`
+  和 `material_id` 必须不受裁剪影响，始终保持完全可见。
+- UV 通道：先取 `r = uv.x`、`g = uv.y`、`b = 0`，再乘上 `fract(uv * k)` 算出的棋
+  盘格（`k` 是具名常量），重叠或被拉伸过的 UV 区域就一眼能看出来。UV1..UV3 用同
+  一条公式。（`b = 0` 只对落在 [0, 1] 内的坐标成立；下文 10.71 会让这个通道兼作
+  裁剪标志，因为八位渐变显示不了超过 1.0 的 `u`。）
+- `vertex_color` 另有一个子模式，用 `set_vertex_color_mode` 选择：`raw` 原样显示
+  存下来的 RGBA；`semantic` 把 `a` 当作体素构建器的 NDF 各向异性，和颜色分开显
+  示。
+- LOD（细节层次）完全手动：UI 选中哪个表示就画哪个，不带参数的选定会退回节点自己
+  的默认值（下文 10.77）。渲染器不得依据 `lod_error` 做剔除；这个字段留在
+  uniform 里，只是为将来的自动渲染预留。
 
-Voxel rendering has two switchable backends behind `set_voxel_backend`. The name
-of the first one is the rasterizer that runs it, not the shape it draws: both
-backends draw boxes, so calling one of them `boxes` said nothing.
-- `hardware`, the default: box expansion per occupied voxel through the standard
-  triangle pipeline, one instanced draw per representation, isolated in
-  `voxel_boxes(geo) -> positions, indices` in `render/voxel.py`.
-- `compute`: the middle tier Nanite analogue in `render/voxel_compute.py`, a
-  compute pass that writes voxels into screen cells with a color and depth cell
-  buffer, plus basic representation level culling and an indirect draw. No four layer
-  depth buffer, no HZB occlusion, no stencil tricks. Both backends must produce
-  the same set of visible channels.
+体素渲染用 `set_voxel_backend` 在两个后端之间切换。第一个后端的名字指的是执行它
+的光栅器，而不是它画出的形状：两个后端都画盒子，把其中一个叫作 `boxes` 等于什么
+都没说。
+- `hardware`，默认值：每个占用体素都通过标准三角管线展开成盒子，每个表示做一次实
+  例化绘制；这段逻辑单独放在 `render/voxel.py` 的
+  `voxel_boxes(geo) -> positions, indices` 里。
+- `compute`：`render/voxel_compute.py` 里的中间层，对标的是 Nanite -- 一次计算遍
+  历把体素写进屏幕单元，配颜色与深度单元缓冲，再加上基本的表示层级剔除和一次间接
+  绘制。这一层没有四层深度缓冲，没有 HZB 遮挡，也没有模板技巧。两个后端必须给出
+  相同的可见通道集合。
 
-The other axis of the voxel path is `set_voxel_granularity`, and it is a question about
-the asset rather than about the rasterizer (ruling 10.67): what does one drawn box stand
-for?
-- `voxel`, the default: one occupied cell. Its box is the cubic cell of side
-  `Geometry.voxel_size` centred on the decoded position.
-- `voxel_brick`: one stored `PackedBrick` at the range the file gives it,
-  `brick_origin .. brick_origin + brick_extent` per axis. The box is therefore not cubic, and it is the range
-  the mask implies rather than a box fitted by the viewer: 10.67 measured `block_max` equal to the highest
-  occupied offset plus one on every brick of two assets, so the box starts at the brick's lowest cell and stops
-  one past its highest. Cells inside that range which the brick does not occupy are still covered, because the
-  box is not shrunk. Its colour, normal and uv are the mean of the cells inside it, because one draw element can
-  carry only one of each.
+体素路径还有另一条轴 `set_voxel_granularity`，这条轴针对的是资产本身，而不是光栅
+器（ruling 10.67）：画出来的一个盒子代表什么？
+- `voxel`，默认值：一个盒子代表一个占用单元。这个盒子是以解码位置为中心、边长为
+  `Geometry.voxel_size` 的立方体。
+- `voxel_brick`：一个盒子对应文件里存下的一个 `PackedBrick`，范围由文件给定，每
+  轴都是 `brick_origin .. brick_origin + brick_extent`。于是盒子不再是立方体，取
+  的是掩码隐含的范围，而不是查看器自己拟合出的盒子：10.67 在两个资产的每个砖块上
+  都实测到 `block_max` 等于最高占用偏移加一，所以盒子从砖块最低的单元开始，到最
+  高单元再往后一格为止。盒子不会缩小，范围内的单元哪怕砖块没有占用，也照样被覆
+  盖。盒子的颜色、法线和 uv 取盒内各单元的均值，因为一个绘制元素每样只能带一个
+  值。
 
-Both backends draw both units, and a box is a box either way: eight vertices, twelve
-triangles, one `element_material` row per box, so nothing downstream divides twice.
+两个后端都画两种单元，而且不管走哪条路，盒子都是盒子：每个盒子八个顶点、十二个三
+角形、一行 `element_material`，所以下游没有一处会除以两次。
 
-The viewport also draws an optional debug overlay through `set_debug_layers`,
-layered line and point geometry for the BVH box, the LOD sphere, per representation
-bounds, mip level labels and the currently selected nodes; it must not depend on
-the voxel backend in use, nor on the voxel granularity -- `voxel_grid_hint` draws
-the file's own cell lattice at `Geometry.voxel_size` in either unit (10.67).
+视口还可以用 `set_debug_layers` 打开一层可选的调试叠加层，内容是 BVH 盒子、LOD
+球、每个表示的包围盒、mip 层级标签，还有当前选中的节点 -- 一套分层的线与点几何；
+叠加层不得依赖当前用的是哪个体素后端，也不得依赖体素粒度 -- `voxel_grid_hint` 在
+两种单元下都按 `Geometry.voxel_size` 画出文件自身的单元晶格（10.67）。
 
-Mesh path uses indexed triangles with `uint32` indices. Everything the renderer
-needs is uniform/storage-buffer driven; no dependency on Qt, and `offscreen.py`
-must render into a texture and return a `(H,W,4) uint8` numpy array without any
-window.
+网格路径使用索引三角形，索引类型是 `uint32`。渲染器需要的一切都由
+uniform/storage buffer 驱动，渲染器本身也不依赖 Qt。`offscreen.py` 必须能在不开
+任何窗口的情况下渲染进一张纹理，返回一个 `(H,W,4) uint8` 的 numpy 数组。
 
-## 5. ui public API (dev3)
+## 5. ui 公开 API（dev3）
 
 ```python
 class MainWindow(QMainWindow):
@@ -420,116 +406,106 @@ class MainWindow(QMainWindow):
     selected_nodes: list[int]
 ```
 
-Selection model rules (ruling 10.36 replaced the graph with an outliner; ruling
-10.42 separates selecting from drawing and takes the row back to what a row has to say):
-- The Hierarchy tab is a `QTreeView` -- `HierarchyOutlineTab`, `HierarchyOutline` and
-  `HierarchyOutlineModel` in `atreeviewer/ui/hierarchy_outline.py` -- with one row per BVH
-  node, node 0 as root, and a row carrying the fold triangle, the draw toggle, the name and
-  the subtree node count. Nothing else: the material tag, the representation badge and the
-  triangle/voxel counts live in the row tooltip and the row menu, because a line that shows
-  six things per node makes the name the least readable one of them.
-- `row_zones(rect, depth)` is the only row layout function and answers four zones --
-  `branch`, `eye`, `name`, `count` -- that the delegate paints from and
-  `HierarchyOutline.zone_at` hit tests against. A squeezed row gives up the count before it
-  gives up the name.
-- Left click selects one row, Ctrl toggles, Shift extends the range. Double click expands or
-  collapses the branch. Alt+click selects the rows of the subtree that share one mip -- the
-  same distance above the leaves, ruling 10.43 -- defaulting to the finest band that fits the
-  ceiling, and Ctrl+Insert is the keyboard form of the same ask.
-- Selecting never changes what is drawn and never moves the camera. The draw set is its own
-  state and the controller owns it: a row's eye toggle flips one node (with Alt, the whole
-  branch), the toolbar's draw / undraw / all / clear act on the selection, Space does the
-  same for the current row, and the CLI says `node drawn | draw <n...> [subtree] | undraw
-  <n...> [subtree] | toggle <n...> [subtree] | draw all | draw none`. A load leaves it empty.
-- An undrawn node is not dimmed. It reads, selects and searches like any other row and shows
-  a closed eye; the toggle is the only state glyph on the row, so a row answers one question
-  per mark.
-- Both marks are painted by the program, never `image:` icons (ruling 10.32), and both are
-  congruent between their two states: the fold triangle is one triangle drawn in two directions --
-  `paint_arrow` and `paint_right_arrow` share the path with its axes turned -- and the eye is
-  two shapes rather than one shape with a line across it, nothing above the lid seam while the
-  node is off the frame. Ruling 10.44 fixes the measures and 10.47 gives the triangle its three
-  equal sides: `FOLD_STEP` 2 bounds how many rows may share a width, `FOLD_SPAN` 5 is half of the
-  widest base, and `FOLD_RISE` is `sqrt(3) / 2`, which is how tall that base makes the mark.
-  Ruling 10.46 turns both fills into anti-aliased paths, so every *shape* rule above still holds
-  and 10.44's exact pixel counts became coverage bounds.  Ruling 10.48 settles the last of it: the
-  closed eye is *one* lid drawn with the open eye's own pen, so the two states differ in what they
-  draw and never in how thickly -- neither a fused band of two nor a second line under the first.
-- A mark is drawn in an ink its own surface is not (ruling 10.47). A selected row is filled with
-  the accent, so its fold triangle and its eye take `fg_on_accent`; an unpicked row takes
-  `fg_dim` and `fg`. The triangle used to take the accent on a selected row, which is the row's
-  own background, and the control that folds a branch disappeared the moment the row was picked.
-- Every label a person reads is written by one function, `theme.title_case` or its underscore
-  eating sibling `theme.option_label` (ruling 10.46): `Find in the Outliner`, `Vertex Normal`,
-  `BVH Box`, `Load atree...`. What an entry *is* stays an id -- `QAction.data()`,
-  `addItem(label, userData)`, `currentData()` -- and the CLI, the protocol and the controller route
-  on the id and never on the label. A reported sentence is not a label and keeps its own case.
-- The camera ask is always explicit -- Enter, the row menu, the toolbar's locate action, or
-  `camera focus` -- and the viewport flies `FLY_STEPS` frames to the box instead of writing
-  the camera once.
-- The representation choice is a submenu of the row's context menu. There is no separate
-  popup widget and no `setIndexWidget`, and no 18 px badge to miss by a pixel.
-- Selection state is still a map `node -> RepresentationId`; every pair is visible
-  independently and is sent to the renderer as one RenderItem.
-- A selection larger than `MAX_SELECT_DEFAULT` (256) is narrowed to one mip band and the
-  status line names which band it took, how many rows that band holds, and the ceiling. Silent
-  truncation reads as a broken shortcut. The ceiling gates the selection only; the draw set is
-  bounded by what the user asks for.
+选择模型规则（ruling 10.36 用大纲视图取代了图；ruling 10.42 把选择与绘制分离，让
+每一行只承载这一行该有的信息）：
+- Hierarchy 标签页是一个 `QTreeView` -- 具体是
+  `atreeviewer/ui/hierarchy_outline.py` 里的 `HierarchyOutlineTab`、
+  `HierarchyOutline` 和 `HierarchyOutlineModel` -- 每个 BVH 节点占一行，节点 0
+  为根。一行上有折叠三角、绘制开关、名称和子树节点数，别无其他：材质标签、表示徽
+  章、三角形/体素计数都收进了行工具提示和行菜单，因为六样东西挤在一行里，最难读
+  的就是名称。
+- `row_zones(rect, depth)` 是唯一的行布局函数，给出 `branch`、`eye`、`name`、
+  `count` 四个区域；委托按这份划分绘制，`HierarchyOutline.zone_at` 也按它做命中
+  测试。一行被挤窄时，宁可舍弃计数，也不舍弃名称。
+- 左键单击选中一行，Ctrl 切换选中，Shift 扩展范围；双击展开或折叠这一分支。Alt+
+  单击选中子树里处于同一 mip 的行 -- 即距叶节点同样远的那一档，ruling 10.43 --
+  默认在装得进上限的档位里取最精细的一档；Ctrl+Insert 是同一请求的键盘形式。
+- 选择从不改变绘制内容，也从不移动相机。绘制集合是一份独立状态，由控制器持有：行
+  上的眼睛开关切换一个节点（配合 Alt 就切换整个分支），工具栏的 draw / undraw /
+  all / clear 作用于选择，Space 对当前行做同样的事，CLI 则写作
+  `node drawn | draw <n...> [subtree] | undraw <n...> [subtree] | toggle <n...> [subtree] | draw all | draw none`
+  。每次加载之后，绘制集合都是空的。
+- 未绘制的节点不会变暗，和其他行一样可读、可选中、可搜索，同时显示一只闭着的眼
+  睛；眼睛开关是行上唯一的状态字形，所以行上的每个标记只传达一件事。
+- 两个标记都由程序绘制，绝不用 `image:` 图标（ruling 10.32），而且每个标记的两个
+  状态彼此全等：折叠三角就是同一个三角形沿两个方向画 -- `paint_arrow` 和
+  `paint_right_arrow` 共用同一条路径，只是转轴不同 -- 眼睛则是两个形状，不是一个
+  形状加一条穿过的横线；节点不在画面里时，睑缝之上没有任何东西。Ruling 10.44 定
+  了尺寸，10.47 给出三角形的三条等边：`FOLD_STEP` 2 限定多少行可以共用一个宽度，
+  `FOLD_SPAN` 5 是最宽底边的一半，`FOLD_RISE` 取 `sqrt(3) / 2`，也就是这条底边
+  折算出的标记高度。Ruling 10.46 把两处填充换成抗锯齿路径，因此上面每条*形状* 规
+  则依然成立，而 10.44 的精确像素计数变成了覆盖率的上下界。Ruling 10.48 定了最后
+  一件事：闭着的眼睛是 *一*片眼睑，用睁开那只眼睛自己的笔画出，所以两个状态的差
+  别只在画什么，绝不在画多粗 -- 既不是两片融合成的带，也不是第一条之下再画一条
+  线。
+- 标记的墨色必须不同于所在表面本身的墨色（ruling 10.47）。选中的行铺强调色，这一
+  行的折叠三角和眼睛取 `fg_on_accent`；没选中的行取 `fg_dim` 和 `fg`。以前，折叠
+  三角在选中的行上也取强调色，而强调色正是这一行自己的背景色，于是折叠分支的控件
+  在选中那一刻就消失了。
+- 使用者看到的每个标签都由一个函数写出，即 `theme.title_case`，或它的同族
+  `theme.option_label` -- 后者会把下划线吃掉（ruling 10.46）：
+  `Find in the Outliner`、`Vertex Normal`、`BVH Box`、`Load atree...`。一个条目*
+  是什么*仍然由 id 表示 -- `QAction.data()`、`addItem(label, userData)`、
+  `currentData()` -- CLI、协议和控制器都按 id 路由，绝不按标签路由。对外报告的那
+  句话不是标签，保持自己的大小写。
+- 相机请求始终要显式发起 -- Enter、行菜单、工具栏的定位动作或 `camera focus` --
+  视口分 `FLY_STEPS` 帧飞到那个盒子，而不是一次性改写相机。
+- 表示的选择放在行上下文菜单的一个子菜单里。没有单独的弹出控件，没有
+  `setIndexWidget`，也没有那种差一像素就点不中的 18 px 徽章。
+- 选择状态仍是一张 `node -> RepresentationId` 映射；每一对各自可见，各作为一个
+  RenderItem 送往渲染器。
+- 选择一旦超过 `MAX_SELECT_DEFAULT`（256），就收窄到一个 mip 档，状态行说明取了
+  哪一档、这档容纳多少行、上限是多少。悄悄截断会让使用者以为快捷键坏了。上限只约
+  束选择；绘制集合的边界由用户的请求决定。
 
-Input bindings, per tab:
-- Outline: wheel scrolls the list, Ctrl+wheel sets the row font size (9 to 22 px), and there
-  is no view zoom to lose the tree in. Keys: Space toggles the current row on the frame,
-  Shift+Space the branch, Enter flies to it, Ctrl+A selects the filtered rows, Ctrl+F puts the
-  keyboard in the search field, Alt+Left/Right fold and unfold without moving the cursor.
-- The outliner's commands are also menu items, under `Hierarchy`, and each one calls the same
-  panel method its button calls: Find `Ctrl+F`, Focus the outliner `Ctrl+Alt+H`, Draw the
-  selection `Ctrl+D`, Undraw the selection `Ctrl+Shift+D`, Draw the whole asset `Ctrl+Alt+D`, Clear
-  the frame `Ctrl+Alt+X`, Fly to the selection `Ctrl+Alt+F`.
-- Material editor: the wheel scrolls the property list, edits nothing in it and focuses nothing in
-  it.  A field or a dropdown the pointer merely passes over keeps its value and keeps the cursor
-  where it was (10.53); the arrows, the popup, the buttons and the keyboard are the ways in.
-- Viewport: wheel dollies, middle drag pans the camera target, left drag orbits.
-- Right click opens a context menu; `Alt` + left drag is a pan fallback.
-- Viewport starts fitted to the asset bounds with up `+Y`, target at the bounds
-  center and distance equal to the bounds diagonal times 1.7.
-- The clip range belongs to the camera, not to the pose that framed it: every frame
-  re-derives `near`/`far` from the live eye to asset bounds sphere through
-  `render.camera_util.depth_range`, so a wheel can dolly out as far as the user turns it
-  without the model falling behind a far plane nobody moved (section 10.51).
+各标签页的按键绑定：
+- 大纲：滚轮滚动列表，Ctrl+滚轮设置行字号（9 到 22 px），也没有会让人丢失树视图
+  的视图缩放。按键：Space 切换当前行是否上画面，Shift+Space 切换分支，Enter 飞向
+  这一行，Ctrl+A 选中过滤后的行，Ctrl+F 把键盘交给搜索框，Alt+Left/Right 折叠与
+  展开，不移动光标。
+- 大纲视图的命令同时也是菜单项，摆在 `Hierarchy` 之下，每个菜单项调用的面板方法
+  与对应按钮相同：查找 `Ctrl+F`，聚焦大纲视图 `Ctrl+Alt+H`，绘制所选 `Ctrl+D`，
+  取消绘制所选 `Ctrl+Shift+D`，绘制整个资产 `Ctrl+Alt+D`，清空画面
+  `Ctrl+Alt+X`，飞向所选 `Ctrl+Alt+F`。
+- 材质编辑器：滚轮滚动属性列表，不改任何内容，也不把焦点移到任何控件上。指针只是
+  掠过时，输入框或下拉框都保持原值，光标留在原处（10.53）；调整箭头、弹出面板、
+  按钮和键盘才是可用的入口。
+- 视口：滚轮推拉，中键拖拽平移相机目标点，左键拖拽环绕。
+- 右键打开上下文菜单；`Alt` + 左键拖拽是平移的备用方式。
+- 视口初始会按资产包围盒取景适配，up 为 `+Y`，目标点在包围盒中心，距离等于包围盒
+  对角线乘以 1.7。
+- 裁剪范围属于相机，不属于当初取景的那个姿态：每一帧都会调用
+  `render.camera_util.depth_range`，从当前视点位置到资产包围球重新推导出 `near`/
+  `far`。所以用户滚多远，镜头就能拉多远，模型不会落到那个始终没被改动的远平面之
+  后（section 10.51）。
 
-Default arrangement (ruling 10.42): the viewport owns the left dock area and the outliner and
-the material editor share the right one as a single tabbed group with the outliner raised. A
-dock's own close button hides it -- the panel keeps its search text, folds and selection, and
-the View menu puts it back -- while `Ctrl+W` and the CLI's `tab hide`/`tab show` stay the
-paths that release a rendercanvas (section 9.2).
+默认布局（ruling 10.42）：视口占据左侧停靠区，大纲视图和材质编辑器共用右侧停靠
+区、组成一个标签组，大纲视图标签在最前。停靠面板自带的关闭按钮只是隐藏面板 -- 面
+板保留搜索文本、折叠状态和选择，从 View 菜单可以重新调出面板 -- 而 `Ctrl+W` 和
+CLI 的 `tab hide`/`tab show` 仍是释放 rendercanvas 的路径（section 9.2）。
 
-Rendering control rules:
-- One `.atree` per window; loading a new file replaces the current resource and
-  keeps the dock layout.
-- Load runs on a background thread. The outline may be built as soon as nodes and
-  instances are known, representation geometry decodes lazily on selection, and the UI
-  reports a loading state instead of blocking.
-- Frame requests stop 400 ms after the last change of camera, selection,
-  channel, material or size. A menu switch forces continuous rendering, and the
-  overlay reports the idle state so a test can assert the stop.
-- The overlay shows `last_frame_ms`, which is CPU wall clock around submit, and
-  the active channel name.
-- The overlay exposes the voxel backend switch and the debug layer toggles from
-  section 4.  The `raw` / `semantic` vertex color sub-mode is a Render menu entry
-  rather than HUD content: the corner panel pins `vertex_color` to `semantic` so a
-  frame is never shown in a lane nobody asked for, and the menu reads the accepted
-  names from the controller (`color_modes`), not from the viewport's control block.
+渲染控制规则：
+- 每个窗口一个 `.atree`；加载新文件会替换当前资源并保留停靠布局。
+- 加载在后台线程上运行。节点和实例的信息一到位就能构建大纲，表示的几何到选中时才
+  惰性解码，UI 持续报告加载中状态，不阻塞。
+- 相机、选择、通道、材质或尺寸最后一次变更后满 400 ms，帧请求就停止。菜单切换会
+  强制连续渲染，叠加层报告空闲状态，好让测试断言这一停止。
+- 叠加层显示 `last_frame_ms`（提交前后的 CPU 实际耗时）和当前通道名。
+- 叠加层提供 section 4 的体素后端开关和调试层开关。`raw` / `semantic` 顶点颜色子
+  模式是 Render 菜单里的一项，不进 HUD：角落面板把 `vertex_color` 锁在
+  `semantic`，画面因此绝不会显示成使用者没有选的那条通道；菜单从控制器
+  （`color_modes`）读取可接受的名字，而不是从视口的控件块读取。
 
-Qt must be importable with `QT_QPA_PLATFORM=offscreen`, and all widgets must be
-constructible without a loaded asset.
+Qt 必须能在 `QT_QPA_PLATFORM=offscreen` 下导入，所有控件也必须能在没有加载任何资
+产时构造出来。
 
-## 6. CLI protocol (dev4)
+## 6. CLI protocol (dev4) -- CLI 协议
 
-`python -m atreeviewer.cli --json-stdio` reads one command per line from stdin,
-writes one JSON object per line to stdout. `--command "text"` runs one command
-and exits. `python -m atreeviewer --load FILE` starts the GUI with a file.
+`python -m atreeviewer.cli --json-stdio` 从 stdin 每行读一条命令，向 stdout 每行
+写一个 JSON 对象。`--command "text"` 运行一条命令后退出。
+`python -m atreeviewer --load FILE` 带一个文件启动 GUI。
 
-Grammar (case sensitive, whitespace separated, quoted strings allowed):
+语法（区分大小写，以空白分隔，允许带引号的字符串）：
 
 ```
 ping
@@ -567,108 +543,101 @@ stats
 quit
 ```
 
-Reply envelope, always on stdout, exactly one line:
+应答外层结构（envelope）始终写在 stdout 上，恰好一行：
 
 ```json
 {"ok": true, "cmd": "load", "data": {}, "ms": 12.3, "err": ""}
 ```
 
-`ok` is false when the command failed, then `err` is a single line ASCII
-message. Any output that is not part of the envelope goes to stderr.
+命令失败时 `ok` 为 false，`err` 是一行 ASCII 消息。不属于外层结构的输出，一律送
+往 stderr。
 
-The envelope is strict JSON: it carries no `NaN` and no `Infinity`, because neither
-word exists in JSON and a line that holds one is not parseable outside Python.
-A number a command asks for is a finite number: `nan`, `inf`, `-inf` and
-`infinity` are refused at the argument, since the orbit camera adds what it is
-given and a value that enters session state leaves only when the session is
-rebuilt. A non-finite number that reaches the envelope from anywhere else is
-reported as a failure naming the field that held it (10.76).
+外层结构是 strict JSON：不带 `NaN`，也不带 `Infinity`，因为这两个词在 JSON 里根
+本不存在；任何一行只要含其中一个，在 Python 之外就解析不了。命令请求的数值必须有
+限： `nan`、`inf`、`-inf` 和 `infinity` 在参数校验处就拒绝，因为轨道相机把收到的
+值直接相加，而一旦进入会话状态，只有重建会话才会把它清掉。非有限数若从别处进入外
+层结构，就报为失败，并指明它在哪个字段里（10.76）。
 
-## 7. Conventions
+## 7. Conventions -- 约定
 
-- Python 3.10 baseline: `from __future__ import annotations` in every module, no
-  3.11+ syntax, `typing.Optional`/`Union` in runtime signatures, no
-  `tomllib`, no `except*`, no `Self`.
-- Pure ASCII in every file, including docstrings and comments. Tests enforce it.
-- Qt only under `atreeviewer/ui/` and `atreeviewer/app.py`. The renderer and
-  core must import cleanly with no Qt present.
-- No global mutable singletons except `render/device.get_device()`.
-- Dependencies: PySide6, wgpu, rendercanvas, numpy, Pillow, lz4. Test code may
-  not import pytest; use `unittest` plus `tests/selftest.py`.
-- `lz4` import strategy: `lz4 4.4.5` is installed in the Python 3.13 global
-  environment, approved by the user, so a plain `import lz4.frame` works.
-  `atreeviewer/_deps.py` (owner dev1) still exports `ensure_lz4()` and
-  `assets_dir()`. `ensure_lz4()` tries `import lz4.frame`, and on failure inserts,
-  in order, the directory in `ATREEVIEWER_PYDEPS` and every
-  `<ancestor>/cache/pydeps` found by walking up from the package directory, then
-  retries; if it still fails it raises `AtreeIoError` telling the user to run
-  `pip install lz4`. Keep the fallback, and do not install anything else into the
-  system interpreter without the user approving it.
-- `assets_dir()` returns, in order, `ATREEVIEWER_ASSETS` if set, else the first
-  existing `assets/yoshino_cherry_01` found while walking up from the package
-  directory (worktrees are nested under the repository root, so this resolves),
-  else that path under the repository root anyway. All tests must get the asset
-  path from it and must not hardcode an absolute path.
-- Do not modify anything outside your own worktree, and never touch
-  `assets/`, `C:/Users/hyper/Desktop/Github/**` or
-  `C:/Users/hyper/Desktop/Projects/PerLeafLab/ImprovedAOBaker/**`; read them.
-- Commits: small, one subject line, imperative mood, ASCII only.
+- Python 3.10 基线：每个模块都有 `from __future__ import annotations`，不用
+  3.11+ 语法，运行时签名用 `typing.Optional`/`Union`，不用 `tomllib`，不用
+  `except*`，不用 `Self`。
+- 每个源文件都是纯 ASCII，包括 docstring 与注释，`tools/check_ascii.py` 和测试都
+  会把关；中文文档里只有 `README.md` 与 `docs/` 之下可以豁免，其余路径没有豁免。
+- Qt 只出现在 `atreeviewer/ui/` 与 `atreeviewer/app.py` 之下。渲染器和 core 在没
+  有 Qt 的环境里也必须能干净导入。
+- 除 `render/device.get_device()` 外没有全局可变单例。
+- 依赖：PySide6、wgpu、rendercanvas、numpy、Pillow、lz4。测试代码不得导入
+  pytest，用 `unittest` 加 `tests/selftest.py`。
+- `lz4` 导入策略：`lz4 4.4.5` 经用户批准装在 Python 3.13 的全局环境里，直接
+  `import lz4.frame` 就能用。`atreeviewer/_deps.py`（归属方 dev1）仍然导出
+  `ensure_lz4()` 和 `assets_dir()`。`ensure_lz4()` 先试 `import lz4.frame`，失败
+  时按顺序插入两条路径再重试：先是 `ATREEVIEWER_PYDEPS` 指向的目录，然后是从包目
+  录逐级向上找到的每个 `<ancestor>/cache/pydeps`；仍然失败就抛 `AtreeIoError`，
+  提示用户运行 `pip install lz4`。保留这个回退；未经用户批准，不要往系统解释器里
+  安装任何其他东西。
+- `assets_dir()` 按顺序返回：设了 `ATREEVIEWER_ASSETS` 就用它；否则从包目录逐级
+  向上，取第一个存在的 `assets/yoshino_cherry_01`（worktree 嵌套在仓库根之下，这
+  样能解析到）；再否则，仍然返回仓库根下的这个路径。所有测试都必须从这个函数取资
+  产路径，不得硬编码绝对路径。
+- 不要修改自己 worktree 之外的任何东西；`assets/`、
+  `C:/Users/hyper/Desktop/Github/**` 和
+  `C:/Users/hyper/Desktop/Projects/PerLeafLab/ImprovedAOBaker/**` 绝不改动，只读
+  取。
+- 提交：小步，一行主题，祈使语气，仅 ASCII。
+## 8. worktree 规则
 
-## 8. Worktree rules
+每位开发者只在自己的 worktree 根目录内工作（`worktrees/dev1` ..
+`worktrees/dev4`），分支用 `dev/N`，绝不写仓库根目录、`main` 或其他 worktree。
+`assets/` 已加进 gitignore，所以每份检出里都没有测试资产的副本；读这些资产要走
+`atreeviewer._deps.assets_dir()`，这个函数指向仓库根目录的那份副本。所有运行都用
+`C:/Users/hyper/AppData/Local/Programs/Python/Python313/python.exe`
+（WindowsApps 的 `python` stub 不可用），`PYTHONPATH` 最前面放 worktree 根目录。
+只有项目经理可以把改动合并回 `main`。
 
-Each developer works only inside their own worktree root
-(`worktrees/dev1` .. `worktrees/dev4`) on branch `dev/N`, and never writes to the
-repository root, to `main`, or to another worktree. `assets/` is gitignored, so
-the checkouts have no copy of the test assets; read them through
-`atreeviewer._deps.assets_dir()`, which resolves to the repository root copy.
-Run everything with `C:/Users/hyper/AppData/Local/Programs/Python/Python313/python.exe`
-(the WindowsApps `python` stub is not usable) with the worktree root first on
-`PYTHONPATH`. Merge back to `main` is the project manager's job only.
+集成之前，各分支要能独立导入，所以每个归属方只建自己拥有的目录和 `__init__.py`，
+导入别人的模块时走惰性、防御性的写法：某个兄弟包仍然缺失时，`atreeviewer.render`
+与 `atreeviewer.ui` 不许在导入期报错；每个包还要为自己需要的兄弟类型留一个最小
+的内部 stub（只用于类型标注，由 `TYPE_CHECKING` 保护），这样分支就能单独测试。
+stub 放在导入方自己的包里，绝不放进兄弟包的目录，因此不会有两条分支碰到同一个文
+件。
 
-To keep the branches independently importable before integration, each owner
-creates the directories and `__init__.py` files it owns, and imports modules
-owned by others lazily and defensively: `atreeviewer.render` and `atreeviewer.ui`
-must not fail at import time when a sibling package is still missing, and each
-must carry a minimal internal stub for the sibling types it needs (typing only,
-guarded by `TYPE_CHECKING`) so the branch is testable alone. Stubs live in the
-importing package, never in the sibling package directory, so no two branches
-touch the same file.
+## 9. 阶段 2 修订（有约束力，来自合并后的 main 集成运行）
 
-## 9. Phase 2 amendments (binding, from the merged main integration run)
+四个套件在合并后的 main 上单独运行时都全部通过（core 84、render 35、ui 90、cli
+41 项中的 28 项）。`tests/selftest.py` 里的 12 个失败和 3 个错误全是跨边界失配。
+下面的规则逐条修掉这些问题；本节与第 1 至 8 节不一致时，以本节为准。
 
-All four suites pass in isolation on merged main (core 84, render 35, ui 90,
-cli 28 of 41). The 12 failures and 3 errors in `tests/selftest.py` are all
-cross boundary mismatches. Rules below fix them; where this section disagrees
-with sections 1 to 8, this section wins.
+### 9.1 实测原因与归属方
 
-### 9.1 Measured causes and their owners
-
-1. `TypeError: 'RepresentationId' object is not iterable`. `RepresentationId` is
-   a frozen dataclass with `node`, `representation_index`, `kind`, `label` and the
-   `is_voxel` property. Every consumer reads it **by attribute**, never by tuple
-   unpacking or index. Owner dev4, 7 cases.
+1. `TypeError: 'RepresentationId' object is not iterable`。`RepresentationId` 是
+   冻结的 dataclass，有 `node`、`representation_index`、`kind`、`label`、
+   `is_voxel` 这几个属性。每个消费者都**按属性**读取，绝不做元组解包或下标访问。
+   归属方 dev4，7 个用例。
 2. `AttributeError: 'OrbitCamera' object has no attribute 'projection_matrix'`
-   and `... no attribute 'state'`. `atreeviewer/core/camera.py` is deliberately
-   view matrix only. Projection comes from `atreeviewer/render/camera_util.py`
-   (`perspective`, `fit_view`, `look_at`), which is the single source for the
-   clip convention and depth range. CLI camera state is composed from the public
-   attributes `target`, `distance`, `yaw`, `pitch`, `up`; do not expect a
-   serializer on the camera. Owner dev4.
-3. Payload mismatch wording, frozen to one canonical short sentence carrying the literal
-   word `bytes` beside both numbers and no header offsets: `payload_size %d bytes does not
-   match the array table, which needs %d bytes`, raised by `container.py:validate` at `:389`
-   and `_fallback.py:_parse_header` at `:753`. Owner dev1, 2 cases; the sentence above is the pin.
-4. `test_qt_only_in_ui_layer` flags `tests/test_ui_docks.py` for importing
-   PySide6. The rule is wrong, not the test. Qt imports are legal in
-   `atreeviewer/ui/**`, `atreeviewer/app.py` and `tests/test_ui_*`; the checker
-   must whitelist exactly those. Owner dev4.
-5. `atreeviewer/app.py` does not exist. It is assigned to **dev3**: it owns the
-   `QApplication` bootstrap, theme install, `MainWindow` construction, and the
-   teardown order that keeps the process exit clean.
-6. `atreeviewer/__init__.py` is assigned to **dev4** and already resolved on
-   main; nobody else creates it.
+   和 `... no attribute 'state'`。`atreeviewer/core/camera.py` 刻意只放视图矩
+   阵。投影走 `atreeviewer/render/camera_util.py`（`perspective`、`fit_view`、
+   `look_at`），裁剪约定和深度范围只以这个模块为准。CLI 的相机状态由公开属性
+   `target`、`distance`、`yaw`、`pitch`、`up` 拼出来；不要指望相机上有序列化器。
+   归属方 dev4。
+3. 载荷失配的报错措辞冻结为一句标准短句：两个数字旁边都带字面词 `bytes`，也不带
+   头部偏移 --
+   `payload_size %d bytes does not match the array table, which needs %d bytes`
+   。这条报错由 `container.py:validate` 在 `:389` 抛出，或由
+   `_fallback.py:_parse_header` 在 `:753` 抛出。归属方 dev1，2 个用例；上面这句
+   就是硬性锁定的基准。
+4. `test_qt_only_in_ui_layer` 报 `tests/test_ui_docks.py` 导入了 PySide6。问题出
+   在规则上，而不是测试。在 `atreeviewer/ui/**`、`atreeviewer/app.py` 和
+   `tests/test_ui_*` 里，Qt 导入合法；检查器必须恰好把这几处列入白名单。归属方
+   dev4。
+5. `atreeviewer/app.py` 当时并不存在。这个文件指派给 **dev3**，负责
+   `QApplication` 引导、主题安装、`MainWindow` 构造，以及进程干净退出所需的清理
+   顺序。
+6. `atreeviewer/__init__.py` 指派给 **dev4**，main 上已经解决；其他任何人不得再
+   建这个文件。
 
-### 9.2 Frozen signatures so branches stay parallel
+### 9.2 冻结签名，保持分支并行开发
 
 ```python
 # atreeviewer/render/channels.py, owner dev2
@@ -688,1615 +657,1486 @@ ViewerRenderer.attach_target(view, width: int, height: int, pixel_format: str = 
 ViewerRenderer.detach_target() -> None      # render_to_view stays as an alias
 ```
 
-- Canvas lifetime: any object that owns a `rendercanvas` Qt widget must, on
-  dispose, call `close()` then `setParent(None)` then `deleteLater()`. A live
-  `QRenderWidget` still attached to a parent makes the interpreter segfault with
-  exit code 139 at shutdown; dev3 reproduced this with a probe containing no
-  project code. This is a hard rule for dev3, dev4 and any future holder.
-- The clip and opacity rules key on the **group**, not on which channel happens to
-  read a map: the seven vertex channels paint at full opacity and are never clipped,
-  the six material channels carry the evaluated surface and are clipped when the
-  material's own model produces an opacity. Requirement 3.3 deleted `shade`, so this
-  bullet used to name `base_color` and `detailed_normal` as the only map driven and
-  the only clipped channels; `world_normal` is what `detailed_normal` became, and it
-  reads the port's tangent frame rather than a second map.
-- UV view constants: `UV_TILE_N = 8`, `UV_DARK = 0.35`, same names in Python and
-  WGSL. Accepted, and the dropdown label is the only thing that distinguishes UV
-  sets when their data matches; the synthetic fixture gives each set a different
-  bias and scale so the images do differ.
-- Vertex color `semantic` encoding: `rgb * (0.6, 0.6, 0.15)` with the stored
-  alpha written into blue. Accepted, must be documented and asserted.
-- `double_sided` resolution lives in **dev1**'s `MaterialTable`: `None` becomes a
-  bool at construction time, true when the material name contains `twosided`
-  case insensitively. dev2 keeps reading a resolved bool per entry and keeps
-  `set_two_sided` only as the global fallback.
-- Voxel backends: `hardware` stays default. `compute` writes one screen cell per
-  pixel, the cell buffer may be rebuilt on resize but not per frame, and it must
-  support basic representation level culling plus an indirect draw. `hardware` and
-  `compute` must agree on the visible channel set and on the silhouette, defined
-  as non background coverage within 5 percent and mean absolute color difference
-  at most 12 LSB in the central half of the image. Pixel exact agreement is not
-  required.
-- Debug layers are exactly `bvh_box`, `lod_sphere`, `representation_bounds`,
-  `mip_label`, `selection_hull`, `voxel_grid_hint`. `mip_label` draws text from a
-  Pillow generated bitmap atlas of ASCII 32 to 126, about 13 px, white, with the
-  accent `#00E5A0` for selected nodes. No new dependency.
-- `Geometry` gains, additively, `brick_counts` and `voxel_brick_index` for voxel
-  representations so dev2's compute backend does not re-decode bricks.
+- Canvas 生命周期：谁持有 `rendercanvas` 这个 Qt 部件，谁就要在 dispose 时依次调
+  用 `close()`、`setParent(None)`、`deleteLater()`。只要 `QRenderWidget` 还挂在
+  父级上，解释器关闭时就会段错误，退出码 139；dev3 用一支不含项目代码的探针复现
+  过这一点。这条规则对 dev3、dev4 和以后的任何持有者都是硬性要求。
+- 裁剪与不透明度的规则按**组**划分，跟哪个通道恰好读了贴图无关：七个顶点通道一律
+  以全不透明度绘制，从不裁剪；六个材质通道承载求值后的表面，只有材质自己的模型算
+  出不透明度时才裁剪。需求 3.3 删掉了 `shade`，所以这一条原先只把 `base_color`
+  和 `detailed_normal` 列为贴图驱动的通道，能裁剪的也只有这两个。`world_normal`
+  这个名字其实是从 `detailed_normal` 演变来的，读的是端口的切线空间坐标系，不是
+  第二张贴图。
+- UV 视图常量：`UV_TILE_N = 8`、`UV_DARK = 0.35`，Python 和 WGSL 里同名。已接
+  受：几个 UV 集的数据一致时，唯一能区分它们的只有下拉框里的标签；合成 fixture
+  给每个集配上不同的偏置和缩放，图像确实出现了差异。
+- 顶点色的 `semantic` 编码：`rgb * (0.6, 0.6, 0.15)`，再把存储的 alpha 写进蓝色
+  通道。已接受；这条要写进文档，还要加上断言。
+- `double_sided` 的解析放在 **dev1** 的 `MaterialTable` 里：`None` 在构造时就变
+  成 bool，材质名不区分大小写，只要含有 `twosided` 就为真。dev2 继续按条目读取已
+  解析好的 bool，只留 `set_two_sided` 充当全局回退。
+- 体素后端：默认仍是 `hardware`。`compute` 每个像素写出一个屏幕单元，单元缓冲区
+  可以在 resize 时重建，但不许逐帧重建，同时还要支持基本的表示级别剔除，外加一次
+  间接绘制。`hardware` 和 `compute` 必须给出一致的可见通道集合，也必须给出一致的
+  轮廓。轮廓的判据是：非背景覆盖率在 5 percent 以内，图像中央一半区域的平均绝对
+  颜色差至多 12 LSB。像素级完全一致不作要求。
+- 调试层严格只包含 `bvh_box`、`lod_sphere`、`representation_bounds`、
+  `mip_label`、 `selection_hull`、`voxel_grid_hint` 这几项。`mip_label` 的文字取
+  自 Pillow 生成的位图图集，范围是 ASCII 32 至 126，约 13 px，白色。选中的节点改
+  用强调色 `#00E5A0`。不新增依赖。
+- `Geometry` 按增量方式给体素表示加上 `brick_counts` 和 `voxel_brick_index`，
+  dev2 的 compute 后端就不必重复解码砖块。
 
-### 9.3 Container errata accepted from dev4
+### 9.3 已采纳的 dev4 容器勘误
 
-- `counts[0]` is the **byte length** of the material name blob, not the number of
-  names; the name count is `num_materials` at header offset 116.
-- `mesh_indices` are local to the representation, not global.
-- Column 3 of an instance transform is the assembly space translation and does not
-  take part in scale composition; `max_scale` is separate.
-- One attribute stream serves both representation types and its record layout does not
-  vary between them: the color slot is there whether or not `has_vertex_colors` is set,
-  so `attribute_stride` is `4 + 4*has_tangents + 4 + 4*num_tex_coords` = 12 on the
-  shipped assets, for a mesh row and for a voxel row alike.
-- Y up is a viewer convention for this asset family, it is not derivable from the
-  format.
-- The stored `voxel_representation_indices` order is **fine to coarse**, LOD0 first, mesh last.
-  What this line used to say, "coarse to fine ... the finest voxel entry is the last one",
-  was the format 3 reading: 10.79 above retires it, and 10.80 states both ends by value.
+- `counts[0]` 是材质名称块的**字节长度**，不是名称条数；条数要看头部偏移 116 处
+  的 `num_materials`。
+- `mesh_indices` 是表示内部的局部索引，不是全局索引。
+- 实例变换的第 3 列是装配空间的平移，不参与缩放的合成；`max_scale` 独立于这一
+  列。
+- 一条属性流同时服务两种表示类型，记录布局也不按类型区分：不管
+  `has_vertex_colors` 有没有置位，颜色槽位都在。所以随附资产上的
+  `attribute_stride` 等于 `4 + 4*has_tangents + 4 + 4*num_tex_coords` = 12，网格
+  行和体素行都是这个值。
+- Y 轴朝上只是查看器对这一族资产的约定，从格式本身推不出来。
+- 存储的 `voxel_representation_indices` 顺序是**由细到粗**，LOD0 在前，mesh 在最
+  后。这一行原先写的是 "coarse to fine ... the finest voxel entry is the last
+  one"，那是格式 3 的读法。上面的 10.79 已经废止了这种读法，10.80 改用数值说明两
+  端。
 
-### 9.4 Self test rules
+### 9.4 自测规则
 
-- Real GPU offscreen rendering with pixel assertions is mandatory. An
-  unavailable driver or adapter is a FAIL, never a SKIP.
-- `QT_QPA_PLATFORM=offscreen` is required for the UI suite, which must run in a
-  single process; the whole self test must stay under the guard section 10.8
-  allocates it (50 s since the wave A re-cut, 45 s as first written here), budget
-  exhaustion exits with code 3 as dev4 defined.
-- `atreeviewer.cli` must reach the real `AtreeResource`, the real
-  `ViewerRenderer` and the real UI shell once merged; the bundled
-  `_fallback.py` reader and `_stub_renderer.py` remain available only behind an
-  explicit flag and must not be the default path in the default suite.
+- 必须做带像素断言的真实 GPU 离屏渲染。驱动或适配器不可用时要记 FAIL，绝不能记
+  SKIP。
+- UI 套件必须设 `QT_QPA_PLATFORM=offscreen`，全部跑在单个进程里。整个自测也不能
+  超出 10.8 节分配给它的超时保护（wave A 重切之后是 50 s，本节最初写的是 45
+  s）；预算用尽时，按 dev4 的定义以退出码 3 退出。
+- 合并之后，`atreeviewer.cli` 必须接上真实的 `AtreeResource`、真实的
+  `ViewerRenderer` 和真实的 UI 外壳。内置的 `_fallback.py` 读取器和
+  `_stub_renderer.py` 只有显式开关打开时才可用，不得充当默认套件的默认路径。
 
-### 9.5 Remaining API decisions (owner in brackets)
+### 9.5 剩余的 API 决定（归属方标注在方括号内）
 
-- `AtreeResource.default_representation(node) -> RepresentationId | None` [dev1].
-  The single viewer heuristic used when the user has not chosen a level: the
-  coarsest voxel level for a branch node, the mesh for a leaf that owns one,
-  otherwise the finest voxel level, `None` only when the node has no geometry.
-  Neither the UI nor the CLI may re-implement this rule.
-- `AtreeResource.node_summary(node) -> dict` and
-  `AtreeResource.representation_summary(rep) -> dict` [dev1] return JSON-safe, ASCII
-  dicts that both the UI inspector and the CLI `describe` render. Field names are
-  chosen once by dev1 and stay stable.
-- `RepresentationId` gains the additive field `lod_error: float`, default `0.0`,
-  declared after `label` so existing positional construction keeps working.
-- `MaterialParams.double_sided` becomes a real resolved bool [dev1], closing the
-  gap that dev2 currently papers over with a tolerant field scan.
-- CLI `describe` and `stats` emit `null` for a metric the runtime did not report
-  instead of a fabricated zero [dev4], so the self test can distinguish
-  "not implemented" from "measured zero".
-- Error text for a payload or array size disagreement contains `bytes` [dev1].
+- `AtreeResource.default_representation(node) -> RepresentationId | None`
+  [dev1]。用户没选级别时，查看器用的就是这条启发式：分支节点取最粗的体素级别，带
+  mesh 的叶节点取 mesh，其余取最细的体素级别。只有节点没有几何体时才返回
+  `None`。UI 和 CLI 都不许重新实现这条规则。
+- `AtreeResource.node_summary(node) -> dict` 和
+  `AtreeResource.representation_summary(rep) -> dict` [dev1] 返回 JSON 安全的
+  ASCII dict，UI 检查器和 CLI `describe` 都要渲染这个结果。字段名由 dev1 一次定
+  下，之后保持稳定。
+- `RepresentationId` 按增量方式加上字段 `lod_error: float`，默认 `0.0`，声明在
+  `label` 之后，这样既有代码里按位置传参的构造仍然可用。
+- `MaterialParams.double_sided` 变成真正解析过的 bool [dev1]，补上 dev2 目前靠宽
+  松字段扫描勉强兜住的那个缺口。
+- 运行时没报告出来的指标，CLI `describe` 和 `stats` 要发出 `null`，而不是编一个
+  零值 [dev4]；这样自测才能区分 "not implemented" 和 "measured zero"。
+- 载荷或数组大小不一致时，错误文本里要包含 `bytes` [dev1]。
 
-### 9.6 One controller for GUI and CLI
+### 9.6 GUI 和 CLI 共用一个控制器
 
-`atreeviewer.cli.controller.HeadlessController` is the only programmatic facade.
-`atreeviewer/app.py` [dev3] builds `QApplication`, the real `AtreeResource`
-backed controller and `MainWindow(controller=...)`, and its
-`main(argv=None) -> int` is what `python -m atreeviewer` calls [dev4 owns the
-`__main__.py` delegation only]. The `ViewerFacade` protocol in
-`atreeviewer/ui/facade.py` stays as the structural contract the UI relies on;
-`HeadlessController` must satisfy it, and any method the UI needs that the
-controller lacks is added to the controller, never duplicated in the UI.
-`FakeController` remains a development fallback for a machine without wgpu and
-must not be reachable from `app.main`.
+`atreeviewer.cli.controller.HeadlessController` 是唯一的编程门面。
+`atreeviewer/app.py` [dev3] 负责构造 `QApplication`、由真实 `AtreeResource` 支撑
+的控制器和 `MainWindow(controller=...)`。app.py 的 `main(argv=None) -> int` 就是
+`python -m atreeviewer` 调用的入口 [dev4 只拥有 `__main__.py` 的委托]。
+`ViewerFacade` 协议放在 `atreeviewer/ui/facade.py`，继续充当 UI 依赖的结构契约：
+`HeadlessController` 必须满足这个协议；UI 要用而控制器还缺的方法，一律加到控制
+器上，绝不在 UI 里重复实现。`FakeController` 仍是给没有 wgpu 的机器准备的开发回
+退，`app.main` 不得调用到它。
 
-## 10. Phase 3 amendments (binding, from the merged phase 2 run)
+## 10. 阶段 3 修订（有约束力，来自合并后的阶段 2 运行）
 
-Phase 2 merged cleanly (four branches, zero file overlap, `main` = `2a48a94`).
-Merged main measures **453 pass, 6 fail, 3 error, 4 skip of which 3 are
-blocked**, and 155.45 s wall time, of which 120 s is one hung subprocess. The
-items are listed below with one owner each. Where this section disagrees with
-sections 1 to 9, this section wins.
+阶段 2 干净合并：四条分支、零文件重叠，`main` = `2a48a94`。合并后的 main 实测为
+**453 pass、6 fail、3 error、4 skip（其中 3 个是 blocked）**，实际耗时 155.45
+s，耗在一个挂死的子进程上的就有 120 s。下面逐条列出，每条指定一个归属方。本节与
+第 1 至 9 节不一致时，以本节为准。
 
-### 10.1 Which representation value lives where
+### 10.1 表示的值各存放在哪里
 
-- `atreeviewer.core` returns the `RepresentationId` frozen dataclass, read by
-  attribute (`node`, `representation_index`, `kind`, `label`, `lod_error`, `is_voxel`).
-- `HeadlessController` converts it into a dict before it leaves the controller.
-  `default_representation(node) -> dict | None` with exactly the keys
-  `node, representation_index, kind, label, lod_error, is_voxel, space`, matching the item
-  shape `representations(node)` already returns. A tuple or a bare dataclass must
-  not cross the controller boundary, because both the JSON protocol and the UI
-  consume dicts. Measured breakage: the controller returned
-  `(node, representation_index, kind)` and `tests/test_ui_app.py` failed with
-  `'tuple' object has no attribute 'get'`. Owner dev4.
-- Neither the UI nor the CLI may read a `RepresentationId` directly.
+- `atreeviewer.core` 返回 `RepresentationId` 这个冻结 dataclass，调用方按属性读
+  取 `node`、`representation_index`、`kind`、`label`、`lod_error`、`is_voxel`。
+- `HeadlessController` 要在结果离开控制器之前，先把结果转成 dict。
+  `default_representation(node) -> dict | None` 恰好带有键
+  `node, representation_index, kind, label, lod_error, is_voxel, space`，形状和
+  `representations(node)` 已经返回的条目一致。元组和裸 dataclass 不得越过控制器
+  边界，因为 JSON 协议和 UI 消费的都是 dict。实测到的破损是：控制器返回了
+  `(node, representation_index, kind)`，`tests/test_ui_app.py` 随之失败，报
+  `'tuple' object has no attribute 'get'`。归属方 dev4。
+- UI 和 CLI 都不许直接读 `RepresentationId`。
 
-### 10.2 The controller is the only facade, so it must be complete
+### 10.2 控制器是唯一的门面，因此必须完整
 
-Measured missing on `HeadlessController` in merged main: `channel`,
-`voxel_backend`, `debug_layers`, `debug_state`, `color_modes`, `color_mode`,
-`set_color_mode`, `render_to_target`, `last_frame_ms`, `node_summary`,
-`representation_summary`. These twelve names are what `atreeviewer/ui/facade.py` probes,
-which is why the render menu came back as `{'color': {}, 'layers': {}}` in
-`test_render_menu_reflects_controller_capabilities`. Rules:
+在合并后的 main 上实测，`HeadlessController` 缺 `channel`、`voxel_backend`、
+`debug_layers`、`debug_state`、`color_modes`、`color_mode`、`set_color_mode`、
+`render_to_target`、`last_frame_ms`、`node_summary`、`representation_summary`。
+这十二个名字正是 `atreeviewer/ui/facade.py` 要探测的内容，渲染菜单因此返回
+`{'color': {}, 'layers': {}}`；这条失败出自
+`test_render_menu_reflects_controller_capabilities`。规则：
 
-- dev4 adds them, forwarding to dev1's resource summaries
-  (`node_summary` / `representation_summary`) and dev2's renderer
-  (`set_vertex_color_mode`, `set_voxel_backend`, `set_debug_layers`,
-  `attach_target`). Replies stay JSON-safe and ASCII only.
-- `render_to_target(width, height)` returns a dict containing at least `ms`,
-  `width`, `height` and `pixels.coverage`; `last_frame_ms()` returns the CPU
-  wall-clock ms of the last real frame, `None` when nothing has rendered.
-- dev3 must not grow a second copy of any of these heuristics in
-  `ControllerBridge`; the bridge may only rename. The UI test that asserts
-  `facade.target` is a `HeadlessController` has to test the documented behaviour
-  (the returned facade satisfies `ViewerFacade` and its target type) instead of a
-  wrapper attribute that only exists on the fallback path.
+- dev4 把这些方法补上，转发给 dev1 的资源摘要（`node_summary` /
+  `representation_summary`）和 dev2 的渲染器（`set_vertex_color_mode`、
+  `set_voxel_backend`、`set_debug_layers`、`attach_target`）。回复要保持 JSON 安
+  全，只用 ASCII。
+- `render_to_target(width, height)` 返回的 dict 至少含 `ms`、`width`、`height`
+  和 `pixels.coverage`。`last_frame_ms()` 返回最近一个真实帧的 CPU 实际耗时毫秒
+  数，还没渲染过任何东西时返回 `None`。
+- dev3 不得在 `ControllerBridge` 里再复制一份这些启发式，桥接层只许改名。断言
+  `facade.target` 是 `HeadlessController` 的那条 UI 测试，要测文档里写明的行为
+  （返回的门面满足 `ViewerFacade` 和它的目标类型），而不是测只在回退路径上才存在
+  的包装器属性。
 
-### 10.3 Overlays need a source, and a silent layer is a failure
+### 10.3 叠加层需要数据源，什么都不画的层就是失败
 
-`ViewerRenderer.set_debug_layers` draws nothing until the caller also feeds
-`set_debug_source(resource_or_node_table)` and
-`set_debug_selection(node_ids)` (dev2's requirement from contract 9.2). The controller
-owns that wiring, so `debug <layer> on` from the CLI and the GUI menu both change
-pixels. `PixelEvidenceTest.test_debug_layers_change_pixels` currently fails with
-`debug layer bvh_box produced an identical frame (signature 56adcb48d44aac58)`,
-and it must stay a real assertion. Owner dev4.
+`ViewerRenderer.set_debug_layers` 什么都不画，除非调用方同时给出
+`set_debug_source(resource_or_node_table)` 和 `set_debug_selection(node_ids)`
+（这是契约 9.2 里 dev2 提出的需求）。接线归控制器负责，所以 CLI 和 GUI 菜单发出
+的 `debug <layer> on` 都会改变像素。
+`PixelEvidenceTest.test_debug_layers_change_pixels` 当前失败，报
+`debug layer bvh_box produced an identical frame (signature 56adcb48d44aac58)`
+；这个用例必须继续是真断言。归属方 dev4。
 
-### 10.4 Material table shape
+### 10.4 材质表的形态
 
-dev1 deliberately made `MaterialTable` iterable (`__iter__`, `__getitem__`,
-`materials`) so the renderer sees a non-zero material count. Therefore:
+dev1 刻意让 `MaterialTable` 可迭代（`__iter__`、`__getitem__`、`materials`），渲
+染器因此能看到非零的材质数量。由此：
 
-- dev2 inverts `MaterialReadingTest.test_core_table_is_read_without_being_iterable`
-  (it asserts `list(table)` raises `TypeError` and now fails with
-  `AssertionError: TypeError not raised`). The surviving guarantee is that the
-  reader works through `len(table)` plus item access and uploads exactly
-  `len(table)` materials; keep that assertion.
-- dev1 adds `MaterialTable.set_double_sided(index, enabled)` so the CLI verb
-  `material <i> double_sided <on|off>` and the UI checkbox can flip a resolved
-  flag without re-running name inference over an explicit value. Measured breakage:
-  `no per-material double_sided has been resolved yet`. Owner dev1.
+- dev2 把 `MaterialReadingTest.test_core_table_is_read_without_being_iterable`
+  反转过来：这条用例断言 `list(table)` 会抛 `TypeError`，如今以
+  `AssertionError: TypeError not raised` 失败。反转之后要留下的保证是：读取器靠
+  `len(table)` 加逐项访问工作，并上传恰好 `len(table)` 个材质 -- 这条断言保留。
+- dev1 加上 `MaterialTable.set_double_sided(index, enabled)`，让 CLI 动词
+  `material <i> double_sided <on|off>` 和 UI 复选框能直接翻转已经解析出的标志，
+  不必再拿显式值跑一遍名称推断。实测破损：
+  `no per-material double_sided has been resolved yet`。归属方 dev1。
 
-### 10.5 Probe helpers must use identity, not equality
+### 10.5 探针辅助函数要按同一性判定，不能按相等性
 
-`tests/selftest.py::_resolve` returns the class attribute it walked to, and
-`pending_rows` treats `found in (None, False)` as missing. A dataclass field whose
-default is `0.0` therefore compares equal to `False`: `RepresentationId.lod_error`
-is reported `BLOCKED` although `atreeviewer/core/model.py` declares it. Fix the
-check to a pure identity test (`found is None` after `getattr(target, part, None)`,
-with a `__dataclass_fields__` fallback for declared fields), keep the `len(NAME)==N`
-form, and add a regression case that a `0.0` default probes as resolved.  Comparing
-with `== False` stays wrong: a declared `is_voxel: bool = False` default would then
-read as missing.  Delivered as `tests/harness.py::resolve_member`, which returns
-`(value, stopped)` so a blocked row can name the exact link that is absent.  Owner
-dev4, amended after the phase 3 report.
+`tests/selftest.py::_resolve` 返回的是它逐级解析得到的那个类属性，
+`pending_rows` 却把 `found in (None, False)` 当成缺失。于是，默认值为 `0.0` 的
+dataclass 字段与 `False` 相等，`RepresentationId.lod_error` 被报成 `BLOCKED`，哪
+怕 `atreeviewer/core/model.py` 已经声明了这个字段。这个检查要改成纯同一性判断：
+执行 `getattr(target, part, None)` 之后只看 `found is None`，已声明的字段再辅以
+`__dataclass_fields__` 回退；`len(NAME)==N` 的写法保留，另加一个回归用例 --
+`0.0` 默认值应探测为已解析。改用 `== False` 比较仍然是错的：已声明的
+`is_voxel: bool = False`，默认值读出来照样算缺失。这一改动由
+`tests/harness.py::resolve_member` 落实：返回 `(value, stopped)`，用来标明阻塞中
+的行缺在哪一环。归属方 dev4，阶段 3 报告之后修订过。
 
-### 10.6 Key sets follow the sibling, not the memory
+### 10.6 键集合以兄弟包为准，不要凭记忆
 
-`node_summary` now returns 18 keys including `voxel_levels`,
-`representation_labels`, `default_representation` and `space`.
-`test_resource_reporting_fields_stay_optional` fails on the extra key
-(`- 'voxel_levels']`). The frozen key set is dev1's, so the test list is what
-changes. Owner dev4.
+`node_summary` 现在返回 18 个键，其中包括 `voxel_levels`、
+`representation_labels`、`default_representation` 和 `space`。
+`test_resource_reporting_fields_stay_optional` 因多余的键而失败
+（`- 'voxel_levels']`）。冻结的键集合归 dev1 定夺，所以要改的是测试里那份清单。
+归属方 dev4。
 
-### 10.7 No test may hang the budget
+### 10.7 任何测试都不许把预算挂死
 
-`GuiLinkageTest.test_missing_application_shell_is_reported` spawns
-`python -m atreeviewer` expecting the module to be absent; `atreeviewer/app.py`
-now exists, so the child opens a real event loop and the harness burns its 120 s
-timeout, which alone breaks the 60 s ceiling the user set. Any test that launches
-the GUI must set `ATREEVIEWER_GUI_EXIT_AFTER_MS` (dev3 exports it) and pass a
-subprocess timeout of at most 15 s, and the "shell missing" case has to hide the
-module explicitly rather than rely on it being absent. Owner dev4.
+`GuiLinkageTest.test_missing_application_shell_is_reported` 会派生
+`python -m atreeviewer` 这个子进程，并假设模块不存在。可 `atreeviewer/app.py` 如
+今已经在了，子进程便打开真实事件循环，耗尽测试框架自身的 120 s 超时；仅这一项就
+突破了用户设定的 60 s 上限。凡是启动 GUI 的测试，都必须设置
+`ATREEVIEWER_GUI_EXIT_AFTER_MS`（dev3 已导出），并给子进程传入至多 15 s 的超时。
+“外壳缺失”这个用例还要显式把模块藏起来，不能依赖它不存在。归属方 dev4。
 
-### 10.8 Time envelope for merged main
+### 10.8 合并后 main 的时间边界
 
-Target: the default self test finishes in at most 45 s of the 60 s hard budget.
-Allocation re-cut from the merged run at d9a4f46. Two consecutive runs of that
-commit: 710 pass / 0 fail / 0 error / 7 skip in 37.02 s, and 707 pass / 3 error
-in 38.33 s (the 3 errors are Item A of the phase 8 brief, a tolerance gate in
-`TestCanvasLifetimeProbe` that raises `AttributeError` instead of asserting, not
-a product failure); `--full` on the same commit: 717 pass / 0 fail / 0 error /
-0 skip in 53.00 s. Measured per group, from the run table: core 3.50 s
-(`test_core_format` 2.014, `test_format_synthetic` 0.071,
-`test_channels_synthetic` 0.103, `test_material_columns` 1.313 - this suite was
-missing from the previous cut and is now billed to core, which is where its
-reader-side cross-check belongs), render 2.98 s (`test_render_channels` 1.344,
-`test_render_debug` 1.357, `test_render_voxel` 0.282), ui 15.01 s
-(`test_ui_app` 11.538, `test_ui_docks` 3.476), cli 13.09 s
-(`test_cli_end_to_end` 11.617, `test_cli_vram_pressure` 1.468; dev4 separately
-observed 14.20-15.60 s), static 2.09 s (`test_static_checks` 1.878,
-`test_static_rules` 0.212), asset and demo steps 1.49 s.
-Slices (superseded, and dev4 was right to flag it: the binding numbers are the
-d1c86f9 re-cut at the end of this section, so nobody may spend `ui 16 s`,
-`cli 16 s` or `steps 2 s` from this line): core 4 s, render 4 s, ui 16 s,
-cli 16 s, static 3 s, steps 2 s - 45 s
-total, every slice at or above its highest observed value, so a slice overrun is
-a signal and not a formality. The delivered default tier runs at 37-39 s, which
-is 21 s inside the 60 s ceiling the user set; that margin is the number that
-matters, not the 45 s internal budget.
-Two items own most of the ui and cli cost and are the first things to trim if a
-suite grows past its figure: `TestCanvasLifetimeProbe.test_canvas_with_real_asset_exits_clean`
-(2454 ms) and `TestProcessExitCodes.test_the_forwarded_switches_build_the_window_they_describe`
-(1786 ms), plus the four `test_cli_end_to_end` child-process cases at 1171-1518 ms.
-The old core figure of 8 s was never real and is retired; nobody may spend it.
-If a suite grows past its figure, the owner trims setup and child process cost
-rather than assertions, and says so in the report.
+目标：默认自测至多用掉 60 s 硬预算里的 45 s。这份分配按 d9a4f46 的合并运行重新切
+分。那次提交连跑两次：一次 37.02 s 内 710 pass / 0 fail / 0 error / 7 skip，另一
+次 38.33 s 内 707 pass / 3 error（这 3 个 error 对应阶段 8 任务书里的 Item A --
+`TestCanvasLifetimeProbe` 中有一道容差门禁以抛出 `AttributeError` 代替断言，不是
+产品缺陷）；同一提交上的 `--full` 是 53.00 s 内 717 pass / 0 fail / 0 error / 0
+skip。按运行表逐组实测：core 3.50 s（`test_core_format` 2.014、
+`test_format_synthetic` 0.071、`test_channels_synthetic` 0.103、
+`test_material_columns` 1.313 -- 这套件上次切分时漏了，现已计入 core，而读取侧的
+交叉校验本来就属于 core 的职责范围），render 2.98 s（`test_render_channels`
+1.344、`test_render_debug` 1.357、`test_render_voxel` 0.282），ui 15.01 s
+（`test_ui_app` 11.538、`test_ui_docks` 3.476），cli 13.09 s
+（`test_cli_end_to_end` 11.617、`test_cli_vram_pressure` 1.468；dev4 另外观测到
+14.20-15.60 s），static 2.09 s（`test_static_checks` 1.878、`test_static_rules`
+0.212），资产与演示步骤 1.49 s。切片（已作废，dev4 指出得也对：真正作数的是本节
+末尾 d1c86f9 的重新切分，所以本行的 `ui 16 s`、`cli 16 s` 或 `steps 2 s` 谁也不
+能拿来作数）：core 4 s、render 4 s、ui 16 s、cli 16 s、static 3 s、steps 2 s --
+合计 45 s 总量，每个切片都不低于自己的最高观测值，因此切片超时是信号，不是走过
+场。交付的默认档跑在 37-39 s，比用户设定的 60 s 上限短 21 s；要紧的正是这个余
+量，而不是 45 s 的内部预算。ui 与 cli 的开销大头落在两项用例上，哪个套件超出了自
+己的数字，最先该削减的就是它们：
+`TestCanvasLifetimeProbe.test_canvas_with_real_asset_exits_clean`（2454 ms）与
+`TestProcessExitCodes.test_the_forwarded_switches_build_the_window_they_describe`
+（1786 ms），再加上 `test_cli_end_to_end` 的四个子进程用例（1171-1518 ms）。旧
+的 core 8 s 数字从未真实存在，现已退役；不得再拿它占用预算。若某个套件超出了自己
+的数字，归属方削减的是设置与子进程开销，而不是断言，并在报告中说明。
 
-Re-cut from the merged run at b829218 (dev/3 phase 8 plus dev/4 phase 8), my own
-run: 742 pass / 2 fail / 0 error / 7 skip in 44.65 s. The 2 failures are the
-cross-member seam 10.24 rules on, not a suite defect. Measured per group: core
-3.37 s (`test_core_format` 2.037, `test_format_synthetic` 0.073,
-`test_material_columns` 1.139, `test_channels_synthetic` 0.124), render 2.84 s
-(`test_render_channels` 1.291, `test_render_debug` 1.251, `test_render_voxel`
-0.300), ui 17.67 s (`test_ui_app` 14.470, `test_ui_docks` 3.201), cli 16.71 s
-(`test_cli_end_to_end` 12.633, `test_cli_empty_session` 2.573,
-`test_cli_vram_pressure` 1.499), static 2.27 s (`test_static_checks` 1.922,
-`test_static_rules` 0.343), asset and demo steps 1.49 s. New slices: core 4 s,
-render 4 s, ui 19 s, cli 18 s, static 3 s, steps 2 s - 50 s total, and the
-internal target moves from 45 s to 50 s with it. Reason: the 10.22 empty-session
-suite and the 10.21 map cost 7.6 s (37.02 s to 44.65 s), which leaves 0.35 s on
-the old figure, and a budget with no headroom stops being a signal and becomes a
-tax that members pay by deleting assertions. The 60 s ceiling the user set is
-unchanged, so the delivered margin is now 15 s instead of 21 s; that is still the
-number that matters. dev4 owns syncing the printed budget figure in
-`tests/selftest.py` to 50 s; nobody may spend the freed 5 s on new child
-processes.
+这次重新切分依据 b829218 的合并运行（dev/3 阶段 8 加 dev/4 阶段 8）。我自己跑出
+来是 44.65 s 内 742 pass / 2 fail / 0 error / 7 skip。这 2 个失败出自跨成员接
+缝，正是 10.24 裁决的那一处，不是套件缺陷。逐组实测：core 3.37 s
+（`test_core_format` 2.037、`test_format_synthetic` 0.073、
+`test_material_columns` 1.139、`test_channels_synthetic` 0.124），render 2.84 s
+（`test_render_channels` 1.291、`test_render_debug` 1.251、`test_render_voxel`
+0.300），ui 17.67 s（`test_ui_app` 14.470、`test_ui_docks` 3.201），cli 16.71 s
+（`test_cli_end_to_end` 12.633、`test_cli_empty_session` 2.573、
+`test_cli_vram_pressure` 1.499），static 2.27 s（`test_static_checks` 1.922、
+`test_static_rules` 0.343），资产与演示步骤 1.49 s。新切片：core 4 s、render 4
+s、ui 19 s、cli 18 s、static 3 s、steps 2 s -- 合计 50 s，内部目标随之从 45 s 移
+到 50 s。原因是 10.22 的空会话套件与 10.21 的贴图占用了 7.6 s（37.02 s 到 44.65
+s），旧数字只剩 0.35 s 余量。预算一旦没有余量，就不再是信号，反倒逼着成员删除断
+言来腾出预算。用户设定的 60 s 上限不变，因此交付余量现在是 15 s 而不是 21 s；要
+紧的仍然是这个数字。dev4 负责把 `tests/selftest.py` 中打印的预算数字同步到 50
+s；省出的 5 s，没人可以花在新增的子进程上。
 
-Superseded by the merged run at d1c86f9 (dev/3 phase 9), my own runs: 754 pass /
-0 fail / 0 error / 7 skip (0 blocked) in 34.30 s and again in 34.16 s, exit 0 both
-times. Measured per group (run A, run B): core 3.39 / 3.33 s (`test_core_format`
-2028, `test_format_synthetic` 75, `test_channels_synthetic` 122, `test_material_columns`
-1162), render 2.85 / 2.82 s (`test_render_channels` 1294, `test_render_debug` 1254,
-`test_render_voxel` 306), ui 8.79 / 8.77 s (`test_ui_app` 5558, `test_ui_docks` 3231),
-cli 15.30 / 15.30 s (`test_cli_end_to_end` 11252, `test_cli_empty_session` 2560,
-`test_cli_vram_pressure` 1484), static 2.22 / 2.25 s (`test_static_checks` 1874,
-`test_static_rules` 343), asset and demo steps 1.50 / 1.51 s. The 50 s figure is
-retired: dev3's `3b2033a` pre-starts the shared child processes for the unittest
-runner rather than only for `main()`, which took ui from 17.67 s to 8.79 s and the
-total from 44.65 s to 34.2 s while the case count went up (742 + 2 failing to 754
-passing). Restoring the internal target to 45 s therefore needed no code change -
-`tests/selftest.py` had printed 45 s throughout and dev4's sync task is cancelled -
-and those two quiet-window runs were then read as a standing margin. That reading
-is withdrawn: three completed runs of the delivered tier on the round-7 base
-`4082ce3` measure 54.19, 60.85 and 61.55 s, so the tier fits neither the 45 s
-figure here nor the 50 s guard below, and a run the guard stops is not evidence
-about the tier at all (10.94). Slices as history: core 4 s, render 4 s, ui 11 s,
-cli 20 s, static 3 s, steps 3 s - 45 s total, each at or above the highest value
-observed on the tree that cut them. The rule for a member is unchanged: a group
-that grows past its figure trims setup and child process cost, not assertions.
+上一轮切分随后由 d1c86f9 的合并运行（dev/3 阶段 9）取代。我自己的运行：754 pass
+/ 0 fail / 0 error / 7 skip（0 blocked），一次 34.30 s，再一次 34.16 s，两次退出
+码均为 0。逐组实测（运行 A、运行 B）：core 3.39 / 3.33 s（`test_core_format`
+2028、`test_format_synthetic` 75、`test_channels_synthetic` 122、
+`test_material_columns` 1162），render 2.85 / 2.82 s （`test_render_channels`
+1294、`test_render_debug` 1254、`test_render_voxel` 306），ui 8.79 / 8.77 s
+（`test_ui_app` 5558、`test_ui_docks` 3231），cli 15.30 / 15.30 s
+（`test_cli_end_to_end` 11252、`test_cli_empty_session` 2560、
+`test_cli_vram_pressure` 1484），static 2.22 / 2.25 s（`test_static_checks`
+1874、`test_static_rules` 343），资产与演示步骤 1.50 / 1.51 s。50 s 这个数字已经
+退役：dev3 的 `3b2033a` 不再只给 `main()` 预启动共享子进程，而是连 unittest 运行
+器一起预启动，于是 ui 从 17.67 s 降到 8.79 s、总数从 44.65 s 降到 34.2 s，用例数
+反而涨了（从 742 + 2 failing 到 754 passing）。因此把内部目标恢复到 45 s 不需要
+改动代码 -- `tests/selftest.py` 始终打印的就是 45 s，dev4 的同步任务已取消 -- 只
+是那两次安静时段的运行，随后被当成了常备余量。这个读法已撤回：在 round-7 基线
+`4082ce3` 上对交付档跑了三次，实测 54.19、60.85 与 61.55 s，所以这个档位既不符合
+这里的 45 s 数字，也不符合下文的 50 s 超时保护；被超时保护拦停的运行，根本不是这
+个档位的证据（10.94）。切片留存为历史：core 4 s、render 4 s、ui 11 s、cli 20 s、
+static 3 s、steps 3 s -- 合计 45 s，每个切片都不低于切出它的那个提交上的最高观
+测值。对成员的规则不变：哪一组若超出自己的数字，削减的是设置与子进程开销，而不是
+断言。
 
-Six more delivered-tier runs on the merged phase 10 tree (`4d92264`), taken to sample
-the 10.26 flake, widen the observed spread without changing any slice: totals 34.77 to
-39.11 s, worst per group core 3.75 s, render 3.18 s, ui 10.04 s, cli 18.27 s, static
-2.59 s, steps 1.72 s. Every group is still under its figure, but the cli slack is
-1.7 s at the worst run rather than the 4.7 s the two-run cut implied, and that spread
-is machine load, not new work - the diff between `d1c86f9` and `4d92264` is README
-prose and comment text. The slices therefore stay as cut, and the honest reading of the
-budget is "34-39 s on this desktop, guard at 45 s, ceiling at 60 s". Anyone who needs
-more than the observed 1.7 s on cli trims child processes first and says what they
-trimmed.
+合并后的阶段 10 提交（`4d92264`）上又跑了六次交付档。这六次既要采样 10.26 的偶发
+失败，也要在不动任何切片的前提下拓宽观测散布：总计 34.77 到 39.11 s，各组最差值
+为 core 3.75 s、render 3.18 s、ui 10.04 s、cli 18.27 s、static 2.59 s、steps
+1.72 s。每组仍低于自己的数字，但 cli 的余量在最差那次运行只剩 1.7 s，而不是按两
+次运行切分时推算的 4.7 s；这个散布来自机器负载而非新工作 -- `d1c86f9` 与
+`4d92264` 之间的 diff 只有 README 正文文字与注释文本。因此切片维持原切分，对预算
+如实的说法是“在这台桌面上 34-39 s，超时保护 45 s，上限 60 s”。谁若需要在 cli 上
+动用超过实测 1.7 s 的余量，先削减子进程，并说明削减了什么。
 
-Re-cut once more, on the user's instruction after wave A: **the delivered guard is now
-50 s.** `DEFAULT_BUDGET_S` in `tests/harness.py` moves from 45.0 to 50.0, `tests/selftest.py`
-prints, refuses and reports at that number, and the pin in
-`LoadWitnessWiringTest.test_the_guard_and_the_exit_codes_are_untouched` reads 50 s and now
-also pins `HARD_BUDGET_S` at 60 s and the guard strictly below it, so a moved number cannot
-leave behind a gate that can never trip. The evidence for the move is this section's own
-record rather than a model: the tier finished at 45.77 s under a raised guard while the
-unraised run of the same command on the same tree stopped at 45 s, printed `the budget was
-exceeded, this run fails`, refused its tier and exited 3 with no case failed, and dev4 has
-stops of the same class on record at 45.26, 45.86 and 46.46 s (10.30, 10.31). A guard that
-sits below the tier's own finished spread reports a clock and not a regression, which is
-exactly the defect 10.31 names as worth fixing.
+依据 wave A 之后用户的指示再切一次：**交付超时保护现在为 50 s。**
+`DEFAULT_BUDGET_S` 在 `tests/harness.py` 中从 45.0 移到 50.0，
+`tests/selftest.py` 就按这个数字打印、拒绝并报告；
+`LoadWitnessWiringTest.test_the_guard_and_the_exit_codes_are_untouched` 里的锁定
+值读作 50 s，并且现在还把 `HARD_BUDGET_S` 锁定在 60 s、把超时保护锁定为严格低于
+它，于是挪动数字就不可能留下一道永远不会触发的门禁。这次调整的证据来自本节自身的
+记录而非模型：超时保护抬高之后，这个档位用 45.77 s 跑完；同一个提交上，这条命令
+在超时保护没有抬高时停在 45 s，打印 `the budget was exceeded, this run fails`，
+拒绝自己的档位并以 3 退出，且没有任何用例失败。dev4 也留有同类停止记录：45.26、
+45.86 与 46.46 s（10.30、10.31）。超时保护一旦定得比这个档位自身的完成散布还低，
+报上来的就是时钟而不是回归 -- 这正是 10.31 点名要修的那个缺陷。
 
-What the move does not buy, bounded against the 10.30 ruling that put "raising the guard,
-defaulting `--budget`, conditional skips, retry loops" out: three of those four are still out.
-The guard moved by a contract decision written in this section, not by a run granting itself
-time. `--budget` is still only an argument a caller types and nothing defaults it, the load
-witness still explains a second and never cancels one, a stopped run still exits 3 and still
-refuses its tier, the five exit codes are unchanged, and no assertion was relaxed. The slices
-are not re-cut either: core 4 s, render 4 s, ui 11 s, cli 20 s, static 3 s, steps 3 s still sum
-to 45 s, and the 5 s between that sum and the guard is slack on the clock rather than a new
-allowance - nobody may spend it on more child processes, and the group that grows past its
-figure still trims setup and child-process cost rather than assertions and says so in the
-report. The user's 60 s ceiling is untouched, so the guard now sits 10 s below the ceiling
-instead of 15 s and 5 s above the sum of its slices. The surface is dev4's five test files
-plus the prose here and in the README: no `atreeviewer/**` module, no dev2 file and no dev3
-test file moved, which is the boundary 10.30 keeps.
+这次调整没有买到的东西，以 10.30 的裁定为界 -- 那份裁定排除了“提高超时保护、为
+`--budget` 设默认值、条件跳过、重试循环”，四者中仍有三者被排除在外。超时保护的这
+次调整源于本节写下的契约决定，而不是某次运行想给自己争取宽限。`--budget` 仍然只
+是调用者键入的参数，没有任何东西为它设默认值；负载见证读数（witness）仍然解释一
+秒而从不取消一秒；被超时保护拦停的运行仍然以 3 退出、仍然拒绝自己的档位；五个退
+出码不变，也没有放松任何断言。切片同样没有重切：core 4 s、render 4 s、ui 11 s、
+cli 20 s、static 3 s、steps 3 s 仍合计 45 s，这个合计与超时保护之间的 5 s 只是时
+钟上的松动，不是新的许可 -- 没人可以把它花在更多子进程上；超出自己数字的组仍然削
+减设置与子进程开销，而不是削减断言，并在报告中说明。用户的 60 s 上限未动，因此超
+时保护现在位于上限下方 10 s 而不是 15 s，又比各切片之和高出 5 s。改动面是 dev4
+的五个测试文件，加上这里与 README 中的文字：`atreeviewer/**` 模块、dev2 文件、
+dev3 的测试文件都没有挪动，这正是 10.30 要守住的边界。
 
-One consequence is on the printed side rather than the gate: `guard_note` compares a ledger record's
-`budget_s` with the tier's current guard, so the runs recorded here against 45 s -- quoted as measured
-throughout this file -- now print `under a lower --budget 45.00 rather than the tier guard 50`.  The
-guard no longer sits above the tier it bounds: three default runs of `e11385d` on 2026-12-14 stopped at
-55.68, 52.41 and 52.38 s with exit 3.  10.92 is the ruling and the evidence; 10.94 is the round-7 re-measure.
+一个后果出现在打印一侧，而不是门禁一侧：`guard_note` 拿记录表里的 `budget_s` 与
+本档位当前的超时保护相比较，因此这里对照 45 s 记录的那次运行 -- 本文件中的引用一
+律来自实测 -- 现在会打印
+`under a lower --budget 45.00 rather than the tier guard 50`。超时保护不再位于它
+约束的档位之上：2026-12-14 对 `e11385d` 的三次默认运行分别停在 55.68、52.41 与
+52.38 s，退出码 3。10.92 是裁定与证据；10.94 是 round-7 的复测。
 
-### 10.9 Blocked reasons must be re-derived, and three of them are now stale
+### 10.9 阻塞原因必须重新推导，其中三条已过时
 
-The 3 remaining blocked items carry hardcoded reasons that contradict the live
-probe table in the same report: `NewVerbTest.test_voxel_backend_grammar` says
-"ViewerRenderer has no set_voxel_backend" while the probe row
-`atreeviewer.render.renderer:ViewerRenderer.set_voxel_backend` reads RESOLVED,
-and `NewVerbTest.test_debug_layer_grammar` says "no pixels can change" for the
-same reason. `test_material_double_sided_switch` is genuinely blocked on dev1
-(`MaterialTable has no set_double_sided`). Rules for dev4:
+剩下的 3 个 blocked 条目带着硬编码的原因，与同一份报告中的在用探针表自相矛盾：
+`NewVerbTest.test_voxel_backend_grammar` 写着 "ViewerRenderer has no
+set_voxel_backend"，可探针行
+`atreeviewer.render.renderer:ViewerRenderer.set_voxel_backend` 却读作 RESOLVED；
+`NewVerbTest.test_debug_layer_grammar` 也因同样的理由写着 "no pixels can
+change"。`test_material_double_sided_switch` 确实由 dev1 阻塞
+（`MaterialTable has no set_double_sided`）。给 dev4 的规则：
 
-- a blocked skip reason is built from the live probe result at that moment, never
-  from a remembered string, and it must name the renderer actually bound in the
-  session;
-- once the member is RESOLVED the same test has to run as a real assertion, so
-  `voxel_backend <hardware|compute>`, `debug <layer> on|off` and
-  `material <i> double_sided <on|off>` end up covered by pixels, not grammar only.
-  These three verbs carry user requirements 4.4, 4.5, 5.1 to 5.4 and the phase 1
-  decisions on both voxel backends and the full debug layer set, so grammar only
-  coverage is not acceptable as the final state.
+- blocked 的跳过原因要取自当时在用的探针结果，绝不凭记忆照抄字符串，还须指名本次
+  会话实际绑定的渲染器；
+- 该成员一旦 RESOLVED，同一个测试就得跑成带真实断言的用例，于是
+  `voxel_backend <hardware|compute>`、`debug <layer> on|off` 与
+  `material <i> double_sided <on|off>` 最终都要有像素覆盖，而不只是语法覆盖。这
+  三个动词背后，是用户需求 4.4、4.5、5.1 至 5.4 以及阶段 1 定下的两种体素后端与
+  完整调试层集合，所以只覆盖语法不能当作最终状态。
 
-### 10.10 A window test waits on the load state, never on a spin count
+### 10.10 窗口测试等待加载状态，绝不等待空转次数
 
-`MainWindow.open_path(path, wait_ms=0)` is asynchronous by contract section 5:
-with an async capable controller it returns `{"pending": True, ...}` straight
-away, and `_loaded_path` is written only by `_finish_load`, after the 15 ms
-readiness timer observes the worker finishing. A driver that calls `open_path`
-and then spins `app.processEvents()` a fixed number of times never advances the
-clock enough for that timer, so it observes an empty state. That is exactly how
-the live canvas case `tests/test_cli_end_to_end.py::GuiLinkageTest` turned from
-a 1.7 s PASS into a 0.37 s FAIL once dev3 landed phase 4.
+按契约第 5 节，`MainWindow.open_path(path, wait_ms=0)` 是异步的：碰上支持异步的
+控制器，它立刻返回 `{"pending": True, ...}`，而 `_loaded_path` 只由
+`_finish_load` 写入，写入时机是 15 ms 就绪定时器发现工作线程结束之后。有的驱动调
+用 `open_path` 后只让 `app.processEvents()` 空转固定次数，时钟永远推不到定时器触
+发，看到的自然只有空状态。dev3 落地阶段 4 之后，在用的 canvas 用例
+`tests/test_cli_end_to_end.py::GuiLinkageTest` 正是这样从 1.7 s 的 PASS 变成了
+0.37 s 的 FAIL。
 
-Rule for every caller that drives the window outside `QApplication.exec()`:
-bound the wait through `MainWindow.wait_for_load(timeout_ms)` or by polling
-`load_state()["phase"]`, keep the child inside the 15 s ceiling of 10.7, and
-assert the async evidence rather than only the end state: `mode == "async"`,
-`phase == "ready"`, `polls >= 1`, a non-empty worker thread name, and the
-synchronous fallback status line absent. A fixed spin loop is not a wait.
-Owner dev4 for the driver, dev3 for the window API.
+规则（适用于任何在 `QApplication.exec()` 之外驱动窗口的调用方）：用
+`MainWindow.wait_for_load(timeout_ms)` 或轮询 `load_state()["phase"]` 给等待设置
+上限，让子进程留在 10.7 的 15 s 上限之内；断言的是异步证据，而不是只看终态：
+`mode == "async"`、`phase == "ready"`、`polls >= 1`、非空的工作线程名，外加同步
+回退的状态行不存在。固定的空转循环不算等待。驱动的归属方是 dev4，窗口 API 是
+dev3。
 
-### 10.11 Section 10.9 is closed on merged main
+### 10.11 10.9 节在合并后的 main 上已关闭
 
-Re-measured at 36ccf45: `NewVerbTest.test_voxel_backend_grammar` PASS 42 ms with
-`assert_geometry_drawn` and a background gradient check per backend,
-`NewVerbTest.test_material_double_sided_switch` PASS 7 ms with a real frame
-behind the switch, `NewVerbTest.test_debug_layer_grammar` PASS 1.16 s asserting
-`applied`, the six-name set against dev2's `DEBUG_LAYER_NAMES`, and contract
-10.3's post-frame `wired.source` / `wired.selection`, while
+在 36ccf45 复测：`NewVerbTest.test_voxel_backend_grammar` PASS 42 ms，带
+`assert_geometry_drawn`，外加每个后端各一次背景渐变检查；
+`NewVerbTest.test_material_double_sided_switch` PASS 7 ms，切换时确实有真实帧产
+生； `NewVerbTest.test_debug_layer_grammar` PASS 1.16 s，断言 `applied`，六个名
+字的集合对照 dev2 的 `DEBUG_LAYER_NAMES`，外加契约 10.3 的帧后 `wired.source` /
+`wired.selection`；
 `test_render_debug::RealAssetOverlayTest.test_every_layer_paints_on_the_real_tree`
-PASS 721 ms paints every one of the six layers on the real asset. Grammar only
-coverage is no longer the state of the tree, so the 10.9 rule stands as satisfied.
-The one remaining BLOCKED item is `TestProcessExitCodes.test_module_entry_forwards_the_launch_switches_it_accepts`,
-owned by dev4, waiting on `python -m atreeviewer` to accept `--exit-after`. That
-switch shipped in phase 5 and the test is green on merged main, so 10.9 and 10.11
-together leave nothing blocked.
-
-### 10.12 Voxel material ids are per brick and must reach the GPU as per voxel
-
-``core`` stores ``element_material`` for a voxel representation one id per brick, while the
-renderer needs one id per voxel. ``render/geometry.element_ranges`` used to compare
-the two sizes, find them unequal, and draw the whole representation with material 0 while
-recording a note. That was a silent wrong answer on the user's requirement 5.1, and the cost
-measured on the retired pre-dedup bake was real: 221460 of 1574331 voxels (14.1 per cent) on
-tier A and 17804 of 198670 (9.0 per cent) on tier D. `render/geometry.py:804-814` refuses now.
-Rule: expand with ``np.repeat(material_ids, geo.brick_counts)`` or index through
-``geo.voxel_brick_index`` (dev1 verified the two agree element for element), and
-raise instead of degrading when neither is available. ``render/_fake.FakeGeometry``
-must carry ``brick_counts`` / ``voxel_brick_index`` / ``brick_count``, because a
-fixture that omits them only proves the broken shape. At least one test must assert
-that a real voxel representation yields more than one ``ElementRange`` and that the ranges
-paint differently. Owner dev2.
-
-### 10.13 ``tools/visual_acceptance.py`` is the only Qt consumer outside ``ui``
-
-The Qt isolation rule exists to keep wgpu and PySide6 out of ``core``, ``render``
-and ``cli`` so the headless paths stay importable. dev3's acceptance harness drives
-the real desktop window, so Qt is its job, and it goes on the allowlist as an
-explicit single file with a comment. Three guards keep the exception cheap: nothing
-under ``atreeviewer/`` may import from ``tools/``, the default self test may not
-launch the harness, and the allowlist stays an enumerated list rather than a glob or
-a directory rule. Moving the tool into ``ui`` to dodge the check is the wrong fix;
-it would put a desktop screenshot driver inside the shipped package. Owner dev4.
-
-### 10.14 ``alpha_clip`` 0.0 is a value, not a sentinel
-
-Requirement 5.4 fixes the default at 0.333 and the UI slider plus the CLI validator
-both accept 0. The shader treated ``alpha_clip <= 0`` as "unset" and fell back to the
-frame default, so the extreme the user can select was unreachable. Rule: 0.0 means
-"clip nothing" and must reach the comparison; the unset marker is a negative value
-chosen by the packing side, never a legal setting. ``DEFAULT_ALPHA_CLIP`` in
-``core/materials.py`` stays the single source of the 0.333 spelling that ``ui`` and
-``shaders`` read. A test must show that 0.0 keeps strictly more fragments than 0.333
-on a real map. Owner dev2.
-
-### 10.15 Node labels follow projected size, and an empty session is not an error
-
-``LABEL_ZOOM = 0.28`` was a raw zoom constant, so label visibility depended on the
-zoom number instead of what the node looks like on screen; the same setting reads
-differently at 1280x800 and on a 4K panel. Rule: gate on the projected box width
-that the overlay already computes for the selection hull, and always draw the label
-of the selected and hovered nodes. Requirement 1 is a window that starts empty, so a
-session with no asset loaded is a normal state: the status line may not report
-``render failed`` for it. "Nothing loaded yet" and "the renderer threw" must be
-distinguishable strings. Owners dev3 (both), with the label rule scoped to
-``ui/hierarchy_graph.py`` only. Correction after delivery: this section first
-named ``render/overlay.py``, which does not exist in this repository. dev3
-verified that with ``git ls-files`` and gated on the projected device pixel box
-width (``LABEL_MIN_BOX_PX``) inside the hierarchy graph, demoting ``LABEL_ZOOM``
-to a fallback. Anyone looking for the label rule looks in ``ui``, not ``render``.
-
-### 10.16 Green means the real asset was drawn
-
-The default self test used to print a warning and pass when the shipped assets were
-absent, because the tier selector read the missing environment as tier A and every
-real-asset pixel assertion skipped. That is not acceptance. Rule: the default run
-must fail with a distinct exit code when a shipped asset is missing or when every
-real-asset pixel assertion was skipped, and an explicit ``--quick`` flag is the only
-way to opt out. The negative case is itself a test. This is what makes the user's
-"all tests pass before delivery" statement mean something. Owner dev4.
-
-Delivered value: the distinct code is ``EXIT_ASSETS = 4``, not 3, because 3 is
-already ``EXIT_BUDGET``; dev4 chose the number over the one I suggested and that
-is the right call. Measured on merged main by the project manager: a run with the
-assets genuinely unreachable prints ``NOT GREEN: no shipped asset evidence in
-this run (exit code 4)`` and exits 1 because 7 assertions fail and 2 error out, so
-a missing asset is loud; ``--quick`` exits 0 but prints the opt-out banner and
-names the two items that wanted a shipped asset. No path prints a quiet green.
-
-### 10.17 One implementation of availability, and no frame rate target
-
-``ui/facade.default_available_channels`` duplicated the ``render/channels`` rules and
-had already drifted (it returned all four UV sets unconditionally and dropped
-``has_tangents``). Rule: ``ui`` delegates availability to ``render/channels`` and
-owns no channel predicate of its own, and the ``cli`` must pass the live material
-table so 10.13 of section 9.2 can decide the two map channels.
-Measured throughput on the RTX 4060 is 17.4 fps for the 5.3 million voxel case with
-the idle detector producing 57 per cent fewer presents. Requirement 4.4 asks for the
-frame time to be visible and for rendering to stop when the view is static; it sets
-no minimum frame rate, so no test may assert one. Owners dev4 (controller wiring),
-dev3 (facade delegation).
-
-### 10.18 Closing a tab must release the GPU surface
-
-``DockManager.close_tab`` reparented and deleted the dock but never called the panel
-chain that releases the wgpu surface, and a broad ``except Exception: pass`` in
-``MainWindow`` turned the mismatch into silence. With several visualization tabs
-opened and closed the renderer keeps a surface that no window owns, which is the
-process-wide crash class 10.7 exists to prevent. Rule: a tab close runs the same
-dispose path as ``closeEvent``, the bare except narrows to the documented shape
-difference, and the failure is recorded rather than swallowed. The regression test
-uses the harness that already detects the exit code 139 signature. Owner dev3.
-
-### 10.19 Phase 6 is accepted on merged main
-
-Merged as 044b9d0 (dev/2), a7f2feb (dev/4), 471ac65 (dev/3), 32f8208 (dev/1);
-file sets were disjoint and every merge was clean. Verified by the project
-manager, not by member reports: 621 pass, 0 fail, 0 error, 1 skip in 33.36 s,
-34.70 s and 33.67 s over three consecutive runs, exit 0, shipped asset tiers
-A,B,C,D read. Closed by this round: 10.12 (voxel per brick material ids now
-reach the GPU per voxel, with `test_real_voxel_representation_paints_two_material_colors`
-as the visible proof), 10.13 (the Qt static check and the acceptance tool agree,
-0 fail), 10.16, 10.17, 10.18 (`TestTabDisposal` asserts the exact order
-`detach_target`, `mark_target_destroyed`, `dispose`), and the async load tick
-bound, which is now self calibrated and held across all three runs.
-Ratified rulings that were open questions: the `_fallback.element_material`
-column is per brick, matching `core/model.py` and section 3, so dev4's change to
-the independent oracle is a correction of the oracle, not overreach; the
-`load_async` reply has no `pid` key, and the measured shape documented in the
-README is the contract; members merge their own branches onto main and re-run,
-they do not rebase a branch that was already merged.
-
-### 10.20 An empty viewport is a rendered frame, not a black rectangle
-
-Requirement 4.3 fixes the background as a world-anchored sky/ground ramp whose
-endpoints are `#bdc3c7` above the horizon and `#2c3e50` below it, read at the default
-level camera pose as `#bdc3c7` at the top to `#2c3e50` at the bottom (section 10.35
-records the model and where the exact bytes live), and requirement 1 says the
-application starts as an empty 1280x800 window. Those two combine: the gradient must
-be visible before any asset is loaded. The phase 6 acceptance shot `02_01_empty_viewport.png` is black
-with `RENDER 0.00 ms`, while `06_02_viewport_after_load.png` shows the gradient,
-so the background pass is currently tied to having something to draw. Rule: the
-renderer produces the gradient frame when the draw list is empty, and the ui
-requests and presents at least one frame after a target is attached and after the
-last tab is closed. Ownership split so nobody edits the same file: dev2 owns
-`atreeviewer/render/**` and proves it offscreen with pixel assertions on the top
-and bottom rows (no Qt), dev3 owns `atreeviewer/ui/**` and proves the startup and
-post close presents through the existing offscreen window harness. The idle
-detector may still stop after that one frame; `RENDER 0.00 ms` over a correct
-gradient is honest, over black is not.
-
-Two corrections, both from measurement, and both mine to make because I wrote the
-paragraph:
-
-- the background pass was never "tied to having something to draw". dev2 measured
-  it in 7929888: the gradient draw has been unconditional since contract 4.3, it
-  costs 3-7 us (`stats()["last_background_ms"]`, median 0.0031-0.0066 ms), it
-  allocates nothing per frame, and 10.20 introduced no extra draw record. The
-  black acceptance frame was therefore not a renderer condition; it was the
-  absence of any frame source, which is 10.22.
-- the ui half was never "not requesting a frame". dev3 traced the live window: the
-  tab opens the frame debt and burns all 8 attempts, and every attempt is refused
-  upstream with `no asset loaded` (`presented 0`, `capture_note: image save failed:
-  no frame source publishes a pixel readback`). My phase 7 brief said otherwise and
-  was wrong; the split of ownership in this section stands, the diagnosis did not.
-
-### 10.21 The CLI must be shown to cover the requirements, not assumed
-
-Requirement 8.1 says the self test drives the CLI interface for all
-functionality. The default run exercises a large verb set, but nothing states
-which requirement each verb answers, so a requirement can silently lose its only
-assertion. Rule: `tests/test_cli_end_to_end.py` carries an explicit requirement
-map, one row per numbered requirement of the original brief, each naming at least
-one CLI command and the test that runs it, and a static check fails when a mapped
-command disappears from `cli/protocol.py` or when a requirement row has no live
-test. Owner dev4, `cli`, `tests/selftest.py`, `tests/harness.py`,
-`tests/test_static_checks.py`, `tests/test_cli_end_to_end.py` and `README.md`
-only; no `ui` or `render` file.
-
-Phase 8 ratification of what dev4 shipped (f9e83c6, fa4c765) and of the four rules
-that keep the map from decaying into decoration:
-
-- a row is not complete unless it names a case that runs in the delivered default
-  tier, so the map carries a frame column and a tier column and a row proven only
-  by a subprocess or an acceptance shot says so instead of reading as covered;
-- `README.md` mirrors the map rather than restating it by hand, and
-  `tests/test_static_rules.py` compares the two, so a drift is a red test and not a
-  documentation bug someone forgets;
-- only `cli/protocol.py` defines a requirement level universe. Member copies of a
-  verb list are frozen fixtures, and a rule that reads a frozen copy proves nothing
-  about the protocol;
-- a matrix row moves from implemented to verified only on a run I can point at. The
-  map is evidence about the tests, not evidence about the product.
-
-### 10.22 An empty session is a renderable state, and the refusal was the bug
-
-`cli/controller.py` gates `render` and `render_to_target` on `require_resource()`,
-so with nothing loaded every frame verb answers
-`CommandError: no asset loaded, run 'load <path>' first`. That is the whole reason
-the startup window is black, and it is the last open item of requirement 1 and 4.3.
-Rule: an empty session is a state, not an error. The frame verbs must answer it with
-a real frame whose pixels are the 4.3 gradient over an empty draw list, because the
-user's first observation of this application is the window before any file exists.
-Data verbs keep the refusal - `summary`, `nodes`, `tree`, `select` and the material
-verbs genuinely have nothing to describe, and a silent empty answer there would be
-the worse lie. `fa4c765` made an empty *selection* renderable, which was necessary
-and is not sufficient: that is asset loaded, nothing selected, which is a different
-state from this one. Owner dev4, `atreeviewer/cli/**` and `tests/test_cli_*`.
-
-Two consequences members must respect rather than work around:
-
-- a device must not exist because a window opened. The renderer is built lazily on
-  the first frame request, and if the machine cannot make one the answer is one
-  honest line naming the cause, never a traceback and never exit 127;
-- an empty session now draws, then stands down on the 400 ms idle budget. Any ui
-  assertion phrased as "frame requests went unanswered" or "burns no frame budget"
-  describes the old refusal and has to become "produces the gradient frame, then
-  stops". Owner dev3, `atreeviewer/ui/**` and `tests/test_ui_*`.
-
-### 10.23 A gate that cannot run is a red line, and a baseline is not a requirement
-
-Two ways this project lied to itself in the same round, both found by running the
-suite twice instead of once:
-
-- `TestCanvasLifetimeProbe._assert_only_known_exit_noise` reads `self.probe_ok`, an
-  attribute that exists nowhere: the child prints the bare literal `probe_ok` and
-  there is no PHASE prefix mechanism in the file. The method returns early when the
-  rendercanvas exit race is absent, so the broken line is reached exactly when the
-  race it exists to tolerate happens - and then raises `AttributeError`, turning
-  tolerated noise into 3 errors (my run 2: 707 pass, 3 error, 38.33 s, against run
-  1: 710 pass, 0 error, 37.02 s). Rule: any branch that tolerates, retries or
-  classifies must be exercised by a case that feeds it the condition synthetically.
-  A gate with no deterministic input has never run, whatever green says.
-- `tools/pixel_baseline/01_empty_viewport.png` is `#0a0a0a` everywhere because the
-  controller refused the frame, and `01_empty_viewport` sits in `BASELINE_SUBSET`
-  with `BASELINE_MAX_MEAN_ABS` 0.5. The archived pixels froze the defect into a red
-  line that would fail the fix. Rule: a baseline records a state that satisfies a
-  requirement; where the state is known defective the shot is recorded and
-  annotated, not gated, and the requirement itself is asserted by pixel shape at the
-  documented level pose (top row `#bdc3c7`, bottom row `#2c3e50`, monotonic down the
-  column); section 10.35 keeps that exact-byte evidence and adds the pitched-pose
-  horizon-slide gate. Owner dev3.
-
-### 10.24 A statement that lived on a refusal must survive the refusal being fixed
-
-10.22 removed the controller's refusal for an empty session, and that removal took
-a user-visible sentence with it. `atreeviewer/ui/viewport_tab.py` writes
-`self._idle_note = status_text.not_loaded_note(error)` only on the refusal branch
-(:1152) and clears it on a successful frame (:1157, :1166), so once the frame
-arrived the viewport no longer said what it was: the two gates in
-`tests/test_ui_app.py` that assert `idle_note == NO_ASSET_HINT` (the in-process
-:1666 and the child probe `empty_note` at :4129) went red on merged main, and the
-first screen of requirement 1 lost its "use File > Load atree, or drop an .atree
-file here" guidance inside the viewport.
-
-Ruling: an empty session is a rendered state *and* a stated state. The viewport
-owes the 4.3 gradient frame and the no-asset hint at the same time; the hint comes
-from the session state (the `asset` field `render` now returns, or an equivalent
-state query on the facade), never from an error path, and it must not be bought by
-suppressing `frame_error`, the `RENDER_FAILED` wording or the status bar. Once an
-asset is loaded and a frame with geometry lands, the note goes back to empty.
-Rule for the team: when a fix removes a refusal, grep for every message, note and
-status string that was produced by that refusal and give each one a state-based
-source, or delete the claim it makes. A sentence that only existed because
-something failed is a defect waiting for the failure to be fixed. Owner dev3.
-
-Satisfied at d1c86f9. `viewport_tab._empty_session_note()` (:1290, written at :1171)
-asks the frame reply's `asset` field first and falls back to `_asset_state()`; it
-reads no error text and leaves the failure fields as `_apply_frame` set them. Both
-gates are green on my own runs, and the desktop manifest proves the sentence reaches
-the user, not just the snapshot: `empty_window.status_bar` is
-`no asset loaded - use File > Load atree, or drop an .atree file here` while
-`empty_viewport_gradient.state` is `gradient` with `presented 1 / requests 1` at the
-startup size. The general rule now binds every member: search for the messages a
-refusal used to print before you delete the refusal.
-
-### 10.25 A baseline may not gate a number that is allowed to change
-
-`tools/visual_acceptance.py` reported at b829218: `02_viewport_after_load` FAIL,
-mean_abs 0.315 of 0.5, shifted 0.338% of 0.200%, worst channel 229. Every
-differing pixel is inside rows 11..281, cols 2025..2210 - the frame-time readout
-in the viewport HUD, which said `RENDER 0.26 ms` this run and `RENDER 73.59 ms`
-when the archive was written. The value changed because 10.22 creates the device
-on the first frame request, so the pipeline is warm before the asset arrives.
-Nothing about the rendered model moved.
-
-Ruling: the frame-time readout is excluded from the pixel comparison, by a region
-derived from the HUD's own geometry (window coordinates, device pixel ratio
-included) and documented as such - not a magic rectangle. The exclusion must be
-tight: the `RENDER <ms> ms` digits only, while `CHANNEL <name>`, `IDLE`, the voxel
-backend rows, `debug layers` and `stop when still` stay under the gate, and a test
-has to show both halves and that the region tracks a resized window. Global
-tolerances are not relaxed, and a shot leaves `BASELINE_SUBSET` only through the withdrawal
-route, never quietly.  Rule for the team: a baseline gates a state the product can
-reproduce; a field that reports a measurement (milliseconds, byte counts, timestamps) is
-asserted by its own gate, not by pixel equality.  Withdrawal is proved, not argued: two
-renders of one build that differ byte for byte show the archived baseline stale rather
-than the product, so the id is withdrawn with that evidence and re-grabbed once, at the freeze.
-
-Satisfied at d1c86f9, and the mask is derived rather than remembered:
-`StatusOverlay.readout_geometry()` maps the `time_label` box into the photographed
-widget, widens it to the card plus `READOUT_SLACK`, and `readout_device_rect()`
-converts by `image_width / logical_width` (1.75 here) with outward rounding, so the
-band lands at `[2014, 15, 2240, 48]` for a 2240x1206 capture - 7458 px of 2701440,
-0.2761%.  `BASELINE_SUBSET` grew from 3 ids to 4 that day; the route out of it is the
-now-non-empty `BASELINE_WITHDRAWN`, whose written reasons `--update-baseline` refuses to
-overwrite.  That run compared four ids at mean_abs 0.000 / shifted 0.000% / worst channel 0
-while the masked readout differed by three orders of magnitude (`RENDER 71.96 ms` archived
-against `RENDER 0.27 ms` live).  The band is narrow by test: `TestHudReadoutMask` shows the
-other HUD fields outside it.  On d34650c the subset is three ids, the withdrawn pair still
-measured into `pixel_baseline.drift_measured`; dev7's three-state split is not landed code.
-
-### 10.26 Phase 10 is merged, and a gate that needs a quiet machine is still a defect
-
-Merged dev/4 (`33f02c7`, parents `38ff211`, `9f408db`) into main as `4d92264` with
-`--no-ff`. The diff is `README.md` and `tests/test_cli_end_to_end.py` only - 220
-insertions, 222 deletions - so it cannot touch the 10.24/10.25 ui work, and this file
-was not in it.
-
-Verified on the merged tree by my own runs, not dev4's report. `ACCEPTANCE_IN_FLIGHT`
-is `{}`, and the closure text that replaced the two refusals was checked citation by
-citation: every test name the map and README now point at resolves to a live method (numbers refreshed
-on the round-7 base `4082ce3`, read in this worktree, not carried from an older tree):
-`GuiLinkageTest.test_offscreen_window_starts_loads_and_closes` at `tests/test_cli_end_to_end.py:5597`, class at `:5303`;
-`TestRealAssetLaunch.test_an_untouched_window_reads_as_an_empty_session` at
-`tests/test_ui_app.py:2172`, class at `:1662`;
-`TestCanvasLifetimeProbe.test_offscreen_launch_with_canvas_exits_clean` at `tests/test_ui_app.py:5417`;
-the four `test_cli_empty_session` / `test_render_channels` / `PixelEvidenceTest` cases
-named in the comment). Every frame id in `REQUIREMENT_FRAMES` exists in
-`tools/visual_acceptance.py`, including the `01_empty_viewport_gradient_*` family the
-tool builds from `Capture.EMPTY_RESIZE_SIZES = ((760, 520), (1040, 700))` at `:1717`
-and writes at `:1814`. Three delivered-tier runs on `4d92264`: 754 pass / 0 fail /
-0 error / 7 skip (0 blocked) in 36.62 s, 37.42 s and 35.93 s, exit 0 each. My own byte
-walk of the 80 shipped text files (`.py`, `.md`, `.wgsl`, `.toml`, `.txt`, `.json`,
-excluding `assets/` and the worktrees): 0 files carry a byte above 127, so 7.1 holds
-on the merged tree rather than only in a member's subset.
-
-Three of the four points dev4 raised are ruled here:
-
-* The stale slice sentence in 10.8 is marked superseded in place, so anyone quoting
-  that line inherits the marker. No figure changed; `ui 16 s / cli 16 s / steps 2 s`
-  is dead and the d1c86f9 cut (core 4 / render 4 / ui 11 / cli 20 / static 3 /
-  steps 3) binds.
-* The `contract section 9.4` attribution printed at `tests/selftest.py:13` is wrong:
-  the authority for 45 s is this section. It is a comment in dev4's file that changes
-  no behaviour and no measured number, so it does not earn a round trip. Whoever next
-  touches `tests/selftest.py` repoints it to 10.8. The printed figure stays correct,
-  which is what a user of the tool reads.
-* The matrix's `test that runs it` column keeps its CLI-verb scope and 10.21 is not
-  amended. The column means "the cases that actually drive the CLI verbs this row
-  claims", and `test_a_mapped_verb_is_actually_sent_where_the_row_points`
-  (`tests/test_static_rules.py:731`) is what stops it becoming decoration. ui-side
-  proof for a row lives in `REQUIREMENT_GAPS` and the README bullets under the table,
-  where rows 1 and 4.3 now carry it verbatim. Widening the column would force the
-  static rule to assert less, and that trade is not worth one tidy cell.
-
-The fourth point is a product defect and it is dev3's, so it is dispatched rather than
-argued. `TestHudReadoutMask.test_the_band_covers_the_ink_the_readout_actually_paints`
-(`tests/test_ui_docks.py:5684`, added in dev3's `165e7c5`) failed on 1 of dev4's 6
-delivered-tier runs with `AssertionError: 0 not greater than 40 : nothing was printed
-where the readout should be`. My sample on `4d92264`: six full delivered-tier runs green
-(754 pass / 0 fail / 0 error / 7 skip at 36.62, 37.42, 35.93, 34.77, 39.11 and 38.25 s,
-exit 0 each) and 8 isolated runs of that single case through `python -m unittest` green,
-so across 12 delivered-tier runs (mine plus dev4's six) the rate is about 1 in 12 and it
-does not reproduce alone. The mechanics narrow it:
-`_hud()` does `host.show()` then `_pump(8)`, and the `ratio >= 1.0` assertion passed, so
-the grab was a correctly sized picture with no accent ink in the readout box - the paint
-had not happened or had not been flushed when the grab was taken, not the mask
-arithmetic of 10.25. A gate that passes only when the event loop cooperates is the same
-class of defect 10.23 ruled on from the other side, and this is the second intermittent
-case in this file, so a retry loop, a re-grab-until-non-empty, or a conditional skip is
-the wrong fix: it hides the race and spends the ui slice of 10.8 to buy back a false
-green. Note the headroom before writing: the file caps itself at `TIME_BUDGET_S = 3.4`
-(`tests/test_ui_docks.py:4642`; superseded - dev3 moved it to `3.8` and it is now at
-`tests/test_ui_docks.py:4927`, see 10.33, and the headroom sentence below is quoted from
-the run that measured 3.4) and my merged runs measured that suite at 3.221 s and
-3.316 s, so 84 ms stands between a deterministic repaint and a budget failure. Required fix: give the case a deterministic paint
-- force the synchronous repaint of the overlay (or render it into a `QImage` the test
-owns at a known device ratio) so the ink is guaranteed before the pixels are counted -
-keep both `> 40` assertions and the inside/outside band assertions at least as strong,
-show the gate still discriminates by breaking the band on purpose, and report the case's
-own cost before and after. Owner dev3, `tests/test_ui_docks.py`; do not widen this into
-`status_overlay.py` unless the defect turns out to be in the production paint path, in
-which case say so in the report instead of changing it silently.
-
-### 10.27 Phase 11 is merged; the audit verdict and the last requirement 1 gap are dispatched
-
-dev3 delivered phase 11 in two commits on `dev/3` (`c95dff5`, `f971039`), touching only
-`tests/test_ui_docks.py` (+60/-6), and I verified the diff against the 10.26 dispatch
-before merging: the pixel case now builds its own frame (`ensurePolished` on card and
-host, the production `StatusOverlay.reposition()`, one `QWidget.render(host, image)` into
-a test-owned QImage at the host's device ratio, converted to RGB888) and the fixture
-takes `pumps=0` for that case only. There is no retry, no re-grab-until-non-empty, no
-conditional skip, and the four assertions (`ratio >= 1.0`, both `> 40` ink counts, the
-inside/outside band containment) are untouched - no diff hunk exists below the band
-computation. `status_overlay.py` and everything else is byte-identical, so the 10.25
-mask band and the four archived baselines are unaffected and no re-archive is due.
-dev3's discriminating proofs were accepted: three in-memory source mutations each flip
-exactly one assertion, and M3 (shift the counted box 24 px up) reproduces dev4's original
-failure text verbatim with hits=0, which is what separates real pixel evidence from
-renamed rectangle arithmetic. dev3 could not reproduce the original red in 104 attempts
-across quiet and deliberately overloaded machines, so the honest ruling stands: the
-structural evidence (instrumented `QApplication.processEvents` shows 8 loop turns on the
-old route and 0 on the new one during the case) eliminates the dependency; the root cause
-of the single observed red stays a recorded hypothesis (deferred deletes and re-polish
-from the preceding suite's teardown being digested inside `_pump(8)`), not a located
-defect. Merged as `b8101e0` (`git merge --no-ff dev/3`). Delivered-tier re-verification
-on the merged tree: run A 754 pass / 0 fail / 0 error / 7 skip in 34.95 s, run B the
-same verdict in 35.53 s, both exit 0, `test_ui_docks` at 3.279 s and 3.621 s process
-wall in the suite table with the module's own 3.4 s gate green. dev3's cost report
-stands: the new route is about 30 ms cheaper and removes the class-time jitter.
-
-dev1's read-only final audit of `c6651f1` returned the same day and is integrated here.
-Its confirmations section maps all eight user requirements to live tests and frames, and
-nothing in it contradicts the delivered evidence. Its findings are dispositioned as
-follows. First, the two load entry points of user requirement 1 (the button and the
-dragged file) are only endpoint-tested: `MainWindow.open_path` is tested directly, the
-drag-accept helper `_first_supported_file` is tested, `action_load` is only checked with
-`isEnabled()`, and grep finds zero references to `dropEvent(` in tests - I reproduced
-that grep myself before dispatching, so this is a real wiring-evidence gap against
-explicit requirement wording, not an audit nit. It is dispatched (below). Second, the
-requirement map's row numbers diverge from the user's own numbering of the eight
-requirements (the map's 2, 6 and 7 mean container reading, JSON protocol and dependency
-resolution), and README already states honestly that the brief was never committed and
-ten of eighteen rows are INFERRED; no rework is ordered - the final acceptance verdict
-is delivered by the PM mapping the user's numbering directly onto evidence, not through
-the matrix. Third, the wall-clock refusal branch (`FIRST_FRAME_BUDGET_MS = 250.0` and
-the `time.monotonic` refused path in `viewport_tab.py:_debt_open` at `:819-821`) is never exercised by
-any test, so first-frame evidence rides on the attempts gate; recorded as an accepted
-risk, not dispatched at final-delivery stage. Fourth, one absolute-duration gate
-(`tests/test_ui_app.py:1844` `assertLess(window_ms, 400.0)`) coexists with the repo's
-own doctrine that hard-bound durations only pass on fast machines
-(`tests/test_cli_end_to_end.py:3548`); it has passed every delivered run on this machine,
-recorded as an inconsistency to fix on next touch of that file, not dispatched. Fifth,
-`test_command_surface_is_complete` counts any exception as "dispatched", so the 8.1 map
-row is weaker than its name; the CLI surface itself is proven by the grammar tests, so
-this is recorded, not reworked. Sixth, the audit's gap list (menu bar, draggable layout,
-middle-button pan, multi-select, Ctrl+O, ASCII and directory rules carry UI tests but no
-matrix rows) is noted; those behaviors carry visual_acceptance frames and UI gates, so
-the gap is bookkeeping rather than proof. The single-platform evidence risk stands and
-is repeated in the final verdict.
-
-Dispatch (phase 12, owner dev3, ref 36a3d8bd): add two wiring gates for user
-requirement 1 - drive the real `dropEvent` with a synthetic drop carrying an .atree file
-URL and assert the load starts through the documented state, plus one unsupported-suffix
-negative; trigger `action_load` with the file dialog stubbed to a real asset path and
-assert `open_path` receives it, plus one cancel case that starts no load and reports no
-bogus error. Tests only unless the wiring is genuinely broken, in which case the minimal
-fix in `atreeviewer/ui/main_window.py` is allowed with a discriminating negative proof;
-no weakening, no skips; the ui budgets and the 45 s tier still bind; ASCII and 3.10
-gates still bind. On return I verify, merge `--no-ff`, and only then issue the final
-per-requirement verdict.
-
-10.28 Phase 12 - the two load entry points are wiring-tested, requirement 1 evidence is
-complete. dev3 delivered two commits (`e35fef1`, `e0678b3`) touching only
-`tests/test_ui_docks.py` (+237/-6); the diff against `atreeviewer/`, `docs/`, `README.md`
-and `tools/` is empty, so the 10.27 ruling held and no production patch was needed: the
-window silently ignoring a filtered drop is the documented behavior, no reason line and
-no `main_window.py` fix. Verified content: gate 1 (`test_a_dropped_asset_is_a_load`)
-drives `dragEnterEvent` and `dropEvent` with a url shim whose url-to-local-path, suffix
-filter and drop handling are real; a real `.atree` is accepted, `load_state()` reports
-phase=running / mode=async / path equal to the dropped path, and after
-`wait_for_load(2000)` the phase is ready with the same `loaded_path`. Two negatives each
-isolate one refusal reason - an existing `dropped_ginkgo.txt` (suffix only) and a
-nonexistent `C:/data/never_written.atree` (existence only) - both assert enter and drop
-not accepted, the whole `load_state()` dict frozen, `status_messages()` count unchanged
-and `currentMessage()` byte-equal. Gate 2 (`test_the_load_action_prompts_then_loads`)
-stubs `QFileDialog` at the `_prompt_open_path` seam and spies on `open_path` per
-instance; the cancel leg runs first on a pristine window (nothing seen, no phase, no
-pending, no loaded path, zero rejections, both status legs unchanged), the positive leg
-asserts four dialog args with title "Load atree" and an "*.atree" filter, the spied path
-equals what `open_path` received, and the same running/async/ready identity. Coverage
-counters moved from 0 to 2 for both `dropEvent(` and `action_load.trigger(` in tests.
-dev3's ten discriminating proofs (D1..D9 plus D2b) are accepted; D2/D8 break the
-trigger-to-slot connection, D9 shows the same failure with the dialog answer in hand
-(proving Qt is really asked), and D2b alone pins the prompt-to-open_path hand-off, so
-the three segments are independently attributable. The real `QApplication.sendEvent`
-dispatch of a native `QDropEvent` was measured unavailable in-process (delivered=False,
-state unchanged, and the native event would take ownership of its `QMimeData`), so the
-shim is the strongest available form and is documented in the class docstring - recorded
-as a known limitation, not a gap. Budget ruling signed by the PM: `TIME_BUDGET_S` moves
-3.4 to 3.8 (`tests/test_ui_docks.py:4927`) on measured grounds - quiet 24 runs max
-3.42 s, team-load 16 runs max 3.56 s with six over the old 3.4 all at 167 tests green,
-the delivered tier records the suite at 3.195 s in-process, and phase 11's merged run
-hit 3.621 s process wall; the arithmetic stays inside the ui slice (3.8 + 5.49 = 9.3 <
-16 s). The 10.26 sentence citing 3.4 at line 4642 is superseded by this ruling. The
-docks self-gate is contention-sensitive (eight CPU spinners turn it red with
-"over the time budget" and no assertion failures) - accepted as a property, with the
-mitigation that timing runs avoid concurrent heavy load. To fit the gates, the idle
-test's non-assertion wait window moved from 0.16 to 0.09 s with every assertion kept;
-the only removed lines in the whole diff are one import extension, that comment and
-deadline, and the budget constant. Merged as `97ea8d9` (`git merge --no-ff dev/3`).
-Delivered re-verification on merged main: 756 pass / 0 fail / 0 error / 7 skip
-(0 blocked) in 34.60 s of the 45 s budget, exit 0, tiers A,B,C,D read; both gates pass
-individually in one 0.113 s run; the phase-12 diff and the merged file are pure ASCII
-and parse under `feature_version=(3,10)`. With this merge every numbered user
-requirement has wired, discriminated evidence; the final per-requirement verdict
-follows in the delivery summary.
-
-## 10.29 The late dev/1 core strictness commit, audited and merged
-
-The worktree audit asked for by the user ("check dev1/2/3/4") found that all four
-worktrees are clean (no modified or untracked deliverable, no stash; the only
-untracked content is gitignored `__pycache__/`, `cache/` and `tests/cache/`), that
-`dev/2`, `dev/3` and `dev/4` carry nothing ahead of main, and that `dev/1` carries one
-commit main never received: `331dbf7` "Refuse the silent guesses the core sweep found",
-stamped 09:07 after the element granularity merge `54583d0` had already taken `c0e5159`.
-So the branch was 65 behind and 1 ahead, and the extra commit was never delivered, never
-reviewed and never merged. The user authorized integrating it through the existing
-process.
-
-What it changes (8 files, +296/-65, all inside `atreeviewer/core` and `tests`): four sites
-that turned a contradiction in the file into a value that reads as normal now raise
-`AtreeFormatError` with a one line ASCII message. `container.split_material_names` decodes
-each name blob through the new `_material_name` instead of `errors="replace"`, so a corrupt
-byte can no longer reach the viewer as U+FFFD and a control character can no longer reach
-the CLI envelope; `decode.element_material_from_ranges` takes an optional `num_materials`
-and refuses a range naming a row outside the table; `materials.MaterialTable.load_preset`
-treats an absent `materials` key as a broken preset rather than an empty table; and
-`model.HierarchyIndex` refuses a node whose `mesh_representation_index` or `instance_index` names
-nothing, instead of dropping the node from the owner tables.
-
-PM review of the implementation, before merging:
-- `mesh` and `inst` are `.astype(np.int64)` before the new masks, so the marker
-  normalisation `np.where(inst == K_INVALID_INDEX, -1, inst)` cannot wrap through an
-  unsigned dtype; the pre-existing `valid = mesh != K_INVALID_INDEX` keeps the absent marker
-  legal while any other negative value is refused by the new range test.
-- `num_materials=None` keeps the old signature working, and a grep of main confirmed the
-  claim that `atreeviewer/core/resource.py` holds exactly three call sites, all three of
-  which now pass `self.num_materials`; `material_ids_of_representation` documents that its result is
-  therefore safe to index the name table with.
-- `ui.material_editor.MaterialEditor.load_preset` is a separate implementation over
-  `PRESET_VERSION`, not a call into `MaterialTable.load_preset`, so tightening the preset
-  reader does not change any widget path. The only other consumers of `load_preset` are the
-  tests at `tests/test_core_format.py:2485/2461/2562/2574/2580/2582`, all of which write the
-  `materials` key they then read.
-- No assertion was weakened to fit the new behaviour. The removed `GranularityEvidenceTest`
-  is accepted because `cross_check` already states each of its facts in equal or stronger
-  form: per representation it asserts `stored.size == summary["elements"] == summary["bricks"] ==
-  geo.brick_count`, `elements == summary["voxels"]`, `elements >= stored.size`, and for mesh
-  `stored.size == summary["triangles"]` plus `index_count == stored.size * 3` and the drawn
-  column against the stored one, which is strictly more than the deleted per-triangle loop.
-  The one link that genuinely was unproven is the one the new
-  `test_the_index_count_is_the_one_the_renderer_uploads` adds: it expands the smallest representation
-  of each kind of A and D through the same `render_geometry.build_vertex_block` the upload
-  uses and compares `indices.size` with `draw_shape`. Sampling four representations rather than all
-  is enough because the full per-representation tiling is compared by `cross_check` itself.
-
-Discrimination was proven by removing each guard in the working tree, one at a time, and
-re-running only the test that is supposed to notice (`cache/negprobe_dev1.py`, tree restored
-to clean afterwards, `git status` empty): all six went red. Material name laundering, the
-material id limit, the preset key check, the dangling mesh refusal and the dangling instance
-refusal fail as assertion failures; the missing `-1` normalisation fails as an error, because
-without it the huge marker reaches `instances["part_index"]` and raises `IndexError`. That
-pair is the strongest form of the finding: the guard is what turns an opaque index error into
-a stated format error.
-
-Merge and re-verification on the current main, not the branch's own numbers: merged as
-`94e3e9c` after a conflict-free `git merge-tree --write-tree main dev/1`. Static gates:
-`tools/check_ascii.py` 81 files clean, `tools/check_py310.py` 66 files clean, and all eight
-changed files were confirmed to be inside the enumerated scan set (`tools/_scan.py` walks
-`git ls-files --cached --others --exclude-standard`). Default self test, four quiet runs:
-763 pass / 0 fail / 0 error / 7 skip (0 blocked) at 37.07, 38.37, 38.71 and 39.02 s against
-the 45 s guard, exit 0, tiers A,B,C,D read; a fifth run taken while other tools were live
-measured 40.08 s. The new cases are not what moved the wall clock: `test_core_format` went
-2069 to 2246 ms for eight added cases while `test_material_columns` went 1326 to 1116 ms for
-one removed case, a net -33 ms, and the rest of the difference sits in `test_cli_end_to_end`
-(+1.0 s) and ordinary variance in suites this commit does not touch. Ratified envelopes hold
-without a new ruling: core 4 s (2.246 s), docks self cap 3.8 s (3.444 s). The core figure in
-this sentence read 3 s until the 10.30 correction; the binding cut is the 10.8 re-cut line
-that 10.26 restates (core 4, render 4, ui 11, cli 20, static 3, steps 3), and 2.246 s is
-inside either figure, so no verdict in this section moves. Visual acceptance
-on the merged tree: 48 shots ok / 0 failed / 0 blocked, every step check PASS, pixel baseline
-4 compared / 0 drifted / 0 no archive, 29.9 s of 55 s, exit 0, so the parse layer tightening
-moves no rendered pixel.
-
-Two consequences are recorded rather than fixed:
-- The guards change behaviour only for a file that was already wrong. A real asset with a
-  dangling node reference now fails to load instead of loading with a node that quietly owns
-  no mesh; that is the ratified reading of "a wrong file must not read as a right one", and
-  A (2367 nodes) and D (296) carry none, which the shipped asset tiers re-prove on main.
-- `atreeviewer/cli/_fallback.py` is a deliberately independent oracle and still decodes name
-  bytes with `errors="ascii" + replace` at line 336. The production reader now refuses what
-  the oracle launders. `FallbackParityTest` only compares the two over well formed synthetic
-  files, so no gate notices the divergence. Accepted as bookkeeping in the same class as the
-  10.27 B1 ruling, with the condition that if the fallback is ever promoted back into a
-  shipping path its name decoding has to be brought in line first; the module docstring and
-  contract 9.4 already keep it out of the default run.
-
-dev1's own figures (637 pass, 39.75 s, `test_material_columns` at 1.42 s) were measured against
-a main 65 commits older and are void as delivery evidence; the numbers above are the record.
-
-## 10.30 The dev/4 delivery record re-base, merged, and what the clock says on a loaded desktop
-
-dev/4 carried two commits main had not seen, both touching one file: `67b1647` and
-`8dc5b9f`, "phase 13: re-base the delivery record on the merged tree (contract 10.29)".
-The diff against `7ab3437` is README.md only, 257 insertions and 159 deletions, and
-`git merge-tree --write-tree main dev/4` came back conflict-free, so the merge could not
-move a test, a product module or a shader. It is merged as `98cd3d5`. The page needed the
-re-base for the reason 10.29 records: two merges landed under it (`94e3e9c`, `97ea8d9`) and
-every number on it belonged to the phase 10 tree.
-
-The page was read against the artifacts rather than taken on trust. dev4's own worktree
-`cache/selftest/tier_ledger.json` holds default 41.05 s over 763 cases, quick 35.25 s over
-745 and full 59.96 s over 770, all three on python 3.13.11, which is the table the README
-prints. `cache/va_dev4_main/visual_acceptance.json` reads ok true, exit_code 0, 48 shots ok
-/ 0 failed / 0 blocked, steps missing 0, 68 checks / 0 failed, 30.11 s of the 55 s budget,
-`warnings`, `errors` and `missing` all empty, teardown leaving 0 visible and 0 alive tops,
-and 48 PNG files beside it. The count moves 754 to 763 for the two merges and not for
-anything dev4 wrote: dev1's `331dbf7` adds eight `test_core_format` cases and nets one out of
-`test_material_columns`, dev3's `97ea8d9` adds two `test_ui_docks` wiring gates.
-
-Verification on the merged tree, not on the branch: `tools/check_ascii.py` 81 files clean with
-README.md confirmed inside the enumerated scan set, `tools/check_py310.py` 66 files clean, the
-static pair run filtered (`--suite test_static_rules --suite test_static_checks`) 55 pass /
-0 fail / 0 error in 4.93 s, and the whole delivered tier 763 pass / 0 fail / 0 error / 7 skip
-(0 blocked) with tiers A,B,C,D read. That last run is the finding of this section and it is
-not the number the page headlines: it needed `--budget 105` to finish, and it measured
-**45.77 s**. An unraised run of the same command on the same tree stopped at the 45 s guard,
-printed `the budget was exceeded, this run fails` with `tiers: default not recorded` and
-exited **3** with no case failed. Two such stops, mine and dev4's four, are now on record for
-this tree.
-
-The load is named, because otherwise the number is meaningless: this machine has had a live
-product window open through this pass (`python -m atreeviewer`, PID 37664, started 21:17)
-alongside the IDE's language server, and the inflation sits exactly where external load
-reaches -- the groups that start a Qt child or contend for the one cached GPU device. Per
-suite from the 45.77 s run against the 10.8 slices: core 5.06 of 4 s, render 4.02 of 4 s,
-ui 11.65 of 11 s, static 3.84 of 3 s, the cli trio 19.36 of 20 s, steps 1.65 of 3 s. Four of
-six are over and the cli trio is 0.64 s from its ceiling, where dev4's six finished runs on
-the same tree measured the trio over in all six (20.25 to 22.53 s). The same `test_core_format`
-case file that read 2.246 s on 10.29's quieter machine reads 3.042 s here, and the docks suite
-that read 3.444 s against its 3.8 s self cap reads 4.797 s. Requirement 8.2 is the one that
-binds the delivery and it holds: the worst run of this tree measured anywhere is 49.58 s, so
-**10.42 s inside the 60 s the user asked for**, and every run that finished was green.
-
-Two rulings come out of this.
-
-*10.29's core figure.* That section wrote the core envelope as 3 s. The binding cut is core
-4 s, from the 10.8 re-cut line that 10.26 restates. The sentence is corrected in place rather
-than left to be rediscovered, and nothing it justified changes: 2.246 s is inside 3 s and
-inside 4 s.
-
-*The pooling question dev4 escalated rather than assumed.* dev4 named a real 1.9 s trim --
-`GuiLinkageTest.test_present_application_shell_starts_and_closes` and
-`GuiLinkageTest.test_exit_after_bounds_the_live_shell` each launch their own live Qt child,
-and one child could answer both -- and declined to take it because 10.8 lets the owner trim
-setup and child-process cost, not assertions, and it was not dev4's call whether merging the
-two is the first or the second. Ruling: **not merged, and the 1.9 s stays bought.** The two
-cases measure different things about the process lifecycle: one asks that a shell that paints
-and closes leaves nothing behind, the other asks that `--exit-after` bounds a shell that the
-test never closes by hand. One child can only answer the second question after it has been
-used to answer the first, so a failure stops naming which promise broke, and the exit code
-path would be measured on a process whose shutdown was already driven by the other case. That
-is the same reasoning that keeps 10.29 from pooling `FullSelectionPressureTest` into
-`TightBudgetPressureTest`. What 10.8 does require is that the overrun is reported and paid for
-somewhere else, so the follow-up dispatched to dev4 is the machine condition, not the
-assertions: the delivered run has to state the load it measured -- what the tier seconds mean
-on a desktop with the product already open versus one without -- and the README headline that
-reads `41.05 s against a 45 s guard` has to carry the same condition the body of the page
-already carries. Raising the guard, defaulting `--budget`, conditional skips, retry loops and
-touching dev2 or dev3 files are all out: the first three buy a quieter log by making the gate
-blind, and the last is the ownership boundary dev4's own suite enforces.
-
-What is verified: the README describes the tree that is now main, its counts and its artifacts
-reconcile with the files that produced them, the merged tree is green at 763 cases with every
-shipped tier read, and the ASCII, py310, requirement-map mirroring and citation gates pass on
-it. What is not: the wall clock of the delivered tier on a machine that is running the product
-is above the internal 45 s guard, so any timing figure quoted from this tree from now on has to
-name its load, and the load-stated run output dev4 is asked for in phase 14 is not delivered
-yet.
-
-## 10.31 Phase 14 is merged; every delivered second names its condition, and the guard is still the defect worth fixing
-
-`dev/4` merged into `main` as a fast-forward: the merge base of the two was `e5ac3f7`, which was
-already main's head, so no rebase and no merge commit was needed and main is now `cb53207`. The
-merge surface is five files, 943 insertions and 167 deletions (`README.md`, `tests/harness.py`
-+143, `tests/selftest.py` +90/-6, `tests/test_cli_end_to_end.py` +164, `tests/test_static_rules.py`
-+158). `git diff --name-status main..dev/4` before the merge listed all five as modifications and
-nothing else: `atreeviewer/**`, `tools/visual_acceptance.py`, `docs/CONTRACT.md` and every dev1,
-dev2 and dev3 file are untouched, which is the ownership boundary 10.30 dispatched phase 14 inside.
-
-The 167 deletions are README prose re-based onto the new record, and the six deleted lines in the
-implementation commit `4a5ee27` are all of the deletions in code. I read every one of them: the old
-`record_tier` signature line, its docstring first line, the `marker = " <- an earlier complete ..."`
-format string, the tier-line format string, and the two call sites `record_tier(...)` and
-`tier_report(...)`. Every one is a signature, docstring or format line replaced by a wider version
-of itself. No assertion body, no case and no gate was removed, which is what 10.30 required of the
-phase and what a 549/-6 diff cannot show by itself.
-
-Reconciled against the artifacts rather than the report, in dev4's worktree:
-
-- The witness is real and is stored. `cache/selftest/tier_ledger.json` carries a `witness` object on
-  all three tiers (`default` 42.80 s at 1.06x recorded 14:33:59Z, `quick` 35.29 s at 1.01x, `full`
-  66.22 s at 1.04x), all four fields the design claims are present (`median_ms`, `worst_ms`,
-  `cpu_ratio`, `truncated: false`) and the same `digest` 1319235584 in all three, so the workload
-  actually ran and is deterministic.
-- The quoted lines exist in the quoted logs. `p14_q2.txt` prints `load witness 1.06x stall (cpu ratio
-  1.10x, 40 bursts of 20000 iters, median 1.708 ms worst 1.816 ms, wall 68.5 ms ...)` above
-  `TOTAL 775 pass, 0 fail, 0 error, 7 skip (0 blocked) in 42.80s of the 45s budget`; `p14_q1.txt`
-  the 41.73 s sibling; `p14_quick.txt` 757/35.29 s; `p14_full.txt` and `p14_full_rc.txt` 782/66.22 s
-  at exit 0; `p14_loaded_run1.txt` 6.22x and `p14_mild.txt` 1.75x with `TOTAL 4 pass ... in 45.86s
-  of the 45s budget`. Case counts moved 763 -> 775, 745 -> 757, 770 -> 782, i.e. the twelve new
-  cases (7 `LoadWitnessTest` + 5 wiring rules) and nothing else.
-- The negative probes were run, not described. `p14_negprobe_constant.txt` breaks the workload and
-  turns 2 cases red; `p14_negprobe_missing.txt` removes the reading and turns 5 red including
-  `test_the_witness_is_wired_to_the_record_it_prints`; `p14_negprobe_static.txt` removes the
-  keyword from the record call and fails the static rule with `'witness' not found in {'budget_s'}`;
-  `p14_restored_green.txt` is 44 pass OK afterwards and `p14_gate_witness.txt` is the 7-case class
-  green. The gate is discriminating, which is the 10.23 rule.
-- The ladder is not monotone, and dev4 said so instead of smoothing it: `p14_ladder.txt` reads 1.75x
-  at two competitors but 1.27x and 1.30x at eight. A band that cannot rank load linearly cannot
-  certify it, so the band labels a reading and changes no measured second. That is the shape 10.30
-  asked for, and it is why the witness is admissible as condition-reporting and not as a gate.
-
-Verified by me on the merged tree, with the 3.13 interpreter (10.30 records why `python` and
-`py -3` are both unusable on this box): ASCII check 81 files clean, 3.10 parse check 66 files
-clean, the static pair `--suite static_rules --suite static_checks` 60 pass, 0 fail, 0 error, 0 skip
-in 4.57 s at a 1.07x witness, and the delivered tier `python -m tests.selftest` **775 pass, 0 fail,
-0 error, 7 skip (0 blocked) in 40.32 s of the 45 s budget, exit 0** at a 1.45x witness (median
-1.651 ms, worst 2.392 ms, 40 bursts, cpu ratio 1.10x). The witness line printed above the first case
-and the tier row carried it into the ledger (`default` re-recorded 15:14:24Z with the witness
-attached), which is the acceptance behavior phase 14 promised and the first time the mechanism has
-been observed on main rather than in a worktree. Grouped by the 10.8 slices, this run is core 2.49
-of 4 s, render 3.24 of 4 s, ui 9.41 of 11 s, the dev4 cli trio 19.44 of 20 s, static 2.70 of 3 s and
-steps 1.10 of 3 s, with the fourteen suite timers summing to 38.39 s of the 40.32 s wall. One harness
-detail worth recording so nobody misreads it: `--suite a,b` as a single argument matches nothing and
-exits 2 with `no suite matched`, because `--suite` appends and discovery treats each value as a
-substring; the flags are repeated, not comma-joined. Exit 2 is usage, not failure.
-
-Two rulings follow from the record.
-
-First, the cli trio is not re-cut. dev4's two finished runs put it at 21.07 s and 21.84 s of a 20 s
-slice, the six finished phase 13 runs at 20.25 to 22.53 s, and the merged tree measured it at 19.44 s
-*above* dev4's quiet readings, at a 1.45x witness rather than a 1.06x one. So the group is not over
-its slice because the machine is loaded; it is over its slice because it sits on the slice, and the
-same cost moves 2.4 s with nothing but child-process scheduling. 10.8's rule for an owner is to trim
-setup and child-process cost and not to spend the freed seconds on a re-cut, and dev4 followed it:
-the phase reported the number and asked for nothing. Phase 15 therefore dispatches the trim, with a
-measured before and after, and the slice stays 20 s.
-
-Second, the spot sample is not enough and that is a delivered finding, not a defect in the delivery.
-`p14_final_quiet.txt` and `p14_final_quiet2.txt` read 1.07x and 1.04x, both inside the 1.60 band, and
-still stopped at the guard at 45.26 s and 46.46 s with no case failed; their own prefix timers show
-why (core 4.74 s and 5.02 s of 4 s, static 3.57 s and 4.51 s of 3 s, the trio 21.65 s and 25.41 s of
-20 s). A sample taken before the first child process exists cannot describe a machine that becomes
-busy halfway through a run, so it cannot separate "the tree got slower" from "something started",
-which is the only question the guard trips on. Reading the inflation per suite is a workaround that
-costs a table, not a signal. Phase 15 dispatches the missing half: a second witness sample taken when
-the run ends and, specifically, when the guard trips, so a stopped run prints the condition it was
-actually cut off under. The band stays descriptive. It must not become a veto, an automatic retry or
-a reason to skip, because 10.30's other ruling still stands: the guard is our own number, requirement
-8.2's is 60 s, and this tree's worst observed default run is 46.46 s.
-
-Dispatched for phase 15, three owners, disjoint file sets, no member edits `README.md` except dev4:
-dev4 owns `tests/harness.py`, `tests/selftest.py`, its own three cli suites and `test_static_rules.py`
-plus the record page, and carries both items above; dev1 owns the `_fallback.py` name decoding bookkeeping
-10.24 accepted and landed, so the bytes no longer launder through `decode("ascii", "replace")`;
-`cli/_fallback.py:433` is the refusal twin of the container's `_material_name`, gated by a test for
-each refusal; dev3 owns the `TestProcessExitCodes` timing risk at `tests/test_ui_app.py:4728`, which is
-to be made bounded on a real signal rather than a wall-clock assumption, with no weakened assertion and
-no skip. dev1 and dev3 do not touch `README.md` or the harness; the sentences their work needs on the
-record page come back in their reports and I write them after merge, so the three trees cannot collide.
-Each worktree starts from `main` by fast-forward: all four branches are fully contained in main
-(branch-ahead counts are 0, 0, 0, 0) and all four trees are clean, so `git merge --ff-only main` inside
-each worktree is the whole setup step.
-
-What is verified: phase 14 is merged, the merged tree is green at 775 cases with the delivered tier
-finishing in 40.32 s under its own guard, and every tier second on the record page now names the
-condition it was measured under, with that condition reproducible from the logs. What is not: the
-trio still has no headroom against its slice, a run whose machine becomes busy mid-run still prints
-a quiet band above its own stop, and the whole record is one platform, one GPU and one developer
-desktop with the product window open in the background of some of it.
-
-## 10.32 Three live-window defects and a Hierarchy tab redesign: the user's rulings, taken before any code moves
-
-The user tried the delivered window and reported three defects plus a redesign demand: the
-`#bdc3c7` to `#2c3e50` background does not rotate with a drag, orbit and Hierarchy pan/zoom both
-run under 10 FPS, the representation dropdown shows a black square where its arrow should be and
-the tab-corner close buttons are not visible, and the Hierarchy tab's node arrangement is messy
-and its interaction logic unintuitive. Twenty questions were put to the user and answered; those
-answers are the specification below, and they are binding on the dispatched work. Nothing here is
-implemented yet -- this section records the rulings, the ownership and the acceptance bar, and the
-measurements dev2 is taking now are inputs to the implementation briefs, not to these decisions.
-
-Ruling 1, the background. Section 4.3 is redefined from a screen-space ramp to a **world-zenith
-ramp read from the view direction**: the colour at a pixel comes from the angle between the ray
-toward that pixel and the world up axis, so orbiting rotates the gradient, looking straight down
-fills the frame with the ground colour and looking up with the sky colour, and camera roll moves
-it too. The current cause is `atreeviewer/render/shaders/background.wgsl`, which sets
-`t = 0.5 * (ndc.y + 1.0)` from the fullscreen triangle's own NDC coordinate; nothing about the
-camera enters the ramp, so no amount of camera work can move it. The exact-byte evidence is not
-abandoned: it moves from "top row of the image" to "**at a documented camera pose**", where the
-zenith angles at the top and bottom of the frame are known and the ramp still evaluates to the
-literal `#bdc3c7` and `#2c3e50` bytes, and one new assertion is added proving that a known camera
-rotation moves the ramp. `docs/CONTRACT.md` 4.3, `tests/test_render_channels.py`,
-`tools/visual_acceptance.py`'s `BASELINE_SUBSET` (`01_empty_viewport`, `02_viewport_after_load`)
-and the README rows that quote them all change together, in the same commit, and the baselines are
-regenerated rather than patched. Quality does not drop for any other reason: the user allowed no
-fidelity trade-off anywhere in this phase, only the removal of wasted work.
-
-Ruling 2, the frame path. The viewport presents **directly to the canvas** (`render_to_canvas` into
-the rendercanvas backbuffer); the pixel-readback route stays only where it is genuinely required,
-which is offscreen rendering, the CLI self test and the visual-acceptance screenshots. That is a
-user decision, taken because `ViewerRenderer.read_pixels` allocates a fresh MAP_READ buffer per
-call, copies the texture, submits and then `map_sync`s -- a synchronous GPU stall plus a numpy copy
-in the middle of every interactive frame -- and it is the prime suspect for a sub-10 FPS window.
-The acceptance bar the user set is **at least 30 FPS during interaction, with no sub-10 FPS
-interval at all**, measured on this machine; idle still means no frames. The self test gains a
-gate of the structural kind only: it is a hard red when a frame creates a texture, buffer, bind
-group, shader module or pipeline, or performs a pixel readback, while absolute frame times are
-**reported, not asserted**, and any frame-time number quoted anywhere carries its load witness as
-10.30 and 10.31 require. Raising the 45 s guard, re-cutting the 10.8 slices, adding retries or
-softening assertions remain out. Camera feel stays as it is -- no inertia, no damping, HUD unchanged
-apart from whatever the numbers themselves now show.
-
-Ruling 3, the icons. Both defects are styling, not rendering: `atreeviewer/ui/theme.py:229` builds
-`QComboBox::down-arrow` out of the CSS transparent-border triangle, which Qt's stylesheet engine
-does not render as a triangle and paints as a filled black box, and `theme.py:152-153` sets
-`titlebar-close-icon: none` and `titlebar-normal-icon: none`, which removes the glyphs and leaves
-`QDockWidget::close-button, ::float-button` (line 166) as a 14x14 transparent hit area with nothing
-drawn -- the invisible tab-corner buttons, since the tabs in this app are tabified docks
-(`atreeviewer/ui/dock_manager.py`), not a `QTabWidget`. The user's ruling is that **the program
-paints its own icons into QPixmaps in the theme colours** -- black, white and `#00E5A0`,
-rectangular, no rounded corners, no new asset directory, no font glyph and therefore no non-ASCII
-character anywhere in source (requirement 7.1 still binds, and `tools/check_ascii.py` proves it).
-The fix has to be complete rather than symptomatic: every QSS subcontrol in `theme.py` that uses the
-transparent-border trick is found and converted, not just the combo arrow.
-
-Ruling 4, the Hierarchy tab. The graph view is **removed**, not kept behind a switch: the tab
-becomes an outliner. `QTreeView` with a custom item delegate, virtualized by Qt rather than by hand;
-default expansion **two levels deep**; wheel scrolls and Ctrl+wheel zooms the text; full multi-select
-including subtree selection, with **selecting in the outline flying the viewport camera smoothly to
-the node's bounds**; a row carries name, fold triangle, representation badge (mesh / voxel / LOD
-count), material swatch and a visibility toggle, with details on hover; and a full toolbar -- search,
-expand all, collapse all, locate current selection, visibility bulk actions, node count. Visibility
-off means **the node is not rendered at all** and is not pickable, which is the semantics the
-requirement 4.1 wording already implies. Any test or acceptance frame pinned to the old graph is
-retired in the same change that removes it, and the CLI contract the graph currently feeds has to be
-named and preserved before the file is touched.
-
-Sequencing, as the user chose: the three defects are fixed and verified first, the Hierarchy
-redesign is a later phase. Phase 15 (dev4's end-of-run witness sample and cli trim, dev1's
-`_fallback.py` name-decoding bookkeeping, dev3's `TestProcessExitCodes` timing exposure) is already
-in flight on files this phase must not collide with, so the implementation dispatches for rulings 1
-to 3 wait for dev2's measurements, and the redesign waits for phase 15 to be merged. Acceptance for
-this phase is automatic evidence only -- the user does not want a window started for manual
-confirmation -- which means the frame counters, the per-stage timings and the regenerated
-acceptance frames are the delivery, and a claim of "not laggy" without them is not a claim I will
-merge.
-
-## 10.33 Phase 15 is merged, the presentation route is reversed on dev2's numbers, and wave A opens with four disjoint file sets
-
-Three of the four phase-15 branches carried code and all three were merged into `main` with
-integration commits (`545ccfc` dev/1, `7b68553` dev/4, `7471529` dev/3); the merges are true merges,
-not fast-forwards, because 10.32 moved main past `9f178e9`. No file is shared between them -
-dev/1 is `atreeviewer/cli/_fallback.py` plus `tests/test_core_format.py`, dev/4 is
-`tests/harness.py`/`tests/selftest.py`/`tests/test_cli_end_to_end.py`/`tests/test_static_rules.py`
-plus `README.md`, dev/3 is `tests/test_ui_app.py` alone - so the integration carried no conflict and
-no semantic reconciliation. All four worktrees were then fast-forwarded to `7471529`, which is the
-base every wave-A branch starts from.
-
-The merged tree was measured by me on a quiet machine, which matters because this is the first
-phase whose clock has to be read together with its witness: **799 pass, 0 fail, 7 skip, 36.03 s of
-the 45 s guard, exit 0, load witness pair start 1.04x / end 1.08x against the 1.60 quiet band**
-(`cache/pm/phase15_merged_selftest.json`). 799 is 786 (dev/4's branch figure) plus dev/1's ten
-decoding cases plus dev/3's three ceiling-bound cases, so no test was lost in the merges. The wall
-clock improved from the 40.32 s recorded in 10.31 for one reason: the box was idle during this run,
-which is exactly the condition dev4's paired witness exists to expose. The same mechanism that
-proved the pair works also fired on dev1's branch run - 785 cases, 0 failures, 45.62 s, exit 3, pair
-1.32x then 1.67x, so the guard stopped a run whose own new cases cost 32 ms. That is a machine
-condition, not a case cost, and the ruling follows the doctrine rather than the discomfort: **the
-45 s guard does not move**, delivered acceptance is taken on a machine whose pair sits inside the
-band, and a guard-tripped run is reported with its pair rather than re-run until it passes.
-
-dev3's phase-15 final message was not a delivery. It committed real work (`91a53fc`, +358/-24 in
-`tests/test_ui_app.py`: `CHILD_HANG_ALLOWANCE_S = 15.0` tied to the 10.7 GUI-child allowance, a
-`_child_ceiling_s` bound that only ever *lowers* a raised ceiling, `_load_condition()` in the slow
-message, and `TestChildCeilingBounds` feeding the helper deliberate numbers instead of meeting its
-bounds by coincidence) and then ended its turn stating that the full selftest was still running
-detached and the UI-suite repeats were being held. So the merge is verified by my quiet run of the
-merged tree - the UI suite is in that 799 - but the wiring-gate evidence for the two failure
-directions of `TestProcessExitCodes` was never delivered. It is folded into dev3's wave-A request as
-a carry-over instead of being re-dispatched as work, together with an explanation owed for
-`test_canvas_with_real_asset_exits_clean` moving 0.8 ms to 616.7 ms. A branch that is green in a
-merged tree still owes its gate proof.
-
-Two rulings came out of dev2's diagnosis, and one of them reverses part of what I recorded in 10.32.
-
-**The viewport does not switch to direct canvas presentation.** Ruling 2 told the team to move the
-viewport to `render_to_canvas` and leave readback to offscreen/CLI/acceptance. dev2's measured
-comparison says that route is the wrong half of the fix: delivered frame 19.36 ms / 58.1 fps through
-an on-screen surface against 6.30 ms / 271 fps through the bitmap route, with 0 % of surface frames
-capturable - which would destroy every pixel assertion, the `frame`/`render` PNG contract and the
-acceptance tool, all to buy a route that is three times slower per delivered frame. The real cost was
-never the presentation path: `HeadlessController._frame_stats` (`controller.py:2354-2398`, the int32
-upcast, the float64 ramp broadcast, abs/max, `tobytes()` plus sha1, `np.unique` and the full-frame
-mean) runs 140.5-231 ms per frame and is 91-95 % of the frame, on top of two texture-to-buffer
-readbacks per frame (the 10.5 MB staging buffer allocated and destroyed at `renderer.py:1692-1736`
-per call), a per-frame material re-upload, `_rebuild_draws` twice per presented frame and 98 bind
-groups per frame (`renderer.py:960-1010`). So the route stays bitmap, and the surviving half of
-Ruling 2 - no pixel *evidence* computation in the interactive frame path - is what gets built. I
-record this as my deviation from a user ruling taken on my own wrong premise, and I will state it to
-the user rather than bury it: the acceptance they asked for is 30 FPS during interaction with no
-sub-10 FPS interval, and that target is reachable through laziness where it is not reachable through
-the surface route.
-
-**Wave A file sets are disjoint by construction**, because 10.32's rulings 1 and 2 both want
-`controller.py`, `harness.py` and `README.md`:
-
-| member | files | work |
+PASS 721 ms，在真实资产上把六层中的每一层都画了出来。这个代码库已不再只有语法覆
+盖，因此 10.9 的规则可视为已满足。剩下的 BLOCKED 条目只有
+`TestProcessExitCodes.test_module_entry_forwards_the_launch_switches_it_accepts`
+，归属 dev4，在等 `python -m atreeviewer` 接受 `--exit-after`。这个开关已在阶段
+5 交付，这个测试在合并后的 main 上也已变绿，因此 10.9 与 10.11 合起来不再留有任
+何 blocked。
+
+### 10.12 体素材质 id 按砖块存储，到达 GPU 时必须按体素展开
+
+`core` 存储体素表示的 `element_material` 时按每砖块一个 id，而渲染器需要每个体素
+一个 id。`render/geometry.element_ranges` 过去比较两个大小，发现不等，就把整个表
+示一律用材质 0 绘制，同时记下一条备注。用户需求 5.1 由此得到一个静默的错误答案，
+而在已退役的去重前烘焙上实测，代价是真实的：A 档 1574331 个体素中有 221460 个
+（14.1 per cent），D 档 198670 中有 17804 个（9.0 per cent）。
+`render/geometry.py:804-814` 现在会拒绝。规则：用
+`np.repeat(material_ids, geo.brick_counts)` 展开，或经由 `geo.voxel_brick_index`
+索引（dev1 已验证两者逐元素一致）；两者都不可用时要抛异常，而不是降级。
+`render/_fake.FakeGeometry` 必须带有 `brick_counts` / `voxel_brick_index` /
+`brick_count`，因为省略这些字段的 fixture 只能证明那个破损的形状。至少一个测试必
+须断言：真实体素表示产生多于一个 `ElementRange`，并且这些范围要画出不同的结果。
+归属方 dev2。
+
+### 10.13 ``tools/visual_acceptance.py`` 是 ``ui`` 之外唯一使用 Qt 的模块
+
+Qt 隔离规则是为了把 wgpu 与 PySide6 挡在 `core`、`render` 与 `cli` 之外，让无头
+路径保持可导入。dev3 的验收测试框架要驱动真实的桌面窗口，所以 Qt 归这个框架管，
+框架本身以带注释的显式单文件形式列进白名单。三道检查压住这个例外的代价：
+`atreeviewer/` 之下的任何东西不得从 `tools/` 导入；默认自测不得启动这套测试框
+架；白名单保持逐条枚举，不用 glob 或目录规则。想靠把工具挪进 `ui` 来绕开检查，是
+错的修法；那等于把一个桌面截图驱动放进交付的包内。归属方 dev4。
+
+### 10.14 ``alpha_clip`` 0.0 是一个取值，不是哨兵值
+
+需求 5.4 把默认值固定在 0.333，而 UI 滑块与 CLI 校验器都接受 0。着色器却把
+`alpha_clip <= 0` 当作“未设置”，并回退到帧默认值，于是用户能选到的极端值不可达。
+规则：0.0 的含义是“什么都不裁剪”，且必须真正参与比较；未设置的标记由打包侧选定，
+取负值，绝不是一个合法设置。`DEFAULT_ALPHA_CLIP` 位于 `core/materials.py`，`ui`
+与 `shaders` 读到的那个 0.333 写法仍以它为唯一来源。必须有一个测试证明：在真实贴
+图上，0.0 保留的片元严格多于 0.333。归属方 dev2。
+
+### 10.15 节点标签跟随投影尺寸，空会话不是错误
+
+`LABEL_ZOOM = 0.28` 只是个原始缩放常量，于是标签可见与否取决于缩放数字，而不是节
+点在屏幕上的样子；同一个设置在 1280x800 与 4K 面板上看起来不同。规则：拿叠加层已
+经为选中外形算出的投影盒宽度当判定门限，且始终绘制选中与悬停节点的标签。需求 1
+是一个以空白启动的窗口，因此没加载任何资产的会话是正常状态：状态行不得为这种会话
+报 `render failed`。"Nothing loaded yet" 与 "the renderer threw" 必须是可区分的
+字符串。归属方 dev3（两者都是），标签规则的范围限于 `ui/hierarchy_graph.py`。交
+付后的更正：本节最初写的是 `render/overlay.py`，这个路径在本仓库中并不存在。
+dev3 用 `git ls-files` 核实了这一点，并在层次图内部以投影设备像素盒宽度
+（`LABEL_MIN_BOX_PX`）设门限，把 `LABEL_ZOOM` 改为仅作回退。要找标签规则，应当去
+`ui` 里找，而不是 `render`。
+
+### 10.16 自测通过意味着真实资产确实画过
+
+默认自测过去在随附资产缺失时只打印一条警告就通过，因为档位选择器把缺失的环境读作
+A 档，每条真实资产像素断言又全部跳过。那不算验收。规则：随附资产缺失、或每条真
+实资产像素断言都跳过时，默认运行必须失败并返回一个独有的退出码；显式的 `--quick`
+开关是唯一出路。反面情形本身就是一个测试。正是这一点，让用户那句“交付前所有测试
+都通过”有了意义。归属方 dev4。
+
+交付值：那个独特的码是 `EXIT_ASSETS = 4`，不是 3，因为 3 已经是 `EXIT_BUDGET`；
+dev4 选的数字胜过我建议的那个，这是正确的决定。项目经理在合并后的 main 上实测：
+一次资产确实不可达的运行会打印
+`NOT GREEN: no shipped asset evidence in this run (exit code 4)`，并以 1 退出，
+因为有 7 条断言失败、2 条出错，资产缺失报起错来毫不含糊；`--quick` 以 0 退出，但
+会打印退出横幅，并列出两个需要随附资产的条目。没有任何路径会悄悄打印绿色。
+
+### 10.17 可用性判定只留一份实现，且没有帧率目标
+
+`ui/facade.default_available_channels` 复制了 `render/channels` 的规则，且已漂移
+（这个副本无条件返回全部四个 UV 集，还丢掉了 `has_tangents`）。规则：`ui` 把可用
+性判定委托给 `render/channels`，自身不拥有任何通道谓词，且 `cli` 必须传入在用的
+材质表，以便 9.2 节的 10.13 能够决定两个贴图通道。在 RTX 4060 上实测吞吐为 17.4
+fps（5.3 million 体素用例），空闲检测器让呈现次数减少了 57 per cent。需求 4.4 要
+求帧时间可见，也要求视图静止时停止渲染；这条需求没有设定最低帧率，因此任何测试都
+不得断言帧率目标。归属方 dev4（控制器接线）、dev3（门面委托）。
+
+### 10.18 关闭标签页必须释放 GPU 表面
+
+`DockManager.close_tab` 重设了父级并删除了停靠面板，却从未走完释放 wgpu 表面的那
+条面板调用链；`MainWindow` 里宽泛的 `except Exception: pass` 又把这个不匹配悄悄
+吞掉了。反复打开与关闭多个可视化标签页后，渲染器会留下一个不属于任何窗口的表面，
+这正是 10.7 要防的那类进程级崩溃。规则：关闭标签页要走与 `closeEvent` 相同的
+dispose 路径；裸 except 收窄到文档所述的形状差异；失败要记录下来，而不是吞掉。回
+归测试跑在那个已能检测退出码 139 特征的测试框架上。归属方 dev3。
+
+### 10.19 阶段 6 在合并后的 main 上验收通过
+
+阶段 6 以 044b9d0（dev/2）、a7f2feb（dev/4）、471ac65（dev/3）、32f8208（dev/1）
+合入 main；四者的文件集互不相交，每一次合并都干净。项目经理报告了验证结果，成员
+没有自报：621 pass、0 fail、0 error、1 skip；连续三次运行分别是 33.36 s、34.70 s
+与 33.67 s，退出码 0，随附资产的档位 A、B、C、D 都已读取。本轮关闭的条目：
+10.12（按砖块记录的体素材质 id，现在以体素为单位到达 GPU，
+`test_real_voxel_representation_paints_two_material_colors` 就是看得见的证明）、
+10.13（Qt 静态检查和验收工具一致，0 fail）、10.16、10.17、10.18
+（`TestTabDisposal` 断言了 `detach_target`、`mark_target_destroyed`、`dispose`
+的确切顺序）。另有一项有界的异步加载节拍 -- 这项节拍现在能自校准，三次运行全部保
+持稳定。此前悬而未决、现在批准的裁定：`_fallback.element_material` 那一列是按砖
+块的，与 `core/model.py` 和第 3 节都一致，所以 dev4 修改独立判定基准是在纠正基准
+本身，不是越权；`load_async` 的回复里没有 `pid` 键，README 记录的实测形状就是契
+约；成员要把自己的分支合入 main 再重跑，不得对已经合并的分支做 rebase。
+
+### 10.20 空视口是一帧已渲染的画面，不是黑色矩形
+
+需求 4.3 把背景固定成一段锚定在世界里的天空/地面渐变：端点在地平线之上取
+`#bdc3c7`、在地平线之下取 `#2c3e50`，所以在默认级别的相机姿态下，读到的就是顶部
+`#bdc3c7`、底部 `#2c3e50`（10.35 节记录了这个模型，也记录了确切字节所在的位
+置）。需求 1 又说，应用以一个空白的 1280x800 窗口启动。两条放在一起看：任何资产
+加载之前，渐变就必须已经可见。阶段 6 的验收截图 `02_01_empty_viewport.png` 是黑
+的，配着 `RENDER 0.00 ms`，而 `06_02_viewport_after_load.png` 却显示出了渐变，所
+以背景 pass 到现在仍和“有东西可画”绑在一起。规则：绘制列表为空时，渲染器也要产出
+一帧渐变；ui 则要在目标附加之后、最后一个标签页关掉之后，至少请求并呈现一帧。权
+属在这里做了拆分，为的是没人编辑同一个文件：dev2 拥有 `atreeviewer/render/**`，
+不借助 Qt，而是在离屏画面里断言顶行与底行的像素作为证据；dev3 拥有
+`atreeviewer/ui/**`，用现成的离屏窗口测试框架，证明启动时和关掉标签页之后都有帧
+呈现。空闲检测器仍然可以在那一帧之后停下；`RENDER 0.00 ms` 叠在正确的渐变之上是
+如实显示，叠在一片黑上就不是。
+
+下面两处更正都来自实测，也都是我改的，因为这段文字是我写的：
+
+- 背景 pass 从来就不是“与有东西可画绑定”的。dev2 在 7929888 里实测过：从契约 4.3
+  起，渐变一直无条件绘制，开销 3-7 us（`stats()["last_background_ms"]` 的中位数
+  是 0.0031-0.0066 ms），不会逐帧分配任何东西，10.20 也没有引入额外的绘制记录。
+  所以验收帧发黑，原因不在渲染器的某个条件上，而是根本没有任何帧来源 -- 也就是
+  10.22。
+- ui 那一半也从来就不是“没有请求一帧”。dev3 追踪了当时在用的窗口：标签页确实一直
+  没拿到帧，也把全部 8 次尝试都用尽了，可上游每一次都返回拒绝，理由是
+  `no asset loaded`（`presented 0`、
+  `capture_note: image save failed: no frame source publishes a pixel readback`
+  ）。我那份阶段 7 任务书说的恰恰相反，是错的。本节里权属拆分那部分仍然成立，诊
+  断那部分不成立。
+### 10.21 必须证明 CLI 覆盖了需求，而不是假定如此
+
+需求 8.1 规定，自检要为每一项功能都走一遍 CLI 接口。默认运行确实演练了一大套动
+词，但没有任何地方写明每个动词对应哪条需求，于是某条需求唯一的那条断言，可能在无
+人察觉中丢失。规则：`tests/test_cli_end_to_end.py` 带一张显式的需求映射表，原始
+任务书里每条带编号的需求占一行，每行至少点名一条 CLI 命令和跑它的测试。一旦表里
+的某条命令从 `cli/protocol.py` 消失，或者某条需求行已经没有在用的测试，静态检查
+就必须失败。归属方 dev4，范围只限 `cli`、`tests/selftest.py`、
+`tests/harness.py`、`tests/test_static_checks.py`、
+`tests/test_cli_end_to_end.py` 和 `README.md`，不得触碰任何 `ui` 或 `render` 文
+件。
+
+第 8 阶段批准了 dev4 的交付内容（f9e83c6、fa4c765），也批准了四条规则，防止这张
+表退化成摆设：
+
+- 一行点名一个跑在交付默认档里的用例，才算完整，所以这张表带着帧列和档位列；只由
+  子进程或验收截图证明的行必须照实写明，不能写得看着像已覆盖；
+- `README.md` 镜像这张表，而不是手抄一遍，`tests/test_static_rules.py` 再比对两
+  者，于是漂移会变成一个失败的测试，而不是一个没人记得的文档缺陷；
+- 需求级的全集只在 `cli/protocol.py` 里定义。成员手里那份动词列表的副本只是冻结
+  的 fixture，而读取这份冻结副本的那条规则，证明不了协议的任何事；
+- 矩阵里的一行，只有在能指认到具体某次运行之后，才从 implemented 变为 verified。
+  这张表记录的是测试的证据，不是产品的证据。
+
+### 10.22 空会话是可渲染的状态，拒绝本身才是缺陷
+
+`cli/controller.py` 用 `require_resource()` 给 `render` 与 `render_to_target` 设
+了门禁，所以只要还没加载任何东西，每个帧动词的回答都是
+`CommandError: no asset loaded, run 'load <path>' first`。启动窗口一片全黑，根源
+就在这里；这也是需求 1 与 4.3 上最后一件尚未关闭的事。规则：空会话是一种状态，不
+是错误。帧动词必须回一个真实的帧：这一帧的像素就是 4.3 渐变，叠在空的绘制列表之
+上，因为使用者第一眼看到这个应用时，看到的就是文件还不存在时的这个窗口。数据动词
+继续拒绝 -- `summary`、`nodes`、`tree`、`select` 和材质类动词确实无物可描述，这
+种场合还给一个无声的空回答，是更危险的误判。`fa4c765` 让空的*选择*变得可渲染，这
+必要但不充分：那个状态是资产已经加载、什么都没选中，和本条说的不是一种状态。归属
+方 dev4，范围 `atreeviewer/cli/**` 与 `tests/test_cli_*`。
+
+还有两条推论，成员必须遵守、不得绕开：
+
+- 不能只因为窗口打开了就创建 device。渲染器留到第一个帧请求时再惰性构建；如果这
+  台机器上构建不出渲染器，回答必须是一行讲明原因的如实说明，绝不能是 traceback，
+  也绝不能是 exit 127；
+- 空会话现在会先绘制，到达 400 ms 的空闲预算就停。凡是措辞为 "frame requests
+  went unanswered" 或 "burns no frame budget" 的 ui 断言，说的都是旧的拒绝行为，
+  必须改成 "produces the gradient frame, then stops"。归属方 dev3，范围
+  `atreeviewer/ui/**` 与 `tests/test_ui_*`。
+
+### 10.23 跑不起来的门禁就是红线，基线不等于需求
+
+同一轮里，这个项目两次低估了自己的问题。两处问题都是把套件跑了两遍、而不是一遍，
+才暴露出来的：
+
+- `TestCanvasLifetimeProbe._assert_only_known_exit_noise` 读的是
+  `self.probe_ok`，而这个属性在任何地方都不存在：子进程只是原样打印字面量
+  `probe_ok`，这个文件里又没有 PHASE 前缀机制。rendercanvas 的退出竞态不出现时，
+  这个方法提前返回，所以那一行坏代码偏偏要等竞态真的发生才走到 -- 也就是这个方法
+  本要容忍的那个时刻 -- 然后抛出 `AttributeError`，把本该容忍的噪声变成 3 个
+  error（我的第 2 次运行：707 pass、3 error、38.33 s；第 1 次运行：710 pass、0
+  error、37.02 s）。规则：凡是做容忍、重试或分类的分支，都必须有一个用例来演练，
+  用合成手段构造出对应条件，把分支真正触发一次。拿不到确定性输入的门禁其实从来没
+  有运行过，哪怕报告显示通过。
+- `tools/pixel_baseline/01_empty_viewport.png` 整幅都是 `#0a0a0a`，因为控制器把
+  那一帧拒掉了，而 `01_empty_viewport` 又被列在 `BASELINE_SUBSET` 里，配的
+  `BASELINE_MAX_MEAN_ABS` 是 0.5。这份存档像素把一个缺陷冻结成了必然失败的基线，
+  让真正修好的代码反而通不过。规则：基线记录的是满足某条需求的状态。状态已知有缺
+  陷时，截图只做记录、只加注，不做门禁；需求本身要由像素形状来断言（取文档化的水
+  平姿态：顶行 `#bdc3c7`，底行 `#2c3e50`，沿列单调递减）。section 10.35 继续保留
+  那份逐字节证据，另外加一道门禁，管的是俯仰姿态下地平线的滑动。归属方 dev3。
+
+### 10.24 只因拒绝才存在的提示语，拒绝修好后必须依然存在
+
+10.22 拆掉了控制器对空会话的拒绝，这一拆连带带走了一句用户可见的提示语。
+`atreeviewer/ui/viewport_tab.py` 只在拒绝分支上（第 1152 行）写入
+`self._idle_note = status_text.not_loaded_note(error)`，又在成功的那一帧上把提示
+清除（第 1157 行、第 1166 行）。于是帧一到，视口就不再说明自己处于什么状态：
+`tests/test_ui_app.py` 里那两个断言 `idle_note == NO_ASSET_HINT` 的门禁（进程内
+的第 1666 行，还有第 4129 行那个子进程探针 `empty_note`）在合并后的 main 上转为
+失败，需求 1 的首屏也在视口里丢掉了 "use File > Load atree, or drop an .atree
+file here" 这句引导。
+
+裁定：空会话既是画出来的状态，*也是*说出来的状态。视口还得给用户两样东西：一个
+4.3 渐变帧，一句无资产提示。提示要从会话状态取 -- `render` 现在返回的 `asset` 字
+段，或门面上等价的状态查询 -- 绝不从错误路径取，也不能靠压制 `frame_error`、
+`RENDER_FAILED` 的措辞或状态栏来换取。资产加载完成、带几何内容的帧一落地，这条提
+示就恢复为空。给团队的规则：一个修复移除了一处拒绝，就要 grep 出那处拒绝打出来的
+每一条消息、提示和状态字符串，给每一条找到一个基于状态的来源，找不到就删掉这条提
+示语。一段提示语如果只因某件事失败才存在，本身就是缺陷；失败被修好的那天，它就暴
+露出来。归属方 dev3。
+
+这一条已在 d1c86f9 满足。`viewport_tab._empty_session_note()`（第 1290 行，写入
+发生在第 1171 行）先查帧回复里的 `asset` 字段，查不到再回退到 `_asset_state()`；
+这个方法不读任何错误文本，失败字段保持 `_apply_frame` 设置的值。两个门禁在我自己
+的运行里都通过了，桌面清单也证明这句话确实送到了用户面前，不只是快照里能看到：
+`empty_window.status_bar` 是
+`no asset loaded - use File > Load atree, or drop an .atree file here`，
+`empty_viewport_gradient.state` 同时是 `gradient`，在启动尺寸下是
+`presented 1 / requests 1`。这条通用规则如今约束每一位成员：删一处拒绝之前，先把
+那处拒绝过去打印的消息一条条找出来。
+
+### 10.25 基线不得拿允许变化的数字做门禁
+
+在 b829218 上，`tools/visual_acceptance.py` 报告：`02_viewport_after_load`
+FAIL，mean_abs 0.315（上限 0.5），shifted 0.338%（上限 0.200%），worst channel
+229。每一个有差异的像素都出现在第 11..281 行、第 2025..2210 列 -- 正是视口 HUD
+里的帧时长读数：本次运行显示 `RENDER 0.26 ms`，归档写入时显示
+`RENDER 73.59 ms`。这个数字会变，是因为 10.22 把 device 的创建改到了第一个帧请
+求，资产到达之前流水线就已预热完毕。渲染出来的还是那个模型，没有任何物体移动。
+
+裁定：把帧时长读数从像素比对中排除。排除区域从 HUD 自身的几何推导而来（含窗口坐
+标与设备像素比），推导过程也一并记录在案 -- 不是凭空划一个魔法矩形。排除必须精
+确：只排除 `RENDER <ms> ms` 里的那个数字；`CHANNEL <name>`、`IDLE`、体素后端各
+行、`debug layers` 和 `stop when still` 照旧受门禁约束。还要有一个测试同时展示这
+两半，并证明条带会跟随窗口尺寸变化。全局容差不放宽；一张截图只能走撤回途径离开
+`BASELINE_SUBSET`，绝不悄悄离开。给团队的规则：基线只对产品能复现的状态做门禁；
+报告测量值的字段（毫秒、字节数、时间戳）由自己的门禁断言，不靠像素相等。撤回靠的
+是证明，不是论证。若同一个构建渲染两次，结果逐字节不同，那说明过期的是归档基线而
+不是产品；这个 id 就带着这份证据撤回，并在冻结时重新抓取一次。
+
+已在 d1c86f9 满足，而且遮罩是推导出来的，不是抄录下来的：
+`StatusOverlay.readout_geometry()` 把 `time_label` 的框映射进待拍摄的 widget，按
+卡片再加 `READOUT_SLACK` 放宽，然后 `readout_device_rect()` 以
+`image_width / logical_width`（此处为 1.75）向外取整换算。于是对一次 2240x1206
+的抓取，条带落在 `[2014, 15, 2240, 48]` -- 2701440 个像素中的 7458 px，占
+0.2761%。`BASELINE_SUBSET` 当天从 3 个 id 增长到 4 个；离开的途径是如今非空的
+`BASELINE_WITHDRAWN`，其中写明了理由，`--update-baseline` 拒绝覆盖。那次运行比对
+了四个 id：mean_abs 0.000 / shifted 0.000% / worst channel 0，被遮罩盖住的读数却
+相差三个数量级（归档的 `RENDER 71.96 ms` 对上当前运行的 `RENDER 0.27 ms`）。条带
+该窄到什么程度，有专门用例佐证：`TestHudReadoutMask` 证明其他 HUD 字段全在条带之
+外。在 d34650c 上子集是三个 id，撤回的那一对仍会记录进
+`pixel_baseline.drift_measured`；dev7 的三态拆分目前还没有落地。
+
+### 10.26 第 10 阶段已合并，依赖空载机器的门禁仍是缺陷
+
+dev/4（`33f02c7`，父提交 `38ff211`、`9f408db`）已用 `--no-ff` 合进 main，合并提
+交 `4d92264`。这份 diff 只涉及 `README.md` 和 `tests/test_cli_end_to_end.py` --
+220 行新增、222 行删除 -- 不可能碰到 10.24/10.25 的 ui 工作，本文件也不在其中。
+
+验证我在合并后的代码库里亲自跑，不采信 dev4 的报告。`ACCEPTANCE_IN_FLIGHT` 是
+`{}`，取代了那两处拒绝的收口文字，我逐条引用核对过。映射表和 README 现在指向的每
+个测试名，都能解析到一个在用的方法；这些数字在第 7 轮基线 `4082ce3` 上刷新过，是
+在本 worktree 里读的，不是从旧 worktree 带过来的：
+`GuiLinkageTest.test_offscreen_window_starts_loads_and_closes` 位于
+`tests/test_cli_end_to_end.py:5597`，类位于 `:5303`；
+`TestRealAssetLaunch.test_an_untouched_window_reads_as_an_empty_session` 位于
+`tests/test_ui_app.py:2172`，类位于 `:1662`；
+`TestCanvasLifetimeProbe.test_offscreen_launch_with_canvas_exits_clean` 位于
+`tests/test_ui_app.py:5417`；以及注释中点名的四个 `test_cli_empty_session` /
+`test_render_channels` / `PixelEvidenceTest` 用例。`REQUIREMENT_FRAMES` 里的每个
+帧 id 都存在于 `tools/visual_acceptance.py`，包括 `01_empty_viewport_gradient_*`
+这一族：本工具在 `:1717` 从
+`Capture.EMPTY_RESIZE_SIZES = ((760, 520), (1040, 700))` 构建它们，在 `:1814` 写
+出。在 `4d92264` 上跑三次交付档：754 pass / 0 fail / 0 error / 7 skip（0
+blocked），分别用时 36.62 s、37.42 s 与 35.93 s，每次 exit 0。随包发布的 80 个文
+本文件（`.py`、`.md`、`.wgsl`、`.toml`、`.txt`、`.json`，不含 `assets/` 与各工作
+树），我逐个做了字节走查：0 个文件带大于 127 的字节。所以 7.1 在合并后的代码库里
+成立，而不只在某个成员的子集里成立。
+
+dev4 提出的四点，三点在本节裁定：
+
+* 10.8 里过时的切片句子，已在原处标注为被取代；凡是引用那一行的人都会继承这个标
+  记。数字一个都没改；`ui 16 s / cli 16 s / steps 2 s` 已经作废，有约束力的是
+  d1c86f9 的切分（core 4 / render 4 / ui 11 / cli 20 / static 3 / steps 3）。
+* `tests/selftest.py:13` 处印的 `contract section 9.4` 出处标注是错的：45 s 的权
+  威依据就是本节。这只是 dev4 文件里一条既不改变行为、也不改变任何实测数字的注
+  释，不值得为它专门跑一轮。下一个触碰 `tests/selftest.py` 的人把它改指向 10.8。
+  打印出的数字本身保持正确 -- 那才是工具使用者读到的东西。
+* 矩阵的 `test that runs it` 列保持 CLI 动词范围，10.21 不做修订。这一列的含义是
+  “真正驱动本行所声称的那些 CLI 动词的用例”，而
+  `test_a_mapped_verb_is_actually_sent_where_the_row_points`
+  （`tests/test_static_rules.py:731`）正是防止这一列沦为摆设的那道关卡。某一行的
+  ui 侧证明放在 `REQUIREMENT_GAPS` 和表格下方的 README 条目里，行 1 和 4.3 如今
+  逐字载着这条证明。拓宽这一列，只会迫使静态规则少做断言，换来的不过是一个整齐的
+  小格，并不值。
+
+第四点是产品缺陷，归属 dev3，直接派发，不必争论。
+`TestHudReadoutMask.test_the_band_covers_the_ink_the_readout_actually_paints`
+（`tests/test_ui_docks.py:5684`，添加于 dev3 的 `165e7c5`）在 dev4 的 6 次交付档
+运行中失败了 1 次，报
+`AssertionError: 0 not greater than 40 : nothing was printed where the readout should be`
+。我在 `4d92264` 上的样本：六次完整交付档运行全部通过（754 pass / 0 fail / 0
+error / 7 skip，用时 36.62、37.42、35.93、34.77、39.11 和 38.25 s，每次 exit
+0），另用 `python -m unittest` 单独重跑这个用例 8 次，也全部通过。因此 12 次交付
+档运行（我的六次加 dev4 的六次）中，失败率约为 12 次中 1 次，且单独重跑不复现。
+机制能把范围收窄：`_hud()` 先 `host.show()` 再 `_pump(8)`，`ratio >= 1.0` 断言也
+通过了，抓到的确实是一张尺寸正确的图片，只是读数框里没有强调色墨迹 -- 抓取时绘制
+还没发生或还没 flush，而不是 10.25 的遮罩算术出了错。这道门禁只有事件循环配合才
+能通过，正是 10.23 从另一侧裁定过的那类缺陷。这已是本文件里第二个偶发用例，所以
+重试循环、反复抓取直到非空、条件性跳过都是错的修法：它们只会掩盖竞态，还要花掉
+10.8 的 ui 切片去换一个假通过。动笔前注意余量：这个文件自行设定的上限是
+`TIME_BUDGET_S = 3.4` （`tests/test_ui_docks.py:4642`）。这项预算已作废 -- dev3
+把它移到 `3.8`，现位于 `tests/test_ui_docks.py:4927`，见 10.33。下面那句关于余量
+的话出自测得 3.4 的那次运行；我合并后的运行把这个套件测到 3.221 s 和 3.316 s，于
+是一次确定性重绘与预算失败之间只剩 84 ms。要求的修复：给这个用例一次确定性的绘制
+-- 强制叠加层同步重绘，或渲染进一个由测试自己拥有、设备比已知的 `QImage`，让墨
+迹在统计像素之前必然存在。两个 `> 40` 断言和内侧/外侧条带断言至少和现在一样强，
+用故意破坏条带的方法证明门禁仍有区分力，并报告这个用例修复前后的自身开销。归属方
+dev3，文件是 `tests/test_ui_docks.py`；不要把范围扩大到 `status_overlay.py` --
+除非最后证实缺陷出在生产绘制的路径里，那种情况要在报告中说明，而不是悄悄改掉。
+
+### 10.27 第 11 阶段已合并；审计结论与需求 1 的最后一个缺口已派发
+
+dev3 用 `dev/3` 上的两个提交(`c95dff5`、`f971039`)交付了第 11 阶段，改动只落在
+`tests/test_ui_docks.py`(+60/-6)。合并前我对照 10.26 的派发核对了 diff：这个像素
+用例现在自己构建一帧 -- 先对卡片和宿主调用 `ensurePolished`，再调用生产代码里的
+`StatusOverlay.reposition()`，然后用一次 `QWidget.render(host, image)` 渲染进一
+张 QImage(这张图归测试自己所有、与宿主设备的像素比一致)，再转换为 RGB888 --
+fixture 只对这一个用例取 `pumps=0`。测试没有重试，没有一直抓取到非空才停，也没有
+条件性跳过；四个断言(`ratio >= 1.0`、两个 `> 40` 的墨迹计数、内侧/外侧条带的包含
+关系)原封不动 -- 条带计算之下没有任何 diff 块。`status_overlay.py` 和其余一切逐
+字节相同，所以 10.25 的遮罩条带和四份归档基线都不受影响，无需重新归档。dev3 的区
+分性证明照单接受：三次变异都在内存里直接改源码，各自恰好翻转一个断言；M3(把参与
+计数的框上移 24 px)以 hits=0 逐字复现了 dev4 最初的失败文本 -- 这正是真实像素证
+据与改了名字的矩形算术之间的分界。dev3 在空载和故意压满的机器上试了 104 次，都没
+能复现最初那次失败，所以如实的裁定依旧：结构性证据已经排除这个依赖 -- 带插桩的
+`QApplication.processEvents` 显示，用例运行期间旧路径走完了 8 轮事件循环，新路径
+为 0 轮；这次失败只观测到一次，所以根因仍只是一条记录在案的假说(前一个套件拆卸时
+延迟的删除与重新 polish，在 `_pump(8)` 内部就消化掉了)，而不是定位清楚的缺陷。以
+`b8101e0` 合并(`git merge --no-ff dev/3`)。在合并后的代码库上按交付档复验：A 运
+行 754 pass / 0 fail / 0 error / 7 skip，用时 34.95 s；B 运行结论相同，用时
+35.53 s；两次均 exit 0。套件表里 `test_ui_docks` 的进程实际耗时是 3.279 s 与
+3.621 s，模块自己的 3.4 s 门禁仍然通过。dev3 的开销报告成立：新路径开销低约 30
+ms，还消除了类级耗时的抖动。
+
+dev1 当天交回了对 `c6651f1` 的只读最终审计，其结论并入如下。确认部分把全部八条用
+户需求都映射到了在用的测试与帧上，没有任何内容与已交付的证据矛盾。发现的事项，按
+如下方式处置。第一，用户需求 1 的两个加载入口(按钮和拖入的文件)只做了端点测试：
+`MainWindow.open_path` 有直接的测试，拖放接受的辅助函数 `_first_supported_file`
+有测试，`action_load` 那边只检查 `isEnabled()`，在测试里 grep 不到任何对
+`dropEvent(` 的引用 -- 派发前我自己复跑过这条 grep -- 所以对照明确的需求措辞，这
+是一个真实的接线证据缺口，不是吹毛求疵。这一条已派发(见下)。第二，需求映射表的行
+号，与用户自己对这八条需求的编号有分歧(表中的 2、6、7 指容器读取、JSON 协议与依
+赖解析)，README 已如实说明任务书从未提交、十八条行里有十条是 INFERRED；不要求返
+工 -- 最终验收结论由 PM 给出，把用户的编号直接映射到证据上，而不是经由矩阵。第
+三，实际耗时拒绝分支(`FIRST_FRAME_BUDGET_MS = 250.0`，以及
+`viewport_tab.py:_debt_open` 里 `:819-821` 处的 `time.monotonic` 拒绝路径)从来没
+有被测试覆盖过，首帧证据只能依赖尝试次数门禁；记为已接受的风险，不在最终交付阶段
+派发。第四，有一个绝对时长门禁(`tests/test_ui_app.py:1844` 的
+`assertLess(window_ms, 400.0)`)竟与本仓库自己的原则并存 -- 带硬时限的时长断言只
+有在快机器上才通过 (`tests/test_cli_end_to_end.py:3548`)；这个门禁在本机每一次交
+付运行中都通过，记为下次触碰这个文件时要修的不一致，不派发。第五，
+`test_command_surface_is_complete` 把任何异常都算作 "dispatched"，所以 8.1 的映
+射行并不像它的名字那样强；CLI 接口面本身由语法测试证明，此事记录在案，不返工。第
+六，审计的缺口清单(菜单栏、可拖拽布局、中键平移、多选、Ctrl+O、ASCII 与目录规
+则：有 UI 测试但没有矩阵行)已记录在案；这些行为都带有 visual_acceptance 帧与 UI
+门禁，所以这个缺口是记账问题，不是证据问题。单一平台的证据风险依然成立，最终结论
+里还要重申这一点。
+
+派发(第 12 阶段，归属方 dev3，参照 36a3d8bd)：给用户需求 1 补上两个接线校验关
+卡。一个是拿一个携带 .atree 文件 URL 的合成拖放去驱动真实的 `dropEvent`，断言加
+载按文档化的状态启动，外加一个不支持后缀的反向用例；另一个是触发 `action_load`，
+给文件对话框打桩、让它返回一个真实资产路径，断言 `open_path` 收到了这个路径，外
+加一个取消用例：取消时不启动加载，也不会凭空报错。只改测试；只有接线确实坏了，才
+允许在 `atreeviewer/ui/main_window.py` 里做最小修复，并附上有区分力的反向证明。
+不许削弱，不许跳过；ui 预算与 45 s 档依然有约束力；ASCII 与 3.10 门禁依然有约束
+力。交付返回后，我负责验证、以 `--no-ff` 合并，然后才发布最终的逐需求结论。
+
+10.28 第 12 阶段 -- 两个加载入口都补上了接线测试，需求 1 的证据已经完备。dev3 交
+付了两个提交(`e35fef1`、`e0678b3`)，改动只落在 `tests/test_ui_docks.py`
+(+237/-6)；对 `atreeviewer/`、`docs/`、`README.md` 与 `tools/` 的 diff 为空，所
+以 10.27 的裁定成立，不需要生产补丁：过滤器挡下的拖放，窗口静默忽略，这本来就是
+文档化行为，没有原因行，也不需要改 `main_window.py`。验证过的内容：门禁 1
+(`test_a_dropped_asset_is_a_load`)用一个 url 垫片驱动 `dragEnterEvent` 与
+`dropEvent`，垫片里 url 转本地路径、后缀过滤和拖放处理都是真实代码；接受一个真实
+的 `.atree` 后，`load_state()` 报 phase=running / mode=async / path 等于拖放的那
+个路径，`wait_for_load(2000)` 之后 phase 为 ready 且 `loaded_path` 不变。两个反
+向用例各自隔离一个拒绝原因 -- 一个是存在的 `dropped_ginkgo.txt`(只差后缀)，另一
+个是不存在的 `C:/data/never_written.atree`(只差存在性) -- 两者都断言 enter 与
+drop 均未通过、整个 `load_state()` 字典纹丝未动、`status_messages()` 计数不变、
+`currentMessage()` 逐字节相等。门禁 2 (`test_the_load_action_prompts_then_loads`
+)在 `_prompt_open_path` 接缝处打桩 `QFileDialog`，按实例监视 `open_path`；取消
+分支先在一个全新窗口上跑(什么都没看见、没有 phase、没有 pending、没有 loaded
+path、零次拒绝、两条状态读数均未变)，正向分支再断言四个对话框参数 -- 标题 "Load
+atree"、过滤器 "*.atree"、监视到的路径等于 `open_path` 收到的值，而且走的是同一
+套 running/async/ready 身份。测试里 `dropEvent(` 与 `action_load.trigger(` 的覆
+盖计数都从 0 变成 2。dev3 的十个区分性证明(D1..D9 外加 D2b)照单接受：D2/D8 切断
+触发器到槽的连接，D9 展示对话框已经给出应答时的同样失败(说明确实在向 Qt 取应答
+)，唯有 D2b 单独锁住从询问到 `open_path` 的交接，于是三段链路可以独立归因。在进
+程内实测，用真实 `QApplication.sendEvent` 派发原生 `QDropEvent` 并不可用
+(delivered=False、状态未变，原生事件还会接管其 `QMimeData` 的所有权)，所以这个垫
+片已是现有最强形式，并已写进类 docstring -- 记为已知限制，不是缺口。经 PM 签署的
+预算裁定： `TIME_BUDGET_S` 按实测依据从 3.4 移到
+3.8(`tests/test_ui_docks.py:4927`) -- 空载 24 次运行最大 3.42 s；团队负载下 16
+次运行最大 3.56 s，其中六次超过旧的 3.4， 167 个测试全部通过；交付档记录这个套件
+的进程内用时为 3.195 s；第 11 阶段合并后，进程实际耗时达到 3.621 s。这笔开销仍在
+ui 切片之内(3.8 + 5.49 = 9.3 < 16 s)。 10.26 中那句在 4642 行引用 3.4 的话，由
+本裁定取代。docks 套件的自检门禁对资源竞争敏感：八个 CPU 空转任务就能让它失败，
+报 "over the time budget" 却没有断言失败 -- 这一条作为该关卡自身的一项属性接受，
+缓解办法是计时运行期间避免并发重载。为了让用时落进门禁之内，空闲测试的非断言等待
+窗口从 0.16 移到 0.09 s，所有断言保留；整个 diff 里删掉的行，只有一处 import 的
+扩展、那条注释与截止时间，还有预算常量。以 `97ea8d9` 合并
+(`git merge --no-ff dev/3`)。在合并后的 main 上做交付复验 `:756` pass / 0 fail /
+0 error / 7 skip (0 blocked)，用时 34.60 s，在 45 s 预算之内，exit 0，档位 A、
+B、C、D 均有记录；两个门禁在一次 0.113 s 的运行中各自通过；第 12 阶段的 diff 与
+合并后的文件都是纯 ASCII，并能在 `feature_version=(3,10)` 下解析。合并至此，每一
+条有编号的用户需求都有了接线到位、有区分力的证据；最终的逐需求结论见交付总结。
+
+## 10.29 dev/1 迟交的 core 严格性提交，已审计并合并
+
+用户要求的那次 worktree 审计 -- "check dev1/2/3/4" -- 发现：四个 worktree 全部干
+净（交付物没有改动，没有未跟踪文件，也没有 stash；未跟踪的内容只有 gitignore 排
+除的 `__pycache__/`、`cache/` 与 `tests/cache/`）；`dev/2`、`dev/3` 与 `dev/4`
+都没有领先 main 的提交；`dev/1` 上却有一个 main 尚未包含的提交：`331dbf7`
+"Refuse the silent guesses the core sweep found"，时间戳 09:07，落在元素粒度合并
+`54583d0` 收编 `c0e5159` 之后。所以这个分支落后 65、领先 1，多出的这个提交从未
+交付，也从未评审、从未合并。用户授权按既有流程把它整合进来。
+
+这个提交改了什么（8 个文件，+296/-65，全部落在 `atreeviewer/core` 与 `tests` 之
+内）：原先有四处文件，内容自相矛盾，读出来却是一个看似正常的值；现在这四处抛出
+`AtreeFormatError`，消息是一行 ASCII。`container.split_material_names` 改由新的
+`_material_name` 解码每一段名称，不再用 `errors="replace"`，坏字节因此不能以
+U+FFFD 混进查看器，控制字符也进不了 CLI 外层结构。
+`decode.element_material_from_ranges` 多收一个可选的 `num_materials`，并拒绝指向
+表外行的范围。`materials.MaterialTable.load_preset` 缺少 `materials` 键时按损坏
+处理，而不是当成空表。`model.HierarchyIndex` 遇到 `mesh_representation_index` 或
+`instance_index` 无指向的节点就拒绝，而不是把这个节点从归属表里悄悄丢掉。
+
+合并前 PM 对实现的评审：
+- `mesh` 与 `inst` 在新的掩码之前先做 `.astype(np.int64)`，所以标记归一化
+  `np.where(inst == K_INVALID_INDEX, -1, inst)` 不可能在无符号 dtype 上回绕。既
+  有的 `valid = mesh != K_INVALID_INDEX` 让缺失标记保持合法；其余任何负值，都由
+  新的范围检查拒绝。
+- `num_materials=None` 让旧签名继续可用，main 上的一次 grep 证实了这一点：
+  `atreeviewer/core/resource.py` 恰好三个调用点，三处现在都传入
+  `self.num_materials`。`material_ids_of_representation` 的文档也写明，结果因此
+  可以放心地用来索引名称表。
+- `ui.material_editor.MaterialEditor.load_preset` 是基于 `PRESET_VERSION` 的另一
+  套实现，并不调用 `MaterialTable.load_preset`，所以收紧预设读取器不会改变任何控
+  件路径。`load_preset` 其余的使用方只有
+  `tests/test_core_format.py:2485/2461/2562/2574/2580/2582` 处的测试；这些测试全
+  都先写入 `materials` 键，再读它。
+- 没有一条断言为了适应新行为而被削弱。删去 `GranularityEvidenceTest` 也可以接
+  受，因为 `cross_check` 已经用同等或更强的形式覆盖了它的每一条事实：对每个表示
+  断言
+  `stored.size == summary["elements"] == summary["bricks"] == geo.brick_count`、
+  `elements == summary["voxels"]`、`elements >= stored.size`；对网格断言
+  `stored.size == summary["triangles"]`；再加上
+  `index_count == stored.size * 3`，以及绘制列与存储列的对照。这些都严格多于删掉
+  的逐三角形循环。真正没证到的那一环，由新加的
+  `test_the_index_count_is_the_one_the_renderer_uploads` 补上。这个测试取 A 与 D
+  中每一类最小的表示，用上传时的同一个 `render_geometry.build_vertex_block` 展
+  开，再把 `indices.size` 与 `draw_shape` 比对。不必采全部表示，四个就够了；每个
+  表示的完整平铺，本来就由 `cross_check` 逐一比对。
+
+区分力是这样证明的：在 worktree 里逐处撤掉保护，每次只重跑那个本应发现它的测试
+（`cache/negprobe_dev1.py`；跑完 worktree 恢复干净，`git status` 为空）。六个测
+试全部失败。材质名洗白、材质 id 上限、预设键检查、悬空 mesh 的拒绝与悬空
+instance 的拒绝，都以断言失败报错；`-1` 归一化那一处则报出 error -- 缺了它，巨大
+的标记会直达 `instances["part_index"]`，抛出 `IndexError`。这一对正是这个发现最
+有力的形式。就是这处保护，把一个含混的索引错误变成了一条讲得清楚的格式错误。
+
+在当前 main 上（而非分支自己的数字）做合并与复验：
+`git merge-tree --write-tree main dev/1` 一次无冲突，随后以 `94e3e9c` 合并。静态
+门禁：`tools/check_ascii.py` 81 个文件干净，`tools/check_py310.py` 66 个文件干
+净；改动到的八个文件都确认在枚举出的扫描集之内（`tools/_scan.py` 遍历
+`git ls-files --cached --others --exclude-standard`）。默认自检空载跑四次 `:763`
+pass / 0 fail / 0 error / 7 skip（0 blocked），用时分别为 37.07、38.37、38.71
+和 39.02 s，对照 45 s 的超时阈值，exit 0，档位 A、B、C、D 均有记录。第五次运行是
+在其他工具仍在活动的时候测的，得 40.08 s。新增的八个用例并不是实际耗时变化的来
+源：`test_core_format` 因它们从 2069 ms 升到 2246 ms，`test_material_columns` 因
+删去一个用例从 1326 ms 降到 1116 ms，净差 -33 ms；其余差额来自
+`test_cli_end_to_end`（+1.0 s）和本提交没碰过的套件自身的正常方差。已批准的时间
+边界不需要新裁定，照样成立：core 4 s（实测 2.246 s）、docks 自检上限 3.8 s（实测
+3.444 s）。这句话里的 core 数字，在 10.30 更正之前写的是 3 s。有约束力的切分是
+10.26 重申的 10.8 重新切分行（core 4、render 4、ui 11、cli 20、static 3、steps
+3）；2.246 s 在这两个数字之内，所以本节没有一条结论发生变动。在合并后的代码库上
+做视觉验收：`:48` shots ok / 0 failed / 0 blocked，每项步骤检查均为 PASS；像素基
+线 4 compared / 0 drifted / 0 no archive，29.9 s（上限 55 s），exit 0。所以解析
+层收紧之后，渲染出的像素一个都没挪动。
+
+两个后果记录在案，不做修复：
+- 这些保护只对一个本来就错的文件改变行为。一个带悬空节点引用的真实资产，现在加载
+  会失败，而不是加载出一个悄悄不拥有任何 mesh 的节点。这正是 "a wrong file must
+  not read as a right one" 的已批准解读。A（2367 个节点）与 D（296 个）都不带这
+  种引用，随包发布的资产档会在 main 上重新证明这一点。
+- `atreeviewer/cli/_fallback.py` 是刻意独立出来的一份判定基准，第 336 行仍用
+  `errors="ascii" + replace` 解码名称字节。生产读取器现在会拒绝的，正是这份判定
+  基准洗白掉的东西。`FallbackParityTest` 只在格式良好的合成文件上比对两者，所以
+  没有门禁会发现这个分歧。这一点按记账事项接受，与 10.27 的 B1 裁定同类，附加条
+  件是：将来若要把 fallback 重新放回发布路径，必须先让名称解码和生产对齐。模块
+  docstring 与契约 9.4 已经把它挡在默认运行之外。
+
+dev1 自己的数字（637 pass、39.75 s、`test_material_columns` 1.42 s）以落后 65 个
+提交的旧 main 为基准测得，作为交付证据作废；上面那些数字才是本节的记录。
+
+## 10.30 dev/4 交付记录的重挂基线，已合并，桌面带着负载时实际耗时的实测情况
+
+dev/4 上有两个 main 尚未包含的提交：`67b1647` 与 `8dc5b9f`。两个提交都只改一个文
+件，提交说明为 "phase 13: re-base the delivery record on the merged tree
+(contract 10.29)"。以 `7ab3437` 为基准看 diff，改的也只有 README.md 一个文件，新
+增 257 行、删除 159 行；`git merge-tree --write-tree main dev/4` 返回无冲突，所
+以这次合并不可能碰到任何测试、产品模块或着色器。合并提交是 `98cd3d5`。这一页需要
+重挂基线，原因正是 10.29 记下的那件事：那条记录下面落地了两次合并（`94e3e9c`、
+`97ea8d9`），而这一页上每个数字都属于第 10 阶段的代码库。
+
+这一页我是对着产物读过的，不是凭信任收下的。dev4 自己 worktree 里的
+`cache/selftest/tier_ledger.json` 记着 default 41.05 s（763 个用例）、quick
+35.25 s（745 个）、full 59.96 s（770 个），三次都跑在 python 3.13.11 上；README
+打印的那张表就是这份记录。读 `cache/va_dev4_main/visual_acceptance.json`，结果是
+ok true、exit_code 0、48 shots ok / 0 failed / 0 blocked、steps missing 0、68
+checks / 0 failed；30.11 s 落在 55 s 预算之内；`warnings`、`errors` 与 `missing`
+三项全空；拆卸后可见窗口 0 个、存活顶层窗口 0 个，旁边是 48 个 PNG 文件。用例计
+数从 754 涨到 763，是那两次合并带来的，dev4 没有新写任何用例：dev1 的 `331dbf7`
+给 `test_core_format` 新增八个用例，又从 `test_material_columns` 净减一个；dev3
+的 `97ea8d9` 给 `test_ui_docks` 新增两个接线门禁的用例。
+
+验证都跑在合并后的代码库上，不在分支上跑：`tools/check_ascii.py` 报 81 个文件干
+净，README.md 也确实列在枚举出的扫描集里；`tools/check_py310.py` 报 66 个文件干
+净；带过滤跑的静态 pair
+（`--suite test_static_rules --suite test_static_checks`）跑出 55 pass / 0 fail
+/ 0 error，用时 4.93 s；整个交付档 763 pass / 0 fail / 0 error / 7 skip（0
+blocked），档位 A、B、C、D 都有记录。最后这次运行就是本节的发现，但它不是这一页
+头条上的数字：那一次要 `--budget 105` 才跑得完，实测 **45.77 s**。还是同一个代码
+库，把预算放回没抬高的值重跑同一条命令，就停在 45 s 的超时阈值上：打印
+`the budget was exceeded, this run fails`，伴随 `tiers: default not recorded`，
+退出码 **3**，却没有一个用例失败。这一类停止在当前代码库里如今已记有两例 -- 一例
+是我的，一例出自 dev4 的四次运行。
+
+必须写明当时的负载，否则数字毫无意义：跑这一遍的时候，这台机器一直开着一个仍在运
+行的产品窗口（`python -m atreeviewer`，PID 37664，21:17 启动），IDE 的语言服务器
+也同时在场。耗时的增加恰好体现在外部负载影响得到的地方 -- 要启动 Qt 子进程的那些
+分组，还有要争抢唯一那个有缓存的 GPU device 的那些分组。把这次 45.77 s 的运行按
+套件拆开，对照 10.8 的切片看：core 5.06（切片 4 s）、render 4.02（4 s）、ui
+11.65 （11 s）、static 3.84（3 s）、cli 三件套 19.36（20 s）、steps 1.65（3
+s）。六组里有四组超标，cli 三件套离上限只剩 0.64 s -- dev4 在同一个代码库上跑完
+的六次里，三件套六次全部超标（20.25 到 22.53 s）。同一份 `test_core_format` 用例
+文件，在 10.29 那台更安静的机器上读作 2.246 s，换到这边读作 3.042 s；docks 套件
+对照 3.8 s 的自检上限，那边读作 3.444 s，这边读作 4.797 s。真正约束交付的是需求
+8.2，这一条守住了：当前代码库各处测得的最差运行是 49.58 s，也就是**距用户要求的
+60 s 还有 10.42 s 余量**；每一次跑完的运行都通过了。
+
+由此得出两条裁定。
+
+*10.29 的 core 数字。* 那一节把 core 的时间边界写成 3 s。有约束力的切分是 core 4
+s，出自 10.8 的重新切分行，10.26 重申过一次。这句话要在原处改掉，不能留着让人日
+后重新发现。无论这个数字当初证明了什么，都不因此改变：2.246 s 既在 3 s 之内，也
+在 4 s 之内。
+
+*dev4 上抛而非擅自决定的共用问题。* dev4 指出一处实打实能省下 1.9 s 的地方 --
+`GuiLinkageTest.test_present_application_shell_starts_and_closes` 与
+`GuiLinkageTest.test_exit_after_bounds_the_live_shell` 各自启动自己的活动 Qt 子
+进程，而一个子进程本来能同时回答这两个问题 -- 但 dev4 拒绝自己动手。理由是 10.8
+允许归属方削减的只有准备与子进程开销，不含断言；两个用例合起来该算前者还是后者，
+也不由 dev4 裁定。裁定：**不合并，这 1.9 s 的开销照旧。** 两个用例测的是进程生命
+周期上不同的两件事：一个要求画过面的壳关闭之后什么都不留下，另一个要求
+`--exit-after` 管住一个测试从不手动关闭的壳。同一个子进程要先回答第一个问题，才
+轮到第二个，所以一旦失败就说不清是哪条约定先失效；退出码那条路径也只能在一个进程
+上测，而它的关闭动作早已由另一个用例驱动。这与 10.29 不把
+`FullSelectionPressureTest` 合进 `TightBudgetPressureTest` 是同一个理由。10.8 确
+实要求的是：超标必须报告，而且必须在别处付出代价。所以派给 dev4 的后续工作是机器
+状况，不是断言：交付运行必须写清是在什么负载下测的 -- 同样的档位秒数，在开着产品
+的桌面和没开产品的桌面上各意味着什么 -- 而写着 `41.05 s against a 45 s guard` 的
+README 头条，必须带上正文已经写明的同一条件。抬高超时阈值、给 `--budget` 设默认
+值、条件性跳过、重试循环，还有去碰 dev2 或 dev3 的文件，统统排除：前三样都是靠让
+门禁失效来换一份更安静的日志，最后一样碰的正是 dev4 自己的套件在执行的归属边界。
+
+已验证的是：README 描述的正是如今作为 main 的代码库；里面的计数与产物，和生成它
+们的文件对得上；合并后的代码库跑完 763 个用例全部通过，每个交付档位都有记录；
+ASCII、py310、需求映射镜像、引用门禁在这个代码库上全部通过。未验证的是：机器上跑
+着产品时，交付档的实际耗时会高过内部 45 s 超时阈值，所以今后凡是引用当前代码库的
+计时数字，都必须写明当时的负载；第 14 阶段向 dev4 要的那份注明负载的运行输出，至
+今尚未交付。
+## 10.31 第 14 阶段已合并；交付的每个秒数都注明了测量条件，而时限护栏仍是值得修复的缺陷
+
+`dev/4` 以快进方式合并进 `main`：两边的合并基是 `e5ac3f7`，本来也就是 main 的头
+部，所以既不需要 rebase 也不需要合并提交，main 现在是 `cb53207`。这次合并动了五
+个文件，新增 943 行、删除 167 行（`README.md`、`tests/harness.py` +143、
+`tests/selftest.py` +90/-6、`tests/test_cli_end_to_end.py` +164、
+`tests/test_static_rules.py` +158）。合并前跑
+`git diff --name-status main..dev/4`，五个文件全部列为修改，别无其他：
+`atreeviewer/**`、`tools/visual_acceptance.py`、`docs/CONTRACT.md` 和所有 dev1、
+dev2、dev3 的文件一处都没碰，改动正好落在 10.30 派发第 14 阶段时划出的归属边界
+之内。
+
+167 行删除全部来自 README，都是挪到新记录上的文字；代码里的删除，就只有实现提交
+`4a5ee27` 删掉的六行。这六行我逐行读过：旧的 `record_tier` 签名行、它的
+docstring 首行、`marker = " <- an earlier complete ..."` 格式串、档位列的格式
+串，还有 `record_tier(...)` 与 `tier_report(...)` 两个调用点。每一行都是签名、
+docstring 或格式行，由更宽的版本取代。断言主体、用例、门禁一个都没删 -- 这正是
+10.30 对这个阶段的要求，光凭一份 549/-6 的 diff 本身证明不了这一点。
+
+我在 dev4 的 worktree 里拿产物核对，而不是拿报告核对：
+
+- 见证读数真实存在，也确实存了下来。`cache/selftest/tier_ledger.json` 在三个档位
+  上各带一个 `witness` 对象（`default` 42.80 s、1.06x，记录于 14:33:59Z；`quick`
+  35.29 s、1.01x；`full` 66.22 s、1.04x），设计里声称的四个字段全部在场
+  （`median_ms`、`worst_ms`、`cpu_ratio`、`truncated: false`），三处还是同一个
+  `digest` 1319235584，所以那段工作负载确实跑了，而且是确定性的。
+- 引用到的每一行，确实就印在它指明的日志里。`p14_q2.txt` 在
+  `TOTAL 775 pass, 0 fail, 0 error, 7 skip (0 blocked) in 42.80s of the 45s budget`
+  之上打印了
+  `load witness 1.06x stall (cpu ratio 1.10x, 40 bursts of 20000 iters, median 1.708 ms worst 1.816 ms, wall 68.5 ms ...)`
+  ；`p14_q1.txt` 是 41.73 s 的对应读数；`p14_quick.txt` 为 757/35.29 s；
+  `p14_full.txt` 与 `p14_full_rc.txt` 为 782/66.22 s，exit 0；
+  `p14_loaded_run1.txt` 为 6.22x，`p14_mild.txt` 为 1.75x，伴随
+  `TOTAL 4 pass ... in 45.86s of the 45s budget`。用例计数从 763 -> 775、745 ->
+  757、770 -> 782，也就是说，多的就是那十二个新用例（7 个 `LoadWitnessTest` + 5
+  条接线规则），别无其他。
+- 反向探针是真跑过的，不是描述出来的。`p14_negprobe_constant.txt` 把工作负载弄
+  坏，2 个用例失败；`p14_negprobe_missing.txt` 删掉读取，5 个失败，其中包含
+  `test_the_witness_is_wired_to_the_record_it_prints`；
+  `p14_negprobe_static.txt` 从记录调用里删掉关键字，让静态规则以
+  `'witness' not found in {'budget_s'}` 失败；之后 `p14_restored_green.txt` 是
+  44 pass OK，`p14_gate_witness.txt` 是那 7 个用例所属类全部通过的结果。这个门禁
+  有区分力，正是 10.23 定的规则。
+- 阶梯不是单调的，dev4 如实报告而没有抹平：`p14_ladder.txt` 在两个竞争进程下读作
+  1.75x，在八个竞争进程下却读作 1.27x 和 1.30x。一个不能线性标定负载的区间就无
+  法认证负载，所以这个区间只是给一次读数贴标签，不改动任何实测秒数。这正是 10.30
+  要求的样子；见证读数因此可以当条件陈述采纳，却不能当门禁采纳。
+
+验证在合并后的代码库上用 3.13 解释器完成（10.30 记下了为什么这台机器上 `python`
+和 `py -3` 都不可用）：ASCII 检查 81 个文件干净，3.10 解析检查 66 个文件干净，静
+态 pair `--suite static_rules --suite static_checks` 在 1.07x 的见证读数下 60
+pass、0 fail、0 error、0 skip，用时 4.57 s；交付档 `python -m tests.selftest`
+**775 pass, 0 fail, 0 error, 7 skip (0 blocked) in 40.32 s of the 45 s budget,
+exit 0**，跑在 1.45x 的见证读数下（中位 1.651 ms，最差 2.392 ms，40 次爆发，cpu
+比率 1.10x）。见证行打印在第一个用例之上，档位记录行又把这行带进记录表
+（`default` 在 15:14:24Z 连同见证读数一并重新录入），这正是第 14 阶段承诺的验收
+行为：这个机制第一次出现在 main 上，而不是只出现在 worktree 里。按 10.8 的切片分
+组，这次运行是 core 2.49（切片 4 s）、render 3.24（4 s）、ui 9.41（11 s）、dev4
+的 cli 三件套 19.44 （20 s）、static 2.70（3 s）、steps 1.10（3 s）；十四个套件
+计时器加起来 38.39 s，对应 40.32 s 的实际耗时。有一处测试框架细节值得记下，免得
+有人读错： `--suite` 是追加语义，发现机制又把每个值当子串处理，所以把
+`--suite a,b` 当成单个参数传进去匹配不到任何东西，程序会以 `no suite matched` 退
+出 2；这个标志要重复给出，不要用逗号拼接。退出 2 是用法错误，不是失败。
+
+由这份记录得出两条裁定。
+
+第一，cli 三件套不做重新切分。dev4 两次跑完的运行测得 21.07 s 与 21.84 s，切片为
+20 s；第 13 阶段的六次完成运行在 20.25 到 22.53 s；合并后的代码库上测得 19.44
+s，而所取见证读数*高于* dev4 的空载读数 -- 是 1.45x 的见证读数，而不是 1.06x。所
+以这一组超出切片，不是因为机器有负载；只是因为读数本来就贴着切片线，而同样的开销
+单靠子进程调度就能摆动 2.4 s。10.8 给归属方定的规则是削减准备与子进程开销，而不
+是把省下的秒数花在重新切分上。dev4 照做了：这一阶段只报告数字，别无所求。因此第
+15 阶段派下的就是这项削减，要求实测的前后对比，而切片保持 20 s。
+
+第二，单点采样不够；这是交付带来的发现，不是交付过程中的缺陷。
+`p14_final_quiet.txt` 与 `p14_final_quiet2.txt` 读作 1.07x 和 1.04x，都在 1.60
+区间之内，却仍然停在时限护栏上，用时 45.26 s 与 46.46 s，没有任何用例失败；这两
+次运行的前缀计时器说明了原因（core 4.74 s 与 5.02 s，切片 4 s；static 3.57 s 与
+4.51 s，切片 3 s；三件套 21.65 s 与 25.41 s，切片 20 s）。第一个子进程出现之前取
+的样本，描述不了跑到中途才变忙的机器，因此分不清是“当前代码库变慢了”还是“有什么
+东西启动了” -- 而这恰恰是时限护栏触发时唯一要回答的问题。逐套件去读膨胀只是一个
+变通，代价是多出一张表，算不上可靠的信号。第 15 阶段派发的是缺的那一半：在运行结
+束时、尤其是时限护栏触发时再取一次见证采样，这样一次掐停在时限护栏上的运行，就能
+打印出自己实际是在什么条件下中断的。区间保持描述性。这个区间不得变成否决、自动重
+试或跳过的理由，因为 10.30 的另一条裁定依然成立：时限护栏是我们自己定的数字，需
+求 8.2 定的是 60 s，而当前代码库观测到的最差默认档运行是 46.46 s。
+
+第 15 阶段派发的内容：三个归属方，文件集互不相交，除 dev4 外，任何成员不得编辑
+`README.md`。dev4 认领 `tests/harness.py`、`tests/selftest.py`、自己的三个 cli
+套件和 `test_static_rules.py`，外加记录页，并承接上面两项；dev1 负责落地 10.24
+已接受的那笔 `_fallback.py` 名称解码记账，让字节不能再经
+`decode("ascii", "replace")` 洗白；`cli/_fallback.py:433` 是容器侧
+`_material_name` 的拒绝孪生体，每一处拒绝都有一个测试把门；dev3 认领
+`tests/test_ui_app.py:4728` 处 `TestProcessExitCodes` 的计时风险，要把界限改由真
+实信号来定，不靠实际耗时的假设，不得削弱断言，不得跳过。dev1 与 dev3 不碰
+`README.md`，也不碰测试框架；工作上需要在记录页写的句子随报告带回来，由我在合并
+之后写入，三个 worktree 就不可能相撞。每个 worktree 都以快进方式从 `main` 起步：
+四条分支完全包含在 main 之中（分支领先计数为 0、0、0、0），四个 worktree 全部干
+净，所以在工作树里跑一次 `git merge --ff-only main` 就是全部准备工作。
+
+已验证的：第 14 阶段已合并，合并后的代码库在 775 个用例上全部通过，交付档在自己
+的时限护栏之下用 40.32 s 跑完；记录页上每个档位的秒数如今都注明了测量条件，而且
+这个条件能从日志里复现。未验证的：三件套相对切片仍然没有余量；一次机器中途变忙的
+运行，依旧会在自己的停止信息之上打印一条声称区间安静的标签；整份记录都出自一个平
+台、一块 GPU 和一台开发者的桌面，其中一部分还是在产品窗口开在背景里时测的。
+## 10.32 三个实机窗口的缺陷与一次 Hierarchy 标签页重设计：先于任何代码改动的用户裁定
+
+用户试用了交付的窗口，报告三个缺陷，另提出一项重设计要求：`#bdc3c7` 到 `#2c3e50`
+的背景不随拖拽旋转，orbit 与 Hierarchy 的平移/缩放都跑不满 10 FPS，
+representation 下拉框在本该出现箭头的地方显示一个黑色方块，标签页角落的关闭按钮
+不可见，Hierarchy 标签页的节点排布杂乱、交互逻辑不直观。共向用户提出二十个问题，
+用户全部回答；这些回答就是下面的规格，约束所有派发的任务。这里尚未实现任何内容
+-- 本节记录裁定、归属与验收标准，而 dev2 正在做的测量是实现任务书的输入，不是这
+些决策的输入。
+
+裁定 1，背景。第 4.3 节把屏幕空间渐变重新定义为**按视线方向读取的世界天顶渐变
+**：像素颜色取决于穿过这个像素的光线与世界 up 轴的夹角，因此环绕会带着渐变一起
+转，垂直俯视时画面全是地面色，仰望时全是天空色，相机翻滚时渐变也会跟着移动。成因
+在 `atreeviewer/render/shaders/background.wgsl`，那里用全屏三角形自身的 NDC 坐标
+设 `t = 0.5 * (ndc.y + 1.0)`；渐变里没有掺进任何相机信息，所以无论怎么改相机都动
+不了它。精确字节的证据并未放弃：判定点从"图像顶行"移到"**在一个写入规格的相机位
+姿下**"，那个位姿下画面顶部与底部的天顶角已知，渐变仍求值为字面的 `#bdc3c7` 和
+`#2c3e50` 字节，另加一条断言，证明一次已知的相机旋转会带动渐变移动。
+`docs/CONTRACT.md` 4.3、`tests/test_render_channels.py`、
+`tools/visual_acceptance.py` 的 `BASELINE_SUBSET`（`01_empty_viewport`、
+`02_viewport_after_load`），连同引用它们的 README 各行，必须在同一个提交内一起变
+更，且基线要重新生成而不是打补丁。任何别的原因都不得让质量下降：本阶段用户不接受
+任何保真度取舍，只允许消除浪费的工作。
+
+裁定 2，帧路径。视口**直接呈现到画布**（`render_to_canvas` 写入 rendercanvas 后
+台缓冲区）；像素回读只在真正需要的地方保留：离屏渲染、CLI 自测和视觉验收截图。这
+是用户的决定，理由是 `ViewerRenderer.read_pixels` 每次调用都新分配一个 MAP_READ
+缓冲区，拷贝纹理、提交，再 `map_sync` -- 相当于在每个交互帧中间塞进一次性 GPU 停
+顿加一次 numpy 拷贝 -- 也是窗口跑不满 10 FPS 的头号嫌疑。用户设定的验收标准是 **
+交互期间至少 30 FPS，且完全不出现低于 10 FPS 的区间**，这一标准在本机测量；空闲
+时仍然不出帧。自测新增一道纯结构性的门禁：一帧若创建纹理、缓冲区、绑定组、着色器
+模块或管线，或做了像素回读，即判为失败；绝对帧时间则**只报告、不断言**，任何地方
+引用帧时间数字，都要按 10.30 与 10.31 的要求附上负载见证读数。抬高 45 s 时限护
+栏、重切 10.8 的切片、添加重试或放宽断言仍然禁止。相机手感保持原样 -- 无惯性、无
+阻尼，HUD 不变，变的只是数字本身现在显示的内容。
+
+裁定 3，图标。两处缺陷都是样式问题而非渲染问题：`atreeviewer/ui/theme.py:229` 用
+CSS 透明边框三角形手法构造 `QComboBox::down-arrow`，Qt 样式表引擎渲染不出三角
+形，只画出一个实心黑方块；`theme.py:152-153` 设了 `titlebar-close-icon: none` 和
+`titlebar-normal-icon: none`，抹去字形，让
+`QDockWidget::close-button, ::float-button`（第 166 行）变成一个什么都不绘制的
+14x14 透明点击区 -- 本应用的标签页是 tabified 停靠窗口
+（`atreeviewer/ui/dock_manager.py`），不是 `QTabWidget`，所以角落的按钮才不可
+见。用户的裁定是**由程序以主题色把图标直接画进 QPixmap** -- 黑色、白色和
+`#00E5A0`，矩形，无圆角，不新建资源目录，不用字体字形，因而源代码任何位置都不得
+出现非 ASCII 字符（需求 7.1 仍然有约束力，且由 `tools/check_ascii.py` 证明）。修
+复必须彻底而非只治表象：要找出并转换 `theme.py` 中每一个用透明边框手法的 QSS 子
+控件，不只是下拉箭头。
+
+裁定 4，Hierarchy 标签页。**移除**图视图，而不是把它藏在某个开关之后：这个标签页
+变成一个大纲视图。`QTreeView` 配自定义项委托，虚拟化交由 Qt 而非手工实现；默认展
+开**两级深**；滚轮滚动、Ctrl+滚轮缩放文字；多选功能完整，包括子树选择，且**在大
+纲中选中会让视口相机平滑飞向对应节点的包围盒**；每一行带名称、折叠三角、
+representation 徽标（mesh / voxel / LOD 数量）、材质色样与可见性开关，悬停显示详
+情；还有一个完整的工具栏 -- 搜索、全部展开、全部折叠、定位当前选中、批量可见性操
+作、节点计数。关闭可见性意味着**这个节点完全不参与渲染**，也不可拾取，这正是需求
+4.1 的措辞本身已经蕴含的含义。凡是锚定旧图视图的测试或验收帧，都要在移除图视图
+的同一个变更里退役；图视图当前对外提供的 CLI 契约，必须在这个文件改动之前逐项列
+明并保留下来。
+
+按用户的选择，次序是：先修复并验证三个缺陷，Hierarchy 重设计放到后续阶段。Phase
+15（dev4 的运行末尾见证样本与 cli 精简、dev1 的 `_fallback.py` 名称解码记账、
+dev3 的 `TestProcessExitCodes` 计时风险）已在推进，动的正是本阶段不得撞车的文
+件，所以裁定 1 至 3 的实现任务要等 dev2 的测量出来才能派发，重设计要等 phase 15
+合并。本阶段验收只靠自动化证据 -- 用户不希望为人工确认专门开一个窗口 -- 因此交付
+物就是帧计数器、各阶段计时和重新生成的验收帧；缺了这些的"not laggy"式断言，我不
+会接受为合并论断。
+
+## 10.33 Phase 15 已合并，呈现路线被 dev2 的数字推翻，Wave A 以四个互不相交的文件集开启
+
+四个 phase-15 分支中有三个包含代码改动，这三个都作为内聚提交合进了 `main`
+（`545ccfc` dev/1、`7b68553` dev/4、`7471529` dev/3）；因为 10.32 已把 main 推进
+过 `9f178e9`，这三次都是真合并，不是快进。三个分支没有任何共享文件 -- dev/1 是
+`atreeviewer/cli/_fallback.py` 加 `tests/test_core_format.py`，dev/4 是
+`tests/harness.py`/`tests/selftest.py`/`tests/test_cli_end_to_end.py`/
+`tests/test_static_rules.py` 加 `README.md`，dev/3 只有 `tests/test_ui_app.py`
+-- 所以合并没有冲突，也不需要调和语义。随后四个 worktree 全部快进到 `7471529`，
+每个 wave-A 分支都从这个基点出发。
+
+合并后的代码库是我在一台安静的机器上实测的，这一点重要，因为这是第一个必须把时钟
+和见证读数对照着读的阶段：**799 pass，0 fail，7 skip，45 s 时限护栏内用时 36.03
+s， exit 0，负载见证读数配对 start 1.04x / end 1.08x，对照 1.60 的安静区间**
+（`cache/pm/phase15_merged_selftest.json`）。799 等于 786（dev/4 的分支数字）加
+上 dev/1 的十个解码用例和 dev/3 的三个上界用例，所以合并没有丢掉任何测试。实际耗
+时用时低于 10.31 记录的 40.32 s，原因只有一个：这次运行期间机器完全空闲，而这正
+是 dev4 的配对见证读数要暴露的那种状态。同一套机制既证明了这个配对有效，也在
+dev1 的分支运行上触发了 -- 那次跑 785 个用例、0 failures、45.62 s、exit 3，配对
+先是 1.32x 后是 1.67x，于是时限护栏拦下了这次运行，而它新增的用例本身只花 32
+ms。这是机器状态，不是用例成本；裁定的依据是既定原则，不是主观感受：**45 s 时限
+护栏不动 **，交付验收要在配对落在区间内的机器上取得，触发时限护栏的运行连同它的
+配对一起上报，而不是重跑到通过为止。
+
+dev3 在 phase 15 的最后一条消息不是一份交付。dev3 提交了实际工作（`91a53fc`，在
+`tests/test_ui_app.py` 中 +358/-24：`CHILD_HANG_ALLOWANCE_S = 15.0` 绑定到 10.7
+的 GUI 子进程允许量；`_child_ceiling_s` 只会把已经抬高过的上界*调低*；slow 消息
+里带上 `_load_condition()`；`TestChildCeilingBounds` 给辅助函数喂刻意挑选的数
+字，而不是碰巧满足边界），然后结束回合，声称完整自测仍在后台运行、UI 套件的重复
+测量仍未交付。因此这次合并，是我用合并后代码库上的一次安静运行来验证的 -- UI 套
+件就在这 799 个之中 -- 但 `TestProcessExitCodes` 两个失败方向的接线门禁证据从未
+交付。这笔证据作为遗留项并入 dev3 的 wave-A 请求，而不是当成新工作重新派发，随附
+还有一笔必须交代清楚的解释：`test_canvas_with_real_asset_exits_clean` 从 0.8 ms
+变到了 616.7 ms。分支即使在合并后的代码库里全部通过，仍然没有交付自己的门禁证
+明。
+
+dev2 的诊断带来了两项裁定，其中一项推翻了我在 10.32 记录的部分内容。
+
+**视口不切换到直接画布呈现。** 裁定 2 曾要求团队把视口移到 `render_to_canvas`，
+把回读留给离屏/CLI/验收。dev2 的对照实测表明，这条路线恰恰是那次修复里做错的一
+半：走屏幕内 surface 交付一帧要 19.36 ms / 58.1 fps，走位图路径要 6.30 ms / 271
+fps，而且 surface 帧能捕获到的比例是 0 % -- 这会毁掉每一条像素断言、`frame`/
+`render` PNG 契约和验收工具，换来的却是每个交付帧慢三倍的路线。真正的成本从来不
+在呈现路径上：`HeadlessController._frame_stats`（`controller.py:2354-2398`，
+int32 升型、float64 渐变广播、abs/max、`tobytes()` 加 sha1、`np.unique` 和整帧均
+值）每帧要跑 140.5-231 ms，占一帧的 91-95 %。此外还有：每帧两次的纹理到缓冲区回
+读（每次调用都在 `renderer.py:1692-1736` 分配再销毁 10.5 MB 的暂存缓冲区）、每帧
+一次的材质重新上传、每个呈现帧两次的 `_rebuild_draws`，外加每帧 98 个绑定组
+（`renderer.py:960-1010`）。所以这条路线维持位图，真正要建的，是裁定 2 里保留下
+来的那一半 -- 交互帧路径里不做任何像素 *证据*计算。这一条是对一项用户裁定的偏
+离，我如实记录在案 -- 那项裁定基于我本人的错误前提 -- 而且我会向用户明说，而不是
+掩盖：用户要求的验收是交互期间维持 30 FPS 且没有低于 10 FPS 的区间，这个目标靠惰
+性计算可以达到，靠 surface 路线达不到。
+
+**Wave A 的文件集按设计互不相交**，因为 10.32 的裁定 1 和裁定 2 都要动
+`controller.py`、`harness.py` 和 `README.md`：
+
+| 成员 | 文件 | 工作 |
 | --- | --- | --- |
-| dev1 | `atreeviewer/core/**`, `tests/test_core_format.py`, `docs/FORMAT.md`, `atreeviewer/cli/_fallback.py` | one-call bulk hierarchy projection for wave B (parent array, child CSR or first-child/next-sibling, depth, DFS row order, representative representation, leaf flag, bulk element counts), plus its two phase-15 loose ends |
-| dev2 | `atreeviewer/render/**`, `tests/test_render_*.py` | IF-2 single-readback memo keyed on (target, size, revision), revision dirty gates, bind-group cache, zero steady-state allocation |
-| dev3 | `atreeviewer/ui/**` (new `icons.py` allowed), `tests/test_ui_docks.py`, `tests/test_ui_app.py` | ruling 3 icons (IF-5), evidence-free GUI frame requests (IF-3), `grab()` pixel gates that go red when the old QSS trick is restored, plus the phase-15 carry-over |
-| dev4 | `atreeviewer/cli/controller.py`, `tests/harness.py`, `tests/selftest.py`, `tests/test_cli_*.py`, `tests/test_static_rules.py`, `README.md` | `pixel_evidence` keyword with an explicit reply key, HUD reporting end-to-end wall frame time, three structural gates asserted as counters not milliseconds, cli trio re-measured |
+| dev1 | `atreeviewer/core/**`、`tests/test_core_format.py`、`docs/FORMAT.md`、`atreeviewer/cli/_fallback.py` | 为 wave B 提供一次性批量层级投影（父数组、子 CSR 或首子/次兄弟、深度、DFS 行序、代表 representation、叶节点标志、批量元素计数），外加 dev1 自己的两个 phase-15 未收尾项 |
+| dev2 | `atreeviewer/render/**`、`tests/test_render_*.py` | IF-2：以 (target, size, revision) 为键的单次回读备忘缓存、修订版脏标记门禁、绑定组缓存、稳态零分配 |
+| dev3 | `atreeviewer/ui/**`（允许新建 `icons.py`）、`tests/test_ui_docks.py`、`tests/test_ui_app.py` | 裁定 3 的图标（IF-5）、无证据的 GUI 帧请求（IF-3）、旧 QSS 手法一恢复就判失败的 `grab()` 像素门禁，外加 phase-15 遗留项 |
+| dev4 | `atreeviewer/cli/controller.py`、`tests/harness.py`、`tests/selftest.py`、`tests/test_cli_*.py`、`tests/test_static_rules.py`、`README.md` | 带显式回复键的 `pixel_evidence` 关键字、HUD 端到端上报帧的实际耗时、三个结构门禁以计数而不是毫秒断言、cli 三件套重新实测 |
 
-The gradient is deliberately **not** in wave A. Ruling 1's shader change and its consumers
-(`controller.BACKGROUND_TOP/BOTTOM` and the ramp maths inside `_frame_stats`,
-`harness.expected_gradient_rows`/`_foreground_mask`/`assert_background_gradient`,
-`test_cli_empty_session`'s row tables, `tools/visual_acceptance.py` plus the baseline PNGs, README
-4.3) are one atomic change: the shader alone turns the CLI suites red, and the consumers alone are
-red against the old shader. It goes to dev2 as wave A2 with `atreeviewer/render/**` free of its own
-frame-path work, so the whole ruling lands in one branch with the baselines regenerated from the
-same tree that renders them. The formula is frozen now so both ends can code against it once: colour
-is `mix(GROUND_BOTTOM, SKY_TOP, t)` with `t = 0.5 + 0.5 * ray.y` in **world** space, the two endpoint
-constants unchanged, the viewport size reaching the shader through the already-reserved but unwritten
-`pad1`/`pad2` slots of `pack_frame_uniform` (`geometry.py:542-584`) so the 224-byte uniform layout
-does not move, and `transpose(mat3x3(view))` instead of the `inverse()` this naga build refuses to
-parse. The consequence of the user's choice is stated plainly: at a horizontal default pose the
-viewport shows the middle of the ramp, and `#bdc3c7`/`#2c3e50` only fill it when looking up or down -
-dev2's probe at `eye (0, 1.2, 3)` looking level read rows 2/400/797 as 150,159,167 / 116,128,139 /
-83,98,112, and 116,128,139 is the exact arithmetic midpoint of the two spec colours, which is what
-confirms the model. Wave A2 therefore also has to name the documented camera pose and publish its
-byte table, because requirement 4.3's exact-byte evidence now lives there and nowhere else.
+渐变是有意**不**放进 wave A 的。裁定 1 要改着色器，它的消费方
+（`controller.BACKGROUND_TOP/BOTTOM` 与 `_frame_stats` 内部的渐变计算、
+`harness.expected_gradient_rows`/`_foreground_mask`/
+`assert_background_gradient`、`test_cli_empty_session` 的行表、
+`tools/visual_acceptance.py` 加基线 PNG、README 4.3）也得跟着改，这是一个原子变
+更：只改着色器会让 CLI 套件失败，只改消费方则对着旧着色器也一样失败。这块工作作
+为 wave A2 交给 dev2，且 `atreeviewer/render/**` 在其上不再同时承担自己的帧路径
+工作，于是整条裁定能在一个分支里落地，基线由渲染出这些帧的同一个代码库重新生成。
+公式现在冻结，好让两端一次写到位：颜色是 `mix(GROUND_BOTTOM, SKY_TOP, t)`，其中
+`t = 0.5 + 0.5 * ray.y` 在**世界**空间里算，两个端点常量不变；视口尺寸借
+`pack_frame_uniform`（`geometry.py:542-584`）里预留未写入的 `pad1`/`pad2` 槽位传
+进着色器，于是 224 字节的 uniform 布局不动，并用 `transpose(mat3x3(view))` 替换
+`inverse()`，因为 naga 在这个构建里拒绝解析它。如实说明用户这个选择的后果：水平
+默认位姿下，视口显示的是渐变中段，`#bdc3c7`/`#2c3e50` 只在仰望或俯视时才铺满画面
+-- dev2 的探针在 `eye (0, 1.2, 3)` 平视处读到第 2/400/797 行分别是 150,159,167
+/ 116,128,139 / 83,98,112，而 116,128,139 正是两个规格色的算术中点，这就是确认这
+个模型的依据。所以 wave A2 还必须写明那个写进规格的相机位姿，并发布它的字节表，
+因为需求 4.3 的精确字节证据如今只在那里，别无他处。
 
-What is verified: phase 15 is integrated, the merged tree is the greenest it has ever measured
-(799 cases, 36.03 s, exit 0, both witness samples inside the quiet band), each member's file
-boundary for wave A is written down before anyone edits, and the route decision that reverses part
-of 10.32 is backed by a measured comparison rather than by preference. What is not: no branch has
-yet proved the 30 FPS ruling end to end - wave A produces the pieces (evidence-free GUI frames, one
-readback, dirty-gated uploads) and the combined gesture frame-time distribution is my merge gate
-after wave A2, taken through the real pump path with the load witness alongside it; the gradient is
-entirely unbuilt; the Hierarchy redesign, the `02_hierarchy_tab` baseline retirement and the
-hidden-means-not-pickable rule are all wave B; and dev3's exit-gate wiring proof is still only
-implied by a merged green run rather than shown.
+已验证的部分：phase 15 已集成；合并后的代码库是历来测得最干净的一次（799 个用
+例、 36.03 s、exit 0，两个见证样本都在安静区间内）；每个成员在 wave A 的文件边界
+早在任何人动手前就已写下；那个推翻 10.32 部分内容的路线决定，也有对照实测支撑，
+而非偏好。未验证的部分：还没有任何分支端到端地证明 30 FPS 裁定 -- wave A 只产出
+零件（无证据 GUI 帧、一次回读、脏门控上传），合并后的手势帧时间分布才是我的合并
+门禁，要在 wave A2 之后沿真实泵送路径取得，附上负载见证读数；渐变还完全没有实
+现；Hierarchy 重设计、`02_hierarchy_tab` 基线的退役、「隐藏即不可拾取」规则都在
+wave B；dev3 的退出门禁接线证明眼下只有一次合并后全部通过的运行给出的间接佐证，
+尚未直接展示。
+## 10.34 Wave A 已合并：拖拽从 6.96 升到 62.99 帧每秒，而收益全部来自证据块
 
-## 10.34 Wave A is merged: the drag goes 6.96 to 62.99 frames per second, and the whole gain is the evidence block
+四条 wave-A 分支都带着提交和干净的 worktree 返回，全部无冲突地合入了 `main`
+（`7824d21` dev/1、`8368563` dev/2、`9b64f8d` dev/3、`a1221c6` dev/4）。我划分的
+文件集守住了边界：dev/1 是 `atreeviewer/core/**`（`model.py` 中一次 554 行的批量
+投影、`resource.py` 42 行、`container.py` 12 行）加
+`tests/test_core_format.py`；dev/2 是 `atreeviewer/render/materials_gpu.py`、
+`atreeviewer/render/renderer.py` 和 `tests/test_render_channels.py`；dev/3 是
+`atreeviewer/ui/**`，包括新建的 `icons.py`（343 行）、
+`tests/test_ui_docks.py`，还有 `tests/test_static_checks.py` 的 5 行；dev/4 是
+`atreeviewer/cli/controller.py`、`tests/test_static_rules.py` 和 `README.md`。
+dev/4 终究没用到 `tests/harness.py` 或 `tests/selftest.py` -- 原本要求 dev/4 添
+加的结构门禁，最终由 dev2 的 `PresentedFrameGateTest` 承接，这是更合适的归属，因
+为帧就在那里产生。
 
-All four wave-A branches came back with commits and clean trees, and all four merged into `main`
-without conflict (`7824d21` dev/1, `8368563` dev/2, `9b64f8d` dev/3, `a1221c6` dev/4). The file sets
-I partitioned held: dev/1 is `atreeviewer/core/**` (a 554-line bulk projection in `model.py`, 42
-lines in `resource.py`, 12 in `container.py`) plus `tests/test_core_format.py`; dev/2 is
-`atreeviewer/render/materials_gpu.py`, `atreeviewer/render/renderer.py` and
-`tests/test_render_channels.py`; dev/3 is `atreeviewer/ui/**` with the new `icons.py` (343 lines),
-`tests/test_ui_docks.py` and 5 lines in `tests/test_static_checks.py`; dev/4 is
-`atreeviewer/cli/controller.py`, `tests/test_static_rules.py` and `README.md`. dev/4 did not need
-`tests/harness.py` or `tests/selftest.py` after all - the structural gates it was asked for landed in
-dev/2's `PresentedFrameGateTest` instead, which is the better home because that is where the frame is
-produced.
+我用 dev2 自己的实机窗口探针（`cache/tmp_perf.py drag`）做了 A/B 对照：同一台机
+器，同一脚本，前后相隔几分钟，日志在 `cache/pm/waveA_drag_ab.log`：
 
-The A/B was measured by me with dev2's own live-window probe (`cache/tmp_perf.py drag`), same
-machine, same script, minutes apart, log at `cache/pm/waveA_drag_ab.log`:
-
-| | before `7471529` | after `a1221c6` |
+| | `7471529` 之前 | `a1221c6` 之后 |
 | --- | --- | --- |
-| drag rate as shipped | 6.96 frames/s | 62.99 frames/s |
-| `HeadlessController._frame_stats` | 14 calls, median 141.31 ms | absent from the interactive path |
-| `ViewerRenderer.read_pixels` | 2 per drawn frame | 126 calls for 126 frames |
-| `ViewerRenderer._rebuild_draws` | 2 per frame, median 2.52 ms | 1 per frame, median 0.01 ms |
-| `ViewerRenderer.set_materials` | median 2.99 ms per frame | median 0.03 ms |
-| `ViewportTab._tick_body` | median 9.62 ms | median 3.90 ms |
+| 交付状态下的拖拽速率 | 6.96 frames/s | 62.99 frames/s |
+| `HeadlessController._frame_stats` | 14 次调用，中位数 141.31 ms | 交互路径中不存在 |
+| `ViewerRenderer.read_pixels` | 每个绘制帧 2 次 | 126 帧 126 次调用 |
+| `ViewerRenderer._rebuild_draws` | 每帧 2 次，中位数 2.52 ms | 每帧 1 次，中位数 0.01 ms |
+| `ViewerRenderer.set_materials` | 每帧中位数 2.99 ms | 中位数 0.03 ms |
+| `ViewportTab._tick_body` | 中位数 9.62 ms | 中位数 3.90 ms |
 
-The attribution matters more than the headline. The probe's second pass - the same tree asked to
-skip the evidence block - measured 62.82 frames/s on the *before* commit. So the entire user-visible
-gain is ruling 2's surviving half: an interactive frame no longer measures its own picture. dev2's
-renderer work did not move the frame rate on this metric, because the pump was already the limit;
-what it bought is the structural truth behind the number (one texture download instead of two, no
-per-frame draw-set rebuild, no per-frame material re-upload, 582 bind groups per heavy frame gone) and
-the headroom that keeps `_tick_body` at 3.90 ms instead of 9.62 ms while the scene is heavy. 62.99
-frames/s is the 16 ms pump interval's ceiling, so during interaction the application is now pump-bound
-rather than work-bound; if the user ever wants a rate above 62.5 the knob is the pump interval, not
-the renderer.
+归因比标题里的数字更重要。探针的第二遍让同一个代码库跳过证据块，在 *before* 提交
+上测得 62.82 frames/s。所以用户看得见的所有收益，都来自裁定 2 保留下来的那一半：
+交互帧不再测量自己的画面。dev2 的渲染器工作没有改变这一指标上的帧率，因为瓶颈本
+来就在泵送；换来的是数字背后的结构真相：纹理下载从两次变成一次，绘制集不再每帧重
+建，材质不再每帧重新上传，一个重负载帧上少了 582 个绑定组。dev2 还换来一份余量：
+场景很重时，`_tick_body` 守住的是 3.90 ms 而非 9.62 ms。62.99 frames/s 就是 16
+ms 泵送间隔的上限，所以交互期间应用现在是泵送受限，而非受渲染工作量限制；将来若
+用户想要超过 62.5 的速率，能调的是泵送间隔，不是渲染器。
 
-The merges were not green. `C:/Users/hyper/AppData/Local/Programs/Python/Python313/python.exe
-tests/selftest.py` on `a1221c6` gives **871 pass, 3 fail, 7 skip, 40.44 s, exit 1** with the witness
-pair inside the band (1.03x at both ends), and all three failures are in `tests/test_ui_app.py` with
-one cause: the launched-child probes read their picture out of `tab.snapshot()["pixels"]`
-(`tests/test_ui_app.py:3869-3877` and `:4006-4018`, both at the snapshot), and an evidence-free
-frame snapshot legitimately carries `{}`. `assert_gradient_rows` and `_pixels_have_content` were right
-red - an unmeasured frame must not be allowed to look like a black viewport, which is the defect
-10.20 was about - but the probes were written against the old always-measured pump. This is exactly
-the class of gap wave A could not see from inside any single branch: dev/4's default was evidence-on,
-dev/3's pump was evidence-off, and both trees were individually green.
+合并之后并不是全部通过。在 `a1221c6` 上跑
+`C:/Users/hyper/AppData/Local/Programs/Python/Python313/python.exe tests/selftest.py`
+，得到 **871 pass，3 fail，7 skip，40.44 s，exit 1**，见证读数（witness）配对在
+区间内（两端都是 1.03x）。三处失败全部在 `tests/test_ui_app.py`，起因只有一个：
+启动的子进程探针从 `tab.snapshot()["pixels"]` 里读画面
+（`tests/test_ui_app.py:3869-3877` 和 `:4006-4018`，两处都读快照），而无证据帧的
+快照本就该是 `{}`。 `assert_gradient_rows` 与 `_pixels_have_content` 报错报得完
+全正确 -- 未经测量的帧不应该看起来像一个黑视口，这正是 10.20 谈到的缺陷 -- 但探
+针还是照着旧的"泵永远在测量"的行为写的。这类缝隙正是 wave A 在任何单一分支内部都
+看不到的：dev/4 的默认值是 evidence-on，dev/3 的泵是 evidence-off，两个代码库各
+自单独跑都全部通过。
 
-Rework dispatched to dev3, restricted to `tests/test_ui_app.py` and `atreeviewer/ui/viewport_tab.py`:
-make the probes ask for evidence through the documented door (`last_pixels()`, one
-`pixel_evidence=True` call, or the `render` verb) without pushing the pump back to measuring every
-frame, keep every flat-frame and empty-block judgement at least as strong, and prove each repaired
-gate still discriminates by feeding it an empty block and a uniform fill. A second, smaller item
-went with it: the shipped drag calls `_blit_bitmap` 252 times for 126 presented frames, so one blit
-per frame is wasted work (median 1.00 ms, about fifteen per cent of a 6.5 ms frame budget at the
-pump ceiling); it is to be removed with a counter gate, which is waste removal and not a quality
-trade. dev3 also still owes the wiring-gate evidence for `TestProcessExitCodes` from phase 15.
+返工派给了 dev3，范围限定在 `tests/test_ui_app.py` 和
+`atreeviewer/ui/viewport_tab.py`：让探针从写进规格的入口索取证据
+（`last_pixels()`、一次 `pixel_evidence=True` 调用，或 `render` 动词），同时不让
+泵退回逐帧测量；平坦帧与空块的判定强度至少都保持不变；还要证明修好的每道门禁仍有
+区分力 -- 给每道关卡各喂一个空块和一个均匀填充。随同派出的还有一个更小的条目：交
+付状态的拖拽在 126 个呈现帧上调用 `_blit_bitmap` 252 次，等于每帧浪费一次 blit，
+中位数 1.00 ms，约占泵送上限下 6.5 ms 帧预算的百分之十五；要把它连同一道计数门禁
+一起移除，这属于消除浪费，不是质量取舍。此外 phase 15 里 `TestProcessExitCodes`
+的接线门禁证据，dev3 仍未补上。
 
-Every worktree has been fast-forwarded to `a1221c6` so the next dispatch starts from wave A. What is
-still open after this round: ruling 1 (the world-zenith gradient plus its consumers and the regenerated
-acceptance frames) has not been built at all and goes next as one atomic change; the Hierarchy
-redesign, the `02_hierarchy_tab` baseline retirement and the hidden-means-not-pickable rule are wave B;
-and the drag rate is proven only for the viewport - the Hierarchy tab's lag is answered by replacing
-that view, not by tuning it, so no number for it is claimed here.
+每个 worktree 都已快进到 `a1221c6`，让下一次派发从 wave A 起步。这一轮之后仍未关
+闭的是：裁定 1（世界天顶渐变，连同它的消费方和重新生成的验收帧）还完全没建，接下
+来将作为一个原子变更落地；Hierarchy 重设计、`02_hierarchy_tab` 基线退役和"隐藏即
+不可拾取"规则属于 wave B；拖拽速率的证明只覆盖了视口 -- Hierarchy 标签页的卡顿要
+靠替换视图解决，而不是调优，所以这里不为这件事给出任何数字。
 
-## 10.35 Ruling 1 lands: the horizon follows the view, and the band model supersedes the ray.y formula
+## 10.35 裁定 1 落地：地平线跟随视线，band 模型取代 ray.y 公式
 
-Ruling 1 (10.32) -- make the background a world-anchored sky/ground ramp so the
-horizon moves with the camera -- has now been built, as one atomic change: the shader,
-its consumers, the tests and this contract moved together. Two facts about the delivery
-that differ from 10.33's plan, both recorded here rather than back-edited into it:
+裁定 1（10.32）-- 让背景成为世界锚定的天空/地面渐变，使地平线随相机移动 -- 现已
+作为一个原子变更建成：着色器、它的消费方、测试和本契约一起改动。本轮交付有两处与
+10.33 的计划不同，都记录在这里，而不是悄悄改回原计划：
 
-- it landed on `dev/1`, not on dev2's wave A2 branch. The gradient and its consumers
-  are one change and dev1 owned the tree it touched; the ownership note in 10.33 is
-  superseded by the fact of the commit.
-- the model is a straight **band** in device space, not the per-pixel world ray
-  elevation `t = 0.5 + 0.5 * ray.y` that 10.33 froze. The frozen formula was never
-  built (10.33 itself says "the gradient is entirely unbuilt"), and it did not survive
-  contact with the two constraints it had to satisfy at once: 10.32 Ruling 1 requires
-  the ramp to still evaluate to the literal `#bdc3c7` / `#2c3e50` bytes on the top and
-  bottom rows at the documented pose, while 10.33 states that at a horizontal pose the
-  viewport shows only the middle of the ramp. Those two cannot both be true of a ray
-  dome at a normal field of view. The band resolves the contradiction in favour of
-  Ruling 1: it keeps the exact bytes at the documented level pose, keeps the ramp
-  constant across the screen width for every zero-roll view the tests use, and still
-  moves the horizon. The as-built formula, frozen here so both ends code against it:
+- 改动落在 `dev/1` 上，而不是 dev2 的 wave A2 分支。渐变和它的消费方是一个变更，
+  而 dev1 正是这次改动所及代码的归属分支；10.33 里关于归属的说明，让位给这次提交
+  的实际情况。
+- 模型是设备空间里一条笔直的 **band**，取代了 10.33 冻结的逐像素世界射线仰角公式
+  `t = 0.5 + 0.5 * ray.y`。冻结下来的公式从未建出来（10.33 自己就说 "the
+  gradient is entirely unbuilt"），也满足不了两条必须同时成立的约束：10.32 的裁
+  定 1 要求渐变在记录位姿的顶行与底行仍求值为字面的 `#bdc3c7` / `#2c3e50` 字节，
+  10.33 又写道，水平位姿下视口只显示渐变中段。正常视场角下，射线穹顶不可能同时
+  满足这两点。band 偏向裁定 1 一侧，化解了这个矛盾：记录的平视位姿保持精确字节，
+  测试用到的每个零翻滚视角下渐变都沿屏幕宽度恒定，地平线也照样移动。这里把实际构
+  建的公式冻结下来，供两端照着实现：
 
-  * `dir = normalize(view[1].x, view[1].y)`, the screen direction of world up (column
-    1 of the view matrix, which is a rotation); it is `(0, 1)` for any zero-roll view
-    and tilts with roll.
-  * `horizon = view[1].z * proj[1][1] / view[1].y`, the device y of the horizontal
-    ray; zero at level, positive looking down, negative looking up, so pitch slides
-    the whole band while keeping its slope.
-  * `t = clamp(0.5 + 0.5 * (dot(dir, ndc.xy) - horizon), 0, 1)` and
-    `colour = mix(GROUND_BOTTOM, SKY_TOP, t)`, the two endpoint constants unchanged.
+  * `dir = normalize(view[1].x, view[1].y)`，世界上方的屏幕方向，即视图矩阵的第
+    1 列（这是个旋转矩阵）；任何零翻滚视角下都是 `(0, 1)`，会随翻滚倾斜。
+  * `horizon = view[1].z * proj[1][1] / view[1].y`，水平射线的设备 y；平视时为
+    零，俯视时为正，仰视时为负；因此俯仰改变时，整个 band 保持斜率不变、整体滑
+    动。
+  * `t = clamp(0.5 + 0.5 * (dot(dir, ndc.xy) - horizon), 0, 1)` 且
+    `colour = mix(GROUND_BOTTOM, SKY_TOP, t)`，两个端点常量不变。
 
-  A level view has `view[1].x == 0` (dir vertical) and `view[1].z == 0` (horizon zero),
-  so `t = 0.5 + 0.5 * ndc_y`, the historical screen-locked ramp byte for byte.
+  水平视角下 `view[1].x == 0`（dir 竖直）且 `view[1].z == 0`（horizon 为零），于
+  是 `t = 0.5 + 0.5 * ndc_y`，和此前屏幕锁定的渐变逐字节相同。
 
-Ruling 1's behaviours are all met and gated: a level/default camera reproduces the
-screen gradient exactly; pitching slides the horizon up or down the frame; a known
-rotation moves the ramp (`test_render_channels.BackgroundAnchoredToCameraTest.test_a_pitched_view_slides_the_horizon`,
-which asserts the top row leaves `#bdc3c7` by more than 40 LSB under the default pitch);
-roll tilts the band; looking far enough down or up clamps the frame toward ground or
-sky. The endpoints stay `#bdc3c7` sky and `#2c3e50` ground, unchanged from 4.3.
+裁定 1 的行为全部满足，也都设了门禁：水平/默认相机精确复现屏幕渐变；俯仰让地平线
+在画面上下滑动；一次已知的旋转会移动渐变（
+`test_render_channels.BackgroundAnchoredToCameraTest.test_a_pitched_view_slides_the_horizon`
+，断言默认俯仰下顶行偏离 `#bdc3c7` 超过 40 LSB）；翻滚使 band 倾斜；向下或向上
+看得足够远时，画面钳向地面色或天空色。端点仍是天空 `#bdc3c7`、地面 `#2c3e50`，和
+4.3 相比不变。
 
-The documented pose and its byte table (level, identity view) are the exact evidence
-10.32 moved here: top row `[189, 195, 199]`, bottom row `[44, 62, 80]`, and the screen
-mid row `[116, 128, 139]`, the arithmetic midpoint of the two spec colours, which is
-what confirms the band is linear across the full height at that pose. README's 4.3
-example `render` reply and the `01_empty_viewport` / `02_viewport_after_load` acceptance
-baselines are read at this pose and are unchanged; no baseline needed re-cutting because
-the level case is byte-identical to the old screen ramp.
+写进规格的位姿和它的字节表（水平、identity view），就是 10.32 移到这里的证据原
+文：顶行 `[189, 195, 199]`，底行 `[44, 62, 80]`，屏幕中间行 `[116, 128, 139]`，
+即两个规格色的算术中点 -- band 在这个位姿下沿整个高度呈线性，要确认这一点，依据
+就是这个中点。README 里 4.3 示例的 `render` 回复，和 `01_empty_viewport` /
+`02_viewport_after_load` 验收基线，都是在这个位姿读取的，且没有变动；没有基线需
+要重切，因为水平情形和旧的屏幕渐变逐字节一致。
 
-`atreeviewer/render/background.py` is the single CPU model (`band_params` /
-`expected_t` / `expected_rows`) and is the one reference every gate reads: it drives
-`cli/controller.py::_frame_stats` (which now publishes `background_top` /
-`background_bottom` and the raw `view` / `proj` in the reply), `tests/harness.py::expected_gradient_rows`,
-and the render, cli and ui suites. `atreeviewer/render/shaders/background.wgsl` is the
-pixel side of the same formula and agrees with the model within the LSB tolerance even
-on the pitched cases. The frame uniform already carried view and proj, so 10.33's plan
-to smuggle the viewport size through the `pad1`/`pad2` slots and a `transpose(mat3x3(view))`
-was dome-only and is not used; the 224-byte uniform layout did not move.
+`atreeviewer/render/background.py` 是唯一的 CPU 模型（`band_params` /
+`expected_t` / `expected_rows`），也是每道门禁唯一读取的参照。它为
+`cli/controller.py::_frame_stats`（回复中现在会发布 `background_top` /
+`background_bottom`，还有原始 `view` / `proj`）、
+`tests/harness.py::expected_gradient_rows` 和 render、cli、ui 套件提供数据。
+`atreeviewer/render/shaders/background.wgsl` 是同一公式在像素侧的实现，连俯仰用
+例也在 LSB 容差内与模型一致。帧 uniform 本来就携带 view 和 proj，所以 10.33 为射
+线穹顶拟定的那套计划 -- 往 `pad1`/`pad2` 槽位塞视口尺寸、改走
+`transpose(mat3x3(view))` -- 实际没有用上；224 字节的 uniform 布局没有变动。
 
+## 10.36 Hierarchy 标签页成为大纲视图：291 行仅绘制 7 行，且图视图文件已删除
 
+10.32 的裁定 4 已经在 `dev/2` 上建成，图视图则是直接删掉的，没有藏在开关后面。
+`atreeviewer/ui/hierarchy_graph.py`（1114 行）和
+`atreeviewer/ui/representation_picker.py`（641 行）就此删除，接替两者的是
+`atreeviewer/ui/hierarchy_outline.py`（2211 行）。模型、委托、树视图和标签页放在
+同一个模块里，因为这块面板的本质就是行规则，只能有一个归属地。窗口构建
+`HierarchyOutlineTab`，验收步骤直接点名类型，不认标签标题：
+`tab 'HierarchyOutlineTab' view 'HierarchyOutline', 291 model rows against 291 rows the bundle reported`
+。
 
-## 10.36 The Hierarchy tab is an outliner: 7 of 291 rows painted, and the graph file is deleted
+**一个行布局函数。** `row_zones(rect, depth)` 按裁定 4 列出的顺序返回六个区域 --
+branch、eye、name、material、badge、details。几何只在这一个地方定死：委托照着这
+份几何绘制，`HierarchyOutline.zone_at` 的命中测试也照着同一份几何，于是"画在了点
+击落不到的地方"从不太可能变成不可能。数值：`INDENT_W 12`、`BRANCH_W 16`、
+`EYE_W 18`、`NAME_MIN_W 72`、`MATERIAL_W 86`、`BADGE_W 62`、`DETAIL_W 96`、
+`ZONE_GAP 6`、`EDGE_PAD 4`。停靠窗口收窄时先让位的是标签，不是控件。这个顺序是扫
+出来的，不是断言出来的：宽度从 760 一路扫到 121 px，材质标签在 395 px 处已经消
+失，详情计数在 303 px 处消失，徽标 -- representation 控件 -- 从不让位。行挤到放
+不下时，交出的仍是完整字符串（`DisplayRole` 在 296 px 的单元里读出 `#0 root`）和
+6 行工具提示，所以截行省略始终是绘制层的决定，不会演变成数据丢失。
 
-Ruling 10.32's ruling 4 is built on `dev/2`, and the graph is gone rather than switched off.
-`atreeviewer/ui/hierarchy_graph.py` (1114 lines) and `atreeviewer/ui/representation_picker.py`
-(641 lines) are deleted and `atreeviewer/ui/hierarchy_outline.py` (2211 lines) replaces both: model,
-delegate, tree and tab in one module, because the row rule is what this panel is and it has to have
-exactly one home. The window builds `HierarchyOutlineTab`, and the acceptance step names the types
-rather than trusting the tab title: `tab 'HierarchyOutlineTab' view 'HierarchyOutline', 291 model rows
-against 291 rows the bundle reported`.
+**两级，两份不同的行清单。** `EXPAND_DEPTH = 2`。问题在于
+`HierarchyOutlineModel.visible_rows()` 读得到过滤状态，读不到折叠状态 -- 模型永
+远不知道什么展开了。照着这个方法写检查，就会在一棵只画七行的树上报告 291 个可见
+行，内容没有覆盖裁定要求也能通过。`HierarchyOutline.shown_rows()` 才是视图一侧的
+答案：一行要算在屏上，它左边的每个祖先都得展开。门禁测的就是 `shown_rows()`：
+**291 行中绘制 7 行，最深的一行位于 8 层树的第 2 层，3 个分支处于展开状态**。两
+个方法的 docstring 如今各自写明了自己负责回答的问题，因为 `stats()["visible"]`
+的名字看起来像在报屏幕计数，报的却是过滤器的数字。
 
-**One row layout function.** `row_zones(rect, depth)` hands back the six zones in the order ruling 4
-lists them -- branch, eye, name, material, badge, details -- and it is the only place the geometry is
-decided: the delegate paints from it and `HierarchyOutline.zone_at` hit tests against it, which is what
-makes "painted somewhere a click does not land" impossible instead of merely unlikely. The numbers are
-`INDENT_W 12`, `BRANCH_W 16`, `EYE_W 18`, `NAME_MIN_W 72`, `MATERIAL_W 86`, `BADGE_W 62`, `DETAIL_W 96`,
-`ZONE_GAP 6`, `EDGE_PAD 4`. Narrowing the dock gives up labels before controls, and the order was swept
-rather than asserted: across widths from 760 down to 121 px the material tag is already gone at 395 px
-and the detail counts at 303 px, while the badge -- the representation control -- never leaves. A
-squeezed row still hands out its whole string (`DisplayRole` reads `#0 root` inside a 296 px cell) and
-its 6-line tooltip, so eliding stayed a paint decision instead of becoming data loss.
+**选择，以及会报数的上限。** 单击、Ctrl 与 Shift 都是 Qt 原生行为。Alt+单击与双
+击取整个子树。`MAX_SELECT_DEFAULT = 256`。请求超过上限时，每个根各降一级 -- 降到
+的正是 Alt+单击产生的那个集合 -- 状态行把三个数字全部报出来，因为静默截断和坏掉
+的快捷键看不出区别。上限和裁定里那句话照旧，变的只是降到哪一层：此前从点中的行往
+下计数，10.43 起改为从叶节点往上计数。同一棵 tier D 树完全展开后重新实测，请求现
+在读作 `select all: 146 of 291 rows picked, ceiling 256` -- 这个根的十一条带分别
+持有 146、57、35、20、13、7、4、4、3、1 和 1 行，146 是上限容得下的最细一条带。
+读 146 要用当初读 120 的那个办法：降级降的是层级，不是计数，所以落点比上限少多
+少，取决于那一层持有多少行。门禁要求把这些数字打印出来，而不是只让它们成立。
 
-**Two levels, and the two row lists that differ.** `EXPAND_DEPTH = 2`. The trap is that
-`HierarchyOutlineModel.visible_rows()` is filter aware and not fold aware -- the model never learns what
-is expanded -- so a check written against it reported 291 visible rows on a tree that paints seven, and
-would have passed while showing nothing of the ruling. `HierarchyOutline.shown_rows()` is the view's
-answer (a row is on screen when every ancestor to its left is open) and it is what the gate measures:
-**7 of 291 rows painted, deepest of them at depth 2 of a tree 8 deep, 3 branches open**. Both
-docstrings now say which question they answer, because `stats()["visible"]` carries the filter's number
-under a name that reads like the screen's.
+**裁定里 "swatch" 一词无法兑现之处。** 裁定 4 要求一个材质色样。同一节的裁定 3
+把本应用的调色板固定在黑、白与 `#00E5A0`，禁止任何控件出现第四种颜色。逐材质上色
+相，会跟往前两段引述的那条裁定冲突 -- 那条裁定出自同一次对话。所以这个槽位不再着
+色，改为直接写出材质名 -- `M2 Bark_C` -- 位置仍在同一个区域、同一个点击目标之
+下，而停靠窗口收窄时最先让位的也正是这个区域。这就是全部偏离；裁定 4 的其余部分
+没有偏离。
 
-**Selection, and a ceiling that speaks.** Click, Ctrl and Shift are Qt's own. Alt+click and double click
-take a subtree. `MAX_SELECT_DEFAULT = 256`; a request above it degrades to one level per root
--- the same set Alt+click produces -- and the status line names all three numbers, because a silent
-truncation is indistinguishable from a broken shortcut.  The ceiling and that sentence stand; the
-level they degraded to was counted down from the clicked row, and 10.43 counts it up from the leaves
-instead.  Measured again on the same tier D tree, fully expanded, the ask now reads
-`select all: 146 of 291 rows picked, ceiling 256` -- the eleven bands of that root hold 146, 57,
-35, 20, 13, 7, 4, 4, 3, 1 and 1 rows, and 146 is the finest band the ceiling allows.  Read it the
-way the 120 was read: the degradation is to a level, not to a count, so it lands below the ceiling
-by whatever that level holds.  The gate requires the numbers to be printed, not just to be true.
+**相机飞行，只在收到请求时。** 裁定 4 那句话把选中和相机移动绑在一起，交付的面板
+留下了移动、拆掉了绑定：选中从不触发相机移动。飞行只由显式请求启动 -- 树视图内的
+Enter 或 Return、行菜单的两个 fly 动作、工具栏的定位按钮、搜索框中的 Enter，还
+有 CLI 的 `camera focus <x0> <y0> <z0> <x1> <y1> <z1>`。这些入口全都走
+`ViewportTab.fly_to_bounds`，由它把 `FLY_STEPS = 12` 个中间包围盒排进泵送队列，
+而不是一次性写入相机。验收驱动真实信号链（`set_selected_rows` 后接
+`fly_selection`），输出就是 `flights 0 -> 1, running True, note ''`，随后**请求
+前后的两次采样之间有 12 次相机请求，12 个关键帧里采到的 3 个位姿既非起点也非落点
+** -- 单次 `fit` 调用只会数出一次请求。落地判据是盒中心与盒对角线，不是盒本身：
+`OrbitCamera.fit` 固定 `distance = diagonal * FIT_MARGIN`，
+`controller.camera_box` 给出的却是一个立方体
+（`half = (distance / FIT_MARGIN) / (2 * sqrt(3))`），所以落地帧永远不可能与节点
+帧逐字节相等。实测：
+`goal center [-0.705428, 1.833355, -0.910904] -> camera center [-0.705428, 1.833355, -0.910904] (error 0.0, allowed 0.009513 of a box 0.951314 across), goal diagonal 0.951314 -> camera diagonal 0.951314 (relative error 0.0)`
+。
 
-**Where the ruling's word "swatch" could not be kept.** Ruling 4 asks for a material swatch. Ruling 3 of
-the same section fixes this application's palette at black, white and `#00E5A0` and forbids a fourth
-colour in any control. A per-material hue would have contradicted a ruling taken two paragraphs earlier
-in the same conversation, so the slot names the material instead of tinting for it -- `M2 Bark_C` -- in
-the same zone, with the same click target, and the zone is the one that gives way first when the dock
-narrows. That is the whole deviation; nothing else in ruling 4 is.
+**可见性只由控制器单点持有。** 可见性由控制器持有，大纲只经由
+`atreeviewer/ui/facade` 提出请求；CLI 新增
+`node hidden | hide <node...> [subtree] | show <node...> [subtree] | show all`
+，不开窗口也能抵达这个状态。在 tier D 上隐藏节点 0 及其子树：绘制列表从 3 对变为
+0，会话报告 291 个有效隐藏节点，大纲把 291 行置灰 -- 一个答案，三处视图。被隐藏
+的行随即拒绝被拾取
+（`rows accepted for the hidden node 0: []; the window selection is []`），
+`show all` 之后，同样的三个节点又重回绘制列表（3 对，0 hidden，0 dim）。bundle
+路径也以同样方式设了门禁：
+`source 'projection', note '': 291 rows read in 2.10 ms into 291 model rows`。今
+后要退回当年实测 88-95 ms 的逐节点扫描，必须先在文档里写明这条附注。
 
-**Camera flight, and only when asked.** Ruling 4's sentence pairs selection with the camera move, and the
-shipped panel keeps the move but not the pairing: selecting never touches the camera. The flight starts
-at an explicit ask -- Enter or Return on the view, the row menu's two fly actions, the toolbar's locate
-button, Enter in the search field, and the CLI's `camera focus <x0> <y0> <z0> <x1> <y1> <z1>` -- and each
-of them goes through `ViewportTab.fly_to_bounds`, which schedules `FLY_STEPS = 12` boxes on the pump
-rather than writing the camera once. Acceptance drives the real signal chain (`set_selected_rows` then
-`fly_selection`) and got: `flights 0 -> 1, running True, note ''`, then **12 camera asks between the
-sample before the ask and the sample after it, 3 of 3 sampled poses neither the start nor the landing
-pose, of 12 keyframes** -- a single `fit` call would have counted one ask. The landing criterion is the
-box centre and the box diagonal, not the box itself: `OrbitCamera.fit` fixes `distance = diagonal *
-FIT_MARGIN` and `controller.camera_box` answers with a cube (`half = (distance / FIT_MARGIN) /
-(2 * sqrt(3))`), so the landed frame can never equal the node's frame byte for byte. Measured: `goal
-center [-0.705428, 1.833355, -0.910904] -> camera center [-0.705428, 1.833355, -0.910904] (error 0.0,
-allowed 0.009513 of a box 0.951314 across), goal diagonal 0.951314 -> camera diagonal 0.951314 (relative
-error 0.0)`.
+**验收帧，退役与新立。** 工具的镜头字面量从 34 变为 35：`02_hierarchy_tab`、
+`02b_selected_node_keeps_its_name` 与 `04_representation_window` 连同各自展示的
+控件一起退役，接替它们的是 `02_hierarchy_outliner`、`02b_outline_row_text`、
+`03_outline_hidden` 和 `07_camera_flight`。`BASELINE_SUBSET` 把图视图 id 换成大
+纲 id，`BASELINE_RETIRED` 现在携带 `02_hierarchy_tab`，第 90 项检查也拒绝让那张
+PNG 留在 `tools/pixel_baseline/` -- 这个文件在本次变更中删掉了，为一个没有任何构
+建能再产出的控件保留存档，等于定一条没人能满足的需求。README 第 3.1、4.1、4.2 行
+逐字镜像新表，`RequirementMatrixTest` 的 17 个用例全部通过。矩阵没有引用
+`07_camera_flight`，这是有意为之：步骤 07 的帧从来就没有过 -- orbit、pan 与 zoom
+也不在那张表里 -- 门禁改由步骤 07 自己的三项检查来设。新存档
+`tools/pixel_baseline/02_hierarchy_outliner.png` 是 61455 字节、2240x1206 设备像
+素、比率 1.75，在一次 manifest 报告 `visible_desktop: true` 的运行里由
+`--update-baseline --baseline-subset 02_hierarchy_outliner` 写出；其余三个存档属
+于本次变更未触及的状态，原样保留。
 
-**Visibility has one owner.** The controller holds it; the outline only asks through
-`atreeviewer/ui/facade`, and the CLI gained `node hidden | hide <node...> [subtree] | show <node...>
-[subtree] | show all` so the state is reachable without a window. Hiding node 0 of tier D with its
-subtree took the draw list from 3 pairs to 0, the session reported 291 effectively hidden nodes, and the
-outline greyed 291 rows -- one answer, three views. A hidden row then refuses the pick (`rows accepted
-for the hidden node 0: []; the window selection is []`), and after `show all` the same three nodes reach
-the draw list again (3 pairs, 0 hidden, 0 dim). The bundle path is gated the same way: `source
-'projection', note '': 291 rows read in 2.10 ms into 291 model rows`, and a fallback to the per-node
-sweep that once measured 88-95 ms is only allowed to run with a note saying so.
+**交付的数字。** 在 `dev/2` 上跑 `python tests/selftest.py`：**883 pass，0
+fail，0 error，7 skip，用时 40.67 s**，在 45 s 的时限护栏之内，负载见证 start
+1.43x、 end 1.49x（band 1.60）。带这个提交的那次运行实测同样是 883 个用例、用时
+42.96 s，所以这台机器上距离时限护栏只剩 2 s。重写后的 UI 套件是 190 个用例、4.4
+s。完整验收运行：**49 shots，88 checks，0 failed，0 blocked，0 errors，43.9 s，
+exit 0**，四条基线全部比对，无一漂移（`02_hierarchy_outliner` 的 mean_abs
+0.000、 shifted 0.000%）。
 
-**Acceptance frames, retired and new.** The tool's shot literals went 34 to 35: `02_hierarchy_tab`,
-`02b_selected_node_keeps_its_name` and `04_representation_window` are retired with the widgets they
-showed, and `02_hierarchy_outliner`, `02b_outline_row_text`, `03_outline_hidden` and `07_camera_flight`
-replace them. `BASELINE_SUBSET` swaps the graph id for the outliner id, `BASELINE_RETIRED` now carries
-`02_hierarchy_tab` and check 90 refuses to leave its PNG in `tools/pixel_baseline/` (the file is deleted
-in this change, and an archive of a widget no build can produce is a requirement nobody can satisfy).
-README rows 3.1, 4.1 and 4.2 mirror the new table verbatim and `RequirementMatrixTest`'s 17 cases are
-green. `07_camera_flight` is deliberately not cited by a matrix row: no step 07 frame ever was -- orbit,
-pan and zoom are not in that table either -- and it is gated by its own three checks instead.
-The new archive is `tools/pixel_baseline/02_hierarchy_outliner.png`, 61455 bytes, 2240x1206 device pixels
-at ratio 1.75, written by `--update-baseline --baseline-subset 02_hierarchy_outliner` from a run whose
-manifest reports `visible_desktop: true`; the other three archives belong to states this change did not
-touch and were left alone.
+**一个只在部分运行时才生效的门禁，以及为何保留不修。** 本工具带 `--only` 运行
+时，`02_viewport_after_load` 会失败：mean_abs 0.292、shifted 0.303 %，上限却只有
+0.200 %。这不是本次变更所致 -- main 上未经改动的工具对着同一个存档运行，报出的
+还是同样两个精确到三位小数的数字（`cache/tmp/va_main02.log`：0.292、0.303 %、
+2548382 px）。起因是 HUD 自己的实时文本：拍存档时第一帧测得 0.30 ms，部分运行测
+得 1.6 到 2.4 ms，帧时间那一行因此宽出五个设备像素，从 x 2014 起始而不是 2019；
+遮罩排除的又是 *当前*运行报告的 band，不是存档持有的那个更旧的 band，于是卡片其
+余部分跟遮罩错开了位。这属于 10.25 的那类缺陷 -- 基线在给一个允许变化的数字设校
+验关卡。现成的两个修法，从本次变更自身的角度看都谈不上如实：遮掉整张卡片，通道名
+和政策声明这四个本该保持比对的控件就不再比对；重新存档只会把失败挪给下一台首帧渲
+得更快的机器。签核以完整运行为准，完整运行测得 0.024 / 0.020 % 并通过。要放宽遮
+罩还是给部分运行设门禁，要等 10.25 的工作分到谁手上，再由那个人来定。
 
-**The delivered numbers.** `python tests/selftest.py` on `dev/2`: **883 pass, 0 fail, 0 error, 7 skip in
-40.67 s** of the 45 s guard, load witness 1.43x at the start and 1.49x at the end (band 1.60); the run
-that carries this commit measured the same 883 cases in 42.96 s, so the guard has 2 s of room on this
-machine and nothing else. The rewritten UI suite is 190 cases in 4.4 s. The full acceptance run: **49
-shots, 88 checks, 0 failed, 0 blocked, 0 errors, 43.9 s, exit 0**, with all four baselines compared and
-none drifted (`02_hierarchy_outliner` at mean_abs 0.000, shifted 0.000%).
+**工具在这里学到的两件小事。** `--only` 匹配不到任何东西时，过去只会剩下十一行
+`excluded by --only` 和五项内务检查，一张图都没有。步骤 00 现在会明确让这种运行
+失败，shell 把 `--only 02,03,04` 变成整数数组 `2,3,4` 的老毛病也因此不再隐形。另
+一件出在 PySide6 6.11 上：通过子类实例访问不到枚举成员 --
+`view.PositionAtCenter` 在 `HierarchyOutline` 上抛 `AttributeError`，
+`QTreeView.PositionAtCenter` 却无恙，首次冒烟运行时步骤 02 与 04 的失败就出在这
+里。`zone_at` 之所以接受 `QPoint`，跟它从 `visualRect` 接受 `QRect` 而不是一对数
+值，是同一个理由。
 
-**A gate that only closes on a partial run, and why it was left open.** `02_viewport_after_load` fails
-when this tool is run with `--only`: mean_abs 0.292 and shifted 0.303 % against a 0.200 % ceiling. That
-is not this change -- main's own untouched tool, run against the same archive, reports the same two
-numbers to three decimals (`cache/tmp/va_main02.log`: 0.292, 0.303 %, 2548382 px). The cause is the HUD's
-own live text: the archive was captured when the first frame measured 0.30 ms, a partial run measures
-1.6 to 2.4 ms, the
-frame-time row is five device pixels wider and starts at x 2014 instead of 2019, and the mask excludes
-the band the *current* run reports rather than the older one the archive holds, so the rest of the card
-shifts against it. This is 10.25's class of defect -- a baseline gating a number that is allowed to change
--- and neither available fix is honest from inside this change: masking the whole card would stop
-comparing the channel name and the four controls the policy says stay compared, and re-archiving would
-only move the failure to the next machine that renders that first frame faster. The tier that signs off is
-the full run, and the full run measures 0.024 / 0.020 % and passes. Widening the mask or gating partial
-runs is a decision for whoever owns 10.25 next.
+**未作论断之处。** 这里没有论断这块面板的帧率：10.34 已把拖拽测量限定在视口，大
+纲视图的成本也早有结构兜底（291 行存在，只画 7 行，委托只画 Qt 交给它的内容）。
+上一段说的粒度行为是有意做出的取舍，记录在案，不是事后发现的缺陷：一次整层选择能
+在同一 LOD 下保持绘制集的连贯，一次仅计数的选择则不能。裁定 10.43 保留了这个取
+舍，只换了计数的层级。另外，`01_empty_viewport`、`02_viewport_after_load` 与
+`09_material_editor` 保留着 10.36 之前的存档，所以本裁定的像素证据是新帧加上前文
+点名的那些检查。
 
-**Two smaller things the tool learned here.** `--only` that matches nothing used to end with eleven
-`excluded by --only` lines, five housekeeping checks and no picture at all; step 00 now fails such a run
-by name, which is also how the shell's habit of turning `--only 02,03,04` into the integer array `2,3,4`
-stops being invisible. And under PySide6 6.11 an enum member is not reachable through a subclass
-instance: `view.PositionAtCenter` raises `AttributeError` on `HierarchyOutline` while
-`QTreeView.PositionAtCenter` is fine, which is what took steps 02 and 04 down on the first smoke run.
-`zone_at` takes a `QPoint` for the same reason it takes a `QRect` from `visualRect`, not a pair.
+## 10.37 应客户要求，`boxes` 后端改名 `hardware`，不留任何别名
 
-**Not claimed.** No frame rate for this panel: 10.34 already limited the drag measurement to the
-viewport, and the outliner's cost is bounded structurally instead (291 rows exist, 7 are painted, the
-delegate draws only what Qt hands it). The granularity behaviour above is documented as the
-chosen trade, not as a bug found later: one whole level keeps the draw set coherent at one LOD, a
-count would not.  Ruling 10.43 kept the trade and changed which level it counts from. And
-`01_empty_viewport`, `02_viewport_after_load` and `09_material_editor` keep their pre-10.36
-archives, so this ruling's pixel evidence is the new frame plus the checks named above.
+客户不满的是名字，不是代码："the `boxes` in `boxes`/`compute` does not say
+anything"。这话没错。两个后端都在画盒子。三角形管线路径把每个已占用的体素展开成
+十二个三角形，交给硬件光栅器覆盖；compute 路径遍历屏幕单元，逐像素用 `slab_hit`
+挑出最近的体素。一个叫 `boxes`、另一个叫 `compute`，等于拿形状去对比算法，读者看
+不出区别在哪。
 
-## 10.37 The `boxes` backend is named `hardware`, at the user's request, with no alias left behind
+裁定：第一个后端叫 `hardware` -- 名字取自真正执行这项工作的光栅器 -- 仍是默认。
+`compute` 保留原名，因为它本来就是这对名称里准确的那一半。
 
-The user's complaint was about the name, not about the code: "the `boxes` in
-`boxes`/`compute` does not say anything". That is true. Both backends draw boxes.
-The triangle pipeline path expands each occupied voxel into twelve triangles and
-lets the hardware rasterizer cover them; the compute path walks screen cells and
-picks the nearest voxel per pixel with `slab_hit`. Naming one of them `boxes` and
-the other `compute` contrasts a shape with an algorithm, which is not a
-contrast anyone can read.
+这个公开名字同时出现在四处，所以改动全部列出：
 
-Ruling: the first backend is `hardware`, for the rasterizer that does the work,
-and it stays the default. `compute` keeps its name because it is already the
-accurate half of the pair.
+- 唯一来源 `channels.VOXEL_BACKEND_NAMES` 现在是 `("hardware", "compute")`，
+  `channels.voxel_backends()` 先报 `hardware`；
+- `protocol.VOXEL_BACKENDS` 与 `voxel_backend` 语法串随之而动。CLI 动词因此是
+  `voxel_backend <hardware|compute>`，拒绝文案是 "voxel backend must be hardware
+  or compute"；
+- 渲染器的默认值、`stats()["voxel_backend"]`、控制器的 `default` 字段与 UI 下拉
+  条目全都写作 `hardware`。UI 列出控制器给出的任何内容，自身无需改动；
+- 行文里的 "the box path"、"the box pipeline" 或 "the boxes backend"，只要实际指
+  这个后端，现在改说 "hardware"。测试方法名、png 名称和打印标签里带后端名的同
+  理。
 
-What changed, in full, because the name is public in four places at once:
+有意保留 `box` 一词的地方，说的就是形状，而形状正是想表达的内容：
+`voxel_boxes()`、`make_box_mesh()`、`VOXEL_BOX_MODE`、`_BOX_TRIANGLES` 与
+`render/voxel.py` 中的盒子模板；`VOXELS_PER_BOX`、`box_center` 与
+`render/shaders/voxel_compute.wgsl` 中的角点投影；`VoxelComputeRaster.select` 的
+`boxes` 参数（一个世界 AABB 列表）；BVH 的 `bvh_box` 调试层；每个 UI group
+box。改这些名字只会把一处歧义换成另一处歧义。
 
-- `channels.VOXEL_BACKEND_NAMES`, the single source, is `("hardware", "compute")`,
-  and `channels.voxel_backends()` reports `hardware` first;
-- `protocol.VOXEL_BACKENDS` and the `voxel_backend` grammar string follow it, so
-  the CLI verb is `voxel_backend <hardware|compute>` and the refusal text is
-  "voxel backend must be hardware or compute";
-- the renderer's default, `stats()["voxel_backend"]`, the controller's `default`
-  field and the UI dropdown entry all read `hardware` (the UI lists whatever the
-  controller offers, so it needed no change of its own);
-- prose that said "the box path", "the box pipeline" or "the boxes backend" while
-  meaning the backend now says "hardware"; the same applies to the test method
-  names, the png names and the print labels that carry the backend name.
+没有兼容别名。`voxel_backend boxes` 现在是错误，不是同义词。理由正是客户报的那个
+问题：让 `boxes` 继续可用，就是让那个读不懂的名字继续存在 -- 留在脚本里，也留在
+下一个使用者发来的截图中。改名限定在 `dev/7`。兄弟分支的脚本或测试里还带着旧名。
+这些分支都该在下次合并时跟进这件事，而不是把同一个后端的两个名字合进同一份代码
+库。
+## 10.38 天空与地面取决于像素射线的仰角，与 ImprovedAOBaker 的画法一致
 
-What deliberately kept the word `box`, because there it says the shape and the
-shape is what is meant: `voxel_boxes()`, `make_box_mesh()`, `VOXEL_BOX_MODE`,
-`_BOX_TRIANGLES` and the box template in `render/voxel.py`, `VOXELS_PER_BOX`,
-`box_center` and the corner projection in `render/shaders/voxel_compute.wgsl`, the
-`boxes` argument of `VoxelComputeRaster.select` (a list of world AABBs), the BVH
-`bvh_box` debug layer, and every UI group box. Renaming those would have traded
-one ambiguity for another.
-
-No compatibility alias. `voxel_backend boxes` is now an error, not a synonym. The
-reason is the complaint itself: leaving `boxes` working keeps the unreadable name
-alive in scripts and in the next screenshot someone sends. The rename is confined
-to `dev/7`, and every sibling branch that carries the old name in a script or a
-test is expected to pick this up at the next merge rather than merge a tree that
-offers two names for one backend.
-
-## 10.38 The sky and the ground are the elevation of the pixel's ray, as ImprovedAOBaker draws it
-
-The user's instruction was to make the viewport background behave like the reference
-viewer: "make the sky-ground display logic of the visualization window consistent with
-ImprovedAOBaker", pointing at
-`C:/Users/hyper/Desktop/Projects/PerLeafLab/ImprovedAOBaker/ImprovedAOBaker.py`. That
-file's `BG_WGSL.fs_main` is nine lines and says something specific:
+用户的指示是让视口背景与参考查看器的行为一致："让可视化窗口的天空-地面显示逻辑与
+ImprovedAOBaker 保持一致"，指向
+`C:/Users/hyper/Desktop/Projects/PerLeafLab/ImprovedAOBaker/ImprovedAOBaker.py`
+。这个文件的 `BG_WGSL.fs_main` 只有九行，只做一件很具体的事：
 
 ```
 let dir = bu.cam_fwd.xyz + bu.cam_right.xyz * (ndc.x * tan_half_aspect.x)
@@ -2305,1911 +2145,1794 @@ let t = clamp(dot(normalize(dir), bu.up.xyz) * 0.5 + 0.5, 0.0, 1.0);
 return vec4(mix(bottom, top, t), 1.0);
 ```
 
-`t` is the **elevation of the world ray through the pixel**: `dot(normalize(ray), up)`,
-half of it plus a half. The horizon is where `t == 0.5`, it is a real direction in the
-world, and how fast the ramp runs across the frame is set by the field of view, because
-a wider frustum reaches a higher elevation at the same device coordinate.
+`t` 是**从这个像素穿出去的世界射线的仰角**：`dot(normalize(ray), up)` 先减半，再
+加一半。地平线位于 `t == 0.5` -- 那是世界中一个真实的方向。渐变在一帧内变化的快
+慢由视场角决定：视锥越宽，同一设备坐标处的仰角越高。
 
-Ruling: that is the behaviour requirement 4.3 wants, and 10.35's band model is
-superseded by it. The band was `t = 0.5 + 0.5 * (dot(dir, ndc.xy) - horizon)`: a
-device-space linear ramp one screen unit wide, so it clamped into flat plateaus of the
-endpoint colour above and below the band, it was identical at every field of view, and a
-wide frame showed three bands rather than a sky. It matched the reference's endpoint
-colours and nothing else about its behaviour.
+裁定：这就是需求 4.3 想要的行为，10.35 的 band 模型就此废弃。band 是
+`t = 0.5 + 0.5 * (dot(dir, ndc.xy) - horizon)`：一条一个屏幕单位宽的设备空间线性
+渐变，上下两端各钳成一片端点色的平坦区域。它在任何视场角下都一模一样，宽画面里显
+示的是三条带，而不是一片天空。它和参考实现对得上的只有端点色，行为再无相同之处。
 
-What 10.35 traded for that band was an exact byte table at the level pose, and this
-ruling gives the trade back. No finite frustum puts a frame edge at the zenith, so a
-level view no longer reads the literal `#bdc3c7` / `#2c3e50` at its top and bottom rows.
-The constants stay exactly where 4.3 puts them -- they are the two colours of the mix --
-and they are reachable and gated, at a ray that actually points along world up.
+10.35 拿平视位姿下的精确字节表换来了这条 band，本裁定把这笔交换收回。没有任何有
+限的视锥能把画面边缘放到天顶，所以水平视图不再在顶行与底行读到字面的 `#bdc3c7` /
+`#2c3e50`。两个常量仍留在 4.3 放置的位置 -- 它们就是 mix 的两种颜色 -- 在一根确
+实指向世界上方的射线上依然可达，并有门禁。
 
-### The as-built formula, frozen so both ends code against it
+### 实际构建的公式，冻结下来让两端照此编码
 
-Per pixel, with `ndc` the pixel centre in device coordinates:
+逐像素计算，`ndc` 取这个像素中心的设备坐标：
 
-- `up_cam = normalize(column 1 of view)` -- world up expressed in camera axes. The view
-  rotation is orthonormal, so an angle to world up can be measured in camera space and
-  no inverse is needed (and this naga build refuses `inverse()` anyway).
-- `ray_cam = (ndc.x / proj[0][0], ndc.y / proj[1][1], -1)` -- the ray through the pixel,
-  from `clip_w = -cam_z` of the projection dev2 builds.
-- `t = clamp(0.5 + 0.5 * dot(normalize(ray_cam), up_cam), 0, 1)` and
-  `colour = mix(GROUND_BOTTOM, SKY_TOP, t)`.
+- `up_cam = normalize(column 1 of view)` -- 用相机轴表示的世界上方。视图旋转是正
+  交的，所以到世界上方的角在相机空间里就能测，不必求逆（何况这个 naga 构建不支持
+  `inverse()`）。
+- `ray_cam = (ndc.x / proj[0][0], ndc.y / proj[1][1], -1)` -- 穿过这个像素的射
+  线，来自 dev2 构建实际所用投影的 `clip_w = -cam_z`。
+- `t = clamp(0.5 + 0.5 * dot(normalize(ray_cam), up_cam), 0, 1)` 且
+  `colour = mix(GROUND_BOTTOM, SKY_TOP, t)`。
 
-`background.wgsl` writes the ray as `vec3(ndc.x * py, ndc.y * px, -px * py)`, a positive
-multiple of the same direction for the positive clip scales this projection always
-produces, which keeps the fragment free of divisions. `atreeviewer/render/background.py`
-is the CPU twin of those three lines and its surface changed with the formula:
-`band_params` is gone, and `device_rows`, `device_columns`, `ray_basis`,
-`horizon_ndc_y`, `expected_t`, `expected_pixels` and `expected_rows` are what a gate
-reads now. 10.40 adds `dither_offsets` and `expected_bytes`, which is the byte map the
-picture actually holds and what a whole frame comparison should read.
+`background.wgsl` 把射线写成 `vec3(ndc.x * py, ndc.y * px, -px * py)`。本投影的
+clip 标度恒为正，所以这仍是同一方向的正倍数，片元计算因此免去除法。
+`atreeviewer/render/background.py` 是那三行的 CPU 等价实现，接口随公式一起变：
+`band_params` 消失，现在的门禁读的是 `device_rows`、`device_columns`、
+`ray_basis`、`horizon_ndc_y`、`expected_t`、`expected_pixels` 和
+`expected_rows`。10.40 新增 `dither_offsets` 与 `expected_bytes`，那才是画面实际
+持有的字节映射，整帧比对该读的是它。
 
-### The reference's own defect, and why this tree does not copy it
+### 参考实现自身的缺陷，以及当前代码库为何不照搬
 
-ImprovedAOBaker scales `cam_right` by `tan_half_aspect.x` and `cam_up` by
-`tan_half_aspect.y`, but its uniform write puts `tan_half` at offset 24 and `aspect` at
-25 while its own `_perspective` uses `P[0][0] = f / aspect` and `P[1][1] = f`. The two
-factors are therefore applied to the wrong axes, so its horizontal rate is off by
-`aspect**2` from the frustum it projects with: at 16:9 the ramp runs about 3.2 times too
-fast sideways. The user was shown this and chose the geometrically exact ray -- the
-elevation logic of the reference, built from ATreeViewer's own `view` and `proj`, rather
-than a faithful copy of the coefficient bug.
+ImprovedAOBaker 把 `cam_right` 按 `tan_half_aspect.x` 缩放、`cam_up` 按
+`tan_half_aspect.y` 缩放，可它的 uniform 写入把 `tan_half` 放在偏移 24、
+`aspect` 放在 25，而它自己的 `_perspective` 用 `P[0][0] = f / aspect` 和
+`P[1][1] = f`。两个系数就这样落在了错误的轴上，横向速率与它实际投影所用的视锥相
+差 `aspect**2`：16:9 下，渐变横向快了约 3.2 倍。这一点已如实上报给用户。用户在两
+条路里选了几何上精确的射线 -- 沿用参考实现的仰角逻辑，改用 ATreeViewer 自己的
+`view` 与 `proj` 构建，不照搬那个系数 bug。
 
-### The byte table this pose set produces
+### 这组位姿实测出的字节表
 
-`atreeviewer/render/background.py`'s module docstring and `background.wgsl`'s header
-carry the same table, measured with shader and model agreeing to 1 LSB:
+`atreeviewer/render/background.py` 的模块 docstring 与 `background.wgsl` 的头注
+释带着同一张表，实测着色器与模型一致到 1 LSB：
 
-- identity pose (a renderer never given a camera, a 90 by 90 degree frustum), centre
-  column: `[168, 175, 182]` at the top row, `[116, 128, 139]` on the horizon,
-  `[65, 82, 97]` at the bottom. Red runs 103 levels, not the 145 of the band.
-- the shipped startup pose (pitch 0.45, yaw 0.75, fov 50, 1280x800), row means as
-  `tools/visual_acceptance.py` samples them: `[115, 127, 139]` at row 1,
-  `[87, 101, 115]` mid, `[63, 80, 96]` at row 798. Span 47.3 levels.
-- the endpoints themselves, at the rays that reach them: a camera whose centre ray is
-  world up reads `[189, 195, 199]` at the centre pixel, world down reads
-  `[44, 62, 80]` (gated by
-  `test_render_channels.RenderChannelTest.test_background_gradient_endpoints`).
+- identity 位姿（没有拿到相机的渲染器，90 by 90 度的视锥），中间列：顶行
+  `[168, 175, 182]`，地平线处 `[116, 128, 139]`，底行 `[65, 82, 97]`。红色通道跨
+  103 级，而非 band 的 145 级。
+- 交付的启动位姿（pitch 0.45，yaw 0.75，fov 50，1280x800），行均值按
+  `tools/visual_acceptance.py` 的取样方式计算：第 1 行 `[115, 127, 139]`，中间行
+  `[87, 101, 115]`，第 798 行 `[63, 80, 96]`。跨度 47.3 级。
+- 端点本身，在真正抵达它们的射线上：中心射线指向世界上方时，相机在中心像素读到
+  `[189, 195, 199]`；指向世界下方读到 `[44, 62, 80]`
+  （`test_render_channels.RenderChannelTest.test_background_gradient_endpoints`
+  为此设下门禁）。
 
-### Consumers that had to move with the shader
+### 必须跟着着色器一起改的消费方
 
-The ramp is no longer constant across a row, so anything that graded one column and
-broadcast it across the width was wrong in a new direction:
+渐变不再沿一行恒定，所以任何取一列梯度再沿宽度广播的做法，都会在新的方向上产生错
+误：
 
-- `cli/controller.py::_frame_stats` compares the readback against
-  `background.expected_bytes` for the whole frame (10.40) and publishes `background_top`
-  /   `background_bottom` as **row medians**, the same statistic the measured `top_row_rgb` /
-  `bottom_row_rgb` beside them use. Before this it built a centre column and compared it
-  to every pixel, which on this build reported 9.6 per cent phantom foreground coverage
-  and a 10 LSB background deviation on a frame that is nothing but background.
-- `tests/harness.py`: `expected_gradient_rows`'s offline twin reproduces the identity
-  pose elevation, not the historical `1 - (2r + 1) / 2H`; `expected_gradient_medians` is
-  new for callers that check the reply's published endpoints; `_foreground_mask` takes the
-  frame's camera and uses the full map, and `compare_frames` carries `left_camera` /
-  `right_camera` so a silhouette mask is not computed against a ramp the frame never drew.
-- `tools/visual_acceptance.py`: `band_expectation` returns model **row means**, which is
-  what `row_profile` measures; `level_band_rows` is the identity pose twin; and the two
-  literals are checked where they are still fixed, through the new `gradient_constants`
-  cross-check between the tool's copy of 4.3's colours and the model's.
-  `GRADIENT_MIN_SPAN` drops from 60 to 24 because the shipped pose spans 47.3 and the old
-  floor would have failed a correct build; the pose-relative `rows_ok` clause is what
-  rejects a flat frame.
-- `tests/test_render_channels.py`: `test_background_gradient_endpoints` no longer demands
-  the literals at a level frame (it demands the model's bytes, the width dip, and the
-  literals at the zenith and nadir rays); `test_a_rolled_view_swings_the_gradient_to_horizontal`
-  grades the left and right edges against the map; and the new `_expected_gradient_frame`
-  helper is what a whole-frame comparison uses.
-- `cli/_stub_renderer.py::_gradient` draws the same model instead of a screen-locked
-  linear ramp, so a placeholder frame and a hardware frame agree about what an empty
-  viewport looks like.
-- `tests/test_cli_end_to_end.py::REQUIREMENT_MAP` row 4.3 states the requirement as the
-  elevation ramp rather than "the gradient from #bdc3c7 to #2c3e50", and cites
-  `RenderChannelTest.test_background_gradient_endpoints` and
-  `test_ui_app.TestEmptySessionCameraDrag` as its proofs; `README.md` mirrors that row
-  row-for-row, which is what `RequirementMatrixTest.test_the_readme_matrix_mirrors_the_map_row_for_row`
-  holds it to, and the page's three byte tables -- the `render` reply, the empty-session
-  transcript and the acceptance readback -- are the measured values of this model. The
-  row's `commands` cell stays `render` alone because `test_a_mapped_verb_is_actually_sent_where_the_row_points`
-  only credits a verb the cited tests send, and the drag gate goes through
-  `drive_camera` rather than the wire verb.
+- `cli/controller.py::_frame_stats` 把回读与 `background.expected_bytes` 做整帧
+  比对（10.40），并把 `background_top` / `background_bottom` 以**行中位数**发
+  布，与身旁实测的 `top_row_rgb` / `bottom_row_rgb` 用同一个统计量。此前它构造一
+  列中间值再与每个像素比对。在这个构建上，哪怕画面里只有背景，也会报出 9.6% 的虚
+  假前景覆盖率和 10 LSB 的背景偏差。
+- `tests/harness.py`：`expected_gradient_rows` 的离线等价实现现在复现 identity
+  位姿的仰角，不再是旧的 `1 - (2r + 1) / 2H`；新增 `expected_gradient_medians`，
+  供检查回读所发布端点的调用方使用；`_foreground_mask` 接受这一帧的相机并使用完
+  整映射，`compare_frames` 携带 `left_camera` / `right_camera`，免得轮廓遮罩照着
+  帧里从未画出的渐变去算。
+- `tools/visual_acceptance.py`：`band_expectation` 返回模型的**行均值**，那正是
+  `row_profile` 要量的东西；`level_band_rows` 复现 identity 位姿的期望；两个字面
+  量在仍然锁定的地方照旧受检，改由新增的 `gradient_constants` 交叉核对，比对工具
+  持有的 4.3 颜色副本与模型的副本。`GRADIENT_MIN_SPAN` 从 60 降到 24，因为交付位
+  姿的跨度只有 47.3，旧的下限会把一个正确的构建误判为失败；否决平坦帧的任务交给
+  那条位姿相关的 `rows_ok` 子句。
+- `tests/test_render_channels.py`：`test_background_gradient_endpoints` 不再要求
+  水平帧处出现字面量（它检查的是模型的字节、沿宽度的下陷量，以及天顶与天底射线处
+  的字面量）；`test_a_rolled_view_swings_the_gradient_to_horizontal` 对照映射评
+  定左右边缘；新增的 `_expected_gradient_frame` 辅助函数就是整帧比对用的那个。
+- `cli/_stub_renderer.py::_gradient` 绘制同一个模型，而不是锁在屏幕坐标上的线性
+  渐变，于是占位帧与硬件帧对"空视口长什么样"呈现一致的内容。
+- `tests/test_cli_end_to_end.py::REQUIREMENT_MAP` 第 4.3 行把需求写成仰角渐变，
+  不再是 "the gradient from #bdc3c7 to #2c3e50"，并引用
+  `RenderChannelTest.test_background_gradient_endpoints` 与
+  `test_ui_app.TestEmptySessionCameraDrag` 作为证明；`README.md` 逐行镜像。这个
+  约束由
+  `RequirementMatrixTest.test_the_readme_matrix_mirrors_the_map_row_for_row` 强
+  制实施，而这一页的三张字节表 -- `render` 回复、空会话记录文本与验收回读 -- 都
+  是本模型的实测值。这一行的 `commands` 单元格只留 `render`，因为
+  `test_a_mapped_verb_is_actually_sent_where_the_row_points` 只认引用到的测试实
+  际发送的动词，而拖拽的门禁走的是 `drive_camera`，不是线上发送的动词。
 
-### Evidence, and what still owes a desktop run
+### 证据，以及尚未补上的桌面运行
 
-`tests/test_render_channels` (89 cases), `tests/test_cli_empty_session` (20),
-`tests/test_cli_end_to_end` (102) and `tests/test_ui_app` are green on this change, and
-the shader-versus-model round trip is 1 LSB worst on the centre column for the identity,
-level, startup-pitched, rolled 90 degree, rolled 30 degree and near-vertical-down poses at
-both 480x300 and 1280x800.
+本变更上 `tests/test_render_channels`（89 个用例）、
+`tests/test_cli_empty_session`（20）、`tests/test_cli_end_to_end`（102）与
+`tests/test_ui_app` 全部通过。在 480x300 与 1280x800 两种分辨率下，identity、水
+平、启动俯仰、翻滚 90 度、翻滚 30 度与近乎垂直向下这些位姿，着色器与模型的往返差
+距在中间列最差为 1 LSB。
 
-`tools/visual_acceptance.py --allow-offscreen --only 01` passes the gradient rule at all
-three empty-viewport sizes. It does **not** pass the pixel archive: the offscreen session
-captures at device pixel ratio 1.0 while the archived `01_empty_viewport.png` is
-2240x1239 at 1.75, which is the reason 10.23 refuses to let an offscreen run sign a
-baseline off. The archive therefore still shows the band model's bytes, and both viewport
-shots have to be re-cut on the real desktop with
+`tools/visual_acceptance.py --allow-offscreen --only 01` 在全部三种空视口尺寸下
+都通过渐变规则。但像素存档**没有**通过：离屏会话按设备像素比 1.0 捕获，存档里的
+`01_empty_viewport.png` 却是 2240x1239、比率 1.75。10.23 已裁定离屏运行不能确认
+基线，原因就在这里。因此存档显示的仍是 band 模型的字节，两张视口截图都必须在真实
+桌面上重新截取，命令为
 
 ```
 py -3.13 tools/visual_acceptance.py --update-baseline ^
     --baseline-subset 01_empty_viewport,02_viewport_after_load
 ```
 
-That is a desktop step, recorded here rather than quietly done from a stub platform.
-
-## 10.39 An empty viewport answers the mouse: `drive_camera`'s gate and the route probe's latch
-
-The user's second report: "when no model has been loaded yet, the user cannot drag the
-visualization window to change the background color". With 10.38 the background *is* a
-world ray, so dragging is the only way to see the sky at all before an asset arrives --
-and the drag was dead.
-
-Neither half of the failure was in the mouse path. Qt delivers the press, the moves and
-the release, and `ViewportTab.orbit` is reached. Two doors agreed badly:
-
-- `HeadlessController.drive_camera` opened with a resource guard, so on a session with no
-  asset every camera verb raised `no asset loaded`. 10.22 makes an empty session a
-  renderable state and 10.20 requires its frame to be the gradient; the camera that
-  produces that gradient belongs to the session, so gating the camera on an asset was the
-  same category of mistake 10.22 already recorded once.
-- `ViewportTab._resolve_camera_path` asked the session once, on the first drag, and
-  **latched** the answer. A raise meant `"local"`: the tab drives its own throwaway
-  `FallbackOrbitCamera` from then on. That is what made the pointer move nothing -- the
-  tab was animating a camera no renderer reads -- and it would have kept doing it after
-  an asset loaded.
-
-Ruling: `drive_camera` takes the frame guard (`require_frame_session`) instead of the
-resource guard, and only the verbs that place the camera from geometry refuse without an
-asset -- `fit`, which has nothing to frame, and the data verbs, which keep refusing for
-the reason 10.22 states. A refusal at the route probe is a delay, not a verdict: the probe
-answers `"local"` for `CAMERA_PROBE_RETRY_SECONDS` (1 s) and asks the session again, so a
-latch cannot outlive the condition that set it. A refusal records its reason in
-`_switch_error` the way every other refused command does, and a probe that then succeeds clears
-it, so a drag that fell back while a decode was running does not leave that reason on the status
-line after the session started answering.
-
-`tests/test_ui_app.TestEmptySessionCameraDrag` gates all of it: a synthetic
-press-drag-release through `ViewportTab.eventFilter` moves the **session** camera (yaw,
-pitch and revision change on a controller with nothing loaded), zoom and pan do the same,
-`fit` still refuses while `focus` -- which already answers an empty session with a default
-box -- keeps working, and a controller that refuses once is re-asked rather than believed
-forever.
-
-
-## 10.40 The ramp is dithered: fifty bytes cannot hold a sky honestly
-
-The user's third report: "the background has visible colour bands, remove them with
-dithering". 10.38 is what made them obvious. A per-pixel elevation ramp is correct
-geometry, and correct geometry spread over an 8 bit target is a picture that changes
-value in steps: the sky-to-ground span is 145 red bytes, and a column of a 800 row
-viewport only crosses about fifty of them, so each boundary is a line drawn straight
-across the window.
-
-Measured on the empty frame before this ruling, at the 1280x800 startup size and the
-identity pose the fresh renderer draws: **14 rows hold one flat colour across all 1280
-columns**, the worst row's modal share is 1.000, a single byte survives **19 rows** going
-down a column, and the whole frame contains **276 distinct colours**. On a real dragged
-camera the same statistics are worse still -- max run 22 to 27 rows, mean run 14.3, 39 to
-56 distinct values in a column, 154 distinct colours, 6 pairs of adjacent rows byte
-identical across the full width. The CPU model reproduced the painted numbers exactly, so
-this was the ramp quantising, not a shader bug and not a compression artefact.
-
-Ruling: `background.wgsl` adds an **interleaved gradient noise** offset to the mixed
-colour, and `atreeviewer/render/background.py` carries the identical recipe as
-`dither_offsets()` and `expected_bytes()`, which is now what every consumer grades
-against -- the CLI's `_frame_stats`, `tests/harness.py`'s row medians and foreground
-mask, `tools/visual_acceptance.py`'s band expectation, `cli/_stub_renderer.py`'s
-placeholder ramp, and `_expected_gradient_frame`. The single-source-of-truth rule from
-10.35 holds: the shader and the model are twins, and
-`RenderChannelTest.test_the_dither_constants_match_the_shader_source` pins `IGN_A`,
-`IGN_B`, `IGN_SCALE` and `DITHER_STEP` in both directions so they cannot drift apart.
-
-Four parts of that choice are the ruling, not an implementation detail:
-
-- **Amplitude is exactly one 8 bit step** (`DITHER_STEP = 1.0`, offset in `[-0.5, 0.5)`
-  bytes) and the same offset goes on all three channels. Two steps would break the claim
-  in `test_background_gradient_endpoints` that the centre column is monotonic to +1 per
-  row, which still passes unmodified; per-channel noise would shimmer in hue instead of
-  luminance.
-- **The offset is added in display referred space, before `finalize`.** `finalize(c,
-  srgb_target)` linearises only when the attachment is sRGB, so an offset added after it
-  would be scaled by the transfer function and stop being one byte near the dark end.
-- **The noise is a function of the pixel alone.** No frame counter, no seed, no time
-  uniform, and the structural gate asserts the shader's only call site passes
-  `in.position.xy`. Temporal dithering would look better on a still image and destroy
-  every frame comparison, signature and baseline in this contract. IGN was chosen over a
-  blue noise texture for the same reason plus the cost rule in 10.20: the background pass
-  binds nothing new and writes nothing per frame.
-- **It is unbiased, so the published numbers did not move.** Row medians, endpoints and
-  `mean_rgb` are byte identical to the pre dither values (`top_row_rgb [115, 128, 139]`,
-  `bottom_row_rgb [63, 80, 96]`, `mean_rgb [88, 102, 116]`, `coverage 0.0`). What changed
-  is the frame signature -- `42d84fb247750389` to `a69f61e1ea53226d` -- and
-  `max_background_deviation`, which went from 0 to 1.
-
-The twin is not bit exact, and the tolerance stays as it is: over the 3,072,000 channel
-samples of a 1280x800 frame, 96.9 per cent are exact, 96,672 (3.1 per cent) are one step
-away and a single sample is two -- the f32 rounding inside `fract` plus the sRGB round
-trip. At 800x500 the distribution is the same, 96.9 / 3.1 / one sample at two. `LSB_TOLERANCE = 2` already covered that before the
-dither and covers it after, so no gate was loosened to accommodate the noise. The one
-assertion that did have to change is `test_the_empty_frame_measures_nothing_drawn`, which
-claimed `max_background_deviation == 0`; it now compares against `DITHER_DEVIATION = 1` in
-`tests/test_cli_empty_session.py`, named so the residual reads as the dither's own step
-rather than as a slipped tolerance.
-
-`EmptyViewportFrameTest.test_the_empty_ramp_is_dithered_and_repeats` is the gate. It
-renders the startup frame twice, requires the two reads to be **byte identical** (the
-determinism claim), requires the whole frame to sit within `LSB_TOLERANCE` of the
-model's dithered map, and then requires **no solid row**, a worst row modal share under
-0.99 and a flat run no longer than the model's plus one. `_banding_stats` is the helper
-that says so, and it histograms each row with `np.unique` rather than a 24 bit
-`bincount`: the first version of it cost the quick tier 20 s and tripped the 50 s guard. It carries its own proof of teeth, the way
-10.35 requires: the undithered model of the same frame is measured in the same case and
-must still show banding, or the numbers would mean nothing. After: 0 solid rows, worst
-modal share 0.905, longest run 10 rows, 320 distinct colours -- 14 to 0, 19 to 10, 276 to
-320.
-
-`tools/visual_acceptance.py --allow-offscreen --only 01` grades the same window from the other
-side and still passes at all three sizes: worst 1 LSB against the dithered map at tolerance
-12, sampled row means [115, 127, 138], [87, 102, 115] and [64, 80, 96] with the rows 46.7
-levels apart against `GRADIENT_MIN_SPAN = 24`. The span moved from 47.33 to 46.7 because the
-sampled row mean is now taken over a noisy map; that is one tenth of a level, and it is the
-only acceptance number the dither changed.
-
-The pixel archive owes this ruling the same thing it owes 10.38 and 10.39: `01_empty_viewport.png`
-and `02_viewport_after_load.png` still hold superseded bytes and need a desktop
-`--update-baseline --baseline-subset 01,02` run, which 10.23 forbids signing off offscreen.
-
-
-
-## 10.41 The Material Editor edits materials: two Megaplant models, one Load Material door, fourteen channels
-
-The user asked for three things: implement `Megaplant_Leaves` and `Megaplant_Trunk`
-completely with every material parameter they carry, delete the Save Preset and Load
-Preset buttons in favour of one `Load Material` button that reads a `.T3D` material
-instance, and rewrite the visualisation into two groups, a vertex half (`Normal`,
-`Tangent`, `Color`, `UV0` to `UV3`, `Material`, each material a random colour) that
-shows only what the loaded model actually outputs, and a material half (`Base Color`,
-`World Normal`, `Roughness`, `Metallic`, `Specular`, `Subsurface Color`), with the old
-`Shade` channel removed. Eight questions were put to the user and answered; those
-answers are the specification below and they are binding on the code that moved.
-
-Ruling 1, the two models. `render/shaders/common.wgsl` now runs the three shading
-models the record can name -- `MODEL_STANDARD`, `MODEL_LEAVES`, `MODEL_TRUNK` as 0, 1,
-2 -- with the leaves and trunk equations read off the reference materials in
-`ARP/Source/Arctic/Materials`, including the base colour controls, the translucency
-controls, the roughness contrast and seeds split, the specular leaves/seeds pair with
-its ceiling, and the trunk's AO weighted roughness and specular. Only the parts a
-visualisation can compute are ported: there is no wind, no season blend, no seed
-randomisation pass and no health mask, because none of them has an input the viewer
-is given. `core.materials.PARAM_SPECS` is the authored list those equations read, 18
-parameters with the label, kind, default, range and step each one carries, and
-`model_params` answers per model.
-
-Ruling 2, six channels and no Lit. The material half is exactly the six named above.
-A `lit` channel was offered as an option and refused: with a real shading model it is
-a seventh way to draw the same picture, and the user asked for the GBuffer outputs.
-
-Ruling 3, who may be hidden. `available_channels` hides a vertex output the asset does
-not carry -- `vertex_tangent` without tangents, `uv2`/`uv3` past `num_tex_coords`,
-`vertex_color` for a mesh with no colour stream -- and nothing else. The six material
-channels are always offered, because they evaluate the model rather than sample a
-texture, and an untextured material still has a roughness. Whether a map is really
-assigned moved to `map_presence(resource, representation_index)`, which answers the two booleans
-plus whether the session could tell at all.
-
-Ruling 4, one door. `ui/material_editor.py` has a single `Load Material` button. It
-aims at the selected row, never the whole table, because a `.T3D` describes one
-material instance and the baked list says nothing about which row it belongs to. The
-editor calls `MaterialEditor.load_material_file`, which goes through
-`controller.load_material` into `core.t3d.load_material_file` and
-`MaterialTable.load_material`, then reads the row back from the controller so the
-panel shows what landed. The button opens a file dialog; the harness drives the same
-method, which is what state 9 of `tools/visual_acceptance.py` records.
-
-Ruling 5, what a file can ask for that the viewer cannot do. Silently, in the render:
-an unsupported parameter occupies no slot and changes no pixel. Not silently, in the
-answer: the reply lists every name it dropped under `ignored`, `material <i> show` and
-`material list` carry `source_material`, and the row keeps the model the file resolved
-to. A name the viewer does have but that belongs to the other model is refused outright
-(`material parameter 'roughness' belongs to standard, not to megaplant_leaves`) rather
-than switching the model back and losing the rest.
-
-Ruling 6, the record grows. A `Material` is 256 bytes and 64 float32 lanes instead of the 32 it
-was -- eight floats, one base colour and the four standard scalars -- because the three
-models together need 22 parameter floats plus two integer lanes. `geometry.MATERIAL_SLOTS`, `MATERIAL_DEFAULTS`,
-`MATERIAL_ALPHA_CLIP_INDEX`, `MATERIAL_FLAGS_INDEX`, `MATERIAL_MODEL_INDEX`,
-`MODEL_CODES` and the `FLAG_*` bits are one ABI with the WGSL `struct Material` and its
-lane comments, and `tests/test_render_channels.py` now says so: `MaterialAbiPinTest`
-parses the struct, checks each slot lands on the lane and component the comment names,
-checks the shader reads exactly the claimed lanes and no spare one, checks the defaults
-against `PARAM_SPECS`, and packs a record to confirm each value reaches the float the
-shader will read. `ChannelAbiPinTest` pins the fourteen `CH_*` codes against
-`channels.CHANNEL_CODE`, checks the two groups are the contiguous runs the shader's
-single integer compares assume, and checks `cli/protocol.py` restates the render table
-rather than keeping a second one.
-
-Ruling 7, leaves are not clipped. The port writes opacity 1 like the reference does, so
-a leaf quad stays a full quad and the silhouette stays where the authored material put
-it; `alpha_clip` therefore governs the standard model only. The vertex channels are
-never clipped whatever the model, which is what keeps a masked leaf visible in `uv0`.
-
-Ruling 8, `Shade` is gone and `vertex_normal` opens the session. An albedo-only pass and
-a `base_color` pass are the same picture twice once a shading model exists, so the
-default is the one attribute every bake carries. `channels.DEFAULT_CHANNEL`,
-`protocol.DEFAULT_CHANNEL` and the UI's opening state all read it from the table instead
-of naming a channel.
-
-Nothing is persisted. A loaded `.T3D` lives in the session: no sidecar file, no
-preference, no rewrite of the `.atree`, and reloading the asset forgets the row's source.
-`MaterialTable.save_preset` and `load_preset` stay in `core` with their tests, because the
-preset format is dev1's business and a caller outside the GUI may still want it; what
-disappeared is the widget path, and `ui.material_editor` has no preset method left.
-Section 10.29 keeps its sentence about `MaterialEditor.load_preset` because it is a dated
-review record of what was true when that merge was audited.
-
-The migration touched five test suites and one tool: `test_channels_synthetic` lost the
-map gating rule and gained the `map_presence` claim, `test_render_debug`, `test_render_voxel`
-and `test_render_channels` moved off `shade` and `detailed_normal` (a neutral channel in
-the render tests is `vertex_normal`, in the voxel consistency cases it is `vertex_color`,
-which has no shading model in the way), `test_cli_empty_session` reads the new default, and
-`test_cli_end_to_end` now asserts the six material channels stay feedable with the maps
-bound or cleared and that the documented duplicate pairs are the only ones.
-`tools/visual_acceptance.py` reads its opening channel from `facade.default_channel_name()`
-instead of preferring a list of names, records the Load Material button and the absence of
-any preset method, and captures a real `.T3D` load into the row when the asset tree has one.
-
-This work is confined to `dev/3`. It is not merged into `main`, and no other branch was
-touched: the four pixel baselines under `tools/pixel_baseline/` are re-archived from this
-tree, with `09_material_editor.png` showing the model dropdown and the parameter rows of
-an authored material rather than two preset buttons.
-
-## 10.42 The frame is a set a person writes: the draw set, a four zone row, and the tree beside it
-
-The complaint was about use rather than about code: the outliner presents unreasonable information
-and is unreasonable to operate, and nobody designed it from the user's side.  The audit that
-followed put three things at P0 -- a load leaves either a tree or a picture and never both, picking
-a row changes what is drawn without being asked to, and the row's three right hand zones collapse
-at any dock width a person actually uses -- three at P1 -- double click does something nobody
-expects, hide/show is a second concept stacked on top of drawing, and the subtree ceiling limits
-what may be drawn instead of what is merely highlighted -- and one at P2: no outliner command has a
-menu entry, a shortcut, or a keyboard route into the panel.  Every one of those was settled by
-question rather than by assumption.  The two standing answers are worth quoting because they
-constrain everything below: drawing and undrawing are both explicit acts, clicking empty space must
-not clear anything, and the default is that nothing is drawn; and no readable text may be added --
-the row is supposed to carry less information than before, not more, with only what is necessary
-kept.
-
-**The frame is an allow list, and the controller owns it.**  What the viewport holds is exactly the
-set a person asked for, it starts empty, and nothing cascades into or out of it.  The CLI verb is
-`node drawn | draw <node...> [subtree] | undraw <node...> [subtree] | toggle <node...> [subtree] |
-draw all | draw none`; the retired pair `node hide/show/show all` and its deny list are gone rather
-than kept as synonyms, because a deny list and an allow list answering for the same pixels is the
-shape of the bug.  `controller.draw_nodes` and `controller.draw_all` write the set,
-`controller.drawn_nodes` reads it back, and the reply carries `action`, `changed`, `changed_count`,
-`drawn`, `drawn_count`, `nodes`, `selected` and `subtree` so a script can tell the two facts apart.
-The eye toggle on a row is the draw toggle -- there is no separate hide/show concept left anywhere
--- and the old dimming of an undrawn row is removed with it: an undrawn row is the normal case, not
-a disabled one.  `MAX_SELECT_DEFAULT = 256` stays where it was, on the selection only.  Moving the
-cap onto the draw set was recommended and refused: a person who asks for four thousand nodes to be
-drawn asked for that, and the answer is the frame-failure path of 10.35, not a silent truncation.
-
-**The row has four zones, and one function says where they are.**  `row_zones` is the only place
-the geometry exists: the delegate paints from it and `zone_at` hit tests against it, so a control
-cannot be drawn somewhere a click does not land.  The zones are the fold triangle (16 px), the eye
-(18 px), the name and the subtree count (46 px), with 6 px gaps, 4 px of edge padding and 12 px of
-indent per level; `NAME_MIN_W` is 72.  Measured on the shipped dock at the acceptance size, depth
-0: branch `[4, 0, 16, 20]`, eye `[26, 0, 18, 20]`, name `[50, 0, 530, 20]`, count `[586, 0, 46, 20]`
--- one order, no overlap, and a click at the centre of each answers `branch`, `eye`, `""` and `""`
-respectively, which is the whole of "the two click targets are the ones you can see".
-What a narrow row gives up is now a stated order instead of an accident: the count goes first, and
-it goes exactly when the row can no longer hold `row_minimum(depth)` -- 178 px at depth 0, 202 at
-depth 2, 226 at depth 4 -- so the count is painted if and only if the name still gets its 72 px.
-The material tag, the representation badge and the triangle/voxel counts left the row for the
-tooltip and the row menu, and `BADGE_ROLE` is deleted rather than parked.
-
-**A squeeze walk found the off-by-one that made that promise untrue.**  The acceptance probe walks
-one synthetic row from 760 px down to 121 px and records the widest width at which each field first
-falls below its own floor.  It reported `{'name': 201, 'count': 195}` at depth 2: the name was
-being elided inside its minimum for six pixels while the count still held its full 46.  The cause
-was `row_zones` comparing `name_left + NAME_MIN_W` against `count.left()` and forgetting that the
-gap between them belongs to the name as much as to the count, so the drop happened six pixels late.
-With the gap paid, the walk reads `{'count': 201, 'name': 156}` against a `row_minimum(2)` of 202,
-the two numbers now say the same thing, and the check pins the equality
-(`lost["count"] == row_minimum(2) - 1`) instead of the loose ordering it had.  Neither glyph is ever
-dropped: `glyph_lost_below` is empty, so a fold triangle or an eye cannot be painted where no click
-lands.
-
-**Gestures a person already has.**  Double click is expansion again -- it used to select a subtree,
-which is the single most surprising line in the old panel -- and subtree selection is Alt+click,
-Ctrl+Insert and the row menu, which is what the user re-confirmed.  Ctrl+click accumulates, a plain
-click replaces, and a click on empty space clears the selection and deliberately not the frame.
-Space toggles the row under the cursor.  The `Hierarchy` menu carries Find in the outliner `Ctrl+F`,
-Focus the outliner `Ctrl+Alt+H`, Draw the selection `Ctrl+D`, Undraw the selection `Ctrl+Shift+D`,
-Draw the whole asset `Ctrl+Alt+D`, Clear the frame `Ctrl+Alt+X` and Fly to the selection `Ctrl+Alt+F`;
-every one of them calls the same `HierarchyOutlineTab` method the toolbar button calls, so the menu,
-the shortcut and the button cannot drift into three behaviours.  The shortcuts are all Ctrl modified
-because a bare letter is what a person types into the search field.  After a load the keyboard goes
-into the tree and the cursor starts on the first root while the frame stays empty: the archived
-outliner status line reads `291 rows | 7 shown | draw 0 | sel 1 | cap 256`, which is the split in
-one line.  That is the difference between a panel with commands and a panel you can use.
-
-**One band drawn is one band on the frame, and a band is not a slice of space.**  A report said
-that pressing `draw` after `select level N` put levels N, N+1, N+2 on the screen.  The frame says
-otherwise and `test_one_band_selected_and_drawn_stays_one_band` pins it: the mip-2 band of node 0 in
-the 20 node stand-in is nodes 2, 3, 4, and the header button pressed after that selection leaves
-those three nodes on the frame with every other row still unlit.  What the report measured is the
-asset.  A branch's one representation is a voxel cover of its whole subtree, which is what let the
-roots stand for the asset on that bake.  Format 5 does not give the same answer for free: a tree
-closes with a coarse proxy row that stores nothing and every other node carries a row of its own, so
-`draw all` names each node whose row stores geometry rather than naming the roots, which is what
-`tests/test_cli_draw_cover.py` pins on tier D.  Measured at 320x320 on tier
-D under the band rule of 10.43, on an earlier bake: D now holds 11 bands and its root is the only
-node at the top one (`constants.json` keys `mip_max`, `mip_by_class`), so read the band numbers as
-that run's.  Its root's mip-6 band was 2 nodes and 9,504 renderer vertices against the 6,484,923
-all 291 upload (0.15%), painting 4.40% where all 291 paint 7.16%, and the root alone -- the top
-band there -- painted 5.61%.  Bands differ in voxel size, not extent, so a coarse band covers the
-same ground as a fine one.  Isolating a region takes a smaller subtree: node 2's mip-3 band was 8
-rows in a box 0.75 that band's volume and painted 3.18%.  One trap was closed
-on the way here.  `clicked` carries the button's checked state and the first parameter of
-`draw_selection` is `subtree`, so a draw button that ever became checkable would have taken the
-whole branch with one press; the header buttons now drop that argument, and the test makes the
-button checkable on purpose to prove one band stays one band.
-
-**Where the panels start out.**  `DEFAULT_AREAS` puts the viewport in the left area and the
-outliner and the material editor in the right one, tabified together with the outliner raised: the
-viewport is the thing being looked at and the other two are read while looking at it.  Before this,
-every kind defaulted to the left area and the `tabs` mode collapsed all three into one group, which
-is why a fresh load showed a tree with no frame or a frame with no tree and never both.  At the
-1280x800 acceptance size that pair measured 639 logical px against 640 (1118 and 1120 device px at
-this machine's 1.75 scale factor): an equal split, which is what ruling 10.44 replaced with a 737 px
-square frame beside a 542 px column.  `active_tab` follows the keyboard focus rather than
-asking Qt, because a dock sitting behind its tab is still "visible" to Qt and a tabbed group has no
-current-tab answer to give: that is what makes `Ctrl+W` close the panel being looked at.  The title
-bar button puts the outliner away without destroying it, and the state survives the hide.
-
-**Evidence, all of it moved in this commit.**  Four shot ids are new --
-`03_selection_empty_frame`, `03_outline_cleared`, `03_outline_drawn`, `03_outline_draw_all` -- and
-`03_outline_hidden` is retired with the concept it photographed.  `BASELINE_SUBSET` went from four
-entries to five: `01_empty_viewport`, `02_viewport_after_load`, `02_hierarchy_outliner`,
-`03_selection_single_viewport`, `09_material_editor`.  The gate now compares an empty frame with a
-written one, which is the ruling's actual claim, and the two viewport archives differ in 66 605
-pixels at a mean absolute channel difference of 2.61, so the fifth entry is not a duplicate of the
-second.  All five were re-archived from a visible desktop: the outliner shot went from 61 820
-bytes at 2240x1239 to 29 188 at 1120x1174 because the panel is now a column beside the picture
-instead of the whole window, and `02_viewport_after_load` from 30 019 at 2240x1174 to 13 889 at
-1118x1239 because a fresh load no longer puts anything on it.  `DEMO_LINES` in `tests/selftest.py`
-asks for `node draw 0` after `select 0` -- a selection alone would leave the two pixel frames the
-demo exists to prove blank -- and the published transcript in README.md now shows
-`node draw 0 1` and its reply.  The pinned tests that changed meaning are
-`test_drawn_real_nodes_render` (was `test_selection_of_real_nodes_renders`) in the CLI suite and the
-`--full` tier sweep, which needed the same `node draw` line: it renders every tier from a fresh
-session, so under the new default it photographed an empty gradient for all four and only this
-run caught it.  The behaviour tests are `test_drawing_a_node_is_the_only_way_geometry_appears`,
-`test_selecting_a_row_reaches_the_session_and_not_the_frame`,
-`test_clicking_empty_space_clears_the_selection_and_not_the_frame`,
-`test_alt_click_picks_a_subtree_and_double_click_folds`,
-`test_keyboard_shortcuts_are_the_mouse_actions_under_other_keys`,
-`test_the_frame_verbs_have_one_implementation`,
-`test_the_frame_is_empty_and_stays_empty_after_a_load`,
-`test_the_default_arrangement_puts_the_tree_beside_the_viewport` and
-`test_the_title_bar_button_puts_the_outliner_away_without_losing_it`.
-
-**The delivered numbers.**  `tools/visual_acceptance.py` on a visible window: 52 shots, 0 failed,
-0 blocked, 0 steps missing, 0 checks failed, 42.1 s of the 55.0 s budget, exit 0.  Against the
-fresh archive the comparison is 5 compared, 0 drifted, 0 errors, 0 with no archive; per shot
-`01_empty_viewport` mean_abs 0.127 of 0.5 with 0.143 per cent of pixels above the 32 span against a
-0.200 per cent ceiling, and the other four 0.000 and 0.000 per cent.  `tests/selftest.py` 927 pass,
-0 fail, 0 error, 7 skip (0 blocked) in 40.69 s of the 50 s guard, with the shipped asset evidence
-read from tiers A, B, C and D.  `tests.test_static_rules` 53 tests OK with `ATREEVIEWER_FULL=1` --
-61 cited tests resolve to live methods, 23 frame citations across 14 README rows, the matrix
-mirrored row for row.  The three CLI suites together 135 tests OK at the full tier.
-`tools/check_ascii.py` clean over 83 files.  On tier D inside the acceptance run: 291 model rows
-read in 2.86 ms from one projection, 7 painted at the default expansion, a fresh load leaving 0 on
-the frame and 0 items in the viewport, `select 0` leaving the same, `draw` putting 1 node and 1 pair
-on it, one row's subtree (node 7, 3 nodes) reaching 3 nodes and 3 pairs and its undraw taking all 3
-back off, `draw all` answering for the 1 root, and the clear leaving the selection on row 7.
-
-Those are the retired format 4 bake's readings, kept as the run that made the ruling.  On the
-shipped format 5 assets the same lane reports 296 nodes for tier D, and `draw all` answers with the
-294 whose rows store geometry instead of with the 1 root -- the root carries the coarse proxy row
-that stores nothing.  :meth:`HeadlessController.draw_all` and 10.43's closing note carry the
-correction; `tests/test_cli_draw_cover.py` and `tools/visual_acceptance.py`'s `geometry_nodes` are
-what hold it now.
-
-**Not claimed.**  No frame rate for the panel: the row cost is bounded structurally (7 of 291 rows
-painted, the delegate drawing only what Qt hands it), and 10.34's limit on drag measurement still
-applies.  The draw set is uncapped on purpose, which means the overflow path is 10.35's stated and
-survived frame failure rather than anything this ruling proves about large draws.  The 0.143 per
-cent on `01_empty_viewport` is the live-text class 10.25 and 10.36 already describe: the archive
-was written when the first frame measured 115.28 ms, and the mask is computed from the band the
-run in progress reports, so the two do not line up.  Two consecutive runs of this tree returned
-the same mean_abs 0.127 and the same 0.143 per cent, so it is a fixed offset between the archive
-and the build and not a flake; widening that mask is a decision for whoever owns it, not a change
-to smuggle in here.  The default arrangement is asserted at the acceptance window size and at the
-modes step 10 drives; a person's own saved layout still wins, and
-nothing here claims to have tested the combination of a restored layout with the new defaults.
-
-## 10.43 A selection is a mip band: the level is counted up from the leaves, not down from the row
-
-**The ask.**  In the user's words: stop using the distance from the current node, and select the
-rows that share a `MipLevel` instead -- the distance to the leaf nodes.  Counting down from the
-row under the pointer made one branch answer with a different set of nodes depending on where the
-click landed, and it made the outliner disagree with the viewport about what one level holds.
-
-**Why the mip is the right ruler.**  `docs/FORMAT.md` section 2 defines the node column
-`mip_level` as "0 at a leaf, `1 + max(children)` above", so it is a height: the rows of one band
-are the nodes sitting the same number of steps above the tips of the tree, which is the same claim
-as saying they carry equal detail.  Two surfaces now read that one definition.  The viewport has
-labelled every box `m<n>` from the asset's own column since the overlay grew the label
-(`render/debug_overlay.py`, `node_mip_levels`), and the outliner selects on the same values, so a
-band picked as "mip 3" is the population the frame already paints as `m3`.  Under the old rule a
-selection of "level 3" was every node three steps below the click, spread over however many `m<n>`
-labels those rows carry -- which is why the two surfaces never seemed to be counting the same thing.
-
-**Where the numbers come from.**  The bundle grew two keys, `mip` and `mip_source`, taking
-`HIERARCHY_BUNDLE_KEYS` to 24.  `derived_mips(rows, children)` answers the heights in one reverse
-pass over the rows, which is post-order because row ids are pre-order (`core/model.py` keeps that
-invariant, and the helper says so): O(rows), no recursion, no depth to overflow.  An asset column
-is preferred when the session carries one, and trusted only after `mips_agree` has checked it
-against the tree beside it: a leaf at 0, an interior node strictly above every child, nothing
-negative.  That check is not paranoia about a malformed file, it is what the fallback reader is --
-`atreeviewer/cli/_fallback.py` declares `mip_level` in its `NODE_DTYPE` and can answer 0 for
-every node, which taken at face value is one band containing the whole asset: the menu would show
-a single count and Alt+click would select the world.  The stand-in controller fails the same test
-deliberately (`facade.py` fakes the column as a depth), so the model derives honest heights from
-the tree and says which it used: `stats()["mip_source"]` is `column` or `tree`, and the row-sweep
-path appends the same admission to the bundle `note`.  The projection path -- the one a real load
-takes, and the one acceptance drives -- keeps an empty note and reports `column`; measured that
-way on all four shipped tiers.  Its mip fill sits in its own `try` rather than inside the bounds
-one, because a table without a mip column must not also cost the outline its bounds.
-
-**What the panel does now.**  `MAX_LEVELS` is `MAX_MIPS = 32`, and it exists only to bound a
-malformed tree: the shipped assets span 9 bands (tier D) to 12 (tier A), key `mip_max`.
-`subtree_levels`, `best_subtree_level` and the unreferenced `subtree_nodes` are gone; `mip_at`,
-`mip_band(row, mip)`, `subtree_mips(row)` and `best_subtree_mip(row, limit)` are here, a band
-being the contiguous pre-order slice `[row, row + subtree_size[row])` filtered on one mip.
-Alt+click, Ctrl+Insert, `select all` and the menu's default entry all take the **finest band whose
-count fits the ceiling** -- not the coarsest, because the band a person means when they point at a
-branch is the leaves of it.  The row menu lists the bands of that subtree that fit the ceiling,
-each with its own count, and names no band that does not.  The earlier sentence here -- a band
-that cannot fit is *shown and disabled* as `select mip 0 (1181 nodes) - over the ceiling of 256`
--- is superseded by the menu trim: taking its first 256 rows in row order would still be exactly
-the silent truncation 10.36 forbids, and the greyed line said nothing the cap menu does not
-already say.  The
-status line was rewritten shorter, to `mip 3: 148 of 148 rows (ceiling 256)`, and the row's own
-mip moved into the tooltip's first line (`node 0  root  depth 0  mip 8`) where the depth already
-lived.  Selecting a band neither moves the view nor expands the ancestors of what it selected: the
-menu counts and the status line are the notice, and a band a fold hides is still a band the frame
-will take.  `EXPAND_DEPTH` folds the *view* by distance from the root and stays as it is -- that
-is a painting decision, this ruling is about a selection one.  The CLI keeps the verbs it has:
-`node draw` already takes an explicit list, and no `mip` verb was added.
-
-**The measured bands (re-read off the four shipped assets on 2026-12-20, keys `mip_max` and
-`nodes`).**  Tier D, 296 rows, 9 bands of 146, 73, 37, 19, 10, 5, 3, 2 and 1, read from the asset
-column: Alt+click on the root takes the 146 leaves and prints `mip 0: 146 of 146 rows (ceiling 256)`, and `select all` prints the
-same count: `select all: 146 of 296 rows picked, ceiling 256`.  Tier A, 2367 rows, 12 bands whose
-four finest are 1181, 591, 296 and 148: the same gesture takes mip 3 and prints `mip 3: 148 of 148
-rows (ceiling 256)` -- the 1181 leaves, the 591 of mip 1 and the 296 of mip 2 are all over the
-ceiling, and the row menu lists none of them.  Tier B, 1579 rows, 11 bands, first fit at
-mip 2 (197); tier C, 1240 rows, 11 bands, first fit at mip 2 (155).
-
-**Evidence, and all of it moved in this commit.**  `derived_mips`, `mips_agree`, `mip_at`,
-`mip_band`, `subtree_mips` and `best_subtree_mip` carry the band rules in their docstrings, and
-`MAX_MIPS` names the ruling.  The pins are `test_the_mip_band_is_the_distance_to_the_leaves` (the
-two definitions side by side on the stand-in: node 0 is depth 0 and mip 4, and the fake's own
-`mip_level` says 0), `test_a_mip_column_is_trusted_only_when_it_describes_the_tree` (a valid
-column wins, an all-zero one loses and the tree answers instead),
-`test_subtree_pick_takes_the_finest_band_under_the_ceiling`,
-`test_the_ceiling_is_a_choice_the_user_can_see` (every band listed at ceiling 2, the pick landing
-on the finest that fits), `test_the_ceiling_gates_the_selection_only`,
-`test_the_row_menu_lists_the_draw_verbs_and_the_bands`,
-`test_alt_click_picks_a_subtree_and_double_click_folds`,
-`test_ctrl_a_takes_the_whole_view_when_it_fits_the_ceiling`,
-`test_keyboard_shortcuts_are_the_mouse_actions_under_other_keys` and
-`test_one_band_selected_and_drawn_stays_one_band`.  `tools/visual_acceptance.py` step 03 asks the
-model for the band it used instead of recomputing a frontier, and its check is named
-`03 alt clicking a row takes the finest mip band under the ceiling`.  `tests.test_ui_docks` 203
-tests OK, `tests.test_ui_app` with `tests.test_static_rules` 132 OK and the requirement map still
-resolving 61 cited tests to live methods, `tests/selftest.py` 930 cases in 39.31 s of the 50 s
-guard, the `--full` CLI suite 103 OK, `tools/check_ascii.py` clean over 83 files.  Acceptance on a
-visible window: 52 shots, 0 failed, 0 blocked, 0 steps missing, 0 checks failed, 45.3 s of 55.0 s,
-exit 0; the five archived frames compare at 0 drifted and 0 errors, `02_hierarchy_outliner` at
-mean_abs 0.000, which is the honest answer to "did the rows change" -- the band wording lives in
-the menu, the status line and the tooltip, and none of those is painted in that shot.  No baseline
-was re-archived for this ruling.
-
-**Not claimed.**  No mip door was added to `HierarchyProjection`, which belongs to dev1: the band
-enters through `hierarchy_bundle` and is re-validated by the model, so a projection that grows the
-column later needs nothing here.  No frame rate for the band walk -- it is one pass over the rows
-of a subtree, and those rows are contiguous, so its cost is bounded by the same rows 10.36
-counts.  Nothing here changes what a band *draws*: a band is a set of nodes, and drawing a band names
-exactly those nodes.  What one row *covers* did move with the format -- 10.42, read on the retired
-bake, took a branch's one representation to be a cover of its whole subtree, while format 5 gives
-every node a row of its own and closes a branch with a coarse proxy row that stores nothing.  The
-coarsest band of a branch is therefore not that branch on the frame, and `tests/test_cli_draw_cover.py`
-pins what naming the whole asset means instead.
-
-## 10.44 Four things a person pointed at in the shipped window: two marks, a blank menu line,
-the tab on top, and an equal split
-
-**The ask.**  Four items, in the order they were raised: the expand/collapse triangle and the eye
-glyph are not good enough to look at, redesign them.  One entry of a node's right-click menu has no
-text at all, so fill it in.  After a load the Material Editor is the tab sitting on top of the two
-on the right, and it should be the Hierarchy Outliner.  The viewport is exactly as wide as the
-outliner beside it and should be wider -- as wide as it is tall.
-
-**The fold mark is one triangle, not two shapes.**  `paint_arrow` took its size from the box height
-and `paint_right_arrow` from the box width, each with its own clamp and its own one-pixel-per-row
-taper, so a branch changed shape as well as direction when it folded and both marks were wedges
-wider than they were tall -- which at a 20 px row is a smudge.  They are now the same loop with the
-axes swapped: `steps = FOLD_STEP * span + 1`, the span from `_fold_span(box) =
-max(2, min((box.width() - 3) // 2, (box.height() - 3) // 2, FOLD_SPAN))`, so the triangle is `2 *
-span + 1` on both axes and a quarter turn costs it nothing.  Measured in the row's own fold
-box `QRect(2, 3, 12, 14)`: span 4, the nine row widths `[9, 9, 7, 7, 5, 5, 3, 3, 1]`, the same nine
-numbers as column widths, and 49 inked pixels either way.  `FOLD_STEP = 2` and `FOLD_SPAN = 5` are
-the only two numbers the shape depends on; the cap gives an 11x11 mark, which is what the HUD's
-combo strip (`QRect(0, 0, 17, 32)`, base 11, ink 71) has room for.  One colour, integer `fillRect`
-strips, no `image:` -- 10.32's rule stands, and it is the reason those counts are exact rather than
-approximate.  The unused `rows` and `cols` arguments went with the clamps.
-
-**The eye is two shapes, not one fill.**  It was a rectangular lid with a square pupil, and the
-closed state was that same lid with a band across the middle: the two differed by one rectangle, so
-"on the frame" and "not on the frame" were the same box either way.  10.42 made this mark the only
-thing a row says about the frame, so it has to read at the end of a long row: open is an almond
-with a pupil inside it, closed is the lid seam along the centre row with the lower arc under it and
-nothing above.  Measured in `QRect(0, 0, 18, 20)` at centre y 9 -- open 37 inked pixels, 16 of them
-above the centre row, and the 3x3 pupil fully inked at 9; closed 26 inked pixels, 0 above the
-centre row, and the seam 13 wide.  A freshly loaded asset draws nothing (10.42), so the ordinary
-state is the lighter half-inked form and the mark that means "this one is on the frame" is the one
-that carries the most.  Each arc column is clamped to a rise of at least one pixel, which is what
-makes the lid a continuous staircase instead of the broken dotted corners an unclamped ellipse
-produces at 18 px; every fill still sits at an integer offset from the centre row, so the same
-input paints the same pixels forever.
-
-**The blank line was the submenu's own title.**  The representation chooser is a `QMenu` hung on an
-action of the row menu, and that action never had text, so what a person saw was an empty row with
-an arrow on it.  The suite did not see it because the pin built its list with `if a.text()`, which
-drops exactly the entries that have no text -- the filter was the bug's blind spot, not a miss.
-The title is now `REPRESENTATION_MENU_TITLE = "representation"`, declared once in
-`hierarchy_outline.py` and used for the submenu action, for
-`build_representation_menu(row).menuAction()` and for the ASCII pin. `tools/visual_acceptance.py`
-walks submenus instead of filtering them (`_menu_labels`) and the step 04 check reads 23 entries on
-the real asset with none of them blank.
-
-**The tab on top is the outliner, after the restore.**  Two things put the material editor up:
-`add_tab` raises what it adds, and a restored arrangement carries whichever tab the last session
-left raised.  A load is the moment the panel that says what arrived is asked for, so
-`MainWindow._ensure_default_tabs` raises the outliner last, after the restore, and the restored tab
-order is what loses.  10.42's rule that a user's own tab choice survives is untouched -- this only
-fires on a load.  Proving it needed a new kind of probe: after `restoreState` the window holds two
-`QTabBar` objects, because Qt leaves the pre-restore bar in the object tree hidden, and
-`findChild(QTabBar)` answers with that stale one, so it reports the tab the last session left
-raised while the screen shows the tree.  `_live_tab_bar` in the tests and `_visible_tab_bars` in
-the tool take the bar that answers `isVisible()`, and
-`test_a_restored_session_still_opens_on_the_outliner` writes a session with the material editor
-raised, opens a second window against the same store and reads the live bar.
-
-**The frame asks for its own height.**  `_frame_shares` hands `resizeDocks` the frame's current
-height as its requested width, so at a 1280x800 window with a 758 px frame the pair is
-`[758, 522]`.  The column keeps `MIN_COLUMN_W = 360`, read off the row geometry rather than picked:
-`row_minimum` is 178 px at depth 0 and 274 px at depth 8, and the toolbar holds eight buttons.  The
-request is clamped from both sides -- never below the equal share, never past `side - MIN_COLUMN_W`
--- so a window too narrow for a square gets exactly the old split, and a three-panel group gets
-three equal shares.  What Qt gives back is not what was asked for: `resizeDocks` is read as
-relative weights and converges across passes, which is why `_balance` now asks a third time after
-`SETTLE_MS = 40` instead of twice on timers that can both land before the arrangement is activated.
-Measured on the acceptance window: the frame laid out 737 wide by 738 tall, the panel head beside
-it 542 wide -- one pixel off the square, and both halves have a step 02 check of their own.  The
-unit pins stay exact about the *request* and loose about the *result* (wider than the column,
-column at or above its floor), because an offscreen window never fully converges and a test that
-pinned 639 px would be measuring the harness.  **The split moved after this ruling**, and 10.55
-records where it went: a person asked for the frame wider still, so `_frame_shares` now asks for
-`VIEWPORT_RATIO = 1.7` times the column and the square numbers above are the history of the rule
-rather than its measure.  The floor, the two clamps and the three passes are untouched.
-**Both of the two loose claims above are dead**: 10.68 activated the layout inside the ask, so the
-result is now pinned to the request within a handle, and "an offscreen window never fully converges"
-was the symptom of asking on timers, not a property of Qt.
-
-**The stored arrangement has a version now.**  `LAYOUT_VERSION = 2`, 3 since the split 10.55
-records, 4 since `dock/visible` stopped meaning "which panel is painted" and started meaning
-"which panel the user asked for" -- a state written by the old reader had the tabified background
-panels listed as hidden, so it had to be rebuilt once from defaults rather than restored as it
-was.  A state written before this ruling puts the panels back at the equal split and on the tab
-that were both reported as wrong, and no change to a shipped default can be seen from inside a
-restored session, so `restore()` drops
-`_KEY_STATE` when the stamped version differs and keeps the mode.  Keeping the mode means building
-it: that branch calls `apply_layout_mode(self._mode, persist=False)`, because a window that answers
-"grid" while still showing the tabbed group it was assembled with is the arrangement lying about
-itself, which is the class of defect 10.42 was written against.  The stamp is written by
-`persist()` and cleared by `clear_persisted()`; only the one launch after a bump is rebuilt from
-defaults, which is what View > Reset layout does by hand.
-
-**Evidence, all of it moved in this commit.**  The glyph pins are
-`test_the_fold_marks_are_one_triangle_turned_a_quarter` (identical width and height lists,
-identical ink, a 1 px point, one colour, a transparent corner),
-`test_the_two_eye_states_are_two_shapes_not_one_fill` (no ink above the seam closed, ink above it
-open, the pupil 9 pixels filled open and not filled closed, mirrored columns),
-`test_the_combo_arrow_tapers_and_carries_the_accent` extended with the 1 px tip and the base height
-claims, and on the painted row `test_the_row_paints_one_fold_mark_in_two_orientations` plus
-`test_the_eye_mark_follows_the_frame_and_not_the_selection` -- which selects a row as well as
-drawing it, because a selection is not a frame and the one control 10.42 rules must not answer the
-cursor. `test_the_representation_menu_is_a_submenu_not_a_glyph` and
-`test_the_row_menu_lists_the_draw_verbs_and_the_bands` carry the title and the blank-entry walk.
-`test_the_frame_share_is_a_square_and_the_column_keeps_its_floor` pins `_frame_shares` in both
-panel orders, at the clamp, with no frame, and for three panels;
-`test_the_default_arrangement_puts_the_tree_beside_the_viewport` reads the achieved widths off a
-live window once the settle delay has passed; and `test_persist_stamps_the_layout_version` with
-`test_a_state_from_an_older_version_is_dropped_and_the_mode_kept` pin the gate.
-`tests.test_ui_docks` 211 tests OK in 4.179 s, `tests.test_ui_app` with `tests.test_static_rules`
-132 OK in 6.928 s, `tests/selftest.py` 938 cases in 38.18 s of the 50 s guard, the `--full` CLI
-suite 135 OK in 35.393 s, `tools/check_ascii.py` clean over 83 files.  Acceptance on a visible
-desktop at scale 1.75, measured on this branch before wave A landed: 52 shots, 0 failed, 0
-blocked, 0 steps missing, 0 checks failed, 45.4 s of 55.0 s, exit 0, with the four new checks
-passing -- `02 the frame is the wider half and the
-column keeps its floor`, `02 the frame takes its share of the width from the column` (named `02 the
-frame is as wide as it is tall` until the split 10.55 records), `02 the outliner is the tab on
-top after a load` and `04 every entry of the row menu says what it is`.  All five baseline
-entries were then re-archived from that run and a clean compare run afterwards reads 5 compared, 0
-drifted, 0 errors, exit 0: `02_hierarchy_outliner` is 949x1174 device px against the 2240x1239 it
-was, because the panel is a column now and the marks are new; `02_viewport_after_load` is 1290x1239
-against 2240x1174, which is the square; `03_selection_single_viewport` came back byte for byte
-identical at 1290x1239; and `01_empty_viewport` and `09_material_editor` moved 43 and 2 bytes at
-unchanged sizes -- the first because the dock boundaries inside the window moved, the second
-because a panel nobody is looking at keeps the width the last mode left it with, which is why the
-arrangement checks read only the visible column panel.  The `639 logical px against 640`
-measurement in 10.42 is repaired above, and section 5's row rules now state the mark shapes.
-
-**Not claimed.**  No legibility study: the marks are pinned by geometry and ink counts, and "looks
-right" is the user's call, which is why this ruling quotes pixels rather than taste.  The square is
-the ask at the shipped window size, not a constraint the docks hold at every size, and the equal
-split is still what a narrow window and a three-panel group get.  A tab a person raises
-deliberately after the load stays raised across the next session -- 10.42's rule, and this only
-changes what a load does.  No menu entry other than that submenu gained text, and no glyph was
-added to the toolbar.
-## 10.45 The outliner branch lands on wave A: the ruling numbers move, and the capture guard moves with them
-
-`dev/2` grew from `acb51e5`, which is the commit before wave A published anything, and it
-wrote three rulings numbered 10.38, 10.39 and 10.40.  `main` took those same three numbers
-while the branch was open -- 10.38 is the elevation sky, 10.39 the empty viewport answering
-the mouse, 10.40 the dithered ramp, 10.41 the Material Editor -- so the merge had a name
-collision before it had a conflict.  A tree cannot carry two rulings under one number, and the
-published side keeps its numbering, so 129 references across fourteen files moved to 10.42,
-10.43 and 10.44 in one pass: headings, prose, test docstrings, and the code comments that quote
-a ruling.  The wholesale remap is safe for one measured reason -- `git grep` for those three
-numbers against the branch's committed tree finds nothing at all, which means every occurrence
-in the working copy was written by this branch.  10.36 and 10.37, which the branch also edits,
-keep their numbers.
-
-**The one code decision the merge had to make.**  `Controller.__init__` carried two different
-answers to the same question.  Wave A kept the hidden deny list (`_hidden`, plus the `_parent_of`
-map its cascade walks) and gave the channel its own `_default_channel()`; ruling 10.42 deletes the
-deny list outright, because a node that is hidden and a node that is not drawn are two names for
-one fact the user never asked to manage.  The merge keeps 10.42's deletion -- every `_hidden`
-call site was already gone, and no caller survived on either side -- and keeps wave A's
-`_default_channel()`, which the Material Editor's channel pick depends on.  Nothing else needed
-judgement: `facade.py`, `main_window.py`, `visual_acceptance.py` and the CLI suites merged
-cleanly, and the conflict list was five hunks in four text files.
-
-**Two literals the branch could not have known.**  `cd2e98e` put the dock titles into title case,
-so `tests/test_ui_docks.py` was asserting `Hierarchy outliner` and `Material editor` against a
-window that says `Hierarchy Outliner` and `Material Editor`; the two arrangement tests now quote
-the shipped strings, which is the same failure 10.44 warns about from the other side -- a test
-that reads a label the product no longer writes.  Ruling 10.44's own text quoted the stale
-`QTabBar` as reporting `Material editor`; that quote is replaced by what the defect is (it names
-the tab the last session left raised), because a literal title is exactly the thing a later
-renaming commit moves.
-
-**The capture guard, and why it moved.**  `DEFAULT_BUDGET_S` in `tools/visual_acceptance.py` sat
-at 55.0 on the base, on wave A and on this branch, and it was enough for every one of them.  The
-merged tool is not: four full passes on the delivery desktop, visible window at device pixel
-ratio 1.75, read 55.5 s, 55.7 s, 58.6 s and 60.0 s.  Every one of them completed -- 60 shots,
-93 checks, 0 failed, 0 blocked, 0 steps missing -- and the first two returned `EXIT_BUDGET`
-because the guard they ran under was lower than the run.  `dev/2` on the same desktop the same
-evening measures 47.5 s for 52 shots, so the guard is not stale because the machine got
-slower.  What the merge adds is capture work: wave A's material channels turn step 06's single
-`shade` shot into seven and add two to step 09, nine shots for the eight the run gained, and the
-frames they shoot go through a renderer this branch never drew with.  Attributing the whole 11.1 s
-to one of those two changes would be a guess, so the guard is set from the merged measurement
-instead: 65.0 s, five seconds above the worst of the four samples.  The first of them archived the
-five baselines and both passes after it compare at 5, 0 drifted, 0 errors; the pass that closes
-this merge ran under the new guard at 60.0 s and exits 0.  The comment that justified 55.0 as "under
-section 10.8's 60 s" is wrong for this tool either way -- the ceiling in 10.8 is the self
-test's process, and this is a separate program a person runs on a desktop.  **That last sentence is
-the part 10.55 withdraws:** the user's 60 s ceiling was never authorised for this tool,
-`DEFAULT_BUDGET_S` is back at 55.0, and the four samples above are met by shortening the run instead
-of raising the guard.
-
-**The merged gates, all of them run on the merge.**  `tools/check_ascii.py` clean over 84 files
-and `tools/check_py310.py` clean over 69.  `tests.test_ui_docks` 219 tests OK in 4.558 s, which is
-wave A's cases and this branch's cases in one class list.  `tests.test_ui_app` with
-`tests.test_static_rules` 139 OK in 7.599 s, with the requirement map resolving 64 cited tests to
-live methods, 23 frame citations across 14 README rows and 18 rows in the matrix -- that check is
-what proves the merged README's rows 4.2 and 4.3 name shots the merged tool still writes.
-`tests/selftest.py` 964 pass, 0 fail, 0 error, 7 skip (0 blocked), seven passes on this tree at
-40.70, 41.07, 41.16, 41.22, 41.22, 42.62 and 44.58 s of the 50 s guard -- the last of them 5.4 s
-from the ceiling, which is the number the next phase inherits.  The first of those passes carries
-the load witness quoted above (1.71x at the start, 1.30x at the end), and the later ones were run
-to chase an eighth pass that printed `963 pass, 1 fail` with no case name kept, so that failure is
-unnamed and unreproduced rather than resolved.  The three CLI suites at the full tier 135
-OK in 35.795 s.  Acceptance then re-archived its five pixel baselines from the merged tree -- the
-three that conflicted as binaries plus the two this branch moved -- and the two compare passes
-after it read 5 compared, 0 drifted, 0 errors.
-
-**Not claimed.**  The merge was not tested against `origin`, and nothing here was pushed.  The
-65.0 s guard is one machine's number, quoted with the three samples that produced it; a desktop
-that renders the channel sweep slower will report `EXIT_BUDGET` on a run that lost nothing, which
-is the same property 10.31 records for the self test's guard and the reason the runs are named
-rather than averaged.  The renumbered rulings still describe `dev/2`'s measurements in their own
-evidence paragraphs, and the last of them says so where it matters: the window they measured had
-no wave A sky under it.  What the merged run reports again is the shape, not the archive -- a
-737x738 frame beside a 542 column, the outliner the tab in front, and every row menu entry named.
-
-## 10.46 Labels are Title Case, the marks are paths, the HUD is one widget: five things pointed at in the shipped window
-
-**The ask.**  Five items, in the order they were raised: the row menu's `Select Mip N` and `Select
-Subtree` should read `Draw`.  Every label in the menu bar, the context menus and the buttons should
-be capitalized, including the ones the product was printing lowercase and underscore-joined.  The
-fold triangle and the eye in the Hierarchy Outliner should be high resolution or vector.  The three
-dropdowns in the top right of the viewport should look the same as each other.  And the `...` beside
-`Clear` has a menu triangle overlapping it, which is two glyphs for one affordance.
-
-**One function decides a capital.**  `theme.title_case` is the product's only capitalization rule and
-`theme.option_label` is its underscore-eating sibling; the three sets they read -- `LOWER_WORDS`,
-`UPPER_WORDS`, `AS_IS_WORDS` -- are the whole vocabulary, so a second component cannot invent a
-second style.  A small word keeps its case in the middle of a label and loses it at the front, which
-is what makes `fly to the selection` read `Fly to the Selection`.  `_split_word` peels punctuation
-before it looks a word up, so `cap: 4096 rows` lands on `Cap: 4096 Rows` and the row menu's retired
-`- over the ceiling of 2` landed on `- Over the Ceiling of 2` rather than capitalizing a hyphen.
-`UPPER_WORDS` carries an optional
-numeric tail, which is how the format spells its own channels: `bvh_box` -> `BVH Box`, `uv0` ->
-`UV0`, `lod` -> `LOD`, `copy node id` -> `Copy Node ID`.  `AS_IS_WORDS` hands back `atree`, so File
-still says `Load atree...` the way the extension is written everywhere else.  The map is idempotent,
-which is what lets a caller run a string through it without knowing whether the literal or the
-controller wrote it.
-
-**A sentence is not a label.**  The status line, the tooltips and the disabled representation entry
-are reports, not commands, and they keep their own case.  This was found by a gate rather than by
-reading: `test_tuple_at_the_boundary_is_reported_and_survived` pins `node 0: no representation
-reported` verbatim, and the first pass of this ruling ran it through the label function and turned a
-quotation of the session into a product phrase.  Renaming what the app *reports* is a different
-change from renaming what it *offers*, and the suite is the only reason the difference survived.
-
-**The label is display, the id is wiring.**  Every entry carries both: `QAction.setData()` for a
-menu action, `addItem(label, userData)` for a combo box, read back with `currentData()`.  Nothing
-that is routed on changed -- `vertex_normal`, `hardware`, `compute`, `raw`, `semantic`, `split_h`,
-`split_v`, the cap presets, the mip index, the representation id and every CLI verb and protocol name are
-the same strings they were, and `values()` on the HUD still answers `{'backend': 'hardware',
-'channel': 'subsurface_color', ...}`.  Three consumers had been reading the label as the value and
-had to move to the data first: `OverlayControls.backend()/channel()/layer_state()/values()`, four
-`str(item.text()) == target` menu matches in `tests/test_ui_app.py`, which now go through one
-`entry_id()` helper, and `hud_channel_id()` in `tools/visual_acceptance.py`.  `_fill` keeps a text
-fallback because a controller is allowed to name a channel the way it spells it, and a combo that
-answers `-1` for an id nobody can see is the failure that fallback exists to report loudly.
-
-**`Draw Mip N` draws.**  10.43 made a mip band the unit of selection and 10.42 made the draw set the
-only thing the viewport holds, so an entry called `Select Mip 1` was describing half of what it did
-and none of what the user wanted.  The band entries now read `Draw Mip 0 (6 Nodes)` and the subtree
-entry `Draw Subtree (Best Mip)`, and both go through `HierarchyOutlineTab.draw_subtree`, which
-selects the band *and* puts it on the frame; the ask said `Draw N Mip`, and the count was left where
-10.43's band identity reads best -- one `label("draw mip {0} ({1} node{2})".format(mip, count,
-plural))` call site, if the other order is wanted.  What the entries route on is
-`action.setData(mip)`; the suffix that used to hang off it, `- Over the Ceiling of 2`, was the same
-10.43 sentence labeled, and 10.95 retires it.
-
-**The marks are paths now, so 10.44's counts became bounds.**  Both `paint_arrow` and `paint_eye` go
-through `_vector_painter_for`, which turns antialiasing on when it is handed a canvas it does not own
-and off when it is handed a standalone pixmap, and `arrow_pixmap`/`eye_pixmap` render at
-`PIXEL_SUPERSAMPLE` 3 with `setDevicePixelRatio` so one canvas serves a 1x, 1.75x or 2x screen
-without `QIcon` resampling it.  `FOLD_STEP` stays at 2 as the *bound* on how many rows may share a
-width, which is what `tapering` needs and what a filled box violates.  Measured after the change:
-the fold box `QRect(2, 3, 12, 14)` puts 41 pixels of the exact ink and 49 of coverage on a
-transparent canvas, its exact row series `[9, 7, 7, 5, 5, 3, 3, 1, 1]` is the right form's exact
-column series, so congruence still holds without reaching for coverage, and the mark's colors are
-`{#5a5a5a, #5c5c5c, clear}` -- one ink and the seam a premultiplied canvas reads back two units off
-it.  The eye box `QRect(0, 0, 18, 20)` measures 96 inked pixels open and 58 closed, 43 of the open
-ones above the centre row and none of the closed ones, and the 3x3 pupil fills 9 of 9 either way;
-`#000000` premultiplies to itself, so the eye is still a two-color set.  On a live row the same mark
-over a `#f2f2f2` background scores 3 exact and 58 covered undrawn, 7 exact and 107 covered drawn,
-with the pupil 5 exact against the 9 it covers, and identical pixels selected and unselected, which
-is 10.42's rule that a selection is not a frame measured rather than asserted.  The gates therefore
-ask `count(..., coverage=True)` where 10.44 asked for an exact color, `stray_colors(ink) == {}`
-where it asked for `only_colors() == {clear, ink}`, a one-pixel tolerance on the almond's mirrored
-columns (the open eye measures `[1, 3, 5, 6, 6, 5, 9, 9, 9, 9, 9, 4, 6, 6, 5, 3, 1]`, symmetric but
-for one pair), `width() / devicePixelRatio() == size` where it asked `width() == size`, and a height
-bounded to the base plus one where it asked for equality (the combo's taller strip emits its widest
-row twice: `[9, 9, 7, 7, 5, 5, 3, 3, 1, 1]`).  Every one of those is still a count of pixels, which
-is what 10.32 asks for; the number a shape is allowed to land on is what changed.
-
-**Three rows, one paint routine.**  Before: the two combos came back 231x24 from the sheet while the
-self-painted `QToolButton` settled at 231x22, because 22 was its *minimum* height and nothing else
-asked, and their arrow separators landed on x 213 and x 215.  Now `_paint_hud_row` is the only
-painter for all three -- `HudComboBox.paintEvent` and `_HudMenuButton.paintEvent` both call it -- and
-`setFixedHeight(CONTROL_HEIGHT)` with `CONTROL_HEIGHT` 24 removes the choice.  One routine makes the
-alignment a construction property instead of a measurement: the same `bg_dark` fill, the same
-`theme.ACCENT` frame, the text column at `CONTROL_TEXT_COLUMN` 5 with a bearing correction so the
-glyphs start at the same pixel, the same elision budget against `ARROW_RESERVE` 16, and the
-separator drawn at `width - 16` before `icons.paint_arrow` fills the strip.  Measured after: all
-three 231x24 with min height equal to max, first inked column 3, and full-height verticals at
-[0, 215, 230].  Focus is carried as a color (`accent_dim` stroke against the accent) rather than as
-the 2 px frame Qt adds on top of a painted border, which was the third geometry difference and the
-reason the rows cannot be aligned by tweaking the sheet alone.
-
-**Clear keeps one glyph.**  The toolbar's `...` is a `QToolButton` with a menu, so Qt drew its own
-`menu-indicator` triangle behind the three dots that are the label.  The theme now carries
-`QToolButton::menu-indicator { image: none; width: 0px; }`, which removes the drawing and the space
-it reserved, and the arrow the button needs is `icons.paint_arrow` where the product puts it.
-
-**Evidence.**  `tools/check_ascii.py` clean over 83 files, `tools/check_py310.py` clean over 69.
-`tests.test_ui_docks` 219 OK in 5.948 s, `tests.test_ui_app` with `tests.test_static_rules` and
-`tests.test_static_checks` 157 OK in 12.843 s -- the two groups that hold every literal this ruling
-moves and every glyph count it re-pins.  A full discovery run over all seventeen suites reports 966
-tests, 16 failures and 7 skips, and none of the 16 is in a file this ruling edits: eight are
-`LoadWitnessTest`, whose `harness.load_witness()` answers `None` on this shell because it is a
-scheduler probe and `None` is its documented failure mode, and the rest compare a shipped `.atree`
-decoder table against itself (198,463 voxels against 198,670, 34,866 bricks against 34,897) or
-assert `_deps` path shape.  They are recorded as not-reproduced-at-baseline, not resolved,
-`assets/` being untracked; the retired bake manifest fingerprinted the four bakes, and the retired
-v4 layout tool re-derived their byte accounting.
-
-**Not claimed.**  No label text was changed by hand in a call site: everything goes through the two
-functions, so a future renaming is a vocabulary edit and not a sweep, and the suites that quote
-shipped strings were updated to quote them rather than to expect them.  The internal ids are
-unchanged, which means a screenshot names a channel differently from a log line and that is the
-intended division, not an oversight.  The vector marks cost antialiasing, so "one theme color" from
-10.32 is now "one theme color and its own blends with the surface it sits on"; a second hue on a mark
-is still a defect and `stray_colors` still says so.  The HUD rows are aligned to the pixel that the
-offscreen grab reports, not to a font-independent guarantee: `CONTROL_TEXT_COLUMN` and
-`ARROW_RESERVE` are the two numbers a different Consolas metric would move, and the alignment gates
-are the ones that would report it.  `tools/visual_acceptance.py` was read and updated, not run: it
-needs a visible desktop and a real controller, so its step 06 channel readback and its five pixel
-baselines are unverified against this change and the baselines will drift on the first capture run.
-
-## 10.47 The fold triangle is equilateral, and it is not painted in the color of the row it sits on
-
-**The ask.**  Two things, both about the outliner's expand/collapse mark: the triangle should be an
-equilateral one, and picking a row makes it disappear.
-
-**Three equal sides.**  `_fold_path` took its apex from the same `half` it took its base from, which
-is an isosceles right triangle -- a flat top `2 * half` wide with the point `2 * half` below it.
-It now puts the point `2 * half * FOLD_RISE` below, `FOLD_RISE` being `sqrt(3) / 2` as a literal, and
-that is the same statement three ways: each slant runs `half` across and `half * sqrt(3)` down, so
-its length is `sqrt(half ** 2 + 3 * half ** 2)` = `2 * half`, which is the base.  Measured over every
-span the module hands out -- 2, 3, 4, 5, so bases of 5, 7, 9 and 11 -- the three sides come back
-equal to 1e-9 and the height over the base is 0.8660 exactly.  The box stays centred on the origin on
-both axes, which is what 10.46's quarter turn needs: the rotated path is the same polygon on the same
-pixel grid rather than the same shape half a pixel away.
-
-**What 10.44 pinned had to move.**  It pinned a square mark -- as many rows as the base is wide --
-and an equilateral triangle is 0.866 of that tall, so the fold box `QRect(2, 3, 12, 14)` now measures
-seven rows of exact ink over a nine pixel base, `[9, 7, 6, 5, 4, 2, 1]`, against 10.46's nine rows
-`[9, 7, 7, 5, 5, 3, 3, 1, 1]`.  Congruence moved to coverage, where it is exact in both directions:
-the down form's covered rows `[9, 9, 9, 7, 5, 5, 3, 3, 1]` are the right form's covered columns, its
-covered columns `[3, 4, 6, 8, 9, 8, 6, 4, 3]` are the other's covered rows, and both marks cover 51
-pixels.  The exact cores are 34 and 33 -- the rotated path lands its edges on different rows -- so
-that pair became a one pixel bound.  The antialiased ramp widened with the steeper slant, from
-`{#5a5a5a, #5c5c5c, clear}` to six values, all of them within five units of the asked-for gray, so
-`only_colors()` is bounded at six and `stray_colors(ink) == {}` carries the rule 10.32 actually
-states.  The combo strip, which is tall enough to take the widest base, emits `[9, 7, 7, 5, 5, 3, 1,
-1]`: eight rows of nine, so its bound is `round(base * FOLD_RISE) +/- 1` instead of `base +/- 1`.
-
-**The triangle was painted in the color it had to stand out from.**  A selected row is filled with
-`palette["selection"]` (10.42) and the shipped sheet has `selection == accent == #00e5a0`, while the
-delegate answered the same state by drawing its fold mark in `palette["accent"]`: accent on accent.
-The root row's branch zone `QRect(4, 0, 16, 20)` measured 319 pixels of exactly the accent and one
-pixel that differed from its own field, which is the control gone invisible.  One line carries the
-fix -- `mark = palette["fg_on_accent"] if selected else palette["fg_dim"]`, the value the row already
-keeps in `soft` for its secondary ink -- and the same zone then measures 53 covered pixels in
-`[9, 9, 9, 7, 7, 5, 3, 3, 1]`, 22 of them exactly `fg_on_accent`, over a field of `#00e5a0`.  The
-series is identical picked and unpicked, so selection changes the row's background and not its glyph.
-The combo and the HUD rows are unaffected and keep the accent: they sit on `bg_alt` and `bg_dark`,
-never on a field that can be their own ink.
-
-**Evidence.**  `covered_rows()` joins `_GrabProbe` because the existing helper cannot ask this
-question: `count(color, coverage=True)` returns an exact match of the color *before* it compares
-against the field, so an accent mark on an accent row came back as 320 covered pixels of a 320 pixel
-zone -- the bug measured as its own proof.  Two gates are new and both were run against a revert.
-`test_the_fold_triangle_has_three_equal_sides` reads the three vertices back off the path, and putting
-10.44's square apex back fails it at `5.0 != 5.5901699437494745`; the same revert fails
-`test_the_fold_marks_are_one_triangle_turned_a_quarter` (`[9, 7, 7, 5, 5, 3, 3, 1, 1] !=
-[9, 7, 6, 5, 4, 2, 1]`) and the combo gate (10 rows against a bound of 9).  Forcing `fg_on_accent`
-to the accent collapses a selected row's covered series to one pixel and fails
-`test_a_selected_row_still_paints_its_fold_mark`.  `tests.test_ui_docks` reports 221 OK in 6.393 s
-and `tests.test_ui_app` with `tests.test_static_rules` and `tests.test_static_checks` 157 OK in
-13.277 s.
-
-**Not claimed.**  The equilateral mark is smaller than the one it replaces: the same base, 0.866 of
-the height, because `_fold_span` still clamps to the box and the base is what it measures -- a wider
-triangle would need a bigger `FOLD_SPAN`, which is a different ask.  The five archives under
-`tools/pixel_baseline` were not recaptured, so the outliner screenshot in them shows the square mark
-and the vanished one; the next capture run moves both.  Nothing here re-measures the eye, which 10.46
-already pinned at coverage, and no other `paint_arrow` call site was audited for the accent-on-accent
-shape beyond the three that exist -- the delegate, `ThemedComboBox.paintEvent` and
-`status_overlay._paint_hud_row` -- which is the whole of it.
-
-## 10.48 The closed eye was not a thicker line than the open one; it was two of them fused
-
-**The ask.**  Two, in two rounds, about the same line.  First: the closed eye's line is heavier than
-the open eye's line, and the two should be the same weight.  Then, of the fix for the first: it drew
-two lines where one was wanted -- "double eyelid" -- and the single line must still not be thicker.
-
-**The pen was never the difference.**  `paint_eye` builds one `QPen` from one `pen` and hands it to
-every stroke in both states -- the almond, its two lids and the closed lid.  `_eye_geometry`
-derives that pen from the box (`EYE_PEN` 1.3, clamped by `half_w / 9 + 0.6` against `EYE_MIN_PEN`
-1.1) and the 18x20 row box resolves it to 1.300.  Asking the painter for one weight and getting two
-is not what happened.  What happened is that the closed branch drew *two* arcs whose apexes were
-closer than that pen: `half_h * 0.55` and `half_h * 0.8` over the same two corners at the same
-`SEAM_OFFSET`, which at `half_h` 4.67 is 2.57 and 3.73 -- 1.17 pixels apart, inside the 1.3 pixel
-stroke.  The rasterizer merged them, and the mark measured one continuous run of four inked pixels
-down its centre column against the open eye's `[2, 5, 2]`.  Two lines of 1.3 inside a band of four
-is exactly what a person reads as a line twice as thick.
-
-**The first fix answered the measurement and not the eye.**  Holding the pair apart -- both arcs on
-one rise, the lower one translated two pens down -- made every column read `[2, 2]`, which is one
-line of the right weight twice over, and it is what the second round of the ask was about.  Two
-parallel curves across the middle of an 18x20 box are an eyelid crease.  Nothing in the first ask
-asked for a second line, and nothing in it should have cost one.
-
-**One line, one pen.**  The closed state now draws one arc: `_lid(half_w, half_h * SEAM_RISE, True,
-SEAM_OFFSET)`, `SEAM_RISE` 0.45 kept from the first fix and `LASH_GAP` deleted with the stroke it
-described.  The measurement the first ask wanted is unchanged by that -- one arc is one pen thick by
-construction, and there is no second stroke left to fuse with it or to stand beside it.  Down the
-centre column and the three either side of it the closed form reads `[2]`, and the open eye's
-`[2, 5, 2]` says what one line of this pen costs: two pixels, the same two.  Its covered row widths
-are `[6, 10, 13, 9]`, its column widths `[2, 2, 3, 2, 3, 2, 2, 2, 2, 2, 2, 2, 3, 2, 3, 2, 2]` (a
-strict palindrome, no skew), its ink sits in rows 9 to 12 of the box, and the only colors on the
-canvas are `#000000` and `clear`.  The box measures 38 inked pixels against the open eye's 96, which
-is 10.44's "undrawn is the lighter form" carried further than either earlier version did: the fused
-pair scored 58 and the separated pair 74.
-
-**Evidence.**  `runs_at()` joins `_GrabProbe`: it walks one column and returns the lengths of its ink
-runs, which is the shape of both asks -- how many lines, how thick each.  The gate is
-`test_the_two_eye_states_are_two_shapes_not_one_fill`, which now pins `[2, 5, 2]` open, `[2]` closed
-and `[2]` in each of the six columns either side of the centre, next to the 10.44 rules that still
-hold there (nothing above the seam closed, the pupil filled open and not closed, mirrored columns).
-Both earlier marks were run against it and both failed: the fused pair reported one band of four and
-the separated pair `[2, 2]`, and the shipped single arc is the only one of the three that passes.
-On a live row over `#f2f2f2` the undrawn eye scores 2 pixels of the exact ink and 42 of coverage with
-nothing above the seam -- 3 and 58 fused, 6 and 88 separated -- while the drawn side is untouched at
-7 exact, 107 covered, 48 above and the pupil at 5 exact over the 9 it covers, and un-drawing returns
-the row to 42.  `tests.test_ui_docks` reports 221 OK in 5.692 s and the ui and static groups together
-408 OK in 18.669 s, with 83 files ASCII clean and 69 Python 3.10 clean.
-
-**Not claimed.**  One line means one line: the closed eye no longer carries a lower lid at all, so
-the description 10.44 and 10.46 gave of it -- "the seam across the middle with the lower arc under
-it" -- is superseded here, and the two states are now distinguished by an almond plus a pupil versus
-a single arc.  The arc's rise, 0.45 of the almond's half height, is the one that measured right at
-the row's own box and is not a claim about how closed eyes look.  The boxes still bound it: sizes
-12, 14, 16, 20 and 24 keep their ink inside the requested square, at bboxes `(0,5,10,7)`,
-`(1,6,11,8)`, `(0,7,14,10)`, `(1,9,17,12)` and `(3,11,19,14)`, and every one of them reads `[2]`
-down its middle.  `EYE_PEN`, `EYE_MIN_PEN`, `SEAM_OFFSET` and the pen clamp are unchanged, the open
-state is byte for byte what it was, and no other call site of `paint_eye` was touched.
-
-## 10.49 The material editor is one list of properties: the maps and the numbers are the same kind of thing
-
-**The ask.**  Three decisions and five visual doors, all about the panel 10.41 built.
-First, the parameter block was a second scroll buried inside a capped form row, so a model
-with ten sliders was unusable and the two things an artist compares -- the texture and the
-value that tints it -- sat furthest apart; the ask was to cancel the "parameter section" as a
-concept and lay the maps and the parameters out as **one list at one level**, maps first.
-Second, an edit had to reach the viewport on the **next frame, merged** -- not per keystroke
-and not on a 120 ms debounce.  Third, the undo was to be **whole-item**, with no bidirectional
-locate and no dock-layout churn.  The five doors were: a thumbnail of the texture itself, a
-colour chip beside the vector fields, a per-row way back next to a whole-material Reset All,
-per-row drag and drop, and a refused-name report that stays on screen.
-
-**One column, one level.**  The panel is now a single `QScrollArea` (`props_scroll`) whose host
-carries the shading model row, both map rows, the alpha clip, the shading side and the parameter
-host as siblings -- the parameter host has no heading and no box of its own, because a parameter
-is a property of the material exactly as its texture is.  Every row shares one label column
-(`ROW_LABEL_W`, fixed, not minimum: a minimum lets a 27-character parameter name grow its own
-label and the map rows and the parameter rows stop lining up), and a name that does not fit is
-elided from the tail by `_RowLabel` with the same `~` the texture rows and the status overlay
-use, the whole string kept in the tooltip.
-
-**The next frame, merged.**  `material_changed` and `material_loaded` reach
-`MainWindow._on_material_edited`, which asks the viewport to `request_material_sync()`; that only
-flags the panel stale and `mark_dirty()`s it.  The push happens once, at the head of `_draw_once`,
-through `sync_materials` -- so any number of edits inside one `DEFAULT_PUMP_MS` frame becomes one
-handover.  The reason it is a door and not a direct call is the render route: the headless
-controller's `render_to_canvas` bypasses `set_materials`, so the viewport has to be told to
-re-sync the table it already holds.
-
-**Two authorities for the way back.**  A texture path, the alpha clip, the shading answer and the
-model are facts the asset stated, so Reset All returns them to the snapshot `authored_view` took
-when the list was first read -- which is why a reset needs no reload.  The parameters have no
-per-asset statement (a `.T3D` carries any subset), so they go to what the shading model declares,
-dev1's `MaterialTable.reset_params` relayed through the controller's `reset_material`.  Dropping
-the shading answer is not re-checking the box: when the asset declared nothing, only the
-clearing door (`clear_double_sided`) restores "the answer comes from the name again", and the row
-calls it and logs a `cleared` write rather than a boolean one.
-
-**Pictures the panel does not own.**  The shipped bark map is 4096 px, so a thumbnail is decoded
-off the GUI thread: `_ThumbTask` (a `QRunnable`) asks the facade's optional `texture_pixels` and
-emits a `QImage` back (never a `QPixmap`, which is not reentrant); the panel converts and caches
-by path and remembers the paths that answered with nothing so it asks once.  A colour chip is a
-value readout, not an icon, so it is allowed a colour outside the palette; `QColorDialog` owns
-0..1 but the fields keep the spec's full 0..10, because this asset family brightens a map with a
-factor above one and a field that refused it would lose a real value.  Both the catalog's
-parameter `description` (the tooltip) and the pixels come through facade doors: `atreeviewer/ui`
-still imports no core, render or cli at module level, and a session that cannot answer shows no
-slider and no picture rather than an invented one.
-
-**Drop where the pointer lands.**  Each row is its own `_DropRow` and accepts by extension, so a
-`.TGA` cannot land on the `.T3D` door and the other way round, and no mode switch or "which slot?"
-dialog stands between the drag and the write.  The `.T3D` loader drops the parameters the viewer
-has no shader for and lists them: `last_ignored` and its row outlive the load, the row states the
-count and the tooltip carries every refused name, because a material that half applied has to
-read as half.
-
-**Evidence.**  `TestMaterialEditor` grows to 31 cases, eight of them new: the flat list (one
-`QScrollArea`, no nested `params_scroll`, the parameter host inside it), the merged sync (three
-`request_material_sync` calls become one `sync_materials` per frame), Reset All back to both
-authorities, the single-row reset moving only its own row, `clear_shading` handing the answer to
-the asset, the decoded thumbnail reaching its row and the optional door yielding nothing, the
-per-row extension filter and drop, the resident ignored report, and the colour field keeping 2.0
-while the chip shows it clipped.  `tests.test_ui_docks` with the two static groups reports 303 OK,
-the visual acceptance step 09 behaviour checks all pass (alpha clip off default, both maps
-accepted with a reason, each map row painting the file name without clipping, the whole path
-reachable in its tooltip, one `.T3D` door and no preset door, Load Material reaching its row), and
-83 files stay ASCII clean with 69 Python 3.10 clean.
-
-**Not claimed.**  The whole-item undo is a Reset All button, not a history stack; nothing here
-locates a parameter in the asset or moves a dock.  The label column is fixed at `ROW_LABEL_W` and
-elides -- a name longer than the column is shortened on screen and kept whole in the tooltip, not
-wrapped.  The thumbnail is shown as stored, not as the decoded normal vectors.  The pixel baseline
-for step 09 is compared only where a visible desktop exists; an offscreen capture is not archived
-against a desktop baseline.  The RealAsset voxel and brick counts (`198463 != 198670`,
-`34866 != 34897`) that fail in `test_core_format`, `test_render_voxel` and `test_cli_end_to_end`
-are the worktree's asset environment and predate this change: they reproduce with every edit here
-stashed, and none of them is a material-editor path.
-
-## 10.50 A map that samples mirrored is one row order, and the row order is the texture's
-
-**The report.**  After a material is loaded, the visualization channels show textures that are
-completely wrong -- on the voxel path and on the mesh path alike.  That second half is the
-constraint, not a detail: the two paths share no buffer, no shader entry point, no record layout and
-no lod selection.  They share exactly three things in the sampling chain -- the `uv0` value, the
-bound group that carries the two maps, and the sampler -- so no per path bug explains the pair, and
-only the UV or the texel can be bad.
-
-**What was ruled out, with the measurement that rules it out.**  The material table resolves
-material 0 to `TwoSided_Material` and material 1 to `Tileable_Material`, the same two names
-`Showcase_Tree.cpp` swaps its Megaplant rows in for, onto the same two slot pairs, and the
-`material_id` channel paints leaves on 0 and branches on 1.  The UV *data* is sound: 1 set, 16 bits,
-and plotting representation 28's `uv0` as points reproduces the atlas layout island for island, with 92447
-of its 92595 vertices inside 0..1 (57756 of 57782 on 42, 30305 of 30315 on 49, the rest being the
-intentional `v > 1` tiling of the trunk).  Both record layouts match their own shader struct, the
-bind group is the documented four entries at the documented offsets, and `eval_megaplant_leaves` /
-`eval_megaplant_trunk` agree line for line with `MegaplantLeavesCommon.slang`.  Nothing there was
-broken, and every one of those dead ends cost a probe.
-
-**Where it actually was.**  Rasterizing each representation's UV triangles into a mask and scoring it
-against the atlas alpha by vertical position: representation 49 reads 0.5086 unflipped against 0.3509
-flipped, representation 42 0.5718 against 0.3888.  Sweeping the mask up and down instead of only mirroring
-it puts the single peak at shift zero (0.5207 for 42, against the best flipped score of 0.3789 at
-minus sixteen), so the error is a pure mirror and not a scale, a stride or a half texel.  A `.atree`
-keeps the UV origin of the tool it was exported from -- `v = 0` at the bottom of the image, exactly
-what `docs/FORMAT.md` states as `uv = bias + q * scale` with nothing on top -- while wgpu reads
-`v = 0` from the first uploaded row, and PIL hands every decode back top down.  The maps were being
-uploaded in the order they were decoded.
-
-**The A/B that settled it.**  Same node, same representation, same camera, one variable: pointing
-`material 0 map bc` at the foliage atlas as PIL decodes it draws pink and green mush crossed by black
-bands where the transparent margin lands inside an island; pointing it at the same file flipped
-top-to-bottom first draws a cherry blossom with no black in it at all.  The header of all four
-shipped `.TGA` maps leaves descriptor bit 5 clear, which is why PIL normalizes them to top down, and
-the probe confirms it does the same for PNG, so the fix cannot be per container.
-
-**One flip, in one place, before the mips.**  `render/materials_gpu.load_image_rgba` returns
-`array[::-1]`, and the mip loop resizes the array this function returned, so all levels inherit the
-order rather than disagreeing with level 0.  The one is the rule, so the function takes `flip_rows`,
-defaults to it, and a caller that must not flip says so rather than reversing afterwards.  The loader's
-only GPU caller, `MaterialLibrary.texture`, takes the default.  The material editor's thumbnail door
-`cli.controller.texture_pixels` passes `flip_rows=False`, because its bytes go straight into a
-`QImage`, where row 0 is the top of the picture, and the order that satisfies a GPU reads every map
-in that panel upside down.  dev1 landed that door while this ruling was being written, which is why
-the second caller turned up after the first commit instead of before it: the flag moves the single
-reversal between two consumers that need opposite answers, and it is what keeps this at one flip.
-`core/decode.py` was rejected on purpose: `tests/test_channels_synthetic.py` pins `geo.uv_sets[i]`
-to `quantized * scale + bias` at `atol 1e-7`, `tests/test_core_format.py` pins the function itself,
-and the `uv0` channel would stop reporting the stored number -- a diagnostic that quietly
-re-projects its own value is worse than the bug.  The reference sample reaches the same picture from
-the other side, baking the `UsdPreviewSurface` y-flip into the imported UVs
-(`Showcase_Tree.cpp`: "Its UVs already carry the UsdPreviewSurface y-flip, which SceneBuilder baked
-in from the imported material's texture transform"), which is why the two agree texel for texel on
-the colour map and the normal map alike, and why a second flip anywhere -- in the decode, in
-`decode_normal_map`, in a G channel negate -- would put the bug back.
-
-**Evidence.**  Six cases.  Three of them fail on the unpatched tree with the message they were
-written to print: `test_map_row_order_reaches_the_frame` reports `the top of the frame reads
-[30, 60, 240], not the authored top band [240, 30, 30]`, `test_rows_are_reversed_against_the_decode`
-`[240, 30, 30, 255] != [30, 60, 240, 255]`, `test_downscaling_keeps_the_same_order` `30 not greater
-than 240`.  A fourth, `test_png_and_tga_land_in_the_same_order`, passes either way on purpose -- it
-pins cross container agreement, not direction, and saying so is what keeps it from reading as an
-accident.  The GPU case needed a fixture no other case had: every existing map here is flat or
-symmetric, so an upside down upload drew the same picture and no assertion could see the bug.  That
-is `_write_banded_map`, red above and blue below.  The last two cases guard the merge rather than the
-bug: `test_the_flag_hands_back_the_files_own_rows` asks the loader for `flip_rows=False` and wants the
-file's own first row back, and `test_the_thumbnail_door_answers_with_the_files_own_rows` drives that
-answer through the real controller.  Both are red on the commit before the flag, where the flip that
-straightened the viewport had tipped the material editor over, and green here.  `test_render_channels`
-goes 100 pass and 0 fail on `main` to 105 pass and 0 fail here, the five new cases being the whole
-difference, and `test_cli_end_to_end` goes 97 pass, 3 fail and 1 error to 99 pass, 3 fail and 0 error
-for the one new case plus the witness case that stopped erroring.  The whole suite on both trees under
-`--budget 160`, both runs with the load witness inside the 1.60 quiet band at the start and at the end
-(main 1.41x then 1.20x, this branch 1.20x then 1.06x): `main` at 7bd7e36 971 pass, 8 fail, 1 error,
-7 skip in 52.36 s, this branch 978 pass, 8 fail, 0 error, 7 skip in 41.82 s.  Seven more passes and
-the eight failing case names identical on either side -- three `RealAssetTest` count mismatches,
-`ContainerLoadTest.test_summary_is_json_friendly`, `DepsTest.test_pydeps_candidates_are_ancestors`,
-both `PerformanceTest` decode budgets and
-`VoxelMaterialSplitTest.test_real_voxel_representation_splits_into_material_runs` -- the worktree asset
-environment 10.49 already names, which no edit here touches.  The single case that changed colour is
-`LoadWitnessTest.test_the_witness_measures_a_bounded_deterministic_workload`, erroring on `main` and
-passing here, which is the witness reading the machine and not a claim about this branch.  No case
-green on `main` is red here.  83 files ASCII clean, 69 Python 3.10 clean.
-
-**Not claimed.**  The shipped asset is what was looked at, through the CLI's own channel renders; no
-pixel baseline was regenerated and none is owed, because the five archived shots are the empty
-gradient, the frame 10.42 makes deliberately blank after a load, one drawn node, the outliner and the
-material panel as a widget -- and `visual_acceptance.py` loads its `.T3D` after every viewport shot,
-so no archived picture shows a mapped surface.  That tool needs a live window and was not run.
-Nothing in `core/` changed, so the arrays, the `uv0` channel and the CLI readouts report exactly what
-they did before, and the controller's edit is the one keyword its thumbnail door passes.  The claim
-is about these assets' origin convention, not about `.atree` in general:
-a future export that really did store `v = 0` at the top would need its own flag in the container, not
-a second compensating flip here.
-
-## 10.51 A far plane measured for one pose deletes the model a dozen wheel notches later
-
-**The report.**  Scrolling the wheel outward past some threshold does not shrink the tree, it removes
-it: the viewport answers with the empty background ramp and every command in between reports success.
-On shipped asset A the picture falls from `coverage 0.00158` to exactly `0.0` between the fifteenth
-and the sixteenth outward notch and stays there for the rest of the sweep; the same travel on the
-fixture empties the frame at its sixteenth notch. "A couple of notches too far" is the whole margin,
-so this is not an extreme pose and nothing in the reply says anything went wrong.
-
-**What was ruled out, with the measurement that rules it out.**  Not the draw set: the sequence is
-`node draw all` followed by one `camera zoom -120` per notch, coverage declines smoothly for fifteen
-steps, and the frame goes empty on one of them, so geometry was reaching the renderer right up to the
-step where it stopped. Not the CPU cull: `render/voxel_compute.frustum_planes` builds its six planes
-from the same `proj @ view` the frame is drawn with, and `render/renderer.frustum_planes_for` answering
-`None` means cull nothing -- the cull cannot be the half that disagrees with the projection. Not the
-camera: `core/camera.OrbitCamera.zoom` multiplies `distance` by 1.1 per outward notch from 32.599, and
-the sweep reads 57.75, 123.79, 149.79, 321.09 -- finite and monotonic, so the eye neither teleported
-nor crossed the model. Not the frame path: an empty session dollies the same way and keeps its ramp,
-because there is no bounds sphere to measure.
-
-**Where it actually was.**  The depth range is a snapshot. `_fit_camera` and `_focus_camera` each call
-`camera_util.fit_view` once and copy the `near`/`far` it hands back, `drive_camera("zoom")` touches
-only the orbit distance, and `camera_matrices()` goes on building `perspective(fov, aspect, near, far)`
-from whatever an earlier pose chose. Asset A's fit hands over `0.1304/141.144` and the sixteenth
-outward notch puts the eye at 149.79, so the entire model sits behind a far plane nobody moved. The
-fixture shows both doors of the same defect: a fit gives `0.0716/77.5` and the frame dies at notch 16,
-a focus on a twig gives `0.0099/10.7` and it dies at notch 20. The second door has its history in the
-code rather than in a ruling: 10.36 puts the flight on `camera focus` as a list of boxes, and both
-`_focus_camera` and `ui/facade.focus_camera` record that the answer to a twig arriving clipped was to
-send the box through `fit_view` so the range came from the box. That fixed the arrival. It left the
-range a snapshot of the pose, which is what the notch 20 reading above is.
-
-**The rule.**  The clip range is a property of the live camera, so it is derived per frame from two
-numbers the controller did not use before: the eye to centre gap, and the asset bounds sphere.
-`render/camera_util.depth_range(distance, radius)` owns the policy -- `fit_view` delegates to it with
-the arithmetic unchanged, so there is still exactly one place that decides, which is what the contract's
-`9.1.2` shorthand for section 9.1 item 2 means -- and the policy is `near = gap * 0.005` with a `1e-4`
-floor and `far = gap + radius * 12`, so the range travels with the camera and tightens again with it.
-
-Three parts of that sentence are the actual content. The **gap**, not `OrbitCamera.distance`, because
-the two differ whenever the camera is not looking at the sphere centre -- which is after every pan and
-after every focus, and on the fixture the fit pose disagrees by 17.9 against 14.32. The **asset**
-sphere, not the box the camera happens to frame, because a range measured against the framed box only
-has to hold what that box encloses -- and the twig box above spans a radius of 0.73 against the asset's
-5.27, which is the whole tree excluded. And `MAX_DEPTH_RATIO = 1e4`, which caps how wide a
-range `depth24plus` is asked to resolve, so following the camera does not buy its room back as depth
-banding; the fixture's worst reading in the whole sweep is 1248.
-
-**Where the door is.**  `camera_matrices()` is the only path a projection takes to the renderer, so
-the refresh runs there and no caller can bypass it by moving the camera object itself -- which is
-exactly what `ui/viewport_tab.py` and `ui/facade.py` do, and the reason the fix is not in the wheel
-handler. `camera_state()` refreshes before it composes its reply, so a reply cannot report one pose's
-range while the frame is drawn with another's. The range is written back to the session's `near` and
-`far` rather than applied to a local: the pin `test_camera_state_is_composed_from_public_attributes`
-already holds is that `camera_matrices()` equals `perspective(state.near, state.far)`, and a refresh
-that only edited the matrix would break it.
-`_content_sphere()` caches the sphere per resource, so a drag does not re-read the array table, and
-`dispose()` drops the cache with the resource it describes.
-
-**Evidence.**  Asset A at 320x200, one `camera zoom -120` per notch: before, the range is pinned at
-`0.1304/141.144` for the entire sweep and coverage reads 0.02691, 0.00197, 0.00158, then 0.0 at
-notches 0, 14, 15 and 16; after, the range travels to `1.6054/436.14` and coverage reads the same
-0.02691, 0.00197, 0.00158 where the old range still held and then 0.00128, 0.00055, 0.00022 as the
-tree shrinks instead of vanishing. The fixture at 640x400 draws the identical table and the identical
-covered counts up to notch 15, then 68 pixels against 0 at 16 and 34 against 0 at 20; from a focus the
-same travel gives 1692 pixels against 0 at notch 20.
-
-The default picture does not move. Signature parity between the shipped behaviour and this branch, same
-camera and same draw set, only the range different: the fitted pose, the focus arrival and the twig
-flight all three report an identical frame signature, and `focus_then_zoom_4` differs in nought of
-256000 pixels. The two poses whose range genuinely had to grow differ in 1 and 11 pixels of 256000,
-with the covered pixel count identical in both -- reading the pair shows a normal that swapped with
-its neighbour across an occlusion boundary, which is the depth tie a wider range re-solves, not a
-silhouette that moved.
-
-Two cases in `ControllerBehaviourTest` hold the rule: `test_the_wheel_cannot_scroll_the_model_behind_the_far_plane`
-and `test_a_focus_flight_still_holds_the_model_after_the_wheel`. Both were confirmed red
-against the shipped behaviour rather than assumed: neutralising the refresh on this branch's own tree
-fires the far plane claim and the pixel claim in each case, and the two frames come back with nought
-covered pixels against the 34 and 1692 they measure here.
-
-**Not claimed.**  The near plane does not follow the model into the eye: geometry nearer than
-`gap * 0.005` is still cut, which is the sliver a close up flies through and has always cut. A pan far
-enough to leave the tree outside the frustum still renders an empty frame, before and after -- the
-model is off screen, not clipped, and no assertion here claims otherwise. The extreme dollies (gap
-1475 and 3826 on asset A) read nought coverage because the tree is sub pixel there; drawing the same
-pose against a fixed `1e-3/1e7` range returns the same coverage, which is the measurement that says
-the range was not the cause. No pixel baseline was regenerated, and `visual_acceptance.py` was not run:
-it needs a live window, and 10.50's note about its load order still applies. `ui/` and `app.py` are
-untouched, so the Qt side inherits the rule rather than growing its own copy -- which is what 9.6 forbids
-it from doing.
-
-**Owners.**  dev3 landed this on `dev3`, and it edits `render/camera_util.py` [dev2] and
-`cli/controller.py` plus `tests/test_cli_end_to_end.py` [dev4], which section 1 assigns elsewhere. The
-split is deliberate: the policy lives in dev2's module so that 9.1.2's single source survives the fix,
-and the controller only measures the gap it can see. Nothing in `core/` changed and no signature in 9.2
-moved, so the branches stay independently importable; keeping or reassigning these two files is the
-project manager's at merge time.
-
-## 10.52 The material panel is one table: no box, one rule, one pitch, three columns
-
-**The ask.**  Seven pointed things about the panel 10.49 laid flat, all of them the same complaint
-from seven edges.  Take the box off the parameter list and let one horizontal line divide it from the
-material picker.  Put the colour chip on the column the other controls start on.  Make every row the
-same height, so the distance between two parameter names stops depending on which control sits
-between them.  Line the header up -- its word `Material`, its combo, its Reset All mark -- against the
-rows below it.  Delete the material path line at the bottom.  Stop dimming the parameter names next to
-a bright header.  And stop the list's scrollbar from sitting on the reset column.
-
-**A rule, not a frame.**  The sheet gives every `QAbstractScrollArea` a 1 px border, and
-`setFrameShape(QFrame.NoFrame)` cannot switch a styled border off, because a stylesheet wins that
-argument with the frame shape.  The panel therefore names the widget (`materialPropsScroll`) and hands
-it a local rule taking the border back, the same trick `viewport_tab` and `status_overlay` use, and puts a
-1 px `props_rule` between the picker and the list so the two are still divided.  Measured on a grab of
-the scroll area's own rectangle, themed, at 700x640: before, all four edges read `#000000` and the
-viewport sat one pixel inside (674x492 in a 676x494 area); after, the free left, right and bottom edges
-read `#ffffff` and the viewport is the area (676x525 -- taller, because the path line is gone).
-
-**One pitch.**  `ROW_H = CONTROL_H + 2 * SPACING + 2` is 36, and every row is pinned to it.  The row's
-own content is not a height: a check box is 14 px and a spin box is 36, so the list alternated and the
-name series measured `42, 42, 42, 42, 26, 42` -- the 26 being the shading side row.  Pinned, the pitch is
-`ROW_H + SPACING` everywhere, the fixed rows and the parameters alike.  The list's height is then the sum
-of its rows, which is why `props_layout` gets `QLayout.SetMinimumSize`: without it a short panel squeezes
-the rows into a scrollbar-less stub instead of earning the bar.
-
-**The header is the table's first row.**  It used to run its own layout with the style's default margins,
-so it measured 9 px on every side and started its combo at x 123 against the rows' 166.  It now takes the
-row metrics: `material_label` fixed to `ROW_LABEL_W`, `SPACING // 2` between the items, and a right margin
-handed to it by `_sync_header_gutter`.  That margin is not a constant, because the header lives outside the
-viewport the rows are cut by: the gutter is `props_scroll.width() - props_scroll.viewport().width()`, which
-is what the area actually withheld, and the event that carries the answer is the viewport's own `Resize`, so
-a filter watches it and a `resizeEvent` covers the panel's.  `bar.isHidden()` and `bar.width()` were the first
-guess and both lied -- the bar existed and was wide while reserving no room.
-
-**The chip is painted, not centred.**  A `QToolButton` centres the icon it is given, and the button is wider
-than the square, so the chip landed three pixels right of the fields on its own row and of the thumbnails
-above it -- one column on screen that was two.  `_SwatchButton` states its own geometry instead of asking
-the style to agree: 22x20 widget, 16 px square from x 0 with a 1 px edge, so the click target keeps the reset
-mark's size while the ink starts at column 0 and the widget starts where `clip_spin` and `model_combo` start.
-
-**The name is said once, in one colour.**  The path line at the bottom is deleted, and the whole name rides on
-the picker's entry as `material_combo.setItemData(position, name, Qt.ToolTipRole)` -- `setItemToolTip` does not
-exist in PySide6, which is why the write goes through the item data.  The row labels drop the sheet's `dim`
-role: a parameter's name is the thing the user is being asked to edit, and a grey one next to a black `Material`
-only read as a row that could not be clicked.
-
-**The reset column, and how wide a row may get.**  Rows were 515 px wide at their minimum, which is why an
-overflowing list was showing a clipped last column instead of a horizontal bar (`HorizontalScrollBarAlwaysOff`
-on purpose: one axis, the vertical one).  `_PathLabel` gives its row's slack: `QSizePolicy.Ignored` with a
-`PATH_MIN_W` floor and the visible text shortened to whatever the row really gives it, the whole path in the
-tooltip.  That takes the texture row's minimum to 295 px, under the 450 to 466 px the shipped window's dock
-hands the panel, so the bar and not the cut is what a full list reads as.
-
-**The two doors are marks, and the name is what the room buys.**  Ask 7 spends the pixels ask 7 wins back.  A
-`QPushButton` reading Browse measures 98 px and one reading Clear 86, and with the row no longer allowed to
-overflow, the two words left the texture name 55 px of a 450 px row -- the field then painted seven characters
-of a thirty character file name and clipped them, because its shortening used to stop at six characters whatever
-the box said.  Both halves are wrong for one reason: the words were being paid for out of the name.  So the doors
-become marks on the column the way back already owns (`_mark_button`, 22x20, `icons.browse_icon` and
-`icons.clear_icon`, the words kept in `toolTip` and `accessibleName` exactly as `_reset_button` keeps its turn),
-and `_PathLabel` cuts until what it paints fits the width it was given, stopping only at `PATH_MIN_CHARS` because
-a two character tail is still a tail.  The row now reads name 195 px, three marks 22 px each, ending at the
-viewport's own edge: `~y_01_Bark_C.TGA` in the shipped dock, and the whole 30 characters at a 700 px panel.
-`tools/visual_acceptance.py` step 09 is the gate that caught this -- it measured the name column against the
-label's own `sizeHint`, went red at `(84, 40)`, and is green again at `PASS ... shown {'~_Bark_C.TGA', ...}`.
-The glyphs are drawn as paths for the reason 10.46 gives the eye and the reset ring, and they join the
-`close`/`float`/`arrow` walk of theme colors at every size `ICON_SIZES` names.
-
-**Evidence.**  Eight cases in `TestMaterialEditorGrid` and three rewritten in `TestMaterialEditor`:
-the edges and the rule measured from a grab; the chip's first ink column and its x against the spin box;
-the row heights and the single name pitch; the header's three columns against every row's; an overflowing
-list whose header gutter, row edges and bar all agree; a texture row whose two doors are marks of the same
-box as its way back, whose name is whole when the row has room and shortened-but-never-clipped at the list's
-own floor, and whose marks stay inside the viewport at both widths; the absent path line with the name
-reachable as item data; and the label ink compared against the header's.  `tests.test_ui_docks` runs 243 cases,
-0 failures, 0 errors, 0 leaked widgets; the whole gate `tests/selftest.py --quiet` runs 986 cases, 0 failures,
-0 errors, 7 skips in 40.8 s with both of its load-witness samples inside the quiet band; 83 files ASCII clean and
-69 Python 3.10 clean.  `tools/visual_acceptance.py --allow-offscreen --only 02,09` on the shipped asset reports every
-step 09 behavior check PASS, including the two map rows' file names and the stored path reachable from its row;
-the five checks it still prints red are the offscreen ones that are red on the unmodified tree too (the square-frame
-check, three pixel baselines measured at 2x the archive's size, and their summary).  The frame case carries its own
-positive control -- the local rule cleared off the widget with `unpolish`/`polish` inside the case -- where the same
-walk finds the black edge again and the viewport sits 2 px inside the area, and where restoring it puts both back.
-The three rewritten cases are the two that read the deleted `name_label` and the one that asked an icon of a widget
-that now paints itself.  The one thing the dock run still prints red is its own clock: 5.6 s against the module's
-5.2 s budget here, where the same suite on the unmodified tree measures 5.4 to 5.7 s on this machine and the eight
-new cases are 0.14 s of it -- the budget is calibrated on a faster host, and nothing was cut or slowed down to buy
-the difference back.  A run of the whole gate while another process was reading the same asset measured 15 failures;
-all 15 were the load witness refusing to sample and the voxel counts of a decode that had not finished, and the quiet
-run above is what the same tree gives when nothing else is running.
-
-**Not claimed.**  The path line's other job -- selecting the text to copy it -- is not replaced: the full name
-is now readable on hover and not harvestable by drag.  The two doors lost their words on screen, which is what
-bought the name its column: a person who has never hovered a mark in this panel has to read a glyph, and the
-glyphs are new, so no older screen in the program teaches them.  A panel narrower than the list's own 357 px
-floor still clips its last column instead of wrapping or shrinking the fixed name column, which is the same
-trade 10.49 made when it fixed `ROW_LABEL_W`; below that floor the texture name keeps `PATH_MIN_W` and cuts
-shorter rather than pushing a mark out.  The pixel baseline for step 09 was not regenerated: it is measured at
-2x this machine's archive on the unmodified tree as well, so a fresh capture here would not be comparable to the
-one that ships.  Nothing outside the panel and its glyphs, this worktree's tests and this ledger changed: no
-container, controller or render path moved.
-
-## 10.53 The wheel scrolls a list; it does not edit the control it passed over
-
-**The ask.**  "When the mouse passes over an input box, the wheel changes the value by mistake.
-Make the input boxes stop responding to the wheel."  Asked of the material panel, and the panel is
-where the wheel has the most to break: its rows are the one long list in the program that you
-scroll past values.  The follow-up was the half the first answer left standing: the value stopped
-moving, but the field under the pointer took the keyboard cursor anyway.
-
-**What a hover was actually doing.**  Measured on the panel at 505x300 with `megaplant_leaves`
-carried by `FakeController(9, materials=2)`, one notch of 120 delivered to the widget under the
-pointer, none of it focused: the Alpha Clip field stepped 0.333 to 0.343, a parameter field
-stepped 1.000 to 1.010, and the Shading Model dropdown moved from index 1 "Megaplant Leaves" to
-index 0 "Standard", which is not one wrong value but the whole parameter list rebuilt under the
-row.  Giving the field focus changed nothing about the answer, and `material_combo` looked inert
-only because it was already sitting on its first entry.  Both defaults come from Qt
-(`QAbstractSpinBox::wheelEvent`, `QComboBox::wheelEvent`) and neither asks whether anyone meant
-it, so scrolling a ten slider model was one careless hover away from rewriting the asset.
-
-**Pass it on, do not swallow it.**  The override is one method and one statement in each of the
-two places: `material_editor._SpinBox` (used by `clip_spin` and by `_make_spin`, so by every
-parameter field and every colour component) and `icons.ThemedComboBox` both take the wheel event
-and call `ignore()` on it.  `ignore()` and not `accept()`, because Qt's rule for this event is
-"call ignore() if you do not handle the wheel event; this ensures that it will be sent to the
-parent widget" -- so the notch the field refuses arrives at the scroll area the field lives in, and
-the list moves the way the person meant.  The combo's half sits on `ThemedComboBox` rather than on
-the panel because that is where `theme.py` says every combo box in the app is built; the cost is
-that the HUD's two dropdowns inherited the rule too, which is the same accident one surface over --
-their card lies on top of the viewport, whose wheel dolly is what the pointer was asking for.
-
-**The cursor is a policy bit, not the event.**  Handing the notch on was only half of it, because
-the focus does not come from `wheelEvent` at all: `Qt.WheelFocus` is 15, which is `Qt.StrongFocus`
-(11) with bit 4 added, and bit 4 is Qt's instruction to move the cursor into the widget when the
-wheel rolls over it.  Measured on this Qt, that is the policy every one of the panel's value
-controls is born with -- `clip_spin` 15, `model_combo` 15, `material_combo` 15 -- so a hover left
-the caret blinking in a number nobody meant to edit even after the number itself went safe.  It is
-not only a caret: `dock_manager` asks `focusWidget()` which panel the user is working in, so the
-same hover moved what `Ctrl+W` closes.  Both classes now declare `Qt.StrongFocus` in their own
-`__init__` (`_SpinBox`, `ThemedComboBox`), which is Tab and the click and nothing else, and
-`HudComboBox` inherits it on the same path (measured 11 where it read 15).
-
-**What the harness can and cannot show.**  What is measurable here is that the control let the
-notch go: the value or index is unchanged, nothing was appended to `change_log`, and
-`isAccepted()` comes back false, which is the condition Qt requires before it walks the event up.
-What is not measurable here is the walk itself.  An event handed to `QApplication.sendEvent` stays
-on the widget it was given -- a filter installed on every widget of the chain
-(`_SpinBox <- QWidget <- QWidget <- QWidget <- QScrollArea <- MaterialEditorTab`) fires on the
-`_SpinBox` alone, and the scrollbar holds its value through notches aimed at a field inside the
-list.  The same is true of the focus: through that path the application's focus widget stayed
-`MaterialEditorTab` while a notch landed on the field, so no synthetic wheel can demonstrate the
-cursor moving in this repository.  PySide6 exposes no way to mark an event spontaneous
-(`QCoreApplication.sendSpontaneousEvent` is not bound), so the list-scrolling half rests on Qt's
-documented behavior and the focus half is gated on the bit Qt reads rather than on a caret
-observed.
-
-**Evidence.**  `TestWheelDoesNotEdit`, four cases in 0.08 s: every number field of the panel
-stepped at by a notch both unfocused and focused, both dropdowns notched, values and indices held,
-no write logged, event unaccepted; the policy of the five controls -- the fixed field, a parameter
-field, the two dropdowns and a fresh `icons.make_combo` -- equal to `Qt.StrongFocus`, with the
-wheel bit named out of `Qt.WheelFocus` and the keyboard half confirmed by an `activateWindow()`
-plus `setFocus()` that still lands the cursor; and the control case, which shows that the same
-delivery does step a plain `QDoubleSpinBox` and does move a plain `QComboBox` -- without it the two
-passing cases would be indistinguishable from a notch that never arrived.  Taking the three
-overrides off in a process only (`_SpinBox` back to `QDoubleSpinBox`, and `ThemedComboBox` back to
-`QComboBox` for both its event and its construction) turns three of the four cases red --
-`0.343 != 0.333`, `True is not false : the dropdown swallowed the notch` and
-`15 != 11 : number field answers focus policy 15` -- while the control case stays green, which is
-the shape a gate should have.  `tests.test_ui_docks` runs 247 cases, 0 failures, 0 errors, 0 leaked
-widgets in 5.8 s; the whole gate `tests/selftest.py --quiet` runs 990 cases, 0 failures, 0 errors,
-7 skips, twice, in 41.3 s and in 42.4 s -- with the load witness above its 1.60 quiet band on three
-of the four samples, so those seconds describe a busy machine rather than a slow tree; 83 files ASCII
-clean and 69 Python 3.10 clean.  `tools/visual_acceptance.py --allow-offscreen --only 02,09` prints
-red on the same five environment checks 10.52 left there (the square-frame check, the three pixel
-baselines measured at 2x this machine's archive, and their summary) and PASS on every behavior check
-of the two steps.
-
-**Not claimed.**  Wheeling a value is gone, not moved behind a modifier: the ways in are now the
-up and down buttons, the arrow keys, typing the number, and the popup.  Someone who used the wheel
-on a field has lost a shortcut, and the panel says so only by not doing what it did before.  The
-HUD's two dropdowns inherited both halves without being asked for, on the `ThemedComboBox` argument
-above.  Neither the viewport's dolly nor the outline's scroll and Ctrl+wheel text size changed, the
-hand-off from a field to its scroll area is quoted from Qt rather than measured here, and the
-focus case gates the policy bit, not an observed cursor, for the reasons just given.  A field you
-click still takes the cursor, as it should: that is the click bit, which this ruling keeps.
-
-## 10.54 A voxel normal is an axis: the sign of an eigenvector is not surface orientation
-
-**The report.**  Pick one leaf node and switch its representation between the mesh and any of its
-voxel LODs and the picture does not blur, it changes colour family.  On asset A, node 11, camera
-focused on that node's own box at 400x300, the mesh's `vertex_normal` foreground averages RGB
-(84, 154, 147) and the voxel's (144, 147, 71): cyan against yellow.  Run both back through the
-channel's own `n * 0.5 + 0.5` and the two mean directions are 113 degrees apart, with a *negative*
-dot product -- on average the voxels point away from the surface the mesh says they lie on.
-`world_normal` shows the same defect at another strength, 55 degrees apart, and the user reported
-both.
-
-**What was ruled out, with the measurement that rules it out.**  Not the octahedral decoder: a
-sweep over the plausible variants (the fold's sign, which corner `(0, 0)` lands on, the divisor at
-`normal_bits = 8`, rounding versus truncation) leaves `decode.octahedron_decode_xy` best on every
-bucket, so the bytes are being read as the builder wrote them.  Not the order of voxels inside a
-brick: re-sorting the stored cells under each of the 48 signed bit-field permutations keeps identity
-ahead of the best alternative by a factor of four on `frac |dot| > 0.9`.  Not a global axis
-permutation either, and not the occupancy exposure axis as a replacement normal, which agrees with
-the mesh 0.15 of the time.  Not per-face box normals as a fallback: the expansion shares eight
-corners per voxel across twelve triangles, so a face normal costs 24 vertices per voxel in the
-hardware path, and the compute path stores exactly one normal per voxel record and cannot express one
-per face at all.
-
-**Where it actually was.**  In the builder, and it is a fact about the format rather than a bug in
-these bytes.  `Builder/Representation.cpp` 543-580 calls `lerpAttributes`, which writes the true
-interpolated mesh normal, and then, `if (settings.voxelNDF)`, overwrites it with the principal axis
-returned by `sampledVoxel.ndf.fitIsotropic` and moves the anisotropy into `color.a`.
-`SGGX::fitIsotropic` reduces the area weighted normal second moment tensor to its most isotropic
-eigen pair and hands back the leftover axis -- and an eigenvector is defined only up to sign, so what
-is stored is an axis with a solver's sign attached, not a direction.  `voxel_ndf` is 1 in all four
-shipped assets.  Measured offline against the mesh normals the voxels were built from, on the voxels
-whose anisotropy byte says the axis is trustworthy: 0.58 of them point along the surface normal and
-0.36 against it, while two neighbouring voxels agree with each other 0.855 to 0.862 of the time.  The
-field is smooth, deterministic, and orientation free.  The viewer read that sign as orientation, so
-roughly a third of every voxel leaf rendered in the opposite hemisphere from the same leaf drawn as a
-mesh -- in coherent patches, which is why it looked like a different material rather than like noise.
-
-**The rule.**  A voxel draw's vertex normal is an axis, so it is turned toward the eye whatever the
-material's double sided flag says, and because that turn is part of decoding the attribute rather
-than a display choice, the attribute channels show the turned value too.  One new `DrawParams` slot
-carries it: slot 30, `axis_normal`, written from `geo.is_voxel` at the single production pack site
-and read by `shade_fragment()`.  The mesh path is untouched -- with `axis_normal` 0, `vertex_normal`
-still shows the stored sign, which is the entire point of that channel: a bad normal bake has to look
-different from a double sided material.  `docs/FORMAT.md` section 5.1 now states the format fact,
-including the part of it this viewer cannot fix.
-
-**Where the door is.**  `shade_fragment()` in `common.wgsl` is the only place a channel colour is
-produced, and every shader file is prefixed with `common.wgsl` at load time, so one condition covers
-the mesh, the hardware voxels and the compute voxels.  The compute backend needs a second half: it encodes
-its precomputed flip decision by passing plus or minus `nref` as `view_dir`, and the code that
-classifies the footprint was gated on `two_sided` alone, so an axis draw with a single sided material
-arrived at `shade_fragment()` already holding the wrong sign for the pixel it covered.  Naming the
-slot in the struct rather than reusing `pad0` is deliberate: `geometry.py` and `common.wgsl` are the
-two halves of one ABI and both have to read.
-
-**Evidence.**  A/B in one session, same camera, same node, only `axis_normal` changed.
-`vertex_normal`: mean angle to the mesh 105.9 degrees falling to 27.2, mean dot from -0.18 to -0.39
-before against +0.86 to +0.91 after.  `world_normal`: 52.7 to 17.6.  Per LOD, six voxel levels
-against the mesh: 24.9 to 31.2 degrees and 15.9 to 20.1 degrees, every one in the mesh's own colour
-family instead of the opposite one.  The two voxel backends are pixel identical over every overlapping
-foreground pixel of all twelve voxel images, mean absolute RGB difference 0.0 and identical fraction
-1.000, which is the check the paragraph above exists to pass.  `tests/selftest.py` answers 994 pass,
-0 fail, 0 error, 7 skip in 41.87 s against the 992 the branch had before the two cases below.
-
-**The gate.**  Two cases, one per half of the rule.  `test_render_voxel.VoxelAxisNormalTest` pins
-the word: `pack_draw_params(..., axis_normal=1)` sets slot 30 and defaults to
-0 so a caller that forgets the argument cannot turn a part's own normals around.  Slot 31 was padding
-here and is `color_a_data` since 10.63, so this case also checks that the two flags stay separate
-words.
-`test_render_channels.MaterialReadingTest.test_voxel_normal_ignores_the_double_sided_flag` pins the
-pixels: a fixture whose stored normal points away from the eye reads as -Z on a mesh with a single
-sided material, which is the control that keeps `vertex_normal` able to show a bad bake, and as +Z on
-the same fixture shaped as voxels with either material setting, which is the axis rule.  Both rows
-also check the other two lanes stay at their half value, so a turn written into the wrong axis cannot
-pass.  Reverting the one pack site to `axis_normal=0` turns the pixel case red on its second assert
-with "the voxel kept an axis sign it cannot know the meaning of" while the slot case stays green,
-which is the split a gate should have: the ABI test does not know what the flag is for, and the pixel
-test does not care how it is carried.
-
-**Not claimed.**  The residual is not closed and most of it is not a viewer defect.  The mean angle
-numbers above are an aggregate over a whole image and they flatter the result: measured per pixel,
-where both representations cover the same sample, `vertex_normal` still differed from the mesh by a
-median of 87.9 degrees after this ruling, and the 25 degree figure that was written here first was an
-artefact of averaging colours before taking the angle.  The per pixel measurement is what found 10.56.
-About 0.45 of voxels carry a degenerate NDF axis that lies systematically *in* the surface plane -- their
-anisotropy byte averages 0.129 absolute dot against the surface, far under the 0.5 a random direction
-would average -- and no byte in the record recovers their normal, so a voxel view of the normal
-channels keeps that gap against a mesh view for as long as `voxel_ndf` is on.  Also not claimed:
-`axis_normal` is set from `geo.is_voxel` rather than read from `voxel_ndf`.  An asset built with the
-setting off stores the interpolated mesh normal, for which the forced turn is wrong in the attribute
-channels; the flag stays unconditional because every shipped asset has the setting on and honouring
-it would cross four layers (`core/model.Geometry`, `render/geometry.GpuGeometry`, the pack site, and
-the header) for a configuration no file on disk exercises.  Recorded here so the next person finds
-the assumption instead of rediscovering it.  And the voxel boxes still shade with one axis shared over
-eight corners rather than a flat normal per face, so a leaf reads as a blurred box; that is a look
-question this ruling does not touch.
-
-## 10.55 The acceptance tool reports its own tree: a menu id, a parked dock, a no-op switch, a popup that ate the next one, and a 60 s ceiling it had talked itself out of
-
-**The ask.**  "Fix the errors `tools/visual_acceptance.py` produces."  On this tree the tool ran a
-real window, wrote its sixty pictures, and came back with ten failed checks and exit 6 (57.4 s);
-under a 55 s guard it also cut step 10 and exited 5.  Nothing raised: `errors` stayed empty, so every
-one of those tens was a claim the tool makes about the product that the product no longer agrees
-with, or a claim the tool makes about itself that the tool does not keep.  Four of the six kinds were
-measurement bugs in the tool, one was a rule the product had moved without writing down, and the last
-was the clock -- which turned out to be spent half in the tool's waits and half in the outliner's
-selection plumbing.
-
-**The menu never had the item it was looking for.**  `channel_action` matched `QAction.text()`
-against the controller's channel id -- `world_normal` against the entry a person reads, which 10.46
-made `World Normal`.  It found nothing, for any of the nine channels, on any asset.  The damage is
-wider than the red line: `apply_channel` treats that miss as "this menu does not offer it" and falls
-through to `tab.set_channel`, so the channel *did* become active, the *next* check (`06 every
-captured channel became the active one`) passed, and the one check whose whole subject is that a
-person can switch channels from Render had exercised the menu zero times out of nine.  The id is
-looked up on `QAction.data()` now, which is where 10.46 says the product keeps it
-(`theme.option_label` is a one way map, "never a map back"), with the painted text as a fallback for
-an action built without data; the fallback label is asked of `theme` rather than spelled out here, so
-a fourth capitalisation change cannot reopen the hole.  9 of 9 switch through the menu, and
-`menu_checked` is a real observation instead of a permanent False.
-
-**A tabified dock is not a dock on screen.**  Ruling 10.44's floor is measured on "the panel a person
-can see", which `_arrangement_facts` filtered with `isVisible()`.  That filter does not filter: in
-`tabs` mode the material editor behind the outliner answers True at `[-777, -1201, 277, 701]`,
-because Qt parks a hidden dock group window off the coordinates instead of hiding the panel.
-`MIN_COLUMN_W` was therefore being demanded of a rectangle outside the window, and step 02's floor
-check was red on an arrangement that was correct.  Each panel now carries a second answer, `seen` --
-`isVisible()` and `_rect_on_desktop` -- and only `seen` panels are measured.  `visible` stays in the
-manifest untouched, because what Qt said is evidence too.
-
-**A switch to what is already showing draws nothing, by design.**  `set_channel` marks the frame
-dirty only when the name changed, and with the idle stop in force an undirty tab draws nothing at
-all; `ensure_frame`'s forced `step(1)` runs the same tick body, so it does not draw either.  The
-first channel of `available_channels()` is the channel the session is already showing, so the loop's
-first entry had `new_frames == 0` for the same reason the other eight did not: nothing was asked of
-the renderer.  The entry now records `already_active`, taken before the switch, and the check fails
-on a switch that *changed* something and drew nothing -- a dead channel -- rather than on the no-op
-that opens the list.
-
-**One popup's teardown closes the next one.**  `close_menu` hid a menu and settled 80 ms; Qt posts
-the override window's teardown, and a `popup()` issued before that lands is dismissed by it.  Which
-menu lost depended on what else the machine was doing: step 11's grabbability check passed on one
-pass and failed on the next with `View` reporting `visible: false`, and the detail named only the
-four menus it had opened, not the one it lost.  `open_menu` now waits on `menu.isVisible()` and
-`close_menu` waits for `QApplication.activePopupWidget()` to drain, both through the bounded
-`wait_for` -- zero cost when the state already holds -- and the failure detail names the menu that
-was hidden when grabbed.  The Channel submenu and the Render menu, which had been hiding themselves
-inline, go through `close_menu` like the rest.
-
-**The frame's split had moved and nobody had written it down.**  `95f487d` replaced 10.44's "the
-frame asks for its own height" with `VIEWPORT_RATIO = 1.7` times the column, moved `LAYOUT_VERSION`
-to 3, and re-pinned `tests/test_ui_docks.py` -- without a ruling, and without the tool, which kept
-demanding a square and reported an `805x738` frame against a 738 px ask as a defect.  That check is
-now `02 the frame takes its share of the width from the column`: the same column width the floor
-check reads, multiplied by the `VIEWPORT_RATIO` the *product* exports, with the same 24 px of slack
-(`FRAME_RATIO_TOLERANCE_PX`) that replaces the square's, and the column-at-its-floor case accepted as
-the ruling's own clamp rather than as a miss.  Nothing in `atreeviewer/` moved *for the split*: the
-1.7 ratio is what ships, so the ledger and the tool were corrected to it, and 10.44's paragraph now
-points here.  One product file did move for the clock, and that is its own paragraph below.
-
-**The 60 s ceiling was never lifted, and the tool went back under it.**  The user's standing rule for
-a process a person waits on is 60 s (10.8 states it for the self test), and 10.45 read it as binding
-only on the test harness, not on `tools/visual_acceptance.py`, because that program is a separate run
-with sixty pictures in it.  It lifted `DEFAULT_BUDGET_S` from 55.0 to 65.0 to cover four passes of
-55.5-60.0 s.  That reading is withdrawn: a number chosen above the ceiling is not a guard, it is the
-absence of one, so 65.0 is reverted and the run had to get genuinely shorter rather than be allowed
-to get longer.  Two things paid for it.  The first is in the tool: `ensure_frame` polled 350 ms for a
-frame and then, when the pump had stopped for idleness -- the normal state between two things asked
-of the renderer -- paid `step` and 150 ms more; thirty-one calls, most of them in a row in step 06.
-A stopped pump is not a slow pump, so the wait is skipped when `tab.is_idle()` says so and the forced
-tick is the door: 57.4 s to 53.0 s.  The second is in the product, and it is the bigger half.
-
-**A bulk pick announced itself once per row.**  `set_selected_rows` looped `QItemSelectionModel.select`
-over the rows it was given, and each `select` fires `selectionChanged`, so every row of a bulk
-selection re-ran `_on_selection_changed`: a full `selectedRows()` scan of the half-built selection, a
-`set_selection` mirror to the session, and the window's forward.  Profiling step 03 on this tree put
-12.1 s of its 17.0 s inside `set_selected_rows` -- six calls, 300 `select`s, 1309 `selectedRows()`
-reads costing 10.8 s, because 2651570 model `parent()` calls went through them.  Ctrl+A at the 256-row
-ceiling and an Alt+click subtree were each worth 6 s on their own, which is a panel that stops
-answering for the length of the gesture that asked for it.  The rebuild path (`refresh`) already had
-the answer: hold `_syncing` while it puts rows back and announce the settled selection once.
-`set_selected_rows` does the same now, saving and restoring the flag so a nested call cannot clear an
-outer one, and pushes to session before it emits -- the two things `_on_selection_changed` was doing
-256 times, done once.  Intermediate "nothing selected yet" announcements go with the change, and
-nothing in the shipped behaviour depends on them: the selection a person sees at the end of a bulk
-pick is the same set, and 10.42's point that a stray click must not clear the frame is served better
-by not announcing a selection that is still half empty.
-
-**The five archived pictures were stale in two different ways.**  Four failed on size alone: the 1.7
-split widened the frame, so `02_hierarchy_outliner` came back 830x1174 against 949x1174, both
-viewport shots 1409x1239 against 1290x1239, and `09_material_editor` 767x1239 against 805x1239 --
-10.52 and 10.53 both recorded the size errors and left them, on the argument that a capture taken
-here would not be comparable to the one that ships.  The fifth, `01_empty_viewport`, matched at
-2240x1239 and drifted 0.309 per cent of its pixels against a 0.200 per cent allowance, and the drift
-is one rectangle: x 2009-2229, y 11-192, the HUD card in the top right, whose frame-time row the
-comparer already excludes and whose labels 10.46 rewrote.  Both halves are the archive remembering a
-rule the tree no longer has, so the subset was re-archived with `--update-baseline`, which is the
-only door that touches it.
-
-**Evidence.**  `tools/visual_acceptance.py` at its defaults on a visible desktop at scale 1.75, six
-passes in a row: 60 shots, 0 failed, 0 blocked, 0 steps missing, 101 checks, 0 failed, `errors` empty,
-exit 0 every time, and 46.3, 46.3, 46.6, 46.8, 47.3 and 47.5 s against the 55.0 s guard -- 12.5 to
-13.7 s inside the user's 60 s.  The baseline summary on the tree the archive came from: 5 compared,
-0 drifted, 0 errors.
-`tools/check_ascii.py` clean over 83 files and `tools/check_py310.py` clean over 69.  A product file
-did move this time, so the gate is the whole suite and not the two files that cite the contract:
-`tests/selftest.py` 992 pass, 0 fail, 0 error, 7 skip (0 blocked) on both of its passes, in 40.6 s and
-43.2 s of the 50 s guard, with `tests.test_static_rules` and `tests.test_ui_docks` in it -- 300 cases
-in 6.6 s run on their own for the contract citations.  Per step, same machine, same window: step
-03 went from 17.0 s to 10.4 s of the run and is no longer the heaviest thing in it -- step 10's
-layouts at 7.0 s and step 03 are the top two of a 44.2 s sum inside a 46.2 s wall.
-
-**Not claimed.**  The 55.0 s guard is this desktop's number, quoted with the six samples that produced
-it; a machine that renders the layout sweep slower will report `EXIT_BUDGET` on a run that lost
-nothing, which is the property 10.45 and 10.31 both record and the reason the passes are listed
-instead of averaged.  One pass under the profiler reported `04 the menu opens at the row it belongs to`
-as failed; six uninstrumented passes and the timed run above did not reproduce it, so it stays in the
-ledger as a sampling artefact of the profiler's own delay rather than as a resolved flake.
-The batched announcement is a claim about the *settled* selection, not about the
-gesture: a drag that rubber-bands across rows still arrives as Qt's single range change, and a person
-who watches the session watch the selection would see one answer instead of a count-up.  Nothing in
-`atreeviewer/` was measured for that here beyond the suites above, so if a later ruling wants the
-intermediate values published, it has to add them back deliberately rather than find them missing.
-`06 every captured channel became the active one` passing next to a red menu check
-is the reason 10.46's "a test that reads a label the product no longer writes" warning is in the
-ledger twice: a fallback that quietly succeeds is worse than a door that fails loudly, and this tool
-had one.  The no-op channel still draws nothing -- its picture is of the channel that was already on
-screen, which is the same pixels, so the shot is honest and the frame counter for it is not a claim.
-A dock parked off screen is still reported `visible`, so a reader who wants Qt's answer and not this
-tool's still has it.  The popup drains are bounded at 400 ms, so a Qt that keeps an override window
-alive past `hide()` now costs the full bound instead of a flat 80 ms -- slower, not wrong.  And the
-re-archived baselines are this machine's device pixel ratio, exactly as 10.52 said: they compare
-against runs taken here, not against a laptop at 1.0.
-## 10.56 A voxel's color.a is the anisotropy byte, so it cannot be the opacity too
-
-**The report.**  After 10.54 was merged, the answer to "the normals still disagree" was measured per
-pixel rather than as a mean colour, and that change of method is what found this.  Node 11 of asset A
-at 900x700, its mesh representation 28 against its coarsest voxel level, comparing only the samples both
-representations cover: `vertex_normal` differed by a median of 87.9 degrees, and `world_normal` by a
-median of 89.5 with 2.3 percent of its pixels inside 20.  The number that localised it was not an
-angle.  The mesh covered 10302 pixels in both channels; the voxel covered 9552 in `vertex_normal` and
-5765 in `world_normal`.  One representation, one surface, two different coverages, and the smaller one
-was the channel that is a *material* channel.
-
-**What was ruled out.**  The axis sign, because 10.54 fixed it and the checkout being measured already
-contained the fix.  A bad octahedral decode, because the mesh's own stored normals are unit length and
-average +0.991 absolute dot against smooth geometric normals computed from its triangles, with none
-pointing the wrong way.  A transform disagreement between the two representations, because a rotation
-survives folding the sign out and the folded median was 32.8 degrees with 46.7 percent inside 20 --
-nearly half the surface already agreed, so no global frame was wrong.  A degenerate NDF axis explained
-the tail and could not explain a coverage difference: nothing about which axis a voxel stores decides
-how many pixels it paints.
-
-**Where it actually was.**  `shade_fragment()` took its vertex opacity from `v.color.a` whenever the
-draw had colours, which is right for a mesh and wrong for a voxel.  `docs/FORMAT.md` section 5 had
-already said so: "The alpha channel of a voxel color carries the NDF anisotropy or the coverage, not
-opacity, so the viewer's own opacity comes from the material editor instead."  The discard that reads
-that alpha sits behind `is_material_channel()`, and `CH_WORLD_NORMAL` is 9 while `CH_BASE_COLOR` is 8,
-so the material channels clip and the attribute channels do not.  That is the entire coverage gap, and
-it was throwing away the good data: asset A's 1572873 voxel attribute records have anisotropy percentiles
-0.094, 0.329 and 0.796 at the quartiles against a `DEFAULT_ALPHA_CLIP` of 0.333, so 50.3 percent of the
-bytes fall under the threshold, and restricted to the voxels that lie within 2.5 voxel widths of a mesh
-vertex -- the shell a camera actually sees -- the median is 0.116, so most of what is visible was being
-discarded.  The bias is the worse half.  A *low* anisotropy is the isotropic case, where the stored axis
-really is the surface normal (mean absolute dot 0.9865 for the records below 0.10), while a high one is
-the degenerate case whose axis lies in the surface plane (0.0764 above 0.85).  Clipping on that byte
-removes the trustworthy normals first and keeps the useless ones.
-
-**The rule.**  A voxel draw says so through `DrawParams.color_a_data` -- a flag called
-`attribute_alpha` when this section was written, one of three codes since 10.63 -- and
-`shade_fragment()` leaves vertex alpha at 1.0 for it.  A mesh keeps reading `color.a` as opacity, because that is what the material
-editor's opacity and `alpha_clip` are for and the control row in the gate is what keeps it that way.  The
-flag rides in slot 31, which was padding; `axis_normal` stays in slot 30 and the two are separate words
-because they describe different bytes and a future asset could carry one without the other.
-
-**Evidence.**  Same asset, same node, same camera, only that lane's value changed.  `world_normal` voxel
-coverage 5765 to 9552 pixels, which is exactly the `vertex_normal` coverage, so the channel difference is
-gone.  Median angle 89.5 to 37.2 degrees, inside 20 degrees 2.3 to 46.4 percent.  The folded statistic for
-`world_normal` becomes identical to `vertex_normal`'s to the tenth of a degree -- median 32.8, p90 89.6,
-46.7 percent inside 20 -- which is the property worth having: the two normal channels now disagree with
-the mesh by the same amount, so what is left is one fact about the asset instead of two separate viewer
-defects.  `tests/selftest.py` answers 996 pass, 0 fail, 0 error, 7 skip in 41.95 s against the 994 the
-branch had, inside the 50 s budget.
-
-**The gate.**  Two cases, one per half, split the way 10.54 splits its own.
-`test_render_voxel.VoxelAxisNormalTest.test_color_a_data_lands_in_the_slot_the_shader_reads` pins the
-ABI: slot 31 tracks the argument, defaults to 0, stays separate from slot 30, and the record stays 32
-words.  `test_render_channels.MaterialReadingTest.test_voxel_anisotropy_byte_is_not_opacity` pins the
-pixels and carries the control: a voxel fixture whose color.a is 0.05 still paints `world_normal`, while a
-mesh fixture whose color.a is 0.05 paints nothing.  Setting the pack site back to a lane that means
-opacity fails the pixel case with "the anisotropy byte was used as opacity" and leaves the slot case
-green; deleting the lane test from the shader's `select` altogether fails the mesh control instead.
-
-**Not claimed.**  The folded 32.8 degree median is not closed and most of it is not a viewer defect.  It
-is the two facts 10.54 recorded, now measured honestly instead of averaged away.  About 0.40 of the
-visible shell carries a degenerate axis that lies in the surface plane, so a stem's box is shaded with the
-stem's direction and reads close to 90 degrees from the mesh's radial normals; closing that needs a
-per-face normal, and the boxes do not have one -- eight vertices share a single normal, and
-`voxel_compute.wgsl:46-50` states as design that a footprint is shaded from one normal and one colour.
-The rest is that `vertex_normal` shows a voxel axis turned toward the eye while a mesh shows its stored
-normal untouched, so a back-facing part is 180 degrees away by construction.  Also not claimed there:
-`attribute_alpha` was set from `geo.is_voxel` rather than from anything the header says about the color
-stream, for the four layer reason 10.54 already records about `voxel_ndf`.  10.63 read the header, and the byte's own
-reading -- which end of it is a normal and which is a plane -- is `docs/FORMAT.md` 5.1's, measured by 10.64
-and corrected there by 10.65.
-
-## 10.57 A degenerate axis is shown by the face of the box that stands for it
-
-**The report.**  10.56 closed the coverage half of the complaint and named the rest as the asset's, in
-its own "Not claimed": about 0.40 of the visible shell carries an axis that lies in the surface plane,
-"and closing that needs a per-face normal, and the boxes do not have one".  That sentence was wrong about
-the boxes.  They have six faces, drawn as twelve triangles whose normals are already pinned per corner --
-`build_box_vertices` writes (0,0,1) into the +z quad -- and `voxel.wgsl` ignored them by forwarding the
-record's axis to all eight corners.  What a box lacks is not a face normal, it is a way for a fragment to
-find out which face it is on.  The design change was therefore taken up rather than deferred again.
-
-**What decides the case, per voxel.**  Two facts from 10.54 and from `docs/FORMAT.md` section 5:
-`color.a` *is* the stored NDF anisotropy, and it predicts how far the stored axis is from the surface.
-Calibrated on the shipped asset against the mesh normals the voxels were built from -- representation 1 of node
-11, 10693 voxels, each matched to the mesh vertices within 1.6 times the voxel size, 0.99 of them matched
--- the axis scores a median of 6.4 degrees (p90 19.9) where `color.a` is below 0.30 and 80.0 degrees (p90
-85.4) where it is at or above, while the box face scores 31.6 degrees (p90 62.9) in every bucket.  So the
-byte decides which normal is worth showing, and it is present in the record rather than invented by the
-viewer.  The crossover sits at `NDF_ISOTROPIC` in `common.wgsl`, in the middle of the measured transition.
-That is the entire mechanism: **below 0.30 the record's axis, at or above it the face under the
-fragment** -- and the face is the better normal precisely in the half of the data where the stored one is
-useless, which is what turns the bimodal histogram of 10.54 into one population.  `docs/FORMAT.md`
-section 5.3 records the same rule for a reader of the format.
-
-**How a fragment names its face.**  Two rejected routes first, because both look free.  Deriving the sign
-triple of the provoking corner from `@builtin(vertex_index)` is exact at the vertex stage -- a readout of
-`vindex % 8` over a whole canopy returned only {0, 4}, the two corners whose three incident faces are the
-visible ones -- but a `vec3` varying carrying it reaches the fragment stage interpolated, and an
-interpolated corner sign is meaningless: 10017 distinct colours on a still frame and about half the pixels
-with no component at |1|.  Screen space derivatives of `v.world` mix the two halves of a pixel quad, which
-for a leaf a few pixels wide yields a different plane per quad.  What is left is exact and cheap: the
-voxel's own centre.  `geometry.build_vertex_block` copies it into `uv1.xyz` of all eight corners (the
-compute record's `uv1.xy` and `uv2.x`, because uv slots there are vec2 pairs), so the interpolated value is
-constant across the box rather than a value that has to survive interpolation, and the fragment projects
-`world - center` on the three columns of `Draw.transform` to
-recover the representation space coordinates of the point it is shading.  A box face is where one of those
-coordinates is at half the edge length and the other two are within it, so **the face is the axis of
-largest magnitude and its sign is that coordinate's sign**.  `pack_voxel_records` mirrors the packing into
-`uv1.xyz` of the compute records.  Nothing is added to the layout and nothing dead is left: the earlier
-`box_corner` varying is gone from `Varyings`, from both fragment entry points and from the compute
-records, and the centre rides in slots a voxel representation cannot otherwise use because its decoded `uv_sets`
-is empty, which is also what keeps the uv display channels unaffected.
-
-**The same rule on both sides, and what that costs.**  `slab_hit` already returns the axis a ray entered
-through, and entering a slab along an axis means that axis' coordinate is at its limit there -- so the
-rasterizer's argmax and the compute's slab entry agree by construction rather than by mirroring, which is
-why one `NDF_ISOTROPIC` governs both.  `Rec.faces` additionally carries the colours of the three faces a
-footprint's box can be entered through -- the CPU expansion lights exactly -x, -y and +z, and 10.54 showed
-the axis sign carries nothing, so all six are as correct -- and `cs_raster` picks among them per cell by
-the entry axis instead of per footprint in `setup_voxel`.  A full six face expansion was built and
-measured first (24 corners, twelve quads, one flat normal each) and is not what is committed: on the dense
-canopy it widened the dual backend difference and bought no accuracy the centre rule does not already have.
-The three channels that draw a normal are unchanged in meaning: `normal_flip` still turns a mesh normal,
-and `double_sided` still folds one toward the eye, while neither touches a voxel axis (10.54) or a box face
-(whose outward sign is exact and whose flip is already keyed into `Mat.normal_flip.x`).  So the rule moves
-voxels from "a mesh normal" to "a box normal", and the two flag tests were updated rather than relaxed: an
-isotropic (color.a = 0) voxel still ignores both flags, and the degenerate one still shows the face.
-
-**Evidence.**  Node 11 of asset A at 900x700, its mesh representation 28 against every voxel level, comparing only
-samples both representations cover, raw and folded the way `seam_metrics.angle_stats` reports them:
-
-| level | raw median | inside 20 deg | folded median | folded inside 20 |
+这是一个桌面端步骤，记录在这里，而不是在 stub 平台上悄悄完成。
+## 10.39 空视口会回应鼠标：`drive_camera` 的门禁与路由探针锁存
+
+用户的第二份报告："在尚未加载任何模型时，用户无法拖动可视化窗口来改变背景颜色"。
+10.38 里背景*就是*一条世界射线，因此资产到来之前，拖动是看到天空的唯一方式 --
+而拖动失效了。
+
+故障的两半都不在鼠标路径上。Qt 照常投递按下、移动与释放，`ViewportTab.orbit` 也
+到得了。问题出在两个入口之间的约定对不上：
+
+- `HeadlessController.drive_camera` 开头就是一道资源守卫，所以会话里没有资产时，
+  每个相机动词都抛出 `no asset loaded`。10.22 把空会话定义为可渲染状态，10.20 要
+  求它的帧就是那个渐变；渐变由会话的相机产生，拿资产给相机设关卡，跟 10.22 已经
+  记下的那类错误同源。
+- `ViewportTab._resolve_camera_path` 只在第一次拖动时问一次会话，并把答案**锁存
+  ** 。一次抛出就算作 `"local"`：这个标签从此一直驱动自己那只一次性的
+  `FallbackOrbitCamera`。指针什么都移动不了，缘由正在这里 -- 标签驱动的那只相机
+  没有任何渲染器读取 -- 而且资产加载之后它还会接着这样。
+
+裁定：`drive_camera` 取用帧守卫（`require_frame_session`）而不是资源守卫；只有按
+几何放置相机的动词才会在没有资产时拒绝 -- 没有可取景内容的 `fit`，还有那些因
+10.22 所述理由继续拒绝的数据动词。路由探针上的一次拒绝只是延迟，不是定论：探针会
+在 `CAMERA_PROBE_RETRY_SECONDS`（1 s）之内回答 `"local"`，并再次询问会话，所以锁
+存不会比造成它的条件持续更久。一次拒绝和其他命令的拒绝一样，把原因写进
+`_switch_error`；探针一旦成功就清掉这条原因。于是解码期间退回本地的拖动，不会在
+会话开始应答之后还把原因留在状态行上。
+
+`tests/test_ui_app.TestEmptySessionCameraDrag` 为这一切设下门禁：经
+`ViewportTab.eventFilter` 注入一次合成的按下-拖动-释放，会带动**会话**相机（控制
+器什么都没加载，yaw、pitch 与 revision 照样变化），缩放与平移同理；`fit` 仍然拒
+绝； `focus` -- 它本来就只会用默认盒子回应空会话 -- 继续工作。控制器拒绝过一次之
+后仍要重新询问，不能把一次回答当成永久结论。
+
+
+## 10.40 渐变加上了抖动：五十个字节台阶撑不起一片天空
+
+用户的第三份报告："背景有明显的颜色条带，用抖动把它们去掉"。条带之所以显眼，正是
+10.38 造成的。逐像素的海拔渐变在几何上没错，可把正确的几何量化到 8 bit 目标上，
+得到的就是一张逐级跳变的图：天空到地面跨 145 个红色字节，而一个 800 行视口的一列
+只经过其中约五十个，于是每条边界都是一条横穿窗口的直线。
+
+本裁定之前，空帧上的实测取 1280x800 的启动尺寸与全新渲染器画出的单位姿态。结果：
+**14 行在全部 1280 列上保持一个平坦颜色**，最差行的众数占比是 1.000，单个字节沿
+一列向下能存活 **19 行**，整帧共含 **276 种不同颜色**。换上实际拖动得到的相机，
+同样的统计更糟 -- 最长游程 22 到 27 行，平均游程 14.3，一列有 39 到 56 个不同
+值，154 种不同颜色，6 对相邻行在全部宽度上字节相同。CPU 模型精确复现了画出来的数
+字，所以这是渐变自身的量化，不是着色器缺陷，也不是压缩伪影。
+
+裁定：`background.wgsl` 往混合颜色里加入一个**交错梯度噪声**偏移；
+`atreeviewer/render/background.py` 用 `dither_offsets()` 和 `expected_bytes()`
+携带完全相同的配方。此后每个消费者都以这份配方为评分基准 -- 消费者有 CLI 的
+`_frame_stats`、`tests/harness.py` 的行中位数与前景掩码、
+`tools/visual_acceptance.py` 的条带预期、`cli/_stub_renderer.py` 的占位渐变，还
+有 `_expected_gradient_frame`。10.35 定下的单一真值源规则依然成立：着色器与模型
+两两等价，`RenderChannelTest.test_the_dither_constants_match_the_shader_source`
+又从两个方向锁定 `IGN_A`、`IGN_B`、`IGN_SCALE` 与 `DITHER_STEP`，让二者无法漂移
+分离。
+
+这份方案里有四点属于裁定本身，不是实现细节：
+
+- **幅度恰为一个 8 bit 阶跃**（`DITHER_STEP = 1.0`，偏移落在 `[-0.5, 0.5)` 字节
+  之内），同一个偏移加在全部三个通道上。两个阶跃会打破
+  `test_background_gradient_endpoints` 中"中心列每行单调 +1"的断言，而这个测试没
+  改过也照样通过；按通道加噪声闪动的是色相，不是亮度。
+- **偏移在显示参考空间中、`finalize` 之前加入。** 附件是 sRGB 时
+  `finalize(c, srgb_target)` 才做线性化，所以在那之后加入的偏移会由传输函数缩
+  放，到暗端就不再是一个字节。
+- **噪声只取决于像素本身。** 没有帧计数器，没有种子，没有与时间相关的 uniform，
+  结构门禁还断言着色器唯一的调用点传入 `in.position.xy`。时域抖动在静止图像上看
+  起来会更好，但会让本契约中的每一次帧比较、签名与基线失效。选 IGN 而不是蓝噪声
+  纹理，理由同上，再叠上 10.20 的开销规则：背景 pass 不绑定新资源，也不按帧写
+  入。
+- **抖动无偏，所以已公布的数字没有移动。** 行中位数、端点与 `mean_rgb` 同抖动前
+  的取值逐字节相同（`top_row_rgb [115, 128, 139]`、
+  `bottom_row_rgb [63, 80, 96]`、`mean_rgb [88, 102, 116]`、`coverage 0.0`）。改
+  变的是帧签名 -- 从 `42d84fb247750389` 到 `a69f61e1ea53226d` -- 还有
+  `max_background_deviation`，后者从 0 变为 1。
+
+CPU 模型与着色器并非逐位精确，容差维持原样：1280x800 帧的 3,072,000 个通道样本
+中，96.9% 完全精确，96,672 个（3.1%）相差一个阶跃，只有一个样本相差两个 -- 出自
+`fract` 内部的 f32 舍入加上 sRGB 往返。800x500 下分布相同，也是 96.9 / 3.1，同样
+只有一个相差二的样本。`LSB_TOLERANCE = 2` 在抖动之前就覆盖这一点，抖动之后仍然覆
+盖，所以没有门禁为迁就噪声放宽。唯一不得不改的断言是
+`test_the_empty_frame_measures_nothing_drawn`，原先它断言
+`max_background_deviation == 0`；现在改成对照 `tests/test_cli_empty_session.py`
+中的 `DITHER_DEVIATION = 1`。这个名字说明残差来自抖动自身的阶跃，而不是放宽后的
+容差。
+
+`EmptyViewportFrameTest.test_the_empty_ramp_is_dithered_and_repeats` 就是这道校
+验关卡。它把启动帧渲染两次，要求两次读取**逐字节相同**（确定性断言），要求整帧落
+在模型抖动图的 `LSB_TOLERANCE` 之内，再要求**没有纯色行**、最差行众数占比低于
+0.99、平坦游程不长于模型游程加一。给出这些判定的辅助函数是 `_banding_stats`，它
+逐行用 `np.unique` 而非 24 bit 的 `bincount` 做直方图：第一版曾让快速档耗时 20
+s，触发 50 s 的超时阈值。这条用例自带能切实拦住问题的证明，一如 10.35 的要求：同
+一个用例里还要对照未经抖动的模型实测同一帧，未抖动的画面必须仍然显出条带，否则这
+些数字毫无意义。抖动后的结果是 0 条纯色行，最差众数占比 0.905，最长游程 10 行，
+320 种不同颜色 -- 14 降到 0，19 降到 10，276 升到 320。
+
+`tools/visual_acceptance.py --allow-offscreen --only 01` 从另一侧给同一个窗口评
+分，在全部三种尺寸下仍然通过：对照抖动图最差 1 LSB，在容差 12 之内；采样行均值是
+[115, 127, 138]、[87, 102, 115] 与 [64, 80, 96]，各行相距 46.7 级，阈值则是
+`GRADIENT_MIN_SPAN = 24`。跨度从 47.33 移到 46.7，因为采样行均值现在取自一幅带噪
+声的图；变动只有十分之一个级别，也是抖动改动动过的唯一一个验收数字。
+
+本裁定在像素档案上还缺的东西，和 10.38 与 10.39 缺的一样：
+`01_empty_viewport.png` 与 `02_viewport_after_load.png` 存的仍是作废的字节，需要
+一次桌面端的 `--update-baseline --baseline-subset 01,02` 运行，而 10.23 禁止给离
+屏结果出具确认。
+
+## 10.41 材质编辑器编辑材质：两个 Megaplant 模型、一个 Load Material 入口、十四个通道
+
+用户要求三件事：完整实现 `Megaplant_Leaves` 与 `Megaplant_Trunk`，以及它们携带的
+每一个材质参数；删掉 Save Preset 与 Load Preset 按钮，换成一个读取 `.T3D` 材质实
+例的 `Load Material` 按钮；把可视化重写成两组通道 -- 顶点侧一组（`Normal`、
+`Tangent`、`Color`、`UV0` 到 `UV3`、`Material`，每个材质一个随机颜色），只显示已
+加载模型实际输出的内容，材质侧一组（`Base Color`、`World Normal`、`Roughness`、
+`Metallic`、`Specular`、`Subsurface Color`），并移除旧的 `Shade` 通道。一共向用
+户提了八个问题，全部拿到回答；这些回答就是下面的规格，对搬动过的代码有约束力。
+
+裁定 1，两个模型。`render/shaders/common.wgsl` 现在支持记录所能点名的三个着色模
+型 -- `MODEL_STANDARD`、`MODEL_LEAVES`、`MODEL_TRUNK` 分别为 0、1、2 -- 叶片与树
+干的方程从 `ARP/Source/Arctic/Materials` 中的参考材质读出，包括基础色控制、半透
+明控制、粗糙度对比与种子分裂、带上限的 specular 叶片/种子对，还有树干的 AO 加权
+粗糙度与 specular。只移植可视化算得出的部分：没有风，没有季节混合，没有种子随机
+化 pass，也没有健康遮罩，因为查看器没拿到这些功能需要的输入。
+`core.materials.PARAM_SPECS` 就是这些方程读取的那份人工编写清单，18 个参数各带标
+签、种类、默认值、范围与步长，而每个模型适用哪些参数，由 `model_params` 给出。
+
+裁定 2，六个通道，没有 Lit。材质侧恰好是上面点名的那六个。`lit` 通道曾作为选项提
+出，但遭拒绝：有了真正的着色模型，它只是画出同一张图的第七种方式，而用户要的是
+GBuffer 输出。
+
+裁定 3，哪些通道允许隐藏。`available_channels` 只隐藏资产没带的顶点输出 -- 没有
+切线时的 `vertex_tangent`、超出 `num_tex_coords` 的 `uv2`/`uv3`、网格没有颜色流
+时的 `vertex_color` -- 此外不藏任何东西。六个材质通道始终提供，因为它们求值模型
+而不是采样纹理，一个没贴图的材质照样有粗糙度。一张贴图究竟有没有真的被指定，改由
+`map_presence(resource, representation_index)` 给出，它返回那两个布尔值，外加会
+话到底能不能分辨。
+
+裁定 4，一个入口。`ui/material_editor.py` 只剩一个 `Load Material` 按钮。按钮只
+瞄准选中的那一行，绝不针对整张表，因为一个 `.T3D` 描述一个材质实例，而烘焙清单没
+说它属于哪一行。编辑器调用 `MaterialEditor.load_material_file`，经
+`controller.load_material` 进入 `core.t3d.load_material_file` 与
+`MaterialTable.load_material`，再从控制器读回这一行，让面板显示真正落地的内容。
+按钮点开一个文件对话框；测试框架驱动同一个方法，这正是
+`tools/visual_acceptance.py` 状态 9 记录的内容。
+
+裁定 5，文件可以要求查看器做不到的东西。渲染这一侧保持静默：一个不支持的参数不占
+槽位，也不改变任何像素。回答这一侧不静默：回复把丢掉的每个名字列在 `ignored` 之
+下，`material <i> show` 与 `material list` 带上 `source_material`，且这一行仍是
+文件解析到的那个模型。查看器确实拥有、但属于另一个模型的名字会直接拒绝
+（`material parameter 'roughness' belongs to standard, not to megaplant_leaves`
+），而不是把模型切回去、连带丢掉其余部分。
+
+裁定 6，记录变大了。一个 `Material` 是 256 bytes、64 个 float32 lane，不再是原来
+的 32 个 -- 那 32 个装的是八个浮点数、一个基础色与四个标准标量 -- 因为三个模型合
+计需要 22 个参数浮点数加两个整数 lane。`geometry.MATERIAL_SLOTS`、
+`MATERIAL_DEFAULTS`、`MATERIAL_ALPHA_CLIP_INDEX`、`MATERIAL_FLAGS_INDEX`、
+`MATERIAL_MODEL_INDEX`、`MODEL_CODES` 与 `FLAG_*` 位，连同 WGSL 的
+`struct Material` 及其 lane 注释同属一个 ABI；`tests/test_render_channels.py` 现
+在写明了这一点。`MaterialAbiPinTest` 解析这个结构体，检查每个槽位落在注释点名的
+lane 与分量上，检查着色器恰好读取它声明的那些 lane、一条多余的都不读，对照
+`PARAM_SPECS` 检查默认值，再打包一条记录，确认每个值都到达着色器要读的那个
+float。`ChannelAbiPinTest` 对照 `channels.CHANNEL_CODE` 锁定十四个 `CH_*` 编码，
+检查两组正是着色器单个整数比较所假设的连续区段，也检查 `cli/protocol.py` 重述渲
+染表而不是另立第二张表。
+
+裁定 7，叶片不裁剪。移植版像参考材质那样写入 opacity 1，所以一个叶片 quad 仍是完
+整的 quad，轮廓留在编写材质放好的位置；因此 `alpha_clip` 只支配标准模型。无论什
+么模型，顶点通道都不裁剪，这正是加了遮罩的叶片在 `uv0` 里仍然可见的原因。
+
+裁定 8，`Shade` 已移除，会话以 `vertex_normal` 开场。一旦有了着色模型，仅反照率
+的 pass 与 `base_color` pass 就是把同一张图画两遍，所以默认值取每次烘焙都携带的
+那个属性。`channels.DEFAULT_CHANNEL`、`protocol.DEFAULT_CHANNEL` 与 UI 的初始状
+态都从表里读这个默认值，而不是点名某个通道。
+
+任何内容都不持久化。加载的 `.T3D` 只存在于会话中：没有附属文件，没有偏好设置，不
+改写 `.atree`，重新加载资产就会丢失这一行的来源信息。`MaterialTable.save_preset`
+与 `load_preset` 连同它们的测试留在 `core` 中，因为预设格式归 dev1 管，GUI 之外
+的调用方可能仍需要；消失的只是控件那条路径，`ui.material_editor` 不再留任何预设
+方法。10.29 节仍保留其中关于 `MaterialEditor.load_preset` 的那句话，因为那是一份
+标注日期的评审记录，记的是那次合并接受审计时成立的事实。
+
+这次迁移动了五个测试套件和一个工具：`test_channels_synthetic` 拿掉贴图门禁规则，
+新增 `map_presence` 断言，`test_render_debug`、`test_render_voxel` 与
+`test_render_channels` 从 `shade` 和 `detailed_normal` 迁出（渲染测试里的中立通
+道换成 `vertex_normal`，体素一致性用例换成 `vertex_color`，因为没有着色模型挡在
+中间），`test_cli_empty_session` 读取新的默认值，而 `test_cli_end_to_end` 现在断
+言六个材质通道在贴图绑定或清除之后都保持可馈入，且记录在案的重复对就是仅有的重复
+对。`tools/visual_acceptance.py` 的初始通道从 `facade.default_channel_name()` 读
+取，而不是从一份名字列表里挑一个；它记下 Load Material 按钮，也记下任何预设方法
+都不存在，并在资产树里有 `.T3D` 时，把一次真实的 `.T3D` 载入这一行再截取。
+
+这项工作只限于 `dev/3`。既没有合并进 `main`，也没有碰其他分支：
+`tools/pixel_baseline/` 下的四个像素基线从该代码库重新归档，其中
+`09_material_editor.png` 显示的是模型下拉框和一个编写材质的参数行，而不是两个预
+设按钮。
+
+## 10.42 帧是使用者的显式集合：绘制集合、四分区行，还有旁边的树
+
+不满冲着用法来，不冲代码来：大纲视图给出的信息没道理，操作也没道理，而从没有人站
+在用户这一侧设计过它。随后的审计定了三件 P0 -- 一次加载要么留下树要么留下画面，
+从不同时留下两者；选中一行会在没人要求时改变画上的内容；一行的三个右侧分区，在使
+用者真会用的停靠宽度下都会塌缩 -- 三件 P1 -- 双击做出没人预期的事；hide/show 是
+压在绘制之上的第二个概念；子树上限卡住的是能绘制的内容，而不只是高亮的内容 -- 一
+件 P2：没有一个大纲命令有菜单项、快捷键，或者有从键盘通往面板的路。这些结论没有
+一条靠假设敲定，全是问出来的。两条常设答复值得抄在这里，因为它们管住下面的一切。
+其一：绘制与取消绘制都是显式动作，点空白处不许清掉任何东西，默认是什么都不画。其
+二：不许再往里加可读文本 -- 一行本该比过去少带信息，而不是多带，只留非有不可的东
+西。
+
+**帧是一份允许列表，归控制器所有。** 视口装的正是使用者要求的那个集合；帧从空开
+始，没有任何东西级联着进进出出。CLI 动词是
+`node drawn | draw <node...> [subtree] | undraw <node...> [subtree] | toggle <node...> [subtree] | draw all | draw none`
+；已退役的一对 `node hide/show/show all` 连同它的拒绝列表直接删掉，没有留成同义
+词。为什么不留？因为拒绝列表和允许列表会对同一批像素各报各的，那个缺陷正是这样就
+产生的。`controller.draw_nodes` 与 `controller.draw_all` 写这个集合，
+`controller.drawn_nodes` 读回它，回复带上 `action`、`changed`、`changed_count`、
+`drawn`、`drawn_count`、`nodes`、`selected` 与 `subtree`，好让脚本分清是哪两个
+事实：这次操作改了什么，帧上现在有什么。行上的眼睛开关就是绘制开关 -- 任何地方都
+不再有独立的 hide/show 概念 -- 旧的对未绘制行做变暗的处理也一并撤掉：未绘制的一
+行是正常情形，不是禁用情形。`MAX_SELECT_DEFAULT = 256` 留在原处，只管选择。有人
+建议把上限挪到绘制集合上，这条建议被否决：使用者要求绘制四千个节点，要的就是那四
+千个，给出的答复走 10.35 那条帧失败路径，而不是静默截断。
+
+**一行有四个分区，位置只由一个函数定义。** `row_zones` 是几何唯一的落脚处：委托
+照它作画，`zone_at` 照它做命中测试，控件就不可能画在点击落不到的地方。四个分区是
+折叠三角（16 px）、眼睛（18 px）、名称与子树计数（46 px），间隙 6 px，边缘内边距
+4 px，每级缩进 12 px；`NAME_MIN_W` 为 72。拿验收尺寸实测随附的停靠面板，深度 0
+下：branch `[4, 0, 16, 20]`、eye `[26, 0, 18, 20]`、name `[50, 0, 530, 20]`、
+count `[586, 0, 46, 20]` -- 只有一种顺序，互不重叠，在各分区中心点击分别返回
+`branch`、`eye`、`""` 与 `""`。"两个可点击目标就是你能看见的那两个"，这句承诺的
+全部内容就是这些。行变窄时先舍什么，如今有一份写明的顺序，不再靠偶然：计数先走，
+而且恰好在行再也塞不下 `row_minimum(depth)` 时走 -- 深度 0 是 178 px，深度 2 是
+202，深度 4 是 226 -- 所以只有名称仍能保住那 72 px 时才画计数。材质标签、表示徽
+章与三角/体素计数退出了一行，改由工具提示和行菜单承载， `BADGE_ROLE` 直接删掉而
+不是闲置。
+
+**一次压缩遍历抓出了让这句承诺走样的差一错误。** 验收探针把一行合成数据从 760 px
+压到 121 px，记下每个字段第一次跌到自身下限以下时的最宽宽度。探针在深度 2 报告
+`{'name': 201, 'count': 195}`：名称先跌破最小值，一下少了六个像素，计数却仍留着
+完整的 46。原因是 `row_zones` 拿 `name_left + NAME_MIN_W` 去和 `count.left()`
+比，漏掉了两者之间那道间隙既属于名称也属于计数这一点，于是计数晚六个像素才掉下
+去。把间隙算进去之后，这次遍历读出 `{'count': 201, 'name': 156}`，对照 202 的
+`row_minimum(2)`，两个数字终于一致了；这个检查也锁定了等式
+（`lost["count"] == row_minimum(2) - 1`），不再是原先那条宽松的大小关系。两个字
+形都不会丢：`glyph_lost_below` 为空，所以折叠三角和眼睛不可能画在点击落不到的地
+方。
+
+**使用者本来就会的手势。** 双击又回到展开 -- 从前双击会选中一棵子树，那是旧面板
+最让人意外的一处 -- 子树选择交给 Alt+click、Ctrl+Insert 和行菜单，这正是用户重新
+确认下来的分工。Ctrl+click 累加，普通单击替换，点空白处清掉选择，且有意不清帧。
+空格切换光标所在的那一行。`Hierarchy` 菜单里有七项：在大纲视图中查找 `Ctrl+F`、
+聚焦大纲视图 `Ctrl+Alt+H`、绘制所选 `Ctrl+D`、取消绘制所选 `Ctrl+Shift+D`、绘制
+整个资产 `Ctrl+Alt+D`、清空帧 `Ctrl+Alt+X`、飞向所选 `Ctrl+Alt+F`。每一条都调用
+同一个 `HierarchyOutlineTab` 方法，工具栏按钮调用的也是这一个，所以菜单、快捷键
+和按钮不会漂成三种行为。快捷键一律带 Ctrl 修饰，因为没有任何修饰的字母正是人们在
+搜索框里敲的东西。加载完键盘焦点进树，光标从第一个根开始，帧照旧空着：归档的大纲
+状态行读作 `291 rows | 7 shown | draw 0 | sel 1 | cap 256`，这一行就把这种分离摆
+出来了。这就是"有命令的面板"和"你能用的面板"的差别。
+
+**画出一个带，帧上就有一个带，而一个带不是一片空间。** 有人报告说
+`select level N` 之后按 `draw`，会把 N、N+1、N+2 三层摆到屏幕上。帧不是这么干
+的，`test_one_band_selected_and_drawn_stays_one_band` 硬性锁定了这一点：在 20 节
+点的替身里，节点 0 的 mip-2 带是节点 2、3、4，做完这个选择再按表头按钮，那三个节
+点留在帧上，其余每一行仍然不亮。报告实测的是资产。一支的唯一表示是它整棵子树的体
+素覆盖，正是这一点让根在那次烘焙里替掉了整个资产。格式 5 不会平白给出同样的答
+案：一棵树以一个什么都不存的粗代理行收尾，其余每个节点各自带一行，所以
+`draw all` 点的是每一行存了几何的节点，而不是点根，这正是
+`tests/test_cli_draw_cover.py` 在 D 档锁定的。320x320 下按 10.43 的带规则在 D 档
+实测，用的是一次较早的烘焙：D 如今有 11 个带，根是唯一落在最顶带的节点
+（`constants.json` 的键 `mip_max`、 `mip_by_class`），所以那些带数字要按那一次运
+行来读。这个根的 mip-6 带是 2 个节点、9,504 个渲染器顶点，对比全部 291 个上传的
+6,484,923（0.15%），着色 4.40%，而全部 291 个着色 7.16%；只算根一个 -- 它在那一
+次里就是最顶带 -- 着色 5.61%。带与带的差别在体素大小，不在覆盖范围，所以一个粗带
+和一个细带盖住同一片地面。想隔开一块区域得用更小的子树：节点 2 的 mip-3 带是 8
+行，落在一个盒子里，盒子体积是这一带的 0.75，着色 3.18%。路上还堵掉一个陷阱。
+`clicked` 带的是按钮的勾选状态，而 `draw_selection` 的第一个参数是 `subtree`，所
+以绘制按钮一旦变成可勾选的，按一下就把整一支画上帧；表头按钮现在把这个参数丢掉，
+测试又故意把按钮设成可勾选，用来证明一个带仍然是一个带。
+
+**面板从哪里起步。** `DEFAULT_AREAS` 把视口放在左侧区域，大纲视图和材质编辑器放
+在右侧，两者按标签页合在一处，大纲视图在上：视口是给人看的那个，另外两个是看的时
+候读的。在这之前，每种类型都默认落在左侧区域，`tabs` 模式又把三者折成一个组，所
+以一次全新加载要么显示没有帧的树，要么显示没有树的帧，从不同时给两者。1280x800
+验收尺寸下实测这一对是 639 逻辑 px 对 640（本机 1.75 缩放因子下是 1118 与 1120
+设备 px）：各占一半，而这正是裁定 10.44 换掉的东西 -- 它改用一个 737 px 的方形帧
+配 542 px 的列。`active_tab` 跟着键盘焦点走，不去问 Qt：藏在标签页后面的停靠面板
+在 Qt 看来仍然是 "visible"，而一个标签组也不指明当前是哪个标签。也正因为这样，
+`Ctrl+W` 关掉的是你正在看的那个面板。标题栏按钮收起大纲视图但不销毁它，隐藏之后
+状态照样留着。
+
+**证据，全部在本次提交里动过。** 四个截图 id 是新加的 --
+`03_selection_empty_frame`、`03_outline_cleared`、`03_outline_drawn`、
+`03_outline_draw_all` -- `03_outline_hidden` 连同它拍的那个概念一起退役。
+`BASELINE_SUBSET` 从四项变成五项：`01_empty_viewport`、
+`02_viewport_after_load`、`02_hierarchy_outliner`、
+`03_selection_single_viewport`、`09_material_editor`。门禁现在比的是一帧空帧和一
+帧画过的帧，这才是裁定真正的论断；两个视口归档有 66 605 个像素不同，通道绝对差均
+值 2.61，所以第五项不是第二项的重复。五张全部从可见桌面重新归档：大纲截图从
+2240x1239 下的 61 820 字节变成 1120x1174 下的 29 188，因为面板现在是画面旁边的一
+列，不再是整个窗口；`02_viewport_after_load` 从 2240x1174 下的 30 019 变成
+1118x1239 下的 13 889，因为一次全新加载不再往画面上放任何东西。
+`tests/selftest.py` 里的 `DEMO_LINES` 在 `select 0` 之后还要 `node draw 0` -- 只
+选不画的话，这个 demo 本要拿它证明的那两个像素帧就会一片空白 -- README.md 里公布
+的文字记录现在显示 `node draw 0 1` 和它的回复。锁定测试的含义变了：CLI 套件里的
+`test_drawn_real_nodes_render`（原名 `test_selection_of_real_nodes_renders`），
+还有 `--full` 档扫描，都需要同样的那行 `node draw`。扫描从一个全新会话渲染每一
+档，所以换成新默认值之后，四档各拍到一片空渐变，只有这一次运行发现了这件事。行为
+测试是这九条：`test_drawing_a_node_is_the_only_way_geometry_appears`、
+`test_selecting_a_row_reaches_the_session_and_not_the_frame`、
+`test_clicking_empty_space_clears_the_selection_and_not_the_frame`、
+`test_alt_click_picks_a_subtree_and_double_click_folds`、
+`test_keyboard_shortcuts_are_the_mouse_actions_under_other_keys`、
+`test_the_frame_verbs_have_one_implementation`、
+`test_the_frame_is_empty_and_stays_empty_after_a_load`、
+`test_the_default_arrangement_puts_the_tree_beside_the_viewport` 与
+`test_the_title_bar_button_puts_the_outliner_away_without_losing_it`。
+
+**交付的数字。** 在可见窗口上跑 `tools/visual_acceptance.py``:52` shots，0
+failed，0 blocked，0 steps missing，0 checks failed，42.1 s（预算 55.0 s），
+exit 0。对着新归档比一遍：5 compared，0 drifted，0 errors，0 with no archive；逐
+截图看，`01_empty_viewport` 的 mean_abs 是 0.127（限值 0.5），跨度超过 32 的像素
+占 0.143%，上限是 0.200%，其余四项都是 0.000 与 0.000%。`tests/selftest.py` 927
+pass，0 fail，0 error，7 skip（0 blocked），用时 40.69 s（超时阈值 50 s），随附
+资产的证据从 A、B、C、D 四档读取。`ATREEVIEWER_FULL=1` 下
+`tests.test_static_rules` 53 tests OK -- 引用的 61 个测试全部解析为在用方法，
+README 的 14 行里散着 23 处帧引用，矩阵逐行镜像。三个 CLI 套件在 full 档合计 135
+tests OK。`tools/check_ascii.py` 在 83 个文件上干净。验收运行里的 D 档：一次投
+影交出 291 行模型数据，读它用了 2.86 ms；默认展开下画出 7 行；一次全新加载在帧上
+留下 0 个条目，在视口里也留下 0 个；`select 0` 结果不变；`draw` 放上去 1 个节点
+和 1 个配对；一行的子树（节点 7，3 个节点）拿到 3 个节点和 3 个配对，这一子树的
+undraw 又把全部 3 个撤下；`draw all` 返回那 1 个根；清除之后选择仍停在行 7。
+
+那些是已退役的格式 4 烘焙上的读值，留着，对应的正是做出这条裁定的那次运行。在随
+附的格式 5 资产上，同一条验收流程报告 D 档有 296 个节点，而 `draw all` 返回行中
+存了几何的那 294 个，而不是那 1 个根 -- 根带的是一个什么都不存的粗代理行。
+:meth:`HeadlessController.draw_all` 和 10.43 的收尾说明都带着这份更正；如今接住
+它的是 `tests/test_cli_draw_cover.py` 与 `tools/visual_acceptance.py` 的
+`geometry_nodes`。
+
+**未作论断之处。** 面板帧率方面没有论断。行的开销在结构上有界：291 行里画出 7
+行，委托只画 Qt 交给它的内容；10.34 对拖动测量的那条限制依旧成立。绘制集合有意不
+设上限，所以溢出走的是 10.35 描述过、也经受住了的那条帧失败路径，而不是本裁定为
+大规模绘制证明过的行为。`01_empty_viewport` 上那 0.143% 属于 10.25 与 10.36 早就
+描述过的动态文字一类：写归档时第一帧实测 115.28 ms，掩码却按当次运行报告的带宽
+算，两者对不齐。同一棵树连着跑两次，mean_abs 0.127 和 0.143% 一模一样，所以这是
+归档与构建之间的固定偏移，不是偶发一次。放宽这个掩码由掩码的维护方自己定，这里夹
+带不进去。默认布局只在验收窗口尺寸和步骤 10 驱动的那几种模式里做断言；用户自己存
+的布局仍然优先，这里也没有声称测过"恢复的布局配新默认值"这个组合。
+## 10.43 选择是一个 mip 带：层级从叶节点往上数，不是从自己往下数
+
+**诉求。** 按用户自己的说法：别再拿"到当前节点的距离"当尺子，改为选中共享同一个
+`MipLevel` 的那些行 -- 也就是到叶节点的距离。若从指针所在那一行往下数，同一支会
+因点落在哪一行而给出不同的节点集合，大纲视图和视口也会为一个层级里装着什么各报各
+的。
+
+**为什么 mip 才是对的标尺。** `docs/FORMAT.md` 第 2 节把节点列 `mip_level` 定义
+为"叶节点处为 0，其上方为 `1 + max(children)`"，所以它量的是高度：同一个带里的各
+行，位于树梢上方同样的步数处，这和说它们带着同等多的细节是一回事。如今有两个界面
+读这一个定义。自叠加层加上标签以来（`render/debug_overlay.py`、
+`node_mip_levels`），视口一直用资产自己的列把每个盒子标成 `m<n>`，大纲视图又按同
+一个值来选。选中"mip 3"这个带，挑到的正是帧已经画成 `m3` 的那批节点。换成旧规
+则，一次"level 3"的选择是点击处往下三步之内的每个节点，散落在这些行各自带的任意
+多个 `m<n>` 标签上 -- 两个界面看着像在数不同的事，原因就在这里。
+
+**数字从哪里来。** 包多了两个键，`mip` 与 `mip_source`，`HIERARCHY_BUNDLE_KEYS`
+因此到 24。`derived_mips(rows, children)` 反向遍历各行一遍就给出这些高度；行 id
+是前序的，所以这一遍就是后序（`core/model.py` 守住这个不变式，辅助函数也照样写
+明）：O(rows)，无递归，也没有能溢出的深度。会话带着资产列时优先用这一列，但要等
+`mips_agree` 拿旁边的树核对过才采用：叶节点为 0，内部节点严格高于它的每一个子节
+点，不许有负值。这个检查不是对畸形文件的多余防备，回退读取器本来就是这个样子 --
+`atreeviewer/cli/_fallback.py` 在自己的 `NODE_DTYPE` 里声明了 `mip_level`，能对
+每个节点给出 0。照字面收下这样的列，一个带就装下了整个资产：菜单只显示一个计数，
+Alt+click 会把所有节点都选进。替身控制器故意通不过同一个测试（`facade.py` 把这
+一列伪造成深度），所以模型从树推出如实的高度，并说明用的是哪一种：
+`stats()["mip_source"]` 是 `column` 或 `tree`，行扫描路径还把同样的说明接到包的
+`note` 后面。投影那条路径 -- 真实加载走它，验收驱动的也是它 -- 让 note 保持为空
+并报告 `column`；四个随包发布的档位上实测都是这样。填 mip 单独待在自己的 `try`
+里，没有塞进包围盒那个 `try`，因为没有 mip 列的表不该顺手让大纲连包围盒也丢掉。
+
+**面板现在做什么。** `MAX_LEVELS` 现在是 `MAX_MIPS = 32`，这个上限只为兜住畸形树
+而存在：随包发布的资产横跨 9 个带（D 档）到 12 个（A 档），键是 `mip_max`。
+`subtree_levels`、`best_subtree_level` 和没人引用的 `subtree_nodes` 都删掉了；留
+下 `mip_at`、`mip_band(row, mip)`、`subtree_mips(row)` 与
+`best_subtree_mip(row, limit)`。一个带就是按某个 mip 过滤后连续的前序切片
+`[row, row + subtree_size[row])`。Alt+click、Ctrl+Insert、`select all` 和菜单的
+默认条目，全都取**计数塞得进上限的最细的那个带** -- 不是最粗的，因为使用者指向一
+支时心里想的那个带，是它的叶。行菜单列出这棵子树里塞得进上限的带，每个都带上自己
+的计数，不列出任何塞不进的带。原先这里定的做法 -- 塞不进的带照样*显示并禁用*，写
+作 `select mip 0 (1181 nodes) - over the ceiling of 256` -- 如今让位给菜单精简：
+按行序取前 256 行，恰恰还是 10.36 禁止的静默截断，而那行灰字也没说出上限菜单尚未
+说出的任何东西。状态行改写得更短，成了 `mip 3: 148 of 148 rows (ceiling 256)`；
+行自己的 mip 挪进工具提示第一行（`node 0  root  depth 0  mip 8`），也就是深度原
+来待的地方。选一个带既不动视图，也不展开所选内容的祖先：菜单计数和状态行只是提
+示，而折叠藏起来的带，仍是帧会接受的带。`EXPAND_DEPTH` 按到根的距离折叠*视图*，
+原样不动 -- 那是一条绘制的决定，这条裁定管的是选择。CLI 沿用已有的动词：
+`node draw` 本来就能收一个显式列表，也没有新增 `mip` 动词。
+
+**实测的带（2026-12-20 从四个随包发布的资产重新读取，键 `mip_max` 与 `nodes`）。
+** D 档，296 行，9 个带，分别 146、73、37、19、10、5、3、2 和 1，读自资产列：在
+根上 Alt+click 带走那 146 个叶，打印 `mip 0: 146 of 146 rows (ceiling 256)`，而
+`select all` 打印同样的计数：
+`select all: 146 of 296 rows picked, ceiling 256`。A 档，2367 行，12 个带，最细
+的四个是 1181、591、296 和 148：同一个手势取 mip 3，打印
+`mip 3: 148 of 148 rows (ceiling 256)` -- 那 1181 个叶、mip 1 的 591 个和 mip 2
+的 296 个都超出上限，行菜单一个都不列。B 档，1579 行，11 个带，第一个塞得下的是
+mip 2（197）；C 档，1240 行，11 个带，第一个塞得下的是 mip 2（155）。
+
+**证据，也全部在本次提交里动过。** `derived_mips`、`mips_agree`、`mip_at`、
+`mip_band`、`subtree_mips` 与 `best_subtree_mip` 各自的 docstring 里写着带规则，
+`MAX_MIPS` 则按这条裁定命名。锁定的用例是
+`test_the_mip_band_is_the_distance_to_the_leaves`（在替身上把两个定义摆在一起：
+节点 0 是深度 0、mip 4，伪造那一列自己的 `mip_level` 却写着 0）、
+`test_a_mip_column_is_trusted_only_when_it_describes_the_tree`（有效的列胜出，全
+零的列落败，改由树给出）、
+`test_subtree_pick_takes_the_finest_band_under_the_ceiling`、
+`test_the_ceiling_is_a_choice_the_user_can_see`（上限设为 2 时列出每个带，所选落
+在塞得下的最细一个）、`test_the_ceiling_gates_the_selection_only`、
+`test_the_row_menu_lists_the_draw_verbs_and_the_bands`、
+`test_alt_click_picks_a_subtree_and_double_click_folds`、
+`test_ctrl_a_takes_the_whole_view_when_it_fits_the_ceiling`、
+`test_keyboard_shortcuts_are_the_mouse_actions_under_other_keys` 与
+`test_one_band_selected_and_drawn_stays_one_band`。`tools/visual_acceptance.py`
+的步骤 03 去问模型用的是哪个带，而不是自己重算一个前沿，检查名叫
+`03 alt clicking a row takes the finest mip band under the ceiling`。
+`tests.test_ui_docks` 203 tests OK，`tests.test_ui_app` 连同
+`tests.test_static_rules` 132 OK；需求映射那边，引用的 61 个测试仍全部解析为在用
+方法；`tests/selftest.py` 930 个用例用时 39.31 s（超时阈值 50 s），`--full` CLI
+套件 103 OK，`tools/check_ascii.py` 在 83 个文件上干净。可见窗口上的验收 `:52`
+shots，0 failed，0 blocked，0 steps missing，0 checks failed，45.3 s（预算 55.0
+s），exit 0；五张归档帧比出 0 drifted、0 errors，`02_hierarchy_outliner` 的
+mean_abs 是 0.000 -- 这就是"行变了吗"的如实回答：带的措辞在菜单、状态行和工具提
+示里，而那一张截图这些一个都没画出来。这条裁定没有重新归档任何基线。
+
+**未作论断之处。** `HierarchyProjection` 没有加 mip 入口，那归 dev1：带从
+`hierarchy_bundle` 进来，由模型重新校验，所以日后哪条投影加上了这一列，用不着这
+里的任何东西。也没有带遍历的帧率 -- 扫一个带就是遍历这一点子树的各行，那些行又连
+续排着，所以开销受限于 10.36 数过的同一批行。这里没有任何一句改变一个带*绘制*什
+么：一个带是一组节点，绘制一个带正是点名那些节点。一行*覆盖*什么倒是随格式变了
+-- 10.42 是在已退役的烘焙上读出来的，它把一支的唯一表示当作整棵子树的覆盖，而格
+式 5 给每个节点各自一行，再以一个什么都不存的粗代理行为一支收尾。所以一支最粗的
+那个带并不是帧上的那一支，而 `tests/test_cli_draw_cover.py` 锁定的是：改成点名整
+个资产意味着什么。
+## 10.44 有人在随包发布的窗口里指出四件事：两个标记、一条空白菜单行、置顶的标签页、一次等分
+
+**诉求。** 四项，按提出的顺序：展开/折叠三角形和眼睛图标观感不够好，重新设计这两
+个。节点右键菜单里有一个条目完全没有文字，把它补上。加载之后，右侧两个标签页中置
+顶的是材质编辑器，而置顶的应该是大纲视图。视口只和旁边的大纲视图一样宽，应该更宽
+-- 宽到等于自己的高度。
+
+**折叠标记是一个三角形，不是两个形状。** `paint_arrow` 按盒子的高度取尺寸，
+`paint_right_arrow` 按盒子的宽度取尺寸，两者各用各的钳制、各用各的每行一像素收
+缩，于是分支折叠时不光换方向，还换形状，而且两个标记都是宽大于高的楔形 -- 行高
+20 px 下就是一团模糊。现在它们共用同一个循环，只是坐标轴互换：
+`steps = FOLD_STEP * span + 1`，span 来自
+`_fold_span(box) = max(2, min((box.width() - 3) // 2, (box.height() - 3) // 2, FOLD_SPAN))`
+，因此三角形在两个轴上都是 `2 * span + 1`，转四分之一圈不付出任何代价。在行自己
+的折叠盒 `QRect(2, 3, 12, 14)` 里实测：span 4，九个行宽
+`[9, 9, 7, 7, 5, 5, 3, 3, 1]`，同样这九个数字也是列宽，两个方向都是 49 个着墨像
+素。形状只依赖 `FOLD_STEP = 2` 和 `FOLD_SPAN = 5` 这两个数字；上限给出一个 11x11
+的标记，HUD 的组合框条带（`QRect(0, 0, 17, 32)`，底边 11，墨量 71）正好放得下
+它。标记只用一种颜色，靠整数 `fillRect` 条带画出，没有 `image:` -- 10.32 的规则
+依然成立，那些计数是精确值而不是近似值，原因就在这里。没用上的 `rows` 和 `cols`
+参数连同钳制一起去掉了。
+
+**眼睛是两个形状，不是一次填充。** 原先它是一副矩形眼睑加一个方形瞳孔，闭合态就
+是这副眼睑中间横一条带，两者只差一个矩形，所以无论哪种状态，"在帧上"和"不在帧上"
+用的都是同一个盒子。10.42 让这个标记成为一行关于帧的唯一表述，所以它在一行的末
+尾也得看得出来：展开态是杏仁形轮廓包着一个瞳孔，闭合态是沿中心行的眼睑接缝、接缝
+下方一段弧、上方什么都没有。在 `QRect(0, 0, 18, 20)` 中以中心 y 9 实测 -- 展开态
+37 个着墨像素，其中 16 个在中心行上方，3x3 的瞳孔 9 个像素全部着墨；闭合态 26
+个着墨像素，中心行上方 0 个，接缝宽 13。刚加载的资产什么都不绘制（10.42），所以
+常态是较轻的半着色形态，表示"这一条在帧上"的那个标记才是信息量最大的。每段弧的每
+一列都钳制为至少一像素的抬升，眼睑因此是连续阶梯，而不是不加钳制的椭圆在 18 px
+下那种断续的点状边角；每次填充仍然落在相对中心行的整数偏移上，同样的输入永远画出
+同样的像素。
+
+**空白行就是子菜单自己的标题。** 表示选择器是挂在行菜单某个动作上的一个
+`QMenu`，而那个动作从来没有文字，所以人们看到的就是一行空白加一个箭头。测试套件
+没发现它，因为那条锁定项用 `if a.text()` 构建列表，恰好丢掉所有没有文字的条目 --
+这个过滤器正是这个缺陷的盲区，不算漏看。标题现在是
+`REPRESENTATION_MENU_TITLE = "representation"`，在 `hierarchy_outline.py` 里声明
+一次，子菜单动作、`build_representation_menu(row).menuAction()`、ASCII 锁定项都
+用它。`tools/visual_acceptance.py` 改为遍历子菜单的条目，而不是把没有文字的条目
+过滤掉（`_menu_labels`），步骤 04 的检查在真实资产上读出 23 个条目，没有一个空
+白。
+
+**恢复之后，置顶的标签页是大纲视图。** 把材质编辑器抬到上面的是两件事：`add_tab`
+会抬起自己新加入的页，恢复下来的布局又自带上一个会话留在顶部的那个标签页。加载
+正是使用者需要"说明到货内容"的那个面板的时刻，所以
+`MainWindow._ensure_default_tabs` 在恢复之后最后抬起大纲视图，让恢复出来的标签顺
+序为此让位。10.42 那条"用户自己的标签页选择会保留"的规则没有动过 -- 这段逻辑只在
+加载时触发。要证明这一点需要一种新的探针：`restoreState` 之后窗口里存在两个
+`QTabBar` 对象，因为 Qt 把恢复之前那个 bar 以隐藏状态留在对象树里，而
+`findChild(QTabBar)` 给出的是过期的一条，于是屏幕上明明显示着树，它却报出上一个
+会话留在顶部的标签页。测试里的 `_live_tab_bar` 和工具里的 `_visible_tab_bars` 取
+的都是应答 `isVisible()` 返回真的那个 bar，而
+`test_a_restored_session_still_opens_on_the_outliner` 写入一个以材质编辑器置顶的
+会话，再对同一个存储打开第二个窗口，读取生效的 bar。
+
+**帧索取自身的高度。** `_frame_shares` 把帧当前的高度当作请求宽度交给
+`resizeDocks`，所以在 1280x800 的窗口、758 px 的帧下，这一对是 `[758, 522]`。列
+保持 `MIN_COLUMN_W = 360`，这个数由行几何量出来，不是挑的：`row_minimum` 在
+depth 0 是 178 px、在 depth 8 是 274 px，工具栏还要容纳八个按钮。请求两侧都有钳
+制 -- 绝不低于等分值，绝不超过 `side - MIN_COLUMN_W` -- 所以窄到放不下一个正方形
+的窗口恰好拿到旧的切分，三面板的分组拿到三个等分。Qt 还回来的并不是请求的值：
+`resizeDocks` 按相对权重解读，还要在多轮过程之间收敛，所以 `_balance` 现在会在
+`SETTLE_MS = 40` 之后第三次提请求，不再靠两个定时器提两次，因为那两次可能都落在
+布局激活之前。在验收窗口上实测：帧布局宽 737、高 738，旁边的面板头宽 542 -- 距正
+方形差一个像素，而且两半各有步骤 02 的检查。单元测试的锁定项对*请求*保持精确、
+对*结果*保持宽松（宽于列、列不低于自身下限），因为离屏窗口永远不会完全收敛，而锁
+定 639 px 的测试量的是测试框架本身。**本裁定之后切分又挪动过**，10.55 记录了它的
+去向：有人要求帧更宽，于是 `_frame_shares` 现在按列的 `VIEWPORT_RATIO = 1.7` 倍
+提请求，上面那些正方形数字是这条规则的历史，不是它的量值。下限、两个钳制和三轮请
+求都没有动过。**上面两处宽松的说法都已作废**：10.68 在请求内部激活了布局，于是结
+果现在在容差之内锁定在请求值上；"离屏窗口永远不会完全收敛"是在定时器上提请求的症
+状，不是 Qt 的属性。
+
+**存储下来的布局现在有了版本。** `LAYOUT_VERSION = 2`，从 10.55 记录的那次切分起
+是 3，从 `dock/visible` 不再表示"哪个面板在绘制"、改表示"用户要哪个面板"起是 4
+-- 旧读取器写入的状态会把以标签页合并为背景的面板列为隐藏，所以它必须从默认值重
+建一次，而不是照原样恢复。本裁定之前写入的状态会把面板放回等分切分和那个置顶标签
+页上，而这两点正是当初报上来的错误；从一次恢复出来的会话里，也看不到随包发布的默
+认值后来做的改动，所以 `restore()` 在版本戳不一致时丢弃 `_KEY_STATE`，保留模式。
+保留模式就意味着要把它构建出来：那个分支调用
+`apply_layout_mode(self._mode, persist=False)`，因为一个报告"grid"、却仍然显示装
+配时带来的那个标签页分组的窗口，就是布局自相矛盾 -- 这正是 10.42 针对的那类缺
+陷。版本戳由 `persist()` 写入、由 `clear_persisted()` 清除；只有版本号上调后的那
+次启动从默认值重建，这正是 View > Reset layout 手工做的事。
+
+**证据，全部在本次提交中落地。** 图形的锁定用例是
+`test_the_fold_marks_are_one_triangle_turned_a_quarter`（宽度表与高度表相同、墨
+量相同、1 px 的尖端、一种颜色、透明的角）、
+`test_the_two_eye_states_are_two_shapes_not_one_fill`（闭合时接缝上方无墨、展开
+时上方有墨、瞳孔展开时 9 个像素填满而闭合时不填满、列镜像），
+`test_the_combo_arrow_tapers_and_carries_the_accent` 则扩充了 1 px 尖端与底边高
+度两项断言，而在绘出的行上是
+`test_the_row_paints_one_fold_mark_in_two_orientations` 加上
+`test_the_eye_mark_follows_the_frame_and_not_the_selection` -- 这个用例既选中一
+行也绘制一行，因为选中不是帧，而这个控件正是 10.42 裁定不得对光标应答的那一个。
+标题与空白条目的遍历由 `test_the_representation_menu_is_a_submenu_not_a_glyph`
+和 `test_the_row_menu_lists_the_draw_verbs_and_the_bands` 承担。
+`test_the_frame_share_is_a_square_and_the_column_keeps_its_floor` 在两种面板顺序
+下、在钳制处、没有帧时、以及三个面板时锁定 `_frame_shares`；
+`test_the_default_arrangement_puts_the_tree_beside_the_viewport` 等稳定延迟过去
+后，从一个活动窗口读出实际达成的宽度；`test_persist_stamps_the_layout_version`
+与 `test_a_state_from_an_older_version_is_dropped_and_the_mode_kept` 锁定这道门
+禁。`tests.test_ui_docks` 211 tests OK，用时 4.179 s；`tests.test_ui_app` 连同
+`tests.test_static_rules` 132 OK，用时 6.928 s；`tests/selftest.py` 938 个用例，
+用时 38.18 s（超时阈值 50 s）；`--full` CLI 套件 135 OK，用时 35.393 s；
+`tools/check_ascii.py` 在 83 个文件上干净。在 scale 1.75 的可见桌面上做验收，下
+面这组数字出自 wave A 落地之前在本分支的实测 ：52 shots，0 failed，0 blocked，0
+steps missing，0 checks failed，45.4 s（预算 55.0 s），exit 0，四项新检查全部通
+过 -- `02 the frame is the wider half and the column keeps its floor`、
+`02 the frame takes its share of the width from the column`（在 10.55 记录的切分
+之前名为 `02 the frame is as wide as it is tall`）、
+`02 the outliner is the tab on top after a load` 和
+`04 every entry of the row menu says what it is`。那次运行随后重新归档了全部五个
+基线条目，再往后一次干净的比较读出 5 compared，0 drifted，0 errors，exit 0：
+`02_hierarchy_outliner` 是 949x1174 设备 px，原本 2240x1239，因为面板现在是一
+列，标记也是新的；`02_viewport_after_load` 是 1290x1239，原本 2240x1174，正是那
+个正方形；`03_selection_single_viewport` 以 1290x1239 逐字节相同地回来了；而
+`01_empty_viewport` 和 `09_material_editor` 尺寸不变，分别变了 43 和 2 个字节 --
+前者因为窗口内部的停靠边界移动了，后者因为没人看的面板会保持上一个模式留下的宽
+度，布局检查只读可见的列面板，原因就在这里。10.42 里
+`639 logical px against 640` 那个测量已在上文修好，第 5 节的行规则现在也写明了标
+记的形状。
+
+**未作论断之处。** 没有可读性研究：标记由几何和墨量计数锁定，"看起来对不对"由用
+户说了算，这就是本裁定以像素为据、不以品味为据的原因。正方形是随包发布的窗口尺寸
+下的诉求，不是停靠面板在每个尺寸都要守住的约束，而等分切分仍然是窄窗口和三面板分
+组拿到的结果。有人在加载之后主动抬起的标签页，会一路置顶带到下一个会话 -- 这是
+10.42 的规则，本次改动只改加载时做什么。除那个子菜单之外，没有别的菜单条目带有文
+字，工具栏也没有新增任何图形。
+## 10.45 大纲分支落到 wave A 之上：裁定编号挪动，截图时限护栏随之挪动
+
+`dev/2` 从 `acb51e5` 长出来。那是 wave A 发布任何内容之前的提交，分支在它之上写
+了三条裁定，编号为 10.38、10.39 和 10.40。分支开着的那段时间，`main` 也占用了同
+样这三个编号 -- 10.38 是高程天空，10.39 是空视口对鼠标的应答，10.40 是抖动渐变，
+10.41 是材质编辑器 -- 于是这次合并先撞上名字冲突，才撞上内容冲突。一棵树不能在
+同一个编号下放两条裁定。已发布的一方保留自己的编号，所以十四个文件里的 129 处引
+用一次性移到 10.42、10.43 和 10.44：标题、正文、测试 docstring，还有代码注释，都
+跟着改。整体重映射只有一个实测理由支撑 -- 用 `git grep` 在分支已提交的树里搜这三
+个编号一无所获，说明工作副本里的每一处都是本分支写的。分支同样改过的 10.36 和
+10.37 保留原编号。
+
+**这次合并唯一需要做的代码决定。** `Controller.__init__` 对同一个问题带着两种不
+同的答案。wave A 保留了隐藏的拒绝名单（`_hidden`，还有级联遍历的 `_parent_of` 映
+射），并让通道拥有自己的 `_default_channel()`；裁定 10.42 则把拒绝名单整个删掉，
+因为"隐藏的节点"和"没有绘制的节点"是同一件事的两个名字，用户从没要求管理这件事。
+合并沿用 10.42 的删除 -- 每一处 `_hidden` 调用点早已消失，两侧都没有幸存的调用方
+-- 同时保留 wave A 的 `_default_channel()`。材质编辑器的通道选择要靠它。其余都
+不需要人为判断：`facade.py`、`main_window.py`、`visual_acceptance.py` 和 CLI 套
+件都干净合并，冲突清单只是四个文本文件里的五个 hunk。
+
+**分支无从得知的两个字面量。** `cd2e98e` 把停靠面板标题改成词首大写，于是
+`tests/test_ui_docks.py` 拿 `Hierarchy outliner` 和 `Material editor` 去断言一个
+写着 `Hierarchy Outliner` 和 `Material Editor` 的窗口；两个布局测试现在引用已发
+布的字符串。这正是 10.44 从另一边警告过的失败 -- 测试读到的标签，产品已经不再写
+出。 10.44 自己的正文也曾引用那个过期的 `QTabBar`，说它报出 `Material editor`；
+这处引用已经换成对缺陷本身的描述 -- 它报的是上一个会话留在顶部的标签页。字面标题
+正是后来的改名提交会挪动的东西，照抄下来迟早过期。
+
+**截图时限护栏，以及它为什么挪动。** `tools/visual_acceptance.py` 里的
+`DEFAULT_BUDGET_S` 在基线上、在 wave A 上、在本分支上都停在 55.0，对这三者各自都
+够用。合并后的工具却不够用：在交付用的桌面上跑四次完整过程，可见窗口的设备像素比
+1.75，实测 55.5 s、55.7 s、58.6 s 和 60.0 s。四次都跑完了 -- 60 shots、93
+checks、0 failed、0 blocked、0 steps missing -- 前两次却返回 `EXIT_BUDGET`，因为
+时限护栏定在 55.0 s，比这两次自己的耗时还短。同一晚、同一张桌面，`dev/2` 的 52
+shots 实测 47.5 s，所以时限护栏过期不是机器变慢了。合并新增的是截图工作量：wave
+A 的材质通道把步骤 06 的单张 `shade` 截图变成七张，又给步骤 09 加上两张 -- 运行
+净增八张，截图却有九张，而且这些截图拍到的帧要过一个本分支从未用来绘制的渲染器。
+把 11.1 s 全算到这两个改动中的某一个头上只是猜测，所以时限护栏改按合并后的实测来
+定： 65.0 s，比四个样本里最差的那个还高五秒。第一次运行归档了五个基线，之后两次
+比较都是 5 compared、0 drifted、0 errors；给这次合并收尾的那次运行新时限是 60.0
+s，exit 0。那句拿"低于 10.8 节的 60 s"替 55.0 辩护的注释，套在这个工具上无论如何
+都是错的 -- 10.8 里的上限说的是 self test 所在的进程，而这个工具是人在桌面上跑的
+独立程序。**被 10.55 撤回的正是这一点：**用户的 60 s 上限从没获准用于本工具，
+`DEFAULT_BUDGET_S` 回到 55.0。上面四个样本要靠缩短运行达标，而不是抬高时限护栏。
+
+**合并后的各道门禁，全部跑在合并之上。** `tools/check_ascii.py` 在 84 个文件上干
+净，`tools/check_py310.py` 在 69 个上干净。`tests.test_ui_docks` 219 tests OK，
+用时 4.558 s -- wave A 的用例和本分支的用例在同一个类清单里。`tests.test_ui_app`
+连同 `tests.test_static_rules` 139 OK，用时 7.599 s。这道静态检查把需求映射引用
+的 64 个测试解析为在用方法，另有 14 行 README 上的 23 处帧引用、矩阵里的 18 行
+-- 正是这道检查证明，合并后 README 的 4.2 行与 4.3 行点名的截图，仍是合并后的工
+具写出的。 `tests/selftest.py` 964 pass、0 fail、0 error、7 skip（0 blocked），
+在这棵合并后的树上跑了七次，用时分别为 40.70、41.07、41.16、41.22、41.22、42.62
+和 44.58 s（时限护栏 50 s）-- 最后一次距上限还有 5.4 s，这就是下一个阶段继承的数
+字。第一次运行带着上文引用的负载见证读数（witness）（起始 1.71x、结束 1.30x），
+后面几次是为了追第八次运行 -- 它打印出 `963 pass, 1 fail`，却没留下用例名字，所
+以那次失败是无名且未复现的，而不是已经解决。三个 CLI 套件在 full 档 135 OK，用时
+35.795 s。随后验收从合并后的树重新归档了五个像素基线 -- 三个以二进制形式冲突
+的，加上本分支挪动过的两个 -- 之后两次比较读出 5 compared、0 drifted、0 errors。
+
+**未作论断。** 合并没有对照 `origin` 测过，这里也没推送任何东西。65.0 s 这条时限
+护栏是一台机器上的数字，产出它的三个样本一并给出；换一块渲染通道更慢的桌面，一次
+一分未失的运行照样会报 `EXIT_BUDGET`。这与 10.31 为 self test 的时限护栏记录的是
+同一种性质，也是这里逐次点名每次运行、而不取平均值的原因。重新编号后的裁定，各自
+证据段里描述的仍是 `dev/2` 上的测量，最后一条在要紧处明说了这点：它们测的那个窗
+口下面没有 wave A 的天空。合并后的运行再次报告的是形态而不是归档 -- 一个 737x738
+的帧旁立着 542 宽的列，大纲视图是排在最前的标签页，行菜单每个条目都有名字。
+
+## 10.46 标签采用词首大写，标记改用路径，HUD 是一个控件：五件事在已发布的窗口里被指出
+
+**诉求。** 五项，按提出的顺序：行菜单的 `Select Mip N` 和 `Select Subtree` 应写
+成 `Draw`；菜单栏、上下文菜单和按钮里的每个标签都改成词首大写，产品此前用小写加
+下划线打印的那些也一样。大纲视图里的折叠三角形和眼睛图标应是高分辨率或矢量的。视
+口右上角的三个下拉框，彼此看上去要一致。还有 `Clear` 旁边的 `...`，它上面叠着一
+个菜单三角形 -- 同一个操作入口摆了两个图形。
+
+**一个函数决定一处大写。** `theme.title_case` 是产品唯一的大写规则，
+`theme.option_label` 是它的姊妹函数，专管吃掉下划线；两者读取的三个集合 --
+`LOWER_WORDS`、`UPPER_WORDS`、`AS_IS_WORDS` -- 就是全部词表，第二个组件不可能自
+创第二种风格。小词在标签中间保持自身大小写，只有排在开头时才改写。
+`fly to the selection` 读作 `Fly to the Selection`，原因就在这里。`_split_word`
+剥掉标点再查词表，所以 `cap: 4096 rows` 落到 `Cap: 4096 Rows`；行菜单里已退役的
+`- over the ceiling of 2` 落到 `- Over the Ceiling of 2`，而不是去大写一个连字
+符。`UPPER_WORDS` 可带一个数字尾巴，通道名正是按这个格式拼出来的：`bvh_box` ->
+`BVH Box`、`uv0` -> `UV0`、`lod` -> `LOD`、`copy node id` -> `Copy Node ID`。
+`AS_IS_WORDS` 原样交回 `atree`，所以 File 菜单依旧写着 `Load atree...`，与这个扩
+展名在别处的写法一致。这张映射是幂等的：调用方不必先弄清字符串是字面量还是控制器
+写下的，直接送过去即可。
+
+**句子不是标签。** 状态行、工具提示和禁用态的表示条目是报告而非命令，保留自身大
+小写。发现这一点的是一道门禁，不是读代码：
+`test_tuple_at_the_boundary_is_reported_and_survived` 逐字锁定
+`node 0: no representation reported`。本裁定的第一版把它送过了标签函数，让一句对
+会话的引用变成了产品短语。给应用*报告*的内容改名，和给应用*提供*的内容改名，是两
+种不同的改动。这一区别能留存至今，全靠测试套件。
+
+**标签是显示，id 是接线。** 每个条目都同时携带两者：菜单动作走
+`QAction.setData()`，下拉框走 `addItem(label, userData)`，读回走
+`currentData()`。凡是用来路由的东西都没变 -- `vertex_normal`、`hardware`、
+`compute`、`raw`、`semantic`、`split_h`、`split_v`、cap 预设、mip 索引、表示
+id，还有每个 CLI 动词与协议名，仍是原来那些字符串。HUD 上的 `values()` 依然回答
+`{'backend': 'hardware', 'channel': 'subsurface_color', ...}`。曾有三个消费方把
+标签当值来读，必须先改读数据：
+`OverlayControls.backend()/channel()/layer_state()/values()`；
+`tests/test_ui_app.py` 里四个 `str(item.text()) == target` 式的菜单匹配（现在统
+一走一个 `entry_id()` 辅助函数）；还有 `tools/visual_acceptance.py` 里的
+`hud_channel_id()`。`_fill` 留了一个文本回退，因为控制器有权按自己拼写通道的方式
+来命名通道。下拉框对着没人看得见的 id 回答 `-1`，正是这条回退所要明确报出的那种
+失败。
+
+**`Draw Mip N` 就是绘制。** 10.43 定 mip 带为选中单位，10.42 定绘制集合为视口容
+纳的唯一内容。所以一个叫 `Select Mip 1` 的条目只说出它做的一半事，也完全没提用户
+想要什么。带条目现在写作 `Draw Mip 0 (6 Nodes)`，子树条目写作
+`Draw Subtree (Best Mip)`。两者都经由 `HierarchyOutlineTab.draw_subtree`，它会*
+同时*选中这个带并把它放上帧。诉求写的是 `Draw N Mip`，计数则放在 10.43 的带身份
+辨识度最高的位置 -- 想换一种顺序，可改的只有这一处
+`label("draw mip {0} ({1} node{2})".format(mip, count, plural))` 调用点。条目路
+由的依据是 `action.setData(mip)`。过去挂在后面的那个后缀
+`- Over the Ceiling of 2` 就是同一句 10.43 的话做成的标签，10.95 把它退了役。
+
+**标记现在由路径绘制，所以 10.44 的计数变成了界限。** `paint_arrow` 和
+`paint_eye` 都经由 `_vector_painter_for`：传入一张它并不拥有的画布时打开抗锯齿，
+传入独立 pixmap 时关闭。`arrow_pixmap`/`eye_pixmap` 以 `PIXEL_SUPERSAMPLE` 取 3
+并配合 `setDevicePixelRatio` 渲染，一张画布就能适配 1x、1.75x 或 2x 的屏幕，无需
+`QIcon` 重采样。`FOLD_STEP` 保持为 2，只作*界限*用：最多多少行可以共享同一宽度
+-- 这正是 `tapering` 需要的，也是实心填充的盒子会违反的。改动之后实测：折叠盒
+`QRect(2, 3, 12, 14)` 在透明画布上画出 41 个精确墨像素与 49 个覆盖像素。精确行序
+列 `[9, 7, 7, 5, 5, 3, 3, 1, 1]` 就是朝右形态的精确列序列，全等仍然成立、无需诉
+诸覆盖。标记的颜色是 `{#5a5a5a, #5c5c5c, clear}` -- 一种墨色，外加一处接缝，在预
+乘画布上读回时偏离墨色两个单位。眼睛盒 `QRect(0, 0, 18, 20)` 实测展开着墨 96 个
+像素、闭合 58 个：展开者有 43 个在中心行上方，闭合者一个都没有；3x3 的瞳孔两种状
+态下都是 9 中满 9，`#000000` 预乘后仍是自身，眼睛依旧是一个两色集合。在一条活动
+行上，同一个标记压在 `#f2f2f2` 背景上的得分是：未绘制时 3 个精确、58 个覆盖，绘
+制时 7 个精确、107 个覆盖。瞳孔在它覆盖的 9 个像素中精确占 5 个，选中和未选中的
+像素也完全相同 -- 这就是把 10.42"选中不是帧"的规则实测出来，而不是宣称出来。因此
+各道门禁随之改问：10.44 要求精确颜色处，改问 `count(..., coverage=True)`；要求
+`only_colors() == {clear, ink}` 处，改问 `stray_colors(ink) == {}`；杏仁形的镜像
+列放出一像素容差（展开的眼睛实测
+`[1, 3, 5, 6, 6, 5, 9, 9, 9, 9, 9, 4, 6, 6, 5, 3, 1]`，除一对之外对称）；要求
+`width() == size` 处，改问 `width() / devicePixelRatio() == size`；要求相等处，
+把高度限制在底边加一之内（组合框较高的条带会把最宽的那一行发出两次：
+`[9, 9, 7, 7, 5, 5, 3, 3, 1, 1]`）。这些全都仍是像素计数，正是 10.32 所要求的。
+变的只是一个形状允许落在哪个数字上。
+
+**三行，一套绘制例程。** 此前：两个下拉框从样式表拿到 231x24，自绘的
+`QToolButton` 却停在 231x22。原因是 22 只是它的*最小*高度，也没有别的东西再提要
+求；两者的箭头分隔线还分别落在 x 213 和 x 215。现在 `_paint_hud_row` 是三者的唯
+一绘制者 -- `HudComboBox.paintEvent` 和 `_HudMenuButton.paintEvent` 都调用它。
+`setFixedHeight(CONTROL_HEIGHT)` 配合 `CONTROL_HEIGHT` 取 24，不再留有选择余地。
+一套例程把对齐变成构造属性，而非测量结果：相同的 `bg_dark` 填充、相同的
+`theme.ACCENT` 边框；文本列位于 `CONTROL_TEXT_COLUMN` 取 5，再做一处 bearing 修
+正使字形从同一个像素起始；截断预算统一按 `ARROW_RESERVE` 取 16；分隔线先画在
+`width - 16` 处，随后由 `icons.paint_arrow` 填满条带。改动后实测：三者皆为
+231x24，最小高度等于最大高度，首个着墨列在 3，通高竖线位于 [0, 215, 230]。焦点由
+颜色承载（`accent_dim` 描边衬托强调色），不再靠 Qt 在画好的边框之上叠那 2 px 边
+框。那本是第三处几何差异，也是这些行光靠调样式表对不齐的原因。
+
+**Clear 只保留一个图形。** 工具栏的 `...` 是一个带菜单的 `QToolButton`，于是 Qt
+把自家的 `menu-indicator` 三角形画在了充当标签的三个圆点后面。主题现在带着
+`QToolButton::menu-indicator { image: none; width: 0px; }`，那次绘制连同它预留的
+空间一并清除。按钮需要的箭头是 `icons.paint_arrow`，摆在产品指定的位置。
+
+**证据。** `tools/check_ascii.py` 在 83 个文件上干净，`tools/check_py310.py` 在
+69 个上干净。`tests.test_ui_docks` 219 OK，用时 5.948 s。`tests.test_ui_app` 连
+同 `tests.test_static_rules` 与 `tests.test_static_checks` 157 OK，用时 12.843 s
+-- 本裁定挪动的每个字面量、重新锁定的每个图形计数，都落在这两个分组里。十七个套
+件做一次完整的发现式运行，报告 966 tests、16 failures 和 7 skips。16 项失败没有
+一项落在本裁定编辑的文件里。其中八项出自 `LoadWitnessTest`：它的
+`harness.load_witness()` 在这个 shell 上回答 `None`，因为这是调度器探针，而
+`None` 是文档记载的失败形态。其余各项拿一份已发布的 `.atree` 解码器表跟自身比对
+（198,463 个体素对 198,670，34,866 个砖块对 34,897），或者断言 `_deps` 的路径形
+态。这些失败记录为基线上未复现，而不是已解决，且 `assets/` 处于未跟踪状态。已退
+役的烘焙清单给四次烘焙做过指纹，已退役的 v4 布局工具重新推导过这四次烘焙的字节账
+目。
+
+**未作论断。** 没有在任何调用点手工改过标签文字：一切都经由那两个函数，所以将来
+的改名是一次词表编辑而不是一次扫荡。引用已发布字符串的那些套件，更新后继续引用这
+些字符串，而不是把它们写成预期值。内部 id 不变，这意味着截图对一个通道的称呼与日
+志行不同 -- 这是有意为之的分工，不是疏漏。矢量标记的代价是抗锯齿，所以 10.32 的"
+一种主题色"现在是"一种主题色，加上它与所落表面自身的混色"。一个标记上出现第二种
+色相仍是缺陷，`stray_colors` 依旧这么判定。HUD 的行对齐到离屏抓图报告的那个像
+素，而不是对齐到一个与字体无关的保证。`CONTROL_TEXT_COLUMN` 和 `ARROW_RESERVE`
+就是换一套 Consolas 度量会挪动的两个数字，而会报告这一点的正是那些对齐门禁。
+`tools/visual_acceptance.py` 读过也改过，但没有运行：它需要一个可见的桌面和一个
+真实的控制器。所以步骤 06 的通道回读和五个像素基线没有对照这次改动验证过，而且基
+线会在第一次截图运行时漂移。
+
+## 10.47 折叠三角形是等边的，也不再拿所在行的颜色绘制
+
+**诉求。** 两件事，都关于大纲视图的展开/折叠标记：三角形应当是等边的，而点选一行
+会让它消失。
+
+**三边等长。** `_fold_path` 的顶点与底边取自同一个 `half`，画出的是等腰直角三角
+形 -- 顶边平直、宽 `2 * half`，顶点在顶边下方 `2 * half` 处。现在把顶点放到下方
+`2 * half * FOLD_RISE` 处，`FOLD_RISE` 以字面量写为 `sqrt(3) / 2`。下面三种说法
+指的是同一件事：每条斜边横向走 `half`、纵向走 `half * sqrt(3)`；长度于是就是
+`sqrt(half ** 2 + 3 * half ** 2)` = `2 * half`，与底边相等。对模块给出的每一个
+span 实测 -- 2、3、4、5，对应 5、7、9 和 11 的底边 -- 三条边在 1e-9 内相等，且高
+与底之比精确为 0.8660。盒子在两个轴上都保持以原点为中心。这正是 10.46 的四分之一
+旋转需要的：旋转后的路径落在同一个像素网格上的同一个多边形，而不是同一个形状偏开
+半个像素。
+
+**10.44 锁定的东西只好跟着挪。** 10.44 锁定的是一个正方形标记 -- 行数与底边宽度
+相等 -- 而等边三角形只有那个高度的 0.866。所以折叠盒 `QRect(2, 3, 12, 14)` 现在
+实测为九像素底边之上的七行精确墨迹，`[9, 7, 6, 5, 4, 2, 1]`，对照 10.46 的九行
+`[9, 7, 7, 5, 5, 3, 3, 1, 1]`。全等性挪到了覆盖上，两个方向都精确：朝下形态的覆
+盖行 `[9, 9, 9, 7, 5, 5, 3, 3, 1]` 就是朝右形态的覆盖列；朝右形态的覆盖列
+`[3, 4, 6, 8, 9, 8, 6, 4, 3]` 就是朝下形态的覆盖行。两个标记各覆盖 51 个像素。精
+确核心分别是 34 和 33 -- 旋转后的路径把边落在不同的行上 -- 于是这一对改成相差 1
+像素。斜边更陡，抗锯齿渐变随之变宽，取值从 `{#5a5a5a, #5c5c5c, clear}` 涨到六
+个，全部距要求的灰色不超过五个单位。因此 `only_colors()` 的上限定为六，而
+`stray_colors(ink) == {}` 承载的是 10.32 实际陈述的那条规则。组合框的条带足够
+高，容得下最宽的底边，给出 `[9, 7, 7, 5, 5, 3, 1, 1]`：八行、宽九，所以它的界限
+是 `round(base * FOLD_RISE) +/- 1` 而不是 `base +/- 1`。
+
+**三角形一直拿它本该凸显于其中的那个颜色在画。** 选中的行用
+`palette["selection"]` 填充（10.42），已发布的样式表里
+`selection == accent == #00e5a0`，而委托对同一个状态的应答却是拿
+`palette["accent"]` 画折叠标记：强调色压在强调色上。根行的分支区
+`QRect(4, 0, 16, 20)` 实测有 319 个精确等于强调色的像素、只有 1 个不同于底色 --
+整个标记就这样隐身了。修复只有一行 --
+`mark = palette["fg_on_accent"] if selected else palette["fg_dim"]`，也就是行里
+早已存在 `soft` 中、充当次要墨色的那个值。于是同一个区域在 `#00e5a0` 底色上实测
+`[9, 9, 9, 7, 7, 5, 3, 3, 1]` 共 53 个覆盖像素，其中 22 个精确等于
+`fg_on_accent`。点选与否的序列完全相同，所以选中改变的是行的背景，而不是它的图
+形。组合框和 HUD 各行不受影响并保持强调色：它们坐落在 `bg_alt` 和 `bg_dark` 上，
+绝不会落在可能与自己墨色相同的底色上。
+
+**证据。** `covered_rows()` 并入 `_GrabProbe`，因为既有的辅助方法回答不了这个问
+题：`count(color, coverage=True)` 给出的是这个颜色的精确匹配、发生在它与底色比
+较*之前*，所以强调色行上的强调色标记，报出来就是 320 像素区域中的 320 个覆盖像素
+-- 缺陷把自己测成了自己的证明。两道门禁是新加的，且都对着一次回退跑过。
+`test_the_fold_triangle_has_three_equal_sides` 从路径读回三个顶点；把 10.44 的正
+方形顶点放回去，它就会以 `5.0 != 5.5901699437494745` 失败。同一次回退还会让
+`test_the_fold_marks_are_one_triangle_turned_a_quarter`（断言
+`[9, 7, 7, 5, 5, 3, 3, 1, 1] != [9, 7, 6, 5, 4, 2, 1]`）和组合框门禁（10 行对 9
+的界限）失败。把 `fg_on_accent` 强行设成强调色，选中行的覆盖序列会收缩到一个像
+素，并让 `test_a_selected_row_still_paints_its_fold_mark` 失败。
+`tests.test_ui_docks` 报告 221 OK，用时 6.393 s；`tests.test_ui_app` 连同
+`tests.test_static_rules` 与 `tests.test_static_checks` 157 OK，用时 13.277 s。
+
+**未作论断。** 等边标记比它取代掉的旧标记更小：底边相同，高度只有 0.866 倍，因为
+`_fold_span` 仍然钳制到盒子，量的却是底边 -- 更宽的三角形需要更大的
+`FOLD_SPAN`，那是另一个诉求。`tools/pixel_baseline` 下的五个归档没有重新截图，所
+以其中的大纲视图截图显示的还是正方形标记和那个消失的标记；下一次截图运行会把两者
+都挪动。这里没有任何东西重新测量眼睛，10.46 已按覆盖锁定了它；除了确实存在的那三
+个，其余 `paint_arrow` 调用点都没针对"强调色叠强调色"这种形态做过审查 -- 那三个
+就是全部：委托、`ThemedComboBox.paintEvent` 和 `status_overlay._paint_hud_row`。
+## 10.48 闭合的眼睛不是比展开的更粗的一条线，而是两条叠在一起分不开了
+
+**诉求。** 两件事，分两轮，针对同一条线。第一轮：闭合眼睛的线比展开眼睛的线粗
+重，两者应当一样粗。第二轮针对第一轮的修复：这个修复在本该只有一条线的地方画出了
+两条 -- "双眼皮" -- 而那单独的一条线仍然不能更粗。
+
+**画笔从来就不是差异所在。** `paint_eye` 拿一个 `pen` 构造一支 `QPen`，两种状态
+里的每一笔都交给它 -- 杏仁形轮廓、两片眼睑、闭合的眼睑。`_eye_geometry` 由盒子推
+导出笔画宽度（`EYE_PEN` 1.3，用 `half_w / 9 + 0.6` 按 `EYE_MIN_PEN` 1.1 做钳位，
+18x20 的行盒子算出的笔画宽度是 1.300）。向绘制器要一种粗细却得到两种，这并不是
+实际发生的事。实际发生的是闭合分支画了*两条*弧，顶点间距小于笔宽：
+`half_h * 0.55` 与 `half_h * 0.8`，架在同样的两个角点上、同处 `SEAM_OFFSET`，在
+`half_h` 为 4.67 时即 2.57 与 3.73 -- 相距 1.17 像素，落在 1.3 像素的笔画宽度之
+内。光栅化器把它们并到了一起，于是沿中心列实测，标记是一段连续四个像素的墨段，对
+照展开眼睛的 `[2, 5, 2]`。四条像素宽的带子里装着两条 1.3 像素的线，看上去就是一
+条粗了一倍的线。
+
+**第一次修复回答的是测量，不是眼睛。** 把两条弧拉开 -- 两条取同一个抬升量，下面
+那条整体下移两个笔画宽度 -- 每一列都读出 `[2, 2]`：这是一条粗细正确的线画了两
+遍，正是第二轮请求真正指出的问题。一个 18x20 的盒子横贯中部出现两条平行曲线，那
+就是一条眼睑褶。第一条请求里没有哪一句要过第二条线，也不该因此多出第二条线。
+
+**一条线，一支笔。** 闭合态现在只画一条弧：
+`_lid(half_w, half_h * SEAM_RISE, True, SEAM_OFFSET)`，`SEAM_RISE` 取 0.45、沿用
+自第一次修复，`LASH_GAP` 连同它所描述的那一笔一起删掉。第一轮诉求想要的那个测量
+不会因此改变 -- 一条弧按构造就是一支笔的厚度，也不再有第二笔可与它融合或并立在一
+旁。沿中心列和左右各三列，闭合形态都读作 `[2]`，而展开眼睛的 `[2, 5, 2]` 正好说
+明这支笔画一条线要占多少：两个像素，同样那两个像素。闭合态的覆盖行宽为
+`[6, 10, 13, 9]`，列宽为 `[2, 2, 3, 2, 3, 2, 2, 2, 2, 2, 2, 2, 3, 2, 3, 2, 2]`
+（严格回文，无偏斜），墨迹落在盒子的第 9 到 12 行，画布上仅有的颜色是 `#000000`
+和 `clear`。盒子实测 38 个着墨像素，对照展开眼睛的 96 -- 这把 10.44 的"未绘制是
+较轻的形态"推得比此前两个版本都更远：融合的一对得分 58，拉开的一对得分 74。
+
+**证据。** `runs_at()` 并入 `_GrabProbe`：它遍历一列并返回其中各段墨迹的长度，这
+正好对应两轮诉求要问的事 -- 几条线、每条多粗。门禁是
+`test_the_two_eye_states_are_two_shapes_not_one_fill`，现在锁定展开
+`[2, 5, 2]`、闭合 `[2]`，以及中心两旁六列每列都是 `[2]`，与那里仍然成立的 10.44
+规则并列（闭合时接缝上方无物、瞳孔展开时填满而闭合时不填满、列镜像）。两个早期的
+标记都拿来对它运行过，且都失败：融合的一对报告一条四像素的带，拉开的一对报告
+`[2, 2]`，三个之中只有已发布的单条弧通过。在活动行上、`#f2f2f2` 之上，未绘制的眼
+睛得分 2 个精确墨像素和 42 个覆盖像素，接缝上方一无所有 -- 融合对 3 和 58，拉开
+对 6 和 88 -- 而绘制一侧不受影响，仍是 7 个精确、107 个覆盖、上方 48 个、瞳孔在
+它覆盖的 9 个中精确占 5 个；取消绘制让这一行回到 42。 `tests.test_ui_docks` 报告
+221 OK，用时 5.692 s；ui 与 static 分组合计 408 OK，用时 18.669 s；83 个文件
+ASCII 干净，69 个 Python 3.10 干净。
+
+**未作论断之处。** 闭合态就是一条线：闭合的眼睛不再携带任何下眼睑，所以 10.44 与
+10.46 对它的描述 -- "横穿中部的接缝，下面一段弧" -- 到此作废，两种状态现在的区
+别变成杏仁形加瞳孔对单独一条弧。弧的抬升取杏仁形半高的 0.45，是在这一行自己的盒
+子上量得正确的那个值，而不是关于闭合的眼睛该长什么样的论断。盒子仍然框得住它：尺
+寸 12、14、16、20 和 24 都把墨迹保持在所请求的正方形之内，bbox 分别为
+`(0,5,10,7)`、`(1,6,11,8)`、`(0,7,14,10)`、`(1,9,17,12)` 和 `(3,11,19,14)`，且每
+个尺寸的沿中线读数都是 `[2]`。`EYE_PEN`、`EYE_MIN_PEN`、`SEAM_OFFSET` 与笔画钳位
+没有变化，展开态逐字节如旧，`paint_eye` 的其余调用点一个都没碰过。
+
+## 10.49 材质编辑器是一份属性清单：贴图与数值是同一种东西
+
+**诉求。** 三项决定和五个可视化入口，全部关于 10.41 建造的那个面板。第一，参数块
+原本是埋在表单里的第二层滚动区，而表单给每一行都设了上限，带十个滑杆的模型因此完
+全不可用；美术师要对照的两样东西 -- 贴图与给它上色的数值 -- 反而隔得最远。诉求就
+是取消"参数区"这个概念，把贴图与参数铺排成**同一层里的一份清单**，贴图在前。第
+二，一次编辑必须在**下一帧、合并后**抵达视口 -- 不是每次击键推送一次，也不是 120
+ms 的去抖。第三，撤销要做到**整项**，不做双向定位，也不扰动停靠布局。五个入口
+是：贴图自己的缩略图、向量字段旁的色块、每行的回退入口与整材质的 Reset All 并
+存、逐行拖放，还有一份常驻屏幕的拒收名称报告。
+
+**一列，一层。** 面板现在只有一个 `QScrollArea`，即 `props_scroll`。着色模型行、
+两条贴图行、alpha clip、着色判定值和参数宿主都由它并列承载 -- 参数宿主没有自己的
+标题和外框，因为参数和贴图一样，都是材质的一个属性。所有行共用同一个标签列
+（`ROW_LABEL_W`）：这里用固定值而不是最小值，因为最小值会让一个 27 字符的参数名
+撑大自己那一行的标签，贴图行与参数行就不再对齐。名字放不下时由 `_RowLabel` 从尾
+部省略，省略号用 `~`，也就是贴图行和状态叠加层都在用的那个符号，完整字符串保留在
+工具提示里。
+
+**下一帧，合并送达。** `material_changed` 和 `material_loaded` 抵达
+`MainWindow._on_material_edited`，由这个方法请求视口 `request_material_sync()`。
+这一步只是把面板标记为过期，再调用 `mark_dirty()`。推送只在 `_draw_once` 的开头
+经 `sync_materials` 发生一次 -- 于是同一个 `DEFAULT_PUMP_MS` 帧内的任意多次编
+辑，会合成一次交接。这里做成入口而不是直接调用，原因出在渲染路径上：无头控制器的
+`render_to_canvas` 绕开了 `set_materials`，所以必须通知视口，让它重新同步当前持
+有的那张表。
+
+**回退之路的两种权威来源。** 贴图路径、alpha clip、着色判定值和模型，都是资产里
+写明的事实，所以 Reset All 把它们还原成 `authored_view` 在清单首次读出时拍下的快
+照 -- 这就是重置不需要重新加载的原因。参数没有逐资产的声明（一个 `.T3D` 携带任意
+子集），所以它们回到着色模型声明的状态，也就是 dev1 的
+`MaterialTable.reset_params`，再由控制器的 `reset_material` 转达。放弃着色判定值
+并不是重新勾选那个框：资产什么都没声明时，只有清除入口（`clear_double_sided`）才
+能恢复"答复重新来自名字"，这行调用它，并记录一次 `cleared` 写入，而不是一次布尔
+写入。
+
+**不归面板拥有的图片。** 已发布的树皮贴图是 4096 px，所以缩略图在 GUI 线程之外解
+码：`_ThumbTask`（一个 `QRunnable`）向 facade 的可选入口 `texture_pixels` 发问，
+并发回一个 `QImage` -- 绝不发 `QPixmap`，因为它不可重入。面板按路径转换并缓存结
+果，同时记下那些没有给出答复的路径，以便每条只问一次。色块是数值的读出而不是图
+标，所以允许出现调色板之外的颜色。`QColorDialog` 只管 0..1，字段却保留规格允许的
+完整 0..10：这个资产家族用大于 1 的系数提亮一张贴图，拒绝这类系数的字段会丢掉一
+个真实值。目录里的参数 `description`（即工具提示）和像素都经由 facade 的入口取
+得：`atreeviewer/ui` 在模块级依旧不导入 core、render 或 cli；一个无法应答的会话
+既不显示滑杆也不显示图片，绝不显示凭空编造的内容。
+
+**落在指针所在之处。** 每一行都是自己的 `_DropRow`，按扩展名决定接不接受，所以
+`.TGA` 落不到 `.T3D` 入口上，反过来也一样。从拖到写，中间没有模式切换，也没有"
+放进哪个槽？"对话框。`.T3D` 加载器会丢弃查看器没有着色器可用的那些参数，并把它们
+列出：`last_ignored` 和它对应的行在加载结束之后仍然存在，行里写明数量，工具提示
+承载每一个被拒收的名字。理由是：材质只应用了一半时，界面必须把这处缺口显示出来。
+
+**证据。** `TestMaterialEditor` 增长到 31 个用例，其中八个是新增的：扁平清单（只
+有一个 `QScrollArea`，没有嵌套的 `params_scroll`，参数宿主就在它里面）、合并同步
+（三次 `request_material_sync` 调用在一帧内变成一次 `sync_materials`）、Reset
+All 回到两种权威来源、单行重置只挪动自己那一行、`clear_shading` 把答复交还给资
+产、解码出的缩略图抵达自己所在的行、可选入口没有任何产出的情形、逐行的扩展名过滤
+与拖放、常驻的忽略报告，还有颜色字段保留 2.0 而色块显示截断后的值。
+`tests.test_ui_docks` 连同两个 static 分组报告 303 OK。可视化验收的步骤 09 行为
+检查全部通过：alpha clip 偏离默认值、两张贴图的接受都附有理由、每条贴图行把文件
+名画完整而不裁切、完整路径能在工具提示里取到、只有一个 `.T3D` 入口且没有预设入
+口、Load Material 抵达自己所在的行。另有 83 个文件保持 ASCII 干净，69 个保持
+Python 3.10 干净。
+
+**未作论断之处。** 整项撤销就是一个 Reset All 按钮，不是历史栈；这套改动里没有任
+何东西会去资产里定位参数，也不会移动停靠面板。标签列固定在 `ROW_LABEL_W` 并做省
+略 -- 比这列更长的名字在屏幕上截短、在工具提示里保持完整，而不是换行。缩略图按存
+储原样显示，而不是解码后的法线向量。步骤 09 的像素基线只在有可见桌面时才比对；离
+屏截图不会对照桌面基线归档。`test_core_format`、`test_render_voxel` 与
+`test_cli_end_to_end` 中失败的 RealAsset 体素与砖块计数（`198463 != 198670`、
+`34866 != 34897`）属于 worktree 的资产环境，而且早于这次改动：把这里的所有编辑都
+stash 起来后它们照样复现，其中没有一条走材质编辑器的路径。
+
+## 10.50 做镜像采样的贴图只有一种行序，行序属于贴图本身
+
+**报告。** 材质加载之后，可视化通道显示的贴图完全错误 -- 体素路径和网格路径都是
+如此。后半句才是起约束作用的部分，不是细节：两条路径既不共享缓冲、着色器入口和记
+录布局，也不共享 LOD 选择。它们只在采样链里共享三样东西 -- `uv0` 值、装着两张贴
+图的绑定组、采样器 -- 所以缺陷若只出在一条路径上，就解释不了这一对现象；出问题的
+是 UV 或纹素。
+
+**已排除项与其排除依据。** 材质表把材质 0 解析为 `TwoSided_Material`、材质 1 解
+析为 `Tileable_Material`，这两个名字正是 `Showcase_Tree.cpp` 用 Megaplant 行替换
+进去的那两个，槽位也是同样的两对；`material_id` 字段段则把叶画在 0、枝画在 1。
+UV 的*数据*完好：1 套、16 位，把表示 28 的 `uv0` 画成点，就能逐岛复现图集布局；
+92595 个顶点里有 92447 个落在 0..1 之内（42 的 57782 个里有 57756 个，49 的
+30315 个里有 30305 个），其余是树干有意为之的 `v > 1` 平铺。两个记录布局都与各自
+的着色器结构体一致；绑定组就是文档写的四个条目，偏移也在文档写的位置；
+`eval_megaplant_leaves` / `eval_megaplant_trunk` 与
+`MegaplantLeavesCommon.slang` 逐行相符。这些地方都没有坏，而每一条死胡同都花掉一
+个探针。
+
+**问题的实际位置。** 把每个表示的 UV 三角形栅格化成一张掩码，再按垂直位置给图集
+alpha 打分：表示 49 不翻转读到 0.5086，翻转只有 0.3509；表示 42 是 0.5718 对
+0.3888。让掩码上下平移扫描，而不只是镜像，唯一的峰值落在零位移处（42 为 0.5207，
+翻转时的最好分数 0.3789 出现在负十六处）。因此误差是单纯的行序镜像，跟缩放、步长
+或半个纹素都无关。`.atree` 保留导出工具的 UV 原点 -- `v = 0` 在图像底部，算法就
+是 `docs/FORMAT.md` 写的 `uv = bias + q * scale`，之上不再叠加任何东西 -- wgpu
+也从第一个上传行读 `v = 0`；PIL 交回的解码结果却一律自上而下。此前贴图就是按解码
+出来的顺序上传的。
+
+**作出定论的 A/B。** 同一节点、同一表示、同一相机，只留一个变量：把
+`material 0 map bc` 指向 PIL 解码出来的花叶图集，画出来是一团粉绿糊状物，一条条
+黑色横带切过画面 -- 透明边缘落进了岛内；换成同一个文件上下翻转后的版本，画出来就
+是一树樱花，完全没有黑色。四张正式版 `.TGA` 贴图头部的描述符 bit 5 都是 0，PIL
+因此把它们统一按自上而下返回；探针确认 PIL 对待 PNG 也一视同仁，所以修复不能按容
+器分开处理。
+
+**一次翻转，只在一处，在生成 mip 层之前。**
+`render/materials_gpu.load_image_rgba` 返回 `array[::-1]`，mip 循环又直接缩放这
+个函数的返回值，所有层级因此继承同一顺序，不会跟 level 0 互相矛盾。翻转才是常
+规，所以函数带一个默认开启的 `flip_rows` 参数；绝不能翻转的调用方要明说，而不是
+事后再倒回去。GPU 一侧，加载器唯一的调用方 `MaterialLibrary.texture` 用默认值。
+材质编辑器的缩略图入口 `cli.controller.texture_pixels` 传 `flip_rows=False`，因
+为这些字节直接送进 `QImage`，而那里 row 0 就是图片顶部；若照 GPU 要的那个顺序
+传，面板里每一张贴图都会上下颠倒。dev1 在本裁定撰写期间才落地那个入口，第二个调
+用方因此出现在第一笔提交之后，而不是之前：这个标志只是把唯一一次倒序挪到两个需要
+相反答案的消费者之间，也正是它让整件事仍然只有一次翻转。改 `core/decode.py` 的方
+案被有意否决：`tests/test_channels_synthetic.py` 把 `geo.uv_sets[i]` 锁定在
+`quantized * scale + bias` 上、容差 `atol 1e-7`，`tests/test_core_format.py` 锁
+定函数本身，改过之后 `uv0` 通道就不再报告存储的数值 -- 一个悄悄重投影自身数值的
+诊断比这个缺陷更糟。参考示例从另一侧到达同一画面，把 `UsdPreviewSurface` 的 y 翻
+转烘焙进导入的 UV（`Showcase_Tree.cpp`: "Its UVs already carry the
+UsdPreviewSurface y-flip, which SceneBuilder baked in from the imported
+material's texture transform"），这就是两者在颜色贴图与法线贴图上都能逐纹素相符
+的原因。任何第二次翻转 -- 在解码里、在 `decode_normal_map` 里、在 G 通道取负里
+-- 都会把缺陷放回来。
+
+**证据。** 六个用例。其中三个在未打补丁的树上失败，报出的正是当初写它们时要打印
+的消息：`test_map_row_order_reaches_the_frame` 报告
+`the top of the frame reads [30, 60, 240], not the authored top band [240, 30, 30]`
+，`test_rows_are_reversed_against_the_decode` 报
+`[240, 30, 30, 255] != [30, 60, 240, 255]`，
+`test_downscaling_keeps_the_same_order` 报 `30 not greater than 240`。第四个
+`test_png_and_tga_land_in_the_same_order` 无论修不修都通过，这是有意的 -- 它锁定
+的是跨容器一致性而不是方向，明说这一点，才不至于让人把它读成偶然。GPU 用例需要一
+个别的用例都没有的测试 fixture，就是上红下蓝的 `_write_banded_map`：这里现有的每
+张贴图不是平色就是对称，颠倒着上传画出的还是同一幅图，任何断言都看不见这个缺陷。
+最后两个用例守的是这次合并，而不是缺陷本身：
+`test_the_flag_hands_back_the_files_own_rows` 向加载器要 `flip_rows=False`，希望
+拿回文件自己的第一行；`test_the_thumbnail_door_answers_with_the_files_own_rows`
+则通过真实的控制器得到这个答案。两者在这个标志引入之前的提交上都会失败 -- 那时把
+视口扶正的翻转把材质编辑器弄倒了 -- 在这里则通过。`test_render_channels` 从
+`main` 上的 100 pass、0 fail 变为这里的 105 pass、0 fail，五个新用例就是全部差
+异；`test_cli_end_to_end` 从 97 pass、3 fail、1 error 变为 99 pass、3 fail、0
+error，差值是一个新用例，加上那个不再报错的见证读数用例。两棵树的完整测试套件都
+在 `--budget 160` 下运行，两次运行开头与结尾的负载见证读数都落在 1.60 安静区间内
+（main 先 1.41x 后 1.20x，本分支先 1.20x 后 1.06x）：`main` 在 7bd7e36 为 971
+pass、8 fail、1 error、7 skip，用时 52.36 s；本分支为 978 pass、8 fail、0
+error、7 skip，用时 41.82 s。多出七个通过，两边失败的八个用例名也完全一致 -- 三
+个 `RealAssetTest` 计数不符、`ContainerLoadTest.test_summary_is_json_friendly`、
+`DepsTest.test_pydeps_candidates_are_ancestors`、两个 `PerformanceTest` 解码预
+算，还有
+`VoxelMaterialSplitTest.test_real_voxel_representation_splits_into_material_runs`
+--也就是 10.49 已经点名的那个 worktree 资产环境，这里的任何编辑都碰不到它们。唯
+一换成通过的用例是
+`LoadWitnessTest.test_the_witness_measures_a_bounded_deterministic_workload`，在
+`main` 上 error、在这里 pass -- 那是见证读数在读这台机器，不是对本分支下结论。
+`main` 上通过的用例，没有一个在这里转为失败。83 个文件 ASCII 干净，69 个文件
+Python 3.10 干净。
+
+**未作论断。** 这里检视的是正式版资产，走 CLI 自身的通道渲染。没有重新生成任何像
+素基线，也没有这个义务：五张存档截图分别是空渐变、10.42 刻意让加载后变空的那一
+帧、一个已绘制的节点、大纲面板、部件形态的材质面板，而且 `visual_acceptance.py`
+在每张视口截图之后才加载它的 `.T3D`，所以没有一张存档图展示过带贴图的表面。这个
+工具需要一个活动窗口，没有运行。`core/` 没有任何改动，数组、`uv0` 通道和 CLI 读
+数报告的内容因此与之前完全相同；控制器那处编辑也只是缩略图入口传入的一个关键字。
+这里的论断只针对这批资产的原点约定，不涉及一般意义上的 `.atree`：将来若真出现把
+`v = 0` 存在顶部的导出，需要的是容器内自己的标志，而不是在这里再加第二次补偿翻
+转。
+## 10.51 远裁剪面只按某一个机位实测，十几格滚轮之后就把模型整个裁掉
+
+**报告。** 滚轮向外滚过某个阈值，树不是缩小，而是消失：视口只返回空的背景渐变，
+其间的每条命令都报告成功。正式版资产 A 上，画面在第 15 与第 16 个向外刻度之间从
+`coverage 0.00158` 跌到恰好 `0.0`，并保持到扫描结束；fixture 上走同样的行程，第
+16 格就把画面清空。"多滚了几格"就是全部余量，所以这不是极限机位，而且回复里没有
+一句话说出了问题。
+
+**已排除项与其排除依据。** 不是绘制集：操作序列是 `node draw all` 之后每格一条
+`camera zoom -120`，覆盖率平滑下降了十五步，画面在其中一步变空，所以在停止之前，
+几何一直都在抵达渲染器。不是 CPU 剔除：`render/voxel_compute.frustum_planes` 用
+绘制这一帧所用的同一个 `proj @ view` 构造六个平面，而
+`render/renderer.frustum_planes_for` 返回 `None` 意味着什么都不剔除 -- 分歧不可
+能出在剔除与投影不一致这一侧。不是相机：`core/camera.OrbitCamera.zoom` 从 32.599
+起每向外一格把 `distance` 乘以 1.1，扫描读到 57.75、123.79、149.79、321.09 --
+有限且单调，所以视点既没有瞬移也没有穿过模型。不是帧路径：空会话做同样的推拉，背
+景渐变始终不变，因为没有包围球可供测量。
+
+**问题的实际位置。** 深度范围是一张快照。`_fit_camera` 和 `_focus_camera` 各自调
+用一次 `camera_util.fit_view`，把返回的 `near`/`far` 复制下来；
+`drive_camera("zoom")` 只动环绕距离，而 `camera_matrices()` 继续用较早某个机位选
+定的值构造 `perspective(fov, aspect, near, far)`。资产 A 的适配给出
+`0.1304/141.144`，第十六格向外把视点放到 149.79，于是整个模型落在一个没人动过的
+远裁剪面之后。fixture 暴露出同一缺陷的两个入口：一次适配给出 `0.0716/77.5`，画面
+在第 16 格变空；一次对小枝的聚焦给出 `0.0099/10.7`，画面在第 20 格变空。第二个入
+口的历史在代码里而不在裁定里：10.36 把这段飞行放进 `camera focus`，形式是一串包
+围盒，而 `_focus_camera` 和 `ui/facade.focus_camera` 都记录了：面对一根抵达时会
+被裁掉的小枝，当时的做法是把包围盒交给 `fit_view`，好让范围来自盒子。这修好了抵
+达的那一刻，却让范围仍是机位的快照 -- 上面第 20 格的读数就是这么来的。
+
+**规则。** 裁剪范围是活动相机的一项属性，因此每帧都要从两个数里导出，而这两个数
+此前的控制器都没用过：视点到中心的间距，还有资产的包围球。这项策略放在
+`render/camera_util.depth_range(distance, radius)` 里 -- `fit_view` 把算术原封不
+动地委托给它，所以作出决定的地方仍然恰好只有一个；契约里 `9.1.2` 这个简写指向
+9.1 节第 2 条，要求的就是这一点 -- 策略是 `near = gap * 0.005`、下限 `1e-4`，加
+上 `far = gap + radius * 12`，于是范围随相机移动，也随相机收紧。
+
+这句话里的三个部分才是真正的内容。问题出在**间距**上，而不是
+`OrbitCamera.distance`，因为只要相机不朝向球心，两者就不相等 -- 而每一次平移、每
+一次聚焦之后都是如此；fixture 上，适配机位处两者就不一致，17.9 对 14.32。问题也
+出在 **资产**的包围球上，而不是相机恰好框住的那个盒子，因为以所框盒子为基准测量
+的范围，只需要装得下这个盒子包住的东西 -- 上面小枝的盒子半径 0.73，资产的半径是
+5.27，这就等于把整棵树排除在外。还有 `MAX_DEPTH_RATIO = 1e4`，限制 `depth24plus`
+需要解析的范围能有多宽，所以跟随相机不会把省下的余量又变回深度条纹；fixture 整
+场扫描最差的读数是 1248。
+
+**入口在哪里。** `camera_matrices()` 是投影通往渲染器的唯一路径，所以刷新就在这
+一处运行，任何调用方都不能靠移动相机对象本身绕过它 -- 而 `ui/viewport_tab.py` 和
+`ui/facade.py` 恰恰就是这么做的，这也是修复不在滚轮处理程序里的原因。
+`camera_state()` 在组装回复之前先刷新，因此回复不可能报告一个机位的范围、画面却
+按另一个机位绘制。范围写回会话的 `near` 和 `far`，而不是只写进局部变量：
+`test_camera_state_is_composed_from_public_attributes` 早已成立，它锁定的前提是
+`camera_matrices()` 等于 `perspective(state.near, state.far)`，只改矩阵的刷新会
+破坏这个前提。`_content_sphere()` 按资源缓存这个球，所以拖动不会重读数组表；
+`dispose()` 则连同它描述的那个资源一起丢弃缓存。
+
+**证据。** 资产 A 在 320x200，每格一条 `camera zoom -120`：修复前，范围在整个扫
+描期间硬性锁定在 `0.1304/141.144`，覆盖率在第 0、14、15 和 16 格分别读到
+0.02691、0.00197、0.00158，然后是 0.0；修复后，范围一路走到 `1.6054/436.14`，在
+旧范围仍然成立的几格，覆盖率读到同样的 0.02691、0.00197、0.00158，随后是
+0.00128、0.00055、0.00022 -- 树在缩小，而不是消失。fixture 在 640x400 下，直到第
+15 格都画出完全相同的表和完全相同的覆盖像素数，随后第 16 格是 68 像素对 0，第
+20 格是 34 对 0；从一次聚焦出发，同样的行程在第 20 格给出 1692 像素对 0。
+
+默认画面纹丝不动。把正式版行为与本分支做签名比对：相机和绘制集相同，只有范围不
+同。适配机位、聚焦抵达和小枝飞行三者都报告完全相同的帧签名，`focus_then_zoom_4`
+在 256000 个像素中有 0 个不同。真正不得不扩大范围的那两个机位，在 256000 个像素
+中分别差 1 个和 11 个，且两者的覆盖像素数完全相同 -- 这一对差异说明的是一个法线
+和它的邻居跨越遮挡边界互换了位置：更宽的范围重新打破了深度平局，而不是轮廓移动
+了。
+
+`ControllerBehaviourTest` 中有两个用例守住这条规则：
+`test_the_wheel_cannot_scroll_the_model_behind_the_far_plane` 和
+`test_a_focus_flight_still_holds_the_model_after_the_wheel`。两个用例的失败都对
+照正式版行为确认过，不是想当然：在本分支自己的代码库里把刷新屏蔽掉，会在每个用例
+里触发远裁剪面断言与像素断言，两帧回来的覆盖像素为 0；在这里则测得 34 和 1692。
+
+**未作论断。** 近平面不会一路把模型切进眼睛里：比 `gap * 0.005` 更近的几何照样被
+裁掉，那正是贴近飞行穿过时会切掉、也一直在切掉的那层薄片。平移得足够远、把树留在
+视锥之外时，前后都仍会渲染出一帧空白 -- 那是模型在屏幕外，不是裁剪所致，这里没有
+任何断言与此相左。极端的推拉（资产 A 上 gap 1475 和 3826）覆盖读数为 0，因为那里
+的树已小于一个像素；把同一个机位对着固定的 `1e-3/1e7` 范围绘制，返回同样的覆盖
+-- 这次测量说明范围不是原因。没有重新生成任何像素基线，`visual_acceptance.py` 也
+没有运行：它需要一个活动窗口，而且 10.50 里关于它加载顺序的那条按语仍然适用。
+`ui/` 和 `app.py` 未动，所以 Qt 一侧继承这条规则，而不是长出自己的副本 -- 这正是
+9.6 明令禁止的做法。
+
+**归属方。** dev3 已在 `dev3` 上落地此项，改动包括 `render/camera_util.py`
+[dev2]，以及 `cli/controller.py` 加 `tests/test_cli_end_to_end.py` [dev4] -- 第
+1 节把这些文件指派给了别处。这一划分是有意的：策略放在 dev2 的模块里，让 9.1.2
+的单一来源在这次修复之后仍然成立，控制器只测量自己看得见的间距。`core/` 没有任何
+改动，9.2 里也没有任何签名移动，各分支因此仍可独立导入；这两个文件是保留还是重新
+指派，由项目经理在合并时定夺。
+
+## 10.52 材质面板是一张表：无边框盒，一条规则，一种行距，三列
+
+**诉求。** 10.49 铺平后的材质面板引出七条具体意见，说的都是同一个问题的七个侧
+面。参数列表外层有个边框盒，把它去掉，改用一条水平线把它和材质选择器分开。色块要
+放到其他控件起始的那一列。每一行等高，这样两个参数名之间的距离就不再取决于中间放
+着哪种控件。表头 -- 它的 `Material` 字样、它的下拉框、它的 Reset All 标记 -- 要
+跟下面的各行对齐。底部的材质路径行删掉。别再让参数名在明亮的表头旁边显得灰暗。还
+有，别让列表的滚动条压在重置列上。
+
+**一条规则，而非一个边框。** 样式表给每个 `QAbstractScrollArea` 一条 1 px 边框，
+而 `setFrameShape(QFrame.NoFrame)` 关不掉带样式的边框，因为样式表的优先级高于
+frame shape。因此面板给部件命名（`materialPropsScroll`），给它一条局部规则把边框
+去掉，这与 `viewport_tab` 和 `status_overlay` 用的手法相同；再在选择器和列表之间
+放一条 1 px 的 `props_rule`，让两者仍有分界。主题化、700x640 下，取滚动区自身矩
+形的抓取图来量：修复前四条边都读到 `#000000`，视口缩在内侧一像素处（676x494 的区
+域里视口是 674x492）；修复后空出来的左、右、下三条边读到 `#ffffff`，视口就是整个
+区域（676x525 -- 更高，因为路径行没了）。
+
+**一种行距。** `ROW_H = CONTROL_H + 2 * SPACING + 2` 等于 36，每一行都锁定在这个
+值上。行自身的内容不再决定高度：复选框是 14 px，spin box 是 36，所以列表此前忽高
+忽低，名字列实测为 `42, 42, 42, 42, 26, 42` -- 那个 26 是 shading side 所在的
+行。锁定之后，行距处处是 `ROW_H + SPACING`，固定行和参数行一样。列表的高度因此就
+是各行之和，这正是 `props_layout` 采用 `QLayout.SetMinimumSize` 的原因：没有它，
+矮面板会把各行挤成一个没有滚动条的残段，而不是按需要长出滚动条。
+
+**表头就是这张表的第一行。** 表头过去按样式默认的边距排布局，所以四边实测都是 9
+px，下拉框从 x 123 起排，各行却从 166 起。现在改采用行的度量：`material_label`
+固定为 `ROW_LABEL_W`，条目之间是 `SPACING // 2`，右边距则交给
+`_sync_header_gutter` 负责。这个右边距不是常量，因为表头位于那个视口之外，而行的
+裁剪正以这个视口为准：gutter 等于
+`props_scroll.width() - props_scroll.viewport().width()`，也就是这个区域实际扣留
+的宽度。这个宽度来自视口自己的 `Resize`，所以由一个事件过滤器监听它，另有一个
+`resizeEvent` 覆盖面板自身的尺寸变化。`bar.isHidden()` 和 `bar.width()` 是最初的
+猜想，结果两个读数都不准 -- 滚动条存在、也宽，却没有预留任何位置。
+
+**色块是画出来的，不是居中的。** `QToolButton` 会把它拿到的图标居中，而按钮比那
+个方块更宽，于是色块落在本行各输入框、还有上方缩略图右边三个像素处 -- 屏幕上是一
+列，实际却是两列。`_SwatchButton` 自己声明自己的几何，而不是指望样式表配合 `:22`
+x20 的部件，16 px 见方的块从 x 0 起、带 1 px 描边，于是点击目标保持重置标记的尺
+寸，而墨迹从第 0 列开始，部件也从 `clip_spin` 和 `model_combo` 开始的地方开始。
+
+**名字只出现一次，只用一种颜色。** 底部的路径行删掉了，整个名字挂在选择器条目
+上，写作 `material_combo.setItemData(position, name, Qt.ToolTipRole)` -- PySide6
+里没有 `setItemToolTip`，这就是写入走 item data 的原因。行标签不再用样式表的
+`dim` 角色：参数名正是需要用户去编辑的内容，一个发灰的名字挨着一个发黑的
+`Material`，只会让人以为这一行点不动。
+
+**重置列，以及一行允许宽到什么程度。** 行的最小宽度曾是 515 px，所以列表一溢出，
+先裁掉的是最后一列，而不是出水平滚动条（`HorizontalScrollBarAlwaysOff` 是有意为
+之：只用一个轴，垂直轴）。`_PathLabel` 让出自己那行的多余宽度：
+`QSizePolicy.Ignored` 配一个 `PATH_MIN_W` 下限，可见文本缩短到这一行真正分给它的
+宽度，完整路径放进 tooltip。这一改把纹理行的最小宽度压到 295 px，低于正式版窗口
+的 dock 交给面板的 450 到 466 px，所以满列表读到的是滚动条，而不是裁剪。
+
+**两个入口是标记，省下的宽度归名字。** 第 7 条诉求花掉的正是第 7 条诉求赢回的像
+素。一个写着 Browse 的 `QPushButton` 实测 98 px，一个写着 Clear 的实测 86 px；而
+在行不再允许溢出之后，这两个词在 450 px 的一行里只给纹理名留下 55 px -- 这个输入
+框于是只能画出 30 个字符的文件名中的七个字符，然后裁断，因为过去无论路径内容是什
+么，缩短都会停在 6 个字符。两处的问题出于同一个原因：这两个词的宽度都从名字列里
+扣。于是两个入口变成重置标记已经占用的那一列上的标记（`_mark_button`，22x20，
+`icons.browse_icon` 和 `icons.clear_icon`，两个词保留在 `toolTip` 和
+`accessibleName` 里，一如 `_reset_button` 守住自己那一格），`_PathLabel` 则一路
+缩短，直到画出的内容装得下分给它的宽度，只在 `PATH_MIN_CHARS` 处停下，因为两个字
+符的尾巴仍是尾巴。这一行现在读作：名字 195 px，三个标记各 22 px，止于视口自己的
+边缘 -- 正式版 dock 里是 `~y_01_Bark_C.TGA`，700 px 的面板上则是全部 30 个字符。
+`tools/visual_acceptance.py` 的 step 09 就是逮住这件事的门禁 -- 它拿标签自身的
+`sizeHint` 度量名字列，在 `(84, 40)` 处报失败，又在
+`PASS ... shown {'~_Bark_C.TGA', ...}` 处恢复为通过。这些字形按路径绘制，理由就
+是 10.46 给眼睛标记和重置环的那个理由；它们也加入 `close`/`float`/`arrow` 的遍
+历，把 `ICON_SIZES` 点名的每个尺寸上的主题颜色都过一遍。
+
+**证据。** `TestMaterialEditorGrid` 中八个用例，`TestMaterialEditor` 中三个重写
+用例：从抓取图上测量边框与那条分隔线；色块的首个着墨列、它的 x 对照 spin box；行
+高与单一的名字行距；表头的三列对照每一行的三列；一个溢出的列表，表头 gutter、行
+边缘与滚动条三者一致；一个纹理行，两个入口是与重置标记同一规格的标记，行有余地时
+名字完整，缩到列表自身下限也从不裁剪，且两种宽度下标记都留在视口之内；不存在的路
+径行，名字作为 item data 仍可取到；最后是拿表头对比的标签墨色。
+`tests.test_ui_docks` 跑 243 个用例，0 failures、0 errors、0 个泄漏部件；完整门
+禁 `tests/selftest.py --quiet` 跑 986 个用例，0 failures、0 errors、7 skips，用
+时 40.8 s，两个 load witness 采样都在安静区间内；83 个文件 ASCII 干净，69 个文件
+Python 3.10 干净。`tools/visual_acceptance.py --allow-offscreen --only 02,09`
+在正式版资产上对 step 09 的每一项行为检查都报 PASS，包括两行贴图的文件名，以及从
+所在行取到的存储路径；它仍报失败的五项检查，是那些在未经修改的代码库上同样报失败
+的离屏检查（方形边框检查、三个按归档尺寸 2x 测量的像素基线，还有它们的汇总）。边
+框这个用例自带反向验证 -- 在用例内用 `unpolish`/`polish` 把局部规则从部件上撤掉
+-- 同样的遍历会重新发现那条黑边、视口也退回区域内 2 px 处，把规则放回去两者又都
+复原。三个重写用例，就是读已删除的 `name_label` 的那两个，加上从一个如今自绘的部
+件读取图标的那个。dock 这一轮仍报失败的只有一件事：它自己的计时 -- 这里是 5.6
+s，而模块的预算是 5.2 s；同一套件在未经修改的代码库上，本机实测 5.4 到 5.7 s，八
+个新用例只占其中 0.14 s -- 预算是在更快的宿主机上标定的，为了补回这点差额，没有
+删减也没有放慢任何东西。另有一次完整门禁的运行，当时另一个进程正在读同一份资产，
+测得 15 个 failures；这 15 个全是 load witness 拒绝采样，外加一次尚未完成解码的
+体素计数，而上面那次安静的运行，就是同一棵树在别无他物运行时给出的结果。
+
+**未作论断。** 路径行的另一项工作 -- 选中文字以便复制 -- 如今没有替代：全名现在
+只能在悬停时读到，无法用拖拽摘取。两个入口在屏幕上失去了文字，这正是名字列换回那
+一列宽度的代价：从没有在本面板上悬停过某个标记的使用者，不得不去辨认一个字形；而
+这些字形是新加的，程序里此前没有任何界面向用户说明过它们。比列表自身 357 px 下限
+更窄的面板仍会裁掉最后一列，而不是换行或缩小固定的名字列，这跟 10.49 固定
+`ROW_LABEL_W` 时做的是同一个取舍；低于这个下限时，纹理名保持 `PATH_MIN_W` 并切得
+更短，而不是把一个标记挤出去。step 09 的像素基线没有重新生成：在未经修改的代码库
+上，它同样按本机归档尺寸的 2x 测量，所以在这里新拍一张并不能跟正式版那张相比。除
+面板和它的字形、本 worktree 的测试和本记录表之外，别的东西一律没动：容器、控制
+器、渲染路径都没有碰。
+
+## 10.53 滚轮用来滚动列表，不去编辑自己掠过的控件
+
+**诉求。** "鼠标一掠过输入框，滚轮就把值改错了。让输入框不再响应滚轮。" 这条诉求
+冲着材质面板而来，而面板恰恰是滚轮最容易出错的地方：面板上的行是整个程序里唯一一
+路要滚过各种数值的长列表。后续反馈补上了第一个答复漏掉的另一半：值不再动了，但指
+针底下的输入框还是拿走了键盘光标。
+
+**一次悬停当时究竟造成了什么。** 在 505x300 的面板上实测：由
+`FakeController(9, materials=2)` 承载 `megaplant_leaves`，把一格 120 的滚轮投给
+指针底下的部件，其间没有任何控件拥有焦点。结果 Alpha Clip 输入框从 0.333 跳到
+0.343，一个参数输入框从 1.000 跳到 1.010，Shading Model 下拉从索引 1 "Megaplant
+Leaves" 移到索引 0 "Standard" -- 这差的不只是一个值：整行底下的参数列表因此全部
+重建了一遍。焦点给不给输入框，结果完全一样。`material_combo` 之所以没有变化，只
+因它本来就停在第一个条目上。这两个默认行为都来自 Qt
+（`QAbstractSpinBox::wheelEvent`、`QComboBox::wheelEvent`），也都不确认使用者是
+否真要这次改动。于是，在那份含十个滑杆的模型列表上滚动，与改写这份资产之间只差一
+次不经意的悬停。
+
+**传下去，不要吞掉。** 覆写只有两处，每处都是一个方法、一条语句：
+`material_editor._SpinBox`（`clip_spin` 和 `_make_spin` 都用它，每个参数输入框、
+每个颜色分量都因此经过它）和 `icons.ThemedComboBox`，两者都接过滚轮事件，再对它
+调用 `ignore()`。用 `ignore()` 而不用 `accept()`，是因为 Qt 对这一事件的规则就是
+"call ignore() if you do not handle the wheel event; this ensures that it will
+be sent to the parent widget" -- 输入框拒收的那一格因此会到达所在的滚动区，列表
+按使用者的本意移动。下拉那一半改在 `ThemedComboBox` 而不是面板上，因为
+`theme.py` 规定应用里每个 combo box 都在那里构建；代价是 HUD 的两个下拉也一并继
+承了这条规则。这只是同一处问题换了个位置 -- 它们的卡片盖在视口之上，而指针真正要
+的，是视口的滚轮推拉。
+
+**光标是一个策略位，不是事件。** 把那格递出去只解决了一半，因为焦点根本不是
+`wheelEvent` 带来的：`Qt.WheelFocus` 是 15，即 `Qt.StrongFocus`（11）加上 bit
+4，而 bit 4 正是 Qt 的那条指令 -- 滚轮掠过时就把光标移进这个部件。在这套 Qt 上实
+测，面板的每个数值控件默认就带这个策略 -- `clip_spin` 15、`model_combo` 15、
+`material_combo` 15 -- 所以即便数值本身已经安全，一次悬停仍会让光标停在一个没人
+打算编辑的数字里闪烁。这也不只是光标问题：`dock_manager` 要靠 `focusWidget()` 判
+断用户在哪个面板里工作，所以同一次悬停还改变了 `Ctrl+W` 会关闭的对象。两个类现在
+都在自己的 `__init__` 里声明 `Qt.StrongFocus`（`_SpinBox`、`ThemedComboBox`），
+只接受 Tab 和点击，别无其他；`HudComboBox` 沿同一条路径继承下来（原先读作 15，实
+测现在是 11）。
+
+**测试框架能证明什么、不能证明什么。** 这里测得到的是控件把那格放行了：数值或索
+引未变，`change_log` 没有追加任何东西，`isAccepted()` 返回 false -- 这正是 Qt 逐
+级上传事件之前要求的条件。逐级上传本身，这里测不到。交给
+`QApplication.sendEvent` 的事件会停在指定的那个部件上 -- 就算在整条链的每个部件
+上都装一个过滤器（
+`_SpinBox <- QWidget <- QWidget <- QWidget <- QScrollArea <- MaterialEditorTab`
+），也只会在 `_SpinBox` 上触发；朝列表内某个输入框连滚几格，滚动条照样不动。焦点
+同理：沿那条路径，滚轮落到输入框上时，应用的焦点部件始终是 `MaterialEditorTab`。
+所以在这个仓库里，没有任何合成滚轮能演示光标的移动。PySide6 也没有把事件标记为自
+发的入口（`QCoreApplication.sendSpontaneousEvent` 没有绑定），所以滚动列表那一半
+依据的是 Qt 的文档化行为；焦点那一半的门禁检查的是 Qt 读取的那个位，不是观察到的
+光标。
+
+**证据。** `TestWheelDoesNotEdit`，四个用例共 0.08 s：面板的每个数值输入框，无焦
+点和有焦点两种情况各收到一格滚轮，两个下拉同样滚过一格 -- 数值与索引保持不动，没
+有任何写入记录在案，事件也未获接受。五个控件的策略 -- 固定输入框、一个参数输入
+框、两个下拉和一个新做的 `icons.make_combo` -- 都等于 `Qt.StrongFocus`，其中滚轮
+位从 `Qt.WheelFocus` 里单独点名；键盘那一半仍由一次 `activateWindow()` 加
+`setFocus()` 落位光标来确认。另有一个对照用例：同样的投递确实会让一个普通的
+`QDoubleSpinBox` 跳值，也确实会移动一个普通的 `QComboBox` -- 没有它，那两个通过
+的用例就无法与"滚轮根本没到"区分开。随后只在一个进程里摘掉三处覆写（`_SpinBox`
+退回 `QDoubleSpinBox`，`ThemedComboBox` 的事件与构造都退回 `QComboBox`），四个用
+例里三个报失败 -- `0.343 != 0.333`、
+`True is not false : the dropdown swallowed the notch` 和
+`15 != 11 : number field answers focus policy 15` -- 而对照用例保持通过。这才是
+一个门禁该有的样子。`tests.test_ui_docks` 跑 247 个用例，0 failures、0 errors、0
+个泄漏部件，用时 5.8 s；完整门禁 `tests/selftest.py --quiet` 跑 990 个用例，0
+failures、0 errors、7 skips，跑了两遍，分别为 41.3 s 和 42.4 s -- 四个 load
+witness 采样里有三个越过安静区间的 1.60 上限，所以这些秒数描述的是一台繁忙的机
+器，而不是一棵慢树。83 个文件 ASCII 干净，69 个文件 Python 3.10 干净。
+`tools/visual_acceptance.py --allow-offscreen --only 02,09` 对 10.52 留下的同样
+五项环境检查上报失败（方形边框检查、三个按本机归档尺寸 2x 测量的像素基线，以及它
+们的汇总），但在两个步骤的每项行为检查上都是 PASS。
+
+**未作论断。** 滚轮调值是消失了，而不是挪到了某个修饰键之后：现在的入口是上下按
+钮、方向键、直接输入数字和弹出列表。习惯用滚轮调值的使用者失去了一个快捷方式，而
+面板唯一的变化，就是不再做从前那些事。HUD 的两个下拉未经要求就继承了这两半，依据
+就是上文关于 `ThemedComboBox` 的论证。视口的推拉、大纲的滚动和 Ctrl+滚轮字号都没
+有变；输入框向滚动区的交接引自 Qt 的文档，而不是本处的实测；焦点用例的门禁检查的
+是策略位，不是观察到的光标，理由如上。点中的输入框仍会拿走光标，这是预期行为：那
+是点击位，本裁定原样保留。
+
+## 10.54 体素法线是一根轴：特征向量的符号不是表面朝向
+
+**报告。** 挑一个叶节点，在网格和任意一个体素 LOD 之间切换它的表示，画面不是变
+糊，而是换了一个颜色家族。测的是资产 A 的节点 11：相机对准这个节点自己的包围盒，
+在 400x300 下取样。网格的前景 `vertex_normal` 平均为 RGB (84, 154, 147)，体素的
+平均为 (144, 147, 71) -- 青色对着黄色。把两个平均值都送回通道自身的
+`n * 0.5 + 0.5`，还原出的两个方向相差 113 度，点积是负的 -- 平均而言，网格判定这
+些体素在表面的哪一侧，它们的法线就指向另一侧。`world_normal` 也有同一缺陷，只是
+轻一些：相差 55 度。这两个数字都是用户报上来的。
+
+**已排除项与其排除依据。** 不是八面体解码器：合理的变体都扫了一遍 -- 折叠的符
+号、 `(0, 0)` 落在哪个角、`normal_bits = 8` 下的除数、舍入还是截断 -- 每个分桶上
+都是 `decode.octahedron_decode_xy` 最优。所以字节正是按构建器写入的方式读出来
+的。不是砖块内体素的顺序：拿 48 种带符号位域置换分别重排存储的单元，恒等置换在
+`frac |dot| > 0.9` 上仍领先最优替代方案四倍。也不是全局的轴置换，更不是拿占用曝
+光轴充当替代法线 -- 这条轴与网格相符的比例只有 0.15。逐面的盒法线这条退路也走不
+通：展开时每个体素的十二个三角形共享八个角点，硬件路径要为逐面法线付出每个体素
+24 个顶点；compute 路径每条体素记录恰好存一个法线，根本表达不了逐面法线。
+
+**问题的实际位置。** 问题出在构建器里，而且是格式本身的一项事实，不是这批字节的
+缺陷。`Builder/Representation.cpp` 543-580 先用 `lerpAttributes` 写入真正的插值
+网格法线，然后在 `if (settings.voxelNDF)` 之下，用
+`sampledVoxel.ndf.fitIsotropic` 返回的主轴把它覆盖掉，再把各向异性搬进
+`color.a`。`SGGX::fitIsotropic` 把面积加权的法线二阶矩张量约化到最各向同性的本征
+对，返回剩下的那根轴 -- 而特征向量的符号本就不定，所以存下来的是一根带着求解器符
+号的轴，不是一个方向。四个随包发布资产的 `voxel_ndf` 都是 1。离线拿构建这些体素
+所用的那些网格法线做对照测量，只取各向异性字节表明轴可信的体素：0.58 沿表面法线
+指，0.36 与之相反；相邻两个体素彼此相符的比例在 0.855 到 0.862 之间。这个场平
+滑、确定，却没有朝向。查看器把那个符号当成了朝向，于是每个体素叶片大约有三分之
+一，渲染到与网格绘制同一片叶子所在的半球相反的一侧去 -- 而且错向连成片，这就是画
+面看着像换了材质、不像噪声的原因。
+
+**规则。** 体素绘制的顶点法线是一根轴，所以无论材质的双面标志怎么设定，都要把它
+转向眼睛。这个翻转属于解码这个属性的一环，不是显示选择，所以属性通道显示的也是翻
+转后的值。承载它的是新增的一个 `DrawParams` 槽位，即槽位 30 的 `axis_normal`：由
+唯一的生产打包处按 `geo.is_voxel` 写入，由 `shade_fragment()` 读取。网格路径没有
+动 -- `axis_normal` 为 0 时，`vertex_normal` 仍显示存储的符号。这个通道的全部意
+义就在这里：坏掉的法线烘焙，看上去必须不同于一个双面材质。`docs/FORMAT.md` 第
+5.1 节现在写明了这条格式事实，包括本查看器无法修正的那部分。
+
+**入口在哪里。** 通道颜色只在 `common.wgsl` 的 `shade_fragment()` 里产生，而每个
+着色器文件加载时都以 `common.wgsl` 打头。所以改这一处条件，网格、硬件体素和
+compute 体素就同时覆盖到了。compute 后端还差另一半：它把预先算好的翻转决定编码成
+正负 `nref`，当作 `view_dir` 传进来。而对像素覆盖区做分类的那段代码此前只认
+`two_sided` 这道门禁，所以单面材质下的一次轴绘制到达 `shade_fragment()` 时，它覆
+盖的那些像素已经带着错误的符号。结构体里为槽位命名而不是复用 `pad0`，是有意为
+之：`geometry.py` 和 `common.wgsl` 是同一个 ABI 的两半，两边都得读得通。
+
+**证据。** 同一会话内做 A/B：相机、节点都不变，只改 `axis_normal`。
+`vertex_normal` 与网格的平均夹角从 105.9 度降到 27.2 度；平均点积修复前是 -0.18
+到 -0.39，修复后是 +0.86 到 +0.91。`world_normal` 从 52.7 度降到 17.6 度。逐个
+LOD 对照网格看六个体素层级：夹角分别是 24.9 到 31.2 度和 15.9 到 20.1 度。每一级
+都落进网格自己的颜色家族，不再落到相反的那个家族。两个体素后端在全部十二张体素图
+像的每一个重叠前景像素上逐像素相同，平均绝对 RGB 差 0.0，相同比例 1.000。上面那
+条规则就是为了通过这项检查才写的。`tests/selftest.py` 报 994 pass、0 fail、0
+error、7 skip，用时 41.87 s；本分支在这两个用例之前是 992。
+
+**门禁。** 两个用例，各锁定规则的一半。`test_render_voxel.VoxelAxisNormalTest`
+锁定 ABI 那一半：`pack_draw_params(..., axis_normal=1)` 置位槽位 30，且默认值为
+0，忘记传参的调用方就不会把部件自己的法线翻转过来。槽位 31 在这里曾是 padding，
+自 10.63 起是 `color_a_data`，所以这个用例同时检查这两个标志仍是独立的字。
+`test_render_channels.MaterialReadingTest.test_voxel_normal_ignores_the_double_sided_flag`
+锁定像素：一个存储法线背离眼睛的 fixture，画成单面材质的网格时读作 -Z -- 这是让
+`vertex_normal` 仍能显示糟糕烘焙的那个对照；同一个 fixture 画成体素时，无论哪种
+材质设置都读作 +Z -- 这就是轴规则。两行还检查另外两个分量停在各自的半值上，把翻
+转写进错误的轴就不可能通过。把那处打包退回 `axis_normal=0`，像素用例会在第二条断
+言处失败，报告 "the voxel kept an axis sign it cannot know the meaning of"。槽位
+用例仍然通过 -- 门禁就该这样分工：ABI 测试不必知道这个标志是干什么的，像素测试也
+不必管它怎么传过去。
+
+**未作论断。** 残余误差还留在那里，而且其中大部分不是查看器的缺陷。上面的平均角
+度是全图汇总，它让结果显得比实际更好。改成逐像素测量，在两种表示覆盖同一样本的地
+方，本裁定之后 `vertex_normal` 相对网格的中位差仍是 87.9 度。最初写在这里的 25
+度，是"先对颜色取平均再求夹角"造成的假象；逐像素的测量就是这样发现了 10.56。约
+0.45 的体素带着一根退化的 NDF 轴，这根轴系统性地*位于*表面平面之内。它们的各向异
+性字节对表面的绝对点积平均只有 0.129，远低于随机方向应有的 0.5 -- 而记录里没有任
+何字节能恢复它们的法线。只要 `voxel_ndf` 开着，法线通道的体素视图和网格视图之间
+就会留着这道差距。同样未作论断的还有：`axis_normal` 由 `geo.is_voxel` 设定，而不
+是从 `voxel_ndf` 读出。关闭这个设置构建出来的资产存的是插值网格法线，给这类资产
+强制翻转，属性通道显示的就是错的。这个标志保持无条件，是因为每个随包发布的资产都
+开着这个设置；要落实它，就得让一种磁盘上没有任何文件用到的配置穿透四层
+（`core/model.Geometry`、`render/geometry.GpuGeometry`、打包处，以及文件头部）。
+写下这些，是为了让后来的人找到这个假设，而不是重新发现一遍。还有，体素盒仍是八个
+角共享一根轴来着色，而不是逐面一个平坦法线，所以一片叶子看起来像一个糊掉的盒子。
+那是一个外观问题，本裁定没有碰。
+
+## 10.55 验收工具报告的是自己那棵树：一个菜单 id、一个停放在幕后的 dock、一次空操作切换、一次关掉下一个的弹窗拆除，还有一个被它自行豁免的 60 s 上限
+
+**诉求。** "把 `tools/visual_acceptance.py` 报的错误修了。" 在当前代码库上，这个
+工具开了一个真实窗口，写出六十张图，带回十项失败检查，退出码是 6（57.4 s）；在
+55 s 超时保护之下再跑一次，它还截掉了 step 10，以 5 退出。整个过程没有抛出任何异
+常：`errors` 始终为空。所以那十项失败里的每一项，要么是工具对产物提出的断言而产
+物已经不再满足，要么是工具对自身提出的断言而自己并未做到。六类问题里，四类出在工
+具的测量方式上，一类是产物挪动了规则却没写下来，最后一类是时钟 -- 结果，时间一半
+耗在工具的等待里，一半耗在大纲面板的选择管线上。
+
+**菜单里从来就没有它要找的那一项。** `channel_action` 拿 `QAction.text()` 去匹配
+控制器的通道 id -- 拿 `world_normal` 去和使用者看到的菜单文字比对，而 10.46 已把
+它做成 `World Normal`。于是它对九个通道中的任何一个、在任何资产上都一无所获。影
+响不止那次失败本身：`apply_channel` 把这次落空当作"这个菜单不提供它"，直接落到
+`tab.set_channel`；通道*确实*变成了活动通道，于是*下一条*检查
+（`06 every captured channel became the active one`）通过；可那条检查断言的全是
+"使用者可以从 Render 菜单切换通道"，九次里对菜单的实际调用却是零次。现在改到
+`QAction.data()` 上查找 id -- 那正是 10.46 裁定产物存放 id 的位置
+（`theme.option_label` 是一个单向映射，"never a map back"）。绘制出的文字只给构
+建时没带 data 的动作当后备；后备标签向 `theme` 索取，而不是在这里拼写出来，所以
+第四次大小写改动也重开不了这个洞。9 个里有 9 个经由菜单完成切换，`menu_checked`
+是一项真实的观察，而不是永假的 False。
+
+**收进页签的 dock 不等于屏幕上的 dock。** 10.44 裁定的下限，测的是"使用者看得见
+的面板"；`_arrangement_facts` 却用 `isVisible()` 做这个过滤。这个过滤等于没过
+滤： `tabs` 模式下，藏在大纲面板后面的材质编辑器会在 `[-777, -1201, 277, 701]`
+处返回 True，因为 Qt 把隐藏的 dock 组窗口停放到屏幕坐标之外，而不是把面板隐藏。
+这样一来，窗口之外的那个矩形也要满足 `MIN_COLUMN_W`，step 02 的下限检查就在一个
+本来正确的摆放上报告失败。现在每个面板多报一项 `seen` -- `isVisible()` 并且
+`_rect_on_desktop` -- 下限只测 `seen` 的面板。`visible` 原样留在清单里不动，因为
+Qt 返回什么本身也是证据。
+
+**切到已经在显示的东西，什么都不画，这是设计使然。** `set_channel` 只在名字变化
+时把帧标脏，而空闲停摆生效时，没标脏的标签页根本不绘制；`ensure_frame` 强制的
+`step(1)` 跑的是同一个 tick 主体，所以也不画。`available_channels()` 的第一个通
+道就是会话已经在显示的通道，所以循环只有第一项会 `new_frames == 0`，其余八项并非
+如此 -- 道理相同：第一项没有向渲染器发出任何请求。现在这个条目在切换之前取好值，
+记成 `already_active`；检查失败的条件是一次*改变了*什么却什么都没画的切换 -- 一
+个死通道 -- 而不是列表开头那一项的空操作。
+
+**一个弹窗的拆除会关掉下一个。** `close_menu` 藏起一个菜单并静置 80 ms；Qt 随后
+还会投递覆盖窗口的拆除动作，在拆除落地之前发出的 `popup()` 就会被这次拆除顺手关
+掉。哪个菜单被波及，取决于机器当时还在处理什么：step 11 的可抓取检查一次通过、下
+一次失败，`View` 报告 `visible: false`，而明细只列出打开过的四个菜单，没列出丢掉
+的那一个。现在 `open_menu` 等待 `menu.isVisible()`，`close_menu` 等待
+`QApplication.activePopupWidget()` 排空，两者都经由有界的 `wait_for` -- 状态本已
+成立时零开销 -- 失败明细会点出抓取时处于隐藏状态的那个菜单。Channel 子菜单和
+Render 菜单此前各自以内联方式隐藏，现在和其他菜单一样走 `close_menu`。
+
+**画面的分割已经变了，却没人记录下来。** `95f487d` 把 10.44 的"以画面自身高度为
+准"换成列宽的 `VIEWPORT_RATIO = 1.7` 倍，把 `LAYOUT_VERSION` 移到 3，并重新锁定
+`tests/test_ui_docks.py` -- 没有出裁定，也没有更新工具。工具还在按正方形做断言，
+把对着 738 px 诉求画出的 `805x738` 帧报告为缺陷。那条检查现在是
+`02 the frame takes its share of the width from the column`：读下限检查读的同一
+个列宽，乘上*产物*导出的 `VIEWPORT_RATIO`，带上同样的 24 px 容差
+（`FRAME_RATIO_TOLERANCE_PX`），顶替原来留给正方形的那一份；列已触底的情形，按裁
+定自身的钳位接受，不算失误。`atreeviewer/` 里没有任何东西是*为了分割*而动的：随
+包发布的就是 1.7 这个比率，所以要纠正的是记录表和工具，10.44 的那一段现在指向这
+里。确实有一个产物文件为了时钟而动，那是下面单独的一段。
+
+**60 s 上限从未解除，工具重新回到它之下。** 用户给需要使用者等待的流程定了常设规
+则 `:60` s（10.8 针对自检写下了这一条）。10.45 却把它理解成只约束测试框架、不约
+束 `tools/visual_acceptance.py`，理由是后者是一次独立的运行、内含六十张图。10.45
+还把 `DEFAULT_BUDGET_S` 从 55.0 抬到 65.0，用来覆盖四次 55.5-60.0 s 的通过。现
+在撤回这一理解：数字选在超时上限之上就不是保护，而是不设保护，所以回退 65.0，运
+行必须真正变短，而不是任由它变长。为此要改两处。第一处在工具里：`ensure_frame`
+为等到一帧先轮询 350 ms，然后 -- 事件泵因空闲停摆时，也就是两次向渲染器发出请求
+之间的常态 -- 再额外花一次 `step` 加 150 ms；共三十一处调用，其中大部分在 step
+06 里连成一串。停摆的泵不是缓慢的泵，所以 `tab.is_idle()` 一报停摆就跳过等待，强
+制的那一拍就是那个入口：57.4 s 到 53.0 s。第二处在产物里，而且是更大的那一半。
+
+**一次批量点选按行重复上报。** `set_selected_rows` 拿到交来的各行，挨个调用
+`QItemSelectionModel.select`，而每次 `select` 都触发 `selectionChanged`，于是批
+量选择的每一行都重跑一遍 `_on_selection_changed`：对尚不完整的选择完整扫一次
+`selectedRows()`、向会话做一次 `set_selection` 镜像、再由窗口转发。在当前代码库
+上剖析 step 03，17.0 s 中有 12.1 s 花在 `set_selected_rows` 之内 -- 六次调用、
+300 次 `select`、1309 次 `selectedRows()` 读取耗掉 10.8 s，因为 2651570 次模型
+`parent()` 调用都由这些读取引发。顶到 256 行封顶处的 Ctrl+A，以及一次 Alt+click
+子树，各自单独就占 6 s；手势持续多久，面板就停止回应多久。重建路径（`refresh`）
+早就有现成的做法：把行放回去的那段时间按住 `_syncing`，只对落定的选择上报一次。
+`set_selected_rows` 现在照此办理：保存并恢复那个标志，让嵌套调用清不掉外层的那
+次；先推给会话再发信号 -- 这两件 `_on_selection_changed` 原本要做 256 次的事，一
+次做完。中间态那些"还没有选中任何东西"的上报随这次改动一并去掉，随包发布的行为没
+有任何东西依赖它们：一次批量点选结束时，使用者看到的是同一组选择。至于 10.42 说
+的误点不得清空画面，靠不上报一个尚且空了一半的选择反而守得更好。
+
+**五张存档图以两种不同的方式过时了。** 四张只差在尺寸上：1.7 的分割加宽了画面，
+于是 `02_hierarchy_outliner` 截出 830x1174 而存档是 949x1174，两张视口截图是
+1409x1239 对 1290x1239，`09_material_editor` 是 767x1239 对 805x1239 -- 10.52 和
+10.53 都记录了这些尺寸误差，把它们留着，理由是这里新拍的一张无法与随包发布的那
+张相比。第五张 `01_empty_viewport` 在 2240x1239 上尺寸相符，却有 0.309% 的像素发
+生漂移，而允许值是 0.200%。漂移就是一个矩形：x 2009-2229、y 11-192，正是右上角的
+HUD 卡片 -- 比较器本就排除这张卡片的帧时间行，而 10.46 重写了它的标签。两头都是
+同一个问题：归档沿用的还是旧代码库早已不再执行的规则，所以这一子集用
+`--update-baseline` 重新归档 -- 那是唯一会改动它们的入口。
+
+**证据。** `tools/visual_acceptance.py` 以默认参数，在一张可见、缩放 1.75 的桌面
+上连续六次通过：60 张截图、0 failed、0 blocked、0 个缺失步骤、101 项检查、0
+failed、`errors` 为空、每次都 exit 0。用时分别为 46.3、46.3、46.6、46.8、47.3 和
+47.5 s，对照 55.0 s 的超时保护 -- 距用户的 60 s 尚有 12.5 到 13.7 s 的余量。在
+产出这批归档的旧代码库上，基线汇总为：5 compared、0 drifted、0 errors。
+`tools/check_ascii.py` 在 83 个文件上干净，`tools/check_py310.py` 在 69 个上干
+净。这次确实有一个产物文件动了，所以门禁是整套测试而不是那两个引用契约的文件：
+`tests/selftest.py` 报 992 pass、0 fail、0 error、7 skip（0 blocked），两遍皆
+然，用时 40.6 s 和 43.2 s，处于 50 s 超时保护之内，其中包含
+`tests.test_static_rules` 和 `tests.test_ui_docks` -- 这两套为契约引用单独运行时
+是 300 个用例、6.6 s。按步骤计，同一台机器、同一个窗口：step 03 从占全程的 17.0
+s 降到 10.4 s，不再是其中最重的一项 -- step 10 的布局 7.0 s 与 step 03，是 46.2
+s 实际耗时之内那份 44.2 s 合计里的前两名。
+
+**未作论断。** 55.0 s 的超时保护是这台桌面的数字，连同产出它的六个样本一起引用；
+一台把布局扫描渲染得更慢的机器，会在一次毫无损失的运行上报告 `EXIT_BUDGET`。这正
+是 10.45 与 10.31 都记录下来的性质，也是逐条列出通过而不做平均的原因。剖析器下有
+一次运行把 `04 the menu opens at the row it belongs to` 报为失败；六次未插桩的运
+行和上面那次计时运行都没有复现它，所以它留在记录表里，作为剖析器自身延迟造成的采
+样假象，而不是一个已结案的偶发。批量上报断言的是*落定*的选择，不是手势本身：一次
+用橡皮筋框过多行的拖拽，传回时仍是 Qt 的一次区间变更；从会话观察选择变化的使用
+者，看到的是一次最终结果，而不是递增计数。除上述套件之外，这里没有为此在
+`atreeviewer/` 里测过任何东西，所以后来的裁定如果想公布中间值，必须刻意把它们加
+回来，而不是发现它们缺失。`06 every captured channel became the active one` 在一
+条失败的菜单检查旁边通过，这正是 10.46 那句"一个读取产物不再写出的标签的测试"的
+警告在记录表里出现两次的原因：后备路径不声不响地替失败兜底，比一个明确报错的入口
+更糟，而这个工具恰好有一个。空操作通道仍然什么都不画 -- 那张图画的是早已在屏上的
+通道，也就是同样的像素，所以截图如实反映了画面，而针对这次切换的帧计数不构成一项
+断言。停放在屏幕外的 dock 仍会报出 `visible`，所以想要 Qt 原始结果而不是本工具判
+断的读者，依然拿得到。弹窗排空的等待以 400 ms 为界，所以若 `hide()` 之后覆盖窗口
+仍存活，如今就要等满整个上限，而不是固定的 80 ms -- 更慢，但没有错。重新归档的基
+线用的是本机的设备像素比，与 10.52 所说完全一致：它们对照的是在本机拍的运行，而
+不是拿一台 1.0 的笔记本作对照。
+## 10.56 体素的 color.a 是各向异性字节，不能同时当不透明度
+
+**报告。** 10.54 合并后，回应"法线仍然不一致"时改用按像素测量，不再取颜色均值，
+本问题正是这个改法发现的。资产 A 的节点 11 在 900x700 下，用网格表示 28 对照最粗
+的体素层级，只比较两种表示都覆盖的采样点：`vertex_normal` 相差中位数 87.9 度，
+`world_normal` 相差中位数 89.5 度，其中相差 20 度以内的像素占 2.3%。定位问题的数
+字不是角度，而是覆盖率。网格在两个通道都覆盖 10302 个像素；体素在
+`vertex_normal` 覆盖 9552 个，在 `world_normal` 只覆盖 5765 个。同一种表示、同一
+个曲面，两种通道的覆盖却不一样，较小的那个正是*材质*通道。
+
+**已排除的项。** 轴符号：10.54 已经修掉，本次测量的检出副本就带着这个修复。错误
+的八面体解码：网格自己存的法线就是单位长度，与从三角形算出的光滑几何法线的平均绝
+对点积为 +0.991，没有一条指向反方向。两种表示之间的变换分歧：把符号折叠掉之后旋
+转关系仍然成立，折叠后的中位数是 32.8 度、46.7% 在 20 度以内 -- 接近一半的曲面本
+来就一致，可见没有哪个全局坐标系是错的。退化的 NDF 轴解释得了长尾，解释不了覆盖
+率的差异：体素存哪条轴都不决定它画多少像素，所以这条解释站不住。
+
+**问题的实际位置。** `shade_fragment()` 画带颜色的内容时，总是从 `v.color.a` 取
+顶点不透明度。这对网格成立，对体素不成立。`docs/FORMAT.md` section 5 早说过这一
+点："体素颜色的 alpha 通道承载的是 NDF 各向异性或覆盖率，而不是不透明度，所以查
+看器自身的不透明度来自材质编辑器。"读这个 alpha 的 discard 位于
+`is_material_channel()` 之后，而 `CH_WORLD_NORMAL` 是 9、`CH_BASE_COLOR` 是 8，
+于是材质通道被裁掉，属性通道不被裁。覆盖率缺口全部来自这里，丢掉的又偏偏是好数
+据：资产 A 有 1572873 条体素属性记录，各向异性的四分位数是 0.094、0.329 和
+0.796，对照 `DEFAULT_ALPHA_CLIP` 的 0.333，50.3% 的字节落在阈值之下。再只取距网
+格顶点 2.5 个体素宽度以内的体素 -- 相机真正看到的壳层 -- 中位数为 0.116，可见内
+容的大部分就此丢掉。偏差是更糟的一半：*低*各向异性对应各向同性的情形，此时存的轴
+确实就是曲面法线（低于 0.10 的记录平均绝对点积 0.9865）；高各向异性对应轴躺在曲
+面平面内的退化情形（高于 0.85 时为 0.0764）。拿这个字节去裁剪，先移除的是可信的
+法线，留下的正是没用的那些。
+
+**规则。** 体素绘制用 `DrawParams.color_a_data` 声明这一点 -- 本节写下时这个标志
+名叫 `attribute_alpha`，自 10.63 起是三种编码之一 -- `shade_fragment()` 读到这个
+标志就把顶点 alpha 保持在 1.0。网格仍旧把 `color.a` 读作不透明度，因为材质编辑器
+的不透明度与 `alpha_clip` 正是为此而设，门禁里的对照项专门校验这一点。这个标志占
+用原本是填充的 31 号槽位；`axis_normal` 留在 30 号槽位。两者分属不同的字，因为它
+们描述的字节不同，往后的资产也可能只带其中一个。
+
+**证据。** 同一资产、同一节点、同一相机，只有那条通道的取值变了。`world_normal`
+的体素覆盖从 5765 像素升到 9552，恰好等于 `vertex_normal` 的覆盖，通道差异就此消
+失。中位角度从 89.5 降到 37.2 度，20 度以内的像素从 2.3% 升到 46.4%。
+`world_normal` 的折叠统计与 `vertex_normal` 一致到十分之一度 -- 中位数 32.8，p90
+89.6，46.7% 在 20 以内 -- 这才是想要的性质：两条法线通道现在跟网格差一样多。剩
+下的一件事属于资产本身，不是查看器里两个互不相干的缺陷。`tests/selftest.py` 给出
+996 pass、0 fail、0 error、7 skip，用时 41.95 s；对照这个分支原有的 994 项，处
+在 50 s 预算内。
+
+**门禁。** 两个用例，一边一个，沿用 10.54 的划分方式。
+`test_render_voxel.VoxelAxisNormalTest.test_color_a_data_lands_in_the_slot_the_shader_reads`
+锁定 ABI：31 号槽位跟随参数、默认为 0、与 30 号槽位分开，且记录仍是 32 个字。
+`test_render_channels.MaterialReadingTest.test_voxel_anisotropy_byte_is_not_opacity`
+锁定像素，并带上对照：color.a 为 0.05 的体素 fixture 仍然画出 `world_normal`，
+color.a 为 0.05 的网格 fixture 什么都不画。若把打包处改回把这条通道同时当不透明
+度，失败的还是那个像素用例，它以 "the anisotropy byte was used as opacity" 报
+错，槽位用例仍然通过。若把这条通道的判断整个从着色器的 `select` 里删掉，失败的就
+换成网格对照。
+
+**未作论断。** 折叠后 32.8 度的中位差仍然没有闭合，其中大部分也不是查看器的缺
+陷。它就是 10.54 记下的那两个事实，如今如实量出来，而不是用平均抹掉。约 0.40 的
+可见壳层带一条躺在曲面平面内的退化轴，于是茎的盒子按茎的方向着色，对着网格的径向
+法线读出接近 90 度。要闭合这点需要逐面法线，而盒子并没有 -- 八个顶点共享一条法
+线， `voxel_compute.wgsl:46-50` 更把一个覆盖区一条法线一种颜色固化为设计。剩下的
+部分是： `vertex_normal` 显示一条转向眼睛的体素轴，网格照原样显示自己存的法线，
+所以按构造，一个背向的部件会差 180 度。那里同样有一处未作论断：`attribute_alpha`
+取自 `geo.is_voxel`，而不是头部中对颜色流的任何记载，理由就是 10.54 针对
+`voxel_ndf` 记下的四层原因。10.63 读取了头部，而这个字节本身怎么解读 -- 哪一端是
+法线、哪一端是平面 -- 属于 `docs/FORMAT.md` 5.1，由 10.64 实测，并在同一处由
+10.65 修正。
+
+## 10.57 退化轴改由盒子自己的面来显示
+
+**报告。** 10.56 关闭了投诉里覆盖率那一半，又把其余部分算作资产属性，写进自家的
+“未作论断”：约 0.40 的可见壳层带一条位于曲面平面内的轴，“而闭合它需要逐面法线，
+盒子却没有”。这句对盒子的判断错了。盒子有六个面，绘制成十二个三角形，面法线早就
+按角点锁定 -- `build_box_vertices` 向 +z 的面片写入 (0,0,1) -- 可 `voxel.wgsl`
+一概无视，把记录的轴转发给全部八个角点。盒子缺的不是面法线，而是让片元弄清自己落
+在哪个面的办法。于是这次把设计改动落实了，没有再推迟。
+
+**逐体素的判定依据。** 两个事实来自 10.54 和 `docs/FORMAT.md` section 5：
+`color.a` *就是*存储的 NDF 各向异性，而且能预测存储轴离曲面有多远。拿随包发布的
+资产做校准，以体素构建来源的网格法线为基准 -- 节点 11 的表示 1，10693 个体素，每
+个都匹配到体素尺寸 1.6 倍以内的网格顶点，其中 0.99 匹配成功 -- `color.a` 低于
+0.30 时存储轴的中位偏差是 6.4 度（p90 19.9），达到或超过时是 80.0 度（p90
+85.4），而盒面在每个分桶里都是 31.6 度（p90 62.9）。于是这个字节决定了哪条法线值
+得显示，而且它就在记录里，不是查看器凭空造出来的。交叉点定在 `common.wgsl` 的
+`NDF_ISOTROPIC`，恰好在实测转变的中段。机制就这么多：**低于 0.30 用记录的轴，达
+到或超过则用片元之下的面**。偏偏在存储轴没用的那一半数据里，面是更好的法线；正是
+这一点把 10.54 的双峰直方图收成单一群体。`docs/FORMAT.md` section 5.3 给这个格式
+的读取方记录了同一条规则。
+
+**片元如何命名所在面。** 先说两条否决掉的路线，因为它们看上去都不花成本。从
+`@builtin(vertex_index)` 推导角点的符号三元组，在顶点阶段是精确的 -- 整片树冠上
+`vindex % 8` 只返回 {0, 4}，也就是三个邻接面都可见的那两个角点 -- 但装着它的
+`vec3` varying 走到片元阶段时已经插过值，插值后的角点符号毫无意义：一帧静止画面
+上出现 10017 种不同的颜色，且约一半像素没有任何分量取到 |1|。`v.world` 的屏幕空
+间导数会把像素四元组的两个半区混在一起，而叶片只有几像素宽，每个四元组因此拿到一
+个不同的平面。剩下的办法既精确又便宜：体素自己的中心。
+`geometry.build_vertex_block` 把中心复制到八个角点的 `uv1.xyz`（计算记录里是
+`uv1.xy` 与 `uv2.x`，因为那里的 uv 槽位按 vec2 成对排布），于是插值结果在整个盒
+子上是常量，而不是一个得熬过插值的值；片元把 `world - center` 投影到
+`Draw.transform` 的三个列向量上，还原自己着色的那个点在表示空间里的坐标。盒子的
+某个面，对应这些坐标里有一个达到半边长、另外两个仍在范围之内的位置，因此**面就是
+幅值最大的那条轴，符号就是那个坐标的符号**。`pack_voxel_records` 把同一套打包镜
+像进计算记录的 `uv1.xyz`。布局没新增任何东西，也没留下冗余代码：早先的
+`box_corner` varying 已经从 `Varyings`、两个片元入口和计算记录里删掉；存放中心的
+槽位是体素表示在别处用不上的，因为它解码后的 `uv_sets` 为空，这也正是 uv 显示通
+道不受影响的原因。
+
+**两侧同一条规则，及其代价。** `slab_hit` 已经返回光线进入时经过的那根轴，而沿某
+轴进入 slab 就意味着那根轴的坐标在那里到顶 -- 所以光栅器的 argmax 和计算侧的
+slab 入口构造上必然一致，不是靠互相照搬，这正是单条 `NDF_ISOTROPIC` 能同时管住两
+者的原因。`Rec.faces` 另外带上覆盖区那个盒子中光线可能进入的三个面的颜色 -- CPU
+展开恰好点亮 -x、-y 与 +z，而 10.54 说明轴的符号不携带任何东西，所以六个面同样对
+-- 而 `cs_raster` 按单元根据进入轴从中挑一个，不在 `setup_voxel` 里按覆盖区挑。
+六面展开完整做过、也量过（24 个角点、十二个面片、每片一条平涂法线），但提交的不
+是这个方案：密集的树冠上，它放大了双后端差异，精度上又没有补上中心规则还缺的部
+分。画法线的三个通道含义不变：`normal_flip` 仍旧翻转网格法线，`double_sided` 仍
+旧把法线折向眼睛，两者都不碰体素轴（10.54），也不碰盒面（盒面的外向符号是精确
+的，它的翻转已经写进 `Mat.normal_flip.x`）。于是这条规则把体素从“一条网格法线”挪
+到“一条盒子法线”，而两个标志测试是更新而非放宽：各向同性（color.a = 0）的体素仍
+旧无视两个标志，退化体素仍旧显出所在的面。
+
+**证据。** 资源 A 的节点 11 在 900x700，网格表示 28 对照每一个体素层级，只比较两
+种表示都覆盖的采样，原始值与折叠值按 `seam_metrics.angle_stats` 的报法：
+
+| 层级 | 原始中位数 | 20 度以内 | 折叠中位数 | 折叠后 20 度以内 |
 |-------|-----------|---------------|---------------|------------------|
 | 0 (13.6 mm) | 44.0 | 59.1% | 25.6 | 78.6% |
 | 1 | 42.2 | 58.0% | 23.6 | 77.3% |
@@ -4218,785 +3941,762 @@ samples both representations cover, raw and folded the way `seam_metrics.angle_s
 | 4 | 21.0 | 79.7% | 13.0 | 85.4% |
 | 5 (1.8 mm) | 18.9 | 83.1% | 12.9 | 89.6% |
 
-(The two millimetre labels were written the wrong way round and at the wrong size: the `voxel_size` of
-node 11's six voxel representations runs 0.0136, 0.0084, 0.0058, 0.0039, 0.0027, 0.0018, so level 0 is the
-coarsest and 13.6 mm, not the finest and 600 mm.  10.58 corrected them; the angles are as measured.)
+（两个毫米标注写反了顺序、也写错了尺寸：节点 11 的六个体素表示，`voxel_size` 依
+次为 0.0136、0.0084、0.0058、0.0039、0.0027、0.0018，所以层级 0 是最粗的 13.6
+mm，而非最细的 600 mm。10.58 更正了它们；角度以实测为准。）
 
-Against the same build measured at 10.56, the coarsest level goes from 20.7 to 18.9 degrees raw and the
-fraction of pixels more than 90 degrees apart -- the population the degenerate axis produced -- goes from
-0.173 to exactly 0.000 at every level.  Folded medians for `vertex_normal` and `world_normal` stay
-identical, which is the property 10.56 established and this rule had to not break.
+对照 10.56 量过的同一构建，最粗层级的原始中位数从 20.7 度降到 18.9 度，而相差超
+过 90 度的像素占比 -- 就是退化轴造出的那个群体 -- 在每个层级都从 0.173 降到恰好
+0.000。`vertex_normal` 与 `world_normal` 的折叠中位数保持一致，这正是 10.56 确
+立、本规则不能打破的性质。
 
-Dual backend, the same node and camera: 59 pixels of 10395 differ at LOD0 (0.57%) rising to 612 of 9549
-(6.41%) at LOD5, `world_normal` tracks `vertex_normal` through it (57 at LOD0, 577 at LOD5), foreground
-coverage agrees to within five pixels at every level, and the shares of the three face classes agree to
-0.004 at LOD0 and to 0.007 on the local space representation the gate measures.  Where the differing pixels are
-says what is left: at LOD0 every one of the 59 lies within one pixel of the colour the other backend
-painted, so the two disagree only about a boundary, and at LOD5 only 149 of the 612 do -- the other 463 are
-cells where a different box won the pixel outright.  That is the failure the compute backend shows against
-*itself*: two renders of this very still frame differ by 2 pixels at LOD0 and 105 at LOD5 (1 to 134
-observed), because coplanar boxes tie on a bit exact `atomicMax` key and the tie resolves by arrival order.
-Quantising that key and breaking ties by record index was built and measured worse (57 differing pixels
-became 143), because the hardware path keeps more than 24 bits, so it is reported as noise here and not
-patched.
+双后端，同一节点与同一相机：LOD0 上 10395 个像素有 59 个不同（0.57%），到 LOD5
+是 9549 个中的 612 个（6.41%），`world_normal` 全程跟随 `vertex_normal`（LOD0 为
+57，LOD5 为 577），前景覆盖率在每个层级的差距都在五个像素以内，三个面类别的份额
+在 LOD0 差距不超过 0.004，在门禁量过的局部空间表示上不超过 0.007。看差异像素落在
+哪里，就知道剩下的是什么：LOD0 那 59 个像素离另一后端涂出的颜色都不超过一个像
+素，两边只是边界处的像素归属不同；而 LOD5 的 612 个里只有 149 个如此 -- 剩下 463
+个是另一个盒子干脆赢下这个像素的单元。这正是计算后端相对*自身*暴露出的失败：同
+一帧静止画面渲染两次，LOD0 差 2 个像素、LOD5 差 105 个（观测到 1 到 134），因为
+共面的盒子在逐位精确的 `atomicMax` 键上打平，而平局按到达顺序裁决。把这个键量
+化、再用记录索引打破平局的方案也构建过、也实测过，结果更差（57 个差异像素变成
+143 个），硬件路径保留超过 24 位，所以这里只按噪声报告，不加修补。
 
-**The gate.**  Three new cases and three narrowed ones.
-`test_render_channels.RenderChannelTest.test_a_degenerate_voxel_normal_is_shown_by_its_box_face` is the
-pixel half (superseded by 10.58 below, and the case is no longer on the tree): a fixture whose
-`color.a` is 1.0 has to show several distinct normal colours, each within two
-LSB of one of the box's own face colours, and the compute backend shot at the same fixture has to agree on
-the share of pixels each axis owns to within 0.05.  Deleting the `faces_mode` branch fails it with "127 not
-greater than 247", i.e. the box collapses back to one flat colour; deleting the centre packing fails it
-with "127 not equal to 255", i.e. the hardware backend loses the rule while the compute one keeps it.
+**门禁。** 三个新用例，三个收窄的用例。
+`test_render_channels.RenderChannelTest.test_a_degenerate_voxel_normal_is_shown_by_its_box_face`
+是像素那一半（下文 10.58 取代了它，这个用例如今也已不在代码库里）：`color.a` 为
+1.0 的 fixture 必须显出多种不同的法线颜色，每种都在盒子自己某个面颜色的两个 LSB
+之内，而对同一 fixture 拍下的计算后端，每条轴占据的像素份额差距必须在 0.05 以
+内。删掉 `faces_mode` 分支会让它以 "127 not greater than 247" 失败，也就是盒子塌
+回一种平涂颜色；删掉中心打包会让它以 "127 not equal to 255" 失败，也就是硬件后端
+丢了这条规则而计算后端还在。
 `test_render_voxel.VoxelComputeLogicTest.test_the_voxel_center_reaches_both_backends_in_their_own_slots`
-is the same rule without a device, pinning floats 20..22 of an expanded corner and 18..20 of a record, and
-that the centre spills into neither the uv1 lane's own w nor any lane a uv channel could read.
-`test_render_voxel.VoxelMaterialSplitTest.test_real_asset_box_faces_agree_between_backends` is the
-aggregate version on the shipped canopy: coverage XOR, differing fraction, face class shares, plus two
-premises that say the fixture is measuring anything -- the representation really is mostly degenerate (0.53 of its
-voxels) and the box really shows more than one face (share spread above 0.02).  Three cases had baked "one
-normal per box" into an assertion and now state which half of the crossover they test instead:
-`test_render_channels.RenderChannelTest.test_voxel_representation_renders_and_matches_mesh` and
-`test_render_voxel.VoxelMaterialSplitTest.test_real_asset_backends_agree_on_all_six_channels` set `color.a`
-to 0, which is the isotropic half of the byte range they already claimed, and
-`test_render_channels.MaterialReadingTest.test_voxel_normal_ignores_the_double_sided_flag` does the same
-because a degenerate voxel would otherwise vary its colour by face and read like a flag response.
-`tests/selftest.py` answers 999
-pass, 0 fail, 0 error, 7 skip in 43.33 s against the 994 at 10.56, inside the 50 s budget.
+用不依赖设备的方式锁定同一条规则，锁住展开角点的第 20..22 个 float 与记录的第
+18..20 个，并锁住中心既不溢出到 uv1 通道自身的 w，也不溢出到任何 uv 通道读得到的
+槽位。
 
-**Not claimed.**  The 31.6 degree median of a box face against a smooth mesh normal is the geometry of
-drawing a leaf as a box and is not closed here; only the axis half was a shading choice.  The dual backend
-gap is now stated as statistics (6.41% of pixels at LOD5, coverage exact to five) rather than the zero it
-was while one axis per voxel made the two paths agree by being equally wrong, and the parity claim is
-therefore weaker in form: whole faces agreeing, not individual pixels.  Most of the residual is attributed
-above to which box a cell hands to a fragment, and the half of it that is not -- the 463 interior pixels at
-LOD5 -- is not proven to be that rather than a face named differently, only shown to be the same kind of
-cell level disagreement the compute backend produces against itself on one frame.  The crossover is a constant chosen from one asset's measured transition, and a reader
-comparing two assets cannot separate a shifted transition from a different voxel size.  `uv1` carrying the
-centre is a viewer convention riding on a format field, so a third party reader of the same buffer would
-read uv coordinates and get nothing; the format itself is unchanged.
+`test_render_voxel.VoxelMaterialSplitTest.test_real_asset_box_faces_agree_between_backends`
+是随包发布的树冠上的聚合版本：覆盖率 XOR、差异比例、面类别份额，另加两个前提，
+说明 fixture 确实测到了东西 -- 这个表示确实以退化为主（占其体素的 0.53），盒子确
+实显出多于一个面（份额散布高于 0.02）。三个用例曾把“每个盒子一条法线”当成断言硬
+性锁定，现在改为声明各自测交叉点的哪一半：
+`test_render_channels.RenderChannelTest.test_voxel_representation_renders_and_matches_mesh`
+与
+`test_render_voxel.VoxelMaterialSplitTest.test_real_asset_backends_agree_on_all_six_channels`
+把 `color.a` 设为 0，也就是它们已有论断所覆盖的字节范围里各向同性的那一半；
+`test_render_channels.MaterialReadingTest.test_voxel_normal_ignores_the_double_sided_flag`
+同理，否则退化体素会按面改颜色，看上去像是标志起了作用。`tests/selftest.py` 给
+出 999 pass、0 fail、0 error、7 skip，用时 43.33 s，对照 10.56 的 994，处在 50 s
+预算内。
 
-## 10.58 A degenerate axis is lit by the plane it spans, and the box face rule is undone
+**未作论断。** 盒面相对光滑网格法线的 31.6 度中位数，来自把叶片画成盒子的几何本
+身，这一点这里没有解决；只有轴那一半才是着色上的选择。双后端差距现在用统计量表述
+（LOD5 有 6.41% 的像素，覆盖率差距在五个像素以内），不再是零 -- 此前每个体素一条
+轴，让两条路径错得一样而彼此一致 -- 所以关于一致性的论断在形式上更弱：一致是整个
+面级的，不是逐像素的。上文把残差的大部分归到一个单元把哪个盒子交给片元；没归到这
+一条的那一半 -- LOD5 的 463 个内部像素 -- 没有证据表明原因是这个而不是某个面的命
+名不同，只能证明它们属于计算后端在同一帧上对自己产生的同类单元级分歧。交叉点是个
+常量，从单一资产的实测转变里选出，同时看两个资产的读取方无法把转变的偏移与体素尺
+寸的差异分开。由 `uv1` 携带中心是查看器的约定，借用了格式的字段，第三方读同一个
+缓冲只会读到 uv 坐标，得不到中心；格式本身没改。
 
-**The report.**  The user checked dev3 and said the normal colours were still wrong.  10.57 was merged and
-the two representations still did not look alike.  Every number that ruled it in was an average over a
-canopy, and the complaint is about one leaf, so the measurement that decided this one was a screenshot of
-node 11 at a zoom where a voxel is about thirty pixels across, its mesh representation beside it.  At that size a
-box face is visible for what it is: the leaf comes in as a checkerboard of six flat colours, cyan against
-green against violet, while the same leaf drawn as a mesh is one smooth gradient.  The average angle had
-been 41.8 degrees, which sounds like a rule that half works and is in fact a rule that quantises a field
-into six bins.
+## 10.58 退化轴由自身张成的平面照明，撤销盒面规则
 
-**What was measured, and against what.**  Two targets, because they answer different questions.  The first
-is the picture: the mesh representation rendered at the same camera and the same pixels, compared only where both
-representations cover.  That is the target the complaint is made against and the one a colour can be wrong
-about.  The second is the geometry: for each voxel, the area weighted mean of the mesh normals whose
-triangle centroids fall within two voxel sides -- the sum the builder actually made the axis from, where
-10.54 and 10.57 had been comparing one voxel to its single nearest mesh vertex, which is the wrong target
-because a voxel stands for a patch and not for a point.  Node 11's finest representation, 37798 voxels, 0.896 of
-them with a triangle within reach and 0.475 at or above the crossover:
+**报告。** 用户检查了 dev3，反馈法线的颜色仍然是错的。10.57 已经合并，两种表示看
+起来依然对不上。此前支持这条规则的每个数字，都取自整片树冠的平均，而投诉针对的是
+一片叶子，所以本问题的测量最终定在这个场景：把缩放调到横向一个体素约三十像素，截
+下节点 11 的画面，旁边摆上它的网格表示。在这个尺寸下，盒面露出了本来面目：叶片是
+六种平涂颜色拼成的棋盘格，青对着绿、绿对着紫，而同一片叶子画成网格时是一幅平滑渐
+变。41.8 度的平均角听着像一条一半管用的规则，实际上只是把场量化进六个桶。
 
-| set | n | unsigned median | unsigned inside 20 deg | stored sign against the target |
+**测量了什么，以何为基准。** 两个基准，因为它们回答不同的问题。第一个是画面：用
+相同的相机、相同的像素渲染网格表示，只在两种表示都覆盖到的地方比较。投诉针对的就
+是它，颜色可能出错的也是它。第二个是几何：对每个体素，取质心落在两个体素边长以内
+的网格三角形法线，按面积加权求均值 -- 构建器算轴用的正是这一堆法线的加权和。
+10.54 和 10.57 一直拿一个体素去比它最近的单个网格顶点，这个基准选错了，因为体素
+代表的是一片面片，不是一个点。节点 11 最精细的表示有 37798 个体素，其中 0.896 够
+得着三角形，0.475 达到或超过交叉点：
+
+| 集合 | n | 无符号中位数 | 无符号 20 度以内 | 存储符号对基准 |
 |-----|-------|-----------------|------------------------|--------------------------------|
-| isotropic, coherence above 0.95 | 12232 | 1.6 | 99.8% | 34.3% antipodal |
-| isotropic, coherence 0.8 to 0.95 | 2013 | 4.2 | 93.8% | 40.0% antipodal |
-| isotropic, coherence below 0.8 | 5416 | 13.1 | 67.8% | 25.4% antipodal |
-| degenerate | 14190 | 87.0 | 4.7% | -- |
+| 各向同性，一致性高于 0.95 | 12232 | 1.6 | 99.8% | 34.3% 反方向 |
+| 各向同性，一致性 0.8 到 0.95 | 2013 | 4.2 | 93.8% | 40.0% 反方向 |
+| 各向同性，一致性低于 0.8 | 5416 | 13.1 | 67.8% | 25.4% 反方向 |
+| 退化 | 14190 | 87.0 | 4.7% | -- |
 
-Coherence is the length of that mean as a fraction of the area folded into it, and over the isotropic set
-its median is 0.977 with 0.622 of the voxels above 0.95.  Where it is high the axis agrees with the patch to
-1.6 degrees unsigned -- which says the axis *is* the surface normal, exactly as 10.54 claimed -- while 34.3
-percent of those same voxels carry its antipode and only 0.656 put the axis and the mesh normal on the same
-side of the surface, which reproduces the 0.58 along / 0.36 against of section 5.1 on a target that section
-5.1 never had.  Where the byte is high the coherence is low: a thin sheet folds two sets of opposite normals
-into one sum and they cancel, so the 87.0 degrees a degenerate axis measures there is a comparison against a
-residual, not against a surface.  No rule can be scored against it, which is the reason 10.57's "the face
-scores 31.6 degrees" was never a defence of the face.
+一致性指这一均值的长度占折入面积的比例。各向同性集合上一致性的中位数是 0.977，
+0.622 的体素高于 0.95。一致性高的地方，轴与面片的无符号偏差只有 1.6 度 -- 这说明
+这一根轴*就是*曲面法线，与 10.54 的论断完全吻合 -- 可同一批体素有 34.3% 存着它的
+反方向，只有 0.656 把轴和网格法线放在曲面的同一侧。section 5.1 报过 0.58 同向、
+0.36 反向，这次在一个 section 5.1 从未有过的基准上复现了这组数。字节高的地方一致
+性反而低：薄片把两组指向相反的法线折进同一个和里，两者互相抵消，所以退化轴在那里
+测出的 87.0 度是跟残差比，不是跟曲面比。任何规则的对错都没法拿它来评判。10.57 那
+句“面得分 31.6 度”之所以从来不足以支持面规则，原因就在这里。
 
-**The three candidates, on the picture.**  Node 11, `CENTER (-4.633, 4.503, -2.135)`, halo 0.05, the mesh
-image as the target, signed after the 10.54 fold; `rep 5` is the finest voxel level and `rep 3` the fifth
-coarsest of six, both ranks counted in the coarse-to-fine order 10.79 retires (10.84):
+**图像上的三个候选。** 节点 11，`CENTER (-4.633, 4.503, -2.135)`，halo 0.05，以
+网格图像为基准，按 10.54 的折叠之后再取带符号；`rep 5` 是最精细的体素层级，
+`rep 3` 是六级里第五粗的，两个序号都按 10.79 退役掉的那个从粗到细的顺序数
+（10.84）：
 
-| rule | level | median | inside 20 deg | over 160 deg | unsigned median | distinct directions |
+| 规则 | 层级 | 中位数 | 20 度以内 | 超过 160 度 | 无符号中位数 | 不同方向数 |
 |------|-------|--------|---------------|--------------|-----------------|---------------------|
-| box face at 0.21 | 5 | 41.8 | 0.399 | 0.148 | 13.5 | 695 |
-| plane facing the eye | 5 | 28.4 | 0.451 | 0.150 | 10.5 | 729 |
-| box face at 0.21 | 3 | 45.6 | 0.342 | 0.112 | 25.3 | 532 |
-| plane facing the eye | 3 | 35.4 | 0.385 | 0.115 | 20.0 | 594 |
+| 0.21 处的盒面 | 5 | 41.8 | 0.399 | 0.148 | 13.5 | 695 |
+| 朝向眼睛的平面 | 5 | 28.4 | 0.451 | 0.150 | 10.5 | 729 |
+| 0.21 处的盒面 | 3 | 45.6 | 0.342 | 0.112 | 25.3 | 532 |
+| 朝向眼睛的平面 | 3 | 35.4 | 0.385 | 0.115 | 20.0 | 594 |
 
-The last column is the one that predicted the screenshot: the face rule reaches its 41.8 degrees by drawing
-six directions where the mesh draws seven hundred, and the plane rule is closer on the average *and* keeps
-the field continuous.  The population over 160 degrees does not move, 0.148 to 0.150: those are the sheets
-seen edge on, where the plane the axis spans is nearly the plane of the screen and any direction in it is
-wrong, and neither rule claims to fix that.
+那张截图真正要看的指标在最后一列：面规则跑到 41.8 度，是因为它只画六个方向，而网
+格画了七百个；平面规则不光平均更接近，*而且*让场保持连续。超过 160 度的那群像素
+没有挪动，0.148 到 0.150：那是侧着看的薄片，此时轴张成的平面几乎就是屏幕平面，里
+面哪个方向都是错的，两条规则也谈不上能修好这一点。
 
-**The crossover, swept.**  `NDF_ISOTROPIC` moves from 10.57's 0.30 to 0.21, because the decile calibration
-above puts the transition between 0.106 and 0.212 with nothing in between, not at 0.30.  The value is not
-what the sweep found to matter -- face at 0.21, 0.30 and 0.40 score 41.8, 41.2 and 41.2 -- and what does
-matter is which rule sits on which side of it: the stored axis everywhere scores 75.1 degrees, the box face
-everywhere 62.0, and the fold that 10.54 added is worth 48.9 raw against 41.8 folded on the same face rule.
-So the crossover is kept because it is where the byte changes meaning, it is set at the measured number, and
-it is not the lever anyone should be pulling.
+**交叉点扫描。** `NDF_ISOTROPIC` 从 10.57 的 0.30 移到 0.21，因为上面的十分位校
+准显示转变落在 0.106 与 0.212 之间，中间再没有别的值，而不是 0.30。扫描发现要紧
+的不是这个数值 -- 面规则在 0.21、0.30 与 0.40 上测得 41.8、41.2 与 41.2 -- 要紧
+的是哪条规则站在交叉点的哪一侧：一律用存储轴量出 75.1 度，一律用盒面量出 62.0；
+10.54 加的那个折叠，放在同一条面规则上相当于原始的 48.9 对折叠后的 41.8。所以交
+叉点留着，因为字节正是在这里改变含义。它的值取自实测，也不是可以随手调节的旋钮。
 
-**The rule.**  Above the crossover a voxel is lit by the member of the plane at right angles to its stored
-axis that faces the eye: `voxel_plane_axis()` in `common.wgsl`, the view direction minus its own projection
-on the axis, negated and normalised.  The axis lies in the surface there, so the plane perpendicular to it
-is the surface, and the only thing the eye can be faced by is a direction inside it.  Two properties make
-it the answer rather than a better score: it is a *direction*, so it carries its own side and the 10.54 turn
-has nothing left to decide -- the branch feeds through that turn anyway, one dot, so the exemption lives in
-one place instead of in the order of two branches; and it moves with the fragment, so a degenerate branch
-draws a gradient instead of one colour.  That second property is what killed both earlier rules.  One
-perpendicular axis per representation -- the rule 10.57 named and rejected, and the one that had measured twelve
-degrees *better* than the face against the patch average -- paints an entire branch one colour because an
-entire branch shares one stored axis, and the box face paints it in six because a box has six faces.  An
-average angle cannot see a field that does not vary, and this channel is a picture of a field.  The rule is
-undefined only where the eye looks straight down the stored axis, and there the surface is edge on and the
-axis itself is returned, which is as good an answer as any and cannot be reached by accident, the guard
-being a squared length under `1.0e-4` on a unit vector.
+**规则。** 交叉点之上，给体素照明的是一条朝向眼睛的轴，它位于垂直于存储轴的那个
+平面内：`common.wgsl` 中的 `voxel_plane_axis()`，即视图方向减掉它在这一根轴上的
+自身投影，再取反、归一化。此时轴躺在曲面之内，所以垂直于它的平面就是曲面，而能朝
+向眼睛的只有这个平面里的方向。有两个性质让它成为真正的解，而不只是指标更好看。一
+来它是一个*方向*，天生自带一侧，10.54 的转向问题从此不复存在 -- 那条分支本来就会
+经过这次转向，只差一个点积，于是豁免只写在一处，不用挂在两条分支的先后顺序上；二
+来它随片元移动，所以一条退化枝画出的是渐变，不是一种颜色。先前两条规则的问题恰恰
+出在第二个性质上。若给每个表示配一条垂直轴 -- 这正是 10.57 点名并否掉的那条规
+则，也是相对面片平均测得比盒面*好*十二度的那条 -- 整条枝会被刷成一种颜色，因为整
+条枝共用一根存储轴；盒面则刷成六种，因为盒子有六个面。平均角掩盖了场没有变化这件
+事，而这一条通道正是一个场的图像。只有在眼睛沿存储轴直视的位置，这条规则才没有定
+义；此时曲面侧对着镜头，规则返回轴本身，这已经不比其他任何一种答案差；这个死角也
+撞不上，因为保护条件是单位向量上低于 `1.0e-4` 的平方长度。
 
-**What 10.57 bought is given back.**  The face needed a per fragment payload and the plane needs nothing, so
-the whole route is deleted rather than left behind: `Varyings.box_offset` and its `@location(8)`, the
-assignment from `in.uv1.xyz` in `voxel.wgsl` and the matching zero in `mesh.wgsl`, `voxel.box_offsets()`,
-`geometry.VOXEL_OFFSET_UV_SLOT`, the three component write in `pack_vertices` (it is back to two, because
-the only thing that ever reached a fragment through a uv slot was a uv), the offset injection in
-`_expand_voxel_attributes`, and -- against 10.57 itself -- the copy of the voxel centre into floats 20..22
-of an expanded corner and its mirror into 18..20 of a compute record.  `uv1` means uv coordinates again,
-which is what makes the six channel consistency gate read `mad=0.00 LSB` on it without the mirroring 10.57
-needed to claim the same thing.  Nothing in the layout grew, and nothing dead was left: the only fields
-10.57 added are gone, not deprecated.  `VOXEL_NORMAL_MODE` still names a `"face"` mode that no code reads,
-as it did before 10.57.
+**10.57 换来的东西全部退还。** 面规则需要逐片元的载荷，平面规则什么都不需要，所
+以整条通路删掉而不是留着：`Varyings.box_offset` 及其 `@location(8)`、
+`voxel.wgsl` 里从 `in.uv1.xyz` 的赋值与 `mesh.wgsl` 中对应的零值、
+`voxel.box_offsets()`、`geometry.VOXEL_OFFSET_UV_SLOT`、`pack_vertices` 里的三分
+量写入（退回两个分量，因为过去经 uv 槽位走到片元的只有 uv 本身）、
+`_expand_voxel_attributes` 里的偏移注入，还有 -- 与 10.57 自己的论断相悖 -- 把体
+素中心复制进展开角点第 20..22 个 float、并镜像进计算记录第 18..20 个的做法。
+`uv1` 重新只表示 uv 坐标，这才是六通道一致性门禁能在它上面读出 `mad=0.00 LSB` 的
+原因，不必再靠 10.57 为同一论断加的那些镜像。布局既没有增长，也没留下冗余代码：
+10.57 添加的字段全部消失，而不是弃用不管。`VOXEL_NORMAL_MODE` 仍旧指向一个没有任
+何代码读取的 `"face"` 模式，跟 10.57 之前一样。
 
-**Both backends, one rule.**  The compute path had grown `Rec.faces`, three packed face colours per
-footprint and an entry axis out of `slab_hit` for the face rule; all three are gone and `slab_hit` returns
-its distance alone.  What replaces them is one direction per footprint, taken from the ray through the
-centre of the box: `setup_voxel` rotates that view space centre into world space with the rows of the view
-matrix -- this wgpu build ships no `inverse`, and the rotation is orthonormal, so the transpose is a
-transpose of a `mat3` built from three columns -- and hands the same pair to `shade_fragment()` that the
-hardware path hands per fragment.  The two therefore agree exactly at the footprint centre and differ
-elsewhere by the angular size of the box, which is a fraction of a degree for the voxels a canopy puts on
-screen and tens of degrees for the eight boxes a unit test blows up to fill a frame.  The front and back
-packed colours needed care: a rule that reads the *direction* of the eye cannot be probed by the old trick
-of passing the axis itself as a stand in for its sign, and because the plane rule returns the member of the
-plane facing whichever direction it is given, the front proxy has to be the negated centre ray for the
-degenerate case and the axis for the other.  Getting that backwards is silent and swaps the two colours;
-the sign convention is stated where the proxy is built.
+**两个后端，同一条规则。** 计算路径曾为面规则新增 `Rec.faces`、每个覆盖区三种打
+包的面颜色，还有来自 `slab_hit` 的进入轴；三样全删，`slab_hit` 只返回距离。取而
+代之的是每个覆盖区一个方向，来自穿过盒子中心的射线：`setup_voxel` 用视图矩阵的行
+把视图空间中心旋进世界空间 -- 这个 wgpu 构建不提供 `inverse`，而这次旋转是正交规
+范阵，所以求逆只要转置，即三个列向量拼成 `mat3` 之后再转置 -- 再把硬件路径逐片元
+给出的同一对值交给 `shade_fragment()`。于是两者在覆盖区中心完全一致，别处相差一
+个盒子的张角：树冠投到屏幕上的体素不到一度，单元测试里放大到铺满一帧的那八个盒子
+则有几十度。正反面打包颜色要小心：一条读眼睛*方向*的规则，不能再拿轴本身当符号代
+理传出去探测；而平面规则返回平面里朝向给定方向的那条，所以前置代理在退化情形必须
+取中心的负射线，另一种情形取轴。弄反了不会报错，只会把两种颜色对调；符号约定写在
+构造代理的地方。
 
-**Evidence.**  Asset D representation 1, fitted to the frame, 0.73 of its voxels above the crossover, the two
-backends against each other over 5350 shared pixels: `vertex_normal` median 0.0 degrees, p95 1.7, worst
-90.1; `world_normal` median 0.0, p95 1.6.  The worst pixel is a seam between two touching boxes, which is
-the arrival order tie 10.57 measured against the compute backend's own reruns, and the p95 is the number
-the gate reads.  On the blown up unit fixture the same comparison runs against the surface's own swing
-rather than against a constant: the hardware path fans 61.4 degrees across the frame, the two backends
-differ by 12.7 median and 30.2 at p95, and the mean direction of the whole field is 2.66 degrees apart.
-Node 11 at the screenshot above is what the rule was chosen for and is not a gate; the numbers in the table
-are reproducible from `cache/probe/plane.py`, which is scratch and untracked.
+**证据。** 资源 D 表示 1，适配到画面，它 0.73 的体素在交叉点之上，两个后端在
+5350 个共享像素上互测：`vertex_normal` 中位数 0.0 度，p95 1.7，最差 90.1；
+`world_normal` 中位数 0.0，p95 1.6。最差的那几个像素落在两个相接盒子的接缝上，正
+是 10.57 对照计算后端自己的重渲染测到的那种到达顺序平局，而 p95 才是门禁读取的数
+值。在放大后的单元测试 fixture 上，同样的比较拿曲面自身的摆幅作基准，不再拿常
+量：硬件路径在一帧内张开 61.4 度，两个后端相差中位数 12.7、p95 30.2，整个场的平
+均方向相差 2.66 度。上文截图里的节点 11 是为挑这条规则而看的场景，不是门禁；表中
+的数字可由 `cache/probe/plane.py` 复现，那是个临时的、未跟踪的脚本。
 
-**The gate.**  `test_render_channels.RenderChannelTest.test_a_degenerate_voxel_normal_is_shown_by_its_own_plane`
-replaces 10.57's box face case (10.66 deleted that case with the plane machinery, so the pixel half of
-this ruling is no longer gated; `tests/test_render_voxel.py` still compares the backends).  The fixture authors +Z and sets the byte to 1.0, so the plane it spans is
-XY and the case asserts three things: no pixel leaves it (the blue channel stays within 0.05 of one half,
-which a box face would break by putting whole regions at 255 and at 0), the direction swings more than
-fifteen degrees from the fifth to the ninety fifth percentile of its azimuth (which one perpendicular axis
-per representation would break by drawing one colour), and the compute backend's field is within 6 degrees of the
-hardware one in the mean while its per pixel difference stays inside the swing.  Relative gates, because the
-difference between the backends *is* a fraction of the swing and an absolute bound on it would be a bound on
-the camera.  `test_render_voxel.VoxelMaterialSplitTest.test_real_asset_degenerate_normals_agree_between_backends`
-replaces the face class share gate with the angle gate above and moves its own premise from 0.30 to the
-constant the shader uses.  `test_the_voxel_center_reaches_both_backends_in_their_own_slots` is deleted with
-the payload it pinned.  Two comments that had learned to say "box face" about the degenerate case -- the
-isotropic half of `test_voxel_representation_renders_and_matches_mesh` and the byte zeroing in
-`test_voxel_normal_ignores_the_double_sided_flag` -- now say plane, and both still set the byte to 0 for the
-same reason 10.57 gave: a degenerate voxel varies its colour with the fragment, and a case that reads one
-channel's median would otherwise attribute the variation to the flag it is testing.
-`tests/selftest.py` answers 998 pass, 0 fail, 0 error, 7 skip in 43.54 s against the 999 at 10.57 -- one
-case fewer, the one whose subject was the payload the rule no longer needs -- inside the 50 s budget.
+**门禁。**
+`test_render_channels.RenderChannelTest.test_a_degenerate_voxel_normal_is_shown_by_its_own_plane`
+取代 10.57 的盒面用例（10.66 已连同平面机制一起删掉这个用例，所以本裁定像素那一
+半不再有门禁覆盖；`tests/test_render_voxel.py` 仍在比较两个后端）。fixture 写入
++Z 并把这个字节设为 1.0，于是这根轴张成的平面是 XY，用例断言三件事：没有像素离开
+这个平面（蓝色通道一直待在二分之一附近 0.05 以内，盒面会把整片区域打到 255 和
+0，这一点就破了）；方位角的方向摆幅超过十五度，取第五百分位到第九十五百分位（每
+个表示一条垂直轴会画出一种颜色，这一点也就破了）；计算后端的场在均值上与硬件后端
+相差 6 度以内，同时逐像素差异保持在摆幅之内。这里用相对门禁，因为两个后端之差*就
+是* 摆幅的一个比例；若给摆幅加绝对约束，就会变成给相机加约束。
+`test_render_voxel.VoxelMaterialSplitTest.test_real_asset_degenerate_normals_agree_between_backends`
+用上面这套角度门禁换掉面类别份额门禁，并把自身的前提从 0.30 挪到着色器实际使用
+的常量。`test_the_voxel_center_reaches_both_backends_in_their_own_slots` 连同它
+锁定的那份载荷一起删掉。有两处曾在退化情形写 "box face" 的注释 --
+`test_voxel_representation_renders_and_matches_mesh` 的各向同性那一半，以及
+`test_voxel_normal_ignores_the_double_sided_flag` 里的字节清零 -- 如今改说平面。
+两处仍旧按 10.57 给出的同一条理由把字节设为 0：退化体素的颜色随片元变化，否则一
+个只读某条通道中位数的用例，就会把这种变化误当成它正在测试的那个标志的作用。
+`tests/selftest.py` 给出 998 pass、0 fail、0 error、7 skip，用时 43.54 s，对照
+10.57 时的 999 项 -- 少了一个用例，它测的正是这条规则不再需要的载荷 -- 仍在 50 s
+预算内。
 
-**Not claimed.**  The plane rule does not recover the surface normal, because for a degenerate voxel the
-format does not contain it; it recovers a direction that is *on* the surface, which is what makes the
-channel read as the mesh does, and 0.150 of the pixels still sit over 160 degrees away from the mesh image
-where a sheet is seen edge on.  The crossover is still one asset's measured transition, and the sweep says
-its value barely matters while the rule above it does, which is a weaker claim than 10.57's "the byte
-decides" only in the choice of number.  The compute backend is now provably a centre sample of the hardware
-path rather than a bit exact copy of it for this one case, and the tolerance that states is relative to a
-spread measured on the same frame; a fixture with a different camera would show different numbers, and the
-gate would still be the same statement.  `docs/FORMAT.md` 5.3 was rewritten to say the second normal comes
-from the drawing and not from the data, which is the honest version of what 10.57's 31.6 degrees was
-measuring.
+**未作论断。** 平面规则并没有还原出曲面法线，因为格式对退化体素根本没存这个东
+西；它还原的是一个*位于*曲面上的方向，这一条通道读起来才和网格一样。侧着看薄片的
+地方，仍有 0.150 的像素距网格图像超过 160 度。交叉点仍然只是单一资产上的一次实测
+转变；扫描说明它的数值几乎无关紧要，站在上面的规则才要紧。单看选数字这件事，这个
+结论比 10.57 的“字节说了算”是更弱的论断。计算后端如今能证明的是：这种情形下它是
+硬件路径的中心采样，而不是逐位精确的副本；用来表达这一点的容差，参照的是同一帧上
+测到的散布；换一个相机的 fixture 会给出不同的数字，门禁的陈述还是同一句。
+`docs/FORMAT.md` 5.3 改写为：第二条法线来自绘制而不是来自数据；10.57 那 31.6 度
+到底测到了什么，这样写才算如实。
 
-## 10.59 The lattice is a guess about a surface the file already contains, so the surface is asked
+## 10.59 点阵只是在猜文件已有的曲面，那就去问曲面
 
-**The report.**  The user turned the tree.  10.58 had been accepted on a measurement taken from one camera,
-and the complaint it was meant to close came back as "the moment the view rotates it is wrong again".  That
-is not a detail about the rule, it is a detail about the method: a single fixed pixel comparison cannot see
-a view dependent error, and the ring of cameras is the only thing that can, so every number below is from a
-ring or from the containment oracle, and no number is from one view.  One earlier experiment had also been
-silently invalid, because `renderer.read_shader()` memoises the concatenation of `common.wgsl` into
-`_COMMON_CACHE`; a shader edited on disk and rendered through a live renderer is the old shader unless the
-cache is cleared, which is now done in the probes and is worth knowing before trusting any shader A/B.
+**报告。** 用户转动了树。10.58 是靠单一相机测出的数字接受下来的，而它本想消除的
+那条投诉又换了个形态回来了：视角一转就又不像。这不是规则上的细节，是方法上的细
+节：一次固定的单像素比较看不见依赖视角的误差，只有相机环能看见。所以下面每个数字
+都出自相机环，或者出自包含性基准判据，没有一个出自单一视角。此前还有个实验一直在
+无声失效：`renderer.read_shader()` 把 `common.wgsl` 的拼接结果记忆化进
+`_COMMON_CACHE`，不先清空这个缓存，磁盘上改过的着色器经活动渲染器渲染时用的仍是
+旧着色器。如今探针里会先清缓存；相信任何着色器 A/B 结果之前，都该先知道这一点。
 
-**What the ring said about 10.58.**  Node 11 of asset A, six cameras around it, `vertex_normal` compared
-pixel to pixel against the node's own mesh representation at the same pose.  The plane rule as merged: median
-49.8 degrees, worst pose 60.1, 23.0 degrees of swing between poses, 44.9 after folding opposite directions
-together.  Folding matters because it separates the two ways to be wrong.  Forty five degrees of folded
-error is forty five degrees of *direction* error and no amount of sign fixing reaches it, which is what
-killed the first hypothesis: the disagreement was not the 10.54 turn, and it was not the sign.  Turning
-that hypothesis into a measurement, the voxel camera-facing turn was removed from `common.wgsl` and every
-rule got worse, to between 90 and 130 degrees, because the mesh on screen is already camera facing --
-back faces are culled, so what the mesh channel shows is the front of whatever the eye is looking at and a
-voxel that refuses to turn simply disagrees about which side that is.  `two_sided` defaults to false
-(`materials_gpu.py`), the voxels turn unconditionally, and that asymmetry is correct and stays.
+**相机环怎么评价 10.58。** 资源 A 的节点 11，绕着它架六个相机，`vertex_normal`
+在相同位姿下与这个节点自己的网格表示逐像素比较。按合并时的平面规则：中位数 49.8
+度，最差位姿 60.1，位姿之间摆幅 23.0 度，把相反方向折叠到一起后是 44.9。折叠这步
+重要，因为它把两种出错的方式分开。折叠后仍有 45 度，那就是 45 度的*方向*误差，任
+何符号修正都够不着 -- 第一个假说就在这里被排除：分歧既不是 10.54 的转向，也不是
+符号。于是把这个假说变成一次测量：从 `common.wgsl` 里去掉体素的朝向相机转向，结
+果每条规则都变差，落到 90 到 130 度之间。屏幕上的网格本来就已朝向相机 -- 背面剔
+除了，网格通道显示的就是眼睛正看着的那一面；所谓拒绝转向的体素，其实只是在「那是
+哪一面」上判断不同。`two_sided` 默认为 false（`materials_gpu.py`），体素则无条件
+转向；这种不对称是对的，会保留下来。
 
-**Where the answer was.**  In the file.  A leaf node records `mesh_representation_index` beside its voxel ladder,
-so the mesh a voxel representation was sampled from is one lookup away (`node_mesh_representation`, `node_voxel_representations`)
-and the transfer is the ordinary thing a baking pipeline does, which is what Unreal calls normal
-translation.  For each voxel centre the nearest triangle centroid within `MESH_REACH` voxel sides is found,
-its candidates are folded into that triangle's hemisphere so the two faces of a leaf cannot cancel, and the
-mean is the direction.  It arrives with a sign, which no lattice can supply, and that sign is worth having
-for the solid voxels too: 0.40 of them store an axis pointing into the surface, and `signed_axes` flips
-those against the same reference, taking the solid voxels from 9.0 degrees of signed disagreement to 4.6.
-On node 11 the reach answers 0.880 of the voxels and the degenerate ones land 10.8 degrees from the surface
-they lie in, against 22 for the fit at 0.24 coverage, 52 for a box face and 90 for the stored axis.
+**结论所在。** 就在文件里。叶节点在体素的 LOD 层级旁边记着
+`mesh_representation_index`，所以某个体素表示采样自哪个网格，只差一次查找
+（`node_mesh_representation`、`node_voxel_representations`）。这种迁移本来就是烘
+焙流水线天天做的事，Unreal 称之为 normal translation。对每个体素中心，找出
+`MESH_REACH` 个体素边长内最近的三角形质心，把候选折进这个三角形的半球，叶片两面
+就没法互相抵消，均值就是方向。这个方向自带符号，这是任何点阵都给不出的；实心体素
+同样适用这个符号：0.40 的实心体素存的轴指向曲面内部，`signed_axes` 按同一参照把
+它们翻过来，实心体素的带符号分歧就从 9.0 度降到 4.6 度。在节点 11 上，这个搜索半
+径能给 0.880 的体素找得到答案，退化体素落在离自己所在曲面 10.8 度的地方；相比之
+下，0.24 的覆盖率下拟合面为 22 度、盒面为 52 度、存储轴为 90 度。
 
-**What was refused.**  Three plausible refinements, all measured on the ring rather than argued.  Weighting
-the candidate triangles by how perpendicular their normal is to the stored axis -- the constraint the
-lattice has and the mesh does not -- is better per voxel (7.0 degrees against 10.8 on the oracle) and worse
-on screen (35.1 against 34.0), at every falloff exponent tried (0.75, 1, 2, 4 all between 35.3 and 36.4),
-because it prefers the triangles at the edge of the patch.  Widening or narrowing the neighbourhood is
-flat: 31.7 to 34.2, and 2.5 sides answers 0.897 instead of 0.880 while the thin voxels go from 10.8 to 14.9,
-which is the search starting to answer for the leaf behind instead of the leaf this voxel is on, so the
-reach stays at 1.5.  Letting the fitted plane outrank the mesh wherever both exist is 78.3, which is the
-lattice being trusted over the surface, so the transfer goes first.  None of the three is in the code.
+**被否决的方案。** 三个看着都合理的精化，全部在环上实测，不靠论辩。第一种按候选
+三角形法线与存储轴有多垂直来加权 -- 这条约束点阵有、网格没有 -- 逐体素看更好（基
+准判据上 7.0 度对 10.8 度），屏幕上却更差（35.1 对 34.0）；试过的每个衰减指数都
+一样差（0.75、1、2、4 都落在 35.3 到 36.4 之间），因为这种加权偏爱面片边缘的三角
+形。第二种放大或缩小邻域，结果持平：31.7 到 34.2。半径取 2.5 个边长能让 0.897 的
+体素拿到答案而不是 0.880，薄片体素却从 10.8 升到 14.9 -- 搜索开始替背后的叶片作
+答，而不是替这一体素所在的叶片 -- 所以搜索半径停在 1.5。第三种在两者都存在的体素
+上让拟合平面排在网格之前，得分 78.3，那等于叫点阵压过曲面，所以还是迁移优先。三
+个都没有进代码。
 
-**What changed.**  `voxel.surface_planes` takes a `mesh` argument and puts it ahead of the fit; its
-`thin_fallback` default moves from `"axis"` to `"box"`, because the remaining voxels are the ones with no
-mesh beside them and drawing them by a line through their own surface is the 88.1 degree case this clause
-began with.  `geometry.source_surface` finds the node's mesh representation and brings its centres and normals
-into the voxel representation's space through the two node transforms, rotating normals by the inverse transpose
-and refusing -- returning `None` -- for a mesh geometry, an absent resource or node, a negative representation
-index, an empty triangle list or a singular matrix; a mesh it had to decode for this alone is dropped from
-the resource's geometry cache again on the way out.  `GeometryCache.upload` takes the mesh as a third
-argument and folds a fingerprint of it into the cache key's transform bytes rather than adding a third
-element to the tuple, because four existing tests index `_entries` with the `(id, bytes)` pair they build
-themselves.  The CLI controller asks for the surface per item through a six entry LRU keyed by node and
-representation and swallows any failure into `None`, so a node without a usable mesh uploads exactly as it did
-before.
+**变更内容。** `voxel.surface_planes` 多接受一个 `mesh` 参数，并把它排在拟合之
+前；`thin_fallback` 的默认值从 `"axis"` 移到 `"box"`，因为剩下的体素正是身边没有
+网格的那些，用一条穿过自身曲面的线去画它们，就是本条款开头那个 88.1 度的情形。
+`geometry.source_surface` 找到节点的网格表示，经由两个节点的变换把网格的中心与法
+线带进体素表示所在的空间，法线用逆转置旋转。网格几何缺失、资源或节点不存在、表示
+索引为负、三角形列表为空、矩阵奇异，这些都拒绝 -- 返回 `None`。为这件事单独解码
+出的网格，函数离开时又从这个资源的几何缓存里丢掉。`GeometryCache.upload` 接受网
+格作为第三个参数，把它的指纹折进缓存键的变换字节，而不是往元组里加第三个元素，因
+为现有四个测试拿自建的 `(id, bytes)` 对索引 `_entries`。CLI 控制器按条目逐张索取
+曲面，走一个以节点和表示为键的六项 LRU，任何失败都吞成 `None`，所以没有可用网格
+的节点，上传起来和从前完全一样。
 
-**The record has no padding to hide a flag in.**  The lane the plane borrows is not free in
-both layouts.  The vertex block writes each uv set into a vec4 slot and only its first two floats,
-so a representation that ships two uv sets still leaves the third and fourth at zero, and the hardware
-path reads the fourth as its "this voxel has a plane" flag.  The compute record packs uv sets end
-to end with no padding at all, so on a representation with three or four of them the float the compute
-path was reading as that flag is a texture coordinate: the backend lit those voxels by a uv while
-the hardware path lit them by the stored axis.  It surfaced as 15.4 LSB of mean difference against
-the 12 the CLI silhouette gate allows, and 123 levels on individual pixels of the four uv synthetic
-fixture, and it is invisible on the shipped asset, where every voxel representation ships one uv set.  The
-flag now lives in ``normal.w``, which the pack leaves zero unless it really wrote a plane and which
-no channel reads; the direction stays in the pairs, so the uv1 comparison between backends says
-what 10.58 said it does.  `test_a_representation_with_full_uv_lanes_agrees_between_backends` pins both
-halves: the record still carries the asset's own coordinates in the borrowed pairs, and the backends
-draw 0.45 degrees apart over 48213 pixels.  Read the flag out of the uv pair instead and the same
-case is 34.9 degrees apart, which is the number the fixture was chosen to show.
+**记录里没有能藏标志位的填充。** 平面借用的那条通道，在两种布局里都不空闲。顶点
+块把每组 uv 写进一个 vec4 槽位且只写前两个 float，所以带两组 uv 的表示仍会让第三
+个和第四个保持为零，而硬件路径把第四个读作「这个体素有平面」的标志。计算记录把
+uv 组首尾相接打包、完全没有填充，所以在有三组或四组 uv 的表示上，计算路径当成标
+志读走的那个 float 其实是纹理坐标：这个后端拿 uv 给那些体素照明，硬件路径却拿存
+储轴给它们照明。这个错位表现为平均差异 15.4 LSB，超出 CLI 剪影门禁允许的 12；四
+组 uv 合成 fixture 的个别像素上达到 123 个级别；随包发布的资产上却看不见，那里每
+个体素表示只带一组 uv。标志现在放在 ``normal.w`` 里 -- 打包时除非真的写入了平
+面，否则让它保持为零，且没有任何通道读它；方向仍留在成对分量里，所以两个后端之间
+的 uv1 比较指的仍是 10.58 那个含义。
+`test_a_representation_with_full_uv_lanes_agrees_between_backends` 把两半都锁
+定：借用的那一对分量里仍装着资产自己的坐标，且两个后端在 48213 个像素上画出相差
+0.45 度的结果。若改成从 uv 对里读这个标志，同一个用例相差 34.9 度 -- 这正是挑这
+一 fixture 要暴露的数字。
 
-**Evidence.**  Asset A node 11, six poses, hardware path: 49.8 median and 23.0 swing as it stood, 34.0 and
-20.4 with the transfer, worst pose 45.8 against 60.1, folded 31.6 against 44.9.  Compute path 49.8 to 34.3.
-The two backends agree to 0.3 degrees on the transferred channel, which is the point: one signed array
-feeds the expanded boxes and the compute records, so the transfer cannot be applied to one and missed by
-the other.  Asset D node 7, four poses: 25.7 to 16.3 median, backend delta 0.00 at the median.
+**证据。** 资源 A 节点 11，六个位姿，硬件路径：原样维持时中位数 49.8、摆幅
+23.0，加入迁移后是 34.0 与 20.4，最差位姿 45.8 对 60.1，折叠后 31.6 对 44.9。计
+算路径从 49.8 到 34.3。两个后端在迁移过的那条通道上一致到 0.3 度，这才是要点：同
+一个带符号数组同时供给展开的盒子与计算记录，迁移只会两边一起加上，不可能漏掉一
+边。资源 D 节点 7，四个位姿：中位数从 25.7 到 16.3，后端之间的中位数差 0.00。
 
-**The gate.**  `tests/test_render_voxel.py` gains `VoxelMeshTransferTest`, six cases on an authored two
-sided sheet plus the real asset: the two faces do not cancel, a distant triangle does not answer, an empty
-mesh answers nothing, `signed_axes` flips isotropic rows and leaves solid ones alone and never mutates the
-geometry it was given, coverage on the shipped leaf is at least 0.75, and `source_surface` refuses each of
-the conditions above.  Two ring cases join `VoxelMaterialSplitTest`:
-`test_a_mesh_transferred_representation_still_agrees_between_backends` (median 1.5 degrees, p95 12) and
-`test_the_transfer_pulls_the_voxel_channel_toward_the_mesh_over_a_ring` (median at most 40, at least six
-degrees better than the lattice over the same poses, swing at most 26).  The relative form is deliberate:
-an absolute bound on the swing is a bound on the camera, and the claim is that the new rule is better than
-the old one through a turn, not that either is small.  `test_a_fit_with_no_sheet_falls_back_to_the_frame_axis`
-replaces the case that asserted the old refusal, and 10.58's `..._keeps_its_axis` becomes
-`..._snaps_to_a_frame_axis` with its assertion inverted, which is the rare case of a gate that had to be
-rewritten to say the opposite, and its pose check now compares the magnitudes of the normal's components
-rather than the folded vectors, because the fallback it exercises is deliberately perpendicular to the
-stored axis and folding onto that axis measures which way the camera looked.  The two CLI silhouette gates
-that caught the flag read above pass again after the move (101 cases, 2 skip), and the modules they belong
-to stand on their own: `tests/test_render_voxel.py` 47 cases, `tests/test_render_channels.py` 109 cases.
-`tools/check_ascii.py` clean over 83 files, `tools/check_py310.py` clean over 69, and `tests/selftest.py`
-answers 1015 pass, 0 fail, 0 error, 7 skip.
+**门禁。** `tests/test_render_voxel.py` 新增 `VoxelMeshTransferTest`，六个用例围
+着一个手工做出的双面薄片加上真实资产：两面不会互相抵消，遥远的三角形不作答，空网
+格一无所答，`signed_axes` 翻转各向同性的行、放过实心的行且从不动传进来的几何，随
+包发布叶片上的覆盖率至少 0.75，还有 `source_surface` 对上文每种条件的拒绝。两个
+环形用例并进 `VoxelMaterialSplitTest`：
+`test_a_mesh_transferred_representation_still_agrees_between_backends`（中位数
+1.5 度，p95 12）与
+`test_the_transfer_pulls_the_voxel_channel_toward_the_mesh_over_a_ring`（中位数
+至多 40，相同位姿上至少比点阵好六度，摆幅至多 26）。写成相对形式是故意的：给摆幅
+加绝对约束等于给相机加约束，而这里的论断是新规则在转动中胜过旧规则，不是两者的数
+值都很小。`test_a_fit_with_no_sheet_falls_back_to_the_frame_axis` 取代原先断言旧
+拒绝的用例；10.58 的 `..._keeps_its_axis` 改成 `..._snaps_to_a_frame_axis` 并把
+断言反转 -- 这是门禁不得不改写成反话的罕见例子。它的位姿检查现在比法线各分量的幅
+值，不再比折叠后的向量，因为它要走的那条回退故意设成垂直于存储轴，往那根轴折叠只
+能测出相机朝哪边看。上文标志读取抓到的两个 CLI 剪影门禁，搬迁之后重新通过（101
+项用例，2 项跳过），而且它们所属的模块单独也立得住：
+`tests/test_render_voxel.py` 47 项用例，`tests/test_render_channels.py` 109 项用
+例。`tools/check_ascii.py` 在 83 个文件上干净，`tools/check_py310.py` 在 69 个上
+干净，`tests/selftest.py` 给出 1015 pass、0 fail、0 error、7 skip。
 
-**Not claimed.**  Thirty four degrees is not agreement; it is a leaf that reads as a leaf from every side
-instead of from one, and the folded floor of 31.6 says most of what is left is direction, not sign.  The
-transfer only exists where a voxel representation has a mesh representation recorded beside it, which is true of the
-leaves a person complains about and not of every representation in every file, and the fallback below it is still
-the frame axis.  `MESH_REACH` is one asset's curve: the coverage gain from 1.5 to 2.5 sides is real and the
-accuracy loss is real and bigger, and no second asset was measured to find out whether that is a property of
-leaf thickness or of this tree.  The sign fix covers isotropic voxels against a mesh reference, which is a
-better answer than the 10.54 fold and not a guarantee about a surface the file does not describe.
+**未作论断。** 三十四度不算一致；它的意思是叶片从每一面读起来都像一片叶子，不再
+只有一面如此，而 31.6 的折叠下限说明剩下的误差主要是方向，不是符号。迁移只在体素
+表示旁边记了网格表示的地方存在：在被投诉的那几片叶片上成立，但并非每个文件的每个
+表示都成立，它下面的回退仍是框架轴。`MESH_REACH` 的取值只依据单一资产上的曲线：
+边长从 1.5 到 2.5，覆盖率增益是真的，精度损失也是真的、还更大；只是没测过第二个
+资产，说不清那是叶片厚度的属性还是这棵树的属性。符号修正覆盖的是拿网格作参照的各
+向同性体素；它比 10.54 的折叠是更好的答案，但保证不了文件没有描述的那些曲面。
 
-## 10.60 The measurement was wrong before the rule was, so the ring got honest and then got wider
+## 10.60 先错的是测量而不是规则，于是相机环先如实读数、再放宽
 
-**The report.**  The user turned the tree a third time.  Nothing in the picture had changed since 10.59 was
-accepted, which meant either the rule was still wrong or the number quoted for it was, and the second turned
-out to be true first: `tests/test_render_voxel.py::_unit_normals` decoded a normal channel and normalised
-all four lanes of the pixel it was handed, alpha included.  A row of three direction components and a 1.0 is
-at least as long as the direction it encodes, so every vector came out short by a factor between one and
-two, and every angle taken from it was divided by about the same: a pair that really sits at 180 degrees
-read as exactly 90.  The gates written on top of it could not have failed on the worst picture the format
-can produce, and one of them -- the backend parity p95 -- was found to be reading 12.4 degrees the moment
-the lanes were counted properly, where it had been passing at 12.0.
+**报告。** 用户第三次转动了树。自 10.59 接受以来，画面没有任何变化。这说明要么规
+则仍然错，要么规则引用的那些数字错，而先坐实的是后者：
+`tests/test_render_voxel.py::_unit_normals` 解码法线通道时，把传入像素的全部四个
+分量一起归一化，连 alpha 也算在内。三个方向分量加上一个 1.0 排成一行，这一行的长
+度不会小于它编码的方向，所以每个向量出来都短了一档，缩短的倍数介于一与二之间；从
+向量里取出的每个角度也跟着除以大致相同的数，于是一对真实相距 180 度的方向，读出
+来恰好 90 度。门禁建在这套读数上，就不可能在格式能生成的最糟画面上失败，而其中一
+个 -- 后端一致性 p95 -- 刚把分量数改对，就读出了 12.4 度，此前它一直以 12.0 通
+过。
 
-So the ring was rebuilt around four statistics instead of one, and then the rule was re-tested against them.
-What was ruled out, each by a measurement rather than by reasoning:
+于是把相机环改成围绕四个统计量重建，不再只围一个，再用这四个重新考核规则。下面每
+一项都是靠测量逐条排除的，不靠推理：
 
-- **A normal lane transformed by the wrong matrix.**  If the voxel field were the mesh field turned -- an
-  inverse transpose missing, local space against assembly space -- every per pixel statistic would still read
-  as ordinary noise.  Orthogonal Procrustes over the paired directions of the two renders answers that and
-  says 3.0 degrees median across the poses, and turning the field by that much does not help.  The two paths
-  agree about which way the surface faces.
-- **The two representations drawing different ground.**  A silhouette mismatch would make the comparison
-  meaningless and would grow as the camera moved.  Intersection over union of the painted masks is 0.60 to
-  0.76 across the ring, and the voxel box shell is where the difference lives.
-- **The camera facing turn.**  It is load bearing.  Taking it out of the attribute decode moves the median
-  from 15.1 to 17.4 degrees and the swing from 13.1 to 19.7, because 28 percent of the undecoded voxel
-  normals point away from the eye while the mesh's own displayed normals point away 1.5 percent of the time.
-  The asset's mesh is a closed skin, so this is not a display choice hiding a sign error on the mesh side:
-  the voxel sign really is the unreliable one.
-- **Asking the mesh for the solid voxels as well as the degenerate ones.**  The stored axis of a near
-  isotropic distribution is the least meaningful direction the solver can return, and on the shipped leaf
-  60.6 percent of the finest representation is isotropic.  Measured neighbour to neighbour, transferring every voxel
-  halves the roughness of the field: 52.1 degrees between adjacent voxels becomes 22.8.  Measured on screen
-  it does nothing: 15.1 becomes 15.9 degrees of median error, and the coarse ladder moves the same way.  The
-  anisotropy split therefore stays, and this is the case where the offline oracle and the rendered
-  comparison disagree and the rendered one wins.
-- **Which hemisphere wins, and what each triangle counts for.**  Folding onto the weighted majority instead
-  of the nearest triangle changes nothing, 15.1 against 15.1.  Weighting the average by triangle area helps a
-  little and consistently, 15.1 to 14.6 on the finest ladder and 43.7 to 43.1 on the coarsest, and it is the
-  only one of the candidates that is a principled statement rather than a coin toss: the median triangle of
-  this leaf is 1.7e-6 of a unit square and the largest is seventy times that, so counting triangles equally
-  lets the slivers along a crease outvote the facet a coarse voxel sits on.
-- **Sampling the mesh at the eight corners of each box instead of at its centre.**  The one candidate that
-  measures a real gain on screen: 15.1 to 12.6 degrees, and 43.7 to 39.8 at the coarse end.  Not shipped.  It
-  costs 6.7 times the centre gather, 0.078 s becoming 0.526 s for 23 432 voxels, which is seconds per
-  representation and tens of seconds for a tree; it abandons the one direction per voxel that makes a flat leaf one
-  colour; and the compute backend's record carries one plane per voxel, so the two voxel paths would diverge
-  company.  It stays on the table as the known way to buy the last few degrees.
+- **法线通道套错了变换矩阵。** 如果体素场只是网格场转了个方向 -- 漏了逆转置、局
+  部空间对上装配空间 -- 每个逐像素统计量读起来仍会是寻常噪声。拿两次渲染的成对方
+  向做一次正交 Procrustes 就能回答：跨位姿中位数 3.0 度，而把场再多转这么多并没
+  有帮助。两条路径对曲面朝向哪边是一致的。
+- **两种表示画的是不同的地面。** 剪影对不上，比较就失去意义，而相机一动，差距还
+  会变大。两张涂绘蒙版的交并比在环上是 0.60 到 0.76，差异正长在体素盒的壳层上。
+- **朝向相机的转向。** 这一步是起决定作用的。把它从属性解码里摘掉，中位数便从
+  15.1 度移到 17.4 度，摆幅从 13.1 移到 19.7，因为未经解码的体素法线有 28% 背离
+  眼睛，而网格自己显示的法线只有 1.5% 的时间背离。这个资产的网格是一层闭合的外
+  皮，所以问题不在显示选择替网格藏起了符号错误，靠不住的确实是体素自己的符号。
+- **向网格询问时把实心体素也算进去，而不只是退化的那些。** 存储轴一旦接近各向同
+  性分布，就成了求解器能给出的最没意义的方向；在随包发布的叶片上，最精细的表示有
+  60.6% 是各向同性的。在相邻体素之间测，给每个体素都做迁移会把场的粗糙度砍掉一
+  半：相邻体素之间的 52.1 度变成 22.8 度。但搬到屏幕上测就毫无作用：中位误差从
+  15.1 变成 15.9 度，粗档也同向移动。所以各向异性的划分保留下来。这一种就是离线
+  基准判据与渲染比较对不上、以渲染结果为准的情形。
+- **哪个半球获胜，每个三角形又算多少。** 折向加权多数而不是折向最近三角形，结果
+  毫无改变，15.1 对 15.1。按三角形面积给平均加权，有一小幅却一致的助益：最精细的
+  一档 15.1 到 14.6，最粗的一档 43.7 到 43.1。它也是候选里唯一一条有原则的说法，
+  不是抛硬币：这片叶子的中位三角形是单位正方形的 1.7e-6，最大的有它的七十倍，所
+  以均等计票会让折痕旁的窄条三角形投赢粗体素所在的那个面。
+- **网格改在每个盒子的八个角点采样，而不是中心。** 这是唯一一个在屏幕上测得真实
+  增益的候选：15.1 到 12.6 度，粗端 43.7 到 39.8。没有发布。代价是中心采集的 6.7
+  倍：23 432 个体素从 0.078 s 变成 0.526 s，也就是每个表示几秒、整棵树几十秒。
+  角点采样还放弃了每体素一个方向 -- 正是这一点让平坦叶片呈单一颜色；计算后端的记
+  录每体素只带一个平面，两条体素路径会因此分道扬镳。作为买下最后几度的已知办法，
+  它仍是摆在桌面上的备选。
 
-**The ruling.**  Three things change, and the fourth is a record of what will not be claimed.
+**裁定。** 三件事变了，第四件只是记下不作论断的内容。
 
-1. `_unit_normals` decodes the three direction lanes and says in its docstring why the fourth is dropped, so
-   a gate cannot be written on a compressed angle again.  The two helpers in `tests/test_render_channels.py`
-   already sliced to three and are untouched.
-2. `geometry.source_surface` returns `(centres, normals, areas)` for the node's mesh triangles in the voxel
-   representation's own space, and `voxel.mesh_surfaces` takes the third lane as `tri_area` and weights the fold and
-   the average by it.  The tuple is read by index everywhere, so a caller that still hands over two lanes
-   keeps working and keeps the equal weights it always had; `surface_planes` asks for the third only when it
-   is there.
-3. The ring case `test_the_transfer_pulls_the_voxel_channel_toward_the_mesh_over_a_ring` draws what the app
-   draws -- one representation per node, the finest of its ladder, not every level stacked in the same frame --
-   over six poses, and asserts four statistics: the median angle (at most 20, measured 14.6), the swing
-   across the poses (at least five degrees better than the same scene without the transfer, measured 7.6,
-   and at most 18, measured 13.6, where the untransferred field swings 26.1), the Procrustes turn (at most
-   12, measured 3.0), and the ratio between the voxel picture's own pixel to pixel roughness and the mesh's
-   (at most 2.2, measured 1.7).  The backend parity gate moves from 12.0 to 14.0 degrees p95, which is the
-   same disagreement read correctly.
-4. The coarse end of a ladder is not claimed to agree and is not a bug in the transfer.  At side 0.0089 the
-   comparison above reads 43.1 degrees median and its texture statistic reads 0.0 -- every box one flat
-   colour, while the mesh's own neighbouring pixels differ by 16.3 degrees.  One direction per voxel cannot
-   describe a surface whose pixels disagree by that much among themselves.  What is wrong there is which
-   level is drawn, and picking a level by projected size is a decision about the draw set that section 9.5
-   and the frozen default rule do not authorise this clause to make.
+1. `_unit_normals` 只解码三个方向分量，并在 docstring 里写清为什么丢掉第四个，往
+   后就没人能拿压缩过的角度写出门禁。`tests/test_render_channels.py` 里的两个辅
+   助函数本来就切取三个分量，未做改动。
+2. `geometry.source_surface` 在体素表示自己的空间里返回这个节点网格三角形的
+   `(centres, normals, areas)`；`voxel.mesh_surfaces` 收下第三个分量作为
+   `tri_area`，并用它给折叠与平均加权。各处都按下标读取这个元组，所以仍旧只交两
+   个分量的调用方照常工作，也保持一贯的均等权重；`surface_planes` 只在第三个分量
+   存在时才读取它。
+3. 环形用例
+   `test_the_transfer_pulls_the_voxel_channel_toward_the_mesh_over_a_ring` 画的
+   是应用真正画的东西 -- 每节点一个表示、取它 LOD 层级中最精细的一档，而不是把每
+   个层级堆进同一帧。它覆盖六个位姿，断言四个统计量：中位角（至多 20，实测
+   14.6）、跨位姿摆幅（比不加迁移的同一场景至少好五度，实测 7.6；且至多 18，实测
+   13.6，未迁移的场摆幅为 26.1）、Procrustes 转角（至多 12，实测 3.0），以及体
+   素画面自身的逐像素粗糙度与网格之比（至多 2.2，实测 1.7）。后端一致性门禁的
+   p95 从 12.0 度移到 14.0 度，那正是把同一处分歧读对之后的结果。
+4. LOD 层级的粗端没有被论断为一致，而它也不是迁移的缺陷。在边长 0.0089 处，上面
+   的比较读出 43.1 度的中位数，纹理统计量却读作 0.0 -- 每个盒子一种平涂颜色，而
+   网格自己的相邻像素相差 16.3 度。每体素只存一个方向，描不出一个相邻像素之间差
+   异就有这么大的曲面。那里错的是挑了哪个层级来画。按投影尺寸挑层级是一个关于绘
+   制集的决定，而 section 9.5 与冻结的默认规则并未授权本条款做这个决定。
 
-**Not claimed.**  Fourteen point six degrees is not agreement either; it is a leaf that reads as the same
-leaf from every side, and it is now measured against the mesh's own 16.3 degrees of pixel to pixel
-roughness, which says the residual is decorrelated detail rather than a rule pointing the wrong way -- a
-claim the turn statistic supports and no single view number could have made.  The texture gate tolerates a
-voxel picture 2.2 times as rough as the mesh's while the measured ratio is 1.7, so it is a fence around the
-mosaic, not a promise of a gradient.  The area weight was measured on one leaf of one asset.  The `tri_area`
-lane is optional, so a surface handed over without it is averaged as 10.59 averaged it, and no test yet
-covers a caller that supplies it to a representation whose triangles are all degenerate.  Nothing here improves a
-node whose ladder has no mesh beside it: for those the source order is still transfer, lattice sheet, frame
-axis, and 150 of the reference asset's 296 nodes default to their coarsest level.
+**未作论断。** 十四点六度同样不算一致。它的意思是叶片从每一面读起来都是同一片叶
+子。这个数字现在是拿网格自身 16.3 度的逐像素粗糙度作对照测出来的，说明残差是互不
+相关的细节，不是一条指错方向的规则 -- 转角统计量支持这一论断，任何单一视角的数字
+都提不出它。纹理门禁容忍体素画面比网格粗糙 2.2 倍，实测比是 1.7，所以这道栅栏是
+围着马赛克修的，不是对渐变的保证。面积权重的测量只出自单一资产的一片叶子。
+`tri_area` 分量是可选的，所以不带它交出的曲面仍按 10.59 的方式平均；目前还没有测
+试覆盖这样的调用方：向三角形全都退化的表示交出这个分量。至于 LOD 层级旁边没有网
+格的节点，这里没有任何东西能改善它们：来源顺序仍是迁移、点阵薄片、框架轴，而基准
+资产的 296 个节点中有 150 个默认取最粗层级。
 
-## 10.61 A trust step the shader tests on its own value is a coin toss drawn from the barycentrics
+## 10.61 着色器用通道自身取值检验的信任档位，不过是一场靠重心坐标抽签的抛硬币
 
-**The report.**  The user looked at dev3 after 10.60 and said the normals were still wrong.  They were, and
-the reason was not in the rule: `surface_planes` had started shipping a fourth component that meant *how much
-this direction can be trusted* -- nothing, the lattice's own, the mesh's -- on the steps 0.0, 0.5 and 1.0, and
-`shade_fragment` read it with `w >= 0.5`.
+**报告。** 10.60 之后，用户查看 dev3，说法线仍然是错的。确实还错，但原因不在规
+则：`surface_planes` 已开始附带第四个分量，含义是*这个方向有多可信* -- 无可信、
+点阵自身的、网格的 -- 落在 0.0、0.5 与 1.0 三个档位上，而 `shade_fragment` 用
+`w >= 0.5` 这条界线读它。
 
-**What was measured.**  On the hardware backend that component is a *varying*: it is interpolated across the
-triangle, and the barycentric weights are fixed point and do not sum to exactly one.  A constant written to
-all eight corners of a box therefore reaches a fragment as 0.5 plus or minus an ulp, and the comparison
-splits the box.  Scoring the two backends against each other on the transferred representation of node 7 gave
-14.3 per cent of the covered pixels taking a different branch on the two paths and the disagreement's p95
-going from 10 to 90 degrees -- a pixel on one side of a box face lit by one rule and a pixel on the other by
-the next, which is the confetti the report was about.  The compute backend evaluates the test per record with
-no interpolation at all, so it never splits and never shows the bug.
+**测量结果。** 在硬件后端上，这个分量是一个 *varying*：沿三角形插值展开，而重心
+权重是定点数，三者相加并不恰好等于一。于是一个写进盒子全部八个角点的常量，到达片
+元时变成 0.5 正负一个 ulp，而那次比较就这样把盒子劈成了两半。在节点 7 迁移后的表
+示上把两个后端交叉打分，结果是：14.3% 的覆盖像素在两条路径上走了不同的分支，分歧
+的 p95 从 10 度升到 90 度 -- 盒面一侧的像素由一条规则照明，另一侧由下一条规则照
+明，这正是报告里说的彩色碎屑。计算后端逐记录求值这个判断，完全不经过插值，所以从
+不劈裂，也暴露不出这个缺陷。
 
-**The ruling.**  The tests sit between the steps instead of on them: `w < 0.25` for "no lane", `w >= 0.75`
-for "trust the mesh".  A margin cannot be crossed by an ulp of barycentric drift.  `NDF_ISOTROPIC` was
-already placed this way, at 0.21 rather than on any alpha the builder writes, and for the same reason; both
-are now stated in `common.wgsl` where the steps are documented.  Nothing about the *meaning* of the lane
-changed, so no CPU side figure moved.
+**裁定。** 判断点落在档位之间，而不是压在档位上：「无通道」用 `w < 0.25`，「信任
+网格」用 `w >= 0.75`。一个 ulp 的重心漂移跨不过这样的裕度。`NDF_ISOTROPIC` 早就
+这样放置：取 0.21，恰好不落在构建器写出的任何 alpha 上，理由相同；现在两处判断都
+写在记载档位的 `common.wgsl` 里。这个分量的*含义*没有任何变化，所以 CPU 侧没有一
+个数值发生变化。
 
-The second thing this clause fixes is the measurement rather than the rule.  The module's fake material table
-sets `two_sided=False` on every row, and the reference asset's leaf material is literally named
-`TwoSided_Material`; the renderer picks the pipeline per draw from that flag, so a one sided fixture draws the
-mesh with `CullMode.back` and the ring then scores the voxel field against the front half of a surface the
-application never shows.  `tests/test_render_voxel.py` builds `_asset_materials` from the container's own
-material names and copies `double_sided` through, and the ring case uses it.  A one sided table is still the
-right fixture for a material split test, where the point is which of two colours a pixel took.
+本条款修的第二件事是测量，不是规则。那个模块的假材质表把每一行都设成
+`two_sided=False`，而基准资产的叶片材质字面上就叫 `TwoSided_Material`；渲染器按
+这个标志为每次绘制挑管线，于是单面 fixture 会用 `CullMode.back` 画网格，相机环便
+拿体素场去和正面曲面打分，而这些正面曲面有一半在应用里从不露面。
+`tests/test_render_voxel.py` 构建 `_asset_materials` 时直接用容器自身的材质名，
+把 `double_sided` 原样搬过去，环形用例就用它。材质划分测试仍然适合拿单面表做夹
+具，因为那里看的是一个像素在两种颜色里取了哪一种。
 
-**Not claimed.**  A margin makes a branch stable; it does not make a lane view independent, which is what
-10.59 and 10.62 are about.  And the boundary is only safe while the steps stay a third of a unit apart: a
-fourth trust level wedged between 0.5 and 1.0 would need the tests moved again, which the shader says in the
-paragraph that carries the numbers.
+**未作论断。** 裕度让分支稳定，却不能让通道不随视角变化，那是 10.59 与 10.62 的
+主题。这条边界也只有在各档位保持三分之一单位的间距时才安全：往 0.5 与 1.0 之间再
+楔入第四档信任级别，判断点就得再搬一次，而着色器在写着这几个数字的段落里已经说清
+了这一点。
 
-## 10.62 A leaf is two sheets seven tenths of a voxel apart, so the nearest triangle decides nothing
+## 10.62 一片叶子是两层片层，相距十分之七个体素，所以最近的三角形定不了什么
 
-**The report.**  After 10.61 the user still found the normals wrong, and the standing instruction from the
-second report is the one that matters: a comparison from one view is not evidence, because every wrong rule
-looks right from somewhere.
+**报告。** 10.61 之后，用户仍然觉得法线不对，而第二份报告留下的那条常设指示才是
+关键：来自单一视角的比较不算证据，因为每条写错的规则，总能在某个地方显得正确。
 
-**What was measured.**  The reference asset's leaf mesh is a *closed solid*: of its 81 931 triangles, 0.434
-have a triangle pointing the opposite way within one voxel side of their own centre and 0.572 within two, and
-the median distance to that antipodal partner is 0.71 sides.  `mesh_surfaces` asked which triangle was
-nearest and took its hemisphere as the voxel's side.  Between two sheets 0.71 sides apart, with the voxel
-centres landing wherever they land, that is a coin toss, and the voxels that lost the toss had been given the
-top trust step -- the step that says *do not turn this toward the eye* -- so the field they made changed as
-the camera moved.  Scoring the pixel classes through the unused tangent channel, the class the mesh had
-settled was the roughest thing in the picture.
+**实测内容。** 参考资产的叶子网格是一个*封闭实体*：在它的 81 931 个三角形中，
+0.434 的三角形在自身中心周围一个体素边长之内，就能碰到一个指向相反的三角形；两个
+边长之内则是 0.572。三角形到这个对向伙伴的中位距离，是 0.71 个边长。
+`mesh_surfaces` 问的是哪个三角形最近，并把它所在的半球当作体素所在的一侧。两层片
+层之间相距 0.71 个边长，体素中心落在哪一边全凭运气，这就是一场抛硬币；输掉硬币的
+那些体素，反而拿到最高信任档 -- 也就是写着*不要把它转向眼睛*的那一档 -- 所以它们
+组成的场会随相机移动。改由闲置的切线流给像素类别打分之后，网格定下的那一类成了整
+幅画面里最粗糙的东西。
 
-Sign coherence, over the voxels the mesh reaches, counted between a voxel and the lattice cell beside it:
+符号一致性的统计对象是网格触及的体素，比较的是体素与相邻晶格单元：
 
-| field | touching pairs in opposite hemispheres |
+| 场 | 落在相反半球上的相邻配对 |
 | --- | --- |
-| the file's own stored axes, solid voxels | 0.029 |
-| those axes signed by the mesh wherever it reaches | 0.065 |
-| those axes signed only where the mesh settles a side | 0.055 |
-| the plane lane, sampled triangle per voxel | 0.258 |
+| 文件自己存储的轴，实心体素 | 0.029 |
+| 网格触及处由网格定号的轴 | 0.065 |
+| 仅在网格定侧处由网格定号的轴 | 0.055 |
+| 平面通道，每个体素取采样三角形 | 0.258 |
 
-The mesh's side makes a solid voxel's field *less* coherent than the builder's, because two neighbours on one
-leaf are commonly on opposite faces of it.  That is not an argument for keeping the builder's sign: the thing
-to agree with is the mesh as drawn, and a drawn mesh is depth tested, so what shows is whichever face is
-turned toward the eye.
+由网格定侧之后，实心体素的场反而比构建器的*更不*一致，因为同一片叶子上的两个邻
+居，常常位于相反的两面。可这不是保留构建器符号的论据：要对齐的是画出来的网格，而
+渲染时网格要做深度测试，露出来的永远是转向眼睛的那一面。
 
-**The ruling.**  Three changes, and each is measured against the ring rather than a single pose.
+**裁定。** 三处改动。每一处都以环形机位为基准测量，而不是单一机位。
 
-1. `mesh_surfaces` accumulates the area of its candidates on either side of the sheet it chose and returns
-   the imbalance `|front - back| / mass` as the `mesh_side` evidence lane.  1.0 is a neighbourhood with one
-   face in it, 0.0 the two faces of a leaf in equal measure.
-2. `MESH_SIDE_SETTLED = 0.5` decides who gets `TRUST_MESH`: three quarters of the neighbourhood's area on one
-   face.  Under it the voxel keeps the mesh's *line* -- which triangle it is on is still the best answer to
-   that -- and borrows its *side* from the stored axis, reporting `TRUST_LATTICE`, so the shader turns it
-   exactly as a mesh draw's depth test turns the face.  `signed_axes` is handed that certainty instead of the
-   reach, and flips only the rows the surface actually settled.  On the three finest representations of node 7 the
-   top step goes from 0.91, 0.98 and 1.00 of thin voxels at a gate of 0.0 to 0.57, 0.37 and 0.18 here.  The
-   rendered picture, six poses:
+1. `mesh_surfaces` 在它选定的片层两侧，分别累加候选三角形的面积，把失衡值
+   `|front - back| / mass` 作为 `mesh_side` 证据通道返回。1.0 对应邻域只剩一面的
+   情形，0.0 对应叶子两面分量相等的情形。
 
-   | gate | pixels opposite the mesh's own draw | turn that lines the field up |
+2. `MESH_SIDE_SETTLED = 0.5` 划定谁能拿到 `TRUST_MESH`：邻域面积的四分之三要落在
+   一个面上。达不到时，体素保留网格的*线* -- 它位于哪个三角形上，这个问题仍有最
+   佳答案 -- *侧*则从存储轴借用，上报 `TRUST_LATTICE`。这样一来，着色器转动这根
+   轴的方式，恰与绘制网格时深度测试转动那个面的方式一致。`signed_axes` 认的是这
+   份确定性，而不是触及的远近，只翻转曲面真正定侧的那些行。在节点 7 最细的三个表
+   示上，门禁取 0.0 时，最高一档分别占薄体素的 0.91、0.98 与 1.00；改成 0.5 后，
+   变为 0.57、0.37 与 0.18。渲染画面，六个机位：
+
+   | 门禁 | 与网格自身绘制不同的像素 | 使场对齐所需的转角 |
    | --- | --- | --- |
-   | 0.0 (nothing settled, i.e. 10.59's behaviour) | 0.139 | 1.4 |
-   | **0.5 (shipped)** | **0.115** | **1.0** |
+   | 0.0（无一判定定侧，即 10.59 的行为） | 0.139 | 1.4 |
+   | **0.5（发布值）** | **0.115** | **1.0** |
    | 0.7 | 0.117 | 1.1 |
    | 0.9 | 0.122 | 1.2 |
-   | 1.01 (nothing claims the mesh at all) | 0.339 | 12.2 |
+   | 1.01（对网格完全不作论断） | 0.339 | 12.2 |
 
-   A steeper gate is not a safer gate: it leaves more pixels opposed, because a voxel whose surface did win
-   the neighbourhood is then turned by the eye when it should not be.  Settling *nothing* is the same mistake
-   mirrored, and it is the one that reads as fixed: neighbours agree with neighbours (0.144 of their pairs
-   opposed against the mesh's 0.123, the best number in this table) while the field sits 20, 36, 83, 56, 40
-   and 8 degrees from the mesh at the six poses, swings 75 degrees over a turn, and needs 12 degrees of
-   rotation to line up.  The eye is a perfectly good tie breaker for one frame and a terrible one for the
-   next.
-3. `shared_planes` averages the lane over the lattice, which is the one thing the two representations have in
-   common at this size.  Asking the mesh for a direction copies its *sampling* noise, not its surface: two
-   triangles beside each other on a curved leaf disagree by 34 degrees, while the mesh that draws them shows
-   interpolated vertex normals that change by 14.7 from pixel to its neighbour.  Each voxel takes a Gaussian
-   over the voxels within 1.5 sides whose line is within `acos(0.75)` of 41 degrees of its own, folds each
-   onto its own hemisphere, and realigns to it, so it can move a direction across a surface and never across
-   a side.  Two sweeps.  Field level, thin voxels against their neighbours:
+   门禁更陡并不更安全：它留下更多与网格相异的像素，因为曲面确实赢下邻域的那些体
+   素，这时眼睛会把本不该转的也转过去。什么都不定侧的做法，恰好是同一个错误的镜
+   像，而且属于那种看着像修好了的情况：邻居与邻居一致（相邻配对中相对的占
+   0.144，对比网格的 0.123，已是本表中最好的数字），但场与网格在六个机位上分别相
+   差 20、36、83、56、40 与 8 度，绕一圈摆动 75 度，要转 12 度才能对齐。在单帧之
+   内，眼睛完全够格当决胜者；到了下一帧就不是了。
 
-   | passes | roughness | distance from the sampled triangle |
+3. `shared_planes` 在整个晶格上对这个通道取平均 -- 在这个尺度上，两种表示唯一共
+   有的就是这个通道。向网格索取方向，抄来的是它的*采样*噪声，而不是它的曲面：弯
+   曲叶片上彼此相邻的两个三角形相差 34 度，而绘制出来的网格展示插值顶点法线，从
+   一个像素到相邻像素只变化 14.7 度。每个体素对 1.5 个边长以内的体素做高斯加权，
+   只纳入线与自己相差在 `acos(0.75)` 即 41 度以内的体素，把每一个折到自己的半球
+   上，再重新对齐。这样，一个方向就能跨越曲面移动，却绝不会跨越一侧。平均做两
+   遍。场级指标，薄体素相对其邻居：
+
+   | 遍数 | 粗糙度 | 与采样三角形的距离 |
    | --- | --- | --- |
    | 0 | 34.0 | 0.0 |
    | 1 | 23.1 | 7.2 |
-   | **2 (shipped)** | **16.6** | **5.5** |
+   | **2（发布值）** | **16.6** | **5.5** |
    | 3 | 13.3 | 8.9 |
-   | 2 at a 2.5 side window | 12.3 | 8.7 |
-   | 2 at a 1.0 side window | 26.4 | 0.0 |
+   | 2 遍，窗口 2.5 个边长 | 12.3 | 8.7 |
+   | 2 遍，窗口 1.0 个边长 | 26.4 | 0.0 |
 
-   Two sweeps at 1.5 sides is where those two columns cross.  A wider window or a third pass buys smoothness
-   with surface, which is blur, and a window of one side has six neighbours, which is not a surface.  Solid
-   voxels are not averaged: folded at their own line, their stored axes already measure 5.6, 8.7 and 15.7
-   degrees between neighbours on the three representations, against the lane's 34.0 before this.
+   1.5 个边长的窗口做两遍，正落在这两列的交叉处。更宽的窗口或第三遍，是拿曲面换
+   平滑度，也就是模糊；一个边长的窗口只有六个邻居，谈不上曲面。实心体素不做平
+   均：按自己的线折叠之后，在三个表示上量得，邻居之间的存储轴本来只差 5.6、8.7
+   与 15.7 度，对比原通道的 34.0。
 
-The ring after all three, one representation of node 7 against its own mesh over six poses, printed by the test on
-every run: median 8.3 degrees, swing 3.2, 0.236 of pixels over 45, a 1.0 degree turn, and a pixel to pixel
-texture 30.8 against the mesh's 14.7.  The same representation with nothing asked of the mesh: 48.6, 77.5, 0.501 and
-a 62.3 degree turn.  By pixel class, through the tangent port: the stored axis lights 0.67 of the voxels at
-4.4 degrees median from the mesh, the settled lane 0.84 of the rest at 6.3, and the unsettled lane 46.3 --
-the last being the coin toss cases, which are now turned by the eye the way the mesh's own far face is.
+三项全部到位后的环形测试：节点 7 的一个表示对着自己的网格跑六个机位，每次运行都
+由测试打印 -- 中位 8.3 度，摆动 3.2，0.236 的像素超过 45 度，转角 1.0 度，像素到
+像素的纹理 30.8，对比网格的 14.7。换成完全向网格什么都不取的同一表示：48.6、
+77.5、0.501，转角 62.3 度。经由切线流按像素类别来看：存储轴点亮 0.67 的体素，与
+网格的中位差 4.4 度；定侧通道覆盖其余体素中的 0.84，中位 6.3；未定侧通道为 46.3
+-- 最后这一类就是抛硬币的情形，如今它们像网格自己的反面一样，由眼睛转向。
 
-**Not claimed.**  0.206 of the voxel picture's neighbouring pairs are opposed against the mesh's 0.123, and
-the residual is the two sheets themselves: no field that is the same from every side can put one normal on
-both faces of a leaf that is thinner than a voxel.  The gate and the window are tuned on one node's three
-finest representations of one asset.  The averaging's visible gain is far smaller than its field level gain -- the
-ring's texture goes 31.9 to 30.8 where the field goes 34.0 to 16.6 -- because a box paints one direction
-across every pixel it covers, so most touching pixel pairs are inside a single voxel and the improvement
-shows up between boxes rather than in the median.  The shipped accuracy did move slightly the other way on
-that statistic (median 7.9 to 8.3 degrees), which is the 5.5 degrees of surface the table above is paying
-for; it is kept because the alternative is a lane that carries one triangle's opinion per voxel.  Nothing
-here makes a coarse ladder end agree with its mesh, which remains 10.60's fourth point: 43 degrees and one
-flat colour per box.
+**未作论断之处。** 体素画面里有 0.206 的相邻配对是相对的，对比网格的 0.123，而残
+差就是两层片层本身：一个从每一侧看都完全相同的场，不可能把同一条法线放到厚度不足
+一个体素的叶子的两面。门禁与窗口的取值只参考一个资产的一个节点，调的是这个节点最
+细的三个表示。取平均带来的可见收益远小于场级收益 -- 环形画面的纹理从 31.9 到
+30.8，场却从 34.0 到 16.6 -- 因为一个盒子在它覆盖的每个像素上画的是同一个方向；
+多数相邻像素对都落在单一体素内部，改善体现在盒子之间，不在中位数上。随包发布的精
+度在这项统计上确实反着动了一点（中位数从 7.9 到 8.3 度），这正是上表为曲面付的
+5.5 度；留着它，是因为替代方案是一条通道，要让每个体素携带单个三角形的取舍。这里
+没有任何东西能让 LOD 层级粗端和它的网格对上，这一点仍是 10.60 的第四项 `:43`
+度，外加每个盒子一个平色。
+## 10.63 头部讲明体素颜色 A 通道的含义，一个字节不再一处两用
 
-## 10.63 The header says what a voxel's colour A lane means, so one byte stops being read two ways
+**报告。** 10.56 拦住了体素的 `color.a` 冒充不透明度，并在"未作论断"一节里点明自
+己遗留的问题：这个标志"是由 `geo.is_voxel` 设定的，而不是依据头部中对颜色流的任
+何说明"。头部里确实有这条说明，就写在偏移 108 处，但查看器里没有任何读取器读取过
+它。
 
-**The report.**  10.56 stopped a voxel's `color.a` acting like opacity and named its own loose end in the
-"Not claimed": the flag "is set from `geo.is_voxel` rather than from anything the header says about the color
-stream".  The asset does say, at offset 108 of its header, and no reader in the viewer had ever asked.
+**格式的规定。** `voxel_ndf` 是构建器的一个开关。`core/container.py` 一直在解析
+它（`("voxel_ndf", "<u4")`，偏移 108），也把它挂到头部对象上，只是下游没有任何东
+西用它。置位时，构建器取 `SGGX::fitIsotropic` 剩下的那个特征向量，覆写每个体素上
+插值得到的网格法线，颜色 A 字节这时记录的就是这个分布的各向异性，这正是
+`docs/FORMAT.md` 5.1 与 5.3 的说法。清除时，体素保留网格自己的插值法线，这个字节
+存的是砖块覆盖单元的比例。两种含义指向相反：各向异性低，对应的是各向同性的情形，
+这时存储轴本身就是曲面法线，拟合的平面没什么可补充；覆盖率低，对应的是几乎为空的
+单元，这种单元所在的曲面，法线本来就正确。刚从四个随包发布的文件里读到，A、B、C
+与 D 的这个字段全是 1。这正是 5.1 节对每个正式版资产的论断，也正是这里算正确性改
+动、不算观感改动的原因。
 
-**What the format says.**  `voxel_ndf` is a builder switch.  `core/container.py` has always parsed it
-(`("voxel_ndf", "<u4")`, offset 108) and put it on the header object, and nothing downstream consumed it.
-Set, the builder overwrites each voxel's interpolated mesh normal with the leftover eigenvector of
-`SGGX::fitIsotropic` and spends the colour A byte on that distribution's anisotropy, which is
-`docs/FORMAT.md` 5.1 and 5.3.  Clear, the voxel keeps the mesh's own interpolated normal and the byte holds
-the fraction of the cell the bricks cover.  The two meanings run opposite ways: a low anisotropy is the
-isotropic case, where the stored axis already is the surface normal and a fitted plane has nothing to add,
-while a low coverage is an almost empty cell of a surface whose normal is already right.  Read from the four
-shipped files just now, the field is 1 in A, B, C and D, which is what section 5.1 claims of every shipped
-asset and what makes this a correctness change rather than a change of look.
+**规则。** `DrawParams` 的 31 号槽位装的是一个三值编码，不是一个标志。
+`render/geometry.py` 里的 `COLOR_A_OPACITY`、`COLOR_A_COVERAGE` 与
+`COLOR_A_ANISOTROPY`，和 `shaders/common.wgsl` 里的 `A_DATA_OPACITY`、
+`A_DATA_COVERAGE` 与 `A_DATA_ANISOTROPY` 一一对应，互为镜像。这一位沿着报告点名
+的四层传递：解码时 `header.voxel_ndf` 进入 `Geometry.voxel_ndf`，上传时再进入
+`GpuGeometry.voxel_ndf`；绘制时，对资产置位的体素取 ANISOTROPY，对未置位的取
+COVERAGE，对网格取 OPACITY -- 网格用的通道是导入的顶点 alpha。
+`atreeviewer/cli/_fallback.py` 在自己的头部解析里也读偏移 108，所以 CLI 的最小读
+取器与核心读取器对同一个文件说法一致。这套编码改动了两个读取器。
+`shade_fragment()` 只有在编码为 OPACITY 时，才把通道乘进片元 alpha；这条 10.56
+的规则是照原样写出的，不是从几何种类猜来的。`voxel_surface_normal()` 也只在
+ANISOTROPY 时测各向异性的拐点，所以覆盖率字节否决不了几何挣来的平面。那个读取器
+和它下面的平面通道如今已经没有了（10.66）；本节留下的是那四个编码，和一条要求 --
+到达绘制的字节，要如实讲清头部论断的是两种含义中的哪一种。第 33 个记录槽位没有
+提上议程，理由就是 10.56 给的那条：这个结构体是 32 个字，storage 绑定的
+`min_binding_size` 是 128 bytes。
 
-**The rule.**  Slot 31 of `DrawParams` carries a three value code instead of a flag: `COLOR_A_OPACITY`,
-`COLOR_A_COVERAGE` and `COLOR_A_ANISOTROPY` in `render/geometry.py`, mirrored by `A_DATA_OPACITY`,
-`A_DATA_COVERAGE` and `A_DATA_ANISOTROPY` in `shaders/common.wgsl`.  The bit travels the four layers the
-report named: `header.voxel_ndf` into `Geometry.voxel_ndf` at decode, that into `GpuGeometry.voxel_ndf` at
-upload, and the draw takes ANISOTROPY for a voxel whose asset set it, COVERAGE for a voxel whose asset did
-not, and OPACITY for a mesh, whose lane is the imported vertex alpha.  `atreeviewer/cli/_fallback.py` reads
-offset 108 in its own header parse, so the CLI's minimal reader says the same thing about the same file as
-the core one does.  Two readers change with the code.  `shade_fragment()` multiplies the lane into the
-fragment alpha only under OPACITY, which is 10.56's rule written exactly rather than guessed from the
-geometry kind.  `voxel_surface_normal()` tested the isotropic knee only under ANISOTROPY, so a coverage byte
-could not veto a plane the geometry earned.  That reader and the plane lane under it are gone (10.66);
-what survives this section is the four codes and the byte reaching the draw honest about which of the two
-meanings the header claims.  A 33rd record lane was not on the table for the reason
-10.56 gives: the struct is 32 words and the storage binding's `min_binding_size` is 128 bytes.
+**为走到这一步舍弃了什么。** 这一支是同一份报告提出的四个竞争性修复之一，但它没
+能通过比较而留存下来。那个分支把这个字节读成正切带：`color.a >= 0.85` 时，轴躺在
+曲面之内而不跨越曲面，法线就取平面里面向眼睛的那个成员，即
+`normalize(eye - axis * dot(axis, eye))`；为此还要给 `shade_fragment()` 加第八个
+参数，因为计算管线已经带着朝眼的一转。它对资产自身的测量是对的：一段 19 个体素的
+树皮，显示方向从离这段轴 26.2 度移到 79.2 度，668012 个体素的真值误差从 28.4 度
+降到 23.3 度。而且这条带子依据的事实，在 `docs/FORMAT.md` 5.1 里有记载，并非臆
+造。它输给了 10.57 到 10.62 放进那个位置的传递：由眼睛选出的方向，最好的情形也和
+网格差 25 度，绕一圈摆动 19 度；而环形测试对同一个表示如今打印的是 8.3 与 3.2。
+所以带子、阈值常数和额外的参数都没有纳入；最终落地的是那套传递管线，它让带子在覆
+盖率资产上也符合实际。
 
-**What was dropped to get here.**  This arrived as one of four competing fixes for one report, and the fix
-did not survive the comparison.  The branch read the byte as a tangent band: at `color.a >= 0.85` the axis
-lies in the surface rather than across it, so the normal is the member of that plane that faces the eye,
-`normalize(eye - axis * dot(axis, eye))`, and the block needed an eighth parameter to `shade_fragment()`
-because the compute path's probe already carries the facing turn.  Its own measurements of the asset were
-right -- a 19 voxel bark run whose displayed directions moved 26.2 degrees from the run's axis to 79.2, and
-668012 voxels of ground truth error falling from 28.4 to 23.3 degrees -- and the band's existence is
-`docs/FORMAT.md` 5.1's, not an invention.  What it could not beat was the transfer 10.57 to 10.62 put in its
-place: a direction chosen from the eye is 25 degrees from the mesh at best and swings 19 degrees over a
-turn, where the ring test now prints 8.3 and 3.2 for the same representation.  So the band, the threshold constant
-and the extra parameter stay out; the plumbing that made the band honest about a coverage asset lands.
+**证据。** 随包发布的路径一步没动，这正是读这一位的意义。验收运行画出 60 shots、
+0 failed、0 blocked、0 checks failed，对照五条存档基线 0 drifted，用时 51.7 s，
+上限 55 s。`tests/selftest.py` 报出 1021 pass、0 fail、0 error、0 skip，记录用时
+48.46 s，对照的是 10.8 设的超时阈值 50 s。负载见证读数给出 1.70x 与 1.82x；同一
+台已装载机器上的重复运行落在 50.5 到 53.6 s 之间。10.57 到 10.62 新增的用例，已
+经把发布档推到离上限只差大约一秒，而本节的三个用例是一次打包检查、一次源读取和一
+次上传。四个正式版头部是用 `struct.unpack_from("<I", header, 108)` 直接读的，没
+有经过查看器，所以"四个都置了位"这条论断不依赖现在读它的这段代码。
 
-**Evidence.**  Nothing moved on the shipped path, which is the point of reading the bit.  The acceptance run
-draws 60 shots with 0 failed, 0 blocked and 0 checks failed, compares its five archived baselines with 0
-drifted, and takes 51.7 s of its 55 s ceiling.  `tests/selftest.py` answers 1021 pass, 0 fail, 0 error, 0
-skip, recorded at 48.46 s against the 50 s guard of 10.8 with the load witness at 1.70x and 1.82x and repeats
-at 50.5 to 53.6 s on the same loaded machine: the cases 10.57 to 10.62 added left the delivered tier about a
-second short of its ceiling, and the three cases here are one pack check, one source read and one upload.
-The four shipped headers were read with `struct.unpack_from("<I", header, 108)` rather than through the
-viewer, so the claim that all four set the bit does not rest on the code that now reads it.
+**门禁。**
+`test_render_voxel.VoxelAxisNormalTest.test_color_a_data_lands_in_the_slot_the_shader_reads`
+打包全部三种编码，检查网格默认值，再检查只设 `axis_normal` 时这个槽位的值仍为
+0。 `test_the_a_lane_codes_are_the_same_numbers_in_both_languages` 读取
+`common.wgsl`，要求每个 `A_DATA_*` 与各自对应的 `COLOR_A_*` 相等；10.66 移除了那
+个常量，这个用例后半段锁定的正是它的跨语言孪生值，所以这一对里剩下的就是编码检查
+与字节解码。 `test_a_voxel_ndf_reaches_the_record_that_shapes_its_normal` 把一个
+测试 fixture 上传两次，一次置位、一次清位，再从打包所用的记录上读回这个值。10.56
+的像素用例现在叫
+`test_render_channels.VoxelNormalByteTest.test_voxel_colour_byte_is_not_opacity`
+，由 10.66 连同 dev1 的规则一起带进来；它一次一个字节地给出同样的论断，而不是只
+压一个字节。
 
-**The gate.**  `test_render_voxel.VoxelAxisNormalTest.test_color_a_data_lands_in_the_slot_the_shader_reads`
-packs all three codes, checks the mesh default and checks that setting `axis_normal` alone leaves the lane
-at 0.  `test_the_a_lane_codes_are_the_same_numbers_in_both_languages` reads `common.wgsl` and requires each
-`A_DATA_*` to equal its `COLOR_A_*`; 10.66 removed the constant whose cross language twin the second half of
-that case pinned, so what is left of the pair is the code check and the byte decode.
-`test_a_voxel_ndf_reaches_the_record_that_shapes_its_normal` uploads one fixture twice, bit set and bit
-clear, and reads the value back off the records the pack uses.  10.56's pixel case is now
-`test_render_channels.VoxelNormalByteTest.test_voxel_colour_byte_is_not_opacity`, which 10.66 brought in with
-dev1's rule and which makes the same claim a byte at a time instead of at one byte.
+**未作论断之处。** 有三件事。`axis_normal` 仍然由 `geo.is_voxel` 设定，不由这一
+位设定，理由出自 10.54 记录的四层，所以清掉 `voxel_ndf` 的资产仍旧画成一片轴场
+-- 而且在 10.66 拿走那条路径之前，它们拿到的一直是网格传过来的平面。于是本裁定只
+立住了这一半：清掉 `voxel_ndf` 的资产，就成了一片再没有第二个方向来源可问的轴
+场；那个曾按同一条 0.21 字节带选行的 Python 聚合（`voxel.surface_planes`、
+`voxel.signed_axes`），也已随带子一起消失。而且没有正式版资产会清掉这一位，所以
+覆盖率分支靠打包与上传用例锁定，而不是靠像素用例；要等到某一遍构建把这个开关关
+掉，才能证明两条分支确实画得不同。
 
-**Not claimed.**  Three things.  `axis_normal` is still set from `geo.is_voxel` rather than from the bit,
-for the four layer reason 10.54 records, so an asset that cleared `voxel_ndf` is still drawn as a field of
-axes -- and got the mesh transfer's plane for them until 10.66 took that path out, which left this half of
-the ruling standing on its own: an asset that clears `voxel_ndf` is a field of axes with no second source
-queried for them, and the Python gather that used to choose its rows by the same 0.21 byte band
-(`voxel.surface_planes`, `voxel.signed_axes`) is gone with the band.  And no shipped asset clears the bit, so the coverage branch is pinned
-by the packing and upload cases rather than by pixels; the first builder run that turns the switch off will
-be the evidence that the two branches really do draw differently.
+## 10.64 法线论断逐像素测量，一个平均方向从此了结不了它
 
-## 10.64 A normal claim is measured pixel by pixel, so a mean direction stops settling it
+**报告。** 10.56 到 10.63 是针对同一份投诉的四个竞争性修复，每个都自带仪器来证明
+自己的答案。一个打印渲染帧的平均方向，一个打印落在轴通道上的像素份额，还有一个把
+体素按它裁剪自的网格分桶，量一致性。四个数字描述同一幅画面，代码库里却没有东西告
+诉读者该引用哪一个。比较中留存下来的是测量本身；当初要用它证明的那些规则，已由上
+面的几何章节裁定。
 
-**The report.**  10.56 to 10.63 arrived as four competing fixes of one complaint, and each brought its own
-instrument to prove its answer. One printed the mean direction of a rendered frame, one the share of pixels
-sitting on an axis lane, one a bucketed agreement against the mesh the voxels were cut from. Four numbers
-described one picture and nothing in the tree said which of them a reader should quote. The measuring is what
-survived the comparison; the rules it was brought to prove are settled by the geometry sections above.
+**规则。** `tools/_nvab.py` 与 `tools/_nvdata.py` 当初只是以草稿身份落地，没有成
+为门禁。当前代码库两个都不保留：`c1a2a01` 把它们连同格式 4 探针一起删了。所以下
+面这段是对一次已退役烘焙的测量，手边没有工具可以再推导。
+`_nvab.py [asset] [node]` 把一个节点的全部表示画进同一个 800x600 帧，用着色器自
+己的逆变换 `(v / 255 - 0.5) * 2` 解码法线字节。它为 `vertex_normal` 与
+`world_normal` 打印前景的平均方向、三个通道的 p5/50/95、背离眼睛的份额、六个通道
+上的轴对齐份额，最后打印用于定案的那项比较：对每个体素表示与网格都画过的像素各取
+一个角，按中位数、p90、低于 20 度的份额、低于 45 度的份额、不计符号也算一致的份
+额、完全未作论断的份额报告。 `_nvdata.py` 是不碰设备的 CPU 那一半：对某个节点体
+素表示里的每个体素，去同一个节点的网格表示中找最近的顶点，按这个字节分组，报告点
+积的原始值、取正后的值，以及朝眼睛转动之后的值。
 
-**The rule.**  `tools/_nvab.py` and `tools/_nvdata.py` landed as scratch, not as gates, and this tree
-no longer holds either: both were deleted with the format 4 probes in `c1a2a01`, so the paragraphs
-below are a measurement on the retired bake with no live re-deriver. `_nvab.py [asset]
-[node]` drew every representation of one node into the same 800x600 frame, decoded a normal byte with the
-shader's own inverse `(v / 255 - 0.5) * 2`, and printed for `vertex_normal` and `world_normal` the mean
-direction of the foreground, the p5/50/95 of its three channels, the share facing away from the eye, the
-axis-aligned share over the six lanes, and then the comparison that decides: for every pixel both a voxel
-representation and the mesh painted, one angle each, reported as a median, a p90, the share under 20 degrees and
-under 45, the share that agrees up to sign, and the share that made no claim at all. `_nvdata.py` was the CPU
-half and took no device: for every voxel of a node's voxel representations it found the nearest vertex of that
-node's mesh representation and reported the dot product raw, unsigned, and after the turn toward the eye, split by
-the byte.
+**这套仪器带来什么。** 平均方向不是一幅画面。在合并后的代码库上看资产 A 的节点
+11 （索引 0 到 5 是体素表示，lod error 从 0.0136 降到 0.0018，网格在索引 6）：体
+素表示的平均方向与网格的平均方向，在 `vertex_normal` 里只差 0.4 到 7.2 度，在
+`world_normal` 里只差 0.4 到 3.7 度，读起来像一条奏效的规则。逐像素看，同样这六
+帧在 `vertex_normal` 里给出的中位数结果是 53.3、42.6、32.1、24.1、17.1 与 11.3
+度，按 10.79 退役时的顺序从最粗的表示排起（10.84），粗端 p90 高达 136 度。一帧可
+以平均到正确的向量，却仍在超过一半的画面上与网格不一致。10.66 在保留记录自身波瓣
+的代码库上把这两列重测了一遍，同样六个层级的结果从 33.3 降到 12.5 度，粗端 p90
+为 73.7。 `world_normal` 在这六帧上从 44.9 降到 11.1，每一步都更贴近网格 -- 可见
+10.54 的朝眼转动真做到了它所论断的事，而不是平均数会暗示的事。这个随 lod error
+下降的序列才是发现；序列里的单个数值都不是。本段的数字出自那两个已删探针在那次烘
+焙上的打印；当前代码库没有工具能重跑它们。
 
-**What that buys.**  A mean direction is not a picture. On the merged tree, asset A's node 11 -- voxel
-representations at index 0 to 5 with lod error 0.0136 down to 0.0018, the mesh at index 6 -- the mean
-direction of a voxel representation sits 0.4 to 7.2 degrees from the mesh's in `vertex_normal` and 0.4 to 3.7 in
-`world_normal`, which reads like a rule that works. Per pixel the same six frames answer 53.3, 42.6, 32.1,
-24.1, 17.1 and 11.3 degrees median in `vertex_normal`, coarsest representation first in the order 10.79 retires (10.84), with a p90 of 136 degrees
-at the coarse end. A frame can average to the right vector and still disagree with the mesh over half of what
-it shows.  10.66 re-measured both columns on the tree that keeps the record's own lobe, where the same six
-levels answer 33.3 down to 12.5 degrees with a p90 of 73.7 at the coarse end. `world_normal` runs 44.9 down to 11.1 over the same six, closer to the mesh at every step, which is
-10.54's turn toward the eye doing what it claims rather than what a mean would suggest. The sequence falling
-with the lod error is the finding; no single value in it is. The values in this paragraph are the ones the
-two deleted probes printed on that bake; this tree has no tool that reruns them.
+**证据。** 无论断列在全部六个体素表示、两个通道里都读作 0.000；这一点 10.66 按记
+录自己的规则重测过。带着这台仪器的那个分支发现：在木质节点 1981 的九个体素层级
+上，占位符在两个法线通道里各覆盖了每一层的 0.299 到 0.396，而合并后的代码库却偏
+偏就在这些像素上画出方向。`_nvdata.py` 在随格式 4 探针一起退役之前，对节点 11 的
+六个体素表示、66128 个体素量到：0.505 低于 0.25，0.531 低于 0.50，0.371 高于
+0.85。低桶与最近网格法线的绝对点积，均值 0.934 到 0.963，其中 0.54 到 0.57 高于
++0.9，0.31 到 0.35 低于 -0.9；高桶的均值 0.132 到 0.269，且 0.83 到 0.93 的绝对
+值低于 0.5。小字节就是拿轴当法线，只有符号除外 -- 5.1 指出符号并不携带任何信息；
+接近 1 的字节，则是一条有规律地落在曲面之内的轴。这就是 10.65 的算术在一个资产上
+的分拣结果，不是在纸面上推演。
 
-**Evidence.**  The no-claim column reads 0.000 for all six voxel representations in both channels, which 10.66
-re-measured under the record's own rule: the branch this instrument came in with found the placeholder covering
-0.299 to 0.396 of every one of the nine voxel levels of the woody node 1981 in both normal channels, and the
-merged tree paints a direction on those pixels instead. `_nvdata.py`, before it was retired with the
-format 4 probes, on node 11's six voxel representations, 66128
-voxels, put 0.505 of them below 0.25, 0.531 below 0.50 and 0.371 above 0.85. The low bucket averages 0.934
-to 0.963 absolute dot with the nearest mesh normal, 0.54 to 0.57 of it above +0.9 and 0.31 to 0.35 below
--0.9; the high bucket averages 0.132 to 0.269 with 0.83 to 0.93 under 0.5 absolute. A small byte is an axis
-that is the normal, up to the sign 5.1 says carries nothing; a byte near 1 is an axis that is systematically
-in the surface. That is 10.65's arithmetic sorted on an asset rather than worked on paper.
+**未作论断之处。** 这两个文件从未成为门禁：selftest 不运行它们，数字变了也没有用
+例失败，而且两者都要手工指定资产路径。如今两者也都随 `c1a2a01` 里的格式 4 探针一
+起删掉了，所以 10.64 里没有一张图能从当前代码库重跑；这些读数就是在那次烘焙上测
+到的内容。背离份额与六个通道，描述的只是一帧在 10.54 与 10.52 下画出了什么；对哪
+条方向规则正确，这些读数并未给出结论。上面的逐像素序列出自一个资产的一个节点、一
+台相机；造出这台仪器的分支把它对准第二个节点，得到形状相同、数字不同的结果，但那
+次读数从未写在这里。两个工具都没有断言自己打印出的等式：两半一致是因为读的是同一
+个资产，不是因为代码把它们互相校验。
 
-**Not claimed.**  Nothing ever gated on these two files: the selftest did not run them, no case failed when a
-number moved, and both wanted an asset path by hand. Both are now deleted with the format 4 probes in
-`c1a2a01`, so no figure in 10.64 can be re-run from this tree; the readings stand as what was measured on
-that bake. The facing-away share and the six lanes describe what a
-frame paints under 10.54 and 10.52 and say nothing about which direction rule is right. The per-pixel
-sequence above is one node of one asset at one camera; the branch that built the instrument pointed it at a
-second node and got the same shape with different numbers, and that second reading was never written down
-here. Neither tool asserted the equality it printed: the two halves agree because the asset
-is the same one, not because the code checks them against each other.
+## 10.65 说明字节含义的是构建器的分支，而不是它的阈值
 
-## 10.65 The builder's branch, not its threshold, says what the byte means
+**报告。** 10.64 的直方图是两团，中间空着一段，本轮的三个章节却一直把它读成一个
+阈值。`docs/FORMAT.md` 5.1 里有一句话把情形正好说反了 -- "当分布接近各向同性时，
+存储轴根本不是曲面法线" -- 本轮修复的一个分支，正是带着构建器自己的表达式来替换
+它的。该分支指出那句话是错的，这点没错；它也说清了小字节在它写出的着色器里意味着
+什么，也没错；错的是抵达那里的代数。
 
-**The report.**  10.64's histogram is two clumps and an empty middle, and three sections of this round had
-been reading that as a threshold. `docs/FORMAT.md` 5.1 carried a sentence that put the case backwards --
-"Where the distribution is close to isotropic the stored axis is not the surface normal at all" -- and one
-branch of this fix round arrived to replace it with the builder's own expression. It was right that the
-sentence was wrong, and right about what a small byte means in the shader it wrote, and wrong about the
-algebra that gets there.
+**源文件的写法。** `fitIsotropic` (`/f/ARP/Source/AssemblyTree/Builder/SGGX.cpp`
+141-173) 取单元二阶矩的三个特征尺度，把每两个相比求出较小与较大的比，挑出比值最
+大的那一对 -- 也就是最接近相等的两个 -- 把这一对平均进 `alpha.x`，余下的尺度留作
+`alpha.y`，剩下的向量就是存储轴。字节写在隔壁，`Builder/Representation.cpp`
+563-573：`alpha.x` 超过 `alpha.y` 时取 `1 - 0.5 * alpha.y / alpha.x`，否则取
+`0.5 * alpha.x / alpha.y`。所以两个端点是两种不同的退化。接近 1 时，余下的尺度相
+对宽的一对微不足道：法线绕着存储轴旋转，而这根轴躺在曲面之内，是一根细枝、一片叶
+缘那类管的轴。接近 0 时，一个宽尺度压过一对可忽略的尺度：单元里装着一小块法线单
+一的面片，存储轴就是曲面法线，分布也围绕这根轴各向同性 -- 给函数命名取的就是这个
+意义。三个尺度完全相等恰好给出 0.5，这是抵达中间的唯一方式，而真实几何是管或面
+片，不是球。两支各算一遍：尺度 (0.90, 0.05, 0.03) 给出 alpha (0.040, 0.900) 与字
+节 6；(0.707, 0.707, 0) 给出 (0.707, 0.000) 与字节 255；三个相等的尺度给出 0.500
+与字节 128；(0.60, 0.40, 0.35) 给出 (0.375, 0.600) 与字节 80。10.64 量到的那两
+团，正是这些情形在 66128 个体素上分拣出来的结果。
 
-**What the source says.**  `fitIsotropic` (`/f/ARP/Source/AssemblyTree/Builder/SGGX.cpp` 141-173) takes the
-three eigen scales of the cell's second moment, finds the pair whose smaller over larger is biggest -- the
-most nearly equal two -- averages that pair into `alpha.x`, and keeps the leftover scale as `alpha.y` with
-its eigenvector as the stored axis. The byte is written next door, `Builder/Representation.cpp` 563-573:
-`1 - 0.5 * alpha.y / alpha.x` where `alpha.x` exceeds `alpha.y`, `0.5 * alpha.x / alpha.y` where it does
-not. So the two ends are two different degeneracies. Near 1 the leftover scale is nothing against a wide
-pair: the normals turn around the stored axis, which is the axis of a tube -- a twig, a leaf edge -- and lies
-in the surface. Near 0 one wide scale stands over a negligible pair: the cell holds a patch of one normal,
-the stored axis is the surface normal, and the distribution is isotropic in the sense the function's name
-uses, around that axis. Three equal scales answer exactly 0.5, the only way to reach the middle, and real
-geometry is a tube or a sheet rather than a ball. Worked through both branches: scales (0.90, 0.05, 0.03)
-give alpha (0.040, 0.900) and byte 6; (0.707, 0.707, 0) give (0.707, 0.000) and byte 255; three equal scales
-give 0.500 and byte 128; (0.60, 0.40, 0.35) give (0.375, 0.600) and byte 80. The clumps 10.64 measures are
-those cases sorted over 66128 voxels.
+**代数覆盖不到的情形。** 当可忽略的那一对*恰好*为零时，构建器比较的比值成了
+`0 / 0`：这不是一个数，而与 NaN 的比较必输。滚动记录取的是最大值，它永远不会落
+败，索引因此停在出发时的位置，记录便保住求解器在那个退化子空间上碰巧返回的任意
+轴，落在尺度字节 1.0 的一端。于是完全平的体素照样被画成一根带任意轴的管，而这两
+个字节的任何读法，都无法从中恢复出一个曲面。
 
-**The case the algebra does not cover.**  Where the negligible pair is *exactly* zero, the ratio the builder
-compares is `0 / 0`, which is not a number, and a comparison against a NaN loses. The running maximum is
-never beaten, the index stays where it started, and the record keeps whatever axis the solver happened to
-return for the degenerate subspace at the byte 1.0 end of the scale. A perfectly flat voxel is therefore
-drawn as a tube with an arbitrary axis, and no reading of the two bytes recovers a surface from it.
+**规则。** `docs/FORMAT.md` 5.1 的退化段落，换成了构建器分支的完整写法：写成均方
+根的尺度，0.5 处两种读法各占一条的项目符号，产生它们的代数，还有 `0 / 0` 情形；
+两处构建器代码位置都按行号引用。它的收尾那句也一并删掉，10.66 重写了它：记录里没
+有任何东西能恢复这个平面内的方向，帧里也不再放入源曲面，所以法线通道画在一个散布
+字节上的，是眼睛所见那半个椭球的均值 -- 这是对分布的陈述，而不是对曲面的陈述。
+5.3 节未动：它的十分位数一直按源文件里的用法使用 "isotropic"，这正是两段话互相矛
+盾、而错的只有其一的原因。本节不改任何产品代码。
 
-**The rule.**  `docs/FORMAT.md` 5.1's degenerate paragraph is replaced by the builder's branch written out:
-the scale as a root mean square, the two readings as two bullets at 0.5, the algebra that produces them, and
-the `0 / 0` case, with both builder sites cited by line. Its closing sentence goes too, and 10.66 rewrote
-it: nothing in the record recovers a direction in that plane, and the frame no longer has the source surface
-put into it, so what a normal channel paints for a spread byte is the mean of the half of the ellipsoid the
-eye sees -- a statement about the distribution rather than about the surface. Section 5.3 is
-untouched: its deciles already used "isotropic" the way the source does, which is why the two paragraphs
-contradicted each other and only one of them was wrong. No product code changes with this section.
+**为走到这一步舍弃了什么。** 本节描述的那份代码库，没有纳入那个分支的规则；10.66
+又用 `ndf_visible_normal()` 把它收了回来，同时拿掉了那个在比较里赢过该分支的网
+格平面，因为那个平面是照着基准实现的结果取出的。`voxel_ndf_normal()` 把视线方向
+投影到这根轴张成的平面里，取面向观察者的那个成员，补成一个圆盘；`aniso <= 0.5`
+处的开关返回轴本身，投影消失时由一个 `1.0e-2` 守卫兜底；10.63 还记录了由视线选出
+的方向为什么输给由网格选出的平面：与网格的最好情形也差 25 度，绕一圈摆动 19 度，
+而 10.60 的环形测试对同一表示打印出的是 8.3 与 3.2。该分支用来挑选用例的那个切分
+是对的，这比同一分支的契约文本更可靠：那段话把细丝放进字节 1.0 一端的
+`alpha.y`，进而断定接近 1 的字节存的是平均法线；可那一端的 `alpha.y` 里装着细
+丝，恰恰说明它是管。格式段落与着色器既符合代数，也符合 10.64 的分桶，于是落地的
+就是它们。同样丢掉的还有：该分支的 `DrawParams.voxel_ndf` 槽位 -- 10.63 已用三值
+的 `color_a_data` 把它取代；那个分支为一条不在代码库里的规则，往
+`tests/test_render_channels.py` 添加的内容；还有重切的
+`tools/pixel_baseline/03_selection_single_viewport.png` -- 一张会随分支着色器变
+化的基线只是那个分支着色器的证据，而 10.59 与 10.63 落地时，随包发布的路径纹丝未
+动。
 
-**What was dropped to get here.**  The branch's rule stayed out of the tree this section described,
-and 10.66 took it back in as `ndf_visible_normal()`, with the mesh plane it lost to going out for being read
-off the answer key. `voxel_ndf_normal()` completed a disc by
-projecting the eye direction into the plane the axis spans and taking the member that faces the viewer, with
-the switch at `aniso <= 0.5` returning the axis and a `1.0e-2` guard on the vanished projection, and 10.63
-records why an eye-chosen direction loses to a mesh-chosen plane: 25 degrees from the mesh at best and 19 of
-swing over a turn, where 10.60's ring prints 8.3 and 3.2 for the same representation. The split it chose its cases
-by is right, which is more than the same branch's contract text managed: that paragraph put the hair in
-`alpha.y` at the byte 1.0 end and concluded that a byte near 1 stores the mean normal, and a hair in
-`alpha.y` at that end is the tube. The format paragraph and the shader agree with the algebra and with
-10.64's buckets, so they are what lands. Also dropped: the branch's `DrawParams.voxel_ndf` slot, which 10.63
-replaced with the three-value `color_a_data`; its `tests/test_render_channels.py` additions for a rule that
-is not in the tree; and the re-cut `tools/pixel_baseline/03_selection_single_viewport.png`, since a baseline
-that moves is evidence about that branch's shader while 10.59 and 10.63 both land with the shipped path
-unmoved.
+**未作论断之处。** `NDF_ISOTROPIC` 在这里仍是 0.21；10.66 随平面规则把它删了。构
+建器里的 0.5 是两个公式之间的开关，不是数据中的拐点，本节也不从代数重新推导这个
+常数： 5.3 量得一致性的交叉点落在 0.106 与 0.212 之间，10.64 在某个节点发现
+0.505 的体素低于 0.25，而无论中间的值怎么摆，两端都离这个常数很远。中间的值意味
+着什么，仍是 10.56 的未作论断；答案仍是由几何决定，而非由字节决定。
+## 10.66 前一版直接照抄基准实现的结果，所以体素法线重新取自记录
 
-**Not claimed.**  `NDF_ISOTROPIC` stayed at 0.21 here; 10.66 deleted it with the plane rule. The builder's 0.5 is a switch between two formulas, not a
-knee in the data, and this section does not re-derive the constant from the algebra: 5.3 measures the
-crossover of agreement between 0.106 and 0.212, 10.64 finds 0.505 of one node's voxels below 0.25, and both
-ends are far from the constant whichever way the middle goes. What a value in the middle means is still
-10.56's not-claimed, and the answer is still that the geometry decides it rather than the byte.
+**报告。** 用户检查了合并后的代码库，否决了随之发布的那条规则：dev3 没有让体素法
+线贴合曲面，而是把体素法线换成了网格法线 -- 这些体素正是从那张网格采样来的。 这
+就是拿画面去对答案 -- `docs/FORMAT.md` 5.3 早已记下，叶节点指向一个网格表示，它
+的体素就从这个网格裁剪而来；查看器从这份表示读出方向、再画进体素通道，用的就是一
+个自评的来源。 于是这次重做了合并：dev1 的修复定为主规则，dev2、dev3 与 dev4 只
+保留有价值的部分，本节讲的就是这次重做。 报告里的认定没有变：缺陷是体素叶片看着
+和自己的网格不像，而修复必须是一条关于记录的规则。
 
-## 10.66 The answer key was being copied, so the voxel normal comes out of the record again
+**拿掉了什么。** 整个传递。 `render/voxel.py` 失去 `surface_planes`、
+`mesh_surfaces`、`shared_planes`、`signed_axes`，还有它们底下的晶格拟合；
+`render/geometry.py` 失去 `source_surface` 和 `uv1`/`uv2` 的平面打包与信任戳；
+`cli/controller.py` 失去 `_voxel_surface` 和每次上传时新建的那份缓存 -- 体素上传
+从此不再向节点的网格表示索取任何东西。 着色器里，`voxel_plane` varying、
+`TRUST_MESH`、`TRUST_LATTICE`、`NDF_ISOTROPIC` 与 `voxel_surface_normal()` 都不
+在了；和这个函数一起消失的还有常数 0.21 -- 10.57 定下它，10.65 拒绝重新推导。
+`voxel.py` 是 dev1 的顶端文件，所以 `VOXEL_NORMAL_MODE` 与 `voxel_face_ids` 跟着
+它一起离开。 两个 `test_render_channels.py` 用例随之删掉，因为它们是锁定在传递上
+的门禁，而不是锁定在存活规则所论断的内容上：
+`test_a_degenerate_voxel_keeps_its_plane_when_the_view_turns` 与
+`test_a_voxel_with_no_trustworthy_neighbourhood_snaps_to_a_frame_axis`，连同三个
+只有这两个用例才会用到的辅助函数（`_unit_rows`、`_fold_to`、`_field_swing`）。它
+们在新代码库上仍按当初写下的方式失败：第一个用例的要求是，分散的场在任何相机下都
+留在同一个平面内，实际读到的量有 0.207 不在这个平面内；第二个的要求是，拒绝采信
+的邻域吸附到某条屏幕轴上，可读到的量距每条屏幕轴都有 0.843。
 
-**The report.**  The user checked the merged tree and rejected the rule it shipped with: dev3 did not make
-a voxel normal agree with the surface, it replaced the voxel normal with the mesh normal the voxels were
-sampled from.  That is measuring the picture against the answer -- `docs/FORMAT.md` 5.3 had already recorded
-that a leaf node points at the mesh representation its voxels were cut from, so a viewer that reads a direction off
-that representation and paints it in the voxel channel is quoting the source it is graded on.  The merge was redone
-with dev1's fix as the primary rule and only the valuable parts of dev2, dev3 and dev4 kept, which is what
-this section states.  Nothing about the report changed: the defect was that a voxel leaf and its own mesh did
-not look alike, and the fix has to be a rule about the record.
+**加入了什么。** `shaders/common.wgsl` 里的
+`ndf_visible_normal(axis, ndf_view, aniso)`，dev1 的规则。 这个字节记的是构建器
+拟合椭球得到的长短比，不是一个用来分支的阈值：把 5.1 的两支反演成一个比值
+`t = Y / X`，单元因此带着 `Sigma = X^2 (I + (t^2 - 1) A A^T)`；法线通道就能显示
+视线方向那半个分布的均值，而这个均值正比于 `Sigma . to_eye`。 写开即是
+`to_eye + ((t^2 - 1) dot(axis, to_eye)) axis`，再归一化；求和没有长度时，就返回
+轴。 随之而来的有三件事，任何阈值分支都给不出。 第一，这个式子对轴是二次的，特征
+向量带的符号无所谓，不必先做一次朝眼翻转 -- 而这正是 10.54 要求、字节却给不了的
+东西。 第二，它不用开关就能回答字节命名的每种情形：针保住自己的轴，球显示视线方
+向，管显示垂直于自身轴且朝向视线的那个方向；介于两者之间时，答案随字节移动，不在
+拐点处跳变。 还有，`shade_fragment()` 要加第八个参数 `ndf_view`，因为计算路径递
+给着色的是一个沿法线自身的探针；这只在只关心点积符号的地方够用，对一个横跨轴测量
+的方向没用。 两个后端都按世界空间传入：硬件路径本来就有眼睛到片元的射线；计算路
+径跑在视图空间，要先用 `draw.transform` 变换覆盖区中心，再拿它去求方向。 这不是
+没有代价的。 计算调用的第一版复用了视图空间的中心方向：拿它做点积没错，拿去和世
+界空间的轴相加就错了 -- 于是两个后端在已发布的表示上中位差到 44.6 度，而不是像现
+在这样只差 0.3 度。
 
-**What came out.**  The transfer, entire.  `render/voxel.py` loses `surface_planes`, `mesh_surfaces`,
-`shared_planes`, `signed_axes` and the lattice fit under them; `render/geometry.py` loses `source_surface`,
-the `uv1`/`uv2` plane packing and the trust stamp; `cli/controller.py` loses `_voxel_surface` and its
-per-upload cache, so a voxel upload asks nothing of the node's mesh representation again.  In the shaders the
-`voxel_plane` varying, `TRUST_MESH`, `TRUST_LATTICE`, `NDF_ISOTROPIC` and `voxel_surface_normal()` are gone,
-and with the last of them the constant 0.21 that 10.57 placed and 10.65 declined to re-derive.  `voxel.py` is
-dev1's tip file, so `VOXEL_NORMAL_MODE` and `voxel_face_ids` leave with it.  Two `test_render_channels.py`
-cases go because they are gates on the transfer rather than on anything the surviving rule claims:
-`test_a_degenerate_voxel_keeps_its_plane_when_the_view_turns` and
-`test_a_voxel_with_no_trustworthy_neighbourhood_snaps_to_a_frame_axis`, with the three helpers only they used
-(`_unit_rows`, `_fold_to`, `_field_swing`).  They failed on the new tree in the way they were written to: the
-first demanded that a spread field stay inside one plane from every camera and read 0.207 of it off that
-plane, the second demanded that a refused neighbourhood snap to a frame axis and read 0.843 away from every
-one of them.
+**这次重切降级了三个分支，保留下来的部分是这些。** dev2 的管道留下了，字节正是靠
+它才读得出来：偏移 108 处的头部 `voxel_ndf`、`Geometry.voxel_ndf`、
+`GpuGeometry.voxel_ndf`，还有 `DrawParams` 的 31 号槽位 -- 槽里带
+`COLOR_A_OPACITY`、`COLOR_A_COVERAGE` 和 `COLOR_A_ANISOTROPY`，对应着色器里镜像
+出的 `A_DATA_*`，alpha 通道只在 OPACITY 下相乘。 各向异性字节经这条管道到达
+`v.color.a`；缺了它，一条讲波瓣形状的规则就无从读起。 dev3 的测量纪律也留下了 --
+这是 10.60 里从来就不是传递的那一半：`_unit_normals` 解码三个通道而不是四个，
+`test_render_voxel.py` 也围绕这份解码保留了空间、展开、材质拆分与后端用例。 dev4
+的 10.65 代数留下来当作字节的解读，因为它本来就是构建器自己走的那条分支，也正是
+反演出 `t` 的来源。 10.56 仍然完整成立：体素的 `color.a` 依旧不是不透明度。
 
-**What went in.**  `ndf_visible_normal(axis, ndf_view, aniso)` in `shaders/common.wgsl`, dev1's rule.  The
-byte is the aspect of the ellipsoid the builder fitted, not a threshold to branch on: 5.1's two branches
-invert to one ratio `t = Y / X`, so the cell carries `Sigma = X^2 (I + (t^2 - 1) A A^T)` and a normal channel
-can show the mean of the half of that distribution the eye sees, which is proportional to `Sigma . to_eye`.
-Written out that is `to_eye + ((t^2 - 1) dot(axis, to_eye)) axis`, normalised, with the axis returned when the
-sum has no length.  Three things follow that no branch of a threshold rule gives.  It is quadratic in the
-axis, so the sign an eigenvector carries is irrelevant without an eye turn being applied first, which is what
-10.54 asked for and what the byte cannot supply.  It answers each case the byte names without a switch: a
-needle keeps its axis, a sphere shows the view direction, a tube shows the perpendicular through its axis that
-faces the eye, and between them the answer moves with the byte instead of jumping at a knee.  And it needs an
-eighth parameter to `shade_fragment()`, `ndf_view`, because the compute path hands the shading a probe along
-the normal itself, which is enough wherever only the sign of a dot matters and useless for a direction
-measured across the axis.  Both backends pass it in world space: the hardware path already has the eye to
-fragment ray there, and the compute path runs in view space, so it transforms the footprint centre by
-`draw.transform` before asking.  That was not free.  The first version of the compute call reused the view
-space centre direction, which is the right line for a dot product and the wrong one for a sum with a world
-space axis, and the two backends then disagreed by 44.6 degrees median over the shipped representation instead of the
-0.3 they now agree by.
+**证据。** 资产 A 的节点 11，六个体素表示各自对照自己的网格，在 800x600 下用
+`tools/_nvab.py` 测量 -- 这个探针已随格式 4 探针一起在 `c1a2a01` 中删掉，所以这
+张表和下文都没有可用的再推导工具 -- 行的顺序按 10.79 退役时排定，从最粗的层级排
+起（10.84），在两种表示都画到的像素上逐像素测量：
 
-**What stays from the three branches this re-cut demoted.**  dev2's plumbing, which is what makes the byte
-readable at all: header `voxel_ndf` at offset 108, `Geometry.voxel_ndf`, `GpuGeometry.voxel_ndf`, and
-`DrawParams` slot 31 carrying `COLOR_A_OPACITY`, `COLOR_A_COVERAGE` and `COLOR_A_ANISOTROPY` against the
-`A_DATA_*` mirror in the shader, with the alpha lane multiplied only under OPACITY.  The anisotropy byte
-reaches `v.color.a` through it, and a rule about the shape of a lobe has nothing to read without it.  dev3's
-measurement discipline stays too, which is the half of 10.60 that was never the transfer: `_unit_normals`
-decodes three lanes rather than four, and `test_render_voxel.py` keeps the space, expansion, material split
-and backend cases around it.  dev4's 10.65 algebra stays as the reading of the byte, because it is the
-builder's own branch and it is what `t` is inverted from.  And 10.56 stands entire: a voxel's `color.a` is
-still not opacity.
-
-**Evidence.**  Asset A's node 11, its six voxel representations against its own mesh at 800x600 with
-`tools/_nvab.py` -- the probe deleted with the format 4 probes in `c1a2a01`, so this table and the
-prose under it have no live re-deriver -- coarsest level first in the order 10.79 retires (10.84), measured per pixel over the pixels both representations paint:
-
-| lod error | median | p90 | under 20 deg | no claim |
+| lod error | 中位 | p90 | 低于 20 度 | 无论断 |
 |-----------|--------|-----|--------------|----------|
 | 0.0136 | 33.3 | 73.7 | 0.260 | 0.000 |
 | 0.0084 | 30.5 | 74.4 | 0.338 | 0.000 |
@@ -5005,2489 +4705,2499 @@ prose under it have no live re-deriver -- coarsest level first in the order 10.7
 | 0.0027 | 17.2 | 72.3 | 0.536 | 0.000 |
 | 0.0018 | 12.5 | 70.6 | 0.584 | 0.000 |
 
-10.64 measured the same instrument on the tree that carried the transfer and got 53.3, 42.6, 32.1, 24.1, 17.1
-and 11.3, with a p90 of 136 at the coarse end.  So the record's own rule is better at the coarse end by twenty
-degrees, about one degree worse at the fine end, and it halves the tail.  The coarse end is the half the
-report was about.  Facing away from the eye reads 0.000 for all six representations in both normal channels against
-the mesh's own 0.010, which is the population 10.56 and 10.57 chased as pixels more than ninety degrees apart
-and which no version of this rule has put back.  The two channels now agree exactly at every level, which
-inverts 10.64's other finding: it had `world_normal` closer to the mesh than `vertex_normal` at every step,
-because one lane carried the transferred plane and the other the record, and with the transfer gone there is
-one answer for the two of them to show.  The mean direction of a voxel frame sits 0.5 to 2.9 degrees from the
-mesh's, which is the statistic 10.64 exists to warn about: those six frames disagree with the mesh over a
-third of their coarse pixels while averaging to nearly the same vector.
+10.64 用同一件仪器，在携带传递的那个代码库上量到 53.3、42.6、32.1、24.1、17.1 与
+11.3，粗端 p90 为 136。 所以这条取自记录自身的规则，粗端好了约二十度，细端大约
+差一度，尾部则减半。 粗端正是报告关心的那一半。 背离视线的读数在两个法线通道、全
+部六个表示上都是 0.000，网格自己是 0.010；这 0.010 正是 10.56 与 10.57 当作夹角
+九十度以上的像素去追的那一群，而这条规则的任何一版都没有把它们放回去。 两个通道
+如今每一层都完全一致，这反转了 10.64 的另一项发现 -- 那次量到 `world_normal` 在
+每一步都比 `vertex_normal` 更贴近网格，因为一条通道带着传递来的平面、另一条带着
+记录；传递一走，两者就只剩同一个答案可展示。 体素帧的平均方向与网格的平均方向相
+差 0.5 到 2.9 度，而这正是 10.64 从一开始就要警告的那个统计量：那六帧在超过三分
+之一的粗像素上与网格不一致，平均下来却几乎落在同一个向量上。
 
-The cost of the rule is the thing the transfer was bought to avoid, and it is stated rather than argued away:
-a direction chosen against the eye moves with the eye.  A scratch ring of nine azimuths at 45 degrees of
-elevation over the same node (`cache/ring.py`, scratch and untracked as 10.58's probe was), each pose framed
-by `camera_util.fit_view`, answers 35.8 degrees of unsigned
-per-pixel median on the coarsest representation with 3.9 degrees of spread between poses, and 15.8 with 5.1 on the
-finest; the painted field's mean stays within 4.85 degrees of the mesh field's mean at every pose.  The
-perpendicular-to-axis rule the deleted gate replaced swung 19.1 degrees on a shipped representation, and 10.65
-records 19 of swing for dev1's own earlier band.  So the answer is bounded by the distribution's own spread
-rather than by the incidence angle, and it is not zero.
+这条规则的代价，正是当初买传递要避开的那个东西 -- 一个按视线选定的方向，会随视线
+移动；这里如实记下，不替它开脱。 有一版草稿环形测试覆盖同一节点、九个方位、仰角
+45 度（`cache/ring.py`，和 10.58 的探针一样是草稿且未跟踪），每个机位由
+`camera_util.fit_view` 取景：最粗表示上的无符号逐像素中位是 35.8 度，机位之间散
+布 3.9 度；最细表示上是 15.8 与 5.1；画出的场均值在每个机位上都保持在离网格场均
+值 4.85 度以内。 删掉的那道门禁原先替换的那条垂直于轴的规则，在一个已发布的表示
+上摆动 19.1 度，而 10.65 记过 dev1 自己更早那条带子 19 度的摆动。 所以答案的边界
+由分布自身的散布定，而不是由入射角定；这个边界也不是零。
 
-Dual backend, the same shipped representation 10.62 measured: 0.42 of its voxels carry a byte at or above the
-encoding's own switch, and the two paths agree to a median of 0.3 degrees over 5350 shared pixels with a p95
-of 1.1, against the 8.0 and 25.0 the gate allows.  The compute path answers the lobe once per footprint along
-the ray through its centre and the hardware path once per fragment, and the difference between those two
-arithmetic choices is a degree.
+双后端，仍是 10.62 测过的那个已发布表示：它那些 0.42 体素里，字节都不低于各自编
+码的开关值，两条路径在 5350 个共享像素上一致到中位 0.3 度，p95 为 1.1，门禁允许
+的是 8.0 与 25.0。 计算路径沿穿过覆盖区中心的射线，每个覆盖区给出一次波瓣答案；
+硬件路径每个片元给出一次。 这两种算法选择之间差一度。
 
-`tests/selftest.py` answers 1002 pass, 0 fail, 0 error, 7 skip twice on this tree, in 44.50 s of the 50 s
-guard with the load witness ending at 4.05x and in 41.98 s with it ending at 1.55x inside its band, against the
-1021 the merged tree reported at 10.65: twenty plane, trust and ring cases out of `test_render_voxel.py` and
-three transfer gates out of `test_render_channels.py` leave, and dev1's four byte cases arrive.
-`tools/check_ascii.py` is clean over 85 files and `tools/check_py310.py` over 71.
-`tools/visual_acceptance.py --allow-offscreen` draws 60 shots with 0 failed, 0 blocked and 0 checks failed in
-46.6 s and then 46.4 s of its 55 s ceiling.  The first of those runs found four of its five archived baselines
-at `mean_abs` 0.000 and the fifth, `03_selection_single_viewport`, moved by 3.296 with 4.929 per cent of its
-pixels over the span tolerance, all of them inside x 403-1363 and y 25-868: the model, not the chrome, and the
-same rectangle the merge that brought the transfer recorded when that leaf's shading last moved.  It was
-re-archived with `--update-baseline` limited to that one shot, and the run above then compared all five at
-0.000 with 0 drifted and 0 errors.
+`tests/selftest.py` 在当前代码库上有两次运行，都给出 1002 pass, 0 fail, 0 error,
+7 skip：一次用时 44.50 s（时限护栏 50 s，负载见证读数止于 4.05x），一次 41.98 s
+（见证读数止于 1.55x，在这个带内）；对照 10.65 时合并代码库报的 1021：走掉的是
+`test_render_voxel.py` 里二十个平面、信任与环形用例，还有
+`test_render_channels.py` 里三个传递门禁；进来的是 dev1 的四个字节用例。
+`tools/check_ascii.py` 在 85 个文件上干净，`tools/check_py310.py` 在 71 个上干
+净。 `tools/visual_acceptance.py --allow-offscreen` 绘制 60 shots、0 failed、0
+blocked、0 checks failed，先后用时 46.6 s 与 46.4 s，上限 55 s。 两次运行里的第
+一遍发现，五条存档基线有四条的 `mean_abs` 为 0.000，第五条
+`03_selection_single_viewport` 移动了 3.296，4.929 per cent 的像素越过跨度容差，
+全部落在 x 403-1363 与 y 25-868 之内：变化在模型上，不在界面外框；这片矩形也正是
+当初带进传递的那次合并记录下的同一个 -- 那是那片叶子的着色最后一次移动。 重录时
+把 `--update-baseline` 限定到这一张截图；随后上面那次运行对五条基线全部以 0.000
+比对，0 drifted、0 errors。
 
-**The gate.**  `test_render_channels.VoxelNormalByteTest` is dev1's class and lands whole, four cases each
-with its control on the other side of the rule.  `test_voxel_colour_byte_is_not_opacity` sweeps bytes from
-0.02 to 1.0 and requires the same painted pixel count at every one of them, with a translucent material row
-still clipped to zero and a mesh at byte 0.25 still clipped, so the exemption is the voxel's rather than a
-general distrust of vertex alpha.  `test_the_two_normal_channels_agree_without_a_normal_map` holds the two
-channels within one LSB over five fixtures including a voxel half written backwards, and keeps a single sided
-mesh facing away as the case that must stay invisible.
-`test_voxel_normal_paints_the_visible_mean_of_the_stored_lobe` is the rule itself: a CPU reference computes
-`normalize(Sigma . to_eye)` for the fixture's own byte, and six bytes from 0.0 to 1.0 have to agree with it to
-a mean cosine above 0.95 in both channels, with no zero length direction painted, no pixel on the far side,
-and the share of the answer still on the stored axis falling as the byte widens the lobe -- 0.95 or better at
-a byte of 0, 0.08 or worse at 1.0, and monotone between.  Negating 0.6 of the axes has to leave the picture
-alone to within 0.02 of the median, which is 10.54's sign claim measured rather than asserted.  A mesh at byte
-0.9 must still show its normal and a `base_color` shot of the same voxel must still show colour, so the rule
-stays where it is.  `test_render_channels.RenderChannelTest.test_voxel_representation_renders_and_matches_mesh`
-gained the other half of the byte: a needle fixture returns one colour over the representation and the same fixture
-at its own 0.25 must return several, with the lean measured as the share of the answer still on the axis
-(median above 0.9, never crossing the plane through it).  `test_render_voxel.VoxelAxisNormalTest` keeps dev2's
-three cases, and `test_the_a_lane_codes_are_the_same_numbers_in_both_languages` now pins the decode arithmetic
-instead of the deleted constant: the shader's branch test is 0.5 and both halves of `t = Y / X` are present in
-the source as `0.5 / max(aniso` and `2.0 * (1.0 - aniso)`.  The real representation case in `VoxelMaterialSplitTest`
-states its premise by the byte rather than by the knee, since there is no knee left to state it with.
+**门禁。** `test_render_channels.VoxelNormalByteTest` 是 dev1 的类，整体落地：四
+个用例各带一个对照，对照落在规则的另一侧。
+`test_voxel_colour_byte_is_not_opacity` 扫过从 0.02 到 1.0 的字节，要求每个字节
+下画出的像素数都相同；半透明材质那一行照旧裁到零，字节 0.25 的网格也照旧裁掉，所
+以豁免针对的是体素本身，不是对顶点 alpha 一概不信任。
+`test_the_two_normal_channels_agree_without_a_normal_map` 在五个 fixture 上把两
+个通道压到一个 LSB 以内；其中一个 fixture 的体素有一半法线反着写，还留着一张背面
+朝外的单面网格，这张网格必须始终不可见。
+`test_voxel_normal_paints_the_visible_mean_of_the_stored_lobe` 就是规则本身：一
+个 CPU 参考实现按 fixture 自己的字节计算 `normalize(Sigma . to_eye)`；0.0 到 1.0
+的六个字节，必须在两个通道里都和它一致到平均余弦 0.95 以上，不画出零长度方向，
+也不让一个像素落到远侧；答案仍留在存储轴上的份额，随字节把波瓣展宽而下降 -- 字节
+为 0 时 0.95 或更好，为 1.0 时 0.08 或更差，中间单调。 把六成的轴取反后，画面必
+须留在中位 0.02 之内不动：10.54 的符号论断在这里是量出来的，不是声称出来的。字节
+0.9 的网格必须仍显示自己的法线，同一个体素的 `base_color` 截图必须仍显示颜色，
+这条规则因此不越出它所在的位置。
 
-**Not claimed.**  The rule is camera dependent and no number above makes that sound like a virtue; the ring
-says how far it goes on one leaf of one asset, which is a few degrees of per-pixel median and none of the
-picture's mean direction, and it is not a swept bound.  The closed form is a mean, not a sample: against UE's
-own `SGGX_DvisSample` dev1 measured it 0.0 to 2.5 degrees off for every byte at or above 0.5 and every viewing
-angle, and 12.9 at its worst, which is a sharp lobe seen across its own axis; that comparison is written into
-the shader comment and is not gated here.  The `0 / 0` case of 10.65 is still not recovered: a perfectly flat
-voxel is stored as a tube with an arbitrary axis, and this rule turns that axis into the disc of directions
-facing the eye, which is a defensible answer about the distribution and not a fact about the surface.  What the
-transfer bought that this gives back is a voxel picture as smooth as the mesh it was read from -- 11.3 degrees
-rather than 12.5 at the finest level of this node, and 8.2 on the ring 10.60 widened -- so the ring numbers of
-10.60 to 10.62 are no longer the numbers a reader should quote for this tree, and 10.63's and 10.65's
-statements that an eye-chosen direction loses to a mesh-chosen plane are withdrawn with them.  The woody node
-1981, where dev1's band found a placeholder on 0.299 to 0.396 of every voxel level, has not been re-measured
-under this shader, and the other three shipped assets were not touched by any of it.
+`test_render_channels.RenderChannelTest.test_voxel_representation_renders_and_matches_mesh`
+补上字节的另一半：针形 fixture 在整个表示上只返回一种颜色，同一个 fixture 在自
+己的 0.25 处却必须返回多种颜色；倾斜度用答案仍落在轴上的份额来量（中位高于 0.9，
+绝不越过穿过它的那个平面）。 `test_render_voxel.VoxelAxisNormalTest` 保留 dev2
+的三个用例；`test_the_a_lane_codes_are_the_same_numbers_in_both_languages` 现在
+锁定的是解码算术，不再是那个已删的常数：着色器的分支判据是 0.5，`t = Y / X` 的两
+半都能在源码里找到，分别写成 `0.5 / max(aniso` 和 `2.0 * (1.0 - aniso)`。
+`VoxelMaterialSplitTest` 里的真实表示用例按字节陈述前提，不再按拐点，因为拐点已
+经没有了。
 
-## 10.67 What one drawn voxel box stands for is the asset's answer, so the corner card got a fourth row
+**未作论断之处。** 这条规则依赖相机，上面没有任何数字能把这一点说成优点；环形测
+试说的只是它在一棵资产的一片叶子上走到多远 -- 几度的逐像素中位，加上画面平均方向
+上的零度 -- 而且这不是靠扫描得来的边界。 闭式解是一个均值，不是抽样：对照 UE 自
+己的 `SGGX_DvisSample`，dev1 量到字节不低于 0.5 时，闭式解在任何视角下都偏 0.0
+到 2.5 度；最坏 12.9 度，那是一个尖锐波瓣从垂直于自身轴的方向被看见时的情形。这
+次比较写进了着色器注释，这里不设门禁。 10.65 的 `0 / 0` 情形仍然没救回来：一个完
+全平的体素存出来是一根带着任意轴的管，而这条规则把那个轴变成一圈朝向视线的方向构
+成的圆盘 -- 这个答案对分布说得通，却不是曲面的事实。 传递买来、这一版又交回去
+的，是一幅和它所读来的网格同样平滑的体素画面 -- 本节点最细层级上是 11.3 度而非
+12.5 度，在 10.60 拓宽后的环形测试上是 8.2 -- 所以 10.60 到 10.62 的环形数字，不
+再是读者引用当前代码库时该用的数字； 10.63 与 10.65 中“由视线选取的方向输给由网
+格选取的平面”的说法也一并撤回。 木质节点 1981 -- dev1 的带子在它每个体素层级上都
+发现了 0.299 到 0.396 的占位符 -- 还没在这套着色器下重测；这里的任何一条规则，也
+从没碰到过另外三个已发布资产。
+## 10.67 画出的体素盒子代表什么由资产决定，所以角卡添了第四行
 
-**The report.**  The user asked for a dropdown above the Debug Layer row of the viewport's top-right card,
-holding `Voxel` and `Voxel Brick`, to visualize voxels or visualize voxel bricks.  Asked which representation
-the switch should act on, they rejected the premise of the question: the claim that the selected row is a mesh
-representation is not accurate, because the picture is not one representation -- a node can carry each of them at the
-same time.  So the switch is not a property of a selected row and it disables nothing.  It acts on every voxel
-representation in the frame and leaves every mesh representation alone.  Four further answers fixed the rest: a brick
-box is the range the file stores rather than a box fitted to its cells, a brick's colour and normal are the
-aggregate of the voxels inside it, both rasterizers have to draw bricks, and the whole chain is wired -- verb,
-controller, renderer, facade, menu, HUD row -- the way `voxel_backend` is.
+**报告。** 用户要求在视口右上角那张卡片里，于 Debug Layer 行上方放一个下拉框，容
+纳 `Voxel` 与 `Voxel Brick` 两项，分别用来可视化体素和可视化体素砖块。 问到这个
+开关该对哪个表示起作用时，用户否认了问题本身的前提：说选中行是一个网格表示并不准
+确，因为画面不是一个表示 -- 一个节点可以同时携带每一个表示。 所以这个开关不是选
+中行的属性，也不禁用任何东西。 这个开关作用于画面里的每一个体素表示，也不去动任
+何一个网格表示。 另有四个回答定下了其余部分：砖块盒子是文件存下来的范围，而不是
+贴合其中单元的盒子；砖块的颜色和法线是其中体素的聚合；两个光栅器都必须能画砖块；
+整条链路 -- 动词、控制器、渲染器、门面、菜单、HUD 行 -- 都照 `voxel_backend` 的
+方式接通。
 
-**What went in.**  `core.model.Geometry` carries two more columns, `brick_origin` and `brick_extent`, both
-`int32` shaped `(N, 3)`, and `core.resource._decode_voxel_representation` fills them from the `origin` and `block_max`
-that `decode.brick_fields` already computed on the way to `positions`.  Nothing below that line re-derives a
-lattice from float centers, which is the whole reason the pair exists.  `render/channels.py` owns the names --
-`VOXEL_GRANULARITY_NAMES = ("voxel", "voxel_brick")`, `DEFAULT_VOXEL_GRANULARITY`, `is_voxel_granularity`,
-`voxel_granularities()` -- beside the backend tuple, because which rasterizer covers a box and what a box
-stands for are two questions and both belong to the switch surface.  `render/voxel.py` is the unit boundary:
-`UNIT_VOXEL`, `UNIT_BRICK`, `VOXEL_UNITS`, `normalize_unit`,
-`unit_count`, `voxel_units`, `voxel_boxes`, `voxel_aabb` and `make_box_mesh` all carry a unit, `_brick_rows`
-answers the stored range, `brick_runs` gives the cells each brick holds, and `reduce_to_bricks` folds a per
-voxel column onto one row per brick.
+**加入了什么。** `core.model.Geometry` 多带两列：`brick_origin` 与
+`brick_extent`，都是 `int32`，形状 `(N, 3)`。
+`core.resource._decode_voxel_representation` 顺手把这两列填好，取的是
+`decode.brick_fields` 算出 `positions` 的途中已经算好的 `origin` 与
+`block_max`。 这条线以下，再没有任何东西从浮点中心重推晶格 -- 这正是这一对列存在
+的全部理由。 这些粒度名字归 `render/channels.py` 所有 --
+`VOXEL_GRANULARITY_NAMES = ("voxel", "voxel_brick")`、
+`DEFAULT_VOXEL_GRANULARITY`、`is_voxel_granularity`、`voxel_granularities()` --
+位置就挨着后端元组。 哪个光栅器覆盖一个盒子、一个盒子代表什么，这是两个不同的问
+题，且都要由这个开关来回答。 `render/voxel.py` 是单位边界：`UNIT_VOXEL`、
+`UNIT_BRICK`、`VOXEL_UNITS`、`normalize_unit`、`unit_count`、`voxel_units`、
+`voxel_boxes`、`voxel_aabb` 与 `make_box_mesh` 全都携带一个单位；`_brick_rows`
+读出存储的范围，`brick_runs` 给出每块砖持有的单元，`reduce_to_bricks` 把一个逐体
+素的列折叠成每砖一行。
 
-**What a brick box is.**  `origin .. origin + block_max` per axis, drawn at that range and not shrunk, because
-the user asked for the bricks to fit together with no gap.  It is therefore usually not cubic: a brick holding
-a 2x2x1 slab of cells draws that slab's box.  Its material is the brick's own `element_material` row, which
-means no second divisor appears anywhere downstream -- `element_ranges` was already reading one row per box, so
-at brick granularity the column is read directly instead of expanded by `brick_counts` first.  Its colour,
-normal and attribute lanes are the mean of the occupied cells inside it, with the axis lane folded onto one
-hemisphere before the mean is taken, because a bare mean of eigenvectors that disagree about sign cancels to a
-zero-length direction and paints a black box.  The compute path takes the same box through `extent` in the
-`Voxel` struct rather than a constant side, `setup_voxel` refuses a unit whose three extents are all
-non-positive rather than flooring them, and `pack_voxel_records` writes the half extents into record lane
-24:27 beside the pitch in lane 3.  (This sentence read `setup_voxel clamps it with let half =
-max(v.extent.xyz, vec3<f32>(1.0e-6));`, which was the code at the time of writing and is not the code now;
-10.75 records why the floor became a refusal and what each spelling does to a flat box.)  A box is a box
-either way: eight vertices, twelve triangles,
-thirty-six indices, one record, one material run.  Only the count changes.  `voxel_aabb` answers the same two
-corners for both units on every representation of D, worst delta 2.4e-07, which is what the stored tightness buys: the
-union of the brick boxes is the union of the cells they wrap, so the switch moves no silhouette and
-`GpuGeometry.bounds` stays the representation's own stored box in either unit.  A drawn box already reaches half a cell
-past that stored box at cell granularity, and this change neither fixes nor worsens it -- 10.75 owns the cull box
-that margin was being spent on.  Measured again per representation over four shipped assets while that cull was being
-read: the worst over-reach of the drawn boxes past the centre span is 0.5000 cell against an inflation of exactly
-0.5 cell, which is the sentence above stated as a margin instead of as a box -- the half cell is exactly enough and
-carries no slack, and a few representations come back a hair above 0.5 in float32 at the asset's own ULP scale rather than
-disagreeing about the lattice.
+**砖块盒子是什么。** 盒子在每根轴上都是 `origin .. origin + block_max`，就按这个
+范围绘制、不做收缩，因为用户要求砖块之间无缝拼在一起。 所以盒子通常不是立方体：
+装着一块 2x2x1 单元薄板的砖，画出的就是那块薄板的盒子。 材质取砖自己的
+`element_material` 行，所以下游任何地方都不会出现第二个除数 -- `element_ranges`
+本来就按每盒一行读取，砖粒度下直接读这一列，不用先由 `brick_counts` 展开。 颜
+色、法线与属性通道取其中已占据单元的均值；轴通道在取均值之前，要先折到同一个半球
+上。 一旦特征向量的符号不一致，直接平均就会互相抵消成一个零长度方向，画出一个黑
+盒。 计算路径经由 `Voxel` 结构里的 `extent` 使用同一个盒子，而不是一个常数边长；
+`setup_voxel` 遇到三个 extent 全为非正的单位就直接拒绝，不再垫底；
+`pack_voxel_records` 把半长写入记录的 24:27 通道，紧挨 3 号通道里的间距。 （这句
+话原本写的是
+`setup_voxel clamps it with let half = max(v.extent.xyz, vec3<f32>(1.0e-6));`，
+描述的是撰写当时的代码，不是现在的代码；10.75 记录了垫底为何变成拒绝，也记录了两
+种写法对一个扁平盒子各做什么。） 无论如何，盒子就是盒子：八个顶点，十二个三角
+形，三十六个索引，一条记录，一段材质区间。 变的只有数量。 D 的每一个表示，
+`voxel_aabb` 在两种单位下都给出同样的两个角，最差差值 2.4e-07 -- 这就是存储的紧
+致性换来的东西：砖块盒子的并集，就是它们包住的那些单元的并集。 所以这个开关不挪
+动任何轮廓，而 `GpuGeometry.bounds` 在任一单位下仍是该表示自己存储的盒子。至于单
+元粒度，画出的盒子本来就已越过那个存储盒子半个单元，本次改动既不修正也不加剧这一
+点 -- 10.75 处理的那个剔除盒，正是这笔余量此前花掉的地方。 通读剔除逻辑的同时，
+又对四个已发布资产按表示逐一测量：画出的盒子越过中心跨度的最差幅度是 0.5000
+cell，膨胀量恰为 0.5 cell。 这就是上面那句话换一种讲法 -- 拿余量讲，而不是拿盒子
+讲：半个单元正好够用，不带松弛；只有少数表示在资产自身的 ULP 尺度上以 float32 回
+到略高于 0.5 的位置，而不是对晶格另有分歧。
 
-**The wiring.**  `ViewerRenderer.set_voxel_granularity` and `voxel_granularity`, the controller's
-`_apply_render_option` group with `_renderer_has` guarding the reply's `applied`, `voxel_granularity
-<voxel|voxel_brick>` in `cli/protocol.py`, `voxel_granularities()` and `voxel_granularity()` on the facade, the
-`Voxel Granularity` submenu after `Voxel Backend` in the Render menu, and the fourth `HudComboBox` row of the
-corner card between the channel and the debug layers.  The unit reaches `GeometryCache` from the controller
-rather than from the renderer's own field, so the cache holds what the session asked for, and the key is
-`(id(geo), matrix.tobytes(), unit)` -- switching back is a measured hit, not a rebuild.  `voxel_grid_hint` does
-not follow the unit: it draws the file's own cell lattice at `voxel_size` in either picture, which is the
-answer to the question of whether the debug grid should move, and the answer was no.
+**接线。** `ViewerRenderer.set_voxel_granularity` 与 `voxel_granularity`；控制器
+的 `_apply_render_option` 把它归到同一组，并用 `_renderer_has` 守住回复里的
+`applied`；`cli/protocol.py` 中的 `voxel_granularity <voxel|voxel_brick>`；门面
+上的 `voxel_granularities()` 与 `voxel_granularity()`；Render 菜单中排在
+`Voxel Backend` 之后的 `Voxel Granularity` 子菜单；角卡中排在通道与调试层之间的
+第四行 `HudComboBox`。 单位由控制器送进 `GeometryCache`，不走渲染器自己的字段。
+这样缓存持有的就是会话请求的内容，键是 `(id(geo), matrix.tobytes(), unit)` -- 切
+回来实测是一次命中，不是重建。 `voxel_grid_hint` 不随单位走：两种画面下，它都按
+`voxel_size` 画文件自己的单元晶格。 调试网格该不该跟着移动？答案是不该。
 
-**Two things this found broken rather than missing.**  `render/voxel.py`'s module docstring said the brick
-picture shows "the empty cells a brick leads with".  Re-read on the shipped bake on 2026-12-13, no brick
-leads with an empty cell: of the 334,304 bricks on A and D, zero have all their occupied cells above the
-stored origin on any axis, though 113,240 leave the corner cell empty.  The docstring now says the same.  And
-`render/_fake.DEFAULT_BRICKS` described a cell at grid offset `(1, 2, 4)`, which is outside the 4-wide lattice a
-`PackedBrick` stores, and the fixture was clamping it to 4 -- so the test fixture was asserting that a brick
-extent reaches a cell that its own stored range cannot hold.  The authored offset is now inside the grid and
-the clamp is a refusal, because a clamped extent is an extent that does not reach the cell it was computed from.
+**这次发现的两处问题是坏了，不是没做。** `render/voxel.py` 的模块 docstring 说砖
+块画面显示的是“砖块领头的那些空单元”。 2026-12-13 拿已发布烘焙重读一遍，没有一块
+砖以空单元领头：A 与 D 的 334,304 块砖里，没有一块砖的已占据单元会在任何一根轴上
+全部高于存储原点，尽管确有 113,240 块把角上的单元留空。 docstring 现在说的已经和
+这个一致。 另一处在 `render/_fake.DEFAULT_BRICKS`：它描述网格偏移 `(1, 2, 4)` 处
+的单元，而那个坐标超出了 `PackedBrick` 存储的 4 宽晶格，fixture 却把它钳到 4 --
+于是测试 fixture 实际上在断言，一块砖的范围能触到它自己存储的范围装不进上限的单
+元。 现在写定的偏移落在晶格之内；钳位也改成了拒绝，因为钳位后的范围碰不到当初算
+出它的那个单元。
 
-**Evidence.**  `cache/brick_probe.py` was scratch and untracked as 10.66's ring was, and it measured every
-voxel representation of two shipped assets.  The rows below are the same measure re-run on 2026-12-13.
+**证据。** `cache/brick_probe.py` 和 10.66 的环形测试一样，是草稿且未跟踪，量的
+是两个已发布资产的每一个体素表示。 下面几行是 2026-12-13 用同一套度量重跑的结
+果。
 
-| asset | representations | cells | bricks | cells per brick | non-cubic | tight | wider | broken |
+| 资产 | 表示数 | 单元数 | 砖块数 | 每砖单元 | 非立方 | 紧致 | 更宽 | 破损 |
 |-------|----------|-------|--------|-----------------|-----------|-------|-------|--------|
 | D | 162 | 199,227 | 34,853 | 5.72 | 23,445 | 34,853 | 0 | 0 |
 | A | 1,229 | 1,582,185 | 299,451 | 5.28 | 200,928 | 299,451 | 0 | 0 |
 
-`tight` counts the bricks whose stored `block_max` equals `max(offset) + 1` on every axis, so the range the
-file gives is the tight bounding range of the cells the brick holds, and the per-axis slack is `[0, 0, 0]` on
-both assets.  Inside that range the emptiness is the point: the mean brick box of D holds 28.33 cells for
-5.72 occupied ones and the box volume over occupied cells is 4.96 there and 4.89 on A, though 6,503 D and
-65,115 A bricks do fill their box exactly.  Ranges interlock rather than tile: origins sit on a 4-lattice
-only 8.21 per cent of the time on D (7.36 on A), and D's representation 1 has 1,746 pairs of its 4,193
-bricks whose stored boxes overlap, by 12,829 cells.  The hemisphere fold is not decoration either: 19 of D's
-34,853 and 348 of A's 299,451 bricks have a bare axis mean below 0.05, and none do after the fold.
-
-On the drawn frame of the retired bake, D's representation 1 at 480x300 with the fitted camera: 579 cells
-become 122 bricks, the silhouette grows from 5,083 covered pixels to 7,670 -- the brick picture encloses
-the cell picture, which is what a box that is not shrunk does -- and 33.73 per cent of the union of the two
-picture has and the other has not, with a median absolute difference of 0.00 LSB over the pixels both paint.
-Hardware and compute agree at brick granularity to 0.00 per cent of the union and 0.00 LSB over 2,990 shared
-pixels, so the `extent` lane did not put a second answer into the world: the compute path runs its per axis slab
-test against the record's own extent and the hardware path rasterizes the same eight corners.
-
-`tests/selftest.py` answers 1018 pass, 0 fail, 0 error, 7 skip (0 blocked) in 69.46 s of its 150 s budget, with
-the load witness at 1.57x opening the run and 1.36x closing it, both inside the 1.60 quiet band, against the
-1002 10.66 reported: fourteen cases arrive in `test_render_voxel.VoxelGranularityTest`, one in
-`test_cli_end_to_end.NewVerbTest`, one in `test_ui_docks.TestHudControlAlignment`, and the menu and grammar
-tables gain a group each.  One run of that same tree came back 1017 pass 1 fail, and the failure was
-`test_core_format.HierarchyProjectionAssetTest.test_fifty_cache_hits_stay_below_one_build` measuring 2.19 ms of
-cache hits against 1.38 ms of one build -- a wall clock gate on a module this change does not reach, which
-passes in isolation in 0.078 s and passed on either side of that run.  `tools/check_ascii.py` is clean over 85
-files and `tools/check_py310.py` over 71.
-
-**The baselines, and two that were not moved here.**  `cache/baseline_diff.py`, scratch like the probe, ran the
-comparison.  `tools/visual_acceptance.py --allow-offscreen` draws 60
-shots with 0 failed, 0 blocked and 0 steps missing in 56.7 s and 57.3 s of 180 s.  Three of the five archived
-baselines were re-recorded, because the corner card is inside their frames: `01_empty_viewport`,
-`02_viewport_after_load` and `03_selection_single_viewport`, which now compare at 0.0056, 0.000 and 0.000.  Two
-were left alone and still fail, at 0.3355 and 0.6971, and a detached worktree at 346fa5d -- this change absent
-entirely -- reproduces both.  Its `02_hierarchy_outliner` grab is pixel-identical to this tree's, zero pixels
-beyond 8 LSB anywhere in the frame, and its difference from the archive sits in the two text columns of six
-rows, x 123-245 and x 772-816, at an alignment that any one-pixel shift makes worse (2.335 to 4.903), so it is
-glyph rasterization in a panel this change does not reach.  Its `09_material_editor` grab does not reproduce its
-own size: 669x1239 in one HEAD run and 798x1239 in the next against an archive 767x1239 wide.  That is worth
-the controller's attention independently of this ruling, because 10.66 records all five archives at 0.000 from
-the commit that now reports 1.485 for `03_selection_single_viewport` against its own archive.  The archived set
-describes something narrower than the tree that carries it.  Nothing here re-records those two, because a
-baseline written from a frame nobody can reproduce is a gate that passes by luck.
-
-**The gate.**  `test_render_voxel.VoxelGranularityTest` is the class.
-`test_brick_boxes_are_the_range_the_file_stored` requires the box centers and half extents to come out of the
-stored origin and `block_max` rather than a fitted range.  `test_the_fixture_declares_the_range_the_offsets_imply`
-grades the fixture against itself, per brick, with `np.rint` recovering the integer offsets so no float
-tolerance is argued about.  `test_a_representation_without_brick_rows_refuses_the_brick_unit` requires the refusal to
-name the representation and say `no brick rows` instead of inventing a `4x4x4`.
-`test_an_axis_mean_folds_onto_one_hemisphere` folds five cells over two bricks, one of them a `+Y` and a `-Y`
-that cancel as vectors and answer `[0, 1, 0]` folded, the other a `+X, -X, +Z` that answers the unit of
-`[2, 0, 1]`; a control with the canceling pair on `X` has to keep a length above 0.9, and every folded row has
-to be a unit vector.  `test_the_brick_record_carries_its_own_half_extent` and
-`test_the_shader_struct_mirrors_the_record_lane` hold the ABI: lane 24:27 is the box, and the WGSL struct says
-`extent`.  `test_the_brick_picture_keeps_one_material_range_per_brick` requires every run to be exactly one box
-long, `test_the_brick_picture_holds_fewer_boxes_than_the_cell_picture` and
-`test_the_cell_picture_is_untouched_by_the_switch` hold the two directions of the switch, and
-`test_the_cache_holds_both_units_of_one_representation` measures the key.
-`test_the_brick_picture_paints_on_both_backends` is the pixel case.  `NewVerbTest.test_voxel_granularity_switch`
-refuses `bricks` by name, refuses a bare verb, requires `offered` and `default` in the reply, and reads the
-uploaded vertex count as the evidence that the frame was built at the chosen unit.
-`TestHudControlAlignment.test_the_granularity_row_sits_above_the_layer_button` pins the row's place, its two
-display labels, and that it shares the layers button's column, width and height; the four control rows are now
-checked to start on one label column.
-
-**Not claimed.**  The brick picture is not a partition of space.  Ranges interlock, so two bricks can paint the
-same cell and the user's chosen "no shrink" rule accepts that; nothing here resolves the overlap, and a viewer
-that wants disjoint boxes has to shrink them, which was declined.  Aggregation is a mean, so a brick that holds
-two leaves pointing opposite ways paints one direction for both -- the fold makes that direction defined, not
-correct.  The switch does not change which representations are drawn, does not change any LOD choice, and does not make
-a brick picture cheaper: D's representation 1 uploads 4.8x fewer boxes and covers 1.5x more pixels, and the frame
-timings in the probe are cold-build numbers, not a claim about cost.  `voxel_grid_hint` still shows the cell
-lattice under a brick picture, which is deliberate.  The brick columns are read from the same `brick_fields`
-call as `positions`, so a file that stores a `block_max` overshooting its mask will draw a box that overshoots
-its cells, and the tightness above is a measurement of two assets rather than a guarantee the reader enforces.
-`02_hierarchy_outliner` and `09_material_editor` still fail their archives, and this ruling does not own why.
-
-## 10.68 The split is asked for and read back in one call, so a panel stops depending on when it was measured
-
-**What was reported, and what it was not.**  10.67 closed with two archives it could not explain: the material
-editor grab came back 767, 669 and 581 wide from three runs of one tree, against an archive 767 wide, and a
-detached worktree at `346fa5d` -- this change absent -- did the same thing.  So the drift was not a merge
-conflict, not the asset, and not the machine being busy; it was the code.  `cache/flap_probe.py` (scratch,
-untracked, like 10.67's probes) says where: `MainWindow.add_tab("material")` returned with the pair sitting at
-**637/637** -- the equal split -- and 600 ms of event loop later the same pair read 803/471.  The arrangement
-reached its ratio at a time nothing named, so anything that measured in between -- a snapshot, a menu toggle, a
-pixel archive -- was reading a promise the product had made and not yet kept.
-
-**The ask is bracketed by an activation.**  `resizeDocks` redistributes against the geometry that is currently
-*activated*, and a split made a moment earlier is not activated until something asks for it, which is why an ask
-issued beside the splits was aimed at the pre-split geometry.  `_balance` now activates, asks, activates, and
-reads the extents back; it repeats while the read back is further than `BALANCE_SLACK_PX = 3` from the ask, at
-most `BALANCE_PASSES = 4` times, and returns the moment they agree.  On the 1280-wide window `_frame_shares`
-asks `[806, 474]` and the docks come back `[803, 471]` -- the three pixels are the handle and the redistributed
-shortfall -- and that is the geometry *inside the call that asked*, not 600 ms after it.  A pass that agrees is
-a no-op, which is the only reason the trailing replay below is safe to run more than once.
-
-**A nested pair divides its own span.**  Timing alone made the window worse, and the measurement is why this
-half exists.  In `split_h` the right area holds a horizontal chain of two panels, and `_balance` asked them for
-equal shares of `self._window.width()` -- 640 each inside a column of 471.  Once the ask was actually landing
-instead of traveling toward it, that overreached claim took the frame from 803 down to **49 px**.  Nothing had
-changed about Qt: the old code had simply never finished doing what it was told, so the bug had always been
-there and had always been read as a wide-enough tolerance.  `_group_side` now hands `sizes` the extents the
-group has, falling back to the window only when nothing has been measured yet.
-
-**A resize used to take the arrangement with it.**  Qt scales docks in proportion to the widths it happens to
-have, so the acceptance tool's own step 01 -- 1280x800 out to the empty-resize pair and back -- left the pair
-at **637/637** on `346fa5d`.  That is the second half of why the gate could not agree with itself: whether a
-backstop pass happened to land after that resize was a matter of timing.  `DockManager` now filters the host
-window's `Resize`, debounces it by `SETTLE_MS`, and replays the recorded asks with `_rebalance`, which walks
-`_balance_targets` **backwards** because the heads are balanced last during a build: the frame takes its share
-of the window first, and a nested group divides only the column that leaves.  1280 -> 900 -> 1280 now returns
-803/471.
-
-**One replay rather than one pass per pair.**  Every `_balance` records its target and restarts a single shared
-timer, so a deferred pass can only produce the ordered arrangement.  This matters: with a per-pair deferred
-pass, a nested replay could land before its outer pair had taken the window's share, and the run-to-run drift
-survived the two fixes above.  It did not survive this one.
-
-**Evidence.**  `cache/seq_probe.py` (scratch) walked the acceptance sequence -- show, load tier D, three
-window resizes, all four modes, ensure the material tab, raise it, ensure the canvas.  On `346fa5d` the resize
-round trip ended 637/637 and `split_h` laid out 397/436/435; this tree ends the round trip at 803/471 and lays
-`split_h` out 516/436/316, with the editor back on the column's 471 the moment it is raised.  Repeated in
-separate processes, every step is the same number.  The gate: three runs with six busy loops plus one idle run
-wrote identical grabs -- editor 565x1239, outliner 828x1174, viewport 1411x1239 -- 60 shots, 0 failed, 0 checks
-failed; two more loaded runs of the *comparison* came back 5 compared, 0 drifted, exit 0.  `LAYOUT_VERSION`
-went 4 -> 5 because `persist()` runs at the end of `apply_layout_mode`, so every state written before this
-recorded the equal split the arrangement had not left yet, and `restore()` drops rather than applies a geometry
-the product no longer opens with.
-
-**The baselines this moved.**  Four of the five archives were cut against the old behavior and were
-re-recorded, from a visible-desktop session -- the manifest of the run reads `platform_name windows`,
-`visible_desktop true`, one screen at `device_pixel_ratio 1.75` -- which is the condition 10.23 asks of
-an archive; an `--allow-offscreen` run still signs nothing off.  The numbers are:
-`02_hierarchy_outliner` 830 -> 828, `02_viewport_after_load` 1409 -> 1411, `03_selection_single_viewport`
-1409 -> 1411 -- two pixels each, which is the handle the pair now keeps instead of eating into the frame -- and
-`09_material_editor` 767 -> 565, which is 202 px of an archive that had been cut mid convergence, in the
-`split_h` arrangement step 09 runs in.  `01_empty_viewport` compares at 0.000 and its pixels did not move, so it
-was restored from HEAD rather than kept from `--update-baseline`.  10.67's closing sentence -- the two archives
-whose failure it did not own -- is owned here.
-
-**The gate.**  `test_ui_docks.TestDockManager.test_the_frame_share_is_on_screen_when_the_ask_returns` pins both
-halves: the read back is within `BALANCE_SLACK_PX` of the ask with no event loop pass in between, and the
-trailing replay does not move it.  It has teeth -- with `_activate_layout` reduced to a no-op the same fixture
-reads `[1042, 237]` against the ask `[806, 474]`.  `test_the_default_arrangement_puts_the_tree_beside_the_viewport`
-keeps its wall clock wait, but the comment now says what it is for: the fixture resizes *after* the load built
-the arrangement, so the shares have to be re-asked against the new size.  `test_persist_stamps_the_layout_version`
-carries the bump.
-
-**Not claimed.**  A three-dock row is not the two-dock promise.  `_frame_shares` is still asked of the *heads*
-pair, so a third dock in the row is Qt's redistribution to place; 516/436/316 at 1280 puts one member under
-`MIN_COLUMN_W`, which is a floor on a *column* (10.44) and not on every member of one, and the step 02 checks
-that own that claim run in the default arrangement.  A person who drags a splitter and then resizes the window
-gets the shares back: the arrangement's promise outranks the drag, which is the same choice 10.44 made about a
-restored geometry.  A drag alone survives, because only a window resize schedules the replay.  And the replay is
-debounced, not coalesced into the resize: mid-drag geometry is still Qt's proportional guess, by design, because
-the alternative is a split that moves twice for every pixel the user drags.
-
-## 10.69 A report is not a command, so an empty session states its status line instead of raising out of a slot
-
-**What a person saw.**  After startup, with no asset loaded, the window printed a traceback while it was
-being used: `MainWindow._on_status_message_expired` -> `_update_status` -> `controller.node_ids` ->
-`node_count` -> `require_resource` -> `CommandError: no asset loaded, run 'load <path>' first`.  The bar
-then kept the note that had just expired, so the session line never came back -- the handler that restores
-it did the opposite of its name.
-
-**Which change owns it.**  Two, and they are different.  `555654e` (the `dock/visible` ruling) connected
-`status.messageChanged` to `_on_status_message_expired`, which is what first ran `_update_status` when a
-timed note ran out with nobody asking; that is the trigger, and it is why the report arrived now rather
-than in `059b1b3`, which wrote the ask.  The ask itself -- `len(getter())` on `node_ids` -- is the defect:
-`node_ids` is a node verb, and a node verb refuses an empty session by contract.  The suite never saw it
-because `FakeController.stats()` answers `"nodes"` (`facade.py:2976`), so the fallback line was dead in
-every UI case, while the product's `HeadlessController.stats()` has no such key (`controller.py:4443`), so
-it was the only path in the shipped window.  One assertion now pins that asymmetry instead of trusting it:
-`assertNotIn("nodes", self.controller.stats())`.
-
-**The door was already built.**  `5ac60c9` added `draw_state()` (`controller.py:1921`) and documented it as
-"the state the row toggles paint from and the status line reads", answering
-`self.node_count() if self.resource is not None else 0`.  It states a published count and it cannot refuse,
-and nothing read it: the status line asked the verb instead.  This ruling walks through the door that
-ruling built rather than inventing a third shape.
-
-**The rule.**  A report reads published state; it does not issue a command whose refusal has nobody to
-answer it.  `_status_node_count` (`main_window.py:1253`) takes the count in that order: the state dict the
-controller names for this line, then the node list from a session that publishes neither (an older or
-bridged controller -- the facade only promises `node_ids`), and a refusal at that last step reads as the
-empty answer it is, the same way `hierarchy_bundle` turns `node_ids refused` into an empty bundle
-(`facade.py:1544`, in `_bundle_from_rows`).  No number is invented at either step, and nothing about the CLI changed: a typed node
-verb on an empty session still refuses in one line, because the swallow is scoped to this method.
-
-**Evidence.**  `cache/status_probe.py` (scratch, untracked) drives an empty real session through all four
-routes that reach this line: before, every one of them raised `CommandError: no asset loaded`; after, every
-one states `no asset loaded | nodes 0 | tabs 1 | layout tabs`, ASCII, and the expiry route ends on its own
-note as designed.  `cache/status_desktop_probe.py` (scratch) then sits in a real event loop on the desktop
-(`platform windows`, dpr 1.75) with one timed line showing: with the old one-liner the bar goes **empty**
-at 1.59 s and the reported traceback is printed to stderr; with this fix the same instant puts a stated
-line back -- `no asset loaded - use File > Load atree, or drop an .atree file here`, the window's own
-empty-session wording -- and stderr stays clean.  A loaded tier D session is unchanged and exact:
-`node_ids()` 291, `draw_state()["nodes"]` 291, line
-`Tree_Yoshino_Cherry_01_D.atree | nodes 291 | tabs 3 | layout tabs` --
-the count still comes from the session, not from anything the window remembers.  `LAYOUT_VERSION` stays at
-5: no shipped default moved, and nothing a person stored changes meaning.
-
-**No pixel moved.**  `tools/visual_acceptance.py --budget 600` on a visible desktop after the fix: 60
-shots, 0 failed, 0 blocked, 0 checks failed, and the archive compare is still 5 compared / 0 drifted at
-mean_abs 0.000, exit 0.  The whole-window capture `01_empty_window` is the shot that would see the bar, and
-it still records the note line `no asset loaded - use File > Load atree, or drop an .atree file here` --
-step 01 takes it before any timed note has expired -- and it carries no archive, so nothing the gate holds
-depended on which of the two true lines the bar was holding.
-
-**The gate.**  `tests/test_ui_app.py:TestEmptySessionStatusLine` -- three cases: all four routes on a real
-empty `HeadlessController` state the line and raise nothing; a session that publishes both a state count
-and a node list is pinned to the published count (7), which is what stops the fallback from becoming the
-door; and a session that publishes neither is asked, answering 3 from its list and 0 from a refusal.  It
-has teeth: with `_status_node_count` reduced to the old one-liner the same three cases come back 1 failure
-and 2 errors, the error being the reported traceback.
-
-**Not claimed.**  A session that *names* an asset and then refuses to count it would read `nodes 0` beside
-its own filename; that is a controller defect, and this ruling makes it quieter rather than louder, because
-the alternative is a traceback in a Qt slot -- the window's `controller_error()` door and the bridge's
-`last_error` remain where a swallowed read is said.  The node count is not added to `stats()`: the protocol
-shape is untouched, so a delivered run's `stats` stays comparable with a recorded one.  And the `note` slot
-is still the viewport's idle line only -- what changed is how the count is obtained, not what the line says
-for any state that could already be reached.
-
-## 10.70 A representation pick belongs to the node, so selecting another row stops taking it back
-
-**What a person saw.**  Changing one node's representation changed what an unrelated node drew.
-Reproduced on the shipped tier D asset: ask node 0 for LOD 2 -- it offers representations 20, 21, 22, so
-the ask is 22 -- then click any other row, and node 0 is back on 20.  Its frame, its
-``chosen_representation``, the ``chosen`` key of its row and the tick in the pick menu moved together, and
-twelve picks spread over the tree went back to their defaults in the one click.
-
-**Where the choice lived.**  ``Selection`` held two unrelated things: the ordered node list and a
-``_picks`` map (controller.py:180, born together in ``42c15d3``).  Every selection change replaces,
-because ``select_nodes`` puts the first cleaned node in with ``add(node, replace=True)``
-(controller.py:1345) and that call emptied ``_picks`` whole; ``discard`` popped one entry and
-``clear_selection`` cleared the map the same way.  The outliner mirrors the current row onto the
-session whenever the row selection moves -- ``_on_selection_changed`` -> ``_push_to_session`` ->
-``setter(nodes)`` (hierarchy_outline.py, ``_push_to_session``) -- so a click whose only job was to look at a
-different node erased the pick for all 291 of them.  Nothing could win it back, because the three
-doors that answer "what does this node show" all read the erased map: ``chosen_representation``,
-``node_row["chosen"]`` and the ``selected`` flag ``representations`` marks, and ``render_items``
-resolves every drawn node through ``chosen_representation``.  Section 3 already had the rule on the books:
-"LOD is fully manual: whatever representation the UI picked is drawn" (docs/CONTRACT.md:345).  A
-pick a click can erase is not a manual LOD; it is a default with extra steps.
-
-**Which change owns it.**  Three, none of them intending this.  ``42c15d3`` (2026-11-29) wrote
-``Selection`` with ``_picks`` inside it.  ``c6e5689`` (2026-11-30) made a selection change replace
-by clearing, which is what turned the shared container into a shared lifetime.  ``5ac60c9``
-(contract 10.35) replaced the graph tab with the outliner and started pushing the row selection into
-the session, which is what put the erasing call behind a mouse click.  No rule asked for the coupling:
-``pick`` was already refused without an asset (controller.py:264) precisely because it is a statement
-about a node, not about a cursor.
-
-**The fix.**  The choice is the controller's own ``Dict[int, int]`` (controller.py:683), written at
-one door -- ``_apply_choice`` (controller.py:1660) -- and read through ``_picked_representation``
-(controller.py:1929) by the three reporting doors above.  It is reset where its meaning ends: a load,
-because a representation number only means something inside one resource, and a teardown (controller.py:738,
-3867).  ``Selection`` is now an ordered set and nothing else; ``pick``, ``set_pick``, ``forget`` and
-``_picks`` are gone from it, ``forget`` having had no caller anywhere in the repository.  A node the
-user never selected keeps its own pick and reports it, which is what makes ``node_row["chosen"]`` a
-statement about the node rather than about the cursor.
-
-**What was measured.**  ``cache/rep_flap_probe.py`` reads every node's answer -- the representation the draw
-list would paint, ``chosen_representation``, the row's published pick, and the ``selected`` tick -- before and
-after each act, through ``app.build_controller()``, which is the door ``python -m atreeviewer`` opens on
-the tier D asset.  On HEAD: one pick moves 1 node (correct), the next click on an unrelated node moves
-node 0 back -- ``[22, 22, [22]] -> [20, None, [20]]`` -- and twelve picks followed by one click on a row
-nobody touched move **12 of 291**, every one of them a revert.  After the fix the same script reports
-1 / 0 / 0 / 0 / 0 and reads node 0 back as ``chosen 22, picked 22, selected [22]``.
-``cache/rep_probe.py``, written while this was still a mystery, is why the fix is where it is: a single
-``choose`` on the real asset already moved exactly ``[0]``, so the defect never lay in the pick, only in
-the erase.  ``cache/rep_leak_probe.py`` runs the same sequence against the generated asset with the
-frame in the diff.
-
-**Why no test saw it.**  ``facade.FakeController`` keeps its picks in its own per-node ``_chosen``
-dict (facade.py:1892, written at 2284), which ``set_selection`` never touches.  Every UI case in this
-repository has therefore been asserting a session that behaved correctly while the product did not --
-the stand-in was more faithful to section 3 than the controller was, which is the same asymmetry 10.69
-records for ``stats()``.  That is why both new cases run on the real controller.
-
-**The gate.**  ``tests/test_cli_end_to_end.py:RepresentationChoiceSurvivesSelectionTest`` -- five cases
-on a real ``HeadlessController``: a pick survives the click that selects another row (row answer, tick
-and frame together), ``unselect`` and ``clear_selection`` leave it alone, a node nobody picked keeps its
-own default, a reload does not inherit representation numbers from the resource that made them, and ``Selection``
-exposes no representation state for a click to erase.  ``tests/test_ui_app.py`` adds the user's own path:
-launch on the shipped asset, select the row, draw it, choose a representation, then select a different
-row -- the badge, the model's ``representation_ref`` and the draw list must still agree.  Against HEAD's
-``controller.py`` (swapped in and restored by ``cache/prefix_run.py``) the CLI class returns **3 failures
-of 5** and the outliner case fails **``20 != 21``** on its last assertion: the row still claimed the pick
-while the frame had gone back to the default, which is exactly the disagreement a person reports as "an
-unrelated node changed".  Restoring only the erase -- ``self._picks = {}`` before the replacing ``add`` --
-reproduces the frame failure without putting ``_picks`` back in ``Selection``.  Two cases pass on both
-trees by design, because they pin the opposite overreach rather than the leak: one pick is not an asset
-wide vote, and a fresh asset is not the old one.
-
-**Tiers and pixels.**  ``tools/check_ascii.py`` and ``tools/check_py310.py`` clean (85 and 71 files).
-The delivered default run is 1044 pass / 0 fail / 0 error / 7 skip, where the 10.69 ruling recorded 1038;
-``--full`` is 1051 / 0 / 0 / 0 against 1045 -- six new cases, nothing retired.  ``tools/visual_acceptance.py
---budget 600`` on a visible desktop: 60 shots, 0 failed, 0 blocked, 0 checks failed, archive 5 compared /
-0 drifted, exit 0.  No acceptance step chooses a representation, so every frame the gate holds is a
-default-pick frame, and this ruling changes what happens after a pick.
-
-One case in those runs is not steady, and it is not this ruling's:
-``test_core_format.HierarchyProjectionAssetTest.test_fifty_cache_hits_stay_below_one_build`` compares two
-sub-2 ms wall-clock samples with a bare ``assertLess`` -- "50 cache hits (0.001905 s) exceeded one build
-(0.001803 s)" -- so it flips when the machine is busy.  Looped twelve times on this tree it failed once, and
-twelve times on HEAD's controller it failed four: machine noise rather than a changed code path, recorded here
-so the next reader does not charge it to 10.70.  Tightening that gate -- an absolute ceiling, or a median over
-repeats -- is a debt this ruling does not take on.
-
-**Not claimed.**  Choosing still does not draw: ``_apply_choice`` adds the node to the *selection* and
-leaves ``_drawn`` to the row toggle, which is 10.42 and still asserted by
-``test_choosing_a_representation_never_draws_the_row``.  Picks never cascaded to children and this does
-not start.  A bare ``pick`` with no argument still pins the default explicitly rather than deleting the
-entry, so "the user chose the default" and "the user chose nothing" stay indistinguishable on the frame --
-they were before too, and narrowing that is a protocol question, not a leak.  What this ruling did *not*
-settle was what a bare ``pick`` should answer when a pick already exists: it kept the stored choice, which
-is why ``protocol.py`` and section 3 disagreed with the code; 10.77 below takes that half back and makes
-the bare verb mean the default, as both documents always said.  Nothing here persists a pick
-across processes.  And one observation this ruling leaves where it found it: an offscreen acceptance run
-without ``--allow-offscreen`` refuses before it captures and still writes the product dock scope on the way
-out, so check 91 reports that refusal as ``new product keys ['dock/layout_mode', ...]`` against a scope it
-had measured at 0 keys; it is why the gate above was run on a desktop, and it is a tool defect with its own
-subject.
-
-## 10.71 A value the asset never stated is now reported as unstated
-
-**The report.**  The user asked, in two steps, for a ranked inventory of everywhere this tree
-over-processes the data or prints a number it never measured -- P0 through P3 -- and then for
-all four tiers fixed, with the work confined to `worktrees/dev2` and every other branch,
-`main` included, off limits.  The inventory was written against the merged 10.66 tree.  Four of
-its findings did not survive being read back against the code, and they are in **Not claimed**
-below rather than in the fix list, so they are not filed a third time.
-
-**What came out.**  The guessing, layer by layer.  In `core`: `Header.validate` accepted any
-`normal_bits` and `decode` masked it down to 8, so a wider octahedral code was read out of a
-two byte lane and printed as a direction; a `lod_error` that was not positive reached the voxel
-path and became a box with no edge; `HierarchyProjection._fill_voxel_space` returned silently
-when the index array was empty while nodes still claimed ranges from it, and
-`node_voxel_representations` clipped a range that ran past the array, so a corrupt node reported only
-the levels that survived the clip.  In `render/geometry.py`, `has_color` was raised from
-`any(rgb != 0)` rather than from the presence of the stream -- and three shader rules key on
-that flag, so a part whose colour is legitimately black lost its opacity gate and became
-indistinguishable from a part with no colour.  In `common.wgsl`, a normal with no length was
-replaced by the +Z that keeps the lighting finite and then painted as an answer in
-`vertex_normal` and `world_normal`; `vertex_color` painted black for a draw with no stream; and
-`uv_view` held its blue lane at zero, which made `u = 1.0` and `u = 1.7` the same pixel.  In
-the compute voxel backend the cell packed `finalize()`'s output -- a linear value -- into eight
-bits, while the hardware backend quantised the same colour on the display grid the canvas
-attachment uses.  And every substitution the render layer had already decided to write down
-(`_material_for` handing a missing row 0, a table capped at 64 rows, a texture bound smaller
-than the file, a declined voxel range, a thinned grid hint) went into note lists that nothing
-outside the render tests read, while the UI printed a count nobody had taken as `0`.
-
-**What went in.**  Refusals first.  `NORMAL_BITS_STORED` is the one value `container.Header`
-and the CLI's own header reader accept, `decode._NORMAL_BITS_MAX` refuses a wider read instead
-of masking it, `resource` refuses a non-positive `lod_error` for a voxel representation, and `model`
-raises on an out of range node span and on an empty index array with claims on it; all four are
-`AtreeFormatError` lines naming both sides of the comparison, and `docs/FORMAT.md` 7 lists them
-with the rest of the rejection rules.  Presence next.  `build_vertex_block` sets `has_color`
-when the geometry carries a colour array of the right length, whatever it contains, and a
-truncated array raises.  `common.wgsl` gained `MISSING_STREAM`, painted at the three points
-where an absent input used to read as a value, with `channels.MISSING_STREAM_RGB` as its Python
-mirror; `uv_view`'s blue lane is now `clipped`, and `test_render_channels.py` shows a texel at
-`u = 1.0` and one at `u = 1.7` arriving at the same red and different blue.  The compute path
-packs display space bytes and `voxel_resolve.wgsl` decodes them with its own `cell_to_linear()`,
-which duplicates the curve on purpose because that module is deliberately prefix free, and the
-`srgb_target` flag rides in the `Screen` block that `voxel_compute.py` builds.  The notes got a
-reader: `ViewerRenderer.fidelity_notes()` returns them keyed by the part that wrote them
-(`frame`, `runtime`, `material`, `voxel_compute`, `overlay`), the CLI frame reply carries them as
-`renderer_notes` -- `None` when the renderer reports nothing, never an empty dict standing for
-an empty one -- `stats` metrics carry `adapter_selection`, and `device.describe()` records the
-route itself: `backend filter`, `runtime request`, `discrete scan`, `catalog order`, `adapter
-index N override`, or `wgpu global default` when the device predates any pick, with the record
-cleared before each attempt so a failed pick cannot leave its predecessor's story behind.  The
-UI prints what it has: `_stated_int` and `_stated_float` answer `None` for a field the bundle
-omits rather than `0` and `0.0`, `_count_or_missing` renders `not reported`, an unmeasured
-representation count renders `rep ?`, the bounded unfold says how many matches stay folded, a
-saved image reports the size it wrote rather than a rounded one, and each new fidelity note
-goes to the log once and to the permanent line as a count with the tooltip holding the text.
-`debug_overlay.grid_lines` also grew the center bounds by half a pitch and spreads its picks
-evenly, so a lattice hint is drawn on cube faces and never stops short of the far plane -- and
-says so when it thins.
-
-**Evidence.**  The fifteen self test modules run 1031 cases on this tree, 7 skipped, none red;
-27 of them are new, and each is a gate on a claim in the paragraph above rather than on the code
-that implements it.  Three were checked by mutation: reverting the compute pack to
-`rgba_pack(finalize(...))` moves the sRGB ladder case from `hardware=[5] compute=[5]` to
-`hardware=[5] compute=[0]` over 5978 pixels, removing the `clipped` lane makes the uv case
-report a 255 level error in the blue lane, and painting the substituted +Z in `vertex_normal`
-brings back `[127, 127, 255]` for a normal with no length.  The sRGB finding was measured before
-it was fixed: packing on the linear grid reaches 183 of the 256 display levels, with a 13 level
-gap at the darkest end, which is where a leaf edge and a shadow live.
-
-**Not claimed.**  Four audit findings were withdrawn on inspection and the code was left alone
-for each.  `aux`'s `(0.5, 0.5, 0.0, 1)` normal placeholder does not contradict the bound
-`(128, 128, 255)`: `has_nm` stays 0 whenever a map is missing, so the placeholder texture is
-never sampled and the constant is the single deliberate no-map answer.  `node_ids =
-list(range(count))` in the bridge is not a fabrication, it is the documented contiguous node id
-model that `controller.node_ids()` uses.  Raw vertex colour is reachable from the GUI through
-`Render > vertex color`.  `controller.nodes()` has no default cap of 20 and already reports
-`count`, `shown` and `limit`.  Beyond those, three limits stand.  `MISSING_STREAM` is reachable
-by an asset whose raw vertex colour literally stores `(1, 0, 1)`, so the colour names the
-channel's answer rather than a rule about the file.  The notes are surfaced, not completed: a
-substitution nobody wrote down still reaches the frame with no line, and this ruling does not
-claim the five lanes are exhaustive.  And the committed pixel archive under `tools/pixel_baseline`
-was not re-graded here -- the shipped assets are absent from this machine and an offscreen
-capture is refused by the tool's own rule (it compares a 1280x716 grab against a 2240x1239
-archive), so the UI text changes in this section are gated by `test_ui_docks.py` and
-`test_ui_app.py` and not by a picture.
-
-**Numbering note.**  This section is 10.71, not the 10.67 the work started under: while it was
-in progress `main` took dev1's corner card ruling as 10.67, dev5's dock split as 10.68, the
-status line reading as 10.69 and the representation pick as 10.70.  Nothing here depends on
-those four, and nothing in them depends on this one.
-
-## 10.72 A lane that goes dark says it went dark, so a note cannot outlive the frame that wrote it
-
-**The report.**  The L2 audit read the disclosure channel that 10.71 had just surfaced -- its
-lifecycle, its ceilings, its empty state, and whose note is allowed to be read as whose -- against
-the merged tree, and found six places where a sentence that was true once is still being read as
-true now.  Named exclusive scope: the three note channels in `render/renderer.py`, `_skips` in
-`render/voxel_compute.py`, the notes passthrough in `cli/controller.py`, `ui/status_text.py`,
-`_status_node_count` in `ui/main_window.py`, the `_BOUNDARY_NOTE` block in `ui/facade.py`,
-`render/device.py` and the note plumbing in `ui/viewport_tab.py`.  The work stayed in
-`worktrees/dev2` and is committed to `dev/2` alone; `main` and the other branches were not touched.
-
-**What came out.**  Four findings were about time and two about identity.  The overlay lane only
-wrote: `DebugOverlay.set_notes` has one caller, `_refresh_overlay`, and it sat inside the branch that
-runs when at least one debug layer is lit, so switching the last one off left the sentences of the
-last lit frame in `fidelity_notes()["overlay"]` for the rest of the session -- a diagnostic panel
-reported for a picture that no longer had one.  One frame's fact was filed under session: the
-renderer wrote "compute pass built no job for %d voxel ranges, so this frame draws them through the
-hardware pipeline" into `_runtime_notes`, which is capped, never reset and documented as device level,
-so a single compute jitter made the status line say "this frame" about every frame after it; the
-refused-range sentence and the released-records sentence were the same mistake with different nouns.
-`voxel_compute._skips` carried no ceiling at all while the renderer carried 32, embedded
-`%d ranges (%d voxels)` so every camera notch wrote a new string, and was cleared only by
-`_dispose_raster` -- which an asset reload does not call -- so the previous file's declines read as
-declines of the ranges now on screen.  "There is no sub-reporter" and "it answered and found nothing"
-were the same `[]`, in `fidelity_notes` and again in `controller._renderer_notes`, which filled the
-miss back in; a session that never selected the compute backend reported a clean `voxel_compute` lane.
-`nodes not reported` was unreachable text: `status_text.session_line` renders it for `None`
-(`ui/status_text.py:286`) precisely because an empty asset and an unanswered question differ, and
-`_status_node_count` returned `0` from every failure path.  And disclosure collapsed into single
-slots: `_BOUNDARY_NOTE` was one module string, so a sweep over N refusing nodes kept only the last,
-a second viewport tab overwrote the first, and the shortfall sentence appended inside
-`_bundle_from_projection` was erased by the bounds sentence a few lines below it; `device.py`'s
-`_last_selection` was process-global while `describe()` reports a cached device, so one GPU's report
-could carry another's route, and the clear ran after an enumeration
-that can throw -- which is not the "reset per call" the module promises.  Attached to the same root
-cause: the thinning sentence names "worst K of T planes" but chose the largest tuple, and
-`clear_textures()` retired a texture while its "bound as WxH" caption stayed on record.
-
-**What went in.**  Scope first.  The renderer keeps two lists and says which is which:
-`_runtime_notes` holds the session claims and now takes its ceiling from `channels.NOTE_LIMIT`,
-`_frame_notes` is rebuilt by every `_render` and emptied by `dispose`, and the three frame-tense
-sentences go through `_note_frame`.  `fidelity_notes()["frame"]` and `stats()["notes"]` both answer
-`_frame_lane()` -- the draw set's substitutions from `RenderStats.notes` plus the decisions of the
-pass that recorded them -- so the two routes into that block cannot disagree about which frame they
-describe.  The overlay branch grew the other half of its edge: on the same `_overlay_dirty` transition
-that would have rebuilt it, empty content goes down once, and not through `_refresh_overlay`, which
-with every layer off would reach for the font atlas to learn there is nothing to label; a failure
-there is named rather than allowed to cost the frame.  One ceiling: `channels.NOTE_LIMIT = 32` is now
-read by the renderer's runtime lane and the raster's refusal lane alike (`debug_overlay` keeps its
-smaller `set_notes` cap, because a per-layer panel is not a scrollback), the near-plane refusal states
-the backend's standing limit with no count in it -- the count lives in `stats()["visible"]` --
-`invalidate_jobs` retires the refusals together with the record buffers they name, and
-`clear_frame_report`, called by every frame, empties `visible` for a frame that never reached the
-cull.  `None` is the answer for a part that does not exist: `fidelity_notes` reports `voxel_compute`
-and `overlay` as `None` when there is no raster or no overlay and the controller passes the miss
-through instead of filling it in, while a clean frame of a loaded asset still reports five empty
-lanes, which is 10.71's requirement rather than a defect -- and `viewport_tab.frame_notes` needed no
-change because its read already skips a lane that is not a list.  The status line reads one claim
-through one coercion: `_node_count_or_unreported` answers `None` for anything that is not a number,
-`_status_node_count` answers `None` when neither door replies, so an empty asset still prints
-`nodes 0` and a session that never answered prints what it is.  Boundary refusals are a per-session
-lane: `_BOUNDARY_NOTE_SESSIONS`, keyed on `id(controller_target(facade))` and holding that target so a
-recycled address cannot hand a new session the old one's complaints, capped at
-`BOUNDARY_NOTE_LIMIT = 32` lines per session, rendered `BOUNDARY_NOTE_LINES = 3` at a time with the
-remainder counted in the form `GEOMETRY_NOTES_IN_REPLY` already uses in the CLI's geometry reply,
-bounded to
-`BOUNDARY_SESSION_LIMIT = 8` sessions; every write site and all three read sites name their session,
-`_finish_load` clears only its own, and 10.36's loud note now fires for every refusing node instead
-of only when the slot happened to be empty.  An adapter's route belongs to the adapter: `_selections`
-keys on `backend_type|vendor|device|name` because wgpu re-creates wrappers and `device.adapter` is not
-the object that was picked, `SELECTION_LIMIT = 16` bounds the record, `_last_selection` is demoted to
-the working copy of the call in progress and cleared before the enumeration rather than after it, and
-`describe()` publishes `selection_for(adapter)`.  `_append_bundle_note` makes a second failure in one
-bundle build add a sentence instead of replacing one, `_worst_thinning` computes the kept share the
-sentence claims, and `clear_textures()` retires the scaling record with the textures it describes.
-
-**Evidence.**  The delivered default tier is 1083 pass / 0 fail / 0 error / 7 skip -- 1090 cases,
-twelve more than the same tree collected before this batch and none retired -- 96.40 s under a raised
-`--budget 420.00` rather than the tier guard of 50.  Its load witness was not quiet at the start (2.99x
-against the 1.60 band, 1.55x at the end: the machine got quieter while it ran).  Two earlier runs of
-this tree were each red by one case, and that case was
-``test_core_format.HierarchyProjectionAssetTest.test_fifty_cache_hits_stay_below_one_build`` both
-times -- "50 cache hits (0.002136 s) exceeded one build (0.002119 s)", seventeen microseconds -- which
-is the wall-clock comparison 10.70 recorded as machine noise and not a gate this batch can move.  The
-two loosest timing gates in the suite were looped five times each on this tree: the cache-hit case
-gives two reds, and
-``test_ui_app.TestAsyncLoad.test_the_event_loop_keeps_answering_through_a_long_load`` -- which measures
-event-loop gaps against a bound derived from the observed window, 110.8 ms against 100.2 ms on its red
-runs -- gives two here and three on a copy of the pre-batch tree.  Neither belongs to this batch, and
-tightening either is a debt this ruling does not take on.  Eleven mutations -- each one
-reverting a single fix in this section -- were run against the case that is supposed to hold it, and
-all eleven died: the overlay clear, the frame-versus-session call site, the missing cap, the counts
-surviving `invalidate_jobs`, an absent reporter coerced back to `[]`, `return 0` in the no-door path,
-the boundary lane reduced to one slot, the bundle note written as an assignment, `describe()` reading
-`_last_selection` again, `_resized` left behind by `clear_textures`, and `max(thinned)` back in place
-of the share.  Two of those gates failed their first version and were rewritten rather than dropped:
-the frame-scope case had poked `_note_frame` directly, so it could not see a call site that chose the
-wrong lane, and it now drives the real branch through a raster that cannot build a job; the expiry
-case asserted an empty `visible` after `invalidate_jobs` on a raster that had never measured anything,
-so it now selects first and witnesses that the block was non-empty.  `tools/check_ascii.py` and
-`tools/check_py310.py` are clean (85 and 71 files).  `--suite core_format` alone: 188 cases, 0 red.
-
-**Not claimed.**  The clear-on-empty rule is enforced where a caller exists, not everywhere a lane
-lives: `RenderStats.notes` still describes the draw set rather than the frame that used it, and this
-ruling does not claim the five lanes are exhaustive -- 10.71's "surfaced, not completed" stands.  The
-per-session registry is a ceiling and not a lifetime: it keys on `id()` and keeps the controller alive
-as long as it keeps the notes, which bounds retention without bounding it exactly.  `selection_for`
-records the route of a *pick*, so a device that predates any pick in this module reports
-`wgpu global default`, which names an absence rather than describing a choice.  `_worst_thinning`
-fixes a rule, not a visible misreport: `grid_lines` keeps a uniform count per axis today, so the old
-tuple order and the new share agree on every frame this tree can produce, and the case pins the rule
-for the day they do not.  The status-line and boundary-note changes are gated by `test_ui_app.py`,
-not by a picture -- `tools/visual_acceptance.py` was not run on this tree, and no pixel change is
-expected from a batch that only moves text.  And `test_core_format.HierarchyProjectionAssetTest.test_fifty_cache_hits_stay_below_one_build`
-was neither fixed nor gated here; it is the wall-clock comparison 10.70 recorded as machine noise, and
-it is why a red in that suite is not evidence about this batch.
-## 10.73 The renderer takes a switch before the session records it, and a report answers only what it measured
-
-**The report.**  The user handed over audit finding L3 -- render switches: validation before
-the write, measured numbers only, one source for the criteria -- together with the exclusive
-ownership it comes under: the controller's four verb setters, `_apply_render_option` and
-`metrics`, the switch section of `viewport_tab.py`, the `ControllerBridge` and `FakeController`
-sections of `facade.py`, `channels.py`, the unit name list in `voxel.py`, and the test that
-holds `test_cli_end_to_end.py:1227`.  Work was confined to `worktrees/dev3`, `main` and every
-other branch off limits, commit on this branch, no merge.  Five sub-findings came with it:
-L3-1 (P1) that session state settled before the renderer was asked, L3-2 (P1) that `metrics()`
-passed a request off as a report, L3-3 (P2) that "not wired yet" was encoded as "already
-applied", L3-4 (P2) that a widget kept the value a controller had refused, and L3-5 (P2/P3)
-that the criteria and constants had no single source.
-
-**What came out.**  In the order they bite.  All four verbs wrote their own field first and
-asked the renderer second -- `self._channel`, `_vertex_color_mode`, `_voxel_backend`,
-`_voxel_granularity` each preceded `_apply_render_option`, which turns a renderer refusal into a
-`CommandError`.  So a reply that said *no* had already said *yes*: the command failed and the
-switch took effect anyway, because the next frame replays the session's fields onto whichever
-renderer it finds.  `metrics()` answered the granularity question with the request
-(`reported or self._voxel_granularity`) while its sibling `voxel_backend` lane took the bare
-report and the frame reply took `_reported_voxel_granularity`, so a `StubRenderer` session
-printed `voxel_backend: null` beside `voxel_granularity: "voxel"` -- one lane admitting it had
-measured nothing, the other inventing an answer -- and no test had ever put the two replies
-side by side, which is why the disagreement had no gate.  A switch asked for before any renderer
-existed returned `{"applied": True, "pending": True}`: the field chain that L8 misread had a
-source, and it was here.  Both dropdown doors on the corner put `mark_dirty()` and the re-read
-inside the same `if not self._switch_error:` branch, so a refused pick stayed on screen as if it
-had been taken, while `toggle_layer` -- eleven lines of the same file away -- already rolled
-back and re-synced unconditionally.  And the criteria were copied, not shared:
-`channels.is_voxel_granularity`, which section 4 lists as the public predicate, had no caller
-anywhere in the repository; the accepted unit names were retyped as literals in the controller
-and in the renderer; `voxel.VOXEL_UNITS` and `channels.VOXEL_GRANULARITY_NAMES` duplicated each
-other with nothing cross-checking them; `_push_to_renderer` held a `getattr(..., 0) or 4` that is
-identically 4 under a comment saying the value comes from `render.geometry`; and `FakeController`
-had no backend or granularity door at all -- only `ControllerBridge` did -- so under the fake
-backend every switch in this family was inert, which is exactly how the first two findings
-survived review.
-
-**What went in.**  Order first.  `_RENDER_SWITCHES` is the one table naming the four pairs, and
-`_take_render_option` is the one function every verb now goes through: it applies, and only then
-records, so a refusal records nothing and the session keeps answering with the state the renderer
-actually has.  `applied` is true when a live instance ran the member and `pending` is true when
-the request waits for one; the two are never both true, and a switch that was taken answers one
-of them.  The debug-layer verbs were folded into the same rule by handing the overlay the
-*prospective* flag map -- what the session would hold if the renderer agrees -- and recording only
-after it does, because a second standard inside one file is the finding again.  `metrics()`
-reads `_reported_voxel_backend`, `_reported_voxel_granularity` and `_reported_debug_layers` and
-nothing else, so a lane the runtime never measured is `null` there as it is in the frame reply;
-the request stays where it already lived -- `state()` and `stats()["state"]`, under `requested_*`
--- and the dead `or 4` became `INDEX_ELEMENT_BYTES`, derived from the numpy dtype, with the
-`VERTEX_STRIDE` read that was real left alone.  On the tab, every switch door calls
-`_sync_switches()` outside the success branch, so the re-read is not conditional on the ask
-having worked; `_refresh_switches` takes the controller's answer and falls back to the value
-already on the row when the session cannot say, because `OverlayControls._fill` has no way to
-express an unknown current -- it parks an unmatched value on the first item -- so the alternative
-to the controller's answer is not nothing, it is a guess.  `FakeController` gained the whole
-switch family (color modes, backends, granularities, debug layers) behind one `_accepted_switch`
-door that answers `applied false`, `pending true`, `renderer "none (FakeController)"` plus the
-list it would accept, and it validates a unit through `granularity_is_offered`, which is
-`channels.is_voxel_granularity`; `ControllerBridge`'s three read fallbacks read
-`_published_switch` -- the `state` table the controller really returns -- instead of the top level
-keys it never wrote.
-
-**Evidence.**  Four runs of the delivered tier on this tree, reported as measured and not averaged:
-1077 pass / 1 fail / 7 skip in 95.40 s (witness 1.59x -> 1.57x, both inside the 1.60 quiet band),
-1077 / 1 / 7 in 97.98 s (1.50x -> 1.63x), 1075 / 3 / 7 in 118.75 s (2.94x -> 1.49x) and 1076 / 2 / 7
-in 96.78 s (1.73x -> 1.74x).  Every red in all four is an in-process timing ratio -- dev1's
-`test_core_format.HierarchyProjectionAssetTest.test_fifty_cache_hits_stay_below_one_build` (50 cache
-reads against one build, 2.64 ms against 2.28 ms on the last run),
-`test_ui_app.TestAsyncLoad.test_the_event_loop_keeps_answering_through_a_long_load` (a 102 ms gap
-against a 98 ms window the suite measures for itself) and one
-`test_ui_docks.TestFirstFrameAfterClose` counter -- all three millisecond ratios on the desktop this
-phase was written on.  The two UI ones were green when re-run alone; the core one has been green
-alone (0.09 s) and red alone on the same tree, and none of the three is reached by a line this
-section changed.  The suites it does reach: `test_cli_end_to_end` printed 115 pass / 2 skip / 0 fail
-in every one of the four, `test_static_rules` 56 / 0 / 0, and `test_ui_app` 99 / 0 twice and 98 / 1
-twice, its single red always the event-loop case above.  An
-earlier run of the same tree hit the shipped 50 s guard at 53.03 s on a 2.33x -> 2.17x machine with
-no case red, which is why these four were taken with `--budget 150`; the guard's own stop is the case
-contract 10.31 describes, not a statement about this code.  The gates themselves, claim by claim.
-`NewVerbTest.test_a_switch_the_renderer_refuses_is_not_recorded` runs a renderer whose
-members raise: all four verbs answer `ok false` with the wording the refusal names, and the
-session's own `state()` still says what it said before the ask.  The same case runs a renderer
-without the members: `applied false`, `pending false`, all three `metrics()` lanes `null`, and the
-request visible only under `requested_*`; and a controller with no renderer at all: `applied
-false`, `pending true`.  `test_voxel_granularity_switch` asserts the pair invariant on the one
-reply that can arrive before the first frame, applied-and-not-pending once a frame exists, and
-reconciles `metrics()` against the frame reply on all three lanes.  `TestSwitchDoorsRollBack`
-drives the corner through `ControllerBridge` -- the path a click uses -- and shows a refused backend
-moving back, asking for no frame, and leaving the session's own value alone; a refused granularity
-doing the same; a refused layer leaving its check box unchecked; and a session that cannot read back
-keeping the row it shows instead of snapping it to item zero.  `test_the_box_unit_predicate_has_a_consumer` fails
-if the controller or the facade stops calling `is_voxel_granularity`, and the universals rule now
-cross-checks `VOXEL_GRANULARITIES` against `channels.VOXEL_GRANULARITY_NAMES`,
-`voxel.VOXEL_UNITS`, and `voxel.UNIT_VOXEL == channels.DEFAULT_VOXEL_GRANULARITY`.  Six of those
-gates were checked by turning the fix back into the bug, and every one of them went red: recording
-the session field before the renderer is asked leaves the refused unit in `state()`; answering
-`metrics()` with `reported or self._voxel_granularity` prints `voxel_granularity: 'voxel'` beside
-`voxel_backend: None` again, which is the pair 10.71 forbids; calling a queued switch `applied`
-reds both the pending case and the granularity switch; moving the re-read back inside the success
-branch reds a corner case at each of the two dropdown doors; and dropping the keep-shown fallback
-reds the snapping case.
-
-**Not claimed.**  Four assertions outside the named test were edited -- `test_vertex_color_modes`,
-`test_voxel_backend_grammar`, `test_debug_layer_grammar` and
-`ControllerBehaviourTest.test_frame_surface_reports_measured_numbers` -- and each of them asserted
-`applied true` on a switch the same pooled child may only have queued, which is the claim this
-section removes.  Nothing else outside the ownership changed.  The pooled CLI child is a limit on
-what any of those pre-frame cases can say: `CliSessionCase` reuses one child process, so whether a
-renderer instance exists when a switch is asked depends on what ran first.  The pooled cases
-therefore assert the invariant rather than a direction, and the deterministic pending claim is made
-against an in-process controller.  dev2 still owns the other half of L3-5: inside `render`, the
-unit names are still compared as literals and the public predicate has no caller there -- this
-section gives it a CLI consumer and a UI consumer and a rule that watches both.  The L8 field chain
-(which reply carries which key) stays in L8.  The comment above the hoist in `select_backend` keeps
-its wording: it describes the staleness bug the hoist fixed, not a promise about the refusal path,
-and dev2 records that distinction publicly.  No fully green run of the delivered tier was produced
-today and this section does not claim one; what it claims is that the reds are the three ratios
-named above and that the new cases are not among their causes, because `unittest` runs
-`TestAsyncLoad` before `TestSwitchDoorsRollBack` in the same process, so that case had finished
-before the corner tests started.  And there is no picture here: the corner's rows are
-gated by widgets and replies, not by a capture.
-
-**Numbering note.**  10.73 was the next free number.  10.71 states the same rule about a value an
-asset never stated; this one is that rule about a switch the runtime never measured.
-## 10.74 A hull bound the walk can outrun is not a bound, so the band widened and a blank frame names itself
-
-**The report.**  The task came in as L4, three parts, on `worktrees/dev4`, to be committed to that
-branch only with no merge into `main`.  L4-1 was filed P1 with a table measured at `voxel`
-granularity on lattice blocks seen head on: 1x1x1 painted 100 pixels, 2x2x2 and 4x4x2 painted
-nothing where the same camera through `voxel_brick` painted 529 and 2209 and the hardware path
-painted 529 and 2209, 3x3x3 agreed at 1369 and 4x4x4 came out 2601 against 2652 -- the same answer
-across eight frame reruns and across fresh renderers, and it entered no disclosure channel at all,
-no note and no fallback count.  Cross-representation aliasing of the geometry entry, degenerate extents
-and the near plane had already been ruled out.  The first instruction was not to fix anything:
-re-run the whole-representation scanner over the four shipped assets and either confirm P1 or downgrade it
-and write the downgrade down.  L4-2: a job that is accepted and then writes nothing has no
-self-check, and any frame in which compute paints 0 pixels while hardware does not has to produce a
-note and count as a fallback.  L4-3: `MAX_COVERAGE_RATIO = 0.05` in `tests/test_render_voxel.py`
-tolerates one representation of a twenty-representation frame vanishing entirely, and the named fix was to pair
-the tolerance with a disclosure assertion rather than to widen it.
-
-**What came out.**  One rounding, and it accounts for both halves of the table.  `setup_voxel`
-turns the nearest depth any hit of a record's footprint can reach into `near_key`, which is
-`clamp(near_depth, 0, 1)` of `proj[3].z / dist_near - proj[2].z`, and `raster_walk` skips a cell
-whose key beats that bound in *both* passes -- while the depth it stores comes by another route,
-`dot(proj_z, dir) * hit + proj_zw` over `dot(proj_w, dir) * hit + proj_ww`.  For a face parallel to
-the image plane `hit` and `dist_near` are the same distance and the two roundings disagree, the
-walk coming out nearer.  A record's real key then sits past its own bound: the claim pass wins the
-cell, the publish pass looks for exactly the key that is now in it, is skipped by the bound it
-shares with the claim pass, and the cell keeps a depth with no colour -- which the resolve draws as
-nothing.  `cache/probe_band.py` counts those owners with the reject lifted for the publish pass: on
-the 2x2x2 block 529 are turned away and on the 4x4x2 2209, which is every pixel either paints, at
-1 ulp past the bound; across all 2866 voxel representations of assets A to D at three axis aligned
-cameras, 3,334,963 owners, worst 2 ulps, on an NVIDIA GeForce RTX 4060 Laptop GPU.  The same probe
-reads *no* dropped owners at the camera the viewer fits, because `fit_view`'s direction is
-`(0.65, 0.45, 0.62)` -- no face is parallel, so the walk's hit sits many ulps behind the hull's
-nearest point and the bound is a bound.  That is why the shipped assets lose pixels along edges
-while a synthetic block loses its face, and why the reported whole-representation blackout is a property of
-the aligned pose rather than of the trees.
-
-**What went in.**  The bound first.  `guard_depth = near_depth - 256.0 * 5.9604645e-8` is 256 ulps
-of the tightest spacing a depth in [0, 1] can have -- 128 times the worst overshoot measured -- and
-`near_key` is built from it now.  A wider band can cost pixel work and cannot change a painted
-result, because the exact key tests in `raster_walk` still decide who wins a cell and who publishes
-to it.  Then the counter the loss needs.  `Counters.pad` became `published` in both shaders' mirror
-structs and `cs_publish` accumulates one atomic per workgroup, the shape the claim pass already
-uses, because `cells` is written by the claim pass and says only that a depth landed: a frame whose
-cells hold depths and whose colour lane is empty used to read as a healthy dispatch.  Then the
-witness.  `encode_witness` records a 16 byte copy of the counter block on the first frame of a plan
--- plan key, frustum, viewport -- and on every frame while the last settled sample said "nothing";
-`_pump_witness` maps the copies with `map_async` and settles them a frame or two later by reading
-the *promise's* state rather than `buffer.map_state`, since the native callback only marks the
-promise and, with no event loop on this thread, `map_state` flips when `sync_wait` runs the handler
--- waiting on the buffer watched frames that had already arrived still look pending.  Four slots, a
-reuse pool, a 120 frame settle grace, and a note for every way a read can fail to answer: dropped
-because the ring is full, stalled because it never settled, and refused when the map or the read
-raises.  An outstanding witness is an unchecked frame, so it is described as one.  `witness_zero`
-arms the renderer, and the arm is total: `resolve = jobs is not None and not arm`, because the
-answer is aggregate -- what it says is that no colour landed *anywhere* -- and recording the resolve
-anyway would write cell depths straight over the hardware pixels the arm had just taken back.  The
-raster passes stay recorded, because the sample that ends the arm has to come from a real dispatch.
-`voxel_fallbacks` is refused ranges plus witness ranges now, broken out as `voxel_refused_ranges`,
-`voxel_witness_ranges` and `voxel_witness_armed`, and the two conditions that reach it carry two
-fixed note texts and two counts -- claims without colours, and no claims at all -- because 10.71 is
-about a report naming the condition it measured.  Those notes leave through the channel 10.71
-built: `renderer_notes` on the CLI frame reply and the fidelity line in the UI.  Last, the gate.
-`disclosure(renderer)` reads what a renderer said about the frame it last drew, and
-`assert_coverage_matches` scores the silhouette difference in both directions and, on a fixture
-whose expected loss is zero, asks for a fallback count *and* a note for any lost pixel at all.
-`MAX_COVERAGE_RATIO` and `MAX_CENTRE_MAD_LSB` are the two numbers 9.2 states and neither moved;
-what widened is the coverage of the defect, not the tolerance for losing it.
-
-**Evidence.**  `VoxelHeadOnLatticeTest` sweeps 6 blocks x 2 units x 3 face-on poses, 36 cases, and
-every one paints what hardware paints -- 0 pixels lost across the family.  Two cases then break it
-on purpose.  Severing the store, so `current == key` can never run in the publish pass, buys the
-frame's own account: `cells=2252`, `published=0`, `unclaimed=0`, armed after 3 frames with 2 of them
-drawn blind, `voxel_fallbacks=1`, and the armed frame painting every pixel the hardware path paints
-(1225, at this file's 480x300).  Taking the band out instead reproduces what was reported: 2 of the
-3 poses lose every pixel on their blind frame -- the sight line through the first cell's centre at
-`d=2.0` and the middle of the block at `d=1.0` -- and both return whole through the arm, while the
-third pose loses nothing with or without it.  That third pose is the reason the case is written as a
-sweep: the defect is pose specific, which is how it lived beside a green suite.  The scanner
-(`cache/probe_cluster_scan.py`, gitignored like every probe named here) ran over all four assets
-before the fix and after, both units, at the fitted camera and three head-on ones.  Neither run
-painted an empty compute frame for any representation and neither lost 75 percent of one, so L4-1 is
-recorded as **P2** for the shipped trees and stands only for the aligned-pose fixtures.  What the
-band moved is the head-on residue: asset A's worst undisclosed representation loss falls from 0.194
-(representation 1, 1835 hardware pixels against 1479) to 0.020 (representation 306) and C's from 0.011 to 0.007,
-while B (0.016) and D (0.007) hold their own worst representations.  At the fitted camera 542/1230,
-395/836, 270/636 and 71/164 representations differ from hardware by a pixel or two with no note, before and
-after alike, worst 0.005 -- silhouette edge rounding, not a rejected owner, and the band probe sees
-no dropped owners there.  Totals on this tree: `tests.test_render_voxel` 52 cases, the render and
-static modules 274, the CLI and format modules 371 with 7 skipped, and `tests/selftest.py --full`
-at 1081 cases with no failure in 116.67 s of its 120 s guard.
-
-**Not claimed.**  Five limits, all of them in the code as well as here.  The blind window is
-asserted, not removed: a witness reads the frame it copied one or two frames back, so the first
-frame of a new plan, camera or size is drawn with the defect and no report, and
-`test_an_unwritten_publish_names_itself_and_gives_the_frame_to_hardware` fails if that window ever
-disappears rather than pretending it has.  The witness is aggregate and per frame, not per representation:
-a frame that publishes *some* colour is not witnessed at all, so one representation of a dozen going blank
-while the others paint is invisible to it -- that residue is the fit-camera gap above, and it is
-caught by the gate at test time and by nothing at run time.  256 ulps is measured, not proved: it is
-128 times what this GPU does, and a driver that rounds worse is exactly what the witness exists for,
-so the band and the self-check are one answer rather than two.  `published` costs one atomic per
-publish workgroup and a witnessed frame costs a 16 byte copy plus an asynchronous map, which is why
-sampling is keyed to plan changes and not to frames.  And the P1 downgrade is a statement about
-these four assets at these four cameras on this machine; the fix and the gate are written so that a
-machine where it is wrong says so in the frame's own notes instead of painting nothing.
-
-**Numbering note.**  This is 10.74; the L4 label came from the task list, not from a section.  It
-extends 9.2's backend agreement by giving the compute path a way to admit it broke the agreement,
-and it uses 10.71's note channel and its rule about naming the condition measured.  Nothing in 10.66
-through 10.71 depends on this section, and the `Counters` layout change is internal to the two voxel
-shaders and the raster that reads their block.
-
-## 10.75 The eye is not the near plane, a tie is a race, and half a cell is not a brick's reach
-
-**The report.**  L5 arrived as six items with a constraint: the work stays in
-`worktrees/dev5` on `dev/5`, every other branch including `main` is off limits, nothing merges
-back.  Five of the six are not pixel defects -- on this machine every one of them measured zero
-pixels lost -- and all six are the same fault as 10.71's: a number, a comment, or a box that
-states something the code does not do.  What differs is how they were found.  10.71's came out of
-asking what a frame printed; these came out of reading the shader against its own Python mirror,
-line against line, which is the check that finds a count answering the wrong question.
-
-**Two planes, not one set measured twice.**  `boxes_cross_near` asks whether a box's nearest
-corner falls outside the projection's near plane.  `setup_voxel` declines on
-`dist_near = -(box_view.z + radius.z) <= 1.0e-6`, which is the distance from the *camera*, because
-the hull below it divides by that distance.  Those are two planes `near` apart on one axis and two
-thresholds, so the gap between them is a set difference and not a rounding margin -- the report
-insisted on that wording and it is the correct one.  Reaching the eye implies crossing the near
-plane, not the reverse: the eye set is the subset, and the difference is boxes that straddle the
-near plane while sitting wholly in front of the camera.  A box lying *entirely* inside that slab is
-culled by the frustum test before either count is taken, so the surviving case is the straddle --
-and a straddling box is rasterized.  It loses only the pixels whose hit lands nearer than the near
-plane, to the per pixel depth test, where the triangle pipeline clips the polygon and paints the
-remainder.  That is a coverage difference.  The counter published as `near_plane_ranges` answered
-neither question, in both directions, and the note attached to it claimed those ranges are
-"painted by the hardware path only", which contradicts two lines of the same tree:
-`voxel_fallback` is set when `job_for` answers `None`, and `_encode_draws` skips a voxel record once
-the compute pass took a job for it.  A range the shader declines has already lost its triangles, so
-it leaves the frame on both backends and the honest disclosure is that it leaves.  `eye_plane(view)`
-and `boxes_reach_eye(boxes, view)` mirror the shader's plane and its un-normalised constant exactly,
-`select()` takes the view and reports `near_plane_ranges`/`near_plane_voxels` beside
-`eye_ranges`/`eye_voxels`, and each pair reads `None` when its own plane test could not run -- no
-planes, no view, a view with no depth axis -- rather than the `0` that would read as "nothing
-reached it" (10.71).  A companion `eye_measured` flag was dropped for that reason: the number
-already says it, and a second field invites a reader to trust the one.  A frame with the
-camera inside a representation reads
-`hardware=28152 compute=28152 lost=0 eye_ranges=2 eye_voxels=5`; the same fixture with the eye half
-a near plane in front of the drawn hull reads `near_plane_ranges=2 eye_ranges=0` with no pixels
-either way lost.  Both backends agreed before this change and after it.  What changed is that the
-number next to them means what the shader does.
-
-**The tie was a plain store.**  Eleven of the twelve cell accesses in `raster_walk` are atomic.
-`else if (current == key)` published with `Colors[idx] = painted`.  The key carries depth and no
-box index, so *every* box at one quantized depth matches the cell and writes the pixel: two threads
-of one dispatch, one location, two plain stores, which WGSL calls a data race with undefined
-behaviour rather than a harmless last writer wins.  The comment above the function said the publish
-half "needs no atomic of its own" and did not count that branch, and a barrier is no help either --
-the race is between the writers, not across the boundary.  `atomicStore(&Colors[idx], painted)` now,
-with `@group(4) @binding(1)` declared `array<atomic<u32>>`.  `voxel_resolve.wgsl` still reads the
-same memory as a plain `array<u32>`, which is legal only because the two views never share a usage
-scope; that sentence used to live in one module and now lives in both, because a reader of the
-resolve alone would otherwise take the mismatch for a bug.  Witness: two coincident boxes -- 2
-voxels in 1 workgroup, so the race is intra-workgroup and there is no barrier to blame -- paint
-`hardware=30276 compute=30276 lost=0 interior=0 mad=0.00 LSB`.  The interior count is the shape
-that matters: a cell left with a depth and no colour resolves to nothing, so damage shows up as a
-hole *inside* a silhouette.  A machine that shows no hole is not evidence the store was legal, so
-the gate that forbids the plain form is on the source text.
-
-**What one pass may not claim.**  The claim dispatches and the publish dispatches sit in one
-compute pass, and two comments said the dispatch boundary orders them "absolutely", in the same
-breath as "the ordering the one pass design could not get".  WebGPU puts visibility at pass
-boundaries; two dispatches inside one pass are ordered by the implementation.  The upstream record
-has an issue opened in January 2026 and closed in March by a pull request about precisely this
-shape -- a same-pass dispatch pair judged ordered because the buffer usage had not changed, and the
-barrier skipped -- and `wgpu==0.33.0` is pinned here without anyone having shown which side of that
-fix it sits on.  The part of the item that is not in question is done: the wording states a
-dependence, names the failure shape the dependence protects against, points at the local gate, and
-says the gate is not portable evidence given that the tearing acceptance already tolerates five per
-cent of a silhouette and 12 LSB.  Moving publish into its own compute pass is written as the fix
-rather than being taken: `wgpu` charges about four microseconds per dispatch record, and whether
-that is affordable is the same ledger L4's dispatch-count root cause has to close.
-
-**`all()` against `any()`, measured.**  The reject is `if (all(half <= vec3<f32>(0.0)))` and its
-mirror test pinned the source text under a failure message claiming the opposite of the contract:
-"a box with no extent is being inflated instead of painted nothing", filed at a time when nothing
-was being inflated.  The message is fixed and the choice is now behavioural.  `box_template()`'s
-eight signs and twelve triangles are put through the same corner scaling the mesh path uses and the
-triangle areas answer it: 12 paintable triangles for a cube, 4 for a sheet with one collapsed axis,
-0 for a line with two.  `all` accepts both flat classes, `any` refuses both.  So `all` keeps a box
-the mesh cannot paint and `any` would decline a box the mesh paints -- neither spelling is the
-mesh's rule, and the shipped one is the one that keeps a paintable flat box paintable, which is
-also what a347f3b chose rejection over flooring for.  The class `all` diverges on is unreachable
-through the API today: `render/voxel.py` refuses a brick with a non-positive extent on any axis and
-a cell carries the same length on all three.  A second case measures that unreachability instead of
-asserting it, so an asset that ever makes the class reachable fails here rather than silently.
-
-**The doc line, and the margin it was spent on.**  10.67 says `setup_voxel` clamps the record's
-extent with `let half = max(v.extent.xyz, vec3<f32>(1.0e-6));`.  The code refuses; the sentence is
-corrected in place and says what it used to claim.  Re-measured per representation over four shipped
-assets while the cull was being read: the worst over-reach of the drawn boxes past the centre span
-is 0.5000 cell against an inflation of exactly 0.5 cell, and a few representations come back a hair above
-0.5 in float32 at the asset's own ULP scale.  That is 10.67's own "the union of the brick boxes is
-the union of the cells they wrap" stated as a margin instead of as a box: the half cell is exactly
-enough at cell granularity and carries no slack.  A margin of zero deserves to be named where it is
-spent, so `voxel_cull_bounds` says so on the line that spends it, and buys no epsilon nobody
-measured.
-
-**A brick is wider than half a cell.**  `voxel_cull_bounds` could not see `brick_extent`.  Its
-margin is `voxel_size / 2`, which is exactly a cell's reach and nothing like a brick's: the half
-range of a brick is `brick_extent * voxel_size / 2` per axis.  10.67's per-representation measurement came
-back 0.0000 over-reach because representation 1 of the shipped assets fills its lattice -- every
-`brick_counts` entry is 64 -- which is a property of the bake, and the report's own objection that
-the sign of that measurement was taken the wrong way is fair: no number about a bake bounds a rule
-about a box.  The construction instead: one occupied cell at offset `(3, 3, 3)` of a four wide
-brick, pitch 0.1, puts the centre at 0.35, the drawn box at `[0.0, 0.4]`, and the cull box at
-`[0.30, 0.40]` -- three cells short on the low side, measured as `cull box short of the drawn box
-by 3.00 cells`.  Aimed a four degree cone at the low part of that brick, the two answers differ
-completely: with the drawn hull the representation enters the raster and paints 144,000 pixels, with the
-half cell margin it is culled and paints 0.  `GpuGeometry` therefore carries `box_bounds`, the hull
-of the centre and extent lanes read back off the packed records at upload with the same finiteness
-gate the records get, `_Draw` copies it beside `voxel_unit`, and the cull prefers it.  A brick draw
-with no hull still takes the old margin and now says so -- `voxel cull fell back to a half cell
-margin on a brick draw ...`, fixed text, into `fidelity_notes()["runtime"]`, which the CLI frame
-reply carries and the status line counts.  Measured per granularity rather than once: at cell
-granularity the drawn hull and the inflated centre box are the same box, which the same case
-asserts, so the shipped zero over-reach is confirmed as an assembly effect and not as evidence that
-the rule was right.
-
-**The lattice stepped the same axis twice.**  `grid_lines` took `near_axis, far_axis = perp` out of
-a fixed pair, so its three directions walked y, x and x: Z was never thinned and the docstring
-described a cycle the code did not do.  Planes were counted `max(2, round(extent / pitch) + 1)`,
-which overshoots a box whose span is not a whole number of pitches -- 0.200 of a box, measured as
-0.5 of a pitch in three directions -- and 10.71's `min(1.0, ...)` clamp, deleted in this batch,
-was treating that symptom.  Restoring the clamp is not the fix: with planes laid out from the low
-face at whole pitches, a clamped count pushes the last face onto `hi` and makes the spacing uneven,
-so the count and the layout had to change together.  Planes are now counted by flooring the span
-with a trust floor of eight float32 epsilons of the box's own coordinates over the pitch, capped at
-a quarter of a pitch, so a remainder that small is storage error rather than a fact about the asset
-and a whole-pitch box is never called ragged by 4e-7.  Directions cycle `(d+1)%3, (d+2)%3`, so each
-of the three steps a different axis exactly once, and a pitch that does not tile the box is
-reported -- `voxel_grid_hint: %d axes whose pitch does not tile the box, remainder up to %.3f of a
-pitch on axis %s` -- through the overlay lane of the same fidelity list.  No line leaves the box
-now: pitch 0.7 on a box of half width 1 keeps every coordinate inside it, lattice gaps equal the
-pitch, and three axes report a remainder between 0.5 and 1.0.  Three exactly tiling boxes report
-none.  The real asset is undisturbed: 48 voxel draws across 24 pitch kinds from 0.0091 to 0.1412,
-`voxel_grid_hint` 8415 px, all layers 19760 px, and a rebuild-every-frame cost of 5.84 ms.
-
-**Evidence.**  The fourteen new cases cost 2.46 s.  `tests/selftest.py` answers 1085 pass, 0 fail,
-0 error, 7 skip (0 blocked) in 88.50 s of a raised 240 s budget, load witness 1.27x at the start and
-1.38x at the end, both inside the 1.60 quiet band; the repeat run answered the same 1085 in 83.99 s
-with its start sample at 1.80x and its end sample at 1.41x, so the machine was louder when that one
-began and quieter when it ended.  `test_render_voxel` (60) and `test_render_debug` (50) together run
-110 cases in 3.7 s.  Two earlier runs on a machine that got busier mid suite came
-back with five and two failures, and every one of them was a wall clock gate on a module this change
-does not reach -- `test_core_format.HierarchyProjectionAssetTest.test_fifty_cache_hits_stay_below_one_build`,
-`test_ui_app.TestAsyncLoad.test_the_event_loop_keeps_answering_through_a_long_load` and
-`test_ui_docks.TestFirstFrameAfterClose.test_closing_the_viewport_itself_leaves_nothing_owing_a_frame`,
-which pass together in 0.909 s on an idle process.  `tools/check_ascii.py` is clean over 85 files and
-`tools/check_py310.py` over 71.  Nothing moved in the channels this report did not accuse: the five
-attribute channels still agree at `xor=1` over roughly 7,324 pixels, 0.01 per cent of the union, with
-worst difference 1.00 LSB and a frame between 1.8 and 3.0 ms, and the head-on-face pose still reads
-`hardware=4660 compute=4660 lost=0 mad=0.00 LSB`.  The default tier's own 50 s guard was exceeded by
-this machine before these cases existed -- 10.67 reports 69.46 s for the same tree on the same kind
-of run -- and 2.46 s of 88.50 s is not what puts it there.
-
-**The gate.**  `VoxelComputeLogicTest` gained `test_the_near_plane_and_the_eye_plane_are_two_different_sets`,
-which measures three witness boxes with both functions and requires the near-only box to be the whole
-difference and the eye set to be a subset; `test_the_eye_count_needs_the_view_it_was_measured_with`,
-which walks the unusable-view door and checks the row comes back un-normalised because normalising it
-would move the shader's threshold; `test_select_reports_the_two_declines_apart`, which reads four
-counters and the note off a stand-in raster and asserts the old hardware phrase is absent;
-`test_the_colour_publish_is_atomic_on_the_branch_where_it_can_race` and
-`test_the_resolve_reads_the_atomic_cells_as_plain_after_a_pass_boundary`, both on shader text;
-`test_the_zero_extent_reject_and_the_expansion_are_measured_not_argued` and
-`test_both_divergent_extent_classes_are_unreachable_from_a_geometry`.  `VoxelComputePixelTest` gained
-`test_two_coincident_boxes_leave_no_hole_in_the_cell_colour`, `test_a_camera_inside_a_representation_declines_every_box_and_says_so`
-and `test_a_box_across_the_near_plane_is_rasterized_by_the_compute_pass`; the last two shoot both
-backends in one pose and attribute every lost pixel to the interior or the edge of the silhouette.
-`VoxelGranularityTest.test_a_brick_past_the_half_cell_margin_stays_in_the_frame` is the cull case and
-measures both granularities in one run.  `OverlayGeometryTest` gained
-`test_the_three_directions_step_three_different_axes`, which regroups the drawn segments by the single
-axis each one steps and requires `[0, 1, 2]`, and `test_a_box_that_is_not_whole_pitches_stays_inside_itself`
-with `test_a_whole_box_reports_no_remainder` on either side of the ragged report.  One existing pin
-changed wording rather than meaning: the zero-extent mirror test now points at the behavioural case
-instead of restating its own guess.
-
-**Not claimed.**  The one-pass encoding still depends on the dispatch boundary, and nothing in this
-ruling proves that dependency holds on a second backend; the fix is a separate pass and it is
-unwritten because its cost belongs to L4.  The eye count is taken on the world hull of a whole
-material range, so it never under-reports at range level and is free to over-report -- an empty corner
-of a hull reaches a plane no voxel inside it does -- and the shader's own decline is per voxel.
-`box_bounds` is computed at upload, so a geometry mutated after its entry was built keeps a stale hull
-until the draw signature changes; the test forces that with `set_items([])` rather than trusting it.
-`voxel_grid_hint` still draws the cell lattice under a brick picture, which 10.67 chose and this
-change leaves alone.  The ragged note says the pitch does not tile the box, not which of the two is
-wrong, and a pitch far smaller than a representation's offset cannot resolve its own lattice at all -- below
-the trust floor the function declines to call it ragged.  No pixel difference was expected from any
-of these six items and none was found: the frame was already the frame.  What was wrong was the
-count beside it, the atomicity of one store, four sentences about ordering, one line of 10.67, the box
-a cull read, and the axis a lattice stepped.
-
-## 10.76 A number JSON has no name for is refused at the argument, never written to the wire
-
-**The report.**  The user handed over a three item batch, L6, holding `atreeviewer/cli/protocol.py`,
-the camera numeric arguments in the controller and the CLI protocol compliance tests as one
-lane's exclusive surface, with the work confined to `worktrees/dev6` and `main` off limits.
-L6-1 said an empty session could be poisoned through its own camera verb because
-`HeadlessController.drive_camera` turned the arguments it was handed with a bare
-``float(arg)``, and that the review had graded it P1 twice and P2 by majority.  L6-2 said
-`protocol.envelope` serialized with ``json.dumps`` and never passed
-``allow_nan=False``, so a reply could hold the bare word ``NaN``, which the documented consumers
-of section 6 cannot parse -- graded P2 because it takes an explicit feeding, with dev4's P1 on
-record and the batch's own instruction that a fix priority does not follow a grade.  L6-3 was
-not a defect but an absence: section 6 promises exactly one JSON object per line, and no test
-anywhere had ever read a reply as a strict reader reads one.  The batch asked for the two doors
-to close together -- a refused argument and a serializer that cannot write the word -- and for
-the rule to be stated where the promise is already made, next to the envelope.
-
-**What came out.**  `float()` spells a number out of words a user can type, and the orbit
-camera adds what it is given.  The review measured `camera orbit nan 0` answering `ok:true` with
-`eye: [NaN, NaN, NaN]`; on this tree the same line reached the same state, and two consequences
-were wider than the report.  `camera_state()` is composed into more than the camera reply --
-`render` and `stats` carry it too (contract 9.1.2) -- so the poison left through verbs nobody
-had flagged.  And the brief's way out was not one: `camera fit` reframes `target` and
-`distance` and leaves `yaw` alone, measured here as `ok:true` with a new distance of 17.903 and
-`yaw` still `nan`, while a second `load` -- which reaches `_reset_camera` at
-`atreeviewer/cli/controller.py:744` -- restored the default 0.75.  One accepted argument
-therefore lasted until the session was rebuilt.  The report's own comparison is the shape of
-the bug: `_focus_camera` has refused non-finite box corners since 10.36, so the rule existed as
-a per verb habit, and the three movers that needed it most were the three without it.
-`wait nan` was the same hole in a different verb: `limit <= 0.0` is false for a NaN, so the
-guard at `atreeviewer/cli/controller.py:689` let it through, `started + limit` made the polling
-loop's condition unreachable, and a load still running was reported as *"still running after
-nan s"* -- a number in prose that stands for no duration.  On the wire side the serializer was
-the second half of the same sentence: with the default ``allow_nan``, ``json.dumps`` writes
-`NaN` and `Infinity` for exactly these values, and dev3's measurement of `camera zoom inf`
-showed the word arriving in the line itself.
-
-**What went in.**  Two doors and a net, in that order.
-
-*The argument door* is in the grammar, because the grammar is what the user typed into.
-`protocol.finite_float(text, what)` converts and refuses, naming both the argument and the text
-it rejected; `protocol.Command.float_at` now routes every single numeric
-argument through it, which is what closes `wait` and `material <i> alpha_clip <value>` as a
-side effect of the door rather than of a per verb patch.  `Command.tail_floats` is new for
-the one verb that takes a tail of numbers after an action word, and it keeps the legacy message
-for a token that is not a number at all (`must be numbers`) while adding `must be finite` for
-the three words that are.  `NON_FINITE_SPELLINGS` names them in one place, for the help text, the
-tests and this section.
-
-*The number door* is inside `HeadlessController.drive_camera`, after the frame guard
-`test_the_camera_door_takes_the_frame_guard_as_ruling_10_39_orders` pins as its first statement,
-and it checks numbers rather than text.  It has to be there and not only at the dispatch site,
-because the UI does not pass `execute`: `atreeviewer/ui/viewport_tab.py:2266` hands the facade
-`[float(v) for v in values]` straight from a drag, a key or a flight,
-`atreeviewer/ui/viewport_tab.py:2242` and `:2292` call it the same way, and
-`atreeviewer/ui/facade.py:1618` and `:2840` forward to the controller without ever consulting the
-grammar.  A rule enforced only on typed text would have left that route open.  `_focus_camera`
-keeps its own copy of the check as the second door for its direct callers, which is the shape
-10.36 left and this ruling does not undo.
-
-*The net* is on the envelope, because a value can arrive from somewhere this lane does not gate:
-`_dumps` serializes with ``allow_nan=False``, and `protocol.envelope` turns
-the resulting `ValueError` into a reply instead of a crash -- the offending floats are dropped to
-`null`, `ok` goes false, and `err` names up to `NON_FINITE_FIELD_LIMIT` fields by path, counting
-the rest.  Measured on a session whose material table was set behind the doors:
-`reply carries 2 number(s) JSON cannot represent: data.value, data.params.normal_strength`, and
-with `camera.yaw` set directly, `stats` answers `reply carries 4 number(s) JSON cannot represent:
-data.camera.yaw, data.camera.eye[0], data.camera.eye[1], data.camera.eye[2]`.  `ms` is handled the
-same way, since it is the envelope's other number and it arrives from a measurement: an
-unmeasurable duration is written as `null` and named, and `parse_envelope` still refuses to read
-`null` back as a timing.  Dropping the value is half the fix only; this is 10.71's rule applied to
-the envelope itself -- a number that cannot be stated is reported as unstated rather than rounded
-into a number that can.
-
-The rule is written where a reader meets it: `protocol.py`'s module docstring, `NUMBER_RULE` as
-the last line of `help_text()` and in `test_the_grammar_lists_the_new_verbs`, the camera line of
-`COMMANDS`, the grammar block and the envelope paragraph of contract section 6 above, and README's
-`### Reply envelope` section.
-
-**The gate.**  The strictness half is placed in the shared runner rather than in this lane's
-files, so it cannot be skipped by a suite nobody thought to update: `harness.strict_reply_loads`
-decodes with `parse_constant=refuse_constant`, and `tests.harness.CliProcess.send` -- the one
-door every CLI child conversation in the whole suite passes through -- now refuses any reply
-carrying `NaN` or `Infinity` as a `HarnessError` and records the raw line in
-`CliProcess.exchanges` for byte level audits.  Nine named cases carry the rest.
-`NumberProtocolTest` (six cases, all in process) checks the net against each poison value and
-against a payload that keeps its finite siblings, checks that a non-finite `ms` is refused rather
-than raised, checks that `protocol.parse_envelope` and
-`harness.strict_reply_loads` cannot drift apart on one lenient line, checks that every spelling
-in `NON_FINITE_SPELLINGS` is refused for every numeric form the grammar has while `-2 1.5` and
-`wait 2.5` still pass, checks a session poisoned behind the doors, and checks that the help text,
-the camera doc, section 6 and README all say the rule.
-`GrammarErrorTest.test_every_line_this_conversation_wrote_is_strict_json` audits the raw bytes of
-every reply a pooled child wrote, successes and refusals alike, and `GrammarErrorTest` gained
-seven pinned lines for the five camera forms and the two `wait` ones.
+`tight` 数的是这种砖：存储的 `block_max` 在每根轴上都等于 `max(offset) + 1`，所
+以文件给出的范围就是砖内单元的紧致包围范围。 两个资产逐轴的松弛都是
+`[0, 0, 0]`。 在这个范围之内，空置本身就是重点：D 的平均砖盒子容纳 28.33 个单
+元，实际占据的只有 5.72 个。 盒子体积除以已占据单元，D 上是 4.96，A 上是 4.89 --
+尽管 D 有 6,503 块砖、A 有 65,115 块砖恰好填满自己的盒子。 范围是咬合而不是铺
+砌：原点落在 4 晶格上的比例，D 上只占 8.21 per cent，A 上只占 7.36。 而 D 的表示
+1 里，4,193 块砖有 1,746 对的存储盒子互相重叠，共 12,829 个单元。 半球折叠也不
+是装饰：D 的 34,853 块里有 19 块、A 的 299,451 块里有 348 块，轴均值若不先折叠直
+接算就会低于 0.05，折过之后就一块也没有了。
+
+在已退役烘焙的绘制帧上，D 的表示 1，480x300，相机贴合 ：579 个单元变成 122 块
+砖，轮廓从 5,083 个覆盖像素长到 7,670 个 -- 砖画面把单元画面包在外面，这就是不收
+缩的盒子带来的效果。 两幅画面的并集里，有 33.73 per cent 只出现在其中一幅上；两
+幅都画到的像素上，中位绝对差是 0.00 LSB。 砖粒度下，硬件与计算的一致度是并集的
+0.00 per cent、2,990 个共享像素上的 0.00 LSB，所以 `extent` 通道并没有往世界里放
+进第二个答案：计算路径拿记录自身的 `extent` 逐轴跑 slab 测试，硬件路径则光栅化同
+样的八个角。
+
+`tests/selftest.py` 给出 1018 pass, 0 fail, 0 error, 7 skip（0 blocked），用时
+69.46 s，预算 150 s。 负载见证读数开场 1.57x、收尾 1.36x，都在 1.60 安静区间之
+内。 对照 10.66 报告的 1002，新增用例的分布是：十四个用例进入
+`test_render_voxel.VoxelGranularityTest`，一个进入
+`test_cli_end_to_end.NewVerbTest`，一个进入
+`test_ui_docks.TestHudControlAlignment`，菜单与语法表各多一个分组。 同一代码库的
+一次运行报回 1017 pass、1 fail，失败的是
+`test_core_format.HierarchyProjectionAssetTest.test_fifty_cache_hits_stay_below_one_build`
+：它量到缓存命中 2.19 ms，一次构建却只有 1.38 ms -- 这是一道卡实际耗时
+（wall-clock）的门禁，被测模块本次改动触及不到。 这个用例单跑以 0.078 s 通过，在
+那次运行的前后也都通过。 `tools/check_ascii.py` 在 85 个文件上干净，
+`tools/check_py310.py` 在 71 个上干净。
+
+**基线，外加两条并非在这里移动的。** 比较由 `cache/baseline_diff.py` 跑，这个脚
+本和探针一样是草稿。 `tools/visual_acceptance.py --allow-offscreen` 绘制 60
+shots、0 failed、0 blocked、0 steps missing，两次运行分别用时 56.7 s 与 57.3 s，
+上限 180 s。 五条存档基线里重录了三条，因为角卡就在它们的画面里：
+`01_empty_viewport`、`02_viewport_after_load` 与
+`03_selection_single_viewport`，现在的比对值是 0.0056、0.000 与 0.000。 另两条按
+原样保留、没有重录，比对仍然失败，读数是 0.3355 与 0.6971。 而这两条失败，在一个
+停在 346fa5d 的独立 worktree 上 -- 那个 worktree 完全不含本次改动 -- 也都能复
+现。 该工作树的 `02_hierarchy_outliner` 截图与当前代码库逐像素相同，整个画面没有
+一个像素超出 8 LSB。 而这张截图与存档的差别，落在六行两列的文本上，x 123-245 与
+x 772-816；那处的对齐只要挪动一像素，结果只会更糟（2.335 到 4.903）。 所以差别的
+来源是字形光栅化，而那块面板根本在本次改动触及不到的地方。 该 worktree 上
+`09_material_editor` 的截图连自己的尺寸都复现不了：一次 HEAD 运行是 669x1239，下
+一次是 798x1239，而存档宽 767x1239。 这件事值得控制器在本裁定之外单独关注，因为
+10.66 记过这样一件事：五条存档在那个提交上全部为 0.000，而那个提交如今对照
+`03_selection_single_viewport` 自己的存档，报出的却是 1.485。 这组存档描述的范
+围，比承载它的代码库更窄。 那两条在这里没有重录，因为用一张谁都复现不了的画面写
+出的基线，就是一道凭运气通过的门禁。
+
+**门禁。** 这个类就是 `test_render_voxel.VoxelGranularityTest`。
+`test_brick_boxes_are_the_range_the_file_stored` 要求盒子的中心与半长取自存储的
+`origin` 与 `block_max`，而不是拟合出来的范围。
+`test_the_fixture_declares_the_range_the_offsets_imply` 让 fixture 逐砖自评：用
+`np.rint` 恢复整数偏移，免得为一个空差容忍度争论。
+`test_a_representation_without_brick_rows_refuses_the_brick_unit` 要求在拒绝时点
+出这个表示的名字，并说出 `no brick rows`，而不是凭空造一个 `4x4x4`。
+`test_an_axis_mean_folds_onto_one_hemisphere` 把五个单元折到两块砖上：一块是一对
+`+Y` 与 `-Y`，作为向量互相抵消，折叠后回答 `[0, 1, 0]`；另一块是 `+X, -X, +Z`，
+回答 `[2, 0, 1]` 的单位向量。 对照组把抵消的那对放在 `X` 上，要求长度始终高于
+0.9，且折叠后的每一行都是单位向量。
+`test_the_brick_record_carries_its_own_half_extent` 与
+`test_the_shader_struct_mirrors_the_record_lane` 守住 ABI`:24`:27 通道是盒子，
+WGSL 结构体里写作 `extent`。
+`test_the_brick_picture_keeps_one_material_range_per_brick` 要求每一段 run 恰好
+一个盒子那么长。
+`test_the_brick_picture_holds_fewer_boxes_than_the_cell_picture` 与
+`test_the_cell_picture_is_untouched_by_the_switch` 守住开关的两个方向。
+`test_the_cache_holds_both_units_of_one_representation` 测量这个键。
+`test_the_brick_picture_paints_on_both_backends` 就是那个像素用例。
+`NewVerbTest.test_voxel_granularity_switch` 点名拒绝 `bricks`，也拒绝一个单个动
+词，要求回复里有 `offered` 与 `default`，并把上传的顶点数当作画面按所选单位构建
+的证据。
+`TestHudControlAlignment.test_the_granularity_row_sits_above_the_layer_button`
+锁定这一行的位置与两个显示标签，也锁定这一行和 layers 按钮共享的列、宽与高。 四
+条控制行现在都要检查是否起始于同一个标签列。
+
+**未作论断之处。** 砖块画面并不是把空间划分成块。范围互相咬合，所以两块砖可以画
+同一个单元，用户选定的“不收缩”规则接受这一点；这里没有任何东西处理重叠，而想要互
+不相交盒子的查看器必须收缩它们，这条路已经回绝。聚合取均值，所以一块砖里若有两片
+叶子指向相反，砖就给两者画同一个方向 -- 折叠让这个方向有定义，而不是让它正确。开
+关不改变绘制哪些表示，也不改变任何 LOD 选择，砖块画面更不会因此更便宜：D 的表示
+1 上传的盒子少 4.8x，覆盖的像素却多 1.5x，而探针里的帧时间是冷构建数字，不构成对
+成本的论断。`voxel_grid_hint` 在砖块画面下仍显示单元晶格，这是刻意保留的。砖块各
+列与 `positions` 读自同一个 `brick_fields` 调用，所以文件若存了超出掩码的
+`block_max`，就会画出超出单元的盒子；上面那个紧致性是拿两个资产量出来的结果，不
+是写给读者的保证。`02_hierarchy_outliner` 与 `09_material_editor` 依旧输给各自的
+存档，而本裁定说不清其中的原因。
+## 10.68 分割与读回收进同一次调用，面板不再取决于测量时机
+
+**报告了什么，不是什么。** 10.67 收尾时留下两个解释不了的档案：材质编辑器的抓取
+在同一代码库上跑了三次，报回 767、669 与 581 宽，而档案是 767 宽；位于 `346fa5d`
+的一个独立 worktree -- 其中并无本次变更 -- 也做了同样的事。所以漂移不是合并冲
+突，不是资产，也不是机器繁忙，而是代码。`cache/flap_probe.py`（临时脚本、未跟
+踪，与 10.67 的探针一样）指出了位置：`MainWindow.add_tab("material")` 返回时那一
+对停在 **637/637** -- 均等分割 -- 而 600 ms 的事件循环走完，同一对读出 803/471。
+布局要到某个无人命名的时刻才定下比例，所以在中途做的任何测量 -- 一次快照、一次菜
+单切换、一份像素档案 -- 读到的都是已经定下、却还没有生效的几何。
+
+**这次请求由激活动作包夹。** `resizeDocks` 依据当前*已激活*的几何重新分配，而一
+刻前做出的分割要等到有东西来索取才激活，所以紧跟分割发出的那次请求，瞄准的还是分
+割之前的几何。`_balance` 现在依次激活、请求、再激活，然后读回尺寸；只要读回值与
+请求值相差超过 `BALANCE_SLACK_PX = 3`，就再走一遍，至多 `BALANCE_PASSES = 4`
+次，二者一致的那一刻立刻返回。窗口宽 1280 时，`_frame_shares` 请求
+`[806, 474]`，各 dock 报回 `[803, 471]` -- 这三个像素是把手与重新分配的差额 --
+而这是*发出请求的调用*内部的几何，不是调用结束 600 ms 之后的几何。已经一致的那一
+遍通过就是空操作，这是下文的尾部重放能安全运行不止一次的唯一理由。
+
+**嵌套的一对划分自己的跨度。** 仅时间就让窗口更糟，而测量正是这一半存在的原因。
+`split_h` 里，右侧区域持有一条水平链，链上是两个面板，而 `_balance` 向它们索要
+`self._window.width()` 的均等份额 -- 471 宽的列里每只要 640。请求一旦真正生效而
+不是还停留在待处理的队列里，这次越界的索要就把框架从 803 压到 **49 px**。Qt 本身
+没有任何变化：旧代码只是从未把安排给它的动作做完，所以缺陷一直都在，读出来却总是
+容差足够宽。`_group_side` 现在把这组实际拥有的尺寸交给 `sizes`，只有还没测到过任
+何东西时才回退到窗口。
+
+**过去一次缩放会把布局一并带走。** Qt 按各 dock 恰好占有的宽度等比缩放，所以验收
+工具自己的 step 01 -- 从 1280x800 缩到空缩放那一对再回来 -- 在 `346fa5d` 上把这
+一对留在 **637/637**。这是门禁无法自洽的第二半：一次兜底通过会不会恰好落在那次缩
+放之后，全看时序。`DockManager` 现在过滤宿主窗口的 `Resize`，以 `SETTLE_MS` 去抖
+动，再用 `_rebalance` 重放记录下的请求；后者**反向**遍历 `_balance_targets`，因
+为构建期间各头部最后才平衡：框架先取走自己在窗口中的份额，嵌套的组只划分剩下的那
+一列。1280 -> 900 -> 1280 现在返回 803/471。
+
+**一次重放，而不是每一对一次通过。** 每次 `_balance` 都记下自己要平衡的目标，并
+重启一个共享的定时器，所以延迟执行的那一遍通过只能产生顺序正确的布局。这一点很关
+键：若按每一对分别延迟，一次嵌套重放可能插在外层一对取走窗口份额之前，即便有了上
+文的两个修复，逐次运行的漂移仍会出现。经过本次修复，漂移不再出现。
+
+**证据。** `cache/seq_probe.py`（临时脚本）走了一遍验收序列 -- 显示、加载 D 档、
+三次窗口缩放、全部四种模式、确保材质标签存在、把它提到前台、确保画布。在
+`346fa5d` 上，缩放往返结束在 637/637，`split_h` 排成 397/436/435；当前代码库的往
+返结束在 803/471，`split_h` 排成 516/436/316，编辑器升到前台的那一刻，就回到这一
+列的 471。在不同进程里重复，每一步都是同一个数字。门禁：三次运行各带六个忙循环，
+加一次空闲运行，写出的抓取完全相同 -- 编辑器 565x1239、大纲视图 828x1174、视口
+1411x1239 -- 60 次拍摄，0 失败，0 项检查失败；两次额外的*比较*加载运行报回 5 项
+比较，0 项漂移，退出码 0。`LAYOUT_VERSION` 从 4 -> 5，因为 `persist()` 在
+`apply_layout_mode` 的末尾运行，在此之前写下的每个状态，记下的都是布局尚未离开的
+均等分割；默认布局现在已不再从均等分割开始，所以 `restore()` 会丢弃这种几何，而
+不是应用。
+
+**本裁定移动的基线。** 五个档案里有四个按旧行为裁剪过，现已重新录制，取自一个可
+见桌面的会话 -- 这次运行的清单写着 `platform_name windows`、
+`visible_desktop true`、一块屏幕 `device_pixel_ratio 1.75` -- 这正是 10.23 对档
+案要求的条件；一次 `--allow-offscreen` 运行仍然不签署任何东西。数字是：
+`02_hierarchy_outliner` 830 -> 828、`02_viewport_after_load` 1409 -> 1411、
+`03_selection_single_viewport` 1409 -> 1411 -- 每个差两个像素，也就是框架的把
+手，这一对现在留住把手而不再吃进去 -- 以及 `09_material_editor` 767 -> 565，那是
+202 px 的一个档案，在收敛中途截下，落在 step 09 运行的 `split_h` 布局里。
+`01_empty_viewport` 以 0.000 比较，像素没有移动，所以从 HEAD 恢复，而不是经
+`--update-baseline` 保留下来。10.67 结尾那句 -- 那两个失败并不属于它的档案 -- 在
+这里归属明确了。
+
+**门禁。**
+`test_ui_docks.TestDockManager.test_the_frame_share_is_on_screen_when_the_ask_returns`
+锁定两半：中间不经过任何事件循环时，读回值与请求值相差不超过
+`BALANCE_SLACK_PX`，尾部重放也不会挪动它。它能切实拦住问题 -- 把
+`_activate_layout` 削减为空操作后，同一个 fixture 对着请求值 `[806, 474]` 读出
+`[1042, 237]`。 `test_the_default_arrangement_puts_the_tree_beside_the_viewport`
+保留原有的实际时间等待，但注释现在讲明了它的用途：fixture 在加载构建好布局*之
+后*才缩放窗口，所以份额必须按新尺寸重新索要。
+`test_persist_stamps_the_layout_version` 负责这次递增。
+
+**未作论断。** 三个 dock 的一行，不是对两个 dock 的保证。`_frame_shares` 索要的
+对象仍然是*头部*那一对，所以一行里的第三个 dock 交由 Qt 的重新分配安放。1280 下
+的 516/436/316 把一个成员压到 `MIN_COLUMN_W` 之下，那是针对*列*的下限（10.44），
+不针对列里的每个成员；对应这一论断的 step 02 检查，跑在默认布局里。先拖分隔器、
+再缩放窗口的使用者，会拿回这些份额：布局的安排高于拖动，与 10.44 恢复几何时的选
+择相同。只有拖动留得住，因为只有一次窗口缩放会触发重放。而重放是去抖动的，并没有
+并入缩放：拖动途中的几何，仍是 Qt 按比例估出来的结果。这是设计使然：换作另一种做
+法，用户每拖动一个像素，分割就得移动两次。
+## 10.69 报告不是命令，空会话只陈述状态行，不在槽里抛异常
+
+**使用者看到什么。** 启动之后、还没有加载任何资产时，窗口在日常使用中就会打印出
+一段回溯：`MainWindow._on_status_message_expired` -> `_update_status` ->
+`controller.node_ids` -> `node_count` -> `require_resource` ->
+`CommandError: no asset loaded, run 'load <path>' first`。紧接着，状态条留下了刚
+刚过期的那条注记，会话行再也没有回来 -- 本该恢复会话行的那个处理函数，做了与自己
+名字相反的事。
+
+**哪个变更该负责。** 有两个，而且性质不同。`555654e`（`dock/visible` 那条裁定）
+把 `status.messageChanged` 接到 `_on_status_message_expired`，从此只要一条限时注
+记到期，哪怕没人在问，`_update_status` 也会跑起来，这是头一回。这次接线就是触发
+者，也解释了这份报告为什么现在才到，而不是在写下这次调用的 `059b1b3` 时就到。这
+个调用本身 -- 对 `node_ids` 调用 `len(getter())` -- 才是缺陷：`node_ids` 是一个
+节点动词，而按契约，节点动词会拒绝空会话。测试套件从没见过这个缺陷，因为
+`FakeController.stats()` 会给出 `"nodes"`（`facade.py:2976`），那条回退行在每个
+UI 用例里都走不到；产品的 `HeadlessController.stats()` 却没有这个键
+（`controller.py:4443`），所以在已发布的窗口里，回退行是唯一走得通的路。现在有一
+条断言锁定这种不对称，而不是指望它自己不变：
+`assertNotIn("nodes", self.controller.stats())`。
+
+**这个入口早已建好。** `5ac60c9` 加入了 `draw_state()`（`controller.py:1921`），
+文档把它写成"行切换据此绘制、状态行据此读取的那个状态"，返回值是
+`self.node_count() if self.resource is not None else 0`。`draw_state()` 陈述一个
+已发布的计数，不可能拒绝，可是没有任何代码去读它：状态行反倒去问那个动词。本裁定
+没有发明第三种形态，只是从那条裁定建好的入口走过去。
+
+**规则。** 报告读的是已发布的状态，不是那种一旦遭拒就没人应答的命令。
+`_status_node_count`（`main_window.py:1253`）按这个顺序取计数：先取控制器为这一
+行命名的状态字典；第二步是节点列表，来自那种两者都不发布的会话（较旧的或桥接的控
+制器 -- facade 只承诺 `node_ids`）。最后一步如果只拿到一次拒绝，就按它本来的空答
+复处理，正如 `hierarchy_bundle` 把 `node_ids refused` 变成一个空捆绑
+（`facade.py:1544`，位于 `_bundle_from_rows` 中）。两步都不编造任何数字，CLI 的
+一切照旧：空会话上，一个有类型的节点动词仍然会在一行内拒绝，因为这次吞掉异常的范
+围只限在这个方法之内。
+
+**证据。** `cache/status_probe.py`（临时脚本，未跟踪）让一个真实的空会话走完通往
+状态行的全部四条路由。修复前，每一条都抛出 `CommandError: no asset loaded`；修复
+后，每一条都陈述 `no asset loaded | nodes 0 | tabs 1 | layout tabs`，全是
+ASCII，过期那条路由也按设计停在自己的注记上。`cache/status_desktop_probe.py`
+（临时脚本）随后在桌面的真实事件循环里跑起来（`platform windows`，dpr 1.75），屏
+上只显示一条限时行。还用旧的一行式代码时，状态条在 1.59 s 变**空**，报告里那段回
+溯打印到了 stderr；换上本修复，同一瞬间放回了一条有内容的行 --
+`no asset loaded - use File > Load atree, or drop an .atree file here`，正是窗口
+自己的空会话措辞 -- stderr 保持干净。已加载的 D 档会话不受影响，数字精确：
+`node_ids()` 291、`draw_state()["nodes"]` 291，那一行仍是
+`Tree_Yoshino_Cherry_01_D.atree | nodes 291 | tabs 3 | layout tabs` -- 计数仍然
+来自会话，不是来自窗口记得的任何东西。`LAYOUT_VERSION` 停在 5：已发布的默认值没
+有一个动过，任何人存下来的东西也不改变含义。
+
+**没有像素移动。** 修复后在可见桌面上运行
+`tools/visual_acceptance.py --budget 600`：60 次拍摄，0 失败，0 阻塞，0 项检查失
+败，档案比较仍是 5 项比较 / 0 项漂移，mean_abs 0.000，退出码 0。整窗抓取
+`01_empty_window` 就是能看见状态条的那次拍摄，记录下的仍是那条注记行
+`no asset loaded - use File > Load atree, or drop an .atree file here` -- step
+01 在任何限时注记过期之前拍下它 -- 而它不携带档案。所以门禁持有的任何东西，都不
+取决于状态条当时留着两条真实行中的哪一条。
+
+**门禁。** `tests/test_ui_app.py:TestEmptySessionStatusLine` -- 三个用例。第一，
+在一个真实的空 `HeadlessController` 上，四条路由全都陈述那一行，且不抛任何东西。
+第二，一个同时发布状态计数与节点列表的会话，结果锁定在已发布的计数（7）上，这正
+是阻止回退变成那个入口的东西。第三，一个两者都不发布的会话，就直接去问它：从它的
+列表答出 3，从一次拒绝答出 0。这套用例能切实拦住问题：把 `_status_node_count` 削
+回旧的一行式代码，同样三个用例就报回 1 个失败和 2 个错误，那个错误就是报告里那段
+回溯。
+
+**未作论断之处。** 一个*点名*了资产、却又拒绝数它的会话，仍然会在自己的文件名旁
+边读出 `nodes 0`。那是控制器的缺陷，本裁定只是让它少输出而不是多输出，因为另一种
+选择是在一个 Qt 槽里放一段回溯 -- 窗口的 `controller_error()` 那个入口与桥的
+`last_error`，仍然负责说出一次被吞掉的读取。节点计数并未进入 `stats()`：协议的形
+状未经改动，所以一次交付运行的 `stats` 仍可与一次录制下来的运行相比较。`note` 槽
+也仍然只是视口的空闲行 -- 改变的是计数如何取得，不是这一行在原本就能到达的状态下
+会说些什么。
+
+## 10.70 表示的选取属于节点，选中另一行不再收回选取
+
+**使用者看到什么。** 改动一个节点的表示，会改变一个无关节点画出的内容。在已发布
+的 D 档资产上复现：向节点 0 索要 LOD 2 -- 节点 0 提供表示 20、21、22，所以索要的
+是 22 -- 然后点击任何其它行，节点 0 就回到 20。它的帧、它的 ``
+chosen_representation``、它那一行的 ``chosen`` 键、选择菜单里的勾选一起动了；散
+布在整棵树上的十二次选取，也在同一次点击里退回各自的默认值。
+
+**选取存放在何处。** ``Selection`` 持有两件无关的东西：有序的节点列表和一个 ``
+_picks`` 映射（controller.py:180，与它在 ``42c15d3`` 中一同引入）。每次选择变化
+都是替换，因为 ``select_nodes`` 用 ``add(node, replace=True)``
+（controller.py:1345）放入第一个清洗过的节点，而这次调用会把 ``_picks`` 整个清
+空；``discard`` 弹出一个条目，``clear_selection`` 用同样的方式清空这层映射。只要
+行选择移动，大纲视图就把当前行镜像到会话上 -- ``_on_selection_changed`` -> ``
+_push_to_session`` -> ``setter(nodes)`` （hierarchy_outline.py，``
+_push_to_session``）-- 于是哪怕这次点击只是为了查看另一个节点，也会抹掉全部 291
+个节点的选取。没有任何东西能把选取恢复回来，因为回答"这个节点显示什么"的三个入口
+都读那张已被抹空的映射：``chosen_representation``、 ``node_row["chosen"]``、``
+representations`` 标记的 ``selected`` 标志，而 ``render_items`` 经 ``
+chosen_representation`` 解析每个要绘制的节点。第 3 节早已把规则写明："LOD 完全手
+动：UI 选取了哪个表示就绘制哪个表示"（docs/CONTRACT.md:345）。一次点击就能抹掉的
+选取不是手动的 LOD；它只是一个多了额外步骤的默认值。
+
+**哪个变更对它负有责任。** 三个，没有一个存心如此。``42c15d3``（2026-11-29）写下
+``Selection``，把 ``_picks`` 放在它里面。``c6e5689``（2026-11-30）让选择变化靠
+清空来完成替换，正是这一步让共享的容器有了共享的生命周期。``5ac60c9``（契约
+10.35）用大纲视图替换了图标签页，并开始把行选择推入会话 -- 正是这一步，把那次抹
+掉调用接到了鼠标点击之后。没有任何规则要求这种耦合：没有资产时 ``pick`` 早就拒绝
+（controller.py:264），恰恰因为 ``pick`` 是对节点的陈述，而不是对游标的陈述。
+
+**修复。** 选取现在是控制器自己的 ``Dict[int, int]``（controller.py:683），只在
+一个入口写入 -- ``_apply_choice``（controller.py:1660）-- 读取仍走上述三个报告入
+口，经 ``_picked_representation``（controller.py:1929）。选取会在它失去含义的两
+个时点重置：加载（表示编号只在某一个资源内部才有意义），以及拆除
+（controller.py:738、3867）。 ``Selection`` 现在只是一个有序集合，别无其他；``
+pick``、``set_pick``、``forget`` 与 ``_picks`` 都从它里面去掉了，``forget`` 在整
+个仓库里本就没有任何调用者。用户从未选过的节点会保有自己的选取并报告出来 -- 正因
+如此，``node_row["chosen"]`` 才是对节点而非对游标的陈述。
+
+**测量了什么。** ``cache/rep_flap_probe.py`` 在每一次动作前后，经由 ``
+app.build_controller()``，也就是 ``python -m atreeviewer`` 在 D 档资产上打开的那
+个入口，读取每个节点的答案：绘制列表将要画出的表示、``chosen_representation``、
+该行发布的选取、``selected`` 勾选。在 HEAD 上：一次选取动 1 个节点（正确），下一
+次点击落在一个无关节点上，又把节点 0 移了回去 -- ``[22, 22, [22]] -> [20, None,
+[20]]``；十二次选取之后，一次点击落在谁也没碰过的行上，就动到 **291 中的 12 个
+**，其中每一个都是一次回退。同一个脚本在修复之后报出 1 / 0 / 0 / 0 / 0，并把节点
+0 读回成 ``chosen 22, picked 22, selected [22]``。``cache/rep_probe.py`` 写于成
+因尚未查清的时候，也正是修复落在这里的原因：在真实资产上，单独一次 ``choose`` 就
+已经恰好移动了 ``[0]``，所以缺陷从来不在选取，只在抹掉。``
+cache/rep_leak_probe.py`` 在生成的资产上运行同一串动作，并把帧也纳入差分。
+
+**为什么没有测试看见它。** ``facade.FakeController`` 把选取存进自己的逐节点 ``
+_chosen`` 字典（facade.py:1892，在 2284 处写入），而 ``set_selection`` 从不碰这
+份字典。因此本仓库里的每个 UI 用例都在断言一个表现正确的会话，产品却并非如此 --
+这个替身比控制器更忠实于第 3 节，正是 10.69 在 ``stats()`` 上记录过的同一处不对
+称。所以两个新用例都跑在真实控制器上。
+
+**门禁。** ``
+tests/test_cli_end_to_end.py:RepresentationChoiceSurvivesSelectionTest`` -- 五个
+用例全部跑在真实的 ``HeadlessController`` 上：一次选取能在选中另一行的那次点击中
+存活（行答案、勾选、帧一起）；``unselect`` 与 ``clear_selection`` 都不动选取；一
+个谁都没选取过的节点保有自己的默认值；重新加载不从造出这些编号的那个资源继承表示
+编号；``Selection`` 不暴露任何表示状态供一次点击抹掉。``tests/test_ui_app.py``
+补上用户实际走的那条路：在已发布的资产上启动，选中该行，绘制该行，选一个表示，然
+后选中另一行 -- 徽标、模型的 ``representation_ref``、绘制列表必须仍然一致。对照
+HEAD 的 ``controller.py``（由 ``cache/prefix_run.py`` 换入并复原），这个 CLI 类
+报回 **5 个中的 3 个失败**，大纲视图用例则在最后一条断言上失败 **``20 != 21``
+**：那一行仍显示着这次选取，帧却已回到默认值 -- 这正是有人报告"一个无关节点变了
+"时看到的不一致。只要恢复那次抹掉 -- 在替换性的 ``add`` 之前写下 ``self._picks =
+{}`` -- 就能复现帧上的失败，不必把 ``_picks`` 放回 ``Selection``。两个用例在修
+复前后都通过，这是设计如此，因为它们锁定的是相反方向的越权，而不是这次泄漏：一次
+选取不是一次覆盖全资产的投票，一个新资产也不是旧的那个。
+
+**档位与像素。** ``tools/check_ascii.py`` 与 ``tools/check_py310.py`` 都报干净
+（85 与 71 个文件）。已交付的默认运行报出 1044 pass / 0 fail / 0 error / 7
+skip，而 10.69 那条裁定记录的是 1038；``--full`` 是 1051 / 0 / 0 / 0，对照 1045
+-- 六个新用例，没有任何东西退役。``tools/visual_acceptance.py --budget 600`` 在
+可见桌面上跑出：60 次拍摄，0 失败，0 阻塞，0 项检查失败，档案 5 项比较 / 0 项漂
+移，退出码 0。没有任何验收步骤会选取一个表示，所以门禁持有的每一帧都是默认选取
+帧；而本裁定改变的，是选取之后发生的事。
+
+那些运行里有一个用例并不稳定，而且这不是本裁定的问题： ``
+test_core_format.HierarchyProjectionAssetTest.test_fifty_cache_hits_stay_below_one_build
+`` 用一个没有任何修饰的 ``assertLess`` 比较两个 2 ms 以下的实际耗时采样 -- "50
+cache hits (0.001905 s) exceeded one build (0.001803 s)" -- 所以机器繁忙时这个用
+例就会翻转。在当前代码库上循环十二次，它失败一次；在 HEAD 的控制器上循环十二次，
+它失败四次 -- 是机器噪声而不是改动过的代码路径，记在这里，免得下一位读者把它记到
+10.70 账上。收紧那道门禁 -- 设一个绝对上限，或者取多次重复的中位数 -- 是本裁定
+没有承担下来的事项。
+
+**未作论断之处。** 选取仍然不会触发绘制：``_apply_choice`` 把该节点加入*选择*，
+而把 ``_drawn`` 留给行切换 -- 那是 10.42 的既有裁定， ``
+test_choosing_a_representation_never_draws_the_row`` 仍断言着这一点。选取从未向
+子节点级联，本裁定也不开始这么做。不带参数的 ``pick`` 仍然显式地锁定默认值而不是
+删掉那个条目，所以"用户选了默认值"和"用户什么都没选"在帧上仍然无法区分 -- 以前也
+无法区分；要收窄这一点是一个协议问题，不是泄漏。本裁定*没有*解决的问题是：选取已
+经存在时，不带参数的 ``pick`` 应当回答什么：它保留了存储的选择，这就是 ``
+protocol.py`` 和第 3 节与代码对不上的原因；下面的 10.77 把那一半拿回去，让那个不
+带参数的动词意味着默认值，正如两份文档一直所说的那样。这些改动不会把一个选取跨进
+程持久化。还有一个本裁定原样留下的观察：一次不带 ``--allow-offscreen`` 的离屏验
+收运行会在拍摄之前就拒绝，退出途中却仍然写下产品的 dock 作用域，于是检查 91 把这
+次拒绝报告成：一个曾测出 0 个键的作用域上出现了 ``new product keys
+['dock/layout_mode', ...]``；这就是上面的门禁在桌面上运行的原因，也是一个有待另
+开主题讨论的工具缺陷。
+
+## 10.71 资产从未陈述的值，现在报为未陈述
+
+**报告。** 用户分两步提出要求：第一步要一份按优先级（P0 到 P3）排序的清单，列出
+当前代码库在哪些地方过度加工数据、在哪些地方打印出自己从未测量的数字；第二步是修
+好全部四档。工作只限 `worktrees/dev2`，其余每个分支都禁止进入，`main` 也不例外。
+这份清单是对照合并 10.66 之后的代码写成的。清单里有四项发现经不起代码回读核对，
+因此放进下面的 **未作论断之处** 一节，不进修复清单，也就不会有第三次立案。
+
+**拿到了哪些结果。** 逐层的猜测。在 `core` 里：`Header.validate` 接受任何
+`normal_bits`，`decode` 又把它掩码到 8，于是一个更宽的八面体编码会从两字节字段段
+里读出来，再当成一个方向打印；一个非正的 `lod_error` 走到体素路径，就变成一个没
+有棱的盒子；`HierarchyProjection._fill_voxel_space` 在索引数组已空、节点却仍向它
+索要区间时会静默返回，`node_voxel_representations` 又会裁掉越出数组的区间，所以
+一个损坏的节点只会报告裁剪后仍然留下的那些层级。在 `render/geometry.py` 里，
+`has_color` 由 `any(rgb != 0)` 推出来，而不是看这条流存不存在 -- 三条着色器规则
+都以这个标志为准，所以颜色本应为黑的部件会丢掉自己的不透明度门禁，跟没有颜色的部
+件无从区分。在 `common.wgsl` 里，长度为零的法线会换成那个让光照保持有限的 +Z，随
+后在 `vertex_normal` 和 `world_normal` 里当成答案画出来；`vertex_color` 把一条流
+都没有的绘制涂成黑色；`uv_view` 把蓝通道保持在零，于是 `u = 1.0` 和 `u = 1.7` 变
+成同一个像素。计算体素后端把单元 `finalize()` 的输出 -- 一个线性值 -- 打包成八个
+比特，硬件后端却在画布附件所用的显示网格上量化同一个颜色。还有，渲染层此前决定记
+录下来的每一次替换（`_material_for` 给缺失的一行交出 0、一张设了 64 行上限的表、
+一个绑得比文件还小的纹理、一个遭拒的体素区间、一条抽稀过的网格提示）全都落进那些
+注记列表，而渲染测试之外没有任何东西去读它们；UI 又把一个没人取过的计数打印成
+`0`。
+
+**付出了哪些成本。** 先是拒绝。`container.Header` 和 CLI 自己的头部读取器从此只
+接受 `NORMAL_BITS_STORED` 这一个值；`decode._NORMAL_BITS_MAX` 遇到更宽的读取直接
+拒绝，不再掩码了事；`resource` 为体素表示拒绝非正的 `lod_error`；`model` 则在节
+点跨度越界、或空索引数组上仍有索要时抛出。四处抛出的都是写明比较两侧的
+`AtreeFormatError` 行，`docs/FORMAT.md` 第 7 节把它们和其余拒绝规则一并列出。其
+次是存在性。只要几何带着长度正确的颜色数组，`build_vertex_block` 就设置
+`has_color`，不管数组里装着什么；数组截短了就抛出。`common.wgsl` 新增
+`MISSING_STREAM`：原本会把缺席的输入当成值读出来的正是那三处，现在改涂这个标记，
+Python 一侧的镜像是 `channels.MISSING_STREAM_RGB`；`uv_view` 的蓝通道现在取
+`clipped`，`test_render_channels.py` 显示，`u = 1.0` 和 `u = 1.7` 两个纹素走到相
+同的红、不同的蓝。计算路径打包显示空间的字节，`voxel_resolve.wgsl` 再用自己的
+`cell_to_linear()` 解码；这是有意复制那条曲线，因为那个模块刻意不带前缀，而
+`srgb_target` 标志挂在 `voxel_compute.py` 建出的 `Screen` 块上。那些注记有了读取
+者：`ViewerRenderer.fidelity_notes()` 以写下它们的部件为键返回（`frame`、
+`runtime`、`material`、`voxel_compute`、`overlay`），CLI 的帧答复把它们带在
+`renderer_notes` 里，渲染器什么都没报告时是 `None`，绝不用一个空字典去代表空的结
+果。 `stats` 的度量带上 `adapter_selection`；`device.describe()` 记下路由本身：
+`backend filter`、`runtime request`、`discrete scan`、`catalog order`、
+`adapter index N override`，设备早于任何一次选取时则记作 `wgpu global default`。
+这条记录在每次尝试之前都会清空，一次失败的选取也就留不下上一次尝试的结果。UI 只
+打印自己手上的东西：捆绑包省略掉的字段，`_stated_int` 和 `_stated_float` 回答
+`None` 而不是 `0` 和 `0.0`；`_count_or_missing` 渲染成 `not reported`；没测量过
+的表示数量渲染成 `rep ?`；有界的展开会说出还有多少匹配仍折着；保存的图像报告自己
+写入的尺寸，而不是舍入过的尺寸；每条新的保真度注记进日志一次，再作为一个计数进入
+永久那一行，文本放在工具提示里。 `debug_overlay.grid_lines` 还把中心边界向外扩了
+半个间距，取样也均匀散开，于是一个晶格提示会画在立方体的面上，从不在远平面之前停
+下 -- 抽稀时也会报告这一点。
+
+**证据。** 十五个自测模块在当前代码库上跑了 1031 个用例，7 个跳过，没有一个失
+败；其中 27 个是新加的，每一个都为上面那一段里的一个论断设门禁，而不是为实现它的
+代码设的。三个做过变异检验：把计算打包改回 `rgba_pack(finalize(...))`，sRGB 阶梯
+用例会在 5978 个像素上从 `hardware=[5] compute=[5]` 移到
+`hardware=[5] compute=[0]`；拿掉 `clipped` 通道，uv 用例会在蓝通道里报出一个 255
+级的误差；在 `vertex_normal` 里把替换用的 +Z 涂出来，长度为零的法线就会带回
+`[127, 127, 255]`。这条 sRGB 发现在修好之前就是实测出来的：在线性网格上打包只能
+到达 256 个显示级中的 183 个，最暗一端空着一个 13 级的间隔，而那正是叶缘和阴影所
+在的位置。
+
+**未作论断之处。** 四项审计发现核查之后就撤回了，每一项对应的代码都原样未动。
+`aux` 那个 `(0.5, 0.5, 0.0, 1)` 法线占位值，并不和它约束的 `(128, 128, 255)` 矛
+盾：贴图一缺，`has_nm` 就保持 0，那张占位纹理从不参与采样，而这个常量是唯一有意
+给出的无贴图答案。桥里的 `node_ids = list(range(count))` 不是编造，正是
+`controller.node_ids()` 所用的那套有据可查的连续节点 id 模型。原始顶点颜色经 GUI
+走 `Render > vertex color` 就能到达。`controller.nodes()` 也没有 20 的默认上
+限，也已报告 `count`、`shown` 和 `limit`。除此之外，有三条限制仍然成立。确实存着
+原始顶点颜色 `(1, 0, 1)` 的资产，同样能触发 `MISSING_STREAM`，所以这个颜色命名的
+是一条通道的答案，而不是一条关于文件的规则。这些注记是浮现出来了，却没有补全：没
+有任何人记录的一次替换，仍然一行不带地到达帧上；那五条通道是否穷尽，本裁定不作论
+断。还有，`tools/pixel_baseline` 下那份已提交的像素档案没有在这里重新评分 -- 已
+发布的资产在这台机器上不存在，一次离屏抓取又遭工具自己的规则拒绝（工具拿一次
+1280x716 的抓取去和一份 2240x1239 的档案比较），所以本节的 UI 文本改动由
+`test_ui_docks.py` 和 `test_ui_app.py` 设置门禁，而不是由一张图片。
+
+**编号说明。** 本节是 10.71，不是这项工作开始时挂靠的 10.67：工作进行的这段时间
+里，`main` 收下了 dev1 的角卡裁定作为 10.67、dev5 的 dock 分割作为 10.68、状态行
+读取作为 10.69、表示选取作为 10.70。这里的任何一条都不依赖那四个，那四个里的任何
+一条也不依赖这一个。
+## 10.72 变暗的通道会自报变暗，所以一条注记不能比写下它的那一帧活得更久
+
+**报告。** L2 审计对照合并后的代码库，把 10.71 刚浮现出来的那条披露通道重读了一
+遍 -- 生命周期、上限、空状态，还有谁的注记允许算成谁的 -- 在六处发现同一件事：一
+句话当初为真，今天读来仍像是当前为真。点名的专属范围：`render/renderer.py` 里的
+三条注记通道、`render/voxel_compute.py` 里的 `_skips`、`cli/controller.py` 里的
+注记直通、`ui/status_text.py`、`ui/main_window.py` 里的 `_status_node_count`、
+`ui/facade.py` 里的 `_BOUNDARY_NOTE` 块、`render/device.py`，还有
+`ui/viewport_tab.py` 里的注记管线。工作留在 `worktrees/dev2` 里，只提交到
+`dev/2`；`main` 和其它分支一律没动。
+
+**拿到了哪些结果。** 四项发现讲的是时间，两项讲的是身份。叠加层的通道只写不擦：
+`DebugOverlay.set_notes` 只有一个调用者 `_refresh_overlay`，而这个调用者位于一条
+分支里，这条分支至少要有一个调试层点亮才会运行。于是关掉最后一个层，最后一个点亮
+帧写下的那句话就一直留在 `fidelity_notes()["overlay"]` 里，直到会话结束 -- 一块
+诊断面板在替一张已不属于它的图像报告情况。一帧的事实又归档到了会话名下：渲染器把
+"compute pass built no job for %d voxel ranges, so this frame draws them
+through the hardware pipeline" 写进 `_runtime_notes`，这个列表有上限、从不重置，
+文档还写明它是设备级的。所以一次计算抖动，就能让状态行在此后的每一帧都显示"这一
+帧"；拒绝区间那句和已释放记录那句，是同一个错误换了不同的名词。
+`voxel_compute._skips` 干脆不带上限，渲染器带的是 32；注记文本里又嵌着
+`%d ranges (%d voxels)`，于是相机每卡动一次就写下一个新的字符串，而清除它的只有
+`_dispose_raster` -- 重新加载一次资产并不会调用它。结果前一个文件留下的拒绝，读
+起来就像当前屏上那些区间的拒绝。"没有子报告者"和"它回答了，什么也没找到"用的是同
+一个 `[]`：`fidelity_notes` 里是这样，`controller._renderer_notes` 里也是这样，
+后者还会把这份缺失填回去。于是一个从未选取计算后端的会话，报出来的却是一条干净的
+`voxel_compute` 通道。`nodes not reported` 是一段走不到的文本：
+`status_text.session_line` 恰恰是在值为 `None` 时才渲染这句话
+（`ui/status_text.py:286`）。可空资产和无人回答的问题不是一回事，而
+`_status_node_count` 从每条失败路径都返回 `0`。还有，披露塌成了一个槽位：
+`_BOUNDARY_NOTE` 是模块级字符串，所以扫过 N 个遭拒的节点只剩最后一条，第二个视口
+标签页覆盖第一个，而下面几行那句边界的话，又把 `_bundle_from_projection` 内部追
+加的那句差额说明抹掉了。`device.py` 的 `_last_selection` 是进程全局的，
+`describe()` 报告的又是缓存下来的设备，所以一块 GPU 的报告可能带着另一块 GPU 的
+路由；那次清除还排在一次可能抛出的枚举之后 -- 这并不是模块自己承诺的 "每次调用重
+置"。同一个根因上还挂着这些：抽稀那句话点名 "worst K of T planes"，挑的却是最大
+的那个元组；`clear_textures()` 退役了一张纹理，可它 "bound as WxH" 的说明仍留在
+记录里。
+
+**付出了哪些成本。** 先是范围。渲染器维持两个列表，并说清哪个是哪个：
+`_runtime_notes` 持有会话级的论断，上限现在从 `channels.NOTE_LIMIT` 取；
+`_frame_notes` 每次 `_render` 重建一次，由 `dispose` 清空，那三句以帧为时态的话
+都走 `_note_frame`。`fidelity_notes()["frame"]` 和 `stats()["notes"]` 都由
+`_frame_lane()` 回答 -- 它给出的内容来自 `RenderStats.notes` 的绘制集替换，再加
+上记录下它们的那一轮所做的决定，所以通往那个块的两条路不会在"描述的是哪一帧"上各
+报各的。叠加层的分支补上了它那条边的另一半：就在本来会重建它的那次
+`_overlay_dirty` 跃变上，现在连空内容也下发一次，而且绕过 `_refresh_overlay` --
+所有层都关闭时，`_refresh_overlay` 还得去取字体图集，只为得知没东西可标注；那里
+的失败会被点名报出，而不是让这一帧白白丢掉。一个上限：`channels.NOTE_LIMIT = 32`
+现在同时供渲染器的运行通道和栅格器的拒绝通道读取（`debug_overlay` 保留自己更小
+的 `set_notes` 上限，因为一块逐层面板不是一屏回滚历史）。近平面那条拒绝只说出后
+端的常设上限，里面不带数字 -- 数字本身记在 `stats()["visible"]` 里；
+`invalidate_jobs` 把这些拒绝连同它们点名的记录缓冲一起退役，每帧都会调用的
+`clear_frame_report` 则给一个从未走到剔除的帧清空 `visible`。`None` 表示那一部分
+根本不存在：没有栅格器或没有叠加层时，`fidelity_notes` 把 `voxel_compute` 和
+`overlay` 报成 `None`，控制器也让这份缺失原样传过去，不再填回去。与此同时，已加
+载资产的一帧干净画面仍然报告五条空通道，这是 10.71 定的需求，不是缺陷 --
+`viewport_tab.frame_notes` 因此不用改动，它读的时候本来就跳过不是列表的通道。状
+态行先转换一次，再读一条论断：`_node_count_or_unreported` 遇到不是数字的东西一律
+回答 `None`，`_status_node_count` 在两个入口都不回答时也回答 `None`。这样空资产
+仍然打印 `nodes 0`，从未回答过的会话就打印它本来的样子。边界拒绝改成按会话一条通
+道：`_BOUNDARY_NOTE_SESSIONS` 以 `id(controller_target(facade))` 为键，同时持有
+那个目标，于是一个回收过的地址不能把旧会话的报错交给新会话。每会话上限
+`BOUNDARY_NOTE_LIMIT = 32` 行，一次渲染 `BOUNDARY_NOTE_LINES = 3` 行，余下的数量
+按 CLI 几何答复里 `GEOMETRY_NOTES_IN_REPLY` 已在用的形式计入；会话数又受限于
+`BOUNDARY_SESSION_LIMIT = 8`。每个写入点和全部三个读取点都点名自己的会话，
+`_finish_load` 只清除它自己的；10.36 的那条响亮注记现在对每个遭拒的节点都触发，
+不再只在槽位恰好为空时才响。一个适配器的路由归那个适配器：`_selections` 以
+`backend_type|vendor|device|name` 为键，因为 wgpu 会重新创建包装对象，而
+`device.adapter` 并不是选中的那个对象；`SELECTION_LIMIT = 16` 给这条记录定界；
+`_last_selection` 降级成当次调用的工作副本，清除改在枚举之前，而不是枚举之后；
+`describe()` 公布 `selection_for(adapter)`。`_append_bundle_note` 让一次捆绑构建
+中的第二个失败追加一句话，而不是取代前一句；`_worst_thinning` 算出的正是那句注记
+所论断的保留份额；`clear_textures()` 则把缩放记录连同它描述的那些纹理一起退役。
+
+**证据。** 已交付的默认档是 1083 pass / 0 fail / 0 error / 7 skip -- 1090 个用
+例，比同一代码库在本批之前收集的数目多十二个，也没有退役任何用例 -- 跑 96.40 s，
+用的是上调到 `--budget 420.00` 的那份预算，而不是 50 的那道档位时限护栏。这次交
+付的负载见证读数在开头并不安静（2.99x，对照 1.60 的安静区间；结束时 1.55x：这台
+机器在运行期间安静了下来）。当前代码库更早的两次运行各有一个用例失败，两次失败的
+都是 ``
+test_core_format.HierarchyProjectionAssetTest.test_fifty_cache_hits_stay_below_one_build
+`` -- "50 cache hits (0.002136 s) exceeded one build (0.002119 s)"，十七微秒的
+差距 -- 那正是 10.70 记为机器噪声的那个实际耗时比较，而不是本批能够推动的一道门
+禁。套件里最松的两道计时门禁，在当前代码库上各循环五次：缓存命中用例失败两次；另
+一条是 ``
+test_ui_app.TestAsyncLoad.test_the_event_loop_keeps_answering_through_a_long_load
+`` -- 它按观测到的窗口推出一个界，用来量事件循环的间隔，失败的那几次是 110.8 ms
+对 100.2 ms -- 在当前代码库上失败两次，在本批之前代码库的副本上失败三次。这两处
+失败都不属于本批；收紧其中任意一道门禁，都不是本裁定要承担的责任。十一个变异 --
+每一个都退回本节里的一项修复 -- 各自去跑本该守住它的那条用例，十一个全部死掉：叠
+加层的清空、帧对会话的那处调用点、缺失的上限、那些计数在 `invalidate_jobs` 之后
+存活下来、强行改回 `[]` 的缺席报告者、没有那个入口的路径里的 `return 0`、削成一
+个槽位的边界通道、那句写成一次赋值的捆绑注记、`describe()` 又去读
+`_last_selection`、`clear_textures()` 留在后面的 `_resized`，以及把那个份额换回
+`max(thinned)`。其中两道门禁的第一版没有通过，于是重写，而不是丢弃：帧范围那个用
+例原先直接去戳 `_note_frame`，看不见一处选错通道的调用点，现在改由一个建不出作业
+的栅格器驱动真正的分支；过期那个用例原先断言，在一个从未测量过任何东西的栅格器
+上，`invalidate_jobs` 之后的 `visible` 为空，所以现在先做一次选取，再确认那个块
+是非空的。`tools/check_ascii.py` 和 `tools/check_py310.py` 都干净（85 和 71 个文
+件）。单跑 `--suite core_format`：188 个用例，0 个失败。
+
+**未作论断之处。** 清空于空这条规则在有调用者的地方生效，不在每条通道所在的地
+方： `RenderStats.notes` 仍然描述绘制集，而不是使用它的那一帧；本裁定也未作"那五
+条通道已经穷尽"的论断 -- 10.71 那句"浮现出来，但未补全"依然成立。那份按会话的登
+记册是一条上限，不是一份寿命：它用 `id()` 做键，又在持有注记期间让控制器一直存
+活，这给保留划了一条界，却没划准。`selection_for` 记录的是一次*选取*的路由，所以
+一台早于本模块任何选取就存在的设备，会报告 `wgpu global default` -- 那是在点名一
+种缺席，不是在描述一个选择。`_worst_thinning` 修的是一条规则，不是一处看得见的误
+报： `grid_lines` 今天为每个轴保持均等的数目，所以旧的元组顺序和新的份额，在当前
+代码库能产出的每一帧上都一致；那个用例是把这条规则锁定，留给它们不一致的那一天。
+给状态行与边界注记的改动设门禁的是 `test_ui_app.py`，不是某张图片 --
+`tools/visual_acceptance.py` 没在当前代码库上跑过，一个只挪动文本的批次也不期待
+任何像素改动。还有
+`test_core_format.HierarchyProjectionAssetTest.test_fifty_cache_hits_stay_below_one_build`
+：它既没有在这里修好，也没有在这里设门禁。它就是 10.70 记为机器噪声的那个实际耗
+时时间比较，所以那个套件里的一次失败，算不上本批的证据。
+## 10.73 渲染器先接受开关，会话再记录；报告只回答实测过的东西
+
+**报告。** 用户交来审计发现 L3 -- 渲染开关：写入之前的校验、只允许测量过的数字、
+判据的单一来源 -- 连同这个发现隶属的专属归属：控制器的四个动词设置器、
+`_apply_render_option` 与 `metrics`、`viewport_tab.py` 的开关一节、`facade.py`
+的 `ControllerBridge` 与 `FakeController` 两节、`channels.py`、`voxel.py` 里的单
+位名列表，还有持有 `test_cli_end_to_end.py:1227` 的那个测试。工作限于
+`worktrees/dev3`，`main` 和其余任何分支都禁入；在本分支提交，不做合并。随行的有
+五项子发现：L3-1（P1）说还没询问渲染器，会话状态就先定了下来；L3-2（P1）说
+`metrics()` 把一份请求冒充成报告；L3-3（P2）说 "not wired yet" 编码成了 "already
+applied"；L3-4（P2）说控件留着控制器已经拒绝的值；L3-5（P2/P3）说那些判据与常量
+没有单一来源。
+
+**拿到了哪些结果。** 按危害程度排序。四个动词都是先写自己的字段、后问渲染器 --
+`self._channel`、`_vertex_color_mode`、`_voxel_backend`、`_voxel_granularity` 每
+一个都在 `_apply_render_option` 之前写入，而 `_apply_render_option` 会把渲染器的
+一次拒绝变成一个 `CommandError`。于是出现了自相矛盾的结果：命令失败了，开关却照
+样生效，因为下一帧会把会话里的这些字段，重放到当时找到的那个渲染器上。
+`metrics()` 拿请求值回答粒度问题（`reported or self._voxel_granularity`），同族
+的 `voxel_backend` 通道却取裸报告，帧答复则取 `_reported_voxel_granularity`；于
+是 `StubRenderer` 会话会把 `voxel_backend: null` 和 `voxel_granularity: "voxel"`
+并排打印 -- 一条通道什么都没测，另一条却凭空给出答案 -- 而从来没有测试把这两个
+答复放在一起看过，这就是这个不一致没有门禁的原因。渲染器还不存在时索要开关，返回
+的就是 `{"applied": True, "pending": True}`：L8 误读的那条字段链，源头就在这里。
+角上两个下拉入口都把 `mark_dirty()` 和那次重读放进同一个
+`if not self._switch_error:` 分支，于是控制器拒绝的选取照样留在屏幕上，仿佛已经
+接受；而 `toggle_layer` 就在同一文件的十一行之外，早已无条件地回滚并重新同步。还
+有，判据是复制出来的，不是共享的：第 4 节把 `channels.is_voxel_granularity` 列为
+公开谓词，可它在全仓库没有任何调用者；接受哪些单位名，控制器和渲染器各自重打了一
+遍字面量；`voxel.VOXEL_UNITS` 与 `channels.VOXEL_GRANULARITY_NAMES` 互相重复，却
+没有交叉检查； `_push_to_renderer` 里有一个恒等于 4 的 `getattr(..., 0) or 4`，
+下面的注释却说这个值来自 `render.geometry`；`FakeController` 则根本没有后端或粒
+度的入口 -- 只有 `ControllerBridge` 有 -- 所以假后端之下，这个家族的每个开关都是
+惰性，这正是前两项发现在评审中存活下来的原因。
+
+**付出了哪些成本。** 先是顺序。`_RENDER_SWITCHES` 是唯一列出这四对的表，
+`_take_render_option` 则是现在每个动词都必经的唯一函数：先应用、后记录，所以一次
+拒绝什么都不记录，会话继续拿渲染器实际拥有的状态作答。活动实例跑过这个成员时
+`applied` 为真，请求还在等实例时 `pending` 为真；两者绝不同时为真，被接受的那个
+开关答的就是其中之一。调试层动词也折进同一条规则：先把*预期*的标志映射交给叠加层
+-- 也就是渲染器同意后，会话将会持有的那个映射 -- 等渲染器同意之后才记录，因为同
+一个文件里再出现第二套标准，就会重演那个发现。`metrics()` 只读
+`_reported_voxel_backend`、`_reported_voxel_granularity` 与
+`_reported_debug_layers`，别的都不读，所以运行时从未测量的通道，在这里和帧答复里
+一样是 `null`；请求仍留在原本的位置 -- `state()` 与 `stats()["state"]` 里、
+`requested_*` 之下；那个死掉的 `or 4` 换成 `INDEX_ELEMENT_BYTES`，由 numpy 的
+dtype 推导，而真实存在过的 `VERTEX_STRIDE` 读取原样未动。标签页上，每个开关入口
+都在成功分支之外调用 `_sync_switches()`，重读不再取决于索要是否成功；
+`_refresh_switches` 采纳控制器的答复，会话说不出时回落到这一行已有的值 -- 因为
+`OverlayControls._fill` 无法表达未知的当前值，匹配不上的值只能停在第一项 -- 所以
+控制器答复的替代项不是没有，而是一个猜测。`FakeController` 拿到整个开关家族（颜
+色模式、后端、粒度、调试层），全部关在 `_accepted_switch` 这一个入口后面，回答
+`applied false`、`pending true`、`renderer "none (FakeController)"`，再附上它会
+接受的那个列表；单位校验经由 `granularity_is_offered`，也就是
+`channels.is_voxel_granularity`。`ControllerBridge` 的三处读取回落都改读
+`_published_switch` -- 控制器真正返回的那张 `state` 表 -- 而不是它从未写入过的顶
+层键。
+
+**证据。** 当前代码库已交付档的四次运行，按实测结果报告，不取平均 `:1077` pass /
+1 fail / 7 skip 用时 95.40 s（见证读数 1.59x -> 1.57x，两者都在 1.60 的安静区间
+之内）、1077 / 1 / 7 用时 97.98 s（1.50x -> 1.63x）、1075 / 3 / 7 用时 118.75 s
+（2.94x -> 1.49x），还有 1076 / 2 / 7 用时 96.78 s（1.73x -> 1.74x）。这四次里的
+每一次失败都是进程内的计时比率 -- dev1 的
+`test_core_format.HierarchyProjectionAssetTest.test_fifty_cache_hits_stay_below_one_build`
+（50 次缓存读取对一个构建，最后一次运行上是 2.64 ms 对 2.28 ms）、
+`test_ui_app.TestAsyncLoad.test_the_event_loop_keeps_answering_through_a_long_load`
+（102 ms 的间隔，对套件自己测出的 98 ms 窗口），还有一个
+`test_ui_docks.TestFirstFrameAfterClose` 计数器 -- 三者都是毫秒比率，拍下这些数
+字的，正是写下本节所用的那台桌面。两个 UI 用例单独重跑都通过；core 那个用例在同
+一代码库上单独重跑，既通过过（0.09 s）也失败过；本节改动的任何一行都触不到这三
+个。本节确实触达的套件：`test_cli_end_to_end` 四次都打印 115 pass / 2 skip / 0
+fail，`test_static_rules` 56 / 0 / 0，`test_ui_app` 两次 99 / 0、两次 98 / 1，其
+中唯一的失败总是上面那个事件循环用例。同一代码库更早的一次运行，在一台 2.33x ->
+2.17x 的机器上跑到 53.03 s，撞上已发布的 50 s 时限护栏，却没有一个用例失败 -- 这
+就是这四次以 `--budget 150` 取样的原因；时限护栏自己触发停止，属于契约 10.31 描
+述的那个用例，不是对这份代码的论断。再看门禁本身，逐条论断。
+`NewVerbTest.test_a_switch_the_renderer_refuses_is_not_recorded` 驱动一个成员会
+抛错的渲染器：四个动词都回答 `ok false`，带上那次拒绝点名的措辞，而会话自己的
+`state()` 仍是索要之前的说法。同一个用例再驱动一个没有那些成员的渲染器：
+`applied false`、`pending false`，三条 `metrics()` 通道全是 `null`，请求只在
+`requested_*` 之下可见；最后驱动根本没有渲染器的控制器：`applied false`、
+`pending true`。`test_voxel_granularity_switch` 对唯一可能在帧之前到达的那份答复
+断言这对不变式；有了帧之后是 applied 而非 pending；并把 `metrics()` 与帧答复在三
+条通道上一一对齐。`TestSwitchDoorsRollBack` 经由 `ControllerBridge` -- 一次点击
+实际走的路径 -- 驱动那个角，结果显示：拒绝的后端会移回去，不索要任何一帧，会话自
+己的值原样保留；拒绝的粒度同样如此；拒绝的层让复选框保持未勾选；无法读回的会话保
+留自己显示的那一行，而不是把它吸附到第零项。一旦控制器或 facade 停止调用
+`is_voxel_granularity`，`test_the_box_unit_predicate_has_a_consumer` 就会失败；
+那条什么都要覆盖的规则现在交叉核对 `VOXEL_GRANULARITIES` 与
+`channels.VOXEL_GRANULARITY_NAMES`、`voxel.VOXEL_UNITS`，以及
+`voxel.UNIT_VOXEL == channels.DEFAULT_VOXEL_GRANULARITY`。其中六道门禁的检验方
+式，是把修复原样倒回成缺陷，每一道都会失败：先记录会话字段、再问渲染器，拒绝的单
+位就留在 `state()` 里；拿 `reported or self._voxel_granularity` 回答
+`metrics()`， `voxel_granularity: 'voxel'` 又会打印在 `voxel_backend: None` 旁
+边，那正是 10.71 禁止的一对；把排了队的开关称作 `applied`，pending 用例和粒度开
+关都会失败；把重读搬回成功分支之内，两个下拉入口各会失败一个角用例；丢掉保留显示
+值的回落，吸附用例失败。
+
+**未作论断之处。** 具名测试之外，本节改动了四条断言 --
+`test_vertex_color_modes`、 `test_voxel_backend_grammar`、
+`test_debug_layer_grammar` 与
+`ControllerBehaviourTest.test_frame_surface_reports_measured_numbers` -- 每条都
+对一个开关断言 `applied true`，而这种开关在同一个池化的子进程里可能只是排了队；
+那正是本节移除的论断。归属之外没有改动任何东西。池化的 CLI 子进程限制了那些帧前
+用例能说什么：`CliSessionCase` 复用一个子进程，所以索要开关时有没有渲染器实例，
+取决于谁先运行。因此这些池化用例只断言那个不变式，不指定方向；确定性的 pending
+论断则只在进程内的控制器上断言。dev2 仍持有 L3-5 的另一半：`render` 内部仍在拿字
+面量比较那些单位名，那个公开谓词在那里没有调用者 -- 本节给它一个 CLI 消费者、一
+个 UI 消费者，外加一条同时看住两者的规则。L8 的那条字段链（哪个答复携带哪些键）
+留在 L8 里。`select_backend` 里那次提升上方的注释保留原措辞：它描述的是那次提升
+修好的陈旧性缺陷，不是对拒绝路径的承诺；dev2 公开记录了这一区分。今天没有产出过
+一次全部通过的已交付档运行，本节也不作此论断；本节的论断是，那些失败就是上面点名
+的三个比率，那些新用例不在成因之中 -- `unittest` 在同一进程里先跑
+`TestAsyncLoad`、再跑 `TestSwitchDoorsRollBack`，那些角用例开始之前，这个用例早
+已结束。还有，这里没有图片：那些角上的行靠控件与答复来设门禁，不靠画面抓取。
+
+**编号说明。** 10.73 是下一个空着的编号。10.71 把同一条规则用在资产从未陈述过的
+值上；本节把它用在运行时从未测量过的开关上。
+## 10.74 越过外壳界限的遍历不算界限，于是放宽界限带，空白帧自报身份
+
+**报告内容。** 任务下达时叫作 L4，分三个部分，落在 `worktrees/dev4`，只许提交到
+这个分支，不许合并进 `main`。L4-1 定为 P1，附一张实测表：在 `voxel` 粒度下正对着
+格阵方块绘制，1x1x1 画出 100 个像素，2x2x2 与 4x4x2 什么都没画；同一个相机改用
+`voxel_brick` 就画出 529 和 2209，硬件路径同样画出 529 和 2209；3x3x3 一致为
+1369，4x4x4 得到 2601 对 2652 -- 八次帧重跑、换新渲染器，结果都一样。而且这个现
+象根本没进过任何披露通道，既无注记也无回退计数。几何项这边，跨表示混叠、退化范
+围、近平面这三类问题早已排除。第一条指令什么都不修：把全表示扫描器在四个已发布资
+产上重跑一遍，要么确认 P1，要么降级，并把降级写下来。L4-2：作业已经接受、随后却
+什么都没写，这样的作业没有自检；凡是计算路径画出 0 个像素而硬件路径不是 0 的帧，
+都必须产生一条注记，并计为一次回退。L4-3：`tests/test_render_voxel.py` 中的
+`MAX_COVERAGE_RATIO = 0.05` 容忍二十表示帧里整整一个表示完全消失，点名的修法是给
+这个容差配一条披露断言，而不是放宽它。
+
+**调查结果。** 一处舍入，同时解释了表的两半。`setup_voxel` 先把深度换算成
+`near_key`：这个深度是一条记录覆盖范围内任何命中所能到达的最近值 -- 也就是拿
+`proj[3].z / dist_near - proj[2].z` 过一遍 `clamp(near_depth, 0, 1)`。
+`raster_walk` 则会跳过那种单元格：它的键值在两遍里*都*胜过界限。单元格存储的深度
+另有来路，由 `dot(proj_z, dir) * hit + proj_zw` 除以
+`dot(proj_w, dir) * hit + proj_ww` 得出。面一旦与像平面平行，`hit` 与
+`dist_near` 就是同一个距离，两处舍入却互不一致，行走这一遍算得更近。于是记录里真
+正的键越过了自己的界限：认领这一遍赢下单元格；发布这一遍要找的恰是记录现在所在的
+键，而这两遍共用的那道界限正好把这个键跳过，单元格里只剩一个深度、没有颜色 -- 解
+算这一遍把它画成空。`cache/probe_band.py` 把发布这一遍的拒绝解除之后再统计这些归
+属者：2x2x2 方块上拒掉 529 个，4x4x2 上拒掉 2209 个，正是两者各自绘出的每一个像
+素，且都在界限外 1 ulp 处。换成三个轴对齐相机，资产 A 到 D 的全部 2866 个体素表
+示共有 3,334,963 个归属者，最差 2 ulps，机器是 NVIDIA GeForce RTX 4060 Laptop
+GPU。同一支探针在查看器拟合的相机处读到*没有*丢弃的归属者，因为 `fit_view` 的方
+向是 `(0.65, 0.45, 0.62)` -- 没有哪个面与之平行，行走这一遍的命中因此落在外壳最
+近点之后好几个 ulp，界限便真的是界限。已发布资产只沿边缘丢像素，合成方块却丢掉整
+个面，原因就在这里；上报的整表示全黑，同样是中了对齐姿态才有的性质，与树本身无
+关。
+
+**实际改动。** 先修界限。`guard_depth = near_depth - 256.0 * 5.9604645e-8` 就是
+[0, 1] 内深度最密间距的 256 ulps -- 实测最坏越界量的 128 倍 -- `near_key` 现在由
+这个值构造。更宽的界限带可能多耗像素工作，却改变不了绘制结果：谁赢下单元格、谁向
+它发布，仍然由 `raster_walk` 里的精确键判定决定。然后是丢失所需的计数器。两个着
+色器的镜像结构体里，`Counters.pad` 改成 `published`，`cs_publish` 每个工作组累计
+一次原子操作 -- 这正是认领这一遍已经采用的形状。`cells` 由认领这一遍写入，只说明
+有深度落下：单元格里存着深度、颜色字段段却为空的帧，过去会读成一次健康的派发。然
+后是见证读数。`encode_witness` 在一个计划的首帧上记录计数器块的 16 字节副本 --
+计划键、视锥、视口 -- 并在最后一次已落定样本报告“空”期间对每一帧都记录。
+`_pump_witness` 用 `map_async` 映射这些副本，一两帧之后落定，读的是 *promise* 的
+状态而不是 `buffer.map_state`：原生回调只标记 promise，这个线程上又没有事件循
+环， `map_state` 要到 `sync_wait` 运行处理器时才翻转 -- 等待中的样本即便已经迟到
+多帧，看上去仍是挂起。四个槽位、一个复用池、120 帧的落定宽限，再给读取无法应答的
+每一种方式备好注记：环形缓冲已满导致的丢弃、始终未落定的停滞、映射或读取抛异常时
+的拒绝。一个在途的见证读数就是一帧未经核查的帧，描述时就照这样说。
+`witness_zero` 让渲染器启用兜底保护，而这个兜底是全量的：
+`resolve = jobs is not None and not arm`，因为答案是聚合的 -- 说的是没有任何颜色
+在 *任何地方*落下 -- 若照常记录解算这一遍，就会把单元格深度直接写到兜底保护刚刚
+收回的硬件像素之上。光栅这一遍照旧记录，因为解除兜底的那个样本必须来自一次真实的
+派发。`voxel_fallbacks` 现在是拒绝的区间加上采样区间，拆成
+`voxel_refused_ranges`、`voxel_witness_ranges` 与 `voxel_witness_armed`；通向
+`voxel_fallbacks` 的两个条件共带两条固定注记文本和两个计数 -- 有认领而无颜色，以
+及完全没有认领 -- 因为 10.71 讲的就是报告要说出实测到的条件。这些注记走 10.71 建
+好的通道发出：CLI 帧应答上的 `renderer_notes`，还有 UI 里的保真度行。最后是门
+禁。`disclosure(renderer)` 读取渲染器对其最后所绘那一帧的报告；
+`assert_coverage_matches` 给两个方向的剪影差异打分；在期望丢失为零的 fixture
+上，只要丢过任意像素，就同时要求回退计数*与*注记。`MAX_COVERAGE_RATIO` 与
+`MAX_CENTRE_MAD_LSB` 是 9.2 规定的两个数字，二者都未改动；放宽的是缺陷的覆盖范
+围，而不是丢失它的容差。
+
+**证据。** `VoxelHeadOnLatticeTest` 扫描 6 种方块 x 2 种单位 x 3 种正面姿态，共
+36 个用例，每一个都绘出与硬件相同的内容 -- 整个系列 0 像素丢失。随后两个用例故意
+把它弄坏。切断存储，让 `current == key` 在发布这一遍里永远无法运行，帧自己就会报
+出实情： `cells=2252`、`published=0`、`unclaimed=0`，3 帧后启用兜底、其中 2 帧盲
+绘， `voxel_fallbacks=1`；兜底那一帧绘出了硬件路径绘出的每个像素（1225 个，按本
+文件的 480x300）。反过来把界限带去掉，就复现出上报的情形：3 种姿态里有 2 种在盲
+帧上丢掉每个像素 -- 视线穿过第一个单元格的中心、距离 `d=2.0`，以及穿过方块正中、
+距离 `d=1.0` -- 两者都经由兜底完整返回，第三种姿态有无界限带都不丢东西。第三种姿
+态正是这个用例要写成扫描的原因：缺陷依赖姿态，所以它才能在一套全部通过的测试旁边
+安然存活。扫描器是 `cache/probe_cluster_scan.py`，和这里点名的每支探针一样进了
+gitignore；修复前后，它都用拟合相机和三个正面相机跑遍全部四个资产、两种单位。两
+次运行里，没有任何表示绘出过空的计算帧，也没有哪一次丢掉过某个表示 75% 的像素，
+因此 L4-1 对已发布的树记为 **P2**，只在对齐姿态 fixture 上成立。界限带挪动的是正
+面姿态上的残留：资产 A 最坏的未披露表示丢失从 0.194（表示 1，硬件 1835 个像素对
+1479 个）降到 0.020（表示 306），C 从 0.011 降到 0.007，而 B（0.016）与 D
+（0.007）守住各自最坏的表现。拟合相机下，542/1230、395/836、270/636 和 71/164 个
+表示与硬件相差一两个像素，也没有注记，修复前后皆然，最差 0.005 -- 那是剪影边缘的
+舍入，不是拒掉的归属者，界限探针在那里也看不到丢弃的归属者。当前代码库的总计：
+`tests.test_render_voxel` 52 个用例，渲染与静态模块 274 个，CLI 与格式模块 371
+个、另 7 个跳过， `tests/selftest.py --full` 共 1081 个用例、无一失败，用时
+116.67 s，在 120 s 时限护栏之内。
+
+**未作论断之处。** 五条限制，每一条都写进了代码，也写在这里。盲帧窗口只是用断言
+固定下来，并没有消除：见证读数读的是自己一两帧前复制来的那一帧，所以新计划、新相
+机或新尺寸的首帧会带着缺陷绘制，也没有报告；一旦这个窗口真的消失，
+`test_an_unwritten_publish_names_itself_and_gives_the_frame_to_hardware` 就会失
+败，而不是假装它不存在。见证读数是逐帧的聚合值，不是逐表示的：一帧只要发布了*一
+些* 颜色，就根本不产生见证读数，所以十几个表示里有一个变黑、其余照常绘制时，见证
+读数完全看不见 -- 上面拟合相机处的那个缺口就是这个残留，测试期由门禁捕获，运行期
+没有任何机制捕获。256 ulps 是实测值，不是证明值：它是这块 GPU 实际偏差的 128
+倍；舍入更差的驱动正是见证读数存在的意义，所以界限带和自检是一个答案，不是两个。
+`published` 每个发布工作组花费一次原子操作，一帧见证读数花费一次 16 字节复制加
+一次异步映射，这就是采样以计划变化为键、而不以帧为键的原因。至于 P1 降级，这条陈
+述只覆盖这台机器、这四个资产、这四个相机；修复与门禁特意这样措辞，好让结论不成立
+的机器也能在帧自己的注记里把实情报出来，而不是什么都不画。
+
+**编号说明。** 本节是 10.74；L4 这个标签来自任务清单，不是某个小节号。本节给计算
+路径开了一条途径，让它能够报告自己破坏了后端一致性，由此扩展 9.2 的后端约定，并
+用上 10.71 的注记通道和那条说出实测条件的规则。10.66 到 10.71 之间没有任何内容依
+赖本节； `Counters` 布局变更只涉及两个体素着色器内部，以及读取它们那块缓冲的光栅
+这一遍。
+
+## 10.75 眼点不是近平面，平局是一场竞争，半个单元格不是一块砖的伸展
+
+**报告内容。** L5 交来六个条目，附带一条约束：工作留在 `worktrees/dev5` 的
+`dev/5` 上，其他分支一律禁入，`main` 也不例外，什么都不合并回去。六个里有五个不
+是像素缺陷 -- 在这台机器上，每一个实测都丢 0 个像素 -- 但六个都属于 10.71 那一类
+毛病：一个数字、一条注释，或一个框说了代码并没有做到的事。不同的只是发现途径。
+10.71 的几条来自追问一帧打印了什么；这几条来自把着色器和它的 Python 镜像逐行对照
+着读。一个计数答错了问题，能把它揪出来的正是这种读法。
+
+**两个平面，而不是同一个集合量两遍。** `boxes_cross_near` 问的是：盒子的最近角有
+没有落到投影的近平面之外。`setup_voxel` 的拒绝条件是
+`dist_near = -(box_view.z + radius.z) <= 1.0e-6`，量的却是到*相机*的距离，因为它
+下面那层外壳要把这段距离当除数。于是同一根轴上出现两个平面、两个阈值，相隔一个
+`near`。两者的缺口是集合差，不是舍入余量 -- 报告坚持这个措辞，也坚持得对。够得着
+眼点，就必然越过了近平面；反过来不成立。眼点集合是子集，多出来的差集就是那些横跨
+近平面、又整体待在相机前方的盒子。*完全*躺在这层薄片里的盒子，两个计数还没取到，
+视锥测试就先把它剔除了，所以幸存的情形只剩横跨 -- 横跨的盒子照样走光栅。这种盒子
+只丢一批像素：命中点落在近平面更近处的，由逐像素深度测试判掉。同样的位置，三角管
+线是先裁剪多边形，再画剩下的部分。差别在覆盖范围。`near_plane_ranges` 发布的那个
+计数，两个方向上的问题一个都没答上；挂在它身上的注记又作出这些区间「仅由硬件路径
+绘制」的论断，这和同一份代码库里的两行代码对不上：`job_for` 一返回 `None`，
+`voxel_fallback` 就置位；计算这一遍一旦替某条体素记录接下作业，`_encode_draws`
+就跳过这条记录。着色器拒掉的区间连三角形都没了，在两个后端上同样离开画面；如实的
+披露就是写明它离开了。`eye_plane(view)` 和 `boxes_reach_eye(boxes, view)` 精确复
+刻着色器的那个平面，连它的未归一化常数一起。`select()` 收下这个视图，把
+`near_plane_ranges`/`near_plane_voxels` 与 `eye_ranges`/`eye_voxels` 并排报告。
+哪一侧的平面测试跑不起来，那一对就整体读作 `None` -- 没有平面、没有视图、视图缺
+深度轴都算 -- 而不是那个容易被读成「没有任何东西够得着它」的 `0`（10.71）。配套
+的 `eye_measured` 标志也就此弃用：数字本身已经说清了这点，再多一个字段只会让读者
+倾向于相信那个字段。相机落在某个表示内部时，一帧读作
+`hardware=28152 compute=28152 lost=0 eye_ranges=2 eye_voxels=5`；同一 fixture 把
+眼点挪到绘制外壳前方半个近平面处，读作 `near_plane_ranges=2 eye_ranges=0`。两种
+情况都不丢像素。这处改动前后，两个后端都彼此一致；变的是它们旁边那个数字 -- 它现
+在的意思和着色器的行为对上了。
+
+**平局分支是一次普通存储。** `raster_walk` 访问单元格十二次，其中十一次是原子
+的。`else if (current == key)` 这个分支用 `Colors[idx] = painted` 发布。键带深度
+却不带盒子索引，所以量化深度相同的*每个*盒子都会匹配到这个单元格，写下同一个像
+素。同一次派发里，两个线程写同一个位置，用的都是普通存储；WGSL 管这叫有未定义行
+为的数据竞争，不算无害的后写者胜。函数上方的注释说发布那一半「不需要自己的原子操
+作」，却没把这个分支算进去。栅栏也帮不上 -- 竞争出在写者与写者之间，不在边界两
+侧。现在改成 `atomicStore(&Colors[idx], painted)`，`@group(4) @binding(1)` 也声
+明成 `array<atomic<u32>>`。`voxel_resolve.wgsl` 仍然用普通 `array<u32>` 读同一块
+内存；这样做合法，只因为两个视图从不共用一个用法作用域。这句话过去只写在一个模块
+里，如今两个模块都写，不然只读解算这一遍的读者会把这种不一致当成 bug。见证读数：
+两个重合的盒子，1 个工作组里 2 个体素 -- 竞争出在工作组内部，没有栅栏可归咎 --
+绘出 `hardware=30276 compute=30276 lost=0 interior=0 mad=0.00 LSB`。要紧的是内部
+计数这个形态：留着深度却没有颜色的单元格，解算出来是空，所以损伤表现为剪影*内部*
+的一个空洞。一台看不出空洞的机器并不能证明那次存储合法，于是禁掉普通写法的门禁
+落在源码文本上。
+
+**单独一遍不能作出什么论断。** 认领派发和发布派发排在同一遍计算里。两条注释说，
+派发边界「绝对地」定死了它们的先后；同一句话里又说，这是「单遍设计所无法获得的排
+序」。 WebGPU 把可见性放在遍与遍的边界上，同一遍内的两次派发交由实现定序。上游记
+录里有一个议题：2026 年 1 月开出，3 月由一个拉取请求关掉，而那个请求正好针对这种
+形状 -- 同一遍的派发对，只因为缓冲用法没变就被视为有序、跳过栅栏。这里锁定的
+`wgpu==0.33.0` 站在那次修复的哪一边，没人论证过。条目里没有争议的部分已经做完：
+措辞写清了一种依赖，点明这个依赖挡的是哪种失败形状，指向本地门禁。措辞还说明，撕
+裂验收已经容忍剪影的百分之五和 12 LSB，这道门禁因此算不上可移植的证据。把发布挪
+进独立的一遍计算，条目里只写成一个修法，并未采纳：`wgpu` 每个派发记录约收四微
+秒，这笔开销付不付得起，要和 L4 那条派发数量的根因记进同一张记录表。
+
+**`all()` 与 `any()` 之争，实测。** 拒绝式是
+`if (all(half <= vec3<f32>(0.0)))`。它的镜像测试锁定源码文本，配的失败消息却作出
+与契约相反的论断：「零范围的盒子正在撑大，而不是什么都不画」，可报出这句话时并没
+有任何东西在撑大。消息已经改了，取舍现在由行为测定。把 `box_template()` 的八个符
+号与十二个三角形，过一遍网格路径用的同一种角点缩放，三角形面积给出答案：立方体有
+12 个可绘三角形，一条轴塌缩的面片有 4 个，两条轴塌缩的线段有 0 个。`all` 两种扁
+平情形都接受，`any` 两种都拒绝。所以 `all` 留下了网格画不出的盒子，`any` 又拒掉
+网格画得出的盒子 -- 两种写法都不是网格的规则。已发布的那一版让能画的扁盒继续能
+画，这也正是 a347f3b 选择拒绝而不是钳到底的原因。`all` 会分歧的那一类盒子，如今
+从 API 走不到：`render/voxel.py` 拒绝任何一根轴上范围非正的砖块，而单元格三条轴
+等长。第二个用例把这种走不到实测出来，而不是口头断言；哪天某个资产让它变得可达，
+就会在这里失败，不会悄无声息。
+
+**文档那一行，和它花掉的余量。** 10.67 说 `setup_voxel` 用
+`let half = max(v.extent.xyz, vec3<f32>(1.0e-6));` 钳制记录的范围。代码其实是在
+拒绝。这句话已就地更正，也写清了它当初作出的论断。读剔除的那段时间里，四个已发布
+资产逐表示重测一遍：绘制盒越过中心跨度的最坏越界量是 0.5000 个单元格，对应的膨胀
+恰好 0.5 个单元格；另有几个表示用 float32 略微超过 0.5，幅度在资产自身的 ULP 尺
+度上。这就是 10.67 自己那句「砖块盒子的并集就是它们所包裹单元格的并集」，只是换
+成余量来讲，而不是拿盒子讲：单元格粒度下，半个单元格刚好够用，不带任何松弛。零余
+量值得在花掉它的地方点名，所以 `voxel_cull_bounds` 就在花掉它的那一行说明这一
+点，也不引入任何未经实测的 epsilon。
+
+**一块砖比半个单元格更宽。** `voxel_cull_bounds` 看不见 `brick_extent`。它给的余
+量是 `voxel_size / 2`，正好等于一个单元格的伸展范围，跟砖块毫无关系 -- 砖块每根
+轴上的半范围是 `brick_extent * voxel_size / 2`。10.67 的逐表示实测之所以得出
+0.0000 的越界量，只因已发布资产的表示 1 填满了自己的格阵 -- 每个 `brick_counts`
+条目都是 64 -- 而这是烘焙带来的性质。报告自己提的那条异议也很合理：这次测量的符
+号把方向取反了；任何关于烘焙的数字，都约束不住一条关于盒子的规则。这里改用构造：
+偏移 `(3, 3, 3)` 处一个已占据的单元格，落在四宽砖块内，间距 0.1，中心放在 0.35；
+绘制盒是 `[0.0, 0.4]`，剔除盒是 `[0.30, 0.40]`，低侧差三个单元格。实测把它记作
+`cull box short of the drawn box by 3.00 cells`。把一个四度锥对准那块砖的低侧，
+两种余量给出完全不同的答案：用绘制外壳时，这个表示进入光栅，绘出 144,000 个像
+素；只给半个单元格的余量时，它整个被剔掉，绘出 0 个。因此 `GpuGeometry` 携带
+`box_bounds`，也就是中心字段段与范围字段段在上传时从打包记录读回的那层外壳，并像
+记录一样过有限性门禁。`_Draw` 把它连同 `voxel_unit` 一起拷走，剔除优先用它。没有
+外壳的砖块仍取旧余量，只是如今会说明一声 --
+`voxel cull fell back to a half cell margin on a brick draw ...`。这是固定文本，
+进入 `fidelity_notes()["runtime"]`，CLI 帧应答带上它，状态行也把它计入条数。实测
+按粒度分别做，而不是只测一次：单元格粒度下，绘制外壳和撑大后的中心盒是同一个盒
+子，同一用例断言的正是这一点，所以已发布资产零越界这个结论坐实为装配效应，算不上
+这条规则正确的证据。
+
+**格线在同一条轴上重复迈步。** `grid_lines` 从固定配对里取出
+`near_axis, far_axis = perp`，于是三个方向走的是 y、x 和 x -- Z 从没抽稀过。
+docstring 描述的那个循环，代码并没有做。平面数按
+`max(2, round(extent / pitch) + 1)` 算，跨度不是整间距倍数的盒子就会越界：0.200
+的盒子，三个方向的越界量实测都是间距的 0.5。10.71 那道 `min(1.0, ...)` 钳制在本
+批次里删掉了，因为它治的只是症状。把钳制加回来也不算修法：平面从低面起按整间距铺
+开时，钳过的计数会把最后一个面顶到 `hi` 上，弄出不均匀的间距，所以计数和布局得一
+起改。现在平面数由跨度向下取整得出。信任下限取盒子自身坐标的八个 float32 epsilon
+除以间距，再封顶在四分之一个间距；这样一来，这么小的余量就算存储误差，不算关于
+资产的事实，整间距的盒子也不会因为 4e-7 报出参差。方向按 `(d+1)%3, (d+2)%3` 轮
+转，三个步骤恰好各走一条不同的轴。间距铺不满盒子时就会报告 --
+`voxel_grid_hint: %d axes whose pitch does not tile the box, remainder up to %.3f of a pitch on axis %s`
+-- 这条提示走同一份保真度列表的叠加层字段段。现在没有一条线跑出盒子：半宽为 1
+的盒子取间距 0.7，每个坐标都留在盒内，格阵间隔等于间距，三根轴各报一个 0.5 到
+1.0 之间的余数；三个恰好铺满的盒子则不报。真实资产不受扰动：48 次体素绘制，跨 24
+种间距、从 0.0091 到 0.1412，`voxel_grid_hint` 8415 px，全部层 19760 px，每帧重
+建开销 5.84 ms。
+
+**证据。** 十四个新用例花掉 2.46 s。`tests/selftest.py` 应答 1085 pass、0 fail、
+0 error、7 skip (0 blocked)，用时 88.50 s，落在上调后的 240 s 预算之内；负载见
+证读数起始 1.27x、结束 1.38x，都在 1.60 静默带之内。复跑同样答出 1085 个，用时
+83.99 s，起始样本 1.80x、结束样本 1.41x -- 那一轮开始时机器动静更大，结束时更
+小。 `test_render_voxel`（60）与 `test_render_debug`（50）合计跑出 110 个用例，
+用时 3.7 s。此前的两次运行赶上一台套件中途变忙的机器，分别带回五个和两个失败，无
+一例外都是耗时门禁，所在的模块本次改动触及不到 --
+`test_core_format.HierarchyProjectionAssetTest.test_fifty_cache_hits_stay_below_one_build`
+、
+`test_ui_app.TestAsyncLoad.test_the_event_loop_keeps_answering_through_a_long_load`
+和
+`test_ui_docks.TestFirstFrameAfterClose.test_closing_the_viewport_itself_leaves_nothing_owing_a_frame`
+-- 这三项在空闲进程上合计 0.909 s 通过。`tools/check_ascii.py` 扫过 85 个文件保
+持干净，`tools/check_py310.py` 扫过 71 个。本报告没有点名过的通道里什么都没动：
+五个属性通道仍在约 7,324 个像素上以 `xor=1` 保持一致，占并集的 0.01%，最大差
+1.00 LSB，单帧介于 1.8 与 3.0 ms 之间；正对平面姿态仍读作
+`hardware=4660 compute=4660 lost=0 mad=0.00 LSB`。这几个用例还不存在的时候，这台
+机器就已经突破了默认层级自身的 50 s 超时阈值 -- 10.67 在同一份代码库、同一种运行
+里报过 69.46 s -- 而 88.50 s 里那 2.46 s 并不是把它推过线的原因。
+
+**门禁。** `VoxelComputeLogicTest` 新增了几个用例。
+`test_the_near_plane_and_the_eye_plane_are_two_different_sets` 用两个函数实测三
+个见证盒子，要求构成差集的全部就是只越过近平面的那个盒子，眼点集合则是它的子集；
+`test_the_eye_count_needs_the_view_it_was_measured_with` 走进“视图不可用”这个入
+口，检查返回的行没做归一化，因为归一化会挪动着色器的阈值；
+`test_select_reports_the_two_declines_apart` 从一个替身光栅器读出四个计数和那条
+注记，断言旧的硬件措辞已不复存在；
+`test_the_colour_publish_is_atomic_on_the_branch_where_it_can_race` 与
+`test_the_resolve_reads_the_atomic_cells_as_plain_after_a_pass_boundary` 都以着
+色器文本为据；另有
+`test_the_zero_extent_reject_and_the_expansion_are_measured_not_argued` 和
+`test_both_divergent_extent_classes_are_unreachable_from_a_geometry`。
+`VoxelComputePixelTest` 新增
+`test_two_coincident_boxes_leave_no_hole_in_the_cell_colour`、
+`test_a_camera_inside_a_representation_declines_every_box_and_says_so` 与
+`test_a_box_across_the_near_plane_is_rasterized_by_the_compute_pass`；后两个在同
+一姿态下给两个后端各拍一帧，把每个丢掉的像素归到剪影的内部或边缘。
+`VoxelGranularityTest.test_a_brick_past_the_half_cell_margin_stays_in_the_frame`
+是剔除用例，在一次运行里实测两种粒度。`OverlayGeometryTest` 新增
+`test_the_three_directions_step_three_different_axes`，按每段线唯一踩动的那根轴
+给画出的线段重新分组，再要求结果是 `[0, 1, 2]`；另有
+`test_a_box_that_is_not_whole_pitches_stays_inside_itself`，与
+`test_a_whole_box_reports_no_remainder` 一前一后，夹住参差报告。一个既有锁定项改
+的是措辞而不是含义：零范围镜像测试如今指向行为用例，不再复述自己的猜测。
+
+**未作论断之处。** 单遍编码仍然依赖派发边界，而本裁定没有任何内容能证明这条依赖
+在第二个后端上也成立；修法是拆成独立的一遍，只是还没写出来，因为这笔成本归 L4。
+眼点计数取的是整个材质区间的整体世界外壳，所以它在区间层面从不漏报、宁可多报 --
+外壳上一个空格子的角能够到某个平面，而格子里没有任何体素够得到它 -- 着色器自己做
+出的拒绝却是逐体素判定的。`box_bounds` 在上传时就算好，所以条目建好之后再改动几
+何，留下的就是过期外壳，一直用到绘制签名改变；测试用 `set_items([])` 故意造出这
+种情况，而不是赌它不会发生。`voxel_grid_hint` 在砖块图景下照旧画单元格格阵，这是
+10.67 的选择，本次改动原样保留。参差注记说的是间距铺不满盒子，不是两者谁错了；
+至于远小于表示偏移的间距，它根本解算不出自己的格阵 -- 低于信任下限时，函数拒绝把
+这称作参差。这六个条目都不曾指望有像素差异，也确实没发现差异：画面本来就没有变
+化。错的是画面旁边的计数、一次存储的原子性、四句关于排序的话、10.67 的一行、剔除
+所读的那个盒子，还有格阵踩的那条轴。
+
+## 10.76 JSON 叫不出名字的数值在参数处直接拒绝，绝不写到线路上
+
+**报告内容。** 用户交来一个三条目批次 L6，把 `atreeviewer/cli/protocol.py`、控制
+器里的相机数值参数和 CLI 协议合规测试划为一条泳道的专属面，工作限定在
+`worktrees/dev6`，`main` 禁入。L6-1 说自己的相机动词就能毒化一个空会话，因为
+`HeadlessController.drive_camera` 对交来的参数只做一次裸的 ``float(arg)`` 转换；
+评审两次把它定为 P1，按多数意见定为 P2。L6-2 说 `protocol.envelope` 用 ``
+json.dumps`` 序列化且从未传 ``allow_nan=False``，于是一条应答可以带着裸词 ``NaN
+``，而第 6 节文档里写明的消费方解析不了它 -- 定为 P2 是因为需要显式投喂， dev4
+的 P1 已记录在案，而批次自己写明：修复优先级不随定级而定。L6-3 不是缺陷，而是一
+个空缺：第 6 节承诺每行恰有一个 JSON 对象，可任何测试都不曾像严格读取器那样读过
+一条应答。批次要求两个入口一起关上 -- 一个入口拒绝坏参数，一个入口让序列化器写不
+出那个词 -- 并要求把规则写在作出承诺的地方，紧邻外层结构。
+
+**调查结果。** `float()` 能把用户敲得出的字词拼成一个数，而环绕相机会把拿到的东
+西直接加上。评审实测 `camera orbit nan 0` 应答 `ok:true`、
+`eye: [NaN, NaN, NaN]`；在当前代码库里，同一行命令到达同一状态，而两个后果比报告
+说的更宽。不只相机应答会把 `camera_state()` 合进结果 -- `render` 和 `stats` 也携
+带它（契约 9.1.2）-- 毒性便从没人点名的动词流了出去。任务书给的出路也不止一条：
+`camera fit` 重设 `target` 和 `distance`，却不碰 `yaw`，实测为 `ok:true`、新距离
+17.903、`yaw` 仍是 `nan`；第二次 `load` -- 在
+`atreeviewer/cli/controller.py:744` 走到 `_reset_camera` -- 才恢复默认的 0.75。
+参数一经接受，就一路存续到会话重建。这个 bug 的形状，报告自己举的对照里就有：
+`_focus_camera` 自 10.36 起就拒绝非有限的盒角，所以这条规则早已存在，只是逐个动
+词各自实现，而最需要它的三个相机运动动词恰恰都没有它。`wait nan` 是同一个洞换了
+个动词：NaN 让 `limit <= 0.0` 为假，`atreeviewer/cli/controller.py:689` 处的时限
+护栏因此放它通过，`started + limit` 又让轮询循环的条件永远不可达，加载仍在进行，
+却报成 *"still running after nan s"* -- 正文里一个不代表任何时长的数字。线路这一
+侧，序列化器是同一句话的后半句：在默认的 ``allow_nan`` 下， ``json.dumps`` 会把
+这类值原样写成 `NaN` 与 `Infinity`，而 dev3 实测 `camera zoom inf`，那个词就直接
+出现在行内。
+
+**实际改动。** 两个入口加一张网，按这个顺序。
+
+*参数入口*设在语法里，因为用户敲的正是语法。`protocol.finite_float(text, what)`
+负责转换与拒绝，同时点名参数和它拒掉的文本；`protocol.Command.float_at` 如今让每
+个数值参数都先经过它，关掉 `wait` 与 `material <i> alpha_clip <value>` 靠的也是
+这个入口的副作用，而不是逐动词补丁。只有一个动词会在动作词后面接受一串数字，
+`Command.tail_floats` 就是为它新增的：对压根不是数字的词元，旧消息
+（`must be numbers`）原样保留；对那三个确是数字的词，新增 `must be finite`。
+`NON_FINITE_SPELLINGS` 集中列出这些拼写，供帮助文本、测试和本节共用。
+
+*数值入口*设在 `HeadlessController.drive_camera` 内部，紧跟帧护栏之后 -- 那条护
+栏由 `test_the_camera_door_takes_the_frame_guard_as_ruling_10_39_orders` 锁定为
+入口内首句 -- 这个入口查的是数值本身，不是文本。入口必须设在那里，不能只设在派发
+点，因为 UI 不经过 `execute`：`atreeviewer/ui/viewport_tab.py:2266` 把来自拖动、
+按键或飞行的 `[float(v) for v in values]` 直接递给门面，
+`atreeviewer/ui/viewport_tab.py:2242` 与 `:2292` 同样调用门面，
+`atreeviewer/ui/facade.py:1618` 与 `:2840` 再把请求转发给控制器，全程不问语法。
+只约束手敲文本的规则，会让这条路一直敞着。`_focus_camera` 保留自己那份检查，作为
+面向直接调用方的第二个入口；这正是 10.36 留下的形状，本裁定不撤销它。
+
+*网*兜在外层结构这一层，因为数值可能从这条泳道不设防的某个角落到达这一层：
+`_dumps` 以 ``allow_nan=False`` 序列化，而 `protocol.envelope` 把随之而来的
+`ValueError` 变成一条应答而不是一次崩溃 -- 出问题的浮点数降级成 `null`，`ok` 置
+为 false，`err` 按路径点名至多 `NON_FINITE_FIELD_LIMIT` 个字段，再对其余计数。实
+测一个在两个入口之后才设定材质表的会话：
+`reply carries 2 number(s) JSON cannot represent: data.value, data.params.normal_strength`
+；直接设定 `camera.yaw` 之后，`stats` 应答
+`reply carries 4 number(s) JSON cannot represent: data.camera.yaw, data.camera.eye[0], data.camera.eye[1], data.camera.eye[2]`
+。`ms` 同样处理：它是外层结构的另一个数字，又来自一次测量；量不出的时长写成
+`null` 并点名，而 `parse_envelope` 仍拒绝把 `null` 读回成计时。丢掉数值只是半个
+修法；这里是把 10.71 的规则用到外层结构本身 -- 说不出来的数字，报告为未说出，而
+不是舍入成一个说得出的数字。
+
+规则写在读者会遇到它的地方：`protocol.py` 的模块 docstring、`NUMBER_RULE` 作为
+`help_text()` 的最后一行与 `test_the_grammar_lists_the_new_verbs`、`COMMANDS` 的
+相机行、上文契约第 6 节的语法块与外层结构段，还有 README 的 `### Reply envelope`
+一节。
+
+**门禁。** 严格性的那一半放在共享运行器里，而不是本泳道的文件里，连谁也想不到的
+未更新套件都绕不过它：`harness.strict_reply_loads` 用
+`parse_constant=refuse_constant` 解码，而 `tests.harness.CliProcess.send` -- 全
+套件每一个 CLI 子会话都要经过的那个入口 -- 如今见到携带 `NaN` 或 `Infinity` 的应
+答就以 `HarnessError` 拒绝，原始行记进 `CliProcess.exchanges` 供字节级审计。其余
+部分交给九个点名的用例承担。`NumberProtocolTest`（六个用例，全部进程内）检查这张
+网兜得住每个毒值，也兜得住其余有限字段照常保留的载荷；检查非有限的 `ms` 换来的是
+拒绝而不是异常；检查 `protocol.parse_envelope` 与 `harness.strict_reply_loads`
+遇到一行宽松内容不会各走各的；检查语法的全部数值形式都拒绝
+`NON_FINITE_SPELLINGS` 里的每种拼写，而 `-2 1.5` 和 `wait 2.5` 照常通过；检查一
+个在两个入口之后被投毒的会话；并检查帮助文本、相机文档、第 6 节和 README 都写明
+这条规则。
+`GrammarErrorTest.test_every_line_this_conversation_wrote_is_strict_json` 审计池
+化子进程每条应答的原始字节，成功也罢、拒绝也罢；`GrammarErrorTest` 新增七行锁定
+的命令行，覆盖五种相机形式与两种 `wait` 形式。
 `test_cli_empty_session.EmptySessionPostureTest.test_a_non_finite_camera_argument_refuses_and_changes_nothing`
-asserts the refusal is the whole effect of the argument -- same state in, same state out, every
-camera scalar and vector finite, a legal move still a move, no wgpu device created -- and
+断言拒绝就是这个参数造成的全部效果 -- 状态进什么样、出什么样，每个相机标量与向
+量都有限，一次合法移动仍然算移动，没有创建 wgpu 设备 -- 而
 `EmptySessionWireTest.test_the_wire_refuses_a_non_finite_camera_argument_and_still_steers`
-proves it across the process boundary on the conversation that already exists: eight refusals
-and one legal orbit take the camera revision from 4 to 5, so a refusal counted as nothing.
+在进程边界另一侧、用已存在的那个会话证明同一件事：八次拒绝加一次合法环绕把相机
+修订号从 4 带到 5，所以一次拒绝不作数。
 
-**Evidence.**  The delivered run of this tree is 1080 pass / 0 fail / 0 error / 7 skip (0 blocked)
-in 92.45 s, exit 0, with the load witness pair 1.34x -> 1.36x inside the 1.60 quiet band
-(`--budget 600`, because of the guard paragraph below) [cache/l6_run_600b.txt].  The two suites
-this lane grew read `test_cli_end_to_end` 121 pass and 2 skip in 28.92 s and
-`test_cli_empty_session` 31 pass in 5.17 s, with `test_static_rules` (55) and `test_static_checks`
-(18) green beside them, so the
-changed envelope moved none of the shape gates 10.39 and 10.42 pin.  Everything new here costs
-6.9 ms of measured case time -- `NumberProtocolTest`'s six cases 3.8 ms (0.1 to 1.9 ms each),
-`GrammarErrorTest.test_every_line_this_conversation_wrote_is_strict_json` 2.2 ms, the two
-`test_cli_empty_session` cases 0.9 ms -- because no new child process was bought: the nine
-non-finite camera lines ride the `EmptySessionWireTest` conversation that already existed, and
-the seven newly pinned refusals ride the pooled children `GrammarErrorTest` already pays for.
+**证据。** 当前代码库的交付运行是 1080 pass / 0 fail / 0 error / 7 skip（0
+blocked），用时 92.45 s，exit 0，负载见证读数对 1.34x -> 1.36x 落在 1.60 静默带
+内（`--budget 600`，缘由见下文关于时限护栏的说明） [cache/l6_run_600b.txt]。本泳
+道扩充的两个套件报出 `test_cli_end_to_end` 121 pass、 2 skip、用时 28.92 s，
+`test_cli_empty_session` 31 pass、用时 5.17 s， `test_static_rules`（55）与
+`test_static_checks`（18）在旁全部通过，所以变更后的外层结构没有触动 10.39 与
+10.42 锁定的任何形状门禁。这里新增的一切合计花掉 6.9 ms 实测用例时间 --
+`NumberProtocolTest` 六个用例 3.8 ms（每个 0.1 到 1.9 ms）、
+`GrammarErrorTest.test_every_line_this_conversation_wrote_is_strict_json` 2.2
+ms、两个 `test_cli_empty_session` 用例 0.9 ms -- 因为一个新子进程都没多开：九条
+非有限相机命令行复用的是 `EmptySessionWireTest` 已有的会话，七条新锁定的拒绝行复
+用的是 `GrammarErrorTest` 本就在付费的池化子进程。
 
-Three claims are checked by mutation rather than by reading.
-`test_the_envelope_writes_no_number_json_has_no_name_for` states the pre-fix serializer as a fact
-about the standard library: `json.dumps` with the default `allow_nan` really writes the word, and
-`harness.strict_reply_loads` rejects the line it wrote.  `test_both_reply_doors_refuse_the_same_line`
-feeds one hand written line holding a bare `NaN`, shows a lenient `json.loads` reading it as a
-number and shows both strict readers this repo uses refusing it, so the gate is not an accident of
-one decoder.  `test_a_session_poisoned_behind_the_door_still_answers_legally` sets `camera.yaw`
-directly, behind both doors, and asks for a refusal naming `data.camera.yaw` where the tree used
-to answer a line `JSON.parse` rejects.
+三条论断由变异检验，而不是靠阅读。
+`test_the_envelope_writes_no_number_json_has_no_name_for` 把修复前序列化器的行为
+讲成一条标准库事实：默认 `allow_nan` 下的 `json.dumps` 确实写出那个词，而
+`harness.strict_reply_loads` 拒收它写出的那一行。
+`test_both_reply_doors_refuse_the_same_line` 喂入手写的一行，里面有一个裸
+`NaN`：宽松的 `json.loads` 把它读成一个数，本仓库使用的两个严格读取器都拒绝它 --
+所以这道门禁不是某个解码器的偶然。
+`test_a_session_poisoned_behind_the_door_still_answers_legally` 在两个入口之后直
+接设定 `camera.yaw`，要求得到的是一条点名 `data.camera.yaw` 的拒绝；此前的代码库
+在这里会答出一行 `JSON.parse` 拒收的内容。
 
-One run of the same tree, taken a few minutes earlier at 1.64x -> 1.48x [cache/l6_run_600.txt],
-was red on two cases
-outside this lane and both are timing rather than behaviour: `HierarchyProjectionAssetTest`'s
-50-cache-hits-vs-one-build comparison (0.0025 s against a 0.0022 s build) and
+同一代码库的另一次运行早几分钟采集，负载见证读数对 1.64x -> 1.48x
+[cache/l6_run_600.txt]，在本泳道之外留下两个失败用例，两个都是计时问题而非行为问
+题。一个是 `HierarchyProjectionAssetTest` 拿 50 次缓存命中跟单次构建做的对比
+（0.0025 s 对 0.0022 s 的构建），另一个是
 `TestFirstFrameAfterClose.test_closing_the_viewport_itself_leaves_nothing_owing_a_frame`
-(`owed: 0` where the probe wanted one).  Both are green in the quoted run.  That run's third
-failure was this lane's and is fixed: README's matrix row 6 had to grow with
-`REQUIREMENT_MAP` row 6, which is what 10.21's mirror gate checks.
+（探针等的是一帧尚未交付，读到的却是 `owed: 0`）。这两个用例在被引用的那次运行
+里都通过了。那一轮的第三个失败属于本泳道，也已经修好：README 的矩阵第 6 行要随
+`REQUIREMENT_MAP` 第 6 行一起增长，10.21 的镜像门禁查的就是这一点。
 
-**Not claimed.**  Four things this batch does not say it did.  *The material parameter door is
-still open*: `material <i> param <name> nan` converts with a bare ``float(token)`` at
-`atreeviewer/cli/controller.py:2655`, and the colour form at `:2530`, so the value still enters
-dev1's table and stays there.  What section 6 promises now holds anyway -- the reply is a refusal
-naming `data.value` and `data.params.normal_strength` -- which is the net doing its job over a
-state this lane does not own, and it is a symptom, not a fix.  The follow-up belongs to the
-material lane: the same `protocol.finite_float` call, at that verb's own argument.  *No claim
-that every number in the grammar is checked at the text door*: the two remaining raw conversions
-of a command argument are `:2016` (already finite-checked by 10.36) and `:2154` (checked by this
-ruling), and `int_at` cannot produce a non-finite value; a number converted inside a method body
-after its own parsing is outside what was changed here.  *No claim that `strict` means
-complete*: a refusal naming a dropped field is a failure to state a value, and no reader should
-mistake the `null` for a measurement of zero -- which is exactly why `ok` goes false with it.
-*And the delivered budget is not this lane's to re-cut*: `DEFAULT_BUDGET_S` (50 s, contract 10.8)
-is dev4's number, and an unraised run of this tree stops at 55.92 s inside `test_render_channels`
-with exit 3 -- a suite this batch did not touch, on a branch whose case count has grown from the
-806 README's last delivered record quotes.  The cost of this lane's own cases is the 6.9 ms in
-**Evidence** above, and it is milliseconds.  Two further items are left where they were found
-rather than edited: the P1/P2
-disagreement on L6-2 stays on record as the review wrote it (dev1 and dev4 P1, majority P2), and
-README's camera table is missing the `focus` and `voxel_granularity` rows, which is dev4's
-surface and pre-dates this batch.
+**未作论断。** 下面四件事，这个批次未作论断。*材质参数入口仍然开着*：
+`material <i> param <name> nan` 在 `atreeviewer/cli/controller.py:2655` 只用裸的
+``float(token)`` 转换，颜色形式在 `:2530` 也一样，所以那个值照样进入 dev1 的
+表，也一直留在表里。第 6 节现在的承诺仍然成立 -- 应答还是一条点名 `data.value`
+与 `data.params.normal_strength` 的拒绝 -- 那是那张网在本泳道不拥有的状态上起了
+作用，但这是症状，不是修法。后续工作属于材质泳道：在那个动词自己的参数上调用同一
+个 `protocol.finite_float`。*语法里的每个数字都在文本入口查过，这一点未作论断*：
+命令参数剩下的裸转换是 `:2016`（有限性已由 10.36 查过）和 `:2154`（由本裁定检
+查）。`int_at` 产生不出非有限的值。在方法体内、各自解析完之后才做的转换，落在本
+次改动之外。*`strict` 意味着完备，这一点未作论断*：字段丢掉时给出点名它的拒绝，
+意思是这个值没能陈述出来；读者不该把 `null` 当成对零的一次测量，所以 `ok` 随之置
+false。*而交付预算不归本泳道重切*：`DEFAULT_BUDGET_S`（50 s，契约 10.8）是 dev4
+的数字，当前代码库未上调预算的运行会在 `test_render_channels` 里停在 55.92 s，
+exit 3 -- 这个套件本批次没碰过，而这条分支的用例数早已从 README 上一份交付记录所
+引的 806 涨了上来。本泳道自己用例的成本就是上文 **证据** 里的 6.9 ms，单位是毫
+秒。另有两项保持原样，未做改动：评审对 L6-2 写下的 P1/P2 分歧按原样留档（dev1 与
+dev4 判 P1，多数意见判 P2）；README 的相机表少了 `focus` 与 `voxel_granularity`
+两行，那属于 dev4 的专属面，也早于本批次。
 
-**Numbering note.**  This section is 10.76, one past the merged 10.71 that the branch was cut at.
-It touches the same `protocol.py` the 10.71 round left alone and no code 10.71 changed, so it
-cannot disagree with it; it does correct one fact in the review that produced it, in **What came
-out** above -- `camera fit` does not clear a poisoned `yaw`.
+**编号说明。** 本节是 10.76，比分支切出时已经合并的 10.71 大一个编号。本节碰到的
+`protocol.py` 正是 10.71 那一轮原样放过的同一个文件，而本节不动 10.71 改过的任
+何代码，所以不可能跟 10.71 冲突。本节确实更正了引出本节的那份评审里的一个事实，
+见上文 **调查结果** -- `camera fit` 清不掉已经中毒的 `yaw`。
 
+## 10.77 不带参数的 pick 会恢复默认值，报告只做报告，隐藏的选区带不再发布
 
-## 10.77 A bare pick restores the default, a report reports, and a hidden band stops being published
+**报告内容。** 五个发现都落在同一个接缝上：大纲视图显示的内容，与会话自称已经选
+中的内容。本案针对 `worktrees/dev7` 立案，独占范围是 `atreeviewer/cli/**`、
+`atreeviewer/ui/facade.py`、`atreeviewer/ui/hierarchy_outline.py`、
+`docs/CONTRACT.md` 和两个测试模块，`main` 与同级 worktree 禁入。五个发现里，三个
+是当前代码库丢掉的行为，一个是从未接线的事件链，一个是本文件引用了不再持有所述内
+容的行号。每一条在采信之前都对照代码读回验证过，五条全部属实。报告自己并不知道，
+第一条发现其实是一段回归，是本分支在收尾 10.70 的那个提交里随包发布的 -- 下面的
+历史就从这里讲起。下文的 "HEAD" 指 `cded43f`，也就是本裁定尚未提交时实测的那个代
+码库。
 
-**The report.**  Five findings about the seam between what the outliner shows and what the session
-says is chosen, filed against `worktrees/dev7` with exclusive ownership of `atreeviewer/cli/**`,
-`atreeviewer/ui/facade.py`, `atreeviewer/ui/hierarchy_outline.py`, `docs/CONTRACT.md` and the two
-test modules, and with `main` and the sibling worktrees off limits.  Three are behaviors this tree
-lost, one is an event chain that was never wired, and one is this document citing lines that no
-longer hold what it says they hold.  Every one of them was read back against the code before it was
-believed, and all five are true.  What the report did not know is that its first finding is a
-regression this branch shipped in the very commit that closed 10.70, which is where the history below
-starts.  "HEAD" below means `cded43f`, the tree this ruling was measured against while uncommitted.
+**不带参数的动词是如何自己回答自己的。** 语法冻结以来，不带参数的 `pick` 在两个
+地方许下过同样的承诺：第 6 节的表格写着 "不带参数时恢复其默认值"
+（docs/CONTRACT.md:529），`protocol.py:31` 写着 "不带参数时恢复该节点的默认值"。
+可这两处写的行为，代码里从来没有实现过。10.70 之前，不带参数的动词执行的是
+`self.selection.pick(node)`，而那张映射只要经过 `add(node, replace=True)` 或
+`clear()` 就被清空，于是任何一次重新选择都会抹掉已经做好的选择，下一次不带参数的
+`pick` 便落到默认值上 -- 文档所写的行为是偶然撞上的，走的恰恰是 10.70 立文所要
+关闭的那个漏洞。`2a8b933` 把映射移进控制器，让它一直留着，落空的情形就此不再发
+生：`stored = self._picked_representation(int(node))` 成了 `ref is None` 分支最
+先尝试的一步，于是要走的那次 pick 永远还不回来。在生成的资产上实测节点 2（表示
+`[(0,1), (1,2), (2,3), (3,0)]`，默认表示 0）：`pick 0` 存下表示 1，接下来那次不
+带参数的 `pick` 应答 **1、`changed: false`**，而不是默认的 0。在 D 层的节点 0
+上：先 pick 21，然后菜单里的 "Controller Default" 条目把它留在 **21**。这个条目
+（`hierarchy_outline.py:2140`）只要节点有一个以上表示就会出现，而这份承诺产品并
+没有兑现：在真实会话里，它重新 pick 的正是这一行已经持有的那一层，所以想回去，唯
+一的办法是重新加载。只有测这个条目的那个替身，才按语法所说的样子应答。
 
-**How the bare verb came to answer itself.**  `pick` with no argument has promised the same thing in
-two places since the grammar was frozen: section 6's table ("no argument restores its default",
-docs/CONTRACT.md:529) and `protocol.py:31` ("no argument restores that node's default").  Neither one
-was ever implemented on its own terms.  Before 10.70 the bare verb read `self.selection.pick(node)`,
-a map that `add(node, replace=True)` and `clear()` emptied, so any re-selection erased the choice and
-the next bare `pick` fell through to the default -- the documented behavior arrived by accident,
-through the very leak 10.70 was written to close.  `2a8b933` moved the map to the controller and made
-it durable, and the fall-through stopped happening: `stored = self._picked_representation(int(node))` became
-the first thing the `ref is None` branch tried, so a pick could be asked for and never given back.
-Measured on the generated asset, node 2 (representations `[(0,1), (1,2), (2,3), (3,0)]`, default
-representation 0): `pick 0` stores representation 1, and the next bare `pick` answers **1 with `changed: false`**
-instead of the default 0.  On tier D, node 0: pick 21, then the menu's "Controller Default" entry
-leaves it on **21**.  That entry -- `hierarchy_outline.py:2140`, shown whenever a node has more than
-one representation -- was a promise the product did not keep: on the real session it re-picked the level
-the row already held, so the only way back was a reload, and only the stand-in it was tested against
-answered the way the grammar said it would.
+**这几个入口现在是什么。** `_match_representation`（`controller.py:1223`）现在是
+唯一的解析者，而且只读：不记录任何东西，不碰任何选区，也不通知任何人。`ref` 为
+`None` 意味着这个节点的默认值 -- 这里有意不去查已经存下的 pick，因为那份值是
+`pick <level>` 写进去的东西，不是 `pick` 该复述的东西。`choose`
+（`controller.py:1648`）就是那次匹配之后接着调用 `_apply_choice`
+（`controller.py:1660`），后者仍是唯一写 `_picks` 的入口。`describe`
+（`controller.py:3734`）不再调用选择器，它用三个键作答：`representation_index`
+是本次调用描述的那一层，`published_representation` 是会话将要绘制的那一层，
+`requested` 是递给它的那一层，什么都没递时为 `None`。这样一来，点名另一层的一次
+读取，就不会被误认成把它设为当前的一次 pick。这就是 10.69 定下的规则 -- 报告只读
+已经发布的状态，而不是发出命令 -- 如今用在那个仍然违背这条规则的动词上。同一条规
+则，10.69 在状态行抓到过违反，10.71 在每一处静默回退抓到过违反。大纲视图自己的那
+一半是 `session_selection()`（`hierarchy_outline.py:1474`）与
+`publish_settled_selection()`（`hierarchy_outline.py:1490`）；`set_filter`
+（`hierarchy_outline.py:1585`）不管筛选留下了什么，最后都以后者收尾，调用点在
+`:1621` 和 `:1622`。
 
-**What the doors became.**  `_match_representation` (`controller.py:1223`) is now the one resolver
-and it is read-only: it records nothing, touches no selection, notifies nobody, and a `ref` of `None`
-means the node's default -- the stored pick is deliberately not consulted, because it is what
-`pick <level>` writes rather than what `pick` repeats.  `choose` (`controller.py:1648`) is that match
-followed by `_apply_choice` (`controller.py:1660`), which stays the only door that writes `_picks`.
-`describe` (`controller.py:3734`) no longer calls the chooser at all; it answers with `representation_index` (what
-this call describes), `published_representation` (what the session will draw) and `requested` (which level it
-was handed, `None` when it was handed none), so a read that named another level cannot be mistaken for
-a pick that made it current.  This is 10.69's rule -- a report reads published state, it does not
-issue a command -- applied to the one verb that was still on the wrong side of it, and it is the same
-rule 10.69 found broken in the status line and 10.71 found broken in every silent fallback.  The
-outliner's own half is `session_selection()` (`hierarchy_outline.py:1474`) and
-`publish_settled_selection()` (`hierarchy_outline.py:1490`), and `set_filter`
-(`hierarchy_outline.py:1585`) ends on the second one (at `:1621`, `:1622`) whatever the filter left behind.
+**两道失效时放行的护栏。** 筛选从来不宣布收窄后的选区带。起因不是一个 bug，而是
+同一个表达式里两个各自独立的问题。其一，`set_filter` 的事后集合是从*候选*节点仍
+占有行号的那些行算出来的；筛选把捆绑行藏起来之后，这些行照样保有自己的行号，于是
+每次搜索都满足 `kept_after == kept_nodes`，即便模型已经拒绝了每个索引，发出的标
+志也为假。其二，那个标志写成 `emit = bool(rows) and ...`，候选列表为空本身就成了
+一次拒绝 -- 所以最需要公告的情形，也就是一次把每个已选行都藏起来的搜索，恰恰在结
+构上发不出公告。大纲视图自己的 `hierarchy_outline.py:set_selected_rows` 在
+`:1527` 也救不了场：`index_for_row` 在 `:654` 对已经被藏掉的行交回一个无效索引，
+这个方法把它丢弃，选区带就此无声收窄。这之后，面板与会话的分歧并非表面问题：
+`describe`、材质编辑器、视口高亮和 CLI 都读已经发布的选区，于是一直在替没人看得
+见的节点作答。在 HEAD 上实测，选中 0/1/2 行再搜索 `#0`，面板停在 `[0]`，会话停在
+`[0, 1, 2]`；搜索 `zzzznomatch` 时面板为空，会话仍持有全部三行。两种情形下
+`set_selection` 的调用数都是 **0**。
 
-**Two guards that failed open.**  The filter never announced a shrunk band, and the reason was not one
-bug but two independent ones in the same expression.  First, `set_filter` computed the after-set from
-the rows the *candidate* nodes still had numbers in; a bundle row keeps its number when the filter hides
-it, so `kept_after == kept_nodes` held on every search and the emit flag was false even where the model
-had refused every index.  Second, that flag was `emit = bool(rows) and ...`, which made an empty
-candidate list its own refusal -- so the case that most needs the announcement, a search that hides
-every chosen row, was the case structurally unable to make it.  The outliner's own
-`hierarchy_outline.py:set_selected_rows` at `:1527` is no rescue either: `index_for_row` at `:654`
-hands an invalid index for a hidden row and the method drops it, shrinking the band silently.
-What the panel and the session disagree about after that is not cosmetic: `describe`, the material
-editor, the viewport highlight and the CLI all read the published selection, so they keep answering for
-nodes nobody can see.  Measured on HEAD, choosing rows 0/1/2 and searching `#0` leaves the panel on
-`[0]` and the session on `[0, 1, 2]`; searching `zzzznomatch` leaves the panel empty and the session
-still holding all three, with **zero** `set_selection` calls in either case.
+**事件链，以及它不是什么。** 一次 pick 触到选区带之外的行时，确实改变了选区，却
+只发布 `pick`。`controller.py:1292` 处的选区带检查与 `:1204` 处的 `selection` 发
+布都是新增，而且发布是有条件的，所以带内的 pick 仍是一个事件。报告的另一半与消费
+方有关，读懂这一半恰恰改变了本裁定的形态：
+`facade.ControllerBridge.add_selection_listener`（`facade.py:2938`）在
+`atreeviewer` 中**没有任何调用者** -- 新增的 `TestModuleHygiene` 用例里，AST 遍
+历证明了这一点 -- 因为大纲视图推送自己的行，再从自己的模型读回，这正是 10.42 的
+单向入口。所以如实处理的话，修法不是加长白名单。`facade.SELECTION_EVENT`
+（`facade.py:3260`）这个名字，如今说清了桥转发的到底是哪个通道，而它正是
+`HeadlessController.notify` 已经路由进 `_selection_listeners`
+（`controller.py:837`、`:846`）时用的那个名字。这一配对由
+`test_the_ui_forwards_the_event_the_controller_publishes` 锁定，因为
+`atreeviewer/ui/facade.py` 不从 `atreeviewer.cli` 导入任何东西 -- 模块作用域内外
+皆不导 -- 也不该导入。已经发布的窗口仍然**没有**订阅者：链条止于
+`_forward_selection`（`facade.py:2944`），文档把它记作未接线，而不是描述成已经接
+好。健壮性用例会在有人接线它的那天失败，所以届时这一整段要按真实链条重写。要不要
+接线是设计决定，不是漏洞：大纲视图是会话选区带唯一的写入者，监听者只可能有一个客
+户，而那个客户本来就知情。
 
-**The event chain, and what it is not.**  A pick that reached a row outside the band changed the
-selection and published only `pick`; the band check at `controller.py:1292` and the `selection` publish
-at `:1204` are new here, and the publish is conditional so a pick inside the band stays one event.  The
-other half of the report was about the consumer, and reading
-it is what changed the shape of this ruling: `facade.ControllerBridge.add_selection_listener`
-(`facade.py:2938`) has **no caller anywhere in `atreeviewer`** -- the AST walk in the new
-`TestModuleHygiene` case proves it -- because the outliner pushes its rows and reads them back from its
-own model, which is 10.42's one-way door.  So the honest fix is not a longer whitelist.  One name,
-`facade.SELECTION_EVENT` (`facade.py:3260`), now says which channel the bridge forwards, and it is the
-name `HeadlessController.notify` already routes into `_selection_listeners` (`controller.py:837`,
-`:846`); the pairing is pinned by `test_the_ui_forwards_the_event_the_controller_publishes`, because
-`atreeviewer/ui/facade.py` imports nothing from `atreeviewer.cli` -- module scope or otherwise -- and
-must not.  What the shipped window still does **not** have is a subscriber: the chain ends at
-`_forward_selection` (`facade.py:2944`), which is documented as unwired rather than described away, and
-the hygiene case fails the day somebody wires it so this paragraph has to be rewritten with the real
-chain.  Wiring it is a design decision, not a leak: with the outliner as the only writer of the
-session's band, a listener would have one possible client and that client already knows.
+**文档漂移。** 第五个发现就是本文件，而且比报告里说的更糟。10.70 里每个行号都动
+过 -- `Selection` 原先引在 `controller.py:177`，如今在 :180，替换式 `add` 在
+`1232`/`:1248`，大纲链在 `1350, 1382`/`:1377, :1385, :1409`，资产门禁在 `261`/
+`:264`，映射在 `296`/`:299`，`_apply_choice` 在 `1185`/`:1188`，
+`_picked_representation` 在 `1417`/`:1433`，两处重置在 `638, 3756`/
+`:641, :3867`，`FakeController._chosen` 在 `1715, 2250`/`:1749, :2284`，第 3 节
+那句 "LOD 完全手动" 在 `342`/`:345` -- 对 10.69 施以同一次审计，又挪了五个：
+`FakeController.stats()` `2279`/`:2310`、`HeadlessController.stats()` `3661`/
+`:3785`、`draw_state()` `1404`/`:1425`、`_status_node_count` `1204`/
+`:main_window.py:1220`、`node_ids refused` 的吞掉处 `1057`/`:1072`。这十五处现在
+都已在各自的裁定之上改正。第 4 节的 `debug_layers()` 列表是有实质后果的那一处：
+那里只有五个名字，而 `channels.DEBUG_LAYER_NAMES`、`protocol.DEBUG_LAYERS`、本文
+件的 9.2 与 `test_cli_end_to_end.py:1245` 都持有六个，照第 4 节字面行事的读者会
+搭出一个缺 `voxel_grid_hint` 的面板。第 4 节现在列出六个，也点名了冻结它们的裁
+定。
 
-**Documentation drift.**  The fifth finding is this file, and it was worse than reported.  Every line
-number in 10.70 had moved -- `Selection` was cited at `controller.py:177` and is at :180, the replacing
-`add` at `1232`/`:1248`, the outliner chain at `1350, 1382`/`:1377, :1385, :1409`, the asset gate at
-`261`/`:264`, the map at `296`/`:299`, `_apply_choice` at `1185`/`:1188`, `_picked_representation` at
-`1417`/`:1433`, the two resets at `638, 3756`/`:641, :3867`, `FakeController._chosen` at `1715, 2250`/
-`:1749, :2284`, and the section 3 "LOD is fully manual" line at `342`/`:345` -- and the same audit over
-10.69 moved five more: `FakeController.stats()` `2279`/`:2310`,
-`HeadlessController.stats()` `3661`/`:3785`, `draw_state()` `1404`/`:1425`, `_status_node_count`
-`1204`/`:main_window.py:1220`, the `node_ids refused` swallow `1057`/`:1072`.  All fifteen are corrected
-above their own rulings now.  The `debug_layers()` list in section 4 was the substantive one: five names,
-while `channels.DEBUG_LAYER_NAMES`, `protocol.DEBUG_LAYERS`, 9.2 of this file and
-`test_cli_end_to_end.py:1245` all hold six, so a reader who took section 4 at its word built a panel
-missing `voxel_grid_hint`.  Section 4 now lists six and names the ruling that froze them.
+**门禁。** 十三个新用例加一次重写。上面每个行为都有一个落在真实控制器上的用例，
+而不是落在替身上的用例，因为 10.70 的诊断依然成立：
+`facade.py:FakeController.choose` 在 `:2853` 对 `ref is None`（`:2865`）的应答是
+调用 `default_representation`，而且还会数 `set_selection` 的调用次数，所以它一直
+表现得和文档描述的产品一致。正因如此，UI 用例
+`test_the_controller_default_entry_gives_the_default_back` 在 HEAD 上只在状态行
+失败 -- 在归位的表示本该出现的地方读到 `representation None`
+（`hierarchy_outline.py:1872`）-- 语义的门禁则落在别处。
+`tests/test_cli_end_to_end.py` 里，`SyntheticSessionTest` 持有
+`test_pick_defaults_to_the_selected_node`，它过去按名字断言的就是这段回归：
+`kept = self.ok("pick", "bare pick keeps the stored choice")` 加
+`assertFalse(kept["changed"])`，而这正是报告要求反过来的那条断言。如今它读的是恢
+复、第二次不带参数 pick 的幂等、光标交接和报告的两半。
+`tests/test_cli_end_to_end.py:RepresentationChoicePublicationTest` 在真实的
+`HeadlessController` 上新增四个用例：不带参数的 pick 把一行交回它自己的默认值；
+`describe` 报告一个层级而不去选择它；触到新行的 pick 会发布选区，带内的那一次不
+会；桥转发的事件就是控制器发布的事件。那四个用例对着 HEAD 的 `controller.py` 与
+`hierarchy_outline.py` 跑（由 `cache/l7_head_check.py` 换入并还原，草稿），返回
+**3 failures 和 1 error** -- 那个 error 是
+`KeyError: 'published_representation'`，键尚不存在 -- 改写的那条用例则失败于
+`1 != 0`。`tests/test_ui_docks.py` 新增三个筛选用例（隐藏若干行、隐藏整条带、什
+么都不隐藏 -- 最后一条只在选区真有差异时公告，而不是每次输入都公告）、一个菜单条
+目用例、桩数据源上的三个 `TestSelectionForwarding` 用例，还有健壮性遍历；在 HEAD
+上，筛选那一对失败于 `[0, 1, 2] != [0]` 与 `[0, 1, 2] != []`。
+`tests/test_ui_app.py` 新增
+`test_the_way_back_and_a_hidden_band_reach_the_shipped_session`，它在 D 层驱动真
+实窗口，经由菜单条目和一次搜索返回，在 HEAD 上以 `21 != 20` 失败。
 
-**The gate.**  Thirteen new cases and one rewrite, and each behavior above has one on the real controller
-rather than on the stand-in, because 10.70's diagnosis still holds: `facade.py:FakeController.choose`
-at `:2853` answers `ref is None` (`:2865`) by calling `default_representation` and counts
-`set_selection` calls, so it has always behaved the way the product was documented to.  That is why the
-UI case `test_the_controller_default_entry_gives_the_default_back` fails on HEAD only on its status line
-(`representation None` where the restored representation belongs, `hierarchy_outline.py:1872`) and why the
-semantics are gated elsewhere.  In `tests/test_cli_end_to_end.py`, `SyntheticSessionTest` holds
-`test_pick_defaults_to_the_selected_node`, which had been asserting the regression by name --
-`kept = self.ok("pick", "bare pick keeps the stored choice")` plus `assertFalse(kept["changed"])` -- which is the
-assertion the report asked to invert, and now reads the restore, the idempotent second bare pick, the
-cursor handoff and the two report halves.  `tests/test_cli_end_to_end.py:RepresentationChoicePublicationTest`
-adds four cases on a real `HeadlessController`: a bare pick returns a row to its own default, `describe`
-reports a level without choosing it, a pick that reaches a new row publishes the selection and one inside
-the band does not, and the event the bridge forwards is the event the controller publishes.  Against
-HEAD's `controller.py` and `hierarchy_outline.py` (swapped in and restored by `cache/l7_head_check.py`,
-scratch) those four return **3 failures and 1 error** -- the error is `KeyError: 'published_representation'`,
-the key not existing yet -- and the rewritten case fails `1 != 0`.  `tests/test_ui_docks.py` adds the
-three filter cases (rows hidden, whole band hidden, nothing hidden -- the last one holds the announcement
-to a diff rather than a tax on typing), the menu entry, three `TestSelectionForwarding` cases on a stub
-source, and the hygiene walk; on HEAD the filter pair fails `[0, 1, 2] != [0]` and
-`[0, 1, 2] != []`.  `tests/test_ui_app.py` adds `test_the_way_back_and_a_hidden_band_reach_the_shipped_session`,
-which drives the real window on tier D through the menu entry and a search, and fails on HEAD with
-`21 != 20`.
+**测试层级与像素。** `tools/check_ascii.py` 与 `tools/check_py310.py` 依旧干净，
+文件数仍是 10.70 记录的那 85 与 71 个。在可见桌面上跑
+`tools/visual_acceptance.py --budget 600`：60 次截图，0 failed，0 blocked，0 项
+检查失败，归档 5 compared / 0 drifted，exit 0，600 s 预算用去 63.6 s -- 读数与
+10.70 记录的同形。这正是预期结果：没有哪个验收步骤会去选择某个表示、输入一次搜
+索，或向 `describe` 索要一个层级，所以本裁定的改动没有一处能触达画面。交付的自测
+结果是 **1083 pass / 1 fail / 0 error / 7 skip**（实测 1084 个用例），用时
+100.50 s；对照 10.70 的 1044 与 10.71 的 1031，本裁定的十五个用例包含在内：
+`test_cli_end_to_end` 118 pass + 2 skip，`test_ui_docks` 263，`test_ui_app` 95。
+这个数字有两件事要照实说，不是粉饰。这一层在这台机器上已经装不进自身的 50 s 时限
+护栏 -- 两次运行都在中途停下，一次停在 `test_render_channels`，一次停在
+`test_cli_empty_session` -- 所以上面的数字是按工具自己的建议 `--budget 110` 记录
+下来的；工具的负载见证读数显示，两个样本都**高于**安静区间（起始 2.89x、结束
+3.13x）。这正是 10.30 定下的规矩：从当前代码库引用的计时数字必须报出自己的负载，
+否则不值得引用。而那唯一一个失败用例，与 10.70 为
+`test_fifty_cache_hits_stay_below_one_build` 记录过的是同一类：
+`TestAsyncLoad.test_the_event_loop_keeps_answering_through_a_long_load` 比较两个
+实际耗时样本（"无负载时事件循环每 9.93 ms 应答一次，但在一次加载期间漂移到 14.11
+ms"），单独运行时 0.85 s 通过，在 362.9 ms 的窗口内最大间隔是 71.9 ms。本裁定触
+碰的代码没有一行会在那条用例里运行；记在这里，是为了让下一位读者不把这笔账算到
+10.77 头上。
 
-**Tiers and pixels.**  `tools/check_ascii.py` and `tools/check_py310.py` clean, at the same 85 and 71
-files 10.70 recorded.  `tools/visual_acceptance.py --budget 600` on a visible desktop: 60 shots, 0 failed,
-0 blocked, 0 checks failed, archive 5 compared / 0 drifted, exit 0, 63.6 s of the 600 s budget -- the same
-shape 10.70 recorded, which is the expected result, because no acceptance step chooses a representation,
-types a search, or asks `describe` for a level, so nothing in this ruling reaches a picture.  The
-delivered selftest is **1083 pass / 1 fail / 0 error / 7 skip** (1084 cases measured) in 100.50 s, against
-10.70's 1044 and 10.71's 1031, with this ruling's fifteen cases inside it: 118 pass + 2 skip in
-`test_cli_end_to_end`, 263 in `test_ui_docks`, 95 in `test_ui_app`.  Two things about that number are
-stated rather than smoothed.  The tier no longer fits its own 50 s guard on this machine -- two runs
-stopped mid-tier, one at `test_render_channels` and one at `test_cli_empty_session` -- so the figure above
-was recorded under the tool's own suggestion, `--budget 110`, and its load witness says both samples were
-**above** the quiet band (2.89x at the start, 3.13x at the end), which is exactly what 10.30 settled: a
-timing figure quoted from this tree names its load or it is not worth quoting.  And the one red case is
-the same species 10.70 recorded for `test_fifty_cache_hits_stay_below_one_build`:
-`TestAsyncLoad.test_the_event_loop_keeps_answering_through_a_long_load` compares two wall-clock samples
-("the loop answered every 9.93 ms without a load but drifted to 14.11 ms during one") and passes alone in
-0.85 s, max gap 71.9 ms inside a 362.9 ms window.  None of the code this ruling touches runs in it, and it
-is recorded here so the next reader does not charge it to 10.77.
+**未作论断。** 下面是本裁定原样留下、不去动的五件事。已发布的窗口里，没有任何东
+西订阅选区通道：这个通道的名字如今在代码里只陈述一次，那个入口自己说明它转发什
+么，健壮性用例会在有人接线的那天失败 -- 增设订阅者是本报告未曾要求的产品决定，而
+大纲视图是选区带唯一的写入者；监听者恰好只可能有一个客户，那个客户本来就知情。不
+带参数的 `pick` 仍然是*写入*默认值而不是删除条目，所以"选了默认值"与"什么都没选"
+在帧上仍然无法区分；那是 10.70 的未作论断条目，原样未动；本裁定改变的是不带参数
+的 pick 会落到哪一层，而不是这个动作会不会被记住。选择仍然不绘制（10.42，
+`test_choosing_a_representation_never_draws_the_row` 仍在断言这一点），pick 仍然
+不级联到子节点，这里也没有任何东西会把一个 pick 跨进程持久化。`describe` 的三个
+键是增量的，而这个动词没有产品 UI 的调用方 -- 仅有的两个是 `controller.py:4050`
+与 `:3935` 处的 CLI 派发 -- 所以只读改动对窗口不可见、对线路可见，而线路正是报告
+读它的地方；日后想用这三个键的检查器必须自己开口问，而不是假定这一问移动了选区
+带。文档那一半的修正范围是有限的：上面改正的引用只包括报告点名的加上本分支触碰过
+的那些，不包括文件的全部历史，所以远至 10.1 的裁定仍带着已经挪动的行号。长久的修
+法是一个工具检查：解析提交所编辑小节里的每个裸 `file:NNN` 引用，只要点名的那行既
+不含引用的符号，也不含关于它的注释，检查就判定失败；那是个值得单独占一个编号的题
+目，塞进一次行为修复里随包发布，就会把本次这个改动藏掉。
+## 10.78 只命名了窗口一部分面板的归档，不决定其余部分的排布
 
-**Not claimed.**  Five things this ruling leaves where it found them.  Nothing subscribes to the
-selection channel in the shipped window: the name is now stated once in code, the door says what it
-forwards, and the hygiene case fails the day somebody wires it -- adding a subscriber is a product
-decision this report did not ask for, and with the outliner as the only writer of the band a listener
-would have exactly one possible client, which already knows.  A bare `pick` still *writes* the default
-rather than deleting the entry, so "chose the default" and "chose nothing" remain indistinguishable on
-the frame; that is 10.70's non-claim untouched, and this ruling changes which representation the bare verb
-picks, not whether the act is remembered.  Choosing still does not draw (10.42, still asserted by
-`test_choosing_a_representation_never_draws_the_row`), picks still do not cascade to children, and
-nothing here persists a pick across processes.  `describe`'s three keys are additive and the verb has
-no production UI caller -- the only two are the CLI dispatch at `controller.py:4050` and `:3935` --
-so the read-only change is invisible to the window and visible on the wire, which is where the report
-read it from; an inspector that later wants it must ask, not assume the ask moved the band.  And the
-documentation half is bounded: the citations corrected above are the ones the report named plus the ones
-this branch touched, not the file's whole history, so rulings back to 10.1 still carry line numbers that
-have moved.  The durable fix is a tool check that resolves every bare `file:NNN` cite in the sections a commit
-edits and goes red when the named line holds neither the cited symbol nor a comment about it; that is a
-subject with its own number, and shipping it inside a behavior fix would have hidden this one.
+**症状。** 八份清单合并之后，某个启动窗口打开时，Hierarchy Outliner 叠在
+Material Editor 之上，同处右列 -- 即 `split_v` 排布 -- 而
+`DockManager.layout_mode()` 回答 `tabs`，Layout 菜单勾选着 "Tabs"，且没人选定过
+任何链式排布。用随包发布的资产在 1280x800 实测：
+`viewport:1 (left, 0,36,806,742)`、`hierarchy:2 (right, 807,36,473,330)`、
+`material:3 (right, 807,367,473,411)`。两个停靠面板排进了同一列，模式却只声称一
+个。这正是 10.68 的版本门禁所说的那种情形：排布不得谎报自身状态 -- 只是走到这一
+步的那条分支，门禁的注释当初没有覆盖。
 
-## 10.78 An archive that names part of the window does not decide the arrangement of the rest
+**合并如何让这个问题得以出现。** 不是因为改动了排布代码：`restore()` 连同其中的
+`apply_layout_mode` 分支，与本文件截取时（`cded43f`）的那份逐字节相同；决定某个
+模式建不建的那行代码也原封未动，还坐在 `dock_manager.py:1056`。挪动的是采信归档
+的时刻。`9f4e2ed` 与 `4eb4ecf` 关闭了先写后读门禁：外壳在 `restore()` 读完之前不
+得持久化（`dock_manager.py:211-220`），于是窗口第一次应用的，是*上一个写入方*留
+下的那份几何，而不是同一会话刚用自己的默认值盖过章的那份。这正是 10.68 裁定的内
+容，只是那次裁定还有一个当时无人度量的后果：上一个写入方未必是持有本窗口这些面板
+的那个窗口。自检程序就是这样一个写入方（在较早的提交上）。三个启动用例用
+`make_window(..., restore_layout=False)` 构建了各自的外壳，且不传 `settings=`
+（当时位于 `tests/test_ui_app.py:1224`、`:1880`、`:4477`）；另一个 CLI 冒烟驱动
+同样构建了 `MainWindow(controller=controller)`（当时位于
+`tests/test_cli_end_to_end.py:4389`）。于是它们写进了产品自己的 `PerLeafLab`/
+`ATreeViewer` 键 -- `_fresh_settings` 之所以存在，正是因为测试套件不许这样做
+（`tests/test_ui_app.py:640`）-- 而最后那个用例归档的窗口只持有 `viewport:1`。较
+早的构建会在每次启动时覆写存储，悄悄把这一点治好；遵从存储之后，归档本身就成了排
+布。
 
-**The symptom.**  After the eight lists merged, a launched window opened with the Hierarchy Outliner
-stacked above the Material Editor inside the right column -- the `split_v` arrangement -- while
-`DockManager.layout_mode()` answered `tabs`, the Layout menu ticked "Tabs", and nobody had chosen a
-chain.  Measured at 1280x800 against the shipped asset: `viewport:1 (left, 0,36,806,742)`,
-`hierarchy:2 (right, 807,36,473,330)`, `material:3 (right, 807,367,473,411)`.  Two docks laid out in one
-column under a mode that claims one, which is the arrangement lying about itself that the version gate
-of 10.68 says it must not be -- reached through the branch that gate's comment does not cover.
+**为何这个模式从未修好它。** `restore()` 先读 `dock/layout_mode`，因为用户选定的
+模式是一条指令而不是几何；只有存储顺序与在用顺序不同，才按存储的模式重建。把一份
+`["viewport:1"]` 的归档用到持有 `viewport:1, hierarchy:2, material:3` 的窗口
+上，什么也不会重排 -- 存储的那几个 id 正好是在用列表的开头 -- 于是
+`_restore_order` 返回 False，`apply_layout_mode` 从未运行。
+`QMainWindow.restoreState` 只为一个停靠面板记录过嵌套关系，只好自行安排另外两
+个。报告于是与画面不相符，而 UI 与 CLI 的每一次读取都以报告为准。
 
-**How the merge made it reachable.**  Not by touching the arrangement code: `restore()` and the
-`apply_layout_mode` branch inside it are byte-identical to the ones this file was cut at
-(`cded43f`), and the line that decides whether a mode gets built sat at `dock_manager.py:1056` unchanged.
-What moved is when the archive is believed.  `9f4e2ed` and `4eb4ecf` closed the write-before-read gate,
-so a shell may not persist until `restore()` has read (`dock_manager.py:211-220`), and for the first time
-the geometry a window applies is the one the *previous writer* left instead of the one the same session
-had just stamped with its own defaults.  That is what 10.68 ruled, and it has a consequence nobody
-measured there: the previous writer is not always a window that held the panels this one holds.  The
-self test is such a writer (older tree).  Three startup cases built their shells with
-`make_window(..., restore_layout=False)` and no `settings=` (then `tests/test_ui_app.py:1224`, `:1880`,
-`:4477`), and one CLI smoke driver built `MainWindow(controller=controller)` the same way (then
-`tests/test_cli_end_to_end.py:4389`), so they wrote the product's own `PerLeafLab`/`ATreeViewer` keys --
-`_fresh_settings` exists precisely because the suite may not (`tests/test_ui_app.py:640`) -- and the last
-of them archived a window holding `viewport:1` alone.  An earlier build healed that silently, by
-overwriting the store on every launch; honouring the store turned the archive into the arrangement.
+**裁定。** 归档只给一部分面板烘焙了几何，比窗口实际持有的少，那描述的是一个更小
+的窗口，所以不能拿它决定排布：只要归档漏掉一个在用面板的名字，`restore()` 就应用
+存储的模式，和它重排已命名面板时一样。归档真正覆盖到的部分，仍由归档自己定 -- 顺
+序、隐藏集合、它命名过的那些面板的宽度 -- 所以一份完整归档依然不必付出重建的代
+价：`test_two_sessions_on_one_archive_agree_on_hidden_set_and_geometry` 依然能在
+`BALANCE_SLACK_PX` 之内读回 520/700，存储的 `grid` 或 `split_v` 依然一见即建。
+这种替换会主动声明自己：`DockManager.restore_note()`（`dock_manager.py:279`）承
+载那句话，`MainWindow.snapshot()` 以 `layout_note` 发布它
+（`main_window.py:1776`）；空备注意味着归档被原样应用了。这就是 10.71 的规则 --
+用了兜底就得声明 -- 而现在落到的，是唯一一处这样的接缝：它的兜底是几何，不是取
+值。
 
-**Why the mode never repaired it.**  `restore()` reads `dock/layout_mode` first, because a mode the user
-chose is an instruction and not a geometry, and then rebuilt from it only when the stored order differed
-from the live one.  An archive of `["viewport:1"]` against a window holding `viewport:1, hierarchy:2,
-material:3` reorders nothing -- the stored ids are the head of the live list -- so `_restore_order`
-returned False, `apply_layout_mode` never ran, and `QMainWindow.restoreState`, which had recorded a
-nesting for one dock, improvised for the other two.  The report and the picture then disagreed, and the
-report won every read the UI and the CLI have.
+**写入方。** 那四处现在传入一块临时存储（`tests/test_ui_app.py:1225`、`:1882`、
+`:4482`、`tests/test_cli_end_to_end.py:4991`），测试套件因此不可能再在任何用户的
+排布里留下一个谁也没打开过的窗口。`TestProcessExitCodes` 仍然写真实的键，而且这
+是有意留着的：它经由 `run_gui` 在子进程中启动产品，那块存储归产品所有，而它归档
+的是一个完整且自洽的窗口。要把用户自己的排布彻底挡在测试运行之外，得给 `run_gui`
+加一个 `settings=` 旋钮，而 `launch_once` 已经带着这个旋钮（app.py:549）；那是
+一个应当单独占一个编号的产品接口决策，不是偷偷塞进这次修复的补丁。
 
-**The ruling.**  A geometry archived for fewer panels than the window holds describes a smaller window,
-so it is not trusted with the arrangement: `restore()` applies the stored mode whenever the archive
-leaves a live panel unnamed, as well as when it reorders the ones it named.  What the archive does speak
-to stays its own -- the order, the hidden set, and the widths of the panels it named -- so a complete
-archive still costs no rebuild, `test_two_sessions_on_one_archive_agree_on_hidden_set_and_geometry`
-still reads its 520/700 back inside `BALANCE_SLACK_PX`, and a stored `grid` or `split_v` is still built
-on sight.  The substitution names itself: `DockManager.restore_note()` (`dock_manager.py:279`) carries
-the sentence, `MainWindow.snapshot()` publishes it as `layout_note` (`main_window.py:1776`), and an
-empty note means the archive was applied as written.  This is 10.71's rule -- a fallback has to say it
-was taken -- read at the one seam where a fallback had been made of geometry instead of a value.
-
-**The writers.**  Those four sites now pass a scratch store (`tests/test_ui_app.py:1225`, `:1882`,
-`:4482`, `tests/test_cli_end_to_end.py:4991`), so the suite cannot leave a window nobody opened in
-somebody's arrangement.  `TestProcessExitCodes` still writes the real keys and is left that way on
-purpose: it launches the product in a child through `run_gui`, the product owns that store, and what it
-archives is a complete self-consistent window.  Keeping a person's arrangement out of the test run
-entirely needs a `settings=` knob on `run_gui`, which `launch_once` already carries (app.py:549); that
-is a product surface decision with its own number, not a fix smuggled into this one.
-
-**The gate.**
+**门禁。**
 `test_an_archive_of_a_smaller_window_does_not_chain_the_panels_it_never_saw`
-(`tests/test_ui_docks.py:899`) archives a viewport-only window, restores it into a three-panel one, and
-asserts one laid-out rect per area group plus the note that says why.  It fails on the tree before this
-ruling with `3 != 1 : [('A', (0, 0, 1280, 722)), ('B', (0, 723, 1280, 38)), ('C', (0, 762, 1280, 38))]`
--- the chain, caught as a chain rather than as a width nobody asked for.
+（`tests/test_ui_docks.py:899`）先归档一个只有视口的窗口，再把它恢复进一个三面板
+的窗口，然后断言每个区域分组只有一个排布好的矩形，外加那条说明原因的备注。在本次
+裁定之前的那个代码库上，这个用例以
+`3 != 1 : [('A', (0, 0, 1280, 722)), ('B', (0, 723, 1280, 38)), ('C', (0, 762, 1280, 38))]`
+失败 -- 抓出来的是一条链本身，而不是一个没人索要的宽度。
 
-**Numbering note.**  10.78 is the next free number after the eight lists' 10.72-10.77, and it is not one
-of those lists: it arrived after the merge, from the field, against `main`.  Nothing in the eight
-reports named it, which is what a write-before-read gate that had been shipping for two phases was
-expected to do -- the archive was never wrong before, because nobody read it.
+**编号说明。** 10.78 排在八份清单的 10.72-10.77 之后，是下一个空闲编号，但它不在
+那八份清单里：这一条是合并之后在实际使用中冒出来的，针对 `main`。八份报告没有一
+份点名过它，而这恰恰是那道先写后读门禁本该有的表现 -- 那道门禁随包发布已有两个阶
+段 -- 归档从前从不出错，因为没人读过它。
 
-## 10.79 LOD 0 is the finest level, and a representation list is the stored order with the mesh last
+## 10.79 LOD 0 是最细的层级，表示列表就是存储顺序，网格排在最后
 
-**The symptom.**  Three sentences in this repository, and one docstring in the reader, each
-said a different thing about the same list.  `docs/CONTRACT.md:180` froze the API sketch as
-"coarse to fine, mesh last"; `docs/CONTRACT.md:720` recorded as *container errata* that
-"coarse to fine order is the stored `voxel_representation_indices` order; the finest voxel entry is
-the last one"; and `atreeviewer/cli/_fallback.py:31-33` at that tree stated the v4 fact and
-then refused it: a node's range "is stored **fine to coarse**, LOD0 first, where format 3
-stored it coarse to fine.  The display order the viewer contract freezes stays coarse to
-fine".  Both halves were true at once, which is the definition of a contract that started to
-disagree with the file it describes.  The reader reconciled them by sorting, `np.argsort(
--errors, kind="stable")`, in `core/model.py` and in its fallback mirror.  Both sorts are gone
-now: `HierarchyIndex.representations` and `FallbackResource.representations` each walk the span.
+**症状。** 本仓库里有三句话，加上读取器的一段 docstring，对同一份列表各说各话。
+`docs/CONTRACT.md:180` 把 API 草图冻结为 "coarse to fine, mesh last"；
+`docs/CONTRACT.md:720` 则以*容器勘误*记录了 "从粗到细的顺序就是存储下来的
+`voxel_representation_indices` 的顺序；最细的体素条目是最后一个"；而当时那次提交
+里的 `atreeviewer/cli/_fallback.py:31-33` 先陈述 v4 的事实，随后又否认这个事实：
+一个节点的区间"以**从细到粗**存储，LOD0 在前，而格式 3 曾以从粗到细存储。查看器
+契约冻结的显示顺序仍是从粗到细"。两半同时为真，契约就是这样开始与它所描述的文件
+分歧的。读取器过去靠排序调和两边：`core/model.py` 和它的降级镜像都执行
+`np.argsort(-errors, kind="stable")`。如今两处排序都不见了：
+`HierarchyIndex.representations` 与 `FallbackResource.representations` 各自直接
+遍历区间。
 
-**The decision.**  It goes the other way, and this is the frozen form of it.
+**决定。** 方向取了另一边，下面就是冻结下来的形式。
 
-- LOD index 0 is the **finest** level.  This is the builder's own sentence, not a viewer
-  preference: `AssemblyTreeResources.h:65` documents `voxelIndexCount` as "Number of voxel
-  representations, ordered fine to coarse: LOD0 is the finest."  The retired reading, in which a
-  higher number was a finer level, is a property of the earlier documents -- the same field at
-  `b5a40087:AssemblyTreeResources.h:65` still ends "ordered coarse to fine" -- and of nothing
-  the viewer has to keep.
-- `representations(node)` returns the node's voxel span in **container storage order**, with
-  no sort.  A builder that ever wrote the span the other way round produced a corrupt file,
-  and the reader says so (10.82) instead of repairing it into agreement.
-- The node's mesh representation, when it has one, is appended **after every voxel level of
-  that node**, because a mesh is not a rung on the ladder.
-- Therefore the returned list is **not monotonic** in `lod_error`, and `reps[-1]` is the mesh,
-  not the finest level.  A consumer that reads the end of the list as "the finest" gets the
-  mesh's zero error and calls it a voxel level.
+- LOD 索引 0 是最**细**的层级。这是构建器自己的原话，不是查看器的偏好：
+  `AssemblyTreeResources.h:65` 把 `voxelIndexCount` 记作"体素表示的数量，按从细
+  到粗排序：LOD0 是最细的"。退役掉的那种读法 -- 数字越大层级越细 -- 出自早先的文
+  档：同一字段在 `b5a40087:AssemblyTreeResources.h:65` 里仍以 "从粗到细排序" 结
+  尾；那种读法从来就不是查看器必须保留的东西。
+- `representations(node)` 按**容器存储顺序**返回节点的体素区间，不做排序。构建器
+  若把区间反过来写，产出的就是损坏的文件，读取器会明说文件损坏（10.82），不会替
+  它修成一致。
+- 节点若有网格表示，网格就追加在**这个节点每一个体素层级之后**，因为网格不是 LOD
+  层级中的一档。
+- 因此返回列表在 `lod_error` 上**并非单调**，`reps[-1]` 是网格，不是最细的层级。
+  谁把列表末端读成"最细"，谁拿到的就是网格的零误差，还会把它误当成一个体素层级。
 
-**The evidence that storage order is the fine end first.**  Re-read off the four shipped assets on
-2026-12-20 through the merged reader (dev5's dump keys under `order` are untracked; `tests/test_core_format.py` asserts the same direction on the shipped bytes):
-asset A has 1181 multi-level spans, **all 1181** strictly increasing, and **zero** coarse-end or
-fine-end ties and zero descents; B 787/787/0, C 618/618/0, D 146/146/0.  A's ladder
-lengths are `{4: 251, 5: 572, 6: 264, 7: 94}`, its 1186 internal spans are length 1, and
-the deepest span of any asset is 7.  Stored order and ascending `lod_error` are the same order on
-every span, which is why the sort 10.79 removed from `HierarchyIndex.representations` was
-reordering an already-sorted list; the disagreement hid in a label, not in the picture.
+**存储顺序以细端为先的证据。** 2026-12-20 用合并后的读取器重读四个随包发布的资产
+（dev5 在 `order` 下的转储键未被版本跟踪；`tests/test_core_format.py` 在随包发布
+的字节上断言同一个方向）：资产 A 有 1181 个多层区间，**全部 1181** 个严格递增，
+粗端或细端的并列数为 **零**，下降数也是零；B 为 787/787/0，C 为 618/618/0，D 为
+146/146/0。A 的 LOD 层数分布为 `{4: 251, 5: 572, 6: 264, 7: 94}`，A 的 1186 个内
+部区间长度都是 1，任一资产最深的区间是 7。每一个区间里，存储顺序都与 `lod_error`
+的升序一致，所以 10.79 从 `HierarchyIndex.representations` 移除的那个排序，重排
+的是一份本来就已排好的列表；分歧藏在一个标签里，不在画面上。
 
-**The evidence that the mesh is not a rung.**  A mesh row is a different kind of row, and the
-file says so twice.  Every representation row a voxel span references has `type` 1 and no
-referenced mesh row does: on A the 1224 rows reached through `voxel_index_offset` carry
-`type == REPRESENTATION_TYPE_VOXEL` and the 7 rows reached only through `mesh_representation_index` carry
-`type == REPRESENTATION_TYPE_MESH`
-(same split on B 830/7, C 636/3, D 164/3 -- keys `rows_referenced` and `mesh_rows`).  And a mesh
-row's stored `lod_error` is 0.0 on all 20 of those rows across the four assets, while the voxel
-rows of the same tables span 0.001627 to 19.793034 (A), 0.001627 to 13.340306 (B), 0.001627 to
-5.583223 (C) and 0.001627 to 3.505415 (D) (key `voxel_row_lod_error`).  A value-only rule over the whole list therefore selects the
-mesh as the "finest" thing a node has.  That is why 10.80 names its helpers after voxels.
+**网格并非 LOD 层级一档的证据。** 网格行是另一种行，文件两处都这么说。体素区间引
+用的每个表示行都带 `type` 1，引用到的网格行却没有一个如此：拿 A 来说，经
+`voxel_index_offset` 抵达的 1224 行都是 `type == REPRESENTATION_TYPE_VOXEL`，只
+能经 `mesh_representation_index` 抵达的 7 行都是
+`type == REPRESENTATION_TYPE_MESH`（B 830/7、C 636/3、D 164/3 也是同样的划分 --
+键 `rows_referenced` 与 `mesh_rows`）。四个资产一共 20 个这样的网格行，存储的
+`lod_error` 全是 0.0；同一张表里，体素行的取值范围是 0.001627 到 19.793034
+（A）、0.001627 到 13.340306（B）、0.001627 到 5.583223（C）与 0.001627 到
+3.505415（D）（键 `voxel_row_lod_error`）。所以一条只按取值扫整份列表的规则，会
+把网格当成节点拥有的 "最细" 之物。这就是 10.80 把辅助函数按体素命名的原因。
 
-**What this retires, and what has landed.**  `docs/CONTRACT.md:180` and `docs/CONTRACT.md:721-723`
-are marked in place as superseded by this ruling, and `docs/FORMAT.md` 8.1 is restated on values.
-The core reader has moved: its docstring at `atreeviewer/core/model.py:686-703` states the stored
-order and says no sort may be added there, and `voxel_label` at `:1314-1322` prints the rank from
-the stored span with LOD 0 named as the finest level.  The degraded reader agrees: its mirror
-opens "The node's representations in the order the container stores them" and walks the span
-with no sort, so it hands back the same rank the core reader does for the same node and level.
-Its own docstring records what the sort cost -- 146 of D's 296 nodes labelled the wrong way --
-and that is the disagreement 10.81's parity gate refuses to let come back, so nothing here
-waits on the deletion of a sort any more; the deletion is the merged tree.
+**本裁定退役与落地的内容。** `docs/CONTRACT.md:180` 与
+`docs/CONTRACT.md:721-723` 的原处都已注明本裁定取代了它们，`docs/FORMAT.md` 8.1
+则按取值重述了一遍。核心读取器已经改过：`atreeviewer/core/model.py:686-703` 的
+docstring 写明存储顺序，并声明那里不许再加排序；`:1314-1322` 处的 `voxel_label`
+按存储的区间打印等级，把 LOD 0 称作最细的层级。降级读取器保持一致：它的镜像以"
+节点的各表示，按容器存储它们的顺序"开头，遍历区间而不排序，所以同一节点同一层
+级，降级读取器交回的等级与核心读取器相同。镜像的 docstring 记下了那个排序的代价
+-- 在 D 的 296 个节点里，排序把 146 个的等级标反了 -- 而这种分歧正是 10.81 的对
+等门禁不许再放回来的。所以这里没有哪一项还在等谁删掉某个排序；删掉排序的，正是合
+并后的代码库。
 
-**Why a recorded pick survives the flip.**  Because a pick is stored as a representation id, not as a
-position: `self._picks[int(node)] = int(rep_index)` at `atreeviewer/cli/controller.py:1674`,
-read back by `chosen_representation` at `:1956-1963`.  What does not survive is a *transcript*: a
-recorded `pick 2` line is a list index (`atreeviewer/cli/protocol.py:64`), and its target
-moves with this ruling.  10.83 is the mitigation -- every reply names the values as well as
-the slot, so an old line can be re-read against the file it came from.
+**为何已记录的 pick 能挺过这次翻转。** 因为 pick 存的是表示 id，不是位置：
+`self._picks[int(node)] = int(rep_index)` 位于
+`atreeviewer/cli/controller.py:1674`，`:1956-1963` 处的 `chosen_representation`
+再把它读回。无法原样留存的是*转录记录*：一行记录里的 `pick 2` 是一个列表下标
+（`atreeviewer/cli/protocol.py:64`），而这个下标指向的目标已随本裁定变了位置。
+10.83 是缓解措施 -- 每条回复同时写明取值和槽位，一行旧记录因此能对照它出自的那个
+文件重新解读。
 
-**What was waiting, and what is closed.**  `atreeviewer/core` was dev1's and `atreeviewer/cli`
-was dev4's (`docs/CONTRACT.md:15`, `:49`); both sorts are gone from the merged tree, so the
-paragraph above that opened "Waiting on code" is a record of who owned which half, not an
-open item.  `cli/_fallback.py`'s `representations` states the stored order where it used to
-ask for a reorder, and its label numbers the stored rank; `docs/CONTRACT.md:180` reads the same.
+**此前待办与现已闭合的事项。** `atreeviewer/core` 归 dev1 所有，
+`atreeviewer/cli` 归 dev4 所有（`docs/CONTRACT.md:15`、`:49`）；两处排序都已在合
+并后的代码库里消失，所以上面那段以"待代码落地"开头的文字，记录的是"谁拥有哪一半
+"，不是一个未结事项。`cli/_fallback.py` 的 `representations` 原先要求重排，如今
+在同一处写明存储顺序，标签也按存储的等级编号；`docs/CONTRACT.md:180` 说法相同。
 
-## 10.80 Coarsest and finest are named by value, over voxel rows, with one tie-break
+## 10.80 最粗与最细按取值定义，只论体素行，并列另有裁决
 
-**The decision.**  Any selection rule over a representation list is written in terms of
-`lod_error`, and in exactly one way.  The word "coarsest" is itself the builder's: a node's own
-`lodError` is documented as "Error of the node's coarsest representation"
-(`AssemblyTreeResources.h:57`)
+**决定。** 任何从表示列表里做选取的规则，都要按 `lod_error` 写，而且只有一种写
+法。"coarsest" 本来就是构建器的用词：节点自身的 `lodError` 记作"节点最粗表示的误
+差"（`AssemblyTreeResources.h:57`）。
 
-- the **coarsest** voxel representation of a node is the one with the *maximum* `lod_error`;
-- the **finest** voxel representation is the one with the *minimum* `lod_error`;
-- a tie is broken by the **smallest LOD index**, i.e. the row that comes earlier in the
-  storage order of that node's span, which is the same rank 10.79 makes `voxel_label` print.
+- 节点的**最粗**体素表示是 `lod_error` 取*最大值*的那一个；
+- **最细**体素表示是 `lod_error` 取*最小值*的那一个；
+- 出现并列时，按**最小的 LOD 索引**裁决 -- 也就是这个节点区间里存储顺序更靠前的
+  那一行，即 10.79 规定由 `voxel_label` 打印的那个等级。
 
-The comparison is over the node's **voxel** representations.  A mesh row is excluded, not
-because it is unimportant but because its `lod_error` is a placeholder: 0.0 in the file
-(`docs/FORMAT.md` section 5), and `atreeviewer/core/model.py:729` sets the same value on the
-viewer side.  0.0 is the minimum of every ladder, so including the mesh would make every mesh
-the "finest level" and every branch node default to a mesh it does not own.
+比较只针对节点的**体素**表示。网格行排除在外，不是因为它不重要，而是因为它的
+`lod_error` 是个占位值：文件里是 0.0（`docs/FORMAT.md` 第 5 节），
+`atreeviewer/core/model.py:729` 在查看器这一侧也设成同一个值。0.0 是任何 LOD 层
+级序列里的最小值，所以一旦把网格算进来，每个网格都会变成 "最细层级"，每个分支节
+点的默认选择也会落在它并不拥有的网格上。
 
-**The only entry points.**  `atreeviewer/core/model.py:finest_voxel` (def `:115`) and
-`coarsest_voxel` (def `:146`), landed, are the names dev7 proposed in its retired
-order-impact report.  No other call site computes an extremum: a second
-implementation is a second opinion, which section 10.2 already forbids for this rule.
-Two stand-ins are tolerated, `cli/controller.py:_coarsest_voxel` and `ui/facade.py:pick_voxel`.
+**仅有的入口点。** `atreeviewer/core/model.py:finest_voxel`（定义在 `:115`）与
+`coarsest_voxel`（定义在 `:146`）已经落地，这两个名字正是 dev7 在那份已退役的顺
+序影响报告里提出过的。没有别的调用点在算极值：再写一份实现就会引入第二种判定口
+径，而第 10.2 节对本规则不允许这样。两个替身可以留下：
+`cli/controller.py:_coarsest_voxel` 与 `ui/facade.py:pick_voxel`。
 
-**The rule that is *not* changed.**  Section 9.5's three branches stay exactly as written
-(`docs/CONTRACT.md:741-742`): a branch node takes its coarsest voxel level, a leaf that owns a
-mesh takes the mesh, any other node takes its finest voxel level, `None` only when there is no
-geometry.  Only the *resolution* of "coarsest" and "finest" moves, from a slot to a value.  In
-the merged code calls the helpers instead of a slot --
-`atreeviewer/core/resource.py:366` and `:374`, `atreeviewer/cli/controller.py:1566` and `:1570`
-and `:1607`, `atreeviewer/ui/facade.py:2782` and `:2787` -- which is what 10.81 asked for.
+**没有*改动*的那条规则。** 第 9.5 节写三条分支的那段文字原封不动
+（`docs/CONTRACT.md:741-742`）：分支节点取自己最粗的体素层级，有网格的叶节点取那
+个网格，其余任何节点取自己最细的体素层级，只有完全没有几何时才取 `None`。改变的
+只有 "coarsest" 与 "finest" 的*判定方式*：从槽位改成取值。合并后的代码调用的是辅
+助函数，不是某个槽位 -- `atreeviewer/core/resource.py:366` 与 `:374`、
+`atreeviewer/cli/controller.py:1566`、`:1570` 与 `:1607`、
+`atreeviewer/ui/facade.py:2782` 与 `:2787` -- 这正是 10.81 要求的。
 
-**Parity is part of the ruling.**  `AtreeResource.default_representation`
-(`atreeviewer/core/resource.py:328`) and `HierarchyProjection._build_representatives`
-(`atreeviewer/core/model.py:1134`) must resolve to the same row for every node of every fixture.
-This is dev7's requirement from the retired order-impact report and it survives the merge: the
-parity is what proves the two sites were rewritten the same way, and the fixture it needs is
-one whose ladder has at least two levels and a *repeated coarsest* value, because that is the
-shape on which a slot read and a value read disagree.  It cannot be caught today on the
-shipped assets' branch nodes, which carry exactly one level each (10.89), so the fixture is the
-only place this is testable.
+**对等性是裁定的一部分。** `AtreeResource.default_representation`
+（`atreeviewer/core/resource.py:328`）与
+`HierarchyProjection._build_representatives`
+（`atreeviewer/core/model.py:1134`）在每个测试 fixture 的每个节点上，都必须解析
+到同一行。这个需求出自 dev7 那份已退役的顺序影响报告，并且在合并中保留下来：两处
+是否按同一种方式重写过，正是由这条对等性来证明。这个需求要求的 fixture 至少要有
+两级 LOD 层级，还要带一个*重复的最粗值*，因为按槽位读和按取值读，恰好会在这种形
+态上给出不同结果。这个问题今天在随包发布资产的分支节点上抓不到，那些节点每个恰好
+只带一层（10.89），所以 fixture 是唯一可测之处。
 
-**Ties are not hypothetical, but they are no longer on disk.**  On the retired format 4 bake,
-94 of A's 1181 multi-level spans ended with two levels sharing a `lod_error` (that report's keys
-`ties_coarse_end`, `tied_spans_first20`), 1 of B's 787 did, and C and D had none; A's tied pair
-read 0.0258899592 at 661 voxels then the same value at 472.  The shipped format 5 tiers carry no
-tie anywhere -- A's 1181, B's 787, C's 618 and D's 146 multi-level spans each repeat a value in
-no position, and the smallest gap between two levels of a span is 0.00092955 on all four -- so
-the tie-break is load-bearing only where a ladder can still repeat a level: a bake one rung
-longer than the quantum grid separates, and the synthetic fixture this ruling asks for.  "Earliest in
-storage order" therefore needs no second key today, and no shipped file can show which end a
-different key would pick.
+**并列不是假想，但已不在磁盘上。** 已退役的格式 4 烘焙里，A 的 1181 个多层区间有
+94 个以两个层级共享一个 `lod_error` 收尾（报告里的键 `ties_coarse_end`、
+`tied_spans_first20`），B 的 787 个里有 1 个如此，C 与 D 一个没有；A 的那对并
+列，在 661 个体素处读得 0.0258899592，随后在 472 个体素处是同一个值。随包发布的
+格式 5 里，各层级处处没有并列 -- A 的 1181、B 的 787、C 的 618 与 D 的 146 个多
+层区间在任何位置都不重复取值，四个资产上，同一区间相邻两层的最小间隔也都是
+0.00092955 -- 所以并列裁决真正起作用的，只剩 LOD 层级还可能重复取值的几处：比量
+子网格所能区分的再多一档的烘焙，以及本裁定要求的合成 fixture。因此"在存储顺序中
+最早" 这个说法今天不需要第二个键，也没有任何随包发布的文件能显示换一个键会选中哪
+一端。
 
-## 10.81 No positional read of a representation list survives
+## 10.81 表示列表上不得留下位置式读取
 
-**The decision.**  Outside the two helpers of 10.80, `atreeviewer/` contains no expression that
-selects a representation by position.  Banned forms, on any list a `representations()` call
-produced: `x[0]`, `x[-1]`, `i == len(x) - 1`, and any loop that "remembers the last one".  A
-site that wants an end of the ladder calls `finest_voxel` or `coarsest_voxel`; a site that
-wants the row the user chose reads the recorded representation id.
+**决定。** 除 10.80 的两个辅助函数之外，`atreeviewer/` 里不许出现任何按位置选取
+表示的表达式。禁掉的这些写法，针对的都是每一次 `representations()` 调用产出的列
+表：`x[0]`、`x[-1]`、`i == len(x) - 1`，以及任何"记住最后一个"的循环。想取 LOD
+层级某一端，就调 `finest_voxel` 或 `coarsest_voxel`；想拿用户所选那一行的位置，
+就读记录下来的表示 id。
 
-**The inventory this ruling named, and where each read stands now.**  Eight reads and two
-comments on the tree this section was cut at; the merged tree answers every one of them:
+**本裁定点名的清单，以及每处读取如今的状态。** 本节截取时的那份代码里一共有八处
+读取和两段注释；合并后的代码库把它们逐一交代清楚了：
 
-| site as named (older tree) | the merged tree |
+| 当时命名的位置（较早的提交） | 合并后的代码库 |
 |------|------|
-| `atreeviewer/core/resource.py:344` | was `return reps[0]`; now `default_representation` takes `coarsest_voxel(reps)` at `:366` |
-| `atreeviewer/core/resource.py:348` | was `return reps[-1]`; now the same method returns `finest_voxel(reps)` at `:374` |
-| `atreeviewer/cli/controller.py:1046` | was `index == len(reps) - 1`; now `representations` compares the recorded id at `:1474` |
-| `atreeviewer/cli/controller.py:1125` | was `picked = reps[0]`, the branch rule; now `_coarsest_voxel(reps, index)` in `default_representation` |
-| `atreeviewer/cli/controller.py:1129` | was `picked = reps[-1]`, the finest; now `_finest_voxel(reps, index)` in the same method |
-| `atreeviewer/cli/controller.py:1154` | was `return reps[-1]` with no default match; now `_finest_voxel(reps, int(node))` in `_match_representation` |
-| `atreeviewer/ui/facade.py:2266` | was `return dict(rows[0])`; now `coarsest_voxel(voxels)` in `FakeController.default_representation` at `:2782` |
-| `atreeviewer/ui/facade.py:2270` | was `return dict(rows[-1])`; now `finest_voxel(voxels)` in the same method at `:2787` |
-| `atreeviewer/cli/controller.py:1118-1119` | comment gone; `default_representation` states the value rule at `:1560-1564` |
-| `atreeviewer/cli/_fallback.py:1082-1083` | comment gone; `_fallback.py:representations` at `:1406` states the order it walks |
+| `atreeviewer/core/resource.py:344` | 原本是 `return reps[0]`；现在 `default_representation` 在 `:366` 取 `coarsest_voxel(reps)` |
+| `atreeviewer/core/resource.py:348` | 原本是 `return reps[-1]`；现在同一个方法在 `:374` 返回 `finest_voxel(reps)` |
+| `atreeviewer/cli/controller.py:1046` | 原本是 `index == len(reps) - 1`；现在 `representations` 在 `:1474` 比较记录下来的 id |
+| `atreeviewer/cli/controller.py:1125` | 原本是 `picked = reps[0]`，即分支规则；现在是 `default_representation` 里的 `_coarsest_voxel(reps, index)` |
+| `atreeviewer/cli/controller.py:1129` | 原本是 `picked = reps[-1]`，即最细的一层；现在是同一个方法里的 `_finest_voxel(reps, index)` |
+| `atreeviewer/cli/controller.py:1154` | 原本是 `return reps[-1]`，且没有默认匹配；现在是 `_match_representation` 里的 `_finest_voxel(reps, int(node))` |
+| `atreeviewer/ui/facade.py:2266` | 原本是 `return dict(rows[0])`；现在是 `FakeController.default_representation` 里的 `coarsest_voxel(voxels)`，在 `:2782` |
+| `atreeviewer/ui/facade.py:2270` | 原本是 `return dict(rows[-1])`；现在是同一个方法里的 `finest_voxel(voxels)`，在 `:2787` |
+| `atreeviewer/cli/controller.py:1118-1119` | 注释删掉了；`default_representation` 在 `:1560-1564` 写明取值规则 |
+| `atreeviewer/cli/_fallback.py:1082-1083` | 注释删掉了；`:1406` 的 `_fallback.py:representations` 写明它遍历的是哪个顺序 |
 
-**What replaces the stand-ins.**  `atreeviewer/ui/facade.py:FakeController.default_representation`
-(`:2718`) answers a session that has no pick and no default by value, through `coarsest_voxel` (`:1007`) and
-`finest_voxel` (`:1015`) with `sole_row` (`:1023`) behind them; `dict_rows[0]` is a comment at `:864`.  A node
-whose representation the session cannot resolve reports that it cannot resolve it, per 10.71's
-rule that a value the asset never stated is reported as unstated: the answer is `None` plus a
-note, and the draw set skips the node, which is the shape 10.42 already gives a node that is on
-the frame with nothing to draw.
+**替身换成了什么。**
+`atreeviewer/ui/facade.py:FakeController.default_representation`（`:2718`）在没
+有 pick 也没有默认值的会话里负责给出取值，走 `coarsest_voxel`（`:1007`）和
+`finest_voxel`（`:1015`），两个函数的底层都由 `sole_row`（`:1023`）兜底；
+`dict_rows[0]` 如今只是 `:864` 处的一条注释。会话解析不出某个节点的表示，就照实
+报告解析不出，依据是 10.71 的规则：资产从未声明的取值，就按未声明上报。答案是
+`None` 再加一条备注，绘制集合跳过这个节点，这正是 10.42 早已为"在帧上却没有可绘
+制之物"的节点定下的形态。
 
-**What is out of scope, stated so nobody sweeps it up.**  `entries[0]` at
-`atreeviewer/render/renderer.py:1100` and `:1145` selects a *draw entry*, `rows[0]` at
-`atreeviewer/ui/hierarchy_outline.py:1626` an outline row, `facade.py:box_numbers` at `:1983`
-a bounds readout and `facade.py:representation_items` at `:1046` a boundary note.  None of them
-is a representation list, so none of them is what this ruling bans a call site from reading.
+**不在范围内的内容，说明出来以免误扫进来。**
+`atreeviewer/render/renderer.py:1100` 与 `:1145` 处的 `entries[0]` 挑的是一个*
+绘制条目*；`atreeviewer/ui/hierarchy_outline.py:1626` 处的 `rows[0]` 是一行大
+纲；`:1983` 处的 `facade.py:box_numbers` 是一个边界读数；`:1046` 处的
+`facade.py:representation_items` 是一条边界备注。这些没有一个出自表示列表，所以
+都不在本裁定禁止调用点读取的范围内。
 
-**The gate.**  The check is static, because the failure mode is a call site that runs fine and
-picks the wrong level: a rule in `tests/test_static_rules.py`, which is already the home of
-source-shaped rules, that fails on any banned form whose receiver names a representation list
-(`reps`, or `entries`/`rows` produced by a `representations` boundary) outside the two helpers.
-It is paired with the fixture rule of 10.80, and the same file gates the degraded branch as
-an assertion today: `test_the_degraded_lod_rule_still_picks_the_finest_voxel_for_a_meshless_leaf`
-(`tests/test_static_rules.py:1220`) fails if a meshless leaf stops answering with the least
-`lod_error` voxel row, which is the case that had to move with the sort.
+**门禁。** 这项检查是静态的，因为它的失效形态是调用点运行正常却选错了层级。规则
+放在 `tests/test_static_rules.py`，那里本就是存放源码形态规则的地方：只要在两个
+辅助函数之外出现某种禁用形式，且其接收者名字指向表示列表（`reps`，或由
+`representations` 边界产出的 `entries`/`rows`），就判失败。这条规则与 10.80 的夹
+具规则配成一对。同一个文件今天还用一条断言守住降级分支：
+`test_the_degraded_lod_rule_still_picks_the_finest_voxel_for_a_meshless_leaf`
+（`tests/test_static_rules.py:1220`）一旦某个无网格的叶节点不再返回 `lod_error`
+最小的体素行，这条断言就会失败，而那正是当初不得不随排序一起改动的情况。
 
-**What landed of this.**  dev1's two helpers exist and every read in the table above was
-rewritten in the merge, so `atreeviewer/core`, `atreeviewer/cli/controller.py` and
-`atreeviewer/ui/facade.py` are clean, and dev4's degraded reader is clean too: the sort and
-the "representations must arrive coarse to fine" assertion are both gone from the merged
-tree, so the reader and its rule moved in one commit as this section asked.
+**其中已落地的部分。** dev1 的两个辅助函数已经存在，上表里的每处读取也都在合并中
+改写过，于是 `atreeviewer/core`、`atreeviewer/cli/controller.py` 和
+`atreeviewer/ui/facade.py` 都是干净的，dev4 的降级读取器同样干净。那个排序，连同
+"representations 必须以从粗到细到达"这条断言，都已在合并后的代码库里消失；所以
+读取器和它的规则按本节的要求，在同一个提交里一起改到位了。
 
-## 10.82 A node span whose lod_error decreases is refused; a tie is not
+## 10.82 lod_error 递减的节点区间一律拒绝；并列不会
 
-**The decision.**  A file whose `voxel_index_offset` span, read in stored order, drops in
-`lod_error` anywhere is corrupt, and the reader refuses it.  Strict increase is explicitly
-**not** required: equal adjacent values are legal, and they are what the retired format 4
-bake was full of.
+**决定。** 一个文件的 `voxel_index_offset` 区间，按存储顺序读下来，只要有任何一
+处出现 `lod_error` 下降，文件就算损坏，读取器要拒绝这样的文件。这里明确 **不**要
+求严格递增：相邻取值相等是合法的，已退役的格式 4 烘焙里满是这种相等。
 
-**The message, landed.**  One ASCII line, identical in both readers: `node %d voxel span is not
-stored fine to coarse: lod_error %g then %g at representation %d, payload byte %d`
-`atreeviewer/core/container.py:validate_tree` at `:766` (stage 4), mirrored by its oracle
-`atreeviewer/cli/_fallback.py:_check_voxel_spans` at `:1150`; `single_line_ascii` keeps each one a single
-line.  It names the node id, both values and the byte offset of the offending `lod_error`
-lane, and adds the representation id, because an unpointable refusal is one no builder hears.
+**消息，已落地。** 报错是一行 ASCII，两个读取器里完全相同：
+`node %d voxel span is not stored fine to coarse: lod_error %g then %g at representation %d, payload byte %d`
+。这条拒绝位于 `atreeviewer/core/container.py:validate_tree` 的 `:766`（第 4 阶
+段），它的独立判定基准 `atreeviewer/cli/_fallback.py:_check_voxel_spans` 在
+`:1150` 镜像了同样的检查；`single_line_ascii` 保证每一条消息都是单行。消息写明节
+点 id、两个取值、出错那条 `lod_error` 字段段的字节偏移，再附上表示 id，因为给不
+出位置的拒绝，构建器收到也无从下手。
 
-**Why ties must not trip it.**  Measured on the retired format 4 bake of 2026-12-13: 94 of A's
-multi-level spans ended in a tied pair, 1 of B's did, and C and D had none, and no span
-decreased anywhere (that report's keys `ties_coarse_end` and `decreasing_spans`), so a
-strict-increase gate would have rejected A and B outright.  Re-read off the shipped format 5
-assets on 2026-12-20, no span repeats a value at all: A has 1181 multi-level spans, B 787, C
-618, D 146, and every one of them increases strictly, the closest two levels anywhere
-0.00092955 apart.  Current data therefore cannot separate "increasing" from "non-decreasing";
-only a synthetic span can, which is what the repeated-coarsest fixture 10.80 asks for is for.  The rule stays as
-written because the retired bake is the proof that a builder emits a tie, and 10.80's
-tie-break needs a legal tie to break.
+**为何并列不得触发拒绝。** 2026-12-13 在已退役的格式 4 烘焙上实测过：A 有 94 个
+多层区间以一对并列收尾，B 有 1 个，C 与 D 一个没有，且没有任何区间在任何位置下降
+（报告里的键是 `ties_coarse_end` 与 `decreasing_spans`）。一道要求严格递增的门
+禁，当场就会把资产 A 与 B 整体拒掉。2026-12-20 重读随包发布的格式 5 资产，没有任
+何区间重复取值：A 有 1181 个多层区间，B 787，C 618，D 146，而且每一个都严格递
+增，最接近的两个层级在任何一处也相距 0.00092955。所以现有数据区分不了"递增"与"非
+递减 "，只有合成区间能做到，而那正是 10.80 要求的重复最粗值 fixture 的用途。规则
+保持原样：已退役的烘焙就是构建器会产出并列的证明，10.80 的并列裁决也需要一个合法
+的并列来裁。
 
-**The mirror rule.**  `atreeviewer/cli/_fallback.py` is an independent reader and must be
-neither looser nor stricter, for the reason 10.79 made concrete: a reader that sorts cannot
-report a disorder it repaired.  Both halves are code now: the refusal sits in
-`_check_voxel_spans` (def `:1106`) at `:1149-1156`, and `FallbackResource.representations`
-at `:1406` walks the stored order with no sort, so the open half of 10.79 is a closed half.
+**镜像规则。** `atreeviewer/cli/_fallback.py` 是一个独立的读取器，既不许更松，也
+不许更严，理由正是 10.79 坐实的那一条：会排序的读取器报不出它自己已经修好的紊
+乱。如今这两半都有了代码：拒绝的逻辑位于 `_check_voxel_spans`（定义在 `:1106`）
+的 `:1149-1156`，`FallbackResource.representations` 在 `:1406` 按存储顺序遍历而
+不排序。这样一来，10.79 未结的那一半就闭合了。
 
-**Where it sits in the gate order.**  After the container and version gates
-(`atreeviewer/core/container.py:validate`: container gates `:312-338`, array-table agreement
-`:371-391`), and inside the node-table pass that already refuses a span reaching outside the
-index array (`atreeviewer/core/model.py:node_voxel_representations` at `:677-681`, and
-`validate_tree` stage 3 at `container.py:743-748`).  A falling span is a *node* property, so
-the node id is in hand there; `ContainerHeader.validate` has none, which is why it is stage 4.
+**它在门禁次序中的位置。** 这一步排在容器门禁与版本门禁之后
+（`atreeviewer/core/container.py:validate`：容器门禁 `:312-338`、数组表一致性
+`:371-391`），也发生在遍历节点表的过程里；那次遍历早就拒绝过越出索引数组之外的区
+间（`atreeviewer/core/model.py:node_voxel_representations` 在 `:677-681`，加上
+`container.py:743-748` 处的 `validate_tree` 第 3 阶段）。区间下降是*节点*属性，
+走到那里时节点 id 已在手；`ContainerHeader.validate` 却拿不到这个 id，所以这一步
+排在第 4 阶段。
 
-**Why refusing is cheaper than repairing.**  `docs/FORMAT.md` lists the conditions
-this reader refuses rather than guesses at, and the ladder belongs there for the same reason the
-others do: the alternative is a viewer that renders a tree whose LOD selection is the reverse of
-the builder's, which produces a picture that looks plausible at every distance and wrong at all
-of them.  A file from a retired builder stores the same ladder the other way round, and this
-gate is one more reason such a file cannot be misread as a supported one, alongside the version
-gate itself (`SUPPORTED_FORMAT_VERSIONS = (5,)`, `atreeviewer/core/container.py:38`).
+**为何拒绝比修复更便宜。** `docs/FORMAT.md` 列出了本读取器宁可拒绝也不猜测的条
+件，LOD 层级顺序也因同样的理由列在其中。另一个选项是把这棵树照原样渲染出来：它的
+LOD 选取和构建器相反，会产出一幅在每个距离上看似合理、却在所有距离上都是错的画
+面。已退役构建器产出的文件会把同一组 LOD 层级反过来存；这道门禁与版本门禁本身并
+列，正是这类文件不可能被误读成受支持文件的又一个理由
+（`SUPPORTED_FORMAT_VERSIONS = (5,)`，`atreeviewer/core/container.py:38`）。
 
-**Waiting on code.**  Nothing for the refusal, and the four shipped assets clear it with
-`decreasing_spans` = 0: it is `container.py:validate_tree` stage 4 at `:766-778` and
-`_fallback.py:_check_voxel_spans` stage 4 at `:1149-1156`.  The stage *counts* the two
-docstrings state do differ -- `container.py:validate_tree` says six at `:616`, listing them to `:656`,
-and `cli/_fallback.py:_check_hierarchy` five at `:1158-1176` -- the retired gap list's item Q6; texts match.
+**待代码落地。** 拒绝这一半已无待办，四个随包发布的资产都以 `decreasing_spans` =
+0 通过了它：它就是 `container.py:validate_tree` 第 4 阶段（`:766-778`）和
+`_fallback.py:_check_voxel_spans` 第 4 阶段（`:1149-1156`）。两段 docstring 说的
+阶段*数量*确实有出入 -- `container.py:validate_tree` 在 `:616` 说六个，一路列举
+到 `:656`，而 `cli/_fallback.py:_check_hierarchy` 在 `:1158-1176` 说五个 -- 这就
+是已退役缺口清单里的条目 Q6；文字部分是相符的。
 
-## 10.83 A pick integer is a list index, and every reply names what it chose
+## 10.83 pick 的整数是一个列表下标，每条回复也写明选了什么
 
-**The scope, kept narrow on purpose.**  This ruling does not change the grammar.  `pick`
-accepts an index-or-label (`atreeviewer/cli/protocol.py:46`), and
-`HeadlessController._match_representation` resolves in the documented order -- exact label, then
-a kind that names one row, then a list index, then a representation id
-(`atreeviewer/cli/controller.py:1183-1190`).  What changes is *which list* the index counts and
-*what the reply says back*.
+**有意收窄的范围。** 本裁定不改语法。`pick` 接受一个下标或标签
+（`atreeviewer/cli/protocol.py:46`），`HeadlessController._match_representation`
+按文档记载的顺序解析 -- 先试精确标签，再试恰好只对应一行的 kind，再试列表下标，
+最后才是表示 id（`atreeviewer/cli/controller.py:1183-1190`）。要改的是两件事：这
+个下标数的是*哪个列表*，以及回复里*怎么写回选中的东西*。
 
-**The decision.**
+**决定。**
 
-- An integer argument to `pick` is a position in the list 10.79 returns, so its target moves
-  with that ruling.  Nothing here pretends otherwise, because the alternative -- silently
-  remapping `pick 2` to keep its old meaning -- would make the number mean a different thing in
-  two files and the same thing in no file.
-- Every reply that presents a representation carries, next to the slot, the values that make the
-  slot readable: `index`, `lod_error`, and a new `lod_index`, which is 0 for the finest voxel
-  level and `null` for a mesh row, because a mesh is not a rung (10.79).  `lod_index` is the same
-  number `voxel_label` prints (`atreeviewer/core/model.py:1304-1312`), so a human reading a label
-  and a tool reading a key agree.
-- `protocol.py:61`'s one-line description reads "representations of one node, in stored order:
-  voxel levels from LOD0 (finest), then the mesh appended after them"; the retired "coarse voxel
-  to mesh" text is gone, and the `pick` row at `:55` states the same index rule in its prose.
+- `pick` 的整数参数就是 10.79 那张返回列表里的一个位置，所以它指向的目标随那条裁
+  定一起移动。这里没人假装不是这样：另一个选项 -- 悄悄重映射 `pick 2` 来保住旧含
+  义 -- 会让这个数字在两个文件里各指一个东西，在任何一份文件里都无法稳定指向同一
+  个东西。
+- 每条呈现表示的回复，都在槽位旁边附上让这个槽位可读的取值：`index`、
+  `lod_error`，再加上新增的 `lod_index`。最细的体素层级取 0，网格行取 `null`，因
+  为网格不是 LOD 层级中的一档（10.79）。`lod_index` 和 `voxel_label` 打印同一个
+  数字（`atreeviewer/core/model.py:1304-1312`），因此无论人读标签还是工具读键，
+  拿到的答案都一致。
+- `protocol.py:61` 的单行描述写作"一个节点的各表示，按存储顺序：先是从 LOD0（最
+  细）起的体素层级，网格追加在它们之后"；已退役的"从粗体素到网格"一段删掉了；
+  `:55` 处的 `pick` 行也在说明文字里写明同一条下标规则。
 
-**What is on the wire, measured on this branch.**  `representations` rows already carry `index`
-(`atreeviewer/cli/controller.py:1467`) and, through `_representation_row`, the keys `node`,
-`representation_index`, `kind`, `label`, `lod_error`, `is_voxel`, `space`
-(`atreeviewer/cli/controller.py:1319-1344`).  A `pick` reply carries `node`,
-`representation_index`, `kind`, `label`, `lod_error`, `space`, `changed`, `selected`
-(`atreeviewer/cli/controller.py:1480-1489`).  So `lod_error` is already there and `lod_index` is
-the only new key on either reply; `index` is the one addition to the `pick` reply.  No key is
-renamed or removed by this ruling, which keeps it out of 10.87's way.
+**线上有什么，本分支实测。** `representations` 行本来就带 `index`
+（`atreeviewer/cli/controller.py:1467`），再由 `_representation_row` 带上这些
+键：`node`、`representation_index`、`kind`、`label`、`lod_error`、`is_voxel`、
+`space`（`atreeviewer/cli/controller.py:1319-1344`）。一条 `pick` 回复带
+`node`、`representation_index`、`kind`、`label`、`lod_error`、`space`、
+`changed`、`selected`（`atreeviewer/cli/controller.py:1480-1489`）。可见
+`lod_error` 一直都在；`lod_index` 是两类回复上唯一的新键，`index` 则是 `pick` 回
+复上唯一的新增。本裁定既不重命名也不删除任何键，也就不会挡住 10.87 的路。
 
-**Why the reply is the mitigation for a recorded session.**  A pick is persisted as a representation
-id (`atreeviewer/cli/controller.py:1732-1738`), so an in-place upgrade of a settings file cannot
-mis-resolve; what can go stale is a *transcript* -- the CLI lines a report or a bug file quotes,
-where `pick 2` is a position (the retired order-impact report's risk R1).  A reply that names
-`index`, `lod_index` and `lod_error` together lets an old line be re-read against the asset it
-came from instead of guessed at.
+**为什么回复本身就足以缓解已记录的会话。** 每次 pick 都以表示 id 持久化
+（`atreeviewer/cli/controller.py:1732-1738`），所以就地升级设置文件不可能解析
+错。会变陈旧的是*转录记录* -- 也就是报告和 bug 文件引用的那些 CLI 行，里面的
+`pick 2` 指的是一个位置（已退役的顺序影响报告中的风险 R1）。靠着回复里同时写明的
+`index`、`lod_index` 和 `lod_error`，一行旧记录就能对照它出自的那个资产重新解
+读，不必靠猜。
 
-**Waiting on code.**  dev4 owns `atreeviewer/cli` (`docs/CONTRACT.md:49`).  The `protocol.py` prose
-landed with the order, and the UI boundary already publishes the rank through `lod_index_of` and
-`fill_lod_indices` (`atreeviewer/ui/facade.py:919` and `:945`); the CLI replies themselves still do not.
+**待代码落地。** `atreeviewer/cli` 由 dev4 负责（`docs/CONTRACT.md:49`）。
+`protocol.py` 的文字已随这个顺序一起落地，UI 边界也通过 `lod_index_of` 和
+`fill_lod_indices`（`atreeviewer/ui/facade.py:919` 与 `:945`）发布了等级；只有
+CLI 回复本身还没跟上。
 
-## 10.84 Measurement prose states its end, not its slot
+## 10.84 度量正文写明端点，不写槽位
 
-**The symptom.**  This file is a measurement log as much as a contract, and its measurements are
-written in the vocabulary the flip retires.  `docs/CONTRACT.md:4280` says "`rep 5` is the finest
-voxel level and `rep 3` the fifth coarsest of six"; `docs/CONTRACT.md:4810` and `:4953` report
-runs "coarsest representation first" and "coarsest level first".  Under 10.79 those sentences are either
-still true by value, which is fine, or true only because of a list position that no longer means
-what it said, which is a silently wrong number in a document people quote.
+**症状。** 这个文件既是契约，也是度量日志，里面的度量正文用的还是这次翻转退役掉
+的词汇。`docs/CONTRACT.md:4280` 写着"`rep 5` 是最细的体素层级，`rep 3` 是六个之
+中第五粗的"；`docs/CONTRACT.md:4810` 与 `:4953` 报告的运行则写着"最粗表示优先"和
+"最粗层级优先"。拿这些句子回看 10.79：要么它们按取值仍然成立，那就没问题；要么
+只因占了某个列表位置才成立，而那个位置已经不再表示句子所说的东西 -- 那就是一个悄
+悄写错的数字，躺在人们会引用的文档里。
 
-**The decision.**  Published comparison prose names its end by value or by `lod_index`, never by
-a bare slot, and a table whose header says "coarsest first" must have been produced by code that
-selected the coarsest.  When a rerun is not on hand, the sentence is re-worded rather than left to
-age: the ruling forbids *claiming* a re-derivation that did not happen, which is 10.71's honesty
-rule pointed at prose.  Historical rulings are not rewritten -- 10.60's measurement stays as the
-record of what was measured then -- but each quoted rank gets a marker naming the order in force at
-the time of the measurement, so a reader cannot mistake it for the order in force now.
+**决定。** 公开发表的对比正文，端点一律用取值或 `lod_index` 命名，绝不单凭一个槽
+位序号来指代；凡是表头写着"最粗优先"的表，都必须出自确实挑出了最粗者的代码。没有
+现成的重跑结果时，就把这个句子改写一遍，别任它过时：本裁定禁止对并未发生的重新推
+导作出论断 -- 这正是把 10.71 的如实原则用到正文上。历史裁定不改写 -- 10.60 的度
+量要原样留着，作为当时所测内容的记录 -- 但每一处引用到的等级都要加一个标记，写明
+度量之时生效的顺序，免得读者把它当成如今生效的顺序。
 
-**The tools were the part that could be checked mechanically.**  `tools/_nvab.py` and
-`tools/_nvdata.py` printed per-representation tables, and their level selection was kind-based
-rather than slot-based: `[r for r in reps if r["kind"] == "mesh"]`
-(`tools/_nvab.py:198` at the snapshot) and the same shape at `tools/_nvdata.py:70-71`.  What also moved is the
-printed vocabulary: `tools/_nvab.py:196-197` labelled the column `rep=` and read
-`r["representation_index"]`, and `:212` passed that id to `assembly_bounds`, so neither tool
-asked a retired reply for a `cluster` it no longer carries.  Those four line citations are dead pointers
-now: both files were deleted with the format 4 probes in `c1a2a01`, so the locators above name the tree
-the check ran on and no live file answers them.  What is live is the scan set --
-`tools/_order_scan.py`, `tools/_mip_scan.py`, `tools/_ladder_scan.py` -- all reading the format 5 layout,
-and `tools/_order_scan.py --gate` reports no offending node span on any of the four shipped tiers.
-New ladder ends go through 10.80.
+**工具这一部分是能机械核查的。** `tools/_nvab.py` 和 `tools/_nvdata.py` 逐表示打
+印表格，选层级时看 kind 而不是看槽位：`[r for r in reps if r["kind"] == "mesh"]`
+（快照处的 `tools/_nvab.py:198`），`tools/_nvdata.py:70-71` 是同样的写法。打印
+用的措辞也一起挪：`tools/_nvab.py:196-197` 把这一列标成 `rep=` 并读
+`r["representation_index"]`，`:212` 把那个 id 传给 `assembly_bounds`，这样一来，
+两个工具都不再向一条已退役的回复索要它已不再携带的 `cluster`。那四处行号引用如今
+都是死指针：两个文件随格式 4 探针一起在 `c1a2a01` 里删掉了，所以上面的定位符只指
+向跑检查时所在的代码库，没有一个在用的文件能回应它们。如今在用的是那组扫描器 --
+`tools/_order_scan.py`、`tools/_mip_scan.py`、`tools/_ladder_scan.py` -- 它们全
+部按格式 5 布局读取；`tools/_order_scan.py --gate` 在四个随包发布的层级里，任何
+一层都没有报告违规的节点区间。新的 LOD 层级端点走 10.80。
 
-**One correction to the draft this ruling merges.**  dev7's retired order-impact report asks for an owner of
-the synthetic fixture that derives a node's `lod_error` from its levels, citing
-`tests/fixtures/synth_assets.py:258` at the snapshot.  On the merged tree, that derivation is
-already value-based: `tests/fixtures/synth_assets.py:261-264` computes
-`lod = max((builder.voxel_specs[level].lod_error for level in levels), default=0.0)` under the
-comment "PackedNode::lodError is the error of the node's coarsest representation, so the last
-entry of the fine to coarse chain. Taking the largest error keeps that true whatever order the
-levels are listed in."  That is exactly the 10.80 discipline, arrived at independently, so there is
-nothing to fix there and no owner to assign.  The reversed ladder has since landed: the writer
-fixes every span itself (`tests/fixtures/synth_atree.py:order_voxel_chain` at `:683-700`), so a deliberately
-chain is a named case the table refuses to accept (`:921`, message `:1014`).
+**对随本裁定合并的草稿，更正一处。** dev7 那份已退役的顺序影响报告，要求给"由层
+级推导节点 `lod_error`"的那个合成 fixture 指定归属方，它引用的是快照处的
+`tests/fixtures/synth_assets.py:258`。在合并后的代码库里，这个推导早就按取值来算
+了：`tests/fixtures/synth_assets.py:261-264` 计算
+`lod = max((builder.voxel_specs[level].lod_error for level in levels), default=0.0)`
+，下面那行注释写着 "PackedNode::lodError 是节点最粗表示的误差，因此是从细到粗这
+条链的最后一个条目。取最大的误差，无论这些层级按什么顺序列出，都能让这一点保持为
+真."。这正是 10.80 的纪律，只不过从另一条路径独立走到了同一点，所以那里既没有要
+修的东西，也没有要指派的归属方。反转的 LOD 层级链在这之后才落地：写入器自己修正
+每个区间（`tests/fixtures/synth_atree.py:order_voxel_chain` 在 `:683-700`），于
+是一条刻意反序的链，就成了这张表拒绝接受的一个具名情形（`:921`，消息在
+`:1014`）。
 
-<!-- naming:keep-begin rulings 10.85-10.87 are the decision log for this rename and must quote both spellings -->
-## 10.85 Which node owns a voxel row is read from the node table and inferred from nothing else
+<!-- naming:keep-begin rulings 10.85-10.87 are the decision log for this rename
+and must quote both spellings -->
+## 10.85 体素行归哪个节点只从节点表读，不从任何别处推断
 
-**The decision.**  A voxel or mesh row's owning node, and therefore the instance and the part a
-representation belongs to, comes from the node table: `voxelIndexOffset`/`voxelIndexCount`
-(`AssemblyTreeResources.h:64-65`) and `instanceIndex`/`meshClusterIndex` (`:62-63`) read at a node
-index, and nothing else.  It is **forbidden** to recover an owner from the shape of the index array
--- from a contiguous run's length, from a run's position in the array, or from the fact that the
-rows arrived in ascending order.
+**决定。** 体素行或网格行归哪个节点 -- 连带一个表示所属的实例与部件 -- 只由节点
+表给出：在某个节点下标处读 `voxelIndexOffset`/`voxelIndexCount`
+（`AssemblyTreeResources.h:64-65`）和 `instanceIndex`/`meshClusterIndex`
+（`:62-63`），再无别的来源。**禁止**从索引数组的形态反推归属方 -- 不管是依据连续
+段的长度、段在数组里的位置，还是各行按升序到达这一事实。
 
-**Why anybody would have been tempted.**  Because on the shipped files it looks derivable.  The
-builder fills `voxelClusterIndices` "in node order" and the representation table "part by part, each
-part's mesh then its voxel levels fine to coarse, then the voxel levels of the BVH's nodes in node
-order" (`AssemblyTreeResources.h:161-164`), and the result is that every one of asset A's 2367
-spans is a contiguous ascending run.  Re-read on the shipped assets on 2026-12-20 through the
-merged reader, against the same untracked dump keys `order` and `guards`: the 1186 internal spans each
-own exactly one row, the 1181 leaf spans run 4 to 7 rows long, and rows are reused -- **38** of
-A's rows are named by more than one node, the most-named of them by **260** nodes; B 26/209,
-C 14/286, D 14/101.  No row is shared between an internal node and a leaf, because
-`rows_owned_by_both_classes` is 0 on all four assets.  reviewer1's audit records the same shape,
-plus the two halves that make ownership *sound*: every instance is named by exactly one leaf
-(`unreferenced = 0`, `referenced_more_than_once = 0`) and the mesh rows number 7 for A/B and 3
-for C/D (`guards.distinct_leaf_mesh_rows`).  The same arithmetic closes: the spans
-reference 1224 of A's 1231 rows (`guards.rows_referenced`), 830/837 on B, 636/639 on C and
-164/167 on D, and the unreferenced remainder is exactly the mesh rows on all four.
+**为何有人会动这个念头。** 因为在随包发布的文件上，归属看着确实可以推导。构建器"
+按节点顺序"填 `voxelClusterIndices`，表示表则"逐个 part 地填，每个 part 先填它
+的网格、再填从细到粗的体素层级，然后按节点顺序填 BVH 各节点的体素层级"
+（`AssemblyTreeResources.h:161-164`），结果资产 A 的 2367 个区间，个个都是连续的
+升序段。2026-12-20 用合并后的读取器重读随包发布的资产，对照同样未跟踪的转储键
+`order` 和 `guards`：1186 个内部区间各自恰好拥有一个行，1181 个叶区间各有 4 到 7
+行，而且行会复用 -- A 的行里有 **38** 行由不止一个节点命名，命名最多的那一行由
+**260** 个节点命名；B 为 26/209，C 为 14/286，D 为 14/101。内部节点与叶节点之间
+不共享任何行，因为 `rows_owned_by_both_classes` 在四个资产上都是 0。reviewer1 的
+审计记录了同样的形态，另外记下让归属*可靠*的两半：每个实例恰好由一个叶节点命名
+（`unreferenced = 0`、`referenced_more_than_once = 0`）；网格行数在 A/B 上是 7，
+在 C/D 上是 3（`guards.distinct_leaf_mesh_rows`）。同一套算术也能对上：这些区间
+引用了 A 的 1231 行中的 1224 行（`guards.rows_referenced`），B 上是 830/837，C
+上是 636/639，D 上是 164/167；四个资产上没人引用的那点余量，恰好就是那些网格行。
 
-**Why the shortcut is nevertheless refused.**  Because the repetition *is* the reason.  A leaf
-ladder reused by 260 leaves is a run whose length describes a source mesh, not a node, so grouping by
-contiguity gives a partition of a different kind than the one the node table states -- and the
-builder promises only "in node order" (`AssemblyTreeResources.h:164`), which is a statement about
-the *fill*, not a promise that runs cannot be shared, reordered or interleaved by a future
-builder.  The viewer's own contract already routes these questions through nodes: the API sketch
-pins `representation_owner_instance` and `representation_owner_node` at `docs/CONTRACT.md:181-184`
-as "owning leaf's, for mesh", and the degraded reader builds both owner maps inside its node walk
-(`atreeviewer/cli/_fallback.py:1085-1092`), where it also refuses to invent a space for a mesh
-named by an internal node (`:1111-1115`, "Answering the retired spelling here would state a space").
-That refusal is the same instinct as this ruling, and this ruling makes it a rule for the whole
-tree.
+**为何仍然拒绝这条捷径。** 因为重复*本身*就是理由。一条被 260 个叶节点复用的叶
+LOD 层级链，它的长度说的是一个源网格，不是一个节点，所以按连续性分组得到的划分，
+和节点表所声明的根本不是一类东西。构建器只承诺"按节点顺序"
+（`AssemblyTreeResources.h:164`），那说的只是*填充*这一步，并没有承诺未来的构建
+器不会共享、重排或交错某一段。查看器自己的契约早就让这类问答走节点：API 草图在
+`docs/CONTRACT.md:181-184` 把 `representation_owner_instance` 和
+`representation_owner_node` 锁定为 "owning leaf's, for mesh"；降级读取器也在自己
+的节点遍历中建两张归属映射（`atreeviewer/cli/_fallback.py:1085-1092`），同一处还
+拒绝为内部节点命名的网格臆造一个空间（`:1111-1115`，"在这里按已退役的拼写作答等
+于声明了一个空间"）。那份拒绝和本裁定出于同一种直觉，本裁定把它升级为整个代码库
+的规则。
 
-**The consequence for the rename.**  10.87 retires the noun "part" from viewer identifiers.  What
-it must not retire is the *relationship* the noun was carrying: a mesh row belongs to a part in the
-builder's sense, and the only way a viewer can name that group today is "the set of nodes that
-reference this mesh row".  So the API consequence dev7 asked to be priced in
-(the retired layout audit asked for it) is: a group is obtained by walking nodes, and any helper
-that hands back "the part of a cluster" is a node-derived answer with a stale name, not a lookup
-into the index array.
+**这次更名的后果。** 10.87 从查看器标识符里退役名词 "part"，却不能退役这个名词曾
+经承载的*关系*：按构建器的意义，一个网格行属于一个 part，而查看器今天想指认这个
+分组，唯一的办法是"引用这个网格行的节点集合"。所以 dev7 要求计入代价的 API 后果
+是（已退役的布局审计提过这一点）：分组只能靠遍历节点得到；任何返回"某个 cluster
+的 part"的辅助函数，给出的都是靠节点推导、却顶着过时名字的答案，而不是查一次索引
+数组。
 
-**The gate.**  A reader-side test on a fixture whose spans are *not* contiguous -- two nodes whose
-ladders interleave, and one ladder reused by two nodes that are not adjacent in the node table --
-asserting that ownership, `representation_space` and the draw set still resolve.  The fixture work belongs
-to `tests/fixtures/synth_atree.py` (dev1's writer, `docs/CONTRACT.md:56`), and the assertion is
-where a contiguous-run assumption dies.
+**门禁。** 读取器侧要有一个测试，fixture 的区间*不*连续 -- 两个 LOD 层级链互相交
+错的节点，外加一条由节点表里不相邻的两个节点复用的 LOD 层级链 -- 断言归属、
+`representation_space` 和绘制集合仍能解析。fixture 工作归
+`tests/fixtures/synth_atree.py`（dev1 的写入器，`docs/CONTRACT.md:56`），任何连
+续段假设都过不了这条断言。
 
-## 10.86 The draw space values are "local" and "assembly", and an unknown value raises
+## 10.86 绘制空间只认 "local" 与 "assembly"，未知取值抛出异常
 
-**The decision.**  `pack_draw_params` stops accepting a space string it does not recognise, and
-the recognised strings become `"local"` and `"assembly"`.  Both halves land in one commit.  The
-refusal is a raise, not a default.
+**决定。** `pack_draw_params` 不再接受它不认识的空间字符串，认可的只有 `"local"`
+和 `"assembly"`。两半落在同一个提交里。拒绝的方式是一次抛出，不是一个默认值。
 
-**The symptom, as found on 2026-12-12, in two lines that disagreed with each other.**
-`atreeviewer/render/geometry.py:885` read `view[21] = 1 if str(space) == "assembly" else 0`, so
-anything that was not the exact word `assembly` -- `Assembly`, `world`, a typo, `None` -- was
-recorded as the *other* space.  Meanwhile `atreeviewer/core/resource.py:733`
-(`if geo.space == SPACE_LOCAL:`) treated any value that was not `part` as assembly space and
-returned the positions untransformed at `:735`.  A misspelled space therefore became **part on
-the GPU and assembly on the CPU**, the worst possible split: the geometry uploaded was placed by
-one rule and the debug readout said the other.  The lane itself was documented as informational
-(`common.wgsl:67` said "0 = part, 1 = assembly (informational only)"), so the CPU branch was the
-one that moved vertices -- and the CPU branch was the one with no refusal at all.  Both sites
-are gone now; the landed shape is at the end of this ruling.
+**症状：2026-12-12 的发现，两行彼此矛盾的代码。**
+`atreeviewer/render/geometry.py:885` 读的是
+`view[21] = 1 if str(space) == "assembly" else 0`，于是只要不是与 `assembly` 一
+字不差的那个词 -- `Assembly`、`world`、拼写错误、`None` 都一样 -- 就记成*另一个*
+空间。同时 `atreeviewer/core/resource.py:733`（`if geo.space == SPACE_LOCAL:`）
+把所有不是 `part` 的取值一律当作 assembly 空间处理，并在 `:735` 把未变换的位置原
+样返回。结果，一个拼错的空间会变成 **在 GPU 上是 part、在 CPU 上是 assembly**，
+这是最糟的分裂：上传的几何按一条规则摆放，调试读数却按另一条规则解读。这个槽位本
+身的记载只是仅供参考（`common.wgsl:67` 写着 "0 = part, 1 = assembly（仅供参考）
+"），所以真正挪动顶点的是 CPU 分支 -- 而 CPU 分支恰恰对任何取值都不拒绝。这两处
+如今都没了；已落地的形态见本裁定末尾。
 
-**Why a raise, and why the same commit as the rename.**  A rename that turned `part` into `local`
-would leave every caller still passing the old word silently on the wrong branch.  The sites at
-the snapshot were: the defaults `atreeviewer/render/geometry.py:829` and `:1303`,
-`atreeviewer/cli/_fallback.py:549`, `atreeviewer/render/_fake.py:238`, `:316`, `:355`, `:640`,
-`atreeviewer/ui/facade.py:2218`, `:2103`, `:2434`, the branch writes at `_fallback.py:931` and
-`:940`, the comparisons at `core/resource.py:733` and `cli/controller.py:1584`, the read-back at
-`controller.py:1573`, the constants at `core/model.py:26-27`, the synthetic asset writer at
-`tests/fixtures/synth_assets.py:198-200`, and the pixel assertions at
-`tests/test_render_voxel.py:2023`, `:2023`, `:2046`.  Refusing at the same commit as the rename
-made every miss a loud failure at the site that missed it; a refusal after the rename would have
-rendered wrong geometry meanwhile, and a refusal before it would have forced the rename to be a
-no-op.  Both landed together, so the list above records what had to move under dev1 to dev4; it
-is a record, not a to-do.
+**为何用抛出，又为何与更名同一个提交。** 把 `part` 改成 `local` 这次更名，会让仍
+在传旧词的调用方悄无声息地走在错误分支上。快照处的位置有：默认值
+`atreeviewer/render/geometry.py:829` 与 `:1303`、
+`atreeviewer/cli/_fallback.py:549`、`atreeviewer/render/_fake.py:238`、`:316`、
+`:355`、`:640`、`atreeviewer/ui/facade.py:2218`、`:2103`、`:2434`；分支写入在
+`_fallback.py:931` 与 `:940`；比较在 `core/resource.py:733` 与
+`cli/controller.py:1584`；读回在 `controller.py:1573`；常量在
+`core/model.py:26-27`；合成资产写入器 `tests/fixtures/synth_assets.py:198-200`；
+像素断言在 `tests/test_render_voxel.py:2023`、`:2023`、`:2046`。拒绝和更名落在同
+一个提交里，每一处疏漏都会在疏漏发生的地方当场明确报错；更名之后才拒绝，中间那段
+窗口期会渲染出错误的几何；更名之前就拒绝，又逼着这次更名变成一次空操作。两者已经
+一起落地，所以上面的清单记下的是 dev1 到 dev4 名下必须移动的内容；这份清单是记
+录，不是待办。
 
-**The shape of the refusal.**  `GeometryUploadError`, the exception the same function already
-raised for a malformed transform (`geometry.py:876-879` at the snapshot), naming the value it was
-given and the two it accepts.  The precedent for refusing an unknown space rather than guessing
-was already in `core`: `HierarchyIndex.space_name` raises when no node references a
-representation, because "guessing would silently render the geometry in the wrong space".  After
-10.87 moved the code, that raise is `atreeviewer/core/model.py:636-648` (the raise itself is at
-`:630-632`), not the `:412-416` and `:429-430` this ruling first cited.
+**拒绝的形态。** 抛 `GeometryUploadError`，也就是同一个函数遇到畸形变换时本来就
+在抛的那个异常（快照处的 `geometry.py:876-879`），消息里写明拿到的取值和它接受的
+两个取值。`core` 里早有先例：遇到未知空间就拒绝，不做猜测 -- 没有节点引用某个表
+示时，`HierarchyIndex.space_name` 直接抛出，因为 "猜测会悄无声息地把几何渲染进错
+误的空间"。10.87 挪动代码之后，这个抛出位于 `atreeviewer/core/model.py:636-648`
+（抛出本身在 `:630-632`），而不是本裁定最初引用的 `:412-416` 与 `:429-430`。
 
-**What this ruling does not touch.**  No byte moves.  Lane 21 is one `u32` in a
-`DRAW_PARAMS_LANES`-wide record and its encoding (0/1) is unchanged; only the strings that map
-onto it change, and the set of strings that reach it.  Nor does this ruling rename the *noun*
-"part" where it was a label for the builder's source-mesh concept: the node row key and the
-summary counts are 10.87's business and they moved -- `cli/controller.py:1418` publishes
-`mesh_representation`, `ui/facade.py:3490` reads it, and `ui/facade.py:684-686` records that the
-owner column `part_index` was a dtype field read, never a wire key, and has no source in the
-shipped format.  One change is a value of a space field, the other the name
-of a thing.  The disk format has no space field at all: the instance row carries no per-source-mesh
-index, so the space is a *derived* answer (`core/model.py`, `HierarchyProjection.space_name`), not a stored one.
+**本裁定不碰什么。** 一个字节都不挪。槽位 21 是记录里的一个 `u32`，记录的宽度为
+`DRAW_PARAMS_LANES`；编码（0/1）不变，变的只有映射到它的字符串，以及哪些字符串能
+到达它。本裁定也不去改 "part" 这个*名词*在构建器源网格概念标签处的用法：节点行键
+和摘要计数是 10.87 的事务，而且它们已经动了 -- `cli/controller.py:1418` 发布
+`mesh_representation`，`ui/facade.py:3490` 读它，`ui/facade.py:684-686` 记下：归
+属列 `part_index` 过去只是一次 dtype 字段读取，从来不是线上键，在随包发布的格式
+里也没有来源。一处改的是某个空间字段的取值，另一处改的是一个事物的名字。磁盘格式
+根本没有空间字段：实例行不带按源网格排的索引，所以空间是一个*推导*出来的答案
+（`core/model.py`、`HierarchyProjection.space_name`），不是存着的答案。
 
-**Wire-visible consequence, landed.**  The `space` key in a `representations` row
-(`atreeviewer/cli/controller.py:1523`) and in a `pick` reply (`:1691`, and `:4339` on a geometry
-row) answers from `SPACES = (SPACE_LOCAL, SPACE_ASSEMBLY)` at `:100-102`, and an unrecognised
-string is refused at `:114-122`.  `docs/CONTRACT.md:184` carries the corrected API sketch.
+**线上可见的后果，已落地。** `representations` 行里的 `space` 键
+（`atreeviewer/cli/controller.py:1523`）和 `pick` 回复里的同一个键（`:1691`，几
+何行上还有 `:4339`），都按 `:100-102` 处的
+`SPACES = (SPACE_LOCAL, SPACE_ASSEMBLY)` 作答；不认可的字符串在 `:114-122` 处拒
+绝掉。修正后的 API 草图见 `docs/CONTRACT.md:184`。
 
-**Landed.**  `render/geometry.py:91-93` is the `DRAW_SPACE_*` table, `normalize_draw_space`
-(`:850-866`) raises `GeometryUploadError` (`:207`) on a value outside the table, and `draw_space_lane`
-is `:869-871`; `pack_draw_params` defaults `space=DRAW_SPACE_LOCAL` at `:878`.  dev2 owned `render`,
-`core/model.py` constants, dev4 the CLI rows, dev3 the UI rows; the commit closed 2026-12-13.
+**已落地。** `DRAW_SPACE_*` 表在 `render/geometry.py:91-93`；
+`normalize_draw_space`（`:850-866`）对表外取值抛 `GeometryUploadError`
+（`:207`）；`draw_space_lane` 在 `:869-871`；`pack_draw_params` 在 `:878` 处默认
+`space=DRAW_SPACE_LOCAL`。`render` 与 `core/model.py` 的常量归 dev2，CLI 行归
+dev4，UI 行归 dev3；这个提交于 2026-12-13 收口。
 
-## 10.87 The representation rename moves names, and it moves no bytes
+## 10.87 representation 更名只动名字，不动一个字节
 
-**The scope, since the word "rename" was doing work in three places at once.**  The viewer-side
-noun retirement (`part`/`cluster` -> `representation`) covers four things, and this ruling fixes
-how far each of them reaches.  `docs/NAMING.md` owns the *spellings* (dev2); this ruling owns the
-*bundling* and the claim about the file.
+**范围。** 之所以先讲范围，是因为 "rename" 一词同时在三处起作用。查看器侧退役名
+词（`part`/`cluster` -> `representation`）覆盖四样东西，本裁定逐一划定每样能改到
+哪儿。*拼写*归 `docs/NAMING.md`（dev2）管；*捆绑方式*与那条关于文件的论断，归本
+裁定管。
 
-**The decision.**
+**决定。**
 
-- The eleven array names (`atreeviewer/core/container.py:62-74`, where `representations` sits at
-  `:67` and `voxel_representation_indices` at `:66` in place of the retired spellings), the
-  record dtype fields (`NODE_DTYPE` at `:1086` with `mesh_representation_index` at `:1103` and
-  `REPRESENTATION_DTYPE` at `:1116` with `num_verts` at `:1123`) and the second reader's copies
-  (`atreeviewer/cli/_fallback.py:93-105`, `:235-255`) all moved in **one** commit, as this ruling
-  required, because a half-renamed tree is invisible at import and worse than either endpoint.
-- `docs/FORMAT.md` keeps the builder's identifiers as the byte authority and does not follow the
-  rename.  Its "Names" paragraph says so already (`docs/FORMAT.md:42-50`): "`PackedCluster` is the
-  stored row, `voxelClusterIndices` is the stored index array, and `part` in this document only
-  ever means the builder's source mesh concept".  Section 3.1 of that document is the map between
-  the two vocabularies, and it is the place a reader goes to translate a disk name into a viewer
-  name.
-- The rename moves **no bytes**.  The payload carries no names at all: the header's eleven counts
-  (`AssemblyTreeResources.cpp:106`, header offset 120) and the fixed element-size table
-  (`AssemblyTreeResources.cpp:59-72`, mirrored at `atreeviewer/core/container.py:85`) are the only
-  description of where each array starts, and the builder states the arrays "are written in a
-  fixed order" (`AssemblyTreeResources.h:158-159`).  `array_views` carves by span
-  (`atreeviewer/core/container.py:914`), so a Python identifier cannot move a byte.
-- Wire-visible keys move with the names, in the same commit.  `summary()` publishes the array
-  counts under the array names (`atreeviewer/core/resource.py:873`,
-  `atreeviewer/cli/controller.py:1295-1316`, `atreeviewer/cli/_fallback.py:1902`), so the
-  JSON a report reads changes too.  This is the part that is easy to miss and impossible to
-  recover afterwards: an unchanged key with a renamed constant leaves two spellings of one thing
-  in two different layers.
+- 十一个数组名（`atreeviewer/core/container.py:62-74`，其中 `representations` 在
+  `:67`、`voxel_representation_indices` 在 `:66`，取代已退役的拼写）、记录的
+  dtype 字段（`:1086` 处的 `NODE_DTYPE` 连同 `:1103` 处属于它的
+  `mesh_representation_index`、`:1116` 处的 `REPRESENTATION_DTYPE` 连同 `:1123`
+  处属于它的 `num_verts`），还有第二读取器里的副本
+  （`atreeviewer/cli/_fallback.py:93-105`、`:235-255`），全都落在**同一个**提交
+  里，这正是本裁定的要求：只改了一半的代码库在导入时看不出问题，比停在任何一端都
+  糟。
+- `docs/FORMAT.md` 保留构建器的标识符作为字节权威，不跟这次更名。这份文档的
+  "Names" 段已经这么写了（`docs/FORMAT.md:42-50`）："`PackedCluster` 是存储下来
+  的行，`voxelClusterIndices` 是存储下来的索引数组，而本文档中的 `part` 自始至终
+  只指构建器的源网格概念"。文档的第 3.1 节就是两套词汇之间的对照地图；想把磁盘名
+  字换成查看器名字的读者，去那一节。
+- 更名不动**任何一个字节**。载荷里根本不携带名字：说明每个数组从哪儿起步的只有两
+  样东西：头部的十一个计数（`AssemblyTreeResources.cpp:106`，头部偏移 120）和固
+  定的元素大小表（`AssemblyTreeResources.cpp:59-72`，镜像在
+  `atreeviewer/core/container.py:85`），而构建器声明这些数组"按固定顺序写入"
+  （`AssemblyTreeResources.h:158-159`）。`array_views` 按区间切分
+  （`atreeviewer/core/container.py:914`），所以 Python 标识符无论怎么挪，都动不
+  了任何字节。
+- 线上可见的键跟着名字一起，在同一个提交中改掉。`summary()` 用数组名发布数组计数
+  （`atreeviewer/core/resource.py:873`、
+  `atreeviewer/cli/controller.py:1295-1316`、
+  `atreeviewer/cli/_fallback.py:1902`），报告读的 JSON 因此也跟着变。这部分最容
+  易漏，漏了也最难补救：常量改了名而键没改，同一个东西就会以两种拼法待在两个不同
+  的层里。
 
-**What protects the change.**  Both readers already assert name-set agreement at import, which is
-why a half-done rename fails rather than misreads: `assert set(array_dtypes()) == set(ARRAY_NAMES)`
-(`atreeviewer/core/container.py:1176`), the header's `assert HEADER_FIELD_OFFSETS[_name] == _offset,
-"header offset drift: " + _name` and field-set equality (`:161-162`, `:167-169`), and the second
-reader's table cross-check that raises `unknown array in the record table: %s`
-(`atreeviewer/cli/_fallback.py:310-319`).  The builder pins the sizes the same way it always has
-(`AssemblyTreeResources.cpp:108` `static_assert(sizeof(FileHeader) == 168, "FileHeader layout
-changed.");`), and a name change cannot disturb a `sizeof`.
+**是什么在保护这次改动。** 两个读取器都在导入时断言名字集合一致。改到一半的更名
+之所以会失败而不是被误读，靠的正是这些断言：
+`assert set(array_dtypes()) == set(ARRAY_NAMES)`
+（`atreeviewer/core/container.py:1176`）、头部的
+`assert HEADER_FIELD_OFFSETS[_name] == _offset, "header offset drift: " + _name`
+和字段集合相等（`:161-162`、`:167-169`），还有第二读取器的记录表交叉核对，它会
+抛 `unknown array in the record table: %s`
+（`atreeviewer/cli/_fallback.py:310-319`）。构建器一如既往把大小锁定
+（`AssemblyTreeResources.cpp:108` 处的
+`static_assert(sizeof(FileHeader) == 168, "FileHeader layout changed.");`），而
+改名字影响不了 `sizeof`。
 
-**What this ruling is not.**  It is not a license to rename the *disk* concepts in prose.  A
-`PackedCluster` row is still a cluster row in the builder's source, and a part is still what the
-baker handed the builder; those words stay in `docs/FORMAT.md` where they describe bytes.  Nor
-does it touch the two node keys that name a mesh relationship.  `mesh_cluster` and `part` are
-refusal entries now: `RETIRED_ROW_KEYS` (`atreeviewer/ui/facade.py:663`, the pair at `:666` and
-`:671`) and `RETIRED_WIRE_KEYS` (`atreeviewer/cli/protocol.py:179`).  They stay `docs/NAMING.md`'s
-rows, and archived-key compatibility is ruled by 10.71's territory, not here.
+**本裁定不是什么。** 本裁定不是在正文里重命名*磁盘*概念的许可证。一个
+`PackedCluster` 行在构建器源码中仍然是一行 cluster，part 也仍然是烘焙方交给构建
+器的东西；这些词留在 `docs/FORMAT.md` 里描述字节。本裁定也不碰那两个用来命名网格
+关系的节点键。`mesh_cluster` 和 `part` 如今都在拒绝条目里：`RETIRED_ROW_KEYS`
+（`atreeviewer/ui/facade.py:663`，那一对在 `:666` 与 `:671`）与
+`RETIRED_WIRE_KEYS`（`atreeviewer/cli/protocol.py:179`）。它们仍列在
+`docs/NAMING.md` 里，而已归档键的兼容性归 10.71 的领地裁定，不归这里。
 <!-- naming:keep-end -->
 
-## 10.88 Trailing payload bytes and an unknown flag bit are refused; a sparse material mask is not
-
-**What was decided.**  Three boundary conditions, settled in different directions, in one ruling
-because all three are "does this file offend the reader" questions that a future contributor will
-otherwise re-litigate one at a time.
-
-**One: bytes left over after the payload are refused.**  The builder refuses its own version of
-this condition -- `AssemblyTreeResources.cpp:401`,
-`FALCOR_CHECK(cursor == payload.data() + payload.size(), "Assembly Tree file '{}' has trailing
-payload data.", path.string());` -- and a reader that silently truncates instead has thrown away
-the only evidence that the file and its table disagree.  This half is landed in both readers;
-after refusing a short payload (`container.py:decompress_payload` `:554-558`) the strict reader
-refuses an over-long one at `:566-571` with "payload holds %d bytes, header promises %d bytes:
-%d trailing bytes past the array table", and `cli/_fallback.py:_parse_payload` `:883-899` carries the
-same sentence there, so `container.py:read_container` (def `:594`) never slices a tail silently.
-
-**A limitation that has to be said out loud, or the rule is a lie.**  For a *compressed* asset the
-bytes in hand are whatever the LZ4 frame decoder returns, and measured on this interpreter
-(python-lz4, `py` 3.13.11): `lz4.frame.decompress(frame + b"JUNKBYTES")` returns the correct 11
-bytes and reports nothing, and appending a *second whole frame* also decodes to the first frame's
-11 bytes.  The container records no compressed length (`AssemblyTreeResources.cpp:82`, `payloadSize`, is the only
-size the header carries), so the decoder itself cannot show a byte past the frame end, which is
-what the two measurements above demonstrate.  The gap is closed by walking the frame rather
-than asking the library -- `lz4_frame_length` (def `container.py:461`, in `__all__` at `:1227`)
-finds the end mark from the format itself, and both readers refuse a stream longer than its frame
-with "compressed stream holds %d bytes, its frame ends at %d: %d trailing bytes past the array
-table" (`container.py:580-587`, `cli/_fallback.py:900-917`).  The rule therefore holds for every
-file this reader opens, compressed or not, and `docs/FORMAT.md` carries it in the rejection list
-rather than as a promise with an exception.  That is 10.71's honesty rule applied to a check instead
-of a value.
-
-**Two: a `flags` bit the format does not define is refused.**  The builder declares exactly one
-header bit, `kFlagCompressed = 1` (`AssemblyTreeResources.cpp:31`), sets it only when it compresses
-(`:219`), and reads it back the same way (`:345`).  The viewer already refuses anything else --
-`if self.flags & ~FLAG_KNOWN_BITS` at `atreeviewer/core/container.py:337-341` with
-`FLAG_KNOWN_BITS = FLAG_COMPRESSED` at `:40`, mirrored at `atreeviewer/cli/_fallback.py:802-806`.
-This ruling does not change code; it freezes the existing behavior so that a future bit is added
-deliberately, with the constant extended in both readers in the same commit.  Measured: `flags` is
-`1` in all four shipped assets, read off the four headers on 2026-12-20, and the retired format 4
-measurement reported `1` for those four and for the four archived version 3 files as well, so no
-shipped file distinguishes the two readings of this rule -- which is exactly why it needs a fixture
-rather than an asset.
-
-**Three: a `voxel_materials_mask` bit at or above `num_materials` is NOT refused, and nobody may add
-that check.**  The header field is documented as "Materials used by voxel representations,
-FResources::VoxelMaterialsMask." (`AssemblyTreeResources.h:193-194`), and its only writer is an
-unconditional union over the ranges the voxel material ranges actually reference:
-`Encode/AssemblyTreeEncode.cpp:773`,
-`resources.voxelMaterialsMask |= 1ull << range.materialIndex;`.  Nothing about a material index is
-dense: nothing says material 5 cannot be absent while material 7 is present.  Rejecting a hole would
-be inventing a requirement the builder never states, and it would do so in the one direction that
-breaks silently -- a file the builder wrote happily becomes unreadable.  Measured on the shipped
-data: `num_materials` is 2 and the mask is `0x3` in all four shipped assets and all four archived ones,
-so the case is unexercised rather than forbidden; the *adjacent* check that the material name blob is
-big enough for the declared materials is a different matter and stays refused
-(`atreeviewer/core/container.py:367-370`).
-
-**Where the doc side lives.**  `docs/FORMAT.md` carries the rejection list, and it holds all
-three of these already, with the byte-offset citations this ruling quotes.
-
-## 10.89 parent_lod_error keeps the parent's finest error, and one level per internal node is an observation
-
-**The decision, in two halves that belong together.**
-
-- `parent_lod_error` stays a field of its own, carrying the parent's **finest** error, and it is
-  never merged with, or recomputed from, the node's own `lod_error`.
-- The fact that every internal node in the shipped data carries exactly one voxel level is an
-  **observation about four files**, not an invariant of the format, and no code path may be written
-  as though an internal node had one level.
-
-**The builder's own words, which are two different definitions.**
-`AssemblyTreeResources.h:57` documents `lodError` as "Error of the node's coarsest representation."
-and `:58` documents `parentMinError` as "Finest error of the parent's representations;
-RootParentLODError at the root."  The root sentinel is a real value, not a zero:
-`AssemblyTreeDefinitions.h:72` `constexpr float RootParentLODError = 1e10f;`, pushed for the root by
-`Encode/AssemblyTreeEncode.cpp:356`, and asserted by the builder's own unit test as "The root's
-parent error is 1e10."
-(`ARP/Source/Samples/AssemblyTreeBaker/UnitTest/UnitTests.cpp:766-770`).  Neither field is redundant
-with the other, and the viewer keeps them apart: `("lod_error", "<f4")` at offset 40 and
-`("parent_lod_error", "<f4")` at offset 44 (`atreeviewer/core/container.py:1091-1092`).
-
-**Why the temptation exists now.**  The equality `child.parentMinError == parent.lodError` holds on
-every internal edge of every shipped asset -- 2366/2366, 1578/1578, 1239/1239, 295/295 -- and it
-**fails twice per archived asset**, exactly at the two children of those files' three-level root
-(the retired layout audit's finding C).  The equality is therefore a *consequence* of
-the one-level-per-internal-node shape, not a definition: with a single level, the builder's
-`getMaxError` and `getMinError` return the same number.  A change that dropped offset 44 and read
-the parent's offset 40 instead would pass every test the current data can write and be wrong the
-moment an internal node carries two levels -- the audit's own words: "Any simplification that drops
-`parentMinError` and reads the parent's `lodError` instead would be a latent bug, not a cleanup."
-The same distinction is why the field was *renamed* rather than redefined between revisions:
-`b5a40087:AssemblyTreeResources.h:58` already said `parentLODError` with "Error of the parent's
-finest level", and the working copy renamed it to `parentMinError` while keeping the finest-end
-semantics -- a documentation change that means a reader may not read the name as "the parent's
-error".
-
-**The second half, with its numbers.**  `AssemblyTreeResources.h:44-45` says "An internal node names
-two children and its own voxel level", where
-`c213d3b9:AssemblyTreeResources.h:46-48` said "its own voxel levels: one, or for the root its proxy
-plus the extra levels above it."  Measured, the shape change is real: the shipped internal spans are
-`{1: 1186}`, `{1: 792}`, `{1: 622}`, `{1: 150}` for A/B/C/D -- every internal node, root included,
-one level -- while the archived files were `{1: 1179, 3: 1}`, `{1: 785, 3: 1}`, `{1: 616, 3: 1}`,
-`{1: 144, 3: 1}` (the retired layout audit's finding B).  Leaves are where the ladders
-live: A's 1181 leaf spans have lengths `{4: 251, 5: 572, 6: 264, 7: 94}`.
-
-So a viewer may *expect* one level per internal node and be right about every byte it has, and it
-still may not *assume* it: an assumption written as a special case ("internal node -> take index 0")
-is a silent wrong-representation bug under the next bake, which is precisely the failure class the
-retired audit names ("it silently picks the wrong representation"), quoted there verbatim.
-The rule is: iterate the node's span, and let 10.80's helpers pick the end.  `default_representation`
-for a branch node and for the root are the two sites most likely to take the shortcut, since both
-are correct today under it.
-
-**Bounds, from the same shape change.**  `AssemblyTreeResources.h:48-50` now states that "A node's
-box and LOD sphere are the union of its children's and of every representation the node carries
-itself", and the shipped data shows the extra contribution.  A box counts as wider when any axis
-extends past the children's union box, and a sphere counts as larger when its radius exceeds the
-smallest sphere about its own centre that holds the children's spheres: 20 of A's 1186 internal
-boxes are strictly wider than the union of their children's (worst slack 0.86225 at node 834), 20 of
-B's 792, 21 of C's 622, 1 of D's 150, with 270/184/101/32 LOD spheres larger than the children
-require.  A child box never
-leaves its parent's box, and a child sphere never leaves its parent's.  `docs/FORMAT.md` carries the
-table; the reader rule is that bounds and spheres are **read**, never re-derived from the
-children, and that a test may assert containment but never equality.
-
-**The gate.**  A synthetic asset with a two-level internal node whose `lod_error` and its children's
-`parent_lod_error` disagree (the writer's node record takes both as arguments:
-`tests/fixtures/synth_atree.py`, `NODE_DTYPE` fields at `atreeviewer/core/container.py:1091-1092`),
-asserting that the LOD walk visits both levels and that `parent_lod_error` survives as the value that
-was written.  Fixture work follows `docs/CONTRACT.md:54`: the harness is dev4's and each developer owns
-its own files, and the writer this needs is `tests/fixtures/synth_atree.py`, which is dev1's.  It is
-also the fixture 10.80's tie-break parity needs.
-
-**Numbering note.**  10.79-10.89 are dev7's draft from its retired order-impact report, merged with the
-lead's eight decisions, and the merge kept every slot dev7 asked for: 10.79-10.82 are dev7's numbers
-with the decisions strengthened (the sole-entry-point rule, the value-only wording of the tie-break,
-the byte offset in the refusal message), 10.83 and 10.84 are dev7's unchanged in meaning, and the
-five items dev7 did not draft -- ownership, the draw-space values, the rename's scope, the three
-boundary conditions, and the parent error field -- take 10.85 through 10.89.  Nothing here is a
-retraction of 10.78, and no number below 10.79 moves, so the citations in the earlier sections and in
-`docs/FORMAT.md` stay valid.  The two places in this file that contradicted 10.79 -- the API sketch at
-line 180 and the container errata at 720-722 -- are marked in place rather than rewritten.  Those
-numbers are the tree this ruling was cut on: the format 5 corrections in this pass added lines above
-them, so each one names a region and the quoted text, not a byte, and a reader follows the words.
-
-## 10.90 From this round no outward-visible string is added, reworded or renamed
-
-**The decision.**  From the tree the lead fixed at `2e39fa7` onward, no wave may add, delete, reword
-or re-spell a string that leaves the product: a CLI verb or a reply key, a refusal or note sentence, a
-menu entry, a dock or tab title, a tooltip, an outliner badge, an HUD readout, a `describe` sample, a
-literal the `README.md` prints as output, or any text a pixel baseline covers. Names inside the source
-stay free -- locals, private helpers, module constants, parameters, docstrings and this file's prose
-may be renamed by whoever pays for it, because nothing outside the repository reads them.
-
-**Why a freeze and not a review.**  A visible string is the only thing in this build that a second
-machine compares instead of reads. `tools/visual_acceptance.py:BASELINE_DIR` (`:357`) holds the shipped
-frames, `BASELINE_SUBSET` (`:404`) names the ones that must match and `BASELINE_RETIRED` (`:442`)
-records the frames that were deleted on purpose, so a reworded label is indistinguishable in that gate
-from a regression -- and the honest response to a diff there is to revert the wording, never to
-re-record. `tests/test_core_format.py:ErrorWordingTest` (def `:2973`) pins the same sentences from the
-other side, which is why the freeze covers the test's expectation as a consequence rather than a
-second rule.
-
-**What the freeze costs, measured.**  Nothing that the rename wave still owes. The lead verified that
-no outward key is spelled `rank`, and the scan agrees on `e11385d` (2026-12-14): `py tools/_rename.py
---policy` judges 0 sites as the rule's own violation class -- 15 exempt, all array arithmetic and line
-anchors in `atreeviewer/core/model.py`, and 9 unjudged prose occurrences, 24 in total.  The tool states
-the rule at `tools/_rename.py:POLICY_NAMES` (`:376`) and `tools/_rename.py:SELFCHECK_CASES` (`:3234`).
-The six sites this paragraph named are gone: the counter at `facade.py:FakeController._voxel_reps`
-(`:2551`) is `lod_index`, published at `:2595`, and `tests/test_core_format.py` holds no `rank` word.
-10.90 therefore forbids a class of edit nobody is asking for, which is what makes it cheap to honour.
-
-**The one exception, and who signs it.**  dev7's single pixel-baseline re-record -- the frame set whose
-content the ordering rulings changed -- is permitted, and only on the lead's personal approval, because
-it is a correction of a baseline that was wrong rather than a word change chasing a rename. A wave that
-believes a second re-record is needed brings it to the lead before it touches a png; it does not open a
-`--record` path and call the diff expected. Nothing else in this ruling has an exception clause.
-
-**Not covered, and that is deliberate.**  Documentation prose, including the stage list that
-the retired wave-1 gap list's item Q6 files as a real disagreement between `atreeviewer/core/container.py:validate_tree`
-and `atreeviewer/cli/_fallback.py:_check_hierarchy`, is not an outward-visible string: it moves under
-10.91's rules and its owners' schedules. Neither does a synthetic fixture's internal key, which is
-`tests/**` and therefore dev1's, nor a `tools/**` allowlist row, which is dev2's.
-
-## 10.91 A manual cites the symbol that owns the fact, and a checker proves it is alive
-
-**The form, best first.**
-
-1. `` `<path>/<file>.py:<symbol>` `` -- the function, method, class or module constant that owns the
-   fact. The docstring spelling `` `<path>/<file>.py::<symbol>` `` means the same thing.
-2. A locator may follow it -- `` (`:NNN`) `` or `` (`:NNN-NNN`) `` -- and the first locator after an
-   anchor is held to the block that symbol opens. Later numbers on the line are read as call sites,
-   which is why a cite that lists two functions attributes each number to the one named before it.
-3. `` `<path>/<file>.py:NNN` `` without a symbol is permitted in three cases only: a module constant
-   whose assignment *is* the fact, a number the sentence labels as history, and a source outside this
-   tree (the builder's `AssemblyTreeResources.cpp` lines), where liveness cannot be measured here.
-4. A placeholder is not a cite: the convention writes its own example as `file.py` and its number as
-   `file:NNN`, so a rule about anchors cannot be read as one dead anchor.
-5. A manual citing a manual names the ruling number or the section, never a line: this file is changed
-   by appending, and 10.89's numbering note is the reason that still works. The one exception is a
-   shipped measurement whose rows *are* the fact: the retired v4 truth table's asset section and the
-   retired bake manifest were such files, and a round's measurement does not move under a merge.
-
-**The checker.**  The `check_anchors.py` this ruling shipped was a script under the forensic tree,
-and the docs prune in `56b44a5` deleted it with that tree, so this paragraph records what it did
-rather than giving a command to run. It indexed every `.py` in the tree -- `cache`, `build`, `dist`,
-`.git`, `worktrees`, `__pycache__`, `.venv`, `node_modules` excluded -- resolved a cited path by
-relative path, then by suffix, then by a unique basename, and reported a file it could not place
-instead of guessing. Its defects were `file`, `range`, `blank`, `symbol` and `locator`: a missing
-file, a number past the end or running backwards, an empty line (a cite that survived a move), a
-named symbol that is no `def`, `class` or module constant, a number contradicting its own block. It
-exited 0 clean, 1 with any defect, 2 on a usage error, taking a path list, `--summary`, `--verbose`
-and `--strict`. It read `.py` only, so a shader line (`atreeviewer/render/shaders/common.wgsl:84`) or
-a builder line was held by the sentence around it and by 10.90's string freeze, not by this tool.
-
-**What it exempts, and why that is not a loophole.**  A paragraph that labels itself a snapshot ("at
-the snapshot", "the older tree", "predates", "was deleted") is evidence rather than an anchor, so its
-numbers are counted as history and not held; a cite under `cache/` is the throwaway probe a ruling said
-was deleted; a bare name that states a file kind (`__init__.py`) or the placeholder (`file.py`) names no
-one file. A named symbol is never exempt, because the name is the promise. A dated log under the
-forensic tree was reported and, without `--strict`, kept out of the exit status: its numbers are the
-record of the round that wrote them, and rewriting them to follow a later merge would destroy the thing
-the log is for. The bake manifest and the v4 truth table were shipped measurements, so they were held to
-the live rule; no shipped measurement of that kind survives the prune to be cited by line today.
-
-**Measured on that commit.**  The gate over the round-6 base printed 20 files, 159 symbol anchors,
-915 bare numeric cites, 880 in-line locators, 32 history-labelled cites, 53 scratch cites, 0 live defects,
-and 98 cites still dead inside the dated logs, which only `--strict` counted against the exit status.  The
-figure this paragraph used to print -- 18 files, 137 anchors, 904 bare cites, 0 live defects -- was true of
-the commit it was cut at and false of the tree it merged into: `e11385d` measured 18 live defects across the
-seven manuals of that round (README 1, CONTRACT 6, NAMING 4, the order-impact report 7), and this round
-converted them. Every one was a number in a file somebody else had edited since its paragraph was cut, which
-is why 10.93 makes the gate a per-commit requirement instead of a convention, and why the rule stays that a
-commit converts the cites it walks past.  Measured on that tree, `--strict` over the seven manuals then
-delivered exited 0 with 0 defects; the whole-tree `--strict` reported the 98 dated-log cites above.
-
-**What 10.77 deferred is now here.**  10.77's "Not claimed" paragraph closed by saying the durable fix
-was a tool that resolves the cites a commit touches, and that shipping it inside a behaviour fix would
-have hidden the behaviour fix. It is shipped on its own, as this section, and the rename gate keeps
-its own half of the job: `py tools/_rename.py --gate` still prints "cross-references resolve -- every
-role target names a live identifier and every file:line anchor sits inside its file", which is the
-code-side check the retired anchor checker did for the manuals, which no live tool now repeats.
-
-**The limit that has to be said out loud.**  That checker proved a cite was *alive*, not that the
-sentence is *true*: a number inside the named function's block and a line that is not blank can still
-describe the wrong clause. Only a reader can catch that, which is why the round that re-measures the
-manuals re-reads the facts behind the cites it touches -- `docs/FORMAT.md` item 6 states the same
-division from the format side.
-
-## 10.92 The 50 s guard sits inside the delivered tier's own measured spread
-
-**What was run, and on what.**  Four commands on 2026-12-14 from `worktrees/dev8`, all on the round-6
-base `e11385d` unless named otherwise, all recorded in the retired budget-position log with their
-load witnesses: `py -X utf8 tests/selftest.py` three times, the same command with `--budget 70` twice,
-and the same two forms on the previous base `724b55f`.  The numbers are the point of this section, so
-they are stated before any conclusion: `e11385d` default stopped at **55.68, 52.41 and 52.38 s, exit 3**
-in all three, each with its load witness inside the 1.60 quiet band; `e11385d` at `--budget 70` finished
-at **47.92 and 49.25 s** and exited **1**; `724b55f` default finished at **45.93, 47.10 and 49.05 s, exit
-0**; `724b55f` at `--budget 70` finished at **51.32 and 57.08 s, exit 0** with both runs labelled above
-the band.  Nothing here was measured offscreen and no figure is a model.
-
-**Fact 1: the guard is a clock, not a ceiling, on the delivered tree.**  10.8 justified moving 45 s to
-50 s because a guard below the tier's finished spread "reports a clock and not a regression".  On
-`e11385d` the guard is *inside* the finished spread: the tier completes in 47.92-49.25 s when it is
-allowed to finish, and 50 s is below the 52.38 s it took when it was not.  That is the same defect 10.8
-named, one step further along, and the text of 10.8 has to say so rather than repeat "45-50 s of a 60 s
-ceiling" as though the margin were intact.
-
-**Fact 2: the slices, not the total, are where the overrun lives.**  Group maxima on `e11385d` measured
-core 3.94 s, render 5.31 s, ui 16.18 s (16.59 s with the warmup case), cli 15.63 s, static 4.95 s, steps
-0.42 s, plus `test_gates_wired` at 1.08 s, which no slice bills.  Against the binding cut (core 4, render
-4, ui 11, cli 20, static 3, steps 3) three groups are over and two of them carry cases 10.8 has never
-seen: `test_gates_wired` arrived with `13e1feb` and `test_ui_warmup` with `1a25c62`.  A re-cut of the
-slices alone accounts for 10.7 s of the 4.05 s overrun; a guard move without the re-cut spends money on a
-group nobody measured.
-
-**Fact 3: "default not recorded" is a consequence, not a claim about the tier.**  `main` pops the ledger
-entry and prints `tiers: default not recorded` when the run stops at the guard (`tests/selftest.py:main`,
-refusal at `:1293-1297`), and the ledger itself is `ROOT/cache/selftest/tier_ledger.json` -- gitignored,
-per worktree, absent on a fresh checkout.  Neither is evidence that no delivered tier exists.  What the
-same code path does prove is worse, and the mechanism is now read rather than inferred: a stopped run
-printed `TOTAL 4 pass, 0 fail` at 13:50Z while its own log carried **16 suite lines and one failure**
-above that headline (lines 16-205 of dev8's untracked copy of that run's log).  Every result object
-is dropped, not one: `BudgetExceeded` leaves `run_suite` through the check at
-`tests/harness.py:run_suite` `:1479`, so the local list at `:1489` is never returned and never reaches
-`main`, which had initialised `results` as empty at `tests/selftest.py:main` `:1186`; the verdict is then
-`summary_rows(results) + step_rows` at `:1211` counted at `:1212` and printed by the `TOTAL` line at
-`:1263`.  The per-suite numbers do reach the stream, at `tests/harness.py:run_suites` `:1502-1505`, which
-is why the same log can print a failure and a clean headline two hundred lines apart.  The headline is not
-a coverage claim and 10.94 forbids reading it as one; the print itself is dev5's file to change.
-
-**The ruling.**  The guard stays at 50 s and the ceiling stays at 60 s.  This section does not move a
-number, does not default `--budget`, does not skip or retry a tier, and does not relax an assertion -- all
-five of which 10.30 keeps out of a run's own discretion.  What it changes is the obligation:
-
-1. the tier owes the guard, not the reverse.  dev5's wave is to bring `e11385d` back inside 50 s, and a
-   red tier is the first fact to establish, because the three machine-absolute paths the static gate
-   refuses on `e11385d` make any timing claim about that tree provisional;
-2. a guard re-base is a decision the lead signs, on the evidence set written in
-   the retired budget-position log, section 7 (two quiet-band runs whose burst medians agree, one
-   finished run under a raised `--budget` with its `guard_note`, a per-suite table naming the group that
-   moved, and the slices re-cut to the new observed maxima before the total moves);
-3. 10.8's slice paragraph is now wrong in one respect that is not a rounding error: it sums to 45 s while
-   the guard reads 50 s.  The sum stays quoted as history and every new reader is pointed here;
-4. `steps 3 s` is over-provisioned by 2.58 s against its measured cost and the freed allowance is
-   reported as freed, not silently spent.
-
-**What this round did not decide.**  Whether the ui group or the static group is the one that gets
-trimmed is dev5's and dev6's call, not a docs ruling; whether `test_gates_wired` and `test_ui_warmup`
-should be inside the delivered tier at all is a scope question for the lead.  Both are named here so the
-next reader finds them in the contract rather than in a scratch log.
-
-## 10.93 A commit that edits a manual runs the anchor gate, and the gate is measured, not assumed
-
-**The requirement.**  Any commit that changes `README.md`, `docs/CONTRACT.md`, `docs/ARCHITECTURE.md`,
-`docs/FORMAT.md` or `docs/NAMING.md` runs an anchor gate over those manuals and reports its exit status,
-and it converts the defects it walks past in the files it owns.  10.91 shipped the checker and described
-the convention; this section makes it a gate, because a convention that nobody is asked to satisfy is a
-preference.  The measured reason is on the record: the round-6 base carried **18 live defects** across the
-seven manuals of that round (README 1, CONTRACT 6, NAMING 4, the order-impact report 7), and 10.91's own
-"Measured on that commit" paragraph claimed 0.  The claim was true of the commit it was cut at and false
-of the tree it landed on, which is exactly the failure mode a per-commit gate catches.  The docs prune
-in `56b44a5` retired the two wave-1 manuals and that checker, so the gate has no command today: until a
-replacement lands under `tools/`, a manual commit reads its own diff against 10.91's forms and says so.
-
-**Line-count discipline is part of the gate.**  `docs/CONTRACT.md` cites itself by line number in prose no
-checker can see any more (`:15`, `:49`, `:180-184`, `:345`, `:529`, `:720-723`, `:4280`, `:4810`, `:6806`),
-and `docs/FORMAT.md` is cited by line from this file, from `docs/NAMING.md` and from
-`tests/test_fixture_shape.py`.  Editing them has to be line-neutral, or every cite below moves by one
-and the file gets quietly worse while nothing notices.  New material goes at the end of the file.  A
-paragraph that describes an older tree takes the `(older tree)` marker, as 10.81's inventory table does.
-
-**What the gate cannot see, and who has to wire it.**  The retired checker was never invoked by
-`tests/selftest.py`, never listed in `tests/test_gates_wired.py`, and never a `tools/` gate, so nothing
-ever stopped a manual commit from skipping it; `tests/**` was outside that round's ownership, so the
-wiring stayed a proposal rather than a change.  The smallest honest case, for whoever owns
-`tests/test_gates_wired.py`: a gate script under `tools/` that scans the five surviving manuals against
-10.91's forms and asserts exit 0, mirroring how the ASCII and rename gates are pinned -- and no
-`--strict` dated-log mode, because the dated logs are what the prune deleted.  Until that exists the
-requirement is an honour-system, and the live cross-reference check is the code-side half of the rename gate.
-
-## 10.94 A delivered run has three outcomes, and only one of them can carry an acceptance claim
-
-**Why this section exists.**  10.8 carried a sentence, cut on `d1c86f9`, that read one quiet window as a
-standing margin against the guard.  The retired leader findings report measured completed runs at 58.46 s
-and 62.46 s with 17 failing cases and stopped runs printing `TOTAL 4 pass, 0 fail`.  Both reports were
-honest; neither was a distribution; and they were not taken in the same condition.  That sentence is
-withdrawn above, and this section is the rule that replaces it.  Nothing here moves a number: the guard
-stays 50 s, the ceiling stays 60 s, and re-basing either is the lead's decision on the evidence set below.
-
-**The three outcomes.**  Every tier report in this project names which of these it is reporting, and a
-reader may not have to infer it from an exit code:
-
-1. **completed and green** -- the run finished inside its guard, `TOTAL` prints `0 fail, 0 error`, and the
-   tier is recorded in the ledger (exit 0).  **Only this class supports "the delivered tier passed"**, and
-   it supports it only for the condition the run was taken in: a green offscreen tier says nothing about
-   the windowed one, and a green tier on an idle machine says nothing about a loaded one.
-2. **completed with failures** -- the run finished, cases failed, the tier is recorded, exit 1.  This is a
-   *red* record, and it is the only class that measures the tier's cost honestly: its wall seconds are
-   seconds the whole tier took.  It supports "the tier costs N seconds and these cases fail", and nothing
-   else.
-3. **guard-truncated** -- the run stopped at the guard: exit 3 (`tests/selftest.py:main`, `return
-   EXIT_BUDGET` at `:1381`), the ledger entry is popped, and the log prints `tiers: <name> not recorded`
-   (`:1293-1297`).  **This class proves nothing.**  Its wall seconds are not the tier's cost -- the work
-   was cut off, so the number is a measurement of the guard, not of the suite -- and its case list is a
-   prefix, so its counts are not coverage.  Truncation is never green, and 10.92's Fact 3 shows why the
-   headline cannot be trusted to say either way: `tests/harness.py:run_suite` raises from its guard check,
-   and `run_suite` `:1479` unwinds before `tests/harness.py:run_suites` returns the list it built at `:1489`,
-   so `tests/selftest.py:main` counts the empty `results` initialised at `:1186` into the `TOTAL` printed at
-   `:1263`, while `tests/harness.py:run_suites` streamed the failures at `:1502-1505` already.
-
-"Finished inside the guard" and "is green" are two propositions, and a run has to be reported against both
-separately.  A round-7 run of the delivered command on this base is class 3 while three runs of the same
-command with a raised guard are class 2: the tier does not fit its guard today, so the delivered invocation
-cannot be class 1 at all until either the tier is trimmed or the lead re-bases the guard on the rule below.
-
-**The sample rule for any guard or ceiling figure quoted in this file.**  A seconds figure may only be
-stated as the tier's cost, or used to justify a guard, if the report or section carries:
-
-- **three completed runs minimum**, same commit, same command, no `--suite` filter, each with its wall
-  seconds and exit code; a single run is an anecdote, and two quiet runs are what produced this section;
-- the **condition** of those runs: Qt platform plugin (unset means offscreen, because
-  `tests/harness.py:105` defaults it), interpreter, GPU, and the load-witness pair the harness prints at
-  the start and at the end of the run;
-- the **band**: a run whose start witness crosses the 1.60 stall the harness itself labels quiet is kept
-  as a *loaded* sample and never averaged into a re-base; the three samples below are at 1.43x, 1.34x and
-  1.58x, all inside the band, and they still spread 54.19 to 61.55 s -- 7.36 s, which is 15% of the guard;
-- **what voids a sample**: a different commit, a filtered run, a truncated run, a run taken while another
-  selftest was in flight, and any number that arrives without the command that prints it.
-
-A guard set from a distribution is then placed above the worst qualifying completed sample, and the gap to
-the user's ceiling is stated with it, because a guard with no headroom is a coin flip and a guard below the
-tier's own finished spread is a clock, which is the sentence 10.8 already used for the 45 s case.
-
-**What the delivered tier measured on the round-7 base, in both conditions.**  All numbers below are
-class 2 or class 3 runs of `py -X utf8 tests/selftest.py --quiet` at `d86ff82`, taken one at a time on a
-desktop with nothing else driving the GPU, and the full tables with their witnesses were in the
-retired budget-position log; what each claim needs to stand is stated in the claim's own bullet:
-
-- platform unset (offscreen), guard raised to 90 s: **54.19 s, 60.85 s, 61.55 s**, each printing
-  `TOTAL 1209 pass, 1 fail, 0 error, 11 skip (0 blocked)`, exit 1 -- class 2, one failure, and none of the
-  three fits the 50 s guard;
-- the delivered command itself, guard 50 s: **61.45 s, exit 3**, `TOTAL 4 pass, 0 fail` printed above a
-  log that had already streamed sixteen suites including a failing one -- class 3, and the reason this
-  section exists;
-- platform `windows`, the whole tier, guard raised to 200 s so the run finishes: **78.13 s, exit 1,
-  `TOTAL 1193 pass, 17 fail, 0 error, 11 skip`**, start witness 1.41x and end 1.32x -- both inside the
-  quiet band.  Those 17 are the lead's 17: sixteen window-only UI cases (5 `TestThemedIcons`, 4
-  `TestHierarchyOutline`, 2 `TestMenuCheckBoxInset`, 2 `TestMaterialEditorGrid`, 1 `TestHudControlAlignment`,
-  1 `TestEmptyViewportResize`, 1 `TestRealAssetLaunch`) plus the static check below.  The same commit run
-  with the variable unset prints 16 of them as passes, so the UI tier's colour is a function of the platform
-  plugin and a tier claim that does not name the plugin claims nothing.  And 78.13 s is 18.13 s over the
-  user's 60 s ceiling, which is the number the re-base decision has to answer: offscreen the tier misses
-  the 50 s guard, windowed it misses the ceiling, and no guard move fixes a tier that costs more than the
-  ceiling allows.
-
-**What was red at the round-7 base.**  The failure every condition shared was `StaticCheckTest.test_no_machine_absolute_paths`,
-which refused three machine-absolute paths in three probe files the lead had recovered into the tree in
-`e11385d`, all under the forensic directory the docs prune deleted in `56b44a5`.  Re-run on this tree the
-case passes: the deletion closed it, and nothing in this file rested on those three paths.  It was not a
-UI case, not a timing case, and not in a file this round owns; the reproduction is `py -X utf8 -m unittest
-tests.test_static_checks.StaticCheckTest.test_no_machine_absolute_paths`, which exits 0 here.
-The sixteen windowed UI cases are dev3's, and the verdict semantics of a truncated run are dev5's.  This
-section records their state as measured and presupposes no outcome for either.  The regression window the
-lead bracketed (`2e39fa7..e11385d`) is quoted from the retired leader report, not re-derived here.
-
-**What this section does not do.**  It does not raise or lower a guard, does not default `--budget`, does
-not skip or retry a tier, does not relax an assertion and does not decide which group gets trimmed -- 10.30
-keeps four of those out of a run's own discretion and 10.92 keeps the fifth with the lead.  It removes a
-claim that was not true of the tree it landed on, and it makes the surviving claims carry their condition.
-
-## 10.95 The outliner menu trim: the mesh leads the ladder, an over-cap band names nothing, three verbs go
-
-**The ask, and the authority it came with.**  Four items, all of them about lines a person reads in
-the Hierarchy Outliner: put `Mesh` in front of the `Voxel LOD` entries of the Representation submenu;
-stop spelling `- Over the Ceiling of N` in the row menu and leave out a band that cannot fit instead;
-drop `Flip This Node` and `Locate This Row`; drop `2 Deep (Default)` from the `...` overflow menu.
-This is the lead's own instruction, so it is the one case 10.90 contemplates rather than forbids: the
-outward strings moved because the person the freeze serves asked for it, and the baseline was
-regenerated in the same commit -- `py tools/_rename.py --freeze --write` answers **1344 strings in 35
-files, 60 934 characters, fingerprint `e6a9ac833ceb8cbb`**, down from 1349 and `c628dde52b7429d9`.
-`tests/test_model_strings.py:FROZEN_FINGERPRINT` carries the new number.
-
-**The mesh leads the menu; the list it reads is untouched.**  10.79 freezes the *stored* order -- LOD 0
-finest first, the mesh row appended last -- and every producer still answers that way, so
-`representations(node)`, the CLI reply and the badge all keep their bytes. What changed is one sort:
-`hierarchy_outline.py:_ladder_sort_key` puts a row whose `kind` is `mesh` in front of the numbered
-ladder, then the slots ascending, then anything the session refused to number. The mesh is the exact
-geometry rather than a rung, and a person looking for it should not have to read past every rung first.
-
-**A band the cap will not take has no line.**  The row menu used to list every band of the subtree and
-grey out the ones over `self._max_select` under a `- Over the Ceiling of N` tail, so that the truncation
-10.36 forbids could not happen quietly. That is now one mechanism rather than two: the loop skips the
-band, and the cap lives only in the `Cap: N Rows` group of the overflow menu. `subtree_mips` still
-reports all of them, because `best_subtree_mip` and `select_all` need the bands that do not fit to know
-they do not fit; only the menu stopped naming them.
-
-**Two verbs that restated their neighbour, and one depth nobody picks.**  `Flip This Node` called
-`toggle_draw` on a row whose line above it had already decided the state, and `toggle_draw` keeps its
-keyboard and mouse paths (`Space`, `Shift+Space`, the eye glyph) plus the CLI's `node toggle`.
-`Locate This Row` was a third spelling of `Fly to This Node`, which routes on `request_focus`; the
-row-level door `focus_row` stays for the locate walk and the Alt+Left/Up parent hop. `2 Deep (Default)`
-was a menu entry that asked for the state the tree already opens in, so the tab's
-overflow menu now offers the two extremes and nothing between them. `expand_default` itself is kept --
-it is one of the names `MainWindow` and the acceptance tool are ruled to find on the tab -- with no menu
-surface, which the pin at `test_the_tab_exposes_the_names_the_shell_calls` still asserts.
-
-**Evidence.**  `test_the_representation_menu_is_a_submenu_not_a_glyph` gained the leaf-row case: node 10's
-mesh leads the four entries the session lists with the mesh last. `test_the_row_menu_lists_the_draw_verbs_and_the_bands`
-now refuses the two retired verbs, reads the narrowed band list as
-`Draw Mip 2 (2 Nodes)` and `Draw Mip 3 (1 Node)` under a cap of 2, and asserts no label of the menu
-carries the word `ceiling` at all. `test_the_toolbar_holds_every_command_the_ruling_asks_for` states the
-overflow menu without the depth entry. `py tests/selftest.py --full --budget 300` is green on all
-1198 cases with this change in.
-
-## Appendix C. The documentation prune, and where a retired pointer went
-
-Commit `56b44a5` deleted 93 tracked paths: 91 under the forensic review directory (33 markdown reports,
-28 probe scripts, 28 run logs and 4 text dumps), plus the two wave-1 manuals -- the order-impact report
-(dev7) and the wave-1 gap list (dev5). The five standing manuals, `README.md` and the four files under
-`docs/`, survived, and every ruling kept its measured numbers. Where a sentence pointed at a deleted file
-it now names the round and the owner instead, because the pointer located a transcript while the claim is
-the figures written into the ruling itself.
-
-Nothing is unrecoverable. `git show --name-status 56b44a5` lists all 93 paths, and any one of them reads
-back with `git show 56b44a5^:<path>`. The nicknames the rulings above use name those files by what they
-were: the layout audit, the bake manifest, the v4 truth table, the anchor checker (dev8's, the tool 10.91
-shipped), the budget-position log, the leader findings report and the wave-3 numbers check lived under
-the review directory along with the dated run logs.
-
-What is still checkable without reaching into history: `py tools/_rename.py --gate` resolves every code
-cross-reference a manual cites and prints the outward fingerprint; `py tools/_run_audit.py --gate` judges
-a tier log against its own headline, which is the fact 10.92's third finding and 10.94's third class
-restate; the retired v4 layout tool printed the header, array and payload accounting the bake
-manifest recorded for a format 4 asset; and `tests/test_core_format.py` asserts on the shipped
-bytes the fine-to-coarse direction 10.79 rests on. What has no live re-deriver: the anchor checker, the
-gpu-evidence, bake-manifest and truth-table generators, and the run-log transcripts. So 10.91's "Measured
-on that commit" figures and 10.93's gate stand as a record of a round, not a command to run, until a
-checker ships under `tools/`.
-
-Two trees still name retired paths and were left alone on purpose. `docs/NAMING.md` carries the wave-1
-disposition ledger those counts came from, and `tests/**` and `tools/**` quote retired probe paths in
-comments and in one runtime refusal string. Both are outside this round's scope, so they are reported to
-the lead to reconcile rather than edited here.
+## 10.88 载荷尾部的多余字节与未知标志位一律拒绝，稀疏材质掩码不拒绝
+
+**裁定了什么。** 三个边界条件的裁定方向各不相同，却收进同一条：这三条问的都是同
+一类问题，"这个文件会不会让读取器直接失败"。分开写的话，后来的贡献者会把三条逐个
+重新争论一遍。
+
+**其一：载荷之后还剩字节要拒绝。** 构建器遇到同一条件时本来就会拒绝自己的输出 --
+`AssemblyTreeResources.cpp:401`、
+`FALCOR_CHECK(cursor == payload.data() + payload.size(), "Assembly Tree file '{}' has trailing payload data.", path.string());`
+-- 读取器若改成悄悄截断，就等于丢掉文件与数组表不一致的唯一证据。这一半在两个读
+取器里都已落地：先拒绝过短的载荷（`container.py:decompress_payload` 里的
+`:554-558`），严格读取器再在 `:566-571` 用 "payload holds %d bytes, header
+promises %d bytes: %d trailing bytes past the array table" 拒绝过长的载荷，
+`cli/_fallback.py:_parse_payload` 的 `:883-899` 在同一处用的是同一句话，所以
+`container.py:read_container`（定义在 `:594`）从不悄悄切掉一段尾巴。
+
+**有一条局限必须说出口，否则规则就站不住脚。** 对*已压缩*的资产，拿到的字节就是
+LZ4 帧解码器返回的全部。在本解释器上实测（python-lz4，`py` 3.13.11）：
+`lz4.frame.decompress(frame + b"JUNKBYTES")` 返回正确的 11 个字节且毫不报错；追
+加*第二个完整帧*也一样，只解出第一帧的 11 个字节。容器不记压缩后的长度
+（`AssemblyTreeResources.cpp:82`，`payloadSize` 是头部携带的唯一大小），所以解码
+器自己拿不出帧末之外的字节；上面的两次实测证明的正是这一点。这个缺口要靠遍历帧来
+闭合，而不是指望解码库自己报出来 -- `lz4_frame_length`（定义在
+`container.py:461`，`__all__` 列在 `:1227`）从格式本身找到结束标记，两个读取器都
+用 "compressed stream holds %d bytes, its frame ends at %d: %d trailing bytes
+past the array table" 拒绝比自身那一帧更长的流（`container.py:580-587`、
+`cli/_fallback.py:900-917`）。因此本规则对这个读取器打开的每个文件都成立，压不压
+缩都一样；`docs/FORMAT.md` 把它放进拒绝清单，而不是写成一条带例外的承诺。这是把
+10.71 的如实原则用在一项检查上，而不是用在一个取值上。
+
+**其二：拒绝格式未定义的 `flags` 位。** 构建器只声明一个头部位
+`kFlagCompressed = 1`（`AssemblyTreeResources.cpp:31`），仅压缩时置位
+（`:219`），读回也一样（`:345`）。查看器早就拒绝其他任何值 --
+`atreeviewer/core/container.py:337-341` 处的
+`if self.flags & ~FLAG_KNOWN_BITS`，配 `:40` 处的
+`FLAG_KNOWN_BITS = FLAG_COMPRESSED`，镜像在
+`atreeviewer/cli/_fallback.py:802-806`。本裁定不改代码，只把现有行为冻住，好让日
+后新增的每一位都是刻意加进来的，常量则要在两个读取器的同一个提交中一起扩充。实
+测：`flags` 在全部四个随包发布的资产中都是 `1`，2026-12-20 从四个头部读出；已退
+役的格式 4 度量对那四个和四个归档的版本 3 文件也报 `1`。所以没有随包发布的文件能
+区分本规则的两种读法 -- 这正是本规则要靠 fixture 而不是靠资产的原因。
+
+**其三：`voxel_materials_mask` 中第 `num_materials` 位及以上的那些位不拒绝，任何
+人不得加那个检查。** 头部把这个字段记载为"体素表示所使用的材质，
+FResources::VoxelMaterialsMask."（`AssemblyTreeResources.h:193-194`），而唯一写
+入它的代码是一次无条件并集，把体素材质区间真正引用到的那些区间全部并上：
+`Encode/AssemblyTreeEncode.cpp:773`，
+`resources.voxelMaterialsMask |= 1ull << range.materialIndex;`。材质索引谈不上致
+密：没有任何规定说材质 5 不能缺席而材质 7 在场。有空洞就拒绝，等于凭空加一条构建
+器从未声明过的要求，而且偏偏会往悄悄坏掉的那个方向坏 -- 构建器照常写出的文件会变
+得读不了。在随包发布的数据上实测：四个随包发布的资产和四个归档资产的
+`num_materials` 均为 2、掩码均为 `0x3`，所以这种情形是没触发，并非禁止；而*相邻*
+的那项检查 -- 材质名 blob 对声明的材质来说是否足够大 -- 是另一回事，维持拒绝
+（`atreeviewer/core/container.py:367-370`）。
+
+**文档这一侧放在哪里。** 拒绝清单在 `docs/FORMAT.md`，三条全都收了进去，连同本裁
+定引用的字节偏移出处。
+## 10.89 parent_lod_error 保留父节点的最细误差，每个内部节点一层只是一项观察
+
+**这项裁定有两个部分，它们本应成对出现。**
+
+- `parent_lod_error` 保持独立字段，承载父节点的**最细**误差；既不跟节点自身的
+  `lod_error` 合并，也不能从 `lod_error` 重算得出。
+- 随包发布的数据中每个内部节点恰好承载一个体素层级，这个事实是**对四个文件的观察
+  **，不是格式不变量；任何代码路径都不许按“内部节点只有一层”来写。
+
+**烘焙器自己的措辞就是两个不同的定义。** `AssemblyTreeResources.h:57` 把
+`lodError` 写作“节点最粗表示的误差。”；`:58` 把 `parentMinError` 写作“父节点各表
+示中最细的误差；根节点处为 RootParentLODError。”根节点的哨兵值则是一个真实数值，
+不是零：`AssemblyTreeDefinitions.h:72` 写着
+`constexpr float RootParentLODError = 1e10f;`，这个值由
+`Encode/AssemblyTreeEncode.cpp:356` 为根节点压入。烘焙器自己的单元测试也断言“根
+节点的父节点误差是 1e10。”，见
+`ARP/Source/Samples/AssemblyTreeBaker/UnitTest/UnitTests.cpp:766-770`。两个字段
+互不冗余，查看器把它们分开保存：偏移 40 处是 `("lod_error", "<f4")`，偏移 44 处
+是 `("parent_lod_error", "<f4")`（`atreeviewer/core/container.py:1091-1092`）。
+
+**为什么这个诱惑现在存在。** 等式 `child.parentMinError == parent.lodError` 在每
+个随包发布资产的每条内部边上都成立 -- 2366/2366、1578/1578、1239/1239、295/295
+-- 但它**在每个归档资产上失败两次**，两次都发生在那些文件三层根节点的两个子节点
+上（已退役布局审计的发现 C）。因此这个等式是“每个内部节点一层”那个形状的 *结
+果*，而不是定义：只有一层时，烘焙器的 `getMaxError` 与 `getMinError` 返回同一个
+数值。删掉偏移 44、改读父节点偏移 40 的改动，能通过用当前数据写得出的每一个测
+试，却从内部节点承载两个层级的那一刻起就是错的 -- 审计的原话是：“任何删去
+`parentMinError` 而改读父节点 `lodError` 的简化，都是一个潜伏缺陷，而不是一次清
+理。”这一区分也正是这个字段在各版本间*改名*而非重新定义的原因：
+`b5a40087:AssemblyTreeResources.h:58` 早已写作 `parentLODError`，配文“父节点最细
+层级的误差”，工作副本又把它改名为 `parentMinError`，保留最细端的语义 -- 这是一处
+文档改动，读者不得把这个名字读作“父节点的误差”。
+
+**第二部分，连同它的数字。** `AssemblyTreeResources.h:44-45` 写道“一个内部节点命
+名两个子节点和自己的体素层级”，`c213d3b9:AssemblyTreeResources.h:46-48` 曾写道
+“自己的体素层级：一层，或者根节点处是它的代理加上其上的额外层级。”实测之下，形状
+的变化确实存在：随包发布的数据中，A/B/C/D 的内部跨度分别是 `{1: 1186}`、
+`{1: 792}`、 `{1: 622}`、`{1: 150}` -- 每个内部节点一层，连根节点也不例外 -- 归
+档文件则是 `{1: 1179, 3: 1}`、`{1: 785, 3: 1}`、`{1: 616, 3: 1}`、
+`{1: 144, 3: 1}`（已退役布局审计的发现 B）。LOD 层级在叶节点上：A 的 1181 条叶跨
+度，长度是 `{4: 251, 5: 572, 6: 264, 7: 94}`。
+
+因此查看器可以*预期*每个内部节点一层 -- 对查看器经手的每一个字节，这个预期都成立
+-- 但仍然不得拿它当*假设*：一个写成特例的假设（“internal node -> take index
+0”），在下一次烘焙之后，就会变成一个静默选错表示的缺陷。这正是已退役审计点名的那
+类失败，审计在那里逐字引用了那句话：“它会静默地挑选错误的表示”。规则是：遍历节点
+的跨度，让 10.80 的辅助函数挑选末端。分支节点与根节点的 `default_representation`
+是最容易想走捷径的两处，因为走捷径在今天恰好都是对的。
+
+**边界，来自同一个形状变化。** `AssemblyTreeResources.h:48-50` 现在写道“一个节点
+的盒子与 LOD 球，是各子节点的、以及节点自身承载的每一个表示的并集”，随包发布的数
+据里能看到这份额外的贡献。只要任一轴越出子节点的并集盒子，盒子就算更宽；只要一个
+球的半径超过以自身球心为中心、装得下全部子节点球的最小球，球就算更大：A 的 1186
+个内部盒子中有 20 个严格宽于子节点的并集（最坏余量 0.86225，出现在节点 834），B
+的 792 个中有 20 个，C 的 622 个中有 21 个，D 的 150 个中有 1 个；另有
+270/184/101/32 个 LOD 球大于子节点要求的尺寸。子盒子从不越出父节点的盒子，子球也
+从不越出父节点的球。那张表载于 `docs/FORMAT.md`；读取侧的规则是：包围盒与球是 **
+读出来的**，绝不从子节点重新推导；测试可以断言包含关系，绝不断言相等。
+
+**门禁。** 构造一个合成资产，让两级内部节点的 `lod_error` 与它子节点的
+`parent_lod_error` 不一致（写入器的节点记录把两者都收作参数：
+`tests/fixtures/synth_atree.py`；`NODE_DTYPE` 字段见
+`atreeviewer/core/container.py:1091-1092`），断言 LOD 遍历访问了两个层级，且写进
+`parent_lod_error` 的那个值原样保留。fixture 工作遵循 `docs/CONTRACT.md:54`：测
+试框架属于 dev4，每个开发者拥有自己的文件，所以这里需要的写入器
+`tests/fixtures/synth_atree.py` 归 dev1。它同时也是 10.80 平局裁决对等性所需的那
+个 fixture。
+
+**编号说明。** 10.79-10.89 的稿子出自 dev7 已退役的顺序影响报告，与负责人的八项
+决定合并；合并保留了 dev7 要求的每一个槽位：10.79-10.82 沿用 dev7 的编号，这些决
+定得到加强（唯一入口规则、平局裁决的只取值措辞、拒绝消息中的字节偏移）；10.83 与
+10.84 仍是 dev7 的，含义未变；dev7 没有起草的另外五项 -- 所有权、绘制空间的取
+值、改名的范围、三个边界条件、父节点误差字段 -- 取 10.85 到 10.89。这里没有任何
+内容撤回 10.78，10.79 以下的编号也都不移动，所以前面各节和 `docs/FORMAT.md` 中的
+引用依旧有效。本文件中与 10.79 矛盾的两处 -- 第 180 行的 API 草图与第 720-722 行
+的容器勘误 -- 只就地标注，不改写。那些编号指向的是这条裁定切出时所在的代码库：本
+轮的格式 5 修订在它们之上加了行，所以每一条点名的都是一个区域加一句引用原文，而
+不是某一个字节，读者照这些文字跟进去。
+
+## 10.90 从本轮起，任何对外可见的字符串都不增加、不改写、不更名
+
+**裁定。** 从负责人固定在 `2e39fa7` 的那个代码库往后，任何波次都不得增加、删除、
+改写或改拼任何一个会离开产品的字符串：一个 CLI 动词或一条回复键、一句拒绝或附
+注、一个菜单项、一个停靠面板或标签页标题、一条工具提示、一个大纲视图徽标、一处
+HUD 读数、一个 `describe` 样本、一个 `README.md` 作为输出打印的字面量，或像素基
+线覆盖到的任何文字。源文件内部的名字保持自由 -- 局部变量、私有辅助函数、模块常
+量、参数、docstring 和本文件的正文，都可以由为此付出代价的人自行改名，因为仓库之
+外没有东西读取它们。
+
+**为什么是冻结而不是一次评审。** 对外可见的字符串，是本构建里唯一交给第二台机器
+比较、而不是拿来阅读的东西。`tools/visual_acceptance.py:BASELINE_DIR`（`:357`）
+保存随包发布的帧，`BASELINE_SUBSET`（`:404`）点名必须匹配的那些，
+`BASELINE_RETIRED`（`:442`）记录有意删掉的帧。所以这道门禁无从分辨一句改过的标签
+和一次回归 -- 一旦出现差异，如实的回应是回退措辞，绝不是重新录制。
+`tests/test_core_format.py:ErrorWordingTest`（def `:2973`）从另一侧锁定同样的句
+子；正因如此，冻结顺带覆盖了这条测试的期望，不必另立第二条规则。
+
+**冻结的代价，实测。** 改名波次还欠缺的东西里，没有一样是冻结造成的代价。负责人
+已核实没有任何对外键拼写为 `rank`，`e11385d`（2026-12-14）上的扫描也给出同样结
+论： `py tools/_rename.py --policy` 判定属于这条规则自身违规类的位置有 0 个 --
+15 处豁免全是数组运算与行锚点，位于 `atreeviewer/core/model.py`；另有 9 处未判定
+的正文出现，合计 24 处。工具在 `tools/_rename.py:POLICY_NAMES`（`:376`）和
+`tools/_rename.py:SELFCHECK_CASES`（`:3234`）里写明了这条规则。本段点名的六处位
+置已经消失：`facade.py:FakeController._voxel_reps` 上的计数器（`:2551`）现名
+`lod_index`，在 `:2595` 发布，`tests/test_core_format.py` 也不含 `rank` 一词。所
+以 10.90 禁止的是一类无人索取的编辑，这正是它容易遵守的原因。
+
+**唯一的例外，由谁签署。** dev7 的那一次像素基线重录 -- 那些帧的内容正是排序裁定
+改动过的 -- 是允许的，且仅限负责人亲自批准：它纠正的是一幅本来就错的基线，而不是
+跟着一次改名去改措辞。哪个波次认为还需要第二次重录，要在碰 png 之前先交给负责
+人，而不是打开一条 `--record` 通路，再把差异说成预期之内。这条裁定的其余部分没有
+任何例外条款。
+
+**没有覆盖到，且这是有意为之。** 文档正文不是对外可见的字符串 -- 其中就包括那份
+阶段列表，已退役的 wave-1 缺口清单第 Q6 项把它记录为
+`atreeviewer/core/container.py:validate_tree` 与
+`atreeviewer/cli/_fallback.py:_check_hierarchy` 之间的一处真实分歧；这些文字按
+10.91 的规则移动，排期由各归属方定。合成 fixture 的内部键同样不在内：`tests/**`
+归 dev1；`tools/**` 的一行白名单也不在内，那归 dev2。
+
+## 10.91 手册引用点名拥有这个事实的符号，检查器证明这个符号仍在用
+
+**格式，最优的写法排在最前面。**
+
+1. `` `<path>/<file>.py:<symbol>` `` -- 写的就是拥有这个事实的那个函数、方法、类
+   或模块常量。docstring 里写成 `` `<path>/<file>.py::<symbol>` ``，是同一个意
+   思。
+2. 符号后面可以再接一个定位符 -- `` (`:NNN`) `` 或 `` (`:NNN-NNN`) ``。锚点后的
+   第一个定位符，必须落在它所点名的那个符号自己的块里。同一行里排在后面的数字要
+   按调用点来读，所以一条引用列出两个函数时，每个数字都归它前面点名的那个函数。
+3. 不带符号的 `` `<path>/<file>.py:NNN` `` 只允许三种情形：赋值本身就*是*这个事
+   实的模块常量；句子已经标注为历史的数字；当前代码库之外的源文件，也就是烘焙器
+   的 `AssemblyTreeResources.cpp` 行 -- 那些行在当前代码库里测不出是否在用。
+4. 占位符不是引用。这套约定举自己的例子时，把文件名写作 `file.py`，把编号写作
+   `file:NNN`，免得读者把一条讲锚点的规则读成一个死锚点。
+5. 手册引用手册时，点名裁定编号或章节，绝不点名行号。本文件只靠追加来改动，10.89
+   的编号说明就是这种做法仍然奏效的原因。唯一的例外是一份随包发布的测量，它引用
+   的那些行本身*就是*事实：已退役的 v4 真值表的资产小节与已退役的烘焙清单就是这
+   类文件 -- 一轮测量的数字，不会在一次合并之下挪走。
+
+**检查器。** 随这条裁定发布的 `check_anchors.py` 是排查快照下的一个脚本；
+`56b44a5` 做文档清理时连同那份快照把它删掉了，所以本段只记录它做过什么，不给要运
+行的命令。检查器为代码库中每个 `.py` 建立索引 -- 排除 `cache`、`build`、
+`dist`、`.git`、`worktrees`、`__pycache__`、`.venv`、`node_modules` -- 解析引用
+里的路径时先按相对路径，再按后缀，最后按唯一的基名；定位不到的文件直接上报，不去
+猜。缺陷分成 `file`、`range`、`blank`、`symbol` 与 `locator` 五种：文件不存在；
+数字越过文件末尾或起止倒置；引用指向空行，也就是一次挪动之后仍然落在空行上的引
+用；点名的符号已经不再是 `def`、`class` 或模块常量；数字与自己所在的那个块矛盾。
+全干净时退出码 0，有任何缺陷时 1，用法错误时 2；用法上接受一个路径列表、
+`--summary`、`--verbose` 与 `--strict`。这个检查器只读 `.py`。一行着色器
+（`atreeviewer/render/shaders/common.wgsl:84`）或一行烘焙器代码，约束它们的是上
+下文的句子和 10.90 的字符串冻结，不是这个工具。
+
+**豁免了哪些情形，为什么这不是后门。** 自己写明是快照的段落（“at the snapshot”、
+“the older tree”、“predates”、“was deleted”）算证据，不算锚点，其中的数字按历史
+计数，不作追究。`cache/` 之下的一处引用，是某条裁定说已经删掉的那种一次性探针。
+只说明文件种类、不带路径的名字（`__init__.py`）和那个占位符（`file.py`），没有点
+名任何文件。点名的符号从不豁免，因为写下名字本身就是承诺。排查快照下的带日期日志
+照样上报，但没加 `--strict` 时不计入退出状态：日志里的数字是写下它们那一轮的记
+录，为了迁就后来的合并而重写这些数字，就毁掉了这份日志存在的用途。烘焙清单与 v4
+真值表是随包发布的测量，所以按在用的规则追究；只是这类随包发布的测量，没有一份在
+那次清理之后留存至今、到今天还有人按行引用它们。
+
+**在那次提交上实测。** 针对 round-6 基线代码库运行的那道门禁，打印出 20 个文件、
+159 个符号锚点、915 处裸数字引用、880 个行内定位符、32 处标注为历史的引用、53
+处草稿引用、0 个在用缺陷，另外还有 98 处引用在带日期日志里仍然是死的，只有加
+`--strict` 才把它们计入退出状态。本段过去打印的数字 -- 18 个文件、137 个锚点、
+904 处裸引用、0 个在用缺陷 -- 对切出本节时的那次提交为真，对本节合并进去的那个代
+码库为假：`e11385d` 在那一轮的七份手册上测得 18 个在用缺陷（README 1、CONTRACT
+6、NAMING 4、顺序影响报告 7），本轮已把它们逐条校正。这些缺陷每处都是文件里的一
+个数字，而别人在本节切出之后又编辑过那个文件。正因为如此，10.93 把门禁做成逐提交
+的要求，而不是一个约定；规则本身保持不变：一次提交校正自己路过的引用。在那个代码
+库上实测，随后交付的七份手册上，`--strict` 以 0 退出、0 缺陷；拿整个代码库跑
+`--strict`，上报的就是上面那 98 处带日期日志的引用。
+
+**10.77 推迟的东西如今到位。** 10.77 的“Not claimed”段落用这样一句话收尾：长久的
+修复应该是一个工具，去解析某个提交所触及的那些引用；把这个工具塞进一次行为修复里
+发布，会把那次行为修复藏起来。这个工具单独发布出来，就是本节。改名门禁也守着自己
+那一半的活：`py tools/_rename.py --gate` 仍然打印 “cross-references resolve --
+every role target names a live identifier and every file:line anchor sits inside
+its file”。这一段代码侧检查，正是已退役的锚点检查器当年为那些手册做过的事，而今
+天没有任何在用工具重复它。
+
+**必须讲明的局限。** 检查器证明的只是一处引用*仍在用*，不是那句话*为真*。数字落
+在点名函数的块里、那一行文字也不是空行，那句话仍可能指向错误的条款。这种错只有读
+者能抓出来，所以重新测量那些手册的那一轮，会连那些引用背后的事实一起重读 --
+`docs/FORMAT.md` 第 6 项从格式一侧写明了同一套分工。
+
+## 10.92 50 s 时限护栏落在交付档自身实测散布的范围之内
+
+**跑了什么，跑在哪个代码库上。** 2026-12-14 在 `worktrees/dev8` 上跑了四条命令。
+除另有点名外，它们都跑在 round-6 基线代码库 `e11385d` 上；每一条都连同自己的负载
+见证读数，登进已退役的预算位置日志：`py -X utf8 tests/selftest.py` 跑三次，同一
+条命令带 `--budget 70` 跑两次，这两种形式在上一个基线代码库 `724b55f` 上也各跑
+过。数字是本节的要点，所以先摆出来，再写任何结论：`e11385d` 的默认档三次分别停在
+**55.68、52.41 与 52.38 s，退出码 3**，三次的负载见证读数都落在 1.60 安静区间之
+内；`e11385d` 带 `--budget 70` 以 **47.92 与 49.25 s** 跑完，退出 **1**；
+`724b55f` 的默认档以 **45.93、47.10 与 49.05 s，退出码 0** 跑完； `724b55f` 带
+`--budget 70` 以 **51.32 与 57.08 s，退出码 0** 跑完，两次运行都标注为区间之上。
+这里没有一项是离屏实测，也没有一个数字来自模型。
+
+**事实 1：在交付的代码库里，时限护栏是一只时钟，不是一条上限。** 10.8 把时限护栏
+从 45 s 移到 50 s，给的理由是：时限护栏低于这一档完成散布时，它“报告的是时钟而不
+是一次回归”。在 `e11385d` 上，时限护栏*位于*完成散布之内。让它跑完时，这一档在
+47.92-49.25 s 内完成；不让它跑完时，它花掉 52.38 s，而 50 s 比这个数还低。这就是
+10.8 点名的那个缺陷，还往前多走了一步。10.8 的正文必须承认这一点，而不是反复写
+“60 s 上限里的 45-50 s”，仿佛那份余量还完好无损。
+
+**事实 2：超出落在切片上，不在总数上。** `e11385d` 上各组最大值实测为 core 3.94
+s、render 5.31 s、ui 16.18 s（带上热身用例是 16.59 s）、cli 15.63 s、static 4.95
+s、steps 0.42 s，另外还有 `test_gates_wired` 的 1.08 s -- 这一项不计入任何切
+片。拿它们对照有约束力的切分（core 4、render 4、ui 11、cli 20、static 3、steps
+3），超出的有三组，其中两组带着 10.8 从未见过的用例：`test_gates_wired` 随
+`13e1feb` 引入，`test_ui_warmup` 随 `1a25c62` 引入。仅仅重切这些切片，就对应
+4.05 s 超出量中的 10.7 s；移动时限护栏却不跟着重切，等于为一个没人测量过的组支付
+成本。
+
+**事实 3：“default not recorded” 是一个后果，不是对这个档位的论断。** 运行停在时
+限护栏上时，`main` 会弹出记录表里的条目，并打印 `tiers: default not recorded`
+（`tests/selftest.py:main`，拒绝处在 `:1293-1297`）。记录表本身在
+`ROOT/cache/selftest/tier_ledger.json` -- 受 gitignore 屏蔽，每棵 worktree 一
+份，全新检出上不存在。这两件事都不是“不存在交付档”的证据。同一条代码路径确实也证
+明了一点，而那一点比这更糟；这套机制如今是读出来的，不是推断出来的：一次在时限护
+栏处停下的运行在 13:50Z 打印了 `TOTAL 4 pass, 0 fail`，而在它自己的日志里，那句
+标题行之上带着 **16 行套件行与一个失败**（dev8 那份未跟踪的运行日志副本的第
+16-205 行）。结果对象全部丢弃，一个不剩：`BudgetExceeded` 在
+`tests/harness.py:run_suite` `:1479` 处的那次检查就退出了 `run_suite`，所以
+`:1489` 处那个本地列表从未返回，也从未到达 `main`，而 `tests/selftest.py:main`
+又早在 `:1186` 处把 `results` 初始化为空；于是裁决就是 `:1211` 处的
+`summary_rows(results) + step_rows`，在 `:1212` 计数，由 `:1263` 处那行 `TOTAL`
+打印。逐套件的数字确实写进了输出流，位置在 `tests/harness.py:run_suites`
+`:1502-1505` -- 同一份日志能在相隔两百行的地方打印出一个失败和一个干净标题行，原
+因就在这里。那句标题行不构成对覆盖率的论断， 10.94 禁止把它读作一条；要改那次打
+印，得动 dev5 名下的文件。
+
+**裁定。** 时限护栏停在 50 s，上限停在 60 s。本节不移动任何数字，不默认
+`--budget`，不跳过或重试一个档位，也不放宽一条断言 -- 这五件事，10.30 都不交给运
+行本身裁量。这里改的是义务：
+
+1. 这一档要向时限护栏达标，而不是反过来。dev5 的波次要把 `e11385d` 带回 50 s 之
+   内，而要确立的第一件事是这个档位当前失败：静态门禁在 `e11385d` 上拒绝了那三条
+   机器绝对路径，所以任何关于那个代码库的时间论断都只是暂定的；
+2. 时限护栏要重设基线，得由负责人签署决定，依据就是写在已退役预算位置日志第 7 节
+   里的那套证据（两次安静区间运行且突发中位数一致；一次在抬高过的 `--budget` 下
+   完成的运行连同它的 `guard_note`；一张点名哪个组发生了移动的逐套件表；最后在总
+   数移动之前，按新的观测最大值重切一遍切片）；
+3. 10.8 的切片段落现在有一处是错的，而且那不是舍入误差：它加总为 45 s，时限护栏
+   却设在 50 s。这个加总留作历史引用，每个新读者进来都该先读这里；
+4. `steps 3 s` 比实测成本多拨了 2.58 s，腾出来的额度要上报为腾出，不许静默花掉。
+
+**本轮没有决定什么。** 该削减 ui 组还是 static 组，由 dev5 与 dev6 判断，不是一
+条文档裁定能定的；`test_gates_wired` 与 `test_ui_warmup` 究竟该不该留在交付档之
+内，是留给负责人的范围问题。这两项都在这里点名，好让下一个读者在契约里找到它们，
+而不是去翻一堆草稿日志。
+
+## 10.93 改动手册的提交要跑锚点门禁，门禁依据实测而非假设
+
+**需求。** 任何改动 `README.md`、`docs/CONTRACT.md`、`docs/ARCHITECTURE.md`、
+`docs/FORMAT.md` 或 `docs/NAMING.md` 的提交，都要对这些手册跑一道锚点门禁、上报
+退出状态；路过时看到的缺陷，只要落在自己拥有的文件里，也要一并校正。10.91 发布了
+检查器、写明了这套约定；本节把这套约定做成一道门禁，因为一条没人非遵守不可的约
+定，只是一种偏好。实测证据有记录在案：round-6 基线代码库当时那七份手册里带着
+**18 个在用缺陷**（README 1、CONTRACT 6、NAMING 4、顺序影响报告 7），可 10.91 自
+己的“Measured on that commit”段落却声称 0。这句论断对它切出时的提交为真，对它落
+地的那个代码库却为假 -- 这正是逐提交门禁能抓到的失败模式。`56b44a5` 那次文档清理
+退役了两份 wave-1 手册和那个检查器，所以这道门禁今天没有命令可跑：在替代者落地到
+`tools/` 之下之前，每次手册提交都要把自己的 diff 对照 10.91 的这些形式读一遍，
+并写明这样做了。
+
+**行数纪律是门禁的一部分。** `docs/CONTRACT.md` 在正文里按行号自我引用，可这些引
+用已经没有检查器看得见（`:15`、`:49`、`:180-184`、`:345`、`:529`、`:720-723`、
+`:4280`、`:4810`、`:6806`）；本文件、`docs/NAMING.md` 和
+`tests/test_fixture_shape.py` 又按行引用 `docs/FORMAT.md`。编辑这些文件必须保持
+行数中立，否则下面每一处引用都会错一行，文件就在没人察觉时悄悄变差。新材料放到文
+件末尾。描述较早提交的段落要带上 `(older tree)` 标记，10.81 的清单表就是这么做
+的。
+
+**门禁覆盖不到的东西，由谁来接线。** `tests/selftest.py` 从未调用过已退役的那个
+检查器，`tests/test_gates_wired.py` 从未把它列进去，这个检查器也没成为过一道
+`tools/` 门禁，所以没有任何东西拦得住跳过它的手册提交；`tests/**` 不在那一轮的归
+属之内，接线就停在了一份提案上，没能变成一个改动。如实且代价最小的方案，交给拥有
+`tests/test_gates_wired.py` 的人：`tools/` 之下一道门禁脚本，把幸存的五份手册对
+照 10.91 的这些形式扫描一遍并断言退出码 0，锁定方式沿用 ASCII 门禁和改名门禁，但
+不要 `--strict` 的带日期日志模式 -- 带日期的日志正是那次清理删掉的东西。这道门禁
+存在之前，这条需求靠自觉；还在用的交叉引用检查，就是改名门禁代码侧的那一半。
+
+## 10.94 一次交付的运行有三种结果，只有一种能支撑接受论断
+
+**本节为什么存在。** 10.8 自 `d1c86f9` 起带着那句话，把一个安静的窗口当成时限护
+栏的一项常设余量。已退役的负责人发现报告实测跑完的运行是 58.46 s 与 62.46 s、带
+着 17 个失败用例，拦停的那次打印 `TOTAL 4 pass, 0 fail`。两份报告都如实，可都构
+不成一个分布，取数条件也不同。上文已经撤回那句话，本节写出取代它的规则。这里不移
+动任何数字：时限护栏停在 50 s，上限停在 60 s；要重设哪一个，都由负责人依据下面那
+套证据来定。
+
+**三种结果。** 本项目里，每份档位报告都点名自己报的是这三种中的哪一种，读者不必
+再从退出码去猜：
+
+1. **完成且全部通过** -- 运行在自己的时限护栏内结束，`TOTAL` 打印
+   `0 fail, 0 error`，这一档记进记录表（退出码 0）。**只有这一类支持“交付档通过
+   了”**，而且只在运行当时的条件下成立：全部通过的离屏档位对窗口化的档位什么都说
+   不出；空闲机器上全部通过的档位对有负载的机器也什么都说不出。
+2. **完成但有失败** -- 运行跑完了，但有用例失败；这一档照样记录在案，退出码 1。
+   这是一条*失败*记录，也是三类里唯一如实量出这一档成本的一类：实际秒数就是整个
+   档位真正花掉的秒数。这类记录只撑得住一句论断：“这个档位花 N 秒且这些用例失
+   败”，此外什么都撑不住。
+3. **时限护栏截断** -- 运行停在时限护栏上：`tests/selftest.py:main` 以退出码 3
+   退出（`return EXIT_BUDGET` 位于 `:1381`），记录表条目弹出，日志打印
+   `tiers: <name> not recorded`（`:1293-1297`）。**这一类什么都不证明。** 实际耗
+   时秒数不是这一档的成本 -- 活干到一半就停了，那个数字量的是时限护栏，不是套
+   件；用例列表只是一个前缀，计数也就谈不上覆盖率。截断的运行从来算不上全部通
+   过，10.92 的事实 3 说明了那句标题行为什么两个方向都靠不住：
+   `tests/harness.py:run_suite` 从自己的时限护栏检查抛出，栈在 `run_suite`
+   `:1479` 一路展开，赶在 `tests/harness.py:run_suites` 返回 `:1489` 处那份列表
+   建好之前；于是 `tests/selftest.py:main` 把 `:1186` 初始化的空 `results` 计进
+   `:1263` 打印的 `TOTAL`，而失败早在 `:1502-1505` 就由
+   `tests/harness.py:run_suites` 流式打印出去了。
+
+“在时限护栏之内完成”和“全部通过”是两个命题，一次运行必须把这两件事分开上报。
+round-7 基树上跑的那条交付命令属于第 3 类，同一条命令在抬高后的时限护栏下跑三次
+属于第 2 类：这个档位今天装不进自己的时限护栏。所以在削减档位之前，或在负责人按
+下面的规则重设时限护栏之前，交付用的那个调用方式根本不可能成为第 1 类。
+
+**本文件里任何时限护栏或上限秒数的取样规则。** 一个秒数要写成这一档的成本，或用
+来为某个时限护栏辩护，前提是这个报告或这个小节带有下列内容：
+
+- **最少三次跑完的运行**，同一提交、同一条命令、不带 `--suite` 过滤，每一次都带
+  上实际秒数与退出码；单次运行只是一个孤例，而本节正是由两次安静的运行引出的；
+- 这些运行的**条件**：Qt 平台插件（不设置就是离屏，这是 `tests/harness.py:105`
+  的默认值）、解释器、GPU，还有测试框架在运行起止两处打印的那一对负载见证读数；
+- **安静区间**：起始见证读数一旦越过测试框架自己标为安静的那个 1.60 停顿，这个运
+  行就按 *有负载*样本保留，绝不能取平均后用作重设基线的依据；下面那三个样本是
+  1.43x、1.34x 与 1.58x，全在区间内，仍然散布在 54.19 到 61.55 s -- 7.36 s，即时
+  限护栏的 15%；
+- **什么会让一个样本作废**：另一个提交、一次带过滤的运行、一次中途截断的运行、另
+  一个 selftest 还没跑完就取的数，还有任何没连同打印它的那条命令一起交出的数字。
+
+时限护栏先从分布定出，再立在最差的合格完成样本之上，连同它到用户上限的差距一起写
+出。因为没有回旋余地的时限护栏是一次掷硬币，低于这一档自身完成散布的时限护栏是一
+只时钟 -- 这句话 10.8 在 45 s 那个情形已经用过。
+
+**交付档在 round-7 基树上的实测，两种条件都有。** 下面所有数字都来自 `d86ff82`
+上的 `py -X utf8 tests/selftest.py --quiet`，是第 2 类或第 3 类运行，在一台没有
+别的东西驱动 GPU 的桌面上逐条取得；完整表格连同各自的见证读数，在已退役的预算位
+置日志里。每条论断要站住需要什么，就写在那条论断自己的项目符号里：
+
+- 平台未设置（离屏），时限护栏抬到 90 s：**54.19 s、60.85 s、61.55 s**，每一次都
+  打印 `TOTAL 1209 pass, 1 fail, 0 error, 11 skip (0 blocked)`，退出码 1 -- 第 2
+  类，一个失败，三次里没有一次装得进 50 s 的时限护栏；
+- 交付的那条命令本身，时限护栏 50 s：**61.45 s，退出码 3**；
+  `TOTAL 4 pass, 0 fail` 打印时，日志已经流完十六个套件，其中含一个失败套件 --
+  第 3 类，也正是本节存在的原因；
+- 平台 `windows`，整个档位，时限护栏抬到 200 s 好让运行跑完：**78.13 s，退出码
+  1， `TOTAL 1193 pass, 17 fail, 0 error, 11 skip`**，起始见证读数 1.41x、结束
+  1.32x -- 两者都在安静区间之内。那 17 个就是负责人的 17 个：十六个仅限窗口的 UI
+  用例（5 个 `TestThemedIcons`、4 个 `TestHierarchyOutline`、2 个
+  `TestMenuCheckBoxInset`、2 个 `TestMaterialEditorGrid`、1 个
+  `TestHudControlAlignment`、1 个 `TestEmptyViewportResize`、1 个
+  `TestRealAssetLaunch`），加上下面那项静态检查。同一个提交不设置这个变量再跑，
+  其中 16 个会打印为通过，所以 UI 档位是通过还是失败取决于平台插件，一条不点名插
+  件的档位论断等于没有作出任何论断。而 78.13 s 比用户的 60 s 上限多出 18.13 s --
+  重设基线那个决定必须面对的就是这个数字：离屏时这一档超过 50 s 的时限护栏，窗
+  口化时又超过上限，再怎么调整时限护栏也修不好一个成本超出上限的档位。
+
+**在 round-7 基树上失败的内容。** 每种条件共有的那个失败是
+`StaticCheckTest.test_no_machine_absolute_paths`：这条用例拒绝三条机器绝对路径；
+路径分处三个探针文件，这些文件由负责人在 `e11385d` 恢复到代码库里，全都位于
+`56b44a5` 那次文档清理删掉的排查记录目录之下。在当前代码库上重跑，这个用例通过：
+那次删除顺带让这条检查不再触发，而本文件没有任何东西依赖那三条路径。这个用例既不
+是 UI 用例，也不是时间用例，所在文件更不在本轮归属之内；复现方式是
+`py -X utf8 -m unittest tests.test_static_checks.StaticCheckTest.test_no_machine_absolute_paths`
+，在当前代码库上以 0 退出。那十六个窗口化 UI 用例属于 dev3，一次截断运行的裁决
+语义属于 dev5。本节按实测记录它们的状态，两种结果都不预设。负责人那对方括号框出
+的回归窗口（`2e39fa7..e11385d`）引自已退役的负责人报告，本节不重新推导。
+
+**本节不做什么。** 本节不抬高也不压低时限护栏，不默认 `--budget`，不跳过也不重试
+某个档位，不放宽任何断言，也不决定削减哪个组 -- 10.30 把其中四项划到一次运行自己
+的裁量之外，10.92 把第五项留在负责人那里。本节删掉的是一条论断 -- 这条论断对它落
+地的那个代码库并不成立；幸存的那些论断，则各自带上自己的条件。
+
+## 10.95 大纲视图菜单裁剪：网格排在层级之前，超出上限的条带不点名任何东西，三个动词退场
+
+**请求，以及随之而来的授权。** 这四项全都关系到使用者在层级大纲视图里读到的那些
+行：把 `Mesh` 排到 Representation 子菜单里 `Voxel LOD` 那些条目之前；行菜单不再
+拼写 `- Over the Ceiling of N`，而是直接略去装不下的那个条带；去掉
+`Flip This Node` 与 `Locate This Row`；`...` 溢出菜单里去掉 `2 Deep (Default)`。
+这是负责人本人的指示，所以这正是 10.90 会考虑而不是禁止的那一种情形：对外的字符
+串之所以动了，是因为提出要求的正是这项冻结所服务的人；基线也在同一个提交里重新生
+成 -- `py tools/_rename.py --freeze --write` 报告 **35 个文件里的 1344 条字符
+串、 60 934 个字符、指纹 `e6a9ac833ceb8cbb`**，此前是 1349 与
+`c628dde52b7429d9`。 `tests/test_model_strings.py:FROZEN_FINGERPRINT` 带着这个新
+数字。
+
+**网格排在菜单最前；菜单读的那张列表原封未动。** 10.79 冻结的是*存储*顺序 -- 最
+细的 LOD 0 排在最前，网格那一行追加在最后 -- 每个生产者返回的结果仍然如此，所以
+`representations(node)`、CLI 的回复和徽标都保住自己的字节。改变的只有一处排序：
+`hierarchy_outline.py:_ladder_sort_key` 把 `kind` 为 `mesh` 的行放到编号的 LOD
+层级之前，接着是各槽位升序，最后才是会话拒绝编号的那些条目。网格是精确几何，而不
+是层级里的某一档；找网格的使用者不该先把每一档都读过去。
+
+**装不进上限的条带不再有一行。** 过去，行菜单会列出子树的每一个条带，把超过
+`self._max_select` 的那些置灰，并在条目后面拖一条 `- Over the Ceiling of N` 尾
+巴，让 10.36 禁止的那种截断无法悄悄发生。如今只剩一个机制，不再有两个：循环跳过
+装不下的条带，上限只出现在溢出菜单的 `Cap: N Rows` 组里。`subtree_mips` 仍然全部
+上报，因为 `best_subtree_mip` 与 `select_all` 要先拿到那些装不下的条带，才知道自
+己装不下；只是菜单不再点名它们。
+
+**两个动词在重述上面那一行，还有一个深度没人选。** `Flip This Node` 在当前行调用
+`toggle_draw`，可上面那一行早就把这个状态定过了；`toggle_draw` 保留自己的键盘与
+鼠标通路（`Space`、`Shift+Space`、那个眼睛字形），另外还有 CLI 的
+`node toggle`。 `Locate This Row` 只是 `Fly to This Node` 的第三种拼法，而
+`Fly to This Node` 经由 `request_focus` 路由；行级入口 `focus_row` 留给定位走查
+和 Alt+Left/Up 跳向父节点那一步。`2 Deep (Default)` 要的正是这棵树本来就开着的那
+个状态，所以那个标签页的溢出菜单如今只给两个极端，中间什么都不留。
+`expand_default` 本身保留 -- 按裁定， `MainWindow` 与验收工具都要在那个标签页上
+找到这个名字 -- 只是不再有菜单入口。
+`test_the_tab_exposes_the_names_the_shell_calls` 处的那条锁定语句仍然断言这一
+点。
+
+**证据。** `test_the_representation_menu_is_a_submenu_not_a_glyph` 增加了叶行的
+用例：会话把网格列在最后，而节点 10 的菜单里，网格排在那四个条目之前。
+`test_the_row_menu_lists_the_draw_verbs_and_the_bands` 现在拒绝那两个退役动词，
+上限为 2 时把收窄后的条带列表读作 `Draw Mip 2 (2 Nodes)` 与
+`Draw Mip 3 (1 Node)`，还断言菜单里没有任何标签带 `ceiling` 这个词。
+`test_the_toolbar_holds_every_command_the_ruling_asks_for` 写出没有深度条目的溢
+出菜单。带上这一改动后，`py tests/selftest.py --full --budget 300` 在全部 1198
+个用例上全部通过。
+
+## 附录 C. 文档清理，以及一个已退役指针的去向
+
+提交 `56b44a5` 删掉了 93 条受跟踪的路径：排查评审目录下 91 条（33 份 markdown 报
+告、28 个探针脚本、28 份运行日志与 4 份文本转储），外加两份 wave-1 手册 -- 顺序
+影响报告（dev7）与 wave-1 缺口清单（dev5）。五份常设手册都保留了下来，也就是
+`README.md` 和 `docs/` 之下的四个文件，每条裁定也保住了自己的实测数字。原先指向
+某个已删文件的那句话，如今改为点名那一轮和那个归属方：指针定位到的只是一份记录
+稿，而论断本身就是裁定里写下的那些数字。
+
+没有一样东西是找不回来的。`git show --name-status 56b44a5` 列出全部 93 条路径，
+任何一条都能用 `git show 56b44a5^:<path>` 读回。上面那些裁定用的绰号，都按这些文
+件原本的身份来称呼它们：布局审计、烘焙清单、v4 真值表、锚点检查器（dev8 的，也就
+是 10.91 随包发布的那个工具）、预算位置日志、负责人发现报告，还有 wave-3 数字核
+查 -- 这些文件都在评审目录之下，和那些带日期的运行日志放在一起。
+
+不翻历史也仍然核查得到的东西：`py tools/_rename.py --gate` 会解析一份手册引用的
+每一条代码交叉引用，并打印对外指纹；`py tools/_run_audit.py --gate` 靠档位日志自
+己的标题行来评判这份日志，10.92 的第三项发现与 10.94 的第三类重述的正是这个事
+实；已退役的 v4 布局工具打印过那份头部、数组与载荷账目，也就是烘焙清单为一个格式
+4 资产记下的内容；`tests/test_core_format.py` 则直接断言已发布的字节，覆盖
+10.79 所依托的那个由细到粗的方向。这些东西已经没有在用的重推导工具：锚点检查器、
+gpu-evidence、烘焙清单与真值表的生成器，还有运行日志的记录稿。所以，在有人把检
+查器发布到 `tools/` 之下之前，10.91 的“Measured on that commit”那些数字与 10.93
+的那道门禁，都只是某一轮的记录，不是一条要运行的命令。
+
+有两处仍然点名已退役的路径，而且是有意保持原样的。`docs/NAMING.md` 带着 wave-1
+的处置记录表，那些计数就出自这里；`tests/**` 和 `tools/**` 则在注释里引用已退役
+的探针路径，还有一处运行期的拒绝字符串也点名了它们。两者都不在本轮范围之内，所以
+只报给负责人去核对处理，不在这里动手改。

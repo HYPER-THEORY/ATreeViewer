@@ -1,165 +1,146 @@
 # ATreeViewer
 
-Viewer and tooling for baked Assembly Tree `.atree` assets: a 146 instance cherry
-tree stored as a binary hierarchy whose nodes carry **representations** -- voxel LOD
-levels and triangle meshes -- decoded with numpy
-and drawn through wgpu.
+面向已烘焙 Assembly Tree `.atree` 资产的查看器与工具集。一份资产记录的是一棵樱桃
+树，共 146 个实例，以二进制层级存储；节点携带 **表示** -- 体素 LOD 层级与三角网
+格 -- 由 numpy 解码、wgpu 绘制。
 
-## Record status
+## 记录状态
 
-Four families of references in this file and under `docs/` name retired paths. They are
-history, not live pointers, and they are left in place because they record what was
-measured rather than what is currently runnable:
+本页与 `docs/` 之下共有四组引用，都指向已退役的路径。它们都是历史内容，不是在用
+的指针；留在原处，是因为记录的是曾经实测到的东西，而不是当前可运行的东西：
 
-- The forensic record set was removed: the whole `docs/review/` tree (audit reports,
-  one-shot probe scripts, bracket logs), plus `docs/order_impact.md` and
-  `docs/v4_gaplist.md`. The four standing documents are `ARCHITECTURE.md`,
-  `CONTRACT.md`, `FORMAT.md` and `NAMING.md`. The retired text is readable in git at
-  commit `c8ed955`.
-- The one-off forensic probes of the format 4 investigation were retired from
-  `tools/` with the format 5 migration: `tools/_v4survey.py` and `tools/v4_layout.py`
-  (the v3/v4 layout surveys), `tools/_nvab.py` and `tools/_nvdata.py` (the
-  normal-channel scratch comparisons). None had a live consumer. The checks that
-  survived are the gates (`tools/_scan.py`, `tools/_order_scan.py`,
-  `tools/_mip_scan.py`, `tools/_ladder_scan.py`, `tools/_run_audit.py`, all reading
-  the format 5 layout) and the maintained utilities (`tools/check_ascii.py`,
-  `tools/check_py310.py`, `tools/visual_acceptance.py`, `tools/pixel_baseline/`,
-  `tools/outward_freeze.json`); the historical naming ledgers `tools/_rename.py` and
-  `tools/_apply_naming.py` stay as the record of the rename. The deleted probes are
-  readable in git at commit `cb81dee`; the naming and contract rows that quoted them
-  as runnable have since been reaped, so the four names stand in `docs/NAMING.md` and
-  `docs/CONTRACT.md` only as retired tools.
-- `tests/test_ui_app.py` was retired by the user's decision, because it started a fleet
-  of independent GUI child processes. Sentences that name it, its 104 cases or its
-  timings describe the tree before that change. Its requirement evidence was moved:
-  requirement row 4.3 now points at `test_ui_docks.TestEmptyViewportResize`, row 1's gap
-  note now points at `test_ui_docks`, and the launched-window posture readback that the
-  retired suite carried has no live case (recorded in
-  `tests/test_cli_end_to_end.py`'s `REQUIREMENT_GAPS` commentary).
-- The `[cache/tmp/pNN_*.txt]` tags the timing narrative carries are scratch run logs, not
-  an archive. Only the four `p10_test_*.txt` files are still on disk; the `p14`, `p15` and
-  `p16` logs this page quotes were written into a working directory that has since been
-  cleaned, so every bracketed tag below names the run a figure came from rather than a file
-  a reader can open. Where this wave could re-take a reading it did, and the sentence says
-  which tree the numbers belong to.
+- 排查记录集已删除：整个 `docs/review/` 目录（审计报告、一次性探针脚本、方括号日
+  志），外加 `docs/order_impact.md` 与 `docs/v4_gaplist.md`。在用的文档只剩四
+  份：`ARCHITECTURE.md`、`CONTRACT.md`、`FORMAT.md` 与 `NAMING.md`。已退役的文本
+  可在 git 提交 `c8ed955` 里读到。
+- format 4 调查用过的一次性排查探针，已随 format 5 迁移一起从 `tools/` 退役：
+  `tools/_v4survey.py` 与 `tools/v4_layout.py`（v3/v4 布局勘察）、
+  `tools/_nvab.py` 与 `tools/_nvdata.py`（法线通道的临时比对）。这四个探针都没有
+  在用的消费方。留下来的检查分两类。一类是门禁：`tools/_scan.py`、
+  `tools/_order_scan.py`、`tools/_mip_scan.py`、`tools/_ladder_scan.py` 与
+  `tools/_run_audit.py`，全部读取 format 5 布局；另一类是维护中的工具：
+  `tools/check_ascii.py`、`tools/check_py310.py`、`tools/visual_acceptance.py`、
+  `tools/pixel_baseline/` 与 `tools/outward_freeze.json`。历史命名记录表
+  `tools/_rename.py` 与 `tools/_apply_naming.py` 保留了下来，作为这次重命名的记
+  录。删掉的探针可在 git 提交 `cb81dee` 里读到；命名行与契约行曾把它们当作可运行
+  项引用，此后都已清除，所以这四个名字在 `docs/NAMING.md` 与 `docs/CONTRACT.md`
+  里都只表示已退役的工具。
+- `tests/test_ui_app.py` 按用户决定退役，因为它会启动一批相互独立的 GUI 子进程。
+  提到这个套件、104 个用例或运行耗时的句子，描述的都是那次改动之前的代码库。这个
+  套件的需求证据已经挪走：需求行 4.3 现在指向
+  `test_ui_docks.TestEmptyViewportResize`，行 1 的缺口注记现在指向
+  `test_ui_docks`；已退役套件承载的启动窗口姿态回读，也没有在用的用例了（记录在
+  `tests/test_cli_end_to_end.py` 的 `REQUIREMENT_GAPS` 注释中）。
+- 时间叙述里的 `[cache/tmp/pNN_*.txt]` 标签是临时运行日志，不是归档。磁盘上只剩
+  四个 `p10_test_*.txt` 文件；本页引用的 `p14`、`p15` 与 `p16` 日志，写进过一个
+  后来被清理掉的工作目录。所以下文每个方括号标签，标出的是某个数字出自哪次运行，
+  而不是读者能打开的文件。这一波能重新取样的读数都已重取，句子也会说明这些数字属
+  于哪个代码库。
 
-This repository is built by four parallel worktrees against
-[`docs/CONTRACT.md`](docs/CONTRACT.md), which is the binding interface
-specification. `atreeviewer/cli`, `tests/harness.py`, `tests/selftest.py`,
-`tests/fixtures`, `tools`, `pyproject.toml`, `requirements.txt` and this README
-are owned by dev4. `atreeviewer/core` is dev1, `atreeviewer/render` is dev2,
-`atreeviewer/ui` and `atreeviewer/app.py` are dev3.
+本仓库由四个并行的 worktree 按 [`docs/CONTRACT.md`](docs/CONTRACT.md) 构建，这份
+契约是有约束力的接口规格。`atreeviewer/cli`、`tests/harness.py`、
+`tests/selftest.py`、`tests/fixtures`、`tools`、`pyproject.toml`、
+`requirements.txt` 与本 README 归 dev4 所有。`atreeviewer/core` 归 dev1，
+`atreeviewer/render` 归 dev2，`atreeviewer/ui` 与 `atreeviewer/app.py` 归 dev3。
 
-## Status
+## 状态
 
-Measured against the merged tree (contract sections 6, 9 and 10), not against a plan:
+实测以合并后的代码库为基准（契约第 6、9、10 节），而不是以计划为基准：
 
-| layer | state |
+| 层 | 状态 |
 |-------|-------|
-| container format reader, CLI, test harness, synthetic asset generator | complete and self tested |
-| `atreeviewer.core` resource model (dev1) | merged, `load` reads through `AtreeResource` |
-| `atreeviewer.render` wgpu renderer (dev2) | merged, `render` draws on the GPU and reads the pixels back |
-| `atreeviewer.ui` Qt widgets (dev3) | merged, the offscreen smoke test drives `MainWindow` |
-| `atreeviewer/app.py` application shell (dev3) | merged, `python -m atreeviewer` opens the window and returns dev3's own exit code |
+| 容器格式读取器、CLI、测试框架、合成资产生成器 | 已完成，自测通过 |
+| `atreeviewer.core` 资源模型（dev1） | 已合并，`load` 经 `AtreeResource` 读取 |
+| `atreeviewer.render` wgpu 渲染器（dev2） | 已合并，`render` 在 GPU 上绘制并回读像素 |
+| `atreeviewer.ui` Qt 控件（dev3） | 已合并，offscreen 冒烟测试驱动 `MainWindow` |
+| `atreeviewer/app.py` 应用外壳（dev3） | 已合并，`python -m atreeviewer` 打开窗口并返回 dev3 自己的退出码 |
 
-Nothing in the CLI imports a sibling module eagerly: `atreeviewer/cli/**` resolves
-`atreeviewer.core.resource`, `atreeviewer.core.camera`, `atreeviewer.render.channels`
-and `atreeviewer.render.renderer` at call time and reports what it found in
-`stats.backends`. The bundled reader and the CPU stub stay behind
-`--fallback-reader` and `--stub-renderer` and never replace the default path
-(`tests/test_cli_end_to_end.py` proves both directions).
+CLI 不会提前导入任何同级模块：`atreeviewer/cli/**` 要等到调用时才会解析
+`atreeviewer.core.resource`、`atreeviewer.core.camera`、
+`atreeviewer.render.channels` 与 `atreeviewer.render.renderer`，并在
+`stats.backends` 里报告实际找到了什么。内置读取器与 CPU 桩只能分别经由
+`--fallback-reader` 与 `--stub-renderer` 启用，永远取代不了默认路径
+（`tests/test_cli_end_to_end.py` 从两个方向都证明了这一点）。
 
-Contract members other suites still owe this branch are probed live and printed by
-the self test; the CLI refuses to fake them and blocks the affected assertion with
-an owner and a section number instead of loosening it. Since contract 10.9 the block
-text is assembled from that same probe and names the renderer or table that is
-actually bound in the session, and `tests/test_static_checks.py` fails the build when
-a blocked reason is literal only or when the debt table disagrees with the probe.
-In the tree this page measures (main `9f178e9`: the contract 10.8 re-cut, the 10.21 ratification
-and the 10.22 to 10.25 rulings, the dev4 phase 8 and phase 10 commits, the dev3 phase 9 to 12
-work, dev1's core strictness commit `331dbf7`, which stamped later than its own merge and
-never reached main until it was integrated after the fact as `94e3e9c` and audited in contract
-10.29, and the dev4 phase 13 and phase 14 record re-bases, with the phase 14 load witness
-`4a5ee27`/`80e5429`/`cb53207` that contract 10.30 dispatched merged under the 10.31 ruling; on top
-of that main the dev4 phase 15 branch commit `40514a5`, the witness pair and the cli trims that
-10.31 dispatched) all eight debt
-rows read RESOLVED and the blocked
-table is empty, so that mechanism currently has nothing to say.
+契约中其他套件尚未交付给本分支的成员，会实时探测出来，并由自检打印；CLI 拒绝伪
+造，而是用一个归属方和一个节号挡住受影响的断言，绝不放松。自契约 10.9 起，阻挡文
+本由同一份探测结果组装而成，并点名会话里实际绑定的那个渲染器或表；一旦阻挡的原因
+只是字面量，或未交付记录表与探测不一致，`tests/test_static_checks.py` 就会让构建
+失败。本页测量的代码库是 main `9f178e9`，其中包含：契约 10.8 的重切、10.21 的批
+准与 10.22 到 10.25 的裁定；dev4 的第 8 与第 10 阶段提交；dev3 的第 9 到 12 阶段
+工作；dev1 的 core 严格性提交 `331dbf7`（这笔提交的时间戳晚于它自身的合并时间，
+直到事后作为 `94e3e9c` 才进入 main，并在契约 10.29 里经过审计）。这里还有 dev4
+的第 13 与第 14 阶段记录重排，附带契约 10.30 派发、按 10.31 裁定合并的第 14 阶段
+负载见证读数（witness）`4a5ee27`/`80e5429`/`cb53207`。再往上的 main 还有 dev4 的
+第 15 阶段分支提交 `40514a5`、那一对见证读数，以及 10.31 派发的 cli 修剪。在这个
+代码库里，全部八条未交付记录都读作 RESOLVED，挡下的表为空，所以这个机制此刻没有
+可报的内容。
 
-Requirement 1 through 8 have a row each in the coverage map under `Commands` below,
-and `tests/test_static_rules.py` fails the run when a row loses its verb, its test,
-its acceptance frame or its stated reason. The delivered run is the default
-invocation of `tests/selftest.py`; `--quick` and `--full` are the same suite with
-cases removed or added, the summary prints which cases the run being reported
-did not measure, and every recorded number prints with the load witness pair of contract 10.30 and
-10.31 beside it.
+需求 1 到 8 在下文的覆盖映射表里各占一行，那张表位于 `Commands` 一节；某一行一旦
+丢掉动词、测试、验收帧或声明的理由，`tests/test_static_rules.py` 就会让运行失
+败。交付的运行就是 `tests/selftest.py` 的默认调用；`--quick` 与 `--full` 仍是同
+一套套件，只是删去或加入用例。摘要会列出这次运行没测哪些用例；每个记录数字的旁
+边，还会配对打印契约 10.30 与 10.31 的负载见证读数。
 
-### Format and vocabulary scope
+### 格式与词汇范围
 
-Read this before the command tables and the captured replies below, because the rulings
-it lists are frozen and every one of the five points is landed code; the rest was the wave-1 gap list, retired by the docs prune in `56b44a5`.
+先读这一段，再读下面的命令表与捕获的回复：这里列出的裁定已经冻结，五个要点全是已
+落地的代码。其余内容曾是 wave-1 的缺口清单，已在 `56b44a5` 的文档裁剪中退役。
 
-* **One format version.** `SUPPORTED_FORMAT_VERSIONS = (5,)` in the reader
-  (`atreeviewer/core/container.py:38`), with the bundled fallback reader keeping its own
-  copy in `atreeviewer/cli/_fallback.py`, so a file carrying any other version is
-  **refused, not downgraded**, and the refusal names both numbers -- the one the file
-  actually carries and the one this build reads, `... this build reads format 5`
-  (`ContainerHeader.validate`, `FallbackResource._parse_header`).
-  There is no downgrade path, no compatibility branch and no plan to read an old asset.
-  The header length is not a discriminator for this either: eleven counts and a fixed
-  element-size table can describe a payload this build does not read, so the version
-  field alone is what refuses a stale file (`docs/FORMAT.md` is the byte level authority).
-* **The shipped assets are four files.** The scan is one directory deep:
-  `find_assets` globs `ASSET_GLOB = "*.atree"` (`resource.py:ASSET_GLOB`, `find_assets`)
-  inside `assets/yoshino_cherry_01`, so it returns the four top-level assets and cannot
-  see a subdirectory, and `tests/test_core_format.py:test_find_assets` pins that count at
-  four. Every suite, harness call and pixel baseline walks exactly that set of four.
-* **LOD 0 is the finest level.** A node's representation list comes back in container
-  storage order, fine to coarse, with the node's mesh appended after every voxel level,
-  so the list is not monotonic in `lod_error` and its last element is not its finest
-  (`docs/CONTRACT.md` 10.79). Both ends are named by value through `finest_voxel` and
-  `coarsest_voxel`, ties broken by the smallest LOD index, and a positional read of the
-  list is banned (10.80, 10.81). That is landed code in both readers, and each half names
-  the order it walks: `core/model.py:HierarchyIndex.representations` (def `:684`) returns the
-  stored order and forbids a sort, and `cli/_fallback.py:representations` walks it.
-* **`part` and `cluster` are retired as viewer nouns.** The viewer-facing word for a
-  drawable thing is `representation`; the file's rows keep the builder's names, and
-  `docs/FORMAT.md` is the mapping between the two (`docs/NAMING.md` owns the
-  spellings, `docs/CONTRACT.md` 10.87 owns the bundling). The rename moves no bytes: the
-  payload is located by the header's eleven counts and a fixed element-size table, never
-  by a name.
-* **Draw space values are `local` and `assembly`.** `render/geometry.py:91-93` is the lane
-  table and `normalize_draw_space` (`:909-925`) refuses anything else rather than quietly
-  treating it as the other space, in the same commit as the rename above (10.86).
+* **只有一个格式版本。** 读取器里写着 `SUPPORTED_FORMAT_VERSIONS = (5,)`
+  （`atreeviewer/core/container.py:38`），内置后备读取器又在
+  `atreeviewer/cli/_fallback.py` 里另存了一份副本。因此，携带其他版本的文件 **一
+  律拒绝，而不是降级**：拒绝时会报出两个数字 -- 文件实际携带的那个，和本构建读取
+  的那个：`... this build reads format 5`（`ContainerHeader.validate`、
+  `FallbackResource._parse_header`）。没有降级路径，没有兼容性分支，也没有读取旧
+  资产的计划。头部长度在这里同样不算判别依据：十一项计数加一张固定的元素尺寸表，
+  足以描述一个本构建并不读取的载荷，所以拒绝陈旧文件的依据只有版本字段本身
+  （`docs/FORMAT.md` 是字节层面的权威）。
+* **随包发布的资产只有四个文件。** 扫描只深入一层目录：`find_assets` 在
+  `assets/yoshino_cherry_01` 里用 `ASSET_GLOB = "*.atree"` 做 glob
+  （`resource.py:ASSET_GLOB`、`find_assets`），不会走进子目录，因此只返回顶层那
+  四个资产；`tests/test_core_format.py:test_find_assets` 把这个数量硬性锁定为
+  四。每个套件、每次测试框架调用、每份像素基线遍历，触及的恰好都是那四件。
+* **LOD 0 是最精细的层级。** 节点的表示列表按容器存储顺序返回，从细到粗，网格排
+  在所有体素层级之后。所以这个列表按 `lod_error` 看并不单调，末尾的元素也不是最
+  精细的（`docs/CONTRACT.md` 10.79）。两端都按值命名，即 `finest_voxel` 与
+  `coarsest_voxel`；并列时取 LOD 索引最小的那个；禁止按列表位置取元素（10.80、
+  10.81）。两个读取器都已把这条落地，且各自点明自己遍历的顺序：
+  `core/model.py:HierarchyIndex.representations`（def `:684`）返回存储顺序并禁止
+  排序，`cli/_fallback.py:representations` 则按这个顺序遍历。
+* **`part` 与 `cluster` 作为查看器名词已退役。** 查看器里指代可绘制对象的词是
+  `representation`；文件里的行沿用构建器的名字，映射由 `docs/FORMAT.md` 负责（拼
+  写归 `docs/NAMING.md`，打包归 `docs/CONTRACT.md` 10.87）。这次重命名不挪动任何
+  字节：载荷由头部的十一项计数和一张固定元素尺寸表定位，绝不依赖名字。
+* **绘制空间的取值是 `local` 与 `assembly`。** `render/geometry.py:91-93` 给出取
+  值表，`normalize_draw_space`（`:909-925`）拒绝其他任何值，而不是悄悄把它当成另
+  一个空间；这和上面的重命名出自同一次提交（10.86）。
 
-Two consequences for the material below this list: the captured JSON replies and the
-command descriptions quoted from `atreeviewer/cli/protocol.py` were recorded before the
-10.79 order flip and the 10.86 space rename, so a reply that prints `"space": "assembly"`
-next to a retired row key, or a `node %d voxel LOD %d` label whose number still counts from
-the coarse end, is an honest record of the tree this page measured and not the target
-vocabulary. dev4 re-records them in the flip commit; the requirement matrix rows are
-pinned by `tests/test_static_rules.py` against the map data in
-`tests/test_cli_end_to_end.py`, so those cells move in that commit too and are deliberately
-untouched here.
+这份清单以下的正文受两点影响。捕获的 JSON 回复、以及引自
+`atreeviewer/cli/protocol.py` 的命令说明，都记录于 10.79 的顺序翻转与 10.86 的空
+间重命名之前。所以在已退役的行键旁打印 `"space": "assembly"` 的回复，或数字仍从
+粗糙端计数的 `node %d voxel LOD %d` 标签，都是对本页所测代码库的如实记录，并不是
+目标词汇。dev4 会随那次翻转提交重新记录它们；需求矩阵的行由
+`tests/test_static_rules.py` 依据 `tests/test_cli_end_to_end.py` 中的映射数据锁
+定，那些单元格也会在那次提交里一起改动，这里刻意不动。
 
-## Install
+## 安装
 
-Python 3.10 or newer. Development runs on 3.13; `tools/check_py310.py` keeps every
-file valid on 3.10.
+Python 3.10 或更新版本。开发用 3.13，`tools/check_py310.py` 保证每个文件在 3.10
+上依旧有效。
 
 ```
 pip install -r requirements.txt        # exact measured versions
 pip install -e ".[gui]"                # plus PySide6, wgpu, rendercanvas
 ```
 
-The headless path only needs `numpy`, `Pillow` and `lz4`. Compressed containers
-(flags bit 0, which includes every shipped asset) need `lz4`. If the package is
-not installed, `atreeviewer/_deps.py` and the CLI reader fall back to an unpacked
-wheel found in `ATREEVIEWER_PYDEPS` or in the first `<ancestor>/cache/pydeps`
-directory, so a plain checkout works without installing anything. Never install
-into the system interpreter without asking first.
+无头路径只需要 `numpy`、`Pillow` 和 `lz4`。压缩容器（flags 位 0，每一件随包发布
+的资产都在其中）需要 `lz4`。本包没有安装时，`atreeviewer/_deps.py` 与 CLI 读取器
+会退回到已解包的 wheel，去 `ATREEVIEWER_PYDEPS` 或第一个
+`<ancestor>/cache/pydeps` 目录里找，所以普通检出什么都不装也能用。未经询问，绝不
+要往系统解释器里安装东西。
 
-## Run
+## 运行
 
 ```
 python -m atreeviewer                      # the GUI shell (dev3), --load/--width/--height pass through
@@ -179,207 +160,189 @@ python -m tests.selftest                   # the whole self test: 1190 pass, 0 f
                                            # 52.38-55.68 s, exit 3, 2026-12-14)
 ```
 
-Paths may be quoted (`load "C:/some path/tree.atree"`) and several commands may
-share one line separated by `;`. Backslashes are never treated as escapes, so
-Windows paths need no doubling. Exit status: `0` every command succeeded, `1` at
-least one reply was `ok:false`, `2` the session could not start (unreadable input,
-bad argument), `3` the self test time budget was exceeded or the GUI shell is
-missing. The GUI branch returns `atreeviewer.app.main`'s own code, so dev3's `3`
-(no controller) and `4` (no renderer) pass through unchanged.
+路径可以加引号（`load "C:/some path/tree.atree"`），一行里也能用 `;` 分隔多条命
+令。反斜杠从不充当转义符，Windows 路径无需加倍。退出状态：`0` 表示每条命令都成
+功；`1` 表示至少一条回复是 `ok:false`；`2` 表示会话无法启动（输入不可读、参数非
+法）；`3` 表示自检超出时间预算，或 GUI 外壳缺失。GUI 分支返回的是
+`atreeviewer.app.main` 自己的退出码，所以 dev3 定义的 `3`（无控制器）与 `4`（无
+渲染器）会原样透传出来。
 
-What the GUI branch forwards is exactly `atreeviewer/__main__.gui_argv`: `--load PATH`
-when it was typed, `--width`/`--height` always, and `--exit-after MS` only when it was
-typed. The width and height flags carry argparse defaults, so a bare
-`python -m atreeviewer` explicitly sends `--width 1280 --height 800`; those are dev3's
-own `DEFAULT_WIDTH` and `DEFAULT_HEIGHT`, so the window that opens is the one dev3 would
-have built anyway. `--exit-after` is the automated launch switch of contract 10.7: dev3
-owns the window and clamps the delay to `atreeviewer.app.AUTO_EXIT_MAX_MS` (5000 ms),
-so a longer request still closes on its own. dev3's own suites drive the same behaviour
-through `ATREEVIEWER_GUI_EXIT_AFTER_MS`, which does not need the entry point.
+GUI 分支转发的内容恰好是 `atreeviewer/__main__.gui_argv`：`--load PATH` 和
+`--exit-after MS` 只有键入时才会带上，`--width`/`--height` 则每次必带。宽高两个
+标志自带 argparse 的默认值，所以哪怕不带任何参数跑一次 `python -m atreeviewer`，
+也会显式发出 `--width 1280 --height 800`；这两个值就是 dev3 自己的
+`DEFAULT_WIDTH` 与 `DEFAULT_HEIGHT`，打开的窗口和 dev3 本来要构建的那个完全相
+同。`--exit-after` 是契约 10.7 的自动化启动开关：窗口归 dev3 管，会把延迟钳制到
+`atreeviewer.app.AUTO_EXIT_MAX_MS`（5000 ms）以内，所以再长的请求也终究会自行关
+闭。dev3 自己的套件用 `ATREEVIEWER_GUI_EXIT_AFTER_MS` 驱动同一行为，这个环境变量
+不依赖入口点。
 
-### Reply envelope
+### Reply envelope -- 回复外层结构
 
-Exactly one JSON object per line, ASCII, key order fixed:
+每行恰好一个 JSON 对象，ASCII，键序固定：
 
 ```
 {"ok": true, "cmd": "info", "data": {...}, "ms": 1.42, "err": ""}
 ```
 
-`ok` is a bool, `cmd` echoes the command name, `data` is an object, `ms` is the
-measured duration of that command, `err` is a one line ASCII message. `ok:false`
-always carries a non empty `err`, diagnostics go to stderr and never into stdout.
+`ok` 是布尔，`cmd` 回显命令名，`data` 是对象，`ms` 是这条命令的实测时长，`err`
+是一行 ASCII 消息。`ok:false` 的回复一定带有非空的 `err`；诊断信息走 stderr，绝
+不进 stdout。
 
-The line is strict JSON, so it holds no `NaN` and no `Infinity`, and a number a
-command asks for has to be finite: `nan`, `inf`, `-inf` and `infinity` are refused
-at the argument rather than added to the session (contract 10.76). A non-finite
-value that reaches the envelope from somewhere else turns that reply into a
-failure naming the field that held it.
+这一行是 strict JSON，既不含 `NaN` 也不含 `Infinity`，命令索要的数字必须保持有限
+（finite）：`nan`、`inf`、`-inf` 与 `infinity` 都会在参数处直接拒绝，不会带进会
+话（契约 10.76）。若有非有限值从别处混进外层结构（envelope），这条回复就会转为失
+败，并点名是哪个字段携带了它。
+### Commands -- 命令
 
-### Commands
-
-| command | arguments | result |
+| 命令 | 参数 | 结果 |
 |---------|-----------|--------|
-| `ping` |  | liveness check, returns the process time |
-| `load` | `<path>` | parse an .atree file and reset the session |
-| `load_async` | `<path>` | start a background parse, readiness is reported by info and wait |
-| `wait` | `[timeout_s]` | block until a pending async load finishes |
-| `info` |  | container header and array table of the loaded asset |
-| `describe` | `[node] [representation]` | asset detail, node summary and representation summary |
-| `nodes` | `[limit]` | node list with children, instance and representation count |
-| `node` | `drawn \| draw <node...> [subtree] \| undraw <node...> [subtree] \| toggle <node...> [subtree] \| draw all \| draw none` | the draw set: the viewport holds exactly this list, it starts empty, and nothing cascades |
-| `representations` | `<node>` | representations of one node in the container's stored order -- finest voxel first, mesh last (10.79, `HeadlessController.representations`); `index` is a row's place in that list and what `pick <number>` resolves first |
-| `select` | `<node...>` | replace the selection, no argument clears it |
-| `unselect` | `<node...>` | remove nodes from the selection |
-| `pick` | `[index-or-label] \| <node> <index-or-label>` | choose the representation drawn: a lone argument is the representation of the selected node, a leading node picks on that node, no argument restores that node's default |
-| `channel` | `[name]` | read or set the visualization channel |
-| `vertex_color` | `<raw\|semantic>` | how the vertex color channel is interpreted |
-| `voxel_backend` | `<hardware\|compute>` | how voxel representations are drawn |
-| `voxel_granularity` | `<voxel\|voxel_brick>` | what a drawn voxel box stands for: one cell or one stored brick |
-| `debug` | `<layer\|all\|none> [on\|off]` | toggle a debug overlay layer |
-| `camera` | `fit\|orbit <dx> <dy>\|pan <dx> <dy>\|zoom <delta>` | drive the orbit camera |
-| `render` | `<width> <height> [png_path]` | draw one frame offscreen and measure the pixels; answers with nothing loaded, and the frame is the background gradient |
-| `material` | `list \| show <i> \| models \| <i> load <t3d-path> \| <i> model <name> \| <i> param <name> <value...> \| <i> reset \| <i> map <bc\|normal> <path> \| <i> clear_map <bc\|normal> \| <i> alpha_clip <value> \| <i> double_sided <on\|off>` | material editing; `load` applies a `.T3D` material instance to the row |
-| `tab` | `new <hierarchy\|viewport\|material> [title] \| list \| hide <index> \| show <index>` | tab model |
-| `layout` | `<tabs\|split_h\|split_v\|grid>` | dock layout mode |
-| `stats` |  | session counters, timings and active backends |
-| `help` | `[command]` | grammar summary |
-| `quit` |  | leave the REPL |
+| `ping` |  | 存活检查，返回进程时间 |
+| `load` | `<path>` | 解析一个 .atree 文件，同时重置会话 |
+| `load_async` | `<path>` | 在后台开始解析，就绪与否由 info 和 wait 报告 |
+| `wait` | `[timeout_s]` | 阻塞等待后台加载结束 |
+| `info` |  | 已加载资产的容器头部与数组表 |
+| `describe` | `[node] [representation]` | 资产详情、节点摘要与表示摘要 |
+| `nodes` | `[limit]` | 节点列表，附上子节点、实例和表示的计数 |
+| `node` | `drawn \| draw <node...> [subtree] \| undraw <node...> [subtree] \| toggle <node...> [subtree] \| draw all \| draw none` | 绘制集合：视口持有的就是这一份列表，初始为空，任何操作都不级联 |
+| `representations` | `<node>` | 这个节点的表示，按容器的存储顺序排列 -- 最细的体素在前，网格最后（10.79、`HeadlessController.representations`）；`index` 是这一行在这份列表里的位次，`pick <number>` 也先按这个位次解析 |
+| `select` | `<node...>` | 替换选择集；不带参数就清空 |
+| `unselect` | `<node...>` | 从选择集里移除这些节点 |
+| `pick` | `[index-or-label] \| <node> <index-or-label>` | 指定要绘制哪个表示：只给参数时作用在已选节点上，参数前面加一个节点就作用在这个节点上，不给参数则恢复该节点的默认表示 |
+| `channel` | `[name]` | 读取或设置可视化通道 |
+| `vertex_color` | `<raw\|semantic>` | 顶点颜色通道怎么解释 |
+| `voxel_backend` | `<hardware\|compute>` | 体素表示用哪个后端绘制 |
+| `voxel_granularity` | `<voxel\|voxel_brick>` | 每个画出来的体素盒代表什么：一个占用格子，还是一个存储砖块 |
+| `debug` | `<layer\|all\|none> [on\|off]` | 切换一个调试叠加层 |
+| `camera` | `fit\|orbit <dx> <dy>\|pan <dx> <dy>\|zoom <delta>` | 驱动轨道相机 |
+| `render` | `<width> <height> [png_path]` | 离屏绘制一帧并测量像素；什么都没加载时照样应答，那一帧就是背景渐变 |
+| `material` | `list \| show <i> \| models \| <i> load <t3d-path> \| <i> model <name> \| <i> param <name> <value...> \| <i> reset \| <i> map <bc\|normal> <path> \| <i> clear_map <bc\|normal> \| <i> alpha_clip <value> \| <i> double_sided <on\|off>` | 材质编辑；`load` 把一个 `.T3D` 材质实例应用到这一行 |
+| `tab` | `new <hierarchy\|viewport\|material> [title] \| list \| hide <index> \| show <index>` | 标签页模型 |
+| `layout` | `<tabs\|split_h\|split_v\|grid>` | 停靠布局模式 |
+| `stats` |  | 会话计数器、时间与活动的后端 |
+| `help` | `[command]` | 语法摘要 |
+| `quit` |  | 离开 REPL |
 
-Channels come in the two groups the viewport dropdown prints. The vertex group is
-`vertex_normal`, `vertex_tangent`, `vertex_color`, `uv0` to `uv3` and `material_id`;
-the material group is `base_color`, `world_normal`, `roughness`, `metallic`,
-`specular` and `subsurface_color`. `channel` without an argument reports which of
-them the loaded asset can actually feed, so a missing tangent stream never renders
-as a silent black. Only the vertex group depends on what the file carries: a bake
-with two UV sets does not offer `uv2`, and one with no colour stream does not offer
-`vertex_color`. The six material channels do not follow the maps, they follow the
-shading model, so they stay switchable on an asset whose materials name no texture
-at all: such a frame paints the authored parameters instead of the map, which is
-the same degrade-don't-hide rule contract section 5 has always applied to a map
-whose file went missing. Requesting a vertex output the asset lacks is refused with
-the reason and the list you may use instead:
+通道分成两组，正是视口下拉框打印的那两组。顶点组是 `vertex_normal`、
+`vertex_tangent`、`vertex_color`、`uv0` 到 `uv3` 和 `material_id`；材质组是
+`base_color`、`world_normal`、`roughness`、`metallic`、`specular` 和
+`subsurface_color`。不带参数的 `channel` 会报告已加载资产实际能提供其中哪些，所
+以缺一条切线流不会被无声地画成一片全黑。只有顶点组取决于文件带了什么：一次烘焙只
+产出两个 UV 集就没有 `uv2`，一次烘焙没有颜色流就没有 `vertex_color`。六个材质通
+道不取决于贴图，只取决于着色模型，所以哪怕某个材质没有指名任何纹理，它们照样可以
+切换：这时这一帧绘制的是写定参数而不是贴图，做法与契约第 5 节处理丢失贴图时一贯
+采用的“降级而非隐藏”规则相同。请求一个资产没有的顶点输出，回复就是拒绝，并附上理
+由和一份可以改用的列表：
 
 ```
 channel 'uv2' is not available: the asset has 2 UV set(s) (available: vertex_normal vertex_tangent uv0 uv1 material_id base_color world_normal roughness metallic specular subsurface_color)
 ```
 
-and the same sentence, without the available list, is the `reason` on that channel's
-row of the `catalog` in every `channel` reply, while `available` stays the list you
-may actually switch to. Whether a map is really behind a material channel is a
-different question, and `material <i> show` answers it: `base_color_map` and
-`normal_map` name the files, and an empty string there means the channel is painting
-the authored value.
+把同一句话去掉可用列表，剩下的就是每次 `channel` 回复里 `catalog` 中这一行的
+`reason`；`available` 仍然是实际能切过去的那个列表。材质通道背后到底有没有一张贴
+图，是另一个问题，`material <i> show` 会回答：`base_color_map` 与 `normal_map`
+指名文件，字段是空字符串就说明这个通道画的是写定值。
 
-Every material row carries a shading model, and the model decides which parameters
-exist. `standard` is the metallic/roughness pair the viewer shipped with;
-`megaplant_leaves` and `megaplant_trunk` are the two Assembly Tree ports, and
-`material models` prints each one's parameter list with its authored range. A
-parameter belongs to exactly one model, so `material 0 param roughness 0.4` on a row
-switched to the leaf material is refused with
-`material parameter 'roughness' belongs to standard, not to megaplant_leaves` instead
-of switching the model back and losing everything the leaves had. `material <i> load
-<t3d-path>` reads a material instance as authored (a `.T3D` file) and pushes what the
-port understands into that one row: it answers with the model it resolved, the values
-it applied, the map files it found next to the material, the parameters it has no
-equation for (`ignored`), and the parameters the file named that belong to another
-shading family (`not_applied` inside `applied`). The last two are not written into the
-row: a slider the model has no equation for would ride into every preset and make the
-row unsavable, so it is reported as dropped instead of applied.
+每个材质行都带一个着色模型，哪些参数存在由模型决定。`standard` 是查看器随包发布
+时就有的 metallic/roughness 配对；`megaplant_leaves` 与 `megaplant_trunk` 是
+Assembly Tree 的两个移植。`material models` 打印每个模型的参数列表和写定取值范
+围。一个参数只属于一个模型，所以某一行已经切到叶片材质时，执行
+`material 0 param roughness 0.4` 就会被直接拒绝，回复是
+`material parameter 'roughness' belongs to standard, not to megaplant_leaves`，
+而不是把模型切回去、丢掉叶片材质已有的全部内容。`material <i> load <t3d-path>`
+按文件写定的内容原样读入一个材质实例（一个 `.T3D` 文件），把这个移植能识别的部分
+写入那一行。回复给出解析出的模型、应用了的取值、在材质旁边找到的贴图文件，还列出
+两类参数：没有对应公式的（`ignored`），以及文件指名但属于另一个着色族的
+（`applied` 里的 `not_applied`）。后两类不会写进那一行：模型里没有对应公式的滑块
+取值会带进每一个预设，还会让这一行无法保存，所以只报告丢弃，不算应用。
 
 ```
 material 0 load C:/.../MI_Yoshino_Cherry_01_Foliage.T3D
 {"ok": true, "cmd": "material", "data": {"index": 0, "name": "MAT_BARK_A", "source": "C:/.../MI_Yoshino_Cherry_01_Foliage.T3D", "material": "MI_Yoshino_Cherry_01_Foliage", "model": "megaplant_leaves", "applied": {"normal_strength": 1.5, "specular_max": 0.55, "translucency_controls": [1.0, 2.0, 1.02], ..., "not_applied": ["roughness_ao"]}, "maps": {"base_color": "C:/.../T_Yoshino_Cherry_01_Foliage_CA.TGA", "normal": "C:/.../T_Yoshino_Cherry_01_Foliage_NT.TGA"}, "ignored": ["Noise Tint Tiling", "Roughness Health Mask", "Health Offset", ...], ...}, "ms": 2.62, "err": ""}
 ```
 
-The row keeps the loaded file's name and path as `source_material`, so `material
-list` shows which rows came from an authored instance, and a leaf material arrives
-`double_sided: true` because that is what the port's own back face rule says. Nothing
-about a load is written back to the `.atree` or the `.T3D`: it is a session level
-edit, and reloading the asset forgets it.
+这一行会把加载进来的文件名与路径保留为 `source_material`，所以 `material list`
+能看出哪些行来自一个写定实例。叶片材质加载进来时带有 `double_sided: true`，因为
+这个移植自身的背面规则就是这么定的。一次加载不会往 `.atree` 或 `.T3D` 写回任何东
+西：改动只存在于会话里，重新加载资产后就不复存在。
 
-A material table that cannot be built is an error, not a degradation. `load` answers
-`ok: false` with `building the material table failed (<Exception>: <detail>), so
-materials cannot be used; the resource names ...`, and the resource is not adopted at
-all, so no half configured session is left behind. The same holds when the renderer
-refuses the table for a frame: the reply says `the renderer refused the material table
-(...)`, and neither a frame nor a png is reported. Only a file that went missing after
-it was assigned stays silent, because that table itself is fine.
-`vertex_color` picks `raw` or `semantic`
-(`rgb*(0.6, 0.6, 0.15)` with blue carrying the stored alpha), `voxel_backend`
-picks `hardware` or `compute`, `voxel_granularity` picks what one drawn box stands
-for (`voxel` for one occupied cell, `voxel_brick` for the range one `PackedBrick`
-stores) and `debug` toggles the six overlay layers named in
-contract section 9.2. Every one of them answers `applied: false` when the active
-renderer cannot honour the request instead of pretending it did, and each reply
-carries the evidence for that answer: `pending` says the request is stored until
-the next frame, `renderer` names the class the session is bound to and `wired`
-says whether `set_debug_source` and `set_debug_selection` were fed (contract 10.3,
-an overlay with no source draws nothing). `material list` adds `table_class`, so a
-refusal always says which object was probed.
+材质表建不出来是错误，不是降级。`load` 会回答 `ok: false`，附上
+`building the material table failed (<Exception>: <detail>), so materials cannot be used; the resource names ...`
+，那份资源也就根本不予采用，不会留下一个只配置了一半的会话。同理，渲染器在一帧
+里拒绝这张表时，回复会说 `the renderer refused the material table (...)`，帧和
+png 都不上报。只有在指定之后才丢失的文件不作任何提示，因为那张表本身是好的。
+`vertex_color` 在 `raw` 与 `semantic` 之间选（`rgb*(0.6, 0.6, 0.15)`，其中蓝色承
+载存储的 alpha）；`voxel_backend` 在 `hardware` 与 `compute` 之间选；
+`voxel_granularity` 决定画出来的盒子代表什么（`voxel` 是一个占用格子，
+`voxel_brick` 是一个 `PackedBrick` 存下的范围）；`debug` 切换契约 9.2 点名的那六
+个叠加层。活动的渲染器无法落实请求时，这几条命令都回答 `applied: false`，不会声
+称已经生效；每条回复还带上支撑这个答复的证据：`pending` 说明请求先暂存、等下一
+帧；`renderer` 写明会话绑定的类；`wired` 说明 `set_debug_source` 与
+`set_debug_selection` 是否已接入数据（契约 10.3，没有来源的叠加层什么都不画）。
+`material list` 还额外给出 `table_class`，所以每一次拒绝都能说明探测的是哪个对
+象。
 
-`default_representation` answers with exactly the seven keys contract 10.1 freezes,
-`node, representation_index, kind, label, lod_error, is_voxel, space`, and `pick` reports those
-plus `changed` and `selected`. They are plain dicts on every path: dev1's
-`RepresentationId` never crosses the controller boundary, because both the JSON
-protocol and the UI consume dicts. `describe` forwards `node_summary` and
-`representation_summary` from `AtreeResource`, so the reporting fields follow dev1's key
-set instead of a remembered list.
+`default_representation` 恰好按契约 10.1 冻结的七个键回答，即
+`node, representation_index, kind, label, lod_error, is_voxel, space`；`pick` 报
+告这七个，再加 `changed` 与 `selected`。不管走哪条路径，它们都是普通 dict：dev1
+的 `RepresentationId` 从不跨过控制器边界，因为 JSON 协议和 UI 使用的都是 dict。
+`describe` 把 `node_summary` 与 `representation_summary` 从 `AtreeResource` 转发
+出来，所以报告字段跟着 dev1 的键集走，而不是手工列一份清单。
 
-`render` measures the frame it drew: the reply carries the RGBA block statistics
-(coverage, per row endpoints of the `#bdc3c7` to `#2c3e50` sky/ground ramp read at the session's
-own camera, foreground histogram) so a black or empty draw fails rather than passing. The
-first frame in a process also pays the adapter and shader set-up. Re-probed on the final tree with
-`--json-stdio` children, that first `render` command measures 1.95 s at 96x64 and 2.14 to 3.08 s at
-1280x800 with a cold driver cache, and the same command measured 1.13 to 1.15 s in the earlier
-probes of this round taken back to back, when the driver had already built the pipeline: the size
-barely matters, the device state does. This tree's children (offscreen, four fresh children,
-2026-12-20) answer the first frame at 3.25 to 3.46 s at 1280x800 and 3.35 s at 96x64, of which
-`submit_ms` is 81.1 ms, so the set-up is the wait rather than the draw. Each frame after it costs
-0.136 to 0.139 s at 1280x800 on this build, where that probe read 0.06 to 0.08 s (the draw itself
-0.25 to 0.29 ms then, `submit_ms` 0.341 ms now) and about 0.002 s at 96x64, which holds here too.
-The histogram step packs each quantized RGB triple into one `int64`
-(`(r << 32) | (g << 16) | b`) and takes the unique rows in one dimension, because
-`numpy.unique(axis=0, return_counts=True)` on that buffer was the only step over
-100 ms in a frame: profiled at 152.51 ms inside a live session, and 35.6 ms isolated
-best of repeats on a 1024 x 1024 readback. The packed form measures 0.60 ms there,
-0.04 ms on a 256 x 256 frame, and takes the whole `_frame_stats` call from 150.91 ms
-to 78.00 ms cold on asset D. Keys, counts and the top eight colours are unchanged;
-ties among equally frequent colours are now broken by ascending packed value rather
-than by an unstable sort, which makes the reported order reproducible.
-The same path backs the facade methods `atreeviewer/ui/facade.py` probes
-(`render_to_target`, `last_frame_ms`), which attach a target, draw and detach it
-again, and report `attached` and `draws` with the measured pixels.
+`render` 测量它自己绘制的那一帧。回复里带着 RGBA 区块的统计量：覆盖率；从
+`#bdc3c7` 到 `#2c3e50` 的天空/地面坡道逐行的端点（按会话自身的相机读出）；还有前
+景直方图。所以一次全黑或空白的绘制不会通过，只会失败。一个进程里的第一帧，还要算
+上建立适配器与着色器的开销。在最终的提交上用 `--json-stdio` 子进程重新探测，第一
+条 `render` 命令在 96x64 实测 1.95 s，在 1280x800 实测 2.14 到 3.08 s，此时驱动
+缓存还是冷的。同一条命令在本轮更早那批连续运行的探针里实测只有 1.13 到 1.15 s，
+那时驱动已经建好流水线。画面尺寸几乎不重要，重要的是设备状态。当前代码库的子进程
+（离屏、四个全新子进程，2026-12-20）第一帧在 1280x800 耗时 3.25 到 3.46 s 才返
+回，在 96x64 耗时 3.35 s；其中 `submit_ms` 占 81.1 ms，所以等的是建立，而不是绘
+制。在本构建上，此后每一帧在 1280x800 用时 0.136 到 0.139 s，在那次探针里读到
+0.06 到 0.08 s（当时绘制本身只用 0.25 到 0.29 ms，如今 `submit_ms` 是 0.341
+ms），在 96x64 约 0.002 s，这一点在这里同样成立。直方图这一步先把量化后的每个
+RGB 三元组打包进一个 `int64`（`(r << 32) | (g << 16) | b`），再沿一维取出唯一的
+行。因为在这块缓冲上，`numpy.unique(axis=0, return_counts=True)` 是一帧里唯一耗
+时超过 100 ms 的步骤：在一次实时会话内剖析，它耗时 152.51 ms；单独隔离到一次
+1024 x 1024 的回读上重复多轮，最好也要 35.6 ms。换成打包形式，同一处基准实测
+0.60 ms，一帧 256 x 256 实测 0.04 ms，还把资产 D 上整个 `_frame_stats` 调用从
+150.91 ms 降到 78.00 ms（冷启动）。键、计数与前八种颜色保持不变；颜色频次相同
+时，现在按打包值升序决定先后，不再依赖不稳定的排序，因此报出的顺序可以复现。同一
+条路径也支撑 `atreeviewer/ui/facade.py` 探测的那两个门面方法
+（`render_to_target`、`last_frame_ms`）：挂上目标、绘制、再摘掉，回复里连同实测
+像素一起报出 `attached` 与 `draws`。
 
-Contract 10.22 is the ruling that makes an empty session a state rather than an error, on top of
-the 10.20 ownership split, and this is the only place the CLI distinguishes a session with an asset
-from one without; the split is by verb, not by convenience. `render` answers with nothing loaded and
-draws the gradient at the size you asked for; on a fresh `--json-stdio` session `render 1280 800
-empty.png` returns `ok: true` with `"asset": null`, `"items": 0`, `"format": "1280x800x4"` and a
-`pixels` block whose rows sit on the contract 10.38 ramp for the session's startup camera, top row
-[115, 128, 139] and bottom row [63, 80, 96], which is what
-`test_cli_empty_session.EmptySessionWireTest` reads back off the wire. The facade method the
-viewport tab calls, `render_to_target`, answers the same frame and is not a REPL verb, so the
-REPL still answers `unknown command 'render_to_target'` exactly as it did before; the pair is
-`FRAME_VERBS` in the controller, and `EmptySessionFrameTest` proves both doors return the same
-signature. The fourteen data verbs (`channel`, `debug`, `describe`, `info`, `material`, `node`,
-`nodes`, `pick`, `representations`, `select`, `unselect`, `vertex_color`, `voxel_backend`,
-`voxel_granularity`, which
-is exactly `HeadlessController.REQUIRES_ASSET`) keep the refusal word for word, `no asset loaded,
-run 'load <path>' first`, and a frame asked while the *first* decode is still running refuses with
-`a load is still running, run 'wait' first`. No wgpu device exists until a frame is asked for: an
-empty REPL session answers its first reply in 0.20 s here (the phase 10 probe below reads 0.17 s)
-and stays at zero devices however many verbs it answers, which
-`EmptySessionPostureTest` checks against the device cache, and on a machine that cannot enumerate
-an adapter both frame doors answer one line naming the cause (`no wgpu device (a missing driver or
-adapter is a failure, not a skip): RuntimeError: ...`) with no traceback, no png and no renderer,
-which the same class proves by replacing `atreeviewer.render.device.get_device` with a refuser.
+契约 10.22 的这条裁定把空会话定为一种状态，而不是错误。这条裁定建立在 10.20 的归
+属划分之上；CLI 也只在这里区分带资产的会话与不带资产的会话。划分按动词来，而不是
+按方便来。什么都没加载时 `render` 照样会回答，并按请求的尺寸画出那道渐变：在一个
+全新的 `--json-stdio` 会话上，`render 1280 800 empty.png` 返回 `ok: true`，里面
+带着 `"asset": null`、`"items": 0`、`"format": "1280x800x4"` 和一个 `pixels` 区
+块。这个区块的各行都落在契约 10.38 的坡道上，按会话启动时的相机算出：顶行 [115,
+128, 139]，底行 [63, 80, 96]。`test_cli_empty_session.EmptySessionWireTest` 从线
+上回读到的就是这些值。视口标签页走门面方法 `render_to_target`，返回的是同一帧；
+但 `render_to_target` 不是 REPL 动词，所以 REPL 的回答照旧是
+`unknown command 'render_to_target'`，与以往完全一致。这一对就是控制器里的
+`FRAME_VERBS`；`EmptySessionFrameTest` 证明这两个入口返回相同的签名。那十四个数
+据动词（`channel`、`debug`、`describe`、`info`、`material`、`node`、`nodes`、
+`pick`、`representations`、`select`、`unselect`、`vertex_color`、
+`voxel_backend`、`voxel_granularity`，恰好就是
+`HeadlessController.REQUIRES_ASSET`）逐字保留那句拒绝：
+`no asset loaded, run 'load <path>' first`。要是 *第一次* 解码还没结束就请求一
+帧，同样会被拒绝，回复是 `a load is still running, run 'wait' first`。在第一帧被
+请求之前，会话里不存在任何 wgpu 设备：一个空的 REPL 会话在这里 0.20 s 就给出第一
+条回复（下面第 10 阶段的探针读到 0.17 s），此后无论回答多少个动词都保持零设备；
+`EmptySessionPostureTest` 就是对照设备缓存来检查这一点的。要是机器上一个适配器也
+枚举不出来，两个帧入口都只用一行回答，写明原因（
+`no wgpu device (a missing driver or adapter is a failure, not a skip): RuntimeError: ...`
+），没有 traceback、没有 png，也没有渲染器；同一个类把
+`atreeviewer.render.device.get_device` 换成一个必然拒绝的实现，为的就是证明这一
+点。
 
-The empty session, from this checkout over the same transport, with nothing loaded. Verbatim except
-that the `debug_layers` map, the `view` and `proj` matrices the frame now publishes, the
-submit/readback/stats split, the `renderer_notes` disclosure the frame answers with, the
-`foreground_levels` and `foreground_histogram_cap` pair that says how much of the frame the eight
-bucket histogram left out, a few trailing keys and the png directory are elided the way the block
-below elides them:
+空会话，取自本次检出，走同一种传输，什么都没加载。除下面几项外都是逐字记录；这几
+项在下方区块里也按其被省略的样子呈现：`debug_layers` 映射；这一帧现在发布的
+`view` 与 `proj` 矩阵；submit/readback/stats 的划分；这一帧回答时携带的
+`renderer_notes` 内容；一对 `foreground_levels` 与 `foreground_histogram_cap`
+（它们说明八桶直方图把这一帧的多少部分排除在外）；若干尾部键；还有 png 目录：
 
 ```
 $ python -m atreeviewer.cli --json-stdio
@@ -395,20 +358,19 @@ quit
 {"ok": true, "cmd": "quit", "data": {"bye": true}, "ms": 0.0064, "err": ""}
 ```
 
-`stats` proves the posture from the other side: the session answers with `resource: none`, zero
-loads and `frames: null`, and no device has been touched. The `render` line is the first frame the
-process ever draws, so its 1552.92 ms envelope is the cold device and renderer while the draw itself
-is the 77.39 ms of `gpu_ms` inside `data`. `a69f61e1ea53226d` is the frame signature the suite pins
-row by row, `da39a3ee5e6b4b0d` is `sha1(b"")[:16]`, the hash of no foreground pixel at all, and
-`max_background_deviation: 1` is the dither's own step (contract 10.40): the pixel twin and the
-model agree to one byte, every one of the 800 rows is on the ramp, and the published row means,
-endpoints and `mean_rgb` are unchanged because the noise is symmetric.
-Those rows are no longer the endpoint literals: contract 10.38 makes a pixel's colour the elevation
-of the world ray behind it, so the same session camera pointed level reads [168, 175, 181] over
-[65, 82, 98], and (189, 195, 199) and (44, 62, 80) are the two mix constants the zenith and nadir
-rays reach.
+`stats` 从另一面印证这种状态：会话回答 `resource: none`、零次加载和
+`frames: null`，从头到尾没有用到任何设备。`render` 那一行是这个进程绘制的第一
+帧，所以 1552.92 ms 的时间边界里装的是还冷的设备与渲染器；绘制本身只是 `data` 里
+那 77.39 ms 的 `gpu_ms`。`a69f61e1ea53226d` 是套件逐行锁定的帧签名；
+`da39a3ee5e6b4b0d` 是 `sha1(b"")[:16]`，即一个前景像素都没有时的哈希；
+`max_background_deviation: 1` 则是抖动自身的步长（契约 10.40）。在这一步长下，像
+素孪生与模型相差一个字节，800 行中的每一行都仍在坡道上；又因为噪声是对称的，发布
+的行均值、端点与 `mean_rgb` 保持不变。那些行已不再是端点字面量：契约 10.38 把一
+个像素的颜色定为它背后那条世界射线的海拔，因此会话相机水平指向时，读到的是 [168,
+175, 181] 叠在 [65, 82, 98] 之上；(189, 195, 199) 与 (44, 62, 80) 这两个混合常
+量，则由天顶与天底的射线达到。
 
-A complete session, with the real replies from this checkout (data truncated):
+一个完整的会话，附上本次检出的真实回复（data 截断显示）：
 
 ```
 $ python -m atreeviewer.cli --json-stdio
@@ -438,37 +400,37 @@ quit
 {"ok": true, "cmd": "quit", "data": {"bye": true}, "ms": 0.0, "err": ""}
 ```
 
-### Requirement coverage map
+### Requirement coverage map -- 需求覆盖映射
 
-Contract 10.21 requires the map, not the claim, and its phase 8 ratification requires a
-frame column and a tier column beside every row. `tests/test_cli_end_to_end.py` holds the
-rows (`REQUIREMENT_MAP`, `REQUIREMENT_FRAMES`, `REQUIREMENT_TIERS`, `REQUIREMENT_GAPS`,
-`ACCEPTANCE_IN_FLIGHT`) and `tests/test_static_rules.py` enforces them, so a mapped verb
-that disappears from `cli/protocol.py`, a cited test that stops existing, a row that
-claims a verb its own cited tests never send, a frame id
-`tools/visual_acceptance.py` does not write, a tier claim that disagrees with the skip
-decorator on the case it describes, a row that cites no case running in the delivered
-tier, a grammar verb nobody maps, or a README row
-that drifts from the data fails the build. The table below is generated from that data.
+契约 10.21 要的是一张映射，而不是一句声明；第 8 阶段的批准还要求每行旁边配上帧列
+和层级列。这些数据存放在 `tests/test_cli_end_to_end.py` 里（`REQUIREMENT_MAP`、
+`REQUIREMENT_FRAMES`、`REQUIREMENT_TIERS`、`REQUIREMENT_GAPS`、
+`ACCEPTANCE_IN_FLIGHT`），`tests/test_static_rules.py` 负责执行检查。以下任何一
+项不一致都会让构建失败：映射里的动词从 `cli/protocol.py` 消失；某行引用的测试不
+再存在；某行声称的动词，它引用的测试其实从不发送；某个帧 id 不是
+`tools/visual_acceptance.py` 写出的；层级声明与对应用例上的 skip 装饰器对不上；
+某行没引用任何在交付层级里运行的用例；某个语法动词无人映射；README 的表行和数据
+不一致。下面的表就是由这些数据生成的。
 
-The delivered run is the default tier: `python tests/selftest.py` against the 50 s guard is the number
-this repository is held to, and on `4082ce3` it is neither green nor finished -- the delivered command
-stopped at 61.45 s with exit 3, finished runs of it cost 54.19, 60.85 and 61.55 s with 1 fail, and one finished run with a real Qt window cost 78.13 s with 17 fails, so contract 10.94 is the reading rule and this sentence the surviving record, because the dated run log that held those measurements was retired by the docs prune in `56b44a5`. `--quick` drops the shipped
-assets, `--full` adds the extra tier back, and the summary prints which cases the default excludes and their cost.
-`tier` names the run this row's proof needs: `delivered` means every case the row cites
-runs inside the delivered self test, and a row that also leans on cases only `--full` runs
-says so with their count instead of reading as covered. Ruling 10.23 is why that cell is
-data: the guard reads the decorators off the cited cases, so a tier claim nobody fed to a
-gate cannot survive a run.
-`status` says `proven` only where a live test and a real frame agree today. `in flight`
-means the frame depends on a change another developer still owes, and `no frame` means the
-requirement has no picture to point at and says why below. No row is `in flight` on this
-tree; the paragraph after the table records what closed the two rows that were.
+交付的运行（delivered run）就是默认层级：`python tests/selftest.py` 在 50 s 的超
+时保护下运行，这个数字是本仓库必须满足的要求。在 `4082ce3` 上，这次运行既没通过
+也没跑完 -- 交付的命令跑到 61.45 s 就以退出码 3 停止；跑完的几次分别用了 54.19、
+60.85 与 61.55 s，都带 1 个失败；一次带着真实 Qt 窗口跑完的运行用了 78.13 s，带
+17 个失败。所以契约 10.94 说的是读数规则，而这句话是文档裁剪之后仅存的记录：上
+面那些带日期的实测运行日志，存放它们的文件已在 `56b44a5` 的文档裁剪中删除。
+`--quick` 丢掉随包发布的资产；`--full` 把额外层级加回来；摘要会打印默认层级排除
+了哪些用例、各自的代价是多少。`tier` 列写明这一行的证明需要哪些运行：`delivered`
+表示行里引用的每个用例都在交付层级的自检之内运行；一行若还依赖只有 `--full` 才
+运行的用例，就用这些用例的数目来说明这一点，而不是写成已经覆盖的样子。这个单元格
+必须是数据，依据正是裁定 10.23：校验代码直接从引用的用例上读装饰器，所以没有喂给
+任何门禁的层级声明，一次运行就会被发现对不上。只有当某个在用的测试与一幅真实的帧
+至今仍一致，`status` 才写 `proven`； `in flight` 表示这一帧依赖另一位开发者还没
+交出的改动；`no frame` 表示这条需求没有可指认的图像，原因见下文。当前代码库里没
+有一行是 `in flight`；原本处于这个状态的两行是怎么关闭的，表后那段话有记录。
 
-The brief itself is not checked into this repository, so a row whose wording is only backed
-by a contract ruling says `INFERRED` in its `basis` field rather than pretending to quote
-the brief: 11 of the 18 rows are tied to a ruling, 7 are dev4's narrowest reading of the
-number against the API that answers it.
+简报本身没有提交进本仓库，所以一行的措辞若只有一条契约裁定支撑，就在它的 `basis`
+字段里写 `INFERRED`，而不是假装引用简报：18 行里有 11 行只依据一条裁定，剩下 7
+行是 dev4 给出的最窄解读 -- 只按那个编号，对照实际响应它的 API。
 
 | req | what dev4 reads it to mean | CLI verbs | test that runs it | tier | visual_acceptance frame | status |
 |-----|------------------------------|-----------|--------------------|-----------------------|--------------------------|--------|
@@ -491,100 +453,99 @@ number against the API that answers it.
 | 8.1 | the self test drives the CLI interface for all functionality | `load` `select` `render` `stats` `help` | `PackageEntryTest.test_selftest_flag_forwards_arguments`, `NewVerbTest.test_grammar_lists_the_new_verbs`, `SyntheticSessionTest.test_documented_acceptance_chain`, `ControllerBehaviourTest.test_command_surface_is_complete` | delivered | no frame (reason below) | no frame |
 | 8.2 | nothing is reported green that was not measured on the real asset, and an absent asset is loud | `info` `render` `stats` | `AssetGateTest.test_missing_shipped_assets_are_not_green`, `RealAssetTest.test_drawn_real_nodes_render`, `test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope`, `PixelEvidenceTest.test_the_gpu_report_reaches_the_cli` | delivered | `11_saved_render_image` | proven |
 
-Three requirements are only partly answerable through the CLI, and `REQUIREMENT_GAPS`
-carries the reason for each, verbatim:
+有三条需求，CLI 只能部分满足。`REQUIREMENT_GAPS` 逐字存着每一条的理由：
 
 * `1` - the window itself is a ui object; the CLI carries the session and tab state, and the shell itself is covered by GuiLinkageTest.test_offscreen_window_starts_loads_and_closes and by the windowed cases in tests/test_ui_docks.py
 * `4.4` - stopping the render loop on an idle view is a ui and render behaviour; the CLI reports measured frame cost and never asserts a frame rate
 * `7.1` - Qt binding selection is decided by the ui process; the CLI reports which bindings and backend it resolved
 
-Four rows have no acceptance frame of their own. Ruling 10.21 asks for a human reason
-instead of silence, so `REQUIREMENT_FRAMES` holds one for each and this is that text
-verbatim:
+有四行没有自己的验收帧。裁定 10.21 要求给出人工写的理由，不允许留空，所以
+`REQUIREMENT_FRAMES` 为每行各存一条，以下就是这些理由的逐字原文：
 
 * `4.5` - the debug overlay has no acceptance step of its own on main: step_channels and step_materials never toggle a layer, so the overlay is proven by tests/test_render_debug.RealAssetOverlayTest pixel diffs and by the CLI debug verb instead
 * `6` - the JSON protocol is a pipe with no window, so there is nothing to photograph; the envelope is proven by EnvelopeTest and by the documented demo chain in tests/selftest.py
 * `7.1` - which Qt binding won is process state the tool reports in its manifest rather than a frame; the window frames above only exist because the resolved binding drew them
 * `8.1` - requirement 8.1 is about the self test itself: its frames are every other row of this table, and its own proof is the suite output plus SyntheticSessionTest.test_documented_acceptance_chain
 
-No row is in flight on this tree. `ACCEPTANCE_IN_FLIGHT` is empty because the two rows that
-were open at phase 8 closed in phase 9, and the closure is recorded rather than asserted: the
-CLI half of both rows landed in phase 8, where
+当前代码库里没有一行是 in flight。`ACCEPTANCE_IN_FLIGHT` 是空的：第 8 阶段还开着
+的那两行在第 9 阶段关闭了，这次的关闭有记录可查，不是没有依据的说法。两行的 CLI
+那半都落在第 8 阶段。其中
 `test_cli_empty_session.EmptySessionWireTest.test_the_wire_refuses_data_verbs_and_answers_frame_verbs`
-draws 1280x800 out of a session holding no asset across the real `--json-stdio` boundary and
-`EmptySessionFrameTest.test_the_png_is_the_gradient_row_by_row` measures that png row by row
-(row `4.3` leans on the same pair plus `PixelEvidenceTest.test_background_gradient_and_geometry`
-and `EmptySessionFrameTest.test_the_ui_door_returns_the_same_frame_as_the_verb`, which shows the
-facade method the viewport tab calls answers the same frame the render verb does, and on
-`EmptyViewportFrameTest.test_the_frame_after_the_last_geometry_is_pure_gradient` render-side). The
-ui half landed on `418f9dc`, where `tests/test_ui_app.py` finally names the frame the live window
-presents: `TestRealAssetLaunch.test_an_untouched_window_reads_as_an_empty_session` asserts an
-untouched window reports an empty `frame_error`, `frames >= 1`, `presented >= 1`,
-`tab.frame_source() == "render_to_target"` and `frame["asset"] is None`, then reads the gradient row
-by row, and `TestCanvasLifetimeProbe.test_offscreen_launch_with_canvas_exits_clean` pins single
-values (`empty_word == "presented"`, `empty_debt == "0"`, `target_settled == "presented"`,
-`target_unmet == "0"`, `target_idle_note == NO_ASSET_HINT`, `loaded_asset ==` the asset name) where
-it used to assert the frameless posture phase 8 replaced. Contract 10.24 is the ruling that the
-empty session has to state itself in the shell as well as on the canvas, and 10.25 is the ruling
-that an archived baseline may not gate a number the product is allowed to change.
+在一个不持有资产的会话上，穿过真实的 `--json-stdio` 边界画出 1280x800 的帧，
+`EmptySessionFrameTest.test_the_png_is_the_gradient_row_by_row` 再逐行测量那张
+png。行 `4.3` 依赖的就是同一对，外加
+`PixelEvidenceTest.test_background_gradient_and_geometry` 和
+`EmptySessionFrameTest.test_the_ui_door_returns_the_same_frame_as_the_verb` --
+后者说明视口标签页调用的那个门面方法，会给出与 `render` 动词相同的帧；还有渲染侧
+的
+`EmptyViewportFrameTest.test_the_frame_after_the_last_geometry_is_pure_gradient`
+。UI 那半落在 `418f9dc` 上：`tests/test_ui_app.py` 在那次提交里终于指认了真实窗
+口实际呈现的那一帧。
+`TestRealAssetLaunch.test_an_untouched_window_reads_as_an_empty_session` 断言一
+个未触碰的窗口报告空的 `frame_error`、`frames >= 1`、`presented >= 1`、
+`tab.frame_source() == "render_to_target"` 与 `frame["asset"] is None`，然后逐行
+读取那道渐变；
+`TestCanvasLifetimeProbe.test_offscreen_launch_with_canvas_exits_clean` 锁定一组
+单值（`empty_word == "presented"`、`empty_debt == "0"`、
+`target_settled == "presented"`、`target_unmet == "0"`、
+`target_idle_note == NO_ASSET_HINT`、`loaded_asset ==` 资产名），而这条用例此前
+断言的是第 8 阶段换掉的无帧姿态。契约 10.24 就是那条裁定：空会话必须说明自身的状
+态，在外壳里要这样，在画布上也要这样；10.25 是另一条裁定：归档的基线不得去限制一
+个产品本来允许改动的数字。
 
-The frame side is measured, not assumed. `python tools/visual_acceptance.py --out cache/va_dev4_main`
-on this tree (main `7ab3437`, run for this page) is the full real-window capture, with no offscreen
-flag involved, and its summary is quoted on this page rather than paraphrased. Step 01 captures the
-empty session at three sizes:
-`01_empty_window` records the status bar `no asset loaded - use File > Load atree, or drop an
-.atree file here` on a 1280x800 window at dpr 1.75, and the `01_empty_viewport_gradient_*` family
-writes one readback per size through the tab's own `capture_png` door rather than a photograph of a
-widget holding a GPU surface. Reading those pngs back gives the requirement 4.3 ramp at the camera
-the window actually has: contract 10.38 made each pixel the elevation of its own world ray, so the
-gradient is no longer three fixed rows but a pose-relative map, and the tool grades a captured frame
-against `atreeviewer.render.background.expected_bytes` for the `view` and `proj` published with it
--- the map with the 10.40 dither on it, which is what the pixel actually holds (worst 1 LSB on a real
-1280x800 frame, whose row means run [115, 127, 138] through [87, 102, 115] to [64, 80, 96] and span
-46.7 levels). The manifest reports `empty_viewport_gradient.state ==
-"gradient"` with presented/requests of 1/1, 2/2 and 3/3 and empty `waiting_on` and `reason` -- the
-frame debt is met at every size, which is what contract 10.22 demands of an empty session. The
-earlier narrative on this page -- a 1280x701 widget grab, a run that exited 6, and an archived
-`01_empty_viewport.png` that was uniform `#0a0a0a` -- described the tree before phase 9. The
-baseline has since been re-recorded against the gradient frame, so the size check and the content
-check agree instead of one of them freezing the defect the fix removes, and `--allow-offscreen` is
-no longer how either row is evidenced (Known limitations). The pixel archive has been re-recorded too:
-a visible-desktop run of `tools/visual_acceptance.py --update-baseline` on the shipped
-`Tree_Yoshino_Cherry_01_D.atree` (5 889 654 bytes, format 5, 296 nodes, 167 representations, 146
-instances) re-archived all five ids `BASELINE_SUBSET` names -- `01_empty_viewport`,
-`02_viewport_after_load`, `02_hierarchy_outliner`, `03_selection_single_viewport` and
-`09_material_editor` -- under 10.23's desktop condition rather than the `--allow-offscreen` one
-(`tools/pixel_baseline`, commit `5d81117`). Three of those ids are asset-free and moved only inside the
-masked frame-time row, `09_material_editor.png` came back byte for byte identical, and the outliner and
-the selection grab are new pictures of the shipped bytes. The 0.000 mean absolute difference this page
-quoted is contract 10.68's measurement over the four ids that subset held when the dock split started
-landing inside the call that asked for it; this tree has not re-taken the desktop compare that would
-date a replacement figure.
+帧那一侧的依据是实测，不是假设。在当前代码库上跑的
+`python tools/visual_acceptance.py --out cache/va_dev4_main`（main `7ab3437`，为
+本页运行）就是一次完整的真实窗口捕获，没有用任何 offscreen 标志；摘要在本页按原
+文引用，不做转述。步骤 01 以三个尺寸捕获空会话：`01_empty_window` 记下状态栏上的
+`no asset loaded - use File > Load atree, or drop an .atree file here`，窗口是
+1280x800、dpr 1.75；`01_empty_viewport_gradient_*` 家族按每个尺寸各写一份回读，
+通过标签页自己的 `capture_png` 这个入口，而不是去拍一张承载 GPU 表面的控件截图。
+把那些 png 读回来，按窗口实际拥有的相机，就得到需求 4.3 的渐变：契约 10.38 按每
+个像素自身那条世界射线的海拔取色，所以渐变不再是三条固定的行，而是一张随姿态变化
+的映射。工具给一幅捕获的帧评分时，对照的是
+`atreeviewer.render.background.expected_bytes`，连同随它一起发布的 `view` 与
+`proj` -- 那张映射叠着 10.40 的抖动，也就是像素实际取到的值（在一幅真实的
+1280x800 帧上最差 1 LSB，行均值从 [115, 127, 138] 经 [87, 102, 115] 到 [64, 80,
+96]，跨度 46.7 个层级）。清单报告
+`empty_viewport_gradient.state == "gradient"`，presented/requests 为 1/1、2/2 与
+3/3，`waiting_on` 与 `reason` 为空 -- 每个尺寸的帧都不再有未交付的部分，这正是
+契约 10.22 对一个空会话的要求。本页早先的叙述 -- 一次 1280x701 的控件抓取、一次
+以退出码 6 结束的运行，还有一份归档的 `01_empty_viewport.png`（当时它是均匀的
+`#0a0a0a`） -- 说的是第 9 阶段之前的代码库。此后基线已针对渐变帧重新录制，尺寸检
+查与内容检查一致，而不是让其中一项把某个修复正要消除的缺陷固定下来；
+`--allow-offscreen` 也不再是任何一行的举证方式（已知限制）。像素归档同样重新录制
+过：一次运行 `tools/visual_acceptance.py --update-baseline`，在可见桌面上，针对
+随包发布的 `Tree_Yoshino_Cherry_01_D.atree`（5 889 654 字节，格式 5，296 个节
+点，167 个表示，146 个实例），把 `BASELINE_SUBSET` 指明的全部五个 id 重新归档 --
+`01_empty_viewport`、`02_viewport_after_load`、`02_hierarchy_outliner`、
+`03_selection_single_viewport` 与 `09_material_editor` -- 按 10.23 的桌面条件，
+而不是 `--allow-offscreen` 的那个条件（`tools/pixel_baseline`，提交
+`5d81117`）。那五个 id 中有三个不带资产，只在被遮蔽掉的帧时间行里变过；
+`09_material_editor.png` 重录后逐字节相同，大纲面板与选择抓取两张则换成了匹配随
+包字节的新图。本页引用的 0.000 平均绝对差是契约 10.68 的测量，测的是那个子集当时
+包含的四个 id -- 那时停靠分割刚开始被它所属的那次调用取到。当前代码库没有重跑那
+次桌面比对，所以替代数字没有日期可标。
 
-That figure is the 10.68 measurement, not this tree's. Ruling 10.71 says in its own **Not claimed**
-that it did not re-grade the archive, and its changes reach the pixels the five shots hold: the
-outliner badge, the material editor's two sided label and the status line print `rep ?` or
-`not reported` where they used to print a count nobody had taken (`02_hierarchy_outliner.png`,
-`09_material_editor.png`), and `has_color` is now raised from the presence of the colour stream
-rather than from `any(rgb != 0)`, which changes the opacity gate of a representation whose colour legitimately
-stores black. Until the same visible-desktop run is repeated, an all-green archive means "these bytes
-matched a tree one ruling older than this one", and the sentence above is history rather than a
-result.
+那个数字是 10.68 的测量，不属于当前代码库。裁定 10.71 在自己的 **未作论断** 里写
+明，它没有重新给归档评分；可它触及的正是那五张截图持有的像素：大纲面板徽标、材质
+编辑器的双面标签，和状态行，如今都打印 `rep ?` 或 `not reported`，此前打印的是一
+个没人取过的计数（`02_hierarchy_outliner.png`、`09_material_editor.png`）；
+`has_color` 现在按颜色流是否存在置位，不再依据 `any(rgb != 0)`；颜色合法地存成黑
+色的那些表示，不透明度门禁都会随之改变。在同一次可见桌面的运行重做之前，一份全部
+通过的归档只意味着“这些字节匹配的是比当前代码库旧一条裁定的那个代码库”，上面那句
+话是历史，不是结果。
 
-`stats` also carries the geometry cache block that requirement 4.2 is asserted on:
-`geometry_uploads`, `geometry_cache_hits`, `geometry_cache_stale`,
-`geometry_evictions`, `geometry_evicted_bytes`, `geometry_cache_entries`,
-`geometry_live_bytes` and `geometry_max_bytes`. `geometry_max_bytes` is the byte
-ceiling in force (1 GiB by default, `ATREEVIEWER_GPU_CACHE_BYTES` to change it, `-1`
-meaning unbounded), and it is `null` before the first frame because the cache object
-is created by the renderer on the first upload and contract 9.5 forbids a friendly
-zero where nothing was measured.
+`stats` 还带着几何缓存区块，需求 4.2 的断言就来自这些字段：`geometry_uploads`、
+`geometry_cache_hits`、`geometry_cache_stale`、`geometry_evictions`、
+`geometry_evicted_bytes`、`geometry_cache_entries`、`geometry_live_bytes` 与
+`geometry_max_bytes`。`geometry_max_bytes` 是当前生效的字节上限（默认 1 GiB，用
+`ATREEVIEWER_GPU_CACHE_BYTES` 修改，`-1` 表示无界），第一帧之前为 `null` -- 缓存
+对象要等渲染器第一次上传时才创建，而契约 9.5 禁止在什么都没测到的地方放一个好看
+的零。
+### 等待后台加载
 
-### Waiting for a background load
-
-`load` blocks until the container is parsed. A driver that has to keep a window
-responsive (or a test that must not exceed a launch budget) uses the async pair and
-polls, all of it inside the same one JSON reply per line protocol:
+`load` 会一直阻塞到容器解析完成。需要保持窗口响应的驱动程序（或不得超过启动预算
+的测试）用这一对异步命令加轮询，全程走的是同一个协议，每行返回一个 JSON 应答：
 
 ```
 $ python -m atreeviewer.cli --json-stdio
@@ -598,161 +559,157 @@ stats
 {"ok": true, "cmd": "stats", "data": {"loaded": "C:/.../default_lz4.atree", "pending_load": null, ...}, "ms": 0.07, "err": ""}
 ```
 
-The recipe, in words:
+这套做法用文字说明如下：
 
-- `load_async <path>` never waits. Its `data` is `{pending: true, path, backend, state:
-  "running", thread}` and the reply `ms` is the time it took to *start* the parse, not to
-  finish it. A second `load_async` while one is running is refused with
-  `an async load of <path> is still running, run 'wait' first`, and any dependent command
-  (`render`, `describe`, `stats` reaching for the resource) with
-  `the async load of <path> is still running, run 'wait' first`.
-- Poll with either `stats` (non blocking: `data.pending_load` is `null` once the resource
-  is adopted, otherwise `{path, state, error, running}`) or `wait <timeout_s>` (blocks up
-  to that many seconds and then returns the same payload `load` would have returned, with
-  `pending: false`, `state: "ready"` and the measured `waited_ms`).
-- Poll every **25 ms**. That is what the harness waits with
-  (`tests/harness.py`, `wait_idle`) and what the GUI readiness timer uses
-  (`atreeviewer/ui/main_window.py`, `LOAD_AWAIT_MS`), so a poll loop that is good for one
-  of them is good for all three. Polling faster only buys latency nobody measures, and a
-  slower interval pushes the total against the launch budget.
-- When the budget runs out the reply is a plain error, not a silent timeout:
-  `ok: false` with
-  `err: "the async load of <path> is still running after <timeout_s> s"`, or
-  `err: "async load failed: <Exception>: <message>"` if the parse itself threw. Both
-  count the session's `errors` in `stats`, and the pending record stays readable through
-  `stats.pending_load`, so a driver can decide between waiting longer and giving up.
-- The GUI forwards the same rules: `--width` and `--height` are forwarded to the window
-  unconditionally (no `default=None`, because the window defaults live in the ui layer and
-  the entry point must not duplicate them), while `--exit-after MS` is forwarded **only
-  when it was given**, so an interactive launch never picks up an auto exit.
+- `load_async <path>` 从不等待。它的 `data` 是
+  `{pending: true, path, backend, state: "running", thread}`，而应答的 `ms` 只
+  算*启动*解析花的时间，不算把这次加载跑完的时间。已有异步加载在跑时，工具直接拒
+  掉第二个 `load_async`，报
+  `an async load of <path> is still running, run 'wait' first`；依赖这次加载的命
+  令（`render`、`describe`、去取资源的 `stats`）也一并拒掉，报
+  `the async load of <path> is still running, run 'wait' first`。
+- 轮询用 `stats`（非阻塞：资源一经接管，`data.pending_load` 就是 `null`，否则是
+  `{path, state, error, running}`），或用 `wait <timeout_s>`（最多阻塞指定的秒
+  数，然后返回 `load` 本来会返回的同一份载荷，附上 `pending: false`、
+  `state: "ready"` 和实测的 `waited_ms`）。
+- 每 **25 ms** 轮询一次。测试框架等待时用的就是这个间隔（`tests/harness.py`、
+  `wait_idle`），GUI 就绪计时器也是（`atreeviewer/ui/main_window.py`、
+  `LOAD_AWAIT_MS`）；所以一个轮询循环只要适合其中一方，就适合三方。轮询更快，换
+  来的只是没人计的延迟；更慢又会把总时长推向启动预算。
+- 预算耗尽时，应答是一条普通错误，而不是静默超时：`ok: false`，带上
+  `err: "the async load of <path> is still running after <timeout_s> s"`；若解析
+  自己抛出异常，则带上 `err: "async load failed: <Exception>: <message>"`。两种
+  错误都会计入这个会话 `stats` 的 `errors`，待完成的记录也仍能从
+  `stats.pending_load` 读到，驱动程序可以自己决定继续等还是放弃。
+- GUI 同样转发这些规则：`--width` 与 `--height` 无条件转发给窗口（不设
+  `default=None`，因为窗口的默认值在 ui 层，入口点不得重复一遍）；
+  `--exit-after MS` 则**只在显式给出时**才转发，所以交互式启动绝不会带上自动退
+  出。
 
-### Pixel evidence on demand
+<a id="pixel-evidence-on-demand"></a>
 
-Contract 10.32 interface 3. Both frame doors, the `render` verb and the facade method the viewport
-tab calls, run through one body, `HeadlessController.render` (`atreeviewer/cli/controller.py:3425`),
-and that body now takes `pixel_evidence`. The keyword decides whether a frame is only *drawn* or
-drawn *and measured*:
+### 按需索取像素证据
 
-| route | draws | pixel downloads | `pixels` block | `readback_ms`, `stats_ms` |
+契约 10.32 接口 3。两个帧入口 -- `render` 动词与视口标签页调用的门面方法 -- 共用
+同一个函数体 `HeadlessController.render`
+（`atreeviewer/cli/controller.py:3425`），这个函数现在接受 `pixel_evidence`。这
+个关键字决定一帧是只*绘制*，还是*绘制并测量*：
+
+| 路径 | 绘制 | 像素回读 | `pixels` 块 | `readback_ms`、`stats_ms` |
 |-------|-------|-----------------|----------------|---------------------------|
-| `pixel_evidence=True`, the default: the `render` verb, an offscreen png, `tools/visual_acceptance.py`, every CLI assertion | 1 (2 when attached) | 1 | present | measured |
-| `pixel_evidence=False`: the interactive pump, once dev3 names it | 1 | 0 | absent | `null`, `null` |
+| `pixel_evidence=True`，默认值：`render` 动词、离屏 png、`tools/visual_acceptance.py`、每一条 CLI 断言 | 1（附加时为 2） | 1 | 存在 | 实测 |
+| `pixel_evidence=False`：交互式 pump，等 dev3 定名之后 | 1 | 0 | 缺失 | `null`、`null` |
 
-The default is `True` on purpose, so nothing that asks for a frame today has to change: the wire,
-the empty-session suite, the VRAM suite and the acceptance tool still receive the same `pixels`
-block with the same keys. A caller opts out by naming the keyword, and the reply then carries an
-explicit `"pixel_evidence": false` (`controller.py:3510`) with the two stages it did not run set to
-`null` -- contract 9.5's rule that an unmeasured stage is never dressed up as a zero -- and no
-`pixels` key at all (`controller.py:3525`). The `rendered` notification still strips the block
-(`controller.py:3535`), so the event shape does not change either way.
-`FrameEvidenceGateTest` in `tests/test_static_rules.py` is the red-on-break half of this: the reply
-has to name the evidence it owes, and a `0` standing in for `false` fails.
+默认值故意设为 `True`，所以今天任何索取一帧的调用方都不必改变：wire、空会话套
+件、VRAM 套件和验收工具仍然收到键完全相同的同一个 `pixels` 块。调用方要退出，就
+得显式写出这个关键字，这时应答会带上一条明确的 `"pixel_evidence": false`
+（`controller.py:3510`），把它没运行的两个阶段设成 `null` -- 这是契约 9.5 的规
+则：没测的阶段绝不包装成零 -- 同时整个 `pixels` 键不复存在
+（`controller.py:3525`）。`rendered` 通知照旧剥掉这个块
+（`controller.py:3535`），两种情况下事件的形状都不变。
+`tests/test_static_rules.py` 里的 `FrameEvidenceGateTest` 是这套做法中“被破坏就
+立刻失败”的那一半：应答必须写明自己承诺了哪些证据，拿 `0` 顶替 `false` 就会失
+败。
 
-For the attached route the door draws the canvas frame first and, only when evidence was asked for,
-the offscreen copy second: `draws: 2, attached: true, readback submits: 1` with evidence and
-`draws: 1, readback submits: 0` without it, because the attached draw's numbers were going to be
-overwritten by the offscreen reply anyway. That is dev2's "one readback per presented frame" note
-expressed as a count.
+附加路径上，这个入口先绘制画布帧，只有被索取证据时才接着画离屏副本：带证据时
+`draws: 2, attached: true, readback submits: 1`，不带时
+`draws: 1, readback submits: 0`，因为离屏应答本来就会把附加绘制的那几个数字覆写
+掉。这就是 dev2 那条“每一呈现帧一次回读”备注的计数表达。
 
-What the keyword buys, on a loaded asset (`default_lz4.atree`, 6323 bytes) at 1280x800 on an
-NVIDIA GeForce RTX 4060 Laptop GPU via Vulkan, six interleaved rounds, load witness pair 1.01x and
-1.04x stall -- both inside the 1.60 quiet band [cache/tmp/p16_probe2.txt]:
+这个关键字的收益是一组实测 -- 在一个已加载的资源（`default_lz4.atree`，6323
+bytes）上、1280x800、经 Vulkan 跑在 NVIDIA GeForce RTX 4060 Laptop GPU 上、六轮
+交错；负载见证读数里的那对停顿倍率为 1.01x 与 1.04x，两者都在 1.60 安静区间内
+[cache/tmp/p16_probe2.txt]：
 
-| frame | submit | readback | frame statistics | total (median) | min to max |
+| 帧 | 提交 | 回读 | 帧统计 | 总计（中位数） | 最小到最大 |
 |-------|--------|----------|------------------|----------------|------------|
-| measured, phase 15's only route | 0.16 ms | 1.05 ms | 54.50 ms | 56.03 ms | 54.89 to 58.15 ms |
-| drawn only, the pump's route | 0.23 ms | none | none | 0.73 ms | 0.70 to 0.98 ms |
+| 实测，phase 15 唯一的路径 | 0.16 ms | 1.05 ms | 54.50 ms | 56.03 ms | 54.89 到 58.15 ms |
+| 仅绘制，pump 的路径 | 0.23 ms | 无 | 无 | 0.73 ms | 0.70 到 0.98 ms |
 
-98.7% of the frame the viewport used to pay (55.30 ms of 56.03 ms) is what the keyword removes,
-and 54.50 ms of it -- 97.3% -- is the statistics pass rather than the download. The GPU side did
-not move: `submit_ms`, which is `renderer.render()`, is 0.14 to 0.25 ms on both routes, which is
-the same conclusion dev2's renderer memo reaches from the device side. These milliseconds are a
-report, not a gate; ruling 10.32 says the self test may only gate structure, and the three
-structural gates are counts taken with a live probe (`_frame_stats` zero calls on an unmeasured
-frame, at most one readback submit per drawn frame, no full-frame numpy entry point inside an
-evidence-free frame). Twelve deliberate breaks -- forcing the download back on, claiming the key
-always true, putting a `0` in it, reporting a zero `readback_ms`, re-measuring the attached draw,
-drawing twice, inlining an `np.median` into `render()`, flipping the default off, letting the
-`render` verb opt out, turning the statistics back on for a png, reordering `_json_safe`, running
-the statistics on an unasked frame -- each turn at least one rule of `FrameEvidenceGateTest` red, by
-name, in cache/tmp/p16_negprobe.txt, and restoring the file turns the class green again with the bytes
-verified identical. The empty-session counts a stub renderer sees are in cache/tmp/p16_probe.txt.
-The seventh rule of that class is not a frame gate:
-`test_json_safe_keeps_the_branch_order_the_reply_line_depends_on` pins the sanitizer every reply line
-passes through -- the order it narrows in, that each container branch still recurses, that bytes still
-decode as `ascii` with `replace`, and that the docstring which calls the order load bearing is still
-there. It pins shape and comment, not new behaviour: this wave adds no reachable byte source, so the
-rule's job is to fail the reorder that would one day print `b'x'` on the single ASCII reply line, which
-is probe n11 of that log.
+视口过去每帧要付出的成本，这个关键字省下了其中的 98.7%（56.03 ms 中的 55.30
+ms）；省下的 54.50 ms -- 占 97.3% -- 花在统计遍历，而不是回读本身。GPU 一侧没有
+变化：`submit_ms` 就是 `renderer.render()`，两条路径都是 0.14 到 0.25 ms，和
+dev2 渲染器备忘录从设备一侧得出的结论相同。这些毫秒是一份报告，不是一道门禁；裁
+定 10.32 规定自测只能给结构设门禁，三道结构门禁用的计数来自一个活的探针（未测量
+的帧上 `_frame_stats` 调用零次、每帧至多一次回读提交、无证据帧内部没有整帧 numpy
+入口点）。十二次蓄意破坏 -- 强行打开回读、声称这个键恒为真、在里面塞一个 `0`、
+上报零值的 `readback_ms`、重新测量附加绘制、绘制两次、把一个 `np.median` 内联进
+`render()`、把默认值翻成关闭、让 `render` 动词选择退出、为一张 png 重开统计、重
+排 `_json_safe`、对未索取的帧运行统计 -- 每一次都在 cache/tmp/p16_negprobe.txt
+中按名字使 `FrameEvidenceGateTest` 的至少一条规则报失败；恢复那个文件后这个类重
+新全部通过，且已核验那个文件字节完全相同。桩渲染器看到的空会话计数在
+cache/tmp/p16_probe.txt。
 
-Not yet wired, and not this file's to wire: `atreeviewer/ui/facade.py` and the viewport tab belong
-to dev3, and the live window only gets the second row of that table once dev3's pump call names
-`pixel_evidence=False`. Until then the interactive path still asks for evidence and pays the first
-row. The UI keeps the bitmap delivery route: the viewport tab reads the frame back and blits it
-itself, which is what keeps a presented frame capturable for the pixel assertions and the CLI
-screenshot contract, so the saving here is the statistics pass, not the blit.
+这个类的第七条规则不是帧门禁：
+`test_json_safe_keeps_the_branch_order_the_reply_line_depends_on` 锁定每条应答行
+都要过的净化器 -- 收窄类型的顺序不能变、每个容器分支仍然递归、bytes 仍以 `ascii`
+加 `replace` 解码，还有说明这个顺序承重的那条 docstring 仍在原处。这条规则锁定
+的是形状与注释，不是新行为：这一波没有新增可达的字节来源，这条规则只负责让某种重
+排失败 -- 有天会在唯一那条 ASCII 应答行上打印 `b'x'` 的重排，对应的就是那份日志
+里的探针 n11。
 
-### What the HUD reports now
+`pixel_evidence=False` 这条路尚未接线，接线也不归本文件管：
+`atreeviewer/ui/facade.py` 与视口标签页属于 dev3，dev3 的 pump 调用写明
+`pixel_evidence=False` 之后，实时窗口才拿得到那张表的第二行。在此之前，交互路径
+照旧索取证据，付出第一行的代价。UI 保留位图交付路径：视口标签页自己回读帧、自己
+blit，呈现出来的画面才能供像素断言与 CLI 截图契约抓取，所以这里省下的是统计遍
+历，不是 blit。
 
-`stats.metrics.last_render_ms`, `HeadlessController.last_frame_ms()`
-(`atreeviewer/cli/controller.py:4241`) and the reply's own `ms` used to be one short clock: the
-baseline started its timer immediately before `renderer.render()` and stopped it immediately after
-(`7471529`, `controller.py:1980`, `1985` and `1988`), so the number was the CPU wall clock of the submit
-alone
--- 0.14 to 0.25 ms on a warm device, agreeing with the renderer's own `gpu_ms` to a hundredth -- and
-`render_items()`, the pixel download and the whole statistics pass fell outside it. `last_render_ms`
-then took `max()` of that and the renderer's figure. That is why a HUD reading "0.2 ms" sat over a
-window that moved at a walk: the reading was true of the draw call and false of the frame.
+### HUD 现在报告什么
 
-All three now carry one number: the end to end wall clock of the frame this controller produced, timed
-from the moment the frame is asked for (`controller.py:3453`, `:3490`).
-`tests/test_cli_end_to_end.py:test_frame_surface_reports_measured_numbers` (assert `:3776`) still pins
-`last_frame_ms() == payload["ms"]`, so the HUD and the
-wire cannot drift apart, and `test_cli_empty_session.py:707` still pins it above zero for a presented
-frame.
+`stats.metrics.last_render_ms`、`HeadlessController.last_frame_ms()`
+（`atreeviewer/cli/controller.py:4241`）和应答自身的 `ms`，过去共用一个很短的时
+钟：基线在 `renderer.render()` 的前一刻起表，后一刻立即停表（`7471529`、
+`controller.py:1980`、`1985` 与 `1988`），所以那个数字量到的只是提交这一段的 CPU
+实际耗时 -- 热设备上 0.14 到 0.25 ms，与渲染器自报的 `gpu_ms` 吻合到百分之一 --
+而 `render_items()`、像素回读和整个统计遍历都落在表外。 `last_render_ms` 随后取
+这个值与渲染器数字两者的 `max()`。所以 HUD 显示“0.2 ms”，窗口却挪动如爬行：这个
+读数说的是绘制调用，不是整帧。
 
-Included in that number:
+三者现在承载同一个数字：本控制器产出这一帧的端到端实际耗时，从调用方索取这一帧的
+那一刻起表（`controller.py:3453`、`:3490`）。
+`tests/test_cli_end_to_end.py:test_frame_surface_reports_measured_numbers`（断言
+`:3776`）仍然锁定 `last_frame_ms() == payload["ms"]`，于是 HUD 与 wire 无法各自
+漂移；`test_cli_empty_session.py:707` 仍然锁定：帧一经呈现，这个数字就大于零。
 
-- `render_items()`: the visible set for the current selection, its representation and geometry lookups and the
-  transform each item carries;
-- the renderer resize and target attach/detach bookkeeping, and `set_camera`;
-- `renderer.render()` itself, still broken out on its own as `submit_ms` (this controller's wall clock
-  around that call, which is what `ms` used to be in full) and as `gpu_ms` (the renderer's own figure for
-  it, the number the HUD used to show); on the frames measured above the two agree to within 0.02 ms,
-  which is the point -- the draw is not where the frame goes;
-- on a measured frame only, the pixel download (`readback_ms`) and the statistics pass
-  (`stats_ms`), each timed separately so a reader can see which stage the frame spent.
+这个数字包含：
 
-Excluded, by ownership rather than by oversight:
+- `render_items()`：当前选区的可见集合、对应的表示与几何查找，还有每一项携带的变
+  换；
+- 渲染器的尺寸调整、目标附着/剥离记账，还有 `set_camera`；
+- `renderer.render()` 本身，这次调用仍单独拆出 `submit_ms`（本控制器围绕这次调用
+  测得的实际耗时，即 `ms` 过去的全部内容）与 `gpu_ms`（渲染器自报的数字，HUD 过
+  去显示的那个）；在上面测过的那些帧上，两者相差不超过 0.02 ms -- 这正是要点：一
+  帧的时间不花在绘制上；
+- 只有实测帧才做的像素回读（`readback_ms`）与统计遍历（`stats_ms`），两者各自单
+  独计时，让读者看出这一帧花在了哪个阶段。
 
-- the Qt paint and the bitmap blit the ui layer does *after* this returns, and the readback that
-  call performs -- `atreeviewer/ui/viewport_tab.py` is dev3's, and it owns the presented frame;
-- the transport: reading the command, building the reply envelope and writing the JSON line
-  (`atreeviewer/cli/protocol.py`), which is why the envelope's outer `ms` is a different, larger
-  clock than the frame's;
-- anything the window server does after the blit.
+排除在外的是归属，不是疏漏：
 
-So the HUD number is "what this controller needed to produce one frame", not "what the screen
-showed per frame". A frame Qt repaints without asking the controller never enters it, and a frame
-this controller draws without a window is still measured in full. Note that
-`stats.metrics.last_frame_ms` is a different key from the facade method of the same name: the metrics
-field is the renderer's own reading, carried through `ViewerRenderer.stats()` from dev2's side, which
-is why it tracks `gpu_ms` rather than `ms`; the facade's `last_frame_ms()` and
-`metrics.last_render_ms` are the controller's end to end number. The line format of the HUD
-readout is unchanged; only its value moved, and the `05` acceptance state still asserts it is
-non-zero rather than a particular size. As with every other figure here, a frame time is stated
-with the load witness of the run that measured it.
+- ui 层的 Qt 绘制和位图 blit 都发生在本函数返回*之后*，再加上那次调用做的那次回
+  读 -- `atreeviewer/ui/viewport_tab.py` 属于 dev3，呈现帧归它负责；
+- 传输层：读命令、组装应答的外层结构、写出 JSON 行
+  （`atreeviewer/cli/protocol.py`）。外层结构中的 `ms` 因此是另一张更大的计时
+  表，不是帧时钟；
+- 窗口服务器在 blit 之后做的任何事。
 
-Two consequences a reader of this page has to hold at once. The reply transcripts quoted further up
-are transcripts of the runs they cite, recorded before the clock moved, so their `ms` still shows the
-old submit-only width and sits equal to `gpu_ms`; a frame drawn on this tree answers with the wider
-number instead [cache/tmp/p16_probe2.txt]. And `docs/CONTRACT.md:515`, the bullet in dev3's section 5
-that says the overlay shows `last_frame_ms`, "which is CPU wall clock around submit", was true of the
-controller when it was written and is not true of it now -- ruling 10.32 is what moved the clock, the
-contract is not dev4's to edit in this wave, and the sentence is flagged here rather than quietly
-re-based.
+所以 HUD 的数字是“本控制器产出帧所需的时间”，不是“屏幕每帧显示了什么”。Qt 未经控
+制器请求就自行重绘的一帧，永远进不了这张表；本控制器无窗口绘制的一帧，则照样完整
+测量。注意 `stats.metrics.last_frame_ms` 与同名的门面方法是两个不同的键：
+metrics 字段是渲染器自己的读数，经 `ViewerRenderer.stats()` 从 dev2 一侧带过来，
+这就是它跟随 `gpu_ms` 而非 `ms` 的原因；门面的 `last_frame_ms()` 和
+`metrics.last_render_ms` 才是控制器的端到端数字。HUD 读数的行格式没变，变的只是
+数值；`05` 验收状态仍然断言它非零，而不是断言某个特定的大小。和这里其他每一个数
+字一样，帧时间也会附上负载见证读数，读数出自测出它的那次运行。
 
-## Self test
+读本页时要同时记住两个推论。上文引用的那些应答记录，属于它们所描述的那几次运行，
+是在计时口径改动之前录下的，所以 `ms` 显示的仍是旧的仅提交宽度，且与 `gpu_ms` 相
+等；而在当前代码库上绘制一帧，应答数字会更宽 [cache/tmp/p16_probe2.txt]。另一个
+推论涉及 `docs/CONTRACT.md:515`：dev3 第 5 节说叠加层显示 `last_frame_ms`、“它是
+围绕提交测得的 CPU 实际耗时” -- 这句话写下时对本控制器还成立，如今已不再成立。改
+动这张表的是裁定 10.32，契约这一波不归 dev4 编辑，所以这里把这句话标出来，而不是
+悄悄改写基准。
+## 自测
 
 ```
 python -m tests.selftest [--suite NAME] [--budget SECONDS] [--full] [--quick]
@@ -760,125 +717,121 @@ python -m tests.selftest [--suite NAME] [--budget SECONDS] [--full] [--quick]
                          [--json PATH]
 ```
 
-One command runs everything: synthetic asset generation, the container format
-suite, the cross process CLI suite, the static repository checks, the sibling
-suites present in the checkout and the end to end JSON demo. Output is a per item
-timing table, a per suite summary, the subsystem table (which member the default
-path really uses), the contract members still owed by each owner and the blocked
-assertion list, plus the total against the default 50 second budget of contract 10.8
-(60 s hard cap, `--budget` raises only the guard) and the tier block that says which cases
-this run did not measure. Above its first case the run also prints the machine condition its seconds
-are being measured under -- the start load witness of contract 10.30 -- and after its last suite it prints
-the second reading contract 10.31 asked for, labelled `(when the run ended)` or `(when the guard stopped the
-run)`, plus the pair line that says whether the machine stayed, got busier or got quieter; the tier block
-repeats both numbers beside every recorded one, and a run that could not measure either side records no tier
-and says which side is missing. `--full` asks for a 120 s guard of its own by default, because it
-runs cases the delivered tier leaves out rather than the same cases slower.
+一条命令跑完全部内容：合成资产生成、容器格式套件、跨进程 CLI 套件、仓库静态检
+查、检出的同级套件，还有端到端 JSON 演示。输出包括逐项计时表、逐套件汇总、子系统
+表（默认路径实际选用哪个成员）、每个归属方还缺的契约成员、阻塞断言清单；另附一个
+总计，对照契约 10.8 默认的 50 秒预算（硬上限 60 s，`--budget` 只能上调超时阈
+值），还有一个档位块，说明本次没测哪些用例。在第一个用例上方，运行还会打印这些秒
+数是在什么机器条件下测得的 -- 契约 10.30 的起始负载见证读数 -- 并在最后一个套件
+之后打印契约 10.31 要求的第二个读数，标注为 `(when the run ended)` 或
+`(when the guard stopped the run)`，再配一条配对行，说明机器是保持原状、变忙还是
+变闲；档位块在每个记档数字旁重复这两个读数，两侧都没测到的运行则不记录档位，并说
+明缺的是哪一侧。`--full` 默认自带 120 s 超时阈值，因为它跑的是交付档位省掉的用
+例，而不是同一批用例跑得更慢。
 
-Exit codes:
+退出码：
 
-| code | meaning |
+| 退出码 | 含义 |
 |------|---------|
-| 0 | green, and the shipped assets were really read |
-| 1 | an item failed or errored |
-| 2 | the harness or the command line broke |
-| 3 | the wall clock budget was exceeded |
-| 4 | no shipped asset evidence: a tier is missing, or an item that reads one was skipped |
+| 0 | 全部通过，且确实读到了随包资产 |
+| 1 | 有项目失败或报错 |
+| 2 | 测试框架或命令行本身出错 |
+| 3 | 超出实际耗时预算 |
+| 4 | 没有随包资产的证据：某个档位缺失，或有读取它的用例跳过了 |
 
-Code 4 exists because a run that never opened a real asset proves far less than one
-that did, and the CLI degrades to a synthetic-only tier when `assets/yoshino_cherry_01`
-is not checked out: without this rule that run reported green. The gate reads two
-things, both from this very run: whether tiers A, B, C and D are on disk under the
-resolved assets directory, and whether any item was skipped with a note saying an
-asset was absent or suppressed. The assertions that go away are the real asset ones:
-`RealAssetTest` (channel availability, tier counts, stats, materials, pixels),
-`FallbackParityTest` (oracle parity on a real container), `GuiLinkageTest` (the
-live offscreen window over asset D, which is where the reader, the worker thread and the
-canvas teardown meet), `test_render_debug`'s
-`RealAssetOverlayTest` and, until it was retired, `test_ui_app`'s `TestRealAssetLaunch`.
-`--quick` (or
-`ATREEVIEWER_SKIP_ASSETS=1`) is the only way to accept their absence and still be
-green, and the run says so out loud. `--assets-check` prints just that verdict and
-returns its code, which is what the negative test in
-`tests/test_cli_end_to_end.AssetGateTest` drives with an empty `ATREEVIEWER_ASSETS`.
+之所以设退出码 4，是因为一次从未打开真实资产的运行，能证明的东西远少于真正打开过
+的运行；而 `assets/yoshino_cherry_01` 没有检出时，CLI 会退化到仅合成的档位：没有
+这条规则，那次运行就会直接报通过。这道门禁读两样东西，都取自本次运行本身：一是
+A、B、C 与 D 四个档位是否就在解析出的资产目录下的磁盘上，二是有没有项目跳过，且
+附注了某个资产缺失或被抑制。消失的都是真实资产那一组的断言：`RealAssetTest` （通
+道可用性、档位计数、stats、材质、像素）、`FallbackParityTest`（真实容器上与独立
+判定基准的一致性）、`GuiLinkageTest`（跑在资产 D 上的实时离屏窗口，读取器、工作
+线程与画布拆除这几条路径都在这里走一遍）、`test_render_debug` 的
+`RealAssetOverlayTest`，还有 `test_ui_app` 的 `TestRealAssetLaunch`（一直跑到退
+役前）。要接受这些用例缺席并保持全部通过，唯一的办法是 `--quick`（或
+`ATREEVIEWER_SKIP_ASSETS=1`），运行会明确说出这一点。`--assets-check` 只打印这个
+判定并返回对应退出码；`tests/test_cli_end_to_end.AssetGateTest` 里的反向测试，正
+是在 `ATREEVIEWER_ASSETS` 为空的情况下驱动它。
 
-Exit code 4 is a belt-and-braces gate rather than the ordinary symptom of a missing
-asset: `AssetGateTest.test_missing_shipped_assets_are_not_green` reaches it by running
-`python tests/selftest.py --assets-check` against an empty `ATREEVIEWER_ASSETS`,
-because in a normal full run the asset assertions fail or error first and the run
-exits 1, so nobody sees 4 unless the suites are green and the evidence is what is
-missing.
+退出码 4 是一道双保险式的门禁，不是资产缺失时的常见表现：
+`AssetGateTest.test_missing_shipped_assets_are_not_green` 在
+`ATREEVIEWER_ASSETS` 为空的情况下运行
+`python tests/selftest.py --assets-check`，就能得到它。正常完整运行时，资产断言
+会先失败或报错，运行以 1 退出，所以只有套件全部通过、缺的又正好是资产证据时，才
+会看到 4。
 
-Measured on dev/4 `40514a5`, fast forwarded onto main `9f178e9` and carrying the contract 10.30 load
-witness (`4a5ee27`) plus the contract 10.31 witness pair and cli trims, on CPython 3.13.11, an
-NVIDIA RTX 4060 Laptop GPU through Vulkan and
-offscreen Qt, with the four shipped assets present. **The delivered run is the default
-invocation**: that is the number contract 10.16 signs off on, and the other two tiers are
-the same suite with cases removed or added, never the same cases run weaker. Every seconds
-figure below now arrives with the machine condition that produced it, read from the witness
-pair that run printed, so a slow number on a busy desktop and a slow number in the tier are
-distinguishable without re-running anything; the subsection
-[The load witness](#the-load-witness) states what that number is and what it cannot say.
+实测的起点是 dev/4 `40514a5`，快进到 main `9f178e9`，带着契约 10.30 的负载见证读
+数（`4a5ee27`）与契约 10.31 的见证读数对和 cli 裁剪；运行环境是 CPython
+3.13.11、经 Vulkan 的 NVIDIA RTX 4060 Laptop GPU 与离屏 Qt，四个随包资产都在场。
+**交付的运行就是默认调用**：契约 10.16 签核的才是这组数字，另外两个档位只是同一
+个套件去掉或增加用例，绝不是同一批用例跑得更弱。下文每个秒数都连同产生它时的机器
+条件一起给出，取自那次运行打印的见证读数对，因此无需重跑任何东西，就能区分机器忙
+造成的慢数字与档位本身的慢数字；小节 [负载见证读数](#the-load-witness) 说明这个
+数字是什么、又不能说明什么。
 
-| invocation | items | wall clock | condition the seconds were measured under |
+| 调用 | 项目数 | 实际耗时 | 测得这些秒数时的机器条件 |
 |------------|-------|------------|-------------------------------------------|
-| `python -m tests.selftest` (delivered, phase 16 wave A) | 806 pass, 7 skip (0 blocked), 0 fail, 0 error | 41.60 s and exit 0, of the 45 s budget, which is the `2026-11-30T17:57:02Z` record this page's per-suite table and its wave A paragraphs quote. Four default-tier runs were taken on the wave A tree and one on the same tree with the baseline controller and static rules restored, and the paragraph under the phase 15 report lists all five as measured, not averaged [cache/tmp/p16_tier1.txt] [cache/tmp/p16_tier_after1.txt] [cache/tmp/p16_tier_after2.txt] [cache/tmp/p16_tier_final.txt] [cache/tmp/p16_tier_before1.txt] | The pair, start -> end, of the four delivered-tree runs: **41.60 s at 1.04x -> 1.52x**, 41.23 s at 1.03x -> 1.34x, 43.15 s at 1.07x -> 1.57x and 41.85 s at 1.90x -> 1.34x -- the last one's start sample above the 1.60 band, so its seconds describe a machine that got quieter while it ran, which is why the 41.60 s pair is the quoted one. The before side of the A/B read 42.38 s at 1.04x -> 1.37x on the same desktop with the `7471529` controller. All five inside the band at the start, none stopped by the guard, nothing else heavy on the desktop but the team's own tool calls |
-| `python -m tests.selftest` (delivered, phase 15) | 786 pass, 7 skip (0 blocked), 0 fail, 0 error | 41.26 s and exit 0, of the 45 s budget, which is the `2026-11-30T16:40:41Z` record the phase 15 page quotes and the history the row above replaces; ten default-tier runs were taken for that page and its paragraph reports all ten as measured, not averaged. The phase 14 record this row replaces was 775 pass / 0 fail / 0 error / 7 skip with 42.80 s recorded from six runs (two finished at 41.73 and 42.80 s, three stopped at 45.26, 45.86 and 46.46 s and one wide `--budget 180` probe finished at 156.40 s with 3 fail and 1 error, all four of them child-process cost cases in `test_cli_end_to_end`); that record took one witness sample per run and eleven fewer cases, so it stays history and is not this row's number. Contract 10.29 records four quiet runs of the pre-witness tree at 37.07 to 39.02 s and contract 10.30 records the leader's loaded run of it at 45.77 s | The pair, start -> end, printed by the runs it describes: **41.26 s at 1.19x -> 1.02x**, 41.42 s at 1.07x -> 1.03x, 42.52 s at 1.08x -> 1.76x, 43.56 s at 1.03x -> 1.02x, 43.74 s at 1.04x -> 1.03x and the 46.39 s stop at 1.32x -> 1.67x. Every start reading is inside the 1.60 quiet band (1.03x to 1.32x); four end readings agree with their start (1.02x to 1.03x) and two cross the band after a quiet start, 1.76x on a run that finished and 1.67x on the run the guard stopped -- which is the phase 14 hole of [The load witness](#the-load-witness) closing in the run's own output rather than in a model of the machine. The four before-tree runs read 1.03x, 1.04x, 1.19x and 1.41x at the start and recorded no end sample at all, because that code took none. Same desktop as phase 14, the team's own tool calls running and nothing else heavy; contract 10.30's six-competitor 1.75x and sixteen-competitor 6.22x probes stay in that subsection as the loaded reference points, together with the 51.03x/58.55x reading this phase caught by accident |
-| `python -m tests.selftest --quick` | 768 pass, 13 skip (0 blocked), 0 fail, 0 error | 33.07 s recorded, exit 0, of the 45 s budget, the `2026-11-30T16:41:55Z` row. The shipped assets are absent by construction here and the run says so, which is what exit 4 would be for on a run that did not opt out | start 1.45x, end 1.06x, both inside the 1.60 quiet band, median 1.809/1.915 ms, same desktop as the runs above |
-| `python -m tests.selftest --full` | 793 pass, 0 skip (0 blocked), 0 fail, 0 error | 62.95 s recorded, exit 0, of the 120 s budget, the `2026-11-30T16:43:01Z` row | start 1.51x, end 1.02x, both inside the 1.60 quiet band, median 1.776/1.748 ms, same desktop |
+| `python -m tests.selftest`（交付版，phase 16 wave A） | 806 通过，7 跳过（0 阻塞），0 失败，0 报错 | 41.60 s，退出码 0，在 45 s 预算之内，就是本页逐套件表与 wave A 各段引用的那条 `2026-11-30T17:57:02Z` 记录。wave A worktree 上取了四次默认档位运行，另一次是在同一个代码库里把基线控制器与静态规则恢复原样之后取得的；phase 15 报告之下的那段把五次全部列为实测，而非平均 [cache/tmp/p16_tier1.txt] [cache/tmp/p16_tier_after1.txt] [cache/tmp/p16_tier_after2.txt] [cache/tmp/p16_tier_final.txt] [cache/tmp/p16_tier_before1.txt] | 四次交付版代码库运行的配对，起始 -> 结束：**41.60 s 处于 1.04x -> 1.52x**、41.23 s 处于 1.03x -> 1.34x、43.15 s 处于 1.07x -> 1.57x、41.85 s 处于 1.90x -> 1.34x -- 最后一次的起始样本高于 1.60 安静区间的上限，它记录的是一台在运行期间逐渐变闲的机器，这正是引用 41.60 s 那一对的原因。A/B 里改动前的一侧在同一桌面上用 `7471529` 控制器测得 42.38 s，处于 1.04x -> 1.37x。五次的起始读数都在区间内，没有一次撞上超时阈值；桌面上除了团队自己的工具调用之外没有别的重负载 |
+| `python -m tests.selftest`（交付版，phase 15） | 786 通过，7 跳过（0 阻塞），0 失败，0 报错 | 41.26 s，退出码 0，在 45 s 预算之内，就是 phase 15 那一页引用的那条 `2026-11-30T16:40:41Z` 记录，它已被上一行取代为历史；那一页取了十次默认档位运行，并把十次全部按实测报告，而非平均。这一行取代掉的 phase 14 记录是 775 通过 / 0 失败 / 0 报错 / 7 跳过，42.80 s 出自六次运行（两次完成于 41.73 与 42.80 s，三次停在 45.26、45.86 与 46.46 s，另有一次放宽到 `--budget 180` 的探测完成于 156.40 s，带 3 失败与 1 报错，这四例都是 `test_cli_end_to_end` 中的子进程开销用例）；那份记录每次运行只取一个见证读数，还少十一个用例，所以仍是历史，不是这一行的数字。契约 10.29 记下的是引入见证读数之前那个代码库上的四次安静运行，用时 37.07 到 39.02 s，契约 10.30 记下负责人在负载下对它的一次运行用时 45.77 s | 这一行描述的那些运行打印的配对，起始 -> 结束：**41.26 s 处于 1.19x -> 1.02x**、41.42 s 处于 1.07x -> 1.03x、42.52 s 处于 1.08x -> 1.76x、43.56 s 处于 1.03x -> 1.02x、43.74 s 处于 1.04x -> 1.03x，外加 46.39 s 那次拦下处于 1.32x -> 1.67x。每个起始读数都在 1.60 安静区间内（1.03x 到 1.32x）；四个结束读数与各自的起始一致（1.02x 到 1.03x），另有两次在安静的起始之后越过了区间上限 -- 一次来自完成运行的 1.76x，一次来自撞上超时阈值的 1.67x。phase 14 在 [负载见证读数](#the-load-witness) 一节留下的缺口，正是靠运行自身的输出补上的，而不是靠某个机器负载模型。之前那个代码库上的四次运行，起始测得 1.03x、1.04x、1.19x 与 1.41x；那份代码不取结束样本，所以完全没记录结束读数。桌面与 phase 14 相同，团队自己的工具调用在跑，没有别的重负载；契约 10.30 用六个竞争进程测到的 1.75x 与用十六个竞争进程测到的 6.22x 探测，连同本阶段偶然抓到的 51.03x/58.55x 读数，一起留在这一小节作负载参考点 |
+| `python -m tests.selftest --quick` | 768 通过，13 跳过（0 阻塞），0 失败，0 报错 | 记录到 33.07 s，退出码 0，在 45 s 预算之内，就是 `2026-11-30T16:41:55Z` 那一行。这一档本来就不加载随包资产，运行也这么说明 -- 一次没有选择跳过资产的运行遇到这种缺失，正归退出码 4 管 | 起始 1.45x，结束 1.06x，两者都在 1.60 安静区间内，中位数 1.809/1.915 ms，与上面的运行同一桌面 |
+| `python -m tests.selftest --full` | 793 通过，0 跳过（0 阻塞），0 失败，0 报错 | 记录到 62.95 s，退出码 0，在 120 s 预算之内，就是 `2026-11-30T16:43:01Z` 那一行 | 起始 1.51x，结束 1.02x，两者都在 1.60 安静区间内，中位数 1.776/1.748 ms，同一桌面 |
 
-The phase 15 batch took ten default-tier runs for this page and they are reported as measured, not averaged. The six
-on the delivered tree are 41.26, 41.42, 42.52, 43.56 and 43.74 s, each printing 786 pass / 0 fail /
-0 error / 7 skip (0 blocked) and exiting 0, and one 46.39 s run stopped at the 45 s guard, printing `the
-budget was exceeded, this run fails` with `tiers: default not recorded` and exiting 3 with no case
-failed. The four on the `9f178e9` tree this branch was cut from -- the before side of the cli trim, taken
-with the same driver and the same shipped guard -- are 44.23 and 45.00 s finished (775 pass, exit 0) and
-45.36 and 47.29 s stopped (exit 3; the 45.36 s one measured all 775 cases before the clock ran out). No
-case failed or errored in any of the ten. The recorded run that batch's table quoted is the 41.26 s one,
-named by its `2026-11-30T16:40:41Z` ledger timestamp; on the wave A tree the ledger's `default` entry is
-the `2026-11-30T17:57:02Z` run, and that is the record this page's per-suite table quotes. The ledger order across the batches is worth
-stating because it is the mechanic the block below documents: a stop drops the tier, so the 46.39 s stop
-printed `default  unmeasured (no recorded run of this tier in .../tier_ledger.json)` until the 41.42 s run
-put a record back, and the last writer wins -- both before-tree runs recorded their own 44.23 and 45.00 s
-rows between the two batches, and the final finishing run of the delivered tree is what the file holds
-now. dev4's local ledger was rebuilt during this phase rather than carried over, so every row in it is
-one this phase ran. The case count moved from the 775 this page last recorded because of eleven cases
-dev4 added for contract 10.31: two more `LoadWitnessTest` cases in `tests/test_cli_end_to_end.py` (nine
-now), five more `LoadWitnessWiringTest` rules in `tests/test_static_rules.py` (ten) and a four-rule
-`Phase15CostRuleTest`. Their measured cost is negative: the witness class fell from 495.5, 530.1 and
-543.2 ms of case time over seven cases on the before tree to 145.0, 149.3, 153.5, 156.2 and 158.9 ms over
-nine cases on the delivered one (153.5 ms in the recorded run), because it now samples the
-machine twice in `setUpClass` instead of once per case. The nine new static rules cost 52.6 ms of case time
-in the recorded run, which sits inside the spread the same suite already showed on the before tree (472.9,
-473.9 and 555.3 ms of suite timer against 416.1, 423.5, 559.1, 583.1 and 636.5 ms here), so this page claims
-no static-suite saving: the static group reads 2.54 to 3.09 s across the five finished delivered runs
-against its 3 s slice and went over it in the 43.74 s run (3.09 s), the same way the before tree's 44.23 s
-run went over it at 3.40 s. Section by section, the trims are
-itemised against their own timers below.
+phase 15 那一批为本页取了十次默认档位运行，十次全部按实测报告，而非平均。交付版
+代码库上的六次是 41.26、41.42、42.52、43.56 与 43.74 s，每次都打印 786 通过 / 0
+失败 / 0 报错 / 7 跳过（0 阻塞），并以 0 退出；另有一次 46.39 s 的运行停在 45 s
+超时阈值上，打印 `the budget was exceeded, this run fails`，带
+`tiers: default not recorded`，以 3 退出，且没有任何用例失败。本分支就是从
+`9f178e9` 这个提交切出来的；这个代码库上的四次 -- cli 裁剪之前的那一侧，用同一个
+驱动与同一套随包的超时阈值取得 -- 有两次完成于 44.23 与 45.00 s（775 通过，退出
+码 0），两次停在 45.36 与 47.29 s（退出码 3；45.36 s 那次在预算耗尽前测完了全部
+775 个用例）。十次运行中没有任何用例失败或报错。那一批的表格引用的记档运行是
+41.26 s 那次，它的记录表时间戳是 `2026-11-30T16:40:41Z`；wave A 代码库的记录表里
+`default` 条目是 `2026-11-30T17:57:02Z` 那次运行，本页逐套件表引用的正是这条记
+录。记录表在批次之间的先后顺序值得说一句，因为它正是下面那个块记录的机制：一次超
+时拦下会把档位从记录表里丢掉，所以 46.39 s 那次拦下打印了
+`default  unmeasured (no recorded run of this tier in .../tier_ledger.json)`，直
+到 41.42 s 那次运行写回一条记录，而最后写入者获胜 -- 之前那个代码库上的两次运行
+在两个批次之间各自记下自己的 44.23 与 45.00 s 行，交付版代码库里最后完成的那次运
+行，就是这个文件现在保存的内容。dev4 的本地记录表是本阶段重建的，不是沿用下来
+的，所以其中每一行都出自本阶段。用例数相对本页上次记录的 775 有变动，是因为 dev4
+为契约 10.31 新增了十一个用例：`tests/test_cli_end_to_end.py` 里多出的两个
+`LoadWitnessTest` 用例（现为九个）、`tests/test_static_rules.py` 里多出的五条
+`LoadWitnessWiringTest` 规则（十条），外加一个带四条规则的
+`Phase15CostRuleTest`。这十一个用例的实测成本是负的：见证读数类用例的耗时从之前
+代码库上七个用例的 495.5、530.1 与 543.2 ms，降到交付版代码库上九个用例的
+145.0、149.3、153.5、156.2 与 158.9 ms（记档那次为 153.5 ms），因为它现在在
+`setUpClass` 里对机器采样两次，而不是每个用例各采一次。九条新静态规则在记档那次
+运行中花掉 52.6 ms 用例时间，这仍在同一套件于之前那个代码库上本来就有的波动范围
+内（之前是 472.9、473.9 与 555.3 ms 的套件计时，这里是 416.1、423.5、559.1、
+583.1 与 636.5 ms），所以本页不声称静态套件有任何节省：静态组在五次完成的交付运
+行中测得 2.54 到 3.09 s，而它的配额是 3 s；它在 43.74 s 那次运行中超出（3.09
+s），就像之前那个代码库上 44.23 s 那次运行超出到 3.40 s 一样。下面按小节逐条列出
+各项裁剪，并对照各自的计时。
 
-Phase 16 wave A takes five more default-tier runs on this branch, reported the same way and not
-averaged. Four are the delivered tree: 41.23 s (pair 1.03x -> 1.34x), 41.85 s (1.90x -> 1.34x, the one
-run whose start sample was above the band, so its seconds describe a machine that got quieter while it
-ran), 43.15 s (1.07x -> 1.57x) and the recorded 41.60 s (1.04x -> 1.52x); every one printed `806 pass,
-0 fail, 0 error, 7 skip (0 blocked)` and exited 0, and none stopped at the guard
-[cache/tmp/p16_tier1.txt] [cache/tmp/p16_tier_after1.txt] [cache/tmp/p16_tier_after2.txt]
-[cache/tmp/p16_tier_final.txt]. The fifth is the A/B: the same tree with `atreeviewer/cli/controller.py`
-and `tests/test_static_rules.py` checked back out at `7471529`, printing `799 pass, 0 fail, 0 error,
-7 skip in 42.38s` at 1.04x -> 1.37x [cache/tmp/p16_tier_before1.txt]. The case count therefore moved
-786 -> 799 -> 806 on this page, and both steps are attributable: the thirteen are dev1's
-`test_core_format` 129 to 139 and dev3's `test_ui_app` 75 to 78 carried in from the merged baseline
-`7471529`, and the seven are `FrameEvidenceGateTest`. Those seven cost 5 ms of suite timer between the
-two sides of the A/B (566 ms against 571 ms, 46 rules against 53), which is inside the spread this
-paragraph already reports for that suite, so this page claims no static cost either way. What wave A
-changed about the seconds is the per-frame number in [Pixel evidence on demand](#pixel-evidence-on-demand),
-not the tier: the four delivered runs span 41.23 to 43.15 s against the baseline run's 42.38 s, which is
-the same spread the phase 15 batch showed across its own five finished runs.
+Phase 16 wave A 在本分支上又取了五次默认档位的运行，报告照旧用实测值、不做平均。
+四次来自交付版代码库：41.23 s（配对 1.03x -> 1.34x）、41.85 s（1.90x ->
+1.34x）、43.15 s（1.07x -> 1.57x），外加记档的 41.60 s（1.04x -> 1.52x）。41.85
+s 那次是唯一一次起始样本高出安静区间的，它报的秒数对应的是一台在运行途中逐渐变闲
+的机器。每一次都打印 `806 pass, 0 fail, 0 error, 7 skip (0 blocked)` 并以 0 退
+出，没有一次撞上超时阈值 [cache/tmp/p16_tier1.txt]
+[cache/tmp/p16_tier_after1.txt] [cache/tmp/p16_tier_after2.txt]
+[cache/tmp/p16_tier_final.txt]。第五次是 A/B：同一个代码库，把
+`atreeviewer/cli/controller.py` 与 `tests/test_static_rules.py` 重新检出回
+`7471529`，在 1.04x -> 1.37x 下打印
+`799 pass, 0 fail, 0 error, 7 skip in 42.38s` [cache/tmp/p16_tier_before1.txt]。
+于是用例数在本页上从 786 -> 799 -> 806 变动，两级增长都能归因：多出的十三个来自
+dev1 的 `test_core_format`（129 到 139）和 dev3 的 `test_ui_app`（75 到 78），都
+是合并后的基线 `7471529` 带进来的；另外七个是 `FrameEvidenceGateTest`。这七个在
+A/B 两侧之间只多花 5 ms 套件计时（566 ms 对 571 ms，46 条规则对 53 条），差值就
+在本段已为该套件报过的波动范围内，所以本页不声称任何一侧存在静态成本。wave A 真
+正改变秒数的地方是 [按需索取像素证据 ](#pixel-evidence-on-demand)，不是档位：四
+次交付运行横跨 41.23 到 43.15 s，基线运行是 42.38 s，这个跨度正是 phase 15 那批
+五次完成运行本来就出现过的同一波动范围。
 
-The clock did not reproduce the quiet figure of contract 10.29, and this page states the
-condition rather than arguing about it: the five finished runs of the delivered tree read 1.03x to 1.19x
-at the start, inside the 1.60 quiet band, on a desktop with the team's own tool calls running. One run
-stopped at the guard, and that stop is the case contract 10.31 exists for -- it is printed in full, from
-`cache/tmp/p15_tier_after2.txt`:
+这一轮计时没有复现契约 10.29 在安静机器上测到的数字，本页只陈述条件、不与之争
+辩：交付版代码库上五次完成的运行，起始读数都在 1.03x 到 1.19x，处在 1.60 安静区
+间之内，桌面上是团队自己的工具调用在跑。有一次运行撞上超时阈值，而那次拦下正是契
+约 10.31 要解决的情况 -- 完整输出如下，取自 `cache/tmp/p15_tier_after2.txt`：
 
 ```
   load witness (at the start of the run, before the first case) 1.32x stall (cpu ratio 0.93x, 40 bursts of 20000 iters, median 2.122 ms worst 2.811 ms, wall 87.1 ms against cpu 93.8 ms) -- inside the 1.60 quiet band
@@ -893,58 +846,63 @@ stopped at the guard, and that stop is the case contract 10.31 exists for -- it 
     load witness pair: start (1.32x stall, 40 bursts, median 2.122 ms, cpu ratio 0.93x), end (1.67x stall, 40 bursts, median 1.981 ms, cpu ratio 1.11x) -- the start sample was inside the 1.60 band and the end sample was above it, so this machine got busier while the run was going
 ```
 
-The same run on the phase 14 tree could only have said `1.04x stall -- inside the 1.60 quiet band` above
-its own stop and left the contradiction unexplained, which is the finding contract 10.30 recorded as its
-measured limit. Two of the four before-tree runs stopped as well, the 47.29 s stop at a `1.19x stall`
-start reading and the 45.36 s stop -- all 775 cases measured, the clock running out after the last suite
--- at a `1.03x stall` one, and neither printed an end sample because that code took none. What did not
-change is the meaning of the stop: exit 3, no
-tier recorded, `TOTAL 4 pass` -- a guard stop loses `run_suites`' per-suite results and only the four
-`steps` rows survive into the item table, the same behaviour the phase 13 record above explains. The
-contract 10.30 loaded references stay where they were measured: the 45.86 s stop at 1.75x, taken with six
-short-lived CPU competitors dev4 started and killed for the probe
-(`load witness 1.75x stall (cpu ratio 0.93x, 40 bursts of 20000 iters, median 1.728 ms worst 3.022 ms,
-wall 72.4 ms against cpu 78.1 ms) -- above the 1.60 quiet band, this run's seconds describe a loaded
-machine`, guard fired in `test_ui_app`), the 156.40 s run at 6.22x with sixteen of them, which lost four
-child-process cases (`GuiLinkageTest.test_offscreen_window_starts_loads_and_closes`
-to an 18 s `subprocess.TimeoutExpired`, `GuiLinkageTest.test_exit_after_bounds_the_live_shell` and
-`GuiLinkageTest.test_present_application_shell_starts_and_closes` to the same child window, and
-`RealAssetTest.test_drawn_real_nodes_render` on `14878.22 not less than 8000.0` of frame
-cost), and the two single-sample quiet stops at 45.26 s (1.07x) and 46.46 s (1.04x) that produced the
-finding this phase closed. Those four logs are phase 14's and are labelled as such wherever they are
-quoted, because none of them carries an end sample. 10.28 is the contract that calls the timing gates a
-contention property, and the four lost cases are contention named as contention rather than absorbed as a
-threshold. The static pair
-reads 2.54 s in the recorded run and 3.88 s in the six-competitor one against its 3 s allocation, so
-the band's own threshold moves with the machine too. What phase 8 dispatched to dev3 is paid: the two cases that asserted the status line an empty
-session used to print instead of the frame it now draws --
-`TestRealAssetLaunch.test_an_untouched_window_reads_as_an_empty_session` and
-`TestCanvasLifetimeProbe.test_offscreen_launch_with_canvas_exits_clean` -- assert the presented
-gradient frame and pin single settled values, which is the posture contract 10.24 states. The dead
-tolerance branch contract 10.23 named is gone the way that ruling asks: the three rules moved into
-a pure `_exit_noise_findings` helper that `TestExitNoiseClassifier` feeds with child output on
-purpose, so the filter that only ever ran when the rendercanvas exit race happened now runs on every
-tier, and the `self.probe_ok` line that turned tolerated noise into three errors in one of two runs
-of the same commit no longer exists. `TestProcessExitCodes.test_the_forwarded_switches_build_the_window_they_describe`
-is the one ui case with a timeout history (`'running' != 'ready'` in one `--quick` run and in one
-`--full` run that shared the machine with a second suite during phase 8); it passed in all five finished
-default runs of the delivered tree, in the `--quick` run and in the `--full` run taken for this page, and
-both guard stops that got as far as the ui suites ran the whole suite green on the way to the cut: the
-before-tree 47.29 s stop printed `suite test_ui_app 6596 ms 75 pass 0 fail 0 error 0 skip` and the delivered
-46.39 s stop printed `suite test_ui_app 6685 ms 75 pass 0 fail 0 error 0 skip`, each with
-`BUDGET EXCEEDED ... while running suite test_ui_docks` after it, and the 45.36 s before-tree run that lost
-the clock on the way out printed `suite test_ui_app 6315 ms 75 pass 0 fail 0 error 0 skip` and
-`suite test_ui_docks 3526 ms 167 pass 0 fail 0 error 0 skip` [cache/tmp/p15_tier_before1.txt,
-p15_tier_after2.txt, p15_tier_before3.txt]; it rides a shared
-pre-started child now, so it measures 0.2 ms in the recorded run. No cli, static, core, render,
-material or steps case fails in any tier **at a witness inside the quiet band**, and the numbers
-below are quoted from the recorded 41.26 s run unless a paragraph names the tree it was measured on.
+同一次运行如果放在 phase 14 的代码库上，除了它自己那次拦下，能多出的只有一句
+`1.04x stall -- inside the 1.60 quiet band`，两处说法的矛盾就这样留着没人解释 --
+而契约 10.30 正是把这个发现作为实测极限记下来的。之前那个代码库上的四次运行里也
+有两次撞上超时阈值：47.29 s 那次停在起始读数 `1.19x stall` 上；45.36 s 那次停在
+`1.03x stall` 上 -- 它把全部 775 个用例都测完了，预算是在最后一个套件之后才用完
+的。两次都没打印结束样本，因为那份代码不取结束样本。被拦下的后果始终一致：退出码
+3、不记录档位、`TOTAL 4 pass` -- 一次超时拦下会丢掉 `run_suites` 的逐套件结果，
+只剩四行 `steps` 进了项目表，这正是上面 phase 13 记录解释过的同一行为。契约
+10.30 的负载参考点仍然写在当初测出它们的地方：一是 1.75x 下的 45.86 s 拦下，取自
+dev4 的一次探测 -- 那次探测启动了六个存活时间短的 CPU 竞争进程，随后又把它们结
+束掉（
+`load witness 1.75x stall (cpu ratio 0.93x, 40 bursts of 20000 iters, median 1.728 ms worst 3.022 ms, wall 72.4 ms against cpu 78.1 ms) -- above the 1.60 quiet band, this run's seconds describe a loaded machine`
+，超时阈值在 `test_ui_app` 中触发）；二是 6.22x 下带着十六个竞争进程的 156.40 s
+运行，那一次有四个子进程用例没有通过
+（`GuiLinkageTest.test_offscreen_window_starts_loads_and_closes` 因 18 s 的
+`subprocess.TimeoutExpired` 超时、
+`GuiLinkageTest.test_exit_after_bounds_the_live_shell` 与
+`GuiLinkageTest.test_present_application_shell_starts_and_closes` 卡在同一个子窗
+口上，还有 `RealAssetTest.test_drawn_real_nodes_render` 在帧开销断言
+`14878.22 not less than 8000.0` 上失败）；三是 45.26 s（1.07x）与 46.46 s
+（1.04x）两次机器安静、却只有单个样本的拦下 -- 本阶段补上的那个发现正是由它们引
+出的。那四份日志属于 phase 14，都不带结束样本，凡引用处都照此标注。把计时关卡归
+到竞争属性名下的那份契约是 10.28，而那四个没有跑成的用例直接把原因写成竞争，而不
+是把它折进一个阈值里。静态那一对在记档那次运行里测得 2.54 s，在六个竞争进程那次
+测得 3.88 s，对照 3 s 的配额来看，安静区间自身的阈值也随机器浮动。phase 8 派给
+dev3 的事已经办完：那两个用例 --
+`TestRealAssetLaunch.test_an_untouched_window_reads_as_an_empty_session` 与
+`TestCanvasLifetimeProbe.test_offscreen_launch_with_canvas_exits_clean` -- 过去
+断言的是空会话打印的状态行，而不是这一帧实际绘制的内容；现在改为断言呈现出来的渐
+变帧，并锁定单次稳定值，这正是契约 10.24 所述的取向。契约 10.23 点名的那条已经用
+不到的容差分支，已经按那道裁定的要求删掉了：三条规则移进一个纯粹的
+`_exit_noise_findings` 辅助函数，`TestExitNoiseClassifier` 直接拿子进程的输出调
+用它，于是那个过去只在 rendercanvas 退出竞态发生时才运行的过滤器，现在每个档位都
+会跑到。`self.probe_ok` 那一行也已不复存在 -- 同一提交跑了两次，其中一次里，这一
+行把本来能容忍的噪声变成了三个错误。
 
-`--full` now carries its own 120 s guard by default (`FULL_BUDGET_S` in
-`tests/selftest.py`, `--budget` still overrides): the delivered run is what contract 10.8
-budgets at 50 s, and asking the wider tier to fit the narrower tier's clock would only
-produce a run that stops half way. A run that does stop at its budget exits **3** and
-refuses to record its tier, because a prefix of a tier is not that tier:
+`TestProcessExitCodes.test_the_forwarded_switches_build_the_window_they_describe`
+是唯一有超时历史的 ui 用例：`'running' != 'ready'` 在一次 `--quick` 运行里出现
+过，在 phase 8 期间的一次 `--full` 运行里也出现过，那次是和第二个套件共用一台机
+器跑的。它在交付版代码库全部五次完成的默认运行中通过，在本页取的 `--quick` 与
+`--full` 运行中也通过。两次超时拦下都是跑到 ui 套件才停下，断点之前的整个套件都
+是通过状态：之前代码库上 47.29 s 那次拦下打印
+`suite test_ui_app 6596 ms 75 pass 0 fail 0 error 0 skip`，交付版代码库上 46.39
+s 那次拦下打印 `suite test_ui_app 6685 ms 75 pass 0 fail 0 error 0 skip`，两行之
+后都跟着 `BUDGET EXCEEDED ... while running suite test_ui_docks`；45.36 s 那次之
+前代码库上的运行是在收尾阶段用完预算的，打印了
+`suite test_ui_app 6315 ms 75 pass 0 fail 0 error 0 skip` 与
+`suite test_ui_docks 3526 ms 167 pass 0 fail 0 error 0 skip`
+[cache/tmp/p15_tier_before1.txt, p15_tier_after2.txt, p15_tier_before3.txt]。它
+现在复用一个共享的预启动子进程，所以记档那次运行测得 0.2 ms。在**一次落在安静区
+间内的见证读数**之下，任何档位都没有 cli、静态、core、render、material 或 steps
+用例失败；下面的数字除非某段点明测于哪个代码库，都引自记档的那次 41.26 s 运行。
+
+`--full` 现在默认带上自己的 120 s 超时阈值（`tests/selftest.py` 里的
+`FULL_BUDGET_S`，`--budget` 仍可覆盖）：契约 10.8 以 50 s 作预算说的是交付的运
+行，拿更窄档位的预算去要求更宽的档位，运行只会在中途停下。确实停在预算上的运行以
+**3** 退出，并拒绝记录档位，因为一个档位的前缀并不就是那个档位：
 
 ```
   TOTAL 4 pass, 0 fail, 0 error, 0 skip (0 blocked) in 48.11s of the 45s budget
@@ -954,119 +912,125 @@ refuses to record its tier, because a prefix of a tier is not that tier:
     raise the guard with --budget 105 or run the narrower tier
 ```
 
-All four stopped in the same place, printing `BUDGET EXCEEDED: selftest budget 45.0s exceeded
-while running suite test_ui_docks` before the summary, so the suites after it never ran and the
-case table holds only the four `steps` rows -- that is why the TOTAL line above reads `4 pass`
-while the per suite lines earlier in the same log each printed 0 fail and 0 error. The abort also
-drops the tier from the ledger, which is why a stopped run's block can print
-`default  unmeasured (no recorded run of this tier in .../cache/selftest/tier_ledger.json)`: the
-48.11 s run showed exactly that, because the 49.58 s stop ahead of it had removed what the 44.91 s
-and 43.55 s runs recorded, and the record only came back with the 44.06 s run after it.
+四次都停在同一个地方：汇总之前打印
+`BUDGET EXCEEDED: selftest budget 45.0s exceeded while running suite test_ui_docks`
+。排在它之后的套件从未运行，用例表里只剩那四行 `steps`。这就是为什么上面的
+TOTAL 行显示 `4 pass`，而同一份日志里更早的逐套件行各自都打印了 0 fail 与 0
+error。这次中止还会把档位从记录表里丢掉，所以撞上超时阈值的那次运行，档位块能打
+印
+`default  unmeasured (no recorded run of this tier in .../cache/selftest/tier_ledger.json)`
+。48.11 s 那次显示的正是这一行：它之前 49.58 s 那次拦下已经移除了 44.91 s 与
+43.55 s 两次运行记下的内容，这条记录直到 48.11 s 之后的 44.06 s 那次运行才回来。
+<a id="the-load-witness"></a>
 
-### The load witness
+### 运行环境见证读数
 
-Contract 10.30 dispatches the problem that a 41 s tier and a 45.8 s tier look identical in this
-README and are not the same statement about the tree. `tests/harness.py` now measures the machine
-the run is standing on, `tests/selftest.py` records what it measured beside `total_s` in
-`cache/selftest/tier_ledger.json`, and every tier line prints it, so the seconds a run reports
-arrive with the condition that produced them. Contract 10.31 made it a **pair**: a tier run takes the
-reading before its first case and a second one when it stops sampling -- at the guard trip when the
-guard is what stopped it, otherwise after the last suite -- and prints and records both. The ledger
-schema stayed additive: `witness` is still the start reading and `witness_end` joins it with the same
-shape, which is why a phase 14 record still reads here. Nothing about the gate changed in that wave: the
-guard was still 45 s (contract 10.8 has since moved it to 50 s), `--budget` still only raises it, a stopped
-run still exits 3 and still refuses its tier, and no figure in this page is divided by the witness. The
-witness explains a number and never cancels one: `LoadWitnessWiringTest.test_the_guard_and_the_exit_codes_are_untouched`
-fails the run if the 50 s guard, the 60 s ceiling, the 120 s `--full` guard or any of the five exit codes moves,
-`test_the_record_carries_the_witness_and_refuses_without_one` fails it if a default ratio ever
-appears in `record_tier`, and `test_the_end_sample_never_buys_the_run_more_time` fails it if the
-second reading can move a verdict: `tests/selftest.py` snapshots `budget.exceeded()` into
-`over_guard` **before** it takes the end sample, so the stop decision is made and then described.
+契约 10.30 要解决的问题是：41 s 的 tier 和 45.8 s 的 tier 在本页看着一模一样，说
+的并不是同一份代码库上的同一条论断。`tests/harness.py` 现在会测量本次运行所在的
+机器，`tests/selftest.py` 则把测得的结果记在 `cache/selftest/tier_ledger.json`
+的 `total_s` 旁边。每条 tier 行都会把这条读数打印出来，运行报出的秒数因此连同产
+生它的条件一并交上来。契约 10.31 把读数做成了一**对**：一次 tier 运行在第一个用
+例之前取第一次读数，在停止采样时取第二次 -- 若是超时保护把运行停下来，就在它触发
+时取，否则在最后一个 suite 之后取 -- 两次都打印、也都记录。记录表的 schema 仍然
+是追加式的：`witness` 仍是起始读数，`witness_end` 以同样的形式并列在旁边，所以
+phase 14 的记录在记录表里仍然读得出来。那一轮没有改动任何门禁：超时阈值仍是 45 s
+（契约 10.8 后来把它移到 50 s），`--budget` 仍然只做上调，被停下来的运行仍然以
+3 退出、仍然拒绝为自己的 tier 写记录，本页也没有哪个数字因见证读数而勾销。见证读
+数只解释一个数字，从不勾销一个数字：
+`LoadWitnessWiringTest.test_the_guard_and_the_exit_codes_are_untouched` 一旦 50
+s 超时阈值、60 s 硬上限、120 s 的 `--full` 超时阈值或五个退出码有任何改动，就让
+运行失败；`test_the_record_carries_the_witness_and_refuses_without_one` 一旦
+`record_tier` 里真的出现某个默认比例，就让运行失败；
+`test_the_end_sample_never_buys_the_run_more_time` 一旦第二次读数能改变某个判
+定，就让运行失败。`tests/selftest.py` 在取结束样本**之前**就把
+`budget.exceeded()` 快照进 `over_guard`，所以是先决定停止，再描述这个决定。
 
-What it measures is a **dispersion of identical work**, not a machine identity. `load_witness()`
-runs forty bursts of exactly the same bounded workload (a 20000-step integer congruence with a
-`sqrt` every 128 steps and a 128 KiB strided byte-array fill and checksum, `WITNESS_BURST_ITERS`
-and `WITNESS_BURST_ALLOC_BYTES`) and reports the worst burst over the median burst. A faster CPU
-shrinks the median and the worst together, so the ratio does not move: the reading cannot encode
-which machine ran it, only how evenly this process got the processor while it ran. A machine that
-is contended for preempts one burst in the middle of that burst, which lengthens the tail without
-moving the median, and heavy oversubscription moves both -- which is why the printed line carries
-the raw numbers next to the ratio, `median 4.636 ms worst 28.814 ms`, and a second, weaker signal,
-`cpu ratio`, the wall clock over `time.process_time()`. The reading costs about 70 ms and is
-finished before the run discovers a single test, so it describes the machine at the moment the tier
-starts and not the tier's own children. The pair is the same bounded workload read a second time, and
-`LoadWitnessTest.test_the_two_samples_are_one_workload_read_twice` asserts the two readings carry the
-same `digest`, `iters` and `alloc_bytes`, so a number that moved between them describes a machine that
-moved and not a test that changed. Measured on the delivered tier, the two readings of the 41.42 s run
-cost 70.6 ms and 70.3 ms of wall clock and the two of the 42.52 s run 75.4 ms and 78.3 ms
-(`cache/tmp/p15_tier_after4.txt`, `cache/tmp/p15_tier_after5.txt`): about 0.33% of the 45 s budget, and
-the only cost the pair adds. A sampling run cut short by its own 0.30 s deadline says so:
-`tests/harness.py` builds the shape `N of 40 bursts cut at the 0.30s deadline` for a `truncated`
-reading, and `LoadWitnessTest.test_the_witness_measures_a_bounded_deterministic_workload` asserts that
-sentence appears whenever a train does come back truncated. The deadline is checked **between** bursts,
-so a reading can overrun it: the heaviest condition this phase caught -- a desktop running a second
-render process -- printed `15 of 40 bursts cut at the 0.30s deadline` at 51.03x and 368.3 ms of wall, and
-`19 of 40 bursts` at 58.55x and 447.1 ms (`cache/tmp/p15_negprobe_trip_broken.txt`). That is why the case
-bounds a reading at `WITNESS_COST_LIMIT_S + 0.25` and the pair at `2 * WITNESS_COST_LIMIT_S + 0.5` rather
-than at the deadline itself, and why this page now has a printed example of the truncation line. Every
-witness line in the tier table below measured its full 40 bursts; the truncated pair above is quoted as
-the loaded probe that it is. A run that measured nothing records nothing: `record_tier` refuses the tier
-rather than defaulting a missing side to a clean 1.0, which would be a claim that the machine was quiet,
-and since 10.31 it names **which** side went missing. What a real break of that gate prints is
+见证读数测量的是**同一份工作的离散度**，而不是机器身份。`load_witness()` 跑四十
+次完全相同的有界工作负载爆发（一次 20000 步的整数同余运算，每 128 步做一次
+`sqrt`，再加一次 128 KiB 的跨步字节数组填充与校验和，也就是
+`WITNESS_BURST_ITERS` 与 `WITNESS_BURST_ALLOC_BYTES`），然后报告最差爆发相对中位
+爆发的比值。CPU 更快时，中位数和最差值一起变小，比值却不动：这个读数说不出是哪台
+机器跑的，只能说明这次运行期间进程拿到处理器分配有多均匀。抢占 CPU 的进程会在某
+次爆发中途打断它，尾部拉长而中位数不动；严重的 CPU 超配则会让两者都动。因此这行
+读数把原始数字与比值并列打印，即 `median 4.636 ms worst 28.814 ms`，另有一个较弱
+的信号 `cpu ratio`，也就是实际耗时除以 `time.process_time()`。采一次这个读数大约
+花 70 ms，在这一轮运行碰到任何测试之前就已经完成，所以它描述的是 tier 开始那一刻
+的机器，而不是 tier 自己的那些子进程。这一对读的是同一份有界工作负载的第二遍。
+`LoadWitnessTest.test_the_two_samples_are_one_workload_read_twice` 断言两次读数
+带有相同的 `digest`、`iters` 与 `alloc_bytes`，所以某个数字若在两次读数之间动
+了，动的是机器，不是测试。交付 tier 的实测记录里：41.42 s 那次运行的两次读数，墙
+钟时间各花 70.6 ms 与 70.3 ms，42.52 s 那次的两次各花 75.4 ms 与 78.3 ms
+（`cache/tmp/p15_tier_after4.txt`、`cache/tmp/p15_tier_after5.txt`）。耗时约为
+45 s 预算的 0.33%，也是这一对带来的唯一开销。采样撞上自己 0.30 s 的截止时间时会
+说出来：`tests/harness.py` 为一个 `truncated` 读数生成的句子形如
+`N of 40 bursts cut at the 0.30s deadline`；
+`LoadWitnessTest.test_the_witness_measures_a_bounded_deterministic_workload` 则
+断言，一串结果只要真的以截断状态返回，这句话就会出现。截止时间只在爆发**之间**检
+查，所以单次读数可能越过它：本阶段遇到的最重的负载来自一台同时跑着第二个渲染进程
+的桌面，它打印出 `15 of 40 bursts cut at the 0.30s deadline`，比值为 51.03x、墙
+钟时间 368.3 ms，还打印出 `19 of 40 bursts`，比值为 58.55x、447.1 ms
+（`cache/tmp/p15_negprobe_trip_broken.txt`）。因此这个用例把一个读数的上界设为
+`WITNESS_COST_LIMIT_S + 0.25`、把这一对设为 `2 * WITNESS_COST_LIMIT_S + 0.5`，而
+不是设在截止时间本身。本页现在也留有一条截断行的打印样例。下面 tier 表中的每一条
+见证读数都测满了完整的 40 次爆发；上面那一对截断的读数按原样引用 -- 那是一次带负
+载的探针。什么都没测到的运行就什么都不记录：`record_tier` 会拒绝这个 tier，而不
+是把缺失的一侧默认成一个干净的 1.0 -- 那等于宣称机器是安静的。自 10.31 起，
+`record_tier` 还会说出缺的是**哪**一侧。真正打破那道门禁时打印的内容是
 
 ```
   tiers: default not recorded, this run measured no load witness at the start of the run, so its 44.00s has no stated condition
     harness.load_witness() returned nothing for the start sample; the guard and the exit code are unchanged
 ```
 
-Those two lines are what `cache/tmp/p15_negprobe_end_gate.txt` printed after `record_tier`'s refusal was
-narrowed back to the start sample alone: with the end sample no longer gating the record the text stops
-naming the end, and `LoadWitnessTest.test_a_record_missing_only_the_end_sample_is_refused`,
-`test_a_run_without_a_witness_is_refused_and_not_defaulted` and
-`LoadWitnessWiringTest.test_the_record_call_site_and_the_refusal_both_state_the_pair` all go red on it.
-The `44.00s` is the seconds figure that probe handed to `record_tier`, not a run this page claims
-finished. The two remaining clauses -- `no load witness at the start of the run and none when the run
-ended` and `no load witness when the run ended` -- are asserted word for word by those same cases, and no
-run of this tree printed them, because a live tier either samples both ends or dies before it can write a
-record; this page shows the one clause it has a log of. The phase 14 single-sample wording
-(`cache/tmp/p14_negprobe_missing.txt`, `this run measured no load witness`) is superseded by this one.
-The witness reads no process list, no environment
-variable, no CPU count and no directory
-listing; `test_the_witness_itself_is_bounded_and_reads_no_environment` asserts that
-`load_witness` touches none of `os.environ`, `subprocess`, `cpu_count`, `getloadavg`, `os.listdir`
-or `platform.uname` and holds its 0.30 s cost ceiling,
-and `test_the_guard_and_the_exit_codes_are_untouched` asserts the same for the 50 s guard, the
-`FULL_BUDGET_S` figure and all five exit codes, so a
-later phase cannot quietly turn the explanation into an excuse.
+把 `record_tier` 的拒绝条件收窄回只看起始样本之后，这两行就是
+`cache/tmp/p15_negprobe_end_gate.txt` 打印出的内容。结束样本不再为记录设门禁，这
+段文字就不再点名结束侧，于是
+`LoadWitnessTest.test_a_record_missing_only_the_end_sample_is_refused`、
+`test_a_run_without_a_witness_is_refused_and_not_defaulted`、
+`LoadWitnessWiringTest.test_the_record_call_site_and_the_refusal_both_state_the_pair`
+都会因此变红。其中 `44.00s` 是那次探针交给 `record_tier` 的秒数，本页并没有声称
+完成过这样的运行。剩下的两个从句
+`no load witness at the start of the run and none when the run ended` 与
+`no load witness when the run ended`，由同样那几个用例逐字断言，而当前代码库的任
+何一次运行都没有打印过它们：一条在用的 tier 要么两端都采样，要么还没来得及写下任
+何记录就中断退出。本页只展示有日志可查的那一个从句。这一条取代了 phase 14 的单样
+本措辞（`cache/tmp/p14_negprobe_missing.txt`、
+`this run measured no load witness`）。见证读数不读进程列表、不读环境变量、不读
+CPU 数量，也不读目录列表：
+`test_the_witness_itself_is_bounded_and_reads_no_environment` 断言
+`load_witness` 不碰 `os.environ`、`subprocess`、`cpu_count`、`getloadavg`、
+`os.listdir` 或 `platform.uname` 中的任何一个，并保持 0.30 s 的开销上限；
+`test_the_guard_and_the_exit_codes_are_untouched` 对 50 s 超时阈值、
+`FULL_BUDGET_S` 这个数字和全部五个退出码断言同样的事。这样，后来的阶段就无法悄悄
+把这份解释变成一条借口。
 
-The band is measured, not chosen. Ten quiet-band readings are logged under `cache/tmp`: four
-no-competitor
-ladder shots at 1.04, 1.09, 1.37 and 1.09x (`p14_ladder.txt`) and four tier runs on a desktop with
-the team's tool calls running at 1.01, 1.04, 1.05 and 1.06x (`p14_quick.txt`, `p14_full.txt`,
-`p14_q1.txt`, `p14_q2.txt`), plus two tier runs that stopped at the guard at 1.07 and 1.04x
-(`p14_final_quiet.txt`, `p14_final_quiet2.txt`). None exceeded 1.37x. `WITNESS_QUIET_STALL` is set at 1.60x, which is
-above every quiet reading dev4 measured and below the 1.75x of the six-competitor stop and the
-6.22x of the sixteen-competitor
-probe. This phase's ten logged runs of the delivered tree -- six tier runs, `--quick`, `--full` and the two
-filtered `--suite static` runs -- print 20 samples between them: the start readings run 1.03x to 1.82x and
-the end readings 1.02x to 1.76x, and only three of the 20 sit above the band
--- the 1.67x end of the run the guard stopped, the 1.76x end of the run that finished at 42.52 s, and the
-1.82x start of the loaded `--suite static` run whose end reading came back at 1.29x. Each is printed by the
-run it describes and none of them moved that run's verdict, because the band labels rather than gates. Two honest limits come with that. First, the ladder is not monotone in this statistic: two,
-four and eight short-lived competitors read 1.75/1.21, 1.51/1.60 and 1.27/1.30x, while their median
-burst time rose from 1.72 to 2.6 ms -- the second four-competitor shot lands on 1.60x exactly and the
-band calls it inside, so a machine carrying an even load is under-reported by the shape of the
-statistic rather than by luck -- `stall` catches sporadic preemption and heavy
-oversubscription, and it **under**reports a load that is spread evenly enough that no burst is
-interrupted, which is why the median is printed beside it and why the band is a label rather than a
-gate. That is also why the six-competitor tier run separated at all: the load that stopped it was
-sporadic child-process preemption, the shape this statistic does see. Second, one sample described
-the start of a run, and dev4 measured the consequence instead of asserting it: the two stopped runs
-named above read 1.07x and 1.04x, inside the band, and still cost 45.26 s and 46.46 s, with the twelve
-suites they had completed inflated from 31.27 s in the finished 1.06x run to 33.70 s and 38.90 s. A
-machine that goes busy halfway through a run showed up in the tier seconds and not in the witness. That
-hole is what contract 10.31 dispatched the end sample for, and four runs of this tree show it working
-rather than show it plausible:
+这个波段是实测出来的，不是挑出来的。`cache/tmp` 下留着十次落在安静波段的读数：四
+次没有竞争者的阶梯采样，分别为 1.04、1.09、1.37 与 1.09x（`p14_ladder.txt`）；四
+次 tier 运行取自一台正开着团队工具调用的桌面，读数分别为 1.01、1.04、1.05 与
+1.06x （`p14_quick.txt`、`p14_full.txt`、`p14_q1.txt`、`p14_q2.txt`）；另有两次
+停在超时阈值上的 tier 运行，为 1.07 与 1.04x（`p14_final_quiet.txt`、
+`p14_final_quiet2.txt`）。没有一个超过 1.37x。`WITNESS_QUIET_STALL` 设为 1.60x，
+高于 dev4 测到的每一个安静读数，也低于六个竞争者那次停止时的 1.75x 和十六个竞争
+者探针的 6.22x。本阶段留有记录的十次交付代码库运行 -- 六次 tier 运行、
+`--quick`、 `--full` 与两次过滤的 `--suite static` 运行 -- 一共打印 20 个样本：
+起始读数落在 1.03x 到 1.82x，结束读数落在 1.02x 到 1.76x。这 20 个里只有三个高出
+波段：被超时阈值停掉那次的 1.67x 结束读数、以 42.52 s 完成那次的 1.76x 结束读
+数，还有带负载的 `--suite static` 那次的 1.82x 起始读数，那次运行的结束读数则返
+回 1.29x。这三个都由各自那次运行打印，没有一个改动判定，因为波段只贴标签、不做门
+禁。随之而来的是两条如实说明的限制。第一条：这个统计量的阶梯并不单调。两、四和八
+个短命竞争者分别读出 1.75/1.21、1.51/1.60、1.27/1.30x，中位爆发时间却从 1.72 ms
+升到 2.6 ms；第二次四个竞争者的采样正好落在 1.60x 上，按规则仍算在波段之内。负载
+均匀的机器读数偏低，是这个统计量本身的定义决定的，不是碰巧漏掉的。`stall` 抓到的
+是偶发的抢占和严重的 CPU 超配；负载摊得足够均匀、没有任何一次爆发遭到打断时，它
+会**低**报。中位数因此印在 `stall` 旁边，波段也因此只是一个标签，不是一道门禁。
+这也解释了六个竞争者那次 tier 运行为什么还分得出来：让那次运行停下来的负载是偶发
+的子进程抢占，正是这个统计量看得见的那类干扰。第二条：过去只有一个样本描述一次运
+行的起点，这个后果是 dev4 实测出来的，不是断言出来的。上面点名的两次停下的运行读
+出 1.07x 与 1.04x，都在波段内，却仍然花了 45.26 s 和 46.46 s；这两次已完成的十二
+个 suite，用时从 1.06x 那次完成运行的 31.27 s 增加到 33.70 s 和 38.90 s。机器在
+运行中途变忙，只会出现在 tier 秒数里，不会出现在见证读数里。契约 10.31 要求补采
+结束样本，补的正是这个缺口；当前代码库的四次运行显示它确实在起作用，而不只是听起
+来合理：
 
 ```
   p15_tier_after2 (stopped at the guard): start 1.32x inside the band -> end 1.67x above it, 46.39s, exit 3
@@ -1075,56 +1039,55 @@ rather than show it plausible:
   p15_tier2_after5 (the recorded row):    start 1.19x inside the band -> end 1.02x inside it, 41.26s, exit 0
 ```
 
-The first two are the phase 14 failure mode caught in the act: each of those runs calls its own start
-quiet and then, a reading later, says in plain words that the machine got busier while it ran --
-`load witness pair: start (1.32x stall, 40 bursts, median 2.122 ms, cpu ratio 0.93x), end (1.67x stall,
-40 bursts, median 1.981 ms, cpu ratio 1.11x) -- the start sample was inside the 1.60 band and the end
-sample was above it, so this machine got busier while the run was going`. The third and fourth are the
-control: the two runs whose readings agree say so instead, `both inside the 1.60 quiet band`, and the
-loaded-side verdict the wording knows,
-`both above the 1.60 quiet band, this run's seconds describe a loaded machine`, is
-printed by the deliberately loaded probe kept in
-`cache/tmp/p15_negprobe_trip_broken.txt` line 103 (start 51.03x on 15 of 40 bursts, end 58.55x on 19 of 40,
-both trains cut at the 0.30 s deadline). That probe is a delivered-tree run taken with `--budget 8` while a
-second render process was running, and it is the wiring-break run whose RED case this section names further
-down, so its pair line is printed output from a real run but the run is not a tier and prints no tier row.
-All of those lines come from logs under `cache/tmp`
-(`p15_tier_after2.txt`, `p15_tier_after5.txt`, `p15_tier_after4.txt`,
-`p15_negprobe_trip_broken.txt`).
-The opposite direction is printed too, and by accident rather than design: the `--suite static`
-run of the delivered tree kept in `cache/tmp/p15_static_pair.txt` line 177 starts above the band and ends
-inside it -- `load witness pair: start (1.82x stall, 40 bursts, median 1.883 ms, cpu ratio 0.98x), end
-(1.29x stall, 40 bursts, median 1.682 ms, cpu ratio 0.93x) -- the start sample was above the 1.60 band and
-the end sample was inside it, so this machine got quieter while the run was going` -- which is the wording for
-the mirror image of the phase 14 case, a run whose seconds describe a machine that calmed down. That run
-printed 69 pass / 0 fail / 0 error / 0 skip in 4.17 s and exited 0; it is a filtered run, so it is not a tier
-and records no ledger row. One wording in that helper has never been printed to a terminal on this machine:
-the incomplete-pair sentence at `tests/harness.py:429`,
-`the pair is incomplete, so this run's seconds do not have two stated conditions`. No run of the delivered
-code can print it, because a delivered run samples both ends and refuses before it can lose one; the wording
-is exercised into a test stream instead, by
-`LoadWitnessTest.test_the_description_names_the_band_and_never_invents_a_quiet_reading`, which asserts that
-`witness_pair_note(reading, None)` says `unmeasured` and never invents the end side's quiet `1.00x`
-stall, and by
-`test_a_record_missing_only_the_end_sample_is_refused` on the record side. dev4 records that one as asserted
-rather than printed. What the pair still cannot say, and does not
-claim: the end reading is taken after the last suite returns, so it describes the machine at one more
-instant and cannot apportion a slow suite to a busy interval -- between two samples a machine may go
-busy and quiet again and both readings will call themselves quiet, and no run of this tree printed that
-case. The `--suite static` run above printed the honest opposite instead, a start above the band and an end
-inside it, which is what two samples do see; the invisible middle therefore stays a stated limit rather than
-an assumed one. Both limits are stated instead of tuned. Neither can turn a machine that was already contended
-when a sample was taken into a quiet reading, and no figure in this page is divided by a band label; what
-the pair changes is that a machine which becomes busy halfway now prints its own name change above the
-stop, next to the number.
+前两次当场抓住了 phase 14 的失败模式：那两次运行都把自己的起始读数称作安静，随后
+又在下一个读数上直接说出机器在运行期间变忙了 --
+`load witness pair: start (1.32x stall, 40 bursts, median 2.122 ms, cpu ratio 0.93x), end (1.67x stall, 40 bursts, median 1.981 ms, cpu ratio 1.11x) -- the start sample was inside the 1.60 band and the end sample was above it, so this machine got busier while the run was going`
+。第三和第四次是对照：两个读数一致的运行改说
+`both inside the 1.60 quiet band`。那段措辞同样写出了带负载一侧的判定
+`both above the 1.60 quiet band, this run's seconds describe a loaded machine`
+；这份日志出自那次刻意加负载的探针，存于
+`cache/tmp/p15_negprobe_trip_broken.txt` 第 103 行（起始读数在 40 次爆发中的 15
+次上是 51.03x，结束读数在 40 次中的 19 次上是 58.55x，两串都在 0.30 s 截止时间处
+切断）。那次探针用 `--budget 8` 在交付的代码库上跑了一次，当时机器上还跑着第二个
+渲染进程。这次运行就是本节下文点名的那次接线破坏运行，那个 RED 用例正出自它，所
+以那行成对读数出自一次真实运行，只是它并非 tier，也不打印 tier 行。所有这些行都
+来自 `cache/tmp` 下的日志（`p15_tier_after2.txt`、`p15_tier_after5.txt`、
+`p15_tier_after4.txt`、`p15_negprobe_trip_broken.txt`）。相反的方向也会打印出
+来，而且是偶然而非设计：交付的代码库上那次 `--suite static` 运行，记录保存在
+`cache/tmp/p15_static_pair.txt` 第 177 行，起始在波段之上、结束在波段之内 --
+`load witness pair: start (1.82x stall, 40 bursts, median 1.883 ms, cpu ratio 0.98x), end (1.29x stall, 40 bursts, median 1.682 ms, cpu ratio 0.93x) -- the start sample was above the 1.60 band and the end sample was inside it, so this machine got quieter while the run was going`
+。这正是 phase 14 那种情形的镜像一侧所用的措辞：一次运行的秒数，描述的是一台正
+在安静下来的机器。那次运行打印出 69 pass / 0 fail / 0 error / 0 skip，用时 4.17
+s，并以 0 退出；这次运行经过了过滤，所以不是 tier，也不写入记录表行。
+`tests/harness.py:429` 处那句不成对的句子，在这台机器上从未打印到终端：
+`the pair is incomplete, so this run's seconds do not have two stated conditions`
+。交付代码的任何一次运行都打印不出这句话，因为交付的运行两端都采样，在缺下任何
+一侧之前就会先拒绝。这句话改由测试流来驱动：
+`LoadWitnessTest.test_the_description_names_the_band_and_never_invents_a_quiet_reading`
+断言 `witness_pair_note(reading, None)` 会输出 `unmeasured`，绝不凭空造出结束侧
+那个安静的 `1.00x` stall；记录一侧的
+`test_a_record_missing_only_the_end_sample_is_refused` 也断言同一件事。dev4 把这
+一条记为断言过，而不是打印过。这一对读数还有说不出来、也从不声称能说的东西：结束
+读数要等最后一个 suite 返回之后才取，所以它描述的只是又一个瞬间的机器状态，没法
+把一个慢 suite 归因到某段忙的区间 -- 两个样本之间，机器可能先变忙、又安静下来，
+两个读数却都报告为安静，而那种情形当前代码库的任何一次运行都没打印过。上面那次
+`--suite static` 运行打印的是如实说明的相反情形：起始在波段之上、结束在波段之
+内，这恰恰是两个样本真正看得到的；那段看不见的中段因此仍然是一条写明的限制，而不
+是一个默认的前提。这两条限制都是写明的，而不是调参绕过去的。它们都不能把一台取样
+时已有人争抢的机器变成一个安静的读数，本页也没有哪个数字因为波段标签被勾销。这一
+对真正改变的是：一台中途变忙的机器，如今会在停止那一行的数字旁边，打印出自己名称
+的变化。
 
-Breaking the link is measured, not asserted. Contract 10.30's break stays on the page:
-`cache/tmp/p14_negprobe_tier.py` ran the real `--quick` tier with `harness.load_witness` replaced by a
-function that returns nothing, and the run printed both halves of the refusal and wrote no ledger at all
-(`load witness missing (a tier run records nothing without one: its seconds have no condition)`,
-`TOTAL 752 pass, 3 fail, 2 error, 13 skip (0 blocked) in 35.58s of the 45s budget`), reddening five of the
-then seven `LoadWitnessTest` cases. Contract 10.31 added four links to break, and each was broken on this
-tree with a named rule going red on a message that names the link:
+打断接线是实测的，不是断言的。契约 10.30 的那次破坏仍留在页面上：
+`cache/tmp/p14_negprobe_tier.py` 把 `harness.load_witness` 换成一个什么都不返回
+的函数，然后跑了真实的 `--quick` tier；那次运行打印出拒绝信息的两部分，完全没有
+写记录表（
+`load witness missing (a tier run records nothing without one: its seconds have no condition)`
+、
+`TOTAL 752 pass, 3 fail, 2 error, 13 skip (0 blocked) in 35.58s of the 45s budget`
+），让当时七个 `LoadWitnessTest` 用例中的五个变红。契约 10.31 又添了四处可断开
+的接线，这四处都在当前代码库上真被断开过，每一处都让一条具名规则变红，而变红的消
+息点名的正是这条接线：
 
 ```
 p15_negprobe_record_site.txt -- drop witness_end= from the record_tier call site
@@ -1154,137 +1117,148 @@ p15_negprobe_refusal_text.txt -- remove the pair line from the exit-3 refusal br
   machine once instead of twice (branches: [])                        Ran 10 tests, FAILED (failures=1)
 ```
 
-Put the four back and the same classes return green together: `Ran 23 tests in 0.489s OK`
-(`p15_negprobe_restored.txt`), which is the nine `LoadWitnessTest` cases, the ten
-`LoadWitnessWiringTest` rules and the four `Phase15CostRuleTest` rules. One of those breaks is worth
-reading carefully, because it is the honest limit of the printed output rather than of the gate: with the
-guard-trip sample deleted, a real tier run stopped at a raised-down `--budget 8` still printed a full pair
-(`p15_negprobe_trip_broken.txt`: start 51.03x, end 58.55x, `both above the 1.60 quiet band`), because
-`main()` falls back to one reading after the verdict whenever the trip branch did not take one. The only
-visible difference is that the second line loses its `(when the guard stopped the run)` label -- so the
-run's text alone would not have caught that break, the sampling-site rule did, and the intact tree prints
-the label for real: the `after2` run above stopped at the **shipped** 45 s guard and printed
-`load witness (when the guard stopped the run) 1.67x stall ... above the 1.60 quiet band`. The earlier
-contract 10.30 breaks of the same kind are kept in the phase 14 logs: the in-memory missing reading
-printed `Ran 7 tests in 0.003s FAILED (failures=3, errors=2)`, a fake clean `1.00` printed
-`Ran 7 tests in 0.012s FAILED (failures=2)`, and deleting the `witness=witness,` argument turned exactly
-one rule red, `test_the_record_carries_the_witness_and_refuses_without_one` reporting
-`'witness' not found in {'budget_s'}`, with the two suites back at `Ran 44 tests in 0.977s OK` when the
-line went
-back.
+把四处接回去，同样这几个类一起回到绿色：`Ran 23 tests in 0.489s OK`
+（`p15_negprobe_restored.txt`），其中是九个 `LoadWitnessTest` 用例、十个
+`LoadWitnessWiringTest` 规则与四个 `Phase15CostRuleTest` 规则。其中一处破坏值得
+细读，因为它限制的是打印输出，不是门禁。删掉超时保护触发分支的采样之后，一次真实
+tier 运行在调低后的 `--budget 8` 处停下，仍然打印了完整的一对
+（`p15_negprobe_trip_broken.txt`：起始 51.03x，结束 58.55x，
+`both above the 1.60 quiet band`），因为触发分支没有取样时，`main()` 会在判定之
+后兜底再采一次读数。唯一看得见的差别，是第二行丢了它的
+`(when the guard stopped the run)` 标签 -- 所以单看那次运行的文本抓不到这处破
+坏，抓到它的是取样点规则，而完整的代码库会真的打印那个标签：上面那次 `after2` 运
+行停在**正式版的** 45 s 超时阈值上，打印出
+`load witness (when the guard stopped the run) 1.67x stall ... above the 1.60 quiet band`
+。更早的契约 10.30 里也有同类破坏，留在 phase 14 的日志中：在内存里删掉读数的实
+验打印出 `Ran 7 tests in 0.003s FAILED (failures=3, errors=2)`，伪造一个干净的
+`1.00` 则打印出 `Ran 7 tests in 0.012s FAILED (failures=2)`；删掉
+`witness=witness,` 这个实参，恰好让一条规则变红，
+`test_the_record_carries_the_witness_and_refuses_without_one` 报告
+`'witness' not found in {'budget_s'}`。那一行恢复之后，两个 suite 又回到
+`Ran 44 tests in 0.977s OK`。
 
-The summary itself prints the three tier numbers and the distance between them, case by
-case, from `cache/selftest/tier_ledger.json`: every unfiltered run that finishes records
-its own measured seconds per case and its witness, and the `tiers` block lists which cases this run did not
-measure together with the seconds the other tier spends on them, and since contract 10.31 the witness
-part of that line is a pair: `load witness 1.07x stall at the start and 1.03x when the run ended (band
-1.60: the machine stayed inside the band), 40/40 bursts, median 1.756/1.752 ms`. A case no recorded run has
-measured prints as `unmeasured`, never as zero (contract 9.5); a record that finished without a
-witness prints `load witness not recorded with this run (it predates contract 10.30)` rather than a
-ratio it did not measure, and a record that carries only the start reading prints `end sample unmeasured
-(it predates contract 10.31)`. The last two clauses are asserted by `LoadWitnessTest.test_the_tier_line_prints_the_witness_with_the_seconds`;
-no run of this tree prints them, because dev4's local ledger was rebuilt on the 10.31 code and every row
-in it now carries the start and end sides of each pair. The rows the ledger holds, as the runs themselves printed
-them: `quick 29.90 s, 1179 cases, load witness 1.37x at the start and 1.39x when the run ended`
-(`2026-12-21T05:47:13Z`), `default 32.51 s, 1190 cases, 1.23x -> 1.37x` (`05:44:31Z`) and `full 54.12 s,
-1198 cases, 1.66x -> 1.53x` (`05:45:28Z`). All three are runs of this tree, taken after the cases that
-pinned the shipped bake's counts were retired, and each tier was re-measured rather than carried over from
-an older log. All three sit inside the 1.60 band at both ends, printed by the `--quick` run's own `tiers`
-block [cache/tmp/q_final.txt]. A fourth run, `--full` at `05:53:47Z`, re-verified the same 1198 pass /
-0 fail / 0 error / 0 skip and exit 0 with 54.83 s while both of its witness readings sat above the band
-(1.63x -> 1.71x); its seconds are quoted nowhere on this page, which is what 10.30 asks for. The pairs:
+摘要还会逐个用例打印三个 tier 的数字以及它们之间的差距，数据取自
+`cache/selftest/tier_ledger.json`：每一次未过滤且完成过的运行，都记录下自己实测
+的每用例秒数和自己的见证读数；`tiers` 块则列出这次运行没测哪些用例，以及另一个
+tier 为这些用例花掉的秒数。自契约 10.31 起，那一行的见证读数部分是一对：
+`load witness 1.07x stall at the start and 1.03x when the run ended (band 1.60: the machine stayed inside the band), 40/40 bursts, median 1.756/1.752 ms`
+。没有任何已记录运行测过的用例会打印成 `unmeasured`，绝不会打印成零（契约
+9.5）。没有见证读数却完成过的记录，打印
+`load witness not recorded with this run (it predates contract 10.30)`，而不是打
+出一个自己并没有测过的比例；只带起始读数的记录，打印
+`end sample unmeasured (it predates contract 10.31)`。后两个从句由
+`LoadWitnessTest.test_the_tier_line_prints_the_witness_with_the_seconds` 断言；
+当前代码库的任何一次运行都不会打印它们，因为 dev4 的本地记录表是在 10.31 的代码
+上重建的，如今每一行都带着每一对的起始侧与结束侧。记录表里的这几行，按各次运行自
+己打印出来的样子写：
+`quick 29.90 s, 1179 cases, load witness 1.37x at the start and 1.39x when the run ended`
+（`2026-12-21T05:47:13Z`）、`default 32.51 s, 1190 cases, 1.23x -> 1.37x`
+（`05:44:31Z`）与 `full 54.12 s, 1198 cases, 1.66x -> 1.53x`（`05:45:28Z`）。三
+次都是当前代码库的运行，取在锁定正式版烘焙件数量的用例退役之后，且每个 tier 都重
+新测过，没有沿用更旧的日志。三次在两端都落在 1.60 波段之内，这一点由 `--quick`
+运行自己的 `tiers` 块打印 [cache/tmp/q_final.txt]。第四次运行是 `05:53:47Z` 的
+`--full`，重新验证了同样的 1198 pass / 0 fail / 0 error / 0 skip 与退出码 0，用
+时 54.83 s，而这次运行的两个见证读数都在波段之上（1.63x -> 1.71x）；本页没有引用
+过它的秒数，这正是 10.30 所要求的。这几行记录表数据正是一组对照：
 
-* `--full` over the delivered run: **8 extra cases, 11.69 s of case time, 21.61 s of wall clock**, printed
-  by the `--full` run's own tier block (`cache/tmp/f_final.txt`), and its case table gives the eight as
-  `TierSweepTest.test_every_shipped_tier_loads_and_frames_through_the_cli` 249.8 ms (all four tiers loaded
-  and framed through one live CLI session), the three `test_cli_vram_pressure` sweeps
-  (`FullSelectionPressureTest` 5768.8 ms, `EvictionChurnSurvivalTest` 2019.4 ms,
-  `FullSelectionEvictionTest` 1867.1 ms), the three `test_gates_wired.WholeTreeNamingGateTest` cases
-  (1057.3 ms for `test_the_cross_reference_gate_resolves`, 4.8 ms for `test_the_gate_states_its_own_counts`
-  and 0.0 ms for `test_no_file_fell_out_of_the_syntactic_scan`, which reads the ledger the other two just
-  walked) and `test_material_columns.ElementRangesColumnTest.test_asset_A_columns_agree` 726.5 ms. Three
-  of the rows this page listed before are gone: `RealAssetTest.test_other_tiers_load` and both
-  `UnboundedCacheControlTest` cases, retired with the shipped-bake counts they asserted. `--full` adds
-  coverage, it does not deepen an assertion: no default case gets a weaker body when `--full`
-  is off. The phase 14 pair this paragraph quoted (7 extra cases worth 17.95 s against a 66.22 s full run)
-  is superseded by the numbers above, which are runs of this tree.
-* the delivered run over `--quick`: **11 extra cases and 3.31 s of case time, 2.61 s of wall
-  clock** for the current ledger pair (29.90 s quick against the 32.51 s default, as the
-  run prints it; the wall clock
-  is the noisier of the two numbers, because it also carries the Qt children, and the case-time
-  figure is the one that adds up). The 11 are all the shipped asset tier: `FallbackParityTest` (4),
-  `RealAssetTest` (4), the
-  `GuiLinkageTest` window, the one `TightBudgetPressureTest` case and the `ShippedShapeParityTest`
-  replica ledger. That is what exit code 4 is for. The delivered run's own per-case table is where their
-  seconds land: `RealAssetTest` 1785.6 ms (1550.2 of it in `test_drawn_real_nodes_render`), the one
-  `TightBudgetPressureTest` case 1212.0 ms, `FallbackParityTest` 310.4 ms together, and the `GuiLinkageTest`
-  window 2.1 s of child process; a case the recorded run of a tier does not measure prints
-  `no recorded default run measures it either` instead of being handed seconds.
+* `--full` 相对交付的那次运行：**多 8 个用例、用例时间多 11.69 s、实际耗时多
+  21.61 s**。这两个数由 `--full` 运行自己的 tier 块打印
+  （`cache/tmp/f_final.txt`）。它的用例表把这八个列为
+  `TierSweepTest.test_every_shipped_tier_loads_and_frames_through_the_cli` 249.8
+  ms （四个 tier 全部通过一个活的 CLI 会话加载并出帧）、三个
+  `test_cli_vram_pressure` 扫描（`FullSelectionPressureTest` 5768.8 ms、
+  `EvictionChurnSurvivalTest` 2019.4 ms、 `FullSelectionEvictionTest` 1867.1
+  ms）、三个 `test_gates_wired.WholeTreeNamingGateTest` 用例
+  （`test_the_cross_reference_gate_resolves` 1057.3 ms、
+  `test_the_gate_states_its_own_counts` 4.8 ms）、
+  `test_no_file_fell_out_of_the_syntactic_scan` 0.0 ms（这条读的是另外两个刚遍历
+  过的记录表）、再加上
+  `test_material_columns.ElementRangesColumnTest.test_asset_A_columns_agree`
+  726.5 ms。本页早前列出的三行不见了：`RealAssetTest.test_other_tiers_load` 和两
+  个 `UnboundedCacheControlTest` 用例，它们随自己断言的已发布烘焙件数量一起退
+  役。 `--full` 加的是覆盖面，不加深任何断言：`--full` 关闭时，没有任何 default
+  用例会拿到更弱的主体。本段此前引用的 phase 14 那一对（多 7 个用例值 17.95 s，
+  对应 66.22 s 的 full 运行）已由上面这组数字取代，那组数字出自当前代码库的一次
+  运行。
+* 交付的那次运行相对 `--quick`：**多 11 个用例、用例时间多 3.31 s、实际耗时多
+  2.61 s**。这对数字取自当前记录表，quick 29.90 s 对 default 32.51 s，也是那次运
+  行自己打印的。两个数字里实际耗时的噪声更大，因为它还带着 Qt 子进程；能加总的是
+  用例时间。这 11 个全是已发布资产 tier 的用例：`FallbackParityTest`（4 个）、
+  `RealAssetTest`（4 个）、 `GuiLinkageTest` 那一片、唯一的
+  `TightBudgetPressureTest` 用例，还有 `ShippedShapeParityTest` 的副本记录表。退
+  出码 4 就是为它们设的。它们各自落在哪几秒，要按交付运行自己的逐用例表来读：
+  `RealAssetTest` 1785.6 ms（其中 1550.2 在 `test_drawn_real_nodes_render`）、唯
+  一的 `TightBudgetPressureTest` 用例 1212.0 ms、 `FallbackParityTest` 合计
+  310.4 ms，还有 `GuiLinkageTest` 那一片 2.1 s 的子进程。某个 tier 已记录的运行
+  若没测过某个用例，表里会打印 `no recorded default run measures it either`，而
+  不是硬塞给它一个秒数。
 
-The slices that bind are the contract 10.8 re-cut taken on the merged `d1c86f9` tree, which 10.26
-restates as the ruling: core 4 s, render 4 s, ui 11 s, cli 20 s, static 3 s and steps 3 s, summing
-to 45 s against the 50 s guard the delivered tier answers to. 10.8 keeps that 5 s as slack on the clock,
-not an allowance, and 10.8's round-7 paragraph records what a finished run actually costs on `4082ce3`:
-54.19, 60.85 and 61.55 s with the harness's own offscreen plugin, and 78.13 s with a real window. Neither
-figure fits the sum or the guard, so the numbers below are quoted against the slices as a distribution and
-not against a claim that the tier clears them. The older
-phase 8 line in the same section (ui 16 s, cli 16 s, steps 2 s) is marked superseded there and
-spends nothing here. `test_cli_vram_pressure` is not a separate line: its
-default cases are inside the cli figure.
+有约束力的那组切片，是契约 10.8 在合并后的 `d1c86f9` 代码库上重切出来的，10.26
+又把它作为裁定重述了一遍：core 4 s、render 4 s、ui 11 s、cli 20 s、static 3 s 与
+steps 3 s，加总 45 s，而交付的 tier 要守的时限护栏是 50 s。10.8 把这 5 s 留作时
+钟余量，没有把它当成一份额度。10.8 的第 7 轮段落记下 `4082ce3` 上一次完成运行实
+际花掉的时间：用测试框架自带的离屏插件分别是 54.19、60.85 与 61.55 s，用真实窗口
+是 78.13 s。这两个数都超出了加总，也超出了时限护栏。所以下面的数字只把这些切片当
+作分布来引用，不据此宣称这个 tier 通过了它们。更旧的 phase 8 那一行还在同一节里
+（ui 16 s、cli 16 s、steps 2 s），那里已标为取代，在本页不占任何预算。
+`test_cli_vram_pressure` 不单独占一行：它的 default 用例已经算进 cli 这个数字。
 
-Every dev4 suite is green and no self test row is blocked: no contract member this run depends on
-is still owed. The seven default skips are all tier gates, none is an asset gap or a sibling's
-debt. The recorded default run measured 41.26 s against the 45 s guard with the pair 1.19x at the start and
-1.02x at the end, and all five finished runs of the delivered tree read 786 pass / 0 fail / 0 error / 7 skip
-(0 blocked) with exit 0. The ui gain
-phase 9 brought is still there and is still dev3's accounting, not a dev4 improvement: `3b2033a`
-pre-starts the
-shared child processes for the unittest runner as well as for `main()`, which is what took the ui
-pair from the 17.39 s this page used to record to 9.06 to 9.97 s across the five finished runs here, and the two `test_ui_app`
-failures this page used to carry (the 4.3 and 4.6 dev3 assertions) are green cases now, 75 pass and
-0 fail where the phase 8 record had 64 pass and 2 fail. The 44.99 s run, the nine 43.05 to 45.66 s
-runs and the 45.08 s budget abort stay in the ledger above as the history of the phase 8 tree; they
-are not the delivered number on this one.
-One of those nine, the 44.31 s run, carried a `test_static_rules` matrix failure of dev4's own:
-the README rows had not yet been regenerated from the map after a case moved. That is why the
-requirement matrix above was regenerated from the guard's own helpers (`REQUIREMENT_MAP`,
-`_matrix_row` and `_status_cell`) rather than retyped by hand, and the same is true of the two rows
-this phase moved from in flight to proven. A run whose `ATREEVIEWER_ASSETS`
-points at an empty directory still passes every row it can: re-taken on this tree after the README
-re-base, `--suite static` printed `suite test_static_checks 2132 ms 18 pass 0 fail 0 error 0 skip`,
-`suite test_static_rules 480 ms 46 pass 0 fail 0 error 0 skip` and
-`TOTAL 69 pass, 0 fail, 0 error, 0 skip (0 blocked) in 4.33s of the 45s budget` -- 64 rules across the two
-files, 69 rows with the five step rows -- beside the pair the delivered code now owes it, `start (1.03x
-stall ... ), end (1.29x stall ... ) -- both inside the 1.60 quiet band`. It then
-exits **4** with `NOT GREEN: no shipped asset evidence in this run (exit code 4)`, names
-`missing tiers A,B,C,D` with the directory it looked in, and gives both ways forward, which is the
-negative case `AssetGateTest` proves from the outside. [cache/tmp/p15_static_gate.txt] The same pair of
-files, run with the shipped assets present as the ordinary static gate of acceptance item 4, printed
-`TOTAL 69 pass, 0 fail, 0 error, 0 skip (0 blocked) in 4.17s of the 45s budget` and exited 0.
-[cache/tmp/p15_static_pair.txt] The wave A tree, that same ordinary static gate re-taken with the
-shipped assets present, prints `suite test_static_checks 2102 ms 18 pass 0 fail 0 error 0 skip`,
-`suite test_static_rules 515 ms 53 pass 0 fail 0 error 0 skip` and
-`TOTAL 76 pass, 0 fail, 0 error, 0 skip (0 blocked) in 4.22s of the 45s budget` beside `start (1.06x
-stall ...), end (1.27x stall ...) -- both inside the 1.60 quiet band`, and exits 0: 71 rules across the
-two files, 76 rows with the five step rows, the seven extra rules being `FrameEvidenceGateTest`.
-[cache/tmp/p16_static_pair.txt] The empty-assets negative case one paragraph above belongs to the phase
-15 tree's log; dev4 did not re-take it here and says so rather than carrying its 4.33 s forward.
+dev4 的每个 suite 都通过，self test 也没有哪一行处于阻塞：这次运行所依赖的契约成
+员，没有一个仍未交付。七个 default 跳过全是 tier 门禁，没有一个出自资产缺口或兄
+弟还缺的部分。已记录的 default 运行相对 45 s 时限护栏测得 41.26 s，这一对读作起
+始 1.19x、结束 1.02x。交付的代码库上有五次跑完的运行，读数都是 786 pass / 0 fail
+/ 0 error / 7 skip（0 blocked），退出码都是 0。 phase 9 带来的 ui 收益仍在，仍
+记在 dev3 名下，与 dev4 的改进无关：`3b2033a` 预启动共享的子进程，不只为
+`main()`，也为 unittest 运行器。ui 这一对因此从本页早先记录的 17.39 s，降到五次
+跑完记录的 9.06 到 9.97 s。本页过去记着两处 `test_ui_app` 失败（dev3 的 4.3 与
+4.6 断言），如今它们是通过的用例，75 pass 与 0 fail；phase 8 的记录是 64 pass 与
+2 fail。44.99 s 那次运行、九次 43.05 到 45.66 s 的运行，还有 45.08 s 的预算中
+止，都留在上面的记录表里，讲的是 phase 8 那个代码库的历史，不是这个代码库上交付
+的数字。那九次里， 44.31 s 那次出过一次 dev4 自己的 `test_static_rules` 矩阵失
+败：一个用例移动之后， README 的行还没有从映射重新生成。所以上面的需求矩阵是由那
+组自我保护的辅助函数（`REQUIREMENT_MAP`、`_matrix_row` 与 `_status_cell`）重新生
+成的，不是手工重敲；本阶段从 in flight 移到 proven 的那两行也是这样来的。某次运
+行把 `ATREEVIEWER_ASSETS` 指向空目录，仍然能通过它能通过的每一行：README 重基之
+后，在当前代码库上重取时，`--suite static` 打印
+`suite test_static_checks 2132 ms 18 pass 0 fail 0 error 0 skip`、
+`suite test_static_rules 480 ms 46 pass 0 fail 0 error 0 skip` 与
+`TOTAL 69 pass, 0 fail, 0 error, 0 skip (0 blocked) in 4.33s of the 45s budget`
+-- 这里的 69 行是两份文件共 64 条规则加上五条 step 行。与它并列的还有交付代码如
+今没能给出的那一对读数：
+`start (1.03x stall ... ), end (1.29x stall ... ) -- both inside the 1.60 quiet band`
+。随后这次运行以 **4** 退出，给出
+`NOT GREEN: no shipped asset evidence in this run (exit code 4)`，点名
+`missing tiers A,B,C,D`，列出它查看了哪些目录，又给出两条可走的路 -- 这正是
+`AssetGateTest` 要从外部证明的那个负例。[cache/tmp/p15_static_gate.txt] 还是这两
+个文件，这次已发布资产就位，按验收项 4 的常规 static 门禁跑，打印
+`TOTAL 69 pass, 0 fail, 0 error, 0 skip (0 blocked) in 4.17s of the 45s budget`
+，并以 0 退出。 [cache/tmp/p15_static_pair.txt] wave A 那个代码库在已发布资产就
+位时重取了同一个常规 static 门禁，打印
+`suite test_static_checks 2102 ms 18 pass 0 fail 0 error 0 skip`、
+`suite test_static_rules 515 ms 53 pass 0 fail 0 error 0 skip` 与
+`TOTAL 76 pass, 0 fail, 0 error, 0 skip (0 blocked) in 4.22s of the 45s budget`
+，并列着
+`start (1.06x stall ...), end (1.27x stall ...) -- both inside the 1.60 quiet band`
+，同样以 0 退出：这里的 76 行是两份文件共 71 条规则加上五条 step 行，多出的七条
+就是 `FrameEvidenceGateTest`。 [cache/tmp/p16_static_pair.txt] 前面提到的那个空
+资产负例属于 phase 15 那个代码库的日志；dev4 没有在这里重取，也直说了这一点，而
+不是沿用它的 4.33 s。
 
-Per suite, from the recorded 41.60 s delivered run (the ledger's `default` entry timestamped
-`2026-11-30T17:57:02Z`, witness 1.04x at the start and 1.52x when the run ended, both inside the
-1.60 quiet band but drifting up as the run went on), beside the same suite
-timers from the 156.40 s sixteen-competitor probe -- which is contract 10.30's phase 14 log at a 6.22x
-single sample, because dev4 did not re-run a sixteen-competitor probe on this tree and says so rather than
-carrying the column silently -- against
-the contract 10.8 slices the section re-cut at merged `d1c86f9` sets and 10.26
-ratifies (core 4 s, render 4 s, ui 11 s, cli 20 s, static 3 s, steps 3 s):
+逐 suite 的计时来自记录在案的这次 41.60 s 交付运行，也就是记录表里时间戳为
+`2026-11-30T17:57:02Z` 的 `default` 条目。它的见证读数（witness）起始 1.04x、运
+行结束时 1.52x：两者都在 1.60 安静区间内，数值却随运行推进往上漂。旁边并列的一列
+来自 156.40 s 十六竞争者探针，测的是同样的 suite 计时器 -- 那一份出自契约 10.30
+的 phase 14 日志，单样本 6.22x。dev4 没有在当前代码库上重跑十六竞争者探针，也直
+说了这一点，而不是悄悄把那一列沿用过来。切片一列对照契约 10.8，即这一节在合并的
+`d1c86f9` 处重切、由 10.26 批准的那一组（core 4 s、render 4 s、ui 11 s、 cli 20
+s、static 3 s、steps 3 s）：
 
-| suite | items | ms, recorded run | ms, phase 14 loaded probe | slice |
+| suite | 条目数 | ms，记录在案的那次运行 | ms，phase 14 带负载探针 | 切片 |
 |-------|-------|----------------|--------------------------|-------|
-| `test_cli_end_to_end` (dev4) | 98 pass, 2 skip | 14889 | 128733 | cli 20 s |
+| `test_cli_end_to_end` (dev4) | 98 pass，2 skip | 14889 | 128733 | cli 20 s |
 | `test_cli_empty_session` (dev4) | 20 pass | 2301 | 2863 | cli 20 s |
-| `test_cli_vram_pressure` (dev4) | 7 pass, 5 skip | 1551 | 1701 | cli 20 s |
-| **the cli trio, summed** | 132 rows measured | **18741 (18.74 s)** | 133297 (133.30 s) | **cli 20 s** |
+| `test_cli_vram_pressure` (dev4) | 7 pass，5 skip | 1551 | 1701 | cli 20 s |
+| **cli 三件套，求和** | 132 行实测 | **18741 (18.74 s)** | 133297 (133.30 s) | **cli 20 s** |
 | `test_static_rules` (dev4) | 53 pass | 571 | 434 | static 3 s |
 | `test_static_checks` (dev4) | 18 pass | 2528 | 2290 | static 3 s |
 | `test_format_synthetic` (dev4) | 31 pass | 97 | 85 | core 4 s |
@@ -1294,396 +1268,399 @@ ratifies (core 4 s, render 4 s, ui 11 s, cli 20 s, static 3 s, steps 3 s):
 | `test_render_channels` (dev2) | 81 pass | 1433 | 1517 | render 4 s |
 | `test_render_debug` (dev2) | 45 pass | 1424 | 1380 | render 4 s |
 | `test_render_voxel` (dev2) | 29 pass | 332 | 344 | render 4 s |
-| `test_ui_app` (dev3, a suite this tree no longer has) | 78 pass | 6571 | 6246 | ui 11 s |
+| `test_ui_app` (dev3，当前代码库已不再有的一个 suite) | 78 pass | 6571 | 6246 | ui 11 s |
 | `test_ui_docks` (dev3) | 167 pass | 4029 | 3681 | ui 11 s |
-| steps, the four assets and the JSON demo | 5 pass | 1545 | 1752 | steps 3 s |
+| steps、四个资产与 JSON 演示 | 5 pass | 1545 | 1752 | steps 3 s |
 
-Three item counts moved since this table last ran. One is dev4's own phase 16 wave A work:
-`test_static_rules` 46 to 53 pass is the seven `FrameEvidenceGateTest` rules ruling 10.32 interface 3
-asked for. Two belong to the merged baseline `7471529` this branch started from rather than to
-measurement noise: `test_core_format` 129 to 139 is dev1's and `test_ui_app` 75 to 78 is dev3's, both
-carried in from main. The loaded column's 128733 and 434 ms belong to the 96-case and 37-case
-shapes of the phase 14 tree, which is one reason that column is labelled as a log rather than a
-comparison. No sibling suite changed count between those two columns beyond those two, and the seconds every sibling row reports moved by 0 to 24% between the two
-columns above while `test_cli_end_to_end` moved by 7.4x, because the loaded column is the column
-where the Qt and CLI child processes stop getting a core.
+这张表上次生成之后，有三处条目数变了。一处来自 dev4 自己的 phase 16 wave A 工
+作： `test_static_rules` 从 46 涨到 53 pass，涨的正是裁定 10.32 向接口 3 要求的
+那七条 `FrameEvidenceGateTest` 规则。另外两处来自本分支起步时所在的合并基线
+`7471529`，不是测量噪声： `test_core_format` 从 129 到 139 属于 dev1，
+`test_ui_app` 从 75 到 78 属于 dev3，两者都从 main 带进来。带负载那一列的 128733
+与 434 ms，对应 phase 14 那个代码库 96 用例与 37 用例的形状，这也是那一列标成日
+志、而不是标成对照的原因之一。除了这两处，没有别的兄弟 suite 在这两列之间改过数
+量。上面两列之间，每条兄弟行报出的秒数动了 0 到 24%，`test_cli_end_to_end` 却动
+了 7.4x，因为带负载那一列量的正是 Qt 与 CLI 子进程抢不到核心时的情形。
 
-The format 5 wave moved the items column wholesale, which the table above does not carry: a default run
-of this tree measures 1198 cases -- `test_cli_end_to_end` 125 (1 skip), `test_cli_empty_session` 31,
-`test_cli_vram_pressure` 4 pass and 3 skip, `test_static_rules` 58, `test_static_checks` 19,
-`test_format_synthetic` 32, `test_core_format` 186, `test_material_columns` 12 (1 skip),
-`test_channels_synthetic` 28, `test_render_channels` 124, `test_render_debug` 56, `test_render_voxel` 76,
-`test_ui_docks` 281, `test_ui_warmup` 30, `test_fixture_shape` 20, `test_model_strings` 55,
-`test_refusal_surfaces` 26, `test_gates_wired` 14 (3 skip), `test_run_audit` 6, `test_cli_draw_cover` 2
-and `test_cli_draw_proxy` 5, plus the five steps and demo rows -- with `tests/test_ui_app.py`'s 78 rows
-retired rather than redistributed, and the 31 cases that read shipped bake counts off one asset gone with
-the assertions they pinned. The seconds columns above stay where the phase 16 record put them.
+format 5 那一波改写了整列条目数，上面的表还没跟上：当前代码库的一次 default 运行
+测得 1198 个用例 -- `test_cli_end_to_end` 125（1 skip）、
+`test_cli_empty_session` 31、 `test_cli_vram_pressure` 4 pass 与 3 skip、
+`test_static_rules` 58、 `test_static_checks` 19、 `test_format_synthetic` 32、
+`test_core_format` 186、 `test_material_columns` 12（1 skip）、
+`test_channels_synthetic` 28、 `test_render_channels` 124、`test_render_debug`
+56、 `test_render_voxel` 76、 `test_ui_docks` 281、`test_ui_warmup` 30、
+`test_fixture_shape` 20、 `test_model_strings` 55、`test_refusal_surfaces` 26、
+`test_gates_wired` 14（3 skip）、 `test_run_audit` 6、`test_cli_draw_cover` 2 与
+`test_cli_draw_proxy` 5，加上五条 steps 与演示行 -- `tests/test_ui_app.py` 的那
+78 行是退役，不是重新分配；31 个从某个资产读取已发布烘焙计数的用例，也随它们锁
+定的断言一起消失了。上面的秒数列仍停在 phase 16 记录给它们的位置。
 
-The same machine, the same command, the two sides of interface 3 side by side, because "what did this
-change buy the suite" is a question only a tier can answer: with the baseline `atreeviewer/cli/
-controller.py` and `tests/test_static_rules.py` checked back out (46 static rules, no `pixel_evidence`
-keyword anywhere) the tier prints `TOTAL 799 pass, 0 fail, 0 error, 7 skip (0 blocked) in 42.38s of the
-45s budget` beside `start (1.04x stall ...), end (1.37x stall ...) -- both inside the 1.60 quiet band`,
-with the trio at 15052 + 2344 + 1522 = 18918 ms. The delivered tree then ran four times: `TOTAL 806
-pass, 0 fail, 0 error, 7 skip in 41.23s` (trio 18622 ms, pair 1.03x and 1.34x), `41.85s` (trio 18606 ms,
-pair 1.90x and 1.34x, so the machine was busy when that one started and got quieter), `43.15s` (trio
-19508 ms, pair 1.07x and 1.57x) and the recorded run of the table above, `41.60s` with the trio at
-14889 + 2301 + 1551 = 18741 ms, pair 1.04x and 1.52x.
-[cache/tmp/p16_tier1.txt] [cache/tmp/p16_tier_before1.txt] [cache/tmp/p16_tier_after1.txt]
-[cache/tmp/p16_tier_after2.txt] [cache/tmp/p16_tier_final.txt]
-Four runs of one tree put the trio between 18.61 s and 19.51 s and the single before-run sits inside
-that range at 18.92 s. So interface 3 does not measurably shorten the cli trio, and it does not lengthen
-it either; the 0.90 s spread between runs of the identical tree is larger than any gap the before-run
-shows, which is exactly what the pair that straddled the band warns a reader about. That is the expected
-shape, not a missed saving: the CLI is the one consumer that always asks for evidence, because every
-frame the trio draws is a frame an assertion reads, so the work interface 3 takes off the table was never
-inside the trio's 20 s. Against the 20.83 s the leader measured on the merged tree, this branch's trio
-measures 18.61 to 19.51 s, and none of that movement is attributable to interface 3; what interface 3
-buys is the interactive frame of the table above, 55.30 ms of its 56.03 ms, which is not in the cli
-slice at all.
+把接口 3 的两边并排放到同一台机器、同一条命令上，因为只有 tier 才能回答“这一次改
+动给套件买到了什么”：把 `atreeviewer/cli/controller.py` 与
+`tests/test_static_rules.py` 检出回基线（46 条 static 规则，任何地方都没有
+`pixel_evidence` 关键字）时，这个 tier 打印
+`TOTAL 799 pass, 0 fail, 0 error, 7 skip (0 blocked) in 42.38s of the 45s budget`
+，同一份输出里并列着
+`start (1.04x stall ...), end (1.37x stall ...) -- both inside the 1.60 quiet band`
+，三件套为 15052 + 2344 + 1522 = 18918 ms。随后交付的代码库跑了四次：
+`TOTAL 806 pass, 0 fail, 0 error, 7 skip in 41.23s`（trio 18622 ms，pair 1.03x
+与 1.34x）、`41.85s`（trio 18606 ms，pair 1.90x 与 1.34x，所以那次开始时机器是忙
+的、后来变安静了）、`43.15s`（trio 19508 ms，pair 1.07x 与 1.57x），最后一次就是
+上表记录在案的 `41.60s`，trio 为 14889 + 2301 + 1551 = 18741 ms，pair 1.04x 与
+1.52x。 [cache/tmp/p16_tier1.txt] [cache/tmp/p16_tier_before1.txt]
+[cache/tmp/p16_tier_after1.txt] [cache/tmp/p16_tier_after2.txt]
+[cache/tmp/p16_tier_final.txt] 交付代码库四次运行的 trio 落在 18.61 s 到 19.51 s
+之间，唯一那次 before 运行的 18.92 s 就在这个区间里。所以接口 3 既没有可测地缩
+短 cli trio，也没有把它拉长；同一代码库两次运行之间就有 0.90 s 的散布，比 before
+运行显示的任何差距都大，而那一对跨在波段两侧的读数，正是为了让读者看到这种情
+形。这是预期的形状，而不是遗漏了什么节省：CLI 是唯一一个总是要求证据的消费者，
+trio 画的每一帧都有某个断言在读取，所以接口 3 省掉的那份工作从来就不在 trio 的
+20 s 里。 leader 在合并的代码库上测得 20.83 s，本分支的 trio 测得 18.61 到 19.51
+s，这段差值里没有一分应该归因于接口 3；接口 3 买到的是上表那一帧交互帧， 56.03
+ms 中的 55.30 ms，而这一帧压根不在 cli 切片里。
 
-Three of the ten default runs whose numbers are quoted on this page stopped at the guard, so their suite rows
-are a prefix of the tier and not the tier, and the prefix is where the negative finding lives. The phase 14
-logs, kept because 10.31 names them as the failure the pair has to explain, are the model of that: the
-45.86 s stop at a single 1.75x reading
-had spent core 4.63 of 4 s, render 3.72 of 4 s, static 3.88 of 3 s and the dev4 cli
-trio 26.20 of 20 s before `test_ui_app` was cut off; the 45.26 s stop at a 1.07x reading had core 4.74 of
-4 s, render 3.74 of 4 s, static 3.57 of 3 s, the trio 21.65 of 20 s and `test_ui_app` complete at 6.66 s,
-with `test_ui_docks` cut off; the 46.46 s stop at a 1.04x reading had core 5.02 of 4 s, render 3.96 of
-4 s, static 4.51 of 3 s and the trio 25.41 of 20 s, cut off inside `test_ui_app`. The last two are the
-finding: the twelve suites all three of those runs and the finished 42.80 s run of that tree measured -- every
-row of that table except `test_ui_app`, `test_ui_docks` and the steps row -- cost 31.27 s in the finished
-run, 33.70 s in the 1.07x stop and 38.90 s in the 1.04x stop, and the individual rows moved the same way
-(`test_cli_end_to_end` 17426 ms to 20826 ms, `test_static_checks` 2221 to 3663, `test_core_format` 2252
-to 3068). A quiet-band reading therefore does not promise a finish, which limit two of [The load
-witness](#the-load-witness) states from those logs instead of from a model of the machine.
+本页引用过数字的十次 default 运行里，有三次撞到时限护栏，所以它们的 suite 行只是
+tier 的一个前缀而非 tier 本身，而那个负面发现就在前缀里。phase 14 的日志保留下
+来，是因为 10.31 点名这一对要解释的那个失败正是它们，它们就是这种情形的样本：单
+样本 1.75x 读数下 45.86 s 的那次停止，`test_ui_app` 截断之前已花掉 core 4.63 对
+4 s、render 3.72 对 4 s、static 3.88 对 3 s，dev4 的 cli trio 26.20 对 20 s；
+1.07x 读数下 45.26 s 的那次停止，core 4.74 对 4 s、render 3.74 对 4 s、static
+3.57 对 3 s、trio 21.65 对 20 s，`test_ui_app` 以 6.66 s 完成，`test_ui_docks`
+就此截断；1.04x 读数下 46.46 s 的那次停止，core 5.02 对 4 s、render 3.96 对 4
+s、static 4.51 对 3 s、trio 25.41 对 20 s，停在 `test_ui_app` 内部。那个发现出自
+后两次：那三次运行和这个代码库 42.80 s 那次完成运行共同测过的十二个 suite -- 那
+张表除 `test_ui_app`、`test_ui_docks` 与 steps 行之外的每一行 -- 在完成的那次运
+行里合计花 31.27 s，在 1.07x 那次停止里 33.70 s，在 1.04x 那次停止里 38.90 s；单
+个行也以同样方式移动（`test_cli_end_to_end` 从 17426 ms 到 20826 ms、
+`test_static_checks` 从 2221 到 3663、`test_core_format` 从 2252 到 3068）。因此
+一个安静波段的读数并不能保证一次跑完，而[运行环境见证读数](#the-load-witness)一
+节的第二条限制，正是这样出自那些日志，而不是出自某个机器模型。
 
-This phase's own stopped runs say the same thing with the pair beside it, and they are printed rather than
-inferred. The before-tree run that stopped at 47.29 s on a 1.19x start sample still printed its three cli
-rows before the cut -- `test_cli_end_to_end` 20530 ms, `test_cli_empty_session` 3108 ms,
-`test_cli_vram_pressure` 1799 ms, a 25.44 s trio against a 20 s slice -- and then
-`BUDGET EXCEEDED: selftest budget 45.0s exceeded while running suite test_ui_docks`. The delivered-tree run
-that stopped at 46.39 s printed 19318, 2727 and 1740 ms -- 23.79 s of trio -- and died in the same suite, and
-it is the run whose pair crosses the band: 1.32x inside it at the start, 1.67x above it when the guard took
-the run. The third stop, the before-tree 45.36 s one, is the other shape: it completed all fourteen suites and
-775 cases, the trio rows printed 23.97 s, and the clock passed 45 s on the way out, so it prints no
-`BUDGET EXCEEDED ... while running suite` line at all -- just `TOTAL 775 pass, 0 fail, 0 error, 7 skip (0
-blocked) in 45.36s of the 45s budget`, the single start witness at 1.03x, and the generic prefix refusal,
-because the finish sample that would have said more is the code this phase added. On the delivered tree the
-same completion path is where `load witness (when the run ended)` prints, which is the label all five finished
-runs carry. So the trio is over its slice in every stopped run of both trees,
-and the pair is what tells a reader whether the run got quiet on the way out or busy.
-[cache/tmp/p15_stop_suites.txt]
+本阶段自己那几次停下来的运行，配上那一对读数，也指向同一件事；而且这些数字是打印
+出来的，不是推断出来的。那次 before 代码库运行起始样本 1.19x，停在 47.29 s，截断
+之前仍打印了三行 cli：`test_cli_end_to_end` 20530 ms、`test_cli_empty_session`
+3108 ms、`test_cli_vram_pressure` 1799 ms，也就是 trio 25.44 s，对照 20 s 的切
+片；然后就是
+`BUDGET EXCEEDED: selftest budget 45.0s exceeded while running suite test_ui_docks`
+。停在 46.39 s 的交付代码库运行打印了 19318、2727 与 1740 ms -- 23.79 s 的 trio
+-- 同样停在这个 suite 里，而它的起止读数对正跨在波段两侧：起始时 1.32x 在波段
+内，护栏叫停这次运行时 1.67x 已在波段之上。第三次停止来自 before 代码库，那次
+45.36 s，形状不同：它跑完了全部十四个 suite 与 775 个用例，trio 行打印出 23.97
+s，时钟是在收尾阶段越过 45 s 的，所以根本不打印
+`BUDGET EXCEEDED ... while running suite` 那一行，只有
+`TOTAL 775 pass, 0 fail, 0 error, 7 skip (0 blocked) in 45.36s of the 45s budget`
+、单样本起始见证读数 1.03x，以及通用的前缀拒绝，因为那个本可以给出更多结论的完
+成样本，正是本阶段新加的代码。在交付的代码库上，完成这条路径时会打印
+`load witness (when the run ended)`，五次完成过的运行都带着这个标签。所以两个代
+码库每一次停下来的运行里，trio 都超出切片；而这一对读数让读者看到的，是那次运行
+在收尾阶段变安静了还是变忙了。 [cache/tmp/p15_stop_suites.txt]
 
-Against those slices, using that section's own grouping -- every number below a suite row a run printed, so
-the group sums are the sums of those rows -- the recorded 41.26 s run at a 1.19x start and a 1.02x end reads
-core 3.50 of 4 s, render 2.94 of 4 s, ui 9.06 of 11 s, static 2.54 of 3 s, steps 1.56 of 3 s and the dev4 cli
-trio **21.34 of 20 s**: five of six groups fit and the trio does not. [cache/tmp/p15_group_sums.txt]
+对照那些切片，就用这一节自己的分组 -- 下面每个数字都取自某次运行打印的 suite
+行，因此各组的和就是那些行的和 -- 记录在案的 41.26 s 那次运行，起始 1.19x、结束
+1.02x，读出 core 3.50 对 4 s、render 2.94 对 4 s、ui 9.06 对 11 s、static 2.54
+对 3 s、steps 1.56 对 3 s，而 dev4 的 cli trio **21.34 对 20 s**：六组里有五组都
+落在切片内，越界的只有 trio。[cache/tmp/p15_group_sums.txt]
 
-The same sum taken off every run this phase logged, so the slice comparison is not made on the friendliest
-row -- a group is over when its own run printed over, and the two stopped runs list only what they printed:
+同一套求和取自本阶段记录下的每一次运行，切片的对照也不挑最宽松的那一行 -- 一个组
+越界，就以它自己那次运行打印出的越界为准；两次停下来的运行也只列出打印过的东西：
 
-| run (total, witness pair) | core / 4 s | render / 4 s | ui / 11 s | cli trio / 20 s | static / 3 s | steps / 3 s |
+| 运行（总时长，见证读数对） | core / 4 s | render / 4 s | ui / 11 s | cli trio / 20 s | static / 3 s | steps / 3 s |
 |---|---|---|---|---|---|---|
-| before tree, 47.29 s stop, 1.19x -> none | not printed | not printed | not printed | **25.44** | not printed | not printed |
-| before tree, 45.36 s stop, 1.03x -> none | **4.26** | 2.61 | 9.84 | **23.97** | 2.73 | not printed |
-| before tree, 45.00 s, 1.41x -> none | 3.72 | 3.14 | 10.44 | **22.81** | 2.92 | 1.64 |
-| before tree, 44.23 s, 1.04x -> none | 3.68 | 3.20 | 9.21 | **22.84** | **3.40** | 1.57 |
-| delivered, 46.39 s stop, 1.32x -> 1.67x | not printed | not printed | not printed | **23.79** | not printed | not printed |
-| delivered, 41.42 s, 1.07x -> 1.03x | 3.33 | 2.91 | 9.56 | **21.19** | 2.55 | 1.55 |
-| delivered, 42.52 s, 1.08x -> 1.76x | 3.79 | 3.26 | 9.91 | **20.83** | 2.78 | 1.67 |
-| delivered, 43.74 s, 1.04x -> 1.03x | 3.62 | 3.06 | 9.97 | **21.97** | **3.09** | 1.68 |
-| delivered, 43.56 s, 1.03x -> 1.02x | 3.65 | 2.80 | 9.81 | **22.47** | 2.89 | 1.62 |
-| delivered, **41.26 s recorded**, 1.19x -> 1.02x | 3.50 | 2.94 | 9.06 | **21.34** | 2.54 | 1.56 |
+| before 代码库，47.29 s 停止，1.19x -> none | 未打印 | 未打印 | 未打印 | **25.44** | 未打印 | 未打印 |
+| before 代码库，45.36 s 停止，1.03x -> none | **4.26** | 2.61 | 9.84 | **23.97** | 2.73 | 未打印 |
+| before 代码库，45.00 s，1.41x -> none | 3.72 | 3.14 | 10.44 | **22.81** | 2.92 | 1.64 |
+| before 代码库，44.23 s，1.04x -> none | 3.68 | 3.20 | 9.21 | **22.84** | **3.40** | 1.57 |
+| 交付，46.39 s 停止，1.32x -> 1.67x | 未打印 | 未打印 | 未打印 | **23.79** | 未打印 | 未打印 |
+| 交付，41.42 s，1.07x -> 1.03x | 3.33 | 2.91 | 9.56 | **21.19** | 2.55 | 1.55 |
+| 交付，42.52 s，1.08x -> 1.76x | 3.79 | 3.26 | 9.91 | **20.83** | 2.78 | 1.67 |
+| 交付，43.74 s，1.04x -> 1.03x | 3.62 | 3.06 | 9.97 | **21.97** | **3.09** | 1.68 |
+| 交付，43.56 s，1.03x -> 1.02x | 3.65 | 2.80 | 9.81 | **22.47** | 2.89 | 1.62 |
+| 交付，**41.26 s 记录在案**，1.19x -> 1.02x | 3.50 | 2.94 | 9.06 | **21.34** | 2.54 | 1.56 |
 
-The cli trio is over in all eight runs that measured it, on both trees, which is the finding 10.31 dispatched
-the trims for. Nothing else is over on the delivered tree in the recorded run, and two other cells are over
-somewhere: static at 3.09 s in the 43.74 s run (against 3.40 s in a before-tree run, so the nine added rules
-did not create that) and core at 4.26 s in the before-tree 45.36 s stop (every delivered run reads 3.33 to
-3.79 s). The narrow tiers are not comparable in this column -- `--quick` prints 13.38 s of trio because twelve of the
-thirteen cases it skips sit in those three suites and `test_cli_vram_pressure` collapses to 0.3 ms there, and
-`--full` prints 41.38 s because it runs the seven the default tier leaves out -- so only the default tier
-is quoted against the slices, as 10.16 requires.
+cli trio 在测到它的八次运行里全部越界，两个代码库都是。10.31 派下来的那些削减，
+要处理的正是这个发现。记录在案的那次运行里，交付的代码库里没有别的东西越界；另有
+两格在别处越界：43.74 s 那次运行的 static 为 3.09 s（对照某次 before 代码库运行
+的 3.40 s，所以新增的九条规则并没有造成那一格），以及 before 代码库 45.36 s 那次
+停止的 core 为 4.26 s（交付的每一次运行都读出 3.33 到 3.79 s）。窄 tier 在这一列
+上没有可比性：`--quick` 打印 13.38 s 的 trio，因为它跳过的十三个用例里有十二个落
+在那三个 suite 里，而 `test_cli_vram_pressure` 在那里塌到 0.3 ms；`--full` 打印
+41.38 s，因为它跑的是 default tier 留下的那七个。所以只拿 default tier 对照切
+片，正如 10.16 所要求的。
 
-The tightest slice after this change is still the dev4 cli trio, as it was before it, and 10.31 asked dev4 to
-buy seconds back rather than argue about the cut. The two trees were run against each other in the delivered
-tier, same command, same shipped 45 s guard, no `--suite` narrowing, because the ruling charges the delivered
-number: the before tree (`9f178e9`) printed trios of 22.81 s (45.00 s total), 22.84 s (44.23 s) and 23.97 s
-(the 45.36 s run that completed all fourteen suites and still lost the clock), and 25.44 s on the run it
-stopped on; the delivered tree (`40514a5`) printed 20.83 s (42.52 s), 21.19 s (41.42 s), 21.34 s (41.26 s, the
-recorded run), 21.97 s (43.74 s) and 22.47 s (43.56 s), plus 23.79 s on the run the guard stopped. Three
-complete before-tree trios average **23.21 s** and five finished after-tree trios **21.56 s**, so the trims
-bought **1.65 s** [cache/tmp/p15_tier_ab_summary.txt, cache/tmp/p15_tier_ab2_summary.txt -- the two batch
-drivers that took all ten runs, each with its per-suite rows, witness pair and exit code], and the
-per-suite rows moved with them: `test_cli_end_to_end` 18177.6 to 19387.2 ms become
-16753.7 to 18428.8 ms, `test_cli_empty_session` 2785.5 to 2976.3 ms become 2298.1 to 2455.0 ms,
-`test_cli_vram_pressure` 1677.9 to 1795.5 ms become 1571.7 to 1686.2 ms. **That is not the 18.5 s target**: the
-best run this phase printed is 20.83 s, 2.33 s over it, and the recorded run is 2.84 s over. For the history
-this page keeps, the trio was 17.16 to 18.37 s across the six phase 10 runs, 20.25 to 22.53 s across the six
-finished phase 13 runs, 21.07 and 21.84 s in the two finished phase 14 runs, and 19.44 s in the leader's
-merged run at a 1.45x single sample.
+这次改动之后最紧的切片仍然是 dev4 的 cli trio，和改动之前一样；10.31 要求 dev4
+把秒数买回来，而不是去争论这一刀。两个代码库在交付的 tier 里互相对跑，同样的命
+令、同样的已发布 45 s 时限护栏、没有 `--suite` 收窄，因为裁定按交付的数字计算：
+before 代码库（`9f178e9`）打印出 22.81 s 的 trio（总时长 45.00 s）、22.84 s
+（44.23 s）与 23.97 s（跑完全部十四个 suite 却仍然越过时限的那次 45.36 s 运
+行），外加停下来的那次 25.44 s；交付的代码库（`40514a5`）打印了 20.83 s（42.52
+s）、21.19 s（41.42 s）、21.34 s（41.26 s，记录在案的那次）、21.97 s（43.74 s）
+与 22.47 s（43.56 s），加上护栏叫停那次的 23.79 s。before 代码库三次完成运行的
+trio 平均 **23.21 s**，after 代码库五次完成运行的 trio 平均 **21.56 s**，所以那
+些削减买回了 **1.65 s** [cache/tmp/p15_tier_ab_summary.txt,
+cache/tmp/p15_tier_ab2_summary.txt -- the two batch drivers that took all ten
+runs, each with its per-suite rows, witness pair and exit code]，逐 suite 的行也
+随之移动：`test_cli_end_to_end` 从 18177.6 到 19387.2 ms 变成 16753.7 到 18428.8
+ms，`test_cli_empty_session` 从 2785.5 到 2976.3 ms 变成 2298.1 到 2455.0 ms，
+`test_cli_vram_pressure` 从 1677.9 到 1795.5 ms 变成 1571.7 到 1686.2 ms。**这不
+是那个 18.5 s 的目标**：本阶段打印出的最好一次是 20.83 s，比目标超 2.33 s，记录
+在案的那次超 2.84 s。作为本页保留的历史，trio 在 phase 10 的六次运行之间是 17.16
+到 18.37 s，在 phase 13 的六次完成运行之间是 20.25 到 22.53 s，在 phase 14 两次
+完成运行里是 21.07 与 21.84 s，在 leader 那次合并运行（单样本 1.45x）里是 19.44
+s。
 
-For every second this phase took, the fixture, child or sample it came from, each one measured as the same
-quantity in a before-tree run and an after-tree run of the delivered tier rather than estimated:
+本阶段省下的每一秒都写明来自哪个 fixture、子进程还是采样；每一项都在交付 tier 的
+一次 before 代码库运行与一次 after 代码库运行里实测出同一个数，而不是估算：
 
-| trimmed | before tree | delivered tree | net in the trio | whose rows |
+| 削减项 | before 树 | 交付的树 | trio 中的净收益 | 属于谁的行 |
 | --- | --- | --- | --- | --- |
-| `LoadWitnessTest`: eight of its nine cases now read the pair `setUpClass` samples once, instead of seven cases each spending a fresh 40-burst sample | class rows 495.5, 530.1, 543.2 ms, no shared sample | class rows 145.0, 149.3, 153.5, 156.2, 158.9 ms **plus** the shared pair the suite timer now carries (140.9 to 153.7 ms) | **0.23 s** (0.37 s off the case rows, 0.14 s of it arriving again as suite residue) | `LoadWitnessTest` class rows and the `test_cli_end_to_end` fixture residue |
-| `harness.gpu_adapter_present()` caches a positive answer for the process, so the `test_cli_empty_session` class fixture stops re-enumerating Vulkan | class-fixture residue 2773.3, 2819.2, 2964.9 ms | 2289.0, 2359.4, 2379.0, 2386.2, 2445.8 ms | **0.48 s** | suite timer minus case rows, which is the fixture |
-| `PackageEntryTest.test_selftest_flag_forwards_arguments` asks a child to forward `--selftest --list --suite cli` instead of a full `--selftest` | case row 544.5, 555.8, 586.7 ms | 376.7, 385.2, 395.8, 445.2, 494.3 ms | **0.14 s** | one case row inside `test_cli_end_to_end`, child process included |
+| `LoadWitnessTest`：九个用例里现有八个改读 `setUpClass` 采的那一对，不再让七个用例各自再付一次新的 40 次爆发采样 | 类行 495.5、530.1、543.2 ms，没有共享采样 | 类行 145.0、149.3、153.5、156.2、158.9 ms，**外加** suite 计时器现在带上的那一共享对（140.9 到 153.7 ms） | **0.23 s**（用例行上减掉 0.37 s，其中 0.14 s 又以 suite 残留的形式回来） | `LoadWitnessTest` 的类行与 `test_cli_end_to_end` 的 fixture 残留 |
+| `harness.gpu_adapter_present()` 为整个进程缓存一个肯定答复，于是 `test_cli_empty_session` 的类 fixture 不再重新枚举 Vulkan | 类 fixture 残留 2773.3、2819.2、2964.9 ms | 2289.0、2359.4、2379.0、2386.2、2445.8 ms | **0.48 s** | suite 计时器减去用例行，也就是 fixture |
+| `PackageEntryTest.test_selftest_flag_forwards_arguments` 让一个子进程转发 `--selftest --list --suite cli`，而不是完整的 `--selftest` | 用例行 544.5、555.8、586.7 ms | 376.7、385.2、395.8、445.2、494.3 ms | **0.14 s** | `test_cli_end_to_end` 内部的一个用例行，含子进程 |
 
-0.23 + 0.48 + 0.14 = **0.85 s** of the 1.65 s is attributable to those three named changes with the residue
-already netted back, and dev4 says what the rest is instead of claiming it: the one before/after line that
-moved the wrong way is the `test_cli_end_to_end` residue itself (177.0, 180.7 and 186.5 ms on the before tree
-against 291.8 to 337.4 ms on the delivered tree, +0.14 s), which is where the shared witness pair the first row
-removes from the case rows reappears, and the remaining ~0.8 s sits in per-case times no phase 15 edit touched
-(`GuiLinkageTest` 6352.0 to 7245.4 ms before, 5909.8 to 6476.3 ms after), which is run-to-run movement on a
-desktop the team is working on, not a trim. [cache/tmp/p15_class_sums.txt]
+0.23 + 0.48 + 0.14 = **0.85 s**，即 1.65 s 里有 0.85 s 能归到那三处点名的改动
+上；残留已按净额退回计算，而 dev4 只说明余下的是什么，不作论断：前后比较里唯一反
+而变糟的一行是 `test_cli_end_to_end` 的残留本身（before 树上为 177.0、180.7 与
+186.5 ms，交付的树上为 291.8 到 337.4 ms，+0.14 s），第一行从用例行里减掉的那一
+对共享见证读数，正是回到了这里；余下约 0.8 s 落在任何 phase 15 改动都没碰过的逐
+用例耗时里（`GuiLinkageTest` before 为 6352.0 到 7245.4 ms，after 为 5909.8 到
+6476.3 ms）-- 这是团队正在使用的那台桌面机上，一次运行与下一次运行之间的浮动，不
+是一笔削减。[cache/tmp/p15_class_sums.txt]
 
-What the remaining seconds are, from the recorded run's own rows so the shortfall can be checked against a
-print: of its 21.34 s, 3.02 s is class fixture that no case row is charged to (2.36 s of it in
-`test_cli_empty_session`, which builds a session and probes the adapter before its first case), and the case
-rows are dominated by classes that spend their time in a real child process or a real draw --
-`GuiLinkageTest` 6168.3 ms, of which three cases are 5874.7 ms (2082.7 live shell, 2026.6 offscreen window,
-1765.4 `--exit-after` bounded shell), one Qt child each; `PixelEvidenceTest` 3121.8 ms, of which 1862.9 ms is
-`test_channels_are_mutually_exclusive` (1088.8) and `test_alpha_clip_discards_fragments` (774.1), two GL
-programs whose assertion *is* their read-back pixels; `RealAssetTest` 2315.9 ms in that record with
-1737.7 ms in
-`test_drawn_real_nodes_render`, the case that decodes the shipped asset and paints a
-selection through the real upload path (the class holds four cases, not the seven it had before the
-count assertions retired with the bake figures they read; on the 2026-12-21 delivered run it is 1785.6 ms
-with 1550.2 ms in that same case); `NewVerbTest` 1565.2 ms with 1418.9 ms in `test_debug_layer_grammar`;
-`PackageEntryTest` 1430.1 ms, four more children after the one above (320.9 `--cli`, 276.7 `--info`,
-273.4 json stdio, 445.2 the narrowed `--selftest`); `TightBudgetPressureTest` 1229.2 ms in that record,
-1181.4 ms of it in `test_crossing_the_budget_evicts_and_reports_it`, the 40-upload/35-eviction evidence of
-contract 10.27 (that case and its two siblings went with the leaf-row set they pinned, and the class is
-1212.0 ms for its one remaining case on the 2026-12-21 run);
-`ControllerBehaviourTest` 600.2 ms with 477.8 ms in
-`test_a_map_path_that_vanished_still_degrades_without_an_error`; `EnvelopeTest` 592.5 ms in three ~192 ms
-one-shot command forms; and the nine `LoadWitnessTest` cases together 153.5 ms. [cache/tmp/p15_trio_classes.txt]
+余下的秒数花在哪里，答案取自那次已记录运行自己打印的行，这样这笔缺口就能对照一次
+打印来核对：21.34 s 里有 3.02 s 没被任何用例行记下，属于类 fixture（其中 2.36 s
+在 `test_cli_empty_session`，它在第一个用例之前建起一个会话并探测适配器）；用例
+行的大头落在几个把时间花在真实子进程或真实绘制的类上 -- `GuiLinkageTest` 6168.3
+ms，其中三个用例占 5874.7 ms（2082.7 活 shell、2026.6 离屏窗口、1765.4
+`--exit-after` 有界 shell），各带一个 Qt 子进程；`PixelEvidenceTest` 3121.8 ms，
+其中 1862.9 ms 属于 `test_channels_are_mutually_exclusive`（1088.8）与
+`test_alpha_clip_discards_fragments`（774.1）：两个 GL 程序，断言针对的*就是*它
+们回读出来的像素；`RealAssetTest` 在那份记录里 2315.9 ms，其中 1737.7 ms 在
+`test_drawn_real_nodes_render`：这个用例解码正式版资产，再沿真实的上传路径为一个
+选中集出一帧（这个类现有四个用例；数量断言随读取的烘焙数字一起退役之前有七个。
+2026-12-21 的交付运行上是 1785.6 ms，同一用例占 1550.2 ms）；`NewVerbTest`
+1565.2 ms，其中 1418.9 ms 在 `test_debug_layer_grammar`；`PackageEntryTest`
+1430.1 ms，在上面那个之后还有四个子进程（320.9 `--cli`、276.7 `--info`、273.4
+json stdio、445.2 收窄后的 `--selftest`）；`TightBudgetPressureTest` 在那份记录
+里 1229.2 ms，其中 1181.4 ms 在
+`test_crossing_the_budget_evicts_and_reports_it`，即契约 10.27 的 40 次上传/35
+次驱逐证据（那个用例和它的两个同组用例已随锁定的叶行集合一起退役；2026-12-21 的
+运行上，这个类只剩那一个用例，计 1212.0 ms）；`ControllerBehaviourTest` 600.2
+ms，其中 477.8 ms 在
+`test_a_map_path_that_vanished_still_degrades_without_an_error`； `EnvelopeTest`
+592.5 ms，摊在三个一次性命令形态上，各约 192 ms；九个 `LoadWitnessTest` 用例合
+计 153.5 ms。[cache/tmp/p15_trio_classes.txt]
 
-Closing the last 2.33 s would cost one of: deleting or pooling those children, which is what makes their
-promises external ones rather than in-process assertions (10.29 answered exactly this question for the vram
-classes with no), shrinking the frames whose pixels are the assertion, shortening the window the `--exit-after` case needs
-to prove the guard bounds a live shell, or dropping real-asset decode work. dev4 did none of them, so this
-page records 20.83 s as the best printed trio of the delivered tree and 21.34 s as the recorded one, still
-6.7% over the 20 s the merged ruling keeps, and says plainly that reaching 18.5 s inside the shipped 45 s
-guard would cost a behavioural promise, so this phase stops short the way 10.31 tells it to. None of it is new cli product work -- `atreeviewer/**` is untouched in this
-phase -- the group is dev4's own, and contract 10.8's rule sends it to the trims named above rather than to
-another slice re-cut. What the pair costs the tier, stated on both sides of the trade: the header takes one
-sample more than it did (71.6 ms and 72.9 ms of wall clock in the recorded run, against the 68.6 to 72.9 ms
-single sample the before tree printed, so +72.9 ms -- 0.16% of the 45 s guard; the five finished delivered
-runs print header pairs of 140.9 to 153.7 ms), and the shared `setUpClass` pair lands 140.9 to 153.7 ms in
-the `test_cli_end_to_end` residue, while the class rows the seven per-case samples used to pay fell from
-495.5-543.2 ms to 145.0-158.9 ms. Net across those three lines the delivered tier is about 0.16 s
-*cheaper* than the single-sample tier it replaces, not dearer, and measuring two moments instead of one --
-the four `Phase15CostRuleTest` rules are what keep it there.
-The cli figure the ruling charges is the sum of the suite timers, not the wall clock,
-because the wall clock also carries interpreter start and synthetic asset preparation.
+要关掉最后的 2.33 s，代价是下面之一：删掉或池化那些子进程，但子进程正是让这些承
+诺成为外部承诺、而非进程内断言的东西（10.29 针对 vram 那几个类正好回答过这个问
+题，答案是 no）；缩小以像素为断言的那些帧；缩短 `--exit-after` 用例的那段窗口，
+那段窗口用来证明保护能约束一个活 shell；或者放弃真实资产的解码工作。dev4 一件都
+没做，所以本页把 20.83 s 记为交付的树上打印过的最好 trio，把 21.34 s 记为记录在
+案的那次；这个数仍比合并裁定保留的 20 s 超 6.7%。本页也直白地说：想在正式版的 45
+s 保护之内做到 18.5 s，要拿一个行为承诺来换，所以本阶段按 10.31 的要求停在缺口
+处。这些没有一项是新的 cli 产品工作 -- 本阶段没碰过 `atreeviewer/**` -- 这一组是
+dev4 自己的；而契约 10.8 的规则指向上面点名的那些削减，不是把切片再重切一次。这
+一对给 tier 添的开销，要从这项取舍的两边各说明一次：头部比原先多取一次采样（记录
+在案的那次运行里，实际耗时为 71.6 ms 与 72.9 ms，对照 before 树打印的 68.6 到
+72.9 ms 单样本，即 +72.9 ms -- 占 45 s 保护的 0.16%；五次完成过的交付运行打印出
+的头部对为 140.9 到 153.7 ms）；而共享的 `setUpClass` 那一对的 140.9 到 153.7
+ms，落在 `test_cli_end_to_end` 的残留里。与此同时，过去七次逐用例采样要付的类
+行，从 495.5-543.2 ms 降到 145.0-158.9 ms。这三行按净额加起来，交付的 tier 比它
+取代的单样本 tier *便宜*约 0.16 s，而不是更贵。至于测两个瞬间而不是一个 -- 是那
+四条 `Phase15CostRuleTest` 规则把这件事约束在这里的。裁定算账用的 cli 数字取
+suite 计时器之和，不取实际耗时，因为实际耗时还带着解释器启动与合成资产准备。
 
-Requirement 8.2 asks for the default self test under 60 s. The worst default run dev4 measured on this tree
-at the shipped guard is the 47.29 s before-tree one that stopped -- this phase's three stopped runs cost
-47.29, 46.39 and 45.36 s and each exited 3 with no case failed -- so **12.71 s of margin** even there, and on
-the delivered tree the stop is 46.39 s, i.e. 13.61 s of margin. The five finished delivered runs land at
-41.26, 41.42, 42.52, 43.56 and 43.74 s: **16.26 to 18.74 s of margin** under the requirement and 1.26 to 3.74
-s inside the contract 10.8 guard, where the two finished phase 14 runs were 2.20 and 3.27 s inside it and the
-two finished before-tree runs 0.00 s (45.00 s, the clock used up) and 0.77 s. The 156.40 s probe is not a counterexample to
-that requirement: it is only reachable by raising the guard, which is why its own tier line prints
-`under a raised --budget 180.00 rather than the tier guard 45`. On contract 10.29's quiet runs of the
-pre-witness tree (37.07 to 39.02 s, the leader's measurements) the same requirement leaves 20.98 to 22.93
-s. `--full` runs against its own 120 s budget and is quoted in the tier table above at 62.95 s, which is
-above requirement 8.2's 60 s and is not the number 8.2 asks about: 8.2 and 10.16 both sign off on the
-default invocation.
-The margin arithmetic in this subsection is phase-15 history at the 45 s guard, and two of its sentences
-take a stopped run's seconds as a finished cost; contract 10.94 is the rule that makes that reading invalid,
-and 10.94's own tables carry the round-7 finished runs of that tier; the dated log that held them is retired.
-Contract 10.8's rule for a member is unchanged: the group that grows past its figure trims setup and
-child process cost, not assertions, and says so in the report, and nobody spends the freed seconds
-on more child processes.
+需求 8.2 要求 default self test 在 60 s 之下。dev4 在当前代码库上用正式版保护测
+出的最差 default 运行，就是停在 47.29 s 的那次 before 树运行 -- 本阶段三次停下来
+的运行花了 47.29、46.39 与 45.36 s，每次都以 3 退出且没有任何用例失败 -- 所以即
+便那里也有 **12.71 s 的余量**；交付的树上，停止发生在 46.39 s，余量 13.61 s。五
+次完成过的交付运行落在 41.26、41.42、42.52、43.56 与 43.74 s：相对这条需求有
+**16.26 到 18.74 s 的余量**，相对契约 10.8 的保护有 1.26 到 3.74 s；phase 14 两
+次完成的运行在这个保护内剩 2.20 与 3.27 s，两次完成的 before 树运行只剩 0.00 s
+（45.00 s，时钟用尽）与 0.77 s。156.40 s 那次探针不是这条需求的反例：它只有抬高
+保护才能跑到，这也是它自己的 tier 行打印
+`under a raised --budget 180.00 rather than the tier guard 45` 的原因。按契约
+10.29，见证读数上线之前，该代码库上有过几次安静运行（37.07 到 39.02 s，leader 的
+测量），同一需求在那里留下 20.98 到 22.93 s。`--full` 跑的是它自己的 120 s 预
+算，上文 tier 表引用的 62.95 s 虽高于需求 8.2 的 60 s，却并不是 8.2 问的那个数
+字： 8.2 与 10.16 都以 default 调用方式签认。本小节的余量算术取的是 45 s 保护下
+的 phase-15 历史，其中有两句话把一次停下来的运行所花秒数，当成了完成一次的耗费；
+契约 10.94 正是让那种读法失效的规则，而 10.94 自己的表里带着这个 tier 第 7 轮完
+成的运行；原本装着它们的那份带日期日志已退役。契约 10.8 对成员的要求没有变：长过
+自己那个数字的组，削减的是 setup 与子进程开销，而不是断言，并在报告里说明这一
+点；也没有人把腾出的秒数花在更多的子进程上。
 
-The measured cost of a frame is this machine's, not the tier's, and it was last re-probed on the
-phase 10 tree (`33f02c7`), so the probe figures in the first half of this paragraph are that
-tree's -- dev4 did not re-probe them for this pass and says so rather than passing them off as
-measured on `7ab3437`. They are: an idle CLI child costs 0.17 s to start, and the **first `render` command in a fresh child
-costs 1.95 to 3.08 s**, because that command is where the device and the renderer are built (2144 ms
-for a 1280x800 png and 1952 ms for a 96x64 png in one pair of probes, 3078 ms for a 1280x800 png in
-another). The draw inside that command is 69 to 72 ms at either size; a *later* 1280x800 `render`
-costs 65 to 75 ms of command time and 0.25 to 0.29 ms of draw, and a later 96x64 one 2.1 to 2.4 ms.
-In process, a cold `get_device()` measures 2.60 s, a warm one 0.0000 s, and a
-`HeadlessController()` built before any frame 0.068 s with no device at all, while the first
-`render_to_target(1280, 800)` on that warm device costs 0.482 s and the second 0.056 s. A synthetic
-`load` costs 10 ms. So the cost
-driver is the device, not the pixels, and the seconds phase 8 added are the frames the product
-started painting. The measured deltas, case by case, from the recorded 41.26 s run against its before-tree
-counterparts (the phase 13 figures this paragraph quoted are kept where they differ, labelled as that
-record's): dev4's own
-`GuiLinkageTest.test_offscreen_window_starts_loads_and_closes` was bimodal on the phase 13 tree -- 704 ms in
-one finished run and 1963 to 2192 ms in the other five -- and no run of this phase reached the fast mode: the
-eight default runs that printed a case table put it at 2071.5, 2084.4 and 2195.1 ms on the before tree and
-1932.2, 2026.6, 2060.9, 2073.4 and 2148.8 ms on the delivered one (the two runs the guard cut inside
-`test_ui_docks` print no case rows), because the offscreen window now paints at
-startup and the case
-only pays the frame when it lands inside its own wait; its two sibling cases moved the same way
-(`test_present_application_shell_starts_and_closes` 1970.8 to 2352.7 ms before, 1852.8 to 2082.7 ms after,
-`test_exit_after_bounds_the_live_shell` 1939.1 to 2288.0 before, 1765.4 to 1980.9 after), which is the
-cli half of the trio's 1.65 s and is child-process movement, not a trim dev4 claims. the four
-live window cases in dev3's `TestProcessExitCodes` are no longer where the ui pair spends its time,
-because `3b2033a` pre-starts their shared children and each of the four reads 0.0 to 0.2 ms in the
-recorded run (0.1, 0.0, 0.0 and 0.2), while the heaviest `test_ui_app` case is
-`TestAsyncLoad.test_a_real_asset_loads_without_the_ui_thread_waiting_for_it` at 717.0 ms -- 709.5 to 838.8 ms
-on the before tree, 676.7 to 848.2 ms on the delivered one (that
-presentation is exactly what phase 9 pinned those two dev3 cases on), and `test_cli_empty_session`
-is 2368.9 ms of evidence in the recorded run, 2298.1 to 2455.0 ms across the five finished delivered runs
-against 2785.5 to 2976.3 ms on the before tree: three in-process controllers and one live CLI child, all
-drawing the empty
-frame through
-the single device the process caches, and 2359.4 of those 2368.9 ms is the class fixture rather than a case
-row, which is why caching the adapter answer is the second-largest trim in the table above.
-[cache/tmp/p15_class_sums.txt]
+一帧的实测开销属于这台机器，不属于 tier，而且最后一次重新探针用的是 phase 10 的
+树（`33f02c7`），所以本段前半的探针数字都来自那棵树 -- dev4 没有为本轮重测它们，
+并且直说了这一点，而不是把它们当作在 `7ab3437` 上测得的结果。它们是：启动一个空
+闲的 CLI 子进程花 0.17 s，而**全新子进程里的第一条 `render` 命令花 1.95 到 3.08
+s**，因为建起设备与渲染器的正是这条命令（2144 ms 对应一张 1280x800 的 png、1952
+ms 对应一张 96x64 的 png，这是一对探针里的数字；另一对里，一张 1280x800 的 png
+花了 3078 ms）。这条命令内部的绘制在两种尺寸下都是 69 到 72 ms；一条*更晚*的
+1280x800 `render` 命令，命令时间花 65 到 75 ms，绘制占 0.25 到 0.29 ms，而一条更
+晚的 96x64 命令花 2.1 到 2.4 ms。进程内，一次冷的 `get_device()` 测得 2.60 s，一
+次热的测得 0.0000 s；在任何一帧之前建好的 `HeadlessController()` 花 0.068 s，且
+根本没有设备；那台热设备上第一次 `render_to_target(1280, 800)` 花 0.482 s，第二
+次 0.056 s。一次合成的 `load` 花 10 ms。所以决定开销的是设备，而不是像素；phase
+8 加进来的那些秒数，就是产品开始绘制的那些帧。逐用例的实测差值，是拿记录在案的
+41.26 s 那次运行对照 before 树上的对应项得出的（本段引用的 phase 13 数字在有出入
+处照旧保留，并标明出自那一份记录）：dev4 自己的
+`GuiLinkageTest.test_offscreen_window_starts_loads_and_closes` 在 phase 13 的树
+上是双峰的 -- 一次完成的运行里 704 ms，另外五次里 1963 到 2192 ms -- 而本阶段没
+有任何一次运行到达快模式：打印用例表的八次 default 运行里，它在 before 树上是
+2071.5、2084.4 与 2195.1 ms，在交付的树上是 1932.2、2026.6、2060.9、2073.4 与
+2148.8 ms（保护切在 `test_ui_docks` 里的那两次运行不打印用例行）；因为离屏窗口现
+在一启动就开始绘制，而这个用例只有自己那一帧落在自己的等待窗口内，才会为这一帧付
+出耗时。它的两个同组用例变化方式相同
+（`test_present_application_shell_starts_and_closes` before 1970.8 到 2352.7
+ms，after 1852.8 到 2082.7 ms； `test_exit_after_bounds_the_live_shell` before
+1939.1 到 2288.0，after 1765.4 到 1980.9）：这就是 trio 那 1.65 s 里属于 cli 的
+一半，变化出在子进程身上，不是 dev4 声称的一次削减。dev3 在
+`TestProcessExitCodes` 里的那四个活窗口用例，已经不是 ui 这一对花时间的地方，因
+为 `3b2033a` 把它们共享的子进程预启动了；四个用例在记录在案的那次运行里各读出
+0.0 到 0.2 ms（0.1、0.0、0.0 与 0.2）。最重的 `test_ui_app` 用例是
+`TestAsyncLoad.test_a_real_asset_loads_without_the_ui_thread_waiting_for_it`，
+717.0 ms -- before 树上为 709.5 到 838.8 ms，交付的树上为 676.7 到 848.2 ms（那
+份呈现正是 phase 9 拿来锁定 dev3 那两个用例的东西）。而 `test_cli_empty_session`
+在记录在案的那次运行里的证据是 2368.9 ms，五次完成过的交付运行之间为 2298.1 到
+2455.0 ms，对照 before 树上的 2785.5 到 2976.3 ms：三个进程内的控制器加一个活的
+CLI 子进程，全都在绘制空帧，走的是这个进程缓存的那唯一一台设备；那 2368.9 ms 里
+有 2359.4 ms 是类 fixture 而不是一个用例行，所以缓存适配器答复这一项是上表中第二
+大的削减。[cache/tmp/p15_class_sums.txt]
 
-Contract 10.8 says the owner trims setup and child process cost rather than assertions, so
-the candidates are named and measured. Two are in dev4's own files and one belongs to dev2:
+契约 10.8 说归属方削减的是 setup 与子进程开销，而不是断言，所以候选项逐个点名并
+实测。两个在 dev4 自己的文件里，一个属于 dev2：
 
-* `GuiLinkageTest.test_present_application_shell_starts_and_closes` (1895.0 ms in the recorded run,
-  1853.4 ms in the phase 13 one, 1853 to 2147 ms across that round's six finished runs) and
-  `GuiLinkageTest.test_exit_after_bounds_the_live_shell` (1889.3 ms, 1851 to 2884 ms across those
-  six) each launch a
-  real Qt
-  child. Merging them into one child that answers both questions saves about 1.9 s, and the
-  file is dev4's; dev4 did not take it, because those two cases are two independent live
-  launches of the shell and of its exit code, and collapsing them is a pooling ruling the owner
-  of 10.8 should make rather than one dev4 assumes at delivery. Contract 10.30 made that ruling:
-  refused, that 1.9 s stays bought;
-* `RealAssetTest.test_drawn_real_nodes_render` (1686.4 ms in the recorded run, 1667.0 ms in
-  the other finished run, 1624.0 ms in the phase 13 record) is the first case to select
-  shipped asset nodes in a live child, and it is the whole of the row 4.2 evidence, in a dev4
-  file. Cutting it would be cutting an assertion, which 10.8 does not allow;
-* the 1.15 s per-process device initialisation (the phase 10 probe above) is dev2's `get_device`
-  path. A device pool shared
-  across processes is not available, so the only lever there is fewer painting processes, which
-  is the same argument as the first bullet.
+* `GuiLinkageTest.test_present_application_shell_starts_and_closes`（记录在案的
+  那次运行里 1895.0 ms，phase 13 那次里 1853.4 ms，那一轮六次完成运行之间为 1853
+  到 2147 ms）与 `GuiLinkageTest.test_exit_after_bounds_the_live_shell`（1889.3
+  ms，那六次之间为 1851 到 2884 ms），各自启动一个真实的 Qt 子进程。把两者合并
+  成一个能同时回答两个问题的子进程，能省下约 1.9 s，而文件是 dev4 的；dev4 没有
+  取这一项，因为那两个用例是对 shell 和它的退出码各做一次独立的活启动；把它们压
+  成一个用例，属于一条池化裁定，应由 10.8 的归属方作出，而不是 dev4 在交付时自行
+  假设。契约 10.30 作出了那条裁定：拒绝。那 1.9 s 便维持为已买到；
+* `RealAssetTest.test_drawn_real_nodes_render`（记录在案的那次运行里 1686.4 ms，
+  另一次完成的运行里 1667.0 ms，phase 13 的记录里 1624.0 ms）是第一个在活的子进
+  程里选中正式版资产节点的用例，行 4.2 的全部证据都由它给出，文件是 dev4 的。砍
+  掉它就等于砍掉一个断言，而 10.8 不允许这样做；
+* 每进程 1.15 s 的设备初始化（上面 phase 10 那次探针）属于 dev2 的 `get_device`
+  路径。跨进程共享的设备池拿不到，所以那里唯一能动的地方是减少绘制进程，这和第一
+  条的论证相同。
 
-What dev4 already did for the clock is move the requirement map guard out of the cli tier
-into `test_static_rules`, and fold the two `EnvelopeTest` children that used to answer the
-state verbs and the reply envelope into the empty-session wire conversation, which is why
-`test_cli_end_to_end` measured 11964 ms in the fastest run of the phase 9 round and 13139 ms in the
-fastest of the six phase 10 runs this page recorded, for a suite that has not changed since, while
-the six finished phase 13 runs read 15781 to 18079 ms and the two finished runs of this tree read
-16683 and 17426 ms (the phase 9 figure is this page's record of that round, whose logs are
-no longer under cache/ and were not re-taken; the 13139 ms is from the 36.12 s phase 10 run, which
-is still on disk); the
-folded conversation still answers twenty nine replies rather than
-the six it replaced, so the saving is process cost and not coverage. The guard pays 0.45 s
-(452 ms in `test_static_rules`, 37 rules, 454 ms in the other finished run of this tree,
-384 to 457 ms across the six phase 13 runs, against 331 to 348 ms across the six phase 10 runs
-dev4 logged with the same file) instead of the 0.7 s of cli
-time the guard used to cost, because the guard parses each source once and walks each function
-body instead of reparsing it per assertion, and because the class and decorator lookups are
-memoised per file. The five new `LoadWitnessWiringTest` rules cost 18.3 ms of that 452 ms. The suites are pooled anyway: a fresh CLI child costs
-0.17 s and its first frame 1.95 to 3.08 s (the phase 10 probe quoted above, not re-taken here), and
-the new suite keeps its whole live conversation in one child.
-Every GUI child sets `ATREEVIEWER_GUI_EXIT_AFTER_MS` and waits
-at most 15 s, which is contract 10.7's rule against a hung subprocess. The exit codes,
-including the `4` for a run with no shipped asset evidence and the `3` for a run that stops
-at its guard, are in the table above; the four stopped phase 13 runs (46.33, 46.41, 48.11
-and 49.58 s), the 45.86 s stop of the phase 14 tree and the three stopped runs of this phase (47.29 s
-and 45.36 s on the before tree, 46.39 s on the delivered one) are live witnesses of the `3`, each printing
-`the budget was exceeded, this run fails`
-and `tiers: default not recorded, this run stopped at the 45s budget, so its case list is a prefix
-of the tier rather than the tier`, with no case failed.
+dev4 已经动过时钟：把需求映射的守卫移出 cli 层级，放进 `test_static_rules`，又把
+原先应答状态动词与回复外层结构的那两个 `EnvelopeTest` 子进程，折进空会话线路对
+话。所以 `test_cli_end_to_end` 在第 9 阶段那一轮最快的运行中实测 11964 ms，本页
+记录的六次第 10 阶段运行里，最快一次也读到 13139 ms。这个套件此后未再改动过；与
+此同时，六次跑完的第 13 阶段运行读数为 15781 到 18079 ms，本 worktree 两次跑完的
+运行读数为 16683 与 17426 ms（第 9 阶段的数字是本页对那一轮的记录，那份日志已不
+在 cache/ 之下，也没有重取；13139 ms 来自那次 36.12 s 的第 10 阶段运行，日志仍在
+磁盘上）。折好之后的那条对话仍然应答二十九条回复，而不是被它替换掉的那六条，因此
+省下的是进程开销，不是覆盖面。守卫耗时 0.45 s，不再像过去那样占掉 0.7 s 的 cli
+时间（在 `test_static_rules` 里是 452 ms、37 条规则，本 worktree 另一次跑完的运
+行里是 454 ms，六次第 13 阶段运行之间是 384 到 457 ms；相比之下，dev4 用同一个文
+件记录的六次第 10 阶段运行是 331 到 348 ms）。原因在于守卫对每份源码只解析一次、
+遍历每个函数体，而不是每条断言都重新解析一遍；类与装饰器的查找也按文件记忆化。新
+增的五条 `LoadWitnessWiringTest` 规则在那 452 ms 中占 18.3 ms。套件反正都是池化
+的：新起一个 CLI 子进程要 0.17 s，首帧 1.95 到 3.08 s（即上面引用的第 10 阶段探
+针，此处没有重取），而新套件把整个实时对话留在一个子进程里。每个 GUI 子进程都设
+置 `ATREEVIEWER_GUI_EXIT_AFTER_MS`，最多等待 15 s -- 这是契约 10.7 针对挂起子进
+程的规定。退出码已列在上表中：没有任何已交付资产证据的运行取 `4`，在超时保护处停
+下来的运行取 `3`。四次中止的第 13 阶段运行（46.33、46.41、48.11 与 49.58 s）、第
+14 阶段 worktree 那次 45.86 s 的停止，还有本阶段的三次停止运行（改动前的
+worktree 上是 47.29 s 与 45.36 s，交付的那棵上是 46.39 s），都是 `3` 的实时见证
+读数：每一次都打印 `the budget was exceeded, this run fails` 和
+`tiers: default not recorded, this run stopped at the 45s budget, so its case list is a prefix of the tier rather than the tier`
+，且没有任何用例失败。
 
-What `--full` buys, item by item, with the seconds it measured (the same eight rows the `--full`
-run's own ledger block lists as the cases the delivered tier does not measure, with the seconds
-its own per-case lines print -- the seconds below are the 54.12 s `--full` run taken for this page, the
-`2026-12-21T05:45:28Z` ledger row, witness 1.66x at the start and 1.53x when the run ended, 1198 pass /
-0 fail / 0 error / 0 skip, exit 0, which prints 0.25 / 2.02 / 1.87 / 5.77 / 0.00 / 1.06 / 0.00 / 0.73 s for the
-eight and 11.69 s of case time together [cache/tmp/f_final.txt]). Three of the rows this list carried
-before are gone with the assertions they pinned -- `RealAssetTest.test_other_tiers_load`, which decoded
-A, B and C in process and compared instance, node and representation counts, and the two
-`UnboundedCacheControlTest` cases -- and `test_gates_wired.WholeTreeNamingGateTest` and
-`test_material_columns.ElementRangesColumnTest` take their place as the --full tier's eight:
-`TierSweepTest` loads all four tiers through the live CLI session, cross checks `info`
-against `nodes`, selects a leaf of its `nodes 24` listing, and draws the first node the asset's own
-`node draw all` names, after checking the verb handed back as many nodes as its own count claims
-(176.9 ms in that run,
-which measured loads of 61.4, 61.1, 20.1 and 12.4 ms for A, B, C and D over the retired bake's 1237, 843,
-639 and 167 representations, coverage 0.04327, 0.03687, 0.05994 and 0.05652; the `--full` run taken for
-this page on 2026-12-21 answers 57.8, 60.7, 14.2 and 10.0 ms of load over 1231, 837, 639 and 167 rows,
-with 2361, 1577, 1238 and 294 of each tree's nodes storing geometry, at coverage 0.04492, 0.04816, 0.05157
-and 0.05194 of a 128 px frame). What the case
-drew before this wave was the first row of its own listing, and that premise came
-from the retired format: `nodes 1` answers node 0 on any container, and on format 5 node 0 carries the
-coarse proxy row that closes each tree, which stores 0 vertices and 0 voxels and paints nothing behind it
--- all four tiers came back at 0.00000 coverage and the run printed
-`tier A frame covered 0.00000 of the frame, expected more than 0.00100 of geometry`. A leaf does store,
-but one leaf is one branch's surface rather than the asset -- tier A's leaf 11 covers 0.00012 of the same
-frame and tier D's leaf 8 covers 0.00067, both under the 0.001 floor the sweep holds a frame to -- which
-is why the frame is now asked of the whole-asset verb's first carrier);
-`FullSelectionPressureTest` selects all 2367 nodes of tier A on the shipped 1 GiB cache
-budget, which today ends in a stated refusal at 978.9 MiB live and 160 evictions naming representation 15
-(five runs of the case print the pressuring frame at 4.37 to 5.54 s, `select 2367 nodes in 0.04 s` and
-recovery to 0.05782 coverage over 193 uploads); the recorded run printed 1009.5 MiB live and 354
-evictions, then proved the session still draws (10351.2 ms, of which the run prints the pressuring frame
-itself at 9.63 s, recovering to 0.05232 coverage over 421 uploads); `FullSelectionEvictionTest` selects
-all 296 nodes of tier D under a 2 MiB ceiling and asserts the eviction counters and the
-gradient after the clear (this tree: select 0.00 s and frame 1.88 to 2.14 s, 296 uploads, 295 evictions,
-824.1 MiB retired, the pressuring frame covering 0.09528; the recorded run printed 3088.1 ms, select 0.00 s
-and frame 3.06 s, 291 uploads, 290 evictions,
-900.5 MiB retired, the pressuring
-frame covering 0.07092);
-`EvictionChurnSurvivalTest` rotates 24 node windows over
-12 frames under a 256 KiB ceiling (2969.6 ms, `churn survived: 12 frames in 2.96 s, 0 refusals, 288
-uploads, 287 evictions and 911.5 MiB retired` in that run; this tree's case prints 2081.1 ms and
-`churn survived: 12 frames in 2.08 s, 0 refusals, 288 uploads, 287 evictions, 665.0 MiB retired, 1 entries
-/ 0.3 MiB live`, no refusal, the child exiting 0);
-The negative control this item used to carry is gone: `UnboundedCacheControlTest` proved that an uncapped
-cache grows and never retires, but it did so by naming the leaf rows whose bytes the bake happened to
-carry, so it was retired with them and the unbounded behaviour is now only what
-`GeometryBudgetContractTest.test_the_environment_override_is_bytes_and_a_negative_value_unbounds` asserts
-about the setting itself. What is left of this list means "the
-expensive tiers", not "deeper assertions", and the delivered default run keeps every claim it
-makes provable inside its guard: the three select-all sweeps stay in `--full` because their seconds
-(5.77 s, 2.02 s and 1.87 s on the run quoted above) are what the 50 s guard has no room for, and the
-default tier keeps `TightBudgetPressureTest`, which now asserts the bound itself over the head nodes at a
-4 MiB ceiling -- the `stats` reply carries the ceiling the environment set, an upload is counted, and the
-frame really drew -- for 1212.0 ms of the pressure suite's 1549 ms on the recorded default run. That class
-was 1229.2 ms of a 1571.7 ms suite in the 41.42 s delivered run this page used to quote, and its three
-eviction cases went with the leaf-row set they drew.
-The default tier's 8 skips are exactly the 8 cases only `--full` measures, and none is an asset gap or a
-sibling's debt -- each note names the work it waits for (`the churn control is part of the --full tier, 12 frames under a 256 KiB ceiling`,
-`selecting every node of tier D under a 2 MiB ceiling costs a couple of seconds in the tier, see the module docstring`,
-`the whole tier A sweep is the --full tier, the tight budget case covers it by proxy` for the three
-`test_cli_vram_pressure` sweeps, `the tier sweep is the --full tier, the default run answers on tier D`
-for `TierSweepTest`, `10.8: the whole tree scan costs 3.3 s, so it runs under --full only` three times for
-`test_gates_wired.WholeTreeNamingGateTest`, and `10.8: decoding asset A costs 1.20 s and the default run
-answers on tier D` for `test_material_columns.ElementRangesColumnTest.test_asset_A_columns_agree`), and
-`--full` runs all eight with 0 skip.
-`--quick` never reads the
-shipped assets.
-Suites are plain `unittest`, pytest is not used anywhere
-(`tests/test_static_checks.py` fails the build if it comes back).
+`--full` 拿到的是什么：逐条列出这八个用例，附上每个用例实测的秒数（同样是那八行
+-- `--full` 运行自己的记录表段把它们列为交付层级不予测量的用例，秒数取自这次运行
+自己逐用例行打印的值）。下面的秒数取自为本页取的那次 54.12 s `--full` 运行，即
+`2026-12-21T05:45:28Z` 那一行记录表：开始时见证读数 1.66x、运行结束时 1.53x，
+1198 pass / 0 fail / 0 error / 0 skip，退出 0。它为这八个用例打印 0.25 / 2.02 /
+1.87 / 5.77 / 0.00 / 1.06 / 0.00 / 0.73 s，用例时间合计 11.69 s
+[cache/tmp/f_final.txt]。本清单此前所载的行中有三行，连同它们锁定的断言一起消失
+了 -- `RealAssetTest.test_other_tiers_load`（它曾在进程内解码 A、B 与 C，比较实
+例、节点与表示的计数），以及那两个 `UnboundedCacheControlTest` 用例。如今
+`test_gates_wired.WholeTreeNamingGateTest` 与
+`test_material_columns.ElementRangesColumnTest` 取而代之，成为 --full 层级的那八
+个：`TierSweepTest` 通过实时 CLI 会话加载全部四个层级，把 `info` 与 `nodes` 交叉
+核对，在 `nodes 24` 的清单里选中一个叶节点，再绘制这个资产自己的 `node draw all`
+点名的第一个节点；绘制之前，先核对这个动词交回的节点数与它声称的计数一致（那次
+运行中 176.9 ms；它为 A、B、C 与 D 实测的加载分别是 61.4、61.1、20.1 与 12.4
+ms，覆盖已退役烘焙的 1237、843、639 与 167 个表示，覆盖面分别是 0.04327、
+0.03687、0.05994 与 0.05652。为本页在 2026-12-21 取的那次 `--full` 运行，加载
+1231、837、639 与 167 行分别应答 57.8、60.7、14.2 与 10.0 ms；每棵树的节点中分别
+有 2361、1577、1238 与 294 个存储几何，一个 128 px 帧上的覆盖面为 0.04492、
+0.04816、0.05157 与 0.05194）。在本次 wave 之前，这个用例绘制的是自己清单的第一
+行，而那个前提来自已退役的格式：`nodes 1` 在任何容器上都应答节点 0；在格式 5
+上，节点 0 携带每棵树末尾那条粗糙代理行，存 0 个顶点和 0 个体素，之后什么都不绘
+制 -- 四个层级都返回 0.00000 覆盖面，那次运行打印
+`tier A frame covered 0.00000 of the frame, expected more than 0.00100 of geometry`
+。叶节点确实存储几何，但一个叶节点只是一个分支的表面，不是整个资产：层级 A 的叶
+节点 11 覆盖同一帧的 0.00012，层级 D 的叶节点 8 覆盖 0.00067，两者都低于扫描给一
+帧设的 0.001 下限 -- 所以这一帧现在改为绘制全资产动词点名的第一个承载几何的节
+点； `FullSelectionPressureTest` 在已交付的 1 GiB 缓存预算下选中层级 A 的全部
+2367 个节点，这在今天会以一次明确的拒绝收场：拒绝时存活 978.9 MiB、160 次逐出，
+点名的是 15 号表示（这个用例的五次运行把施压帧打印在 4.37 到 5.54 s，打印
+`select 2367 nodes in 0.04 s`，覆盖面经 193 次上传回升到 0.05782）。记录在案的那
+次运行打印存活 1009.5 MiB 与 354 次逐出，随后证明会话仍在绘制（10351.2 ms，其中
+这次运行把施压帧本身打印为 9.63 s，覆盖面经 421 次上传回升到 0.05232）；
+`FullSelectionEvictionTest` 在 2 MiB 上限下选中层级 D 的全部 296 个节点，并在清
+除之后断言逐出计数器与渐变（本 worktree：选择 0.00 s、帧 1.88 到 2.14 s，296 次
+上传、295 次逐出、退役 824.1 MiB，施压帧覆盖 0.09528；记录在案的那次运行打印
+3088.1 ms、选择 0.00 s 与帧 3.06 s，291 次上传、290 次逐出、退役 900.5 MiB，施压
+帧覆盖 0.07092）；`EvictionChurnSurvivalTest` 在 256 KiB 上限下把 24 个节点窗口
+轮转 12 帧（那次运行 2969.6 ms，打印
+`churn survived: 12 frames in 2.96 s, 0 refusals, 288 uploads, 287 evictions and 911.5 MiB retired`
+；本 worktree 的用例打印 2081.1 ms 与
+`churn survived: 12 frames in 2.08 s, 0 refusals, 288 uploads, 287 evictions, 665.0 MiB retired, 1 entries / 0.3 MiB live`
+，没有拒绝，子进程以 0 退出）。本条目此前所载的反向验证用例消失了：
+`UnboundedCacheControlTest` 证明不受上限约束的缓存会增长且从不退役，但它靠点名那
+些恰好携带烘焙字节的叶节点行来证明，所以随这些行一同退役。无界行为如今只剩
+`GeometryBudgetContractTest.test_the_environment_override_is_bytes_and_a_negative_value_unbounds`
+对设置本身的那条断言。本清单剩下的部分意味着“昂贵的层级”，而不是“更深的断言”。
+交付的默认运行提出的每条论断，它自己的守卫都能证明：三次全选扫描留在 `--full`
+里，因为 50 s 超时保护没有余量容纳它们的秒数（在上面引用的那次运行中是 5.77 s、
+2.02 s 与 1.87 s）；默认层级保留 `TightBudgetPressureTest`，它现在在 4 MiB 上限
+下对头部节点断言边界本身 -- `stats` 回复携带环境设定的上限，计到一次上传，那一帧
+也确实绘制了 -- 在记录在案的默认运行中，它占压力套件 1549 ms 里的 1212.0 ms。在
+那个 41.42 s 的交付运行里（本页过去引用的就是那次），这个类占 1571.7 ms 套件中的
+1229.2 ms；它的三个逐出用例，则随它们绘制的那组叶节点行一起消失了。默认层级的 8
+次跳过恰好就是只有 `--full` 才测量的那 8 个用例，且没有一个源于资产缺口或同组用
+例尚未完成的部分 -- 每条说明都点名自己等待的工作（
+`the churn control is part of the --full tier, 12 frames under a 256 KiB ceiling`
+、
+`selecting every node of tier D under a 2 MiB ceiling costs a couple of seconds in the tier, see the module docstring`
+和
+`the whole tier A sweep is the --full tier, the tight budget case covers it by proxy`
+对应那三个 `test_cli_vram_pressure` 扫描；
+`the tier sweep is the --full tier, the default run answers on tier D` 对应
+`TierSweepTest`；
+`10.8: the whole tree scan costs 3.3 s, so it runs under --full only` 出现三次，
+对应 `test_gates_wired.WholeTreeNamingGateTest`；
+`10.8: decoding asset A costs 1.20 s and the default run answers on tier D` 对应
+`test_material_columns.ElementRangesColumnTest.test_asset_A_columns_agree`），
+而 `--full` 把八个全部跑完，0 次跳过。`--quick` 从不读取已交付的资产。套件都是朴
+素的 `unittest`，任何地方都不使用 pytest（`tests/test_static_checks.py` 一旦发现
+pytest 就让构建失败）。
 
-A missing GPU driver or adapter is a failure, never a skip, in the pixel suites that
-existed before phase 8: `harness.require_gpu` raises and the pixel suites report that the
-machine cannot produce the evidence. `tests/test_cli_empty_session.py` is the exception the
-phase 8 dispatch asked for: its two drawing classes call `harness.gpu_adapter_present()` in
-`setUpClass` and raise `SkipTest` naming that helper and contract 9.4 when no adapter is
-enumerated, which costs 16 of the suite's 31 cases on a GPU-less box and leaves the twelve
-`EmptySessionPostureTest` cases and the three `FrameReplyDisclosureTest` ones running anywhere
-(the exact data refusals, the refusal that built no renderer and touched no device, the adapter-less one line
-refusal at both frame doors, the in flight answer, the non-finite camera argument that changes nothing, the
-adopted and the failed async load, one refusal costing exactly one error, the empty-session camera move, the
-state verbs, the gradient constants, the bad size and incomplete line errors, and the three disclosure rows
-that draw against a stubbed renderer). The two policies disagree and dev4 does
-not own contract 9.4; on the machine this page measures, which enumerates an adapter, all 31
-cases run and the suite reports no skip. Exit code 0 with no asset loaded is proven by
-`EnvelopeTest.test_ping_and_preload`, which needs no device.
-An assertion that needs a contract member another owner has not landed keeps its
-full body and raises `unittest.SkipTest` through `harness.skip_blocked`, which
-names the owner, the contract section and the state the probe of this very run
-found, in the blocked table.
+在第 8 阶段之前就存在的像素套件里，缺 GPU 驱动或缺适配器算失败，绝不是跳过：
+`harness.require_gpu` 抛出异常，像素套件报告这台机器产不出这份证据。
+`tests/test_cli_empty_session.py` 是第 8 阶段派发要求的那个例外：它的两个绘制类
+在 `setUpClass` 里调用 `harness.gpu_adapter_present()`，枚举不到适配器时就抛出
+`SkipTest`，点名这个辅助函数与契约 9.4。在没有 GPU 的机器上，这个套件 31 个用例
+里有 16 个不运行；十二个 `EmptySessionPostureTest` 用例与三个
+`FrameReplyDisclosureTest` 用例却在任何地方都能跑（精确的数据拒绝、既不构建渲染
+器也不触及任何设备的那次拒绝、无适配器时在两道帧门禁上的一行拒绝、进行中的应答、
+不改变任何事的非有限相机参数、已采纳的异步加载与失败的异步加载、一次拒绝恰好造成
+一个错误、空会话的相机移动、状态动词、渐变常量、错误尺寸与不完整行的错误，以及三
+行对着打桩渲染器绘制的披露行）。两种策略彼此不一致，而 dev4 并不拥有契约 9.4。本
+页取数的这台机器能枚举到一个适配器，31 个用例全部运行，套件不报告任何跳过。未加
+载任何资产时退出码为 0，证明这一点的是 `EnvelopeTest.test_ping_and_preload`，这
+条用例不需要设备。一条断言若需要另一个归属方尚未落地的契约成员，就保留完整的用例
+主体，经由 `harness.skip_blocked` 抛出 `unittest.SkipTest`，并在受阻表里点名归属
+方、契约章节，以及本次运行自己的探针查到的状态。
 
-Individual suites and the standalone rules:
+单个套件与独立规则：
 
 ```
 python -m unittest tests.test_cli_end_to_end -v
@@ -1694,354 +1671,348 @@ python tools/check_ascii.py
 python tools/check_py310.py
 ```
 
-## Synthetic assets
+## 合成资产
 
-`tests/fixtures/synth_atree.py` is a byte exact writer for the format described
-in contract section 2, `tests/fixtures/synth_assets.py` builds the ready made
-cases. The generator covers what the shipped assets do not: three materials,
-tangents, vertex colors, four UV sets, a multi level local space voxel chain, assembly
-space BVH proxies, anisotropic and non unit instance transforms, multi segment
-material ranges, non trivial uv bias and scale, brick masks that cross the 19 bit
-sign boundary and all 64 blockMax combinations. Output is a few kilobytes and
-every file is read back and verified by the writer itself.
+`tests/fixtures/synth_atree.py` 是一个字节精确的写入器，写的正是契约第 2 节描述
+的那个格式；`tests/fixtures/synth_assets.py` 构建那些现成用例。生成器覆盖的是已
+交付资产覆盖不到的内容：三种材质、切线、顶点颜色、四组 UV、一条局部空间的多级体
+素链、装配空间 BVH 代理、各向异性且非单位化的实例变换、多段材质范围、非平凡的 uv
+偏置与缩放、跨越 19 位符号边界的砖块掩码，以及全部 64 种 blockMax 组合。输出只
+有几 KB，每个文件都由写入器自己读回并校验。
 
-| asset | bytes | instances | nodes | representations | bricks | voxels | verts | tris | ranges | materials | uv sets | tangents | colors |
+| 资产 | 字节 | 实例 | 节点 | 表示 | 砖块 | 体素 | 顶点 | 三角 | 范围 | 材质 | UV 组 | 切线 | 颜色 |
 |-------|-------|-----------|-------|----------|--------|--------|-------|------|--------|-----------|---------|----------|--------|
 | `default_raw` | 7860 | 3 | 5 | 9 | 15 | 171 | 12 | 16 | 20 | 3 | 4 | yes | yes |
 | `default_lz4` | 6323 | 3 | 5 | 9 | 15 | 171 | 12 | 16 | 20 | 3 | 4 | yes | yes |
 | `torture_raw` | 7436 | 2 | 3 | 4 | 73 | 201 | 4 | 4 | 63 | 2 | 2 | yes | no |
 | `torture_lz4` | 5944 | 2 | 3 | 4 | 73 | 201 | 4 | 4 | 63 | 2 | 2 | yes | no |
 
-`torture_*` carries one brick per blockMax combination, `default_*` carries the
-wider attribute matrix. Both are cross read by `tests/test_format_synthetic.py`
-against `atreeviewer/cli/_fallback.py`. That file is a test only reference oracle for
-the format, not a shipping code path: its own docstring says so, the CLI reaches it
-only when `atreeviewer.core` cannot be imported at all, and `stats` reports the live
-backend either way. It duplicates dev1's `ARRAY_NAMES` and element sizes on purpose,
-and `tests/test_cli_end_to_end.FallbackParityTest` compares the two readers on a real
-container down to the values, not the shapes: every element of all eleven arrays, the
-brick origin, blockMax, count, occupancy mask and voxel offsets of sampled bricks, the
-decoded material name blob, and one voxel representation decoded into positions, indices,
-per brick materials, sizes and lod error (normals and colours within one stored byte).
+`torture_*` 每种 blockMax 组合各携带一个砖块，`default_*` 携带的属性矩阵更宽。
+`tests/test_format_synthetic.py` 把这两类资产与 `atreeviewer/cli/_fallback.py`
+交叉读取。那个文件只是测试用的格式独立判定基准，不是随包发布的代码路径：它自己的
+文档字符串就这么写 -- 只有 `atreeviewer.core` 完全无法导入时，CLI 才会触及它；
+`stats` 无论如何都报告实时的后端。它有意复制 dev1 的 `ARRAY_NAMES` 与元素尺寸。
+`tests/test_cli_end_to_end.FallbackParityTest` 则在一个真实容器上比较两个读取
+器，比的是数值而不是形状：全部十一组数组的每个元素、采样砖块的砖块原点、
+blockMax、计数、占用掩码与体素偏移、解码后的材质名称块，以及一个体素表示解码出的
+位置、索引、逐砖块材质、尺寸与 lod error（法线与颜色在一个存储字节的容差之内）。
 
-## Repository rules that tests enforce
+## 测试强制执行的仓库规则
 
-* every text file is pure ASCII, checked byte by byte (`tools/check_ascii.py`);
-* every module parses on Python 3.10 and avoids 3.11 plus library entries
-  (`tools/check_py310.py`);
-* `from __future__ import annotations` in every module;
-* Qt is imported only in the files enumerated by `QT_ALLOWED_FILES` in
-  `tests/test_static_checks.py`: the `atreeviewer/ui/` modules, `atreeviewer/app.py`,
-  `tests/test_ui_*`, and `tools/visual_acceptance.py`, whose entry carries its purpose
-  (it opens a real desktop window to screenshot the renderer, so Qt there is the tool
-  doing its job). The whitelist is per file, every entry must state a use, and
-  `atreeviewer/cli`, `atreeviewer/core` and `atreeviewer/render` are scanned so a new
-  import there fails the run (`test_qt_only_in_ui_layer`);
-* `atreeviewer/**` may not import anything under `tools/**`, and the self test may not
-  launch `tools/visual_acceptance.py`. Those two rules keep the acceptance tool an
-  outside observer instead of a dependency of the product or of the green run
-  (`test_the_product_does_not_reach_the_tools_directory`,
-  `test_the_selftest_does_not_launch_the_visual_acceptance_tool`);
-* test code may not import pytest, the harness is `unittest` (`test_no_pytest`);
-* `.wgsl` sources live under `atreeviewer/render/shaders` (`test_shaders_live_in_render`);
-* no absolute machine path is written into any delivered file;
-* no delivered tier second is written without the load witness that states the machine condition it
-  was measured under, and the witness never scales, replaces or vetoes a second: the guard, the exit
-  codes and the case bodies are pinned against that by `LoadWitnessWiringTest`, and a tier whose
-  witness is missing is refused rather than defaulted to a quiet 1.0 (contract 10.30, section
-  [The load witness](#the-load-witness));
-* the repository root holds only the five files allowed by contract section 1.
+* 除 `README.md` 与 `docs/` 下的中文文档外，每个文本文件都必须是纯 ASCII，由
+  `tools/check_ascii.py` 逐字节检查；
+* 每个模块在 Python 3.10 上都能解析通过，不使用 3.11 及更高版本才有的库条目
+  （`tools/check_py310.py`）；
+* 每个模块都有 `from __future__ import annotations`；
+* `atreeviewer/**` 不得导入 `tools/**` 下的任何东西，自检也不得启动
+  `tools/visual_acceptance.py`。这两条规则把验收工具留在外部观察者的位置：它既不
+  是产品的依赖，也不被那次通过的运行依赖
+  （`test_the_product_does_not_reach_the_tools_directory`、
+  `test_the_selftest_does_not_launch_the_visual_acceptance_tool`）；
+* 可以导入 Qt 的，只有 `tests/test_static_checks.py` 里 `QT_ALLOWED_FILES` 列出
+  的那些文件：`atreeviewer/ui/` 下的模块、`atreeviewer/app.py`、
+  `tests/test_ui_*`，还有 `tools/visual_acceptance.py`。最后这条条目写明了自己的
+  用途：这个工具要打开一个真实桌面窗口去截取渲染器的画面，那扇窗口里的 Qt 正是它
+  的职责所在。白名单按文件生效，每个条目必须声明一种用途。`atreeviewer/cli`、
+  `atreeviewer/core` 与 `atreeviewer/render` 都在扫描范围内，那里新增的任何导入
+  都会让本次运行失败（`test_qt_only_in_ui_layer`）；
+* 测试代码不得导入 pytest，测试框架是 `unittest`（`test_no_pytest`）；
+* `.wgsl` 源码位于 `atreeviewer/render/shaders` 下
+  （`test_shaders_live_in_render`）；
+* 交付的任何文件里都不写绝对机器路径；
+* 交付层级里的任何秒数，只要没有负载见证读数交代测量时机器的状况，就不写入；见证
+  读数则从不缩放、替换或否决任何秒数。超时保护、退出码与用例主体都由
+  `LoadWitnessWiringTest` 按这条规则锁定：缺见证读数的层级直接拒绝，而不是默认成
+  一个安静的 1.0（契约 10.30，见 [负载见证](#the-load-witness) 一节）；
+* 仓库根目录只保留契约第 1 节允许的五个文件。
 
-Two rules exist because a merged branch broke them (contract 10.5 and 10.9):
+有两条规则之所以存在，是因为曾有分支合并进来时把它们破坏了（契约 10.5 与
+10.9）：
 
-* a contract member another owner owes is probed by identity, never by truthiness
-  (`harness.resolve_member`), so a frozen dataclass field defaulting to `0.0`,
-  `False` or `""` counts as present, and the debt table the self test prints has to
-  agree with that live probe (`MemberProbeTest.test_the_pending_table_matches_the_probe`);
-* every `BLOCKED` skip reason interpolates a value the same function just probed, so
-  it names the renderer or table that is really bound and cannot survive a merge as a
-  remembered sentence (`test_blocked_skips_quote_a_live_probe`);
-* `CliProcess.send` answers with the `ok/cmd/data/ms/err` envelope, so a test may
-  index only those five keys off the value it returns. Every payload field
-  (`applied`, `readback`, `wired`, `items`, `pixels`) is reached through
-  `harness.assert_ok` or `self.ok`, which fail with the reply's own `err` text when
-  the command refused instead of raising a `KeyError` about a key that only exists
-  inside `data`. The rule is machine checked now
-  (`test_cli_replies_are_read_at_their_own_level`): every name a test binds to a
-  `send()` result is collected per function, and subscripting it with anything but
-  one of the five envelope keys fails the static suite, which reuses the single
-  parsed tree of each module so the whole 37 rule suite stays inside 0.46 s (the recorded run).
+* 探测另一个归属方尚未交付的契约成员时，按身份探测，绝不按真值性探测
+  （`harness.resolve_member`）。所以冻结 dataclass 字段就算默认值是 `0.0`、
+  `False` 或 `""`，也算存在；自检打印的未交付项表必须和这个实时探针一致
+  （`MemberProbeTest.test_the_pending_table_matches_the_probe`）；
+* 每条 `BLOCKED` 跳过理由都内插同一函数刚探测到的一个值，因此点名的是真正绑定的
+  渲染器或表，不会沦为一句写死的旧结论、在合并之后继续存在
+  （`test_blocked_skips_quote_a_live_probe`）；
+* `CliProcess.send` 以 `ok/cmd/data/ms/err` 外层结构作答，因此测试只能拿 `send`
+  返回的值去索引那五个键。每个载荷字段（`applied`、`readback`、 `wired`、
+  `items`、`pixels`）都经由 `harness.assert_ok` 或 `self.ok` 取出来；命令拒绝
+  时，用回复自身的 `err` 文本当失败原因，而不是对只存在于 `data` 内部的键抛
+  `KeyError`。这条规则如今由机器检查
+  （`test_cli_replies_are_read_at_their_own_level`）：检查按函数收集测试里绑定到
+  `send()` 结果的每个名字，只要有人用五个外层键之外的东西对它取下标，静态套件就
+  失败。套件里每个模块只解析一次语法树并复用，所以整个 37 条规则的套件保持在
+  0.46 s 之内（记录在案的那次运行）。
 
-`tests/test_static_rules.py` is a second static suite: it reads the requirement map,
-the CLI grammar, the acceptance tool, the self test's own wiring and this README with `ast` and text,
-and never
-imports a test module, starts a child process or opens a GPU, so it runs in all
-three tiers for 0.43 to 0.46 s (452 ms in the recorded default run, 454 ms in the other finished run
-of this tree and 434 ms even under the 6.22x witness, against the 331 to 348 ms the
-same file cost across the nine phase 8 and phase 10 runs still logged under cache/). Half of it enforces contract 10.21 (every numbered
-requirement keeps a row, no verb is left outside the map, every cited test and frame
-is live, every gap states a human reason instead of silence, and this README mirrors
-the map row for row); the other half enforces the ownership half of 10.21 (only
-`cli/protocol.py` defines a requirement universe, the frozen member copies may not
-grow, and the material and degraded-LOD answers are read from their owners), and the phase 8
-verb posture: only the frame
-verbs may answer with nothing loaded, the frame verbs guard on the frame session and
-not on a resource, the data refusal keeps its exact text, no device is reached before
-the first frame request, the GUI and the CLI share one frame door, the 1280x800
-gradient figure is the contract's, and the empty session evidence lives in the suite
-the ruling names (`EmptySessionFrameRuleTest`, seven rules). Phase 14 added the wiring half of
-contract 10.30 (`LoadWitnessWiringTest`, five rules then): the witness is sampled before the run reports
-or discovers anything, `record_tier` is called with it and refuses a tier without one, the printed
-tier line names both the witness and the guard the record actually ran under, `load_witness` reads
-no environment and no process table and holds its 0.30 s ceiling, and the 45 s guard then shipped, the 120 s
-`--full` guard, the five exit codes and the `budget.exceeded()` call the refusal runs through are
-still the shipped ones. This phase takes that class from five rules to ten and adds
-`Phase15CostRuleTest` with four: the run samples the machine at both ends and says which moment each
-reading is, the pair wording names both moments, the record call site and the exit-3 refusal both state
-the pair, the end sample never buys the run more time (no `--budget` defaulting, no guard raise, no
-retry), a record missing only the end sample has a case and a number of its own, the record still
-carries the start witness and still refuses without one, the witness class shares two samples instead of
-seven, the adapter probe remembers only a positive answer, the trims removed no case and weakened nothing,
-and the forwarded-arguments case forwards a suite filter rather than a full listing. `--suite static` on
-this tree prints `test_static_checks 2132 ms 18 pass`, `test_static_rules 480 ms 46 pass` and `TOTAL 69
-pass, 0 fail, 0 error, 0 skip (0 blocked) in 4.33s of the 45s budget` -- 64 rules plus the five `steps`
-rows, and filtered runs are refused a tier row out loud [cache/tmp/p15_static_gate.txt]. Re-taken on the
-wave A tree with the shipped assets present, the same filter prints `test_static_checks 2102 ms 18 pass`,
-`test_static_rules 515 ms 53 pass` and `TOTAL 76 pass, 0 fail, 0 error, 0 skip (0 blocked) in 4.22s of the
-45s budget` -- 71 rules plus the five `steps` rows [cache/tmp/p16_static_pair.txt]; the seven extra rules
-are `FrameEvidenceGateTest`, and cache/tmp/p16_negprobe.txt is the break-and-restore record that shows
-each of them notices its own defect.
+`tests/test_static_rules.py` 是第二个静态套件：它用 `ast` 和文本两种读法去读需求
+映射表、CLI 语法、验收工具、自检自身的接线以及本 README，绝不导入测试模块、绝不
+启动子进程、绝不打开 GPU，所以它在三个层级里都运行，耗时 0.43 到 0.46 s（记录在
+案的默认运行是 452 ms，本 worktree 另一次跑完的运行是 454 ms，就算带着 6.22x 见
+证读数也只有 434 ms）；相比之下，cache/ 下还在记录的那九次第 8 阶段与第 10 阶段
+运行里，同一文件耗时 331 到 348 ms。它的一半规则在执行契约 10.21：每个编号的需求
+保有一行；没有一个动词留在映射之外；每个引用到的测试与帧都还在用；每个缺口都写明
+人工给出的理由，而不是留空不提；本 README 逐行镜像这张映射表。另一半执行的是
+10.21 中关于归属的那部分：需求全集只由 `cli/protocol.py` 定义；冻结的成员副本不
+得增长；材质与降级 LOD 的答复从各自的归属方读取。外加第 8 阶段的动词姿态：只有帧
+动词可以在什么都没加载时作答；帧动词由帧会话守卫，而不是由资源守卫；数据拒绝保留
+自己的精确文本；第一次帧请求之前不碰任何设备；GUI 与 CLI 共用同一个帧入口；
+1280x800 的渐变数字属于契约；空会话的证据放在裁定指定的套件里
+（`EmptySessionFrameRuleTest`，七条规则）。第 14 阶段补上契约 10.30 的接线那一半
+（`LoadWitnessWiringTest`，当时五条规则）：见证读数在运行报告或发现任何东西之前
+采样；调用 `record_tier` 时带着见证读数，缺见证读数的层级直接拒绝；打印出的层级
+行同时点名见证读数与这次运行实际生效的超时保护；`load_witness` 不读任何环境、不
+读任何进程列表，还守住自己 0.30 s 的上限；至于当时随包发布的 45 s 超时保护、120
+s 的 `--full` 超时保护、五个退出码和那次拒绝经过的 `budget.exceeded()` 调用，如
+今随包发布的仍是它们。本阶段把这个类从五条规则扩到十条，又新增
+`Phase15CostRuleTest` 四条：运行在两端各采样一次机器状况，并说明每个读数对应哪一
+个时刻；成对的措辞同时点名两个时刻；记录的调用点与退出码 3 的拒绝都写明这一对；
+末尾那次采样绝不能替运行换来更多时间（没有 `--budget` 默认值、没有超时保护抛出、
+没有重试）；只缺末尾采样的记录，有专门的用例和专门的数字；记录仍要带着开头的见证
+读数，缺了它照样拒绝；见证类共享两次采样而不是七次；适配器探针只记住一个肯定答
+复；裁剪没删掉任何用例，也没削弱任何东西；转发参数的用例转发的是套件过滤器，而不
+是完整清单。在本 worktree 上，`--suite static` 打印
+`test_static_checks 2132 ms 18 pass`、`test_static_rules 480 ms 46 pass` 和
+`TOTAL 69 pass, 0 fail, 0 error, 0 skip (0 blocked) in 4.33s of the 45s budget`
+-- 64 条规则加上 `steps` 的五行；带过滤的运行拿不到层级行，这一拒绝清晰可见，见
+[cache/tmp/p15_static_gate.txt]。换到 wave A worktree、确认已交付资产在场，再重
+取一次，同一过滤器打印 `test_static_checks 2102 ms 18 pass`、
+`test_static_rules 515 ms 53 pass` 和
+`TOTAL 76 pass, 0 fail, 0 error, 0 skip (0 blocked) in 4.22s of the 45s budget`
+-- 71 条规则加上 `steps` 的五行，见 [cache/tmp/p16_static_pair.txt]；多出的那七
+条规则来自 `FrameEvidenceGateTest`，而 cache/tmp/p16_negprobe.txt 那份破坏并恢复
+的记录显示，这七条规则各自都能在针对自己的那次破坏发生时失败。
 
-## Known limitations
+## 已知限制
 
-Nothing in the CLI is waiting on a sibling any more: the debt table the self test
-prints reads RESOLVED for all eight contract members, and the blocked table is
-empty. `material <i> double_sided <on|off>` now asserts the accepted write end to
-end (`applied`, `readback is True`, the `material list` row going `True` then
-`False`, and a frame that still draws at least 0.002 coverage), which is the test
-that used to be a blocked refusal. `python -m atreeviewer --exit-after MS` is landed
-now, so the blocked row that named it is gone and the default self test reports zero
-blocked assertions. What is left is outside files dev4 owns.
+CLI 里再也没有东西在等待兄弟契约：自检打印的欠账表里，全部八个契约成员都读到
+RESOLVED，受阻表则是空的。`material <i> double_sided <on|off>` 如今端到端地断言
+那次接受的写入：运行返回 `applied`，`readback is True`，`material list` 的那一行
+先变 `True` 再变 `False`，外加一帧仍画出至少 0.002 覆盖面 -- 而这条断言曾经测的
+是受阻时的拒绝。`python -m atreeviewer --exit-after MS` 已经落地，原本点名它的受
+阻行随之消失，默认自检报告零条受阻断言。剩下的都在 dev4 负责的文件之外。
 
-* `tests/test_ui_app.py` (owner dev3) was retired on this tree, so the one timing-sensitive
-  assertion this bullet existed to report no longer runs in any tier:
-  `TestAsyncLoad.test_a_real_asset_loads_without_the_ui_thread_waiting_for_it`. Its own
-  evidence line explains the mechanism: it ticks a 10 ms `QTimer` across the decode and
-  requires `window_ms // 10 - 2` callbacks to land while the load is still running, so a
-  93 ms window must deliver 7 of at most 9 ticks. Two of the eight pre-phase-8 default runs failed
-  exactly there (`FAIL 598.4` with "window 93.4 ms, 6 ticks inside
-  (expected ~9), 3 after" and `FAIL 473.8` with "window 91.6 ms, 6 ticks inside"), while
-  `python -m tests.selftest --suite test_ui_app` passed four runs out of four. Across this phase the case
-  printed PASS in the eight runs that reached its line: the five finished delivered runs at `676.7`, `717.0`
-  (the recorded row), `799.2`, `808.7` and `848.2` ms, the before-tree 45.36 s run at `709.5` ms, and the two
-  narrow tiers at `681.8` ms in the 33.07 s `--quick` run (768 pass, 0 fail, 13 skip overall) and `730.6` ms in
-  the 62.95 s `--full` run (793 pass, 0 fail, 0 skip). The `test_ui_app` suite itself reported `75 pass 0 fail
-  0 error 0 skip` in all twelve of those runs, including the two the guard cut inside `test_ui_docks`, which
-  finished this suite first and print `suite test_ui_app 6596 ms 75 pass` and
-  `6685 ms 75 pass` instead of a case table [cache/tmp/p15_stop_suites.txt, and the `suite test_ui_app` line of
-  each `cache/tmp/p15_tier*.txt`, `p15_quick.txt`, `p15_full.txt`]. The phase 14
-  readings of the same case were 682.0 and 722.9 ms in its two finished runs, 720.8 ms in the 35.29 s
-  `--quick` run, 957.7 ms in the 66.22 s `--full` run and 773.0 ms under the 6.22x witness, and its 45.26 s
-  stop finished the suite at 6663 ms while its 45.86 s and 46.46 s stops never reached a summary. So this was
-  a named risk with twelve green suite observations behind it rather than an observed failure; the
-  window itself was never re-timed, and the spread above (676.7 to 848.2 ms for the same code) is the
-  size of the movement a 10 ms `QTimer` sees on this desktop. The dropped ticks are GIL scheduling while the controller's decode thread runs,
-  and the number of chances to drop one grows with the window, so a fixed tolerance of two
-  cannot hold at every decode time. The file is gone rather than fixed, so what is above is the
-  measurement record dev3 has to reopen it against; dev4 did not edit it.
-* `tests/test_ui_docks.py` (owner dev3) does not carry an intermittent case any more, and this
-  page retires the one it used to report:
-  `TestHudReadoutMask.test_the_band_covers_the_ink_the_readout_actually_paints` counted accent
-  pixels inside the readout band of an offscreen `host.grab()`, and in one of the four default runs
-  taken for the phase 10 page the grab came back with none, so the case printed
-  `AssertionError: 0 not greater than 40 : nothing was printed where the readout should be` in
-  11.5 ms. Contract 10.26 dispatched a deterministic paint and dev3 delivered it in `c95dff5`,
-  merged as `b8101e0`: the case now builds its own picture through the suite's `_painted` helper
-  with its fixture taking `pumps=0`, so no event loop turn sits between the readout being set and
-  the pixels being counted, and `TestHudReadoutMask` reports the suite green. The
-  case printed PASS in the ten runs of this phase that reached it -- at 13.3 ms in the recorded run and
-  13.9 to 16.4 ms in the other nine (the three finished before-tree runs at 13.9, 14.0 and 15.6 ms, the four
-  finished delivered runs at 14.1, 14.4, 15.9 and 16.0 ms, `--quick` at 15.4 ms and `--full` at 16.4 ms) --
-  and `test_ui_docks` reported `167 pass 0 fail 0 error 0 skip` in those same ten runs, between 3234 and
-  3812 ms of suite timer in the eight finished tier runs, 3482 ms in `--quick` and 4189 ms in `--full`
-  [the `suite test_ui_docks` line of each `cache/tmp/p15_tier*.txt`, `p15_quick.txt`, `p15_full.txt`]. The two
-  runs of this phase that printed no ui_docks line at all are the 47.29 s before-tree stop and the 46.39 s
-  delivered stop, and in both the guard fired *inside*
-  `test_ui_docks`, which is the line the phase 14 logs only partly show: their 45.86 s and 46.46 s stops were
-  cut off inside `test_ui_app` and never ran this suite, and their 45.26 s stop died in `test_ui_docks`
-  without printing its summary line.
-  The phase 14 readings of the same case -- 14.3 to 21.0 ms in its two finished default runs, in `--quick`
-  and in `--full`, and 15.0 ms under the 6.22x witness -- stay in that tree's logs.
-  What 10.28 records in its place is a property, not
-  a defect: the module's own `TIME_BUDGET_S` self gate is now 3.8 s and is contention-sensitive, so
-  a delivered-tier timing read off a busy machine describes the machine, which is the reading the
-  run block above carries -- and that gate belongs to the module's standalone entry point, not to a tier
-  row, which is why the `--full` run's `test_ui_docks` timer of 4189 ms sits above 3.8 s with `167 pass
-  0 fail 0 error 0 skip` printed and the run exited 0. And the contract 10.31 witness pair is what states,
-  in that run's own output, which machine a set of seconds describes at its start and at its end: the
-  recorded run says `1.19x stall at the start and 1.02x when the run ended ... the machine stayed inside
-  the band`, and the run that lost the guard in this suite says it got busier.
-* Phase 9 closed the dev3 items phase 8 dispatched. The two `tests/test_ui_app.py` cases that used
-  to fail in every tier -- `TestCanvasLifetimeProbe.test_offscreen_launch_with_canvas_exits_clean`
-  and `TestRealAssetLaunch.test_an_untouched_window_reads_as_an_empty_session` -- then pinned the
-  windowed posture (a presented gradient frame, `frame_source() == "render_to_target"`, single
-  settled, debt and unmet values) instead of the status hint the refusal used to print, and the
-  `self.probe_ok` attribute error that turned tolerated rendercanvas exit noise into three `--full`
-  errors was replaced by a pure `_exit_noise_findings` helper that `TestExitNoiseClassifier` fed
-  with child output on purpose -- the shape contract 10.23 requires of a branch that tolerates.
-  That file is retired and both classes with it, so the posture this page can still point at lives
-  in `tests/test_ui_docks.py`, whose cases answer `tab.frame_source() == "render_to_target"` off the
-  live tab (`tests/test_ui_docks.py:2521` and `:9741`) and assert the idle refusal answers `""`
-  (`:2449`).
-  `tests/test_ui_docks.py` asserts the same gradient shape (its own double paints a top colour on
-  row 0 and a bottom colour on the last row and the tab is checked against that) rather than
-  describing an undrawn viewport, so the stale-prose note this page carried is retired with it.
-  The bytes of a real frame are not asserted there; `test_render_channels` and 10.38's model own
-  that.
-* `tools/visual_acceptance.py` no longer gates a defect. Contract 10.25 excludes the HUD frame-time
-  row from the pixel comparison, and `tools/pixel_baseline/01_empty_viewport.png` has been
-  re-recorded against the gradient frame. `python tools/visual_acceptance.py --out cache/va_dev4_main`
-  on this tree is a full real-window run with no offscreen flag involved, and it printed
+* `tests/test_ui_app.py`（归属方 dev3）在本 worktree 已经退役，所以这条要点当初
+  要报告的那唯一一条时间敏感断言，如今在任何层级都不再运行：
+  `TestAsyncLoad.test_a_real_asset_loads_without_the_ui_thread_waiting_for_it`。
+  这个用例自己的证据行解释了机制：解码期间驱动一个 10 ms 的 `QTimer`，并要求在加
+  载仍在进行时就送达 `window_ms // 10 - 2` 次回调 -- 也就是说，一个 93 ms 的窗口
+  必须在至多 9 次 tick 里交付 7 次。第 8 阶段之前的八次默认运行里，有两次失败恰
+  好就落在这上面（`FAIL 598.4` 配 "window 93.4 ms, 6 ticks inside (expected ~9),
+  3 after"，`FAIL 473.8` 配 "window 91.6 ms, 6 ticks inside"）；同一时期
+  `python -m tests.selftest --suite test_ui_app` 四次运行全部通过。整个这一阶
+  段，八次走到这一行的运行里这个用例都打印 PASS：五次完成的交付运行分别是
+  `676.7`、`717.0`（留档的那一行）、`799.2`、`808.7` 与 `848.2` ms；改动前
+  worktree 那次 45.36 s 的运行是 `709.5` ms；另外两次是窄层级 -- 33.07 s 的
+  `--quick` 运行里是 `681.8` ms（总体 768 pass、0 fail、13 skip），62.95 s 的
+  `--full` 运行里是 `730.6` ms（793 pass、0 fail、0 skip）。`test_ui_app` 套件自
+  己在那十二次运行里都报告 `75 pass 0 fail 0 error 0 skip`，连那两次在
+  `test_ui_docks` 内部由超时保护切断的运行也算在内 -- 这两次先跑完了本套件，打印
+  `suite test_ui_app 6596 ms 75 pass` 与 `6685 ms 75 pass`，却没等到用例表
+  [cache/tmp/p15_stop_suites.txt, and the `suite test_ui_app` line of each
+  `cache/tmp/p15_tier*.txt`, `p15_quick.txt`, `p15_full.txt`]。第 14 阶段对同一
+  用例的读数是：两次完成运行里 682.0 与 722.9 ms，35.29 s 的 `--quick` 运行里
+  720.8 ms，66.22 s 的 `--full` 运行里 957.7 ms，6.22x 见证读数下 773.0 ms。那一
+  阶段 45.26 s 的停止在 6663 ms 处跑完了本套件，45.86 s 与 46.46 s 的两次停止则
+  从未到达汇总。所以这里点名的是风险，背后是十二次套件全部通过的观察，而不是某次
+  观察到的失败。窗口本身从未重新计时过；上面的散布 -- 同一份代码 676.7 到 848.2
+  ms -- 正是一个 10 ms 的 `QTimer` 在这台桌面上量到的位移大小。丢掉的 tick 出自
+  控制器解码线程运行期间的 GIL 调度；窗口越长，丢掉一次 tick 的机会就越多，所以
+  固定的两次容差无法在任意解码时长下成立。这个文件是被删掉的，不是被修好的。上面
+  这些测量记录，是 dev3 若想重新启用就得依据的东西；dev4 没有改过这个文件。
+
+* `tests/test_ui_docks.py`（归属方 dev3）不再有时好时坏的用例，本页也撤下了此前
+  报告的那一个：
+  `TestHudReadoutMask.test_the_band_covers_the_ink_the_readout_actually_paints`
+  统计过离屏 `host.grab()` 读数带内的强调色像素；为第 10 阶段页面取的四次默认运
+  行里，有一次一个都没抓回来，于是这个用例打印
+  `AssertionError: 0 not greater than 40 : nothing was printed where the readout should be`
+  ，用时 11.5 ms。契约 10.26 把确定性的绘制派发出去，dev3 在 `c95dff5` 交付、合
+  并为 `b8101e0`：这个用例现在通过套件的 `_painted` 辅助函数自己构建图像，
+  fixture 取 `pumps=0`，设定读数与统计像素之间不再有任何事件循环轮次，于是
+  `TestHudReadoutMask` 报告套件全部通过。本阶段有十次运行走到了这个用例，每次都
+  打印 PASS -- 留档的那次是 13.3 ms，其余九次 13.9 到 16.4 ms（改动前 worktree
+  三次完成的运行是 13.9、14.0 与 15.6 ms；四次完成的交付运行是 14.1、14.4、15.9
+  与 16.0 ms；`--quick` 是 15.4 ms；`--full` 是 16.4 ms）。同样这十次运行里，
+  `test_ui_docks` 报告 `167 pass 0 fail 0 error 0 skip`：八次完成的层级运行里，
+  套件计时落在 3234 到 3812 ms 之间，`--quick` 里 3482 ms，`--full` 里 4189 ms
+  [the `suite test_ui_docks` line of each `cache/tmp/p15_tier*.txt`,
+  `p15_quick.txt`, `p15_full.txt`]。本阶段有两次运行完全没打印 ui_docks 行：改动
+  前 worktree 47.29 s 的停止，以及交付树 46.39 s 的停止，两次的超时保护都在
+  `test_ui_docks` *内部* 触发。这正是第 14 阶段日志只能部分呈现的那一行：45.86 s
+  与 46.46 s 的两次停止在 `test_ui_app` 内部由超时保护切断，从未跑到本套件；
+  45.26 s 的停止终结在 `test_ui_docks` 里，没有打印它的汇总行。同一用例在第 14
+  阶段的读数 -- 两次完成的默认运行里 14.3 到 21.0 ms，`--quick` 与 `--full` 里，
+  加上 6.22x 见证读数下的 15.0 ms -- 都留在那份 worktree 的日志里。10.28 取而代
+  之记录的是一条性质，而不是一处缺陷：模块自带的 `TIME_BUDGET_S` 门禁现在定为
+  3.8 s，且对争用敏感，所以从一台繁忙机器上读到的交付层级计时，反映的是机器；上
+  面那个运行块携带的正是这些读数 -- 而那道门禁属于模块自己的入口，不属于层级行。
+  所以 `--full` 运行的 `test_ui_docks` 计时 4189 ms 高于 3.8 s，却照样打印
+  `167 pass 0 fail 0 error 0 skip`，运行也以 0 退出。要从运行自己的输出说明一组
+  秒数在开头与结尾各描述哪台机器，靠的是契约 10.31 的见证读数：留档的那次说
+  `1.19x stall at the start and 1.02x when the run ended ... the machine stayed inside the band`
+  ；在这个套件里被超时保护切断的那次，说的则是机器变得更忙了。
+
+* 第 9 阶段关闭了第 8 阶段派给 dev3 的那个条目。`tests/test_ui_app.py` 里那两个
+  曾在每个层级都失败的用例 --
+  `TestCanvasLifetimeProbe.test_offscreen_launch_with_canvas_exits_clean` 与
+  `TestRealAssetLaunch.test_an_untouched_window_reads_as_an_empty_session` -- 如
+  今锁定的是窗口化姿态：一帧呈现的渐变、
+  `frame_source() == "render_to_target"`、单一已稳定、欠账与未满足的值；而不是从
+  前那次拒绝打印的状态提示。当初那些 `self.probe_ok` 属性错误，把本来容忍的
+  rendercanvas 退出噪声变成了三个 `--full` 错误；它们已经让位给纯函数式的
+  `_exit_noise_findings` 辅助函数，`TestExitNoiseClassifier` 则故意拿子进程输出
+  喂给它 -- 契约 10.23 所要求的容忍分支就该是这个样子。那个文件已退役，两个类随
+  之，所以本页仍能指认的姿态如今位于 `tests/test_ui_docks.py`：那里的用例从实时
+  标签页应答 `tab.frame_source() == "render_to_target"`
+  （`tests/test_ui_docks.py:2521` 与 `:9741`），并断言空闲时的拒绝应答是 `""`
+  （`:2449`）。`tests/test_ui_docks.py` 断言同样的渐变形状 -- 这个文件自己的双重
+  绘制在第 0 行画出顶部颜色、在最后一行画出底部颜色，标签页据此校验 -- 而不是描
+  述一个未绘制的视口，所以本页记载的那条过期说明也一并撤下。真实帧的字节不在那里
+  断言；这一点由 `test_render_channels` 与 10.38 的模型负责。
+
+* `tools/visual_acceptance.py` 不再对缺陷设门禁。契约 10.25 把 HUD 的帧时间行排
+  除在像素比较之外，`tools/pixel_baseline/01_empty_viewport.png` 也已针对渐变帧
+  重新录制。`python tools/visual_acceptance.py --out cache/va_dev4_main` 在本工
+  作树是一次完整的真实窗口运行，不涉及任何离屏标志，打印
   `shots 48 ok / 0 failed / 0 blocked, steps missing 0, checks failed 0, 30.1 s of 55.0 s, exit 0`
-  with `baseline compare: 4 compared, 0 drifted or errored, 0 with no archive`; the
-  `01_empty_viewport` comparison itself reads `mean_abs 0.000 of 0.5, shifted 0.000% of 0.200%,
-  2693982 px`, with `frame-time row [2014, 15, 2240, 48] excluded: 7458 px of 2701440 (0.2761%)`.
-  The empty session is also stated, not merely drawn: the manifest carries
+  ，并带有
+  `baseline compare: 4 compared, 0 drifted or errored, 0 with no archive`；
+  `01_empty_viewport` 的比较本身读作
+  `mean_abs 0.000 of 0.5, shifted 0.000% of 0.200%, 2693982 px`，另有
+  `frame-time row [2014, 15, 2240, 48] excluded: 7458 px of 2701440 (0.2761%)`
+  。空会话不只是画出来，也是陈述出来的：清单携带
   `empty_window.status_bar == "no asset loaded - use File > Load atree, or drop an .atree file here"`
-  on a 1280x800 window at device pixel ratio 1.75, and `empty_viewport_gradient.state == "gradient"`
-  with empty `waiting_on` and `reason` across the three readbacks at 1280x800, 760x520 and 1040x700
-  (presented over requests 1/1, 2/2, 3/3), which is requirement 4.3 and contract 10.22 on the same
-  pixels the shipped window produced.
-* The delivered tier is reported with its runs rather than with the comfortable ones, and this phase took
-  ten of them. Five finished runs of the delivered tree measured 41.26, 41.42, 42.52, 43.56 and 43.74 s
-  against the 45 s contract
-  10.8 guard, 786 pass / 0 fail / 0 error / 7 skip (0 blocked) each and exit 0 each, at load witness
-  pairs 1.19x -> 1.02x, 1.07x -> 1.03x, 1.08x -> 1.76x, 1.03x -> 1.02x and 1.04x -> 1.03x; one delivered-tree
-  run stopped at the guard at 46.39 s on a pair of 1.32x -> 1.67x and exited 3 with
-  no failed case and its tier refused; and the four before-tree runs this phase took for the cli comparison
-  read 44.23 and 45.00 s finished (775 pass, exit 0) and 45.36 and 47.29 s stopped (exit 3, one of them with
-  all 775 cases measured), each carrying a start sample of 1.03x, 1.04x, 1.19x or 1.41x and no end sample at
-  all, because that code took none. That mix is the finding of the phase rather than a nuisance to average
-  away: the stop whose pair crossed the band is
-  exactly the case the brief asked to be distinguishable from a tree regression, and the finished run whose
-  end sample crossed it -- 42.52 s at 1.08x -> 1.76x, tier recorded, guard respected -- is the same shape seen
-  from the other side, a tier that fit its clock on a machine that got busier while it ran.
-  The phase 14 record this row replaces -- two
-  finished runs at 41.73 and 42.80 s at witnesses 1.05x and 1.06x, three stops at 45.26, 45.86 and 46.46 s
-  at witnesses 1.75x, 1.07x and 1.04x, and one `--budget 180`
-  probe finished at 156.40 s at 6.22x that exited 1 with four child-process cases lost -- is that tree's
-  history, one sample per run, and its two quiet-band stops are the limit the section above states from those
-  logs rather than from a model.
-  The phase 13 record this page carried -- six finished runs at 40.72,
-  41.05, 42.17, 43.55, 44.06 and 44.91 s (763 pass / 0 fail / 0 error / 7 skip each) and four stops
-  at 46.33, 46.41, 48.11 and 49.58 s, each exiting 3 with its tier refused -- was taken before any
-  run stated its condition, and stays that tree's history. Contract 10.29 records the pre-witness tree at
-  37.07 to 39.02 s with nothing
-  else on the machine and contract 10.30 records one loaded run of it at 45.77 s; the 41.26 s record this
-  page quotes -- the `2026-11-30T16:40:41Z` ledger entry, the last finishing delivered run dev4 took -- is
-  2.24 to 4.19 s above the leader's
-  quiet range and 4.51 s below his unraised loaded one, this page calls the difference the load it
-  measured rather than a regression in the tree, and the pair 1.19x -> 1.02x beside the number is what makes
-  that claim checkable instead of merely asserted: the five finished delivered runs span 41.26 to 43.74 s on
-  end readings of 1.02x to 1.76x, so the spread sits with the machine rather than with one case. It is also why the static pair alone reads 3.88 s
-  against its 3 s slice in the phase 14 1.75x run while the same two files read 2.54 s in the recorded run.
-  In the recorded run five of six
-  groups fit their slice (core 3.50 of 4 s, render 2.94 of 4 s, ui 9.06 of 11 s, static 2.54 of
-  3 s, steps 1.56 of 3 s) and dev4's own cli trio does not (21.34 s of 20 s in the recorded run, 20.83 to
-  22.47 s in the other four finished delivered runs, 23.79 s in the run the guard stopped, against 22.81 to
-  23.97 s on the before tree and 133.30 s at the 6.22x witness), where the phase 8
-  record was over on two of them (ui
-  17.39 s of 16, cli 17.54 to 17.96 s of 16). The wave A recorded run of this branch,
-  `2026-11-30T17:57:02Z` at 41.60 s with the pair 1.04x -> 1.52x, reads differently and has to be
-  stated as measured rather than folded into the sentence above: the cli trio fits its slice on this
-  tree, 14889 + 2301 + 1551 = 18741 ms of 20 s, and the group that does not is now static at
-  2528 + 571 = 3099 ms of 3 s. That overage is `test_static_checks` at 2528 ms, not the seven new
-  rules: the same run's `test_static_rules` row reads 571 ms where the before-tree run of the same
-  tier read 566 ms, and the two files alone print 2090 + 515 = 2569 ms inside the slice
-  [cache/tmp/p16_static_pair.txt]. The other groups of the recorded run are core
-  97 + 2342 + 1621 + 124 = 4184 ms of 4 s, render 1433 + 1424 + 332 = 3189 ms of 4 s, ui
-  6571 + 4029 = 10600 ms of 11 s and steps 1545 ms of 3 s [cache/tmp/p16_tier_final.txt]. Four runs
-  of the wave A tree put the trio at 18.61, 18.62, 18.74 and 19.51 s and the one run of the baseline
-  controller in the same tree at 18.92 s, so two things are true at once and neither is a saving this
-  branch may claim: interface 3 did not move the cli trio, and the trio's distance from the 20.83 s
-  the leader measured on the merged tree belongs to the desktop and the merged baseline, not to
-  anything dev4 changed here. What interface 3 does move is the interactive frame, and that is a
-  number the cli trio never spends [cache/tmp/p16_probe2.txt]. The history still matters: the nine phase 8 default
-  runs measured 43.05, 44.31, 44.67, 44.95, 44.99, 45.08, 45.20, 45.51 and 45.66 s, four of them
-  over the guard, and all four were honest -- the 45.08 s run printed
-  `BUDGET EXCEEDED: selftest budget 45.0s exceeded while running suite test_ui_docks`, never ran
-  that suite, exited 3 and refused to record its tier; the 45.20 s and 45.51 s runs printed every
-  case and then `the budget was exceeded, this run fails` with `tiers: default not recorded`; the
-  45.66 s run was the pre-fix `steps demo` shape (`ReplyError: no reply to 'render 64 64 ...'
-  within 0.6s`) that giving the demo child its own `DEMO_CHILD_BUDGET_S` removed. Requirement 8.2
-  asked for under 60 s and every default run of this pass met it or was stopped by the narrower
-  guard before 60 s -- the 47.29 s stop by 12.71 s and the worst finished run (43.74 s) by 16.26 s,
-  as the paragraph above works out; the open question is no longer which group grows past its figure
-  next, because on this machine the cli trio already has -- and what phase 15 changed on top of phase
-  14 is that a reader can now tell, from the run's own output, how much of any of these seconds is
-  the tree and how much is the desktop at each end of the run rather than only at its start: the
-  46.39 s stop printed `1.32x -> 1.67x ... this machine got busier while the run was going` and the
-  42.52 s run that finished inside its clock printed the same sentence on an end sample of 1.76x, so
-  a stop and a finish can now be told apart by the pair instead of by the total.
-* Everything contract 10 froze on the render side has landed and is measured rather
-  than skipped: `set_voxel_backend`, `set_debug_layers` with its source and
-  selection, `attach_target` and `detach_target`, and the iterable `MaterialTable`
-  inversion. The hardware and compute silhouettes agree, each of the six overlay layers
-  changes the frame, and `render_to_target` reports measured coverage, so none of
-  those verbs is grammar-only coverage any more.
-* Selecting every node of tier A (2367 nodes over 1231 representations) is still refused by the
-  device, now as a stated error instead of a dead process: `select` of all 2367 nodes
-  answers in 0.03 s, `render 256 256` answers
-  `geometry upload failed for representation 15: GPUValidationError: ... Not enough
-  memory left.` after 6.68 s in process and after 4.37 to 4.60 s in the child the suite drives,
-  `stats` shows the shipped 1 GiB budget engaged (160 evictions
-  at the refusal, 978.9 MiB live against the 1024 MiB budget, 33 entries and 2584.0 MiB retired),
-  and the same suite run prints the frame the session draws after the refusal at 0.05782 coverage
-  over 193 uploads with the child alive. An earlier phase quoted 3.09 GB retired over
-  67 entries for the same refusal, and the recorded `--full` run of the retired bake printed
-  354 evictions, 1009.5 MiB live, 421 uploads and a 0.05232 recovery coverage; this tree's `stats`
-  prints the retired bytes and the entry count, which is where the two figures above come from. The bound limits the
-  *cache*, not the allocations still in flight: the driver runs out while the cache is legally
-  sitting on its ceiling after already retiring several times the ceiling on the way (the tier D
-  eviction case in the same run retires 824.1 MiB against a 2 MiB budget where that record printed
-  900.5 MiB),
-  so eviction alone does not return the memory. For
-  dev2, with numbers: `tests/test_cli_vram_pressure.FullSelectionPressureTest`.
-* Byte budget and cross frame reuse interact in a way only dev2 can settle, so the probe
-  states both halves as measured facts. With `ATREEVIEWER_GPU_CACHE_BYTES=-1` a repeated
-  8 node selection of tier D is served from the cache: over three frames the counters end at
-  `geometry_cache_hits` 16 against `geometry_uploads` 8, `geometry_cache_entries` 8,
-  `geometry_evictions` 0 and 928000 live bytes on this bake (the `--full` run taken for this
-  page printed 5504720 for the same counters). Under a 4 MiB ceiling the same shape of selection reports `geometry_cache_hits`
-  0 and re-uploads every frame (this tree: three frames over 25 uploads and 24 evictions at 0.00163
-  coverage each, and the single frame line reads 33 uploads, 0 hits, 25 evictions and 928000 bytes live
-  at 0.05393; that run printed 48 uploads, 43 evictions and 3862784 bytes live), although the same ceiling's eviction case ends a frame with
-  1 entries and 4.2 MiB resident, against 5 entries and 3.7 MiB there. Reuse appears to stop entirely once eviction starts instead of
-  degrading to the resident subset. The pressure suite therefore asserts growth, bounds and
-  survival under pressure and reuse only where the budget cannot interfere, so a future fix
-  is not pinned to today's behaviour.
-* Under a deliberately tight ceiling, eviction itself never kills the session: no route
-  found so far produces exit 127 or a traceback on stderr. `select` of every node of a
-  real asset at a 2 MiB budget answers, `stats` reports nonzero `geometry_evictions` and
-  `geometry_evicted_bytes`, and the frames before and after are correct. Both `--full` cases were
-  re-run on this bake: all 296 nodes of tier D under a 2 MiB ceiling drew 0.09528 of the
-  frame with 296 uploads, 295 evictions and 824.1 MiB retired, and the frame after the clear is
-  the gradient (`FullSelectionEvictionTest`, pressuring frame 1.88 to 2.14 s; the recorded run
-  measured 291 nodes, 0.07092, 291 uploads, 290 evictions and 900.5 MiB retired in 3.02 s). The
-  churn control rotates 24 node windows
-  over 12 frames under a 256 KiB ceiling, 288 uploads and 287 evictions and 665.0 MiB retired
-  without a single refusal, the child exiting 0 (`EvictionChurnSurvivalTest`, 1.96 to 2.08 s of
-  frames where that record printed 911.5 MiB retired in 2.85 s). The
-  25.9 GB the retired suite header quoted for asset A (1574331 voxels and 1916340 triangles if
-  nothing were ever retired; the shipped container reads 1018516 voxels and 1916371 triangles) is
-  a sizing, not a printed counter, so this page quotes the eviction bytes. Both are
-  `--full` cases; the delivered default tier keeps `TightBudgetPressureTest`, which asserts
-  the bound itself rather than a bake's byte figures (the `stats` reply reports the 4 MiB
-  ceiling the environment set, an upload is counted, and the frame over the 8 head nodes
-  really drew). The remaining bound is
-  dev2's: the cache cannot retire the entry the current frame is drawing, so a single
-  representation larger than the ceiling stays resident until the frame ends, which this tree
-  prints as `one 8379304 byte entry sits above the 2097152 byte ceiling (live 8379304, entries 1)`
-  beside `1 entries / 8.0 MiB live`, where the recorded run printed `1 entries / 4.2 MiB live`
-  against the same 2 MiB ceiling.
+  ，窗口 1280x800、设备像素比 1.75；
+  `empty_viewport_gradient.state == "gradient"`，在 1280x800、760x520 与
+  1040x700 的三次回读里 `waiting_on` 与 `reason` 都为空（呈现发生在请求 1/1、
+  2/2、3/3 之后）-- 需求 4.3 与契约 10.22，正是落在随包发布的窗口产出的这同一批
+  像素上。
 
+* 交付层级要连同它自己的运行一起报告，而不是只挑对自己有利的那些。本阶段取了十
+  次。交付 worktree 的五次完成运行实测 41.26、41.42、42.52、43.56 与 43.74 s；对
+  照契约 10.8 的 45 s 超时保护，每次都是 786 pass / 0 fail / 0 error / 7 skip（0
+  blocked），退出都是 0；负载见证的读数对分别是 1.19x -> 1.02x、1.07x ->
+  1.03x、 1.08x -> 1.76x、1.03x -> 1.02x 与 1.04x -> 1.03x。交付 worktree 另有一
+  次停在 46.39 s，败在超时保护，用的是一对 1.32x -> 1.67x，退出 3，没有失败用
+  例，层级也拒绝记录。本阶段为 cli 比较取了四次改动前 worktree 的运行：44.23 与
+  45.00 s 两次完成（775 pass，退出 0），45.36 与 47.29 s 两次停止（退出 3，其中
+  一次测到了全部 775 个用例）；每一次都带一个开头采样，是 1.03x、1.04x、1.19x 或
+  1.41x，结尾采样则一个都没有，因为那份代码不取。这种混合是本阶段的发现，不是能
+  靠取平均抹平的问题：那一次停止是成对读数越出了区间的，正是任务书要求能与
+  worktree 回归区分开的那种情形；另一次完成运行的结尾采样越出了区间 -- 42.52 s，
+  1.08x -> 1.76x，层级已记录，超时保护也得到遵守 -- 它是同一种情况从另一侧看到
+  的样子：层级在自己时钟内跑完，机器却在它运行期间变得更忙。这一行取代的第 14 阶
+  段记录，是那份 worktree 的历史，每次运行只有一个采样：两次完成运行是 41.73 与
+  42.80 s、见证读数 1.05x 与 1.06x；三次停止是 45.26、45.86 与 46.46 s、见证读数
+  1.75x、1.07x 与 1.04x；另有一次 `--budget 180` 探针在 6.22x 下跑了 156.40 s
+  完成，退出 1 并丢了四个子进程用例。其中两次停止落在安静区间的宽度之内；上面那
+  一节陈述的极限，依据的正是那些日志，而不是某个模型。本页此前记载的第 13 阶段记
+  录 -- 六次完成运行是 40.72、 41.05、42.17、43.55、44.06 与 44.91 s（每次 763
+  pass / 0 fail / 0 error / 7 skip），四次停止是 46.33、46.41、48.11 与 49.58
+  s，每次都以 3 退出、层级拒绝记录 -- 取于任何运行会陈述自身状况之前，仍是那份
+  worktree 的历史。契约 10.29 把见证读数之前的 worktree 记为 37.07 到 39.02 s，
+  机器上没有跑别的东西；契约 10.30 记录的一次加载运行是 45.77 s。本页引用的这条
+  41.26 s 记录 -- 即 `2026-11-30T16:40:41Z` 的记录表条目，dev4 取的最后一次完成
+  的交付运行 -- 比负责人的安静区间高出 2.24 到 4.19 s，又没有上调预算的加载运行
+  低 4.51 s。本页把这个差额称作它测到的负载，而不是 worktree 的回归；数字旁边那
+  一对 1.19x -> 1.02x，正是让这一论断可供核查、而不只是被人断言的东西：五次完成
+  的交付运行跨 41.26 到 43.74 s，结尾读数是 1.02x 到 1.76x，所以散布出在机器上，
+  不在某个用例。这也是为什么仅静态那一组在第 14 阶段 1.75x 的那次运行里对照 3 s
+  份额读到 3.88 s，同样那两个文件在留档的那次运行里却只读到 2.54 s。留档的那次运
+  行里，六个分组有五个落在自己份额之内（core 4 s 中 3.50、render 4 s 中 2.94、
+  ui 11 s 中 9.06、 static 3 s 中 2.54、steps 3 s 中 1.56）；dev4 自己的 cli 三
+  个套件则没有：留档的那次是 20 s 中 21.34 s，其余四次完成的交付运行是 20.83 到
+  22.47 s，超时保护停掉的那次是 23.79 s，改动前 worktree 的对照是 22.81 到 23.97
+  s，6.22x 见证读数下则是 133.30 s。第 8 阶段的记录则有两组超出（ui 16 s 中
+  17.39 s，cli 16 s 中 17.54 到 17.96 s）。本分支 wave A 留档的那次运行 --
+  `2026-11-30T17:57:02Z`， 41.60 s，成对 1.04x -> 1.52x -- 读数与上面不同，必须
+  照实测陈述出来，不能折进上面那句话：cli 三个套件在本 worktree 落在份额之内，20
+  s 中 14889 + 2301 + 1551 = 18741 ms；落不进去的那一组现在换成了 static，3 s
+  中 2528 + 571 = 3099 ms。这项超出是 `test_static_checks` 的 2528 ms，不是那七
+  条新规则：同一次运行的 `test_static_rules` 行读作 571 ms，同一层级的改动前
+  worktree 运行读作 566 ms；仅那两个文件就打印 2090 + 515 = 2569 ms，落在份额之
+  内 [cache/tmp/p16_static_pair.txt]。留档那次运行的其余分组是 core 4 s 中 97 +
+  2342 + 1621 + 124 = 4184 ms、render 4 s 中 1433 + 1424 + 332 = 3189 ms、ui 11
+  s 中 6571 + 4029 = 10600 ms、steps 3 s 中 1545 ms
+  [cache/tmp/p16_tier_final.txt]。四次运行把 wave A worktree 的三个套件放在
+  18.61、 18.62、18.74 与 19.51 s，而同一份 worktree 上基线控制器的那一次运行是
+  18.92 s。可见两件事同时成立，而这两件都不是本分支能声称的节省：接口 3 没有挪动
+  cli 三个套件；三个套件与负责人在合并 worktree 测得的 20.83 s 之间的距离，属于
+  这台桌面和合并后的基线，不属于 dev4 在这里改动的任何东西。接口 3 确实挪动了交
+  互式帧，而那本是 cli 三个套件从不花费的数字 [cache/tmp/p16_probe2.txt]。历史仍
+  然重要：九次第 8 阶段的默认运行实测 43.05、44.31、44.67、44.95、44.99、
+  45.08、45.20、45.51 与 45.66 s，其中四次越过超时保护 -- 四次都如实报告：45.08
+  s 那次打印
+  `BUDGET EXCEEDED: selftest budget 45.0s exceeded while running suite test_ui_docks`
+  ，没跑那个套件，以 3 退出并拒绝记录层级；45.20 s 与 45.51 s 那两次先把每个用
+  例打印完，再打印 `the budget was exceeded, this run fails` 和
+  `tiers: default not recorded`；45.66 s 那次呈现的还是修复前 `steps demo` 的形
+  状（`ReplyError: no reply to 'render 64 64 ...' within 0.6s`），让它消失的是
+  demo 子进程自己的 `DEMO_CHILD_BUDGET_S`。需求 8.2 要求 60 s 以内，本轮每次默认
+  运行要么达标，要么更窄的超时保护会在 60 s 之前把它停掉 -- 47.29 s 那次停止距
+  60 s 还差 12.71 s，最差的那次完成运行（43.74 s）还差 16.26 s，正是上面那一段算
+  出的两个数。剩下的疑问已不是接下来哪个分组会长过自己的数字，因为 cli 三个套件
+  在这台机器上已经长过了。第 15 阶段相比第 14 阶段的改变是：读者如今能从运行自己
+  的输出看出，这些秒数有多少属于 worktree、有多少属于桌面，而且运行的每一端都看
+  得出，不只开头。46.39 s 那次停止打印
+  `1.32x -> 1.67x ... this machine got busier while the run was going`，42.52 s
+  那次在自己的时钟之内跑完，打印同一句话，结尾采样是 1.76x。区分一次停止与一次完
+  成的，如今是这一对采样，不再是总时长。
+* 契约 10 在渲染侧冻结下来的每一项都已落地，也都经过实测，而不是跳过了事：
+  `set_voxel_backend`、`set_debug_layers`（连同它的来源与选择）、`attach_target`
+  与 `detach_target`，还有可迭代的 `MaterialTable` 反转。硬件与计算的轮廓彼此一
+  致，六个叠加层各自都会改变这一帧，而 `render_to_target` 报告实测覆盖面，所以这
+  些动词里没有一个还只是语法层面的覆盖面。
+* 选中层级 A 的每个节点（1231 个表示之上的 2367 个节点），设备如今仍然拒绝，区别
+  只是回一句写明的错误，而不是让进程直接死掉。对全部 2367 个节点 `select`，应答
+  在 0.03 s 之内。`render 256 256` 回
+  `geometry upload failed for representation 15: GPUValidationError: ... Not enough memory left.`
+  ，进程内等了 6.68 s，套件驱动的子进程里等了 4.37 到 4.60 s。`stats` 显示随包
+  发布的 1 GiB 预算已经生效：拒绝时逐出 160 次，1024 MiB 预算下存活 978.9 MiB、
+  33 个条目，退役 2584.0 MiB。同一次套件运行也打印了会话在拒绝之后绘制的那一帧，
+  覆盖面 0.05782、上传 193 次，而子进程仍然活着。更早的阶段引用同一次拒绝时给出
+  的是 67 个条目之上退役 3.09 GB，已退役那次烘焙留下的 `--full` 运行则打印 354
+  次逐出、存活 1009.5 MiB、421 次上传与回升覆盖面 0.05232；本 worktree 的
+  `stats` 会打印退役字节数与条目计数，上面那两个数字就来自这里。这条边界限制的
+  是 *缓存*，不是仍在进行的分配：驱动耗尽时，缓存停在自己的上限上完全合规，而途
+  中退役掉的字节数已达上限的数倍。同一次运行里，层级 D 的逐出用例在 2 MiB 预算下
+  退役 824.1 MiB，那份记录打印的则是 900.5 MiB，所以光靠逐出并不能把内存还回来。
+  这件事交给 dev2，数字随附：
+  `tests/test_cli_vram_pressure.FullSelectionPressureTest`。
+* 字节预算与跨帧复用的相互作用，只有 dev2 能定论，所以探针把两半都按实测事实陈
+  述。设 `ATREEVIEWER_GPU_CACHE_BYTES=-1`，再反复选中层级 D 的 8 个节点，几何数
+  据全都来自缓存：三帧下来，计数器停在 `geometry_cache_hits` 16 对
+  `geometry_uploads` 8、`geometry_cache_entries` 8、`geometry_evictions` 0，本次
+  烘焙上存活 928000 字节（本页取数的那次 `--full` 运行，对同样的计数器打印
+  5504720）。换到 4 MiB 上限，同样形状的选中报告 `geometry_cache_hits` 0，每一帧
+  都要重新上传（本 worktree：三帧共 25 次上传、24 次逐出，每帧覆盖面 0.00163；单
+  帧那一行读作 33 次上传、0 次命中、25 次逐出，存活 928000 字节、覆盖面
+  0.05393；那次运行打印 48 次上传、43 次逐出、存活 3862784 字节）。同一上限下的
+  逐出用例在一帧收尾时却是 1 entries、4.2 MiB 常驻，那里对照的数字是 5 entries、
+  3.7 MiB。复用似乎在逐出开始的那一刻就彻底停下，而不是退化到一个常驻子集。所以
+  压力套件只断言增长、边界与压力下的存活；复用这一点，只在预算无从干预的地方才断
+  言，未来的修复便不会被硬性锁定在今天的行为上。
+* 上限刻意收紧时，逐出本身从不让会话崩溃：到目前为止，没有任何一条路径给出退出码
+  127，stderr 上也没有回溯。把一个真实资产的每个节点都 `select` 一遍，2 MiB 预
+  算下应答照常，`stats` 报告非零的 `geometry_evictions` 与
+  `geometry_evicted_bytes`，前后两帧也都正确。两个 `--full` 用例都在本次烘焙上重
+  跑。层级 D 的全部 296 个节点在 2 MiB 上限下绘出这一帧，覆盖面 0.09528，共 296
+  次上传、295 次逐出与退役 824.1 MiB，清除之后的那一帧是渐变
+  （`FullSelectionEvictionTest`，施压帧 1.88 到 2.14 s；留档的那次运行实测 291
+  个节点、0.07092、291 次上传、290 次逐出与退役 900.5 MiB，用时 3.02 s）。churn
+  对照把 24 个节点的窗口在 256 KiB 上限下轮转 12 帧：288 次上传、287 次逐出与退
+  役 665.0 MiB；一次拒绝都没有，子进程以 0 退出（`EvictionChurnSurvivalTest`，帧
+  耗时 1.96 到 2.08 s，而那份记录打印的是 2.85 s 内退役 911.5 MiB）。那份已退役
+  套件的头部为资产 A 引用过 25.9 GB（若什么都不退役，则是 1574331 个体素与
+  1916340 个三角；随包发布的容器读作 1018516 个体素与 1916371 个三角）。那个
+  25.9 GB 是一个规模估算，不是打印出来的计数器，所以本页引用逐出的字节数。两者都
+  是 `--full` 用例；交付的默认层级保留 `TightBudgetPressureTest`，断言的是边界本
+  身，而不是某次烘焙的字节数字（`stats` 回复报告环境设定的 4 MiB 上限，一次上传
+  计进了计数，8 个头部节点之上的那一帧也确实绘制了）。剩下的那条边界属于 dev2：
+  缓存退不掉当前帧正在绘制的那个条目，所以一个大于上限的表示会一直常驻到这一帧结
+  束。本 worktree 打印出
+  `one 8379304 byte entry sits above the 2097152 byte ceiling (live 8379304, entries 1)`
+  ，旁边是 `1 entries / 8.0 MiB live`；留档的那次运行打印的是
+  `1 entries / 4.2 MiB live`，对照的是同一个 2 MiB 上限。
