@@ -2671,6 +2671,270 @@ class PixelEvidenceTest(unittest.TestCase):
 
 
 # -----------------------------------------------------------------------------
+# contract 10.98: the sample count a session runs on has to be readable off the reply
+# -----------------------------------------------------------------------------
+
+
+#: The five keys :meth:`HeadlessController.metrics` publishes for the one acceptance goal
+#: contract 10.98 states for MSAA: "a reader, without changing a line of code, can tell
+#: 'turned on but not in force' from 'really in force'".  Three of them are the renderer's
+#: own measurements and two are the device report the renderer was built against, so one
+#: number reaching the reply is not the same statement as the chain holding.
+MSAA_LANES = (
+    "msaa_requested",
+    "msaa_samples",
+    "msaa_fallback",
+    "device_msaa_samples",
+    "msaa_note",
+)
+
+
+class _RefusingDevice(object):
+    """A device wrapper that answers every ``sample_count > 1`` texture with a refusal.
+
+    The fallback arm needs a machine that will not grant 4x, and this one will (it grants
+    it), so without a staged device the branch where a downgrade *happened* could only ever
+    be asserted as a conditional with no witness.  Nothing in the product is bypassed:
+    ``ViewerRenderer`` and ``device.msaa_sample_count`` each run their own real probe and
+    each decides on its own to land on 1x with a reason, which is exactly what refusing
+    hardware makes them do.  Every other call, the 1x texture creations included, reaches
+    the machine's own device, so the frame under test is a real GPU frame.
+    """
+
+    def __init__(self, real):
+        # type: (object) -> None
+        self._real = real
+
+    def create_texture(self, **kwargs):
+        # type: (**object) -> object
+        count = int(kwargs.get("sample_count", 1) or 1)
+        if count > 1:
+            raise RuntimeError("simulated driver refusal for sample_count=%d" % count)
+        return self._real.create_texture(**kwargs)
+
+    def __getattr__(self, name):
+        # type: (str) -> object
+        # Only reached for what this wrapper does not stage, so ``create_texture`` above
+        # cannot be resolved back onto the real device by an attribute lookup.
+        return getattr(self._real, name)
+
+
+class MsaaDisclosureTest(CliSessionCase):
+    """The CLI has to report which MSAA count is in force, and say why if it is not 4x.
+
+    The render layer's own record of the decision lives in ``tests/test_render_msaa.py``;
+    what lives here is the forwarding of that decision into a reply, which nothing covered:
+    a lane dropped between ``renderer.stats()`` and the envelope would have shipped as a
+    session silently rendering at 1x, because contract 10.98 forbids a switch, so a refusal
+    leaves no other trace a user could notice.  Two doors are read because both are how the
+    UI and the REPL ask for ``metrics``, and one staged refusal is checked end to end
+    because a green run on hardware that grants 4x says nothing about the fallback arm.
+    """
+
+    def metrics_of(self, line: str) -> dict:
+        """One door's ``metrics`` block, unwrapped from the reply envelope."""
+        data = self.ok(line, line)
+        self.assertIsInstance(data.get("metrics"), dict, "%s answered with no metrics block" % line)
+        return data["metrics"]
+
+    def lanes(self, metrics: dict, door: str) -> dict:
+        """The five MSAA lanes of one reply, with the door named in every complaint.
+
+        This reads the values rather than the key list, and the callers are where a lane is
+        judged; the gather exists so a missing lane points at the door instead of raising a
+        bare ``KeyError`` that says nothing about contract 10.98.
+        """
+        missing = [key for key in MSAA_LANES if key not in metrics]
+        self.assertFalse(
+            missing,
+            "the %s reply carries no lane %s, so a user of this session cannot read the "
+            "MSAA decision off it (contract 10.98)" % (door, ", ".join(missing)),
+        )
+        return {key: metrics[key] for key in MSAA_LANES}
+
+    def reply_data(self, controller, line: str) -> dict:
+        """The payload of one in-process ``run_line``, which is the reply body the REPL emits.
+
+        ``atreeviewer/cli/repl.py`` envelopes exactly these tuples, so a claim made through
+        this door is a claim about what a session writes out, not about a method return.
+        """
+        replies = controller.run_line(line)
+        self.assertEqual(len(replies), 1, "'%s' answered %d replies, expected 1" % (line, len(replies)))
+        ok, name, data, _ms, err = replies[0]
+        self.assertTrue(ok, "%s refused: %s" % (line, err))
+        self.assertEqual(name, line.split()[0])
+        return data
+
+    def lanes_of_line(self, controller, door: str) -> dict:
+        """The five lanes off one in-process reply, gathered the way the wire leg gathers them."""
+        data = self.reply_data(controller, door)
+        self.assertIsInstance(data.get("metrics"), dict, "%s answered with no metrics block" % door)
+        return self.lanes(data["metrics"], door)
+
+    def test_info_reports_the_msaa_lanes(self):
+        """On this machine's own device, the reply states the count and stays silent on a reason.
+
+        "info" is the session information the CLI hands back -- ``stats`` and the session
+        ``describe`` -- not the ``info`` verb, which answers the container header and carries
+        no metrics at all.  The conditional below is the contract's own shape: the empty
+        string is what distinguishes a granted 4x from a refusal, so both arms assert, and
+        the refusal arm is also witnessed for real by
+        :meth:`test_a_refused_sample_count_reaches_the_reply_as_a_reason`.
+        """
+        from atreeviewer.render import device as device_util
+
+        self.fresh()
+        self.ok("node draw 2", "node draw")
+        frame = self.ok("render 64 64 %s" % png("msaa_lanes.png"), "render")
+        self.assertEqual(frame["backend"], "wgpu", "no device frame, so no sample count was ever in force")
+        self.assertGreater(int(frame["items"]), 0, "the frame held no geometry for the multisampled pass to draw")
+        runtime = (frame.get("renderer_notes") or {}).get("runtime")
+        self.assertIsInstance(
+            runtime, list,
+            "the frame reply carries no runtime note lane, so a downgrade sentence has "
+            "nowhere to go: %r" % (frame.get("renderer_notes"),),
+        )
+        readings = {}
+        for door in ("stats", "describe"):
+            readings[door] = self.lanes(self.metrics_of(door), door)
+        self.assertEqual(
+            readings["stats"], readings["describe"],
+            "one session answered two different MSAA decisions through its two doors",
+        )
+        for door, lanes in readings.items():
+            requested = lanes["msaa_requested"]
+            effective = lanes["msaa_samples"]
+            for label, value in (("requested", requested), ("effective", effective),
+                                 ("device report", lanes["device_msaa_samples"])):
+                self.assertIsInstance(
+                    value, int,
+                    "the %s reply reports the %s sample count as %r after a drawn frame: a "
+                    "session that measured cannot answer null here (contract 9.5 keeps null "
+                    "for the session that did not)" % (door, label, value),
+                )
+                self.assertNotIsInstance(
+                    value, bool,
+                    "the %s reply's %s count is a boolean, which JSON prints as a tick "
+                    "rather than the number contract 10.98 asks a reader to compare" % (door, label),
+                )
+                self.assertGreaterEqual(value, 1, "the %s reply's %s count is %r" % (door, label, value))
+            self.assertEqual(
+                requested, int(device_util.MSAA_SAMPLES),
+                "the %s reply states a request of %r while the product asks for %d, so the "
+                "two numbers a reader compares do not come from one place"
+                % (door, requested, int(device_util.MSAA_SAMPLES)),
+            )
+            self.assertLessEqual(
+                effective, requested,
+                "the %s reply claims %d effective samples against a request of %d" % (door, effective, requested),
+            )
+            self.assertEqual(
+                effective, lanes["device_msaa_samples"],
+                "the %s reply reports the renderer running on %d samples while the device it "
+                "was built against reports %d, so a reader cannot tell which number the frame "
+                "was drawn with" % (door, effective, lanes["device_msaa_samples"]),
+            )
+            if effective == requested:
+                for key in ("msaa_fallback", "msaa_note"):
+                    self.assertEqual(
+                        "", lanes[key],
+                        "the %s reply granted %dx and still carries a reason in %s (%r), which "
+                        "is the false alarm contract 10.98's readability goal forbids"
+                        % (door, requested, key, lanes[key]),
+                    )
+                self.assertEqual(
+                    [], [note for note in runtime if "msaa" in str(note).lower()],
+                    "the frame was drawn at the requested %dx and the frame reply still "
+                    "announces an MSAA problem: %r" % (requested, runtime),
+                )
+            else:
+                for key in ("msaa_fallback", "msaa_note"):
+                    self.assertIsInstance(lanes[key], str, "%s carries %s as %r" % (door, key, lanes[key]))
+                    self.assertTrue(
+                        lanes[key].strip(),
+                        "the %s reply says %dx ran although %dx was requested and names no "
+                        "reason anywhere: %s is empty, so a reader learns that the request "
+                        "was refused and nothing about why" % (door, effective, requested, key),
+                    )
+
+    def test_a_refused_sample_count_reaches_the_reply_as_a_reason(self):
+        """A device that will not grant 4x still draws, so the reply is the only witness.
+
+        Staged in process because a CLI child cannot be patched from the parent; the door is
+        :meth:`HeadlessController.run_line`, which is what ``repl.py`` writes an envelope
+        around, so the payload read here is the payload a user receives.  Three things have
+        to survive the trip together: the request, the lower count that runs, and a reason
+        that names the refused request -- the contract's whole point being that a frame that
+        looks fine is not evidence of anything.
+        """
+        from atreeviewer.cli.controller import HeadlessController
+        from atreeviewer.render import device as device_util
+
+        adapter, real_device, queue = device_util.get_device()
+        staged = _RefusingDevice(real_device)
+        original = device_util.get_device
+        controller = HeadlessController()
+        try:
+            self.reply_data(controller, "load %s" % synthetic())
+            before = self.lanes_of_line(controller, "stats")
+            for key in MSAA_LANES:
+                self.assertIsNone(
+                    before[key],
+                    "a session that has built no renderer answers %s as %r. Contract 9.5 keeps "
+                    "null for what nobody measured, so a lane that already carries a value here "
+                    "is a constant the controller prints rather than this device's answer, and "
+                    "the number a frame later reports stops being evidence of anything" % (key, before[key]),
+                )
+            device_util.get_device = lambda *args, **kwargs: (adapter, staged, queue)
+            frame = self.reply_data(controller, "render 64 64 %s" % png("msaa_refused.png"))
+            self.assertEqual(frame["backend"], "wgpu", "the staged device still had to draw a real frame")
+            readings = {
+                door: self.lanes_of_line(controller, door)
+                for door in ("stats", "describe")
+            }
+            self.assertEqual(readings["stats"], readings["describe"], "the two doors disagreed on the refusal")
+            lanes = readings["stats"]
+            self.assertEqual(
+                int(device_util.MSAA_SAMPLES), lanes["msaa_requested"],
+                "the refusal changed the reported request: %r" % (lanes["msaa_requested"],),
+            )
+            self.assertEqual(
+                1, lanes["msaa_samples"],
+                "a device that refused every multisampled texture still reported its frame at %r"
+                % (lanes["msaa_samples"],),
+            )
+            self.assertEqual(
+                1, lanes["device_msaa_samples"],
+                "the renderer ran at 1x and the device report it was built against answered %r, "
+                "so the reply states two decisions at once" % (lanes["device_msaa_samples"],),
+            )
+            for key in ("msaa_fallback", "msaa_note"):
+                reason = lanes[key]
+                self.assertIsInstance(reason, str, "%s came back as %r" % (key, reason))
+                self.assertTrue(
+                    reason.strip(),
+                    "the reply reports a downgrade from %dx to %dx with an empty %s, which is "
+                    "indistinguishable from a session that never probed at all"
+                    % (lanes["msaa_requested"], lanes["msaa_samples"], key),
+                )
+                self.assertIn(
+                    str(int(device_util.MSAA_SAMPLES)), reason,
+                    "%s (%r) does not name the sample count that was refused, so the reader "
+                    "cannot tell a downgrade from an unrelated complaint" % (key, reason),
+                )
+            announcements = [str(note) for note in (frame.get("renderer_notes") or {}).get("runtime") or []
+                             if "msaa" in str(note).lower()]
+            self.assertTrue(
+                announcements,
+                "the frame reply carries no MSAA sentence in its runtime lane even though the "
+                "device refused the request: %r" % (frame.get("renderer_notes"),),
+            )
+        finally:
+            controller.dispose()
+            device_util.get_device = original
+
+
+# -----------------------------------------------------------------------------
 # the shipped asset, read by the real container code
 # -----------------------------------------------------------------------------
 
