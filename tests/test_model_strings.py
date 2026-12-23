@@ -88,13 +88,15 @@ from atreeviewer.core import model as MODEL  # noqa: E402
 from atreeviewer.core.errors import AtreeFormatError  # noqa: E402
 from atreeviewer.core.model import HierarchyIndex, HierarchyProjection  # noqa: E402
 
-#: The fingerprint of the outward copy freeze, i.e. dev2's ``tools/outward_freeze.json``. A
+#: The fingerprint of the outward copy freeze, i.e. ``tools/outward_freeze.json``. A
 #: different value means somebody changed an outward sentence, which the contract reserves to the
-#: leader, so this is a pin on purpose and not a stale number.  Re-frozen for the outliner menu
-#: trim: the row menu lost "flip this node", "locate this row" and the "- over the ceiling of {0}"
-#: suffix (an over-cap band is now absent rather than greyed), and the overflow menu lost its
-#: "%d deep (default)" entry (1344 strings in 35 files, 60 934 characters).
-FROZEN_FINGERPRINT = "e6a9ac833ceb8cbb"
+#: leader, so this is a pin on purpose and not a stale number.  Re-frozen for the selection tint
+#: pass, which added 23 sentences (the checkable menu item and its tooltip, the status and refusal
+#: lines the switch answers with, and the new verb's grammar doc) and reworded none: diffing the
+#: two freeze documents removes nothing and adds those 23 (1367 strings in 35 files, 61 775
+#: characters). The owner's exemption for a feature that cannot ship without new copy is recorded
+#: at docs/CONTRACT.md 10.96.
+FROZEN_FINGERPRINT = "0bda48ddd7f84fc2"
 
 #: The label byte bound measured over every label of the four shipped bakes in round 6 and
 #: re-measured by round 7's probe (retired with that forensic record). It is a property of those

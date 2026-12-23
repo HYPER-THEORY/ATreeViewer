@@ -504,11 +504,12 @@ REQUIREMENT_MAP: tuple = (
     {
         "req": "6",
         "statement": "one JSON object per line over stdin and stdout, a documented grammar, and an error reply instead of a traceback",
-        "commands": ("ping", "help", "quit", "load", "render"),
+        "commands": ("ping", "help", "quit", "load", "render", "highlight"),
         "tests": (
             "EnvelopeTest.test_ping_and_preload",
             "test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope",
             "NewVerbTest.test_grammar_lists_the_new_verbs",
+            "NewVerbTest.test_highlight_verb_is_in_the_grammar",
             "GrammarErrorTest.test_each_error_path",
             "GrammarErrorTest.test_every_line_this_conversation_wrote_is_strict_json",
             "NumberProtocolTest.test_the_envelope_writes_no_number_json_has_no_name_for",
