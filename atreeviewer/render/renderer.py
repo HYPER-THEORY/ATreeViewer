@@ -54,14 +54,8 @@ from . import channels as channels_module
 from . import debug_overlay as debug_overlay_module
 
 #: The MSAA request lives in ``render.device`` next to the adapter handling, so the
-#: module that knows what the GPU reports also owns what is asked of it. Until the
-#: device pass carries the constant, the locked value of 4 stands in here.
-try:
-    from .device import MSAA_SAMPLES
-except ImportError:  # pragma: no cover - removed once device.py carries it
-    MSAA_SAMPLES = 4
-
-from .device import srgb_target_is_linearizing
+#: module that knows what the GPU reports also owns what is asked of it.
+from .device import MSAA_SAMPLES, srgb_target_is_linearizing
 from .geometry import (
     COLOR_A_ANISOTROPY,
     COLOR_A_COVERAGE,

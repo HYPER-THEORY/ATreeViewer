@@ -1008,7 +1008,11 @@ class HighlightRealPixelsTest(unittest.TestCase):
         """
         renderer = _STATE["renderer"]
         fmt = renderer._sample_format
-        keys = [("highlight", fmt, two_sided) for two_sided in (False, True)]
+        # The trailing 1 is the pipeline's sample count, not a selection: the tint binds
+        # in the post-resolve pass, so it stays 1 even on a 4x frame. Keying these on the
+        # frame's count would swap out entries no frame ever binds and leave the real ones
+        # holding the marked stencil state.
+        keys = [("highlight", fmt, two_sided, 1) for two_sided in (False, True)]
         saved = dict(renderer_module.HIGHLIGHT_STENCIL_FACE)
         originals = {}
         temps = []
@@ -1019,7 +1023,7 @@ class HighlightRealPixelsTest(unittest.TestCase):
             for key in keys:
                 originals[key] = renderer._pipelines.get(key)
                 renderer._pipelines.pop(key, None)
-                temps.append(renderer._pipeline("highlight", fmt, key[2]))
+                temps.append(renderer._pipeline("highlight", fmt, key[2], 1))
             return self._shoot(True, selection)
         finally:
             renderer_module.HIGHLIGHT_STENCIL_FACE = saved

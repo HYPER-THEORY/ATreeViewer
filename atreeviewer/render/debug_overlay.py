@@ -773,12 +773,19 @@ class DebugOverlay:
         sample_format: str,
         depth_format: str,
         frame_layout: Any,
+        sample_count: int = 1,
     ) -> None:
         self._device = device
         self._queue = queue
         self._sample_format = str(sample_format)
         self._depth_format = str(depth_format)
         self._frame_layout = frame_layout
+        #: Sample count of the render pass the overlay is recorded into. wgpu validates
+        #: a pipeline's ``multisample.count`` against its pass, so this is the overlay's
+        #: side of that pairing rather than a quality knob. The renderer pins it to 1:
+        #: glyph edges survive a 4x resolve only as averaged grey, and an overlay has to
+        #: stay readable. Callers that ever draw it into a multisampled pass pass 4.
+        self._sample_count = max(1, int(sample_count))
         self._layers: Dict[str, bool] = {
             name: False for name in channels_module.DEBUG_LAYER_NAMES
         }
@@ -841,6 +848,9 @@ class DebugOverlay:
         texture = self._device.create_texture(
             label="atree-debug-atlas",
             size=(width, height, 1),
+            # Stays 1 whatever ``self._sample_count`` is: this is a sampled source, not
+            # an attachment. A multisampled atlas would need a multisampled view and a
+            # ``textureSampleCompare``-style binding, and nothing here resolves into it.
             sample_count=1,
             dimension="2d",
             mip_level_count=1,
@@ -971,7 +981,7 @@ class DebugOverlay:
         return module
 
     def _pipeline(self, kind: str) -> Any:
-        key = "pipeline-%s-%s" % (kind, self._sample_format)
+        key = "pipeline-%s-%s-%d" % (kind, self._sample_format, self._sample_count)
         cached = self._pipelines.get(key)
         if cached is not None:
             return cached
@@ -1039,7 +1049,7 @@ class DebugOverlay:
                 "depth_compare": str(wgpu.CompareFunction.always),
             },
             multisample={
-                "count": 1,
+                "count": self._sample_count,
                 "mask": 0xFFFFFFFF,
                 "alpha_to_coverage_enabled": False,
             },
