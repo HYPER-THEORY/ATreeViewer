@@ -61,11 +61,29 @@ from .geometry import (
 from .materials_gpu import DEFAULT_ALPHA_CLIP, MaterialLibrary
 
 SHADER_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shaders")
-DEPTH_FORMAT = "depth24plus"
+DEPTH_FORMAT = "depth24plus-stencil8"
+#: The stencil plane is not decoration. One render pass owns one depth-stencil
+#: attachment, and the stencil half of it is the only per-pixel memory that can say
+#: "this pixel is already tinted", which is what holds the selection wash to a single
+#: even layer where a node's own surfaces cross the view ray. ``depth24plus`` has no
+#: stencil aspect and wgpu refuses a stencil load op for it.
 OFFSCREEN_FORMAT = "rgba8unorm"
 #: Neutral clear color used when the background pass is switched off. Mostly a
 #: test hook: with no background drawn, discarded fragments stay exactly here.
 NO_BACKGROUND_CLEAR: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+
+#: The single stencil bit the tint pass owns, and the face state that marks a pixel
+#: with it. ``increment_clamp`` and not ``replace`` on purpose: ``replace`` writes the
+#: stencil reference, and the reference must stay 0 for ``equal`` to recognise an
+#: untouched pixel, so replacing with it would mark nothing and every overlapping
+#: surface would blend a fresh layer anyway.
+HIGHLIGHT_STENCIL_BIT = 1
+HIGHLIGHT_STENCIL_FACE = {
+    "compare": wgpu.CompareFunction.equal,
+    "fail_op": wgpu.StencilOperation.keep,
+    "depth_fail_op": wgpu.StencilOperation.keep,
+    "pass_op": wgpu.StencilOperation.increment_clamp,
+}
 
 
 class ShaderCompileError(RuntimeError):
@@ -804,6 +822,26 @@ class ViewerRenderer:
                     else wgpu.CompareFunction.less
                 )
                 depth_write = shader != "background"
+            depth_state = {
+                "format": self._depth_format,
+                "depth_write_enabled": depth_write,
+                "depth_compare": depth_compare,
+            }
+            if shader == "highlight":
+                # First tint layer wins: the pass clears the stencil to 0 and tests every
+                # pixel against that reference, so an untouched pixel passes and raises the
+                # mark to 1, and the next surface crossing the same pixel fails and is
+                # dropped. No other pipeline names a stencil state: the WebGPU defaults are
+                # compare always with keep ops, so geometry, the resolve and the overlay
+                # leave the plane exactly as the clear left it.
+                depth_state.update(
+                    {
+                        "stencil_front": HIGHLIGHT_STENCIL_FACE,
+                        "stencil_back": HIGHLIGHT_STENCIL_FACE,
+                        "stencil_read_mask": HIGHLIGHT_STENCIL_BIT,
+                        "stencil_write_mask": HIGHLIGHT_STENCIL_BIT,
+                    }
+                )
             targets: List[Dict[str, Any]] = [{"format": fmt}]
             if shader == "highlight":
                 # The blend dict lives on the color target: wgpu-py forwards an
@@ -845,13 +883,7 @@ class ViewerRenderer:
                         else wgpu.CullMode.back
                     ),
                 },
-                # No stencil state: depth24plus has no stencil plane and wgpu
-                # rejects a stencil load op for a format without one.
-                depth_stencil={
-                    "format": self._depth_format,
-                    "depth_write_enabled": depth_write,
-                    "depth_compare": depth_compare,
-                },
+                depth_stencil=depth_state,
                 multisample={
                     "count": 1,
                     "mask": 0xFFFFFFFF,
@@ -1709,12 +1741,13 @@ class ViewerRenderer:
         geometry: depth compare forced, depth write off, the accent colour at
         ``channels.HIGHLIGHT_ALPHA``, so the selected node's own representation is
         dyed even where other geometry occludes it. Reading no depth is also what lets
-        several surfaces of that one node cover a single pixel -- the CPU expanded voxel
-        boxes along a ray, a two sided material's front and back face -- and each of them
-        lays its layer, so a stacked pixel walks toward the flat accent colour instead of
-        resting at one blend. Nothing dedups it: the frame's depth attachment is
-        ``depth24plus``, which has no stencil plane, and the format that would is a wgpu
-        feature the app's device does not ask for. The switch stores the normalized
+        several surfaces of that one node reach a single pixel -- the CPU expanded voxel
+        boxes along a ray, a two sided material's front and back face -- so the tint
+        pipeline marks each pixel it reaches in the stencil plane of the frame's
+        depth attachment and every later surface landing on that pixel fails the test
+        and is dropped. One layer per pixel however thick the node is along the ray,
+        which is what makes the washed region read even instead of brightening where the
+        geometry stacks. The switch stores the normalized
         bool and moves ``_scene_revision`` so the ``read_pixels`` memo cannot serve a
         copy of a target drawn under the other setting; it never rebuilds the draw
         records, because it changes only what the frame encodes. Returns the value
@@ -2189,6 +2222,10 @@ class ViewerRenderer:
         zeros ``_render`` wrote, so the counts stay frame claims.
         """
         selected = set(int(node) for node in self._debug_selection)
+        # WebGPU opens a render pass with the reference at 0, so this restates the value
+        # the cleared plane and the ``equal`` test are written against instead of leaning
+        # on an initial state the pass inherited.
+        render_pass.set_stencil_reference(0)
         bound_pipeline = None
         # Unseeded for the reason the docstring gives: the resolve owns slot 0 here.
         bound_frame = None
@@ -2314,6 +2351,14 @@ class ViewerRenderer:
                 "depth_load_op": wgpu.LoadOp.clear,
                 "depth_store_op": wgpu.StoreOp.store,
                 "depth_clear_value": 1.0,
+                # Cleared every frame, not only when the tint runs: wgpu-py reads these
+                # keys whenever the attached format carries a stencil aspect, so leaving
+                # them out raises KeyError, and a mark left over from the previous frame
+                # would veto this one's tint. Nothing reads the plane once the pass ends,
+                # so it is discarded rather than written back.
+                "stencil_load_op": wgpu.LoadOp.clear,
+                "stencil_store_op": wgpu.StoreOp.discard,
+                "stencil_clear_value": 0,
             },
         )
         if self._background_enabled:

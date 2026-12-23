@@ -364,7 +364,7 @@ renderer.py
   `voxel_boxes(geo) -> positions, indices` 里。
 - `compute`：`render/voxel_compute.py` 里的中间层，对标的是 Nanite -- 一次计算遍
   历把体素写进屏幕单元，配颜色与深度单元缓冲，再加上基本的表示层级剔除和一次间接
-  绘制。这一层没有四层深度缓冲，没有 HZB 遮挡，也没有模板技巧。两个后端必须给出
+  绘制。这一层没有四层深度缓冲，没有 HZB 遮挡，也没有拿模板平面做剔除。两个后端必须给出
   相同的可见通道集合。
 
 体素路径还有另一条轴 `set_voxel_granularity`，这条轴针对的是资产本身，而不是光栅
@@ -3346,7 +3346,7 @@ Python 3.10 干净。
 一次聚焦之后都是如此；fixture 上，适配机位处两者就不一致，17.9 对 14.32。问题也
 出在 **资产**的包围球上，而不是相机恰好框住的那个盒子，因为以所框盒子为基准测量
 的范围，只需要装得下这个盒子包住的东西 -- 上面小枝的盒子半径 0.73，资产的半径是
-5.27，这就等于把整棵树排除在外。还有 `MAX_DEPTH_RATIO = 1e4`，限制 `depth24plus`
+5.27，这就等于把整棵树排除在外。还有 `MAX_DEPTH_RATIO = 1e4`，限制 `depth24plus-stencil8`
 需要解析的范围能有多宽，所以跟随相机不会把省下的余量又变回深度条纹；fixture 整
 场扫描最差的读数是 1248。
 
@@ -7209,24 +7209,39 @@ highlight / debug overlay；这份清单当前写在 `atreeviewer/render/rendere
 边不会漂移。由此得到两个看得见的后果：闭合网格每像素只叠一层 -- 背面被裁掉，正反
 两面不会各染一次；贴图镂空处不被染色 -- 主管线因 clip 丢弃的像素，叠加遍同样丢弃。
 
-**沿视线的叠色会累加，去重那条路被实测否掉。** 上一段的"闭合网格每像素只叠一层"是推
-理，本轮把它量过。度量是层比 `f = (tinted - plain) / (accent - plain)`：叠一层等于
-`alpha` 即 0.35，叠 k 层等于 `1 - (1 - 0.35)^k`。
-`tests/test_render_selection_highlight.py` 的 `HighlightRealPixelsTest` 在真实像素上跑
-它，`test_selected_mesh_tints_exactly_one_layer` 测得网格像素的 `f` 与 0.35 的最大偏差
-在 0.06 之内，背面裁剪确实把每像素压到一层。体素这一侧不成立：叠加遍按 10.96 自己的裁定把体素按 CPU 展开成盒子壳再画，一条穿过实
-心区的射线会连着撞两三片壳，同一像素因此被叠不止一层，朝不透明方向走。所以
-`test_stacked_voxel_shells_tint_at_least_once_and_never_past_the_accent` 只断言两头都成
-立的那句话 -- 中位数落在 0.35 一层处，最坏不超过主题绿本身。真实资产上这一层数还要更高：
-在可见桌面里点开 `Render > Render Settings` 的那个复选框、只选一个叶节点，tier D 的体素
-表示里被染到的像素中位数读到 0.70，约合两层，最坏仍然停在主题绿。按像素去重的正解是给深度
-附件一个模板平面，让一个像素每帧只被叠一次；它在这份代码里落不了地，原因是可核查的：
-帧的深度附件是 `depth24plus`，没有模板平面，而有的 `depth32float-stencil8` 是 wgpu 的
-feature-gated 格式，`ViewerRenderer` 经 `wgpu.utils.get_default_device()` 拿到的那台设
-备没有申请这个 feature，实测报 `Features(DEPTH32FLOAT_STENCIL8) are required but not
-enabled on the device`。为一层叠色改动整个应用的设备 feature 策略，代价不成比例；已定
-价的后续路线是另开一遍渲染、自带一张私有深度附件，只为本节点重画几何 -- 那才是既不影
-响主管线深度、又能每像素恰好一层的做法。本轮不做，记在这里备查。
+**沿视线的叠色按像素去重，一个像素只叠一层。** 本节早先的裁定是"去重这条路落不了
+地"，本轮推翻它，错因可核查：当时只试了 `depth32float-stencil8`，那是 feature-gated
+格式，`ViewerRenderer` 经 `wgpu.utils.get_default_device()` 拿到的那台设备没有申请对应
+feature，实测报 `Features(DEPTH32FLOAT_STENCIL8) are required but not enabled on the
+device`。同一台设备上 `depth24plus-stencil8` 和 `stencil8` 不需要任何 feature 就能当深
+度-模板附件（实测 `dev.features` 为空）。去重的路一直是开着的，只是没有往这边走；为它
+改动整个应用的 feature 策略这个理由不成立，因为根本不需要改动。
+
+做法：`atreeviewer/render/renderer.py:DEPTH_FORMAT` 取 `depth24plus-stencil8`，
+`atreeviewer/render/renderer.py:_render` 每帧把模板清 0、pass 结束 discard（没有别的东
+西读它）。只有叠加遍的管线声明模板状态 -- `atreeviewer/render/renderer.py:HIGHLIGHT_STENCIL_FACE`
+用 `compare=equal` 对着 reference 0 判"这一像素本帧还没染过"，`pass_op=increment_clamp`
+把标记抬到 1，`fail_op` 与 `depth_fail_op` 都是 keep，读写掩码都是 1。其余管线一概不声
+明模板状态，WebGPU 的默认是 compare always 加 keep，于是主管线几何、compute resolve、
+debug overlay 都不读也不写这一位。用 `increment_clamp` 而不用 `replace`，是因为 replace
+写进去的正是 reference 本身，而 reference 必须留在 0，`equal` 才认得出未染像素：拿 replace
+配 reference 0，实测等于什么都没标记，四遍叠加照样叠到 0.82。
+
+度量仍是层比 `f = (tinted - plain) / (accent - plain)`：叠一层等于 `alpha` 即 0.35，叠
+k 层等于 `1 - (1 - 0.35)^k`，所以 `f` 直接就读作层数。真实资产 tier D 只选
+三个体素节点、640x400：被染到的 9301 个像素（占帧 3.63%）里 `f` 最小 0.333、中位 0.349、
+p95 0.359、最大 0.385，没有一个越过 0.41；把模板判定强行改成 `always`、也就是回到没有
+标记的旧行为，同一帧同样 9301 个像素，中位 0.950、最大 0.991，98.92% 的像素越过 0.41 --
+本节先前那个"中位 0.70、约合两层"的真实窗口读数没有夸大，反倒低估了。合成 fixture
+（320x200）这一侧，`tests/test_render_selection_highlight.py:test_stacked_voxel_shells_tint_exactly_one_layer`
+断言最坏像素也停在 0.35 一层（实测最大偏差 0.008），并且自带反证：同一段体素把标记关掉
+后最坏读到 0.58，所以这个用例确实在测叠层，而不是碰巧没有叠层。网格那一路两种情况都停在
+0.36 之内，背面裁剪本来就只给每条射线留一面。
+
+去重不碰"不受遮挡"这条要求：叠加遍依旧 `depth_compare=always`、不写深度 -- 模板回答的是
+"这一像素本帧叠过几层"，不回答"谁挡在谁前面"。高亮关闭那一路一帧像素都没有变
+（`atreeviewer/render/renderer.py:set_selection_highlight`、`HighlightOffBaselineTest`，
+像素基线回归仍是本节后面记录的同样三条漂移），所以基线依旧不重录。
 
 **compute 后端下，被高亮的体素仍走 hardware。** 体素后端为 compute 时，被高亮的体
 素表示不受 `atreeviewer/render/renderer.py:_encode_draws` 里 resolve skip 分支的
@@ -7284,7 +7299,8 @@ mean_abs 0.573、`03_selection_single_viewport` 3.298、`09_material_editor` 0.7
 过期是既有状况，另案处理，本改动没有替它重录的授权；而 `tools/visual_acceptance.py`
 的 docstring 仍记着一次五帧全等的 proof sitting（`cache/va_proof_D`），说明存档与 main
 之间还隔了一次没人记录的改动。本节要钉住的是"开关关闭时本改动
-不动任何一个像素"，两帧全等与三帧同数漂移合起来正是它的证据。
+不动任何一个像素"，两帧全等与三帧同数漂移合起来正是它的证据；这组证据是同机同后端的前后对比，
+换一台设备或换一个后端，逐位相等要重跑一遍才算数。
 
 **代码侧冻结的名字与门禁。** 本节为代码侧冻结下列接口名：
 `atreeviewer/render/renderer.py:set_selection_highlight` 打开与关闭叠加、
@@ -7308,10 +7324,10 @@ mean_abs 0.573、`03_selection_single_viewport` 3.298、`09_material_editor` 0.7
 的层列表原封不动（独立段）。上文占位符里的措辞已由负责人按定稿串替换，逐字与代码同
 一条；`README.md` 也随本轮改动 -- 命令表加了 `highlight` 那一行，
 `tests/test_static_rules.py` 锁定镜像的那张覆盖地图把第 6 行的命令清单与用例清单同
-步补上，两处都跟着代码走。仍然没有覆盖到的：体素壳沿视线累加是被接受而非被修掉的
-（累加段），基线五帧里没有一帧开着这个开关 -- 开关打开后的画面由
+步补上，两处都跟着代码走。仍然没有覆盖到的：基线五帧里没有一帧开着这个开关 -- 开关打开后的画面由
 `tests/test_render_selection_highlight.py` 的真实像素用例钉住，不进存档；漂移的那三帧
-存档过期是既有状况，本节没有替它重录，也没有替它把容差放宽。
+存档过期是既有状况，本节没有替它重录，也没有替它把容差放宽。去重管到的是一帧之内：那一位每帧清 0、
+pass 末丢弃，所以本节保证的是同一次 render pass 里一个像素只叠一层。
 
 ## 附录 C. 文档清理，以及一个已退役指针的去向
 

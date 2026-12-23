@@ -1281,12 +1281,12 @@ s、static 3 s、steps 3 s）：
 了 7.4x，因为带负载那一列量的正是 Qt 与 CLI 子进程抢不到核心时的情形。
 
 format 5 那一波改写了整列条目数，上面的表还没跟上：当前代码库的一次 default 运行
-测得 1225 个用例 -- `test_cli_end_to_end` 126（1 skip）、
+测得 1227 个用例 -- `test_cli_end_to_end` 126（1 skip）、
 `test_cli_empty_session` 31、 `test_cli_vram_pressure` 4 pass 与 3 skip、
 `test_static_rules` 59、 `test_static_checks` 19、 `test_format_synthetic` 32、
 `test_core_format` 186、 `test_material_columns` 12（1 skip）、
 `test_channels_synthetic` 28、 `test_render_channels` 124、`test_render_debug`
-56、 `test_render_voxel` 76、 `test_render_selection_highlight` 23、
+56、 `test_render_voxel` 76、 `test_render_selection_highlight` 25、
 `test_ui_docks` 282、`test_ui_warmup` 30、
 `test_fixture_shape` 20、 `test_model_strings` 55、`test_refusal_surfaces` 26、
 `test_gates_wired` 14（3 skip）、 `test_run_audit` 6、`test_cli_draw_cover` 2 与

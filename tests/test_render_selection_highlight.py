@@ -90,8 +90,9 @@ _STATE = {}
 class _RecordingPass:
     """Records every ``render_pass`` call ``_encode_highlight`` (or ``_encode_draws``) makes.
 
-    The attribute set is the same surface ``_encode_draws`` uses, so a highlight encoder
-    built on any of ``draw`` / ``draw_indexed`` is captured. ``draws`` is the ordered list
+    The attribute set is the same surface ``_encode_draws`` uses plus
+    ``set_stencil_reference``, so a highlight encoder built on any of ``draw`` /
+    ``draw_indexed`` is captured. ``draws`` is the ordered list
     of rasterized calls only -- that is the list the node-filter and skip assertions count.
     """
 
@@ -103,6 +104,9 @@ class _RecordingPass:
     def set_pipeline(self, pipeline):
         self.calls.append(("pipeline", id(pipeline)))
         self.pipelines.append(id(pipeline))
+
+    def set_stencil_reference(self, value):
+        self.calls.append(("stencil_reference", int(value)))
 
     def set_bind_group(self, slot, group):
         self.calls.append(("bind%d" % int(slot), id(group)))
@@ -579,7 +583,13 @@ class HighlightPipelineStateTest(unittest.TestCase):
 
         Captures the highlight pipeline the same way
         ``test_no_main_pipeline_is_always_or_no_write`` does and checks it against the frozen
-        depth/blend contract.
+        depth/blend contract, plus the stencil mark that keeps a pixel to one layer.
+
+        The mark half matters as much as the blend half. One render pass owns one depth-stencil
+        attachment, so the plane the tint marks is the same plane the geometry and the overlay
+        share: a main pipeline that also wrote it would hide the selected node behind whatever
+        drew there first, and a tint pipeline without it blends a fresh layer for every surface
+        that crosses the ray. Neither slip crashes, so both are read off the descriptor.
         """
         renderer, spy = _spied_renderer(self)
         renderer.set_debug_selection([1, 2])
@@ -587,14 +597,38 @@ class HighlightPipelineStateTest(unittest.TestCase):
         applied = renderer.set_selection_highlight(True)
         self.assertTrue(renderer.selection_highlight_enabled(), "switch did not turn on")
         renderer.render()
-        highlight = [desc for _pid, desc in spy.creation_order if _is_highlight_desc(desc)]
+        captured = spy.creation_order
+        highlight = [desc for _pid, desc in captured if _is_highlight_desc(desc)]
         self.assertTrue(
             highlight,
             "no pipeline with depth_compare=always, depth_write=False and a src-alpha blend "
             "was created for the tint (frozen depth/blend contract): %s"
-            % [(_d["label"], _depth_tuple(_d)) for _pid, _d in spy.creation_order],
+            % [(_d["label"], _depth_tuple(_d)) for _pid, _d in captured],
         )
         self.assertTrue(applied in (True, False), "set_selection_highlight returned a non-bool")
+        for desc in highlight:
+            depth = desc["depth"]
+            for face in ("stencil_front", "stencil_back"):
+                state = depth.get(face) or {}
+                self.assertIn("equal", str(state.get("compare", "")).lower(),
+                              "the tint %s does not test the mark with equal: %s" % (face, state))
+                self.assertIn("increment", str(state.get("pass_op", "")).lower(),
+                              "the tint %s does not raise the mark on a pass: %s" % (face, state))
+                for op in ("fail_op", "depth_fail_op"):
+                    self.assertIn("keep", str(state.get(op, "")).lower(),
+                                  "the tint %s clobbers the mark on a %s: %s" % (face, op, state))
+            self.assertEqual(int(depth.get("stencil_read_mask", 0)), 1,
+                             "the tint reads more of the stencil plane than the one mark bit")
+            self.assertEqual(int(depth.get("stencil_write_mask", 0)), 1,
+                             "the tint writes more of the stencil plane than the one mark bit")
+        others = [desc for _pid, desc in captured if not _is_highlight_desc(desc)]
+        self.assertTrue(others, "only the tint pipeline was captured, so the sweep proved nothing")
+        for desc in others:
+            leaked = sorted(k for k in desc["depth"] if "stencil" in k)
+            self.assertEqual(
+                leaked, [],
+                "%s carries stencil state and would fight the tint for the plane" % desc["label"],
+            )
 
     def test_highlight_pipeline_is_the_one_the_encoder_binds(self):
         """``_encode_highlight`` binds the always/no-write/src-alpha pipeline, not a main one.
@@ -616,6 +650,20 @@ class HighlightPipelineStateTest(unittest.TestCase):
             any(_is_highlight_desc(d) for d in bound),
             "_encode_highlight bound a pipeline that is not the always/no-write/src-alpha tint: %s"
             % [_depth_tuple(d) for d in bound],
+        )
+        # Same recording, one more claim: the pass names the reference its face state tests
+        # against before it draws. WebGPU opens a pass with the reference at 0, so this is
+        # belt and braces today -- it is pinned because the whole dedup rests on that value
+        # matching what the plane was cleared to, and an encoder that later binds another one
+        # has to trip here rather than quietly tint nothing.
+        ops = [call[0] for call in recording.calls]
+        refs = [call[1] for call in recording.calls if call[0] == "stencil_reference"]
+        self.assertEqual(refs, [0], "the tint pass did not state a single stencil reference of 0")
+        drawn = [i for i, name in enumerate(ops) if name in ("draw", "draw_indexed")]
+        self.assertTrue(drawn, "the tint pass drew nothing, so the ordering proved nothing")
+        self.assertLess(
+            ops.index("stencil_reference"), min(drawn),
+            "the tint drew before naming its stencil reference: %s" % ops[:6],
         )
 
 
@@ -947,6 +995,45 @@ class HighlightRealPixelsTest(unittest.TestCase):
             fraction = np.where(usable, (have - base) / span, np.nan)
         return fraction[usable], int(np.count_nonzero(changed))
 
+    def _shoot_without_the_mark(self, selection):
+        """Render with the stencil test forced to ``always``: the picture before the plane was used.
+
+        Only a guard, never a claim. The module constant is read when a pipeline is built, so two
+        tint pipelines are built under it and swapped back out afterwards -- a swap, not a rebuild
+        of the whole cache, because every built pipeline drags a pipeline layout with it and a
+        discarded one is only freed when the collector gets round to it. That is not pedantry:
+        rebuilding the cache here put some 370 ms of deferred teardown into whichever unrelated
+        case ran next, and it landed inside ``test_model_strings``' census guard often enough to
+        fail it.
+        """
+        renderer = _STATE["renderer"]
+        fmt = renderer._sample_format
+        keys = [("highlight", fmt, two_sided) for two_sided in (False, True)]
+        saved = dict(renderer_module.HIGHLIGHT_STENCIL_FACE)
+        originals = {}
+        temps = []
+        try:
+            renderer_module.HIGHLIGHT_STENCIL_FACE = dict(
+                saved, compare=wgpu.CompareFunction.always
+            )
+            for key in keys:
+                originals[key] = renderer._pipelines.get(key)
+                renderer._pipelines.pop(key, None)
+                temps.append(renderer._pipeline("highlight", fmt, key[2]))
+            return self._shoot(True, selection)
+        finally:
+            renderer_module.HIGHLIGHT_STENCIL_FACE = saved
+            for key in keys:
+                if originals.get(key) is not None:
+                    renderer._pipelines[key] = originals[key]
+                else:
+                    renderer._pipelines.pop(key, None)
+            for pipeline in temps:
+                try:
+                    pipeline._release()
+                except Exception:
+                    pass
+
     def test_selected_mesh_tints_exactly_one_layer(self):
         plain = self._shoot(False, [1])
         tinted = self._shoot(True, [1])
@@ -992,41 +1079,90 @@ class HighlightRealPixelsTest(unittest.TestCase):
             % int(np.count_nonzero(np.any(plain != unmatched, axis=-1))),
         )
 
-    def test_stacked_voxel_shells_tint_at_least_once_and_never_past_the_accent(self):
-        """The voxel record is the case the depth-off pass cannot settle by itself.
+    def test_stacked_voxel_shells_tint_exactly_one_layer(self):
+        """The voxel record is the case the stencil plane exists to settle.
 
         ``depth_compare=always`` with no depth write means every surface of the selected node
-        that covers a pixel tints it, and the tint pass redraws a voxel as its CPU expanded
-        box shells, so a ray through a solid region crosses several. There is no per pixel
-        memory to dedup with: the frame's depth attachment is ``depth24plus``, which has no
-        stencil plane, and the format that would (``depth32float-stencil8``) is a wgpu
-        feature-gated format the app's device does not request. So the honest claim here is
-        the one that survives either way -- a tinted pixel sits somewhere on the path from its
-        plain colour toward the accent, never short of one layer and never past the accent
-        itself. Measured on this fixture (``tools/pixel_baseline`` scene, 320x200): the median
-        lands at 0.35 because most voxel pixels are crossed once, and the worst goes past it
-        because a few are crossed twice or three times.
+        that covers a pixel can tint it, and the tint pass redraws a voxel as its CPU expanded
+        box shells, so a ray through a solid region crosses several. The highlight pipeline
+        therefore claims the pixel in the stencil plane of the frame's depth attachment first,
+        and a later surface landing on a claimed pixel fails the test and is dropped. One layer
+        at the worst pixel, not just the median, is the whole claim -- and the claim is only
+        worth reading if these shells still overlap, so the same frame is rendered a second time
+        with the mark disabled to show that it does.
         """
         plain = self._shoot(False, [2])
         tinted = self._shoot(True, [2])
         fraction, count = self._layer_fractions(plain, tinted)
         self.assertGreater(count, 0, "the voxel record tinted no pixel")
         alpha = float(channels.HIGHLIGHT_ALPHA)
-        median = float(np.median(fraction))
-        self.assertGreaterEqual(
-            median, alpha - LAYER_SLACK,
-            "the median voxel pixel moved %r of the way to the accent, less than one %r layer"
-            % (round(median, 3), alpha),
-        )
+        worst = float(np.max(np.abs(fraction - alpha)))
         self.assertLessEqual(
-            median, alpha + LAYER_SLACK,
-            "the median voxel pixel moved %r of the way to the accent, past a single %r layer: "
-            "the tint alpha drifted" % (round(median, 3), alpha),
+            worst, LAYER_SLACK,
+            "stacked voxel shells tinted pixels between %r and %r of the way to the accent while "
+            "one %r layer is %r: the region is brightening where the shells overlap instead of "
+            "washing evenly"
+            % (round(float(np.min(fraction)), 3), round(float(np.max(fraction)), 3), alpha, alpha),
         )
+        stacked, _n = self._layer_fractions(plain, self._shoot_without_the_mark([2]))
+        self.assertGreater(
+            float(np.max(np.abs(stacked - alpha))), LAYER_SLACK,
+            "these shells no longer overlap along any ray, so the frame above proves nothing "
+            "about the mark: with the test disabled pixels stayed %r to %r"
+            % (round(float(np.min(stacked)), 3), round(float(np.max(stacked)), 3)),
+        )
+
+    def test_the_mark_does_not_survive_into_the_next_frame(self):
+        """The plane is cleared per frame, so an earlier frame's marks cannot veto a later tint.
+
+        The dedup only holds if the mark dies with the frame: a stencil that is loaded instead of
+        cleared carries every pixel the previous frame's tint reached, and the selection moving on
+        still reads the old marks. Two orders that end on the same frame must land on the same
+        pixels, which is what the cube selection in the middle is for.
+        """
+        plain = self._shoot(False, [2])
+        voxels = self._shoot(True, [2])
+        cube = self._shoot(True, [1])
+        after_cube = self._shoot(True, [2])
+        voxel_touched = np.any(plain != voxels, axis=-1)
+        cube_touched = np.any(plain != cube, axis=-1)
+        shared = int(np.count_nonzero(voxel_touched & cube_touched))
+        self.assertGreater(
+            shared, 0,
+            "the cube and the voxel tint share no pixel, so this order proved nothing about a "
+            "stale mark",
+        )
+        drift = int(np.count_nonzero(np.any(voxels != after_cube, axis=-1)))
+        self.assertEqual(
+            drift, 0,
+            "a frame that tinted the cube first changed %d pixels of the voxel tint -- the "
+            "stencil plane is surviving the frame that marked it" % drift,
+        )
+
+    def test_overlapping_selections_still_share_one_layer(self):
+        """The mark is per pixel, not per node, so two selected nodes cannot double up.
+
+        Selecting the cube and the voxel together lays two representations across the pixels
+        where their silhouettes meet, and the region has to read as even as everywhere else.
+        The single-node frames are shot only to prove the pair really does overlap: without
+        that the assertion above would pass on two disjoint shapes.
+        """
+        plain = self._shoot(False, [1, 2])
+        one = np.any(plain != self._shoot(True, [1]), axis=-1)
+        two = np.any(plain != self._shoot(True, [2]), axis=-1)
+        shared = int(np.count_nonzero(one & two))
+        self.assertGreater(
+            shared, 0, "the two nodes share no tinted pixel, so this proved nothing")
+        both = self._shoot(True, [1, 2])
+        fraction, count = self._layer_fractions(plain, both)
+        self.assertGreater(count, 0, "selecting both nodes tinted no pixel")
+        alpha = float(channels.HIGHLIGHT_ALPHA)
+        worst = float(np.max(np.abs(fraction - alpha)))
         self.assertLessEqual(
-            float(np.max(fraction)), 1.0 + LAYER_SLACK,
-            "a voxel pixel overshot the accent colour (%r), which src-alpha blending cannot do"
-            % round(float(np.max(fraction)), 3),
+            worst, LAYER_SLACK,
+            "with both nodes selected pixels sit %r to %r of the way to the accent while one "
+            "%r layer is %r: a second node on the same pixel laid a second layer"
+            % (round(float(np.min(fraction)), 3), round(float(np.max(fraction)), 3), alpha, alpha),
         )
 
 
