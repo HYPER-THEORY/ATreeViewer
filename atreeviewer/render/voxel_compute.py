@@ -361,6 +361,7 @@ class VoxelComputeRaster:
         depth_format: str,
         width: int = 1,
         height: int = 1,
+        sample_count: int = 1,
     ) -> None:
         self._device = device
         self._queue = device.queue
@@ -380,6 +381,12 @@ class VoxelComputeRaster:
 
         self._srgb_target = 1 if srgb_target_is_linearizing(self._color_format) else 0
         self._depth_format = str(depth_format)
+        #: Sample count of the render pass this raster is recorded into. wgpu validates
+        #: a pipeline's ``multisample.count`` against the pass it is bound in, so only
+        #: the resolve -- the one pipeline that draws -- follows this number; the three
+        #: compute pipelines are sample-count agnostic. The renderer falls back to 1
+        #: when a 4x probe fails, so both values have to build.
+        self._sample_count = int(sample_count)
         self._width = max(1, int(width))
         self._height = max(1, int(height))
         self._allocations = 0
@@ -680,6 +687,22 @@ class VoxelComputeRaster:
             ),
             compute={"module": self._resolve_module, "entry_point": "cs_finalize"},
         )
+        self._build_resolve_pipeline()
+
+    def _build_resolve_pipeline(self) -> None:
+        """(Re)build the one render pipeline of this backend at the current sample count.
+
+        Kept apart from the compute pipelines because :meth:`set_sample_count` rebuilds
+        this pipeline alone. The resolve draws its fullscreen triangle inside the
+        multisampled geometry pass on purpose: it compares its cell depth against the
+        real geometry depth with ``less``, and WebGPU's ``resolve_target`` only carries
+        colour attachments -- a depth attachment cannot be resolved, so moving this draw
+        to a post-resolve single-sample pass would have nothing to depth-test against.
+        That is also why the pipeline's ``multisample.count`` must equal the pass's:
+        the fragment runs per sample and reads one cell per pixel (``fs_resolve``
+        truncates ``@builtin(position)``, and the pixel is whole before the resolve
+        averages it), so a 4x pass wants 4x samples here or wgpu rejects the draw.
+        """
         self._resolve_pipeline = self._device.create_render_pipeline(
             label="atree-voxel-resolve",
             layout=self._device.create_pipeline_layout(
@@ -700,9 +723,31 @@ class VoxelComputeRaster:
                 "depth_write_enabled": True,
                 "depth_compare": _enum("CompareFunction", "less"),
             },
-            multisample={"count": 1, "mask": 0xFFFFFFFF,
+            multisample={"count": self._sample_count, "mask": 0xFFFFFFFF,
                          "alpha_to_coverage_enabled": False},
         )
+
+    def set_sample_count(self, n: int) -> None:
+        """Follow the renderer's MSAA decision without rebuilding the compute pipelines.
+
+        Only the resolve pipeline carries a ``multisample`` state, so that is the one
+        rebuilt, the same way a target-format switch is carried by ``color_format``.
+        An unchanged count is a no-op: a needless rebuild would retire a pipeline a
+        frame still queued may name.
+        """
+        count = int(n)
+        if count == self._sample_count or self._disposed:
+            return
+        old = self._resolve_pipeline
+        self._sample_count = count
+        self._build_resolve_pipeline()
+        # New before old, and the old one retired the way ``_rebind`` retires groups:
+        # released here, not destroyed mid-flight, so a submitted command buffer that
+        # still names it keeps running.
+        try:
+            old._release()
+        except Exception:
+            pass
 
     # -- size ---------------------------------------------------------------
 
