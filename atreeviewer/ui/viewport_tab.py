@@ -288,6 +288,19 @@ class ViewportTab(QWidget):
         self.controls.channel_combo.currentIndexChanged.connect(self._on_combo_channel)
         self.controls.on_layer(self._on_layer_toggle)
         self._idle_stop = True
+        # Render menu > Render Settings > "Highlight the Selected Representation".  The tab owns
+        # the wanted state and the frame source owns the drawn one, so the value is kept here
+        # first: a flag set before a renderer is mounted (or on a session that has no such door)
+        # stays the user's answer and is replayed by :meth:`_sync_selection_highlight`.  Off by
+        # default and never persisted: a highlight is a way of looking at a frame, not a layout.
+        self._selection_highlight = False
+        #: Selected ids the window last handed this tab, ``None`` until it has said any.  The
+        #: distinction is the point: "nothing is selected" is a value to replay, "the UI never
+        #: told me" is not, and clearing the renderer on a mount would fight the controller,
+        #: which feeds the same door for the selection aware debug layers.
+        self._highlight_selection: Optional[List[int]] = None
+        #: One ASCII line saying which frame source took the flag, or that none could.
+        self._highlight_note = ""
         # "drive" when the controller's own camera command works, "local" when
         # this tab has to move the camera object itself, None until probed.
         self._camera_path: Optional[str] = None
@@ -375,6 +388,10 @@ class ViewportTab(QWidget):
             self._presented_canvas = 0
             self._presented_shape = []
             self._bind_canvas()
+        # A new session replaces the frame source the overlay flag was last stated to, so the
+        # held value goes over again here rather than at the next interaction: the same reason
+        # the canvas route is worked out afresh two lines up.
+        self._sync_selection_highlight()
         # A new session owns the channel truth again: the flag derived fallback is
         # only allowed until refresh_from_controller reads the new controller list.
         self._channels_from_controller = False
@@ -644,8 +661,174 @@ class ViewportTab(QWidget):
     def idle_stop_enabled(self) -> bool:
         return self._idle_stop
 
+    # ------------------------------------------------- selected-representation overlay
+    def set_selection_highlight_enabled(self, enabled: bool) -> bool:
+        """Ask every frame source to wash the selected representation, and report the answer.
+
+        Render menu > Render Settings holds the one checkbox that reaches this door.  The value is
+        recorded whether or not a renderer is mounted, because the menu is built before a session
+        exists and a tick that vanished at the next load would read as a broken control; the
+        replay happens in :meth:`_sync_selection_highlight` on the mount paths instead.
+
+        Returns the state this tab now holds, which is what :meth:`MainWindow.render_menu_state`
+        and the menu checkbox are kept in step with.  A source that has no such door is not an
+        exception and not a silent refusal either: the tab still holds the flag, the frame stays
+        exactly as drawn, and :meth:`selection_highlight_note` says who did not take it.
+        """
+        self._selection_highlight = bool(enabled)
+        self._sync_selection_highlight()
+        # The switch moves pixels when it works and moves none when it does not, and this tab
+        # cannot tell the two apart from here -- so the frame is always asked for.  A tab with a
+        # renderer that never heard of the door draws the same frame it drew before, which costs
+        # one tick and keeps the report honest about which one it is.
+        self.mark_dirty()
+        return self._selection_highlight
+
+    def selection_highlight_enabled(self) -> bool:
+        """What this tab holds for the overlay, mounted source or not."""
+        return self._selection_highlight
+
+    def selection_highlight_note(self) -> str:
+        """Which frame source took the overlay flag, or that nothing could; "" before an ask."""
+        return self._highlight_note
+
+    def selection_highlight_state(self) -> Dict[str, Any]:
+        """The overlay's own report, or this tab's answer when no source publishes one.
+
+        The renderer's ``selection_highlight_state`` is the only place that knows how many records
+        the flag wrapped and how many matched a drawn row, so its four contract keys are handed
+        over when it answers.  They are filtered to the scalars :meth:`MainWindow.snapshot` can
+        serialise, because a report is worth nothing if it takes the JSON door down with it, and
+        the keys the tab cannot see are never guessed at: an absent source reports zeros, which is
+        the same "unstated is not stated" rule the status line follows (contract 10.71).
+        """
+        for holder in self._target_holders():
+            reader = getattr(holder, "selection_highlight_state", None)
+            if not callable(reader):
+                continue
+            try:
+                report = reader()
+            except Exception:  # pragma: no cover - a report that raised is no report
+                continue
+            if not isinstance(report, dict):
+                continue
+            out: Dict[str, Any] = {
+                key: value for key, value in report.items()
+                if isinstance(value, (bool, int, float, str)) or value is None}
+            out.setdefault("enabled", self._selection_highlight)
+            for key in ("records", "matched", "skipped"):
+                out.setdefault(key, 0)
+            return out
+        return {"enabled": self._selection_highlight, "records": 0, "matched": 0,
+                "skipped": 0, "note": self._highlight_note}
+
+    def push_selection_highlight(self, nodes: Sequence[int]) -> None:
+        """Hand the selected ids to the frame source, and ask for the frame that shows them.
+
+        ``ViewerRenderer.set_debug_selection`` is the renderer's only carrier for the selected
+        node ids -- the selection hull layer and this overlay both read it -- so the UI forwards
+        through that one door instead of opening a second list that could disagree with it.  The
+        ids are kept even while the overlay is off so the tick that switches it on mid-selection
+        still has something to replay.
+
+        Nothing here moves the draw set: an overlay is a second pass over rows the session
+        already said to draw (ruling 10.42, see :meth:`MainWindow._on_outline_selection`).
+        """
+        self._highlight_selection = self._coerce_node_ids(nodes)
+        if not self._selection_highlight:
+            return
+        self._push_selection_ids()
+        self.mark_dirty()
+
+    @staticmethod
+    def _coerce_node_ids(nodes: Sequence[int]) -> List[int]:
+        """The integer ids in ``nodes``, anything that is not one dropped.
+
+        The renderer's own door drops them the same way, so filtering here keeps the two lists
+        from disagreeing about a selection a caller spelled wrong.
+        """
+        kept: List[int] = []
+        for value in nodes or ():
+            try:
+                kept.append(int(value))
+            except (TypeError, ValueError):
+                continue
+        return kept
+
+    def _push_selection_ids(self) -> None:
+        """Hand the held ids to every source that carries a selection at all.
+
+        ``set_debug_selection`` is the renderer's single carrier for the selected node ids, which
+        the selection hull layer and this overlay both read, so the ids travel on their own door:
+        an id change costs one call per source and no restatement of a flag nobody moved.  A
+        source without the door is skipped, and one that raises is passed over -- the ids are a
+        redraw request, not a switch this tab can lose a frame over, and the flag that made them
+        worth sending is reported by :meth:`_sync_selection_highlight`.
+        """
+        if self._highlight_selection is None:
+            return
+        for holder in self._target_holders():
+            feeder = getattr(holder, "set_debug_selection", None)
+            if not callable(feeder):
+                continue
+            try:
+                feeder(list(self._highlight_selection))
+            except Exception:  # pragma: no cover - device dependent
+                continue
+
+    def _sync_selection_highlight(self) -> str:
+        """Send the held flag, plus the held ids, to every source that has the door.
+
+        :meth:`_target_holders` is the list this tab already uses for "who can be handed the
+        frame": the injected renderer, the renderer the live session publishes, then the facade
+        itself.  Every holder with the door is asked, because an injected source and the
+        controller's own are not the same object in the integration path, and the one that draws
+        is whichever the canvas route settled on.  A holder without the door is skipped.
+
+        Returns the note the call left, which is the same string
+        :meth:`selection_highlight_note` reports.
+        """
+        took: List[str] = []
+        refused: List[str] = []
+        for holder in self._target_holders():
+            setter = getattr(holder, "set_selection_highlight", None)
+            if not callable(setter):
+                continue
+            label = type(holder).__name__
+            try:
+                setter(bool(self._selection_highlight))
+            except Exception as exc:  # pragma: no cover - device dependent
+                refused.append("{0}: {1}: {2}".format(
+                    label, type(exc).__name__, exc))
+                continue
+            took.append(label)
+        if self._selection_highlight:
+            # The flag only means something with ids under it, and a source that mounted while
+            # the overlay was off has never been told either one.
+            self._push_selection_ids()
+        if refused:
+            self._highlight_note = "; ".join(refused)
+        elif took:
+            self._highlight_note = ""
+        elif self._selection_highlight:
+            # The door is in the UI and nothing behind it answered: worth saying out loud,
+            # because the alternative reading of a tick that changes no pixels is a broken
+            # renderer.  This is the report, not an exception.
+            self._highlight_note = ("no frame source offers set_selection_highlight; the "
+                                    "overlay is held for the next one")
+        else:
+            self._highlight_note = ""
+        return self._highlight_note
+
     def set_renderer(self, renderer: Any) -> None:
         self._renderer = renderer
+        # A source arriving is the moment the held flag gets the home it was waiting for, and a
+        # source leaving is the moment it loses one: either way the tab re-states what it holds
+        # instead of waiting for the next menu interaction.  The tick that came before an
+        # integration layer handed a renderer over has to be visible in the first frame that
+        # renderer draws, and :meth:`_sync_selection_highlight` is the only door that can say
+        # which of the two happened.
+        self._sync_selection_highlight()
         if renderer is None:
             self._pump.stop_pump()
             return
@@ -883,6 +1066,10 @@ class ViewportTab(QWidget):
         self.host_layout.addWidget(widget)
         widget.installEventFilter(self)
         self._bind_canvas()
+        # A canvas being mounted is the other half of a frame source being present: the bind
+        # above may have just handed this widget to the controller's renderer, which has never
+        # heard the overlay flag.  Stating it here is what makes a tick survive a canvas swap.
+        self._sync_selection_highlight()
         self.overlay.attach_to(self.host)
         self._layout_corner()
         width, height = self.physical_size()
@@ -2905,6 +3092,11 @@ class ViewportTab(QWidget):
             "overlay": self.overlay.values(),
             "switches": self.switch_state(),
             "idle_stop": self._idle_stop,
+            # The selected-representation overlay: what this tab holds, and what the frame source
+            # said back.  A bug report has to be able to tell "nobody ticked it" from "ticked and
+            # nothing behind the door answered", which the flag alone cannot do.
+            "selection_highlight": self._selection_highlight,
+            "selection_highlight_state": self.selection_highlight_state(),
             # Camera flight evidence (CONTRACT.md 10.36): how many flights this tab started,
             # how many keyframes it moved through and whether one is running right now.
             "flight": self.flight_state(),

@@ -21,6 +21,10 @@ from typing import Dict, Optional
 # ---------------------------------------------------------------------------
 
 #: Single saturated theme color. Change this constant to rebrand the app.
+#: The GPU side of the same green is ``channels.ACCENT_RGB`` in ``atreeviewer/render``, where the
+#: selection hull and the selected-representation overlay are shaded: one color, two spellings,
+#: because the ui package may not import the render package (CONTRACT.md boundary).  A render that
+#: washes a selected row in ``#00e5a0`` is washing it in this constant.
 ACCENT = "#00e5a0"
 
 PALETTE: Dict[str, str] = {

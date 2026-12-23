@@ -281,6 +281,21 @@ class MainWindow(QMainWindow):
         self.action_outline_close.triggered.connect(
             lambda: self._outline_command("close_every_branch"))
 
+        # The selected-representation overlay (Render > Render Settings).  Off by default and
+        # never written to QSettings: the only thing this window persists is the dock arrangement
+        # (:mod:`.dock_manager`), and a highlight is a way of looking at one frame rather than a
+        # part of the workspace.  The viewport holds the real state and
+        # :meth:`refresh_render_menu` copies it back here, so a refused switch cannot leave a
+        # ticked box in front of a frame that never changed.
+        self.action_highlight_selection = QAction(
+            _label("highlight the selected representation"), self)
+        self.action_highlight_selection.setCheckable(True)
+        self.action_highlight_selection.setToolTip(
+            "lay a translucent theme-green wash over the selected node's own geometry, "
+            "drawn over everything else in the frame")
+        self.action_highlight_selection.triggered.connect(
+            self._on_selection_highlight)
+
     def _build_menus(self) -> None:
         bar = self.menuBar()
         file_menu = bar.addMenu("File")
@@ -336,7 +351,14 @@ class MainWindow(QMainWindow):
         self.action_continuous.setCheckable(True)
         self.action_continuous.setChecked(True)
         self.action_continuous.triggered.connect(self._on_idle_stop)
-        self.render_menu.addAction(self.action_continuous)
+        # The two switches that say *how* the frame is drawn rather than *what* is in it get a
+        # submenu of their own, in the top level slot the idle halt used to hold: the five groups
+        # above them are lists the controller fills, and a permanent checkbox lost among those
+        # reads like another entry in a list of names.  Debug Layers keeps its own submenu because
+        # its contents come and go with the session; this one is static, so it does not share.
+        self.render_settings_menu = self.render_menu.addMenu(_label("render settings"))
+        self.render_settings_menu.addAction(self.action_highlight_selection)
+        self.render_settings_menu.addAction(self.action_continuous)
         self.render_menu.addSeparator()
         self.render_menu.aboutToShow.connect(self.refresh_render_menu)
         self._render_actions: Dict[str, List[QAction]] = {}
@@ -530,6 +552,16 @@ class MainWindow(QMainWindow):
             self.action_continuous.blockSignals(True)
             self.action_continuous.setChecked(tab.idle_stop_enabled())
             self.action_continuous.blockSignals(False)
+            # The overlay checkbox follows the tab for the same reason the idle halt does: the
+            # viewport owns the switch, and a holder that refused it must not be reported as a
+            # tick.  Signals are blocked because this is a copy of the truth and not a user click
+            # -- letting it through would push the value straight back down the door.
+            # Render Settings itself is never cleared: unlike the five groups above, its two rows
+            # belong to this window and not to whatever the session happens to report.
+            self.action_highlight_selection.blockSignals(True)
+            self.action_highlight_selection.setChecked(
+                bool(tab.selection_highlight_enabled()))
+            self.action_highlight_selection.blockSignals(False)
 
     def _render_options(self, key: str, tab: Any):
         """(names, current, layer_state) for one submenu, all controller-fed.
@@ -558,7 +590,10 @@ class MainWindow(QMainWindow):
     def render_menu_state(self) -> Dict[str, Any]:
         """Checkable state of the Render menu, for tests and bug reports.
 
-        All five groups are always present.  ``granularity`` is the voxel cell vs
+        All five groups are always present, along with the two Render Settings
+        switches -- ``idle_stop`` and ``selection_highlight`` -- which are reported
+        as plain booleans because they name a switch rather than a choice from a
+        controller list.  ``granularity`` is the voxel cell vs
         brick switch (contract 10.67), read from the same corner state the HUD
         dropdown writes.  ``unavailable`` names the groups that
         could not be filled and why (``"controller"`` when the live session exposes
@@ -574,6 +609,11 @@ class MainWindow(QMainWindow):
         for key in ("channel", "backend", "granularity", "color", "layers"):
             out.setdefault(key, {})
         out["idle_stop"] = bool(self.action_continuous.isChecked())
+        # The overlay is a checkbox, not a controller-fed group, so it is reported beside the
+        # idle halt rather than inside ``layers``: it is independent of the ``selection_hull``
+        # debug layer and both can be on at once.  Read from the action, which
+        # :meth:`refresh_render_menu` keeps equal to what the viewport actually holds.
+        out["selection_highlight"] = bool(self.action_highlight_selection.isChecked())
         out["unavailable"] = dict(self._render_unavailable)
         return out
 
@@ -616,6 +656,28 @@ class MainWindow(QMainWindow):
             self._viewport.set_idle_stop_enabled(bool(checked))
         self.report_status("stop rendering when still: %s"
                            % ("on" if checked else "off"), 4000)
+
+    def _on_selection_highlight(self, checked: bool) -> None:
+        """Send the overlay switch down the viewport door and report what came back.
+
+        The viewport owns the state, so the menu is refreshed from it rather than from the click:
+        a frame source that has no such door yet still holds the value and says so, and the tick a
+        person sees is that held value.  Turning the overlay on also hands over the current
+        selection, because a switch with no ids behind it has nothing to wash and would read as a
+        dead control; turning it off sends nothing, which leaves the selection aware debug layers
+        on the list the controller already fed them.
+        """
+        tab = self._viewport
+        if tab is None:
+            self.report_status("no viewport tab")
+            return
+        on = bool(tab.set_selection_highlight_enabled(bool(checked)))
+        if on:
+            tab.push_selection_highlight(self.selected_nodes)
+        note = str(tab.selection_highlight_note() or "")
+        line = "highlight selected representation: %s" % ("on" if on else "off")
+        self.report_status("%s (%s)" % (line, note) if note else line, 6000)
+        self.refresh_render_menu()
 
     def _on_fit_view(self) -> None:
         if self._viewport is None:
@@ -1413,8 +1475,18 @@ class MainWindow(QMainWindow):
         draw set: selecting a row marks where you are in the tree, it does not put geometry
         on the screen, so this path re-reports status and leaves the viewport alone.  Only
         :meth:`_on_outline_draw` re-reads the render list.
+
+        The one viewport call this path makes is the selected-representation overlay, and it is
+        not the exception 10.42 forbids.  The render list is read back from the session by
+        :meth:`_push_selection` and is never derived from the selection, so the set of geometry on
+        the frame cannot move here; what moves is a wash drawn over rows the session already said
+        to draw, and only while the person holds the switch on.  A redraw of what is already drawn
+        is the ruling's own wording of "selecting marks where you are", not a second draw door.
         """
         self.selection_changed.emit(list(nodes))
+        tab = self._viewport
+        if tab is not None and self.action_highlight_selection.isChecked():
+            tab.push_selection_highlight(list(nodes))
         self._update_status()
 
     def _on_outline_focus(self, payload: Dict[str, Any]) -> None:
