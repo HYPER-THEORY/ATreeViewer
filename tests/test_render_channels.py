@@ -269,6 +269,51 @@ def render_plane(channel, background=True, items=None, camera=None, alpha_clip=N
     return offscreen.render_to_array(renderer)
 
 
+class _OneSampleDevice(object):
+    """Device proxy that forces the whole renderer down its one-sample code path.
+
+    ``create_texture`` rewrites a request for more than one sample to one, and
+    ``create_render_pipeline`` rewrites ``multisample.count`` the same way. The
+    renderer's ``_build_msaa_pair`` guard then sees a device that silently downgrades
+    its 4x request and routes through ``_enter_msaa_fallback`` exactly as an adapter
+    without MSAA would: every later pass draws single sampled with ``resolve_target``
+    None. That is the 1x reference frame of contract 10.98 -- the picture the same
+    shader and camera produce before the multisample pass existed.
+
+    ``tests/test_render_msaa.py`` carries a recording twin of this proxy, but that
+    file is another suite and is being edited; this one keeps only the degrade half so
+    the channels gates stand on their own tools.
+    """
+
+    def __init__(self, target):
+        object.__setattr__(self, "_target", target)
+
+    def __getattr__(self, name):
+        if name in ("create_texture", "create_render_pipeline"):
+            return getattr(self, "_" + name)
+        return getattr(object.__getattribute__(self, "_target"), name)
+
+    def _create_texture(self, *args, **kwargs):
+        if int(kwargs.get("sample_count") or 1) > 1:
+            kwargs["sample_count"] = 1
+        return object.__getattribute__(self, "_target").create_texture(*args, **kwargs)
+
+    def _create_render_pipeline(self, *args, **kwargs):
+        multisample = dict(kwargs.get("multisample") or {})
+        if int(multisample.get("count") or 1) > 1:
+            multisample["count"] = 1
+            kwargs["multisample"] = multisample
+        return object.__getattribute__(self, "_target").create_render_pipeline(
+            *args, **kwargs
+        )
+
+
+def _frame_delta(reference, frame):
+    """``(pixels differing, worst lane difference)`` between two uint8 frames, in LSB."""
+    delta = np.abs(np.asarray(frame, np.int16) - np.asarray(reference, np.int16))
+    return int(np.count_nonzero(delta.any(axis=-1))), int(delta.max())
+
+
 def _material_row(**overrides):
     # type: (...) -> list
     """A one row table: ``distinct_materials`` with ``overrides`` applied.
@@ -317,6 +362,24 @@ STARTUP_HEIGHT = 800
 #: do not scale with the extent.
 MEASURE_WIDTH = 800
 MEASURE_HEIGHT = 500
+
+#: Contract 10.98, the dither gate: how many pixels of a pure background frame the
+#: 4x resolve may move against the one-sample frame. Both numbers below are measured
+#: on this machine (RTX 4070 SUPER, Vulkan, wgpu-py 0.33.0) and quoted against the
+#: audit of e8533fe, which sampled 24,000 pixels of a 1280x800 pass. With the noise
+#: anchored to the pixel centre the production renderer differs from its 1x reference
+#: by 0 of 144,000 pixels, and the harness that forces per-sample evaluation (WebGPU
+#: 23.2.10 lets the driver collapse it, which is why the gate has to force) differs by
+#: 0 of 1,024,000 at 1280x800; the audit's per-sample remainders, every one of them a
+#: single LSB from the curvature of the elevation map inside a pixel, were 15 of 24,000
+#: on a linear attachment and 48 of 24,000 on an sRGB one. Without the anchoring the
+#: forced pass moved 19,088 of those 24,000 (measured again here: 825,955 of
+#: 1,024,000) -- the resolve averaging four unrelated sample offsets back toward zero,
+#: which is 10.40's banding on four pixels in five. Two per mille of the target sits
+#: above every legal value measured and about four hundred fold below the failure it
+#: must catch. Note this bounds the *count*, not the size: even the unanchored frame
+#: stays within 1 LSB per pixel, so ``LSB_TOLERANCE = 2`` cannot see the regression.
+DITHER_RESOLVE_MOVED_LIMIT = (WIDTH * HEIGHT) // 500
 
 
 def _expected_gradient_rows(height: int, view=None, proj=None) -> np.ndarray:
@@ -1354,6 +1417,331 @@ class RenderChannelTest(unittest.TestCase):
             ["in.position.xy"],
             "the shader must feed the noise pixel coordinates and nothing else",
         )
+
+    def test_the_sky_dither_is_anchored_to_its_pixel_centre(self):
+        """Contract 10.98, the structural gate: the noise floors its position first.
+
+        The 4x pass moves the fragment stage to one evaluation per sample, where
+        ``@builtin(position)`` is one of the four sample offsets rather than the pixel
+        centre. IGN decorrelates well inside a pixel, so hashing the raw location hands
+        a pixel's samples four unrelated offsets and the resolve averages them back
+        toward zero: the dither is gone and 10.40's banding returns -- measured without
+        the anchoring at 19,088 of 24,000 pixels in the audit of e8533fe and 825,955 of
+        1,024,000 here, four pixels in five. The companion case below can only see
+        that when the driver really shades per sample, and WebGPU 23.2.10 lets it
+        collapse the stage instead, so the shape of the anchor is pinned here from the
+        source: ``ign_noise`` must floor its argument to the pixel origin, step back to
+        the ``(0.5, 0.5)`` centre the CPU twin ``background.dither_offsets`` hashes, and
+        be called with the per fragment position. Dropping any part of that returns the
+        bands 10.40 retired, and this case names the shape so the removal is a decision
+        rather than a slip.
+        """
+        source = renderer_module.read_source_file("background")
+        fn = re.search(
+            r"fn ign_noise\(pixel: vec2<f32>\) -> f32 \{(.*?)\n\}", source, re.DOTALL
+        )
+        self.assertIsNotNone(
+            fn,
+            "background.wgsl no longer defines ign_noise(pixel: vec2<f32>) -> f32, so "
+            "nothing here can say whether the 4x resolve keeps the dither or averages "
+            "it away and brings 10.40's banding back",
+        )
+        body = fn.group(1)
+        self.assertRegex(
+            body,
+            r"floor\(\s*pixel\s*\)\s*\+\s*vec2<\s*f32\s*>\s*\(\s*0\.5\s*,\s*0\.5\s*\)",
+            "ign_noise no longer re-anchors its position with floor(pixel) + "
+            "vec2<f32>(0.5, 0.5): hashing a per sample location gives one pixel's four "
+            "samples four unrelated offsets, the 4x resolve averages the dither away, "
+            "and the banding 10.40 retired comes back (measured: 825,955 of 1,024,000 "
+            "pixels move against the 1x frame)",
+        )
+        self.assertRegex(
+            body, r"dot\(\s*centre",
+            "ign_noise no longer hashes the re-anchored centre, so the floor above is "
+            "decoration and a 4x resolve still averages the per sample offsets away",
+        )
+        self.assertEqual(
+            re.findall(r"ign_noise\(\s*([A-Za-z0-9_.]+)\s*\)", source),
+            ["in.position.xy"],
+            "the dither call site no longer hands ign_noise the per fragment position: "
+            "the floor inside it is what survives a 4x resolve, and feeding some other "
+            "value reopens the averaging that returns 10.40's banding",
+        )
+
+    def test_the_pure_background_frame_survives_the_4x_resolve(self):
+        """Contract 10.98, the behavioural gate: the resolved background is the 1x one.
+
+        Two comparisons of one claim -- a frame that is only the sky ramp comes out of
+        the 4x pass with its dither intact -- because WebGPU 23.2.10 lets the driver
+        evaluate a fragment stage that touches no sample input once per pixel *or* once
+        per sample, and only the second mode is where losing the anchor shows.
+
+        The production comparison runs the renderer as the app does and takes the 1x
+        reference from the same renderer on :class:`_OneSampleDevice`. Measured on this
+        machine: 0 of 144,000 pixels differ, every byte identical, because the driver
+        collapses the stage -- the anchor costs nothing where it changes nothing.
+
+        The forced comparison is the one that can see the hazard on this GPU: it draws
+        ``background.wgsl`` from disk, with a ``@builtin(sample_index)`` multiplied by
+        zero into the fragment's output so the value cannot move but the stage can no
+        longer be broadcast, into a ``sample_count=4`` attachment with a
+        ``resolve_target`` and against the same variant at one sample. With the anchor
+        this measured 0 of 1,024,000 (480x300: 0 of 144,000); with the ``floor`` lifted
+        out of ``ign_noise`` the audit measured 19,088 of 24,000 on a linear attachment
+        and 19,181 on an sRGB one, and this harness repeats it as 825,955 of 1,024,000.
+        Where per-sample shading is legal with the anchor in place, the elevation ramp
+        still curves inside a pixel: 15 of 24,000 on a linear target and 48 of 24,000
+        on an sRGB one, every deviation a single LSB. So the predicate is the count and
+        not ``LSB_TOLERANCE`` -- a lost dither is one LSB on four pixels in five, which
+        is exactly what the two-per-mille budget and the one LSB ceiling together
+        refuse.
+        """
+        if int(_STATE["renderer"].sample_count) < 2:
+            self.skipTest(
+                "the device renders at 1x (%s), so there is no resolve in the frame "
+                "for the dither to survive"
+                % (_STATE["renderer"].stats().get("msaa_fallback", "no reason noted"),)
+            )
+
+        four_x = render_plane("vertex_normal", background=True, items=[])
+        assert_gradient_frame(self, four_x, "the 4x background frame",
+                              *_STATE["plane_camera"][:2])
+        reference = ViewerRenderer(
+            _OneSampleDevice(_STATE["device"]), "rgba8unorm", WIDTH, HEIGHT
+        )
+        self.addCleanup(reference.dispose)
+        # The same state render_plane writes on the shared renderer, on the 1x one.
+        reference.set_background_enabled(True)
+        reference.set_channel("vertex_normal")
+        reference.set_camera(*_STATE["plane_camera"])
+        reference.set_items([])
+        one_x = offscreen.render_to_array(reference)
+        assert_gradient_frame(self, one_x, "the 1x reference frame",
+                              *_STATE["plane_camera"][:2])
+        self.assertEqual(
+            int(reference.sample_count), 1,
+            "the degraded renderer did not fall back to one sample, so the reference "
+            "frame is not a 1x picture and the comparison below would prove nothing",
+        )
+        moved, worst = _frame_delta(one_x, four_x)
+        self.assertLessEqual(
+            worst, 1,
+            "the production 4x frame sits %d LSB from the 1x frame over %d pixels; the "
+            "anchored dither leaves at most the 1 LSB of ramp curvature inside a pixel, "
+            "and the 2 LSB_TOLERANCE measures are a distance to the model, not leave "
+            "for a resolve to eat the noise with" % (worst, moved),
+        )
+        self.assertLessEqual(
+            moved, DITHER_RESOLVE_MOVED_LIMIT,
+            "the production 4x frame moved %d of %d pixels against the 1x reference "
+            "(budget %d): the dither did not survive the resolve intact"
+            % (moved, WIDTH * HEIGHT, DITHER_RESOLVE_MOVED_LIMIT),
+        )
+
+        forced_four, forced_one = self._forced_per_sample_frames()
+        assert_gradient_frame(self, forced_one, "the forced per-sample 1x frame",
+                              *_STATE["plane_camera"][:2])
+        moved, worst = _frame_delta(forced_one, forced_four)
+        self.assertLessEqual(
+            worst, 1,
+            "the per-sample-forced 4x frame sits %d LSB from its 1x pass over %d "
+            "pixels; one LSB is the height map curving inside a pixel, two is a "
+            "different dither value per sample reaching the stored byte, which the "
+            "anchoring exists to prevent" % (worst, moved),
+        )
+        self.assertLessEqual(
+            moved, DITHER_RESOLVE_MOVED_LIMIT,
+            "with the fragment stage forced to shade per sample the resolve moved %d of "
+            "%d background pixels against the 1x pass (budget %d; the audit measured 15 "
+            "of 24,000 legal and 19,088 of 24,000 when the anchor was missing). The "
+            "four samples hashed four offsets and the resolve averaged them back "
+            "toward zero: 10.40's banding is back" % (moved, WIDTH * HEIGHT,
+                                                      DITHER_RESOLVE_MOVED_LIMIT),
+        )
+
+    def _forced_per_sample_frames(self):
+        """Draw the on-disk background at 4x-with-resolve and at 1x, shading per sample.
+
+        A driver may broadcast the fragment stage to one evaluation per pixel (WebGPU
+        23.2.10), and this machine's does, so comparing production frames cannot prove
+        the dither survives a resolve everywhere. ``@builtin(sample_index)`` is the
+        WGSL lever that forbids the broadcast; multiplying it by zero into the output
+        keeps every stored byte untouched while forcing the evaluation, the same
+        forcing the audit of e8533fe measured with. Returns ``(four_x, one_x)`` arrays
+        of shape ``(HEIGHT, WIDTH, 4)``, drawn straight from
+        ``renderer.read_shader("background")`` so a change to the shader moves these
+        frames too.
+        """
+        combined, hits = re.subn(
+            r"@fragment\s*\nfn fs_main\(in: BgVaryings\)",
+            "struct BgVaryingsForced {\n"
+            "    @builtin(position) position: vec4<f32>,\n"
+            "    @builtin(sample_index) sample: u32,\n"
+            "    @location(0) ndc: vec2<f32>,\n"
+            "};\n\n@fragment\nfn fs_main(in: BgVaryingsForced)",
+            renderer_module.read_shader("background"),
+            count=1,
+        )
+        self.assertEqual(
+            hits, 1,
+            "the background fragment entry no longer has the shape the forcing harness "
+            "rewrites, so per-sample evaluation cannot be demanded and this gate "
+            "cannot see a resolve eating the dither",
+        )
+        combined, hits = re.subn(
+            r"return finalize\(vec4<f32>\(rgb \+ vec3<f32>\(dither\), 1\.0\), "
+            r"Frame\.srgb_target\);",
+            "return finalize(vec4<f32>(rgb + vec3<f32>(dither) "
+            "+ vec3<f32>(f32(in.sample) * 0.0), 1.0), Frame.srgb_target);",
+            combined,
+            count=1,
+        )
+        self.assertEqual(
+            hits, 1,
+            "the background pass no longer stores through the finalize call the sink "
+            "hangs on, so the sample_index builtin would be dead code and the driver "
+            "may broadcast the stage again",
+        )
+        view, proj, eye = _STATE["plane_camera"]
+        block = renderer_module.pack_frame_uniform(
+            view, proj, eye, 0, False, DEFAULT_ALPHA_CLIP
+        )
+        device = _STATE["device"]
+        frames = []
+        for samples in (4, 1):
+            frames.append(self._draw_background_pass(device, combined, samples, block))
+        return frames[0], frames[1]
+
+    def _draw_background_pass(self, device, source, samples, block):
+        """One fullscreen background drawn through a hand-built pass at ``samples``.
+
+        The renderer owns its pipeline states and cannot be asked for per-sample
+        shading, so the forced comparison needs its own pass: a ``samples``-sampled
+        colour attachment resolved into a single-sample one, which is the shape
+        contract 10.98 put the sky behind. The vertex stage of ``BgVaryings`` may not
+        name the sample index, hence the rewritten input struct above, and the
+        readback follows the same padded-stride copy ``offscreen`` uses.
+        """
+        label = "atree-channels-dither-forced-%dx" % samples
+        color = device.create_texture(
+            label=label + "-color",
+            size=(WIDTH, HEIGHT, 1),
+            sample_count=samples,
+            dimension="2d",
+            mip_level_count=1,
+            format="rgba8unorm",
+            usage=int(wgpu.TextureUsage.RENDER_ATTACHMENT)
+            | int(wgpu.TextureUsage.COPY_SRC),
+        )
+        resolve = None
+        try:
+            if samples > 1:
+                resolve = device.create_texture(
+                    label=label + "-resolve",
+                    size=(WIDTH, HEIGHT, 1),
+                    sample_count=1,
+                    dimension="2d",
+                    mip_level_count=1,
+                    format="rgba8unorm",
+                    usage=int(wgpu.TextureUsage.RENDER_ATTACHMENT)
+                    | int(wgpu.TextureUsage.COPY_SRC),
+                )
+            module = device.create_shader_module(label=label, code=source)
+            layout = device.create_bind_group_layout(
+                label=label + "-layout",
+                entries=[{
+                    "binding": 0,
+                    "visibility": int(wgpu.ShaderStage.FRAGMENT),
+                    "buffer": {
+                        "type": "uniform",
+                        "min_binding_size": renderer_module.FRAME_UNIFORM_SIZE,
+                    },
+                }],
+            )
+            pipeline = device.create_render_pipeline(
+                label=label,
+                layout=device.create_pipeline_layout(bind_group_layouts=[layout]),
+                vertex={"module": module, "entry_point": "vs_main"},
+                fragment={
+                    "module": module,
+                    "entry_point": "fs_main",
+                    "targets": [{"format": "rgba8unorm"}],
+                },
+                primitive={"topology": wgpu.PrimitiveTopology.triangle_list},
+                multisample={"count": samples},
+            )
+            buffer = device.create_buffer(
+                label=label + "-frame",
+                size=renderer_module.FRAME_UNIFORM_SIZE,
+                usage=int(wgpu.BufferUsage.UNIFORM) | int(wgpu.BufferUsage.COPY_DST),
+            )
+            device.queue.write_buffer(buffer, 0, bytes(block))
+            group = device.create_bind_group(
+                label=label + "-group",
+                layout=layout,
+                entries=[{"binding": 0, "resource": {"buffer": buffer}}],
+            )
+            encoder = device.create_command_encoder(label=label)
+            attachment = {
+                "view": color.create_view(label=label + "-view"),
+                "load_op": wgpu.LoadOp.clear,
+                "store_op": wgpu.StoreOp.store,
+                "clear_value": (0.0, 0.0, 0.0, 1.0),
+            }
+            if resolve is not None:
+                attachment["resolve_target"] = resolve.create_view(
+                    label=label + "-resolve-view")
+            draw = encoder.begin_render_pass(color_attachments=[attachment])
+            try:
+                draw.set_pipeline(pipeline)
+                draw.set_bind_group(0, group)
+                draw.draw(3, 1)
+            finally:
+                draw.end()
+            stride = offscreen.padded_stride(WIDTH)
+            readback = device.create_buffer(
+                label=label + "-readback",
+                size=stride * HEIGHT,
+                usage=int(wgpu.BufferUsage.COPY_DST) | int(wgpu.BufferUsage.MAP_READ),
+            )
+            target = resolve if resolve is not None else color
+            encoder.copy_texture_to_buffer(
+                {"texture": target, "mip_level": 0, "origin": (0, 0, 0)},
+                {"buffer": readback, "offset": 0, "bytes_per_row": stride,
+                 "rows_per_image": HEIGHT},
+                (WIDTH, HEIGHT, 1),
+            )
+            device.queue.submit([encoder.finish()])
+            try:
+                readback.map_sync(wgpu.MapMode.READ)
+                raw = np.frombuffer(
+                    readback.read_mapped()[: stride * HEIGHT], np.uint8
+                )
+            finally:
+                try:
+                    readback.unmap()
+                except Exception:
+                    pass
+            pixels = raw.reshape(HEIGHT, stride // 4, 4)[:, :WIDTH, :].copy()
+            readback.destroy()
+            return pixels
+        except Exception as exc:
+            text = str(exc)
+            if "sample_index" in text or "SampleIndex" in text:
+                self.skipTest(
+                    "this wgpu build refuses @builtin(sample_index) in a fragment "
+                    "stage, so per-sample evaluation cannot be forced here: %s"
+                    % text.splitlines()[0][:160]
+                )
+            raise
+        finally:
+            for texture in (resolve, color):
+                if texture is not None:
+                    try:
+                        texture._release()
+                    except Exception:
+                        pass
 
     def test_backend_and_overlay_capability_tables(self):
         """The UI builds its toggles from these, so they must be honest lists."""
