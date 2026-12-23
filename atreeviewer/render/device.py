@@ -24,6 +24,13 @@ Environment variables
     adapter argument is given.
 ``ATREEVIEWER_ADAPTER_INDEX``
     Decimal index into ``wgpu.gpu.enumerate_adapters_sync()``, for debugging.
+
+There is deliberately no ``ATREEVIEWER_MSAA``. The multisample request is a fixed
+product decision (``MSAA_SAMPLES``), not a setting: a switch would make "is 4x in
+force on this machine?" depend on an environment a reader cannot see from the
+reply, and the question is only worth asking because it has one measurable answer
+per device. :func:`msaa_sample_count` finds that answer by creating the texture,
+and :func:`describe` publishes it together with the refusal reason.
 """
 
 from __future__ import annotations
@@ -353,6 +360,113 @@ def get_device(
     return entry
 
 
+#: The sample count the project requests, for every frame, on every device. It is the
+#: single source of truth for that request: the renderer builds its pipelines against
+#: :func:`msaa_sample_count`, and nothing in the product lets a caller lower it.
+MSAA_SAMPLES = 4
+
+#: ``(adapter key, id(device), color format, depth format) -> (samples, note, device)``
+#: for every probe this module ran. The value keeps a reference to the device on purpose:
+#: a key built from ``id(device)`` is only honest while that object cannot be collected
+#: and its address recycled under a different device, and :func:`reset_device_cache`
+#: drops both together. The ceiling follows ``SELECTION_LIMIT``: a test suite that keeps
+#: fabricating devices must not grow this dict without bound.
+_MSAA_PROBES: Dict[Tuple[str, int, str, str], Tuple[int, str, Any]] = {}
+_MSAA_PROBE_LIMIT = 16
+
+#: The probe answer of the most recent :func:`msaa_sample_count` call, as the working
+#: copy of that call (``samples``, ``note``). Same shape of argument as
+#: ``_last_selection`` above: the rejection sentence is a fact a ``stats`` reader needs,
+#: and a function that returns only the int would leave "requested 4, got 1" without a
+#: reason anywhere outside the traceback that never escapes the probe.
+_last_msaa: Dict[str, Any] = {}
+
+
+def msaa_sample_count(
+    adapter: Any = None,
+    device: Any = None,
+    color_format: str = "rgba8unorm",
+    depth_format: str = "depth24plus-stencil8",
+) -> int:
+    """Return the sample count usable on ``device``: ``MSAA_SAMPLES`` or ``1``.
+
+    Never raises.  WebGPU's core promise is that a conformant implementation accepts
+    ``sample_count=4`` for both formats the renderer attaches (``rgba8unorm`` color and
+    ``depth24plus-stencil8`` depth), and a ``sample_mask`` of ``0xFFFFFFFF`` needs no
+    ``multisample`` feature at all -- but wgpu-py also exposes the OpenGL backend, and the
+    null backend if a wheel compiles it in, and neither is held to that conformance bar.
+    So the answer this function gives is not the spec's, it is the device's: the probe
+    creates exactly the texture a render pass would attach, once per format, and 4x is in
+    force only if both creations succeed.
+
+    The temporary textures are released with ``_release()`` on every exit path, so the
+    probe leaves no GPU object behind and cannot land in any allocation or leak count.
+    The result is cached per ``(adapter, device, formats)`` because the renderer asks on
+    every target rebuild; the refusal reason of the most recent call is published by
+    :func:`describe` as ``msaa_note``, since "fell back to 1x" has to stay distinguishable
+    from "never asked".
+    """
+    if device is None:
+        try:
+            adapter, device, _queue = get_device()
+        except Exception as exc:  # a machine with no device also has no 4x
+            _last_msaa.clear()
+            _last_msaa.update({
+                "samples": 1,
+                "note": "no device to probe: %s: %s"
+                        % (type(exc).__name__, str(exc).strip()[:200]),
+            })
+            return 1
+    if adapter is None:
+        adapter = getattr(device, "adapter", None)
+
+    key = (_adapter_key(adapter), id(device), str(color_format), str(depth_format))
+    hit = _MSAA_PROBES.get(key)
+    if hit is not None:
+        _last_msaa.clear()
+        _last_msaa.update({"samples": hit[0], "note": hit[1]})
+        return hit[0]
+
+    samples = MSAA_SAMPLES
+    note = ""
+    for fmt in (str(color_format), str(depth_format)):
+        texture = None
+        try:
+            texture = device.create_texture(
+                size=(4, 4, 1),
+                mip_level_count=1,
+                sample_count=MSAA_SAMPLES,
+                dimension="2d",
+                format=fmt,
+                usage=wgpu.TextureUsage.RENDER_ATTACHMENT,
+            )
+        except Exception as exc:
+            samples = 1
+            note = ("%s at sample_count=%d was refused: %s: %s"
+                    % (fmt, MSAA_SAMPLES, type(exc).__name__, str(exc).strip()[:200]))
+        finally:
+            if texture is not None:
+                release = getattr(texture, "_release", None)
+                if callable(release):
+                    release()
+        if texture is None and not note:
+            # A create that returned nothing is a refusal a conformant device cannot
+            # perform, but fake devices exist in this project's tests, and the absence
+            # of an exception is not evidence that the texture was made.
+            samples = 1
+            note = ("%s at sample_count=%d produced no texture"
+                    % (fmt, MSAA_SAMPLES))
+        if samples == 1:
+            break
+
+    _MSAA_PROBES[key] = (samples, note, device)
+    while len(_MSAA_PROBES) > _MSAA_PROBE_LIMIT:
+        _MSAA_PROBES.pop(next(iter(_MSAA_PROBES)), None)
+    _last_msaa.clear()
+    _last_msaa.update({"samples": samples, "note": note})
+    return samples
+
+
 def limit(device: Any, name: str, default: int = 0) -> int:
     """Read a device limit by either ``kebab-case`` or ``snake_case`` name."""
     limits = device.limits
@@ -386,6 +500,16 @@ def describe() -> Dict[str, Any]:
         "min_uniform_buffer_offset_alignment",
     ]
     kebab = {k.replace("_", "-"): v for k, v in lim.items()}
+    # Multisampling is a fixed request, so the report has to carry the outcome of the
+    # probe rather than the size of the wish. ``msaa_samples`` distinguishes "4x is in
+    # force" from "fell back to 1x" and ``msaa_note`` names why; both are per-device
+    # facts, which is why they sit beside ``selection`` (which card, and how we got it)
+    # rather than inside it -- ``selection`` is reset on every ``pick_adapter`` call and
+    # only ever records the route, while this probe result belongs to the cached device.
+    # If a future caller reaches this point without a device the keys answer None, never
+    # 0, under the same discipline as the limits below: 1x and "unmeasured" are different
+    # statements. Today ``get_device`` raises first, so the value is always 4 or 1 here.
+    msaa_samples = msaa_sample_count(adapter=adapter, device=device)
     # A limit the runtime does not report becomes None, never a zero, so callers
     # cannot read "no index buffer allowed" out of wgpu-py simply omitting the
     # key. Of the limits listed above, wgpu-py 0.33 on Vulkan and D3D12 does not
@@ -403,6 +527,9 @@ def describe() -> Dict[str, Any]:
         "adapter_type": info.get("adapter_type", ""),
         "features": sorted(str(f) for f in adapter.features),
         "requested_features": sorted(str(f) for f in device.features),
+        "msaa_requested": MSAA_SAMPLES,
+        "msaa_samples": msaa_samples,
+        "msaa_note": str(_last_msaa.get("note", "")),
         "limits": {k: kebab.get(k.replace("_", "-")) for k in interesting},
     }
 
@@ -426,3 +553,8 @@ def adapter_catalog() -> List[Dict[str, str]]:
 def reset_device_cache() -> None:
     """Drop cached devices. Test-only; does not destroy the wgpu devices."""
     _CACHE.clear()
+    # Probe results are keyed by ``id(device)`` of a dropped device, whose address can be
+    # reused by the next one, so they leave together or a fabricated successor inherits the
+    # verdict of the device it replaced.
+    _MSAA_PROBES.clear()
+    _last_msaa.clear()

@@ -4569,6 +4569,21 @@ class HeadlessController(object):
             "last_submit_ms": stats.get("last_submit_ms"),
             "sample_format": stats.get("sample_format"),
             "srgb_target": stats.get("srgb_target"),
+            # MSAA is a fixed request (``render/device.MSAA_SAMPLES``), not a setting, so
+            # the reply has to state the outcome, and it states it from two lanes a reader
+            # can attribute. The first three keys are the renderer's own measurements, read
+            # from the same report as ``sample_format`` above: a session with no renderer,
+            # or one that predates the probe, answers null, never a zero (contract 9.5).
+            # The last two come from the device report the renderer was built against and
+            # answer even while the renderer lane is silent: ``device_msaa_samples`` is what
+            # this GPU's texture probe accepted, and ``msaa_note`` is the refusal sentence --
+            # the empty string means the probe granted 4x, and only ``null`` means nobody
+            # looked, which is why the two cannot be merged into one key.
+            "msaa_requested": stats.get("msaa_requested"),
+            "msaa_samples": stats.get("msaa_samples"),
+            "msaa_fallback": stats.get("msaa_fallback"),
+            "device_msaa_samples": self._device_report.get("msaa_samples"),
+            "msaa_note": self._device_report.get("msaa_note"),
             "renderer_alpha_clip": stats.get("alpha_clip"),
             "adapter": self._device_report.get("summary"),
             "gpu_backend": self._device_report.get("backend"),
