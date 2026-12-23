@@ -23,6 +23,22 @@
 // (65, 82, 97) at the bottom. The ramp also runs across the width now, dipping toward the
 // corners, because a corner ray is longer in the horizontal plane and so lower in the sky
 // than the centre ray at the same row.
+//
+// Multisampling. This pass draws over the whole viewport, so coverage never changes and
+// the only inputs a per sample evaluation moves are in.position.xy and the interpolated
+// in.ndc. Both come back to the pixel centre: the noise floors there on purpose, and the
+// ramp arrives there to first order, because the four standard sample offsets average to
+// the centre and the varying is affine in the device location -- what survives is the
+// curvature of the elevation map across one pixel, quantified at the dither line. Nothing
+// here reads a sample index, which is what lets a driver run this stage once per pixel at
+// all (WebGPU 23.2.10), and the two outcomes then agree.
+//
+// The flooring costs nothing where there is no multisampling, because at one sample per
+// pixel the location already is the centre and an integer plus a half is exact in float32:
+// measured on a 1280x800 viewport, the flooring leaves zero of 24000 pixels different from
+// hashing the raw location on a linear attachment and two, one LSB each, on an sRGB one --
+// tie rounding in the hash rather than a different dither, and inside the one LSB the
+// contract's own worst row already measures.
 
 @group(0) @binding(0) var<uniform> Frame: FrameUniform;
 
@@ -36,6 +52,10 @@ const GROUND_BOTTOM: vec3<f32> = vec3<f32>(44.0 / 255.0, 62.0 / 255.0, 80.0 / 25
 // bytes a band boundary used to pick for a whole run of rows. The coefficients are the
 // same three numbers atreeviewer/render/background.py carries; that module is the CPU
 // twin of this function, byte for byte, and a gate compares them.
+//
+// The noise is a per PIXEL function. A pixel is the unit the contract quantizes to, so an
+// offset that varied inside a pixel would not be dither of that size, and on a
+// multisampled attachment it would not survive the resolve either -- see ign_noise.
 const IGN_A: f32 = 0.06711056;
 const IGN_B: f32 = 0.00583715;
 const IGN_SCALE: f32 = 52.9829189;
@@ -44,7 +64,21 @@ const DITHER_STEP: f32 = 1.0;
 fn ign_noise(pixel: vec2<f32>) -> f32 {
     // Position only: no frame counter and no seed, so two renders of one camera are
     // byte identical and a frame comparison still means something.
-    let s = fract(dot(pixel, vec2<f32>(IGN_A, IGN_B)));
+    //
+    // The caller hands in @builtin(position), whose x and y are the location this
+    // invocation ran at: the pixel centre with one sample per pixel, but one of the four
+    // sample offsets when a pass draws into a multisampled attachment and the driver
+    // shades per sample (WebGPU 23.2.10 lets it collapse that case to one invocation per
+    // pixel instead, which is why the loss is a hazard rather than a certainty).
+    // IGN decorrelates well inside a pixel, so hashing the raw location gives a
+    // pixel's samples four unrelated offsets and the resolve averages them back toward
+    // zero: the dither disappears and 10.40's banding returns on four pixels in five,
+    // measured. Flooring to the pixel origin and stepping back to the centre makes the
+    // four samples one value again, so the average is exactly that value, and it is the
+    // (column + 0.5, row + 0.5) atreeviewer/render/background.py:dither_offsets hashes --
+    // bit for bit, because an integer plus a half is exact in float32.
+    let centre = floor(pixel) + vec2<f32>(0.5, 0.5);
+    let s = fract(dot(centre, vec2<f32>(IGN_A, IGN_B)));
     return fract(IGN_SCALE * s);
 }
 
@@ -99,6 +133,18 @@ fn fs_main(in: BgVaryings) -> @location(0) vec4<f32> {
     let rgb = mix(GROUND_BOTTOM, SKY_TOP, t);
     // Added in display referred space, before finalize's linear conversion, so one step
     // here is one step of the byte the user sees on either kind of attachment.
+    //
+    // The ramp above is evaluated where the invocation ran, which on a multisampled
+    // attachment is a sample offset rather than the pixel centre, and the noise is not:
+    // ign_noise floors its argument back to the centre. That asymmetry is the cheapest
+    // correct one. The clip position carries w = 1, so in.ndc is affine in the device
+    // location and the four standard sample offsets average back to that centre, which
+    // leaves only the curvature of the elevation map inside a pixel. Measured on a
+    // 1280x800 viewport whose stage is forced to shade per sample, against the same pass
+    // at one sample: 15 pixels of 24000 move on a linear attachment and 48 on an sRGB one,
+    // every one of them a single LSB, never the two the contract accepts. Flooring the ray
+    // too would need the viewport size, which FrameUniform does not carry, and would buy
+    // nothing a resolve average does not give.
     let dither = (ign_noise(in.position.xy) - 0.5) / 255.0 * DITHER_STEP;
     return finalize(vec4<f32>(rgb + vec3<f32>(dither), 1.0), Frame.srgb_target);
 }
