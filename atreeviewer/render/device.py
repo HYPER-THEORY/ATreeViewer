@@ -427,8 +427,11 @@ def msaa_sample_count(
     ``multisample`` feature at all -- but wgpu-py also exposes the OpenGL backend, and the
     null backend if a wheel compiles it in, and neither is held to that conformance bar.
     So the answer this function gives is not the spec's, it is the device's: the probe
-    creates exactly the texture a render pass would attach, once per format, and 4x is in
-    force only if both creations succeed.
+    creates exactly the texture a render pass would attach, once per format, and 4x is
+    in force only if both creations succeed *and* both textures come back reporting
+    ``sample_count == 4``. Reading the count back is not decoration: a backend that
+    clamps the request instead of refusing it raises nothing, and the only trace of the
+    clamp is the object it hands back.
 
     The temporary textures are released with ``_release()`` on every exit path, so the
     probe leaves no GPU object behind and cannot land in any allocation or leak count.
@@ -477,6 +480,27 @@ def msaa_sample_count(
                 format=fmt,
                 usage=wgpu.TextureUsage.RENDER_ATTACHMENT,
             )
+            # Read the grant back off the object instead of trusting the request.
+            # ``GPUTexture.sampleCount`` is a readonly attribute of the interface (the
+            # vendored ``webgpu.idl`` declares it), so every conformant backend answers
+            # it, and the backends this probe exists because they are not held to the
+            # conformance bar -- OpenGL, and a null backend if one is compiled in -- are
+            # precisely the ones that clamp a 4 to a 1 without raising. A clamp that
+            # goes unread makes this function answer 4 for a device that will not give
+            # 4, and ``describe()``/``stats()["msaa_samples"]`` report it as the grant.
+            # ``renderer._build_msaa_pair`` already treats the same mismatch as a
+            # refusal; leaving the probe blind is the second lane disagreeing with the
+            # first, which is the bug the single probe was introduced to close.
+            #
+            # Absent means "no evidence", not "refused": the fabricated textures in this
+            # project's own recorder do not carry the attribute at all, and a device that
+            # created the texture without complaint keeps its grant.
+            granted = getattr(texture, "sample_count", None)
+            if granted is not None and int(granted) != MSAA_SAMPLES:
+                samples = 1
+                note = ("%s at sample_count=%d was answered with %d samples "
+                        "(a silent downgrade counts as a refusal)"
+                        % (fmt, MSAA_SAMPLES, int(granted)))
         except Exception as exc:
             samples = 1
             # ``_exception_line`` rather than an inline ``str(exc)``: a refusal whose
