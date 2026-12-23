@@ -7426,21 +7426,30 @@ fail、0 error、0 skip，用时 57.12 s -- 该层的门禁本是 120 s，抬到
   surface，那是窗口的生命周期，不是渲染器一帧能决定的事。
 
 **默认开启；探测或创建失败时内部回落 1x；回落必须读得出来。** 探测走
-`atreeviewer/render/device.py:msaa_sample_count`，三条硬要求写进签名：绝不 raise（任何异
+`atreeviewer/render/device.py:msaa_sample_count`，四条硬要求写进签名：绝不 raise（任何异
 常、任何不被支持的格式组合都答 1）、不泄漏临时纹理（建来探测的每一张在每条路径上都释放）、
-结果可缓存（它描述的是设备，不是这次请求，所以每帧读一次不等于每帧探一次）。生效状态有三个
+结果可缓存（它描述的是设备，不是这次请求，所以每帧读一次不等于每帧探一次）、以及实现期补上的
+第四条：**授予要拿建出来那张纹理自己的 `sample_count` 读回作证**，读回被钳位一律判成拒绝（这台
+设备不会钳位，会钳位的是 OpenGL 那一类后端；不读回就等于探测与渲染器两条通道对同一个数各说各话）。
+生效状态有三个
 读数：`stats()["msaa_requested"]` 恒为 4，`stats()["msaa_samples"]` 是真正生效的那一个
 （4 或 1），`stats()["msaa_fallback"]` 在生效值等于请求值时是空串，否则点名原因。同样的三项
 经 `atreeviewer/render/device.py:describe` 的 `msaa_requested` / `msaa_samples` /
-`msaa_note` 报出。回落这件事只有一个作用域，就是会话：`atreeviewer/render/renderer.py:_probe_msaa`
-（构造期采纳探测结果）与 `atreeviewer/render/renderer.py:_enter_msaa_fallback`（建靶被拒时进入）
+`msaa_note` 报出 -- 但要说清那是**默认格式那一次探测**的读数，而渲染器按自己那对靶格式另探一次；
+本机两条路径同值（`rgba8unorm` 与 `depth24plus-stencil8` 既是渲染器的靶也是 describe 的默认，换
+`bgra8unorm` 也照样授予 4，见上面第 2 项那张格），这是设备的性质而不是代码的保证，换成别的附件格式
+时以渲染器那一次为准。回落这件事只有一个作用域，就是会话：`atreeviewer/render/renderer.py:_probe_msaa`
+（采纳探测结果，换附件格式时再采纳一次）与 `atreeviewer/render/renderer.py:_enter_msaa_fallback`（建靶被拒时进入）
 两处都走 `_note`，进 `stats()["runtime_notes"]` 与 `fidelity_notes()["runtime"]`。本节初稿为它
 另设过一条 `_note_frame` 的帧作用域读数，实现里没有这一条，本节按实现改写。这不是省事而是这两
-条路本来就不该分作用域：回落是一次向的，同一趟会话里不会因为换了附件格式就重新武装（
-`_probe_msaa` 只在构造期跑，`_enter_msaa_fallback` 跑完就把采样数钉在 1），所以"这台设备这一轮
-给不了 4x"是一句对整个会话都成立的话，正合 10.71 对会话清单的要求；反过来把它写成帧作用域，则
-下一帧这句话照样成立，那一栏便只是在逐帧重复自己。两处用的是同一句话面，`_note` 去重，所以
-`runtime_notes` 里只出现一条。本节对这条的全部验收目标就一句话：读者不改
+条路本来就不该分作用域：回落是一次向的。`_probe_msaa` 并不只在构造期跑 -- 换附件格式时
+`atreeviewer/render/renderer.py:set_target_format` 会再探一次 -- 但那道
+`self._msaa_requested > 1 and self._msaa_samples >= self._msaa_requested` 的门槛让已经落到 1 的会话
+不再重新武装，加上 `_enter_msaa_fallback` 跑完就把采样数钉在 1，所以"这台设备这一轮
+给不了 4x"仍然是一句对整个会话都成立的话，正合 10.71 对会话清单的要求；反过来把它写成帧作用域，则
+下一帧这句话照样成立，那一栏便只是在逐帧重复自己。两处写的确实是同一句话面，但只靠 `_note` 的整串
+去重还不够保证"只出现一条"：真正的原因是这两条路在同一趟会话里互斥 -- 探测当场拒绝就只有
+`_probe_msaa` 那一句，探测授予而建靶被拒就只有 `_enter_msaa_fallback` 那一句，一次回落只会走到其中一条。本节对这条的全部验收目标就一句话：读者不改
 一行代码，要能区分"开了没生效"和"真的生效了"。
 
 **两个 pass 的分工由一条硬约束决定：深度不能 resolve。** WebGPU 的 `resolve_target` 只挂
@@ -7515,8 +7524,9 @@ step 回 `(0.5, 0.5)`、以逐片元位置调用），`test_the_pure_background_
 拒绝的那种形状。任何让"折叠"冒充"不需要锚定"的写法都算违约。
 
 **叶片 alpha cutout 本轮不做抗锯齿，这是已知缺口，不是已经解决的问题。** 所有 `discard`
-原样保留 -- `atreeviewer/render/shaders/highlight.wgsl` 里那一处，以及 mesh 与 voxel 两条
-着色器经由 `atreeviewer/render/shaders/common.wgsl:shade_fragment` 的 `clipped` 标志走到
+原样保留 -- 树上现在一共 6 处：`atreeviewer/render/shaders/highlight.wgsl` 一处、
+`atreeviewer/render/shaders/debug.wgsl` 一处、`atreeviewer/render/shaders/voxel_resolve.wgsl` 两处，
+以及 mesh 与 voxel 两条着色器经由 `atreeviewer/render/shaders/common.wgsl:shade_fragment` 的 `clipped` 标志走到
 的那些处；`alpha_to_coverage_enabled` 在三处管线定义上恒为 `False`
 （`atreeviewer/render/renderer.py`、`atreeviewer/render/voxel_compute.py`、
 `atreeviewer/render/debug_overlay.py` 各一处）。原因不是没来得及，而是这条路在 WebGPU 里
@@ -7542,8 +7552,10 @@ clip 改写成 A2C（要一并解决 compute resolve 那侧没有覆盖掩码可
 意跳变。
 
 字节账如下。颜色那一张是精确的：`rgba8unorm` 每采样 4 字节，4 采样即每像素 16 字节。深度
-那一张是估算：`depth24plus` 只承诺"至少 24 位"，驱动怎么排布 wgpu-py 不报，这里按每采样
-4 字节估，模板平面没有计入，所以每张多采样靶统一按每像素 16 字节读。
+那一张是估算：本节用的是 `depth24plus-stencil8`，它是一个把深度与模板打包在一起的格式而不是两张
+平面，所以按每采样 4 字节读时模板位已经在那 4 字节里，不是漏了一项；估的是驱动到底怎么排布
+（`depth24plus` 只承诺"至少 24 位"，wgpu-py 不报实际步长），所以每张多采样靶统一按每像素
+16 字节读。
 
 **口径在此按实现改写，本节初稿把新增算小了。** 初稿记的是"4x 两张减去 1x 两张"，理由是单采样
 那对靶今天已经存在；但 MSAA 之后单采样那对一张都没有少下来 --
@@ -7560,7 +7572,8 @@ clip 改写成 A2C（要一并解决 compute resolve 那侧没有覆盖掩码可
 `resize()` 的尺寸各自留一对，那张缓存以尺寸元组为键、上限 4 条、命中即提升为最近使用（
 `atreeviewer/render/renderer.py:_touch`），再加主尺寸那一对，所以一个会话里同时活着的 4x 对最
 多是 **5 对**。同形的 `atreeviewer/render/renderer.py:_depth_view_for` 是单采样深度靶，MSAA
-之前就在，不计入本节这笔账。按 1920x1080 给上界就是 5 × 66355200 = 331776000 B = 316.41 MiB。
+之前就在，不计入本节这笔账。按 1920x1080 给上界就是 5 × 66355200 = 331776000 B = 316.41 MiB；
+1280x800 那一档同样按 5 对是 5 × 32768000 = 163840000 B = 156.25 MiB。
 这个数要读成严格上界而不是常见读数：缓存里 5 条键是 5 个**互不相同**的尺寸，真实拖拽里中间的
 那些档都比最终档小，能同时凑出五个 1920x1080 的只有反复在几个同尺寸外部靶之间切换这种用法。
 稳态（单一尺寸、不拖拽）读上一表的 63.28 MiB。
@@ -7595,29 +7608,36 @@ Python 3.11.9、wgpu-py 0.33.0、
    10.96 为模板去重量到的事实同源：`depth24plus-stencil8` 在这台设备上不需要 feature，本轮
    的 4x 采样也不需要，所以这次改动不必改动整个应用的 feature 策略 -- 那正是 10.96 当年拒绝
    走那条路的理由。
-2. **本机只有 1 与 4 两档。** 以 1920x1080 建纹理，实测四种格式在采样数 1/2/4/8/16 上的结
-   果：`rgba8unorm`、`bgra8unorm`、`depth24plus-stencil8`、`depth32float` 在 1 与 4 上全部
-   成功，在 2、8、16 上全部失败，报
-   `GPUValidationError: ... Sample count N is not supported by format X on this device`，
-   12 个失败格（4 格式 × 3 档）无一例外。所以"固定请求 4"不是保守，而是这台设备上唯一存在
-   的多采样档；任何比 4 更高的取值在这台机器上只会走回落分支。这也解释
+2. **本机只有 1 与 4 两档，而且这一格与纹理尺寸无关。** 按 8 种格式 × 5 档采样数在 1920x1080 与
+   1280x800 各建一遍纹理，两档尺寸的判定逐格相同：`rgba8unorm`、`bgra8unorm`、`rgba16float`、
+   `rg16float`、`depth24plus-stencil8`、`depth32float`、`depth24plus` 七种都只接受 1 与 4，在 2、8、16
+   上全部 `GPUValidationError`（合计 14 格成功、21 格失败）；第八种 `depth32float-stencil8` **一格都不
+   给**，连 1x 都拒。本节用的正是七种里那两种（`rgba8unorm` 与 `depth24plus-stencil8`），而探测建靶只用
+   4x4（`atreeviewer/render/device.py:msaa_sample_count`），采样数档位与尺寸无关这条就是那次简化成立
+   的前提。所以"固定请求 4"不是保守，而是这台设备上唯一存在的多采样档；任何比 4 更高的取值在这台机器
+   上只会走回落分支。这也解释
    `atreeviewer/render/device.py:msaa_sample_count` 为什么返回一个数而不是布尔：规范只保证
    1 与 4 常在，更高档位是设备的恩惠，不能写成契约的一项。
 3. **4x 颜色 + resolve 进单采样 view + 4x 深度这一组合被接受。** 同样的靶与同样的附件形状
    走一次 `begin_render_pass` 不报错，这正是本节裁定要用的那一种。
-4. **混合采样数没有被 wgpu-py 拦住，但这条不许用。** 单采样颜色附件配 4x 深度附件的
-   `begin_render_pass` 在探针里没有抛。记在这里是为了给它划界：WebGPU 要求同一次 pass 里所
-   有附件采样数相同，而探针只走到 `begin_render_pass`，没有提交、没有绘制、没有回读，所以它
-   证明不了这台设备允许混搭。本节的实现一律按"同一 pass 内所有附件同采样数"落，任何一处混
-   搭都算违约。
-5. **建靶的 CPU 侧墙钟（探针口径，不是渲染器口径）。** "建一张 4x 颜色 + 建一张 4x 深度"一
-   轮中位 8.47 ms（40 次，最小 7.92、最大 13.18）；同样形状的 1x 一对中位 0.389 ms（40 次，
-   最小 0.277、最大 1.738）。也就是说 resize 拖拽时每档新尺寸的建靶在 CPU 侧多约 8 ms 量级。
-   这只量 `create_texture` 调用的墙钟，不含 GPU 侧的实际分配，也不含渲染器在
-   `_ensure_targets` 之外做的任何一件事，所以它是"拖拽会连续重建"这句话的数量级，不是帧成本。
-6. **多一次 pass 记录的开销（同样是探针口径）。** 空 pass 的 `begin_render_pass`：4x 带
-   resolve 中位 0.0569 ms，1x 中位 0.0481 ms（各 40 次，散布见上一条的同一轮）。差值是
-   "多开一次 pass、多挂一个 resolve"的记录成本，不是绘制成本。
+4. **混合采样数在提交那一步被拦住。** 单采样颜色附件配 4x 深度附件：`begin_render_pass` 与
+   `end` 都不抛，`queue.submit` 抛 `GPUValidationError`（两组成对靶各跑一次，结论相同）。本节初稿
+   只走到 `begin_render_pass` 就写下"没有被拦住"，那是把探针的边界当成了设备的边界 -- 拦是拦了，只是
+   拦在提交，代价是整帧而不是这一行。实现仍按"同一 pass 内所有附件同采样数"落，任何一处混搭都算违约，
+   只是违约的表现形式现在写清楚了。
+5. **建靶的 CPU 侧墙钟（探针口径，不是渲染器口径）。** "建一张 4x 颜色 + 建一张 4x 深度"这一对，在
+   1920x1080 中位 0.196 ms（40 次，最小 0.164、最大 0.355），同尺寸同形状的 1x 一对中位 0.179 ms
+   （最小 0.155、最大 0.302）；1280x800 那一对是 0.222 对 0.201 ms。也就是说 4x 的建靶比 1x 贵一成
+   左右，**不是本节初稿写的 21.8 倍** -- 那两个数（8.47 与 0.389 ms）出自本节早期一次探针，脚本如今不在
+   `cache/` 里（树内也从来没有可查的出处），本轮用同样形状的探针复量不出那个倍数，初稿的"拖拽时每档多约
+   8 ms 量级"就此作废。这仍然只量
+   `create_texture` 调用的墙钟，不含 GPU 侧的实际分配，也不含渲染器在 `_ensure_targets` 之外做的任何
+   一件事，所以它是"拖拽会连续重建"这句话的数量级，不是帧成本。
+6. **多一次 pass 记录的开销（同样是探针口径）。** 空 pass 的 `begin_render_pass` 到 `end`：1280x800
+   上 4x 带 resolve 中位 0.0316 ms，1x 中位 0.0307 ms（各 200 次，散布 0.0240-0.0603 与
+   0.0258-39.6874 -- 后者那个 39.7 ms 是这一轮第一次迭代上的驱动抖动，取中位就是为了让它不进入结论）。
+   差值不到一成，是"多开一次 pass、多挂一个 resolve"的记录成本，不是绘制成本；初稿的 0.0569 与
+   0.0481 ms 同样出自那支早期探针，此处按复量替换。
 
 **实现波次补记（渲染器口径）。** 上面六条写下时渲染器还没有多采样纹理，下面这几条是渲染器真的
 按本节跑起来之后读到的，来源是实现波次的作业记录（提交 `97afe0c`、`85af028`、`a8c449a`、
@@ -7665,27 +7685,76 @@ Python 3.11.9、wgpu-py 0.33.0、
 孤立标记而正文里没有它说的是什么，等于把没量过的事藏进脚注。`README.md:742` 对同一件事用的是直陈句
 （"真实窗口的每秒帧数仍然没有读过"，并把读者指回本条补记第 12 条），不带标记；本节不自欺为"已经量过"。
 这一处是全节剩下的唯一空处 -- 初稿列的三个占位里帧时间与回读两个已由补记第 12 条
-填实，像素基线那个由下面那一节按 10.90 的门禁录掉了。
+填实，像素基线那一处按下面那一节实测的结论收口 -- 本节不改这五帧里的任何一帧，所以没有可录的东西。
 
-**默认开启意味着像素基线会漂，重录按 10.90 的门禁在合并阶段做了。** 本节改变像素，而且是全画面
-范围内改变 -- 这与 10.96 恰好相反，那一节的开关默认关闭、关闭那一帧逐位等于从未触发的帧。按 10.90
-为重录立的那道门禁，`--record` 要负责人点名授权；本轮交付范围里"像素基线全部重冻并补上边缘改善的
-新断言"就是那句点名，所以重录在合并阶段做了，条件如下。**没有点名的波次依旧不能顺手 `--record`
-把它变绿。**
+**本节初稿写的"重录已在合并阶段做了"不成立，按今天的实测改写，并把抄来的那组数字作废。** 树上
+`tools/pixel_baseline/` 仍是 5 张 PNG，最后一次改动它们的是 `5d81117`（2026-12-20，"re-record the
+pixel baseline from the shipped format 5 bake"），比本节第一笔 MSAA 提交 `2b4e902` 早三天。本仓库的重录
+入口是 `tools/visual_acceptance.py --update-baseline`（没有 `tools/pixel_baseline.py` 这个模块，也没有
+`--record` 这个动词），本轮没有跑过它；初稿那段"15 个归档、合并后单个存档指纹
+`4959440404249461095`、逐字节 sha256 覆盖 11 个条目 2 752 512 字节"在任何在树文件里都查不到出处，
+是从一次没有合并进 main 的旁支记录里抄进来的，整段作废，包括它列的录制条件。
 
-`tools/pixel_baseline.py --record` 重录了 15 个归档，合并后的存档指纹从三个档位值（tier1
-`2851161677891729809`、tier2 `8423055409934634726`、tier3 `2742914064498764950`）换成单个
-**`4959440404249461095`**。录制条件：视口 1280x800、本机 `devicePixelRatio` 1.75、真实窗口像素
-2240x1400、相机恒等姿势、MSAA 4x 生效、wgpu-py 0.33.0、Python 3.11.9、设备
-`NVIDIA GeForce RTX 4070 SUPER (DiscreteGPU) via Vulkan`（驱动串 `621.47`）、`selection.path` 为
-`wgpu global default`、`--quick` 档不读资产、场景为 `synthetic_atree`（481 节点 / 201 498 顶点 /
-78 材质 / 13 层 / 33 759 体素）。逐字节 sha256 只覆盖 11 个条目共 2 752 512 字节，另外 4 个条目由
-`tools/pixel_baseline/_scene.py` 生成（2 400 000 字节）。录完之后
-`atreeviewer/render/renderer.py` 与 `atreeviewer/render/device.py` 相对录制基线一字未动，录制点
-因此就是生效点。
+**归因要靠同一棵树上的两臂对照，不是靠"跟存档差不多"。** 上一段那种"归档没动所以不用重录"的写法站不住，
+本节按实测改写。仪表是 `cache/ab_arm.py`：同一份 main 工作树、同一台可见桌面、同一趟验收，唯一区别是
+1x 那一臂把渲染器 import 的那个设备探针换掉（`atreeviewer/render/renderer.py:1186` 的
+`msaa_sample_count`），于是它落到本节本来就有的回落形状。两臂各自先建一个探针渲染器并把读到的数字打进
+stdout：4x 臂 `{"arm": "msaa", "achieved_samples": 4, "requested": 4, "fallback": ""}`，1x 臂
+`{"arm": "single", "achieved_samples": 1, "requested": 4, "fallback": "device refused 4x samples (no note recorded)"}`。
+1x 臂因此多红两条 `12 gate R0/R64 disclosed no substitution`，明细是
+`substitutions {'runtime': ['msaa unavailable: device refused 4x samples (no note recorded), rendering at 1x']}` --
+这既证明对照确实换了渲染路径，也是裁定 7 那句"回落不沉默"在验收里被看见的样子。
+两臂的 PNG 再用验收自己的度量（`compare_images`，HUD 帧时间行按同一规则遮罩）对打：
 
-**重录之后仍然绿的那一条，才是本节想要的东西。** 15 个归档重录成 4x 的样子，只说明新基线自洽；
-说明 4x 真的做对了的，是 `test_diagonal_edge_beats_the_single_sample_baseline`。这条判据在 320x240
+| 归档帧 | 4x 对 1x | 说明 |
+| --- | --- | --- |
+| `01_empty_viewport` | mean_abs 0.0000，moved 0 px，max_abs 0 | 2 767 374 px 里没有一个字节变 |
+| `02_viewport_after_load` | mean_abs 0.0000，moved 0 px，max_abs 0 | 1 740 243 px 同上 |
+| `02_hierarchy_outliner` | mean_abs 0.0000，moved 0 px，max_abs 0 | 面板，没有三维几何 |
+| `03_selection_single_viewport` | mean_abs 0.0712，moved **1 529 px**（0.0879%），max_abs 91 | 选中的节点被画上画面，才有真的三角形轮廓 |
+| `09_material_editor` | mean_abs 0.0000，moved 0 px，max_abs 0 | 面板 |
+
+顺带把上一稿自己写错的一处改掉：那两张视口帧与存档**不是**逐位相同。存档对 4x 实况是
+`01` mean_abs 0.0002 / worst channel 2 / `bytes_equal False`，`02_viewport_after_load` 0.0001 / worst channel 2，
+打印成 0.000 是四舍五入的结果。真正为零的是**两臂之间**，这才是"MSAA 在这两帧没动像素"的证据。
+10.96 在同两帧上写的是"逐位相等 -- mean_abs 0.000、worst channel 1"，那个措辞本来就自相矛盾（worst channel
+1 已经说明有一个通道差动过），它记的是当时那趟的读数。今天这两帧的存档残差从 1 走到 2，而两臂之间是 0，
+所以这一两个 LSB 是这台机器上的运行间噪声，不是任何一笔代码改动 -- 按 10.31，这组数字的适用条件是
+同机、同后端、同一次会话内的两臂。
+
+**为什么这两帧不动，理由要说对。** 不是因为离屏读回绕开了多采样：`renderer.py:2707` 的
+`resolve_target` 就是调用方递进来的那个 view，而 `atreeviewer/ui/viewport_tab.py:1316` 与 `:2404`
+每帧从 `read_pixels` 取位图来画，所以验收 PNG 里的像素确实是 4x 解析之后的那一帧。不动的原因是场景：
+那两帧的视口由 compute 体素解析与叶子 alpha 剪切构成，解析那一步把 `@builtin(position)` 截断成每像素
+一格、覆盖判断是二值的，两者按本节的裁定都留在多采样之外，画面里也没有需要 4x 的几何轮廓。`03` 那一帧
+把选中节点单独作为一对 draw 画上画面，轮廓出现了，1 529 个像素就越过了 span 32 的门。几何边该不该被
+4x 改变，仍由 `test_diagonal_edge_beats_the_single_sample_baseline` 在合成斜面上守着，不靠这五帧。
+
+**像素门在 main 上确实是红的：三条，而且两臂对照能算出 MSAA 只占其中多大。** 同一趟 4x 运行里
+`02_hierarchy_outliner` mean_abs 0.5726（moved region 4 484 px 占 780x154 的 3.7%）、
+`03_selection_single_viewport` 3.2956（81 339 px 占 501x413 的 39.3%）、`09_material_editor` 0.7557
+（3 964 px 占 233x676 的 2.5%），汇总判 exit 7。1x 臂对同样这份存档读出 0.5726 / 3.2978 / 0.7557，
+moved 分别还是 4 484 与 3 964，只有 `03` 是 80 611。也就是说那三帧的红里，MSAA 的份额是 `03` 的
+1 529 px 对 81 339 px（1.9%）与另两帧的 0 px。把时序摆开还能更彻底：`cache/_va_pre.log`、
+`cache/_va_merge.log`、`cache/_va_desktop.log`（今天 04:39 到 04:52，分别来自 `_pre_feature` 那棵
+MSAA 之前的树与合并后的树）读到的就是 0.573 / 3.298 / 0.756，而存档 `5d81117` 是 12-20 23:42，比
+`b14de0f`（06:03）、`c04db67`（07:13）、本节第一笔 `2b4e902`（07:50）都早。**这三条漂移早于本节，也早于
+10.96 与 10.97 那两笔着色改动，它们是存档过期，不是谁的像素回归**：10.96 当时下的判词就是"存档过期是
+既有状况，另案处理"，本节既没有替它重录，也没有替它放宽容差。
+
+**"像素基线全部重冻"这句点名现在确实有了对象，但它要重录的东西不归本节。** `03` 那一帧在 4x 下确实变了
+1 529 px，所以按字面执行点名不是无事可做。问题是子集里另外那 ~8 万 px 的既有过期会跟着一起被写进本节的
+基线，而 10.90 为 `--update-baseline` 立的门禁要的是点名同时说清这些漂移归谁。本节因此把这一格停在负责人
+手上，不顺手把它变绿。旁证一条：今天有一只 dev7 的臂跑过 `--update-baseline` 并回报"五张全部重录、新合并
+指纹 17 212 128 296 832 390 979、提交 `6e9104f`"，本仓库里查不到这个提交（`git cat-file -t 6e9104f` 报
+not a valid object），五张 PNG 与 441 行 `tools/visual_acceptance.py` 的改动至今只停在该 worktree 的未提交
+状态；而它给出的机制（"归档帧走 `readback_target_info` 的 host=None 非多采样分支"）在树上没有这个名字，
+上面那张两臂表也直接反掉它。**那份产物不是本节的基线，不能照搬。** 那三条要重录，得另有一次点名并且写清
+它们归 10.96 与 10.97 之前的过期，否则一次 `--update-baseline` 会把别人的画面改动一起抹进基线，正是 10.90
+立门禁要挡的事。**没有点名的波次依旧不能顺手重录把它变绿。**
+
+**说明 4x 真的做对了的那一条，本来就不靠归档。** 归档自洽只说明基线跟着画面走，不管画面被谁改过；
+说明 4x 真的生效的，是 `test_diagonal_edge_beats_the_single_sample_baseline`。这条判据在 320x240
 的画面上取每一行第 40 到第 279 列那段水平像素串（`EDGE_SPAN = (40, 280)`，落在边框之内，免得把目标
 自身的边界当成形状边缘），对 4x 帧与强制 1x 帧各算一遍台阶统计。本机实测：强制 1x 读出
 `peak=169.7 max_step=169.7 hard_rows=47 row_step_sum=7974.3 intermediate=0`，4x 读出
@@ -7697,8 +7766,9 @@ Python 3.11.9、wgpu-py 0.33.0、
 "平均改善了多少个百分点"这类额度，比的是台阶幅度和半色调在不在，而不是像素平均挪动量 -- 只数台阶条数
 会朝两个方向出错，一条变浅的边反而会让更多行带上过渡。参照帧另有 `FROZEN_SINGLE_SAMPLE_EDGE`
 （`tests/test_render_msaa.py:126`）钉住：`hard_rows` 容 ±4、`intermediate` 必须为 0、`max_step` 容
-±8.0，所以基线自身漂移会先被抓住，不会被误读成"4x 变好了"。
-判据绿、基线也绿，两件事合起来才把"抗锯齿生效"与"基线被顺手抹平"区分开。
+±8.0，所以参照帧自身漂移会先被抓住，不会被误读成"4x 变好了"。这一条与上面那两组数是同一件事的两半：
+判据在合成斜面上证明 4x 确实改变了台阶，两臂对照在验收场景上量出这种改变落到哪几帧、有多少像素 --
+少了前半，"基线没动"可能只是没生效；少了后半，"判据绿了"就得靠一次重录来解释。
 
 **字符串这一笔本节初稿记反了，按重跑的读数改写。** 初稿写的是"本节一个对外可见的新字符串都没有
 加 -- 没有开关，就没有开关该说的话 -- 所以 `tools/outward_freeze.json` 的条目数与指纹不变，也
