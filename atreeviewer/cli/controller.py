@@ -3801,9 +3801,13 @@ class HeadlessController(object):
             self._device_report = dict(device_module.describe())
         except Exception:
             self._device_report = {}
-        fmt = str(self._device_report.get("preferred_canvas_format", "rgba8unorm"))
-        if fmt.endswith("-srgb"):
-            fmt = "rgba8unorm"
+        # The offscreen door owns no canvas, so the target format is the renderer's
+        # own offscreen constant; the window path hands its canvas format to
+        # ``attach_target`` separately. The read here used to ask ``describe()`` for a
+        # ``preferred_canvas_format`` key it never produced (the key set is fixed in
+        # device.py), so it was a permanent fall-through to the literal. The srgb guard
+        # below it died with the read: ``OFFSCREEN_FORMAT`` is non-srgb by definition.
+        fmt = str(renderer_module.OFFSCREEN_FORMAT)
         self._pixel_format = fmt
         return renderer_module.ViewerRenderer(device, fmt, width, height)
 
@@ -4572,13 +4576,13 @@ class HeadlessController(object):
             # MSAA is a fixed request (``render/device.MSAA_SAMPLES``), not a setting, so
             # the reply has to state the outcome, and it states it from two lanes a reader
             # can attribute. The first three keys are the renderer's own measurements, read
-            # from the same report as ``sample_format`` above: a session with no renderer,
-            # or one that predates the probe, answers null, never a zero (contract 9.5).
-            # The last two come from the device report the renderer was built against and
-            # answer even while the renderer lane is silent: ``device_msaa_samples`` is what
-            # this GPU's texture probe accepted, and ``msaa_note`` is the refusal sentence --
-            # the empty string means the probe granted 4x, and only ``null`` means nobody
-            # looked, which is why the two cannot be merged into one key.
+            # from the same report as ``sample_format`` above. The last two come from the
+            # device report, and both lanes share one precondition: ``_device_report`` is
+            # filled only inside ``_create_renderer``, so an injected or stub renderer -- or
+            # no renderer at all -- leaves all five keys null (measured on a fresh
+            # stub session, every one reads None). Null therefore means "nobody looked",
+            # which is why ``msaa_note`` cannot be merged with ``msaa_fallback``: the
+            # empty note is the probe's own grant of 4x, a null note is no probe.
             "msaa_requested": stats.get("msaa_requested"),
             "msaa_samples": stats.get("msaa_samples"),
             "msaa_fallback": stats.get("msaa_fallback"),

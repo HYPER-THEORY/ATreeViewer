@@ -382,6 +382,37 @@ _MSAA_PROBE_LIMIT = 16
 _last_msaa: Dict[str, Any] = {}
 
 
+def last_msaa_note() -> str:
+    """The refusal sentence of the most recent :func:`msaa_sample_count` call, ``""`` on grant.
+
+    The public door to ``_last_msaa``, the same shape as :func:`last_selection` for the
+    adapter route: ``msaa_sample_count`` is frozen to answer only an ``int``, so the probe
+    note reaches its other consumer -- the renderer's ``stats()["msaa_fallback"]`` -- only
+    through here. A renderer that re-worded the refusal itself would report a second,
+    slightly different sentence for one measurement.
+    """
+    return str(_last_msaa.get("note", ""))
+
+
+def _exception_line(exc: BaseException) -> str:
+    """``"TypeError: message"`` for ``exc``, taken apart defensively.
+
+    :func:`msaa_sample_count` promises never to raise, and formatting an exception is not
+    a safe operation: ``str(exc)`` runs raiser-owned code, and a fabricated exception with
+    a throwing ``__str__`` escaped the probe through exactly this interpolation until a
+    crafted case was run against it.
+    """
+    try:
+        name = type(exc).__name__
+    except Exception:  # pragma: no cover - pathological metaclass
+        name = "Exception"
+    try:
+        text = str(exc).strip()[:200]
+    except Exception:
+        text = "<unprintable>"
+    return "%s: %s" % (name, text) if text else name
+
+
 def msaa_sample_count(
     adapter: Any = None,
     device: Any = None,
@@ -407,14 +438,20 @@ def msaa_sample_count(
     from "never asked".
     """
     if device is None:
+        # Only the device is fetched here. ``get_device()`` also returns an adapter, but
+        # storing it over the caller's used to key the probe on the cached default's GPU
+        # even when a different card was named in (measured: any adapter argument still
+        # probed the global device, and the cache entry claimed the wrong card). The
+        # ``adapter is None`` branch below already resolves the device's own adapter.
         try:
-            adapter, device, _queue = get_device()
+            _cached_adapter, device, _queue = get_device()
+            if adapter is None:
+                adapter = _cached_adapter
         except Exception as exc:  # a machine with no device also has no 4x
             _last_msaa.clear()
             _last_msaa.update({
                 "samples": 1,
-                "note": "no device to probe: %s: %s"
-                        % (type(exc).__name__, str(exc).strip()[:200]),
+                "note": "no device to probe: %s" % _exception_line(exc),
             })
             return 1
     if adapter is None:
@@ -442,13 +479,25 @@ def msaa_sample_count(
             )
         except Exception as exc:
             samples = 1
-            note = ("%s at sample_count=%d was refused: %s: %s"
-                    % (fmt, MSAA_SAMPLES, type(exc).__name__, str(exc).strip()[:200]))
+            # ``_exception_line`` rather than an inline ``str(exc)``: a refusal whose
+            # ``__str__`` throws would otherwise raise out of the ``except`` handler and
+            # break the never-raises promise at its most ironic moment (the device said
+            # no, and formatting the no is what escapes).
+            note = "%s at sample_count=%d was refused: %s" % (
+                fmt, MSAA_SAMPLES, _exception_line(exc))
         finally:
             if texture is not None:
                 release = getattr(texture, "_release", None)
                 if callable(release):
-                    release()
+                    # ``_release`` runs on the ``finally`` path, so an unguarded raise here
+                    # escapes even when the create succeeded: a real device whose backing
+                    # store is already gone throws RuntimeError from ``_release`` (measured
+                    # with a fake that raises), and the probe would propagate it. Best-effort
+                    # release only; the promise is that nothing leaves this function.
+                    try:
+                        release()
+                    except Exception:
+                        pass
         if texture is None and not note:
             # A create that returned nothing is a refusal a conformant device cannot
             # perform, but fake devices exist in this project's tests, and the absence
@@ -477,7 +526,30 @@ def limit(device: Any, name: str, default: int = 0) -> int:
 
 def describe() -> Dict[str, Any]:
     """Return a JSON-friendly capability summary for the CLI ``stats`` command."""
-    adapter, device, queue = get_device()
+    try:
+        adapter, device, queue = get_device()
+    except Exception:
+        # Contract 9.5 with 10.98: an unmeasured answer is None, never a number that
+        # reads like one. Without this guard ``describe()`` propagated the RuntimeError
+        # (measured red in the MSAA acceptance suite) and a status line had no report
+        # at all -- the three msaa lanes above have to stay distinguishable from a
+        # driver that refused multisampling, so the whole summary answers unmeasured,
+        # and the limits dict stays a dict because callers index it unconditionally.
+        return {
+            "summary": None,
+            "selection": {},
+            "backend": None,
+            "device": None,
+            "vendor": None,
+            "description": None,
+            "adapter_type": None,
+            "features": None,
+            "requested_features": None,
+            "msaa_requested": None,
+            "msaa_samples": None,
+            "msaa_note": None,
+            "limits": {},
+        }
     limits = device.limits
     if isinstance(limits, dict):
         lim = dict(limits)
@@ -506,9 +578,8 @@ def describe() -> Dict[str, Any]:
     # facts, which is why they sit beside ``selection`` (which card, and how we got it)
     # rather than inside it -- ``selection`` is reset on every ``pick_adapter`` call and
     # only ever records the route, while this probe result belongs to the cached device.
-    # If a future caller reaches this point without a device the keys answer None, never
-    # 0, under the same discipline as the limits below: 1x and "unmeasured" are different
-    # statements. Today ``get_device`` raises first, so the value is always 4 or 1 here.
+    # The no-device case never reaches here: it answers from the guard above, where all
+    # three lanes are None.
     msaa_samples = msaa_sample_count(adapter=adapter, device=device)
     # A limit the runtime does not report becomes None, never a zero, so callers
     # cannot read "no index buffer allowed" out of wgpu-py simply omitting the
@@ -529,7 +600,7 @@ def describe() -> Dict[str, Any]:
         "requested_features": sorted(str(f) for f in device.features),
         "msaa_requested": MSAA_SAMPLES,
         "msaa_samples": msaa_samples,
-        "msaa_note": str(_last_msaa.get("note", "")),
+        "msaa_note": last_msaa_note(),
         "limits": {k: kebab.get(k.replace("_", "-")) for k in interesting},
     }
 
