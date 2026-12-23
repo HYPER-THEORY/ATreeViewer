@@ -2,7 +2,7 @@
 
 ``atreeviewer.core`` is owned by another branch and is not merged yet, so this
 module is the only place where render is allowed to describe core types. It
-holds two things:
+holds three things:
 
 1. ``TYPE_CHECKING`` only references to the real core classes. Nothing here is
    imported at runtime, so ``atreeviewer.render`` never depends on core being
@@ -10,6 +10,10 @@ holds two things:
 2. Dataclasses that replicate contract section 3 field-for-field, plus small
    builders (tetrahedron, cube mesh, brick voxel representation) used by
    ``tests/test_render_channels.py`` and by any future offline benchmark.
+3. :class:`MsaaProbeDevice`, a forwarding device that writes down the sample
+   count of every texture, pipeline and render pass it passes through, which is
+   how the 4x multisample contract is asserted from descriptors instead of from
+   pixels (see its docstring for the record fields).
 
 The field lists are asserted to match in ``tests/test_render_channels.py`` so a
 drift between this stub and the contract fails loudly instead of silently
@@ -19,7 +23,7 @@ producing a renderer that only works against fake input.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -908,3 +912,340 @@ class FakeViewerRenderer:
             "selection_highlight": self.selection_highlight_state(),
             "debug_selection": self.debug_selection(),
         }
+
+
+# ---------------------------------------------------------------------------
+# Multisample recording device (the MSAA assertion surface)
+# ---------------------------------------------------------------------------
+
+
+class MsaaProbeDevice:
+    """A device forwarder that writes down the multisample shape of a frame.
+
+    The renderer gets its 4x antialiasing out of three descriptors that have to
+    agree: a ``sample_count=4`` color texture, a render pass whose color
+    attachment is that texture and whose ``resolve_target`` is the single sampled
+    view the caller can read, and pipelines whose ``multisample.count`` matches the
+    attachment. wgpu does validate all three, but only at ``encoder.finish()``, only
+    for the one mismatch it stops at, and never for the case that is legal yet
+    pointless -- a 4x attachment with no resolve target renders into a texture
+    nothing can read. So the contract needs a witness that sees the descriptors
+    themselves, which is this class: every call is forwarded to a real device
+    untouched, and every descriptor is recorded.
+
+    Install it as the *constructor* device -- ``ViewerRenderer(MsaaProbeDevice(device),
+    ...)`` -- for the same reason ``tests/test_render_selection_highlight.py``
+    installs ``_SpyDevice`` there: ``_build_pipelines`` runs inside
+    ``ViewerRenderer.__init__``, so a probe swapped in afterwards never sees the
+    geometry pipelines. Everything not named below is forwarded, so ``device.queue``,
+    ``device.features`` and ``device.limits`` stay the real ones.
+
+    Records are plain dicts, in creation order, under these names:
+
+    ``textures``
+        ``label``, ``size`` (the ``(w, h, d)`` tuple), ``format``,
+        ``sample_count``, ``usage``, ``dimension``, ``mip_level_count``.
+    ``pipelines``
+        ``label``, ``count`` (``multisample["count"]``), ``mask``,
+        ``alpha_to_coverage``, ``target_formats`` (the fragment color targets),
+        ``depth_format``.
+    ``passes``
+        ``index``, ``label``, ``colors``, ``depth``, ``pipeline_counts``,
+        ``draws``. Each ``colors`` entry is one color attachment: ``label``,
+        ``texture`` (its texture's label), ``sample_count``, ``format``, ``size``,
+        ``known``, plus ``resolve_named`` (whether the attachment dict had a
+        ``resolve_target`` key at all, which is how "explicitly no resolve" is told
+        apart from a descriptor that never mentions the field) and
+        ``resolve_target`` (the same shape, or ``None``). ``depth`` is that same
+        shape for ``depth_stencil_attachment``, or ``None`` when the pass has none.
+    ``copies``
+        ``op`` (``"to_buffer"`` or ``"to_texture"``), ``texture``,
+        ``sample_count``, and for ``"to_texture"`` also ``destination`` and
+        ``destination_sample_count``.
+
+    A view is resolved through ``GPUTextureView.texture``, which wgpu-py does
+    expose, so an attachment created by somebody else -- a rendercanvas backbuffer,
+    a fixture's own texture -- is still reported with its real sample count.
+    ``known`` is ``False`` only for an object that is not a wgpu view at all (a
+    stub a test handed in), and then ``sample_count``, ``format`` and ``size`` are
+    ``None`` rather than a guess; no consistency check is scored on such an entry.
+
+    ``errors``
+        One English sentence per inconsistency found, naming the pass index and the
+        texture labels involved. Checked as the descriptor arrives: a 4x attachment
+        without a resolve target, a resolve target that is itself multisampled or a
+        different size or format than its attachment, a view attached as both, a
+        depth attachment whose sample count or size differs from the color one, a
+        pipeline whose count differs from the pass it is bound in, and a copy that
+        names a multisampled texture or copies between differing counts.
+
+    ``strict``
+        When true the first sentence in ``errors`` also raises ``RuntimeError`` from
+        the call that produced it, which is how a test catches a regression at the
+        line that caused it instead of at the assert. It is off by default because
+        the recorder has to be able to describe a broken frame in order to report on
+        it.
+    """
+
+    def __init__(self, device: Any, strict: bool = False) -> None:
+        self._device = device
+        self.strict = bool(strict)
+        self.textures: List[Dict[str, Any]] = []
+        self.pipelines: List[Dict[str, Any]] = []
+        self.passes: List[Dict[str, Any]] = []
+        self.copies: List[Dict[str, Any]] = []
+        self.errors: List[str] = []
+
+    # -- forwarding -------------------------------------------------------
+
+    def __getattr__(self, name: str) -> Any:
+        # Only reached for names this class does not define, which is exactly the
+        # wgpu surface the renderer uses (``queue``, ``adapter``, ``features``,
+        # ``limits``, ``create_buffer``, ``create_bind_group``, ...).
+        if name == "_device":  # pragma: no cover - only before __init__ finished
+            raise AttributeError(name)
+        return getattr(self._device, name)
+
+    def _fail(self, text: str) -> None:
+        self.errors.append(text)
+        if self.strict:
+            raise RuntimeError(text)
+
+    @staticmethod
+    def _size2d(value: Any) -> Optional[Tuple[int, int]]:
+        try:
+            return (int(value[0]), int(value[1]))
+        except (TypeError, ValueError, IndexError):
+            return None
+
+    def _view_info(self, view: Any) -> Dict[str, Any]:
+        """One attachment entry for ``view``, read off the live wgpu objects."""
+        info: Dict[str, Any] = {
+            "label": str(getattr(view, "label", "") or ""),
+            "texture": "",
+            "sample_count": None,
+            "format": None,
+            "size": None,
+            "known": False,
+        }
+        texture = getattr(view, "texture", None)
+        count = getattr(texture, "sample_count", None)
+        if count is None:
+            return info
+        info["texture"] = str(getattr(texture, "label", "") or "")
+        info["sample_count"] = int(count)
+        info["format"] = str(getattr(texture, "format", "") or "")
+        info["size"] = self._size2d(getattr(view, "size", None) or getattr(texture, "size", None))
+        info["known"] = True
+        return info
+
+    # -- device calls -----------------------------------------------------
+
+    def create_texture(self, **kwargs: Any) -> Any:
+        texture = self._device.create_texture(**kwargs)
+        self.textures.append({
+            "label": str(kwargs.get("label", "") or getattr(texture, "label", "") or ""),
+            "size": tuple(kwargs.get("size") or ()) or tuple(getattr(texture, "size", ()) or ()),
+            "format": str(kwargs.get("format", "") or getattr(texture, "format", "") or ""),
+            # wgpu's own default is 1, and the renderer omits the keyword for every
+            # texture that is not the multisampled one, so "absent" must record 1.
+            "sample_count": int(getattr(texture, "sample_count", None)
+                                 or kwargs.get("sample_count", 1) or 1),
+            "usage": int(getattr(texture, "usage", 0) or kwargs.get("usage", 0) or 0),
+            "dimension": str(kwargs.get("dimension", "2d") or "2d"),
+            "mip_level_count": int(kwargs.get("mip_level_count", 1) or 1),
+        })
+        return texture
+
+    def create_render_pipeline(self, **kwargs: Any) -> Any:
+        pipeline = self._device.create_render_pipeline(**kwargs)
+        multisample = kwargs.get("multisample") or {}
+        targets = (kwargs.get("fragment") or {}).get("targets") or []
+        self.pipelines.append({
+            "label": str(kwargs.get("label", "") or ""),
+            "count": int(multisample.get("count", 1) or 1),
+            "mask": int(multisample.get("mask", 0xFFFFFFFF) or 0xFFFFFFFF),
+            "alpha_to_coverage": bool(multisample.get("alpha_to_coverage_enabled", False)),
+            "target_formats": [str(target.get("format", "")) for target in targets
+                               if isinstance(target, dict)],
+            "depth_format": str((kwargs.get("depth_stencil") or {}).get("format", "") or ""),
+        })
+        # The pass check below names the pipeline by this record, because a bound
+        # pipeline is the one object in the frame whose count wgpu lets nobody read
+        # back afterwards.
+        try:
+            pipeline.msaa_record = self.pipelines[-1]
+        except AttributeError:  # pragma: no cover - only for a stubbed pipeline
+            pass
+        return pipeline
+
+    def create_command_encoder(self, **kwargs: Any) -> Any:
+        encoder = self._device.create_command_encoder(**kwargs)
+        real_to_buffer = encoder.copy_texture_to_buffer
+        real_to_texture = encoder.copy_texture_to_texture
+
+        def to_buffer(source, destination, copy_size):
+            self._note_copy("to_buffer", source, None)
+            return real_to_buffer(source, destination, copy_size)
+
+        def to_texture(source, destination, copy_size):
+            self._note_copy("to_texture", source, destination)
+            return real_to_texture(source, destination, copy_size)
+
+        encoder.copy_texture_to_buffer = to_buffer
+        encoder.copy_texture_to_texture = to_texture
+        real_begin = encoder.begin_render_pass
+
+        def begin_render_pass(**pass_kwargs):
+            return self._record_pass(pass_kwargs, real_begin)
+
+        encoder.begin_render_pass = begin_render_pass
+        return encoder
+
+    # -- render passes ----------------------------------------------------
+
+    def _record_pass(self, kwargs: Dict[str, Any], real_begin: Any) -> Any:
+        record: Dict[str, Any] = {
+            "index": len(self.passes),
+            "label": str(kwargs.get("label", "") or ""),
+            "colors": [],
+            "depth": None,
+            "pipeline_counts": [],
+            "draws": 0,
+        }
+        for attachment in kwargs.get("color_attachments") or ():
+            entry = self._view_info(attachment.get("view"))
+            target = attachment.get("resolve_target")
+            entry["resolve_named"] = "resolve_target" in attachment
+            entry["resolve_target"] = None if target is None else self._view_info(target)
+            record["colors"].append(entry)
+            self._check_attachment(record["index"], attachment, entry)
+        depth = kwargs.get("depth_stencil_attachment")
+        if depth:
+            record["depth"] = self._view_info(depth.get("view"))
+            self._check_depth(record)
+        self.passes.append(record)
+        handle = real_begin(**kwargs)
+        self._watch_handle(handle, record)
+        return handle
+
+    def _describe(self, info: Optional[Dict[str, Any]]) -> str:
+        if not info:
+            return "no view"
+        return "'%s' (texture '%s', %sx)" % (
+            info["label"] or "-", info["texture"] or "-", info["sample_count"])
+
+    def _check_attachment(self, index: int, attachment: Any, entry: Dict[str, Any]) -> None:
+        """One color attachment and its resolve target, as wgpu requires them."""
+        count = entry["sample_count"]
+        target = entry["resolve_target"]
+        if target is None:
+            # Legal WebGPU, useless here: a multisampled texture cannot be copied or
+            # sampled, so a frame that ends in one is a frame nobody can see.
+            if entry["known"] and count and count > 1:
+                self._fail("pass %d: the color attachment %s has no resolve target, so "
+                           "its pixels cannot be read back" % (index, self._describe(entry)))
+            return
+        if attachment.get("view") is attachment.get("resolve_target"):
+            self._fail("pass %d: the color attachment and its resolve target are the same "
+                       "view %s" % (index, self._describe(entry)))
+        if target["known"] and target["sample_count"] not in (None, 1):
+            self._fail("pass %d: the resolve target %s is multisampled, and wgpu requires "
+                       "a single sampled resolve target"
+                       % (index, self._describe(target)))
+        if entry["known"] and target["known"]:
+            if entry["size"] != target["size"]:
+                self._fail("pass %d: the color attachment %s is %s while its resolve target "
+                           "%s is %s" % (index, self._describe(entry), entry["size"],
+                                          self._describe(target), target["size"]))
+            if entry["format"] != target["format"]:
+                self._fail("pass %d: the color attachment %s is %s while its resolve target "
+                           "%s is %s" % (index, self._describe(entry), entry["format"],
+                                          self._describe(target), target["format"]))
+
+    def _check_depth(self, record: Dict[str, Any]) -> None:
+        """The depth plane has to be shaped exactly like the color attachment.
+
+        Measured on this machine's wgpu: a 1x depth view behind a 4x color view
+        fails with "Attachments have differing sample counts", which is why the
+        renderer needs a multisampled depth texture and not only a color one.
+        """
+        colors = record["colors"]
+        depth = record["depth"]
+        if not colors or depth is None:
+            return
+        color = colors[0]
+        if not (color["known"] and depth["known"]):
+            return
+        if color["sample_count"] != depth["sample_count"]:
+            self._fail("pass %d: the depth attachment %s has sample count %s but the color "
+                       "attachment %s has %s" % (record["index"], self._describe(depth),
+                                                 depth["sample_count"], self._describe(color),
+                                                 color["sample_count"]))
+        if color["size"] != depth["size"]:
+            self._fail("pass %d: the depth attachment %s covers %s but the color attachment "
+                       "%s covers %s" % (record["index"], self._describe(depth),
+                                          depth["size"], self._describe(color), color["size"]))
+
+    def _watch_handle(self, handle: Any, record: Dict[str, Any]) -> None:
+        """Count the draws and check every pipeline bound inside one pass."""
+        real_set_pipeline = handle.set_pipeline
+
+        def set_pipeline(pipeline, *args, **kwargs):
+            info = getattr(pipeline, "msaa_record", None)
+            count = None if info is None else int(info["count"])
+            record["pipeline_counts"].append(count)
+            colors = record["colors"]
+            if count is not None and colors and colors[0]["sample_count"] is not None:
+                if count != colors[0]["sample_count"]:
+                    self._fail("pass %d: the pipeline '%s' is %dx but its color attachment "
+                               "%s is %dx" % (record["index"],
+                                              str(getattr(pipeline, "label", "") or "-"),
+                                              count, self._describe(colors[0]),
+                                              colors[0]["sample_count"]))
+            return real_set_pipeline(pipeline, *args, **kwargs)
+
+        handle.set_pipeline = set_pipeline
+        for name in ("draw", "draw_indexed"):
+            real_draw = getattr(handle, name)
+
+            def counted(*args, _real=real_draw, **kwargs):
+                record["draws"] += 1
+                return _real(*args, **kwargs)
+
+            setattr(handle, name, counted)
+
+    # -- copies -----------------------------------------------------------
+
+    def _texture_info(self, holder: Any) -> Dict[str, Any]:
+        texture = holder.get("texture") if isinstance(holder, dict) else \
+            getattr(holder, "texture", None)
+        count = getattr(texture, "sample_count", None)
+        return {
+            "texture": "" if texture is None else str(getattr(texture, "label", "") or ""),
+            "sample_count": None if count is None else int(count),
+        }
+
+    def _note_copy(self, op: str, source: Any, destination: Any) -> None:
+        entry = {"op": op}
+        entry.update(self._texture_info(source))
+        if destination is not None:
+            target = self._texture_info(destination)
+            entry["destination"] = target["texture"]
+            entry["destination_sample_count"] = target["sample_count"]
+        self.copies.append(entry)
+        if entry["sample_count"] and entry["sample_count"] > 1:
+            # Measured: wgpu refuses this twice over, once for the missing COPY_SRC
+            # usage and once for "Source sample count (4) and destination sample count
+            # (1) are not equal", so the readable target of a copy is always 1x.
+            self._fail("copy_texture_%s names the multisampled texture '%s' (%dx), which "
+                       "wgpu cannot copy" % (
+                           "to_buffer" if op == "to_buffer" else "to_texture",
+                           entry["texture"], entry["sample_count"]))
+        if op == "to_texture" and entry["sample_count"] is not None \
+                and entry["destination_sample_count"] is not None \
+                and entry["sample_count"] != entry["destination_sample_count"]:
+            self._fail("copy_texture_to_texture goes from '%s' (%dx) to '%s' (%dx), and wgpu "
+                       "requires equal sample counts" % (
+                           entry["texture"], entry["sample_count"], entry["destination"],
+                           entry["destination_sample_count"]))

@@ -1217,6 +1217,13 @@ class ViewportTab(QWidget):
                 continue
             tried.append(fmt)
             try:
+                # No sample count is configured here on purpose.  The canvas target
+                # stays single sampled and the renderer resolves its 4x pass into it,
+                # which is the only shape wgpu accepts for a resolve target; measured
+                # on this machine, a bitmap-present canvas hands out its "present"
+                # texture (sample_count 1, usage RENDER_ATTACHMENT|COPY_SRC) and that
+                # view works as a resolve target with exactly the usage asked for
+                # below.  rendercanvas' ``configure`` takes no sampleCount argument.
                 context.configure(device=device, format=fmt,
                                   usage="RENDER_ATTACHMENT", alpha_mode="opaque")
             except Exception as exc:
