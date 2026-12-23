@@ -2962,10 +2962,11 @@ class ViewerRenderer:
         oldest *created* texture, and a size that is being used every frame still ages
         out. Measured on the real device with 41 requests over 21 distinct extents, a
         hot extent interleaved with a stream of one-shot sizes: the FIFO order built 26
-        depth textures and 26 MSAA pairs where 21 of each is the whole working set, so
-        the size the caller kept returning to was allocated five times over. With the
-        promotion both caches stop at 21, and a 4x pair is the more expensive of the two
-        to rebuild twice.
+        depth textures and 52 multisampled ones (26 pairs) where 21 of each is the whole
+        working set, so the size the caller kept returning to was allocated five times
+        over. With the promotion both caches stop at 21 entries -- the depth cache at 21
+        textures, the MSAA cache at 21 pairs -- and a 4x pair is the more expensive of the
+        two to rebuild twice.
         """
         cache[key] = cache.pop(key)
 
