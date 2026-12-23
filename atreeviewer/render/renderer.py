@@ -1,13 +1,15 @@
-"""ViewerRenderer: the three render passes and the per frame timing.
+"""ViewerRenderer: the two render passes and the per frame timing.
 
-Passes, in order:
+Stages of the geometry pass, in order:
 
 1. background fullscreen triangle (only when enabled, depth compare always,
    depth write off)
 2. mesh representations, indexed triangles, one draw per material range
 3. voxel representations, CPU expanded boxes, same draw loop
+4. compute voxel resolve, one indirect full screen draw whose test is a depth
+   comparison against what stages 2 and 3 wrote
 
-On an MSAA frame these three run inside pass A, whose color attachment is the
+On an MSAA frame these four run inside pass A, whose color attachment is the
 multisampled texture and whose ``resolve_target`` is the single-sample view the
 caller handed in; the selection tint and the debug overlay are recorded after
 the resolve, in a single-sample pass B, so their per-pixel semantics (one tint
