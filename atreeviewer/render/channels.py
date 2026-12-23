@@ -705,6 +705,10 @@ ACCENT_RGB = (0.0, 229.0 / 255.0, 160.0 / 255.0)
 #: Text colour of an unselected label: white, per the same decision.
 LABEL_RGB = (1.0, 1.0, 1.0)
 
+#: Alpha of the selection highlight tint, display space. Paired with ``ACCENT_RGB``;
+#: ``shaders/highlight.wgsl`` repeats both numbers because WGSL has no include.
+HIGHLIGHT_ALPHA = 0.35
+
 
 def is_debug_layer(name) -> bool:
     """True when ``name`` is one of the six overlay layer names."""

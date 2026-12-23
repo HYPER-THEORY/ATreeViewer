@@ -845,3 +845,66 @@ def translate_matrix(x: float, y: float, z: float) -> np.ndarray:
     matrix[1, 3] = float(y)
     matrix[2, 3] = float(z)
     return matrix
+
+
+# ---------------------------------------------------------------------------
+# Device-free renderer double (selection highlight surface)
+# ---------------------------------------------------------------------------
+
+
+class FakeViewerRenderer:
+    """Stand-in for the ``ViewerRenderer`` selection highlight surface, no GPU.
+
+    ``render/renderer.py`` owns the real class; the UI and CLI layers keep their
+    own full doubles (``ui.facade.FakeRenderer``, ``cli._stub_renderer``). This
+    one exists because the render package is where the highlight API is defined,
+    and a device-free caller (or a render test without a GPU) needs the same
+    three methods with the same signatures and return values, plus a ``stats()``
+    whose ``"selection_highlight"`` lane has the same shape as the real one.
+    Nothing here draws; the counts stay at the zeros a renderer reports before
+    its first frame.
+    """
+
+    def __init__(self) -> None:
+        self._debug_selection: List[int] = []
+        self._selection_highlight_enabled = False
+        self._highlight_records = 0
+        self._highlight_matched = 0
+        self._highlight_skipped = 0
+
+    def set_debug_selection(self, nodes) -> None:
+        """Mirror of the real setter's coercion: keep integers, drop the rest."""
+        kept: List[int] = []
+        for value in nodes or ():
+            try:
+                kept.append(int(value))
+            except (TypeError, ValueError):
+                continue
+        self._debug_selection = kept
+
+    def debug_selection(self) -> List[int]:
+        return list(self._debug_selection)
+
+    def set_selection_highlight(self, enabled: bool) -> bool:
+        """Store the normalized bool and return the value now in effect."""
+        self._selection_highlight_enabled = bool(enabled)
+        return self._selection_highlight_enabled
+
+    def selection_highlight_enabled(self) -> bool:
+        return bool(self._selection_highlight_enabled)
+
+    def selection_highlight_state(self) -> Dict[str, Any]:
+        """The same four-key dict ``ViewerRenderer.selection_highlight_state`` returns."""
+        return {
+            "enabled": bool(self._selection_highlight_enabled),
+            "records": int(self._highlight_records),
+            "matched": int(self._highlight_matched),
+            "skipped": int(self._highlight_skipped),
+        }
+
+    def stats(self) -> Dict[str, Any]:
+        """Minimal statistics carrying the highlight lane, as the real one does."""
+        return {
+            "selection_highlight": self.selection_highlight_state(),
+            "debug_selection": self.debug_selection(),
+        }
