@@ -7217,7 +7217,9 @@ highlight / debug overlay；这份清单当前写在 `atreeviewer/render/rendere
 在 0.06 之内，背面裁剪确实把每像素压到一层。体素这一侧不成立：叠加遍按 10.96 自己的裁定把体素按 CPU 展开成盒子壳再画，一条穿过实
 心区的射线会连着撞两三片壳，同一像素因此被叠不止一层，朝不透明方向走。所以
 `test_stacked_voxel_shells_tint_at_least_once_and_never_past_the_accent` 只断言两头都成
-立的那句话 -- 中位数落在 0.35 一层处，最坏不超过主题绿本身。按像素去重的正解是给深度
+立的那句话 -- 中位数落在 0.35 一层处，最坏不超过主题绿本身。真实资产上这一层数还要更高：
+在可见桌面里点开 `Render > Render Settings` 的那个复选框、只选一个叶节点，tier D 的体素
+表示里被染到的像素中位数读到 0.70，约合两层，最坏仍然停在主题绿。按像素去重的正解是给深度
 附件一个模板平面，让一个像素每帧只被叠一次；它在这份代码里落不了地，原因是可核查的：
 帧的深度附件是 `depth24plus`，没有模板平面，而有的 `depth32float-stencil8` 是 wgpu 的
 feature-gated 格式，`ViewerRenderer` 经 `wgpu.utils.get_default_device()` 拿到的那台设
@@ -7274,10 +7276,14 @@ through geometry`，进 `atreeviewer/cli/protocol.py:COMMANDS` 的三元组表�
 里从未被触发。另外三帧相对 2026-12-20 录的存档已经漂移：`02_hierarchy_outliner`
 mean_abs 0.573、`03_selection_single_viewport` 3.298、`09_material_editor` 0.756。但
 漂移不是本改动带来的 -- 把同一套回归在改动之前那个提交 `ef6edea` 的干净工作树里重跑
-一遍，三帧的 mean_abs、shifted、worst channel 与 moved region 逐项相同。逐帧看过差异
+一遍，三帧的 mean_abs、shifted、worst channel 与 moved region 逐项相同。两轮走的都是
+可见桌面路径（`visible_desktop: true`，dpr 1.75，与这批存档录制时同一台显示器），
+`--allow-offscreen` 那条只用于调试本文件的路径给出同一组数字。逐帧看过差异
 也印证这一点：outliner 差在树上展开的节点编号不同，material editor 差在整列滑杆错位
 一行，`03_selection_single_viewport` 差在存档里那一帧根本没画体素而如今画了。三帧存档
-过期是既有状况，另案处理，本改动没有替它重录的授权；本节要钉住的是"开关关闭时本改动
+过期是既有状况，另案处理，本改动没有替它重录的授权；而 `tools/visual_acceptance.py`
+的 docstring 仍记着一次五帧全等的 proof sitting（`cache/va_proof_D`），说明存档与 main
+之间还隔了一次没人记录的改动。本节要钉住的是"开关关闭时本改动
 不动任何一个像素"，两帧全等与三帧同数漂移合起来正是它的证据。
 
 **代码侧冻结的名字与门禁。** 本节为代码侧冻结下列接口名：
