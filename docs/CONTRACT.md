@@ -7397,6 +7397,216 @@ fail、0 error、0 skip，用时 57.12 s -- 该层的门禁本是 120 s，抬到
 响后代，仍不进 QSettings；`selection_hull` 与六个 `atreeviewer/render/channels.py:DEBUG_LAYER_NAMES`
 原封不动。
 
+## 10.98 4x MSAA：几何遍画进多采样靶并 resolve 回既有单采样 view，高亮与叠加遍搬到 resolve 之后，叶缘 alpha cutout 记为已知缺口
+
+**裁定。** 主几何 -- 背景、mesh、voxel、compute resolve -- 画进一张 4 采样的颜色纹理与
+一张 4 采样的深度-模板纹理。这一次 render pass 的 color attachment 带 `resolve_target`，
+解析的目标就是今天已经在用的那一张单采样 view：离屏路径是
+`atreeviewer/render/renderer.py:_color_view`，窗口路径是 rendercanvas 交出、经
+`atreeviewer/render/renderer.py:attach_target` 接进来的那张 swapchain view。解析之后另开
+一次 render pass，attach 同一张单采样颜色 view，在里面画选中高亮与 debug overlay。采样数
+固定请求 4，落在新常量 `atreeviewer/render/device.py:MSAA_SAMPLES` 上。
+
+**没有开关，这是显式裁定，不是省事。** 负责人在本轮否决了环境变量这一项，所以整条特性对
+外一个旋钮都不给：没有环境变量、没有渲染器侧的公开 setter，
+`atreeviewer/render/renderer.py:sample_count` 只读。理由是本契约反复用过的那一条 -- 一个
+只有两种取值、默认值在绝大多数设备上就是最终值的开关，不会减少困惑，只会让每一个读数多一
+个必须交代的维度，而本页与下面每一节的秒数都已经受这条约束（10.31、10.92）。要改采样数
+只有改 `atreeviewer/render/device.py:MSAA_SAMPLES` 这一处，改完重新探测、重新回落。
+
+**被明确否决的一条路：把 canvas 配成多采样。** "让 rendercanvas 自己的表面带 4 个采样"
+这条看起来更短的路不走，三条理由：
+- swapchain 的 view 由 surface 交出，它的采样数不是查看器能挑的一项，而 `resolve_target`
+  要的恰恰是一张单采样 view。自建多采样靶再解析进去，才是这套 API 的形状。
+- 离屏路径（`atreeviewer/render/offscreen.py`）没有 canvas，走的是渲染器自有的
+  `_color_view`。抗锯齿若挂在 canvas 上，窗口画面与离屏回读就分成两条路径，而本仓库每一
+  条像素证据 -- `tools/visual_acceptance.py`、`tools/pixel_baseline/`、每一段层比读数 --
+  都取自回读这一侧。一个只让窗口变好、不让回读变好的特性，验收里根本看不见它。
+- 回落必须能在同一帧里发生。自建靶的回落是渲染器少建两张纹理；canvas 侧的回落要重配
+  surface，那是窗口的生命周期，不是渲染器一帧能决定的事。
+
+**默认开启；探测或创建失败时内部回落 1x；回落必须读得出来。** 探测走
+`atreeviewer/render/device.py:msaa_sample_count`，三条硬要求写进签名：绝不 raise（任何异
+常、任何不被支持的格式组合都答 1）、不泄漏临时纹理（建来探测的每一张在每条路径上都释放）、
+结果可缓存（它描述的是设备，不是这次请求，所以每帧读一次不等于每帧探一次）。生效状态有三个
+读数：`stats()["msaa_requested"]` 恒为 4，`stats()["msaa_samples"]` 是真正生效的那一个
+（4 或 1），`stats()["msaa_fallback"]` 在生效值等于请求值时是空串，否则点名原因。同样的三项
+经 `atreeviewer/render/device.py:describe` 的 `msaa_requested` / `msaa_samples` /
+`msaa_note` 报出。帧作用域的回落另外走 `_note_frame`，于是它出现在 `stats()["notes"]` 与
+`fidelity_notes()["frame"]` 里，下一帧不再成立就随之消失（10.71 定下的作用域规则）；会话作
+用域的探测失败走 `_note`，进 `runtime_notes`。本节对这条的全部验收目标就一句话：读者不改
+一行代码，要能区分"开了没生效"和"真的生效了"。
+
+**两个 pass 的分工由一条硬约束决定：深度不能 resolve。** WebGPU 的 `resolve_target` 只挂
+在 color attachment 上，深度-模板附件没有这一项。本机读到的形状比规范更直白：wgpu-py 0.33
+的 `RenderPassDepthStencilAttachment` 键表里就没有这一项，写上去直接报
+`ValueError: Invalid keys in RenderPassDepthStencilAttachment: {'resolve_target'}`。于是分工
+不是风格选择，而是被推出来的，这也是本次 MSAA 改造里最不显然的一处机制：
+- **需要真实几何深度的一切留在多采样 pass 里。** compute 后端的 voxel resolve 正是这种东
+  西：`atreeviewer/render/voxel_compute.py:draw_resolve` 用一次全屏间接绘制写出屏幕单元的
+  颜色与深度，判定要和主几何的深度比（10.96 那句"颜色按屏幕单元在那一次 dispatch 里写出"
+  说的是同一段）。搬到 resolve 之后，它手里只剩一张多采样深度可绑，比不了，也就没有理由
+  留在这条路上。所以它必须在多采样 pass 内。
+- **不需要深度的那两遍搬到 resolve 之后。** 选中高亮与 debug overlay 本来就是
+  `depth_compare: always`、不写深度（10.96 的实现路径段，以及
+  `atreeviewer/render/renderer.py:_pipeline` 的既有形态），搬到单采样 pass 不改变它们画在
+  什么上面，也不改变谁能盖住谁。
+- **背景遍留在多采样 pass 的第一位。** 它若搬到 resolve 之后，就会把几何整个盖掉。
+
+`stats()["gates"]["post_resolves"]` 因此成为一条结构计数，本节把它定义为"resolve 之后那次
+单采样 pass 的记录次数"：多采样生效时它随已渲染帧递增，回落 1x 时它是 0。这是"开了没生效"
+那个问题的第二个读数，形态与 10.32 立下的其余 gates 一致 -- 设备调用计数可以断言，绝对帧
+时间只能报告。
+
+**每像素只叠一层这条不变量，在两个 pass 下语义原封不动。** 10.96 的模板去重把"这一像素本
+帧染过没有"存在深度-模板附件的模板平面里，10.97 又把判据改成饱和（一层 0.75、两层 0.9375、
+三层 0.984）。多采样下这件事会散架：MSAA 的模板是 per-sample 的，同一个像素的四个采样可以
+分属不同层，`increment_clamp` 会在四个采样上各抬一次，读回来的就不再是"这一像素"的事实。把
+高亮放进单采样 pass，那一位重新回到每像素一位，10.96 与 10.97 写下的判据、容差
+`LAYER_SLACK = 0.06`、以及"标记关掉之后读到饱和"那条反证，全部照原样成立。这也是"搬走的为
+什么是高亮而不是别的"的答案：留在多采样 pass 里的那些遍，必须没有一处依赖模板的像素级读数。
+
+**叶片 alpha cutout 本轮不做抗锯齿，这是已知缺口，不是已经解决的问题。** 所有 `discard`
+原样保留 -- `atreeviewer/render/shaders/highlight.wgsl` 里那一处，以及 mesh 与 voxel 两条
+着色器经由 `atreeviewer/render/shaders/common.wgsl:shade_fragment` 的 `clipped` 标志走到
+的那些处；`alpha_to_coverage_enabled` 在三处管线定义上恒为 `False`
+（`atreeviewer/render/renderer.py`、`atreeviewer/render/voxel_compute.py`、
+`atreeviewer/render/debug_overlay.py` 各一处）。原因不是没来得及，而是这条路在 WebGPU 里
+走不通：一个片元被 discard 之后，它对这一像素的四个采样**一个都不写**，而 alpha-to-coverage
+用的是"这个片元在自己覆盖到的每个采样上各有多少 alpha"生成的覆盖掩码 -- 被丢弃的片元没有这
+个量可供软化。要把被裁掉的边缘真正软化，必须改成"不 discard、输出带 alpha 的颜色、让 A2C
+生成掩码"，而那会连带动翻 10.96 靠 discard 复用 clip 规则的整段理由（镂空处不染色），并且
+和 compute 后端正面冲突：`common.wgsl` 里那句注释已经写明 clip 判定返回一个 `clipped` 标志
+而不是就地丢弃，因为 compute 入口根本没有 discard 可用。
+
+后果写在这里，不淡化：**叶片、以及任何靠 alpha clip 镂空的表面，它的边缘在 MSAA 开着的情
+况下仍然是硬锯齿。** MSAA 软化的是三角形覆盖决定的边缘（盒子轮廓、网格剪影），不是着色器
+决定的边缘。真实资产上叶缘这一段，本节没有改变任何东西。后续方向有两条，都不在本轮：把
+clip 改写成 A2C（要一并解决 compute resolve 那侧没有覆盖掩码可用），或者走一条与裁剪无关
+的边缘处理（那是着色模型的改动，不是抗锯齿的改动）。哪条先做由负责人裁；本节的职责是把这
+个缺口挂在明处，而不是让它藏在"MSAA 已开启"这句话的阴影里。
+
+**尺寸与显存：即时重建，与既有尺寸缓存同一语义。** 两张多采样靶按当前尺寸建，尺寸一变就
+整体重建，缓存键与 `atreeviewer/render/renderer.py:_ensure_targets` 今天为
+`_color_texture` / `_depth_texture` 用的那一条同形。拖拽窗口因此会连续重建，每一档新尺寸
+都是两张 4x 纹理的创建加释放。这是本节接受的代价，不是待修的缺陷：换成一张按历史最大尺寸
+预分配的靶，付的是"永远按最大尺寸占显存"，而 `attach_target` 那条外部尺寸路径本来就可以任
+意跳变。
+
+字节账如下。颜色那一张是精确的：`rgba8unorm` 每采样 4 字节，4 采样即每像素 16 字节。深度
+那一张是估算：`depth24plus` 只承诺"至少 24 位"，驱动怎么排布 wgpu-py 不报，这里按每采样
+4 字节估，模板平面没有计入，所以每张多采样靶统一按每像素 16 字节读。新增量是"4x 两张减去
+1x 两张"，因为单采样的颜色与深度靶今天已经存在，MSAA 之后仍要留给 resolve 之后的那一遍。
+
+| 尺寸 | 像素 | 4x 颜色 (B) | 4x 深度-模板 (B) | 新增 (B) | 新增 (MiB) |
+| --- | --- | --- | --- | --- | --- |
+| 1920x1080 | 2073600 | 33177600 | 33177600 | 49766400 | 47.46 |
+| 1280x800 | 1024000 | 16384000 | 16384000 | 24576000 | 23.44 |
+
+1920x1080 这一档读作 +47.46 MiB（十进制 49.77 MB）。这是分配量，不是峰值：wgpu-py 不暴露
+任何显存计数，上面没有一个字节来自设备，全部是 `像素 × 每采样字节 × 采样数` 的算术，对齐
+要求、tile 布局与驱动自己的分配策略都不在这笔账里。`MEASURE: pending MSAA device reported vram delta` --
+要么后续某一轮点名一个可复现的设备侧读数来源，要么这条永久保持算术口径，并把"只有算术口
+径"这件事留在原地说明。
+
+**实测记录。** 本节所有的数出自一个独立探针，没有一条出自渲染器 -- 实现与本节并行落地，
+本节写下时 `ViewerRenderer` 还没有任何多采样纹理，所以本节能测的是"这台设备允许什么"，不
+是"这一帧快了多少"。探针条件：Python 3.11.9、wgpu-py 0.33.0、
+`atreeviewer/render/device.py:describe` 报出的
+`NVIDIA GeForce RTX 4070 SUPER (DiscreteGPU) via Vulkan`（驱动描述串 `621.47`）、
+`selection.path` 为 `wgpu global default`。探针是一次性的，不随包发布，处置与附录 C 对已退
+役探针的说明同形；下面每一条都是那台设备上的直接读数。
+
+1. **不需要申请任何 feature。** `describe()["requested_features"]`（本机 `device.features`）
+   是空列表，零项已启用；`describe()["features"]` 的 61 项 `adapter.features` 里没有
+   `multisample` 这一项（有 `multisample-array`，那是多重采样数组纹理，与本轮无关）。这与
+   10.96 为模板去重量到的事实同源：`depth24plus-stencil8` 在这台设备上不需要 feature，本轮
+   的 4x 采样也不需要，所以这次改动不必改动整个应用的 feature 策略 -- 那正是 10.96 当年拒绝
+   走那条路的理由。
+2. **本机只有 1 与 4 两档。** 以 1920x1080 建纹理，实测四种格式在采样数 1/2/4/8/16 上的结
+   果：`rgba8unorm`、`bgra8unorm`、`depth24plus-stencil8`、`depth32float` 在 1 与 4 上全部
+   成功，在 2、8、16 上全部失败，报
+   `GPUValidationError: ... Sample count N is not supported by format X on this device`，
+   12 个失败格（4 格式 × 3 档）无一例外。所以"固定请求 4"不是保守，而是这台设备上唯一存在
+   的多采样档；任何比 4 更高的取值在这台机器上只会走回落分支。这也解释
+   `atreeviewer/render/device.py:msaa_sample_count` 为什么返回一个数而不是布尔：规范只保证
+   1 与 4 常在，更高档位是设备的恩惠，不能写成契约的一项。
+3. **4x 颜色 + resolve 进单采样 view + 4x 深度这一组合被接受。** 同样的靶与同样的附件形状
+   走一次 `begin_render_pass` 不报错，这正是本节裁定要用的那一种。
+4. **混合采样数没有被 wgpu-py 拦住，但这条不许用。** 单采样颜色附件配 4x 深度附件的
+   `begin_render_pass` 在探针里没有抛。记在这里是为了给它划界：WebGPU 要求同一次 pass 里所
+   有附件采样数相同，而探针只走到 `begin_render_pass`，没有提交、没有绘制、没有回读，所以它
+   证明不了这台设备允许混搭。本节的实现一律按"同一 pass 内所有附件同采样数"落，任何一处混
+   搭都算违约。
+5. **建靶的 CPU 侧墙钟（探针口径，不是渲染器口径）。** "建一张 4x 颜色 + 建一张 4x 深度"一
+   轮中位 8.47 ms（40 次，最小 7.92、最大 13.18）；同样形状的 1x 一对中位 0.389 ms（40 次，
+   最小 0.277、最大 1.738）。也就是说 resize 拖拽时每档新尺寸的建靶在 CPU 侧多约 8 ms 量级。
+   这只量 `create_texture` 调用的墙钟，不含 GPU 侧的实际分配，也不含渲染器在
+   `_ensure_targets` 之外做的任何一件事，所以它是"拖拽会连续重建"这句话的数量级，不是帧成本。
+6. **多一次 pass 记录的开销（同样是探针口径）。** 空 pass 的 `begin_render_pass`：4x 带
+   resolve 中位 0.0569 ms，1x 中位 0.0481 ms（各 40 次，散布见上一条的同一轮）。差值是
+   "多开一次 pass、多挂一个 resolve"的记录成本，不是绘制成本。
+
+本节**没有**测到、按占位记下的：帧时间增量、像素回读中位数、`last_frame_ms` 与 `gpu_ms` 在
+本节之后的散布、真实窗口在 1920x1080 与 1280x800 两档的每秒帧数。它们要么由实现波次在真机
+上量出来并按 10.31 的规矩注明条件，要么由下一轮按 10.94 的三种结果判成"未测"。占位统一记
+作 `MEASURE: pending MSAA frame ms delta`、`MEASURE: pending MSAA readback median`、
+`MEASURE: pending MSAA window fps`，全节只有这一种标记，回填时整行替换。
+
+**默认开启意味着像素基线会漂，而重录不在本节权限内。** 本节改变像素，而且是全画面范围内改
+变 -- 这与 10.96 恰好相反，那一节的开关默认关闭、关闭那一帧逐位等于从未触发的帧。按 10.90
+为重录立的那道门禁，`--record` 要负责人点名授权；本节写下时没有这项授权，所以基线重录与重
+录的条件记作 `MEASURE: pending MSAA pixel baseline re-record`，交合并阶段处理。没有任何人可
+以在没被授权的情况下顺手 `--record` 把它变绿。至于字符串：本节一个对外可见的新字符串都没有
+加 -- 没有开关，就没有开关该说的话 -- 所以 `tools/outward_freeze.json` 的条目数与指纹
+`0bda48ddd7f84fc2` 不变，也不需要 10.96 那种逐项豁免。
+
+**代码侧冻结的名字与门禁。** 按 10.91 的形式点名拥有该事实的符号：
+`atreeviewer/render/device.py:MSAA_SAMPLES`（那个 4）、
+`atreeviewer/render/device.py:msaa_sample_count`（探测本身：不抛、不泄漏、可缓存）、
+`atreeviewer/render/device.py:describe`（新增三键）、
+`atreeviewer/render/renderer.py:sample_count`（生效值，只读）、
+`atreeviewer/render/renderer.py:stats`（三个 `msaa_*` 键与 `gates["post_resolves"]`）、
+`atreeviewer/render/renderer.py:_ensure_targets`（多采样靶与尺寸缓存同生同灭）、
+`atreeviewer/render/voxel_compute.py:VoxelComputeRaster` 的 `sample_count` 形参与
+`atreeviewer/render/voxel_compute.py:set_sample_count`、
+`atreeviewer/render/debug_overlay.py:DebugOverlay` 的 `sample_count` 形参。
+默认值取 1 而不是 4：这两处的构造签名要在渲染器还没决定之前就是可写的，生效与否由渲染器决
+定，不由这两个类决定。采样数只有一个真相来源 -- 建靶、建 raster、建 overlay 时都读渲染器那
+一份 `sample_count`；raster 与 overlay 各自持一份构造期传进来的值，因为它们管线的附件采样数
+必须与所在 pass 的附件一致，这是"同一个数字只写一次"的必要例外，而构造参数把它绑回渲染器。
+`atreeviewer/render/renderer.py` 的模块 docstring 那份遍序清单随实现改写：本节把它改为
+background / mesh / voxel / compute resolve（多采样 pass，末尾 resolve 进单采样 view）
+/ highlight / debug overlay（单采样 pass）。
+
+**谁守住它。** 本节的每一条论断都归 `tests/test_render_msaa.py`，该文件与本节并行落地，本
+节写下时还不存在，用例名记作 `MEASURE: pending MSAA guard case names`，合并时逐条点名。它至
+少要覆盖：`atreeviewer/render/device.py:msaa_sample_count` 在无 GPU 的桩上答 1 且绝不抛；探
+测路径不留下未释放的临时纹理；`stats()` 三个 `msaa_*` 键在回落那一帧成对出现
+（`msaa_samples` 为 1 且 `msaa_fallback` 非空），在未回落那一帧 `msaa_fallback` 为空串；
+`gates["post_resolves"]` 随多采样生效的帧递增，回落那一帧为 0；高亮在多采样生效的那一帧仍然
+每像素只叠一层 -- 按 10.97 的层比判，`LAYER_SLACK` 不放宽；`alpha_to_coverage_enabled` 在三
+处管线定义上恒 `False`；`_ensure_targets` 在尺寸不变时一张纹理都不重建。还有一条要按"记录
+缺口"而不是"修掉缺口"来写：叶缘的锯齿仍然在，所以守住它的用例断言的是镂空边缘**没有**被软
+化，任何让 MSAA 用例误以为 alpha cutout 已抗锯齿的写法都算违约。
+
+**没有覆盖到什么。** 叶缘仍然锯齿（上面单独一段）；采样数没有旋钮，因此也没有"用户想要 8x"
+这条路（本机 8x 连纹理都建不出来）；`atreeviewer/render/device.py:msaa_sample_count` 回答的
+是"这台设备允许几档"，不回答"开了之后快了多少"；帧时间、回读与真实窗口 FPS 全是占位；字节
+账是分配算术，不是设备读数；两个 pass 多出的只有一次 `begin_render_pass` 与一次 resolve，本
+节只量到它们的记录成本；`gates["post_resolves"]` 的语义由本节定义，实现若数的是别的东西，
+那是本节与实现的冲突，合并时要么按本节改实现、要么由负责人裁定改写本节，不能两边各自成立。
+
+**本节对其余手册的改动。** `README.md` 随本节新增 `### MSAA 现在报告什么` 一节（接在
+`### HUD 现在报告什么` 之后），并在 `## 已知限制` 里挂一条叶缘锯齿的要点，两处都指回本节。
+`docs/ARCHITECTURE.md` 第 1 节的分层图之下补一句多采样靶的归属；那份文档没有逐遍清单，本
+节对它无句可改，与 10.96 的同一结论一致。`docs/NAMING.md`、`docs/FORMAT.md` 与
+`docs/COMMIT.md` 本节一律不动：不引入任何已退役词汇，不改一个字节布局，也不新增对外字符串。
+第 4 节那份 render 公开 API 清单同样原封不动 -- 它今天就没有列
+`atreeviewer/render/renderer.py:set_selection_highlight` 与
+`atreeviewer/render/channels.py:HIGHLIGHT_ALPHA`，10.96 把名字冻在自己的裁定里，本节照同一
+条先例办；动第 4 节还会把整份文档的行号往下推，而 `README.md` 正按行号指着这里的一处。
+
 ## 附录 C. 文档清理，以及一个已退役指针的去向
 
 提交 `56b44a5` 删掉了 93 条受跟踪的路径：排查评审目录下 91 条（33 份 markdown 报
