@@ -7165,6 +7165,108 @@ round-7 基树上跑的那条交付命令属于第 3 类，同一条命令在抬
 出菜单。带上这一改动后，`py tests/selftest.py --full --budget 300` 在全部 1198
 个用例上全部通过。
 
+## 10.96 选中高亮叠色：子菜单收纳两个开关，叠加遍排在主几何之后且不受遮挡，六类新串由负责人点名豁免
+
+**裁定。** Render 菜单新增一个复选框：勾选之后，当前选中节点*自身*的表示上叠一层
+半透明的主题绿。绿色不新配 -- Qt 侧读 `atreeviewer/ui/theme.py:ACCENT` 的
+`#00e5a0`，GPU 侧读 `atreeviewer/render/channels.py:ACCENT_RGB`；alpha 固定
+0.35，落成新增的模块常量 `atreeviewer/render/channels.py:HIGHLIGHT_ALPHA`。开关
+默认关闭，叠加只到表示自身，调节旋钮一个都不给。
+
+**位置。** 新建子菜单 `Render > Render Settings`，排在 `Debug Layers` 之后，占
+原先顶层那一项的位置；`Stop Rendering When Still` 一并移入，子菜单内顺序为
+[高亮开关, Stop Rendering When Still]。顶层 Render 的顺序因此是 Fit View /
+Channel / Voxel Backend / Voxel Granularity / Vertex Color / Debug Layers /
+Render Settings / 分隔线。被移动的那一项只换父级，标签字节不动。接线在
+`atreeviewer/ui/main_window.py:_build_menus`；
+`atreeviewer/ui/main_window.py:render_menu_state` 新增键 `selection_highlight`
+报告这个复选框，与既有的 `idle_stop` 键同一形态。
+
+**范围只到选中节点自身。** 高亮不含任何后代，判定也不引入第二份选择状态：依据是
+draw record 的 `node` 命中 `atreeviewer/render/renderer.py:set_debug_selection`
+交进去的那一份 id 集合 -- 也就是 `selection_hull` 与 `mip_label` 已经在用的那一
+份。集合归 UI 维护并按选择转发，渲染器照旧不持有自己的选择模型。
+
+**实现路径，以及被关上的两条近路。** 叠加是一次二次绘制：主几何 --
+`atreeviewer/render/renderer.py:_encode_draws` 记完 mesh 与 voxel，resolve 也画
+过 -- 之后，`atreeviewer/render/renderer.py:_encode_highlight` 为命中的记录再走
+一遍同一份几何，用的是一条新管线：`depth_compare = always`、不写深度、src_alpha
+混合。背景遍在 `atreeviewer/render/renderer.py:_pipeline` 里已经是同样的深度判定
+形态，高亮管线是它的第二次使用。为什么不在主管线的片元里混色：主管线的片元受深度
+测试约束，被遮挡的像素根本活不到混色那一步，混进去的绿会被遮挡 -- 这直接违背"叠加
+不受遮挡"的需求。为什么也不铺屏幕空间遮罩：遮罩要每帧为每个被选表示维护一张全屏纹
+理或第二个渲染目标，而这份表示的像素归属本来就在它的三角形里，重放一遍几何不需要
+任何额外的靶。遍序因此成为：background / mesh / voxel / compute resolve /
+highlight / debug overlay；这份清单当前写在 `atreeviewer/render/renderer.py` 的
+模块 docstring 里，代码侧随实现改写它 -- `docs/ARCHITECTURE.md` 没有逐遍清单，本
+轮对它无句可改。
+
+**裁剪规则复用，而不是复制。** 背面裁剪与 alpha clip 沿用主管线的判定：高亮着色器
+`atreeviewer/render/shaders/highlight.wgsl` 复用
+`atreeviewer/render/shaders/common.wgsl:shade_fragment`，只取它返回的 `clipped`
+标志做 discard，然后输出平涂的主题绿。复用而不是另写一份 clip 规则，是为了让叠加遍
+与主管线的 clip 永远同进退：主管线的阈值或贴图判定一改，这里不需要跟着改第二处，两
+边不会漂移。由此得到两个看得见的后果：闭合网格每像素只叠一层 -- 背面被裁掉，正反
+两面不会各染一次；贴图镂空处不被染色 -- 主管线因 clip 丢弃的像素，叠加遍同样丢弃。
+
+**compute 后端下，被高亮的体素仍走 hardware。** 体素后端为 compute 时，被高亮的体
+素表示不受 `atreeviewer/render/renderer.py:_encode_draws` 里 resolve skip 分支的
+影响：叠加遍照旧把盒子按 CPU 展开、走 hardware 三角形管线二次绘制。原因写在
+resolve 自己的形状里：compute 的 voxel resolve 是一次全屏的间接绘制，颜色按屏幕
+单元在那一次 dispatch 里写出，没有任何按 node 混色的入口；只有重新过一遍三角形管
+线，"只染这一份表示"的判据才有落脚处。
+
+**默认关闭，不跨会话记忆。** 本仓库只有
+`atreeviewer/ui/dock_manager.py:DockManager` 用 QSettings 存停靠布局，别的东西一
+概不进那套存储；这个开关不是例外。勾选状态活在会话内，重启回到关闭。
+
+**与 debug layer `selection_hull` 完全独立。** 叠加遍与那一层各有各的开关，可以同时
+开启。两者都用主题绿是既有事实 -- contract 9.2 就规定了 `selection_hull` 用
+accent 标注选中节点 -- 本轮不因此引入互斥，也**不改动**六个
+`atreeviewer/render/channels.py:DEBUG_LAYER_NAMES` 与
+`atreeviewer/cli/protocol.py:DEBUG_LAYERS`；高亮开关不是第七个层，也不借用层的词汇。
+
+**对 10.90 的豁免，由负责人逐项签署。** 这是本节最重要的一段。负责人在本轮明确授
+权新增下列对外可见字符串，逐类点名：一个子菜单标签（`Render Settings`）；一个菜单
+项标签（`<待填：高亮开关的菜单项措辞，归 dev3>`）；一个 tooltip（`<待填：高亮开关
+的 tooltip 措辞，归 dev3>`）；一个 CLI 动词及其 usage 与 doc（`<待填：动词、usage
+与 doc 的措辞，归 dev3>`，进入 `atreeviewer/cli/protocol.py:COMMANDS` 的三元组表）；
+它的 `--json` 回复键（`<待填：回复键，归 dev3>`）；以及状态栏文案（`<待填：状态栏
+文案，归 dev3>`，经 `atreeviewer/ui/main_window.py:report_status` 报出）。随这些串
+落地，`tools/outward_freeze.json` 在同一次提交里重新冻结 --
+`py tools/_rename.py --freeze --write` 重跑一遍，计数与新指纹回填此处
+`<待填：重冻结的计数、字符数与新指纹>` --
+`tests/test_model_strings.py:FROZEN_FINGERPRINT` 更新为同一个新指纹。这是一次有负
+责人授权的例外，与 10.95 那次同形：动串的正是这项冻结所服务的人。它**不是**把
+10.90 打开一条 `--freeze` 通路 -- 上面点名的类别之外，字符串冻结逐字仍立；哪个波
+次想动名单之外的串，仍要在动手之前先交给负责人。
+
+**像素基线本轮不重录，以及为什么。**
+`tools/visual_acceptance.py:BASELINE_SUBSET` 的五张基帧 -- 含
+`03_selection_single_viewport` -- 在本开关默认关闭时逐像素与现基线相等：叠加遍在这
+五帧里从未被触发，`03_selection_single_viewport` 钉住的仍是选择上帧之后既有的画面，
+不是本轮新增的这层绿。所以本轮不需要 `--record`，10.90 为重录立的那道负责人门禁在
+这里无需启动；验收方式就是跑现有五张基帧的回归，五帧全等即通过。
+
+**代码侧冻结的名字与门禁。** 本节为代码侧冻结下列接口名：
+`atreeviewer/render/renderer.py:set_selection_highlight` 打开与关闭叠加、
+`atreeviewer/render/renderer.py:selection_highlight_state` 读回这份状态、
+`atreeviewer/render/renderer.py:_encode_highlight` 记录叠加遍、
+`atreeviewer/render/channels.py:HIGHLIGHT_ALPHA` 是那个 0.35、
+`atreeviewer/render/shaders/highlight.wgsl` 是叠加着色器。菜单项与 CLI 动词最终都
+落到同一组入口，不允许任何一侧另存一份高亮状态。本节所有代码引用按 10.91 的
+`<path>/<file>.py:<symbol>` 形式点名拥有该事实的符号；按 10.93，改动手册的提交要
+跑锚点门禁，而检查器的替代者尚未落地 `tools/`，所以本节交付时按 10.91 的五种缺陷
+形式逐段人工核对过 diff。上面点名的新符号此刻还不在代码库里 -- 手册先于代码落地，
+等实现波次合入之后，锚点门禁要对着它们重跑一次，那才是本节引用的真正验收。
+
+**没有覆盖到什么。** 本节只管到渲染侧这一层叠色与它的两个入口：叠加色与 alpha 没有
+旋钮（裁定段），后代不参与（范围段），开关不持久化（默认段），六个调试层名单与 CLI
+的层列表原封不动（独立段）。上文 `<待填：...>` 的措辞归 dev3，定稿后由负责人替换；
+`README.md` 不在本提交改动 -- 新动词要进它的命令表、以及
+`tests/test_static_rules.py` 锁定镜像的那张覆盖地图，改动随占位符一并交负责人裁
+决。
+
 ## 附录 C. 文档清理，以及一个已退役指针的去向
 
 提交 `56b44a5` 删掉了 93 条受跟踪的路径：排查评审目录下 91 条（33 份 markdown 报
