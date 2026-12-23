@@ -2704,14 +2704,29 @@ class ViewerRenderer:
                             # scene depth left to compare with.
                             "resolve_target": view,
                             "load_op": wgpu.LoadOp.clear,
-                            "store_op": wgpu.StoreOp.store,
+                            # Discard, not store. WebGPU only defines a resolve for a color
+                            # attachment whose store op stores, so this is the one line of
+                            # the change that had to be measured rather than reasoned about:
+                            # a bare pass A on this device (4x attachments, 8x8 extent, red
+                            # triangle on a clear quad) put 15 of 64 pixels in the resolve
+                            # target with store and the same 15 with discard, and a full
+                            # frame of the diagonal-edge scene read back byte identical
+                            # across the two. What the multisampled image itself is worth
+                            # after the pass is nothing: ``read_pixels`` copies the single
+                            # sample target, pass B attaches its own depth, and the voxel
+                            # resolve's depth compare runs inside this pass. Storing an
+                            # extra 4x color image per frame buys a texture nobody reads.
+                            "store_op": wgpu.StoreOp.discard,
                             "clear_value": clear,
                         }
                     ],
                     depth_stencil_attachment={
                         "view": msaa[1],
                         "depth_load_op": wgpu.LoadOp.clear,
-                        "depth_store_op": wgpu.StoreOp.store,
+                        # Same argument as the colour lane one level up, and it was already
+                        # the answer for the stencil plane beside it: no later pass attaches
+                        # this texture, so the write-back is pure traffic.
+                        "depth_store_op": wgpu.StoreOp.discard,
                         "depth_clear_value": 1.0,
                         "stencil_load_op": wgpu.LoadOp.clear,
                         "stencil_store_op": wgpu.StoreOp.discard,
@@ -2818,7 +2833,21 @@ class ViewerRenderer:
                         ],
                         depth_stencil_attachment={
                             "view": self._depth_view_for(width, height),
-                            "depth_load_op": wgpu.LoadOp.load,
+                            # Cleared, not loaded. The two pipelines this pass can bind --
+                            # the tint and the overlay -- both compare ``always`` and write
+                            # no depth, so nothing here reads the plane, and the comment this
+                            # line used to carry ("wgpu wants an op for the attachment those
+                            # pipelines ignore") was right about the need and wrong about the
+                            # choice: ``clear`` is just as much an op, and it skips reading
+                            # back a depth image pass A already finished with. Measured byte
+                            # identical to ``load`` on the diagonal edge scene, tint and
+                            # overlay layers on.
+                            "depth_load_op": wgpu.LoadOp.clear,
+                            # Not optional any more: wgpu-py reads ``depth_clear_value``
+                            # whenever the load op is clear and raises KeyError when the
+                            # key is absent, which is the other half of what "wgpu wants an
+                            # op" meant. The value matches pass A's and the 1x pass's.
+                            "depth_clear_value": 1.0,
                             "depth_store_op": wgpu.StoreOp.discard,
                             # The tint marks from 0 here even on an MSAA frame: the plane
                             # pass A attached is a different texture, and the invariant
