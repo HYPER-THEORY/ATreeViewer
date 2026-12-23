@@ -2074,6 +2074,7 @@ class RenderChannelTest(unittest.TestCase):
                 "background.wgsl",
                 "common.wgsl",
                 "debug.wgsl",
+                "highlight.wgsl",
                 "mesh.wgsl",
                 "voxel.wgsl",
                 "voxel_compute.wgsl",

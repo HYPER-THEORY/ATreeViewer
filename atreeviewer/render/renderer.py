@@ -2162,11 +2162,14 @@ class ViewerRenderer:
         """Record the selection tint pass; return the draws it issued.
 
         Same bind-state elision as ``_encode_draws`` (see its docstring for what the
-        elision is worth), narrowed to the records whose node id is selected, and on
+        elision is worth), narrowed to the records whose node id is selected and on
         the ``highlight`` pipeline whose depth comparison is forced -- the point of the
         pass is to tint the selected representation even where geometry occludes it.
 
-        Two deliberate differences from the main loop. There is no voxel/resolve skip:
+        Three deliberate differences from the main loop. Slot 0 starts unbound: the
+        background triangle that lets ``_encode_draws`` seed it is not the last thing
+        this pass follows, the voxel resolve is, and that draw leaves its own bind group
+        in the slot. There is no voxel/resolve skip:
         the compute backend drew the voxel boxes into the cell resolve, and the tint
         still has to reach them, so a voxel record is redrawn here as its CPU expanded
         triangles regardless of what the resolve replaced. The ``_buffer_unusable``
@@ -2181,7 +2184,8 @@ class ViewerRenderer:
         """
         selected = set(int(node) for node in self._debug_selection)
         bound_pipeline = None
-        bound_frame = self._frame_group if self._background_enabled else None
+        # Unseeded for the reason the docstring gives: the resolve owns slot 0 here.
+        bound_frame = None
         bound_params = None
         bound_material = None
         bound_vertex = None
@@ -2617,10 +2621,9 @@ class ViewerRenderer:
         in the target (its draw set plus the pipeline decisions of the pass that recorded
         it, both dropped by the next frame), ``runtime`` and ``material`` outlive frames,
         ``voxel_compute`` and ``overlay`` are their sub-reporters' current state. The
-        ``selection_highlight`` lane is the exception to the list shape: it carries
-        ``selection_highlight_state()`` directly, because what that pass owes a reader is
-        its per frame counts, not a sentence, and the sentences it does provoke (the
-        switch on and nothing tinted) are already in the ``frame`` lane.
+        tint pass has no lane here: ``selection_highlight_state()`` is counts, not
+        sentences, so it rides in ``stats()`` and the sentences it provokes (switch on
+        and nothing tinted) are ``frame`` lane entries.
         """
         notes: Dict[str, Any] = {
             "frame": self._frame_lane(),
@@ -2630,7 +2633,6 @@ class ViewerRenderer:
                 list(self._raster.notes) if self._raster is not None else None),
             "overlay": (
                 list(self._overlay.notes) if self._overlay is not None else None),
-            "selection_highlight": self.selection_highlight_state(),
         }
         return notes
 
