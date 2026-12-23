@@ -9,9 +9,9 @@ Two families of checks and one posture gate live in this file.
 ``RequirementMatrixTest`` reads the matrix *data* out of ``test_cli_end_to_end.py``
 (ruling 10.21 names that file as the map's home, so the rows stay there and the
 enforcement lives here), the frame ids out of ``tools/visual_acceptance.py``, and the
-published table out of ``README.md``. Every row of every one of those three views has
-to agree with the data, and a row that cannot cite a frame has to carry a human reason
-instead of silence, which is exactly what 10.21 asks for.
+published table out of ``README.md``. Every row of every one of those three views has to agree
+with the data, a row that cannot cite a frame carries a human reason instead of silence, which is
+exactly what 10.21 asks for. ``ManualVerbTableTest`` keeps the README commands table on the mirror.
 
 ``OwnershipBoundaryTest`` is the second half of 10.21: it pins every universe the CLI
 grammar repeats to the module that owns it, pins the material constants the CLI still
@@ -1450,6 +1450,23 @@ class EmptySessionFrameRuleTest(unittest.TestCase):
     EVIDENCE = os.path.join(HERE, "test_cli_empty_session.py")
 
     def test_the_asset_gate_holds_exactly_the_data_verbs(self):
+        """The posture lists are this file's copy of the controller's, verb for verb.
+
+        The set equality below is the gate a new verb trips, so the classification gets
+        made here as well as in ``atreeviewer/cli/controller.py``.  ``highlight`` joins
+        neither list: it draws no frame of its own -- it only makes the next frame mark the
+        selection -- and it does not refuse an empty session.  Record which precedent that
+        is *not*, because the obvious one goes the other way: every render switch the
+        grammar already has (``channel``, ``vertex_color``, ``voxel_backend``,
+        ``voxel_granularity``, ``debug``, ``material``) sits inside the refusing set, so
+        ``debug`` -- the overlay the tint is deliberately not -- refuses today.  The tint
+        keeps the switch anyway, because the reply ``_apply_render_option`` gives with no
+        renderer instance is already honest (``applied`` false, ``pending`` true), so an
+        empty session holds the choice and says what it cannot yet show.  If the refusing
+        precedent is chosen instead, three places move in one commit: that controller
+        attribute, ``FROZEN_DATA_REFUSALS`` above, and the README sentence that counts
+        those verbs and names them.
+        """
         gate = tuple(_class_attribute(self.CONTROLLER, self.CLASS, "REQUIRES_ASSET"))
         self.assertEqual(
             sorted(gate),
@@ -2727,6 +2744,71 @@ class TestDockStoreIsolation(unittest.TestCase):
             offenders, [],
             "these windows default to the product's own dock store, so the suite archives a "
             "window nobody opened over the arrangement a person left: %s" % (offenders,))
+
+
+#: The heading the manual's own verb table sits under. ``README.md`` publishes one row per
+#: grammar verb, so the table has a home in this file the way the coverage map has one in
+#: ``MATRIX_HEADING``.
+_COMMANDS_HEADING = "### Commands"
+
+
+def _readme_verbs() -> list:
+    """The verbs the README commands table publishes, in the order it publishes them."""
+    text = _source(README)
+    if _COMMANDS_HEADING not in text:
+        raise AssertionError("README.md no longer has a '%s' section" % _COMMANDS_HEADING)
+    rest = text.split(_COMMANDS_HEADING, 1)[1]
+    end = rest.find("\n### ")
+    section = rest[:end] if end != -1 else rest
+    return [
+        match
+        for line in section.splitlines()
+        for match in re.findall(r"^\| `([A-Za-z_][A-Za-z0-9_]*)`", line)
+    ]
+
+
+class ManualVerbTableTest(unittest.TestCase):
+    """The manual half of 10.21: README's verb table is the grammar, row for row.
+
+    ``RequirementMatrixTest.test_no_verb_is_left_outside_the_map`` proves a verb is covered
+    by a requirement, and the map's rows live in ``tests/test_cli_end_to_end.py``. Neither
+    view is the page a person reads when they ask what the REPL answers, and until now
+    nothing bound that page to anything: a verb could join the grammar, collect its map row
+    and its frames, and never appear in ``README.md``. This rule holds the table to the same
+    posture ``test_the_readme_matrix_mirrors_the_map_row_for_row`` holds the coverage map to
+    -- the published rows mirror the data in both directions and in order -- because the
+    reason a verb is added at all is that a user is meant to be able to read it somewhere.
+
+    The usage and description columns stay prose this file does not parse. The README table
+    condenses ``pick``'s whole usage paragraph into one cell, so pinning the text would
+    fail a manual that reads better than the grammar does. Only the names are claimed.
+    """
+
+    def test_the_readme_verb_table_matches_the_grammar(self):
+        published = _readme_verbs()
+        grammar = list(protocol.COMMAND_NAMES)
+        missing = [name for name in grammar if name not in published]
+        self.assertEqual(
+            missing,
+            [],
+            "the grammar answers %s and README.md's commands table never publishes it"
+            % ", ".join(missing),
+        )
+        unanswering = [name for name in published if name not in grammar]
+        self.assertEqual(
+            unanswering,
+            [],
+            "README.md publishes %s, which atreeviewer/cli/protocol.py does not answer; the "
+            "table follows the grammar, so either the verb lands in the grammar or the row "
+            "comes back out of the manual" % ", ".join(unanswering),
+        )
+        self.assertEqual(
+            published,
+            grammar,
+            "README.md lists the verbs in an order the grammar does not: have %s, want %s"
+            % (", ".join(published), ", ".join(grammar)),
+        )
+        print("manual verb table: %d rows mirror %d grammar verbs" % (len(published), len(grammar)))
 
 
 if __name__ == "__main__":  # pragma: no cover

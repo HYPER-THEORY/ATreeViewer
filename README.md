@@ -211,6 +211,7 @@ GUI 分支转发的内容恰好是 `atreeviewer/__main__.gui_argv`：`--load PAT
 | `voxel_backend` | `<hardware\|compute>` | 体素表示用哪个后端绘制 |
 | `voxel_granularity` | `<voxel\|voxel_brick>` | 每个画出来的体素盒代表什么：一个占用格子，还是一个存储砖块 |
 | `debug` | `<layer\|all\|none> [on\|off]` | 切换一个调试叠加层 |
+| `highlight` | `[on\|off]` | 把当前选中节点自身的表示在所有几何之上再叠一层半透明主题绿，遮挡不住它；默认关闭，不写进持久设置，与 `debug` 的叠加层互不相干 |
 | `camera` | `fit\|orbit <dx> <dy>\|pan <dx> <dy>\|zoom <delta>` | 驱动轨道相机 |
 | `render` | `<width> <height> [png_path]` | 离屏绘制一帧并测量像素；什么都没加载时照样应答，那一帧就是背景渐变 |
 | `material` | `list \| show <i> \| models \| <i> load <t3d-path> \| <i> model <name> \| <i> param <name> <value...> \| <i> reset \| <i> map <bc\|normal> <path> \| <i> clear_map <bc\|normal> \| <i> alpha_clip <value> \| <i> double_sided <on\|off>` | 材质编辑；`load` 把一个 `.T3D` 材质实例应用到这一行 |
@@ -1750,7 +1751,9 @@ blockMax、计数、占用掩码与体素偏移、解码后的材质名称块，
 证读数也只有 434 ms）；相比之下，cache/ 下还在记录的那九次第 8 阶段与第 10 阶段
 运行里，同一文件耗时 331 到 348 ms。它的一半规则在执行契约 10.21：每个编号的需求
 保有一行；没有一个动词留在映射之外；每个引用到的测试与帧都还在用；每个缺口都写明
-人工给出的理由，而不是留空不提；本 README 逐行镜像这张映射表。另一半执行的是
+人工给出的理由，而不是留空不提；本 README 逐行镜像这张映射表。本页上文那张命令表
+同样受这条纪律约束：它按序镜像 `atreeviewer/cli/protocol.py` 的每一个动词，两边的
+动词对不上、或者顺序对不上，运行就失败（`ManualVerbTableTest`）。另一半执行的是
 10.21 中关于归属的那部分：需求全集只由 `cli/protocol.py` 定义；冻结的成员副本不
 得增长；材质与降级 LOD 的答复从各自的归属方读取。外加第 8 阶段的动词姿态：只有帧
 动词可以在什么都没加载时作答；帧动词由帧会话守卫，而不是由资源守卫；数据拒绝保留
