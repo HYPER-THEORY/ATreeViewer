@@ -1012,7 +1012,12 @@ class DebugOverlay:
             },
         }
         pipeline = self._device.create_render_pipeline(
-            label="atree-debug-pipeline-%s" % kind,
+            # Appended, not merged into the prefix: the pass-role tests find this pipeline
+            # by the ``atree-debug-pipeline`` prefix, and the overlay is pinned to one
+            # sample precisely because glyphs must not be blurred by a resolve. A wgpu
+            # pipeline reports nothing but its label, so the suffix is the only way to see
+            # the granted count from the outside.
+            label="atree-debug-pipeline-%s-x%d" % (kind, self._sample_count),
             layout=layout,
             vertex={
                 "module": module,

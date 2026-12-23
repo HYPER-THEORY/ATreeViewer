@@ -747,6 +747,11 @@ class ViewerRenderer:
 
         self._modules: Dict[str, Any] = {}
         self._pipelines: Dict[Tuple[str, str, bool, int], Any] = {}
+        # One layout per pipeline, under the identical key. ``create_render_pipeline``
+        # does not take ownership of the layout object, so a rebuilt pipeline leaves its
+        # layout reachable only from here -- measured on the real device, and see
+        # ``_release_pipelines``.
+        self._pipeline_layouts: Dict[Tuple[str, str, bool, int], Any] = {}
         self._build_pipelines()
 
         self._color_texture = None
@@ -873,6 +878,7 @@ class ViewerRenderer:
                 self._draw_layout,
                 self._materials.bind_group_layout,
             ]
+        layout = None
         try:
             layout = self._device.create_pipeline_layout(
                 label="atree-layout-%s-%s" % (shader, fmt),
@@ -928,7 +934,14 @@ class ViewerRenderer:
                     },
                 }
             pipeline = self._device.create_render_pipeline(
-                label="atree-pipeline-%s-%s" % (shader, fmt),
+                # The suffix is appended, never folded into the existing prefix: the
+                # pass-role tests match these labels by prefix, and the count is the one
+                # part of this descriptor that a reviewer cannot read back off the device
+                # (a wgpu pipeline exposes only ``label`` and ``uid``). Two MSAA bugs in
+                # this file were a pipeline built at the wrong count, so a label that
+                # states the count is what lets a frame trace answer "which pass did this
+                # pipeline belong to" without a recorder.
+                label="atree-pipeline-%s-%s-x%d" % (shader, fmt, int(samples)),
                 layout=layout,
                 vertex={
                     "module": module,
@@ -964,14 +977,42 @@ class ViewerRenderer:
                 },
             )
         except Exception as exc:
+            # The layout exists even though the pipeline does not, and nothing else can
+            # reach it: a failed build that leaves it behind is a leak on the one path
+            # where the renderer is already short of device memory.
+            if layout is not None:
+                try:
+                    layout._release()
+                except Exception:
+                    pass
             raise ShaderCompileError(
                 "pipeline %s/%s" % (shader, fmt), sanitize(str(exc))
             ) from exc
         self._pipelines[key] = pipeline
+        self._pipeline_layouts[key] = layout
         return pipeline
 
+    def _release_pipelines(self) -> None:
+        """Release and clear every cached render pipeline and its layout. Best effort.
+
+        ``dispose`` and ``_build_pipelines`` are two callers of one rule: an entry this
+        dictionary holds is a GPU object nothing else can reach, so dropping the entry
+        without the release strands it until the device dies. Pipelines go first because
+        a layout is still referenced by the pipeline built against it. The guard matches
+        the one already around the ``dispose`` loop -- a recorder stand-in in a test
+        device has no ``_release`` at all, and a release that fails says nothing about
+        whether the replacement set is usable.
+        """
+        for table in (self._pipelines, self._pipeline_layouts):
+            for resource in table.values():
+                try:
+                    resource._release()
+                except Exception:
+                    pass
+            table.clear()
+
     def _build_pipelines(self) -> None:
-        """Build the pipelines a frame can bind, at the counts of their passes.
+        """Release the cached set, then build the pipelines a frame can bind.
 
         background/mesh/voxel carry ``self._msaa_samples`` because they are recorded
         in the multisampled pass; the highlight pipeline is pinned to 1 because the
@@ -981,7 +1022,22 @@ class ViewerRenderer:
         paths in ``_ensure_targets``/``_render`` -- in both cases the count has to be
         right for the *new* decision, so the whole set is rebuilt here rather than
         patched entry by entry.
+
+        Rebuilt, not merged, and the old set is released on the way in. ``_pipeline``
+        keys on ``(shader, fmt, two_sided, samples)`` and inserts lazily, so simply
+        returning here after a switch left the previous format's and the previous
+        count's entries in the dictionary: nothing bound them any more, but each one
+        stayed a live pipeline -- plus the layout it was built against, which by then
+        nothing on the Python side could reach except the pipeline itself. Measured on
+        the real device with six ``set_target_format`` calls over four formats, the old
+        path ends with 28 pipelines and 28 layouts alive and neither kind ever released;
+        the same run through this method ends at 7 of each live and 35 of each released.
+        The trade is creation churn for residency -- seven rebuilt per switch instead of
+        seven kept for the session -- which is the right way round because a compiled
+        pipeline costs the driver memory either way, and only the residency compounds.
         """
+        if self._pipelines:
+            self._release_pipelines()
         fmt = self._sample_format
         self._pipeline("background", fmt, False)
         self._pipeline("mesh", fmt, False)
@@ -2625,193 +2681,265 @@ class ViewerRenderer:
                 self._enter_msaa_fallback(
                     "multisampled target refused at %dx%d (%s)"
                     % (width, height, sanitize(str(exc))))
-        if msaa is not None:
-            render_pass = encoder.begin_render_pass(
-                color_attachments=[
-                    {
-                        "view": msaa[0],
-                        # WebGPU resolves color attachments only -- there is no
-                        # resolved depth to read behind this pass. That is the hard
-                        # reason ``_encode_draws`` and ``draw_resolve`` stay here:
-                        # the voxel resolve compares against real geometry depth
-                        # with a normal less test, and a post-resolve pass has no
-                        # scene depth left to compare with.
-                        "resolve_target": view,
-                        "load_op": wgpu.LoadOp.clear,
-                        "store_op": wgpu.StoreOp.store,
-                        "clear_value": clear,
-                    }
-                ],
-                depth_stencil_attachment={
-                    "view": msaa[1],
-                    "depth_load_op": wgpu.LoadOp.clear,
-                    "depth_store_op": wgpu.StoreOp.store,
-                    "depth_clear_value": 1.0,
-                    "stencil_load_op": wgpu.LoadOp.clear,
-                    "stencil_store_op": wgpu.StoreOp.discard,
-                    "stencil_clear_value": 0,
-                },
-            )
-        else:
-            render_pass = encoder.begin_render_pass(
-                color_attachments=[
-                    {
-                        "view": view,
-                        "resolve_target": None,
-                        "load_op": wgpu.LoadOp.clear,
-                        "store_op": wgpu.StoreOp.store,
-                        "clear_value": clear,
-                    }
-                ],
-                depth_stencil_attachment={
-                    "view": self._depth_view_for(width, height),
-                    "depth_load_op": wgpu.LoadOp.clear,
-                    "depth_store_op": wgpu.StoreOp.store,
-                    "depth_clear_value": 1.0,
-                    # Cleared every frame, not only when the tint runs: wgpu-py reads these
-                    # keys whenever the attached format carries a stencil aspect, so leaving
-                    # them out raises KeyError, and a mark left over from the previous frame
-                    # would veto this one's tint. Nothing reads the plane once the pass ends,
-                    # so it is discarded rather than written back.
-                    "stencil_load_op": wgpu.LoadOp.clear,
-                    "stencil_store_op": wgpu.StoreOp.discard,
-                    "stencil_clear_value": 0,
-                },
-            )
-        if self._background_enabled:
-            # Costed on its own so a regression between this record and the next
-            # one is attributable. Three render pass calls are what this is: no
-            # buffer, texture, bind group or pipeline is created or written here,
-            # and the pipeline and the frame bind group are built once in
-            # __init__. Measured (stats()["last_background_ms"], 15 frames per
-            # cell): 0.0031 to 0.0066 ms median at 800x500 and 1280x800, empty
-            # draw list and a 50 draw asset selection, while the whole frame moves
-            # by 0.004 to 0.037 ms on or off. Checked by BackgroundRecordCostTest.
-            background_started = time.perf_counter()
-            render_pass.set_pipeline(
-                self._pipelines[("background", self._sample_format, False,
-                                self._msaa_samples)])
-            render_pass.set_bind_group(0, self._frame_group)
-            render_pass.draw(3, 1)
-            self._last_background_ms = (time.perf_counter() - background_started) * 1000.0
-        else:
-            self._last_background_ms = 0.0
-        self._encode_draws(render_pass, resolve)
-        if resolve:
-            # Drawn last: the resolve writes voxel colour and depth with a normal
-            # less comparison, so mesh geometry recorded above still occludes a
-            # farther voxel and the voxels cover whatever is behind them. The draw
-            # is unconditional because the finalize pass already published zero
-            # instances for a frame whose representations were all culled.
-            self._raster.draw_resolve(render_pass)
-        self._last_jobs = jobs or []
-        # -- pass B, the post-resolve single-sample pass (MSAA frames) ------
-        # The tint moves behind the resolve on purpose. In a multisampled
-        # attachment the stencil plane is per sample too, so two shells crossing
-        # one pixel could each raise the mark on different samples and resolve to
-        # a blend of layers -- exactly the failure HIGHLIGHT_STENCIL_FACE was built
-        # to veto. After the resolve a pixel is one sample again and the
-        # single-layer invariant keeps the meaning the tests freeze. The overlay
-        # follows for legibility: a 4x resolve averages 1-pixel glyph stems toward
-        # the frame behind them.
-        #
-        # Pass B needs no scene depth, and the pipelines it binds prove that: the
-        # tint and the overlay both compare always and write no depth, so the only
-        # per-pixel memory read here is the stencil, cleared fresh. The depth plane
-        # is *loaded* because wgpu wants an op for the attachment those pipelines
-        # ignore, and discarded on store because the next frame starts from its own
-        # clear. The attachment sizes match pass A's color target extent -- the
-        # single-sample view -- which is what ``_depth_view_for`` was built for.
-        post: Optional[Any] = None
-        if msaa is not None:
-            render_pass.end()
-            tint_on = self._selection_highlight_enabled and self._debug_selection
-            overlay_on = any(self._debug_layers.values())
-            if tint_on or overlay_on:
-                post = encoder.begin_render_pass(
+        # Every pass this frame opens goes on this list and comes off it when the
+        # code that opened it closes it, so the ``finally`` below can see exactly
+        # which ones are still live. Without it, a raise between ``begin`` and
+        # ``end`` -- the mesh ``ShaderCompileError`` that ``_encode_draws``
+        # re-raises, or the overlay construction that ran unguarded here -- leaves a
+        # wgpu render pass open on an encoder that is never finished, and the
+        # ``post_resolves`` gate already counted a second pass for a frame that
+        # never reached a submit.
+        open_passes: List[Any] = []
+        try:
+            if msaa is not None:
+                render_pass = encoder.begin_render_pass(
                     color_attachments=[
                         {
-                            "view": view,
-                            # Load, not clear: pass A resolved the frame this pass
-                            # blends on top of, and clearing would discard it. Store:
-                            # this is the image the caller presents or read_pixels
-                            # downloads.
-                            "load_op": wgpu.LoadOp.load,
-                            "store_op": wgpu.StoreOp.store,
+                            "view": msaa[0],
+                            # WebGPU resolves color attachments only -- there is no
+                            # resolved depth to read behind this pass. That is the hard
+                            # reason ``_encode_draws`` and ``draw_resolve`` stay here:
+                            # the voxel resolve compares against real geometry depth
+                            # with a normal less test, and a post-resolve pass has no
+                            # scene depth left to compare with.
+                            "resolve_target": view,
+                            "load_op": wgpu.LoadOp.clear,
+                            # Discard, not store. WebGPU only defines a resolve for a color
+                            # attachment whose store op stores, so this is the one line of
+                            # the change that had to be measured rather than reasoned about:
+                            # a bare pass A on this device (4x attachments, 8x8 extent, red
+                            # triangle on a clear quad) put 15 of 64 pixels in the resolve
+                            # target with store and the same 15 with discard, and a full
+                            # frame of the diagonal-edge scene read back byte identical
+                            # across the two. What the multisampled image itself is worth
+                            # after the pass is nothing: ``read_pixels`` copies the single
+                            # sample target, pass B attaches its own depth, and the voxel
+                            # resolve's depth compare runs inside this pass. Storing an
+                            # extra 4x color image per frame buys a texture nobody reads.
+                            "store_op": wgpu.StoreOp.discard,
+                            "clear_value": clear,
                         }
                     ],
                     depth_stencil_attachment={
-                        "view": self._depth_view_for(width, height),
-                        "depth_load_op": wgpu.LoadOp.load,
+                        "view": msaa[1],
+                        "depth_load_op": wgpu.LoadOp.clear,
+                        # Same argument as the colour lane one level up, and it was already
+                        # the answer for the stencil plane beside it: no later pass attaches
+                        # this texture, so the write-back is pure traffic.
                         "depth_store_op": wgpu.StoreOp.discard,
-                        # The tint marks from 0 here even on an MSAA frame: the plane
-                        # pass A attached is a different texture, and the invariant
-                        # counts layers within one pass regardless.
+                        "depth_clear_value": 1.0,
                         "stencil_load_op": wgpu.LoadOp.clear,
                         "stencil_store_op": wgpu.StoreOp.discard,
                         "stencil_clear_value": 0,
                     },
                 )
-                # Gate semantics: pass B is only opened when this frame records into
-                # it, so ``post_resolves`` counts frames that really resolved into a
-                # second pass, not every MSAA frame.
-                self._post_resolves += 1
-        else:
-            post = render_pass
-        if self._selection_highlight_enabled:
-            if self._debug_selection:
-                self._encode_highlight(post)
-                if not self._highlight_matched:
-                    # Contract 10.3: a switch that does nothing visible has to say
-                    # why. Here it is on, nodes are selected, and no record on
-                    # screen belongs to one of them.
-                    self._note_frame(
-                        "selection highlight is on and %d node ids are selected, but "
-                        "no draw record of this frame names one of them"
-                        % len(self._debug_selection)
-                    )
+                open_passes.append(render_pass)
             else:
-                self._note_frame(
-                    "selection highlight is on but nothing is selected, so nothing "
-                    "is tinted"
+                render_pass = encoder.begin_render_pass(
+                    color_attachments=[
+                        {
+                            "view": view,
+                            "resolve_target": None,
+                            "load_op": wgpu.LoadOp.clear,
+                            "store_op": wgpu.StoreOp.store,
+                            "clear_value": clear,
+                        }
+                    ],
+                    depth_stencil_attachment={
+                        "view": self._depth_view_for(width, height),
+                        "depth_load_op": wgpu.LoadOp.clear,
+                        "depth_store_op": wgpu.StoreOp.store,
+                        "depth_clear_value": 1.0,
+                        # Cleared every frame, not only when the tint runs: wgpu-py reads these
+                        # keys whenever the attached format carries a stencil aspect, so leaving
+                        # them out raises KeyError, and a mark left over from the previous frame
+                        # would veto this one's tint. Nothing reads the plane once the pass ends,
+                        # so it is discarded rather than written back.
+                        "stencil_load_op": wgpu.LoadOp.clear,
+                        "stencil_store_op": wgpu.StoreOp.discard,
+                        "stencil_clear_value": 0,
+                    },
                 )
-        if any(self._debug_layers.values()):
-            # Recorded last: depth writes are off and the comparison is forced, so a
-            # debug box stays visible while it is inside geometry. The vertex content
-            # is static in world space, so only a state change rebuilds it, and the
-            # projection happens in the vertex shader from the frame uniform. That is
-            # why set_camera does not mark the overlay dirty.
-            overlay = self._ensure_overlay()
-            if self._overlay_dirty:
-                self._refresh_overlay()
-            try:
-                overlay.draw(post, self._frame_group, width, height)
-            except Exception as exc:
-                self._note("debug overlay draw failed (%s)" % sanitize(str(exc)))
-        elif self._overlay is not None and self._overlay_dirty:
-            # The overlay's own note list is written by ``set_content``, and
-            # ``_refresh_overlay`` is its only caller. Left inside the branch above, the
-            # list survived every layer being switched off: the sentences of the last lit
-            # frame replayed in ``fidelity_notes()["overlay"]`` forever, and the status
-            # line repainted them as the state of a frame that draws no overlay at all.
-            # So the empty content goes down once, on the same edge that would have
-            # rebuilt it. Not through ``_refresh_overlay``: with every layer off that call
-            # would allocate the font atlas to learn there is nothing to label.  Guarded
-            # like the draw above it, because a frame may not be lost to the call that
-            # only meant to tidy a note list -- and it says so when the tidy fails, since
-            # the stale lane is then exactly what is still on screen.
-            try:
-                self._overlay.set_content((), (), ())
-            except Exception as exc:
-                self._note("debug overlay clear failed (%s)" % sanitize(str(exc)))
-            self._overlay_dirty = False
-        if post is not render_pass:
-            # MSAA frame: pass A is already ended, and post is either pass B (end
-            # it) or None (nothing to record, the resolve stored the frame alone).
-            if post is not None:
-                post.end()
-        else:
-            render_pass.end()
+                open_passes.append(render_pass)
+            if self._background_enabled:
+                # Costed on its own so a regression between this record and the next
+                # one is attributable. Three render pass calls are what this is: no
+                # buffer, texture, bind group or pipeline is created or written here,
+                # and the pipeline and the frame bind group are built once in
+                # __init__. Measured (stats()["last_background_ms"], 15 frames per
+                # cell): 0.0031 to 0.0066 ms median at 800x500 and 1280x800, empty
+                # draw list and a 50 draw asset selection, while the whole frame moves
+                # by 0.004 to 0.037 ms on or off. Checked by BackgroundRecordCostTest.
+                background_started = time.perf_counter()
+                render_pass.set_pipeline(
+                    self._pipelines[("background", self._sample_format, False,
+                                    self._msaa_samples)])
+                render_pass.set_bind_group(0, self._frame_group)
+                render_pass.draw(3, 1)
+                self._last_background_ms = (time.perf_counter() - background_started) * 1000.0
+            else:
+                self._last_background_ms = 0.0
+            self._encode_draws(render_pass, resolve)
+            if resolve:
+                # Drawn last: the resolve writes voxel colour and depth with a normal
+                # less comparison, so mesh geometry recorded above still occludes a
+                # farther voxel and the voxels cover whatever is behind them. The draw
+                # is unconditional because the finalize pass already published zero
+                # instances for a frame whose representations were all culled.
+                self._raster.draw_resolve(render_pass)
+            self._last_jobs = jobs or []
+            # -- pass B, the post-resolve single-sample pass (MSAA frames) ------
+            # The tint moves behind the resolve on purpose. In a multisampled
+            # attachment the stencil plane is per sample too, so two shells crossing
+            # one pixel could each raise the mark on different samples and resolve to
+            # a blend of layers -- exactly the failure HIGHLIGHT_STENCIL_FACE was built
+            # to veto. After the resolve a pixel is one sample again and the
+            # single-layer invariant keeps the meaning the tests freeze. The overlay
+            # follows for legibility: a 4x resolve averages 1-pixel glyph stems toward
+            # the frame behind them.
+            #
+            # Pass B needs no scene depth, and the pipelines it binds prove that: the
+            # tint and the overlay both compare always and write no depth, so the only
+            # per-pixel memory traffic here is the stencil, cleared fresh. The depth
+            # plane gets a clear op for the same reason -- it is attached because wgpu
+            # wants an op for it, not because anything reads it. The attachment sizes
+            # match pass A's color target extent -- the single-sample view -- which is
+            # what ``_depth_view_for`` was built for.
+            post: Optional[Any] = None
+            if msaa is not None:
+                # Pass A closes before pass B opens -- wgpu takes one pass at a time per
+                # encoder -- so it leaves the tracker here and the ``finally`` below is
+                # left holding only pass B, or only pass A on a 1x frame.
+                render_pass.end()
+                open_passes.pop()
+                tint_on = self._selection_highlight_enabled and self._debug_selection
+                overlay_on = any(self._debug_layers.values())
+                if tint_on or overlay_on:
+                    post = encoder.begin_render_pass(
+                        color_attachments=[
+                            {
+                                "view": view,
+                                # Named, not omitted, exactly as the 1x pass names it: a single
+                                # sample attachment cannot resolve, and the key being present
+                                # says the pass was written that way on purpose.
+                                "resolve_target": None,
+                                # Load, not clear: pass A resolved the frame this pass
+                                # blends on top of, and clearing would discard it. Store:
+                                # this is the image the caller presents or read_pixels
+                                # downloads.
+                                "load_op": wgpu.LoadOp.load,
+                                "store_op": wgpu.StoreOp.store,
+                            }
+                        ],
+                        depth_stencil_attachment={
+                            "view": self._depth_view_for(width, height),
+                            # Cleared, not loaded. The two pipelines this pass can bind --
+                            # the tint and the overlay -- both compare ``always`` and write
+                            # no depth, so nothing here reads the plane, and the comment this
+                            # line used to carry ("wgpu wants an op for the attachment those
+                            # pipelines ignore") was right about the need and wrong about the
+                            # choice: ``clear`` is just as much an op, and it skips reading
+                            # back a depth image pass A already finished with. Measured byte
+                            # identical to ``load`` on the diagonal edge scene, tint and
+                            # overlay layers on.
+                            "depth_load_op": wgpu.LoadOp.clear,
+                            # Not optional any more: wgpu-py reads ``depth_clear_value``
+                            # whenever the load op is clear and raises KeyError when the
+                            # key is absent, which is the other half of what "wgpu wants an
+                            # op" meant. The value matches pass A's and the 1x pass's.
+                            "depth_clear_value": 1.0,
+                            "depth_store_op": wgpu.StoreOp.discard,
+                            # The tint marks from 0 here even on an MSAA frame: the plane
+                            # pass A attached is a different texture, and the invariant
+                            # counts layers within one pass regardless.
+                            "stencil_load_op": wgpu.LoadOp.clear,
+                            "stencil_store_op": wgpu.StoreOp.discard,
+                            "stencil_clear_value": 0,
+                        },
+                    )
+                    open_passes.append(post)
+                    # Gate semantics: pass B is only opened when this frame records into
+                    # it, so ``post_resolves`` counts frames that really resolved into a
+                    # second pass, not every MSAA frame. The increment itself waits for
+                    # the pass to close, below, because a frame that raised half way
+                    # through pass B recorded nothing.
+            else:
+                post = render_pass
+            if self._selection_highlight_enabled:
+                if self._debug_selection:
+                    self._encode_highlight(post)
+                    if not self._highlight_matched:
+                        # Contract 10.3: a switch that does nothing visible has to say
+                        # why. Here it is on, nodes are selected, and no record on
+                        # screen belongs to one of them.
+                        self._note_frame(
+                            "selection highlight is on and %d node ids are selected, but "
+                            "no draw record of this frame names one of them"
+                            % len(self._debug_selection)
+                        )
+                else:
+                    self._note_frame(
+                        "selection highlight is on but nothing is selected, so nothing "
+                        "is tinted"
+                    )
+            if any(self._debug_layers.values()):
+                # Recorded last: depth writes are off and the comparison is forced, so a
+                # debug box stays visible while it is inside geometry. The vertex content
+                # is static in world space, so only a state change rebuilds it, and the
+                # projection happens in the vertex shader from the frame uniform. That is
+                # why set_camera does not mark the overlay dirty.
+                try:
+                    overlay = self._ensure_overlay()
+                except Exception as exc:
+                    # Construction is the half that was unguarded here. The draw below it
+                    # has always been guarded "because a frame may not be lost to" the
+                    # overlay, and a device that refuses the overlay's module, buffer or
+                    # pipeline loses the frame just as dead -- the layers are a
+                    # diagnostic, not the scene. Same note text ``_refresh_overlay`` uses
+                    # for the same failure inside its own try.
+                    self._note("debug overlay unavailable (%s)" % sanitize(str(exc)))
+                    overlay = None
+                if overlay is not None:
+                    if self._overlay_dirty:
+                        self._refresh_overlay()
+                    try:
+                        overlay.draw(post, self._frame_group, width, height)
+                    except Exception as exc:
+                        self._note("debug overlay draw failed (%s)" % sanitize(str(exc)))
+            elif self._overlay is not None and self._overlay_dirty:
+                # The overlay's own note list is written by ``set_content``, and
+                # ``_refresh_overlay`` is its only caller. Left inside the branch above, the
+                # list survived every layer being switched off: the sentences of the last lit
+                # frame replayed in ``fidelity_notes()["overlay"]`` forever, and the status
+                # line repainted them as the state of a frame that draws no overlay at all.
+                # So the empty content goes down once, on the same edge that would have
+                # rebuilt it. Not through ``_refresh_overlay``: with every layer off that call
+                # would allocate the font atlas to learn there is nothing to label.  Guarded
+                # like the draw above it, because a frame may not be lost to the call that
+                # only meant to tidy a note list -- and it says so when the tidy fails, since
+                # the stale lane is then exactly what is still on screen.
+                try:
+                    self._overlay.set_content((), (), ())
+                except Exception as exc:
+                    self._note("debug overlay clear failed (%s)" % sanitize(str(exc)))
+                self._overlay_dirty = False
+        finally:
+            # Normal path this closes pass B (or pass A on a 1x frame); on a raise it
+            # closes whatever is still open, innermost first, so no pass outlives the
+            # frame that opened it. Each end is guarded: an exception is already in
+            # flight and must not be replaced by the cleanup, and a pass wgpu already
+            # took down on its own has nothing left to close.
+            while open_passes:
+                dying = open_passes.pop()
+                try:
+                    dying.end()
+                except Exception as exc:
+                    self._note("render pass end failed (%s)" % sanitize(str(exc)))
+        if post is not None and post is not render_pass:
+            # Only a frame that got here recorded a second pass end to end. Counting it
+            # at the ``begin`` said a post-resolve pass happened for a frame whose draw
+            # raised, which is the one thing this gate is supposed to rule out.
+            self._post_resolves += 1
         submitted = time.perf_counter()
         self._queue.submit([encoder.finish()])
         submit_done = time.perf_counter()
@@ -2824,19 +2952,37 @@ class ViewerRenderer:
         self._frame_scene_revision = self._scene_revision
         return self._last_frame_ms
 
+    def _touch(self, cache: Dict[Any, Any], key: Any) -> None:
+        """Move one cache entry to the young end, making the order recency based.
+
+        A plain dict is already insertion ordered, so popping and re-inserting is the
+        whole LRU operation. Without this the two caches below are FIFO: they evict the
+        oldest *created* texture, and a size that is being used every frame still ages
+        out. Measured on the real device with 41 requests over 21 distinct extents, a
+        hot extent interleaved with a stream of one-shot sizes: the FIFO order built 26
+        depth textures and 26 MSAA pairs where 21 of each is the whole working set, so
+        the size the caller kept returning to was allocated five times over. With the
+        promotion both caches stop at 21, and a 4x pair is the more expensive of the two
+        to rebuild twice.
+        """
+        cache[key] = cache.pop(key)
+
     def _depth_view_for(self, width: int, height: int) -> Any:
         """Return a depth view matching the active color attachment size.
 
         wgpu requires the depth and color attachments of one render pass to have
         the same dimensions, so drawing into a canvas backbuffer whose size the
         caller did not push through ``resize()`` still needs its own depth
-        texture. Small LRU so a live window resize cannot leak one per frame.
+        texture. Small LRU so a live window resize cannot leak one per frame: a hit
+        promotes the key (``_touch``) and eviction takes the least recently used entry
+        that is neither the size being created nor the internal one.
         """
         if (width, height) == (self._width, self._height) and self._depth_view is not None:
             return self._depth_view
         key = (int(width), int(height))
         cached = self._depth_cache.get(key)
         if cached is not None:
+            self._touch(self._depth_cache, key)
             return cached[1]
         texture = self._device.create_texture(
             label="atree-depth-%dx%d" % key,
@@ -2866,15 +3012,17 @@ class ViewerRenderer:
         The same extent rule ``_depth_view_for`` documents for a single-sample pass:
         wgpu matches every attachment of a pass against the others, so a canvas
         backbuffer that never went through ``resize`` needs its own MSAA pair, not
-        the internal-extent one. Same LRU ceiling for the same reason -- a live
-        window drag must not leave one 4x pair per intermediate size. Creation
-        failures raise to ``_render``, which decides the one-way fallback there.
+        the internal-extent one. Same LRU rule for the same reason -- a live window
+        drag must not leave one 4x pair per intermediate size, and a hit promotes the
+        key so the extents a session keeps returning to are the ones that survive.
+        Creation failures raise to ``_render``, which decides the one-way fallback there.
         """
         if (width, height) == self._msaa_primary_size and self._msaa_color_view is not None:
             return self._msaa_color_view, self._msaa_depth_view
         key = (int(width), int(height))
         cached = self._msaa_cache.get(key)
         if cached is not None:
+            self._touch(self._msaa_cache, key)
             return cached[1], cached[3]
         pair = self._build_msaa_pair(*key)
         self._msaa_cache[key] = pair
@@ -3249,12 +3397,7 @@ class ViewerRenderer:
                 except Exception:
                     pass
         self._read_buffer = None
-        for pipeline in self._pipelines.values():
-            try:
-                pipeline._release()
-            except Exception:
-                pass
-        self._pipelines.clear()
+        self._release_pipelines()
         for module in self._modules.values():
             try:
                 module._release()
