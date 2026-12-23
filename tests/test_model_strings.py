@@ -102,13 +102,15 @@ from atreeviewer.core.model import HierarchyIndex, HierarchyProjection  # noqa: 
 
 #: The fingerprint of the outward copy freeze, i.e. ``tools/outward_freeze.json``. A
 #: different value means somebody changed an outward sentence, which the contract reserves to the
-#: leader, so this is a pin on purpose and not a stale number.  Re-frozen for the selection tint
-#: pass, which added 23 sentences (the checkable menu item and its tooltip, the status and refusal
-#: lines the switch answers with, and the new verb's grammar doc) and reworded none: diffing the
-#: two freeze documents removes nothing and adds those 23 (1367 strings in 35 files, 61 775
-#: characters). The owner's exemption for a feature that cannot ship without new copy is recorded
-#: at docs/CONTRACT.md 10.96.
-FROZEN_FINGERPRINT = "0bda48ddd7f84fc2"
+#: leader, so this is a pin on purpose and not a stale number.  Re-frozen for the 4x MSAA pass,
+#: which added 37 sentences and reworded none: diffing the two freeze documents removes nothing and
+#: adds those 37 across 3 files (1404 strings in 35 files, 61 775 -> 63 143 characters) -- 22 in
+#: the structural witness under ``atreeviewer/render/_fake.py``, 6 in the probe's refusal notes in
+#: ``device.py``, 9 in the renderer's fallback, target-refusal and pass-end sentences. No stats or
+#: describe key and no wgpu label joined the count: the freeze takes whitespace-bearing literals,
+#: so a key name is not outward copy here. The owner's exemption for a feature that cannot ship
+#: without new copy is recorded at docs/CONTRACT.md 10.98, in the form 10.96 set.
+FROZEN_FINGERPRINT = "d57c1aa8bc4f4329"
 
 #: The label byte bound measured over every label of the four shipped bakes in round 6 and
 #: re-measured by round 7's probe (retired with that forensic record). It is a property of those

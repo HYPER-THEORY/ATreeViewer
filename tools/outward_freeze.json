@@ -1,5 +1,5 @@
 {
- "characters": 61775,
+ "characters": 63143,
  "copy": {
   "atreeviewer/__main__.py": [
    "python -m atreeviewer",
@@ -729,7 +729,29 @@
   ],
   "atreeviewer/render/_fake.py": [
    "brick at %s occupies offset %d on axis %d, outside the 4 wide ",
-   "grid a PackedBrick stores"
+   "grid a PackedBrick stores",
+   "no view",
+   "'%s' (texture '%s', %sx)",
+   "pass %d: the color attachment %s has no resolve target, so ",
+   "its pixels cannot be read back",
+   "pass %d: the color attachment and its resolve target are the same ",
+   "view %s",
+   "pass %d: the resolve target %s is multisampled, and wgpu requires ",
+   "a single sampled resolve target",
+   "pass %d: the color attachment %s is %s while its resolve target ",
+   "%s is %s",
+   "pass %d: the color attachment %s is %s while its resolve target ",
+   "%s is %s",
+   "pass %d: the depth attachment %s has sample count %s but the color ",
+   "attachment %s has %s",
+   "pass %d: the depth attachment %s covers %s but the color attachment ",
+   "%s covers %s",
+   "pass %d: the pipeline '%s' is %dx but its color attachment ",
+   "%s is %dx",
+   "copy_texture_%s names the multisampled texture '%s' (%dx), which ",
+   "wgpu cannot copy",
+   "copy_texture_to_texture goes from '%s' (%dx) to '%s' (%dx), and wgpu ",
+   "requires equal sample counts"
   ],
   "atreeviewer/render/channels.py": [
    "Base Color",
@@ -788,7 +810,13 @@
    "could not create the default wgpu device: %s: %s",
    "wgpu global default",
    "adapter %s lacks required feature(s): %s",
-   "could not create a device on adapter %s: %s: %s"
+   "could not create a device on adapter %s: %s: %s",
+   "%s: %s",
+   "no device to probe: %s",
+   "%s at sample_count=%d was answered with %d samples ",
+   "(a silent downgrade counts as a refusal)",
+   "%s at sample_count=%d was refused: %s",
+   "%s at sample_count=%d produced no texture"
   ],
   "atreeviewer/render/geometry.py": [
    "attribute %r has %d rows but the representation has %d vertices",
@@ -843,6 +871,12 @@
    "assembled shader %s is not pure ASCII at character %d",
    "shader module %s",
    "pipeline %s/%s",
+   "the device answered a %d sample request with %d/%d samples",
+   "no note recorded",
+   "device refused %dx samples (%s)",
+   "msaa unavailable: %s, rendering at 1x",
+   "msaa unavailable: %s, rendering at 1x",
+   "multisampled target build refused at %dx%d (%s)",
    "vertex color mode must be raw or semantic",
    "material %d is not in the bound table of %d rows: its draws are given ",
    "row 0, so the material channels and the material_id channel disagree",
@@ -871,12 +905,15 @@
    "highlight pipeline unavailable (%s), skipping selection ",
    "highlight draws",
    "ViewerRenderer was disposed",
+   "multisampled target refused at %dx%d (%s)",
    "selection highlight is on and %d node ids are selected, but ",
    "no draw record of this frame names one of them",
    "selection highlight is on but nothing is selected, so nothing ",
    "is tinted",
+   "debug overlay unavailable (%s)",
    "debug overlay draw failed (%s)",
    "debug overlay clear failed (%s)",
+   "render pass end failed (%s)",
    "renderer has no color target, call render() first"
   ],
   "atreeviewer/render/voxel.py": [
@@ -1440,9 +1477,9 @@
   ]
  },
  "files": 35,
- "fingerprint": "0bda48ddd7f84fc2",
+ "fingerprint": "d57c1aa8bc4f4329",
  "format": "atreeviewer-outward-freeze/1",
  "generated_by": "py tools/_rename.py --freeze --write",
  "rule": "non-docstring string literal under atreeviewer/ whose text contains whitespace and at least 6 characters",
- "strings": 1367
+ "strings": 1404
 }
