@@ -1181,8 +1181,8 @@ class MsaaBackgroundTest(unittest.TestCase):
 GEOMETRY_SHADERS = ("background", "mesh", "voxel")
 POST_RESOLVE_SHADERS = ("highlight",)
 
-#: The label prefixes the implementation actually uses. ``renderer.py:941`` builds
-#: ``atree-pipeline-<shader>-<fmt>``, ``voxel_compute.py:707`` names the resolve
+#: The label prefixes the implementation actually uses. ``renderer.py:946`` builds
+#: ``atree-pipeline-<shader>-<fmt>-x<samples>``, ``voxel_compute.py:707`` names the resolve
 #: ``atree-voxel-resolve`` and ``debug_overlay.py:1015`` names each overlay pipeline
 #: ``atree-debug-pipeline-<kind>``. Those three modules own their labels and other suites
 #: match on them, so the contract is read off the real strings instead of a guess at new ones.
@@ -1737,6 +1737,93 @@ class MsaaOverlayTest(unittest.TestCase):
             "second pass is still being counted after the layers went off -- either the "
             "overlay flag is not cleared by set_debug_layers([]) or the increment is not "
             "conditional on the pass recording work" % (after, settled),
+        )
+
+    def test_a_post_resolve_pass_that_never_closed_is_not_counted(self):
+        """Contract ``post_resolves`` means a pass that reached the end of its own recording.
+
+        The increment sits after the ``finally`` that closes whatever is still open, so a
+        frame whose post resolve pass throws on ``end`` used to be billed anyway: the
+        cleanup swallowed the only evidence that the pass did not finish, and the counter
+        then said "a second pass recorded something" about a pass that did not. That is the
+        one reading this gate exists to make impossible, so the failure has to suppress the
+        increment. The sentence about it is a fact about one frame, so it belongs to the
+        frame lane, not to the session notes that 10.71 reserves for sentences that stay
+        true.
+        """
+        renderer, _recorder = _fresh_renderer(self, edge=False)
+        renderer.set_debug_layers(["bvh_box"])
+        renderer.render()
+        before = int(self._gates(renderer)["post_resolves"])
+
+        device = renderer._device
+        original = device.create_command_encoder
+        opened = []
+
+        class _FailSecondEnd:
+            """Hand the frame its own pass, then refuse to close the second one."""
+
+            def __init__(self, inner, fail):
+                self._inner = inner
+                self._fail = fail
+
+            def end(self):
+                if self._fail:
+                    raise RuntimeError("injected end failure")
+                return self._inner.end()
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        class _FailingEncoder:
+            """Transparent proxy: only ``begin_render_pass`` differs from the encoder."""
+
+            def __init__(self, inner):
+                self._inner = inner
+
+            def begin_render_pass(self, *args, **kwargs):
+                pass_object = self._inner.begin_render_pass(*args, **kwargs)
+                opened.append(pass_object)
+                return _FailSecondEnd(pass_object, len(opened) > 1)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        def patched_encoder(*args, **kwargs):
+            return _FailingEncoder(original(*args, **kwargs))
+
+        device.create_command_encoder = patched_encoder
+        self.addCleanup(setattr, device, "create_command_encoder", original)
+        try:
+            renderer.render()
+        except Exception:
+            # Whether wgpu then refuses to finish the locked encoder is not what this case
+            # pins; a pass that never closed must not have been counted either way.
+            pass
+        device.create_command_encoder = original
+        harness.assert_true(len(opened) > 1,
+                            "the injected frame never opened a post resolve pass, so it "
+                            "tests nothing (render passes opened: %d)" % len(opened))
+        after = int(renderer.stats()["gates"]["post_resolves"])
+        harness.assert_equal(
+            after, before,
+            'contract "post_resolves counts only a pass that closed": a frame whose second '
+            "pass failed to end still advanced the counter from %d to %d" % (before, after),
+        )
+        stats = renderer.stats()
+        sentence = [text for text in list(stats.get("notes") or [])
+                    if "render pass end failed" in text]
+        harness.assert_true(
+            bool(sentence),
+            "the failed end left no frame-scoped note, so the run reports a silent frame "
+            "that never closed its second pass",
+        )
+        carried = [text for text in (renderer.stats().get("runtime_notes") or [])
+                   if "render pass end failed" in text]
+        harness.assert_equal(
+            carried, [],
+            "a one frame end failure was written into the session notes (%s), which 10.71 "
+            "reserves for sentences that stay true" % (carried,),
         )
 
     def test_overlay_pipelines_and_glyph_atlas_are_single_sample(self):

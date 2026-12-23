@@ -2706,10 +2706,12 @@ class ViewerRenderer:
                             # scene depth left to compare with.
                             "resolve_target": view,
                             "load_op": wgpu.LoadOp.clear,
-                            # Discard, not store. WebGPU only defines a resolve for a color
-                            # attachment whose store op stores, so this is the one line of
-                            # the change that had to be measured rather than reasoned about:
-                            # a bare pass A on this device (4x attachments, 8x8 extent, red
+                            # Discard, not store. Pass finalization resolves a color
+                            # attachment that names a resolve target before it looks at
+                            # the store op, so the discard throws away the multisampled
+                            # image after the resolve has already been written -- which is
+                            # why this reads as a measurement rather than a deduction: on
+                            # this device a bare pass A (4x attachments, 8x8 extent, red
                             # triangle on a clear quad) put 15 of 64 pixels in the resolve
                             # target with store and the same 15 with discard, and a full
                             # frame of the diagonal-edge scene read back byte identical
@@ -2931,13 +2933,25 @@ class ViewerRenderer:
             # frame that opened it. Each end is guarded: an exception is already in
             # flight and must not be replaced by the cleanup, and a pass wgpu already
             # took down on its own has nothing left to close.
+            post_end_failed = False
             while open_passes:
                 dying = open_passes.pop()
                 try:
                     dying.end()
                 except Exception as exc:
-                    self._note("render pass end failed (%s)" % sanitize(str(exc)))
-        if post is not None and post is not render_pass:
+                    # One pass of one frame, so the frame lane: the session lane keeps
+                    # only sentences that stay true, and this one stops being true the
+                    # moment the next frame closes cleanly (10.71).
+                    self._note_frame(
+                        "render pass end failed (%s)" % sanitize(str(exc)))
+                    if dying is post:
+                        # wgpu keeps the encoder locked to the pass that never closed,
+                        # so the submit below fails with a validation error about the
+                        # lock rather than this cause. Counting the frame here would
+                        # bill the very thing the gate exists to rule out.
+                        post_end_failed = True
+        if (post is not None and post is not render_pass
+                and not post_end_failed):
             # Only a frame that got here recorded a second pass end to end. Counting it
             # at the ``begin`` said a post-resolve pass happened for a frame whose draw
             # raised, which is the one thing this gate is supposed to rule out.
@@ -2964,9 +2978,10 @@ class ViewerRenderer:
         hot extent interleaved with a stream of one-shot sizes: the FIFO order built 26
         depth textures and 52 multisampled ones (26 pairs) where 21 of each is the whole
         working set, so the size the caller kept returning to was allocated five times
-        over. With the promotion both caches stop at 21 entries -- the depth cache at 21
-        textures, the MSAA cache at 21 pairs -- and a 4x pair is the more expensive of the
-        two to rebuild twice.
+        over. The promotion bounds builds at that working set: measured across the same
+        run each cache peaks at four textures resident -- the cap is what holds residency
+        down, not the working set -- and 21 is how many it builds in total. A 4x pair is
+        the more expensive of the two to rebuild twice.
         """
         cache[key] = cache.pop(key)
 
