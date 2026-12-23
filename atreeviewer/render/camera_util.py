@@ -28,7 +28,7 @@ DEFAULT_UP = np.array([0.0, 1.0, 0.0], np.float32)
 #: of the eye to content gap and ``FAR_RATIO`` multiplies the content radius, so the
 #: range travels with the camera instead of being a property of one framed pose.
 #: ``MIN_NEAR`` keeps a degenerate gap off a singular projection and ``MAX_DEPTH_RATIO``
-#: caps how wide a range ``depth24plus`` is asked to resolve, which is what stops a
+#: caps how wide a range the depth attachment is asked to resolve, which is what stops a
 #: close up from trading its depth resolution for banding.
 NEAR_RATIO = 0.005
 FAR_RATIO = 12.0

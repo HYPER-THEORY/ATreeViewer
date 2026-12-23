@@ -1280,15 +1280,74 @@ class TestMainWindow(unittest.TestCase):
         # Voxel Backend then Voxel Granularity: the backend says which rasterizer draws the
         # boxes, the granularity says what one box stands for, and ruling 10.67 put the new
         # group beside its sibling instead of at the end of the menu.
+        # Render Settings is the new submenu that carries the two idle/rendering toggles: the
+        # highlight switch plus Stop Rendering When Still, which moves off the top level into it
+        # (dev2 interface), so the top level now ends in the submenu rather than the action.
         self.assertEqual([a.text() for a in render_menu.actions()],
                          ["Fit View", "Channel", "Voxel Backend", "Voxel Granularity",
-                          "Vertex Color", "Debug Layers", "Stop Rendering When Still", ""])
+                          "Vertex Color", "Debug Layers", "Render Settings", ""])
         self.assertTrue(render_menu.actions()[0].isEnabled())
 
         layout_menu.actions()[2].trigger()
         _pump()
         self.assertEqual(self.window.layout_mode(), "split_v")
         self.assertTrue(self.window.action_load.isEnabled())
+
+    def test_render_settings_submenu_carries_the_highlight_switch(self):
+        """Render > Render Settings holds the highlight switch and the moved idle-stop toggle.
+
+        dev2 interface, so every reference to ``render_settings_menu`` /
+        ``action_highlight_selection`` / the ``"selection_highlight"`` state key is RED on
+        ``main`` until dev2 lands -- the point is the frozen contract, not a green tree here.
+
+        Assertions are wording independent on purpose: the submenu's two items are pinned by
+        *identity* against ``window.action_highlight_selection`` and ``window.action_continuous``
+        (dev2 froze the attribute names, not the label text), and the state agreement is read
+        back through ``render_menu_state()`` beside the real ``ViewportTab`` flag rather than
+        against a literal sentence.
+        """
+        render_menu = self._menu("Render")
+        submenu = self.window.render_settings_menu
+        # contract: the submenu is a real child of the top-level Render menu, holding exactly two
+        # items in order -- highlight first, the moved Stop Rendering When Still second -- both
+        # checkable.
+        self.assertEqual(list(submenu.actions()),
+                         [self.window.action_highlight_selection,
+                          self.window.action_continuous],
+                         "Render Settings does not hold highlight then the idle-stop toggle")
+        self.assertTrue(self.window.action_highlight_selection.isCheckable())
+        self.assertTrue(self.window.action_continuous.isCheckable())
+        # Stop Rendering When Still moved off the top level into the submenu, so the top-level
+        # Render menu must no longer list the action itself (the submenu does now).
+        self.assertNotIn(self.window.action_continuous, render_menu.actions(),
+                         "action_continuous is still a top-level Render item")
+
+        # Default off, and the state accessor agrees.
+        self.assertFalse(self.window.action_highlight_selection.isChecked(),
+                         "the highlight switch defaults on (interface: off by default)")
+        self.assertFalse(self.window.render_menu_state()["selection_highlight"],
+                         "render_menu_state disagrees with the default-off check")
+
+        # Checking the switch reaches the tab and the reported state.
+        self.window.action_highlight_selection.trigger()
+        _pump()
+        self.assertTrue(self.window.action_highlight_selection.isChecked())
+        self.assertTrue(self.window.viewport_tab().selection_highlight_enabled(),
+                        "checking the menu item did not reach the viewport tab")
+        self.assertTrue(self.window.render_menu_state()["selection_highlight"],
+                        "render_menu_state lost selection_highlight after checking")
+
+        # The refresh trap (main_window.py:608-612): refreshing the menu must not repaint the
+        # UI check to something that disagrees with the tab's real state.
+        self.window.refresh_render_menu()
+        self.assertEqual(
+            bool(self.window.action_highlight_selection.isChecked()),
+            bool(self.window.viewport_tab().selection_highlight_enabled()),
+            "refresh_render_menu set the highlight tick against the tab's real state")
+        self.assertEqual(
+            bool(self.window.render_menu_state()["selection_highlight"]),
+            bool(self.window.viewport_tab().selection_highlight_enabled()),
+            "render_menu_state(selection_highlight) drifted from the tab after a refresh")
 
     def test_the_hierarchy_menu_runs_the_same_commands_as_the_toolbar(self):
         """Ruling 10.42: no outliner verb is reachable only by finding an 18 px glyph.

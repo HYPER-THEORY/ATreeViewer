@@ -281,8 +281,9 @@ class CommandError(Exception):
 #: Retired nouns a person who learned the old field names types where a verb belongs, and the
 #: command line that answers the question instead.  The measured record here is re-read off
 #: the commit, not assumed: the pre-rename grammar
-#: (``git show 4d19774:atreeviewer/cli/protocol.py``) lists the same 25 command names this
-#: build answers, the two sets are equal, and neither set intersects the eight words this
+#: (``git show 4d19774:atreeviewer/cli/protocol.py``) lists 25 command names and this build
+#: answers exactly those 25 plus ``highlight``, the two older sets otherwise being equal and
+#: neither intersecting the eight words this
 #: table refuses -- so this is a direction, not a rename table.  It refuses a lone
 #: ``cluster`` where a verb belongs, and it refuses to leave the caller with only "unknown
 #: command" after a reading that used to look like "the rows of node 1".  Naming the verb is

@@ -1708,7 +1708,13 @@ class ViewerRenderer:
         The tint is drawn by a second pass (``_encode_highlight``) after the main
         geometry: depth compare forced, depth write off, the accent colour at
         ``channels.HIGHLIGHT_ALPHA``, so the selected node's own representation is
-        dyed even where other geometry occludes it. The switch stores the normalized
+        dyed even where other geometry occludes it. Reading no depth is also what lets
+        several surfaces of that one node cover a single pixel -- the CPU expanded voxel
+        boxes along a ray, a two sided material's front and back face -- and each of them
+        lays its layer, so a stacked pixel walks toward the flat accent colour instead of
+        resting at one blend. Nothing dedups it: the frame's depth attachment is
+        ``depth24plus``, which has no stencil plane, and the format that would is a wgpu
+        feature the app's device does not ask for. The switch stores the normalized
         bool and moves ``_scene_revision`` so the ``read_pixels`` memo cannot serve a
         copy of a target drawn under the other setting; it never rebuilds the draw
         records, because it changes only what the frame encodes. Returns the value

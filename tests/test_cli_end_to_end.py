@@ -2136,6 +2136,29 @@ class NewVerbTest(CliSessionCase):
         harness.assert_failed(self.send("material 0 double_sided maybe"), "on or off", "bad state")
         harness.assert_failed(self.send("material 99 double_sided on"), "material", "unknown material")
 
+    def test_highlight_verb_is_in_the_grammar(self):
+        """dev3 adds a ``highlight`` verb for the selection tint, on its own API.
+
+        The frozen CLI interface is the triple
+        ``("highlight", "[on|off]", "tint the selected nodes' representations through geometry")``
+        in ``protocol.COMMANDS``. It is asserted here *independently* of the overlay triple
+        ``("set_debug_layers", "set_debug_source", "set_debug_selection")`` (test_debug_layer_grammar
+        above): the tint rides ``set_selection_highlight``, a different setter that merely shares the
+        ``set_debug_selection`` id carrier, so its grammar and its support probe stand alone. RED on
+        ``main`` until dev3 lands -- the grammar loop never mentions it, so it fails rather than skips.
+        """
+        names = [name for name, _usage, _doc in protocol.COMMANDS]
+        self.assertIn("highlight", names, "the grammar must advertise the highlight verb")
+        usage = dict((name, text) for name, text, _doc in protocol.COMMANDS)
+        self.assertIn("on|off", usage["highlight"], "highlight takes an on|off argument")
+        docs = dict((name, doc) for name, _usage, doc in protocol.COMMANDS)
+        self.assertTrue(docs["highlight"].isascii(), "a grammar doc line stays pure ASCII")
+        text = protocol.help_text("highlight")
+        self.assertIn("highlight", text, "help must document the highlight verb")
+        self.assertTrue(text.isascii())
+        # The verb refuses a bad state word the same way every other on|off switch does.
+        harness.assert_failed(self.send("highlight sideways"), "on or off", "bad highlight state")
+
 
 # -----------------------------------------------------------------------------
 # real GPU pixel evidence (contract 9.4)
@@ -2507,6 +2530,72 @@ class PixelEvidenceTest(unittest.TestCase):
             harness.assert_frames_match(plain, restored, "debug none restores the plain frame")
         finally:
             self.controller.apply_debug_layers("none", False)
+            self.restore(was)
+            self.controller.drive_camera("fit", [])
+
+    def test_selection_highlight_switch_reaches_the_renderer(self):
+        """The ``highlight`` verb drives ``set_selection_highlight`` and a later selection
+        change reaches the renderer through the same ``set_debug_selection`` carrier.
+
+        This is the independent assertion for the tint API, deliberately kept apart from the
+        overlay triple ``("set_debug_layers", "set_debug_source", "set_debug_selection")`` used
+        by :meth:`test_debug_layers_change_pixels`: the tint rides ``set_selection_highlight``, a
+        separate setter that only shares the selection id list. Probing the renderer for that one
+        member (and skipping by that gap alone) is what makes the claim independent rather than a
+        restatement of the debug path. RED/skip on ``main`` until dev1 and dev3 land -- the member
+        is not there yet, so the probe short-circuits to a documented skip.
+        """
+        bound = self.controller.renderer_binding()
+        gaps = self.controller.renderer_gaps(("set_selection_highlight",))
+        if gaps:
+            harness.skip_blocked(
+                "dev2",
+                "9.2",
+                "%s, the renderer this session is bound to, does not expose %s, so the tint switch "
+                "has nothing to reach and no highlight selection evidence exists"
+                % (bound, ", ".join(gaps)),
+            )
+            return
+        nodes = self.controller.node_ids()
+        self.assertGreaterEqual(len(nodes), 2, "the fixture needs two nodes to show a selection move")
+        first, second = int(nodes[0]), int(nodes[1])
+        was = self.show([first])
+        try:
+            self.controller.drive_camera("fit", [])
+            self.measure(channel="vertex_normal", name="hl_first.png")
+            reply = self.controller.set_selection_highlight(True)
+            self.assertIsInstance(reply, dict, "set_selection_highlight answers the envelope dict")
+            # ruling 10.73 pair: the switch either reached the bound instance or queued, never both.
+            self.assertFalse(
+                bool(reply.get("applied")) and bool(reply.get("pending")),
+                "applied and pending are two answers to one question: %r" % (reply,),
+            )
+            self.assertTrue(
+                bool(reply.get("applied")) or bool(reply.get("pending")),
+                "the bound %s has set_selection_highlight, so the switch reached an instance or "
+                "queued for the first frame: %r" % (bound, reply),
+            )
+            self.assertTrue(self.controller.selection_highlight(), "the controller lost the switch")
+            self.assertTrue(
+                self.controller.renderer.selection_highlight_enabled(),
+                "the tint switch did not reach the bound %s" % bound,
+            )
+            self.assertIn(
+                first, self.controller.renderer.debug_selection(),
+                "the selected node did not reach the renderer on the existing carrier",
+            )
+            # A later selection change must reach the renderer too: re-issuing the verb (exactly what
+            # ``highlight on`` sends) re-pushes the current selection, so the tint tracks the move
+            # instead of freezing on the first pick.
+            self.show([second])
+            self.controller.set_selection_highlight(True)
+            self.measure(channel="vertex_normal", name="hl_second.png")
+            debug_selection = self.controller.renderer.debug_selection()
+            self.assertIn(second, debug_selection, "the moved selection did not reach the renderer")
+            self.assertNotIn(first, debug_selection, "the tint kept an id the caller stopped selecting")
+        finally:
+            if hasattr(self.controller, "set_selection_highlight"):
+                self.controller.set_selection_highlight(False)
             self.restore(was)
             self.controller.drive_camera("fit", [])
 
