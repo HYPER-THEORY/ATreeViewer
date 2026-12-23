@@ -7209,6 +7209,23 @@ highlight / debug overlay；这份清单当前写在 `atreeviewer/render/rendere
 边不会漂移。由此得到两个看得见的后果：闭合网格每像素只叠一层 -- 背面被裁掉，正反
 两面不会各染一次；贴图镂空处不被染色 -- 主管线因 clip 丢弃的像素，叠加遍同样丢弃。
 
+**沿视线的叠色会累加，去重那条路被实测否掉。** 上一段的"闭合网格每像素只叠一层"是推
+理，本轮把它量过。度量是层比 `f = (tinted - plain) / (accent - plain)`：叠一层等于
+`alpha` 即 0.35，叠 k 层等于 `1 - (1 - 0.35)^k`。
+`tests/test_render_selection_highlight.py` 的 `HighlightRealPixelsTest` 在真实像素上跑
+它，`test_selected_mesh_tints_exactly_one_layer` 测得网格像素的 `f` 与 0.35 的最大偏差
+在 0.06 之内，背面裁剪确实把每像素压到一层。体素这一侧不成立：叠加遍按 10.96 自己的裁定把体素按 CPU 展开成盒子壳再画，一条穿过实
+心区的射线会连着撞两三片壳，同一像素因此被叠不止一层，朝不透明方向走。所以
+`test_stacked_voxel_shells_tint_at_least_once_and_never_past_the_accent` 只断言两头都成
+立的那句话 -- 中位数落在 0.35 一层处，最坏不超过主题绿本身。按像素去重的正解是给深度
+附件一个模板平面，让一个像素每帧只被叠一次；它在这份代码里落不了地，原因是可核查的：
+帧的深度附件是 `depth24plus`，没有模板平面，而有的 `depth32float-stencil8` 是 wgpu 的
+feature-gated 格式，`ViewerRenderer` 经 `wgpu.utils.get_default_device()` 拿到的那台设
+备没有申请这个 feature，实测报 `Features(DEPTH32FLOAT_STENCIL8) are required but not
+enabled on the device`。为一层叠色改动整个应用的设备 feature 策略，代价不成比例；已定
+价的后续路线是另开一遍渲染、自带一张私有深度附件，只为本节点重画几何 -- 那才是既不影
+响主管线深度、又能每像素恰好一层的做法。本轮不做，记在这里备查。
+
 **compute 后端下，被高亮的体素仍走 hardware。** 体素后端为 compute 时，被高亮的体
 素表示不受 `atreeviewer/render/renderer.py:_encode_draws` 里 resolve skip 分支的
 影响：叠加遍照旧把盒子按 CPU 展开、走 hardware 三角形管线二次绘制。原因写在
@@ -7227,26 +7244,41 @@ accent 标注选中节点 -- 本轮不因此引入互斥，也**不改动**六�
 `atreeviewer/cli/protocol.py:DEBUG_LAYERS`；高亮开关不是第七个层，也不借用层的词汇。
 
 **对 10.90 的豁免，由负责人逐项签署。** 这是本节最重要的一段。负责人在本轮明确授
-权新增下列对外可见字符串，逐类点名：一个子菜单标签（`Render Settings`）；一个菜单
-项标签（`<待填：高亮开关的菜单项措辞，归 dev3>`）；一个 tooltip（`<待填：高亮开关
-的 tooltip 措辞，归 dev3>`）；一个 CLI 动词及其 usage 与 doc（`<待填：动词、usage
-与 doc 的措辞，归 dev3>`，进入 `atreeviewer/cli/protocol.py:COMMANDS` 的三元组表）；
-它的 `--json` 回复键（`<待填：回复键，归 dev3>`）；以及状态栏文案（`<待填：状态栏
-文案，归 dev3>`，经 `atreeviewer/ui/main_window.py:report_status` 报出）。随这些串
-落地，`tools/outward_freeze.json` 在同一次提交里重新冻结 --
-`py tools/_rename.py --freeze --write` 重跑一遍，计数与新指纹回填此处
-`<待填：重冻结的计数、字符数与新指纹>` --
-`tests/test_model_strings.py:FROZEN_FINGERPRINT` 更新为同一个新指纹。这是一次有负
-责人授权的例外，与 10.95 那次同形：动串的正是这项冻结所服务的人。它**不是**把
+权新增下列对外可见字符串，逐类点名。子菜单标签：源码里写 `render settings`，经
+`atreeviewer/ui/theme.py:title_case` 读作 `Render Settings`。菜单项标签：源码里写
+`highlight the selected representation`，同一道规则把它显示成
+`Highlight the Selected Representation`。tooltip：`lay a translucent theme-green wash
+over the selected node's own geometry, drawn over everything else in the frame`。
+CLI 动词 `highlight`，usage `[on|off]`，doc `tint the selected nodes' representations
+through geometry`，进 `atreeviewer/cli/protocol.py:COMMANDS` 的三元组表；它的
+`--json` 回复键是 `enabled`、`applied`、`pending`、`selection`、`renderer`、`state`，
+由 `atreeviewer/cli/controller.py:set_selection_highlight` 交出；状态栏文案
+`highlight selected representation: %s`，经
+`atreeviewer/ui/main_window.py:report_status` 报出。随这些串落地，
+`py tools/_rename.py --freeze --write` 在同一次提交里重跑
+`tools/outward_freeze.json`：条目从 1344 增至 1367，字符数从 60 934 增至 61 775，
+文件数仍是 35，指纹从 `e6a9ac833ceb8cbb` 换成 `0bda48ddd7f84fc2`，
+`tests/test_model_strings.py:FROZEN_FINGERPRINT` 同步为后者。把新旧两份冻结文档逐条
+对比，删除 0 条、改写 0 条，只有 19 条净增，分布在 5 个文件 --
+`atreeviewer/cli/controller.py` 4 条、`atreeviewer/cli/protocol.py` 1 条、
+`atreeviewer/render/renderer.py` 6 条、`atreeviewer/ui/main_window.py` 6 条、
+`atreeviewer/ui/viewport_tab.py` 3 条 -- 其中若干条是一句话在源码里的两半。这是一次
+有负责人授权的例外，与 10.95 那次同形：动串的正是这项冻结所服务的人。它**不是**把
 10.90 打开一条 `--freeze` 通路 -- 上面点名的类别之外，字符串冻结逐字仍立；哪个波
 次想动名单之外的串，仍要在动手之前先交给负责人。
 
-**像素基线本轮不重录，以及为什么。**
-`tools/visual_acceptance.py:BASELINE_SUBSET` 的五张基帧 -- 含
-`03_selection_single_viewport` -- 在本开关默认关闭时逐像素与现基线相等：叠加遍在这
-五帧里从未被触发，`03_selection_single_viewport` 钉住的仍是选择上帧之后既有的画面，
-不是本轮新增的这层绿。所以本轮不需要 `--record`，10.90 为重录立的那道负责人门禁在
-这里无需启动；验收方式就是跑现有五张基帧的回归，五帧全等即通过。
+**像素基线本轮不重录，以及实测到的那三帧。** 按负责人的裁定只跑现有回归、不
+`--record`，所以 10.90 为重录立的那道门禁本轮无需启动。实测结果分两半。开关默认关闭
+时，`01_empty_viewport` 与 `02_viewport_after_load` 两张视帧基帧逐位相等 -- mean_abs
+0.000、worst channel 1 -- 叠加遍在 `tools/visual_acceptance.py:BASELINE_SUBSET` 的五帧
+里从未被触发。另外三帧相对 2026-12-20 录的存档已经漂移：`02_hierarchy_outliner`
+mean_abs 0.573、`03_selection_single_viewport` 3.298、`09_material_editor` 0.756。但
+漂移不是本改动带来的 -- 把同一套回归在改动之前那个提交 `ef6edea` 的干净工作树里重跑
+一遍，三帧的 mean_abs、shifted、worst channel 与 moved region 逐项相同。逐帧看过差异
+也印证这一点：outliner 差在树上展开的节点编号不同，material editor 差在整列滑杆错位
+一行，`03_selection_single_viewport` 差在存档里那一帧根本没画体素而如今画了。三帧存档
+过期是既有状况，另案处理，本改动没有替它重录的授权；本节要钉住的是"开关关闭时本改动
+不动任何一个像素"，两帧全等与三帧同数漂移合起来正是它的证据。
 
 **代码侧冻结的名字与门禁。** 本节为代码侧冻结下列接口名：
 `atreeviewer/render/renderer.py:set_selection_highlight` 打开与关闭叠加、
@@ -7257,15 +7289,23 @@ accent 标注选中节点 -- 本轮不因此引入互斥，也**不改动**六�
 落到同一组入口，不允许任何一侧另存一份高亮状态。本节所有代码引用按 10.91 的
 `<path>/<file>.py:<symbol>` 形式点名拥有该事实的符号；按 10.93，改动手册的提交要
 跑锚点门禁，而检查器的替代者尚未落地 `tools/`，所以本节交付时按 10.91 的五种缺陷
-形式逐段人工核对过 diff。上面点名的新符号此刻还不在代码库里 -- 手册先于代码落地，
-等实现波次合入之后，锚点门禁要对着它们重跑一次，那才是本节引用的真正验收。
+形式逐段人工核对过 diff。本节先于代码落地，上面点名的新符号如今都在树里：
+`atreeviewer/render/channels.py:HIGHLIGHT_ALPHA` 量得 0.35，
+`atreeviewer/render/renderer.py:set_selection_highlight` 与
+`atreeviewer/render/renderer.py:selection_highlight_state` 是渲染器侧唯一的一份高亮状态，
+`atreeviewer/render/renderer.py:_encode_highlight` 记录叠加遍。实现波次合入之后锚点门禁
+已对着它们重跑：`py tools/_rename.py --gate` 逐条解析本节引用的每一条代码交叉引用并放行，
+同时报出对外串与冻结点 `0bda48ddd7f84fc2` 一致、1367 条。
 
 **没有覆盖到什么。** 本节只管到渲染侧这一层叠色与它的两个入口：叠加色与 alpha 没有
 旋钮（裁定段），后代不参与（范围段），开关不持久化（默认段），六个调试层名单与 CLI
-的层列表原封不动（独立段）。上文 `<待填：...>` 的措辞归 dev3，定稿后由负责人替换；
-`README.md` 不在本提交改动 -- 新动词要进它的命令表、以及
-`tests/test_static_rules.py` 锁定镜像的那张覆盖地图，改动随占位符一并交负责人裁
-决。
+的层列表原封不动（独立段）。上文占位符里的措辞已由负责人按定稿串替换，逐字与代码同
+一条；`README.md` 也随本轮改动 -- 命令表加了 `highlight` 那一行，
+`tests/test_static_rules.py` 锁定镜像的那张覆盖地图把第 6 行的命令清单与用例清单同
+步补上，两处都跟着代码走。仍然没有覆盖到的：体素壳沿视线累加是被接受而非被修掉的
+（累加段），基线五帧里没有一帧开着这个开关 -- 开关打开后的画面由
+`tests/test_render_selection_highlight.py` 的真实像素用例钉住，不进存档；漂移的那三帧
+存档过期是既有状况，本节没有替它重录，也没有替它把容差放宽。
 
 ## 附录 C. 文档清理，以及一个已退役指针的去向
 
