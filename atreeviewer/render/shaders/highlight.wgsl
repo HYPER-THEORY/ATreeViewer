@@ -9,7 +9,7 @@
 // on top of the frame even where other geometry occludes the representation.
 //
 // The flat colour below mirrors channels.ACCENT_RGB (0.0, 229/255, 160/255, the
-// accent #00E5A0 of contract 9.2) and channels.HIGHLIGHT_ALPHA (0.35), both in
+// accent #00E5A0 of contract 9.2) and channels.HIGHLIGHT_ALPHA (0.75), both in
 // display space: finalize() re-encodes them for an srgb target exactly as the
 // mesh pass does. The three numbers are literals here because WGSL has no
 // include, the same mirror the overlay label colour keeps.
@@ -79,6 +79,6 @@ fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
     if (shaded.clipped) {
         discard;
     }
-    return finalize(vec4<f32>(0.0, 0.8980392156862745, 0.6274509803921569, 0.35),
+    return finalize(vec4<f32>(0.0, 0.8980392156862745, 0.6274509803921569, 0.75),
                     Frame.srgb_target);
 }

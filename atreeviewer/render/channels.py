@@ -707,7 +707,7 @@ LABEL_RGB = (1.0, 1.0, 1.0)
 
 #: Alpha of the selection highlight tint, display space. Paired with ``ACCENT_RGB``;
 #: ``shaders/highlight.wgsl`` repeats both numbers because WGSL has no include.
-HIGHLIGHT_ALPHA = 0.35
+HIGHLIGHT_ALPHA = 0.75
 
 
 def is_debug_layer(name) -> bool:

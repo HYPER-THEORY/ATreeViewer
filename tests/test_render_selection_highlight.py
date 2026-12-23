@@ -10,7 +10,7 @@ Feature (frozen interface, the three dev layers implement to this): a checkable
 ``Render > Render Settings`` switch tints the *selected* nodes' own representations
 -- the record whose ``node`` is in the selection set, never its descendants -- with a
 translucent theme-green ``channels.ACCENT_RGB`` (``#00E5A0``) at a fixed
-``channels.HIGHLIGHT_ALPHA == 0.35``, composited a second time over every pixel with
+``channels.HIGHLIGHT_ALPHA == 0.75``, composited a second time over every pixel with
 ``depth_compare = always`` + ``depth_write = False`` + src-alpha blending so occluded
 geometry still shows the tint. The selected ids travel on the existing
 ``set_debug_selection`` carrier; the highlight is completely independent of the
@@ -69,10 +69,10 @@ WIDTH, HEIGHT = 320, 200
 #: The frozen tint colour and alpha. ACCENT_RGB exists on main (channels.py:704); the
 #: alpha is the constant the tint pass reads, frozen not per-call.
 FROZEN_ACCENT_RGB = (0.0, 229.0 / 255.0, 160.0 / 255.0)
-FROZEN_HIGHLIGHT_ALPHA = 0.35
+FROZEN_HIGHLIGHT_ALPHA = 0.75
 #: How far a tinted pixel may sit from exactly one ``HIGHLIGHT_ALPHA`` layer, expressed as
 #: the layer fraction rather than LSB: rounding in the fixed point target moves a fraction
-#: by well under a percent, while a second stacked layer moves it from 0.35 to 0.5775.
+#: by well under a percent, while a second stacked layer moves it from 0.75 to 0.9375.
 LAYER_SLACK = 0.06
 #: A channel narrower than this many LSB between the plain pixel and the accent carries no
 #: usable signal, because dividing rounding into a difference of a few LSB invents a layer.
@@ -411,14 +411,14 @@ class HighlightSurfaceTest(unittest.TestCase):
         )
 
     def test_highlight_alpha_constant_is_frozen(self):
-        # contract: channels.HIGHLIGHT_ALPHA == 0.35, a constant and not an argument.
+        # contract: channels.HIGHLIGHT_ALPHA == 0.75, a constant and not an argument.
         self.assertTrue(
             hasattr(channels, "HIGHLIGHT_ALPHA"),
             "channels carries no HIGHLIGHT_ALPHA: the tint alpha has no single source",
         )
         self.assertAlmostEqual(
             float(channels.HIGHLIGHT_ALPHA), FROZEN_HIGHLIGHT_ALPHA, places=6,
-            msg="the tint alpha is frozen at 0.35, not a per-call parameter",
+            msg="the tint alpha is frozen at 0.75, not a per-call parameter",
         )
 
     def test_highlight_shader_is_pure_ascii_and_assembles(self):
