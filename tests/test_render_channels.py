@@ -101,6 +101,58 @@ LSB_TOLERANCE = 2
 WIDTH = 480
 HEIGHT = 300
 
+#: Contract 10.98: geometry writes alpha 1.0 into a multisampled target cleared to
+#: ``(0, 0, 0, 0)``, so the resolve of ``n`` samples leaves the alpha lane of the presented frame
+#: holding that pixel's own coverage -- ``round(255 * k / n)``, which at 4 samples measures as 64,
+#: 127, 191 or 255. A pixel at or above this bar is one every sample of which hit geometry, which is
+#: the only kind of pixel whose colour is the geometry colour rather than a weighting of it. Cases
+#: that compare pixels to a stored value read this mask; the same files used to be able to ask
+#: ``alpha > 0``, which said the same thing at one sample per pixel.
+FULL_COVERAGE_ALPHA = 250
+
+
+def painted(pixels):
+    """Mask of the pixels *every* sample of which hit geometry, per contract 10.98."""
+    return pixels[..., 3] >= FULL_COVERAGE_ALPHA
+
+
+def ring_pixels(pixels):
+    """Mask of the partially covered pixels: the anti aliased edge the 4x pass buys."""
+    return (pixels[..., 3] > 0) & (pixels[..., 3] < FULL_COVERAGE_ALPHA)
+
+
+def coverage_grid(samples):
+    """Alpha values a frame resolved from ``samples`` coverage weights can carry, +-1 LSB.
+
+    The step is the resolver's business -- this device lands 127 where ``255 * 2 / 4`` says 127.5 --
+    and the gate is about there being one value per coverage weight rather than an arbitrary alpha.
+    """
+    out = set()
+    for weight in range(samples + 1):
+        base = int(round(255.0 * weight / float(samples)))
+        out.update(value for value in (base - 1, base, base + 1) if 0 <= value <= 255)
+    return out
+
+
+def assert_coverage_ladder(case, pixels, label, samples=None):
+    """Say the alpha lane of ``pixels`` is sample coverage and nothing else.
+
+    Readback helpers in this file take "covered" to mean "opaque"; contract 10.98 makes that a two
+    valued question at the outline, so the ladder is what the rest of the case leans on. A frame
+    with an alpha of, say, 200 either came from a blend mode the pass does not use or from the leaf
+    alpha cutout, and neither belongs in a geometry coverage gate.
+    """
+    samples = int(_STATE["renderer"].sample_count) if samples is None else int(samples)
+    seen = {int(value) for value in np.unique(pixels[..., 3])}
+    case.assertEqual(
+        sorted(seen - coverage_grid(samples)), [],
+        "%s: the alpha lane holds %s, which is not a coverage weight of a %d sample resolve (%s)"
+        % (label, sorted(seen - coverage_grid(samples)), samples,
+           sorted(coverage_grid(samples))),
+    )
+    return samples
+
+
 _STATE = {}
 
 
@@ -552,10 +604,10 @@ class RenderChannelTest(unittest.TestCase):
         """No channel may leave the covered area transparent or unpainted."""
         for name in channels.ALL_CHANNELS:
             pixels = render_plane(name, background=False)
-            painted = pixels[..., 3] > 0
+            covered = pixels[..., 3] > 0
             self.assertGreater(
-                int(painted.sum()), WIDTH * HEIGHT * 0.95,
-                "channel %s painted only %d pixels" % (name, int(painted.sum())),
+                int(covered.sum()), WIDTH * HEIGHT * 0.95,
+                "channel %s painted only %d pixels" % (name, int(covered.sum())),
             )
             centre = pixels[HEIGHT // 2, WIDTH // 2]
             self.assertNotEqual(
@@ -1364,10 +1416,28 @@ class RenderChannelTest(unittest.TestCase):
         self.assertEqual(semantic.shape, (HEIGHT, WIDTH, 4))
         covered = raw[..., 3] > 0
         self.assertGreater(int(np.count_nonzero(covered)), 2000, "the cube did not draw")
-        # Every pixel the geometry reaches stays fully opaque in both modes: the
-        # alpha channel is coverage here, not the stored vertex alpha.
-        self.assertEqual(int(np.count_nonzero(raw[..., 3][covered] < 255)), 0)
-        self.assertEqual(int(np.count_nonzero(semantic[..., 3][covered] < 255)), 0)
+        # Contract 10.98: the alpha lane of a resolved frame is sample coverage, so a pixel of the
+        # ring along the cube's silhouette reads 64, 127 or 191 rather than 255 -- measured 506 such
+        # pixels on this fixture, and they are the anti aliasing this pass exists to produce, not the
+        # stored vertex alpha reaching the target. What the case is about is the second thing: a
+        # pixel every sample of which hit the cube is opaque in both modes, and switching the encoding
+        # does not move coverage at all. That is a stricter pair than "no covered pixel is below 255",
+        # which is what it used to say, and it is the same claim on the pixels that have a claim.
+        assert_coverage_ladder(self, raw, "raw vertex_color")
+        assert_coverage_ladder(self, semantic, "semantic vertex_color")
+        solid = painted(raw)
+        self.assertEqual(int(np.count_nonzero(raw[..., 3][solid] != 255)), 0,
+                         "a fully covered pixel of the raw frame is not opaque")
+        self.assertEqual(int(np.count_nonzero(semantic[..., 3][painted(semantic)] != 255)), 0,
+                         "a fully covered pixel of the semantic frame is not opaque")
+        self.assertTrue(
+            np.array_equal(raw[..., 3], semantic[..., 3]),
+            "the two encodings disagree about coverage: %d pixels carry a different alpha"
+            % int(np.count_nonzero(np.any(raw[..., 3:4] != semantic[..., 3:4], axis=2))),
+        )
+        self.assertGreater(int(np.count_nonzero(ring_pixels(raw))), 0,
+                           "the cube painted no partially covered pixel, so the 4x geometry pass "
+                           "resolved nothing to compare the two encodings over")
         changed = int(np.count_nonzero(np.any(raw != semantic, axis=2) & covered))
         self.assertGreater(changed, 200, "the semantic mode changed nothing")
         self.assertEqual(
@@ -1441,26 +1511,54 @@ class RenderChannelTest(unittest.TestCase):
         camera = camera_util.fit_view(dense.bounds, WIDTH / HEIGHT)[:3]
         pixels = self._render_scene(scene, camera, channel="vertex_normal",
                                     background=False)
-        painted = pixels[..., 3] > 0
+        touched = pixels[..., 3] > 0
         self.assertGreater(
-            int(painted.sum()), WIDTH * HEIGHT * 0.25,
-            "the fitted voxel representation covered only %d pixels" % int(painted.sum()),
+            int(touched.sum()), WIDTH * HEIGHT * 0.25,
+            "the fitted voxel representation covered only %d pixels" % int(touched.sum()),
         )
         self.assertLess(
-            int(painted.sum()), WIDTH * HEIGHT,
+            int(touched.sum()), WIDTH * HEIGHT,
             "the voxels covered the whole frame, the camera is not fitted",
         )
         normals = self._render_scene(scene, camera,
                                      channel="vertex_normal", background=False)
+        assert_coverage_ladder(self, normals, "needle voxel block")
         # The fake voxel attribute is a flat +Z normal and the byte above says the
         # distribution is a needle, so every drawn texel is the same color, which also
-        # proves the attributes survived expansion.
-        values = np.unique(normals[painted][:, :3], axis=0)
+        # proves the attributes survived expansion. Contract 10.98 says which texels that
+        # sentence covers: a pixel every sample of which hit the block holds the attribute,
+        # and a ring pixel holds the same colour times its coverage -- measured 459 ring
+        # pixels reading [32, 32, 64], [64, 64, 127] and [95, 95, 191] under a solid frame
+        # of [127, 127, 255], which is one quarter, one half and three quarters of it. So
+        # the needle is asserted over the solid mask and the ring is asserted to be scalings
+        # of that same needle, which says more than the old single value set did.
+        solid = painted(normals)
+        values = np.unique(normals[solid][:, :3], axis=0)
         self.assertEqual(
             int(values.shape[0]), 1, "voxel normals vary: %s" % values[:4].tolist()
         )
         self.assertTrue(all(abs(int(v) - 128) <= 1 for v in values[0][:2]))
         self.assertEqual(int(values[0][2]), 255)
+        ring = ring_pixels(normals)
+        ring_rows = np.unique(normals[ring][:, :3], axis=0)
+        pure = values[0].astype(np.float64)
+        samples = int(_STATE["renderer"].sample_count)
+        off = [min(
+            float(np.max(np.abs(row - pure * float(weight) / float(samples))))
+            for weight in range(1, samples)
+        ) for row in ring_rows]
+        self.assertLessEqual(
+            max(off, default=0.0), 1.0,
+            "a partially covered pixel of a needle representation is not the needle scaled by its "
+            "coverage: worst %s LSB against %s over %d ring pixels"
+            % (round(max(off, default=0.0), 2), pure.tolist(), len(off)),
+        )
+        if samples > 1:
+            self.assertGreater(
+                int(ring.sum()), 0,
+                "the block painted no partially covered pixel, so the resolve produced the outline "
+                "one sample per pixel would have",
+            )
         # The same representation with the fixture's byte of 0.25 says the lobe has width, and
         # from contract 10.58 the channels read that: the painted direction is the mean of
         # the visible half, which leans off the axis toward the eye. A solid block is a
@@ -1474,7 +1572,10 @@ class RenderChannelTest(unittest.TestCase):
             [RenderItem(geo=_STATE["renderer"].geometry_cache.upload(
                 wide, ident), node=23, representation_index=23)],
             camera, channel="vertex_normal", background=False)
-        wide_mask = wide_frame[..., 3] > 0
+        # Same reason as above for the needle: the share of the axis is a property of the direction
+        # the geometry stores, and a ring pixel reports the mean of one sample set scaled by its
+        # coverage, which drags ``share.min()`` toward zero without any voxel turning that way.
+        wide_mask = painted(wide_frame)
         wide_values = np.unique(wide_frame[wide_mask][:, :3], axis=0)
         self.assertGreater(
             int(wide_values.shape[0]), 1,
@@ -1507,9 +1608,14 @@ class RenderChannelTest(unittest.TestCase):
             other = self._render_scene(scene, camera, channel=channel,
                                        background=False)
             self.assertEqual(
-                int(np.count_nonzero(other[..., 3] > 0)), int(painted.sum()),
+                int(np.count_nonzero(other[..., 3] > 0)), int(touched.sum()),
                 "channel %s changed the covered pixel count of the voxel representation"
                 % channel,
+            )
+            self.assertEqual(
+                int(np.count_nonzero(painted(other))), int(solid.sum()),
+                "channel %s changed how many pixels of the voxel representation every sample "
+                "covers, which is depth and outline and not the attribute on show" % channel,
             )
 
     # -- timing, sizing, lifetime ----------------------------------------
@@ -2169,6 +2275,9 @@ class RenderChannelTest(unittest.TestCase):
             pixels = self._render_scene(
                 items, camera, channel=channel, background=True, materials=materials
             )
+            empty = self._render_scene(
+                [], camera, channel=channel, background=True, materials=materials
+            )
             path = offscreen.save_png(pixels, os.path.join(out, "%s.png" % channel))
             self.assertTrue(os.path.isfile(path))
             self.assertGreater(os.path.getsize(path), 500, path)
@@ -2181,11 +2290,55 @@ class RenderChannelTest(unittest.TestCase):
                 "%s: the two items together did not cover the union of their parts"
                 % channel,
             )
-            inside = np.any(bare != pixels, axis=2) & covered
+            assert_coverage_ladder(self, bare, "%s bare frame" % channel)
+            # 10.98 keeps the promise above for the pixels whose every sample hit the
+            # geometry and changes it for the ring. The background triangle is drawn first
+            # into the multisampled target and the geometry over it, so a covered sample
+            # ends up holding the attribute alone while an uncovered one keeps its gradient
+            # value, and the resolve averages the four. A solid pixel therefore has no room
+            # left for the background, but a ring pixel is the mixture its coverage asks for,
+            # measured against the same background drawn with nothing in the scene. Of the
+            # 20701 geometry pixels of this scene 433 changed between the two passes and all
+            # 433 are ring pixels: not one solid pixel moved, every one of the changed pixels
+            # is counted by the mixture, and the worst deviation is 1.2 LSB -- the bound
+            # below is 2.0 because the weight is read off the {64, 127, 191} ladder rather
+            # than exactly k/4 (half an LSB of a 255 scale) and each stored byte is itself
+            # rounded (another half).
+            solid = painted(bare)
+            inside = np.any(bare != pixels, axis=2) & solid
             self.assertEqual(
                 int(np.count_nonzero(inside)), 0,
-                "%s: the background pass changed a geometry pixel" % channel,
+                "%s: the background pass changed a pixel every sample of which hit the "
+                "geometry, so it is laid over the frame rather than under it" % channel,
             )
+            ring = ring_pixels(bare)
+            if int(_STATE["renderer"].sample_count) > 1:
+                self.assertGreater(
+                    int(ring.sum()), 0,
+                    "%s: this scene has no partially covered pixel at all" % channel,
+                )
+            if int(ring.sum()):
+                weight = bare[..., 3].astype(np.float64) / 255.0
+                mixed = (bare[..., :3].astype(np.float64)
+                         + empty[..., :3].astype(np.float64) * (1.0 - weight[..., None]))
+                worst = float(np.max(np.abs(
+                    mixed - pixels[..., :3].astype(np.float64))[ring]))
+                self.assertLessEqual(
+                    worst, 2.0,
+                    "%s: a ring pixel is not the geometry plus the share of background its "
+                    "own coverage leaves out: worst %.1f LSB over %d pixels"
+                    % (channel, worst, int(ring.sum())),
+                )
+                # The law above would be satisfied by nothing if the shot were identical to
+                # the bare frame, so the change itself is counted: a ring pixel does move,
+                # except where the gradient already is the attribute it covers.
+                moved = int(np.count_nonzero(np.any(bare != pixels, axis=2) & ring))
+                self.assertGreater(
+                    moved, int(ring.sum()) * 0.5,
+                    "%s: the background changed only %d of the %d ring pixels, so the shot "
+                    "and the bare frame agree where a mixture should have been painted"
+                    % (channel, moved, int(ring.sum())),
+                )
             self.assertEqual(
                 int(np.count_nonzero(pixels[..., 3] > 0)), WIDTH * HEIGHT,
                 "%s: with the background on nothing may stay transparent" % channel,
@@ -2236,16 +2389,74 @@ class RenderChannelTest(unittest.TestCase):
         #    constant white attribute, so the two objects must look different.
         colors = frames["vertex_color"]
         cube_colors = np.unique(colors[cube_mask][:, :3], axis=0)
-        voxel_colors = np.unique(colors[voxel_mask][:, :3], axis=0)
         self.assertGreaterEqual(
             int(cube_colors.shape[0]), 6,
             "the cube faces collapsed to %d colors" % cube_colors.shape[0],
         )
+        # The flat colour is a claim about the voxels' own attribute, and 10.98 says which
+        # pixels of the silhouette carry it unambiguously: the ones every sample of which hit
+        # a voxel. Two more things happen at four samples, both of them the resolve and not a
+        # second attribute. A pixel the voxels cover with k of the samples holds the white
+        # scaled by that share, measured [64, 64, 64], [127, 127, 127] and [191, 191, 191]
+        # under a solid [255, 255, 255] -- one colour with a ladder. And where the cube is
+        # behind, the samples the voxel leaves show the cube, so the resolved pixel is the two
+        # records composited with those shares: the voxel's premultiplied colour plus the
+        # cube's times the coverage left over. Measured against the two drawn on their own,
+        # that law holds to 0.7 LSB at four samples and exactly at one; the bound is 2.0
+        # because the weight comes off the {64, 127, 191} ladder rather than k/4 (half an LSB
+        # of a 255 scale) and each of the two stored bytes is itself rounded (another half).
+        # 105 of this scene's 142 ring pixels are that mixture, which is why the count below
+        # is taken over the fully covered pixels instead of over the silhouette.
+        plain = objects["vertex_color"]
+        voxels_bare = self._render_scene([items[1]], camera, channel="vertex_color",
+                                         background=False, materials=materials)
+        cube_bare = self._render_scene([items[0]], camera, channel="vertex_color",
+                                       background=False, materials=materials)
+        voxel_solid = painted(voxels_bare)
+        voxel_ring = ring_pixels(voxels_bare)
+        self.assertGreater(int(voxel_solid.sum()), 300,
+                           "the voxel block has no fully covered pixel")
+        voxel_colors = np.unique(plain[voxel_solid][:, :3], axis=0)
         self.assertEqual(
             int(voxel_colors.shape[0]), 1,
             "the voxel representation should be one flat color, got %s" % voxel_colors.tolist(),
         )
         self.assertEqual(voxel_colors[0].tolist(), [255, 255, 255])
+        samples = int(_STATE["renderer"].sample_count)
+        weight = voxels_bare[..., 3].astype(np.float64) / 255.0
+        over_rgb = (voxels_bare[..., :3].astype(np.float64)
+                    + cube_bare[..., :3].astype(np.float64) * (1.0 - weight[..., None]))
+        over_alpha = voxels_bare[..., 3].astype(np.float64) + (
+            cube_bare[..., 3].astype(np.float64) * (1.0 - weight))
+        worst_rgb = float(np.max(np.abs(over_rgb - plain[..., :3].astype(np.float64)
+                                        )[voxel_mask]))
+        worst_alpha = float(np.max(np.abs(over_alpha - plain[..., 3].astype(np.float64)
+                                          )[voxel_mask]))
+        self.assertLessEqual(
+            worst_rgb, 2.0,
+            "the voxel layer is not composited over the cube by its own coverage: worst "
+            "%.1f LSB over %d pixels" % (worst_rgb, int(voxel_mask.sum())),
+        )
+        self.assertLessEqual(
+            worst_alpha, 2.0,
+            "the alpha lane of the two records together is not the sum of their coverages: "
+            "worst %.1f LSB" % worst_alpha,
+        )
+        if samples > 1:
+            open_ring = voxel_ring & (cube_bare[..., 3] == 0)
+            self.assertGreater(
+                int(open_ring.sum()), 0,
+                "the voxel silhouette has no partially covered pixel of its own",
+            )
+            off = [min(
+                float(np.max(np.abs(row - 255.0 * float(step) / float(samples))))
+                for step in range(1, samples)
+            ) for row in np.unique(voxels_bare[open_ring][:, :3], axis=0)]
+            self.assertLessEqual(
+                max(off), 1.0,
+                "a ring pixel with nothing behind is not the flat white scaled by its "
+                "coverage: worst %.1f LSB over %d colours" % (max(off), len(off)),
+            )
         self.assertNotEqual(
             frames["vertex_normal"].tobytes(), frames["uv0"].tobytes(),
             "the normal view and uv0 produced identical frames",
@@ -3562,10 +3773,23 @@ class VoxelNormalByteTest(unittest.TestCase):
 
     @staticmethod
     def _directions(frame):
-        """Every foreground pixel's painted direction, back on the unit sphere."""
-        mask = frame[..., 3] > 0
-        painted = (frame[..., :3].astype(np.float64) / 255.0 - 0.5) * 2.0
-        return painted[mask], mask
+        """Every solid foreground pixel's painted direction, back on the unit sphere.
+
+        Contract 10.98 decides which pixels this returns. The resolve hands a partially
+        covered pixel the geometry multiplied by its coverage, so the octahedral decode of a
+        ring pixel is not a direction of that lobe at all: shrinking the vector by w pulls it
+        toward (128, 128, 128), which decodes to the origin, and the remainder points where
+        the missing coverage was. Measured on the byte 0 of the tilted axis fixture, 430 ring
+        pixels decode to vectors of length 0.62 against a solid minimum of 1.000 and their
+        mean cosine against the reference is -0.05, so the whole silhouette reads 0.940 where
+        the solid interior reads 1.000; at byte 0.5 it is 0.887 against 0.967. The gates below
+        are about what a voxel points at, so they are asked of the pixels that hold a whole
+        voxel, which is also what the same case measured before the geometry pass went to four
+        samples: at one sample per pixel the two masks are the same set.
+        """
+        mask = painted(frame)
+        directions = (frame[..., :3].astype(np.float64) / 255.0 - 0.5) * 2.0
+        return directions[mask], mask
 
     @staticmethod
     def _view_of(camera):

@@ -194,8 +194,79 @@ def shoot(channel, backend, items=None, camera=None, background=False, materials
 
 
 def coverage(pixels):
-    """Non background mask of a frame rendered with the background pass off."""
+    """Non background mask of a frame rendered with the background pass off.
+
+    ``alpha > 0`` asks whether *any* sample of the pixel hit geometry. Under contract 10.98
+    that is the outer silhouette: the raster owns a ring of partially covered pixels along every
+    edge the sample grid cuts, and those pixels carry a blend rather than a colour. Pairing
+    backends on this mask charges the compute path for the hardware path's anti-aliasing, so
+    every coverage gate in this file reads :func:`painted` instead and uses this one only for
+    the outer bound -- "compute invented a pixel no sample of the raster hit".
+    """
     return pixels[..., 3] > 0
+
+
+#: Contract 10.98: voxel geometry writes alpha 1.0 into a target cleared to
+#: ``NO_BACKGROUND_CLEAR`` = (0, 0, 0, 0), so the resolve of ``n`` samples leaves the alpha lane
+#: holding the pixel's own coverage, ``round(255 * k / n)``. At ``n = 4`` that is 64, 127, 191
+#: or 255 and nothing in between -- measured over the whole frame, on both backends. A pixel at or
+#: above this bar is a pixel every sample of which hit geometry. The bar sits five steps below the
+#: top weight rather than one: the next weight down is 191, so no rounding a resolver can take moves
+#: a three of four pixel across it, and five steps of room covers a target that writes a plain 0.98
+#: opacity instead of 1.0.
+FULL_COVERAGE_ALPHA = 250
+
+
+def painted(pixels):
+    """Mask of the pixels *every* sample of which hit geometry.
+
+    This is the yardstick the pairing gates want. A fully covered pixel carries no blend: its
+    colour is the geometry colour and its depth is one surface's, so a missing one is a missing
+    piece of geometry, which is the failure the gates exist for. A partially covered pixel is
+    the opposite case -- the hardware path paints it and the compute path cannot, because
+    ``voxel_resolve.wgsl`` truncates ``@builtin(position)`` to a pixel index and reads one cell
+    for all four samples. At one sample per pixel the two masks are the same set, so this is the
+    old predicate on a device that refuses 4x, not a softer one.
+    """
+    return pixels[..., 3] >= FULL_COVERAGE_ALPHA
+
+
+def ring_pixels(pixels):
+    """Partially covered pixels: the anti-aliased edge ring contract 10.98 buys."""
+    return (pixels[..., 3] > 0) & (pixels[..., 3] < FULL_COVERAGE_ALPHA)
+
+
+def coverage_grid(samples):
+    """The alpha values a frame resolved from ``samples`` coverage weights can carry.
+
+    ``round(255 * k / n)`` for each ``k``, plus or minus one least significant step. The step is
+    the driver's: this device lands 127 where the arithmetic says 127.5, so the ladder is
+    {0, 64, 127, 191, 255} measured over every frame in this file. What the gate is about is the
+    *size* of the set -- one value per coverage weight, not an arbitrary alpha per pixel -- and one
+    step of slack says that without pretending to know how a particular resolver rounds a half.
+    """
+    out = set()
+    for weight in range(samples + 1):
+        base = int(round(255.0 * weight / float(samples)))
+        out.update(value for value in (base - 1, base, base + 1) if 0 <= value <= 255)
+    return out
+
+
+def _dilate(mask, steps=1):
+    """``mask`` grown by ``steps`` pixels on the four cardinal directions.
+
+    A partially covered pixel is never alone: the sample grid either cuts the shape there or it
+    does not, and where it does, the neighbouring pixels sit further inside. Growing a ring by
+    one is therefore the cheap way to ask "is this disagreement at an edge at all", which is the
+    question :func:`_interior_pixels` answers for a lost pixel.
+    """
+    out = mask
+    for _ in range(steps):
+        pad = np.zeros((out.shape[0] + 2, out.shape[1] + 2), bool)
+        pad[1:-1, 1:-1] = out
+        out = pad[1:-1, 1:-1] | (pad[:-2, 1:-1] | pad[2:, 1:-1]
+                                 | pad[1:-1, :-2] | pad[1:-1, 2:])
+    return out
 
 
 def _interior_pixels(lost, silhouette):
@@ -207,6 +278,12 @@ def _interior_pixels(lost, silhouette):
     only way to lose it is to hold a cell whose depth was claimed and whose colour never landed,
     which is the failure shape of an unordered or racing publish. Counting these separately is
     what turns "lost pixels" from a tolerance into an attribution.
+
+    Under contract 10.98 the silhouette handed in is :func:`painted`, which makes the sentence
+    stronger rather than weaker: a neighbour that is only *partially* covered no longer shields a
+    loss, because the sub-sample grid sits off centre and can cover a pixel on all four samples
+    whose centre sample fell in the hairline crack between two coincident boxes. Those losses are
+    edge business. A loss ringed by fully covered pixels on all four sides is not.
     """
     if not lost.any():
         return 0
@@ -284,26 +361,47 @@ def assert_coverage_matches(self, hardware, compute, label, renderer=None,
     rejected the owner of every pixel a box covered, the cells kept their depths, and a frame
     holding a dozen similar representations lost one of them at a ratio the tolerance reads as a
     rounding error. This file has no route to widening 9.2; naming the loss is the fix.
+
+    Contract 10.98 decides *which* pixels the two sentences are counted over. The loss side reads
+    :func:`painted`, because the hardware path now owns a ring of partially covered pixels the
+    compute path cannot have: the resolve truncates a fragment position to a pixel index, so all
+    four samples of a cell answer with the same colour and no pixel of a compute frame is ever
+    half covered. Scoring the outer mask instead would call that ring a loss and let the
+    anti-aliasing a 4x pass exists for eat the ``require_disclosure`` setting -- a 20% "loss" on a
+    one voxel block is the ring, not the geometry. The gain side keeps the outer mask, which is
+    the honest bound: ``ghost`` is a pixel compute painted that not even one raster sample
+    covered, and nothing about the resolve excuses it. Both directions are reported, and so is
+    ``ring``, so a run says what the frame is made of rather than only that it agreed.
     """
     renderer = renderer if renderer is not None else _STATE["renderer"]
-    a, b = coverage(hardware), coverage(compute)
-    want, got = int(a.sum()), int(b.sum())
+    samples = int(renderer.sample_count)
+    outer, solid, got_mask = coverage(hardware), painted(hardware), coverage(compute)
+    want, got = int(outer.sum()), int(got_mask.sum())
     self.assertGreater(want, min_pixels,
                        "%s: the hardware frame painted %d pixels, too few to judge"
                        % (label, want))
-    lost = int(np.count_nonzero(a & ~b))
-    union = int(np.count_nonzero(a | b))
-    one_sided = lost / float(max(1, want))
-    symmetric = int(np.count_nonzero(a ^ b)) / float(max(1, union))
+    assert_alpha_is_coverage_grid(self, hardware, "%s hardware" % label, samples)
+    assert_alpha_is_coverage_grid(self, compute, "%s compute" % label, samples)
+    lost_mask = solid & ~got_mask
+    lost = int(np.count_nonzero(lost_mask))
+    ghost = int(np.count_nonzero(got_mask & ~outer))
+    ring = int(np.count_nonzero(ring_pixels(hardware)))
+    buried = _interior_pixels(lost_mask, solid)
+    want_solid = int(solid.sum())
+    union = int(np.count_nonzero(solid | got_mask))
+    one_sided = lost / float(max(1, want_solid))
+    symmetric = (lost + ghost) / float(max(1, union))
     ranges, notes = disclosure(renderer)
     limit = 0.0 if require_disclosure else MAX_COVERAGE_RATIO
     if got == 0 or one_sided > limit:
         self.assertGreater(
             ranges, 0,
-            "%s: compute painted %d pixels against hardware's %d (lost %.2f%%) while "
-            "voxel_fallbacks was 0 and %d voxel notes were written. The frame lost geometry "
-            "and reported nothing, so no tolerance applies to it yet."
-            % (label, got, want, one_sided * 100.0, len(notes)),
+            "%s: compute painted %d pixels against hardware's %d (%d of which every sample hit), "
+            "and %d of the fully covered pixels are missing (lost %.2f%% of them) while "
+            "voxel_fallbacks was 0 and %d voxel notes were written. The hardware ring of %d "
+            "partially covered pixels is not part of that count; the frame lost geometry inside "
+            "the silhouette and reported nothing, so no tolerance applies to it yet."
+            % (label, got, want, want_solid, lost, one_sided * 100.0, len(notes), ring),
         )
         self.assertTrue(
             notes,
@@ -312,16 +410,96 @@ def assert_coverage_matches(self, hardware, compute, label, renderer=None,
         )
     self.assertLessEqual(
         one_sided, MAX_COVERAGE_RATIO,
-        "%s: compute lost %d of %d pixels (%.2f%%), disclosed as %d fallback ranges"
-        % (label, lost, want, one_sided * 100.0, ranges),
+        "%s: compute lost %d of %d fully covered pixels (%.2f%%, %d of them buried inside the "
+        "silhouette), disclosed as %d fallback ranges"
+        % (label, lost, want_solid, one_sided * 100.0, buried, ranges),
     )
     self.assertLessEqual(
         symmetric, MAX_COVERAGE_RATIO,
-        "%s: the two silhouettes differ over %d pixels (%.2f%%), disclosed as %d fallback "
-        "ranges" % (label, union, symmetric * 100.0, ranges),
+        "%s: the two silhouettes differ over %d pixels (%.2f%%: %d fully covered lost, %d "
+        "outside the raster's outer mask) over %d union pixels, disclosed as %d fallback ranges"
+        % (label, union, symmetric * 100.0, lost, ghost, union, ranges),
     )
-    return {"hardware": want, "compute": got, "lost": lost,
+    return {"hardware": want, "compute": got, "lost": lost, "solid": want_solid,
+            "ring": ring, "ghost": ghost, "buried": buried,
             "one_sided": one_sided, "symmetric": symmetric, "fallbacks": ranges}
+
+
+def assert_alpha_is_coverage_grid(self, pixels, label, samples):
+    """Every alpha of a resolved frame is one of the ``samples`` coverage weights.
+
+    Contract 10.98 says the multisampled target is cleared to ``NO_BACKGROUND_CLEAR`` and the
+    geometry writes alpha 1.0, so a resolved pixel carries ``round(255 * k / n)`` for the ``k``
+    of its ``n`` samples that hit, and nothing else. The pairing gates read that ladder as the
+    coverage of a pixel -- 255 means "every sample hit", so the colour in that pixel is the
+    geometry colour and not a mix -- so the ladder is the thing to check first. A frame that
+    lands off it (a blend mode that let partial alpha through, a resolve that skipped) makes
+    :func:`painted` mean nothing, and this says so instead of reporting a coverage difference.
+    """
+    allowed = coverage_grid(samples)
+    seen = {int(v) for v in np.unique(pixels[..., 3])}
+    self.assertEqual(
+        sorted(seen - allowed), [],
+        "%s: the alpha lane holds %s, which is not one of the coverage weights a %d sample "
+        "resolve can produce (%s): the pairing gates read alpha as sample coverage"
+        % (label, sorted(seen - allowed), samples, sorted(allowed)),
+    )
+
+
+def assert_ring_is_coverage_blend(self, pixels, label, slack=1):
+    """The ring of a frame is geometry scaled by its own coverage, and nothing else.
+
+    The second half of what contract 10.98 buys. ``NO_BACKGROUND_CLEAR`` is (0, 0, 0, 0) and
+    geometry writes alpha 1.0, so the resolve of a pixel whose samples all hit *one* surface is
+    that surface's colour times ``k / n`` in both colour and alpha -- the picture is premultiplied
+    by its own coverage. Dividing the colour back out must land on a colour the frame also paints
+    at full coverage: an edge pixel that un-premultiplies to something else is not anti-aliasing
+    but a blend the shading model never produced, which is the shape of a wrong blend mode, a
+    resolve that read the wrong texture, or a background that bled into the geometry pass.
+
+    Returns ``(ring, worst)``, where ``worst`` is the largest per channel distance over the ring.
+    Measured at 4x on the head on fixtures and the organic head on pose: the alphas are 64 and 191
+    and the worst distance is 0 LSB, so the default slack of one leaves the ladder rounding as the
+    only room. A frame with no ring returns ``(0, 0.0)`` and proves nothing about the blend, which
+    is why the caller that wants the anti aliasing says so about the count itself.
+    """
+    ring = ring_pixels(pixels)
+    count = int(ring.sum())
+    if not count:
+        return 0, 0.0
+    pure = np.unique(pixels[painted(pixels)][:, :3], axis=0).astype(np.float64)
+    self.assertLessEqual(
+        int(pure.shape[0]), 8,
+        "%s: the fully covered part of the frame carries %d colours, so there is no single "
+        "geometry colour to un-premultiply the ring against" % (label, int(pure.shape[0])),
+    )
+    alpha = pixels[..., 3][ring].astype(np.float64)[:, None]
+    rgb = pixels[..., :3][ring].astype(np.float64)
+    restored = rgb * (255.0 / alpha)
+    worst = float(np.abs(restored[:, None, :] - pure[None, :, :]).min(axis=1).max())
+    self.assertLessEqual(
+        worst, float(slack),
+        "%s: a partially covered pixel un-premultiplies to %s LSB away from any colour the frame "
+        "paints at full coverage, so the ring is not the resolve of one surface over the cleared "
+        "target" % (label, round(worst, 3)),
+    )
+    return count, worst
+
+
+def ring_is_edge_only(pixels):
+    """``(ring, buried)``: the ring of a frame and how much of it sits inside the silhouette.
+
+    A ring pixel with a bare background pixel on one side is the outline of the shape being
+    softened, which is what contract 10.98 buys. A ring pixel whose four neighbours are all
+    covered is a blend between two *surfaces* -- an occlusion seam, or two voxels of different
+    colour meeting inside one pixel -- which is legitimate on an organic asset but is not an
+    outline. A fixture that paints one colour on one convex silhouette can only produce the first
+    kind, so ``buried`` is the difference between "the pass resolved its samples" and "something
+    mixed inside the shape", and the head on cases gate on it being zero.
+    """
+    ring = ring_pixels(pixels)
+    return int(ring.sum()), _interior_pixels(ring, coverage(pixels))
+
 
 
 def face_on(bounds, aspect, distance=2.0, aim=(0.5, 0.5, 0.5)):
@@ -941,12 +1119,23 @@ class VoxelComputePixelTest(unittest.TestCase):
             union = int(np.count_nonzero(a | b))
             xor = int(np.count_nonzero(a ^ b))
             ratio = xor / float(max(1, union))
+            # ``a`` here is the outer mask, so under contract 10.98 the whole of this ratio is
+            # ring business: measured 234 pixels of the 430 pixel ring on every channel, 3.10%
+            # against the 5% bar, and all of it pixels the raster covers on some of its samples
+            # and the cell walk does not own. The statement that a lost *interior* pixel is a
+            # defect is the paired gate below, which counts over ``painted``.
             # The paired gate: contract 9.2's ratio in both directions, and a renderer that
             # reported any loss big enough to matter. The channel loop keeps its own ratio
             # assert below as well, because its failure message carries the rows measured so far
             # and a stopped loop prints no table.
             assert_coverage_matches(self, hardware, compute, "%s channel" % channel)
-            mad, samples = centre_half_mad(hardware, compute, a & b)
+            # Contract 10.98 moves the pixels this measures, not its bound: the comparison is a
+            # colour comparison, and a pixel every sample of which hit geometry holds the geometry
+            # colour on both backends, while a ring pixel holds a coverage weight on the hardware
+            # side and either that colour or nothing on the compute side. Measured on the six
+            # channels, the middle half of the overlap gives the same MAD (0.00 LSB for
+            # ``vertex_color``, 1.00 for ``vertex_normal``) over 1997 pixels instead of 2005.
+            mad, samples = centre_half_mad(hardware, compute, painted(hardware) & b)
             rows.append((channel, int(a.sum()), int(b.sum()), xor, ratio, mad, ms_b))
             self.assertLessEqual(
                 ratio, MAX_COVERAGE_RATIO,
@@ -993,7 +1182,17 @@ class VoxelComputePixelTest(unittest.TestCase):
         ``VoxelHeadOnLatticeTest`` are the ones that sit on the near side and reproduce it.
 
         The pairing is ``require_disclosure``: this is the pose the defect lived in, so a loss
-        here is only survivable if the renderer wrote it down.
+        here is only survivable if the renderer wrote it down. Since contract 10.98 the pairing
+        counts the loss over :func:`painted`, and this case keeps the pre MSAA answer exactly --
+        zero -- by asking the question of the pixels whose every sample hit, which is the set the
+        old mask was when there was one sample per pixel.
+
+        The rest of the case is the other half of that contract, and the reason the pairing alone
+        does not prove it. A frame drawn through a 4x target that never resolved would look
+        identical to the pairing gate: same silhouette, same colours. So the ring is asserted to
+        exist, to sit on the outline rather than inside the shape, and to un-premultiply onto the
+        colour the same frame paints where it is fully covered -- the arithmetic of a pixel whose
+        samples all hit one surface over a target cleared to nothing.
         """
         camera = camera_util.fit_view(
             _STATE["voxels"].bounds, float(WIDTH) / float(HEIGHT),
@@ -1002,13 +1201,61 @@ class VoxelComputePixelTest(unittest.TestCase):
         compute, _ms = shoot(NEUTRAL_CHANNEL, "compute", camera=camera)
         gate = assert_coverage_matches(self, hardware, compute, "head on face",
                                       require_disclosure=True)
-        a, b = coverage(hardware), coverage(compute)
+        # The pre MSAA statement, kept whole: this pose has no expected loss at all, and with the
+        # ring out of the count it has none. 4574 fully covered pixels, 0 of them missing from the
+        # compute frame, and 0 painted by compute outside the raster's outer mask.
+        self.assertEqual(
+            gate["lost"], 0,
+            "head on face: compute dropped %d of %d pixels the raster covered on every sample "
+            "(%d of them with painted neighbours on all four sides) while the fallback count says "
+            "%d -- the ring is no longer counted here, so this is geometry and not coverage"
+            % (gate["lost"], gate["solid"], gate["buried"], gate["fallbacks"]),
+        )
+        self.assertEqual(
+            gate["ghost"], 0,
+            "head on face: compute painted %d pixels that not one sample of the hardware raster "
+            "covered, which is geometry the triangle path does not have" % gate["ghost"],
+        )
+        ring, buried = ring_is_edge_only(hardware)
+        samples = int(_STATE["renderer"].sample_count)
+        if samples > 1:
+            self.assertGreater(
+                ring, 0,
+                "head on face: at %d samples the hardware frame has no partially covered pixel, "
+                "so it resolved the same silhouette one sample per pixel would have painted and "
+                "the multisampled target is decorative" % samples,
+            )
+        else:
+            self.assertEqual(
+                ring, 0,
+                "head on face: one sample per pixel cannot produce a partially covered pixel, so "
+                "the %d of them this frame carries came from somewhere other than coverage" % ring,
+            )
+        self.assertEqual(
+            buried, 0,
+            "head on face: %d of the %d partially covered pixels have no bare background neighbour, "
+            "so they mix two surfaces inside the silhouette instead of softening its outline"
+            % (buried, ring),
+        )
+        assert_ring_is_coverage_blend(self, hardware, "head on face")
+        # The compute backend is per sample identical to itself at 1x, because its resolve reads
+        # one cell per pixel index for all four samples: no pixel of its frame is half covered,
+        # and if one ever is, the walk started writing coverage weighted colours it cannot own.
+        self.assertEqual(
+            int(np.count_nonzero(ring_pixels(compute))), 0,
+            "head on face: the compute frame carries %d partially covered pixels, which its "
+            "resolve cannot produce from a cell per pixel index"
+            % int(np.count_nonzero(ring_pixels(compute))),
+        )
+        a, b = painted(hardware), coverage(compute)
         mad, samples = centre_half_mad(hardware, compute, a & b)
         self.assertLessEqual(
             mad, MAX_CENTRE_MAD_LSB, "head on MAD %s LSB over %d pixels" % (mad, samples))
         print(
-            "  head on face: hardware=%d compute=%d lost=%d fallbacks=%d mad=%.2f LSB"
-            % (gate["hardware"], gate["compute"], gate["lost"], gate["fallbacks"], mad)
+            "  head on face: hardware=%d solid=%d ring=%d compute=%d lost=%d ghost=%d "
+            "fallbacks=%d mad=%.2f LSB"
+            % (gate["hardware"], gate["solid"], gate["ring"], gate["compute"], gate["lost"],
+               gate["ghost"], gate["fallbacks"], mad)
         )
 
     @gpu
@@ -1379,12 +1626,18 @@ def _real_resource():
     return _STATE["resource"]
 
 
-def _nearest_color_masks(pixels, colors):
+def _nearest_color_masks(pixels, colors, mask=None):
     """Assign every covered pixel to the closest of ``colors`` (float rgb tuples).
 
     Returns ``(mask_a, mask_b, worst_error)`` where ``worst_error`` is the largest
     summed channel distance a pixel in either group had to its own color, which is how
     the caller tells "two materials painted" apart from "one blurred gradient".
+
+    ``mask`` picks the pixels the assignment and the error are read over. It defaults to
+    :func:`coverage`, and a caller that wants a colour claim rather than a coverage claim passes
+    :func:`painted`: contract 10.98 makes a partially covered pixel hold a weighted mean of the
+    surfaces its samples hit, which is a legal mixture of two materials and not a third colour, so
+    scoring it against the nearest authored row measures the resolve instead of the mapping.
     """
     want = np.round(np.asarray(colors, np.float32)[:, :3] * 255.0).astype(np.int16)
     rgb = pixels[..., :3].astype(np.int16)
@@ -1392,12 +1645,50 @@ def _nearest_color_masks(pixels, colors):
         [np.abs(rgb - row).sum(axis=2) for row in want], axis=0
     )
     best = np.argmin(distance, axis=0)
-    mask = coverage(pixels)
+    mask = coverage(pixels) if mask is None else mask
     # The error is measured on painted pixels only: the background is a third colour
     # by definition and comparing it to the materials says nothing.
     worst = int(distance.min(axis=0)[mask].max()) if mask.any() else 0
     groups = [int(np.count_nonzero(mask & (best == index))) for index in range(len(want))]
     return groups, worst
+
+
+def coverage_blend_grid(colors, samples):
+    """The pixel values a resolved frame of ``colors`` can hold, as ``(r, g, b)`` rows.
+
+    A pixel whose ``n`` samples split between two surfaces and the cleared target carries
+    ``(a * c0 + b * c1) / n`` for every ``a + b <= n``, so the authored colours are the two corners
+    of the set and the blends between them -- including the blends with nothing -- are the rest.
+    The caller compares decoded bytes against these rows, which is what turns "this pixel is not
+    one of the materials" into "this pixel is not a coverage weighting of the materials the
+    renderer was given": a third colour, a wrong blend mode, or a material index that landed on the
+    wrong brick all fall off the grid, and none of them fall off the nearest material colour.
+    """
+    want = np.round(np.asarray(colors, np.float32)[:, :3] * 255.0).astype(np.float64)
+    rows = []
+    for index in range(len(want)):
+        for weight in range(1, samples + 1):
+            rows.append(want[index] * (weight / float(samples)))
+    for first in range(len(want)):
+        for second in range(len(want)):
+            if first == second:
+                continue
+            for a in range(1, samples):
+                for b in range(1, samples + 1 - a):
+                    rows.append((want[first] * a + want[second] * b) / float(samples))
+    return np.unique(np.round(np.asarray(rows), 6), axis=0)
+
+
+def colour_grid_deviation(pixels, grid, mask):
+    """Largest summed channel distance a covered pixel has to the nearest row of ``grid``.
+
+    Read over the distinct colours rather than the pixels: a frame has a few hundred, and the
+    distance to a fifteen row grid is the same answer either way for a tenth of the arithmetic.
+    """
+    seen = np.unique(pixels[mask][:, :3], axis=0).astype(np.float64)
+    if not len(seen):
+        return 0.0
+    return float(np.abs(seen[:, None, :] - grid[None, :, :]).sum(axis=2).min(axis=1).max())
 
 
 class VoxelHeadOnLatticeTest(unittest.TestCase):
@@ -1446,8 +1737,22 @@ class VoxelHeadOnLatticeTest(unittest.TestCase):
 
     @gpu
     def test_a_face_on_block_paints_the_pixels_hardware_paints(self):
-        """Every block, on both units, at every face-on pose the family holds."""
+        """Every block, on both units, at every face-on pose the family holds.
+
+        Contract 10.98 changed which pixels the pairing counts, not what it demands. The blocks
+        are axis aligned cubes down an axis, so the compute path and the hardware path agree
+        pixel for pixel wherever every sample of a pixel hit: the hull bound is exact for a face
+        parallel to the image plane and the resolve cannot split a pixel that has nothing to
+        split. What the contract adds is a ring of partially covered pixels along the four straight
+        sides of the outline, which the hardware path paints and the cell walk does not own. The
+        old mask read that ring as compute losing 64 of 320 pixels on a one voxel block -- the
+        worst case in the family, 20 percent of the reference -- and an assertion that fires on the
+        improvement it is meant to allow has stopped being a gate. So the ring is measured,
+        reported, and gated on its own: it has to exist on a 4x device, it has to be outline and
+        not interior, and it has to un-premultiply onto the single colour these blocks paint.
+        """
         rows = []
+        rings = []
         for shape in self.SHAPES:
             for gran in self.UNITS:
                 item = self._block(shape, gran)
@@ -1465,10 +1770,16 @@ class VoxelHeadOnLatticeTest(unittest.TestCase):
                                                   require_disclosure=True, min_pixels=25)
                     self.assertEqual(
                         gate["lost"], 0,
-                        "%s: compute kept %d of hardware's %d pixels; the hull bound is exact "
-                        "for a face parallel to the image plane, so a lost pixel is an owner "
-                        "the publish pass rejected (%s)"
-                        % (name, gate["compute"], gate["hardware"], gate),
+                        "%s: compute kept %d of hardware's %d fully covered pixels (of %d "
+                        "touched); the hull bound is exact for a face parallel to the image plane, "
+                        "so a lost pixel is an owner the publish pass rejected (%s)"
+                        % (name, gate["compute"], gate["solid"], gate["hardware"], gate),
+                    )
+                    self.assertEqual(
+                        gate["ghost"], 0,
+                        "%s: compute painted %d pixels no sample of the hardware raster covered, "
+                        "so the walk reached outside the box the triangles own"
+                        % (name, gate["ghost"]),
                     )
                     self.assertEqual(
                         gate["fallbacks"], 0,
@@ -1476,13 +1787,123 @@ class VoxelHeadOnLatticeTest(unittest.TestCase):
                         "compute path declined a box it is meant to draw"
                         % (name, gate["fallbacks"]),
                     )
+                    ring, buried = ring_is_edge_only(hardware)
+                    self.assertEqual(
+                        buried, 0,
+                        "%s: %d of the %d partially covered pixels have no bare neighbour, so they "
+                        "blend two surfaces inside the outline of a convex block"
+                        % (name, buried, ring),
+                    )
+                    assert_ring_is_coverage_blend(self, hardware, name)
+                    self.assertEqual(
+                        int(np.count_nonzero(ring_pixels(compute))), 0,
+                        "%s: the compute frame carries %d partially covered pixels, which one cell "
+                        "per pixel index does not produce"
+                        % (name, int(np.count_nonzero(ring_pixels(compute)))),
+                    )
                     rows.append((name, gate["hardware"], gate["compute"], gate["lost"],
-                                 gate["fallbacks"]))
-        for name, want, got, lost, ranges in rows:
-            print("  head on %-34s hardware=%-6d compute=%-6d lost=%d fallbacks=%d"
-                  % (name, want, got, lost, ranges))
-        print("  head on family: %d cases, %d pixels lost in total"
-              % (len(rows), sum(row[3] for row in rows)))
+                                 gate["fallbacks"], ring, gate["solid"]))
+                    rings.append(ring)
+        for name, want, got, lost, ranges, ring, solid in rows:
+            print("  head on %-34s hardware=%-6d solid=%-6d ring=%-5d compute=%-6d "
+                  "lost=%d fallbacks=%d" % (name, want, solid, ring, got, lost, ranges))
+        print("  head on family: %d cases, %d pixels lost in total, %d cases with a ring"
+              % (len(rows), sum(row[3] for row in rows), sum(1 for r in rings if r)))
+        if int(_STATE["renderer"].sample_count) > 1:
+            # Every one of these blocks has a slanted outline against the pixel grid at some pose,
+            # so a 4x device that resolves produces a ring somewhere in the family (measured: 28 of
+            # the 36 cases, from 64 pixels on a one voxel block to 644 on a 4x4x4 seen close; the
+            # eight without one are the poses whose outline lands exactly on pixel borders). Zero
+            # everywhere means the multisampled target came back as hard aliased as one sample.
+            self.assertGreater(
+                sum(rings), 0,
+                "the whole head on family painted no partially covered pixel at %d samples: the "
+                "geometry pass is not anti aliasing anything, so the pairing gate has nothing to "
+                "forgive either" % int(_STATE["renderer"].sample_count),
+            )
+        else:
+            self.assertEqual(sum(rings), 0, "one sample per pixel painted a partially covered "
+                                            "pixel, which is not a thing coverage can do")
+
+    @gpu
+    def test_the_pairing_still_loses_when_the_interior_does(self):
+        """The ring is forgiven; a hole is not, and this case is what proves both halves.
+
+        :meth:`test_a_face_on_block_paints_the_pixels_hardware_paints` stopped charging the compute
+        backend for the anti aliased ring, which is a 64 pixel "loss" on a one voxel block and used
+        to be read as the publish pass rejecting owners. Any change that stops a gate from firing on
+        something deserves the question of whether it still fires on the thing it was written for, so
+        the two frames of the shipped pair are damaged here in the two ways that matter, and the gate
+        is run over each:
+
+        * ring pixels cleared -- the pixels the hardware path owns by coverage and the walk does not.
+          That is what the frame already looks like, so the pairing has to stay silent, and the
+          silence is the point: it is a *definition* change, not a tolerance raised.
+        * an interior window cleared, in the middle of the block, where every neighbour of every
+          lost pixel is itself fully covered. The gate has to raise, and raise naming the loss.
+
+        The window is punched into the readback rather than into the shader because the claim under
+        test is about the yardstick: whatever made the pixels go missing, the pairing must see a
+        covered interior go dark. ``test_an_unwritten_publish_names_itself_and_gives_the_frame_to_hardware``
+        and ``test_a_blackout_from_the_hull_bound_is_never_silent`` are the cases that take the shader
+        source itself apart, through ``read_shader``, and they cover the disclosure half.
+        """
+        item = self._block((2, 2, 2), "voxel")
+        camera = face_on(item.geo.bounds, float(WIDTH) / float(HEIGHT),
+                         distance=2.0, aim=(0.0, 0.0, 0.0))
+        hardware, _ms = shoot(NEUTRAL_CHANNEL, "hardware", items=[item], camera=camera,
+                              gran="voxel")
+        compute, _ms = shoot(NEUTRAL_CHANNEL, "compute", items=[item], camera=camera,
+                             gran="voxel")
+        solid = painted(hardware)
+        ring = ring_pixels(hardware)
+        gate = assert_coverage_matches(self, hardware, compute, "control pair",
+                                      require_disclosure=True, min_pixels=25)
+        self.assertEqual((gate["lost"], gate["ghost"], gate["buried"]), (0, 0, 0), str(gate))
+        self.assertGreater(
+            int(ring.sum()), 0,
+            "this fixture has no partially covered pixel, so the first control below proves "
+            "nothing; sample count is %d" % int(_STATE["renderer"].sample_count),
+        )
+        # Control one: take away every pixel the ring explains. The count the gate makes is over the
+        # fully covered set, which this does not touch, so a green run here is the predicate
+        # separating the two shapes of missing pixel -- and not the tolerance being wide.
+        edge_only = compute.copy()
+        edge_only[ring] = 0
+        quiet = assert_coverage_matches(self, hardware, edge_only, "ring cleared",
+                                       require_disclosure=True, min_pixels=25)
+        self.assertEqual(
+            (int(coverage(compute).sum()) - int(coverage(edge_only).sum())), int(ring.sum()),
+            "the ring was not what this frame removed",
+        )
+        self.assertEqual((quiet["lost"], quiet["ghost"], quiet["buried"]), (0, 0, 0), str(quiet))
+        # Control two: the same arithmetic over the middle of the block. Four pixels wide is a
+        # quarter of the block's own width on screen, which is what an owner dropped by a tie looks
+        # like: a patch, not a fringe.
+        ys, xs = np.nonzero(solid)
+        centre = (int(np.median(ys)), int(np.median(xs)))
+        hole = np.zeros(hardware.shape[:2], bool)
+        hole[centre[0] - 2:centre[0] + 2, centre[1] - 2:centre[1] + 2] = True
+        hole &= solid
+        self.assertGreater(
+            int(hole.sum()), 8,
+            "the fixture paints %d fully covered pixels, too few to punch an interior window in"
+            % int(solid.sum()),
+        )
+        self.assertEqual(
+            int(np.count_nonzero(hole & ring)), 0,
+            "the window reaches a partially covered pixel, so it is not an interior control",
+        )
+        damaged = compute.copy()
+        damaged[hole] = 0
+        with self.assertRaises(AssertionError) as caught:
+            assert_coverage_matches(self, hardware, damaged, "interior window",
+                                   require_disclosure=True, min_pixels=25)
+        text = str(caught.exception)
+        self.assertIn("interior window", text, text)
+        self.assertIn("reported nothing", text, text)
+        print("  pairing control: %d ring pixels cleared stay silent; a %d pixel interior window "
+              "raises (%s)" % (int(ring.sum()), int(hole.sum()), text.splitlines()[0][:96]))
 
     #: The hull guard band on ``near_key`` is there because a box face parallel to the image
     #: plane answers the publish test with a key a ulp or two past its own hull bound. Taking the
@@ -1834,7 +2255,25 @@ class VoxelMaterialSplitTest(unittest.TestCase):
 
     @gpu
     def test_real_voxel_representation_paints_two_material_colors(self):
-        """The pixel proof: the two runs of a real representation really differ in colour."""
+        """The pixel proof: the two runs of a real representation really differ in colour.
+
+        Contract 10.98 changes what a pixel of the hardware frame is allowed to *be*. A brick whose
+        four samples split across two voxels of different material now resolves to a weighting of
+        both, so "every painted pixel is one of the two authored colours to within 8 LSB summed" --
+        the sentence that used to separate a real split from a blur -- reads the resolve as a wrong
+        mapping (measured 234 LSB, on a pixel that is exactly half of each material). What the
+        mapping still forbids is a colour the renderer was never given, and what it still requires
+        is both authored rows appearing whole, so those two are what the case now pins, together
+        with the counts it always cared about:
+
+        * every painted pixel sits within 3 LSB summed of a coverage weighting of the two rows
+          (measured: hardware 2.0 over all 5898 covered pixels, compute 0.0 over all 4842),
+        * the first material's row appears whole on at least half the fully covered pixels and the
+          second's on at least twenty, which is the byte level claim the old bound carried,
+        * the split keeps its shape: more of material 0 than 1, material 1 between 5 and 25 percent,
+          counted over :func:`painted`, which is the only set where the ratio is a ratio of voxels
+          rather than of sample coverage.
+        """
         resource = _real_resource()
         renderer = _STATE["renderer"]
         geo = resource.geometry(REAL_VOXEL_REPRESENTATION)
@@ -1845,19 +2284,38 @@ class VoxelMaterialSplitTest(unittest.TestCase):
         camera = camera_util.fit_view(uploaded.bounds, float(WIDTH) / float(HEIGHT))[:3]
         materials = _fake.material_table(colors=SPLIT_COLORS, alpha_clip=0.0)
         wanted = [tuple(int(round(c * 255.0)) for c in color[:3]) for color in SPLIT_COLORS]
+        grid = coverage_blend_grid(SPLIT_COLORS, int(renderer.sample_count))
+        authored = np.round(np.asarray(SPLIT_COLORS, np.float32)[:, :3] * 255.0)
         rows = []
         for backend in ("hardware", "compute"):
             pixels, _ms = shoot(
                 "base_color", backend, items=[item], camera=camera,
                 materials=materials,
             )
-            groups, worst = _nearest_color_masks(pixels, SPLIT_COLORS)
-            covered = int(coverage(pixels).sum())
+            solid = painted(pixels)
+            rgb = pixels[..., :3].astype(np.float64)
+            exact = [int(np.count_nonzero(solid & (np.abs(rgb - row).max(axis=2) <= 1.0)))
+                     for row in authored]
+            deviation = colour_grid_deviation(pixels, grid, coverage(pixels))
+            groups, _worst = _nearest_color_masks(pixels, SPLIT_COLORS, mask=solid)
+            covered = int(solid.sum())
             self.assertGreater(covered, 2000, "%s painted nothing" % backend)
             self.assertLessEqual(
-                worst, 8,
-                "%s pixels are not the material colors but something near them: %s"
-                % (backend, worst),
+                deviation, 3.0,
+                "%s painted a colour that is no coverage weighting of the two materials: the "
+                "worst pixel is %s LSB from the %d row blend grid (wanted %s)"
+                % (backend, round(deviation, 2), int(grid.shape[0]), wanted),
+            )
+            self.assertGreaterEqual(
+                exact[0], int(0.5 * covered),
+                "%s painted the first material whole on %d of %d fully covered pixels, so the "
+                "row it stores is not the authored one: wanted %s got %s"
+                % (backend, exact[0], covered, wanted[0], wanted),
+            )
+            self.assertGreater(
+                exact[1], 20,
+                "%s painted the second material whole on %d pixels, which is a run that reached "
+                "the material table by rounding rather than by mapping" % (backend, exact[1]),
             )
             self.assertGreater(
                 groups[1], 0,
@@ -1878,12 +2336,12 @@ class VoxelMaterialSplitTest(unittest.TestCase):
             share = groups[1] / float(max(1, covered))
             self.assertGreater(share, 0.05, "%s material 1 share %.3f" % (backend, share))
             self.assertLess(share, 0.25, "%s material 1 share %.3f" % (backend, share))
-            rows.append((backend, covered, groups, worst, share))
-        for backend, covered, groups, worst, share in rows:
+            rows.append((backend, covered, groups, exact, deviation, share))
+        for backend, covered, groups, exact, deviation, share in rows:
             print(
-                "  real material split %s: coverage=%d mat0=%d mat1=%d worst=%d LSB "
-                "share=%.1f%%"
-                % (backend, covered, groups[0], groups[1], worst, share * 100.0)
+                "  real material split %s: solid=%d mat0=%d mat1=%d exact=%s "
+                "grid=%.1f LSB share=%.1f%%"
+                % (backend, covered, groups[0], groups[1], exact, deviation, share * 100.0)
             )
 
     def test_real_asset_degenerate_normals_agree_between_backends(self):
@@ -1932,24 +2390,59 @@ class VoxelMaterialSplitTest(unittest.TestCase):
                 )
             first = frames["hardware"]
             second = frames["compute"]
-            mask_a = coverage(first)
+            mask_a = painted(first)
             mask_b = coverage(second)
+            outer_a = coverage(first)
             overlap = mask_a & mask_b
             self.assertGreater(int(overlap.sum()), 500, str(int(mask_a.sum())))
+            # Contract 10.98 splits this count into the part the resolve explains and the part it
+            # cannot. The hardware raster now fully covers pixels whose centre sample missed -- the
+            # four sub-samples sit off centre, so a hairline between two coincident boxes can catch
+            # the centre and miss all four samples -- and the cell walk, which answers one cell per
+            # pixel index, still misses them. Those losses have to touch a partially covered pixel,
+            # because that is what "the sample grid disagrees with the centre" means; measured on this
+            # asset at 4x, 85 fully covered pixels are missing from compute, 65 of them inside that
+            # band. What is left over -- plus any pixel compute paints outside the raster's outer mask
+            # -- is the old two sided count and keeps the old allowance (2 percent of the overlap,
+            # floor 8: measured 20 at 4x, 4 plus 4 at 1x).
+            lost = mask_a & ~mask_b
+            ghost = mask_b & ~outer_a
+            band = _dilate(ring_pixels(first)) & mask_a
+            unexplained = int(np.count_nonzero(lost & ~band)) + int(np.count_nonzero(ghost))
             self.assertLessEqual(
-                int((mask_a & ~mask_b).sum()) + int((mask_b & ~mask_a).sum()),
+                unexplained,
                 max(8, int(0.02 * overlap.sum())),
-                "the two backends covered different pixels: %d and %d"
-                % (int(mask_a.sum()), int(mask_b.sum())),
+                "the two backends covered different pixels: %d touched, %d fully, %d compute; "
+                "%d fully covered losses sit outside the anti aliased band and %d compute pixels "
+                "no sample covered"
+                % (int(outer_a.sum()), int(mask_a.sum()), int(mask_b.sum()),
+                   int(np.count_nonzero(lost & ~band)), int(np.count_nonzero(ghost))),
             )
-            a = _unit_normals(first[overlap])
-            b = _unit_normals(second[overlap])
+            # And now the same split on the angle gate. A resolved pixel that mixed two surfaces
+            # carries their mean, which is a *shorter* vector than either: ``SINGLE_SURFACE_LENGTH``
+            # says which pixels are still one direction, and the gate stays about directions.
+            length_a = _normal_lengths(first)
+            single = overlap & (length_a >= SINGLE_SURFACE_LENGTH)
+            mixed = overlap & ~single
+            self.assertGreater(
+                int(single.sum()), 500,
+                "%s: only %d of %d fully covered pixels decode to a single surface, so the angle "
+                "gate would be measuring a remainder rather than the lighting"
+                % (channel, int(single.sum()), int(overlap.sum())),
+            )
+            a = _unit_normals(first[single])
+            b = _unit_normals(second[single])
             delta = np.degrees(np.arccos(np.clip(np.einsum("ij,ij->i", a, b), -1.0, 1.0)))
+            mixed_delta = np.degrees(np.arccos(np.clip(
+                np.einsum("ij,ij->i", _unit_normals(first[mixed]),
+                          _unit_normals(second[mixed])), -1.0, 1.0))) if int(mixed.sum()) else None
             print(
-                "  real broad byte %s: broad=%.2f overlap=%d delta med %.1f "
-                "p95 %.1f max %.1f"
-                % (channel, broad, int(overlap.sum()), float(np.median(delta)),
-                   float(np.percentile(delta, 95)), float(delta.max()))
+                "  real broad byte %s: broad=%.2f overlap=%d single=%d mixed=%d delta med %.1f "
+                "p95 %.1f max %.1f (mixed med %s)"
+                % (channel, broad, int(overlap.sum()), int(single.sum()), int(mixed.sum()),
+                   float(np.median(delta)),
+                   float(np.percentile(delta, 95)), float(delta.max()),
+                   "%.1f" % float(np.median(mixed_delta)) if mixed_delta is not None else "-")
             )
             self.assertLessEqual(
                 float(np.median(delta)), 8.0,
@@ -1962,6 +2455,19 @@ class VoxelMaterialSplitTest(unittest.TestCase):
                 "different direction, not a different resolution of one"
                 % (channel, float(np.percentile(delta, 95))),
             )
+            if mixed_delta is not None:
+                # The boundary pixels are not free to be anything: an average of two of this asset's
+                # own directions still sits inside the spread the asset paints, so the median of the
+                # mixed population stays near the old ceiling even though each of its pixels is a
+                # different question from the single surface ones. Measured 18.8 degrees at 4x, over
+                # 2179 pixels; at one sample per pixel the population is empty and this never runs.
+                self.assertLessEqual(
+                    float(np.median(mixed_delta)), 25.0,
+                    "%s: the pixels the resolve mixed differ by a median of %.1f degrees, which is "
+                    "a different lighting rule and not two voxels inside one pixel"
+                    % (channel, float(np.median(mixed_delta))),
+                )
+
 
     @gpu
     def test_an_srgb_target_quantizes_both_backends_on_one_ladder(self):
@@ -2004,11 +2510,19 @@ class VoxelMaterialSplitTest(unittest.TestCase):
             raster.set_items([item])
             frames[backend] = offscreen.render_to_array(raster)
         raster.set_voxel_backend("hardware")
-        overlap = coverage(frames["hardware"]) & coverage(frames["compute"])
-        self.assertGreater(int(overlap.sum()), 500,
+        # Contract 10.98: the ladder is a claim about the value of a pixel, and a pixel every sample
+        # of which hit the same cell is the only one that has a single value. Measured on this
+        # fixture at 4x, 7559 pixels are touched, 7129 of them fully, and the 430 pixel ring is where
+        # the whole difference between the two frames lives: fully covered, the hardware frame shows
+        # display level 5 and the compute frame shows level 5, which is the equality this case is
+        # about. Over the ring the hardware frame additionally shows 1, 3 and 4 -- level 5 linearized
+        # and weighted by one, two and three samples, then re encoded -- and the compute frame shows
+        # none of them, because one cell per pixel index has nothing to weight.
+        solid = painted(frames["hardware"]) & coverage(frames["compute"])
+        self.assertGreater(int(solid.sum()), 500,
                            "the two backends barely painted the same pixels: %d"
-                           % int(overlap.sum()))
-        levels = {name: sorted({int(v) for v in frame[overlap, :3].reshape(-1)})
+                           % int(solid.sum()))
+        levels = {name: sorted({int(v) for v in frame[solid, :3].reshape(-1)})
                   for name, frame in frames.items()}
         self.assertGreater(
             max(levels["hardware"]), 0,
@@ -2020,8 +2534,44 @@ class VoxelMaterialSplitTest(unittest.TestCase):
             "the compute backend reached display levels the hardware one did not, "
             "which is a second ladder rather than a second rasterizer: %s" % levels,
         )
-        print("  srgb cell ladder: hardware=%s compute=%s over %d px"
-              % (levels["hardware"], levels["compute"], int(overlap.sum())))
+        ring = ring_pixels(frames["hardware"])
+        blend = sorted({int(v) for v in frames["hardware"][ring, :3].reshape(-1)})
+        self.assertEqual(
+            sorted(set(levels["hardware"]) | set(blend)),
+            sorted({int(v) for v in frames["hardware"][coverage(frames["hardware"]),
+                                                  :3].reshape(-1)}),
+            "the hardware frame shows a display level that is neither the fully covered ladder %s "
+            "nor the coverage weighted ring %s" % (levels["hardware"], blend),
+        )
+        self.assertEqual(
+            sorted({int(v) for v in frames["compute"][coverage(frames["compute"]),
+                                                     :3].reshape(-1)}),
+            levels["compute"],
+            "the compute frame carries a level outside the fully covered ladder, which its resolve "
+            "cannot produce from one cell per pixel index: %s against %s"
+            % (sorted({int(v) for v in frames["compute"][coverage(frames["compute"]),
+                                                        :3].reshape(-1)}), levels["compute"]),
+        )
+        if int(raster.sample_count) > 1:
+            # The ring is the reason this fixture needs 4x at all: a partial pixel of a display level
+            # 5 quad is the encoded linear product of 5 and its coverage, so every one of its levels
+            # sits strictly below the fully covered one and the set is not empty. No blend levels at
+            # all would mean the multisampled target never resolved, and the equality above would then
+            # be comparing two hard aliased frames rather than one ladder.
+            self.assertGreater(int(ring.sum()), 0,
+                               "the sRGB fixture painted no partially covered pixel at %d samples"
+                               % int(raster.sample_count))
+            self.assertLess(max(blend), min(levels["hardware"]),
+                            "the ring of a dark quad reaches display levels %s against a fully "
+                            "covered ladder of %s: a blend with nothing is darker, not brighter"
+                            % (blend, levels["hardware"]))
+        else:
+            self.assertEqual(int(ring.sum()), 0, "one sample per pixel painted a partially "
+                                                 "covered pixel")
+        print("  srgb cell ladder: hardware=%s compute=%s ring=%s over %d solid px of %d touched"
+              % (levels["hardware"], levels["compute"], blend, int(solid.sum()),
+                 int(coverage(frames["hardware"]).sum())))
+
 
 
 def _unit_normals(rgb):
@@ -2036,6 +2586,28 @@ def _unit_normals(rgb):
     """
     normal = np.asarray(rgb, np.float64)[..., :3] / 255.0 * 2.0 - 1.0
     return normal / np.maximum(np.linalg.norm(normal, axis=-1, keepdims=True), 1.0e-9)
+
+
+#: Contract 10.98, read through a normal channel. The channel encodes a direction, so a pixel whose
+#: samples all hit one surface decodes to a vector of the length the encoder can store: measured
+#: over the whole real asset at one sample per pixel the shortest decode is 0.9937 and the median is
+#: 0.9996, and the compute frame -- which cannot mix, because its resolve reads one cell per pixel
+#: index -- bottoms out at 0.9940. A pixel that resolved two surfaces holds their mean, and a mean of
+#: two different unit directions is strictly shorter: at 4 samples the median over fully covered
+#: pixels of this asset is 0.9343, and two thirds of them fall below 0.98. The constant is that floor
+#: with room for a resolve that rounds the other way, and it is the selector that keeps the angle
+#: gate a statement about directions instead of about averages.
+SINGLE_SURFACE_LENGTH = 0.98
+
+
+def _normal_lengths(pixels):
+    """Length of each pixel's decoded direction, before it is normalized.
+
+    The whole point is the length, so the alpha lane is dropped exactly as :func:`_unit_normals`
+    drops it: a fourth component of 1.0 would otherwise add a constant to every row.
+    """
+    normal = pixels[..., :3].astype(np.float64) / 255.0 * 2.0 - 1.0
+    return np.linalg.norm(normal, axis=2)
 
 
 class VoxelSpaceRuleTest(unittest.TestCase):
