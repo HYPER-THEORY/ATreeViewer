@@ -1,11 +1,19 @@
 """ViewerRenderer: the three render passes and the per frame timing.
 
-Passes, in order, inside one render pass so the depth buffer is shared:
+Passes, in order:
 
 1. background fullscreen triangle (only when enabled, depth compare always,
    depth write off)
 2. mesh representations, indexed triangles, one draw per material range
 3. voxel representations, CPU expanded boxes, same draw loop
+
+On an MSAA frame these three run inside pass A, whose color attachment is the
+multisampled texture and whose ``resolve_target`` is the single-sample view the
+caller handed in; the selection tint and the debug overlay are recorded after
+the resolve, in a single-sample pass B, so their per-pixel semantics (one tint
+layer per pixel via the stencil plane, crisp overlay text) hold. On a frame
+that runs at 1x -- the fallback when the device refuses 4x -- everything stays
+in one pass, byte for byte the pre-MSAA structure.
 
 Pipeline layouts are per pass and must match exactly what the shader module
 declares: wgpu-native refuses a draw when a pipeline layout mentions a bind
@@ -44,6 +52,15 @@ import wgpu
 
 from . import channels as channels_module
 from . import debug_overlay as debug_overlay_module
+
+#: The MSAA request lives in ``render.device`` next to the adapter handling, so the
+#: module that knows what the GPU reports also owns what is asked of it. Until the
+#: device pass carries the constant, the locked value of 4 stands in here.
+try:
+    from .device import MSAA_SAMPLES
+except ImportError:  # pragma: no cover - removed once device.py carries it
+    MSAA_SAMPLES = 4
+
 from .device import srgb_target_is_linearizing
 from .geometry import (
     COLOR_A_ANISOTROPY,
@@ -711,14 +728,66 @@ class ViewerRenderer:
             usage=int(wgpu.BufferUsage.STORAGE) | int(wgpu.BufferUsage.COPY_DST),
         )
 
+        # -- MSAA decision, before any pipeline exists ----------------------
+        #: 4 is the only sample count a WebGPU implementation must support without
+        #: an optional feature (8 and 16 are feature-gated), so the request is a
+        #: constant rather than a capability. The *effective* count is probed here
+        #: because ``multisample.count`` is pipeline state, and wgpu rejects a
+        #: pipeline whose count differs from the pass it is bound in -- so the
+        #: answer has to be settled before ``_build_pipelines`` runs, and a refusal
+        #: lands on 1x with the reason kept for ``stats()`` instead of an exception.
+        self._msaa_requested = max(1, int(MSAA_SAMPLES))
+        self._msaa_samples = 1
+        self._msaa_fallback = ""
+        if self._msaa_requested > 1:
+            probe = None
+            try:
+                probe = self._device.create_texture(
+                    label="atree-msaa-probe",
+                    size=(1, 1, 1),
+                    sample_count=self._msaa_requested,
+                    dimension="2d",
+                    mip_level_count=1,
+                    format=self._sample_format,
+                    usage=int(wgpu.TextureUsage.RENDER_ATTACHMENT),
+                )
+                probe.create_view(label="atree-msaa-probe-view")
+                self._msaa_samples = self._msaa_requested
+            except Exception as exc:
+                self._msaa_fallback = "device refused %dx samples (%s)" % (
+                    self._msaa_requested, sanitize(str(exc)))
+                self._note("msaa unavailable: %s, rendering at 1x" % self._msaa_fallback)
+            if probe is not None:
+                try:
+                    probe._release()
+                except Exception:
+                    pass
+
         self._modules: Dict[str, Any] = {}
-        self._pipelines: Dict[Tuple[str, str, bool], Any] = {}
+        self._pipelines: Dict[Tuple[str, str, bool, int], Any] = {}
         self._build_pipelines()
 
         self._color_texture = None
         self._color_view = None
         self._depth_texture = None
         self._depth_view = None
+        #: The multisampled pair pass A renders into. Same extent and format as the
+        #: two single-sample textures above, because pass A resolves the color one
+        #: into ``_color_view`` and ``read_pixels`` never sees the MSAA texture at
+        #: all. They live and die with the single-sample target in ``_ensure_targets``.
+        self._msaa_color_texture = None
+        self._msaa_color_view = None
+        self._msaa_depth_texture = None
+        self._msaa_depth_view = None
+        #: The extent ``_msaa_color_view``/``_msaa_depth_view`` were built for, or
+        #: ``None`` with no pair standing.
+        self._msaa_primary_size: Optional[Tuple[int, int]] = None
+        #: Extra multisampled pairs for render extents the internal target does not
+        #: cover (a canvas backbuffer never pushed through ``resize``), under the
+        #: same LRU ceiling as ``_depth_cache``. Keyed by ``(width, height)`` only:
+        #: the effective sample count is a session value decided at construction, so
+        #: one key space cannot mix two counts -- a late fallback empties this cache.
+        self._msaa_cache: Dict[Tuple[int, int], Tuple[Any, Any, Any, Any]] = {}
         self._read_buffer = None
         self._read_stride = 0
         #: Generation of the color target. ``_ensure_targets`` bumps it whenever it
@@ -746,6 +815,10 @@ class ViewerRenderer:
         self._params_group_creates = 0
         self._material_syncs = 0
         self._material_sync_skips = 0
+        #: Frames whose post-resolve pass (pass B) really recorded something. A gate
+        #: counter in ``stats()["gates"]``: opening pass B is the renderer's own
+        #: decision, so the number is checkable without reading the device.
+        self._post_resolves = 0
         self._depth_cache: Dict[Tuple[int, int], Tuple[Any, Any]] = {}
         self._ensure_targets()
 
@@ -791,8 +864,19 @@ class ViewerRenderer:
             }
         ]
 
-    def _pipeline(self, shader: str, fmt: str, two_sided: bool) -> Any:
-        key = (shader, fmt, two_sided)
+    def _pipeline(self, shader: str, fmt: str, two_sided: bool,
+                  samples: Optional[int] = None) -> Any:
+        """Build or fetch one render pipeline, keyed by its multisample count.
+
+        ``samples`` defaults to the frame's effective MSAA count. The count belongs
+        in the key because wgpu validates ``multisample.count`` against the pass a
+        pipeline is bound in: the geometry pipelines live in the multisampled pass,
+        the tint and the post-resolve passes are single-sample, and a cache that
+        could answer both groups from one entry would hand a pass the wrong one.
+        """
+        if samples is None:
+            samples = self._msaa_samples
+        key = (shader, fmt, two_sided, int(samples))
         cached = self._pipelines.get(key)
         if cached is not None:
             return cached
@@ -885,7 +969,12 @@ class ViewerRenderer:
                 },
                 depth_stencil=depth_state,
                 multisample={
-                    "count": 1,
+                    # The count of the pass this pipeline is bound in, from the key.
+                    # ``alpha_to_coverage_enabled`` stays False on an MSAA frame on
+                    # purpose: the leaf cutout resolves with ``discard`` in the
+                    # fragment stage, and coverage-to-alpha would blend the discarded
+                    # edge with the background instead of leaving the decision binary.
+                    "count": int(samples),
                     "mask": 0xFFFFFFFF,
                     "alpha_to_coverage_enabled": False,
                 },
@@ -898,14 +987,25 @@ class ViewerRenderer:
         return pipeline
 
     def _build_pipelines(self) -> None:
+        """Build the pipelines a frame can bind, at the counts of their passes.
+
+        background/mesh/voxel carry ``self._msaa_samples`` because they are recorded
+        in the multisampled pass; the highlight pipeline is pinned to 1 because the
+        tint runs after the resolve, where "one layer per pixel" is only meaningful
+        if a pixel is one sample. A target format switch reaches this method through
+        ``set_target_format``, and a late MSAA fallback through the creation-failure
+        paths in ``_ensure_targets``/``_render`` -- in both cases the count has to be
+        right for the *new* decision, so the whole set is rebuilt here rather than
+        patched entry by entry.
+        """
         fmt = self._sample_format
-        self._pipelines[("background", fmt, False)] = self._pipeline("background", fmt, False)
-        # The highlight pipeline is built with the same treatment as mesh/voxel so a
-        # target format switch (which rebuilds here) carries it along; ``set_target_format``
-        # reaches this method directly.
-        for name in ("mesh", "voxel", "highlight"):
-            for two_sided in (False, True):
-                self._pipeline(name, fmt, two_sided)
+        self._pipeline("background", fmt, False)
+        self._pipeline("mesh", fmt, False)
+        self._pipeline("mesh", fmt, True)
+        self._pipeline("voxel", fmt, False)
+        self._pipeline("voxel", fmt, True)
+        for two_sided in (False, True):
+            self._pipeline("highlight", fmt, two_sided, 1)
 
     def set_target_format(self, sample_format: str) -> None:
         """Switch the color target format, rebuilding pipelines if needed.
@@ -936,6 +1036,93 @@ class ViewerRenderer:
 
     # -- targets ------------------------------------------------------------
 
+    def _release_textures(self, textures) -> None:
+        """Best-effort ``_release`` of each texture that exists."""
+        for texture in textures:
+            if texture is not None:
+                try:
+                    texture._release()
+                except Exception:
+                    pass
+
+    def _drop_msaa_targets(self) -> None:
+        """Release the multisampled pair and every cached off-extent pair."""
+        self._release_textures((self._msaa_color_texture, self._msaa_depth_texture))
+        self._msaa_color_texture = None
+        self._msaa_color_view = None
+        self._msaa_depth_texture = None
+        self._msaa_depth_view = None
+        self._msaa_primary_size = None
+        for entry in self._msaa_cache.values():
+            self._release_textures((entry[0], entry[2]))
+        self._msaa_cache.clear()
+
+    def _build_msaa_pair(self, width: int, height: int) -> Tuple[Any, Any, Any, Any]:
+        """Create the multisampled color+depth textures at an extent.
+
+        Returns ``(color, color_view, depth, depth_view)`` and stores nothing: the
+        caller decides whether the pair is the primary target (kept in the four
+        ``_msaa_*`` fields) or an off-extent pair (kept in ``_msaa_cache``). Raises
+        on refusal.
+
+        ``RENDER_ATTACHMENT`` only, with no ``COPY_SRC``: the point of the pair is
+        that ``read_pixels`` never reads it -- the resolved single-sample target is
+        what gets copied -- so the extra usage would only ask the driver for a layout
+        the resolve already forbids. Color and depth share the extent because wgpu
+        requires every attachment of a pass to match, and the depth texture carries
+        the stencil plane the post-resolve tint pass needs (that plane is rebuilt in
+        pass B, so this stencil half goes unused).
+        """
+        color = self._device.create_texture(
+            label="atree-msaa-color-%dx%d" % (width, height),
+            size=(width, height, 1),
+            sample_count=self._msaa_samples,
+            dimension="2d",
+            mip_level_count=1,
+            format=self._sample_format,
+            usage=int(wgpu.TextureUsage.RENDER_ATTACHMENT),
+        )
+        try:
+            depth = self._device.create_texture(
+                label="atree-msaa-depth-%dx%d" % (width, height),
+                size=(width, height, 1),
+                sample_count=self._msaa_samples,
+                dimension="2d",
+                mip_level_count=1,
+                format=self._depth_format,
+                usage=int(wgpu.TextureUsage.RENDER_ATTACHMENT),
+            )
+        except Exception:
+            self._release_textures((color,))
+            raise
+        try:
+            color_view = color.create_view(label="atree-msaa-color-view")
+            depth_view = depth.create_view(label="atree-msaa-depth-view")
+        except Exception:
+            self._release_textures((color, depth))
+            raise
+        return color, color_view, depth, depth_view
+
+    def _enter_msaa_fallback(self, reason: str) -> None:
+        """One-way drop to 1x: set the count, rebuild pipelines, note it, keep the frame.
+
+        The rebuild is what makes this correct -- the geometry pipelines were built at
+        the refused count and would be rejected by the now-single-sample pass -- and it
+        happens exactly once, because ``_msaa_samples`` is already 1 by the time any
+        later ``_ensure_targets`` or ``_render`` consults it, so the guard that asks
+        never re-enters. The compute raster follows the new pass count too.
+        """
+        self._msaa_samples = 1
+        self._msaa_fallback = reason
+        self._drop_msaa_targets()
+        self._build_pipelines()
+        if self._raster is not None:
+            try:
+                self._raster.set_sample_count(1)
+            except Exception:
+                pass
+        self._note("msaa unavailable: %s, rendering at 1x" % reason)
+
     def _ensure_targets(self) -> None:
         width, height = self._width, self._height
         if self._color_texture is not None and getattr(self, "_target_size", None) == (width, height):
@@ -952,6 +1139,9 @@ class ViewerRenderer:
             except Exception:
                 pass
         self._depth_cache.clear()
+        # The MSAA pair is sized to the single-sample target exactly (it resolves
+        # into it), so a resize is a recreate, never a reuse.
+        self._drop_msaa_targets()
         self._color_texture = self._device.create_texture(
             label="atree-color",
             size=(width, height, 1),
@@ -967,6 +1157,19 @@ class ViewerRenderer:
             usage=int(wgpu.TextureUsage.RENDER_ATTACHMENT),
         )
         self._depth_view = self._depth_texture.create_view(label="atree-depth-view")
+        if self._msaa_samples > 1:
+            try:
+                color, color_view, depth, depth_view = self._build_msaa_pair(
+                    width, height)
+                self._msaa_color_texture = color
+                self._msaa_color_view = color_view
+                self._msaa_depth_texture = depth
+                self._msaa_depth_view = depth_view
+                self._msaa_primary_size = (width, height)
+            except Exception as exc:
+                self._enter_msaa_fallback(
+                    "multisampled target build refused at %dx%d (%s)"
+                    % (width, height, sanitize(str(exc))))
         self._target_size = (width, height)
         self._read_stride = ((width * 4 + 255) // 256) * 256
         #: A new color target makes every copy of the old one meaningless, so the
@@ -994,6 +1197,17 @@ class ViewerRenderer:
     @property
     def height(self) -> int:
         return self._height
+
+    @property
+    def sample_count(self) -> int:
+        """The multisample count actually in force: the request, or 1 after a refusal.
+
+        Read-only on purpose -- there is no runtime switch. The request is the
+        ``device.MSAA_SAMPLES`` constant, and the only way this ever answers less
+        than that is a device that refused to build the pair, which is recorded in
+        ``stats()["msaa_fallback"]``.
+        """
+        return int(self._msaa_samples)
 
     @property
     def sample_format(self) -> str:
@@ -1788,6 +2002,12 @@ class ViewerRenderer:
                 self._sample_format,
                 self._depth_format,
                 self._frame_layout,
+                # Pinned to 1 because the overlay is only ever recorded in the
+                # post-resolve pass, even on an MSAA frame -- text drawn into a 4x
+                # attachment would lose its edges to the resolve. wgpu validates the
+                # pipeline count against the pass, so the number here and the pass
+                # in ``_render`` cannot drift apart independently.
+                sample_count=1,
             )
             self._overlay.set_layers(self._debug_layers)
         return self._overlay
@@ -1905,6 +2125,11 @@ class ViewerRenderer:
         if raster is not None:
             if (raster.width, raster.height) != (self._width, self._height):
                 raster.resize(self._width, self._height)
+            # The resolve draws inside pass A, so its pipeline must name pass A's
+            # count; the setter is a no-op when the count already agrees, which is
+            # every steady frame, and it covers the frame where a late MSAA fallback
+            # moved the count under a raster that was built at 4.
+            raster.set_sample_count(self._msaa_samples)
             return raster
         from atreeviewer.render.voxel_compute import VoxelComputeRaster
 
@@ -1917,6 +2142,7 @@ class ViewerRenderer:
             depth_format=self._depth_format,
             width=self._width,
             height=self._height,
+            sample_count=self._msaa_samples,
         )
         self._raster = raster
         return raster
@@ -2200,6 +2426,11 @@ class ViewerRenderer:
     def _encode_highlight(self, render_pass: Any) -> int:
         """Record the selection tint pass; return the draws it issued.
 
+        On an MSAA frame the caller hands in the post-resolve pass, never the
+        multisampled one: the stencil plane marks single-sample pixels there, so
+        the one-layer invariant this pass exists for cannot be blurred by the
+        resolve. The pipeline is built at count 1 for the same reason.
+
         Same bind-state elision as ``_encode_draws`` (see its docstring for what the
         elision is worth), narrowed to the records whose node id is selected and on
         the ``highlight`` pipeline whose depth comparison is forced -- the point of the
@@ -2249,7 +2480,10 @@ class ViewerRenderer:
                 skipped += 1
                 continue
             try:
-                pipeline = self._pipeline("highlight", self._sample_format, draw.two_sided)
+                # Pinned to 1, not the default count: this pass binds in the resolved
+                # single-sample pass even when the frame runs 4x geometry.
+                pipeline = self._pipeline("highlight", self._sample_format,
+                                          draw.two_sided, 1)
             except ShaderCompileError as exc:
                 # The pipelines are built in the constructor, so this only fires on a
                 # lazily rebuilt format switch; the frame continues untinted and the
@@ -2336,31 +2570,77 @@ class ViewerRenderer:
         # the previous frame visible; clearing inside render() is what stops
         # geometry from accumulating across redraws of the same target.
         clear = getattr(self, "_clear_color", (0.0, 0.0, 0.0, 1.0))
-        render_pass = encoder.begin_render_pass(
-            color_attachments=[
-                {
-                    "view": view,
-                    "resolve_target": None,
-                    "load_op": wgpu.LoadOp.clear,
-                    "store_op": wgpu.StoreOp.store,
-                    "clear_value": clear,
-                }
-            ],
-            depth_stencil_attachment={
-                "view": self._depth_view_for(width, height),
-                "depth_load_op": wgpu.LoadOp.clear,
-                "depth_store_op": wgpu.StoreOp.store,
-                "depth_clear_value": 1.0,
-                # Cleared every frame, not only when the tint runs: wgpu-py reads these
-                # keys whenever the attached format carries a stencil aspect, so leaving
-                # them out raises KeyError, and a mark left over from the previous frame
-                # would veto this one's tint. Nothing reads the plane once the pass ends,
-                # so it is discarded rather than written back.
-                "stencil_load_op": wgpu.LoadOp.clear,
-                "stencil_store_op": wgpu.StoreOp.discard,
-                "stencil_clear_value": 0,
-            },
-        )
+        # A frame that can pay for MSAA renders pass A into the multisampled pair
+        # and resolves it into the single-sample ``view`` the caller handed over.
+        # A 1x frame keeps the pre-MSAA structure untouched -- one pass, the view
+        # itself attached, ``resolve_target`` None -- which is what lets the
+        # fallback be pixel-identical to the old renderer instead of the two-pass
+        # shape drawn at count 1.
+        msaa: Optional[Tuple[Any, Any]] = None
+        if self._msaa_samples > 1:
+            try:
+                msaa = self._msaa_views_for(width, height)
+            except Exception as exc:
+                # A size the internal target never met can still refuse a 4x pair
+                # (memory, driver limits), and the honest answer is 1x for the rest
+                # of the session: retrying per resize would put a failing texture
+                # creation inside every drag frame.
+                self._enter_msaa_fallback(
+                    "multisampled target refused at %dx%d (%s)"
+                    % (width, height, sanitize(str(exc))))
+        if msaa is not None:
+            render_pass = encoder.begin_render_pass(
+                color_attachments=[
+                    {
+                        "view": msaa[0],
+                        # WebGPU resolves color attachments only -- there is no
+                        # resolved depth to read behind this pass. That is the hard
+                        # reason ``_encode_draws`` and ``draw_resolve`` stay here:
+                        # the voxel resolve compares against real geometry depth
+                        # with a normal less test, and a post-resolve pass has no
+                        # scene depth left to compare with.
+                        "resolve_target": view,
+                        "load_op": wgpu.LoadOp.clear,
+                        "store_op": wgpu.StoreOp.store,
+                        "clear_value": clear,
+                    }
+                ],
+                depth_stencil_attachment={
+                    "view": msaa[1],
+                    "depth_load_op": wgpu.LoadOp.clear,
+                    "depth_store_op": wgpu.StoreOp.store,
+                    "depth_clear_value": 1.0,
+                    "stencil_load_op": wgpu.LoadOp.clear,
+                    "stencil_store_op": wgpu.StoreOp.discard,
+                    "stencil_clear_value": 0,
+                },
+            )
+        else:
+            render_pass = encoder.begin_render_pass(
+                color_attachments=[
+                    {
+                        "view": view,
+                        "resolve_target": None,
+                        "load_op": wgpu.LoadOp.clear,
+                        "store_op": wgpu.StoreOp.store,
+                        "clear_value": clear,
+                    }
+                ],
+                depth_stencil_attachment={
+                    "view": self._depth_view_for(width, height),
+                    "depth_load_op": wgpu.LoadOp.clear,
+                    "depth_store_op": wgpu.StoreOp.store,
+                    "depth_clear_value": 1.0,
+                    # Cleared every frame, not only when the tint runs: wgpu-py reads these
+                    # keys whenever the attached format carries a stencil aspect, so leaving
+                    # them out raises KeyError, and a mark left over from the previous frame
+                    # would veto this one's tint. Nothing reads the plane once the pass ends,
+                    # so it is discarded rather than written back.
+                    "stencil_load_op": wgpu.LoadOp.clear,
+                    "stencil_store_op": wgpu.StoreOp.discard,
+                    "stencil_clear_value": 0,
+                },
+            )
         if self._background_enabled:
             # Costed on its own so a regression between this record and the next
             # one is attributable. Three render pass calls are what this is: no
@@ -2371,7 +2651,9 @@ class ViewerRenderer:
             # draw list and a 50 draw asset selection, while the whole frame moves
             # by 0.004 to 0.037 ms on or off. Checked by BackgroundRecordCostTest.
             background_started = time.perf_counter()
-            render_pass.set_pipeline(self._pipelines[("background", self._sample_format, False)])
+            render_pass.set_pipeline(
+                self._pipelines[("background", self._sample_format, False,
+                                self._msaa_samples)])
             render_pass.set_bind_group(0, self._frame_group)
             render_pass.draw(3, 1)
             self._last_background_ms = (time.perf_counter() - background_started) * 1000.0
@@ -2386,9 +2668,62 @@ class ViewerRenderer:
             # instances for a frame whose representations were all culled.
             self._raster.draw_resolve(render_pass)
         self._last_jobs = jobs or []
+        # -- pass B, the post-resolve single-sample pass (MSAA frames) ------
+        # The tint moves behind the resolve on purpose. In a multisampled
+        # attachment the stencil plane is per sample too, so two shells crossing
+        # one pixel could each raise the mark on different samples and resolve to
+        # a blend of layers -- exactly the failure HIGHLIGHT_STENCIL_FACE was built
+        # to veto. After the resolve a pixel is one sample again and the
+        # single-layer invariant keeps the meaning the tests freeze. The overlay
+        # follows for legibility: a 4x resolve averages 1-pixel glyph stems toward
+        # the frame behind them.
+        #
+        # Pass B needs no scene depth, and the pipelines it binds prove that: the
+        # tint and the overlay both compare always and write no depth, so the only
+        # per-pixel memory read here is the stencil, cleared fresh. The depth plane
+        # is *loaded* because wgpu wants an op for the attachment those pipelines
+        # ignore, and discarded on store because the next frame starts from its own
+        # clear. The attachment sizes match pass A's color target extent -- the
+        # single-sample view -- which is what ``_depth_view_for`` was built for.
+        post: Optional[Any] = None
+        if msaa is not None:
+            render_pass.end()
+            tint_on = self._selection_highlight_enabled and self._debug_selection
+            overlay_on = any(self._debug_layers.values())
+            if tint_on or overlay_on:
+                post = encoder.begin_render_pass(
+                    color_attachments=[
+                        {
+                            "view": view,
+                            # Load, not clear: pass A resolved the frame this pass
+                            # blends on top of, and clearing would discard it. Store:
+                            # this is the image the caller presents or read_pixels
+                            # downloads.
+                            "load_op": wgpu.LoadOp.load,
+                            "store_op": wgpu.StoreOp.store,
+                        }
+                    ],
+                    depth_stencil_attachment={
+                        "view": self._depth_view_for(width, height),
+                        "depth_load_op": wgpu.LoadOp.load,
+                        "depth_store_op": wgpu.StoreOp.discard,
+                        # The tint marks from 0 here even on an MSAA frame: the plane
+                        # pass A attached is a different texture, and the invariant
+                        # counts layers within one pass regardless.
+                        "stencil_load_op": wgpu.LoadOp.clear,
+                        "stencil_store_op": wgpu.StoreOp.discard,
+                        "stencil_clear_value": 0,
+                    },
+                )
+                # Gate semantics: pass B is only opened when this frame records into
+                # it, so ``post_resolves`` counts frames that really resolved into a
+                # second pass, not every MSAA frame.
+                self._post_resolves += 1
+        else:
+            post = render_pass
         if self._selection_highlight_enabled:
             if self._debug_selection:
-                self._encode_highlight(render_pass)
+                self._encode_highlight(post)
                 if not self._highlight_matched:
                     # Contract 10.3: a switch that does nothing visible has to say
                     # why. Here it is on, nodes are selected, and no record on
@@ -2413,7 +2748,7 @@ class ViewerRenderer:
             if self._overlay_dirty:
                 self._refresh_overlay()
             try:
-                overlay.draw(render_pass, self._frame_group, width, height)
+                overlay.draw(post, self._frame_group, width, height)
             except Exception as exc:
                 self._note("debug overlay draw failed (%s)" % sanitize(str(exc)))
         elif self._overlay is not None and self._overlay_dirty:
@@ -2433,7 +2768,13 @@ class ViewerRenderer:
             except Exception as exc:
                 self._note("debug overlay clear failed (%s)" % sanitize(str(exc)))
             self._overlay_dirty = False
-        render_pass.end()
+        if post is not render_pass:
+            # MSAA frame: pass A is already ended, and post is either pass B (end
+            # it) or None (nothing to record, the resolve stored the frame alone).
+            if post is not None:
+                post.end()
+        else:
+            render_pass.end()
         submitted = time.perf_counter()
         self._queue.submit([encoder.finish()])
         submit_done = time.perf_counter()
@@ -2481,6 +2822,35 @@ class ViewerRenderer:
             else:
                 break
         return view
+
+    def _msaa_views_for(self, width: int, height: int) -> Tuple[Any, Any]:
+        """Return the multisampled color and depth views for one render extent.
+
+        The same extent rule ``_depth_view_for`` documents for a single-sample pass:
+        wgpu matches every attachment of a pass against the others, so a canvas
+        backbuffer that never went through ``resize`` needs its own MSAA pair, not
+        the internal-extent one. Same LRU ceiling for the same reason -- a live
+        window drag must not leave one 4x pair per intermediate size. Creation
+        failures raise to ``_render``, which decides the one-way fallback there.
+        """
+        if (width, height) == self._msaa_primary_size and self._msaa_color_view is not None:
+            return self._msaa_color_view, self._msaa_depth_view
+        key = (int(width), int(height))
+        cached = self._msaa_cache.get(key)
+        if cached is not None:
+            return cached[1], cached[3]
+        pair = self._build_msaa_pair(*key)
+        self._msaa_cache[key] = pair
+        while len(self._msaa_cache) > 4:
+            for stale_key in list(self._msaa_cache.keys()):
+                if stale_key == key or stale_key == self._msaa_primary_size:
+                    continue
+                stale = self._msaa_cache.pop(stale_key)
+                self._release_textures((stale[0], stale[2]))
+                break
+            else:
+                break
+        return pair[1], pair[3]
 
     def last_frame_ms(self) -> float:
         return float(self._last_frame_ms)
@@ -2733,6 +3103,14 @@ class ViewerRenderer:
                 "vertex_color_mode": self.vertex_color_mode(),
                 "sample_format": self._sample_format,
                 "srgb_target": bool(self._srgb_target),
+                # The MSAA answer in three fields: what was asked (the constant),
+                # what runs, and why anything else would have. A reader that sees
+                # ``msaa_samples`` below ``msaa_requested`` must find the reason in
+                # ``msaa_fallback``; the empty string is the claim that nothing
+                # fell back, so it is never load-bearing on its own.
+                "msaa_requested": int(self._msaa_requested),
+                "msaa_samples": int(self._msaa_samples),
+                "msaa_fallback": str(self._msaa_fallback),
                 "alpha_clip": self._alpha_clip,
                 "size": [self._width, self._height],
                 "voxel_backend": self._voxel_backend,
@@ -2759,6 +3137,7 @@ class ViewerRenderer:
                     "params_groups": int(self._params_group_creates),
                     "material_syncs": int(self._material_syncs),
                     "material_sync_skips": int(self._material_sync_skips),
+                    "post_resolves": int(self._post_resolves),
                     "scene_revision": int(self._scene_revision),
                     "frame_scene_revision": int(self._frame_scene_revision),
                 },
@@ -2801,12 +3180,27 @@ class ViewerRenderer:
         self._cache.clear()
         if self._owns_materials:
             self._materials.dispose()
-        for texture in (self._color_texture, self._depth_texture):
+        for texture in (self._color_texture, self._depth_texture,
+                        self._msaa_color_texture, self._msaa_depth_texture):
             if texture is not None:
                 try:
                     texture._release()
                 except Exception:
                     pass
+        # The off-extent multisampled pairs and the single-sample depth LRU are the
+        # other textures this class owns; a resize-heavy session that disposes must
+        # not strand them.
+        for entry in self._msaa_cache.values():
+            self._release_textures((entry[0], entry[2]))
+        self._msaa_cache.clear()
+        self._msaa_color_texture = None
+        self._msaa_color_view = None
+        self._msaa_depth_texture = None
+        self._msaa_depth_view = None
+        self._msaa_primary_size = None
+        for stale in self._depth_cache.values():
+            self._release_textures((stale[0],))
+        self._depth_cache.clear()
         self._color_texture = None
         self._color_view = None
         self._depth_texture = None
