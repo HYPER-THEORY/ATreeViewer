@@ -1056,8 +1056,8 @@ class ViewerRenderer:
 
         Returns ``(color, color_view, depth, depth_view)`` and stores nothing: the
         caller decides whether the pair is the primary target (kept in the four
-        ``_msaa_*`` fields) or an off-extent pair (kept in ``_msaa_cache``). Raises
-        on refusal.
+        ``_msaa_*`` fields) or an off-extent pair (kept in ``_msaa_cache``). Raises on
+        refusal and on a silent downgrade of the sample count.
 
         ``RENDER_ATTACHMENT`` only, with no ``COPY_SRC``: the point of the pair is
         that ``read_pixels`` never reads it -- the resolved single-sample target is
@@ -1089,6 +1089,17 @@ class ViewerRenderer:
         except Exception:
             self._release_textures((color,))
             raise
+        # A driver that ignores the request instead of refusing it hands back a
+        # single-sample texture, and wgpu only notices at ``encoder.finish`` -- by then
+        # the whole frame is encoded, so the session dies on submit rather than
+        # degrading. Asking here is what routes it into the one-way fallback.
+        want = int(self._msaa_samples)
+        got = (int(color.sample_count), int(depth.sample_count))
+        if got != (want, want):
+            self._release_textures((color, depth))
+            raise RuntimeError(
+                "the device answered a %d sample request with %d/%d samples"
+                % (want, got[0], got[1]))
         try:
             color_view = color.create_view(label="atree-msaa-color-view")
             depth_view = depth.create_view(label="atree-msaa-depth-view")
