@@ -73,11 +73,15 @@ def dither_offsets(height, width):
     """The ``(height, width)`` offset the shader adds, in byte units, ``[-0.5, 0.5)``.
 
     Interleaved gradient noise, evaluated in float32 because that is what the fragment
-    stage runs, and anchored to the pixel centre the rasteriser reports -- ``(column +
-    0.5, row + 0.5)`` counted from the top left, which is the same corner the device
-    ``y`` of :func:`device_rows` counts down from. The noise is a function of position
-    only: no time, no seed, so two renders of one camera are byte identical and a
-    comparison of two frames stays meaningful.
+    stage runs, and anchored to the pixel centre -- ``(column + 0.5, row + 0.5)`` counted
+    from the top left, which is the same corner the device ``y`` of :func:`device_rows`
+    counts down from. The centre is the definition rather than an assumption about the
+    rasteriser: ``background.wgsl`` floors its ``@builtin(position)`` argument to the pixel
+    and adds the half step back, so the number stays this one when a multisampled
+    attachment moves the invocation to a sample offset, and the resolve of four equal
+    samples is this offset. The noise is a function of position only: no time, no seed, so
+    two renders of one camera are byte identical and a comparison of two frames stays
+    meaningful.
     """
     columns = (np.arange(int(width), dtype=np.float32) + np.float32(0.5))[None, :]
     rows = (np.arange(int(height), dtype=np.float32) + np.float32(0.5))[:, None]
