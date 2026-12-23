@@ -84,6 +84,7 @@ import wgpu  # noqa: E402
 
 from tests import harness  # noqa: E402
 from atreeviewer.render import _fake, camera_util, channels, offscreen  # noqa: E402
+from atreeviewer.render import background as background_model  # noqa: E402
 from atreeviewer.render import debug_overlay as debug_overlay_module  # noqa: E402
 from atreeviewer.render import device as device_util  # noqa: E402
 from atreeviewer.render import renderer as renderer_module  # noqa: E402
@@ -192,14 +193,25 @@ def _edge_scene(representation_index=1):
     )
 
 
+def _front_pose():
+    """The head on view and projection :func:`_front_camera` installs.
+
+    Spelled out separately so :class:`MsaaBackgroundTest` can hand the same camera to the
+    CPU ramp model: the dither gate compares the painted frame against what this pose should
+    produce, and a second copy of the numbers would drift the moment one is retuned.
+    """
+    view = camera_util.look_at([0.0, 0.0, 3.0], [0.0, 0.0, 0.0])
+    proj = camera_util.perspective(50.0, WIDTH / HEIGHT, 0.1, 50.0)
+    return view, proj
+
+
 def _front_camera(renderer):
     """A head on view of the xy plane, so the quad's edge stays a screen diagonal.
 
     ``fit_view`` raises the eye, which turns the shallow edge into a near horizontal band
     and makes the row metric read the frame border instead of the boundary.
     """
-    view = camera_util.look_at([0.0, 0.0, 3.0], [0.0, 0.0, 0.0])
-    proj = camera_util.perspective(50.0, WIDTH / HEIGHT, 0.1, 50.0)
+    view, proj = _front_pose()
     eye = np.array([0.0, 0.0, 3.0], np.float32)
     renderer.set_camera(view, proj, eye)
     return (view, proj, eye)
@@ -245,10 +257,21 @@ class _DeviceRecorder:
     sampled, every pipeline is built at one sample, and a ``resolve_target`` that would
     consequently name a non-multisampled attachment is dropped. The renderer is not asked
     to cooperate, so what the degraded frame shows is what an adapter without MSAA shows.
+
+    Everything is forwarded through :class:`atreeviewer.render._fake.MsaaProbeDevice`, so the
+    structural verdict on a frame -- attachment shapes, resolve targets, copies -- is available
+    from the shipped probe as well as from these records, and the two can be required to agree
+    instead of leaving this class as the only witness. The recorder is not replaced by the
+    probe, because the probe does four things this suite needs and does not do: it cannot
+    degrade a device, it does not track ``_release`` (case 9), it does not count encoders or
+    submits (case 4), and it normalises an absent ``alpha_to_coverage_enabled`` to ``False``
+    where case 7 asserts the key is actually named.
     """
 
     def __init__(self, target, degrade=False):
-        object.__setattr__(self, "_target", target)
+        probe = _fake.MsaaProbeDevice(target)
+        object.__setattr__(self, "_target", probe)
+        object.__setattr__(self, "probe", probe)
         object.__setattr__(self, "_degrade", bool(degrade))
         object.__setattr__(self, "textures", [])
         object.__setattr__(self, "texture_records", {})
@@ -502,6 +525,40 @@ def _describe_edge(profile):
     )
 
 
+def _banding_stats(pixels):
+    """How posterised a frame looks: solid rows, worst modal row share, distinct colours.
+
+    The same three numbers :mod:`tests.test_render_channels` gates the background ramp on
+    (``test_render_channels.py:351``, used by ``test_the_empty_ramp_is_dithered_and_repeats``),
+    restated here rather than imported because no suite in this repo imports another and the
+    ramp sizes differ. They are per frame, not absolute brightness, so a window or camera
+    change moves the numbers and not the verdict -- which is exactly what the old
+    "distinct colours must exceed the row count" guess lacked: at 320x240 the dithered ramp
+    measures 189 colours against 240 rows, so that bound was unreachable even at one sample.
+    """
+    rgb = np.rint(np.asarray(pixels[..., :3], dtype=np.float64)).astype(np.int32)
+    packed = (rgb[:, :, 0] << 16) | (rgb[:, :, 1] << 8) | rgb[:, :, 2]
+    solid_rows = 0
+    worst_modal_share = 0.0
+    for row in packed:
+        counts = np.unique(row, return_counts=True)[1]
+        share = float(counts.max()) / float(row.size)
+        worst_modal_share = max(worst_modal_share, share)
+        if share >= 0.999:
+            solid_rows += 1
+    return {
+        "solid_rows": solid_rows,
+        "worst_modal_share": worst_modal_share,
+        "distinct_colors": int(np.unique(packed).size),
+    }
+
+
+def _describe_banding(stats):
+    return "solid_rows %d, worst row share %.4f, %d distinct colours" % (
+        stats["solid_rows"], stats["worst_modal_share"], stats["distinct_colors"],
+    )
+
+
 def _stats_msaa(stats, key):
     """A stats MSAA key, or a failure that names the contract line that is missing it."""
     if key not in stats:
@@ -695,6 +752,12 @@ class MsaaSurfaceTest(unittest.TestCase):
         public setter. ``sample_count`` therefore has to be a read only property -- a
         writable attribute would be a setter wearing a different name -- and no method on
         the class may take a sample count.
+
+        Three scans do that instead of one. Public names are checked for the two tokens a
+        count is spelled with, public callables are checked for a parameter carrying one, and
+        the environment is checked for the variable decision 1 forbids. Private machinery such
+        as ``_build_msaa_pair`` or ``_msaa_views_for`` is out of scope: those are how the
+        frozen count is built, and case 7 already reads ``_msaa_samples`` off the instance.
         """
         prop = getattr(ViewerRenderer, "sample_count", None)
         harness.assert_true(
@@ -706,15 +769,49 @@ class MsaaSurfaceTest(unittest.TestCase):
             prop.fset is None,
             'contract "no public setter": sample_count has a setter %r' % (prop.fset,),
         )
+        # ``sample_format`` is deliberately not treated as a door and the next reader must not
+        # "repair" that: renderer.py:1218 returns ``self._sample_format``, the offscreen pixel
+        # format (a str such as "rgba8unorm"), which collides with ``sample_count`` on the
+        # first word and has nothing to do with multisampling. Scanning for the bare substring
+        # "sample" flags it, and a filter loosened until the noise stops hides the real door.
+        # Rather than excuse the name in a comment only, the check after this one pins what it
+        # is, so if it ever grows a setter this case stops letting it through.
         offenders = [
             name for name in dir(ViewerRenderer)
-            if "sample" in name.lower() and name != "sample_count"
-            and not name.startswith("__")
+            if not name.startswith("_") and name != "sample_count"
+            and ("sample_count" in name.lower() or "msaa" in name.lower())
         ]
         harness.assert_equal(
             offenders, [],
-            'contract "no runtime switch for MSAA": these renderer names look like a '
-            "sample count door",
+            'contract "no runtime switch for MSAA": these public renderer names carry a '
+            "sample count and none of them is the read only property",
+        )
+        format_prop = getattr(ViewerRenderer, "sample_format", None)
+        harness.assert_true(
+            isinstance(format_prop, property) and format_prop.fset is None,
+            'contract "no runtime switch for MSAA": sample_format is excused above as the '
+            "pixel format, so it has to stay read only or it is a second door: found %r"
+            % (format_prop,),
+        )
+        takers = []
+        for name in dir(ViewerRenderer):
+            if name.startswith("_"):
+                continue
+            member = getattr(ViewerRenderer, name, None)
+            if not callable(member):
+                continue
+            try:
+                parameters = inspect.signature(member).parameters
+            except (TypeError, ValueError):
+                continue
+            hits = [key for key in parameters
+                    if "sample_count" in key.lower() or "msaa" in key.lower()]
+            if hits:
+                takers.append("%s%s" % (name, hits))
+        harness.assert_equal(
+            takers, [],
+            'contract "no runtime switch for MSAA": these public methods take a sample count '
+            "as an argument",
         )
         switches = [
             name for name in os.environ
@@ -940,13 +1037,16 @@ class MsaaBackgroundTest(unittest.TestCase):
     """Case 3: a background only frame is byte identical at four samples.
 
     The fullscreen triangle covers every sample of every pixel, and
-    ``shaders/background.wgsl`` derives its dither from ``in.position.xy`` -- a pixel
-    coordinate, the same for all four samples -- so the resolve average is four copies of
-    one value and the stored byte cannot move. That makes this the probe for the one thing
-    decision 4 and decision 2 nearly got wrong: if the dither were ever keyed on
-    ``@builtin(sample_index)``, or if the resolve ran through a filtering sampler, the
-    background would come out blurred or brighter and every baseline would shift without a
-    single line of geometry changing.
+    ``shaders/background.wgsl`` anchors its dither to the pixel centre -- ``ign_noise`` hashes
+    ``floor(pixel) + vec2(0.5, 0.5)`` -- so all four samples of a pixel read one offset, the
+    resolve average is four copies of one value, and the stored byte cannot move. That makes
+    this the probe for the one thing decision 4 and decision 2 nearly got wrong: hashing the
+    raw ``@builtin(position).xy`` decorrelates the samples and the average erases the noise,
+    which commit e8533fe measured at 19088 of 24000 pixels on a forced per sample stage, and
+    which anchoring took back to 0 of 24000 (worst case 15 linear, 48 sRGB, always 1 LSB). A
+    resolve that instead ran through a filtering sampler, or a dither keyed on
+    ``@builtin(sample_index)``, would blur or brighten the sky and shift every baseline without
+    a single line of geometry changing.
     """
 
     def _background_frame(self, degrade):
@@ -992,9 +1092,24 @@ class MsaaBackgroundTest(unittest.TestCase):
 
         Byte equality against the single sample frame above would pass on a renderer that
         resolved nothing and kept a clear colour, so this reads the picture itself: a vertical
-        spread in the row medians says the gradient is there, and a colour count well above
-        the row count says the per pixel dither survived the average rather than being
-        washed into one value per row.
+        spread in the row medians says the gradient is there, and the banding statistics -- the
+        same three numbers the authoritative ramp gate
+        ``test_render_channels.test_the_empty_ramp_is_dithered_and_repeats`` uses -- say the
+        per pixel noise is still per pixel rather than one value per row.
+
+        The colour count is now read against a washed twin rather than against the image
+        height. Measured on this machine (RTX 4070 SUPER, Vulkan) at this 320x240 frame and
+        :func:`_front_pose`: the four sample frame and the degraded single sample reference are
+        both ``solid_rows 0, worst row share 0.8656, 189 distinct colours`` with zero differing
+        pixels between them, while the CPU model of the same camera with ``dither=False`` is
+        ``solid_rows 14, worst row share 1.0000, 166 distinct colours`` and with the dither on
+        ``solid_rows 0, worst row share 0.8375, 188``. So the old bound ``colours > rows`` asked
+        for 189 > 240 and was unreachable even on a correct single sample frame -- and it stays
+        unreachable at the size the ramp gate in ``test_render_channels`` measures, where that
+        gate's own printout puts 320 colours over 800 rows. The inequality described nothing:
+        switching ``DITHER_STEP`` in ``background.wgsl`` to 0.0 makes this frame
+        ``solid_rows 12``, which the checks below read as red, while the old bound was equally
+        red on the healthy frame beside it.
         """
         multisampled, renderer = self._background_frame(degrade=False)
         harness.assert_equal(
@@ -1011,13 +1126,38 @@ class MsaaBackgroundTest(unittest.TestCase):
             "luminance spread of the background frame is %.1f, which is a flat wash rather "
             "than the camera anchored gradient" % spread,
         )
-        colours = len(offscreen.color_histogram(multisampled, quantize=1))
+        view, proj = _front_pose()
+        washed = _banding_stats(
+            np.round(background_model.expected_bytes(
+                HEIGHT, WIDTH, view, proj, dither=False)).astype(np.uint8)
+        )
+        painted = _banding_stats(multisampled)
         harness.assert_true(
-            colours > multisampled.shape[0],
+            washed["solid_rows"] > 0,
+            "the undithered model of this camera bands in %d rows, so this frame is not a "
+            "place where a washed out dither could be told from a working one and the checks "
+            "below would be vacuous" % washed["solid_rows"],
+        )
+        harness.assert_equal(
+            painted["solid_rows"], 0,
+            'contract "the leaf alpha cutout and the background dither are untouched": %d '
+            "rows of the resolved frame are one flat colour where the same camera without the "
+            "dither has %d, so the resolve averaged the per pixel noise away (%s)"
+            % (painted["solid_rows"], washed["solid_rows"], _describe_banding(painted)),
+        )
+        harness.assert_true(
+            painted["worst_modal_share"] < 0.99,
+            'contract "the leaf alpha cutout and the background dither are untouched": a row '
+            "of the resolved frame is %.4f one colour, the share an undithered ramp reaches "
+            "(%s), so a boundary is holding a byte across the whole row again"
+            % (painted["worst_modal_share"], _describe_banding(painted)),
+        )
+        harness.assert_true(
+            painted["distinct_colors"] > washed["distinct_colors"],
             'contract "the leaf alpha cutout and the background dither are untouched": the '
-            "frame holds %d distinct colours across %d rows, so the dither has been averaged "
-            "out and the resolve is smoothing per pixel noise it was never supposed to see"
-            % (colours, multisampled.shape[0]),
+            "frame holds %d distinct colours where the same camera without the dither holds "
+            "%d, so the noise is no longer adding tones the 8 bit store could not otherwise "
+            "reach" % (painted["distinct_colors"], washed["distinct_colors"]),
         )
         centre = offscreen.pixel_at(multisampled, WIDTH // 2, HEIGHT // 2)
         harness.assert_equal(
@@ -1030,6 +1170,47 @@ class MsaaBackgroundTest(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # 4. attachment and pipeline sample counts agree inside a pass
 # ---------------------------------------------------------------------------
+
+#: Which pass role each pipeline belongs to. The geometry passes render into the
+#: multisampled target and are built at its count; the highlight tint and the debug overlay
+#: are recorded after the resolve into a single sample attachment, because a per sample
+#: stencil would let one leaf stack the tint up to four times inside one pixel
+#: (renderer.py:2586-2611 and 2686-2692, docs/CONTRACT.md 10.98). Both the cache keys and the
+#: device descriptors are read against this split, so a pipeline built on the wrong side of
+#: the resolve is red here rather than somewhere in a pixel comparison.
+GEOMETRY_SHADERS = ("background", "mesh", "voxel")
+POST_RESOLVE_SHADERS = ("highlight",)
+
+#: The label prefixes the implementation actually uses. ``renderer.py:941`` builds
+#: ``atree-pipeline-<shader>-<fmt>``, ``voxel_compute.py:707`` names the resolve
+#: ``atree-voxel-resolve`` and ``debug_overlay.py:1015`` names each overlay pipeline
+#: ``atree-debug-pipeline-<kind>``. Those three modules own their labels and other suites
+#: match on them, so the contract is read off the real strings instead of a guess at new ones.
+PIPELINE_ROLES = (
+    ("background", "atree-pipeline-background", GEOMETRY_SHADERS),
+    ("mesh", "atree-pipeline-mesh", GEOMETRY_SHADERS),
+    ("voxel", "atree-pipeline-voxel", GEOMETRY_SHADERS),
+    ("voxel resolve", "atree-voxel-resolve", GEOMETRY_SHADERS),
+    ("highlight", "atree-pipeline-highlight", POST_RESOLVE_SHADERS),
+    ("debug overlay", "atree-debug-pipeline", POST_RESOLVE_SHADERS),
+)
+
+
+def _pipeline_counts(recorder):
+    """``{role: set of sample counts}`` for every pipeline this frame built.
+
+    Roles are keyed on the label prefix, so a pipeline nobody recognises is simply absent and
+    the caller decides whether that is allowed.
+    """
+    counts = {}
+    for entry in recorder.pipelines:
+        label = str(entry["kwargs"].get("label", "")).lower()
+        multisample = entry["kwargs"].get("multisample") or {}
+        count = int(multisample.get("count") or 1)
+        for role, prefix, _group in PIPELINE_ROLES:
+            if label.startswith(prefix):
+                counts.setdefault(role, set()).add(count)
+    return counts
 
 
 @_gpu
@@ -1045,6 +1226,16 @@ class MsaaPassConsistencyTest(unittest.TestCase):
     """
 
     def test_every_pass_is_internally_consistent_and_resolves_into_one_sample(self):
+        """Contract: every attachment, depth plane and bound pipeline of a pass agree.
+
+        Read twice, on purpose. :class:`_DeviceRecorder` normalises the descriptors this suite
+        wrote, and :class:`atreeviewer.render._fake.MsaaProbeDevice` underneath it reads the
+        sample counts off the live wgpu objects and reports six structural shapes this loop does
+        not look at -- a resolve target that is itself multisampled, a size or format mismatch
+        between an attachment and its target, one view attached twice, a 4x texture reaching a
+        copy. Requiring the two to agree is what says the consistent frame below is the frame
+        the device was handed rather than a reading of the recorder's own bookkeeping.
+        """
         renderer, recorder = _fresh_renderer(self)
         renderer.render()
         harness.assert_true(
@@ -1091,6 +1282,31 @@ class MsaaPassConsistencyTest(unittest.TestCase):
                     'contract "resolve_target is the existing single sample view": it names '
                     "a %d sample texture" % attachment["resolve_samples"],
                 )
+        # The second witness. This recorder is a hand written reader of the descriptors, so it
+        # can be self consistently wrong; the probe under it reads the counts off the live wgpu
+        # objects, which is what the device itself used.
+        probe = recorder.probe
+        harness.assert_equal(
+            len(probe.passes), len(recorder.passes),
+            "the shared MSAA probe saw %d passes and this recorder %d, so the two witnesses "
+            "did not watch the same frame" % (len(probe.passes), len(recorder.passes)),
+        )
+        for index, (probe_pass, record) in enumerate(
+                zip(probe.passes, recorder.passes)):
+            harness.assert_equal(
+                [entry["sample_count"] for entry in probe_pass["colors"]],
+                [attachment["samples"] for attachment in record["attachments"]],
+                "pass %d: the probe reads the live colour views as %s where this recorder "
+                "derived %s from the create descriptors"
+                % (index, [entry["sample_count"] for entry in probe_pass["colors"]],
+                   [attachment["samples"] for attachment in record["attachments"]]),
+            )
+        harness.assert_equal(
+            probe.errors, [],
+            'contract "nothing is mixed inside one pass": the shared MSAA probe flagged this '
+            "frame while reading it above as consistent, so one of the two readers is wrong "
+            "about what the device was handed: %s" % probe.errors,
+        )
 
     def test_the_geometry_pass_is_multisampled_and_the_targets_are_the_renderers_own(self):
         """``_msaa_color_view`` / ``_msaa_depth_view`` carry ``_msaa_samples``.
@@ -1138,6 +1354,18 @@ class MsaaPassConsistencyTest(unittest.TestCase):
         format switch the cache would hand a one sample pipeline to a four sample
         attachment, or the reverse, and wgpu would take the frame down. Asserting on the
         keys themselves is cheap and catches that before any pixel does.
+
+        The set of counts in the cache is therefore NOT supposed to be a singleton. Geometry
+        keys carry ``_msaa_samples`` and the highlight keys carry 1, because the two run on
+        opposite sides of the resolve -- see ``PIPELINE_ROLES`` -- so a cache holding ``{1, 4}``
+        is the key doing its job. The keys a fresh four sample renderer really holds are
+        ``('background', 'rgba8unorm', False, 4)``, ``('mesh'/'voxel', 'rgba8unorm',
+        False/True, 4)`` and ``('highlight', 'rgba8unorm', False/True, 1)``. The earlier reading
+        of this, "every key's samples equals ``renderer.sample_count``", asserted the opposite
+        of the frozen split and was red on a correct renderer. What is pinned now is the
+        distribution per role, which fails both when the count leaves the key and when a
+        pipeline crosses the split; a late fallback is the degenerate case where both sides
+        report 1, and the last assertion only asks for separation when there is one to see.
         """
         renderer, _recorder = _fresh_renderer(self)
         keys = list(renderer._pipelines)
@@ -1152,13 +1380,39 @@ class MsaaPassConsistencyTest(unittest.TestCase):
                 'samples)": key %r has %d members, so a sample count cannot be part of it'
                 % (key, len(tuple(key))),
             )
-        samples = {tuple(key)[3] for key in keys}
-        harness.assert_true(
-            samples == {int(_samples(renderer))},
-            'contract "the cache key separates sample counts": the built pipelines are '
-            "keyed on samples %s while the renderer reports %d"
-            % (sorted(samples), _samples(renderer)),
+        effective = int(_samples(renderer))
+        by_shader = {}
+        for key in keys:
+            shader, _fmt, _two_sided, samples = tuple(key)
+            by_shader.setdefault(str(shader), set()).add(int(samples))
+        harness.assert_equal(
+            sorted(by_shader), sorted(GEOMETRY_SHADERS + POST_RESOLVE_SHADERS),
+            'contract "pipeline cache key is the 4 tuple (shader, fmt, two_sided, '
+            'samples)": the cache holds shaders %s, which is not the four the renderer builds'
+            % sorted(by_shader),
         )
+        for shader in GEOMETRY_SHADERS:
+            harness.assert_equal(
+                by_shader[shader], {effective},
+                'contract "background/mesh/voxel are built at _msaa_samples": the cache keys '
+                "for %r hold sample counts %s while the renderer runs at %d"
+                % (shader, sorted(by_shader[shader]), effective),
+            )
+        for shader in POST_RESOLVE_SHADERS:
+            harness.assert_equal(
+                by_shader[shader], {1},
+                'contract "the tint pass runs after the resolve on a single sample pass": the '
+                "cache keys for %r hold sample counts %s, so the highlight would be drawn "
+                "inside the multisampled target and a per sample stencil could stack the tint "
+                "more than once per pixel" % (shader, sorted(by_shader[shader])),
+            )
+        if effective > 1:
+            harness.assert_equal(
+                sorted(set().union(*by_shader.values())), [1, effective],
+                'contract "the cache key separates sample counts": the 4 tuple keys collapsed '
+                "to %s, so one pipeline is shared between the two sides of the resolve"
+                % sorted(set().union(*by_shader.values())),
+            )
 
     def test_pipeline_sample_counts_follow_the_frozen_per_pass_split(self):
         """Contract: background/mesh/voxel/voxel_resolve at ``_msaa_samples``, highlight and overlay at 1.
@@ -1168,48 +1422,64 @@ class MsaaPassConsistencyTest(unittest.TestCase):
         and the background must multisample because it is the thing behind the geometry.
         One pipeline built at the wrong count is either a blurred glyph run or a hard edge
         the whole exercise was meant to remove.
+
+        Roles are matched on the label prefixes the implementation really uses -- see
+        ``PIPELINE_ROLES`` -- because the previous version looked for an "overlay" and a
+        "voxel-resolve" substring that no module ever agreed to publish, and a substring
+        match on "voxel" also swallows ``atree-voxel-resolve`` into the wrong role. The labels
+        this frame actually builds are ``atree-pipeline-background-rgba8unorm``,
+        ``atree-pipeline-mesh-rgba8unorm``, ``atree-pipeline-voxel-rgba8unorm``,
+        ``atree-voxel-resolve``, ``atree-pipeline-highlight-rgba8unorm`` and
+        ``atree-debug-pipeline-lines``. The overlay pipeline is only built once the renderer has
+        a debug source, so this frame uses the fake scene rather than the edge quad, which is
+        also the scene that has a voxel representation to resolve.
         """
-        renderer, recorder = _fresh_renderer(self)
+        renderer, recorder = _fresh_renderer(self, edge=False)
         renderer.set_debug_layers(["bvh_box"])
         renderer.set_debug_selection([1])
         renderer.set_selection_highlight(True)
         renderer.set_voxel_backend("compute")
         renderer.render()
         effective = int(_samples(renderer))
-        single_sample = {"highlight", "atree-debug-pipeline"}
-        multisampled = {"background", "mesh", "voxel", "voxel-resolve"}
-        seen = set()
-        for entry in recorder.pipelines:
-            label = str(entry["kwargs"].get("label", "")).lower()
-            count = int((entry["kwargs"].get("multisample") or {}).get("count") or 1)
-            matched = [name for name in multisampled if name in label]
-            if matched:
-                seen.update(matched)
-                harness.assert_equal(
-                    count, effective,
-                    'contract "background/mesh/voxel/voxel_resolve pipelines are built at '
-                    '_msaa_samples": pipeline %r was built at %d while the renderer runs at '
-                    "%d" % (entry["kwargs"].get("label"), count, effective),
-                )
-                continue
-            matched = [name for name in single_sample if name in label]
-            if matched:
-                seen.update(matched)
-                harness.assert_equal(
-                    count, 1,
-                    'contract "highlight and overlay pipelines are built at one sample": '
-                    "pipeline %r was built at %d, so this pass is drawing inside the "
-                    "multisampled target instead of after the resolve"
-                    % (entry["kwargs"].get("label"), count),
-                )
-        missing = sorted(name for name in multisampled | single_sample
-                        if name not in seen)
+        counts = _pipeline_counts(recorder)
+        labels = sorted(str(e["kwargs"].get("label", "")) for e in recorder.pipelines)
+        missing = sorted(role for role, _prefix, _group in PIPELINE_ROLES
+                         if role not in counts)
         harness.assert_equal(
             missing, [],
-            "no pipeline built in this frame was labelled with these contract names, so "
-            "the split above cannot be read off it (labels seen: %s)"
-            % sorted(str(e["kwargs"].get("label", "")) for e in recorder.pipelines),
+            "this frame built no pipeline for these pass roles, so the split cannot be read "
+            "off it (labels seen: %s)" % labels,
         )
+        for role, prefix, group in PIPELINE_ROLES:
+            expected = effective if group is GEOMETRY_SHADERS else 1
+            harness.assert_equal(
+                counts[role], {expected},
+                'contract "%s": the pipeline(s) labelled %r were built at %s, so this pass is '
+                "on the wrong side of the resolve -- geometry edges lose their antialiasing "
+                "at %d samples and a post resolve pass at %d samples blurs glyph runs and "
+                "stacks the tint per sample"
+                % ("background/mesh/voxel/voxel_resolve pipelines are built at _msaa_samples"
+                   if group is GEOMETRY_SHADERS
+                   else "highlight and overlay pipelines are built at one sample",
+                   prefix, sorted(counts[role]), expected, expected),
+            )
+        if effective > 1:
+            harness.assert_true(
+                max(max(counts[r]) for r, _p, g in PIPELINE_ROLES if g is GEOMETRY_SHADERS)
+                > min(min(counts[r]) for r, _p, g in PIPELINE_ROLES
+                      if g is POST_RESOLVE_SHADERS),
+                'contract "the split is real": every role reports %d samples, which means the '
+                "renderer stopped distinguishing the two passes" % effective,
+            )
+        for entry in recorder.pipelines:
+            label = str(entry["kwargs"].get("label", ""))
+            multisample = entry["kwargs"].get("multisample") or {}
+            harness.assert_equal(
+                bool(multisample.get("alpha_to_coverage_enabled")), False,
+                'contract "alpha_to_coverage_enabled is always False": pipeline %r carries '
+                "coverage from alpha, which turns the cutout into a blend on top of the "
+                "sample count split this case guards" % label,
+            )
 
     def test_the_frame_is_encoded_in_one_encoder_and_submitted_once(self):
         """Contract ``the two passes live in one command encoder and one queue.submit``.
@@ -1430,6 +1700,15 @@ class MsaaOverlayTest(unittest.TestCase):
         return gates
 
     def test_enabling_a_debug_layer_counts_a_post_resolve_pass(self):
+        """Contract ``stats().gates.post_resolves records the second pass``.
+
+        ``post_resolves`` is a lifetime total, incremented once per frame whose post resolve
+        pass recorded something, exactly like ``_frames`` behind it. So the gate on an
+        cumulative quantity is that it stops moving, not that it falls back: turning every
+        layer off has to leave the counter where the last overlay frame left it. A frame that
+        draws no overlay and no tint must not add to it either, which is what the first two
+        renders pin from the other side.
+        """
         renderer, _recorder = _fresh_renderer(self, edge=False)
         renderer.render()
         before = int(self._gates(renderer)["post_resolves"])
@@ -1451,10 +1730,13 @@ class MsaaOverlayTest(unittest.TestCase):
         )
         renderer.set_debug_layers([])
         renderer.render()
+        settled = int(renderer.stats()["gates"]["post_resolves"])
         harness.assert_equal(
-            int(renderer.stats()["gates"]["post_resolves"]), before,
-            "the counter kept climbing after every layer went off, so it is not a count of "
-            "passes that recorded something",
+            settled, after,
+            "the counter grew from %d to %d on a frame with no overlay and no tint, so the "
+            "second pass is still being counted after the layers went off -- either the "
+            "overlay flag is not cleared by set_debug_layers([]) or the increment is not "
+            "conditional on the pass recording work" % (after, settled),
         )
 
     def test_overlay_pipelines_and_glyph_atlas_are_single_sample(self):
@@ -1578,11 +1860,25 @@ class MsaaAlphaCoverageTest(unittest.TestCase):
     """
 
     def _low_alpha_frame(self, renderer, alpha):
+        """One frame of the edge quad under a material whose alpha is ``alpha``.
+
+        The clip threshold is a per material property, not a module constant on
+        ``channels``: ``channels.py:264`` reads ``alpha_clip``/``alpha_threshold`` off the
+        material row, and the frame level value a caller sets with ``set_alpha_clip`` is only
+        the fallback a silent row inherits. ``_fake.material_table`` stamps
+        ``DEFAULT_ALPHA_CLIP`` (0.333, ``materials_gpu.py:57`` mirroring
+        ``core.materials.py:42``) on every row it builds, which is the same number
+        ``set_alpha_clip`` takes as its own default, so declaring it on the row and pinning
+        the fallback keeps both routes agreeing instead of relying on an implicit default.
+        ``test_render_channels.py:214`` and ``:545`` set a cutout the same two step way.
+        """
         renderer.set_materials(
-            _fake.material_table(count=2, color=(0.9, 0.9, 0.9, alpha))
+            _fake.material_table(
+                count=2, color=(0.9, 0.9, 0.9, alpha), alpha_clip=DEFAULT_ALPHA_CLIP
+            )
         )
         renderer.set_channel("base_color")
-        renderer.set_alpha_clip(channels.DEFAULT_ALPHA_CLIP)
+        renderer.set_alpha_clip(DEFAULT_ALPHA_CLIP)
         return _frame(renderer)
 
     def test_no_pipeline_enables_alpha_to_coverage(self):
@@ -1637,6 +1933,11 @@ class MsaaAlphaCoverageTest(unittest.TestCase):
         else holds pixels the cutout was supposed to reject -- which is the a2c symptom,
         and it is invisible to a comparison against a baseline that was recorded after the
         regression.
+
+        Measured here at four samples with :meth:`_low_alpha_frame`: alpha 1.0 leaves 44128
+        non zero pixels in 5 colours, alpha 0.2 against the 0.333 clip leaves 0 pixels and a
+        histogram of ``['000000']``. Removing the ``discard`` from ``mesh.wgsl`` puts all
+        44128 of them back, which is what this case is for.
         """
         renderer, _recorder = _fresh_renderer(self)
         harness.assert_equal(
@@ -1663,14 +1964,19 @@ class MsaaAlphaCoverageTest(unittest.TestCase):
         histogram = offscreen.color_histogram(clipped)
         harness.assert_equal(
             list(histogram), ["000000"],
-            "a clipped frame is not a single clear colour, its histogram is %s",
+            "a clipped frame is not a single clear colour, its histogram is %s"
+            % sorted(histogram),
         )
 
     def test_an_unclipped_material_still_covers_the_same_pixels(self):
         """The other direction: raising alpha above the clip must not lose geometry either.
 
         Without this, a renderer that discarded everything would pass the case above for
-        the wrong reason.
+        the wrong reason. Measured here at four samples: alpha 1.0 and alpha 0.9 against the
+        0.333 clip both leave 44128 non zero pixels, the same mask pixel for pixel, because
+        coverage is geometric and 0.9 is simply not below the threshold. A renderer that had
+        turned the cutout into an alpha blend would show a *partial* mask here rather than the
+        whole one, which is exactly the difference the pair of cases draws.
         """
         renderer, _recorder = _fresh_renderer(self)
         harness.assert_equal(
@@ -1689,7 +1995,7 @@ class MsaaAlphaCoverageTest(unittest.TestCase):
             int(np.count_nonzero(semi_mask)), int(np.count_nonzero(opaque_mask)),
             "an alpha of 0.9 against a clip of %r covers %d pixels where the opaque frame "
             "covers %d, so the cutout is eating geometry it should keep"
-            % (channels.DEFAULT_ALPHA_CLIP, int(np.count_nonzero(semi_mask)),
+            % (DEFAULT_ALPHA_CLIP, int(np.count_nonzero(semi_mask)),
                int(np.count_nonzero(opaque_mask))),
         )
 
