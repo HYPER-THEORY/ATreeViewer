@@ -67,6 +67,7 @@ COMMANDS: Tuple[Tuple[str, str, str], ...] = (
     ("voxel_backend", "<hardware|compute>", "how voxel representations are drawn"),
     ("voxel_granularity", "<voxel|voxel_brick>", "what a drawn voxel box stands for: one cell or one stored brick"),
     ("debug", "<layer|all|none> [on|off]", "toggle a debug overlay layer"),
+    ("highlight", "[on|off]", "tint the selected nodes' representations through geometry"),
     ("camera", "fit|focus <x0> <y0> <z0> <x1> <y1> <z1>|orbit <dx> <dy>|pan <dx> <dy>|zoom <delta>", "drive the orbit camera; focus frames one box, which is what the outliner's camera flight steps through, and a non-finite number is refused because the orbit adds what it is given"),
     ("render", "<width> <height> [png_path]", "draw one frame offscreen and measure the pixels; answers with nothing loaded, and the frame is the background gradient"),
     ("material", "list | show <i> | models | <i> load <t3d-path> | <i> model <name> | <i> param <name> <value...> | <i> reset | <i> map <bc|normal> <path> | <i> clear_map <bc|normal> | <i> alpha_clip <value> | <i> double_sided <on|off>", "material editing: load applies a .T3D material instance to the row"),
