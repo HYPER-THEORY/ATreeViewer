@@ -53,9 +53,18 @@ import wgpu
 from . import channels as channels_module
 from . import debug_overlay as debug_overlay_module
 
-#: The MSAA request lives in ``render.device`` next to the adapter handling, so the
-#: module that knows what the GPU reports also owns what is asked of it.
-from .device import MSAA_SAMPLES, srgb_target_is_linearizing
+#: The MSAA request and the probe that answers it live in ``render.device`` next to the
+#: adapter handling, so the module that knows what the GPU reports owns both the ask and
+#: the one measurement. The renderer must not keep a second probe: two code paths asking
+#: "does this device take 4x?" can and did disagree (the renderer tested only the color
+#: format and built a view; ``device`` tests color and depth without a view), which would
+#: let ``stats()["msaa_samples"]`` and ``describe()["msaa_samples"]`` tell different stories.
+from .device import (
+    MSAA_SAMPLES,
+    last_msaa_note,
+    msaa_sample_count,
+    srgb_target_is_linearizing,
+)
 from .geometry import (
     COLOR_A_ANISOTROPY,
     COLOR_A_COVERAGE,
@@ -725,7 +734,7 @@ class ViewerRenderer:
         # -- MSAA decision, before any pipeline exists ----------------------
         #: 4 is the only sample count a WebGPU implementation must support without
         #: an optional feature (8 and 16 are feature-gated), so the request is a
-        #: constant rather than a capability. The *effective* count is probed here
+        #: constant rather than a capability. The *effective* count is settled here
         #: because ``multisample.count`` is pipeline state, and wgpu rejects a
         #: pipeline whose count differs from the pass it is bound in -- so the
         #: answer has to be settled before ``_build_pipelines`` runs, and a refusal
@@ -734,28 +743,7 @@ class ViewerRenderer:
         self._msaa_samples = 1
         self._msaa_fallback = ""
         if self._msaa_requested > 1:
-            probe = None
-            try:
-                probe = self._device.create_texture(
-                    label="atree-msaa-probe",
-                    size=(1, 1, 1),
-                    sample_count=self._msaa_requested,
-                    dimension="2d",
-                    mip_level_count=1,
-                    format=self._sample_format,
-                    usage=int(wgpu.TextureUsage.RENDER_ATTACHMENT),
-                )
-                probe.create_view(label="atree-msaa-probe-view")
-                self._msaa_samples = self._msaa_requested
-            except Exception as exc:
-                self._msaa_fallback = "device refused %dx samples (%s)" % (
-                    self._msaa_requested, sanitize(str(exc)))
-                self._note("msaa unavailable: %s, rendering at 1x" % self._msaa_fallback)
-            if probe is not None:
-                try:
-                    probe._release()
-                except Exception:
-                    pass
+            self._probe_msaa()
 
         self._modules: Dict[str, Any] = {}
         self._pipelines: Dict[Tuple[str, str, bool, int], Any] = {}
@@ -779,8 +767,10 @@ class ViewerRenderer:
         #: Extra multisampled pairs for render extents the internal target does not
         #: cover (a canvas backbuffer never pushed through ``resize``), under the
         #: same LRU ceiling as ``_depth_cache``. Keyed by ``(width, height)`` only:
-        #: the effective sample count is a session value decided at construction, so
-        #: one key space cannot mix two counts -- a late fallback empties this cache.
+        #: the effective sample count is settled at construction and only ever lowered
+        #: after (a late ``_enter_msaa_fallback``, or a format switch re-probe in
+        #: ``set_target_format``), and every one of those runs through ``_ensure_targets``
+        #: which drops this cache -- so one key space cannot mix two counts.
         self._msaa_cache: Dict[Tuple[int, int], Tuple[Any, Any, Any, Any]] = {}
         self._read_buffer = None
         self._read_stride = 0
@@ -1013,6 +1003,16 @@ class ViewerRenderer:
             return
         self._sample_format = fmt
         self._srgb_target = 1 if srgb_target_is_linearizing(fmt) else 0
+        # The multisample grant belongs to the format, not to the session: a device can
+        # take rgba8unorm at 4x and refuse a canvas-reported format, and the old code kept
+        # the pre-switch ``_msaa_samples``, so the refusal only surfaced when the next
+        # resize failed inside ``_build_msaa_pair``. Re-probe with the new format before
+        # the pipelines are rebuilt, so ``_build_pipelines`` and ``_ensure_targets`` below
+        # settle against the count that the new attachments actually support. The guard
+        # ``>= requested`` keeps the fallback one-way: a session that already lost 4x (by
+        # this probe or by ``_enter_msaa_fallback``) never re-arms on a format switch.
+        if self._msaa_requested > 1 and self._msaa_samples >= self._msaa_requested:
+            self._probe_msaa()
         # Rebuilds the packed block because the srgb lane flag lives in it, and
         # defers the upload to the next frame like every other state change.
         self._write_frame()
@@ -1107,6 +1107,38 @@ class ViewerRenderer:
             self._release_textures((color, depth))
             raise
         return color, color_view, depth, depth_view
+
+    def _probe_msaa(self) -> None:
+        """Set ``_msaa_samples`` for the current formats through the one device probe.
+
+        This used to be an inline color-only texture-and-view probe, a second path beside
+        ``device.msaa_sample_count``; the two disagreed because that function tests the
+        color *and* depth attachment formats without building a view. Keeping them separate
+        let ``stats()["msaa_samples"]`` and ``describe()["msaa_samples"]`` answer differently
+        on one GPU. Now the renderer calls the same function, feeding it its own
+        ``_sample_format``/``_depth_format`` so those are exactly the textures
+        ``_build_msaa_pair`` will later attach, rather than the literals ``device.py``
+        defaults to (which drift from ``OFFSCREEN_FORMAT``/``DEPTH_FORMAT`` if either moves).
+
+        A refusal here is only the pre-flight answer; a device that silently downgrades a
+        real 4x request to 1 is still caught by the ``_build_msaa_pair`` sample-count guard,
+        so a recorder-style fake that accepts the create but hands back one sample routes
+        through that path into the one-way fallback, exactly as before.
+        """
+        samples = msaa_sample_count(
+            getattr(self._device, "adapter", None),
+            self._device,
+            self._sample_format,
+            self._depth_format,
+        )
+        self._msaa_samples = samples
+        if samples >= self._msaa_requested:
+            self._msaa_fallback = ""
+            return
+        note = last_msaa_note() or "no note recorded"
+        self._msaa_fallback = "device refused %dx samples (%s)" % (
+            self._msaa_requested, sanitize(note))
+        self._note("msaa unavailable: %s, rendering at 1x" % self._msaa_fallback)
 
     def _enter_msaa_fallback(self, reason: str) -> None:
         """One-way drop to 1x: set the count, rebuild pipelines, note it, keep the frame.
