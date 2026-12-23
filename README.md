@@ -707,6 +707,42 @@ metrics 字段是渲染器自己的读数，经 `ViewerRenderer.stats()` 从 dev
 围绕提交测得的 CPU 实际耗时” -- 这句话写下时对本控制器还成立，如今已不再成立。改
 动这张表的是裁定 10.32，契约这一波不归 dev4 编辑，所以这里把这句话标出来，而不是
 悄悄改写基准。
+
+### MSAA 现在报告什么
+
+渲染器现在每帧画两遍。第一遍是几何 -- 背景、mesh、voxel、compute resolve -- 画进一张
+4 采样的颜色纹理与一张 4 采样的深度-模板纹理，pass 末尾把颜色解析回那张一直在用的单采样
+view：离屏是 `_color_view`，窗口是 rendercanvas 交进来的 swapchain view。第二遍在解析之
+后开，attach 同一张单采样 view，在里面画选中高亮与 debug overlay。抗锯齿因此属于离屏与
+窗口共同的那一段，而不是只属于窗口。为什么必须切成两遍 -- WebGPU 的 `resolve_target` 只
+挂在 color attachment 上，深度根本无法 resolve -- 连同被否决的"把 canvas 配成多采样"那条
+近路，都记在契约 10.98。
+
+没有开关，一个都没有：采样数固定请求 4，渲染器不公开 setter，也没有环境变量。生效状态有
+三个读数 -- `stats()["msaa_requested"]` 恒为 4，`stats()["msaa_samples"]` 是这台设备真正
+答应的那一个（4 或 1），两者不等时 `stats()["msaa_fallback"]` 给出原因；同一组事实经
+`atreeviewer/render/device.py:describe()` 的 `msaa_requested` / `msaa_samples` /
+`msaa_note` 报出。`stats()["gates"]["post_resolves"]` 数的是 resolve 之后那一遍的记录次数，
+所以多采样回落的那一帧它是 0。这组键存在的唯一理由，是让"开了没生效"和"真的生效了"在不
+改代码的前提下读得出区别 -- 10.23 那句"跑不起来的门禁就是红线"说的是同一件事。
+
+代价有两条。一条是显存：按当前尺寸另建两张 4 采样纹理，1920x1080 这一档的算术增量是
+47.46 MiB（两档尺寸的账与"这是分配量、不是设备读数"的注记都在契约 10.98 的表里）。另一条
+是拖拽：尺寸每变一档就重建一次这两张纹理，与 `_ensure_targets` 今天对单采样靶做的那件事
+同形。本机探针量到一轮"建一张 4x 颜色 + 建一张 4x 深度"中位 8.47 ms（40 次，最小 7.92、
+最大 13.18），同形状的 1x 一对是 0.389 ms（40 次）-- 这是 `create_texture` 的墙钟，不含
+GPU 侧的分配，也不是帧时间。帧时间与回读中位数本节没有数：实现与这一节并行落地，
+`MEASURE: pending MSAA frame ms delta` 与 `MEASURE: pending MSAA readback median` 留给合并
+阶段按 10.31 的口径回填并注明条件。
+
+这台设备上还有两条读数值得单独记下，它们决定了 10.98 的形态。第一，`describe()` 的
+`requested_features` 是空列表，`features` 那 61 项里也没有 `multisample` -- 4x 采样不需要
+申请任何 feature，这与 10.96 为模板去重量到的"`depth24plus-stencil8` 在这台设备上不需要
+feature"是同一条事实的两面，所以这次改动不动应用的 feature 策略。第二，以 1920x1080 建纹
+理实测 `rgba8unorm`、`bgra8unorm`、`depth24plus-stencil8`、`depth32float` 四种格式，只接受
+采样数 1 与 4，2、8、16 一律报 `Sample count N is not supported by format X on this device`
+（12 个失败格无一例外）。所以 4 既是本仓库固定的请求，也是这台设备唯一提供的多采样档。
+
 ## 自测
 
 ```
@@ -1793,6 +1829,13 @@ RESOLVED，受阻表则是空的。`material <i> double_sided <on|off>` 如今�
 先变 `True` 再变 `False`，外加一帧仍画出至少 0.002 覆盖面 -- 而这条断言曾经测的
 是受阻时的拒绝。`python -m atreeviewer --exit-after MS` 已经落地，原本点名它的受
 阻行随之消失，默认自检报告零条受阻断言。剩下的都在 dev4 负责的文件之外。
+
+* **叶片的 alpha cutout 没有被这次的 MSAA 软化，叶缘锯齿仍在。** 4 个采样软化的是由三角形
+  覆盖决定的边缘 -- 盒子轮廓与网格剪影 -- 而叶片的边缘由着色器里的 `discard` 决定：被丢弃
+  的片元对这一像素的四个采样一个都不写，三处管线的 `alpha_to_coverage_enabled` 又恒为
+  `False`，所以裁出来的洞照旧是硬边。原因与两条后续方向记在契约 10.98，那一节还点名了一条
+  规矩：守住这个缺口的用例断言的是叶缘**没有**被软化，把它写成"已抗锯齿"就是违约。看画面
+  时要把这两类边缘分开 -- 斜边干净了，叶缘没有。这一条归 dev2 的渲染侧，不在 dev4 的文件里。
 
 * `tests/test_ui_app.py` 在本 worktree 已经退役，所以这条要点当初要报告的那唯一
   一条时间敏感断言，如今在任何层级都不再运行：

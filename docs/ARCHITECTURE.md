@@ -21,6 +21,13 @@ rendercanvas，也从不引用任何 GUI 概念。正因如此，CLI 才能在�
 （`Geometry`、`AtreeResource`、`MaterialTable`），但不得导入 `ui`。`cli` 是唯一
 能构造 QApplication 的地方，且仅限 GUI 启动路径。
 
+`render` 内部还有一条接缝值得点名，因为它决定了抗锯齿能出现在哪一侧：探测设备允许几档采样
+的工作放在 `device.py`（`msaa_sample_count`），决定用几档并建靶的工作放在 `renderer.py`，
+`ui` 不参与采样数。探测不进 `renderer.py`，是因为 CLI 在构造 `ViewerRenderer` 之前就要经
+`describe()` 报出这台设备的能力与回落原因（`atreeviewer/cli/controller.py` 的取设备路径就
+是这个顺序）；采样数不下沉到 `ui`，是因为离屏回读必须与窗口共用同一条解析目标 -- 本仓库每
+一条像素证据都取自回读这一侧（`docs/CONTRACT.md` 10.98）。
+
 ## 2. 核心模块
 
     container.py   bytes to arrays
