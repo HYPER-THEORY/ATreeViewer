@@ -691,6 +691,12 @@ class HeadlessController(object):
         #: ``cache.upload`` below.
         self._voxel_granularity: str = "voxel"
         self._debug_layers: Dict[str, bool] = {}
+        #: Whether the selected nodes' own representations carry the theme-green tint
+        #: that shows through geometry (dev2's ``set_selection_highlight``).  Off by
+        #: default and never remembered across sessions; it is not a debug layer and
+        #: shares nothing with the ``selection_hull`` overlay (contract 9.2's six-name
+        #: list is untouched), so this one field is the whole session state.
+        self._selection_highlight: bool = False
         self.tabs: List[Dict[str, Any]] = []
         self.layout: str = "tabs"
 
@@ -1684,6 +1690,7 @@ class HeadlessController(object):
             # ``clear_selection`` all announce a settled selection; this one did not, so a
             # listener kept reading the row set from before the pick.
             self.notify("selection", {"selected": self.selection.nodes()})
+            self._sync_highlight_selection()
         return {
             "node": node,
             "representation_index": rep_index,
@@ -1750,11 +1757,13 @@ class HeadlessController(object):
                 self.selection.clear()
         selected = self.selection.nodes()
         self.notify("selection", {"selected": selected})
+        self._sync_highlight_selection()
         return {"selected": selected, "added": cleaned, "count": len(selected)}
 
     def clear_selection(self) -> Dict[str, Any]:
         self.selection.clear()
         self.notify("selection", {"selected": []})
+        self._sync_highlight_selection()
         return {"selected": []}
 
     def unselect(self, nodes: Sequence[int]) -> Dict[str, Any]:
@@ -1763,6 +1772,7 @@ class HeadlessController(object):
         for node in nodes:
             self.selection.discard(int(node))
         self.notify("selection", {"selected": self.selection.nodes()})
+        self._sync_highlight_selection()
         return {"selected": self.selection.nodes()}
 
     # -- the draw set --------------------------------------------------------------
@@ -2524,6 +2534,11 @@ class HeadlessController(object):
         is what makes ``debug bvh_box on`` change pixels from the CLI and from the
         GUI menu through the same path.
 
+        The selection also feeds the highlight: ``set_debug_selection`` is the one
+        carrier dev2 agreed to for the selected ids, so a session with the highlight
+        on and every debug layer off still has to hand the ids over.  The node table
+        stays debug-only -- the tint reads the selection, never the source.
+
         ``flags`` is the map to hand over when the caller has not recorded its change
         yet -- the verbs push first and record only what the renderer took, so the
         prospective map is what gets drawn (contract 10.73).
@@ -2536,16 +2551,20 @@ class HeadlessController(object):
             result["pending"] = True
             return result
         renderer = self.renderer
+        feeds: List[Tuple[str, Any]] = []
         if self._debug_wanted(wanted):
-            for name, value in (("set_debug_source", self.resource), ("set_debug_selection", self.selected_nodes())):
-                member = getattr(renderer, name, None)
-                if not callable(member):
-                    continue
-                try:
-                    member(value)
-                    result["source" if name.endswith("source") else "selection"] = True
-                except Exception as exc:
-                    self.last_error = "%s: %s" % (name, self._one_line(exc))
+            feeds.append(("set_debug_source", self.resource))
+        if self._debug_wanted(wanted) or self._selection_highlight_wanted():
+            feeds.append(("set_debug_selection", self.selected_nodes()))
+        for name, value in feeds:
+            member = getattr(renderer, name, None)
+            if not callable(member):
+                continue
+            try:
+                member(value)
+                result["source" if name.endswith("source") else "selection"] = True
+            except Exception as exc:
+                self.last_error = "%s: %s" % (name, self._one_line(exc))
         state = self._apply_render_option("set_debug_layers", wanted)
         result["applied"] = state["applied"]
         result["pending"] = state["pending"]
@@ -2615,6 +2634,110 @@ class HeadlessController(object):
                 "wired": {"source": overlay["source"], "selection": overlay["selection"]},
             }
         return self.set_debug_layer(target, enabled)
+
+    # -- selection highlight ----------------------------------------------------------
+
+    def _selection_highlight_wanted(self) -> bool:
+        """Whether the tint rides the selection right now (session request, not report)."""
+        return bool(self._selection_highlight)
+
+    def selection_highlight(self) -> bool:
+        """The switch as this session holds it; dev2's tally is ``selection_highlight_state``."""
+        return bool(self._selection_highlight)
+
+    def selection_highlight_state(self) -> Dict[str, Any]:
+        """What the renderer says about the tint: ``enabled``, ``records``, ``matched``, ``skipped``.
+
+        Contract 9.5 with 10.73: the numbers are dev2's measurement, so an absent
+        renderer answers the honest empty state rather than dressing the session's
+        request up as a report.  The request itself is ``selection_highlight`` and
+        ``state``'s key of the same name.
+        """
+        empty = {"enabled": False, "records": 0, "matched": 0, "skipped": 0}
+        renderer = self.renderer
+        getter = getattr(renderer, "selection_highlight_state", None) if renderer is not None else None
+        if not callable(getter):
+            return empty
+        try:
+            reported = dict(getter())
+        except Exception as exc:
+            self.last_error = "selection_highlight_state: %s" % self._one_line(exc)
+            return empty
+        state = dict(empty)
+        state["enabled"] = bool(reported.get("enabled", False))
+        for key in ("records", "matched", "skipped"):
+            try:
+                state[key] = int(reported.get(key, 0))
+            except (TypeError, ValueError):
+                state[key] = 0
+        return state
+
+    def _apply_selection_highlight(self, enabled: Optional[bool] = None) -> Dict[str, bool]:
+        """Push the tint flag and the selected ids it reads to dev2.
+
+        The flag goes through ``_apply_render_option``, so the reply tells the three
+        real cases apart (applied, pending before the first frame, refused for want of
+        a member) the same way every other render switch does.  The ids ride
+        ``set_debug_selection``, dev2's one carrier for the selection -- handed over
+        only while the tint is on, because a session nobody asked to tint has no
+        reason to move that list.  ``enabled`` is the prospective value for callers
+        that have not recorded yet, the 10.73 ordering ``set_debug_layer`` follows.
+        """
+        wanted = self._selection_highlight if enabled is None else bool(enabled)
+        result = {"applied": False, "pending": False, "selection": False}
+        if not self._renderer_has("set_selection_highlight"):
+            return result
+        if self.renderer is None:
+            result["pending"] = True
+            return result
+        state = self._apply_render_option("set_selection_highlight", wanted)
+        result["applied"] = state["applied"]
+        result["pending"] = state["pending"]
+        if wanted and self._renderer_has("set_debug_selection"):
+            member = getattr(self.renderer, "set_debug_selection", None)
+            if callable(member):
+                try:
+                    member(self.selected_nodes())
+                    result["selection"] = True
+                except Exception as exc:
+                    self.last_error = "set_debug_selection: %s" % self._one_line(exc)
+        return result
+
+    def set_selection_highlight(self, enabled: bool) -> Dict[str, Any]:
+        """Turn the selected nodes' through-geometry tint on or off.
+
+        Same ordering as :meth:`set_debug_layer` (10.73): the verb pushes the
+        prospective value first, records what the renderer was handed, then notifies.
+        Turning off never needs a member the bound renderer lacks -- a session that
+        cannot tint still has to be able to state that it did not -- while turning on
+        against such a renderer is refused naming it, the contract 9.2 probe route.
+        """
+        wanted = bool(enabled)
+        if wanted and not self._renderer_has("set_selection_highlight"):
+            raise CommandError(
+                "selection highlight cannot be enabled: %s has no set_selection_highlight "
+                "(owner dev2, contract 9.2)" % self._bound_renderer_name())
+        overlay = self._apply_selection_highlight(wanted)
+        self._selection_highlight = wanted
+        self.notify("selection_highlight", {"enabled": wanted, "selection": self.selected_nodes()})
+        return {
+            "enabled": wanted,
+            "applied": overlay["applied"],
+            "pending": overlay["pending"],
+            "selection": overlay["selection"],
+            "renderer": self._bound_renderer_name(),
+            "state": self.selection_highlight_state(),
+        }
+
+    def _sync_highlight_selection(self) -> None:
+        """Hand the tint its ids the moment the selection settles, not only next frame.
+
+        Ruling 10.3 pushes the selection on every frame already; a click should move
+        the tint without waiting for one.  This touches no draw set (10.42): it feeds
+        dev2's selection carrier and nothing else.
+        """
+        if self._selection_highlight_wanted():
+            self._apply_selection_highlight()
 
     # -- camera --------------------------------------------------------------------
 
@@ -3996,6 +4119,10 @@ class HeadlessController(object):
         # The overlay needs its source and selection on every frame, not only when
         # the flag moved: the selection can change between two renders (10.3).
         self._apply_debug_overlay()
+        # Same rule for the tint: a switch set before the first frame is ``pending``
+        # here, and a request that outlived a rebind needs its flag back on the
+        # renderer that answered the frame.
+        self._apply_selection_highlight()
         # Contract 9.5: a reader has to be able to tell "these are all the notes" from
         # "the reply was cut short here", so the trim says how much it dropped instead of
         # quietly handing back four of them.
@@ -4414,6 +4541,7 @@ class HeadlessController(object):
             "requested_voxel_backend": self._voxel_backend,
             "requested_voxel_granularity": self._voxel_granularity,
             "debug_layers": {name: bool(self._debug_layers.get(name, False)) for name in protocol.DEBUG_LAYERS},
+            "selection_highlight": bool(self._selection_highlight),
             "layout": self.layout,
             "tabs": len(self.tabs),
             "selected": self.selected_nodes(),
@@ -4696,6 +4824,20 @@ class HeadlessController(object):
                     raise CommandError("debug state must be on or off, got '%s'" % args[1])
                 enabled = args[1] == "on"
             return self.apply_debug_layers(args[0], enabled)
+        if name == "highlight":
+            # A bare ``highlight`` reads the switch, which is what a bare ``channel``
+            # does; only ``on`` and ``off`` land it.  It is not in REQUIRES_ASSET: the
+            # switch is a session request with an empty selection as its harmless
+            # before-load reading, and that frozen list is the test's pin (10.20).
+            if not args:
+                return {
+                    "enabled": self.selection_highlight(),
+                    "renderer": self._bound_renderer_name(),
+                    "state": self.selection_highlight_state(),
+                }
+            if args[0] not in ("on", "off"):
+                raise CommandError("highlight state must be on or off, got '%s'" % args[0])
+            return self.set_selection_highlight(args[0] == "on")
         if name == "camera":
             command.require(1)
             # ``float`` spells nan, inf and -inf out of the text a user typed, and the orbit

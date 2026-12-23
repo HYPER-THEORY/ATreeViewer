@@ -2348,6 +2348,12 @@ class FakeController:
         #: Per debug layer, always the owner's full name list, as ``debug_state`` is.
         self._layers: Dict[str, bool] = dict(
             (str(name), False) for name in switch_names("debug_layers", ()))
+        #: The through-geometry tint switch, mirroring the controller's field.  The
+        #: stand-in binds no renderer, so it records the request and nothing was ever
+        #: measured -- the same 10.73 split as ``_switch`` above.
+        self._selection_highlight: bool = False
+        #: Times the tinted selection was (re)pushed, so a test can see the gate fire.
+        self.highlight_selection_syncs = 0
         #: Times a switch verb was accepted, so a test can tell a no-op from a request.
         self.switch_calls = 0
         self.materials_list: List[Dict[str, Any]] = []
@@ -2823,6 +2829,9 @@ class FakeController:
         self._selection = sorted(int(n) for n in nodes)
         for listener in list(self._listeners):
             listener(list(self._selection))
+        # Same gate as the controller: the tint's id carrier moves when the
+        # selection does, and only while the tint is wanted.
+        self._sync_highlight_selection()
         return list(self._selection)
 
     def selected_nodes(self) -> List[int]:
@@ -3088,6 +3097,47 @@ class FakeController:
             "state": self.debug_state(),
         }
 
+    # ---- selection highlight (same gate as HeadlessController's) --------------
+    def _selection_highlight_wanted(self) -> bool:
+        return bool(self._selection_highlight)
+
+    def selection_highlight(self) -> bool:
+        """The recorded request; the fake binds no renderer, so nothing is measured."""
+        return bool(self._selection_highlight)
+
+    def selection_highlight_state(self) -> Dict[str, Any]:
+        """The owner's honest empty state: no renderer, so no records to count.
+
+        Mirrors dev4's method name and key set; the real controller reads dev2's
+        tally, this double can only say that nothing was matched or skipped.
+        """
+        return {"enabled": bool(self._selection_highlight),
+                "records": 0, "matched": 0, "skipped": 0}
+
+    def set_selection_highlight(self, enabled: bool) -> Dict[str, Any]:
+        """Record the tint switch the way the queued render switches are recorded.
+
+        The stand-in has no renderer to refuse it, so -- like ``set_debug_layer``
+        above -- the reply says ``applied: false, pending: true`` under the owner's
+        key names.
+        """
+        self._selection_highlight = bool(enabled)
+        self.switch_calls += 1
+        if self._selection_highlight:
+            self.highlight_selection_syncs += 1
+        return {
+            "enabled": bool(enabled),
+            "applied": False,
+            "pending": True,
+            "selection": bool(enabled),
+            "renderer": "none (FakeController)",
+            "state": self.selection_highlight_state(),
+        }
+
+    def _sync_highlight_selection(self) -> None:
+        if self._selection_highlight_wanted():
+            self.highlight_selection_syncs += 1
+
     def stats(self) -> Dict[str, Any]:
         return {
             "path": self._path or "",
@@ -3098,6 +3148,7 @@ class FakeController:
             "selected": len(self._selection),
             "drawn": self.drawn_nodes(),
             "drawn_count": len(self._drawn),
+            "selection_highlight": bool(self._selection_highlight),
         }
 
     def summary(self) -> Dict[str, Any]:
@@ -3875,6 +3926,17 @@ class ControllerBridge(object):
 
     def set_debug_layer(self, layer: str, enabled: bool) -> Optional[Dict[str, Any]]:
         return self._call(("set_debug_layer",), str(layer), bool(enabled))
+
+    # ------------------------------------------------- selection highlight parity
+    def selection_highlight(self) -> bool:
+        return bool(self._call_safe(("selection_highlight",)))
+
+    def selection_highlight_state(self) -> Dict[str, Any]:
+        found = self._call_safe(("selection_highlight_state",))
+        return dict(found) if isinstance(found, dict) else {}
+
+    def set_selection_highlight(self, enabled: bool) -> Optional[Dict[str, Any]]:
+        return self._call(("set_selection_highlight",), bool(enabled))
 
     def color_modes(self) -> List[str]:
         found = self._call_safe(("color_modes", "vertex_color_modes"))
