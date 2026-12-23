@@ -590,6 +590,14 @@ class ViewerRenderer:
         self._debug_source: Any = None
         #: Node ids the UI reports as selected, see set_debug_selection.
         self._debug_selection: List[int] = []
+        #: Whether the selection tint pass runs, see set_selection_highlight. The
+        #: three counts are frame claims in the sense of ``_voxel_fallback_ranges``:
+        #: ``_render`` zeroes them and ``_encode_highlight`` refills them, so they
+        #: describe the frame on screen, not the switch.
+        self._selection_highlight_enabled = False
+        self._highlight_records = 0
+        self._highlight_matched = 0
+        self._highlight_skipped = 0
         #: Set whenever overlay content depends on state that just changed. The
         #: vertex buffer is static in world space, so a camera move never sets it.
         self._overlay_dirty = True
@@ -784,11 +792,35 @@ class ViewerRenderer:
                 label="atree-layout-%s-%s" % (shader, fmt),
                 bind_group_layouts=layout_entries,
             )
-            depth_compare = (
-                wgpu.CompareFunction.always
-                if shader == "background"
-                else wgpu.CompareFunction.less
-            )
+            if shader == "highlight":
+                # The tint paints over whatever occludes the selected node, so it
+                # reads no depth test and writes no depth of its own.
+                depth_compare = wgpu.CompareFunction.always
+                depth_write = False
+            else:
+                depth_compare = (
+                    wgpu.CompareFunction.always
+                    if shader == "background"
+                    else wgpu.CompareFunction.less
+                )
+                depth_write = shader != "background"
+            targets: List[Dict[str, Any]] = [{"format": fmt}]
+            if shader == "highlight":
+                # The blend dict lives on the color target: wgpu-py forwards an
+                # unknown create_render_pipeline keyword straight into the struct
+                # check, same as debug_overlay.DebugOverlay._pipeline does.
+                targets[0]["blend"] = {
+                    "color": {
+                        "src_factor": str(wgpu.BlendFactor.src_alpha),
+                        "dst_factor": str(wgpu.BlendFactor.one_minus_src_alpha),
+                        "operation": str(wgpu.BlendOperation.add),
+                    },
+                    "alpha": {
+                        "src_factor": str(wgpu.BlendFactor.one),
+                        "dst_factor": str(wgpu.BlendFactor.one_minus_src_alpha),
+                        "operation": str(wgpu.BlendOperation.add),
+                    },
+                }
             pipeline = self._device.create_render_pipeline(
                 label="atree-pipeline-%s-%s" % (shader, fmt),
                 layout=layout,
@@ -802,7 +834,7 @@ class ViewerRenderer:
                 fragment={
                     "module": module,
                     "entry_point": "fs_main",
-                    "targets": [{"format": fmt}],
+                    "targets": targets,
                 },
                 primitive={
                     "topology": wgpu.PrimitiveTopology.triangle_list,
@@ -817,7 +849,7 @@ class ViewerRenderer:
                 # rejects a stencil load op for a format without one.
                 depth_stencil={
                     "format": self._depth_format,
-                    "depth_write_enabled": shader != "background",
+                    "depth_write_enabled": depth_write,
                     "depth_compare": depth_compare,
                 },
                 multisample={
@@ -836,7 +868,10 @@ class ViewerRenderer:
     def _build_pipelines(self) -> None:
         fmt = self._sample_format
         self._pipelines[("background", fmt, False)] = self._pipeline("background", fmt, False)
-        for name in ("mesh", "voxel"):
+        # The highlight pipeline is built with the same treatment as mesh/voxel so a
+        # target format switch (which rebuilds here) carries it along; ``set_target_format``
+        # reaches this method directly.
+        for name in ("mesh", "voxel", "highlight"):
             for two_sided in (False, True):
                 self._pipeline(name, fmt, two_sided)
 
@@ -1650,7 +1685,10 @@ class ViewerRenderer:
         ``selection_hull`` hulls those nodes and ``mip_label`` draws their text in
         the accent. The renderer owns no selection model of its own: contract 5
         keeps it in the UI, which forwards its ``selected_nodes`` list here. An
-        empty list clears it, and anything that is not an integer is dropped.
+        empty list clears it, and anything that is not an integer is dropped. The
+        same node ids feed the ``selection_hull``/``mip_label`` overlay layers and,
+        when the switch is on, the selection highlight pass (see
+        :meth:`set_selection_highlight`).
         """
         kept: List[int] = []
         for value in nodes or ():
@@ -1663,6 +1701,42 @@ class ViewerRenderer:
 
     def debug_selection(self) -> List[int]:
         return list(self._debug_selection)
+
+    def set_selection_highlight(self, enabled: bool) -> bool:
+        """Switch the over-geometry tint on the selected representations.
+
+        The tint is drawn by a second pass (``_encode_highlight``) after the main
+        geometry: depth compare forced, depth write off, the accent colour at
+        ``channels.HIGHLIGHT_ALPHA``, so the selected node's own representation is
+        dyed even where other geometry occludes it. The switch stores the normalized
+        bool and moves ``_scene_revision`` so the ``read_pixels`` memo cannot serve a
+        copy of a target drawn under the other setting; it never rebuilds the draw
+        records, because it changes only what the frame encodes. Returns the value
+        now in effect.
+        """
+        self._selection_highlight_enabled = bool(enabled)
+        self._scene_revision += 1
+        return self._selection_highlight_enabled
+
+    def selection_highlight_enabled(self) -> bool:
+        return bool(self._selection_highlight_enabled)
+
+    def selection_highlight_state(self) -> Dict[str, Any]:
+        """Switch plus the last frame's highlight-pass counts.
+
+        ``records`` is the number of draw records the pass scanned (0 when it did
+        not run), ``matched`` those whose node id is selected, ``skipped`` the
+        matched records dropped because their buffers are gone (the same
+        ``_buffer_unusable`` test ``_encode_draws`` applies, renderer keeps it
+        because naming a destroyed buffer aborts the process in the submit). The
+        counts are frame claims: a frame that did not run the pass reports zeros.
+        """
+        return {
+            "enabled": bool(self._selection_highlight_enabled),
+            "records": int(self._highlight_records),
+            "matched": int(self._highlight_matched),
+            "skipped": int(self._highlight_skipped),
+        }
 
     def _ensure_overlay(self) -> Any:
         """Create the overlay on first use, with the active target format."""
@@ -2084,6 +2158,88 @@ class ViewerRenderer:
             )
         return released
 
+    def _encode_highlight(self, render_pass: Any) -> int:
+        """Record the selection tint pass; return the draws it issued.
+
+        Same bind-state elision as ``_encode_draws`` (see its docstring for what the
+        elision is worth), narrowed to the records whose node id is selected, and on
+        the ``highlight`` pipeline whose depth comparison is forced -- the point of the
+        pass is to tint the selected representation even where geometry occludes it.
+
+        Two deliberate differences from the main loop. There is no voxel/resolve skip:
+        the compute backend drew the voxel boxes into the cell resolve, and the tint
+        still has to reach them, so a voxel record is redrawn here as its CPU expanded
+        triangles regardless of what the resolve replaced. The ``_buffer_unusable``
+        test is *not* optional: naming a destroyed buffer aborts the process inside
+        ``wgpuQueueSubmit`` with a Rust panic and no Python exception (measured in
+        phase 7, recorded at the branch in ``_encode_draws``), so a matched record
+        whose geometry the caller released is dropped and counted in ``skipped``.
+
+        The three counts, and why a compile refusal stops the pass: see
+        ``selection_highlight_state``. A frame that never calls this method keeps the
+        zeros ``_render`` wrote, so the counts stay frame claims.
+        """
+        selected = set(int(node) for node in self._debug_selection)
+        bound_pipeline = None
+        bound_frame = self._frame_group if self._background_enabled else None
+        bound_params = None
+        bound_material = None
+        bound_vertex = None
+        bound_index = None
+        records = len(self._draws)
+        matched = 0
+        skipped = 0
+        drawn = 0
+        for draw in self._draws:
+            if int(draw.node) not in selected:
+                continue
+            matched += 1
+            vertex_buffer = draw.vertex_buffer
+            index_buffer = draw.index_buffer
+            if _buffer_unusable(vertex_buffer) or _buffer_unusable(index_buffer):
+                # The hard requirement above: this record's buffers are destroyed,
+                # and the main pass already counted and named that loss this frame.
+                skipped += 1
+                continue
+            try:
+                pipeline = self._pipeline("highlight", self._sample_format, draw.two_sided)
+            except ShaderCompileError as exc:
+                # The pipelines are built in the constructor, so this only fires on a
+                # lazily rebuilt format switch; the frame continues untinted and the
+                # reason is a session fact, not a frame one.
+                self._note("highlight pipeline unavailable (%s), skipping selection "
+                           "highlight draws" % sanitize(str(exc)))
+                break
+            if pipeline is not bound_pipeline:
+                render_pass.set_pipeline(pipeline)
+                bound_pipeline = pipeline
+            if bound_frame is not self._frame_group:
+                render_pass.set_bind_group(0, self._frame_group)
+                bound_frame = self._frame_group
+            if draw.params_group is not bound_params:
+                render_pass.set_bind_group(1, draw.params_group)
+                bound_params = draw.params_group
+            if draw.material_group is not bound_material:
+                render_pass.set_bind_group(2, draw.material_group)
+                bound_material = draw.material_group
+            if vertex_buffer is not bound_vertex:
+                render_pass.set_vertex_buffer(0, vertex_buffer)
+                bound_vertex = vertex_buffer
+            if index_buffer is not bound_index:
+                render_pass.set_index_buffer(index_buffer, "uint32", 0)
+                bound_index = index_buffer
+            render_pass.draw_indexed(
+                draw.index_count,
+                instance_count=1,
+                first_index=draw.first_index,
+                base_vertex=0,
+            )
+            drawn += 1
+        self._highlight_records = records
+        self._highlight_matched = matched
+        self._highlight_skipped = skipped
+        return drawn
+
     def _render(self, view: Any, width: int, height: int) -> float:
         if self._disposed:
             raise RuntimeError("ViewerRenderer was disposed")
@@ -2106,6 +2262,9 @@ class ViewerRenderer:
         self._voxel_fallback_ranges = 0
         self._voxel_witness_fallbacks = 0
         self._voxel_witness_arm = False
+        self._highlight_records = 0
+        self._highlight_matched = 0
+        self._highlight_skipped = 0
         self._frame_notes = []
         if self._raster is not None:
             # The same rule one layer down, for the numbers the raster measures inside
@@ -2172,6 +2331,23 @@ class ViewerRenderer:
             # instances for a frame whose representations were all culled.
             self._raster.draw_resolve(render_pass)
         self._last_jobs = jobs or []
+        if self._selection_highlight_enabled:
+            if self._debug_selection:
+                self._encode_highlight(render_pass)
+                if not self._highlight_matched:
+                    # Contract 10.3: a switch that does nothing visible has to say
+                    # why. Here it is on, nodes are selected, and no record on
+                    # screen belongs to one of them.
+                    self._note_frame(
+                        "selection highlight is on and %d node ids are selected, but "
+                        "no draw record of this frame names one of them"
+                        % len(self._debug_selection)
+                    )
+            else:
+                self._note_frame(
+                    "selection highlight is on but nothing is selected, so nothing "
+                    "is tinted"
+                )
         if any(self._debug_layers.values()):
             # Recorded last: depth writes are off and the comparison is forced, so a
             # debug box stays visible while it is inside geometry. The vertex content
@@ -2440,7 +2616,11 @@ class ViewerRenderer:
         Scopes differ per lane, and the lane name is the scope: ``frame`` is the frame now
         in the target (its draw set plus the pipeline decisions of the pass that recorded
         it, both dropped by the next frame), ``runtime`` and ``material`` outlive frames,
-        ``voxel_compute`` and ``overlay`` are their sub-reporters' current state.
+        ``voxel_compute`` and ``overlay`` are their sub-reporters' current state. The
+        ``selection_highlight`` lane is the exception to the list shape: it carries
+        ``selection_highlight_state()`` directly, because what that pass owes a reader is
+        its per frame counts, not a sentence, and the sentences it does provoke (the
+        switch on and nothing tinted) are already in the ``frame`` lane.
         """
         notes: Dict[str, Any] = {
             "frame": self._frame_lane(),
@@ -2450,6 +2630,7 @@ class ViewerRenderer:
                 list(self._raster.notes) if self._raster is not None else None),
             "overlay": (
                 list(self._overlay.notes) if self._overlay is not None else None),
+            "selection_highlight": self.selection_highlight_state(),
         }
         return notes
 
@@ -2504,6 +2685,7 @@ class ViewerRenderer:
                 "voxel_backend": self._voxel_backend,
                 "voxel_granularity": self._voxel_granularity,
                 "debug_layers": self.debug_layers(),
+                "selection_highlight": self.selection_highlight_state(),
                 "attached": bool(self._attached is not None),
                 "runtime_notes": list(self._runtime_notes),
                 "geometry": self._cache.stats(),
@@ -2558,6 +2740,9 @@ class ViewerRenderer:
         self._frame_notes = []
         self._debug_source = None
         self._debug_selection = []
+        self._highlight_records = 0
+        self._highlight_matched = 0
+        self._highlight_skipped = 0
         self._dispose_overlay()
         self._dispose_raster()
         self._cache.clear()
