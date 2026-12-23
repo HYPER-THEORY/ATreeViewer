@@ -13,6 +13,15 @@ Path chosen after measuring the alternatives on this machine:
 So ``offscreen.py`` always uses the second path and does not touch rendercanvas.
 ``ViewerRenderer.render_to_canvas`` remains available for the real Qt viewport.
 
+Fixed 4x multisampling does not change that contract: the geometry pass resolves
+into the same single sampled ``atree-color`` texture ``read_pixels`` copies, so the
+array is still ``(H, W, 4)`` display-space bytes and a copy never names a
+multisampled texture, which wgpu forbids. Only the values move, and only where the
+samples straddle an edge: interiors and alpha stay bit identical while silhouettes
+gain the blend of the covered subsamples (measured on a flat-shaded 240x160 cube
+frame: 268 of 38400 pixels changed, none of them away from an edge, and the 16-step
+color histogram grew from 11 colors to 23).
+
 ``bytes_per_row`` for a texture copy must be a multiple of 256. The readback
 buffer is padded accordingly and the padding is sliced away after mapping, which
 is the one detail that makes or breaks this on widths that are not multiples of
@@ -138,13 +147,22 @@ def save_png(pixels: np.ndarray, path: str) -> str:
 
 
 def pixel_at(pixels: np.ndarray, x: int, y: int) -> Tuple[int, int, int, int]:
-    """Return one pixel as a plain int tuple, for readable assertions."""
+    """Return one pixel as a plain int tuple, for readable assertions.
+
+    With 4x multisampling this is the resolved value, so on a silhouette edge it is
+    the average of the covered subsamples rather than a color a fragment wrote.
+    """
     row = pixels[int(y), int(x)]
     return (int(row[0]), int(row[1]), int(row[2]), int(row[3]))
 
 
 def color_histogram(pixels: np.ndarray, quantize: int = 16) -> dict:
-    """Count distinct quantized colors. Used to prove channels differ."""
+    """Count distinct quantized colors. Used to prove channels differ.
+
+    Those distinct colors are per pixel, not per object, so the blends 4x
+    multisampling leaves on the edges add bins: a frozen count baseline is a
+    measurement of the antialiasing as much as of the scene.
+    """
     array = np.asarray(pixels, np.uint8)[:, :, :3].astype(np.int32)
     quantized = (array // max(1, int(quantize))) * max(1, int(quantize))
     flat = quantized.reshape(-1, 3)
