@@ -3317,7 +3317,9 @@ Python 3.10 干净。
 几何一直都在抵达渲染器。不是 CPU 剔除：`render/voxel_compute.frustum_planes` 用
 绘制这一帧所用的同一个 `proj @ view` 构造六个平面，而
 `render/renderer.frustum_planes_for` 返回 `None` 意味着什么都不剔除 -- 分歧不可
-能出在剔除与投影不一致这一侧。不是相机：`core/camera.OrbitCamera.zoom` 从 32.599
+能出在剔除与投影不一致这一侧。（此句的前提成立、结论不成立，其资格由 10.100 撤回：平面
+确实取自同一个 `proj @ view`，但近平面当时是按另一套 NDC 约定从其中读出来的，剔除与投影
+并不一致。那轮病根仍是下面那条深度范围快照。）不是相机：`core/camera.OrbitCamera.zoom` 从 32.599
 起每向外一格把 `distance` 乘以 1.1，扫描读到 57.75、123.79、149.79、321.09 --
 有限且单调，所以视点既没有瞬移也没有穿过模型。不是帧路径：空会话做同样的推拉，背
 景渐变始终不变，因为没有包围球可供测量。
@@ -8008,6 +8010,147 @@ work, so no load factor excuses it"。反向对照在 48 进程负载下重跑�
 6.5x 之内有意义，超出就撞封顶，封顶之后秒数那半退化成一条绝对线。台账那一半能认出"多做了一件已命名的
 工作"，认不出"同一件工作被一个更慢的解析器做了一遍" -- 那种回归只有靠秒数那一半，而它恰恰是可以被
 负载说动的半，两条合起来也不是全知。见证仍然进档位记录表，本节取消的是它的判据资格，不是它的读数。
+
+## 10.100 近平面取的是 GL 那条 `row3 + row2`：一处按另一套 NDC 约定写的剔除，连同同批报告里另外六条
+
+**报告内容。** 外部评审（Claude Opus 5.6）交来十条。三条由报告自己作废或判为非缺陷：
+`set_target_format` 的 MSAA 与格式一致性那条在报告自己的复核里写下"此条可撤回"，
+`_build_buckets` 的缓冲增长那条以"这条实测 OK"收场，`visible_bytes` 的先比较那条
+"不算 bug"。余下七条本轮落地，其中两条是可读性而非缺陷（LRU 淘汰的 `while` 加
+`for/else`，以及 `finally` 里的名字绑定）。这批里最重的一条此前被一句排除论断保护着，
+本节除了修它，还要把那句话降级成不成立。
+
+**近平面用的是 OpenGL 的取法，而 wgpu 的 NDC 深度是 `[0, 1]`。** 度量：
+`perspective(50, 1.6, 0.1, 100)` 配 `look_at([0, 0, 4], origin)`，改前
+`planes[4] = [0, 0, -1, 3.949975]`，改后 `[0, 0, -1, 3.9]`。旧那条落在视空间眼前方
+`near * far / (2 * far - near) = 0.050025` 处，正好是 `near` 的一半；`planes[5]` 两种
+取法逐分量相同（实测 `allclose` 为真）。所以这不是"深度两条都错"，是六个平面里只有
+近平面错了，而它的搭档恰好是对的 -- 这一点很要命，它让深度这一对看起来彼此自洽，
+从来没能自己露出矛盾。现在 `planes[4] = matrix[2]`（即 `clip.z >= 0` 本身），
+`planes[5]` 不动；侧面的四条仍是 `row3 +/- rowi`，两种约定在那两轴上相同。
+
+后果有两条。其一，`boxes_in_frustum` 的深度剔除放行了 `0.050025 .. 0.1` 这段薄片，
+而硬件路径把同一段裁掉：实测同一相机下，深度 0.06 与 0.09 处的点改前判"保留"、改后判
+"剔除"，而深度 0.02（两条近平面之内）与 0.11（两条之外）改前改后一致。其二更贵：
+`boxes_cross_near()` 读的是 `planes[NEAR_PLANE]`，也就是这条没有任何光栅器在用的平面，
+于是 `stats()["visible"]["near_plane_ranges"]` 与挂在它身上那句"本后端不裁近面"的披露，
+量的都不是它自称量的那件事。
+
+**为什么旧的点集测试抓不到它。** `test_frustum_planes_face_the_scene` 那张点表里的点，
+在两套约定下答案相同 -- 点放在原点与远端之外，而近平面错的那半段薄片里一个点都没有。
+新增的 `VoxelComputeLogicTest.test_the_depth_planes_sit_at_near_and_far` 因此不问"这个点
+在不在里面"，而问平面自己在哪：`(near, far)` 取 `(0.1, 100.0)`、`(0.02, 40.0)`、
+`(0.5, 7.0)` 三组，各自断言 `planes[4]` 在眼点处读到 `-near`（平面朝内，眼点在自己的
+近平面之外，这是符号而不是笔误）、`planes[5]` 读到 `far`、两条平面上为零、薄片之内与
+远端之外都被拒绝。这条用例对着改前的公式跑是红的（已验证）。同一次还把点表补上
+`(0, 0, 3.95)`（旧平面判在内、新平面判剔除）与 `3.999`、`(40, 0, 0)` 等位置。
+
+**10.75 那句"相隔一个 `near`"从此是代码成立，不再只是文档成立。** 那一节写下"于是同一
+根轴上出现两个平面、两个阈值，相隔一个 `near`"，并据此推理"*完全*躺在这层薄片里的盒子，
+两个计数还没取到，视锥测试就先把它剔除了"。当时的代码里那段间距是半个 `near`，不是
+`near`，所以那句推理对 `0.05 .. 0.1` 这一带并不成立：那里的盒子既不越着色器的判据，也没被
+视锥剔除，而是照原样走光栅。本节改的是平面，不是那两个计数，10.75 的结论按它原本的措辞
+站住了 -- 这是修公式顺带结清的一笔旧账，不是对 10.75 的更正。
+
+**3315 行附近那条排除论断由本节撤回。** 那次空画面排查写下："不是 CPU 剔除：
+`render/voxel_compute.frustum_planes` 用绘制这一帧所用的同一个 `proj @ view` 构造六个
+平面 ... 分歧不可能出在剔除与投影不一致这一侧。" 前提是真的（平面确实取自同一个矩阵），
+推论不是：取自同一个矩阵不等于按同一套约定从中取。近平面当时正是按另一套 NDC 约定从那个
+矩阵里读出来的。那轮真正的原因是紧接其下记的深度范围快照，这一点不变；本节撤回的只是
+"不可能"这三个字的资格。原文按仓库惯例留在原地，只在那一段加一个指向本节的指针。
+
+**一个单材质记录因为带 `params` 被判成空表。**
+`material_entries({'name': 'bark', 'params': {'roughness': 0.2}})` 改前返回 `[]`：
+`params` 在包装键的名单里，代码看见这个键就断定"这是一张表的包装"，转去把 `params` 当行
+列表读，读出空。这与紧邻那行注释 `A single material record, not a table.` 直接冲突，而
+`{'params': {...}}` 恰是本仓库最自然的单材质写法。现在的判据是：`materials` 与 `entries`
+无论底下是什么都算包装键（底下读不出一张表就是不可用的表，返回 `[]`，不再退化成"当作一条
+材质"），`params` 只在底下是 list 或 tuple 时才算包装。同一次把键的优先序换成
+`("materials", "entries", "params")`；优先序只在同一个 dict 同时带两个 list 值的键时才有
+区别，仓库里没有这种输入。这条不是 API 洁癖，传导链是渲染级的：`MaterialLibrary.sync`
+拿到空表就不建表，`available_channels` 因此为空，`_encode_draws` 对每条记录都查不到表，
+画面什么都不画。
+
+**叠加层在帧内 `destroy()` 自己的顶点缓冲。** `DebugOverlay.set_content()` 在增长分支里
+销毁旧缓冲，而它由 `_refresh_overlay` 在帧内调用 -- 上一帧的 submit 可能还点名这块缓冲。
+本仓库的规矩是被已提交命令点名的资源只丢引用、不调 `destroy()`：销毁一个仍在 submit 里的
+缓冲会在 `wgpuQueueSubmit` 内部走 Rust panic，那个 panic 没有任何 `except` 接得住
+（`GeometryCache._evict` 与 `voxel_compute` 的桶轮换都是这个做法）。增长分支现在只抬
+`self._capacity`，紧随的赋值让旧缓冲在增长后那块存在的那一刻失去最后一个引用，wgpu-py 在
+仍点名它的帧走完后释放原生对象。`dispose()` 仍然销毁，而且应当销毁 -- 它跑在 teardown 与
+目标格式切换上，后者正是 `_dispose_raster` 对计算后端取的同一立场（`set_target_format` 里
+两者相邻）。`OverlayBufferRetirementTest` 三个用例分别钉住"增长不销毁"、"反复增长一次都不
+销毁"、"显式 `dispose` 仍销毁一次且幂等"，全程用桩设备，不需要 GPU。
+
+**`get_device(required_features=...)` 把要求丢在门口。** `explicit` 那个判定只看
+`backend`、`power_preference` 与环境变量，不看 `required_features`，所以一个只带特性要求的
+调用会走 `wgpu.utils.get_default_device()` 那条捷径：既不查适配器支不支持，也不产生 `missing`
+清单，要求就这样被"满足"了。本轮核实目前没有调用方传这个参数，所以它是潜伏的，不是线上的。
+修法是让特性要求与后端名同样算"显式"，并把它带到下游那次调用上。两处细节值得记下来，因为它们
+都不显眼：向递归传的是已经物化的 `features` 而非原参数（原参数可以是任意可迭代对象，上面那趟
+遍历已经消费掉它，把生成器传下去等于传一个空的），以及 `_FORCED_BACKEND` 已定backend时仍带着
+特性再走一次 -- "有人显式选过后端"不是丢掉要求的理由。缓存键
+`(_norm(backend), _norm(power_preference), features)` 不变，递归深度上界为 1。没传任何参数的
+那条捷径仍然把共享默认设备原样交出去、不校验特性，那是 `get_device` 文档串里原有的立场
+（"the shared default device is whatever the process gets"），本节不推翻它。
+
+**`save_png` 只按 `/` 切分目录。** `atreeviewer/render/offscreen.py` 用分隔符扫描找父目录，
+Windows 上 `r"C:\tmp\out.png"` 一个斜杠都没有，于是判定"没有目录要建"，`Image.save` 抛
+`FileNotFoundError`。改用 `os.path.dirname`。这条在 CLI 上看不出来，因为
+`atreeviewer/cli/controller.py:4292` 已经把分隔符换成正斜杠再调进来 -- 也就是说被覆盖的是那道
+门，不是这个公开 helper；本仓库的主要平台恰好是 Windows。用例用 `os.path.join` 造原生分隔符的
+路径，并单独测"只有文件名"这一支（`dirname` 返回空串，此时不该建目录）。
+
+**`finally` 里真正可能未绑定的名字是 `post`，不是报告点名的 `post_end_failed`。** 报告第 8 条
+的方向对（`_render` 的清理块里有直到 `finally` 内部才绑定的名字），但它点名的那个不是隐患：
+`post_end_failed = False` 本来就是 `finally` 的第一条语句。能咬人的是 `post` -- pass A 在绑定
+它之前就已经开好并被 `open_passes` 跟踪，中间任何一次抛出（`_encode_draws`、叠加层刷新）都会让
+`if dying is post` 引用一个未绑定的局部，于是清理在自己的路上失败，把这一帧真正的错误顶掉。
+两个名字现在都绑在 `try` 之前，块内的重复绑定删掉。
+
+**视图缓存淘汰改成 `_evict_views`，这是可读性，不是修复。** 报告第 7 条自己标注为维护性问题。
+`_msaa_views_for` 与 `_depth_view_for` 各自手写一遍 `while len(...) > N` 加 `for/else`，
+上限与保护键也各写一遍；现在合并成一个方法加一个模块常量 `VIEW_CACHE_LIMIT = 4`。行为等价，
+唯一的差别是 `_release_textures` 自己吞异常，所以一个非 list 的条目不再在调用方抛 `TypeError`
+-- 严格更安全，不是改变语义。这段编辑需要 `Sequence`，而它在 `renderer.py` 里本来就被用着
+（`world_aabbs`）却没导入，只是被 `from __future__ import annotations` 兜住才没炸；顺手补上。
+
+**像素与记账读数没动，这一条是量出来的。** 改前改后各跑一次验收，读数放在
+`cache/va_main.json` 与 `cache/va_after_frustum_fix.json`：两边都是 129 项判据，三个计算探针
+逐项相同 -- `voxel_ranges_kept_after_frustum_cull` 300 of 300、`voxel_ranges_near_plane` 0、
+`voxel_ranges_reach_eye` 0；改后那次 5 张子集截图的像素基线全部读 `mean_abs 0.000`、
+`shifted 0.000%`（`5 compared, 0 drifted`）。改前那次里的三条漂移（`02_hierarchy_outliner`、
+`03_selection_single_viewport`、`09_material_editor`）不是这次改动造成的，同一次运行的判据 04
+自己记下了原因：`foreground 'Windows Default Lock Screen' (ours False after 1 activation
+ask(s))`，即窗口没拿到前台；改后那次读 `ours True after 0 activation ask(s)` 且三项全 `ok`。
+`tools/visual_acceptance.py` 里引用这两个零的那段文字因此继续成立，本轮只把它的行号指针从
+`voxel_compute.py 936-940` 挪到 `946-950`（本节的平面改动把那一段整体下推十行）。
+
+**谁守住它。** 近平面归
+`tests/test_render_voxel.py:VoxelComputeLogicTest.test_the_depth_planes_sit_at_near_and_far`
+与扩过的 `test_frustum_planes_face_the_scene`；材质表形状归
+`tests/test_render_channels.py:MaterialReadingTest.test_a_lone_record_with_a_params_map_is_a_row_not_a_table`
+（同一次还钉住三种包装列表与包装优先序）；缓冲退役归 `tests/test_render_debug.py:OverlayBufferRetirementTest`
+的三例；特性请求归 `tests/test_render_channels.py:DeviceFeatureRequestTest` 的五例（含"特性是迭代器
+时不被消费掉"与"要求落在会话已选定的后端上"）；路径归
+`tests/test_render_channels.py:OffscreenPathTest.test_a_native_path_creates_its_parent`。
+渲染器那两处（`_evict_views`、`post` 的绑定位置）由既有的 `_render` 与视图缓存用例覆盖，
+本节不新增守卫：前者行为等价，后者的失败形态是错误被顶掉，需要注入抛出点才能测，那属于 10.98
+以来对"为清理路径造桩"的一贯保留。本轮对外文案一字未改：`py tools/_rename.py --gate` 读到的
+仍是 1404 串 / 63 143 字符，`FROZEN_FINGERPRINT` 停在 `d57c1aa8bc4f4329`（本仓库里唯一改了
+markdown 与 `tools/` 的段落是上面那条行号指针，而 `tools/_rename.py` 的对外串普查只扫
+`atreeviewer/` 之下的 `.py`）。交叉引用门同时确认了那条 `voxel_compute.py 946-950` 落在文件之内。
+
+**没有覆盖到什么。** 近平面守的是矩阵层面的解析位置与点集归属，不是与硬件裁剪的对账：没有
+任何用例把一个盒子放进 `z < near` 那段薄片、在真机上比对两个后端的计数 -- 二者现在按同一套
+约定对齐，这个对齐是推理出来的，不是量出来的。`aabb_in_frustum` 目前没有产品调用方（只在测试里
+被调），它共用 `frustum_planes`，所以继承了这次的修正，也同样继承未来的回归，而没有自己的守卫。
+叠加层那个用例用桩缓冲，证的是"帧内不发生 destroy"，不是"wgpu 在对的时刻释放原生缓冲"，后者是本
+仓库不允许断言的时序。`get_device` 现在把特性带到下游，但 `power_preference` 与
+`_FORCED_BACKEND` 谁赢的问题早于本次改动，本节没有动它的优先级。路径那条只在 Windows 上量过，
+POSIX 分支未改也未测。`material_entries` 的键优先序在"两个 list 值的键同时出现"这种输入上没有
+用例覆盖，因为仓库里不存在这种输入。像素那一段的两个零是本资产集在这个机位下的性质，不是"改平面
+不会改像素"的一般论断 -- 恰好是那段薄片里的盒子，改前会被算进绘制集、改后不会。
 
 ## 附录 C. 文档清理，以及一个已退役指针的去向
 

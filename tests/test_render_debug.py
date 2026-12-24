@@ -959,6 +959,100 @@ class OverlayGeometryTest(unittest.TestCase):
             self.assertEqual(source.count("fn %s(" % entry), 1, entry)
 
 
+class OverlayBufferRetirementTest(unittest.TestCase):
+    """Growing the overlay's vertex buffer retires the old one, it does not destroy it.
+
+    ``set_content`` runs from ``_refresh_overlay`` inside the frame that needs the new
+    geometry, while the submit of the frame before it can still name the buffer being
+    replaced. wgpu-native takes a destroyed buffer in a submitted command as a Rust panic
+    inside ``wgpuQueueSubmit`` -- no exit code, no Python exception, no handler (the rule
+    ``GeometryCache.release``, ``DrawParamsCapacityTest`` and the bucket rotation in
+    ``voxel_compute`` all record). Overlay growth used to be the one place in this layer
+    that ignored it, and it is the place most likely to hit it: a layer toggle or a new
+    selection marks the overlay dirty, and the capacity floor is crossed as soon as the
+    scene outgrows 8192 bytes.
+
+    No device: the retirement rule is about which call happens, not about pixels, and a
+    buffer that writes down whether it was destroyed answers it exactly.
+    """
+
+    CAPACITY_FLOOR = 8192
+
+    class _Buffer(object):
+        def __init__(self, size):
+            self.size = int(size)
+            self.destroyed = False
+
+        def destroy(self):
+            self.destroyed = True
+
+    class _Device(object):
+        def __init__(self):
+            self.buffers = []
+
+        def create_buffer(self, label, size, usage):
+            buffer = OverlayBufferRetirementTest._Buffer(size)
+            self.buffers.append(buffer)
+            return buffer
+
+    class _Queue(object):
+        def write_buffer(self, buffer, offset, data):
+            pass
+
+    def _overlay(self):
+        device = self._Device()
+        overlay = overlay_module.DebugOverlay(
+            device, self._Queue(), "rgba8unorm", "depth24plus-stencil8", None)
+        return device, overlay
+
+    @staticmethod
+    def _verts(count):
+        return [0.0] * (VERTEX_FLOATS * count)
+
+    def test_growth_retires_the_previous_buffer(self):
+        device, overlay = self._overlay()
+        # First fill: one buffer, at the floor rather than at the payload size.
+        overlay.set_content(self._verts(4), ())
+        self.assertEqual(len(device.buffers), 1, device.buffers)
+        self.assertEqual(device.buffers[0].size, self.CAPACITY_FLOOR)
+        # A payload past the floor takes the growth path.
+        overlay.set_content(self._verts(4 * self.CAPACITY_FLOOR // (VERTEX_FLOATS * 4) + 8), ())
+        self.assertEqual(len(device.buffers), 2, "the buffer did not grow")
+        self.assertGreater(device.buffers[1].size, self.CAPACITY_FLOOR)
+        self.assertEqual([buffer.destroyed for buffer in device.buffers], [False, False],
+                         "overlay growth destroyed a buffer a submitted frame may still name")
+        # And a frame that fits needs no third buffer.
+        overlay.set_content(self._verts(4), ())
+        self.assertEqual(len(device.buffers), 2, "a shrinking frame reallocated the buffer")
+
+    def test_repeated_growth_never_destroys_in_place(self):
+        """The ``needed > capacity`` edge is a per frame event while a scene keeps widening."""
+        device, overlay = self._overlay()
+        for step in range(1, 6):
+            overlay.set_content(self._verts(4 * self.CAPACITY_FLOOR // (VERTEX_FLOATS * 4) * step), ())
+        self.assertEqual(len(device.buffers), 5, device.buffers)
+        self.assertEqual(sum(1 for buffer in device.buffers if buffer.destroyed), 0,
+                         "one retire became one destroy")
+
+    def test_an_explicit_dispose_still_destroys(self):
+        """Only the caller's teardown may destroy, and it still does.
+
+        Dropping the growth path's destroy must not turn into "nothing is ever released":
+        ``dispose`` runs at a moment the caller controls, which is the same line the
+        renderer's own ``dispose`` and ``GeometryCache.release`` are drawn on.
+        """
+        device, overlay = self._overlay()
+        overlay.set_content(self._verts(4), ())
+        self.assertEqual(len(device.buffers), 1)
+        self.assertFalse(device.buffers[0].destroyed)
+        overlay.dispose()
+        self.assertTrue(device.buffers[0].destroyed, "dispose stopped releasing")
+        self.assertIsNone(overlay._buffer)
+        overlay.dispose()
+        self.assertEqual(sum(1 for buffer in device.buffers if buffer.destroyed), 1,
+                         "the second dispose reached for a buffer that was already gone")
+
+
 @_gpu
 class DebugOverlayPixelTest(unittest.TestCase):
     """One pixel assertion per layer, plus the on/off and rebuild semantics."""

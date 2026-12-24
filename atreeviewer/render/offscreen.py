@@ -137,10 +137,13 @@ def save_png(pixels: np.ndarray, path: str) -> str:
     else:
         array = np.repeat(array, 3, axis=2)
         mode = "RGB"
-    directory = path.rsplit("/", 1)[0] if "/" in path else None
-    if directory:
-        import os
+    import os
 
+    # ``dirname`` rather than a split on ``/``: the CLI hands this a native path, and on
+    # Windows ``r"C:\tmp\out.png"`` carries no slash at all, so the separator scan decided
+    # there was no directory to make and ``Image.save`` raised FileNotFoundError.
+    directory = os.path.dirname(path)
+    if directory:
         os.makedirs(directory, exist_ok=True)
     Image.fromarray(array, mode).save(path)
     return path

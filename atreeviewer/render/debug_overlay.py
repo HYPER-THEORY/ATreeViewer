@@ -1078,11 +1078,18 @@ class DebugOverlay:
         payload = np.asarray(self._lines + self._labels, np.float32)
         needed = int(payload.size * 4) or VERTEX_BYTES
         if self._buffer is None or needed > self._capacity:
-            if self._buffer is not None:
-                try:
-                    self._buffer.destroy()
-                except Exception:
-                    pass
+            # Retiring the old buffer means dropping the reference, never calling
+            # ``destroy()``: this runs from ``_refresh_overlay`` inside a frame, so the
+            # previous frame's submit can still name it, and a buffer destroyed under a
+            # submitted command aborts the process inside ``wgpuQueueSubmit`` with a Rust
+            # panic no ``except`` can catch. Same rule as ``GeometryCache._evict`` and the
+            # bucket rotation in ``voxel_compute``. ``dispose`` is the only place this class
+            # destroys -- at a teardown or at a target format switch, which is the stance
+            # ``_dispose_raster`` takes for the compute backend one line above it in
+            # ``set_target_format`` -- and growth is not such a moment: it happens inside a
+            # frame, from ``_refresh_overlay``. The assignment below drops the last reference
+            # the moment the grown buffer exists, and wgpu-py releases the native one after
+            # the frames that still name it are done with them.
             self._capacity = max(needed, 8192)
             self._buffer = self._device.create_buffer(
                 label="atree-debug-vertices",

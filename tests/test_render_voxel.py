@@ -561,11 +561,50 @@ class VoxelComputeLogicTest(unittest.TestCase):
         # Unit normals, within float noise, or the signed distance test is junk.
         norms = np.linalg.norm(planes[:, :3], axis=1)
         self.assertTrue(np.allclose(norms, 1.0, atol=1.0e-4), str(norms))
+        # The eye sits at ``z = 4`` and ``near`` is ``0.1``, so the near plane is the world
+        # plane ``z = 3.9``. ``3.95`` is the case the old ``row3 + row2`` near plane let
+        # through: it is inside the slab the hardware path clips away, and the old plane --
+        # the OpenGL one, sitting half a ``near`` from the eye -- called it visible.
         for point, want in (((0.0, 0.0, 0.0), True), ((0.0, 0.0, 50.0), False),
-                            ((0.0, 0.0, 3.9), True), ((40.0, 0.0, 0.0), False)):
+                            ((0.0, 0.0, 3.9), True), ((0.0, 0.0, 3.95), False),
+                            ((0.0, 0.0, 3.999), False), ((0.0, 0.0, -96.1), False),
+                            ((0.0, 0.0, -95.9), True), ((40.0, 0.0, 0.0), False)):
             hom = np.array(list(point) + [1.0], np.float32)
             inside = bool(np.all(hom @ planes.T >= -1.0e-3))
             self.assertEqual(inside, want, "point %s classified as %s" % (point, inside))
+
+    def test_the_depth_planes_sit_at_near_and_far(self):
+        """The near plane is ``row2``, because wgpu's NDC depth is ``[0, 1]``.
+
+        ``row3 + row2`` is the OpenGL ``[-1, 1]`` form. It still produces a plane, which is
+        why the mistake survived: under ``camera_util.perspective`` it lands
+        ``near * far / (2 * far - near)`` in front of the eye, about half of ``near``, so the
+        near slab stayed unculled and ``boxes_cross_near`` published ``near_plane_ranges``
+        against a plane no rasterizer uses. Only the near row changes; the far row is the
+        same ``row3 - row2`` in both conventions, which is what made the pair look consistent.
+        """
+        view = camera_util.look_at([0.0, 0.0, 4.0], [0.0, 0.0, 0.0])
+        eye = np.array([0.0, 0.0, 4.0, 1.0], np.float64)
+        for near, far in ((0.1, 100.0), (0.02, 40.0), (0.5, 7.0)):
+            planes = frustum_planes(view, camera_util.perspective(50.0, 1.6, near, far))
+            # Signed distance to each depth plane, in world units: the planes face inward, so
+            # the eye sits exactly ``near`` outside its own near plane and exactly ``far``
+            # inside the far one. A plane measured against nothing would read zero here.
+            self.assertAlmostEqual(float(planes[4] @ eye), -near, delta=near * 1.0e-3,
+                                   msg="near plane of %s/%s" % (near, far))
+            self.assertAlmostEqual(float(planes[5] @ eye), far, delta=far * 1.0e-3,
+                                   msg="far plane of %s/%s" % (near, far))
+            # Exactly on each plane, and inside on neither side of the slab.
+            on_near = np.array([0.0, 0.0, 4.0 - near, 1.0], np.float64)
+            on_far = np.array([0.0, 0.0, 4.0 - far, 1.0], np.float64)
+            self.assertAlmostEqual(float(planes[4] @ on_near), 0.0, delta=near * 1.0e-3)
+            self.assertAlmostEqual(float(planes[5] @ on_far), 0.0, delta=far * 1.0e-3)
+            inside_slab = np.array([0.0, 0.0, 4.0 - near * 0.5, 1.0], np.float32)
+            self.assertLess(float(inside_slab @ planes[4]), 0.0,
+                            "a point nearer than near survived the depth cull")
+            past_far = np.array([0.0, 0.0, 4.0 - far * 1.5, 1.0], np.float32)
+            self.assertLess(float(past_far @ planes[5]), 0.0,
+                            "a point beyond far survived the depth cull")
 
     def test_aabb_in_frustum_follows_the_corners(self):
         """The box test agrees with its own eight corners."""

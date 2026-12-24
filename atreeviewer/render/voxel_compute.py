@@ -106,8 +106,18 @@ def frustum_planes(view: np.ndarray, proj: np.ndarray) -> np.ndarray:
     """Return the six inward facing ``(a, b, c, d)`` planes of ``proj @ view``.
 
     Column vector convention, so ``clip = M @ v`` and clip component ``i`` is row
-    ``i`` of ``M`` dotted with ``v``. The six planes are ``row3 +/- rowi`` and a
-    point is inside when ``dot(plane, (p, 1)) >= 0`` for all of them.
+    ``i`` of ``M`` dotted with ``v``. A point is inside when ``dot(plane, (p, 1)) >= 0``
+    for all of them.
+
+    The side planes are ``row3 +/- rowi``, because both conventions bound ``x`` and ``y``
+    the same way. The depth planes are not: wgpu's NDC depth is ``[0, 1]``, not OpenGL's
+    ``[-1, 1]`` (see :func:`camera_util.perspective`), so the near test is ``clip.z >= 0``
+    -- ``row2`` on its own -- and only the far test keeps the ``row3 - row2`` shape. Using
+    ``row3 + row2`` for near does build a plane, which is why nothing crashed: it is the
+    OpenGL near plane, and under this projection it sits at ``near * far / (2 * far - near)``
+    from the eye instead of at ``near``, roughly half of it. That admits the near slab the
+    hardware path clips away, and it moves :func:`boxes_cross_near` onto a plane no
+    rasterizer uses.
     """
     matrix = (
         np.asarray(proj, np.float64).reshape(4, 4)
@@ -118,7 +128,7 @@ def frustum_planes(view: np.ndarray, proj: np.ndarray) -> np.ndarray:
     planes[1] = matrix[3] - matrix[0]
     planes[2] = matrix[3] + matrix[1]
     planes[3] = matrix[3] - matrix[1]
-    planes[4] = matrix[3] + matrix[2]
+    planes[4] = matrix[2]
     planes[5] = matrix[3] - matrix[2]
     norms = np.linalg.norm(planes[:, :3], axis=1)
     good = norms > 1.0e-12

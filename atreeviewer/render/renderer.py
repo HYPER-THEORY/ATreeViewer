@@ -46,7 +46,7 @@ import os
 import time
 import weakref
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -106,6 +106,15 @@ HIGHLIGHT_STENCIL_FACE = {
     "depth_fail_op": wgpu.StencilOperation.keep,
     "pass_op": wgpu.StencilOperation.increment_clamp,
 }
+
+
+#: How many off-extent view pairs each of ``_depth_cache`` and ``_msaa_cache`` keeps. A
+#: live window drag produces one new extent per frame, so an unbounded cache holds one
+#: texture per intermediate size; the cap is what bounds residency, not the working set
+#: (see ``_touch``). It is a floor as much as a ceiling: the entries ``_evict_views`` is
+#: told to protect stay resident, so a cache holds the cap plus however many of its own
+#: extents are currently in play. The two caches share it because they retire together.
+VIEW_CACHE_LIMIT = 4
 
 
 class ShaderCompileError(RuntimeError):
@@ -2692,6 +2701,13 @@ class ViewerRenderer:
         # ``post_resolves`` gate already counted a second pass for a frame that
         # never reached a submit.
         open_passes: List[Any] = []
+        # Both names are read by the ``finally`` below, so both are bound before the ``try``
+        # they belong to. ``post`` is the one that bites: pass A is opened and tracked before
+        # the line that binds it, so a raise in between (``_encode_draws``, the overlay) makes
+        # ``if dying is post`` an unbound local -- the cleanup then fails on its own way and
+        # replaces the frame's real error.
+        post: Optional[Any] = None
+        post_end_failed = False
         try:
             if msaa is not None:
                 render_pass = encoder.begin_render_pass(
@@ -2933,7 +2949,6 @@ class ViewerRenderer:
             # frame that opened it. Each end is guarded: an exception is already in
             # flight and must not be replaced by the cleanup, and a pass wgpu already
             # took down on its own has nothing left to close.
-            post_end_failed = False
             while open_passes:
                 dying = open_passes.pop()
                 try:
@@ -2985,6 +3000,29 @@ class ViewerRenderer:
         """
         cache[key] = cache.pop(key)
 
+    def _evict_views(self, cache: Dict[Any, Any], keep: Sequence[Any],
+                     release: Any) -> None:
+        """Retire least recently used view entries until the cache fits the cap.
+
+        ``keep`` names the entries the current frame still needs -- the extent just built
+        and the extent the frame is drawing to -- so a hot size cannot be evicted in favour
+        of a one-shot one. Those two are also the only keys that can be unreachable here:
+        each caller returns from its primary fast path before the cache is consulted, so an
+        entry under the internal extent is a leftover rather than a live hit. ``release``
+        takes the cached value and owns the error handling; both callers hand it
+        ``_release_textures``, which is best effort by design. Eviction stops when nothing
+        but protected keys is left, so the cap is a floor of ``VIEW_CACHE_LIMIT`` plus the
+        protected entries, not a ceiling the cache is guaranteed to sit under.
+        """
+        while len(cache) > VIEW_CACHE_LIMIT:
+            for stale_key in list(cache.keys()):
+                if stale_key in keep:
+                    continue
+                release(cache.pop(stale_key))
+                break
+            else:
+                return
+
     def _depth_view_for(self, width: int, height: int) -> Any:
         """Return a depth view matching the active color attachment size.
 
@@ -3010,18 +3048,11 @@ class ViewerRenderer:
         )
         view = texture.create_view(label="atree-depth-view-%dx%d" % key)
         self._depth_cache[key] = (texture, view)
-        while len(self._depth_cache) > 4:
-            for stale_key in list(self._depth_cache.keys()):
-                if stale_key == key or stale_key == (self._width, self._height):
-                    continue
-                stale = self._depth_cache.pop(stale_key)
-                try:
-                    stale[0]._release()
-                except Exception:
-                    pass
-                break
-            else:
-                break
+        self._evict_views(
+            self._depth_cache,
+            (key, (self._width, self._height)),
+            lambda stale: self._release_textures((stale[0],)),
+        )
         return view
 
     def _msaa_views_for(self, width: int, height: int) -> Tuple[Any, Any]:
@@ -3044,15 +3075,11 @@ class ViewerRenderer:
             return cached[1], cached[3]
         pair = self._build_msaa_pair(*key)
         self._msaa_cache[key] = pair
-        while len(self._msaa_cache) > 4:
-            for stale_key in list(self._msaa_cache.keys()):
-                if stale_key == key or stale_key == self._msaa_primary_size:
-                    continue
-                stale = self._msaa_cache.pop(stale_key)
-                self._release_textures((stale[0], stale[2]))
-                break
-            else:
-                break
+        self._evict_views(
+            self._msaa_cache,
+            (key, self._msaa_primary_size),
+            lambda stale: self._release_textures((stale[0], stale[2])),
+        )
         return pair[1], pair[3]
 
     def last_frame_ms(self) -> float:

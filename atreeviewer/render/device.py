@@ -305,15 +305,26 @@ def get_device(
         return hit
 
     explicit = bool(
-        backend or power_preference or os.environ.get("ATREEVIEWER_BACKEND")
+        backend or power_preference or features
+        or os.environ.get("ATREEVIEWER_BACKEND")
     )
+    # A feature request is as explicit as a backend name. It used to be ignored here, so
+    # ``get_device(required_features=("depth-clip-control",))`` fell through to the wgpu
+    # global default below -- a door that never reads the adapter's feature list, never
+    # builds the ``missing`` report, and hands back a device that cannot answer the ask.
+    # The feature check and the ``request_device`` handoff only exist on the explicit path.
+    forced = _FORCED_BACKEND[0]
+    if forced and not (backend or power_preference or os.environ.get("ATREEVIEWER_BACKEND")):
+        # Somebody already chose a backend explicitly. Returning the wgpu
+        # global default here could hand back a different (software) device,
+        # and buffers created on one device cannot be bound by a pipeline
+        # from another, so honour the earlier choice instead. Carrying the
+        # features through the call is the whole point: dropping them here is
+        # how a request came back satisfied by a device that lacks them. ``features``
+        # rather than ``required_features`` because the argument may be any iterable, and
+        # the one pass through it above already consumed it.
+        return get_device(backend=forced, required_features=features)
     if not explicit:
-        if _FORCED_BACKEND[0]:
-            # Somebody already chose a backend explicitly. Returning the wgpu
-            # global default here could hand back a different (software) device,
-            # and buffers created on one device cannot be bound by a pipeline
-            # from another, so honour the earlier choice instead.
-            return get_device(backend=_FORCED_BACKEND[0])
         try:
             device = wgpu.utils.get_default_device()
         except Exception as exc:  # pragma: no cover

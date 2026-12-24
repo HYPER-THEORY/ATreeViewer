@@ -807,7 +807,9 @@ FRAME_TIME_SAMPLES = 6
 #: frame reports ``voxel_ranges_near_plane: 0`` and ``voxel_ranges_reach_eye: 0`` -- no range
 #: crosses the near plane and none reaches the eye, the two classes where a sphere and a box
 #: can part company, and the two the compute pass says it declines (the note at
-#: voxel_compute.py 936-940) -- so kept equals total under both tests.  The pair this comment used to
+#: voxel_compute.py 946-950; the number moved with CONTRACT.md 10.100, which took the near
+#: plane off OpenGL's convention -- the two zeros below were re-measured after that change
+#: and did not move) -- so kept equals total under both tests.  The pair this comment used to
 #: quote (104 of 104 on tier A, 100 of 100 on B, C and D) is a reading of the retired bake; the format 5
 #: wide frames read 97 of 97 on tier D (``cache/va_record_D``, 96 rows requested, 98 nodes on the frame,
 #: the same count and the same two zeros in ``cache/va_proof_D``)

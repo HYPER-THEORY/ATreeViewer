@@ -3439,6 +3439,191 @@ class BufferReleaseSwallowTest(unittest.TestCase):
                          "a failed readback left a runtime note behind")
 
 
+class DeviceFeatureRequestTest(unittest.TestCase):
+    """``required_features`` has to reach the door that checks them.
+
+    ``get_device`` decided whether the call was explicit from the backend and the power
+    preference alone, so a call that asked for nothing but a feature fell through to
+    ``wgpu.utils.get_default_device()`` -- a device wgpu or rendercanvas built without being
+    told, whose adapter features this path never reads, whose ``missing`` list is never
+    built, and which therefore answers an unsatisfiable request by handing back the device
+    that cannot satisfy it. Nothing in the tree asks for a feature yet, which is what makes
+    this latent rather than live: the first caller to ask would have gotten a device that
+    silently lacked the ask, and the failure would have surfaced as a shader or a validation
+    error far from the request.
+    """
+
+    FEATURE = "depth-clip-control"
+
+    class _Adapter(object):
+        def __init__(self, features):
+            self.features = list(features)
+            self.summary = "atree-fake-adapter"
+            self.info = {"name": "atree-fake-adapter"}
+            self.requested = None
+
+        def request_device_sync(self, label, required_features):
+            self.requested = list(required_features)
+            return DeviceFeatureRequestTest._Device(self)
+
+    class _Device(object):
+        def __init__(self, adapter):
+            self.adapter = adapter
+            self.queue = object()
+
+    def setUp(self):
+        self.cache = dict(device_util._CACHE)
+        self.forced = list(device_util._FORCED_BACKEND)
+        self.selections = dict(device_util._selections)
+        self.last = dict(device_util._last_selection)
+        self.env = os.environ.pop("ATREEVIEWER_BACKEND", None)
+        self.default_calls = []
+        self.real_pick = device_util.pick_adapter
+        self.real_default = wgpu.utils.get_default_device
+
+    def tearDown(self):
+        device_util._CACHE.clear()
+        device_util._CACHE.update(self.cache)
+        device_util._FORCED_BACKEND[:] = self.forced
+        device_util._selections.clear()
+        device_util._selections.update(self.selections)
+        device_util._last_selection.clear()
+        device_util._last_selection.update(self.last)
+        wgpu.utils.get_default_device = self.real_default
+        device_util.pick_adapter = self.real_pick
+        if self.env is None:
+            os.environ.pop("ATREEVIEWER_BACKEND", None)
+        else:
+            os.environ["ATREEVIEWER_BACKEND"] = self.env
+
+    def _install(self, features):
+        """A fake adapter behind the explicit door, and a default door that reports abuse."""
+        adapter = self._Adapter(features)
+
+        def fake_pick(backend=None, power_preference=None, fallback=False):
+            device_util.remember_selection(adapter, {"path": "backend filter test"})
+            return adapter
+
+        def fake_default(*args, **kwargs):
+            self.default_calls.append(1)
+            raise AssertionError("the unchecked default device door was taken")
+
+        device_util.pick_adapter = fake_pick
+        wgpu.utils.get_default_device = fake_default
+        return adapter
+
+    def test_an_unavailable_feature_is_refused_not_ignored(self):
+        self._install([])
+        with self.assertRaises(device_util.RenderDeviceError) as caught:
+            device_util.get_device(required_features=(self.FEATURE,))
+        self.assertIn("lacks required feature", str(caught.exception))
+        self.assertIn(self.FEATURE, str(caught.exception))
+        self.assertEqual(self.default_calls, [],
+                         "a feature ask still reached the device that never checks one")
+
+    def test_an_available_feature_is_asked_for_by_name(self):
+        adapter = self._install([self.FEATURE])
+        key = ("", "", (self.FEATURE,))
+        device_util._CACHE.pop(key, None)
+        _adapter, device, _queue = device_util.get_device(
+            required_features=(self.FEATURE,))
+        self.assertEqual(adapter.requested, [self.FEATURE],
+                         "the feature was checked but never requested of the device")
+        self.assertIs(device.adapter, adapter)
+
+    def test_no_arguments_still_takes_the_shared_default_device(self):
+        """The door the whole app renders through is unchanged by the fix.
+
+        Preferring a checked device for every caller would split the session across two
+        adapters, and buffers created on one cannot be bound by a pipeline from the other.
+        """
+        taken = []
+
+        class _Default(object):
+            adapter = object()
+            queue = object()
+
+        def fake_default(*args, **kwargs):
+            taken.append(1)
+            return _Default()
+
+        self._install([])
+        # Installed after ``_install``, which arms the default door as a tripwire: the
+        # no-argument call has to walk past the feature check and take it anyway.
+        wgpu.utils.get_default_device = fake_default
+        device_util._CACHE.clear()
+        device_util._FORCED_BACKEND[0] = ""
+        _adapter, device, _queue = device_util.get_device()
+        self.assertEqual(taken, [1], "the no-argument call stopped reusing the default device")
+        self.assertIsInstance(device, _Default)
+
+    def test_an_iterator_of_features_is_not_consumed_on_the_way(self):
+        """The recursion re-passes the ask, so it has to pass the tuple.
+
+        ``features`` is built once at the top of ``get_device``; forwarding the caller's own
+        argument instead would forward an iterable that pass already exhausted, and the
+        retried call would ask the adapter for nothing.
+        """
+        adapter = self._install([self.FEATURE])
+        device_util._FORCED_BACKEND[0] = "vulkan"
+        device_util._CACHE.pop(("vulkan", "", (self.FEATURE,)), None)
+        device_util.get_device(required_features=iter((self.FEATURE,)))
+        self.assertEqual(adapter.requested, [self.FEATURE],
+                         "a generator ask arrived at the adapter empty")
+
+    def test_a_feature_ask_lands_on_the_backend_the_session_chose(self):
+        """A forced backend plus a feature ask must not build a second device.
+
+        ``_FORCED_BACKEND`` exists because two devices cannot share buffers; carrying the
+        feature through the recursion is the whole point of the fix.
+        """
+        adapter = self._install([self.FEATURE])
+        device_util._FORCED_BACKEND[0] = "vulkan"
+        device_util._CACHE.pop(("vulkan", "", (self.FEATURE,)), None)
+        device_util.get_device(required_features=(self.FEATURE,))
+        self.assertEqual(adapter.requested, [self.FEATURE],
+                         "the forced backend was dropped and a second device came back")
+
+
+class OffscreenPathTest(unittest.TestCase):
+    """``save_png`` has to make the directory it was handed, on this platform's paths.
+
+    The parent was found by splitting on ``"/"``, so a native Windows path -- which is what
+    the CLI actually receives, since ``controller`` only rewrites separators on its own call
+    site -- reported no directory at all and let ``Image.save`` raise FileNotFoundError.
+    """
+
+    def test_a_native_path_creates_its_parent(self):
+        import shutil
+        import tempfile
+
+        root = tempfile.mkdtemp(prefix="atree_png_")
+        try:
+            leaf = os.path.join(root, "nested", "deeper")
+            target = os.path.join(leaf, "frame.png")
+            self.assertNotIn("/", target.replace(os.sep, "\\"),
+                             "the assertion must exercise the native separator")
+            pixels = np.zeros((2, 3, 4), np.uint8)
+            pixels[:, :, 3] = 255
+            written = offscreen.save_png(pixels, target)
+            self.assertEqual(written, target)
+            self.assertTrue(os.path.isfile(target), "the png never landed")
+            from PIL import Image
+
+            with Image.open(target) as image:
+                self.assertEqual(image.size, (3, 2), image.size)
+            # A bare file name still has no directory to make, and must not try.
+            here = os.getcwd()
+            os.chdir(root)
+            try:
+                offscreen.save_png(pixels, "bare.png")
+                self.assertTrue(os.path.isfile("bare.png"))
+            finally:
+                os.chdir(here)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+
 class _RecordingBuffer:
     """A real buffer plus a counter of ``destroy`` calls made through the wrapper.
 
@@ -3739,6 +3924,43 @@ class MaterialReadingTest(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertIsNone(rows[0]["double_sided"], "a name was invented for the rule")
         self.assertEqual(rows[0]["alpha_clip"], 0.5)
+
+    def test_a_lone_record_with_a_params_map_is_a_row_not_a_table(self):
+        """One material spelled as a dict is the row the comment promises.
+
+        The wrapper scan asked which *keys* were present instead of what sat under them, so
+        ``{"name": "bark", "params": {"roughness": 0.2}}`` -- the spelling a hand written
+        asset or a CLI argument uses for a single material -- was read as a table whose
+        ``params`` column could not be walked, and answered with no materials at all.
+        ``MaterialLibrary.sync`` takes its "material has no table at all" door on an empty
+        list, which skips every draw, so the whole model left the frame rather than drawing
+        with defaults.
+        """
+        rows = channels.material_entries(
+            {"name": "/M/Bark", "params": {"roughness": 0.2}})
+        self.assertEqual(len(rows), 1, rows)
+        self.assertEqual(rows[0]["name"], "/M/Bark", rows[0])
+        self.assertEqual(rows[0]["params"], {"roughness": 0.2}, rows[0])
+        self.assertIsNone(rows[0]["params_error"], rows[0])
+        # The other lone record spellings stayed what they were.
+        self.assertEqual(len(channels.material_entries({"name": "/M/Bark"})), 1)
+        self.assertEqual(
+            len(channels.material_entries({"name": "/M/Bark", "roughness": 0.2})), 1)
+        # A real table is still a table, under any of the three keys and in any order.
+        self.assertEqual(len(channels.material_entries(
+            {"materials": [{"name": "/M/A"}, {"name": "/M/B"}]})), 2)
+        self.assertEqual(len(channels.material_entries(
+            {"entries": [{"name": "/M/A"}]})), 1)
+        self.assertEqual(len(channels.material_entries(
+            {"params": [{"roughness": 0.1}, {"roughness": 0.2}]})), 2)
+        rows = channels.material_entries(
+            {"name": "/M/A", "materials": [{"name": "/M/B"}]})
+        self.assertEqual([row["name"] for row in rows], ["/M/B"],
+                         "a wrapper key was outranked by the dict that wrapped it")
+        # An unusable wrapper stays the empty table it always was: only ``params`` may be
+        # a field of a single record, because only ``params`` means both things.
+        self.assertEqual(channels.material_entries({"materials": None}), [])
+        self.assertEqual(channels.material_entries({"entries": "not rows"}), [])
 
     def test_a_row_whose_parameters_cannot_be_read_carries_the_reason(self):
         """The swallowed read is the defect; the reason travelling with it is the fix.

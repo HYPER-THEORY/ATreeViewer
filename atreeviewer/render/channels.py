@@ -360,11 +360,21 @@ def material_entries(table) -> list:
     if table is None:
         return []
     if isinstance(table, dict):
-        if any(key in table for key in ("materials", "params", "entries")):
-            for key in ("materials", "params", "entries"):
-                if isinstance(table.get(key), (list, tuple)):
-                    return material_entries(table[key])
-            return []
+        # Only a list or tuple under one of these keys says "table wrapper". A single
+        # material record spells its own scalars under ``params`` as a map, so testing the
+        # keys alone read ``{"name": "bark", "params": {"roughness": 0.2}}`` as a wrapper,
+        # found no list inside it and answered with no materials at all -- which the
+        # library reports as "this material has no table", skipping every draw of the model.
+        for key in ("materials", "entries", "params"):
+            if key not in table:
+                continue
+            rows = table.get(key)
+            if isinstance(rows, (list, tuple)):
+                return material_entries(rows)
+            # ``materials`` and ``entries`` are wrapper keys whatever sits under them; a
+            # row that cannot be read as a table is an unusable table, not a material.
+            if key != "params":
+                return []
         # A single material record, not a table.
         table = [table]
     raw = None
