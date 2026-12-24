@@ -7740,18 +7740,50 @@ moved 分别还是 4 484 与 3 964，只有 `03` 是 80 611。也就是说那三
 MSAA 之前的树与合并后的树）读到的就是 0.573 / 3.298 / 0.756，而存档 `5d81117` 是 12-20 23:42，比
 `b14de0f`（06:03）、`c04db67`（07:13）、本节第一笔 `2b4e902`（07:50）都早。**这三条漂移早于本节，也早于
 10.96 与 10.97 那两笔着色改动，它们是存档过期，不是谁的像素回归**：10.96 当时下的判词就是"存档过期是
-既有状况，另案处理"，本节既没有替它重录，也没有替它放宽容差。
+既有状况，另案处理"，写下这一段时本节既没有替它重录，也没有替它放宽容差；负责人随后点名了重录，
+执行记录在下一段，这一段的归因数字全部保留，因为它们正是那次重录的归属依据。
 
-**"像素基线全部重冻"这句点名现在确实有了对象，但它要重录的东西不归本节。** `03` 那一帧在 4x 下确实变了
-1 529 px，所以按字面执行点名不是无事可做。问题是子集里另外那 ~8 万 px 的既有过期会跟着一起被写进本节的
-基线，而 10.90 为 `--update-baseline` 立的门禁要的是点名同时说清这些漂移归谁。本节因此把这一格停在负责人
-手上，不顺手把它变绿。旁证一条：今天有一只 dev7 的臂跑过 `--update-baseline` 并回报"五张全部重录、新合并
-指纹 17 212 128 296 832 390 979、提交 `6e9104f`"，本仓库里查不到这个提交（`git cat-file -t 6e9104f` 报
-not a valid object），五张 PNG 与 441 行 `tools/visual_acceptance.py` 的改动至今只停在该 worktree 的未提交
-状态；而它给出的机制（"归档帧走 `readback_target_info` 的 host=None 非多采样分支"）在树上没有这个名字，
-上面那张两臂表也直接反掉它。**那份产物不是本节的基线，不能照搬。** 那三条要重录，得另有一次点名并且写清
-它们归 10.96 与 10.97 之前的过期，否则一次 `--update-baseline` 会把别人的画面改动一起抹进基线，正是 10.90
-立门禁要挡的事。**没有点名的波次依旧不能顺手重录把它变绿。**
+**重录已执行，由负责人 2026-12-23 点名，归属随点名一起写下。** 10.90 为 `--update-baseline` 立的门禁
+要的是"点名同时说清这些漂移归谁"，这一次两条都齐了：上面那张两臂表说明 `03` 在 4x 下确实变了 1 529 px
+（点名因此有了对象），其余四张的红色读数与 MSAA 无关（归属因此写得出来）。执行用的是 main `3668fef` 的
+干净工作树、可见桌面、1280x800、dpr 1.75、默认 4x（同一趟的前置读数是 `achieved_samples 4` 且
+`fallback ""`），命令 `tools/visual_acceptance.py --update-baseline --json cache/va_rerecord.json`；
+结果 `5 of 5 subset shots written`、`check 90 pixel baseline archive written PASS`、
+`check 12 gate wrote no reference into the pixel archive PASS`、exit 0、failed checks 0。逐张前后账（字节数
+与 sha256 前 16 位，取自 `_archive_fingerprint`）：
+
+| 归档 | 前 | 后 |
+| --- | --- | --- |
+| `01_empty_viewport.png` | 990 636 / `07b29cdaec8ffffa` | 990 741 / `8faaea1b7f1493f7` |
+| `02_hierarchy_outliner.png` | 29 596 / `199e30c437e3765e` | 29 189 / `4c40d2532d6de45b` |
+| `02_viewport_after_load.png` | 531 405 / `d43a2043961b4452` | 531 697 / `6a60e3ea7b2f7749` |
+| `03_selection_single_viewport.png` | 531 661 / `352e15b17023ce95` | 584 911 / `543f98f74d86456d` |
+| `09_material_editor.png` | 51 981 / `0f531eec03215008` | 51 879 / `94f60189e3d28a4a` |
+
+五张合计 2 135 279 对 2 188 417 字节，改动只落在 `tools/pixel_baseline/`，`tools/visual_acceptance.py`
+一行未动。旧存档没有丢：全部五张仍在 `5d81117` 里，逐张可 `git diff` 回来。
+
+**复验走的是另一次会话，不是录制那一趟。** 录制之后再跑一遍 compare 模式的默认路径
+（`--json cache/va_after_rerecord.json`，同机同显示器）：`5 compared, 0 drifted, 0 errors, 0 with no
+archive`，五帧 mean_abs 全部 0.000 且 **worst channel 0**，exit 0、failed checks 0。新基线因此比它替换的
+那份更好复现 -- 旧存档对当时的实况残留 1-2 LSB（本节上面记过），新存档对当时的实况一个通道都没差。
+
+**被吸收进基线的改动逐帧归属。** `01_empty_viewport` 与 `02_viewport_after_load`：MSAA 份额 0 px（两臂实测），
+而它们相对旧存档越过 span 32 的像素本来就是 0 个 -- 也就是说这两帧没有内容级改动可吸收，写进去的只是
+那 1-2 LSB 的运行间残差被固化成了新的参照。
+`02_hierarchy_outliner` 与 `09_material_editor`：MSAA 份额 0 px，写进去的是 10.96 逐帧看过的那两条
+-- 树上展开的节点编号不同、整列滑杆错位一行。`03_selection_single_viewport`：MSAA 的 1 529 px、
+10.96 与 10.97 那两笔着色层改动（`b14de0f` 单模板层、`c04db67` alpha 0.75），以及比这两笔更早的存档过期。
+10.96 留的"存档过期是既有状况，另案处理"那一格由这次重录结案。
+
+**一条旁证，以及它为什么不算证据。** 今天更早时候有一只 dev7 的臂也跑过 `--update-baseline`，回报
+"五张全部重录、新合并指纹 17 212 128 296 832 390 979、提交 `6e9104f`"。本仓库里查不到那个提交
+（`git cat-file -t 6e9104f` 报 not a valid object），它的五张 PNG 与 441 行 `tools/visual_acceptance.py`
+改动一直停在该 worktree 的未提交状态；它给的机制（"归档帧走 `readback_target_info` 的 host=None 非多采样
+分支"）在树上没有这个名字，上面那张两臂表也直接反掉它。有意思的是它的产物字节与本次几乎同数
+（`02_hierarchy_outliner` 29 189 与 `09_material_editor` 51 879 完全一致，另两张差 15 与 6 字节，属于两次
+会话之间的抖动），**但数值可复现与结论可信是两件事**：本节采用的是 main 干净树上重录的产物，不是它那份，
+也没有借用它的任何解释。**没有点名的波次依旧不能顺手重录把它变绿。**
 
 **说明 4x 真的做对了的那一条，本来就不靠归档。** 归档自洽只说明基线跟着画面走，不管画面被谁改过；
 说明 4x 真的生效的，是 `test_diagonal_edge_beats_the_single_sample_baseline`。这条判据在 320x240
