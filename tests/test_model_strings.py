@@ -123,13 +123,13 @@ from atreeviewer.core.model import HierarchyIndex, HierarchyProjection  # noqa: 
 #: rewrote to name the fourth kind, so the wave dropped a spelling rather than a feature.
 #:
 #: Re-frozen a third time for the ARP shadow and hi-z stages, which is the case 10.98 reserves for a
-#: feature that cannot ship without new copy: 61 sentences joined and 6 left, so 2017 strings in
-#: 49 files (82 915 -> 85 334 characters). What joined is the two modules' refusal copy -- 31 in
+#: feature that cannot ship without new copy: 64 sentences joined and 8 left, so 2017 strings in
+#: 49 files (82 915 -> 85 334 characters). What joined is the two modules' refusal copy -- 34 in
 #: ``advrender/shadow.py`` and 30 in ``advrender/hiz.py``, since a stage that cannot pack a volume,
-#: load a shader or place a tap has to say which. What left is the seam's own light volume builder
-#: (``light target``, ``light extent``, ``light near``, ``light far`` and their two value refusals,
-#: all in ``advrender/ids.py``): the stage owns that space now, and freezing the copy of a door
-#: nobody opens would keep it looking opened. That regeneration also caught a pin up with a document
+#: load a shader or place a tap has to say which. What left is the seam's own light volume builder:
+#: all eight of ``light target``, ``light extent`` twice, ``a positive number``, ``light near``,
+#: ``light far`` twice and ``a value above light near``, every one in ``advrender/ids.py``. The stage
+#: owns that space now, and freezing the copy of a door nobody opens would keep it looking opened. That regeneration also caught a pin up with a document
 #: that had moved a commit without it -- 9344f3d froze 269c8ac97281b295 and left the constant
 #: behind, e2467e9 restored the pair -- which is the rule all three of these entries exist to keep:
 #: a re-freeze and its constant travel together, or the drift is only handed to the next reader.
