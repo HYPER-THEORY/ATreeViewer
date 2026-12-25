@@ -2565,6 +2565,7 @@ class RenderChannelTest(unittest.TestCase):
         self.assertEqual(
             names,
             [
+                "arp_abi.wgsl",
                 "background.wgsl",
                 "common.wgsl",
                 "debug.wgsl",
