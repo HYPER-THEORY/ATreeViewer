@@ -32,11 +32,14 @@ digest and the whole measured block unchanged.
 What a CPU target cannot prove is what a real ``ViewerRenderer`` does with a real adapter:
 whether the device operation sequence of an inert frame is the shipped one, whether the
 pixels come back identical after the switch round trip, whether an ARP frame really clears
-the frame-scoped counters, and whether arming a renderer that never used ARP writes a single
-shipped field. Those four cases need a device, so ``@unittest.skipUnless(FULL, ...)`` puts
-them in the ``--full`` tier, in the same shape ``tests/test_cli_vram_pressure.py`` and
-``tests/test_gates_wired.py`` already use; on a machine without an adapter they skip with the
-reason the device probe gave, following ``tests/test_render_msaa.py``.
+the frame-scoped counters, whether arming a renderer that never used ARP writes a single
+shipped field, and whether one and the same scene really yields the ARP off/on pair that
+docs/CONTRACT.md 10.101's debt row left without a delivered case: the off half still the
+shipped frame of that scene, the on half a picture the shipped path never drew. Those five
+cases need a device, so ``@unittest.skipUnless(FULL, ...)`` puts them in the ``--full``
+tier, in the same shape ``tests/test_cli_vram_pressure.py`` and
+``tests/test_gates_wired.py`` already use; on a machine without an adapter they skip with
+the reason the device probe gave, following ``tests/test_render_msaa.py``.
 
 Nothing here draws a window, touches ``tools/pixel_baseline``, or runs
 ``tools/visual_acceptance.py``: SPEC 10's third evidence line is the archived baseline
@@ -853,6 +856,86 @@ class ArpOffDeviceParityTest(unittest.TestCase):
         self.assertIsNotNone(
             self.renderer.fidelity_notes()["arp"],
             "a session that armed the switch lost its arp note lane",
+        )
+
+    def test_one_scene_gives_a_real_arp_pair_around_the_shipped_reference(self):
+        """The pair CONTRACT.md 10.101's debt row asked for, pinned where CI can reach it.
+
+        ``tools/visual_acceptance.py`` step 13 delivers the measured pair on a real desktop session,
+        and a tool is not a gate: CI cannot be assumed to have a monitor, so the cheap invariant has
+        to live in a suite. This is that invariant on one scene, one camera and one material table.
+
+        Three claims, in the order the ruling states them:
+
+        * the **off half is the shipped reference**, byte for byte. The reference here is a frame this
+          renderer produced before it was handed any ARP state at all, which is the only shipped
+          reference a unit suite is entitled to name -- :meth:`setUp` builds the scene the way
+          ``tests/test_render_channels.py`` does, and no archived PNG is opened. Publishing the
+          complete table with the switch down may not move one pixel: that is SPEC 10's claim about
+          ``set_arp_params`` reaching ``pack_frame_uniform`` through the reserved light lanes, made
+          visible on the device instead of on the packed block;
+        * the **on half differs**, which is what makes it a pair. Without this claim the case above is
+          vacuous: a build whose switch draws the shipped frame twice would satisfy it, and would
+          satisfy ``test_the_pixels_come_back_byte_for_byte_when_the_switch_goes_back_off`` too. That
+          is the failure mode the debt row exists to catch, so "differs" is asserted, not narrated;
+        * the on frame was **settled** when it was read, and the seam says so. ``read_pixels`` pumps
+          the frames a TAA blend still wants (``_arp_converge``), so a readback of a real session is
+          the converged picture -- but the counter is what carries that claim, and a non-zero reading
+          here would mean a half-accumulated frame was being compared to a shipped one, which is a
+          difference about the pump and not about the bypass.
+
+        The route and the encoded passes are read before the switch goes back down, because
+        ``set_arp_enabled(False)`` drops the frame report the lanes come from.
+        """
+        from atreeviewer.render.advrender import params as arp_params
+
+        self.renderer.render()
+        self.renderer.render()
+        reference = self.pixels()
+        self.renderer.set_arp_params(arp_params.defaults())
+        self.renderer.set_arp_enabled(False)
+        self.renderer.render()
+        off = self.pixels()
+        self.assertEqual(
+            reference.tobytes(), off.tobytes(),
+            "the off half of an ARP session is not the shipped frame of the same scene: publishing "
+            "the parameter table with the switch down moved the picture",
+        )
+
+        self.renderer.set_arp_enabled(True)
+        self.renderer.render()
+        on = self.pixels()
+        report = self.renderer.stats()["arp"]
+        pipeline = report.get("pipeline") or {}
+        route = list(pipeline.get("route") or [])
+        encoded = sorted(name for name, lane in (pipeline.get("passes") or {}).items()
+                         if lane.get("encoded"))
+        self.assertTrue(report["active"], report.get("reason"))
+        self.assertTrue(route, "the arp frame reported no route, so nothing below is a bypass frame")
+        self.assertTrue(encoded, "no arp pass encoded, so the on frame is the shipped frame again")
+        self.assertEqual(
+            0, self.renderer.convergence_frames_needed(),
+            "the arp picture was not settled when it was read back, so the pair below compares a "
+            "half-accumulated blend against a shipped frame",
+        )
+        self.assertFalse(
+            np.array_equal(on, reference),
+            "the on half of the pair is the shipped frame, so this lane has no pair: route %r, "
+            "encoded %r, arp frames %r" % (route, encoded, report["frames"]),
+        )
+        self.assertFalse(
+            np.array_equal(on, off),
+            "the two halves of the pair are the same picture (route %r, encoded %r)"
+            % (route, encoded),
+        )
+
+        self.renderer.set_arp_enabled(False)
+        self.renderer.render()
+        back = self.pixels()
+        self.assertEqual(
+            reference.tobytes(), back.tobytes(),
+            "the way back off is not the shipped reference, so the switch leaves a trace in the "
+            "frame the shipped path draws",
         )
 
 
