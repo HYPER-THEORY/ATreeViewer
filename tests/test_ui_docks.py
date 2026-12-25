@@ -8387,6 +8387,8 @@ class TestModuleHygiene(unittest.TestCase):
         os.path.join(UI_DIR, "status_overlay.py"),
         os.path.join(UI_DIR, "status_text.py"),
         os.path.join(UI_DIR, "material_editor.py"),
+        # dev7's Advanced Render panel: same package, same ASCII and sibling-import audits.
+        os.path.join(UI_DIR, "advanced_render.py"),
         os.path.join(_PKG_ROOT, "tests", "test_ui_docks.py"),
     )
     #: The test modules this owner's UI tier ships, audited for dead gates below.  The second

@@ -80,7 +80,11 @@ COMMANDS: Tuple[Tuple[str, str, str], ...] = (
 
 COMMAND_NAMES = tuple(name for name, _usage, _doc in COMMANDS)
 
-TABS = ("hierarchy", "viewport", "material")
+#: The tab kinds the shell can open.  ``advanced_render`` is last because ``test_static_rules.py``
+#: pins this tuple against ``ui/main_window.py``'s ``TAB_KINDS`` order, and the window lists the
+#: three panels it mounts at startup before the one it builds on demand.  The ``tab`` verb's usage
+#: string above still names the startup three; widening it is the README/CONTRACT pass's job.
+TABS = ("hierarchy", "viewport", "material", "advanced_render")
 LAYOUTS = ("tabs", "split_h", "split_v", "grid")
 
 #: The two representation kinds an .atree asset can carry (contract section 3).
