@@ -61,6 +61,13 @@ __all__ = [
     "changed",
     "lane_map",
     "wgsl_field",
+    "WGSL_FIELD_OVERRIDES",
+    "ARPPARAMS_FLAG_LANES",
+    "ARPPARAMS_VECTOR_LANES",
+    "ARPPARAMS_FLOAT_LANES",
+    "ARPPARAMS_LANES",
+    "ARPPARAMS_SIZE",
+    "VECTOR_EPSILON",
 ]
 
 # ---------------------------------------------------------------------------
@@ -109,6 +116,12 @@ class ArpParam(object):
         self.name = str(name)
         self.group = str(group)
         self.kind = str(kind)
+        if self.kind not in KINDS:
+            # A mistyped kind would otherwise fall through every branch of coerce()
+            # and be read as a FLOAT, so the control is built with the wrong bounds
+            # and the value is stored in the wrong type.  Refuse it at import.
+            raise ValueError("unknown arp parameter kind " + repr(kind)
+                             + " for " + str(name))
         self.label = str(label)
         self.minimum = float(minimum)
         self.maximum = float(maximum)
@@ -593,7 +606,7 @@ def _vector(item, raw):
             _refuse(item, raw, "three numbers")
         try:
             value = float(piece)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             _refuse(item, raw, "three numbers")
         if value != value or value in (float("inf"), float("-inf")):
             _refuse(item, raw, "three finite numbers")
@@ -641,6 +654,12 @@ def coerce(name, value):
         except (TypeError, ValueError):
             _refuse(item, value, "one of: %s" % ", ".join(
                 str(v) for v in item.choices))
+        # float("inf") survives the parse above, and int(inf) raises OverflowError
+        # rather than ValueError; the frame loop calls changed() which only catches
+        # ValueError, so one typed "inf" would take the viewport down.
+        if number != number or number in (float("inf"), float("-inf")):
+            _refuse(item, value, "one of: %s" % ", ".join(
+                str(v) for v in item.choices))
         if number != int(number):
             _refuse(item, value, "one of: %s" % ", ".join(
                 str(v) for v in item.choices))
@@ -656,7 +675,9 @@ def coerce(name, value):
         _refuse(item, value, "a number in %g..%g" % (item.minimum, item.maximum))
     try:
         number = float(str(value).strip() if isinstance(value, str) else value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: float(10 ** 400) is a plain int that is too large to be a
+        # lane value, and it is exactly what a CLI caller typing a big number gets.
         _refuse(item, value, "a number in %g..%g" % (item.minimum, item.maximum))
     if number != number or number in (float("inf"), float("-inf")):
         _refuse(item, value, "a finite number in %g..%g" % (item.minimum, item.maximum))
@@ -676,7 +697,10 @@ def format_value(name, value):
     """One ASCII token (or a comma triple) that ``parse`` reads back identically."""
     item = spec(name)
     if item.kind == BOOL:
-        return "true" if bool(value) else "false"
+        # Coerced, not truth-tested: bool("no") is True, so a state that arrived from
+        # a dict written elsewhere would format as "true" and read back as True for a
+        # value the CLI would refuse.  This way format_value's output always parses.
+        return "true" if coerce(name, value) else "false"
     if item.kind in (COLOR, DIRECTION):
         return ", ".join("%.6g" % float(v) for v in coerce(name, value))
     if item.kind in (COUNT, MODE):
@@ -745,3 +769,50 @@ def _vector_equal(left, right):
     if len(left) != 3 or len(right) != 3:
         return False
     return all(abs(float(a) - float(b)) <= VECTOR_EPSILON for a, b in zip(left, right))
+
+
+def _check_lane_tables():
+    # type: () -> None
+    """Refuse an import whose lane tables disagree with themselves.
+
+    Every ARP shader field is placed by these tables and ``arp_abi.wgsl`` writes the
+    same lanes in the same order, so a table that overlaps, gaps past the reserved
+    lanes, or forgets a parameter is a wrong picture on screen rather than an error
+    message.  This runs at import; the full comparison against the shader text lives
+    in ``tests/test_advrender_abi.py``.
+    """
+    placed = {}
+    for entry in list(ARPPARAMS_FLAG_LANES) + list(ARPPARAMS_VECTOR_LANES) \
+            + list(ARPPARAMS_FLOAT_LANES):
+        key, lane = entry[0], entry[1]
+        width = 4 if (key, lane) in list(ARPPARAMS_VECTOR_LANES) else 1
+        if width == 4 and lane % 4:
+            raise ValueError("arp vector lane for " + str(key) + " is not 16 byte aligned")
+        for offset in range(width):
+            if not 0 <= lane + offset < ARPPARAMS_LANES:
+                raise ValueError("arp lane " + str(lane + offset) + " for " + str(key)
+                                 + " is past the " + str(ARPPARAMS_LANES) + " lane block")
+            if lane + offset in placed:
+                raise ValueError("arp lanes shared by " + str(placed[lane + offset])
+                                 + " and " + str(key))
+            placed[lane + offset] = key
+    owners = set(placed.values())
+    missing = [name for name in ARP_PARAM_NAMES if name not in owners]
+    if missing:
+        raise ValueError("arp parameters without a lane: " + ", ".join(missing))
+    extra = [key for key in sorted(owners) if key not in ARP_PARAM_NAMES
+             and not key.startswith("reserved_")]
+    if extra:
+        raise ValueError("arp lanes named by no parameter: " + ", ".join(extra))
+    fields = [wgsl_field(name) for name in ARP_PARAM_NAMES]
+    if len(set(fields)) != len(fields):
+        raise ValueError("arp shader field names collide")
+    for field in fields:
+        if not field.isidentifier() or not field.isascii():
+            raise ValueError("arp shader field name is not an ASCII identifier: "
+                             + repr(field))
+    if ARPPARAMS_SIZE != ARPPARAMS_LANES * 4 or ARPPARAMS_SIZE % 16:
+        raise ValueError("arp parameter block must be a whole number of 16 byte rows")
+
+
+_check_lane_tables()

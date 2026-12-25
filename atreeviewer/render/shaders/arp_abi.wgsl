@@ -63,12 +63,17 @@ const ARP_MAX_STEPS: u32 = 48u;
 // ---------------------------------------------------------------------------
 
 // group 0 of every ARP pass that transforms or unprojects geometry. 96 lanes.
+//
+// prev_view_proj is the matrix that actually produced the history, so it carries the
+// previous frame's jitter. A pass that wants the previous *unjittered* projection
+// rebuilds that offset from the same R1 rule which generated it; the previous frame index
+// is jitter.z - 1u, and the block has no spare lane to store a second matrix.
 struct ArpCamera {
     view: mat4x4<f32>,            // 0..15   world -> view
     proj: mat4x4<f32>,            // 16..31  view -> clip
     view_proj: mat4x4<f32>,       // 32..47   the projected frame, jittered by taa.jitter
     inv_view_proj: mat4x4<f32>,   // 48..63   inverse of the jittered view_proj
-    prev_view_proj: mat4x4<f32>,  // 64..79   the previous frame's unjittered view_proj
+    prev_view_proj: mat4x4<f32>,  // 64..79   the previous frame's view_proj, jitter included
     eye: vec4<f32>,               // 80..83   xyz camera position, w scene radius
     screen: vec4<f32>,            // 84..87   width, height, 1/width, 1/height
     jitter: vec4<f32>,            // 88..91   jitter x, jitter y (texels), frame index, 0
@@ -164,11 +169,15 @@ struct ArpDraw {
     flags: u32,                   // ARP_FLAG_* bits
     node: i32,                    // node id, -1 when the record has none
     representation: u32,          // representation index on that node
-    material: u32,                // row in the material table
+    material: u32,                // row in the material table: renderer's _Draw.material_index
+                                  // (an int). _Draw.material_row is a numpy block, not this.
     prim_base: u32,               // index_base / 3u
     prim_count: u32,              // index_count / 3u
     first_index: u32,             // first index inside the source geometry's own buffer
-    params_row: u32,              // row of this range's DrawParams inside arp_draw_params
+    params_row: u32,              // row of this range's DrawParams inside arp_draw_params, i.e.
+                                  // the enumerate() position in the merged set. _Draw.params_row
+                                  // is the (32,) float32 block itself, so it is copied into
+                                  // arp_draw_params and its index goes here -- not the reverse.
     color_a_data: u32,            // A_DATA_* from common.wgsl, copied so the pass does not re-read it
     spare_0: u32,
     spare_1: u32,
@@ -223,8 +232,10 @@ fn arp_clip(cam: ArpCamera, world: vec3<f32>) -> vec4<f32> {
     return cam.view_proj * vec4<f32>(world, 1.0);
 }
 
-// Screen texel of a world point, or a negative x when the point is behind the
-// camera. Callers test that before they index a texel.
+// Screen texel of a world point. A point behind the camera mirrors through the projection
+// and lands inside the frame anyway, so this alone cannot say the point is visible: test
+// arp_in_front first. The divide guard is there so a point exactly on the eye plane
+// returns a finite, enormous texel coordinate rather than a NaN.
 fn arp_texel(cam: ArpCamera, world: vec3<f32>) -> vec2<f32> {
     let clip = cam.view_proj * vec4<f32>(world, 1.0);
     let inv = select(1.0, 1.0 / clip.w, abs(clip.w) > 1.0e-6);
@@ -232,6 +243,14 @@ fn arp_texel(cam: ArpCamera, world: vec3<f32>) -> vec2<f32> {
         (clip.x * inv * 0.5 + 0.5) * cam.screen.x,
         (0.5 - clip.y * inv * 0.5) * cam.screen.y
     );
+}
+
+// Whether a world point is on the visible side of the projection, which is the test a
+// caller has to make before it trusts arp_texel. View space z is the third component of
+// view * world, and this pipeline projects with a [0, 1] window looking down -z.
+fn arp_in_front(cam: ArpCamera, world: vec3<f32>) -> bool {
+    let clip = cam.view_proj * vec4<f32>(world, 1.0);
+    return clip.w > 1.0e-6;
 }
 
 // The normalised device depth of a world point, which is what a shadow compare
@@ -246,14 +265,33 @@ fn arp_ndc_depth(proj: mat4x4<f32>, view: mat4x4<f32>, world: vec3<f32>) -> f32 
 // A stable, finite hash of a texel and a frame index. Every sampling pattern in
 // ARP starts from this instead of a global RNG, which is what makes a frame
 // reproducible: same camera, same size, same frame index, same picture.
+//
+// Integer mixing, deliberately not the sin-based hash: sin(x * 127.1) * 43758.5453
+// loses most of its entropy at f32 precision past x around 4e4 (measured: 2400 screen
+// texels produced 803 distinct values), and the same expression evaluated in Python
+// double differs from the shader by up to 1.0, so a Python mirror of a sampling
+// pattern could never reproduce a frame. Every operation here is exact in u32, the
+// final value is a 24 bit integer divided by 2^24, which f32 represents exactly, and
+// the whole thing replicates in Python with & 0xffffffff masks.
 fn arp_hash2(x: f32, y: f32) -> f32 {
-    let s = sin(x * 127.1 + y * 311.7) * 43758.5453;
-    return s - floor(s);
+    var h: u32 = bitcast<u32>(x) * 0x27d4eb2fu + bitcast<u32>(y) * 0x9e3779b9u;
+    h = h ^ (h >> 16u);
+    h = h * 0x7feb352du;
+    h = h ^ (h >> 15u);
+    h = h * 0x846ca68bu;
+    h = h ^ (h >> 16u);
+    return f32(h >> 8u) * 5.96046448e-8;
 }
 
 fn arp_hash3(x: f32, y: f32, z: f32) -> f32 {
-    let s = sin(x * 127.1 + y * 311.7 + z * 74.7) * 43758.5453;
-    return s - floor(s);
+    var h: u32 = bitcast<u32>(x) * 0x27d4eb2fu + bitcast<u32>(y) * 0x9e3779b9u
+        + bitcast<u32>(z) * 0x85ebca6bu;
+    h = h ^ (h >> 16u);
+    h = h * 0x7feb352du;
+    h = h ^ (h >> 15u);
+    h = h * 0x846ca68bu;
+    h = h ^ (h >> 16u);
+    return f32(h >> 8u) * 5.96046448e-8;
 }
 
 // R1 (golden ratio) low discrepancy sequence: the per frame rotation both GTAO
