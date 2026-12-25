@@ -26,10 +26,12 @@ seam can keep it.
 
 from __future__ import annotations
 
+import ast
 import inspect
 import os
 import sys
 import unittest
+from functools import lru_cache
 
 import numpy
 
@@ -70,6 +72,61 @@ def _pack(**extra):
     return geometry_module.pack_frame_uniform(
         view, proj, eye,
         channels_module.CHANNEL_CODE[channels_module.DEFAULT_CHANNEL], 1, 0.5, **extra)
+
+
+def _call_arguments(path, function_name):
+    """Positional argument sources of every ``function_name(...)`` call in ``path``.
+
+    A source-level pin, used where the claim is about a call site rather than about a value
+    a device would have to produce.
+    """
+    with open(path, "r", encoding="utf-8") as handle:
+        tree = ast.parse(handle.read(), filename=path)
+    found = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if getattr(node.func, "id", None) != function_name and \
+                getattr(node.func, "attr", None) != function_name:
+            continue
+        found.append([ast.get_source_segment(_source_of(path), arg) or ""
+                      for arg in node.args])
+    return found
+
+
+def _assigned_names(path, prefix, target):
+    """Names of ``prefix*`` functions that assign to ``self.<target>`` or a subscript."""
+    with open(path, "r", encoding="utf-8") as handle:
+        source = handle.read()
+    tree = ast.parse(source, filename=path)
+    hits = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef) or not node.name.startswith(prefix):
+            continue
+        for inner in ast.walk(node):
+            if not isinstance(inner, (ast.Assign, ast.AugAssign)):
+                continue
+            places = list(getattr(inner, "targets", None) or [inner.target])
+            for place in places:
+                if _reaches(place, target):
+                    hits.append(node.name)
+                    break
+    return sorted(set(hits))
+
+
+def _reaches(node, target):
+    """True for ``self.<target>`` and ``self.<target>[...]``."""
+    if isinstance(node, ast.Subscript):
+        return _reaches(node.value, target)
+    if isinstance(node, ast.Attribute) and node.attr == target:
+        return isinstance(node.value, ast.Name) and node.value.id == "self"
+    return False
+
+
+@lru_cache(maxsize=None)
+def _source_of(path):
+    with open(path, "r", encoding="utf-8") as handle:
+        return handle.read()
 
 
 class _Seam(object):
@@ -191,6 +248,76 @@ class ArpLightLaneTest(unittest.TestCase):
             self.assertTrue(note, "the refusal said nothing")
             self.assertIn("light.dir", note, "the refusal did not name the key")
             self.assertNotIn("\n", note, "the refusal is not one line")
+
+
+class ArpProjectionIsolationTest(unittest.TestCase):
+    """SPEC 7.1's iron rule: the sub-pixel jitter is ARP's, never the shipped path's.
+
+    ``tests/test_advrender_abi.py`` already proves ``abi.pack_camera`` jitters the
+    ``view_proj`` it returns and keeps ``prev_view_proj`` true. What is pinned here is the
+    seam half: the renderer hands the unjittered matrices to that call, hands the same
+    unjittered matrices to the frame uniform every shader reads, and writes no camera
+    matrix from inside the ARP branch.
+    """
+
+    def _camera(self):
+        view = numpy.eye(4, dtype=numpy.float32)
+        view[0][3] = 1.0
+        proj = numpy.diag(numpy.array([0.9, 1.5, -1.02, -1.0], dtype=numpy.float32))
+        proj[2][3] = 0.11
+        return {"view": view, "proj": proj, "eye": numpy.array([1.0, 2.0, 3.0],
+                                                               dtype=numpy.float32)}
+
+    def _seam(self, camera):
+        calls = []
+
+        class _Abi(object):
+            def pack_camera(self, *args, **kwargs):
+                calls.append((args, kwargs))
+                return numpy.zeros(96, numpy.float32)
+
+        seam = _Seam(_camera=camera, _arp_modules={"abi": _Abi()},
+                     _arp_prev_view_proj=lambda _camera: None)
+        seam._arp_scene_bounds = lambda: (((-2.0, -1.0, -2.0), (2.0, 3.0, 2.0)), 2.5)
+        return seam, calls
+
+    def test_the_matrices_handed_to_the_camera_block_are_the_camera_s_own(self):
+        camera = self._camera()
+        seam, calls = self._seam(camera)
+        before = {name: camera[name].tobytes() for name in ("view", "proj", "eye")}
+        ViewerRenderer._arp_camera_block(seam, 64, 48, 3, (0.25, -0.125))
+        self.assertEqual(1, len(calls), "the seam never reached the packer")
+        args, _kwargs = calls[0]
+        self.assertEqual(before["view"], numpy.asarray(args[0]).tobytes())
+        self.assertEqual(before["proj"], numpy.asarray(args[1]).tobytes())
+        self.assertEqual(before["eye"], numpy.asarray(args[2]).tobytes())
+        self.assertEqual((0.25, -0.125), tuple(args[6]),
+                         "the jitter was dropped before the packer saw it")
+
+    def test_the_frame_still_carries_the_unjittered_camera_afterwards(self):
+        camera = self._camera()
+        seam, _calls = self._seam(camera)
+        before = {name: camera[name].tobytes() for name in ("view", "proj", "eye")}
+        for frame in range(4):
+            ViewerRenderer._arp_camera_block(seam, 64, 48, frame, (0.25, -0.125))
+        for name in ("view", "proj", "eye"):
+            self.assertEqual(before[name], camera[name].tobytes(),
+                             "%s was rewritten by an ARP frame" % name)
+
+    def test_the_shipped_uniform_is_never_packed_from_a_jittered_matrix(self):
+        """Every ``pack_frame_uniform`` call site reads the camera, not a jittered copy."""
+        sites = _call_arguments(renderer_module.__file__, "pack_frame_uniform")
+        self.assertTrue(sites, "the renderer no longer packs a frame uniform")
+        for texts in sites:
+            for text in texts:
+                self.assertNotIn("jitter", text.lower(),
+                                 "a frame uniform is packed from %s" % text)
+
+    def test_no_arp_method_writes_a_camera_matrix(self):
+        """The branch may read ``self._camera``; the day it writes it, the rule is gone."""
+        writes = _assigned_names(renderer_module.__file__, prefix="_arp", target="_camera")
+        self.assertEqual([], sorted(writes),
+                         "these ARP methods touch the shipped camera: %s" % sorted(writes))
 
 
 class ArpInertSwitchNoteTest(unittest.TestCase):
