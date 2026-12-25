@@ -1,0 +1,330 @@
+"""The two promises the renderer seam makes that no other suite can see (owner: main).
+
+``atreeviewer/render/advrender`` has its own suites, the panel has
+``tests/test_advrender_panel.py`` and the frame order has
+``tests/test_advrender_pipeline.py``. What none of them covers is the pair of claims the
+*renderer* is responsible for, because both live in ``renderer.py`` and both are about the
+shipped path staying untouched:
+
+1. :data:`ARP_LIGHT_KWARGS` routes three ``light.*`` parameters into the reserved lanes
+   36..47 of the frozen 56 lane frame uniform. For that to cost an ARP-off session nothing
+   -- and to cost an ARP-on session that never touched a light slider nothing either -- the
+   ARP defaults must *be* the packer defaults, the derived keyword set must be empty at the
+   defaults, and a non-default light must move only those twelve lanes.
+2. An ARP frame skips pass A, the post resolve and pass B, so three shipped switches lose
+   their effect for the duration. Contract 10.3 says a switch that does nothing has to say
+   why, so ``_arp_frame_notes_for`` owes one ASCII sentence per inert switch, in a fixed
+   order, and ``_arp_note_lane`` decides when that list is allowed to be read at all.
+
+Both methods read a handful of attributes, so the cases call them unbound on a stand-in
+instead of through ``_spied_renderer``: the real production code runs either way, and this
+file stays device free, which keeps it in the default tier of ``tests/selftest.py`` rather
+than behind ``--full``. The byte identity itself stays owned by
+``tests/test_render_msaa.py`` and ``tools/pixel_baseline``; what is pinned here is why the
+seam can keep it.
+"""
+
+from __future__ import annotations
+
+import inspect
+import os
+import sys
+import unittest
+
+import numpy
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.dirname(_HERE)
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from atreeviewer.render import channels as channels_module  # noqa: E402
+from atreeviewer.render import geometry as geometry_module  # noqa: E402
+from atreeviewer.render import renderer as renderer_module  # noqa: E402
+from atreeviewer.render.advrender import params as arp_params  # noqa: E402
+
+ViewerRenderer = renderer_module.ViewerRenderer
+
+#: The first two lanes of the frame uniform the light occupies, and the lane right after
+#: it, taken from the packer's own signature instead of a number so a layout edit here has
+#: to be a layout edit there.
+LIGHT_KWARGS = ("light_dir", "light_color", "ambient")
+
+
+def _packer_defaults():
+    """``{keyword -> default}`` for the three lanes ``pack_frame_uniform`` reserves."""
+    signature = inspect.signature(geometry_module.pack_frame_uniform)
+    return {name: signature.parameters[name].default for name in LIGHT_KWARGS}
+
+
+def _matrices():
+    """A view, a projection and an eye position that need no camera maths."""
+    view = numpy.eye(4, dtype=numpy.float32)
+    proj = numpy.diag(numpy.array([0.8, 1.4, -1.0, -1.0], dtype=numpy.float32))
+    eye = numpy.array([1.0, 2.0, 3.0], dtype=numpy.float32)
+    return view, proj, eye
+
+
+def _pack(**extra):
+    view, proj, eye = _matrices()
+    return geometry_module.pack_frame_uniform(
+        view, proj, eye,
+        channels_module.CHANNEL_CODE[channels_module.DEFAULT_CHANNEL], 1, 0.5, **extra)
+
+
+class _Seam(object):
+    """Just enough renderer for the two methods under test.
+
+    Every attribute here is one ``_arp_frame_notes_for`` or ``_apply_arp_light`` reads; the
+    values are the shipped defaults, so a case has to go out of its way to make a note
+    appear and an assertion that a note is absent means something.
+    """
+
+    def __init__(self, **overrides):
+        self._channel = channels_module.DEFAULT_CHANNEL
+        self._debug_layers = {name: False for name in channels_module.DEBUG_LAYER_NAMES}
+        self._selection_highlight_enabled = False
+        self._voxel_backend = "hardware"
+        self._arp = None
+        self._arp_light = {}
+        self._arp_enabled = False
+        self._arp_seen = False
+        self._arp_frame_notes = []
+        self._arp_error = ""
+        for name, value in overrides.items():
+            setattr(self, name, value)
+
+
+class ArpLightLaneTest(unittest.TestCase):
+    """Lanes 36..47: routed by ARP, unread by the shaders, unchanged when ARP is silent."""
+
+    def test_the_routed_keys_are_the_vector_light_parameters(self):
+        """``light.intensity`` has no lane and must not be pretend-routed into one."""
+        vectors = tuple(name for name in arp_params.names(arp_params.GROUP_LIGHT)
+                        if arp_params.spec(name).is_vector())
+        self.assertEqual(set(vectors), set(renderer_module.ARP_LIGHT_KWARGS),
+                         "the routing table and the parameter table disagree")
+        self.assertEqual(len(vectors), len(renderer_module.ARP_LIGHT_KWARGS))
+        for argument in renderer_module.ARP_LIGHT_KWARGS.values():
+            self.assertIn(argument, LIGHT_KWARGS,
+                          "%s is not a frame uniform keyword" % argument)
+
+    def test_the_arp_light_defaults_are_the_packer_defaults(self):
+        """The byte identity rests on this equality and nothing else generates it.
+
+        If a future edit moves an ARP light default away from the packer default, then an
+        ARP frame that never touched a slider would claim the lane on the next change and
+        the two paths would disagree about what "no opinion" is.
+        """
+        defaults = _packer_defaults()
+        for key, argument in renderer_module.ARP_LIGHT_KWARGS.items():
+            self.assertEqual(tuple(float(part) for part in arp_params.default(key)),
+                             tuple(float(part) for part in defaults[argument]),
+                             "%s and the packer default for %s differ" % (key, argument))
+
+    def test_a_state_at_the_defaults_claims_no_lane(self):
+        seam = _Seam()
+        ViewerRenderer._apply_arp_light(seam, arp_params.defaults(), arp_params)
+        self.assertEqual({}, seam._arp_light)
+        self.assertEqual({}, ViewerRenderer._arp_light_kwargs(seam))
+        numpy.testing.assert_array_equal(_pack(), _pack(**seam._arp_light))
+
+    def test_a_state_without_the_light_keys_claims_no_lane(self):
+        """``normalize`` can hand the seam a partial dict; an absent key is not a zero."""
+        seam = _Seam()
+        ViewerRenderer._apply_arp_light(seam, {"shadow.resolution": 1024}, arp_params)
+        self.assertEqual({}, seam._arp_light)
+
+    def test_a_light_set_back_to_its_default_releases_the_lane(self):
+        seam = _Seam()
+        moved = dict(arp_params.defaults())
+        moved["light.dir"] = (1.0, 0.0, 0.0)
+        ViewerRenderer._apply_arp_light(seam, moved, arp_params)
+        self.assertEqual(("light_dir",), tuple(sorted(seam._arp_light)))
+        ViewerRenderer._apply_arp_light(seam, arp_params.defaults(), arp_params)
+        self.assertEqual({}, seam._arp_light,
+                         "the lane stayed claimed after the value went home")
+
+    def test_a_non_default_light_moves_only_lanes_36_to_47(self):
+        seam = _Seam()
+        state = dict(arp_params.defaults())
+        state["light.dir"] = (0.0, 1.0, 0.0)
+        state["light.color"] = (1.0, 0.5, 0.25)
+        state["light.ambient"] = (0.1, 0.2, 0.3)
+        ViewerRenderer._apply_arp_light(seam, state, arp_params)
+        self.assertEqual(3, len(seam._arp_light))
+        quiet = _pack()
+        lit = _pack(**seam._arp_light)
+        self.assertEqual(quiet.shape, lit.shape)
+        outside = numpy.concatenate((quiet[0:36], quiet[48:]))
+        self.assertTrue(numpy.array_equal(outside,
+                                          numpy.concatenate((lit[0:36], lit[48:]))),
+                        "lanes outside 36..47 moved: %r" % (lit - quiet,))
+        self.assertFalse(numpy.array_equal(quiet[36:48], lit[36:48]),
+                         "the light reached no lane at all")
+
+    def test_the_packer_normalizes_and_the_seam_does_not_care(self):
+        """A same-direction, different-magnitude ``light.dir`` claims a lane it cannot move.
+
+        Worth a case of its own: "the lane is claimed" is not "the pixels changed", and the
+        shading that would read these lanes does not exist in the shipped path.
+        """
+        seam = _Seam()
+        state = dict(arp_params.defaults())
+        state["light.dir"] = tuple(2.0 * part for part in arp_params.default("light.dir"))
+        ViewerRenderer._apply_arp_light(seam, state, arp_params)
+        self.assertEqual(["light_dir"], sorted(seam._arp_light))
+        numpy.testing.assert_array_equal(_pack(), _pack(**seam._arp_light))
+
+    def test_a_light_that_is_not_three_numbers_is_refused_by_name(self):
+        for value in ((1.0, 2.0), (1.0, 2.0, 3.0, 4.0), 1.0, ("a", "b", "c"), None):
+            seam = _Seam()
+            state = dict(arp_params.defaults())
+            state["light.dir"] = value
+            if value is None:
+                ViewerRenderer._apply_arp_light(seam, state, arp_params)
+                self.assertEqual({}, seam._arp_light, "an absent value was not skipped")
+                continue
+            with self.assertRaises(ValueError, msg="accepted %r" % (value,)) as caught:
+                ViewerRenderer._apply_arp_light(seam, state, arp_params)
+            note = renderer_module.sanitize(str(caught.exception))
+            self.assertTrue(note, "the refusal said nothing")
+            self.assertIn("light.dir", note, "the refusal did not name the key")
+            self.assertNotIn("\n", note, "the refusal is not one line")
+
+
+class ArpInertSwitchNoteTest(unittest.TestCase):
+    """Every shipped switch an ARP frame strands has to introduce itself."""
+
+    def _notes(self, **overrides):
+        return ViewerRenderer._arp_frame_notes_for(_Seam(**overrides))
+
+    def test_a_frame_with_nothing_inert_to_say_says_nothing(self):
+        self.assertEqual([], self._notes())
+
+    def test_a_channel_selection_says_which_pass_would_have_read_it(self):
+        notes = self._notes(_channel=channels_module.WORLD_NORMAL)
+        self.assertEqual(1, len(notes), notes)
+        self.assertIn(channels_module.WORLD_NORMAL, notes[0])
+        self.assertIn("not applied", notes[0])
+        self.assertIn("pass A", notes[0], "the note does not say why the channel is inert")
+        self.assertEqual(renderer_module.sanitize(notes[0]), notes[0])
+
+    def test_an_overlay_layer_is_named_and_the_resolve_is_blamed(self):
+        seam_layers = {name: False for name in channels_module.DEBUG_LAYER_NAMES}
+        seam_layers["mip_label"] = True
+        seam_layers["bvh_box"] = True
+        notes = self._notes(_debug_layers=seam_layers)
+        self.assertEqual(1, len(notes), notes)
+        self.assertIn("mip_label", notes[0])
+        self.assertIn("bvh_box", notes[0])
+        self.assertLess(notes[0].index("bvh_box"), notes[0].index("mip_label"),
+                        "the layers are not listed in a stable order: %s" % notes[0])
+        self.assertIn("post resolve", notes[0])
+
+    def test_the_selection_highlight_gets_a_sentence_of_its_own(self):
+        notes = self._notes(_selection_highlight_enabled=True)
+        self.assertEqual(1, len(notes), notes)
+        self.assertIn("selection highlight", notes[0])
+
+    def test_a_compute_voxel_backend_is_reported_as_not_deciding_the_frame(self):
+        notes = self._notes(_voxel_backend="compute")
+        self.assertEqual(1, len(notes), notes)
+        self.assertIn("voxel", notes[0])
+
+    def test_three_inert_switches_produce_three_sentences_not_one(self):
+        layers = {name: True for name in channels_module.DEBUG_LAYER_NAMES}
+        notes = self._notes(_channel=channels_module.WORLD_NORMAL, _debug_layers=layers,
+                            _selection_highlight_enabled=True, _voxel_backend="compute")
+        self.assertEqual(4, len(notes), notes)
+        self.assertEqual(4, len(set(notes)), "two switches collapsed into one sentence")
+
+    def test_the_stage_notes_come_after_the_inert_switch_sentences(self):
+        class _Stages(object):
+            def notes(self):
+                return ["the shadow map was never built"]
+
+        notes = self._notes(_channel=channels_module.WORLD_NORMAL, _arp=_Stages())
+        self.assertEqual(2, len(notes), notes)
+        self.assertIn("channel", notes[0])
+        self.assertIn("shadow map", notes[1])
+
+    def test_a_stage_note_is_forwarded_once_and_an_empty_one_is_dropped(self):
+        class _Stages(object):
+            def notes(self):
+                return ["first", "first", "", "   ", "second"]
+
+        notes = self._notes(_arp=_Stages())
+        self.assertEqual(["first", "second"], notes, notes)
+
+    def test_a_stage_note_that_is_not_ascii_is_sanitized_not_lost(self):
+        class _Stages(object):
+            def notes(self):
+                return ["chain \u2502 failed \u2014 see line 12"]
+
+        notes = self._notes(_arp=_Stages())
+        self.assertEqual(1, len(notes), notes)
+        self.assertTrue(notes[0].isascii(), notes[0])
+        self.assertIn("failed", notes[0])
+
+    def test_a_stage_that_raises_about_its_notes_is_reported_not_raised(self):
+        class _Stages(object):
+            def notes(self):
+                raise RuntimeError("no notes for you")
+
+        notes = self._notes(_arp=_Stages())
+        self.assertEqual(1, len(notes), notes)
+        self.assertIn("unavailable", notes[0])
+        self.assertIn("no notes for you", notes[0])
+        self.assertTrue(notes[0].isascii())
+
+    def test_a_stage_that_is_not_built_yet_costs_no_note(self):
+        """An absent ``notes`` door is not itself a fault; the frame report says why."""
+        class _NoDoor(object):
+            pass
+
+        self.assertEqual([], self._notes(_arp=_NoDoor()))
+
+
+class ArpNoteLaneTest(unittest.TestCase):
+    """``fidelity_notes()["arp"]``: absent, empty and full are three different answers."""
+
+    def test_the_lane_is_absent_until_arp_has_been_asked_to_draw(self):
+        self.assertIsNone(ViewerRenderer._arp_note_lane(_Seam()))
+
+    def test_a_session_that_turned_arp_off_reports_an_empty_lane(self):
+        """ARP ran, ARP stopped: the lane stays so "no notes" is a claim, not a silence."""
+        seam = _Seam(_arp_enabled=False, _arp_seen=True)
+        self.assertEqual([], ViewerRenderer._arp_note_lane(seam))
+
+    def test_a_live_arp_session_reports_this_frames_notes(self):
+        seam = _Seam(_arp_enabled=True, _arp_seen=True, _channel=channels_module.WORLD_NORMAL,
+                     _arp_frame_notes=["carried from the frame"])
+        self.assertEqual(["carried from the frame"], ViewerRenderer._arp_note_lane(seam))
+
+    def test_the_lane_is_a_copy(self):
+        seam = _Seam(_arp_enabled=True, _channel=channels_module.WORLD_NORMAL,
+                     _arp_frame_notes=["one"])
+        lane = ViewerRenderer._arp_note_lane(seam)
+        lane.append("mutated")
+        self.assertEqual(["one"], seam._arp_frame_notes)
+
+    def test_an_unavailable_pipeline_leaves_the_honest_sentence(self):
+        """The branch in ``_render`` that hands the frame to the shipped path.
+
+        The text is what the status bar and ``arp`` print, so it is pinned here rather
+        than left to a device case nobody runs on a machine with no GPU.
+        """
+        seam = _Seam(_arp_enabled=True, _arp_error="no advrender package",
+                     _arp_frame_notes=[])
+        seam._arp_frame_notes.append(
+            "arp is on but unavailable (%s), so the shipped path drew this frame"
+            % (seam._arp_error or "no arp pipeline was built"))
+        notes = ViewerRenderer._arp_note_lane(seam)
+        self.assertEqual(1, len(notes), notes)
+        self.assertIn("no advrender package", notes[0])
+        self.assertIn("shipped path", notes[0])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
