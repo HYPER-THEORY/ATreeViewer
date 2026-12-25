@@ -1,4 +1,4 @@
-"""The two promises the renderer seam makes that no other suite can see (owner: main).
+"""What the renderer seam promises and no other suite can see (owner: main).
 
 ``atreeviewer/render/advrender`` has its own suites, the panel has
 ``tests/test_advrender_panel.py`` and the frame order has
@@ -15,6 +15,12 @@ shipped path staying untouched:
    their effect for the duration. Contract 10.3 says a switch that does nothing has to say
    why, so ``_arp_frame_notes_for`` owes one ASCII sentence per inert switch, in a fixed
    order, and ``_arp_note_lane`` decides when that list is allowed to be read at all.
+3. The sub-pixel jitter belongs to ARP alone: the seam hands the packer the camera's own
+   matrices, writes no camera matrix from inside the branch, and never packs a shipped frame
+   uniform from a jittered expression (SPEC 7.1's iron rule).
+4. A picture that accumulates cannot be downloaded half accumulated, so ``read_pixels``
+   draws the frames still owed before it keys its memo -- and spends nothing at all on that
+   wait while ARP is off.
 
 Both methods read a handful of attributes, so the cases call them unbound on a stand-in
 instead of through ``_spied_renderer``: the real production code runs either way, and this
@@ -72,6 +78,19 @@ def _pack(**extra):
     return geometry_module.pack_frame_uniform(
         view, proj, eye,
         channels_module.CHANNEL_CODE[channels_module.DEFAULT_CHANNEL], 1, 0.5, **extra)
+
+
+def _defining_functions(path, method_name):
+    """Names of the functions that call ``self.<method_name>()`` anywhere in ``path``."""
+    tree = ast.parse(_source_of(path), filename=path)
+    hits = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        for call in ast.walk(node):
+            if isinstance(call, ast.Call) and getattr(call.func, "attr", None) == method_name:
+                hits.append(node.name)
+    return hits
 
 
 def _call_arguments(path, function_name):
@@ -318,6 +337,76 @@ class ArpProjectionIsolationTest(unittest.TestCase):
         writes = _assigned_names(renderer_module.__file__, prefix="_arp", target="_camera")
         self.assertEqual([], sorted(writes),
                          "these ARP methods touch the shipped camera: %s" % sorted(writes))
+
+
+class ArpReadbackConvergenceTest(unittest.TestCase):
+    """An offscreen read has no pump, so the frames the picture still wants are drawn here.
+
+    ``read_pixels`` calls :meth:`ViewerRenderer._arp_converge` before it keys its memo. The
+    promise is three-sided: an ARP-off read must not spend a single frame, an ARP-on read
+    must not return a half accumulated picture, and a read must not spin forever on a
+    pipeline that keeps asking.
+    """
+
+    def _seam(self, needed, arp_on=True, advances=True, target=6):
+        draws = []
+
+        seam = _Seam(_arp_enabled=arp_on, _disposed=False, _frames=0,
+                     _arp_convergence_target=target, _color_view=object(),
+                     _width=64, _height=48)
+        seam._draws = draws
+
+        def _render(_view, _width, _height):
+            draws.append(1)
+            if advances:
+                seam._frames += 1
+            return 0.0
+
+        def _needed():
+            """The pipeline's answer, one reply at a time, last one sticky."""
+            if not arp_on:
+                return 0
+            return needed.pop(0) if len(needed) > 1 else needed[0]
+
+        seam._render = _render
+        seam.convergence_frames_needed = _needed
+        seam.arp_convergence_budget = lambda: ViewerRenderer.arp_convergence_budget(seam)
+        return seam, draws, needed
+
+    def test_a_read_that_is_not_arp_does_not_wait_for_anything(self):
+        seam, draws, _needed = self._seam([5], arp_on=False)
+        self.assertEqual(0, ViewerRenderer._arp_converge(seam))
+        self.assertEqual([], draws, "an ARP-off readback drew frames it was never asked for")
+        self.assertEqual(0, seam._frames)
+
+    def test_the_read_draws_exactly_the_frames_the_pipeline_still_wants(self):
+        seam, draws, needed = self._seam([3, 2, 1, 0, 0])
+        self.assertEqual(3, ViewerRenderer._arp_converge(seam))
+        self.assertEqual(3, len(draws), draws)
+        self.assertEqual(3, seam._frames, "the frames were drawn but not counted")
+
+    def test_a_frame_that_refuses_to_draw_ends_the_wait_rather_than_looping(self):
+        """``_render`` can decline (a failing pass, a disposed target); the loop must notice."""
+        seam, draws, _needed = self._seam([9, 9, 9], advances=False)
+        self.assertEqual(1, ViewerRenderer._arp_converge(seam))
+        self.assertEqual(1, len(draws), draws)
+
+    def test_the_budget_bounds_the_wait_even_when_the_pipeline_never_settles(self):
+        seam, draws, _needed = self._seam([99])
+        want = ViewerRenderer.arp_convergence_budget(seam)
+        self.assertEqual(want, ViewerRenderer._arp_converge(seam))
+        self.assertEqual(want, len(draws), draws)
+        self.assertEqual(want, seam._arp_convergence_target + 4)
+        self.assertEqual(want, len(draws), draws)
+        self.assertEqual(2, ViewerRenderer._arp_converge(seam, limit=2),
+                         "an explicit limit was ignored")
+        self.assertEqual(want + 2, len(draws), "the limit did not bound the second wait")
+
+    def test_only_the_readback_path_waits(self):
+        """A second call site would draw the same frames twice per screenshot."""
+        sites = _defining_functions(renderer_module.__file__, "_arp_converge")
+        self.assertEqual(["read_pixels"], sorted(set(sites)),
+                         "the convergence wait is reached from %s" % sorted(set(sites)))
 
 
 class ArpInertSwitchNoteTest(unittest.TestCase):
