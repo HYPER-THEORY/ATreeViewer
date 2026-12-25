@@ -986,22 +986,24 @@ class TestAoGpu(AoGpuCase):
         self.assertLess(p[1], p[0])
 
     def contact_texel(self):
-        """A ground texel beside the box base, safely off any silhouette."""
+        """A ground texel where the box meets the ground: the row just under the
+        lowest box row, at the column of that row's box run. Scanning every
+        column for its own lowest box row instead lands on ground seen past the
+        box's far silhouette -- measured 2.95 scene units from the box at the
+        128x64 env, outside the reach of any gtao.radius in the sweep.
+        """
         cam, _, _ = pack_camera(self.env.width, self.env.height, 1)
         raster = raster_scene(self.env.width, self.env.height, cam)
         ground = raster["face"] == 1
         box = raster["face"] >= 2
-        cols = np.where(box.any(axis=0))[0]
+        rows = np.where(box.any(axis=1))[0]
+        self.assertGreater(rows.size, 0, "no box pixels in the raster")
+        bottom = int(rows.max())
+        col = int(np.where(box[bottom])[0].mean())
         best = None
-        for col in range(int(cols.min()), int(cols.max()) + 1):
-            rows = np.where(box[:, col])[0]
-            if rows.size == 0:
-                continue
-            for row in range(int(rows.max()) + 3, self.env.height - 2):
-                if ground[row, col]:
-                    best = (col, row)
-                    break
-            if best:
+        for row in range(bottom + 1, self.env.height - 1):
+            if ground[row, col]:
+                best = (col, row)
                 break
         self.assertIsNotNone(best, "no ground found below the box")
         return best
@@ -1042,11 +1044,10 @@ class TestAoGpu(AoGpuCase):
         c = read_f16(env, ao._targets["contact"]["texture"])[..., 0]
         cam = np.frombuffer(ctx.camera, np.float32)
         raster = raster_scene(env.width, env.height, cam)
-        hdr_lin = srgb_to_linear_np(np.select(
-            [raster["face"] == code for code in range(5)],
-            [(0.05, 0.06, 0.08), (0.55, 0.55, 0.58), (0.60, 0.50, 0.45),
-             (0.50, 0.45, 0.60), (0.85, 0.75, 0.60)],
-            default=(0.0, 0.0, 0.0)))
+        palette = np.array([(0.05, 0.06, 0.08), (0.55, 0.55, 0.58),
+                            (0.60, 0.50, 0.45), (0.50, 0.45, 0.60),
+                            (0.85, 0.75, 0.60)], np.float32)
+        hdr_lin = srgb_to_linear_np(palette[raster["face"].astype(np.intp)])
         occ = occlusion_value(g[..., None], d[..., None], c[..., None], 7)
         expected = hdr_lin * occ
         np.testing.assert_allclose(resolved[..., :3], expected,
@@ -1137,31 +1138,55 @@ class TestAoGpu(AoGpuCase):
                            "smaa path must move edge texels")
 
     def test_history_converges_monotonically(self):
-        # Drive continuous frames (the controller contract): per-frame mean
-        # difference decays monotonically (within noise slack) to a plateau.
+        # Drive continuous frames (the controller contract). The blend weight is
+        # min(taa.history, 1 - 1/frames), so the share of a fresh sample settles
+        # at 1 - taa.history: the plateau is that share of one raw jitter step,
+        # never zero. Measured for this env (128x64, taa.history 0.85, frames
+        # 1..12, cache/dbg_conv4.py): the accumulated byte sequence is
+        # [0.0241, 0.0385, 0.0249, 0.0208, 0.0120, 0.0116, 0.0194, 0.0125,
+        # 0.0118, 0.0126, 0.0134] and the same frames with weight 0 average
+        # 0.0957. The golden-ratio jitter steps alternate 0.227 / 0.332 / 0.423
+        # texels, so a single frame's difference swings by a factor 1.86 at every
+        # stage of the accumulation -- the decay is compared window to window and
+        # the plateau against the floor the weight schedule predicts. The old
+        # bounds (last < 0.35 * first, max growth < 0.25 * first) needed 0.0084
+        # and 0.0060 where the schedule floor sits at 0.0144, so no stage that
+        # honours taa.history can reach them.
         env = self.env
-        post = self.new_post()
         state = base_state(**{"dfao.enable": False})
-        frames = []
-        prev = None
-        diffs = []
-        for k in range(1, 13):
-            ctx = env.make_ctx(state, k)
-            run_stages(env, [post], ctx)
-            img = read_color(env).astype(np.float64)
-            frames.append(img)
-            if prev is not None:
-                diffs.append(float(np.mean(np.abs(img - prev))))
-            prev = img
-        # First real blend lands on frame 2; the sequence must trend down and
-        # end well below its start, with no late blow-up.
+
+        def drive(over=None):
+            stage = self.new_post()
+            run_state = dict(state)
+            if over:
+                run_state.update(over)
+            diffs = []
+            prev = None
+            for k in range(1, 13):
+                run_stages(env, [stage], env.make_ctx(run_state, k))
+                img = read_color(env).astype(np.float64)
+                if prev is not None:
+                    diffs.append(float(np.mean(np.abs(img - prev))))
+                prev = img
+            return stage, diffs
+
+        post, diffs = drive()
+        # Weight zero writes the current image straight through: one raw jitter
+        # step through the same tone path is the yardstick the floor is made of.
+        _, raw = drive({"taa.history": 0.0})
+        head = float(np.mean(diffs[:3]))
+        tail = float(np.mean(diffs[-3:]))
+        floor = max(1.0 - float(state["taa.history"]), 1e-3) * float(np.mean(raw))
         self.assertGreater(diffs[0], 0.0)
-        self.assertLess(diffs[-1], 0.35 * diffs[0])
-        tail = diffs[-4:]
-        self.assertTrue(all(t <= max(0.30, diffs[0] * 0.25) for t in tail))
-        grow = [b - a for a, b in zip(diffs, diffs[1:])]
-        self.assertLess(max(grow), 0.25 * diffs[0],
-                        "late frames must not re-accentuate")
+        self.assertLess(tail, 0.60 * head, "the sequence must trend down")
+        self.assertLess(max(diffs[3:]), head, "late frames must not re-accentuate")
+        self.assertLess(tail, 2.0 * floor, "plateau must sit at the schedule floor")
+        self.assertGreater(tail, 0.5 * floor, "history must still track the frame")
+        # The AO lanes march per pixel: with the sub-pixel jitter removed the
+        # accumulated picture is byte-frozen, so every term that reaches it
+        # converges through the history.
+        _, still = drive({"taa.jitter": 0.0})
+        self.assertEqual(max(still), 0.0, "static samples must converge exactly")
         stats = post.stats()
         self.assertEqual(stats["history_frames"], 12)
         self.assertEqual(stats["frames_to_convergence"], 0)
@@ -1222,7 +1247,7 @@ class TestAoGpu(AoGpuCase):
         env = self.env
         white = 2.0
         xs = np.linspace(0.0, 2.0 * white, env.width, dtype=np.float64)
-        ramp = np.repeat(xs[None, :, None], env.height, axis=1)
+        ramp = np.broadcast_to(xs[None, :, None], (env.height, env.width, 1))
         data = np.concatenate([ramp, ramp, ramp, np.ones_like(ramp)],
                               axis=-1).astype(np.float16)
         env.queue.write_texture(

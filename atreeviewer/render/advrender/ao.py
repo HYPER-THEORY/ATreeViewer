@@ -490,11 +490,14 @@ class AoStage:
         self.outputs_ready = True
         for key, attr in (("gtao", "ao_gtao_view"), ("dfao", "ao_dfao_view"),
                           ("contact", "ao_contact_view")):
-            if key in self.lane_views:
-                try:
-                    setattr(targets, attr, self.lane_views[key])
-                except Exception:  # noqa: BLE001 (dev6 may hand a frozen holder)
-                    pass
+            # Every lane is republished each frame, including as None: a holder
+            # survives across frames, so leaving an old view behind would let the
+            # composite read an AO texture this frame never wrote (and, once the
+            # lane texture is rebuilt at a new size, a destroyed view).
+            try:
+                setattr(targets, attr, self.lane_views.get(key))
+            except Exception:  # noqa: BLE001 (dev6 may hand a frozen holder)
+                pass
         self._frames += 1
 
     def _march_inputs(self, targets):

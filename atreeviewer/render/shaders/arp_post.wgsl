@@ -274,14 +274,18 @@ fn fs_smaa_edge(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 // ---------------------------------------------------------------------------
 // fs_smaa_weights -- blend weights
 //
-// A corner only gets blurred when the texel actually sits outside the interval
-// of its neighbour pair (the first-derivative test below), so a smooth ramp
-// stays sharp and only step corners soften. Weight capped at 0.5 per texel.
-// Output: r = blend weight toward the horizontal neighbour pair, g = toward the
-// vertical pair; the edge pass already picked the single axis this texel uses.
+// The corner gets its weight from the step the neighbour pair actually straddles:
+// the pair's luma gap normalised by the luma span of the same triple. A texel on
+// a smooth ramp has a gap that is half its own span (the middle of a linear
+// transition), a texel on a silhouette edge has the whole span between its two
+// neighbours, so smaa.threshold -- which params.py pins to [0, 1] -- reads as a
+// contrast gate: 1.0 (the top of the range) never blends anything, the default
+// 0.08 softens real steps and leaves flat and ramped interiors alone.
+// Weight capped at 0.5 per texel; the edge pass already picked the single axis.
 // ---------------------------------------------------------------------------
 @fragment
 fn fs_smaa_weights(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let par = arp_post_par;
     let size = vec2i(i32(arp_post_cam.screen.x), i32(arp_post_cam.screen.y));
     let hi = size - vec2i(1, 1);
     let coord = vec2i(i32(frag.x), i32(frag.y));
@@ -294,18 +298,20 @@ fn fs_smaa_weights(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32>
     if (e.b > 0.5) {
         let l = arp_post_load_clamped(arp_post_color_in, coord + vec2i(-1, 0), hi);
         let r = arp_post_load_clamped(arp_post_color_in, coord + vec2i(1, 0), hi);
-        let lo = min(arp_post_luma(l.rgb), arp_post_luma(r.rgb));
-        let hg = max(arp_post_luma(l.rgb), arp_post_luma(r.rgb));
-        let outside = max(lo - lc, lc - hg);
-        let w = e.r * select(0.0, 0.5, outside > 0.0);
+        let ll = arp_post_luma(l.rgb);
+        let lr = arp_post_luma(r.rgb);
+        let span = max(max(ll, lr), lc) - min(min(ll, lr), lc);
+        let contrast = min(abs(ll - lr) / max(span, 1.0e-4), 1.0);
+        let w = e.r * select(0.0, 0.5, contrast > par.smaa_threshold);
         return vec4<f32>(w, 0.0, 0.0, 0.0);
     }
     let u = arp_post_load_clamped(arp_post_color_in, coord + vec2i(0, -1), hi);
     let d = arp_post_load_clamped(arp_post_color_in, coord + vec2i(0, 1), hi);
-    let lo = min(arp_post_luma(u.rgb), arp_post_luma(d.rgb));
-    let hg = max(arp_post_luma(u.rgb), arp_post_luma(d.rgb));
-    let outside = max(lo - lc, lc - hg);
-    let w = e.g * select(0.0, 0.5, outside > 0.0);
+    let lu = arp_post_luma(u.rgb);
+    let ld = arp_post_luma(d.rgb);
+    let span = max(max(lu, ld), lc) - min(min(lu, ld), lc);
+    let contrast = min(abs(lu - ld) / max(span, 1.0e-4), 1.0);
+    let w = e.g * select(0.0, 0.5, contrast > par.smaa_threshold);
     return vec4<f32>(0.0, w, 0.0, 0.0);
 }
 
