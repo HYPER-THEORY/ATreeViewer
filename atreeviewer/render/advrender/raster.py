@@ -1,0 +1,1256 @@
+"""Raster stages of the experimental Advanced Render Pipeline (owner dev3).
+
+Three stages, one per WGSL entry file this role owns, in SPEC 5's order:
+
+* ``ArpVisibilityStage`` -- ``shaders/arp_mesh.wgsl``, SPEC 5 step 3. A depth tested
+  raster over dev2's merged draw set writes the rgba32uint id buffer and the
+  depth32float plane. No colour and no attribute leaves this pass: the packed id is the
+  only thing the shading pass needs in order to find the surface again.
+* ``ArpGroundStage`` -- ``shaders/arp_ground.wgsl``, the analytic floor SPEC 5 step 5
+  counts as part of shading. A second pass over the same two attachments claims the
+  texels the plane covers and writes the plane's own depth with them, so every later
+  pass reads one consistent G-buffer.
+* ``ArpShadeStage`` -- ``shaders/arp_shade.wgsl``, SPEC 5 step 5. One pass over the
+  rgba16float HDR target, one scissored full-screen call per draw plus one for the
+  ground, each resolving its texels' ids back to a triangle and lighting it.
+
+What this module does NOT own:
+
+* the attachments. ``ArpTargets`` is dev6's (SPEC 6.1); this file only takes views off
+  it, so an ARP pass never allocates a texture the context does not list.
+* the draw buffers. ``ArpDrawSet`` is dev2's (SPEC 6.5); its table, params, index and
+  vertex buffers are read here and never written.
+* the frame and material bind groups. SPEC 4 binds the shading pass to the shipped
+  ``renderer._frame_group`` and to each draw's ``MaterialLibrary`` group, so
+  ``shade_fragment`` and ``material_eval`` run on the same bytes the forward path uses.
+
+Contracts this module keeps:
+
+* Nothing here runs while the pipeline is off, and nothing it builds reaches the shipped
+  path: these three stages are the only writers of the ARP visibility, depth and HDR
+  targets, ARP is single sample (SPEC 5.2), and no MSAA attachment is touched, so the one
+  ``device.msaa_sample_count`` probe stays the only answer to "does this device take 4x".
+* No ``atreeviewer.core`` import (``render/__init__.py`` forbids a runtime dependency on
+  core) and no ``ui``. Error text is sanitised locally by ``_one_line``, which produces
+  the same single ASCII line ``core.errors.single_line_ascii`` would.
+* Group 0 is the ARP lane table (SPEC 14): b0 camera, b1 params, b2 shadow, b3 HiZ,
+  b4 the draw table, b5 this pass's scratch. Each pipeline declares only the lanes it
+  actually binds, and the scratch lane is a ``vec4<u32>`` reached through a dynamic
+  offset, so one group serves every draw of the frame: ``SCRATCH_STRIDE`` bytes per lane
+  because a uniform dynamic offset must be a multiple of
+  ``min_uniform_buffer_offset_alignment``, which the WebGPU limit table guarantees to be
+  at least 256 on every backend.
+* Three refusals of this wgpu-native build are coded around rather than rediscovered. A
+  dynamic binding written ``{"buffer": buf}`` binds the whole buffer and the device then
+  allows no offset at all ("the maximum the binding can be offset is 0 bytes"), so the
+  scratch binding carries an explicit ``size``. A group whose layout declared no dynamic
+  offset rejects an offset list ("expects 0 dynamic offset, however 1 dynamic offset were
+  provided"), which is why the ground stage -- one lane, static binding -- passes none.
+  And the render pass method is ``set_scissor_rect``; there is no ``set_scissor``.
+* A stage that fails does not take the frame with it: the failure is recorded, the stage
+  marks itself down, and ``pipeline.py`` gets one exception message it can turn into a
+  fidelity note (SPEC 6.2). Staying down until ``reset`` is what stops a broken pass from
+  being retried on every frame of an idle viewer.
+* Every number ``stats`` reports is CPU time. There is no timestamp query in this
+  repository, so a wall clock around ``encode`` is all there is, and the key says so.
+"""
+
+from __future__ import annotations
+
+import struct
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import wgpu
+
+from ..geometry import FRAME_UNIFORM_SIZE, MATERIAL_SIZE
+from .params import ARPPARAMS_SIZE, GROUND_PLANE_ID, default as arp_default
+
+__all__ = [
+    "ArpRasterError",
+    "ArpVisibilityStage",
+    "ArpGroundStage",
+    "ArpShadeStage",
+    "STAGE_CLASSES",
+    "VISIBILITY_FORMAT",
+    "DEPTH_FORMAT",
+    "HDR_FORMAT",
+    "VISIBILITY_CLEAR",
+    "HDR_CLEAR",
+    "DEPTH_CLEAR",
+    "CAMERA_BYTES",
+    "PARAMS_BYTES",
+    "SHADOW_BYTES",
+    "SCRATCH_BYTES",
+    "SCRATCH_STRIDE",
+]
+
+#: SPEC 5.1. rgba32uint carries vec4u(draw id, primitive id, node id, coverage) and is
+#: the only colour attachment the visibility raster has. A miss stays distinguishable
+#: from draw 0 because the clear value is all zero and coverage is written as 1.
+VISIBILITY_FORMAT = "rgba32uint"
+#: SPEC 5.1, ARP's own, single sample. Never a MSAA attachment.
+DEPTH_FORMAT = "depth32float"
+#: SPEC 5.1, the linear HDR buffer the shading pass writes before dev5's composite.
+HDR_FORMAT = "rgba16float"
+
+VISIBILITY_CLEAR: Tuple[int, int, int, int] = (0, 0, 0, 0)
+HDR_CLEAR: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)
+DEPTH_CLEAR = 1.0
+
+#: Lane bytes. Restated here instead of imported from dev1's ``abi.py`` so this module
+#: loads before that file lands; ``tests/test_advrender_visibility.py`` pins all four
+#: against the field lists in ``shaders/arp_abi.wgsl``.
+CAMERA_BYTES = 384            # ArpCamera, 96 lanes
+PARAMS_BYTES = ARPPARAMS_SIZE  # ArpParams, 64 lanes, owned by params.py
+SHADOW_BYTES = 128            # ArpShadow, 32 lanes
+SCRATCH_BYTES = 16            # SPEC 14's g0 binding 5, one vec4<u32>
+
+#: SPEC 14 gives binding 5 one vec4<u32> per call. The shading pass binds it with a
+#: dynamic offset -- one entry per draw, so a single group 0 serves the whole frame --
+#: and a uniform dynamic offset must be a multiple of
+#: ``min_uniform_buffer_offset_alignment``. 256 is the value the WebGPU limit table
+#: guarantees on every backend, so the stride is fixed rather than read per device.
+SCRATCH_STRIDE = 256
+
+#: ``shaders/arp_abi.wgsl``'s ARP_FLAG_* bits, pinned by a text test.
+ARP_FLAG_VOXEL = 1
+ARP_FLAG_TWO_SIDED = 2
+
+#: The id ``arp_ground.wgsl`` writes, and the sentinel the shading pass uses for the
+#: ground's extra call. Same number, and ``params.GROUND_PLANE_ID`` is its owner.
+ARP_GROUND_ID = GROUND_PLANE_ID
+
+
+class ArpRasterError(RuntimeError):
+    """One ARP raster stage could not be built or encoded. Single line ASCII."""
+
+
+def _one_line(value: Any) -> str:
+    """Collapse to one ASCII line the way ``core.errors`` would, without importing it.
+
+    ``render`` must not depend on ``core`` at runtime, so the rule is repeated here:
+    no newlines, no non-ASCII byte, bounded length.
+    """
+    text = " ".join(str(value).replace("\r", " ").replace("\n", " ").split())
+    return text.encode("ascii", "backslashreplace").decode("ascii")[:400]
+
+
+def _release(resource: Any) -> None:
+    """Best effort device-object release; disposal is allowed to be reached twice."""
+    try:
+        resource._release()  # noqa: SLF001 - wgpu-py's own disposal entry point
+    except Exception:
+        pass
+
+
+def _block(value: Any, size: int, what: str) -> bytes:
+    """Exactly ``size`` bytes for one ARP uniform block, length checked before upload.
+
+    A short block is the residue an ABI change leaves behind -- a packed camera of 352
+    bytes against a shader that reads lane 95 -- and wgpu reports that at draw time, far
+    from the code that made it. Asking here names the block and both sizes.
+    """
+    if value is None:
+        raise ArpRasterError("%s block missing from the frame context" % what)
+    tobytes = getattr(value, "tobytes", None)
+    if callable(tobytes):
+        raw = bytes(tobytes())
+    elif isinstance(value, (bytes, bytearray, memoryview)):
+        raw = bytes(value)
+    else:
+        raise ArpRasterError(
+            "%s block is %s, want bytes or a numpy array" % (what, type(value).__name__)
+        )
+    if len(raw) != size:
+        raise ArpRasterError(
+            "%s block is %d bytes, arp_abi.wgsl declares %d" % (what, len(raw), size)
+        )
+    return raw
+
+
+def _block_or_zero(value: Any, size: int, what: str) -> Tuple[bytes, bool]:
+    """``_block`` that accepts a missing block, returning ``(bytes, was_missing)``.
+
+    Used for ``ArpShadow``: dev4's block is optional in SPEC 6.1's sense -- a frame whose
+    shadow pass never ran still has to shade -- and the shader's own contract is that
+    ``shadow_enable`` off means the function returns 1.0 without reading a texture, so an
+    all zero block is a faithful "no shadow" payload rather than a hazard.
+    """
+    if value is None:
+        return bytes(size), True
+    return _block(value, size, what), False
+
+
+def _scratch_rows(words: Sequence[Tuple[Any, Any, Any, Any]]) -> bytes:
+    """One ``SCRATCH_STRIDE`` byte entry per call, its first 16 bytes holding four u32s.
+
+    The tail of every entry is zero padding, so a stray dynamic offset lands on a row the
+    shader reads as draw 0 with no flags rather than on somebody else's payload.
+    """
+    rows = list(words) or [(0, 0, 0, 0)]
+    out = bytearray(SCRATCH_STRIDE * len(rows))
+    for index, row in enumerate(rows):
+        base = index * SCRATCH_STRIDE
+        out[base:base + SCRATCH_BYTES] = struct.pack(
+            "<4I", *[int(word) & 0xFFFFFFFF for word in row]
+        )
+    return bytes(out)
+
+
+def _plane_words(values: Sequence[float]) -> bytes:
+    """The ground plane's four f32 lanes as the 16 bytes g0 binding 5 holds."""
+    return struct.pack("<4f", *[float(value) for value in values])
+
+
+def _loader() -> Any:
+    """dev1's ``render/advrender/loader.py``, imported lazily and shape checked.
+
+    Imported inside the call rather than at module scope so a worktree that has the
+    shaders but not yet the loader can still import this module: the text assertions in
+    ``tests/test_advrender_visibility.py`` have to run with no GPU, and an ImportError at
+    module scope would take them down with it.
+    """
+    try:
+        from . import loader  # noqa: WPS433 - lazy on purpose, see the docstring
+    except Exception as exc:
+        raise ArpRasterError(
+            "render.advrender.loader is not importable (%s)" % _one_line(exc)
+        ) from exc
+    missing = [name for name in ("module_for", "read_arp_source") if not hasattr(loader, name)]
+    if missing:
+        raise ArpRasterError("render.advrender.loader lacks %s" % ",".join(missing))
+    return loader
+
+
+_VS = int(wgpu.ShaderStage.VERTEX)
+_FS = int(wgpu.ShaderStage.FRAGMENT)
+_CS = int(wgpu.ShaderStage.COMPUTE)
+_VSFS = _VS | _FS
+_ALL = _VS | _FS | _CS
+
+
+def _buffer_entry(binding: int, visibility: int, size: Optional[int],
+                  kind: Any = None, dynamic: bool = False) -> Dict[str, Any]:
+    """One bind group layout entry for a buffer, in the shape wgpu-py 0.33 reads."""
+    return {
+        "binding": binding,
+        "visibility": visibility,
+        "buffer": {
+            "type": str(kind or wgpu.BufferBindingType.uniform),
+            "has_dynamic_offset": bool(dynamic),
+            "min_binding_size": size,
+        },
+    }
+
+
+def _texture_entry(binding: int, visibility: int, sample_type: Any,
+                   dimension: str = "2d", multisampled: bool = False) -> Dict[str, Any]:
+    return {
+        "binding": binding,
+        "visibility": visibility,
+        "texture": {
+            "sample_type": str(sample_type),
+            "view_dimension": dimension,
+            "multisampled": bool(multisampled),
+        },
+    }
+
+
+def _sampler_entry(binding: int, visibility: int, kind: Any = None) -> Dict[str, Any]:
+    return {
+        "binding": binding,
+        "visibility": visibility,
+        "sampler": {"type": str(kind or wgpu.SamplerBindingType.filtering)},
+    }
+
+
+class _RasterStage:
+    """What every ARP raster stage owes SPEC 6.2: notes, timings, disposal, failure latch.
+
+    Device objects live in two buckets. ``_permanent`` holds what depends only on the
+    device and the shader -- bind group layouts, pipeline layouts, pipelines, samplers --
+    and is released by ``dispose`` alone. ``_set_objects`` holds what names a particular
+    ``ArpDrawSet`` or a particular ``ArpTargets``: bind groups and the buffers written
+    every frame. Switching draw set, resizing the scratch, or ``reset`` releases that
+    bucket, which is what keeps a long ARP session from leaking one bind group per frame.
+    """
+
+    LABEL = "arp-raster"
+    SHADER = ""
+    INCLUDES: Tuple[str, ...] = ()
+
+    def __init__(self, device: Any, adapter: Any = None) -> None:
+        self._device = device
+        self._adapter = adapter
+        self._permanent: List[Any] = []
+        self._set_objects: List[Any] = []
+        self._notes: List[str] = []
+        self._seen_notes: set = set()
+        self._timings: Dict[str, List[float]] = {}
+        self._counters: Dict[str, int] = {"frames": 0, "draws": 0, "draws_skipped": 0}
+        self._shader_module: Any = None
+        self._pipelines: Dict[Any, Any] = {}
+        self._dead = False
+        self._failure = ""
+        self._set_key: Optional[Tuple[Any, ...]] = None
+
+    # ------------------------------------------------------------------ bookkeeping
+    def _track(self, resource: Any) -> Any:
+        self._permanent.append(resource)
+        return resource
+
+    def _track_set(self, resource: Any) -> Any:
+        self._set_objects.append(resource)
+        return resource
+
+    def _note(self, text: str) -> None:
+        line = _one_line(text)
+        if line and line not in self._seen_notes:
+            self._seen_notes.add(line)
+            self._notes.append(line)
+
+    def _spent(self, key: str, seconds: float) -> None:
+        row = self._timings.setdefault(key, [0.0, 0])
+        row[0] += seconds
+        row[1] += 1
+
+    def _fail(self, exc: BaseException) -> ArpRasterError:
+        """Mark the stage down and hand the caller the one line to report."""
+        line = _one_line(exc)
+        self._dead = True
+        self._failure = line
+        self._note("%s disabled: %s" % (self.LABEL, line))
+        return ArpRasterError("%s: %s" % (self.LABEL, line))
+
+    def notes(self) -> List[str]:
+        """Degradations this stage reported, oldest first, one ASCII line each."""
+        return list(self._notes)
+
+    def stats(self) -> Dict[str, Any]:
+        """Counters plus CPU time.
+
+        ``cpu_ms`` bounds the ``ensure`` and ``encode`` calls only. A wgpu submit is
+        asynchronous, so the GPU time those commands cost is not in here and must not be
+        read as if it were; ``timing`` says which of the two this is.
+        """
+        out: Dict[str, Any] = {
+            "stage": self.LABEL,
+            "shader": self.SHADER,
+            "includes": list(self.INCLUDES),
+            "timing": "cpu",
+            "active": not self._dead,
+            "pipelines": len(self._pipelines),
+        }
+        for key in sorted(self._counters):
+            out[key] = self._counters[key]
+        out["cpu_ms"] = {
+            key: round(value[0] * 1000.0, 3) for key, value in sorted(self._timings.items())
+        }
+        out["calls"] = {key: int(value[1]) for key, value in sorted(self._timings.items())}
+        if self._failure:
+            out["error"] = self._failure
+        return out
+
+    def reset(self, reason: str) -> None:
+        """Drop everything reusable across frames, including the failure latch.
+
+        Pipelines and layouts survive: they depend on the device and the shader text, not
+        on the scene, and rebuilding them is the expensive half. ``reason`` is kept in the
+        stats so a frame trace can say why the caches emptied.
+        """
+        self._drop_set()
+        self._dead = False
+        self._failure = ""
+        self._counters["resets"] = self._counters.get("resets", 0) + 1
+        self._note("reset for %s" % (reason or "unspecified"))
+
+    def dispose(self) -> None:
+        """Release every device object this stage created. Best effort, twice safe."""
+        self._drop_set()
+        for resource in reversed(self._permanent):
+            _release(resource)
+        del self._permanent[:]
+        self._shader_module = None
+        self._pipelines.clear()
+        self._dead = True
+
+    def _drop_set(self) -> None:
+        for resource in reversed(self._set_objects):
+            _release(resource)
+        del self._set_objects[:]
+        for name in ("_camera_buffer", "_params_buffer", "_shadow_buffer", "_scratch_buffer",
+                     "_neutral_buffer", "_g0", "_g3", "_neutral_group_cached", "_input_key"):
+            setattr(self, name, None)
+        self._set_key = None
+
+    # ------------------------------------------------------------------ resources
+    def _uniform(self, name: str, label: str, size: int) -> Any:
+        """A uniform buffer of exactly ``size`` bytes, built once and rewritten per frame."""
+        return self._block_buffer(name, label, size, int(wgpu.BufferUsage.UNIFORM))
+
+    def _storage(self, name: str, label: str, payload: bytes) -> Any:
+        """A read-only storage buffer seeded with ``payload`` and never rewritten.
+
+        The g2 copy needs its Material lane as a storage buffer, which is a different
+        usage from every other per-frame buffer in this module; a row of zeros is the
+        neutral value the shipped loader hands an entity with no material record.
+        """
+        buffer = self._block_buffer(name, label, max(len(payload), 4),
+                                    int(wgpu.BufferUsage.STORAGE))
+        self._write(buffer, payload)
+        return buffer
+
+    def _block_buffer(self, name: str, label: str, size: int, usage: int) -> Any:
+        cached = getattr(self, name, None)
+        if cached is None or cached.size != size or cached.usage != usage:
+            buffer = self._track_set(self._device.create_buffer(
+                label=label, size=size, usage=usage | int(wgpu.BufferUsage.COPY_DST),
+            ))
+            setattr(self, name, buffer)
+            self._counters["uniform_buffers"] = self._counters.get("uniform_buffers", 0) + 1
+            return buffer
+        return cached
+
+    def _write(self, buffer: Any, payload: bytes) -> None:
+        self._device.queue.write_buffer(buffer, 0, payload)
+
+    def _empty_layout(self) -> Any:
+        """A layout for a group this pipeline does not read.
+
+        ``create_pipeline_layout`` refuses a ``None`` slot on this wgpu build (measured:
+        ``'NoneType' object has no attribute '_internal'``), and a layout has to name
+        every group up to the highest one it uses, so the gap gets an empty entry. The
+        empty group is then bound like any other: whether wgpu-native requires a binding
+        for a group with no entries is not documented anywhere in this repository, and
+        binding one is correct either way.
+        """
+        if getattr(self, "_empty", None) is None:
+            self._empty = self._track(self._device.create_bind_group_layout(
+                label="arp-%s-empty" % self.LABEL, entries=[]))
+        return self._empty
+
+    def _empty_group(self) -> Any:
+        if getattr(self, "_empty_group_object", None) is None:
+            self._empty_group_object = self._track(self._device.create_bind_group(
+                label="arp-%s-empty-group" % self.LABEL,
+                layout=self._empty_layout(), entries=[]))
+        return self._empty_group_object
+
+    def _module(self) -> Any:
+        if self._shader_module is None:
+            self._shader_module = _loader().module_for(self._device, self.SHADER, self.INCLUDES)
+        return self._shader_module
+
+    # ------------------------------------------------------------------ context reads
+    @staticmethod
+    def _state(ctx: Any) -> Dict[str, Any]:
+        return dict(getattr(ctx, "state", None) or {})
+
+    def _draw_set(self, ctx: Any) -> Any:
+        draws = getattr(ctx, "draws", None)
+        if draws is None:
+            raise ArpRasterError(
+                "frame context carries no draws (ArpDrawSet), %s cannot encode" % self.LABEL
+            )
+        return draws
+
+    @staticmethod
+    def _records(draws: Any) -> List[Any]:
+        return list(getattr(draws, "records", ()) or ())
+
+    @staticmethod
+    def _view(targets: Any, name: str) -> Any:
+        view = getattr(targets, name, None)
+        if view is None:
+            raise ArpRasterError(
+                "ArpTargets has no %s (SPEC 6.1), so it cannot be bound" % name
+            )
+        return view
+
+    @staticmethod
+    def _extent(targets: Any) -> Tuple[int, int]:
+        width = int(getattr(targets, "width", 0) or 0)
+        height = int(getattr(targets, "height", 0) or 0)
+        if width <= 0 or height <= 0:
+            raise ArpRasterError("ArpTargets extent is %dx%d" % (width, height))
+        return width, height
+
+    def _set_key_of(self, draws: Any, ctx: Any, extra: Sequence[Any] = ()) -> Tuple[Any, ...]:
+        """Identity of everything a bind group names.
+
+        ``ArpDrawSet`` is rebuilt when the scene changes (dev2 caches per geometry), and
+        ``ArpTargets`` is rebuilt on resize, so the ids of the buffers and views are the
+        honest question: same ids means the bind group is still pointing at live objects.
+        A released buffer keeps its id, which is why ``reset`` exists for the cases the id
+        cannot see -- and dev2's own ``_buffer_unusable`` gate keeps dead buffers out of
+        the draw set in the first place (SPEC 6.5).
+        """
+        return tuple(
+            [id(getattr(draws, name, None)) for name in
+             ("table_buffer", "params_buffer", "index_buffer", "vertex_buffer")]
+            + [len(self._records(draws)), getattr(ctx, "scene_revision", None),
+               getattr(ctx, "frame_index", None) is not None]
+            + list(extra)
+        )
+
+    def _pipeline(self, key: Any, **descriptor: Any) -> Any:
+        cached = self._pipelines.get(key)
+        if cached is None:
+            cached = self._track(self._device.create_render_pipeline(**descriptor))
+            self._pipelines[key] = cached
+        return cached
+
+
+class ArpVisibilityStage(_RasterStage):
+    """SPEC 5 step 3: the visibility raster (``shaders/arp_mesh.wgsl``)."""
+
+    LABEL = "arp-visibility"
+    SHADER = "arp_mesh"
+    INCLUDES: Tuple[str, ...] = ()
+
+    def __init__(self, device: Any, adapter: Any = None) -> None:
+        _RasterStage.__init__(self, device, adapter)
+        self._drop_set()
+        self._empty: Any = None
+        self._empty_group_object: Any = None
+        self._pipeline_layout: Any = None
+
+    # ------------------------------------------------------------------ interface
+    def ensure(self, ctx: Any) -> None:
+        if self._dead:
+            return
+        started = time.perf_counter()
+        try:
+            self._ensure(ctx)
+        except Exception as exc:
+            raise self._fail(exc) from exc
+        finally:
+            self._spent("ensure", time.perf_counter() - started)
+
+    def encode(self, encoder: Any, ctx: Any, targets: Any) -> None:
+        if self._dead:
+            return
+        started = time.perf_counter()
+        try:
+            # Re-ensuring is not redundant work: the draw set can be swapped between the
+            # frame's ``ensure`` and its ``encode`` (dev6 rebuilds it on a geometry edit),
+            # and the scratch array whose lanes the dynamic offsets index belongs to the
+            # set. ``_ensure`` returns without touching the device when the key matches.
+            self._ensure(ctx)
+            self._encode(encoder, ctx, targets)
+        except Exception as exc:
+            raise self._fail(exc) from exc
+        finally:
+            self._spent("encode", time.perf_counter() - started)
+
+    # ------------------------------------------------------------------ internals
+    def _ensure(self, ctx: Any) -> None:
+        draws = self._draw_set(ctx)
+        module = self._module()
+        self._build_resources(draws, ctx)
+        for voxel in (False, True):
+            for two_sided in (False, True):
+                self._pipeline(
+                    (voxel, two_sided),
+                    label="arp-visibility-%s-%s" % (
+                        "voxel" if voxel else "mesh",
+                        "double" if two_sided else "single",
+                    ),
+                    layout=self._pipeline_layout,
+                    vertex={
+                        "module": module,
+                        "entry_point": "vs_voxel" if voxel else "vs_mesh",
+                        # No vertex buffer, deliberately. The merged index list is read as
+                        # a storage buffer so that ``vertex_index`` can name an index slot
+                        # and the primitive id stay exact; ``arp_mesh.wgsl`` carries the
+                        # measured naga refusals that forced the non-indexed form.
+                        "buffers": [],
+                    },
+                    fragment={
+                        "module": module,
+                        "entry_point": "fs_main",
+                        "targets": [{"format": VISIBILITY_FORMAT}],
+                    },
+                    primitive={
+                        "topology": wgpu.PrimitiveTopology.triangle_list,
+                        "front_face": wgpu.FrontFace.ccw,
+                        # The same cull decision the shipped mesh and voxel pipelines make
+                        # from ``DrawParams.two_sided``: a single sided leaf that kept its
+                        # back faces would win its own depth test and be its own occluder.
+                        "cull_mode": (
+                            wgpu.CullMode.none if two_sided else wgpu.CullMode.back),
+                    },
+                    depth_stencil={
+                        "format": DEPTH_FORMAT,
+                        "depth_write_enabled": True,
+                        "depth_compare": wgpu.CompareFunction.less,
+                    },
+                    # SPEC 5.2: ARP is single sample, always, on its own attachment.
+                    multisample={"count": 1, "mask": 0xFFFFFFFF,
+                                 "alpha_to_coverage_enabled": False},
+                )
+        self._counters["pipelines"] = len(self._pipelines)
+
+    def _build_resources(self, draws: Any, ctx: Any) -> None:
+        """Group 0, group 3 and the scratch array for one draw set."""
+        key = self._set_key_of(draws, ctx)
+        if key == self._set_key:
+            return
+        self._drop_set()
+        buffers = {}
+        for name in ("table_buffer", "params_buffer", "index_buffer", "vertex_buffer"):
+            buffer = getattr(draws, name, None)
+            if buffer is None:
+                raise ArpRasterError(
+                    "ArpDrawSet has no %s (SPEC 6.5), arp_mesh.wgsl cannot bind it" % name
+                )
+            buffers[name] = buffer
+        count = max(len(self._records(draws)), 1)
+        self._camera_buffer = self._uniform(
+            "_camera_buffer", "arp-visibility-camera", CAMERA_BYTES)
+        scratch = self._uniform("_scratch_buffer", "arp-visibility-scratch",
+                                SCRATCH_STRIDE * count)
+        self._write(scratch, _scratch_rows([(index, 0, 0, 0) for index in range(count)]))
+
+        if self._pipeline_layout is None:
+            layout0 = self._track(self._device.create_bind_group_layout(
+                label="arp-visibility-g0",
+                entries=[
+                    _buffer_entry(0, _VSFS, CAMERA_BYTES),
+                    _buffer_entry(4, _VS, None, wgpu.BufferBindingType.read_only_storage),
+                    _buffer_entry(5, _VS, SCRATCH_BYTES, dynamic=True),
+                ],
+            ))
+            layout3 = self._track(self._device.create_bind_group_layout(
+                label="arp-visibility-g3",
+                entries=[
+                    _buffer_entry(index, _VS, None, wgpu.BufferBindingType.read_only_storage)
+                    for index in (0, 1, 2)
+                ],
+            ))
+            self._layout_pair = (layout0, layout3)
+            # Groups 1 and 2 are the shipped renderer's; this pass reads neither, but a
+            # pipeline layout names every group up to the highest one it uses.
+            self._pipeline_layout = self._track(self._device.create_pipeline_layout(
+                label="arp-visibility-pipeline",
+                bind_group_layouts=[layout0, self._empty_layout(),
+                                    self._empty_layout(), layout3],
+            ))
+        layout0, layout3 = self._layout_pair
+        self._g0 = self._track_set(self._device.create_bind_group(
+            label="arp-visibility-g0-group",
+            layout=layout0,
+            entries=[
+                {"binding": 0, "resource": self._camera_buffer},
+                {"binding": 4, "resource": buffers["table_buffer"]},
+                {"binding": 5, "resource": {"buffer": scratch, "size": SCRATCH_BYTES}},
+            ],
+        ))
+        self._g3 = self._track_set(self._device.create_bind_group(
+            label="arp-visibility-g3-group",
+            layout=layout3,
+            entries=[
+                {"binding": 0, "resource": buffers["params_buffer"]},
+                {"binding": 1, "resource": buffers["index_buffer"]},
+                {"binding": 2, "resource": buffers["vertex_buffer"]},
+            ],
+        ))
+        self._set_key = key
+        self._counters["draw_set_switches"] = self._counters.get("draw_set_switches", 0) + 1
+
+    def _encode(self, encoder: Any, ctx: Any, targets: Any) -> None:
+        width, height = self._extent(targets)
+        self._build_resources(self._draw_set(ctx), ctx)
+        self._write(self._camera_buffer,
+                    _block(getattr(ctx, "camera", None), CAMERA_BYTES, "ArpCamera"))
+        draws = self._draw_set(ctx)
+        records = self._records(draws)
+
+        # The pass is opened even with an empty draw set: its load ops are what clear the
+        # id buffer and the depth plane, and arp_ground.wgsl reads that clear as "sky".
+        render_pass = encoder.begin_render_pass(
+            color_attachments=[{
+                "view": self._view(targets, "visibility_view"),
+                "resolve_target": None,
+                "load_op": wgpu.LoadOp.clear,
+                "store_op": wgpu.StoreOp.store,
+                "clear_value": VISIBILITY_CLEAR,
+            }],
+            depth_stencil_attachment={
+                "view": self._view(targets, "depth_view"),
+                "depth_load_op": wgpu.LoadOp.clear,
+                "depth_store_op": wgpu.StoreOp.store,
+                "depth_clear_value": DEPTH_CLEAR,
+            },
+        )
+        try:
+            render_pass.set_viewport(0, 0, float(width), float(height), 0.0, 1.0)
+            render_pass.set_scissor_rect(0, 0, width, height)
+            empty = self._empty_group()
+            render_pass.set_bind_group(1, empty)
+            render_pass.set_bind_group(2, empty)
+            render_pass.set_bind_group(3, self._g3)
+            drawn = 0
+            for index, record in enumerate(records):
+                count = int(getattr(record, "index_count", 0) or 0)
+                if count <= 0:
+                    self._counters["draws_skipped"] += 1
+                    self._note("draw %d has index_count %d" % (index, count))
+                    continue
+                if index * SCRATCH_STRIDE + SCRATCH_BYTES > self._scratch_buffer.size:
+                    # Only reachable if dev2's record count and the table disagree.
+                    self._counters["draws_skipped"] += 1
+                    self._note("draw %d has no scratch lane" % index)
+                    continue
+                pipeline = self._pipelines[(
+                    bool(getattr(record, "voxel", False)),
+                    bool(getattr(record, "two_sided", False)),
+                )]
+                render_pass.set_pipeline(pipeline)
+                render_pass.set_bind_group(0, self._g0, [index * SCRATCH_STRIDE])
+                # Vertices, one per index slot: the draw is deliberately non indexed, so
+                # ``index_count`` is the count argument and not an index buffer range.
+                render_pass.draw(count, 1, 0, 0)
+                drawn += 1
+        finally:
+            render_pass.end()
+        self._counters["draws"] = drawn
+        self._counters["frames"] += 1
+
+
+class ArpGroundStage(_RasterStage):
+    """SPEC 5 step 5's analytic floor (``shaders/arp_ground.wgsl``)."""
+
+    LABEL = "arp-ground"
+    SHADER = "arp_ground"
+    INCLUDES: Tuple[str, ...] = ()
+
+    def __init__(self, device: Any, adapter: Any = None) -> None:
+        _RasterStage.__init__(self, device, adapter)
+        self._drop_set()
+        self._pipeline_layout: Any = None
+
+    @staticmethod
+    def _enabled(ctx: Any) -> bool:
+        state = _RasterStage._state(ctx)
+        return bool(state.get("enable", False)) and bool(state.get("ground.enable", False))
+
+    def ensure(self, ctx: Any) -> None:
+        if self._dead or not self._enabled(ctx):
+            # Off means off: nothing is built, nothing is encoded, and the frame reads
+            # byte for byte like one where the plane never existed (SPEC 5.4's rule).
+            return
+        started = time.perf_counter()
+        try:
+            self._ensure(ctx)
+        except Exception as exc:
+            raise self._fail(exc) from exc
+        finally:
+            self._spent("ensure", time.perf_counter() - started)
+
+    def encode(self, encoder: Any, ctx: Any, targets: Any) -> None:
+        if self._dead:
+            return
+        if not self._enabled(ctx):
+            self._counters["frames_off"] = self._counters.get("frames_off", 0) + 1
+            return
+        started = time.perf_counter()
+        try:
+            self._ensure(ctx)
+            self._encode(encoder, ctx, targets)
+        except Exception as exc:
+            raise self._fail(exc) from exc
+        finally:
+            self._spent("encode", time.perf_counter() - started)
+
+    def _ensure(self, ctx: Any) -> None:
+        module = self._module()
+        if self._pipeline_layout is None:
+            layout0 = self._track(self._device.create_bind_group_layout(
+                label="arp-ground-g0",
+                entries=[
+                    _buffer_entry(0, _FS, CAMERA_BYTES),
+                    _buffer_entry(1, _FS, PARAMS_BYTES),
+                    _buffer_entry(5, _FS, SCRATCH_BYTES),
+                ],
+            ))
+            self._layout_pair = (layout0,)
+            self._pipeline_layout = self._track(self._device.create_pipeline_layout(
+                label="arp-ground-pipeline", bind_group_layouts=[layout0]))
+        if not self._pipelines:
+            self._pipeline(
+                "ground",
+                label="arp-ground",
+                layout=self._pipeline_layout,
+                vertex={"module": module, "entry_point": "vs_main", "buffers": []},
+                fragment={"module": module, "entry_point": "fs_main",
+                          "targets": [{"format": VISIBILITY_FORMAT}]},
+                primitive={"topology": wgpu.PrimitiveTopology.triangle_list},
+                depth_stencil={
+                    "format": DEPTH_FORMAT,
+                    "depth_write_enabled": True,
+                    # less-equal is the whole anti z fighting argument: a texel where the
+                    # plane and the asset agree to the last bit goes to the plane, which is
+                    # what ``ground.offset`` buys, and a texel where the asset is nearer is
+                    # left alone. The fragment supplies the plane's own window depth.
+                    "depth_compare": wgpu.CompareFunction.less_equal,
+                },
+                multisample={"count": 1, "mask": 0xFFFFFFFF,
+                             "alpha_to_coverage_enabled": False},
+            )
+
+    def _encode(self, encoder: Any, ctx: Any, targets: Any) -> None:
+        width, height = self._extent(targets)
+        key = self._set_key_of(None, ctx, extra=[(width, height)])
+        if key != self._set_key:
+            self._drop_set()
+            self._camera_buffer = self._uniform(
+                "_camera_buffer", "arp-ground-camera", CAMERA_BYTES)
+            self._params_buffer = self._uniform(
+                "_params_buffer", "arp-ground-params", PARAMS_BYTES)
+            self._scratch_buffer = self._uniform(
+                "_scratch_buffer", "arp-ground-scratch", SCRATCH_BYTES)
+            self._g0 = self._track_set(self._device.create_bind_group(
+                label="arp-ground-g0-group",
+                layout=self._layout_pair[0],
+                entries=[
+                    {"binding": 0, "resource": self._camera_buffer},
+                    {"binding": 1, "resource": self._params_buffer},
+                    {"binding": 5, "resource": {"buffer": self._scratch_buffer,
+                                                          "size": SCRATCH_BYTES}},
+                ],
+            ))
+            self._set_key = key
+        self._write(self._camera_buffer,
+                    _block(getattr(ctx, "camera", None), CAMERA_BYTES, "ArpCamera"))
+        self._write(self._params_buffer,
+                    _block(getattr(ctx, "params", None), PARAMS_BYTES, "ArpParams"))
+        self._write(self._scratch_buffer, _plane_words(self._plane_lanes(ctx)))
+
+        # Load, not clear: the visibility pass wrote both attachments this pass reads, and
+        # the floor only takes over the texels it wins.
+        render_pass = encoder.begin_render_pass(
+            color_attachments=[{
+                "view": self._view(targets, "visibility_view"),
+                "resolve_target": None,
+                "load_op": wgpu.LoadOp.load,
+                "store_op": wgpu.StoreOp.store,
+            }],
+            depth_stencil_attachment={
+                "view": self._view(targets, "depth_view"),
+                "depth_load_op": wgpu.LoadOp.load,
+                "depth_store_op": wgpu.StoreOp.store,
+            },
+        )
+        try:
+            render_pass.set_viewport(0, 0, float(width), float(height), 0.0, 1.0)
+            render_pass.set_scissor_rect(0, 0, width, height)
+            render_pass.set_pipeline(self._pipelines["ground"])
+            # No dynamic offset list on purpose: the ground layout declares its scratch
+            # lane static (it has exactly one lane, measured as "BindGroup ... expects 0
+            # dynamic offset" when one is passed), unlike the visibility and shading
+            # layouts, which index a lane per draw.
+            render_pass.set_bind_group(0, self._g0)
+            render_pass.draw(3, 1, 0, 0)
+        finally:
+            render_pass.end()
+        self._counters["frames"] += 1
+
+    def _plane_lanes(self, ctx: Any) -> Tuple[float, float, float, float]:
+        """``(plane y, half extent, centre x, centre z)`` in world units.
+
+        The lane order is the one ``arp_ground.wgsl`` documents. ``ground.offset`` is
+        folded into the height here rather than compared against in the shader, so the
+        plane's own equation carries the bias and the depth test stays one question.
+        """
+        state = self._state(ctx)
+        aabb = getattr(ctx, "scene_aabb", None)
+        radius = float(getattr(ctx, "scene_radius", 0.0) or 0.0)
+        if not aabb or len(aabb) < 2:
+            raise ArpRasterError("frame context carries no scene_aabb for the ground plane")
+        if radius <= 0.0:
+            raise ArpRasterError("frame context scene_radius is %r" % (radius,))
+        lo = [float(value) for value in aabb[0]]
+        hi = [float(value) for value in aabb[1]]
+        if len(lo) < 3 or len(hi) < 3:
+            raise ArpRasterError("scene_aabb lanes are %d and %d, want 3 and 3"
+                                 % (len(lo), len(hi)))
+        size = float(state.get("ground.size", arp_default("ground.size")))
+        offset = float(state.get("ground.offset", arp_default("ground.offset")))
+        return (lo[1] + offset * radius, max(size * radius, 1.0e-6),
+                (lo[0] + hi[0]) * 0.5, (lo[2] + hi[2]) * 0.5)
+
+
+class ArpShadeStage(_RasterStage):
+    """SPEC 5 step 5: deferred shading of the visibility buffer (``arp_shade.wgsl``)."""
+
+    LABEL = "arp-shade"
+    SHADER = "arp_shade"
+    #: SPEC 14's include chain for this entry file. The order is the concatenation order,
+    #: so ``arp_lib_shadow``'s functions are in scope before ``common.wgsl``'s.
+    INCLUDES = ("arp_lib_shadow", "common")
+
+    def __init__(self, device: Any, adapter: Any = None) -> None:
+        _RasterStage.__init__(self, device, adapter)
+        self._drop_set()
+        self._pipeline_layout: Any = None
+        self._neutral_sampler: Any = None
+        self._neutral_texture: Any = None
+        self._neutral_group_cached: Any = None
+        self._input_key: Optional[Tuple[Any, ...]] = None
+        self._g3: Any = None
+
+    # ------------------------------------------------------------------ interface
+    def ensure(self, ctx: Any) -> None:
+        if self._dead:
+            return
+        started = time.perf_counter()
+        try:
+            self._ensure(ctx)
+            targets = getattr(ctx, "targets", None)
+            if targets is not None:
+                self._sync_input_group(ctx, targets)
+        except Exception as exc:
+            raise self._fail(exc) from exc
+        finally:
+            self._spent("ensure", time.perf_counter() - started)
+
+    def encode(self, encoder: Any, ctx: Any, targets: Any) -> None:
+        if self._dead:
+            return
+        started = time.perf_counter()
+        try:
+            self._ensure(ctx)
+            # Group 3 names the visibility and shadow views, so it belongs to
+            # ``ArpTargets`` and can only be completed where the targets are.
+            self._sync_input_group(ctx, targets)
+            self._encode(encoder, ctx, targets)
+        except Exception as exc:
+            raise self._fail(exc) from exc
+        finally:
+            self._spent("encode", time.perf_counter() - started)
+
+    # ------------------------------------------------------------------ internals
+    def _ensure(self, ctx: Any) -> None:
+        draws = self._draw_set(ctx)
+        module = self._module()
+        self._build_resources(draws, ctx)
+        if not self._pipelines:
+            self._pipeline(
+                "shade",
+                label="arp-shade",
+                layout=self._pipeline_layout,
+                vertex={"module": module, "entry_point": "vs_main", "buffers": []},
+                fragment={"module": module, "entry_point": "fs_main",
+                          "targets": [{"format": HDR_FORMAT}]},
+                primitive={"topology": wgpu.PrimitiveTopology.triangle_list},
+                # No depth attachment in this pass. The id buffer already says which
+                # surface owns a texel and each call writes only its own texels, so a
+                # depth test here would only re-ask a question the raster answered.
+                multisample={"count": 1, "mask": 0xFFFFFFFF,
+                             "alpha_to_coverage_enabled": False},
+            )
+
+    def _build_resources(self, draws: Any, ctx: Any) -> None:
+        key = self._set_key_of(draws, ctx, extra=[id(getattr(ctx, "frame_group", None))])
+        if key == self._set_key:
+            return
+        self._drop_set()
+        for name in ("table_buffer", "params_buffer", "index_buffer", "vertex_buffer"):
+            if getattr(draws, name, None) is None:
+                raise ArpRasterError(
+                    "ArpDrawSet has no %s (SPEC 6.5), arp_shade.wgsl cannot bind it" % name
+                )
+        count = max(len(self._records(draws)), 1)
+        self._camera_buffer = self._uniform("_camera_buffer", "arp-shade-camera", CAMERA_BYTES)
+        self._params_buffer = self._uniform("_params_buffer", "arp-shade-params", PARAMS_BYTES)
+        self._shadow_buffer = self._uniform("_shadow_buffer", "arp-shade-shadow", SHADOW_BYTES)
+        # One scratch entry per draw, then the ground's, holding ARP_GROUND_ID. That is how
+        # ``arp_shade.wgsl``'s fragment tells the plane call from an asset call.
+        self._scratch_buffer = self._uniform(
+            "_scratch_buffer", "arp-shade-scratch", SCRATCH_STRIDE * (count + 1))
+        self._write(self._scratch_buffer, _scratch_rows(
+            [(index, 0, 0, 0) for index in range(count)] + [(ARP_GROUND_ID, 0, 0, 0)]))
+
+        if self._pipeline_layout is None:
+            layout0 = self._track(self._device.create_bind_group_layout(
+                label="arp-shade-g0",
+                entries=[
+                    _buffer_entry(0, _FS, CAMERA_BYTES),
+                    _buffer_entry(1, _FS, PARAMS_BYTES),
+                    _buffer_entry(2, _FS, SHADOW_BYTES),
+                    _buffer_entry(4, _FS, None, wgpu.BufferBindingType.read_only_storage),
+                    _buffer_entry(5, _FS, SCRATCH_BYTES, dynamic=True),
+                ],
+            ))
+            layout1 = self._track(self._frame_layout(ctx))
+            layout2 = self._track(self._material_layout(ctx))
+            layout3 = self._track(self._device.create_bind_group_layout(
+                label="arp-shade-g3",
+                entries=[
+                    _texture_entry(0, _FS, wgpu.TextureSampleType.uint),
+                    _texture_entry(1, _FS, wgpu.TextureSampleType.depth),
+                    _texture_entry(2, _FS, wgpu.TextureSampleType.depth),
+                    # ``shadow_moments`` is rg16float (SPEC 5.1), which is not
+                    # float-filterable, so the layout says unfilterable and dev4's
+                    # function reads it with textureLoad. Declaring ``float`` here would
+                    # make the bind itself invalid on this device.
+                    _texture_entry(3, _FS, wgpu.TextureSampleType.unfilterable_float),
+                    _sampler_entry(4, _FS),
+                    _buffer_entry(5, _FS, None, wgpu.BufferBindingType.read_only_storage),
+                    _buffer_entry(6, _FS, None, wgpu.BufferBindingType.read_only_storage),
+                    _buffer_entry(7, _FS, None, wgpu.BufferBindingType.read_only_storage),
+                ],
+            ))
+            self._layout_pair = (layout0, layout1, layout2, layout3)
+            self._pipeline_layout = self._track(self._device.create_pipeline_layout(
+                label="arp-shade-pipeline",
+                bind_group_layouts=[layout0, layout1, layout2, layout3],
+            ))
+        layout0, _layout1, _layout2, _layout3 = self._layout_pair
+        self._g0 = self._track_set(self._device.create_bind_group(
+            label="arp-shade-g0-group",
+            layout=layout0,
+            entries=[
+                {"binding": 0, "resource": self._camera_buffer},
+                {"binding": 1, "resource": self._params_buffer},
+                {"binding": 2, "resource": self._shadow_buffer},
+                {"binding": 4, "resource": draws.table_buffer},
+                {"binding": 5, "resource": {"buffer": self._scratch_buffer,
+                                                      "size": SCRATCH_BYTES}},
+            ],
+        ))
+        self._set_key = key
+        self._counters["draw_set_switches"] = self._counters.get("draw_set_switches", 0) + 1
+
+    def _frame_layout(self, ctx: Any) -> Any:
+        """The shipped renderer's group 1 layout, or an entry for entry copy of it.
+
+        SPEC 4 says reuse rather than rebuild so ``shade_fragment`` cannot drift, and
+        ``ctx`` names the real object when the pipeline has it. A copy is still a match:
+        wgpu 0.33 compares a bind group's layout against the pipeline layout entry
+        structurally (measured), and the copy is built from the same three numbers
+        ``renderer.py`` uses.
+        """
+        layout = getattr(ctx, "frame_layout", None)
+        if layout is not None:
+            return layout
+        return self._device.create_bind_group_layout(
+            label="arp-shade-g1",
+            entries=[_buffer_entry(0, _ALL, FRAME_UNIFORM_SIZE)])
+
+    def _material_layout(self, ctx: Any) -> Any:
+        """``MaterialLibrary.bind_group_layout``, or a copy of it.
+
+        The mask is FRAGMENT | COMPUTE rather than the FRAGMENT this pass alone needs
+        because the groups being bound were built against the shipped layout, and the
+        structural match includes the mask.
+        """
+        layout = getattr(ctx, "material_layout", None)
+        if layout is not None:
+            return layout
+        stages = _FS | _CS
+        return self._device.create_bind_group_layout(
+            label="arp-shade-g2",
+            entries=[
+                _sampler_entry(0, stages),
+                _texture_entry(1, stages, wgpu.TextureSampleType.float),
+                _texture_entry(2, stages, wgpu.TextureSampleType.float),
+                _buffer_entry(3, stages, MATERIAL_SIZE,
+                              wgpu.BufferBindingType.read_only_storage),
+            ],
+        )
+
+    def _sync_input_group(self, ctx: Any, targets: Any) -> None:
+        """Group 3: the pass's inputs, which belong to ``ArpTargets``, not to the draw set."""
+        draws = self._draw_set(ctx)
+        views = [self._view(targets, name) for name in
+                 ("visibility_view", "depth_view", "shadow_depth_view", "shadow_moments_view")]
+        key = tuple(id(view) for view in views)
+        if key == getattr(self, "_input_key", None) and self._g3 is not None:
+            return
+        self._g3 = self._track_set(self._device.create_bind_group(
+            label="arp-shade-g3-group",
+            layout=self._layout_pair[3],
+            entries=[
+                {"binding": 0, "resource": views[0]},
+                {"binding": 1, "resource": views[1]},
+                {"binding": 2, "resource": views[2]},
+                {"binding": 3, "resource": views[3]},
+                {"binding": 4, "resource": self._shadow_sampler()},
+                {"binding": 5, "resource": draws.params_buffer},
+                {"binding": 6, "resource": draws.index_buffer},
+                {"binding": 7, "resource": draws.vertex_buffer},
+            ],
+        ))
+        self._input_key = key
+
+    def _shadow_sampler(self) -> Any:
+        """A clamp-to-edge filtering sampler for the shadow map.
+
+        Not the material library's: that one repeats, which is right for a UV that walks
+        off the end of a texture map and wrong for a shadow map whose edge is the edge of
+        the light's frustum. Permanent because nothing in the scene changes it.
+        """
+        if self._neutral_sampler is None:
+            self._neutral_sampler = self._track(self._device.create_sampler(
+                label="arp-shade-shadow-sampler",
+                address_mode_u="clamp-to-edge",
+                address_mode_v="clamp-to-edge",
+                address_mode_w="clamp-to-edge",
+                mag_filter="linear",
+                min_filter="linear",
+                mipmap_filter="nearest",
+            ))
+        return self._neutral_sampler
+
+    def _neutral_group(self) -> Any:
+        """A group 2 bind group that nothing reads, for the calls that shade no material.
+
+        The ground call needs one: ``arp_shade.wgsl`` declares the material library and
+        never touches it on the plane branch, and wgpu rejects a draw whose declared group
+        is unbound (``renderer.py``'s module docstring, and SPEC 4).
+        """
+        if self._neutral_group_cached is not None:
+            return self._neutral_group_cached
+        device = self._device
+        if self._neutral_texture is None:
+            self._neutral_texture = self._track(device.create_texture(
+                label="arp-shade-neutral-texture", size=(1, 1, 1),
+                dimension=wgpu.TextureDimension.d2, format="rgba8unorm", sample_count=1,
+                usage=int(wgpu.TextureUsage.TEXTURE_BINDING) | int(wgpu.TextureUsage.COPY_DST),
+            ))
+            device.queue.write_texture(
+                {"texture": self._neutral_texture, "mip_level": 0,
+                 "origin": {"x": 0, "y": 0, "z": 0}},
+                bytes((255, 255, 255, 255)),
+                {"bytes_per_row": 4, "rows_per_image": 1}, (1, 1, 1))
+        buffer = self._storage("_neutral_buffer", "arp-shade-neutral-material",
+                               bytes(MATERIAL_SIZE))
+        group = device.create_bind_group(
+            label="arp-shade-g2-neutral",
+            layout=self._layout_pair[2],
+            entries=[
+                {"binding": 0, "resource": self._shadow_sampler()},
+                {"binding": 1, "resource": self._neutral_texture.create_view()},
+                {"binding": 2, "resource": self._neutral_texture.create_view()},
+                {"binding": 3, "resource": {"buffer": buffer, "offset": 0,
+                                            "size": MATERIAL_SIZE}},
+            ],
+        )
+        self._neutral_group_cached = self._track_set(group)
+        return self._neutral_group_cached
+
+    def _encode(self, encoder: Any, ctx: Any, targets: Any) -> None:
+        width, height = self._extent(targets)
+        self._write(self._camera_buffer,
+                    _block(getattr(ctx, "camera", None), CAMERA_BYTES, "ArpCamera"))
+        self._write(self._params_buffer,
+                    _block(getattr(ctx, "params", None), PARAMS_BYTES, "ArpParams"))
+        shadow, missing = _block_or_zero(
+            getattr(ctx, "shadow", None), SHADOW_BYTES, "ArpShadow")
+        if missing:
+            self._note("frame context carries no shadow block, shaded with none")
+        self._write(self._shadow_buffer, shadow)
+        frame_group = getattr(ctx, "frame_group", None)
+        if frame_group is None:
+            raise ArpRasterError(
+                "frame context carries no frame_group, so arp_shade.wgsl would read a "
+                "FrameUniform that is not the one the picture was built from (SPEC 4)"
+            )
+
+        draws = self._draw_set(ctx)
+        records = self._records(draws)
+        count = max(len(records), 1)
+        render_pass = encoder.begin_render_pass(
+            color_attachments=[{
+                "view": self._view(targets, "hdr_view"),
+                "resolve_target": None,
+                # Cleared once for the whole sequence: every call inside writes only the
+                # texels its own draw id owns, so a texel nobody owns keeps this value and
+                # dev5's composite can still tell it from a surface through the id buffer.
+                "load_op": wgpu.LoadOp.clear,
+                "store_op": wgpu.StoreOp.store,
+                "clear_value": HDR_CLEAR,
+            }],
+        )
+        try:
+            render_pass.set_pipeline(self._pipelines["shade"])
+            render_pass.set_viewport(0, 0, float(width), float(height), 0.0, 1.0)
+            render_pass.set_bind_group(1, frame_group)
+            render_pass.set_bind_group(2, self._neutral_group())
+            render_pass.set_bind_group(3, self._g3)
+            drawn = 0
+            unrected = 0
+            for index, record in enumerate(records):
+                rect = self._rect(draws, index, ctx, width, height)
+                if rect is None:
+                    unrected += 1
+                    continue
+                group = getattr(record, "material_group", None)
+                if group is None:
+                    self._counters["draws_skipped"] += 1
+                    self._note("draw %d carries no material_group (SPEC 6.5)" % index)
+                    continue
+                render_pass.set_scissor_rect(*rect)
+                render_pass.set_bind_group(0, self._g0, [index * SCRATCH_STRIDE])
+                render_pass.set_bind_group(2, group)
+                render_pass.draw(3, 1, 0, 0)
+                drawn += 1
+            if unrected:
+                self._counters["draws_skipped"] += unrected
+                self._note("%d draws shaded nothing this frame (screen_rect)" % unrected)
+            if self._ground_enabled(ctx):
+                if count * SCRATCH_STRIDE + SCRATCH_BYTES > self._scratch_buffer.size:
+                    # Unreachable through ensure; it is here because a dynamic offset that
+                    # runs off the end of its buffer is a device error, not a note.
+                    raise ArpRasterError(
+                        "scratch buffer holds %d lanes, the ground call wants lane %d"
+                        % (self._scratch_buffer.size // SCRATCH_STRIDE, count))
+                render_pass.set_scissor_rect(0, 0, width, height)
+                render_pass.set_bind_group(0, self._g0, [count * SCRATCH_STRIDE])
+                render_pass.set_bind_group(2, self._neutral_group())
+                render_pass.draw(3, 1, 0, 0)
+                drawn += 1
+        finally:
+            render_pass.end()
+        self._counters["draws"] = drawn
+        self._counters["frames"] += 1
+
+    @staticmethod
+    def _ground_enabled(ctx: Any) -> bool:
+        state = _RasterStage._state(ctx)
+        return bool(state.get("enable", False)) and bool(state.get("ground.enable", False))
+
+    def _rect(self, draws: Any, index: int, ctx: Any, width: int,
+              height: int) -> Optional[Tuple[int, int, int, int]]:
+        """``ArpDrawSet.screen_rect`` clamped into the viewport, or ``None``.
+
+        A draw whose projected box is degenerate or behind the camera shades nothing.
+        SPEC 6.5 asks for that to be counted rather than silent, so ``None`` leaves the
+        draw out and ``_encode``'s counter says how many went that way.
+        """
+        screen_rect = getattr(draws, "screen_rect", None)
+        if screen_rect is None:
+            self._note("ArpDrawSet has no screen_rect(index, ctx) (SPEC 6.5)")
+            return None
+        try:
+            rect = screen_rect(index, ctx)
+        except Exception as exc:
+            self._note("screen_rect(%d) failed: %s" % (index, _one_line(exc)))
+            return None
+        if rect is None:
+            return None
+        x, y, w, h = (int(value) for value in rect)
+        x = max(0, min(x, width))
+        y = max(0, min(y, height))
+        w = max(0, min(w, width - x))
+        h = max(0, min(h, height - y))
+        if w <= 0 or h <= 0:
+            return None
+        return (x, y, w, h)
+
+
+#: dev6 builds one of each per session and calls them in this order (SPEC 5 steps 3, 5).
+STAGE_CLASSES: Tuple[type, ...] = (ArpVisibilityStage, ArpGroundStage, ArpShadeStage)

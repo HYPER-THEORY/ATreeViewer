@@ -2567,7 +2567,13 @@ class RenderChannelTest(unittest.TestCase):
             [
                 "arp_abi.wgsl",
                 "arp_ao.wgsl",
+                # The experimental pipeline's own stages (SPEC 14).  They live beside the
+                # shipped set, which is why this exact-match list grows with them; nothing
+                # shipped loads them.
+                "arp_ground.wgsl",
+                "arp_mesh.wgsl",
                 "arp_post.wgsl",
+                "arp_shade.wgsl",
                 "background.wgsl",
                 "common.wgsl",
                 "debug.wgsl",

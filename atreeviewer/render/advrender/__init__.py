@@ -34,11 +34,14 @@ from __future__ import annotations
 
 __all__ = [
     "abi",
+    "ao",
     "context",
     "ids",
     "loader",
     "params",
     "pipeline",
+    "post",
+    "raster",
     "sources",
 ]
 
