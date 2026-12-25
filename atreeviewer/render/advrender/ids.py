@@ -1,0 +1,484 @@
+"""Visibility ids and the deterministic sampling every ARP pass shares (owner dev1).
+
+``arp_abi.wgsl`` declares what a visibility texel means (``x`` draw id, ``y``
+primitive index, ``z`` node, ``w`` coverage) and the four pure helpers the passes
+sample with (``arp_hash2``, ``arp_hash3``, ``arp_r1``, ``arp_unit_angle``).  This
+module is the host side of exactly those: it writes the four words a texel holds and
+it reproduces the same number sequences on the CPU, which is what lets a test state
+"this frame is the next frame's input" without a GPU.
+
+The two halves of that job are different in kind, and the file keeps them separate:
+
+* The id half is exact.  ``pack_visibility`` and ``unpack_visibility`` are inverses on
+  the host, and the words they write are the words ``arp_visible`` reads, so a round
+  trip is a property rather than an approximation.  ``ARP_GROUND_ID`` is
+  ``params.GROUND_PLANE_ID``, which the shader spells ``ARP_GROUND_ID``; the test pins
+  all three.
+* The sampling half is a transcription.  The WGSL computes in ``f32``, so every
+  arithmetic step here is rounded back to ``f32`` with ``f32()`` and the coefficients
+  are the literals from the shader text.  That makes the sequence deterministic and
+  bit-for-bit reproducible on the host; it does not claim to equal a GPU's ``sin``,
+  which is a different implementation.  What a pass may rely on is that both sides
+  read the same coefficients, which is what ``tests/test_advrender_abi.py`` checks.
+
+Pure Python like ``abi.py``: ``math``, ``struct`` and the two sibling modules, which
+are themselves pure.  The numeric guards come from ``abi`` so that a bad argument is
+refused the same way by both.
+"""
+
+from __future__ import annotations
+
+import math
+import struct
+
+from . import params
+from .abi import _number, _refuse, _sequence, _whole, mat4_mul
+
+__all__ = [
+    "VIS_WORDS",
+    "VIS_BYTES",
+    "VIS_FORMAT",
+    "ARP_GROUND_ID",
+    "ARP_MISS",
+    "COVERAGE_HIT",
+    "COVERAGE_MISS",
+    "U32_MAX",
+    "I32_MIN",
+    "I32_MAX",
+    "R1_STEP",
+    "HASH_XY",
+    "HASH_YY",
+    "HASH_Z",
+    "HASH_SCALE",
+    "UNIT_CIRCLE",
+    "HALTON_BASES",
+    "MAX_MIP_LANES",
+    "f32",
+    "frac",
+    "hash2",
+    "hash3",
+    "r1",
+    "unit_angle",
+    "halton",
+    "sample_rotation",
+    "jitter_sequence",
+    "visibility_clear_value",
+    "pack_visibility",
+    "unpack_visibility",
+    "visibility_bytes",
+    "is_hit",
+    "is_ground",
+    "mip_chain_size",
+    "ortho_light_view_proj",
+    "aabb_center_radius",
+]
+
+#: A visibility texel is four ``u32`` channels, so 16 bytes -- one ``vec4<u32>``,
+#: which is also what group 0 binding 5 carries for a pass that needs a texel on
+#: the CPU side.
+VIS_WORDS = 4
+VIS_BYTES = 16
+VIS_FORMAT = "<4I"
+
+U32_MAX = 0xFFFFFFFF
+I32_MIN = -0x80000000
+I32_MAX = 0x7FFFFFFF
+
+#: The ground plane's draw id.  The analytic plane is not a node and gets no
+#: ``ArpDraw`` row, so it is named by this reserved id instead, exactly as
+#: ``arp_abi.wgsl`` does with ``ARP_GROUND_ID``.
+ARP_GROUND_ID = params.GROUND_PLANE_ID
+
+#: A cleared texel.  ``w`` is 0 there, so ``x`` and ``y`` are meaningless -- the
+#: shader comment says a caller must not read them, and ``unpack_visibility`` keeps
+#: that honest by reporting the miss instead of a plausible draw 0.
+ARP_MISS = 0
+COVERAGE_HIT = 1
+COVERAGE_MISS = 0
+
+#: ``arp_r1``'s step, and the coefficients of ``arp_hash2``/``arp_hash3``.  These
+#: literals are the sequence; a change here changes every sampled frame, so the test
+#: reads them out of the shader text rather than trusting this list.
+R1_STEP = 0.6180339887
+HASH_XY = 127.1
+HASH_YY = 311.7
+HASH_Z = 74.7
+HASH_SCALE = 43758.5453
+
+#: ``arp_unit_angle`` turns a low discrepancy number into a direction with this
+#: literal, which is the double rounded to the digits the shader spells.
+UNIT_CIRCLE = 6.28318530718
+
+#: Bases of the two dimensional Halton sequence used for the TAA jitter: ``x`` from
+#: base 2, ``y`` from base 3, so successive frames land in the gaps of the previous
+#: ones without repeating a sub-texel offset.
+HALTON_BASES = (2, 3)
+
+#: ``ArpHiZ.size.z`` is a mip count in a 32 bit lane; this is only the sanity ceiling
+#: a screen would never approach.
+MAX_MIP_LANES = 32
+
+
+# ---------------------------------------------------------------------------
+# f32 transcription helpers
+# ---------------------------------------------------------------------------
+
+
+def f32(value):
+    # type: (object) -> float
+    """``value`` rounded to the nearest IEEE-754 binary32, as a Python float."""
+    return struct.unpack("<f", struct.pack("<f", _number(value, "f32 value")))[0]
+
+
+def frac(value):
+    # type: (object) -> float
+    """``value - floor(value)``, the ``s - floor(s)`` the shader writes."""
+    number = _number(value, "fraction")
+    return number - math.floor(number)
+
+
+def hash2(x, y):
+    # type: (object, object) -> float
+    """``arp_hash2``: a stable hash of a texel, in ``0..1``."""
+    s = f32(f32(math.sin(f32(_number(x, "hash x") * HASH_XY
+                              + _number(y, "hash y") * HASH_YY))) * HASH_SCALE)
+    return f32(frac(s))
+
+
+def hash3(x, y, z):
+    # type: (object, object, object) -> float
+    """``arp_hash3``: the same hash with a third axis, for a per layer offset."""
+    s = f32(f32(math.sin(f32(_number(x, "hash x") * HASH_XY
+                              + _number(y, "hash y") * HASH_YY
+                              + _number(z, "hash z") * HASH_Z))) * HASH_SCALE)
+    return f32(frac(s))
+
+
+def r1(index, offset=0.0):
+    # type: (object, object) -> float
+    """``arp_r1``: the R1 (golden ratio) sequence, in ``0..1``.
+
+    ``index`` is the sample or frame number and ``offset`` the per pixel decorrelation
+    -- in the passes that is ``arp_hash2(texel)``, which is what ``sample_rotation``
+    composes here so that host and shader agree on one expression.
+    """
+    whole = _whole(index, "r1 index", 0, U32_MAX)
+    value = f32(f32(whole) * R1_STEP + f32(_number(offset, "r1 offset")))
+    return f32(frac(value))
+
+
+def unit_angle(t):
+    # type: (object) -> tuple
+    """``arp_unit_angle``: a direction on the unit circle from one hash value."""
+    arc = f32(_number(t, "unit angle input") * UNIT_CIRCLE)
+    return (f32(math.cos(arc)), f32(math.sin(arc)))
+
+
+def halton(index, base):
+    # type: (object, int) -> float
+    """The ``index`` th (1 based) value of the Halton sequence for ``base``.
+
+    The van-der-Corput reversal is exact for a power-of-two base and stays inside
+    ``0..1`` for base 3, which is all the jitter needs; nothing here is random, so a
+    frame index selects the same sub-texel offset on every machine.
+    """
+    base_i = _whole(base, "halton base", 2, 16)
+    number = _whole(index, "halton index", 1, U32_MAX)
+    result = 0.0
+    factor = 1.0
+    while number:
+        number, remainder = divmod(number, base_i)
+        factor /= base_i
+        result += remainder * factor
+    return result
+
+
+def sample_rotation(frame_index, pixel):
+    # type: (object, object) -> float
+    """The per pixel sample rotation, the host form of ``arp_r1(frame, arp_hash2(p))``.
+
+    GTAO and the contact march both start their spiral here, so a frame converges
+    under TAA without a noise texture.  ``pixel`` is the ``(x, y)`` texel coordinate
+    the pass loads at.
+    """
+    parts = _pixel(pixel)
+    return r1(frame_index, hash2(parts[0], parts[1]))
+
+
+def jitter_sequence(index, amplitude=1.0):
+    # type: (object, object) -> tuple
+    """The ``(dx, dy)`` sub-texel jitter of frame ``index``, centred on zero.
+
+    ``index`` is the 0 based TAA frame counter the camera block carries in
+    ``jitter.z``; it is mapped to the 1 based Halton term so frame 0 is the first
+    sample of the sequence rather than its origin.  ``amplitude`` is the radius in
+    texels the offset may reach -- ``0.5`` covers one texel, which is the largest
+    jitter that cannot sample outside the render target.  ``abi.pack_camera`` turns
+    the pair into a clip space row shear, so the offset stays constant in NDC.
+    """
+    frame = _whole(index, "jitter frame", 0, U32_MAX)
+    reach = _number(amplitude, "jitter amplitude")
+    return (f32((halton(frame + 1, HALTON_BASES[0]) * 2.0 - 1.0) * reach),
+            f32((halton(frame + 1, HALTON_BASES[1]) * 2.0 - 1.0) * reach))
+
+
+def mip_chain_size(width, height):
+    # type: (object, object) -> int
+    """How many mips a ``width`` x ``height`` target has: ``textureNumLevels``.
+
+    ``floor(log2(max(w, h))) + 1``, the same rule WebGPU uses when it clamps a
+    requested mip count, so this is the number a min-max build loop iterates and the
+    allocation size a view cache keys on.  Contract section 5.1 states the count as
+    ``ceil(log2(max(w, h)))``; the two agree for every size that is not an exact power
+    of two, and at a power of two this one is the extra level that reaches the final
+    reduction -- 1x1 for a square power of two, the last level the device allows
+    otherwise.  A caller that wants the literal section 5.1 number subtracts one there.
+    """
+    wide = _whole(width, "mip width", 1, U32_MAX)
+    high = _whole(height, "mip height", 1, U32_MAX)
+    longest = max(wide, high)
+    levels = int(math.floor(math.log(longest, 2.0))) + 1
+    # math.log of an exact power of two can land a hair below the integer; correct
+    # with the integer test rather than a tolerance so the answer is stable.
+    while levels > 1 and (1 << (levels - 1)) > longest:
+        levels -= 1
+    while (1 << levels) <= longest and levels < MAX_MIP_LANES:
+        levels += 1
+    return levels
+
+
+# ---------------------------------------------------------------------------
+# Visibility ids
+# ---------------------------------------------------------------------------
+
+
+def _pixel(pixel):
+    # type: (object) -> tuple
+    parts = _sequence(pixel, "pixel")
+    if len(parts) == 3:
+        parts = parts[:2]
+    if len(parts) != 2:
+        _refuse("pixel", pixel, "an x y pair")
+    return tuple(_number(part, "pixel component") for part in parts)
+
+
+def visibility_clear_value():
+    # type: () -> tuple
+    """The clear colour of the visibility target: four zeroes, i.e. sky.
+
+    ``w`` is the coverage bit, so a cleared texel is a miss whatever ``x`` and ``y``
+    hold; keeping them zero means a pass that ignores the warning still reads draw 0
+    primitive 0 rather than an arbitrary row of the draw table.
+    """
+    return (ARP_MISS, ARP_MISS, ARP_MISS, COVERAGE_MISS)
+
+
+def pack_visibility(draw_id, prim_id, node, coverage=COVERAGE_HIT):
+    # type: (object, object, object, object) -> tuple
+    """The four ``u32`` words one covered texel holds, in ``x y z w`` order.
+
+    ``draw_id`` indexes ``arp_draw_word`` (16 words per ``ArpDraw`` row) and is
+    ``ARP_GROUND_ID`` for the analytic plane; ``prim_id`` is the primitive index in
+    the *merged* buffer, which is ``abi.pack_draw_table``'s ``prim_base`` offset plus
+    the range local index; ``node`` is the ``ArpDraw.node`` value and therefore
+    signed, so it is written as its two's complement bits -- the same bits the shader
+    re-reads as ``i32``.  ``coverage`` defaults to a hit because a caller that packs a
+    texel has one; ``COVERAGE_MISS`` is what a clear writes.
+    """
+    words = (
+        _whole(draw_id, "draw id", 0, U32_MAX),
+        _whole(prim_id, "primitive id", 0, U32_MAX),
+        _whole(node, "node id", I32_MIN, I32_MAX) & U32_MAX,
+        _whole(coverage, "coverage", 0, U32_MAX),
+    )
+    return words
+
+
+def unpack_visibility(rgba):
+    # type: (object) -> tuple
+    """``(draw_id, prim_id, node, hit)`` for one visibility texel.
+
+    The inverse of ``pack_visibility``: ``node`` comes back signed, and the fourth
+    value is the coverage flag ``arp_is_hit`` tests, which is the only field a caller
+    may branch on before reading the other three.  A ground texel is
+    ``hit and draw_id == ARP_GROUND_ID``; ``is_ground`` says so in one call.
+    """
+    parts = _words(rgba)
+    return (parts[0], parts[1], _signed(parts[2]), parts[3] != COVERAGE_MISS)
+
+
+def visibility_bytes(rgba):
+    # type: (object) -> bytes
+    """One texel as the 16 bytes a ``vec4<u32>`` uniform or storage slot holds."""
+    return struct.pack(VIS_FORMAT, *_words(rgba))
+
+
+def is_hit(rgba):
+    # type: (object) -> bool
+    """Whether a texel was written, i.e. the ``w > 0`` of ``arp_is_hit``."""
+    return _words(rgba)[3] != COVERAGE_MISS
+
+
+def is_ground(rgba):
+    # type: (object) -> bool
+    """Whether a texel is the analytic plane, i.e. ``arp_is_ground``."""
+    parts = _words(rgba)
+    return parts[3] != COVERAGE_MISS and parts[0] == ARP_GROUND_ID
+
+
+def _words(value):
+    # type: (object) -> tuple
+    """``value`` as four ``u32`` words: a texel, a 4 tuple, or the 16 readback bytes.
+
+    Accepting the byte form keeps ``unpack_visibility`` usable on a buffer a host has
+    just read back, where the texel arrives as ``bytes`` and not as four numbers.
+    """
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raw = bytes(value)
+        if len(raw) != VIS_BYTES:
+            _refuse("visibility texel", value, "%d bytes" % VIS_BYTES)
+        parts = struct.unpack(VIS_FORMAT, raw)
+    else:
+        parts = _sequence(value, "visibility texel")
+        if len(parts) != VIS_WORDS:
+            _refuse("visibility texel", value, "%d words" % VIS_WORDS)
+    return tuple(_whole(part, "visibility word", 0, U32_MAX) for part in parts)
+
+
+def _signed(word):
+    # type: (int) -> int
+    """A ``u32`` channel read back as the ``i32`` ``ArpDraw.node`` was written as."""
+    value = word & U32_MAX
+    return value - (1 << 32) if value > I32_MAX else value
+
+
+# ---------------------------------------------------------------------------
+# Light space
+# ---------------------------------------------------------------------------
+
+
+def ortho_light_view_proj(light_dir, center, extent, near, far):
+    # type: (object, object, object, object, object) -> tuple
+    """The 16 row major floats of a shadow map's ``light_view_proj``.
+
+    ``light_dir`` is ``light.dir`` -- the *surface to light* direction, normalised
+    here -- so the eye sits at ``center + light_dir * (near + far) / 2`` and looks
+    back along it, which puts the scene centre at the middle of the light depth
+    window instead of at the near plane.  ``extent`` is the half size of the square
+    light frustum in world units (``shadow.extent``), and the projection is the
+    WebGPU window ``camera_util.perspective`` uses: NDC depth ``0..1``.
+
+    The result feeds ``abi.pack_shadow`` directly and is written as column major
+    there, like every matrix in ``ArpCamera`` and ``ArpShadow``.  Up is ``y`` with
+    ``camera_util.look_at``'s own fallback for a light straight overhead, so the
+    light basis agrees with the camera basis the rest of the frame uses.
+    """
+    toward = _direction(light_dir)
+    middle = _point(center, "light target")
+    reach = _number(extent, "light extent")
+    if reach <= 0.0:
+        _refuse("light extent", extent, "a positive number")
+    near_v = _number(near, "light near")
+    far_v = _number(far, "light far")
+    if far_v <= near_v:
+        _refuse("light far", far, "a value above light near")
+    depth = (near_v + far_v) * 0.5
+    eye = tuple(middle[axis] + toward[axis] * depth for axis in range(3))
+    view = _look_at(eye, middle, (0.0, 1.0, 0.0))
+    proj = [0.0] * 16
+    proj[0] = 1.0 / reach
+    proj[5] = 1.0 / reach
+    span = 1.0 / (near_v - far_v)
+    proj[10] = span
+    proj[11] = near_v * span
+    proj[15] = 1.0
+    return tuple(mat4_mul(proj, view))
+
+
+def _direction(value):
+    # type: (object) -> tuple
+    """A unit ``xyz`` triple, refusing a vector too short to point anywhere."""
+    parts = _point(value, "direction")
+    length = math.sqrt(sum(part * part for part in parts))
+    if length < 1.0e-6:
+        _refuse("direction", value, "a non zero vector")
+    return tuple(part / length for part in parts)
+
+
+def _point(value, what):
+    # type: (object, str) -> tuple
+    parts = _sequence(value, what)
+    if len(parts) != 3:
+        _refuse(what, value, "three numbers")
+    return tuple(_number(part, what + " component") for part in parts)
+
+
+def _look_at(eye, target, up):
+    # type: (tuple, tuple, tuple) -> list
+    """Row major view matrix, the pure Python form of ``camera_util.look_at``.
+
+    Kept local and line for line equivalent -- including the straight-down fallback
+    and the degenerate cross product guard -- because a shadow pass whose light basis
+    differs from the camera basis by a sign is a whole frame of wrong depth.
+    """
+    forward = [target[axis] - eye[axis] for axis in range(3)]
+    if math.sqrt(sum(part * part for part in forward)) < 1.0e-6:
+        forward = [0.0, 0.0, -1.0]
+    length = math.sqrt(sum(part * part for part in forward))
+    z_axis = [-part / length for part in forward]
+    up_axis = list(up)
+    if abs(sum(z_axis[axis] * up_axis[axis] for axis in range(3))) > 0.999:
+        up_axis = ([0.0, 0.0, 1.0] if abs(z_axis[1]) > 0.99
+                   else [0.0, 1.0, 0.0])
+    x_axis = [up_axis[1] * z_axis[2] - up_axis[2] * z_axis[1],
+              up_axis[2] * z_axis[0] - up_axis[0] * z_axis[2],
+              up_axis[0] * z_axis[1] - up_axis[1] * z_axis[0]]
+    x_norm = math.sqrt(sum(part * part for part in x_axis))
+    if x_norm < 1.0e-6:
+        x_axis = [1.0, 0.0, 0.0]
+        x_norm = 1.0
+    x_axis = [part / x_norm for part in x_axis]
+    y_axis = [z_axis[1] * x_axis[2] - z_axis[2] * x_axis[1],
+              z_axis[2] * x_axis[0] - z_axis[0] * x_axis[2],
+              z_axis[0] * x_axis[1] - z_axis[1] * x_axis[0]]
+    rows = []
+    for basis in (x_axis, y_axis, z_axis):
+        shift = -sum(basis[axis] * eye[axis] for axis in range(3))
+        rows.append(list(basis) + [shift])
+    rows.append([0.0, 0.0, 0.0, 1.0])
+    flat = []
+    for row in rows:
+        flat.extend(row)
+    return flat
+
+
+def aabb_center_radius(aabb):
+    # type: (object) -> tuple
+    """``(center, radius)`` of an axis aligned box, as ``(cx, cy, cz)`` and a float.
+
+    ``aabb`` is the ``((minx, miny, minz), (maxx, maxy, maxz))`` pair the scene
+    reports, or the same six numbers flat.  The radius is the circumsphere, which is
+    what a Hi-Z or shadow extent needs; an empty box gets ``1.0`` rather than zero so
+    a caller cannot divide by it -- the same floor ``camera_util.bounds_center_radius``
+    uses, kept so a host side cull and a shader side cull agree.
+    """
+    parts = _sequence(aabb, "aabb")
+    if len(parts) == 6:
+        lo = tuple(_number(part, "aabb minimum") for part in parts[:3])
+        hi = tuple(_number(part, "aabb maximum") for part in parts[3:])
+    elif len(parts) == 2:
+        lo = _point(parts[0], "aabb minimum")
+        hi = _point(parts[1], "aabb maximum")
+    else:
+        _refuse("aabb", aabb, "two corners or six numbers")
+        lo = (0.0, 0.0, 0.0)
+        hi = (0.0, 0.0, 0.0)
+    for axis in range(3):
+        if hi[axis] < lo[axis]:
+            _refuse("aabb", aabb, "maximum at or above minimum on every axis")
+    center = tuple((lo[axis] + hi[axis]) * 0.5 for axis in range(3))
+    span = tuple(hi[axis] - lo[axis] for axis in range(3))
+    radius = math.sqrt(sum(part * part for part in span)) * 0.5
+    if radius <= 0.0:
+        radius = 1.0
+    return center, radius
