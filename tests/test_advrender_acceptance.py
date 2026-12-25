@@ -1,0 +1,1578 @@
+"""ARP frame acceptance suite: what a bypass frame has to prove (owner dev2).
+
+Runnable two ways, no pytest (contract 7)::
+
+    py -3.11 -m unittest tests.test_advrender_acceptance
+    ATREEVIEWER_FULL=1 py -3.11 -m unittest tests.test_advrender_acceptance
+
+Two tiers, split the way ``tests/test_advrender_ao.py`` splits its own:
+
+* ``TestArpParameterModel`` needs no device and always runs. It pins the switch
+  shape, the value domains and the declared sample count that every frame case
+  below reads its own limits from.
+* ``TestArpFrame`` samples actual pictures. Every case is gated on
+  ``ATREEVIEWER_FULL=1`` AND a live device, in ``setUp``, so a machine with no
+  backend skips with a reason instead of failing, and so the default tier never
+  pays for a converged frame chain that would blow the 50 s selftest budget.
+
+No golden hash and no remembered level: every picture claim here is either exact
+(two byte streams equal, one mask empty, one channel dominance flip) or ordered
+(a monotone chain of frame means, a centroid nearer one face than another), and
+each case states in its docstring the mechanism that makes the relation hold
+rather than merely the numbers it saw. Where a magnitude does appear it is a
+ratio between two quantities measured inside the same case, or a border argument
+about one texel of sampling disagreement, never a constant copied out of a run.
+
+The driver shape is ``cache/arp_probe/arp_frame_trace.py``: ``make_renderer``,
+then ``set_materials`` *before* ``set_items`` (``_rebuild_draws`` skips an item
+whose material bind group is missing, so items first would hand back an empty
+frame -- the same ordering ``Controller._frame`` states for the CLI), then
+``set_camera``, then the ARP state, then the seam switch last, then
+``render_to_array``, which pumps to ``convergence_frames_needed()`` == 0 before
+it downloads. The fixtures are ``tests/test_render_channels.py``'s, not a second
+copy of a cube.
+
+Every frame case is green except the shadow group's two, which stay red on purpose
+and describe product behaviour rather than test bugs:
+``test_the_shadow_group_is_reported_live_and_darkens_the_frame`` and
+``test_the_shadow_controls_are_ordered_by_the_filter_they_name``. The stage paints the
+caster -- one draw call, the cube's twelve triangles -- and the shading pass binds the
+map, but the bias the volume packs erases the result, so toggling ``shadow.enable`` at
+the shipped defaults changes no texel of 144000 while the pass reports itself encoded.
+The two cases each carry the measured numbers and the law they are waiting on.
+"""
+
+from __future__ import annotations
+
+import ast
+import os
+import re
+import sys
+import unittest
+
+# Make the package importable when run as a script from the worktree root or
+# from the tests directory, exactly as the other render suites do.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.dirname(_HERE)
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+import numpy as np  # noqa: E402
+
+from atreeviewer.render import offscreen  # noqa: E402
+from atreeviewer.render import renderer as renderer_module  # noqa: E402
+from atreeviewer.render.advrender import params as arp_params  # noqa: E402
+from atreeviewer.render.advrender import pipeline as arp_pipeline  # noqa: E402
+
+FULL = os.environ.get("ATREEVIEWER_FULL", "") == "1"
+
+SHADERS_DIR = os.path.join(_ROOT, "atreeviewer", "render", "shaders")
+ADVRENDER_DIR = os.path.join(_ROOT, "atreeviewer", "render", "advrender")
+
+#: The frame size ``tests/test_render_channels.py`` frames its fixtures at, so
+#: ``fit_view``'s aspect and the viewport agree and the cube is not sheared.
+WIDTH, HEIGHT = 480, 300
+OTHER_WIDTH, OTHER_HEIGHT = 432, 270
+
+#: ``luma > EMPTY_LUMA`` is the ARP geometry mask. The tone map is a fullscreen
+#: pass over a cleared window, and every arm of this suite measures byte 0 in all
+#: three channels where nothing was hit, so a positive luma means a shaded texel
+#: and not a dark shade of one.
+EMPTY_LUMA = 0.5
+
+
+def _nothing(*_args):
+    """A cleanup body whose only work is to keep its arguments referenced until it runs."""
+
+
+def _channels():
+    """The module that owns the offscreen fixtures, imported on first use.
+
+    Imported lazily so the default tier never pays for the render stack's import
+    chain a second time and, more importantly, so no wgpu device is created
+    unless a frame case actually runs.
+    """
+    from tests import test_render_channels as trc
+
+    return trc
+
+
+class TestArpParameterModel(unittest.TestCase):
+    """The table, the switch set and the declared sample count: no device, no frame."""
+
+    def test_the_table_is_the_single_source_of_the_switch_shape(self):
+        """SPEC 8's parameter table, and the accessors that must agree with it.
+
+        The counts are the contract's, not a snapshot of a mood: nine groups, one
+        entry per name, and every helper reading the same ``ARP_PARAMS`` tuple
+        rather than a list somebody kept beside it. ``format_value``/``parse`` are
+        the CLI's round trip (README's ``arp <key> <value>`` verb), so a default
+        that does not survive text form would make ``arp reset`` answer a different
+        number than the panel shows.
+        """
+        self.assertEqual(49, len(arp_params.ARP_PARAM_NAMES))
+        self.assertEqual(49, len(arp_params.ARP_PARAMS))
+        self.assertEqual(9, len(arp_params.ARP_GROUPS))
+        self.assertEqual(len(arp_params.ARP_PARAM_NAMES),
+                         len(set(arp_params.ARP_PARAM_NAMES)))
+        partition = []
+        for group in arp_params.ARP_GROUPS:
+            partition.extend(arp_params.names_in_group(group))
+        self.assertEqual(sorted(arp_params.ARP_PARAM_NAMES), sorted(partition),
+                         "a table key is in no group or in two of them")
+        defaults = arp_params.defaults()
+        self.assertEqual(set(arp_params.ARP_PARAM_NAMES), set(defaults))
+        for item in arp_params.ARP_PARAMS:
+            self.assertIs(item, arp_params.spec(item.name))
+            self.assertEqual(item.default, defaults[item.name], item.name)
+            self.assertEqual(item.group, arp_params.group_of(item.name), item.name)
+            self.assertIn(item.kind, arp_params.KINDS)
+            if item.kind in ("float", "count"):
+                self.assertLessEqual(item.minimum, item.maximum, item.name)
+        self.assertEqual(defaults, arp_params.normalize(defaults))
+        self.assertEqual((), arp_params.changed(defaults, defaults))
+        for key in arp_params.ARP_PARAM_NAMES:
+            text = arp_params.format_value(key, defaults[key])
+            self.assertEqual(defaults[key], arp_params.parse(key, text),
+                             "%s does not survive its own CLI text form" % key)
+
+    def test_out_of_domain_values_are_refused_by_name(self):
+        """A refused value never reaches the frame, and the sentence names the domain.
+
+        ``params.coerce`` is the only gate between the panel, the ``arp`` verb and
+        the packed ``ARPPARAMS`` block, so it has to reject a number outside its
+        slider, a mode outside its choices, a count outside its ladder and a vector
+        of the wrong arity -- each with the accepted set written into the message,
+        because the refusal is what the status bar shows the user (contract 10.73:
+        a rejected value must not move the table either).
+        """
+        cases = (
+            ("ground.offset", 0.5, "0..0.05"),
+            ("dfao.range", 2.0, "0..1"),
+            ("tone.exposure", -1.0, "0..8"),
+            ("tone.operator", "none", "aces, filmic, reinhard"),
+            ("shadow.mode", "cascade", "pcf, pcss, vsm"),
+            ("dfao.steps", 3, "2, 4, 6, 8, 12, 16"),
+            ("gtao.samples", 7, "4, 8, 16, 32"),
+            ("light.dir", (1.0, 2.0), "three numbers"),
+            ("ground.color", "red", "three numbers"),
+        )
+        for name, value, wanted in cases:
+            with self.assertRaises(ValueError) as caught:
+                arp_params.coerce(name, value)
+            message = str(caught.exception)
+            self.assertIn("arp " + name, message, message)
+            self.assertIn(wanted, message, message)
+            self.assertNotIn("\n", message, message)
+        self.assertFalse(arp_params.is_known("ground.aos"))
+        with self.assertRaises(ValueError):
+            arp_params.coerce("ground.aos", True)
+        state = arp_params.defaults()
+        with self.assertRaises(ValueError):
+            broken = dict(state)
+            broken["tone.white"] = 0.0
+            arp_params.normalize(broken)
+        self.assertEqual(state, arp_params.normalize(state))
+
+    def test_the_mode_code_maps_cover_every_mode_choice(self):
+        """The ABI spells the two enumerated keys as integers; the table owns the names.
+
+        ``TONE_OPERATOR_CODE`` and ``SHADOW_MODE_CODE`` are the packer's side of
+        ``tone.operator`` and ``shadow.mode``. A choice the map did not know would
+        pack as 0, which is a legal code for a different entry, so the two tables
+        have to agree exactly and the default has to be a name the shader decodes.
+        """
+        self.assertEqual(("aces", "filmic", "reinhard"),
+                         tuple(arp_params.spec("tone.operator").choices))
+        self.assertEqual(set(arp_params.spec("tone.operator").choices),
+                         set(arp_params.TONE_OPERATOR_CODE))
+        self.assertEqual(set(arp_params.spec("shadow.mode").choices),
+                         set(arp_params.SHADOW_MODE_CODE))
+        self.assertEqual(1, arp_params.TONE_OPERATOR_CODE["aces"],
+                         "the table's default tone operator is not the code 1 the shader decodes")
+        self.assertEqual("aces", arp_params.defaults()["tone.operator"])
+        self.assertEqual(arp_params.GROUND_PLANE_ID, 4294967295)
+        self.assertEqual("arp_enable", arp_params.WGSL_FIELD_OVERRIDES["enable"])
+
+    def test_arp_targets_are_declared_single_sample_without_a_second_probe(self):
+        """SPEC 5.2 from the declaration side; the device side is in the frame tier.
+
+        ``ARP_TARGET_SAMPLES`` is a module constant and not something derived from
+        state, which is why none of the table's sample-ish keys (``gtao.samples``,
+        ``shadow.samples``, ``contact.steps`` -- all march and PCF counts) can lift
+        an ARP attachment above one sample. The live-set half of the same rule is
+        ``TestArpFrame.test_a_live_arp_frame_allocates_only_single_sample_targets``.
+
+        The other half is that "how many samples does this device give the shipped
+        chain" is asked once. ``device.msaa_sample_count`` is that single probe --
+        README says the shipped 4x is decided by it and nothing else -- so no module
+        under ``advrender`` may read it in code: a second call is a second answer, which
+        is how a rule like this acquires a drift path. The scan is over the syntax tree
+        rather than the text because ``advrender/__init__.py`` documents the rule in its
+        own module docstring, and a test that failed on prose would only teach the next
+        reader to delete the sentence.
+        """
+        self.assertEqual(1, renderer_module.ARP_TARGET_SAMPLES)
+        self.assertEqual(32, renderer_module.ARP_CONVERGENCE_FRAMES)
+        for key in ("gtao.samples", "shadow.samples", "dfao.steps", "contact.steps"):
+            self.assertEqual("count", arp_params.spec(key).kind, key)
+        for name in sorted(os.listdir(ADVRENDER_DIR)):
+            if not name.endswith(".py"):
+                continue
+            path = os.path.join(ADVRENDER_DIR, name)
+            with open(path, encoding="ascii") as handle:
+                tree = ast.parse(handle.read(), path)
+            for node in ast.walk(tree):
+                self.assertNotEqual("msaa_sample_count", getattr(node, "attr", None),
+                                    "advrender/%s asks the MSAA probe a second time" % name)
+
+    def test_the_history_clear_keys_are_keys_a_frame_can_move(self):
+        """Two tables decide what drops an accumulation, and they must not disagree.
+
+        ``pipeline._state_key`` is the pipeline's answer: only switch-shaped keys are
+        part of it, so a continuous knob cannot cost a reconvergence by itself -- its
+        docstring's reason for leaving a radius out is that restarting for one "would throw
+        away a converged image for a change the accumulation is designed to average".
+        ``renderer.ARP_HISTORY_KEYS`` is the seam's answer: the keys ``set_arp_params``
+        clears the history for without waiting for the next frame's comparison. Three
+        relations follow and all are pinned here. Every name the seam lists has to be a key
+        the table knows *and* a key a caller can actually move off its default, or the entry
+        is dead text that can never appear in ``params.changed`` and so never fires. Every
+        gate in ``_SWITCHES`` -- the map that decides which pass runs -- has to be inside the
+        state key, or a switch can change the route while the accumulation goes on averaging
+        frames of the old one; and toggling one has to change the key. Nothing the state key
+        reads may be a name the table does not have.
+
+        The two lists are deliberately not equal, and one difference in each direction is
+        worth recording rather than asserting. The seam also clears on ``enable``, which is
+        not in the state key because the master switch does not need a comparison to be
+        noticed: ``set_arp_enabled`` runs its own teardown. And the seam also clears on
+        ``shadow.extent``, which the pipeline's key omits on purpose -- an extent is a radius
+        inside a pass, not a change of which texel a pass reads, so the accumulation is
+        supposed to average it. That entry therefore throws away a converged picture for a
+        change the other table says is free to accept; it is unobservable today because no
+        shadow pass is registered at all, so it is recorded here and in the run report
+        instead of asserted as a law the frame tier could check.
+        """
+        self.assertEqual(("shadow", "visibility", "hiz", "shading", "dfao", "gtao",
+                          "contact", "composite", "taa", "smaa", "tonemap"),
+                         tuple(arp_pipeline.PASS_SLOTS))
+        self.assertEqual(tuple(arp_pipeline.PASS_SLOTS), tuple(arp_pipeline.stage_names()))
+        for name in arp_pipeline.CORE_SLOTS:
+            self.assertIn(name, arp_pipeline.PASS_SLOTS)
+        self.assertEqual(32, arp_pipeline.ARP_CONVERGENCE_FRAMES)
+        for name in renderer_module.ARP_HISTORY_KEYS:
+            self.assertIn(name, arp_params.ARP_PARAM_NAMES,
+                          "the seam clears history for a key the table does not have")
+        state = arp_params.defaults()
+        key = arp_pipeline._state_key(state)
+        switch_keys = {name for name, _value in key}
+        for name, value in (("tone.exposure", 4.0), ("gtao.power", 4.0),
+                            ("light.dir", (0.0, 1.0, 0.0)),
+                            ("ground.color", (1.0, 0.0, 0.0)), ("contact.length", 0.9),
+                            ("taa.jitter", 0.0), ("dfao.range", 1.0)):
+            moved = dict(state)
+            moved[name] = value
+            self.assertEqual(key, arp_pipeline._state_key(moved),
+                             "%s only changes a value inside one pass and must not move the "
+                             "switch key" % name)
+        for name in switch_keys:
+            self.assertIn(name, arp_params.ARP_PARAM_NAMES,
+                          "the pipeline gates the accumulation on a key it invented: %s" % name)
+        for name, gate in arp_pipeline._SWITCHES.items():
+            if not gate:
+                continue
+            self.assertIn(gate, switch_keys,
+                          "%s is gated by %s, a key the accumulation would not notice"
+                          % (name, gate))
+            self.assertIn(gate, arp_params.ARP_PARAM_NAMES,
+                          "%s is gated by a key the table does not have" % name)
+            flipped = dict(state)
+            flipped[gate] = not state[gate]
+            self.assertNotEqual(key, arp_pipeline._state_key(flipped),
+                                "toggling %s leaves the switch key alone" % gate)
+        for name in renderer_module.ARP_HISTORY_KEYS:
+            item = arp_params.spec(name)
+            if item.kind == "bool":
+                value = not state[name]
+            elif item.choices:
+                value = next(v for v in item.choices if v != state[name])
+            else:
+                value = item.maximum
+            moved = dict(state)
+            moved[name] = value
+            self.assertNotEqual(state[name], value,
+                                "%s has no second value in its own domain" % name)
+            self.assertIn(name, arp_params.changed(state, arp_params.normalize(moved)),
+                          "the seam lists %s as a history key, but no value of it can ever "
+                          "register as a change" % name)
+
+    def test_every_table_key_reaches_the_frame(self):
+        """A key in the table is a promise that something on the way to a frame reads it.
+
+        The law: each of the 49 names has at least one consumer outside the table
+        itself -- a WGSL field the packed ``ARPPARAMS`` block exposes, spelled by
+        ``params.wgsl_field`` (which is why ``enable`` arrives as ``arp_enable``), or the
+        key named as a string in a module that builds the frame, ``renderer.py`` included
+        because the seam packs part of the shadow block itself. ``params.py`` is excluded
+        deliberately: its lane table mentions all 49 keys, so counting it would make the
+        check vacuous. A key with no consumer is not a switch waiting for a stage to
+        notice it, it is a dead row the panel can move while the picture never answers,
+        and no sentence in ``fidelity_notes()["arp"]`` can ever say so because no code is
+        on a path where learning it was skipped would mean anything.
+
+        FINDING, once red and now a live invariant rather than a promise. Two keys
+        reached nothing when the group landed. ``ground.ao`` ("Ground Receives AO", flag
+        lane 3 of ``arp_abi.wgsl:ArpParams``) was packed and never sampled:
+        ``arp_shade.wgsl`` branched on ``arp_params.ground_shadow`` for the shadow term
+        alone and the composite in ``arp_post.wgsl`` multiplied
+        ``min(gtao, dfao) * contact`` with no test for what the texel is, so the plane was
+        darkened by a term the table offered the user a switch for. It is read now by
+        ``arp_ao.wgsl:arp_ao_ground_exempt``, which every AO kernel tests before it stores,
+        which is what makes the flag mean something in either direction. ``shadow.vsm_blur``
+        was lane 46 written and never sampled, because ``arp_lib_shadow.wgsl`` takes its
+        smoothing width from a uniform field while ``shadow.py`` had kept a constant of its
+        own; the stage now reads the key into the radius it uploads, so the lane is asked
+        about rather than inherited.
+
+        The check is textual, and it is weak in a stated direction: a module may name a key
+        in a dict it never consults, and a WGSL field may be declared in ``ArpParams`` and
+        only ever stored to. The frame cases are what turns "someone wrote the word" into
+        "moving it moves texels", and they say so per group --
+        ``test_the_gtao_group_darkens_the_picture`` and its neighbours.
+        """
+        shaders = {}
+        for name in sorted(os.listdir(SHADERS_DIR)):
+            if name.endswith(".wgsl") and name != "arp_abi.wgsl":
+                with open(os.path.join(SHADERS_DIR, name), encoding="ascii") as handle:
+                    shaders[name] = handle.read()
+        modules = {}
+        for name in sorted(os.listdir(ADVRENDER_DIR)):
+            if name.endswith(".py") and name != "params.py":
+                with open(os.path.join(ADVRENDER_DIR, name), encoding="ascii") as handle:
+                    modules[name] = handle.read()
+        with open(os.path.join(_ROOT, "atreeviewer", "render", "renderer.py"),
+                  encoding="ascii") as handle:
+            modules["renderer.py"] = handle.read()
+        dead = []
+        for key in arp_params.ARP_PARAM_NAMES:
+            field = arp_params.wgsl_field(key)
+            pattern = re.compile(r"\b" + re.escape(field) + r"\b")
+            readers = [name for name, source in shaders.items() if pattern.search(source)]
+            readers += [name for name, source in modules.items()
+                        if '"' + key + '"' in source or "'" + key + "'" in source]
+            if not readers:
+                dead.append("%s (block field %s)" % (key, field))
+        self.assertEqual([], dead,
+                         "arp table keys nothing reads, so the panel can move them and "
+                         "no frame changes: %s" % ", ".join(dead))
+
+
+class TestArpFrame(unittest.TestCase):
+    """Frame cases: skipped whole when the FULL tier or a live device is absent.
+
+    The gate lives in ``setUp`` (calling ``skipTest`` there) because unittest runs
+    ``setUp`` before the test body, so a body-level skip would still pay for the
+    device probe -- the same reason ``tests/test_advrender_ao.py`` gives for
+    ``TestAoGpu``. Every arm is built through ``new_renderer``, which registers the
+    disposal, so a case that fails halfway leaves no renderer behind.
+    """
+
+    def setUp(self):
+        if not FULL:
+            self.skipTest("ARP frame case: ATREEVIEWER_FULL=1 required")
+        trc = _channels()
+        if trc._STATE.get("device") is None and trc._STATE.get("skip") is None:
+            trc.setUpModule()
+        self.device = trc._STATE.get("device")
+        if self.device is None:
+            self.skipTest("no wgpu device for the ARP frame cases: %s"
+                          % (trc._STATE.get("skip") or "the probe returned none"))
+        self.trc = trc
+
+    # -- drivers ----------------------------------------------------------
+
+    def new_renderer(self, width=None, height=None):
+        """A renderer holding the shared cube fixture.
+
+        Materials before items, for the reason ``Controller._frame`` gives:
+        ``_rebuild_draws`` skips an item whose material bind group is missing, so a
+        row that has not been uploaded yet draws as nothing.
+        """
+        renderer = offscreen.make_renderer(width or WIDTH, height or HEIGHT,
+                                           device=self.device)
+        self.addCleanup(renderer.dispose)
+        renderer.set_materials(self.trc._STATE["default_materials"])
+        renderer.set_items([self.trc._STATE["cube_item"]])
+        renderer.set_camera(*self.trc._STATE["cube_camera"])
+        return renderer
+
+    def arp_frame(self, background=True, **over):
+        """One converged ARP frame, plus the renderer that made it.
+
+        Both switches move together because the controller says they must:
+        ``Controller.ARP_SWITCH_KEY`` is ``enable``, and writing that key arms the
+        branch in the same step, so "table enable true, seam off" is not a state the
+        application can reach -- and the table's ``enable`` is what
+        ``arp_ground.wgsl`` tests before it draws the plane.
+
+        A fresh renderer per arm is not tidiness, it is the law: any
+        ``set_arp_params`` call bumps the scene revision, and ``_sync_state`` treats a
+        new revision as a reason to drop the accumulation, so arms driven from one
+        kept renderer would measure a partially refilled history.
+        ``test_the_same_state_requested_twice_returns_the_same_bytes`` is what makes
+        the fresh-session form meaningful.
+        """
+        state = arp_params.defaults()
+        state["enable"] = True
+        state.update(over)
+        renderer = self.new_renderer()
+        if not background:
+            renderer.set_background_enabled(False)
+        renderer.set_arp_params(state)
+        renderer.set_arp_enabled(True)
+        return renderer, offscreen.render_to_array(renderer)
+
+    def shipped_frame(self, background=True):
+        renderer = self.new_renderer()
+        if not background:
+            renderer.set_background_enabled(False)
+        return renderer, offscreen.render_to_array(renderer)
+
+    def multi_range_renderer(self):
+        """A renderer holding a body that carries more than one material range.
+
+        The cube fixture cannot exercise a per-range read: it is one range, so row 0 of
+        every merged stream is the only row anyone asks for. ``brick_voxel_geometry`` is
+        two separated boxes over two ranges, which is what makes it worth a fixture of its
+        own rather than another camera on the cube.
+        """
+        from atreeviewer.render import _fake, camera_util
+        from atreeviewer.render.geometry import RenderItem
+
+        voxels = _fake.brick_voxel_geometry(representation_index=2, lod_error=0.12)
+        # ``GpuGeometry.owner`` is a weakref back to the decoded source, and the cpu
+        # re-pack that feeds the merged streams refuses a geometry whose source has been
+        # collected -- it is the only merge path left when the uploaded buffers carry no
+        # COPY_SRC. A live scene owns its model, so the fixture has to own its source for
+        # as long as the case runs, which is what the cleanup registration is for.
+        self.addCleanup(_nothing, voxels)
+        identity = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        renderer = offscreen.make_renderer(WIDTH, HEIGHT, device=self.device)
+        self.addCleanup(renderer.dispose)
+        renderer.set_materials(self.trc._STATE["default_materials"])
+        geometry = renderer.geometry_cache.upload(voxels, identity)
+        renderer.set_items([RenderItem(
+            geo=geometry, node=2, representation_index=2)])
+        renderer.set_camera(*camera_util.fit_view(
+            voxels.bounds, float(WIDTH) / float(HEIGHT))[:3])
+        renderer.set_background_enabled(False)
+        return renderer
+
+    def multi_range_arp_frame(self, **over):
+        """The same body through the bypass chain, on its own renderer."""
+        renderer = self.multi_range_renderer()
+        state = arp_params.defaults()
+        state["enable"] = True
+        state.update({"ground.enable": False, "shadow.enable": False,
+                      "gtao.enable": False, "contact.enable": False,
+                      "dfao.enable": False, "taa.enable": False,
+                      "light.ambient_intensity": 1.0})
+        state.update(over)
+        renderer.set_arp_params(state)
+        renderer.set_arp_enabled(True)
+        return renderer, offscreen.render_to_array(renderer)
+
+    def visibility_draws(self, renderer):
+        """How many table rows the visibility raster was handed for this frame."""
+        members = dict(renderer._arp.stage("visibility").members)
+        return int(members["arp-visibility"].stats().get("draws", 0))
+
+    # -- readouts ---------------------------------------------------------
+
+    @staticmethod
+    def luma(pixels):
+        return pixels[:, :, :3].astype(np.float64).mean(axis=2)
+
+    def painted(self, pixels):
+        return self.luma(pixels) > EMPTY_LUMA
+
+    def changed_texels(self, left, right):
+        return int((np.abs(left.astype(np.int32) - right.astype(np.int32))
+                    .max(axis=2) > 0).sum())
+
+    def passes(self, renderer):
+        return renderer.stats()["arp"]["pipeline"]["passes"]
+
+    def pass_line(self, renderer, name):
+        report = self.passes(renderer)[name]
+        return ("%s registered=%s in_route=%s encoded=%s encodes=%d skips=%d failures=%d "
+                "reason=%s" % (name, report["registered"], report["in_route"],
+                               report["encoded"], report["encodes"], report["skips"],
+                               report["failures"], report["last_reason"] or "none"))
+
+    # -- the shipped path is not rewritten ---------------------------------
+
+    def test_turning_arp_back_off_restores_the_shipped_readback_byte_for_byte(self):
+        """SPEC 7.1's first promise: the bypass is a side path, not a rewrite.
+
+        Three readbacks of one scene have to be one byte stream: a renderer never
+        told about ARP, one handed the table's defaults with the seam still off, and
+        one that ran a full converged ARP frame and was then switched off again. The
+        third is the load-bearing case -- an ARP session must not leave so much as a
+        cleared target or a stale uniform behind -- and it is why the seam is one
+        ``if`` deep in ``_render``: everything below the ``_arp_enabled`` branch
+        (pass A, the resolve, pass B) runs exactly as it would have.
+
+        The colours of the two paths are not comparable and this case does not
+        compare them: the shipped arm draws the fake cube with the unlit
+        ``vertex_normal`` material the stock table gives it, so the agreement asserted
+        is only ever between two shipped-path frames. ``_arp_note_lane`` is asserted
+        with it: ``None`` before a first frame, ``[]`` once the branch is let go.
+        """
+        _untouched, untouched = self.shipped_frame()
+        armed = self.new_renderer()
+        armed.set_arp_params(arp_params.defaults())
+        defaults_off = offscreen.render_to_array(armed)
+        self.assertEqual(0, self.changed_texels(untouched, defaults_off),
+                         "handing a renderer the ARP table changed its shipped frame in "
+                         "%d texels" % self.changed_texels(untouched, defaults_off))
+        self.assertIsNone(armed._arp,
+                          "_ensure_arp built a pipeline for a session that never asked")
+        self.assertIsNone(armed.fidelity_notes()["arp"],
+                          "the arp note lane is populated for a session that never ran")
+        used, _arp_frame = self.arp_frame()
+        self.assertTrue(used.stats()["arp"]["active"], used.stats()["arp"]["reason"])
+        used.set_arp_enabled(False)
+        restored = offscreen.render_to_array(used)
+        self.assertEqual(0, self.changed_texels(untouched, restored),
+                         "an ARP session left the shipped readback different in %d texels"
+                         % self.changed_texels(untouched, restored))
+        section = used.stats()["arp"]
+        for key in ("enabled", "asked", "active"):
+            self.assertIs(False, section[key], key)
+        self.assertEqual(renderer_module.ARP_TARGET_SAMPLES, section["samples"])
+        self.assertEqual([], used.fidelity_notes()["arp"],
+                         "the note lane still carries sentences after the branch was let go")
+        self.assertEqual(0, used.convergence_frames_needed(),
+                         "an off session still asks the viewport for convergence frames")
+        self.assertGreaterEqual(section["frames"], arp_pipeline.ARP_CONVERGENCE_FRAMES,
+                                "the session claims it went active after only %d frames"
+                                % section["frames"])
+        self.assertEqual(0, self.changed_texels(restored, offscreen.render_to_array(used)),
+                         "the shipped path behind a finished ARP session is not stable")
+
+    def test_the_same_state_requested_twice_returns_the_same_bytes(self):
+        """Determinism, because every other claim in this file is a byte comparison.
+
+        Two renderers, same fixture, same table, each pumped to convergence by the
+        same call, agree texel for texel. The TAA history and the jitter sequence are
+        the two ways to break that, and both are keyed to the frame index rather than
+        to wall time or a process-wide counter, so a converged frame is a function of
+        the state alone. Without this case the byte-equality claims below would be
+        indistinguishable from luck.
+        """
+        over = {"ground.enable": True, "light.dir": (1.0, 1.0, 0.0)}
+        _first, left = self.arp_frame(**over)
+        _second, right = self.arp_frame(**over)
+        self.assertEqual(0, self.changed_texels(left, right),
+                         "the same ARP state answered %d different texels"
+                         % self.changed_texels(left, right))
+        _third, flipped = self.arp_frame(**dict(over, **{"tone.operator": "filmic"}))
+        self.assertNotEqual(0, self.changed_texels(left, flipped),
+                            "a table change answered the identical frame")
+
+    # -- what the frame is made of ----------------------------------------
+
+    def test_the_ground_plane_is_an_arp_only_object_that_follows_its_knobs(self):
+        """SPEC 5's synthetic ground: a plane the shipped path has never heard of.
+
+        ``sources.py`` contributes one extra draw whose node id is
+        ``GROUND_PLANE_ID`` and whose extent comes from ``ground.size``/
+        ``ground.offset``, and ``arp_ground.wgsl`` skips it unless both the master
+        ``arp_enable`` flag and ``ground_enable`` are set. Four consequences, all
+        asserted:
+
+        * the plane exists only inside ARP -- the same table on a renderer whose seam
+          is off is byte identical to the plain shipped frame;
+        * adding it is additive: no texel the object-only frame painted goes missing,
+          the new region reaches the left, right and bottom borders (what a plane of
+          ``ground.size`` 6 under a fitted camera must do), its rows are contiguous
+          from the horizon down, and the horizon lands inside the object's own
+          vertical span rather than above it, because the plane runs through the
+          scene centre at a camera pitched down from there;
+        * ``ground.color`` is the plane's albedo: every plane texel changes, and no
+          texel that both arms leave unpainted changes, which is exact rather than a
+          threshold because ARP writes a hard zero where nothing was hit. The change
+          is not perfectly confined -- some texels inside the object's silhouette move
+          a level, because the TAA accept box of a texel that borders the plane reads
+          the plane into it -- so what is asserted is the ratio: the plane's own mean
+          change dominates its bleed;
+        * ``ground.offset`` sinks the plane, so the region it adds can only grow and
+          its horizon can only rise, and ``ground.size`` orders the regions by
+          inclusion, with the smallest slider value adding nothing at all.
+        """
+        plain, untouched = self.shipped_frame()
+        idle = self.new_renderer()
+        state = arp_params.defaults()
+        state["ground.enable"] = True
+        idle.set_arp_params(state)
+        idle_frame = offscreen.render_to_array(idle)
+        self.assertEqual(0, self.changed_texels(untouched, idle_frame),
+                         "the ARP ground plane leaked into a frame whose seam is off")
+
+        _off, cube_only = self.arp_frame(**{"ground.enable": False})
+        _on, with_ground = self.arp_frame(**{"ground.enable": True})
+        cube_mask = self.painted(cube_only)
+        added = self.painted(with_ground) & ~cube_mask
+        self.assertEqual(0, int((cube_mask & ~self.painted(with_ground)).sum()),
+                         "adding the ground lost %d texels the object had painted"
+                         % int((cube_mask & ~self.painted(with_ground)).sum()))
+        rows, cols = np.where(added)
+        self.assertGreater(rows.size, 1000, "the ground plane covered %d texels" % rows.size)
+        self.assertEqual(0, cols.min(), "the ground does not reach the left border")
+        self.assertEqual(WIDTH - 1, cols.max(), "the ground does not reach the right border")
+        self.assertEqual(HEIGHT - 1, rows.max(), "the ground does not reach the bottom border")
+        cube_rows = np.where(cube_mask.any(axis=1))[0]
+        self.assertLess(cube_rows.min(), rows.min(),
+                        "the plane's horizon (%d) starts above the object's top row (%d)"
+                        % (rows.min(), cube_rows.min()))
+        self.assertLess(rows.min(), cube_rows.max(),
+                        "the plane's horizon (%d) is below the object's bottom row (%d)"
+                        % (rows.min(), cube_rows.max()))
+        self.assertEqual(list(range(rows.min(), HEIGHT)),
+                         sorted(set(rows.tolist())),
+                         "the ground region has holes in its row coverage")
+
+        _r, red = self.arp_frame(**{"ground.enable": True,
+                                    "ground.color": (1.0, 0.04, 0.04)})
+        _b, blue = self.arp_frame(**{"ground.enable": True,
+                                     "ground.color": (0.04, 0.04, 1.0)})
+        delta = np.abs(red.astype(np.int32) - blue.astype(np.int32)).max(axis=2)
+        unpainted = ~self.painted(red) & ~self.painted(blue)
+        self.assertFalse(bool((delta[unpainted] > 0).any()),
+                         "the ground colour reached %d texels neither arm hits"
+                         % int((delta[unpainted] > 0).sum()))
+        self.assertEqual(0, int((delta[added] == 0).sum()),
+                         "the ground colour left %d plane texels untouched"
+                         % int((delta[added] == 0).sum()))
+        self.assertLess(float(delta[~added].mean()), float(delta[added].mean()) / 100.0,
+                        "the ground colour's bleed over the rest of the frame (%.4f) is not "
+                        "subordinate to its own effect on the plane (%.2f)"
+                        % (delta[~added].mean(), delta[added].mean()))
+        red_band = red[added][:, :3].mean(axis=0)
+        blue_band = blue[added][:, :3].mean(axis=0)
+        self.assertGreater(red_band[0], red_band[2], "the red arm is not red on the plane")
+        self.assertGreater(blue_band[2], blue_band[0], "the blue arm is not blue on the plane")
+
+        sweep = []
+        for offset in (0.0, 0.02, 0.05):
+            _o, px = self.arp_frame(**{"ground.enable": True, "ground.offset": offset})
+            region = self.painted(px) & ~cube_mask
+            sweep.append((int(region.sum()), int(np.where(region.any(axis=1))[0].min())))
+        self.assertTrue(all(later[0] >= earlier[0]
+                            for earlier, later in zip(sweep, sweep[1:])),
+                        "a deeper ground.offset shrank the plane it reveals: %s" % sweep)
+        self.assertTrue(all(later[1] <= earlier[1]
+                            for earlier, later in zip(sweep, sweep[1:])),
+                        "a deeper ground.offset moved the horizon down: %s" % sweep)
+        sizes = []
+        for size in (1.0, 6.0, 40.0):
+            _s, px = self.arp_frame(**{"ground.enable": True, "ground.size": size})
+            sizes.append(self.painted(px) & ~cube_mask)
+        self.assertEqual(0, int(sizes[0].sum()),
+                         "a ground.size 1 plane still covered %d texels" % int(sizes[0].sum()))
+        self.assertEqual(0, int((sizes[1] & ~sizes[2]).sum()),
+                         "the larger plane is not a superset of the smaller one")
+
+    def test_light_direction_selects_the_lit_face(self):
+        """``arp_shade.wgsl`` shades ``ndl = max(dot(n, light_dir), 0.0)``.
+
+        A box has six axis-aligned faces, so with the ambient term at zero and every
+        AO group off, the lit set for a direction has to be the camera-visible faces
+        whose normal has a positive dot with it -- and empty when none does. The
+        fixture's camera comes from ``camera_util.fit_view``, whose default direction
+        ``(0.65, 0.45, 0.62)`` puts the eye in the all-positive octant, so exactly the
+        three faces on the eye's side of each axis are visible and the opposite
+        directions must leave the frame black to the byte.
+
+        The centroid half is the analytic part, and it is what makes this a law about
+        direction rather than about brightness: projecting each visible face's centre
+        through the very ``view`` and ``proj`` the fixture was framed with says where
+        that face lands on screen, and the lit texels of a direction have to gather
+        around the face that direction selects. Which face is which is solved from
+        the camera here, not remembered from a run.
+        """
+        view, proj, eye = (np.asarray(m, np.float64)
+                           for m in self.trc._STATE["cube_camera"][:3])
+        bounds = np.asarray(self.trc._STATE["cube_item"].geo.bounds, np.float64)
+        center = 0.5 * (bounds.min(axis=0) + bounds.max(axis=0))
+        half = 0.5 * (bounds.max(axis=0) - bounds.min(axis=0))
+        screen = []
+        for axis in range(3):
+            toward = 1.0 if eye[axis] > center[axis] else -1.0
+            point = center.copy()
+            point[axis] += toward * half[axis]
+            clip = proj @ view @ np.array([point[0], point[1], point[2], 1.0])
+            ndc = clip[:2] / clip[3]
+            screen.append(((0.5 - ndc[1] * 0.5) * HEIGHT, (ndc[0] * 0.5 + 0.5) * WIDTH))
+        base = {"ground.enable": False, "gtao.enable": False, "dfao.enable": False,
+                "contact.enable": False, "light.ambient_intensity": 0.0}
+        for axis in range(3):
+            toward = 1.0 if eye[axis] > center[axis] else -1.0
+            away = [0.0, 0.0, 0.0]
+            away[axis] = -toward
+            _a, dark = self.arp_frame(**dict(base, **{"light.dir": tuple(away)}))
+            self.assertEqual(0, int(dark[:, :, :3].max()),
+                             "a light pointing away from every visible face lit %d texels "
+                             "up to level %d" % (int((self.luma(dark) > 0.0).sum()),
+                                                 int(dark[:, :, :3].max())))
+            aimed = [0.0, 0.0, 0.0]
+            aimed[axis] = toward
+            _b, lit = self.arp_frame(**dict(base, **{"light.dir": tuple(aimed)}))
+            mask = self.luma(lit) > 1.0
+            count = int(mask.sum())
+            self.assertGreater(count, 500,
+                               "the visible face of axis %d lit %d texels" % (axis, count))
+            rows = float((np.arange(HEIGHT) * mask.sum(axis=1)).sum()) / count
+            cols = float((np.arange(WIDTH) * mask.sum(axis=0)).sum()) / count
+            distances = [float(np.hypot(rows - p[0], cols - p[1])) for p in screen]
+            order = sorted(range(3), key=lambda i: distances[i])
+            self.assertEqual(axis, order[0],
+                             "light along axis %d put its centroid (%.1f, %.1f) nearest face "
+                             "%d, distances %s" % (axis, rows, cols, order[0],
+                                                   ", ".join("face %d: %.1f" % (i, d)
+                                                             for i, d in enumerate(distances))))
+            self.assertLess(distances[order[0]] * 3.0, distances[order[1]],
+                            "the face assignment is not decisive: %s"
+                            % ", ".join("face %d: %.1f" % (i, d)
+                                        for i, d in enumerate(distances)))
+
+    def test_the_arp_frame_paints_the_same_object_the_shipped_frame_paints(self):
+        """The two paths are not colour comparable, so the comparison is geometry.
+
+        The shipped offscreen chain draws the fake cube with the unlit
+        ``vertex_normal`` material, which is why its centre texel is a flat
+        ``(255, 127, 127)``; ARP shades the same mesh, so the byte streams disagree
+        everywhere and a colour comparison would measure two materials rather than two
+        pipelines. What has to agree is where the object is: same ``view``, same
+        ``proj``, same draw list, same silhouette.
+
+        Both masks are built the same way -- a texel counts as object if the frame is
+        not the empty region there -- and the shipped one is taken with
+        ``set_background_enabled(False)`` so the gradient cannot be mistaken for
+        coverage. The bound is a border argument, not a remembered number: ARP
+        rasterises single sample and the shipped chain at the device's sample count, so
+        the two disagree along the silhouette by about one texel, the cube here is
+        about 210 texels across, and one texel of border on a shape that size is a few
+        percent of the intersection. Off by more than a texel of camera, or a draw list
+        that lost a face, cannot clear 0.90.
+        """
+        _s, shipped = self.shipped_frame(background=False)
+        _a, arp = self.arp_frame(**{"ground.enable": False})
+        ship_mask = shipped[:, :, 3] > 0
+        arp_mask = self.painted(arp)
+        self.assertFalse(bool((shipped[~ship_mask][:, :3] != 0).any()),
+                         "the shipped frame with its background off is not transparent black")
+        self.assertFalse(bool((arp[~arp_mask][:, :3] != 0).any()),
+                         "ARP left colour where it hit nothing")
+        intersection = int((arp_mask & ship_mask).sum())
+        union = int((arp_mask | ship_mask).sum())
+        self.assertGreater(intersection / float(max(union, 1)), 0.90,
+                           "the two paths disagree about the silhouette: %d texels shared of "
+                           "%d (arp %d, shipped %d)"
+                           % (intersection, union, int(arp_mask.sum()), int(ship_mask.sum())))
+        arp_rows = np.where(arp_mask.any(axis=1))[0]
+        ship_rows = np.where(ship_mask.any(axis=1))[0]
+        arp_cols = np.where(arp_mask.any(axis=0))[0]
+        ship_cols = np.where(ship_mask.any(axis=0))[0]
+        self.assertLessEqual(abs(int(arp_rows.min()) - int(ship_rows.min())), 3,
+                             "the silhouettes start %d rows apart"
+                             % abs(int(arp_rows.min()) - int(ship_rows.min())))
+        self.assertLessEqual(abs(int(arp_rows.max()) - int(ship_rows.max())), 3,
+                             "the silhouettes end %d rows apart"
+                             % abs(int(arp_rows.max()) - int(ship_rows.max())))
+        self.assertLessEqual(abs(int(arp_cols.min()) - int(ship_cols.min())), 3,
+                             "the silhouettes start %d columns apart"
+                             % abs(int(arp_cols.min()) - int(ship_cols.min())))
+        self.assertLessEqual(abs(int(arp_cols.max()) - int(ship_cols.max())), 3,
+                             "the silhouettes end %d columns apart"
+                             % abs(int(arp_cols.max()) - int(ship_cols.max())))
+
+    # -- the groups that are supposed to darken ----------------------------
+
+    def test_every_material_range_of_a_body_reaches_the_picture(self):
+        """A two range body is missing a range in ARP that the shipped path still draws.
+
+        The visibility raster walks the merged table one row per range and reads that
+        row's ``params_row`` out of the merged DrawParams stream, so a stride taken from
+        the record's *lane* count instead of its *byte* count puts every row after the
+        first past the end of the buffer. Zeros there mean an all-zero object -> world
+        matrix: the range collapses onto the origin, has no area, and rasterises nothing
+        -- with no validation error and no note, because a draw that covers no texel is
+        legal. The counter still says both draws were issued, which is why this case reads
+        the picture rather than the report. ``tests/test_advrender_visibility.py``'s
+        ``test_stream_strides_are_words_not_lanes`` pins the same relation without a
+        device; this one is the pixel proof that the pin is the right number.
+
+        The two paths are not colour comparable, so the comparison is geometry, exactly as
+        ``test_the_arp_frame_paints_the_same_object_the_shipped_frame_paints`` argues for
+        the cube: the shipped chain draws this body with both ranges whatever its shading
+        model, and a lost range leaves one of its two boxes out of the silhouette. The threshold is the
+        cube case's border argument reused -- single sample against the device's sample
+        count on a body a few hundred texels across -- so it tolerates one texel of border and
+        not a missing box.
+        """
+        shipped = self.multi_range_renderer()
+        ship = offscreen.render_to_array(shipped)
+        renderer, arp = self.multi_range_arp_frame()
+        issued = self.visibility_draws(renderer)
+        self.assertGreaterEqual(issued, 2,
+                                "the brick fixture handed the visibility raster %d draws, "
+                                "so there is no second range to look for" % issued)
+        ship_mask = ship[:, :, 3] > 0
+        arp_mask = self.painted(arp)
+        self.assertGreater(int(ship_mask.sum()), 0, "the shipped frame lost the body too")
+        intersection = int((arp_mask & ship_mask).sum())
+        union = int((arp_mask | ship_mask).sum())
+        self.assertGreater(intersection / float(max(union, 1)), 0.90,
+                           "the two paths disagree about a %d-draw body: %d texels shared of "
+                           "%d (arp %d over columns %d..%d, shipped %d over columns %d..%d)"
+                           % (issued, intersection, union, int(arp_mask.sum()),
+                              int(np.where(arp_mask.any(axis=0))[0].min()),
+                              int(np.where(arp_mask.any(axis=0))[0].max()),
+                              int(ship_mask.sum()),
+                              int(np.where(ship_mask.any(axis=0))[0].min()),
+                              int(np.where(ship_mask.any(axis=0))[0].max())))
+
+    def test_the_dfao_group_darkens_the_picture_monotonically(self):
+        """SPEC 5.4's composite is ``min(gtao, dfao) * contact``, and DFAO is the live term.
+
+        ``dfao.range`` is the ray length in scene radii: a zero range samples nothing,
+        and the composite treats an absent term as one, so ``dfao.range`` 0 has to be
+        *byte identical* to turning the group off rather than merely close to it -- the
+        exact form of SPEC 5.4's rule, which ``tests/test_advrender_ao.py`` pins at the
+        composite's own arithmetic and this pins in a real frame. ``dfao.power`` acts on a
+        value already in ``[0,1]``, so raising it can only darken, and that chain is
+        strictly monotone over the whole domain (0.25, 1.0, 2.0, 4.0 give frame means
+        29.2564, 24.1694, 18.148, 9.7101). ``dfao.steps`` and ``dfao.resolution`` have to
+        move something, which is what keeps the group's remaining keys from being quietly
+        dead.
+
+        The range knob gets a shorter chain than the domain, and the reason is the
+        estimator's own: occlusion over a ball of radius r only grows with r if the samples
+        at r are nested in the samples at a larger radius, and a march of a fixed
+        ``dfao.steps`` places its samples at fractions of the range, so doubling the range
+        doubles the step and changes which geometry is between them. Within the resolved
+        part the means fall strictly (0.0, 0.12, 0.25, 0.5 give 31.0434, 25.4328, 24.1694,
+        23.4318); past it they do not, and the measured reversal is recorded rather than
+        hidden -- 0.75 gives 23.6423 and 1.0 gives 23.529, i.e. a longer ray ends up
+        brighter by 0.9 per cent of the frame mean. The same aliasing shows in the step
+        count at a fixed default range (2, 6, 16 steps give 23.868, 24.1694, 24.2943, which
+        is neither monotone nor flat), so this is a property of a fixed-step march and not
+        of one knob: worth a note in the parameter help, not a failure here. What the case
+        does assert at the top of the domain is the weaker statement that has to hold for
+        any sampling -- a range of 1 still darkens against a range of 0.
+        """
+        off = {"gtao.enable": False, "contact.enable": False, "ground.enable": False}
+        _a, field_off = self.arp_frame(**dict(off, **{"dfao.enable": False}))
+        armed, field_on = self.arp_frame(**dict(off, **{"dfao.enable": True}))
+        _c, zero_range = self.arp_frame(**dict(off, **{"dfao.enable": True,
+                                                      "dfao.range": 0.0}))
+        self.assertEqual(0, self.changed_texels(field_off, zero_range),
+                         "dfao.range 0 differs from the group being off in %d texels, so a "
+                         "zero term is not the neutral value the composite promises"
+                         % self.changed_texels(field_off, zero_range))
+        moved = self.changed_texels(field_off, field_on)
+        self.assertGreater(moved, 1000, "turning DFAO on moved %d texels" % moved)
+        means = []
+        for rng in (0.0, 0.12, 0.25, 0.5):
+            _r, px = self.arp_frame(**dict(off, **{"dfao.enable": True, "dfao.range": rng}))
+            means.append(round(float(self.luma(px).mean()), 4))
+        self.assertTrue(all(later < earlier for earlier, later in zip(means, means[1:])),
+                        "dfao.range did not darken monotonically inside the resolved part "
+                        "of its domain: %s" % means)
+        _f, far = self.arp_frame(**dict(off, **{"dfao.enable": True, "dfao.range": 1.0}))
+        self.assertLess(float(self.luma(far).mean()), float(self.luma(field_off).mean()),
+                        "dfao.range 1.0 is no darker than no occlusion at all")
+        powers = []
+        for power in (0.25, 1.0, 2.0, 4.0):
+            _p, px = self.arp_frame(**dict(off, **{"dfao.enable": True, "dfao.power": power}))
+            powers.append(round(float(self.luma(px).mean()), 4))
+        self.assertTrue(all(later < earlier for earlier, later in zip(powers, powers[1:])),
+                        "dfao.power did not darken monotonically: %s" % powers)
+        for key, value in (("dfao.steps", 16), ("dfao.resolution", 128)):
+            _v, px = self.arp_frame(**dict(off, **{"dfao.enable": True, key: value}))
+            self.assertGreater(self.changed_texels(field_on, px), 0,
+                               "dfao.%s moved no texels at all" % key.split(".")[-1])
+        self.assertEqual(0, self.passes(armed)["dfao"]["failures"],
+                         "the group that does move pixels reported a failure")
+
+    def _group_extremes(self, group, keys, sweeps, darker=True):
+        """Measure one AO group's switches against a scene they are supposed to shade.
+
+        ``keys`` pairs a parameter with the two in-domain values whose extremes must
+        differ; ``sweeps`` is the group's headline knob and its ordered values.
+        ``darker`` says which way the headline knob is supposed to move the picture,
+        because a knob is only monotone in the direction its kernel makes it monotone.
+        Returns ``(problems, evidence)``, both lists of single-line strings, so the
+        caller can report every measured arm instead of stopping at the first.
+        """
+        off = {"gtao.enable": False, "dfao.enable": False, "contact.enable": False,
+               "ground.enable": True}
+        neutral_renderer, neutral = self.arp_frame(**dict(off, **{group + ".enable": False}))
+        armed_renderer, enabled = self.arp_frame(**dict(off, **{group + ".enable": True}))
+        problems = []
+        evidence = []
+        if self.changed_texels(neutral, enabled) == 0:
+            problems.append("%s.enable changed 0 of %d texels" % (group, enabled.size // 4))
+        for key, (low, high) in keys:
+            state = dict(off)
+            state[group + ".enable"] = True
+            state[key] = low
+            _l, low_frame = self.arp_frame(**state)
+            state[key] = high
+            _h, high_frame = self.arp_frame(**state)
+            moved = self.changed_texels(low_frame, high_frame)
+            if moved == 0:
+                problems.append("%s %s vs %s changed 0 texels" % (key, low, high))
+        means = []
+        for value in sweeps[1]:
+            state = dict(off)
+            state[group + ".enable"] = True
+            state[sweeps[0]] = value
+            _s, px = self.arp_frame(**state)
+            means.append(round(float(self.luma(px).mean()), 4))
+        steps = list(zip(means, means[1:]))
+        if darker:
+            moved = [later < earlier for earlier, later in steps]
+            verb = "did not darken"
+        else:
+            moved = [later > earlier for earlier, later in steps]
+            verb = "did not brighten"
+        if not all(moved):
+            problems.append("%s %s: %s" % (sweeps[0], verb, means))
+        evidence.append(self.pass_line(armed_renderer, group))
+        evidence.append(self.pass_line(armed_renderer, "hiz"))
+        evidence.append("neutral arm mean %.4f, armed arm mean %.4f"
+                        % (float(self.luma(neutral).mean()), float(self.luma(enabled).mean())))
+        evidence.append("notes naming the group: %s"
+                        % [n for n in neutral_renderer.fidelity_notes()["arp"]
+                           if group in n.lower()] or "none")
+        return problems, evidence
+
+    def test_the_gtao_group_darkens_the_picture(self):
+        """The hemisphere estimator has to answer to its own five switches.
+
+        The law is the shader's own, from the header above ``cs_gtao`` in
+        ``arp_ao.wgsl``: "the value is monotone in both knobs -- a bigger radius only
+        ever admits more (and nearer-weighted) occluders, and the exponent acts on a
+        [0,1] base". So ``gtao.radius`` 0 against 1, ``gtao.power`` 0.25 against 4,
+        ``gtao.scale`` 0 against 4, ``gtao.samples`` 4 against 32 and the group's own
+        enable all have to move the converged frame, on a scene that is nothing but
+        the arrangement GTAO exists to shade: a box standing on a plane.
+
+        FINDING, recorded because the case was red for two rounds and the reason was
+        not in the kernel. ``cs_gtao``'s only occluder source is
+        ``arp_hiz_min_depth(arp_ao_hiz, ...)``, ``arp_lib_hiz.wgsl:arp_hiz_mip_depth``
+        answers a never-written texel with ``ARP_HIZ_NONE`` because it tests
+        ``!(value > 0.0)``, and ``advrender/hiz.py`` was building its pyramid into a
+        texture of its own while ``advrender/ao.py`` bound ``targets.hiz_view`` -- the
+        pool's attachment, holding the allocator's zero. Every arm was therefore byte
+        identical (0 texels of 144000) to the group switched off, while
+        ``passes["gtao"]`` reported registered, in-route and encoded on all 32 frames
+        with 0 failures, and no note named the group. That is a pass whose input is
+        absent reporting itself as running, which is the failure README's "a switch that
+        does nothing visible says why" section exists to catch; the lane now hands its
+        chain over (``HizStage._handoff``) and refuses with a note when the attachment
+        will not match, so the monotone radius below is measuring a pyramid instead of
+        an empty one.
+        """
+        problems, evidence = self._group_extremes(
+            "gtao",
+            (("gtao.radius", (0.0, 1.0)), ("gtao.power", (0.25, 4.0)),
+             ("gtao.scale", (0.0, 4.0)), ("gtao.samples", (4, 32))),
+            ("gtao.radius", (0.0, 0.12, 0.5, 1.0)))
+        self.assertEqual([], problems,
+                         "the gtao group moves no pixels and does not say why: %s | %s"
+                         % ("; ".join(problems), " | ".join(evidence)))
+
+    def test_the_contact_group_darkens_the_picture(self):
+        """The crevice term has to answer to its own six switches.
+
+        ``cs_contact`` marches along the frustum ray for ``contact.length`` scene radii
+        starting ``contact.min_distance`` out, and takes a hit where the depth at the step
+        is nearer than the ray by more than ``contact.thickness`` and the surface found
+        there stands ``contact.thickness`` out of the sample's own plane; the hit is then
+        shaped by ``contact.power`` over the normalized distance. A box standing on a plane
+        is the one feature this scene has a crevice at, so ``contact.length`` 0 against 1,
+        ``contact.thickness`` 0 against 0.5, ``contact.steps`` 4 against 48,
+        ``contact.min_distance`` 0 against 0.2, ``contact.power`` 0.25 against 8 and the
+        group's enable each have to change the converged frame.
+
+        The headline knob is ``contact.power`` and it brightens, which is the direction the
+        kernel makes a law rather than an observation: the hit set does not depend on the
+        exponent at all, and ``occ = pow(1 - travelled / length_max, power)`` acts on a base
+        strictly inside (0, 1) -- ``travelled`` begins at half a step and the step count is
+        positive -- so a larger exponent is a strictly smaller occlusion at every hit texel.
+        ``contact.length`` is deliberately not asserted monotone: widening the range both
+        reaches occluders the short range never saw and divides every hit by a longer
+        ``length_max``, and the two terms fight, so the measured means cross over (0.0, 0.14,
+        0.6, 1.0 gave 51.0403, 50.8645, 50.8756, 50.7992 on a converged frame). Demanding a
+        monotone darkening there would assert arithmetic the shader does not perform.
+
+        FINDING, recorded: this case was red for the same absent-input reason as the GTAO
+        one, and went dark for the wrong reason once the pyramid reached the marches. Taking
+        ``arp_hiz_min_depth`` for the occluder rather than for a footprint test made every
+        tilted texel shadow the near edge of its own surface -- the analytic ground sits in
+        every march footprint and is arbitrarily nearer than the ray -- which moved 0.23 of
+        frame mean with no crevice in sight. ``cs_contact`` now tests the exact texel depth
+        and the rise out of the sample's plane, so the term costs what its name says.
+        """
+        problems, evidence = self._group_extremes(
+            "contact",
+            (("contact.length", (0.0, 1.0)), ("contact.thickness", (0.0, 0.5)),
+             ("contact.steps", (4, 48)), ("contact.min_distance", (0.0, 0.2)),
+             ("contact.power", (0.25, 8.0))),
+            ("contact.power", (0.25, 1.0, 2.0, 8.0)), darker=False)
+        self.assertEqual([], problems,
+                         "the contact group moves no pixels and does not say why: %s | %s"
+                         % ("; ".join(problems), " | ".join(evidence)))
+
+    # -- the temporal and tone lanes --------------------------------------
+
+    def test_taa_off_hands_the_temporal_pass_to_smaa(self):
+        """The first named no-op, asserted as a route fact and then as a picture.
+
+        With ``taa.enable`` false the route loses ``taa`` and gains ``smaa`` in the
+        same position -- SPEC 5.2's degradation, which the report states three ways:
+        ``passes["taa"]`` gets ``in_route`` false with a ``last_reason`` naming the
+        switch, ``passes["smaa"]`` becomes the live one with its own reason for
+        standing down when TAA is on, and the post stage writes the smaa-lite sentence
+        into the note lane. The history counters follow from the same fact: nothing
+        accumulates, so ``history_frames`` is 0 and ``convergence_frames_needed()`` is
+        0 for a route with no accumulation to wait on.
+
+        The two pictures do differ, but not by much and not everywhere: each arm
+        moves a few thousand texels frame to frame on its own from the jitter and the
+        AO dither, so a raw texel count would be measuring that instead of the route.
+        What is asserted is the statistic that is stable -- the frame mean has to
+        separate by more than each arm's own drift over one further frame of the same
+        session, both measured here. ``smaa.threshold`` is the control on the other
+        half of the claim: it belongs to the degrade path, so it must be inert while
+        TAA owns the temporal pass and live the moment SMAA does.
+        """
+        base = {"gtao.enable": False, "dfao.enable": False, "contact.enable": False}
+        on, taa_on = self.arp_frame(**dict(base, **{"taa.enable": True}))
+        off, taa_off = self.arp_frame(**dict(base, **{"taa.enable": False}))
+        on_route = on.stats()["arp"]["pipeline"]["route"]
+        off_route = off.stats()["arp"]["pipeline"]["route"]
+        self.assertIn("taa", on_route)
+        self.assertNotIn("smaa", on_route)
+        self.assertIn("smaa", off_route)
+        self.assertNotIn("taa", off_route)
+        self.assertEqual([("smaa" if name == "taa" else name) for name in on_route],
+                         off_route, "the degrade path did not take the taa slot: %s vs %s"
+                         % (on_route, off_route))
+        self.assertIn("taa", self.passes(on)["smaa"]["last_reason"].lower(),
+                      "SMAA's reason for standing down does not say what owns the pass: %s"
+                      % self.passes(on)["smaa"]["last_reason"])
+        self.assertIn("taa.enable", self.passes(off)["taa"]["last_reason"],
+                      "TAA's reason for being skipped does not name the switch")
+        self.assertFalse(self.passes(off)["taa"]["in_route"])
+        self.assertTrue(self.passes(off)["smaa"]["in_route"])
+        self.assertEqual(0, off.stats()["arp"]["pipeline"]["history_frames"])
+        self.assertEqual(arp_pipeline.ARP_CONVERGENCE_FRAMES,
+                         on.stats()["arp"]["pipeline"]["history_frames"])
+        self.assertEqual(0, off.convergence_frames_needed(),
+                         "a route with no accumulation still asks for convergence frames")
+        self.assertTrue(any("smaa" in note.lower() for note in off.fidelity_notes()["arp"]),
+                        "the degrade path is not disclosed: %s" % off.fidelity_notes()["arp"])
+        mean_on = float(self.luma(taa_on).mean())
+        mean_off = float(self.luma(taa_off).mean())
+        on.render()
+        drift_on = abs(mean_on - float(self.luma(on.read_pixels()).mean()))
+        off.render()
+        drift_off = abs(mean_off - float(self.luma(off.read_pixels()).mean()))
+        self.assertGreater(abs(mean_on - mean_off),
+                           4.0 * max(drift_on, drift_off, 1.0e-6),
+                           "the TAA route and the SMAA route agree in frame mean (%.4f vs "
+                           "%.4f) inside their own one-frame drift %.4f/%.4f"
+                           % (mean_on, mean_off, drift_on, drift_off))
+        _t0, unjittered = self.arp_frame(**dict(base, **{"taa.enable": True,
+                                                         "smaa.threshold": 0.0}))
+        self.assertEqual(0, self.changed_texels(taa_on, unjittered),
+                         "smaa.threshold moved %d texels on a route that never runs SMAA"
+                         % self.changed_texels(taa_on, unjittered))
+        _t1, saturated = self.arp_frame(**dict(base, **{"taa.enable": False,
+                                                       "smaa.threshold": 1.0}))
+        self.assertGreater(self.changed_texels(taa_off, saturated), 0,
+                           "smaa.threshold 1.0 changed nothing on the route that runs SMAA")
+
+    def test_every_tone_operator_recolours_the_frame_and_keeps_it_in_range(self):
+        """The tone map is the last pass and the only display encode.
+
+        Three named curves (``TONE_OPERATOR_CODE``), and for each: the frame is
+        distinct from the other two, nothing saturates -- the readback is
+        ``rgba8unorm``, so "finite" is a property of the format and the meaningful
+        half is that no channel reaches the top of it -- the alpha channel is opaque
+        everywhere because the tonemap writes the whole window, the frame is neither
+        black nor white so that "distinct" means a picture rather than an error, and
+        the pass reports no failures.
+
+        The knobs then have orders to obey. ``tone.exposure`` scales radiance before
+        the curve, so at 0 every curve answers a black frame and the mean climbs
+        strictly; ``tone.contrast`` scales around one pivot, so at 0 the entire window
+        -- object, plane and empty sky alike -- collapses to a single colour, which is
+        a property of the curve rather than a level to compare against; ``tone.white``
+        raises the value that maps to full scale, so the mean falls as it rises.
+        """
+        arms = {}
+        for operator in ("aces", "filmic", "reinhard"):
+            renderer, pixels = self.arp_frame(**{"tone.operator": operator})
+            rgb = pixels[:, :, :3]
+            self.assertLess(int(rgb.max()), 255,
+                            "%s clipped a channel to the top of the range" % operator)
+            self.assertGreater(float(rgb.mean()), 0.0, operator + " produced a black frame")
+            self.assertLess(float(rgb.mean()), 250.0, operator + " produced a white frame")
+            self.assertEqual(255, int(pixels[:, :, 3].min()),
+                             operator + " left holes in the alpha channel")
+            self.assertEqual(0, self.passes(renderer)["tonemap"]["failures"], operator)
+            arms[operator] = pixels
+        names = sorted(arms)
+        for i in range(len(names)):
+            for j in range(i + 1, len(names)):
+                self.assertGreater(self.changed_texels(arms[names[i]], arms[names[j]]), 0,
+                                   "%s and %s returned the same frame" % (names[i], names[j]))
+        means = []
+        for exposure in (0.0, 0.25, 1.0, 2.0):
+            _e, px = self.arp_frame(**{"tone.exposure": exposure})
+            means.append(round(float(self.luma(px).mean()), 4))
+            if exposure == 0.0:
+                self.assertEqual(0, int(px[:, :, :3].max()),
+                                 "exposure 0 left %d texels lit"
+                                 % int((self.luma(px) > 0.0).sum()))
+        self.assertTrue(all(later > earlier for earlier, later in zip(means, means[1:])),
+                        "tone.exposure did not brighten monotonically: %s" % means)
+        contrast_means = []
+        for contrast in (0.0, 1.0, 2.0):
+            _c, px = self.arp_frame(**{"tone.contrast": contrast})
+            contrast_means.append(round(float(self.luma(px).mean()), 4))
+            if contrast == 0.0:
+                colours = np.unique(px.reshape(-1, 4), axis=0)
+                self.assertEqual(1, len(colours),
+                                 "tone.contrast 0 left %d distinct colours instead of the one "
+                                 "pivot value a flat curve must give" % len(colours))
+        self.assertTrue(all(later < earlier
+                            for earlier, later in zip(contrast_means, contrast_means[1:])),
+                        "tone.contrast did not darken monotonically: %s" % contrast_means)
+        whites = []
+        for white in (0.5, 2.2, 8.0):
+            _w, px = self.arp_frame(**{"tone.white": white})
+            whites.append(round(float(self.luma(px).mean()), 4))
+        self.assertTrue(all(later < earlier for earlier, later in zip(whites, whites[1:])),
+                        "tone.white did not darken monotonically: %s" % whites)
+
+    # -- what the branch is allowed to own --------------------------------
+
+    def test_a_live_arp_frame_allocates_only_single_sample_targets(self):
+        """SPEC 5.2, on the textures a real frame actually made.
+
+        ``tests/test_advrender_pipeline.py`` pins this against a target set it drives
+        itself; this is the same doctrine on the renderer's own live set after a
+        converged frame, which is where a driver could still disagree. An ARP pass
+        that asked for a multisampled attachment would have to resolve it, and the
+        point of the bypass is that it never touches the shipped resolve, so the
+        answer has to be 1 for every texture the session allocated -- including the
+        ones only the AO group and the Hi-Z chain create. The count is bounded below
+        because an empty list would satisfy the loop by accident.
+        """
+        renderer, _px = self.arp_frame(**{"ground.enable": True})
+        targets = renderer._arp.target_pool.live_targets()
+        self.assertIsNotNone(targets, "an ARP frame left no live target set to inspect")
+        textures = list(targets.textures())
+        self.assertGreater(len(textures), 8,
+                           "the live ARP set holds %d textures" % len(textures))
+        for texture in textures:
+            self.assertEqual(1, int(texture.sample_count),
+                             "ARP built a %d sample texture (%s)"
+                             % (int(texture.sample_count), texture.label))
+        self.assertEqual((WIDTH, HEIGHT), (int(targets.width), int(targets.height)))
+        self.assertEqual(renderer_module.ARP_TARGET_SAMPLES, renderer.stats()["arp"]["samples"])
+
+    def test_the_arp_frame_leaves_the_shipped_post_resolve_path_alone(self):
+        """SPEC 7.1: the frame is taken over before pass A, so nothing below it runs.
+
+        The shipped chain is multisampled at whatever ``device.msaa_sample_count``
+        gave, and pass B is the frame that resolves into the single-sample attachment
+        to draw the selection tint and the debug overlay. ``gates["post_resolves"]``
+        counts only frames that recorded that pass end to end, which makes it the
+        counter to read rather than a texture re-probe: armed identically on both
+        paths, it steps once per shipped frame and never moves across an ARP frame.
+        ``ViewerRenderer._render`` is where the guarantee lives (the ``_arp_enabled``
+        branch returns before pass A closes) and the note lane is where the caller is
+        told the consequence, that the highlight is not drawn on an ARP frame.
+
+        The request itself has to survive untouched too: ``msaa_fallback`` empty and
+        ``msaa_samples`` equal to ``msaa_requested`` says the bypass did not argue the
+        device out of its multisampling for its own sake, and ``arp.samples`` is the
+        single-sample declaration of ``ARP_TARGET_SAMPLES`` showing up where it should.
+        """
+        node = self.trc._STATE["cube_item"].node
+        shipped = self.new_renderer()
+        shipped.set_debug_selection([node])
+        shipped.set_selection_highlight(True)
+        before = shipped.stats()["gates"]["post_resolves"]
+        counts = []
+        for _ in range(3):
+            shipped.render()
+            counts.append(shipped.stats()["gates"]["post_resolves"])
+        self.assertEqual([before + 1, before + 2, before + 3], counts,
+                         "the shipped post resolve gate is not one per frame: %s from %s"
+                         % (counts, before))
+        plain = self.new_renderer()
+        self.assertGreater(self.changed_texels(offscreen.render_to_array(plain),
+                                               offscreen.render_to_array(shipped)), 0,
+                           "arming the highlight changed no shipped texels, so the counter "
+                           "below would prove nothing about a pass that has an effect to lose")
+
+        arp, _px = self.arp_frame()
+        arp.set_debug_selection([node])
+        arp.set_selection_highlight(True)
+        start = arp.stats()["gates"]["post_resolves"]
+        for _ in range(3):
+            arp.render()
+        after = arp.stats()["gates"]["post_resolves"]
+        self.assertEqual(start, after,
+                         "an ARP frame opened the shipped post resolve pass (%d -> %d)"
+                         % (start, after))
+        self.assertGreater(arp.stats()["arp"]["pipeline"]["frames"],
+                           arp_pipeline.ARP_CONVERGENCE_FRAMES)
+        stats = arp.stats()
+        self.assertEqual(stats["msaa_requested"], stats["msaa_samples"],
+                         "ARP changed the shipped sample count: %d requested, %d in use"
+                         % (stats["msaa_requested"], stats["msaa_samples"]))
+        self.assertEqual("", stats["msaa_fallback"], stats["msaa_fallback"])
+        self.assertEqual(renderer_module.ARP_TARGET_SAMPLES, stats["arp"]["samples"])
+        self.assertTrue(any("resolve" in note.lower() for note in arp.fidelity_notes()["arp"]),
+                        "the skipped highlight pass is not disclosed: %s"
+                        % arp.fidelity_notes()["arp"])
+
+    def test_resizing_the_window_clears_the_history_and_still_converges(self):
+        """SPEC 5.2's first history rule, on a live pipeline.
+
+        A history accumulated at one extent cannot describe the next frame: the texels
+        are in different places. So the frame that notices the change has to count a
+        ``resize`` reset in ``arp_stats()["pipeline"]["resets"]``, drop the
+        accumulation below the convergence target, and bill the target pool's
+        ``history_clears`` for the pair it invalidates -- and the next pump has to
+        bring the picture back to a settled frame at the new size, with a rebuilt,
+        still single-sample target set. ``convergence_frames_needed()`` is the seam's
+        half of the same law: it reports the gap after the clear, which is what makes
+        the viewport keep pumping instead of reading back a half-accumulated picture.
+        """
+        renderer, _px = self.arp_frame(**{"ground.enable": True})
+        before = renderer.stats()["arp"]["pipeline"]
+        self.assertEqual(arp_pipeline.ARP_CONVERGENCE_FRAMES, before["history_frames"])
+        self.assertTrue(before["history_valid"])
+        self.assertEqual(0, renderer.convergence_frames_needed(),
+                         "a settled frame still reports work to do")
+        clears = renderer._arp.target_pool.stats()["history_clears"]
+        renderer.resize(OTHER_WIDTH, OTHER_HEIGHT)
+        renderer.render()
+        after = renderer.stats()["arp"]["pipeline"]
+        self.assertGreaterEqual(after["resets"].get("resize", 0), 1,
+                                "the pipeline did not count a resize: %s" % after["resets"])
+        self.assertLess(after["history_frames"], arp_pipeline.ARP_CONVERGENCE_FRAMES,
+                        "the history survived the resize at %d frames"
+                        % after["history_frames"])
+        self.assertGreater(renderer._arp.target_pool.stats()["history_clears"], clears,
+                           "the target pool was not told to drop the history pair")
+        self.assertGreater(renderer.convergence_frames_needed(), 0,
+                           "nothing asks the viewport to pump the restarted accumulation")
+        pixels = offscreen.render_to_array(renderer)
+        settled = renderer.stats()["arp"]["pipeline"]
+        self.assertEqual(arp_pipeline.ARP_CONVERGENCE_FRAMES, settled["history_frames"])
+        self.assertTrue(settled["history_valid"])
+        self.assertEqual(0, renderer.convergence_frames_needed())
+        self.assertEqual((OTHER_WIDTH, OTHER_HEIGHT), tuple(settled["extent"]))
+        self.assertEqual([OTHER_HEIGHT, OTHER_WIDTH, 4], list(pixels.shape))
+        targets = renderer._arp.target_pool.live_targets()
+        self.assertEqual((OTHER_WIDTH, OTHER_HEIGHT),
+                         (int(targets.width), int(targets.height)))
+        for texture in targets.textures():
+            self.assertEqual(1, int(texture.sample_count), texture.label)
+        self.assertGreater(int(self.painted(pixels).sum()), 1000,
+                           "the resized frame painted %d texels"
+                           % int(self.painted(pixels).sum()))
+
+    def test_disable_enable_dispose_leaves_no_arp_objects_and_survives_a_second_call(self):
+        """SPEC 6.2's teardown duty, counted rather than trusted.
+
+        The order a viewport can produce: armed, converged, switched off, switched
+        back on, disposed. ``_dispose_arp`` releases the object that owns the targets
+        and clears the renderer's handle, and a re-enable has to find the seam able to
+        run again rather than holding a dead pipeline. The allocator counts both
+        directions of every allocation it makes, so "nothing left behind" is a number:
+        textures created equals textures released, views created equals views
+        released, no set resident and no live set at all. ``dispose`` is documented as
+        terminal, has to be safe to call twice, and has to leave ``render`` refusing
+        with a sentence that names the disposal instead of a validation error about a
+        destroyed device object.
+        """
+        renderer, _px = self.arp_frame(**{"ground.enable": True})
+        pipeline = renderer._arp
+        pool = pipeline.target_pool
+        frames = renderer.stats()["arp"]["frames"]
+        self.assertGreater(int(pool.stats()["texture_creates"]), 0)
+        renderer.set_arp_enabled(False)
+        self.assertFalse(renderer.stats()["arp"]["active"])
+        renderer.set_arp_enabled(True)
+        offscreen.render_to_array(renderer)
+        self.assertIs(pipeline, renderer._arp,
+                      "a re-enable built a second pipeline instead of reusing the session's")
+        self.assertGreater(renderer.stats()["arp"]["frames"], frames,
+                           "the re-enabled branch drew no frames")
+        live = pool.live_targets()
+        self.assertIsNotNone(live)
+        outstanding = int(live and len(live.textures()))
+        stats = pool.stats()
+        self.assertEqual(stats["texture_creates"] - stats["texture_releases"], outstanding,
+                         "the live set is not the difference between creates and releases")
+        renderer.dispose()
+        self.assertIsNone(renderer._arp, "dispose kept the pipeline alive")
+        self.assertEqual({}, renderer._arp_modules)
+        self.assertIsNone(renderer._arp_source_cache)
+        self.assertTrue(pipeline.disposed)
+        self.assertIsNone(pipeline.stage("gtao"), "a disposed pipeline still holds its stages")
+        after = pool.stats()
+        self.assertEqual(0, after["resident"], "a disposed pool still holds a target set")
+        self.assertIsNone(pool.live_targets())
+        self.assertEqual(after["texture_creates"], after["texture_releases"],
+                         "%d ARP textures were never released"
+                         % (after["texture_creates"] - after["texture_releases"]))
+        self.assertEqual(after["view_creates"], after["view_releases"],
+                         "%d ARP views were never released"
+                         % (after["view_creates"] - after["view_releases"]))
+        self.assertTrue(after["disposed"])
+        renderer.dispose()
+        with self.assertRaises(RuntimeError) as caught:
+            renderer.render()
+        self.assertIn("disposed", str(caught.exception).lower(), str(caught.exception))
+
+    # -- the reporting lane -----------------------------------------------
+
+    def test_the_shadow_group_is_reported_live_and_darkens_the_frame(self):
+        """A registered shadow pass has to answer for its own pixels.
+
+        The stage landed after this case was written, and what it replaced was the
+        opposite claim: all seven shadow controls were inert because nothing painted a
+        map, and the case that said so was a conjunction of "nothing changed" and "the
+        report says there is no pass". Only the second half survives. ``shadow.enable``
+        false takes the slot out of the route and leaves its own ``last_reason`` behind,
+        and true hands the shading pass a block -- which is now a claim about the
+        picture as well, because a shadow term is a multiplier no greater than one on a
+        surface the light reaches, so an armed frame can only ever be the darker of the
+        two. Nothing may get brighter: a texel that gains luma when a shadow is switched
+        on is a comparison running the wrong way, which is why the assertion is written
+        as an empty set rather than as a tolerance around the mean.
+
+        The scene is the one that makes the law testable rather than merely visible. The
+        shipped fixture lights the cube from above, where its own shadow hides under it,
+        so the arm lowers the light to a raking angle and keeps the analytic plane as the
+        only receiver large enough to hold a shadow beside the caster. ``taa.enable`` is
+        off so the two arms differ by the shadow term and by nothing else: with the
+        temporal lane gone the SMAA pair is deterministic, and a one-luma difference
+        between two frames of one session would otherwise be a jitter phase rather than
+        a shadow.
+
+        The azimuth is part of the fixture, not a detail. A raking sun has to put the
+        streak on the side of the cube the camera can see: the eye sits at roughly
+        (2.13, 1.48, 2.04), so a light with ``+z`` in it throws the ground shadow behind
+        the caster, where the cube's own silhouette covers it, and the frame then answers
+        0 changed texels for a pipeline that is doing everything right. That arm measured
+        0 for ``shadow.enable`` and for all six knobs after the volume fit landed, which is
+        how it was found. The direction of the shadow -- the caster's centre pushed back
+        along the light ray onto the receiver, through the camera the scene was fitted with
+        -- is pinned where the stage is owned, in ``ShadowFrameTest``'s
+        ``test_01_the_caster_darkens_the_receiver_where_the_light_puts_it``, and is not
+        re-derived here.
+        """
+        arms = {"ground.enable": True, "taa.enable": False,
+                "light.dir": (0.8, 0.3, -0.5)}
+        off_renderer, lit = self.arp_frame(**dict(arms, **{"shadow.enable": False}))
+        on_renderer, shaded = self.arp_frame(**arms)
+        brighter = int((self.luma(shaded) > self.luma(lit) + 1).sum())
+        moved = self.changed_texels(lit, shaded)
+        self.assertEqual(0, brighter,
+                         "switching the shadow on made %d texels brighter by more than one "
+                         "luma, so the receiver test runs the wrong way (the same pair moves "
+                         "%d texels in total)" % (brighter, moved))
+        self.assertGreater(moved, 0,
+                           "shadow.enable changes 0 of %d texels while the report says the "
+                           "pass encoded %s times, so the panel is offering a shadow group "
+                           "that paints nothing" % (shaded.size // 4,
+                                                    self.passes(on_renderer)["shadow"]))
+        self.assertLess(float(self.luma(shaded).mean()), float(self.luma(lit).mean()),
+                        "the armed frame is no darker than the shadowless one: %.4f against "
+                        "%.4f" % (float(self.luma(shaded).mean()),
+                                  float(self.luma(lit).mean())))
+        armed = self.passes(on_renderer)["shadow"]
+        for key in ("registered", "in_route", "encoded"):
+            self.assertTrue(armed[key], "%s in %s" % (key, armed))
+        self.assertEqual(0, armed["failures"], armed)
+        skipped = self.passes(off_renderer)["shadow"]
+        self.assertFalse(skipped["in_route"], "a disabled shadow is still in the route")
+        self.assertFalse(skipped["encoded"], "a disabled shadow encoded work")
+        self.assertIn("shadow.enable", skipped["last_reason"], skipped["last_reason"])
+
+    def test_the_shadow_controls_are_ordered_by_the_filter_they_name(self):
+        """Each knob belongs to a filter that is in the route, so each has to show.
+
+        ``shadow.bias`` is the group's own depth-first law and the one worth spelling:
+        a receiver pushed further along the light ray against a painted map is
+        progressively less occluded, so the frame mean has to travel toward the
+        shadowless arm as the bias grows, and the extremes must not be the same picture.
+        ``shadow.resolution`` is the second one with a stated mechanism rather than a
+        hope, and the mechanism is the taps and not the bias: ``shadow.bias`` is a world
+        distance whose conversion is ``window_per_world`` alone, so it is deliberately the
+        same number at 512 and at 4096, while every tap of ``arp_shadow_disk_tap`` is
+        counted in texels and ``arp_shadow_pcss`` converts its penumbra width by the texel
+        lane. Half the map therefore blurs the same kernel over twice the ground, which is
+        a picture difference with no bias drift in it. ``shadow.samples`` and
+        ``shadow.radius`` belong to the PCF kernel the default mode runs, ``shadow.mode``
+        ``vsm`` is a different filter over the same map, and ``shadow.extent`` rescales the
+        fitted volume, so a texel of map covers a different distance -- each a claim about
+        the picture rather than about a branch.
+
+        FINDING, since resolved. This case was red at the shipped defaults for two
+        unrelated reasons, both in the stage rather than in the arm. The volume was framed
+        as ``shadow.extent`` times the caster radius around the scene centre, so a 17
+        degree sun moved a 1.4-unit cube's ground shadow about 4.4 world units away and
+        the whole streak fell outside the map; ``shadow_fit`` now frames the casters plus
+        the point where the top edge lands on the floor, capped by ``SHADOW_FIT_REACH_CAP``
+        scene radii and by the plane's own extent. And the bias knob was packed as a raw
+        world number while documented as a fraction of a scene radius, so the shipped 0.04
+        read as 0.04 world units on a cube-sized scene -- enough to erase what little
+        shadow the framing had kept. It is now multiplied by the caster radius, measured
+        separately from the fitted volume so that a long shadow does not buy a long bias.
+        What the case measures at the arm above is 17898 texels for ``shadow.enable``, and
+        1227 / 5926 / 163 / 492 / 34 / 1244 texels for resolution, vsm, samples, radius,
+        normal_bias and extent respectively.
+        """
+        arms = {"ground.enable": True, "taa.enable": False,
+                "light.dir": (0.8, 0.3, -0.5)}
+        _r, shaded = self.arp_frame(**arms)
+        for key, value in (("shadow.resolution", 512), ("shadow.mode", "vsm"),
+                           ("shadow.samples", 32), ("shadow.radius", 0.0),
+                           ("shadow.normal_bias", 0.0), ("shadow.extent", 3.0)):
+            _a, px = self.arp_frame(**dict(arms, **{key: value}))
+            self.assertGreater(self.changed_texels(shaded, px), 0,
+                               "shadow.%s=%r changed 0 texels of a frame whose shadow pass "
+                               "reports %s, so the control reaches no filter"
+                               % (key.split(".")[-1], value, self.passes(_a)["shadow"]))
+        means = []
+        for bias in (0.0, 0.04, 0.5):
+            _b, px = self.arp_frame(**dict(arms, **{"shadow.bias": bias}))
+            means.append(round(float(self.luma(px).mean()), 4))
+        self.assertTrue(all(later > earlier for earlier, later in zip(means, means[1:])),
+                        "a longer depth bias did not monotonically lift the shadow off the "
+                        "receiver: %s" % means)
+
+    def test_the_two_documented_no_ops_are_named_in_the_report(self):
+        """README's "the two deliberate no-ops are named", checked as a report contract.
+
+        ``taa.enable`` false hands the temporal pass to SMAA, and with no AO term left
+        the composite is skipped outright rather than run to a neutral value -- the two
+        cases ``README.md`` lists as intentional rather than as bugs. Both have to be
+        legible without reading a shader: the route carries the first, and the second
+        carries the route membership plus a ``last_reason`` that names the condition
+        that was missing. The route is also asserted to be the slot order it is built
+        from, because a route that reordered while it was being described would make
+        every membership claim above it meaningless.
+
+        The shadow slot is in the exact list because it does not depend on the AO lanes:
+        with every occlusion term off the frame still has a map to paint, so the route
+        keeps ``shadow`` and drops ``hiz`` -- the pyramid is built only for the passes
+        that march it, which is the same reasoning that drops the composite.
+        """
+        no_ao, _px = self.arp_frame(**{"gtao.enable": False, "dfao.enable": False,
+                                      "contact.enable": False})
+        route = no_ao.stats()["arp"]["pipeline"]["route"]
+        self.assertEqual(["shadow", "visibility", "shading", "taa", "tonemap"], route,
+                         "with every AO term off the route is %s" % route)
+        composite = no_ao.stats()["arp"]["pipeline"]["passes"]["composite"]
+        self.assertFalse(composite["in_route"], "the composite ran with no AO term to apply")
+        self.assertFalse(composite["encoded"])
+        self.assertIn("AO", composite["last_reason"], composite["last_reason"])
+        self.assertEqual(0, composite["failures"])
+        with_ao, _px = self.arp_frame(**{"gtao.enable": True, "dfao.enable": True,
+                                        "contact.enable": True, "ground.enable": True})
+        armed_route = with_ao.stats()["arp"]["pipeline"]["route"]
+        self.assertIn("composite", armed_route)
+        self.assertEqual([slot for slot in arp_pipeline.PASS_SLOTS if slot in armed_route],
+                         armed_route, "the route is not the slot order it is built from: %s"
+                         % armed_route)
+
+    def test_a_shipped_switch_that_arp_does_not_honour_is_named_in_the_report(self):
+        """``fidelity_notes()["arp"]`` is documented as the lane for exactly this.
+
+        The lane's stated job -- README's table -- is "which shipped switches lost
+        their effect on this frame, and why", and it does carry that sentence for the
+        channel table, the debug overlay layers, the selection highlight and the voxel
+        path. ``set_background_enabled`` is a shipped switch of the same kind, and its
+        own docstring is explicit about what it is for: turning the gradient pass off
+        leaves the discarded fragments at a transparent clear "so a canvas that
+        composites over a widget background still gets the colour it asked for".
+
+        The requirement has two halves and the fix has two halves to match, one per
+        group of assertions below: ``arp_post.wgsl`` takes the tone pass's alpha from the
+        frame context's clear colour rather than from a literal, so an ARP frame asked for
+        a transparent clear answers 0 at the texels it paints, and
+        ``Renderer._arp_frame_notes_for`` opens the lane with the one thing ARP still does
+        not honour -- the gradient itself is not in the pass list, and the note says an
+        empty texel keeps the clear value instead. Measured on converged 480x300 frames
+        from fresh sessions, off against on moves 63273 texels and every one of them in
+        the alpha byte: the RGB of an empty texel is the clear's black either way, which
+        is why the assertion counts any-byte differences. The transparency also has to
+        follow the geometry rather than flood the window, and it does -- with the ground
+        plane on, 80727 texels stay opaque and 47369 answer zero, and switching the plane
+        off moves 51440 of those back to transparent, which is the third assertion. A
+        caller compositing the canvas over a widget is the party the alpha is for, so a
+        change no RGB comparison could see is exactly the change this switch exists to
+        make.
+        """
+        _on, with_background = self.arp_frame(**{"ground.enable": True})
+        off_renderer, without = self.arp_frame(background=False, **{"ground.enable": True})
+        inert = self.changed_texels(with_background, without)
+        _s, shipped_on = self.shipped_frame(background=True)
+        _t, shipped_off = self.shipped_frame(background=False)
+        shipped_moves = self.changed_texels(shipped_on, shipped_off)
+        self.assertNotEqual(0, inert,
+                            "set_background_enabled(False) changed %d of %d texels of an ARP "
+                            "frame (the same switch moves %d texels of the shipped frame) and "
+                            "the arp note lane carries %d notes, none of them the background: "
+                            "%s; the frame's minimum alpha is %d, so a canvas composites "
+                            "opaque black over the widget the switch was meant to reveal"
+                            % (inert, without.size // 4, shipped_moves,
+                               len(off_renderer.fidelity_notes()["arp"] or []),
+                               off_renderer.fidelity_notes()["arp"],
+                               int(without[:, :, 3].min())))
+        lane = " ".join(off_renderer.fidelity_notes()["arp"] or []).lower()
+        self.assertIn("background", lane, off_renderer.fidelity_notes()["arp"])
+        self.assertEqual(255, int(with_background[:, :, 3].min()),
+                         "an ARP frame that asked for a background is not opaque everywhere")
+        self.assertEqual(0, int(without[:, :, 3].min()),
+                         "the transparent clear never reaches the frame's alpha byte")
+        # Transparency that does not track coverage is a different bug wearing the same
+        # number: a frame that went fully transparent would pass the two assertions above.
+        _g, plane_off = self.arp_frame(background=False, **{"ground.enable": False})
+        covered = int((without[:, :, 3] == 255).sum())
+        bare = int((plane_off[:, :, 3] == 255).sum())
+        self.assertGreater(covered, bare,
+                           "the opaque texels of an ARP frame did not shrink when the ground "
+                           "plane left the scene: %d with it, %d without, so the alpha is not "
+                           "the coverage the tone pass writes" % (covered, bare))
+        self.assertGreater(covered - bare, 10000,
+                           "removing a plane that fills most of the view only turned %d texels "
+                           "transparent" % (covered - bare))

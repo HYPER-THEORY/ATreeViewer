@@ -290,8 +290,10 @@ ARP_PARAMS = (
        "Filter radius in shadow texels. Zero makes a hard edged mask, which shows the "
        "map resolution as stair-stepping."),
     _f("shadow.bias", GROUP_SHADOW, "Depth Bias", 0.04, 0.0, 0.5, 0.005,
-       "Coefficient of the slope term in the adaptive bias. Raising it detaches the "
-       "shadow from the caster, lowering it makes surfaces shadow themselves."),
+       "Depth bias as a fraction of a scene radius. One knob feeds both the constant "
+       "term and the slope term of the adaptive bias, so it stays a distance on the "
+       "surface at any map resolution: raising it detaches the shadow from the caster, "
+       "lowering it makes surfaces shadow themselves."),
     _f("shadow.normal_bias", GROUP_SHADOW, "Normal Bias", 0.02, 0.0, 0.2, 0.005,
        "How far along the surface normal the sample is pushed before it is compared, in "
        "scene radii. Thin geometry needs a small value or the shadow disappears."),
@@ -308,8 +310,10 @@ ARP_PARAMS = (
        "Separable blur radius applied to the moment map, in texels. Leaks are worst "
        "where this is large and the max variance is small."),
     _f("shadow.extent", GROUP_SHADOW, "Light Volume Extent", 1.2, 0.5, 4.0, 0.05,
-       "Half size of the orthographic light volume in scene radii. Everything outside "
-       "it casts nothing, which is how an oversized asset keeps its own shadow off."),
+       "Scale of the orthographic light volume in scene radii, which is framed around "
+       "the casters and the ground their shadows land on rather than around the scene "
+       "centre. Everything outside it casts nothing, which is how an oversized asset "
+       "keeps its own shadow off."),
     _b("contact.enable", GROUP_CONTACT, "Enable Contact Shadow", True,
        "March the depth buffer along the view ray for a short range and darken where it "
        "hits, which is the only shadow that survives a coarse shadow map."),

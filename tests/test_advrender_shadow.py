@@ -674,10 +674,12 @@ class ShadowVolumeTest(unittest.TestCase):
             )
         self.assertAlmostEqual(float(np.linalg.norm(volume.matrix[2, :3])), scale, places=6)
 
-    def test_bias_grows_with_slope_and_with_setting(self):
-        # ``arp_shadow_bias_depth`` mirrored: (constant + slope_scale * slope) * texel_world *
-        # window_per_world. Monotone in both knobs is the property the GPU sweep then measures
-        # on real texels, and the texel_world factor is why one bias number works at any size.
+    def test_bias_is_a_world_distance_that_never_buys_texels_twice(self):
+        # ``arp_shadow_bias_window`` in ``arp_lib_shadow.wgsl`` mirrored: the constant and the
+        # slope term are WORLD units and the only conversion is by window_per_world. Monotone
+        # in both knobs is the property the GPU sweep measures on real texels; the reason one
+        # shadow.bias works at 512 and at 4096 is that the lanes carry no texel factor at all,
+        # which is the opposite of what this test used to assert.
         volume = shadow_mod.resolve_volume(
             STATE_BASE, light_dir=LIGHT_DIR, center=(0.0, 0.0, 0.0), scene_radius=1.0,
             resolution=MAP_RES,
@@ -687,7 +689,7 @@ class ShadowVolumeTest(unittest.TestCase):
         self.assertGreater(slope, 0.0)
 
         def bias_depth(constant, slope_value):
-            return (constant + constant * slope_value) * volume.texel_world * scale
+            return (constant + constant * slope_value) * scale
 
         for constant in (0.005, 0.02, 0.04, 0.12):
             self.assertLess(bias_depth(constant, 0.0), bias_depth(constant, slope))
@@ -695,17 +697,22 @@ class ShadowVolumeTest(unittest.TestCase):
         values = [bias_depth(constant, slope) for constant in (0.005, 0.02, 0.04, 0.12, 0.3)]
         self.assertEqual(values, sorted(values))
         self.assertGreater(values[-1], 4.0 * values[0])
+
         def bias_of(vol, constant, slope_value):
-            # arp_shadow_bias_depth() read from the volume's own lanes rather than from the
-            # literals this test picked: (bias.x + bias.y * slope) * bias.w * window_per_world.
-            return ((vol.bias[0] + vol.bias[1] * slope_value) * vol.bias[3]
+            # arp_shadow_bias_window() read from the volume's own lanes rather than from the
+            # literals this test picked: (bias.x + bias.y * gradient) * window_per_world, and
+            # nothing else. The shader clamps the result; the clamp is a guard, so this
+            # fixture's whole sweep has to sit under it, which the assertion after this block
+            # measures against the constant read out of the shader text.
+            return ((vol.bias[0] + vol.bias[1] * slope_value)
                     * shadow_mod.window_per_world(vol.matrix))
 
         # The parameter table feeds the constant lane and the slope lane from one knob, the
-        # normal offset lane is the third term, and the fourth is a texel of world -- so the
-        # formula above and the one below are the same number for the same setting. The claim
-        # this replaces read ``bias_depth(BASE_BIAS, s) == volume.bias[0] * 0 + bias_depth(...)``,
-        # which is an identity about arithmetic and says nothing about the module.
+        # normal offset lane is the third term, and the fourth is a map property that no bias
+        # term multiplies. The claim this replaces read ``bias_of(vol, c, s)`` with a
+        # ``* vol.bias[3]`` factor, which mirrored a formula no shader in this build contains;
+        # it stayed green only because the literal-based ``bias_depth`` above carried the same
+        # stray factor, so the two wrong numbers agreed with each other.
         self.assertEqual(volume.bias[0], BASE_BIAS)
         self.assertEqual(volume.bias[1], BASE_BIAS)
         self.assertEqual(volume.bias[3], volume.texel_world)
@@ -721,19 +728,39 @@ class ShadowVolumeTest(unittest.TestCase):
         grazing = shadow_mod.depth_slope((0.6, -0.8, 0.0), LIGHT_DIR)
         self.assertGreater(grazing, 3.0)
         self.assertGreater(grazing, 1000.0 * oblique)
-        # Half the resolution doubles texel_world and therefore doubles the bias in depth units:
-        # the number a user sets stays a number of texels rather than a number of pixels.
+        # Half the resolution doubles texel_world and changes NOTHING about the bias: same
+        # scene radius, so the same shadow.bias is the same distance on the surface, and the
+        # only thing that moves is how many map texels that distance spans. A knob whose world
+        # size followed the resolution would move the shadow when the user sharpened it.
         coarse = shadow_mod.resolve_volume(
             STATE_BASE, light_dir=LIGHT_DIR, center=(0.0, 0.0, 0.0), scene_radius=1.0,
             resolution=MAP_RES // 2,
         )
         self.assertAlmostEqual(coarse.bias[3], 2.0 * volume.bias[3], places=8)
-        self.assertGreater(bias_of(coarse, 0.04, slope), bias_of(volume, 0.04, slope))
-        self.assertAlmostEqual(
-            (0.04 + 0.04 * slope) * coarse.texel_world * scale,
-            2.0 * (0.04 + 0.04 * slope) * volume.texel_world * scale,
-            places=8,
-        )
+        for lane in (0, 1, 2):
+            self.assertAlmostEqual(coarse.bias[lane], volume.bias[lane], places=9)
+        self.assertAlmostEqual(bias_of(coarse, BASE_BIAS, slope),
+                               bias_of(volume, BASE_BIAS, slope), places=9)
+        # Bias measured in texels is the quantity that does move, by exactly the ratio of the
+        # two texel sizes -- the statement the old "bias grows with resolution" comment made in
+        # the wrong direction.
+        def span(vol):
+            return vol.bias[0] / vol.texel_world
+        self.assertAlmostEqual(span(coarse), 0.5 * span(volume), places=6)
+        self.assertGreater(span(volume), span(coarse))
+        # And the clamp never engages here, so the mirror above is the whole law rather than
+        # the saturated branch of it. The cap is read from the shader text, so moving it in
+        # WGSL moves this expectation on the same edit.
+        from atreeviewer.render.advrender import loader as loader_mod
+
+        lib = loader_mod.read_arp_source("arp_lib_shadow").replace("\r\n", "\n")
+        cap = float(re.search(
+            r"const\s+ARP_SHADOW_BIAS_MAX\s*:\s*f32\s*=\s*([-0-9.eE+]+)\s*;", lib).group(1))
+        self.assertGreater(cap, 0.0)
+        for constant in (0.005, 0.02, 0.04, 0.12, 0.3):
+            self.assertLess(bias_of(volume, constant, shadow_mod.depth_slope(
+                (0.0, 1.0, 0.0), LIGHT_DIR)), cap)
+        self.assertLess(bias_of(volume, BASE_BIAS, 4.0), cap)
 
     def test_normal_offset_moves_a_receiver_toward_the_light(self):
         volume = shadow_mod.resolve_volume(
@@ -887,12 +914,12 @@ class HizTableTest(unittest.TestCase):
         self.assertEqual(tuple(float(v) for v in empty[0, 0]), hiz_mod.EMPTY_LAYER)
         # Half of it empty: the filled pair survives instead of the marker, which is the tail
         # column of a non power of two viewport.
-        part = hiz_mod.reduce_block_cpu(
+        tail = hiz_mod.reduce_block_cpu(
             np.array([[1.0, 0.3], [1.0, 0.3]], np.float32),
             np.array([[0.0, 0.7], [0.0, 0.7]], np.float32), 1,
         )
-        self.assertAlmostEqual(float(part[0, 0, 0]), 0.3, places=6)
-        self.assertAlmostEqual(float(part[0, 0, 1]), 0.7, places=6)
+        self.assertAlmostEqual(float(tail[0, 0, 0]), 0.3, places=6)
+        self.assertAlmostEqual(float(tail[0, 0, 1]), 0.7, places=6)
         with self.assertRaises(hiz_mod.HizStageError):
             hiz_mod.reduce_block_cpu(min_field, max_field, 0)
 

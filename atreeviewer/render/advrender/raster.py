@@ -78,6 +78,7 @@ __all__ = [
     "VISIBILITY_CLEAR",
     "HDR_CLEAR",
     "DEPTH_CLEAR",
+    "ground_plane_lanes",
     "CAMERA_BYTES",
     "PARAMS_BYTES",
     "SHADOW_BYTES",
@@ -855,31 +856,48 @@ class ArpGroundStage(_RasterStage):
             render_pass.draw(3, 1, 0, 0)
         finally:
             render_pass.end()
+        # The plane is one draw call however big it looks on screen: one triangle that the
+        # vertex stage blows up past the viewport, which is why a report that counted only
+        # the geometry draws would say the floor paints nothing.
+        self._counters["draws"] = 1
         self._counters["frames"] += 1
 
     def _plane_lanes(self, ctx: Any) -> Tuple[float, float, float, float]:
-        """``(plane y, half extent, centre x, centre z)`` in world units.
+        return ground_plane_lanes(
+            self._state(ctx),
+            getattr(ctx, "scene_aabb", None),
+            float(getattr(ctx, "scene_radius", 0.0) or 0.0),
+        )
 
-        The lane order is the one ``arp_ground.wgsl`` documents. ``ground.offset`` is
-        folded into the height here rather than compared against in the shader, so the
-        plane's own equation carries the bias and the depth test stays one question.
-        """
-        state = self._state(ctx)
-        aabb = getattr(ctx, "scene_aabb", None)
-        radius = float(getattr(ctx, "scene_radius", 0.0) or 0.0)
-        if not aabb or len(aabb) < 2:
-            raise ArpRasterError("frame context carries no scene_aabb for the ground plane")
-        if radius <= 0.0:
-            raise ArpRasterError("frame context scene_radius is %r" % (radius,))
-        lo = [float(value) for value in aabb[0]]
-        hi = [float(value) for value in aabb[1]]
-        if len(lo) < 3 or len(hi) < 3:
-            raise ArpRasterError("scene_aabb lanes are %d and %d, want 3 and 3"
-                                 % (len(lo), len(hi)))
-        size = float(state.get("ground.size", arp_default("ground.size")))
-        offset = float(state.get("ground.offset", arp_default("ground.offset")))
-        return (lo[1] + offset * radius, max(size * radius, 1.0e-6),
-                (lo[0] + hi[0]) * 0.5, (lo[2] + hi[2]) * 0.5)
+
+def ground_plane_lanes(
+    state: Dict[str, Any], aabb: Any, scene_radius: float
+) -> Tuple[float, float, float, float]:
+    """``(plane y, half extent, centre x, centre z)`` in world units.
+
+    The lane order is the one ``arp_ground.wgsl`` documents. ``ground.offset`` is
+    folded into the height here rather than compared against in the shader, so the
+    plane's own equation carries the bias and the depth test stays one question.
+
+    One function rather than a stage method, because the shadow stage has to know where
+    the floor is before it can size a volume around the shadow that floor receives, and
+    two copies of a plane equation is how a shadow ends up fitted to a ground the
+    renderer no longer draws.
+    """
+    radius = float(scene_radius)
+    if not aabb or len(aabb) < 2:
+        raise ArpRasterError("frame context carries no scene_aabb for the ground plane")
+    if radius <= 0.0:
+        raise ArpRasterError("frame context scene_radius is %r" % (radius,))
+    lo = [float(value) for value in aabb[0]]
+    hi = [float(value) for value in aabb[1]]
+    if len(lo) < 3 or len(hi) < 3:
+        raise ArpRasterError("scene_aabb lanes are %d and %d, want 3 and 3"
+                             % (len(lo), len(hi)))
+    size = float(state.get("ground.size", arp_default("ground.size")))
+    offset = float(state.get("ground.offset", arp_default("ground.offset")))
+    return (lo[1] + offset * radius, max(size * radius, 1.0e-6),
+            (lo[0] + hi[0]) * 0.5, (lo[2] + hi[2]) * 0.5)
 
 
 class ArpShadeStage(_RasterStage):

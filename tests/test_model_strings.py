@@ -133,9 +133,35 @@ from atreeviewer.core.model import HierarchyIndex, HierarchyProjection  # noqa: 
 #: that had moved a commit without it -- 9344f3d froze 269c8ac97281b295 and left the constant
 #: behind, e2467e9 restored the pair -- which is the rule all three of these entries exist to keep:
 #: a re-freeze and its constant travel together, or the drift is only handed to the next reader.
+#: Re-frozen a fourth time, for the shadow group's own fix and for the three landed stages
+#: that had left the document behind: 2030 strings in 49 files (85 334 -> 86 052 characters).
+#: What joined is refusal copy the tree was already printing -- 2 lines in ``advrender/hiz.py``
+#: for a pyramid the handoff refuses to adopt, 1 in ``advrender/pipeline.py`` for the
+#: ``arp: draw table:`` prefix, 3 in ``advrender/shadow.py`` for a light volume that has to be
+#: fitted to its receivers, and 3 in ``renderer.py`` for the background clear an ARP frame now
+#: honours. ``advrender/params.py`` moved 4 lines out and 8 in for the two shadow descriptions
+#: the same change reworded: ``shadow.bias`` now names the scene-radius unit and the double
+#: feed, ``shadow.extent`` now names the fitted volume. No file joined or left the census, so
+#: the file count is the one the third entry above reported. The lag this closes is the exact
+#: failure the third entry describes: each of those stages landed a commit ahead of the
+#: constant, which left ``tools/_rename.py --gate`` red on main while the number here stayed
+#: self-consistent, because this test pins the document against itself and the gate is what
+#: pins it against the tree.
+#:
+#: Re-frozen a fifth time, and this time in the same commit as the copy that moved it, which is
+#: the point the third entry states and the fourth entry exists to repair: 2034 strings in 49
+#: files (86 052 -> 86 285 characters). All four literals joined ``advrender/shadow.py``, and
+#: they are two sentences -- the paint loop's two skip reasons, a caster row that names no index
+#: range and a draw set that carries no merged stream, each written as an implicit concatenation
+#: the census counts piece by piece. 10.101 requires a pass that is skipped to say why, and a
+#: counter that only rises is not a reason, so the stage now names both once per session through
+#: ``ShadowStage._note_once``. No file joined or left the census and no wording was restored, so
+#: this drift is the exempt case rather than the lag: the freeze, this constant and the figure in
+#: docs/CONTRACT.md 10.101 travel together.
+#:
 #: The owner's exemption for a feature that cannot ship without new copy is recorded at
 #: docs/CONTRACT.md 10.101, in the form 10.98 and 10.96 set.
-FROZEN_FINGERPRINT = "80e58d137686a4c0"
+FROZEN_FINGERPRINT = "9557c9df61035bea"
 
 #: The label byte bound measured over every label of the four shipped bakes in round 6 and
 #: re-measured by round 7's probe (retired with that forensic record). It is a property of those

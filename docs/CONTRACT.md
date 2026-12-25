@@ -8194,9 +8194,14 @@ AO 两项都关掉时合成遍整段跳过而不是跑一个中性结果、关�
 渲染器那一层是 `_arp_frame_notes_for`：ARP 不跑 pass A、不跑 post resolve、不跑 pass B，
 于是通道选择、调试叠层、选中描边三件出货开关在 ARP 帧里失去效果，每一条都要一句话写明
 "是哪一度没跑所以没效果"（`tests/test_advrender_seam.py::ArpInertSwitchNoteTest`）。第三层是
-本节新增的那一条：**开关有效与否要能归因到"阶段没登记"**，否则一条缺席的遍会被读成一次硬件
-故障。今天 `shadow` 与 `hiz` 两槽没有阶段，`shadow.enable` 与它全部的数值键因此是本节承认的
-"当前无效开关"，而它无效的证据在 `passes["shadow"]["registered"]` 与装配笔记里，不在像素里。
+本节新增的那一条：**开关有效与否要能归因到某一层**，否则一条缺席的遍会被读成一次硬件
+故障。`shadow` 与 `hiz` 两槽在落地之前确实是"没登记的遍"，证据在
+`passes["shadow"]["registered"]` 与装配笔记里；两槽的阶段落地之后，无效的形状换了地方而没
+有消失——遍登记了、路由了、每帧编码了、`failures` 为 0，像素却一个都不动。所以这一层现在
+多了一条要求：**"编码成功"不是"生效"**，一个组的开关是否真的抵达画面只能由像素裁定，
+`tests/test_advrender_acceptance.py` 的 `test_the_gtao_group_darkens_the_picture` 与
+`test_the_shadow_group_is_reported_live_and_darkens_the_frame` 就是这条尺子，它们失败时把
+每个臂的实测帧均值与 `passes[...]` 的自述一起印出来，让"报告说跑了"和"画面没变"同屏。
 
 **空纹理不等于遮挡：`ArpShadow` 是一块地图的存在证明。** 旁路着色把
 `arp_shadow_visibility` 的结果直接乘进直射光，而一张没人写过的深度图对所有接收面都回答"比
@@ -8211,7 +8216,10 @@ none"。这正是 10.71 的"空不等于零"在渲染侧的形状：缺失必须
 `draws: 0 / draws_skipped: 32` 与一张全黑帧同时成立 —— 由
 `tests/test_advrender_sources.py::PlanTableTest` 的材质组随记录一路传到 `group 2` 钉住；DFAO
 找不到 AABB 时读的是它自己的四个候选名而不是 producers 写下的那个名，于是它报告"没有记录"而
-不是"这一遍没有依据"。
+不是"这一遍没有依据"。第三处同族的沉默是本波补的：影子的绘制遍原先只把跳过的投射物记进
+`shadow_skipped_draws`，现在两种跳过都会说出口——一行 `ArpDrawRecord` 报不出索引区间是一句，
+draw set 不带合并的顶点与索引流是另一句，都由 `ShadowStage._note_once` 一个会话讲一次，免得同
+一条每帧再叠一遍。SPEC 6.5 要的计数仍然留着，只是它不再是唯一的证据。
 
 **ARP 用的灯光走的是那 12 条没人读的通道。** `light.dir` / `light.color` /
 `light.ambient` 经 `ARP_LIGHT_KWARGS` 落到冻结的 56 通道 `FrameUniform` 里保留未读的
@@ -8246,8 +8254,13 @@ SPEC 第 3 节说的"5 个默认开启"指的是这五个，不是布尔默认�
 仍只由 `render/device.msaa_sample_count()` 一处决定，全仓只有那一次探测。收敛预算 32 帧
 （`pipeline.ARP_CONVERGENCE_FRAMES`），视口那侧的重挂上限 48 次
 （`viewport_tab.ARP_CONVERGENCE_ASKS`）。旁路着色器 8 个：`arp_abi`、`arp_mesh`、`arp_ground`、
-`arp_shade`、`arp_ao`、`arp_post` 是带绑定的遍，`arp_lib_hiz`、`arp_lib_shadow` 是零绑定零入口
-的库（`tests/test_render_channels.py` 的着色器清单按名字放过 `arp_lib_` 前缀）。
+`arp_shade`、`arp_ao`、`arp_post` 之外还有 `arp_hiz` 与
+`arp_shadow`，一共七个带入口的遍；`arp_abi` 是双方共用的布局头，`arp_lib_hiz`、
+`arp_lib_hiz_build`、`arp_lib_shadow`、`arp_lib_shadow_paint` 是零绑定的库，合计 12 个文件
+（`tests/test_render_channels.py` 的着色器清单按名字放过 `arp_lib_` 前缀与 `arp_abi`）。
+建金字塔的那一遍与读它的那两遍对不上过一次，原因写在
+`advrender/hiz.py:HizStage._handoff` 的文档串里：它当时把链写进自己那份纹理，而
+`advrender/ao.py` 绑的是 `targets.hiz_view`。
 
 **谁守住它。** 逐条对应：出货像素 -- `tools/visual_acceptance.py` 的 `BASELINE_SUBSET` 那五帧
 与 `tools/pixel_baseline/` 是同一条尺子，本节落地时实测 `compared 5 / drifted 0 / errors 0`
@@ -8260,8 +8273,10 @@ SPEC 第 3 节说的"5 个默认开启"指的是这五个，不是布尔默认�
 的禁 import、禁二次 MSAA 探测、构造期零分配，加上 `tests/test_advrender_stages.py` 对装配表
 的形态断言；文档与命名 -- `tests/test_static_rules.py`（`FROZEN_MEMBER_COPIES`）、
 `tests/test_static_checks.py` 的 `QT_ALLOWED_FILES`、`tools/check_ascii.py`、
-`tools/check_py310.py`、`tools/_rename.py` 的外部文案冻结。本波把那条冻结的落点挪到 **1961 条 /
-47 个文件 / 82 915 字符**（`tests/test_model_strings.py` 的 `FROZEN_FINGERPRINT`，逐文件的增减写
+`tools/check_py310.py`、`tools/_rename.py` 的外部文案冻结。本波把那条冻结的落点挪过两次，停在
+**2034 条 / 49 个文件 / 86 285 字符**：头一次补上三个把文档落下一段的阶段连同影子自己的修复，
+末一次收进本波点名跳绘原因的那两句（`tests/test_model_strings.py` 的 `FROZEN_FINGERPRINT`，
+逐文件的增减写
 在该常量的注释里），并沿用 10.96 与 10.98 立下的豁免形状：一条不新增文案就无法落地的功能可以
 把新句收进普查，代价是必须在同一个提交里同步那个数字 -- 只重跑 `--freeze --write` 而不动常量，
 `test_the_outward_copy_still_sums_to_the_frozen_point` 会把漂移原封不动地留给下一个人。本波普查里
@@ -8270,18 +8285,32 @@ SPEC 第 3 节说的"5 个默认开启"指的是这五个，不是布尔默认�
 
 **没有覆盖到什么。** 本波之后仍欠，记成明账：
 
-1. `tools/visual_acceptance.py` 还没有 ARP 步骤，出货五帧之外没有一条把同一份场景在 `arp`
-   开与关各渲染一次的 PNG 对照；ARP 关闭侧的字节不变目前由那五帧 + `tests/test_render_msaa.py`
-   + `tests/test_render_selection_highlight.py` 共同担保，而不是由一条"同场景两路对照"担保。
-2. `shadow` 与 `hiz` 两槽的阶段还没 landing，所以本节承认这两个组是"当前无效开关"。它们 landing
-   之后，`ArpShadowBlockTest` 的第二条会从"块与打包器一致"升级成真像素律；在那之前不许用任何
-   形式让影子看起来在工作（例如把空深度图当成全亮）。
+1. 影子组"登记了却不动像素"本波修掉了，是两处互不相干的缺陷。取景：`ShadowStage.encode`
+   原先按 `shadow.extent` 乘场景半径把体积框在场景中心，夹具那个半边 0.7 的立方体在 17.6 度
+   俯角的太阳下把地面投影整个甩在体积之外；现在体积由 `advrender/shadow.py:shadow_fit` 按接
+   收者取景——投射物本身，加上顶边沿光线落到地面那一个点——上限 `SHADOW_FIT_REACH_CAP` 个场
+   景半径，且不超过地面自身的半幅，同一帧的体积半径因此从 0.84 变成 3.39。单位：
+   `shadow.bias` 文案里是场景半径的分数，打包时却被当成世界长度原样填进常量项与坡度项，
+   0.04 在边长 1.4 的场景上就足以抹掉取景保住的影子；现在它乘 `bias_radius`（投射物自己的
+   半径），所以把地面算进来撑大体积不会顺带把偏置也撑大，`_cache_key` 也才把取景后的半径与
+   中心记进去。收敛后的 480x300 臂实测：`shadow.enable` 动 17898 个纹素且没有一个变亮，六个
+   旋钮分别动 1227 / 5926 / 163 / 492 / 34 / 1244，`shadow.bias` 0 / 0.04 / 0.5 的帧均值
+   26.3317 / 26.3334 / 26.725。这条由 `tests/test_advrender_acceptance.py` 的
+   `test_the_shadow_group_is_reported_live_and_darkens_the_frame` 与
+   `test_the_shadow_controls_are_ordered_by_the_filter_they_name` 守住。仍欠两条：那组默认值
+   只在夹具这一个立方体上量过，换一档资产（薄壳、细长条）时 0.04 个场景半径是否还站在
+   peter-panning 一侧没有扫描；而一个方位能不能被画面证明，取决于被甩出去的影子是否落在投
+   射物朝相机那一侧——原先那条 (0.8, 0.3, 0.5) 的臂在修好之后仍动 0 个纹素，因为立方体挡住
+   了自己的地面投影，那是场景事实而非管线事实，改动的是臂不是断言。
+2. `shadow.bias` 一个键同时喂常量项与坡度项，本波把它定为决定而不是疏漏：两项同源让"一个旋
+   钮等于一个距离"，`resolve_volume` 的注释与参数表的描述都改成这么写（旧的"自适应偏置里坡
+   度项的系数"既没点名单位也没点名双重喂入）。代价是没有一条能把"抹掉自遮挡"与"抬起投影"分
+   开调的尺子，真要分开就得多一个键，而多一个键得先有第 1 条那条跨资产扫描来说明取值。
 3. 每遍的 CPU 计时是编码器两侧的挂钟：本仓没有 timestamp query 封装，所以 `stats` 里的
    "pass time" 说的是提交前的编码耗时，不是 GPU 上那一遍的真实长度。
-4. ARP 出图这件事现在由探针（`cache/arp_probe/`，不入库）与 `tests/test_advrender_stages.py`
-   的 `RealFrameTest`（`--full` 档）证明；把解析律写成断言的那一条由
-   `tests/test_advrender_acceptance.py` 承担，本节落地时它还在补齐，补齐之前第 1 条与这条一起
-   记在账上。
+4. ARP 收敛之后仍会按抖动相位逐帧交替（同一场景连续两帧的 `mean_abs` 约 2.5），所以任何写
+   进像素律的断言都必须钉住帧序号或走 `render_to_array` 的收敛回读；离屏那条已经这么做，
+   视口侧的实时画面还没有一条"收敛后不再变"的尺子。
 
 ## 附录 C. 文档清理，以及一个已退役指针的去向
 

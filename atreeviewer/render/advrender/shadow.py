@@ -402,12 +402,13 @@ class ShadowVolume:
     ``bias = (constant, slope scale, normal offset, texel world size)``. The bias lanes are
     given their unit here, once: the first three leave this class as **world units measured
     against the scene radius the volume was fitted to**, and a reader that wants the compare
-    amount converts them with :meth:`bias_window` rather than scaling them again. That
-    method is the same product ``arp_shadow_bias_window`` makes in ``arp_lib_shadow.wgsl``
-    -- ``(constant + slope_scale * gradient) * window_per_world`` -- and the prepass library
+    amount is the product ``arp_shadow_bias_window`` makes in ``arp_lib_shadow.wgsl`` --
+    ``(constant + slope_scale * gradient) * window_per_world`` -- and the prepass library
     reaches the window amount from the same world pair, which is what keeps the shading pass
-    and the probes answering for one surface. The fourth lane is a map property rather than a
-    bias amount: world units per shadow texel, which the PCSS penumbra converts with and no
+    and the probes answering for one surface. A caller that wants the compare amount for a
+    face-on surface takes :attr:`window_scale` rather than scaling these lanes a second
+    time. The fourth lane is a map property rather than a bias amount: world units per
+    shadow texel, which the PCSS penumbra converts with and no
     bias term multiplies, so ``shadow.bias`` and ``shadow.normal_bias`` mean the same
     distance at 512 and at 4096.
     """
@@ -455,8 +456,8 @@ class ShadowVolume:
         self.matrix = light_view_proj(
             self.light_dir, self.center, self.half, self.near, self.far
         )
-        # One map texel, in world units. The adaptive bias is expressed in this unit, which
-        # is the whole reason the same bias numbers work at 512 and at 4096.
+        # One map texel, in world units. The PCSS penumbra converts with this and no bias
+        # lane does, which is the reason one bias number stays one distance at 512 and 4096.
         self.texel_world = (2.0 * self.half) / float(self.resolution)
         self.window_scale = window_per_world(self.matrix)
         terms = [float(v) for v in list(bias)[:4]]
@@ -505,6 +506,7 @@ def resolve_volume(
     center: Optional[Sequence[float]] = None,
     scene_radius: Optional[float] = None,
     resolution: Optional[int] = None,
+    bias_radius: Optional[float] = None,
 ) -> ShadowVolume:
     """Build the light volume a frame paints with.
 
@@ -522,16 +524,23 @@ def resolve_volume(
         values, "shadow.resolution", DEFAULT_SHADOW_RESOLUTION
     )
     radius = float(scene_radius) if scene_radius is not None else 1.0
+    # Two sizes, because :func:`shadow_fit` widens the first one and must not widen the
+    # second. ``radius`` is how far the window reaches, which includes the floor a caster's
+    # shadow lands on; ``unit`` is the asset itself, and every bias knob is a fraction of
+    # that. A long shadow therefore does not buy a long bias, which is what would erase it.
+    unit = float(bias_radius) if bias_radius is not None else radius
     middle = center if center is not None else (0.0, 0.0, 0.0)
     # One depth bias control feeds both lanes: the constant term, which keeps a face-on
     # surface from shadowing itself, and the slope coefficient, which is the term that has
-    # to grow where the light rakes across. params.py describes shadow.bias as the slope
-    # coefficient, and it is that here -- the constant is the same number so a user gets one
-    # knob and the acne metric moves monotonically with it.
-    constant = float(_param_value(values, "shadow.bias", 0.04))
+    # to grow where the light rakes across. A user gets one knob and the acne metric moves
+    # monotonically with it. Like shadow.normal_bias and every other ARP distance it is
+    # entered as a fraction of a scene radius, because a millimetre leaf and a forty metre
+    # tree need the same fraction of themselves, and it leaves here in world units, which is
+    # the unit arp_shadow_bias_window converts by window_per_world.
+    constant = float(_param_value(values, "shadow.bias", 0.04)) * max(unit, 1.0e-6)
     # The normal offset is in scene radii, the only unit a viewer of an unknown asset can
     # reason about, and it becomes world units for arp_shadow_shift_along_normal().
-    normal_bias = float(_param_value(values, "shadow.normal_bias", 0.02)) * max(radius, 1.0e-6)
+    normal_bias = float(_param_value(values, "shadow.normal_bias", 0.02)) * max(unit, 1.0e-6)
     # The fade window is not a parameter: there is nothing for a user to set it to, and the
     # number that matters is "start dissolving the shadow before the far wall", which is a
     # property of the volume rather than of the scene.
@@ -545,6 +554,72 @@ def resolve_volume(
         (constant, constant, normal_bias, 0.0),
         (fade_start, 1.0),
     )
+
+
+#: How far down-light the volume will follow a caster's shadow, in multiples of the caster
+#: radius. A sun near the horizon throws the shadow a long way, and a volume that stretched
+#: to meet it would spend every map texel on empty floor, so the fit stops here and the
+#: shadow is cut rather than smeared. :meth:`ShadowStage._fit_bounds` says so in ``notes()``
+#: when it is the cap and not the geometry that decided the size.
+SHADOW_FIT_REACH_CAP = 8.0
+
+
+def shadow_fit(
+    center: Sequence[float],
+    radius: float,
+    light_dir: Sequence[float],
+    floor_y: Optional[float] = None,
+    floor_half: Optional[float] = None,
+) -> Tuple[Tuple[float, float, float], float, float]:
+    """The ball a frame has to paint, which is bigger than the ball the casters occupy.
+
+    ``resolve_volume`` squares a volume around the caster ball, and for a scene with a floor
+    that is the wrong region. The receiver a viewer looks at is the floor, and the floor
+    point a caster shades sits ``drop * side / rise`` world units down-light of it, where
+    ``drop`` is how far the top of the caster ball stands above the plane and ``rise`` and
+    ``side`` are the vertical and horizontal parts of the light direction. A seventeen
+    degree sun puts that four caster radii away, so a volume fitted to the casters alone
+    answers "outside the light volume" for every receiver in frame and the shadow switch
+    paints nothing -- the failure this fit exists to make impossible.
+
+    Returns ``(center, radius, reach)``: the ball covering both the caster ball and the
+    point where the caster's own top edge lands on the floor, with ``reach`` the down-light
+    distance it moved in world units. ``shadow.extent`` keeps its meaning of "how much
+    larger than the fitted region the window is" because the fit feeds the radius it scales.
+
+    ``reach`` is 0.0, and the ball comes back as given, whenever there is nothing to fit: no
+    floor, a light at or below the horizon (the shadow is at infinity), a sun straight
+    overhead (the shadow is under the caster, already inside the ball), or a caster whose
+    top is below the plane.
+    """
+    middle = _float3(center)
+    base = max(float(radius), 1.0e-6)
+    parts = normalize3(light_dir)
+    side = math.sqrt(parts[0] * parts[0] + parts[2] * parts[2])
+    reach = 0.0
+    if floor_y is not None and floor_half is not None and parts[1] > 0.0 and side > 0.0:
+        drop = (middle[1] + base) - float(floor_y)
+        if drop > 0.0:
+            reach = min(
+                drop * side / parts[1],
+                SHADOW_FIT_REACH_CAP * base,
+                max(float(floor_half), 0.0),
+            )
+    if reach <= 0.0:
+        return middle, base, 0.0
+    # The ray runs from the top of the caster ball along -light_dir; `reach` is how far it
+    # travelled sideways, so dividing by the horizontal part recovers the parameter along it.
+    travel = reach / side
+    tip = (
+        middle[0] - parts[0] * travel,
+        middle[1] + base - parts[1] * travel,
+        middle[2] - parts[2] * travel,
+    )
+    span = math.sqrt(
+        (tip[0] - middle[0]) ** 2 + (tip[1] - middle[1]) ** 2 + (tip[2] - middle[2]) ** 2
+    )
+    return ((middle[0] + tip[0]) * 0.5, (middle[1] + tip[1]) * 0.5,
+            (middle[2] + tip[2]) * 0.5), base + span * 0.5, reach
 
 
 def mode_code(mode: Any) -> int:
@@ -971,6 +1046,50 @@ class ShadowStage:
         finally:
             self._ensure_ms += (time.perf_counter() - started) * 1000.0
 
+    # -- fitting ----------------------------------------------------------
+
+    def _fit_bounds(
+        self, ctx: Any, state: Dict[str, Any]
+    ) -> Tuple[Optional[Tuple[float, float, float]], float, float]:
+        """``_scene_bounds`` widened to the floor the casters shade, when there is one.
+
+        Only a plane that both exists and receives shadow moves the fit: with
+        ``ground.shadow`` off the floor is deliberately outside the answer, and inflating
+        the volume for a receiver that ignores it would cost map resolution for nothing.
+        The returned radius is what ``shadow.extent`` scales, so the knob stays a coverage
+        dial rather than a second name for the scene size.
+        """
+        center, radius = _scene_bounds(ctx)
+        unit = max(float(radius), 1.0e-6)
+        if not _param_value(state, "ground.enable", False):
+            return center, radius, unit
+        if not _param_value(state, "ground.shadow", False):
+            return center, radius, unit
+        direction = _param_value(state, "light.dir", None)
+        if direction is None:
+            return center, radius, unit
+        try:
+            from .raster import ground_plane_lanes
+
+            floor_y, floor_half, _cx, _cz = ground_plane_lanes(
+                state, getattr(ctx, "scene_aabb", None), radius
+            )
+        except Exception as exc:  # noqa: BLE001 - a floor the raster cannot name is no floor
+            self._note_once(
+                "ground plane lanes unavailable, shadow volume fitted to casters only (%s)"
+                % one_line(exc)
+            )
+            return center, radius, unit
+        fitted, fitted_radius, reach = shadow_fit(
+            center or (0.0, 0.0, 0.0), radius, direction, floor_y, floor_half
+        )
+        if reach >= SHADOW_FIT_REACH_CAP * unit:
+            self._note_once(
+                "shadow reach capped at %.3f scene radii, the far end of the shadow falls "
+                "outside the map" % (SHADOW_FIT_REACH_CAP,)
+            )
+        return fitted, fitted_radius, unit
+
     def encode(self, encoder: Any, ctx: Any, targets: Any) -> None:
         """Record one frame's shadow work into ``encoder``.
 
@@ -988,13 +1107,14 @@ class ShadowStage:
             self.set_settings(state)
             if not self._enabled:
                 return
-            center, radius = _scene_bounds(ctx)
+            center, radius, unit = self._fit_bounds(ctx, state)
             key = self._cache_key(
                 int(getattr(ctx, "scene_revision", 0) or 0),
                 state,
                 center,
                 radius,
                 getattr(ctx, "draws", None),
+                unit,
             )
             if key is not None and key == self._painted_for:
                 # A reuse issued no draws, and "last" means this encode. Leaving the previous
@@ -1010,6 +1130,7 @@ class ShadowStage:
                 state=state,
                 center=center,
                 scene_radius=radius,
+                bias_radius=unit,
                 draws=getattr(ctx, "draws", None),
                 targets=targets,
             )
@@ -1048,6 +1169,7 @@ class ShadowStage:
         center: Tuple[float, float, float],
         radius: float,
         draws: Any,
+        bias_radius: Optional[float] = None,
     ) -> Tuple[Any, ...]:
         """The section 5.3 identity of a map's contents.
 
@@ -1056,13 +1178,23 @@ class ShadowStage:
         the moment pair painted, and a draw set that gained a range gained a caster.
         """
         volume = resolve_volume(
-            state, center=center, scene_radius=radius, resolution=self._res_wanted
+            state,
+            center=center,
+            scene_radius=radius,
+            resolution=self._res_wanted,
+            bias_radius=bias_radius,
         )
         return (
             revision,
             volume.resolution,
             volume.dir_hash,
             round(volume.extent, 6),
+            # ``extent`` alone is the knob; ``half`` is what the knob was multiplied by, and
+            # the centre is where the fit moved the window to. A fit that changed either
+            # without these two would reuse a map painted for a different region of floor.
+            # Quantised at 1e-3 world units, well under one map texel at any resolution.
+            round(volume.half, 3),
+            tuple(int(round(part * 1000.0)) for part in volume.center),
             (self._filter, self._taps),
             _draw_signature(draws),
         )
@@ -1070,6 +1202,17 @@ class ShadowStage:
     def notes(self) -> List[str]:
         """Degrade notes given this round, oldest first. Read, not consumed."""
         return list(self._notes)
+
+    def _note_once(self, text: str) -> None:
+        """Record a condition that will still be true next frame, at most once.
+
+        ``ArpPipeline.notes()`` drops a repeated line on the way out, but the stage owns
+        ``self._notes`` for the life of the session, and a fit that caps its reach or a
+        caster that never gains an index range would add a sentence per frame.
+        """
+        line = one_line(text)
+        if line and line not in self._notes:
+            self._notes.append(line)
 
     def stats(self) -> Dict[str, Any]:
         """Counts and CPU milliseconds.
@@ -1851,6 +1994,7 @@ class ShadowStage:
         resolution: Optional[int] = None,
         draws: Any = None,
         targets: Any = None,
+        bias_radius: Optional[float] = None,
     ) -> bool:
         """Record the prepass, and the blur if the variant is vsm.
 
@@ -1867,6 +2011,7 @@ class ShadowStage:
             center=center,
             scene_radius=scene_radius,
             resolution=resolution or self._res or self._res_wanted,
+            bias_radius=bias_radius,
         )
         self._volume = volume
         self.materialise(volume.resolution)
@@ -1934,8 +2079,10 @@ class ShadowStage:
             if records:
                 # The merged buffers live on the draw set: one vertex buffer and one index
                 # buffer for the whole caster list, which is what makes a range a pair of
-                # offsets instead of a rebinding. The record fallback covers a stand in set
-                # that carries its buffers per range, which costs a rebinding and nothing else.
+                # offsets instead of a rebinding. A set that carries no merged stream paints
+                # nothing at all, and says so once: rebinding per range would need a second
+                # pipeline layout, and the stage would rather report an empty map than guess
+                # its way into a validation error.
                 vertex_buffer = getattr(draws, "vertex_buffer", None) or getattr(records[0], "vertex_buffer", None)
                 index_buffer = getattr(draws, "index_buffer", None) or getattr(records[0], "index_buffer", None)
                 set_buffers = vertex_buffer is not None and index_buffer is not None
@@ -1944,9 +2091,23 @@ class ShadowStage:
                     render_pass.set_index_buffer(
                         index_buffer, str(wgpu.IndexFormat.uint32), 0, 0
                     )
+                else:
+                    self._note_once(
+                        "shadow paint drew nothing: the draw set carries no merged vertex or "
+                        "index buffer, so a range has nothing to offset into"
+                    )
                 for position, record in enumerate(records):
                     shape = self._draw_range(record)
-                    if shape is None or not set_buffers:
+                    if shape is None:
+                        self._skipped_draws += 1
+                        self._note_once(
+                            "shadow paint skipped caster row %d (index_count %d, prim_count "
+                            "%d): a range with no indices has nothing to project"
+                            % (position, int(getattr(record, "index_count", 0) or 0),
+                               int(getattr(record, "prim_count", 0) or 0))
+                        )
+                        continue
+                    if not set_buffers:
                         self._skipped_draws += 1
                         continue
                     index_count, first_index, base_vertex = shape

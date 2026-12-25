@@ -914,7 +914,8 @@ class HizStage:
         nothing ever called it: the stage built ``arp-hiz-min`` of its own, published it in
         :meth:`views`, and no consumer in the tree reads that dictionary, so the chain the
         march sampled held only the pool's own zero clear. ``ao.py`` then read 0.0 at every
-        step, :func:`arp_hiz_mip_depth` answered ``ARP_HIZ_NONE`` for it, and both marches
+        step, ``arp_hiz_mip_depth`` in ``arp_lib_hiz.wgsl`` answered ``ARP_HIZ_NONE`` for it,
+        and both marches
         reported "no occluder" for a box standing on a floor.
 
         A refusal is the interesting case, so it is a note and not a silent fallback: if the
