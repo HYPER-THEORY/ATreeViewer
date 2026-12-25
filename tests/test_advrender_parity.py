@@ -464,7 +464,7 @@ class ArpInertFrameDigestTest(unittest.TestCase):
     and switching back leaves the reply's measured block and the note lane exactly where
     they were. What a real ``ViewerRenderer`` does to its own pixels with a real adapter is
     :meth:`ArpOffDeviceParityTest.test_the_pixels_come_back_byte_for_byte_when_the_switch_goes_back_off`,
-    which the ``--full`` tier owns. :meth:`test_the_digest_is_a_function_of_the_pixels` is
+    which the ``--full`` tier owns. :meth:`ArpInertFrameDigestTest.test_the_digest_is_a_function_of_the_pixels_not_of_the_frame_counter` is
     what keeps the equality below from being vacuous: a number that never moves would pass
     any comparison ever made against it.
     """
