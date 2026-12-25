@@ -194,6 +194,20 @@ class ViewerFacade(Protocol):
     def stats(self) -> Dict[str, Any]:
         ...
 
+    # Optional ARP doors (SPEC 7.4).  Not in FACADE_METHODS: the advanced render panel
+    # probes them with ``getattr`` and reports what it found when one is absent, so a facade
+    # built over a controller without the ``arp`` verb stays a working facade.  All three
+    # return the controller's own reply block, which is where the ``applied``/``pending``
+    # pair and the availability reason live.
+    def set_arp_param(self, name: str, value: Any) -> Dict[str, Any]:
+        ...
+
+    def arp_state(self) -> Dict[str, Any]:
+        ...
+
+    def reset_arp(self, key: Optional[str] = None) -> Dict[str, Any]:
+        ...
+
 
 def facade_call(target: Any, names: Sequence[str], *args: Any,
                 **kwargs: Any) -> Any:
@@ -2356,6 +2370,18 @@ class FakeController:
         self.highlight_selection_syncs = 0
         #: Times a switch verb was accepted, so a test can tell a no-op from a request.
         self.switch_calls = 0
+        #: The ARP table exactly as :meth:`arp` leaves it, seeded from dev1's defaults so a
+        #: panel sees the same 49 keys here as the live controller reads from the owner.
+        self._arp_enabled: bool = False
+        arp_module = arp_param_authority()
+        try:
+            self._arp_state: Dict[str, Any] = (
+                dict(arp_module.defaults()) if arp_module is not None else {})
+        except Exception:
+            self._arp_state = {}
+        self._arp_enabled = bool(self._arp_state.get("enable", False))
+        #: Times an arp verb changed the table, mirroring :attr:`switch_calls`.
+        self.arp_calls = 0
         self.materials_list: List[Dict[str, Any]] = []
         if node_count > 0:
             self._build_tree(node_count)
@@ -3097,6 +3123,101 @@ class FakeController:
             "state": self.debug_state(),
         }
 
+    # ---- arp (same reply keys as HeadlessController's, SPEC 7.4) --------------
+    def arp_keys(self) -> List[str]:
+        """The key grammar from the owner table, empty when the table is not in the tree."""
+        module = arp_param_authority()
+        if module is None:
+            return []
+        try:
+            return [str(name) for name in module.ARP_PARAM_NAMES]
+        except Exception:
+            return []
+
+    def arp_state(self) -> Dict[str, Any]:
+        """The recorded ARP table (the stand-in stores what it was last handed)."""
+        return dict(self._arp_state)
+
+    def arp_enabled(self) -> bool:
+        return bool(self._arp_enabled)
+
+    def arp_availability(self) -> Dict[str, Any]:
+        """Why the fake cannot apply anything: no renderer is bound to it."""
+        module = arp_param_authority()
+        return {
+            "table": module is not None,
+            "keys": len(self.arp_keys()),
+            "renderer": "none (FakeController)",
+            "switch": False,
+            "pending": False,
+            "enabled": bool(self._arp_enabled),
+            "gaps": [] if module is not None
+            else ["the arp parameter table is not available"],
+            "reason": "" if module is not None else "the arp parameter table is not available",
+        }
+
+    def arp(self, name: Any = None, value: Any = None) -> Dict[str, Any]:
+        """Read or set one ARP key with dev4's reply keys and no renderer behind it.
+
+        The gate the real controller applies is the owner table's own coercion, so a panel
+        driven by this double sees the same refusals it will see live. ``applied`` is false
+        and ``pending`` is false because a fake binds no renderer at all -- the same honest
+        triple :meth:`set_debug_layer` reports, and not a claim that a frame took the change.
+        """
+        module = arp_param_authority()
+        if module is None:
+            if name is None:
+                return {"enabled": bool(self._arp_enabled), "state": self.arp_state(),
+                        "applied": False, "pending": False, "keys": [],
+                        "renderer": "none (FakeController)",
+                        "availability": self.arp_availability(),
+                        "reason": "the arp parameter table is not available"}
+            raise ValueError("the arp parameter table is not available")
+        if name is None:
+            return {"enabled": bool(self._arp_enabled), "state": self.arp_state(),
+                    "applied": False, "pending": False,
+                    "keys": self.arp_keys(),
+                    "renderer": "none (FakeController)",
+                    "availability": self.arp_availability(), "reason": ""}
+        key = str(name)
+        if not module.is_known(key):
+            raise ValueError("unknown arp parameter '%s'" % key)
+        coerced = module.coerce(key, value)
+        state = dict(self._arp_state)
+        state[key] = coerced
+        self._arp_state = state
+        if key == "enable":
+            self._arp_enabled = bool(coerced)
+        self.arp_calls += 1
+        return {"key": key, "value": coerced, "state": self.arp_state(),
+                "enabled": bool(self._arp_enabled), "applied": False, "pending": False,
+                "renderer": "none (FakeController)",
+                "availability": self.arp_availability(), "reason": ""}
+
+    def set_arp_param(self, name: str, value: Any) -> Dict[str, Any]:
+        if name is None:
+            raise ValueError("set_arp_param needs a key")
+        return self.arp(str(name), value)
+
+    def reset_arp(self, key: Optional[str] = None) -> Dict[str, Any]:
+        module = arp_param_authority()
+        if module is None:
+            raise ValueError("the arp parameter table is not available")
+        name = "" if key is None else str(key).strip().lower()
+        if name in ("", "all", "*"):
+            self._arp_state = dict(module.defaults())
+            self._arp_enabled = bool(self._arp_state.get("enable", False))
+        else:
+            if not module.is_known(name):
+                raise ValueError("unknown arp parameter '%s'" % name)
+            self.arp(name, module.default(name))
+        self.arp_calls += 1
+        return {"key": name or "all", "state": self.arp_state(),
+                "enabled": bool(self._arp_enabled), "applied": False, "pending": False,
+                "renderer": "none (FakeController)",
+                "availability": self.arp_availability(),
+                "reason": "reset %s to the table default" % (name or "all")}
+
     # ---- selection highlight (same gate as HeadlessController's) --------------
     def _selection_highlight_wanted(self) -> bool:
         return bool(self._selection_highlight)
@@ -3200,6 +3321,24 @@ class FakeRenderer:
     def dispose(self) -> None:
         self.dispose_count += 1
         self.disposed = True
+
+
+def arp_param_authority():
+    """``atreeviewer.render.advrender.params``, imported at call time.
+
+    SPEC.md section 7.4 gives the panel its ARP doors but names dev1's parameter table as
+    the only place a key, a default or a range is decided, and the layering rule at the top
+    of this module forbids a module scope import of ``atreeviewer.render``.  A function
+    level import satisfies both.  The table is the first module the side pipeline needs and
+    the only one with no GPU behind it, so it is the one the stand-ins below can read; a
+    missing or half delivered ``advrender`` package returns ``None`` here and every arp door
+    degrades to "no table" instead of raising inside a widget.
+    """
+    try:
+        from atreeviewer.render.advrender import params
+    except Exception:
+        return None
+    return params
 
 
 def channel_authority():
@@ -3937,6 +4076,34 @@ class ControllerBridge(object):
 
     def set_selection_highlight(self, enabled: bool) -> Optional[Dict[str, Any]]:
         return self._call(("set_selection_highlight",), bool(enabled))
+
+    # -------------------------------------------------------------- arp parity
+    # The three doors SPEC 7.4 puts on the facade.  A write goes through ``_call`` so a
+    # refused value reaches the panel's ``error`` signal with the controller's own sentence
+    # instead of being swallowed into ``None``; a read goes through ``_call_safe``, because
+    # a panel that is only being painted must not take the window down over a gap.
+    def arp(self, name: Optional[str] = None,
+            value: Any = None) -> Optional[Dict[str, Any]]:
+        """The controller's ``arp`` reply block, or ``None`` for a facade without the verb."""
+        if name is None:
+            return self._call_safe(("arp",))
+        return self._call_safe(("arp",), str(name), value)
+
+    def set_arp_param(self, name: str, value: Any) -> Optional[Dict[str, Any]]:
+        return self._call(("set_arp_param",), str(name), value)
+
+    def arp_state(self) -> Dict[str, Any]:
+        found = self._call_safe(("arp_state",))
+        return dict(found) if isinstance(found, dict) else {}
+
+    def arp_availability(self) -> Dict[str, Any]:
+        found = self._call_safe(("arp_availability",))
+        return dict(found) if isinstance(found, dict) else {}
+
+    def reset_arp(self, key: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        if key is None:
+            return self._call(("reset_arp",))
+        return self._call(("reset_arp",), str(key))
 
     def color_modes(self) -> List[str]:
         found = self._call_safe(("color_modes", "vertex_color_modes"))

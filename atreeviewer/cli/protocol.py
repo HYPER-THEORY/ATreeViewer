@@ -68,10 +68,11 @@ COMMANDS: Tuple[Tuple[str, str, str], ...] = (
     ("voxel_granularity", "<voxel|voxel_brick>", "what a drawn voxel box stands for: one cell or one stored brick"),
     ("debug", "<layer|all|none> [on|off]", "toggle a debug overlay layer"),
     ("highlight", "[on|off]", "tint the selected nodes' representations through geometry"),
+    ("arp", "[key] [value] | reset [key|all]", "the advanced render pipeline: no argument reads the whole table, one reads a key, two set it, and reset goes back to the declared default; a set is applied before it is recorded, so a refused value leaves the table as it was"),
     ("camera", "fit|focus <x0> <y0> <z0> <x1> <y1> <z1>|orbit <dx> <dy>|pan <dx> <dy>|zoom <delta>", "drive the orbit camera; focus frames one box, which is what the outliner's camera flight steps through, and a non-finite number is refused because the orbit adds what it is given"),
     ("render", "<width> <height> [png_path]", "draw one frame offscreen and measure the pixels; answers with nothing loaded, and the frame is the background gradient"),
     ("material", "list | show <i> | models | <i> load <t3d-path> | <i> model <name> | <i> param <name> <value...> | <i> reset | <i> map <bc|normal> <path> | <i> clear_map <bc|normal> | <i> alpha_clip <value> | <i> double_sided <on|off>", "material editing: load applies a .T3D material instance to the row"),
-    ("tab", "new <hierarchy|viewport|material> [title] | list | hide <index> | show <index>", "tab model"),
+    ("tab", "new <hierarchy|viewport|material|advanced_render> [title] | list | hide <index> | show <index>", "tab model"),
     ("layout", "<tabs|split_h|split_v|grid>", "dock layout mode"),
     ("stats", "", "session counters, timings and active backends"),
     ("help", "[command]", "grammar summary"),
@@ -105,6 +106,65 @@ VOXEL_GRANULARITIES = ("voxel", "voxel_brick")
 #: which is where the overlay reads the key from; ``debug_layers_offered`` prefers that list
 #: and this tuple is the grammar for a session with no render layer.
 DEBUG_LAYERS = ("bvh_box", "lod_sphere", "representation_bounds", "mip_label", "selection_hull", "voxel_grid_hint")
+
+#: The ``arp`` verb's key grammar, in the table's declaration order.  The owner is
+#: ``atreeviewer.render.advrender.params.ARP_PARAM_NAMES`` and
+#: ``tests/test_static_rules.py`` pins the two against each other; the tuple is spelled out
+#: here on purpose, because the CLI has to answer ``arp`` and ``help arp`` on a machine whose
+#: render layer is missing, and a grammar that disappears with an import is not a grammar.
+#: Dotted spellings only: ``tokenize`` splits on whitespace, so a key is always one token and
+#: the value is the rest of the line (which is what lets a colour travel as ``0.4, 0.5, 0.6``).
+ARP_KEYS = (
+    "enable",
+    "ground.enable",
+    "ground.color",
+    "ground.size",
+    "ground.offset",
+    "ground.shadow",
+    "ground.ao",
+    "light.dir",
+    "light.intensity",
+    "light.color",
+    "light.ambient",
+    "light.ambient_intensity",
+    "shadow.enable",
+    "shadow.resolution",
+    "shadow.mode",
+    "shadow.samples",
+    "shadow.radius",
+    "shadow.bias",
+    "shadow.normal_bias",
+    "shadow.blocker",
+    "shadow.vsm_min_variance",
+    "shadow.vsm_max_variance",
+    "shadow.vsm_blur",
+    "shadow.extent",
+    "contact.enable",
+    "contact.steps",
+    "contact.length",
+    "contact.thickness",
+    "contact.power",
+    "contact.min_distance",
+    "gtao.enable",
+    "gtao.radius",
+    "gtao.samples",
+    "gtao.scale",
+    "gtao.power",
+    "dfao.enable",
+    "dfao.resolution",
+    "dfao.range",
+    "dfao.steps",
+    "dfao.power",
+    "taa.enable",
+    "taa.history",
+    "taa.clamp",
+    "taa.jitter",
+    "smaa.threshold",
+    "tone.exposure",
+    "tone.operator",
+    "tone.white",
+    "tone.contrast",
+)
 
 #: The visualization channels, in the order the picker lists them: the vertex
 #: attributes first, then what the material evaluates. Mirrors

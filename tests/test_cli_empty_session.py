@@ -741,7 +741,7 @@ class EmptySessionFrameTest(_EmptySessionCase):
         self.assertIsInstance(notes, dict, frame["renderer_notes"])
         self.assertEqual(
             sorted(notes),
-            ["frame", "material", "overlay", "runtime", "voxel_compute"],
+            ["arp", "frame", "material", "overlay", "runtime", "voxel_compute"],
             "the reply lost a lane the renderer reports",
         )
         for lane, lines in sorted(notes.items()):
@@ -750,7 +750,9 @@ class EmptySessionFrameTest(_EmptySessionCase):
             # nothing to substitute, ``None`` is the lane not existing yet.  An empty
             # session has neither a compute raster nor an overlay, because nothing was
             # drawn that would have created one, and reporting ``[]`` there would claim a
-            # measurement nobody made.
+            # measurement nobody made.  ``arp`` joins them from SPEC.md 7.1 on the same
+            # rule: the side pipeline reports only for a session that was actually asked
+            # to switch it on, so an untouched session must not look like a converged one.
             self.assertTrue(lines is None or isinstance(lines, list),
                             "%s=%r" % (lane, lines))
             for line in lines or ():
@@ -760,7 +762,7 @@ class EmptySessionFrameTest(_EmptySessionCase):
         renderer = self.session["controller"].renderer
         self.assertEqual(
             [lane for lane in sorted(notes) if notes[lane] is None],
-            ["overlay", "voxel_compute"],
+            ["arp", "overlay", "voxel_compute"],
             "the sub-reporters of a session that drew no representations and lit no debug layer "
             "were reported as having answered empty",
         )

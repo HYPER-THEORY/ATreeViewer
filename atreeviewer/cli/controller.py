@@ -154,6 +154,11 @@ _COLLABORATORS: Tuple[Tuple[str, str, str, str], ...] = (
     # The one image reader that handles the shipped ``.TGA`` files. Reached only for a
     # material thumbnail, never on the frame path.
     ("image_loader", "atreeviewer.render.materials_gpu", "load_image_rgba", "dev2"),
+    # The ARP parameter table (SPEC 3): the key names, kinds, ranges and defaults behind
+    # the ``arp`` verb.  The CLI keeps its own copy of the name tuple in
+    # ``protocol.ARP_KEYS`` -- which ``tests/test_static_rules.py`` pins against this
+    # owner -- so an absent table degrades to a stated gap instead of an import error.
+    ("arp_params", "atreeviewer.render.advrender.params", "defaults", "dev1"),
 )
 
 
@@ -697,6 +702,13 @@ class HeadlessController(object):
         #: shares nothing with the ``selection_hull`` overlay (contract 9.2's six-name
         #: list is untouched), so this one field is the whole session state.
         self._selection_highlight: bool = False
+        #: The ARP request, held here and replayed into whatever renderer exists (SPEC 7.3).
+        #: ``_arp_state`` starts at the owner table's complete default state -- an empty
+        #: dict when the table is not in the tree, which the ``arp`` reply reports as a
+        #: gap rather than as a guess -- and ``_arp_enabled`` is the session's switch, off
+        #: until someone asks. Neither is read by any non-ARP path.
+        self._arp_enabled: bool = False
+        self._arp_state: Dict[str, Any] = self._arp_defaults()
         self.tabs: List[Dict[str, Any]] = []
         self.layout: str = "tabs"
 
@@ -2361,6 +2373,11 @@ class HeadlessController(object):
         "vertex_color_mode": ("_vertex_color_mode", "set_vertex_color_mode"),
         "voxel_backend": ("_voxel_backend", "set_voxel_backend"),
         "voxel_granularity": ("_voxel_granularity", "set_voxel_granularity"),
+        # The ARP pair.  The state is one field because the renderer's setter takes one
+        # complete table (SPEC 7.1), and a key at a time would let a rejected write leave a
+        # half applied state behind -- which is exactly what apply-then-record forbids.
+        "arp_enable": ("_arp_enabled", "set_arp_enabled"),
+        "arp_params": ("_arp_state", "set_arp_params"),
     }
 
     def _apply_render_option(self, name: str, *args: Any) -> Dict[str, bool]:
@@ -2738,6 +2755,296 @@ class HeadlessController(object):
         """
         if self._selection_highlight_wanted():
             self._apply_selection_highlight()
+
+    # -- arp (SPEC 7.3, owner dev8) ------------------------------------------------
+
+    #: The ARP key that is also the session switch: the table's ``enable`` lane is what
+    #: the shader reads (spelled ``arp_enable`` there, SPEC 13) and the controller's
+    #: ``_arp_enabled`` is what the renderer branch reads, so one verb moves both.
+    ARP_SWITCH_KEY = "enable"
+
+    def _arp_owner(self) -> Tuple[Optional[Any], str]:
+        """``(params module, reason)``: the table the key grammar and the values come from."""
+        try:
+            return _collaborator("arp_params"), ""
+        except CommandError as exc:
+            return None, self._one_line(str(exc))
+
+    def _arp_defaults(self) -> Dict[str, Any]:
+        """The complete default state from the owner table, empty when it is not there."""
+        module, _reason = self._arp_owner()
+        if module is None:
+            return {}
+        try:
+            return dict(module.defaults())
+        except Exception:
+            return {}
+
+    def arp_keys(self) -> Tuple[str, ...]:
+        """The key names, taken from the owner table and falling back to the grammar."""
+        module, _reason = self._arp_owner()
+        if module is not None:
+            try:
+                return tuple(str(name) for name in module.ARP_PARAM_NAMES)
+            except Exception:
+                pass
+        return tuple(protocol.ARP_KEYS)
+
+    def arp_enabled(self) -> bool:
+        """Whether the session asked for the ARP frame path."""
+        return bool(self._arp_enabled)
+
+    def arp_state(self) -> Dict[str, Any]:
+        """The stored ARP state as a copy, so a panel cannot write through it."""
+        return dict(self._arp_state)
+
+    def _arp_sync_flags(self) -> Tuple[bool, bool]:
+        """The ``applied``/``pending`` pair for the request the session already holds.
+
+        Same three cases as ``_apply_render_option`` answers after a call: the member ran on
+        a live renderer, the bound renderer has it and no instance exists yet so
+        ``_push_to_renderer`` will replay it, or nothing in this build can take the request
+        and both flags are false -- which the availability block has to explain.
+        """
+        if not self._renderer_has("set_arp_params"):
+            return False, False
+        if self.renderer is None:
+            return False, True
+        return True, False
+
+    def arp_availability(self) -> Dict[str, Any]:
+        """Why the switch did, is waiting to, or cannot do anything.
+
+        Three separate gaps have to be tellable apart, because a panel that only sees
+        ``applied: false`` cannot say which one it is in: the parameter table is not in the
+        tree, the bound renderer has no ARP members at all, or a renderer took the request
+        and could not build the side pipeline. The last one is read back off the renderer's
+        own ``stats()["arp"]["reason"]``, which is where dev8's seam writes it.
+        """
+        module, reason = self._arp_owner()
+        gaps: List[str] = []
+        if module is None:
+            gaps.append(reason or "the arp parameter table is not available")
+        if not self._renderer_has("set_arp_enabled"):
+            gaps.append("%s has no set_arp_enabled, so an arp request cannot reach a frame"
+                        % self._bound_renderer_name())
+        renderer_reason = self._arp_renderer_reason()
+        if renderer_reason:
+            gaps.append(renderer_reason)
+        return {
+            "table": bool(module is not None),
+            "keys": len(self.arp_keys()),
+            "renderer": self._bound_renderer_name(),
+            "switch": bool(self._renderer_has("set_arp_enabled")),
+            "pending": self._arp_sync_flags()[1],
+            "enabled": bool(self._arp_enabled),
+            "gaps": gaps,
+            "reason": "; ".join(gaps),
+        }
+
+    def _arp_renderer_reason(self) -> str:
+        """The renderer's own ARP sentence, or empty when nobody is bound to answer."""
+        renderer = self.renderer
+        door = getattr(renderer, "stats", None)
+        if renderer is None or not callable(door):
+            return ""
+        try:
+            section = (door() or {}).get("arp") or {}
+        except Exception:
+            return ""
+        if not isinstance(section, dict):
+            return ""
+        return self._one_line(str(section.get("reason") or ""))
+
+    def _arp_entry(self, module: Optional[Any], name: str) -> Dict[str, Any]:
+        """One key's declaration as the CLI answers it: label, kind, range, default."""
+        if module is None:
+            return {"name": name, "known": False}
+        spec = None
+        try:
+            spec = module.spec(name)
+        except Exception:
+            spec = None
+        if spec is None:
+            return {"name": name, "known": False}
+        entry = {
+            "name": name,
+            "known": True,
+            "group": str(getattr(spec, "group", "") or ""),
+            "kind": str(getattr(spec, "kind", "") or ""),
+            "label": str(getattr(spec, "label", "") or name),
+            "default": getattr(spec, "default", None),
+        }
+        for field in ("minimum", "maximum", "step", "choices", "description"):
+            value = getattr(spec, field, None)
+            if value is not None:
+                entry[field] = value
+        return entry
+
+    def _arp_text(self, module: Optional[Any], name: str, value: Any) -> str:
+        """The canonical spelling of one value, which is what a panel writes back."""
+        if module is None:
+            return str(value)
+        try:
+            return str(module.format_value(name, value))
+        except Exception:
+            return str(value)
+
+    def _arp_reply(self, name: Optional[str] = None, value: Any = None,
+                   applied: Optional[bool] = None, pending: Optional[bool] = None,
+                   note: str = "") -> Dict[str, Any]:
+        """The one reply shape every ``arp`` answer is built from (SPEC 7.3).
+
+        ``state`` is the whole stored table, so a caller that set one key can read the
+        others back from the same reply; ``values`` is that table in the canonical text form
+        the protocol can carry. ``value`` is the key the call named, and for a bare ``arp``
+        the whole table, because that is what the call asked for.
+        """
+        module, reason = self._arp_owner()
+        state = self.arp_state()
+        if applied is None or pending is None:
+            # A read answers with the state of the request, not with a flat false: a caller
+            # that asks "what is the table" is entitled to know whether what it gets back is
+            # what a frame is drawing.
+            synced_applied, synced_pending = self._arp_sync_flags()
+            if applied is None:
+                applied = synced_applied
+            if pending is None:
+                pending = synced_pending
+        data: Dict[str, Any] = {
+            "enabled": bool(self._arp_enabled),
+            "state": state,
+            "values": dict((key, self._arp_text(module, key, stored))
+                           for key, stored in sorted(state.items())),
+            "keys": list(self.arp_keys()),
+            "applied": bool(applied),
+            "pending": bool(pending),
+            "renderer": self._bound_renderer_name(),
+            "availability": self.arp_availability(),
+            "reason": note or reason,
+        }
+        if name is None:
+            data["value"] = state
+            if module is not None:
+                data["defaults"] = dict(module.defaults())
+                data["groups"] = [str(group) for group in module.ARP_GROUPS]
+        else:
+            data["key"] = name
+            data["value"] = state.get(name, value)
+            data["text"] = self._arp_text(module, name, state.get(name, value))
+            entry = self._arp_entry(module, name)
+            entry["value"] = state.get(name, value)
+            entry["text"] = data["text"]
+            data["param"] = entry
+        return _json_safe(data)
+
+    def _arp_gap(self) -> str:
+        """Fail the way the contract wants a missing owner named, not with an import trace."""
+        module, reason = self._arp_owner()
+        if module is not None:
+            return ""
+        return reason or "the arp parameter table is not available"
+
+    def arp(self, name: Any = None, value: Any = None) -> Dict[str, Any]:
+        """Read the ARP table, read one key, or move one key.
+
+        ``arp`` answers the whole state; ``arp <key>`` one key with its declaration;
+        ``arp <key> <value>`` sets it. A set is applied to the renderer before it is
+        recorded (10.73), so a refusal leaves the stored table exactly as it was and the
+        reply that a successful call would have carried is replaced by one line of ASCII.
+        """
+        gap = self._arp_gap()
+        if gap:
+            # A bare read still has an answer for a session with no table: the switch, the
+            # renderer name and the gap. Only a write refuses, because there is no grammar
+            # left to validate a value against.
+            if name is None:
+                return self._arp_reply(note=gap)
+            raise CommandError(gap)
+        module, _reason = self._arp_owner()
+        if name is None:
+            return self._arp_reply()
+        key = str(name).strip()
+        if key not in self.arp_keys():
+            raise CommandError(
+                "unknown arp parameter '%s'; arp takes %d keys, 'arp' lists them"
+                % (key, len(self.arp_keys())))
+        if value is None:
+            return self._arp_reply(name=key)
+        try:
+            coerced = module.coerce(key, value)
+        except CommandError:
+            raise
+        except Exception as exc:
+            raise CommandError(self._one_line(str(exc)) or "arp refused that value")
+        applied = False
+        pending = False
+        if key == self.ARP_SWITCH_KEY:
+            # The switch and the table lane move together: a session that set "enable"
+            # without arming the branch would show a table ARP frame that never runs.
+            state = self._take_render_option("arp_enable", bool(coerced))
+            applied = applied or state["applied"]
+            pending = pending or state["pending"]
+        state = dict(self._arp_state)
+        state[key] = coerced
+        result = self._take_render_option("arp_params", state)
+        applied = applied or result["applied"]
+        pending = pending or result["pending"]
+        self.notify("arp", {"key": key, "value": coerced,
+                            "enabled": bool(self._arp_enabled)})
+        return self._arp_reply(name=key, value=coerced,
+                               applied=applied, pending=pending)
+
+    def set_arp_param(self, name: Any, value: Any = None) -> Dict[str, Any]:
+        """The facade door: one key, same ordering and same reply as ``arp <key> <value>``.
+
+        A missing value is refused rather than read as a guess: ``arp <key>`` with no value
+        is a *read*, and a panel that means to write has to say with what.
+        """
+        if name is None:
+            raise CommandError("set_arp_param needs a key")
+        if value is None:
+            raise CommandError("set_arp_param needs a value for '%s'" % str(name))
+        return self.arp(name, value)
+
+    def reset_arp(self, key: Any = None) -> Dict[str, Any]:
+        """Back to the table's defaults, for one key or for all of them.
+
+        ``all`` and ``*`` are the whole table; anything else has to be a key the table
+        declares. Resetting the ``enable`` lane resets the session switch with it, which is
+        the only way a panel can be sure it did not leave the branch armed on defaults.
+        """
+        gap = self._arp_gap()
+        if gap:
+            raise CommandError(gap)
+        module, _reason = self._arp_owner()
+        name = "" if key is None else str(key).strip().lower()
+        whole = name in ("", "all", "*")
+        if not whole and name not in self.arp_keys():
+            raise CommandError(
+                "unknown arp parameter '%s'; arp reset takes a key, all or *" % name)
+        if whole:
+            state = dict(module.defaults())
+        else:
+            state = dict(self._arp_state)
+            state[name] = module.default(name)
+        applied = False
+        pending = False
+        if whole or name == self.ARP_SWITCH_KEY:
+            switch = self._take_render_option(
+                "arp_enable", bool(state.get(self.ARP_SWITCH_KEY, False)))
+            applied = applied or switch["applied"]
+            pending = pending or switch["pending"]
+        result = self._take_render_option("arp_params", state)
+        applied = applied or result["applied"]
+        pending = pending or result["pending"]
+        self.notify("arp", {"key": name or "all",
+                            "value": state.get(name) if not whole else state,
+                            "enabled": bool(self._arp_enabled)})
+        return self._arp_reply(
+            name=None if whole else name,
+            applied=applied, pending=pending,
+            note="reset %s to the table default" % (name or "all"))
 
     # -- camera --------------------------------------------------------------------
 
@@ -3730,6 +4037,11 @@ class HeadlessController(object):
             "material": texts("material", "material_notes"),
             "voxel_compute": texts("voxel_compute", "voxel_compute.notes"),
             "overlay": texts("overlay", "overlay.notes"),
+            # The side pipeline's own lane (SPEC.md 7.1): a channel pick, a debug overlay or a
+            # selection tint that ARP leaves inert is a substitution, and 10.3 forbids carrying
+            # one silently.  A renderer that has never been asked to run ARP answers ``None``
+            # here, which is this reply's existing spelling for "the lane does not exist".
+            "arp": texts("arp", "arp.notes"),
         }
 
     def _reported_voxel_backend(self, renderer: Any) -> Optional[str]:
@@ -4096,6 +4408,26 @@ class HeadlessController(object):
                     "the renderer refused voxel granularity '%s': %s"
                     % (self._voxel_granularity, self._one_line(exc))
                 )
+        # The ARP request, replayed before the draw list is built: the seam is getattr
+        # guarded on both members, so a renderer that has never heard of ARP (the stub, an
+        # older build) stays a legal frame target and simply answers the switch as refused
+        # in ``arp_availability``.  Params first, switch last, so a renderer is never left
+        # holding the branch armed on a table it has not been given.
+        arp_params = getattr(renderer, "set_arp_params", None)
+        if callable(arp_params) and (
+                self._arp_enabled or self._arp_state != self._arp_defaults()):
+            try:
+                arp_params(dict(self._arp_state))
+            except Exception as exc:
+                raise CommandError(
+                    "the renderer refused the arp state: %s" % self._one_line(exc))
+        arp_switch = getattr(renderer, "set_arp_enabled", None)
+        if callable(arp_switch):
+            try:
+                arp_switch(bool(self._arp_enabled))
+            except Exception as exc:
+                raise CommandError(
+                    "the renderer refused arp enable: %s" % self._one_line(exc))
         # Materials first, draw list last: _rebuild_draws skips an item whose
         # material bind group is missing, so handing it the item list before the
         # table would silently draw an empty frame.
@@ -4554,6 +4886,28 @@ class HeadlessController(object):
             "materials": self.material_names(),
         }
 
+    def _arp_metric_fields(self, section: Any) -> Dict[str, Any]:
+        """The ARP half of ``metrics``, in the MSAA lanes' asked/actual/why shape.
+
+        ``section`` is ``renderer.stats()["arp"]``.  Absent is a renderer that has no seam at
+        all -- an injected stand-in, a build before ARP -- and it answers with nulls, not with
+        zeros, because a zero reads as a measurement of "off" that nobody took (10.71).  The
+        session's own switch is the exception: the controller knows what it asked for whatever
+        the renderer reports, and that is the whole point of publishing the pair.
+        """
+        block = section if isinstance(section, dict) else {}
+        asked = bool(block.get("asked")) if block else bool(self._arp_enabled)
+        return {
+            "arp_enabled": bool(block.get("enabled", self._arp_enabled)) if block
+            else bool(self._arp_enabled),
+            "arp_asked": asked,
+            "arp_active": bool(block.get("active")) if block else None,
+            "arp_reason": str(block.get("reason") or "") if block else None,
+            "arp_frames": block.get("frames") if block else None,
+            "arp_convergence": block.get("convergence_frames") if block else None,
+            "arp_samples": block.get("samples") if block else None,
+        }
+
     def metrics(self) -> Dict[str, Any]:
         """Contract section 9.5: unmeasured values are None, never a zero."""
         renderer = self.renderer
@@ -4586,6 +4940,11 @@ class HeadlessController(object):
             "msaa_requested": stats.get("msaa_requested"),
             "msaa_samples": stats.get("msaa_samples"),
             "msaa_fallback": stats.get("msaa_fallback"),
+            # The ARP lane in the same asked/actual/why shape (SPEC 7.1).  The block comes
+            # from the renderer, so a renderer that has no ARP seam at all -- an injected
+            # stand-in, an older build -- leaves every key null rather than zero: null is
+            # "nobody answered", which is the reading 10.71 requires for an unmeasured value.
+            **self._arp_metric_fields(stats.get("arp")),
             "device_msaa_samples": self._device_report.get("msaa_samples"),
             "msaa_note": self._device_report.get("msaa_note"),
             "renderer_alpha_clip": stats.get("alpha_clip"),
@@ -4857,6 +5216,18 @@ class HeadlessController(object):
             if args[0] not in ("on", "off"):
                 raise CommandError("highlight state must be on or off, got '%s'" % args[0])
             return self.set_selection_highlight(args[0] == "on")
+        if name == "arp":
+            # Three shapes off the same verb, and none of them needs an asset: the table is
+            # session state the renderer replays into whatever frame comes next, which is
+            # the same reading ``highlight`` gets (SPEC 7.3).  ``arp reset <key|all>`` is the
+            # one word that is not a key, so it is taken before the grammar is consulted.
+            if args and args[0].strip().lower() == "reset":
+                return self.reset_arp(args[1] if len(args) > 1 else "all")
+            if not args:
+                return self.arp()
+            if len(args) == 1:
+                return self.arp(args[0])
+            return self.arp(args[0], command.rest(1))
         if name == "camera":
             command.require(1)
             # ``float`` spells nan, inf and -inf out of the text a user typed, and the orbit

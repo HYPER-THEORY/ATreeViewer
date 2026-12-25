@@ -214,10 +214,11 @@ GUI 分支转发的内容恰好是 `atreeviewer/__main__.gui_argv`：`--load PAT
 | `voxel_granularity` | `<voxel\|voxel_brick>` | 每个画出来的体素盒代表什么：一个占用格子，还是一个存储砖块 |
 | `debug` | `<layer\|all\|none> [on\|off]` | 切换一个调试叠加层 |
 | `highlight` | `[on\|off]` | 把当前选中节点自身的表示在所有几何之上再叠一层半透明主题绿，遮挡不住它；默认关闭，不写进持久设置，与 `debug` 的叠加层互不相干 |
+| `arp` | `[key] [value] \| reset [key\|all]` | 高级渲染管线（ARP）：不带参数读整张参数表，只给一个键就读那个键，给键和值就设它，`reset` 回到声明的默认；先下发再记录，被拒绝的值不会改写表 |
 | `camera` | `fit\|orbit <dx> <dy>\|pan <dx> <dy>\|zoom <delta>` | 驱动轨道相机 |
 | `render` | `<width> <height> [png_path]` | 离屏绘制一帧并测量像素；什么都没加载时照样应答，那一帧就是背景渐变 |
 | `material` | `list \| show <i> \| models \| <i> load <t3d-path> \| <i> model <name> \| <i> param <name> <value...> \| <i> reset \| <i> map <bc\|normal> <path> \| <i> clear_map <bc\|normal> \| <i> alpha_clip <value> \| <i> double_sided <on\|off>` | 材质编辑；`load` 把一个 `.T3D` 材质实例应用到这一行 |
-| `tab` | `new <hierarchy\|viewport\|material> [title] \| list \| hide <index> \| show <index>` | 标签页模型 |
+| `tab` | `new <hierarchy\|viewport\|material\|advanced_render> [title] \| list \| hide <index> \| show <index>` | 标签页模型 |
 | `layout` | `<tabs\|split_h\|split_v\|grid>` | 停靠布局模式 |
 | `stats` |  | 会话计数器、时间与活动的后端 |
 | `help` | `[command]` | 语法摘要 |

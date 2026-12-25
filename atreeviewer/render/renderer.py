@@ -116,6 +116,67 @@ HIGHLIGHT_STENCIL_FACE = {
 #: extents are currently in play. The two caches share it because they retire together.
 VIEW_CACHE_LIMIT = 4
 
+# -- ARP seam (SPEC 7.1, owner dev8) -------------------------------------
+# The names below are the seam's whole debt to the ``render/advrender`` modules: the
+# renderer only ever reaches them through ``_ensure_arp`` and ``_arp_context``, so a
+# tree that has not landed them yet still renders every frame it did before, with the
+# reason written into the ``arp`` lanes instead of an import error.
+
+#: ARP renders single sample by decision (SPEC 5.2: never a second MSAA probe). The
+#: value is a statement of intent, not a request: nothing here asks ``device`` again.
+ARP_TARGET_SAMPLES = 1
+
+#: Fallback for ``advrender.pipeline.ARP_CONVERGENCE_FRAMES``, the number of frames a
+#: TAA history wants before the picture is settled. Read off the pipeline module when it
+#: exists, so this constant is the contract the seam holds dev6 to, not a second owner.
+ARP_CONVERGENCE_FRAMES = 32
+
+#: ARP state keys whose movement throws the accumulated history away (SPEC 5.2).
+ARP_HISTORY_KEYS: Tuple[str, ...] = (
+    "enable",
+    "taa.enable",
+    "shadow.resolution",
+    "shadow.extent",
+    "dfao.resolution",
+)
+
+#: ``light.*`` ARP keys to the ``pack_frame_uniform`` keyword that carries them. Lanes
+#: 36..47 of the frozen 56 lane frame uniform are reserved and unread, which is what lets
+#: the ARP light parameters use them without a layout change and without an ABI bump.
+ARP_LIGHT_KWARGS: Dict[str, str] = {
+    "light.dir": "light_dir",
+    "light.color": "light_color",
+    "light.ambient": "ambient",
+}
+
+#: Every ``advrender`` member the seam needs before it will call a pipeline, in the form
+#: ``module attribute``. A missing entry is reported by name, which is the difference
+#: between "ARP is off" and "ARP was asked for and this is what is not there yet".
+ARP_REQUIRED_MEMBERS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("pipeline", ("AdvRenderPipeline",)),
+    ("context", ("ArpFrameContext",)),
+    ("abi", ("pack_camera", "pack_params", "pack_shadow", "pack_hiz")),
+    ("ids", ("ortho_light_view_proj", "jitter_sequence", "mip_chain_size")),
+    ("sources", ("build", "build_arp_draws")),
+)
+
+
+def arp_params_module() -> Tuple[Any, str]:
+    """``(params module, reason)`` for the ARP parameter table.
+
+    The table is the owner of every key name, kind and default the seam validates, and it
+    lives in ``render/advrender/params.py`` next to the packer that reads it. It is
+    imported here rather than at module scope for one reason: a tree without that file
+    must still import ``renderer``, because every pixel the viewer has ever drawn comes
+    out of this module. The reason string is what the ``arp`` lanes report when the
+    tuple's first half is ``None``.
+    """
+    try:
+        from .advrender import params as module
+    except Exception as exc:  # pragma: no cover - environment dependent
+        return None, "advrender.params cannot be imported (%s)" % sanitize(str(exc))
+    return module, ""
+
 
 class ShaderCompileError(RuntimeError):
     """A WGSL module failed to compile or a pipeline failed to build."""
@@ -666,6 +727,58 @@ class ViewerRenderer:
         #: ``_render``, so a sentence that was true of one frame cannot be read out of
         #: the next one; ``_runtime_notes`` is the opposite scope and stays put.
         self._frame_notes: List[str] = []
+
+        # -- ARP seam (SPEC 7.1, owner dev8) --------------------------------
+        # The side pipeline is opt in and it owns nothing until it is asked to:
+        # every field below is inert while ``_arp_enabled`` is false, which is what
+        # lets an ARP-off frame stay byte identical to the pre-ARP renderer.
+        self._arp_enabled = False
+        #: ARP state as the renderer last received it (``None`` = never told).
+        self._arp_state: Optional[Dict[str, Any]] = None
+        #: The pipeline object, built lazily by ``_ensure_arp`` on the first ARP
+        #: frame. Never built while ARP is off.
+        self._arp: Any = None
+        #: Set once an ARP build or frame failed: the session stops retrying so a
+        #: broken side path cannot cost every later frame, and the sentence below is
+        #: what ``stats`` and the notes report instead.
+        self._arp_failed = False
+        self._arp_error = ""
+        #: Light values an ARP session fed into the frozen frame uniform lanes 36..47,
+        #: empty while the caller never touched them (see ``_arp_light_kwargs``).
+        self._arp_light: Dict[str, Any] = {}
+        #: Frames the ARP pipeline still wants before its picture is settled.
+        self._arp_convergence = 0
+        #: ARP modules resolved by ``_ensure_arp`` (``{}`` until one has run).
+        self._arp_modules: Dict[str, Any] = {}
+        #: Notes about the ARP frame now in the target, the ``arp`` note lane.
+        self._arp_frame_notes: List[str] = []
+        #: Frames drawn by the ARP path, and the CPU milliseconds of the last one.
+        self._arp_frames = 0
+        self._arp_frame_ms = 0.0
+        self._arp_encode_ms = 0.0
+        #: ARP frames since the history was last thrown away, and the camera revision
+        #: the seam keeps for ``ctx.camera_revision``. Derived from the matrix bytes
+        #: here instead of a counter in the camera setters, so the shipped path owns
+        #: nothing new.
+        self._arp_history_frames = 0
+        self._arp_camera_revision = 0
+        self._arp_camera_stamp: Optional[Tuple[Any, ...]] = None
+        self._arp_prev_matrix: Optional[Any] = None
+        #: Scene bounds cache: keyed on the draw signature ``_build_draws`` reports.
+        self._arp_bounds_key: Optional[Tuple[Any, int]] = None
+        self._arp_bounds_value: Tuple[Any, float] = (
+            ((-1.0, -1.0, -1.0), (1.0, 1.0, 1.0)), 1.0)
+
+        #: Frames a TAA history wants before the picture is called settled. The owner
+        #: is ``advrender/pipeline.py`` (SPEC 7.1); this is the fallback it is held to.
+        self._arp_convergence_target = ARP_CONVERGENCE_FRAMES
+
+        #: Per frame ARP report: timings, stage notes and the pass list. Rebuilt by
+        #: every ``_render_arp``, which is the scope the ``arp`` notes lane uses.
+        self._arp_report: Optional[Dict[str, Any]] = None
+        #: Sessions never saw an ARP frame: the ``arp`` lane reports ``None`` until one
+        #: has run, which is the difference between "nothing to report" and "no lane".
+        self._arp_seen = False
 
         self._frame_block = pack_frame_uniform(
             self._camera["view"],
@@ -1430,6 +1543,11 @@ class ViewerRenderer:
             two_sided=self._two_sided_default,
             mip=self._mip,
             color_mode=self._color_mode,
+            # Empty unless an ARP session set light.dir/light.color/light.ambient, so
+            # the bytes this call produced before ARP exists are the bytes it produces
+            # now. The layout and ABI_VERSION are untouched either way: these three
+            # kwargs are the reserved lanes 36..47 the packer already defaulted.
+            **self._arp_light_kwargs()
         )
         self._frame_dirty = True
         if self._frames:
@@ -2625,6 +2743,590 @@ class ViewerRenderer:
         self._highlight_skipped = skipped
         return drawn
 
+    # ------------------------------------------------------------------
+    # ARP seam (SPEC 7.1, owner dev8)
+    #
+    # Everything below is a side path. The regular pipeline is reached from here in
+    # exactly one direction -- an ARP frame that cannot run falls back to it -- and no
+    # line of the shipped path reads a field this section owns while ``_arp_enabled``
+    # is false, which is the property the byte identity proof measures.
+    # ------------------------------------------------------------------
+
+    def set_arp_enabled(self, enabled: bool) -> None:
+        """Ask for the ARP side path, on or off.
+
+        ``True`` hands every following frame to ``_render_arp``. ``False`` puts them back
+        where they were: no field of the shipped path is written by this switch, no ARP
+        resource is released by it, and a frame after the flip is produced by the same
+        lines that ran before ARP existed. The revision bump is the one thing the switch
+        owes, because ``read_pixels`` memoed the frame the target holds and that frame is
+        now the wrong answer (SPEC 7.1).
+
+        Switching is also a history event: whatever the pipeline had accumulated is
+        dropped, so re-enabling cannot resurrect a picture of a different setup.
+        """
+        flag = bool(enabled)
+        if flag == bool(self._arp_enabled):
+            return
+        self._arp_enabled = flag
+        self._arp_convergence = 0
+        self._arp_frame_notes = []
+        if flag:
+            self._arp_seen = True
+        else:
+            self._arp_report = None
+            self._reset_arp_history("arp was switched off")
+        self._write_frame()
+
+    def arp_enabled(self) -> bool:
+        """Whether the viewport branch is armed. Not whether it found a pipeline."""
+        return bool(self._arp_enabled)
+
+    def arp_state(self) -> Dict[str, Any]:
+        """The ARP state the renderer was last given, empty when it never was given one."""
+        return dict(self._arp_state or {})
+
+    def set_arp_params(self, state: Dict[str, Any]) -> None:
+        """Publish a whole ARP state, validated against the owner table.
+
+        The state is stored complete (``params.normalize`` fills the keys a partial dict
+        left out) so a readback can never report a half table. A state that equals the one
+        already held changes nothing at all -- no revision, no note -- which is what keeps
+        ``_push_to_renderer`` replaying the same params on every frame push free.
+
+        Raises ``ValueError`` with a single line message for an unknown key or a value the
+        table refuses; the caller's contract is apply then record, so a refusal here leaves
+        the renderer on the state it was on.
+        """
+        module, reason = arp_params_module()
+        if module is None:
+            raise ValueError("arp parameters are unavailable (%s)" % reason)
+        if not isinstance(state, dict):
+            raise ValueError("arp state must be a dict, got %s" % type(state).__name__)
+        new = module.normalize(state)
+        old = self._arp_state
+        if old is not None and new == old:
+            return
+        moved = tuple(module.changed(old, new)) if old is not None else ()
+        self._arp_state = new
+        self._apply_arp_light(new, module)
+        structural = [name for name in moved if name in ARP_HISTORY_KEYS]
+        if structural:
+            self._reset_arp_history("%s changed" % ",".join(structural))
+        self._write_frame()
+
+    def set_arp_param(self, name: str, value: Any) -> None:
+        """One key of ``set_arp_params``, for a caller that has no full state to hand."""
+        module, reason = arp_params_module()
+        if module is None:
+            raise ValueError("arp parameters are unavailable (%s)" % reason)
+        state = dict(self._arp_state or module.defaults())
+        state[str(name)] = value
+        self.set_arp_params(state)
+
+    def _apply_arp_light(self, state: Dict[str, Any], module: Any) -> None:
+        """Route ``light.dir``/``light.color``/``light.ambient`` into the frame uniform.
+
+        The three keyword arguments are the reserved lanes 36..47 of the frozen 56 lane
+        block; their defaults in ``pack_frame_uniform`` are the same numbers this table
+        defaults to, so a session that never touched a light key gets ``{}`` here and a
+        byte identical pack to the one it got before ARP. Nothing about the layout, the
+        size or ``ABI_VERSION`` moves (SPEC 7.1).
+        """
+        kwargs: Dict[str, Any] = {}
+        defaults = module.defaults()
+        for key, argument in ARP_LIGHT_KWARGS.items():
+            value = state.get(key)
+            if value is None:
+                continue
+            try:
+                triple = tuple(float(part) for part in value)
+            except (TypeError, ValueError):
+                raise ValueError("arp %s wants three numbers, got %r" % (key, value))
+            if len(triple) != 3:
+                raise ValueError("arp %s wants exactly three numbers, got %d"
+                                 % (key, len(triple)))
+            if triple == tuple(float(part) for part in defaults.get(key)):
+                continue
+            kwargs[argument] = triple
+        self._arp_light = kwargs
+
+    def _arp_light_kwargs(self) -> Dict[str, Any]:
+        """The keyword set ``_write_frame`` adds to ``pack_frame_uniform``.
+
+        Empty for every session that never set an ARP light parameter, which is the claim
+        the parity suite pins: the same call, the same bytes, the same 224 block.
+        """
+        return dict(self._arp_light or {})
+
+    def _reset_arp_history(self, reason: str) -> None:
+        """Tell the pipeline to drop what it accumulated, and count the frames again."""
+        self._arp_history_frames = 0
+        self._arp_convergence = 0
+        door = getattr(self._arp, "reset", None)
+        if not callable(door):
+            return
+        try:
+            door(sanitize(str(reason)))
+        except Exception as exc:  # pragma: no cover - a stage that cannot throw here
+            self._arp_frame_notes.append(
+                "arp history could not be dropped (%s)" % sanitize(str(exc)))
+
+    def convergence_frames_needed(self) -> int:
+        """Frames the ARP picture still wants before it is settled, ``0`` when done.
+
+        The owner of the number is dev6's pipeline, which knows how full its TAA history
+        is; the seam's own count is the floor, so a pipeline that does not answer yet
+        still gets pumped to ``ARP_CONVERGENCE_FRAMES`` by the viewport instead of being
+        read back at one sample. Always ``0`` while ARP is off, which is what lets the
+        viewport ask unconditionally.
+        """
+        if not self._arp_enabled:
+            return 0
+        needed = int(self._arp_convergence)
+        door = getattr(self._arp, "convergence_frames_needed", None)
+        if callable(door):
+            try:
+                needed = max(needed, int(door()))
+            except Exception:
+                pass
+        return max(0, needed)
+
+    def arp_convergence_budget(self) -> int:
+        """How many frames one readback may wait for, with room for the switch frame."""
+        return int(self._arp_convergence_target) + 4
+
+    def _arp_converge(self, limit: Optional[int] = None) -> int:
+        """Draw the frames an offscreen read still needs, and report how many that was.
+
+        ``ui/viewport_tab.py`` rides the convergence out across the pump, but a screenshot
+        and a test have no pump: reading between the first frame and the settled one would
+        hand back a half accumulated picture. So ``read_pixels`` calls this before it keys
+        its memo, and the frames land in the same internal target the copy reads. Returns
+        immediately, without touching a counter, while ARP is off.
+        """
+        if not self._arp_enabled or self._disposed:
+            return 0
+        budget = int(self.arp_convergence_budget() if limit is None else limit)
+        drawn = 0
+        while drawn < budget and self.convergence_frames_needed() > 0:
+            before = int(self._frames)
+            self._render(self._color_view, self._width, self._height)
+            drawn += 1
+            if int(self._frames) == before:
+                break
+        return drawn
+
+    def _ensure_arp(self) -> Any:
+        """Build the ARP pipeline once, or say for good why it cannot be built.
+
+        Nothing is created while ARP is off: ``_render`` only calls this from its ARP
+        branch, so an ARP-off session allocates no texture, no pipeline and no bind group
+        here and its ``stats()["gates"]`` counts stay where they were (SPEC 7.1).
+
+        The first refusal is final for the session. That is the same policy the MSAA
+        fallback uses -- retrying per frame would put a failing import or a failing texture
+        creation inside every drag frame -- and the sentence it writes names the member
+        that was missing, so the integration phase can read the gap out of ``stats``.
+        """
+        if self._arp is not None or self._arp_failed:
+            return self._arp
+        modules: Dict[str, Any] = {}
+        for name, _wanted in ARP_REQUIRED_MEMBERS:
+            try:
+                modules[name] = __import__(
+                    "atreeviewer.render.advrender." + name, fromlist=["x"])
+            except Exception as exc:
+                self._arp_failed = True
+                self._arp_error = "advrender/%s.py is not available (%s)" % (
+                    name, sanitize(str(exc)))
+                self._note("arp is unavailable: " + self._arp_error)
+                return None
+        gaps: List[str] = []
+        for name, wanted in ARP_REQUIRED_MEMBERS:
+            found = [member for member in wanted
+                     if callable(getattr(modules[name], member, None))]
+            if not found:
+                gaps.append("advrender/%s.%s" % (name, wanted[0]))
+        if gaps:
+            self._arp_failed = True
+            self._arp_error = "missing arp members: %s" % ", ".join(gaps)
+            self._note("arp is unavailable: " + self._arp_error)
+            return None
+        # ``sources`` is the one module the table lets answer under either name, and the
+        # first name in the tuple is the one the context field documents.
+        sources = modules["sources"]
+        modules["sources_build"] = (
+            getattr(sources, "build_arp_draws", None) or getattr(sources, "build", None))
+        pipeline_module = modules["pipeline"]
+        target = getattr(pipeline_module, "ARP_CONVERGENCE_FRAMES", None)
+        if target is not None:
+            try:
+                self._arp_convergence_target = max(1, int(target))
+            except (TypeError, ValueError):
+                pass
+        owner = pipeline_module.AdvRenderPipeline
+        try:
+            try:
+                pipeline = owner(self._device)
+            except TypeError:
+                # dev6 may take the adapter as well; the device is the only argument the
+                # seam is entitled to assume, so the wider door is tried before ARP gives up.
+                pipeline = owner(self._device, getattr(self._device, "adapter", None))
+        except Exception as exc:
+            self._arp_failed = True
+            self._arp_error = "AdvRenderPipeline refused to build (%s)" % sanitize(str(exc))
+            self._note("arp is unavailable: " + self._arp_error)
+            return None
+        self._arp_modules = modules
+        self._arp = pipeline
+        self._arp_history_frames = 0
+        return pipeline
+
+    def _arp_camera_block(self, width: int, height: int, frame: int,
+                          jitter: Tuple[float, float]) -> Any:
+        """``abi.pack_camera`` for the frame being assembled, plus its revision.
+
+        The jitter is applied to the matrices the ARP context carries and to nothing else:
+        ``self._camera``, ``self._frame_block`` and the projection the shipped path packs
+        are not written here, so an ARP frame cannot move the regular pipeline's pixels by
+        half a texel (SPEC 7.1 iron rule).
+        """
+        abi = self._arp_modules["abi"]
+        from . import camera_util as camera_util_module
+        camera = self._camera
+        aabb, radius = self._arp_scene_bounds()
+        centre = np.asarray(
+            [(aabb[0][i] + aabb[1][i]) * 0.5 for i in range(3)], np.float32)
+        eye = np.asarray(camera["eye"], np.float32).reshape(-1)[:3]
+        gap = float(np.linalg.norm(centre - eye)) if eye.size == 3 else 0.0
+        near, far = camera_util_module.depth_range(gap, radius)
+        texel_world = (2.0 * max(radius, 1e-6)) / max(1, int(width))
+        block = abi.pack_camera(
+            camera["view"], camera["proj"], camera["eye"], radius,
+            int(width), int(height), jitter, int(frame),
+            near, far, texel_world, prev_view_proj=self._arp_prev_view_proj(camera))
+        return block, radius, aabb
+
+    def _arp_prev_view_proj(self, camera: Dict[str, Any]) -> Optional[Any]:
+        """Last frame's combined matrix, or ``None`` the first time round."""
+        stamp = (camera["view"].tobytes(), camera["proj"].tobytes(),
+                 camera["eye"].tobytes())
+        if stamp == self._arp_camera_stamp:
+            return self._arp_prev_matrix
+        self._arp_camera_revision += 1
+        previous = getattr(self, "_arp_prev_matrix", None)
+        self._arp_prev_matrix = np.asarray(camera["view"]) @ np.asarray(camera["proj"])
+        self._arp_camera_stamp = stamp
+        return previous
+
+    def _arp_scene_bounds(self) -> Tuple[Any, float]:
+        """World AABB of the current draw set, and its bounding radius.
+
+        Cached against the draw signature, which is what ``_build_draws`` already uses to
+        decide the set is the same set. A renderer with nothing loaded answers with the
+        unit box rather than raising: an empty viewport is a legitimate ARP frame, and the
+        note lane is where an absent scene belongs.
+        """
+        signature = (self._draw_signature_value, len(self._draws))
+        if signature == getattr(self, "_arp_bounds_key", None):
+            return self._arp_bounds_value
+        boxes: List[Any] = []
+        for draw in self._draws:
+            box = world_aabb(draw.bounds, draw.model)
+            if box is not None:
+                boxes.append(box)
+        if boxes:
+            stack = np.asarray(boxes, np.float32)
+            aabb = (tuple(float(v) for v in stack.min(axis=0)),
+                    tuple(float(v) for v in stack.max(axis=0)))
+            center = (np.asarray(aabb[0], np.float32)
+                      + np.asarray(aabb[1], np.float32)) * 0.5
+            radius = float(np.max(np.abs(np.asarray(aabb[1], np.float32) - center)))
+        else:
+            aabb = ((-1.0, -1.0, -1.0), (1.0, 1.0, 1.0))
+            radius = 1.0
+        self._arp_bounds_key = signature
+        self._arp_bounds_value = (aabb, radius)
+        return self._arp_bounds_value
+
+    def _arp_context(self, view: Any, width: int, height: int) -> Any:
+        """Assemble the ``ArpFrameContext`` the pipeline reads this frame.
+
+        The field names are SPEC 6.1 verbatim. Three of them are not in that list and are
+        named here because the seam has to hand them over: ``output_view`` (the composite
+        target SPEC 7.1 requires, which the context table forgot), and ``width``/``height``
+        for a caller that sizes the frame from the request instead of from ``ArpTargets``.
+        ``context.ArpFrameContext`` is built by keyword, so a dataclass that declares the
+        documented fields in any order accepts this call; one that has not heard of the
+        three extras is retried without them and the pipeline is asked through
+        ``set_output_view`` instead, so the seam works whichever shape dev6 settled on.
+        """
+        modules = self._arp_modules
+        abi = modules["abi"]
+        ids = modules["ids"]
+        state = dict(self._arp_state or {})
+        frame = int(self._frames)
+        amplitude = float(state.get("taa.jitter", 1.0) or 0.0)
+        jitter = tuple(float(v) for v in ids.jitter_sequence(frame, amplitude))
+        camera_block, radius, aabb = self._arp_camera_block(width, height, frame, jitter)
+        draws = None
+        builder = modules.get("sources_build")
+        if builder is not None:
+            draws = builder(self._device, self._draws, self._cache,
+                            int(self._scene_revision))
+        extent = float(state.get("shadow.extent", 1.2) or 1.2)
+        resolution = int(state.get("shadow.resolution", 1024) or 1024)
+        mip_count = max(1, int(ids.mip_chain_size(width, height)))
+        light_dir = tuple(state.get("light.dir") or (0.466, 0.744, 0.478))
+        fields = {
+            "camera": camera_block,
+            "params": abi.pack_params(state),
+            "shadow": abi.pack_shadow(
+                ids.ortho_light_view_proj(
+                    light_dir, (0.0, 0.0, 0.0), max(radius * extent, 1e-6), 0.1,
+                    max(radius * 8.0, 10.0)),
+                resolution, (radius, radius * extent),
+                (float(state.get("shadow.bias", 0.0) or 0.0),
+                 float(state.get("shadow.normal_bias", 0.0) or 0.0),
+                 float(state.get("shadow.radius", 0.0) or 0.0),
+                 float(state.get("shadow.samples", 0) or 0))),
+            "hiz": abi.pack_hiz(int(width), int(height), mip_count),
+            "state": state,
+            "draws": draws,
+            "scene_revision": int(self._scene_revision),
+            "camera_revision": int(self._arp_camera_revision),
+            "frame_index": frame,
+            "jitter": jitter,
+            "scene_aabb": aabb,
+            "scene_radius": radius,
+            "srgb_target": int(self._srgb_target),
+            "target_format": str(self._sample_format),
+            "output_view": view,
+            "width": int(width),
+            "height": int(height),
+        }
+        try:
+            return modules["context"].ArpFrameContext(**fields)
+        except TypeError as exc:
+            text = sanitize(str(exc))
+            if "output_view" not in text and "width" not in text and "height" not in text:
+                raise
+            # The documented field set only: the target goes over by its own door.
+            context = modules["context"].ArpFrameContext(
+                **{key: value for key, value in fields.items()
+                   if key not in ("output_view", "width", "height")})
+            setter = getattr(self._arp, "set_output_view", None)
+            if callable(setter):
+                setter(view, int(width), int(height))
+            else:
+                self._arp_frame_notes.append(
+                    "the arp pipeline was given no output attachment (context carries no "
+                    "output_view and AdvRenderPipeline has no set_output_view), so the "
+                    "composite has nowhere to write"
+                )
+            return context
+
+    def _arp_frame_notes_for(self) -> List[str]:
+        """What this ARP frame must disclose: inert switches first, then the stages.
+
+        Pass A, the resolve and pass B never run here, so three shipped switches lose their
+        effect for the duration. Contract 10.3 says a switch that does nothing has to say
+        why, and the honest list is longer than "channel and overlay": the selection tint
+        is drawn by pass B too.
+        """
+        notes: List[str] = []
+        if self._channel != channels_module.DEFAULT_CHANNEL:
+            notes.append(
+                "arp draws the shaded colour, so the channel selection '%s' is not applied "
+                "to this frame (pass A, which reads the channels, did not run)"
+                % sanitize(str(self._channel)))
+        if any(self._debug_layers.values()):
+            notes.append(
+                "arp does not run the post resolve pass, so the debug overlay layers %s are "
+                "not drawn on this frame"
+                % ", ".join(sorted(name for name, on in self._debug_layers.items() if on)))
+        if self._selection_highlight_enabled:
+            notes.append(
+                "arp does not run the post resolve pass, so the selection highlight is not "
+                "drawn on this frame")
+        if self._voxel_backend == "compute":
+            notes.append(
+                "arp shades from the geometry draw set, so the compute voxel backend does "
+                "not decide this frame's pixels")
+        door = getattr(self._arp, "notes", None)
+        if callable(door):
+            try:
+                for text in door() or ():
+                    line = sanitize(str(text))
+                    if line and line not in notes:
+                        notes.append(line)
+            except Exception as exc:
+                notes.append("arp stage notes were unavailable (%s)" % sanitize(str(exc)))
+        return notes
+
+    def _render_arp(self, view: Any, width: int, height: int) -> float:
+        """One ARP frame: this encoder, this target, the shipped passes never opened.
+
+        The encoder is opened here and handed to ``AdvRenderPipeline.render``, which owns
+        the SPEC 5 stage order and the per stage error handling; the seam owns the submit,
+        the frame counters and the fallback. A frame whose pipeline raised is submitted
+        nowhere, reported, and then drawn again by the shipped path, so a broken side path
+        costs one frame instead of a viewport.
+        """
+        started = time.perf_counter()
+        self._arp_report = None
+        self._arp_convergence = 0
+        self._arp_seen = True
+        encoder = self._device.create_command_encoder(label="atree-arp-frame")
+        ok = True
+        detail = ""
+        try:
+            context = self._arp_context(view, width, height)
+            encode_start = time.perf_counter()
+            self._arp.render(encoder, context)
+            self._arp_encode_ms = (time.perf_counter() - encode_start) * 1000.0
+        except Exception as exc:
+            ok = False
+            detail = sanitize(str(exc)) or exc.__class__.__name__
+            try:
+                encoder.finish()
+            except Exception:
+                pass
+        if not ok:
+            # One strike: the session stops trying and says what it saw. ``_render``
+            # re-enters, finds no pipeline and draws the frame the shipped way.
+            self._arp = None
+            self._arp_modules = {}
+            self._arp_failed = True
+            self._arp_error = "arp frame failed (%s)" % detail
+            self._note("arp is unavailable: " + self._arp_error)
+            return self._render(view, width, height)
+        stage_stats = self._arp_stage_stats()
+        self._arp_frame_notes = self._arp_frame_notes_for()
+        self._arp_frames += 1
+        self._arp_history_frames += 1
+        submitted = time.perf_counter()
+        self._queue.submit([encoder.finish()])
+        done = time.perf_counter()
+        self._last_submit_ms = (done - submitted) * 1000.0
+        self._last_frame_ms = (done - started) * 1000.0
+        self._arp_frame_ms = self._last_frame_ms
+        self._frames += 1
+        self._frame_scene_revision = self._scene_revision
+        self._arp_report = {
+            "frames": int(self._arp_frames),
+            "last_frame_ms": round(float(self._last_frame_ms), 3),
+            "last_submit_ms": round(float(self._last_submit_ms), 3),
+            "last_encode_ms": round(float(self._arp_encode_ms), 3),
+            "stages": stage_stats,
+            "notes": list(self._arp_frame_notes),
+        }
+        self._arp_convergence = self._arp_convergence_after()
+        return self._last_frame_ms
+
+    def _arp_convergence_after(self) -> int:
+        """Frames left to settle, once the frame that just ran is counted."""
+        needed = 0
+        door = getattr(self._arp, "convergence_frames_needed", None)
+        if callable(door):
+            try:
+                needed = max(0, int(door()))
+            except Exception:
+                needed = 0
+        state = self._arp_state or {}
+        if state.get("enable", True) and state.get("taa.enable", True):
+            needed = max(needed, max(
+                0, int(self._arp_convergence_target) - int(self._arp_history_frames)))
+        return needed
+
+    def _arp_stage_stats(self) -> Dict[str, Any]:
+        """Per stage ``stats()`` merged under one key, absent stages skipped.
+
+        Every timing in here is a CPU side number: this repository has no timestamp query
+        wrapper, so a "pass time" is the wall clock around the encode call and says so.
+        """
+        report: Dict[str, Any] = {}
+        door = getattr(self._arp, "stats", None)
+        if callable(door):
+            try:
+                value = door()
+                if isinstance(value, dict):
+                    report.update({str(key): item
+                                   for key, item in value.items()})
+            except Exception as exc:
+                report["error"] = "arp pipeline stats failed (%s)" % sanitize(str(exc))
+        else:
+            report["reported"] = False
+        return report
+
+    def _arp_section(self) -> Dict[str, Any]:
+        """``stats()["arp"]`` in the MSAA three field style: asked, actual, why.
+
+        ``asked`` is what the caller wants, ``active`` is what this renderer is doing, and
+        ``reason`` is the sentence that tells the two apart. An ARP off session gets the
+        block with both flags false and an empty reason, which is the shape SPEC 10 accepts
+        for "this lane did not run".
+        """
+        running = bool(self._arp_enabled and self._arp is not None)
+        reason = "" if running else str(self._arp_error)
+        if self._arp_enabled and not running and not reason:
+            reason = "no arp frame has run yet"
+        section: Dict[str, Any] = {
+            "enabled": bool(self._arp_enabled),
+            "asked": bool(self._arp_enabled),
+            "active": running,
+            "reason": reason,
+            "samples": ARP_TARGET_SAMPLES,
+            "frames": int(self._arp_frames),
+            # The keys the caller moved away from the table's defaults, never all 49: the
+            # full state is the ``arp`` verb's answer, and a stats block that carried it
+            # per frame would bury the frame evidence in a table nobody changed.
+            "changed": self._arp_changed_view(),
+            "convergence_frames": int(self.convergence_frames_needed()),
+            "convergence_target": int(self._arp_convergence_target),
+            "last_frame_ms": round(float(self._arp_frame_ms), 3),
+            "last_encode_ms": round(float(self._arp_encode_ms), 3),
+            "timing": "cpu",
+        }
+        if self._arp_report:
+            section["stages"] = self._arp_report.get("stages")
+        return section
+
+    def _arp_changed_view(self) -> Dict[str, Any]:
+        """Only the ARP keys this session moved off their defaults, in table order."""
+        state = self._arp_state
+        if not state:
+            return {}
+        module, _reason = arp_params_module()
+        if module is None:
+            return {str(key): value for key, value in sorted(state.items())}
+        defaults = module.defaults()
+        return {name: state[name] for name in module.ARP_PARAM_NAMES
+                if name in state and state[name] != defaults[name]}
+
+    def _arp_note_lane(self) -> Optional[List[str]]:
+        """The ``fidelity_notes()["arp"]`` lane: ``None`` when ARP never ran a frame."""
+        if not self._arp_enabled and not self._arp_seen:
+            return None
+        if not self._arp_enabled:
+            return []
+        return list(self._arp_frame_notes)
+
+    def _dispose_arp(self) -> None:
+        """Release the side pipeline. Never reached by a session that never enabled it."""
+        pipeline = self._arp
+        self._arp = None
+        self._arp_modules = {}
+        if pipeline is None:
+            return
+        door = getattr(pipeline, "dispose", None)
+        if callable(door):
+            try:
+                door()
+            except Exception:
+                pass
+
     def _render(self, view: Any, width: int, height: int) -> float:
         if self._disposed:
             raise RuntimeError("ViewerRenderer was disposed")
@@ -2639,9 +3341,7 @@ class ViewerRenderer:
         self._frame_target = (
             "internal" if view is self._color_view else "external")
         started = time.perf_counter()
-        encoder = self._device.create_command_encoder(label="atree-frame")
         compute = self._voxel_backend == "compute"
-        jobs: Optional[List[Any]] = None
         # Per frame bookkeeping: a frame that records no compute pass refused nothing,
         # so the count of the previous compute frame must not outlive it in ``stats``.
         self._voxel_fallback_ranges = 0
@@ -2657,6 +3357,31 @@ class ViewerRenderer:
             # representation, no job built -- measured nothing, and the previous compute
             # frame's counts are not that answer.
             self._raster.clear_frame_report()
+        if self._arp_enabled:
+            # SPEC 7.1: an ARP frame is a side path, so it takes the frame over from
+            # here and never reaches a line below -- pass A, the resolve and pass B stay
+            # exactly as they were. ``_ensure_arp`` answers ``None`` when the ARP modules
+            # are missing or a previous ARP frame failed, and then this frame is drawn by
+            # the shipped path with a sentence in the ``arp`` note lane saying so. That
+            # is the honest degradation, not a silent one, and it is why the byte identity
+            # of an ARP-off session does not depend on the ARP modules being present.
+            #
+            # Below the reset block, not above it: the lines this branch skips are the
+            # frame-scoped counters -- ``_voxel_fallback_ranges``, the witness pair, the
+            # three highlight tallies, ``_frame_notes``, the raster's frame report -- and an
+            # ARP frame that left them holding the last shipped frame's numbers would be
+            # reporting a measurement it never took. The shipped path is unchanged either
+            # way, so this costs the ARP-off byte identity nothing and keeps ``stats`` honest.
+            self._arp_frame_notes = []
+            if self._ensure_arp() is not None:
+                return self._render_arp(view, width, height)
+            self._arp_seen = True
+            self._arp_convergence = 0
+            self._arp_frame_notes.append(
+                "arp is on but unavailable (%s), so the shipped path drew this frame"
+                % (self._arp_error or "no arp pipeline was built"))
+        encoder = self._device.create_command_encoder(label="atree-frame")
+        jobs: Optional[List[Any]] = None
         if compute:
             # The compute passes are recorded before the render pass so the cell
             # buffers are complete when the resolve reads them, and the finalize
@@ -3155,6 +3880,10 @@ class ViewerRenderer:
             # repaint costing a frame only for a caller that asked for the pixels.
             self._readback_repaints += 1
             self._render(self._color_view, width, height)
+        # An ARP picture is accumulated over frames, and a caller that downloads it has no
+        # pump to wait on, so the frames it still wants are drawn here first. Returns
+        # without touching a counter when ARP is off (SPEC 7.1).
+        self._arp_converge()
         key = (
             int(self._target_generation),
             int(width),
@@ -3284,6 +4013,11 @@ class ViewerRenderer:
                 list(self._raster.notes) if self._raster is not None else None),
             "overlay": (
                 list(self._overlay.notes) if self._overlay is not None else None),
+            # The ARP lane: ``None`` while no ARP frame has ever run in this session,
+            # ``[]`` once the switch has been tried and the current picture left nothing
+            # to disclose, and one sentence per inert switch or degraded stage while an
+            # ARP frame is what is on screen. SPEC 7.1 froze the three answers.
+            "arp": self._arp_note_lane(),
         }
         return notes
 
@@ -3341,6 +4075,10 @@ class ViewerRenderer:
                 "msaa_requested": int(self._msaa_requested),
                 "msaa_samples": int(self._msaa_samples),
                 "msaa_fallback": str(self._msaa_fallback),
+                # The ARP answer in the same three field shape: what was asked, what is
+                # running, and the sentence that explains a difference. Always present, so
+                # a reader that only has ``stats`` can tell "off" from "on but missing".
+                "arp": self._arp_section(),
                 "alpha_clip": self._alpha_clip,
                 "size": [self._width, self._height],
                 "voxel_backend": self._voxel_backend,
@@ -3406,6 +4144,10 @@ class ViewerRenderer:
         self._highlight_matched = 0
         self._highlight_skipped = 0
         self._dispose_overlay()
+        # The ARP side path owns its own textures, buffers and pipelines (SPEC 5.2), and
+        # an ARP-off session has nothing to release here: ``_ensure_arp`` never ran, so
+        # ``self._arp`` is still ``None`` and this call is a field write.
+        self._dispose_arp()
         self._dispose_raster()
         self._cache.clear()
         if self._owns_materials:

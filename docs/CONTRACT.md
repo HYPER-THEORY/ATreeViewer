@@ -535,7 +535,7 @@ material <index> map <bc|normal> <path>
 material <index> clear_map <bc|normal>
 material <index> alpha_clip <value>
 material <index> double_sided <on|off>
-tab new <hierarchy|viewport|material> [title]
+tab new <hierarchy|viewport|material|advanced_render> [title]
 tab list
 tab hide <index> | show <index>
 layout <tabs|split_h|split_v|grid>

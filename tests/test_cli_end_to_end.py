@@ -573,7 +573,9 @@ REQUIRED_REQUIREMENTS: tuple = (
 
 #: Verbs the map does not claim for any requirement, with the reason they are still
 #: in the grammar. An empty dict is the expected state; anything here is a debt.
-UNMAPPED_COMMANDS: dict = {}
+UNMAPPED_COMMANDS: dict = {
+    "arp": 'the advanced render pipeline answers a brief of its own, not one of the numbered requirements this map mirrors; its switches are asserted by tests/test_advrender_params.py, tests/test_advrender_abi.py, tests/test_advrender_sources.py, tests/test_advrender_pipeline.py and tests/test_advrender_panel.py, and the round trip of the verb itself is the debt this entry records',
+}
 
 #: Where the CLI answers only part of a requirement. The part that has no CLI surface
 #: is named here so the map reports a real gap instead of a passing row that quietly

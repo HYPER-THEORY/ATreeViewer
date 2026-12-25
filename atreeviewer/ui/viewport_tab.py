@@ -78,6 +78,11 @@ FIRST_FRAME_ATTEMPTS = 8
 #: :data:`DEFAULT_IDLE_MS` on purpose, so an empty viewport is reported and idle
 #: rather than rendering forever.
 FIRST_FRAME_BUDGET_MS = 250.0
+#: Extra frames the pump may keep alive for an accumulating side pipeline (SPEC.md 7.2).
+#: ARP wants one frame per history step, up to 32 of them, so the bound is that target with
+#: room for a resized or interrupted run, and it is a *cap*, not a wait: when it is spent the
+#: ordinary idle halt stands exactly as it does today and the tab reports the shortfall.
+ARP_CONVERGENCE_ASKS = 48
 #: Wheel delta for one notch, in the units ``OrbitCamera.zoom`` expects.
 WHEEL_UNIT = 120.0
 #: Pump ticks one outline camera flight is cut into (CONTRACT.md 10.36).  The pump runs at
@@ -199,6 +204,15 @@ class ViewportTab(QWidget):
         # ``(facade, supported)`` for the ``pixel_evidence`` keyword, so the signature is
         # inspected once per controller and not once per frame.
         self._evidence_capability: Tuple[Any, bool] = (None, False)
+        # SPEC.md section 7.2: an accumulating pipeline needs frames the idle halt would
+        # never ask for.  The tab reads the frame source's own remaining-frames door after
+        # every frame and re-arms while it says more than zero, within
+        # :data:`ARP_CONVERGENCE_ASKS`.  None of this changes when the *ordinary* path stops:
+        # a source without the door answers nothing and the counters stay at zero.
+        self._arp_convergence_pending = False
+        self._arp_convergence_frames = 0
+        self._arp_convergence_stops = 0
+        self._arp_convergence_note = ""
         # True once the controller itself handed over a channel list, so the asset
         # capability fallback below stops overriding it.
         self._channels_from_controller = False
@@ -1748,7 +1762,77 @@ class ViewportTab(QWidget):
             width, height = self.physical_size()
             self._note_presented((int(height), int(width)))
         self._blit_bitmap()
+        self._pump_arp_convergence()
         return ms
+
+    def _arp_frames_wanted(self) -> int:
+        """Frames the side pipeline still owes, from the first holder that answers.
+
+        SPEC.md section 7.2 makes ``convergence_frames_needed`` an *optional* door, so it is
+        read with ``getattr`` and a holder that has no such name is not asked -- an ordinary
+        renderer, a controller that does not forward, and a stand-in double all end up here
+        returning nothing rather than erroring.  The same holder list the canvas release path
+        uses is walked so the controller-owned renderer (CONTRACT.md 10.2, the normal case) is
+        reached even when this tab was handed no renderer of its own.  A reply that is not a
+        positive whole number means "nothing owed": the pump is never held open on a value the
+        tab cannot trust.
+        """
+        for holder in self._target_holders():
+            door = getattr(holder, "convergence_frames_needed", None)
+            if not callable(door):
+                continue
+            try:
+                wanted = int(door())
+            except Exception:  # pragma: no cover - defensive
+                continue
+            if wanted > 0:
+                return wanted
+        return 0
+
+    def _pump_arp_convergence(self) -> None:
+        """Keep asking for frames while an accumulation is still filling, within a cap.
+
+        Called at the end of :meth:`_apply_frame` -- that is, only for a frame that actually
+        drew -- and it only ever *re-arms* the existing request path through
+        :meth:`mark_dirty`, so :meth:`_idle_elapsed`, the 10.20 first-frame debt and the
+        ordinary stop condition are read and decided exactly as before.  With ARP off the
+        renderer's own door answers 0 and this returns without touching a single flag.
+        """
+        wanted = self._arp_frames_wanted()
+        if wanted <= 0:
+            if self._arp_convergence_pending:
+                self._arp_convergence_note = (
+                    "arp history filled after %d kept-alive frames"
+                    % self._arp_convergence_frames)
+                self._arp_convergence_frames = 0
+            self._arp_convergence_pending = False
+            return
+        if self._arp_convergence_frames >= ARP_CONVERGENCE_ASKS:
+            if self._arp_convergence_pending:
+                self._arp_convergence_stops += 1
+                self._arp_convergence_note = (
+                    "arp still wanted %d frames after %d asks, so the idle halt stands"
+                    % (wanted, self._arp_convergence_frames))
+                self._arp_convergence_pending = False
+            return
+        self._arp_convergence_frames += 1
+        self._arp_convergence_pending = True
+        self.mark_dirty()
+
+    def arp_convergence_state(self) -> Dict[str, Any]:
+        """What the accumulation pump did, so a panel and a test can read it.
+
+        ``pending`` is the live answer to "is the tab still asking for frames for ARP";
+        ``frames`` counts the re-arms of the current run, ``stops`` how many runs hit the cap,
+        and ``note`` is the single ASCII line that says which of the two happened last.
+        """
+        return {
+            "pending": bool(self._arp_convergence_pending),
+            "frames": int(self._arp_convergence_frames),
+            "stops": int(self._arp_convergence_stops),
+            "limit": int(ARP_CONVERGENCE_ASKS),
+            "note": str(self._arp_convergence_note),
+        }
 
     def _evidence_kwargs(self, holder: Any, wanted: bool) -> Dict[str, bool]:
         """``{EVIDENCE_KWARG: wanted}`` if ``holder``'s door declares it, else ``{}``.
