@@ -90,7 +90,12 @@ _USAGE_DEPTH = int(wgpu.TextureUsage.RENDER_ATTACHMENT) | int(
     wgpu.TextureUsage.TEXTURE_BINDING)
 _USAGE_HDR = int(wgpu.TextureUsage.RENDER_ATTACHMENT) | int(
     wgpu.TextureUsage.STORAGE_BINDING) | int(wgpu.TextureUsage.TEXTURE_BINDING)
-_USAGE_HIZ = int(wgpu.TextureUsage.STORAGE_BINDING) | int(wgpu.TextureUsage.TEXTURE_BINDING)
+#: COPY_SRC joins the two SPEC 5.1 flags because this is the one attachment the hi-z stage hands
+#: its own chain over for (``HizStage._handoff``), and a pool texture without the bit leaves the
+#: pyramid readable before that handoff and unreadable after it -- backwards for a texture whose
+#: job is to be sampled by a march and compared against the CPU mirror by a test.
+_USAGE_HIZ = int(wgpu.TextureUsage.STORAGE_BINDING) | int(
+    wgpu.TextureUsage.TEXTURE_BINDING) | int(wgpu.TextureUsage.COPY_SRC)
 #: The DFAO field is sampled, and it is filled from the host side. SPEC 5.1 fixes the format
 #: as ``r8unorm``, and wgpu refuses ``STORAGE_BINDING`` on that format outright (a storage
 #: texture needs an ``r32*``/``rgba32*``/``*8unorm``-quad format), so the field cannot be

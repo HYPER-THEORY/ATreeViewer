@@ -398,6 +398,18 @@ class ShadowVolume:
     Members are plain floats so a CPU only assertion can compare them, and
     :meth:`texel`/:meth:`window_depth` are how a test names the texel a shadow must be in
     without reimplementing the projection a third time.
+
+    ``bias = (constant, slope scale, normal offset, texel world size)``. The bias lanes are
+    given their unit here, once: the first three leave this class as **world units measured
+    against the scene radius the volume was fitted to**, and a reader that wants the compare
+    amount converts them with :meth:`bias_window` rather than scaling them again. That
+    method is the same product ``arp_shadow_bias_window`` makes in ``arp_lib_shadow.wgsl``
+    -- ``(constant + slope_scale * gradient) * window_per_world`` -- and the prepass library
+    reaches the window amount from the same world pair, which is what keeps the shading pass
+    and the probes answering for one surface. The fourth lane is a map property rather than a
+    bias amount: world units per shadow texel, which the PCSS penumbra converts with and no
+    bias term multiplies, so ``shadow.bias`` and ``shadow.normal_bias`` mean the same
+    distance at 512 and at 4096.
     """
 
     __slots__ = (

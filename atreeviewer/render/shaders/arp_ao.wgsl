@@ -345,13 +345,15 @@ fn cs_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
 // surface the march runs toward the forward axis -- the screen-space image of
 // the frustum rays converging on the eye plane -- for contact_length scene
 // radii, starting contact_min_distance out, in contact_steps steps. At each
-// step the ray sits at (surface eye depth - travelled); the pyramid answers for
-// the nearest geometry inside the step footprint, and "nearer than the ray by
-// more than contact_thickness" is a hit. The march stops on the first hit, and
-// the hit is shaped by contact.power over the normalized distance, so short
-// gaps darken fully while the far end of the range fades out. This is the
-// occlusion the hemisphere estimate cannot see: what sits in the crevice
-// itself, not what the half-space above the surface hides.
+// step the ray sits at (surface eye depth - travelled). The pyramid's block min
+// only says whether the step's footprint can hold a hit at all; the hit itself
+// is the depth of the exact texel the step lands on, nearer than the ray by
+// more than contact_thickness and standing contact_thickness out of the
+// sample's own plane. The march stops on the first hit, and the hit is shaped
+// by contact.power over the normalized distance, so short gaps darken fully
+// while the far end of the range fades out. This is the occlusion the hemisphere
+// estimate cannot see: what sits in the crevice itself, not what the half-space
+// above the surface hides.
 // ---------------------------------------------------------------------------
 @compute @workgroup_size(8, 8, 1)
 fn cs_contact(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -402,8 +404,25 @@ fn cs_contact(@builtin(global_invocation_id) gid: vec3<u32>) {
         );
         if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) { continue; }
         let level = arp_ao_level_for(step_world / texel, arp_ao_hz);
-        let scene_eye = arp_hiz_min_depth(arp_ao_hiz, arp_ao_hz, uv, level);
-        if (scene_eye >= ray_eye - thickness) { continue; }   // empty or behind
+        // The block min is a skip test and nothing more, for the reason cs_gtao states at its
+        // own use of it: a footprint over a surface that recedes across it -- the analytic
+        // ground plane away from the camera -- holds the near edge of that same surface, which
+        // is arbitrarily nearer than the ray. Taking it for the occluder makes every tilted
+        // texel shadow itself. Skipped only when no texel of the block can be near enough to
+        // hit, which the min answers conservatively.
+        let block_eye = arp_hiz_min_depth(arp_ao_hiz, arp_ao_hz, uv, level);
+        if (block_eye >= ray_eye - thickness) { continue; }   // empty or behind
+        let win = arp_ao_march_window(cam, uv);
+        if (win >= 1.0 - 1.0e-6) { continue; }   // sky: no occluder
+        let scene_eye = arp_eye_depth(cam.depth_range.x, arp_ao_far(cam), win);
+        if (scene_eye >= ray_eye - thickness) { continue; }   // the ray passes over it
+        // And the surface found there has to stand out of the sample's own plane. A coplanar
+        // neighbour is the sample's surface continued, not an occluder: the depth buffer cannot
+        // tell a crevice from the far side of the same sheet without this, and a sheet is the
+        // one thing in the frame that fills the whole march.
+        let mc = arp_ao_march_coord(cam, uv);
+        let rise = dot(arp_world_from_depth(cam, mc, win) - s.world, s.normal_w);
+        if (rise <= thickness) { continue; }
         let t = clamp(travelled / length_max, 0.0, 1.0);
         occ = pow(max(1.0 - t, 0.0), max(par.contact_power, 0.01));
         break;   // hit and stop: the first occluder along the ray is the contact

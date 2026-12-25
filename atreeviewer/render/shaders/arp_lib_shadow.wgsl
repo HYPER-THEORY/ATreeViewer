@@ -75,16 +75,27 @@
 // attachment is read, and window is the WebGPU [0, 1] depth window, growing away from the
 // light, so an occluder is a texel whose window depth is SMALLER than the receiver's.
 //
-// ArpShadow.bias = (constant, slope scale, normal bias, texel world size):
-//   * constant (lane 24) and slope scale (lane 25) are window-depth amounts. The window
-//     offset applied to a receiver is clamp(constant + slope_scale * gradient, 0, 0.5),
-//     where gradient is the surface's own depth-gradient magnitude -- the tangent of the
-//     angle between the surface and the plane perpendicular to the light, capped, because
-//     a tan at exact grazing is unbounded and an unbounded bias erases the shadow.
-//   * normal bias (lane 26) is in SHADOW TEXELS and texel world size (lane 27) is world
-//     units per shadow texel, so their product is world units: the receiver sample is
-//     pushed along its own normal by that much and re-projected, which moves its uv as
-//     well as its depth. A zero texel world size (a block nobody packed) offsets nothing.
+// ArpShadow.bias = (constant, slope scale, normal bias, texel world size). The three bias
+// lanes are WORLD units and nothing else, which is the unit ShadowVolume packs them in and
+// the unit arp_lib_shadow_paint.wgsl reads them in; one law, three places that state it:
+//   * lanes 24, 25 and 26 are light axis world, light axis world per unit of surface
+//     gradient, and world along the receiver normal. params.py enters shadow.bias and
+//     shadow.normal_bias as fractions of a SCENE RADIUS and resolve_volume multiplies both
+//     by that radius, so the same numbers describe the same distance whatever the asset's
+//     size, whatever the map's resolution and whatever the volume's extent.
+//   * what this file compares is window depth, so the constant and slope lanes are
+//     converted here and only here: the window bias is
+//     clamp((constant + slope_scale * gradient) * window_per_world, 0, 0.5), where gradient
+//     is the surface's own depth-gradient magnitude -- the tangent of the angle between the
+//     surface and the plane perpendicular to the light, capped, because a tan at exact
+//     grazing is unbounded and an unbounded bias erases the shadow.
+//   * texel world size (lane 27) is world units per shadow texel and belongs to the tap
+//     geometry alone: arp_shadow_pcss converts a penumbra width with it. It is not a bias
+//     unit, so no bias lane is ever multiplied by it -- doing so made one knob mean a
+//     distance four times as large at shadow.resolution 512 as at 4096, and made
+//     shadow.normal_bias stop being the scene radii its description in params.py names.
+//   * a block nobody packed carries zeros, so it offsets nothing in either direction, and
+//     the guards below answer "off" for it before a compare can run on it.
 //
 // ArpShadow.fade = (near, far) in the same window depth. A receiver at or past `far`
 // casts nothing: the shadow term is mixed out to 1.0 linearly across the pair. A pair that
@@ -191,17 +202,23 @@ fn arp_shadow_gradient(normal: vec3<f32>, light_dir: vec3<f32>) -> f32 {
     return min(side / max(ndl, ARP_SHADOW_SLOPE_FLOOR), ARP_SHADOW_SLOPE_CAP);
 }
 
-// The window-depth bias for a receiver: constant plus the slope term, clamped into the
-// band the law above states.
+// The window-depth bias for a receiver: the world-unit constant plus the world-unit slope
+// term, converted by the volume's own depth scale and clamped into the band the law above
+// states. The conversion is what makes the number a distance rather than a fraction of the
+// map: a wider light volume (shadow.extent) has a smaller window depth per world unit, so
+// the same bias reaches the same physical surface either way.
 fn arp_shadow_bias_window(shadow: ArpShadow, gradient: f32) -> f32 {
-    return clamp(shadow.bias.x + shadow.bias.y * gradient, 0.0, ARP_SHADOW_BIAS_MAX);
+    let per_world = max(arp_shadow_window_per_world(shadow), 0.0);
+    return clamp((shadow.bias.x + shadow.bias.y * gradient) * per_world,
+                 0.0, ARP_SHADOW_BIAS_MAX);
 }
 
-// The normal offset in world units: bias.z shadow texels, each of which is bias.w world
-// units. Scaled by the texel world size so one knob means the same geometric distance at
-// 512 and at 4096, which is what shadow.resolution changing is not supposed to do.
+// The normal offset in world units, which is the unit the packer put it in: shadow.bias.z
+// is shadow.normal_bias scene radii times the scene radius the volume was fitted to. No
+// texel factor here -- lane 27 is the tap geometry's unit, and a normal offset that changed
+// size when shadow.resolution moved would move the shadow instead of sharpening it.
 fn arp_shadow_normal_offset(shadow: ArpShadow) -> f32 {
-    return max(shadow.bias.z, 0.0) * max(shadow.bias.w, 0.0);
+    return max(shadow.bias.z, 0.0);
 }
 
 // ---------------------------------------------------------------------------

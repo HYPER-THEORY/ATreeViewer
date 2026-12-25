@@ -7,9 +7,23 @@ The two r32float mip chains that make a screen space march cheap, the block that
 describes them to a shader, and the compute passes that fill them: level 0 straight out of
 the visibility pass's depth attachment, one reduce per coarser level, a clear pass for
 :meth:`HizStage.reset`, and a march probe that exists so the pyramid can be *tested* rather
-than trusted. ``shaders/arp_hiz.wgsl`` is the GPU half; ``shaders/arp_lib_hiz_build.wgsl`` is what
-dev5's ``arp_ao.wgsl`` includes to march through the result, and the CPU mirrors in this
-module are how a test knows the two agree.
+than trusted. ``shaders/arp_hiz.wgsl`` is the GPU half; ``shaders/arp_lib_hiz_build.wgsl`` is
+the build library it compiles against, and the CPU mirrors in this module are how a test
+knows the two agree. ``shaders/arp_lib_hiz.wgsl`` is the read side dev5's ``arp_ao.wgsl``
+includes, and both hold WebGPU window depths -- the depth attachment's own ``[0, 1]`` values,
+which is what ``leaf()`` and :meth:`HizStage.readback` compare against -- so a march that
+works in eye depth converts them with its own camera.
+
+Who the pyramid is for
+----------------------
+
+dev6's target pool allocates ``targets.hiz`` (SPEC section 6.1) and dev5's AO stage samples
+``targets.hiz_view``, so the chain only has to be *built into that texture* -- which is what
+:meth:`HizStage._handoff` does by adopting it in :meth:`ensure` and :meth:`encode`. This used
+to be the gap: :meth:`_adopt` had no caller, the stage wrote ``arp-hiz-min``, ``views()``
+published a dictionary with no reader, and the texture the march sampled held nothing but
+the pool's zero clear. The frame still reported a clean route, because nothing was *failing*
+-- a step that read an empty chain simply asked no questions.
 
 Two chains, not one two channel chain. SPEC section 5.1 names one ``hiz`` texture whose mip
 chain carries min-max, and naga will not accept an ``rg16float`` storage texture (SPEC
@@ -27,8 +41,9 @@ level ``L``. The build therefore records one pass per level and binds *single mi
 both sides, so the two ranges the pass touches never overlap. ``arp_hiz_reduce_pair`` in the
 library is the same arithmetic with the source level pinned to 0, which is what makes a
 single mip view the right thing to hand it. A march, by contrast, samples the whole chain and
-writes none of it, so dev5's AO pass binds the full chain views that ``views()`` publishes and
-needs no such separation.
+writes none of it, so dev5's AO pass binds one full-chain view and needs no such separation
+-- the view it binds is ``targets.hiz_view``, which is why the handoff above is the difference
+between a pyramid and a pile of zeros.
 
 Lazy by construction
 --------------------
@@ -494,6 +509,9 @@ class HizStage:
         # -- accounting --
         self._built_for: Optional[Tuple[Any, ...]] = None
         self._readable = True
+        self._handed_off = 0
+        self._refusals = 0
+        self._refused_for: Optional[Tuple[Any, ...]] = None
         self._builds = 0
         self._rebuilds = 0
         self._released = 0
@@ -554,9 +572,12 @@ class HizStage:
         """The pyramid keys of SPEC section 6.1 plus the second chain and the per level views.
 
         ``hiz`` is the min chain, because 6.1 names one texture and a reader that samples
-        ``hiz`` and ``hiz_max`` together gets the pair the library describes. A key is present
-        with ``None`` when the chain does not exist yet rather than being left out, so a frame
-        cannot mistake a stale dictionary for a fresh one.
+        ``hiz`` and ``hiz_max`` together gets the pair the library describes. Once
+        :meth:`_handoff` has taken dev6's attachment, ``views()["hiz"] is targets.hiz``: the
+        dictionary and the texture the AO stage binds are then the same chain, which is the
+        only way a consumer of ``targets.hiz_view`` sees anything this pass wrote. A key is
+        present with ``None`` when the chain does not exist yet rather than being left out, so
+        a frame cannot mistake a stale dictionary for a fresh one.
         """
         return {
             "hiz": self._min_tex,
@@ -639,6 +660,9 @@ class HizStage:
         A size change releases the old chains: a pyramid whose level 0 is not the depth
         attachment's size would be addressed with the wrong texel stride by every march, and
         half a frame of stale bounds is worse than a rebuild.
+
+        Allocation is followed by :meth:`_handoff`, so a consumer that binds ``targets.hiz_view``
+        after this call and before :meth:`encode` already names the texture this pass will fill.
         """
         started = time.perf_counter()
         try:
@@ -651,7 +675,8 @@ class HizStage:
             if not _ao_requested(ctx):
                 self._skipped += 1
                 return
-            self._allocate(width, height, getattr(ctx, "targets", None))
+            self._allocate(width, height)
+            self._handoff(getattr(ctx, "targets", None))
         finally:
             self._ensure_ms += (time.perf_counter() - started) * 1000.0
 
@@ -677,12 +702,8 @@ class HizStage:
             if depth_view is None:
                 self._note("hi-z encode skipped: no ARP depth attachment to read")
                 return
-            self._allocate(width, height, getattr(ctx, "targets", None))
-            # An attachment that appeared after the chains were made -- a pool that reallocated,
-            # or a pyramid built through ``set_depth_view`` first -- is still taken here, so the
-            # build writes the texture the marches bind instead of one beside it. An already
-            # adopted frame pays one identity comparison.
-            self._adopt(targets)
+            self._allocate(width, height)
+            self._handoff(targets)
             key = (
                 int(getattr(ctx, "frame_index", 0) or 0),
                 int(getattr(ctx, "camera_revision", -1) or 0),
@@ -716,6 +737,13 @@ class HizStage:
             "hiz_cleared_levels": self._cleared_levels,
             "hiz_probes": self._probes,
             "hiz_released": self._released,
+            # The handoff counters are what tells a reader whether the AO march sampled the
+            # chain this pass built: ``hiz_adopted`` is the state, ``hiz_handoffs`` counts the
+            # frames that took an attachment, ``hiz_refusals`` the attachments it could not.
+            "hiz_adopted": bool(self._adopted_min),
+            "hiz_handoffs": self._handed_off,
+            "hiz_refusals": self._refusals,
+            "hiz_readable": bool(self._readable),
             "hiz_textures": self._texture_creations,
             "hiz_scratch_rows": self._scratch_rows,
             "hiz_passes": self._passes,
@@ -811,23 +839,13 @@ class HizStage:
 
     # -- allocation -------------------------------------------------------
 
-    def _allocate(self, width: int, height: int, targets: Any = None) -> int:
+    def _allocate(self, width: int, height: int) -> int:
         """Make the chains exist for a ``width`` by ``height`` base; returns the level count.
 
         Idempotent at the same extent. The mip count comes from :func:`mip_chain_size`, which
         is the same formula the shader's level arithmetic is fed through the block, so a caller
         that computes a level's extent from ``ctx.hiz`` and one that reads it off a texture view
         cannot disagree.
-
-        ``targets`` is the frame's attachment holder, and offering it is not a courtesy:
-        :meth:`_adopt` is the only thing that can make ``targets.hiz`` the min chain, and
-        ``ao.py`` binds ``targets.hiz_view`` for both marches. A stage that kept its own pyramid
-        beside it filled a texture no shader read and left the sampled one at the allocator's
-        zero, which ``arp_lib_hiz.wgsl`` calls the empty-texel sentinel -- so every march saw an
-        unobstructed hemisphere and the gtao and contact groups moved no pixels at all while
-        reporting themselves encoded. The max chain and the probe stay stage-owned whatever
-        happens here: the pool has one pyramid attachment, and a pass may not sample a subresource
-        it writes.
         """
         w = max(int(width), 1)
         h = max(int(height), 1)
@@ -847,7 +865,6 @@ class HizStage:
         self._built_for = None
         self._block = pack_hiz(w, h, levels)
         self._ensure_dummies()
-        self._adopt(targets)
         self._ensure_textures(levels)
         self._ensure_block_buffer()
         self._ensure_scratch(levels)
@@ -889,6 +906,50 @@ class HizStage:
             self._note("adopted targets.hiz has no COPY_SRC; readback is unavailable")
         return True
 
+    def _handoff(self, targets: Any) -> bool:
+        """Build into the chain an AO pass will actually sample, and name it when not.
+
+        ``advrender/ao.py`` binds ``targets.hiz_view`` -- dev6's pool texture -- so this stage
+        has to be the thing that writes that texture. :meth:`_adopt` was written for it and
+        nothing ever called it: the stage built ``arp-hiz-min`` of its own, published it in
+        :meth:`views`, and no consumer in the tree reads that dictionary, so the chain the
+        march sampled held only the pool's own zero clear. ``ao.py`` then read 0.0 at every
+        step, :func:`arp_hiz_mip_depth` answered ``ARP_HIZ_NONE`` for it, and both marches
+        reported "no occluder" for a box standing on a floor.
+
+        A refusal is the interesting case, so it is a note and not a silent fallback: if the
+        attachment does not match, the stage keeps its own readable chain and the AO lanes
+        keep the identity value, which is exactly the kind of switch that reports no effect
+        and must say why (CONTRACT ruling 10.101).
+        """
+        if targets is None or self._levels <= 0:
+            return False
+        pool = getattr(targets, "hiz", None)
+        if pool is None:
+            return False
+        if self._min_tex is pool:
+            return True
+        if not self._adopt(targets):
+            key = (self._width, self._height, self._levels, id(pool))
+            if key != self._refused_for:
+                self._refused_for = key
+                self._refusals += 1
+                self._note(
+                    "hi-z could not take targets.hiz (%dx%d, %d mips); gtao.enable and"
+                    " contact.enable read a chain this stage never wrote"
+                    % (self._width, self._height, self._levels)
+                )
+            return False
+        # ``_adopt`` released the chains it owned, so the max half and both level view
+        # tables are gone with them; the build binds those, not the adopted min alone.
+        self._ensure_textures(self._levels)
+        # A chain that was adopted a moment ago is empty, so the frame that adopted it may not
+        # be served from the built cache: the key says "this depth is already in the pyramid",
+        # and after a handoff that sentence is about a different texture than the one now bound.
+        self._built_for = None
+        self._handed_off += 1
+        return True
+
     def _ensure_textures(self, levels: int) -> None:
         # COPY_SRC beside the two section 5.1 flags because readback() is how a test compares a
         # level against the CPU mirror; a pyramid nobody can read is a pyramid nobody can trust.
@@ -899,7 +960,12 @@ class HizStage:
             | int(wgpu.TextureUsage.TEXTURE_BINDING)
             | int(wgpu.TextureUsage.COPY_SRC)
         )
-        self._readable = True
+        # A stage owned texture always carries the COPY_SRC above, so this is the point where
+        # the chain becomes readable again. An adopted one carries whatever dev6 gave it and
+        # ``_adopt`` sets the flag from those bits, so it must not be overwritten here --
+        # readback() would then fail with a raw wgpu usage error instead of its own sentence.
+        if not self._adopted_min:
+            self._readable = True
         if self._min_tex is None:
             self._min_tex = self._make_texture(
                 "arp-hiz-min", (self._width, self._height, 1), levels, usage
@@ -918,13 +984,13 @@ class HizStage:
                 "arp-hiz-probe", (self._width, self._height, 1), 1, usage
             )
             self._probe_view = self._probe_tex.create_view(label="arp-hiz-probe-view")
+        # Two guards and not one: an adopted min chain arrives with its level views (from
+        # ``_adopt``) while the release that made room for it dropped the max chain's. Testing
+        # ``_min_levels`` alone left ``_max_levels`` empty after a handoff, and the build binds
+        # both, so the first reduce raised "hi-z level 1 is beyond the chain".
         if not self._min_levels:
             self._min_levels = self._level_views(self._min_tex, levels, "arp-hiz-min-l")
         if not self._max_levels:
-            # Its own guard, not one shared with the min list: an adopted min chain arrives with
-            # its level views already made by ``_adopt`` and the max chain does not, so a paired
-            # build would leave ``_max_levels`` empty and index out of range in the first level
-            # pass that binds it.
             self._max_levels = self._level_views(self._max_tex, levels, "arp-hiz-max-l")
 
     def _level_views(self, texture: Any, levels: int, prefix: str) -> List[Any]:
