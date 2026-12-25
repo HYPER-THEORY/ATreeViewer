@@ -651,7 +651,7 @@ class HizStage:
             if not _ao_requested(ctx):
                 self._skipped += 1
                 return
-            self._allocate(width, height)
+            self._allocate(width, height, getattr(ctx, "targets", None))
         finally:
             self._ensure_ms += (time.perf_counter() - started) * 1000.0
 
@@ -677,7 +677,12 @@ class HizStage:
             if depth_view is None:
                 self._note("hi-z encode skipped: no ARP depth attachment to read")
                 return
-            self._allocate(width, height)
+            self._allocate(width, height, getattr(ctx, "targets", None))
+            # An attachment that appeared after the chains were made -- a pool that reallocated,
+            # or a pyramid built through ``set_depth_view`` first -- is still taken here, so the
+            # build writes the texture the marches bind instead of one beside it. An already
+            # adopted frame pays one identity comparison.
+            self._adopt(targets)
             key = (
                 int(getattr(ctx, "frame_index", 0) or 0),
                 int(getattr(ctx, "camera_revision", -1) or 0),
@@ -806,13 +811,23 @@ class HizStage:
 
     # -- allocation -------------------------------------------------------
 
-    def _allocate(self, width: int, height: int) -> int:
+    def _allocate(self, width: int, height: int, targets: Any = None) -> int:
         """Make the chains exist for a ``width`` by ``height`` base; returns the level count.
 
         Idempotent at the same extent. The mip count comes from :func:`mip_chain_size`, which
         is the same formula the shader's level arithmetic is fed through the block, so a caller
         that computes a level's extent from ``ctx.hiz`` and one that reads it off a texture view
         cannot disagree.
+
+        ``targets`` is the frame's attachment holder, and offering it is not a courtesy:
+        :meth:`_adopt` is the only thing that can make ``targets.hiz`` the min chain, and
+        ``ao.py`` binds ``targets.hiz_view`` for both marches. A stage that kept its own pyramid
+        beside it filled a texture no shader read and left the sampled one at the allocator's
+        zero, which ``arp_lib_hiz.wgsl`` calls the empty-texel sentinel -- so every march saw an
+        unobstructed hemisphere and the gtao and contact groups moved no pixels at all while
+        reporting themselves encoded. The max chain and the probe stay stage-owned whatever
+        happens here: the pool has one pyramid attachment, and a pass may not sample a subresource
+        it writes.
         """
         w = max(int(width), 1)
         h = max(int(height), 1)
@@ -832,6 +847,7 @@ class HizStage:
         self._built_for = None
         self._block = pack_hiz(w, h, levels)
         self._ensure_dummies()
+        self._adopt(targets)
         self._ensure_textures(levels)
         self._ensure_block_buffer()
         self._ensure_scratch(levels)
@@ -904,6 +920,11 @@ class HizStage:
             self._probe_view = self._probe_tex.create_view(label="arp-hiz-probe-view")
         if not self._min_levels:
             self._min_levels = self._level_views(self._min_tex, levels, "arp-hiz-min-l")
+        if not self._max_levels:
+            # Its own guard, not one shared with the min list: an adopted min chain arrives with
+            # its level views already made by ``_adopt`` and the max chain does not, so a paired
+            # build would leave ``_max_levels`` empty and index out of range in the first level
+            # pass that binds it.
             self._max_levels = self._level_views(self._max_tex, levels, "arp-hiz-max-l")
 
     def _level_views(self, texture: Any, levels: int, prefix: str) -> List[Any]:
