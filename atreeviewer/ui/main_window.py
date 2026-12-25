@@ -388,7 +388,7 @@ class MainWindow(QMainWindow):
         for kind in ("hierarchy", "viewport", "material", "advanced_render"):
             action = QAction(_label("new {0}".format(theme.option_label(kind))), self)
             action.triggered.connect(
-                lambda _checked=False, k=kind: self.add_tab(k, TAB_KINDS[k][1]))
+                lambda _checked=False, k=kind: self.add_tab(k, TAB_KINDS[k][1], requested=True))
             tab_menu.addAction(action)
 
         help_menu = bar.addMenu("Help")
@@ -756,8 +756,14 @@ class MainWindow(QMainWindow):
         return str(value or "")
 
     # ------------------------------------------------------------------- tabs
-    def add_tab(self, kind: str, title: Optional[str] = None) -> QWidget:
-        """Create (or raise) a tab of ``kind`` and return its content widget."""
+    def add_tab(self, kind: str, title: Optional[str] = None,
+                requested: bool = False) -> QWidget:
+        """Create (or raise) a tab of ``kind`` and return its content widget.
+
+        ``requested`` says a person asked for this tab -- the Tabs menu is the only caller that
+        says it -- which is what lets :meth:`DockManager.restore` keep a panel the archive put
+        away open instead of un-asking a click nobody recorded.
+        """
         if kind not in TAB_KINDS:
             raise ValueError("unknown tab kind: {0}".format(kind))
         default_title = TAB_KINDS[kind][1]
@@ -769,6 +775,8 @@ class MainWindow(QMainWindow):
 
         content = self._create_content(kind, title)
         tab_id = self.docks.add_tab(kind, title, content, select=True)
+        if requested:
+            self.docks.mark_requested(tab_id)
         self._tabs[kind] = tab_id
         self._sync_view_actions()
         return content

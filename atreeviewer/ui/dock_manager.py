@@ -261,6 +261,8 @@ class DockManager(QObject):
         self._panels: Dict[str, TabPanel] = {}
         self._order: List[str] = []
         self._hidden: List[str] = []
+        #: tab_ids this session was told to open by name, after the archive was written.
+        self._requested: List[str] = []
         # tab_id -> dock area the user dropped it in.  Tracked explicitly because
         # a layout rebuild has to re-add panels somewhere, and hardcoding one area
         # would silently undo every drag to the right/top/bottom edge.
@@ -430,6 +432,8 @@ class DockManager(QObject):
             self._order.remove(tab_id)
         if tab_id in self._hidden:
             self._hidden.remove(tab_id)
+        if tab_id in self._requested:
+            self._requested.remove(tab_id)
         self._areas.pop(tab_id, None)
         # Released *before* the unmount, while the content widget is still alive.
         # CONTRACT.md section 9.2: a rendercanvas whose Qt widget is deleted while a
@@ -1008,6 +1012,21 @@ class DockManager(QObject):
         self._order = wanted
         return True
 
+    def mark_requested(self, tab_id: str) -> None:
+        """Record that this session was told, by name, to open ``tab_id``.
+
+        :meth:`restore` reads an archive that describes an *older* session, and
+        :meth:`_restore_visibility` hides whatever that archive named as put away.  A panel
+        somebody asked for after the archive was written is the newer instruction, so hiding it
+        would undo a click that has not been recorded anywhere and report nothing: the panel
+        arrives and vanishes on the next load.  Marked ids survive the read and :meth:`restore_note`
+        says so.  Automatic construction does not mark -- the startup viewport and the load-time
+        outliner are the window's own doing, and ruling 10.42 wants those to answer to the
+        arrangement a person left.
+        """
+        if tab_id not in self._requested:
+            self._requested.append(tab_id)
+
     def _restore_visibility(self, visible: Sequence[str],
                             named: Sequence[str] = ()) -> int:
         """Hide the panels the saved session kept hidden; returns how many.
@@ -1025,8 +1044,16 @@ class DockManager(QObject):
         """
         wanted = set(visible)
         stated = set(visible) | set(named)
+        requested = set(self._requested)
+        declined = [tab_id for tab_id in self._order
+                    if tab_id not in wanted and tab_id in stated and tab_id in requested]
+        if declined:
+            sentence = ("the archive kept %s hidden; this session asked for %s by name, so the "
+                        "newer request won and the panel stays open"
+                        % (", ".join(declined), "it" if len(declined) == 1 else "them"))
+            self._restore_note = (self._restore_note + "; " + sentence) if self._restore_note else sentence
         hidden = [tab_id for tab_id in self._order
-                  if tab_id not in wanted and tab_id in stated]
+                  if tab_id not in wanted and tab_id in stated and tab_id not in requested]
         if not hidden:
             return 0
         self.set_persist_enabled(False)

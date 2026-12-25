@@ -165,13 +165,21 @@ class _ArpSession(FakeController):
 
 
 class _PlainSession(FakeController):
-    """A session with no ARP doors at all, which is what the tree holds until dev8 merges.
+    """A session with no ARP doors at all: the shape of a session that never grew the verb.
 
     The absence is modelled rather than raised: ``getattr(facade, door)`` finds nothing on this
     object, so the panel has to report "this session has no such door" instead of inventing an
     answer.  A raise would be a different case -- a session that has the door and cannot use it --
     and :meth:`_ArpSession.refuse` is what covers that one.
     """
+
+    #: ``FakeController`` answers ``arp`` now that the verb exists, and ``wrap_controller`` hands
+    #: a double that already satisfies the protocol straight back to the window.  The doors are
+    #: taken off here rather than swapped for a bare object because the rest of the double still
+    #: has to be a session the window accepts.
+    arp_state = None
+    set_arp_param = None
+    reset_arp = None
 
     def __init__(self, node_count: int = 9) -> None:
         FakeController.__init__(self, node_count, materials=1)
@@ -238,7 +246,7 @@ class _PanelCase(unittest.TestCase):
 
     def open_panel(self, window: MainWindow) -> AdvancedRenderTab:
         """Mount the panel the way a person does: the Tabs menu's fourth item."""
-        tab = window.add_tab(TAB_KIND, TAB_KINDS[TAB_KIND][1])
+        tab = window.add_tab(TAB_KIND, TAB_KINDS[TAB_KIND][1], requested=True)
         _pump(2)
         self.assertIsInstance(tab, AdvancedRenderTab)
         return tab
@@ -317,6 +325,52 @@ class TestPanelIsNeverBuiltUnasked(_PanelCase):
         self.assertIsNone(second.findChild(AdvancedRenderTab, "advancedRenderTab"))
         self.assertEqual([], [t for t in second.tab_ids()
                               if str(t).split(":", 1)[0] == TAB_KIND])
+        self.assertQuietQt()
+
+    def test_a_load_cannot_unask_a_panel_the_person_opened_first(self):
+        """The reverse of the archived-arrangement case, and the one a person could reach.
+
+        A session that opened the panel and put it away archives ``advanced_render:<n>`` as hidden.
+        A fresh window asked for that panel *before* its first load has not read the archive yet --
+        :meth:`DockManager.restore` runs at the end of the first :meth:`MainWindow._ensure_default_tabs`
+        -- so the read came after the click and hid the panel the person had just asked for.  Silently:
+        the visibility half of a restore reported nothing it declined.  A request made after the
+        archive was written is the newer instruction, so the panel stays open and the refusal is said
+        in :meth:`DockManager.restore_note` instead of being a widget that arrived and vanished.
+        """
+        store = _fresh_settings()
+        session = _ArpSession()
+        first = self.open_window(session=session, settings=store)
+        self.open_panel(first)
+        archived_id = self.arp_tab_id(first)
+        first.docks.set_tab_visible(archived_id, False)
+        _pump(2)
+        first.dispose()
+        _pump(2)
+
+        again = _reopen(store)
+        self.assertIn(archived_id, list(again.value(_LAYOUT_PREFIX + "order", []) or []),
+                      "the hidden panel was never archived, so there is nothing to decline")
+        self.assertNotIn(archived_id, list(again.value(_LAYOUT_PREFIX + "visible", []) or []),
+                         "the archive says the panel was shown, so no restore would hide it")
+
+        second = MainWindow(controller=session, settings=_reopen(store), restore_layout=True)
+        self.addCleanup(second.dispose)
+        _pump(2)
+        second.add_tab(TAB_KIND, TAB_KINDS[TAB_KIND][1], requested=True)
+        _pump(2)
+        live = self.arp_tab_id(second)
+        self.assertEqual(archived_id, live,
+                         "the counter did not hand back the archived id, so the archive cannot "
+                         "reach this panel and the case proves nothing")
+
+        second._ensure_default_tabs()
+        _pump(2)
+        self.assertFalse(second.docks.is_hidden(live), second.docks.restore_note())
+        panel = second.docks.panel(live)
+        self.assertTrue(panel.isVisibleTo(panel.parentWidget()))
+        self.assertIn("asked for it by name", second.docks.restore_note())
+        self.assertTrue(second.snapshot()["advanced_render"]["visible"])
         self.assertQuietQt()
 
     def test_the_fourth_kind_is_registered_in_the_three_lists(self):
