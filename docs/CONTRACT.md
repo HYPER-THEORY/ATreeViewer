@@ -8152,6 +8152,131 @@ POSIX 分支未改也未测。`material_entries` 的键优先序在"两个 list 
 用例覆盖，因为仓库里不存在这种输入。像素那一段的两个零是本资产集在这个机位下的性质，不是"改平面
 不会改像素"的一般论断 -- 恰好是那段薄片里的盒子，改前会被算进绘制集、改后不会。
 
+## 10.101 ARP 是旁路管线：关着的时候不许动出货路径一个字节，被它跳过的遍要说为什么，缺的那张图不能算成"全都被遮住了"
+
+**裁定内容。** 一条实验性的旁路只能在每一处接缝做加法：新的包、新的分支、新的绑定。它在
+关闭状态下不得改动出货路径的任何一个字节；它跳过某一个遍时，必须把原因写进
+`fidelity_notes()["arp"]`，而不是安静地少画一遍；它缺某一个 GPU 资源时，缺的东西必须读成
+"没有这件事"，不能读成一件相反的事。这三句是同一条裁定的三个面，缺任何一个面，"加法"就退
+化成一次没人能验证的重构。本节把 `cache/arp/SPEC.md` 里已经写死的四条承诺（旁路定位、无效
+开关必须自证、ARP 不落 `QSettings`、ARP 关闭时字节相同）提升为契约级约束，并把落地之后才看
+得见的第五面（空纹理不等于遮挡）一并写进来。
+
+**"只做加法"在这套代码里指哪些接缝。** 渲染侧只有一处分叉：`ViewerRenderer._render` 在
+`clear_frame_report()` 之后、出货编码器建立之前问一次 `self._arp_enabled`，命中就交给
+`_render_arp`。这一句的分量在"之后"两个字：那一段重置的是每帧计数器 -- 体素回退数、witness
+那一对、高亮的三个计数、`_frame_notes`、光栅器的帧报告 -- 一个提前 return 的 ARP 帧若把分叉
+写在重置之前，`stats()` 就会报上一帧出货路径的量，等于替自己没做的测量编一个数。开关入口只有
+`set_arp_enabled`，参数入口只有 `set_arp_params` 与 `set_arp_param`，帧路径只有 `_render_arp`，
+报告只有 `_arp_section` 与 `_arp_note_lane`；ARP 自己的对象全活在 `render/advrender/` 之内
+（`abi`、`ao`、`context`、`ids`、`loader`、`params`、`pipeline`、`post`、`raster`、`sources`、
+`stages`），出货模块不 import 它们中的任何一个，`render` 也不因它们而 import `ui`。
+协议侧新增的是 `COMMANDS` 的一行、`COMMAND_NAMES` 与 `ARP_KEYS`（`cli/protocol.py`）；tab
+全集仍是 `protocol.TABS` 里的 `advanced_render`，控制器不另写一份字面量。控制器侧是
+`_RENDER_SWITCHES`、`ARP_SWITCH_KEY` 与 `arp` / `set_arp_param` / `reset_arp`
+（`cli/controller.py`）。在这些点之外改动出货路径的做法都不算"加法"。
+
+**旁路的遍由一张阶段表登记，缺的遍是"没登记"，不是"一个假阶段"。**
+`advrender/stages.py` 的 `build_stages` 是唯一的装配点：visibility 槽放 `raster` 的栅格与地面
+一对（`StagePair`），shading 槽直接放 `ArpShadeStage`，dfao / gtao / contact 三槽共用一个
+`AoStage`（主写者由 `ctx.produced` 选出，另两槽是只读替身），composite / taa / smaa / tonemap
+四槽共用一个 `PostStage`。拿不到模块的槽**留空并把原因记进装配笔记**，由
+`ViewerRenderer._arp_stage_notes` 转成 `fidelity_notes()["arp"]` 的一行 -- 用桩填满槽位会把
+"还欠一条遍"伪装成"这条遍跑过了"。
+
+**无效的开关必须自己解释，而且要分三层。** 一个被参数表接受、却在当前帧没有产生任何效果的
+开关，不能只是"没生效"：报告里要有名字与原因。管线那一层是 `arp_stats()["passes"][name]` 的
+`registered / in_route / encoded / skips / last_reason`，由
+`tests/test_advrender_pipeline.py` 的
+`test_the_two_inert_switches_are_explained_not_ignored`、`ArpSwitchRouteTest` 与
+`test_a_switched_off_pass_costs_no_cpu_time_and_carries_a_reason` 守住：TAA 关掉时 SMAA 接手、
+AO 两项都关掉时合成遍整段跳过而不是跑一个中性结果、关掉的遍不占 CPU 时间且带原因。
+渲染器那一层是 `_arp_frame_notes_for`：ARP 不跑 pass A、不跑 post resolve、不跑 pass B，
+于是通道选择、调试叠层、选中描边三件出货开关在 ARP 帧里失去效果，每一条都要一句话写明
+"是哪一度没跑所以没效果"（`tests/test_advrender_seam.py::ArpInertSwitchNoteTest`）。第三层是
+本节新增的那一条：**开关有效与否要能归因到"阶段没登记"**，否则一条缺席的遍会被读成一次硬件
+故障。今天 `shadow` 与 `hiz` 两槽没有阶段，`shadow.enable` 与它全部的数值键因此是本节承认的
+"当前无效开关"，而它无效的证据在 `passes["shadow"]["registered"]` 与装配笔记里，不在像素里。
+
+**空纹理不等于遮挡：`ArpShadow` 是一块地图的存在证明。** 旁路着色把
+`arp_shadow_visibility` 的结果直接乘进直射光，而一张没人写过的深度图对所有接收面都回答"比
+你更靠近灯"。实测的形状是：八遍全部编码成功、`failures` 全为 0、整帧只剩环境项，即一张黑图
+——所有计数器都在说没事。裁定：**影子块只随登记了 shadow 阶段的帧下发**；没有阶段时接缝交
+`None`，`raster` 的 `_block_or_zero` 写出全零变换，`arp_lib_shadow.wgsl` 的 `clip.w` 守卫把
+全零块判成"影子关闭"同值，并且留下一句 "frame context carries no shadow block, shaded with
+none"。这正是 10.71 的"空不等于零"在渲染侧的形状：缺失必须携带缺失的语义，不能携带一个方向
+相反的数值。守它的是 `tests/test_advrender_seam.py::ArpShadowBlockTest`（无阶段则无块、有阶
+段则块非全零、答不出 `stage` 的管线不得让帧崩）。同一裁定也解释了两处同族的错配：draw 记录
+丢掉出货材质绑定组时，shading 会安静地 `skips` 掉每一遍（SPEC 6.5 要求计数而不是报错），于是
+`draws: 0 / draws_skipped: 32` 与一张全黑帧同时成立 —— 由
+`tests/test_advrender_sources.py::PlanTableTest` 的材质组随记录一路传到 `group 2` 钉住；DFAO
+找不到 AABB 时读的是它自己的四个候选名而不是 producers 写下的那个名，于是它报告"没有记录"而
+不是"这一遍没有依据"。
+
+**ARP 用的灯光走的是那 12 条没人读的通道。** `light.dir` / `light.color` /
+`light.ambient` 经 `ARP_LIGHT_KWARGS` 落到冻结的 56 通道 `FrameUniform` 里保留未读的
+36..47，因此不改布局、不改 `ABI_VERSION`。这个借道成立的前提是"默认值只有一份"：参数表里那
+三个默认值就是 `pack_frame_uniform` 自己的默认值，且没动灯光的会话得到的关键字集是空的，
+于是打包出的 224 字节与 ARP 出现之前逐字节相同。这条前提由
+`tests/test_advrender_seam.py::ArpLightLaneTest` 钉住（默认值相等、默认态不占通道、改灯光只
+动 36..47、非三元组按名字拒绝），拒绝文案是单行 ASCII。同一文件
+`ArpProjectionIsolationTest` 钉另一头：抖动只进 `abi.pack_camera` 拿到的那份矩阵副本，
+`self._camera` 不被任何 `_arp*` 方法写过，没有一个 `pack_frame_uniform` 调用点读带 jitter 的
+表达式 -- 否则 ARP 的一帧会把出货路径的像素挪走半个纹素。真正参与 ARP 着色的灯光是
+`ArpParams` 的 24..39 通道，`arp_shade.wgsl` 读的是那一套而不是借道的那一套；两套并存不是重复：
+出货着色按契约不读 36..47。
+
+**ARP 不落 `QSettings`，面板的可见性例外要写在恢复说明里。** `ui/advanced_render.py` 把
+"不写存储"写成面板自己的义务，验证落在 `tests/test_advrender_panel.py` 的
+`test_no_arp_parameter_is_written_to_the_store`。面板本身另有一条：`advanced_render` 是第四个
+tab kind，默认不建、也不只是"建好再藏"，因为 `DockManager` 会把 `dock/visible` 与 `dock/order`
+各自持久化 -- 先建后藏等于把一次构造写成用户的选择。真正落地的是懒建：只有 Tabs 菜单点名下才
+建（`MainWindow.add_tab(..., requested=True)` → `DockManager.mark_requested`），而一次迟到的
+档案恢复不得把本人这一轮点名要过的面板再藏回去，冲突时以点名为准并把这件事写进
+`restore_note()`（同文件 `test_a_load_cannot_unask_a_panel_the_person_opened_first`）。
+标题栏关闭只隐藏；真正的卸载走 `close_tab` + `_release_closed_tab` + `dispose()`。
+
+**度量。** 参数表是 49 个键、9 个分组（`advrender/params.py` 的 `ARP_GROUPS`、`ARP_PARAMS`、
+`ARP_PARAM_NAMES`）；布尔开关 9 个，其中 7 个默认为真，而这 7 个里恰好 5 个是 `.enable`
+开关（`shadow.enable`、`contact.enable`、`gtao.enable`、`dfao.enable`、`taa.enable`）--
+SPEC 第 3 节说的"5 个默认开启"指的是这五个，不是布尔默认值的总数。ARP 的靶全是单采样：
+`advrender/context.py` 从头到尾不给任何纹理写 `sample_count`，`renderer.ARP_TARGET_SAMPLES`
+是这条规则的数字形式并出现在 `stats()["arp"]["samples"]`，对着驱动断言由
+`tests/test_advrender_pipeline.py::test_every_arp_texture_is_single_sample` 守；出货可视化的 4x
+仍只由 `render/device.msaa_sample_count()` 一处决定，全仓只有那一次探测。收敛预算 32 帧
+（`pipeline.ARP_CONVERGENCE_FRAMES`），视口那侧的重挂上限 48 次
+（`viewport_tab.ARP_CONVERGENCE_ASKS`）。旁路着色器 8 个：`arp_abi`、`arp_mesh`、`arp_ground`、
+`arp_shade`、`arp_ao`、`arp_post` 是带绑定的遍，`arp_lib_hiz`、`arp_lib_shadow` 是零绑定零入口
+的库（`tests/test_render_channels.py` 的着色器清单按名字放过 `arp_lib_` 前缀）。
+
+**谁守住它。** 逐条对应：出货像素 -- `tools/visual_acceptance.py` 的 `BASELINE_SUBSET` 那五帧
+与 `tools/pixel_baseline/` 是同一条尺子，本节落地时实测 `compared 5 / drifted 0 / errors 0`
+（不带 `--update-baseline`）；出货着色器对 ARP 一无所知 --
+`tests/test_advrender_visibility.py::test_shipped_shaders_stay_arp_blind`；参数表与 ABI 一致 --
+`tests/test_advrender_params.py`、`tests/test_advrender_abi.py`，以及
+`tests/test_static_rules.py` 把 `protocol.ARP_KEYS` 钉在 `params.ARP_PARAM_NAMES` 上（这条是
+静态规则，`ARP_KEYS` 上方的注释从此不是空话）；计划表与出货默认 --
+`tests/test_advrender_sources.py`；层的方向 -- `tests/test_advrender_pipeline.py::ArpLayerTest`
+的禁 import、禁二次 MSAA 探测、构造期零分配，加上 `tests/test_advrender_stages.py` 对装配表
+的形态断言；文档与命名 -- `tests/test_static_rules.py`（`FROZEN_MEMBER_COPIES`）、
+`tests/test_static_checks.py` 的 `QT_ALLOWED_FILES`、`tools/check_ascii.py`、
+`tools/check_py310.py`、`tools/_rename.py` 的外部文案冻结。
+
+**没有覆盖到什么。** 本波之后仍欠，记成明账：
+
+1. `tools/visual_acceptance.py` 还没有 ARP 步骤，出货五帧之外没有一条把同一份场景在 `arp`
+   开与关各渲染一次的 PNG 对照；ARP 关闭侧的字节不变目前由那五帧 + `tests/test_render_msaa.py`
+   + `tests/test_render_selection_highlight.py` 共同担保，而不是由一条"同场景两路对照"担保。
+2. `shadow` 与 `hiz` 两槽的阶段还没 landing，所以本节承认这两个组是"当前无效开关"。它们 landing
+   之后，`ArpShadowBlockTest` 的第二条会从"块与打包器一致"升级成真像素律；在那之前不许用任何
+   形式让影子看起来在工作（例如把空深度图当成全亮）。
+3. 每遍的 CPU 计时是编码器两侧的挂钟：本仓没有 timestamp query 封装，所以 `stats` 里的
+   "pass time" 说的是提交前的编码耗时，不是 GPU 上那一遍的真实长度。
+4. ARP 出图这件事现在由探针（`cache/arp_probe/`，不入库）与 `tests/test_advrender_stages.py`
+   的 `RealFrameTest`（`--full` 档）证明；把解析律写成断言的那一条由
+   `tests/test_advrender_acceptance.py` 承担，本节落地时它还在补齐，补齐之前第 1 条与这条一起
+   记在账上。
+
 ## 附录 C. 文档清理，以及一个已退役指针的去向
 
 提交 `56b44a5` 删掉了 93 条受跟踪的路径：排查评审目录下 91 条（33 份 markdown 报
