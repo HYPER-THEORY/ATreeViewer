@@ -138,7 +138,7 @@ def _box_records(draws) -> List[tuple]:
         if len(boxes) >= MAX_BOXES:
             break
         raw = None
-        for attr in ("arp_aabb", "world_bounds", "bounds", "box_bounds"):
+        for attr in ("world_box", "arp_aabb", "world_bounds", "bounds", "box_bounds"):
             raw = getattr(rec, attr, None)
             if raw is not None:
                 break

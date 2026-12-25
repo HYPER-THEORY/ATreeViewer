@@ -1,0 +1,938 @@
+"""ARP stage assembly tests (owner: the assembly step, ``advrender/stages.py``).
+
+Runnable three ways, no pytest::
+
+    py -3.11 -m unittest tests.test_advrender_stages
+    ATREEVIEWER_FULL=1 py -3.11 -m unittest tests.test_advrender_stages
+    python tests/test_advrender_stages.py
+
+Tiers, per the budget rule in cache/arp/INTEGRATION.md: the CPU tier always runs and the
+one case that draws a real offscreen ARP frame is demoted behind ``ATREEVIEWER_FULL=1``,
+because a renderer, a device, a scene and a readback do not fit the default 50 s budget.
+
+What is pinned here is the decision the module docstring writes down, as data rather than
+as prose: which slot gets which object, that an object registered under several slots
+encodes its work once per frame, that a module which has not landed leaves exactly its own
+slots unregistered (so ``plan()`` can call them absent), and that a constructor which
+raises costs one group rather than the frame. The stand-in modules are installed over
+``stages.stage_module``, the single import door that exists for this purpose.
+
+The stand-ins are deliberately not the landed stages: they record the calls the pipeline
+makes, which is the only way to count "encoded once" without a device. The landed classes
+are checked where their shapes matter -- that the assembly hands the constructor arguments
+each one declares, and that everything it registers passes ``set_stage``'s six method test.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import types
+import unittest
+
+import numpy as np
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.dirname(_HERE)
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+FULL = os.environ.get("ATREEVIEWER_FULL", "") == "1"
+
+import wgpu  # noqa: E402
+from atreeviewer.render.advrender import pipeline as pipeline_module  # noqa: E402
+from atreeviewer.render.advrender import stages as stages_module  # noqa: E402
+from atreeviewer.render.advrender.context import ArpFrameContext  # noqa: E402
+from atreeviewer.render.advrender.pipeline import AdvRenderPipeline  # noqa: E402
+from atreeviewer.render.advrender.stages import (  # noqa: E402
+    SLOT_MAP,
+    SharedStage,
+    StagePair,
+    build_stages,
+)
+
+#: The decision, written out a second time on purpose. If the module and this table ever
+#: disagree the mapping changed, and a change to it is a change to the frame.
+EXPECTED_MAP = {
+    "shadow": ("shadow", "single", "shadow"),
+    "visibility": ("raster", "pair", "visibility"),
+    "hiz": ("hiz", "single", "hiz"),
+    "shading": ("raster", "single", "shading"),
+    "dfao": ("ao", "shared", "ao"),
+    "gtao": ("ao", "shared", "ao"),
+    "contact": ("ao", "shared", "ao"),
+    "composite": ("post", "shared", "post"),
+    "taa": ("post", "shared", "post"),
+    "smaa": ("post", "shared", "post"),
+    "tonemap": ("post", "shared", "post"),
+}
+
+#: The slots whose classes exist in this tree today. ``shadow`` and ``hiz`` are dev4's, so
+#: the default table has nothing to register for them.
+LANDED_GROUPS = ("raster", "ao", "post")
+
+STAGE_METHODS = ("ensure", "encode", "notes", "stats", "reset", "dispose")
+
+
+class _Stage:
+    """A stage object that records what the assembly and the pipeline ask of it."""
+
+    #: ``ctor_fail`` makes the constructor raise, which is the failure the assembly has to
+    # contain; ``encode_fail`` makes one frame fail after the object exists.
+    ctor_fail = None
+    encode_fail = None
+    accepts_provider = True
+
+    def __init__(self, device=None, adapter=None, module_provider=None):
+        if type(self).ctor_fail is not None:
+            raise type(self).ctor_fail
+        self.device = device
+        self.adapter = adapter
+        self.module_provider = module_provider
+        self.calls = []
+        self.lane_mask = 0
+        self.outputs_ready = False
+        self.notes_list = []
+        self.disposed = False
+        type(self).live.append(self)
+
+    def __repr__(self) -> str:
+        return "<%s %d calls>" % (type(self).__name__, len(self.calls))
+
+    def ensure(self, ctx) -> None:
+        self.calls.append("ensure")
+
+    def encode(self, encoder, ctx, targets) -> None:
+        self.calls.append("encode")
+        if type(self).encode_fail is not None:
+            raise type(self).encode_fail
+
+    def notes(self):
+        return list(self.notes_list)
+
+    def stats(self):
+        return {"stage": type(self).__name__, "calls": dict(
+            (name, self.calls.count(name)) for name in ("ensure", "encode"))}
+
+    def reset(self, reason):
+        self.calls.append("reset")
+
+    def dispose(self):
+        self.calls.append("dispose")
+        self.disposed = True
+
+
+def _stage_class(name, label=None, accepts_provider=True, takes_adapter=True):
+    """A fresh recording subclass, so cases never share counters.
+
+    ``takes_adapter``/``accepts_provider`` reproduce the constructor shapes the landed
+    modules actually have: ``raster.py`` takes ``(device, adapter)``, ``ao.py`` and
+    ``post.py`` take ``(device, adapter, module_provider)``, and the assembly must not hand
+    either an argument it did not declare.
+    """
+    def _two(self, device=None, adapter=None):
+        _Stage.__init__(self, device, adapter if takes_adapter else None, None)
+        self.declared = ("device", "adapter")
+
+    def _three(self, device=None, adapter=None, module_provider=None):
+        _Stage.__init__(self, device, adapter, module_provider)
+        self.declared = ("device", "adapter", "module_provider")
+
+    body = {"__init__": _three if accepts_provider else _two, "live": [],
+            "ctor_fail": None, "encode_fail": None, "LABEL": label or name}
+    cls = type(str(name), (_Stage,), body)
+    cls.provider_accepting = accepts_provider
+    return cls
+
+
+class _Door:
+    """Stand-in for ``stages.stage_module``: answers only the modules it was given."""
+
+    def __init__(self, **modules):
+        self.modules = dict(modules)
+        self.asked = []
+
+    def __call__(self, name):
+        self.asked.append(name)
+        if name in self.modules:
+            return self.modules[name]
+        raise ImportError("No module named 'atreeviewer.render.advrender.%s'" % name)
+
+
+def _landed_modules(**overrides):
+    """The three modules this tree has, each carrying its own landed class names."""
+    modules = {
+        "raster": types.SimpleNamespace(
+            ArpVisibilityStage=_stage_class("ArpVisibilityStage", "arp-visibility",
+                                            accepts_provider=False),
+            ArpGroundStage=_stage_class("ArpGroundStage", "arp-ground",
+                                        accepts_provider=False),
+            ArpShadeStage=_stage_class("ArpShadeStage", "arp-shade",
+                                       accepts_provider=False)),
+        "ao": types.SimpleNamespace(AoStage=_stage_class("AoStage", "arp-ao")),
+        "post": types.SimpleNamespace(PostStage=_stage_class("PostStage", "arp-post")),
+    }
+    modules.update(overrides)
+    return modules
+
+
+class _AssembleCase(unittest.TestCase):
+    """Shared plumbing: install a door, restore the real one afterwards."""
+
+    def assemble(self, **modules):
+        door = _Door(**modules)
+        original = stages_module.stage_module
+        stages_module.stage_module = door
+        self.addCleanup(setattr, stages_module, "stage_module", original)
+        self.door = door
+        return door
+
+    def build(self, **modules):
+        self.assemble(**modules)
+        return build_stages(object())
+
+
+class _Frame:
+    """A stand-in for what ``AdvRenderPipeline.render`` maintains around one stage call."""
+
+    def __init__(self, targets=None):
+        self.slot = ""
+        self.produced = ()
+        self.state = {}
+        self.failures = []
+        self.color_view = "the existing single sample color view"
+        self.target_format = "rgba8unorm"
+        self.targets = targets if targets is not None else types.SimpleNamespace()
+
+    def run(self, table, slots):
+        """Call ``ensure``/``encode`` for ``slots`` the way the pipeline does, in order.
+
+        Mirrors ``AdvRenderPipeline.render``: ``ctx.slot`` and ``ctx.produced`` are refreshed
+        before every call, and a stage that raises is left out of the route -- the pipeline
+        turns it into a note and keeps encoding the rest (SPEC 6.2).
+        """
+        route = []
+        for slot in slots:
+            stage = table[slot]
+            self.slot = slot
+            self.produced = tuple(route)
+            try:
+                stage.ensure(self)
+                stage.encode(None, self, self.targets)
+            except Exception as exc:
+                self.failures.append("%s: %s" % (slot, exc))
+                continue
+            route.append(slot)
+        self.slot = ""
+        self.produced = tuple(route)
+        return route
+
+
+def _members(stage):
+    """Every inner object one registration actually drives."""
+    if isinstance(stage, StagePair):
+        return [obj for _name, obj in stage.members]
+    if isinstance(stage, SharedStage):
+        return [stage.inner]
+    return [stage]
+
+
+# -- the map -------------------------------------------------------------
+
+class SlotMapTest(unittest.TestCase):
+    """``SLOT_MAP`` is the documented decision, and the decision is the contract."""
+
+    def test_the_map_is_the_documented_decision(self):
+        self.assertEqual(dict(SLOT_MAP), EXPECTED_MAP,
+                         "the slot to object mapping changed")
+
+    def test_the_map_covers_every_slot_in_frame_order(self):
+        self.assertEqual(list(SLOT_MAP), list(pipeline_module.PASS_SLOTS),
+                         "the assembly is not keyed on dev6's slots in dev6's order")
+        for name in pipeline_module.CORE_SLOTS:
+            self.assertIn(name, SLOT_MAP, "a core slot has no assembly row")
+
+    def test_the_map_is_the_same_data_the_plan_reads(self):
+        rows = dict((slot, (module, kind, key))
+                    for slot, module, kind, key in stages_module.slot_plan())
+        self.assertEqual(rows, EXPECTED_MAP)
+        self.assertEqual(
+            sorted(set(stages_module.AO_SLOTS)), ["contact", "dfao", "gtao"],
+            "the AO group is not the three slots the composite rule of SPEC 5.4 names")
+
+    def test_the_assembly_imports_no_device_at_import_time(self):
+        """Reading the table must not reach for a stage module, let alone build one."""
+        original = stages_module.stage_module
+        calls = []
+        stages_module.stage_module = lambda name: calls.append(name) or None
+        try:
+            stages_module.slot_plan()
+            dict(SLOT_MAP)
+        finally:
+            stages_module.stage_module = original
+        self.assertEqual(calls, [], "the map is built by importing stage modules")
+
+
+class MapAgainstLandedClassesTest(unittest.TestCase):
+    """The rows name classes that exist, with the constructor each one declares."""
+
+    def test_the_landed_modules_answer_the_names_the_map_asks_for(self):
+        import importlib
+        modules = {}
+        for name in LANDED_GROUPS:
+            modules[name] = importlib.import_module(
+                "atreeviewer.render.advrender." + name)
+        for slot, (module_name, _kind, _key) in SLOT_MAP.items():
+            if module_name not in modules:
+                continue
+            group = next(g for g in stages_module.GROUPS if g.key == SLOT_MAP[slot][2])
+            for class_name in group.names:
+                self.assertTrue(callable(getattr(modules[module_name], class_name, None)),
+                                "advrender/%s.py has no %s (slot %s)"
+                                % (module_name, class_name, slot))
+
+    def test_the_dev4_slots_are_the_only_ones_this_tree_cannot_fill(self):
+        import importlib.util
+        missing = []
+        for slot, (module_name, _kind, _key) in SLOT_MAP.items():
+            if importlib.util.find_spec(
+                    "atreeviewer.render.advrender." + module_name) is None:
+                missing.append(slot)
+        self.assertEqual(missing, ["shadow", "hiz"],
+                         "the absent-module slots changed; the map's reason text did not")
+
+
+# -- the table -----------------------------------------------------------
+
+class TableShapeTest(_AssembleCase):
+    """Which object ends up under which slot, with every group present."""
+
+    def setUp(self):
+        self.table = self.build(**_landed_modules(
+            shadow=types.SimpleNamespace(ShadowStage=_stage_class("ShadowStage")),
+            hiz=types.SimpleNamespace(ArpHiZStage=_stage_class("ArpHiZStage"))))
+
+    def test_every_slot_gets_exactly_one_object(self):
+        self.assertEqual(sorted(self.table), sorted(EXPECTED_MAP))
+        for slot, stage in self.table.items():
+            self.assertIsNotNone(stage, slot)
+            self.assertFalse(isinstance(stage, (list, tuple)),
+                             "slot %s was registered with several objects" % slot)
+            self.assertEqual(stages_module.SLOT_MAP[slot][2], EXPECTED_MAP[slot][2], slot)
+
+    def test_the_single_slots_hold_the_object_itself(self):
+        for slot in ("shadow", "hiz", "shading"):
+            self.assertEqual(type(self.table[slot]).__name__,
+                             {"shadow": "ShadowStage", "hiz": "ArpHiZStage",
+                              "shading": "ArpShadeStage"}[slot], slot)
+
+    def test_visibility_holds_both_rasters_in_order(self):
+        pair = self.table["visibility"]
+        self.assertIsInstance(pair, StagePair)
+        self.assertEqual([name for name, _obj in pair.members],
+                         ["arp-visibility", "arp-ground"])
+
+    def test_the_shared_groups_hold_shims_over_one_inner(self):
+        ao = set(id(self.table[s].inner) for s in stages_module.AO_SLOTS)
+        post = set(id(self.table[s].inner) for s in
+                   ("composite", "taa", "smaa", "tonemap"))
+        self.assertEqual(len(ao), 1, "the AO slots were given more than one AoStage")
+        self.assertEqual(len(post), 1, "the post slots were given more than one PostStage")
+        self.assertEqual(len(self.table), 11)
+        self.assertEqual(len(self.table.inners), 7,
+                         "one object per assembly group, not one per slot")
+        for slot in stages_module.AO_SLOTS + ("composite", "tonemap"):
+            self.assertIsInstance(self.table[slot], SharedStage, slot)
+
+    def test_one_object_is_never_registered_twice_under_the_same_identity(self):
+        seen = []
+        for slot, stage in self.table.items():
+            self.assertNotIn(id(stage), seen,
+                             "slot %s shares its registration object with another slot"
+                             % slot)
+            seen.append(id(stage))
+
+    def test_the_pipeline_accepts_the_whole_table(self):
+        pipeline = AdvRenderPipeline(object())
+        self.addCleanup(pipeline.dispose)
+        pipeline.set_stages(dict(self.table))
+        for slot in self.table:
+            self.assertIs(pipeline.stage(slot), self.table[slot])
+
+    def test_every_registration_satisfies_the_stage_protocol(self):
+        for slot, stage in self.table.items():
+            for method in STAGE_METHODS:
+                self.assertTrue(callable(getattr(stage, method, None)),
+                                "%s has no callable %s" % (slot, method))
+
+    def test_constructors_get_only_the_arguments_they_declare(self):
+        seen = set()
+        for stage in self.table.values():
+            for member in _members(stage):
+                if id(member) in seen:
+                    continue
+                seen.add(id(member))
+                self.assertIsNotNone(member.device)
+                if member.provider_accepting:
+                    self.assertIn("module_provider", member.declared)
+                else:
+                    self.assertEqual(member.declared, ("device", "adapter"),
+                                     "a raster was handed an argument it does not take")
+        self.assertEqual(len(seen), len(self.table.inners))
+
+    def test_the_assembly_handed_the_adapter_through(self):
+        adapter = object()
+        self.assemble(**_landed_modules())
+        table = build_stages(object(), adapter)
+        self.assertIs(table["shading"].adapter, adapter)
+        self.assertIs(table["dfao"].inner.adapter, adapter)
+
+
+# -- the frame -----------------------------------------------------------
+
+class OncePerFrameTest(_AssembleCase):
+    """The guard the multi slot registrations owe the frame (SPEC 6.2, SPEC 5)."""
+
+    def setUp(self):
+        self.table = self.build(**_landed_modules())
+
+    def test_a_shared_group_encodes_once_for_three_slots(self):
+        frame = _Frame()
+        route = frame.run(self.table, ["visibility", "shading", "dfao", "gtao",
+                                       "contact", "composite", "smaa", "tonemap"])
+        self.assertEqual(route, ["visibility", "shading", "dfao", "gtao", "contact",
+                                 "composite", "smaa", "tonemap"])
+        ao = self.table["dfao"].inner
+        post = self.table["composite"].inner
+        self.assertEqual(ao.calls.count("encode"), 1,
+                         "three AO slots encoded the same stage three times")
+        self.assertEqual(post.calls.count("encode"), 1,
+                         "four post slots encoded the same chain four times")
+        self.assertEqual(ao.calls.count("ensure"), 1)
+        self.assertEqual(post.calls.count("ensure"), 1)
+
+    def test_the_raster_pair_encodes_both_members_in_order(self):
+        frame = _Frame()
+        frame.run(self.table, ["visibility"])
+        pair = self.table["visibility"]
+        mesh = pair.members[0][1]
+        ground = pair.members[1][1]
+        self.assertEqual(mesh.calls, ["ensure", "encode"])
+        self.assertEqual(ground.calls, ["ensure", "encode"])
+        self.assertLess(mesh.calls.index("encode"), len(mesh.calls))
+
+    def test_a_failed_leader_hands_the_group_to_the_next_slot(self):
+        """The leader comes from ``ctx.produced``, so a failure is not silence.
+
+        ``dfao`` is first in frame order and its ``ensure`` raises on that call only. The
+        pipeline notes that slot and moves on; ``gtao`` is then the earliest unreached member
+        of the group, so the group still gets exactly one encode in the frame it lost a leader.
+        """
+        ao = self.table["dfao"].inner
+        boom = RuntimeError("arp ao ensure failed")
+        armed = [True]
+
+        def ensure(ctx):
+            ao.calls.append("ensure")
+            if armed[0]:
+                armed[0] = False
+                raise boom
+
+        ao.ensure = ensure
+        frame = _Frame()
+        route = frame.run(self.table, list(stages_module.AO_SLOTS))
+        self.assertEqual(route, ["gtao", "contact"],
+                         "the group encoded %d times after its leader failed"
+                         % ao.calls.count("encode"))
+        self.assertEqual(ao.calls.count("encode"), 1)
+        self.assertEqual(frame.failures, ["dfao: arp ao ensure failed"])
+
+    def test_lifecycle_reaches_each_inner_once(self):
+        frame_slots = list(self.table)
+        for slot in frame_slots:
+            self.table[slot].reset("resize")
+        for slot in frame_slots:
+            self.table[slot].dispose()
+        for slot in ("dfao", "gtao", "contact", "composite", "tonemap"):
+            inner = self.table[slot].inner
+            self.assertEqual(inner.calls.count("reset"), 1,
+                             "slot %s forwarded a second reset" % slot)
+            self.assertTrue(inner.disposed, "slot %s never disposed its inner stage" % slot)
+            self.assertEqual(inner.calls.count("dispose"), 1)
+
+    def test_disposing_the_table_reaches_each_inner_once_too(self):
+        table = self.table
+        inners = list(table.inners)
+        table.dispose()
+        for inner in inners:
+            self.assertEqual(inner.calls.count("dispose"), 1,
+                             "%r was disposed twice" % inner)
+        self.assertEqual(len(table), 0)
+
+
+class HandoffTest(_AssembleCase):
+    """What the assembly publishes for the stages that read after it."""
+
+    def setUp(self):
+        self.table = self.build(**_landed_modules())
+        self.frame = _Frame()
+
+    def test_the_post_group_hands_over_the_color_target(self):
+        targets = self.frame.targets
+        self.frame.run(self.table, ["composite"])
+        self.assertEqual(targets.color_view, self.frame.color_view)
+        self.assertEqual(targets.color_format, "rgba8unorm")
+
+    def test_the_post_group_clears_an_ao_term_that_did_not_run(self):
+        targets = self.frame.targets
+        targets.ao_gtao_view = "a view from a frame before this one"
+        targets.ao_dfao_view = "and another"
+        self.frame.produced = ("visibility", "shading")
+        self.table["tonemap"].encode(None, self.frame, targets)
+        self.assertEqual(self.frame.ao_lane_mask, 0,
+                         "the composite was told an AO lane exists that did not run")
+        self.assertIsNone(targets.ao_gtao_view)
+        self.assertIsNone(targets.ao_dfao_view)
+
+    def test_the_ao_group_publishes_what_ran(self):
+        self.frame.run(self.table, list(stages_module.AO_SLOTS))
+        self.table["dfao"].inner.lane_mask = 5
+        stages_module._publish_ao(self.frame, self.frame.targets, self.table["dfao"].inner)
+        self.assertEqual(self.frame.ao_lane_mask, 5)
+
+    def test_an_ao_term_that_ran_keeps_its_views(self):
+        targets = self.frame.targets
+        targets.ao_gtao_view = "written by AoStage.encode this frame"
+        self.frame.produced = ("gtao",)
+        self.table["composite"].encode(None, self.frame, targets)
+        self.assertEqual(targets.ao_gtao_view, "written by AoStage.encode this frame")
+
+
+class NoteAndStatsTest(_AssembleCase):
+    """Per inner reasons, which is the only way a composite slot can be debugged."""
+
+    def setUp(self):
+        self.table = self.build(**_landed_modules())
+
+    def test_pair_notes_name_the_member_that_complained(self):
+        pair = self.table["visibility"]
+        pair.members[0][1].notes_list.append("mesh raster could not link")
+        pair.members[1][1].notes_list.append("ground has no plane")
+        self.assertEqual(pair.notes(),
+                         ["arp-visibility: mesh raster could not link",
+                          "arp-ground: ground has no plane"])
+
+    def test_an_optional_member_failure_is_a_note_not_a_lost_pass(self):
+        pair = self.table["visibility"]
+        ground = pair.members[1][1]
+        ground.ensure = (lambda ctx: (_ for _ in ()).throw(
+            RuntimeError("arp ground pipeline refused")))
+        frame = _Frame()
+        frame.run(self.table, ["visibility"])
+        mesh = pair.members[0][1]
+        self.assertEqual(mesh.calls, ["ensure", "encode"],
+                         "the ground took the visibility pass down with it")
+        self.assertTrue(any("arp-ground skipped" in note for note in pair.notes()),
+                        pair.notes())
+
+    def test_a_mandatory_member_failure_reaches_the_pipeline(self):
+        """A pair must not swallow a failure in the pass it exists to run.
+
+        ``_run_stage`` is what turns a raise into a note (SPEC 6.2), so the shim's half of the
+        bargain is to let the error out rather than report a quiet success -- and the frame
+        stand-in has to show the pass leaving the route with a reason, which is the "a note,
+        not a lost frame" rule of the seam.
+        """
+        pair = self.table["visibility"]
+        pair.members[0][1].encode = (lambda enc, ctx, t: (_ for _ in ()).throw(
+            RuntimeError("no arp_mesh module")))
+        frame = _Frame()
+        with self.assertRaises(RuntimeError):
+            pair.ensure(frame)
+            pair.encode(None, frame, frame.targets)
+        self.assertEqual(frame.run(self.table, ["visibility"]), [])
+        self.assertEqual(frame.failures, ["visibility: no arp_mesh module"])
+
+    def test_pair_stats_keep_both_members_apart(self):
+        stats = self.table["visibility"].stats()
+        self.assertEqual(stats["slot"], "visibility")
+        self.assertEqual(sorted(stats["members"]), ["arp-ground", "arp-visibility"])
+
+    def test_shared_stats_forward_the_inner_and_say_who_leads(self):
+        stats = self.table["gtao"].stats()
+        self.assertEqual(stats["stage"], "AoStage")
+        self.assertEqual(stats["shared"], {"slot": "gtao",
+                                           "group": list(stages_module.AO_SLOTS),
+                                           "inner": "arp-ao", "primary": False})
+        self.assertTrue(self.table["dfao"].stats()["shared"]["primary"])
+
+    def test_a_shared_stage_notes_the_same_lines_as_its_inner(self):
+        inner = self.table["composite"].inner
+        inner.notes_list.append("arp post skipped: no hdr view")
+        self.assertEqual(self.table["composite"].notes(), ["arp post skipped: no hdr view"])
+        self.assertEqual(self.table["tonemap"].notes(),
+                         ["arp post skipped: no hdr view"])
+
+
+# -- what is missing or broken ------------------------------------------
+
+class AbsentModuleTest(_AssembleCase):
+    """dev4 has not landed: its slots are absent, and nothing else is invented for them."""
+
+    def setUp(self):
+        self.table = self.build(**_landed_modules())
+
+    def test_exactly_the_absent_modules_slots_go_unregistered(self):
+        self.assertEqual(sorted(self.table),
+                         sorted(slot for slot, row in EXPECTED_MAP.items()
+                                if row[0] in LANDED_GROUPS))
+        self.assertEqual(self.table.missing_slots(), ["shadow", "hiz"])
+
+    def test_the_reason_is_one_ascii_line_per_group(self):
+        self.assertEqual(sorted(self.table.failures), ["hiz", "shadow"])
+        for key, reason in self.table.failures.items():
+            self.assertNotIn("\n", reason, key)
+            self.assertTrue(all(32 <= ord(ch) < 127 for ch in reason), repr(reason))
+            self.assertIn("is not available", reason)
+        notes = self.table.notes()
+        self.assertEqual(len(notes), 2)
+        self.assertTrue(all(note.startswith("arp stage ") for note in notes), notes)
+
+    def test_the_pipeline_reports_those_slots_as_absent(self):
+        pipeline = AdvRenderPipeline(object())
+        self.addCleanup(pipeline.dispose)
+        pipeline.set_stages(dict(self.table))
+        ctx = ArpFrameContext(state={"enable": True}, width=64, height=48)
+        records = dict((r.name, r) for r in pipeline.plan(ctx))
+        for slot in ("shadow", "hiz"):
+            self.assertIsNone(records[slot].stage, slot)
+            self.assertEqual(records[slot].reason, "no stage registered", slot)
+        for slot in ("visibility", "shading", "tonemap"):
+            self.assertIsNotNone(records[slot].stage, slot)
+
+    def test_no_placeholder_is_registered_for_a_missing_group(self):
+        for slot in ("shadow", "hiz"):
+            self.assertNotIn(slot, self.table)
+        self.assertNotIn("shadow", [type(s).__name__ for s in self.table.values()])
+
+    def test_a_group_whose_classes_are_absent_is_reported_not_invented(self):
+        empty = types.SimpleNamespace()
+        table = self.build(**_landed_modules(raster=empty, ao=empty, post=empty))
+        self.assertEqual(len(table), 0, "the assembly invented a stage")
+        self.assertEqual(sorted(table.failures),
+                         ["ao", "hiz", "post", "shading", "shadow", "visibility"],
+                         table.failures)
+        for group in ("visibility", "shading", "ao", "post"):
+            self.assertIn("no callable", table.failures[group], table.failures[group])
+
+
+class FailingConstructorTest(_AssembleCase):
+    """A constructor that raises costs its own group, and says why in one line."""
+
+    def test_the_ao_group_can_raise_and_the_rest_still_arrives(self):
+        modules = _landed_modules()
+        modules["ao"].AoStage.ctor_fail = RuntimeError(
+            "arp ao needs a queue\nand a device")
+        table = self.build(**modules)
+        self.assertEqual(table.missing_slots(),
+                         ["shadow", "hiz", "dfao", "gtao", "contact"],
+                         "missing_slots is reported in frame order")
+        self.assertEqual(sorted(k for k in table.failures if "/" in k), ["ao/AoStage"])
+        reason = table.failures["ao/AoStage"]
+        self.assertNotIn("\n", reason)
+        self.assertIn("arp ao needs a queue and a device", reason)
+        for slot in ("visibility", "shading", "composite", "tonemap"):
+            self.assertIn(slot, table, slot)
+
+    def test_a_failing_ground_leaves_the_visibility_slot_registered_alone(self):
+        modules = _landed_modules()
+        modules["raster"].ArpGroundStage.ctor_fail = RuntimeError("no arp_ground shader")
+        table = self.build(**modules)
+        pair = table["visibility"]
+        self.assertIsInstance(pair, StagePair)
+        self.assertEqual([name for name, _o in pair.members], ["arp-visibility"])
+        self.assertEqual(sorted(k for k in table.failures if "/" in k),
+                         ["visibility/ArpGroundStage"])
+        self.assertEqual(table.missing_slots(), ["shadow", "hiz"],
+                         "a missing optional member was counted as a missing slot")
+
+    def test_the_mandatory_member_is_the_one_that_takes_the_slot_down(self):
+        modules = _landed_modules()
+        modules["raster"].ArpVisibilityStage.ctor_fail = RuntimeError("nope")
+        table = self.build(**modules)
+        self.assertNotIn("visibility", table)
+        self.assertEqual(sorted(k for k in table.failures if "/" in k),
+                         ["visibility/ArpVisibilityStage"])
+        self.assertIn("visibility", table.missing_slots())
+        self.assertIn("shading", table, "the whole raster module was abandoned")
+
+    def test_no_device_is_a_caller_error_not_a_note(self):
+        with self.assertRaises(stages_module.ArpStagesError):
+            build_stages(None)
+
+
+class PlanOrderTest(unittest.TestCase):
+    """The route the table is designed for, with the switches SPEC 5 names."""
+
+    def setUp(self):
+        original = stages_module.stage_module
+        # The dev4 stand-ins are assembled here as well: "attach by name" is only observable
+        # once the module answers, and a slot with no object is a wiring gap rather than a
+        # route decision. AbsentModuleTest pins the other half.
+        stages_module.stage_module = _Door(**_landed_modules(
+            shadow=types.SimpleNamespace(ShadowStage=_stage_class("ShadowStage")),
+            hiz=types.SimpleNamespace(ArpHizStage=_stage_class("ArpHizStage"))))
+        self.addCleanup(setattr, stages_module, "stage_module", original)
+        self.table = build_stages(object())
+        self.pipeline = AdvRenderPipeline(object())
+        self.addCleanup(self.pipeline.dispose)
+        self.pipeline.set_stages(dict(self.table))
+
+    def _route(self, state):
+        ctx = ArpFrameContext(state=dict(state), width=32, height=32)
+        return dict((r.name, r) for r in self.pipeline.plan(ctx))
+
+    def test_an_ao_free_frame_has_no_composite(self):
+        records = self._route({"enable": True, "gtao.enable": False,
+                               "contact.enable": False, "dfao.enable": False,
+                               "taa.enable": True})
+        self.assertFalse(records["composite"].in_route)
+        self.assertEqual(records["composite"].reason, "off: no AO term to multiply")
+        self.assertTrue(records["tonemap"].in_route)
+        self.assertFalse(records["smaa"].in_route)
+
+    def test_a_marching_frame_wants_the_hiz_module_by_name(self):
+        """The assembly finds ``hiz.py`` by name and the plan routes it for the passes that
+        march: ``hiz`` has no switch of its own, it runs when something reads the pyramid."""
+        records = self._route({"enable": True, "gtao.enable": True,
+                               "contact.enable": False, "dfao.enable": False})
+        self.assertTrue(records["hiz"].in_route,
+                        "a frame that marches the depth buffer asked for no pyramid")
+        self.assertEqual(type(records["hiz"].stage).__name__, "ArpHizStage",
+                         "the module's class was not attached under its own name")
+        quiet = self._route({"enable": True, "gtao.enable": False,
+                             "contact.enable": False, "dfao.enable": False})
+        self.assertFalse(quiet["hiz"].in_route)
+        self.assertEqual(quiet["hiz"].reason, "off: nothing marches the depth buffer")
+
+    def test_an_absent_dev4_slot_is_reported_not_invented(self):
+        """With no ``hiz.py`` in the tree the slot stays empty and the plan calls it absent."""
+        original = stages_module.stage_module
+        stages_module.stage_module = _Door(**_landed_modules())
+        self.addCleanup(setattr, stages_module, "stage_module", original)
+        table = build_stages(object())
+        pipeline = AdvRenderPipeline(object())
+        self.addCleanup(pipeline.dispose)
+        pipeline.set_stages(dict(table))
+        records = dict((r.name, r) for r in pipeline.plan(ArpFrameContext(
+            state={"enable": True, "gtao.enable": True}, width=32, height=32)))
+        self.assertIsNone(records["hiz"].stage,
+                          "hiz must stay unregistered until dev4 lands, not be invented")
+        self.assertEqual(records["hiz"].reason, "no stage registered")
+        self.assertFalse(records["hiz"].in_route)
+        self.assertNotIn("hiz", table)
+
+
+# -- a real frame -------------------------------------------------------
+
+#: One thread per texel of the visibility buffer, one atomic add per texel the raster wrote.
+#: Exists because that buffer cannot be copied out (SPEC 5.1 gives it attachment and sampling
+#: only) while sampling the very same texture from a compute shader is perfectly legal.
+_PROBE_WGSL = """
+struct ArpProbeCounter {
+    value: atomic<u32>,
+};
+
+@group(0) @binding(0) var<storage, read_write> counter: ArpProbeCounter;
+@group(0) @binding(1) var ids: texture_2d<u32>;
+
+@compute @workgroup_size(8, 8, 1)
+fn count_ids(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let size = textureDimensions(ids);
+    if (gid.x >= size.x || gid.y >= size.y) {
+        return;
+    }
+    let texel = textureLoad(ids, vec2<i32>(i32(gid.x), i32(gid.y)), 0);
+    if (texel.w != 0u) {
+        atomicAdd(&counter.value, 1u);
+    }
+}
+"""
+
+
+@unittest.skipUnless(FULL, "draws a real offscreen ARP frame; the default tier is CPU only")
+class RealFrameTest(unittest.TestCase):
+    """The assembly inside a renderer: does an ARP frame actually encode passes."""
+
+    WIDTH = 64
+    HEIGHT = 48
+    #: The slots this tree can fill end to end: the visibility raster, and the post chain
+    #: whose shader only needs ``common``. Everything below is landed code and landed WGSL.
+    LANDED_ROUTE = ("visibility", "composite", "tonemap")
+    #: The slots whose stage objects are registered and whose shader chain is not: shading
+    #: wants dev4's ``arp_lib_shadow.wgsl`` and the AO lanes want ``arp_lib_hiz.wgsl``. They
+    #: are asserted as reported failures rather than as route entries, because that is the
+    #: contract the assembly owes either way, and it holds when dev4 lands too.
+    BLOCKED_SLOTS = ("shading", "dfao", "gtao", "contact")
+
+    def setUp(self):
+        from atreeviewer.render import _fake, camera_util, device as device_util
+        from atreeviewer.render.geometry import RenderItem
+        from atreeviewer.render.renderer import ViewerRenderer
+        self._fake = _fake
+        self._camera_util = camera_util
+        self._RenderItem = RenderItem
+        self._ViewerRenderer = ViewerRenderer
+        try:
+            _adapter, device, _queue = device_util.get_device()
+        except Exception as exc:  # pragma: no cover - environment dependent
+            self.skipTest("no wgpu device: %s" % exc)
+        self.device = device
+
+    def _renderer(self):
+        renderer = self._ViewerRenderer(self.device, "rgba8unorm", self.WIDTH,
+                                        self.HEIGHT)
+        self.addCleanup(renderer.dispose)
+        geometry = self._fake.cube_geometry(representation_index=11, half=0.7)
+        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        camera = self._camera_util.fit_view(geometry.bounds,
+                                           float(self.WIDTH) / float(self.HEIGHT))
+        renderer.set_camera(*camera[:3])
+        # A table before the items: ``_rebuild_draws`` drops every element range whose
+        # material group is missing (contract 9.5), so a scene without one reaches the frame
+        # as an empty draw list, and an empty draw list makes the visibility pass a clear.
+        renderer.set_materials(self._fake.material_table(count=1))
+        entry = renderer.geometry_cache.upload(geometry, ident)
+        renderer.set_items([self._RenderItem(geo=entry, node=1, representation_index=11)])
+        self.assertEqual(len(renderer._draws), 1, "the test scene reached no draw")
+        return renderer
+
+    def _frame(self, params):
+        """One real ARP frame through the seam, plus the report it left behind."""
+        renderer = self._renderer()
+        renderer.set_arp_params(dict(params))
+        renderer.set_arp_enabled(True)
+        renderer.render()
+        section = renderer.stats()["arp"]
+        self.assertTrue(section["active"],
+                        "the arp frame was refused: %s" % section["reason"])
+        return renderer, list(renderer._arp.route), renderer._arp.arp_stats()
+
+    def _occupied_texels(self, renderer):
+        """How many texels of the visibility buffer hold an id.
+
+        ``ArpTargetPool`` allocates that texture ``RENDER_ATTACHMENT | TEXTURE_BINDING``
+        (SPEC 5.1) -- the shape the raster needs and the shape a copy refuses -- so the
+        count comes from a compute pass that samples it instead: one thread per texel, one
+        atomic add per non empty texel. The fragment writes ``vec4u(draw, primitive, node,
+        1u)`` over a clear to zero, so the fourth channel is the "this texel was written"
+        bit, which is also what ``tests/test_advrender_visibility.py`` counts sky on.
+        """
+        targets = renderer._arp.targets
+        self.assertIsNotNone(targets, "the pipeline never allocated its targets")
+        self.assertIsNotNone(targets.visibility, "there is no visibility target to read")
+        device = self.device
+        module = device.create_shader_module(label="arp-stage-probe", code=_PROBE_WGSL)
+        layout = device.create_bind_group_layout(label="arp-stage-probe-layout", entries=[
+            {"binding": 0, "visibility": int(wgpu.ShaderStage.COMPUTE),
+             "buffer": {"type": "storage", "has_dynamic_offset": False}},
+            {"binding": 1, "visibility": int(wgpu.ShaderStage.COMPUTE),
+             "texture": {"sample_type": "uint", "view_dimension": "2d",
+                         "multisampled": False}},
+        ])
+        probe = device.create_compute_pipeline(
+            label="arp-stage-probe",
+            layout=device.create_pipeline_layout(
+                label="arp-stage-probe-pipeline", bind_group_layouts=[layout]),
+            compute={"module": module, "entry_point": "count_ids"})
+        counter = device.create_buffer(
+            label="arp-stage-probe-counter", size=4,
+            usage=int(wgpu.BufferUsage.STORAGE) | int(wgpu.BufferUsage.COPY_DST)
+            | int(wgpu.BufferUsage.COPY_SRC))
+        readback = device.create_buffer(
+            label="arp-stage-probe-readback", size=4,
+            usage=int(wgpu.BufferUsage.COPY_DST) | int(wgpu.BufferUsage.MAP_READ))
+        group = device.create_bind_group(
+            label="arp-stage-probe-group", layout=layout,
+            entries=[{"binding": 0, "resource": counter},
+                     {"binding": 1, "resource": targets.visibility_view}])
+        device.queue.write_buffer(counter, 0, bytes(4))
+        encoder = device.create_command_encoder(label="arp-stage-probe-encoder")
+        compute = encoder.begin_compute_pass(label="arp-stage-probe-pass")
+        compute.set_pipeline(probe)
+        compute.set_bind_group(0, group)
+        compute.dispatch_workgroups(-(-self.WIDTH // 8), -(-self.HEIGHT // 8), 1)
+        compute.end()
+        encoder.copy_buffer_to_buffer(counter, 0, readback, 0, 4)
+        device.queue.submit([encoder.finish()])
+        try:
+            readback.map_sync(wgpu.MapMode.READ)
+            raw = bytes(readback.read_mapped()[:4])
+        finally:
+            for release in (readback.unmap, counter.destroy, readback.destroy):
+                try:
+                    release()
+                except Exception:
+                    pass
+        return int(np.frombuffer(raw, dtype=np.uint32)[0])
+
+    def test_the_registered_slots_encode_into_one_frame(self):
+        """The point of the assembly: with ARP on, a frame encodes real passes."""
+        renderer, route, stats = self._frame({
+            "enable": True, "gtao.enable": True, "contact.enable": True,
+            "dfao.enable": True, "taa.enable": False, "shadow.enable": False,
+            "ground.enable": False})
+        notes = stats["notes"]
+        for slot in self.LANDED_ROUTE + ("smaa",):
+            self.assertIn(slot, route, "route %s left %s out: %s" % (route, slot, notes))
+        self.assertNotIn("taa", route, "taa.enable is false and the route ignored it")
+        self.assertNotIn("shadow", route, "shadow.enable is false and the route ignored it")
+        # The once per frame guard on a device rather than in a stand-in: the post group is
+        # one object behind four slots, and it drew its chain once for the frame.
+        stages = stats["stages"]
+        self.assertEqual(stages["tonemap"]["shared"]["group"],
+                         ["composite", "taa", "smaa", "tonemap"], stages["tonemap"])
+        for slot in ("composite", "taa", "smaa", "tonemap"):
+            self.assertEqual(stages[slot]["frames"], 1,
+                             "the shared post chain reported %s for a one frame session"
+                             % stages[slot]["frames"])
+        self.assertEqual(len(set(stages[slot]["shared"]["inner"] for slot in
+                                 ("composite", "taa", "smaa", "tonemap"))), 1,
+                         "the post slots were not driven by one object")
+        # SPEC 6.2: a pass that cannot build is a note, never a lost frame. The AO lanes and
+        # the shading pass want dev4's arp_lib_hiz / arp_lib_shadow include bodies, which are
+        # not in this tree, so they may be the passes that fail here. What is required of the
+        # assembly is that each one says so instead of taking the frame with it.
+        for slot in self.BLOCKED_SLOTS:
+            if slot in route:
+                continue
+            self.assertTrue(stats["passes"][slot]["failures"] or
+                            any(slot in note for note in notes),
+                            "%s left the route without a note: %s" % (slot, notes))
+        print("DBG vis", stats["stages"]["visibility"]["members"])
+        print("DBG live", renderer._arp.targets, renderer._arp.targets.visibility)
+        occupied = self._occupied_texels(renderer)
+        print("DBG occupied", occupied)
+        self.assertGreater(occupied, 0, "the visibility target is empty: %s" % notes)
+        self.assertLess(occupied, self.WIDTH * self.HEIGHT,
+                        "every texel holds an id, so nothing was rasterised against a sky")
+        # Job 2's other half: what the assembly could not register reaches the note lane.
+        lane = renderer.fidelity_notes()["arp"]
+        self.assertTrue(any("shadow" in note for note in lane), lane)
+
+    def test_the_aa_switch_moves_the_route_without_losing_the_frame(self):
+        """SPEC 5.4's "off means off", through the assembly rather than around it."""
+        _renderer, route, stats = self._frame({
+            "enable": True, "gtao.enable": False, "contact.enable": False,
+            "dfao.enable": False, "taa.enable": True, "shadow.enable": False,
+            "ground.enable": False})
+        for slot in ("visibility", "tonemap", "taa"):
+            self.assertIn(slot, route, "route %s, notes %s" % (route, stats["notes"]))
+        self.assertNotIn("smaa", route, "smaa runs only when taa does not")
+        for slot in ("dfao", "gtao", "contact", "composite"):
+            self.assertNotIn(slot, route, "a switch that was off reached the route")
+        self.assertTrue(stats["passes"]["visibility"]["encoded"], stats["passes"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

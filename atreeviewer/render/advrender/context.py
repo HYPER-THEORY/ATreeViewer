@@ -315,6 +315,11 @@ class ArpFrameContext:
     target_format: str = ""
     color_view: Any = None
     color_texture: Any = None
+    #: ``renderer._frame_group``, handed over by the seam. ``arp_shade.wgsl`` reads the
+    #: shipped ``FrameUniform`` at group 1, so the shading pass refuses a frame whose
+    #: context cannot name the bind group the picture was built from (SPEC 4) rather than
+    #: shading against whatever the last pass happened to leave bound.
+    frame_group: Any = None
     slot: str = ""
     produced: Tuple[str, ...] = ()
     reset_history: bool = False

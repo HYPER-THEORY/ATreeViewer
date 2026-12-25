@@ -767,6 +767,27 @@ class PlanTableTest(unittest.TestCase):
         self.assertEqual(sources.plan(draws, None).counts["ground"], expected)
         self.assertEqual(sources.plan(draws, "not a mapping").counts["ground"], expected)
 
+    def test_the_material_group_travels_from_the_draw_to_the_record(self):
+        """The shading pass binds group 2 per row, and the draw is the only owner of it.
+
+        ``arp_shade.wgsl`` reads ``record.material_group`` (SPEC 6.5). A record that loses it
+        is skipped, and a frame in which every record is skipped still reports eight encoded
+        passes while painting nothing -- so the pointer is pinned here, and pinned as the same
+        object rather than an equal-looking one. The ground row owns no material: it is the
+        analytic plane, and the shading pass binds its neutral group for it.
+        """
+        draws = [_Draw(_Geo()), _Draw(_Geo(representation_index=1), material_index=1)]
+        merged = sources.plan(draws)
+        self.assertEqual(len(merged.records), len(draws))
+        for position, record in enumerate(merged.records):
+            self.assertIs(record.material_group, draws[position].material_group,
+                          "row %d lost the material its draw was built with" % position)
+        self.assertEqual(len(record.as_words()), DRAW_WORDS,
+                         "a GPU handle entered the table buffer")
+        ground = sources.plan(draws, {"ground.enable": True})
+        self.assertIsNone(ground.records[-1].material_group,
+                          "the analytic ground plane claimed a material")
+
     def test_world_box_prefers_the_hull_and_applies_the_model(self):
         """``box_bounds`` is what a brick draw actually paints; ``model`` moves it to world."""
         geo = _Geo()

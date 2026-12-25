@@ -754,6 +754,10 @@ class ViewerRenderer:
         #: ``sources.ArpSourceCache`` for the merged draw set. ARP owns this one: the
         #: shipped ``GeometryCache`` is a different object with a different contract.
         self._arp_source_cache: Any = None
+        #: Why a pass slot has no stage, one ASCII line per group. The pipeline reports the
+        #: absence; this is the assembly's reason for it, which is the difference between a
+        #: gap somebody else still owes and a bug in the seam.
+        self._arp_stage_notes: List[str] = []
         #: Notes about the ARP frame now in the target, the ``arp`` note lane.
         self._arp_frame_notes: List[str] = []
         #: Frames drawn by the ARP path, and the CPU milliseconds of the last one.
@@ -2989,16 +2993,58 @@ class ViewerRenderer:
         self._arp_source_cache = factory() if callable(factory) else None
         self._arp = pipeline
         self._arp_history_frames = 0
+        self._register_arp_stages(pipeline)
         return pipeline
 
-    def _release_arp_sources(self) -> None:
-        """Drop ARP's staged buffers, including on the frame that struck."""
-        cache = self._arp_source_cache
-        self._arp_source_cache = None
-        if cache is None:
+    def _register_arp_stages(self, pipeline: Any) -> None:
+        """Hand ``advrender/stages.py``'s table to the pipeline, or say why there is none.
+
+        Without a table every one of the eleven slots answers ``"no stage registered"``, and a
+        frame that encodes nothing while reporting every pass as "available" is the worst
+        picture this side pipeline can produce. The module is imported here rather than at
+        module scope for the same reason the parameter table is: a tree without that file must
+        still import the renderer. A group that cannot build costs one note and not the frame,
+        which is SPEC 6.2's rule about one failing pass applied to the assembly itself.
+        """
+        try:
+            stages_module = __import__(
+                "atreeviewer.render.advrender.stages", fromlist=["x"])
+            table = stages_module.build_stages(
+                self._device, getattr(self._device, "adapter", None))
+        except Exception as exc:
+            self._arp_stage_notes = [
+                "arp stage assembly is unavailable (%s)" % sanitize(str(exc))]
             return
-        door = getattr(cache, "dispose", None)
-        if callable(door):
+        notes = list(table.notes())
+        try:
+            pipeline.set_stages(dict(table))
+        except Exception as exc:
+            # Whatever the pipeline took stays its business to dispose; unwinding the rest
+            # here would kill stages that are already registered against it.
+            self._arp_stage_notes = notes + [
+                "the arp pipeline refused the stage table (%s)" % sanitize(str(exc))]
+            return
+        self._arp_stage_notes = notes
+
+    def _release_arp_objects(self) -> None:
+        """Dispose the pipeline, then the draw cache the seam owns beside it.
+
+        Reached by teardown and by the one strike path in ``_render_arp``, which used to drop
+        the pipeline without disposing it: the stage objects it had been handed, and the merged
+        draw buffers, then lived until the renderer itself went away. Every door is best effort,
+        and reaching one twice is allowed -- the landed stages document their teardown as
+        idempotent, and the pipeline disposes each stage object once.
+        """
+        pipeline = self._arp
+        cache = self._arp_source_cache
+        self._arp = None
+        self._arp_modules = {}
+        self._arp_source_cache = None
+        self._arp_stage_notes = []
+        for owner in (pipeline, cache):
+            door = getattr(owner, "dispose", None)
+            if not callable(door):
+                continue
             try:
                 door()
             except Exception:
@@ -3058,7 +3104,11 @@ class ViewerRenderer:
             if box is not None:
                 boxes.append(box)
         if boxes:
-            stack = np.asarray(boxes, np.float32)
+            # ``world_aabb`` answers ``(2, 3)`` per draw, so the stack is ``(N, 2, 3)`` and the
+            # corner axis has to be flattened as well as reduced. ``min(axis=0)`` alone keeps
+            # the two corners apart and hands back one row per corner, which is neither an
+            # AABB corner nor a scalar.
+            stack = np.asarray(boxes, np.float32).reshape(-1, 3)
             aabb = (tuple(float(v) for v in stack.min(axis=0)),
                     tuple(float(v) for v in stack.max(axis=0)))
             center = (np.asarray(aabb[0], np.float32)
@@ -3115,15 +3165,32 @@ class ViewerRenderer:
         # 2 by lane 3, so the radius goes in here and the texel size divides the span out.
         texel_world = (2.0 * half) / float(resolution)
         normal_texels = float(state["shadow.normal_bias"]) * radius / texel_world
-        fields = {
-            "camera": camera_block,
-            "params": abi.pack_params(state),
-            "shadow": abi.pack_shadow(
+        # ``ArpShadow`` is a claim about a map: it says where the light's depth lives. With
+        # nothing registered in the shadow slot no pass writes that depth, and an untouched
+        # depth texture reads as "closer than everything", so every receiver comes back
+        # occluded and the frame goes black with zero failing passes. The library's answer
+        # for a transform nobody packed is full light (the ``clip.w`` guard in
+        # ``arp_shadow_visibility``), and ``None`` here is what makes the shading pass pack
+        # that transform; it also earns the note "frame context carries no shadow block,
+        # shaded with none" (SPEC 5 step 1, contract 10.71's "null not zero").
+        shadow_block = None
+        stage_door = getattr(self._arp, "stage", None)
+        if callable(stage_door):
+            try:
+                shadow_block = None if stage_door("shadow") is None else "asked"
+            except Exception:  # noqa: BLE001
+                shadow_block = None
+        if shadow_block is not None:
+            shadow_block = abi.pack_shadow(
                 ids.ortho_light_view_proj(
                     light_dir, (0.0, 0.0, 0.0), half, 0.1,
                     max(radius * 8.0, 10.0)),
                 resolution, (radius, radius * extent),
-                (0.0, float(state["shadow.bias"]), normal_texels, texel_world)),
+                (0.0, float(state["shadow.bias"]), normal_texels, texel_world))
+        fields = {
+            "camera": camera_block,
+            "params": abi.pack_params(state),
+            "shadow": shadow_block,
             "hiz": abi.pack_hiz(int(width), int(height), mip_count),
             "state": state,
             "draws": draws,
@@ -3136,6 +3203,7 @@ class ViewerRenderer:
             "srgb_target": int(self._srgb_target),
             "target_format": str(self._sample_format),
             "color_view": view,
+            "frame_group": self._frame_group,
             "width": int(width),
             "height": int(height),
         }
@@ -3177,6 +3245,13 @@ class ViewerRenderer:
                         notes.append(line)
             except Exception as exc:
                 notes.append("arp stage notes were unavailable (%s)" % sanitize(str(exc)))
+        # After the pipeline's own notes: a slot the pipeline reports as having no stage says
+        # nothing about why, and only the assembly knows that. Read through ``getattr`` so a
+        # seam object carrying only the shipped defaults can still be asked.
+        for text in getattr(self, "_arp_stage_notes", ()) or ():
+            line = sanitize(str(text))
+            if line and line not in notes:
+                notes.append(line)
         return notes
 
     def _render_arp(self, view: Any, width: int, height: int) -> float:
@@ -3212,7 +3287,7 @@ class ViewerRenderer:
             # re-enters, finds no pipeline and draws the frame the shipped way.
             self._arp = None
             self._arp_modules = {}
-            self._release_arp_sources()
+            self._release_arp_objects()
             self._arp_failed = True
             self._arp_error = "arp frame failed (%s)" % detail
             self._note("arp is unavailable: " + self._arp_error)
@@ -3335,18 +3410,7 @@ class ViewerRenderer:
 
     def _dispose_arp(self) -> None:
         """Release the side pipeline. Never reached by a session that never enabled it."""
-        pipeline = self._arp
-        self._arp = None
-        self._arp_modules = {}
-        self._release_arp_sources()
-        if pipeline is None:
-            return
-        door = getattr(pipeline, "dispose", None)
-        if callable(door):
-            try:
-                door()
-            except Exception:
-                pass
+        self._release_arp_objects()
 
     def _render(self, view: Any, width: int, height: int) -> float:
         if self._disposed:

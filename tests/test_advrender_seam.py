@@ -542,5 +542,96 @@ class ArpNoteLaneTest(unittest.TestCase):
         self.assertIn("shipped path", notes[0])
 
 
+class ArpShadowBlockTest(unittest.TestCase):
+    """A shadow block is a claim that a depth map exists; nothing else makes it true.
+
+    ``arp_shadow_visibility`` multiplies straight into the direct light, and a block that
+    points at a depth texture no pass ever wrote answers "everything is between the light
+    and this surface". Measured on the frame probe: eight passes encode, none fails, and the
+    picture is black with only the ambient term left. Contract 10.71's "null not zero" makes
+    the honest answer the absent one -- withhold the block, and the shading pass says so in a
+    note instead of darkening the scene (SPEC 5 step 1).
+    """
+
+    def _seam(self, stage):
+        from atreeviewer.render.advrender import abi as arp_abi
+        from atreeviewer.render.advrender import ids as arp_ids
+        from atreeviewer.render.advrender import context as arp_context
+
+        class _Pipeline(object):
+            def __init__(self, stage):
+                self._stage = stage
+                self.asked = []
+
+            def stage(self, name):
+                self.asked.append(name)
+                return self._stage if name == "shadow" else None
+
+        pipeline = _Pipeline(stage)
+        seam = _Seam(
+            _arp=pipeline,
+            _arp_modules={
+                "abi": arp_abi, "ids": arp_ids, "params": arp_params,
+                "context": arp_context, "sources_build": lambda *a, **k: None,
+            },
+            _camera={"view": numpy.eye(4, dtype=numpy.float32),
+                     "proj": numpy.diag(numpy.array([0.8, 1.4, -1.0, -1.0],
+                                                    dtype=numpy.float32)),
+                     "eye": numpy.array([1.0, 2.0, 3.0], dtype=numpy.float32)},
+            _draws=[], _device=None, _frames=4, _arp_state=None,
+            _arp_source_cache=None, _scene_revision=1, _arp_camera_revision=1,
+            _arp_camera_stamp=None, _arp_prev_matrix=None, _arp_bounds_key=None,
+            _arp_bounds_value=None, _draw_signature_value=(), _srgb_target=0,
+            _sample_format="rgba8unorm", _frame_group=None,
+        )
+        seam._arp_prev_view_proj = lambda camera: None
+        # The seam stand-in is not a renderer, so the two collaborators ``_arp_context``
+        # reaches for through ``self`` are bound by hand. Both are the production methods.
+        seam._arp_camera_block = (
+            lambda *a: ViewerRenderer._arp_camera_block(seam, *a))
+        seam._arp_scene_bounds = lambda: ViewerRenderer._arp_scene_bounds(seam)
+        return seam
+
+    def test_no_shadow_stage_hands_over_no_block(self):
+        seam = self._seam(None)
+        context = ViewerRenderer._arp_context(seam, None, 64, 48)
+        self.assertIsNone(context.shadow,
+                          "a frame with no shadow pass carried a shadow transform anyway")
+        self.assertIn("shadow", seam._arp.asked)
+        self.assertIsNotNone(context.params, "the params block went missing with it")
+        self.assertIsNotNone(context.hiz, "the hiz block is a shape, not a map, and stays")
+
+    def test_a_registered_shadow_stage_gets_its_block(self):
+        seam = self._seam(object())
+        context = ViewerRenderer._arp_context(seam, None, 64, 48)
+        packed = seam._arp_modules["abi"].pack_shadow(
+            seam._arp_modules["ids"].ortho_light_view_proj(
+                (0.466, 0.744, 0.478), (0.0, 0.0, 0.0), 1.2, 0.1, 10.0),
+            int(arp_params.default("shadow.resolution")), (1.0, 1.2), (0.0, 0.0, 0.0, 0.0))
+        block = bytes(context.shadow)
+        self.assertEqual(len(packed), len(block),
+                         "the block a shadow pass would fill is not the block the packer writes")
+        self.assertTrue(any(block), "a registered pass was handed the all zero transform")
+
+    def test_a_pipeline_that_cannot_answer_keeps_the_frame(self):
+        """``stage`` may be missing on a stand-in; the refusal is a withheld block, not a crash."""
+        seam = self._seam(None)
+        seam._arp = object()
+        context = ViewerRenderer._arp_context(seam, None, 64, 48)
+        self.assertIsNone(context.shadow)
+
+    def test_the_context_names_the_frame_group_the_shading_pass_binds(self):
+        """``arp_shade.wgsl`` reads the shipped ``FrameUniform`` at group 1 (SPEC 4).
+
+        The stage raises rather than shade against whatever was last bound, so the field has
+        to be declared and carried; this is the seam half of that handshake.
+        """
+        seam = self._seam(None)
+        marker = object()
+        seam._frame_group = marker
+        context = ViewerRenderer._arp_context(seam, None, 64, 48)
+        self.assertIs(marker, context.frame_group)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

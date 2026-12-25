@@ -319,8 +319,15 @@ class ArpDrawRecord:
     #: absent. Only :meth:`ArpDrawSet.screen_rect` reads it.
     world_box: Any = field(default=None, repr=False, compare=False)
     #: Index of the source record in the list :func:`build` was handed, so a note points at
-    #: the draw the renderer made rather than at the row ARP produced.
+    #: the row ARP produced rather than at the draw the renderer made.
     source_position: int = -1
+    #: The shipped material bind group of that draw, borrowed, not owned. ``arp_shade.wgsl``
+    #: binds group 2 per record (SPEC 6.5), and the only honest source for it is the group
+    #: ``renderer._rebuild_draws`` built from the current table. :meth:`ArpDrawSet.dispose`
+    #: never touches it; :attr:`ArpDrawSet.pinned` keeps the ``_Draw`` that owns it alive for
+    #: as long as this record can be bound, which is what stops a submitted frame naming a
+    #: destroyed bind group.
+    material_group: Any = field(default=None, repr=False, compare=False)
 
     def as_words(self) -> Tuple[int, ...]:
         """The record as the sixteen uint32 lanes the table buffer holds."""
@@ -832,6 +839,7 @@ def plan(draws: Optional[Sequence[Any]], state: Any = None) -> _Plan:
             color_a_data=_u32(_lane(words, "color_a_data")),
             world_box=_world_box(draw),
             source_position=position,
+            material_group=getattr(draw, "material_group", None),
         ))
         counts["draws"] += 1
         counts["voxel" if voxel else "mesh"] += 1

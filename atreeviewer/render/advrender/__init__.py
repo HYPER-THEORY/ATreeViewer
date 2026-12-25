@@ -43,6 +43,7 @@ __all__ = [
     "post",
     "raster",
     "sources",
+    "stages",
 ]
 
 #: ARP ABI version. Bumped when a lane in ``shaders/arp_abi.wgsl`` moves, so a
