@@ -29,6 +29,11 @@ Four promises come out of that deal, and none of them needs a GPU:
 * Teardown joins the builder it started, because a thread left inside the driver while the
   interpreter unwinds is how a clean exit turns into 139 (CONTRACT.md section 9.2).
 
+A fifth promise lives in ``ViewportTab._pump_arp_convergence`` and is pinned by
+``TestArpConvergencePump`` below: an accumulating side pipeline is allowed to keep the
+frame pump alive for its history -- up to a cap, after which the ordinary idle halt stands
+again -- and a frame source that reports nothing keeps the pump exactly as it was.
+
 The suite runs against the ``stub_renderer`` session and against hand-made reports, so it
 stays inside the ui slice of the CONTRACT.md 10.8 budget: no child process, no device, no
 asset.
@@ -36,6 +41,7 @@ asset.
 
 from __future__ import annotations
 
+import ast
 import inspect
 import json
 import os
@@ -679,6 +685,193 @@ class TestViewportWarmupGate(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # 4. the launch
 # ---------------------------------------------------------------------------
+
+class _FramesOwed(object):
+    """A frame source that reports an ARP accumulation still filling.
+
+    Only the door the tab asks is modelled here; ``render`` and ``resize`` exist so the
+    same object can be mounted as the tab's renderer without a second stand-in.
+    """
+
+    def __init__(self, wanted=3, raises=False):
+        self.wanted = wanted
+        self.raises = raises
+        self.reads = 0
+
+    def convergence_frames_needed(self) -> int:
+        self.reads += 1
+        if self.raises:
+            raise RuntimeError("no accumulation to report")
+        return self.wanted
+
+    def render(self, *args, **kwargs) -> dict:
+        return {"cpu_ms": 0.0}
+
+    def resize(self, *args, **kwargs) -> None:
+        pass
+
+    def dispose(self) -> None:
+        pass
+
+
+class TestArpConvergencePump(unittest.TestCase):
+    """SPEC 7.2's half of the idle-halt deal: an accumulation gets its frames, then stops.
+
+    ``_pump_arp_convergence`` runs at the end of every frame that drew and decides whether
+    to re-arm the tab. Three things are worth pinning, none of which needs a device: the
+    counters a run leaves behind, the cap that hands the frame back to the ordinary idle
+    halt so a pipeline that never converges cannot keep a window spinning forever, and the
+    rule that a frame source which does not answer is treated as owing nothing -- which is
+    what keeps an ARP-off session behaving exactly as it did before the door existed.
+    """
+
+    def setUp(self) -> None:
+        _app()
+        self.tabs: list = []
+
+    def tearDown(self) -> None:
+        for tab in self.tabs:
+            try:
+                tab.dispose()
+            except Exception:  # pragma: no cover - teardown may not fail a case
+                pass
+        _pump(2)
+        for tab in self.tabs:
+            _destroy(tab)
+        self.tabs = []
+
+    def _tab(self, renderer=None) -> ViewportTab:
+        """A mounted, visible viewport whose timer will never fire on its own."""
+        tab = ViewportTab()
+        self.tabs.append(tab)
+        tab.set_pump_interval_ms(60000.0)
+        if renderer is not None:
+            tab.set_renderer(renderer)
+        tab.resize(320, 240)
+        tab.attach_canvas(QWidget())
+        tab.show()
+        _pump(2)
+        tab.set_pump_interval_ms(60000.0)
+        return tab
+
+    def test_a_frame_source_that_ows_frames_re_arms_the_ask(self):
+        tab = self._tab(renderer=_FramesOwed(wanted=3))
+        tab._needs_render = False
+        tab._pump.stop_pump()
+        tab._pump_arp_convergence()
+        state = tab.arp_convergence_state()
+        self.assertTrue(state["pending"], state)
+        self.assertEqual(1, state["frames"], state)
+        self.assertEqual(0, state["stops"], state)
+        self.assertTrue(tab._needs_render,
+                        "the pump recorded the debt but never re-armed the request")
+        self.assertTrue(tab._pump.isActive(),
+                        "the request stands but nothing is going to collect it")
+
+    def test_the_first_holder_with_a_door_decides(self):
+        """The tab's own renderer is asked before the controller's, and the walk stops."""
+        direct = _FramesOwed(wanted=1)
+        owned = _FramesOwed(wanted=7)
+        tab = self._tab(renderer=direct)
+        tab._facade = owned
+
+        class _Facade(object):
+            def convergence_frames_needed(self_inner) -> int:
+                owned.reads += 1
+                return 7
+
+        tab._facade = _Facade()
+        self.assertEqual(1, tab._arp_frames_wanted(),
+                         "the holder order does not match the documented walk")
+        self.assertEqual(0, owned.reads, "a holder behind the answer was still asked")
+
+    def test_a_filled_history_closes_the_run_with_a_sentence(self):
+        source = _FramesOwed(wanted=4)
+        tab = self._tab(renderer=source)
+        for _ in range(2):
+            tab._pump_arp_convergence()
+        self.assertEqual(2, tab.arp_convergence_state()["frames"],
+                         tab.arp_convergence_state())
+        source.wanted = 0
+        tab._pump_arp_convergence()
+        state = tab.arp_convergence_state()
+        self.assertFalse(state["pending"], state)
+        self.assertIn("arp history filled after 2 kept-alive frames", state["note"], state)
+        self.assertEqual(0, state["frames"], "the run counter outlived the run")
+
+    def test_the_ask_cap_hands_the_frame_back_to_the_idle_halt(self):
+        """A pipeline that never converges must not keep a window asking forever."""
+        tab = self._tab(renderer=_FramesOwed(wanted=5))
+        for _ in range(viewport_tab_module.ARP_CONVERGENCE_ASKS + 4):
+            tab._pump_arp_convergence()
+        state = tab.arp_convergence_state()
+        self.assertEqual(viewport_tab_module.ARP_CONVERGENCE_ASKS, state["frames"], state)
+        self.assertEqual(state["limit"], state["frames"], state)
+        self.assertEqual(1, state["stops"], state)
+        self.assertFalse(state["pending"], state)
+        self.assertIn("idle halt stands", state["note"], state)
+
+    def test_a_source_without_the_door_owes_nothing_and_says_nothing(self):
+        """The ARP-off shape: no door, no counters, no note, no extra ask."""
+        tab = self._tab(renderer=_Injected())
+        before = tab.frame_requests()
+        tab._needs_render = False
+        self.assertEqual(0, tab._arp_frames_wanted())
+        tab._pump_arp_convergence()
+        self.assertFalse(tab._needs_render,
+                         "an unanswered door still re-armed the tab")
+        self.assertEqual(
+            {"pending": False, "frames": 0, "stops": 0,
+             "limit": viewport_tab_module.ARP_CONVERGENCE_ASKS, "note": ""},
+            tab.arp_convergence_state())
+        self.assertEqual(before, tab.frame_requests(),
+                         "a frame source that never answered was kept alive anyway")
+
+    def test_a_door_that_raises_or_answers_nonsense_owes_nothing(self):
+        for source in (_FramesOwed(raises=True), _FramesOwed(wanted=-3),
+                       _FramesOwed(wanted="three"), _FramesOwed(wanted=None)):
+            tab = self._tab(renderer=source)
+            try:
+                self.assertEqual(0, tab._arp_frames_wanted(), source.wanted)
+                tab._pump_arp_convergence()
+            finally:
+                tab.dispose()
+                _pump(1)
+                _destroy(tab)
+                self.tabs.remove(tab)
+        self.assertEqual([], self.tabs, "a case leaked its viewport")
+
+    def test_the_state_is_json_safe_and_the_note_is_one_ascii_line(self):
+        tab = self._tab(renderer=_FramesOwed(wanted=9))
+        for _ in range(viewport_tab_module.ARP_CONVERGENCE_ASKS + 1):
+            tab._pump_arp_convergence()
+        state = tab.arp_convergence_state()
+        self.assertEqual({"pending", "frames", "stops", "limit", "note"}, set(state))
+        json.dumps(state)
+        self.assertTrue(state["note"].isascii(), state["note"])
+        self.assertNotIn("\n", state["note"], state["note"])
+
+    def test_the_pump_is_read_once_per_drawn_frame_and_nowhere_else(self):
+        """The call site is the promise; a second one would double-count every frame.
+
+        Read out of the source with ``ast`` rather than by monkeypatching a tick, because
+        no case in this file can draw a real frame without a device.
+        """
+        with open(viewport_tab_module.__file__, "r", encoding="utf-8") as handle:
+            tree = ast.parse(handle.read(), filename=viewport_tab_module.__file__)
+        sites = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.FunctionDef):
+                continue
+            for call in ast.walk(node):
+                if isinstance(call, ast.Call):
+                    name = getattr(call.func, "attr", None) or getattr(
+                        call.func, "id", None)
+                    if name == "_pump_arp_convergence":
+                        sites.append(node.name)
+        self.assertEqual(["_apply_frame"], sites,
+                         "the pump is not read at the end of a drawn frame")
+
 
 class TestLaunchWarmup(unittest.TestCase):
     """:mod:`atreeviewer.app` decides who waits, and only for a launch a person watches."""
