@@ -66,10 +66,12 @@ struct ArpVisibilityVarying {
 @group(3) @binding(1) var<storage, read> arp_indices: array<u32>;
 @group(3) @binding(2) var<storage, read> arp_vertices: array<vec4<f32>>;
 
-// One DrawParams record is 32 vec4 lanes (geometry.DRAW_PARAMS_SIZE), and the object
-// -> world matrix occupies the first four of them, column first, exactly as
-// geometry.pack_draw_params uploads it and exactly as common.wgsl's DrawParams reads it.
-const ARP_PARAM_VEC4S: u32 = 32u;
+// One DrawParams record is eight vec4 words: geometry.DRAW_PARAMS_SIZE is 128 BYTES and
+// common.wgsl's DrawParams fills all 32 of its float lanes, so the stride is the byte
+// size over four, not the lane count. With the lane count here every range after the
+// first reads its matrix from past the end of the stream, gets zeros, and collapses the
+// whole range onto the origin: no area, no coverage, and no error to say so.
+const ARP_PARAM_VEC4S: u32 = 8u;
 // One vertex record is eight vec4 lanes (geometry.VERTEX_STRIDE).
 const ARP_VERTEX_VEC4S: u32 = 8u;
 

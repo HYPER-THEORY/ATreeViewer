@@ -828,6 +828,26 @@ class ArpRasterSourceTest(unittest.TestCase):
             self.assertEqual(int(match.group(1)), value, "%s disagrees with raster.py" % name)
         self.assertEqual(raster_module.ARP_GROUND_ID, arp_params.GROUND_PLANE_ID)
 
+    def test_stream_strides_are_words_not_lanes(self):
+        """``arp_mesh.wgsl`` steps the merged streams by bytes/16, not by lane count.
+
+        Both strides are the same number today, which is how the mistake survived: a
+        stride written as the 32 float lanes of one DrawParams record lands past the end
+        of the stream for every row but row 0, and a range whose matrix reads as zeros
+        collapses onto the origin and rasterises nothing at all.
+        """
+        text = _source("arp_mesh.wgsl")
+        expected = {
+            "ARP_PARAM_VEC4S": geometry_module.DRAW_PARAMS_SIZE // 16,
+            "ARP_VERTEX_VEC4S": geometry_module.VERTEX_STRIDE // 16,
+        }
+        for name, words in expected.items():
+            match = re.search(r"const %s\s*:\s*u32\s*=\s*(\d+)u;" % name, text)
+            self.assertIsNotNone(match, "arp_mesh.wgsl does not declare %s" % name)
+            self.assertEqual(int(match.group(1)), words,
+                             "%s steps %d words, but python uploads rows of %d" % (
+                                 name, int(match.group(1)), words * 16))
+
     def test_visibility_pass_writes_only_the_id(self):
         # type: () -> None
         """SPEC 5 step 3: the fragment resolves a surface, it does not shade one."""

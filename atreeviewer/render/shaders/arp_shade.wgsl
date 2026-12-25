@@ -62,10 +62,13 @@
 // ---------------------------------------------------------------------------
 // A deferred pass has no varyings: one full-screen triangle covers texels written by
 // many different draws. So the visibility texel is resolved back to its surface:
-// draw id -> ArpDraw -> the three slots of the merged index list -> the three vertex
-// records -> barycentric weights from the world position the depth buffer gives back.
+// draw id -> ArpDraw -> the primitive's three slots inside this record's range -> the
+// three vertex records -> barycentric weights from the world position the depth buffer
+// gives back.
 // arp_mesh.wgsl names the primitive the same way (prim_base + slot / 3u over the same
-// index list), so this is the same triangle, not a re-derivation of it.
+// index list), so this is the same triangle, not a re-derivation of it -- and the
+// subtraction of prim_base at the read-back is what turns that shared name back into the
+// draw-local slot both helpers index by.
 //
 // The weights come from the unprojected point rather than from the rasterizer, so they
 // are only as good as the depth buffer's precision: a texel on a steep surface lands a
@@ -299,9 +302,15 @@ fn arp_shade_asset(coord: vec2i, position: vec4<f32>) -> vec4<f32> {
     // point lies on the triangle the raster covered rather than on an unjittered copy.
     let world = arp_world_from_depth(arp_camera, coord, depth);
 
-    let p0 = arp_shade_load_vertex(draw, params, vis.y * 3u);
-    let p1 = arp_shade_load_vertex(draw, params, vis.y * 3u + 1u);
-    let p2 = arp_shade_load_vertex(draw, params, vis.y * 3u + 2u);
+    // ``vis.y`` is the primitive's index in the MERGED list, while
+    // arp_shade_load_vertex takes the slot the way arp_mesh.wgsl's draw did: relative to
+    // this record, because it adds ``draw.index_base`` itself. Subtracting prim_base is what
+    // keeps the second range of a geometry on its own triangles; leaving it in offsets the
+    // read twice and every range after the first shades a triangle that is not its own.
+    let prim_local = vis.y - draw.prim_base;
+    let p0 = arp_shade_load_vertex(draw, params, prim_local * 3u);
+    let p1 = arp_shade_load_vertex(draw, params, prim_local * 3u + 1u);
+    let p2 = arp_shade_load_vertex(draw, params, prim_local * 3u + 2u);
     let w = arp_shade_barycentric(p0.world, p1.world, p2.world, world);
 
     // Interpolate, then hand the shipped dispatch the varyings it expects.
