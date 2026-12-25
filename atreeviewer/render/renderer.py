@@ -3106,18 +3106,24 @@ class ViewerRenderer:
         resolution = int(state["shadow.resolution"])
         mip_count = max(1, int(ids.mip_chain_size(width, height)))
         light_dir = tuple(state["light.dir"])
+        half = max(radius * extent, 1e-6)
+        # ``ArpShadow.bias`` is (constant, slope scale, normal bias in texels, world units per
+        # texel) -- the struct comment in arp_abi.wgsl and abi.pack_shadow's docstring say the
+        # same order. The table has no constant term, so lane 0 stays 0 and ``shadow.bias``
+        # drives the slope, which is what its own help text claims it is. ``shadow.normal_bias``
+        # is declared in scene radii while the library recovers world units by multiplying lane
+        # 2 by lane 3, so the radius goes in here and the texel size divides the span out.
+        texel_world = (2.0 * half) / float(resolution)
+        normal_texels = float(state["shadow.normal_bias"]) * radius / texel_world
         fields = {
             "camera": camera_block,
             "params": abi.pack_params(state),
             "shadow": abi.pack_shadow(
                 ids.ortho_light_view_proj(
-                    light_dir, (0.0, 0.0, 0.0), max(radius * extent, 1e-6), 0.1,
+                    light_dir, (0.0, 0.0, 0.0), half, 0.1,
                     max(radius * 8.0, 10.0)),
                 resolution, (radius, radius * extent),
-                (float(state["shadow.bias"]),
-                 float(state["shadow.normal_bias"]),
-                 float(state["shadow.radius"]),
-                 int(state["shadow.samples"]))),
+                (0.0, float(state["shadow.bias"]), normal_texels, texel_world)),
             "hiz": abi.pack_hiz(int(width), int(height), mip_count),
             "state": state,
             "draws": draws,
