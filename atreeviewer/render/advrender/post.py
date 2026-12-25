@@ -55,7 +55,8 @@ from ...core.errors import single_line_ascii
 from .ao import LANE_CONTACT, LANE_DFAO, LANE_GTAO, _as_f32_array
 
 POST_SHADER = "arp_post"
-POST_INCLUDES: tuple = ()  # arp_abi is implicit; the chain is abi + common
+POST_INCLUDES: tuple = ("common",)  # arp_abi is implicit; the chain is abi + common,
+# which is where linear_to_srgb and the encode the tone entry finishes with live.
 
 #: CPU thresholds for calling a camera change a jump (SPEC 5.2 says "pan /
 #: rotate / zoom past a threshold"; the number is nobody else's contract, so
