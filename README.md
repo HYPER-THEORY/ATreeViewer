@@ -768,6 +768,38 @@ feature"是同一条事实的两面，所以这次改动不动应用的 feature 
 采样数 1 与 4，2、8、16 一律报 `Sample count N is not supported by format X on this device`
 （12 个失败格无一例外）。所以 4 既是本仓库固定的请求，也是这台设备唯一提供的多采样档。
 
+### ARP 现在报告什么
+
+`arp` 是单动词、点分键的旁路开关：`arp` 读整张表，`arp <key>` 读一项，`arp <key> <value>` 写一项，
+`arp reset [key|all]` 回到表里声明的默认。面板（`Advanced Render`）只做显示与回读，每一次改动都经
+facade 命令进控制器；成功之后 `mark_dirty()`，失败时把控制器当前的值读回控件、把原因写进状态栏。
+面板自己不存值，也不写 `QSettings`（`tests/test_advrender_panel.py` 的
+`test_no_arp_parameter_is_written_to_the_store` 逐键检查存储）。
+
+三处报告回答三个不同的问题：
+
+| 位置 | 回答 | 关键字段 |
+| --- | --- | --- |
+| `stats()["arp"]` | 这台渲染器有没有在跑旁路、跑了多久 | `asked`、`active`、`reason`、`samples`、`frames`、`changed`、`convergence_frames`、`last_frame_ms`、`last_encode_ms`、`timing` |
+| `stats()["arp"]["pipeline"]` | 这一帧真的走了哪几遍，没走的那遍为什么 | `route`、`produced`、`passes[name].{registered,in_route,encoded,encodes,skips,failures,cpu_ms,last_reason}`、`targets`、`history_valid`、`resets` |
+| `fidelity_notes()["arp"]` | 哪些出货开关这一帧失了效，以及为什么 | 单行 ASCII 句子列表；ARP 从未跑过一帧时整条 Lane 是 `null` |
+
+`arp` 动词的 JSON 回答第四个问题：当前值、默认值与被改过的那几项 —— `state`、`values`、`keys`、
+`applied`、`pending`、`renderer`、`availability`、`reason`，裸读另带 `defaults` 与 `groups`，点名某个
+键时另带 `key`、`text` 与 `param`。先下发再记录（10.73），所以被拒绝的值不会改写表。
+
+两处刻意的"没生效"是有名字的，不必读代码：TAA 关掉之后 SMAA 接手，`route` 里 `smaa` 顶掉 `taa`；
+GTAO 与 DFAO 都关掉之后合成遍整段跳过，而不是跑出一个中性值。第三种最容易被当成 bug —— 旁路建不起来
+时会一次性记下原因并退回出货路径，`stats()["arp"]["reason"]` 与 `availability["gaps"]` 说的就是那一句。
+空会话里 `None` 与空列表的分工沿用 10.71。
+
+收敛是另一件事：`convergence_frames_needed` 报几帧，`ViewportTab` 就把空闲泵多挂几帧，上限
+`ARP_CONVERGENCE_ASKS` 次后交还给普通空闲停止；到点停止与收敛完成都会在
+`arp_convergence_state()["note"]` 留一行话，离屏回读也等到报 0 才下载像素
+（`tests/test_advrender_seam.py` 的 `ArpReadbackConvergenceTest`）。ARP 的靶始终是单采样
+（`stats()["arp"]["samples"]`），出货可视化的 4x 仍只由 `render/device.msaa_sample_count()`
+一处决定。
+
 ## 自测
 
 ```
