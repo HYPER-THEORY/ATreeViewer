@@ -8260,7 +8260,13 @@ SPEC 第 3 节说的"5 个默认开启"指的是这五个，不是布尔默认�
 的禁 import、禁二次 MSAA 探测、构造期零分配，加上 `tests/test_advrender_stages.py` 对装配表
 的形态断言；文档与命名 -- `tests/test_static_rules.py`（`FROZEN_MEMBER_COPIES`）、
 `tests/test_static_checks.py` 的 `QT_ALLOWED_FILES`、`tools/check_ascii.py`、
-`tools/check_py310.py`、`tools/_rename.py` 的外部文案冻结。
+`tools/check_py310.py`、`tools/_rename.py` 的外部文案冻结。本波把那条冻结的落点挪到 **1961 条 /
+47 个文件 / 82 915 字符**（`tests/test_model_strings.py` 的 `FROZEN_FINGERPRINT`，逐文件的增减写
+在该常量的注释里），并沿用 10.96 与 10.98 立下的豁免形状：一条不新增文案就无法落地的功能可以
+把新句收进普查，代价是必须在同一个提交里同步那个数字 -- 只重跑 `--freeze --write` 而不动常量，
+`test_the_outward_copy_still_sums_to_the_frozen_point` 会把漂移原封不动地留给下一个人。本波普查里
+唯一减少的一条是旧的 `tabs` 语法行，同一次改动把它重写为点名第四个 tab kind，所以少掉的是拼写
+而不是功能。
 
 **没有覆盖到什么。** 本波之后仍欠，记成明账：
 
