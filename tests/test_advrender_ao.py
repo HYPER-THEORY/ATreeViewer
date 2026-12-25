@@ -253,6 +253,11 @@ def pack_params(state):
 def base_state(**over):
     state = {
         "enable": True,
+        # A lane this harness hand-packs to zero means "off" to the AO kernels as much as
+        # an omitted gtao.scale does, and cs_gtao/cs_contact/cs_dfao_sample exempt the
+        # analytic plane from the lane when it is 0 ("Ground Receives AO", flag lane 3), so
+        # the ground tests below have to state it rather than inherit a silent zero.
+        "ground.ao": True,
         "gtao.enable": True, "gtao.samples": 8, "gtao.radius": 0.12,
         "gtao.scale": 1.0, "gtao.power": 1.0,
         "contact.enable": True, "contact.steps": 16, "contact.length": 0.5,

@@ -128,6 +128,19 @@ fn arp_ao_world_normal(cam: ArpCamera, coord: vec2i, vis: vec4u,
     return n;
 }
 
+// "Ground Receives AO" (params flag lane 3) is this pass's own decision, not the
+// composite's. The plane has no material row and no normal of its own beyond the up
+// vector above, so the only place that knows a texel is the analytic plane is here,
+// where the visibility id is already loaded: with the flag off a plane texel answers
+// "nothing between me and the sky" and the lane stores the identity of the composite
+// rule for it, while the plane keeps its shading, its shadow term, and any occlusion it
+// casts onto the assets above it. Done here rather than in arp_post.wgsl because the
+// composite reads no visibility texture -- binding one to gate a term the producing pass
+// could have skipped outright would cost a binding and a second copy of the rule.
+fn arp_ao_ground_exempt(par: ArpParams, vis: vec4u) -> bool {
+    return par.ground_ao == 0u && arp_is_ground(vis);
+}
+
 // View-space rebuild of a hit texel: world and view position, eye depth,
 // normals, uv.
 struct ArpAoSurface {
@@ -233,6 +246,10 @@ fn cs_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
     let coord = vec2i(i32(gid.x), i32(gid.y));
     let vis = textureLoad(arp_ao_vis, coord, 0);
     if (!arp_is_hit(vis)) {
+        textureStore(arp_ao_out, coord, vec4<f32>(1.0, 1.0, 1.0, 1.0));
+        return;
+    }
+    if (arp_ao_ground_exempt(par, vis)) {
         textureStore(arp_ao_out, coord, vec4<f32>(1.0, 1.0, 1.0, 1.0));
         return;
     }
@@ -347,6 +364,10 @@ fn cs_contact(@builtin(global_invocation_id) gid: vec3<u32>) {
     let coord = vec2i(i32(gid.x), i32(gid.y));
     let vis = textureLoad(arp_ao_vis, coord, 0);
     if (!arp_is_hit(vis)) {
+        textureStore(arp_ao_out, coord, vec4<f32>(1.0, 1.0, 1.0, 1.0));
+        return;
+    }
+    if (arp_ao_ground_exempt(par, vis)) {
         textureStore(arp_ao_out, coord, vec4<f32>(1.0, 1.0, 1.0, 1.0));
         return;
     }
@@ -496,6 +517,14 @@ fn cs_dfao_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
     let coord = vec2i(i32(gid.x), i32(gid.y));
     let vis = textureLoad(arp_ao_vis, coord, 0);
     if (!arp_is_hit(vis)) {
+        textureStore(arp_ao_dfao_out, coord, vec4<f32>(1.0, 1.0, 1.0, 1.0));
+        return;
+    }
+    if (arp_ao_ground_exempt(par, vis)) {
+        textureStore(arp_ao_dfao_out, coord, vec4<f32>(1.0, 1.0, 1.0, 1.0));
+        return;
+    }
+    if (arp_ao_ground_exempt(par, vis)) {
         textureStore(arp_ao_dfao_out, coord, vec4<f32>(1.0, 1.0, 1.0, 1.0));
         return;
     }
