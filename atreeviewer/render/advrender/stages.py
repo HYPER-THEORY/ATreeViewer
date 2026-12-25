@@ -40,9 +40,13 @@ for it, and the reason is the thing to argue with, not the code.
 ``shadow`` -> ``advrender/shadow.py``'s ``ShadowStage``, ``hiz`` -> ``advrender/hiz.py``'s
     Hi-Z stage, both attached by name from the candidate list below and neither invented
     here. SPEC 5.3 names ``ShadowStage``; the module file names are dev4's row of SPEC 2.
-    Those two files are not in this tree yet, so ``build_stages`` records that fact and
-    leaves the slots out of the table, which is what makes ``plan()`` answer "no stage
-    registered" for them instead of encoding a placeholder that looks like a pass.
+    Both files are in the tree now, so both slots are registered and the ``shadow`` block
+    the frame carries is the one ``ShadowStage`` painted its map with -- the stage owns ARP
+    light space, and a second builder of the transform in the seam would be a second roll
+    about the light axis (contract 10.101). A tree that loses one of the two modules is
+    still handled the old way: ``build_stages`` records the fact, leaves the slot out of the
+    table, and ``plan()`` answers "no stage registered" rather than encoding a placeholder
+    that looks like a pass.
 
 The leader rule (``SharedStage.leads``)
 

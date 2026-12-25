@@ -102,9 +102,16 @@ from atreeviewer.core.model import HierarchyIndex, HierarchyProjection  # noqa: 
 
 #: The fingerprint of the outward copy freeze, i.e. ``tools/outward_freeze.json``. A
 #: different value means somebody changed an outward sentence, which the contract reserves to the
-#: leader, so this is a pin on purpose and not a stale number.  Re-frozen for the ARP wave, which
-#: added 557 strings over 12 new files and reworded one existing sentence: 1404 strings in 35 files,
-#: 61 775 -> 63 143 -> 82 915 characters. The new files are the eleven modules under
+#: leader, so this is a pin on purpose and not a stale number.  Re-frozen for the 4x MSAA pass,
+#: which added 37 sentences and reworded none: diffing the two freeze documents removes nothing and
+#: adds those 37 across 3 files (1404 strings in 35 files, 61 775 -> 63 143 characters) -- 22 in
+#: the structural witness under ``atreeviewer/render/_fake.py``, 6 in the probe's refusal notes in
+#: ``device.py``, 9 in the renderer's fallback, target-refusal and pass-end sentences. No stats or
+#: describe key and no wgpu label joined the count: the freeze takes whitespace-bearing literals,
+#: so a key name is not outward copy here.
+#:
+#: Re-frozen for the ARP wave, which added 557 strings over 12 new files and reworded one existing
+#: sentence (63 143 -> 82 915 characters). The new files are the eleven modules under
 #: ``atreeviewer/render/advrender/`` -- 492 strings, of which ``params.py`` alone holds 176, because
 #: a 49 key table refuses a bad value by naming the interval it wanted -- plus the panel
 #: ``atreeviewer/ui/advanced_render.py`` at 27. On the existing side the count moves with the seams
@@ -112,11 +119,23 @@ from atreeviewer.core.model import HierarchyIndex, HierarchyProjection  # noqa: 
 #: lanes, ``ui/facade.py`` +14 for the commands the panel is only allowed to send,
 #: ``cli/controller.py`` +11 for the ``arp`` verb, ``cli/protocol.py`` +2, and two sentences each in
 #: ``dock_manager.py``, ``main_window.py`` and ``viewport_tab.py`` for the lazy fourth tab and the
-#: convergence pump. The one string the freeze lost is the old ``tabs`` grammar line, which the same
-#: edit rewrote to name the fourth kind, so the wave dropped a spelling rather than a feature. The
-#: owner's exemption for a feature that cannot ship without new copy is recorded at docs/CONTRACT.md
-#: 10.101, in the form 10.98 and 10.96 set.
-FROZEN_FINGERPRINT = "269c8ac97281b295"
+#: convergence pump. The one string that left is the old ``tabs`` grammar line, which the same edit
+#: rewrote to name the fourth kind, so the wave dropped a spelling rather than a feature.
+#:
+#: Re-frozen a third time for the ARP shadow and hi-z stages, which is the case 10.98 reserves for a
+#: feature that cannot ship without new copy: 61 sentences joined and 6 left, so 2017 strings in
+#: 49 files (82 915 -> 85 334 characters). What joined is the two modules' refusal copy -- 31 in
+#: ``advrender/shadow.py`` and 30 in ``advrender/hiz.py``, since a stage that cannot pack a volume,
+#: load a shader or place a tap has to say which. What left is the seam's own light volume builder
+#: (``light target``, ``light extent``, ``light near``, ``light far`` and their two value refusals,
+#: all in ``advrender/ids.py``): the stage owns that space now, and freezing the copy of a door
+#: nobody opens would keep it looking opened. That regeneration also caught a pin up with a document
+#: that had moved a commit without it -- 9344f3d froze 269c8ac97281b295 and left the constant
+#: behind, e2467e9 restored the pair -- which is the rule all three of these entries exist to keep:
+#: a re-freeze and its constant travel together, or the drift is only handed to the next reader.
+#: The owner's exemption for a feature that cannot ship without new copy is recorded at
+#: docs/CONTRACT.md 10.101, in the form 10.98 and 10.96 set.
+FROZEN_FINGERPRINT = "80e58d137686a4c0"
 
 #: The label byte bound measured over every label of the four shipped bakes in round 6 and
 #: re-measured by round 7's probe (retired with that forensic record). It is a property of those

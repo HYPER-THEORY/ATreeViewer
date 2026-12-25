@@ -67,9 +67,15 @@ EXPECTED_MAP = {
     "tonemap": ("post", "shared", "post"),
 }
 
-#: The slots whose classes exist in this tree today. ``shadow`` and ``hiz`` are dev4's, so
-#: the default table has nothing to register for them.
-LANDED_GROUPS = ("raster", "ao", "post")
+#: The modules ``_landed_modules()`` hands the stand-in door. ``shadow`` and ``hiz`` are left
+#: out on purpose: the cases that read this list pin what the assembly does with a tree that
+#: does not have them, which is the shape the absent-module rule has to keep.
+STAND_IN_GROUPS = ("raster", "ao", "post")
+
+#: Every module the map names. ``shadow`` and ``hiz`` are dev4's two stage modules, landed, so
+#: this tree has a module behind every row; a checkout from before that is what the door above
+#: stands in for.
+LANDED_GROUPS = tuple(dict.fromkeys(row[0] for row in SLOT_MAP.values()))
 
 STAGE_METHODS = ("ensure", "encode", "notes", "stats", "reset", "dispose")
 
@@ -282,24 +288,59 @@ class MapAgainstLandedClassesTest(unittest.TestCase):
         for name in LANDED_GROUPS:
             modules[name] = importlib.import_module(
                 "atreeviewer.render.advrender." + name)
-        for slot, (module_name, _kind, _key) in SLOT_MAP.items():
+        for slot, (module_name, kind, _key) in SLOT_MAP.items():
             if module_name not in modules:
                 continue
             group = next(g for g in stages_module.GROUPS if g.key == SLOT_MAP[slot][2])
-            for class_name in group.names:
+            if kind == "pair":
+                # Both members of the visibility pair are in the tree, and the second one is
+                # the ground plane the slot is allowed to lose with a note.
+                wanted = group.names
+            else:
+                # ``names`` is a preference list -- "so a module that renames its class is
+                # still found" -- so a single slot needs one of them, not all of them.
+                wanted = group.names[:1]
+            for class_name in wanted:
                 self.assertTrue(callable(getattr(modules[module_name], class_name, None)),
                                 "advrender/%s.py has no %s (slot %s)"
                                 % (module_name, class_name, slot))
+            if kind == "single":
+                answered = [name for name in group.names
+                            if callable(getattr(modules[module_name], name, None))]
+                self.assertEqual(len(answered), 1,
+                                 "advrender/%s.py answers two of the candidate names %s, so "
+                                 "the slot's object depends on tuple order"
+                                 % (module_name, ", ".join(group.names)))
 
-    def test_the_dev4_slots_are_the_only_ones_this_tree_cannot_fill(self):
+    def test_every_slot_the_map_names_has_a_module_in_this_tree(self):
+        """The shape of the absent-module rule, read against the real tree.
+
+        No row of ``SLOT_MAP`` is a promise this tree cannot keep, so ``build_stages`` has no
+        module level failure to record. The failure path itself -- an unbuildable stage leaves
+        a named reason and an empty slot, never a stub -- is pinned by ``AbsentModuleTest`` and
+        ``FailingConstructorTest`` against a door that answers nothing, which is the case a
+        checkout with half the wave in it actually hits.
+        """
         import importlib.util
         missing = []
         for slot, (module_name, _kind, _key) in SLOT_MAP.items():
             if importlib.util.find_spec(
                     "atreeviewer.render.advrender." + module_name) is None:
                 missing.append(slot)
-        self.assertEqual(missing, ["shadow", "hiz"],
-                         "the absent-module slots changed; the map's reason text did not")
+        self.assertEqual(missing, [],
+                         "a slot the assembly intends has no module behind it")
+        # The two dev4 groups build against a plain stand-in device, which is all the
+        # assembly asks of one: nothing is allocated until a frame is encoded.
+        table = build_stages(object())
+        try:
+            for key in ("shadow", "hiz"):
+                self.assertNotIn(key, table.failures,
+                                 "the real %s module did not assemble: %s"
+                                 % (key, table.failures.get(key)))
+            self.assertEqual([type(table[slot]).__name__ for slot in ("shadow", "hiz")],
+                             ["ShadowStage", "HizStage"])
+        finally:
+            table.dispose()
 
 
 # -- the table -----------------------------------------------------------
@@ -577,7 +618,12 @@ class NoteAndStatsTest(_AssembleCase):
 # -- what is missing or broken ------------------------------------------
 
 class AbsentModuleTest(_AssembleCase):
-    """dev4 has not landed: its slots are absent, and nothing else is invented for them."""
+    """A tree dev4 has not landed in: those slots are absent, and nothing is invented for them.
+
+    The door answers only ``STAND_IN_GROUPS``, which is how a case reaches the absent-module
+    path without deleting a module from the checkout. ``shadow.py`` and ``hiz.py`` are in this
+    tree now, so this is the shape the rule keeps rather than the state of the branch.
+    """
 
     def setUp(self):
         self.table = self.build(**_landed_modules())
@@ -585,7 +631,7 @@ class AbsentModuleTest(_AssembleCase):
     def test_exactly_the_absent_modules_slots_go_unregistered(self):
         self.assertEqual(sorted(self.table),
                          sorted(slot for slot, row in EXPECTED_MAP.items()
-                                if row[0] in LANDED_GROUPS))
+                                if row[0] in STAND_IN_GROUPS))
         self.assertEqual(self.table.missing_slots(), ["shadow", "hiz"])
 
     def test_the_reason_is_one_ascii_line_per_group(self):

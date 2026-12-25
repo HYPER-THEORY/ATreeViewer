@@ -1,0 +1,2220 @@
+"""The ARP shadow map stage (owner dev4).
+
+What this module owns
+---------------------
+
+The shadow attachments and everything that has to be true about them: the light
+volume, the adaptive bias that falls out of it, the three filter variants, the
+moment blur, and the rule that a frame whose light and scene have not changed does
+not redraw the map at all. ``shaders/arp_shadow.wgsl`` is the GPU half of the same
+contract; ``shaders/arp_lib_shadow_paint.wgsl`` is what a shading pass includes to sample
+the result, and it is the reason the bias numbers packed here have to agree with the
+bias the library reads.
+
+Nothing here runs while ARP is off, and nothing here allocates while
+``shadow.enable`` is false: the first texture is created by the first
+:meth:`ShadowStage.materialise` or :meth:`ShadowStage.paint` call. That is what makes
+"off costs nothing" an assertable property instead of an intention.
+
+Attachments
+-----------
+
+SPEC section 5.1 says ``context.py`` (dev6) names the textures, so the stage honours
+``targets.shadow_depth``, ``targets.shadow_moments`` and ``targets.shadow_moment_ping_view``
+whenever dev6 has built them at the resolution the map needs. When it has not -- a
+test, an early integration, a resolution dev6 has not reacted to yet -- the stage
+allocates its own set and publishes it through :meth:`ShadowStage.views`, so a frame
+has exactly one owner per attachment and the shadow map does not depend on another
+agent landing first.
+
+Geometry
+--------
+
+The caster list is ``ctx.draws``: dev2's merged vertex buffer, merged index buffer and
+``ArpDraw`` table, range by range, with the same ``DrawParams`` row the visibility pass
+rasterises. ARP has one geometry source, so a shadow cannot disagree with what is on
+screen. The stage only reads that set and reaches every field through ``getattr``, so a
+stand-in object in a test works unchanged; the one convention worth naming is
+``draw_indexed(..., base_vertex=record.vertex_base)``, which is how a merged buffer
+whose indices were copied verbatim from each geometry still addresses the right
+attribute records.
+
+CPU timings
+-----------
+
+wgpu-py exposes no timestamp query here, so every millisecond in :meth:`stats` brackets
+Python calls with ``time.perf_counter``: "how long the app was busy building this pass",
+not "how long the GPU spent". That is the same convention ``renderer.py`` documents for
+``last_frame_ms``.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import re
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+import wgpu
+
+#: The ArpShadow block is 32 float lanes / 128 bytes (``arp_abi.wgsl``). The count is a
+#: constant here rather than a struct read off disk, because the buffer size has to exist
+#: before any shader text is read.
+ARP_SHADOW_LANES = 32
+ARP_SHADOW_BLOCK_SIZE = ARP_SHADOW_LANES * 4
+
+#: One ``ArpDraw`` record: 16 u32 lanes / 64 bytes, and one ``DrawParams`` row: 128 bytes,
+#: of which this pass reads only the four columns of the object -> world matrix.
+ARP_DRAW_RECORD_SIZE = 64
+ARP_DRAW_PARAMS_SIZE = 128
+
+#: ``params.py`` gives ``shadow.resolution`` this default; restated so a caller with no
+#: normalised state yet still gets the shipped map size.
+DEFAULT_SHADOW_RESOLUTION = 2048
+
+#: The tap counts ``params.py`` allows for ``shadow.samples``. A variant is compiled per
+#: pair, so this tuple bounds the pipeline cache in normal use.
+SHADOW_TAP_CHOICES = (4, 8, 16, 32)
+
+#: Modes by name and by code. ``params.SHADOW_MODE_CODE`` is the table; this module keeps
+#: its own copy of the codes because the codes are also WGSL constants in arp_abi.wgsl and
+#: a stage that needs a number must not need the parameter panel to get it.
+SHADOW_MODES = ("pcf", "pcss", "vsm")
+SHADOW_MODE_CODE = {"pcf": 0, "pcss": 1, "vsm": 2}
+ARP_SHADOW_PCF = 0
+ARP_SHADOW_PCSS = 1
+ARP_SHADOW_VSM = 2
+
+#: Formats, from SPEC section 5.1. The moment map is rg16float because that is the only
+#: two channel float format a filter result survives in as a render target; naga refuses
+#: rg16float as a *storage* format, which is why the blur is a render pass and not compute.
+DEPTH_FORMAT = str(wgpu.TextureFormat.depth32float)
+MOMENT_FORMAT = str(wgpu.TextureFormat.rg16float)
+#: The scalar field every readback lands in. r32float because a depth32float texture has no
+#: COPY_SRC in WebGPU, so the map's contents can only reach the CPU through a compute pass
+#: that writes a format which can be copied.
+FIELD_FORMAT = str(wgpu.TextureFormat.r32float)
+
+#: The shader name and its include chain, fixed by SPEC section 14. arp_abi is prefixed by
+#: the loader, not listed here.
+SHADER_NAME = "arp_shadow"
+SHADER_INCLUDES = ("arp_lib_shadow_paint",)
+SHADER_ENTRY_GEOMETRY = "vs_shadow_geometry"
+SHADER_ENTRY_DEPTH = "fs_shadow_depth"
+SHADER_ENTRY_MOMENTS = "fs_shadow_moments"
+SHADER_ENTRY_FULLSCREEN = "vs_shadow_fullscreen"
+SHADER_ENTRY_BLUR = "fs_shadow_blur"
+SHADER_ENTRY_COPY = "cs_shadow_copy"
+SHADER_ENTRY_ACNE = "cs_shadow_acne"
+SHADER_ENTRY_PROBE = "cs_shadow_probe"
+
+#: The two module constants :func:`set_variant_constants` folds. They are named here
+#: because the substitution has to match the source exactly: a renamed constant in the
+#: shader must fail loudly rather than quietly compile the pcf variant a second time.
+VARIANT_FILTER = "ARP_SHADOW_FILTER"
+VARIANT_TAPS = "ARP_SHADOW_TAPS"
+
+#: Scratch slots kept for the passes that are not drawing geometry: the two blur axes,
+#: the depth copy, the acne map and the filter probe. Slot 0..4 hold their constants and
+#: slot 5 onward holds one draw record index each, so one uniform buffer and one bind group
+#: serve every pass of a paint.
+SHADOW_CONST_SLOTS = 5
+
+#: Beyond this many caster ranges the pass stops drawing and says so in ``notes()``. The
+#: per draw scratch is 16 bytes of payload at the device's uniform alignment, so the cap
+#: bounds the buffer at a few megabytes on the most generous alignment.
+MAX_SHADOW_DRAWS = 65536
+
+#: The compute workgroup edge, mirroring ``@workgroup_size(8, 8, 1)`` in arp_shadow.wgsl.
+SHADOW_WORKGROUP = 8
+
+#: The edge of the two stand-in textures that fill a binding lane a pass never reads. One
+#: workgroup wide, so the allocation is a rounding error next to the map itself.
+DUMMY_SIZE = 8
+
+_SHADER_DIR = os.path.normpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "shaders")
+)
+
+#: Field order of ``ArpShadow`` in arp_abi.wgsl. A test parses the shader and compares
+#: this tuple against it, which is what stops a lane move there from silently shifting a
+#: pack done here.
+ARP_SHADOW_FIELDS = ("light_view_proj", "texel", "fade", "bias", "spare")
+
+
+class ShadowStageError(RuntimeError):
+    """A shadow stage request that cannot be honoured, in one ASCII line."""
+
+
+def one_line(message: Any) -> str:
+    """``message`` as a single printable ASCII line (SPEC section 6.2 rule)."""
+    text = str(message)
+    kept = []
+    for char in text:
+        if char in "\r\n\t":
+            kept.append(" ")
+        elif 0x20 <= ord(char) <= 0x7E:
+            kept.append(char)
+    return " ".join("".join(kept).split())
+
+
+# ---------------------------------------------------------------------------
+# CPU mirror of the light volume math in arp_lib_shadow_paint.wgsl
+# ---------------------------------------------------------------------------
+#
+# Every function below has a named twin in the library and the same arithmetic. The
+# duplication is the point: ArpShadow.light_view_proj is built here, and a shading pass
+# that re-derives any part of it in WGSL would put two answers in one frame. The tests in
+# tests/test_advrender_shadow.py run these functions without a device, which is also how
+# the light direction assertion is analytic rather than a screenshot comparison.
+
+
+def _float3(value: Sequence[float]) -> Tuple[float, float, float]:
+    parts = [float(v) for v in list(value)[:3]]
+    while len(parts) < 3:
+        parts.append(0.0)
+    return (parts[0], parts[1], parts[2])
+
+
+def normalize3(value: Sequence[float]) -> Tuple[float, float, float]:
+    """``value``'s first three components as a unit vector, or an error naming them.
+
+    A zero direction is refused rather than defaulted: the light direction is a user knob
+    and a silent (0, 0, 1) would move a shadow nobody asked for.
+    """
+    parts = _float3(value)
+    length = math.sqrt(parts[0] * parts[0] + parts[1] * parts[1] + parts[2] * parts[2])
+    if length <= 0.0 or not math.isfinite(length):
+        raise ShadowStageError("light direction %s has no length" % (parts,))
+    return (parts[0] / length, parts[1] / length, parts[2] / length)
+
+
+def cross(a: Sequence[float], b: Sequence[float]) -> Tuple[float, float, float]:
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+
+
+def dot3(a: Sequence[float], b: Sequence[float]) -> float:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def hint_axis(n: Sequence[float]) -> Tuple[float, float, float]:
+    """Mirror of ``arp_shadow_hint_axis``: the axis least aligned with ``n``."""
+    axis = [abs(float(v)) for v in _float3(n)]
+    if axis[0] <= axis[1] and axis[0] <= axis[2]:
+        return (1.0, 0.0, 0.0)
+    if axis[1] <= axis[2]:
+        return (0.0, 1.0, 0.0)
+    return (0.0, 0.0, 1.0)
+
+
+def light_basis(light_dir: Sequence[float]) -> List[Tuple[float, float, float]]:
+    """Mirror of ``arp_shadow_light_basis``: the rows ``(right, up, back)``.
+
+    ``light_dir`` is the surface -> light direction, so the light looks along
+    ``-light_dir`` and ``back`` is ``light_dir`` itself. Three rows rather than an array so
+    a caller can read the axis it wants, and the handedness follows the axis pick instead
+    of the input, which is what stops a light crossing a pole rolling the map by 180
+    degrees between two frames.
+    """
+    back = normalize3(light_dir)
+    right = normalize3(cross(hint_axis(back), back))
+    up = cross(back, right)
+    return [right, up, back]
+
+
+def ortho(extent: float, near: float, far: float) -> np.ndarray:
+    """Mirror of ``arp_shadow_ortho``: a row major 4x4 acting on column vectors.
+
+    ``near`` and ``far`` are light axis coordinates of the volume's two walls, measured from
+    the volume centre along the light direction -- which GROWS toward the light, so the wall
+    the light reaches first has the larger value and ``near > far`` is required. A caller
+    that gets the pair backwards is refused rather than silently mirrored, because an
+    inverted window depth inverts every depth compare downstream and shows up as a shadow
+    on the lit side of the scene instead of as an error.
+
+    The window depth maps ``near -> 0`` and ``far -> 1``, growing away from the light, which
+    is the convention a WebGPU depth attachment stores in and the convention every filter in
+    the library compares against.
+    """
+    half = max(float(extent), 1.0e-6)
+    if not float(near) > float(far):
+        raise ShadowStageError(
+            "light volume walls are inverted: near %r must exceed far %r" % (near, far)
+        )
+    span = float(near) - float(far)
+    return np.array(
+        [
+            [1.0 / half, 0.0, 0.0, 0.0],
+            [0.0, 1.0 / half, 0.0, 0.0],
+            [0.0, 0.0, -1.0 / span, float(near) / span],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        np.float32,
+    )
+
+
+def light_view_proj(
+    light_dir: Sequence[float],
+    center: Sequence[float],
+    extent: float,
+    near: Optional[float] = None,
+    far: Optional[float] = None,
+) -> np.ndarray:
+    """Mirror of ``arp_shadow_light_matrix``: world -> shadow map clip, row major 4x4.
+
+    The volume is a square of side ``2 * extent`` around ``center``, rotated so its +z axis
+    points back at the light. ``near``/``far`` default to ``+/ - extent`` -- the light side
+    wall first, per :func:`ortho` -- which centres the depth window on the scene: the wall
+    the light hits first lands at window 0 and the far wall at 1.
+    """
+    basis = light_basis(light_dir)
+    middle = _float3(center)
+    reach = float(extent)
+    if near is None:
+        near = reach
+    if far is None:
+        far = -reach
+    view = np.eye(4, dtype=np.float32)
+    for row, axis in enumerate(basis):
+        view[row, 0] = axis[0]
+        view[row, 1] = axis[1]
+        view[row, 2] = axis[2]
+        view[row, 3] = -dot3(axis, middle)
+    return ortho(reach, near, far) @ view
+
+
+def _depth_row_scale(matrix: np.ndarray) -> float:
+    """The magnitude of the projection's depth row: window units per world unit.
+
+    The row is the light axis rotated into world space and scaled, and the rotation is
+    orthonormal, so its length is the scale for any light direction. Reading one component
+    instead -- the z of a matrix built for a light that has no z -- is how a noon sun would
+    report a zero scale and every derived bias would vanish with it.
+    """
+    row = np.asarray(matrix, np.float64)[2, :3]
+    return float(np.linalg.norm(row))
+
+
+def window_per_world(matrix: np.ndarray) -> float:
+    """Mirror of ``arp_shadow_window_per_world``: window depth units per world unit."""
+    return _depth_row_scale(matrix)
+
+
+def light_range(matrix: np.ndarray) -> Tuple[float, float]:
+    """Mirror of ``arp_shadow_light_range``: the volume's ``(near, far)`` walls.
+
+    Both are light axis coordinates measured from the WORLD origin -- the centre the volume
+    was built around is inside the matrix's translation term and cannot be separated from the
+    wall position -- and ``near > far`` because the axis grows toward the light. The span is
+    centre independent, which is what :func:`light_distance` uses.
+    """
+    scale = max(_depth_row_scale(matrix), 1.0e-6)
+    span = 1.0 / scale
+    near = float(matrix[2, 3]) * span
+    return (near, near - span)
+
+
+def light_distance(matrix: np.ndarray, window: float) -> float:
+    """Mirror of ``arp_shadow_light_distance``: distance from the light side wall.
+
+    A directional light has no source point, so a penumbra ratio is taken from the near
+    wall of the volume. Measuring from the volume origin instead would put the back half of
+    the scene at a negative distance and invert the ratio there.
+    """
+    near, far = light_range(matrix)
+    span = max(near - far, 1.0e-6)
+    return min(max(float(window), 0.0), 1.0) * span
+
+
+def project(matrix: np.ndarray, world: Sequence[float]) -> Tuple[float, float, float]:
+    """Mirror of ``arp_shadow_project``: ``(u, v, window depth)`` of a world point.
+
+    ``v`` is flipped the way every ARP attachment is read, so row 0 is the texel nearest the
+    light. This is the function an analytic assertion uses to name the texel a shadow must
+    have landed in.
+    """
+    point = np.array(_float3(world) + (1.0,), np.float32)
+    clip = matrix @ point
+    return (float(clip[0]) * 0.5 + 0.5, 0.5 - float(clip[1]) * 0.5, float(clip[2]))
+
+
+def depth_slope(normal: Sequence[float], light_dir: Sequence[float]) -> float:
+    """Mirror of ``arp_shadow_depth_slope``: texels of depth travel per texel across."""
+    n = normalize3(normal)
+    l = normalize3(light_dir)
+    ndl = abs(dot3(n, l))
+    side = math.sqrt(max(1.0 - ndl * ndl, 0.0))
+    return side / max(ndl, 1.0e-4)
+
+
+def pack_shadow(
+    matrix: np.ndarray,
+    resolution: int,
+    fade: Sequence[float],
+    bias: Sequence[float],
+) -> np.ndarray:
+    """Pack the 32 lane ArpShadow block, in the lane order ``arp_abi.wgsl`` documents.
+
+    The matrix goes in column major, which is ``.T.reshape(-1)`` for a row major numpy
+    array -- the same move ``geometry.pack_frame_uniform`` makes for its two matrices, so a
+    reader who knows one knows the other. Lanes 28..31 stay zero: ``spare`` is where a
+    cascade table would live one day and nothing may read it yet.
+    """
+    res = max(int(resolution), 1)
+    array = np.asarray(matrix, np.float32)
+    if array.shape != (4, 4):
+        raise ShadowStageError("light_view_proj must be a 4x4 matrix")
+    block = np.zeros(ARP_SHADOW_LANES, np.float32)
+    block[0:16] = array.T.reshape(-1)
+    block[16] = 1.0 / float(res)
+    block[17] = 1.0 / float(res)
+    block[18] = float(res)
+    block[19] = 0.0
+    fade_pair = [float(v) for v in list(fade)[:2]]
+    while len(fade_pair) < 2:
+        fade_pair.append(1.0)
+    block[20] = fade_pair[0]
+    block[21] = fade_pair[1]
+    block[22] = 0.0
+    block[23] = 0.0
+    terms = [float(v) for v in list(bias)[:4]]
+    while len(terms) < 4:
+        terms.append(0.0)
+    block[24:28] = terms[:4]
+    return block
+
+
+class ShadowVolume:
+    """The resolved light volume for one frame: everything ArpShadow carries.
+
+    Built by :func:`resolve_volume` from a normalised ARP state plus the scene's own size.
+    Members are plain floats so a CPU only assertion can compare them, and
+    :meth:`texel`/:meth:`window_depth` are how a test names the texel a shadow must be in
+    without reimplementing the projection a third time.
+    """
+
+    __slots__ = (
+        "light_dir",
+        "center",
+        "extent",
+        "scene_radius",
+        "half",
+        "near",
+        "far",
+        "resolution",
+        "matrix",
+        "block",
+        "texel_world",
+        "window_scale",
+        "bias",
+        "fade",
+        "dir_hash",
+    )
+
+    def __init__(
+        self,
+        light_dir: Sequence[float],
+        center: Sequence[float],
+        extent: float,
+        scene_radius: float,
+        resolution: int,
+        bias: Sequence[float],
+        fade: Sequence[float],
+    ) -> None:
+        self.light_dir = normalize3(light_dir)
+        self.center = _float3(center)
+        self.extent = float(extent)
+        self.scene_radius = max(float(scene_radius), 1.0e-6)
+        self.resolution = max(int(resolution), 1)
+        # ``shadow.extent`` is in scene radii, so the orthographic square and the depth
+        # span are the same number and a caster on the far side of the scene stays inside.
+        self.half = max(self.extent * self.scene_radius, 1.0e-6)
+        # The light axis grows toward the light, so the wall the light reaches first is the
+        # positive end of the axis. See ortho() for why the order is not interchangeable.
+        self.near = self.half
+        self.far = -self.half
+        self.matrix = light_view_proj(
+            self.light_dir, self.center, self.half, self.near, self.far
+        )
+        # One map texel, in world units. The adaptive bias is expressed in this unit, which
+        # is the whole reason the same bias numbers work at 512 and at 4096.
+        self.texel_world = (2.0 * self.half) / float(self.resolution)
+        self.window_scale = window_per_world(self.matrix)
+        terms = [float(v) for v in list(bias)[:4]]
+        while len(terms) < 4:
+            terms.append(0.0)
+        self.bias = (terms[0], terms[1], terms[2], self.texel_world)
+        self.fade = (float(fade[0]), float(fade[1]))
+        self.block = pack_shadow(self.matrix, self.resolution, self.fade, self.bias)
+        # Quantised at 1e-5: two slider steps that round to the same hundred thousandth must
+        # not force a repaint, and no light change a user can see hides inside that.
+        self.dir_hash = tuple(int(round(part * 100000.0)) for part in self.light_dir)
+
+    def window_depth(self, world: Sequence[float]) -> float:
+        """The window depth a surface at ``world`` writes into the map."""
+        return project(self.matrix, world)[2]
+
+    def texel(self, world: Sequence[float]) -> Tuple[int, int]:
+        """The map texel a world point lands on, or ``(-1, -1)`` outside the volume."""
+        u, v, _window = project(self.matrix, world)
+        if not (0.0 <= u <= 1.0 and 0.0 <= v <= 1.0):
+            return (-1, -1)
+        res = self.resolution
+        return (min(int(u * res), res - 1), min(int(v * res), res - 1))
+
+
+def _param_value(state: Dict[str, Any], key: str, fallback: Any) -> Any:
+    """One parameter: from ``state`` if it names it, else from the shipped table.
+
+    The table import is late and guarded rather than module level so that a stage built in
+    a tree without ``advrender`` at all still resolves the volume it was handed.
+    """
+    if key in state:
+        return state[key]
+    try:
+        from . import params as params_module
+
+        return params_module.default(key)
+    except Exception:
+        return fallback
+
+
+def resolve_volume(
+    state: Optional[Dict[str, Any]] = None,
+    *,
+    light_dir: Optional[Sequence[float]] = None,
+    center: Optional[Sequence[float]] = None,
+    scene_radius: Optional[float] = None,
+    resolution: Optional[int] = None,
+) -> ShadowVolume:
+    """Build the light volume a frame paints with.
+
+    Each argument may be overridden, because the validation entries need a volume whose
+    light direction is not the panel's, and a test needs a scene radius that has nothing to
+    do with an asset. Anything missing comes from ``params.py``, so the defaults here are
+    the shipped defaults rather than a second opinion on them.
+    """
+    values = dict(state or {})
+    direction = light_dir
+    if direction is None:
+        direction = _param_value(values, "light.dir", (0.466, 0.744, 0.478))
+    extent = float(_param_value(values, "shadow.extent", 1.2))
+    res = resolution if resolution is not None else _param_value(
+        values, "shadow.resolution", DEFAULT_SHADOW_RESOLUTION
+    )
+    radius = float(scene_radius) if scene_radius is not None else 1.0
+    middle = center if center is not None else (0.0, 0.0, 0.0)
+    # One depth bias control feeds both lanes: the constant term, which keeps a face-on
+    # surface from shadowing itself, and the slope coefficient, which is the term that has
+    # to grow where the light rakes across. params.py describes shadow.bias as the slope
+    # coefficient, and it is that here -- the constant is the same number so a user gets one
+    # knob and the acne metric moves monotonically with it.
+    constant = float(_param_value(values, "shadow.bias", 0.04))
+    # The normal offset is in scene radii, the only unit a viewer of an unknown asset can
+    # reason about, and it becomes world units for arp_shadow_shift_along_normal().
+    normal_bias = float(_param_value(values, "shadow.normal_bias", 0.02)) * max(radius, 1.0e-6)
+    # The fade window is not a parameter: there is nothing for a user to set it to, and the
+    # number that matters is "start dissolving the shadow before the far wall", which is a
+    # property of the volume rather than of the scene.
+    fade_start = float(_param_value(values, "shadow.fade_start", 0.75))
+    return ShadowVolume(
+        direction,
+        middle,
+        extent,
+        radius,
+        int(res),
+        (constant, constant, normal_bias, 0.0),
+        (fade_start, 1.0),
+    )
+
+
+def mode_code(mode: Any) -> int:
+    """``"pcf" | "pcss" | "vsm"`` (or a code already) as the WGSL variant constant."""
+    if isinstance(mode, bool):
+        raise ShadowStageError("shadow mode must be a name or a code, not a bool")
+    if isinstance(mode, int):
+        if mode not in (ARP_SHADOW_PCF, ARP_SHADOW_PCSS, ARP_SHADOW_VSM):
+            raise ShadowStageError("unknown shadow mode code %d" % int(mode))
+        return int(mode)
+    key = str(mode).strip().lower()
+    if key not in SHADOW_MODE_CODE:
+        raise ShadowStageError("unknown shadow mode %s" % key)
+    return SHADOW_MODE_CODE[key]
+
+
+def mode_name(code: int) -> str:
+    """The display name of a mode code, for labels, notes and pipeline names."""
+    for name, value in SHADOW_MODE_CODE.items():
+        if value == int(code):
+            return name
+    return "pcf"
+
+
+def clamp_taps(taps: Any) -> int:
+    """The nearest allowed ``shadow.samples`` value.
+
+    A stray integer is rounded rather than refused, because the value arrives from a slider
+    and a variant compiled for 15 taps would be a fourth pipeline nothing ever asks for.
+    """
+    try:
+        value = int(taps)
+    except (TypeError, ValueError):
+        return 16
+    if value in SHADOW_TAP_CHOICES:
+        return value
+    return min(SHADOW_TAP_CHOICES, key=lambda choice: (abs(choice - value), choice))
+
+
+# ---------------------------------------------------------------------------
+# Shader source
+# ---------------------------------------------------------------------------
+
+
+def read_source(name: str = SHADER_NAME, includes: Sequence[str] = SHADER_INCLUDES) -> str:
+    """``arp_abi.wgsl`` + ``includes`` + ``<name>.wgsl``, concatenated in that order.
+
+    ``advrender.loader`` (dev1) owns this job, and its cache: when the module is present
+    this defers to it, because a shared loader is what stops two agents each holding their
+    own copy of the same text. When it is not, the same order and the same ASCII rule are
+    reproduced here from the same flat directory. The contract is the order, not the route.
+    """
+    try:
+        from . import loader as loader_module
+    except ImportError:
+        loader_module = None
+    if loader_module is not None and hasattr(loader_module, "read_arp_source"):
+        try:
+            return str(loader_module.read_arp_source(name, tuple(includes)))
+        except Exception as exc:
+            # The same translation hiz.read_source makes: the fallback route below refuses a
+            # duplicated include with ShadowStageError, so the loader route has to as well or
+            # the error a caller catches depends on which route was importable.
+            raise ShadowStageError("shadow source assembly refused: %s" % one_line(exc)) from exc
+    chunks = [_read_file("arp_abi")]
+    seen = set()
+    for include in includes:
+        if include in seen:
+            raise ShadowStageError("arp shader %s includes %s twice" % (name, include))
+        seen.add(include)
+        chunks.append(_read_file(include))
+    chunks.append(_read_file(name))
+    return "\n".join(chunks)
+
+
+def _read_file(name: str) -> str:
+    path = os.path.join(_SHADER_DIR, "%s.wgsl" % name)
+    if not os.path.isfile(path):
+        raise ShadowStageError("arp shader source missing: %s" % name)
+    with open(path, "rb") as handle:
+        raw = handle.read()
+    try:
+        return raw.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise ShadowStageError(
+            "arp shader %s is not pure ASCII at byte %d" % (name, int(exc.start))
+        ) from exc
+
+
+def set_variant_constants(source: str, filt: int, taps: int) -> str:
+    """Fold the two variant constants into ``source``, refusing to guess.
+
+    WGSL has no include and a naga ``override`` cannot bound a loop, so compile time
+    specialisation here is a text substitution on the two lines arp_shadow.wgsl declares.
+    Each pattern must match exactly once. Zero matches means the shader renamed or removed
+    the constant, and compiling the unsubstituted source would hand every variant the pcf
+    kernel silently -- which is the failure this raises on instead of noting.
+    """
+    filt = int(filt)
+    taps = int(taps)
+    if filt not in (ARP_SHADOW_PCF, ARP_SHADOW_PCSS, ARP_SHADOW_VSM):
+        raise ShadowStageError("unknown shadow filter variant %d" % filt)
+    if taps < 1 or taps > 4096:
+        raise ShadowStageError("shadow tap count %d is out of range" % taps)
+    body = source
+    for name, value in ((VARIANT_FILTER, filt), (VARIANT_TAPS, taps)):
+        # Anchored to the start of a line, with only blanks before `const`, so the header
+        # comment that documents the two constants does not read as a second declaration.
+        pattern = r"(?m)^([ \t]*const[ \t]+%s[ \t]*:[ \t]*u32[ \t]*=[ \t]*)[^;\n]+(;)" % name
+        body, hits = re.subn(
+            pattern,
+            lambda match, constant=value: "%s%du%s" % (match.group(1), constant, match.group(2)),
+            body,
+        )
+        if hits != 1:
+            raise ShadowStageError(
+                "shader %s declares %s %d times, expected exactly 1"
+                % (SHADER_NAME, name, hits)
+            )
+    return body
+
+
+# ---------------------------------------------------------------------------
+# Small device helpers
+# ---------------------------------------------------------------------------
+
+
+def _align_of(device: Any, key: str, fallback: int) -> int:
+    """One device limit, read defensively.
+
+    ``device.limits`` spells its keys with dashes in wgpu-py 0.33 and an object attribute
+    spelling is not guaranteed, so both are tried before the fallback. The fallback is the
+    WebGPU floor of 256 rather than this adapter's 64: a stage built against a stub must
+    over align an offset, never under align it.
+    """
+    for name in (key, key.replace("-", "_")):
+        try:
+            value = device.limits[name]
+        except Exception:
+            value = getattr(device, name, None)
+        if value:
+            try:
+                return max(1, int(value))
+            except (TypeError, ValueError):
+                pass
+    return int(fallback)
+
+
+def _f32_bits(value: float) -> int:
+    """The u32 bit pattern of a float32, for the lanes a scratch record carries as bits."""
+    return int(np.float32(value).view(np.uint32))
+
+
+def _destroy(resource: Any) -> None:
+    """Release one wgpu object, tolerating a second release.
+
+    ``geometry.py`` records that a destroy of an already released buffer raises while a
+    destroy of a released texture is a silent no-op; a teardown that turned either into a
+    frame failure would be worse than the leak it is trying to avoid.
+    """
+    if resource is None:
+        return
+    try:
+        resource.destroy()
+    except Exception:
+        pass
+
+
+def _size_matches(texture: Any, res: int) -> bool:
+    """Whether a foreign texture is exactly ``res`` on a side."""
+    size = getattr(texture, "size", None)
+    if size is None:
+        return False
+    try:
+        return int(size[0]) == int(res) and int(size[1]) == int(res)
+    except (TypeError, ValueError, IndexError):
+        return False
+
+
+# ---------------------------------------------------------------------------
+# The stage
+# ---------------------------------------------------------------------------
+
+
+class ShadowStage:
+    """The shadow prepass, its moment blur and its two validation readbacks.
+
+    The contract shape is SPEC section 6.2: ``ensure`` prepares, ``encode`` records,
+    ``notes`` degrades, ``stats`` counts, ``reset`` forgets the reuse cache, ``dispose``
+    releases. Every method is safe to call more than once and safe to call alone, because
+    ``pipeline.py`` may drop this stage out of a frame after another one failed, and may
+    retry a frame after a drop.
+    """
+
+    def __init__(self, device: Any, adapter: Any = None) -> None:
+        if device is None:
+            raise ShadowStageError("ShadowStage needs a wgpu device")
+        self._device = device
+        self._adapter = adapter
+        # The stage writes its own uniforms, so it needs the queue. wgpu-py hangs it off the
+        # device, and a device that hides it is a device this stage cannot feed anyway.
+        self._queue = getattr(device, "queue", None)
+
+        # -- resolved settings, refreshed by ensure() and set_settings() --
+        self._enabled = True
+        self._res_wanted = DEFAULT_SHADOW_RESOLUTION
+        self._filter = ARP_SHADOW_PCF
+        self._taps = 16
+        self._radius = 1.6
+        self._spread = 1.0
+        self._blur_radius = 2.0
+        self._min_variance = 0.002
+        self._max_variance = 0.25
+        self._volume: Optional[ShadowVolume] = None
+
+        # -- attachments, owned unless dev6 supplied matching ones -------
+        self._res = 0
+        self._depth_tex: Optional[Any] = None
+        self._depth_view: Optional[Any] = None
+        self._moments_tex: Optional[Any] = None
+        self._moments_view: Optional[Any] = None
+        self._ping_tex: Optional[Any] = None
+        self._ping_view: Optional[Any] = None
+        self._blurred = False
+        self._field_tex: Optional[Any] = None
+        self._field_view: Optional[Any] = None
+        self._dummy_depth_tex: Optional[Any] = None
+        self._dummy_depth_view: Optional[Any] = None
+        self._dummy_float_tex: Optional[Any] = None
+        self._dummy_float_view: Optional[Any] = None
+        self._adopted: Dict[str, bool] = {}
+
+        # -- uniform buffers ---------------------------------------------
+        self._block_buffer: Optional[Any] = None
+        self._scratch_buffer: Optional[Any] = None
+        self._scratch_stride = 0
+        self._scratch_slots = 0
+        self._scratch_draws = -1
+        self._const_values = (0, 0, 0, 0)
+        self._dummy_table: Optional[Any] = None
+        self._dummy_params: Optional[Any] = None
+
+        # -- compiled state ----------------------------------------------
+        self._modules: Dict[Tuple[int, int], Any] = {}
+        self._pipelines: Dict[Tuple[Tuple[int, int], str], Any] = {}
+        self._layouts: Dict[str, Any] = {}
+        self._groups: Dict[str, Any] = {}
+        self._group_owner: Tuple[Any, ...] = ()
+
+        # -- the reuse cache, SPEC section 5.3 ---------------------------
+        self._painted_for: Optional[Tuple[Any, ...]] = None
+
+        # -- accounting --------------------------------------------------
+        self._paints = 0
+        self._reuses = 0
+        self._draw_calls = 0
+        self._draw_calls_last = 0
+        self._skipped_draws = 0
+        self._blurs = 0
+        self._probes = 0
+        self._rebuilds = 0
+        self._released = 0
+        self._truncations = 0
+        self._texture_creations = 0
+        self._ensure_ms = 0.0
+        self._encode_ms = 0.0
+        self._paint_ms = 0.0
+        self._blur_ms = 0.0
+        self._probe_ms = 0.0
+        self._notes: List[str] = []
+        self._disposed = False
+
+    # -- read only surface ------------------------------------------------
+
+    @property
+    def device(self) -> Any:
+        return self._device
+
+    @property
+    def resolution(self) -> int:
+        """The map edge that exists now; 0 before the first allocation."""
+        return int(self._res)
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self._enabled)
+
+    @property
+    def variant(self) -> Tuple[int, int]:
+        """The variant in force, as ``(filter_code, taps)``."""
+        return (int(self._filter), int(self._taps))
+
+    @property
+    def volume(self) -> Optional[ShadowVolume]:
+        """The light volume the map was last painted with, or ``None``."""
+        return self._volume
+
+    @property
+    def painted_for(self) -> Optional[Tuple[Any, ...]]:
+        """The key the current map contents answer to, ``None`` when there is no map."""
+        return self._painted_for
+
+    @property
+    def block_buffer(self) -> Optional[Any]:
+        """The ArpShadow uniform buffer, for a pass that wants it in its own group."""
+        return self._block_buffer
+
+    @property
+    def owns_attachments(self) -> bool:
+        """Whether the map textures are this stage's to destroy."""
+        return bool(self._depth_tex is not None) and not self._adopted.get("depth", False)
+
+    def shadow_block(self) -> Optional[np.ndarray]:
+        """The 32 lane ArpShadow block the map was painted with, for dev6 to publish."""
+        if self._volume is None:
+            return None
+        return np.array(self._volume.block, np.float32)
+
+    def views(self) -> Dict[str, Any]:
+        """The section 5.1 shadow keys and the textures and views behind them.
+
+        ``context.py`` copies this into ``ArpTargets``. A key is present with value ``None``
+        when that attachment does not exist -- the moment pair in a pcf frame, for
+        instance -- so a reader never has to guess whether the dictionary is stale.
+        """
+        return {
+            "shadow_depth": self._depth_tex,
+            "shadow_depth_view": self._depth_view,
+            "shadow_moments": self._moments_tex,
+            "shadow_moments_view": self._moments_view,
+            # The separable blur ping pongs the pair and lands its result back on the
+            # attachment it started from, so a blurred vsm frame reports the moments texture
+            # under the blurred key too. There is no third texture, and nothing downstream
+            # needs the un blurred moments once the blur has run.
+            "shadow_blurred": self._moments_tex if self._blurred else None,
+            "shadow_blurred_view": self._moments_view if self._blurred else None,
+            "shadow_moment_ping": self._ping_tex,
+            "shadow_moment_ping_view": self._ping_view,
+            "shadow_field": self._field_tex,
+            "shadow_field_view": self._field_view,
+        }
+
+    def sample_views(self) -> Dict[str, Any]:
+        """What a shading pass binds to sample the map, by name.
+
+        ``moments`` is the moment attachment, which after a vsm frame holds the *blurred*
+        result -- the blur writes back into it -- so a caller that samples this lane gets the
+        filtered moments rather than the light leak the blur exists to remove.
+        """
+        return {
+            "depth": self._depth_view,
+            "moments": self._moments_view,
+            "resolution": self._res,
+            "mode": mode_name(self._filter),
+        }
+
+    def set_settings(
+        self,
+        state: Optional[Dict[str, Any]] = None,
+        *,
+        mode: Any = None,
+        taps: Any = None,
+    ) -> Dict[str, Any]:
+        """Read ``shadow.*`` out of a normalised state, with explicit overrides.
+
+        Returns the resolved dict so a caller can log what it asked for. Nothing is
+        allocated here: :meth:`ensure` and :meth:`materialise` are what build anything, and
+        a caller that only wants the derived bias never touches a texture.
+        """
+        values = dict(state or {})
+        if "shadow.enable" in values:
+            self._enabled = bool(values["shadow.enable"])
+        res = int(_param_value(values, "shadow.resolution", DEFAULT_SHADOW_RESOLUTION))
+        self._res_wanted = max(16, min(res, 16384))
+        filt = mode_code(mode if mode is not None else _param_value(values, "shadow.mode", "pcf"))
+        self._filter = filt
+        self._taps = clamp_taps(taps if taps is not None else _param_value(values, "shadow.samples", 16))
+        self._radius = float(_param_value(values, "shadow.radius", 1.6))
+        self._spread = float(_param_value(values, "shadow.blocker", 1.0))
+        self._blur_radius = float(_param_value(values, "shadow.vsm_blur", 2.0))
+        self._min_variance = float(_param_value(values, "shadow.vsm_min_variance", 0.002))
+        self._max_variance = float(_param_value(values, "shadow.vsm_max_variance", 0.25))
+        return {
+            "enable": self._enabled,
+            "resolution": self._res_wanted,
+            "mode": mode_name(filt),
+            "filter": filt,
+            "samples": self._taps,
+            "radius": self._radius,
+            "blur": self._blur_radius,
+            "blocker_spread": self._spread,
+            "min_variance": self._min_variance,
+            "max_variance": self._max_variance,
+        }
+
+    # -- stage contract ---------------------------------------------------
+
+    def ensure(self, ctx: Any) -> None:
+        """Prepare for one frame of ``ctx``. Allocates nothing while ``shadow`` is off.
+
+        A resolution change releases the old attachments and drops the reuse key, which is
+        the whole of SPEC section 5.3's invalidation rule for this stage: the map is either
+        the map the frame wants or it is gone.
+        """
+        started = time.perf_counter()
+        try:
+            if self._disposed:
+                raise ShadowStageError("shadow stage is disposed")
+            state = getattr(ctx, "state", None) or {}
+            wanted_res = int(getattr(ctx, "shadow_resolution", 0) or 0)
+            settings = self.set_settings(state, mode=state.get("shadow.mode"), taps=state.get("shadow.samples"))
+            if wanted_res > 0:
+                self._res_wanted = max(16, min(wanted_res, 16384))
+            if not self._enabled:
+                # Off means off: no texture, no buffer, no shader module. Anything a previous
+                # frame left behind goes back, because a stage holding its map resident is
+                # indistinguishable from a stage that is still running.
+                if self._depth_tex is not None or self._block_buffer is not None:
+                    self._release("disabled")
+                self._res = 0
+                self._painted_for = None
+                return
+            self._ensure_block_buffer()
+        finally:
+            self._ensure_ms += (time.perf_counter() - started) * 1000.0
+
+    def encode(self, encoder: Any, ctx: Any, targets: Any) -> None:
+        """Record one frame's shadow work into ``encoder``.
+
+        This is the reuse point. When the scene revision, the resolution, the light, the
+        volume extent, the variant and the caster count are all unchanged, no pass is
+        opened, no draw is issued and no buffer is written, and ``stats()["shadow_reused"]``
+        grows instead. The draw count is what makes that provable rather than asserted: a
+        cache hit leaves ``shadow_draw_calls`` where it was.
+        """
+        started = time.perf_counter()
+        try:
+            if not self._enabled:
+                return
+            state = getattr(ctx, "state", None) or {}
+            self.set_settings(state)
+            if not self._enabled:
+                return
+            center, radius = _scene_bounds(ctx)
+            key = self._cache_key(
+                int(getattr(ctx, "scene_revision", 0) or 0),
+                state,
+                center,
+                radius,
+                getattr(ctx, "draws", None),
+            )
+            if key is not None and key == self._painted_for:
+                # A reuse issued no draws, and "last" means this encode. Leaving the previous
+                # frame's count here would make section 5.3 unprovable: the whole point of the
+                # counter is that a cache hit can be *seen*, and a stale 2 reads exactly like a
+                # map that was quietly repainted.
+                self._draw_calls_last = 0
+                self._reuses += 1
+                self._publish_block(ctx)
+                return
+            painted = self.paint(
+                encoder,
+                state=state,
+                center=center,
+                scene_radius=radius,
+                draws=getattr(ctx, "draws", None),
+                targets=targets,
+            )
+            if painted:
+                self._painted_for = key
+            self._publish_block(ctx)
+        finally:
+            self._encode_ms += (time.perf_counter() - started) * 1000.0
+
+    def _publish_block(self, ctx: Any) -> None:
+        """Leave ``ctx`` carrying the transform this frame's map was painted with.
+
+        The seam hands the frame the block the stage held at context build time, which is
+        last frame's volume whenever the light moved. That is one frame of a map read through
+        the wrong transform -- the same class of defect as packing two different light bases,
+        and it is invisible in the report because nothing failed. This stage owns the volume,
+        ``shadow`` is the first slot of SPEC section 5's frame order and ``shading`` is after
+        it, and the shading pass reads ``ctx.shadow`` at its own encode time, so publishing
+        here is what makes "the bytes the shading pass sees are the bytes the map was painted
+        with" true inside one frame instead of one frame late.
+        """
+        if self._volume is None:
+            return
+        try:
+            ctx.shadow = np.array(self._volume.block, np.float32)
+        except Exception as exc:  # noqa: BLE001 - a context that refuses the lane is a wiring fault
+            self._notes.append(
+                "frame context would not take the shadow block, so the shading pass reads "
+                "the previous one (%s)" % one_line(exc)
+            )
+
+    def _cache_key(
+        self,
+        revision: int,
+        state: Dict[str, Any],
+        center: Tuple[float, float, float],
+        radius: float,
+        draws: Any,
+    ) -> Tuple[Any, ...]:
+        """The section 5.3 identity of a map's contents.
+
+        ``(revision, res, dir_hash, extent)`` is the contract's tuple; the variant and the
+        caster count are added because both change what the map holds -- a vsm frame needs
+        the moment pair painted, and a draw set that gained a range gained a caster.
+        """
+        volume = resolve_volume(
+            state, center=center, scene_radius=radius, resolution=self._res_wanted
+        )
+        return (
+            revision,
+            volume.resolution,
+            volume.dir_hash,
+            round(volume.extent, 6),
+            (self._filter, self._taps),
+            _draw_signature(draws),
+        )
+
+    def notes(self) -> List[str]:
+        """Degrade notes given this round, oldest first. Read, not consumed."""
+        return list(self._notes)
+
+    def stats(self) -> Dict[str, Any]:
+        """Counts and CPU milliseconds.
+
+        ``shadow_reused`` is SPEC section 5.3's name for the cache hit. Every ``*_ms`` entry
+        brackets Python calls: there is no GPU timestamp in this build, so a big number here
+        means the app was busy, not that the map was expensive.
+        """
+        return {
+            "enabled": self._enabled,
+            "resolution": self._res,
+            "mode": mode_name(self._filter),
+            "samples": self._taps,
+            "shadow_paints": self._paints,
+            "shadow_reused": self._reuses,
+            "shadow_draw_calls": self._draw_calls,
+            "shadow_draw_calls_last": self._draw_calls_last,
+            "shadow_skipped_draws": self._skipped_draws,
+            "shadow_blurs": self._blurs,
+            "shadow_probes": self._probes,
+            "shadow_rebuilds": self._rebuilds,
+            "shadow_released": self._released,
+            "shadow_textures": self._texture_creations,
+            "shadow_truncations": self._truncations,
+            "shadow_painted_for": self._painted_for,
+            "shadow_scratch_slots": self._scratch_slots,
+            "shadow_variants": len(self._modules),
+            "shadow_ensure_ms": round(self._ensure_ms, 4),
+            "shadow_encode_ms": round(self._encode_ms, 4),
+            "shadow_paint_ms": round(self._paint_ms, 4),
+            "shadow_blur_ms": round(self._blur_ms, 4),
+            "shadow_probe_ms": round(self._probe_ms, 4),
+            "shadow_cpu_only": True,
+        }
+
+    def reset(self, reason: str) -> None:
+        """Drop the reuse cache so the next frame repaints. Contents stay resident."""
+        if self._painted_for is not None:
+            self._notes.append("shadow map cache dropped: %s" % one_line(reason)[:96])
+        self._painted_for = None
+
+    def dispose(self) -> None:
+        """Release every texture, buffer, layout, bind group and pipeline made here."""
+        if self._disposed:
+            return
+        self._disposed = True
+        self._release("dispose")
+        for buffer in (self._block_buffer, self._scratch_buffer, self._dummy_table, self._dummy_params):
+            _destroy(buffer)
+        self._block_buffer = None
+        self._scratch_buffer = None
+        self._dummy_table = None
+        self._dummy_params = None
+        self._scratch_slots = 0
+        self._scratch_draws = -1
+        self._groups.clear()
+        self._group_owner = ()
+        # The pipeline layout is dropped with the pipelines: wgpu-py does not take ownership
+        # of the layout object, so a rebuilt pipeline leaves one reachable from nowhere else.
+        self._layouts.clear()
+        self._pipelines.clear()
+        self._modules.clear()
+        self._volume = None
+        self._painted_for = None
+
+    # -- allocation -------------------------------------------------------
+
+    def materialise(self, resolution: Optional[int] = None) -> int:
+        """Build the map, the field and the uniform buffers for ``resolution``.
+
+        Public because a section 5.3 cache is only interesting once the map exists, and because a
+        test that measures "the 2048 texture is gone after a 1024 request" needs the
+        allocation to happen outside a frame. Idempotent at the same size; a different size
+        releases the old set first, which is the rebuild the contract asks for.
+        """
+        if self._disposed:
+            raise ShadowStageError("shadow stage is disposed")
+        res = int(resolution if resolution is not None else (self._res or self._res_wanted))
+        res = max(16, min(res, 16384))
+        if res != self._res:
+            if self._res:
+                self._notes.append(
+                    "shadow map rebuilt at %d texels (was %d)" % (res, self._res)
+                )
+            self._release("resolution")
+            self._res = res
+            self._rebuilds += 1
+            self._painted_for = None
+        self._ensure_block_buffer()
+        self._ensure_depth()
+        self._ensure_field()
+        return res
+
+    def _ensure_depth(self) -> None:
+        if self._depth_tex is not None:
+            return
+        usage = int(wgpu.TextureUsage.RENDER_ATTACHMENT) | int(wgpu.TextureUsage.TEXTURE_BINDING)
+        self._depth_tex = self._make_texture(
+            "arp-shadow-depth", (self._res, self._res, 1), DEPTH_FORMAT, usage
+        )
+        self._depth_view = self._depth_tex.create_view(label="arp-shadow-depth-view")
+
+    def _ensure_field(self) -> None:
+        """The r32float readback field, which is also a float dummy for unused bindings.
+
+        Sized to the map so ``cs_shadow_copy`` can write one texel per map texel, and it is
+        the texture a pcf or pcss pass binds at g3/1 and g3/2 where the shader still declares
+        a moment lane. Nothing in that variant reads it, and a second dummy texture for the
+        same purpose would be a larger allocation to say the same thing.
+        """
+        if self._field_tex is not None:
+            return
+        usage = (
+            int(wgpu.TextureUsage.STORAGE_BINDING)
+            | int(wgpu.TextureUsage.COPY_SRC)
+            | int(wgpu.TextureUsage.TEXTURE_BINDING)
+        )
+        self._field_tex = self._make_texture(
+            "arp-shadow-field", (self._res, self._res, 1), FIELD_FORMAT, usage
+        )
+        self._field_view = self._field_tex.create_view(label="arp-shadow-field-view")
+
+    def _ensure_moments(self) -> None:
+        """The rg16float pair, which only a vsm frame needs."""
+        if self._res <= 0:
+            self._res = self._res_wanted or DEFAULT_SHADOW_RESOLUTION
+        usage = int(wgpu.TextureUsage.RENDER_ATTACHMENT) | int(wgpu.TextureUsage.TEXTURE_BINDING)
+        if self._moments_tex is None:
+            self._moments_tex = self._make_texture(
+                "arp-shadow-moments", (self._res, self._res, 1), MOMENT_FORMAT, usage
+            )
+            self._moments_view = self._moments_tex.create_view(label="arp-shadow-moments-view")
+        if self._ping_tex is None:
+            self._ping_tex = self._make_texture(
+                "arp-shadow-moment-ping", (self._res, self._res, 1), MOMENT_FORMAT, usage
+            )
+            self._ping_view = self._ping_tex.create_view(label="arp-shadow-moment-ping-view")
+
+    def _make_texture(self, label: str, size: Tuple[int, int, int], fmt: str, usage: int) -> Any:
+        texture = self._device.create_texture(
+            label=label,
+            size=size,
+            usage=usage,
+            dimension=str(wgpu.TextureDimension.d2),
+            format=fmt,
+            mip_level_count=1,
+            # ARP is single sample by contract. The count is a literal and there is no
+            # probe: device.msaa_sample_count answers the shipped path's question, once, and
+            # a second opinion here is exactly how two code paths start disagreeing.
+            sample_count=1,
+        )
+        self._texture_creations += 1
+        return texture
+
+    def _release(self, reason: str) -> None:
+        """Destroy what the stage owns and forget the groups that named it.
+
+        Adopted attachments -- dev6's textures -- are dropped from the cache rather than
+        destroyed: this stage did not make them and cannot unmake them.
+        """
+        for name in ("depth", "moments", "ping", "field", "dummy_depth", "dummy_float"):
+            texture = getattr(self, "_%s_tex" % name)
+            if texture is None:
+                continue
+            if not self._adopted.get(name):
+                _destroy(texture)
+                self._released += 1
+            setattr(self, "_%s_tex" % name, None)
+            setattr(self, "_%s_view" % name, None)
+        self._adopted.clear()
+        self._groups.clear()
+        self._group_owner = ()
+        self._blurred = False
+        if reason == "disabled":
+            self._notes.append("shadow map released: shadow.enable is off")
+
+    def _ensure_block_buffer(self) -> None:
+        if self._block_buffer is not None:
+            return
+        self._block_buffer = self._device.create_buffer(
+            label="arp-shadow-block",
+            size=ARP_SHADOW_BLOCK_SIZE,
+            usage=int(wgpu.BufferUsage.UNIFORM) | int(wgpu.BufferUsage.COPY_DST),
+        )
+
+    def _ensure_scratch(self, draws: int) -> int:
+        """Grow the per draw scratch to ``draws`` ranges plus the pass constants.
+
+        Slot ``SHADOW_CONST_SLOTS + i`` holds ``vec4<u32>(i, 0, 0, 0)``: the vertex stage
+        reads lane 0 as the index of its ``ArpDraw`` record. One buffer and one bind group
+        therefore serve a whole caster list, with the record index arriving as a dynamic
+        offset instead of one bind group per range. Slots 0..4 hold the constants of the
+        blur, copy, acne and probe entries.
+
+        The table is written when it is (re)allocated and not again per paint, because its
+        contents depend only on how many slots there are.
+        """
+        stride = max(16, _align_of(self._device, "min-uniform-buffer-offset-alignment", 256))
+        need = SHADOW_CONST_SLOTS + max(0, int(draws))
+        if self._scratch_buffer is not None and self._scratch_slots >= need and stride == self._scratch_stride:
+            return self._scratch_stride
+        if self._scratch_buffer is not None:
+            _destroy(self._scratch_buffer)
+            self._released += 1
+            self._groups.pop("g0", None)
+            self._group_owner = ()
+        capacity = need + max(1, need // 2)
+        lanes = max(4, stride // 4)
+        data = np.zeros((capacity, lanes), np.uint32)
+        # Row SHADOW_CONST_SLOTS + i holds the index i, not i + SHADOW_CONST_SLOTS: the vertex
+        # stage reads the lane as an offset into ArpDraws, so the run of record indices starts
+        # at zero one row after the last constants slot.
+        if capacity > SHADOW_CONST_SLOTS:
+            data[SHADOW_CONST_SLOTS:, 0] = np.arange(
+                capacity - SHADOW_CONST_SLOTS, dtype=np.uint32
+            )
+        # Row 0 is the constants slot, so its lanes carry the pass parameters instead of the
+        # record index. Restating them here is what keeps a grow from wiping the values the
+        # blur or a probe wrote into a slot that outlived the buffer.
+        for index, value in enumerate(self._const_values[:4]):
+            data[0, index] = int(value) & 0xFFFFFFFF
+        self._scratch_buffer = self._device.create_buffer(
+            label="arp-shadow-scratch",
+            size=stride * capacity,
+            usage=int(wgpu.BufferUsage.UNIFORM) | int(wgpu.BufferUsage.COPY_DST),
+        )
+        self._write(self._scratch_buffer, data.reshape(-1).tobytes())
+        self._scratch_stride = stride
+        self._scratch_slots = capacity
+        self._scratch_draws = int(draws)
+        return stride
+
+    def _write(self, buffer: Any, payload: bytes) -> None:
+        if self._queue is None:
+            raise ShadowStageError("the device exposes no queue to write uniforms with")
+        self._queue.write_buffer(buffer, 0, payload)
+
+    def _write_slot(self, row: int, values: Sequence[int]) -> None:
+        """Put one ``vec4<u32>`` into scratch row ``row``.
+
+        A row per pass, not one row rewritten per pass, because two queue writes to the same
+        bytes before a single submit leave the buffer holding only the last of them: the row
+        and column blur passes would both run with the column radius. Row 0 is the constants
+        slot the copy, acne and probe entries read at offset 0; rows 1 and 2 are the two blur
+        axes; row 3 onward is reserved for a future entry and rows 5 and up hold draw indices.
+        """
+        if self._queue is None:
+            raise ShadowStageError("the device exposes no queue to write uniforms with")
+        stride = self._ensure_scratch(0)
+        record = np.zeros(4, np.uint32)
+        for index, value in enumerate(list(values)[:4]):
+            record[index] = int(value) & 0xFFFFFFFF
+        if int(row) == 0:
+            self._const_values = tuple(int(part) for part in record)
+        self._queue.write_buffer(self._scratch_buffer, stride * int(row), record.tobytes())
+
+    def _write_const(self, values: Sequence[int]) -> None:
+        """The constants slot (row 0): what a pass bound at dynamic offset 0 reads."""
+        self._write_slot(0, values)
+
+    # -- geometry plumbing ------------------------------------------------
+
+    def _draw_range(self, record: Any) -> Optional[Tuple[int, int, int]]:
+        """``(index_count, first_index, base_vertex)`` of one record, or ``None``.
+
+        ``first_index`` is ``index_base``: dev2's merged index buffer holds the source
+        ranges back to back, so the offset into it is where this range starts.
+        ``base_vertex`` is ``vertex_base``: the indices themselves were copied verbatim, so
+        they still name records inside their own geometry, and the fixed function add is
+        what turns one into an offset into the merged buffer. A record with no range is
+        skipped and counted rather than guessed at, because a zero length draw is how a
+        wrong offset turns into a stall instead of a note.
+        """
+        if record is None:
+            return None
+        count = int(getattr(record, "index_count", 0) or 0)
+        if count <= 0:
+            count = int(getattr(record, "prim_count", 0) or 0) * 3
+        if count <= 0:
+            return None
+        first = int(getattr(record, "index_base", 0) or 0)
+        return (count, first, int(getattr(record, "vertex_base", 0) or 0))
+
+    # -- pipelines --------------------------------------------------------
+
+    def _module(self, filt: int, taps: int) -> Any:
+        """The compiled shader for one variant, cached by pair.
+
+        The cache is the section 5.3 "a slider that changes only a radius costs no compile"
+        property: the radius is a scratch lane, so it never reaches here at all.
+        """
+        key = (int(filt), int(taps))
+        cached = self._modules.get(key)
+        if cached is not None:
+            return cached
+        source = set_variant_constants(read_source(), key[0], key[1])
+        try:
+            module = self._device.create_shader_module(
+                label="arp-shadow-%s-%d" % (mode_name(filt), taps), code=source
+            )
+        except Exception as exc:
+            raise ShadowStageError(
+                "shadow variant %s/%d failed to compile: %s"
+                % (mode_name(filt), taps, one_line(exc))
+            ) from exc
+        self._modules[key] = module
+        return module
+
+    def _layout(self, which: str) -> Any:
+        """One of the stage's three bind group layouts, built once and cached."""
+        cached = self._layouts.get(which)
+        if cached is not None:
+            return cached
+        all_stages = int(
+            wgpu.ShaderStage.VERTEX | wgpu.ShaderStage.FRAGMENT | wgpu.ShaderStage.COMPUTE
+        )
+        vertex_only = int(wgpu.ShaderStage.VERTEX)
+        read_stages = int(wgpu.ShaderStage.FRAGMENT | wgpu.ShaderStage.COMPUTE)
+        uniform = str(wgpu.BufferBindingType.uniform)
+        storage = str(wgpu.BufferBindingType.read_only_storage)
+        if which == "g0":
+            entries = [
+                {
+                    "binding": 2,
+                    "visibility": all_stages,
+                    "buffer": {
+                        "type": uniform,
+                        "has_dynamic_offset": False,
+                        "min_binding_size": ARP_SHADOW_BLOCK_SIZE,
+                    },
+                },
+                {
+                    "binding": 4,
+                    "visibility": vertex_only,
+                    "buffer": {
+                        "type": storage,
+                        "has_dynamic_offset": False,
+                        "min_binding_size": ARP_DRAW_RECORD_SIZE,
+                    },
+                },
+                {
+                    "binding": 5,
+                    "visibility": all_stages,
+                    "buffer": {
+                        "type": uniform,
+                        # The dynamic offset is the per draw record index. Without it the
+                        # stage would build one bind group per caster range per paint.
+                        "has_dynamic_offset": True,
+                        "min_binding_size": 16,
+                    },
+                },
+            ]
+        elif which == "g3":
+            entries = [
+                {
+                    "binding": 0,
+                    "visibility": read_stages,
+                    # A depth sample type is the only legal entry for a depth32float view.
+                    # There is no "texture_type" key in a bind group layout entry -- the view
+                    # the caller binds says whether it is depth -- so the three real fields
+                    # are all that appear here.
+                    "texture": {
+                        "sample_type": str(wgpu.TextureSampleType.depth),
+                        "view_dimension": str(wgpu.TextureViewDimension.d2),
+                        "multisampled": False,
+                    },
+                },
+                {
+                    "binding": 1,
+                    "visibility": read_stages,
+                    # Unfilterable float, not float: rg16float and r32float are both non
+                    # filterable formats in WebGPU, and a layout that asks for the filterable
+                    # sample type is rejected against either view. WGSL's texture_2d<f32> is
+                    # binding compatible with both spellings, and the library only ever
+                    # textureLoads these lanes, never samples them, so nothing is lost.
+                    "texture": {
+                        "sample_type": str(wgpu.TextureSampleType.unfilterable_float),
+                        "view_dimension": str(wgpu.TextureViewDimension.d2),
+                    },
+                },
+                {
+                    "binding": 2,
+                    "visibility": read_stages,
+                    # Unfilterable float, not float: rg16float and r32float are both non
+                    # filterable formats in WebGPU, and a layout that asks for the filterable
+                    # sample type is rejected against either view. WGSL's texture_2d<f32> is
+                    # binding compatible with both spellings, and the library only ever
+                    # textureLoads these lanes, never samples them, so nothing is lost.
+                    "texture": {
+                        "sample_type": str(wgpu.TextureSampleType.unfilterable_float),
+                        "view_dimension": str(wgpu.TextureViewDimension.d2),
+                    },
+                },
+                {
+                    "binding": 3,
+                    "visibility": vertex_only,
+                    "buffer": {
+                        "type": storage,
+                        "has_dynamic_offset": False,
+                        "min_binding_size": ARP_DRAW_PARAMS_SIZE,
+                    },
+                },
+            ]
+        elif which == "g4":
+            entries = [
+                {
+                    "binding": 0,
+                    "visibility": read_stages,
+                    "storage_texture": {
+                        "format": FIELD_FORMAT,
+                        "view_dimension": str(wgpu.TextureViewDimension.d2),
+                        # write_only is the enum's spelling; the WGSL side says `write` in
+                        # texture_storage_2d<r32float, write>. Two names, one access mode.
+                        "access": str(wgpu.StorageTextureAccess.write_only),
+                    },
+                }
+            ]
+        else:
+            raise ShadowStageError("unknown shadow bind group layout %s" % which)
+        layout = self._device.create_bind_group_layout(
+            label="arp-shadow-%s-layout" % which, entries=entries
+        )
+        self._layouts[which] = layout
+        return layout
+
+    def _empty_layout(self, index: int) -> Any:
+        """An entry less bind group layout, for a group this pass does not use.
+
+        A pipeline layout is a list indexed by group, so reaching group 3 from group 0 means
+        naming groups 1 and 2, and wgpu-py takes no ``None`` placeholder there. wgpu-core then
+        treats every named layout as one that must be bound, even an empty one, which is why
+        :meth:`_empty_group` exists next to it: an unbound empty group is a rejected draw, and
+        the shading pass's own frame and material groups are of no use to a prepass that
+        evaluates no material at all.
+        """
+        key = "empty%d" % index
+        cached = self._layouts.get(key)
+        if cached is not None:
+            return cached
+        layout = self._device.create_bind_group_layout(
+            label="arp-shadow-empty-g%d-layout" % index, entries=[]
+        )
+        self._layouts[key] = layout
+        return layout
+
+    def _empty_group(self, index: int) -> Any:
+        """The bind group that satisfies one empty layout."""
+        key = "empty_group%d" % index
+        cached = self._layouts.get(key)
+        if cached is not None:
+            return cached
+        group = self._device.create_bind_group(
+            label="arp-shadow-empty-g%d" % index, layout=self._empty_layout(index), entries=[]
+        )
+        self._layouts[key] = group
+        return group
+
+    def _pipeline_layout(self) -> Any:
+        cached = self._layouts.get("pipeline")
+        if cached is not None:
+            return cached
+        layout = self._device.create_pipeline_layout(
+            label="arp-shadow-layout",
+            bind_group_layouts=[
+                self._layout("g0"),
+                self._empty_layout(1),
+                self._empty_layout(2),
+                self._layout("g3"),
+                self._layout("g4"),
+            ],
+        )
+        self._layouts["pipeline"] = layout
+        return layout
+
+    def _bind_holes(self, pass_obj: Any) -> None:
+        """Bind the two empty groups a pipeline layout has to name.
+
+        One helper because every pass in this stage owes the same two binds, and a pass that
+        forgets one fails at draw time with a message that does not say which group.
+        """
+        # No dynamic offsets: an empty layout has no dynamic binding to offset, and wgpu
+        # counts the offsets it is given against the layout rather than ignoring extras.
+        pass_obj.set_bind_group(1, self._empty_group(1), ())
+        pass_obj.set_bind_group(2, self._empty_group(2), ())
+
+    def _vertex_state(self) -> List[Dict[str, Any]]:
+        """Eight float32x4 slots, stride 128 -- dev2's merged vertex record.
+
+        Delegated to ``geometry.vertex_attributes`` for the reason the renderer delegates:
+        the offsets must not drift from ``pack_vertices``. The struct in arp_shadow.wgsl is
+        named apart (``ArpShadowVertex``) but is layout identical.
+        """
+        from ..geometry import VERTEX_STRIDE, vertex_attributes
+
+        return [
+            {
+                "array_stride": int(VERTEX_STRIDE),
+                "step_mode": str(wgpu.VertexStepMode.vertex),
+                "attributes": vertex_attributes(),
+            }
+        ]
+
+    def _pipeline(self, filt: int, taps: int, role: str) -> Any:
+        """Build or fetch one pipeline of one variant. ``role`` picks the entry points."""
+        key = ((int(filt), int(taps)), role)
+        cached = self._pipelines.get(key)
+        if cached is not None:
+            return cached
+        module = self._module(filt, taps)
+        layout = self._pipeline_layout()
+        label = "arp-shadow-%s-%s-%d" % (role, mode_name(filt), taps)
+        multisample = {"count": 1, "mask": 0xFFFFFFFF, "alpha_to_coverage_enabled": False}
+        try:
+            if role == "paint":
+                # The pcf and pcss maps ARE the depth attachment, so the pass has no colour
+                # target at all and the fragment stage returns nothing. vsm writes (d, d*d)
+                # beside it, through the same triangles and the same depth test.
+                targets: List[Dict[str, Any]] = []
+                entry = SHADER_ENTRY_DEPTH
+                if filt == ARP_SHADOW_VSM:
+                    targets = [{"format": MOMENT_FORMAT}]
+                    entry = SHADER_ENTRY_MOMENTS
+                pipeline = self._device.create_render_pipeline(
+                    label=label,
+                    layout=layout,
+                    vertex={
+                        "module": module,
+                        "entry_point": SHADER_ENTRY_GEOMETRY,
+                        "buffers": self._vertex_state(),
+                    },
+                    fragment={"module": module, "entry_point": entry, "targets": targets},
+                    primitive={
+                        "topology": str(wgpu.PrimitiveTopology.triangle_list),
+                        "front_face": str(wgpu.FrontFace.ccw),
+                        # Nothing is culled: a leaf quad whose winding is wrong still has to
+                        # occlude, and two sided material is a shading decision.
+                        "cull_mode": str(wgpu.CullMode.none),
+                    },
+                    depth_stencil={
+                        "format": DEPTH_FORMAT,
+                        "depth_write_enabled": True,
+                        "depth_compare": str(wgpu.CompareFunction.less),
+                    },
+                    multisample=multisample,
+                )
+            elif role == "blur":
+                pipeline = self._device.create_render_pipeline(
+                    label=label,
+                    layout=layout,
+                    vertex={
+                        "module": module,
+                        "entry_point": SHADER_ENTRY_FULLSCREEN,
+                        "buffers": [],
+                    },
+                    fragment={
+                        "module": module,
+                        "entry_point": SHADER_ENTRY_BLUR,
+                        "targets": [{"format": MOMENT_FORMAT}],
+                    },
+                    primitive={
+                        "topology": str(wgpu.PrimitiveTopology.triangle_list),
+                        "front_face": str(wgpu.FrontFace.ccw),
+                        "cull_mode": str(wgpu.CullMode.none),
+                    },
+                    # No depth state: the blur reads and writes colour images only, and an
+                    # attachment here would be a cleared depth nobody samples.
+                    multisample=multisample,
+                )
+            elif role in ("copy", "acne", "probe"):
+                entry = {
+                    "copy": SHADER_ENTRY_COPY,
+                    "acne": SHADER_ENTRY_ACNE,
+                    "probe": SHADER_ENTRY_PROBE,
+                }[role]
+                # The compute descriptor is a dict under `compute`, unlike a render
+                # pipeline's separate vertex/fragment keys: same fields, one more level.
+                pipeline = self._device.create_compute_pipeline(
+                    label=label,
+                    layout=layout,
+                    compute={"module": module, "entry_point": entry},
+                )
+            else:
+                raise ShadowStageError("unknown shadow pass role %s" % role)
+        except ShadowStageError:
+            raise
+        except Exception as exc:
+            raise ShadowStageError("shadow pipeline %s failed: %s" % (label, one_line(exc))) from exc
+        self._pipelines[key] = pipeline
+        return pipeline
+
+    # -- bind groups ------------------------------------------------------
+
+    def _ensure_dummies(self) -> None:
+        """Two small textures that stand in for a lane a pass never reads.
+
+        wgpu records a usage for every binding a pass is handed, not only for the ones its
+        shader touches, so a texture cannot be both attached and bound as a sample in one
+        pass. The paint pass writes the depth map and the blur passes write a moment map, and
+        both of the layout's texture lanes still have to name something -- hence a small depth
+        texture and a small float texture, allocated once next to the map and never written.
+        """
+        if self._dummy_depth_tex is None:
+            self._dummy_depth_tex = self._make_texture(
+                "arp-shadow-dummy-depth",
+                (DUMMY_SIZE, DUMMY_SIZE, 1),
+                DEPTH_FORMAT,
+                int(wgpu.TextureUsage.TEXTURE_BINDING),
+            )
+            self._dummy_depth_view = self._dummy_depth_tex.create_view(
+                label="arp-shadow-dummy-depth-view"
+            )
+        if self._dummy_float_tex is None:
+            self._dummy_float_tex = self._make_texture(
+                "arp-shadow-dummy-float",
+                (DUMMY_SIZE, DUMMY_SIZE, 1),
+                FIELD_FORMAT,
+                int(wgpu.TextureUsage.TEXTURE_BINDING),
+            )
+            self._dummy_float_view = self._dummy_float_tex.create_view(
+                label="arp-shadow-dummy-float-view"
+            )
+
+    def _group(self, label: str, depth: Any, moments: Any, source: Any, params: Any) -> Any:
+        """One group 3, spelled out so each pass names exactly the views it may read."""
+        return self._device.create_bind_group(
+            label=label,
+            layout=self._layout("g3"),
+            entries=[
+                {"binding": 0, "resource": depth},
+                {"binding": 1, "resource": moments},
+                {"binding": 2, "resource": source},
+                {"binding": 3, "resource": params},
+            ],
+        )
+
+    def _bind_groups(self, draws: Any) -> Dict[str, Any]:
+        """The stage's bind groups, rebuilt whenever a resource inside them changes.
+
+        The owner tuple is the identity of every object the groups reference, and the objects
+        are kept in it, which is what makes the comparison sound: a bare ``id()`` cache can be
+        fooled by a freed object whose address came back, and holding the reference is exactly
+        how that address is kept from coming back.
+
+        There is one group 3 per pass rather than one shared group, because a pass may not
+        sample a texture it is also writing -- see :meth:`_ensure_dummies` for the lanes that
+        no shader reads and still have to be bound.
+        """
+        self._ensure_dummies()
+        table = getattr(draws, "table_buffer", None)
+        params = getattr(draws, "params_buffer", None)
+        owner = (
+            self._depth_tex,
+            self._moments_tex,
+            self._ping_tex,
+            self._field_tex,
+            self._dummy_depth_tex,
+            self._dummy_float_tex,
+            self._block_buffer,
+            self._scratch_buffer,
+            table,
+            params,
+        )
+        if self._groups and owner == self._group_owner:
+            return self._groups
+        if table is None:
+            table = self._fallback_table()
+        if params is None:
+            params = self._fallback_params()
+        moments = self._moments_view
+        if self._filter != ARP_SHADOW_VSM:
+            # A pcf or pcss frame never fills a moment pair, and the layout declares the lane
+            # because the shader declares it. The dummy is the honest stand in: no compiled
+            # branch of that variant can read it.
+            moments = self._dummy_float_view
+        groups = {
+            "g0": self._device.create_bind_group(
+                label="arp-shadow-g0",
+                layout=self._layout("g0"),
+                entries=[
+                    {"binding": 2, "resource": self._block_buffer},
+                    {"binding": 4, "resource": table},
+                    # The dynamic lane names ONE row, not the whole buffer: wgpu computes the
+                    # largest legal dynamic offset as "buffer size minus the bound size", so an
+                    # entry that binds all of the scratch leaves offset 0 as the only legal
+                    # value and every draw after the first would be rejected at draw time.
+                    {
+                        "binding": 5,
+                        "resource": {
+                            "buffer": self._scratch_buffer,
+                            "offset": 0,
+                            "size": self._scratch_stride,
+                        },
+                    },
+                ],
+            ),
+            # The caster pass: the depth map is its attachment, so nothing here may sample it.
+            "g3_paint": self._group(
+                "arp-shadow-g3-paint",
+                self._dummy_depth_view,
+                self._dummy_float_view,
+                self._dummy_float_view,
+                params,
+            ),
+            "g4": self._device.create_bind_group(
+                label="arp-shadow-g4",
+                layout=self._layout("g4"),
+                entries=[{"binding": 0, "resource": self._field_view}],
+            ),
+            # The readback entries: the map and the moments are samples here, never targets.
+            "g3_read": self._group(
+                "arp-shadow-g3-read",
+                self._depth_view,
+                moments,
+                self._dummy_float_view,
+                params,
+            ),
+        }
+        if self._filter == ARP_SHADOW_VSM:
+            # One group per blur axis: the source lane is the only difference, and each axis
+            # writes the texture the other one reads. A single group with a dynamic offset
+            # cannot express a swapped attachment.
+            groups["g3_x"] = self._group(
+                "arp-shadow-g3-blur-x",
+                self._dummy_depth_view,
+                self._dummy_float_view,
+                self._moments_view,
+                self._fallback_params(),
+            )
+            groups["g3_y"] = self._group(
+                "arp-shadow-g3-blur-y",
+                self._dummy_depth_view,
+                self._dummy_float_view,
+                self._ping_view,
+                self._fallback_params(),
+            )
+        self._groups = groups
+        self._group_owner = owner
+        return groups
+
+    def _fallback_table(self) -> Any:
+        """A one record, all zero ``ArpDraw`` array.
+
+        The layout declares binding 4, so wgpu wants something there even in a frame that
+        has no draw set. One zeroed record is the honest content: the record would describe
+        a zero length range, and the paint loop never gets that far.
+        """
+        if self._dummy_table is None:
+            self._dummy_table = self._device.create_buffer(
+                label="arp-shadow-empty-table",
+                size=ARP_DRAW_RECORD_SIZE,
+                usage=int(wgpu.BufferUsage.STORAGE),
+            )
+        return self._dummy_table
+
+    def _fallback_params(self) -> Any:
+        """A one row ``DrawParams`` array holding the identity matrix, for the same reason."""
+        if self._dummy_params is None:
+            row = np.zeros(ARP_DRAW_PARAMS_SIZE // 4, np.float32)
+            matrix = np.eye(4, dtype=np.float32)
+            row[0:16] = matrix.T.reshape(-1)
+            self._dummy_params = self._device.create_buffer(
+                label="arp-shadow-empty-params",
+                size=ARP_DRAW_PARAMS_SIZE,
+                usage=int(wgpu.BufferUsage.STORAGE) | int(wgpu.BufferUsage.COPY_DST),
+            )
+            self._write(self._dummy_params, row.tobytes())
+        return self._dummy_params
+
+    # -- painting ---------------------------------------------------------
+
+    def paint(
+        self,
+        encoder: Any,
+        *,
+        state: Optional[Dict[str, Any]] = None,
+        center: Optional[Sequence[float]] = None,
+        scene_radius: Optional[float] = None,
+        light_dir: Optional[Sequence[float]] = None,
+        resolution: Optional[int] = None,
+        draws: Any = None,
+        targets: Any = None,
+    ) -> bool:
+        """Record the prepass, and the blur if the variant is vsm.
+
+        Always paints; :meth:`encode` is what consults the reuse cache first. Returns True
+        when a pass was opened. ``draws`` is dev2's ``ArpDrawSet`` or any object with the
+        same five attributes.
+        """
+        if self._disposed:
+            raise ShadowStageError("shadow stage is disposed")
+        started = time.perf_counter()
+        volume = resolve_volume(
+            state or {},
+            light_dir=light_dir,
+            center=center,
+            scene_radius=scene_radius,
+            resolution=resolution or self._res or self._res_wanted,
+        )
+        self._volume = volume
+        self.materialise(volume.resolution)
+        self._adopt(targets)
+        if self._filter == ARP_SHADOW_VSM:
+            self._ensure_moments()
+        records = list(getattr(draws, "records", ()) or ())
+        count = min(len(records), MAX_SHADOW_DRAWS)
+        if len(records) > MAX_SHADOW_DRAWS:
+            self._truncations += 1
+            self._notes.append(
+                "shadow casters truncated at %d of %d ranges" % (MAX_SHADOW_DRAWS, len(records))
+            )
+        self._blurred = False
+        self._write(self._block_buffer, np.asarray(volume.block, np.float32).tobytes())
+        stride = self._ensure_scratch(count)
+        groups = self._bind_groups(draws)
+        drawn = self._paint_pass(encoder, groups, records[:count], stride, draws)
+        if self._filter == ARP_SHADOW_VSM:
+            self._blur_pass(encoder, groups)
+        self._paints += 1
+        self._paint_ms += (time.perf_counter() - started) * 1000.0
+        return drawn >= 0
+
+    def _paint_pass(
+        self,
+        encoder: Any,
+        groups: Dict[str, Any],
+        records: Sequence[Any],
+        stride: int,
+        draws: Any = None,
+    ) -> int:
+        """One render pass over the whole caster list; returns the ranges drawn."""
+        vsm = self._filter == ARP_SHADOW_VSM
+        colors: List[Dict[str, Any]] = []
+        if vsm:
+            colors.append(
+                {
+                    "view": self._moments_view,
+                    "resolve_target": None,
+                    # (1, 1) is what arp_shadow_moment_load documents as "nothing stored
+                    # here": the far plane and its own square, so an untouched texel reads as
+                    # fully lit instead of as a blocker that lights the whole map.
+                    "load_op": str(wgpu.LoadOp.clear),
+                    "store_op": str(wgpu.StoreOp.store),
+                    "clear_value": (1.0, 1.0, 0.0, 0.0),
+                }
+            )
+        render_pass = encoder.begin_render_pass(
+            label="arp-shadow-paint",
+            color_attachments=colors,
+            depth_stencil_attachment={
+                "view": self._depth_view,
+                "depth_load_op": str(wgpu.LoadOp.clear),
+                "depth_store_op": str(wgpu.StoreOp.store),
+                "depth_clear_value": 1.0,
+            },
+        )
+        drawn = 0
+        try:
+            render_pass.set_pipeline(self._pipeline(self._filter, self._taps, "paint"))
+            self._bind_holes(render_pass)
+            render_pass.set_bind_group(3, groups["g3_paint"], ())
+            render_pass.set_bind_group(4, groups["g4"], ())
+            if records:
+                # The merged buffers live on the draw set: one vertex buffer and one index
+                # buffer for the whole caster list, which is what makes a range a pair of
+                # offsets instead of a rebinding. The record fallback covers a stand in set
+                # that carries its buffers per range, which costs a rebinding and nothing else.
+                vertex_buffer = getattr(draws, "vertex_buffer", None) or getattr(records[0], "vertex_buffer", None)
+                index_buffer = getattr(draws, "index_buffer", None) or getattr(records[0], "index_buffer", None)
+                set_buffers = vertex_buffer is not None and index_buffer is not None
+                if set_buffers:
+                    render_pass.set_vertex_buffer(0, vertex_buffer, 0, 0)
+                    render_pass.set_index_buffer(
+                        index_buffer, str(wgpu.IndexFormat.uint32), 0, 0
+                    )
+                for position, record in enumerate(records):
+                    shape = self._draw_range(record)
+                    if shape is None or not set_buffers:
+                        self._skipped_draws += 1
+                        continue
+                    index_count, first_index, base_vertex = shape
+                    render_pass.set_bind_group(
+                        0, groups["g0"], (stride * (SHADOW_CONST_SLOTS + position),)
+                    )
+                    render_pass.draw_indexed(index_count, 1, first_index, base_vertex, 0)
+                    drawn += 1
+            else:
+                # A paint with no casters still has to bind the group it declared: the pass
+                # exists to clear the map, and an unbound group is a validation error even
+                # behind zero draws.
+                render_pass.set_bind_group(0, groups["g0"], (0,))
+        finally:
+            render_pass.end()
+        self._draw_calls += drawn
+        self._draw_calls_last = drawn
+        return drawn
+
+    def _blur_pass(self, encoder: Any, groups: Dict[str, Any]) -> None:
+        """Two fullscreen render passes: the separable moment blur, one axis each.
+
+        The blur cannot be a compute pass because rg16float is not a storage format here, so
+        the pair of attachments trades places: the row pass reads the painted moments and
+        writes the blurred copy, the column pass comes back. A zero radius still runs both --
+        the identity kernel -- because the map a vsm frame samples has to be the blurred one
+        either way, and skipping the pass would leave last frame's contents behind.
+        """
+        started = time.perf_counter()
+        pipeline = self._pipeline(self._filter, self._taps, "blur")
+        stride = self._scratch_stride or 16
+        plan = (
+            (0, 1, "g3_x", self._ping_view),
+            (1, 2, "g3_y", self._moments_view),
+        )
+        for axis, slot, group_name, destination in plan:
+            if destination is None:
+                continue
+            self._write_slot(slot, (axis, _f32_bits(self._blur_radius), self._taps, 0))
+            render_pass = encoder.begin_render_pass(
+                label="arp-shadow-blur-%s" % ("row" if axis == 0 else "column"),
+                color_attachments=[
+                    {
+                        "view": destination,
+                        "resolve_target": None,
+                        "load_op": str(wgpu.LoadOp.load),
+                        "store_op": str(wgpu.StoreOp.store),
+                    }
+                ],
+            )
+            try:
+                render_pass.set_pipeline(pipeline)
+                render_pass.set_bind_group(0, groups["g0"], (stride * slot,))
+                self._bind_holes(render_pass)
+                render_pass.set_bind_group(3, groups[group_name], ())
+                render_pass.set_bind_group(4, groups["g4"], ())
+                render_pass.draw(3, 1, 0, 0)
+            finally:
+                render_pass.end()
+            self._blurs += 1
+        self._blurred = True
+        self._blur_ms += (time.perf_counter() - started) * 1000.0
+
+    def _adopt(self, targets: Any) -> None:
+        """Take dev6's attachments when they are there and are the size the map needs.
+
+        A mismatched size is not adopted. Painting into a map whose edge is not the edge
+        ``ArpShadow.texel`` describes would make every bias, radius and penumbra in the
+        filter wrong by the ratio of the two, so the stage keeps its own texture and reports
+        the mismatch in ``notes()`` instead of quietly producing that picture.
+        """
+        if targets is None:
+            return
+        wanted = (
+            ("depth", getattr(targets, "shadow_depth", None), getattr(targets, "shadow_depth_view", None), DEPTH_FORMAT),
+            ("moments", getattr(targets, "shadow_moments", None), getattr(targets, "shadow_moments_view", None), MOMENT_FORMAT),
+            ("ping", getattr(targets, "shadow_moment_ping", None), getattr(targets, "shadow_moment_ping_view", None), MOMENT_FORMAT),
+        )
+        changed = False
+        for name, texture, view, fmt in wanted:
+            if view is None:
+                continue
+            if not _size_matches(texture, self._res):
+                if texture is not None:
+                    self._notes.append(
+                        "shadow %s attachment is not %d texels, the stage kept its own"
+                        % (name, self._res)
+                    )
+                continue
+            if getattr(texture, "format", fmt) != fmt:
+                self._notes.append(
+                    "shadow %s attachment is %s, not %s, so it was not adopted"
+                    % (name, getattr(texture, "format", "?"), fmt)
+                )
+                continue
+            holder = "_%s_tex" % name
+            current = getattr(self, holder)
+            if current is not None and current is not texture and not self._adopted.get(name):
+                _destroy(current)
+                self._released += 1
+                setattr(self, "_%s_view" % name, None)
+            setattr(self, holder, texture)
+            setattr(self, "_%s_view" % name, view)
+            self._adopted[name] = True
+            changed = True
+        if changed:
+            self._groups.clear()
+            self._group_owner = ()
+
+    # -- readback and probes ---------------------------------------------
+
+    def readback(
+        self,
+        entry: str = "copy",
+        *,
+        scratch: Optional[Sequence[int]] = None,
+        queue: Any = None,
+        timeout_s: float = 5.0,
+    ) -> Optional[np.ndarray]:
+        """Run one readback entry, copy the field out, and hand back a float array.
+
+        Not part of a frame: it opens its own encoder, submits it and blocks on the map.
+        That is the only way any of this reaches an assertion, since a depth32float
+        attachment has no COPY_SRC in WebGPU. ``entry`` is ``"copy"`` for the stored depth
+        field, ``"acne"`` for ``1 - arp_shadow_self_shadow`` and ``"probe"`` for the
+        variant's filter over a flat receiver. ``None`` means the map does not exist, which
+        is the honest answer for a stage that has never painted.
+        """
+        if self._depth_tex is None or self._field_tex is None:
+            return None
+        queue = queue or self._queue
+        if queue is None:
+            raise ShadowStageError("shadow readback needs a queue to submit to")
+        started = time.perf_counter()
+        if scratch is not None:
+            self._write_const(scratch)
+        pipeline = self._pipeline(self._filter, self._taps, entry)
+        groups = self._bind_groups(None)
+        encoder = self._device.create_command_encoder(label="arp-shadow-readback-%s" % entry)
+        compute = encoder.begin_compute_pass(label="arp-shadow-%s" % entry)
+        res = self._res
+        try:
+            compute.set_pipeline(pipeline)
+            compute.set_bind_group(0, groups["g0"], (0,))
+            self._bind_holes(compute)
+            compute.set_bind_group(3, groups["g3_read"], ())
+            compute.set_bind_group(4, groups["g4"], ())
+            cells = (res + SHADOW_WORKGROUP - 1) // SHADOW_WORKGROUP
+            compute.dispatch_workgroups(cells, cells, 1)
+        finally:
+            compute.end()
+        stride = _row_stride(res)
+        buffer = self._device.create_buffer(
+            label="arp-shadow-field-read",
+            size=stride * res,
+            usage=int(wgpu.BufferUsage.COPY_DST) | int(wgpu.BufferUsage.MAP_READ),
+        )
+        encoder.copy_texture_to_buffer(
+            {"texture": self._field_tex, "mip_level": 0, "origin": (0, 0, 0)},
+            {"buffer": buffer, "offset": 0, "bytes_per_row": stride, "rows_per_image": res},
+            (res, res, 1),
+        )
+        queue.submit([encoder.finish()])
+        try:
+            _map_and_read(buffer, timeout_s)
+            raw = np.frombuffer(buffer.read_mapped()[: stride * res], np.uint8)
+            wide = raw.reshape(res, stride // 4, 4)
+            field = np.ascontiguousarray(wide[:, :res, :]).view(np.float32)[:, :, 0].copy()
+        finally:
+            try:
+                buffer.unmap()
+            except Exception:
+                pass
+            _destroy(buffer)
+            self._released += 1
+        self._probes += 1
+        self._probe_ms += (time.perf_counter() - started) * 1000.0
+        return field
+
+    def probe_scratch(
+        self,
+        *,
+        receiver: float = 1.0,
+        radius: Optional[float] = None,
+        min_variance: Optional[float] = None,
+        max_variance: Optional[float] = None,
+    ) -> Tuple[int, int, int, int]:
+        """The four scratch lanes ``cs_shadow_probe`` wants.
+
+        Kept apart from :meth:`readback` so an assertion prints what it asked the filter for
+        instead of hiding four bit casts, and so a receiver depth taken from a known world
+        point is one ``volume.window_depth`` call away rather than arithmetic in a test.
+        """
+        return (
+            _f32_bits(receiver),
+            _f32_bits(self._radius if radius is None else radius),
+            _f32_bits(self._min_variance if min_variance is None else min_variance),
+            _f32_bits(self._max_variance if max_variance is None else max_variance),
+        )
+
+    def acne_scratch(self, radius: float, taps: int = 0) -> Tuple[int, int, int, int]:
+        """Scratch for ``cs_shadow_acne``: lane 0 the radius, lane 1 the tap override."""
+        return (_f32_bits(radius), int(taps) & 0xFFFFFFFF, 0, 0)
+
+
+# ---------------------------------------------------------------------------
+# Small helpers used by more than one method
+# ---------------------------------------------------------------------------
+
+
+def _row_stride(res: int) -> int:
+    """WebGPU's 256 byte ``bytes_per_row`` alignment for ``res`` float32 texels."""
+    return ((res * 4 + 255) // 256) * 256
+
+
+def _scene_bounds(ctx: Any) -> Tuple[Optional[Tuple[float, float, float]], float]:
+    """The volume centre and radius of ``ctx``, from the fields section 6.1 names.
+
+    ``scene_aabb`` wins over ``scene_radius`` for the centre because a model whose origin is
+    not its middle otherwise puts half the geometry outside the light volume; neither is
+    required to be there, in which case the volume is the unit sphere the defaults describe.
+    """
+    center: Optional[Tuple[float, float, float]] = None
+    radius = float(getattr(ctx, "scene_radius", 0.0) or 0.0)
+    aabb = getattr(ctx, "scene_aabb", None)
+    if aabb:
+        try:
+            low = np.asarray(aabb[0], np.float64).reshape(-1)
+            high = np.asarray(aabb[1], np.float64).reshape(-1)
+            if low.size >= 3 and high.size >= 3:
+                center = ((low[:3] + high[:3]) * 0.5).tolist()
+                if radius <= 0.0:
+                    radius = float(np.linalg.norm((high[:3] - low[:3]) * 0.5))
+        except (TypeError, ValueError):
+            center = None
+    return center, radius
+
+
+def _draw_signature(draws: Any) -> Tuple[Any, ...]:
+    """The identity of a caster list, without asking dev2 for a hash.
+
+    The record count and the buffer identities are what a shadow depends on: the same
+    ranges over the same buffers produce the same map, and a rebuilt ``ArpDrawSet`` is a
+    different object even when the counts match. The buffers are held in the tuple, which is
+    what keeps the ids from being reused by an unrelated allocation.
+    """
+    if draws is None:
+        return (0, None, None, None)
+    records = getattr(draws, "records", ()) or ()
+    return (
+        len(records),
+        getattr(draws, "table_buffer", None),
+        getattr(draws, "vertex_buffer", None),
+        getattr(draws, "index_buffer", None),
+    )
+
+
+def _map_and_read(buffer: Any, timeout_s: float) -> None:
+    """Block until ``buffer`` is mapped.
+
+    ``map_sync`` is what ``renderer.read_pixels`` uses and is preferred; a binding layer
+    that only offers ``map_async`` needs the promise pumped by hand, and that loop is
+    bounded so a lost device fails a test instead of parking one.
+    """
+    if hasattr(buffer, "map_sync"):
+        buffer.map_sync(int(wgpu.MapMode.READ))
+        return
+    promise = buffer.map_async(int(wgpu.MapMode.READ))
+    device = getattr(buffer, "_device", None)
+    deadline = time.perf_counter() + max(0.1, float(timeout_s))
+    while time.perf_counter() < deadline:
+        try:
+            if device is not None and hasattr(device, "poll"):
+                device.poll()
+        except Exception:
+            pass
+        try:
+            promise.sync_wait()
+        except Exception:
+            time.sleep(0.001)
+            continue
+        return
+    raise ShadowStageError("shadow readback did not map within %.1f s" % timeout_s)

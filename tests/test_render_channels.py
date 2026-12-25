@@ -2571,11 +2571,19 @@ class RenderChannelTest(unittest.TestCase):
                 # shipped set, which is why this exact-match list grows with them; nothing
                 # shipped loads them.
                 "arp_ground.wgsl",
+                "arp_hiz.wgsl",
                 "arp_lib_hiz.wgsl",
+                # The prepass side of the two libraries: ``arp_lib_hiz`` / ``arp_lib_shadow``
+                # are what a shading or AO pass includes to *read* a map, and these two are
+                # what the pass that *builds* it includes. Same family, different signature,
+                # so they cannot share a file -- one shading pass may not declare both.
+                "arp_lib_hiz_build.wgsl",
                 "arp_lib_shadow.wgsl",
+                "arp_lib_shadow_paint.wgsl",
                 "arp_mesh.wgsl",
                 "arp_post.wgsl",
                 "arp_shade.wgsl",
+                "arp_shadow.wgsl",
                 "background.wgsl",
                 "common.wgsl",
                 "debug.wgsl",

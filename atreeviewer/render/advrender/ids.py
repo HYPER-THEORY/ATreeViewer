@@ -71,7 +71,6 @@ __all__ = [
     "is_hit",
     "is_ground",
     "mip_chain_size",
-    "ortho_light_view_proj",
     "aabb_center_radius",
 ]
 
@@ -379,46 +378,8 @@ def _signed(word):
 
 
 # ---------------------------------------------------------------------------
-# Light space
+# Vectors and light volumes
 # ---------------------------------------------------------------------------
-
-
-def ortho_light_view_proj(light_dir, center, extent, near, far):
-    # type: (object, object, object, object, object) -> tuple
-    """The 16 row major floats of a shadow map's ``light_view_proj``.
-
-    ``light_dir`` is ``light.dir`` -- the *surface to light* direction, normalised
-    here -- so the eye sits at ``center + light_dir * (near + far) / 2`` and looks
-    back along it, which puts the scene centre at the middle of the light depth
-    window instead of at the near plane.  ``extent`` is the half size of the square
-    light frustum in world units (``shadow.extent``), and the projection is the
-    WebGPU window ``camera_util.perspective`` uses: NDC depth ``0..1``.
-
-    The result feeds ``abi.pack_shadow`` directly and is written as column major
-    there, like every matrix in ``ArpCamera`` and ``ArpShadow``.  Up is ``y`` with
-    ``camera_util.look_at``'s own fallback for a light straight overhead, so the
-    light basis agrees with the camera basis the rest of the frame uses.
-    """
-    toward = _direction(light_dir)
-    middle = _point(center, "light target")
-    reach = _number(extent, "light extent")
-    if reach <= 0.0:
-        _refuse("light extent", extent, "a positive number")
-    near_v = _number(near, "light near")
-    far_v = _number(far, "light far")
-    if far_v <= near_v:
-        _refuse("light far", far, "a value above light near")
-    depth = (near_v + far_v) * 0.5
-    eye = tuple(middle[axis] + toward[axis] * depth for axis in range(3))
-    view = _look_at(eye, middle, (0.0, 1.0, 0.0))
-    proj = [0.0] * 16
-    proj[0] = 1.0 / reach
-    proj[5] = 1.0 / reach
-    span = 1.0 / (near_v - far_v)
-    proj[10] = span
-    proj[11] = near_v * span
-    proj[15] = 1.0
-    return tuple(mat4_mul(proj, view))
 
 
 def _direction(value):
@@ -437,45 +398,6 @@ def _point(value, what):
     if len(parts) != 3:
         _refuse(what, value, "three numbers")
     return tuple(_number(part, what + " component") for part in parts)
-
-
-def _look_at(eye, target, up):
-    # type: (tuple, tuple, tuple) -> list
-    """Row major view matrix, the pure Python form of ``camera_util.look_at``.
-
-    Kept local and line for line equivalent -- including the straight-down fallback
-    and the degenerate cross product guard -- because a shadow pass whose light basis
-    differs from the camera basis by a sign is a whole frame of wrong depth.
-    """
-    forward = [target[axis] - eye[axis] for axis in range(3)]
-    if math.sqrt(sum(part * part for part in forward)) < 1.0e-6:
-        forward = [0.0, 0.0, -1.0]
-    length = math.sqrt(sum(part * part for part in forward))
-    z_axis = [-part / length for part in forward]
-    up_axis = list(up)
-    if abs(sum(z_axis[axis] * up_axis[axis] for axis in range(3))) > 0.999:
-        up_axis = ([0.0, 0.0, 1.0] if abs(z_axis[1]) > 0.99
-                   else [0.0, 1.0, 0.0])
-    x_axis = [up_axis[1] * z_axis[2] - up_axis[2] * z_axis[1],
-              up_axis[2] * z_axis[0] - up_axis[0] * z_axis[2],
-              up_axis[0] * z_axis[1] - up_axis[1] * z_axis[0]]
-    x_norm = math.sqrt(sum(part * part for part in x_axis))
-    if x_norm < 1.0e-6:
-        x_axis = [1.0, 0.0, 0.0]
-        x_norm = 1.0
-    x_axis = [part / x_norm for part in x_axis]
-    y_axis = [z_axis[1] * x_axis[2] - z_axis[2] * x_axis[1],
-              z_axis[2] * x_axis[0] - z_axis[0] * x_axis[2],
-              z_axis[0] * x_axis[1] - z_axis[1] * x_axis[0]]
-    rows = []
-    for basis in (x_axis, y_axis, z_axis):
-        shift = -sum(basis[axis] * eye[axis] for axis in range(3))
-        rows.append(list(basis) + [shift])
-    rows.append([0.0, 0.0, 0.0, 1.0])
-    flat = []
-    for row in rows:
-        flat.extend(row)
-    return flat
 
 
 def aabb_center_radius(aabb):

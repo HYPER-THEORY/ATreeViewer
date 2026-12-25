@@ -36,6 +36,7 @@ import ast
 import inspect
 import os
 import sys
+import types
 import unittest
 from functools import lru_cache
 
@@ -602,16 +603,49 @@ class ArpShadowBlockTest(unittest.TestCase):
         self.assertIsNotNone(context.hiz, "the hiz block is a shape, not a map, and stays")
 
     def test_a_registered_shadow_stage_gets_its_block(self):
-        seam = self._seam(object())
+        """The block is the stage's, byte for byte -- the seam packs no transform of its own.
+
+        ``shadow.py``'s ``ShadowVolume`` is the owner of ARP light space: its rows mirror
+        ``arp_shadow_light_basis``/``arp_shadow_ortho``/``arp_shadow_light_matrix`` and every
+        derived bias quantity reads that exact layout. A seam that packed its own ``ArpShadow``
+        would hand the shading pass a second roll about the light axis, i.e. a map written with
+        one uv basis and sampled with another, and nothing in the report would say so.
+        """
+        from atreeviewer.render.advrender import shadow as arp_shadow
+
+        volume = arp_shadow.resolve_volume(
+            {"shadow.extent": 1.2, "shadow.resolution": 512, "shadow.bias": 0.03,
+             "shadow.normal_bias": 0.02},
+            light_dir=(0.466, 0.744, 0.478), center=(0.0, 0.0, 0.0), scene_radius=3.5)
+        stage = types.SimpleNamespace(shadow_block=lambda: volume.block)
+        seam = self._seam(stage)
         context = ViewerRenderer._arp_context(seam, None, 64, 48)
-        packed = seam._arp_modules["abi"].pack_shadow(
-            seam._arp_modules["ids"].ortho_light_view_proj(
-                (0.466, 0.744, 0.478), (0.0, 0.0, 0.0), 1.2, 0.1, 10.0),
-            int(arp_params.default("shadow.resolution")), (1.0, 1.2), (0.0, 0.0, 0.0, 0.0))
+        self.assertIn("shadow", seam._arp.asked)
         block = bytes(context.shadow)
-        self.assertEqual(len(packed), len(block),
-                         "the block a shadow pass would fill is not the block the packer writes")
+        self.assertEqual(block, bytes(numpy.asarray(volume.block, numpy.float32).tobytes()),
+                         "the block the shading pass sees is not the block the map was "
+                         "painted with")
+        self.assertEqual(len(block), seam._arp_modules["abi"].SHADOW_BYTES,
+                         "a shadow block is 32 lanes of f32")
         self.assertTrue(any(block), "a registered pass was handed the all zero transform")
+        # The matrix row the two builders used to disagree about: the light axis is shared, the
+        # other two rows are not, so a seam that packed its own would differ here while still
+        # producing a plausible 128 byte payload.
+        self.assertEqual(list(numpy.frombuffer(block, numpy.float32)[:16]),
+                         list(numpy.asarray(volume.block, numpy.float32)[:16]),
+                         "the light transform was rebuilt somewhere other than the stage")
+
+    def test_a_stage_that_cannot_answer_hands_over_absence(self):
+        """No door, or a door with no volume yet, is a withheld block -- never a re-pack."""
+        for stage in (object(), types.SimpleNamespace(shadow_block=lambda: None),
+                      types.SimpleNamespace(
+                          shadow_block=lambda: (_ for _ in ()).throw(RuntimeError("gone")))):
+            seam = self._seam(stage)
+            context = ViewerRenderer._arp_context(seam, None, 64, 48)
+            self.assertIsNone(context.shadow,
+                              "a stage that could not name its block got a packed one anyway")
+            self.assertIn("shadow", seam._arp.asked)
+            self.assertIsNotNone(context.params, "the params block went missing with it")
 
     def test_a_pipeline_that_cannot_answer_keeps_the_frame(self):
         """``stage`` may be missing on a stand-in; the refusal is a withheld block, not a crash."""
