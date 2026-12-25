@@ -1,0 +1,489 @@
+// arp_lib_shadow.wgsl -- the shadow map's visibility term as a pure function library
+// (owner dev4, SPEC 5 step 5 and SPEC 14; the consumer that pins this API is
+// arp_shade.wgsl lines 20-45, which calls exactly ONE function from here).
+//
+// usage: the caller owns every binding and hands the resources in as arguments --
+//   @group(0) @binding(1) var<uniform> arp_params: ArpParams;
+//   @group(0) @binding(2) var<uniform> arp_shadow_block: ArpShadow;
+//   @group(3) @binding(2) var arp_shadow_depth: texture_depth_2d;
+//   @group(3) @binding(3) var arp_shadow_moments: texture_2d<f32>;
+//   @group(3) @binding(4) var arp_shadow_sampler: sampler;
+// and calls
+//
+//   fn arp_shadow_visibility(
+//       shadow: ArpShadow, params: ArpParams, depth_map: texture_depth_2d,
+//       moments: texture_2d<f32>, map_sampler: sampler,
+//       world: vec3<f32>, normal: vec3<f32>) -> f32
+//
+// The return value is a unit visibility term: 1.0 fully lit, 0.0 fully shadowed. It is
+// always finite and always inside [0, 1] for any finite input, because arp_shade.wgsl
+// multiplies it straight into a radiance and stores the product.
+//
+// ---------------------------------------------------------------------------
+// Zero bindings, zero entry points (SPEC 14)
+// ---------------------------------------------------------------------------
+// Both arp_shadow.wgsl (the pass that BUILDS the map and the moment map) and
+// arp_shade.wgsl (the pass that reads them) include this file, and the loader
+// concatenates an include chain into one module, so a @group/@binding or an entry point
+// declared here would appear twice the moment both passes exist. Every texture, the
+// sampler and both blocks therefore arrive as arguments.
+//
+// This file is concatenated BEFORE common.wgsl, so it names nothing from there: no
+// FrameUniform, DrawParams, Material, Varyings, srgb_to_linear, finalize, tangent_frame,
+// material_eval. Everything it needs from the ABI -- ArpShadow, ArpParams, the
+// ARP_SHADOW_* mode codes, ARP_MAX_SAMPLES, arp_r1, arp_unit_angle, arp_hash3 -- lives in
+// arp_abi.wgsl, which the loader always puts first.
+//
+// ---------------------------------------------------------------------------
+// Why every map read is a textureLoad, and why map_sampler goes unused
+// ---------------------------------------------------------------------------
+// Measured on this device with the wgpu 0.33 naga build, in this worktree:
+//
+//   textureSampleLevel(depth_map, map_sampler, uv, 0.0)   -> "Sample level (exact) type
+//                                                             has an invalid type"
+//
+// i.e. sampling a texture_depth_2d with an explicit level is refused, so a filtering
+// sampler cannot reach the map from a library function at all. textureLoad on a depth
+// texture compiles and is what every tap uses. Two consequences, both wanted:
+//
+//   * the bilinear weights a filtering sampler would have applied are gone, so a tap is
+//     one texel and the filter is the tap pattern instead. That is the ordinary PCF
+//     answer (a rotated jittered disk of N texel taps), it costs one load per tap instead
+//     of four, and it is exactly reproducible: no hardware filtering rounding sits between
+//     the map and the picture, which is what the pixel gate needs.
+//   * map_sampler is accepted and never used, because arp_shade.wgsl's pinned signature
+//     names it and the binding exists either way. Leaving it unused is the honest
+//     outcome of the measurement above, not an oversight: the sampler is there for a pass
+//     that samples a colour map, and a shadow map that cannot be sampled filtered has no
+//     use for one.
+//
+// The moment map is textureLoad for a different reason (arp_shade.wgsl states it and
+// raster.py's layout encodes it): shadow_moments is rg16float, which is not a
+// float-filterable format, so its binding says unfilterable-float and a filtered read of
+// it would fail PIPELINE creation, not shading.
+//
+// ---------------------------------------------------------------------------
+// The laws this file implements, so the block packer and this reader cannot drift
+// ---------------------------------------------------------------------------
+// ArpShadow.light_view_proj is the whole light transform (ids.ortho_light_view_proj
+// packed column major by abi.pack_shadow). A world point maps to
+//
+//   uv = (clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5)   window = clip.z
+//
+// with clip = light_view_proj * (world, 1) divided by clip.w when |clip.w| is large
+// enough to divide by. The uv y flip puts row 0 at the top the way every other ARP
+// attachment is read, and window is the WebGPU [0, 1] depth window, growing away from the
+// light, so an occluder is a texel whose window depth is SMALLER than the receiver's.
+//
+// ArpShadow.bias = (constant, slope scale, normal bias, texel world size):
+//   * constant (lane 24) and slope scale (lane 25) are window-depth amounts. The window
+//     offset applied to a receiver is clamp(constant + slope_scale * gradient, 0, 0.5),
+//     where gradient is the surface's own depth-gradient magnitude -- the tangent of the
+//     angle between the surface and the plane perpendicular to the light, capped, because
+//     a tan at exact grazing is unbounded and an unbounded bias erases the shadow.
+//   * normal bias (lane 26) is in SHADOW TEXELS and texel world size (lane 27) is world
+//     units per shadow texel, so their product is world units: the receiver sample is
+//     pushed along its own normal by that much and re-projected, which moves its uv as
+//     well as its depth. A zero texel world size (a block nobody packed) offsets nothing.
+//
+// ArpShadow.fade = (near, far) in the same window depth. A receiver at or past `far`
+// casts nothing: the shadow term is mixed out to 1.0 linearly across the pair. A pair that
+// does not increase (near == far, which is what the zero block carries) fades everything out,
+// so "the shadow pass never ran" and "shadow is off" land on identical bits, which is SPEC
+// 5.4's rule for every term.
+//
+// ArpShadow.texel = (1/rx, 1/ry, rx, ry) is deliberately NOT read here, and that is a
+// decision rather than an oversight: every tap in this file is expressed in TEXEL units, so
+// the quantity needed is the map's resolution, and textureDimensions() is the only source
+// that cannot disagree with the texture being loaded. A block that says 2048 while the
+// attachment is 1024 would move the disk pattern and the fade of a shadow rather than fail
+// loudly, which is the worst kind of pixel-gate drift. The two agree by construction (both
+// come from ids.shadow_resolution), and the res < 1 guard below is what a block that skipped
+// allocation altogether still has to pass through.
+//
+// What the BUILDER side (arp_shadow.wgsl) owes this reader, so the guards above are the
+// only behaviour at the volume edges: clear shadow_depth to window 1.0 and
+// shadow_moments to (1, 1) before drawing, so a texel nothing was drawn into is the
+// FARTHEST thing the map can say and never an occluder. Taps that run off the map edge
+// are clamped to the border texel (the clamp-to-edge behaviour map_sampler would have
+// given), which reads as "no occluder there" for the same reason.
+//
+// ---------------------------------------------------------------------------
+// Modes, from params.shadow_mode
+// ---------------------------------------------------------------------------
+//   ARP_SHADOW_PCF   shadow_samples taps of a rotated golden disk inside shadow_radius.
+//   ARP_SHADOW_PCSS  the same tap loop with a radius grown by a penumbra estimate that a
+//                    blocker search over radius * shadow_blocker texels produces, and an
+//                    early 1.0 when that search finds nothing in front of the receiver.
+//   ARP_SHADOW_VSM   the two-moment (Chebyshev, blended toward a hard edge past one
+//                    sigma of shadow_vsm_max_variance) test against the blurred moment
+//                    map the caller supplies.
+// Anything else runs the PCF branch, so an unpacked or unknown code shades rather than
+// doing something undefined.
+
+// The divide guards and the caps the laws above refer to. Named because six of them are
+// read back out of this text by tests/test_advrender_shadowlib.py's Python mirror.
+const ARP_SHADOW_W_GUARD: f32 = 1.0e-6;
+const ARP_SHADOW_FADE_GUARD: f32 = 1.0e-6;
+const ARP_SHADOW_BIAS_MAX: f32 = 0.5;
+const ARP_SHADOW_SLOPE_CAP: f32 = 4.0;
+const ARP_SHADOW_SLOPE_FLOOR: f32 = 1.0e-3;
+const ARP_SHADOW_VSM_SPAN: f32 = 1.0e-6;
+const ARP_SHADOW_PCSS_SPAN: f32 = 1.0e-6;
+const ARP_SHADOW_PCSS_KERNEL_MAX: f32 = 64.0;
+
+// ---------------------------------------------------------------------------
+// Projection
+// ---------------------------------------------------------------------------
+
+// The light direction as a unit vector. params.light_dir is normalised when the block is
+// packed (params.py says so), and a zero-length stand-in would make every slope term
+// below divide by nothing, so the guard returns a direction rather than a NaN.
+fn arp_shadow_light_dir(params: ArpParams) -> vec3<f32> {
+    let d = params.light_dir.xyz;
+    let squared = dot(d, d);
+    if (squared <= 1.0e-12) {
+        return vec3<f32>(0.0, 0.0, 1.0);
+    }
+    return d / sqrt(squared);
+}
+
+// Where a world point lands in the map: uv in xy, window depth in z, clip.w in lane w so
+// the caller can tell a point behind a perspective light from a point inside the volume.
+// The w guard is arp_abi.wgsl's own (arp_texel, arp_ndc_depth): a point exactly on the
+// eye plane comes back finite and enormous instead of NaN.
+fn arp_shadow_project(shadow: ArpShadow, world: vec3<f32>) -> vec4<f32> {
+    let clip = shadow.light_view_proj * vec4<f32>(world, 1.0);
+    let inv = select(1.0, 1.0 / clip.w, abs(clip.w) > ARP_SHADOW_W_GUARD);
+    let ndc = clip.xyz * inv;
+    return vec4<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5, ndc.z, clip.w);
+}
+
+fn arp_shadow_inside(uv: vec2<f32>) -> bool {
+    return uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0;
+}
+
+// Window depth units per world unit along the light axis. This is the LENGTH of the
+// projection's depth row, not one of its components: the row is the light axis rotated
+// and scaled, so a single component reads zero for the noon sun, which is the case a
+// viewer reaches most days. For ids.ortho_light_view_proj it is exactly 1/(far - near).
+fn arp_shadow_window_per_world(shadow: ArpShadow) -> f32 {
+    let m = shadow.light_view_proj;
+    return length(vec3<f32>(m[0][2], m[1][2], m[2][2]));
+}
+
+// ---------------------------------------------------------------------------
+// Adaptive bias
+// ---------------------------------------------------------------------------
+
+// The surface's depth-gradient magnitude: how many texels of window depth the surface
+// moves per texel it moves across the map, which is tan(incidence). A face lit head on
+// needs no slope term at all; a grazing face needs the most, and gets the cap rather than
+// infinity, because past half the volume depth the shadow is gone anyway and an
+// unbounded bias would have erased it at every grazing contact in the frame.
+fn arp_shadow_gradient(normal: vec3<f32>, light_dir: vec3<f32>) -> f32 {
+    let squared = dot(normal, normal);
+    if (squared <= 1.0e-12) {
+        return 1.0;
+    }
+    let ndl = abs(dot(normal, light_dir)) / sqrt(squared);
+    let side = sqrt(max(1.0 - ndl * ndl, 0.0));
+    return min(side / max(ndl, ARP_SHADOW_SLOPE_FLOOR), ARP_SHADOW_SLOPE_CAP);
+}
+
+// The window-depth bias for a receiver: constant plus the slope term, clamped into the
+// band the law above states.
+fn arp_shadow_bias_window(shadow: ArpShadow, gradient: f32) -> f32 {
+    return clamp(shadow.bias.x + shadow.bias.y * gradient, 0.0, ARP_SHADOW_BIAS_MAX);
+}
+
+// The normal offset in world units: bias.z shadow texels, each of which is bias.w world
+// units. Scaled by the texel world size so one knob means the same geometric distance at
+// 512 and at 4096, which is what shadow.resolution changing is not supposed to do.
+fn arp_shadow_normal_offset(shadow: ArpShadow) -> f32 {
+    return max(shadow.bias.z, 0.0) * max(shadow.bias.w, 0.0);
+}
+
+// ---------------------------------------------------------------------------
+// Tap pattern
+// ---------------------------------------------------------------------------
+
+// One tap of a unit disk, in texels: a golden-angle spiral whose radius is the sqrt of a
+// low discrepancy number (so the disk is area-uniform) and whose angle is another. Both
+// come from arp_abi.wgsl's arp_r1, so the pattern is a function of the tap index and one
+// per-surface-point seed and nothing else: no RNG, no noise texture, same picture twice.
+fn arp_shadow_disk_tap(index: u32, seed: f32) -> vec2<f32> {
+    let radius = sqrt(arp_r1(index, seed));
+    return arp_unit_angle(arp_r1(index, seed + 0.371)) * radius;
+}
+
+// A continuous texel coordinate plus an offset, rounded down and clamped into the map.
+// `base` is uv * resolution - 0.5, so floor(base) is the texel that contains uv, and the
+// clamp is the clamp-to-edge behaviour the map's sampler would have given.
+fn arp_shadow_texel(base: vec2<f32>, offset: vec2<f32>, res: vec2<f32>) -> vec2i {
+    let c = clamp(base + offset, vec2<f32>(0.0, 0.0), res - vec2<f32>(1.0, 1.0));
+    return vec2i(floor(c));
+}
+
+// ---------------------------------------------------------------------------
+// PCF
+// ---------------------------------------------------------------------------
+
+// The filtered test every mode ends up in: `samples` taps of a disk of this radius, each
+// one texel fetch compared against the biased receiver depth. A tap at or in front of the
+// limit is lit, so the answer is the fraction of the kernel that sees the light.
+fn arp_shadow_pcf(
+    depth_map: texture_depth_2d,
+    samples: u32,
+    base: vec2<f32>,
+    res: vec2<f32>,
+    radius: f32,
+    limit: f32,
+    seed: f32
+) -> f32 {
+    var lit = 0.0;
+    var used = 0.0;
+    for (var i: u32 = 0u; i < ARP_MAX_SAMPLES; i = i + 1u) {
+        if (i >= samples) { break; }
+        let coord = arp_shadow_texel(base, arp_shadow_disk_tap(i, seed) * radius, res);
+        let depth = textureLoad(depth_map, coord, 0);
+        lit = lit + select(0.0, 1.0, depth >= limit);
+        used = used + 1.0;
+    }
+    if (used <= 0.0) {
+        return 1.0;
+    }
+    return lit / used;
+}
+
+// ---------------------------------------------------------------------------
+// PCSS
+// ---------------------------------------------------------------------------
+
+// The blocker search: the same disk, wider by shadow_blocker, keeping only the texels
+// that are in front of the receiver. Returns (mean window depth, window spread of the
+// blockers, count), and a count of 0 means nothing was found: the receiver sees the light
+// and no kernel is needed.
+fn arp_shadow_blockers(
+    depth_map: texture_depth_2d,
+    samples: u32,
+    base: vec2<f32>,
+    res: vec2<f32>,
+    radius: f32,
+    limit: f32,
+    seed: f32
+) -> vec3<f32> {
+    var sum = 0.0;
+    var sum2 = 0.0;
+    var found = 0.0;
+    for (var i: u32 = 0u; i < ARP_MAX_SAMPLES; i = i + 1u) {
+        if (i >= samples) { break; }
+        let coord = arp_shadow_texel(base, arp_shadow_disk_tap(i, seed + 0.113) * radius, res);
+        let depth = textureLoad(depth_map, coord, 0);
+        if (depth < limit) {
+            sum = sum + depth;
+            sum2 = sum2 + depth * depth;
+            found = found + 1.0;
+        }
+    }
+    if (found <= 0.0) {
+        return vec3<f32>(0.0, 0.0, 0.0);
+    }
+    let mean = sum / found;
+    let spread = sqrt(max(sum2 / found - mean * mean, 0.0));
+    return vec3<f32>(mean, spread, found);
+}
+
+// PCSS. The light is directional, so there is no source point whose size could set a
+// penumbra and no distance ratio to divide by: what stands in for the light size is the
+// DEPTH SPREAD of the blockers themselves (a caster that occupies a range of depths and a
+// cluster of casters at different depths both blur the edge), and what stands in for the
+// blocker-to-receiver ratio is how far the receiver sits into the light volume. Contact
+// stays sharp, the far end of the volume gets the widest kernel, and shadow_blocker scales
+// both, which is what its description in params.py promises.
+fn arp_shadow_pcss(
+    depth_map: texture_depth_2d,
+    shadow: ArpShadow,
+    params: ArpParams,
+    samples: u32,
+    base: vec2<f32>,
+    res: vec2<f32>,
+    radius: f32,
+    receiver: f32,
+    bias: f32,
+    seed: f32
+) -> f32 {
+    let limit = receiver - bias;
+    let knob = max(params.shadow_blocker, 0.0);
+    let search = max(radius * knob, 1.0);
+    let block = arp_shadow_blockers(depth_map, samples, base, res, search, limit, seed);
+    if (block.z <= 0.0) {
+        return 1.0;
+    }
+    let per_world = max(arp_shadow_window_per_world(shadow), ARP_SHADOW_PCSS_SPAN);
+    let gap_world = max(receiver - block.x, 0.0) / per_world;
+    let spread_world = block.y / per_world;
+    let volume_world = 1.0 / per_world;
+    let reach = clamp(gap_world / max(volume_world, ARP_SHADOW_PCSS_SPAN), 0.0, 1.0);
+    let penumbra_world = spread_world * knob * reach;
+    let texel_world = max(shadow.bias.w, ARP_SHADOW_PCSS_SPAN);
+    // Never smaller than what was asked for, and capped, so a deep stack of casters cannot
+    // turn one lookup into a kernel the size of the map.
+    let kernel = min(radius + penumbra_world / texel_world,
+                     max(radius, ARP_SHADOW_PCSS_KERNEL_MAX));
+    return arp_shadow_pcf(depth_map, samples, base, res, kernel, limit, seed);
+}
+
+// ---------------------------------------------------------------------------
+// VSM
+// ---------------------------------------------------------------------------
+
+// The two-moment test on the blurred moment map the caller hands over: x is the mean
+// window depth of the casters, y the mean of its square, so the variance is
+// y - x*x and Chebyshev bounds the occluded fraction of a texel by
+// variance / (variance + delta^2) for a receiver delta behind the mean.
+//
+// Both variance knobs do real work here. shadow_vsm_min_variance floors the variance: in
+// a flat region the two moments agree to f32 precision, sigma2 comes out 0, and the bound
+// then answers 0 for every receiver behind the mean -- a hard fully shadowed edge across a
+// surface nothing is in front of. The floor keeps that region in the soft range the mode
+// exists for. shadow_vsm_max_variance ceilings it, which is what stops a heavily blurred
+// map from lighting the far side of a thin caster, and it is also the unit the blend below
+// measures in.
+//
+// The bound is an upper bound rather than an estimate, and near an edge it is loose: a
+// small delta pushes it toward 1, which is the halo VSM is known for and which makes a thin
+// caster glow at its own silhouette. Past one sigma of the ceiling variance the answer is
+// therefore ramped to 0 over the next sigma, which puts the core of the shadow back down;
+// inside one sigma the bound is untouched.
+fn arp_shadow_vsm(
+    moments: texture_2d<f32>,
+    coord: vec2i,
+    params: ArpParams,
+    receiver: f32
+) -> f32 {
+    let m = textureLoad(moments, coord, 0);
+    let mean = m.r;
+    let min_variance = max(params.shadow_vsm_min_variance, 0.0);
+    let max_variance = max(params.shadow_vsm_max_variance, min_variance);
+    let sigma2 = clamp(m.g - mean * mean, min_variance, max_variance);
+    let delta = receiver - mean;
+    if (delta <= 0.0) {
+        return 1.0;
+    }
+    let bound = sigma2 / (sigma2 + delta * delta);
+    let sigmas = delta / sqrt(max(max_variance, ARP_SHADOW_VSM_SPAN));
+    let beyond = clamp(sigmas - 1.0, 0.0, 1.0);
+    return clamp(bound * (1.0 - beyond), 0.0, 1.0);
+}
+
+// ---------------------------------------------------------------------------
+// The fade to no shadow
+// ---------------------------------------------------------------------------
+
+// 1.0 at or before fade.x, 0.0 at or after fade.y, linear between. A pair that does not
+// increase is the block nobody packed: there is no range to fade across, so the answer is the
+// unshadowed end of it everywhere, which is what makes "the shadow pass never ran" and "shadow
+// is off" agree on every texel rather than on all but a millionth of one.
+fn arp_shadow_fade_weight(shadow: ArpShadow, receiver: f32) -> f32 {
+    let start = shadow.fade.x;
+    let stop = shadow.fade.y;
+    if (stop <= start + ARP_SHADOW_FADE_GUARD) {
+        return 0.0;
+    }
+    return clamp((stop - receiver) / (stop - start), 0.0, 1.0);
+}
+
+// ---------------------------------------------------------------------------
+// The one public function
+// ---------------------------------------------------------------------------
+
+fn arp_shadow_visibility(
+    shadow: ArpShadow,
+    params: ArpParams,
+    depth_map: texture_depth_2d,
+    moments: texture_2d<f32>,
+    map_sampler: sampler,
+    world: vec3<f32>,
+    normal: vec3<f32>
+) -> f32 {
+    // (1) Off answers first, before a single texture coordinate is computed, so "off" and
+    // "the shadow pass never ran" cannot differ by one bit anywhere in the frame.
+    if (params.shadow_enable == 0u) {
+        return 1.0;
+    }
+
+    // A normal that points nowhere still has to bias somewhere: facing the light is the
+    // one choice that adds no slope term and no offset direction of its own, which is the
+    // behaviour a degenerate vertex normal asked for in arp_shade.wgsl.
+    let light_dir = arp_shadow_light_dir(params);
+    var n = light_dir;
+    let nn = dot(normal, normal);
+    if (nn > 1.0e-12) {
+        n = normal / sqrt(nn);
+    }
+
+    // (2) The receiver sample is pushed along its own normal and re-projected, so the uv
+    // moves with the depth. Then the window bias handles what a normal offset cannot: a
+    // surface whose depth gradient is steep against the light axis.
+    let shifted = world + n * arp_shadow_normal_offset(shadow);
+    let p = arp_shadow_project(shadow, shifted);
+
+    // (3) Outside the light volume, in every direction it can be outside. clip.w is 1 for
+    // an orthographic light, so the first test also catches the all zero block -- a shadow
+    // transform nobody packed -- and answers it the same way as "off".
+    if (p.w <= ARP_SHADOW_W_GUARD) {
+        return 1.0;
+    }
+    if (!arp_shadow_inside(p.xy)) {
+        return 1.0;
+    }
+    // A receiver in front of the light-side wall has nothing between it and the light.
+    if (p.z <= 0.0) {
+        return 1.0;
+    }
+
+    let res = vec2<f32>(textureDimensions(depth_map, 0u));
+    if (res.x < 1.0 || res.y < 1.0) {
+        return 1.0;
+    }
+    let base = p.xy * res - vec2<f32>(0.5, 0.5);
+    let receiver = p.z;
+    let samples = min(max(params.shadow_samples, 1u), ARP_MAX_SAMPLES);
+    let radius = max(params.shadow_radius, 0.0);
+    let gradient = arp_shadow_gradient(n, light_dir);
+    let bias = arp_shadow_bias_window(shadow, gradient);
+    // Per surface point, not per screen texel: the pattern a tap loop rotates by is stable
+    // while a surface holds still, which is what lets TAA average the residual instead of
+    // boiling it, and the camera block is not this function's to reach for a frame counter.
+    let seed = arp_hash3(world.x, world.y, world.z);
+
+    var vis = 1.0;
+    if (params.shadow_mode == ARP_SHADOW_VSM) {
+        let mres = vec2<f32>(textureDimensions(moments));
+        let coord = arp_shadow_texel(base, vec2<f32>(0.0, 0.0), min(mres, res));
+        vis = arp_shadow_vsm(moments, coord, params, receiver);
+    } else if (params.shadow_mode == ARP_SHADOW_PCSS) {
+        vis = arp_shadow_pcss(depth_map, shadow, params, samples, base, res, radius,
+                              receiver, bias, seed);
+    } else {
+        vis = arp_shadow_pcf(depth_map, samples, base, res, radius, receiver - bias, seed);
+    }
+
+    // (4) Dissolve the term across ArpShadow.fade, then make the answer safe.
+    //
+    // The band test is written as two negated compares joined by AND because that is the
+    // only shape that keeps a legitimate 0.0 (a fully shadowed texel, which is what the
+    // whole mode exists to produce) while still catching the one input that cannot be
+    // ordered at all: a NaN fails >= 0.0 AND fails <= 1.0, so it is the only value that
+    // takes the early return. A single negated compare would have been the obvious way to
+    // reject a NaN and would have erased every hard shadow in the frame, so it stays out.
+    // Everything above this line already lands inside [0, 1], so the clamp is a formality
+    // for a value that came from an out of range texture load; the builder's clear to
+    // window 1.0 is what keeps it from being needed in practice.
+    vis = 1.0 - (1.0 - vis) * arp_shadow_fade_weight(shadow, receiver);
+    if (!(vis >= 0.0) && !(vis <= 1.0)) {
+        return 1.0;
+    }
+    return clamp(vis, 0.0, 1.0);
+}
