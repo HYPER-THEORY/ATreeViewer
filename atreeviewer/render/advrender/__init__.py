@@ -34,6 +34,7 @@ from __future__ import annotations
 
 __all__ = [
     "abi",
+    "context",
     "ids",
     "loader",
     "params",

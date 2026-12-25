@@ -46,10 +46,12 @@ __all__ = [
     "I32_MIN",
     "I32_MAX",
     "R1_STEP",
-    "HASH_XY",
-    "HASH_YY",
-    "HASH_Z",
-    "HASH_SCALE",
+    "HASH_X_MUL",
+    "HASH_Y_MUL",
+    "HASH_Z_MUL",
+    "HASH_MIX_A",
+    "HASH_MIX_B",
+    "HASH_OUTPUT_SCALE",
     "UNIT_CIRCLE",
     "HALTON_BASES",
     "MAX_MIP_LANES",
@@ -96,14 +98,22 @@ ARP_MISS = 0
 COVERAGE_HIT = 1
 COVERAGE_MISS = 0
 
-#: ``arp_r1``'s step, and the coefficients of ``arp_hash2``/``arp_hash3``.  These
+#: ``arp_r1``'s step, and the multipliers of ``arp_hash2``/``arp_hash3``.  These
 #: literals are the sequence; a change here changes every sampled frame, so the test
 #: reads them out of the shader text rather than trusting this list.
+#:
+#: The hash is an integer mix, not ``sin(x * 127.1) * 43758.5453``. That form lost most
+#: of its entropy at binary32 precision (2400 screen texels gave 803 distinct values) and
+#: depended on a transcendental whose result differs between the shader and the host, so
+#: no Python mirror could reproduce a frame. Every step below is exact u32 arithmetic, and
+#: the output is a 24 bit integer over 2^24, which binary32 represents without rounding.
 R1_STEP = 0.6180339887
-HASH_XY = 127.1
-HASH_YY = 311.7
-HASH_Z = 74.7
-HASH_SCALE = 43758.5453
+HASH_X_MUL = 0x27D4EB2F
+HASH_Y_MUL = 0x9E3779B9
+HASH_Z_MUL = 0x85EBCA6B
+HASH_MIX_A = 0x7FEB352D
+HASH_MIX_B = 0x846CA68B
+HASH_OUTPUT_SCALE = 5.96046448e-8
 
 #: ``arp_unit_angle`` turns a low discrepancy number into a direction with this
 #: literal, which is the double rounded to the digits the shader spells.
@@ -137,21 +147,37 @@ def frac(value):
     return number - math.floor(number)
 
 
+def _hash_bits(value):
+    # type: (object) -> int
+    """``bitcast<u32>(x)`` of a binary32 coordinate, which is what the shader mixes."""
+    return struct.unpack("<I", struct.pack("<f", f32(_number(value, "hash coordinate"))))[0]
+
+
+def _hash_mix(word):
+    # type: (int) -> int
+    """The avalanche stage both ``arp_hash2`` and ``arp_hash3`` end with."""
+    h = word & U32_MAX
+    h ^= h >> 16
+    h = (h * HASH_MIX_A) & U32_MAX
+    h ^= h >> 15
+    h = (h * HASH_MIX_B) & U32_MAX
+    h ^= h >> 16
+    return h
+
+
 def hash2(x, y):
     # type: (object, object) -> float
     """``arp_hash2``: a stable hash of a texel, in ``0..1``."""
-    s = f32(f32(math.sin(f32(_number(x, "hash x") * HASH_XY
-                              + _number(y, "hash y") * HASH_YY))) * HASH_SCALE)
-    return f32(frac(s))
+    h = _hash_mix((_hash_bits(x) * HASH_X_MUL + _hash_bits(y) * HASH_Y_MUL) & U32_MAX)
+    return f32(float(h >> 8) * HASH_OUTPUT_SCALE)
 
 
 def hash3(x, y, z):
     # type: (object, object, object) -> float
     """``arp_hash3``: the same hash with a third axis, for a per layer offset."""
-    s = f32(f32(math.sin(f32(_number(x, "hash x") * HASH_XY
-                              + _number(y, "hash y") * HASH_YY
-                              + _number(z, "hash z") * HASH_Z))) * HASH_SCALE)
-    return f32(frac(s))
+    h = _hash_mix((_hash_bits(x) * HASH_X_MUL + _hash_bits(y) * HASH_Y_MUL
+                   + _hash_bits(z) * HASH_Z_MUL) & U32_MAX)
+    return f32(float(h >> 8) * HASH_OUTPUT_SCALE)
 
 
 def r1(index, offset=0.0):

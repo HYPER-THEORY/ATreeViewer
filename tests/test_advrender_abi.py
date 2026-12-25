@@ -125,6 +125,37 @@ def frac(value):
     return value - math.floor(value)
 
 
+def bits(value):
+    # type: (float) -> int
+    """``bitcast<u32>`` of a binary32 value, the shader's own reading of a coordinate."""
+    return struct.unpack("<I", struct.pack("<f", f32(value)))[0]
+
+
+def mix_from_text(body, inputs):
+    # type: (str, tuple) -> float
+    """Re-evaluate an ``arp_hash*`` body in Python, using only what its text spells.
+
+    The constants, the avalanche shifts, the output shift and the scale are read out of
+    the shader source; the test then demands that ``ids.hash*`` agree bit for bit. Nothing
+    here imports the expression from ``ids``, which is the whole point: a host mirror that
+    was edited to match itself proves nothing.
+    """
+    words = ids.U32_MAX
+    mult = [int(token, 16) for token in re.findall(r"0x([0-9A-Fa-f]{8})u", body)]
+    shifts = [int(token) for token in re.findall(r"h \^ \(h >> (\d+)u\)", body)]
+    out_shift = int(re.search(r"f32\(h >> (\d+)u\)", body).group(1))
+    scale = float(re.search(r"\* ([0-9.eE+-]+);", body).group(1))
+    h = 0
+    for value, factor in zip(inputs, mult):
+        h = (h + bits(value) * factor) & words
+    # The last constant of a three axis hash is a mix constant, not an input multiplier.
+    for index, shift in enumerate(shifts):
+        if index:
+            h = (h * mult[len(inputs) + index - 1]) & words
+        h ^= h >> shift
+    return f32(float(h >> out_shift) * scale)
+
+
 def col_major(matrix):
     # type: (tuple) -> tuple
     """Column major expansion of a row major 16 tuple."""
@@ -417,16 +448,22 @@ class ShaderLayoutTest(unittest.TestCase):
         self.assertIsNotNone(match, "arp_r1 no longer multiplies by a literal step")
         self.assertAlmostEqual(float(match.group(1)), ids.R1_STEP, places=9)
         self.assertIn("v - floor(v)", body.replace("\n", " ").replace("  ", " "))
-        for name, coefficients in (("arp_hash2", (ids.HASH_XY, ids.HASH_YY, ids.HASH_SCALE)),
-                                   ("arp_hash3", (ids.HASH_XY, ids.HASH_YY, ids.HASH_Z,
-                                                  ids.HASH_SCALE))):
+        for name, multipliers in (("arp_hash2", (ids.HASH_X_MUL, ids.HASH_Y_MUL,
+                                                 ids.HASH_MIX_A, ids.HASH_MIX_B)),
+                                  ("arp_hash3", (ids.HASH_X_MUL, ids.HASH_Y_MUL,
+                                                 ids.HASH_Z_MUL, ids.HASH_MIX_A,
+                                                 ids.HASH_MIX_B))):
             body = function_body(name)
-            literals = [float(value) for value in re.findall(r"[0-9]+\.[0-9]+", body)]
-            for want in coefficients:
-                self.assertIn(want, literals,
-                              "%s does not carry the coefficient %r the host uses"
-                              % (name, want))
-            self.assertIn("s - floor(s)", body)
+            spelled = [int(token, 16) for token in
+                       re.findall(r"0x([0-9A-Fa-f]{8})u", body)]
+            self.assertEqual(spelled, list(multipliers),
+                             "%s does not mix the constants the host mirrors" % name)
+            self.assertIn("* 5.96046448e-8;", body,
+                          "%s no longer scales by 2^-24, the exactness the mirror needs"
+                          % name)
+            self.assertNotIn("sin(", body,
+                             "%s went back to a transcendental, which cannot be mirrored"
+                             % name)
 
     def test_uniform_bytes_names_every_block(self):
         self.assertEqual(abi.block_sizes(),
@@ -1020,36 +1057,38 @@ class VisibilityIdTest(unittest.TestCase):
 
 class SamplingTest(unittest.TestCase):
 
-    def test_hash2_is_the_shader_expression_in_f32(self):
+    def test_hash2_is_the_shader_expression_in_u32(self):
         body = function_body("arp_hash2")
-        match = re.search(r"sin\(x \* ([0-9.]+) \+ y \* ([0-9.]+)\) \* ([0-9.]+)", body)
-        self.assertIsNotNone(match, "arp_hash2's expression changed shape")
-        ax, ay, scale = (float(match.group(index)) for index in (1, 2, 3))
         for x, y in ((0.0, 0.0), (1.0, 2.0), (37.0, 19.0), (639.0, 479.0),
-                     (1.0, 1000.0), (17.0, 42.0)):
-            value = f32(f32(math.sin(f32(x * ax + y * ay))) * scale)
-            want = frac(value)
+                     (1.0, 1000.0), (17.0, 42.0), (40000.0, 1.0)):
+            want = mix_from_text(body, (x, y))
             self.assertEqual(ids.hash2(x, y), want,
                              "ids.hash2(%g, %g) is not the shader expression" % (x, y))
             self.assertEqual(ids.hash2(int(x), int(y)), want,
                              "integer texel coordinates changed the answer")
+            self.assertGreaterEqual(want, 0.0)
+            self.assertLess(want, 1.0)
+        # The reason the mix replaced sin: a screen of texels has to spread out, and it
+        # has to still spread out at coordinates the old form collapsed.
+        grid = [ids.hash2(float(index % 1280), float(index // 1280))
+                for index in range(2400)]
+        self.assertEqual(len(set(grid)), 2400, "the hash repeated itself over one screen")
+        far = [ids.hash2(float(index) * 40000.0, float(index)) for index in range(500)]
+        self.assertEqual(len(set(far)), 500, "the hash collapsed at large texel indices")
 
     def test_hash3_adds_the_third_axis(self):
         body = function_body("arp_hash3")
-        match = re.search(
-            r"sin\(x \* ([0-9.]+) \+ y \* ([0-9.]+) \+ z \* ([0-9.]+)\) \* ([0-9.]+)",
-            body)
-        self.assertIsNotNone(match, "arp_hash3's expression changed shape")
-        coefficients = tuple(float(match.group(index)) for index in (1, 2, 3, 4))
-        self.assertEqual(coefficients[0], ids.HASH_XY)
-        self.assertEqual(coefficients[1], ids.HASH_YY)
-        self.assertEqual(coefficients[2], ids.HASH_Z)
-        self.assertEqual(coefficients[3], ids.HASH_SCALE)
-        for x, y, z in ((3.0, 7.0, 1.0), (0.0, 0.0, 0.0), (12.0, 9.0, 5.0)):
-            value = f32(f32(math.sin(f32(x * coefficients[0] + y * coefficients[1]
-                                                   + z * coefficients[2])))
-                         * coefficients[3])
-            self.assertEqual(ids.hash3(x, y, z), frac(value))
+        for x, y, z in ((3.0, 7.0, 1.0), (0.0, 0.0, 0.0), (12.0, 9.0, 5.0),
+                        (640.0, 480.0, 17.0)):
+            self.assertEqual(ids.hash3(x, y, z), mix_from_text(body, (x, y, z)),
+                             "ids.hash3(%g, %g, %g) is not the shader expression"
+                             % (x, y, z))
+        # The third axis has to change the answer, or a per layer offset is decoration.
+        # z = 0 is deliberately not the control: its bit pattern is zero, so it adds
+        # nothing and agrees with hash2 exactly.
+        self.assertNotEqual(ids.hash3(4.0, 9.0, 1.0), ids.hash3(4.0, 9.0, 2.0))
+        self.assertNotEqual(ids.hash3(4.0, 9.0, 1.0), ids.hash2(4.0, 9.0))
+        self.assertEqual(ids.hash3(4.0, 9.0, 0.0), ids.hash2(4.0, 9.0))
 
     def test_r1_matches_the_shader_step(self):
         step = float(re.search(r"f32\(index\) \* ([0-9.]+)",

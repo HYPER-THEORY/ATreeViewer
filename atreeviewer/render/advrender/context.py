@@ -55,6 +55,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import wgpu
 
+from . import ids as arp_ids
 from . import params as arp_params
 
 __all__ = [
@@ -106,27 +107,15 @@ class ArpContextError(RuntimeError):
 
 
 def hiz_mip_count(width: int, height: int) -> int:
-    """Levels in the Hi-Z pyramid for one extent: ``ceil(log2(max(w, h)))``.
+    """Levels in the Hi-Z pyramid for one extent: ``ids.mip_chain_size``.
 
-    SPEC 5.1 fixes the formula. ``render/advrender/ids.py`` (dev1) publishes the same
-    number as ``mip_chain_size``; this module reads that function when the sibling module
-    has landed and falls back to the arithmetic until then, so the pyramid a stage sizes
-    itself against and the pyramid the pool allocated are one answer, not two.
+    That is ``floor(log2(max(w, h))) + 1``, the number of mips WebGPU will actually
+    allocate for the extent, so the pyramid's top level is the 1x1 reduction and the
+    build loop can iterate every level without a clamp. Spec section 5.1 wrote this as
+    ``ceil(log2(max(w, h)))``, which agrees everywhere except an exact power of two, where
+    it is one level short of the allocation.
     """
-    try:  # pragma: no cover - depends on whether dev1's module has merged
-        from . import ids as arp_ids
-    except ImportError:  # pragma: no cover
-        arp_ids = None
-    builder = getattr(arp_ids, "mip_chain_size", None)
-    if callable(builder):
-        try:
-            levels = int(builder(int(width), int(height)))
-            if levels >= 1:
-                return levels
-        except Exception:
-            pass
-    longest = max(1, int(width), int(height))
-    return max(1, int(math.ceil(math.log2(longest))))
+    return arp_ids.mip_chain_size(width, height)
 
 
 #: The screen-space textures one extent owns: ``name -> (format, usages)``.

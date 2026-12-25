@@ -1524,8 +1524,10 @@ class ArpTargetPoolDeviceTest(unittest.TestCase):
         self.assertEqual(ctx_mod.hiz_mip_count(WIDTH, HEIGHT), targets.hiz_mips)
         self.assertEqual(targets.hiz_mips, int(targets.hiz.mip_level_count))
         self.assertEqual(targets.hiz_mips, len(targets.hiz_mip_views))
-        self.assertEqual(6, targets.hiz_mips, "ceil(log2(64)) is six levels")
-        self.assertEqual(2, int(self.acquire(4, 4).hiz_mips))
+        # floor(log2(64)) + 1 = 7: the chain runs to the 1x1 reduction, which is what
+        # the device will allocate and what the build loop iterates.
+        self.assertEqual(7, targets.hiz_mips, "64x64 allocates seven mips, not six")
+        self.assertEqual(3, int(self.acquire(4, 4).hiz_mips))
 
     def test_one_acquire_reuses_the_same_set_and_a_new_extent_rebuilds(self):
         first = self.acquire()
