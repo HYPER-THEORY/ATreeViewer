@@ -1,0 +1,1607 @@
+"""ARP geometry sources: the merged draw set (owner dev2, SPEC section 6.5).
+
+What this module owns
+---------------------
+
+ARP resolves visibility by rasterising the visible set into one ``rgba32uint`` buffer and
+then shading each draw inside its own scissor box (SPEC section 0). Both halves want one
+geometry input a shader can index by draw id, so this module turns the draw records the
+renderer already resolved (``renderer._draws``, ``renderer.py:231-299``) into four device
+buffers:
+
+``arp_vertices``
+    one merged stream of interleaved attribute records -- the layout ``shaders/mesh.wgsl``
+    declares as ``MeshVertex`` (eight ``vec4`` slots, :data:`VERTEX_STRIDE` bytes each). One
+    visible geometry occupies the stream once, so the raster pass binds it once and the
+    shading pass can pull an attribute out of a storage array.
+``arp_indices``
+    one merged uint32 index stream. Each material range gets its own run, so a range's
+    ``index_base`` is its own offset rather than an offset into a shared copy.
+``arp_draw_params``
+    the renderer's own 128 byte ``DrawParams`` records, copied byte for byte. Nothing here
+    re-packs a lane, so the shading pass reads the exact record the shipped pipeline packed
+    and a colour, a ``two_sided`` flag or a ``color_a_data`` payload cannot drift between the
+    two pipelines. ``voxel_compute.VoxelComputeRaster`` assembles its merged dispatch the
+    same way (``voxel_compute.py:1241-1320``), which is the precedent this follows.
+``arp_draws``
+    the ``array<ArpDraw>`` table, sixteen uint32 lanes / 64 bytes per record, in the field
+    order ``shaders/arp_abi.wgsl:160-177`` writes. Table order and buffer order agree, so a
+    visibility texel's draw id indexes both.
+
+Both node representations participate in the visibility raster and are told apart by the
+record's flags: a mesh representation as its imported triangles, a voxel representation as
+the CPU expanded boxes the shipped triangle path already draws, which is what
+``ARP_FLAG_VOXEL`` and ``ARP_FLAG_AXIS_NORMAL`` say. The shipped frame replaces a voxel
+range's triangle draw with the compute resolve (``renderer.py:2457-2470``); ARP has no
+compute voxel backend, so a voxel range stays in this table as geometry and is never dropped
+on that account.
+
+Staging deduplicates by ``id(geo)`` and prefers ``encoder.copy_buffer_to_buffer``, so no
+vertex byte crosses to the host twice and none crosses at all. That preference has one
+condition: the shared upload does not ask for ``COPY_SRC`` (``geometry.py:1389`` creates the
+vertex buffer ``VERTEX|COPY_DST`` and ``geometry.py:1401`` the index buffer ``INDEX|COPY_DST``,
+and on wgpu-py 0.33.0 a copy from either is refused by ``wgpuCommandEncoderFinish``). A
+geometry whose buffers cannot be named as a copy source is therefore staged from the decoded
+geometry instead, through the very same :func:`atreeviewer.render.geometry.build_vertex_block`
+that filled the shipped buffers, and the build says so in a note and in
+``counts["cpu_staged"]``. A geometry that can be neither copied nor re-packed is dropped,
+counted in ``counts["dropped"]`` and named in a note, because contract 10.3 forbids letting a
+frame lose geometry silently.
+
+Contracts this module keeps
+---------------------------
+
+* Nothing outside ARP changes. The shipped pipeline is read only through the records the
+  renderer built; no renderer behaviour is modified and no renderer buffer is written to.
+* ``render`` stays Qt free (contract section 7): this module imports ``wgpu``, ``numpy`` and
+  two render-layer modules, and nothing else.
+* ``_buffer_unusable`` semantics are preserved. Naming a destroyed buffer inside a submitted
+  command aborts the process with a Rust panic and no Python exception
+  (``renderer.py:2473-2483``), so a record whose geometry the caller released leaves the table
+  here instead of reaching that point. The predicate is the renderer's, mirrored rather than
+  imported: a module level import of ``renderer`` from here would be a real cycle the moment
+  dev8 wires the seam.
+* Every error message is one ASCII line and every degenerate input answers with a value:
+  :meth:`ArpDrawSet.screen_rect` returns ``None`` for a record it cannot place and a zero
+  area rect for a record that is off screen, and never raises.
+* A buffer is never destroyed while a submitted command may still read it. A grown buffer is
+  retired by dropping the reference (``renderer.py:1629-1648``); :meth:`ArpDrawSet.dispose`
+  and :meth:`ArpSourceCache.dispose` -- explicit caller intent at a moment the caller
+  controls -- are the only routes that destroy.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+import wgpu
+
+from ..geometry import DRAW_PARAMS_SIZE, VERTEX_STRIDE
+from . import params as arp_params
+
+__all__ = [
+    "ARP_FLAG_VOXEL",
+    "ARP_FLAG_TWO_SIDED",
+    "ARP_FLAG_HAS_TANGENT",
+    "ARP_FLAG_HAS_COLOR",
+    "ARP_FLAG_AXIS_NORMAL",
+    "FLAG_BITS",
+    "DRAW_FIELDS",
+    "DRAW_WORDS",
+    "DRAW_BYTES",
+    "PARAM_LANES",
+    "INDICES_PER_PRIMITIVE",
+    "NO_PARAMS",
+    "NO_NODE",
+    "ROLE_VERTEX",
+    "ROLE_INDEX",
+    "ROLE_PARAMS",
+    "ROLE_TABLE",
+    "BUFFER_USAGES",
+    "ArpSourceError",
+    "ArpDrawRecord",
+    "ArpDrawSet",
+    "ArpSourceCache",
+    "buffer_unusable",
+    "pack_draw_table",
+    "plan",
+    "draw_signature",
+    "build",
+]
+
+# ---------------------------------------------------------------------------
+# The ABI this module writes
+# ---------------------------------------------------------------------------
+
+#: ``ArpDraw.flags`` bits, mirroring ``shaders/arp_abi.wgsl:49-53`` bit for bit.
+#: ``tests/test_advrender_sources.py`` reads the same names out of that file, so the two
+#: halves of the mirror cannot drift apart quietly.
+ARP_FLAG_VOXEL = 1
+ARP_FLAG_TWO_SIDED = 2
+ARP_FLAG_HAS_TANGENT = 4
+ARP_FLAG_HAS_COLOR = 8
+ARP_FLAG_AXIS_NORMAL = 16
+
+#: Bit to name, for notes and for the tests. An unmapped bit is reported as its number.
+FLAG_BITS = (
+    (ARP_FLAG_VOXEL, "voxel"),
+    (ARP_FLAG_TWO_SIDED, "two_sided"),
+    (ARP_FLAG_HAS_TANGENT, "has_tangent"),
+    (ARP_FLAG_HAS_COLOR, "has_color"),
+    (ARP_FLAG_AXIS_NORMAL, "axis_normal"),
+)
+
+#: The field order of one ``ArpDraw`` record. This tuple *is* the packing order; the WGSL
+#: struct is the authority and the test compares the two by name, because the struct's
+#: comments carry lane ranges rather than lane numbers (SPEC section 4).
+DRAW_FIELDS = (
+    "vertex_base",
+    "index_base",
+    "index_count",
+    "flags",
+    "node",
+    "representation",
+    "material",
+    "prim_base",
+    "prim_count",
+    "first_index",
+    "params_row",
+    "color_a_data",
+    "spare_0",
+    "spare_1",
+    "spare_2",
+    "spare_3",
+)
+
+#: Lanes and bytes of one table record. Sixteen u32 is 64 bytes, which is also the stride a
+#: ``array<ArpDraw>`` storage binding reads at.
+DRAW_WORDS = len(DRAW_FIELDS)
+DRAW_BYTES = DRAW_WORDS * 4
+
+#: Every ARP range is a triangle list, which is what lets ``prim_base`` be ``index_base / 3``
+#: exactly. Staging pads a range whose count is not a whole primitive so the division stays
+#: lossless for every record after it as well.
+INDICES_PER_PRIMITIVE = 3
+
+#: ``ArpDraw.params_row`` for a record with no ``DrawParams`` behind it. The analytic ground
+#: plane is the only such record, and a pass must not index ``arp_draw_params`` with it.
+NO_PARAMS = 0xFFFFFFFF
+
+#: ``ArpDraw.node`` when the record names no node. The lane is ``i32``, so a negative value
+#: is written through the sign bit and read back signed.
+NO_NODE = -1
+
+#: The ``DrawParams`` lanes this module reads, mirrored from ``shaders/common.wgsl:72-87``.
+#: The unsigned ones are reached through a uint32 view of the float32 record, exactly as
+#: ``geometry.pack_draw_params`` wrote them, which is why reading a lane here cannot disagree
+#: with the record the shipped pipeline bound.
+PARAM_LANES = {
+    "lod_error": 20,
+    "space": 21,
+    "two_sided": 22,
+    "material_index": 23,
+    "has_tangent": 24,
+    "has_color": 25,
+    "vertex_count": 26,
+    "index_count": 27,
+    "node": 28,
+    "representation_index": 29,
+    "axis_normal": 30,
+    "color_a_data": 31,
+}
+
+#: How many distinct sentences one build may accumulate. The shape of ``channels.NOTE_LIMIT``
+#: but smaller on purpose: source notes repeat per rebuild, so an unbounded list would grow
+#: with the frames rather than with the conditions.
+NOTE_LIMIT = 8
+
+#: Roles of the four buffers, which are also the keys of the cache's size keyed pool.
+ROLE_VERTEX = "arp_vertices"
+ROLE_INDEX = "arp_indices"
+ROLE_PARAMS = "arp_draw_params"
+ROLE_TABLE = "arp_draws"
+
+#: Usage flags per role. ``STORAGE`` everywhere because the shading pass reads all four as
+#: storage arrays; ``VERTEX``/``INDEX`` because the visibility raster is a raster pass that
+#: binds the merged streams once for the whole table and offsets per draw; ``COPY_SRC`` because
+#: a merged stream has to be readable back -- the diagnostics pass and the GPU cases of
+#: ``tests/test_advrender_sources.py`` both ask what a frame actually put in the table, and the
+#: shipped precedent for combining the two is the indirect argument buffer of
+#: ``voxel_compute.py:571-576``, which is ``INDIRECT|STORAGE|COPY_DST|COPY_SRC``.
+BUFFER_USAGES = {
+    ROLE_VERTEX: ("STORAGE", "VERTEX", "COPY_DST", "COPY_SRC"),
+    ROLE_INDEX: ("STORAGE", "INDEX", "COPY_DST", "COPY_SRC"),
+    ROLE_PARAMS: ("STORAGE", "COPY_DST", "COPY_SRC"),
+    ROLE_TABLE: ("STORAGE", "COPY_DST", "COPY_SRC"),
+}
+
+
+class ArpSourceError(RuntimeError):
+    """ARP could not produce, hold or answer from a merged draw set."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(_plain(detail))
+
+
+def _plain(value: Any) -> str:
+    """``value`` as one printable ASCII line, so an error survives the CLI envelope."""
+    text = str(value)
+    text = "".join(char if 32 <= ord(char) < 127 else " " for char in text)
+    text = " ".join(text.split())
+    return text.encode("ascii", "backslashreplace").decode("ascii")
+
+
+def buffer_unusable(buffer: Any) -> bool:
+    """True when a stage may not name ``buffer`` to the device.
+
+    The renderer's predicate (``renderer.py:302-313``) restated rather than imported, for the
+    cycle reason this module's docstring gives. A missing buffer is always unusable and the
+    ``destroyed`` flag is honoured when a binding offers one, which is all this binding can
+    offer: wgpu-py 0.33 has no post-mortem query.
+    """
+    if buffer is None:
+        return True
+    return bool(getattr(buffer, "destroyed", False))
+
+
+def _copyable(buffer: Any) -> bool:
+    """Whether ``buffer`` may be the source of ``copy_buffer_to_buffer``.
+
+    ``BufferUsage.COPY_SRC`` is the whole test. A stand-in that reports no usage mask is
+    treated as copyable, because a real wgpu buffer always reports one and the device is the
+    authority for anything else.
+    """
+    usage = getattr(buffer, "usage", None)
+    if usage is None:
+        return True
+    try:
+        return bool(int(usage) & int(wgpu.BufferUsage.COPY_SRC))
+    except (TypeError, ValueError):
+        return True
+
+
+def _u32(value: Any) -> int:
+    """``value`` clipped to one uint32 lane, keeping the sign bit of a negative input."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return number & 0xFFFFFFFF
+
+
+def _i32(value: Any) -> int:
+    """``value`` read back as the signed integer an ABI lane carries."""
+    lane = _u32(value)
+    return lane - 0x100000000 if lane >= 0x80000000 else lane
+
+
+def _round4(value: int) -> int:
+    """``value`` up to the next multiple of four, the buffer and copy alignment step."""
+    return int(value) + 3 & ~3
+
+
+# ---------------------------------------------------------------------------
+# One table record
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ArpDrawRecord:
+    """One ``ArpDraw`` entry, plus the two cpu side facts ``screen_rect`` needs.
+
+    The first sixteen fields are the ABI, in ABI order, and :meth:`as_words` writes exactly
+    those. ``world_box`` and ``source_position`` are deliberately outside the record: where a
+    draw lands on screen is a property of this frame's camera, not of the geometry stream,
+    and the struct has no lane for either.
+    """
+
+    vertex_base: int = 0
+    index_base: int = 0
+    index_count: int = 0
+    flags: int = 0
+    node: int = NO_NODE
+    representation: int = 0
+    material: int = 0
+    prim_base: int = 0
+    prim_count: int = 0
+    first_index: int = 0
+    params_row: int = NO_PARAMS
+    color_a_data: int = 0
+    spare_0: int = 0
+    spare_1: int = 0
+    spare_2: int = 0
+    spare_3: int = 0
+    #: ``(2, 3)`` world space box of the geometry this record draws, or ``None`` when there is
+    #: no usable box: the analytic ground plane, or a representation whose stored box is
+    #: absent. Only :meth:`ArpDrawSet.screen_rect` reads it.
+    world_box: Any = field(default=None, repr=False, compare=False)
+    #: Index of the source record in the list :func:`build` was handed, so a note points at
+    #: the draw the renderer made rather than at the row ARP produced.
+    source_position: int = -1
+
+    def as_words(self) -> Tuple[int, ...]:
+        """The record as the sixteen uint32 lanes the table buffer holds."""
+        return tuple(_u32(getattr(self, name)) for name in DRAW_FIELDS)
+
+    @classmethod
+    def from_words(cls, words: Sequence[int]) -> "ArpDrawRecord":
+        """Rebuild a record from sixteen uint32 lanes, reading the signed lanes back signed."""
+        lane = [int(value) for value in words]
+        if len(lane) != DRAW_WORDS:
+            raise ArpSourceError(
+                "an arp draw record is %d lanes, got %d" % (DRAW_WORDS, len(lane)))
+        values = dict(zip(DRAW_FIELDS, lane))
+        for name in ("node", "material", "representation"):
+            values[name] = _i32(values[name])
+        return cls(**values)
+
+    @property
+    def analytic(self) -> bool:
+        """True for a record with no geometry and no params row: the ground plane row."""
+        return self.index_count == 0 and self.params_row == NO_PARAMS
+
+    def flag_names(self) -> Tuple[str, ...]:
+        """The set bits, named as ``arp_abi.wgsl`` names them."""
+        return tuple(name for bit, name in FLAG_BITS if self.flags & bit)
+
+
+def pack_draw_table(records: Sequence[ArpDrawRecord]) -> np.ndarray:
+    """``records`` as one flat ``(16 * n,)`` uint32 array, ready for ``write_buffer``.
+
+    :data:`DRAW_FIELDS` is the order. Once ``advrender/abi.py`` (dev1) lands, its
+    ``pack_draw_table`` is the intended owner of this loop and the integrator should route
+    here through it; the local one keeps ``sources`` importable before that merge, and the
+    same ABI test pins the order either way.
+    """
+    if not records:
+        return np.zeros(DRAW_WORDS, np.uint32)
+    rows = np.array([record.as_words() for record in records], np.uint32)
+    return rows.reshape(-1)
+
+
+# ---------------------------------------------------------------------------
+# Reading a draw record
+# ---------------------------------------------------------------------------
+
+
+def _param_words(row: Any) -> Optional[np.ndarray]:
+    """The uint32 view of one ``DrawParams`` record, or ``None`` when it is unreadable.
+
+    Accepts what the renderer stores on a ``_Draw`` -- the ``(32,)`` float32 array of
+    ``renderer.py:1672`` -- as well as the raw 128 bytes, so a caller that kept the buffer
+    slice instead of the array still lands on the same lanes. A record of any other length is
+    refused rather than guessed at: a short row would read another draw's lanes as its own.
+    """
+    if row is None:
+        return None
+    try:
+        if isinstance(row, (bytes, bytearray)) or getattr(row, "dtype", None) == np.dtype(
+                np.uint8):
+            raw = bytes(row)
+            if len(raw) != DRAW_PARAMS_SIZE:
+                return None
+            block = np.frombuffer(raw, dtype=np.float32)
+        else:
+            block = np.asarray(row, np.float32).reshape(-1)
+    except (TypeError, ValueError):
+        return None
+    if block.size != DRAW_PARAMS_SIZE // 4:
+        return None
+    return np.ascontiguousarray(block).view(np.uint32)
+
+
+def _lane(words: Optional[np.ndarray], name: str) -> Optional[int]:
+    """One named ``DrawParams`` lane as a uint32, or ``None`` without the record."""
+    if words is None:
+        return None
+    return int(words[PARAM_LANES[name]])
+
+
+def _readable_box(value: Any) -> Optional[np.ndarray]:
+    """``value`` as a finite, ordered ``(2, 3)`` box, or ``None`` when it is not one.
+
+    The absence rule is ``renderer._box_is_absent`` (``renderer.py:316-336``): an all zero box
+    is what the decoder writes for a point set with no points and what the geometry layer
+    falls back to for a box it could not read, so it means "no box", not "flattened onto the
+    origin". Reading one as real would place a representation at world zero that no draw
+    covers.
+    """
+    if value is None:
+        return None
+    try:
+        box = np.asarray(value, np.float32).reshape(2, 3)
+    except (TypeError, ValueError):
+        return None
+    if not bool(np.all(np.isfinite(box))) or bool(np.any(box[1] < box[0])):
+        return None
+    if not bool(np.any(box)):
+        return None
+    return box
+
+
+def _local_box(draw: Any) -> Optional[np.ndarray]:
+    """The local space box a draw actually paints, before the model transform.
+
+    Prefers ``box_bounds`` -- the hull of the boxes a voxel representation draws, which a
+    brick reaches past -- and otherwise grows ``bounds`` by half a cell. That is the order of
+    preference and the arithmetic of ``renderer.voxel_cull_bounds`` (``renderer.py:434-490``),
+    and it is the difference between a scissor box that contains a brick draw and one that
+    clips it.
+    """
+    hull = _readable_box(getattr(draw, "box_bounds", None))
+    if hull is not None:
+        return hull
+    stored = _readable_box(getattr(draw, "bounds", None))
+    if stored is None:
+        return None
+    try:
+        size = float(getattr(draw, "voxel_size", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        size = 0.0
+    if size > 0.0:
+        half = np.float32(size * 0.5)
+        return np.stack([stored[0] - half, stored[1] + half]).astype(np.float32)
+    return stored
+
+
+def _world_box(draw: Any) -> Optional[np.ndarray]:
+    """The world space ``(2, 3)`` box of one draw, or ``None``.
+
+    The same corner transform as ``renderer.world_aabb`` (``renderer.py:339-370``) with one
+    deliberate difference: a malformed model answers ``None`` here rather than raising,
+    because this value only ever feeds a scissor box and SPEC section 6.5 requires
+    ``screen_rect`` to be unable to raise.
+    """
+    local = _local_box(draw)
+    if local is None:
+        return None
+    model = getattr(draw, "model", None)
+    if model is None:
+        return local.astype(np.float32, copy=True)
+    try:
+        matrix = np.asarray(model, np.float32).reshape(4, 4)
+    except (TypeError, ValueError):
+        return None
+    if not bool(np.all(np.isfinite(matrix))):
+        return None
+    xs = (local[0][0], local[1][0])
+    ys = (local[0][1], local[1][1])
+    zs = (local[0][2], local[1][2])
+    corners = np.array([(x, y, z, 1.0) for x in xs for y in ys for z in zs], np.float32)
+    world = corners @ matrix.T
+    if not bool(np.all(np.isfinite(world))):
+        return None
+    return np.stack([world[:, :3].min(0), world[:, :3].max(0)]).astype(np.float32)
+
+
+def _ground_enabled(state: Any) -> bool:
+    """Whether the caller's ARP state asks for the analytic ground plane.
+
+    Read through ``params`` so an absent key lands on the shipped default (off) instead of on
+    a local guess, and a ``state`` that is not a mapping (``None``, a stand-in) lands there
+    too.
+    """
+    default = bool(arp_params.default("ground.enable"))
+    if not isinstance(state, dict):
+        return default
+    return bool(state.get("ground.enable", default))
+
+
+def _kind_is_voxel(draw: Any) -> bool:
+    """Whether a draw stands for a voxel representation, from either place it is recorded."""
+    voxel = getattr(draw, "voxel", None)
+    if voxel is not None:
+        return bool(voxel)
+    geo = getattr(draw, "geo", None)
+    kind = getattr(geo, "kind", None) if geo is not None else None
+    if kind is not None:
+        return str(kind) == "voxel"
+    return False
+
+
+def _buffers_of(draw: Any) -> Tuple[Any, Any]:
+    """``(vertex_buffer, index_buffer)``, read *through* ``geo`` and never cached.
+
+    ``_Draw`` exposes both as properties over ``geo`` (``renderer.py:282-299``) precisely so a
+    record cannot hold on to a buffer ``GpuGeometry.release`` destroyed. The fallback to the
+    geometry is for a stand-in record without the properties, and it reads the live entry the
+    same way.
+    """
+    vertex = getattr(draw, "vertex_buffer", None)
+    index = getattr(draw, "index_buffer", None)
+    geo = getattr(draw, "geo", None)
+    if geo is not None:
+        if vertex is None:
+            vertex = getattr(geo, "vertex_buffer", None)
+        if index is None:
+            index = getattr(geo, "index_buffer", None)
+    return vertex, index
+
+
+def _extent_of(geo: Any, vertex_buffer: Any) -> Tuple[int, Optional[str]]:
+    """``(vertex_count, problem)`` for one uploaded geometry.
+
+    The stream is only mergeable if every record is :data:`VERTEX_STRIDE` bytes, because the
+    shading pass indexes it as ``vertex_base * stride`` with one stride for the whole buffer.
+    A geometry whose buffer is shorter than its own vertex count is refused with the reason
+    rather than staged as a truncated copy the shader would then read past.
+    """
+    try:
+        count = int(getattr(geo, "vertex_count", 0) or 0)
+    except (TypeError, ValueError):
+        return 0, "the vertex count is not a number"
+    if count <= 0:
+        return 0, "no vertices"
+    size = getattr(vertex_buffer, "size", None)
+    if size is None:
+        return count, None
+    try:
+        available = int(size)
+    except (TypeError, ValueError):
+        return count, None
+    if available < count * VERTEX_STRIDE:
+        return count, "its vertex buffer holds %d of the %d bytes the vertex count needs" % (
+            available, count * VERTEX_STRIDE)
+    return count, None
+
+
+# ---------------------------------------------------------------------------
+# The merged plan, which is device free
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _VertexStage:
+    """One geometry's single placement in ``arp_vertices``, and how its bytes get there."""
+
+    key: int
+    geo: Any
+    vertex_buffer: Any
+    index_buffer: Any
+    vertex_base: int
+    record_count: int
+    copyable: bool
+    #: Only for a geometry that is not copyable: the packed attribute block and the whole
+    #: uint32 index array, made once here so staging is a write per stream and nothing else.
+    vertex_bytes: Optional[bytes] = None
+    index_array: Optional[np.ndarray] = None
+
+
+@dataclass
+class _IndexStage:
+    """One material range's placement in ``arp_indices``."""
+
+    stage: _VertexStage
+    src_offset: int
+    dst_offset: int
+    byte_count: int
+
+
+@dataclass
+class _Plan:
+    """Everything :func:`build` needs before it touches a device."""
+
+    records: List[ArpDrawRecord] = field(default_factory=list)
+    vertices: List[_VertexStage] = field(default_factory=list)
+    indices: List[_IndexStage] = field(default_factory=list)
+    rows: List[np.ndarray] = field(default_factory=list)
+    counts: Dict[str, int] = field(default_factory=dict)
+    notes: List[str] = field(default_factory=list)
+    #: Objects whose ``id()`` the signature used. CPython hands an address to the next object
+    #: as soon as the old one dies, so an id is only a key while the object lives, which is
+    #: the reason ``renderer._rebuild_draws`` pins its items (``renderer.py:1689-1694``).
+    pinned: Tuple[Any, ...] = ()
+    ground_index: int = -1
+
+
+def _note(notes: List[str], text: str) -> None:
+    """Append a sentence once, until the list is full."""
+    line = _plain(text)
+    if line and len(notes) < NOTE_LIMIT and line not in notes:
+        notes.append(line)
+
+
+def _cpu_payload(geo: Any, record_count: int,
+                 notes: List[str]) -> Tuple[Optional[bytes], Optional[np.ndarray]]:
+    """``(vertex_bytes, indices)`` re-packed from the decoded geometry.
+
+    Only for a geometry whose uploaded buffers carry no ``COPY_SRC``. The answer has to be the
+    bytes the shipped upload wrote, so the vertex count and the tangent and colour gates are
+    compared against the ``GpuGeometry`` that came out of the same packer, and any
+    disagreement drops the geometry instead of shading a stream that reads differently. The
+    import is function level: ``geometry`` is a heavy module and the copy path, which is what
+    the merged design is for, never needs it.
+    """
+    from ..geometry import build_vertex_block
+
+    owner = getattr(geo, "owner", None)
+    source = owner() if callable(owner) else None
+    if source is None:
+        _note(notes, "a geometry has no live source and its buffers carry no COPY_SRC, so it "
+              "cannot be merged into the arp streams")
+        return None, None
+    try:
+        block, indices, meta = build_vertex_block(
+            source, str(getattr(geo, "unit", "voxel")), bool(getattr(geo, "has_color", False)))
+    except Exception as exc:
+        _note(notes, "the cpu re-pack of a geometry failed: %s" % _plain(exc))
+        return None, None
+    if int(block.shape[0]) != record_count:
+        _note(notes, "the cpu re-pack made %d vertices where the uploaded geometry has %d, so "
+              "the geometry is not merged" % (int(block.shape[0]), record_count))
+        return None, None
+    if int(block.shape[1]) * 4 != VERTEX_STRIDE:
+        _note(notes, "the cpu re-pack made %d byte vertex records where the arp stream holds "
+              "%d, so the geometry is not merged" % (int(block.shape[1]) * 4, VERTEX_STRIDE))
+        return None, None
+    for name in ("has_tangent", "has_color"):
+        if bool(meta.get(name)) != bool(getattr(geo, name, False)):
+            _note(notes, "the cpu re-pack disagrees with the uploaded geometry about its %s "
+                  "stream, so the geometry is not merged" % name)
+            return None, None
+    return np.ascontiguousarray(block).tobytes(), np.ascontiguousarray(
+        np.asarray(indices, np.uint32)).reshape(-1)
+
+
+def plan(draws: Optional[Sequence[Any]], state: Any = None) -> _Plan:
+    """Turn the renderer's draw list into the merged layout, without a device.
+
+    Pure cpu work by design: record order, the dedup and every arithmetic invariant a shader
+    relies on are checkable with no adapter present, which is what lets
+    ``tests/test_advrender_sources.py`` assert them on a machine whose driver is missing.
+    """
+    notes: List[str] = []
+    counts: Dict[str, int] = {
+        "vertices": 0,
+        "indices": 0,
+        "draws": 0,
+        "geoms": 0,
+        "dropped": 0,
+        "dropped_no_geometry": 0,
+        "dropped_released": 0,
+        "dropped_empty": 0,
+        "dropped_unstageable": 0,
+        "params_rows": 0,
+        "params_missing": 0,
+        "index_pad": 0,
+        "cpu_staged": 0,
+        "mesh": 0,
+        "voxel": 0,
+        "ground": 0,
+    }
+    result = _Plan(counts=counts, notes=notes)
+    seen: Dict[int, _VertexStage] = {}
+    broken: set = set()
+    cursor_records = 0
+    cursor_indices = 0
+    for position, draw in enumerate(draws or ()):
+        geo = getattr(draw, "geo", None)
+        if geo is None:
+            counts["dropped"] += 1
+            counts["dropped_no_geometry"] += 1
+            _note(notes, "draw %d names no geometry, so it is not in the arp table" % position)
+            continue
+        key = id(geo)
+        if key in broken:
+            counts["dropped"] += 1
+            counts["dropped_unstageable"] += 1
+            continue
+        vertex_buffer, index_buffer = _buffers_of(draw)
+        if (vertex_buffer is None or index_buffer is None
+                or buffer_unusable(vertex_buffer) or buffer_unusable(index_buffer)):
+            # The caller released this geometry after the record was built. Naming a
+            # destroyed buffer inside a submitted command is the uncatchable panic of
+            # ``renderer.py:2473-2483``, so the record leaves the table here and the loss is
+            # stated once instead of silently shrinking the frame.
+            counts["dropped"] += 1
+            counts["dropped_released"] += 1
+            _note(notes, "geometry released by the caller: draw %d has no buffers, so its "
+                  "record is not in the arp table" % position)
+            continue
+        try:
+            index_count = int(getattr(draw, "index_count", 0) or 0)
+            first_index = int(getattr(draw, "first_index", 0) or 0)
+        except (TypeError, ValueError):
+            index_count = 0
+            first_index = 0
+        if index_count <= 0 or first_index < 0:
+            counts["dropped"] += 1
+            counts["dropped_empty"] += 1
+            _note(notes, "draw %d has no index range to rasterise, so it is not in the arp "
+                  "table" % position)
+            continue
+        index_bytes_available = getattr(index_buffer, "size", None)
+        try:
+            room = int(index_bytes_available) if index_bytes_available is not None else 0
+        except (TypeError, ValueError):
+            room = 0
+        if room and (first_index + index_count) * 4 > room:
+            counts["dropped"] += 1
+            counts["dropped_unstageable"] += 1
+            _note(notes, "the index range %d+%d of draw %d runs past the %d bytes of its "
+                  "buffer, so the record is not in the arp table" % (
+                      first_index, index_count, position, room))
+            continue
+        stage = seen.get(key)
+        if stage is None:
+            # One placement per geometry, so the decision to copy or to re-pack is made once
+            # too, and a failure here costs the whole representation rather than one range.
+            record_count, problem = _extent_of(geo, vertex_buffer)
+            copyable = _copyable(vertex_buffer) and _copyable(index_buffer)
+            vertex_bytes = None
+            index_array = None
+            if problem is not None:
+                broken.add(key)
+                counts["dropped"] += 1
+                counts["dropped_unstageable"] += 1
+                _note(notes, "the geometry of draw %d cannot be merged (%s), so none of its "
+                      "ranges are in the arp table" % (position, problem))
+                continue
+            if not copyable:
+                vertex_bytes, index_array = _cpu_payload(geo, record_count, notes)
+                if vertex_bytes is None:
+                    broken.add(key)
+                    counts["dropped"] += 1
+                    counts["dropped_unstageable"] += 1
+                    continue
+                counts["cpu_staged"] += 1
+            stage = _VertexStage(
+                key=key,
+                geo=geo,
+                vertex_buffer=vertex_buffer,
+                index_buffer=index_buffer,
+                vertex_base=cursor_records,
+                record_count=record_count,
+                copyable=copyable,
+                vertex_bytes=vertex_bytes,
+                index_array=index_array,
+            )
+            seen[key] = stage
+            result.vertices.append(stage)
+            cursor_records += record_count
+            counts["geoms"] += 1
+        words = _param_words(getattr(draw, "params_row", None))
+        params_row = NO_PARAMS
+        if words is None:
+            counts["params_missing"] += 1
+            _note(notes, "draw %d carries no DrawParams record: its arp row keeps the flags "
+                  "read off the draw but names no params row, so a pass must not index "
+                  "arp_draw_params with it" % position)
+        else:
+            # ``words`` is the uint32 view of the same 128 bytes the renderer packed, so
+            # reading them back as float32 restages the record byte for byte whatever shape
+            # ``params_row`` arrived in.
+            block = np.ascontiguousarray(words).view(np.float32).reshape(-1)
+            params_row = len(result.rows)
+            result.rows.append(block)
+            counts["params_rows"] += 1
+        voxel = _kind_is_voxel(draw)
+        flags = ARP_FLAG_VOXEL if voxel else 0
+        two_sided = _lane(words, "two_sided")
+        if bool(two_sided) if two_sided is not None else bool(getattr(draw, "two_sided", False)):
+            flags |= ARP_FLAG_TWO_SIDED
+        has_tangent = _lane(words, "has_tangent")
+        if has_tangent is None:
+            has_tangent = int(bool(getattr(geo, "has_tangent", False)))
+        if has_tangent:
+            flags |= ARP_FLAG_HAS_TANGENT
+        has_color = _lane(words, "has_color")
+        if has_color is None:
+            has_color = int(bool(getattr(geo, "has_color", False)))
+        if has_color:
+            flags |= ARP_FLAG_HAS_COLOR
+        axis_normal = _lane(words, "axis_normal")
+        if axis_normal is None:
+            axis_normal = int(voxel)
+        if axis_normal:
+            flags |= ARP_FLAG_AXIS_NORMAL
+        node_lane = _lane(words, "node")
+        node = NO_NODE if node_lane is None else _i32(node_lane)
+        representation = _lane(words, "representation_index")
+        if representation is None:
+            representation = _u32(getattr(draw, "representation_index",
+                                           getattr(geo, "representation_index", 0)))
+        material = _lane(words, "material_index")
+        if material is None:
+            material = _u32(getattr(draw, "material_index", NO_NODE))
+        index_base = cursor_indices
+        pad = (-index_count) % INDICES_PER_PRIMITIVE
+        counts["index_pad"] += pad
+        cursor_indices += index_count + pad
+        result.indices.append(_IndexStage(
+            stage=stage,
+            src_offset=first_index * 4,
+            dst_offset=index_base * 4,
+            byte_count=index_count * 4,
+        ))
+        result.records.append(ArpDrawRecord(
+            vertex_base=stage.vertex_base,
+            index_base=index_base,
+            index_count=index_count,
+            flags=flags,
+            node=node,
+            representation=_u32(representation),
+            material=_u32(material),
+            prim_base=index_base // INDICES_PER_PRIMITIVE,
+            prim_count=index_count // INDICES_PER_PRIMITIVE,
+            first_index=first_index,
+            params_row=params_row,
+            color_a_data=_u32(_lane(words, "color_a_data")),
+            world_box=_world_box(draw),
+            source_position=position,
+        ))
+        counts["draws"] += 1
+        counts["voxel" if voxel else "mesh"] += 1
+    counts["vertices"] = cursor_records
+    counts["indices"] = cursor_indices
+    if _ground_enabled(state):
+        # The analytic ground plane is no node and owns no geometry, so it is the last row,
+        # with a range of no indices: a pass that walks the table for triangles skips it, a
+        # visibility texel that names ARP_GROUND_ID finds it, and a table built with
+        # ground.enable off does not contain it at all.
+        result.ground_index = len(result.records)
+        result.records.append(ArpDrawRecord(world_box=None, source_position=-1))
+        counts["ground"] = 1
+        counts["draws"] += 1
+        _note(notes, "the arp table carries the analytic ground plane as row %d of %d: it owns "
+              "no geometry, so only a visibility texel naming ARP_GROUND_ID reads it"
+              % (result.ground_index, len(result.records)))
+    if counts["cpu_staged"]:
+        _note(notes, "%d geometries were staged on the cpu because the shared upload carries "
+              "no COPY_SRC (render/geometry.py:1389 and :1401): the merged streams hold the "
+              "same bytes either way" % counts["cpu_staged"])
+    if counts["dropped"]:
+        _note(notes, "%d draw records were left out of the arp table this build"
+              % counts["dropped"])
+    result.pinned = tuple([stage.geo for stage in result.vertices] + list(draws or ()))
+    return result
+
+
+# ---------------------------------------------------------------------------
+# The merged set
+# ---------------------------------------------------------------------------
+
+
+class ArpDrawSet:
+    """The four merged buffers and the table they were built from (SPEC section 6.5).
+
+    A set built through an :class:`ArpSourceCache` does not own its buffers -- the pool keeps
+    them and grows them by size, so a rebuild restages content instead of allocating -- and
+    :meth:`dispose` then only releases this set's claim on them. A set built with ``cache=None``
+    owns them, and :meth:`dispose` destroys them.
+    """
+
+    def __init__(self, device: Any, records: Sequence[ArpDrawRecord], *,
+                 vertex_buffer: Any = None, index_buffer: Any = None,
+                 params_buffer: Any = None, table_buffer: Any = None,
+                 counts: Optional[Dict[str, int]] = None,
+                 notes: Optional[Sequence[str]] = None, owned: bool = True,
+                 pinned: Sequence[Any] = (), ground_index: int = -1) -> None:
+        self._device = device
+        self.records: Tuple[ArpDrawRecord, ...] = tuple(records)
+        self._vertex_buffer = vertex_buffer
+        self._index_buffer = index_buffer
+        self._params_buffer = params_buffer
+        self._table_buffer = table_buffer
+        self.counts: Dict[str, int] = dict(counts or {})
+        self.notes: List[str] = [_plain(note) for note in (notes or ())]
+        self._owned = bool(owned)
+        self._pinned = tuple(pinned)
+        self.ground_index = int(ground_index)
+        self.disposed = False
+        #: True once a cache handed these buffers to a newer set. The records stay readable --
+        #: a scissor box needs nothing but them -- but naming a buffer would be a lie.
+        self.superseded = False
+        #: Scissor counters. A scissor verdict belongs to a camera, not to a build, so it is
+        #: reported apart from ``counts``, which is a build claim.
+        self.rect_stats: Dict[str, int] = {
+            "asked": 0, "none": 0, "empty": 0, "expanded": 0}
+        self._rects: Dict[int, Tuple[Optional[Tuple[int, int, int, int]], bool]] = {}
+        self._rect_token: Optional[Tuple[Any, int, int]] = None
+
+    # -- the buffers ------------------------------------------------------
+
+    def _live(self, what: str) -> None:
+        """The set has not been thrown away, which is all a scissor box needs."""
+        if self.disposed:
+            raise ArpSourceError("the arp draw set is disposed, so %s is gone: build a new one"
+                                 % what)
+
+    def _bound(self, what: str) -> None:
+        """The buffers are still this set's to hand out.
+
+        A set a cache superseded keeps its records -- a frame in flight still has to know where
+        its draws were -- but its buffer attributes name objects the newer build owns now, and a
+        pass that bound them would be shading the next frame's geometry.
+        """
+        self._live(what)
+        if self.superseded:
+            raise ArpSourceError("this arp draw set was superseded by a later build, so its %s "
+                                 "belongs to that one: ask the cache for the current set" % what)
+
+    @property
+    def vertex_buffer(self) -> Any:
+        """``arp_vertices``: the merged attribute stream."""
+        self._bound("arp_vertices")
+        return self._vertex_buffer
+
+    @property
+    def index_buffer(self) -> Any:
+        """``arp_indices``: the merged uint32 index stream."""
+        self._bound("arp_indices")
+        return self._index_buffer
+
+    @property
+    def params_buffer(self) -> Any:
+        """``arp_draw_params``: the renderer's DrawParams records, byte for byte."""
+        self._bound("arp_draw_params")
+        return self._params_buffer
+
+    @property
+    def table_buffer(self) -> Any:
+        """``arp_draws``: the ``array<ArpDraw>`` storage buffer."""
+        self._bound("arp_draws")
+        return self._table_buffer
+
+    @property
+    def owned(self) -> bool:
+        """Whether :meth:`dispose` destroys these buffers or only releases the claim."""
+        return self._owned
+
+    @property
+    def record_count(self) -> int:
+        """Rows in the table, ground plane included when it is enabled."""
+        return len(self.records)
+
+    def __len__(self) -> int:
+        return len(self.records)
+
+    def table_bytes(self) -> bytes:
+        """The whole table as bytes -- the same array ``write_buffer`` was handed."""
+        return pack_draw_table(self.records).tobytes()
+
+    def note(self, text: str) -> None:
+        """Add one sentence to this set's notes, capped at :data:`NOTE_LIMIT`."""
+        _note(self.notes, text)
+
+    # -- record lookup ----------------------------------------------------
+
+    def position_of(self, index: Any) -> int:
+        """The table position of a row index or of a record object from :attr:`records`.
+
+        Identity, not equality, is the test for a record: two rows of a geometry with one
+        material would otherwise answer with the first of them.
+        """
+        if isinstance(index, ArpDrawRecord):
+            for position, record in enumerate(self.records):
+                if record is index:
+                    return position
+            raise ArpSourceError("the record is not in this arp draw set")
+        try:
+            position = int(index)
+        except (TypeError, ValueError):
+            raise ArpSourceError("an arp draw index must be an int, got %s"
+                                 % _plain(type(index).__name__)) from None
+        if position < 0:
+            position += len(self.records)
+        if not 0 <= position < len(self.records):
+            raise ArpSourceError("arp draw index %d is outside the table of %d records"
+                                 % (position, len(self.records)))
+        return position
+
+    def record_at(self, index: Any) -> ArpDrawRecord:
+        """The record for a row index or for a record handed back to us."""
+        return self.records[self.position_of(index)]
+
+    # -- scissor boxes ----------------------------------------------------
+
+    def screen_rect(self, index: Any, ctx: Any) -> Optional[Tuple[int, int, int, int]]:
+        """The scissor box one draw's projected box covers, as ``(x, y, width, height)``.
+
+        The eight world corners of the record's world box go through the frame's ``view_proj``
+        and land in texels with the same arithmetic ``arp_texel`` in ``arp_abi.wgsl`` uses, so
+        the cpu rect and the shader's texel agree on one pixel. The result is clamped to the
+        viewport.
+
+        Three answers, and none of them raises:
+
+        * a rect with a positive area -- shade inside it;
+        * a zero area rect -- the draw is off screen, so a scissor of that size shades
+          nothing, which is what the clamp says rather than an error;
+        * ``None`` -- this build cannot say where the draw is at all: no usable world box (the
+          analytic ground plane, or a representation whose stored box is absent), a box wholly
+          behind the eye, an unreadable camera, or no viewport size. SPEC section 6.5 wants
+          ``None`` for the degenerate cases, and every ``None`` is counted in
+          :attr:`rect_stats` so a frame that shaded too little can be told why.
+
+        A box that straddles the eye plane covers the whole viewport: the projection of such a
+        box is not a rectangle, and a scissor too wide costs shading time while one too
+        narrow costs pixels.
+
+        Results are memoised while the frame context reports the same ``camera_revision`` and
+        the same extent, which is what makes a per pass loop over a few hundred draws cheap.
+        A context that names no revision is not memoised, because nothing says it did not move.
+        """
+        self._live("screen_rect")
+        position = self.position_of(index)
+        camera = getattr(ctx, "camera", None)
+        if camera is None:
+            # A stand-in frame object that *is* the camera is as good a reading of the intent
+            # as refusing, and dev6's frame context may hand us either shape.
+            camera = ctx
+        width, height = _viewport_size(ctx, camera)
+        matrix, camera_problem = _camera_view_proj(camera)
+        token = (getattr(ctx, "camera_revision", None), width, height)
+        memoised = token[0] is not None
+        if memoised:
+            if self._rect_token != token:
+                self._rects = {}
+                self._rect_token = token
+            else:
+                found = self._rects.get(position)
+                if found is not None:
+                    self._count_rect(found[0], found[1])
+                    return found[0]
+        rect, expanded = self._project(self.records[position], position, matrix,
+                                       camera_problem, width, height)
+        if memoised:
+            self._rects[position] = (rect, expanded)
+        self._count_rect(rect, expanded)
+        return rect
+
+    def _count_rect(self, rect: Optional[Tuple[int, int, int, int]],
+                    expanded: bool = False) -> None:
+        """Move the scissor counters, which are the note the shading pass reads."""
+        self.rect_stats["asked"] += 1
+        if rect is None:
+            self.rect_stats["none"] += 1
+        elif rect[2] <= 0 or rect[3] <= 0:
+            self.rect_stats["empty"] += 1
+        if expanded:
+            self.rect_stats["expanded"] += 1
+
+    def _project(self, record: ArpDrawRecord, position: int, matrix: Any,
+                 camera_problem: Optional[str], width: Optional[int],
+                 height: Optional[int]
+                 ) -> Tuple[Optional[Tuple[int, int, int, int]], bool]:
+        """One record's scissor box, with the note each refusal earns."""
+        if camera_problem is not None:
+            self.note("screen_rect: %s, so draw %d has no scissor box this frame"
+                      % (camera_problem, position))
+            return (None, False)
+        if width is None or height is None:
+            self.note("screen_rect: the frame named no viewport size, so draw %d has no "
+                      "scissor box" % position)
+            return (None, False)
+        if width <= 0 or height <= 0:
+            return ((0, 0, 0, 0), False)
+        if record.world_box is None:
+            self.note("screen_rect: draw %d has no usable world box, so it is not shaded this "
+                      "frame" % position)
+            return (None, False)
+        corners = _corner_texels(record.world_box, matrix, width, height)
+        if corners is None:
+            return (None, False)
+        if corners is True:
+            return ((0, 0, int(width), int(height)), True)
+        x0, y0, x1, y1 = corners
+        left = max(0, int(np.floor(x0)))
+        top = max(0, int(np.floor(y0)))
+        right = min(int(width), int(np.ceil(x1)))
+        bottom = min(int(height), int(np.ceil(y1)))
+        return ((left, top, max(0, right - left), max(0, bottom - top)), False)
+
+    def screen_rects(self, ctx: Any) -> Tuple[Optional[Tuple[int, int, int, int]], ...]:
+        """Every row's scissor box, in table order: the per pass convenience."""
+        return tuple(self.screen_rect(position, ctx) for position in range(len(self.records)))
+
+    # -- teardown ---------------------------------------------------------
+
+    def release_buffers(self) -> None:
+        """Give the buffers back to a pool without destroying them."""
+        self._vertex_buffer = None
+        self._index_buffer = None
+        self._params_buffer = None
+        self._table_buffer = None
+        self._pinned = ()
+
+    def supersede(self) -> None:
+        """A newer build took these buffers; this set keeps its records and loses its bindings.
+
+        The records survive because a scissor box is computed from them alone, and a frame that
+        is already in flight still has to know where its draws landed. What it may not do is
+        bind a buffer the next frame is restaging, which is what :meth:`_bound` refuses.
+        """
+        self.superseded = True
+        self.release_buffers()
+
+    def dispose(self) -> None:
+        """Release every GPU resource this set holds. Safe to call more than once.
+
+        A set a pool owns drops its claim only: the buffers stay in :class:`ArpSourceCache`,
+        and a command submitted from an earlier frame may still be reading them, which is the
+        same reason ``GeometryCache`` evicts by dropping a reference instead of destroying
+        (``geometry.py:283-300``). The per buffer guard is not decoration either: an exception
+        half way through this loop would leave an attribute naming a destroyed buffer, and the
+        frame that names it in a submit is the uncatchable panic.
+        """
+        if self.disposed:
+            return
+        self.disposed = True
+        owned = self._owned
+        self._owned = False
+        buffers = (self._vertex_buffer, self._index_buffer, self._params_buffer,
+                   self._table_buffer)
+        if owned:
+            for buffer in buffers:
+                if buffer is None:
+                    continue
+                try:
+                    buffer.destroy()
+                except Exception:
+                    pass
+        self.release_buffers()
+        self._device = None
+
+
+class ArpSourceCache:
+    """A size keyed buffer pool plus the revision gate that decides when to restage.
+
+    :func:`build` hands back the cached set while both the draw signature and
+    ``scene_revision`` match what is stored, so an unchanged frame costs no encoder and no
+    byte of traffic. Either one moving re-plans and restages into the *same* buffers when they
+    are already large enough, which is the shipped pattern for the merged DrawParams block
+    (``renderer.py:1629-1650``): grow by dropping the old reference, never by destroying a
+    buffer a submitted command may still read.
+    """
+
+    def __init__(self, growth: float = 1.25) -> None:
+        self._device: Optional[Any] = None
+        self._growth = max(1.0, float(growth))
+        self._buffers: Dict[str, Any] = {}
+        self._capacities: Dict[str, int] = {}
+        self._signature: Optional[Tuple[Any, ...]] = None
+        self._revision: Optional[int] = None
+        self._set: Optional[ArpDrawSet] = None
+        self.disposed = False
+        self._stats = {
+            "builds": 0,
+            "reuses": 0,
+            "invalidations": 0,
+            "buffer_creations": 0,
+            "buffer_growths": 0,
+            "device_copies": 0,
+            "cpu_writes": 0,
+            "bytes": 0,
+        }
+
+    # -- the pool ---------------------------------------------------------
+
+    def capacity(self, role: str) -> int:
+        """Bytes the pooled buffer for ``role`` currently holds."""
+        return int(self._capacities.get(role, 0))
+
+    def buffer_for(self, role: str, size: int, device: Any = None) -> Any:
+        """The pooled buffer for ``role``, grown to at least ``size`` bytes."""
+        if self.disposed:
+            raise ArpSourceError("the arp source cache is disposed: build a new one")
+        if device is not None:
+            self._device = device
+        if self._device is None:
+            raise ArpSourceError("an arp source cache needs a device before it can hold one")
+        if role not in BUFFER_USAGES:
+            raise ArpSourceError("no arp buffer role is called %s" % _plain(role))
+        needed = _round4(max(int(size), 4))
+        held = self._buffers.get(role)
+        if held is not None and self._capacities[role] >= needed:
+            return held
+        current = self._capacities.get(role, 0)
+        capacity = needed if not current else max(needed, _round4(int(current * self._growth)))
+        usage = 0
+        for name in BUFFER_USAGES[role]:
+            usage |= int(getattr(wgpu.BufferUsage, name))
+        buffer = self._device.create_buffer(label=role, size=capacity, usage=usage)
+        self._buffers[role] = buffer
+        self._capacities[role] = capacity
+        self._stats["buffer_creations"] += 1
+        self._stats["bytes"] += capacity
+        if held is not None:
+            # Retired, not destroyed: the frames already submitted still name it, and wgpu-py
+            # releases the native object once the last Python reference goes.
+            self._stats["buffer_growths"] += 1
+        return buffer
+
+    def release(self, role: str) -> None:
+        """Drop one pooled buffer, by retiring it rather than destroying it."""
+        self._buffers.pop(role, None)
+        self._capacities.pop(role, None)
+
+    # -- the revision gate ------------------------------------------------
+
+    def lookup(self, signature: Tuple[Any, ...], scene_revision: int) -> Optional[ArpDrawSet]:
+        """The current set when nothing about the draw list or the scene moved."""
+        if self.disposed:
+            raise ArpSourceError("the arp source cache is disposed: build a new one")
+        held = self._set
+        if (held is not None and not held.disposed and self._signature == signature
+                and self._revision == int(scene_revision)):
+            self._stats["reuses"] += 1
+            return held
+        return None
+
+    def store(self, signature: Tuple[Any, ...], scene_revision: int,
+              draw_set: ArpDrawSet) -> ArpDrawSet:
+        """Remember the set :func:`build` just produced as the current one."""
+        previous = self._set
+        self._signature = tuple(signature)
+        self._revision = int(scene_revision)
+        self._set = draw_set
+        if previous is not None and previous is not draw_set and not previous.disposed:
+            # The buffers belong to the pool. The superseded set keeps its own records, which
+            # is all a scissor box is built from, so it stays readable for a frame that is
+            # still in flight even though it can no longer name a buffer.
+            previous.supersede()
+        self._stats["builds"] += 1
+        return draw_set
+
+    def invalidate(self, reason: str = "") -> None:
+        """Forget the current set, keeping the buffers, so the next build restages into them."""
+        held = self._set
+        self._signature = None
+        self._revision = None
+        self._set = None
+        if held is not None and not held.disposed:
+            held.supersede()
+        self._stats["invalidations"] += 1
+        del reason
+
+    @property
+    def current(self) -> Optional[ArpDrawSet]:
+        """The set the last :meth:`store` handed in, or ``None`` after an invalidation."""
+        return self._set
+
+    def count(self, name: str, amount: int = 1) -> None:
+        """One more of a build counter, used by :func:`build`'s staging pass."""
+        self._stats[name] = int(self._stats.get(name, 0)) + int(amount)
+
+    def stats(self) -> Dict[str, Any]:
+        """Build and pool counters, all of them cpu side. ``bytes`` is allocated capacity, not
+        bytes read back, because this binding has no way to ask the device the latter."""
+        out = dict(self._stats)
+        out["capacities"] = dict(self._capacities)
+        return out
+
+    def dispose(self) -> None:
+        """Destroy every buffer the pool holds. Idempotent."""
+        if self.disposed:
+            return
+        self.disposed = True
+        held = self._set
+        self._set = None
+        self._signature = None
+        self._revision = None
+        buffers = list(self._buffers.values())
+        self._buffers.clear()
+        self._capacities.clear()
+        if held is not None and not held.disposed:
+            # The set cannot reach these objects any more, so the pool does the destroying and
+            # the set only marks itself spent.
+            held.disposed = True
+            held.release_buffers()
+        for buffer in buffers:
+            try:
+                buffer.destroy()
+            except Exception:
+                pass
+        self._device = None
+
+
+# ---------------------------------------------------------------------------
+# Reading the frame context for a scissor box
+# ---------------------------------------------------------------------------
+
+
+def _matrix4(value: Any, column_major: bool = False) -> Optional[np.ndarray]:
+    """One finite 4x4 matrix from 16 lanes, or ``None``.
+
+    ``column_major`` is how ``geometry.pack_draw_params`` and ``abi.pack_camera`` store a
+    matrix (the transpose, flattened), so a lane slice comes back the way it went in.
+    """
+    shape = getattr(value, "shape", None)
+    try:
+        block = np.asarray(value, np.float32).reshape(-1)
+    except (TypeError, ValueError):
+        return None
+    if block.size != 16:
+        return None
+    matrix = block.reshape(4, 4)
+    if column_major or (shape is not None and tuple(shape) != (4, 4)):
+        matrix = matrix.T
+    matrix = np.ascontiguousarray(matrix, np.float32)
+    return matrix if bool(np.all(np.isfinite(matrix))) else None
+
+
+def _camera_view_proj(camera: Any) -> Tuple[Any, Optional[str]]:
+    """``(view_proj, problem)`` from whatever the frame context named as its camera.
+
+    Four shapes, in the order a caller is likely to mean them: ``abi.pack_camera``'s 96 lane
+    block, where lanes 32..47 are ``view_proj`` written column major; an object or mapping
+    naming ``view_proj``; a ``renderer._camera`` style mapping with ``view`` and ``proj``; and
+    a bare 4x4 matrix. Never raises -- a context that names no readable matrix answers with
+    the reason, which becomes a note and a counter.
+    """
+    if camera is None:
+        return None, "the frame context names no camera"
+    if isinstance(camera, np.ndarray) and camera.ndim == 1 and camera.size >= 48:
+        matrix = _matrix4(np.asarray(camera, np.float32).reshape(-1)[32:48], True)
+        if matrix is not None:
+            return matrix, None
+        return None, "the camera block has no finite view_proj"
+    if getattr(camera, "shape", None) is not None and tuple(np.shape(camera)) == (4, 4):
+        matrix = _matrix4(camera)
+        if matrix is not None:
+            return matrix, None
+        return None, "the camera matrix holds no finite values"
+    for reader in (_view_proj_of, _view_pair_of):
+        matrix = reader(camera)
+        if matrix is not None:
+            return matrix, None
+    return None, "the frame camera carries no readable view_proj"
+
+
+def _view_proj_of(camera: Any) -> Optional[np.ndarray]:
+    value = getattr(camera, "view_proj", None) if not isinstance(camera, dict) else (
+        camera.get("view_proj"))
+    return _matrix4(value) if value is not None else None
+
+
+def _view_pair_of(camera: Any) -> Optional[np.ndarray]:
+    """``proj @ view`` from a camera that stores the two halves, as ``renderer._camera`` does."""
+    getter = camera.get if isinstance(camera, dict) else (
+        lambda name, obj=camera: getattr(obj, name, None))
+    view = getter("view")
+    proj = getter("proj")
+    if view is None or proj is None:
+        return None
+    left = _matrix4(proj)
+    right = _matrix4(view)
+    if left is None or right is None:
+        return None
+    return np.ascontiguousarray(left @ right, np.float32)
+
+
+def _viewport_size(ctx: Any, camera: Any) -> Tuple[Optional[int], Optional[int]]:
+    """``(width, height)`` in texels: the context, its targets, or the camera block's screen."""
+    for source in (ctx, getattr(ctx, "targets", None), camera):
+        if source is None:
+            continue
+        if isinstance(source, dict):
+            width = source.get("width")
+            height = source.get("height")
+        else:
+            width = getattr(source, "width", None)
+            height = getattr(source, "height", None)
+        if width is None or height is None:
+            continue
+        try:
+            return int(width), int(height)
+        except (TypeError, ValueError):
+            continue
+    if isinstance(camera, np.ndarray) and camera.ndim == 1 and camera.size >= 88:
+        lanes = np.asarray(camera, np.float32).reshape(-1)
+        width = float(lanes[84])
+        height = float(lanes[85])
+        if np.isfinite(width) and np.isfinite(height) and width > 0.0 and height > 0.0:
+            return int(width), int(height)
+    return None, None
+
+
+def _corner_texels(box: Any, matrix: np.ndarray, width: int, height: int) -> Any:
+    """Projected corners as ``(x0, y0, x1, y1)`` float texels.
+
+    ``None`` when the box lies wholly behind the eye, ``True`` when it straddles the eye plane
+    so the projection is not a rectangle and the caller should widen instead. The front case
+    mirrors ``arp_texel`` in ``arp_abi.wgsl`` -- x from ``ndc.x * 0.5 + 0.5``, y from ``0.5 -
+    ndc.y * 0.5`` -- so the cpu rect and the shader's texel land on the same pixel.
+    """
+    xs = (float(box[0][0]), float(box[1][0]))
+    ys = (float(box[0][1]), float(box[1][1]))
+    zs = (float(box[0][2]), float(box[1][2]))
+    corners = np.array([(x, y, z, 1.0) for x in xs for y in ys for z in zs], np.float64)
+    clip = corners @ matrix.astype(np.float64).T
+    if not bool(np.all(np.isfinite(clip))):
+        return None
+    weight = clip[:, 3]
+    front = weight > 1.0e-6
+    if not bool(np.any(front)):
+        return None
+    if not bool(np.all(front)):
+        return True
+    ndc = clip[:, :3] / weight[:, None]
+    texel_x = (ndc[:, 0] * 0.5 + 0.5) * float(width)
+    texel_y = (0.5 - ndc[:, 1] * 0.5) * float(height)
+    if not bool(np.all(np.isfinite(texel_x))) or not bool(np.all(np.isfinite(texel_y))):
+        return True
+    return (float(texel_x.min()), float(texel_y.min()), float(texel_x.max()),
+            float(texel_y.max()))
+
+
+# ---------------------------------------------------------------------------
+# The build
+# ---------------------------------------------------------------------------
+
+
+def draw_signature(draws: Optional[Sequence[Any]], state: Any = None) -> Tuple[Any, ...]:
+    """Content key of the table a draw list would produce.
+
+    ``id(geo)`` is in it because that is what the shared upload is keyed on, the packed row's
+    identity because a material edit re-packs rows without moving a single geometry, and the
+    unusable flag because a release and an empty list change the table without changing either
+    id. ``renderer._draw_signature`` (``renderer.py:1706-1734``) is the same idea one layer up.
+    Whatever the key names is pinned by :attr:`ArpDrawSet._pinned`, since a recycled address is
+    only a key while the object behind it lives.
+    """
+    key: List[Any] = [len(draws or ()), _ground_enabled(state)]
+    for draw in draws or ():
+        geo = getattr(draw, "geo", None)
+        row = getattr(draw, "params_row", None)
+        vertex_buffer = getattr(geo, "vertex_buffer", None) if geo is not None else None
+        key.append((
+            id(geo),
+            id(row) if row is not None else 0,
+            _i32(getattr(draw, "node", NO_NODE)),
+            _u32(getattr(draw, "representation_index", 0)),
+            _u32(getattr(draw, "material_index", NO_NODE)),
+            _u32(getattr(draw, "index_count", 0)),
+            _u32(getattr(draw, "first_index", 0)),
+            _kind_is_voxel(draw),
+            buffer_unusable(vertex_buffer),
+        ))
+    return tuple(key)
+
+
+def _stream_sizes(merged: _Plan) -> Dict[str, int]:
+    """Bytes each merged stream is allocated for, never less than one element.
+
+    A zero sized storage buffer is a legal object and a useless binding, and a shader that
+    indexes one reports an out of range read as undefined rather than as a clean miss, so every
+    stream is at least one element wide even when the frame drew nothing at all.
+    """
+    records = sum(stage.record_count for stage in merged.vertices)
+    return {
+        ROLE_VERTEX: max(records, 1) * VERTEX_STRIDE,
+        ROLE_INDEX: max(merged.counts["indices"], INDICES_PER_PRIMITIVE) * 4,
+        ROLE_PARAMS: max(len(merged.rows), 1) * DRAW_PARAMS_SIZE,
+        ROLE_TABLE: max(len(merged.records), 1) * DRAW_BYTES,
+    }
+
+
+def _create(device: Any, role: str, size: int,
+            cache: Optional[ArpSourceCache]) -> Any:
+    if cache is not None:
+        return cache.buffer_for(role, size, device)
+    usage = 0
+    for name in BUFFER_USAGES[role]:
+        usage |= int(getattr(wgpu.BufferUsage, name))
+    return device.create_buffer(label=role, size=size, usage=usage)
+
+
+def _stage(device: Any, merged: _Plan, draw_set: ArpDrawSet,
+           cache: Optional[ArpSourceCache]) -> None:
+    """Fill the merged streams, by device copy wherever the source allows it.
+
+    The copies go in one encoder and one submit, so the whole merged set lands between two
+    frames rather than in a hundred pieces, and no vertex byte travels through the host unless
+    the source buffer refused to be a copy source.
+    """
+    queue = getattr(device, "queue", None)
+    vertices = draw_set._vertex_buffer
+    indices = draw_set._index_buffer
+    copies = 0
+    writes = 0
+    encoder = None
+    if any(stage.copyable for stage in merged.vertices):
+        encoder = device.create_command_encoder(label="atree-arp-sources")
+    for stage in merged.vertices:
+        if stage.copyable:
+            if encoder is None:
+                continue
+            encoder.copy_buffer_to_buffer(
+                stage.vertex_buffer, 0, vertices, stage.vertex_base * VERTEX_STRIDE,
+                stage.record_count * VERTEX_STRIDE)
+            copies += 1
+        elif queue is not None and stage.vertex_bytes is not None:
+            queue.write_buffer(vertices, stage.vertex_base * VERTEX_STRIDE,
+                               stage.vertex_bytes)
+            writes += 1
+    for op in merged.indices:
+        stage = op.stage
+        if stage.copyable:
+            if encoder is None:
+                continue
+            encoder.copy_buffer_to_buffer(stage.index_buffer, op.src_offset, indices,
+                                          op.dst_offset, op.byte_count)
+            copies += 1
+            continue
+        if queue is None or stage.index_array is None:
+            continue
+        start = op.src_offset // 4
+        count = op.byte_count // 4
+        window = stage.index_array[start:start + count]
+        if int(window.size) != count:
+            # The plan checked the range against the buffer, so a short window here means the
+            # re-packed stream is smaller than the uploaded one, which is a mismatch worth
+            # naming rather than a silent zero tail.
+            draw_set.note("the index range %d+%d ran past the re-packed geometry and was "
+                          "left out" % (start, count))
+            continue
+        queue.write_buffer(indices, op.dst_offset, np.ascontiguousarray(window).tobytes())
+        writes += 1
+    if merged.rows and queue is not None:
+        block = np.ascontiguousarray(np.concatenate(merged.rows), np.float32)
+        queue.write_buffer(draw_set._params_buffer, 0, block.tobytes())
+        writes += 1
+    if queue is not None:
+        queue.write_buffer(draw_set._table_buffer, 0,
+                           pack_draw_table(merged.records).tobytes())
+        writes += 1
+    if encoder is not None and copies and queue is not None:
+        queue.submit([encoder.finish()])
+    if cache is not None:
+        cache.count("device_copies", copies)
+        cache.count("cpu_writes", writes)
+
+
+def build(device: Any, draws: Optional[Sequence[Any]], cache: Optional[ArpSourceCache],
+          scene_revision: int, state: Any = None) -> ArpDrawSet:
+    """Return the merged draw set for ``draws`` (SPEC section 6.5).
+
+    ``device`` is the wgpu device, ``draws`` the renderer's ``_draws`` list, ``cache`` an
+    :class:`ArpSourceCache` -- or ``None`` for a one shot build whose buffers the returned set
+    owns -- ``scene_revision`` the renderer's scene counter, and ``state`` the normalised ARP
+    parameter dict, which is where ``ground.enable`` is read.
+
+    A build whose signature and revision already match what the cache holds returns the same
+    object without touching the device; ``cache.stats()["reuses"]`` is the counter that says so.
+    Anything else re-plans and restages, growing a stream only when the need outgrew it.
+    """
+    if device is None:
+        raise ArpSourceError("arp sources need a wgpu device to merge buffers into")
+    if cache is not None and cache.disposed:
+        raise ArpSourceError("the arp source cache is disposed: build a new one")
+    signature = draw_signature(draws, state)
+    if cache is not None:
+        hit = cache.lookup(signature, scene_revision)
+        if hit is not None:
+            return hit
+    merged = plan(draws, state)
+    sizes = _stream_sizes(merged)
+    buffers = {
+        role: _create(device, role, sizes[role], cache)
+        for role in (ROLE_VERTEX, ROLE_INDEX, ROLE_PARAMS, ROLE_TABLE)
+    }
+    counts = dict(merged.counts)
+    counts["table_bytes"] = len(merged.records) * DRAW_BYTES
+    counts["vertex_bytes"] = sum(stage.record_count for stage in merged.vertices) * VERTEX_STRIDE
+    counts["index_bytes"] = merged.counts["indices"] * 4
+    counts["params_bytes"] = len(merged.rows) * DRAW_PARAMS_SIZE
+    draw_set = ArpDrawSet(
+        device,
+        merged.records,
+        vertex_buffer=buffers[ROLE_VERTEX],
+        index_buffer=buffers[ROLE_INDEX],
+        params_buffer=buffers[ROLE_PARAMS],
+        table_buffer=buffers[ROLE_TABLE],
+        counts=counts,
+        notes=merged.notes,
+        owned=cache is None,
+        pinned=merged.pinned,
+        ground_index=merged.ground_index,
+    )
+    _stage(device, merged, draw_set, cache)
+    if cache is not None:
+        cache.store(signature, scene_revision, draw_set)
+    return draw_set
