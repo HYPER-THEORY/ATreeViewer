@@ -25,6 +25,7 @@ each one declares, and that everything it registers passes ``set_stage``'s six m
 
 from __future__ import annotations
 
+import gc
 import os
 import sys
 import types
@@ -839,16 +840,22 @@ class RealFrameTest(unittest.TestCase):
         renderer = self._ViewerRenderer(self.device, "rgba8unorm", self.WIDTH,
                                         self.HEIGHT)
         self.addCleanup(renderer.dispose)
-        geometry = self._fake.cube_geometry(representation_index=11, half=0.7)
+        # Held on the instance rather than in a local, and the reason is a lifetime: the
+        # uploaded ``GpuGeometry`` keeps its source behind ``owner``, a weakref, and ARP merges
+        # its streams from those CPU bytes because the shared upload carries no ``COPY_SRC``
+        # (``render/geometry.py:1389``). A local here dies when this method returns, the merge
+        # finds no live source, the table comes back empty, and the frame measures a scene the
+        # test still believes it built.
+        self.geometry = self._fake.cube_geometry(representation_index=11, half=0.7)
         ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
-        camera = self._camera_util.fit_view(geometry.bounds,
-                                           float(self.WIDTH) / float(self.HEIGHT))
+        camera = self._camera_util.fit_view(self.geometry.bounds,
+                                            float(self.WIDTH) / float(self.HEIGHT))
         renderer.set_camera(*camera[:3])
         # A table before the items: ``_rebuild_draws`` drops every element range whose
         # material group is missing (contract 9.5), so a scene without one reaches the frame
         # as an empty draw list, and an empty draw list makes the visibility pass a clear.
         renderer.set_materials(self._fake.material_table(count=1))
-        entry = renderer.geometry_cache.upload(geometry, ident)
+        entry = renderer.geometry_cache.upload(self.geometry, ident)
         renderer.set_items([self._RenderItem(geo=entry, node=1, representation_index=11)])
         self.assertEqual(len(renderer._draws), 1, "the test scene reached no draw")
         return renderer
@@ -955,11 +962,13 @@ class RealFrameTest(unittest.TestCase):
             self.assertTrue(stats["passes"][slot]["failures"] or
                             any(slot in note for note in notes),
                             "%s left the route without a note: %s" % (slot, notes))
-        print("DBG vis", stats["stages"]["visibility"]["members"])
-        print("DBG live", renderer._arp.targets, renderer._arp.targets.visibility)
+        members = stats["stages"]["visibility"]["members"]["arp-visibility"]
+        counted = {key: members[key] for key in sorted(members)
+                   if key in ("draws", "draws_skipped", "frames", "draw_set_switches")}
         occupied = self._occupied_texels(renderer)
-        print("DBG occupied", occupied)
-        self.assertGreater(occupied, 0, "the visibility target is empty: %s" % notes)
+        self.assertGreater(occupied, 0,
+                           "the visibility target is empty: stage %s of %s, notes %s"
+                           % (counted, renderer._arp.targets.visibility, notes))
         self.assertLess(occupied, self.WIDTH * self.HEIGHT,
                         "every texel holds an id, so nothing was rasterised against a sky")
         # Job 2's other half: what the assembly could not register reaches the note lane.
@@ -978,6 +987,35 @@ class RealFrameTest(unittest.TestCase):
         for slot in ("dfao", "gtao", "contact", "composite"):
             self.assertNotIn(slot, route, "a switch that was off reached the route")
         self.assertTrue(stats["passes"]["visibility"]["encoded"], stats["passes"])
+
+    def test_a_table_that_could_not_merge_the_scene_reports_the_empty_frame(self):
+        """The one scene shape where every pass succeeds and the picture is sky.
+
+        ``_renderer`` keeps the source object alive on purpose; letting go of it here is the
+        released-asset case, and it is not hypothetical -- this fixture measured a green frame
+        with nothing in it until the note was added. The shipped draw list still holds its one
+        draw, the vertex and index buffers are still alive on the device, and the only thing
+        that knows the ARP table came out empty is the builder that refused the merge, because
+        each stage is handed the table it is expected to rasterise. Contract 10.71 refuses a
+        null that reads as a value; the same rule refuses an empty table that reads as a frame.
+        """
+        renderer = self._renderer()
+        del self.geometry
+        gc.collect()
+        renderer.set_arp_params({"enable": True, "shadow.enable": False,
+                                 "ground.enable": False})
+        renderer.set_arp_enabled(True)
+        renderer.render()
+        section = renderer.stats()["arp"]
+        self.assertTrue(section["active"],
+                        "an empty draw table refused the frame: %s" % section["reason"])
+        self.assertEqual(1, len(renderer._draws),
+                         "the shipped path lost its draw too, so this is not the arp merge alone")
+        notes = renderer._arp.arp_stats()["notes"]
+        self.assertTrue(any("draw table" in note for note in notes),
+                        "a table that merged nothing left no trace: %s" % notes)
+        self.assertEqual(0, self._occupied_texels(renderer),
+                         "the refused geometry somehow reached the visibility buffer")
 
 
 if __name__ == "__main__":

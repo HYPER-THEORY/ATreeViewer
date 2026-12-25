@@ -407,6 +407,14 @@ def ops(log, op):
     return [entry[1] for entry in log if entry[0] == op]
 
 
+class _Table:
+    """A draw set as the report sees one: the records belong to the stages, the notes do not."""
+
+    def __init__(self, notes=()):
+        self.notes = list(notes)
+        self.records = ()
+
+
 # ---------------------------------------------------------------------------
 # 1. frame order
 # ---------------------------------------------------------------------------
@@ -1151,6 +1159,41 @@ class ArpReportTest(unittest.TestCase):
         with self.assertRaises(pipe_mod.ArpPipelineError):
             pipe.render(RecordingEncoder(), None)
         self.assertEqual([], encodes(_log_of(stages)))
+
+    def test_a_table_that_merged_nothing_says_which_geometry_it_refused(self):
+        """An empty ARP table is a frame of sky, and no stage is the one that knows why.
+
+        Every pass is handed the table it is expected to rasterise, so a draw record that
+        never made it into that table is invisible to each of them individually. Without the
+        builder's own lines the whole evidence that a geometry was refused is a picture with
+        nothing in it -- contract 10.71's null-read-as-zero with the roles changed, and the
+        reason ``notes()`` carries the table's account and not only the stages'.
+        """
+        pipe, _stages, _log = build()
+        draw(pipe, draws=_Table(["a geometry has no live source and its buffers carry no "
+                                 "COPY_SRC, so it cannot be merged into the arp streams"]))
+        hits = [n for n in pipe.notes() if "draw table" in n]
+        self.assertEqual(1, len(hits), "notes() was %s" % pipe.notes())
+        self.assertIn("no live source", hits[0], "the note lost the reason")
+        self.assertEqual(hits[0], hits[0].strip())
+        self.assertTrue(hits[0].isascii(), "a note must be ASCII for the reply envelope")
+
+    def test_a_borrowed_table_that_cannot_report_leaves_the_frame_running(self):
+        """``notes`` is a list on the object the builder returns and anything on a borrowed one."""
+        pipe, _stages, log = build()
+        draw(pipe, draws=object())
+        self.assertEqual([], [n for n in pipe.notes() if "draw table" in n])
+        self.assertEqual(list(FULL_ROUTE), encodes(log),
+                         "a draw set with nothing to say stopped the passes after it")
+
+    def test_a_repeated_table_line_is_reported_once(self):
+        """A builder that says the same thing twice still describes one fact."""
+        pipe, _stages, _log = build()
+        note = "1 draw records were left out of the arp table this build"
+        draw(pipe, draws=_Table([note, note]))
+        self.assertEqual(1, len([line for line in pipe.notes()
+                                 if line == "arp: draw table: " + note]),
+                         "notes() was %s" % pipe.notes())
 
 
 # ---------------------------------------------------------------------------

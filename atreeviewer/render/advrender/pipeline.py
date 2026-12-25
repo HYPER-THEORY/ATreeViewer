@@ -368,7 +368,7 @@ class AdvRenderPipeline:
         self._produced = tuple(produced)
         self._advance_history(ctx, encoded)
         self._frames += 1
-        self._notes = self._collect_notes(notes, records)
+        self._notes = self._collect_notes(notes, records, _table_notes(ctx))
         self._cpu_ms = (time.perf_counter() - started) * 1000.0
         self._cpu_ms_total += self._cpu_ms
         return self.arp_stats()
@@ -689,7 +689,8 @@ class AdvRenderPipeline:
                 self._lanes[name].notes.append(
                     "arp: stage %s raised in %s: %s" % (name, method, _reason(exc)))
 
-    def _collect_notes(self, notes: List[str], records: Sequence[_Record]) -> List[str]:
+    def _collect_notes(self, notes, records, table_notes=()):
+        # type: (Sequence[str], Sequence[_Record], Sequence[str]) -> List[str]
         """Failure notes for this frame plus whatever the stages chose to report.
 
         Collected from every registered stage, routed or not: SPEC 6.2 makes ``notes()`` the
@@ -698,8 +699,21 @@ class AdvRenderPipeline:
         is disabled). A repeated line is dropped, because the composite and the tone map can
         both legitimately complain about the same missing shadow map and the reader needs the
         fact once.
+
+        ``table_notes`` is the draw table's own account of the frame, and it is the reason the
+        list is not assembled from stages alone. A record that never reached the table costs
+        every pass the same texels -- an empty visibility buffer is a frame of sky -- and no
+        stage can see it, because each one is handed the table it is expected to draw. Without
+        these lines the only evidence that the geometry was refused is that the picture is
+        empty, which is contract 10.71's "null read as zero" with the roles changed.
         """
         out = list(notes)
+        for note in table_notes:
+            text = str(note).strip()
+            if text:
+                line = "arp: draw table: %s" % text
+                if line not in out:
+                    out.append(line)
         for record in records:
             if record.stage is None:
                 continue
@@ -714,6 +728,23 @@ class AdvRenderPipeline:
                 if text and text not in out:
                     out.append(text)
         return out
+
+
+def _table_notes(ctx):
+    # type: (Any) -> List[str]
+    """What the frame's draw set said about itself, refusing to guess when it cannot read it.
+
+    ``ArpDrawSet.notes`` is a list the builder fills while it merges; a context from a caller
+    that hands over something else gets nothing rather than an exception, because a report
+    path that raises takes the frame with it and SPEC 6.2 forbids exactly that.
+    """
+    notes = getattr(getattr(ctx, "draws", None), "notes", None)
+    if not notes:
+        return []
+    try:
+        return [str(note) for note in notes]
+    except TypeError:
+        return []
 
 
 def _state_key(state: Dict[str, Any]) -> Tuple[Any, ...]:
