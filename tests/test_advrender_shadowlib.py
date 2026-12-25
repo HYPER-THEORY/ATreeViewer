@@ -612,16 +612,23 @@ class ShadowBranchTest(unittest.TestCase):
 
     def test_the_bias_terms_are_reached_through_named_helpers(self):
         # Four separate facts, because one packed lane can be reinterpreted by an edit that
-        # looks harmless: constant and slope scale are window depths, normal bias is in shadow
-        # texels, texel world size converts it to world units.
+        # looks harmless. Lanes 24 and 25 are world units of light distance and become window
+        # depth exactly once, through the volume's own scale; lane 26 is world units along the
+        # receiver normal and needs no conversion at all; lane 27 is the tap geometry's world
+        # size and belongs to no bias term.
         bias = flat(function_region(SHADOW_TEXT, "arp_shadow_bias_window"))
         self.assertIn("shadow.bias.x", bias)
         self.assertIn("shadow.bias.y *", bias)
+        self.assertIn("arp_shadow_window_per_world(shadow)", bias,
+                      "a world-unit bias reaches the window-depth compare through the volume's "
+                      "own depth scale, so shadow.extent moves the map and not the meaning")
         self.assertIn("ARP_SHADOW_BIAS_MAX", bias)
         offset = flat(function_region(SHADOW_TEXT, "arp_shadow_normal_offset"))
         self.assertIn("shadow.bias.z", offset)
-        self.assertIn("shadow.bias.w", offset)
-        self.assertIn("*", offset, "the normal offset must scale with the texel world size")
+        self.assertNotIn("shadow.bias.w", offset,
+                         "the normal offset is a distance, so scaling it by the shadow texel "
+                         "size would make shadow.resolution move the shadow instead of "
+                         "sharpening it -- one knob four times as far at 512 as at 4096")
         gradient = function_region(SHADOW_TEXT, "arp_shadow_gradient")
         self.assertIn("ARP_SHADOW_SLOPE_CAP", flat(gradient))
         public = flat(function_region(SHADOW_TEXT, "arp_shadow_visibility"))
