@@ -1,0 +1,502 @@
+// arp_ao.wgsl -- ambient occlusion and contact shadow entries for ARP (owner dev5).
+//
+// Entry points (all compute, and all single-sample: ARP never touches an MSAA
+// attachment, and the one msaa_sample_count probe in render/device.py stays the only
+// sample-count question in the repository):
+//
+//   cs_gtao         GTAO: tangent-plane march over the depth buffer in screen
+//                   space, Hi-Z accelerated, writes ao_gtao.r
+//   cs_contact      contact shadow: short march along the frustum ray toward the
+//                   forward axis, writes ao_contact.r
+//   cs_dfao_build   build the DFAO distance volume from per-draw AABBs, writes
+//                   dfao_field (rgba8unorm 3D)
+//   cs_dfao_sample  sphere-trace the DFAO volume, writes ao_dfao.r
+//
+// Include chain (SPEC section 14): arp_abi.wgsl, arp_lib_hiz.wgsl, common.wgsl,
+// then this file, concatenated in that order by render/advrender/loader.py:
+//
+//   module_for(device, "arp_ao", ("arp_lib_hiz", "common"))
+//
+// common.wgsl is in the chain because the contract pins it (and an AO pass must
+// never drift from the shared color-space helpers); nothing in this file calls it.
+//
+// ---------------------------------------------------------------------------
+// Dependencies on arp_lib_hiz.wgsl (dev4). This file CALLS the two functions
+// below and nothing else from that library; the main agent reconciles the names
+// at merge (INTEGRATION: "dev5 arp_ao include list vs dev4 arp_lib_hiz march
+// signatures"). Semantics this file assumes:
+//
+//   fn arp_hiz_min_depth(hiz: texture_2d<f32>, hz: ArpHiZ,
+//                        uv: vec2<f32>, level: u32) -> f32
+//     Linear eye depth (positive distance from the camera plane, the value
+//     arp_eye_depth returns) of the NEAREST geometry inside the 2^level texel
+//     square footprint that contains uv. uv is 0..1 screen space. A footprint
+//     with no geometry answers with the far-plane eye depth, so a caller that
+//     asks "is anything nearer than me" skips empty regions for free.
+//
+//   fn arp_hiz_max_depth(hiz: texture_2d<f32>, hz: ArpHiZ,
+//                        uv: vec2<f32>, level: u32) -> f32
+//     Same footprint, FARTHEST geometry; empty answers the far-plane depth.
+//
+// The pyramid is built by dev4's arp_hiz.wgsl entry point (SPEC section 5 step
+// 4) from the ARP depth buffer; this file only reads it.
+// ---------------------------------------------------------------------------
+// Machine facts this file obeys (SPEC section 0, re-verified in this worktree):
+//   * no textureGather anywhere: every neighbour fetch is a textureLoad.
+//   * no texture atomics; nothing here needs them.
+//   * wgpu on this device rejects read-write storage access on rgba16float, so
+//     each AO effect writes its OWN write-only target and carries its scalar in
+//     the .r lane. The packed ao.r/.g/.b single texture of SPEC section 5.1 is
+//     replaced by ao_gtao / ao_dfao / ao_contact (the composite in
+//     arp_post.wgsl applies the same fixed rule; render/advrender/ao.py owns
+//     the target key list).
+//   * r8unorm cannot carry STORAGE_BINDING on this device (texture creation is
+//     refused), so dfao_field is rgba8unorm in 3D and only its .r lane is used.
+//   * every sample loop is bounded by the ARP_MAX_SAMPLES / ARP_MAX_STEPS
+//     constants from arp_abi.wgsl and breaks on the configured count, because a
+//     WGSL loop bound has to be a constant expression.
+// ---------------------------------------------------------------------------
+// Sampling pattern: every per-frame rotation is arp_r1 (the golden-ratio low
+// discrepancy sequence in arp_abi.wgsl) indexed by the camera block's frame
+// counter. There is no global RNG and no temporal noise texture: the same camera,
+// size and frame index produce the same picture, and TAA converges the residual
+// per-pixel noise.
+// ---------------------------------------------------------------------------
+// Composite rule (SPEC section 5.4, restated because both files must agree):
+// a texel's occlusion is min(gtao, dfao) * contact, each absent term being 1.
+// It is applied in arp_post.wgsl's cs_composite against these three textures and
+// nowhere else -- THIS FILE COMPOSES NOTHING.
+
+@group(0) @binding(0) var<uniform> arp_ao_cam: ArpCamera;
+@group(0) @binding(1) var<uniform> arp_ao_par: ArpParams;
+@group(0) @binding(3) var<uniform> arp_ao_hz: ArpHiZ;
+
+// group 3: this pass's input textures; group 4: this pass's storage output.
+@group(3) @binding(0) var arp_ao_vis: texture_2d<u32>;
+@group(3) @binding(1) var arp_ao_depth: texture_depth_2d;
+@group(3) @binding(2) var arp_ao_hiz: texture_2d<f32>;
+
+@group(4) @binding(0) var arp_ao_out: texture_storage_2d<rgba16float, write>;
+
+// The far-plane eye depth: the value an empty Hi-Z footprint answers with.
+fn arp_ao_far(cam: ArpCamera) -> f32 {
+    return max(cam.depth_range.y, cam.depth_range.x + 1.0e-4);
+}
+
+fn arp_ao_axis_depth(coord: vec2i, off: vec2i) -> f32 {
+    let size = vec2i(i32(arp_ao_cam.screen.x), i32(arp_ao_cam.screen.y));
+    let c = clamp(coord + off, vec2i(0, 0), size - vec2i(1, 1));
+    return textureLoad(arp_ao_depth, c, 0);
+}
+
+// World-space surface normal of a hit texel. The analytic ground plane has a
+// constant normal (the shipped assets are Y-up, render/camera_util.DEFAULT_UP);
+// every other surface is rebuilt from central differences of the depth buffer,
+// because ARP has no normal G-buffer. A neighbour that is sky mirrors the other
+// side instead of feeding a far-plane value into the cross product.
+fn arp_ao_world_normal(cam: ArpCamera, coord: vec2i, vis: vec4u,
+                       depth0: f32) -> vec3<f32> {
+    if (arp_is_ground(vis)) {
+        return vec3<f32>(0.0, 1.0, 0.0);
+    }
+    var dl = arp_ao_axis_depth(coord, vec2i(-1, 0));
+    var dr = arp_ao_axis_depth(coord, vec2i(1, 0));
+    var du = arp_ao_axis_depth(coord, vec2i(0, -1));
+    var dv = arp_ao_axis_depth(coord, vec2i(0, 1));
+    if (dl >= 1.0 - 1.0e-6) { dl = dr; }
+    if (dr >= 1.0 - 1.0e-6) { dr = dl; }
+    if (du >= 1.0 - 1.0e-6) { du = dv; }
+    if (dv >= 1.0 - 1.0e-6) { dv = du; }
+    let pl = arp_world_from_depth(cam, coord + vec2i(-1, 0), dl);
+    let pr = arp_world_from_depth(cam, coord + vec2i(1, 0), dr);
+    let pu = arp_world_from_depth(cam, coord + vec2i(0, -1), du);
+    let pv = arp_world_from_depth(cam, coord + vec2i(0, 1), dv);
+    let to_eye = cam.eye.xyz - arp_world_from_depth(cam, coord, depth0);
+    var n = cross(pr - pl, pv - pu);
+    if (dot(n, n) < 1.0e-14) {
+        // Flat or degenerate neighbourhood: face the camera, the only answer
+        // that leaves the slice test finite.
+        if (dot(to_eye, to_eye) < 1.0e-12) {
+            return vec3<f32>(0.0, 0.0, 1.0);
+        }
+        return normalize(to_eye);
+    }
+    n = normalize(n);
+    if (dot(n, to_eye) < 0.0) {
+        n = -n;
+    }
+    return n;
+}
+
+// View-space rebuild of a hit texel: world and view position, eye depth,
+// normals, uv.
+struct ArpAoSurface {
+    world: vec3<f32>,
+    view: vec3<f32>,        // view space; the camera looks down -Z
+    eye: f32,               // positive distance from the camera plane
+    normal_w: vec3<f32>,
+    normal_v: vec3<f32>,
+    uv: vec2<f32>,
+};
+
+fn arp_ao_surface(cam: ArpCamera, coord: vec2i) -> ArpAoSurface {
+    var s: ArpAoSurface;
+    let window = textureLoad(arp_ao_depth, coord, 0);
+    s.eye = arp_eye_depth(cam.depth_range.x, arp_ao_far(cam), window);
+    s.world = arp_world_from_depth(cam, coord, window);
+    let view4 = cam.view * vec4<f32>(s.world, 1.0);
+    s.view = view4.xyz;
+    let vis = textureLoad(arp_ao_vis, coord, 0);
+    s.normal_w = arp_ao_world_normal(cam, coord, vis, window);
+    let nv = (cam.view * vec4<f32>(s.normal_w, 0.0)).xyz;
+    if (dot(nv, nv) < 1.0e-14) {
+        s.normal_v = vec3<f32>(0.0, 0.0, 1.0);
+    } else {
+        s.normal_v = normalize(nv);
+    }
+    s.uv = (vec2<f32>(f32(coord.x), f32(coord.y)) + vec2<f32>(0.5, 0.5))
+        * vec2<f32>(cam.screen.z, cam.screen.w);
+    return s;
+}
+
+// The mip whose footprint is at least `texels` wide, clamped to the built chain.
+fn arp_ao_level_for(texels: f32, hz: ArpHiZ) -> u32 {
+    if (texels <= 1.0) {
+        return 0u;
+    }
+    var level: u32 = 0u;
+    var span = 1.0;
+    for (var i: u32 = 0u; i < 16u; i = i + 1u) {
+        if (span >= texels) { break; }
+        if (level + 1u >= u32(hz.size.z)) { break; }
+        span = span * 2.0;
+        level = level + 1u;
+    }
+    return level;
+}
+
+// World units per screen texel at a given eye depth.
+fn arp_ao_texel_world(cam: ArpCamera, eye: f32) -> vec2<f32> {
+    let p00 = abs(cam.proj[0][0]);
+    let p11 = abs(cam.proj[1][1]);
+    let e = max(eye, 1.0e-4);
+    return vec2<f32>(
+        e / max(p00, 1.0e-4) / cam.screen.x,
+        e / max(p11, 1.0e-4) / cam.screen.y
+    );
+}
+
+// ---------------------------------------------------------------------------
+// cs_gtao -- GTAO
+//
+// Reads: visibility, depth, the Hi-Z pyramid. Writes: ao_gtao.r (1.0 for sky and
+// for pixels with no occluder). For gtao_samples directions around a per-pixel
+// per-frame R1 rotation, the pixel's tangent plane is marched out to
+// gtao_radius * scene radius in screen space; each sample asks the pyramid for
+// the NEAREST geometry inside a footprint that grows with the march. Geometry
+// nearer than the tangent plane is an occluder; its horizon angle, decayed
+// linearly with distance and raised by gtao_scale, is the max over the slice.
+// The slice mean is the hemisphere estimate; gtao_power is the final exponent,
+// so the value is monotone in both knobs: a bigger radius only ever admits more
+// (and nearer-weighted) occluders, and the exponent acts on a [0,1] base. The
+// march breaks a slice early once it reads fully occluded (stop on hit); an
+// empty footprint costs one compare because the pyramid answers with the far
+// plane (skip empty regions).
+// ---------------------------------------------------------------------------
+@compute @workgroup_size(8, 8, 1)
+fn cs_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let cam = arp_ao_cam;
+    let par = arp_ao_par;
+    let size = vec2u(u32(cam.screen.x), u32(cam.screen.y));
+    if (gid.x >= size.x || gid.y >= size.y) {
+        return;
+    }
+    let coord = vec2i(i32(gid.x), i32(gid.y));
+    let vis = textureLoad(arp_ao_vis, coord, 0);
+    if (!arp_is_hit(vis)) {
+        textureStore(arp_ao_out, coord, vec4<f32>(1.0, 1.0, 1.0, 1.0));
+        return;
+    }
+    let s = arp_ao_surface(cam, coord);
+    let scene_r = max(cam.eye.w, 1.0e-4);
+    let radius = max(par.gtao_radius * scene_r, 1.0e-5);
+    let rot = arp_r1(u32(cam.jitter.z), arp_hash2(f32(coord.x), f32(coord.y)));
+    let samples = min(max(par.gtao_samples, 1u), ARP_MAX_SAMPLES);
+    let march_steps = 8u;
+    var occ_sum = 0.0;
+    var used = 0.0;
+    for (var k: u32 = 0u; k < ARP_MAX_SAMPLES; k = k + 1u) {
+        if (k >= samples) { break; }
+        let ang = (rot + arp_r1(k, 0.37)) * 6.28318530718;
+        let dir = arp_unit_angle(ang);
+        var dir_occ = 0.0;
+        for (var m: u32 = 0u; m < ARP_MAX_STEPS; m = m + 1u) {
+            if (m >= march_steps) { break; }
+            let frac = (f32(m) + 0.5) / f32(march_steps);
+            let step_world = frac * radius;
+            for (var side: u32 = 0u; side < 2u; side = side + 1u) {
+                let sign = select(-1.0, 1.0, side == 0u);
+                let d3 = vec2<f32>(dir.x * sign, dir.y * sign);
+                // The march point rides the surface's tangent plane, so a
+                // tilted neighbour reads at its own height.
+                var dz = 0.0;
+                if (abs(s.normal_v.z) > 0.05) {
+                    dz = -(s.normal_v.x * d3.x + s.normal_v.y * d3.y) / s.normal_v.z;
+                }
+                let march = s.view + vec3<f32>(d3.x * step_world, d3.y * step_world,
+                    dz * step_world);
+                let march_eye = -march.z;
+                if (march_eye <= cam.depth_range.x) { continue; }
+                let clip = cam.proj * vec4<f32>(march, 1.0);
+                if (abs(clip.w) < 1.0e-5) { continue; }
+                let uv = vec2<f32>(
+                    clip.x / clip.w * 0.5 + 0.5,
+                    0.5 - clip.y / clip.w * 0.5
+                );
+                if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) { continue; }
+                let step_texels = max(step_world / max(arp_ao_texel_world(cam, s.eye).x,
+                    1.0e-6), 1.0);
+                let level = arp_ao_level_for(step_texels, arp_ao_hz);
+                let scene_eye = arp_hiz_min_depth(arp_ao_hiz, arp_ao_hz, uv, level);
+                // Empty footprint, or nothing nearer than the plane: skip.
+                if (scene_eye >= march_eye - 1.0e-3) { continue; }
+                let h = march_eye - scene_eye;
+                let lateral = length(march.xy - s.view.xy);
+                let horizon = atan2(h, max(lateral, 1.0e-4)) * (2.0 / 3.14159265);
+                let decay = clamp(1.0 - lateral / radius, 0.0, 1.0);
+                let w = clamp(horizon * max(par.gtao_scale, 0.0), 0.0, 1.0) * decay;
+                if (w > dir_occ) { dir_occ = w; }
+                if (dir_occ >= 1.0) { break; }
+            }
+            if (dir_occ >= 1.0) { break; }
+        }
+        occ_sum = occ_sum + min(dir_occ, 1.0);
+        used = used + 1.0;
+    }
+    var vis_est = 1.0;
+    if (used > 0.0) {
+        vis_est = clamp(1.0 - occ_sum / used, 0.0, 1.0);
+    }
+    let ao = pow(vis_est, max(par.gtao_power, 0.05));
+    textureStore(arp_ao_out, coord, vec4<f32>(ao, 1.0, 1.0, 1.0));
+}
+
+// ---------------------------------------------------------------------------
+// cs_contact -- contact shadow along the frustum ray
+//
+// Reads: visibility, depth, the Hi-Z pyramid. Writes: ao_contact.r. From the
+// surface the march runs toward the forward axis -- the screen-space image of
+// the frustum rays converging on the eye plane -- for contact_length scene
+// radii, starting contact_min_distance out, in contact_steps steps. At each
+// step the ray sits at (surface eye depth - travelled); the pyramid answers for
+// the nearest geometry inside the step footprint, and "nearer than the ray by
+// more than contact_thickness" is a hit. The march stops on the first hit, and
+// the hit is shaped by contact.power over the normalized distance, so short
+// gaps darken fully while the far end of the range fades out. This is the
+// occlusion the hemisphere estimate cannot see: what sits in the crevice
+// itself, not what the half-space above the surface hides.
+// ---------------------------------------------------------------------------
+@compute @workgroup_size(8, 8, 1)
+fn cs_contact(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let cam = arp_ao_cam;
+    let par = arp_ao_par;
+    let size = vec2u(u32(cam.screen.x), u32(cam.screen.y));
+    if (gid.x >= size.x || gid.y >= size.y) {
+        return;
+    }
+    let coord = vec2i(i32(gid.x), i32(gid.y));
+    let vis = textureLoad(arp_ao_vis, coord, 0);
+    if (!arp_is_hit(vis)) {
+        textureStore(arp_ao_out, coord, vec4<f32>(1.0, 1.0, 1.0, 1.0));
+        return;
+    }
+    let s = arp_ao_surface(cam, coord);
+    let scene_r = max(cam.eye.w, 1.0e-4);
+    let length_max = max(par.contact_length * scene_r, 1.0e-4);
+    let start = clamp(par.contact_min_distance * scene_r, 0.0, length_max * 0.5);
+    let thickness = max(par.contact_thickness * scene_r, 1.0e-5);
+    let steps = min(max(par.contact_steps, 1u), ARP_MAX_STEPS);
+    let lateral_len = length(s.view.xy);
+    var drift = vec2<f32>(0.0, 0.0);
+    if (lateral_len > 1.0e-5) {
+        drift = -s.view.xy / lateral_len;   // toward the forward axis
+    }
+    let texel = max(arp_ao_texel_world(cam, s.eye).x, 1.0e-6);
+    let step_world = (length_max - start) / f32(max(steps, 1u));
+    var occ = 0.0;
+    for (var m: u32 = 0u; m < ARP_MAX_STEPS; m = m + 1u) {
+        if (m >= steps) { break; }
+        let travelled = start + (f32(m) + 0.5) * step_world;
+        let ray_eye = s.eye - travelled;
+        if (ray_eye <= cam.depth_range.x) { break; }
+        // The march point rides the frustum ray through the surface toward the
+        // eye plane: inward by travelled, and shallower by travelled.
+        let march = vec3<f32>((s.view.xy + drift * travelled) * (ray_eye / s.eye),
+            -ray_eye);
+        let clip = cam.proj * vec4<f32>(march, 1.0);
+        if (abs(clip.w) < 1.0e-5) { continue; }
+        let uv = vec2<f32>(
+            clip.x / clip.w * 0.5 + 0.5,
+            0.5 - clip.y / clip.w * 0.5
+        );
+        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) { continue; }
+        let level = arp_ao_level_for(step_world / texel, arp_ao_hz);
+        let scene_eye = arp_hiz_min_depth(arp_ao_hiz, arp_ao_hz, uv, level);
+        if (scene_eye >= ray_eye - thickness) { continue; }   // empty or behind
+        let t = clamp(travelled / length_max, 0.0, 1.0);
+        occ = pow(max(1.0 - t, 0.0), max(par.contact_power, 0.01));
+        break;   // hit and stop: the first occluder along the ray is the contact
+    }
+    let ao = clamp(1.0 - occ, 0.0, 1.0);
+    textureStore(arp_ao_out, coord, vec4<f32>(ao, 1.0, 1.0, 1.0));
+}
+
+// ---------------------------------------------------------------------------
+// cs_dfao_build -- distance field volume
+//
+// Reads: a storage array of AABB pairs, laid out by render/advrender/ao.py as
+//   boxes[0] = (scene aabb min xyz, 0), boxes[1] = (scene aabb max xyz, 0),
+//   then two vec4 per draw: (min xyz, 0), (max xyz, 0).
+// The scratch uniform carries the draw count in .x and the volume edge in .y.
+// Writes: dfao_field, an rgba8unorm 3D volume over the scene AABB inflated by
+// dfao.range: 1.0 deep inside, 0.0 at dfao.range away (analytic box SDF, union
+// by minimum over the draws). The Python side rebuilds only when the asset /
+// representation signature, dfao.resolution or dfao.range move (SPEC section
+// 5.3) and counts every rebuild in stats().
+//
+// This is the "from voxels or bounding boxes" side of DFAO: a voxel draw enters
+// the table through its box bounds, so a coarse representation keeps a coarse
+// but stable field, and the field itself is what lets a surface see an occluder
+// the depth buffer cannot -- behind it, off screen.
+// ---------------------------------------------------------------------------
+@group(3) @binding(3) var<storage, read> arp_ao_boxes: array<vec4<f32>>;
+@group(0) @binding(5) var<uniform> arp_ao_scratch: vec4<u32>;
+@group(4) @binding(1) var arp_ao_field: texture_storage_3d<rgba8unorm, write>;
+
+// Outside: Euclidean distance to the box. Inside: negative depth into it.
+fn arp_ao_box_distance(p: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> f32 {
+    let q = max(max(lo - p, p - hi), vec3<f32>(0.0));
+    let inside = min(max(lo - p, p - hi), vec3<f32>(0.0));
+    return length(q) + min(max(inside.x, max(inside.y, inside.z)), 0.0);
+}
+
+@compute @workgroup_size(4, 4, 4)
+fn cs_dfao_build(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let res = arp_ao_scratch.y;
+    if (gid.x >= res || gid.y >= res || gid.z >= res) {
+        return;
+    }
+    let par = arp_ao_par;
+    let scene_r = max(arp_ao_cam.eye.w, 1.0e-4);
+    let range_w = max(par.dfao_range * scene_r, 1.0e-4);
+    let lo = arp_ao_boxes[0].xyz - vec3<f32>(range_w);
+    let hi = arp_ao_boxes[1].xyz + vec3<f32>(range_w);
+    let cell = (hi - lo) / vec3<f32>(f32(res));
+    let p = lo + (vec3<f32>(f32(gid.x), f32(gid.y), f32(gid.z))
+        + vec3<f32>(0.5, 0.5, 0.5)) * cell;
+    var best = 1.0e6;
+    let count = min(arp_ao_scratch.x, 256u);
+    for (var i: u32 = 0u; i < 256u; i = i + 1u) {
+        if (i >= count) { break; }
+        let b_lo = arp_ao_boxes[2u + i * 2u].xyz;
+        let b_hi = arp_ao_boxes[3u + i * 2u].xyz;
+        let d = arp_ao_box_distance(p, b_lo, b_hi);
+        if (d < best) { best = d; }
+        if (best <= 0.0) { break; }
+    }
+    let shade = clamp(1.0 - best / range_w, 0.0, 1.0);
+    textureStore(arp_ao_field, vec3i(i32(gid.x), i32(gid.y), i32(gid.z)),
+        vec4<f32>(shade, 0.0, 0.0, 1.0));
+}
+
+// ---------------------------------------------------------------------------
+// cs_dfao_sample -- DFAO
+//
+// Reads: visibility, depth, dfao_field (plus the boxes buffer for the same
+// world-to-volume map cs_dfao_build used). Writes: ao_dfao.r. dfao_steps rays
+// go over the surface hemisphere -- the same R1 sequence, no RNG -- sphere-
+// traced through the field: a texel value is remaining clearance in world
+// units, so the trace step IS the distance field, which is how the volume
+// skips its own empty regions. A trace that shrinks below the step floor is a
+// hit; its weight decays with distance over dfao.range; dfao.power is the
+// final exponent.
+// ---------------------------------------------------------------------------
+@group(3) @binding(4) var arp_ao_field_tex: texture_3d<f32>;
+@group(3) @binding(5) var arp_ao_samp: sampler;
+@group(4) @binding(2) var arp_ao_dfao_out: texture_storage_2d<rgba16float, write>;
+
+fn arp_ao_field_uv(par: ArpParams, world: vec3<f32>) -> vec3<f32> {
+    let scene_r = max(arp_ao_cam.eye.w, 1.0e-4);
+    let range_w = max(par.dfao_range * scene_r, 1.0e-4);
+    let lo = arp_ao_boxes[0].xyz - vec3<f32>(range_w);
+    let hi = arp_ao_boxes[1].xyz + vec3<f32>(range_w);
+    return (world - lo) / max(hi - lo, vec3<f32>(1.0e-5));
+}
+
+// Cosine-weighted hemisphere direction from two low discrepancy numbers; the
+// tangent frame uses common.wgsl's stable-axis picker, so it is deterministic.
+fn arp_ao_hemisphere_dir(n: vec3<f32>, t1: f32, t2: f32) -> vec3<f32> {
+    let up = ortho_axis(n);
+    let tx = normalize(cross(n, up));
+    let ty = cross(n, tx);
+    let r = sqrt(max(t1, 0.0));
+    let a = t2 * 6.28318530718;
+    let h = sqrt(max(1.0 - r * r, 0.0));
+    return normalize(tx * (cos(a) * r) + ty * (sin(a) * r) + n * h);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_dfao_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let cam = arp_ao_cam;
+    let par = arp_ao_par;
+    let size = vec2u(u32(cam.screen.x), u32(cam.screen.y));
+    if (gid.x >= size.x || gid.y >= size.y) {
+        return;
+    }
+    let coord = vec2i(i32(gid.x), i32(gid.y));
+    let vis = textureLoad(arp_ao_vis, coord, 0);
+    if (!arp_is_hit(vis)) {
+        textureStore(arp_ao_dfao_out, coord, vec4<f32>(1.0, 1.0, 1.0, 1.0));
+        return;
+    }
+    let s = arp_ao_surface(cam, coord);
+    let scene_r = max(cam.eye.w, 1.0e-4);
+    let range_w = max(par.dfao_range * scene_r, 1.0e-4);
+    let rot = arp_r1(u32(cam.jitter.z), arp_hash2(f32(coord.x) + 17.0, f32(coord.y) + 3.0));
+    let rays = min(max(par.dfao_steps, 1u), ARP_MAX_SAMPLES);
+    let step_floor = max(range_w * 0.1, 1.0e-4);
+    var occ_sum = 0.0;
+    var used = 0.0;
+    for (var k: u32 = 0u; k < ARP_MAX_SAMPLES; k = k + 1u) {
+        if (k >= rays) { break; }
+        let dir = arp_ao_hemisphere_dir(s.normal_w,
+            arp_r1(k + 1u, rot), arp_r1(k + 7u, rot * 0.5));
+        // Lift the origin off the surface so the field cannot read its own box.
+        var t = step_floor * 1.5;
+        var hit = 0.0;
+        for (var m: u32 = 0u; m < ARP_MAX_STEPS; m = m + 1u) {
+            if (m >= 12u) { break; }   // sphere trace budget: 12 taps per ray
+            if (t >= range_w) { break; }
+            let uvw = arp_ao_field_uv(par, s.world + dir * t);
+            if (uvw.x < 0.0 || uvw.x > 1.0 || uvw.y < 0.0 || uvw.y > 1.0
+                || uvw.z < 0.0 || uvw.z > 1.0) {
+                break;
+            }
+            let shade = textureSampleLevel(arp_ao_field_tex, arp_ao_samp, uvw, 0.0).r;
+            let clearance = (1.0 - shade) * range_w;
+            if (clearance < step_floor) {
+                hit = clamp(1.0 - t / range_w, 0.0, 1.0);
+                break;   // hit and stop
+            }
+            t = t + max(step_floor, clearance * 0.8);
+        }
+        occ_sum = occ_sum + hit;
+        used = used + 1.0;
+    }
+    var vis_est = 1.0;
+    if (used > 0.0) {
+        vis_est = clamp(1.0 - occ_sum / used, 0.0, 1.0);
+    }
+    let ao = pow(vis_est, max(par.dfao_power, 0.05));
+    textureStore(arp_ao_dfao_out, coord, vec4<f32>(ao, 1.0, 1.0, 1.0));
+}

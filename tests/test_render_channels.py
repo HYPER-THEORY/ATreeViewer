@@ -2566,6 +2566,8 @@ class RenderChannelTest(unittest.TestCase):
             names,
             [
                 "arp_abi.wgsl",
+                "arp_ao.wgsl",
+                "arp_post.wgsl",
                 "background.wgsl",
                 "common.wgsl",
                 "debug.wgsl",

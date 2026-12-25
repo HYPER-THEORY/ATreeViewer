@@ -1,0 +1,710 @@
+"""AO stages for the Advanced Render Pipeline (owner dev5).
+
+This module owns the pipeline/target lifecycle of the three ambient-occlusion
+blocks of SPEC section 5 step 6 -- GTAO, the contact shadow march and DFAO --
+and the on-demand rebuild of the DFAO distance volume. The WGSL entries live in
+``shaders/arp_ao.wgsl`` (include chain: arp_abi, arp_lib_hiz, common).
+
+Contract kept from SPEC section 6.2: one stage class with the pinned method
+shape. ``encode`` isolates each block: a block whose pipeline or bind group
+fails is recorded with one single-line ASCII note and skipped, and the rest of
+the frame still renders (its lane simply reads as "never ran", which SPEC
+section 5.4 guarantees composes identically to the effect being disabled).
+
+Timing is CPU-side: ``time.perf_counter`` around each block's encode. This
+repository has no timestamp-query path, so ``stats()`` only reports CPU times
+and says so in the ``"timing"`` key.
+
+SPEC deviations owned by this file (reported for the merge; the shader side of
+the same story is in arp_ao.wgsl's header):
+
+* the packed ``ao`` rgba16float texture of SPEC section 5.1 cannot exist on
+  this device -- read-write storage access to rgba16float is rejected -- so
+  each block writes its own write-only target (``ao_gtao``/``ao_dfao``/
+  ``ao_contact``) and the composite in arp_post.wgsl applies the same fixed
+  rule from the three lanes. ao.py publishes them onto the targets holder as
+  ``ao_gtao_view``/``ao_dfao_view``/``ao_contact_view`` (best effort) and via
+  the ``lane_views``/``lane_mask`` attributes below.
+* ``dfao_field`` is ``rgba8unorm`` in 3D instead of ``r8unorm``: wgpu here
+  refuses to create an r8unorm texture with STORAGE_BINDING at all. Only the
+  ``.r`` lane is read, so the semantics are the pinned ones.
+* the DFAO boxes come from ``ctx.draws`` records through a defensive
+  attribute chain (dev2's ``ArpDrawRecord`` is not merged yet); see
+  ``_box_records``.
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any, Callable, Dict, List, Optional
+
+import numpy as np
+import wgpu
+
+from ...core.errors import single_line_ascii
+
+#: Include-chain spellings this module asks the loader for (SPEC section 14).
+#: loader.py is dev1's; until it is merged a caller can inject any callable
+#: ``(device, name, includes) -> shader module`` -- the tests inline a minimal
+#: arp_lib_hiz stand-in behind the same door.
+AO_SHADER = "arp_ao"
+AO_INCLUDES = ("arp_lib_hiz", "common")
+
+#: Max box pairs the build entry reads (arp_ao.wgsl cs_dfao_build clamps the
+#: scratch count to the same number, so the two sides cannot disagree).
+MAX_BOXES = 256
+
+#: Lane bits of ArpPostCtl.lanes (shared spelling with arp_post.wgsl).
+LANE_GTAO = 1
+LANE_DFAO = 2
+LANE_CONTACT = 4
+
+_LANE_BITS = {"gtao": LANE_GTAO, "dfao": LANE_DFAO, "contact": LANE_CONTACT}
+
+_FLOAT32 = np.float32
+
+_UF = wgpu.ShaderStage.COMPUTE
+
+__all__ = ["AoStage", "AO_SHADER", "AO_INCLUDES", "MAX_BOXES",
+           "LANE_GTAO", "LANE_DFAO", "LANE_CONTACT", "scratch_bytes"]
+
+
+def _default_module_provider(device, name, includes):
+    """Resolve modules through dev1's loader with the pinned include chain."""
+    try:
+        from . import loader  # noqa: PLC0415 (loader pulls wgpu; keep lazy)
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError("arp loader unavailable: %s" % exc) from exc
+    fn = getattr(loader, "module_for", None)
+    if fn is None:
+        raise RuntimeError("arp loader has no module_for")
+    try:
+        return fn(device, name, includes=tuple(includes))
+    except TypeError:
+        # dev1 shipped the section 6.3 shape, whose third argument is only the
+        # common.wgsl toggle; the pinned chain for this shader names lib_hiz
+        # too, so fall back and let the loader's own include list decide.
+        return fn(device, name, True)
+
+
+def _val(state: Dict[str, Any], key: str, default):
+    """Read one normalised-state value, flat or nested, defensively."""
+    if not isinstance(state, dict):
+        return default
+    if key in state:
+        return state[key]
+    node: Any = state
+    for part in key.split("."):
+        if not isinstance(node, dict) or part not in node:
+            return default
+        node = node[part]
+    return node
+
+
+def _as_f32_array(value, count: int) -> Optional[np.ndarray]:
+    """Coerce a packed uniform (bytes/memoryview/ndarray) to float32.
+
+    ``np.frombuffer`` reinterprets the bytes; ``np.asarray`` with a dtype
+    would instead CAST a byte memoryview element by element and triple the
+    lane count.
+    """
+    if value is None:
+        return None
+    try:
+        if isinstance(value, np.ndarray):
+            arr = np.ascontiguousarray(value, dtype=_FLOAT32)
+        else:
+            arr = np.frombuffer(value, dtype=_FLOAT32)
+    except (TypeError, ValueError):
+        return None
+    if arr.size != count:
+        return None
+    return arr
+
+
+def _box_records(draws) -> List[tuple]:
+    """AABB pairs ``(min3, max3)`` from the draw set, defensively.
+
+    dev2's ``ArpDrawSet.records`` layout is not merged; every record shape that
+    is plausibly shipped is tried here: an ``arp_aabb``/``world_bounds``/
+    ``bounds``/``box_bounds`` attribute given as ((mn),(mx)), a flat six
+    numbers, or a (3, 2) array. Records without any usable box are dropped.
+    The count is capped at MAX_BOXES and the scene aabb bounds the volume, so
+    a dropped tail can only shrink detail, never corrupt.
+    """
+    records = getattr(draws, "records", None) or ()
+    boxes: List[tuple] = []
+    for rec in records:
+        if len(boxes) >= MAX_BOXES:
+            break
+        raw = None
+        for attr in ("arp_aabb", "world_bounds", "bounds", "box_bounds"):
+            raw = getattr(rec, attr, None)
+            if raw is not None:
+                break
+        if raw is None:
+            continue
+        try:
+            arr = np.asarray(raw, dtype=_FLOAT32)
+            if arr.shape == (3, 2):
+                mn, mx = arr[:, 0].copy(), arr[:, 1].copy()
+            elif arr.shape == (2, 3):
+                mn, mx = arr[0].copy(), arr[1].copy()
+            elif arr.size == 6:
+                flat = arr.reshape(-1)
+                mn, mx = flat[:3].copy(), flat[3:].copy()
+            else:
+                continue
+        except Exception:  # noqa: BLE001
+            continue
+        lo = np.minimum(mn, mx)
+        hi = np.maximum(mn, mx)
+        boxes.append((lo, hi))
+    return boxes
+
+
+def _scene_bounds(ctx, boxes: List[tuple]):
+    """Scene AABB as two float32 triples, from ctx or the box list."""
+    aabb = getattr(ctx, "scene_aabb", None)
+    try:
+        if aabb is not None:
+            arr = np.asarray(aabb, dtype=_FLOAT32)
+            if arr.shape == (2, 3):
+                return arr[0].copy(), arr[1].copy()
+            if arr.size == 6:
+                flat = arr.reshape(-1)
+                return flat[:3].copy(), flat[3:].copy()
+    except Exception:  # noqa: BLE001
+        pass
+    if boxes:
+        lo = np.min([b[0] for b in boxes], axis=0)
+        hi = np.max([b[1] for b in boxes], axis=0)
+        return lo, hi
+    return np.zeros(3, dtype=_FLOAT32), np.ones(3, dtype=_FLOAT32)
+
+
+class AoStage:
+    """GTAO + contact shadow + DFAO: pipelines, targets, on-demand rebuilds.
+
+    Public surface read by the post stage and by dev6:
+
+    ``lane_views``     dict name -> texture view for the lanes that ran
+    ``lane_mask``      bit flags (LANE_GTAO/LANE_DFAO/LANE_CONTACT) of the
+                       lanes that actually ran this frame
+    ``outputs_ready``  True once ``encode`` has published the lanes
+    ``field_view``     the DFAO volume view, for tests and debugging
+
+    Constructor args: ``device`` plus ``module_provider`` (see
+    ``_default_module_provider``; the tests inject one that compiles against
+    an inline arp_lib_hiz stand-in).
+    """
+
+    def __init__(self, device, adapter=None, module_provider: Optional[
+        Callable[[Any, str, tuple], Any]
+    ] = None) -> None:
+        self.device = device
+        self.adapter = adapter
+        self._module_for = module_provider or _default_module_provider
+        self._queue = device.queue
+        # Per-lane dicts keep every device resource so one block can be torn
+        # down on a size change without touching the others.
+        self._targets: Dict[str, Dict[str, Any]] = {}
+        self._pipelines: Dict[str, Any] = {}
+        self._layouts: Dict[str, Dict[int, Any]] = {}
+        self._shared: Dict[str, Any] = {}
+        self._size = (0, 0)
+        self._dfao_key = None
+        self._dfao_rebuilds = 0
+        self.lane_mask = 0
+        self.lane_views: Dict[str, Any] = {}
+        self.field_view = None
+        self.outputs_ready = False
+        self._notes: List[str] = []
+        self._timings: Dict[str, float] = {}
+        self._frames = 0
+        self._failed_once: set = set()
+
+    # -- state reads ---------------------------------------------------------
+
+    def _state_flags(self, ctx) -> Dict[str, bool]:
+        state = getattr(ctx, "state", None) or {}
+        return {
+            "gtao": bool(_val(state, "gtao.enable", False)),
+            "contact": bool(_val(state, "contact.enable", False)),
+            "dfao": bool(_val(state, "dfao.enable", False)),
+        }
+
+    def _frame_size(self, ctx) -> tuple:
+        cam = _as_f32_array(getattr(ctx, "camera", None), 96)
+        if cam is not None:
+            return (max(int(cam[84]), 1), max(int(cam[85]), 1))
+        targets = getattr(ctx, "targets", None)
+        w = getattr(targets, "width", 0)
+        h = getattr(targets, "height", 0)
+        return (max(int(w or 1), 1), max(int(h or 1), 1))
+
+    # -- lifecycle -----------------------------------------------------------
+
+    def ensure(self, ctx) -> None:
+        """Build pipelines and per-lane targets for the enabled blocks only.
+
+        A disabled block never allocates its texture (SPEC 5.1 "only when
+        enabled"); a size change disposes the old per-size textures and
+        pipelines first, so exactly one set exists at a time.
+        """
+        self._notes = []
+        flags = self._state_flags(ctx)
+        width, height = self._frame_size(ctx)
+        if (width, height) != self._size:
+            self._drop_size_resources()
+            self._size = (width, height)
+        if self._shared.get("sampler") is None:
+            self._shared["sampler"] = self.device.create_sampler(
+                label="arp_ao_sampler",
+                mag_filter="linear", min_filter="linear",
+                # Address mode: every axis defaults to clamp-to-edge already.
+            )
+        for name, enabled in (
+            ("gtao", flags["gtao"]),
+            ("contact", flags["contact"]),
+            ("dfao", flags["dfao"]),
+        ):
+            if not enabled or name in self._failed_once or name in self._targets:
+                continue
+            try:
+                self._build_lane_target(name, width, height)
+            except Exception as exc:  # noqa: BLE001
+                self._failed_once.add(name)
+                self._notes.append(
+                    "arp ao %s unavailable: %s" % (name, single_line_ascii(exc))
+                )
+
+    def _build_lane_target(self, name: str, width: int, height: int) -> None:
+        # COPY_SRC has no per-frame cost and lets the acceptance suite read
+        # the lane pictures back for the analytic assertions.
+        usage = (wgpu.TextureUsage.STORAGE_BINDING
+                 | wgpu.TextureUsage.TEXTURE_BINDING
+                 | wgpu.TextureUsage.COPY_SRC)
+        tex = self.device.create_texture(
+            label="arp_ao_%s" % name,
+            size=(width, height, 1),
+            sample_count=1,
+            dimension="2d",
+            format="rgba16float",
+            usage=usage,
+            mip_level_count=1,
+        )
+        self._targets[name] = {
+            "texture": tex,
+            "view": tex.create_view(label="arp_ao_%s_view" % name),
+        }
+
+    def _drop_size_resources(self) -> None:
+        for entry in self._targets.values():
+            for key in ("view", "texture"):
+                obj = entry.get(key)
+                if obj is None:
+                    continue
+                try:
+                    obj.destroy()
+                except Exception:  # noqa: BLE001
+                    pass
+        self._targets = {}
+        self._pipelines = {}
+        self._layouts = {}
+        self.field_view = None
+        for key in ("field_texture", "field_view", "field_write_view", "boxes"):
+            obj = self._shared.pop(key, None)
+            if obj is not None:
+                try:
+                    obj.destroy()
+                except Exception:  # noqa: BLE001
+                    pass
+        self._dfao_key = None
+
+    # -- uniform helpers -------------------------------------------------------
+
+    def _uniform_bytes(self, ctx):
+        cam = _as_f32_array(getattr(ctx, "camera", None), 96)
+        par = _as_f32_array(getattr(ctx, "params", None), 64)
+        if cam is None or par is None:
+            raise RuntimeError("arp ao needs packed camera (96 lanes) and params (64 lanes)")
+        hiz = _as_f32_array(getattr(ctx, "hiz", None), 8)
+        if hiz is None:
+            targets = getattr(ctx, "targets", None)
+            mips = int(getattr(targets, "hiz_mips", 1) or 1)
+            w, h = self._size
+            hiz = np.array([w, h, mips, 0.0, 1.0 / max(w, 1), 1.0 / max(h, 1),
+                            0.0, 0.0], dtype=_FLOAT32)
+        return cam.tobytes(), par.tobytes(), hiz.tobytes()
+
+    def _uniform_buffer(self, key: str, data: bytes, size: int):
+        buf = self._shared.get(key)
+        if buf is None:
+            buf = self.device.create_buffer(
+                label="arp_ao_" + key, size=size,
+                usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST,
+            )
+            self._shared[key] = buf
+        self._queue.write_buffer(buf, 0, data)
+        return buf
+
+    def _g0_buffers(self, ctx) -> Dict[int, Any]:
+        data = self._uniform_bytes(ctx)
+        return {
+            0: self._uniform_buffer("camera", data[0], 384),
+            1: self._uniform_buffer("params", data[1], 256),
+            3: self._uniform_buffer("hiz", data[2], 32),
+        }
+
+    # -- pipeline plumbing -----------------------------------------------------
+
+    def _module(self, name: str):
+        cached = self._shared.get("module_" + name)
+        if cached is None:
+            cached = self._module_for(self.device, name, AO_INCLUDES)
+            self._shared["module_" + name] = cached
+        return cached
+
+    def _bind_layout(self, entry: str) -> Dict[int, Any]:
+        """Per-entry bind group layouts keyed by group index.
+
+        Each group mirrors exactly the bindings the WGSL entry names; the
+        layouts differ per pass and are built once.
+        """
+        cached = self._layouts.get(entry)
+        if cached is not None:
+            return cached
+        camera = {"buffer": {"type": "uniform", "has_dynamic_offset": False}}
+        depth_tex = {"texture": {"sample_type": "depth", "view_dimension": "2d",
+                                 "multisampled": False}}
+        float_tex = {"texture": {"sample_type": "unfilterable-float",
+                                 "view_dimension": "2d", "multisampled": False}}
+        uint_tex = {"texture": {"sample_type": "uint", "view_dimension": "2d",
+                                "multisampled": False}}
+        field_tex = {"texture": {"sample_type": "float", "view_dimension": "3d",
+                                 "multisampled": False}}
+        sampler = {"sampler": {"type": "filtering"}}
+        storage_ro = {"buffer": {"type": "read-only-storage",
+                                 "has_dynamic_offset": False}}
+        out16 = {"storage_texture": {"format": "rgba16float",
+                                     "view_dimension": "2d",
+                                     "access": "write-only"}}
+        field3d = {"storage_texture": {"format": "rgba8unorm",
+                                       "view_dimension": "3d",
+                                       "access": "write-only"}}
+        if entry in ("cs_gtao", "cs_contact"):
+            layouts = {
+                0: [(0, camera), (1, camera), (3, camera)],
+                3: [(0, uint_tex), (1, depth_tex), (2, float_tex)],
+                4: [(0, out16)],
+            }
+        elif entry == "cs_dfao_build":
+            layouts = {
+                0: [(0, camera), (1, camera), (5, camera)],
+                3: [(3, storage_ro)],
+                4: [(1, field3d)],
+            }
+        elif entry == "cs_dfao_sample":
+            layouts = {
+                0: [(0, camera), (1, camera)],
+                3: [(0, uint_tex), (1, depth_tex), (3, storage_ro),
+                    (4, field_tex), (5, sampler)],
+                4: [(2, out16)],
+            }
+        else:
+            raise RuntimeError("unknown ao entry %s" % entry)
+        built: Dict[int, Any] = {}
+        for group, items in layouts.items():
+            entries = []
+            for binding, spec in items:
+                merged = {"binding": binding, "visibility": _UF}
+                merged.update(spec)
+                entries.append(merged)
+            built[group] = self.device.create_bind_group_layout(
+                label="arp_ao_%s_g%d" % (entry, group), entries=entries)
+        self._layouts[entry] = built
+        return built
+
+    def _pipeline(self, entry: str):
+        cached = self._pipelines.get(entry)
+        if cached is not None:
+            return cached
+        layouts = self._bind_layout(entry)
+        full = []
+        for group in range(max(layouts) + 1):
+            full.append(layouts.get(group)
+                        or self.device.create_bind_group_layout(entries=[]))
+        pipeline = self.device.create_compute_pipeline(
+            label="arp_ao_" + entry,
+            layout=self.device.create_pipeline_layout(
+                label="arp_ao_%s_layout" % entry, bind_group_layouts=full),
+            compute={"module": self._module(AO_SHADER), "entry_point": entry},
+        )
+        self._pipelines[entry] = pipeline
+        return pipeline
+
+    @staticmethod
+    def _group(device, label, layout, resources: Dict[int, Any]):
+        return device.create_bind_group(
+            label=label, layout=layout,
+            entries=[{"binding": b, "resource": r} for b, r in resources.items()],
+        )
+
+    # -- encode ----------------------------------------------------------------
+
+    def encode(self, encoder, ctx, targets) -> None:
+        """Encode the enabled AO passes. One failing block never kills the frame.
+
+        Returns None per the stage contract; consumers read ``lane_mask`` /
+        ``lane_views`` afterwards. Each block times CPU-side around its own
+        pass; the number is recorded per frame, not accumulated.
+        """
+        self._notes = []
+        self.lane_mask = 0
+        self.lane_views = {}
+        self.outputs_ready = False
+        flags = self._state_flags(ctx)
+        ran: Dict[str, bool] = {}
+        for name, entry in (("gtao", "cs_gtao"), ("contact", "cs_contact"),
+                            ("dfao", None)):
+            if not flags[name] or name in self._failed_once:
+                ran[name] = False
+                continue
+            started = time.perf_counter()
+            try:
+                if name == "dfao":
+                    ran[name] = self._encode_dfao(encoder, ctx, targets)
+                else:
+                    ran[name] = self._encode_march(encoder, ctx, targets, name, entry)
+            except Exception as exc:  # noqa: BLE001
+                ran[name] = False
+                self._notes.append("arp ao %s skipped: %s"
+                                   % (name, single_line_ascii(exc)))
+            if ran[name]:
+                self._timings[name] = (time.perf_counter() - started) * 1000.0
+        for name in ("gtao", "contact", "dfao"):
+            if ran[name]:
+                self.lane_mask |= _LANE_BITS[name]
+                self.lane_views[name] = self._targets[name]["view"]
+        self.outputs_ready = True
+        for key, attr in (("gtao", "ao_gtao_view"), ("dfao", "ao_dfao_view"),
+                          ("contact", "ao_contact_view")):
+            if key in self.lane_views:
+                try:
+                    setattr(targets, attr, self.lane_views[key])
+                except Exception:  # noqa: BLE001 (dev6 may hand a frozen holder)
+                    pass
+        self._frames += 1
+
+    def _march_inputs(self, targets):
+        vis = getattr(targets, "visibility_view", None)
+        depth = getattr(targets, "depth_view", None)
+        hiz = getattr(targets, "hiz_view", None)
+        if vis is None or depth is None or hiz is None:
+            raise RuntimeError("arp ao needs visibility/depth/hiz views")
+        return vis, depth, hiz
+
+    @staticmethod
+    def _compute_pass(encoder, label, pipeline, groups, size):
+        """One compute pass whose encoder always closes.
+
+        A raise between begin and end would leave the encoder locked and let
+        one bad pass swallow the whole frame; ``finally`` keeps that inside
+        this pass so the caller's per-block handler can note and continue.
+        """
+        pass_ = encoder.begin_compute_pass(label=label)
+        try:
+            pass_.set_pipeline(pipeline)
+            for index, group in groups:
+                pass_.set_bind_group(index, group)
+            pass_.dispatch_workgroups(*size)
+        finally:
+            pass_.end()
+
+    def _encode_march(self, encoder, ctx, targets, name, entry) -> bool:
+        pipeline = self._pipeline(entry)
+        layouts = self._bind_layout(entry)
+        g0 = self._g0_buffers(ctx)
+        vis, depth, hiz = self._march_inputs(targets)
+        group0 = self._group(self.device, "arp_ao_%s_g0" % name, layouts[0], {
+            0: g0[0], 1: g0[1], 3: g0[3]})
+        group3 = self._group(self.device, "arp_ao_%s_g3" % name, layouts[3], {
+            0: vis, 1: depth, 2: hiz})
+        group4 = self._group(self.device, "arp_ao_%s_g4" % name, layouts[4], {
+            0: self._targets[name]["view"]})
+        width, height = self._size
+        self._compute_pass(encoder, "arp_ao_" + name, pipeline,
+                           [(0, group0), (3, group3), (4, group4)],
+                           ((width + 7) // 8, (height + 7) // 8, 1))
+        return True
+
+    def _dfao_signature(self, ctx, boxes: List[tuple], res: int, rng: float):
+        """Rebuild key: (asset/representation signature, resolution, range).
+
+        dev2's draw set may carry an explicit ``signature``; without one the
+        box payload itself is the signature, so an identical scene never
+        rebuilds and any representation change (different boxes) does.
+        """
+        sig = getattr(ctx.draws, "signature", None)
+        if sig is None:
+            # FNV-1a over every box byte: truncating to a low word would let
+            # boxes that share lo.x collide and freeze the field on moves.
+            digest = 2166136261
+            for lo, hi in boxes:
+                raw = np.ascontiguousarray(
+                    np.asarray(np.concatenate((lo, hi)), np.float32)).tobytes()
+                for byte in raw:
+                    digest = ((digest ^ byte) * 16777619) & 0xFFFFFFFF
+            sig = digest
+        return (sig, res, round(float(rng), 6))
+
+    def _ensure_field(self, ctx, boxes: List[tuple]) -> None:
+        """Create/rebuild the DFAO volume only when the key moved (SPEC 5.3)."""
+        state = getattr(ctx, "state", None) or {}
+        res = max(int(_val(state, "dfao.resolution", 32)), 4)
+        rng = float(_val(state, "dfao.range", 0.25))
+        key = self._dfao_signature(ctx, boxes, res, rng)
+        if self._dfao_key == key and self._shared.get("field_texture") is not None:
+            return
+        lo, hi = _scene_bounds(ctx, boxes)
+        # The volume is the scene AABB inflated by the range (the shader expands
+        # by range_w again from the same lane, so pack the bare scene box).
+        span = 2 + 4 * len(boxes)
+        table = np.zeros((span, 4), dtype=_FLOAT32)
+        table[0, :3] = lo
+        table[1, :3] = hi
+        for i, (blo, bhi) in enumerate(boxes):
+            table[2 + 2 * i, :3] = blo
+            table[3 + 2 * i, :3] = bhi
+        data = table.tobytes()
+        old = self._shared.get("field_texture")
+        usage = (wgpu.TextureUsage.STORAGE_BINDING
+                 | wgpu.TextureUsage.TEXTURE_BINDING)
+        tex = self.device.create_texture(
+            label="arp_dfao_field",
+            size=(res, res, res), sample_count=1, dimension="3d",
+            format="rgba8unorm", usage=usage, mip_level_count=1,
+        )
+        view = tex.create_view(label="arp_dfao_field_view")
+        buf = self._shared.get("boxes")
+        if buf is None or buf.size != len(data):
+            if buf is not None:
+                try:
+                    buf.destroy()
+                except Exception:  # noqa: BLE001
+                    pass
+            buf = self.device.create_buffer(
+                label="arp_dfao_boxes", size=len(data),
+                usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST,
+            )
+            self._shared["boxes"] = buf
+        self._queue.write_buffer(buf, 0, data)
+        if old is not None:
+            try:
+                old.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+        self._shared["field_texture"] = tex
+        self._shared["field_view"] = view
+        self._shared.pop("field_write_view", None)   # stale after a rebuild
+        self.field_view = view
+        self._dfao_key = key
+        self._dfao_rebuilds += 1
+
+    def _encode_dfao(self, encoder, ctx, targets) -> bool:
+        boxes = _box_records(ctx.draws)
+        if not boxes:
+            raise RuntimeError("no aabb records for dfao")
+        self._ensure_field(ctx, boxes)
+        if self._shared.get("field_write_view") is None:
+            # Storage use needs its own view from the same texture.
+            tex = self._shared["field_texture"]
+            self._shared["field_write_view"] = tex.create_view(
+                label="arp_dfao_field_store")
+        vis = getattr(targets, "visibility_view", None)
+        depth = getattr(targets, "depth_view", None)
+        if vis is None or depth is None:
+            raise RuntimeError("arp dfao needs visibility/depth views")
+        _, _, _hiz = self._uniform_bytes(ctx)  # validates the packed blocks
+        scratch = self._uniform_buffer(
+            "scratch", scratch_bytes(self._box_count(ctx, boxes),
+                                     self._field_res(ctx)), 16)
+        build_layouts = self._bind_layout("cs_dfao_build")
+        sample_layouts = self._bind_layout("cs_dfao_sample")
+        g0 = self._g0_buffers(ctx)
+        g0_build = self._group(self.device, "arp_dfao_build_g0", build_layouts[0], {
+            0: g0[0], 1: g0[1], 5: scratch})
+        g3_build = self._group(self.device, "arp_dfao_build_g3", build_layouts[3], {
+            3: self._shared["boxes"]})
+        g4_build = self._group(self.device, "arp_dfao_build_g4", build_layouts[4], {
+            1: self._shared["field_write_view"]})
+        res = self._field_res(ctx)
+        build = self._pipeline("cs_dfao_build")
+        blocks = (res + 3) // 4
+        self._compute_pass(encoder, "arp_dfao_build", build,
+                           [(0, g0_build), (3, g3_build), (4, g4_build)],
+                           (blocks, blocks, blocks))
+        g0_sample = self._group(self.device, "arp_dfao_sample_g0", sample_layouts[0], {
+            0: g0[0], 1: g0[1]})
+        g3_sample = self._group(self.device, "arp_dfao_sample_g3", sample_layouts[3], {
+            0: vis, 1: depth, 3: self._shared["boxes"],
+            4: self._shared["field_view"], 5: self._shared["sampler"]})
+        g4_sample = self._group(self.device, "arp_dfao_sample_g4", sample_layouts[4], {
+            2: self._targets["dfao"]["view"]})
+        sample = self._pipeline("cs_dfao_sample")
+        width, height = self._size
+        self._compute_pass(encoder, "arp_dfao_sample", sample,
+                           [(0, g0_sample), (3, g3_sample), (4, g4_sample)],
+                           ((width + 7) // 8, (height + 7) // 8, 1))
+        return True
+
+    def _field_res(self, ctx) -> int:
+        state = getattr(ctx, "state", None) or {}
+        return max(int(_val(state, "dfao.resolution", 32)), 4)
+
+    def _box_count(self, ctx, boxes: List[tuple]) -> int:
+        return min(len(boxes), MAX_BOXES)
+
+    # -- reporting ---------------------------------------------------------------
+
+    def notes(self) -> List[str]:
+        return list(self._notes)
+
+    def stats(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "timing": "cpu",
+            "frames": self._frames,
+            "dfao_rebuilds": self._dfao_rebuilds,
+            "lane_mask": self.lane_mask,
+        }
+        for key in ("gtao", "contact", "dfao"):
+            out[key + "_ms"] = round(self._timings.get(key, 0.0), 3)
+        return out
+
+    def reset(self, reason: str) -> None:
+        """Forget reusable state; the DFAO field rebuilds on the next frame.
+
+        The picture never changes (the rebuilt field is a rebuild of the same
+        data), only ``dfao_rebuilds`` in ``stats()`` moves. ``reason`` is kept
+        for the caller's bookkeeping; nothing here needs it to act.
+        """
+        self._dfao_key = None
+        self._failed_once = set()
+
+    def dispose(self) -> None:
+        self._drop_size_resources()
+        for key in list(self._shared):
+            obj = self._shared[key]
+            try:
+                if hasattr(obj, "destroy"):
+                    obj.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+        self._shared.clear()
+        self._notes = []
+
+
+def scratch_bytes(count: int, res: int) -> bytes:
+    """vec4<u32> scratch for cs_dfao_build: (box count, volume edge, 0, 0)."""
+    return np.array([count, res, 0, 0], dtype=np.uint32).tobytes()

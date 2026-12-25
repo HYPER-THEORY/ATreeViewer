@@ -1,0 +1,727 @@
+"""Post chain for the Advanced Render Pipeline (owner dev5).
+
+One stage class, pinned section 6.2 shape, driving ``shaders/arp_post.wgsl``:
+AO composite (the fixed min(gtao, dfao) * contact rule lives in the shader),
+TAA with double-buffered history, the SMAA degrade path that runs only when
+``taa.enable`` is off, and the tone operator that writes the FINAL existing
+single-sample colour target -- ARP never adds an offscreen copy of it and never
+touches an MSAA attachment.
+
+State the stage owns (all resettable, all disposable):
+
+* ``resolved``   per-size rgba16float composite output. A new texture rather
+  than an in-place HDR multiply because wgpu on this device rejects
+  read-write storage access on rgba16float (arp_post.wgsl's header, same note).
+* history pair  ping-pong of pre-tonemap linear images. The
+  ``history_a``/``history_b`` views of SPEC section 6.1 are used when the
+  targets holder carries BOTH; the stage creates its own pair otherwise and
+  only destroys what it created.
+* SMAA pair     edge/weights attachments, allocated ONLY when the degrade path
+  is actually taken -- "disabled enables must not allocate their texture".
+
+History clearing (SPEC section 5.2), each of which makes the next frame exactly
+the current image:
+
+* viewport size change,
+* ARP master enable or ``taa.enable`` toggling,
+* camera jump (eye / view / fov moved past JUMP_* thresholds derived from the
+  scene radius; a slow dolly does NOT clear, which is what the convergence
+  counter is for),
+* scene revision move (asset or representation change),
+* an explicit ``reset(reason)``.
+
+Convergence: the blend weight is ``min(taa.history, 1 - 1/frames)``, so it
+saturates at ``frames >= 1 / (1 - taa.history)``. The stage publishes the
+remaining frame count through ``frames_to_convergence()``; a controller driving
+continuous redraws stops when it reads 0. The countdown is CPU-side bookkeeping
+of the weight schedule, not a pixel test (the GPU side converges smoothly; the
+test measures the real per-frame difference decay).
+
+Per-frame note: queue uniform writes are ordered by submission, so passes that
+read different ctl values (frames/smaa flags) each get their OWN control
+buffer -- one shared ctl buffer would make the composite read the tone pass's
+values. Camera and params are identical for every pass and stay shared.
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any, Callable, Dict, List, Optional
+
+import numpy as np
+import wgpu
+
+from ...core.errors import single_line_ascii
+from .ao import LANE_CONTACT, LANE_DFAO, LANE_GTAO, _as_f32_array
+
+POST_SHADER = "arp_post"
+POST_INCLUDES: tuple = ()  # arp_abi is implicit; the chain is abi + common
+
+#: CPU thresholds for calling a camera change a jump (SPEC 5.2 says "pan /
+#: rotate / zoom past a threshold"; the number is nobody else's contract, so
+#: the stage owns it and reset() forces a clear regardless).
+JUMP_EYE_FRAC = 0.035
+JUMP_VIEW_MAX = 0.05
+JUMP_FOV_RATIO = 1.06
+
+#: History accumulation cap: past this the 1 - 1/frames weight is exactly 1.0
+#: in float32 anyway, and an unbounded counter would drift the schedule.
+FRAMES_CAP = 4096
+
+_UF_FS = wgpu.ShaderStage.FRAGMENT
+_UF_CS = wgpu.ShaderStage.COMPUTE
+
+#: Lane bits shared with ArpPostCtl.lanes (spelled by shaders/arp_post.wgsl).
+#: Re-exported here so a caller only needs this module to assemble a mask.
+
+def occlusion_value(gtao=1.0, dfao=1.0, contact=1.0, lanes=7):
+    """CPU reference for the fixed composite rule of SPEC section 5.4.
+
+    Mirrors cs_composite exactly: ``min(gtao, dfao) * contact`` with any term
+    whose lane bit is clear (or whose value is missing) equal to 1.0 -- the
+    multiplication chain simply omits it, so a disabled effect is byte-identical
+    to one that never ran. Values may be scalars or numpy arrays. The shader is
+    the picture; this function is what the tests measure the shader's image
+    against, so the two spellings can never drift apart silently.
+    """
+    g = gtao if lanes & LANE_GTAO else 1.0
+    d = dfao if lanes & LANE_DFAO else 1.0
+    c = contact if lanes & LANE_CONTACT else 1.0
+    out = np.minimum(g, d) * c
+    return float(out) if np.ndim(out) == 0 else out
+
+
+__all__ = ["PostStage", "POST_SHADER", "POST_INCLUDES", "FRAMES_CAP",
+           "JUMP_EYE_FRAC", "JUMP_VIEW_MAX", "JUMP_FOV_RATIO",
+           "occlusion_value"]
+
+
+def _val(state: Dict[str, Any], key: str, default):
+    if not isinstance(state, dict):
+        return default
+    if key in state:
+        return state[key]
+    node: Any = state
+    for part in key.split("."):
+        if not isinstance(node, dict) or part not in node:
+            return default
+        node = node[part]
+    return node
+
+
+class _Aborted(Exception):
+    """Internal: this frame's post chain stops here, with one note."""
+
+
+class PostStage:
+    """TAA/SMAA/tone stage. See the module docstring for the contract."""
+
+    def __init__(self, device, adapter=None, module_provider: Optional[
+        Callable[[Any, str, tuple], Any]
+    ] = None) -> None:
+        self.device = device
+        self.adapter = adapter
+        self._module_for = module_provider or self._default_provider
+        self._queue = device.queue
+        self._size = (0, 0)
+        self._textures: Dict[str, Any] = {}
+        self._views: Dict[str, Any] = {}
+        self._pipelines: Dict[str, Any] = {}
+        self._layouts: Dict[str, Dict[int, Any]] = {}
+        self._buffers: Dict[str, Any] = {}
+        self._modules: Dict[str, Any] = {}
+        self._accum = 0             # frames present in the history read slot
+        self._read = "history_a"    # view key of the history read slot
+        self._write = "history_b"   # view key of the history write slot
+        self._external: set = set()  # view keys owned by dev6's targets
+        self._last_taa: Optional[bool] = None
+        self._last_enable: Optional[bool] = None
+        self._last_scene_revision: Optional[int] = None
+        self._last_cam = None       # (eye3, view16, p11) of the last frame
+        self._frames_total = 0
+        self._clears = 0
+        self._notes: List[str] = []
+        self._timings: Dict[str, float] = {}
+        self._dead = False
+        self._convergence_target = 8
+        #: Optional pin from the controller; None lets the stage derive the
+        #: target from taa.history (and dev6's pipeline default, when merged,
+        #: may set it explicitly).
+        self.convergence_frames: Optional[int] = None
+
+    # -- module resolution -----------------------------------------------------
+
+    def _default_provider(self, device, name, includes):
+        try:
+            from . import loader  # noqa: PLC0415
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError("arp loader unavailable: %s" % exc) from exc
+        fn = getattr(loader, "module_for", None)
+        if fn is None:
+            raise RuntimeError("arp loader has no module_for")
+        try:
+            return fn(device, name, includes=tuple(includes))
+        except TypeError:
+            return fn(device, name, True)
+
+    def _module(self):
+        cached = self._modules.get(POST_SHADER)
+        if cached is None:
+            cached = self._module_for(self.device, POST_SHADER, POST_INCLUDES)
+            self._modules[POST_SHADER] = cached
+        return cached
+
+    # -- frame reads -------------------------------------------------------------
+
+    def _cam_array(self, ctx) -> Optional[np.ndarray]:
+        value = getattr(ctx, "camera", None)
+        if value is None:
+            return None
+        try:
+            if isinstance(value, np.ndarray):
+                arr = np.ascontiguousarray(value, dtype=np.float32)
+            else:
+                # frombuffer reinterprets; asarray(memoryview, float32) would
+                # CAST each byte and produce 384 lanes from a 96-lane block.
+                arr = np.frombuffer(value, dtype=np.float32)
+        except (TypeError, ValueError):
+            return None
+        return arr if arr.size == 96 else None
+
+    def _frame_size(self, ctx) -> tuple:
+        cam = self._cam_array(ctx)
+        if cam is not None:
+            return (max(int(cam[84]), 1), max(int(cam[85]), 1))
+        targets = getattr(ctx, "targets", None)
+        return (max(int(getattr(targets, "width", 1) or 1), 1),
+                max(int(getattr(targets, "height", 1) or 1), 1))
+
+    # -- ensure ------------------------------------------------------------------
+
+    def ensure(self, ctx) -> None:
+        """Prepare what needs no per-frame data; failures become notes.
+
+        The whole chain shares one module, so if the shader will not compile
+        the stage marks itself dead once and every later encode is a no-op,
+        which reads exactly like "the post effects never ran": the colour
+        target is left to whatever the shading pass drew into it.
+        """
+        self._notes = []
+        if self._dead:
+            return
+        try:
+            self._module()
+        except Exception as exc:  # noqa: BLE001
+            self._dead = True
+            self._notes.append("arp post unavailable: %s" % single_line_ascii(exc))
+
+    # -- resources ---------------------------------------------------------------
+
+    def _2d_texture(self, key: str, fmt: str, usage):
+        tex = self._textures.get(key)
+        if tex is not None:
+            return tex
+        width, height = self._size
+        tex = self.device.create_texture(
+            label="arp_post_" + key,
+            size=(width, height, 1),
+            sample_count=1,
+            dimension="2d",
+            format=fmt,
+            usage=usage,
+            mip_level_count=1,
+        )
+        self._textures[key] = tex
+        return tex
+
+    def _view(self, key: str):
+        view = self._views.get(key)
+        if view is not None:
+            return view
+        view = self._textures[key].create_view(label="arp_post_%s_view" % key)
+        self._views[key] = view
+        return view
+
+    def _drop_size_textures(self) -> None:
+        for key in list(self._textures):
+            obj = self._textures.pop(key)
+            self._views.pop(key, None)
+            self._external.discard(key)
+            try:
+                obj.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _white_view(self):
+        """1x1 rgba16float (1,1,1,1): bound for lanes that never ran."""
+        if "white" not in self._textures:
+            tex = self.device.create_texture(
+                label="arp_post_white",
+                size=(1, 1, 1), sample_count=1, dimension="2d",
+                format="rgba16float",
+                usage=wgpu.TextureUsage.TEXTURE_BINDING
+                | wgpu.TextureUsage.COPY_DST,
+                mip_level_count=1,
+            )
+            ones = np.ones(4, dtype=np.float16)
+            self._queue.write_texture(
+                {"texture": tex, "mip_level": 0, "origin": (0, 0, 0)},
+                ones.tobytes(),
+                {"bytes_per_row": 8, "rows_per_image": 1},
+                (1, 1, 1),
+            )
+            self._textures["white"] = tex
+        return self._view("white")
+
+    def _uniform(self, key: str, data: bytes, size: int):
+        buf = self._buffers.get(key)
+        if buf is None:
+            buf = self.device.create_buffer(
+                label="arp_post_" + key, size=size,
+                usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST,
+            )
+            self._buffers[key] = buf
+        self._queue.write_buffer(buf, 0, data)
+        return buf
+
+    def _ctl(self, key: str, lanes: int, srgb: int, frames: int, smaa: int):
+        data = np.array([lanes, srgb, frames, smaa], dtype=np.uint32).tobytes()
+        return self._uniform(key, data, 16)
+
+    # -- history bookkeeping --------------------------------------------------------
+
+    def _clear(self, reason: str) -> None:
+        self._accum = 0
+        self._read, self._write = "history_a", "history_b"
+        self._clears += 1
+        self._notes.append("arp post: history cleared (%s)" % reason)
+
+    def _camera_jumped(self, cam: np.ndarray) -> bool:
+        eye = cam[80:83].copy()
+        view = cam[0:16].copy()
+        p11 = abs(float(cam[21]))  # proj[1][1]: block base 16 + col 1 * 4 + 1
+        radius = max(abs(float(cam[83])), 1.0e-4)
+        prev = self._last_cam
+        self._last_cam = (eye, view, p11)
+        if prev is None:
+            return False
+        old_eye, old_view, old_p11 = prev
+        if float(np.max(np.abs(eye - old_eye))) > JUMP_EYE_FRAC * radius:
+            return True
+        if float(np.max(np.abs(view - old_view))) > JUMP_VIEW_MAX:
+            return True
+        if old_p11 <= 1.0e-5 or p11 <= 1.0e-5:
+            return True
+        ratio = max(p11 / old_p11, old_p11 / p11)
+        return ratio > JUMP_FOV_RATIO
+
+    # -- bind group layouts ------------------------------------------------------------
+
+    def _layouts_for(self, pipeline_key: str) -> Dict[int, Any]:
+        """Layouts mirroring exactly what each WGSL entry references.
+
+        wgpu rejects a pipeline whose layout declares bindings the entry point
+        does not use, so every list below was taken from the shader text:
+        cs_composite: cam, ctl | hdr, 3 lanes | resolved
+        cs_taa:       cam, par, ctl | resolved, depth, history read | history w
+        fs_smaa_edge: cam, par | resolved
+        fs_smaa_weights: cam | resolved, edges
+        fs_tone:      cam, par, ctl | weights, tone input
+        """
+        cached = self._layouts.get(pipeline_key)
+        if cached is not None:
+            return cached
+        camera = {"buffer": {"type": "uniform", "has_dynamic_offset": False}}
+        float_tex = {"texture": {"sample_type": "unfilterable-float",
+                                 "view_dimension": "2d", "multisampled": False}}
+        depth_tex = {"texture": {"sample_type": "depth", "view_dimension": "2d",
+                                 "multisampled": False}}
+        out16 = {"storage_texture": {"format": "rgba16float",
+                                     "view_dimension": "2d",
+                                     "access": "write-only"}}
+        spec: Dict[int, List[Any]]
+        visibility = _UF_CS
+        if pipeline_key == "composite":
+            spec = {0: [(0, camera), (5, camera)],
+                    3: [(0, float_tex), (1, float_tex), (2, float_tex),
+                        (3, float_tex)],
+                    4: [(0, out16)]}
+        elif pipeline_key == "taa":
+            spec = {0: [(0, camera), (1, camera), (5, camera)],
+                    3: [(4, float_tex), (5, depth_tex), (6, float_tex)],
+                    4: [(1, out16)]}
+        elif pipeline_key == "smaa_edge":
+            visibility = _UF_FS
+            spec = {0: [(0, camera), (1, camera)],
+                    1: [(0, float_tex)]}
+        elif pipeline_key == "smaa_weights":
+            visibility = _UF_FS
+            spec = {0: [(0, camera)],
+                    1: [(0, float_tex), (1, float_tex)]}
+        elif pipeline_key == "tone":
+            visibility = _UF_FS
+            spec = {0: [(0, camera), (1, camera), (5, camera)],
+                    1: [(2, float_tex), (3, float_tex)]}
+        else:
+            raise RuntimeError("unknown post pipeline %s" % pipeline_key)
+        built: Dict[int, Any] = {}
+        for group, items in spec.items():
+            entries = []
+            for binding, block in items:
+                merged = {"binding": binding, "visibility": visibility}
+                merged.update(block)
+                entries.append(merged)
+            built[group] = self.device.create_bind_group_layout(
+                label="arp_post_%s_g%d" % (pipeline_key, group), entries=entries)
+        self._layouts[pipeline_key] = built
+        return built
+
+    def _bind(self, pipeline_key: str, group: int, resources: Dict[int, Any]):
+        layout = self._layouts_for(pipeline_key)[group]
+        return self.device.create_bind_group(
+            label="arp_post_%s_g%d" % (pipeline_key, group), layout=layout,
+            entries=[{"binding": b, "resource": r} for b, r in resources.items()],
+        )
+
+    # -- pipelines ---------------------------------------------------------------
+
+    def _compute_pipeline(self, key: str, entry: str):
+        cached = self._pipelines.get(key)
+        if cached is not None:
+            return cached
+        layouts = self._layouts_for(key)
+        full = [layouts.get(g) or self.device.create_bind_group_layout(entries=[])
+                for g in range(max(layouts) + 1)]
+        pipeline = self.device.create_compute_pipeline(
+            label="arp_post_" + key,
+            layout=self.device.create_pipeline_layout(
+                label="arp_post_%s_layout" % key, bind_group_layouts=full),
+            compute={"module": self._module(), "entry_point": entry},
+        )
+        self._pipelines[key] = pipeline
+        return pipeline
+
+    def _render_pipeline(self, key: str, fragment_entry: str, color_format: str):
+        cache_key = "%s@%s" % (key, color_format)
+        cached = self._pipelines.get(cache_key)
+        if cached is not None:
+            return cached
+        layouts = self._layouts_for(key)
+        full = [layouts.get(g) or self.device.create_bind_group_layout(entries=[])
+                for g in range(max(layouts) + 1)]
+        module = self._module()
+        pipeline = self.device.create_render_pipeline(
+            label="arp_post_" + key,
+            layout=self.device.create_pipeline_layout(
+                label="arp_post_%s_layout" % key, bind_group_layouts=full),
+            vertex={"module": module, "entry_point": "vs_post", "buffers": []},
+            primitive={"topology": "triangle-list"},
+            depth_stencil=None,
+            multisample={"count": 1, "mask": 0xFFFFFFFF,
+                         "alpha_to_coverage_enabled": False},
+            fragment={"module": module, "entry_point": fragment_entry,
+                      "targets": [{"format": color_format,
+                                   "write_mask": wgpu.ColorWrite.ALL}]},
+        )
+        self._pipelines[cache_key] = pipeline
+        return pipeline
+
+    # -- encode -------------------------------------------------------------------
+
+    @staticmethod
+    def _compute_pass(encoder, label, pipeline, groups, size):
+        """One compute pass whose encoder always closes (mirrors AoStage).
+
+        A raise between begin and end would leave the encoder locked and let
+        one bad pass swallow the whole frame; ``finally`` keeps the damage
+        inside this pass so the frame-level handler can note and continue.
+        """
+        pass_ = encoder.begin_compute_pass(label=label)
+        try:
+            pass_.set_pipeline(pipeline)
+            for index, group in groups:
+                pass_.set_bind_group(index, group)
+            pass_.dispatch_workgroups(*size)
+        finally:
+            pass_.end()
+
+    @staticmethod
+    def _draw_pass(encoder, label, attachment, pipeline, groups):
+        """One fullscreen-triangle render pass that always closes."""
+        pass_ = encoder.begin_render_pass(label=label,
+                                          color_attachments=[attachment])
+        try:
+            pass_.set_pipeline(pipeline)
+            for index, group in groups:
+                pass_.set_bind_group(index, group)
+            pass_.draw(3, 1)
+        finally:
+            pass_.end()
+
+    def encode(self, encoder, ctx, targets) -> None:
+        """Run the post chain; any failure leaves one note and a live frame."""
+        self._notes = []
+        if self._dead:
+            self._notes.append("arp post skipped: stage unavailable")
+            return
+        state = getattr(ctx, "state", None) or {}
+        taa_on = bool(_val(state, "taa.enable", True))
+        master = bool(_val(state, "enable", True))
+        history = float(_val(state, "taa.history", 0.85))
+        if history >= 0.999:
+            target = FRAMES_CAP
+        else:
+            target = max(8, int(1.0 / max(1.0 - history, 1.0e-3)) + 1)
+        self._convergence_target = target
+        started = time.perf_counter()
+        try:
+            self._encode_inner(encoder, ctx, targets, taa_on, master)
+        except _Aborted as exc:
+            self._notes.append(single_line_ascii(exc))
+        except Exception as exc:  # noqa: BLE001
+            self._notes.append("arp post skipped: %s" % single_line_ascii(exc))
+        self._timings["total_ms"] = round((time.perf_counter() - started) * 1000.0, 3)
+        self._frames_total += 1
+
+    def _encode_inner(self, encoder, ctx, targets, taa_on, master):
+        width, height = self._frame_size(ctx)
+        if (width, height) != self._size:
+            # A cold stage has nothing to clear: the (0, 0) -> real-size move
+            # is not a resize, and noting it would read as history loss.
+            cold = self._size == (0, 0)
+            self._drop_size_textures()
+            self._size = (width, height)
+            self._last_cam = None
+            if not cold:
+                self._clear("resize")
+        if self._last_taa is not None and self._last_taa != taa_on:
+            self._clear("taa toggle")
+        self._last_taa = taa_on
+        if self._last_enable is not None and self._last_enable != master:
+            self._clear("arp enable toggle")
+        self._last_enable = master
+        revision = getattr(ctx, "scene_revision", None)
+        if revision is not None and self._last_scene_revision is not None \
+                and revision != self._last_scene_revision:
+            self._clear("scene revision")
+        self._last_scene_revision = revision
+
+        cam = self._cam_array(ctx)
+        if cam is None:
+            raise _Aborted("arp post needs a 96 lane camera block")
+        par = getattr(ctx, "params", None)
+        if par is None:
+            raise _Aborted("arp post needs the packed params block")
+        par_arr = _as_f32_array(par, 64)
+        if par_arr is None:
+            raise _Aborted("arp post needs a 64 lane params block")
+        self._uniform("camera", cam.tobytes(), 384)
+        self._uniform("params", par_arr.tobytes(), 256)
+        if self._camera_jumped(cam):
+            self._clear("camera jump")
+
+        # AO lanes: an explicit mask on ctx (dev6/tests) wins, else the lanes
+        # are whichever views the AO stage published. A lane whose bit is set
+        # but whose view is missing loses its bit: the composite then treats it
+        # exactly as "never ran" (SPEC 5.4).
+        mask = getattr(ctx, "ao_lane_mask", None)
+        lanes = 0 if mask is None else int(mask)
+        lane_views: Dict[str, Any] = {}
+        for bit, key in ((LANE_GTAO, "gtao"), (LANE_DFAO, "dfao"),
+                         (LANE_CONTACT, "contact")):
+            view = getattr(targets, "ao_%s_view" % key, None)
+            lane_views[key] = view
+            if mask is not None and (lanes & bit) and view is None:
+                lanes &= ~bit
+                self._notes.append(
+                    "arp post: ao lane %s missing, treated as never ran" % key)
+        if mask is None:
+            lanes = 0
+            for bit, key in ((LANE_GTAO, "gtao"), (LANE_DFAO, "dfao"),
+                             (LANE_CONTACT, "contact")):
+                if lane_views[key] is not None:
+                    lanes |= bit
+
+        hdr_view = getattr(targets, "hdr_view", None)
+        if hdr_view is None:
+            raise _Aborted("arp post skipped: no hdr view on the targets holder")
+        depth_view = getattr(targets, "depth_view", None)
+        srgb = int(getattr(ctx, "srgb_target", 0) or 0)
+        white = self._white_view()
+
+        # 1) composite: hdr * fixed AO rule -> resolved
+        self._2d_texture("resolved", "rgba16float",
+                         wgpu.TextureUsage.STORAGE_BINDING
+                         | wgpu.TextureUsage.TEXTURE_BINDING
+                         | wgpu.TextureUsage.COPY_SRC)
+        composite = self._compute_pipeline("composite", "cs_composite")
+        group0 = self._bind("composite", 0, {
+            0: self._buffers["camera"],
+            5: self._ctl("ctl_composite", lanes, srgb, 1, 0)})
+        group3 = self._bind("composite", 3, {
+            0: hdr_view,
+            1: lane_views["gtao"] or white,
+            2: lane_views["dfao"] or white,
+            3: lane_views["contact"] or white,
+        })
+        group4 = self._bind("composite", 4, {0: self._view("resolved")})
+        t0 = time.perf_counter()
+        self._compute_pass(encoder, "arp_post_composite", composite,
+                           [(0, group0), (3, group3), (4, group4)],
+                           ((width + 7) // 8, (height + 7) // 8, 1))
+        self._timings["composite_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
+
+        frames = min(self._accum + 1, FRAMES_CAP)
+
+        # 2) temporal or spatial AA
+        if taa_on:
+            self._ensure_history_views(targets)
+            if depth_view is None:
+                raise _Aborted("arp post skipped: taa needs the arp depth view")
+            taa = self._compute_pipeline("taa", "cs_taa")
+            group0 = self._bind("taa", 0, {
+                0: self._buffers["camera"], 1: self._buffers["params"],
+                5: self._ctl("ctl_taa", lanes, srgb, frames, 0)})
+            group3 = self._bind("taa", 3, {
+                4: self._view("resolved"), 5: depth_view,
+                6: self._views[self._read]})
+            group4 = self._bind("taa", 4, {1: self._views[self._write]})
+            t0 = time.perf_counter()
+            self._compute_pass(encoder, "arp_post_taa", taa,
+                               [(0, group0), (3, group3), (4, group4)],
+                               ((width + 7) // 8, (height + 7) // 8, 1))
+            self._timings["taa_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
+            self._accum = frames
+            self._read, self._write = self._write, self._read
+            tone_in = self._views[self._read]   # the slot just written
+            smaa_active = 0
+        else:
+            # Degrade path only: allocate the two attachments now, never before.
+            renderable = (wgpu.TextureUsage.RENDER_ATTACHMENT
+                          | wgpu.TextureUsage.TEXTURE_BINDING
+                          | wgpu.TextureUsage.COPY_SRC)
+            for key in ("smaa_edge", "smaa_weights"):
+                self._2d_texture(key, "rgba8unorm", renderable)
+            self._notes.append("arp post: smaa-lite active (taa off), "
+                               "corner blend degrade path")
+            edge = self._render_pipeline("smaa_edge", "fs_smaa_edge", "rgba8unorm")
+            weights = self._render_pipeline("smaa_weights", "fs_smaa_weights",
+                                            "rgba8unorm")
+            g0 = self._bind("smaa_edge", 0, {
+                0: self._buffers["camera"], 1: self._buffers["params"]})
+            g1 = self._bind("smaa_edge", 1, {0: self._view("resolved")})
+            t0 = time.perf_counter()
+            self._draw_pass(
+                encoder, "arp_post_smaa_edge",
+                {"view": self._view("smaa_edge"), "load_op": "clear",
+                 "store_op": "store", "clear_value": (0.0, 0.0, 0.0, 0.0)},
+                edge, [(0, g0), (1, g1)])
+            self._timings["smaa_edge_ms"] = round(
+                (time.perf_counter() - t0) * 1000.0, 3)
+            g0 = self._bind("smaa_weights", 0, {0: self._buffers["camera"]})
+            g1 = self._bind("smaa_weights", 1, {
+                0: self._view("resolved"), 1: self._view("smaa_edge")})
+            t0 = time.perf_counter()
+            self._draw_pass(
+                encoder, "arp_post_smaa_weights",
+                {"view": self._view("smaa_weights"), "load_op": "clear",
+                 "store_op": "store", "clear_value": (0.0, 0.0, 0.0, 0.0)},
+                weights, [(0, g0), (1, g1)])
+            self._timings["smaa_weights_ms"] = round(
+                (time.perf_counter() - t0) * 1000.0, 3)
+            tone_in = self._view("resolved")
+            smaa_active = 1
+
+        # 3) tone + one display encode into the existing single-sample target.
+        color_format = str(getattr(ctx, "target_format", "")
+                           or getattr(targets, "color_format", "")
+                           or "rgba8unorm")
+        final_view = None
+        for attr in ("color_view", "final_view", "target_view"):
+            final_view = getattr(targets, attr, None)
+            if final_view is not None:
+                break
+        if final_view is None:
+            raise _Aborted("arp post skipped: no single-sample color target view")
+        tone = self._render_pipeline("tone", "fs_tone", color_format)
+        g0 = self._bind("tone", 0, {
+            0: self._buffers["camera"], 1: self._buffers["params"],
+            5: self._ctl("ctl_tone", lanes, srgb, frames, smaa_active)})
+        g1 = self._bind("tone", 1, {
+            2: self._views.get("smaa_weights") or white,
+            3: tone_in})
+        t0 = time.perf_counter()
+        self._draw_pass(
+            encoder, "arp_post_tone",
+            {"view": final_view, "load_op": "clear", "store_op": "store",
+             "clear_value": (0.0, 0.0, 0.0, 1.0)},
+            tone, [(0, g0), (1, g1)])
+        self._timings["tone_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
+
+    def _ensure_history_views(self, targets) -> None:
+        """Use dev6's history pair when the holder carries both, else our own."""
+        if self._read in self._views and self._write in self._views:
+            return
+        ext_a = getattr(targets, "history_a_view", None)
+        ext_b = getattr(targets, "history_b_view", None)
+        if ext_a is not None and ext_b is not None:
+            self._views["history_a"] = ext_a
+            self._views["history_b"] = ext_b
+            self._external.update(("history_a", "history_b"))
+            return
+        for key in ("history_a", "history_b"):
+            if key in self._views:
+                continue
+            self._2d_texture(key, "rgba16float",
+                             wgpu.TextureUsage.STORAGE_BINDING
+                             | wgpu.TextureUsage.TEXTURE_BINDING)
+            self._view(key)
+
+    # -- reporting ------------------------------------------------------------
+
+    def frames_to_convergence(self) -> int:
+        """Frames still needed until the TAA blend weight saturates.
+
+        A controller drives continuous redraws while this reads > 0 and stops
+        when it reaches 0; any history clear pushes it back up. When
+        ``convergence_frames`` is pinned the pin wins (dev6's pipeline constant,
+        once merged, is the expected setter).
+        """
+        target = self.convergence_frames
+        if target is None:
+            target = self._convergence_target
+        return max(0, int(target) - min(self._accum, FRAMES_CAP))
+
+    def notes(self) -> List[str]:
+        return list(self._notes)
+
+    def stats(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "timing": "cpu",
+            "frames": self._frames_total,
+            "history_frames": self._accum,
+            "history_clears": self._clears,
+            "frames_to_convergence": self.frames_to_convergence(),
+        }
+        out.update(self._timings)
+        return out
+
+    def reset(self, reason: str) -> None:
+        self._clear(single_line_ascii(reason) or "reset")
+
+    def dispose(self) -> None:
+        # Only textures this stage created are destroyed; dev6's views die with
+        # their own holder.
+        self._drop_size_textures()
+        self._views.clear()
+        self._external.clear()
+        for holder in (self._buffers, self._pipelines, self._layouts,
+                       self._modules):
+            for obj in list(holder.values()):
+                try:
+                    if hasattr(obj, "destroy"):
+                        obj.destroy()
+                except Exception:  # noqa: BLE001
+                    pass
+            holder.clear()
+        self._notes = []
