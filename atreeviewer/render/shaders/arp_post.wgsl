@@ -119,13 +119,11 @@ fn arp_post_load_clamped(tex: texture_2d<f32>, c: vec2i, hi: vec2i) -> vec4<f32>
 // (its mask bit is clear), which is what keeps the frame byte-identical to the
 // effect never having run: the multiplication chain simply omits the term.
 // ---------------------------------------------------------------------------
-@compute @workgroup_size(8, 8, 1)
-fn cs_composite(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let size = vec2u(u32(arp_post_cam.screen.x), u32(arp_post_cam.screen.y));
-    if (gid.x >= size.x || gid.y >= size.y) {
-        return;
-    }
-    let coord = vec2i(i32(gid.x), i32(gid.y));
+// The composite's per-texel rule, split from the entry point so the variant below can
+// add one test without a second copy of the lane reads. Kept as a plain function rather
+// than a uniform branch because a binding an entry point does not reference cannot appear
+// in its layout, and the frames that never ask about the sky must not grow a depth binding.
+fn arp_post_shaded(coord: vec2i) -> vec4<f32> {
     let hdr = textureLoad(arp_post_hdr, coord, 0);
     var gtao = 1.0;
     var dfao = 1.0;
@@ -142,7 +140,39 @@ fn cs_composite(@builtin(global_invocation_id) gid: vec3<u32>) {
     // min of the two hemisphere estimates, then the independent ground-contact
     // scale: the rule of SPEC section 5.4 and nothing else.
     let occ = clamp(min(gtao, dfao) * contact, 0.0, 1.0);
-    textureStore(arp_post_resolved, coord, vec4<f32>(hdr.rgb * occ, hdr.a));
+    return vec4<f32>(hdr.rgb * occ, hdr.a);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_composite(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let size = vec2u(u32(arp_post_cam.screen.x), u32(arp_post_cam.screen.y));
+    if (gid.x >= size.x || gid.y >= size.y) {
+        return;
+    }
+    let coord = vec2i(i32(gid.x), i32(gid.y));
+    textureStore(arp_post_resolved, coord, arp_post_shaded(coord));
+}
+
+// Same rule with the empty texels handed back to the attachment's clear value. This is the
+// ARP answer to ``renderer.set_background_enabled(False)``, whose shipped mechanism is a
+// fragment that never runs: the gradient pass is absent and the discarded fragments keep a
+// transparent clear, which is how the canvas shows the widget behind it and how the alpha
+// clip test counts clipped pixels. Here the tone pass is the only writer of the target, so
+// without this variant every texel is tone mapped and the switch cannot be seen at all.
+// Writing the clear's own colour (transparent black) rather than discarding keeps the rule
+// in one place: the tone pass maps rgb 0 to black and takes alpha from this lane.
+@compute @workgroup_size(8, 8, 1)
+fn cs_composite_sky(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let size = vec2u(u32(arp_post_cam.screen.x), u32(arp_post_cam.screen.y));
+    if (gid.x >= size.x || gid.y >= size.y) {
+        return;
+    }
+    let coord = vec2i(i32(gid.x), i32(gid.y));
+    if (arp_post_is_sky(textureLoad(arp_post_depth, coord, 0))) {
+        textureStore(arp_post_resolved, coord, vec4<f32>(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
+    textureStore(arp_post_resolved, coord, arp_post_shaded(coord));
 }
 
 // ---------------------------------------------------------------------------

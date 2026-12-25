@@ -110,6 +110,24 @@ def _val(state: Dict[str, Any], key: str, default):
     return node
 
 
+def _clear_color(value: Any):
+    """The caller's target clear as four floats in the order wgpu wants them.
+
+    ``renderer._clear_color`` is the single owner of that colour -- ``set_background_enabled``
+    writes it -- and ARP is the only branch that could ignore it, because the tone pass covers
+    the whole window. A context that never learned the value gets opaque black, which is what
+    an ARP frame drew before the switch reached this file. Anything unreadable falls back the
+    same way rather than aborting a frame over a clear value.
+    """
+    try:
+        lanes = [float(v) for v in value]
+    except (TypeError, ValueError):
+        return (0.0, 0.0, 0.0, 1.0)
+    if len(lanes) != 4:
+        return (0.0, 0.0, 0.0, 1.0)
+    return tuple(max(0.0, min(1.0, v)) for v in lanes)
+
+
 class _Aborted(Exception):
     """Internal: this frame's post chain stops here, with one note."""
 
@@ -324,6 +342,7 @@ class PostStage:
         wgpu rejects a pipeline whose layout declares bindings the entry point
         does not use, so every list below was taken from the shader text:
         cs_composite: cam, ctl | hdr, 3 lanes | resolved
+        cs_composite_sky: cam, ctl | hdr, 3 lanes, depth | resolved
         cs_taa:       cam, par, ctl | resolved, depth, history read | history w
         fs_smaa_edge: cam, par | resolved
         fs_smaa_weights: cam, par | resolved, edges
@@ -346,6 +365,16 @@ class PostStage:
             spec = {0: [(0, camera), (5, camera)],
                     3: [(0, float_tex), (1, float_tex), (2, float_tex),
                         (3, float_tex)],
+                    4: [(0, out16)]}
+        elif pipeline_key == "composite_sky":
+            # The same references plus the depth view. It is a separate key rather than a
+            # branch inside "composite" for the reason stated in the docstring above: the
+            # layout may not declare a binding the entry point ignores, so an entry point
+            # that tests for an empty texel has to be the one that reads the depth, and the
+            # frames that never ask for one must not grow a binding.
+            spec = {0: [(0, camera), (5, camera)],
+                    3: [(0, float_tex), (1, float_tex), (2, float_tex),
+                        (3, float_tex), (5, depth_tex)],
                     4: [(0, out16)]}
         elif pipeline_key == "taa":
             spec = {0: [(0, camera), (1, camera), (5, camera)],
@@ -555,17 +584,27 @@ class PostStage:
                          wgpu.TextureUsage.STORAGE_BINDING
                          | wgpu.TextureUsage.TEXTURE_BINDING
                          | wgpu.TextureUsage.COPY_SRC)
-        composite = self._compute_pipeline("composite", "cs_composite")
-        group0 = self._bind("composite", 0, {
+        # The sky variant runs only when the caller asked for a clear that can show through,
+        # so a frame with the gradient on keeps the entry point -- and the bind group -- it
+        # had before this switch existed.
+        sky_clear = 1 if (_clear_color(getattr(ctx, "clear_color", None))[3] < 1.0
+                          and depth_view is not None) else 0
+        composite_key = "composite_sky" if sky_clear else "composite"
+        composite = self._compute_pipeline(composite_key,
+                                           "cs_composite" + ("_sky" if sky_clear else ""))
+        group0 = self._bind(composite_key, 0, {
             0: self._buffers["camera"],
-            5: self._ctl("ctl_composite", lanes, srgb, 1, 0)})
-        group3 = self._bind("composite", 3, {
+            5: self._ctl("ctl_" + composite_key, lanes, srgb, 1, 0)})
+        group3 = {
             0: hdr_view,
             1: lane_views["gtao"] or white,
             2: lane_views["dfao"] or white,
             3: lane_views["contact"] or white,
-        })
-        group4 = self._bind("composite", 4, {0: self._view("resolved")})
+        }
+        if sky_clear:
+            group3[5] = depth_view
+        group3 = self._bind(composite_key, 3, group3)
+        group4 = self._bind(composite_key, 4, {0: self._view("resolved")})
         t0 = time.perf_counter()
         self._compute_pass(encoder, "arp_post_composite", composite,
                            [(0, group0), (3, group3), (4, group4)],
@@ -646,6 +685,14 @@ class PostStage:
         if final_view is None:
             raise _Aborted("arp post skipped: no single-sample color target view")
         tone = self._render_pipeline("tone", "fs_tone", color_format)
+        # ``set_background_enabled(False)`` is a claim about the clear value, and an ARP frame
+        # has one writer of the target, so the switch has to reach this attachment or it means
+        # nothing behind the branch. Two halves: the attachment clears with the caller's own
+        # colour instead of a literal, and ``cs_composite_sky`` leaves the texels the depth
+        # buffer reports as empty for that clear to survive in -- the same construct the
+        # shipped path uses, where the gradient pass is absent and discarded fragments keep
+        # the clear. With the gradient on, the clear is opaque black and nothing changes.
+        clear = _clear_color(getattr(ctx, "clear_color", None))
         g0 = self._bind("tone", 0, {
             0: self._buffers["camera"], 1: self._buffers["params"],
             5: self._ctl("ctl_tone", lanes, srgb, frames, smaa_active)})
@@ -656,7 +703,7 @@ class PostStage:
         self._draw_pass(
             encoder, "arp_post_tone",
             {"view": final_view, "load_op": "clear", "store_op": "store",
-             "clear_value": (0.0, 0.0, 0.0, 1.0)},
+             "clear_value": clear},
             tone, [(0, g0), (1, g1)])
         self._timings["tone_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
 

@@ -3208,6 +3208,10 @@ class ViewerRenderer:
             "target_format": str(self._sample_format),
             "color_view": view,
             "frame_group": self._frame_group,
+            # The shipped clear, not a local literal: ``set_background_enabled`` owns it and the
+            # post chain is the only writer of this target, so a frame that dropped the value
+            # here would answer the switch with an opaque black no caller asked for.
+            "clear_color": tuple(getattr(self, "_clear_color", (0.0, 0.0, 0.0, 1.0))),
             "width": int(width),
             "height": int(height),
         }
@@ -3220,6 +3224,14 @@ class ViewerRenderer:
         effect for the duration. Contract 10.3 says a switch that does nothing has to say
         why, and the honest list is longer than "channel and overlay": the selection tint
         is drawn by pass B too.
+
+        ``set_background_enabled`` loses its effect by a different mechanism and needs its
+        own sentence: off is two things -- no gradient pass, and a transparent clear whose
+        alpha a widget behind the canvas can show through -- and ARP defeats the second one
+        structurally rather than by skipping a pass. The tone map stores every texel of the
+        window, so no fragment is ever discarded and the clear value cannot survive to the
+        readback. A caller that turned the background on for the alpha clip test therefore
+        gets an opaque frame back and no hint why.
         """
         notes: List[str] = []
         if self._channel != channels_module.DEFAULT_CHANNEL:
@@ -3240,6 +3252,11 @@ class ViewerRenderer:
             notes.append(
                 "arp shades from the geometry draw set, so the compute voxel backend does "
                 "not decide this frame's pixels")
+        if not getattr(self, "_background_enabled", True):
+            notes.append(
+                "arp runs no background gradient, so an empty texel keeps this frame's clear "
+                "value -- the transparent black set_background_enabled(False) asks for here, "
+                "and an opaque black one otherwise")
         door = getattr(self._arp, "notes", None)
         if callable(door):
             try:

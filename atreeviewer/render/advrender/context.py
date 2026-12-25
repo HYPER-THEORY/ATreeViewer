@@ -315,6 +315,11 @@ class ArpFrameContext:
     target_format: str = ""
     color_view: Any = None
     color_texture: Any = None
+    #: ``renderer._clear_color``, handed over by the seam. The post chain is the only writer of
+    #: the single-sample target in an ARP frame, so without the value the tone attachment would
+    #: have to carry a literal and ``set_background_enabled(False)`` -- whose whole point is a
+    #: transparent clear the widget behind the canvas can show through -- would reach nothing.
+    clear_color: Any = (0.0, 0.0, 0.0, 1.0)
     #: ``renderer._frame_group``, handed over by the seam. ``arp_shade.wgsl`` reads the
     #: shipped ``FrameUniform`` at group 1, so the shading pass refuses a frame whose
     #: context cannot name the bind group the picture was built from (SPEC 4) rather than
