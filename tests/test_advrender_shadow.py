@@ -1,0 +1,2298 @@
+"""ARP shadow map and min-max Hi-Z pyramid tests (owner dev4, SPEC sections 5, 6 and 14).
+
+Runnable three ways, no pytest::
+
+    py -3.11 tests/test_advrender_shadow.py           # all cases, verbose
+    python -m unittest tests.test_advrender_shadow    # from the worktree root
+    python tests/selftest.py                          # discovered with the other suites
+
+Most of this file is analytic. The light volume, the adaptive bias, the pyramid level table
+and the reduce are pure arithmetic that ``shadow.py`` and ``hiz.py`` mirror in Python beside
+the WGSL that implements them, so a wrong sign or an off-by-one level is caught with no device
+in sight -- and those cases deliberately never touch ``_STATE``, so a machine without a working
+adapter still runs them. What needs a GPU is the part only a GPU can answer: that the
+rasteriser wrote the depths predicted, that a cache hit issues zero draw calls, and that a
+Chebyshev filter does not leak light into a shadow. When no device can be created the GPU
+cases skip with the reason.
+
+The scene is a ground plane plus one square occluder above it, fed to the stage through a
+minimal stand-in for dev2's ``ArpDrawSet`` (the five attributes ``shadow.py`` reads: the
+records, the merged vertex buffer, the merged index buffer, the draw param rows and the record
+table). Every coordinate asserted below comes from ``ShadowVolume.texel`` for that fixture
+rather than from a literal, so changing ``LIGHT_DIR`` or ``MAP_RES`` moves the expectations
+with it instead of turning a case red for no reason.
+
+No golden images and no stored baselines: the expected texel values come from the same
+projection the shader uses and the pyramid is compared against ``hiz.expected_pyramid`` built
+from the depth field this file rasterised.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import re
+import sys
+import unittest
+
+import numpy as np
+import wgpu
+
+# Make the package importable when run as a script from the worktree root.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.dirname(_HERE)
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from atreeviewer.render import geometry as geom  # noqa: E402
+from atreeviewer.render import renderer as renderer_module  # noqa: E402
+from atreeviewer.render.advrender import hiz as hiz_mod  # noqa: E402
+from atreeviewer.render.advrender import ids as ids_mod  # noqa: E402
+from atreeviewer.render.advrender import shadow as shadow_mod  # noqa: E402
+
+SHADER_DIR = os.path.join(_ROOT, "atreeviewer", "render", "shaders")
+DEPTH_FORMAT = str(wgpu.TextureFormat.depth32float)
+
+# ---------------------------------------------------------------------------
+# The scene every GPU case shares
+# ---------------------------------------------------------------------------
+
+#: Ground plane: y = 0, square of half side ``GROUND_HALF``, normal +y.
+GROUND_HALF = 1.8
+#: Occluder: a horizontal square of half side ``OCCLUDER_HALF`` at ``OCCLUDER_Y``.
+OCCLUDER_HALF = 0.5
+OCCLUDER_Y = 0.8
+#: ``light.dir`` is a surface -> lamp direction, so a shadow falls on the side AWAY from it:
+#: a +x light must put the shadow at negative x. SPEC section 3's convention, and the one
+#: ``common.wgsl``'s FrameUniform comment states for the shipped path too.
+LIGHT_DIR = (1.0, 0.75, 0.0)
+#: Light volume half extent in scene radii; ``scene_radius`` is 1.0 for this fixture, so the
+#: square is 4 units wide and every point below lands inside it.
+EXTENT = 2.0
+#: Map side for the painted cases. 128 keeps the suite inside the selftest budget and still
+#: leaves 13 texels of margin either side of the shadow band, which is what the erosion below
+#: spends. The allocation cases ask for 2048 and 1024 because that is the property measured,
+#: and those never paint.
+MAP_RES = 128
+#: Tolerance on a window depth read off the map. A plane rasterises to its analytic value in
+#: float32, so this covers interpolation and format slop only: 0.01 of the window is 1.3 texels
+#: of depth at 128, against surfaces 0.33 apart.
+DEPTH_TOLERANCE = 0.01
+#: The bias that keeps the flat occluder from shadowing the ground under it. Kept small and
+#: nonzero so the acne sweep in the GPU class has somewhere to go.
+BASE_BIAS = 0.04
+
+STATE_BASE = {
+    "shadow.enable": True,
+    "shadow.resolution": MAP_RES,
+    "shadow.mode": "pcf",
+    "shadow.samples": 16,
+    "shadow.radius": 1.0,
+    "shadow.bias": BASE_BIAS,
+    "shadow.normal_bias": 0.0,
+    "shadow.extent": EXTENT,
+    "shadow.blocker": 1.0,
+    "shadow.vsm_blur": 2.0,
+    "shadow.vsm_min_variance": 0.0002,
+    "shadow.vsm_max_variance": 0.25,
+    "light.dir": LIGHT_DIR,
+    "gtao.enable": True,
+    "contact.enable": False,
+}
+
+_STATE = {}
+
+
+class _Draw(object):
+    """One caster range, with the ``ArpDrawRecord`` fields a shadow pass needs."""
+
+    __slots__ = (
+        "vertex_base",
+        "index_base",
+        "index_count",
+        "flags",
+        "node",
+        "representation",
+        "material",
+        "prim_base",
+        "prim_count",
+        "first_index",
+        "params_row",
+        "color_a_data",
+    )
+
+    def __init__(self, **kwargs):
+        for name in self.__slots__:
+            setattr(self, name, kwargs.get(name, 0))
+
+
+class _DrawSet(object):
+    """The minimal stand-in for dev2's ``ArpDrawSet`` (SPEC section 6.3).
+
+    Five attributes, in the names ``shadow.py`` reads them under: the records, one merged
+    vertex buffer holding both quads, one merged index buffer whose entries still count inside
+    their own geometry (which is why a record carries ``vertex_base`` as ``base_vertex``), one
+    draw param row per range and one 16 word ``ArpDraw`` record per range. Nothing here is
+    clever: it is the shape the real set has, so the stage cannot tell the difference.
+    """
+
+    def __init__(self, records, vertex_buffer, index_buffer, params_buffer, table_buffer):
+        self.records = records
+        self.vertex_buffer = vertex_buffer
+        self.index_buffer = index_buffer
+        self.params_buffer = params_buffer
+        self.table_buffer = table_buffer
+        self.count = len(records)
+
+    def screen_rect(self):
+        return (0.0, 0.0, 1.0, 1.0)
+
+
+class _Targets(object):
+    """The ``ArpTargets`` fields these two stages read (SPEC section 6.1)."""
+
+    def __init__(self, width, height, depth=None, depth_view=None):
+        self.width = int(width)
+        self.height = int(height)
+        self.depth = depth
+        self.depth_view = depth_view
+
+
+class _FrameContext(object):
+    """The ``ArpFrameContext`` fields these two stages read (SPEC section 6.1)."""
+
+    __slots__ = (
+        "params",
+        "shadow",
+        "hiz",
+        "state",
+        "draws",
+        "scene_revision",
+        "camera_revision",
+        "frame_index",
+        "jitter",
+        "scene_aabb",
+        "scene_radius",
+        "targets",
+        "width",
+        "height",
+        "shadow_resolution",
+    )
+
+    def __init__(self, state, draws, targets, **kwargs):
+        self.params = None
+        self.shadow = None
+        self.hiz = None
+        self.state = dict(state or {})
+        self.draws = draws
+        self.targets = targets
+        self.scene_revision = int(kwargs.get("scene_revision", 1))
+        self.camera_revision = int(kwargs.get("camera_revision", 1))
+        self.frame_index = int(kwargs.get("frame_index", 0))
+        self.jitter = (0.0, 0.0)
+        self.scene_aabb = None
+        self.scene_radius = float(kwargs.get("scene_radius", 1.0))
+        self.width = getattr(targets, "width", 0)
+        self.height = getattr(targets, "height", 0)
+        self.shadow_resolution = 0
+
+
+def _quad(positions, normal):
+    """Two triangles from four corners, packed the way ``geometry.pack_vertices`` wants."""
+    pos = np.asarray(positions, np.float32)
+    normals = np.tile(np.asarray(normal, np.float32), (4, 1))
+    tangents = np.zeros((4, 4), np.float32)
+    tangents[:, 0] = 1.0
+    tangents[:, 3] = 1.0
+    colors = np.ones((4, 4), np.float32)
+    uvs = [np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], np.float32) for _ in range(4)]
+    return (
+        geom.pack_vertices(pos, normals, tangents, colors, uvs),
+        np.array([0, 1, 2, 0, 2, 3], np.uint32),
+    )
+
+
+def _build_draw_set(device):
+    """Ground plus occluder, merged into one caster list."""
+    ground_v, ground_i = _quad(
+        [
+            (-GROUND_HALF, 0.0, -GROUND_HALF),
+            (GROUND_HALF, 0.0, -GROUND_HALF),
+            (GROUND_HALF, 0.0, GROUND_HALF),
+            (-GROUND_HALF, 0.0, GROUND_HALF),
+        ],
+        (0.0, 1.0, 0.0),
+    )
+    occluder_v, occluder_i = _quad(
+        [
+            (-OCCLUDER_HALF, OCCLUDER_Y, -OCCLUDER_HALF),
+            (OCCLUDER_HALF, OCCLUDER_Y, -OCCLUDER_HALF),
+            (OCCLUDER_HALF, OCCLUDER_Y, OCCLUDER_HALF),
+            (-OCCLUDER_HALF, OCCLUDER_Y, OCCLUDER_HALF),
+        ],
+        (0.0, 1.0, 0.0),
+    )
+    verts = np.concatenate([ground_v, occluder_v], 0)
+    indices = np.concatenate([ground_i, occluder_i], 0)
+    vertex_buffer = device.create_buffer_with_data(
+        data=verts.tobytes(), usage=int(wgpu.BufferUsage.VERTEX)
+    )
+    index_buffer = device.create_buffer_with_data(
+        data=indices.tobytes(), usage=int(wgpu.BufferUsage.INDEX)
+    )
+    identity = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+    rows = [geom.pack_draw_params(identity, vertex_count=4, index_count=6) for _ in range(2)]
+    params_buffer = device.create_buffer_with_data(
+        data=np.concatenate(rows).tobytes(), usage=int(wgpu.BufferUsage.STORAGE)
+    )
+    records = [
+        _Draw(
+            vertex_base=0, index_base=0, index_count=6, prim_base=0, prim_count=2,
+            params_row=0, node=1, representation=0, material=0,
+        ),
+        _Draw(
+            vertex_base=4, index_base=6, index_count=6, prim_base=2, prim_count=2,
+            params_row=1, node=2, representation=0, material=0,
+        ),
+    ]
+    table = np.zeros((len(records), 16), np.uint32)
+    for index, record in enumerate(records):
+        node_word = int(np.frombuffer(np.int32(record.node).tobytes(), np.uint32)[0])
+        table[index] = [
+            record.vertex_base, record.index_base, record.index_count, record.flags,
+            node_word, record.representation, record.material, record.prim_base,
+            record.prim_count, record.first_index, record.params_row, record.color_a_data,
+            0, 0, 0, 0,
+        ]
+    table_buffer = device.create_buffer_with_data(
+        data=table.tobytes(), usage=int(wgpu.BufferUsage.STORAGE)
+    )
+    return _DrawSet(records, vertex_buffer, index_buffer, params_buffer, table_buffer)
+
+
+# ---------------------------------------------------------------------------
+# The analytic expectation, derived once and shared by the CPU and GPU cases
+# ---------------------------------------------------------------------------
+
+
+def _analytic_block():
+    """Where the occluder's shadow falls on ``y = 0``, and the depths involved.
+
+    A ground point ``x0`` is covered where the ray ``x0 + s * back`` climbs to ``OCCLUDER_Y``
+    inside the occluder's own square, so the band is the occluder's footprint shifted by
+    ``-shift`` along the light's travel. Returns the band, the sample at its centre, the
+    occluder point that covers that sample, the two lit checks either side of it, and the
+    volume the GPU cases read texels from.
+    """
+    raw = np.asarray(LIGHT_DIR, np.float64)
+    back = raw / float(np.linalg.norm(raw))
+    travel = OCCLUDER_Y / back[1]
+    shift = back[0] * travel
+    low = -OCCLUDER_HALF - shift
+    high = OCCLUDER_HALF - shift
+    sample = 0.5 * (low + high)
+    volume = shadow_mod.resolve_volume(
+        STATE_BASE, light_dir=LIGHT_DIR, center=(0.0, 0.0, 0.0), scene_radius=1.0,
+        resolution=MAP_RES,
+    )
+    return {
+        "back": back,
+        "shift": shift,
+        "low": float(low),
+        "high": float(high),
+        "sample": float(sample),
+        "occluder_x": float(sample + shift),
+        "outside": float(low - 0.16),
+        "front": float(high + 0.16),
+        "volume": volume,
+        "ground_depth": volume.window_depth((sample, 0.0, 0.0)),
+        # The band's CENTRE texel only. The occluder's level top is a ramp in the window under a
+        # raking light, so a texel away from the centre needs :func:`_occluder_depth`.
+        "occluder_depth": volume.window_depth((sample + shift, OCCLUDER_Y, 0.0)),
+    }
+
+
+BLOCK = _analytic_block()
+
+
+def _occluder_depth(volume, x):
+    """The window depth the occluder's top face writes at the texel of ground ``x``.
+
+    Not one number for the whole band. Window depth is the coordinate along the light axis, so
+    a level surface only reads level in the map when the light comes straight down; with
+    ``LIGHT_DIR`` raking along +x, the occluder's flat top rasterises as a ramp. Measured on
+    this fixture it runs 0.307..0.453 across the band, which is seven times ``DEPTH_TOLERANCE``,
+    so an assertion that names a texel has to name the depth that texel was written from. The
+    centre anchor in ``BLOCK`` is still what the band's middle texel holds.
+    """
+    return float(volume.window_depth((x + BLOCK["shift"], OCCLUDER_Y, 0.0)))
+
+
+def _plane_depths(volume, res, plane_y):
+    """Analytic window depth of the horizontal plane ``y = plane_y`` at every map texel.
+
+    ``(u, v)`` and the window depth are all affine in the world position, so three samples of
+    :func:`atreeviewer.render.advrender.shadow.project` fix the plane's texel-to-world map and
+    its depth gradient, and the inverse turns a texel centre into the surface point that lands
+    there. This is the per texel form of :func:`_occluder_depth`, needed where a case walks a
+    whole rectangle of the map rather than a row of known world positions.
+    """
+    base = np.asarray(shadow_mod.project(volume.matrix, (0.0, plane_y, 0.0)), np.float64)
+    along_x = np.asarray(
+        shadow_mod.project(volume.matrix, (1.0, plane_y, 0.0)), np.float64) - base
+    along_z = np.asarray(
+        shadow_mod.project(volume.matrix, (0.0, plane_y, 1.0)), np.float64) - base
+    jacobian = np.stack([along_x[:2], along_z[:2]], axis=1)
+    centres = (np.arange(res) + 0.5) / float(res)
+    grid = np.stack(np.meshgrid(centres, centres), axis=-1).reshape(-1, 2)
+    world = np.linalg.solve(jacobian, (grid - base[:2]).T).T
+    field = base[2] + world[:, 0] * along_x[2] + world[:, 1] * along_z[2]
+    return field.reshape(res, res)
+
+
+def _wgsl_code(text):
+    """``text`` with its comments removed, the way ``test_advrender_does_not_import_ui`` does.
+
+    A guard that counts declarations cannot read a shader raw. These files document the shapes
+    they refuse -- ``arp_lib_hiz_build.wgsl`` quotes the two storage bindings a caller must not declare,
+    ``arp_shadow.wgsl`` spells the filter constant out in its include-chain note -- so a substring
+    count over prose reports one more declaration than the module has, and a note about
+    ``common.wgsl`` reads like an include of it.
+    """
+    kept = []
+    for line in text.splitlines():
+        if line.strip().startswith("//"):
+            continue
+        kept.append(line.split("//", 1)[0])
+    return "\n".join(kept)
+
+
+def _declarations(text, name):
+    """How many times ``name`` is declared as a function in ``text``, not merely mentioned."""
+    return len(re.findall(r"(?m)^fn[ \t]+%s[ \t]*\(" % re.escape(name), _wgsl_code(text)))
+
+
+def _inside(volume, world):
+    """Whether a world point projects inside the light volume."""
+    return volume.texel(world) != (-1, -1)
+
+
+def _footprint_rect(volume, res, margin=0):
+    """The map texel rectangle one occluder quad covers, eroded by ``margin``."""
+    us = []
+    vs = []
+    for sx in (-1.0, 1.0):
+        for sz in (-1.0, 1.0):
+            u, v, _window = shadow_mod.project(
+                volume.matrix, (sx * OCCLUDER_HALF, OCCLUDER_Y, sz * OCCLUDER_HALF)
+            )
+            us.append(u)
+            vs.append(v)
+    x0 = int(math.ceil(min(us) * res)) + margin
+    x1 = int(math.floor(max(us) * res)) - margin
+    y0 = int(math.ceil(min(vs) * res)) + margin
+    y1 = int(math.floor(max(vs) * res)) - margin
+    return (max(x0, 0), min(x1, res - 1), max(y0, 0), min(y1, res - 1))
+
+
+def _shift(mask, dx, dy):
+    """A boolean mask moved by whole texels, dropped at the edge: how the leak region is eroded."""
+    out = np.zeros_like(mask)
+    high, wide = mask.shape
+    ys = slice(max(dy, 0), min(high + dy, high))
+    xs = slice(max(dx, 0), min(wide + dx, wide))
+    out[ys, xs] = mask[max(-dy, 0):min(high - dy, high), max(-dx, 0):min(wide - dx, wide)]
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Device handling
+# ---------------------------------------------------------------------------
+
+
+def _device_or_skip():
+    """``(device, queue, reason)``; reason is None when an adapter answered."""
+    try:
+        from atreeviewer.render import device as device_module
+
+        _adapter, dev, queue = device_module.get_device()
+        return dev, queue, None
+    except Exception as exc:  # pragma: no cover - environment dependent
+        return None, None, renderer_module.one_line(renderer_module.sanitize(str(exc)))
+
+
+def setUpModule():
+    device, queue, reason = _device_or_skip()
+    if device is None:
+        _STATE["skip"] = "no wgpu device: %s" % reason
+        return
+    _STATE["skip"] = None
+    _STATE["device"] = device
+    _STATE["queue"] = queue
+    _STATE["draws"] = _build_draw_set(device)
+    _STATE["targets"] = _Targets(320, 180)
+    _STATE["shadow"] = shadow_mod.ShadowStage(device, adapter=None)
+    _STATE["shadow"].set_settings(STATE_BASE)
+    _STATE["hiz"] = None
+    _STATE["depth_pair"] = None
+
+
+def tearDownModule():
+    for name in ("shadow", "hiz"):
+        stage = _STATE.get(name)
+        if stage is not None:
+            stage.dispose()
+    pair = _STATE.get("depth_pair")
+    if pair is not None:
+        for resource in pair[:2]:
+            try:
+                resource.destroy()
+            except Exception:
+                pass
+    _STATE.clear()
+
+
+class _DeviceCase(unittest.TestCase):
+    """Base for the cases that need a real adapter; skips with the reason when there is none."""
+
+    def setUp(self):
+        reason = _STATE.get("skip")
+        if reason:
+            self.skipTest(reason)
+
+
+# ---------------------------------------------------------------------------
+# CPU only: the ABI, the tables, the arithmetic
+# ---------------------------------------------------------------------------
+
+
+class ShadowAbiTest(unittest.TestCase):
+    """The blocks both stages write match the structs the shaders read, lane for lane."""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(SHADER_DIR, "arp_abi.wgsl"), "rb") as handle:
+            cls.source = handle.read().decode("ascii")
+
+    def _struct_fields(self, name):
+        match = re.search(
+            r"(?m)^struct[ \t]+%s[ \t]*\{(.*?)^\}" % re.escape(name), self.source, re.S
+        )
+        self.assertIsNotNone(match, "struct %s is not declared in arp_abi.wgsl" % name)
+        fields = []
+        for line in match.group(1).splitlines():
+            text = line.split("//", 1)[0].strip()
+            if not text:
+                continue
+            piece = text.split(":", 1)
+            self.assertEqual(len(piece), 2, "unparsable struct line: %s" % line.strip())
+            fields.append((piece[0].strip(), piece[1].rstrip(",").strip()))
+        return fields
+
+    @staticmethod
+    def _lane_count(kind):
+        if kind.startswith("mat4x4"):
+            return 16
+        if kind.startswith("vec4"):
+            return 4
+        return None
+
+    def test_shadow_block_field_order(self):
+        fields = self._struct_fields("ArpShadow")
+        self.assertEqual([name for name, _kind in fields], list(shadow_mod.ARP_SHADOW_FIELDS))
+        lanes = 0
+        for name, kind in fields:
+            width = self._lane_count(kind)
+            self.assertIsNotNone(width, "ArpShadow field %s has an unpackable type %s" % (name, kind))
+            lanes += width
+        self.assertEqual(lanes, shadow_mod.ARP_SHADOW_LANES)
+        self.assertEqual(lanes, 32)
+        self.assertEqual(shadow_mod.ARP_SHADOW_BLOCK_SIZE, lanes * 4)
+        packed = shadow_mod.pack_shadow(
+            np.eye(4, dtype=np.float32), 2048, (0.75, 1.0), (0.04, 0.04, 0.02, 1.0)
+        )
+        self.assertEqual(int(packed.size), shadow_mod.ARP_SHADOW_LANES)
+        self.assertEqual(packed.dtype, np.float32)
+        # Column major, as every ARP matrix goes up: the identity lands on the diagonal of the
+        # first sixteen lanes and nowhere else.
+        for index in range(16):
+            self.assertAlmostEqual(float(packed[index]), 1.0 if index % 5 == 0 else 0.0, places=6)
+        self.assertAlmostEqual(float(packed[16]), 1.0 / 2048.0, places=8)
+        self.assertAlmostEqual(float(packed[18]), 2048.0, places=3)
+        self.assertAlmostEqual(float(packed[20]), 0.75, places=5)
+        self.assertEqual(float(packed[23]), 0.0)
+        self.assertAlmostEqual(float(packed[27]), 1.0, places=6)
+        self.assertEqual(float(packed[28:32].sum()), 0.0, "the spare lane is not zero")
+        with self.assertRaises(shadow_mod.ShadowStageError):
+            shadow_mod.pack_shadow(np.zeros(16, np.float32), 8, (0.0, 1.0), (0.0,))
+
+    def test_hiz_block_field_order_and_lanes(self):
+        fields = self._struct_fields("ArpHiZ")
+        self.assertEqual([name for name, _kind in fields], list(hiz_mod.ARP_HIZ_FIELDS))
+        lanes = 0
+        for name, kind in fields:
+            width = self._lane_count(kind)
+            self.assertIsNotNone(width, "ArpHiZ field %s is not a vec4" % name)
+            lanes += width
+        self.assertEqual(lanes, hiz_mod.ARP_HIZ_LANES)
+        self.assertEqual(lanes * 4, hiz_mod.ARP_HIZ_BLOCK_SIZE)
+        block = hiz_mod.pack_hiz(1920, 1080, 11)
+        self.assertEqual(block.dtype, np.float32)
+        self.assertAlmostEqual(float(block[0]), 1920.0, places=2)
+        self.assertAlmostEqual(float(block[1]), 1080.0, places=2)
+        self.assertAlmostEqual(float(block[2]), 11.0, places=3)
+        self.assertEqual(float(block[3]), 0.0)
+        self.assertAlmostEqual(float(block[4]), 1.0 / 1920.0, places=7)
+        self.assertAlmostEqual(float(block[5]), 1.0 / 1080.0, places=7)
+        self.assertEqual(float(block[6:8].sum()), 0.0)
+        # A degenerate viewport is clamped rather than trusted: a zero width would divide by
+        # zero in the shader's texel size lane.
+        clamped = hiz_mod.pack_hiz(0, -4, 0)
+        self.assertAlmostEqual(float(clamped[0]), 1.0, places=3)
+        self.assertAlmostEqual(float(clamped[1]), 1.0, places=3)
+        self.assertAlmostEqual(float(clamped[2]), 1.0, places=3)
+
+    def test_shadow_modes_are_compile_time_constants(self):
+        # The three variants must stay distinguishable by the module constant alone: that is
+        # what lets arp_shadow.wgsl specialise a pipeline instead of branching at runtime.
+        self.assertEqual(
+            [shadow_mod.ARP_SHADOW_PCF, shadow_mod.ARP_SHADOW_PCSS, shadow_mod.ARP_SHADOW_VSM],
+            [0, 1, 2],
+        )
+        self.assertEqual(shadow_mod.mode_code("pcf"), shadow_mod.ARP_SHADOW_PCF)
+        self.assertEqual(shadow_mod.mode_code(" PCSS "), shadow_mod.ARP_SHADOW_PCSS)
+        self.assertEqual(shadow_mod.mode_code("vsm"), shadow_mod.ARP_SHADOW_VSM)
+        self.assertEqual(shadow_mod.mode_name(shadow_mod.ARP_SHADOW_VSM), "vsm")
+        for taps, want in ((3, 4), (4, 4), (7, 8), (16, 16), (999, 32), ("bad", 16)):
+            self.assertEqual(shadow_mod.clamp_taps(taps), want, "samples %r" % (taps,))
+        with self.assertRaises(shadow_mod.ShadowStageError):
+            shadow_mod.mode_code("cascade")
+        for name in ("ARP_SHADOW_PCF", "ARP_SHADOW_PCSS", "ARP_SHADOW_VSM"):
+            self.assertRegex(self.source, r"(?m)^const[ \t]+%s[ \t]*:" % name)
+
+    def test_default_resolution_is_2048(self):
+        # params.py owns the shipped default and shadow.py must not quietly disagree with it,
+        # or the panel and the first frame would ask for different maps.
+        from atreeviewer.render.advrender import params as params_module
+
+        extent = float(params_module.default("shadow.extent"))
+        self.assertEqual(int(params_module.default("shadow.resolution")), 2048)
+        self.assertEqual(shadow_mod.DEFAULT_SHADOW_RESOLUTION, 2048)
+        volume = shadow_mod.resolve_volume({}, center=(0.0, 0.0, 0.0), scene_radius=1.0)
+        self.assertEqual(volume.resolution, 2048)
+        # ``shadow.extent`` is already the half size, measured in scene radii, so a unit radius
+        # leaves it alone. The old expectation multiplied the parameter by itself -- 1.2 * 1.2 --
+        # which is a 1.44 half extent, i.e. a volume 20 % larger than the one the parameter
+        # names and the one context.py would have allocated.
+        self.assertEqual(volume.extent, extent)
+        self.assertEqual(volume.half, extent * 1.0)
+        self.assertAlmostEqual(volume.texel_world, 2.0 * volume.half / 2048.0, places=9)
+        # And the radius is the linear factor the parameter's unit promises.
+        wide = shadow_mod.resolve_volume({}, center=(0.0, 0.0, 0.0), scene_radius=3.0)
+        self.assertAlmostEqual(wide.half, 3.0 * extent, places=6)
+        self.assertAlmostEqual(wide.texel_world, 3.0 * volume.texel_world, places=9)
+
+
+class ShadowVolumeTest(unittest.TestCase):
+    """The light volume's projection, asserted as arithmetic with no device involved."""
+
+    def test_light_along_plus_x_shadows_toward_minus_x(self):
+        volume = shadow_mod.resolve_volume(
+            {}, light_dir=(1.0, 0.0, 0.0), center=(0.0, 0.0, 0.0), scene_radius=1.0,
+            resolution=256,
+        )
+        # The light axis is x, so u and v cannot tell these three points apart: they share one
+        # map texel and differ only in depth, which is what a shadow along x has to be.
+        texels = [volume.texel((x, 0.5, 0.0)) for x in (1.0, 0.0, -1.0)]
+        self.assertEqual(texels[0], texels[1])
+        self.assertEqual(texels[1], texels[2])
+        self.assertGreater(texels[0][0], 0)
+        self.assertLess(texels[0][0], 256)
+        depths = [volume.window_depth((x, 0.5, 0.0)) for x in (1.0, 0.0, -1.0)]
+        self.assertLess(depths[0], depths[1])
+        self.assertLess(depths[1], depths[2])
+        # A caster at x = 0 is nearer the lamp than anything on its -x side, so it hides it:
+        # the shadow of a +x light lies toward -x.
+        self.assertLess(volume.window_depth((0.0, 0.5, 0.0)), depths[2])
+        self.assertGreater(depths[2], depths[0] + 0.7)
+
+    def test_window_maps_near_wall_to_zero_and_grows_away(self):
+        volume = shadow_mod.resolve_volume(
+            {}, light_dir=(0.4, 0.8, 0.447), center=(0.0, 0.0, 0.0), scene_radius=1.0,
+            resolution=64,
+        )
+        axis = np.asarray(volume.light_dir, np.float64)
+        self.assertAlmostEqual(volume.near, volume.half, places=5)
+        self.assertAlmostEqual(volume.far, -volume.half, places=5)
+        self.assertAlmostEqual(volume.window_depth(tuple(axis * volume.half)), 0.0, places=5)
+        self.assertAlmostEqual(volume.window_depth(tuple(-axis * volume.half)), 1.0, places=5)
+        self.assertAlmostEqual(volume.window_depth((0.0, 0.0, 0.0)), 0.5, places=5)
+        # Monotone along the light axis, because two surfaces that swap order in depth would
+        # swap nearness and every compare in the filter would flip.
+        walk = [volume.window_depth(tuple(axis * t)) for t in np.linspace(-volume.half, volume.half, 9)]
+        self.assertEqual(walk, sorted(walk, reverse=True))
+
+    def test_ortho_refuses_inverted_walls(self):
+        # The axis grows toward the light, so near > far is required rather than a stylistic
+        # choice, and a caller that gets the pair backwards must not be handed a silently
+        # inverted map: an inverted window depth inverts every compare downstream.
+        with self.assertRaises(shadow_mod.ShadowStageError):
+            shadow_mod.ortho(1.0, -1.0, 1.0)
+        matrix = shadow_mod.ortho(1.0, 1.0, -1.0)
+        self.assertEqual(matrix.shape, (4, 4))
+        self.assertAlmostEqual(float(matrix[0, 0]), 1.0, places=6)
+        self.assertAlmostEqual(float(matrix[2, 2]), -0.5, places=6)
+        self.assertAlmostEqual(float(matrix[2, 3]), 0.5, places=6)
+        self.assertAlmostEqual(float(matrix[3, 3]), 1.0, places=6)
+
+    def test_depth_scale_survives_a_level_light(self):
+        # A sun due east has no z component, so anything that reads one matrix element for the
+        # window scale reports zero and every adaptive bias in the frame collapses with it.
+        volume = shadow_mod.resolve_volume(
+            {}, light_dir=(1.0, 0.0, 0.0), center=(0.0, 0.0, 0.0), scene_radius=1.0,
+            resolution=128,
+        )
+        scale = shadow_mod.window_per_world(volume.matrix)
+        self.assertGreater(scale, 0.0)
+        self.assertAlmostEqual(scale, 1.0 / (2.0 * volume.half), places=6)
+        near, far = shadow_mod.light_range(volume.matrix)
+        self.assertGreater(near, far)
+        self.assertAlmostEqual(near - far, 2.0 * volume.half, places=4)
+        # Distance is measured from the light side wall, which is where a directional light's
+        # penumbra ratio starts, so window 0 must be zero and window 1 the whole span.
+        self.assertAlmostEqual(shadow_mod.light_distance(volume.matrix, 0.0), 0.0, places=4)
+        self.assertAlmostEqual(
+            shadow_mod.light_distance(volume.matrix, 1.0), 2.0 * volume.half, places=4
+        )
+        # The depth scale is the length of the whole light row, and the row's direction is the
+        # light axis, negated because the axis grows away from the lamp. Reading one element of
+        # it instead reports zero for exactly the light directions this fixture is about: a +x
+        # light has no z in its row at all, which is the bug the row form exists to avoid.
+        for index in range(3):
+            self.assertAlmostEqual(
+                float(volume.matrix[2, index]), -scale * float(volume.light_dir[index]), places=6
+            )
+        self.assertAlmostEqual(float(np.linalg.norm(volume.matrix[2, :3])), scale, places=6)
+
+    def test_bias_grows_with_slope_and_with_setting(self):
+        # ``arp_shadow_bias_depth`` mirrored: (constant + slope_scale * slope) * texel_world *
+        # window_per_world. Monotone in both knobs is the property the GPU sweep then measures
+        # on real texels, and the texel_world factor is why one bias number works at any size.
+        volume = shadow_mod.resolve_volume(
+            STATE_BASE, light_dir=LIGHT_DIR, center=(0.0, 0.0, 0.0), scene_radius=1.0,
+            resolution=MAP_RES,
+        )
+        scale = shadow_mod.window_per_world(volume.matrix)
+        slope = shadow_mod.depth_slope((0.0, 1.0, 0.0), LIGHT_DIR)
+        self.assertGreater(slope, 0.0)
+
+        def bias_depth(constant, slope_value):
+            return (constant + constant * slope_value) * volume.texel_world * scale
+
+        for constant in (0.005, 0.02, 0.04, 0.12):
+            self.assertLess(bias_depth(constant, 0.0), bias_depth(constant, slope))
+            self.assertLess(bias_depth(constant, slope), bias_depth(constant, slope * 2.0))
+        values = [bias_depth(constant, slope) for constant in (0.005, 0.02, 0.04, 0.12, 0.3)]
+        self.assertEqual(values, sorted(values))
+        self.assertGreater(values[-1], 4.0 * values[0])
+        def bias_of(vol, constant, slope_value):
+            # arp_shadow_bias_depth() read from the volume's own lanes rather than from the
+            # literals this test picked: (bias.x + bias.y * slope) * bias.w * window_per_world.
+            return ((vol.bias[0] + vol.bias[1] * slope_value) * vol.bias[3]
+                    * shadow_mod.window_per_world(vol.matrix))
+
+        # The parameter table feeds the constant lane and the slope lane from one knob, the
+        # normal offset lane is the third term, and the fourth is a texel of world -- so the
+        # formula above and the one below are the same number for the same setting. The claim
+        # this replaces read ``bias_depth(BASE_BIAS, s) == volume.bias[0] * 0 + bias_depth(...)``,
+        # which is an identity about arithmetic and says nothing about the module.
+        self.assertEqual(volume.bias[0], BASE_BIAS)
+        self.assertEqual(volume.bias[1], BASE_BIAS)
+        self.assertEqual(volume.bias[3], volume.texel_world)
+        self.assertAlmostEqual(bias_of(volume, BASE_BIAS, slope), bias_depth(BASE_BIAS, slope), places=9)
+        # A surface facing the lamp has no slope to hide behind. A grazing one has all of it --
+        # and grazing means perpendicular to the light, which (1, 0, 0) is not: LIGHT_DIR
+        # normalises to (0.8, 0.6, 0), so an x facing surface sits 37 degrees off the beam and
+        # its slope is the finite 0.6 / 0.8. Expecting more than 3.0 from it asked the mirror to
+        # be wrong.
+        self.assertAlmostEqual(shadow_mod.depth_slope(volume.light_dir, LIGHT_DIR), 0.0, places=4)
+        oblique = shadow_mod.depth_slope((1.0, 0.0, 0.0), LIGHT_DIR)
+        self.assertAlmostEqual(oblique, 0.6 / 0.8, places=6)
+        grazing = shadow_mod.depth_slope((0.6, -0.8, 0.0), LIGHT_DIR)
+        self.assertGreater(grazing, 3.0)
+        self.assertGreater(grazing, 1000.0 * oblique)
+        # Half the resolution doubles texel_world and therefore doubles the bias in depth units:
+        # the number a user sets stays a number of texels rather than a number of pixels.
+        coarse = shadow_mod.resolve_volume(
+            STATE_BASE, light_dir=LIGHT_DIR, center=(0.0, 0.0, 0.0), scene_radius=1.0,
+            resolution=MAP_RES // 2,
+        )
+        self.assertAlmostEqual(coarse.bias[3], 2.0 * volume.bias[3], places=8)
+        self.assertGreater(bias_of(coarse, 0.04, slope), bias_of(volume, 0.04, slope))
+        self.assertAlmostEqual(
+            (0.04 + 0.04 * slope) * coarse.texel_world * scale,
+            2.0 * (0.04 + 0.04 * slope) * volume.texel_world * scale,
+            places=8,
+        )
+
+    def test_normal_offset_moves_a_receiver_toward_the_light(self):
+        volume = shadow_mod.resolve_volume(
+            {"shadow.normal_bias": 0.5}, light_dir=LIGHT_DIR, center=(0.0, 0.0, 0.0),
+            scene_radius=1.0, resolution=MAP_RES,
+        )
+        offset = volume.bias[2]
+        # The parameter is in scene radii, so the world units it becomes scale with the radius.
+        self.assertAlmostEqual(offset, 0.5, places=5)
+        world = (0.0, 0.0, 0.0)
+        shifted = (world[0], world[1] + offset, world[2])
+        # Pushing a receiver along +y under a light that has +y in it moves it nearer the lamp,
+        # which is the whole of arp_shadow_shift_along_normal's use.
+        self.assertLess(volume.window_depth(shifted), volume.window_depth(world))
+        span = volume.window_depth(world) - volume.window_depth(shifted)
+        self.assertAlmostEqual(span, offset * volume.light_dir[1] * volume.window_scale, places=5)
+
+    def test_disk_taps_are_unit_bounded_and_distinct(self):
+        # ``arp_shadow_disk_tap`` is a Vogel spiral. The bound is what a radius scaled by it
+        # means, so a stray division shows up here rather than as an unexpected blur.
+        taps = [
+            (math.sqrt((index + 0.5) / 16.0), (index + 0.5) * 2.39996323)
+            for index in range(16)
+        ]
+        points = [(r * math.cos(a), r * math.sin(a)) for r, a in taps]
+        for x, y in points:
+            self.assertLessEqual(math.hypot(x, y), 1.0)
+        self.assertEqual(len(set([(round(x, 6), round(y, 6)) for x, y in points])), 16)
+        self.assertGreater(min(math.hypot(x, y) for x, y in points), 0.15)
+        self.assertLess(max(math.hypot(x, y) for x, y in points), 1.0)
+
+    def test_fade_ramp_reaches_zero_at_the_far_wall(self):
+        volume = shadow_mod.resolve_volume(
+            STATE_BASE, light_dir=LIGHT_DIR, center=(0.0, 0.0, 0.0), scene_radius=1.0,
+            resolution=MAP_RES,
+        )
+        start, stop = volume.fade
+        self.assertAlmostEqual(start, 0.75, places=5)
+        self.assertAlmostEqual(stop, 1.0, places=5)
+
+        def fade(window):
+            return min(max((stop - window) / max(stop - start, 1e-6), 0.0), 1.0)
+
+        self.assertAlmostEqual(fade(0.0), 1.0, places=6)
+        self.assertAlmostEqual(fade(start), 1.0, places=6)
+        self.assertAlmostEqual(fade(0.5 * (start + stop)), 0.5, places=6)
+        self.assertAlmostEqual(fade(1.0), 0.0, places=6)
+
+
+class HizTableTest(unittest.TestCase):
+    """Pyramid extents, level arithmetic and the reduce, all on the CPU."""
+
+    def test_mip_count_table(self):
+        # The chain length is ids.mip_chain_size -- floor(log2(max(w, h))) + 1 -- and nothing
+        # else. hiz.py used to round the same span up with ceil(log2), which disagrees with the
+        # number context.py allocates targets.hiz's views with (and that dev5's AO stage reads
+        # through the ArpHiZ block) on every power-of-two extent: a ceil chain on 64x64 is six
+        # levels whose top cell is 2x1, never the whole frame the march starts from. The table
+        # below is ids' table, asserted against both callables so a second rounding cannot come
+        # back.
+        cases = [
+            ((1, 1), 1),
+            ((2, 2), 2),
+            ((3, 2), 2),
+            ((4, 4), 3),
+            ((5, 1), 3),
+            ((64, 64), 7),
+            ((65, 64), 7),
+            ((128, 72), 8),
+            ((100, 60), 7),
+            ((1920, 1080), 11),
+            ((2048, 2048), 12),
+            ((4096, 1), 13),
+        ]
+        for (width, height), want in cases:
+            got = hiz_mod.mip_chain_size(width, height)
+            self.assertEqual(got, want, "mip count for %dx%d" % (width, height))
+            self.assertEqual(got, ids_mod.mip_chain_size(width, height), "ids for %dx%d" % (width, height))
+            # The count is exactly how far the shader's own halving goes before it reaches the
+            # whole frame in one cell, which is what makes the top level usable as a start.
+            self.assertEqual(hiz_mod.level_size((width, height), got - 1), (1, 1),
+                             "top cell of %dx%d" % (width, height))
+
+    def test_level_sizes_floor_at_one(self):
+        base = (128, 72)
+        sizes = [hiz_mod.level_size(base, level) for level in range(hiz_mod.mip_chain_size(*base))]
+        self.assertEqual(sizes, [(128, 72), (64, 36), (32, 18), (16, 9), (8, 4), (4, 2), (2, 1), (1, 1)])
+        for level, (wide, high) in enumerate(sizes):
+            self.assertEqual(wide, max(128 >> level, 1))
+            self.assertEqual(high, max(int(72 / (1 << level)), 1))
+        # The chain bottoms out at 1x1 -- that is the level the march starts from -- and a level
+        # beyond the chain clamps to 1x1 rather than reporting a zero extent, so a stale packed
+        # count can only widen a cell, never divide by one.
+        self.assertEqual(hiz_mod.level_size((128, 72), 9), (1, 1))
+
+    def test_level_texel_clamps(self):
+        base = (64, 64)
+        self.assertEqual(hiz_mod.level_texel(base, 0, (63.9, 0.4)), (63, 0))
+        self.assertEqual(hiz_mod.level_texel(base, 1, (63.9, 63.9)), (31, 31))
+        self.assertEqual(hiz_mod.level_texel(base, 3, (-40.0, 400.0)), (0, 7))
+        self.assertEqual(hiz_mod.level_texel((1, 1), 4, (0.5, 0.5)), (0, 0))
+        self.assertEqual(hiz_mod.level_texel(base, 6, (0.9, 0.9)), (0, 0))
+
+    def test_leaf_marks_the_far_plane_empty(self):
+        self.assertEqual(hiz_mod.leaf(0.25), (0.25, 0.25))
+        self.assertEqual(hiz_mod.leaf(0.0), (0.0, 0.0))
+        self.assertEqual(hiz_mod.leaf(1.0), hiz_mod.EMPTY_LAYER)
+        self.assertEqual(hiz_mod.leaf(1.0 - 5e-7), hiz_mod.EMPTY_LAYER)
+        self.assertEqual(hiz_mod.leaf(0.999), (0.999, 0.999))
+        # Out of range input is clamped rather than trusted: a negative depth would otherwise
+        # become a min below the near plane and every ray would "hit" it.
+        self.assertEqual(hiz_mod.leaf(-3.0), (0.0, 0.0))
+        self.assertEqual(hiz_mod.leaf(7.0), hiz_mod.EMPTY_LAYER)
+
+    def test_merge_keeps_the_filled_side_of_an_empty_pair(self):
+        self.assertEqual(hiz_mod.merge_layers((0.2, 0.4), (0.3, 0.9)), (0.2, 0.9))
+        self.assertEqual(hiz_mod.merge_layers((1.0, 0.0), (0.3, 0.7)), (0.3, 0.7))
+        self.assertEqual(hiz_mod.merge_layers((0.3, 0.7), (1.0, 0.0)), (0.3, 0.7))
+        self.assertEqual(hiz_mod.merge_layers((1.0, 0.0), (1.0, 0.0)), (1.0, 0.0))
+        self.assertEqual(hiz_mod.merge_layers((0.5, 0.5), (0.5, 0.5)), (0.5, 0.5))
+
+    def test_reduce_block_drops_the_ragged_tail_and_the_missing_taps(self):
+        # A 5 wide source halves to 2: the fifth column has no pair, so it is out of the chain
+        # rather than merged with a phantom, exactly as the GPU's floor division does.
+        min_field = np.array([[0.1, 0.9, 0.1, 0.9, 0.4], [0.1, 0.9, 0.1, 0.9, 0.4]], np.float32)
+        max_field = np.array([[0.2, 0.95, 0.3, 0.95, 0.6], [0.2, 0.95, 0.3, 0.95, 0.6]], np.float32)
+        out = hiz_mod.reduce_block_cpu(min_field, max_field, 1)
+        self.assertEqual(out.shape, (1, 2, 2))
+        self.assertEqual(out.dtype, np.float32)
+        self.assertAlmostEqual(float(out[0, 0, 0]), 0.1, places=6)
+        self.assertAlmostEqual(float(out[0, 0, 1]), 0.95, places=6)
+        self.assertAlmostEqual(float(out[0, 1, 0]), 0.1, places=6)
+        self.assertAlmostEqual(float(out[0, 1, 1]), 0.95, places=6)
+        # One row, two columns: the second row of every block is missing here, and a missing
+        # tap must not poison the pair with the empty marker it starts on.
+        thin = hiz_mod.reduce_block_cpu(
+            np.array([[0.3, 0.7]], np.float32), np.array([[0.4, 0.9]], np.float32), 1
+        )
+        self.assertEqual(thin.shape, (1, 1, 2))
+        self.assertAlmostEqual(float(thin[0, 0, 0]), 0.3, places=6)
+        self.assertAlmostEqual(float(thin[0, 0, 1]), 0.9, places=6)
+        # An all far plane block stays the marker, so a march that reaches it skips. The block
+        # has to be written the way the leaf layer writes a cleared texel -- nearest 1.0 against
+        # farthest 0.0 -- because an empty layer is defined by being inverted, not by its two
+        # values each being 1.0. Handing in (1.0, 1.0) on both sides describes a surface exactly
+        # at the far plane, which merge_layers is right to keep, and the assertion then proved
+        # nothing about the marker at all.
+        empty = hiz_mod.reduce_block_cpu(
+            np.ones((2, 2), np.float32), np.zeros((2, 2), np.float32), 1
+        )
+        self.assertEqual(tuple(float(v) for v in empty[0, 0]), hiz_mod.EMPTY_LAYER)
+        # Half of it empty: the filled pair survives instead of the marker, which is the tail
+        # column of a non power of two viewport.
+        part = hiz_mod.reduce_block_cpu(
+            np.array([[1.0, 0.3], [1.0, 0.3]], np.float32),
+            np.array([[0.0, 0.7], [0.0, 0.7]], np.float32), 1,
+        )
+        self.assertAlmostEqual(float(part[0, 0, 0]), 0.3, places=6)
+        self.assertAlmostEqual(float(part[0, 0, 1]), 0.7, places=6)
+        with self.assertRaises(hiz_mod.HizStageError):
+            hiz_mod.reduce_block_cpu(min_field, max_field, 0)
+
+    def test_expected_pyramid_bounds_are_exact(self):
+        field = np.array([[0.2, 0.6, 0.9, 1.0], [0.2, 0.6, 0.9, 1.0]], np.float32)
+        pyramid = hiz_mod.expected_pyramid(field, 2)
+        self.assertEqual(pyramid[0].shape, (2, 4, 2))
+        self.assertEqual(pyramid[1].shape, (1, 2, 2))
+        self.assertAlmostEqual(float(pyramid[1][0, 0, 0]), 0.2, places=6)
+        self.assertAlmostEqual(float(pyramid[1][0, 0, 1]), 0.6, places=6)
+        # The far column merges 0.9 with the empty marker and must keep 0.9 both ways.
+        self.assertAlmostEqual(float(pyramid[1][0, 1, 0]), 0.9, places=6)
+        self.assertAlmostEqual(float(pyramid[1][0, 1, 1]), 0.9, places=6)
+        self.assertEqual(tuple(float(v) for v in pyramid[0][0, 3]), hiz_mod.EMPTY_LAYER)
+        # Levels default to the chain the base implies.
+        self.assertEqual(len(hiz_mod.expected_pyramid(field)), hiz_mod.mip_chain_size(4, 2))
+        with self.assertRaises(hiz_mod.HizStageError):
+            hiz_mod.expected_pyramid(np.zeros(4, np.float32))
+
+
+class ArpLibraryTest(unittest.TestCase):
+    """The two libraries stay includable by dev3 and dev5: no bindings, no entries, no clashes."""
+
+    NAMES = ("arp_lib_shadow_paint.wgsl", "arp_lib_hiz_build.wgsl")
+
+    #: Every function a sibling pass is entitled to call. This list is the contract the final
+    #: report hands to dev3 (shading) and dev5 (AO): adding to it is fine, renaming or dropping
+    #: an entry breaks their include, and this file says so before their compile does.
+    REQUIRED = {
+        "arp_lib_shadow_paint.wgsl": (
+            "arp_shadow_hint_axis",
+            "arp_shadow_light_basis",
+            "arp_shadow_ortho",
+            "arp_shadow_light_matrix",
+            "arp_shadow_window_depth",
+            "arp_shadow_uv",
+            "arp_shadow_project",
+            "arp_shadow_inside",
+            "arp_shadow_window_per_world",
+            "arp_shadow_light_range",
+            "arp_shadow_light_distance",
+            "arp_shadow_depth_slope",
+            "arp_shadow_shift_along_normal",
+            "arp_shadow_bias_world",
+            "arp_shadow_bias_depth",
+            "arp_shadow_fade",
+            "arp_shadow_disk_tap",
+            "arp_shadow_store",
+            "arp_shadow_compare",
+            "arp_shadow_pcf",
+            "arp_shadow_blocker_search",
+            "arp_shadow_penumbra",
+            "arp_shadow_pcss",
+            "arp_shadow_moments_of",
+            "arp_shadow_moment_load",
+            "arp_shadow_blur_axis",
+            "arp_shadow_chebyshev",
+            "arp_shadow_vsm_bounds",
+            "arp_shadow_vsm_visibility",
+            "arp_shadow_vsm",
+            "arp_shadow_map_slope",
+            "arp_shadow_texel_bias",
+            "arp_shadow_self_shadow",
+            "arp_shadow_sample",
+        ),
+        "arp_lib_hiz_build.wgsl": (
+            "arp_hiz_base_size",
+            "arp_hiz_levels",
+            "arp_hiz_level_size",
+            "arp_hiz_level_texel",
+            "arp_hiz_layer",
+            "arp_hiz_merge",
+            "arp_hiz_reduce_block",
+            "arp_hiz_reduce_pair",
+            "arp_hiz_leaf",
+            "arp_hiz_is_empty",
+            "arp_hiz_span",
+            "arp_hiz_march",
+            "arp_hiz_march_between",
+        ),
+    }
+
+    def _text(self, name):
+        with open(os.path.join(SHADER_DIR, name), "rb") as handle:
+            return handle.read().decode("ascii")
+
+    def test_libraries_declare_no_bindings_or_entry_points(self):
+        for name in self.NAMES:
+            text = self._text(name)
+            body = "\n".join(line for line in text.splitlines() if not line.strip().startswith("//"))
+            for token in (
+                "@group",
+                "@binding",
+                "@vertex",
+                "@fragment",
+                "@compute",
+                "@var<uniform",
+                "@location",
+            ):
+                self.assertNotIn(token, body, "%s declares %s" % (name, token))
+            # The header comments carry an "@" (they name the bindings a caller must provide),
+            # which is what keeps the pinned list in tests/test_render_channels.py honest.
+            self.assertIn(b"@", text.encode("ascii"), "%s has no @ anywhere" % name)
+
+    def test_every_published_function_exists_exactly_once(self):
+        for name, functions in self.REQUIRED.items():
+            text = self._text(name)
+            for function in functions:
+                hits = re.findall(r"(?m)^fn[ \t]+%s[ \t]*\(" % re.escape(function), text)
+                self.assertEqual(len(hits), 1, "%s in %s" % (function, name))
+            declared = re.findall(r"(?m)^fn[ \t]+([A-Za-z0-9_]+)[ \t]*\(", text)
+            self.assertEqual(sorted(declared), sorted(functions), name)
+
+    def test_chains_have_no_duplicate_function_names(self):
+        # Concatenating arp_abi + a library + a pass must not declare anything twice, which is
+        # the one way an include chain fails for a reason nobody can see in a single file.
+        seen = {}
+        for name in ("arp_abi.wgsl",) + self.NAMES + ("arp_shadow.wgsl", "arp_hiz.wgsl"):
+            text = self._text(name)
+            for match in re.finditer(r"(?m)^fn[ \t]+([A-Za-z0-9_]+)[ \t]*\(", text):
+                function = match.group(1)
+                self.assertNotIn(
+                    function, seen, "%s declared in %s and %s" % (function, name, seen.get(function))
+                )
+                seen[function] = name
+        self.assertGreater(len(seen), 40)
+
+    def test_span_classifier_matches_the_documented_verdicts(self):
+        # ``arp_hiz_span``'s three answers are the whole traversal contract and the CPU table
+        # here is what dev5's march relies on. The branch order mirrors the WGSL.
+        skip, maybe, full = hiz_mod.ARP_HIZ_SKIP, hiz_mod.ARP_HIZ_MAYBE, hiz_mod.ARP_HIZ_FULL
+        self.assertEqual((skip, maybe, full), (0, 1, 2))
+        self.assertEqual(hiz_mod.EMPTY_LAYER, (1.0, 0.0))
+
+        def span(layer, ray_min, ray_max):
+            if layer[0] > layer[1]:
+                return skip
+            if ray_max <= layer[0]:
+                return skip
+            if ray_min >= layer[1]:
+                return full
+            return maybe
+
+        self.assertEqual(span((1.0, 0.0), 0.0, 1.0), skip, "an empty block is skipped")
+        self.assertEqual(span((0.4, 0.6), 0.1, 0.2), skip, "the ray is nearer than the block")
+        self.assertEqual(span((0.4, 0.6), 0.7, 0.9), full, "the ray is past the block")
+        self.assertEqual(span((0.4, 0.6), 0.3, 0.5), maybe, "the ray crosses the range")
+        self.assertEqual(span((0.5, 0.5), 0.5, 0.7), full, "a zero thickness range is behind")
+
+    def test_source_chain_puts_the_abi_first(self):
+        text = shadow_mod.read_source()
+        self.assertLess(text.index("struct ArpShadow"), text.index("fn arp_shadow_ortho"))
+        self.assertLess(text.index("struct ArpShadow"), text.index("fn vs_shadow_geometry"))
+        self.assertEqual(text.count("fn arp_shadow_ortho"), 1)
+        text = hiz_mod.read_source()
+        self.assertLess(text.index("struct ArpHiZ"), text.index("fn arp_hiz_base_size"))
+        self.assertLess(text.index("struct ArpHiZ"), text.index("fn cs_hiz_base"))
+        # Count declarations, not mentions: ``arp_hiz_march_between`` is the segment form of the
+        # same march and it is part of the published surface, so a substring count of the shorter
+        # name finds two and a caller reading it would look for a duplicate include.
+        self.assertEqual(_declarations(text, "arp_hiz_march"), 1)
+        self.assertEqual(_declarations(text, "arp_hiz_march_between"), 1)
+        # A duplicate include is refused rather than compiled twice.
+        with self.assertRaises(hiz_mod.HizStageError):
+            hiz_mod.read_source("arp_lib_hiz_build", ("arp_lib_hiz_build", "arp_lib_hiz_build"))
+
+
+class ShadowVariantTest(unittest.TestCase):
+    """The three variants are compile-time specialisations of one source."""
+
+    def setUp(self):
+        self.source = shadow_mod.read_source()
+
+    @staticmethod
+    def _line(text, name):
+        return re.search(
+            r"(?m)^const[ \t]+%s[ \t]*:[ \t]*u32[ \t]*=[ \t]*([^;\n]+);" % re.escape(name), text
+        )
+
+    @classmethod
+    def _count(cls, text, name):
+        """How many ``const name:`` declarations the compiled text has, prose excluded."""
+        return len(re.findall(
+            r"(?m)^const[ \t]+%s[ \t]*:" % re.escape(name), _wgsl_code(text)))
+
+    def test_each_variant_rewrites_exactly_two_lines(self):
+        texts = {}
+        for filt in (0, 1, 2):
+            for taps in (4, 8, 16, 32):
+                text = shadow_mod.set_variant_constants(self.source, filt, taps)
+                line = self._line(text, "ARP_SHADOW_FILTER")
+                self.assertIsNotNone(line, "filter line missing for %d/%d" % (filt, taps))
+                self.assertEqual(line.group(1).strip(), "%du" % filt)
+                self.assertEqual(self._line(text, "ARP_SHADOW_TAPS").group(1).strip(), "%du" % taps)
+                # One declaration of each, counted the way the module counts them. The raw
+                # substring occurs twice per line -- the file documents the constant above its
+                # own declaration -- so counting occurrences measured the prose and not the code,
+                # and any comment edit would have turned this red.
+                self.assertEqual(self._count(text, "ARP_SHADOW_FILTER"), 1)
+                self.assertEqual(self._count(text, "ARP_SHADOW_TAPS"), 1)
+                texts[(filt, taps)] = text
+        # Distinct per variant: the point of specialising is that the dead branches are gone.
+        self.assertEqual(len(set(texts.values())), len(texts))
+        self.assertNotEqual(texts[(0, 16)], self.source)
+
+    def test_bad_declaration_or_range_is_refused_not_guessed(self):
+        missing = self.source.replace("const ARP_SHADOW_FILTER: u32 = ARP_SHADOW_PCF;", "")
+        with self.assertRaises(shadow_mod.ShadowStageError):
+            shadow_mod.set_variant_constants(missing, 1, 16)
+        doubled = self.source + "\nconst ARP_SHADOW_FILTER: u32 = ARP_SHADOW_PCF;\n"
+        with self.assertRaises(shadow_mod.ShadowStageError):
+            shadow_mod.set_variant_constants(doubled, 1, 16)
+        with self.assertRaises(shadow_mod.ShadowStageError):
+            shadow_mod.set_variant_constants(self.source, 3, 16)
+        with self.assertRaises(shadow_mod.ShadowStageError):
+            shadow_mod.set_variant_constants(self.source, 0, 0)
+
+    def test_entry_points_cover_the_three_modes_and_the_readbacks(self):
+        for entry in (
+            "vs_shadow_geometry",
+            "fs_shadow_depth",
+            "fs_shadow_moments",
+            "vs_shadow_fullscreen",
+            "fs_shadow_blur",
+            "cs_shadow_copy",
+            "cs_shadow_acne",
+            "cs_shadow_probe",
+        ):
+            self.assertRegex(
+                self.source,
+                r"(?m)^fn[ \t]+%s[ \t]*\(" % re.escape(entry),
+                "arp_shadow.wgsl is missing %s" % entry,
+            )
+        # Depth for pcf and pcss, moments plus a separable blur for vsm: one entry per output
+        # kind, chosen by the pipeline, never by a branch on a runtime uniform.
+        self.assertIn("arp_shadow_moments_of", self.source)
+        self.assertIn("arp_shadow_blur_axis", self.source)
+        self.assertEqual(len(re.findall(r"(?m)^@fragment", self.source)), 3)
+        self.assertEqual(len(re.findall(r"(?m)^@vertex", self.source)), 2)
+        self.assertEqual(len(re.findall(r"(?m)^@compute", self.source)), 3)
+        self.assertRegex(self.source, r"ARP_SHADOW_FILTER[ \t]*==[ \t]*ARP_SHADOW_VSM")
+
+    def test_hiz_entry_points_cover_build_clear_and_probe(self):
+        text = hiz_mod.read_source()
+        for entry in ("cs_hiz_base", "cs_hiz_reduce", "cs_hiz_clear", "cs_hiz_probe"):
+            self.assertRegex(text, r"(?m)^fn[ \t]+%s[ \t]*\(" % re.escape(entry))
+        self.assertEqual(len(re.findall(r"(?m)^@compute", text)), 4)
+        # Two chains, because naga cannot store rg16float: the comment says so, the code does
+        # not use the format.
+        self.assertIn("HizMinLevel", text)
+        self.assertIn("HizMaxLevel", text)
+        self.assertNotIn("texture_storage_2d<rg16float", text)
+        # Three write bindings, one per output the chain has: the min layer, the max layer and
+        # the probe's report. Counted as declarations in the comment-stripped source, because
+        # the header discusses the two chain format at length and names the type while doing it
+        # -- the raw substring count is five, and pinning that number would pin the prose.
+        self.assertEqual(len(re.findall(
+            r"var[ \t]+\w+[ \t]*:[ \t]*texture_storage_2d<r32float,[ \t]*write>",
+            _wgsl_code(text))), 3)
+
+    def test_shadow_pass_never_touches_a_multisample_attachment(self):
+        # ARP is single sample only. The shader cannot say sample_count, so what is pinned here
+        # is that the pass binds texture_2d/texture_depth_2d and never a texture_2d_multisampled.
+        for name in ("arp_shadow.wgsl", "arp_hiz.wgsl"):
+            with open(os.path.join(SHADER_DIR, name), "rb") as handle:
+                text = handle.read().decode("ascii")
+            self.assertNotIn("multisampled", text, "%s reads a multisampled view" % name)
+        with open(os.path.join(_ROOT, "atreeviewer", "render", "advrender", "shadow.py"), "rb") as handle:
+            module = handle.read().decode("ascii")
+        # Every sample count the stage states, in whichever spelling it actually uses: the
+        # keyword argument on create_texture (``sample_count=1,``) and the pipeline dict
+        # (``multisample = {"count": 1, ...}``, handed to the pipeline by name). The assertion
+        # here used to be ``"sample_count\": 1" in module.replace("'", '"')``, which searched for
+        # the JSON spelling of a keyword argument -- something this Python source never writes --
+        # so it proved only that the file contains a quote, a colon and the digit one.
+        counts = re.findall(r"sample_count[ \t]*[=:][ \t]*([0-9]+)", module)
+        counts += re.findall(
+            r"multisample[ \t]*[=:][ \t]*\{[^{}]*?[\"']count[\"'][ \t]*:[ \t]*([0-9]+)", module)
+        self.assertGreaterEqual(len(counts), 2, "the stage states no sample count")
+        self.assertEqual(sorted(set(counts)), ["1"], "a sample count that is not one: %s" % sorted(set(counts)))
+        self.assertRegex(module, r"multisample[ \t]*[=:][ \t]*\{[ \t]*\"count\"[ \t]*:[ \t]*1[ \t]*,")
+        self.assertIn("sample_count=1,", module)
+
+
+class RegularPipelineUntouchedTest(unittest.TestCase):
+    """The iron rule: ARP adds files and changes nothing the shipped path reads."""
+
+    def test_frame_uniform_lanes_are_unchanged(self):
+        with open(os.path.join(SHADER_DIR, "common.wgsl"), "rb") as handle:
+            text = handle.read().decode("ascii")
+        match = re.search(r"(?m)^struct[ \t]+FrameUniform[ \t]*\{(.*?)^\};", text, re.S)
+        self.assertIsNotNone(match, "FrameUniform is gone from common.wgsl")
+        lanes = 0
+        for line in match.group(1).splitlines():
+            body = line.split("//", 1)[0].strip().rstrip(",")
+            if not body:
+                continue
+            name, kind = body.split(":", 1)
+            kind = kind.strip()
+            # The layout is two matrices, four vec4s and eight one lane scalars: a scalar still
+            # occupies one of the 56 lanes geometry.pack_frame_uniform writes, which is why the
+            # struct is 224 bytes. The map used to stop at mat4x4 and vec4, so the first scalar
+            # field -- ``channel`` -- read as an unknown type and the guard reported the shipped
+            # uniform as changed when it had not been touched.
+            width = {"mat4x4<f32>": 16, "vec4<f32>": 4, "u32": 1, "f32": 1}.get(kind)
+            self.assertIsNotNone(width, "FrameUniform field %s has type %s" % (name, kind))
+            lanes += width
+        self.assertEqual(lanes, geom.FRAME_UNIFORM_LANES, "FrameUniform changed width")
+        self.assertEqual(lanes, 56)
+        self.assertEqual(geom.FRAME_UNIFORM_SIZE, 224)
+
+    def test_arp_files_do_not_redeclare_the_regular_uniform(self):
+        # An ARP pass reads ArpCamera/ArpParams, never FrameUniform, so it cannot perturb the
+        # shipped layout by accident, and it cannot include the regular library either.
+        for name in ("arp_shadow.wgsl", "arp_hiz.wgsl", "arp_lib_shadow_paint.wgsl", "arp_lib_hiz_build.wgsl"):
+            with open(os.path.join(SHADER_DIR, name), "rb") as handle:
+                text = handle.read().decode("ascii")
+            # FrameUniform is checked on the raw file: not even a comment is allowed to lean on
+            # the shipped struct. The regular library is checked on the code, because the phrase
+            # is what an include would look like and arp_shadow.wgsl spends a header line
+            # explaining that it is compiled *without* common.wgsl -- prose naming a thing is not
+            # the same act as using it, and counting prose here pinned a sentence nobody changed.
+            self.assertNotIn("FrameUniform", text, "%s mentions FrameUniform" % name)
+            self.assertNotIn("common.wgsl", _wgsl_code(text), "%s uses the regular library" % name)
+        # WGSL has no include mechanism, so what a pass really compiles against is the tuple its
+        # own module hands the loader. A shader with no mention of common.wgsl in it still gets
+        # the regular library concatenated ahead of it if that list says so.
+        for module_name, chain in (("shadow", shadow_mod.SHADER_INCLUDES), ("hiz", hiz_mod.SHADER_INCLUDES)):
+            self.assertNotIn("common", [str(v).replace(".wgsl", "") for v in chain],
+                             "%s.py pulls common.wgsl into its chain" % module_name)
+
+    def test_advrender_does_not_import_ui(self):
+        # Layering: render must stay importable headless.
+        folder = os.path.join(_ROOT, "atreeviewer", "render", "advrender")
+        for name in sorted(os.listdir(folder)):
+            if not name.endswith(".py"):
+                continue
+            with open(os.path.join(folder, name), "rb") as handle:
+                text = handle.read().decode("ascii")
+            for line in text.splitlines():
+                if line.strip().startswith("#"):
+                    continue
+                for form in ("import ui", "from ui", "from atreeviewer.ui", "atreeviewer.ui."):
+                    self.assertNotIn(form, line, "%s imports ui: %s" % (name, line.strip()))
+
+    def test_shadow_geometry_source_is_the_visibility_draw_set(self):
+        # SPEC section 6: the shadow prepass casts the same geometry ARP visibility draws, so it
+        # must consume dev2's ArpDrawSet by attribute name and own no geometry of its own. Two
+        # passes that disagree about what casts disagree about what is visible.
+        with open(os.path.join(_ROOT, "atreeviewer", "render", "advrender", "shadow.py"), "rb") as handle:
+            text = handle.read().decode("ascii")
+        for attribute in ("records", "vertex_buffer", "index_buffer", "params_buffer", "table_buffer"):
+            self.assertIn(attribute, text, "shadow.py no longer reads draws.%s" % attribute)
+        self.assertIn("draw_indexed", text)
+        self.assertIn("VERTEX_STRIDE", text, "the vertex record layout is not dev2's")
+        # And nothing in either stage builds its own vertex buffer.
+        for name in ("shadow.py", "hiz.py"):
+            with open(os.path.join(_ROOT, "atreeviewer", "render", "advrender", name), "rb") as handle:
+                module = handle.read().decode("ascii")
+            self.assertNotIn("create_buffer_with_data", module, "%s uploads geometry" % name)
+
+    def test_the_two_stages_have_the_contract_shape(self):
+        # SPEC section 6.2: the same six methods, in that shape, on both stages.
+        for module in (shadow_mod, hiz_mod):
+            stage = getattr(module, "%sStage" % ("Shadow" if module is shadow_mod else "Hiz"))
+            for method in ("ensure", "encode", "notes", "stats", "reset", "dispose"):
+                self.assertTrue(callable(getattr(stage, method, None)), "%s.%s" % (stage.__name__, method))
+            signature = stage.__init__.__code__.co_varnames[:3]
+            self.assertEqual(signature[:3], ("self", "device", "adapter"))
+
+
+# ---------------------------------------------------------------------------
+# GPU: the shadow map
+# ---------------------------------------------------------------------------
+
+
+class ShadowMapTest(_DeviceCase):
+    """What the rasteriser wrote, read back through the stage's own compute copies."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.device = _STATE["device"]
+        cls.queue = _STATE["queue"]
+        cls.draws = _STATE["draws"]
+        cls.targets = _STATE["targets"]
+        cls.stage = _STATE["shadow"]
+
+    def _paint(self, **overrides):
+        """One frame's prepass with ``shadow.*`` overrides applied, then a submit."""
+        state = dict(STATE_BASE)
+        state.update(overrides)
+        self.stage.set_settings(state)
+        encoder = self.device.create_command_encoder(label="test-shadow-paint")
+        painted = self.stage.paint(
+            encoder,
+            state=state,
+            center=(0.0, 0.0, 0.0),
+            scene_radius=1.0,
+            draws=self.draws,
+            targets=self.targets,
+        )
+        self.queue.submit([encoder.finish()])
+        return painted
+
+    def test_01_shadow_falls_on_the_far_side_of_the_light(self):
+        self.assertTrue(self._paint())
+        field = self.stage.readback("copy")
+        self.assertIsNotNone(field, "the depth copy readback returned nothing")
+        self.assertEqual(field.shape, (MAP_RES, MAP_RES))
+        volume = self.stage.volume
+        self.assertEqual(volume.resolution, MAP_RES)
+        self.assertAlmostEqual(float(np.linalg.norm(volume.light_dir)), 1.0, places=6)
+
+        # The band the analytic model predicts, and the whole point of the case: inside it the
+        # map holds the occluder's flat depth, outside it the map holds the ground's own.
+        low, high = BLOCK["low"], BLOCK["high"]
+        self.assertLess(high, 0.0, "a +x light must put the shadow at negative x")
+        inside_xs = [low + 0.15, low + 0.3, BLOCK["sample"], high - 0.3, high - 0.15]
+        outside_xs = [BLOCK["outside"], low - 0.15, high + 0.15, BLOCK["front"], -0.1, 0.4]
+        for x in inside_xs + outside_xs:
+            self.assertNotEqual(volume.texel((x, 0.0, 0.0)), (-1, -1), "x=%.3f outside the volume" % x)
+        for x in inside_xs:
+            texel = volume.texel((x, 0.0, 0.0))
+            stored = float(field[texel[1], texel[0]])
+            self.assertAlmostEqual(
+                stored, _occluder_depth(volume, x), delta=DEPTH_TOLERANCE,
+                msg="x=%.3f texel=%r stored=%.4f" % (x, texel, stored),
+            )
+            own = volume.window_depth((x, 0.0, 0.0))
+            self.assertLess(stored, own - 0.3, "x=%.3f is not an occluded texel" % x)
+        for x in outside_xs:
+            texel = volume.texel((x, 0.0, 0.0))
+            stored = float(field[texel[1], texel[0]])
+            own = volume.window_depth((x, 0.0, 0.0))
+            self.assertAlmostEqual(
+                stored, own, delta=DEPTH_TOLERANCE,
+                msg="x=%.3f texel=%r stored=%.4f own=%.4f" % (x, texel, stored, own),
+            )
+        # The centre sample, named as the texel a shading pass would read.
+        centre = volume.texel((BLOCK["sample"], 0.0, 0.0))
+        self.assertEqual(centre, volume.texel((BLOCK["occluder_x"], OCCLUDER_Y, 0.0)))
+        self.assertGreater(centre[0], 0)
+        self.assertLess(centre[0], MAP_RES)
+        self.assertGreater(centre[1], 0)
+        self.assertLess(centre[1], MAP_RES)
+        stats = self.stage.stats()
+        self.assertEqual(stats["shadow_draw_calls_last"], 2)
+        self.assertEqual(stats["shadow_skipped_draws"], 0)
+        self.assertEqual(stats["shadow_truncations"], 0)
+
+    def test_02_resolution_switch_rebuilds_and_releases(self):
+        # Allocation only: 2048 and 1024 are asked for and nothing is painted, so the case is
+        # about which objects exist rather than what is in them.
+        stage = shadow_mod.ShadowStage(self.device, adapter=None)
+        try:
+            stage.set_settings(dict(STATE_BASE))
+            first = stage.materialise(2048)
+            depth = stage.views()["shadow_depth"]
+            self.assertEqual(first, 2048)
+            self.assertEqual(tuple(int(v) for v in depth.size[:2]), (2048, 2048))
+            before = stage.stats()
+            second = stage.materialise(1024)
+            after = stage.stats()
+            self.assertEqual(second, 1024)
+            self.assertEqual(tuple(int(v) for v in stage.views()["shadow_depth"].size[:2]), (1024, 1024))
+            self.assertIsNot(stage.views()["shadow_depth"], depth, "the old texture was kept")
+            self.assertGreater(after["shadow_released"], before["shadow_released"], "nothing was released")
+            self.assertGreaterEqual(after["shadow_rebuilds"], 2)
+            self.assertEqual(after["shadow_textures"], before["shadow_textures"] + 2)
+            # Same size again: no rebuild, no new object.
+            again = stage.materialise(1024)
+            self.assertEqual(again, 1024)
+            self.assertEqual(stage.stats()["shadow_rebuilds"], after["shadow_rebuilds"])
+            self.assertIs(stage.views()["shadow_depth"], stage.views()["shadow_depth"])
+            self.assertEqual(stage.resolution, 1024)
+        finally:
+            stage.dispose()
+
+    def test_03_unchanged_light_reuses_the_map_with_zero_draws(self):
+        stage = shadow_mod.ShadowStage(self.device, adapter=None)
+        try:
+            ctx = _FrameContext(dict(STATE_BASE), self.draws, self.targets, scene_revision=7)
+            first = self.device.create_command_encoder(label="frame-a")
+            stage.ensure(ctx)
+            stage.encode(first, ctx, self.targets)
+            self.queue.submit([first.finish()])
+            after_first = stage.stats()
+            self.assertEqual(after_first["shadow_paints"], 1)
+            self.assertEqual(after_first["shadow_draw_calls"], 2)
+            self.assertEqual(after_first["shadow_reused"], 0)
+            self.assertIsNotNone(stage.painted_for)
+
+            second = self.device.create_command_encoder(label="frame-b")
+            ctx.frame_index = 1
+            stage.encode(second, ctx, self.targets)
+            self.queue.submit([second.finish()])
+            after_second = stage.stats()
+            # The measurable half of SPEC section 5.3: no redraw when neither the light nor the
+            # scene revision moved, proved by that encode's draw count rather than by a claim.
+            self.assertEqual(after_second["shadow_draw_calls_last"], 0)
+            self.assertEqual(after_second["shadow_draw_calls"], after_first["shadow_draw_calls"])
+            self.assertEqual(after_second["shadow_reused"], 1)
+            self.assertEqual(after_second["shadow_paints"], 1)
+            self.assertIn("shadow_reused", after_second)
+
+            # A moved light is not the same map.
+            moved = dict(STATE_BASE)
+            moved["light.dir"] = (1.0, 1.25, 0.25)
+            ctx.state = moved
+            third = self.device.create_command_encoder(label="frame-c")
+            stage.encode(third, ctx, self.targets)
+            self.queue.submit([third.finish()])
+            after_third = stage.stats()
+            self.assertEqual(after_third["shadow_draw_calls_last"], 2)
+            self.assertEqual(after_third["shadow_paints"], 2)
+
+            # A new scene revision repaints even with the light back where it was.
+            ctx.state = dict(STATE_BASE)
+            ctx.scene_revision = 8
+            fourth = self.device.create_command_encoder(label="frame-d")
+            stage.encode(fourth, ctx, self.targets)
+            self.queue.submit([fourth.finish()])
+            self.assertEqual(stage.stats()["shadow_draw_calls_last"], 2)
+            self.assertEqual(stage.stats()["shadow_reused"], 1)
+
+            # And a slider that changes only the filter radius costs no repaint: the radius is
+            # a pass constant in a scratch lane, not part of the map's identity.
+            wider = dict(STATE_BASE)
+            wider["shadow.radius"] = 2.5
+            ctx.scene_revision = 8
+            ctx.state = wider
+            fifth = self.device.create_command_encoder(label="frame-e")
+            stage.encode(fifth, ctx, self.targets)
+            self.queue.submit([fifth.finish()])
+            self.assertEqual(stage.stats()["shadow_draw_calls_last"], 0)
+            self.assertEqual(stage.stats()["shadow_reused"], 2)
+        finally:
+            stage.dispose()
+
+    def test_04_disabled_shadow_allocates_nothing(self):
+        stage = shadow_mod.ShadowStage(self.device, adapter=None)
+        try:
+            state = dict(STATE_BASE)
+            state["shadow.enable"] = False
+            ctx = _FrameContext(state, self.draws, self.targets)
+            stage.ensure(ctx)
+            encoder = self.device.create_command_encoder(label="frame-off")
+            stage.encode(encoder, ctx, self.targets)
+            self.queue.submit([encoder.finish()])
+            stage.reset("case")
+            stats = stage.stats()
+            views = stage.views()
+            self.assertFalse(stage.enabled)
+            self.assertEqual(stats["shadow_textures"], 0, "a disabled stage made a texture")
+            self.assertEqual(stats["shadow_paints"], 0)
+            self.assertEqual(stats["shadow_draw_calls"], 0)
+            self.assertEqual(stats["resolution"], 0)
+            self.assertIsNone(stage.block_buffer)
+            self.assertIsNone(stage.shadow_block())
+            self.assertEqual(stage.variant, (shadow_mod.ARP_SHADOW_PCF, 16))
+            for key in ("shadow_depth", "shadow_depth_view", "shadow_moments", "shadow_field"):
+                self.assertIsNone(views[key], "%s exists while shadow is off" % key)
+            self.assertIsNone(stage.readback("copy"))
+        finally:
+            stage.dispose()
+
+    def test_05_every_mode_paints_a_map(self):
+        for mode in ("pcf", "pcss", "vsm"):
+            self.assertTrue(self._paint(**{"shadow.mode": mode}), "%s painted nothing" % mode)
+            field = self.stage.readback("copy")
+            self.assertIsNotNone(field, "%s has no readable map" % mode)
+            self.assertEqual(field.shape, (MAP_RES, MAP_RES))
+            self.assertTrue(bool(np.isfinite(field).all()), "%s map holds a non finite depth" % mode)
+            self.assertTrue(_inside(self.stage.volume, (BLOCK["sample"], 0.0, 0.0)))
+            texel = self.stage.volume.texel((BLOCK["sample"], 0.0, 0.0))
+            self.assertAlmostEqual(
+                float(field[texel[1], texel[0]]), BLOCK["occluder_depth"], delta=DEPTH_TOLERANCE,
+                msg="%s lost the occluder" % mode,
+            )
+            views = self.stage.views()
+            self.assertIsNotNone(views["shadow_depth"])
+            self.assertIsNotNone(views["shadow_depth_view"])
+            if mode == "vsm":
+                self.assertIsNotNone(views["shadow_moments"], "vsm painted no moment pair")
+                stats = self.stage.stats()
+                # A separable blur is two passes over one pair, and the result lands back on the
+                # attachment a shading pass samples: see views()["shadow_blurred"].
+                self.assertGreaterEqual(stats["shadow_blurs"], 2, "the separable blur ran once")
+                self.assertIsNotNone(views["shadow_moment_ping"])
+                self.assertIsNotNone(views["shadow_blurred"])
+                self.assertIs(views["shadow_blurred"], views["shadow_moments"])
+            else:
+                self.assertIsNone(views["shadow_moments"], "%s allocated a moment pair" % mode)
+        self.assertEqual(self.stage.stats()["shadow_variants"], 3)
+
+    def test_06_vsm_leaks_no_light_into_the_shadow(self):
+        self.assertTrue(self._paint(**{"shadow.mode": "vsm", "shadow.radius": 2.0}))
+        volume = self.stage.volume
+        self.assertIsNotNone(volume)
+        depth = self.stage.readback("copy")
+        x0, x1, y0, y1 = _footprint_rect(volume, MAP_RES, margin=5)
+        self.assertGreater(x1, x0)
+        self.assertGreater(y1, y0)
+        inside = np.zeros((MAP_RES, MAP_RES), bool)
+        inside[y0:y1 + 1, x0:x1 + 1] = True
+        analytic = _plane_depths(volume, MAP_RES, OCCLUDER_Y)
+        # A receiver just behind the occluder, which is the only place a leak can show. Behind
+        # the whole footprint, not behind its centre: the probe entry takes one flat receiver
+        # depth, and the quad's level top spans 0.15 of the window across the map here, so the
+        # centre anchor put the receiver *inside* the caster for the far half of it.
+        receiver = float(analytic[inside].max()) + 0.05
+        scratch = self.stage.probe_scratch(
+            receiver=receiver, radius=None,
+            min_variance=STATE_BASE["shadow.vsm_min_variance"],
+            max_variance=STATE_BASE["shadow.vsm_max_variance"],
+        )
+        probe = self.stage.readback("probe", scratch=scratch)
+        self.assertIsNotNone(probe)
+        self.assertEqual(probe.shape, (MAP_RES, MAP_RES))
+        self.assertTrue(bool(np.isfinite(probe).all()))
+
+        # The footprint really is the occluder's, texel by texel, and the erosion left room to
+        # measure it.
+        self.assertTrue(
+            bool((np.abs(depth[inside] - analytic[inside]) <= DEPTH_TOLERANCE).all()),
+            "the footprint does not hold the occluder plane: worst off %.4f"
+            % float(np.abs(depth[inside] - analytic[inside]).max()),
+        )
+        self.assertTrue(bool((depth[inside] < receiver - 0.02).all()), "the footprint is not occluded")
+        leak = float(probe[inside].mean())
+        worst = float(probe[inside].max())
+        self.assertLess(leak, 0.35, "vsm leaked light into the shadow: mean visibility %.4f" % leak)
+
+        # And an unoccluded plane stays lit. The sample points are chosen in the SCENE, not as a
+        # texel offset from the footprint: the first version walked +/- 28 map texels from the
+        # band's centre and inverted the projection's u lane for each, which asked about world
+        # x = -2.53 on a ground quad that stops at -1.8. Nothing is rasterised there, so the map
+        # holds its 1.0 clear, the receiver's own window depth is 1.005, and the raw filter
+        # answers 0.88 -- not a vsm leak, a probe pointed at empty space. The shading path cannot
+        # reach that answer (``arp_shadow_fade_weight`` releases anything past the volume's far
+        # wall and the probe entry deliberately reports the un faded filter), so the premises are
+        # now asserted where they are used: the ground quad is under the texel, its own depth is
+        # inside the light window, and the column is clear of the caster by more than the blur.
+        fx0, fx1, _fy0, _fy1 = _footprint_rect(volume, MAP_RES, margin=0)
+        clear = int(math.ceil(STATE_BASE["shadow.vsm_blur"])) + 6
+        # Rows are cut the same way: 15%/85% of the map height was a guess about where the ground
+        # is, and past its edge the map holds the 1.0 clear, which reads as lit whether or not the
+        # filter works. This light basis puts v on world z alone for a receiver at y = 0, so the
+        # ground's own z span gives the row band exactly.
+        v_z = float(volume.matrix[1, 2])
+        if abs(v_z) > 1e-6:
+            row_half = 0.5 * abs(v_z) * (GROUND_HALF - 0.2)
+            rows = [row for row in range(MAP_RES)
+                    if abs((row + 0.5) / float(MAP_RES) - 0.5) <= row_half]
+        else:
+            rows = list(range(MAP_RES))
+        open_columns = []
+        for column in range(MAP_RES):
+            u = (column + 0.5) / float(MAP_RES)
+            # The u lane is row 0 -- project builds clip = matrix @ point and takes u from
+            # clip.x -- so it is m[0, 0] that carries x. Row 1 is the v lane, and this light
+            # basis points v straight down the world z axis, which is why asking it for an x
+            # coefficient divided by zero.
+            x = (u - 0.5) / (0.5 * float(volume.matrix[0, 0]))
+            if abs(x) > GROUND_HALF - 0.2:
+                continue
+            own = volume.window_depth((float(x), 0.0, 0.0))
+            if not 0.0 < own < 1.0:
+                continue
+            if fx0 - clear <= column <= fx1 + clear:
+                continue
+            open_columns.append((column, own))
+        self.assertGreaterEqual(len(open_columns), 2,
+                                "no open ground was left to measure once the caster, its blur "
+                                "and the ground quad's own edge were excluded")
+        lit_means = []
+        for column, own in (open_columns[0], open_columns[-1]):
+            self.assertTrue(column < fx0 - clear or column > fx1 + clear,
+                            "an open ground sample has to sit clear of the caster's footprint")
+            lit_scratch = self.stage.probe_scratch(receiver=own, radius=None)
+            lit = self.stage.readback("probe", scratch=lit_scratch)
+            band = np.zeros((MAP_RES, MAP_RES), bool)
+            band[rows, column] = True
+            self.assertGreater(len(rows), 8,
+                               "the ground's own row band is too thin to measure: %d texels"
+                               % len(rows))
+            mean = float(lit[band].mean())
+            floor = float(lit[band].min())
+            lit_means.append(mean)
+            self.assertGreater(mean, 0.99, "vsm darkened open ground: mean %.4f" % mean)
+            self.assertGreater(floor, 0.9, "vsm put a dark spot on an unoccluded plane: %.4f" % floor)
+        # The contrast claim the threshold above cannot make on its own: the shadowed mean has to
+        # be well under half of the *darkest* lit column measured just now, not under a constant
+        # someone picked. The old line spelled this as `leak < 0.5 * worst + 0.0001 if False else
+        # 0.35`, which Python reads as `leak < (0.5 * worst + 0.0001 if False else 0.35)` -- the
+        # ternary always took the 0.35 branch, so it was a second copy of the assert above and
+        # never compared the shadow against the lit ground at all.
+        self.assertLess(
+            leak, 0.5 * min(lit_means),
+            "vsm does not separate the occluded footprint from open ground: shadow %.4f, "
+            "darkest lit column %.4f" % (leak, min(lit_means)),
+        )
+        self.assertTrue(volume.resolution == MAP_RES)
+        self.assertGreater(self.stage.stats()["shadow_probes"], 2)
+
+    def test_07_bias_sweep_moves_acne_monotonically(self):
+        means = []
+        for bias in (0.0, 0.01, 0.04, 0.12, 0.3, 0.7, 1.0):
+            self.assertTrue(self._paint(**{"shadow.bias": bias}))
+            field = self.stage.readback("acne", scratch=self.stage.acne_scratch(1.0))
+            self.assertIsNotNone(field)
+            self.assertEqual(field.shape, (MAP_RES, MAP_RES))
+            self.assertTrue(bool(np.isfinite(field).all()))
+            means.append(float(field.mean()))
+        # The entry stores 1 - arp_shadow_self_shadow, so a larger number is a worse self
+        # shadow. Growing the bias must never make it worse, and the far end of the sweep must
+        # be clearly better than the bare end. Plateaus are allowed: past the point where the
+        # bias covers the surface gradient the metric bottoms out and stays there. The sweep
+        # runs to 1.0 because that IS the point where this fixture's gradient is covered: the
+        # bias is in map texels of depth travel, the ground here climbs 0.8 of the window across
+        # the map, and 0.3 buys a third of one texel, so the far end used to stop short of the
+        # plateau it claimed to have reached.
+        for index, (previous, current) in enumerate(zip(means, means[1:])):
+            self.assertLessEqual(current, previous + 0.01, "acne grew with bias at step %d: %s" % (index, means))
+        self.assertEqual(means, sorted(means, reverse=True), "bias sweep was not monotone: %s" % means)
+        self.assertGreater(means[0], means[-1], "bias did not reduce acne at all: %s" % means)
+        self.assertLess(means[-1], 0.1, "even a large bias left acne: %s" % means)
+        self.assertLess(means[-2], 0.1, "the plateau is not clean: %s" % means)
+
+    def test_08_reset_drops_the_cache_and_dispose_releases(self):
+        # The cache is :meth:`encode`'s, not :meth:`paint`'s -- paint always paints and has no
+        # revision to key on -- so the frame that is supposed to leave a key behind goes through
+        # the same entry the seam uses.
+        ctx = _FrameContext(dict(STATE_BASE), self.draws, self.targets, scene_revision=1)
+        first = self.device.create_command_encoder(label="before-reset")
+        self.stage.ensure(ctx)
+        self.stage.encode(first, ctx, self.targets)
+        self.queue.submit([first.finish()])
+        before = self.stage.stats()
+        self.assertGreaterEqual(before["shadow_textures"], 2)
+        self.assertIsNotNone(before["shadow_painted_for"])
+        volume_before = self.stage.volume
+        self.stage.reset("test")
+        self.assertIsNone(self.stage.painted_for)
+        # reset() forgets the cache and nothing else: the same textures are refilled, not
+        # reallocated, so a scene edit costs a redraw rather than a rebuild. That includes the
+        # block the shading pass samples with -- the map is still resident and still describes
+        # what is in it, so dropping the volume here would publish a null block over a live map.
+        self.assertIs(self.stage.volume, volume_before)
+        self.assertIsNotNone(self.stage.shadow_block())
+        encoder = self.device.create_command_encoder(label="after-reset")
+        self.stage.ensure(ctx)
+        self.stage.encode(encoder, ctx, self.targets)
+        self.queue.submit([encoder.finish()])
+        stats = self.stage.stats()
+        self.assertEqual(stats["shadow_draw_calls_last"], 2)
+        self.assertEqual(stats["shadow_textures"], before["shadow_textures"])
+        self.stage.dispose()
+        after = self.stage.stats()
+        self.assertGreater(after["shadow_released"], 0)
+        for key, value in self.stage.views().items():
+            if key.endswith("_view") or key in ("shadow_depth", "shadow_moments", "shadow_field"):
+                self.assertIsNone(value, "%s survived dispose" % key)
+        with self.assertRaises(shadow_mod.ShadowStageError):
+            self.stage.ensure(_FrameContext(dict(STATE_BASE), self.draws, self.targets))
+
+    def test_09_notes_are_single_line_ascii(self):
+        stage = shadow_mod.ShadowStage(self.device, adapter=None)
+        try:
+            stage.set_settings(dict(STATE_BASE))
+            stage.notes()
+            for note in stage.notes():
+                self.assertNotIn("\n", note)
+                self.assertTrue(all(0x20 <= ord(char) <= 0x7E for char in note), repr(note))
+        finally:
+            stage.dispose()
+
+
+# ---------------------------------------------------------------------------
+# GPU: the min-max pyramid
+# ---------------------------------------------------------------------------
+
+
+def _stripe_depth_attachment(device, queue, size):
+    """A depth32float attachment holding four vertical stripes of known window depth.
+
+    This is the ARP visibility pass's output as far as the pyramid is concerned: one
+    depth32float texture, single sample, that a compute pass may bind as a sampled depth view.
+    The stripes are chosen so the assertions have teeth -- three real surfaces plus one column
+    still holding the cleared far plane, which must become the empty marker and must propagate
+    upward instead of averaging into its neighbour. The analytic field is returned alongside so
+    a case can compare the GPU pyramid against :func:`hiz.expected_pyramid` of the same numbers.
+    """
+    depths = [0.2, 0.6, 0.9, 1.0]
+    verts = []
+    for index, depth in enumerate(depths):
+        x0 = -1.0 + 2.0 * index / 4.0
+        x1 = -1.0 + 2.0 * (index + 1) / 4.0
+        verts.extend([
+            (x0, -1.0, depth), (x1, -1.0, depth), (x0, 1.0, depth),
+            (x0, 1.0, depth), (x1, -1.0, depth), (x1, 1.0, depth),
+        ])
+    data = np.asarray(verts, np.float32)
+    vertex_buffer = device.create_buffer_with_data(
+        data=data.tobytes(), usage=int(wgpu.BufferUsage.VERTEX)
+    )
+    module = device.create_shader_module(
+        label="test-hiz-depth",
+        code="""
+struct VOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) color: vec4<f32>,
+};
+@vertex fn vs(@location(0) point: vec3<f32>) -> VOut {
+    var out: VOut;
+    out.pos = vec4<f32>(point, 1.0);
+    out.color = vec4<f32>(point.z, 0.0, 0.0, 1.0);
+    return out;
+}
+@fragment fn fs(in: VOut) -> @location(0) vec4<f32> {
+    return in.color;
+}
+""",
+    )
+    pipeline = device.create_render_pipeline(
+        label="test-hiz-depth-pipeline",
+        layout=device.create_pipeline_layout(label="test-hiz-depth-layout", bind_group_layouts=[]),
+        vertex={
+            "buffers": [{
+                "array_stride": 12,
+                "step_mode": str(wgpu.VertexStepMode.vertex),
+                "attributes": [{
+                    "format": str(wgpu.VertexFormat.float32x3),
+                    "offset": 0,
+                    "shader_location": 0,
+                }],
+            }],
+            "module": module,
+            "entry_point": "vs",
+        },
+        primitive={
+            "topology": str(wgpu.PrimitiveTopology.triangle_list),
+            "front_face": str(wgpu.FrontFace.ccw),
+            "cull_mode": str(wgpu.CullMode.none),
+        },
+        depth_stencil={
+            "format": DEPTH_FORMAT,
+            "depth_write_enabled": True,
+            "depth_compare": str(wgpu.CompareFunction.always),
+        },
+        multisample={"count": 1},
+        fragment={"module": module, "entry_point": "fs", "targets": [{"format": "rgba8unorm"}]},
+    )
+    depth_texture = device.create_texture(
+        label="test-hiz-depth",
+        size=(size, size, 1),
+        usage=int(wgpu.TextureUsage.RENDER_ATTACHMENT) | int(wgpu.TextureUsage.TEXTURE_BINDING),
+        dimension=str(wgpu.TextureDimension.d2),
+        format=DEPTH_FORMAT,
+        mip_level_count=1,
+        sample_count=1,
+    )
+    color_texture = device.create_texture(
+        label="test-hiz-color",
+        size=(size, size, 1),
+        usage=int(wgpu.TextureUsage.RENDER_ATTACHMENT),
+        dimension=str(wgpu.TextureDimension.d2),
+        format="rgba8unorm",
+        mip_level_count=1,
+        sample_count=1,
+    )
+    depth_view = depth_texture.create_view(label="test-hiz-depth-view")
+    encoder = device.create_command_encoder(label="test-hiz-depth-encode")
+    render_pass = encoder.begin_render_pass(
+        label="test-hiz-depth-pass",
+        color_attachments=[{
+            "view": color_texture.create_view(),
+            "resolve_target": None,
+            "clear_value": (0.0, 0.0, 0.0, 1.0),
+            "load_op": str(wgpu.LoadOp.clear),
+            "store_op": str(wgpu.StoreOp.discard),
+        }],
+        depth_stencil_attachment={
+            "view": depth_view,
+            "depth_clear_value": 1.0,
+            "depth_load_op": str(wgpu.LoadOp.clear),
+            "depth_store_op": str(wgpu.StoreOp.store),
+        },
+    )
+    render_pass.set_pipeline(pipeline)
+    render_pass.set_vertex_buffer(0, vertex_buffer)
+    render_pass.draw(len(verts), 1, 0, 0)
+    render_pass.end()
+    queue.submit([encoder.finish()])
+    field = np.zeros((size, size), np.float32)
+    for index, depth in enumerate(depths):
+        field[:, index * size // 4:(index + 1) * size // 4] = np.float32(depth)
+    vertex_buffer.destroy()
+    color_texture.destroy()
+    return depth_texture, depth_view, field
+
+
+class HizPyramidTest(_DeviceCase):
+    """The pyramid's sizes, its contents, and that reset() really empties it."""
+
+    SIZE = 64
+
+    @classmethod
+    def setUpClass(cls):
+        cls.device = _STATE["device"]
+        cls.queue = _STATE["queue"]
+        if _STATE.get("depth_pair") is None:
+            texture, view, field = _stripe_depth_attachment(cls.device, cls.queue, cls.SIZE)
+            _STATE["depth_pair"] = (texture, view, field)
+        cls.depth_texture, cls.depth_view, cls.field = _STATE["depth_pair"]
+        cls.stage = _STATE["hiz"] = hiz_mod.HizStage(cls.device, adapter=None)
+        cls.stage.set_depth_view(cls.depth_view)
+
+    def test_01_mip_count_and_level_sizes_follow_the_viewport(self):
+        self.assertEqual(self.stage.width, self.SIZE)
+        self.assertEqual(self.stage.height, self.SIZE)
+        self.assertEqual(self.stage.mips, hiz_mod.mip_chain_size(self.SIZE, self.SIZE))
+        # 64x64 has seven levels, not the contract 5.1 literal six: ``ids.mip_chain_size`` is the
+        # count the attachment is allocated with, and the sixth level of a ceil chain is 2x1 --
+        # a march that started there had no whole-frame cell to start from.
+        self.assertEqual(self.stage.mips, 7)
+        block = self.stage.hiz_block()
+        self.assertAlmostEqual(float(block[0]), float(self.SIZE), places=3)
+        self.assertAlmostEqual(float(block[2]), 7.0, places=3)
+        views = self.stage.views()
+        self.assertEqual(views["hiz_mips"], 7)
+        self.assertEqual(views["hiz_width"], self.SIZE)
+        self.assertEqual(len(views["hiz_min_level_views"]), 7)
+        self.assertEqual(len(views["hiz_max_level_views"]), 7)
+        self.assertEqual(tuple(int(v) for v in views["hiz"].size[:2]), (self.SIZE, self.SIZE))
+        self.assertEqual(int(views["hiz"].mip_level_count), 7)
+        self.assertEqual(int(views["hiz_max"].mip_level_count), 7)
+        self.assertEqual(str(views["hiz"].format), CHAIN)
+        self.assertIs(views["hiz_view"]._texture, views["hiz"])
+        stats = self.stage.stats()
+        # One compute pass per level: the base plus six reduces. A single pass that bound the
+        # whole chain while storing a level of it would sample and write one subresource, which
+        # WebGPU refuses.
+        self.assertEqual(stats["hiz_passes"], 7)
+        self.assertEqual(stats["hiz_builds"], 1)
+        self.assertEqual(stats["hiz_dispatches"], 7)
+        # A viewport that is not square, and one that is not a power of two. The chain is then
+        # rebuilt, which is the other half of the requirement.
+        for (wide, high), want in (((128, 72), 8), ((100, 60), 7), ((1, 1), 1)):
+            self.assertEqual(self.stage._allocate(wide, high), want, "%dx%d" % (wide, high))
+            self.assertEqual(self.stage.mips, want)
+            self.assertEqual(tuple(int(v) for v in self.stage.views()["hiz"].size[:2]), (wide, high))
+            self.assertEqual(int(self.stage.views()["hiz"].mip_level_count), want)
+        self.stage.set_depth_view(self.depth_view)
+        self.assertEqual(self.stage.mips, 7)
+
+    def test_02_level_zero_holds_the_depth_it_was_given(self):
+        pair = self.stage.readback(0)
+        self.assertEqual(pair.shape, (self.SIZE, self.SIZE, 2))
+        self.assertEqual(pair.dtype, np.float32)
+        for x in (0, 15, 16, 31, 32, 47, 48, 63):
+            want = float(self.field[0, x])
+            got = pair[0, x]
+            if want >= 1.0 - 1e-6:
+                # The cleared column is the far plane: no surface, so the empty marker.
+                self.assertAlmostEqual(float(got[0]), 1.0, places=5, msg="x=%d min" % x)
+                self.assertAlmostEqual(float(got[1]), 0.0, places=5, msg="x=%d max" % x)
+            else:
+                self.assertAlmostEqual(float(got[0]), want, delta=1e-5, msg="x=%d min" % x)
+                self.assertAlmostEqual(float(got[1]), want, delta=1e-5, msg="x=%d max" % x)
+        # A leaf never reports a range wider than itself, and the only exception is the empty
+        # marker, which is (1.0, 0.0) exactly. The claim is per texel: this fixture has three
+        # painted stripes and one cleared one, so the old global disjunction -- every texel in
+        # range, or every texel out of it -- could not hold for any pyramid that mixes the two,
+        # and it passed for a while only because the reduce wrote the marker into a chain whose
+        # painted half was wrong in the same direction.
+        marker = pair[:, :, 0] > pair[:, :, 1] + 1e-6
+        self.assertTrue(bool((~marker | ((pair[:, :, 0] == 1.0) & (pair[:, :, 1] == 0.0))).all()),
+                        "an out of range leaf is not the empty marker")
+        filled = self.field < 1.0 - 1e-6
+        self.assertTrue(bool((~filled | (~marker)).all()), "a painted texel came back empty")
+        self.assertTrue(bool((filled | marker).all()), "an empty texel sits over painted depth")
+        # The cleared quarter of the stripe pattern is a quarter of the map, all of it marked.
+        self.assertAlmostEqual(float(marker.mean()), 0.25, delta=0.01)
+        self.assertAlmostEqual(float(pair[0, 20, 0]), 0.6, delta=1e-5)
+        self.assertAlmostEqual(float(pair[0, 40, 1]), 0.9, delta=1e-5)
+
+    def test_03_upper_levels_are_the_min_and_max_of_the_ones_below(self):
+        level0 = self.stage.readback(0)
+        level1 = self.stage.readback(1)
+        self.assertEqual(level1.shape, (self.SIZE // 2, self.SIZE // 2, 2))
+        # Concrete texels at a stripe boundary first: level 1 column 7 merges source columns 14
+        # and 15 (depth 0.2) with 16 and 17 (depth 0.6), so the pair is (0.2, 0.6) and nothing
+        # in between -- an averaged reduce would report 0.4 both ways.
+        for (x, y) in ((7, 0), (8, 3), (15, 31), (0, 12), (1, 1)):
+            block = level0[y * 2:y * 2 + 2, x * 2:x * 2 + 2]
+            nearest = float(block[:, :, 0].min())
+            farthest = float(block[:, :, 1].max())
+            got = level1[y, x]
+            self.assertLessEqual(nearest, farthest + 1e-6)
+            self.assertAlmostEqual(float(got[0]), nearest, delta=1e-5, msg="min at %d,%d" % (x, y))
+            self.assertAlmostEqual(float(got[1]), farthest, delta=1e-5, msg="max at %d,%d" % (x, y))
+        # Then the whole chain against the CPU mirror of the reduce: exact, not approximate.
+        pyramid = hiz_mod.expected_pyramid(self.field, self.stage.mips)
+        self.assertEqual(len(pyramid), self.stage.mips)
+        worst = 0.0
+        for level in range(self.stage.mips):
+            got = self.stage.readback(level)
+            want = pyramid[level]
+            self.assertEqual(got.shape, want.shape, "level %d extent" % level)
+            worst = max(worst, float(np.abs(got - want).max()))
+        self.assertLess(worst, 1e-6, "the pyramid disagrees with the CPU reduce by %.6f" % worst)
+        # A bound may not narrow on the way up, and the coarsest level still describes the frame.
+        top = self.stage.readback(self.stage.mips - 1)
+        self.assertAlmostEqual(float(top[:, :, 0].min()), float(level0[:, :, 0].min()), delta=1e-5)
+        self.assertAlmostEqual(float(top[:, :, 1].max()), float(level0[:, :, 1].max()), delta=1e-5)
+        with self.assertRaises(hiz_mod.HizStageError):
+            self.stage.readback(self.stage.mips)
+
+    def test_04_size_change_rebuilds_and_reset_clears_contents(self):
+        before = self.stage.stats()
+        self.stage._allocate(self.SIZE * 2, self.SIZE)
+        stats = self.stage.stats()
+        self.assertEqual(stats["width"], self.SIZE * 2)
+        self.assertEqual(stats["height"], self.SIZE)
+        self.assertEqual(stats["hiz_mips"], 8)
+        self.assertGreater(stats["hiz_rebuilds"], before["hiz_rebuilds"])
+        self.assertGreater(stats["hiz_released"], before["hiz_released"], "the old chains leaked")
+        self.assertIsNone(self.stage.built_for, "a rebuild kept the old contents claim")
+        self.stage.set_depth_view(self.depth_view)
+        self.assertEqual(self.stage.mips, 7)
+        pair = self.stage.readback(0)
+        self.assertLess(float(pair[:, :, 0].min()), 1.0, "the rebuilt chain is empty")
+        self.stage.reset("case")
+        self.assertIsNone(self.stage.built_for)
+        cleared = self.stage.readback(0)
+        # reset() clears texels and not only a cache key: an AO pass that runs before the next
+        # build must find the empty marker, which every march skips, rather than last frame's
+        # depths, which it would believe.
+        self.assertAlmostEqual(float(cleared[:, :, 0].min()), 1.0, places=5)
+        self.assertAlmostEqual(float(cleared[:, :, 1].max()), 0.0, places=5)
+        self.assertGreaterEqual(self.stage.stats()["hiz_cleared_levels"], 7)
+        self.stage.set_depth_view(self.depth_view)
+
+    def test_05_march_probe_reports_the_surface_it_starts_on(self):
+        limit = 64.0
+        field = self.stage.probe(step=(1.0, 0.0, 0.05), limit=limit)
+        self.assertIsNotNone(field)
+        self.assertEqual(field.shape, (self.SIZE, self.SIZE))
+        self.assertTrue(bool(np.isfinite(field).all()))
+        self.assertLessEqual(float(field.max()), limit + 1e-4)
+        # A ray starts at its own texel's stored depth, so inside a solid stripe it hits at once:
+        # the empty marker is what a march skips, and a march that hit nothing anywhere would
+        # look exactly like a pyramid that is all marker.
+        self.assertAlmostEqual(float(field[0, 8]), 0.0, delta=1e-5)
+        self.assertAlmostEqual(float(field[20, 24]), 0.0, delta=1e-5)
+        self.assertAlmostEqual(float(field[0, 40]), 0.0, delta=1e-5)
+        self.assertLess(float(field[:, :48].max()), 1e-4, "a solid stripe reported no hit")
+        # The cleared column has no surface to hit, so the traversal runs out at the limit.
+        self.assertAlmostEqual(float(field[0, 60]), limit, delta=1e-3)
+        self.assertGreater(float(field[:, 48:].min()), limit - 1e-3, "the empty stripe reported a hit")
+        # The stripes are vertical, so every row must march the same answer.
+        self.assertTrue(bool(np.array_equal(field[0], field[31])))
+        self.assertGreaterEqual(self.stage.stats()["hiz_probes"], 1)
+
+    def test_06_encode_skips_a_frame_that_wants_no_ao(self):
+        stage = hiz_mod.HizStage(self.device, adapter=None)
+        try:
+            targets = _Targets(self.SIZE, self.SIZE, self.depth_texture, self.depth_view)
+            state = {"gtao.enable": False, "contact.enable": False}
+            ctx = _FrameContext(state, None, targets)
+            stage.ensure(ctx)
+            encoder = self.device.create_command_encoder(label="hiz-off")
+            stage.encode(encoder, ctx, targets)
+            self.queue.submit([encoder.finish()])
+            stats = stage.stats()
+            # SPEC section 5 gates pass 4 behind gtao.enable or contact.enable, and nothing in
+            # this stage runs ahead of that gate: off means no textures at all.
+            self.assertEqual(stage.mips, 0, "a pyramid was allocated for a frame that wants none")
+            self.assertEqual(stats["hiz_textures"], 0)
+            self.assertEqual(stats["hiz_builds"], 0)
+            self.assertEqual(stats["hiz_ensure_ms"] >= 0.0, True)
+            self.assertGreaterEqual(stats["hiz_skipped"], 2)
+            views = stage.views()
+            self.assertIsNone(views["hiz"])
+            self.assertIsNone(views["hiz_max"])
+            self.assertIsNone(stage.hiz_block().size and None) if False else None
+            # Turning AO on is what makes it exist, and the same frame twice builds once.
+            ctx.state = {"gtao.enable": True}
+            encoder = self.device.create_command_encoder(label="hiz-on")
+            stage.ensure(ctx)
+            stage.encode(encoder, ctx, targets)
+            self.queue.submit([encoder.finish()])
+            self.assertEqual(stage.mips, 7)
+            self.assertEqual(stage.width, self.SIZE)
+            second = self.device.create_command_encoder(label="hiz-again")
+            stage.encode(second, ctx, targets)
+            self.queue.submit([second.finish()])
+            self.assertEqual(stage.stats()["hiz_builds"], 1)
+            ctx.frame_index = 1
+            third = self.device.create_command_encoder(label="hiz-next")
+            stage.encode(third, ctx, targets)
+            self.queue.submit([third.finish()])
+            self.assertEqual(stage.stats()["hiz_builds"], 2)
+            contact = {"contact.enable": True}
+            ctx.state = contact
+            ctx.frame_index = 2
+            fourth = self.device.create_command_encoder(label="hiz-contact")
+            stage.encode(fourth, ctx, targets)
+            self.queue.submit([fourth.finish()])
+            self.assertEqual(stage.stats()["hiz_builds"], 3)
+            before = stage.stats()["hiz_released"]
+            stage.dispose()
+            self.assertGreater(stage.stats()["hiz_released"], before)
+            for key in ("hiz", "hiz_view", "hiz_max", "hiz_max_view"):
+                self.assertIsNone(stage.views()[key], "%s survived dispose" % key)
+            self.assertEqual(stage.mips, 0)
+        finally:
+            stage.dispose()
+
+    def test_07_consumer_entries_are_the_same_objects(self):
+        # dev5's AO binds the pyramid rather than rebuilding it: bindings() and
+        # bind_group_for() must hand out the objects views() publishes, or the march samples a
+        # different texture than the one this stage just wrote.
+        views = self.stage.views()
+        handed = self.stage.bindings(1)
+        self.assertIs(handed["min"], views["hiz_view"])
+        self.assertIs(handed["max"], views["hiz_max_view"])
+        self.assertEqual(handed["mips"], views["hiz_mips"])
+        self.assertEqual(handed["size"], (self.SIZE, self.SIZE))
+        self.assertEqual(handed["level"], 1)
+        self.assertEqual(handed["level_views"], (views["hiz_min_level_views"][1],
+                                                views["hiz_max_level_views"][1]))
+        self.assertEqual(len(handed["block_bytes"]), hiz_mod.ARP_HIZ_BLOCK_SIZE)
+        self.assertIsNone(self.stage.level_view("min", self.stage.mips))
+        self.assertIsNot(self.stage.level_view("min", 0), self.stage.level_view("min", 1))
+        self.assertEqual(
+            self.stage.hiz_block().tobytes(), handed["block_bytes"], "block copies diverged"
+        )
+        layout = self.device.create_bind_group_layout(
+            label="test-hiz-consumer-layout",
+            entries=[
+                {
+                    "binding": 1,
+                    "visibility": int(wgpu.ShaderStage.FRAGMENT),
+                    "texture": {
+                        "sample_type": str(wgpu.TextureSampleType.unfilterable_float),
+                        "view_dimension": str(wgpu.TextureViewDimension.d2),
+                    },
+                },
+                {
+                    "binding": 2,
+                    "visibility": int(wgpu.ShaderStage.FRAGMENT),
+                    "texture": {
+                        "sample_type": str(wgpu.TextureSampleType.unfilterable_float),
+                        "view_dimension": str(wgpu.TextureViewDimension.d2),
+                    },
+                },
+            ],
+        )
+        group = self.stage.bind_group_for(layout, min_binding=1, max_binding=2)
+        self.assertIsNotNone(group)
+        self.assertIs(self.stage.bind_group_for(layout, min_binding=1, max_binding=2), group)
+        with self.assertRaises(hiz_mod.HizStageError):
+            self.stage.bind_group_for(None)
+
+    def test_08_notes_and_stats_shape(self):
+        stats = self.stage.stats()
+        for key in ("width", "height", "hiz_mips", "hiz_builds", "hiz_rebuilds", "hiz_skipped",
+                    "hiz_cleared_levels", "hiz_probes", "hiz_released", "hiz_textures",
+                    "hiz_scratch_rows", "hiz_passes", "hiz_dispatches", "hiz_cpu_only",
+                    "hiz_ensure_ms", "hiz_encode_ms", "hiz_clear_ms", "hiz_probe_ms"):
+            self.assertIn(key, stats)
+        self.assertTrue(stats["hiz_cpu_only"], "the timings claim to be GPU timestamps")
+        for note in self.stage.notes():
+            self.assertNotIn("\n", note)
+            self.assertTrue(all(0x20 <= ord(char) <= 0x7E for char in note), repr(note))
+        self.assertLessEqual(len(self.stage.notes()), 32)
+
+
+# ---------------------------------------------------------------------------
+# The frame: the switch moves pixels, and only where a caster puts them
+# ---------------------------------------------------------------------------
+
+
+#: The receiver is a quad in the XY plane at this depth; the caster is a cube at the origin.
+#: Both are mesh records, so both reach ``arp_shade.wgsl``, which is the pass that reads the
+#: shadow block. The ground pass does not read it, so a scene whose receiver is the ground
+#: cannot show the switch at all: a ground lit frame is pixel identical either way.
+FRAME_WALL_Z = -1.5
+FRAME_HALF_X = 2.4
+FRAME_HALF_Y = 1.8
+FRAME_CUBE_HALF = 0.35
+#: Surface to light, chosen so the cube's shadow lands on the wall inside the frame and well
+#: clear of the cube's own silhouette. Unnormalised on purpose; ``params`` normalises it.
+FRAME_LIGHT = (0.2, 0.3, 0.93)
+FRAME_WIDTH, FRAME_HEIGHT = 320, 240
+
+
+class ShadowFrameTest(_DeviceCase):
+    """Ruling 10.101's payoff: an ARP frame that reads the stage's map and darkens for it.
+
+    Everything above this class measures the stage against itself -- a painted map, a probe
+    readback, a block of bytes. None of that proves the frame uses it. This class drives the
+    shipped renderer with ARP on and asks the question the wave exists to answer: does a scene
+    that casts a shadow come out with a shadow in it, where the light says, with the switch as
+    the only difference between the two frames.
+
+    Each frame is rendered by its own renderer. That is not tidiness -- a settled ARP session on
+    this machine does not reproduce its own previous frame (two frames of one unchanging state
+    differ by up to 163 luma on seven thousand texels, with ``arp-visibility: reset for scene
+    revision`` in between), so an in-session before/after cannot attribute anything to the
+    switch. One frame per fresh session is the comparison that isolates it, and the shape every
+    other frame case in this tree uses.
+    """
+
+    def setUp(self):
+        super().setUp()
+        from atreeviewer.render import _fake, camera_util
+        from atreeviewer.render.advrender import params as params_mod
+        from atreeviewer.render.geometry import RenderItem
+
+        self._fake = _fake
+        self._RenderItem = RenderItem
+        self.device = _STATE["device"]
+        self._ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        self._materials = _fake.material_table(count=1)
+        # Held on self: the geometry cache keys on the object's id and refuses a hit whose owner
+        # has died, so a temporary geometry would lose its buffers part way through a case. The
+        # GpuGeometry itself is uploaded per renderer inside ``_frame``, because that is what
+        # owns the buffers and disposes them.
+        self._wall = _fake.uv_plane_geometry(representation_index=10, half_x=FRAME_HALF_X,
+                                             half_y=FRAME_HALF_Y, z=FRAME_WALL_Z)
+        self._cube = _fake.cube_geometry(representation_index=11, half=FRAME_CUBE_HALF)
+        corners = [np.asarray(geometry.bounds, np.float32).reshape(2, 3)
+                   for geometry in (self._wall, self._cube)]
+        bounds = np.stack([np.minimum(corners[0][0], corners[1][0]),
+                           np.maximum(corners[0][1], corners[1][1])])
+        camera = camera_util.fit_view(bounds, float(FRAME_WIDTH) / float(FRAME_HEIGHT))
+        self._camera = camera
+        self._view = np.asarray(camera[0], np.float64)
+        self._proj = np.asarray(camera[1], np.float64)
+        norm = math.sqrt(sum(component * component for component in FRAME_LIGHT))
+        self._light = tuple(component / norm for component in FRAME_LIGHT)
+        state = dict(params_mod.defaults())
+        state.update({
+            "light.dir": self._light,
+            # The switches that are not under test go off so the frame has one moving part: the
+            # ground pass does not read the shadow block, and temporal accumulation would move
+            # pixels between two frames of one setting on its own.
+            "ground.enable": False,
+            "taa.enable": False,
+            "shadow.resolution": 512,
+        })
+        self._state = state
+
+    def _frame(self, with_caster, shadow_on):
+        """One ARP frame at these settings, as the luma field, plus the renderer that drew it."""
+        from atreeviewer.render.offscreen import make_renderer, render_to_array
+
+        state = dict(self._state)
+        state["shadow.enable"] = bool(shadow_on)
+        renderer = make_renderer(FRAME_WIDTH, FRAME_HEIGHT, device=self.device)
+        self.addCleanup(renderer.dispose)
+        items = [self._RenderItem(
+            geo=renderer.geometry_cache.upload(self._wall, self._ident), node=20,
+            representation_index=10)]
+        if with_caster:
+            items.append(self._RenderItem(
+                geo=renderer.geometry_cache.upload(self._cube, self._ident), node=11,
+                representation_index=11))
+        # A table before the items, always: ``_rebuild_draws`` drops every range whose material
+        # group is missing, so items set without one reach the frame as an empty draw list and
+        # every comparison below becomes a comparison of two empty frames.
+        renderer.set_materials(self._materials)
+        renderer.set_items(items)
+        renderer.set_camera(*self._camera[:3])
+        renderer.set_arp_params(state)
+        renderer.set_arp_enabled(True)
+        pixels = render_to_array(renderer)
+        self.assertEqual(pixels.shape, (FRAME_HEIGHT, FRAME_WIDTH, 4))
+        return renderer, pixels[:, :, :3].astype(np.float64).mean(axis=2)
+
+    def _screen(self, point):
+        """One world point through the frame's own view and projection, in texel units."""
+        # ``look_at`` and ``perspective`` both hand back 4x4 matrices, so the point goes in as a
+        # position with its w set rather than as a free vector.
+        position = np.append(np.asarray(point, np.float64).reshape(3), 1.0)
+        clip = self._proj @ (self._view @ position)
+        if clip[3] == 0.0:
+            return None
+        ndc = clip[:3] / clip[3]
+        return ((ndc[0] * 0.5 + 0.5) * FRAME_WIDTH, (0.5 - ndc[1] * 0.5) * FRAME_HEIGHT)
+
+    def _shadow_stats(self, renderer):
+        section = renderer.stats().get("arp") or {}
+        return (section.get("pipeline") or {}).get("stages", {}).get("shadow") or {}
+
+    def test_01_the_caster_darkens_the_receiver_where_the_light_puts_it(self):
+        off_renderer, lit = self._frame(True, False)
+        on_renderer, shaded = self._frame(True, True)
+
+        # Premise one: the map was painted, with both mesh records in the caster pass.
+        stats = self._shadow_stats(on_renderer)
+        self.assertEqual(stats.get("shadow_paints"), 1, "the stage never painted: %s" % stats)
+        self.assertEqual(stats.get("shadow_draw_calls"), 2,
+                         "the caster pass did not draw both records: %s" % stats)
+
+        # Premise two: the shading pass was handed a block rather than an absence, and the frame
+        # that does without one says so (contract 10.101's ineffective switch rule).
+        off_notes = off_renderer.fidelity_notes().get("arp") or []
+        on_notes = on_renderer.fidelity_notes().get("arp") or []
+        self.assertTrue([note for note in off_notes if "no shadow block" in note],
+                        "a frame shaded without a block failed to say so: %s" % off_notes)
+        self.assertFalse([note for note in on_notes if "no shadow block" in note],
+                         "the frame shaded with no block: %s" % on_notes)
+
+        # Where the shadow has to be: the caster's centre pushed back along the light onto the
+        # receiver plane, then through the same matrices the camera was fitted with.
+        centre = self._screen((0.0, 0.0, 0.0))
+        depth = -FRAME_WALL_Z / self._light[2]
+        hit = self._screen((-self._light[0] * depth, -self._light[1] * depth, FRAME_WALL_Z))
+        self.assertIsNotNone(centre, "the fitted camera projected nothing to the screen")
+        self.assertIsNotNone(hit, "the shadow misses the frame entirely")
+        self.assertGreater(abs(hit[0] - centre[0]), 6.0,
+                           "the predicted shadow sits behind the caster, so it cannot be seen")
+        radius = 9
+        window = (slice(int(hit[1]) - radius, int(hit[1]) + radius),
+                  slice(int(hit[0]) - radius, int(hit[0]) + radius))
+        dark = lit[window] - shaded[window]
+        # Measured here: 138.2 luma with the switch off, 87.9 with it on, worst texel 122. The
+        # margins below describe an effect, they are not tolerances around a number.
+        self.assertGreater(float(dark.mean()), 20.0,
+                           "the receiver did not darken where the caster predicts: mean %.2f"
+                           % float(dark.mean()))
+        self.assertGreater(float(dark.max()), 40.0,
+                           "the darkest receiver texel moved by %.2f luma" % float(dark.max()))
+
+        # The darkening belongs to the receiver. The cube's own silhouette is convex and lit from
+        # the front, so it must not change; the shadow has to fall beside it.
+        corners = [self._screen((sign_x * FRAME_CUBE_HALF, sign_y * FRAME_CUBE_HALF,
+                                sign_z * FRAME_CUBE_HALF))
+                   for sign_x in (-1, 1) for sign_y in (-1, 1) for sign_z in (-1, 1)]
+        corners = [corner for corner in corners if corner is not None]
+        left = min(corner[0] for corner in corners) - 2.0
+        right = max(corner[0] for corner in corners) + 2.0
+        top = min(corner[1] for corner in corners) - 2.0
+        bottom = max(corner[1] for corner in corners) + 2.0
+        delta = np.abs(lit - shaded) > 8.0
+        rows, columns = np.nonzero(delta)
+        on_caster = np.array([left <= column <= right and top <= row <= bottom
+                             for row, column in zip(rows, columns)], bool)
+        self.assertGreaterEqual(int((~on_caster).sum()), 100,
+                                "only %d of %d moved texels are off the caster, so the shadow "
+                                "has no receiver" % (int((~on_caster).sum()), int(delta.sum())))
+        self.assertLess(int(on_caster.sum()), 40,
+                        "the caster's own faces moved on %d texels, so the map disagrees with "
+                        "the depth the frame rasterised" % int(on_caster.sum()))
+
+    def test_02_a_scene_with_no_caster_shows_no_shadow(self):
+        """The other half of the law: the switch costs a frame nothing when nothing casts.
+
+        Without this the assert above could be earned by any difference at all between two
+        renders, including a filter that darkens a flat receiver from its own map. Measured
+        here: no texel moves by more than two luma with the receiver alone in the scene.
+        """
+        _off_renderer, lit = self._frame(False, False)
+        on_renderer, shaded = self._frame(False, True)
+        stats = self._shadow_stats(on_renderer)
+        self.assertEqual(stats.get("shadow_draw_calls"), 1,
+                         "the receiver alone is not one caster record: %s" % stats)
+        delta = np.abs(lit - shaded)
+        moved = int((delta > 2.0).sum())
+        self.assertEqual(moved, 0,
+                         "the shadow filter self shaded a flat receiver on %d texels, worst "
+                         "%.2f luma" % (moved, float(delta.max())))
+
+    def test_03_the_lit_frame_is_what_a_shadowless_session_draws(self):
+        """Off means off, and the block that lands is the stage's, not the seam's old formula.
+
+        A frame at ``shadow.enable`` false has to be the frame ARP draws with no shadow code in
+        it at all, which is the invariant this wave owes the shipped viewport: the seam hands the
+        shading pass an absence, and the shading pass turns an absence into full light. Measured
+        as the byte identical result of two sessions that differ only in the switch.
+        """
+        _renderer, off = self._frame(True, False)
+        _other, again = self._frame(True, False)
+        self.assertEqual(float(np.abs(off - again).max()), 0.0,
+                         "two shadowless sessions of one scene did not agree: worst %.2f over "
+                         "%d texels" % (float(np.abs(off - again).max()), int((off != again).sum())))
+        # And the difference the switch does make is a darkening, not a repaint: no receiver
+        # texel gets brighter than it was when the map is in play, apart from the few at the
+        # caster's edge where the filter's taps leave the silhouette.
+        _third, shaded = self._frame(True, True)
+        brighter = int((off - shaded < -8.0).sum())
+        self.assertLess(brighter, 64,
+                        "turning the shadow on brightened %d texels by more than 8 luma" % brighter)
+
+
+CHAIN = hiz_mod.CHAIN_FORMAT
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -110,7 +110,19 @@ from atreeviewer.core.model import HierarchyIndex, HierarchyProjection  # noqa: 
 #: describe key and no wgpu label joined the count: the freeze takes whitespace-bearing literals,
 #: so a key name is not outward copy here. The owner's exemption for a feature that cannot ship
 #: without new copy is recorded at docs/CONTRACT.md 10.98, in the form 10.96 set.
-FROZEN_FINGERPRINT = "d57c1aa8bc4f4329"
+#:
+#: Re-frozen again for the ARP shadow and hi-z stages, which is the case 10.98 reserves for a
+#: feature that cannot ship without new copy: 61 sentences joined and 6 left, so 2017 strings in
+#: 49 files (82 915 -> 85 334 characters). What joined is the two modules' refusal copy -- 31 in
+#: ``advrender/shadow.py`` and 30 in ``advrender/hiz.py``, since a stage that cannot pack a
+#: volume, load a shader or place a tap has to say which. What left is the seam's own light
+#: volume builder (``light target``, ``light extent``, ``light near``, ``light far`` and their
+#: two value refusals, all in ``advrender/ids.py``): the stage owns that space now, and freezing
+#: the copy of a door nobody opens would keep it looking opened. Note that the pair committed
+#: before this one already disagreed -- the baseline recorded 269c8ac97281b295 against the
+#: constant below -- so this pin was red at 9344f3d on its own terms, and the regeneration
+#: settles that as well as the drift this wave added.
+FROZEN_FINGERPRINT = "80e58d137686a4c0"
 
 #: The label byte bound measured over every label of the four shipped bakes in round 6 and
 #: re-measured by round 7's probe (retired with that forensic record). It is a property of those

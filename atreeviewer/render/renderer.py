@@ -151,12 +151,17 @@ ARP_LIGHT_KWARGS: Dict[str, str] = {
 
 #: Every ``advrender`` member the seam needs before it will call a pipeline, in the form
 #: ``module attribute``. A missing entry is reported by name, which is the difference
-#: between "ARP is off" and "ARP was asked for and this is what is not there yet".
+#: between "ARP is off" and "ARP was asked for and this is what is not there yet". The
+#: shadow block is absent from this list on purpose: the seam packs the camera, the params
+#: and the Hi-Z shape, and hands ``ArpShadow`` over from the registered stage, so a member
+#: the seam no longer touches would be a gate on somebody else's contract. A missing
+#: ``shadow.py`` costs the shadow slot its registration and a named reason
+#: (``advrender/stages.py``), never the whole side path.
 ARP_REQUIRED_MEMBERS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("pipeline", ("AdvRenderPipeline",)),
     ("context", ("ArpFrameContext",)),
-    ("abi", ("pack_camera", "pack_params", "pack_shadow", "pack_hiz")),
-    ("ids", ("ortho_light_view_proj", "jitter_sequence", "mip_chain_size")),
+    ("abi", ("pack_camera", "pack_params", "pack_hiz")),
+    ("ids", ("jitter_sequence", "mip_chain_size")),
     ("sources", ("build", "build_arp_draws")),
     ("params", ("defaults", "normalize")),
 )
@@ -3152,41 +3157,40 @@ class ViewerRenderer:
             # flag and would be restaged byte for byte every frame.
             draws = builder(self._device, self._draws, self._arp_source_cache,
                             int(self._scene_revision), state)
-        extent = float(state["shadow.extent"])
-        resolution = int(state["shadow.resolution"])
         mip_count = max(1, int(ids.mip_chain_size(width, height)))
-        light_dir = tuple(state["light.dir"])
-        half = max(radius * extent, 1e-6)
-        # ``ArpShadow.bias`` is (constant, slope scale, normal bias in texels, world units per
-        # texel) -- the struct comment in arp_abi.wgsl and abi.pack_shadow's docstring say the
-        # same order. The table has no constant term, so lane 0 stays 0 and ``shadow.bias``
-        # drives the slope, which is what its own help text claims it is. ``shadow.normal_bias``
-        # is declared in scene radii while the library recovers world units by multiplying lane
-        # 2 by lane 3, so the radius goes in here and the texel size divides the span out.
-        texel_world = (2.0 * half) / float(resolution)
-        normal_texels = float(state["shadow.normal_bias"]) * radius / texel_world
-        # ``ArpShadow`` is a claim about a map: it says where the light's depth lives. With
-        # nothing registered in the shadow slot no pass writes that depth, and an untouched
-        # depth texture reads as "closer than everything", so every receiver comes back
-        # occluded and the frame goes black with zero failing passes. The library's answer
+        # ``ArpShadow`` is a claim about a map: it says where the light's depth lives, and it
+        # says it in the light basis the map was painted with. Two Python builders of that
+        # transform were measured against each other (``cache/arp_probe/light_parity.py``) and
+        # they disagree off the depth row: the seam's old ``ids.ortho_light_view_proj`` took
+        # world Y as up with a fallback only for a near vertical light, while ``shadow.py``'s
+        # ``light_basis`` takes the axis least aligned with the light. Same volume, different
+        # roll about the light axis, so the map is written with one uv basis and read with
+        # another -- wrong occlusion, no failing pass. That is contract 10.101's failure class,
+        # so the transform has exactly one owner now: the stage. The seam publishes the bytes
+        # the stage answers with and nothing else.
+        #
+        # With nothing registered in the shadow slot no pass writes that depth, and an
+        # untouched depth texture reads as "closer than everything", so every receiver comes
+        # back occluded and the frame goes black with zero failing passes. The library's answer
         # for a transform nobody packed is full light (the ``clip.w`` guard in
         # ``arp_shadow_visibility``), and ``None`` here is what makes the shading pass pack
         # that transform; it also earns the note "frame context carries no shadow block,
-        # shaded with none" (SPEC 5 step 1, contract 10.71's "null not zero").
+        # shaded with none" (SPEC 5 step 1, contract 10.71's "null not zero"). A stage that
+        # cannot answer -- no such door, or one that has painted no volume yet -- is the same
+        # absence, and there is deliberately no fallback to the old formula.
         shadow_block = None
         stage_door = getattr(self._arp, "stage", None)
         if callable(stage_door):
             try:
-                shadow_block = None if stage_door("shadow") is None else "asked"
+                shadow_stage = stage_door("shadow")
             except Exception:  # noqa: BLE001
-                shadow_block = None
-        if shadow_block is not None:
-            shadow_block = abi.pack_shadow(
-                ids.ortho_light_view_proj(
-                    light_dir, (0.0, 0.0, 0.0), half, 0.1,
-                    max(radius * 8.0, 10.0)),
-                resolution, (radius, radius * extent),
-                (0.0, float(state["shadow.bias"]), normal_texels, texel_world))
+                shadow_stage = None
+            answer = getattr(shadow_stage, "shadow_block", None)
+            if callable(answer):
+                try:
+                    shadow_block = answer()
+                except Exception:  # noqa: BLE001
+                    shadow_block = None
         fields = {
             "camera": camera_block,
             "params": abi.pack_params(state),
