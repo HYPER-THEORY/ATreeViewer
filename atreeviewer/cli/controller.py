@@ -887,6 +887,16 @@ class HeadlessController(object):
         return self._adopt(resource, path, elapsed)
 
     @staticmethod
+    def _one_line_text(text: Any) -> str:
+        """``_one_line`` for a sentence instead of an exception.
+
+        ``_one_line`` answers an empty message with the class name, which is the right
+        fallback for a bare ``raise`` and the wrong one for a reported reason: a session
+        with nothing to say about ARP would otherwise read ``gaps: ["str"]``.
+        """
+        return " ".join(str(text).split())
+
+    @staticmethod
     def _one_line(exc: BaseException) -> str:
         text = str(exc).strip().replace("\r", " ").replace("\n", " ")
         return text if text else type(exc).__name__
@@ -2854,7 +2864,7 @@ class HeadlessController(object):
             return ""
         if not isinstance(section, dict):
             return ""
-        return self._one_line(str(section.get("reason") or ""))
+        return self._one_line_text(str(section.get("reason") or ""))
 
     def _arp_entry(self, module: Optional[Any], name: str) -> Dict[str, Any]:
         """One key's declaration as the CLI answers it: label, kind, range, default."""

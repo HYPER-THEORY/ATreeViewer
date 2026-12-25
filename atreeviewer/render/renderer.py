@@ -158,6 +158,7 @@ ARP_REQUIRED_MEMBERS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("abi", ("pack_camera", "pack_params", "pack_shadow", "pack_hiz")),
     ("ids", ("ortho_light_view_proj", "jitter_sequence", "mip_chain_size")),
     ("sources", ("build", "build_arp_draws")),
+    ("params", ("defaults", "normalize")),
 )
 
 
@@ -750,6 +751,9 @@ class ViewerRenderer:
         self._arp_convergence = 0
         #: ARP modules resolved by ``_ensure_arp`` (``{}`` until one has run).
         self._arp_modules: Dict[str, Any] = {}
+        #: ``sources.ArpSourceCache`` for the merged draw set. ARP owns this one: the
+        #: shipped ``GeometryCache`` is a different object with a different contract.
+        self._arp_source_cache: Any = None
         #: Notes about the ARP frame now in the target, the ``arp`` note lane.
         self._arp_frame_notes: List[str] = []
         #: Frames drawn by the ARP path, and the CPU milliseconds of the last one.
@@ -2979,9 +2983,26 @@ class ViewerRenderer:
             self._note("arp is unavailable: " + self._arp_error)
             return None
         self._arp_modules = modules
+        factory = getattr(modules["sources"], "ArpSourceCache", None)
+        # Without the cache every ARP frame restages its buffers from the CPU; the draw set
+        # still builds, so the factory's absence costs traffic and not correctness.
+        self._arp_source_cache = factory() if callable(factory) else None
         self._arp = pipeline
         self._arp_history_frames = 0
         return pipeline
+
+    def _release_arp_sources(self) -> None:
+        """Drop ARP's staged buffers, including on the frame that struck."""
+        cache = self._arp_source_cache
+        self._arp_source_cache = None
+        if cache is None:
+            return
+        door = getattr(cache, "dispose", None)
+        if callable(door):
+            try:
+                door()
+            except Exception:
+                pass
 
     def _arp_camera_block(self, width: int, height: int, frame: int,
                           jitter: Tuple[float, float]) -> Any:
@@ -3053,32 +3074,38 @@ class ViewerRenderer:
     def _arp_context(self, view: Any, width: int, height: int) -> Any:
         """Assemble the ``ArpFrameContext`` the pipeline reads this frame.
 
-        The field names are SPEC 6.1 verbatim. Three of them are not in that list and are
-        named here because the seam has to hand them over: ``output_view`` (the composite
-        target SPEC 7.1 requires, which the context table forgot), and ``width``/``height``
-        for a caller that sizes the frame from the request instead of from ``ArpTargets``.
-        ``context.ArpFrameContext`` is built by keyword, so a dataclass that declares the
-        documented fields in any order accepts this call; one that has not heard of the
-        three extras is retried without them and the pipeline is asked through
-        ``set_output_view`` instead, so the seam works whichever shape dev6 settled on.
+        The field names are ``context.ArpFrameContext``'s own, and the table is built by
+        keyword in one call so that a field the dataclass does not declare fails here instead
+        of turning into a frame with no extent. Three entries are not in SPEC 6.1's list and
+        are named anyway: ``color_view`` (the single sampled target this renderer owns and
+        the composite writes, which the context table documents under that name), and
+        ``width``/``height`` for a stage that sizes a pass from the request rather than from
+        ``ArpTargets``.
         """
         modules = self._arp_modules
         abi = modules["abi"]
         ids = modules["ids"]
-        state = dict(self._arp_state or {})
+        # The table is the only owner of a default. ``normalize`` fills the whole state, so a
+        # renderer driven without a controller -- an offscreen probe, a test seam -- draws the
+        # picture the panel claims as its defaults instead of a second set of literals.
+        state = modules["params"].normalize(self._arp_state or {})
         frame = int(self._frames)
-        amplitude = float(state.get("taa.jitter", 1.0) or 0.0)
+        amplitude = float(state["taa.jitter"])
         jitter = tuple(float(v) for v in ids.jitter_sequence(frame, amplitude))
         camera_block, radius, aabb = self._arp_camera_block(width, height, frame, jitter)
         draws = None
         builder = modules.get("sources_build")
         if builder is not None:
-            draws = builder(self._device, self._draws, self._cache,
-                            int(self._scene_revision))
-        extent = float(state.get("shadow.extent", 1.2) or 1.2)
-        resolution = int(state.get("shadow.resolution", 1024) or 1024)
+            # ``state`` travels with the call because ``ground.enable`` and the voxel
+            # representation live in the parameter table, not in ``_draws``, and the cache is
+            # ARP's own ``ArpSourceCache``: the shipped ``GeometryCache`` has no ``disposed``
+            # flag and would be restaged byte for byte every frame.
+            draws = builder(self._device, self._draws, self._arp_source_cache,
+                            int(self._scene_revision), state)
+        extent = float(state["shadow.extent"])
+        resolution = int(state["shadow.resolution"])
         mip_count = max(1, int(ids.mip_chain_size(width, height)))
-        light_dir = tuple(state.get("light.dir") or (0.466, 0.744, 0.478))
+        light_dir = tuple(state["light.dir"])
         fields = {
             "camera": camera_block,
             "params": abi.pack_params(state),
@@ -3087,10 +3114,10 @@ class ViewerRenderer:
                     light_dir, (0.0, 0.0, 0.0), max(radius * extent, 1e-6), 0.1,
                     max(radius * 8.0, 10.0)),
                 resolution, (radius, radius * extent),
-                (float(state.get("shadow.bias", 0.0) or 0.0),
-                 float(state.get("shadow.normal_bias", 0.0) or 0.0),
-                 float(state.get("shadow.radius", 0.0) or 0.0),
-                 float(state.get("shadow.samples", 0) or 0))),
+                (float(state["shadow.bias"]),
+                 float(state["shadow.normal_bias"]),
+                 float(state["shadow.radius"]),
+                 int(state["shadow.samples"]))),
             "hiz": abi.pack_hiz(int(width), int(height), mip_count),
             "state": state,
             "draws": draws,
@@ -3102,30 +3129,11 @@ class ViewerRenderer:
             "scene_radius": radius,
             "srgb_target": int(self._srgb_target),
             "target_format": str(self._sample_format),
-            "output_view": view,
+            "color_view": view,
             "width": int(width),
             "height": int(height),
         }
-        try:
-            return modules["context"].ArpFrameContext(**fields)
-        except TypeError as exc:
-            text = sanitize(str(exc))
-            if "output_view" not in text and "width" not in text and "height" not in text:
-                raise
-            # The documented field set only: the target goes over by its own door.
-            context = modules["context"].ArpFrameContext(
-                **{key: value for key, value in fields.items()
-                   if key not in ("output_view", "width", "height")})
-            setter = getattr(self._arp, "set_output_view", None)
-            if callable(setter):
-                setter(view, int(width), int(height))
-            else:
-                self._arp_frame_notes.append(
-                    "the arp pipeline was given no output attachment (context carries no "
-                    "output_view and AdvRenderPipeline has no set_output_view), so the "
-                    "composite has nowhere to write"
-                )
-            return context
+        return modules["context"].ArpFrameContext(**fields)
 
     def _arp_frame_notes_for(self) -> List[str]:
         """What this ARP frame must disclose: inert switches first, then the stages.
@@ -3198,11 +3206,12 @@ class ViewerRenderer:
             # re-enters, finds no pipeline and draws the frame the shipped way.
             self._arp = None
             self._arp_modules = {}
+            self._release_arp_sources()
             self._arp_failed = True
             self._arp_error = "arp frame failed (%s)" % detail
             self._note("arp is unavailable: " + self._arp_error)
             return self._render(view, width, height)
-        stage_stats = self._arp_stage_stats()
+        pipeline_stats = self._arp_pipeline_stats()
         self._arp_frame_notes = self._arp_frame_notes_for()
         self._arp_frames += 1
         self._arp_history_frames += 1
@@ -3219,7 +3228,7 @@ class ViewerRenderer:
             "last_frame_ms": round(float(self._last_frame_ms), 3),
             "last_submit_ms": round(float(self._last_submit_ms), 3),
             "last_encode_ms": round(float(self._arp_encode_ms), 3),
-            "stages": stage_stats,
+            "pipeline": pipeline_stats,
             "notes": list(self._arp_frame_notes),
         }
         self._arp_convergence = self._arp_convergence_after()
@@ -3240,25 +3249,28 @@ class ViewerRenderer:
                 0, int(self._arp_convergence_target) - int(self._arp_history_frames)))
         return needed
 
-    def _arp_stage_stats(self) -> Dict[str, Any]:
-        """Per stage ``stats()`` merged under one key, absent stages skipped.
+    def _arp_pipeline_stats(self) -> Dict[str, Any]:
+        """The pipeline's own report of the frame that just ran.
 
-        Every timing in here is a CPU side number: this repository has no timestamp query
-        wrapper, so a "pass time" is the wall clock around the encode call and says so.
+        ``arp_stats`` is the shipped door and holds the per pass truth SPEC 10 asks for: which
+        slots are registered, which were in this frame's route, how often each encoded, how
+        often it was skipped and the one ASCII line saying why, plus the CPU milliseconds of
+        each. ``stage_stats`` and ``stats`` are the narrower names, kept as fallbacks so an
+        owner that reports only per stage still reaches ``stats()``. Every timing in here is a
+        CPU side number: this repository has no timestamp query wrapper, so a "pass time" is
+        the wall clock around the encode call and says so.
         """
-        report: Dict[str, Any] = {}
-        door = getattr(self._arp, "stats", None)
-        if callable(door):
+        for name in ("arp_stats", "stage_stats", "stats"):
+            door = getattr(self._arp, name, None)
+            if not callable(door):
+                continue
             try:
                 value = door()
-                if isinstance(value, dict):
-                    report.update({str(key): item
-                                   for key, item in value.items()})
             except Exception as exc:
-                report["error"] = "arp pipeline stats failed (%s)" % sanitize(str(exc))
-        else:
-            report["reported"] = False
-        return report
+                return {"error": "arp pipeline stats failed (%s)" % sanitize(str(exc))}
+            if isinstance(value, dict):
+                return {str(key): item for key, item in value.items()}
+        return {"reported": False}
 
     def _arp_section(self) -> Dict[str, Any]:
         """``stats()["arp"]`` in the MSAA three field style: asked, actual, why.
@@ -3290,7 +3302,9 @@ class ViewerRenderer:
             "timing": "cpu",
         }
         if self._arp_report:
-            section["stages"] = self._arp_report.get("stages")
+            # One key for the whole pipeline report: ``passes[name]`` is where a switch that
+            # did nothing says why, and nothing else in this block can answer that question.
+            section["pipeline"] = self._arp_report.get("pipeline")
         return section
 
     def _arp_changed_view(self) -> Dict[str, Any]:
@@ -3318,6 +3332,7 @@ class ViewerRenderer:
         pipeline = self._arp
         self._arp = None
         self._arp_modules = {}
+        self._release_arp_sources()
         if pipeline is None:
             return
         door = getattr(pipeline, "dispose", None)
