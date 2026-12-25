@@ -2571,6 +2571,8 @@ class RenderChannelTest(unittest.TestCase):
                 # shipped set, which is why this exact-match list grows with them; nothing
                 # shipped loads them.
                 "arp_ground.wgsl",
+                "arp_lib_hiz.wgsl",
+                "arp_lib_shadow.wgsl",
                 "arp_mesh.wgsl",
                 "arp_post.wgsl",
                 "arp_shade.wgsl",
@@ -2591,6 +2593,10 @@ class RenderChannelTest(unittest.TestCase):
                 raw.decode("ascii")
             except UnicodeDecodeError as exc:
                 self.fail("%s is not pure ASCII at byte %d" % (name, exc.start))
+            if name.startswith("arp_lib_"):
+                # A library is included, never bound: it takes every resource as an argument
+                # and declaring a binding for it would collide with the pass that includes it.
+                continue
             self.assertIn(b"@", raw, "%s declares no bindings" % name)
         # The overlay shader is the newest member of the set, and debug_overlay.py
         # builds its pipelines against this exact text: both vertex and both fragment
