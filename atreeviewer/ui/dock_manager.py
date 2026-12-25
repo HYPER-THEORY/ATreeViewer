@@ -36,14 +36,18 @@ _TITLEBAR_EVENTS = (QEvent.Polish, QEvent.Show, QEvent.StyleChange)
 LAYOUT_MODES: Sequence[str] = ("tabs", "split_h", "split_v", "grid")
 
 #: Where each kind of tab starts out (ruling 10.42).  The viewport is the thing being looked
-#: at, so it owns the left half; the outliner and the material editor are read while looking at
-#: it, so they share the right half as one tabbed group.  Before this, every kind defaulted to
-#: the left area and ``tabs`` collapsed all three into a single group, which is why a fresh
-#: load showed a tree with no frame or a frame with no tree, never both.
+#: at, so it owns the left half; the outliner, the material editor and the advanced render panel
+#: are read while looking at it, so they share the right half as one tabbed group.  Before this,
+#: every kind defaulted to the left area and ``tabs`` collapsed all three into a single group,
+#: which is why a fresh load showed a tree with no frame or a frame with no tree, never both.
 DEFAULT_AREAS: Dict[str, Qt.DockWidgetArea] = {
     "viewport": Qt.LeftDockWidgetArea,
     "hierarchy": Qt.RightDockWidgetArea,
     "material": Qt.RightDockWidgetArea,
+    # Listed even though the window builds this panel on demand: an unlisted kind falls back to
+    # the left area and lands on top of the viewport, which is the wrong half of the window for a
+    # table of shading parameters.  Being in the table says where it goes, not that it exists.
+    "advanced_render": Qt.RightDockWidgetArea,
 }
 
 
@@ -51,7 +55,7 @@ def default_area(tab_id: str) -> Qt.DockWidgetArea:
     """The starting dock area for a panel id, whose prefix is its kind.
 
     An id this table does not know joins the viewport on the left: the kinds in
-    :data:`DEFAULT_AREAS` are the product's three, and anything else is a caller's own panel
+    :data:`DEFAULT_AREAS` are the product's, and anything else is a caller's own panel
     that has no opinion about where it belongs.
     """
     kind = str(tab_id or "").split(":", 1)[0]

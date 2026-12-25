@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
     QApplication, QFileDialog, QMainWindow, QMessageBox, QWidget,
 )
 
+from .advanced_render import AdvancedRenderTab
 from .dock_manager import DockManager, LAYOUT_MODES, ascii_slug
 from .facade import (
     FakeController, assets_dir, async_load_pending, await_async_load,
@@ -84,10 +85,19 @@ DEFAULT_WIDTH = 1280
 DEFAULT_HEIGHT = 800
 
 #: Tab kind -> (default title, menu label).
+#:
+#: The fourth entry is the Advanced Render panel, and it is the only kind here that the
+#: window does not build.  ``hierarchy``/``viewport``/``material`` are the shipped three and are
+#: put there by :meth:`MainWindow._ensure_default_tabs`; ``advanced_render`` exists the first time
+#: its Tabs menu item is clicked and never before, because a panel that exists is a panel
+#: :class:`DockManager` writes to the dock archive and re-shows on the next launch.  The order of
+#: this mapping is the grammar: ``tests/test_static_rules.py`` pins it against
+#: ``cli/protocol.py``'s ``TABS``, which is also ordered with the new kind last.
 TAB_KINDS = {
     "hierarchy": ("Hierarchy", "Hierarchy Outliner"),
     "viewport": ("Viewport", "3D Viewport"),
     "material": ("Materials", "Material Editor"),
+    "advanced_render": ("Advanced Render", "Advanced Render"),
 }
 
 #: Milliseconds between two readiness polls of an in-flight background load.  The
@@ -154,6 +164,11 @@ class MainWindow(QMainWindow):
         self._outline: Optional[HierarchyOutlineTab] = None
         self._viewport: Optional[ViewportTab] = None
         self._materials: Optional[MaterialEditorTab] = None
+        #: The ARP panel, and the one panel of this window that starts out absent.  It is
+        #: built by :meth:`_ensure_advanced` on a Tabs menu click, not by
+        #: :meth:`_ensure_default_tabs`, so a window that never asks for it has nothing in the
+        #: dock archive for the next launch to resurrect.
+        self._advanced: Optional[AdvancedRenderTab] = None
         self._injected_renderer: Any = None
         self._injected_camera: Any = None
 
@@ -366,8 +381,12 @@ class MainWindow(QMainWindow):
         self._render_unavailable: Dict[str, str] = {}
 
         tab_menu = bar.addMenu("Tabs")
-        for kind in ("hierarchy", "viewport", "material"):
-            action = QAction(_label("new {0}".format(kind)), self)
+        # The list is written here rather than read off ``TAB_KINDS``: the dictionary also carries
+        # the kinds the window builds on its own at startup, and a menu generated from it would
+        # offer a second Hierarchy dock under a name that suggests one is missing.  Advanced Render
+        # is the one kind the menu alone can bring into being -- see ``_ensure_advanced``.
+        for kind in ("hierarchy", "viewport", "material", "advanced_render"):
+            action = QAction(_label("new {0}".format(theme.option_label(kind))), self)
             action.triggered.connect(
                 lambda _checked=False, k=kind: self.add_tab(k, TAB_KINDS[k][1]))
             tab_menu.addAction(action)
@@ -698,7 +717,7 @@ class MainWindow(QMainWindow):
         if wrapped is None or wrapped is self._controller:
             return
         self._controller = wrapped
-        for widget in (self._outline, self._viewport, self._materials):
+        for widget in (self._outline, self._viewport, self._materials, self._advanced):
             if widget is not None:
                 binder = getattr(widget, "set_controller", None)
                 if callable(binder):
@@ -761,6 +780,8 @@ class MainWindow(QMainWindow):
             return self._ensure_viewport()
         if kind == "material":
             return self._ensure_materials()
+        if kind == "advanced_render":
+            return self._ensure_advanced()
         raise ValueError(kind)
 
     def _ensure_hierarchy(self) -> HierarchyOutlineTab:
@@ -866,6 +887,73 @@ class MainWindow(QMainWindow):
         if callable(asker):
             asker()
 
+    # ---------------------------------------------------------- advanced render
+    def _ensure_advanced(self) -> AdvancedRenderTab:
+        """Build the Advanced Render panel, which nothing except this call creates.
+
+        This is the one tab kind the window refuses to mount at startup, and the reason is the
+        archive rather than the layout: :meth:`DockManager.restore` pushes a panel the persisted
+        arrangement did not cover through ``apply_layout_mode`` and then shows it, so a panel that
+        exists and is merely hidden comes back on the next launch.  Not building it is the only
+        durable "hidden by default".  The parameter values are never persisted at all -- SPEC 8
+        limits this repository's QSettings traffic to the dock layout, and the panel's own docstring
+        states the rule the tests enforce.
+
+        Calling it twice returns the same widget, so a second Tabs menu click raises the panel that
+        is already mounted instead of stacking a second one.
+        """
+        if self._advanced is not None:
+            return self._advanced
+        tab = AdvancedRenderTab(controller=self._controller)
+        tab.error.connect(self._on_arp_error)
+        # The panel never reaches for the canvas: a change the session took is announced here and
+        # the window decides what a redraw costs, exactly as it does for a material edit.
+        tab.frames_requested.connect(self._on_arp_frames_requested)
+        self._advanced = tab
+        return tab
+
+    def _on_arp_error(self, message: str) -> None:
+        """One refused ARP parameter: the row already rolled back, the bar says why."""
+        text = str(message or "").strip()
+        if text:
+            self.report_status("arp: " + text, 6000)
+
+    def _on_arp_frames_requested(self, *_args: Any) -> None:
+        """The session took a parameter, so the next viewport frame has to be drawn with it."""
+        tab = self._viewport
+        if tab is None:
+            return
+        # ``request_arp_sync`` is the door the render side owns for re-reading the parameter table
+        # before a frame (the material panel's equivalent is ``request_material_sync``); until it
+        # exists, marking the frame dirty is the honest half: the redraw happens, from whatever the
+        # renderer already holds.
+        asker = getattr(tab, "request_arp_sync", None)
+        if not callable(asker):
+            asker = getattr(tab, "mark_dirty", None)
+        if callable(asker):
+            asker()
+
+    def advanced_state(self) -> Dict[str, Any]:
+        """The Advanced Render block of :meth:`snapshot`.
+
+        ``created`` and ``dirty`` are shell facts and answer for a window whose Qt side is gone;
+        ``visible`` is a dock question, so it reads ``False`` once :meth:`dispose` has run.  The
+        distinction the shape exists for is the one SPEC 8 asks a test to make: a panel that was
+        never built and a panel that was built and hidden are both invisible, and only ``created``
+        says which.
+        """
+        tab = self._advanced
+        if tab is None:
+            return {"created": False, "visible": False, "dirty": 0, "state": {}}
+        state = tab.panel_state()
+        visible = False
+        if not self._disposed:
+            tab_id = self._tabs.get("advanced_render")
+            panel = self.docks.panel(tab_id) if tab_id is not None else None
+            visible = bool(panel.isVisibleTo(self)) if panel is not None else False
+        return {"created": True, "visible": visible,
+                "dirty": int(state.get("dirty", 0)), "state": state}
+
     def hierarchy_tab(self) -> Optional[HierarchyOutlineTab]:
         return self._outline
 
@@ -874,6 +962,14 @@ class MainWindow(QMainWindow):
 
     def material_tab(self) -> Optional[MaterialEditorTab]:
         return self._materials
+
+    def advanced_render_tab(self) -> Optional[AdvancedRenderTab]:
+        """The panel a Tabs menu click built, or ``None`` while nobody asked for it.
+
+        A reader, never a builder: :meth:`_ensure_advanced` is the only door that mounts it, so no
+        accessor, status refresh or snapshot can bring the tab into being by accident.
+        """
+        return self._advanced
 
     def outline_tab(self) -> Optional[HierarchyOutlineTab]:
         """``hierarchy_tab`` under the name that matches what the panel now is."""
@@ -1725,7 +1821,7 @@ class MainWindow(QMainWindow):
             self._load_state["elapsed_ms"] = self._load_elapsed_ms()
         self._stop_load_timer()
         self.docks.persist()
-        for widget in (self._viewport, self._materials, self._outline):
+        for widget in (self._viewport, self._materials, self._outline, self._advanced):
             self._dispose_widget(widget)
             self._release_unmounted(widget)
 
@@ -1780,7 +1876,8 @@ class MainWindow(QMainWindow):
         """
         kind = str(tab_id).split(":", 1)[0]
         cached = {"viewport": "_viewport", "hierarchy": "_outline",
-                  "material": "_materials"}.get(kind)
+                  "material": "_materials",
+                  "advanced_render": "_advanced"}.get(kind)
         if cached is not None and getattr(self, cached, None) is content:
             setattr(self, cached, None)
             self._sync_outline_actions()
@@ -1884,6 +1981,9 @@ class MainWindow(QMainWindow):
             "viewport": {},
             "outline": {},
             "render_menu": {},
+            # SPEC 8: the panel's state is part of what the window is.  Read from the shell rather
+            # than the widget tree, so a disposed window still answers the key.
+            "advanced_render": self.advanced_state(),
         }
         if out["disposed"]:
             return out

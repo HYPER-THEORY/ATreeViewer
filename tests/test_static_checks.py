@@ -237,6 +237,10 @@ class StaticCheckTest(unittest.TestCase):
         "atreeviewer/app.py": "dev3: the GUI shell, it owns QApplication lifetime and MainWindow",
         # dev3's widget layer: Qt is what these files are, not an escape from the boundary.
         "atreeviewer/ui/dock_manager.py": "dev3: dock and pane layout widgets, plus the shiboken liveness probe",
+        # dev7's Advanced Render panel.  The rows are generated from render/advrender/params.py at
+        # call time (contract 7 keeps that table Qt free), so this file is the ui half of the ARP
+        # parameter model and nothing under render may take its place.
+        "atreeviewer/ui/advanced_render.py": "dev7: the advanced render parameter panel and its rows",
         "atreeviewer/ui/hierarchy_outline.py": "dev3: the outliner model, delegate, tree and tab",
         # CONTRACT.md 10.32: the icons QSS cannot produce.  Painting a QPixmap and re-putting it on
         # the widgets that lose it (a dock title button, a combo arrow) is the file's whole job, so
@@ -251,6 +255,9 @@ class StaticCheckTest(unittest.TestCase):
         "atreeviewer/ui/viewport_tab.py": "dev3: the rendercanvas Qt widget host and its paint route",
         # The ui tests have to import a binding to drive those widgets offscreen.
         "tests/test_ui_docks.py": "dev3: drives the dock layout widgets, so it needs the binding",
+        # dev7's Advanced Render tier: same reason as the dock suite -- the rows are Qt widgets and
+        # the only way to say "the panel read the session back" is to click the real thing.
+        "tests/test_advrender_panel.py": "dev7: drives the advanced render panel's widgets offscreen",
         # dev6's launch warm-up.  The gate being tested lives in the pump of a widget, so the
         # case has to host a real tab offscreen: the binding is how it reaches that tab's
         # show/step doors, and nothing in the suite imports Qt for convenience.
