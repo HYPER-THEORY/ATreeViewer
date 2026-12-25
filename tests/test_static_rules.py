@@ -1175,6 +1175,27 @@ class OwnershipBoundaryTest(unittest.TestCase):
             "cli/protocol.py KINDS is no longer core/model.py's representation kinds",
         )
 
+    def test_the_protocol_arp_keys_equal_the_parameter_table(self):
+        """The verb's spelled-out key list and the parameter table, pinned in one order.
+
+        ``cli/protocol.py`` writes ``ARP_KEYS`` out by hand rather than importing it, because the
+        CLI has to answer ``arp`` and ``help arp`` on a machine whose render layer is missing. That
+        duplication is only honest while the two lists agree -- both comments already say the other
+        file is the owner and this is the check that makes the sentence true.
+        """
+        from atreeviewer.render.advrender import params as arp_params
+        spelled = _constant(os.path.join(CLI_DIR, "protocol.py"), "ARP_KEYS")
+        self.assertEqual(
+            tuple(spelled),
+            tuple(arp_params.ARP_PARAM_NAMES),
+            "cli/protocol.py ARP_KEYS is no longer render/advrender/params.py's declaration order",
+        )
+        self.assertEqual(
+            len(set(spelled)),
+            len(spelled),
+            "cli/protocol.py ARP_KEYS declares one of its keys twice",
+        )
+
     def test_the_cli_material_fallbacks_equal_the_owner_constants(self):
         materials = _constants(os.path.join(ROOT, "atreeviewer", "core", "materials.py"))
         fallbacks = _constant(os.path.join(CLI_DIR, "controller.py"), "_MATERIAL_FALLBACKS")
