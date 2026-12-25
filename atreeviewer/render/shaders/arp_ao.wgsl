@@ -159,6 +159,22 @@ fn arp_ao_surface(cam: ArpCamera, coord: vec2i) -> ArpAoSurface {
     return s;
 }
 
+// The texel a march position lands on, clamped to the viewport. The uv a march
+// produces is the same convention arp_ao_surface reads a coord with (uv.y = 0 is
+// the first depth row), so the inverse is a plain scale. Texel c covers the
+// screen span [c, c + 1), so a truncated uv is the containing texel.
+fn arp_ao_march_coord(cam: ArpCamera, uv: vec2<f32>) -> vec2i {
+    let size = vec2i(i32(cam.screen.x), i32(cam.screen.y));
+    return clamp(vec2i(i32(uv.x * cam.screen.x), i32(uv.y * cam.screen.y)),
+        vec2i(0, 0), size - vec2i(1, 1));
+}
+
+// The window depth at the exact texel a march position lands on. Sky reads as
+// 1.0, the same convention arp_ao_world_normal uses for a far neighbour.
+fn arp_ao_march_window(cam: ArpCamera, uv: vec2<f32>) -> f32 {
+    return textureLoad(arp_ao_depth, arp_ao_march_coord(cam, uv), 0);
+}
+
 // The mip whose footprint is at least `texels` wide, clamped to the built chain.
 fn arp_ao_level_for(texels: f32, hz: ArpHiZ) -> u32 {
     if (texels <= 1.0) {
@@ -193,9 +209,12 @@ fn arp_ao_texel_world(cam: ArpCamera, eye: f32) -> vec2<f32> {
 // for pixels with no occluder). For gtao_samples directions around a per-pixel
 // per-frame R1 rotation, the pixel's tangent plane is marched out to
 // gtao_radius * scene radius in screen space; each sample asks the pyramid for
-// the NEAREST geometry inside a footprint that grows with the march. Geometry
-// nearer than the tangent plane is an occluder; its horizon angle, decayed
-// linearly with distance and raised by gtao_scale, is the max over the slice.
+// the NEAREST geometry inside a footprint that grows with the march as a skip
+// test, then reads the exact depth of the texel it landed on. A surface that
+// pokes in front of the tangent plane at its own lateral offset is an occluder;
+// its horizon angle, decayed linearly with distance and raised by gtao_scale, is
+// the max over the slice. Measuring the offset in front of the plane at the
+// occluder's own position is what keeps a tilted surface from occluding itself.
 // The slice mean is the hemisphere estimate; gtao_power is the final exponent,
 // so the value is monotone in both knobs: a bigger radius only ever admits more
 // (and nearer-weighted) occluders, and the exponent acts on a [0,1] base. The
@@ -257,11 +276,32 @@ fn cs_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let step_texels = max(step_world / max(arp_ao_texel_world(cam, s.eye).x,
                     1.0e-6), 1.0);
                 let level = arp_ao_level_for(step_texels, arp_ao_hz);
-                let scene_eye = arp_hiz_min_depth(arp_ao_hiz, arp_ao_hz, uv, level);
-                // Empty footprint, or nothing nearer than the plane: skip.
-                if (scene_eye >= march_eye - 1.0e-3) { continue; }
-                let h = march_eye - scene_eye;
-                let lateral = length(march.xy - s.view.xy);
+                // The pyramid answers with the NEAREST depth of the footprint the
+                // march covers, which is a skip test only: on a slanted surface
+                // the nearest texel of that footprint is the near edge of the very
+                // plane the march rides on, so treating it as the occluder depth
+                // makes every tilted pixel occlude itself. The occluder depth is
+                // read at the exact texel instead.
+                let block_eye = arp_hiz_min_depth(arp_ao_hiz, arp_ao_hz, uv, level);
+                // Empty footprint, or nothing in it nearer than the plane: skip.
+                if (block_eye >= march_eye) { continue; }
+                let win = arp_ao_march_window(cam, uv);
+                if (win >= 1.0 - 1.0e-6) { continue; }   // sky: no occluder
+                let mc = arp_ao_march_coord(cam, uv);
+                let sample_view = (cam.view
+                    * vec4<f32>(arp_world_from_depth(cam, mc, win), 1.0)).xyz;
+                // The offset to the surface found at the march texel, split in the
+                // tangent plane's own basis: h is how far it pokes out of the
+                // plane, lateral is how far along the plane it sits. Measuring the
+                // horizon and the falloff in that basis is what keeps a tilted
+                // surface from occluding itself (h is 0 for a coplanar neighbour)
+                // and keeps the decay in world distance rather than in the
+                // screen-parallax distance a depth gap alone produces.
+                let dv = sample_view - s.view;
+                let h = dot(dv, s.normal_v);
+                let lateral = length(dv - h * s.normal_v);
+                let margin = 0.1 * max(arp_ao_texel_world(cam, march_eye).y, 1.0e-5);
+                if (h <= margin) { continue; }
                 let horizon = atan2(h, max(lateral, 1.0e-4)) * (2.0 / 3.14159265);
                 let decay = clamp(1.0 - lateral / radius, 0.0, 1.0);
                 let w = clamp(horizon * max(par.gtao_scale, 0.0), 0.0, 1.0) * decay;
