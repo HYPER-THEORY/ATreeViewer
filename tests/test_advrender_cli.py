@@ -23,9 +23,11 @@ so the module sits in the default tier and costs milliseconds. The byte-for-byte
 the shipped path while ARP is inert is a different question and lives in
 ``tests/test_advrender_parity.py``.
 
-One case is red on purpose:
-:meth:`ArpSessionShapeTest.test_the_availability_block_names_only_real_gaps`. Its docstring
-names the file and line at fault, what the spec asks for, and the one-line fix.
+Two of these cases were written red, against wiring that has since been fixed:
+:meth:`ArpSessionShapeTest.test_the_availability_block_names_only_real_gaps`, because a
+renderer's empty ARP reason went through the exception-shaped ``_one_line`` and came back as
+a gap named ``str``, and the ``availability`` half of ``ArpSwitchReplayTest``, which reads
+the same lane. Their docstrings say what they keep green.
 """
 
 from __future__ import annotations
@@ -643,26 +645,19 @@ class ArpSessionShapeTest(_ArpCase):
         self.assertEqual(session.arp_enabled(), lanes["arp_enabled"], lanes)
 
     def test_the_availability_block_names_only_real_gaps(self):
-        """KNOWN FAILURE -- the landed wiring invents a gap called ``str``.
+        """An empty ARP reason stays empty; it is not a gap called ``str``.
 
-        ``atreeviewer/render/renderer.py:3263`` (``_arp_section``) documents that an ARP off
-        session gets ``stats()["arp"]`` with both flags false and an *empty* reason, and
-        SPEC.md 10 accepts exactly that shape for "this lane did not run". The controller
-        turns that empty sentence into a gap: ``_arp_renderer_reason`` ends with
-        ``self._one_line(str(section.get("reason") or ""))`` (controller.py:2857), and
-        ``_one_line`` (controller.py:889) answers an empty text with ``type(exc).__name__``
-        -- the name of the argument's class, which here is ``str``. So every session whose
-        bound renderer reports statistics, which is every session that ever drew a frame,
-        is told the pipeline has a gap named "str", and ``availability["reason"]`` is the
-        word. Expected: no gap. The one line fix is to let an empty reason stay empty,
-        e.g. ``text = str(section.get("reason") or "").strip(); return self._one_line(text)
-        if text else ""``.
+        ``ViewerRenderer._arp_section`` documents the shape SPEC.md 10 accepts for a lane
+        that never ran: both flags false and an *empty* reason. ``_arp_renderer_reason``
+        reads that sentence back, and it once handed it to ``_one_line`` -- the helper whose
+        empty answer is ``type(exc).__name__``, which for a string argument is the word
+        ``str``. Every session with a bound renderer was therefore told ARP had a gap named
+        "str". ``_one_line_text`` collapses a sentence without inventing a class name, and
+        this case is what keeps the distinction: no gap, no reason, and the two flags that
+        decide whether a request can reach a frame still reported.
 
-        Not an artefact of this stub: measured on a real ``ViewerRenderer`` with an adapter,
-        never armed, ``stats()["arp"]["reason"]`` is ``""`` and the bare ``arp`` reply
-        answers ``availability == {"gaps": ["str"], "reason": "str", "table": true,
-        "switch": true, "keys": 49, ...}``. The stand-in below only makes the same shape
-        cheap enough to run in the delivered tier.
+        First measured on a real ``ViewerRenderer`` with an adapter, never armed; the
+        stand-in below is that shape at a delivered tier cost.
         """
         seam = _ArpSeam()
         session = controller_module.HeadlessController(renderer=seam)
