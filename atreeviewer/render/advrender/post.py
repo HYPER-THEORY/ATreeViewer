@@ -326,7 +326,7 @@ class PostStage:
         cs_composite: cam, ctl | hdr, 3 lanes | resolved
         cs_taa:       cam, par, ctl | resolved, depth, history read | history w
         fs_smaa_edge: cam, par | resolved
-        fs_smaa_weights: cam | resolved, edges
+        fs_smaa_weights: cam, par | resolved, edges
         fs_tone:      cam, par, ctl | weights, tone input
         """
         cached = self._layouts.get(pipeline_key)
@@ -357,7 +357,7 @@ class PostStage:
                     1: [(0, float_tex)]}
         elif pipeline_key == "smaa_weights":
             visibility = _UF_FS
-            spec = {0: [(0, camera)],
+            spec = {0: [(0, camera), (1, camera)],
                     1: [(0, float_tex), (1, float_tex)]}
         elif pipeline_key == "tone":
             visibility = _UF_FS
@@ -619,7 +619,8 @@ class PostStage:
                 edge, [(0, g0), (1, g1)])
             self._timings["smaa_edge_ms"] = round(
                 (time.perf_counter() - t0) * 1000.0, 3)
-            g0 = self._bind("smaa_weights", 0, {0: self._buffers["camera"]})
+            g0 = self._bind("smaa_weights", 0, {
+                0: self._buffers["camera"], 1: self._buffers["params"]})
             g1 = self._bind("smaa_weights", 1, {
                 0: self._view("resolved"), 1: self._view("smaa_edge")})
             t0 = time.perf_counter()
