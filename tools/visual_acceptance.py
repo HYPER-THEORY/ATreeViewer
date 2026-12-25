@@ -708,6 +708,44 @@ GATE_UPLOAD_CAP_NOTE = "in the file and bound as"
 #: paths.
 GATE_CLI_DETERMINISM = "bytes"
 GATE_DESKTOP_DETERMINISM = "pixels"
+
+# ---------------------------------------------------------------------------
+# The ARP off/on pair (CONTRACT.md 10.101's open debt row)
+# ---------------------------------------------------------------------------
+#: The size of the two frames of the ARP pair.  Deliberately not :data:`GATE_FRAME_SIZE`: the
+#: ARP frame is the whole bypass chain (visibility raster, shading, DFAO, GTAO, contact, composite,
+#: TAA, tonemap) and it has to be drawn :data:`ARP_CONVERGENCE_FRAMES_EXPECTED` times before the
+#: picture is the settled one, so the cost of the pair is ``frames x frame`` rather than ``1 x frame``
+#: like every other lane of this file.  Measured on tier D with the 296 node draw book the earlier
+#: steps leave behind, one visible-desktop sitting (``cache/arp_pair_probe.py`` over this tree):
+#: the shipped frame 32 ms, the converged ARP frame 1.297 s at 320x240 -- 40 ms per ARP frame --
+#: against the whole 46.8 s the same tool spends on its twelve steps at 640x480.  320x240 is also
+#: bigger than the frame the shipped ARP suites settle for (``tests/test_advrender_stages.py``
+#: draws 64x48), so the evidence is not a thumbnail nobody could otherwise afford.
+ARP_FRAME_SIZE = (320, 240)
+#: What the seam's own convergence counter has to read before an ARP frame may be photographed.
+#: Owner is ``advrender/pipeline.ARP_CONVERGENCE_FRAMES``; the renderer floors the report at it
+#: (``ViewerRenderer.convergence_frames_needed``) and ``read_pixels`` pumps the frames away before
+#: it keys its memo, so a readback of a real session is the settled picture.  Recorded here because
+#: :meth:`Capture.step_arp_pair` refuses its on frame on this number rather than trusting it.
+ARP_CONVERGENCE_FRAMES_EXPECTED = 32
+#: The two ceilings that make "the on frame differs from the off frame" a machine answer.  Both sit
+#: orders below the measurement so they can only fire on a frame that really did not change: tier D
+#: reads ``mean_abs 102.9962`` and ``shift_ratio 0.999701`` (76 800 sampled pixels, ``max_abs`` 247,
+#: centre ``[45,185,205]`` over ``[26,26,25]``, mean ``104.169`` against ``1.185``, lit fraction
+#: ``1.0`` against ``0.0406``) between the two halves of the pair, so the headroom on this ceiling is
+#: fifty fold on the mean and a hundred fold on the share.  The direction of that particular pair is
+#: worth naming for a reader of a green run: the shipped half is the unlit debug view of
+#: :data:`atreeviewer.render.channels.DEFAULT_CHANNEL` over the whole gradient sky, and the ARP half
+#: shades from the visibility buffer with no shadow block in the context, so the lit frame is mostly
+#: dark and *less* lit than the debug view.  A "differs" ceiling is the right claim for that pair;
+#: "ARP is brighter" would be a claim about the parameter table, and the table's shadow stage is not
+#: in the tree yet (``advrender/shadow.py``, ``advrender/hiz.py`` are reported as gaps by the seam).
+ARP_MIN_MEAN_ABS = 2.0
+ARP_MIN_SHIFT_RATIO = 0.01
+#: The frame measure the pair reports, in the tool's own words.  ``lit`` counts pixels whose brightest
+#: channel clears 8 of 255, which is the same separation :func:`rgb_stats` draws with its ``red +
+#: green + blue > 24`` test, on every pixel instead of on a grid.
 #: The one band a viewport comparison leaves out, and why.  Kept as a constant so the manifest
 #: states the policy without a reader having to open the code: see :func:`hud_readout_geometry`
 #: for the derivation, :func:`compare_images` for the use and
@@ -1238,6 +1276,17 @@ STEPS = (
     # changes what is on the frame cannot run before the steps that photograph it.
     ("12", "eight GPU gate frames: device, evidence, draw set, lanes, floors, time, determinism",
      "step_gate_frames"),
+    # After 12 and not before it, and not numbered into the sequence it protects: step ids appear
+    # inside the shot file names, so an insert before "12" would rename the eight gate frames and
+    # the five archived subset ids with them.  This step does not need to be before the gate lane
+    # and cannot disturb it.  It writes no draw book at all -- it renders the state steps 01 to 11
+    # left standing, which step 12 hands back after its restore ("restored 296 of 296 drawn nodes"
+    # in the gate reason) -- and it photographs that state through the CLI frame door rather than
+    # through a window grab, so it is the ordering rule's other half rather than an exception to it:
+    # nothing after it photographs a frame, and everything before it was photographed before either
+    # lane touched the session.
+    ("13", "one scene through ARP off and ARP on: the shipped bytes, the bypass bytes, the way back",
+     "step_arp_pair"),
 )
 
 _RADIUS_RE = re.compile(r"border-radius:\s*([0-9.]+)")
@@ -1451,6 +1500,51 @@ def rgb_stats(image, accent=(0x00, 0xE5, 0xA0)) -> dict:
     out["accent_ratio"] = round(hits / float(max(1, total)), 5)
     out["color_buckets"] = len(buckets)
     return out
+
+
+def frame_measure(path: str) -> dict:
+    """``{centre, mean, lit_fraction, max}`` of a PNG the program wrote, over every pixel.
+
+    :func:`rgb_stats` grades a *widget grab* on a grid for the ratios a panel review needs, and
+    :func:`compare_images` needs the two-image delta; neither states what one exported frame looks
+    like.  The ARP pair does, because the claim "the on half differs from the off half" is only
+    checkable if the run prints what each half measured -- so this is the three number summary the
+    debt row asks for, taken off the file rather than off a sample of it.
+
+    Returns ``{"error": ...}`` for a file that cannot be read, like :func:`compare_images` does; a
+    caller that would fail on a missing picture has to say so itself rather than trust a zero.
+    """
+    read = read_rgb(path)
+    if read is None:
+        return {"error": "unreadable image (%s)" % _fwd(path)}
+    width, height, stride, raw = read
+    try:
+        import numpy as np
+    except Exception:
+        return {"error": "numpy is not importable, so a whole frame cannot be measured"}
+    array = np.frombuffer(raw, dtype=np.uint8).reshape(height, stride)[:, :width * 3]
+    array = array.reshape(height, width, 3).astype(np.int32)
+    brightest = array.max(axis=2)
+    return {"size": [width, height],
+            "centre": [int(v) for v in array[height // 2, width // 2]],
+            "mean": round(float(array.mean()) / 3.0, 4),
+            "max": [int(v) for v in array.max(axis=(0, 1))],
+            "lit_fraction": round(float((brightest > 8).mean()), 5),
+            "lit_pixels": int((brightest > 8).sum())}
+
+
+def _measure_line(measure: dict) -> str:
+    """One ASCII line saying what a frame looks like, for the check details and the reason.
+
+    The pair is worth reading off the run output rather than out of the JSON, and the useful part of
+    :func:`frame_measure` for a terminal is three numbers: where the centre pixel landed, what the
+    frame averaged, and how much of it is lit at all.  A frame that could not be measured says so,
+    because a detail line that printed ``None`` for a missing picture would read as a black frame.
+    """
+    if not isinstance(measure, dict) or measure.get("error"):
+        return "unmeasured(%s)" % _ascii(str((measure or {}).get("error") or "no reading"))[:60]
+    return "centre %s mean %.2f lit %.4f" % (measure["centre"], measure["mean"],
+                                             measure["lit_fraction"])
 
 
 # ---------------------------------------------------------------------------
@@ -2032,6 +2126,25 @@ class Capture:
             "variety": {}, "stub_environment": _ascii(str(os.environ.get("ATREEVIEWER_RENDERER")
                                                        or ""))[:40],
             "archive_untouched": True,
+        }
+        # The ARP off/on pair, a sibling of the gate block for the same reason: it is a device
+        # measurement that no pixel comparison of a widget grab produces, and CONTRACT.md 10.101's
+        # open debt row names this lane as the case that closes it.  The three digests are the shape
+        # of the claim -- ``reference`` (a frame drawn before the session ever heard of ARP),
+        # ``off`` (the same scene with the switch armed and down) and ``on`` (the same scene with it
+        # up) -- so a reader of one manifest can see that the off half equals the reference and the
+        # on half does not, without opening two PNGs.
+        self.manifest["arp_pair"] = {
+            "required": False, "reason": "the arp pair lane has not run",
+            "size": list(ARP_FRAME_SIZE),
+            "ceilings": {"min_mean_abs": ARP_MIN_MEAN_ABS,
+                         "min_shift_ratio": ARP_MIN_SHIFT_RATIO,
+                         "convergence_frames": ARP_CONVERGENCE_FRAMES_EXPECTED,
+                         "graded_on": GATE_CLI_DETERMINISM},
+            "scene": {}, "reference": {}, "off": {}, "on": {}, "back": {},
+            "switch_off": {}, "switch_on": {}, "switch_back": {}, "stored": {},
+            "delta": {}, "ok": False, "report": {}, "elapsed_s": 0.0,
+            "switch_restored": None, "archive_untouched": True,
         }
 
     # ---------------------------------------------------------- recording
@@ -7320,6 +7433,242 @@ class Capture:
                              len(failures), gate["elapsed_s"]))
         print("gate summary %s  %s" % ("PASS" if gate["signed_off"] else "FAIL",
                                        gate["reason"][:150]))
+
+    def step_arp_pair(self) -> None:
+        """One scene rendered twice -- ARP off and ARP on -- with the PNG bytes compared.
+
+        CONTRACT.md 10.101 rules that with ARP down the shipped viewport output is byte-for-byte
+        unchanged, and then names the delivered case it does not yet cover: nothing rendered one and
+        the same scene once with ``arp`` off and once with it on and compared the bytes, because this
+        file had no ARP step.  That is the row this lane closes.  It photographs four frames of the
+        state steps 01 to 11 left standing -- ``reference`` (the switch never armed in this session),
+        ``off`` (the session asked for ARP and put the switch back down), ``on`` (the switch up) and
+        ``back`` (down again) -- and grades three relations between them: the off half *is* the
+        reference byte for byte, the on half is not, and the way back is the reference once more.
+        The middle relation is what makes it a pair rather than a screenshot.  A lane that only
+        asserted the two shipped halves agree would pass unchanged on a build whose switch draws the
+        shipped frame both times, which is exactly the defect the debt row was written to catch, so
+        "differs" is graded as an assertion and not as a description.
+
+        Why the CLI frame door and not a window grab.  :meth:`Capture.shot` photographs a
+        ``QWidget``, and as :meth:`Capture.file_shot` puts it, a grab cannot see the wgpu surface at
+        all -- which is why this file already takes its *viewport frame* evidence from the tab's own
+        pixel readback.  The claim under test here is byte-for-byte, and the file's own rule is that
+        a desktop grab is graded on pixels and never by digest, because the HUD's frame-time row
+        prints a measurement of the machine.  So the lane shoots through
+        :meth:`atreeviewer.cli.controller.HeadlessController.render` -- the door step 12 already
+        grades by sha256 for that reason -- on the live controller, meaning the same
+        ``ViewerRenderer``, camera, draw book and material table the window is showing, with no
+        second session built and nothing imported from ``tests/``.  It also settles the picture for
+        the right reason: ``read_pixels`` pumps the frames an ARP blend still wants before it keys
+        its memo, so a readback cannot catch a half-accumulated frame, and the lane reads
+        ``convergence_frames_needed`` afterwards and refuses the shot if it is not zero rather than
+        trusting the pump.
+
+        The lane writes into ``out_dir`` and never into :data:`BASELINE_DIR`, and it proves that with
+        the same archive fingerprint pair step 12 uses.  It leaves the session as it found it: the
+        switch goes back down in a ``finally``, since ruling 10.101 also forbids persisting ARP and a
+        run that ended armed would have the teardown repaint a bypass frame into a window nobody
+        asked to see one in.  No key of it reaches ``QSettings`` -- :mod:`atreeviewer.ui.advanced_render`
+        owns the only ARP writing path in the ui and writes no settings at all, and this lane never
+        opens the panel; the switch moves through the controller's own ``arp`` verb.
+        """
+        block = self.manifest["arp_pair"]
+        block["required"] = True
+        started = time.monotonic()
+        state = self.controller.state() or {}
+        drawn = [int(node) for node in (state.get("drawn") or [])]
+        if not drawn:
+            # An ``--only`` sitting that stops before the menus has no draw book: step 03 ends by
+            # clearing the frame on purpose (its own check reads ``not back["drawn"]``), and the whole
+            # asset goes back on at step 11's export proof, which is what step 12 then hands over as
+            # ``drawn_before`` and restores.  A pair of an empty scene is not evidence -- measured,
+            # not assumed: with the draw set cleared the shipped frame and the converged ARP frame
+            # both read mean 0.0 and lit fraction 0.0, so both halves are black and the two digests
+            # agree, which is the shape a build whose switch does nothing would have.  Refusing names
+            # the missing precondition instead of failing the invariant for the operator's own filter.
+            refusal = ("the session has nothing drawn, so there is no scene to pair (step 03 "
+                       "clears the frame by ruling and step 11 puts the asset back on it, "
+                       "which step 12 restores; a full run reaches this lane with the whole "
+                       "asset on the frame)")
+            block["reason"] = refusal
+            self.missing("13", refusal)
+            return
+        size = ARP_FRAME_SIZE
+        block["archive_before"] = _archive_fingerprint(self.baseline_dir)
+        block["scene"] = {"drawn": len(drawn), "channel": _ascii(str(state.get("channel") or "")),
+                          "selected": len(state.get("selected") or []),
+                          "materials": len(state.get("materials") or []),
+                          "debug_layers": [_ascii(str(layer))
+                                           for layer in (state.get("debug_layers") or [])],
+                          "camera": self.camera_state(),
+                          "size": [int(size[0]), int(size[1])]}
+
+        def frame(tag: str) -> dict:
+            """One frame of the pair, measured off the file the product wrote."""
+            path = os.path.join(self.out_dir, "arp_%s.png" % tag)
+            reply = self.controller.render(int(size[0]), int(size[1]), path)
+            return {"png": _fwd(path), "sha256": _sha256_file(path),
+                    "bytes": int(os.path.getsize(path)) if os.path.isfile(path) else 0,
+                    "size": [int(reply.get("width") or 0), int(reply.get("height") or 0)],
+                    "items": reply.get("items"), "renderer": _ascii(
+                        str(reply.get("renderer") or "")),
+                    "backend": _ascii(str(reply.get("backend") or "")),
+                    "ms": reply.get("ms"), "gpu_ms": reply.get("gpu_ms"),
+                    "measure": frame_measure(path)}
+
+        left_on = True
+        try:
+            reference = frame("reference")
+            down = self.controller.arp("enable", False)
+            block["switch_off"] = {"applied": bool(down.get("applied")),
+                                   "pending": bool(down.get("pending")),
+                                   "enabled": bool(down.get("enabled"))}
+            off = frame("off")
+            up = self.controller.arp("enable", True)
+            block["switch_on"] = {"applied": bool(up.get("applied")),
+                                  "pending": bool(up.get("pending")),
+                                  "enabled": bool(up.get("enabled"))}
+            on = frame("on")
+            # Read while the branch is still armed: ``set_arp_enabled(False)`` drops ``_arp_report``,
+            # so the route, the per pass lanes and the convergence counter only exist before the way
+            # back is taken.
+            report = (self.controller.renderer.stats() or {}).get("arp") or {}
+            pipeline = report.get("pipeline") or {}
+            route = [str(name) for name in (pipeline.get("route") or [])]
+            passes = pipeline.get("passes") or {}
+            encoded = sorted(name for name, lane in passes.items() if lane.get("encoded"))
+            block["report"] = {
+                "enabled": bool(report.get("enabled")), "active": bool(report.get("active")),
+                "reason": _ascii(str(report.get("reason") or ""))[:160],
+                "frames": int(report.get("frames") or 0),
+                "convergence_target": int(report.get("convergence_target") or 0),
+                "convergence_frames": int(report["convergence_frames"])
+                if report.get("convergence_frames") is not None else -1,
+                "route": route, "encoded": encoded,
+                "skips": {str(name): int((lane or {}).get("skips") or 0)
+                          for name, lane in passes.items()},
+                "notes": [_ascii(str(note))[:200] for note in (pipeline.get("notes") or [])][:8],
+                "fidelity": [_ascii(str(note))[:200]
+                             for note in ((self.controller.renderer.fidelity_notes() or {})
+                                          .get("arp") or [])][:8]}
+            # Down before the return frame is shot: a frame drawn with the switch still up is a second
+            # ARP frame, not the way back, and grading it against the reference would fail a healthy
+            # build for the wrong reason -- which is exactly what the first sitting of this lane did,
+            # reading its ``back`` at ``mean_abs 79.0168`` over all 76 800 pixels against a reference
+            # it had never been allowed to come back to.
+            down_again = self.controller.arp("enable", False)
+            block["switch_back"] = {"applied": bool(down_again.get("applied")),
+                                    "enabled": bool(down_again.get("enabled"))}
+            back = frame("back")
+        finally:
+            # The switch goes down whatever happened above, including a raise out of a render, and the
+            # session's stored ARP answer is read back rather than trusted: ruling 10.101 refuses to
+            # persist ARP, so a lane that left the bypass armed would have the teardown repaint a
+            # frame nobody asked this window to show.  The table's own ``enable`` key is recorded with
+            # the switch because they are two fields, and the seam only claims parity when both are
+            # where the run found them (down, and equal to the owner table's default).
+            try:
+                self.controller.arp("enable", False)
+                left_on = bool(self.controller.arp_enabled())
+                read = self.controller.arp() or {}
+                stored = read.get("state") or {}
+                block["stored"] = {"enabled": left_on,
+                                   "enable_key": bool(stored.get("enable")),
+                                   "at_default": stored == (read.get("defaults") or {}),
+                                   "keys": len(stored)}
+                block["switch_restored"] = not left_on and not bool(stored.get("enable"))
+            except Exception as exc:
+                block["switch_restored"] = False
+                block["restore_error"] = _ascii("%s: %s"
+                                                % (type(exc).__name__, exc))[:140]
+        block["reference"], block["off"], block["on"], block["back"] = reference, off, on, back
+
+        # ---- the three relations, plus the two conditions that make them mean anything ----
+        self.check("13 the arp pair shot the shipped frame door on a real renderer",
+                   all(row["renderer"] == GATE_RENDERER and row["backend"] == GATE_BACKEND
+                       for row in (reference, off, on, back)),
+                   "renderer %r backend %r on all four frames of %r, want %r / %r"
+                   % (on["renderer"], on["backend"], block["scene"]["size"],
+                      GATE_RENDERER, GATE_BACKEND))
+        self.check("13 the arp-off frame is the reference frame, byte for byte",
+                   bool(off["sha256"]) and off["sha256"] == reference["sha256"],
+                   "reference sha %s (%d bytes, %s) against arp-off sha %s (%d bytes, %s); "
+                   "publishing the table with the switch down moved %d of %d bytes"
+                   % (reference["sha256"][:16], reference["bytes"],
+                      _measure_line(reference["measure"]), off["sha256"][:16], off["bytes"],
+                      _measure_line(off["measure"]),
+                      0 if off["sha256"] == reference["sha256"] else off["bytes"], off["bytes"]),
+                   drift=True)
+        self.check("13 the arp session armed a pipeline, not just a switch",
+                   bool(block["report"]["active"]) and bool(route)
+                   and bool(block["switch_on"]["applied"]),
+                   "active %s, reason %r, route %r, encoded %r, switch applied %s pending %s"
+                   % (block["report"]["active"], block["report"]["reason"], route, encoded,
+                      block["switch_on"]["applied"], block["switch_on"]["pending"]))
+        self.check("13 the arp-on frame was settled before it was downloaded",
+                   block["report"]["convergence_frames"] == 0
+                   and block["report"]["frames"] >= ARP_CONVERGENCE_FRAMES_EXPECTED,
+                   "convergence_frames %d of target %d after %d arp frames at %dx%d (the readback "
+                   "pumps; a non-zero read here means the shot was taken mid-blend)"
+                   % (block["report"]["convergence_frames"],
+                      block["report"]["convergence_target"], block["report"]["frames"],
+                      size[0], size[1]))
+        delta = compare_images(off["png"], on["png"], hud={})
+        block["delta"] = {key: delta.get(key)
+                          for key in ("mean_abs", "shift_ratio", "max_abs", "sampled",
+                                      "method", "error", "size")}
+        self.check("13 the arp-on frame differs from the arp-off frame",
+                   not delta.get("error")
+                   and float(delta.get("mean_abs") or 0.0) >= ARP_MIN_MEAN_ABS
+                   and float(delta.get("shift_ratio") or 0.0) >= ARP_MIN_SHIFT_RATIO,
+                   "mean_abs %.4f of at least %.1f, shifted %.4f%% of at least %.2f%%, max %r over "
+                   "%r pixels (%s); off %s / on %s"
+                   % (float(delta.get("mean_abs") or 0.0), ARP_MIN_MEAN_ABS,
+                      100.0 * float(delta.get("shift_ratio") or 0.0),
+                      100.0 * ARP_MIN_SHIFT_RATIO, delta.get("max_abs"),
+                      delta.get("sampled"), _ascii(str(delta.get("method") or "")),
+                      _measure_line(off["measure"]), _measure_line(on["measure"])),
+                   drift=True)
+        self.check("13 the arp switch returns the reference bytes on the way back off",
+                   bool(back["sha256"]) and back["sha256"] == reference["sha256"],
+                   "back-off sha %s against reference %s and arp-off %s; %s"
+                   % (back["sha256"][:16], reference["sha256"][:16], off["sha256"][:16],
+                      _measure_line(back["measure"])),
+                   drift=True)
+        # Not a picture claim but a state claim, so it is not drift: the session was found with the
+        # bypass down, and leaving it up would be a run that changed the product state on the way out.
+        self.check("13 the arp lane left the session switch down as it found it",
+                   bool(block["switch_restored"]) and not block["stored"]["enabled"]
+                   and not block["stored"]["enable_key"],
+                   "switch %s, table enable %s, %d keys back at the owner default %s, "
+                   "no QSettings writer in this path"
+                   % (block["stored"]["enabled"], block["stored"]["enable_key"],
+                      block["stored"]["keys"], block["stored"]["at_default"]))
+        block["archive_after"] = _archive_fingerprint(self.baseline_dir)
+        moved = [name for name in block["archive_after"]
+                 if block["archive_before"].get(name) != block["archive_after"].get(name)]
+        block["archive_untouched"] = not moved
+        self.check("13 the arp pair wrote no reference into the pixel archive",
+                   block["archive_untouched"],
+                   "%d archive files, changed by this lane %r (mode %s)"
+                   % (len(block["archive_after"]), moved[:4],
+                      "update-baseline" if self.args.update_baseline else "compare"))
+        block["elapsed_s"] = round(time.monotonic() - started, 2)
+        failed = [item["name"] for item in self.manifest["checks"]
+                  if str(item["name"]).startswith("13 ") and not item["ok"]]
+        block["ok"] = not failed
+        block["reason"] = ("%s; %d items on %r, switch restored %s, %d arp frames, route %d, "
+                           "mean_abs %.3f, shifted %.3f%%, off %s / on %s, %.2f s"
+                           % ("pair measured" if not failed else
+                              "pair failed (%s)" % ", ".join(failed),
+                              int(on["items"] or 0), block["scene"]["size"],
+                              block["switch_restored"], block["report"]["frames"], len(route),
+                              float(block["delta"].get("mean_abs") or 0.0),
+                              100.0 * float(block["delta"].get("shift_ratio") or 0.0),
+                              _measure_line(off["measure"]), _measure_line(on["measure"]),
+                              block["elapsed_s"]))
+        print("arp pair %s  %s" % ("PASS" if not failed else "FAIL", block["reason"][:150]))
 
     def run(self) -> int:
         code = self.start()
