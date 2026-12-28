@@ -1164,6 +1164,14 @@ class ArpSourceCache:
     are already large enough, which is the shipped pattern for the merged DrawParams block
     (``renderer.py:1629-1650``): grow by dropping the old reference, never by destroying a
     buffer a submitted command may still read.
+
+    Re-planning is not the same as re-uploading, and the two are gated apart on purpose. A
+    re-plan restages the DrawParams block and the draw table -- tens of kilobytes -- but the
+    merged vertex and index streams are only restaged when :func:`geometry_signature` moves or
+    the pool replaced one of the two buffers. ``scene_revision`` is not in that key: the
+    renderer moves it for a camera push, and a camera push changes no vertex byte. Bundling
+    the streams into the revision gate was measured to upload the whole cherry tree, 835 MB,
+    once per frame.
     """
 
     def __init__(self, growth: float = 1.25) -> None:
@@ -1174,6 +1182,11 @@ class ArpSourceCache:
         self._signature: Optional[Tuple[Any, ...]] = None
         self._revision: Optional[int] = None
         self._set: Optional[ArpDrawSet] = None
+        #: What the pooled vertex and index streams currently hold: the
+        #: :func:`geometry_signature` they were staged from, and the identity of the two
+        #: buffers that hold it. ``None`` means "nothing is known to be in there".
+        self._geometry_key: Optional[Tuple[Any, ...]] = None
+        self._geometry_buffers: Optional[Tuple[int, int]] = None
         self.disposed = False
         self._stats = {
             "builds": 0,
@@ -1183,6 +1196,8 @@ class ArpSourceCache:
             "buffer_growths": 0,
             "device_copies": 0,
             "cpu_writes": 0,
+            "geometry_restages": 0,
+            "geometry_reuses": 0,
             "bytes": 0,
         }
 
@@ -1216,6 +1231,10 @@ class ArpSourceCache:
         self._capacities[role] = capacity
         self._stats["buffer_creations"] += 1
         self._stats["bytes"] += capacity
+        if role in (ROLE_VERTEX, ROLE_INDEX):
+            # A stream nobody has written to yet. The other one may still be current, but the
+            # pair is staged as a unit, so the pair is forgotten as a unit.
+            self._forget_geometry()
         if held is not None:
             # Retired, not destroyed: the frames already submitted still name it, and wgpu-py
             # releases the native object once the last Python reference goes.
@@ -1226,6 +1245,34 @@ class ArpSourceCache:
         """Drop one pooled buffer, by retiring it rather than destroying it."""
         self._buffers.pop(role, None)
         self._capacities.pop(role, None)
+        if role in (ROLE_VERTEX, ROLE_INDEX):
+            self._forget_geometry()
+
+    # -- the geometry gate ------------------------------------------------
+
+    def _forget_geometry(self) -> None:
+        """The merged streams no longer hold anything this cache can vouch for."""
+        self._geometry_key = None
+        self._geometry_buffers = None
+
+    def geometry_staged(self, key: Tuple[Any, ...], vertex_buffer: Any,
+                        index_buffer: Any) -> bool:
+        """Whether the merged streams already hold ``key``.
+
+        Both the layout and the buffers have to match: the same layout staged into a buffer
+        the pool replaced in the meantime is an empty buffer, and a matching pair of buffers
+        holding a different layout is a half overwritten stream.
+        """
+        if self.disposed:
+            return False
+        return (key == self._geometry_key
+                and (id(vertex_buffer), id(index_buffer)) == self._geometry_buffers)
+
+    def note_geometry_staged(self, key: Tuple[Any, ...], vertex_buffer: Any,
+                             index_buffer: Any) -> None:
+        """Record that ``key`` is what the two streams now hold."""
+        self._geometry_key = key
+        self._geometry_buffers = (id(vertex_buffer), id(index_buffer))
 
     # -- the revision gate ------------------------------------------------
 
@@ -1261,6 +1308,7 @@ class ArpSourceCache:
         self._signature = None
         self._revision = None
         self._set = None
+        self._forget_geometry()
         if held is not None and not held.disposed:
             held.supersede()
         self._stats["invalidations"] += 1
@@ -1442,6 +1490,44 @@ def _corner_texels(box: Any, matrix: np.ndarray, width: int, height: int) -> Any
 # ---------------------------------------------------------------------------
 
 
+def geometry_signature(draws: Optional[Sequence[Any]]) -> Tuple[Any, ...]:
+    """Content key of the merged *vertex and index streams* alone.
+
+    :func:`draw_signature` keys the whole cached set, and :meth:`ArpSourceCache.lookup`
+    additionally demands ``scene_revision``. That combination was measured to miss on every
+    frame of the 146 leaf cherry tree: ``renderer._write_frame`` (``renderer.py:1541-1548``)
+    moves ``_scene_revision`` for a camera, channel, mip or colour mode push, the controller
+    pushes all of those before every frame it is asked to draw, and so the merged streams --
+    835 MB of vertex and index bytes for this asset -- were re-uploaded once per frame for a
+    scene that had not changed. The streams are a function of the geometry only, so they get
+    a key of the geometry only.
+
+    What the tuple names is everything :func:`plan` reads to lay the streams out: the draw
+    order, the identity of each geometry, how much of it is copied where, whether it is a
+    voxel representation, and whether its upload buffer died. ``render/geometry.py`` writes a
+    representation's vertex and index buffers once, at :mod:`atreeviewer.render.geometry`
+    lines 1394 and 1403, and never rewrites them in place, so ``id(geo)`` is a content key and
+    not merely an address; :func:`buffer_unusable` is what catches the release, and
+    :attr:`ArpDrawSet._pinned` is what keeps the address from being recycled underneath the
+    key. A material edit is deliberately absent: it changes the params rows, not a vertex.
+    """
+    key: List[Any] = [len(draws or ())]
+    for draw in draws or ():
+        geo = getattr(draw, "geo", None)
+        vertex_buffer, index_buffer = _buffers_of(draw)
+        key.append((
+            id(geo) if geo is not None else 0,
+            _i32(getattr(draw, "node", NO_NODE)),
+            _u32(getattr(draw, "representation_index", 0)),
+            _u32(getattr(draw, "index_count", 0)),
+            _u32(getattr(draw, "first_index", 0)),
+            _kind_is_voxel(draw),
+            buffer_unusable(vertex_buffer),
+            buffer_unusable(index_buffer),
+        ))
+    return tuple(key)
+
+
 def draw_signature(draws: Optional[Sequence[Any]], state: Any = None) -> Tuple[Any, ...]:
     """Content key of the table a draw list would produce.
 
@@ -1498,12 +1584,17 @@ def _create(device: Any, role: str, size: int,
 
 
 def _stage(device: Any, merged: _Plan, draw_set: ArpDrawSet,
-           cache: Optional[ArpSourceCache]) -> None:
+           cache: Optional[ArpSourceCache], geometry: bool = True) -> None:
     """Fill the merged streams, by device copy wherever the source allows it.
 
     The copies go in one encoder and one submit, so the whole merged set lands between two
     frames rather than in a hundred pieces, and no vertex byte travels through the host unless
     the source buffer refused to be a copy source.
+
+    ``geometry`` is the gate the caller could not apply itself: when it is false the vertex and
+    index loops are skipped and only the params block and the draw table are written, because
+    the cache already vouches for what the two large streams hold. Leaving it true every frame
+    restaged 835 MB for the 146 leaf cherry tree, which is the whole of that frame's cost.
     """
     queue = getattr(device, "queue", None)
     vertices = draw_set._vertex_buffer
@@ -1511,9 +1602,9 @@ def _stage(device: Any, merged: _Plan, draw_set: ArpDrawSet,
     copies = 0
     writes = 0
     encoder = None
-    if any(stage.copyable for stage in merged.vertices):
+    if geometry and any(stage.copyable for stage in merged.vertices):
         encoder = device.create_command_encoder(label="atree-arp-sources")
-    for stage in merged.vertices:
+    for stage in (merged.vertices if geometry else ()):
         if stage.copyable:
             if encoder is None:
                 continue
@@ -1525,7 +1616,7 @@ def _stage(device: Any, merged: _Plan, draw_set: ArpDrawSet,
             queue.write_buffer(vertices, stage.vertex_base * VERTEX_STRIDE,
                                stage.vertex_bytes)
             writes += 1
-    for op in merged.indices:
+    for op in (merged.indices if geometry else ()):
         stage = op.stage
         if stage.copyable:
             if encoder is None:
@@ -1591,6 +1682,17 @@ def build(device: Any, draws: Optional[Sequence[Any]], cache: Optional[ArpSource
         role: _create(device, role, sizes[role], cache)
         for role in (ROLE_VERTEX, ROLE_INDEX, ROLE_PARAMS, ROLE_TABLE)
     }
+    # The gate, in the order that makes it cheap to check. ``plan`` has already run, so the
+    # layout is known; the two large streams are skipped only when the cache says the very
+    # buffers it just handed back already hold this very layout. Everything small -- the
+    # DrawParams block and the draw table -- is restaged regardless, because a material edit
+    # rewrites those rows in place and the ids that name them do not move.
+    geometry_key = geometry_signature(draws)
+    stage_geometry = True
+    if cache is not None:
+        stage_geometry = not cache.geometry_staged(
+            geometry_key, buffers[ROLE_VERTEX], buffers[ROLE_INDEX])
+        cache.count("geometry_restages" if stage_geometry else "geometry_reuses")
     counts = dict(merged.counts)
     counts["table_bytes"] = len(merged.records) * DRAW_BYTES
     counts["vertex_bytes"] = sum(stage.record_count for stage in merged.vertices) * VERTEX_STRIDE
@@ -1609,7 +1711,9 @@ def build(device: Any, draws: Optional[Sequence[Any]], cache: Optional[ArpSource
         pinned=merged.pinned,
         ground_index=merged.ground_index,
     )
-    _stage(device, merged, draw_set, cache)
+    _stage(device, merged, draw_set, cache, geometry=stage_geometry)
+    if cache is not None and stage_geometry:
+        cache.note_geometry_staged(geometry_key, buffers[ROLE_VERTEX], buffers[ROLE_INDEX])
     if cache is not None:
         cache.store(signature, scene_revision, draw_set)
     return draw_set
