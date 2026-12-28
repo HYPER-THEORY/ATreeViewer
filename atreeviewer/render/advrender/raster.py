@@ -697,7 +697,17 @@ class ArpVisibilityStage(_RasterStage):
                 count = int(getattr(record, "index_count", 0) or 0)
                 if count <= 0:
                     self._counters["draws_skipped"] += 1
-                    self._note("draw %d has index_count %d" % (index, count))
+                    if getattr(record, "analytic", False):
+                        # Not a broken row. The analytic ground plane is in the table so a
+                        # visibility texel can name it, and it owns no triangles by
+                        # construction, so this pass has nothing to draw for it and the
+                        # ground pass does. Saying "draw N has index_count 0" made a row
+                        # that is exactly what it should be read like a dropped node.
+                        self._note(
+                            "row %d is the analytic ground plane (index_count 0, no geometry); "
+                            "the ground pass draws it" % index)
+                    else:
+                        self._note("draw %d has index_count %d" % (index, count))
                     continue
                 if index * SCRATCH_STRIDE + SCRATCH_BYTES > self._scratch_buffer.size:
                     # Only reachable if dev2's record count and the table disagree.
@@ -1218,7 +1228,12 @@ class ArpShadeStage(_RasterStage):
                 drawn += 1
             if unrected:
                 self._counters["draws_skipped"] += unrected
-                self._note("%d draws shaded nothing this frame (screen_rect)" % unrected)
+                # ``screen_rect`` answers None for two different things: a node whose box is
+                # off screen, and the analytic ground row, which has no box to project and is
+                # drawn by the call below. Only the first is a loss of coverage.
+                analytic = sum(1 for record in records if getattr(record, "analytic", False))
+                self._note("%d draws shaded nothing this frame (screen_rect), of which %d "
+                           "are the analytic ground plane" % (unrected, analytic))
             if self._ground_enabled(ctx):
                 if count * SCRATCH_STRIDE + SCRATCH_BYTES > self._scratch_buffer.size:
                     # Unreachable through ensure; it is here because a dynamic offset that

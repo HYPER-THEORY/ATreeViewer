@@ -985,13 +985,23 @@ class ScreenRectTest(unittest.TestCase):
     def test_results_are_memoised_until_the_camera_moves(self):
         draw_set = self._set([sources.ArpDrawRecord(world_box=_box()) for _ in range(4)])
         original = sources._corner_texels
+        original_batch = sources._corner_texels_batch
         calls = []
 
         def counting(box, matrix, width, height):
             calls.append(1)
             return original(box, matrix, width, height)
 
+        def counting_batch(boxes, matrix, width, height):
+            # The batch projects a whole table in one pass, so the honest unit of
+            # re-projection work is a box and not a call: four boxes counted here are four
+            # boxes re-projected, which is exactly what four single calls counted before
+            # the streams were merged. The assertions below are unchanged.
+            calls.extend([1] * len(boxes))
+            return original_batch(boxes, matrix, width, height)
+
         sources._corner_texels = counting
+        sources._corner_texels_batch = counting_batch
         try:
             ctx = _Ctx(_camera(), 640, 480, revision=9)
             for _ in range(3):
