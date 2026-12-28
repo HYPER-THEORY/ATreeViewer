@@ -58,7 +58,21 @@ What is asserted instead:
     bounded by ``--map-timeout``, and a frame that needs the bound is reported through the existing
     defect lane: ``map-stall`` in the millisecond columns, the query ledger under the table, and
     ``EXIT_INVALID_CELLS`` at the door. Both halves are pinned without a GPU by ``QueryLedgerTest``
-    and ``MapBoundTest``, which drive the probe against a hand built device.
+    and ``MapBoundTest``, which drive the probe against a hand built device;
+14. a record says what it was measured AT. Everything the sweep writes carries a provenance block --
+    commit sha and dirty flag, frames resolved per cell, backend, granularity, node set, drawn item
+    count, ARP mode, shadow state, and the two evidence thresholds -- and ``write_record`` refuses one
+    that contradicts itself: a ``verdict.arp`` lane reading VOID takes its cells with it, so no arm lane
+    may then state a pass/fail result, quote a median only the withdrawn cells produced, or admit it
+    counted "both ARP modes". ``tools/gpu_frame_time_baseline.json`` did all three at once, and the
+    suite reads that tracked file without writing a byte of it to prove it now surfaces as
+    unattributable. Reading is device-free by design: ``classify_record`` labels a provenance-less file
+    ``legacy``, warns when the recorded sha is not this checkout's, and refuses to certify a cell that
+    timed fewer than ``MIN_CERTIFY_SAMPLES`` frames or ran while the card was at or over
+    ``MAX_CERTIFY_UTILIZATION_PERCENT``. Whether the shadow map was painted inside the bracket is read
+    off the renderer's own ``stats()["arp"]["stages"]["shadow"]`` counters, not guessed from the
+    milliseconds. ``RecordProvenanceTest``, ``EvidenceCertificationTest``, ``ShadowEvidenceTest`` and
+    ``AcceptanceEvidenceTest`` pin all of it without one timed frame.
 
 Everything GPU-side is skipped when the tier is not ``--full`` or the device cannot be
 asked for timestamps. A device without ``timestamp-query`` is a capability the instrument
@@ -3178,6 +3192,890 @@ class TransparentTexelGuardTest(unittest.TestCase):
         clean, clean_timing = self._cell(0.0, 0)
         self.assertIn("0.00%", self.tool.format_table(
             [dict(clean, timings=[clean_timing])], 5.0))
+
+
+# -----------------------------------------------------------------------------
+# what a record may claim about itself: provenance, certification, contradiction
+# -----------------------------------------------------------------------------
+
+
+class _NoGraphics(object):
+    """Stands in for ``wgpu``: any question asked of it fails the test that asked it.
+
+    Half of what this section pins has to hold on a machine whose card is busy with another agent's
+    sweep, so the reader runs with the graphics stack replaced by a refusal. An audit that still
+    reached for a device would raise here instead of quietly taking two minutes of a shared GPU.
+    """
+
+    def __getattr__(self, name):
+        raise AssertionError("a record check asked the graphics stack for %r" % name)
+
+
+class _Args(object):
+    """The slice of :func:`main`'s namespace :func:`build_provenance` reads."""
+
+    def __init__(self, **over):
+        self.samples = over.pop("samples", 6)
+        self.warmup = over.pop("warmup", 2)
+        self.arp = over.pop("arp", "both")
+        self.argv_seen = over.pop("argv_seen", ["--acceptance", "--samples", "6"])
+        for key, value in over.items():
+            setattr(self, key, value)
+
+
+def _read_bytes(path):
+    """A file's whole content, handle closed on the way out.
+
+    Several tests here compare a record's bytes before and after a read to prove the reader never
+    wrote to it, which wants the same file opened twice and must not leak either handle.
+    """
+    with open(path, "rb") as handle:
+        return handle.read()
+
+
+def _record_payload(tool, records, git=None, ceiling=5.0):
+    """A whole record in the shape :func:`write_record` demands: provenance, verdicts, cells."""
+    provenance = tool.build_provenance(
+        _Args(), records, ceiling,
+        git=git or {"commit": "abc1234", "dirty": False, "error": ""})
+    rows = [(record, record["timings"][0],
+             tool.cell_defects(record, record["timings"][0]),
+             tool.cell_evidence_gaps(record, record["timings"][0])) for record in records]
+    return {"provenance": provenance, "verdict": tool.build_verdict(records, rows, ceiling),
+            "arms": records}
+
+
+def _instrumented(timing, samples=None, utilization=None, shadow_state=None,
+                  paint_frames=0, in_frame=None, frames=None):
+    """Add the lanes ``time_frames`` writes beside ``gpu_ms_median``.
+
+    A hand built cell used to carry none of them, and that is exactly the shape of the hole this
+    section closes: a record of three frames, filed as a measurement of a frame budget, on a card that
+    was not free, with nothing saying whether the shadow map was painted inside the bracket or before
+    it.
+    """
+    out = dict(timing)
+    if samples is not None:
+        out["samples"] = int(samples)
+    if utilization is not None:
+        out["gpu_load_before"] = {"utilization_percent": int(utilization),
+                                  "memory_used_mib": 3400, "sm_clock_mhz": 2400}
+        out["gpu_load_after"] = {"utilization_percent": int(utilization),
+                                 "memory_used_mib": 3400, "sm_clock_mhz": 2400}
+        out["card_utilization_percent"] = int(utilization)
+    if shadow_state is not None:
+        out["shadow_state"] = shadow_state
+        out["shadow_evidence"] = {
+            "shadow_in_frame": in_frame or ("painted" if shadow_state == "repainted" else "reused"),
+            "frames": int(frames if frames is not None else (samples or 0)),
+            "paint_frames": int(paint_frames)}
+    return out
+
+
+class RecordProvenanceTest(unittest.TestCase):
+    """A record has to say what it was measured at, and it may not contradict itself to say it.
+
+    Nothing here runs a frame. Every rule is a claim about a FILE, which is the point: the recorded
+    baseline is still on disk, still quoted by the harness's own docstring, and still wrong in a way
+    that took days of other agents' work to notice. A check that needs a device to run cannot be
+    applied to a file that was measured last week.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tool = _load_tool()
+        cls.baseline = os.path.join(ROOT, "tools", "gpu_frame_time_baseline.json")
+
+    def _cell(self, tool, **over):
+        """One clean voxel cell with the instrument lanes a real sweep would have written."""
+        samples = over.pop("samples", 6)
+        record, timing = _voxel_cell(tool)
+        timing = _instrumented(timing, samples=samples, utilization=over.pop("utilization", 0),
+                               shadow_state=over.pop("shadow_state", "cached"), in_frame="reused")
+        return dict(record, timings=[timing], **over), timing
+
+    # -- the block itself -----------------------------------------------------
+
+    def test_the_provenance_block_names_the_code_the_numbers_came_from(self) -> None:
+        tool = self.tool
+        record, _timing = self._cell(tool, samples=7)
+        provenance = tool.build_provenance(
+            _Args(samples=7, arp="off", argv_seen=["--arm", "voxel0", "--samples", "7"]),
+            [record], 5.0, git={"commit": "1234abc", "dirty": True, "error": ""})
+        for key in ("schema", "recorded_utc", "tool", "commit", "dirty", "git_error", "argv",
+                    "ceiling_ms", "arms", "node_set", "items_drawn_min", "items_drawn_max",
+                    "sizes", "samples_requested", "warmup_requested", "samples_per_cell_min",
+                    "samples_per_cell_max", "backend_requested", "granularity_requested",
+                    "arp_requested", "arp_modes", "shadow_state", "shadow_states", "cells",
+                    "thresholds"):
+            self.assertIn(key, provenance, "provenance carries no %r lane" % key)
+        self.assertEqual(provenance["schema"], tool.RECORD_SCHEMA)
+        self.assertEqual((provenance["commit"], provenance["dirty"]), ("1234abc", True))
+        self.assertEqual(provenance["argv"], ["--arm", "voxel0", "--samples", "7"],
+                         "the record does not say what it was run with")
+        self.assertEqual(provenance["samples_requested"], 7)
+        self.assertEqual(provenance["samples_per_cell_min"], 7)
+        self.assertEqual(provenance["node_set"], ["leaves"])
+        self.assertEqual(provenance["sizes"], ["1280x720"])
+        self.assertEqual(provenance["backend_requested"], ["hardware"])
+        self.assertEqual(provenance["granularity_requested"], ["voxel"])
+        self.assertEqual(provenance["arp_modes"], ["off"])
+        self.assertEqual(provenance["items_drawn_min"], 146)
+        self.assertEqual(provenance["thresholds"],
+                         {"min_samples": tool.MIN_CERTIFY_SAMPLES,
+                          "max_utilization_percent": tool.MAX_CERTIFY_UTILIZATION_PERCENT},
+                         "a record has to restate the gates its cells were judged against")
+
+    def test_the_command_line_that_produced_the_record_is_recorded(self) -> None:
+        """``build_provenance`` reads ``args.argv_seen``, so ``main`` has to set it.
+
+        Pinned against the source because the only way through ``main`` to the writer is a real sweep,
+        and this suite does not take a shared card to prove a wiring line is still there.
+        """
+        import ast
+        path = os.path.join(ROOT, "tools", "gpu_frame_time.py")
+        with open(path, "r", encoding="utf-8") as handle:
+            tree = ast.parse(handle.read())
+        body = next((node for node in tree.body
+                     if isinstance(node, ast.FunctionDef) and node.name == "main"), None)
+        self.assertIsNotNone(body, "the tool no longer defines main()")
+        setters = [node for node in ast.walk(body)
+                   if isinstance(node, ast.Assign)
+                   and any(isinstance(target, ast.Attribute) and target.attr == "argv_seen"
+                           for target in node.targets)]
+        self.assertEqual(len(setters), 1,
+                         "main must set args.argv_seen exactly once, not %d times" % len(setters))
+        self.assertTrue(any(isinstance(node, ast.Call)
+                            and getattr(node.func, "id", "") == "build_provenance"
+                            for node in ast.walk(body)),
+                        "main no longer builds a provenance block for the record it writes")
+
+    def test_a_repainted_shadow_map_is_named_rather_than_guessed(self) -> None:
+        tool = self.tool
+        record, timing = self._cell(tool)
+        painted = _instrumented(timing, shadow_state="repainted", in_frame="painted",
+                                paint_frames=3, samples=6)
+        provenance = tool.build_provenance(_Args(), [dict(record, timings=[painted])], 5.0,
+                                           git={"commit": "1", "dirty": False, "error": ""})
+        self.assertEqual(provenance["shadow_state"], "repainted")
+        self.assertEqual(provenance["shadow_states"]["repainted"], 1)
+        self.assertIn(provenance["shadow_state"], tool.SHADOW_STATES)
+        lines = tool.provenance_lines({"provenance": provenance, "arms": [], "verdict": {}})
+        self.assertTrue(any("repainted" in line for line in lines),
+                        "nothing printed says a paint happened inside the bracket: %s" % lines)
+
+    def test_the_block_survives_a_machine_that_cannot_answer_git(self) -> None:
+        """No commit is a stated state of the record, not a crash and not a silent blank."""
+        tool = self.tool
+        record, _timing = self._cell(tool)
+        provenance = tool.build_provenance(_Args(), [record], 5.0,
+                                           git={"commit": None, "dirty": None,
+                                                "error": "git: not found"})
+        self.assertIsNone(provenance["commit"])
+        audit = tool.classify_record({"provenance": provenance, "arms": [record], "verdict": {}},
+                                     current={"commit": None, "dirty": None})
+        self.assertFalse(audit["attributed"])
+        self.assertFalse(audit["quotable"])
+        self.assertTrue(any("UNATTRIBUTABLE" in line for line in audit["warnings"]),
+                        audit["warnings"])
+        self.assertIn("git: not found", " ".join(audit["warnings"]))
+
+    # -- the reader-facing warning --------------------------------------------
+
+    def test_a_record_from_another_commit_warns_and_never_touches_the_gpu(self) -> None:
+        tool = self.tool
+        payload = _record_payload(tool, [self._cell(tool)[0]])
+
+        def _no_card(*_args, **_kwargs):
+            raise AssertionError("the audit sampled the card")
+
+        import unittest.mock
+        with unittest.mock.patch.object(tool, "wgpu", _NoGraphics()), \
+                unittest.mock.patch.object(tool, "gpu_load", _no_card), \
+                unittest.mock.patch.object(tool, "GPU_LOAD_QUERY", ["__nothing__"]):
+            audit = tool.classify_record(payload, current={"commit": "ffff000", "dirty": False})
+        self.assertTrue(audit["stale"], "a different sha did not register as stale")
+        self.assertFalse(audit["quotable"], "stale numbers may not be quoted as this build's")
+        self.assertEqual(audit["commit"], "abc1234")
+        self.assertEqual(audit["current_commit"], "ffff000")
+        stale = [line for line in audit["warnings"] if line.startswith("STALE")]
+        self.assertEqual(len(stale), 1, audit["warnings"])
+        self.assertIn("abc1234", stale[0])
+        self.assertIn("ffff000", stale[0])
+        self.assertIn("predate this build", stale[0])
+        self.assertIn("re-recorded", stale[0])
+
+    def test_the_same_commit_does_not_warn(self) -> None:
+        tool = self.tool
+        payload = _record_payload(tool, [self._cell(tool)[0]])
+        audit = tool.classify_record(payload, current={"commit": "abc1234", "dirty": False})
+        self.assertFalse(audit["stale"])
+        self.assertTrue(audit["attributed"])
+        self.assertEqual([line for line in audit["warnings"] if line.startswith("STALE")], [],
+                         audit["warnings"])
+        self.assertTrue(audit["quotable"], audit["warnings"])
+
+    def test_a_dirty_checkout_is_named_beside_the_commit(self) -> None:
+        tool = self.tool
+        payload = _record_payload(tool, [self._cell(tool)[0]],
+                                  git={"commit": "abc1234", "dirty": True, "error": ""})
+        audit = tool.classify_record(payload, current={"commit": "abc1234", "dirty": False})
+        self.assertFalse(audit["stale"], "the sha matches, so the frames are of this build")
+        self.assertIn("DIRTY SOURCE", " ".join(audit["warnings"]), audit["warnings"])
+
+    def test_inspect_settles_a_record_file_without_writing_to_it(self) -> None:
+        import tempfile
+        tool = self.tool
+        path = os.path.join(tempfile.mkdtemp(prefix="atree_gft_inspect_"), "record.json")
+        tool.write_record(path, _record_payload(tool, [self._cell(tool)[0]]))
+        before = _read_bytes(path)
+        code, text = _quiet_main(tool, ["--inspect", path])
+        self.assertEqual(before, _read_bytes(path), "--inspect rewrote the file it read")
+        self.assertIn("provenance", text)
+        self.assertIn("abc1234", text)
+        self.assertIn("STALE", text, "the record is of a commit this checkout is not: %s" % text)
+        self.assertNotEqual(code, tool.EXIT_OK, "a record of another commit is not quotable here")
+
+    def test_inspect_refuses_a_file_that_is_not_there(self) -> None:
+        import tempfile
+        tool = self.tool
+        missing = os.path.join(tempfile.mkdtemp(prefix="atree_gft_absent_"), "nope.json")
+        code, text = _quiet_main(tool, ["--inspect", missing])
+        self.assertEqual(code, tool.EXIT_USAGE, text[-400:])
+        self.assertIn("could not read", text)
+
+    def test_inspect_answers_a_garbage_file_without_a_traceback(self) -> None:
+        import tempfile
+        tool = self.tool
+        path = os.path.join(tempfile.mkdtemp(prefix="atree_gft_junk_"), "record.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("{not json at all")
+        code, text = _quiet_main(tool, ["--inspect", path])
+        self.assertEqual(code, tool.EXIT_USAGE, text[-400:])
+        self.assertIn("not readable JSON", text)
+
+    # -- the legacy file the whole section exists for -------------------------
+
+    def test_the_recorded_baseline_reads_as_unattributable_and_uncertified(self) -> None:
+        """``tools/gpu_frame_time_baseline.json``, loaded without writing a byte of it.
+
+        It carries no provenance block, so it cannot be lined up with any checkout, and its own
+        ``verdict.arp`` withdraws the ARP mode while ``verdict.voxel_lod0_only_146_leaves`` states an
+        OVER-the-ceiling result over cells that include that mode. Both facts have to reach a reader
+        from the file alone, on a machine that is not going to re-measure anything.
+        """
+        tool = self.tool
+        before = _read_bytes(self.baseline)
+        payload, audit = tool.load_record(self.baseline, current={"commit": "ffff000",
+                                                                 "dirty": False})
+        self.assertEqual(before, _read_bytes(self.baseline),
+                         "the reader wrote to the tracked baseline")
+        self.assertTrue(audit["legacy"], "a record with no provenance block was not called legacy")
+        self.assertEqual(audit["schema"], tool.LEGACY_SCHEMA)
+        self.assertIsNone(audit["commit"])
+        self.assertFalse(audit["attributed"], "an unattributed record claimed a commit anyway")
+        self.assertFalse(audit["quotable"], "nothing in this file may be quoted against a checkout")
+        self.assertTrue(any(line.startswith("UNATTRIBUTABLE") for line in audit["warnings"]),
+                        "no warning called the record unattributable: %s" % audit["warnings"])
+        self.assertEqual(audit["cells_certified"], 0,
+                         "a record that never counted its frames cannot certify a cell")
+        self.assertTrue(audit["contradictions"],
+                        "the void arp lane and the arm verdict passed unnoticed")
+        pair = " ".join(audit["contradictions"])
+        self.assertIn("voxel_lod0_only_146_leaves", pair)
+        self.assertIn("verdict.arp", pair)
+        self.assertTrue(any(line.startswith("CONTRADICTION") for line in audit["warnings"]),
+                        audit["warnings"])
+        self.assertIn("both ARP modes", pair,
+                      "the sentence admitting it counted the voided mode is the one at fault")
+
+    def test_the_legacy_baseline_is_refused_on_write_but_still_reads(self) -> None:
+        """Old files stay readable, because destroying the evidence is not the same as fixing it.
+
+        What they may not do is be quoted, and what the writer may not do is make another one.
+        """
+        tool = self.tool
+        payload, _audit = tool.load_record(self.baseline, current={"commit": "ffff000"})
+        self.assertRaises(tool.ProvenanceError, tool.assert_record_consistent, payload)
+        self.assertTrue(tool.record_completeness_gaps(payload),
+                        "the legacy file was found to be complete")
+        self.assertFalse(tool.classify_record(payload)["quotable"])
+
+    def test_the_successor_record_on_disk_is_read_as_legacy_too(self) -> None:
+        """The file the next sweep leaves behind, when this checkout happens to hold one.
+
+        It is untracked, so this is opportunistic by construction: in a fresh worktree there is nothing
+        to read and the case says so. Where it exists it is the record a reader is most likely to
+        quote tomorrow, and today it certifies four cells that timed three frames each.
+        """
+        tool = self.tool
+        path = os.path.join(ROOT, "tools", "gpu_frame_time_last.json")
+        if not os.path.exists(path):
+            raise unittest.SkipTest("no previous sweep record in this checkout")
+        before = _read_bytes(path)
+        _payload, audit = tool.load_record(path, current={"commit": "ffff000", "dirty": False})
+        self.assertEqual(before, _read_bytes(path), "the reader wrote to the last run's record")
+        self.assertTrue(audit["legacy"])
+        self.assertFalse(audit["attributed"])
+        self.assertFalse(audit["quotable"])
+        self.assertGreaterEqual(len(audit["cells"]), 1)
+        self.assertEqual(audit["cells_certified"], 0,
+                         "a cell of three frames certified itself: %s" % audit["cells"])
+        self.assertEqual(audit["cells_uncertified"], len(audit["cells"]))
+        for cell in audit["cells"]:
+            self.assertIn("only %d timed frame(s)" % int(cell["samples"] or 0),
+                          " ".join(cell["gaps"]))
+            self.assertIsNone(cell["shadow_state"],
+                              "the record never asked, so the reader may not guess")
+
+    def test_a_record_of_three_frames_says_so_on_load(self) -> None:
+        """The successor's shape: certified cells, a card that was free, and nobody counted the frames.
+
+        ``tools/gpu_frame_time_last.json`` is untracked, so the same defect is reproduced here rather
+        than read out of a file that a later run overwrites.
+        """
+        import tempfile
+        tool = self.tool
+        record, timing = self._cell(tool, samples=3)
+        timing = dict(timing)
+        timing.pop("shadow_state")
+        timing.pop("shadow_evidence")
+        path = os.path.join(tempfile.mkdtemp(prefix="atree_gft_three_"), "last.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump({"arms": [dict(record, timings=[timing])], "ceiling_ms": 5.0,
+                       "cells_certified": 4, "card_peak_utilization_percent": 5}, handle)
+        _payload, audit = tool.load_record(path, current={"commit": "ffff000", "dirty": False})
+        self.assertTrue(audit["legacy"])
+        self.assertFalse(audit["attributed"])
+        self.assertEqual(audit["cells_certified"], 0,
+                         "a cell that timed three frames certified itself: %s" % audit["cells"])
+        self.assertEqual(audit["cells_uncertified"], 1)
+        self.assertIn("only 3 timed frame(s)", audit["cells"][0]["gaps"][0])
+        self.assertIsNone(audit["cells"][0]["shadow_state"])
+        self.assertTrue(any(line.startswith("UNCERTIFIED") and "only 3 timed frame(s)" in line
+                            for line in audit["warnings"]), audit["warnings"])
+        code, text = _quiet_main(tool, ["--inspect", path])
+        self.assertNotEqual(code, tool.EXIT_OK)
+        self.assertIn("legacy (no provenance block)", text)
+        self.assertIn("only 3 timed frame(s)", text)
+        self.assertIn("UNATTRIBUTABLE", text)
+
+    # -- the two verdicts that may not coexist --------------------------------
+
+    def test_a_void_arp_lane_and_a_pass_or_fail_arm_verdict_are_refused(self) -> None:
+        """The exact pair the baseline shipped, written out by hand, refused at the door.
+
+        Every cell of the arm is a cell the void lane withdrew, so the arm sentence has nothing left
+        to be about, and a record that says both may not be written.
+        """
+        import tempfile
+        tool = self.tool
+        record, timing = self._cell(tool)
+        on = dict(record, arp="on", timings=[dict(timing, arp_encoder_frames=6,
+                                                  frame_encoder_labels=[["atree-arp-frame"]] * 6)])
+        payload = {"provenance": tool.build_provenance(_Args(), [on], 5.0,
+                                                       git={"commit": "abc1234", "dirty": False,
+                                                            "error": ""}),
+                   "verdict": {"arp": "VOID -- this compares the shipped path with itself",
+                               "voxel0_only_leaves": "OVER the ceiling on 1 certified cell: "
+                                                     "6.820 ms against a 5.000 ms limit"},
+                   "arms": [on]}
+        bad = tool.verdict_contradictions(payload)
+        self.assertEqual(len(bad), 1, bad)
+        self.assertIn("arm 'voxel0'", bad[0])
+        self.assertIn("withdrawn by verdict.arp", bad[0])
+        self.assertRaises(tool.ProvenanceError, tool.assert_record_consistent, payload)
+        path = os.path.join(tempfile.mkdtemp(prefix="atree_gft_refuse_"), "contradictory.json")
+        self.assertRaises(tool.ProvenanceError, tool.write_record, path, payload)
+        self.assertFalse(os.path.exists(path), "a refused record still reached the disk")
+
+    def test_an_arm_verdict_quoting_only_the_withdrawn_mode_is_refused(self) -> None:
+        """The subtler shape: one surviving cell, and a sentence about the dead one's milliseconds.
+
+        The baseline did this in prose -- "1.801 ms off / 1.801 ms on" -- so the check reads the
+        figures a verdict prints and compares them with what the cells that survived the void measured.
+        """
+        tool = self.tool
+        mesh_off, off_timing = _mesh_cell(tool)
+        off_timing = _instrumented(off_timing, samples=6, utilization=0, shadow_state="cached")
+        off_record = dict(mesh_off, timings=[dict(off_timing, gpu_ms_median=3.200)])
+        mesh_on, on_timing = _mesh_cell(tool)
+        on_timing = _instrumented(on_timing, samples=6, utilization=0, shadow_state="repainted",
+                                  in_frame="painted", paint_frames=6)
+        on_record = dict(mesh_on, arp="on", timings=[dict(on_timing, gpu_ms_median=1.801)])
+        self.assertEqual(tool.cell_defects(off_record, off_record["timings"][0]), [],
+                         "the surviving cell has to be a sound one or rule 1 answers first")
+        payload = {"provenance": tool.build_provenance(_Args(), [off_record, on_record], 5.0,
+                                                       git={"commit": "abc1234", "dirty": False,
+                                                            "error": ""}),
+                   "verdict": {"arp": "VOID -- the on cells never carried the arp encoder",
+                               "mesh_only_leaves": "UNDER the ceiling: 1.801 ms best median"},
+                   "arms": [off_record, on_record]}
+        bad = tool.verdict_contradictions(payload)
+        self.assertEqual(len(bad), 1, bad)
+        self.assertIn("1.801", bad[0])
+        self.assertIn("no surviving cell of arm 'mesh' produces", bad[0])
+        self.assertRaises(tool.ProvenanceError, tool.assert_record_consistent, payload)
+
+    def test_the_writer_cannot_produce_the_pair_it_refuses(self) -> None:
+        """Run the same sweep through :func:`build_verdict` and the arm lane has no verdict left.
+
+        A void ``arp`` lane takes the ``arp=on`` cells out from under the arm, and with nothing
+        standing the lane reads UNSUPPORTED, which is not a result a reader can quote. The fault is not
+        merely caught on the way back in: the writer has no path to it.
+        """
+        tool = self.tool
+        record, timing = self._cell(tool)
+        on = dict(record, arp="on", timings=[dict(timing, arp_encoder_frames=0,
+                                                  frame_encoder_labels=[["atree-frame"]] * 6)])
+        payload = _record_payload(tool, [on])
+        self.assertTrue(payload["verdict"]["arp"].lower().startswith("void"),
+                        payload["verdict"]["arp"])
+        self.assertTrue(payload["verdict"]["voxel0_only_leaves"].lower().startswith("unsupported"),
+                        payload["verdict"]["voxel0_only_leaves"])
+        self.assertEqual(tool.verdict_contradictions(payload), [])
+        self.assertEqual(tool.record_completeness_gaps(payload), [])
+        import tempfile
+        path = os.path.join(tempfile.mkdtemp(prefix="atree_gft_written_"), "r.json")
+        self.assertEqual(tool.write_record(path, payload), path)
+        again, audit = tool.load_record(path, current={"commit": "abc1234", "dirty": False})
+        self.assertEqual(again["verdict"]["arp"], payload["verdict"]["arp"])
+        self.assertEqual(audit["contradictions"], [])
+        self.assertFalse(audit["quotable"],
+                         "an arm with no certified cell still read quotable: %s" % audit["cells"])
+
+    def test_a_record_with_no_provenance_block_is_not_written(self) -> None:
+        import tempfile
+        tool = self.tool
+        self.assertRaises(tool.ProvenanceError, tool.assert_record_consistent,
+                          {"verdict": {"arp": "MEASURED -- 2 cells"}})
+        self.assertRaises(tool.ProvenanceError, tool.assert_record_consistent,
+                          {"provenance": {"schema": "gpu-frame-time-record/1"}, "verdict": {}})
+        record, _timing = self._cell(tool)
+        payload = _record_payload(tool, [record])
+        self.assertTrue(os.path.exists(tool.write_record(
+            os.path.join(tempfile.mkdtemp(prefix="atree_gft_clean_"), "r.json"), payload)),
+            "a consistent record was refused")
+
+    def test_a_written_record_round_trips_as_quotable(self) -> None:
+        import tempfile
+        tool = self.tool
+        path = os.path.join(tempfile.mkdtemp(prefix="atree_gft_round_"), "record.json")
+        payload = _record_payload(tool, [self._cell(tool)[0]])
+        self.assertEqual(tool.write_record(path, payload), path)
+        again, audit = tool.load_record(path, current={"commit": "abc1234", "dirty": False})
+        self.assertEqual(again["provenance"]["commit"], "abc1234")
+        self.assertTrue(audit["attributed"])
+        self.assertFalse(audit["stale"])
+        self.assertEqual(audit["cells_certified"], 1, audit["cells"])
+        self.assertEqual(audit["cells_uncertified"], 0)
+        self.assertTrue(audit["quotable"], audit["warnings"])
+
+
+class EvidenceCertificationTest(unittest.TestCase):
+    """Thin evidence is a third state and has to look like one in every place it appears."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tool = _load_tool()
+
+    def _cell(self, tool, **over):
+        record, timing = _voxel_cell(tool)
+        return record, _instrumented(timing, **over)
+
+    def test_the_chosen_thresholds_are_stated_where_a_reader_sees_them(self) -> None:
+        """Five frames and a card under a fifth busy: the two numbers, and where each is printed.
+
+        The floor is the recorded grid's own: its five-pass cells still moved 5.803 against 2.207 ms
+        between runs, so five is the least evidence that can be called a median while being honest
+        about the spread. The contention ceiling is the utilization the tool already warns about, so
+        a cell is not certified by a standard the console does not already print.
+        """
+        tool = self.tool
+        self.assertEqual(tool.MIN_CERTIFY_SAMPLES, 5)
+        self.assertEqual(tool.MAX_CERTIFY_UTILIZATION_PERCENT, tool.BUSY_UTILIZATION_PERCENT)
+        self.assertEqual(sorted(tool.SHADOW_STATES), ["cached", "repainted", "unknown"])
+        record, timing = self._cell(tool, samples=6, utilization=0, shadow_state="cached")
+        text = tool.certification_lines([dict(record, timings=[timing])], 5.0)
+        self.assertIn("%d timed frames" % tool.MIN_CERTIFY_SAMPLES, text)
+        self.assertIn("%d%% " % tool.MAX_CERTIFY_UTILIZATION_PERCENT, text)
+        table = tool.format_table([dict(record, timings=[timing])], 5.0)
+        self.assertIn("at least %d timed frames and a card under %d%% utilization" % (
+            tool.MIN_CERTIFY_SAMPLES, tool.MAX_CERTIFY_UTILIZATION_PERCENT), table)
+        provenance = tool.build_provenance(_Args(), [dict(record, timings=[timing])], 5.0,
+                                           git={"commit": "1", "dirty": False, "error": ""})
+        self.assertEqual(provenance["thresholds"]["min_samples"], tool.MIN_CERTIFY_SAMPLES)
+
+    def test_three_frames_do_not_certify_a_cell(self) -> None:
+        tool = self.tool
+        record, timing = self._cell(tool, samples=3, utilization=0, shadow_state="cached")
+        gaps = tool.cell_evidence_gaps(record, timing)
+        self.assertEqual(len(gaps), 1, gaps)
+        self.assertIn("only 3 timed frame(s)", gaps[0])
+        self.assertIn(str(tool.MIN_CERTIFY_SAMPLES), gaps[0])
+        self.assertEqual(tool.cell_defects(record, timing), [],
+                         "thin evidence is not a defect, and must not be reported as one")
+        self.assertFalse(tool.cell_certified(record, timing, 5.0))
+        self.assertFalse(tool.cell_certification(record, timing, 5.0)["certified"])
+        self.assertTrue(tool.cell_certification(record, timing, 5.0)["defect_free"])
+        self.assertEqual(tool._evidence_cell(timing), "thin")
+        state, why = tool.acceptance_cell_state(record, timing, 5.0)
+        self.assertNotEqual(state, "PASS", "the grid passed a cell of three frames")
+        self.assertIn("only 3 timed frame(s)", " ".join(why))
+        self.assertEqual(tool.run_verdict([(record, timing, [], gaps)], 5.0)[0],
+                         tool.EXIT_INVALID_CELLS)
+        self.assertEqual(len(tool.thin_evidence_lines([(record, timing, [], gaps)])), 1)
+
+    def test_the_floor_itself_certifies_a_cell(self) -> None:
+        tool = self.tool
+        record, timing = self._cell(tool, samples=tool.MIN_CERTIFY_SAMPLES, utilization=19,
+                                    shadow_state="cached")
+        self.assertEqual(tool.cell_evidence_gaps(record, timing), [])
+        self.assertTrue(tool.cell_certified(record, timing, 5.0))
+        self.assertEqual(tool._evidence_cell(timing), "certified")
+        code, breach, invalid = tool.run_verdict([(record, timing, [], [])], 5.0)
+        self.assertEqual((code, breach, invalid), (tool.EXIT_OK, [], []))
+
+    def test_a_busy_card_does_not_certify_a_cell(self) -> None:
+        tool = self.tool
+        record, timing = self._cell(tool, samples=9, utilization=44, shadow_state="cached")
+        gaps = tool.cell_evidence_gaps(record, timing)
+        self.assertEqual(len(gaps), 1, gaps)
+        self.assertIn("44% utilization", gaps[0])
+        self.assertIn("20%", gaps[0], "the gate a cell has to clear is named in its own sentence")
+        self.assertFalse(tool.cell_certified(record, timing, 5.0))
+        self.assertEqual(tool._evidence_cell(timing), "busy")
+        self.assertEqual(tool.cell_certification(record, timing, 5.0)["card_utilization_percent"], 44)
+
+    def test_the_busier_of_the_two_card_readings_governs_the_cell(self) -> None:
+        """The sampler reads before and after the bracket; neither reading may be taken alone.
+
+        A cell that started on an idle card and finished on a busy one was contended while it ran.
+        """
+        tool = self.tool
+        record, timing = self._cell(tool, samples=9, utilization=1, shadow_state="cached")
+        timing["gpu_load_after"] = {"utilization_percent": 80, "memory_used_mib": 9000,
+                                   "sm_clock_mhz": 1900}
+        self.assertEqual(tool.card_utilization_percent_of(
+            timing["gpu_load_before"], timing["gpu_load_after"]), 80)
+        self.assertEqual(tool.card_utilization_percent(timing), 1,
+                         "the filed aggregate is what the cell recorded, not a re-read guess")
+        # ``time_frames`` files that aggregate off both readings, so a late spike is inside the
+        # record by the time a reader has it. Without the aggregate the two lanes alone decide it.
+        bare = dict(timing)
+        bare.pop("card_utilization_percent")
+        self.assertEqual(tool.card_utilization_percent(bare), 80)
+        self.assertIn("80% utilization", " ".join(tool.cell_evidence_gaps(record, bare)))
+
+    def test_a_cell_that_recorded_neither_lane_is_unknown_not_clean(self) -> None:
+        """The 2026-12 record of three frames looked certified because nothing ever asked.
+
+        A timing with no ``samples`` lane is judged by the record's audit rather than by an invented
+        count -- mid-run, the instrument is about to write it -- but it never reads as certified
+        evidence in a table or in a file.
+        """
+        tool = self.tool
+        record, timing = _voxel_cell(tool)
+        self.assertEqual(tool.cell_evidence_gaps(record, timing), [])
+        self.assertEqual(tool._evidence_cell(timing), "frames?+card?")
+        audit = tool.classify_record({"provenance": {},
+                                      "arms": [dict(record, timings=[timing])],
+                                      "verdict": {}}, current={"commit": "ffff000"})
+        self.assertEqual(len(audit["cells"]), 1)
+        self.assertFalse(audit["cells"][0]["certified"])
+        self.assertIn("never stated how many frames", audit["cells"][0]["gaps"][0])
+        self.assertEqual(audit["cells_certified"], 0)
+        self.assertTrue(any(line.startswith("UNCERTIFIED") for line in audit["warnings"]),
+                        audit["warnings"])
+
+    def test_a_thin_cell_still_reports_a_breach_it_measured(self) -> None:
+        """Short samples may not HIDE a slow frame; they may only not certify a fast one.
+
+        ``--samples 2 --ceiling 0.001`` has to leave by the ceiling door with the breach marked as
+        unfit to quote, or the evidence gate would turn a measured failure into a shrug.
+        """
+        tool = self.tool
+        record, timing = self._cell(tool, samples=2, utilization=0, shadow_state="cached")
+        timing["gpu_ms_median"] = 6.82
+        code, breach, invalid = tool.run_verdict(
+            [(record, timing, [], tool.cell_evidence_gaps(record, timing))], 5.0)
+        self.assertEqual(code, tool.EXIT_OVER_CEILING)
+        self.assertEqual(len(breach), 1, breach)
+        self.assertIn("6.820 ms", breach[0])
+        self.assertIn("NOT CERTIFIED", breach[0])
+        self.assertEqual(invalid, [])
+
+    def test_the_certification_block_prints_beside_the_milliseconds(self) -> None:
+        tool = self.tool
+        thin_record, thin = self._cell(tool, samples=2, utilization=0, shadow_state="repainted",
+                                       paint_frames=2)
+        good_record, good = self._cell(tool, samples=6, utilization=0, shadow_state="cached")
+        text = tool.certification_lines(
+            [dict(thin_record, timings=[thin]), dict(good_record, timings=[good])], 5.0,
+            ["verdict.mesh_only_leaves disagrees with verdict.arp"])
+        self.assertIn("NOT CERTIFIED (2 frame(s)", text)
+        self.assertIn("certified (6 frame(s)", text)
+        self.assertIn("repainted(2/2 frames)", text)
+        self.assertIn("VERDICT CONTRADICTION", text)
+        self.assertIn("1 of 2 cell(s) certify", text)
+
+    def test_the_table_carries_the_shadow_and_evidence_columns(self) -> None:
+        tool = self.tool
+        for column in ("shadow", "evid"):
+            self.assertIn(column, tool.TABLE_HEADERS)
+        record, timing = self._cell(tool, samples=3, utilization=0, shadow_state="repainted",
+                                    paint_frames=1, frames=3)
+        table = tool.format_table([dict(record, timings=[timing])], 5.0)
+        self.assertIn("repainted(1/3 frames)", table)
+        self.assertIn("thin", table)
+        self.assertIn("evid = can this cell's milliseconds be quoted at all", table,
+                      "the legend has to say what the column is, not just print a word")
+        self.assertIn("shadow = whether the timed frames painted the shadow map", table)
+
+    def test_the_record_counts_certified_cells_strictly(self) -> None:
+        """``cells_certified`` used to count a 3-frame cell on a busy card as certified evidence."""
+        import tempfile
+        tool = self.tool
+        thin_record, thin = self._cell(tool, samples=3, utilization=60, shadow_state="unknown")
+        good_record, good = self._cell(tool, samples=8, utilization=0, shadow_state="cached")
+        good_record = dict(good_record, timings=[good])
+        thin_record = dict(thin_record, timings=[thin])
+        records = [thin_record, good_record]
+        rows = [(rec, rec["timings"][0], tool.cell_defects(rec, rec["timings"][0]),
+                 tool.cell_evidence_gaps(rec, rec["timings"][0])) for rec in records]
+        payload = _record_payload(tool, records)
+        payload["cells_certified"] = len([row for row in rows if not row[2] and not row[3]])
+        payload["cells_thin_evidence"] = len([row for row in rows if row[3] and not row[2]])
+        self.assertEqual(payload["cells_certified"], 1)
+        self.assertEqual(payload["cells_thin_evidence"], 1)
+        self.assertEqual(payload["provenance"]["cells"], 2)
+        self.assertEqual(payload["provenance"]["samples_per_cell_min"], 3)
+        self.assertEqual(payload["provenance"]["shadow_state"], "unknown")
+        path = os.path.join(tempfile.mkdtemp(prefix="atree_gft_counts_"), "r.json")
+        tool.write_record(path, payload)
+        _again, audit = tool.load_record(path, current={"commit": "abc1234", "dirty": False})
+        self.assertEqual(audit["cells_certified"], 1)
+        self.assertEqual(audit["cells_uncertified"], 1)
+        self.assertTrue(audit["quotable"],
+                        "one certified cell is enough to quote that cell: %s" % audit["warnings"])
+
+
+class ShadowEvidenceTest(unittest.TestCase):
+    """Where the shadow lane's answer comes from, and what it is allowed to claim.
+
+    The rule is that the renderer is ASKED, not assumed: ``stats()["arp"]["stages"]["shadow"]`` is the
+    shadow stage's own report and it carries SPEC 5.3's ``shadow_paints`` and ``shadow_reused``, and
+    the recorded per-frame pass labels are read beside it. All three answers -- painted inside the
+    bracket, reused a map painted before it, ran no prepass at all -- are different quantities, and a
+    cell that states the wrong one is the difference between an ARP frame and a shipped frame, which
+    here is worth milliseconds.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tool = _load_tool()
+
+    def _state(self, paints=None, reuses=None, reported=True, present=True, available=True):
+        """A :func:`renderer_voxel_state` reading, built from the ARP shape ``stats()`` answers with."""
+        arp = {"active": True, "enabled": True,
+               "stages": {"reported": True,
+                          "shadow": ({"reported": reported, "enabled": True,
+                                      "shadow_paints": paints, "shadow_reused": reuses,
+                                      "encodes": 4} if present else {})}}
+        return {"available": available, "voxel_backend": "hardware",
+                "voxel_granularity": "voxel",
+                "shadow": self.tool.renderer_shadow_lane(arp)}
+
+    def test_the_lane_reads_the_shadow_stages_own_counters(self) -> None:
+        tool = self.tool
+        lane = tool.renderer_shadow_lane({"active": True, "stages": {"reported": True, "shadow": {
+            "reported": True, "enabled": True, "shadow_paints": 11, "shadow_reused": 5,
+            "encodes": 16}}})
+        self.assertEqual((lane["present"], lane["reported"]), (True, True))
+        self.assertEqual((lane["paints"], lane["reuses"], lane["encodes"]), (11, 5, 16))
+        self.assertTrue(lane["enabled"])
+        self.assertTrue(lane["arp_active"])
+
+    def test_a_stage_that_has_never_reported_is_not_read_as_zero_paints(self) -> None:
+        """``reported: false`` means the lane measured nothing, not that the map was not painted."""
+        tool = self.tool
+        lane = tool.renderer_shadow_lane({"active": False, "stages": {"reported": False}})
+        self.assertFalse(lane["present"])
+        self.assertIsNone(lane["paints"])
+        evidence = tool.shadow_evidence({"available": True, "shadow": lane},
+                                        {"available": True, "shadow": lane}, [])
+        self.assertEqual(evidence["shadow_in_frame"], "unreadable")
+        self.assertEqual(evidence["shadow_state"], "unknown")
+
+    def test_the_counter_deltas_across_the_cell_decide_the_state(self) -> None:
+        tool = self.tool
+        before = self._state(paints=20, reuses=4)
+        painted = tool.shadow_evidence(before, self._state(paints=26, reuses=4),
+                                      [{"encoder_labels": ["atree-arp-frame"],
+                                        "pass_ms": {"arp-shadow-paint": 0.4}}] * 6)
+        self.assertEqual(painted["shadow_state"], "repainted")
+        self.assertEqual(painted["shadow_in_frame"], "painted")
+        self.assertEqual(painted["paints_delta"], 6)
+        self.assertEqual(painted["paint_frames"], 6)
+        self.assertIn("painted the shadow map inside the bracket", painted["note"])
+        reused = tool.shadow_evidence(before, self._state(paints=20, reuses=10),
+                                     [{"encoder_labels": ["atree-arp-frame"],
+                                       "pass_ms": {"arp_ao_gtao": 0.5}}] * 6)
+        self.assertEqual(reused["shadow_state"], "cached")
+        self.assertEqual(reused["shadow_in_frame"], "reused")
+        self.assertEqual(reused["reuses_delta"], 6)
+        self.assertEqual(reused["paint_frames"], 0)
+        self.assertIn("outside the bracket", reused["note"])
+
+    def test_the_shipped_path_answers_no_prepass_rather_than_nothing(self) -> None:
+        """A shipped frame has no shadow stage to ask, and that is a read answer, not a missing one."""
+        tool = self.tool
+        shipped = {"available": True, "shadow": tool.renderer_shadow_lane(None)}
+        evidence = tool.shadow_evidence(shipped, shipped,
+                                       [{"encoder_labels": ["atree-frame"],
+                                         "pass_ms": {"pass_0": 1.5}}] * 6)
+        self.assertEqual(evidence["shadow_in_frame"], "none")
+        self.assertEqual(evidence["shadow_state"], "cached")
+        self.assertIn("the shipped path has none", evidence["note"])
+        self.assertEqual(tool._shadow_cell({"shadow_state": "cached",
+                                           "shadow_evidence": evidence}), "cached(no prepass)")
+
+    def test_a_recorded_paint_label_outranks_a_silent_counter(self) -> None:
+        """A frame that names ``arp-shadow-paint`` in its own bracket was painted, counters or not.
+
+        The counters are cumulative over the renderer's life and can be moved by anything else in the
+        process; the label is a fact about the frame that was timed.
+        """
+        tool = self.tool
+        before = self._state(paints=20, reuses=40)
+        after = self._state(paints=20, reuses=46)
+        rows = ([{"encoder_labels": ["atree-arp-frame"],
+                  "pass_ms": {"arp-shadow-paint": 0.31, "pass_0": 3.9}}] * 2 +
+                [{"encoder_labels": ["atree-arp-frame"], "pass_ms": {"pass_0": 3.8}}] * 4)
+        evidence = tool.shadow_evidence(before, after, rows)
+        self.assertEqual(evidence["shadow_state"], "repainted")
+        self.assertEqual((evidence["paint_frames"], evidence["frames"]), (2, 6))
+        self.assertEqual(evidence["paints_delta"], 0)
+        self.assertEqual(tool._shadow_cell({"shadow_state": "repainted",
+                                            "shadow_evidence": evidence}), "repainted(2/6 frames)")
+
+    def test_a_renderer_that_could_not_answer_stays_unknown(self) -> None:
+        tool = self.tool
+        blind = {"available": False}
+        evidence = tool.shadow_evidence(blind, blind,
+                                       [{"encoder_labels": ["atree-arp-frame"], "pass_ms": {}}])
+        self.assertEqual(evidence["shadow_state"], "unknown")
+        self.assertFalse(evidence["counters_readable"])
+        self.assertEqual(tool._shadow_cell({"shadow_evidence": evidence}), "unrecorded")
+        self.assertEqual(tool._shadow_cell({"shadow_state": "cached", "shadow_evidence":
+                                           {"shadow_in_frame": "reused"}}), "cached(reused map)")
+        self.assertEqual(tool.shadow_state_of({}), "unknown")
+
+    def test_every_timing_the_instrument_writes_carries_the_shadow_lane(self) -> None:
+        """A stalled cell answers the shadow question too, because it still gets a row in the table.
+
+        ``stalled_timing`` is the only other producer of a timing dict, and a record whose fast cells
+        say ``cached`` while its wedged ones say nothing is a record a reader has to guess at.
+        """
+        tool = self.tool
+        rows = [{"encoder_labels": ["atree-arp-frame"], "pass_ms": {"arp-shadow-paint": 0.4}}]
+        timing = tool.stalled_timing(1280, 720, 1, "map readback stalled",
+                                     state=self._state(paints=20, reuses=4), rows=rows,
+                                     channel="base_color")
+        self.assertEqual(timing["samples"], len(rows),
+                         "a stalled cell claims frames it never resolved")
+        self.assertEqual(timing["shadow_state"], "repainted", timing["shadow_evidence"])
+        self.assertEqual(timing["shadow_evidence"]["paint_frames"], 1)
+        self.assertIsNone(timing["card_utilization_percent"],
+                         "a stalled cell invented a card reading")
+        self.assertEqual(tool._evidence_cell(timing), "thin+card?",
+                         "a stalled cell invents neither a frame count nor a card reading")
+        self.assertTrue(tool.cell_defects({"arm": "voxel0", "arp": "on"}, timing))
+
+    def test_a_fresh_record_may_not_omit_the_lanes_only_the_writer_knows(self) -> None:
+        """A record written without ``samples`` or a shadow lane is next week's legacy file.
+
+        Refusing at the writer is the one place both facts are free; by the time a reader holds the
+        file, "the cell painted nothing" and "nobody looked" are indistinguishable.
+        """
+        import tempfile
+        tool = self.tool
+        record, timing = _voxel_cell(tool)
+        bare = _record_payload(tool, [dict(record, timings=[timing])])
+        gaps = tool.record_completeness_gaps(bare)
+        self.assertIn("states no frame count", " ".join(gaps))
+        self.assertIn("states no shadow lane", " ".join(gaps))
+        self.assertRaises(tool.ProvenanceError, tool.assert_record_consistent, bare)
+        path = os.path.join(tempfile.mkdtemp(prefix="atree_gft_bare_"), "bare.json")
+        self.assertRaises(tool.ProvenanceError, tool.write_record, path, bare)
+        self.assertFalse(os.path.exists(path))
+        half = tool.record_provenance(bare)
+        half["thresholds"] = {"min_samples": 1, "max_utilization_percent": 99}
+        self.assertIn("does not restate the evidence thresholds",
+                      " ".join(tool.record_completeness_gaps(bare)))
+
+
+
+class AcceptanceEvidenceTest(unittest.TestCase):
+    """The four-cell answer states its evidence too, or it is the old verdict with a new table."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tool = _load_tool()
+
+    def _cell(self, tool, arm, **over):
+        record, timing = (_mesh_cell(tool) if arm == "mesh" else _voxel_cell(tool))
+        timing = _instrumented(timing, samples=over.pop("samples", 6), utilization=0,
+                               shadow_state="cached")
+        return dict(record, timings=[timing]), timing
+
+    def test_a_thin_cell_is_not_a_pass_in_the_acceptance_grid(self) -> None:
+        tool = self.tool
+        record, timing = self._cell(tool, "voxel0", samples=4)
+        state, why = tool.acceptance_cell_state(record, timing, 5.0)
+        self.assertEqual(state, "INVALID", "the grid called a 4-frame cell a PASS")
+        self.assertIn("only 4 timed frame(s)", " ".join(why))
+
+    def test_the_acceptance_row_carries_the_evidence_it_was_judged_on(self) -> None:
+        """A PASS that does not say how many frames it took is the claim this grid exists to avoid."""
+        tool = self.tool
+        payload, lines = self._grid(tool, samples=6)
+        self.assertEqual(payload["evidence_floor"],
+                         {"min_samples": tool.MIN_CERTIFY_SAMPLES,
+                          "max_utilization_percent": tool.MAX_CERTIFY_UTILIZATION_PERCENT})
+        rows = [row for row in payload["cells"].values() if row.get("state") == "PASS"]
+        self.assertEqual(len(rows), 2, "the clean grid did not pass both arms: %s" % payload["cells"])
+        for row in rows:
+            self.assertEqual(row["samples"], 6)
+            self.assertEqual(row["card_utilization_percent"], 0)
+            self.assertEqual(row["shadow_state"], "cached")
+            self.assertTrue(row["certified"])
+            self.assertEqual(row["evidence_gaps"], [])
+        self.assertIn("frames 6 shadow cached", " ".join(lines))
+
+    def test_a_thin_cell_keeps_its_row_and_loses_its_pass(self) -> None:
+        """Two frames is stated as the problem, not quietly left out of the answer."""
+        tool = self.tool
+        payload, _lines = self._grid(tool, samples=2)
+        thin = [row for row in payload["cells"].values() if row.get("samples") == 2]
+        self.assertEqual(len(thin), 2, payload["cells"])
+        for row in thin:
+            self.assertEqual(row["state"], "INVALID")
+            self.assertFalse(row["certified"])
+            self.assertIn("only 2 timed frame(s)", " ".join(row["evidence_gaps"]))
+            self.assertIn("only 2 timed frame(s)", " ".join(row["defects"]))
+        self.assertEqual(tool.acceptance_exit(payload), tool.EXIT_INVALID_CELLS)
+
+    def _grid(self, tool, samples):
+        """The two 1280x720 cells, reported the way ``--acceptance`` reports them."""
+        mesh, _mesh_timing = self._cell(tool, "mesh", samples=samples)
+        voxel, _voxel_timing = self._cell(tool, "voxel0", samples=samples)
+        verdicts = [(rec, rec["timings"][0], tool.cell_defects(rec, rec["timings"][0]),
+                     tool.cell_evidence_gaps(rec, rec["timings"][0]))
+                    for rec in (mesh, voxel)]
+        lines, _gaps, payload = tool.acceptance_report(
+            [mesh, voxel], verdicts, ["mesh", "voxel0"], [(1280, 720), (1920, 1080)], 5.0)
+        return payload, lines
 
 
 if __name__ == "__main__":

@@ -269,6 +269,7 @@ Usage
     py -3.11 tools/gpu_frame_time.py --acceptance voxel0 --samples 25 --json /tmp/voxel0.json
     py -3.11 tools/gpu_frame_time.py --list-node-sets
     py -3.11 tools/gpu_frame_time.py --allow-untextured
+    py -3.11 tools/gpu_frame_time.py --inspect tools/gpu_frame_time_last.json
 
 ``--material`` is the repeatable short form of ``--materials``; both name ``ROW=T3D_PATH`` and
 both go through the same binder, so one flag cannot silently disagree with the other.
@@ -298,6 +299,35 @@ appended rather than renumbered, because callers read the numbers. A run can hol
 a defect at once; the breach takes the code, since it is the claim that was actually measured,
 and both lists are printed in words. :func:`run_verdict` is the single place that decides.
 
+What a record has to say about itself
+-------------------------------------
+Every file the sweep writes carries a ``provenance`` block: the short commit sha and dirty flag it was
+measured at, how many frames each cell actually resolved, the backend, granularity, node set, drawn
+item count and ARP mode it swept, whether the shadow map was painted inside the bracket, and the two
+evidence thresholds the cells were judged against. It exists because
+``tools/gpu_frame_time_baseline.json`` recorded thirty cells whose milliseconds were quoted for days
+with none of those facts written down, while its own ``verdict.arp`` lane withdrew the ARP measurement
+and ``verdict.voxel_lod0_only_146_leaves`` still stated an OVER-the-ceiling result over cells that
+included it.
+
+Two doors hold that shut. At WRITE time :func:`write_record` refuses a payload with no provenance
+block, one that leaves a cell's frame count or shadow lane out, and one whose verdict lanes contradict
+each other (:func:`verdict_contradictions`); the previous file stays on disk and the run leaves by
+``EXIT_INVALID_CELLS``. At READ time :func:`classify_record` needs no device and no asset: it labels a
+provenance-less file ``legacy`` and unattributable, warns when the recorded sha is not this checkout's,
+names every cell that is uncertified because it timed too few frames or ran while the card was busy,
+and withholds ``quotable`` until all of that is clean. ``--inspect FILE`` runs the read and prints the
+answer without writing, so "may this number be believed" costs a second rather than a sweep.
+
+A cell is CERTIFIED on three conditions, restated in every record it appears in: no defect
+(:func:`cell_defects`), at least :data:`MIN_CERTIFY_SAMPLES` timed frames, and card utilization under
+:data:`MAX_CERTIFY_UTILIZATION_PERCENT` (:func:`cell_evidence_gaps`). The first is about the frame being
+the scene at all, the other two about there being enough of it to name a median, and only the first was
+ever checked. ``shadow_state`` is the third question -- cached, repainted or unknown -- and it is read
+off ``stats()["arp"]["stages"]["shadow"]``, the shadow stage's own paint/reuse counters, beside the
+recorded pass labels, because a cell that paid for a depth pass is not the same workload as one that
+sampled a map painted before the bracket.
+
 One 12 GiB card does not hold every arm at once
 -----------------------------------------------
 Tier D's LOD0 voxel ladder reaches the renderer as 18.7 M vertices and 84 M indices, and
@@ -319,6 +349,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -1078,6 +1109,825 @@ def gpu_load() -> Dict[str, Any]:
 
 
 # -----------------------------------------------------------------------------
+# what a record has to say about itself
+# -----------------------------------------------------------------------------
+#
+# This section exists because of one file. ``tools/gpu_frame_time_baseline.json`` stated
+# ``verdict.voxel_lod0_only_146_leaves = "OVER the ceiling, in every run, without exception"`` above
+# ``verdict.arp = "VOID -- this compares the shipped path with itself"``. Read in that order, the file
+# says the shipped voxel arm misses a 5 ms budget; the genuine measurement of the arm is under it.
+# Two development agents were spent on the phantom before the second line was opened. The same file
+# carries no commit sha, no frame count and no word about whether a shadow map was painted inside the
+# bracket it timed, so nothing in it can be lined up against the code it supposedly measured.
+#
+# So the record now says all of that at record time, the writer refuses to emit a verdict pair that
+# contradicts itself, thin or contended evidence is uncertified rather than certified, and a reader
+# who opens an old file is told it is unattributable before they can quote it. None of it needs a
+# device: every function here is a file read, a ``git`` call, or arithmetic on a dict.
+
+#: Schema tag every record written from here on carries, and the first thing a loader reads. The
+#: recorded baseline has no such tag and no provenance block, which is what :data:`LEGACY_SCHEMA`
+#: names, and what :func:`classify_record` refuses to treat as a measurement of anything.
+RECORD_SCHEMA = "gpu-frame-time-record/2"
+
+#: The name a record with no provenance block is filed under by :func:`classify_record`.
+LEGACY_SCHEMA = "legacy (no provenance block)"
+
+#: The key the provenance block lives under.
+PROVENANCE_KEY = "provenance"
+
+#: Fewest timed frames a cell may hold and still be called CERTIFIED.
+#:
+#: Taken from the recorded grid rather than invented: that file ran every cell 5 times (one first
+#: pass plus four best-of passes) and STILL watched one mesh 1920x1080 cell move between a 5.803 ms
+#: median and a 2.207 ms median on identical code. Five pass-to-pass medians are the fewest that can
+#: show a disagreement of that size as the card being taken rather than hide it as a result; at three
+#: the median of a single contended frame IS the reported number. The tool's own ``--samples`` default
+#: is 15 frames per cell, so this refuses sweeps typed down to one or two, not runs as documented.
+MIN_CERTIFY_SAMPLES = 5
+
+#: Card utilisation at or above which a cell's milliseconds belong to the queue and not to the frame.
+#: This is deliberately :data:`BUSY_UTILIZATION_PERCENT` itself, the number that already prints "the
+#: medians include another process's work": an instrument that warns at 20 percent and then certifies
+#: at 99 would be documenting its own contradiction. The card this repo measures on is shared with
+#: other agent worktrees on the box, so contention is the normal state, not an exceptional one.
+MAX_CERTIFY_UTILIZATION_PERCENT = BUSY_UTILIZATION_PERCENT
+
+#: The three answers ``shadow_state`` may hold.
+#:
+#: ``repainted`` -- at least one timed frame painted the shadow map inside the bracket, so the cell
+#: timed a strictly more expensive frame than one that did not. ``cached`` -- the bracket holds no
+#: shadow paint cost, either because a painted map was reused or because the pipeline that ran has no
+#: shadow prepass to begin with (shipped path: ``shadow`` is an ARP stage, and the shipped frame
+#: carries none). ``unknown`` -- the renderer could not answer, which is never a polite synonym for
+#: one of the other two. Which of the two ``cached`` cases actually ran is in
+#: ``shadow_evidence.shadow_in_frame``, and the printed column says so beside the state.
+SHADOW_STATES = ("cached", "repainted", "unknown")
+
+#: The pass label the shadow stage opens to paint its map (``arp-shadow-paint``), and the token every
+#: pass of that stage carries (``arp-shadow-*``). A bracket that holds a paint pass held a repaint no
+#: matter what the counters say, which is why the recorded labels corroborate :data:`SHADOW_STATES`
+#: rather than being guessed from them.
+SHADOW_PAINT_TOKEN = "shadow-paint"
+SHADOW_PASS_TOKEN = "arp-shadow"
+
+#: A verdict lane that begins with one of these words has withdrawn its own evidence. The comparison
+#: is on the leading word, because a lane that argues about a void ("VOID -- this compares the shipped
+#: path with itself") is still a void lane, while a lane that merely mentions the word in mid sentence
+#: after stating a result is not withdrawing anything.
+DISQUALIFYING_VERDICT_WORDS = ("void", "voided", "withdrawn", "retracted", "unmeasured",
+                               "invalid", "unusable", "disqualified", "unsupported", "uncertified",
+                               "unattributable")
+
+#: Phrases that make a verdict lane ASSERT a ceiling result, which is what a void lane may not leave
+#: another lane free to do.
+CEILING_CLAIM_PHRASES = ("under the ceiling", "over the ceiling", "inside the ceiling",
+                         "meets the ceiling", "misses the ceiling", "clears the ceiling",
+                         "breaks the ceiling", "over budget", "under budget", "pass", "fail")
+
+#: Which arm a verdict lane name is about, and the spellings that lane has been written under. The
+#: recorded baseline calls its voxel arm ``voxel_lod0_only_146_leaves`` while a fresh sweep writes
+#: ``voxel0_only_146_leaves``; a reader that matched only today's spelling would find no arm at all in
+#: the old lane, and the fault it exists to catch is sitting in that lane's sentence.
+ARM_LANE_ALIASES = {"mesh": ("mesh",),
+                    "voxel0": ("voxel0", "voxel_lod0", "lod0", "voxel")}
+
+#: The arms a record may hold cells for, and the order its verdict lanes are written in.
+ARM_LANE_NAMES = tuple(ARM_LANE_ALIASES)
+
+#: How an arm lane admits that it counted the switched mode, whose cells a void ``arp`` lane withdraws.
+#: Deliberately phrases rather than the bare word "arp": an arm lane that says "arp off cells only" is
+#: naming the mode it EXCLUDED, which is the safe thing to say.
+ARP_MODE_CITATIONS = ("both arp modes", "both arp", "arp=on", "arp on", "both modes",
+                      "on modes", "the on cells", "both arp mode")
+
+
+class ProvenanceError(RuntimeError):
+    """A record that cannot say what it was measured at, or that contradicts itself.
+
+    Not a :class:`ProbeError`: nothing failed to measure. The RECORD is the thing at fault -- it names
+    no commit, or it states a ceiling verdict in one field while another field withdraws the evidence
+    for it. :func:`write_record` raises this instead of writing, and :func:`main` refuses the run.
+    """
+
+
+def git_provenance(cwd: Optional[str] = None) -> Dict[str, Any]:
+    """``{commit, dirty, error}`` for the checkout ``cwd`` stands in. No device, no frames.
+
+    ``commit`` is the short sha the measured code was built from and ``dirty`` says whether tracked
+    files differed from it at the moment of measurement -- a dirty checkout means the record describes
+    code that no commit names, which is exactly the case a later reader cannot reconstruct. Both are
+    ``None`` when git cannot answer, and the reason rides along in ``error`` so the record says what
+    it could not learn instead of leaving a blank that reads as clean.
+    """
+    root = cwd or REPO_ROOT
+    out: Dict[str, Any] = {"commit": None, "dirty": None, "error": ""}
+
+    def _run(args: Sequence[str]) -> Optional[str]:
+        try:
+            raw = subprocess.check_output(list(args), cwd=root, stderr=subprocess.DEVNULL,
+                                          timeout=30.0)
+        except Exception as exc:
+            out["error"] = " ".join(str(exc).split())[:160] or type(exc).__name__
+            return None
+        return raw.decode("utf-8", "replace")
+
+    sha = _run(["git", "rev-parse", "--short", "HEAD"])
+    if sha is None:
+        return out
+    out["commit"] = sha.strip() or None
+    status = _run(["git", "status", "--porcelain"])
+    if status is not None:
+        out["dirty"] = bool([line for line in status.splitlines() if line.strip()])
+    return out
+
+
+def card_utilization_percent_of(before: Optional[Dict[str, Any]],
+                                after: Optional[Dict[str, Any]]) -> Optional[int]:
+    """The busiest of two :func:`gpu_load` readings, or ``None`` when neither answered."""
+    seen: List[int] = []
+    for lane in (before, after):
+        if not isinstance(lane, dict):
+            continue
+        try:
+            seen.append(int(float(lane.get("utilization_percent"))))
+        except (TypeError, ValueError):
+            continue
+    return max(seen) if seen else None
+
+
+def card_utilization_percent(timing: Dict[str, Any]) -> Optional[int]:
+    """The busiest the card said it was around this cell, or ``None`` when nothing answered.
+
+    The sampler runs before and after the timed frames, never inside the bracket, so this qualifies
+    the number rather than explaining it. ``None`` is an honest third state: a machine with no vendor
+    tool is not a machine whose card was idle.
+    """
+    recorded = timing.get("card_utilization_percent")
+    if recorded is not None:
+        try:
+            return int(float(recorded))
+        except (TypeError, ValueError):
+            pass
+    return card_utilization_percent_of(timing.get("gpu_load_before"),
+                                       timing.get("gpu_load_after"))
+
+
+def _shadow_counters(state: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """The ``shadow`` lane of one :func:`renderer_voxel_state` reading, defensively."""
+    lane = (state or {}).get("shadow")
+    return lane if isinstance(lane, dict) else {}
+
+
+def shadow_evidence(before: Optional[Dict[str, Any]], after: Optional[Dict[str, Any]],
+                    rows: Optional[Sequence[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """Did THIS cell's timed frames paint the shadow map, reuse one, or carry none at all?
+
+    Answered from the renderer's own counters, never from the milliseconds:
+    ``stats()["arp"]["stages"]["shadow"]`` is the shadow stage's own report and it carries
+    ``shadow_paints`` and ``shadow_reused`` (``advrender/shadow.py`` calls the cache hit by SPEC 5.3's
+    name), so reading the pair across the cell says which frames paid for a paint. ``before`` and
+    ``after`` are the two :func:`renderer_voxel_state` readings that bracket the frames, and the
+    counters are cumulative over the renderer's life, so the DELTA is the cell's.
+
+    The recorded labels of the timed frames are read too, and they outrank an unreadable counter:
+    ``arp-shadow-paint`` inside the bracket is the paint pass happening in the frame that was timed,
+    which is a fact about the frame rather than a fact about the bookkeeping.
+    """
+    rows = list(rows or [])
+    paint_frames = 0
+    shadow_frames = 0
+    for row in rows:
+        labels = list((row.get("pass_ms") or {}).keys()) + list(row.get("encoder_labels") or [])
+        if any(SHADOW_PAINT_TOKEN in str(label) for label in labels):
+            paint_frames += 1
+        if any(SHADOW_PASS_TOKEN in str(label) for label in labels):
+            shadow_frames += 1
+    first, last = _shadow_counters(before), _shadow_counters(after)
+    # ``stats()`` raising is the one way this lane can be silent for a reason that is not an answer.
+    readable = bool((before or {}).get("available") and (after or {}).get("available"))
+    paints = reuses = None
+    if last.get("paints") is not None and first.get("paints") is not None:
+        paints = max(0, int(last["paints"]) - int(first["paints"] or 0))
+    if last.get("reuses") is not None and first.get("reuses") is not None:
+        reuses = max(0, int(last["reuses"]) - int(first["reuses"] or 0))
+    arp_frames = sum(1 for row in rows if ARP_FRAME_ENCODER in (row.get("encoder_labels") or []))
+    reported = bool(last.get("reported")) and paints is not None
+    if paints is not None and paints > 0 or paint_frames:
+        in_frame = "painted"
+    elif reported and (reuses or 0) > 0:
+        in_frame = "reused"
+    elif reported and paints == 0 and (reuses or 0) == 0 and not shadow_frames:
+        in_frame = "none"
+    elif (not last.get("present") and readable and not shadow_frames
+            and arp_frames == 0 and rows):
+        # No shadow stage has ever reported for this renderer AND not one timed frame went through
+        # the ARP pipeline: the shipped path has no shadow prepass, so there is nothing to paint or
+        # reuse. That is a read answer, not a missing one.
+        in_frame = "none"
+    else:
+        in_frame = "unreadable"
+    state = {"painted": "repainted", "reused": "cached", "none": "cached",
+             "unreadable": "unknown"}[in_frame]
+    notes = {
+        "painted": "at least one timed frame painted the shadow map inside the bracket, so this "
+                   "cell timed the expensive version of the frame",
+        "reused": "the timed frames reused a shadow map painted outside the bracket, so no paint "
+                  "cost is inside this number",
+        "none": "no shadow prepass ran in the timed frames (the shipped path has none), so this "
+                "number carries neither a paint nor a reuse of a depth map; it is not comparable "
+                "with an ARP cell on the shadow lane",
+        "unreadable": "the renderer could not answer the shadow stage's paint/reuse counters and no "
+                      "shadow pass label was recorded, so the shadow cost inside this number is "
+                      "unknown rather than zero",
+    }[in_frame]
+    return {
+        "shadow_in_frame": in_frame,
+        "shadow_state": shadow_state_of({"shadow_in_frame": in_frame}),
+        "note": notes,
+        "counters_readable": readable,
+        "frames": len(rows),
+        "paint_frames": paint_frames,
+        "shadow_pass_frames": shadow_frames,
+        "arp_frames": arp_frames,
+        "paints_delta": paints,
+        "reuses_delta": reuses,
+        "stage_present": bool(last.get("present")),
+        "stage_reported": bool(last.get("reported")),
+        "shadow_enabled": last.get("enabled"),
+        "shadow_paints": last.get("paints"),
+        "shadow_reuses": last.get("reuses"),
+        "arp_active": last.get("arp_active"),
+        "counters_read": paints is not None,
+    }
+
+
+def shadow_state_of(evidence: Dict[str, Any]) -> str:
+    """``cached`` / ``repainted`` / ``unknown``, the record-facing spelling of the evidence lane.
+
+    A cell whose frames carried no shadow prepass at all is ``cached`` in the one sense this field
+    exists for: the bracketed span holds no shadow paint cost. ``shadow_in_frame: "none"`` and the
+    note beside it are what stop that being read as "a painted map was reused".
+    """
+    value = str((evidence or {}).get("shadow_in_frame") or "unreadable")
+    return {"painted": "repainted", "reused": "cached", "none": "cached"}.get(value, "unknown")
+
+
+def cell_evidence_gaps(record: Dict[str, Any], timing: Dict[str, Any]) -> List[str]:
+    """Why this cell's number may not be CERTIFIED, even when the cell itself is a valid one.
+
+    Two gates, both about the strength of the evidence rather than the honesty of the frame: fewer
+    than :data:`MIN_CERTIFY_SAMPLES` timed frames, and a card that :data:`BUSY_UTILIZATION_PERCENT`
+    or more of something else was using. A cell that records neither lane is not passed by: it is
+    passed by only in a mid-run context where the instrument is about to write both, which is what
+    :func:`classify_record` re-checks on the way back out of the file. Keeping these OUT of
+    :func:`cell_defects` is deliberate -- a defect says the frame was not the scene, which voids the
+    exit code, while a gap says the frame was the scene and there was not enough of it, which voids
+    the QUOTABILITY of the number and nothing else.
+    """
+    gaps: List[str] = []
+    value = timing.get("samples")
+    if value is not None:
+        try:
+            count = int(value)
+        except (TypeError, ValueError):
+            count = None
+        if count is not None and count < MIN_CERTIFY_SAMPLES:
+            gaps.append("only %d timed frame(s), under the %d a median has to hold to be certified "
+                        "(one contended frame would be the whole result here)"
+                        % (count, MIN_CERTIFY_SAMPLES))
+    util = card_utilization_percent(timing)
+    if util is not None and util >= MAX_CERTIFY_UTILIZATION_PERCENT:
+        gaps.append("the card reported %d%% utilization around this cell, at or over the %d%% "
+                    "contention ceiling, so the median includes another process's work"
+                    % (util, MAX_CERTIFY_UTILIZATION_PERCENT))
+    return gaps
+
+
+def _verdict_rows(verdicts: Sequence[Any]) -> List[Tuple[Dict[str, Any], Dict[str, Any],
+                                                          List[str], List[str]]]:
+    """Any caller's cell tuples, as four-long rows.
+
+    Every gate in this file reads ``(record, timing, defects)``, and the sweep in :func:`main` now
+    carries the evidence gaps as a fourth lane so one pass over the cells decides table, record and
+    exit code together. Accepting both shapes keeps every existing caller -- and the tests that pin the
+    three-long form -- working, and re-derives the gates when a caller forgot to bring them, so a
+    forgetting cannot become a pass.
+    """
+    rows = []
+    for entry in verdicts:
+        rec, timing, defects = entry[0], entry[1], list(entry[2])
+        gaps = list(entry[3]) if len(entry) > 3 else cell_evidence_gaps(rec, timing)
+        rows.append((rec, timing, defects, gaps))
+    return rows
+
+
+def cell_certification(record: Dict[str, Any], timing: Dict[str, Any],
+                       ceiling: float) -> Dict[str, Any]:
+    """The whole account one cell gives of itself: validity, evidence, shadow, verdict."""
+    defects = list(cell_defects(record, timing))
+    gaps = cell_evidence_gaps(record, timing)
+    median = timing.get("gpu_ms_median")
+    under = (None if median is None else bool(float(median) < float(ceiling)))
+    return {
+        "certified": not defects and not gaps,
+        "defect_free": not defects,
+        "defects": [_one_line(text) for text in defects],
+        "evidence_gaps": [_one_line(text) for text in gaps],
+        "samples": timing.get("samples"),
+        "card_utilization_percent": card_utilization_percent(timing),
+        "shadow_state": timing.get("shadow_state"),
+        "gpu_ms_median": median,
+        "under_ceiling": under,
+        "ceiling_ms": float(ceiling),
+    }
+
+
+def build_provenance(args: Any, records: Sequence[Dict[str, Any]],
+                     ceiling: float, git: Optional[Dict[str, Any]] = None,
+                     recorded_utc: Optional[str] = None) -> Dict[str, Any]:
+    """The block that lets a later reader say what these milliseconds were measured ON.
+
+    Written at record time from the run's own arguments and the checkout's own state, because no
+    amount of prose added afterwards can recover a commit sha nobody kept. ``samples_per_cell_*`` and
+    ``items_drawn_*`` are ranges rather than one number so a sweep that varied cannot be read as a
+    sweep that did not; ``shadow_state`` is the run's worst case, since one repainted frame makes the
+    median of the cell it belongs to a different quantity from the others.
+    """
+    cells = [timing for record in records for timing in record.get("timings") or []]
+    samples = [int(t["samples"]) for t in cells if t.get("samples") is not None]
+    items = [int(r["items"]) for r in records if r.get("items") is not None]
+    states = [str(t.get("shadow_state")) for t in cells if t.get("shadow_state")]
+    counted = dict((name, states.count(name)) for name in SHADOW_STATES)
+    # Worst case, not majority: one cell that painted inside its bracket makes the sweep's medians
+    # two different quantities, and one cell whose shadow lane could not be read is a cell a reader
+    # may not assume was cached. A run that mixed cached with unknown would otherwise print "cached".
+    overall = ("repainted" if counted.get("repainted") else
+               "unknown" if counted.get("unknown") else
+               "cached" if counted.get("cached") else "unknown")
+    git = git if git is not None else git_provenance()
+    return {
+        "schema": RECORD_SCHEMA,
+        "recorded_utc": recorded_utc or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "tool": "tools/gpu_frame_time.py",
+        "commit": git.get("commit"),
+        "dirty": git.get("dirty"),
+        "git_error": git.get("error") or "",
+        "argv": [str(chunk) for chunk in (getattr(args, "argv_seen", None) or [])],
+        "ceiling_ms": float(ceiling),
+        "arms": sorted({str(r.get("arm")) for r in records}),
+        "node_set": sorted({str(r.get("node_set")) for r in records if r.get("node_set")}),
+        "items_drawn_min": min(items) if items else None,
+        "items_drawn_max": max(items) if items else None,
+        "sizes": sorted({"%dx%d" % (t["width"], t["height"]) for t in cells
+                         if t.get("width") and t.get("height")}),
+        "samples_requested": getattr(args, "samples", None),
+        "warmup_requested": getattr(args, "warmup", None),
+        "samples_per_cell_min": min(samples) if samples else None,
+        "samples_per_cell_max": max(samples) if samples else None,
+        "backend_requested": sorted({str(r.get("backend")) for r in records
+                                    if r.get("backend")}),
+        "granularity_requested": sorted({str(r.get("granularity")) for r in records
+                                        if r.get("granularity")}),
+        "arp_requested": getattr(args, "arp", None),
+        "arp_modes": sorted({str(r.get("arp")) for r in records if r.get("arp")}),
+        "shadow_state": overall,
+        "shadow_states": counted,
+        "cells": len(cells),
+        "thresholds": {"min_samples": MIN_CERTIFY_SAMPLES,
+                       "max_utilization_percent": MAX_CERTIFY_UTILIZATION_PERCENT},
+    }
+
+
+def _verdict_is_void(text: Any) -> bool:
+    """Does this verdict lane withdraw its own evidence?"""
+    if not isinstance(text, str):
+        return False
+    lead = re.sub(r"^[^A-Za-z]+", "", text.strip()).split(None, 1)
+    if not lead:
+        return False
+    word = re.sub(r"[^a-z]", "", lead[0].lower())
+    return word in DISQUALIFYING_VERDICT_WORDS
+
+
+def _asserts_ceiling(text: Any) -> bool:
+    """Does this verdict lane state a pass/fail answer against the ceiling?"""
+    if not isinstance(text, str):
+        return False
+    lowered = text.lower()
+    return any(phrase in lowered for phrase in CEILING_CLAIM_PHRASES)
+
+
+def _lane_arms(lane: str) -> Tuple[str, ...]:
+    """Which arms a verdict lane name is about, in :data:`ARM_LANE_ALIASES` order."""
+    lowered = str(lane).lower()
+    return tuple(name for name in ARM_LANE_ALIASES
+                 if any(word in lowered for word in ARM_LANE_ALIASES[name]))
+
+
+def _cites_switched_mode(text: str) -> bool:
+    """Does this arm lane say it counted the ARP mode a void ``arp`` lane has just withdrawn?"""
+    lowered = str(text).lower()
+    return any(phrase in lowered for phrase in ARP_MODE_CITATIONS)
+
+
+def _record_cells(payload: Dict[str, Any], arm: str) -> List[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    """Every ``(cell record, timing)`` of one arm that a verdict could rest on."""
+    out: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+    for record in payload.get("arms") or []:
+        if not isinstance(record, dict) or str(record.get("arm")) != arm:
+            continue
+        for timing in record.get("timings") or []:
+            if isinstance(timing, dict):
+                out.append((record, timing))
+    return out
+
+
+def _ms_values(text: Any) -> List[float]:
+    """The millisecond figures a verdict sentence quotes, to the precision it quotes them at."""
+    out = []
+    for chunk in re.findall(r"\d+\.\d+", str(text or "")):
+        try:
+            out.append(round(float(chunk), 3))
+        except ValueError:
+            continue
+    return out
+
+
+def verdict_contradictions(payload: Dict[str, Any]) -> List[str]:
+    """Every place this record's own verdict lanes disagree with each other.
+
+    The rule the recorded baseline broke: a lane that disqualifies itself (``verdict.arp`` reading
+    VOID) takes its evidence with it, and the top-line verdicts built on that evidence may then not
+    assert a ceiling result. Three shapes of the same fault are caught, in this order:
+
+    1. an arm lane asserts pass/fail and EVERY cell of that arm is a cell the void lane withdrew --
+       or is defective, or was never certified;
+    2. an arm lane asserts pass/fail and quotes a median figure that only the withdrawn cells produce,
+       which is how a void ``arp=on`` run leaks into a sentence about the arm;
+    3. an arm lane asserts pass/fail while saying out loud that its evidence spans the withdrawn mode
+       ("both ARP modes"), which is the only thing that can speak about a hand written or legacy file
+       whose cells are not in the record/2 layout.
+
+    Returns sentences, not booleans: the caller has to be able to tell a reader WHICH pair is at fault.
+    """
+    verdicts = payload.get("verdict")
+    if not isinstance(verdicts, dict):
+        return []
+    void_lanes = sorted(str(lane) for lane, text in verdicts.items() if _verdict_is_void(text))
+    if not void_lanes:
+        return []
+    void_arp = [lane for lane in void_lanes if "arp" in lane.lower()]
+    out: List[str] = []
+    for lane in sorted(verdicts):
+        text = verdicts[lane]
+        if lane in void_lanes or not isinstance(text, str) or not _asserts_ceiling(text):
+            continue
+        for arm in _lane_arms(lane):
+            cells = _record_cells(payload, arm)
+            if cells:
+                switched = set()
+                if void_arp:
+                    switched = {"on"}
+                void_cells = [(r, t) for r, t in cells if str(r.get("arp")) in switched]
+                live = [(r, t) for r, t in cells if str(r.get("arp")) not in switched
+                        and not cell_defects(r, t)]
+                if void_arp and not live:
+                    out.append("verdict.%s asserts a ceiling result for arm '%s' while every cell of "
+                               "that arm is withdrawn by verdict.%s -- %s"
+                               % (lane, arm, " or ".join(void_arp), _one_line(text)[:120]))
+                    continue
+                if void_arp and live:
+                    quoted = _ms_values(text)
+                    dead = set()
+                    for _r, timing in void_cells:
+                        median = timing.get("gpu_ms_median")
+                        if median is not None:
+                            dead.add(round(float(median), 3))
+                    standing = set()
+                    for _r, timing in live:
+                        median = timing.get("gpu_ms_median")
+                        if median is not None:
+                            standing.add(round(float(median), 3))
+                    only_void = sorted(value for value in quoted if value in dead and value not in standing)
+                    if only_void:
+                        out.append("verdict.%s quotes %s ms, a median no surviving cell of arm '%s' "
+                                   "produces: it comes only from the cells verdict.%s withdraws"
+                                   % (lane, ", ".join("%.3f" % value for value in only_void),
+                                      arm, " or ".join(void_arp)))
+            elif void_arp and _cites_switched_mode(text):
+                out.append("verdict.%s asserts a ceiling result and says its evidence spans the mode "
+                           "verdict.%s withdraws ('%s'), so this sentence is about cells this record "
+                           "has voided: %s"
+                           % (lane, " or ".join(void_arp),
+                              _one_line(text)[:120], "see the void lane before quoting this arm"))
+    return out
+
+
+def build_verdict(records: Sequence[Dict[str, Any]],
+                  verdicts: Sequence[Tuple[Dict[str, Any], Dict[str, Any], List[str]]],
+                  ceiling: float) -> Dict[str, Any]:
+    """This run's verdict lanes, derived only from the cells that may carry them.
+
+    The writer builds its sentences from the same certified sets :func:`classify_record` will re-check
+    on the way back in, which is what makes rule 1 above structurally unreachable for a fresh record:
+    an arm lane here can only be PASS or FAIL if a cell that survives the ARP void and the evidence
+    gates produced it, and with no such cell the lane reads UNSUPPORTED, which cannot be quoted as a
+    result. The ``arp`` lane states what the encoder labels of the timed frames showed.
+    """
+    out: Dict[str, Any] = {"ceiling_ms": float(ceiling)}
+    arp_cells = [(r, t, d) for r, t, d, _g in _verdict_rows(verdicts)
+                 if str(r.get("arp")) == "on"]
+    if not arp_cells:
+        out["arp"] = ("UNMEASURED -- no arp=on cell ran in this sweep, so nothing here says anything "
+                      "about ARP; ask for --arp both")
+    else:
+        carried = [timing for _r, timing, _d in arp_cells
+                   if int(timing.get("arp_encoder_frames") or 0) > 0]
+        clean = [timing for _r, timing, defects in arp_cells if not defects]
+        if not carried:
+            out["arp"] = ("VOID -- not one timed frame of the %d arp=on cells carried the '%s' "
+                          "encoder, so these cells measured the shipped path twice and are not a "
+                          "statement about ARP" % (len(arp_cells), ARP_FRAME_ENCODER))
+        elif len(clean) < len(arp_cells):
+            out["arp"] = ("VOID -- %d of the %d arp=on cells carry a defect, so the mode pair below "
+                          "is incomplete" % (len(arp_cells) - len(clean), len(arp_cells)))
+        else:
+            out["arp"] = ("MEASURED -- %d arp=on cells are defect free and %d of them carried the "
+                          "'%s' encoder inside the timed frames"
+                          % (len(clean), len(carried), ARP_FRAME_ENCODER))
+    for arm in ARM_LANE_NAMES:
+        cells = [(r, t, d) for r, t, d, _g in _verdict_rows(verdicts)
+                 if str(r.get("arm")) == arm]
+        if not cells:
+            continue
+        surviving = [(r, t) for r, t, d in cells
+                     if str(r.get("arp")) != "on" or not str(out.get("arp", "")).lower().startswith(
+                         ("void", "unmeasured"))]
+        certified = [(r, t) for r, t in surviving
+                     if not cell_defects(r, t) and not cell_evidence_gaps(r, t)]
+        name = "%s_only_%s" % (arm, (cells[0][0].get("node_set") or "nodes"))
+        slow = sorted(float(t["gpu_ms_median"]) for _r, t in certified
+                      if t.get("gpu_ms_median") is not None)
+        over = [value for value in slow if not value < float(ceiling)]
+        if not certified:
+            out[name] = ("UNSUPPORTED -- no cell of arm '%s' in this run is certified (defect free "
+                         "and above the %d frame and %d%% utilization evidence gates), so no ceiling "
+                         "result may be stated for it here"
+                         % (arm, MIN_CERTIFY_SAMPLES, MAX_CERTIFY_UTILIZATION_PERCENT))
+        elif over:
+            out[name] = ("OVER the ceiling on %d certified cell(s): the slowest is %.3f ms against "
+                         "a %.3f ms limit" % (len(certified), max(over), float(ceiling)))
+        else:
+            out[name] = ("UNDER the ceiling on all %d certified cell(s): the slowest is %.3f ms "
+                         "against a %.3f ms limit"
+                         % (len(certified), max(slow), float(ceiling)))
+    out["basis"] = ("every lane above is derived from the certified cells only; a cell is certified "
+                    "when it carries no defect, at least %d timed frames and a card under %d%% "
+                    "utilization, and the record's provenance block names the commit it was measured "
+                    "at" % (MIN_CERTIFY_SAMPLES, MAX_CERTIFY_UTILIZATION_PERCENT))
+    return out
+
+
+def record_cell_lanes(payload: Dict[str, Any]) -> List[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    """The ``(cell record, timing)`` pairs a record is making claims about."""
+    out: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+    for record in payload.get("arms") or []:
+        if not isinstance(record, dict):
+            continue
+        for timing in record.get("timings") or []:
+            if isinstance(timing, dict):
+                out.append((record, timing))
+    return out
+
+
+def record_completeness_gaps(payload: Dict[str, Any]) -> List[str]:
+    """Lanes a record/2 file has to fill in, because no reader can reconstruct them later.
+
+    A frame count and a shadow lane per cell are the two facts the recorded baseline left out and that
+    change what its milliseconds mean: three timed frames is a median of three, and a cell whose shadow
+    map was painted inside the bracket measures a different quantity from one that reused it. Both come
+    off the instrument for free at record time, so a fresh record that omits one is a bug in the writer,
+    and the writer is where the bug should be stopped.
+    """
+    gaps: List[str] = []
+    for record, timing in record_cell_lanes(payload):
+        label = "%s arp=%s %s %dx%d" % (
+            record.get("arm"), record.get("arp"), record.get("node_set"),
+            timing.get("width") or 0, timing.get("height") or 0)
+        if timing.get("samples") is None:
+            gaps.append("%s states no frame count" % label)
+        if timing.get("shadow_state") not in SHADOW_STATES:
+            gaps.append("%s states no shadow lane (one of %s)"
+                        % (label, "/".join(SHADOW_STATES)))
+    provenance = payload.get(PROVENANCE_KEY) or {}
+    if provenance.get("thresholds", {}) != {"min_samples": MIN_CERTIFY_SAMPLES,
+                                            "max_utilization_percent":
+                                                MAX_CERTIFY_UTILIZATION_PERCENT}:
+        gaps.append("the provenance block does not restate the evidence thresholds this tool certifies "
+                    "with, so a future reader cannot tell which floor the cells were judged against")
+    return gaps
+
+
+def assert_record_consistent(payload: Dict[str, Any]) -> None:
+    """Refuse a record that contradicts itself, or that cannot say where it came from."""
+    if not isinstance(payload.get(PROVENANCE_KEY), dict):
+        raise ProvenanceError("record has no %s block, so nothing in it can be lined up against the "
+                              "code it measured" % PROVENANCE_KEY)
+    provenance = payload[PROVENANCE_KEY]
+    if provenance.get("schema") != RECORD_SCHEMA:
+        raise ProvenanceError("record names schema %r, this tool writes %r"
+                              % (provenance.get("schema"), RECORD_SCHEMA))
+    thin = record_completeness_gaps(payload)
+    if thin:
+        raise ProvenanceError("record cannot certify itself: %s" % "; ".join(thin))
+    bad = verdict_contradictions(payload)
+    if bad:
+        raise ProvenanceError("record contradicts itself: %s" % " | ".join(bad))
+
+
+def write_record(path: str, payload: Dict[str, Any]) -> str:
+    """Validate, then write. A self-contradicting record is refused and the old file is untouched."""
+    assert_record_consistent(payload)
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2, sort_keys=True)
+    return path
+
+
+def record_provenance(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """The provenance block of a record, or ``{}`` for one written before provenance existed."""
+    block = payload.get(PROVENANCE_KEY)
+    return block if isinstance(block, dict) else {}
+
+
+def classify_record(payload: Dict[str, Any],
+                    current: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """What a reader may believe of this record, stated before any number in it can be quoted.
+
+    Answers four questions and prints the answers as sentences: does the record say what it was
+    measured at (``attributed``), is that the code you are standing in (``stale``), how strong was the
+    evidence per cell (``cells``), and do its own verdict lanes disagree (``contradictions``). A
+    record with no provenance block is ``legacy``: it predates this tool's own account of itself, so
+    its numbers cannot be attached to a commit, its frame counts and shadow state were never recorded,
+    and every cell in it is uncertified by construction. Nothing here touches a device.
+    """
+    current = current if current is not None else git_provenance()
+    provenance = record_provenance(payload)
+    legacy = not provenance
+    commit = provenance.get("commit")
+    stale = bool(commit and current.get("commit") and commit != current.get("commit"))
+    attributed = bool(commit) and not legacy
+    warnings: List[str] = []
+    cells: List[Dict[str, Any]] = []
+    if legacy:
+        warnings.append("UNATTRIBUTABLE: this record carries no %s block (no commit sha, no frame "
+                        "count per cell, no shadow state, no card contention), so it predates the "
+                        "instrument that could say what it measured -- treat every millisecond in it "
+                        "as uncertified and unattributable" % PROVENANCE_KEY)
+    elif not commit:
+        warnings.append("UNATTRIBUTABLE: the provenance block of this record could not name a commit "
+                        "(%s), so its numbers cannot be lined up with any checkout"
+                        % (provenance.get("git_error") or "git answered nothing"))
+    if stale:
+        warnings.append("STALE: these numbers were recorded at commit %s%s and this checkout is %s -- "
+                        "the code that produced them is not the code in front of you, so the "
+                        "measurements predate this build and must be re-recorded before being quoted "
+                        "against it" % (commit, ", dirty" if provenance.get("dirty") else "",
+                                        current.get("commit")))
+    elif attributed and provenance.get("dirty"):
+        warnings.append("DIRTY SOURCE: recorded at commit %s with a modified working tree, so the "
+                        "sha alone does not describe the code these frames ran" % commit)
+    for record in payload.get("arms") or []:
+        if not isinstance(record, dict):
+            continue
+        for timing in record.get("timings") or []:
+            if not isinstance(timing, dict):
+                continue
+            gaps = list(cell_evidence_gaps(record, timing))
+            # A cell whose frame was not the scene certifies nothing either, whatever its frame count
+            # says, and the reader has to be told which of the two reasons it has.
+            defects = [_one_line(text) for text in cell_defects(record, timing)]
+            if legacy and timing.get("samples") is None:
+                gaps.append("the record never stated how many frames this cell timed")
+            cells.append({"cell": "%s arp=%s %s %s+%s %dx%d" % (
+                record.get("arm"), record.get("arp"), record.get("node_set"),
+                record.get("backend") or "n/a", record.get("granularity") or "n/a",
+                timing.get("width") or 0, timing.get("height") or 0),
+                "samples": timing.get("samples"),
+                "card_utilization_percent": card_utilization_percent(timing),
+                "shadow_state": timing.get("shadow_state"),
+                "certified": not gaps and not defects,
+                "gaps": gaps,
+                "defects": defects})
+    certified = sum(1 for cell in cells if cell["certified"])
+    if legacy and cells:
+        for cell in cells:
+            warnings.append("UNCERTIFIED: %s -- %s" % (
+                cell["cell"], "; ".join(cell["gaps"] + cell["defects"])))
+    elif cells and not certified:
+        warnings.append("UNCERTIFIED: none of the %d cells in this record clears the %d-frame and "
+                        "%d%% utilization evidence gates"
+                        % (len(cells), MIN_CERTIFY_SAMPLES, MAX_CERTIFY_UTILIZATION_PERCENT))
+    contradictions = verdict_contradictions(payload)
+    for sentence in contradictions:
+        warnings.append("CONTRADICTION: %s" % sentence)
+    return {
+        "schema": provenance.get("schema") or LEGACY_SCHEMA,
+        "provenance": provenance,
+        "commit": commit,
+        "current_commit": current.get("commit"),
+        "dirty": provenance.get("dirty"),
+        "attributed": attributed,
+        "legacy": legacy,
+        "stale": stale,
+        "cells": cells,
+        "cells_certified": certified,
+        "cells_uncertified": len(cells) - certified,
+        "contradictions": contradictions,
+        "quotable": bool(attributed and not stale and not contradictions and certified),
+        "warnings": warnings,
+    }
+
+
+def load_record(path: str, current: Optional[Dict[str, Any]] = None
+                ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """``(payload, audit)`` for a record file. Reads it; never writes, never opens a device."""
+    with open(path, "r", encoding="utf-8") as handle:
+        payload = json.load(handle)
+    if not isinstance(payload, dict):
+        raise ProvenanceError("%s holds a %s, not a record object"
+                              % (os.path.basename(path), type(payload).__name__))
+    return payload, classify_record(payload, current=current)
+
+
+def provenance_lines(payload: Dict[str, Any],
+                     current: Optional[Dict[str, Any]] = None) -> List[str]:
+    """The provenance block as console lines, plus every warning the loader would raise."""
+    audit = classify_record(payload, current=current)
+    provenance = audit["provenance"]
+    lines = ["provenance: %s" % audit["schema"]]
+    if provenance:
+        lines.append("  recorded at commit %s%s, this checkout is %s" % (
+            audit["commit"] or "unknown",
+            "" if audit["dirty"] is None else (" (dirty)" if audit["dirty"] else " (clean)"),
+            audit["current_commit"] or "unknown"))
+        lines.append("  %s frame(s) per cell (certified at >= %d), card ceiling %d%% utilization" % (
+            "requested %s, cells held %s-%s" % (provenance.get("samples_requested"),
+                                                provenance.get("samples_per_cell_min"),
+                                                provenance.get("samples_per_cell_max"))
+            if provenance.get("samples_requested") is not None else "unrecorded",
+            MIN_CERTIFY_SAMPLES, MAX_CERTIFY_UTILIZATION_PERCENT))
+        lines.append("  node set %s, %s item(s) drawn, backend %s, granularity %s, arp %s" % (
+            ",".join(provenance.get("node_set") or []) or "?",
+            "%s-%s" % (provenance.get("items_drawn_min"), provenance.get("items_drawn_max")),
+            ",".join(provenance.get("backend_requested") or []) or "?",
+            ",".join(provenance.get("granularity_requested") or []) or "?",
+            ",".join(provenance.get("arp_modes") or []) or "?"))
+        lines.append("  shadow_state %s (cached %d / repainted %d / unknown %d)" % (
+            provenance.get("shadow_state"),
+            int((provenance.get("shadow_states") or {}).get("cached") or 0),
+            int((provenance.get("shadow_states") or {}).get("repainted") or 0),
+            int((provenance.get("shadow_states") or {}).get("unknown") or 0)))
+    for line in audit["warnings"]:
+        lines.append("  WARNING %s" % line)
+    if not audit["warnings"]:
+        lines.append("  no provenance warning: the record names this checkout and every quoted "
+                     "verdict rests on a certified cell")
+    return lines
+
+
+def inspect_record(path: str, current: Optional[Dict[str, Any]] = None) -> int:
+    """Print what one record file may be believed for, and leave it exactly as it was."""
+    try:
+        payload, audit = load_record(path, current=current)
+    except OSError as exc:
+        print("gpu_frame_time: could not read %s: %s" % (path, exc), file=sys.stderr)
+        return EXIT_USAGE
+    except ValueError as exc:
+        print("gpu_frame_time: %s is not readable JSON: %s"
+              % (path, " ".join(str(exc).split())[:160]), file=sys.stderr)
+        return EXIT_USAGE
+    except ProvenanceError as exc:
+        print("gpu_frame_time: %s" % exc, file=sys.stderr)
+        return EXIT_INTERNAL
+    print("record: %s" % path.replace("\\", "/"))
+    for line in provenance_lines(payload, current=current):
+        print(line)
+    print("  %d cell(s): %d certified, %d uncertified" % (
+        len(audit["cells"]), audit["cells_certified"], audit["cells_uncertified"]))
+    print("  verdicts: %s" % ", ".join(
+        "%s=%s" % (lane, "VOID" if _verdict_is_void(text) else "asserted")
+        for lane, text in sorted((payload.get("verdict") or {}).items())
+        if isinstance(text, str)) or "none recorded in this file")
+    print("  quotable: %s" % ("yes" if audit["quotable"] else
+                              "NO -- see the warnings above"))
+    return EXIT_OK if audit["quotable"] else EXIT_INVALID_CELLS
+
+
+# -----------------------------------------------------------------------------
 # the scene under test
 # -----------------------------------------------------------------------------
 
@@ -1706,6 +2556,7 @@ def renderer_voxel_state(renderer: Any) -> Dict[str, Any]:
     arp = stats.get("arp") or {}
     return {
         "available": True,
+        "shadow": renderer_shadow_lane(arp),
         "voxel_backend": None if backend is None else str(backend),
         "voxel_granularity": None if granularity is None else str(granularity),
         "channel": (str(stats["channel"]) if stats.get("channel") is not None else None),
@@ -1721,6 +2572,50 @@ def renderer_voxel_state(renderer: Any) -> Dict[str, Any]:
         "notes": [_one_line(note) for note in (stats.get("notes") or [])][:6],
         "msaa_samples": int(stats.get("msaa_samples") or 0),
         "msaa_fallback": str(stats.get("msaa_fallback") or ""),
+    }
+
+
+def renderer_shadow_lane(arp: Any) -> Dict[str, Any]:
+    """The shadow stage's own counters, out of ``stats()["arp"]["stages"]["shadow"]``.
+
+    ``advrender/pipeline.py`` names the slot ``shadow`` and :mod:`advrender.shadow` reports it under
+    SPEC 5.3's keys: ``shadow_paints`` counts the frames that painted the map, ``shadow_reused`` the
+    cache hits, ``enabled`` whether the stage was asked to draw at all. The counters are cumulative
+    over the renderer's life, so a cell is judged on the DELTA between its two readings, exactly like
+    :func:`_decline_delta`.
+
+    Three answers, and they are not the same claim: the stage key is ABSENT while no ARP stage has
+    registered, PRESENT-BUT-UNREPORTED once it registers but before it encodes, and REPORTED with the
+    counters after that. ``reported: false`` is therefore not "the map was not painted"; it is "this
+    lane measured nothing".
+    """
+    blank = {"present": False, "reported": False, "enabled": None, "paints": None,
+             "reuses": None, "encodes": None, "arp_active": None, "stage_reason": ""}
+    if not isinstance(arp, dict):
+        return dict(blank)
+    stages = arp.get("stages")
+    stage = stages.get("shadow") if isinstance(stages, dict) else None
+    blank["arp_active"] = (bool(arp["active"]) if "active" in arp else None)
+    if not isinstance(stage, dict):
+        blank["stage_reason"] = ("no arp stage lane" if isinstance(stages, dict)
+                                 and stages.get("reported") is False else "")
+        return blank
+
+    def _count(key):
+        try:
+            return int(stage.get(key))
+        except (TypeError, ValueError):
+            return None
+
+    return {
+        "present": True,
+        "reported": bool(stage.get("reported")),
+        "enabled": (bool(stage["enabled"]) if "enabled" in stage else None),
+        "paints": _count("shadow_paints"),
+        "reuses": _count("shadow_reused"),
+        "encodes": _count("encodes"),
+        "arp_active": blank["arp_active"],
+        "stage_reason": _one_line(stage.get("reason") or ""),
     }
 
 
@@ -2405,6 +3300,10 @@ def acceptance_cell_state(record: Optional[Dict[str, Any]],
         return "MISSING", ["the sweep never produced this cell"]
     defects = list(cell_defects(record, timing))
     defects.extend(acceptance_strict_defects(record, timing))
+    # A PASS is the one state this harness lets a reader repeat as "under 5 ms", so it is held to the
+    # evidence gates as well: three frames on a card someone else is using does not answer the criteria,
+    # however clean the single frame that got timed was.
+    defects.extend(cell_evidence_gaps(record, timing))
     if defects:
         return "INVALID", defects
     median = float(timing["gpu_ms_median"])
@@ -2424,7 +3323,7 @@ def acceptance_report(
     ``(table_lines, gap_lines, payload)``.
     """
     by_key: Dict[str, List[Tuple[Dict[str, Any], Dict[str, Any]]]] = {}
-    for rec, timing, defects in verdicts:
+    for rec, timing, defects, _gaps in _verdict_rows(verdicts):
         key = acceptance_key(rec, timing)
         (by_key.setdefault(key, [])).append((rec, timing))
     lines: List[str] = []
@@ -2458,12 +3357,22 @@ def acceptance_report(
                 "backend": rec.get("backend"), "granularity": rec.get("granularity"),
                 "arp": rec.get("arp"), "node_set": rec.get("node_set"),
                 "repeat": int(timing.get("repeat") or 1),
+                # The three questions a PASS row used to leave unasked, printed beside the PASS that
+                # a reader is about to quote: how many frames, was the card free, did the bracket
+                # contain a shadow paint. A cell that cannot answer them is not a PASS.
+                "samples": timing.get("samples"),
+                "card_utilization_percent": card_utilization_percent(timing),
+                "shadow_state": timing.get("shadow_state"),
+                "evidence_gaps": [_one_line(text) for text in cell_evidence_gaps(rec, timing)],
+                "certified": not cell_evidence_gaps(rec, timing),
             })
             lines.append("  %-18s %s  drawn %-4s rows %-4s tris %-9d voxels %-8d "
-                         "source %-14s %s" % (
+                         "source %-14s %s  frames %s shadow %s" % (
                              key, state, row["items"], row["rows"], row["triangles"],
                              row["voxels"], row.get("gpu_ms_encoder_mode") or "?",
-                             _ms_cell(timing, "gpu_ms_median")))
+                             _ms_cell(timing, "gpu_ms_median"),
+                             row["samples"] if row["samples"] is not None else "?",
+                             row["shadow_state"] or "?"))
         else:
             lines.append("  %-18s %s" % (key, state))
         for reason in why:
@@ -2473,6 +3382,8 @@ def acceptance_report(
     passed = [key for key, row in sorted(cells.items()) if row.get("state") == "PASS"]
     payload = {"required": len(cells), "cells": cells, "passed": passed,
                "pass_count": len(passed), "ceiling_ms": float(ceiling),
+               "evidence_floor": {"min_samples": MIN_CERTIFY_SAMPLES,
+                                  "max_utilization_percent": MAX_CERTIFY_UTILIZATION_PERCENT},
                "complete": len(passed) == len(cells) and bool(cells),
                "arms": list(arms), "sizes": ["%dx%d" % (w, h) for (w, h) in sizes]}
     return lines, gaps, payload
@@ -2657,13 +3568,24 @@ def cell_defects(record: Dict[str, Any], timing: Dict[str, Any]) -> List[str]:
 
 
 def cell_certified(record: Dict[str, Any], timing: Dict[str, Any], ceiling: float) -> bool:
-    """True only for a clean cell whose GPU median is under the ceiling.
+    """True only for a cell that is clean, well evidenced, and under the ceiling.
 
-    This is the one door the verdict has. A cell with any defect cannot return True here no matter
-    what its millisecond column says, so the exit code and the table agree on which numbers were
-    allowed to count.
+    This is the one door the verdict has. Two things have to hold, and they fail for different reasons:
+
+    * :func:`cell_defects` -- the frame was the scene the row names, so the milliseconds are about the
+      workload in the row;
+    * :func:`cell_evidence_gaps` -- there were enough of them, and the card was quiet enough while they
+      ran, for the median to be a property of the frame rather than of the sample or of whatever else
+      was on the GPU.
+
+    A cell may pass the first door and fail the second, which is what the recorded baseline did: its
+    ``samples: 15`` grid ran under 0 to 100 percent contention and still quoted single medians. The
+    run's exit code stays with the first door (a thin sample is not a broken instrument), but nothing
+    CERTIFIED, and no number a reader repeats, comes from the second.
     """
     if cell_defects(record, timing):
+        return False
+    if cell_evidence_gaps(record, timing):
         return False
     median = timing.get("gpu_ms_median")
     return bool(median is not None and float(median) < ceiling)
@@ -2734,6 +3656,7 @@ def stalled_timing(width: int, height: int, repeat: int, reason: str,
     """
     done = list(rows or [])
     evidence = evidence or {}
+    shadow = shadow_evidence(state, state, done)
     allocated = int(evidence.get("queries_allocated") or 0)
     resolved = int(evidence.get("queries_resolved") or 0)
     return {
@@ -2759,6 +3682,9 @@ def stalled_timing(width: int, height: int, repeat: int, reason: str,
         "wall_ms_plain_device": None,
         "gpu_load_before": None,
         "gpu_load_after": None,
+        "shadow_state": shadow["shadow_state"],
+        "shadow_evidence": shadow,
+        "card_utilization_percent": None,
         "pass_ms_median": {},
         "gpu_ms_encoder_mode": "unrecorded",
         "gpu_ms_encoders": [],
@@ -2893,6 +3819,11 @@ def time_frames(controller: Any, renderer: Any, width: int, height: int,
     # Read the renderer back before the cross-check loops touch it: the decline counters are
     # cumulative, and the wall-clock pass below runs dozens more frames that belong to no cell.
     state_after = renderer_voxel_state(renderer)
+    # Read off the renderer's own paint/reuse counters and the pass labels the timed frames carried.
+    # A median over frames that painted the shadow map is a different quantity from one over frames
+    # that sampled a map painted outside the bracket: about 2.8 ms apart on this asset, which is more
+    # than half the ceiling, and the recorded file said nothing either way about which it timed.
+    shadow = shadow_evidence(state_before, state_after, rows)
     picture = picture_evidence(controller, renderer, width, height, pixels=last_pixels)
     if last_png:
         picture["png"] = last_png
@@ -2940,6 +3871,8 @@ def time_frames(controller: Any, renderer: Any, width: int, height: int,
         "gpu_load_after": load_after,
         "gpu_ms_encoder_mode": label_mode,
         "gpu_ms_encoders": span_labels,
+        "shadow_state": shadow["shadow_state"],
+        "shadow_evidence": shadow,
         # The whole submission, not the one encoder: a frame that records work OUTSIDE the bracketed
         # encoder costs more here than in ``gpu_ms``, which is how a slice looks like a frame.
         "submission_span_ms_median": round(statistics.median(
@@ -2984,6 +3917,7 @@ def time_frames(controller: Any, renderer: Any, width: int, height: int,
         "arp_encoder_frames": sum(1 for row in rows
                                   if ARP_FRAME_ENCODER in row["encoder_labels"]),
         "frames": rows,
+        "card_utilization_percent": card_utilization_percent_of(load_before, load_after),
         # The worst frame's ledger, so the cell says what the instrument could reach without
         # anyone having to open the frame rows. Rows never disagree here in a normal frame; when
         # they do, the biggest gap is the one that matters.
@@ -3012,7 +3946,45 @@ def harness_save(pixels: np.ndarray, path: str) -> str:
 
 TABLE_HEADERS = ("arm", "arp", "backend", "gran", "node set", "drawn", "unnamed", "rows",
                  "tris", "voxels", "size", "tex", "gpu ms", "p95", "min", "max", "wall ms",
-                 "cpu ms", "cov", "black", "alpha", "set", "frame used", "valid", "under 5ms")
+                 "cpu ms", "cov", "black", "alpha", "set", "frame used", "shadow", "evid",
+                 "valid", "under 5ms")
+
+
+def _shadow_cell(timing: Dict[str, Any]) -> str:
+    """The shadow lane in one column: the state, and which of its two meanings ran."""
+    evidence = timing.get("shadow_evidence") or {}
+    state = str(timing.get("shadow_state") or "")
+    if state not in SHADOW_STATES:
+        return "unrecorded"
+    inside = str(evidence.get("shadow_in_frame") or "?")
+    if state == "repainted":
+        return "repainted(%d/%d frames)" % (int(evidence.get("paint_frames") or 0),
+                                           int(evidence.get("frames") or 0))
+    if inside == "none":
+        return "cached(no prepass)"
+    if inside == "reused":
+        return "cached(reused map)"
+    return state
+
+
+def _evidence_cell(timing: Dict[str, Any]) -> str:
+    """Whether this cell's number may be quoted at all, in one column.
+
+    Never the word ``yes``, because the ``under 5ms`` column already owns it and a reader who skims
+    would take a second yes for the verdict.
+    """
+    samples = timing.get("samples")
+    util = card_utilization_percent(timing)
+    parts = []
+    if samples is None:
+        parts.append("frames?")
+    elif int(samples) < MIN_CERTIFY_SAMPLES:
+        parts.append("thin")
+    if util is None:
+        parts.append("card?")
+    elif util >= MAX_CERTIFY_UTILIZATION_PERCENT:
+        parts.append("busy")
+    return "certified" if not parts else "+".join(parts)
 
 
 def _size_cell(timing: Dict[str, Any]) -> str:
@@ -3162,7 +4134,16 @@ def format_table(records: Sequence[Dict[str, Any]], ceiling: float) -> str:
              "a size ending in xN drew the same set N times in that frame (--repeat), so "
              "'drawn' still counts nodes and the GPU counted N times that many instances.",
              "an invalid cell cannot pass: 'NO+invalid' is over the ceiling and unfit, "
-             "'invalid' is under it but unfit, and neither counts toward the run's verdict."]
+             "'invalid' is under it but unfit, and neither counts toward the run's verdict.",
+             "shadow = whether the timed frames painted the shadow map (repainted(n/N frames)), reused "
+             "one painted outside the bracket (cached(reused map)), or ran a path with no shadow "
+             "prepass at all (cached(no prepass)); a repainted frame is a different and more expensive "
+             "frame than one that sampled a resident map, and it is not the same workload as a shipped "
+             "frame either,",
+             "evid = can this cell's milliseconds be quoted at all: 'certified' means at least %d "
+             "timed frames and a card under %d%% utilization, 'thin' and 'busy' fail one or both of "
+             "those, and a question mark means the cell never recorded the lane so the claim is unknown "
+             "rather than clean" % (MIN_CERTIFY_SAMPLES, MAX_CERTIFY_UTILIZATION_PERCENT)]
     widths = [len(h) for h in TABLE_HEADERS]
     body = []
     for rec in records:
@@ -3185,6 +4166,7 @@ def format_table(records: Sequence[Dict[str, Any]], ceiling: float) -> str:
                      _ms_cell(timing, "cpu_render_ms_median", "%.1f"), _coverage_cell(timing),
                      _black_cell(timing), _alpha_cell(timing),
                      _setting_cell(rec), _used_label(rec, timing),
+                     _shadow_cell(timing), _evidence_cell(timing),
                      "ok" if not defects else "NO(%d)" % len(defects), ok)
             body.append(cells)
             widths = [max(w, len(str(c))) for w, c in zip(widths, cells)]
@@ -3223,6 +4205,44 @@ def defect_lines(records: Sequence[Dict[str, Any]]) -> str:
     elif clean:
         lines.append("  %d of %d cells are quotable, the rest carry a defect above"
                      % (clean, total))
+    return "\n".join(lines)
+
+
+def certification_lines(records: Sequence[Dict[str, Any]], ceiling: float,
+                       contradictions: Optional[Sequence[str]] = None) -> str:
+    """What each cell is allowed to be quoted for, printed beside the numbers it came from.
+
+    The millisecond column answers "how long was this frame". This answers the question a reader of a
+    saved record always asks next and the recorded baseline never let anyone ask: how many frames, was
+    the card free, did the shadow map get painted inside the bracket, and does the file's own verdict
+    contradict a verdict beside it.
+    """
+    lines = ["", "cell certification (CERTIFIED = no defect, >= %d timed frames, card under %d%% "
+                  "utilization; a certified number may be quoted, any other may not):"
+             % (MIN_CERTIFY_SAMPLES, MAX_CERTIFY_UTILIZATION_PERCENT)]
+    total = certified = 0
+    for rec in records:
+        for timing in rec.get("timings") or []:
+            total += 1
+            head = "  %s %s %s" % (_cell_head(rec), rec.get("node_set", "?"), _size_cell(timing))
+            gaps = cell_evidence_gaps(rec, timing)
+            defects = cell_defects(rec, timing)
+            if defects:
+                lines.append("%s: not certified, %d defect(s) above" % (head, len(defects)))
+                continue
+            if gaps:
+                lines.append("%s: NOT CERTIFIED (%d frame(s), card %s%%, shadow %s) -- %s" % (
+                    head, int(timing.get("samples") or 0),
+                    card_utilization_percent(timing), _shadow_cell(timing), "; ".join(gaps)))
+                continue
+            certified += 1
+            lines.append("%s: certified (%d frame(s), card %s%%, shadow %s)" % (
+                head, int(timing.get("samples") or 0), card_utilization_percent(timing),
+                _shadow_cell(timing)))
+    lines.append("  %d of %d cell(s) certify under the %.3f ms ceiling" % (
+        total and certified, total, float(ceiling)))
+    for sentence in contradictions or []:
+        lines.append("  VERDICT CONTRADICTION: %s" % sentence)
     return "\n".join(lines)
 
 
@@ -3363,10 +4383,12 @@ def card_state_lines(records: Sequence[Dict[str, Any]]) -> str:
                 int(after.get("utilization_percent") or 0)))
     if busiest < 0:
         return "\n".join(lines + ["  no vendor tool answered, so the numbers are unqualified"])
-    if busiest >= BUSY_UTILIZATION_PERCENT:
+    if busiest >= MAX_CERTIFY_UTILIZATION_PERCENT:
         lines.append("WARNING: the card reported %d%% utilization around these cells, so "
                      "another process held the GPU; the medians include its work and only "
-                     "the min column is a lower bound for this frame alone." % busiest)
+                     "the min column is a lower bound for this frame alone. At or over %d%% a cell "
+                     "is not certified and its milliseconds may not be quoted."
+                     % (busiest, MAX_CERTIFY_UTILIZATION_PERCENT))
     else:
         lines.append("the card reported itself idle apart from this frame's work "
                      "(peak %d%%), so the medians are quotable." % busiest)
@@ -3391,33 +4413,65 @@ def control_lines(records: Sequence[Dict[str, Any]]) -> str:
                           "timestamp features (ms per frame, host wall):"] + rows)
 
 
-def run_verdict(verdicts: Sequence[Tuple[Dict[str, Any], Dict[str, Any], List[str]]],
+def run_verdict(verdicts: Sequence[Any],
                 ceiling: float) -> Tuple[int, List[str], List[str]]:
-    """The run's exit code, read off the cells' own defect lists.
+    """The run's exit code, read off the cells' own defect lists and evidence gates.
 
-    Three states, in the order a reader acts on them: a CERTIFIED cell over the ceiling is a
-    measured failure, so ``EXIT_OVER_CEILING``; a cell that carries a defect is not an answer at
-    all, so ``EXIT_INVALID_CELLS``; only a run whose every cell is certified and under the ceiling
-    returns ``EXIT_OK``. A defective cell's milliseconds are never reported as a breach, because an
-    empty frame or a refused token would then decide the verdict -- the exact failure this file's
-    guard exists to stop -- and never as a pass either. Keeping the decision in one function is what
-    stops the table, the record and the exit code from each inventing their own answer.
+    A tuple is ``(record, timing, defects)``, or ``(record, timing, defects, evidence_gaps)`` once the
+    caller has the gates; the three long form keeps working because that is what every existing reader
+    of this door hands it, and a cell without the fourth lane is a cell whose evidence nobody checked.
+    The check is re-run here in that case rather than skipped, so a caller cannot reach ``EXIT_OK`` by
+    forgetting to ask.
 
-    Returns ``(exit code, over-ceiling lines, invalid-cell lines)``; the caller prints the two lists
-    so the reasons reach stderr in words rather than as a bare number.
+    Four states, in the order a reader acts on them: a cell over the ceiling is a measured failure,
+    so ``EXIT_OVER_CEILING`` -- and a thinly evidenced cell still reports its breach, because the one
+    thing a short sample cannot do is HIDE a slow frame; a cell that carries a defect is not an answer
+    at all, so ``EXIT_INVALID_CELLS``; and a run may not leave ``EXIT_OK`` unless EVERY cell of it is
+    certified, which is the gate that stops two frames and a busy card being filed as a pass. A defective cell's milliseconds are never
+    reported as a breach, because an empty frame or a refused token would then decide the verdict -- the
+    exact failure this file's guard exists to stop -- and never as a pass either. Keeping the decision in
+    one function is what stops the table, the record and the exit code from each inventing their own
+    answer.
+
+    Returns ``(exit code, over-ceiling lines, invalid-cell lines)``; the caller prints the lists so the
+    reasons reach stderr in words rather than as a bare number. Cells that are defect free but thinly
+    evidenced are not in the invalid list -- they are the third state, and :func:`thin_evidence_lines`
+    spells them out. They do hold the run at ``EXIT_INVALID_CELLS``, because a door that opens for
+    "nothing was certified" and "everything was" cannot also open for neither.
     """
-    certified = [(rec, timing) for rec, timing, defects in verdicts if not defects]
-    breach = ["%s %s=%.3f ms" % (_cell_head(rec), _size_cell(timing),
-                                 float(timing["gpu_ms_median"]))
-              for rec, timing in certified
-              if not float(timing["gpu_ms_median"]) < ceiling]
+    rows = _verdict_rows(verdicts)
+    certified = [(rec, timing) for rec, timing, defects, gaps in rows if not defects and not gaps]
+    breach = ["%s %s=%.3f ms%s" % (_cell_head(rec), _size_cell(timing),
+                                   float(timing["gpu_ms_median"]),
+                                   "" if not gaps else " (NOT CERTIFIED: thin evidence)")
+              for rec, timing, defects, gaps in rows
+              if not defects and gaps and not float(timing["gpu_ms_median"]) < ceiling]
+    breach += ["%s %s=%.3f ms" % (_cell_head(rec), _size_cell(timing),
+                                  float(timing["gpu_ms_median"]))
+               for rec, timing in certified
+               if not float(timing["gpu_ms_median"]) < ceiling]
     invalid = ["%s %s: %s" % (_cell_head(rec), _size_cell(timing), "; ".join(defects))
-               for rec, timing, defects in verdicts if defects]
+               for rec, timing, defects, _gaps in rows if defects]
+    thin = ["%s %s: %s" % (_cell_head(rec), _size_cell(timing), "; ".join(gaps))
+            for rec, timing, defects, gaps in rows if gaps and not defects]
     if breach:
-        return EXIT_OVER_CEILING, breach, invalid
-    if invalid or not certified:
+        return EXIT_OVER_CEILING, sorted(breach), invalid
+    if invalid or thin or not certified:
         return EXIT_INVALID_CELLS, breach, invalid
     return EXIT_OK, breach, invalid
+
+
+def thin_evidence_lines(verdicts: Sequence[Any]) -> List[str]:
+    """The defect-free cells whose evidence will not carry a quoted number.
+
+    Split out of :func:`run_verdict` so that door keeps the three-part shape every reader of it already
+    unpacks, while the record, the console and the exit path all still see the same gate.
+    """
+    out: List[str] = []
+    for rec, timing, defects, gaps in _verdict_rows(verdicts):
+        if gaps and not defects:
+            out.append("%s %s: %s" % (_cell_head(rec), _size_cell(timing), "; ".join(gaps)))
+    return out
 
 
 def _explicit_flags(source: Sequence[str]) -> set:
@@ -3519,11 +4573,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--png-dir", default=None,
                         help="write every timed frame here (default: cache dir)")
     parser.add_argument("--json", dest="json_path", default=None)
+    parser.add_argument("--inspect", dest="inspect_path", default=None, metavar="RECORD.json",
+                        help="read one record file and print what it may be believed for, then stop: "
+                             "the commit it was measured at against this checkout, the frame count and "
+                             "card contention of every cell, whether the shadow map was painted inside "
+                             "the bracket, and any pair of verdict lanes that contradict each other. "
+                             "Writes nothing and never asks for a device, so a stale or legacy record "
+                             "can be settled in a second")
     parser.add_argument("--list-node-sets", action="store_true",
                         help="report the node sets and exit")
     args = parser.parse_args(argv)
+    # The record has to carry the command line that produced it: "--samples 2" against a certify floor
+    # of 5 is the difference between a cell that measured and a cell that merely ran, and nobody can
+    # recover that from the medians afterwards. Kept here because argv is only in scope at this end.
+    args.argv_seen = [str(chunk) for chunk in (sys.argv[1:] if argv is None else list(argv))]
 
-    named_flags = _explicit_flags(sys.argv[1:] if argv is None else list(argv))
+    if args.inspect_path:
+        # Before anything else, and by itself: the question "may this file be believed" has to be
+        # answerable on a machine whose card is busy, on a checkout whose asset is absent, and by a
+        # reader who is not about to re-measure anything.
+        return inspect_record(args.inspect_path)
+
+    named_flags = _explicit_flags(args.argv_seen)
     if args.acceptance:
         # Pin, and refuse a contradiction instead of quietly winning it. An acceptance PASS that came
         # from --ceiling 20 or --granularity voxel_brick is not the answer the criteria asked for, and
@@ -3839,9 +4910,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # every cell of the sweep exists: the encoder labels are already per cell, the picture identity
     # needs the arp=off twin this arp=on row is being compared with.
     pair_arp_pictures(records)
-    verdicts = [(r, t, cell_defects(r, t)) for r in records for t in r["timings"]]
-    certified = [(r, t) for r, t, defects in verdicts if not defects]
-    broken = [(r, t, defects) for r, t, defects in verdicts if defects]
+    verdicts = [(r, t, cell_defects(r, t), cell_evidence_gaps(r, t))
+                for r in records for t in r["timings"]]
+    for record in records:
+        for timing in record["timings"]:
+            # Every cell carries its own account in the file, so a reader with only the JSON can tell a
+            # certified median from a thin or contended one without re-running anything.
+            timing["certification"] = cell_certification(record, timing, args.ceiling)
+    certified = [(r, t) for r, t, defects, gaps in verdicts if not defects and not gaps]
+    defect_free = [(r, t) for r, t, defects, _g in verdicts if not defects]
+    thin = [entry for entry in verdicts if entry[3] and not entry[2]]
+    broken = [(r, t, defects) for r, t, defects, _g in verdicts if defects]
     over = [(r, t) for r, t in certified
             if not float(t["gpu_ms_median"]) < args.ceiling]
     acceptance_payload = None
@@ -3850,11 +4929,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.acceptance:
         acceptance_lines, acceptance_gaps, acceptance_payload = acceptance_report(
             records, verdicts, arms, sizes, args.ceiling)
+    provenance = build_provenance(args, records, args.ceiling)
     payload = {"machine": info, "ceiling_ms": args.ceiling,
                "materials_bound": int(info["materials_bound"]),
                "acceptance_picture": bool(info["acceptance_picture"]),
+               "provenance": provenance,
+               "verdict": build_verdict(records, verdicts, args.ceiling),
                "cells_measured": len(verdicts),
                "cells_certified": len(certified),
+               "cells_defect_free": len(defect_free),
+               "cells_thin_evidence": len(thin),
                "cells_invalid": len(broken),
                "cells_over_ceiling": len(over),
                "card_peak_utilization_percent": max(utils) if utils else None,
@@ -3921,8 +5005,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for line in acceptance_budget_lines(records, sizes):
             print(line)
     print(defect_lines(records))
+    print(certification_lines(records, args.ceiling, verdict_contradictions(payload)))
     print(pass_breakdown(records))
     print(card_state_lines(records))
+    print("provenance: commit %s%s, %s frame(s) per cell (certify floor %d), card ceiling %d%%, "
+          "shadow_state %s" % (
+              provenance["commit"] or "UNKNOWN",
+              "" if provenance["dirty"] is None else (" dirty" if provenance["dirty"] else " clean"),
+              provenance["samples_per_cell_min"], MIN_CERTIFY_SAMPLES,
+              MAX_CERTIFY_UTILIZATION_PERCENT, provenance["shadow_state"]))
+    if provenance["commit"] is None:
+        print("WARNING: this record cannot name the commit it was measured at (%s), so a later reader "
+              "has no way to tell whether the numbers predate the code"
+              % (provenance["git_error"] or "git answered nothing"), file=sys.stderr)
     channel_text = channel_lines(records)
     if channel_text:
         print(channel_text)
@@ -3943,21 +5038,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print("  %s" % p)
 
     json_path = args.json_path or os.path.join(HERE, "gpu_frame_time_last.json")
-    parent = os.path.dirname(os.path.abspath(json_path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    with open(json_path, "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2, sort_keys=True)
+    try:
+        # The record is validated on its way out, not on the reader's watch: a file whose verdict lanes
+        # contradict each other, or that cannot say what it was measured at, is refused here rather than
+        # believed later. Nothing is written, so the previous file survives a refusal intact.
+        write_record(json_path, payload)
+    except ProvenanceError as exc:
+        print("gpu_frame_time: REFUSED to write %s: %s" % (json_path.replace("\\", "/"), exc),
+              file=sys.stderr)
+        return EXIT_INVALID_CELLS
     print("\nmachine readable record: %s" % json_path.replace("\\", "/"))
 
     code, breach_lines, invalid_lines = run_verdict(verdicts, args.ceiling)
+    thin_lines = thin_evidence_lines(verdicts)
     if breach_lines:
         print("CEILING EXCEEDED (%.3f ms) by %d certified cell(s): %s" % (
             args.ceiling, len(breach_lines), "; ".join(breach_lines)), file=sys.stderr)
     if invalid_lines:
         print("%d of %d cells carry a defect and certify nothing: %s" % (
             len(invalid_lines), len(verdicts), "; ".join(invalid_lines)), file=sys.stderr)
-    if code == EXIT_INVALID_CELLS and not invalid_lines:
+    if thin_lines:
+        print("%d of %d cells are defect free but NOT CERTIFIED, so their milliseconds may not be "
+              "quoted: %s" % (len(thin_lines), len(verdicts), "; ".join(thin_lines)),
+              file=sys.stderr)
+    if code == EXIT_INVALID_CELLS and not invalid_lines and not thin_lines:
         print("gpu_frame_time: no cell was measured, so nothing can be claimed", file=sys.stderr)
     if code == EXIT_OK:
         print("all %d certified cells are under the %.3f ms ceiling" % (
