@@ -13,6 +13,7 @@ runs measured off the shipped bytes -- so the arms stay runnable on a machine th
 lost the bake.  The replica is 146 cube instances, not branch meshes, and every line
 it produces says which of the two is in play.  ``ARP_ASSET`` overrides both.
 """
+from __future__ import annotations
 import json
 import os
 import sys

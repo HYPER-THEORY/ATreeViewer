@@ -5,6 +5,7 @@ bake when the checkout has it, the ``bake_evidence_kwargs("D")`` replica when it
 not.  Rebuilds the ARP frame context through ``renderer._arp_context`` and reads back
 what the AO stage produced.  ``ARP_OUT`` moves the pictures.
 """
+from __future__ import annotations
 import os
 import sys
 
