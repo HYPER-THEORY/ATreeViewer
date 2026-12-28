@@ -8494,6 +8494,35 @@ tier D 4、渲染对照 1），`tools/check_ascii.py` 与 `tools/check_py310.py`
 能力的可见入口仍然是 CLI。渲染那一臂只断言"电平数变多、签名变了"，不断言粉色——通道
 图里读出来的是花还是树皮，靠的是负责人要求的那次人工看图，不是一条能自动跑的判据。
 
+## 10.103 可见性遍的变体只能取自记录真的携带的那条 lane：`ArpDrawRecord` 没有 `voxel` 属性，替身却有
+
+**裁定。** ARP 可见性光栅按行决定"用哪个顶点入口、剔不剔背面"，而这两个事实只住在
+`ArpDraw.flags` 里（`ARP_FLAG_VOXEL`、`ARP_FLAG_TWO_SIDED`，`sources.py:1214-1217` 折进去，
+`arp_abi.wgsl:49-50` 读回来）。`sources.ArpDrawRecord` 是十六个 uint32 加几条 Python 侧便车，
+**没有** `voxel` 也**没有** `two_sided` 属性；`raster.py` 从前写的是
+`getattr(record, "voxel", False)` 与 `getattr(record, "two_sided", False)`，两者恒为假，于是
+292 行全部落到同一个 `(mesh, single)` 管线，另外三个建好的变体一帧都没被绑过。现在取种写在一处：
+`ArpVisibilityStage._variant(record)` 读 flag 位，`ArpVisibilityStage._cull_mode(voxel, two_sided)`
+给出剔除，且这张表是 `ViewerRenderer._cull_mode` 在这两类表示上的**限制**而不是它的第二份抄本 ——
+`tests/test_advrender_visibility.py::ArpVisibilityCullTest` 逐行对照那个真 callable。
+
+**代价是一个像素的归属，不是一点浪费。** 出货前向路径按 `DrawParams.two_sided` 把叶片卡片两面都画
+（一张卡片从背面看也在屏幕上），而旁路此前一律 `cull_mode: back`：tier D 网格臂上 146 条带
+`ARP_FLAG_TWO_SIDED` 的记录、8,020,931 个三角（网格臂总共 8,074,793）被剔掉一半，同一张卡片在两条
+路径里给出不同的深度赢家。体素臂的剔除不变，因为盒是实的 —— `renderer.py:1180-1207` 对
+`shader == "voxel"` 无论旗标一律答 `back`，`_cull_mode` 沿用同一个答案。镜像实例会把 CCW 翻成 CW、
+被剔的一半变成可见的一半，这个风险出货路径同样担着（`_voxel_cull_back` 是它的逃生门），本节不新增豁免。
+
+**缺陷活过整轮测试的原因写进本节，因为它会重演。** `tests/test_advrender_visibility.py` 当时的替身
+记录带着真记录没有的那两个属性：替身一旦替被测对象说话，它守的就是自己那份假象，绿色的套件反而替
+错误的一致性背书。所以新增用例用 `_CullDevice`/`_CullTargets` 在无 GPU 下读变体选择，断言四行各自
+绑到哪个管线、只建记录能命名的那三个变体，并把整张表按行对照出货 callable —— 而不是对照这里抄的一份。
+
+**测量。** ARP 开、560x420、`arp taa.enable off`、`camera fit` + 6 次放大、`material autoload`、
+146 片叶子：网格臂那一帧从 `b37b1a9a8efff01c`（mean 100.14）移到 `6dc221653761`（mean 99.83），
+同状态第二帧逐字节相同；ARP 关的参考帧仍是 `684c5581a374e944`，`5 compared, 0 drifted`，
+`shots 66 ok / 0 failed / 0 blocked`。多出来的 8.02M 三角要重新量一次 GPU 时间才能再谈 5 ms。
+
 ## 附录 C. 文档清理，以及一个已退役指针的去向
 
 
