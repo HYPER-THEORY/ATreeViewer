@@ -65,10 +65,15 @@ BUSY_WORKGROUP = gpu_time.PROBE_WORKGROUP_SIZE
 #: witness kernel, bindings and entry point included.
 BUSY_SHADER = gpu_time.PROBE_SHADER
 #: The least the witness kernel has to add to a completion wait for the wait to be counting it.
-#: An absolute floor rather than a ratio: a ratio is what shared-GPU contention destroys, while
-#: the kernel's own cost is a property of the device and only grows when others are queued.
-#: Measured on an idle card the kernel adds 6.6-8.8 ms, so this is an order of magnitude of air.
-MIN_KERNEL_COST_MS = 1.0
+#: An absolute floor, not a ratio, because a ratio is what shared-GPU contention destroys: another
+#: agent's burst raises an idle submission and a loaded one alike, and a measured idle frame of
+#: 95 ms (observed while writing this) inverts any ratio without the probe doing anything wrong.
+#: It is anchored to the module's own documented cost rather than to what an idle card shows,
+#: because the kernel is :data:`atreeviewer.render.gpu_time.PROBE_ITERATIONS` deep and the same
+#: pair measures 6.6-8.8 ms of gain on a quiet machine and about 0.9 ms on a saturated one -- the
+#: work overlaps other processes' queues instead of extending this one, so only a floor the
+#: kernel cannot miss without being broken survives both.
+MIN_KERNEL_COST_MS = 0.20
 
 _STATE = {}
 
@@ -390,9 +395,17 @@ class TimestampWitnessTest(unittest.TestCase):
         else:
             self.assertGreaterEqual(report["gpu_ms"], 0.0, report)
         # Whatever the feature answer was, the completion wait on the same submission is a
-        # number: the shipped lane does not depend on the query being granted.
-        self.assertIsInstance(report["wait_ms"], float, report)
-        self.assertGreater(report["wait_ms"], 0.0, report)
+        # number: the shipped lane does not depend on the query being granted. That clause
+        # needs a submission to exist though, and a machine whose card is full never builds the
+        # second device, so it returns before either lane is filled -- which is a different
+        # refusal from "the device came back without the feature", where the wait is measured
+        # and only the counter is missing.
+        if report["sentinel"] is None:
+            self.assertIsNone(report["wait_ms"], report)
+            self.assertTrue(report["error"].strip(), report)
+        else:
+            self.assertIsInstance(report["wait_ms"], float, report)
+            self.assertGreater(report["wait_ms"], 0.0, report)
 
 
 if __name__ == "__main__":

@@ -241,6 +241,10 @@ def timestamp_probe() -> Dict[str, Any]:
         "gpu_ms": None,
         "wait_ms": None,
         "counts": None,
+        # Present from the start rather than added once the device exists: a reader that
+        # walks the report should not have to know which of the four failure returns it
+        # got. Overwritten with the real answer as soon as a sentinel can be armed.
+        "sentinel": None,
     }
     try:
         adapter, device, queue = get_device(required_features=(TIMESTAMP_FEATURE,))
