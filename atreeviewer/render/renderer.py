@@ -23,15 +23,40 @@ group that was never bound, so the background pass has its own one entry layout.
 
 Timing
 ------
+Three numbers, two of them CPU side, and the names say which is which.
 ``render()`` returns the CPU wall clock milliseconds of the frame and stores it
-in ``last_frame_ms``. ``last_submit_ms`` brackets only ``queue.submit``. The UI
-shows the largest of the two as "last render time"; both are CPU side because
-wgpu-py has no timestamp query wrapper here, so the number is "time the app was
-busy producing this frame", which is what the contract asks to display.
-``last_background_ms`` brackets only the viewport background record -- the two
-binds and the one full screen triangle -- so the cost of drawing the gradient on
-top of the clear op is separately checkable. See ``BackgroundRecordCostTest`` in
-``tests/test_render_channels.py``.
+in ``last_frame_ms``: ``time.perf_counter()`` around the encode and the
+``queue.submit`` call, so it is "time the app was busy producing this frame",
+never a statement about the GPU. ``last_submit_ms`` brackets only
+``queue.submit``. ``last_background_ms`` brackets only the viewport background
+record -- the two binds and the one full screen triangle -- so the cost of
+drawing the gradient on top of the clear op is separately checkable. See
+``BackgroundRecordCostTest`` in ``tests/test_render_channels.py``.
+
+``last_gpu_wait_ms`` is the one number here that is about the GPU: the wall
+clock from the instant before ``queue.submit`` until the submitted work is known
+to have finished. The frame's encoder ends with a four byte copy of a sentinel
+buffer, and the wait is the ``map_sync`` of that copy's destination, which
+wgpu-core only resolves once the queue has reached the copy -- so the read
+value is the proof, and a frame whose sentinel comes back anything but the magic
+word reports ``None`` rather than a guess. The probe is off until a caller asks
+for it (:meth:`ViewerRenderer.set_gpu_wait_measurement`) because answering the
+question means blocking on the answer; the CLI frame door turns it on for the
+frames it downloads anyway. The number includes the ``submit`` call itself and
+the CPU's wake-up, so it is a ceiling on the GPU span rather than that span.
+
+The claim this section used to make -- "wgpu-py has no timestamp query wrapper
+here" -- was true of the shared default device and false of the library. On this
+machine (RTX 4070 SUPER, Vulkan, wgpu 0.33.0) ``create_query_set``,
+``resolve_query_set`` and ``begin_render_pass(timestamp_writes=...)`` all exist,
+the adapter advertises ``timestamp-query``, and a device requested with
+``required_features=("timestamp-query",)`` yields readable 1 ns counters. The
+process wide default device this renderer draws on is requested with *no*
+features at all, so a query set on it is a validation error; enabling the
+counter would mean a second device, and buffers do not cross devices. That is
+why the honest number here is a completion wait and not a GPU timestamp, and
+:func:`atreeviewer.render.gpu_time.timestamp_probe` measures both on a dedicated
+device so the substitution stays checkable.
 
 Idle behaviour
 --------------
@@ -54,6 +79,7 @@ import wgpu
 
 from . import channels as channels_module
 from . import debug_overlay as debug_overlay_module
+from . import gpu_time as gpu_time_module
 
 #: The MSAA request and the probe that answers it live in ``render.device`` next to the
 #: adapter handling, so the module that knows what the GPU reports owns both the ask and
@@ -959,6 +985,14 @@ class ViewerRenderer:
         self._last_frame_ms = 0.0
         self._last_submit_ms = 0.0
         self._last_background_ms = 0.0
+        #: The honest GPU number: milliseconds from just before ``queue.submit`` until the
+        #: frame's sentinel copy was readable, or ``None`` for every frame nobody waited on.
+        #: Deliberately ``None`` and not ``0.0`` at construction (contract 9.5).
+        self._last_gpu_wait_ms: Optional[float] = None
+        #: Off until a caller asks: answering the question means blocking on the answer, so
+        #: the paint path does not pay for it. See :meth:`set_gpu_wait_measurement`.
+        self._gpu_wait_measure = False
+        self._gpu_sentinel: Optional[gpu_time_module.CompletionSentinel] = None
         self._frames = 0
         self._disposed = False
         self._stats = RenderStats()
@@ -3370,11 +3404,14 @@ class ViewerRenderer:
         self._arp_frame_notes = self._arp_frame_notes_for()
         self._arp_frames += 1
         self._arp_history_frames += 1
+        # The last command of this encoder, so its completion is the ARP frame's completion.
+        sentinel = self._arm_gpu_sentinel(encoder)
         submitted = time.perf_counter()
         self._queue.submit([encoder.finish()])
         done = time.perf_counter()
         self._last_submit_ms = (done - submitted) * 1000.0
         self._last_frame_ms = (done - started) * 1000.0
+        self._collect_gpu_sentinel(sentinel, submitted)
         self._arp_frame_ms = self._last_frame_ms
         self._frames += 1
         self._frame_scene_revision = self._scene_revision
@@ -3383,6 +3420,10 @@ class ViewerRenderer:
             "last_frame_ms": round(float(self._last_frame_ms), 3),
             "last_submit_ms": round(float(self._last_submit_ms), 3),
             "last_encode_ms": round(float(self._arp_encode_ms), 3),
+            # ``None`` when the caller never asked to be waited on: an ARP frame that was
+            # not measured has no GPU number, which is not the same as a zero one.
+            "last_gpu_wait_ms": (None if self._last_gpu_wait_ms is None
+                                 else round(float(self._last_gpu_wait_ms), 3)),
             "pipeline": pipeline_stats,
             "notes": list(self._arp_frame_notes),
         }
@@ -3454,7 +3495,11 @@ class ViewerRenderer:
             "convergence_target": int(self._arp_convergence_target),
             "last_frame_ms": round(float(self._arp_frame_ms), 3),
             "last_encode_ms": round(float(self._arp_encode_ms), 3),
-            "timing": "cpu",
+            "last_gpu_wait_ms": (None if self._last_gpu_wait_ms is None
+                                 else round(float(self._last_gpu_wait_ms), 3)),
+            # What the numbers above are measured in. ``cpu`` is the honest label for a
+            # frame nobody waited on; the completion wait is a second, GPU side reading.
+            "timing": "cpu+gpu_wait" if self._last_gpu_wait_ms is not None else "cpu",
         }
         if self._arp_report:
             # One key for the whole pipeline report: ``passes[name]`` is where a switch that
@@ -3509,6 +3554,9 @@ class ViewerRenderer:
         self._highlight_records = 0
         self._highlight_matched = 0
         self._highlight_skipped = 0
+        # Same rule as the counters above: a frame that dies before its submit was not
+        # waited on, and the previous frame's completion is not an answer about this one.
+        self._last_gpu_wait_ms = None
         self._frame_notes = []
         if self._raster is not None:
             # The same rule one layer down, for the numbers the raster measures inside
@@ -3855,11 +3903,15 @@ class ViewerRenderer:
             # at the ``begin`` said a post-resolve pass happened for a frame whose draw
             # raised, which is the one thing this gate is supposed to rule out.
             self._post_resolves += 1
+        # Appended after every pass, so the map that follows can only resolve once the frame
+        # above it has retired. See ``CompletionSentinel``.
+        sentinel = self._arm_gpu_sentinel(encoder)
         submitted = time.perf_counter()
         self._queue.submit([encoder.finish()])
         submit_done = time.perf_counter()
         self._last_submit_ms = (submit_done - submitted) * 1000.0
         self._last_frame_ms = (submit_done - started) * 1000.0
+        self._collect_gpu_sentinel(sentinel, submitted)
         self._frames += 1
         # The target now holds this scene, so this is the revision a readback of it
         # describes. See read_pixels: the memo is keyed on the frame that was drawn,
@@ -3967,10 +4019,72 @@ class ViewerRenderer:
         return pair[1], pair[3]
 
     def last_frame_ms(self) -> float:
+        """CPU wall clock milliseconds of the last frame: encode plus the ``submit`` call.
+
+        Not a GPU number. The work this frame submitted is still in flight when this
+        returns unless :meth:`set_gpu_wait_measurement` is on, in which case
+        :meth:`last_gpu_wait_ms` is the one that talks about the device.
+        """
         return float(self._last_frame_ms)
 
     def last_submit_ms(self) -> float:
+        """CPU milliseconds spent inside ``queue.submit`` for the last frame."""
         return float(self._last_submit_ms)
+
+    # -- gpu completion measurement -----------------------------------------
+
+    def set_gpu_wait_measurement(self, enabled: bool) -> bool:
+        """Ask for the completion-waiting number on every following frame.
+
+        Turning it on makes ``_render`` append a four byte sentinel copy to the frame's own
+        encoder and block on mapping it after the submit, which is the only way to know when
+        the GPU finished with wgpu's Python API on a feature-free device. The block is the
+        point and the cost: an interactive paint path must not pay it, so the default stays
+        off and a caller that is measuring a frame -- the CLI frame door, an acceptance run,
+        :mod:`tools.gpu_wait_baseline` -- turns it on. Returns the settled state, so a caller
+        that handed in a renderer without this door can tell.
+        """
+        self._gpu_wait_measure = bool(enabled)
+        if not self._gpu_wait_measure:
+            # The number a caller is not asking for must not survive as the number this
+            # frame produced: the frame after a switch off measured no completion.
+            self._last_gpu_wait_ms = None
+        return self._gpu_wait_measure
+
+    def gpu_wait_measurement(self) -> bool:
+        """Whether the next frame will be waited on."""
+        return bool(self._gpu_wait_measure)
+
+    def last_gpu_wait_ms(self) -> Optional[float]:
+        """Milliseconds from just before the last submit until the device was known done.
+
+        ``None`` for a frame that was not waited on, for a probe the device refused, and for
+        a renderer that never drew: contract 9.5 keeps "the GPU was instant" and "nobody
+        looked" apart, and 0.0 is a claim about the first one.
+        """
+        return None if self._last_gpu_wait_ms is None else float(self._last_gpu_wait_ms)
+
+    def _arm_gpu_sentinel(self, encoder: Any) -> Optional[Any]:
+        """Append the completion sentinel to ``encoder``; the handle to wait on, or ``None``."""
+        self._last_gpu_wait_ms = None
+        if not self._gpu_wait_measure or self._disposed:
+            return None
+        if self._gpu_sentinel is None:
+            self._gpu_sentinel = gpu_time_module.CompletionSentinel(self._device)
+        if not self._gpu_sentinel.arm(encoder):
+            self._note_frame(
+                "gpu completion probe refused (%s)" % self._gpu_sentinel.error)
+            return None
+        return self._gpu_sentinel
+
+    def _collect_gpu_sentinel(self, sentinel: Optional[Any], started: float) -> None:
+        """Block on the armed sentinel and publish the wait, or say that nothing was measured."""
+        if sentinel is None:
+            return
+        self._last_gpu_wait_ms = sentinel.collect(started)
+        if self._last_gpu_wait_ms is None:
+            self._note_frame(
+                "gpu completion probe refused (%s)" % sentinel.error)
 
     @property
     def frame_count(self) -> int:
@@ -4210,6 +4324,13 @@ class ViewerRenderer:
                 "frame_flushes": int(self._frame_flushes),
                 "last_frame_ms": round(self._last_frame_ms, 3),
                 "last_submit_ms": round(self._last_submit_ms, 3),
+                # The GPU side reading, ``None`` whenever nobody waited on the frame. Not
+                # rounded to 0.0 in that case: contract 9.5.
+                "last_gpu_wait_ms": (None if self._last_gpu_wait_ms is None
+                                     else round(self._last_gpu_wait_ms, 3)),
+                "gpu_wait_measured": bool(self._gpu_wait_measure),
+                "gpu_wait_probe": (self._gpu_sentinel.error if self._gpu_sentinel is not None
+                                   and self._gpu_sentinel.error else ""),
                 # Four decimals, not three: this record is tens of microseconds, and
                 # rounding it to milliseconds would report 0.0 for every frame.
                 "last_background_ms": round(self._last_background_ms, 4),
@@ -4344,6 +4465,12 @@ class ViewerRenderer:
                 except Exception:
                     pass
         self._read_buffer = None
+        # The completion probe's two buffers go with the rest of the device objects; the
+        # handle is dropped rather than left holding a released device's buffers.
+        if self._gpu_sentinel is not None:
+            self._gpu_sentinel.dispose()
+            self._gpu_sentinel = None
+        self._last_gpu_wait_ms = None
         self._release_pipelines()
         for module in self._modules.values():
             try:

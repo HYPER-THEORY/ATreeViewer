@@ -3881,6 +3881,14 @@ class HeadlessController(object):
         absent ``pixels`` block is a request that was never made and never a measurement that
         went missing.  A ``png_path`` always downloads the frame, because a file cannot be written
         from a buffer this method was asked not to read.
+
+        Three of the reply's timings are clocks and one is a device.  ``ms`` is this door's own
+        end to end wall clock, ``submit_ms`` brackets the call into the renderer, ``cpu_ms`` is
+        the number the renderer timed around its encode and submit, and ``gpu_wait_ms`` is the
+        only one that talks about the GPU: how long after the submit the frame's completion
+        sentinel came back.  A frame that asks for pixel evidence (or a PNG) is waited on, so
+        ``gpu_wait_ms`` is a number there; the pump's unmeasured paint is not, and answers
+        ``None``.  ``ATREEVIEWER_GPU_WAIT=0`` turns the waiting off for every frame.
         """
         self.require_frame_session()
         width = int(width)
@@ -3902,16 +3910,39 @@ class HeadlessController(object):
         # user sees before loading anything: tests/test_cli_empty_session.py.
         renderer = self._ensure_renderer(width, height)
         self._push_to_renderer(renderer, items, width, height)
+        # Only a frame this door is asked to *measure* waits on the device: the sentinel costs
+        # a measured frame little (its pixels are downloaded and blocked on anyway) and would
+        # cost the pump its async submit, so the pump's ``pixel_evidence=False`` paint gets
+        # ``gpu_wait_ms: null`` instead of a stall.
+        self._set_frame_gpu_wait(renderer, bool(pixel_evidence or png_path))
         submitted = time.perf_counter()
         try:
             reported = renderer.render()
         except Exception as exc:
             raise CommandError("render failed: %s: %s" % (type(exc).__name__, self._one_line(exc)))
         submit_ms = (time.perf_counter() - submitted) * 1000.0
-        # Contract 9.5: a renderer that does not time the GPU has no number, and 0.0 is a
-        # number. "the GPU took no measurable time" and "nothing was measured" have to stay
-        # apart in the reply, the same way ``readback_ms`` below already keeps them apart.
-        gpu_ms = float(reported) if isinstance(reported, (int, float)) else None
+        # Contract 9.5: a renderer that does not time has no number, and 0.0 is a number.
+        # "the GPU took no measurable time" and "nothing was measured" have to stay apart in
+        # the reply, the same way ``readback_ms`` below already keeps them apart.
+        #
+        # Two numbers, and the old key named the wrong one. ``render()`` answers with CPU wall
+        # clock around the encode and the submit call, so that is what ``cpu_ms`` says;
+        # ``gpu_wait_ms`` is the device side reading -- the milliseconds from just before the
+        # submit until the frame's completion sentinel was readable -- and it is ``None`` for a
+        # frame nobody waited on. The key that used to carry the CPU number was ``gpu_ms``,
+        # measured at 2.6 ms on a frame whose own completion wait inside the same reply was
+        # 43 ms; it is retired rather than redefined, so a reader of an old transcript cannot
+        # mistake the new field for the old one.
+        cpu_ms = float(reported) if isinstance(reported, (int, float)) else None
+        gpu_wait_ms: Optional[float] = None
+        waiter = getattr(renderer, "last_gpu_wait_ms", None)
+        if callable(waiter):
+            try:
+                waited = waiter()
+            except Exception:
+                waited = None
+            if isinstance(waited, (int, float)):
+                gpu_wait_ms = float(waited)
         self._renders += 1
         #: An unmeasured frame has no download and no statistics, so those two stages report
         #: ``None`` (contract 9.5: an unmeasured value is never dressed up as a zero).
@@ -3940,10 +3971,19 @@ class HeadlessController(object):
             #: states with the gradient behind them (requirement 1 plus 4.3).
             "asset": None if self.resource is None else str(self.path or ""),
             "items": len(items),
-            "gpu_ms": None if gpu_ms is None else round(gpu_ms, 3),
+            #: The renderer's own CPU wall clock for this frame: encode plus the ``submit``
+            #: call. This is what the reply used to call ``gpu_ms``, and it was never a
+            #: statement about the device.
+            "cpu_ms": None if cpu_ms is None else round(cpu_ms, 3),
+            #: The honest GPU number: milliseconds from just before ``queue.submit`` until the
+            #: frame's completion sentinel came back from the device. ``None`` whenever nobody
+            #: waited -- an injected renderer, ``ATREEVIEWER_GPU_WAIT=0``, or a probe the driver
+            #: refused -- and never a dressed up zero (contract 9.5).
+            "gpu_wait_ms": None if gpu_wait_ms is None else round(gpu_wait_ms, 3),
             "ms": round(total_ms, 3),
-            #: The three stages ``ms`` is made of, so a slow frame can be attributed without
-            #: a second run: the submit bracket, the pixel download, the frame statistics.
+            #: The stages ``ms`` is made of, so a slow frame can be attributed without
+            #: a second run: the render call (CPU encode, submit, and the completion wait when
+            #: the probe is on), the pixel download, the frame statistics.
             "submit_ms": round(submit_ms, 3),
             "readback_ms": readback_ms,
             "stats_ms": stats_ms,
@@ -4131,7 +4171,47 @@ class HeadlessController(object):
         # below it died with the read: ``OFFSCREEN_FORMAT`` is non-srgb by definition.
         fmt = str(renderer_module.OFFSCREEN_FORMAT)
         self._pixel_format = fmt
-        return renderer_module.ViewerRenderer(device, fmt, width, height)
+        renderer = renderer_module.ViewerRenderer(device, fmt, width, height)
+        # This door is the measurement surface: every reply it writes is read later as an
+        # answer about the device, so a frame this session measures is waited on and the honest
+        # ``gpu_wait_ms`` exists. ``ATREEVIEWER_GPU_WAIT=0`` opts out, which is the knob a
+        # caller uses when it wants the old non blocking pacing back; an injected renderer
+        # without the door is left exactly as it is. ``render()`` returns the CPU number, and
+        # the rename in that method is what keeps that number from being labelled as the GPU's.
+        # Enabling here is the session's *capability*; the frames that must not pay for it --
+        # the pump's unmeasured paints -- are switched off per call by
+        # :meth:`_set_frame_gpu_wait`.
+        self._set_frame_gpu_wait(renderer, True)
+        return renderer
+
+    def _set_frame_gpu_wait(self, renderer: Any, enabled: bool) -> None:
+        """Ask one renderer to wait for the frame it is about to submit, or not to.
+
+        The wait is the only way this build can name a GPU millisecond, and it is a block: a
+        measured frame (pixel evidence, or a PNG to write) already ends in a download the CPU
+        waits for, so the sentinel costs it little, while an interactive paint that only has to
+        reach the screen would trade its async submit for a stall.  So the request follows the
+        frame's own ``pixel_evidence``, and a renderer without the door -- an injected stub --
+        is simply not asked.  A refusal is a missing number, never a failed frame.
+        """
+        setter = getattr(renderer, "set_gpu_wait_measurement", None)
+        if not callable(setter):
+            return
+        try:
+            setter(bool(enabled) and self._gpu_wait_requested())
+        except Exception:
+            pass
+
+    @staticmethod
+    def _gpu_wait_requested() -> bool:
+        """Whether this process may wait on the device at all.
+
+        ``ATREEVIEWER_GPU_WAIT`` unset means yes: an unwaited frame has no GPU number at all,
+        and the point of the field is that the owner can read one.  This is the master switch
+        only -- a frame nobody asked to measure stays unwaited whatever it reads.
+        """
+        return str(os.environ.get("ATREEVIEWER_GPU_WAIT", "1")).strip().lower() not in (
+            "0", "off", "no", "false", "")
 
     # -- renderer warm-up -------------------------------------------------------
 
@@ -4935,6 +5015,15 @@ class HeadlessController(object):
             "frames": stats.get("frames"),
             "last_frame_ms": stats.get("last_frame_ms"),
             "last_submit_ms": stats.get("last_submit_ms"),
+            # The device lane beside the two CPU lanes above.  ``last_frame_ms`` and
+            # ``last_submit_ms`` are wall clocks this process spent; ``last_gpu_wait_ms`` is
+            # how long the submitted frame took the GPU to retire, and it is ``None`` whenever
+            # no frame was waited on -- which includes a renderer that never drew, so the key
+            # shape matches the three MSAA lanes below and contract 9.5's rule that nobody
+            # looks is not the same statement as the device was instant.
+            "last_gpu_wait_ms": stats.get("last_gpu_wait_ms"),
+            "gpu_wait_measured": stats.get("gpu_wait_measured"),
+            "gpu_wait_probe": stats.get("gpu_wait_probe"),
             "sample_format": stats.get("sample_format"),
             "srgb_target": stats.get("srgb_target"),
             # MSAA is a fixed request (``render/device.MSAA_SAMPLES``), not a setting, so
