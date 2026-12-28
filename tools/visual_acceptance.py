@@ -8641,6 +8641,9 @@ class Capture:
         # Unmeasured is not the same as innocent: the claim only holds for a run that
         # reached the window, so a bail says which of the two it is instead of accusing
         # a run that wrote nothing because it never got as far as drawing.
+        # Unbound on the bail path otherwise: the demotion below may only fire for a run
+        # that actually measured the scope, which is what the check row above says it did not.
+        isolated = True
         if not self.dock_keys_sampled:
             self.check("91 the run wrote nothing to the product dock store",
                        True, "not measured: the run stopped before the window, so "
