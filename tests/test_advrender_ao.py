@@ -39,6 +39,7 @@ import wgpu
 FULL = os.environ.get("ATREEVIEWER_FULL", "") == "1"
 
 from atreeviewer.render.advrender import ao as ao_mod          # noqa: E402
+from atreeviewer.render.advrender import params as params_mod  # noqa: E402
 from atreeviewer.render.advrender import post as post_mod      # noqa: E402
 from atreeviewer.render.advrender.ao import (                  # noqa: E402
     LANE_CONTACT, LANE_DFAO, LANE_GTAO, MAX_BOXES, AoStage,
@@ -219,6 +220,16 @@ U32_LANES = {
     "shadow.mode": 15,
     "shadow.resolution": 16,
 }
+# Lanes 20..35: the four vec4 words of ``struct ArpParams``. ``params.py``
+# ARPPARAMS_VECTOR_LANES is the source of this order and ``arp_abi.wgsl`` declares
+# it, so the four blocks match the struct lane for lane; this harness had no entry
+# for any of them, which left lanes 20..35 packed as a hard zero whatever the
+# state dict said. x, y, z carry the components and w is unused (kept at zero, as
+# ``abi._vector_lane`` does).
+VEC_LANES = {
+    "ground.color": 20, "light.dir": 24,
+    "light.color": 28, "light.ambient": 32,
+}
 F32_LANES = {
     "ground.size": 36, "ground.offset": 37,
     "light.intensity": 38, "light.ambient_intensity": 39,
@@ -245,15 +256,53 @@ def pack_params(state):
             if key == "tone.operator" and isinstance(value, str):
                 value = TONE_CODE[value]
             words[lane] = int(bool(value)) if isinstance(value, bool) else int(value)
+    for key, lane in VEC_LANES.items():
+        if key in state:
+            parts = [float(c) for c in state[key]][:3]
+            if len(parts) != 3:
+                raise ValueError("arp vec4 lane %s wants 3 components" % key)
+            # ``light.dir`` is normalised on the way in and a colour is not, which is
+            # ``abi._vector_lane``'s rule for the same reason it gives: the shading
+            # pass dots the direction without checking, and normalising a display
+            # referred albedo would change its meaning.
+            if params_mod.spec(key).kind == params_mod.DIRECTION:
+                length = float(np.linalg.norm(parts))
+                if length <= 0.0:
+                    raise ValueError("arp %s is a zero direction" % key)
+                parts = [c / length for c in parts]
+            arr[lane:lane + 3] = np.asarray(parts, np.float32)
     for key, lane in F32_LANES.items():
         if key in state:
             arr[lane] = float(state[key])
     return arr
 
 
+# The shipped light rig, taken from ``params.py`` rather than invented here, so an
+# ARP state this harness packs is the state ``arp enable true`` actually produces.
+# Every value is ``params.default(key)``, i.e. the ``ARP_PARAMS`` declaration in
+# ``atreeviewer/render/advrender/params.py`` (the ``_v``/``_f`` entries of
+# GROUP_LIGHT plus ``ground.color``). Reading them through the module instead of
+# copying the numbers is deliberate: if the shipped trio is recalibrated, this
+# harness follows it and stays a lit scene, and ``test_rig_defaults_match_params``
+# is what says so out loud if a lane stops carrying them.
+#
+# Before this, ``base_state`` listed no light key at all and the harness had no vec4
+# lanes, so lanes 20..35 and the two intensity lanes 38, 39 were a hard zero in
+# every case in this file: an unlit, unoccluded rig packed into a block the AO tests
+# hand to the shader.
+RIG_KEYS = ("ground.color", "light.dir", "light.color", "light.ambient",
+            "light.intensity", "light.ambient_intensity")
+
+
+def shipped_rig():
+    # type: () -> dict
+    return dict((key, params_mod.default(key)) for key in RIG_KEYS)
+
+
 def base_state(**over):
     state = {
         "enable": True,
+        **shipped_rig(),
         # A lane this harness hand-packs to zero means "off" to the AO kernels as much as
         # an omitted gtao.scale does, and cs_gtao/cs_contact/cs_dfao_sample exempt the
         # analytic plane from the lane when it is 0 ("Ground Receives AO", flag lane 3), so
@@ -494,6 +543,103 @@ class _TableDevice:
 # ---------------------------------------------------------------------------
 # CPU tier
 # ---------------------------------------------------------------------------
+
+
+class TestHarnessLightRig(unittest.TestCase):
+    """The harness has to pack a lit rig, in the lanes the struct declares.
+
+    This guards a defect that actually happened here. ``pack_params`` had no entry
+    for the four ``vec4`` words of ``struct ArpParams`` (lanes 20..35) and
+    ``base_state`` listed no light key at all, so no case in this file could address
+    the rig: the block handed to the shader carried a hard zero where ``params.py``
+    ships a sun, a sky and both intensity factors.
+
+    What this class does NOT claim, measured rather than assumed: those light lanes
+    are read by ``arp_shade.wgsl`` and by nothing else in the AO path. Neither
+    ``arp_ao.wgsl`` nor ``arp_post.wgsl`` names one, and this harness writes the HDR
+    target from its own palette instead of running the shading pass, so a frame here
+    comes out byte-identical with the rig seeded and with it zeroed -- measured gap
+    max 0.00000 on the composite AND on all three AO lanes. Seeding the rig is what
+    makes the block structurally honest, not what makes an occlusion assertion live:
+    "the composite is not the identity" is pinned on its own terms, by the darkening
+    check inside ``test_composite_is_min_rule_per_texel``, and it holds either way.
+
+    The checks below are arithmetic on the packed block, deliberately, because two
+    consecutive ARP frames at an unchanged configuration were measured to differ in
+    about 18 percent of texels on this device.
+    """
+
+    def test_harness_lane_tables_mirror_the_abi(self):
+        # A parameter lane this harness cannot pack is a lane a case cannot set.
+        flags = dict((n, l) for n, l in params_mod.ARPPARAMS_FLAG_LANES
+                     if not n.startswith("reserved_"))
+        vecs = dict(params_mod.ARPPARAMS_VECTOR_LANES)
+        floats = dict(params_mod.ARPPARAMS_FLOAT_LANES)
+        self.assertEqual(flags, U32_LANES,
+                         "the harness u32 table drifted from ARPPARAMS_FLAG_LANES")
+        self.assertEqual(vecs, VEC_LANES,
+                         "the harness vec4 table drifted from ARPPARAMS_VECTOR_LANES, "
+                         "so a colour or direction lane is unreachable from base_state")
+        self.assertEqual(floats, F32_LANES,
+                         "the harness f32 table drifted from ARPPARAMS_FLOAT_LANES")
+        # One lane, one owner: a collision silently overwrites whichever loop is last.
+        claimed = (list(flags.values()) + [l + c for l in vecs.values() for c in range(4)]
+                   + list(floats.values()))
+        self.assertEqual(len(claimed), len(set(claimed)),
+                         "two harness tables claim the same lane")
+        self.assertTrue(all(0 <= lane < 64 for lane in claimed),
+                        "a harness lane falls outside the 64 lane ArpParams block")
+
+    def test_packed_block_carries_a_non_zero_ambient_share(self):
+        # The loud half of the guard: re-zero the rig and this fails by name.
+        arr = pack_params(base_state())
+        self.assertTrue(np.all(arr[28:31] > 0.0),
+                        "light.color lanes 28..30 are not packed, so the direct term "
+                        "this file assumes a lit scene carries is absent")
+        self.assertTrue(np.all(arr[32:35] > 0.0),
+                        "light.ambient lanes 32..34 are zero: base_state lost its "
+                        "ambient share and the rig went dark again")
+        self.assertGreater(float(arr[39]), 0.0,
+                           "light.ambient_intensity lane 39 is zero, which scales the "
+                           "ambient share back to nothing whatever lanes 32..34 hold")
+        self.assertGreater(float(arr[38]), 0.0, "light.intensity lane 38 is zero")
+        self.assertTrue(np.all(arr[32:35] < arr[28:31]),
+                        "the sky term outshines the sun, which is not the shipped rig")
+
+    def test_rig_values_are_the_shipped_defaults_not_invented_numbers(self):
+        arr = pack_params(base_state())
+        for key, lane in VEC_LANES.items():
+            want = np.asarray(params_mod.default(key), np.float32)[:3]
+            if params_mod.spec(key).kind == params_mod.DIRECTION:
+                want = want / np.linalg.norm(want)
+            np.testing.assert_allclose(
+                arr[lane:lane + 3], want, rtol=0.0, atol=1e-6,
+                err_msg="lane %d does not carry params.py's default for %s" % (lane, key))
+        for key in ("light.intensity", "light.ambient_intensity"):
+            lane = F32_LANES[key]
+            self.assertAlmostEqual(float(arr[lane]),
+                                   float(params_mod.default(key)), places=5,
+                                   msg="%s lane %d is not the shipped default" % (key, lane))
+
+    def test_vec4_w_lanes_stay_zero_and_direction_is_unit(self):
+        arr = pack_params(base_state())
+        for key, lane in VEC_LANES.items():
+            self.assertEqual(float(arr[lane + 3]), 0.0,
+                             "%s wrote its unused w lane %d, which abi keeps at zero"
+                             % (key, lane + 3))
+        self.assertAlmostEqual(float(np.linalg.norm(arr[24:27])), 1.0, places=6,
+                               msg="light.dir reached the shader unnormalised, and the "
+                                   "shading pass dots it without checking")
+        # A colour is display referred storage: normalising one would change its meaning.
+        self.assertAlmostEqual(float(np.linalg.norm(arr[28:31])),
+                               float(np.linalg.norm(np.asarray(
+                                   params_mod.default("light.color"), np.float32)[:3])),
+                               places=6, msg="light.color was normalised when packed")
+
+    def test_pack_refuses_a_zero_direction(self):
+        # The harness has to refuse the way abi._vector_lane does, not point somewhere.
+        with self.assertRaises(ValueError):
+            pack_params(base_state(**{"light.dir": (0.0, 0.0, 0.0)}))
 
 
 class TestCompositeRuleCPU(unittest.TestCase):
