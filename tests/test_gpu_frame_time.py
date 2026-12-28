@@ -39,6 +39,16 @@ What is asserted instead:
     cells', and whose session flag still answered ``enabled``. The per-frame label sets ride in the
     cell JSON, so the claim can be re-checked after the run and not only during it;
 11. an arm that has no lever gets one row, not a fake sweep;
+13. ``--acceptance`` is the owner's four-cell grid -- ``mesh`` and ``voxel0`` at 1280x720 and
+    1920x1080 over tier D's 146 leaf placements, ARP off, ``hardware`` backend, ``voxel`` granularity,
+    materials bound, one pass of the set -- and a cell passes it only by clearing every rule of
+    :func:`cell_defects` PLUS the strict lane of :func:`acceptance_strict_defects`. That lane refuses
+    a draw set that was never audited, an arm label the drawn rows do not support, a ``voxel0`` row
+    that is not the stored finest voxel level, a ``gpu_ms`` that came from the fallback encoder
+    rather than the frame's own bracket, a frame whose submission is wider than the span reported, a
+    readback of almost no distinct colours, and any pinned axis the caller tried to contradict on the
+    command line. ``PASS`` is the only state that answers the criteria; ``INVALID`` and ``MISSING``
+    leave by ``EXIT_INVALID_CELLS``;
 12. the instrument cannot be held by its own readback. ``resolve_query_set`` of a timestamp slot whose
     write lives in a LATER submission does not lose the device and does not raise: the copy never
     lands and ``map_sync`` -- which takes no timeout -- waits forever at zero CPU. That is what froze
@@ -1688,6 +1698,509 @@ def _clean_timing(tool, backend, granularity):
                         "distinct_rgb_levels": 900, "black_fraction": 0.0,
                         "all_one_colour": False, "transparent_fraction": 0.0,
                         "transparent_pixels": 0, "png": "frame.png"}}
+
+
+
+# -----------------------------------------------------------------------------
+# the acceptance grid: every way a cell could pass without being the criteria
+# -----------------------------------------------------------------------------
+
+
+class _AuditController(object):
+    """A controller whose rows answer the container's questions, with no asset loaded.
+
+    ``representations(node)`` answers in the STORED order, which is the only thing
+    :func:`drawn_rep_audit` has to decide whether a row is LOD0. Node 1 stores its voxel levels
+    finest first, as ``cli/protocol.py`` says the container does; node 2 stores them the other way
+    round, so a pick that read "the first voxel row" off the wrong node is visible.
+    """
+
+    ROWS = {0: {"num_tris": 10, "num_voxels": 0, "num_verts": 4, "vox": False},
+            1: {"num_tris": 0, "num_voxels": 7, "num_verts": 0, "vox": True},
+            4: {"num_tris": 0, "num_voxels": 3, "num_verts": 0, "vox": True},
+            7: {"num_tris": 5, "num_voxels": 0, "num_verts": 3, "vox": False},
+            9: {"num_tris": 0, "num_voxels": 0, "num_verts": 0, "vox": False}}
+    ORDER = {1: [0, 1, 4], 2: [4, 1, 0]}
+
+    class _Resource(object):
+        def representation(self, index):
+            return _AuditController.ROWS[int(index)]
+
+    resource = _Resource()
+
+    def representations(self, node):
+        return [{"representation_index": int(rid),
+                 "kind": "voxel" if bool(self.ROWS[int(rid)].get("vox")) else "mesh",
+                 "is_voxel": bool(self.ROWS[int(rid)].get("vox"))}
+                for rid in self.ORDER.get(int(node), [])]
+
+
+def _audit_of(arm, triangles, voxels, **over):
+    """The audit lane of a clean cell, with the caller's overrides applied."""
+    audit = {"items": 146, "nodes": 146, "rows": 3, "complete": True,
+             "mesh_items": 146 if arm == "mesh" else 0,
+             "voxel_items": 0 if arm == "mesh" else 146,
+             "other_items": 0, "zero_store_items": 0,
+             "instanced_triangles": triangles, "instanced_voxels": voxels,
+             "instanced_vertices": triangles or voxels,
+             "lod0_checked_items": 0 if arm == "mesh" else 146,
+             "lod0_first_items": 0 if arm == "mesh" else 146,
+             "lod0_finest_items": 0 if arm == "mesh" else 146,
+             "bad_nodes": []}
+    audit.update(over)
+    return audit
+
+
+def _acceptance_cell(tool, arm, backend, granularity, triangles, voxels, **over):
+    """A cell that clears every guard, so each test below can break exactly one of them."""
+    record = {"arm": arm, "arp": "off", "backend": backend, "granularity": granularity,
+              "node_set": "leaves", "nodes_named": 146, "nodes_arm_can_draw": 146,
+              "nodes_skipped_by_arm": 0, "items": 146, "items_after_settings": 146,
+              "rows": 3, "triangles": triangles, "voxels": voxels, "materials": {},
+              "materials_bound": 2, "material_rows": 2, "acceptance_picture": True,
+              "draw_verbs": {"how": "cli", "lines": 2, "planned": 146,
+                             "lanes": {"pick 1": _lane("rep:0"), "node draw": _lane("1 2")}},
+              "draw_audit": _audit_of(arm, triangles, voxels, **(over.get("_audit") or {})),
+              "settings": ({"channel": _lane("base_color")} if arm == "mesh" else
+                           {"voxel_backend": _lane(backend),
+                            "voxel_granularity": _lane(granularity),
+                            "channel": _lane("base_color")})}
+    timing = _clean_timing(tool, backend, granularity)
+    timing.update({"gpu_ms_encoder_mode": "frame-encoder",
+                   "gpu_ms_encoders": ["atree-frame"],
+                   "submission_span_ms_median": 1.6, "pushed_items": 146,
+                   "pushed_nodes": 146, "pushed_rows": 3, "repeat": 1,
+                   "frame_encoder_labels": [["atree-frame"], ["atree-frame"]],
+                   "acceptance_picture": True,
+                   "renderer_state": {"available": True, "voxel_backend": backend,
+                                      "voxel_granularity": granularity}})
+    record.update({k: v for k, v in over.items()
+                   if not str(k).startswith("_") and k != "draw_audit"})
+    timing.update(over.get("_timing") or {})
+    for key, value in (over.get("_settings") or {}).items():
+        record["settings"][key] = value
+    return record, timing
+
+
+def _mesh_cell(tool, **over):
+    over.pop("backend", None)
+    over.pop("granularity", None)
+    return _acceptance_cell(tool, "mesh", "n/a", "n/a", 8074793, 0, **over)
+
+
+def _voxel_cell(tool, **over):
+    backend = over.pop("backend", "hardware")
+    granularity = over.pop("granularity", "voxel")
+    return _acceptance_cell(tool, "voxel0", backend, granularity, 0, 2336559, **over)
+
+
+class AcceptanceGridTest(unittest.TestCase):
+    """The four cells the owner named, held to the letter of the criteria.
+
+    No GPU: every rule here is a claim about a RECORD, so the holes are shut by hand built cells. The
+    shape of each is the same -- the millisecond column is fine and the frame underneath it is not,
+    which is twice now how this project reported a pass under 5 ms.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tool = _load_tool()
+
+    def assert_refused(self, record, timing, want):
+        defects = self.tool.cell_defects(record, timing)
+        self.assertTrue(any(want in line for line in defects),
+                        "no cell_defect named %r in %s" % (want, defects))
+        self.assertFalse(self.tool.cell_certified(record, timing, 5.0))
+        state, why = self.tool.acceptance_cell_state(record, timing, 5.0)
+        self.assertNotEqual(state, "PASS", "the acceptance grid called this a pass")
+        self.assertTrue(any(want in line for line in why),
+                        "acceptance did not refuse it: %s" % why)
+
+    def test_the_two_clean_cells_pass(self) -> None:
+        for maker in (_mesh_cell, _voxel_cell):
+            with self.subTest(arm=maker.__name__):
+                record, timing = maker(self.tool)
+                self.assertEqual(self.tool.cell_defects(record, timing), [])
+                state, why = self.tool.acceptance_cell_state(record, timing, 5.0)
+                self.assertEqual(state, "PASS", why)
+
+    # ---- the arm label has to describe the rows --------------------------------
+
+    def test_a_mesh_cell_that_drew_voxel_rows_is_refused(self) -> None:
+        """The hole the brief named. There is no ``voxel_granularity mesh`` to ask for.
+
+        ``render/channels.py`` offers ``voxel`` and ``voxel_brick`` only, so a mesh-only arm exists
+        solely as 146 named representations, and a pick that did not land leaves the node on the row
+        the session last held -- a voxel frame, priced like one, labelled mesh.
+        """
+        record, timing = _mesh_cell(self.tool, _audit={
+            "mesh_items": 0, "voxel_items": 146, "instanced_triangles": 0,
+            "instanced_voxels": 2336559})
+        self.assert_refused(record, timing, "labelled mesh")
+
+    def test_a_voxel_cell_that_drew_mesh_rows_is_refused(self) -> None:
+        record, timing = _voxel_cell(self.tool, _audit={
+            "mesh_items": 146, "voxel_items": 0, "instanced_triangles": 8074793,
+            "instanced_voxels": 0})
+        self.assert_refused(record, timing, "labelled voxel0")
+
+    def test_a_voxel_cell_that_drew_a_coarser_level_is_refused(self) -> None:
+        """LOD0 is the stored FIRST row and the row holding the most voxels; either half can fail."""
+        for over, want in (({"lod0_first_items": 140}, "did not draw LOD0"),
+                           ({"lod0_finest_items": 140}, "coarser than the finest")):
+            with self.subTest(want=want):
+                record, timing = _voxel_cell(self.tool, _audit=over)
+                self.assert_refused(record, timing, want)
+
+    def test_a_row_that_stores_nothing_cannot_fill_a_draw_set(self) -> None:
+        """146 items is not 146 things drawn when some of them are empty proxy rows."""
+        record, timing = _mesh_cell(self.tool, _audit={"zero_store_items": 9,
+                                                       "bad_nodes": [3, 7, 11]})
+        self.assert_refused(record, timing, "store no vertices")
+
+    def test_a_draw_set_counted_before_the_push_is_refused(self) -> None:
+        """The failure the brief was burned by twice: a clean number over a frame of nothing."""
+        cases = (({"_timing": {"pushed_items": 0}}, "never reached the renderer"),
+                 ({"_timing": {"pushed_items": 140}}, "never reached the renderer"),
+                 ({"_timing": {"pushed_nodes": 1}}, "instances collide"),
+                 ({"items_after_settings": 0}, "different set"))
+        for over, want in cases:
+            with self.subTest(want=want, over=sorted(str(k) for k in over)):
+                record, timing = _mesh_cell(self.tool, **over)
+                self.assert_refused(record, timing, want)
+
+    def test_a_refused_pick_verb_is_a_defect(self) -> None:
+        record, timing = _mesh_cell(self.tool)
+        record["draw_verbs"]["lanes"]["pick 1"] = _lane("rep:0", accepted=False)
+        self.assert_refused(record, timing, "draw verbs through the CLI grammar were refused")
+
+    def test_a_subset_of_the_146_is_refused(self) -> None:
+        for over in ({"items": 145}, {"nodes_arm_can_draw": 145}, {"nodes_named": 145}):
+            with self.subTest(over=sorted(over)):
+                record, timing = _mesh_cell(self.tool, **over)
+                self.assertTrue(self.tool.cell_defects(record, timing),
+                                "a partial set must not certify: %s" % over)
+                self.assertFalse(self.tool.cell_certified(record, timing, 5.0))
+
+    # ---- the number has to be the whole frame, from a device timestamp ---------
+
+    def test_a_fallback_encoder_span_is_not_a_frame_time(self) -> None:
+        """``gpu_ms`` falls back to max(one span per encoder), which prices part of a frame."""
+        record, timing = _mesh_cell(self.tool, _timing={"gpu_ms_encoder_mode": "fallback"})
+        self.assert_refused(record, timing, "slice of the frame")
+
+    def test_a_cell_whose_frames_mix_two_brackets_is_refused(self) -> None:
+        record, timing = _mesh_cell(self.tool, _timing={"gpu_ms_encoder_mode": "mixed"})
+        self.assert_refused(record, timing, "mixes two pipelines")
+
+    def test_an_unrecorded_bracket_passes_a_sweep_and_fails_the_grid(self) -> None:
+        """Unrecorded is not proven -- but an acceptance cell refuses the gap instead of passing it."""
+        record, timing = _mesh_cell(self.tool, _timing={"gpu_ms_encoder_mode": "unrecorded"})
+        self.assertEqual(self.tool.frame_span_defects(record, timing), [])
+        state, why = self.tool.acceptance_cell_state(record, timing, 5.0)
+        self.assertEqual(state, "INVALID")
+        self.assertTrue(any("device bracket" in line for line in why), why)
+
+    def test_work_outside_the_bracket_voids_the_number(self) -> None:
+        record, timing = _mesh_cell(self.tool, _timing={"submission_span_ms_median": 9.0})
+        self.assert_refused(record, timing, "whole submission is")
+
+    def test_a_bracket_that_never_moved_is_not_a_measurement(self) -> None:
+        record, timing = _mesh_cell(self.tool, _timing={"gpu_ms_median": 0.0,
+                                                        "gpu_ms_max": 0.0, "gpu_ms_min": 0.0})
+        self.assert_refused(record, timing, "came back as 0.000 ms")
+
+    def test_a_frame_of_three_colours_is_not_a_picture(self) -> None:
+        """Coverage can be a fifth of the frame with nothing recognisable in it."""
+        record, timing = _mesh_cell(self.tool, _timing={"picture": {
+            "coverage": 0.3, "black_fraction": 0.0, "distinct_rgb_levels": 3,
+            "all_one_colour": False, "transparent_fraction": 0.0, "png": "f.png"}})
+        self.assert_refused(record, timing, "distinct colours")
+
+    def test_the_colour_floor_is_above_one(self) -> None:
+        self.assertGreater(self.tool.MIN_DISTINCT_COLOURS, 1)
+
+    # ---- the grid refuses the levers an owner retired -------------------------
+
+    def test_brick_and_compute_are_not_answers_to_the_ceiling(self) -> None:
+        for backend, granularity in (("hardware", "voxel_brick"), ("compute", "voxel")):
+            with self.subTest(backend=backend, granularity=granularity):
+                record, timing = _voxel_cell(self.tool, backend=backend,
+                                             granularity=granularity)
+                timing["renderer_state"] = {"available": True, "voxel_backend": backend,
+                                            "voxel_granularity": granularity}
+                self.assertEqual(self.tool.cell_defects(record, timing), [],
+                                 "the lever itself was honoured, so only the grid should refuse it")
+                state, why = self.tool.acceptance_cell_state(record, timing, 5.0)
+                self.assertEqual(state, "INVALID", why)
+
+    def test_repeat_arp_on_and_the_wide_node_set_are_not_the_criteria(self) -> None:
+        cases = ({"_timing": {"repeat": 8}}, {"arp": "on"}, {"node_set": "all"},
+                 {"_timing": {"acceptance_picture": False}}, {"materials_bound": 0})
+        for over in cases:
+            with self.subTest(over=sorted(str(k) for k in over)):
+                record, timing = _mesh_cell(self.tool, **over)
+                state, _why = self.tool.acceptance_cell_state(record, timing, 5.0)
+                self.assertEqual(state, "INVALID", "%s is not an acceptance cell" % over)
+
+    def test_a_cell_that_was_never_audited_is_not_a_measurement(self) -> None:
+        record, timing = _mesh_cell(self.tool)
+        record.pop("draw_audit")
+        state, why = self.tool.acceptance_cell_state(record, timing, 5.0)
+        self.assertEqual(state, "INVALID")
+        self.assertTrue(any("never audited" in line for line in why), why)
+
+    # ---- the grid itself ------------------------------------------------------
+
+    def test_the_grid_is_four_cells_two_arms_two_sizes(self) -> None:
+        keys = self.tool.acceptance_required_cells(self.tool.ACCEPTANCE_ARMS,
+                                                   [(1280, 720), (1920, 1080)])
+        self.assertEqual(keys, ["mesh 1280x720", "mesh 1920x1080",
+                                "voxel0 1280x720", "voxel0 1920x1080"])
+
+    def test_the_pins_are_the_criteria_as_written(self) -> None:
+        self.assertEqual(self.tool.ACCEPTANCE_CEILING_MS, 5.0)
+        self.assertEqual(self.tool.ACCEPTANCE_LEAF_NODES, 146)
+        self.assertEqual(self.tool.ACCEPTANCE_NODE_SET, "leaves")
+        self.assertEqual(self.tool.ACCEPTANCE_ARP, "off")
+        self.assertEqual(self.tool.ACCEPTANCE_ASSET, "D")
+        self.assertEqual(self.tool.ACCEPTANCE_GRANULARITY, "voxel")
+        self.assertEqual(self.tool.ACCEPTANCE_BACKEND, "hardware")
+        self.assertEqual(self.tool.ACCEPTANCE_ARMS, ("mesh", "voxel0"))
+        self.assertNotIn("mesh", self.tool.GRANULARITY_TOKENS)
+
+    def test_a_missing_cell_leaves_by_the_invalid_door(self) -> None:
+        cells = []
+        for width, height in ((1280, 720), (1920, 1080)):
+            record, timing = _mesh_cell(self.tool)
+            timing["width"], timing["height"] = width, height
+            cells.append((record, timing))
+        lines, gaps, payload = self.tool.acceptance_report(
+            [r for r, _t in cells], [(r, t, []) for r, t in cells], ("mesh", "voxel0"),
+            [(1280, 720), (1920, 1080)], 5.0)
+        self.assertEqual(payload["pass_count"], 2)
+        self.assertFalse(payload["complete"])
+        self.assertEqual(self.tool.acceptance_exit(payload), self.tool.EXIT_INVALID_CELLS)
+        self.assertEqual(sum(1 for gap in gaps if "never produced" in gap), 2)
+        self.assertEqual(sum(1 for line in lines if "MISSING" in line), 2)
+
+    def test_a_full_grid_of_fast_cells_is_the_pass(self) -> None:
+        cells = []
+        for arm, maker in (("mesh", _mesh_cell), ("voxel0", _voxel_cell)):
+            for size in ((1280, 720), (1920, 1080)):
+                record, timing = maker(self.tool)
+                timing["width"], timing["height"] = size
+                cells.append((record, timing, []))
+        lines, gaps, payload = self.tool.acceptance_report(
+            [r for r, _t, _d in cells], cells, ("mesh", "voxel0"),
+            [(1280, 720), (1920, 1080)], 5.0)
+        self.assertEqual(payload["pass_count"], 4)
+        self.assertTrue(payload["complete"], gaps)
+        self.assertIsNone(self.tool.acceptance_exit(payload))
+        self.assertEqual(gaps, [])
+        self.assertEqual(sum(1 for line in lines if "PASS" in line), 4)
+
+    def test_a_certified_cell_over_the_ceiling_is_a_breach_not_a_defect(self) -> None:
+        cells = []
+        for arm, maker in (("mesh", _mesh_cell), ("voxel0", _voxel_cell)):
+            for size in ((1280, 720), (1920, 1080)):
+                record, timing = maker(self.tool)
+                timing["width"], timing["height"] = size
+                if arm == "voxel0":
+                    timing["gpu_ms_median"] = 5.9
+                cells.append((record, timing, []))
+        _lines, gaps, payload = self.tool.acceptance_report(
+            [r for r, _t, _d in cells], cells, ("mesh", "voxel0"),
+            [(1280, 720), (1920, 1080)], 5.0)
+        self.assertEqual(payload["pass_count"], 2)
+        self.assertEqual(self.tool.acceptance_exit(payload), self.tool.EXIT_OVER_CEILING)
+        self.assertTrue(any("not under" in gap for gap in gaps), gaps)
+
+    def test_two_cells_on_one_acceptance_key_are_invalid(self) -> None:
+        cells = []
+        for _ in range(2):
+            record, timing = _mesh_cell(self.tool)
+            cells.append((record, timing, []))
+        for _ in range(2):
+            record, timing = _voxel_cell(self.tool)
+            cells.append((record, timing, []))
+        _lines, gaps, payload = self.tool.acceptance_report(
+            [r for r, _t, _d in cells], cells, ("mesh", "voxel0"),
+            [(1280, 720)], 5.0)
+        self.assertFalse(payload["complete"])
+        self.assertEqual(self.tool.acceptance_exit(payload), self.tool.EXIT_INVALID_CELLS)
+        self.assertTrue(any("one acceptance key" in gap for gap in gaps), gaps)
+
+    def test_the_acceptance_flag_refuses_a_contradiction_before_touching_the_device(self) -> None:
+        """A pinned axis the caller typed is a refusal, never a silent override."""
+        bad = (["--acceptance", "--ceiling", "20"],
+               ["--acceptance", "--granularity", "voxel_brick"],
+               ["--acceptance", "--backend", "compute"],
+               ["--acceptance", "--arp", "on"],
+               ["--acceptance", "--node-set", "all"],
+               ["--acceptance", "--repeat", "8"],
+               ["--acceptance", "--sizes", "320x180"],
+               ["--acceptance", "--asset", "C"],
+               ["--acceptance", "--channel", "vertex_normal"],
+               ["--acceptance", "--arm", "mesh"],
+               ["--acceptance", "--allow-untextured"],
+               ["--acceptance", "--allow-replica"],
+               ["--acceptance", "--direct-draw"],
+               ["--acceptance", "mesh", "--arm", "voxel0"])
+        for argv in bad:
+            with self.subTest(argv=" ".join(argv)):
+                code, out = _quiet_main(self.tool, argv)
+                self.assertEqual(code, self.tool.EXIT_USAGE, out)
+                self.assertIn("--acceptance cannot run with", out)
+
+    def test_the_budget_arithmetic_names_the_workload_not_a_timing(self) -> None:
+        record, _timing = _mesh_cell(self.tool)
+        other, _other = _voxel_cell(self.tool)
+        lines = self.tool.acceptance_budget_lines(
+            [record, other], [(1280, 720), (1920, 1080)])
+        joined = "\n".join(lines)
+        self.assertIn("no timing taken here", joined)
+        self.assertIn("8,074,793 triangles", joined)
+        self.assertIn("2,336,559 voxels", joined)
+        self.assertIn("ns per triangle", joined)
+        self.assertIn("ns per voxel", joined)
+        self.assertIn("ns per texel", joined)
+        self.assertNotIn("median", joined)
+
+
+class DrawSetDriverTest(unittest.TestCase):
+    """The mesh arm is 146 named representations, driven through the verbs a person types."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tool = _load_tool()
+
+    class _Session(object):
+        def __init__(self, refuse=()):
+            self.lines = []
+            self.refuse = list(refuse)
+
+        def run_line(self, line):
+            self.lines.append(line)
+            for token in self.refuse:
+                if token in line:
+                    return [(False, "cmd", {}, 0.0, "the grammar refused '%s'" % token)]
+            return [(True, "cmd", {"applied": True}, 0.0, "")]
+
+    def test_picks_then_one_draw_line_are_the_verb_sequence(self) -> None:
+        session = self._Session()
+        lanes = self.tool.drive_draw_set(session, {3: 0, 1: 8, 2: 15})
+        self.assertEqual(lanes["how"], "cli")
+        self.assertEqual(lanes["lines"], 4)
+        self.assertEqual(session.lines, ["pick 1 rep:8", "pick 2 rep:15", "pick 3 rep:0",
+                                         "node draw 1 2 3"])
+        self.assertTrue(all(lane["accepted"] for lane in lanes["lanes"].values()), lanes)
+
+    def test_a_refused_pick_is_recorded_not_raised(self) -> None:
+        lanes = self.tool.drive_draw_set(self._Session(refuse=("rep:8",)), {1: 8, 2: 15})
+        self.assertFalse(lanes["lanes"]["pick 1"]["accepted"])
+        self.assertIn("the grammar refused", lanes["lanes"]["pick 1"]["error"])
+        self.assertTrue(lanes["lanes"]["pick 2"]["accepted"],
+                        "one refusal must not stop the rest of the set being asked for")
+
+    def test_an_empty_plan_records_no_lines_rather_than_drawing_everything(self) -> None:
+        session = self._Session()
+        lanes = self.tool.drive_draw_set(session, {})
+        self.assertEqual(lanes["lines"], 0)
+        self.assertEqual(session.lines, [], "no nodes means no 'node draw' over an empty list")
+
+    def test_the_member_route_records_that_it_was_the_weaker_route(self) -> None:
+        calls = []
+
+        class _Member(object):
+            def choose(self, node, ref):
+                calls.append(("choose", node, ref))
+
+            def draw_nodes(self, nodes):
+                calls.append(("draw_nodes", tuple(nodes)))
+
+        lanes = self.tool.drive_draw_set(_Member(), {1: 8}, direct=True)
+        self.assertEqual(lanes["how"], "member")
+        self.assertEqual(calls, [("choose", 1, {"representation_index": 8}),
+                                 ("draw_nodes", (1,))])
+
+
+class RepAuditTest(unittest.TestCase):
+    """:func:`drawn_rep_audit` asks the container what a row IS, never what the row label says."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tool = _load_tool()
+
+    def _items(self, *pairs):
+        return [{"node": int(n), "representation_index": int(r)} for n, r in pairs]
+
+    def test_mesh_rows_are_counted_as_mesh(self) -> None:
+        audit = self.tool.drawn_rep_audit(_AuditController(), self._items((1, 0), (2, 0)),
+                                          "mesh")
+        self.assertEqual((audit["items"], audit["nodes"], audit["rows"],
+                          audit["mesh_items"], audit["voxel_items"],
+                          audit["instanced_triangles"]), (2, 2, 1, 2, 0, 20))
+        self.assertTrue(audit["complete"])
+
+    def test_a_voxel_row_under_a_mesh_label_shows_as_a_voxel_row(self) -> None:
+        audit = self.tool.drawn_rep_audit(_AuditController(), self._items((1, 1)), "mesh")
+        self.assertEqual((audit["mesh_items"], audit["voxel_items"],
+                          audit["instanced_voxels"]), (0, 1, 7))
+
+    def test_lod0_is_the_stored_first_row_of_that_node(self) -> None:
+        """Node 1 stores [mesh, fine, coarse]; node 2 stores [coarse, fine, mesh]."""
+        right = self.tool.drawn_rep_audit(_AuditController(), self._items((1, 1)), "voxel0")
+        self.assertEqual((right["lod0_checked_items"], right["lod0_first_items"],
+                          right["lod0_finest_items"]), (1, 1, 1))
+        wrong = self.tool.drawn_rep_audit(_AuditController(), self._items((2, 1)), "voxel0")
+        self.assertEqual((wrong["lod0_checked_items"], wrong["lod0_first_items"],
+                          wrong["lod0_finest_items"]), (1, 0, 1),
+                         "node 2's stored first voxel row is the coarse one")
+        coarse = self.tool.drawn_rep_audit(_AuditController(), self._items((2, 4)), "voxel0")
+        self.assertEqual((coarse["lod0_first_items"], coarse["lod0_finest_items"]), (1, 0),
+                         "the stored first row is not the finest here, so LOD0 was not drawn")
+
+    def test_a_row_the_node_does_not_carry_is_not_attributed_to_the_arm(self) -> None:
+        """Row 7 exists in the table but no node lists it, so it is neither mesh nor voxel here."""
+        audit = self.tool.drawn_rep_audit(_AuditController(), self._items((1, 7)), "voxel0")
+        self.assertEqual(audit["other_items"], 1)
+        self.assertEqual((audit["mesh_items"], audit["voxel_items"]), (0, 0))
+        self.assertEqual(audit["lod0_checked_items"], 0)
+
+    def test_a_row_the_container_cannot_size_is_a_blank_audit_not_a_zero(self) -> None:
+        """An unanswerable record makes the whole audit incomplete rather than reading as empty."""
+        audit = self.tool.drawn_rep_audit(_AuditController(), self._items((1, 42)), "voxel0")
+        self.assertFalse(audit["complete"])
+        self.assertEqual((audit["items"], audit["instanced_triangles"]), (1, 0))
+
+    def test_an_empty_proxy_row_is_counted_as_storing_nothing(self) -> None:
+        audit = self.tool.drawn_rep_audit(_AuditController(), self._items((1, 9)), "mesh")
+        self.assertEqual(audit["zero_store_items"], 1)
+        self.assertEqual(audit["bad_nodes"], [1])
+
+    def test_an_item_the_container_cannot_name_makes_the_audit_incomplete(self) -> None:
+        audit = self.tool.drawn_rep_audit(_AuditController(), [{"node": 1}], "mesh")
+        self.assertFalse(audit["complete"])
+
+
+class PushedShapeTest(unittest.TestCase):
+    """The push reports its own shape, which is the only count the frame can be read against."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tool = _load_tool()
+
+    def test_nodes_and_rows_are_counted_apart_from_items(self) -> None:
+        shape = self.tool._pushed_shape([{"node": 1, "representation_index": 0},
+                                         {"node": 1, "representation_index": 0},
+                                         {"node": 2, "representation_index": 3}])
+        self.assertEqual(shape, {"items": 3, "nodes": 2, "rows": 2})
+
+    def test_a_malformed_item_costs_nothing_but_an_honest_minus_one(self) -> None:
+        shape = self.tool._pushed_shape([{"node": "x"}, {}, {"representation_index": 1}])
+        self.assertEqual(shape["items"], 3)
+        self.assertEqual(shape["nodes"], 1, "only the unparseable nodes collapse together")
 
 
 class RowValidityTest(unittest.TestCase):

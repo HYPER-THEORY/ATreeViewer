@@ -109,6 +109,13 @@ Because a refusal is invisible at the clock, every cell carries its own evidence
 * what the frame actually held: nodes named, nodes the arm could not draw, instance rows, and the
   instanced triangle and voxel totals. A cell that drew nothing is a fast frame of nothing, which
   is how a forgotten ``draw_nodes`` produced a flattering 0.2 ms table.
+* whether that count is the count of the set the FRAME was handed. :func:`draw_set_defects` compares
+  the planned count with the count after the setting verbs and with the shape of the push, and it
+  asks the container what each drawn representation actually is, so a ``mesh`` row whose picks never
+  landed and a ``voxel0`` row that drew a coarser level than LOD0 are refusals rather than labels.
+* whether the milliseconds are the whole frame or one encoder of it. :func:`frame_span_defects` reads
+  the label each timed frame's span came from, the frame's whole submission span, and whether the
+  bracket moved at all, because ``gpu_ms`` is one encoder's bracket and the ceiling is a frame.
 * what the renderer said after the frame: :func:`renderer_voxel_state` reads
   ``ViewerRenderer.stats()`` for the backend and granularity the frame really used, which outranks
   the CLI reply, and :func:`_decline_delta` counts the voxel decline counters over just this cell,
@@ -143,6 +150,33 @@ Because a refusal is invisible at the clock, every cell carries its own evidence
 A cell with a defect prints ``invalid`` in the verdict column, cannot satisfy the ceiling in any
 column, and makes the run exit ``EXIT_INVALID_CELLS`` even when every one of its clocks looked
 fast. Cells that are clean and over the ceiling still exit ``EXIT_OVER_CEILING``.
+
+The acceptance grid: ``--acceptance``
+-------------------------------------
+``py -3.11 tools/gpu_frame_time.py --acceptance`` is the one command that answers the criteria as
+written, in four cells: ``mesh 1280x720``, ``mesh 1920x1080``, ``voxel0 1280x720``, ``voxel0
+1920x1080``. ``--acceptance mesh`` or ``--acceptance voxel0`` asks for one arm's two cells. The flag
+pins the asset to tier D, the node set to ``leaves`` (146), ``--arp off`` (the state the byte-identity
+requirement is written against), ``--backend hardware``, ``--granularity voxel``, ``--channel
+base_color``, ``--repeat 1``, ``--ceiling 5.0``, the materials requirement, and ``--no-control``
+(the textured voxel cells do not fit in one card beside a second renderer holding the same upload).
+An axis the caller typed a different value for is REFUSED with ``EXIT_USAGE`` rather than overridden,
+so a printed PASS cannot be detached from the workload that produced it.
+
+Each cell then has to clear :func:`cell_defects` AND :func:`acceptance_strict_defects`, which is the
+strict half: where an ordinary sweep treats an unrecorded lane as "not proven, no sentence", an
+acceptance cell refuses it. The four extra gates are the holes this harness could previously report a
+pass through -- a draw set counted before the setting verbs moved it, a ``mesh`` row whose picks never
+landed and which therefore drew voxels, a ``voxel0`` row that drew a coarser level than the stored
+finest one, and a ``gpu_ms`` that came from the fallback ``max(encoder spans)`` and so priced one
+pass of a frame instead of the frame. The mesh arm is driven by the verbs the product really has --
+``pick <node> rep:<i>`` for each of the 146 and one ``node draw <nodes...>`` -- because
+``voxel_granularity`` offers ``voxel`` and ``voxel_brick`` and nothing else, so a mesh-only arm exists
+only as named representations and a refused pick is invisible at the clock.
+
+Only ``PASS`` answers the criteria. ``FAIL`` is a measured breach, ``INVALID`` means the cell proves
+nothing, and ``MISSING`` means the sweep never produced it; the last two leave by
+``EXIT_INVALID_CELLS`` even when every clock in the table looked fast.
 
 The instrument never waits forever for a frame
 ----------------------------------------------
@@ -231,6 +265,8 @@ Usage
         --backend hardware,compute --granularity voxel,voxel_brick --samples 15 --no-control
     py -3.11 tools/gpu_frame_time.py --arm mesh --arm voxel0 --arp off --channel base_color \
         --material 0=/abs/MI_Yoshino_Cherry_01_Foliage.T3D --material 1=/abs/MI_Yoshino_Cherry_01_Bark.T3D
+    py -3.11 tools/gpu_frame_time.py --acceptance
+    py -3.11 tools/gpu_frame_time.py --acceptance voxel0 --samples 25 --json /tmp/voxel0.json
     py -3.11 tools/gpu_frame_time.py --list-node-sets
     py -3.11 tools/gpu_frame_time.py --allow-untextured
 
@@ -433,6 +469,35 @@ MAX_BLACK_FRACTION = 0.95
 #: the ceiling is not a defect allowed to stand but the room left to a rounding, and the failure it
 #: names is a frame of the old viewport pasted into a picture of the new one.
 MAX_TRANSPARENT_FRACTION = 0.001
+
+#: The fewest distinct RGB levels a frame may hold and still be evidence that something was drawn.
+#: ``all_one_colour`` refuses a frame of exactly ONE level, and a frame of two or three is barely
+#: better -- that is what a clear plus one degenerate quad looks like. Coverage cannot see it,
+#: because the quad alone can be a fifth of the frame, so the colour lane gets its own floor.
+MIN_DISTINCT_COLOURS = 16
+
+#: How much wider a frame's whole submission span may be than the encoder span the reported number
+#: came from before the cell is told it timed a slice. ``gpu_ms`` is ONE encoder's bracket; work the
+#: renderer records in a second, NON-nested encoder costs the frame more than that bracket, and a
+#: ceiling verdict must not be taken from a number that excludes part of the frame it certifies.
+FRAME_SLACK_MS = 0.5
+FRAME_SLACK_RATIO = 1.25
+
+#: The cells the owner's acceptance criteria name, and the state each must be in. Every one of these
+#: is a refusal rather than a default: ``--acceptance`` pins them all and leaves by ``EXIT_USAGE`` if
+#: the command line contradicts it. A PASS from a cell that drew the 296 node set, or rasterised
+#: ``voxel_brick``, took the ``compute`` backend, left the materials unbound, or multiplied the set
+#: with ``--repeat`` answers a question nobody asked, and "under 5 ms" is exactly the kind of answer a
+#: reader repeats without opening the flags that produced it.
+ACCEPTANCE_CEILING_MS = 5.0
+ACCEPTANCE_ASSET = "D"
+ACCEPTANCE_NODE_SET = "leaves"
+ACCEPTANCE_LEAF_NODES = 146
+ACCEPTANCE_ARP = "off"
+ACCEPTANCE_BACKEND = "hardware"
+ACCEPTANCE_GRANULARITY = "voxel"
+ACCEPTANCE_SIZES = ("1280x720", "1920x1080")
+ACCEPTANCE_ARMS = ("mesh", "voxel0")
 
 
 class ProbeError(RuntimeError):
@@ -894,8 +959,19 @@ class FrameProbe:
             if not begin or not end:
                 continue
             passes[label] = float(end - begin) / NS_PER_MS
+        # The number and the label that produced it travel together from here. ``gpu_ms`` used to be
+        # ``spans.get(FRAME_ENCODER, max(spans.values()))`` with no record of WHICH branch ran, so an
+        # arp=off frame that never opened ``atree-frame`` handed back the span of whatever single
+        # encoder it DID open -- one pass, one clear, one resolve -- and the row still read as a whole
+        # frame time under the ceiling. The fallback stays (an encoder rename must not kill a
+        # measurement) and :func:`frame_span_defects` is what stops it passing a slice as a frame.
+        named = spans.get(FRAME_ENCODER)
+        gpu_encoder = FRAME_ENCODER if named is not None else max(
+            spans, key=lambda key: spans[key])
         return {
-            "gpu_ms": spans.get(FRAME_ENCODER, max(spans.values())),
+            "gpu_ms": named if named is not None else max(spans.values()),
+            "gpu_ms_encoder": gpu_encoder,
+            "gpu_ms_named": named is not None,
             "encoder_ms": spans,
             "submission_span_ms": (max(ends) - min(begins)) / NS_PER_MS,
             "pass_ms": passes,
@@ -1468,6 +1544,65 @@ def bind_renderer(controller: Any, renderer: Any) -> None:
     controller.renderer = renderer
 
 
+def _reply_lane(controller: Any, line: str, verb: str) -> Dict[str, Any]:
+    """One CLI line, in the lane shape :func:`drive_session_switches` writes.
+
+    Kept separate from that function rather than folded into it because the setting lanes are judged
+    on ``applied``/``pending`` as well as ``accepted`` -- a voxel lever that never reached a renderer
+    is not the lever the row claims -- and a ``pick`` has no renderer to reach. Sharing one list would
+    have the draw verbs inherit a rule they cannot satisfy.
+    """
+    try:
+        rows = controller.run_line(line)
+    except Exception as exc:
+        rows = [(False, verb, {}, 0.0, "%s: %s" % (type(exc).__name__, exc))]
+    row = rows[0] if rows else (False, verb, {}, 0.0, "no command was answered")
+    ok, _name, reply, _secs, error = row
+    reply = reply if isinstance(reply, dict) else {}
+    return {"requested": line.split(" ", 1)[1] if " " in line else "",
+            "line": line,
+            "accepted": bool(ok),
+            "applied": bool(reply.get("applied", True)),
+            "pending": bool(reply.get("pending")),
+            "error": _one_line(error or "")}
+
+
+def drive_draw_set(controller: Any, chosen: Dict[int, int],
+                   direct: bool = False) -> Dict[str, Any]:
+    """Put the arm's rows on the frame, and record HOW.
+
+    The default route is the grammar a person types: ``pick <node> rep:<i>`` for every node in the
+    set, then one ``node draw <node> ...``. That matters more for the mesh arm than for the voxel one.
+    ``voxel_granularity`` offers ``voxel`` and ``voxel_brick`` and nothing else
+    (``render/channels.py``), so there is no verb that makes a frame "mesh-only": the mesh arm EXISTS
+    only as 146 named representations, and a pick the CLI refused leaves the node on whatever row the
+    session last held. A sweep that then timed the frame would report a mesh number for a voxel frame.
+
+    ``direct`` is the escape hatch for a session with no CLI: the same two member calls the tool used
+    before, recorded as ``how: "member"`` so a record can always be read as the weaker claim.
+    """
+    nodes = sorted(int(n) for n in chosen)
+    how = "member" if (direct or not hasattr(controller, "run_line")) else "cli"
+    lanes: Dict[str, Any] = {}
+    if not nodes:
+        return {"how": how, "lines": 0, "lanes": lanes, "planned": 0}
+    if how == "cli":
+        for node in nodes:
+            lanes["pick %d" % node] = _reply_lane(
+                controller, "pick %d rep:%d" % (node, int(chosen[node])), "pick")
+        lanes["node draw"] = _reply_lane(
+            controller, "node draw " + " ".join(str(n) for n in nodes), "draw")
+    else:
+        for node in nodes:
+            controller.choose(int(node), {"representation_index": int(chosen[node])})
+        controller.draw_nodes(nodes)
+        lanes["choose+draw_nodes"] = {"requested": "%d nodes" % len(nodes),
+                                      "line": "member calls, no CLI grammar",
+                                      "accepted": True, "applied": True, "pending": False,
+                                      "error": ""}
+    return {"how": how, "lines": len(lanes), "lanes": lanes, "planned": len(nodes)}
+
+
 def sweep_axes(arm: str, backends: Sequence[str],
                granularities: Sequence[str]) -> List[Tuple[Optional[str], Optional[str]]]:
     """The (backend, granularity) cells one arm actually sweeps.
@@ -1911,6 +2046,500 @@ def arp_picture_defects(record: Dict[str, Any], timing: Dict[str, Any]) -> List[
             "encoder sentence above, which names what ran" % (count, size, detail)]
 
 
+def _pushed_shape(items: Sequence[Dict[str, Any]]) -> Dict[str, int]:
+    """How many rows, nodes and distinct representations a push hands the renderer.
+
+    Read defensively: a hand built item without a ``node`` key costs this helper a ``-1``, not a
+    crash inside a GPU run that is three cells from its answer.
+    """
+    nodes = set()
+    rows = set()
+    for item in items:
+        try:
+            nodes.add(int(item["node"]))
+        except (KeyError, TypeError, ValueError):
+            nodes.add(-1)
+        try:
+            rows.add(int(item["representation_index"]))
+        except (KeyError, TypeError, ValueError):
+            rows.add(-1)
+    return {"items": len(items), "nodes": len(nodes), "rows": len(rows)}
+
+
+def drawn_rep_audit(controller: Any, items: Sequence[Dict[str, Any]],
+                    arm: str) -> Dict[str, Any]:
+    """What the rows a cell is about to draw actually ARE, read off the draw set itself.
+
+    ``record["arm"]`` is this tool's own label and a label is not evidence. Two mistakes it cannot
+    rule out on its own are the two that produced a false pass here:
+
+    * a ``mesh`` cell whose chosen rows are voxel rows. There is no ``voxel_granularity mesh`` --
+      ``render/channels.py`` offers ``voxel`` and ``voxel_brick`` only -- so the mesh arm has to be
+      made by naming every node's mesh representation, and a pick that did not land leaves whatever
+      the session already held, which for a tree that has been looked at is a voxel row.
+    * a ``voxel0`` cell that drew a coarser level than the one the ceiling is owed on. The container
+      stores voxel levels finest first (``cli/protocol.py``) and ``core/container.py`` refuses a span
+      that is not fine to coarse, so "the stored first row is also the row holding the most voxels"
+      is a check this function can actually run per node rather than assert.
+
+    Every number here comes from ``resource.representation`` and from the stored representation
+    order, neither of which is a string this file wrote.
+    """
+    resource = controller.resource
+    cache: Dict[int, list] = {}
+    out: Dict[str, Any] = {"items": 0, "nodes": 0, "rows": 0, "mesh_items": 0,
+                           "voxel_items": 0, "other_items": 0, "zero_store_items": 0,
+                           "instanced_triangles": 0, "instanced_voxels": 0,
+                           "instanced_vertices": 0, "lod0_first_items": 0,
+                           "lod0_finest_items": 0, "lod0_checked_items": 0,
+                           "bad_nodes": [], "complete": True}
+
+    def rows_of(node: int) -> list:
+        if node not in cache:
+            try:
+                cache[node] = list(controller.representations(node))
+            except Exception:
+                cache[node] = []
+        return cache[node]
+
+    node_ids = set()
+    row_ids = set()
+    for item in items:
+        try:
+            node = int(item["node"])
+            rep = int(item["representation_index"])
+        except (KeyError, TypeError, ValueError):
+            out["complete"] = False
+            continue
+        node_ids.add(node)
+        row_ids.add(rep)
+        try:
+            record = resource.representation(rep)
+            tris = int(record["num_tris"])
+            voxels = int(record["num_voxels"])
+            verts = int(record["num_verts"])
+        except Exception:
+            out["complete"] = False
+            continue
+        out["instanced_triangles"] += tris
+        out["instanced_voxels"] += voxels
+        out["instanced_vertices"] += verts
+        if tris <= 0 and voxels <= 0 and verts <= 0:
+            out["zero_store_items"] += 1
+            if node not in out["bad_nodes"] and len(out["bad_nodes"]) < 12:
+                out["bad_nodes"].append(node)
+        match = [r for r in rows_of(node)
+                 if int(r.get("representation_index", -1)) == rep]
+        is_voxel = bool(match[0].get("is_voxel")) if match else None
+        kind = str(match[0].get("kind")) if match else ""
+        if is_voxel is None:
+            out["other_items"] += 1
+            if node not in out["bad_nodes"] and len(out["bad_nodes"]) < 12:
+                out["bad_nodes"].append(node)
+        elif is_voxel:
+            out["voxel_items"] += 1
+        elif kind == "mesh":
+            out["mesh_items"] += 1
+        else:
+            out["other_items"] += 1
+        order = [int(r.get("representation_index", -1)) for r in rows_of(node)
+                 if bool(r.get("is_voxel"))]
+        if rep in order:                              # a node is named once, not once per reason
+            out["lod0_checked_items"] += 1
+            if rep == order[0]:
+                out["lod0_first_items"] += 1
+            largest = max(order, key=lambda rid: int(
+                resource.representation(rid)["num_voxels"]))
+            if rep == largest:
+                out["lod0_finest_items"] += 1
+        elif is_voxel:
+            if node not in out["bad_nodes"] and len(out["bad_nodes"]) < 12:
+                out["bad_nodes"].append(node)
+    out["items"] = len(items)
+    out["nodes"] = len(node_ids)
+    out["rows"] = len(row_ids)
+    return out
+
+
+def draw_set_defects(record: Dict[str, Any], timing: Dict[str, Any]) -> List[str]:
+    """Does this cell's DRAW SET hold the scene its row names, at the moment it is drawn?
+
+    Three separate failures live here, all of which have already produced a clean-looking number:
+
+    * the count was taken from the wrong moment. ``record["items"]`` used to be read straight after
+      ``draw_nodes``, BEFORE the setting verbs ran and long before the push, so a verb that cleared
+      the draw set left the guard reading a count of a set the frame never held. The push now
+      reports its own shape (:func:`_pushed_shape`) and the two have to agree.
+    * the label does not match the rows. :func:`drawn_rep_audit` asks the container what each drawn
+      representation IS, so a "mesh" cell drawing voxel rows and a "voxel0" cell drawing a coarse
+      level are both refusals rather than a naming accident.
+    * the set is a subset. ``items``, the distinct nodes, the nodes the arm could name and the nodes
+      the caller asked for must all be the same number; four numbers that disagree is a partial
+      scene, and tier D's ceiling is stated over 146.
+
+    An absent lane is unrecorded, not proven, and returns no sentence -- same rule the ARP encoder
+    guard follows. A ``--acceptance`` cell refuses an unrecorded lane outright
+    (:func:`acceptance_strict_defects`).
+    """
+    defects: List[str] = []
+    named = int(record.get("nodes_named") or 0)
+    can_draw = int(record.get("nodes_arm_can_draw") or 0)
+    counted = int(record.get("items") or 0)
+    if counted <= 0:
+        defects.append("the draw set held no node, so the frame is not the scene")
+    stale = record.get("items_after_settings")
+    if stale is not None and int(stale) != counted:
+        defects.append("the draw set was %d rows when it was counted and %d when the switches had "
+                       "run: the cell timed a different set than the one it reports"
+                       % (counted, int(stale)))
+    pushed = timing.get("pushed_items")
+    if pushed is not None and counted and int(pushed) != counted:
+        defects.append("the frame was handed %d rows for the %d the cell counts, so part of the "
+                       "draw set never reached the renderer" % (int(pushed), counted))
+    pushed_nodes = timing.get("pushed_nodes")
+    if pushed_nodes is not None and counted and int(pushed_nodes) != counted:
+        defects.append("the %d rows pushed are only %d distinct nodes, so instances collide on "
+                       "nodes the row counts separately" % (counted, int(pushed_nodes)))
+    if can_draw and counted and counted != can_draw:
+        defects.append("the arm named %d nodes and the draw set holds %d, so the frame draws a "
+                       "subset of the set the row claims" % (can_draw, counted))
+    if named and can_draw and named != can_draw and not record.get("arm_cannot_name_all"):
+        defects.append("%d nodes were asked for and the arm can only name %d, so this cell is not "
+                       "the whole named set" % (named, can_draw))
+    verbs = record.get("draw_verbs") or {}
+    if verbs:
+        refused = [name for name, lane in sorted((verbs.get("lanes") or {}).items())
+                   if not lane.get("accepted")]
+        if refused:
+            defects.append("%d of %d draw verbs through the CLI grammar were refused (%s), so the "
+                           "draw set is not the one the cell planned"
+                           % (len(refused), int(verbs.get("lines") or 0),
+                              ", ".join(refused[:3])))
+    audit = record.get("draw_audit")
+    if isinstance(audit, dict) and audit.get("items") is not None:
+        if int(audit["items"]) <= 0:
+            defects.append("the audited draw set is empty")
+        elif int(audit["items"]) != counted:
+            defects.append("the audit saw %d rows where the cell counts %d"
+                           % (int(audit["items"]), counted))
+        if not audit.get("complete", True):
+            defects.append("the audit could not read every drawn representation, so the arm's "
+                           "claim about its own rows is unproven")
+        if int(audit.get("zero_store_items") or 0):
+            defects.append("%d drawn rows store no vertices, no voxels and no triangles, so those "
+                           "instances cost nothing and the frame is thinner than the count says "
+                           "(first nodes: %s)"
+                           % (int(audit["zero_store_items"]),
+                              ", ".join(str(n) for n in (audit.get("bad_nodes") or [])[:6])))
+        mesh = str(record.get("arm")) == "mesh"
+        vox = int(audit.get("voxel_items") or 0)
+        msh = int(audit.get("mesh_items") or 0)
+        other = int(audit.get("other_items") or 0)
+        if other:
+            defects.append("%d drawn rows are neither mesh nor voxel, so this cell's arm label does "
+                           "not describe its draw set (first nodes: %s)"
+                           % (other, ", ".join(str(n) for n in (audit.get("bad_nodes") or [])[:6])))
+        if mesh:
+            if vox:
+                defects.append("the cell is labelled mesh but %d of its rows are voxel rows: no "
+                               "mesh representation was picked, so this is a voxel frame under a "
+                               "mesh name (there is no 'voxel_granularity mesh' to ask for)" % vox)
+            if int(audit.get("instanced_triangles") or 0) <= 0:
+                defects.append("the mesh arm drew no triangles at all")
+        elif int(msh):
+            defects.append("the cell is labelled voxel0 but %d of its rows are mesh rows, so the "
+                           "frame is not a voxel LOD0 frame" % msh)
+        if not mesh:
+            if int(audit.get("instanced_voxels") or 0) <= 0:
+                defects.append("the voxel0 arm drew no voxels at all")
+            checked = int(audit.get("lod0_checked_items") or 0)
+            first = int(audit.get("lod0_first_items") or 0)
+            finest = int(audit.get("lod0_finest_items") or 0)
+            if checked and first != checked:
+                defects.append("%d of %d voxel rows are not the stored FIRST row of their node, so "
+                               "the cell did not draw LOD0" % (checked - first, checked))
+            if checked and finest != checked:
+                defects.append("%d of %d voxel rows are not the row holding the most voxels, so the "
+                               "level drawn is coarser than the finest the asset stores"
+                               % (checked - finest, checked))
+    return defects
+
+
+def frame_span_defects(record: Dict[str, Any], timing: Dict[str, Any]) -> List[str]:
+    """Is the number this cell quotes the GPU span of the WHOLE frame, from a device timestamp?
+
+    ``gpu_ms`` is one command encoder's bracket. That is the right quantity for a frame -- it excludes
+    host encode, ``queue.submit``, the pixel readback and the map wait -- but only when the bracket
+    that produced it is the frame's own encoder and every timed frame used the same one. Three ways
+    the column can otherwise come back looking like a frame time:
+
+    * ``FrameProbe.collect`` falls back to ``max(spans.values())`` when the frame encoder is absent,
+      which is a slice of the frame presented as the frame;
+    * only some of the frames carried it, so the median mixes two different pipelines;
+    * the renderer recorded real work in a second, non-nested encoder, which the submission span
+      sees and the encoder bracket does not.
+
+    And one way the column can be a device timestamp that measured nothing: a driver whose ticks come
+    back identical for every frame reports 0.000 ms, which is comfortably under any ceiling.
+    """
+    defects: List[str] = []
+    mode = timing.get("gpu_ms_encoder_mode")
+    if mode in (None, "unrecorded"):
+        return defects
+    labels = list(timing.get("gpu_ms_encoders") or [])
+    asked = str(record.get("arp", "")).strip().lower()
+    want = ARP_FRAME_ENCODER if asked == "on" else FRAME_ENCODER
+    if mode == "fallback":
+        defects.append("not one timed frame of this cell carried the '%s' encoder bracket, so the "
+                       "milliseconds are the span of '%s' alone -- a slice of the frame, not the "
+                       "frame the ceiling is stated over"
+                       % (want, ", ".join(labels) or "an unnamed encoder"))
+    elif mode == "mixed":
+        defects.append("only some of the timed frames carried the '%s' bracket (encoders seen: %s), "
+                       "so the median mixes two pipelines and describes neither"
+                       % (want, ", ".join(labels) or "none"))
+    elif labels and any(label != want for label in labels):
+        defects.append("the frame span came from encoder '%s' while the cell asked for arp %s, which "
+                       "is the '%s' encoder" % (", ".join(labels), asked or "off", want))
+    whole = timing.get("submission_span_ms_median")
+    median = timing.get("gpu_ms_median")
+    if whole is not None and median is not None:
+        slack = float(median) * FRAME_SLACK_RATIO + FRAME_SLACK_MS
+        if float(whole) > slack:
+            defects.append("the frame's whole submission is %.3f ms against a reported frame span "
+                           "of %.3f ms, so this cell timed %s of the frame and the ceiling is being "
+                           "read off the part that was left out"
+                           % (float(whole), float(median), FRAME_ENCODER))
+    high = timing.get("gpu_ms_max")
+    if median is not None and high is not None and float(median) <= 0.0 and float(high) <= 0.0:
+        defects.append("every timestamp bracket of this cell came back as 0.000 ms, which is a "
+                       "driver that did not time the frame rather than a frame that cost nothing")
+    return defects
+
+
+def acceptance_required_cells(arms: Sequence[str],
+                              sizes: Sequence[Tuple[int, int]]) -> List[str]:
+    """The cell names the acceptance answer has to fill: one per arm per size."""
+    return ["%s %dx%d" % (arm, int(w), int(h)) for arm in arms for (w, h) in sizes]
+
+
+def acceptance_key(record: Dict[str, Any], timing: Dict[str, Any]) -> str:
+    return "%s %dx%d" % (record.get("arm"), int(timing["width"]), int(timing["height"]))
+
+
+def acceptance_strict_defects(record: Dict[str, Any], timing: Dict[str, Any]) -> List[str]:
+    """The extra bar an ACCEPTANCE cell has to clear, including refusing an unrecorded lane.
+
+    :func:`cell_defects` is deliberately silent about a lane this build never recorded, because a
+    hand built record in a unit test is not a measurement and must not be called one. That leniency is
+    exactly what a caller quoting ``--ceiling 20`` or a ``voxel_brick`` row could exploit, so the
+    acceptance verdict demands the lanes exist and say the right thing:
+
+    * the cell is the scene: tier D's shipped bake, the ``leaves`` node set, 146 of them, one pass of
+      the set (``--repeat`` multiplies instances and would answer a cheaper question);
+    * the arm's levers are the shipped ones: ``hardware`` backend and ``voxel`` granularity for the
+      voxel arm -- an owner ruling retired ``voxel_brick`` and the compute path as answers to the
+      budget -- and no voxel lever at all for the mesh arm;
+    * the ARP mode is ``off``, which is the state the byte-identity requirement is written against;
+    * the number is a device timestamp from the frame encoder, and the picture is an acceptance
+      picture: materials bound and drawn under the colour channel.
+    """
+    defects: List[str] = []
+    arm = str(record.get("arm"))
+    if str(record.get("node_set")) != ACCEPTANCE_NODE_SET:
+        defects.append("acceptance needs the '%s' node set, this cell drew '%s'"
+                       % (ACCEPTANCE_NODE_SET, record.get("node_set")))
+    if int(record.get("nodes_named") or 0) != ACCEPTANCE_LEAF_NODES:
+        defects.append("acceptance needs %d named nodes, this cell named %d"
+                       % (ACCEPTANCE_LEAF_NODES, int(record.get("nodes_named") or 0)))
+    if int(record.get("items") or 0) != ACCEPTANCE_LEAF_NODES:
+        defects.append("acceptance needs the whole %d node set on the frame, this cell drew %d"
+                       % (ACCEPTANCE_LEAF_NODES, int(record.get("items") or 0)))
+    if str(record.get("arp")) != ACCEPTANCE_ARP:
+        defects.append("acceptance is owed with ARP off, this cell ran arp=%s"
+                       % record.get("arp"))
+    if int(timing.get("repeat") or 1) != 1:
+        defects.append("acceptance is one pass of the draw set, this frame drew it %d times"
+                       % int(timing.get("repeat") or 1))
+    if not int(record.get("materials_bound") or 0):
+        defects.append("no material row was bound, so this frame is not the shipped picture")
+    if not timing.get("acceptance_picture"):
+        defects.append("the cell does not report an acceptance picture")
+    audit = record.get("draw_audit")
+    if not isinstance(audit, dict):
+        defects.append("the draw set was never audited, so nothing proves the rows are the arm's")
+    if timing.get("gpu_ms_encoder_mode") != "frame-encoder":
+        defects.append("the frame span is not recorded as coming from the '%s' device bracket "
+                       "(mode '%s')" % (FRAME_ENCODER, timing.get("gpu_ms_encoder_mode")))
+    if not timing.get("frame_encoder_labels"):
+        defects.append("no per-frame encoder labels were recorded for this cell")
+    if arm == "voxel0":
+        if str(record.get("backend")) != ACCEPTANCE_BACKEND:
+            defects.append("acceptance is owed on the '%s' voxel backend, this cell ran '%s'"
+                           % (ACCEPTANCE_BACKEND, record.get("backend")))
+        if str(record.get("granularity")) != ACCEPTANCE_GRANULARITY:
+            defects.append("acceptance is owed on the shipped '%s' granularity, this cell ran '%s' "
+                           "(a brick row is a developer correctness view, not the final picture)"
+                           % (ACCEPTANCE_GRANULARITY, record.get("granularity")))
+    elif arm == "mesh":
+        if str(record.get("backend")) not in ("n/a", "", "None"):
+            defects.append("a mesh cell must not claim a voxel backend; it reports '%s'"
+                           % record.get("backend"))
+    else:
+        defects.append("'%s' is not an acceptance arm" % arm)
+    if timing.get("gpu_ms_median") is None:
+        defects.append("this cell has no GPU span to quote")
+    return defects
+
+
+def acceptance_cell_state(record: Optional[Dict[str, Any]],
+                          timing: Optional[Dict[str, Any]],
+                          ceiling: float) -> Tuple[str, List[str]]:
+    """PASS / FAIL / INVALID for one acceptance cell, or MISSING when the sweep never filled it.
+
+    A PASS is the only state that may be repeated as "under 5 ms": it means the cell cleared every
+    :func:`cell_defects` rule, every :func:`acceptance_strict_defects` rule, and a device frame span
+    strictly under ``ceiling``. FAIL is a measured breach. INVALID and MISSING are not answers.
+    """
+    if record is None or timing is None:
+        return "MISSING", ["the sweep never produced this cell"]
+    defects = list(cell_defects(record, timing))
+    defects.extend(acceptance_strict_defects(record, timing))
+    if defects:
+        return "INVALID", defects
+    median = float(timing["gpu_ms_median"])
+    return ("PASS", []) if median < float(ceiling) else (
+        "FAIL", ["frame span %.3f ms is not under %.3f ms" % (median, float(ceiling))])
+
+
+def acceptance_report(
+        records: Sequence[Dict[str, Any]],
+        verdicts: Sequence[Tuple[Dict[str, Any], Dict[str, Any], List[str]]],
+        arms: Sequence[str], sizes: Sequence[Tuple[int, int]],
+        ceiling: float) -> Tuple[List[str], List[str], Dict[str, Any]]:
+    """The four-cell answer, its gap lines, and the JSON lane.
+
+    One row per required cell, each naming what it drew and which instrument produced its number, so
+    the reading cannot be detached from the workload that earned it. Returns
+    ``(table_lines, gap_lines, payload)``.
+    """
+    by_key: Dict[str, List[Tuple[Dict[str, Any], Dict[str, Any]]]] = {}
+    for rec, timing, defects in verdicts:
+        key = acceptance_key(rec, timing)
+        (by_key.setdefault(key, [])).append((rec, timing))
+    lines: List[str] = []
+    gaps: List[str] = []
+    cells: Dict[str, Any] = {}
+    for key in acceptance_required_cells(arms, sizes):
+        hits = by_key.get(key) or []
+        if not hits:
+            state, why = "MISSING", ["the sweep never produced this cell"]
+            rec = timing = None
+        elif len(hits) > 1:
+            rec, timing = hits[0]
+            state = "INVALID"
+            why = ["%d cells answer one acceptance key, so the sweep is not one cell per arm per "
+                   "size" % len(hits)]
+        else:
+            rec, timing = hits[0]
+            state, why = acceptance_cell_state(rec, timing, ceiling)
+        row = {"state": state, "defects": why}
+        if rec is not None and timing is not None:
+            audit = rec.get("draw_audit") or {}
+            row.update({
+                "items": int(rec.get("items") or 0),
+                "rows": int(rec.get("rows") or 0),
+                "triangles": int(audit.get("instanced_triangles") or rec.get("triangles") or 0),
+                "voxels": int(audit.get("instanced_voxels") or rec.get("voxels") or 0),
+                "gpu_ms_median": timing.get("gpu_ms_median"),
+                "gpu_ms_min": timing.get("gpu_ms_min"),
+                "gpu_ms_max": timing.get("gpu_ms_max"),
+                "gpu_ms_encoder_mode": timing.get("gpu_ms_encoder_mode"),
+                "backend": rec.get("backend"), "granularity": rec.get("granularity"),
+                "arp": rec.get("arp"), "node_set": rec.get("node_set"),
+                "repeat": int(timing.get("repeat") or 1),
+            })
+            lines.append("  %-18s %s  drawn %-4s rows %-4s tris %-9d voxels %-8d "
+                         "source %-14s %s" % (
+                             key, state, row["items"], row["rows"], row["triangles"],
+                             row["voxels"], row.get("gpu_ms_encoder_mode") or "?",
+                             _ms_cell(timing, "gpu_ms_median")))
+        else:
+            lines.append("  %-18s %s" % (key, state))
+        for reason in why:
+            lines.append("      - %s" % reason)
+            gaps.append("%s: %s" % (key, reason))
+        cells[key] = row
+    passed = [key for key, row in sorted(cells.items()) if row.get("state") == "PASS"]
+    payload = {"required": len(cells), "cells": cells, "passed": passed,
+               "pass_count": len(passed), "ceiling_ms": float(ceiling),
+               "complete": len(passed) == len(cells) and bool(cells),
+               "arms": list(arms), "sizes": ["%dx%d" % (w, h) for (w, h) in sizes]}
+    return lines, gaps, payload
+
+
+def acceptance_exit(payload: Dict[str, Any]) -> Optional[int]:
+    """The exit code of the acceptance answer itself, or ``None`` when every cell passed.
+
+    ``EXIT_OVER_CEILING`` only when a cell was certified and slow -- a measured breach of the claim --
+    and ``EXIT_INVALID_CELLS`` for everything else, including a sweep that lost a cell. An incomplete
+    grid must never leave by the same door as a passing one.
+    """
+    if payload.get("complete"):
+        return None
+    states = {row.get("state") for row in (payload.get("cells") or {}).values()}
+    if "FAIL" in states:
+        return EXIT_OVER_CEILING
+    return EXIT_INVALID_CELLS
+
+
+def acceptance_budget_lines(
+        records: Sequence[Dict[str, Any]],
+        sizes: Sequence[Tuple[int, int]]) -> List[str]:
+    """The arithmetic of the ceiling, worked from what the cells drew and containing no new timing.
+
+    ``--acceptance`` prints this so a reader can see what 5 ms buys before the milliseconds matter:
+    the throughput each arm has to reach to fit. The workload numbers come from the cell's own audit
+    of the draw set, so the arithmetic describes the frame that will be timed rather than a quoted
+    asset summary. No millisecond figure measured on this machine appears in these lines.
+    """
+    lines: List[str] = ["", "acceptance budget arithmetic (workload only, no timing taken here):"]
+    seen = set()
+    for rec in records:
+        arm = str(rec.get("arm"))
+        audit = rec.get("draw_audit") or {}
+        work = int(audit.get("instanced_triangles") or 0) if arm == "mesh" else \
+            int(audit.get("instanced_voxels") or 0)
+        if work <= 0:
+            continue
+        key = (arm, work)
+        if key in seen:
+            continue
+        seen.add(key)
+        unit = "triangle" if arm == "mesh" else "voxel"
+        plural = "triangles" if arm == "mesh" else "voxels"
+        rate = float(ACCEPTANCE_CEILING_MS) * 1000.0 * 1000.0 / float(work)
+        lines.append("  %-7s %d instances from %d shared rows, %s %s" % (
+            arm, int(audit.get("items") or rec.get("items") or 0),
+            int(audit.get("rows") or rec.get("rows") or 0), format(work, ","), unit + "s"))
+        lines.append("          %.3f ms / %s = %.3f ns per %s, i.e. %.0f M%s/s sustained "
+                     "to fit the ceiling" % (
+                         ACCEPTANCE_CEILING_MS, format(work, ","), rate, unit,
+                         work / (ACCEPTANCE_CEILING_MS * 1000.0), plural))
+    for width, height in sizes:
+        pixels = int(width) * int(height)
+        lines.append("  %dx%d: %s texels, so the ceiling is %.3f ns per texel of frame" % (
+            width, height, format(pixels, ","),
+            float(ACCEPTANCE_CEILING_MS) * 1000.0 * 1000.0 / float(max(1, pixels))))
+    lines.append("  the recorded grid put the clears, resolves, copies and query readback under "
+                 "0.01 ms of the frame")
+    lines.append("  (tools/gpu_frame_time_baseline.json, verdict.biggest_single_attributable_cost), "
+                 "so essentially the")
+    lines.append("  whole 5 ms is owed by the geometry pass alone: pass_0 was 99.9% of the span in "
+                 "every cell.")
+    return lines
+
+
 def cell_defects(record: Dict[str, Any], timing: Dict[str, Any]) -> List[str]:
     """Every reason this cell may not be read as a pass, in the order a reader checks them.
 
@@ -1975,6 +2604,8 @@ def cell_defects(record: Dict[str, Any], timing: Dict[str, Any]) -> List[str]:
     # certified while every one of their frames ran the shipped path. The encoder label inside the
     # frames is the fact about which pipeline ran, and the picture identity against the arp=off twin
     # is the same question asked of the bytes instead of the labels.
+    defects.extend(draw_set_defects(record, timing))
+    defects.extend(frame_span_defects(record, timing))
     defects.extend(arp_frame_encoder_defects(record, timing))
     defects.extend(arp_picture_defects(record, timing))
     picture = timing.get("picture") or {}
@@ -1990,6 +2621,12 @@ def cell_defects(record: Dict[str, Any], timing: Dict[str, Any]) -> List[str]:
                        % float(picture.get("coverage") or 0.0))
     elif picture.get("all_one_colour"):
         defects.append("the frame is one flat colour")
+    elif (picture.get("distinct_rgb_levels") is not None
+          and int(picture["distinct_rgb_levels"]) < MIN_DISTINCT_COLOURS):
+        defects.append("the frame holds only %d distinct colours, fewer than the %d a picture with "
+                       "anything recognisable in it shows, so the timing below is a measurement of a "
+                       "clear and a shape rather than of the tree"
+                       % (int(picture["distinct_rgb_levels"]), MIN_DISTINCT_COLOURS))
     elif float(picture.get("transparent_fraction") or 0.0) >= MAX_TRANSPARENT_FRACTION:
         defects.append("the readback leaves %d texels (%.2f%% of the frame) at alpha 0, so no pass "
                        "of this frame ever painted there: the picture is the previous extent pasted "
@@ -2123,6 +2760,12 @@ def stalled_timing(width: int, height: int, repeat: int, reason: str,
         "gpu_load_before": None,
         "gpu_load_after": None,
         "pass_ms_median": {},
+        "gpu_ms_encoder_mode": "unrecorded",
+        "gpu_ms_encoders": [],
+        "submission_span_ms_median": None,
+        "pushed_items": None,
+        "pushed_nodes": None,
+        "pushed_rows": None,
         "frame_encoder_labels": [list(row.get("encoder_labels") or []) for row in done],
         "arp_encoder_frames": sum(1 for row in done
                                   if ARP_FRAME_ENCODER in (row.get("encoder_labels") or [])),
@@ -2174,9 +2817,10 @@ def time_frames(controller: Any, renderer: Any, width: int, height: int,
     lanes plus the material and channel accounts are what :func:`cell_defects` judges, so a millisecond
     figure always travels with the evidence that the frame it timed was the frame the row names.
     """
-    items = controller.render_items()
+    items = list(controller.render_items())
+    pushed_counts = _pushed_shape(items)
     if repeat > 1:
-        items = list(items) * int(repeat)
+        items = items * int(repeat)
     controller._push_to_renderer(renderer, items, width, height)
     state_before = renderer_voxel_state(renderer)
     load_before = gpu_load()
@@ -2204,6 +2848,10 @@ def time_frames(controller: Any, renderer: Any, width: int, height: int,
                 continue
             row = {
                 "gpu_ms": round(frame["gpu_ms"], 6),
+                # Which encoder's bracket this number is. ``gpu_ms`` is one encoder's span, so a
+                # column that cannot say which encoder is a column that cannot be read as a frame.
+                "gpu_ms_encoder": str(frame.get("gpu_ms_encoder") or ""),
+                "gpu_ms_named": bool(frame.get("gpu_ms_named")),
                 # The instrument's own account of the frame, beside the milliseconds it produced:
                 # slots allocated, slots any submission was allowed to resolve, and closes skipped
                 # for reaching forward into an encoder that was still open.
@@ -2264,6 +2912,18 @@ def time_frames(controller: Any, renderer: Any, width: int, height: int,
     if not rows:
         raise ProbeError("no timed frames were produced")
     values = [float(r["gpu_ms"]) for r in rows]
+    # Was the reported span the frame's own encoder in EVERY timed frame, or only some of them, or
+    # never? "mixed" is its own answer: a sweep in which four frames were shipped-path and eleven
+    # were not does not have one frame time to report.
+    named_frames = sum(1 for r in rows if r.get("gpu_ms_named"))
+    span_labels = sorted({str(r.get("gpu_ms_encoder") or "") for r in rows if
+                          r.get("gpu_ms_encoder")})
+    if named_frames == len(rows):
+        label_mode = "frame-encoder"
+    elif named_frames == 0:
+        label_mode = "fallback"
+    else:
+        label_mode = "mixed"
     per_pass: Dict[str, List[float]] = {}
     for row in rows:
         for name, ms in row["pass_ms"].items():
@@ -2278,6 +2938,17 @@ def time_frames(controller: Any, renderer: Any, width: int, height: int,
         "picture": picture,
         "gpu_load_before": load_before,
         "gpu_load_after": load_after,
+        "gpu_ms_encoder_mode": label_mode,
+        "gpu_ms_encoders": span_labels,
+        # The whole submission, not the one encoder: a frame that records work OUTSIDE the bracketed
+        # encoder costs more here than in ``gpu_ms``, which is how a slice looks like a frame.
+        "submission_span_ms_median": round(statistics.median(
+            [float(r.get("submission_span_ms") or 0.0) for r in rows]), 4),
+        # What the renderer was actually handed, counted at the push rather than at the plan, so a
+        # setting verb that emptied the draw set between the two cannot hide behind the plan's count.
+        "pushed_items": pushed_counts["items"],
+        "pushed_nodes": pushed_counts["nodes"],
+        "pushed_rows": pushed_counts["rows"],
         "gpu_ms_median": round(statistics.median(values), 4),
         "gpu_ms_min": round(min(values), 4),
         "gpu_ms_max": round(max(values), 4),
@@ -2749,11 +3420,46 @@ def run_verdict(verdicts: Sequence[Tuple[Dict[str, Any], Dict[str, Any], List[st
     return EXIT_OK, breach, invalid
 
 
+def _explicit_flags(source: Sequence[str]) -> set:
+    """Which long options the caller actually typed, as dest names.
+
+    argparse cannot tell "the caller chose the default" from "the caller typed nothing", and
+    ``--acceptance`` has to: a pinned axis the caller never mentioned is filled in silently, while one
+    they mentioned and got contradicted must be refused out loud. Reading the token list is enough --
+    ``--ceiling=20`` and ``--ceiling 20`` both start with the flag.
+    """
+    out = set()
+    for chunk in source:
+        if not str(chunk).startswith("--"):
+            continue
+        name = str(chunk).split("=", 1)[0]
+        dest = name[2:].replace("-", "_")
+        out.add(name)
+        out.add(dest)
+    return out
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--asset", default="D", help="tier letter or .atree path")
     parser.add_argument("--arm", action="append", choices=("mesh", "voxel0"),
                         help="repeatable; default both")
+    parser.add_argument("--acceptance", nargs="?", const="both", default=None,
+                        choices=("both", "mesh", "voxel0"),
+                        help="run THE OWNER'S ACCEPTANCE GRID and nothing else: one cell per arm per "
+                             "size, tier D's 146 leaf placements, ARP off, materials bound, drawn "
+                             "under base_color, one pass of the set, ceiling 5.000 ms, and the voxel "
+                             "arm on the shipped 'hardware' backend at 'voxel' granularity. 'mesh' or "
+                             "'voxel0' asks for one arm's two cells instead of four. Every axis it "
+                             "pins is refused on the command line rather than overridden, so the "
+                             "printed PASS cannot be detached from the workload that earned it. It "
+                             "also implies --no-control: the textured voxel cells do not fit in one "
+                             "12 GiB card beside a second renderer holding the same upload.")
+    parser.add_argument("--direct-draw", dest="direct_draw", action="store_true",
+                        help="name the arm's representations with the controller's own member calls "
+                             "instead of the CLI verbs 'pick <node> rep:<i>' and 'node draw ...'. "
+                             "The record says which route ran, and a member-driven cell makes the "
+                             "weaker claim: it cannot show that the grammar accepted the picks.")
     parser.add_argument("--node-set", dest="node_set", default="leaves",
                         choices=("leaves", "all"))
     parser.add_argument("--arp", default="auto", choices=("auto", "off", "on", "both"),
@@ -2817,6 +3523,58 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         help="report the node sets and exit")
     args = parser.parse_args(argv)
 
+    named_flags = _explicit_flags(sys.argv[1:] if argv is None else list(argv))
+    if args.acceptance:
+        # Pin, and refuse a contradiction instead of quietly winning it. An acceptance PASS that came
+        # from --ceiling 20 or --granularity voxel_brick is not the answer the criteria asked for, and
+        # a caller who is told "pinned" rather than "refused" has no signal that they asked twice.
+        arm_want = list(ACCEPTANCE_ARMS) if args.acceptance == "both" else [args.acceptance]
+        pins = (
+            ("--arm", list(args.arm or []), arm_want if args.arm else None),
+            ("--node-set", args.node_set, ACCEPTANCE_NODE_SET),
+            ("--arp", args.arp, ACCEPTANCE_ARP),
+            ("--backend", args.backend, ACCEPTANCE_BACKEND),
+            ("--granularity", args.granularity, ACCEPTANCE_GRANULARITY),
+            ("--sizes", args.sizes, ",".join(ACCEPTANCE_SIZES)),
+            ("--ceiling", args.ceiling, ACCEPTANCE_CEILING_MS),
+            ("--repeat", args.repeat, 1),
+            ("--asset", args.asset, ACCEPTANCE_ASSET),
+            ("--channel", args.channel, PICTURE_CHANNEL),
+        )
+        for flag, got, want in pins:
+            if want is None or got == want:
+                continue
+            if flag in named_flags:
+                print("gpu_frame_time: --acceptance cannot run with %s %r: the acceptance cell is "
+                      "%s. Drop the flag or drop --acceptance." % (flag, got, want),
+                      file=sys.stderr)
+                return EXIT_USAGE
+        for flag, note in (("--allow-untextured",
+                            "an untextured frame is not the shipped picture the budget is owed on"),
+                           ("--allow-replica",
+                            "the shape replica is not the shipped bake"),
+                           ("--direct-draw",
+                            "the acceptance cells are driven through the CLI grammar")):
+            if flag in named_flags:
+                print("gpu_frame_time: --acceptance cannot run with %s: %s." % (flag, note),
+                      file=sys.stderr)
+                return EXIT_USAGE
+        if not args.arm:
+            args.arm = arm_want
+        if not named_flags.intersection({"--sizes"}):
+            args.sizes = ",".join(ACCEPTANCE_SIZES)
+        args.node_set = ACCEPTANCE_NODE_SET
+        args.arp = ACCEPTANCE_ARP
+        args.backend = ACCEPTANCE_BACKEND
+        args.granularity = ACCEPTANCE_GRANULARITY
+        args.ceiling = ACCEPTANCE_CEILING_MS
+        args.repeat = 1
+        args.asset = ACCEPTANCE_ASSET
+        args.channel = PICTURE_CHANNEL
+        args.allow_replica = False
+        args.allow_untextured = False
+        args.direct_draw = False
+        args.control = False
     sizes: List[Tuple[int, int]] = []
     for chunk in args.sizes.split(","):
         chunk = chunk.strip().lower()
@@ -2975,17 +3733,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     # ``choose`` only names the row a node should use; the DRAW SET is a separate
                     # call, and a sweep that forgets it times an empty frame at a flattering 0.2 ms
                     # -- which is precisely how a bogus mesh/voxel table was believed here once.
-                    for node, rep in chosen.items():
-                        controller.choose(int(node), {"representation_index": int(rep)})
-                    controller.draw_nodes(sorted(chosen))
+                    draw_verbs = drive_draw_set(controller, chosen, args.direct_draw)
+                    settings = drive_session_switches(
+                        controller, backend, granularity, arp_mode, wanted_channel)
+                    # Re-read AFTER the setting verbs. The verbs go through the CLI and the CLI owns
+                    # the draw set as its own state (ruling 10.42), so a count taken before them can
+                    # describe a set that no longer exists; this is the number the cell certifies.
                     items = controller.render_items()
                     counts = instanced_totals(
                         controller,
                         {int(i["node"]): int(i["representation_index"]) for i in items})
                     shared = scene_rows(controller.resource,
                                         [int(i["representation_index"]) for i in items])
-                    settings = drive_session_switches(
-                        controller, backend, granularity, arp_mode, wanted_channel)
+                    audit = drawn_rep_audit(controller, items, arm)
                     record = {
                         "arm": arm,
                         "arp": arp_name,
@@ -3002,6 +3762,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         "nodes_skipped_by_arm": len(skipped),
                         "skipped_nodes": skipped[:12],
                         "items": len(items),
+                        "items_after_settings": len(items),
+                        "draw_verbs": draw_verbs,
+                        "draw_audit": audit,
                         "rows": shared["distinct_rows"],
                         "triangles": counts["triangles"],
                         "voxels": counts["voxels"],
@@ -3081,6 +3844,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     broken = [(r, t, defects) for r, t, defects in verdicts if defects]
     over = [(r, t) for r, t in certified
             if not float(t["gpu_ms_median"]) < args.ceiling]
+    acceptance_payload = None
+    acceptance_lines: List[str] = []
+    acceptance_gaps: List[str] = []
+    if args.acceptance:
+        acceptance_lines, acceptance_gaps, acceptance_payload = acceptance_report(
+            records, verdicts, arms, sizes, args.ceiling)
     payload = {"machine": info, "ceiling_ms": args.ceiling,
                "materials_bound": int(info["materials_bound"]),
                "acceptance_picture": bool(info["acceptance_picture"]),
@@ -3089,6 +3858,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                "cells_invalid": len(broken),
                "cells_over_ceiling": len(over),
                "card_peak_utilization_percent": max(utils) if utils else None,
+               "acceptance": acceptance_payload,
                "arms": records}
     print("machine: %s" % info["adapter"])
     print("features: %s" % ", ".join(info["device_features_timestamp"]))
@@ -3136,6 +3906,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                   " / ".join(used) or "unreported"))
     print("")
     print(format_table(records, args.ceiling))
+    if args.acceptance:
+        required = len(acceptance_required_cells(arms, sizes))
+        print("")
+        print("ACCEPTANCE GRID -- %d cells, ceiling %.3f ms on gpu_ms (the device timestamp bracket "
+              "of the '%s' encoder), tier D's %d leaf placements, arp %s, backend %s, granularity %s, "
+              "channel %s, materials bound, one pass of the set" % (
+                  required, args.ceiling, FRAME_ENCODER, ACCEPTANCE_LEAF_NODES, ACCEPTANCE_ARP,
+                  ACCEPTANCE_BACKEND, ACCEPTANCE_GRANULARITY, PICTURE_CHANNEL))
+        print("  a PASS is the only state that answers the criteria. FAIL is a measured breach; "
+              "INVALID means the cell proves nothing and MISSING means the sweep never ran it.")
+        for line in acceptance_lines:
+            print(line)
+        for line in acceptance_budget_lines(records, sizes):
+            print(line)
     print(defect_lines(records))
     print(pass_breakdown(records))
     print(card_state_lines(records))
@@ -3178,6 +3962,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if code == EXIT_OK:
         print("all %d certified cells are under the %.3f ms ceiling" % (
             len(certified), args.ceiling))
+    if args.acceptance:
+        acc_code = acceptance_exit(acceptance_payload or {})
+        passed = int((acceptance_payload or {}).get("pass_count") or 0)
+        if acc_code is None:
+            print("ACCEPTANCE: all %d cells PASS under %.3f ms" % (
+                passed, args.ceiling))
+        else:
+            print("ACCEPTANCE: %d of %d cells PASS -- %s" % (
+                passed, len((acceptance_payload or {}).get("cells") or {}),
+                "at least one certified cell is over the ceiling"
+                if acc_code == EXIT_OVER_CEILING else
+                "at least one cell is invalid or missing and certifies nothing"), file=sys.stderr)
+            for gap in acceptance_gaps:
+                print("  gap: %s" % gap, file=sys.stderr)
+            if code == EXIT_OK:
+                # The swept grid can be entirely clean and still not answer the criteria: the answer
+                # is the FOUR cells, and a missing one is not a pass by default.
+                code = acc_code
+        if code == EXIT_INVALID_CELLS and acc_code == EXIT_INVALID_CELLS:
+            print("gpu_frame_time: the acceptance grid is incomplete, so no arm may be quoted as "
+                  "under the ceiling from this run", file=sys.stderr)
     return code
 
 
