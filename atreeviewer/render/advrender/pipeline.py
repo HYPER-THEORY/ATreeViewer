@@ -63,11 +63,19 @@ layers live in ``FrameUniform.channel`` and pass B, and ARP binds neither: shadi
 the frame block with ``channel = 0`` (SPEC 4), and pass B is not part of an ARP frame. Both
 are reported as notes rather than ignored silently, per contract 10.3.
 
-Timing is CPU-side throughout. This repository has no timestamp query wrapper
-(``renderer.py`` module docstring, Timing), so every ``cpu_ms`` here is "milliseconds the
-thread spent encoding this pass", measured with ``time.perf_counter``. It is not GPU
-duration, it is not a queue-aware measurement, and ``stats()["arp"]["timing"]`` says so in
-the payload rather than leaving the reader to guess.
+Timing is CPU-side throughout, and that is a fact about what these stages measure, not
+about what the library can do. A timestamp path does exist -- ``render/gpu_time.py`` builds
+one with ``create_query_set`` and ``resolve_query_set`` -- but it runs on a device of its
+own, requested with ``required_features=("timestamp-query",)``, while the shared device this
+pipeline draws on asks only for ``device.PREFERRED_FEATURES`` and so carries no
+``timestamp-query``. No lane of this report can hold a device-side number, so every
+``cpu_ms`` here is "milliseconds the thread spent encoding this pass", measured with
+``time.perf_counter``: not GPU duration, not queue aware. The renderer's own ARP block does
+add one device-side reading, the completion wait at
+``stats()["arp"]["last_gpu_wait_ms"]``, and taking it flips ``stats()["arp"]["timing"]`` from
+``cpu`` to ``cpu+gpu_wait``. This module's report lives one level down at
+``stats()["arp"]["pipeline"]``, and its own ``timing`` stays ``cpu`` whatever the renderer
+waited on. See ``renderer.py`` (Timing) and ``gpu_time.py``.
 
 Not imported here, on purpose: ``atreeviewer.ui`` (layer rule), ``atreeviewer.core``
 (``render/__init__.py`` contract), ``atreeviewer.render.channels`` and
@@ -261,9 +269,9 @@ class AdvRenderPipeline:
     all, and a pipeline that was constructed but never run must satisfy that on its own).
 
     ``stages`` maps a slot name to an object with SPEC 6.2's methods. Missing slots are
-    reported and routed around, so this class is usable -- and testable -- before dev3,
-    dev4 and dev5 land, and a session that only shipped the shadow stage still gets a
-    frame out of it.
+    reported and routed around, so this class stays usable -- and testable -- with any subset
+    of the stages, which is how it was built and proved before dev3, dev4 and dev5 had landed.
+    A session that only shipped the shadow stage still gets a frame out of it.
     """
 
     def __init__(self, device: Any, stages: Optional[Dict[str, Any]] = None,
@@ -816,9 +824,13 @@ class AdvRenderPipeline:
         """The ``stats()["arp"]`` section, without the outer key.
 
         ``timing`` is part of the payload because every millisecond in it is a thread-side
-        measurement: this repository has no timestamp query wrapper, so a per-pass number
-        is CPU time and the shape of the report has to carry that claim rather than leave
-        it implied.
+        measurement: this block brackets the ``ensure`` and ``encode`` calls on the caller's
+        thread, so a per-pass number is CPU time and the shape of the report has to carry
+        that claim rather than leave it implied. It stays ``cpu`` even on a frame that has a
+        device-side number somewhere in ``stats()``, because neither device-side reading is
+        produced here: the renderer publishes its completion wait one level up, at
+        ``stats()["arp"]["last_gpu_wait_ms"]``, and ``render/gpu_time.py`` runs its query set on
+        the probe device it builds for itself.
 
         ``displayable`` and ``core`` are the frame's own verdict on whether it is its own
         picture, and ``passes[slot]["contributed"]`` is the same claim one row per slot. They
