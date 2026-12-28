@@ -353,8 +353,13 @@ def raster_scene(width, height, cam):
     ground = face == 1
     box = face >= 2
     vis[..., 3] = np.where(hit_g | use_box, 1, 0).astype(np.uint32)
-    vis[..., 0] = np.where(box, 1, np.where(ground, ARP_GROUND_ID, 0)
-                           ).astype(np.uint32)
+    # Lane x is the draw id, and the raster it stands for writes the record's
+    # position in the merged draw table there (arp_mesh.wgsl). This scene has one
+    # object, so its surfaces are draw 0 and the fixture cube's own box is the
+    # table's first row -- which is the fact cs_dfao_sample reads the lane for, to
+    # skip the box its receiver contributed. A sky miss keeps 0 as well; lane w is
+    # what says there is nothing there at all.
+    vis[..., 0] = np.where(ground, ARP_GROUND_ID, 0).astype(np.uint32)
     vis[..., 1] = np.where(box, entry_axis, 0).astype(np.uint32)
     eye = np.where(hit_g | use_box, eye_depth(window), FAR).astype(np.float32)
     return {"window": window, "vis": vis, "eye": eye, "face": face}
@@ -595,7 +600,7 @@ class TestAoCpuHelpers(unittest.TestCase):
             type("R", (), {})(),
         ]
         draws = type("D", (), {"records": recs, "signature": 7})()
-        boxes, _census = ao_mod._box_records(draws)
+        boxes, _census, _owners = ao_mod._box_records(draws)
         self.assertEqual(len(boxes), 3)
         np.testing.assert_allclose(boxes[1][1], [2, 2, 2])
         lo, hi = boxes[2]
@@ -618,7 +623,7 @@ class TestAoCpuHelpers(unittest.TestCase):
             for _ in range(3):                     # three material ranges per body
                 recs.append(type("R", (), {"world_box": np.array(
                     [[i, i, i], [i + 1, i + 1, i + 1]], np.float32)})())
-        boxes, _census = ao_mod._box_records(type("D", (), {"records": recs})())
+        boxes, _census, _owners = ao_mod._box_records(type("D", (), {"records": recs})())
         self.assertEqual(len(boxes), 4)
         for i, (lo, hi) in enumerate(boxes):
             np.testing.assert_allclose(lo, [i, i, i])
@@ -630,19 +635,19 @@ class TestAoCpuHelpers(unittest.TestCase):
         for i in range(MAX_BOXES + 8):
             recs.append(type("R", (), {"world_box": [0, 0, 0, 1, 1, 1]})())
             recs.append(type("R", (), {"world_box": [i, i, i, i + 1, i + 1, i + 1]})())
-        boxes, _census = ao_mod._box_records(type("D", (), {"records": recs})())
+        boxes, _census, _owners = ao_mod._box_records(type("D", (), {"records": recs})())
         self.assertEqual(len(boxes), MAX_BOXES)
         self.assertEqual(boxes[0][1][0], 1.0)      # the repeated shared box is kept once
 
     def test_reversed_bounds_normalised(self):
         recs = [type("R", (), {"bounds": ((2.0, 2.0, 2.0), (0.0, 0.0, 0.0))})()]
-        boxes, _census = ao_mod._box_records(type("D", (), {"records": recs})())
+        boxes, _census, _owners = ao_mod._box_records(type("D", (), {"records": recs})())
         np.testing.assert_allclose(boxes[0][0], [0, 0, 0])
         np.testing.assert_allclose(boxes[0][1], [2, 2, 2])
 
     def test_dfao_signature_moves(self):
         stage = AoStage(_FakeDevice())
-        boxes, _census = ao_mod._box_records(_Draws(signature=1))
+        boxes, _census, _owners = ao_mod._box_records(_Draws(signature=1))
         ctx = type("C", (), {"draws": _Draws(signature=1),
                              "state": {"dfao.resolution": 16, "dfao.range": 0.3}})()
         key1 = stage._dfao_signature(ctx, boxes, 16, 0.3)
@@ -685,7 +690,7 @@ class TestAoCpuHelpers(unittest.TestCase):
             return type("R", (), {"bounds": np.array([lo, hi], np.float32)})()
         recs = [rec([-1, 0, -1], [1, 2, 1])] * 4
         recs.append(rec([5, 0, 5], [6, 1, 6]))
-        boxes, census = ao_mod._box_records(type("D", (), {"records": recs})())
+        boxes, census, _owners = ao_mod._box_records(type("D", (), {"records": recs})())
         self.assertEqual(2, len(boxes))
         self.assertEqual({"rows": 5, "boxed": 5, "duplicates": 3, "distinct": 2,
                           "kept": 2, "dropped": 0}, census)
@@ -707,7 +712,7 @@ class TestAoCpuHelpers(unittest.TestCase):
             recs.append(type("R", (), {"bounds": np.array(
                 [[x - half, 0.0, 0.0], [x + half, 2.0 * half, 2.0 * half]],
                 np.float32)})())
-        boxes, census = ao_mod._box_records(type("D", (), {"records": recs})())
+        boxes, census, _owners = ao_mod._box_records(type("D", (), {"records": recs})())
         self.assertEqual(ao_mod.MAX_BOXES, len(boxes))
         self.assertEqual(total, census["distinct"])
         self.assertEqual(over, census["dropped"])
@@ -1278,7 +1283,7 @@ class TestAoGpu(AoGpuCase):
         return ao, lane, raster["face"]
 
     def test_dfao_excludes_the_volume_the_receiver_sits_in(self):
-        """A box that swallows the receiver is the receiver, not an occluder.
+        """The box the receiver's own draw contributed is not an occluder.
 
         The defect this pins: every draw row is a WORLD AABB, so the shaded point
         lies inside the box of its own surface, the field is a minimum over the
@@ -1286,23 +1291,29 @@ class TestAoGpu(AoGpuCase):
         canopy came out at one flat 0.151 of visibility with no structure at all
         (p10 = p50 = p90), i.e. the term was a constant dimmer, not an occlusion.
 
-        Three arms, all on the same fixture cube:
+        The exclusion is by identity, so the fixture has to name the owner the way
+        the raster does: the cube above is draw 0, and the ownership table maps that
+        draw id to the row its bounds took in ``arp_ao_boxes``. Three arms, all on
+        the same fixture cube:
 
-        * ``open`` -- one box that holds the cube entirely, clear of every face.
-          Nothing is between the receiver and its sky, so the lane is the
-          unoccluded reference.
-        * ``wall`` -- a box off in the corner of the scene, out of range of
-          everything: the same reference from the other direction, and the proof
-          that the arm below is not bright because the field stopped working.
+        * ``open`` -- the receiver's own box, drawn so large that it holds the cube
+          clear of every face. Nothing is between the receiver and its sky, so the
+          lane is the unoccluded reference.
+        * ``wall`` -- the receiver's own box moved off to the corner of the scene
+          (a record whose bounds no longer reach its surface), which leaves
+          nothing at all within range: the same reference from the other direction,
+          and the level the arm below is measured against.
         * ``lid`` -- the swallowing box plus a slab over the cube's top face,
-          0.15 above it and inside ``dfao.range`` 0.35. The slab holds no receiver,
+          0.15 above it and inside ``dfao.range`` 0.35. The slab is a foreign row,
           so it is a real occluder: the face under it has to darken and the side
           faces, which it cannot reach, have to stay bright.
 
-        The floor is the regression (``open`` keeping 60 per cent of ``wall``); the
-        lid is the honesty check, because a term that got bright by being switched
-        off would pass the floor alone, and a global dimmer would pass the floor and
-        darken the sides with the top.
+        The floor is the regression (``open`` keeping 60 per cent of ``wall``): if the
+        march were sent back to its own container, ``open`` would go to the floor while
+        ``wall`` -- where that container is nowhere near -- stayed lit. The lid is the
+        honesty check, because a term that got bright by being switched off would pass
+        the floor alone, and a global dimmer would pass the floor and darken the sides
+        with the top.
         """
         def rec(lo, hi):
             return type("R", (), {"bounds": np.array([lo, hi], np.float32)})()

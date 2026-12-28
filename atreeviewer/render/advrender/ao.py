@@ -30,7 +30,11 @@ the same story is in arp_ao.wgsl's header):
   ``.r`` lane is read, so the semantics are the pinned ones.
 * the DFAO boxes come from ``ctx.draws`` records through a defensive
   attribute chain (dev2's ``ArpDrawRecord`` is not merged yet); see
-  ``_box_records``. The table holds at most ``MAX_BOXES`` distinct boxes and a
+  ``_box_records``. That pass also lays out the ownership table the sample entry
+  binds beside the boxes -- one box index per draw record, which is the numbering
+  the visibility raster writes into a texel's draw id -- so the march excludes the
+  receiver's own box by identity instead of guessing at it from where the point
+  sits. The table holds at most ``MAX_BOXES`` distinct boxes and a
   draw set that overflows it is reported -- once per session in the notes lane,
   every frame in ``stats()`` -- because a silently dropped tail is an invisible
   quality loss.
@@ -65,6 +69,13 @@ AO_INCLUDES = ("arp_lib_hiz", "common")
 #: room; what it cannot hold is reported by name in the notes lane.
 MAX_BOXES = 512
 
+#: Marker for "this draw owns no box in the table": a record with no usable
+#: bounds, and a record whose box the ceiling evicted. Same word as
+#: ARP_AO_NO_BOX in arp_ao.wgsl and as GROUND_PLANE_ID in params.py, which is
+#: convenient rather than load-bearing -- the analytic ground's visibility id is
+#: rejected by the table's length, not by its value.
+NO_BOX = 0xFFFFFFFF
+
 #: Lane bits of ArpPostCtl.lanes (shared spelling with arp_post.wgsl).
 LANE_GTAO = 1
 LANE_DFAO = 2
@@ -76,7 +87,7 @@ _FLOAT32 = np.float32
 
 _UF = wgpu.ShaderStage.COMPUTE
 
-__all__ = ["AoStage", "AO_SHADER", "AO_INCLUDES", "MAX_BOXES",
+__all__ = ["AoStage", "AO_SHADER", "AO_INCLUDES", "MAX_BOXES", "NO_BOX",
            "LANE_GTAO", "LANE_DFAO", "LANE_CONTACT", "scratch_bytes"]
 
 
@@ -133,8 +144,8 @@ def _as_f32_array(value, count: int) -> Optional[np.ndarray]:
     return arr
 
 
-def _box_records(draws) -> tuple[List[tuple], Dict[str, int]]:
-    """AABB pairs ``(min3, max3)`` from the draw set, plus a census of the table.
+def _box_records(draws) -> tuple[List[tuple], Dict[str, int], List[int]]:
+    """AABB pairs ``(min3, max3)`` from the draw set, a census, and the owners.
 
     dev2's ``ArpDrawSet.records`` layout is not merged; every record shape that
     is plausibly shipped is tried here: an ``arp_aabb``/``world_bounds``/
@@ -155,6 +166,18 @@ def _box_records(draws) -> tuple[List[tuple], Dict[str, int]]:
     first 256 rows in draw order cover 74.1 per cent), and the survivors are put
     back in draw order.
 
+    The third value is the ownership table ``cs_dfao_sample`` marches with: one
+    entry per draw RECORD, in record order, holding the index that record's box
+    took in the finished table or ``NO_BOX`` for a record that has no box at all
+    or lost its box to the ceiling. Record order is the same numbering the
+    visibility raster writes into lane x of the texel it paints (one scratch lane
+    per record, ``raster.py``), which is what lets a shaded texel name the box it
+    belongs to. Duplicate rows share an index, so a body that reaches the table
+    through two ranges still excludes exactly one box, and the eviction path is
+    resolved after the sort rather than before it: an index handed back has to be
+    the one the bytes were uploaded at, not the one the row had while it was a
+    candidate.
+
     The census names every row the table did not take. A dropped tail can only
     shrink detail, never corrupt, but it has to be visible when it happens --
     AoStage._note_ceiling turns ``dropped`` into a note and ``stats()`` reports
@@ -163,6 +186,7 @@ def _box_records(draws) -> tuple[List[tuple], Dict[str, int]]:
     records = getattr(draws, "records", None) or ()
     seen: set = set()
     picked: List[tuple] = []
+    row_box: List[Optional[tuple]] = []
     rows = 0
     boxed = 0
     for rec in records:
@@ -173,6 +197,7 @@ def _box_records(draws) -> tuple[List[tuple], Dict[str, int]]:
             if raw is not None:
                 break
         if raw is None:
+            row_box.append(None)
             continue
         try:
             arr = np.asarray(raw, dtype=_FLOAT32)
@@ -184,22 +209,31 @@ def _box_records(draws) -> tuple[List[tuple], Dict[str, int]]:
                 flat = arr.reshape(-1)
                 mn, mx = flat[:3].copy(), flat[3:].copy()
             else:
+                row_box.append(None)
                 continue
         except Exception:  # noqa: BLE001
+            row_box.append(None)
             continue
         lo = np.minimum(mn, mx)
         hi = np.maximum(mn, mx)
         boxed += 1
         key = (lo.tobytes(), hi.tobytes())
+        row_box.append(key)
         if key in seen:
             continue
         seen.add(key)
         edge = (hi - lo).astype(np.float64)
-        picked.append((len(picked), float(edge[0] * edge[1] * edge[2]), lo, hi))
+        picked.append((len(picked), float(edge[0] * edge[1] * edge[2]), lo, hi, key))
     if len(picked) > MAX_BOXES:
         picked = sorted(picked, key=lambda item: (-item[1], item[0]))[:MAX_BOXES]
         picked.sort(key=lambda item: item[0])
-    boxes = [(lo, hi) for _order, _volume, lo, hi in picked]
+    boxes: List[tuple] = []
+    slot: Dict[tuple, int] = {}
+    for _order, _volume, lo, hi, key in picked:
+        slot[key] = len(boxes)
+        boxes.append((lo, hi))
+    owners = [slot.get(key, NO_BOX) if key is not None else NO_BOX
+              for key in row_box]
     census = {
         "rows": rows,
         "boxed": boxed,
@@ -208,7 +242,7 @@ def _box_records(draws) -> tuple[List[tuple], Dict[str, int]]:
         "kept": len(boxes),
         "dropped": len(seen) - len(boxes),
     }
-    return boxes, census
+    return boxes, census, owners
 
 
 def _scene_bounds(ctx, boxes: List[tuple]):
@@ -363,7 +397,8 @@ class AoStage:
         self._pipelines = {}
         self._layouts = {}
         self.field_view = None
-        for key in ("field_texture", "field_view", "field_write_view", "boxes"):
+        for key in ("field_texture", "field_view", "field_write_view", "boxes",
+                    "owners"):
             obj = self._shared.pop(key, None)
             if obj is not None:
                 try:
@@ -456,13 +491,16 @@ class AoStage:
                 4: [(1, field3d)],
             }
         elif entry == "cs_dfao_sample":
-            # Binding 5 is the same scratch uniform the build pass gets: the
-            # sample entry walks the box table for its self-check and has to
-            # know how far the table reaches.
+            # Group 0 binding 5 is the same scratch uniform the build pass gets:
+            # the sample entry walks the box table for its ownership answer and
+            # has to know how far the table reaches -- .x for the boxes, .z for
+            # the ownership rows. Group 3 binding 6 is that ownership table,
+            # which only the sample entry reads, so the build pipeline's
+            # interface never names it and needs no group 3 slot for it.
             layouts = {
                 0: [(0, camera), (1, camera), (5, camera)],
                 3: [(0, uint_tex), (1, depth_tex), (3, storage_ro),
-                    (4, field_tex), (5, sampler)],
+                    (4, field_tex), (5, sampler), (6, storage_ro)],
                 4: [(2, out16)],
             }
         else:
@@ -668,8 +706,42 @@ class AoStage:
         self._dfao_key = key
         self._dfao_rebuilds += 1
 
+    def _ensure_owners(self, owners: List[int]):
+        """Upload this draw set's draw-id -> box-index table and return its buffer.
+
+        Written every frame, not on the field's rebuild key: the volume and the
+        owners answer different questions. An unchanged box table reached through
+        different rows -- a record added, a representation swapped, the ceiling
+        evicting a different tail -- is the same field and a different owner for
+        every texel in it, and only the owner follows the ids the visibility
+        raster is writing this frame. The buffer is four bytes a record, so the
+        shipped 592-row set costs 2368 bytes an upload.
+        """
+        data = np.asarray(owners, dtype=np.uint32).tobytes()
+        want = max(len(data), 4)
+        buf = self._shared.get("owners")
+        if buf is not None and buf.size < want:
+            # Grow only. A table longer than this frame's rows is harmless: the
+            # shader bounds the lookup by the row count in the scratch uniform, so
+            # a stale tail can never be read, and re-creating on every shrink would
+            # spend a device allocation per frame on a flickering draw set.
+            try:
+                buf.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+            buf = None
+        if buf is None:
+            buf = self.device.create_buffer(
+                label="arp_dfao_owners", size=want,
+                usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST,
+            )
+            self._shared["owners"] = buf
+        if data:
+            self._queue.write_buffer(buf, 0, data)
+        return buf
+
     def _encode_dfao(self, encoder, ctx, targets) -> bool:
-        boxes, census = _box_records(ctx.draws)
+        boxes, census, owners = _box_records(ctx.draws)
         self._census = census
         self._note_ceiling(census)
         if not boxes:
@@ -687,7 +759,7 @@ class AoStage:
         _, _, _hiz = self._uniform_bytes(ctx)  # validates the packed blocks
         scratch = self._uniform_buffer(
             "scratch", scratch_bytes(self._box_count(ctx, boxes),
-                                     self._field_res(ctx)), 16)
+                                     self._field_res(ctx), len(owners)), 16)
         build_layouts = self._bind_layout("cs_dfao_build")
         sample_layouts = self._bind_layout("cs_dfao_sample")
         g0 = self._g0_buffers(ctx)
@@ -707,7 +779,8 @@ class AoStage:
             0: g0[0], 1: g0[1], 5: scratch})
         g3_sample = self._group(self.device, "arp_dfao_sample_g3", sample_layouts[3], {
             0: vis, 1: depth, 3: self._shared["boxes"],
-            4: self._shared["field_view"], 5: self._shared["sampler"]})
+            4: self._shared["field_view"], 5: self._shared["sampler"],
+            6: self._ensure_owners(owners)})
         g4_sample = self._group(self.device, "arp_dfao_sample_g4", sample_layouts[4], {
             2: self._targets["dfao"]["view"]})
         sample = self._pipeline("cs_dfao_sample")
@@ -804,6 +877,13 @@ class AoStage:
         self._census = {}
 
 
-def scratch_bytes(count: int, res: int) -> bytes:
-    """vec4<u32> scratch for cs_dfao_build: (box count, volume edge, 0, 0)."""
-    return np.array([count, res, 0, 0], dtype=np.uint32).tobytes()
+def scratch_bytes(count: int, res: int, rows: int) -> bytes:
+    """vec4<u32> scratch for the two DFAO entries: (box count, volume edge, rows, 0).
+
+    ``rows`` is the length of the ownership table, which is one entry per draw
+    record and not one per box: duplicates fold into a shared slot and unboxed
+    records keep a row. ``cs_dfao_sample`` bounds its draw-id lookup with it so an
+    id past the table (the analytic ground, whose visibility id no draw can
+    produce) reads as ``NO_BOX`` instead of running off the buffer.
+    """
+    return np.array([count, res, rows, 0], dtype=np.uint32).tobytes()

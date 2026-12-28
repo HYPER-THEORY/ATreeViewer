@@ -347,9 +347,9 @@ ARP_PARAMS = (
        "Exponent on the visibility term, so how much of the ambient survives contact."),
     _b("dfao.enable", GROUP_DFAO, "Enable DFAO", True,
        "Sample a distance field volume built from the occupied cells of the scene, which "
-       "is what occludes a surface from behind it where the depth buffer cannot see. A "
-       "box that swallows the shaded point counts as that point's own surface and is "
-       "skipped, so the term darkens contacts instead of the whole picture. The table "
+       "is what occludes a surface from behind it where the depth buffer cannot see. "
+       "The box the shaded point's own draw contributed is skipped, so the term "
+       "darkens contacts instead of the whole picture. The table "
        "holds 512 world boxes after duplicate rows are folded out, keeps the largest ones "
        "when a scene overflows it, and names the loss once in the notes lane."),
     _c("dfao.resolution", GROUP_DFAO, "Distance Field Resolution", 64, (32, 64, 128),
@@ -360,11 +360,13 @@ ARP_PARAMS = (
        "decides the contents."),
     _f("dfao.range", GROUP_DFAO, "DFAO Range", 0.5, 0.0, 1.0, 0.01,
        "Distance over which the field occludes, in scene radii. Beyond it the field reads "
-       "as fully open. A ray has to leave the box that contains its own surface before "
-       "anything further counts as an occluder, so a range under the asset's typical box "
-       "size leaves the pass with little to report: the cherry bake's median draw box is "
-       "0.33 scene radii, and its whole-canopy frame falls from 2.14 at range 0.03 to 1.43 "
-       "at 0.25 as more of that box becomes reachable."),
+       "as fully open. Every ray starts inside the box its own draw contributed, which "
+       "the field reads as solid and the march skips by identity, so the share of this "
+       "distance the box's own extent eats decides how much is left to occlude with. A "
+       "range under the asset's typical box size leaves the pass with little to report: "
+       "the cherry bake's median draw box is 0.33 scene radii, and its whole-canopy "
+       "frame reads 38.39 with the group off, 28.67 at range 0.03, 26.72 at 0.25 and "
+       "25.01 at the 0.5 default (700x700, DFAO the only live occlusion term)."),
     _c("dfao.steps", GROUP_DFAO, "DFAO Steps", 6, (2, 4, 6, 8, 12, 16),
        "Rays cast per pixel into the field. Each ray marches by the distance field "
        "itself, so the step count is an upper bound rather than a fixed cost. A ray the "

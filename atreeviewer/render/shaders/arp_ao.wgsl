@@ -10,8 +10,8 @@
 //                   forward axis, writes ao_contact.r
 //   cs_dfao_build   build the DFAO distance volume from per-draw AABBs, writes
 //                   dfao_field (rgba8unorm 3D)
-//   cs_dfao_sample  sphere-trace the DFAO volume with the receiver's own volume
-//                   excluded, writes ao_dfao.r
+//   cs_dfao_sample  sphere-trace the DFAO volume with the box the receiver's own
+//                   draw contributed excluded by identity, writes ao_dfao.r
 //
 // Include chain (SPEC section 14): arp_abi.wgsl, arp_lib_hiz.wgsl, common.wgsl,
 // then this file, concatenated in that order by render/advrender/loader.py:
@@ -438,7 +438,8 @@ fn cs_contact(@builtin(global_invocation_id) gid: vec3<u32>) {
 // Reads: a storage array of AABB pairs, laid out by render/advrender/ao.py as
 //   boxes[0] = (scene aabb min xyz, 0), boxes[1] = (scene aabb max xyz, 0),
 //   then two vec4 per draw: (min xyz, 0), (max xyz, 0).
-// The scratch uniform carries the draw count in .x and the volume edge in .y.
+// The scratch uniform carries the box count in .x, the volume edge in .y and the
+// length of the ownership table in .z.
 // Writes: dfao_field, an rgba8unorm 3D volume over the scene AABB inflated by
 // dfao.range: 1.0 deep inside, 0.0 at dfao.range away (analytic box SDF, union
 // by minimum over the draws). The Python side rebuilds only when the asset /
@@ -451,11 +452,17 @@ fn cs_contact(@builtin(global_invocation_id) gid: vec3<u32>) {
 // the depth buffer cannot -- behind it, off screen.
 //
 // The field is a MINIMUM over the whole table, so it cannot tell whose box a
-// point is inside of. That is why cs_dfao_sample excludes the receiver's own
-// volume analytically instead of asking the field to know it; see the header of
-// that entry.
+// point is inside of. That is why cs_dfao_sample excludes the box the receiver's
+// own draw contributed -- by the draw id, which the visibility buffer already
+// carries -- rather than asking the field to know it. See that entry's header.
 // ---------------------------------------------------------------------------
 @group(3) @binding(3) var<storage, read> arp_ao_boxes: array<vec4<f32>>;
+// The ownership table: one u32 per draw record, holding the index that record's
+// box took in arp_ao_boxes, or ARP_AO_NO_BOX for a record that reaches the table
+// with nothing of its own. render/advrender/ao.py writes it in the same pass that
+// folds duplicates and applies the ceiling, so the index named here is the index
+// the walk below reads.
+@group(3) @binding(6) var<storage, read> arp_ao_owners: array<u32>;
 @group(0) @binding(5) var<uniform> arp_ao_scratch: vec4<u32>;
 @group(4) @binding(1) var arp_ao_field: texture_storage_3d<rgba8unorm, write>;
 
@@ -465,18 +472,16 @@ fn cs_contact(@builtin(global_invocation_id) gid: vec3<u32>) {
 // pairs, and the clamp keeps a mis-set scratch count off the buffer.
 const ARP_AO_MAX_BOXES: u32 = 512u;
 
-// How far clear of every face a point has to sit before a box counts as the
-// volume that point is ON. The margin is a fraction of the box's own edge, so a
-// thin leaf box still shelters the surface inside it while a fat trunk box
-// shelters only its interior, and a degenerate (zero-thickness) record shelters
-// nothing. A point ON a boundary is never sheltered: that is what keeps a single
-// box occluding its own outer skin, which is the behaviour the acceptance pass
-// over the cube fixture measures.
-const ARP_AO_SELF_FRAC: f32 = 0.02;
-const ARP_AO_SELF_EPS: f32 = 1.0e-4;
+// The answer the ownership table hands back when a draw reaches the shader with
+// no box of its own: a row with no usable bounds, a row whose box the ceiling
+// evicted, and -- because the table is one row per draw record and no record
+// carries it -- the analytic ground's visibility id, which is the one id no draw
+// can produce (ARP_GROUND_ID in arp_abi.wgsl is the same word). It excludes
+// nothing, which is the only honest reading of "this texel belongs to no box".
+const ARP_AO_NO_BOX: u32 = 4294967295u;
 
-// Analytic box walks one ray may pay for before the march stops trusting the
-// field along it. Two is enough because a walk is not a point answer: it proves
+// Ownership walks one ray may pay for before the march stops trusting the field
+// along it. Two is enough because a walk is not a point answer: it proves
 // an empty span ahead of the ray (the march's span_open lane), so the ray that
 // pays for one walk rarely needs another. Measured on the shipped canopy, the
 // second walk moves the estimate by 0.002 of visibility and the third by less.
@@ -489,29 +494,46 @@ fn arp_ao_box_distance(p: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> f32 {
     return length(q) + min(max(inside.x, max(inside.y, inside.z)), 0.0);
 }
 
-// True when the box is (a proxy for) the volume p sits in, rather than
-// something around it.
-fn arp_ao_swallows(p: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> bool {
-    let m = max((hi - lo) * ARP_AO_SELF_FRAC, vec3<f32>(ARP_AO_SELF_EPS));
-    return all(p > lo + m) && all(p < hi - m);
+// The box the receiver belongs to, from the draw id the visibility texel carries.
+//
+// This is a lookup and not a geometric question, and the difference is the whole
+// defect. Every box in the table is one draw record's WORLD AABB, and the raster
+// writes that record's position in the merged draw table into lane x of every
+// texel it paints (arp_mesh.wgsl, arp_abi.wgsl's ArpDraw), so the table says
+// exactly whose box whose -- and a march that asks it cannot be wrong about the
+// one case the acceptance suite forbids. A body's surface sits ON its own box:
+// each of a cube's six faces is a plane of its own AABB, so the containment test
+// this replaces ("is the receiver strictly inside this box, clear of every face")
+// answered false for the box that owns the point, the walk then named that box an
+// occluder, and a lone body dimmed itself by its own bounding volume -- 33093
+// texels of a single cube, which is the shape of the law in
+// tests/test_advrender_acceptance.py::test_the_dfao_group_darkens_the_picture_monotonically.
+// The same test was wrong the other way too: it exempted a NEIGHBOUR's box merely
+// because it happened to swallow the receiver, and the shipped canopy's per-draw
+// boxes overlap so heavily that this cancelled most of the term at the first tap.
+fn arp_ao_own_box(draw_id: u32) -> u32 {
+    if (draw_id >= arp_ao_scratch.z) {
+        return ARP_AO_NO_BOX;
+    }
+    return arp_ao_owners[draw_id];
 }
 
-// Distance from p to the nearest box that is not the receiver's own volume.
+// Distance from p to the nearest box other than the receiver's own.
 // stop_at is the caller's "close enough to be a hit" threshold, so the walk can
 // end at the first box that clears it rather than finding the true minimum, and
 // the answer is a radius: every point within it of p is outside all of the boxes
 // that a ray from p may legitimately be occluded by.
-fn arp_ao_open_distance(p: vec3<f32>, receiver: vec3<f32>,
+fn arp_ao_open_distance(p: vec3<f32>, own_box: u32,
                         stop_at: f32) -> f32 {
     var best = 1.0e6;
     let count = min(arp_ao_scratch.x, ARP_AO_MAX_BOXES);
     for (var i: u32 = 0u; i < ARP_AO_MAX_BOXES; i = i + 1u) {
         if (i >= count) { break; }
+        if (i == own_box) {
+            continue;   // the volume the receiver's own draw contributed
+        }
         let b_lo = arp_ao_boxes[2u + i * 2u].xyz;
         let b_hi = arp_ao_boxes[3u + i * 2u].xyz;
-        if (arp_ao_swallows(receiver, b_lo, b_hi)) {
-            continue;
-        }
         let d = arp_ao_box_distance(p, b_lo, b_hi);
         if (d < best) { best = d; }
         if (best < stop_at) { break; }
@@ -556,7 +578,8 @@ fn cs_dfao_build(@builtin(global_invocation_id) gid: vec3<u32>) {
 // cs_dfao_sample -- DFAO
 //
 // Reads: visibility, depth, dfao_field, plus the boxes buffer for the same
-// world-to-volume map cs_dfao_build used (and for the receiver test below).
+// world-to-volume map cs_dfao_build used and the ownership table that says which
+// of those boxes the receiver's own draw put there.
 // Writes: ao_dfao.r. dfao_steps rays go over the surface hemisphere -- the same
 // R1 sequence, no RNG -- sphere-traced through the field: a texel value is
 // remaining clearance in world units, so the trace step IS the distance field,
@@ -564,24 +587,27 @@ fn cs_dfao_build(@builtin(global_invocation_id) gid: vec3<u32>) {
 // below the step floor is a hit; its weight decays with distance over
 // dfao.range; dfao.power is the final exponent.
 //
-// Self-occlusion, and why the field alone cannot answer it. Every box in the
-// table is a draw's WORLD AABB, so the shaded point sits inside the box of the
-// very surface it belongs to -- usually inside dozens more, because the shipped
-// canopy's boxes overlap heavily. The field is a minimum over the union, so it
-// reads as much inside as outside: every ray found its own volume at the first
-// tap and the whole frame came out at one flat 0.15 of ambient with no structure
-// at all. No lift escapes that: the march starts inside its own box, and a lift
-// big enough to clear it (every box of the shipped canopy is longer end to end
-// than dfao.range) is a lift past the whole query, which only washes the term
+// Self-occlusion, and why neither the field nor a geometric guess can answer it.
+// Every box in the table is a draw's WORLD AABB, so the shaded point sits inside
+// the box of the very surface it belongs to -- usually inside dozens more, because
+// the shipped canopy's boxes overlap heavily. The field is a minimum over the
+// union, so it reads as much inside as outside: every ray found its own volume at
+// the first tap and the whole frame came out at one flat 0.15 of ambient with no
+// structure at all. No lift escapes that: the march starts inside its own box, and
+// a lift big enough to clear it (every box of the shipped canopy is longer end to
+// end than dfao.range) is a lift past the whole query, which only washes the term
 // out.
 //
-// So the exclusion is analytic. When the field says a tap is solid, the ray
-// walks the box table for the nearest box that does not SWALLOW the receiver
-// (arp_ao_swallows: strictly inside, clear of every face) and only that counts
-// as a hit. The walk also answers for the taps after it -- it proved a stretch of
-// clear air, and a box distance is 1-Lipschitz -- which is what keeps the walk
-// count at ARP_AO_SELF_GUARDS per ray instead of one per tap. The field still
-// decides where the walks happen and how far each one reaches, so
+// So the exclusion is by identity. When the field says a tap is solid, the ray
+// walks the box table for the nearest box that is not the one its own draw
+// contributed (arp_ao_own_box, from the visibility texel's draw id) and only that
+// counts as a hit. It has to be identity because containment gets both ends wrong:
+// a body's surface lies on its own box, so "strictly inside" never recognised the
+// receiver's own volume, while "inside at all" exempts a neighbour's box that
+// merely overlaps it. The walk also answers for the taps after it -- it proved a
+// stretch of clear air, and a box distance is 1-Lipschitz -- which is what keeps
+// the walk count at ARP_AO_SELF_GUARDS per ray instead of one per tap. The field
+// still decides where the walks happen and how far each one reaches, so
 // dfao.resolution and dfao.steps stay load-bearing.
 // ---------------------------------------------------------------------------
 @group(3) @binding(4) var arp_ao_field_tex: texture_3d<f32>;
@@ -626,6 +652,7 @@ fn cs_dfao_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureStore(arp_ao_dfao_out, coord, vec4<f32>(1.0, 1.0, 1.0, 1.0));
         return;
     }
+    let own_box = arp_ao_own_box(vis.x);
     let s = arp_ao_surface(cam, coord);
     let scene_r = max(cam.eye.w, 1.0e-4);
     let range_w = max(par.dfao_range * scene_r, 1.0e-4);
@@ -639,11 +666,11 @@ fn cs_dfao_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
         let dir = arp_ao_hemisphere_dir(s.normal_w,
             arp_r1(k + 1u, rot), arp_r1(k + 7u, rot * 0.5));
         // Lift the origin off the surface so the field cannot read the sheet the
-        // sample sits on; the box exclusion below is what handles the volume.
+        // sample sits on; the owned-box exclusion below is what handles the volume.
         var t = step_floor * 1.5;
         var hit = 0.0;
         var guards = 0u;
-        var span_at = -1.0;      // march distance of the last analytic walk
+        var span_at = -1.0;      // march distance of the last ownership walk
         var span_open = 0.0;     // how clear it proved the way onward
         for (var m: u32 = 0u; m < ARP_MAX_STEPS; m = m + 1u) {
             if (m >= 12u) { break; }   // sphere trace budget: 12 taps per ray
@@ -661,7 +688,7 @@ fn cs_dfao_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // span_at is still clear (shorter by the distance travelled) here.
                 // Without the carry the march would be sent back to the walk at
                 // every tap, because the field is saturated -- it stores "inside
-                // something", and the receiver is inside its own volume for the
+                // something", and the receiver stays inside its own volume for the
                 // whole stretch, so the field alone cannot say where the clear
                 // air ends.
                 clearance = max(clearance, span_open - (t - span_at));
@@ -671,14 +698,15 @@ fn cs_dfao_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
                 continue;   // the field is empty here, and it bounds every box
             }
             // Something solid is here. Whose? The field cannot say, so the walk
-            // over the table says it: the nearest box that is not the receiver's
-            // own volume, and no hit if that box is still further than the floor.
+            // over the table says it: the nearest box that is not the one this
+            // texel's own draw contributed, and no hit if that box is still
+            // further than the floor.
             if (guards >= ARP_AO_SELF_GUARDS) {
                 break;   // spent: this ray is inside its own volume, stop paying
             }
             guards = guards + 1u;
             span_at = t;
-            span_open = arp_ao_open_distance(probe, s.world, step_floor);
+            span_open = arp_ao_open_distance(probe, own_box, step_floor);
             if (span_open < step_floor) {
                 hit = clamp(1.0 - t / range_w, 0.0, 1.0);
                 break;   // hit and stop

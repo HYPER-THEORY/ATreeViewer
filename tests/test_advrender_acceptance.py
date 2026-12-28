@@ -900,14 +900,16 @@ class TestArpFrame(unittest.TestCase):
 
         The law first, because it is what the box source forces. ``cs_dfao_build`` is fed
         per-draw axis-aligned bounding boxes, and a box says where a draw's geometry lives,
-        not that the space inside it is solid. So the occupied stretch a ray starts inside
-        is the surface's own container and cannot hide the sky from the thing it contains.
-        A lone body is therefore the exact test of that: one box, every surface inside it or
-        outside it by a lift, and no second container anywhere. On the cube fixture with the
-        ground off, turning DFAO on has to change *no texel at all* -- measured 0, and 33088
-        of 144000 before the rule existed, which was the pass reading its own box through
-        grazing rays and is the same arithmetic that painted a foliage asset's canopy near
-        black and a branch box's footprint onto the floor.
+        not that the space inside it is solid. So the march skips the box the receiver's own
+        draw contributed, by the draw id the visibility buffer carries and not by any test of
+        where the point sits: a neighbour's box that happens to contain the receiver stays an
+        occluder, and the receiver's own never is. A lone body is therefore the exact test of
+        that: one box, every surface inside it or outside it by a lift, and no second
+        container anywhere. On the cube fixture with the ground off, turning DFAO on has to
+        change *no texel at all* -- measured 0 of 144000, against 33093 while the exemption
+        was a geometric margin around a shrunken copy of the box, which let a face lying on
+        its own shell read as occluded and is the same arithmetic that painted a foliage
+        asset's canopy near black and a branch box's footprint onto the floor.
 
         The darkening claims then need a scene with two containers, which is what
         ``two_body_arp_frame`` is: the cube and the brick body on a fitted scene camera, two
@@ -916,11 +918,11 @@ class TestArpFrame(unittest.TestCase):
         composite treats an absent term as one, so it is byte identical to the group being
         off -- the exact form of SPEC 5.4's rule that ``tests/test_advrender_ao.py`` pins at
         the composite's arithmetic. Over the whole domain the range chain falls strictly
-        (0.0, 0.12, 0.25, 0.5, 1.0 give 27.3945, 27.3751, 27.3341, 27.2553, 27.2342) and the
-        texels it moves grow with it (0, 935, 2185, 4387, 4945); ``dfao.power`` acts on a
+        (0.0, 0.12, 0.25, 0.5, 1.0 give 27.3945, 26.6483, 26.5125, 26.2495, 25.8459) and the
+        texels it moves grow with it (0, 2052, 3546, 6092, 8014); ``dfao.power`` acts on a
         value already in ``[0,1]`` so raising it can only darken, and it does (0.25, 1.0,
-        2.0, 4.0 give 27.3769, 27.3341, 27.2797, 27.1782). ``dfao.steps`` and
-        ``dfao.resolution`` each move texels against the default arm (1999 and 1026), which is
+        2.0, 4.0 give 27.0414, 26.2495, 25.6811, 25.1198). ``dfao.steps`` and
+        ``dfao.resolution`` each move texels against the default arm (4973 and 857), which is
         what keeps the group's remaining keys from being quietly dead.
 
         The old arm of this case ran the same chains on the single cube and recorded them as
@@ -936,7 +938,9 @@ class TestArpFrame(unittest.TestCase):
         chains cannot see: a field that occludes every surface with its own volume also
         produces a strictly falling range curve, so every knob can behave and the frame can
         still be a dimmer. The shipped canopy measured that shape -- 25.6 per cent of the
-        unoccluded mean survived -- before the receiver's own box was excluded. The case
+        unoccluded mean survived -- before the receiver's own box was excluded, and the
+        identity rule re-measured the two-body frame at 95.82 per cent (26.2495 against
+        27.3945). The case
         therefore floors the two-body retention at 60 per cent, which is the difference
         between an occlusion term and a shutter.
         """
