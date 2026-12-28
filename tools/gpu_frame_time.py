@@ -1721,6 +1721,20 @@ def _used_cell(timing: Dict[str, Any]) -> str:
     return "%s+%s" % (state.get("voxel_backend"), state.get("voxel_granularity"))
 
 
+def _used_label(rec: Dict[str, Any], timing: Dict[str, Any]) -> str:
+    """The renderer's tokens, flagged when the frame drew no voxels for them to apply to.
+
+    A mesh cell never sweeps the two voxel levers, yet its renderer still sits in some voxel state,
+    and printing "hardware+voxel" bare beside a row that asked for nothing reads like a swept cell
+    whose request came back confirmed. The flag is what keeps the mesh row from being mistaken for
+    one arm of the lever table.
+    """
+    used = _used_cell(timing)
+    if not int(rec.get("voxels") or 0):
+        return "%s (no voxels)" % used
+    return used
+
+
 def _coverage_cell(timing: Dict[str, Any]) -> str:
     picture = timing.get("picture") or {}
     if picture.get("coverage") is None:
@@ -1785,7 +1799,7 @@ def format_table(records: Sequence[Dict[str, Any]], ceiling: float) -> str:
                      "%.1f" % timing.get("wall_ms_per_frame", 0.0),
                      "%.1f" % timing["cpu_render_ms_median"], _coverage_cell(timing),
                      _black_cell(timing),
-                     _setting_cell(rec), _used_cell(timing),
+                     _setting_cell(rec), _used_label(rec, timing),
                      "ok" if not defects else "NO(%d)" % len(defects), ok)
             body.append(cells)
             widths = [max(w, len(str(c))) for w, c in zip(widths, cells)]
@@ -2379,7 +2393,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # Both halves of the lever story on one line: the tokens this cell asked the CLI for, and
         # the tokens the renderer says it drew with. An earlier sweep printed only the first and
         # read a 2x win out of a token the CLI had refused.
-        used = sorted({_used_cell(t) for t in record["timings"]}) if record["timings"] else []
+        cell_sizes = record["timings"]
+        used = sorted({_used_label(record, t) for t in cell_sizes}) if cell_sizes else []
         print("%s set %s: %d items drawn from %d distinct rows, %d triangles, %d voxels; "
               "settings %s, renderer used %s" % (
                   _cell_head(record), record["node_set"], record["items"], record["rows"],

@@ -895,6 +895,33 @@ class SweepShapeTest(unittest.TestCase):
         self.assertEqual(tool._setting_cell(record), "NOT REACHED:voxel_granularity")
         self.assertEqual(tool._used_cell({}), "unreported")
 
+    def test_a_row_that_drew_no_voxels_says_so_in_the_used_column(self) -> None:
+        """The mesh arm sweeps nothing, so its renderer's voxel tokens are not a confirmation.
+
+        A mesh frame still has a renderer sitting in the default voxel state, and echoing
+        "hardware+voxel" on that row is the same shape of lie as the sweep that printed the token it
+        asked for: it reads as a lever that agreed with itself. The row drew no voxels at all, so the
+        column has to say that instead of implying a switch was taken and honoured.
+        """
+        tool = self.tool
+        record = {"arm": "mesh", "arp": "off", "backend": "n/a", "granularity": "n/a",
+                  "node_set": "leaves", "items": 146, "rows": 3, "triangles": 8074793,
+                  "voxels": 0, "nodes_skipped_by_arm": 0, "settings": {},
+                  "timings": [{"width": 640, "height": 360, "gpu_ms_median": 1.8,
+                               "gpu_ms_min": 1.7, "gpu_ms_max": 2.0, "gpu_ms_p95": 1.9,
+                               "cpu_render_ms_median": 2.0, "pass_ms_median": {},
+                               "wall_ms_per_frame": 2.2,
+                               "renderer_state": {"available": True, "voxel_backend": "hardware",
+                                                  "voxel_granularity": "voxel"}}]}
+        table = tool.format_table([record], 5.0)
+        self.assertIn("hardware+voxel (no voxels)", table,
+                      "the mesh row echoed the renderer's voxel state as if it had swept it")
+        self.assertEqual(tool._used_label(record, record["timings"][0]),
+                         "hardware+voxel (no voxels)")
+        voxel = dict(record, arm="voxel0", voxels=2336559)
+        self.assertEqual(tool._used_label(voxel, voxel["timings"][0]), "hardware+voxel",
+                         "a row that did draw voxels keeps the bare token as its proof")
+
 
 # -----------------------------------------------------------------------------
 # driving the session verbs, which is the only way a lever can be proved accepted
