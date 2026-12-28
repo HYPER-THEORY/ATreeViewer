@@ -719,7 +719,7 @@ blit，呈现出来的画面才能供像素断言与 CLI 截图契约抓取，�
 ### HUD 现在报告什么
 
 `stats.metrics.last_render_ms`、`HeadlessController.last_frame_ms()`
-（`atreeviewer/cli/controller.py:4241`）和应答自身的 `ms`，过去共用一个很短的时
+（`atreeviewer/cli/controller.py:5130`）和应答自身的 `ms`，过去共用一个很短的时
 钟：基线在 `renderer.render()` 的前一刻起表，后一刻立即停表（`7471529`、
 `controller.py:1980`、`1985` 与 `1988`），所以那个数字量到的只是提交这一段的 CPU
 实际耗时 -- 热设备上 0.14 到 0.25 ms，与渲染器自报的 `gpu_ms` 吻合到百分之一 --
