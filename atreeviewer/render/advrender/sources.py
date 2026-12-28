@@ -328,6 +328,14 @@ class ArpDrawRecord:
     #: as long as this record can be bound, which is what stops a submitted frame naming a
     #: destroyed bind group.
     material_group: Any = field(default=None, repr=False, compare=False)
+    #: How much of ``world_box`` this record's geometry spreads its surface over, in
+    #: ``[0, 1]``: triangle area over the box's own shell area. 1.0 is a closed box.
+    #: Outside the ABI with the box it describes -- SPEC 6.5 gives the record no lane
+    #: for it -- and read by exactly one consumer, ``advrender.ao._box_records``, which
+    #: uploads it in the pad lane of the DFAO table. A hull is the right thing to
+    #: scissor and the wrong thing to occlude with, and this is the number that says
+    #: how wrong.
+    box_fill: float = field(default=1.0, repr=False, compare=False)
 
     def as_words(self) -> Tuple[int, ...]:
         """The record as the sixteen uint32 lanes the table buffer holds."""
@@ -454,6 +462,79 @@ def _local_box(draw: Any) -> Optional[np.ndarray]:
     return stored
 
 
+#: Triangles a single geometry's hull fill may cost to measure. A sprite sheet and a
+#: scanned trunk both clear the budget; past it an even stride of the index range
+#: answers to within a few per cent of the ratio, which is a shading weight and not a
+#: measurement anyone audits.
+FILL_SAMPLE_LIMIT = 20000
+
+
+def _hull_fill(draw: Any, geo: Any) -> float:
+    """The fraction of its own box one draw's surface actually covers, in ``[0, 1]``.
+
+    Why this number exists: every row of the DFAO box table is a WORLD AABB, and an
+    AABB says where a draw reaches. On the shipped cherry that difference is the whole
+    defect -- a branch draws a diagonal of air inside a cube, a flower cluster draws a
+    spray inside a hull a tenth of whose volume it fills, and 146 of those hulls
+    overlap -- so a distance field built from them reads as one coarse solid. The
+    march then paints a branch's footprint on the ground as a hard-edged parallelogram
+    and crushes the canopy to one flat value.
+
+    The ratio is surface area over box shell area, both in the same local units, so a
+    uniform scale cancels. A closed cube scores 1.0 and changes nothing anywhere; a
+    branch scores around 0.05 and a petal spray around 0.1, which is the honest reading
+    of "mostly you are looking at air". Voxel rows score 1.0 by construction: their
+    ``box_bounds`` is the hull of the cells that are drawn, so the box is the geometry.
+
+    Everything about this is advisory, so everything that can go wrong goes wrong
+    quietly to 1.0 -- a stand-in record with no ``geo``, a decoded source released
+    between frames, an index range that runs past the vertex count. 1.0 is the value
+    the shipped field used for every row, so a failure here cannot make the picture
+    worse than the frame that is being replaced.
+    """
+    try:
+        if _kind_is_voxel(draw):
+            return 1.0
+        box = _local_box(draw)
+        if box is None:
+            return 1.0
+        edge = box[1] - box[0]
+        shell = 2.0 * (float(edge[0]) * float(edge[1]) + float(edge[1]) * float(edge[2])
+                       + float(edge[2]) * float(edge[0]))
+        if not shell > 0.0:
+            return 1.0          # a flat representation: its hull is its surface
+        owner = getattr(geo, "owner", None)
+        source = owner() if callable(owner) else None
+        if source is None:
+            source = getattr(geo, "source", None)
+        if source is None:
+            return 1.0
+        pos = np.asarray(getattr(source, "positions", None), np.float32).reshape(-1, 3)
+        idx = np.asarray(getattr(source, "indices", None), np.uint32).reshape(-1)
+    except Exception:  # noqa: BLE001 -- advisory measurement, never a build failure
+        return 1.0
+    if pos.shape[0] < 3 or idx.size < 3 or not bool(np.all(np.isfinite(pos))):
+        return 1.0
+    tris = idx[:int(idx.size / 3) * 3].reshape(-1, 3)
+    if int(tris.max()) >= pos.shape[0]:
+        return 1.0              # a range the vertex count cannot address
+    total = int(tris.shape[0])
+    if total > FILL_SAMPLE_LIMIT:
+        stride = total / float(FILL_SAMPLE_LIMIT)
+        tris = tris[(np.arange(FILL_SAMPLE_LIMIT) * stride).astype(np.int64)]
+    try:
+        a = pos[tris[:, 0]]
+        b = pos[tris[:, 1]]
+        cc = pos[tris[:, 2]]
+        cross = np.cross(b - a, cc - a)
+        area = 0.5 * float(np.sqrt(np.maximum(
+            np.einsum("ij,ij->i", cross, cross), 0.0)).sum())
+    except Exception:  # noqa: BLE001
+        return 1.0
+    area *= total / float(max(int(tris.shape[0]), 1))
+    return min(max(area / shell, 0.0), 1.0)
+
+
 def _world_box(draw: Any) -> Optional[np.ndarray]:
     """The world space ``(2, 3)`` box of one draw, or ``None``.
 
@@ -575,6 +656,10 @@ class _VertexStage:
     #: uint32 index array, made once here so staging is a write per stream and nothing else.
     vertex_bytes: Optional[bytes] = None
     index_array: Optional[np.ndarray] = None
+    #: How much of the geometry's own box its triangles cover, from :func:`_hull_fill`.
+    #: Measured once with the placement because it is a property of the geometry and not
+    #: of the range, and it is the DFAO box table that spends it.
+    box_fill: float = 1.0
 
 
 @dataclass
@@ -795,6 +880,7 @@ def plan(draws: Optional[Sequence[Any]], state: Any = None, geometry: bool = Tru
                 copyable=copyable,
                 vertex_bytes=vertex_bytes,
                 index_array=index_array,
+                box_fill=_hull_fill(draw, geo),
             )
             seen[key] = stage
             result.vertices.append(stage)
@@ -868,6 +954,7 @@ def plan(draws: Optional[Sequence[Any]], state: Any = None, geometry: bool = Tru
             params_row=params_row,
             color_a_data=_u32(_lane(words, "color_a_data")),
             world_box=_world_box(draw),
+            box_fill=stage.box_fill,
             source_position=position,
             material_group=getattr(draw, "material_group", None),
         ))

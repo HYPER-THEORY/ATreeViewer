@@ -369,7 +369,9 @@ ARP_PARAMS = (
        "Sample a distance field volume built from the occupied cells of the scene, which "
        "is what occludes a surface from behind it where the depth buffer cannot see. "
        "The box the shaded point's own draw contributed is skipped, so the term "
-       "darkens contacts instead of the whole picture. The table "
+       "darkens contacts instead of the whole picture, and a box that is struck occludes "
+       "only in proportion to the share of its own hull its triangles spread over, so a "
+       "sparse cluster does not paint its bounding volume. The table "
        "holds 512 world boxes after duplicate rows are folded out, keeps the largest ones "
        "when a scene overflows it, and names the loss once in the notes lane."),
     _c("dfao.resolution", GROUP_DFAO, "Distance Field Resolution", 64, (32, 64, 128),
@@ -384,9 +386,12 @@ ARP_PARAMS = (
        "the field reads as solid and the march skips by identity, so the share of this "
        "distance the box's own extent eats decides how much is left to occlude with. A "
        "range under the asset's typical box size leaves the pass with little to report: "
-       "the cherry bake's median draw box is 0.33 scene radii, and its whole-canopy "
-       "frame reads 38.39 with the group off, 28.67 at range 0.03, 26.72 at 0.25 and "
-       "25.01 at the 0.5 default (700x700, DFAO the only live occlusion term)."),
+       "the cherry bake's median draw box is 0.33 scene radii, and its whole 700x700 "
+       "frame reads 107.43 with the group off, 103.82 at range 0.03, 103.14 at 0.25 and "
+       "102.52 at the 0.5 default (mean over every channel, DFAO the only live "
+       "occlusion term, TAA off). The sweep is gentle because a box now occludes in "
+       "proportion to how much of its own hull its triangles spread over, and a cherry "
+       "branch spreads over a tenth of its box."),
     _c("dfao.steps", GROUP_DFAO, "DFAO Steps", 6, (2, 4, 6, 8, 12, 16),
        "Rays cast per pixel into the field. Each ray marches by the distance field "
        "itself, so the step count is an upper bound rather than a fixed cost. A ray the "

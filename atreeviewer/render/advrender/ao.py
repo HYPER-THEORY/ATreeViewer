@@ -25,9 +25,17 @@ the same story is in arp_ao.wgsl's header):
   rule from the three lanes. ao.py publishes them onto the targets holder as
   ``ao_gtao_view``/``ao_dfao_view``/``ao_contact_view`` (best effort) and via
   the ``lane_views``/``lane_mask`` attributes below.
+* a box is what a draw reaches, not what it fills, so every row of the table also
+  carries a ``fill``: the fraction of its own volume the geometry spreads its surface
+  over. ``sources.py`` measures it off the triangles; a record without geometry
+  answers 1.0, a closed box. It travels in the unused pad lane of the row's low
+  corner, so the two vec4 slots per box and the whole ABI of the table are untouched.
 * ``dfao_field`` is ``rgba8unorm`` in 3D instead of ``r8unorm``: wgpu here
-  refuses to create an r8unorm texture with STORAGE_BINDING at all. Only the
-  ``.r`` lane is read, so the semantics are the pinned ones.
+  refuses to create an r8unorm texture with STORAGE_BINDING at all. Only the ``.r``
+  lane is read, so the semantics are the pinned ones. A box's hull fill does not ride
+  the volume: the volume keeps one saturated minimum over the union and forgets which
+  box made it, and the fill has to be read off the box that occluded, which is the one
+  ``cs_dfao_sample``'s ownership walk names. It travels in the table instead.
 * the DFAO boxes come from ``ctx.draws`` records through a defensive
   attribute chain (dev2's ``ArpDrawRecord`` is not merged yet); see
   ``_box_records``. That pass also lays out the ownership table the sample entry
@@ -144,13 +152,51 @@ def _as_f32_array(value, count: int) -> Optional[np.ndarray]:
     return arr
 
 
+def _record_fill(rec) -> float:
+    """One record's hull fraction, or 1.0 for a box the shader has to trust whole.
+
+    ``sources.py`` writes ``box_fill`` on a record whose geometry it could measure.
+    Everything else -- a bounds-only fixture, a stand-in row, a number that is not a
+    number -- reads back as a closed box, which keeps a table built from the shapes
+    the laws of this path are written against bit-identical to the one they measured.
+    """
+    raw = getattr(rec, "box_fill", None)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 1.0
+    if value != value:      # NaN: not an answer, so not a change of behaviour either
+        return 1.0
+    return min(max(value, 0.0), 1.0)
+
+
 def _box_records(draws) -> tuple[List[tuple], Dict[str, int], List[int]]:
-    """AABB pairs ``(min3, max3)`` from the draw set, a census, and the owners.
+    """AABB triples ``(min3, max3, fill)`` from the draw set, a census, the owners.
+
+    ``fill`` is the row's hull fraction: how much of the box its own geometry covers,
+    in ``[0, 1]``. It rides the third slot here and the pad lane of the box's low
+    corner on the device, and :func:`_ensure_field` is what puts it there. The sample
+    entry reads it back out of the same slot for the box its ownership walk named, so
+    unlike the volume's lanes it never has to be guessed from a union minimum. A record
+    that does not answer -- no such attribute, a non-number, a number out of range --
+    is a closed box, which is what every fixture on this path is and what the march
+    assumed before the value existed. Duplicated bounds keep the first row's answer;
+    the field takes the union minimum either way and two copies of one box with two
+    different densities is not a case the shipped draw set can make.
+
+    The fill is measured off triangles, so the attribute is only ever present on a
+    record that names geometry: a draw whose mesh is a brick, a branch, a spray of
+    petals. A 0.0 answer is real and means "this box is all air", which is the row
+    that stops painting its footprint on the ground.
 
     dev2's ``ArpDrawSet.records`` layout is not merged; every record shape that
     is plausibly shipped is tried here: an ``arp_aabb``/``world_bounds``/
     ``bounds``/``box_bounds`` attribute given as ((mn),(mx)), a flat six
     numbers, or a (3, 2) array. Records without any usable box are dropped.
+
+    The attribute chain for the box is the shipped one and the chain for the fill is
+    deliberately short: a record that predates the measurement is a closed box, not a
+    broken table.
 
     Two boxes with identical bounds are the same occluder: the field is a
     minimum over the union, so the second copy changes nothing and only spends a
@@ -223,15 +269,16 @@ def _box_records(draws) -> tuple[List[tuple], Dict[str, int], List[int]]:
             continue
         seen.add(key)
         edge = (hi - lo).astype(np.float64)
-        picked.append((len(picked), float(edge[0] * edge[1] * edge[2]), lo, hi, key))
+        picked.append((len(picked), float(edge[0] * edge[1] * edge[2]),
+                       lo, hi, key, _record_fill(rec)))
     if len(picked) > MAX_BOXES:
         picked = sorted(picked, key=lambda item: (-item[1], item[0]))[:MAX_BOXES]
         picked.sort(key=lambda item: item[0])
     boxes: List[tuple] = []
     slot: Dict[tuple, int] = {}
-    for _order, _volume, lo, hi, key in picked:
+    for _order, _volume, lo, hi, key, fill in picked:
         slot[key] = len(boxes)
-        boxes.append((lo, hi))
+        boxes.append((lo, hi, fill))
     owners = [slot.get(key, NO_BOX) if key is not None else NO_BOX
               for key in row_box]
     census = {
@@ -638,16 +685,19 @@ class AoStage:
 
         dev2's draw set may carry an explicit ``signature``; without one the
         box payload itself is the signature, so an identical scene never
-        rebuilds and any representation change (different boxes) does.
+        rebuilds and any representation change (different boxes, or the same boxes
+        measured against different geometry) does.
         """
         sig = getattr(ctx.draws, "signature", None)
         if sig is None:
             # FNV-1a over every box byte: truncating to a low word would let
             # boxes that share lo.x collide and freeze the field on moves.
             digest = 2166136261
-            for lo, hi in boxes:
+            for lo, hi, fill in boxes:
                 raw = np.ascontiguousarray(
-                    np.asarray(np.concatenate((lo, hi)), np.float32)).tobytes()
+                    np.asarray(np.concatenate(
+                        (lo, hi, np.array([fill], np.float32))),
+                        np.float32)).tobytes()
                 for byte in raw:
                     digest = ((digest ^ byte) * 16777619) & 0xFFFFFFFF
             sig = digest
@@ -668,8 +718,9 @@ class AoStage:
         table = np.zeros((span, 4), dtype=_FLOAT32)
         table[0, :3] = lo
         table[1, :3] = hi
-        for i, (blo, bhi) in enumerate(boxes):
+        for i, (blo, bhi, fill) in enumerate(boxes):
             table[2 + 2 * i, :3] = blo
+            table[2 + 2 * i, 3] = fill   # arp_ao_box_fill reads the pad lane
             table[3 + 2 * i, :3] = bhi
         data = table.tobytes()
         old = self._shared.get("field_texture")
