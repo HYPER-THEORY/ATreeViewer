@@ -1,0 +1,480 @@
+{
+  "schema": "atreeviewer-render-off-golden/1",
+  "recorded": "2026-12-28",
+  "provenance": {
+    "scene": "atreeviewer/render/_fake.py fake_scene() plus deterministic synthetic placements; no file under assets/ is opened by any cell",
+    "frame": {
+      "bytes": "sha256 over the C-contiguous (H, W, 4) uint8 readback of ViewerRenderer.read_pixels(), rendered 3 frames then read",
+      "width": 240,
+      "height": 180,
+      "format": "rgba8unorm (atreeviewer.render.renderer.OFFSCREEN_FORMAT)"
+    },
+    "written_by": "hand-transcribed from two independent out-of-repo recorder runs that agreed byte for byte; no test and no tool writes this file",
+    "guard": "tests/test_render_off_anchor.py"
+  },
+  "device": {
+    "adapter_type": "DiscreteGPU",
+    "backend": "Vulkan",
+    "description": "621.47",
+    "device": "NVIDIA GeForce RTX 4070 SUPER",
+    "device_features": [
+      "primitive-index"
+    ],
+    "msaa_samples": 4,
+    "requested_features": [
+      "primitive-index"
+    ],
+    "summary": "NVIDIA GeForce RTX 4070 SUPER (DiscreteGPU) via Vulkan",
+    "vendor": "NVIDIA",
+    "wgpu": "0.33.0"
+  },
+  "cells": {
+    "ship-reference": {
+      "sha256": "40dc09f6b4923c78cb4edda65a5be2fd07d718ab3ebb819e5bb93c551d100e38",
+      "size": [
+        240,
+        180
+      ],
+      "items": 2,
+      "draws": 3,
+      "alpha_zero": 0,
+      "rgb_zero": 0,
+      "texels": {
+        "bottom_left": [
+          67,
+          83,
+          99,
+          255
+        ],
+        "bottom_right": [
+          67,
+          83,
+          99,
+          255
+        ],
+        "centre": [
+          255,
+          127,
+          127,
+          255
+        ],
+        "quarter": [
+          100,
+          113,
+          126,
+          255
+        ],
+        "top_left": [
+          115,
+          127,
+          138,
+          255
+        ],
+        "top_right": [
+          114,
+          126,
+          137,
+          255
+        ]
+      }
+    },
+    "ship-background-off": {
+      "sha256": "1e55876af2a373005a6cc9ab87c0837c4656a17b86a0ac8b6681769b9f2fc91a",
+      "size": [
+        240,
+        180
+      ],
+      "items": 2,
+      "draws": 3,
+      "alpha_zero": 35693,
+      "rgb_zero": 35693,
+      "texels": {
+        "bottom_left": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "bottom_right": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "centre": [
+          255,
+          127,
+          127,
+          255
+        ],
+        "quarter": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "top_left": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "top_right": [
+          0,
+          0,
+          0,
+          0
+        ]
+      }
+    },
+    "ship-voxel-brick": {
+      "sha256": "e08e8bc6932e158931345902aa7900d06dd95364f34dd8236f4100ad733f388e",
+      "size": [
+        240,
+        180
+      ],
+      "items": 2,
+      "draws": 3,
+      "alpha_zero": 0,
+      "rgb_zero": 0,
+      "texels": {
+        "bottom_left": [
+          67,
+          83,
+          99,
+          255
+        ],
+        "bottom_right": [
+          67,
+          83,
+          99,
+          255
+        ],
+        "centre": [
+          255,
+          127,
+          127,
+          255
+        ],
+        "quarter": [
+          100,
+          113,
+          126,
+          255
+        ],
+        "top_left": [
+          115,
+          127,
+          138,
+          255
+        ],
+        "top_right": [
+          114,
+          126,
+          137,
+          255
+        ]
+      }
+    },
+    "ship-materials-unbound": {
+      "sha256": "bc14fcbb7ca9826fb4b6fa648f4d6557e27e30ad6ce31a99f06536a7a37a0e40",
+      "size": [
+        240,
+        180
+      ],
+      "items": 2,
+      "draws": 0,
+      "alpha_zero": 0,
+      "rgb_zero": 0,
+      "texels": {
+        "bottom_left": [
+          67,
+          83,
+          99,
+          255
+        ],
+        "bottom_right": [
+          67,
+          83,
+          99,
+          255
+        ],
+        "centre": [
+          84,
+          99,
+          113,
+          255
+        ],
+        "quarter": [
+          100,
+          113,
+          126,
+          255
+        ],
+        "top_left": [
+          115,
+          127,
+          138,
+          255
+        ],
+        "top_right": [
+          114,
+          126,
+          137,
+          255
+        ]
+      }
+    },
+    "ship-leaves-146": {
+      "sha256": "6eb75d1cb1c8701b5dcbaf82a581958dbc07bec23d7ba9c18ed7c823d36205a6",
+      "size": [
+        240,
+        180
+      ],
+      "items": 146,
+      "draws": 146,
+      "alpha_zero": 0,
+      "rgb_zero": 0,
+      "texels": {
+        "bottom_left": [
+          67,
+          83,
+          99,
+          255
+        ],
+        "bottom_right": [
+          67,
+          83,
+          99,
+          255
+        ],
+        "centre": [
+          255,
+          127,
+          127,
+          255
+        ],
+        "quarter": [
+          100,
+          113,
+          126,
+          255
+        ],
+        "top_left": [
+          115,
+          127,
+          138,
+          255
+        ],
+        "top_right": [
+          114,
+          126,
+          137,
+          255
+        ]
+      }
+    },
+    "ship-draw-all": {
+      "sha256": "f166c931794dca566cc29ba9ec0a13bf28e306cd5be1d8569caddd774afd9405",
+      "size": [
+        240,
+        180
+      ],
+      "items": 292,
+      "draws": 438,
+      "alpha_zero": 0,
+      "rgb_zero": 0,
+      "texels": {
+        "bottom_left": [
+          67,
+          83,
+          99,
+          255
+        ],
+        "bottom_right": [
+          67,
+          83,
+          99,
+          255
+        ],
+        "centre": [
+          159,
+          150,
+          249,
+          255
+        ],
+        "quarter": [
+          100,
+          113,
+          126,
+          255
+        ],
+        "top_left": [
+          115,
+          127,
+          138,
+          255
+        ],
+        "top_right": [
+          114,
+          126,
+          137,
+          255
+        ]
+      }
+    },
+    "ship-draw-all-brick": {
+      "sha256": "1d641b031ba90aa9070b1e0c3f44c2e26f790a5019ad11540314568d417a56ec",
+      "size": [
+        240,
+        180
+      ],
+      "items": 292,
+      "draws": 438,
+      "alpha_zero": 0,
+      "rgb_zero": 0,
+      "texels": {
+        "bottom_left": [
+          67,
+          83,
+          99,
+          255
+        ],
+        "bottom_right": [
+          67,
+          83,
+          99,
+          255
+        ],
+        "centre": [
+          159,
+          150,
+          249,
+          255
+        ],
+        "quarter": [
+          100,
+          113,
+          126,
+          255
+        ],
+        "top_left": [
+          115,
+          127,
+          138,
+          255
+        ],
+        "top_right": [
+          114,
+          126,
+          137,
+          255
+        ]
+      }
+    },
+    "ship-compute-backend": {
+      "sha256": "e6e7926a3f96dc0f7b19fb57cb7b572e29851d2c812b4903409282e31f920429",
+      "size": [
+        240,
+        180
+      ],
+      "items": 2,
+      "draws": 3,
+      "alpha_zero": 0,
+      "rgb_zero": 0,
+      "texels": {
+        "bottom_left": [
+          67,
+          83,
+          99,
+          255
+        ],
+        "bottom_right": [
+          67,
+          83,
+          99,
+          255
+        ],
+        "centre": [
+          255,
+          127,
+          127,
+          255
+        ],
+        "quarter": [
+          100,
+          113,
+          126,
+          255
+        ],
+        "top_left": [
+          115,
+          127,
+          138,
+          255
+        ],
+        "top_right": [
+          114,
+          126,
+          137,
+          255
+        ]
+      }
+    },
+    "ship-selection-highlight": {
+      "sha256": "56e54d2e99c49a144ebe2a8db94a897e5e80068e6148719cc65167167d0a7068",
+      "size": [
+        240,
+        180
+      ],
+      "items": 2,
+      "draws": 3,
+      "alpha_zero": 35693,
+      "rgb_zero": 35693,
+      "texels": {
+        "bottom_left": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "bottom_right": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "centre": [
+          64,
+          203,
+          152,
+          255
+        ],
+        "quarter": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "top_left": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "top_right": [
+          0,
+          0,
+          0,
+          0
+        ]
+      }
+    }
+  },
+  "uniform": {
+    "sha256": "add0ba40e9b5e5a3f3707627b468a024d68ddda9eac2755718a9c8e30ec25585",
+    "hex": "0000803f000000000000000000000000000000000000803f000000000000000000000000000000000000803f000000000000000000000000000000000000803f0000803f000000000000000000000000000000000000803f000000000000000000000000000000000000803f000000000000000000000000000000000000803f0000003f0000c0bf0000404000000000bcb0ee3ee38a3e3f3fd6f43e0000000085eb513f85eb513f14ae473f00000000295c8f3e295c8f3e9a99993e00000000000000000000000000000000000000000000003f000000000000000000000000",
+    "lanes": 56,
+    "bytes": 224
+  }
+}
