@@ -581,11 +581,19 @@ png。行 `4.3` 依赖的就是同一对，外加
 
 `stats` 还带着几何缓存区块，需求 4.2 的断言就来自这些字段：`geometry_uploads`、
 `geometry_cache_hits`、`geometry_cache_stale`、`geometry_evictions`、
-`geometry_evicted_bytes`、`geometry_cache_entries`、`geometry_live_bytes` 与
-`geometry_max_bytes`。`geometry_max_bytes` 是当前生效的字节上限（默认 1 GiB，用
+`geometry_evicted_bytes`、`geometry_cache_entries`、`geometry_live_bytes`、
+`geometry_buffer_sets`、`geometry_buffer_shares` 与 `geometry_max_bytes`。`geometry_max_bytes` 是当前生效的字节上限（默认 1 GiB，用
 `ATREEVIEWER_GPU_CACHE_BYTES` 修改，`-1` 表示无界），第一帧之前为 `null` -- 缓存
 对象要等渲染器第一次上传时才创建，而契约 9.5 禁止在什么都没测到的地方放一个好看
 的零。
+`geometry_live_bytes` 从 `1325399` 起数的是**设备缓冲集**，不是条目。顶点缓冲存的是
+*局部*坐标、实例变换只是每次绘制的 uniform，所以 tier D 的 146 个叶子摆放要的是同一批
+字节的 146 份拷贝；共享之后 `geometry_buffer_sets` 记真正 `create_buffer` 出来的套数，
+`geometry_buffer_shares` 记从邻居已有的字节上搭过来的那次摆放。同一动作在
+`Tree_Yoshino_Cherry_01_D.atree` 上实测 3 套 / 143 次共享、常驻 21956336 字节；我在
+`00baef6` 上跑同一棵树同一动作，逐条目记的是 834718572 字节，少 97.4%。
+`geometry_uploads` 两种口径下都是 146，因为它数摆放、不数分配，这两件事第一次有了各自
+的字段。
 同一区块还带着主机侧的打包流记忆（memo）计数：`geometry_payload_packs`、
 `geometry_payload_reuses`、`geometry_payload_stale`、`geometry_payload_evictions`、
 `geometry_payload_entries`、`geometry_payload_bytes` 与 `geometry_payload_max_bytes`。
@@ -2236,7 +2244,8 @@ RESOLVED，受阻表则是空的。`material <i> double_sided <on|off>` 如今�
   据全都来自缓存：三帧下来，计数器停在 `geometry_cache_hits` 16 对
   `geometry_uploads` 8、`geometry_cache_entries` 8、`geometry_evictions` 0，本次
   烘焙上存活 928000 字节（本页取数的那次 `--full` 运行，对同样的计数器打印
-  5504720）。换到 4 MiB 上限，同样形状的选中报告 `geometry_cache_hits` 0，每一帧
+  5504720）。这些存活字节是逐条目记的：`1325399` 之后同一动作按缓冲集记，8 个摆放里
+  只要有共享 payload 的，存活就不再等于 8 份字节，这一段属于改动之前。换到 4 MiB 上限，同样形状的选中报告 `geometry_cache_hits` 0，每一帧
   都要重新上传（本 worktree：三帧共 25 次上传、24 次逐出，每帧覆盖面 0.00163；单
   帧那一行读作 33 次上传、0 次命中、25 次逐出，存活 928000 字节、覆盖面
   0.05393；那次运行打印 48 次上传、43 次逐出、存活 3862784 字节）。同一上限下的

@@ -297,12 +297,27 @@ device.py
   get_device() -> (adapter, device, queue)   # cached process-wide
 
 geometry.py
+  class SharedBuffers:          # the device buffer trio ONE GeometryPayload got
+      vertex_buffer             # 上传 into; N placements of that payload draw it
+      index_buffer
+      voxel_buffer
+      byte_size                 # exact create_buffer bytes, not an estimate
+      holders                   # GpuGeometry objects drawing through it
+      cached                    # how many of those are still cache-resident
+      destroyed
+      def add_holder(self, in_cache: bool) -> int  # bytes the budget gained
+      def drop_cache(self) -> int     # bytes the budget lost, 0 unless last
+      def destroy(self) -> None       # legal only once holders reached 0
   class GeometryCache:
       def __init__(self, device)
       def upload(self, geo: Geometry, transform: np.ndarray,
                  unit: str = "voxel") -> GpuGeometry
       def key_for(geo: Geometry, transform: np.ndarray,
                   unit: str = "voxel") -> tuple   # static; the one key shape upload uses
+      def release(self, geo: Geometry,
+                  transform: Optional[np.ndarray] = None) -> None
+                                    # one placement, or the whole geometry when None
+      def stats(self) -> Dict[str, int]   # incl. "sets" and "shares"
       def clear(self) -> None
 
 renderer.py
@@ -8082,6 +8097,19 @@ work, so no load factor excuses it"。反向对照在 48 进程负载下重跑�
 目标格式切换上，后者正是 `_dispose_raster` 对计算后端取的同一立场（`set_target_format` 里
 两者相邻）。`OverlayBufferRetirementTest` 三个用例分别钉住"增长不销毁"、"反复增长一次都不
 销毁"、"显式 `dispose` 仍销毁一次且幂等"，全程用桩设备，不需要 GPU。
+
+**共享之后，退役有两条不同的路，只有一条能碰设备。** `1325399` 把设备缓冲从条目挪到了
+`SharedBuffers` 上：一个 payload 一套缓冲，同 payload 的其余摆放只是复用。于是
+`GeometryCache` 里"让一个条目离开缓存"和"释放一块设备内存"不再是同一件事，代码把它们
+拆成两个方法，规则是硬的。`_detach(entry)` 把条目从 `_entries` 与预算里摘掉，`drop_cache()`
+让 `cached` 减一，**它从不调 `destroy()`**，因为同一套缓冲可能还被别的条目甚至别的
+`_detach` 之前上传的绘制列表点名；`_retire(entry)` 是唯一的销毁入口，且只在
+`holders` 归零时才走到设备。预算这边 `live_bytes` 数 `cached` 而不数 `holders`：
+最后一个缓存内条目离开，这笔字节就从上限里出去，哪怕一个已退役的条目还在画它。这条
+不对称不是省事，是上一段那条规矩换了个方向 -- 预算要_bound 缓存自己能收回的内存_，
+不能_bound 到只有绘制列表放人才还得掉的字节上，否则 `_evict` 会以为自己在还内存而
+实际什么都没还。`payload.buffers` 是**弱**引用，强引用会让主机侧的 memo 把设备分配钉住，
+逐出这条 `GPUValidationError: Not enough memory left` 的救济路径就此失效。
 
 **`get_device(required_features=...)` 把要求丢在门口。** `explicit` 那个判定只看
 `backend`、`power_preference` 与环境变量，不看 `required_features`，所以一个只带特性要求的
