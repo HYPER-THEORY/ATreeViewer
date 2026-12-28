@@ -836,6 +836,21 @@ facade 命令进控制器；成功之后 `mark_dirty()`，失败时把控制器�
 面板自己不存值，也不写 `QSettings`（`tests/test_advrender_panel.py` 的
 `test_no_arp_parameter_is_written_to_the_store` 逐键检查存储）。
 
+面板上最常出现的"没生效"不是缺陷，而是行与行的从属：`params.ARP_GATES` 记下每一行等的是哪个开关
+（49 个键里 48 个有上游，只有 `enable` 自己不等别人），`params.gate_reason` 把这张图写成一句人话，
+`AdvancedRenderTab._refresh_gates` 在每次回读之后把当前状态下动不了的行标出来——名字列变暗、每个控件的
+tooltip 用那句话起头、点一下名字列就经 `focus_gate` 滚到并聚焦那个父键，行的下面再给一行整板汇总。
+按出货默认（`enable` 打开、地面关掉）标出来的有十行：`ground.color`、`ground.size`、`ground.offset`、
+`ground.shadow`、`ground.ao`、`shadow.blocker`、`shadow.vsm_min_variance`、`shadow.vsm_max_variance`、
+`shadow.vsm_blur`、`smaa.threshold`。最后一行是反向的——SMAA 只在 TAA 关掉时才被编码，所以它在默认状态
+里就是暗的。
+
+标出来而不是禁掉，是那条规矩的另一半：一个灰到点不动、原因又藏在点不动的东西后面的控件，比一个还活着、
+说自己等什么开关的控件更糟。行保持可编辑，于是一整套状态可以在父开关打开之前先排好，会话两边都照收；
+标记每次都由表重算，翻一个父键它的子行就一起亮回来。`tests/test_advrender_panel.py` 用 AST 扫这个文件，
+钉住它一次 `setEnabled` 都没有调用；`tests/test_advrender_params.py` 的 `GateTableTest` 钉住这张图本身，
+包括每个被引用的键都真实存在、每个 mode 门写的取值都在该键的候选里。
+
 四处报告回答四个不同的问题：
 
 | 位置 | 回答 | 关键字段 |

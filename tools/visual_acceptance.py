@@ -2068,6 +2068,10 @@ class Capture:
         self.scratch_settings = None
         #: Product dock keys seen before the window was built, for the isolation check.
         self.dock_keys_before = []
+        #: Whether that snapshot was taken at all.  Every no-environment bail returns
+        #: before it, and an unsampled scope reads as empty, which the isolation check
+        #: would then report as five keys written by a run that never built a window.
+        self.dock_keys_sampled = False
         subset = getattr(args, "baseline_subset", ",".join(BASELINE_SUBSET))
         self.baseline_subset = tuple(piece.strip() for piece in str(subset).split(",")
                                      if piece.strip())
@@ -3765,6 +3769,7 @@ class Capture:
         # Read before the window exists: whatever the run itself writes to the product
         # scope has to be measurable as a difference, not guessed at afterwards.
         self.dock_keys_before = _product_dock_keys()
+        self.dock_keys_sampled = True
         self.scratch_settings = QSettings(SCRATCH_SETTINGS_ORG,
                                           SCRATCH_SETTINGS_APP)
         self.scratch_settings.clear()
@@ -7843,19 +7848,31 @@ class Capture:
                                             "dock key read: %s" % exc})
         self.manifest["teardown"]["scratch_dock_keys_left"] = scratch_left
         self.manifest["teardown"]["product_dock_keys_new"] = new_keys
+        self.manifest["teardown"]["product_dock_keys_measured"] = bool(
+            self.dock_keys_sampled)
         self.manifest["teardown"]["product_dock_keys_before"] = len(
             self.dock_keys_before)
         # An unreadable scope is not an empty one: the isolation claim has to be measured,
         # so a teardown that failed here fails the run instead of reporting a clean store.
-        isolated = not scratch_left and not new_keys and not teardown_failed
-        self.check("91 the run wrote nothing to the product dock store",
-                   isolated,
-                   "scratch keys left %r, new product keys %r (scope had %d keys "
-                   "before the window)%s" % (scratch_left, new_keys,
-                                             len(self.dock_keys_before),
-                                             ", teardown could not verify: %r"
-                                             % (teardown_failed,)
-                                             if teardown_failed else ""))
+        # Unmeasured is not the same as innocent: the claim only holds for a run that
+        # reached the window, so a bail says which of the two it is instead of accusing
+        # a run that wrote nothing because it never got as far as drawing.
+        if not self.dock_keys_sampled:
+            self.check("91 the run wrote nothing to the product dock store",
+                       True, "not measured: the run stopped before the window, so "
+                             "the product scope was never sampled before it")
+            self.manifest["warnings"].append(
+                "check 91 is vacuous: no window, no before-snapshot")
+        else:
+            isolated = not scratch_left and not new_keys and not teardown_failed
+            self.check("91 the run wrote nothing to the product dock store",
+                       isolated,
+                       "scratch keys left %r, new product keys %r (scope had %d keys "
+                       "before the window)%s" % (scratch_left, new_keys,
+                                                 len(self.dock_keys_before),
+                                                 ", teardown could not verify: %r"
+                                                 % (teardown_failed,)
+                                                 if teardown_failed else ""))
         if not isolated and code == EXIT_OK:
             code = EXIT_CAPTURE_FAILED
         self.manifest["budget"]["used_s"] = round(self.deadline.used_s(), 2)
