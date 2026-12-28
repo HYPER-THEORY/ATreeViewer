@@ -950,7 +950,7 @@ tier D 樱桃在 700x700 上动 17.6% 的纹素，只把剪切归零仍剩 4.9%�
 | `dfao.power` | float | 1.0 | 0.25..4.0，步长 0.05 |
 | `taa.enable` | bool | true | true \| false |
 | `taa.history` | float | 0.85 | 0.0..0.98，步长 0.01 |
-| `taa.clamp` | float | 0.35 | 0.0..2.0，步长 0.05 |
+| `taa.clamp` | float | 0.35 | 0.05..2.0，步长 0.05 |
 | `taa.jitter` | float | 1.0 | 0.0..2.0，步长 0.05 |
 | `smaa.threshold` | float | 0.08 | 0.0..1.0，步长 0.005 |
 | `tone.exposure` | float | 1.0 | 0.0..8.0，步长 0.05 |
