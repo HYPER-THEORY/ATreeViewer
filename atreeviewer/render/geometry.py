@@ -1686,12 +1686,21 @@ class GeometryCache:
         indices = payload.indices
         records = payload.records
         label = getattr(geo, "representation_index", -1)
+        # COPY_SRC on the vertex and index pair because ARP merges these two streams into the
+        # one attribute buffer and the one index buffer its visibility raster binds, and it
+        # prefers a device copy for that: ``advrender/sources.py::_copyable`` tests exactly this
+        # bit and ``_stage`` issues ``copy_buffer_to_buffer`` when a source carries it. Without
+        # it every payload of a build is re-packed on the host by ``build_vertex_block`` and
+        # uploaded a second time, which is what that stage's ``cpu_staged`` count and its
+        # fallback note report. Nothing here pays for the bit: a vertex or index buffer has no
+        # attachment format to preserve and no compression path to block, unlike ARP's depth
+        # target (``advrender/context.py::_USAGE_DEPTH``), where the same flag was declined.
         vertex_buffer = None
         if block.shape[0]:
             vertex_buffer = device.create_buffer(
                 label="atree-verts-%s" % label,
                 size=max(4, int(block.nbytes)),
-                usage=wgpu_buffer_usage("VERTEX", "COPY_DST"),
+                usage=wgpu_buffer_usage("VERTEX", "COPY_DST", "COPY_SRC"),
             )
             device.queue.write_buffer(vertex_buffer, 0, block.tobytes())
 
@@ -1700,7 +1709,7 @@ class GeometryCache:
             index_buffer = device.create_buffer(
                 label="atree-index-%s" % label,
                 size=max(4, int(indices.nbytes)),
-                usage=wgpu_buffer_usage("INDEX", "COPY_DST"),
+                usage=wgpu_buffer_usage("INDEX", "COPY_DST", "COPY_SRC"),
             )
             device.queue.write_buffer(index_buffer, 0, indices.tobytes())
 
