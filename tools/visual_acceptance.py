@@ -1698,6 +1698,439 @@ def transparent_hole_defects(frames: dict, names,
     return defects
 
 
+# ---------------------------------------------------------------------------
+# the subject colour lane (advisory)
+# ---------------------------------------------------------------------------
+
+#: Why this lane exists.  A sitting of the full harness ended green -- exit 0, every gate string
+#: it prints intact -- over an ARP-on frame whose material colour had never reached the output.
+#: Opened by eye, the tree was a near-black neutral blob; measured with PIL at the same camera the
+#: off frame read centre ``[45, 185, 205]`` and the on frame ``[20, 14, 8]``, and the on frame's
+#: whole-frame ``max R`` equalled its ``max B``, which is the arithmetic statement that *no texel
+#: anywhere had red exceeding blue*: the albedo was simply absent, so everything collapsed onto a
+#: neutral dark grey.  Nothing in this file could see that.  The ARP picture check asks whether the
+#: on frame *differs* from the off frame, and a difference that catastrophic clears it on its face
+#: (the sitting reported ``mean_abs 6.035`` with 5.450 per cent of pixels displaced); the pixel
+#: archive compares against PNGs recorded with the defect already inside them.  Both are "did it
+#: change" questions.  Neither is "is this a picture of a coloured thing", and that second question
+#: is the one a person opening the PNG always asks.  This lane asks it, per frame, off the file.
+#:
+#: ADVISORY BY DESIGN -- IT IS NOT AN UNFINISHED GATE.  The colour defect the lane was written
+#: against is still open, so a ``check`` row here would leave the acceptance suite permanently red
+#: and teach everyone to skim past the lane, which is the death this file warns about everywhere
+#: else; and a gate nobody can turn off is not something an owner can promote calmly either.  So
+#: the lane writes no check, touches no exit code, adds no shot, and records nothing in
+#: ``manifest["errors"]``: it measures, prints a verdict per frame, and stores the numbers.
+#: Promotion to a hard gate is one deliberate edit in :meth:`Capture.chroma_lane` -- add
+#: ``self.check("14 ...", not block["flagged"], ..., drift=True)`` over the flagged count once the
+#: defect is fixed and the ceiling has been re-read against the numbers the lane now prints.  The
+#: vocabulary, the fields and the thresholds below are what that step would quote, which is why
+#: they are module constants and named tokens rather than inline literals.
+#:
+#: What the lane does NOT do: it does not re-record, read, or write
+#: ``tools/pixel_baseline``, and it does not claim a frame is *correct*.  A neutral subject that
+#: is still lit is reported as ``NEUTRAL_SUBJECT`` and not flagged, because a grey menu panel reads
+#: that way and a lane that cries on every panel grab gets ignored; a frame whose mask cannot
+#: separate a subject from its background gets its mask share printed instead of a colour verdict,
+#: because a colour claim made on such a mask is not evidence.
+
+#: Pixels a frame may hold before the subject mask starts striding.  The exact whole-frame
+#: quantities -- channel maxima, alpha share, distinct colour counts -- are taken off every texel
+#: of every frame; only the mask and the subject distribution run on the grid, because the grid is
+#: what keeps a 2240x1400 window grab at milliseconds.  260 000 samples is a 510x510 lattice, which
+#: is 8.3 per cent of that grab and 214x the 320x240 ARP frame, so no frame this tool shoots is
+#: strided below a few hundred thousand samples.
+CHROMA_SAMPLE_CAP = 260000
+
+#: The subject mask, derived from the frame's own background rather than from any sky colour: the
+#: outer ``1 / CHROMA_BORDER_DIV`` ring is quantised to ``CHROMA_BUCKET_QUANT``-level buckets, the
+#: ``CHROMA_PALETTE_SIZE`` most common buckets become the background palette (each represented by
+#: the mean colour of its own bucket), and a texel is subject when it is further than
+#: ``CHROMA_MASK_TOLERANCE`` from every reference, per channel.  A gradient sky is a line through
+#: colour space, so a couple of dozen bucket means cover it; a tree, a panel, or a HUD does not.
+#: ``mask_palette_cover`` is reported next to the share so a reader can see how much of the ring
+#: the palette actually explained -- a low cover means the border was not background after all.
+CHROMA_BORDER_DIV = 50
+CHROMA_PALETTE_SIZE = 24
+CHROMA_MASK_TOLERANCE = 26
+CHROMA_BUCKET_QUANT = 16
+
+#: A texel whose brightest and darkest channel differ by at most this is *achromatic*.  Two, not
+#: zero: a dithered grey wobbles by one, and a texel that wobbles by one is still no colour.
+CHROMA_SATURATION_EPSILON = 2
+
+#: The value an alpha 0 texel is flattened over before anything is measured.  A chat image viewer
+#: composites alpha over *white*, so an unwritten frame displays as a bright one and a luminance
+#: lane run on the raw channels would call it lit.  Mid grey is the one value that flatters neither
+#: direction, and both raw shares are reported beside the numbers so the flattening is never
+#: mistaken for the picture.
+CHROMA_FLATTEN_GREY = 128
+
+#: The quantisation the distinct-colour counts are taken at: exact 24-bit colours, and 5-bit
+#: buckets (8 levels per channel, 512 possible).  A banding or quantisation collapse can keep its
+#: exact-colour count while emptying its buckets, and the reverse, so both are recorded and the
+#: verdict reads the subject's bucket count.
+CHROMA_PALETTE_QUANT = 32
+
+#: A subject is *neutral* -- the lost-albedo signature -- when its median chroma is at or under
+#: ``CHROMA_NEUTRAL_MEDIAN`` and at least this share of its texels is achromatic.  Both halves
+#: matter: the median alone reads a frame whose subject is mostly grey edging, the share alone
+#: reads a frame with a few dead texels.
+CHROMA_NEUTRAL_MEDIAN = 24.0
+CHROMA_NEUTRAL_ACHROMATIC_SHARE = 0.10
+
+#: A subject is *dark* when its median luminance falls under the floor or this share of it does.
+#: The floor is the same separation the ARP pair reports as ``lit`` in spirit (a texel a person can
+#: see), and the two-way test is what keeps a frame that is half shadow from reading as a failure.
+CHROMA_LUMINANCE_FLOOR = 40.0
+CHROMA_DARK_MEDIAN_LUMINANCE = 40.0
+CHROMA_DARK_BELOW_SHARE = 0.60
+
+#: A subject with no more distinct 5-bit buckets than this has lost its palette even when it is
+#: neither neutral nor dark -- the shape a quantisation or banding collapse leaves behind.
+CHROMA_PALETTE_FLOOR = 32
+
+#: A frame whose raw RGB channels are this share pure black is called ``BLACK_FRAME`` before the
+#: mask is even consulted.  A fully unwritten readback target is ``(0, 0, 0, 0)`` everywhere, which
+#: leaves the border ring nothing to be background *against*, so the mask reads empty and the frame
+#: would otherwise be filed under "nothing separable was drawn" rather than under the hole it is.
+#: No frame of a healthy sitting comes near it: the 79 frames of the 2026-12-28 bake top out at
+#: 0.049 pure black, and that is the window furniture, not a canvas.
+CHROMA_BLACK_FRAME_SHARE = 0.90
+
+#: The two mask sanity bounds.  Below ``CHROMA_MASK_MIN_SHARE`` the frame holds nothing the mask
+#: can call a subject (a sky-only grab, a grab of a tab whose surface the widget grab cannot see);
+#: at or above ``CHROMA_MASK_MAX_SHARE`` the mask has swallowed the frame (a whole window, where
+#: every panel legitimately differs from the border).  Both print the share they got.
+CHROMA_MASK_MIN_SHARE = 0.005
+CHROMA_MASK_MAX_SHARE = 0.60
+
+#: The verdict vocabulary, in the order the rules below consult it.  Stable ASCII tokens: they are
+#: printed per frame, stored per frame, and quoted, so renaming one is a breaking change to the
+#: record rather than a refactor.
+#:
+#: * ``OK`` -- graded, coloured, lit.
+#: * ``BLACK_FRAME`` -- the raw channels are almost everywhere (0, 0, 0): nothing was painted, which
+#:   is a different hole from a picture that lost its colour, and it is graded before the mask.
+#: * ``CHROMA_COLLAPSE`` -- neutral AND dark: the albedo never arrived.  This is the token the
+#:   2026-12-28 defect reads.
+#: * ``DARK_COLLAPSE`` -- dark but still coloured: a lighting or exposure loss, a genuinely
+#:   different failure from the one above, and deliberately not the same word.
+#: * ``NEUTRAL_SUBJECT`` -- colourless but lit: true of a grey panel, wrong of a material scene.
+#:   Reported, not flagged.
+#: * ``PALETTE_COLLAPSE`` -- lit and coloured, but almost no distinct colours in the subject.
+#: * ``MASK_SWAMP`` / ``NO_SUBJECT`` -- the mask could not separate a subject; the share is the
+#:   finding, and no colour claim is made.
+#: * ``UNMEASURED`` -- the file could not be read, or PIL/numpy is missing.  An unmeasured frame is
+#:   never allowed to read as a clean one.
+CHROMA_VERDICTS = ("OK", "BLACK_FRAME", "CHROMA_COLLAPSE", "DARK_COLLAPSE",
+                   "NEUTRAL_SUBJECT", "PALETTE_COLLAPSE", "MASK_SWAMP", "NO_SUBJECT",
+                   "UNMEASURED")
+
+#: The tokens the summary counts as flags -- the ones a reviewer is meant to stop on.  The two
+#: ungraded mask tokens and ``NEUTRAL_SUBJECT`` are deliberately absent: they are disclosures about
+#: a frame, not claims that a frame is broken.
+CHROMA_FLAGGED = ("BLACK_FRAME", "CHROMA_COLLAPSE", "DARK_COLLAPSE", "PALETTE_COLLAPSE")
+
+#: The tokens that are a disclosure about the frame rather than a claim about its colour: the
+#: mask could not find a subject, the picture was never painted, or there was no file to open.
+#: Named as a set so that a reader of the manifest can tell "clean" from "not looked at", which
+#: is the distinction the acceptance run lost on 2026-12-28.
+CHROMA_UNGRADED = ("MASK_SWAMP", "NO_SUBJECT", "UNMEASURED", "NEUTRAL_SUBJECT")
+
+
+def _chroma_background_mask(sample, np):
+    """``(subject_mask, palette_cover)`` for one sampled ``(H, W, 3)`` array, from its own border.
+
+    See :data:`CHROMA_BORDER_DIV` for the rule.  Returns the mask rather than a share because the
+    caller needs the subject's texels, not just their count.
+    """
+    height, width = int(sample.shape[0]), int(sample.shape[1])
+    band = max(1, min(height, width) // CHROMA_BORDER_DIV)
+    ring = np.concatenate([sample[:band].reshape(-1, 3), sample[-band:].reshape(-1, 3),
+                           sample[:, :band].reshape(-1, 3),
+                           sample[:, -band:].reshape(-1, 3)])
+    levels = 256 // CHROMA_BUCKET_QUANT
+    keys = (((ring[:, 0] // CHROMA_BUCKET_QUANT) * levels
+             + (ring[:, 1] // CHROMA_BUCKET_QUANT)) * levels
+            + (ring[:, 2] // CHROMA_BUCKET_QUANT))
+    order = np.argsort(keys, kind="stable")
+    ordered = keys[order]
+    starts = np.flatnonzero(np.concatenate(([True], ordered[1:] != ordered[:-1])))
+    ends = np.concatenate((starts[1:], [ordered.size]))
+    counts = ends - starts
+    ranked = np.argsort(-counts, kind="stable")[:CHROMA_PALETTE_SIZE]
+    cover = float(counts[ranked].sum()) / float(max(1, ordered.size))
+    refs = np.stack([ring[order[start:end]].mean(axis=0)
+                     for start, end in zip(starts[ranked], ends[ranked])])
+    distance = np.full((height, width), 1.0e9, dtype=np.float32)
+    for ref in refs:
+        distance = np.minimum(distance,
+                              np.abs(sample - ref[None, None, :]).max(axis=2))
+    return distance > CHROMA_MASK_TOLERANCE, round(cover, 4)
+
+
+def subject_stats(path: str) -> dict:
+    """Chroma and luminance of the *subject* of one PNG, with a verdict token attached.
+
+    PIL decodes the file (this tool has no business re-inventing a PNG reader, and the fourth
+    channel is the point of reading the exported frames at all), numpy does the arithmetic, and
+    every number is taken off the bytes on disk rather than off a widget that is no longer there.
+
+    The fields, in the three groups the lane reasons with:
+
+    * the frame: ``size``, ``pixels``, ``max_rgb``, ``min_rgb``, ``channel_spread``
+      (``max_R - max_B``, the signed quantity whose vanishing is the lost-albedo signature),
+      ``distinct_colours``, ``colour_buckets``, and the alpha disclosure -- ``alpha_zero_share``,
+      ``rgb_zero_share``, ``alpha_zero_and_rgb_zero_share`` -- because a texel no pass ever wrote
+      is invisible to every RGB lane until it is flattened over something;
+    * the mask: ``mask_share``, ``mask_palette_cover``, ``subject_pixels``, ``sampled``,
+      ``sample_stride``;
+    * the subject: ``chroma_median``, ``chroma_p95``, ``achromatic_share``, ``luminance_median``,
+      ``luminance_p05``, ``luminance_below_floor_share``, ``warm_share`` (subject texels with red
+      above blue), ``subject_distinct_colours``, ``subject_buckets``.
+
+    ``{"error": ...}`` for a file that cannot be read, like :func:`frame_measure` and
+    :func:`transparent_texels` do, and ``UNMEASURED`` as its verdict: a frame this lane could
+    not open is a finding, not a zero.
+    """
+    out = {"file": _fwd(path)}
+    try:
+        from PIL import Image
+    except Exception as exc:
+        out["error"] = "PIL is not importable, so no frame can be measured: %s" % type(exc).__name__
+        out["verdict"] = subject_verdict(out)
+        out["chroma_collapse"] = out["dark_collapse"] = None
+        return out
+    try:
+        import numpy as np
+    except Exception as exc:
+        out["error"] = "numpy is not importable, so no frame can be measured: %s" % type(exc).__name__
+        out["verdict"] = subject_verdict(out)
+        out["chroma_collapse"] = out["dark_collapse"] = None
+        return out
+    try:
+        with Image.open(path) as image:
+            rgba = image.convert("RGBA")
+        array = np.asarray(rgba, dtype=np.uint8).astype(np.int16)
+    except Exception as exc:
+        out["error"] = "unreadable image (%s: %s)" % (type(exc).__name__,
+                                                      _ascii(str(exc))[:60])
+        out["verdict"] = subject_verdict(out)
+        out["chroma_collapse"] = out["dark_collapse"] = None
+        return out
+    if array.ndim != 3 or array.shape[2] != 4 or not array.shape[0] or not array.shape[1]:
+        out["error"] = "decoded to shape %r, which is not a picture" % (list(array.shape),)
+        out["verdict"] = subject_verdict(out)
+        out["chroma_collapse"] = out["dark_collapse"] = None
+        return out
+    height, width = int(array.shape[0]), int(array.shape[1])
+    alpha = array[:, :, 3]
+    rgb = array[:, :, :3]
+    brightest = rgb.max(axis=2)
+    out["size"] = [width, height]
+    out["pixels"] = width * height
+    out["alpha_zero_share"] = round(float((alpha == 0).mean()), 6)
+    out["rgb_zero_share"] = round(float((brightest == 0).mean()), 6)
+    out["alpha_zero_and_rgb_zero_share"] = round(float(((alpha == 0) & (brightest == 0)).mean()), 6)
+    flat = np.rint(rgb.astype(np.float32) * (alpha.astype(np.float32) / 255.0)[:, :, None]
+                   + float(CHROMA_FLATTEN_GREY) * (1.0 - (alpha.astype(np.float32) / 255.0)[:, :, None])
+                   ).astype(np.int16)
+    red = flat[:, :, 0].astype(np.int32)
+    green = flat[:, :, 1].astype(np.int32)
+    blue = flat[:, :, 2].astype(np.int32)
+    out["max_rgb"] = [int(red.max()), int(green.max()), int(blue.max())]
+    out["min_rgb"] = [int(red.min()), int(green.min()), int(blue.min())]
+    out["channel_spread"] = int(out["max_rgb"][0] - out["max_rgb"][2])
+    out["distinct_colours"] = int(np.unique((red << 16) | (green << 8) | blue).size)
+    levels = 256 // CHROMA_PALETTE_QUANT
+    out["colour_buckets"] = int(np.unique(((red // CHROMA_PALETTE_QUANT) * levels
+                                           + (green // CHROMA_PALETTE_QUANT)) * levels
+                                          + (blue // CHROMA_PALETTE_QUANT)).size)
+    stride = 1
+    while (((width + stride - 1) // stride) * ((height + stride - 1) // stride)
+           > CHROMA_SAMPLE_CAP):
+        stride += 1
+    sample = flat[::stride, ::stride]
+    out["sample_stride"] = int(stride)
+    out["sampled"] = int(sample.shape[0] * sample.shape[1])
+    mask, cover = _chroma_background_mask(sample, np)
+    out["mask_share"] = round(float(mask.mean()), 5)
+    out["mask_palette_cover"] = cover
+    subject = sample[mask]
+    out["subject_pixels"] = int(mask.sum())
+    if subject.shape[0]:
+        chroma = subject.max(axis=1) - subject.min(axis=1)
+        luma = (0.2126 * subject[:, 0] + 0.7152 * subject[:, 1] + 0.0722 * subject[:, 2])
+        out["chroma_median"] = round(float(np.median(chroma)), 2)
+        out["chroma_p95"] = round(float(np.percentile(chroma, 95)), 2)
+        out["achromatic_share"] = round(float((chroma <= CHROMA_SATURATION_EPSILON).mean()), 5)
+        out["luminance_median"] = round(float(np.median(luma)), 2)
+        out["luminance_p05"] = round(float(np.percentile(luma, 5)), 2)
+        out["luminance_below_floor_share"] = round(float((luma < CHROMA_LUMINANCE_FLOOR).mean()), 5)
+        out["warm_share"] = round(float((subject[:, 0] > subject[:, 2]
+                                         + CHROMA_SATURATION_EPSILON).mean()), 5)
+        s_red = subject[:, 0].astype(np.int32)
+        s_green = subject[:, 1].astype(np.int32)
+        s_blue = subject[:, 2].astype(np.int32)
+        out["subject_distinct_colours"] = int(np.unique((s_red << 16) | (s_green << 8)
+                                                        | s_blue).size)
+        out["subject_buckets"] = int(np.unique(((s_red // CHROMA_PALETTE_QUANT) * levels
+                                                + (s_green // CHROMA_PALETTE_QUANT)) * levels
+                                               + (s_blue // CHROMA_PALETTE_QUANT)).size)
+    else:
+        out.update({"chroma_median": 0.0, "chroma_p95": 0.0, "achromatic_share": 0.0,
+                    "luminance_median": 0.0, "luminance_p05": 0.0,
+                    "luminance_below_floor_share": 0.0, "warm_share": 0.0,
+                    "subject_distinct_colours": 0, "subject_buckets": 0})
+    out["verdict"] = subject_verdict(out)
+    # The two detector halves, recorded beside the verdict so a reader can see *which* claim the
+    # token made.  ``None`` rather than ``False`` for a frame the mask could not grade: a detector
+    # that never ran has not answered the question, and a stored False would read as "checked, and
+    # the subject has colour in it" to whoever compares this run with the next one.
+    if out["verdict"] in ("UNMEASURED", "BLACK_FRAME", "MASK_SWAMP", "NO_SUBJECT"):
+        out["chroma_collapse"] = None
+        out["dark_collapse"] = None
+    else:
+        out["chroma_collapse"], out["dark_collapse"] = subject_flags(out)
+    return out
+
+
+def subject_flags(stats: dict) -> tuple:
+    """``(colourless, dark)`` -- the two independent failures a verdict is built from.
+
+    Kept apart from :func:`subject_verdict` because they are the answer to two different questions,
+    and a reader of the record needs both: "did the material albedo reach the output" and "was the
+    subject lit".  A frame can fail either alone -- the 2026-12-28 defect failed both, which is what
+    made it read as a neutral dark grey rather than as a shadow -- and a single token that merged
+    them would tell a reviewer to go look at the wrong stage.
+    """
+    colourless = (float(stats.get("chroma_median") or 0.0) <= CHROMA_NEUTRAL_MEDIAN
+                  and float(stats.get("achromatic_share") or 0.0)
+                  >= CHROMA_NEUTRAL_ACHROMATIC_SHARE)
+    dark = (float(stats.get("luminance_median") or 0.0) < CHROMA_DARK_MEDIAN_LUMINANCE
+            or float(stats.get("luminance_below_floor_share") or 0.0) >= CHROMA_DARK_BELOW_SHARE)
+    return bool(colourless), bool(dark)
+
+
+def subject_verdict(stats: dict) -> str:
+    """One stable ASCII token from :data:`CHROMA_VERDICTS` for one measurement.
+
+    Kept apart from :func:`subject_stats` so a caller can re-grade a stored record -- including a
+    record from an older run read back out of a manifest -- without a picture to reopen, and so the
+    precedence below has one place to live.
+
+    The order is the finding: a mask that cannot separate a subject says more about the frame than
+    any colour number can, so it answers first.  Then neutral and dark are combined rather than
+    listed, because the two are genuinely different failures -- a frame whose albedo never arrived
+    and a frame that was lit badly are fixed by different people -- and a single token has to say
+    which one a reader is looking at.
+    """
+    if not isinstance(stats, dict) or stats.get("error"):
+        return "UNMEASURED"
+    if float(stats.get("rgb_zero_share") or 0.0) >= CHROMA_BLACK_FRAME_SHARE:
+        return "BLACK_FRAME"
+    share = float(stats.get("mask_share") or 0.0)
+    if share >= CHROMA_MASK_MAX_SHARE:
+        return "MASK_SWAMP"
+    if share < CHROMA_MASK_MIN_SHARE:
+        return "NO_SUBJECT"
+    neutral, dark = subject_flags(stats)
+    if neutral and dark:
+        return "CHROMA_COLLAPSE"
+    if neutral:
+        return "NEUTRAL_SUBJECT"
+    if dark:
+        return "DARK_COLLAPSE"
+    if int(stats.get("subject_buckets") or 0) <= CHROMA_PALETTE_FLOOR:
+        return "PALETTE_COLLAPSE"
+    return "OK"
+
+
+def chroma_line(label: str, stats: dict) -> str:
+    """One ASCII console line: the verdict, then the numbers behind it.
+
+    The verdict comes first and padded to the widest token, because the line is what a person
+    scanning a 70-frame table reads, and a number that has to be hunted for at the end of a long
+    detail is a number that gets missed -- which is the whole reason this lane exists.
+    """
+    text = _ascii(label)[:36]
+    if not isinstance(stats, dict) or stats.get("error"):
+        return "chroma %-36s %-15s %s" % (
+            text, "UNMEASURED",
+            _ascii(str((stats or {}).get("error") or "no reading"))[:70])
+    share = float(stats.get("mask_share") or 0.0)
+    verdict = str(stats.get("verdict") or subject_verdict(stats))
+    tail = ""
+    if verdict == "MASK_SWAMP":
+        tail = "  the mask took %.1f%% of the frame, so there is no subject to grade" % (100.0 * share)
+    elif verdict == "NO_SUBJECT":
+        tail = "  the mask took %.1f%% of the frame: nothing separable was drawn on it" % (100.0 * share)
+    elif verdict == "BLACK_FRAME":
+        tail = ("  %.1f%% of the raw texels are (0, 0, 0) and %.1f%% are alpha 0: nothing was "
+                "painted here at all" % (100.0 * float(stats.get("rgb_zero_share") or 0.0),
+                                         100.0 * float(stats.get("alpha_zero_share") or 0.0)))
+    return ("chroma %-36s %-15s mask=%.3f/%.2f chroma=%.0f/%.0f achro=%.3f lum=%.0f/%.0f"
+            " below=%.3f spread=%+d colours=%d/%d alpha=%.3f black=%.3f%s"
+            % (text, verdict, share, float(stats.get("mask_palette_cover") or 0.0),
+               float(stats.get("chroma_median") or 0.0), float(stats.get("chroma_p95") or 0.0),
+               float(stats.get("achromatic_share") or 0.0),
+               float(stats.get("luminance_median") or 0.0),
+               float(stats.get("luminance_p05") or 0.0),
+               float(stats.get("luminance_below_floor_share") or 0.0),
+               int(stats.get("channel_spread") or 0),
+               int(stats.get("distinct_colours") or 0),
+               int(stats.get("colour_buckets") or 0),
+               float(stats.get("alpha_zero_share") or 0.0),
+               float(stats.get("rgb_zero_share") or 0.0), tail))
+
+
+def _chroma_label(key, value) -> str:
+    """The name a manifest node deserves: its own ``id`` when it has one, else its key.
+
+    The ``id`` rule is what makes the shot half of the table readable: a shot record carries the
+    same id the ``shot`` line printed, so a colour line and a capture line can be matched by eye.
+    """
+    if isinstance(value, dict) and value.get("id"):
+        return _ascii(str(value["id"]))[:48]
+    return _ascii(str(key))[:48]
+
+
+def chroma_lane_frames(manifest: dict) -> list:
+    """``[(label, path), ...]`` for every PNG the manifest points at, first seen first.
+
+    Read out of the manifest rather than off the output directory on purpose: a reused
+    ``cache/visual_acceptance`` holds the pictures of every sitting that ran into it, and a lane
+    that photographed the folder would grade a stale frame and report it as this run's.  A frame
+    the manifest names is a frame this run wrote.  Paths are deduplicated, because
+    ``full_frame`` and ``menu_export`` re-point at shots the run already recorded.
+    """
+    found = []
+    seen = set()
+
+    def add(label, value):
+        text = _fwd(str(value or ""))
+        if not text.lower().endswith(".png") or text in seen:
+            return
+        seen.add(text)
+        found.append((label, text))
+
+    def walk(node, label):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if isinstance(value, str) and key in ("png", "file"):
+                    add(label, value)
+                elif isinstance(value, (dict, list)):
+                    walk(value, "%s.%s" % (label, _chroma_label(key, value)) if label
+                         else _chroma_label(key, value))
+        elif isinstance(node, list):
+            for item in node:
+                walk(item, "%s.%s" % (label, _chroma_label("", item)) if label
+                     else _chroma_label("", item))
+
+    walk(manifest, "")
+    return found
+
 def _measure_line(measure: dict) -> str:
     """One ASCII line saying what a frame looks like, for the check details and the reason.
 
@@ -7851,23 +8284,36 @@ class Capture:
                 "ceiling": ARP_GROW_MAX_TRANSPARENT, "frames": {}}
         grow_started = time.monotonic()
         up = None
+
+        def holes_of(row):
+            """One growth frame's alpha reading, plus the path the colour lane enumerates on.
+
+            :func:`transparent_texels` answers with texel counts and says nothing about *which* file
+            they came from, and :func:`chroma_lane_frames` finds the frames of a run by the paths a
+            manifest holds, so a growth row without its path is a frame the lane cannot grade --
+            which is exactly the frame the armed bypass leaves unpainted.
+            """
+            measured = transparent_texels(row["png"])
+            measured["png"] = row["png"]
+            return measured
+
         try:
             armed = self.controller.arp("enable", True)
             grow["rearm"] = {"applied": bool(armed.get("applied")),
                              "enabled": bool(armed.get("enabled"))}
             base = frame("grow_base", ARP_GROW_FROM)
-            grow["frames"]["armed_base"] = transparent_texels(base["png"])
+            grow["frames"]["armed_base"] = holes_of(base)
             up = frame("grow_up", ARP_GROW_TO)
-            grow["frames"]["armed_grown"] = transparent_texels(up["png"])
+            grow["frames"]["armed_grown"] = holes_of(up)
             again = frame("grow_up_again", ARP_GROW_TO)
-            grow["frames"]["armed_grown_again"] = transparent_texels(again["png"])
+            grow["frames"]["armed_grown_again"] = holes_of(again)
             down = self.controller.arp("enable", False)
             grow["switch_down"] = {"applied": bool(down.get("applied")),
                                    "enabled": bool(down.get("enabled"))}
             off_base = frame("grow_off_base", ARP_GROW_FROM)
-            grow["frames"]["shipped_base"] = transparent_texels(off_base["png"])
+            grow["frames"]["shipped_base"] = holes_of(off_base)
             off_up = frame("grow_off_up", ARP_GROW_TO)
-            grow["frames"]["shipped_grown"] = transparent_texels(off_up["png"])
+            grow["frames"]["shipped_grown"] = holes_of(off_up)
             grow["left_enabled"] = bool(self.controller.arp_enabled())
         except Exception as exc:
             grow["error"] = "%s: %s" % (type(exc).__name__, _ascii(str(exc)))[:200]
@@ -7945,6 +8391,103 @@ class Capture:
                               block["elapsed_s"]))
         print("arp pair %s  %s" % ("PASS" if not failed else "FAIL", block["reason"][:150]))
 
+    def chroma_lane(self) -> dict:
+        """Measure the colour of every frame this run wrote and print a verdict per frame.
+
+        ADVISORY BY DESIGN: this lane records no ``check`` row, no ``missing`` row and no
+        ``errors`` entry, so it cannot move the exit code, the shot count or any of the gate
+        strings the run is judged on.  That is not an unfinished gate -- see the block comment on
+        :data:`CHROMA_SAMPLE_CAP` for the whole reasoning -- it is a measurement lane that has to
+        be able to run *over a defect* without turning the suite red while the defect is still
+        being diagnosed.  Promotion to a gate is a separate deliberate owner edit, and it is one
+        ``self.check`` call over ``block["flagged"]``.
+
+        It runs from :meth:`finish` rather than as a step, because it is a pass over files rather
+        than a piece of state to photograph: adding it to :data:`STEPS` would renumber every shot
+        that follows it, and the shot names are the pixel archive's keys.
+
+        The frames come from :func:`chroma_lane_frames`, which means the 66 shots plus the ARP
+        pair, the ARP growth frames and the eight device gate frames -- every PNG this sitting
+        produced, including the ones that are not shots.  Each record lands in
+        ``manifest["chroma_lane"]["subject_stats"]`` with the numbers of :func:`subject_stats`, so
+        a later run can be compared against today's rather than against a comment.
+        """
+        block = {"role": "advisory",
+                 "why": ("per-frame chroma and luminance of the rendered subject, read off the PNG "
+                         "on disk; reports a verdict and gates nothing, because the material colour "
+                         "defect it was written against is still open and a permanently red "
+                         "acceptance run is the other way to lose a check"),
+                 "ceilings": {"sample_cap": CHROMA_SAMPLE_CAP,
+                              "black_frame_share": CHROMA_BLACK_FRAME_SHARE,
+                              "border_div": CHROMA_BORDER_DIV,
+                              "palette_size": CHROMA_PALETTE_SIZE,
+                              "mask_tolerance": CHROMA_MASK_TOLERANCE,
+                              "bucket_quant": CHROMA_BUCKET_QUANT,
+                              "saturation_epsilon": CHROMA_SATURATION_EPSILON,
+                              "flatten_grey": CHROMA_FLATTEN_GREY,
+                              "palette_quant": CHROMA_PALETTE_QUANT,
+                              "neutral_median_chroma": CHROMA_NEUTRAL_MEDIAN,
+                              "neutral_achromatic_share": CHROMA_NEUTRAL_ACHROMATIC_SHARE,
+                              "luminance_floor": CHROMA_LUMINANCE_FLOOR,
+                              "dark_median_luminance": CHROMA_DARK_MEDIAN_LUMINANCE,
+                              "dark_below_share": CHROMA_DARK_BELOW_SHARE,
+                              "palette_floor": CHROMA_PALETTE_FLOOR,
+                              "mask_min_share": CHROMA_MASK_MIN_SHARE,
+                              "mask_max_share": CHROMA_MASK_MAX_SHARE},
+                 "verdicts": dict((token, 0) for token in CHROMA_VERDICTS),
+                 "subject_stats": [], "flagged": [], "ungraded": []}
+        self.manifest["chroma_lane"] = block
+        frames = chroma_lane_frames(self.manifest)
+        print("chroma ---- subject colour lane: %d frame(s), advisory: it reports, it does not "
+              "gate, and it adds no shot ----" % len(frames))
+        began = time.monotonic()
+        for label, path in frames:
+            try:
+                stats = subject_stats(path)
+            except Exception as exc:  # pragma: no cover - one bad file is a line, not a dead run
+                stats = {"file": _fwd(path),
+                         "error": "%s: %s" % (type(exc).__name__, _ascii(str(exc))[:60]),
+                         "verdict": "UNMEASURED"}
+            stats["label"] = _ascii(label)[:64]
+            verdict = _ascii(str(stats.get("verdict") or "UNMEASURED"))[:24]
+            block["subject_stats"].append(stats)
+            block["verdicts"][verdict] = block["verdicts"].get(verdict, 0) + 1
+            if verdict in CHROMA_FLAGGED:
+                block["flagged"].append({
+                    "label": stats["label"], "verdict": verdict, "file": stats.get("file", ""),
+                    "chroma_median": stats.get("chroma_median"),
+                    "achromatic_share": stats.get("achromatic_share"),
+                    "luminance_median": stats.get("luminance_median"),
+                    "luminance_below_floor_share": stats.get("luminance_below_floor_share"),
+                    "channel_spread": stats.get("channel_spread"),
+                    "subject_buckets": stats.get("subject_buckets"),
+                    "mask_share": stats.get("mask_share")})
+            elif verdict in CHROMA_UNGRADED:
+                block["ungraded"].append({"label": stats["label"], "verdict": verdict,
+                                          "mask_share": stats.get("mask_share")})
+            print(chroma_line(stats["label"], stats))
+        block["frames"] = len(block["subject_stats"])
+        block["flagged_count"] = len(block["flagged"])
+        block["elapsed_s"] = round(time.monotonic() - began, 2)
+        block["ok"] = not block["flagged"]
+        order = [token for token in CHROMA_VERDICTS if block["verdicts"].get(token)]
+        extra = [token for token in sorted(block["verdicts"]) if token not in CHROMA_VERDICTS]
+        print("chroma tally %s over %d frame(s)"
+              % (", ".join("%s %d" % (token, block["verdicts"][token])
+                           for token in order + extra) or "nothing measured", block["frames"]))
+        if block["flagged"]:
+            print("chroma FLAGGED %d frame(s) lost colour or light: %s"
+                  % (len(block["flagged"]),
+                     "; ".join("%s %s (chroma med %s, achro %s, lum med %s, spread %s)"
+                               % (item["label"], item["verdict"], item["chroma_median"],
+                                  item["achromatic_share"], item["luminance_median"],
+                                  item["channel_spread"])
+                               for item in block["flagged"])[:420]))
+            print("chroma FLAGGED lines are advisory: no check row was written, the exit code is "
+                  "unchanged, and the frames named above are the ones to open by eye")
+        else:
+            print("chroma no frame was flagged: every graded subject kept colour and light")
+        return block
     def run(self) -> int:
         code = self.start()
         if code != EXIT_OK:
@@ -8118,6 +8661,14 @@ class Capture:
             code = EXIT_CAPTURE_FAILED
         self.manifest["budget"]["used_s"] = round(self.deadline.used_s(), 2)
         self.manifest["budget"]["exceeded"] = bool(self.deadline.expired())
+        # The subject colour lane, last, so it sees every frame the sitting wrote -- and wrapped,
+        # because a lane that can break the manifest write is worse than a lane that prints nothing.
+        # It is advisory by design: it writes no check row, so the exit code below cannot move with
+        # it, and the promotion to a gate is a separate deliberate owner edit.
+        try:
+            self.chroma_lane()
+        except Exception as exc:  # pragma: no cover - the lane reports, it never decides
+            print("chroma lane did not run: %s: %s" % (type(exc).__name__, exc))
         ok_shots = [shot for shot in self.manifest["shots"] if shot.get("ok")]
         # A shot with a ``blocked`` reason is the product declining to draw, which the
         # empty viewport ruling reports as its own state; a shot without one is this tool
