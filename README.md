@@ -856,7 +856,8 @@ tooltip 用那句话起头、点一下名字列就经 `focus_gate` 滚到并聚�
 | 位置 | 回答 | 关键字段 |
 | --- | --- | --- |
 | `stats()["arp"]` | 这台渲染器有没有在跑旁路、跑了多久 | `enabled`、`asked`、`active`、`reason`、`samples`、`frames`、`changed`、`convergence_frames`、`convergence_target`、`accumulating`、`accumulated_frames`、`last_frame_ms`、`last_encode_ms`、`last_gpu_wait_ms`、`timing`、`stages`、`notes`，另有一帧报过之后才挂上的 `pipeline` |
-| `stats()["arp"]["stages"]` | 每一遍自己量到了什么，没跑的那遍为什么没跑 | `reported`，加按 pass 槽取名的每遍块：`dfao.boxes_*` 是盒表普查（`rows`、`boxed`、`duplicates`、`distinct`、`kept`、`dropped`），`shadow.shadow_bias_*` 是把 `shadow.bias` 换算成纹素的读数；共用一个阶段对象的几个槽各自报同一份读数（AO 一遍占 `dfao`/`gtao`/`contact`，post 一遍占 `composite`/`taa`/`smaa`/`tonemap`） |
+| `stats()["arp"]["stages"]` | 每一遍自己量到了什么，没跑的那遍为什么没跑 | `reported`，加按 pass 槽取名的每遍块：`dfao.boxes_*` 是盒表普查（`rows`、`boxed`、`duplicates`、`distinct`、`kept`、`dropped`），`shadow.shadow_bias_*` 是把 `shadow.bias` 换算成纹素的读数，`shadow.shadow_blur*` 是把
+`shadow.vsm_blur` 对照模糊核 0.5 纹素下限的读数；共用一个阶段对象的几个槽各自报同一份读数（AO 一遍占 `dfao`/`gtao`/`contact`，post 一遍占 `composite`/`taa`/`smaa`/`tonemap`） |
 | `stats()["arp"]["pipeline"]` | 这一帧真的走了哪几遍，没走的那遍为什么 | `route`、`produced`、`passes[name].{registered,in_route,encoded,encodes,skips,failures,cpu_ms,last_reason}`、`targets`、`accumulating`、`history_frames`、`history_valid`、`resets` |
 | `fidelity_notes()["arp"]`，同一条 Lane 也在 `stats()["arp"]["notes"]` | 哪些出货开关这一帧失了效，以及为什么 | 单行 ASCII 句子列表；ARP 从未跑过一帧时整条 Lane 是 `null` |
 
@@ -879,8 +880,23 @@ GTAO 与 DFAO 都关掉之后合成遍整段跳过，而不是跑出一个中性
 构造函数的零当成测量；ARP 关掉，或者会话还没有渲染器，`stats` 的这一块都是同一个回答：
 `{"stages": {"reported": false}, "notes": null}`。空会话里 `None` 与空列表的分工沿用 10.71。
 
+还有一类"没生效"既不来自开关，也不来自缺陷，而来自取值落在模型读不到的区间里，这一类现在自己报出来。
+`contact.min_distance` 的起点被 `arp_ao.wgsl` 压在行军距离的一半上（`contact.length 0.14` 时上限就是
+0.07），所以 `arp contact.min_distance 0.1500 clamped to 0.0700: contact.length 0.1400 caps the march
+start at half the march distance` 会出现在 notes 里，而 0.01 与 0.07 保持安静；同一份画面在 0.07 与 0.15
+之间逐字节不动（480,000 纹素里动了 0 个），0.01 则动 5,942 个，都在树冠内侧的缝隙上。`shadow.vsm_blur`
+从前在静止场景里根本到不了画面——半径只在 `paint()` 里被记下，而命中复用键的 `encode()` 不会走到那儿——
+现在它进了复用键（只有 vsm 进，pcf/pcss 一个像素都不多花），并且 0.1..0.4 这一段会被核的下限抹平，
+于是那一行会说"At shadow.resolution 1024 the row cannot soften an edge until it reaches 0.5"。
+`dfao.resolution` 与它们不同，是另一类要诚实相待的情况：体积确实按它重建、也确实被采样，但遮挡的答案
+不从它来——第一次触碰落在 `0.15 * range_w`，余量取 `max(field, span_open - Δt)`，命中权重全部出自
+解析的 `arp_ao_open_distance`——所以在一片盒加网格的树冠上，32/64/128 逐字节相同（0 个纹素），它买到的是
+重建的开销而不是画面的差别；这条通道只在盒刚好贴着并集边界的一格壳里说得上话。`ground.size` 同理有个
+随相机走的天花板：`arp_ground.wgsl` 先丢掉超出 `depth_range.y` 的命中再做落影测试，拟合视角下 16→24 与
+24→40 都动不了一个纹素。
+
 盒表里的一个框说的是几何住在哪，不是说框里的空间是实的。`sources._hull_fill` 量一个 draw 的三角形铺开
-的面积占它自己 AABB 外壳的多少，DFAO 按这个比例给命中加权，于是 `arp_ao.wgsl` 里一次触碰的答案是
+的面积（体素行量的是格子的外露面）占它自己 AABB 外壳的多少，DFAO 按这个比例给命中加权，于是 `arp_ao.wgsl` 里一次触碰的答案是
 `hit = open_fill * clamp(1 - t/range_w)`，一棵稀疏的花树不再把自己的包围盒当成一整块挡板印在地上。
 两条臂都量，且都按面积量：网格行累加它真的画出的三角形面积，体素行累加它画出的格子的**外露面**
 （`sources._voxel_hull_fill`，六格面减去相邻格共享的面）除以同一层外壳——体素表示的解码记录没有索引缓冲
