@@ -23,6 +23,13 @@ fails is recorded with one single-line ASCII note and skipped, and the rest of
 the frame still renders (its lane simply reads as "never ran", which SPEC
 section 5.4 guarantees composes identically to the effect being disabled).
 
+A switch the shader takes back is recorded in that same lane. ``cs_contact`` clamps
+``contact.min_distance`` to half of ``contact.length`` before it derives the march, so
+past that ceiling the key changes nothing at all, and
+:meth:`AoStage._note_contact_start` says so in the frame's notes. The bound lives in one
+place -- :func:`contact_start_distance`, which mirrors the entry's clamp instead of
+restating it -- so the note and the pass cannot disagree about the same frame.
+
 Timing is CPU-side: ``time.perf_counter`` around each block's encode. This
 repository has no timestamp-query path, so ``stats()`` only reports CPU times
 and says so in the ``"timing"`` key.
@@ -68,6 +75,7 @@ the same story is in arp_ao.wgsl's header):
 
 from __future__ import annotations
 
+import math
 import time
 from typing import Any, Callable, Dict, List, Optional
 
@@ -75,6 +83,7 @@ import numpy as np
 import wgpu
 
 from ...core.errors import single_line_ascii
+from . import params
 
 #: Include-chain spellings this module asks the loader for (SPEC section 14).
 #: loader.py is dev1's; until it is merged a caller can inject any callable
@@ -114,7 +123,8 @@ _FLOAT32 = np.float32
 _UF = wgpu.ShaderStage.COMPUTE
 
 __all__ = ["AoStage", "AO_SHADER", "AO_INCLUDES", "MAX_BOXES", "NO_BOX",
-           "LANE_GTAO", "LANE_DFAO", "LANE_CONTACT", "scratch_bytes"]
+           "LANE_GTAO", "LANE_DFAO", "LANE_CONTACT", "scratch_bytes",
+           "contact_start_distance"]
 
 
 def _default_module_provider(device, name, includes):
@@ -147,6 +157,76 @@ def _val(state: Dict[str, Any], key: str, default):
             return default
         node = node[part]
     return node
+
+
+# -- declared defaults, taken from the table rather than repeated here -----------
+#: The values the fallbacks below hand a state that arrived without the key. Read off
+#: ``params`` at import so this file cannot keep a second copy of a default the table
+#: has re-tuned: the divergence this closes was ``dfao.resolution`` falling back to 32
+#: against a table shipping 64, and ``dfao.range`` to 0.25 against 0.5. Only a partial
+#: state reaches a fallback -- ``ViewerRenderer.set_arp_params`` normalises every key --
+#: but a stage handed a bare dict is such a caller, and a test fixture always is.
+def _table_default(name):
+    # type: (str) -> object
+    """One declared default, from the parameter table that owns it."""
+    return params.spec(name).default
+
+
+_DFAO_RESOLUTION_DEFAULT = int(_table_default("dfao.resolution"))
+_DFAO_RANGE_DEFAULT = float(_table_default("dfao.range"))
+_CONTACT_LENGTH_DEFAULT = float(_table_default("contact.length"))
+_CONTACT_MIN_DISTANCE_DEFAULT = float(_table_default("contact.min_distance"))
+
+#: The world-unit floors ``cs_contact`` writes under the scene radius and the march
+#: length: ``max(cam.eye.w, 1.0e-4)``, ``max(par.contact_length * scene_r, 1.0e-4)``.
+_CONTACT_WORLD_FLOOR = 1.0e-4
+
+
+def _f32(value):
+    # type: (object) -> float
+    """One state value as the float32 lane ``abi.pack_params`` puts on the wire."""
+    return float(_FLOAT32(value))
+
+
+def contact_start_distance(min_distance, length, scene_radius=None):
+    # type: (object, object, Optional[float]) -> Optional[tuple]
+    """The march start ``cs_contact`` uses, and the ceiling that binds it.
+
+    The host mirror of the entry's own two lines::
+
+        let length_max = max(par.contact_length * scene_r, 1.0e-4);
+        let start = clamp(par.contact_min_distance * scene_r, 0.0, length_max * 0.5);
+
+    read back in scene radii, which is the unit ``contact.min_distance`` is published
+    in, so the answer sits beside the value the caller set. Each input goes through
+    float32 first because that is the arithmetic the pass runs, and the note's job is to
+    agree with the shader rather to second-guess it from a bound written twice.
+
+    ``start`` is the *only* read of the key in the entry: it feeds ``step_world`` and
+    ``travelled`` and nothing else. A value above the ceiling is therefore not a march
+    that starts further along, it is the identical march, and every published stop past
+    the ceiling draws byte-identical pixels. At the shipped ``contact.length`` default of
+    0.14 the ceiling is 0.07, which leaves 65 of the 101 stops of the published
+    0.0..0.2 range inert.
+
+    ``scene_radius`` is ``cam.eye.w``. The entry's ``1.0e-4`` floors are world units, so
+    they only bite once ``contact.length * scene_r`` falls to their level; ``None`` reads
+    as radius 1.0, which is the exact normalised answer whenever they do not. Returns
+    ``(asked, start, ceiling)`` in scene radii, or ``None`` for inputs the entry could
+    not clamp.
+    """
+    try:
+        asked = _f32(min_distance)
+        reach = _f32(length)
+        radius = 1.0 if scene_radius is None else _f32(scene_radius)
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(value) for value in (asked, reach, radius)):
+        return None
+    scene_r = max(radius, _CONTACT_WORLD_FLOOR)
+    length_max = max(reach * scene_r, _CONTACT_WORLD_FLOOR)
+    ceiling = _f32(length_max * 0.5 / scene_r)
+    return asked, min(max(asked, 0.0), ceiling), ceiling
 
 
 def _as_f32_array(value, count: int) -> Optional[np.ndarray]:
@@ -641,6 +721,11 @@ class AoStage:
         self.lane_views = {}
         self.outputs_ready = False
         flags = self._state_flags(ctx)
+        if flags["contact"]:
+            # Ahead of the dispatch, and not inside it: the clamp is a fact about the
+            # frame's parameters, so it belongs on the lane even for a block whose
+            # pipeline or bind group then fails and writes its own note.
+            self._note_contact_start(ctx)
         ran: Dict[str, bool] = {}
         for name, entry in (("gtao", "cs_gtao"), ("contact", "cs_contact"),
                             ("dfao", None)):
@@ -763,8 +848,10 @@ class AoStage:
         the rest.
         """
         state = getattr(ctx, "state", None) or {}
-        res = max(int(_val(state, "dfao.resolution", 32)), 4)
-        rng = float(_val(state, "dfao.range", 0.25))
+        # The table's defaults, the same pair ``_field_res`` reads, so a partial state
+        # cannot size the volume one way and price the scratch uniform the other.
+        res = max(int(_val(state, "dfao.resolution", _DFAO_RESOLUTION_DEFAULT)), 4)
+        rng = float(_val(state, "dfao.range", _DFAO_RANGE_DEFAULT))
         key = self._dfao_signature(ctx, boxes, res, rng)
         if self._dfao_key == key and self._shared.get("field_texture") is not None:
             return False
@@ -964,8 +1051,15 @@ class AoStage:
         return True
 
     def _field_res(self, ctx) -> int:
+        """The volume edge this frame asked for, at the table's default when it did not.
+
+        One reading with :meth:`_ensure_field`, which is the only writer of the texture
+        the scratch uniform prices: the two must agree or ``cs_dfao_build`` sweeps a
+        grid the volume does not have.
+        """
         state = getattr(ctx, "state", None) or {}
-        return max(int(_val(state, "dfao.resolution", 32)), 4)
+        return max(int(_val(state, "dfao.resolution",
+                            _DFAO_RESOLUTION_DEFAULT)), 4)
 
     def _box_count(self, ctx, boxes: List[tuple]) -> int:
         """Boxes actually uploaded, which is every box _box_records kept.
@@ -978,6 +1072,39 @@ class AoStage:
         if len(boxes) > MAX_BOXES:
             raise RuntimeError("dfao box table exceeds MAX_BOXES")
         return len(boxes)
+
+    def _note_contact_start(self, ctx) -> None:
+        """Report the march start the shader took back from the caller.
+
+        ``contact.min_distance`` is published over 0.0..0.2 and ``cs_contact`` clamps it
+        to half of ``contact.length``, so most of the upper range is one identical frame
+        and nothing on the reply says which half was honoured. That is the project rule:
+        an ineffective switch explains why. The sentence comes from
+        :func:`contact_start_distance`, which mirrors the entry's clamp in the same
+        float32 the lane travels in, so the note and the pass cannot disagree about
+        whether the value survived -- which is why neither number is written here.
+
+        A frame note and not a session one, like the failure notes beside it: it names
+        the value the caller has on the switch now, and it goes away the frame the value
+        is honoured or the block is off.
+        """
+        state = getattr(ctx, "state", None) or {}
+        asked = _val(state, "contact.min_distance", _CONTACT_MIN_DISTANCE_DEFAULT)
+        reach = _val(state, "contact.length", _CONTACT_LENGTH_DEFAULT)
+        cam = _as_f32_array(getattr(ctx, "camera", None), 96)
+        answer = contact_start_distance(
+            asked, reach, None if cam is None else float(cam[83]))
+        if answer is None:
+            return
+        asked, start, _ceiling = answer
+        if start >= asked:
+            return                          # the value reached the march untouched
+        line = single_line_ascii(
+            "arp contact.min_distance %.4f clamped to %.4f: contact.length %.4f caps "
+            "the march start at half the march distance"
+            % (asked, start, _f32(reach)))
+        if line and line not in self._notes:
+            self._notes.append(line)
 
     def _note_ceiling(self, census: Dict[str, int]) -> None:
         """Once per session, name the rows the box table could not take.
