@@ -644,8 +644,20 @@ GATE_RECIPES = (
 #: slower pair and the worst row of this bake sits 2.5x under this ceiling rather than 1.65x.  A number
 #: that depends on what happened before it cannot gate anything, so the lane renders twice and grades
 #: the second, and keeps the first as information.
+#:
+#: Those ``gpu_ms`` rows are kept because they are measurements, and they are not measurements of the
+#: GPU: the key carried ``ViewerRenderer.render``'s wall clock around the encode and the submit call,
+#: which on the R64 frames above is 1.3-5.0 ms of CPU.  The field is now ``cpu_ms`` and the device side
+#: reading is ``gpu_wait_ms`` -- the milliseconds from just before ``queue.submit`` until the frame's
+#: completion sentinel came back, which the renderer gets by ending that same encoder with a four byte
+#: buffer copy and mapping it (``atreeviewer/render/gpu_time.py``; timestamp queries are reachable in
+#: wgpu-py 0.33 but not on the feature-free device this build shares, see CONTRACT.md 10.104).  The
+#: ceiling below therefore gates a different quantity than the retired rows did, and it was set from
+#: the honest one.
 GATE_MAX_WARM_MS = 250.0
-GATE_MAX_WARM_GPU_MS = 50.0
+#: The device side ceiling: the warm frame's ``gpu_wait_ms``, the completion sentinel's answer.
+#: Not the retired ``GATE_MAX_WARM_GPU_MS``, which gated a CPU number under a GPU name.
+GATE_MAX_WARM_GPU_WAIT_MS = 50.0
 #: 75 per cent of the 1 GiB geometry cache, the line section 3.4 of the round-3 gate record set for
 #: a dedicated
 #: gate process, and it is kept here as the line this tool *reports* rather than the line it fails on.
@@ -2115,7 +2127,7 @@ class Capture:
                        "expected_per_run": 2 * len(GATE_RECIPES),
                        "expected_full_table": 2 * len(GATE_RECIPES) * 4},
             "determinism": {"cli": GATE_CLI_DETERMINISM, "desktop": GATE_DESKTOP_DETERMINISM},
-            "ceilings": {"warm_ms": GATE_MAX_WARM_MS, "warm_gpu_ms": GATE_MAX_WARM_GPU_MS,
+            "ceilings": {"warm_ms": GATE_MAX_WARM_MS, "warm_gpu_wait_ms": GATE_MAX_WARM_GPU_WAIT_MS,
                          "geometry_hard_cap": "metrics()[geometry_max_bytes], read at the lane",
                          "geometry_report_line": GATE_MAX_LIVE_GEOMETRY_BYTES,
                          "geometry_line_is": "the 75 per cent line of section 3.4 of the retired "
@@ -7109,9 +7121,9 @@ class Capture:
                                           for note in (warm.get("geometry_notes") or [])],
                        "channel": _ascii(warm.get("channel") or ""),
                        "voxel_backend": _ascii(str(warm.get("voxel_backend") or "")),
-                       "warm_ms": warm.get("ms"), "warm_gpu_ms": warm.get("gpu_ms"),
+                       "warm_ms": warm.get("ms"), "warm_gpu_wait_ms": warm.get("gpu_wait_ms"),
                        "cold_ms": replies["cold"].get("ms"),
-                       "cold_gpu_ms": replies["cold"].get("gpu_ms")})
+                       "cold_gpu_wait_ms": replies["cold"].get("gpu_wait_ms")})
         for lane in ("frame", "runtime", "material", "voxel_compute", "overlay"):
             value = lanes.get(lane) if isinstance(lanes, dict) else None
             # 200 rather than the 120 the other note fields use: the upload-cap sentence this lane is
@@ -7135,7 +7147,8 @@ class Capture:
                 "foreground_levels": evidence.get("foreground_levels"),
                 "max_background_deviation": evidence.get("max_background_deviation"),
                 "items": reply.get("items"),
-                "ms": reply.get("ms"), "gpu_ms": reply.get("gpu_ms"),
+                "ms": reply.get("ms"), "cpu_ms": reply.get("cpu_ms"),
+                "gpu_wait_ms": reply.get("gpu_wait_ms"),
             }
         # ---- determinism: the CLI path answers with a digest (spec 4.2) ----
         cold_frame, warm_frame = record["frames"]["cold"], record["frames"]["warm"]
@@ -7233,15 +7246,24 @@ class Capture:
         if float(record["warm_ms"] or 0.0) > GATE_MAX_WARM_MS:
             slow.append("warm ms %.1f > %.1f" % (float(record["warm_ms"] or 0.0),
                                                  GATE_MAX_WARM_MS))
-        if record["warm_gpu_ms"] is not None and float(record["warm_gpu_ms"]) > GATE_MAX_WARM_GPU_MS:
-            slow.append("warm gpu_ms %.2f > %.2f" % (float(record["warm_gpu_ms"]),
-                                                     GATE_MAX_WARM_GPU_MS))
+        if record["warm_gpu_wait_ms"] is not None:
+            if float(record["warm_gpu_wait_ms"]) > GATE_MAX_WARM_GPU_WAIT_MS:
+                slow.append("warm gpu_wait_ms %.2f > %.2f"
+                            % (float(record["warm_gpu_wait_ms"]),
+                               GATE_MAX_WARM_GPU_WAIT_MS))
+            wait_line = "warm gpu_wait_ms %.2f" % float(record["warm_gpu_wait_ms"])
+        else:
+            # Contract 9.5, applied to a ceiling: a quantity nobody measured cannot be graded,
+            # so the lane says it went unmeasured instead of passing quietly or inventing a
+            # failure.  It happens when the completion probe is refused or when
+            # ``ATREEVIEWER_GPU_WAIT=0`` turned the wait off for the whole process.
+            wait_line = "gpu_wait_ms unmeasured (no completion wait was asked for)"
         checks.append(self.gate_check(
             "12 gate %s warm frame fits its time ceilings" % name, not slow,
-            "warm ms %.2f / gpu_ms %s against %.1f / %.1f; cold ms %.2f (information only: first "
+            "warm ms %.2f / %s against %.1f / %.1f; cold ms %.2f (information only: first "
             "frame time is compile noise)" % (float(record["warm_ms"] or 0.0),
-                                              record["warm_gpu_ms"], GATE_MAX_WARM_MS,
-                                              GATE_MAX_WARM_GPU_MS,
+                                              wait_line, GATE_MAX_WARM_MS,
+                                              GATE_MAX_WARM_GPU_WAIT_MS,
                                               float(record["cold_ms"] or 0.0))))
         if not same_bytes:
             self.gate_refuse(
@@ -7514,7 +7536,8 @@ class Capture:
                     "items": reply.get("items"), "renderer": _ascii(
                         str(reply.get("renderer") or "")),
                     "backend": _ascii(str(reply.get("backend") or "")),
-                    "ms": reply.get("ms"), "gpu_ms": reply.get("gpu_ms"),
+                    "ms": reply.get("ms"), "cpu_ms": reply.get("cpu_ms"),
+                    "gpu_wait_ms": reply.get("gpu_wait_ms"),
                     "measure": frame_measure(path)}
 
         left_on = True

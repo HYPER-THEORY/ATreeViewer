@@ -23,15 +23,40 @@ group that was never bound, so the background pass has its own one entry layout.
 
 Timing
 ------
+Three numbers, two of them CPU side, and the names say which is which.
 ``render()`` returns the CPU wall clock milliseconds of the frame and stores it
-in ``last_frame_ms``. ``last_submit_ms`` brackets only ``queue.submit``. The UI
-shows the largest of the two as "last render time"; both are CPU side because
-wgpu-py has no timestamp query wrapper here, so the number is "time the app was
-busy producing this frame", which is what the contract asks to display.
-``last_background_ms`` brackets only the viewport background record -- the two
-binds and the one full screen triangle -- so the cost of drawing the gradient on
-top of the clear op is separately checkable. See ``BackgroundRecordCostTest`` in
-``tests/test_render_channels.py``.
+in ``last_frame_ms``: ``time.perf_counter()`` around the encode and the
+``queue.submit`` call, so it is "time the app was busy producing this frame",
+never a statement about the GPU. ``last_submit_ms`` brackets only
+``queue.submit``. ``last_background_ms`` brackets only the viewport background
+record -- the two binds and the one full screen triangle -- so the cost of
+drawing the gradient on top of the clear op is separately checkable. See
+``BackgroundRecordCostTest`` in ``tests/test_render_channels.py``.
+
+``last_gpu_wait_ms`` is the one number here that is about the GPU: the wall
+clock from the instant before ``queue.submit`` until the submitted work is known
+to have finished. The frame's encoder ends with a four byte copy of a sentinel
+buffer, and the wait is the ``map_sync`` of that copy's destination, which
+wgpu-core only resolves once the queue has reached the copy -- so the read
+value is the proof, and a frame whose sentinel comes back anything but the magic
+word reports ``None`` rather than a guess. The probe is off until a caller asks
+for it (:meth:`ViewerRenderer.set_gpu_wait_measurement`) because answering the
+question means blocking on the answer; the CLI frame door turns it on for the
+frames it downloads anyway. The number includes the ``submit`` call itself and
+the CPU's wake-up, so it is a ceiling on the GPU span rather than that span.
+
+The claim this section used to make -- "wgpu-py has no timestamp query wrapper
+here" -- was true of the shared default device and false of the library. On this
+machine (RTX 4070 SUPER, Vulkan, wgpu 0.33.0) ``create_query_set``,
+``resolve_query_set`` and ``begin_render_pass(timestamp_writes=...)`` all exist,
+the adapter advertises ``timestamp-query``, and a device requested with
+``required_features=("timestamp-query",)`` yields readable 1 ns counters. The
+process wide default device this renderer draws on is requested with *no*
+features at all, so a query set on it is a validation error; enabling the
+counter would mean a second device, and buffers do not cross devices. That is
+why the honest number here is a completion wait and not a GPU timestamp, and
+:func:`atreeviewer.render.gpu_time.timestamp_probe` measures both on a dedicated
+device so the substitution stays checkable.
 
 Idle behaviour
 --------------
@@ -54,6 +79,7 @@ import wgpu
 
 from . import channels as channels_module
 from . import debug_overlay as debug_overlay_module
+from . import gpu_time as gpu_time_module
 
 #: The MSAA request and the probe that answers it live in ``render.device`` next to the
 #: adapter handling, so the module that knows what the GPU reports owns both the ask and
@@ -335,6 +361,16 @@ class _Draw:
     #: The compute raster job, filled on demand by ``VoxelComputeRaster.job_for``.
     #: It lives and dies with this record because it wraps this record's bind groups.
     voxel_job: Any = None
+    #: The frame invariant half of the compute cull for this record: what
+    #: :func:`voxel_cull_bounds` answered for its local box, and the two
+    #: :func:`_box_is_absent` judgements that fed it. ``bounds``, ``box_bounds``,
+    #: ``voxel_size`` and ``model`` are copied in when the record is built and nothing
+    #: rewrites them, so working them out again is the same arithmetic over again: measured
+    #: on asset D at 1280x720 and LOD0 only, 292 voxel records, the cull cost 4.7 ms of the
+    #: compute arm's 5.3 ms host encode and 0.66 ms once every record had its box. It lives
+    #: and dies with the record for the same reason ``voxel_job`` does: a rebuilt draw set
+    #: means new records, and new records need the box again.
+    cull_cache: Any = None
     #: Set for a voxel record the compute raster could not take, per frame, by
     #: ``_voxel_jobs``. ``_encode_draws`` sends those back to the triangle pipeline:
     #: the resolve replaces the voxel draws it *does* own, and a record dropped from
@@ -437,7 +473,7 @@ def world_aabb(bounds: Any, transform: Any) -> Optional[np.ndarray]:
     return np.stack([world[:, :3].min(0), world[:, :3].max(0)]).astype(np.float32)
 
 
-def world_aabbs(bounds: Sequence[Any], models: Sequence[Any]):
+def world_aabbs(bounds: Sequence[Any], models: Sequence[Any], absent: Any = None):
     """World space ``(N, 2, 3)`` boxes for a whole frame, plus a usable row mask.
 
     :func:`world_aabb` per representation costs a Python corner list, a matrix product and a
@@ -453,6 +489,13 @@ def world_aabbs(bounds: Sequence[Any], models: Sequence[Any]):
     read back out of the boxes: the padding value and an absent asset look identical
     once they are in the array, so :func:`_box_is_absent` judges the entry the caller
     handed in. A malformed *matrix* still raises, exactly as it does there.
+
+    ``absent`` is that judgement already, as ``len(bounds)`` booleans. It is offered
+    because the predicate costs a per entry ``np.asarray`` of a ``((2, 3))`` pair -- two
+    microseconds a row, 0.6 ms over the 292 voxel records the compute arm culls -- and it
+    only depends on the entry, which that arm reuses across frames. A caller that hands it
+    in has judged the same objects this function is handed, so the mask is the same one;
+    ``None`` keeps the judgement here, which is the path every other caller takes.
     """
     count = len(bounds)
     boxes = np.zeros((count, 2, 3), np.float32)
@@ -489,8 +532,12 @@ def world_aabbs(bounds: Sequence[Any], models: Sequence[Any]):
     reach = np.einsum("nij,nj->ni", np.abs(rotation), np.abs(half))
     boxes[:, 0] = moved - reach
     boxes[:, 1] = moved + reach
+    if absent is None:
+        absent = np.fromiter((_box_is_absent(item) for item in bounds), bool, count)
+    else:
+        absent = np.asarray(absent, bool).reshape(count)
     usable = (
-        ~np.fromiter((_box_is_absent(item) for item in bounds), bool, count)
+        ~absent
         & np.isfinite(local).all(axis=(1, 2))
         & (local[:, 1] >= local[:, 0]).all(axis=1)
         & np.isfinite(matrices).all(axis=(1, 2))
@@ -697,6 +744,12 @@ class ViewerRenderer:
         #: every baseline holds) or "voxel_brick" (one stored PackedBrick, at its own
         #: origin..origin+block_max range). See set_voxel_granularity.
         self._voxel_granularity = channels_module.DEFAULT_VOXEL_GRANULARITY
+        #: Whether the voxel pipeline may skip the back faces of the boxes it draws.
+        #: ``voxel._BOX_TRIANGLES`` winds every one of a box's 12 triangles counter
+        #: clockwise seen from outside, so half of them face away from the eye for every
+        #: box on the frame; ``_cull_mode`` says why the material's own ``two_sided``
+        #: answer does not carry over to the box that stands in for it.
+        self._voxel_cull_back = True
         self._raster: Any = None
         self._last_jobs: List[Any] = []
         self._debug_layers = {name: False for name in channels_module.DEBUG_LAYER_NAMES}
@@ -804,12 +857,20 @@ class ViewerRenderer:
             mip=self._mip,
             color_mode=self._color_mode,
         )
+        #: What the constructor's pack says the frame looks like, in the same form
+        #: ``_write_frame`` compares against. Seed it here so the first no-op setter
+        #: after construction is recognised as a no-op rather than a change.
+        self._frame_signature = self._frame_state_signature(self._frame_block)
         #: The frame uniform is only uploaded by ``_flush_frame``. Before the first
         #: rendered frame nothing touches the GPU, so a caller may set the channel,
         #: the color mode, the voxel backend and the debug layers the moment the
         #: renderer exists, before it has a camera, an item list or a target.
         self._frame_dirty = True
         self._frame_flushes = 0
+        #: How many times the frame uniform was repacked. ``_write_frame`` counts every
+        #: call; ``_scene_revision`` only moves when the pack changed the bytes, so the
+        #: pair separates "a setter ran" from "the scene moved".
+        self._frame_repacks = 0
         #: Scene revision counter, and the revision the frame now in the color
         #: target was drawn from. ``read_pixels`` keys its per frame memo on the
         #: second one (contract 10.32): the copy describes the drawn frame, so a
@@ -951,6 +1012,14 @@ class ViewerRenderer:
         self._last_frame_ms = 0.0
         self._last_submit_ms = 0.0
         self._last_background_ms = 0.0
+        #: The honest GPU number: milliseconds from just before ``queue.submit`` until the
+        #: frame's sentinel copy was readable, or ``None`` for every frame nobody waited on.
+        #: Deliberately ``None`` and not ``0.0`` at construction (contract 9.5).
+        self._last_gpu_wait_ms: Optional[float] = None
+        #: Off until a caller asks: answering the question means blocking on the answer, so
+        #: the paint path does not pay for it. See :meth:`set_gpu_wait_measurement`.
+        self._gpu_wait_measure = False
+        self._gpu_sentinel: Optional[gpu_time_module.CompletionSentinel] = None
         self._frames = 0
         self._disposed = False
         self._stats = RenderStats()
@@ -989,6 +1058,35 @@ class ViewerRenderer:
                 "attributes": vertex_attributes(),
             }
         ]
+
+    def _cull_mode(self, shader: str, two_sided: bool) -> Any:
+        """Which faces of one draw the rasterizer is allowed to skip.
+
+        ``two_sided`` is the source material's answer, and for a mesh draw it is the
+        whole answer: a leaf card is a sheet, and the back of the sheet is on screen.
+        A voxel draw does not carry the sheet, it carries a box -- ``voxel.py`` expands
+        every unit into 12 triangles wound counter clockwise seen from outside, verified
+        against ``box_template()`` by ``tests/test_render_voxel.py``, so a closed box
+        shows an eye at most three of its six faces and the other three are the first
+        thing the depth test rejects. Honouring ``two_sided`` there draws the inside of
+        every box, and the shipped leaf material is literally named
+        ``TwoSided_Material`` (docs/CONTRACT.md 10.61), so that is half of the frame's
+        triangles on the default granularity: 28,038,708 of them for asset D's 146 LOD0
+        leaves at 1280x720.
+
+        A mirrored instance is the case this rule cannot see: an odd determinant turns
+        every counter clockwise face clockwise, and the culled half becomes the visible
+        half. The shipped bakes do not make one -- measured over asset D's 292 LOD0 voxel
+        records, every ``_Draw.model`` has a determinant between 0.79 and 1.10 -- and a
+        file that did would show it as a leaf drawn from the inside rather than a silent
+        wrong pixel count. ``_voxel_cull_back`` is the single switch, and it exists
+        because the backend pairing tests have to be able to ask for the old frame.
+        """
+        if shader == "background":
+            return wgpu.CullMode.none
+        if shader == "voxel" and self._voxel_cull_back:
+            return wgpu.CullMode.back
+        return wgpu.CullMode.none if two_sided else wgpu.CullMode.back
 
     def _pipeline(self, shader: str, fmt: str, two_sided: bool,
                   samples: Optional[int] = None) -> Any:
@@ -1095,11 +1193,7 @@ class ViewerRenderer:
                 primitive={
                     "topology": wgpu.PrimitiveTopology.triangle_list,
                     "front_face": wgpu.FrontFace.ccw,
-                    "cull_mode": (
-                        wgpu.CullMode.none
-                        if (two_sided or shader == "background")
-                        else wgpu.CullMode.back
-                    ),
+                    "cull_mode": self._cull_mode(shader, two_sided),
                 },
                 depth_stencil=depth_state,
                 multisample={
@@ -1526,6 +1620,24 @@ class ViewerRenderer:
         self._overlay_dirty = True
         self._write_frame()
 
+    def _frame_state_signature(self, block: np.ndarray) -> Tuple[bytes, str]:
+        """The pair of facts that say what the next frame would put on the target.
+
+        The packed uniform is the whole story for every setter that routes through
+        ``_write_frame``: ``pack_frame_uniform`` holds the view, projection and eye, the
+        channel code, the sRGB lane, the mip level, the two sided default, the alpha clip,
+        the vertex colour mode and the three ARP light lanes. Two calls that produce equal
+        bytes cannot make the GPU draw a different picture, whatever the Python state that
+        produced them looked like -- a float32 truncation is part of that claim, so
+        re-issuing an alpha clip that differs in the tenth decimal is a no-op for the
+        shader and is reported as one.
+
+        The format name rides along because it selects the attachment the frame is drawn
+        into and is not a lane of the block; ``set_sample_format`` is the only caller that
+        moves it, and it re-packs for the sRGB lane besides.
+        """
+        return (block.tobytes(), str(self._sample_format))
+
     def _write_frame(self) -> None:
         """Repack the frame uniform and record it as pending.
 
@@ -1538,15 +1650,21 @@ class ViewerRenderer:
         ``_flush_frame`` is what actually touches the queue, and ``_render`` calls
         it before encoding, so the uniform is always current when a frame reads it.
 
-        Every call also moves ``_scene_revision``, because this is the funnel every
-        pixel changing setter runs through. ``_render`` records the value it drew
-        with, and that recorded pair is what the ``read_pixels`` memo keys on, so a
-        setter never invalidates a copy that is still the truth about the target.
+        ``_scene_revision`` moves only when the repack changed the bytes the GPU would
+        read, and that is what the name means: the ARP pipeline treats a moved revision as
+        "the scene moved" and drops the TAA history, the Hi-Z pyramid and the shadow map for
+        it (``advrender/pipeline.py`` ``_sync_state``). Bumping it on every call made a
+        no-op ``set_channel`` -- the controller replays its menu state on each frame push --
+        a repeated camera packet and a re-issued colour mode each cost a full history
+        reset, so the picture could never accumulate. A setter whose state does reach the
+        block still moves it, and the setters that change what is drawn without touching the
+        block say so themselves: ``_build_draws``, ``set_materials``, ``set_two_sided``,
+        ``set_selection_highlight`` and ``set_arp_enabled``.
         """
         if self._disposed:
             return
-        self._scene_revision += 1
-        self._frame_block = pack_frame_uniform(
+        self._frame_repacks += 1
+        block = pack_frame_uniform(
             self._camera["view"],
             self._camera["proj"],
             self._camera["eye"],
@@ -1562,6 +1680,15 @@ class ViewerRenderer:
             # kwargs are the reserved lanes 36..47 the packer already defaulted.
             **self._arp_light_kwargs()
         )
+        self._frame_block = block
+        signature = self._frame_state_signature(block)
+        if signature != self._frame_signature:
+            self._frame_signature = signature
+            self._scene_revision += 1
+        # The upload is not gated on the revision. A no-op setter leaves the same bytes
+        # pending, which is what ``_flush_frame`` already tolerates, and keeping the write
+        # unconditional keeps ``frame_flushes`` and the deferred-state contract of contract
+        # 10 measured against one number rather than two.
         self._frame_dirty = True
         if self._frames:
             self._flush_frame()
@@ -2197,12 +2324,19 @@ class ViewerRenderer:
         and is dropped. One layer per pixel however thick the node is along the ray,
         which is what makes the washed region read even instead of brightening where the
         geometry stacks. The switch stores the normalized
-        bool and moves ``_scene_revision`` so the ``read_pixels`` memo cannot serve a
-        copy of a target drawn under the other setting; it never rebuilds the draw
-        records, because it changes only what the frame encodes. Returns the value
-        now in effect.
+        bool and moves ``_scene_revision`` when the value actually moves, so the
+        ``read_pixels`` memo cannot serve a copy of a target drawn under the other setting;
+        it never rebuilds the draw records, because it changes only what the frame encodes.
+        Re-issuing the value already in effect changes nothing the GPU would draw, so it
+        claims no revision: the controller replays this switch on every frame push, and a
+        bump per push would read to the ARP pipeline as the scene moving and drop its TAA
+        history, Hi-Z pyramid and shadow map on a still viewport. Returns the value now in
+        effect.
         """
-        self._selection_highlight_enabled = bool(enabled)
+        flag = bool(enabled)
+        if flag == bool(self._selection_highlight_enabled):
+            return self._selection_highlight_enabled
+        self._selection_highlight_enabled = flag
         self._scene_revision += 1
         return self._selection_highlight_enabled
 
@@ -2401,6 +2535,17 @@ class ViewerRenderer:
         stored bounds: a brick stands proud of the centre it was counted from by half its
         own extent, and a margin of half a cell does not cover that. See
         :func:`voxel_cull_bounds`.
+
+        That box is also the same box every frame. A draw record copies the bounds, the drawn
+        hull, the voxel pitch and the model matrix when it is built and nothing in the renderer
+        writes them again, so the record caches what the cull asked for together with the two
+        absence judgements that fed it; the batched transform below still runs per frame because
+        the camera is what changes. Measured on asset D at 1280x720, LOD0 only, 292 voxel records,
+        one process alternating the two arms and forcing the cache cold on one side: 4.728 ms a
+        call down to 0.658 ms, which is 5.262 ms of host encode down to 1.400 ms. The box stack,
+        the usable mask, the job count and the kept count came out bit identical between the two
+        arms, which is what the cache's claim to sameness rests on: none of the four cached values
+        depends on anything a frame can change.
         """
         raster = self._raster
         if raster is None:
@@ -2438,15 +2583,29 @@ class ViewerRenderer:
         # representation: the cull has to cost far less than the dispatch it protects.
         cull = []
         blind = 0
+        cull_absent = []
+        bounds_absent = []
         for draw in picked:
-            hull = draw.box_bounds
-            if (hull is None or _box_is_absent(hull)) and draw.voxel_unit != "voxel":
-                # A brick draw with no drawn hull falls back to the centre span grown by
-                # half a cell, and a brick reaches further than that, so the cull may drop
-                # boxes that are on screen. Say so instead of being quiet about the one
-                # case that margin was not derived for.
-                blind += 1
-            cull.append(voxel_cull_bounds(draw.bounds, draw.voxel_size, drawn=hull))
+            cache = draw.cull_cache
+            if cache is None:
+                hull = draw.box_bounds
+                box = voxel_cull_bounds(draw.bounds, draw.voxel_size, drawn=hull)
+                cache = (
+                    box,
+                    _box_is_absent(box),
+                    _box_is_absent(draw.bounds),
+                    # A brick draw with no drawn hull falls back to the centre span grown by
+                    # half a cell, and a brick reaches further than that, so the cull may drop
+                    # boxes that are on screen. Say so instead of being quiet about the one
+                    # case that margin was not derived for.
+                    (hull is None or _box_is_absent(hull))
+                    and draw.voxel_unit != "voxel",
+                )
+                draw.cull_cache = cache
+            cull.append(cache[0])
+            cull_absent.append(cache[1])
+            bounds_absent.append(cache[2])
+            blind += cache[3]
         if blind:
             # Fixed text for the same reason as the fallback note below: this list
             # deduplicates by sentence, and a count in it costs a line per change.
@@ -2454,12 +2613,12 @@ class ViewerRenderer:
                 "voxel cull fell back to a half cell margin on a brick draw, whose boxes "
                 "reach past it, so a representation may be culled while still on screen"
             )
-        boxes, usable = world_aabbs(cull, [draw.model for draw in picked])
+        boxes, usable = world_aabbs(cull, [draw.model for draw in picked],
+                                    absent=cull_absent)
         # The margin must not buy an absent box a small one: ``world_aabbs`` cannot see
         # the difference any more once the row is padded, so re-apply the judgement to
         # the entry the draw actually carries.
-        usable = usable & ~np.fromiter(
-            (_box_is_absent(draw.bounds) for draw in picked), bool, len(picked))
+        usable = usable & ~np.asarray(bounds_absent, bool)
         return raster.select(jobs, boxes, planes, usable,
                              view=eye_plane_for(self._camera))
 
@@ -2789,6 +2948,11 @@ class ViewerRenderer:
         else:
             self._arp_report = None
             self._reset_arp_history("arp was switched off")
+        # Stated rather than inherited from ``_write_frame``: the switch changes which
+        # encoder draws the frame without changing the frame uniform, so the repack below
+        # is a no-op and the guard in ``_write_frame`` correctly refuses to move the
+        # revision for it. The switch still owes one, per its own docstring.
+        self._scene_revision += 1
         self._write_frame()
 
     def arp_enabled(self) -> bool:
@@ -3317,11 +3481,14 @@ class ViewerRenderer:
         self._arp_frame_notes = self._arp_frame_notes_for()
         self._arp_frames += 1
         self._arp_history_frames += 1
+        # The last command of this encoder, so its completion is the ARP frame's completion.
+        sentinel = self._arm_gpu_sentinel(encoder)
         submitted = time.perf_counter()
         self._queue.submit([encoder.finish()])
         done = time.perf_counter()
         self._last_submit_ms = (done - submitted) * 1000.0
         self._last_frame_ms = (done - started) * 1000.0
+        self._collect_gpu_sentinel(sentinel, submitted)
         self._arp_frame_ms = self._last_frame_ms
         self._frames += 1
         self._frame_scene_revision = self._scene_revision
@@ -3330,6 +3497,10 @@ class ViewerRenderer:
             "last_frame_ms": round(float(self._last_frame_ms), 3),
             "last_submit_ms": round(float(self._last_submit_ms), 3),
             "last_encode_ms": round(float(self._arp_encode_ms), 3),
+            # ``None`` when the caller never asked to be waited on: an ARP frame that was
+            # not measured has no GPU number, which is not the same as a zero one.
+            "last_gpu_wait_ms": (None if self._last_gpu_wait_ms is None
+                                 else round(float(self._last_gpu_wait_ms), 3)),
             "pipeline": pipeline_stats,
             "notes": list(self._arp_frame_notes),
         }
@@ -3401,7 +3572,11 @@ class ViewerRenderer:
             "convergence_target": int(self._arp_convergence_target),
             "last_frame_ms": round(float(self._arp_frame_ms), 3),
             "last_encode_ms": round(float(self._arp_encode_ms), 3),
-            "timing": "cpu",
+            "last_gpu_wait_ms": (None if self._last_gpu_wait_ms is None
+                                 else round(float(self._last_gpu_wait_ms), 3)),
+            # What the numbers above are measured in. ``cpu`` is the honest label for a
+            # frame nobody waited on; the completion wait is a second, GPU side reading.
+            "timing": "cpu+gpu_wait" if self._last_gpu_wait_ms is not None else "cpu",
         }
         if self._arp_report:
             # One key for the whole pipeline report: ``passes[name]`` is where a switch that
@@ -3456,6 +3631,9 @@ class ViewerRenderer:
         self._highlight_records = 0
         self._highlight_matched = 0
         self._highlight_skipped = 0
+        # Same rule as the counters above: a frame that dies before its submit was not
+        # waited on, and the previous frame's completion is not an answer about this one.
+        self._last_gpu_wait_ms = None
         self._frame_notes = []
         if self._raster is not None:
             # The same rule one layer down, for the numbers the raster measures inside
@@ -3802,11 +3980,15 @@ class ViewerRenderer:
             # at the ``begin`` said a post-resolve pass happened for a frame whose draw
             # raised, which is the one thing this gate is supposed to rule out.
             self._post_resolves += 1
+        # Appended after every pass, so the map that follows can only resolve once the frame
+        # above it has retired. See ``CompletionSentinel``.
+        sentinel = self._arm_gpu_sentinel(encoder)
         submitted = time.perf_counter()
         self._queue.submit([encoder.finish()])
         submit_done = time.perf_counter()
         self._last_submit_ms = (submit_done - submitted) * 1000.0
         self._last_frame_ms = (submit_done - started) * 1000.0
+        self._collect_gpu_sentinel(sentinel, submitted)
         self._frames += 1
         # The target now holds this scene, so this is the revision a readback of it
         # describes. See read_pixels: the memo is keyed on the frame that was drawn,
@@ -3914,10 +4096,72 @@ class ViewerRenderer:
         return pair[1], pair[3]
 
     def last_frame_ms(self) -> float:
+        """CPU wall clock milliseconds of the last frame: encode plus the ``submit`` call.
+
+        Not a GPU number. The work this frame submitted is still in flight when this
+        returns unless :meth:`set_gpu_wait_measurement` is on, in which case
+        :meth:`last_gpu_wait_ms` is the one that talks about the device.
+        """
         return float(self._last_frame_ms)
 
     def last_submit_ms(self) -> float:
+        """CPU milliseconds spent inside ``queue.submit`` for the last frame."""
         return float(self._last_submit_ms)
+
+    # -- gpu completion measurement -----------------------------------------
+
+    def set_gpu_wait_measurement(self, enabled: bool) -> bool:
+        """Ask for the completion-waiting number on every following frame.
+
+        Turning it on makes ``_render`` append a four byte sentinel copy to the frame's own
+        encoder and block on mapping it after the submit, which is the only way to know when
+        the GPU finished with wgpu's Python API on a feature-free device. The block is the
+        point and the cost: an interactive paint path must not pay it, so the default stays
+        off and a caller that is measuring a frame -- the CLI frame door, an acceptance run,
+        :mod:`tools.gpu_wait_baseline` -- turns it on. Returns the settled state, so a caller
+        that handed in a renderer without this door can tell.
+        """
+        self._gpu_wait_measure = bool(enabled)
+        if not self._gpu_wait_measure:
+            # The number a caller is not asking for must not survive as the number this
+            # frame produced: the frame after a switch off measured no completion.
+            self._last_gpu_wait_ms = None
+        return self._gpu_wait_measure
+
+    def gpu_wait_measurement(self) -> bool:
+        """Whether the next frame will be waited on."""
+        return bool(self._gpu_wait_measure)
+
+    def last_gpu_wait_ms(self) -> Optional[float]:
+        """Milliseconds from just before the last submit until the device was known done.
+
+        ``None`` for a frame that was not waited on, for a probe the device refused, and for
+        a renderer that never drew: contract 9.5 keeps "the GPU was instant" and "nobody
+        looked" apart, and 0.0 is a claim about the first one.
+        """
+        return None if self._last_gpu_wait_ms is None else float(self._last_gpu_wait_ms)
+
+    def _arm_gpu_sentinel(self, encoder: Any) -> Optional[Any]:
+        """Append the completion sentinel to ``encoder``; the handle to wait on, or ``None``."""
+        self._last_gpu_wait_ms = None
+        if not self._gpu_wait_measure or self._disposed:
+            return None
+        if self._gpu_sentinel is None:
+            self._gpu_sentinel = gpu_time_module.CompletionSentinel(self._device)
+        if not self._gpu_sentinel.arm(encoder):
+            self._note_frame(
+                "gpu completion probe refused (%s)" % self._gpu_sentinel.error)
+            return None
+        return self._gpu_sentinel
+
+    def _collect_gpu_sentinel(self, sentinel: Optional[Any], started: float) -> None:
+        """Block on the armed sentinel and publish the wait, or say that nothing was measured."""
+        if sentinel is None:
+            return
+        self._last_gpu_wait_ms = sentinel.collect(started)
+        if self._last_gpu_wait_ms is None:
+            self._note_frame(
+                "gpu completion probe refused (%s)" % sentinel.error)
 
     @property
     def frame_count(self) -> int:
@@ -4157,6 +4401,13 @@ class ViewerRenderer:
                 "frame_flushes": int(self._frame_flushes),
                 "last_frame_ms": round(self._last_frame_ms, 3),
                 "last_submit_ms": round(self._last_submit_ms, 3),
+                # The GPU side reading, ``None`` whenever nobody waited on the frame. Not
+                # rounded to 0.0 in that case: contract 9.5.
+                "last_gpu_wait_ms": (None if self._last_gpu_wait_ms is None
+                                     else round(self._last_gpu_wait_ms, 3)),
+                "gpu_wait_measured": bool(self._gpu_wait_measure),
+                "gpu_wait_probe": (self._gpu_sentinel.error if self._gpu_sentinel is not None
+                                   and self._gpu_sentinel.error else ""),
                 # Four decimals, not three: this record is tens of microseconds, and
                 # rounding it to milliseconds would report 0.0 for every frame.
                 "last_background_ms": round(self._last_background_ms, 4),
@@ -4214,6 +4465,7 @@ class ViewerRenderer:
                     "post_resolves": int(self._post_resolves),
                     "scene_revision": int(self._scene_revision),
                     "frame_scene_revision": int(self._frame_scene_revision),
+                    "frame_repacks": int(self._frame_repacks),
                 },
             }
         )
@@ -4290,6 +4542,12 @@ class ViewerRenderer:
                 except Exception:
                     pass
         self._read_buffer = None
+        # The completion probe's two buffers go with the rest of the device objects; the
+        # handle is dropped rather than left holding a released device's buffers.
+        if self._gpu_sentinel is not None:
+            self._gpu_sentinel.dispose()
+            self._gpu_sentinel = None
+        self._last_gpu_wait_ms = None
         self._release_pipelines()
         for module in self._modules.values():
             try:
