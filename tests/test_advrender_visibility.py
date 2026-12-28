@@ -63,6 +63,7 @@ from atreeviewer.render import materials_gpu  # noqa: E402
 from atreeviewer.render import renderer as renderer_module  # noqa: E402
 from atreeviewer.render.advrender import params as arp_params  # noqa: E402
 from atreeviewer.render.advrender import raster as raster_module  # noqa: E402
+from atreeviewer.render.advrender import sources as sources_module  # noqa: E402
 
 SHADER_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(raster_module.__file__))), "shaders")
@@ -428,7 +429,14 @@ class _DrawSet(object):
         # default is therefore a distinct sentinel, not ``None``.
         self._rect = (0, 0, WIDTH, HEIGHT) if rect is _RECT_DEFAULT else rect
         self._rect_error = rect_error
-        storage = int(wgpu.BufferUsage.STORAGE) | int(wgpu.BufferUsage.COPY_DST)
+        # dev2's mask, read from its table rather than restated here. The fixture used to
+        # hand all four streams STORAGE|COPY_DST because the shading pass only ever reads
+        # them as storage arrays; the indexed raster binds the vertex and index pair as real
+        # buffers, so a fixture that kept the old mask validates a draw the device refuses.
+        vertex_usage = _role_usage(sources_module.ROLE_VERTEX)
+        index_usage = _role_usage(sources_module.ROLE_INDEX)
+        params_usage = _role_usage(sources_module.ROLE_PARAMS)
+        table_usage = _role_usage(sources_module.ROLE_TABLE)
         normals = np.zeros((len(positions), 3), np.float32)
         normals[:, 2] = 1.0
         tangents = np.zeros((len(positions), 4), np.float32)
@@ -437,12 +445,14 @@ class _DrawSet(object):
         colors = np.ones((len(positions), 4), np.float32)
         block = geometry_module.pack_vertices(
             positions, normals, tangents, colors, [uvs, uvs, uvs, uvs])
-        self.vertex_buffer = _buffer(device, "arp-test-vertices", block.tobytes(), storage)
+        self.vertex_buffer = _buffer(device, "arp-test-vertices", block.tobytes(),
+                                     vertex_usage)
         self.index_buffer = _buffer(device, "arp-test-indices",
-                                    indices.astype(np.uint32).tobytes(), storage)
+                                    indices.astype(np.uint32).tobytes(), index_usage)
         self.params_buffer = _buffer(device, "arp-test-params",
-                                    np.asarray(params_rows, np.float32).tobytes(), storage)
-        self.table_buffer = _buffer(device, "arp-test-table", table_rows, storage)
+                                    np.asarray(params_rows, np.float32).tobytes(),
+                                    params_usage)
+        self.table_buffer = _buffer(device, "arp-test-table", table_rows, table_usage)
         self.disposed = False
 
     def screen_rect(self, index, ctx):
@@ -456,6 +466,20 @@ class _DrawSet(object):
         for name in ("vertex_buffer", "index_buffer", "params_buffer", "table_buffer"):
             getattr(self, name)._release()
         self.disposed = True
+
+
+def _role_usage(role):
+    # type: (str) -> int
+    """The usage mask ``sources.py`` gives one merged stream, from ``BUFFER_USAGES``.
+
+    The one place the product turns dev2's role names into ``wgpu`` flags is
+    ``ArpSourceStore._ensure``; repeating the mask here would let the fixture keep passing
+    after production narrowed it, which is the opposite of what a stand-in is for.
+    """
+    usage = 0
+    for name in sources_module.BUFFER_USAGES[role]:
+        usage |= int(getattr(wgpu.BufferUsage, name))
+    return usage
 
 
 def _buffer(device, label, payload, usage):
@@ -1261,9 +1285,13 @@ class _FeatureDevice(_CullDevice):
 
     ``wgpu`` exposes ``device.features`` as a set of enum-like strings, and
     ``ArpVisibilityStage`` asks it once and caches the answer. That is the whole gate for
-    the indexed raster: a product device asks for nothing, so it never builds one, and a
-    caller that passes ``required_features=("primitive-index",)`` -- which the shipped
-    ``render/device.py`` does not do yet -- gets the ``draw_indexed`` variants.
+    the indexed raster. The shipped ``render/device.py`` now asks for ``primitive-index``,
+    but as a *preferred* feature: ``device_util.PREFERRED_FEATURES`` reaches wgpu through
+    ``preconfigure_default_device``, which intersects the wish with ``adapter.features``, so
+    a device either carries it and the ``draw_indexed`` variants get built or it does not
+    and they are never compiled. A call that names its own backend or its own
+    ``required_features`` bypasses that door and stays feature-minimal, which is why this
+    stand-in is the only way both halves get exercised without a second adapter.
     """
 
     def __init__(self, features=("primitive-index",), indexed_refusal=None):
@@ -1972,9 +2000,15 @@ class ArpVisibilityGpuTest(unittest.TestCase):
         # type: () -> None
         """SPEC 5.2: ``dispose`` gives back every buffer, pipeline, layout and group.
 
-        The shader module is the one exception and it is deliberate: it belongs to dev1's
-        loader cache, which is shared by every ARP stage in the session, so a stage that
-        released it would break its two siblings. The count excludes it by name.
+        A shader module is the one exception, and the exception is about ownership, not
+        about the method that made it. A module from the loader cache is shared by every ARP
+        stage in the session, so a stage that released it would break its two siblings and
+        SPEC 5.2 does not ask it to. The indexed raster's module is not from that cache:
+        ``enable primitive_index;`` has to precede ``arp_abi.wgsl``, which the loader puts
+        first, so the stage assembles the text and compiles it itself -- which makes the
+        module the stage's, and this test has to require its release. Filtering by the name
+        ``create_shader_module`` covered the first case by accident and contradicts the
+        second, so the objects held by the cache are filtered by identity instead.
         """
         device = _STATE["device"]
         created = []
@@ -1995,7 +2029,7 @@ class ArpVisibilityGpuTest(unittest.TestCase):
                 def wrapper(*args, **kwargs):
                     # type: (*object, **object) -> object
                     result = value(*args, **kwargs)
-                    created.append(name)
+                    created.append((name, result))
                     original = result._release
 
                     def _release():
@@ -2026,7 +2060,11 @@ class ArpVisibilityGpuTest(unittest.TestCase):
         recorder = _Recorder(device)
         stage = raster_module.ArpVisibilityStage(recorder, _STATE["adapter"])
         stage.ensure(_context())
-        built = [name for name in created if name != "create_shader_module"]
+        # Ownership, not the method name: a module the loader is holding was handed over,
+        # not created here, and SPEC 5.2 does not ask for its release. The indexed module
+        # is absent from that cache, so it stays in the count and must be given back.
+        held = {id(module) for module in _install_loader_stand_in().cache.values()}
+        built = [name for name, obj in created if id(obj) not in held]
         self.assertGreater(len(built), 0, "the stage created nothing at all")
         print("\nvisibility stage created %d device objects: %s"
               % (len(built), sorted(set(built))))
