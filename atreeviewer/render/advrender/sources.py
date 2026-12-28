@@ -1048,11 +1048,11 @@ class ArpDrawSet:
             if self._rect_token != token:
                 self._rects = {}
                 self._rect_token = token
-            else:
-                found = self._rects.get(position)
-                if found is not None:
-                    self._count_rect(found[0], found[1])
-                    return found[0]
+                self._fill_rects(matrix, camera_problem, width, height)
+            found = self._rects.get(position)
+            if found is not None:
+                self._count_rect(found[0], found[1])
+                return found[0]
         rect, expanded = self._project(self.records[position], position, matrix,
                                        camera_problem, width, height)
         if memoised:
@@ -1096,11 +1096,40 @@ class ArpDrawSet:
         if corners is True:
             return ((0, 0, int(width), int(height)), True)
         x0, y0, x1, y1 = corners
-        left = max(0, int(np.floor(x0)))
-        top = max(0, int(np.floor(y0)))
-        right = min(int(width), int(np.ceil(x1)))
-        bottom = min(int(height), int(np.ceil(y1)))
-        return ((left, top, max(0, right - left), max(0, bottom - top)), False)
+        return (_clamp_rect(x0, y0, x1, y1, width, height), False)
+
+    def _fill_rects(self, matrix: Any, camera_problem: Optional[str],
+                    width: Optional[int], height: Optional[int]) -> None:
+        """Project every row of the table at once into :attr:`_rects`.
+
+        :meth:`screen_rect` memoises per row, but the memo only survives as long as the set
+        does, and a frame that re-plans gets a fresh set: the 292 leaf rows of the Yoshino
+        tree were therefore projected one at a time, fifteen numpy calls each, which measured
+        as the bulk of the shading pass's cpu. The rows this cannot answer silently are left
+        out so :meth:`_project` still runs for them and says why.
+        """
+        if camera_problem is not None or width is None or height is None:
+            return
+        if width <= 0 or height <= 0:
+            for position in range(len(self.records)):
+                if self.records[position].world_box is not None:
+                    self._rects[position] = ((0, 0, 0, 0), False)
+            return
+        positions = [i for i, record in enumerate(self.records)
+                     if record.world_box is not None]
+        if not positions:
+            return
+        outcomes = _corner_texels_batch(
+            [self.records[i].world_box for i in positions], matrix, width, height)
+        for position, corners in zip(positions, outcomes):
+            if corners is None:
+                self._rects[position] = (None, False)
+            elif corners is True:
+                self._rects[position] = ((0, 0, int(width), int(height)), True)
+            else:
+                self._rects[position] = (
+                    _clamp_rect(corners[0], corners[1], corners[2], corners[3],
+                                width, height), False)
 
     def screen_rects(self, ctx: Any) -> Tuple[Optional[Tuple[int, int, int, int]], ...]:
         """Every row's scissor box, in table order: the per pass convenience."""
@@ -1455,6 +1484,78 @@ def _viewport_size(ctx: Any, camera: Any) -> Tuple[Optional[int], Optional[int]]
     return None, None
 
 
+def _box_corners(box: Any) -> np.ndarray:
+    """One world box as the ``(8, 4)`` homogeneous corners ``_corner_texels`` projects."""
+    xs = (float(box[0][0]), float(box[1][0]))
+    ys = (float(box[0][1]), float(box[1][1]))
+    zs = (float(box[0][2]), float(box[1][2]))
+    return np.array([(x, y, z, 1.0) for x in xs for y in ys for z in zs], np.float64)
+
+
+def _clamp_rect(x0: float, y0: float, x1: float, y1: float,
+                width: int, height: int) -> Tuple[int, int, int, int]:
+    """Projected corner extents as the scissor box, clamped into the viewport."""
+    left = max(0, int(np.floor(x0)))
+    top = max(0, int(np.floor(y0)))
+    right = min(int(width), int(np.ceil(x1)))
+    bottom = min(int(height), int(np.ceil(y1)))
+    return (left, top, max(0, right - left), max(0, bottom - top))
+
+
+def _corner_texels_batch(boxes: Sequence[Any], matrix: np.ndarray,
+                         width: int, height: int) -> List[Any]:
+    """``_corner_texels`` for a whole table in one matmul.
+
+    Every box is stacked into a single ``(M * 8, 4)`` array, projected once, and reduced with
+    a masked ``min``/``max``, so a frame pays one numpy call per stage instead of fifteen per
+    draw. The arithmetic is the function above's, in the same order: the same float64 corner
+    construction, the same ``clip @ M.T``, the same ``weight > 1e-6`` front test, the same
+    ``arp_texel`` mapping. Per box the answer is one of ``None`` (nothing in front of the eye,
+    or a clip that is not finite), ``True`` (it straddles the eye plane, or a texel that is not
+    finite) and ``(x0, y0, x1, y1)``, and ``None``/``True`` are handed back unresolved for
+    :meth:`ArpDrawSet._project` to turn into a rect, because which of the two it was changes
+    what the caller says about the draw.
+    """
+    count = len(boxes)
+    if not count:
+        return []
+    corners = np.stack([_box_corners(box) for box in boxes]).reshape(count * 8, 4)
+    clip = corners @ matrix.astype(np.float64).T
+    shape = (count, 8)
+    finite = np.isfinite(clip).all(axis=1).reshape(shape).all(axis=1)
+    weight = clip[:, 3]
+    front = (weight > 1.0e-6).reshape(shape)
+    any_front = front.any(axis=1)
+    all_front = front.all(axis=1)
+    # A box that is not wholly in front never reaches the division below, so the weight is
+    # only ever read where it already passed the 1e-6 gate.
+    safe = np.where(front.reshape(-1), weight, 1.0)
+    ndc = clip[:, :3] / safe[:, None]
+    texel_x = (ndc[:, 0] * 0.5 + 0.5) * float(width)
+    texel_y = (0.5 - ndc[:, 1] * 0.5) * float(height)
+    texels_finite = (np.isfinite(texel_x) & np.isfinite(texel_y)).reshape(shape).all(axis=1)
+    # Whatever a box never uses is pushed out of the reduction rather than masked afterwards,
+    # so the surviving entries are exactly the ones ``_corner_texels`` would have min/maxed.
+    usable = (finite & any_front & all_front & texels_finite)[:, None]
+    xs = np.where(usable, texel_x.reshape(shape), np.inf)
+    ys = np.where(usable, texel_y.reshape(shape), np.inf)
+    x0 = xs.min(axis=1)
+    y0 = ys.min(axis=1)
+    x1 = np.where(usable, texel_x.reshape(shape), -np.inf).max(axis=1)
+    y1 = np.where(usable, texel_y.reshape(shape), -np.inf).max(axis=1)
+    out: List[Any] = []
+    for row in range(count):
+        if not bool(finite[row]) or not bool(any_front[row]):
+            out.append(None)
+        elif not bool(all_front[row]):
+            out.append(True)
+        elif not bool(texels_finite[row]):
+            out.append(True)
+        else:
+            out.append((float(x0[row]), float(y0[row]), float(x1[row]), float(y1[row])))
+    return out
+
+
 def _corner_texels(box: Any, matrix: np.ndarray, width: int, height: int) -> Any:
     """Projected corners as ``(x0, y0, x1, y1)`` float texels.
 
@@ -1463,10 +1564,7 @@ def _corner_texels(box: Any, matrix: np.ndarray, width: int, height: int) -> Any
     mirrors ``arp_texel`` in ``arp_abi.wgsl`` -- x from ``ndc.x * 0.5 + 0.5``, y from ``0.5 -
     ndc.y * 0.5`` -- so the cpu rect and the shader's texel land on the same pixel.
     """
-    xs = (float(box[0][0]), float(box[1][0]))
-    ys = (float(box[0][1]), float(box[1][1]))
-    zs = (float(box[0][2]), float(box[1][2]))
-    corners = np.array([(x, y, z, 1.0) for x in xs for y in ys for z in zs], np.float64)
+    corners = _box_corners(box)
     clip = corners @ matrix.astype(np.float64).T
     if not bool(np.all(np.isfinite(clip))):
         return None
