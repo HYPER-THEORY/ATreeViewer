@@ -16,19 +16,47 @@
 // prefixed: the fragment stage evaluates nothing, and the two DrawParams lanes this
 // pass touches are read as raw vec4 words so no second copy of that ABI appears here.
 //
-// Why the draw is non-indexed even though an index list exists
-// ------------------------------------------------------------
-// The visibility buffer has to name the *primitive* (SPEC 5.1, lane y), and this
-// machine's wgpu refuses @builtin(primitive_index) in a fragment stage -- measured,
-// "the primitive_index extension is not supported in the current environment" -- and
-// @builtin(barycentrics) is refused too. Both would have been the cheap way.
-// So instead of binding the merged index list as an index buffer, this pass issues
-// draw(index_count) and lets @builtin(vertex_index) name a SLOT IN THE INDEX LIST.
-// The vertex stage then reads the vertex id out of arp_indices itself and fetches the
-// attribute record from arp_vertices as storage. That costs three vertex invocations
-// per triangle instead of sharing the two seam vertices, which for a pass whose whole
-// fragment stage is one vec4 store is the cheaper side of the bargain, and it makes
-// the primitive id exact: prim = index_base + vertex_index / 3u.
+// Why the visibility raster has two shapes, and only one of them is in this file
+// -----------------------------------------------------------------------------
+// The visibility buffer has to name the *primitive* (SPEC 5.1, lane y).
+//
+// The non-indexed trio below (``vs_mesh``/``vs_voxel`` + ``fs_main``) is the shipped
+// form: it issues draw(index_count) so @builtin(vertex_index) names a SLOT IN THE
+// MERGED INDEX LIST, and the vertex stage reads the vertex id out of arp_indices
+// itself and fetches the attribute record from arp_vertices as storage. That costs one
+// vertex invocation per index slot -- three per triangle -- and it makes the primitive
+// id exact as prim = prim_base + vertex_index / 3u. It was written that way because
+// @builtin(primitive_index) looked unavailable on this machine: measured, "the
+// primitive_index extension is not supported in the current environment", and
+// @builtin(barycentrics) is refused too. That measurement was taken on a device that
+// had not asked for the ``primitive-index`` feature, and it was wrong about the reason.
+//
+// The indexed trio -- ``vs_mesh_indexed``/``vs_voxel_indexed`` + ``fs_indexed``, in
+// ``arp_mesh_indexed.wgsl``, never here -- draws the same ranges with
+// draw_indexed(index_count, 1, index_base, vertex_base, 0) against the merged streams bound
+// as a real index buffer and vertex buffer, so one box costs its 8 corner records instead
+// of 36 index slots, and the primitive id comes from @builtin(primitive_index) in the
+// FRAGMENT stage. It lives in a file of its own because a module that mentions that builtin
+// is refused at PARSE time by a device that has not requested the feature, and the shipped
+// entry points above have to keep compiling for every device. Re-measured on wgpu-py 0.33 /
+// wgpu-native, Vulkan, NVIDIA RTX 4070 SUPER:
+//   * the builtin is refused at the VERTEX stage even with the feature and the enable
+//     directive: "Built-in PrimitiveIndex is not available at this stage". The vertex
+//     stage is NOT a different query here; the candidate form this file was expected to
+//     move to does not exist on this backend.
+//   * it is accepted at the FRAGMENT stage, which is the only stage that needs it: the
+//     id is written per texel, so a flat varying was never required.
+//   * both stages additionally need ``enable primitive_index;`` at the top of the module
+//     AND ``primitive-index`` in the device's required features. Without the feature the
+//     directive itself is refused: "unsupported enable-extension".
+//
+// Why prim cannot come from vertex_index once the draw is indexed
+// --------------------------------------------------------------
+// Measured on the same device: for an INDEXED draw, @builtin(vertex_index) is the index
+// VALUE plus base_vertex, not the position of the index in the list. It stops counting
+// 0..index_count and starts naming vertices, so slot / 3u stops being a primitive id.
+// That is what makes the fragment builtin load-bearing rather than cosmetic, and it is
+// why the two trios are kept apart instead of one entry point serving both.
 //
 // Geometry-local index convention (dev2 ABI, SPEC 6.5)
 // ----------------------------------------------------

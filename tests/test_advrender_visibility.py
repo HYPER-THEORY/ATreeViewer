@@ -98,7 +98,8 @@ SHIPPED_SHADERS = (
     "background.wgsl", "common.wgsl", "debug.wgsl", "highlight.wgsl", "mesh.wgsl",
     "voxel.wgsl", "voxel_compute.wgsl", "voxel_resolve.wgsl",
 )
-ARP_SHADERS = ("arp_abi.wgsl", "arp_ground.wgsl", "arp_mesh.wgsl", "arp_shade.wgsl")
+ARP_SHADERS = ("arp_abi.wgsl", "arp_ground.wgsl", "arp_mesh.wgsl",
+               "arp_mesh_indexed.wgsl", "arp_shade.wgsl")
 
 _STATE = {}
 
@@ -746,6 +747,17 @@ def _source(name):
         return handle.read().decode("ascii")
 
 
+def _code(name):
+    # type: (str) -> str
+    """One ARP source with its ``//`` prose dropped.
+
+    These headers quote the driver refusals they exist because of, so a gate on what a
+    module *compiles* has to look past them: "arp_mesh.wgsl must not name primitive_index"
+    would otherwise fail on the sentence that explains why the compiled form must not.
+    """
+    return "\n".join(line.split("//", 1)[0] for line in _source(name).splitlines())
+
+
 def _struct_fields(text, name):
     # type: (str, str) -> list
     """The ``name: type`` members of one WGSL struct, in declaration order."""
@@ -955,8 +967,14 @@ class ArpRasterSourceTest(unittest.TestCase):
         self.assertNotIn("read_shader", text,
                          "renderer.read_shader prefixes common.wgsl unconditionally")
         # Every pipeline this module builds is single sample.
-        self.assertEqual(len(re.findall(r'"count":\s*1', text)), 3,
-                         "each of the three stages declares one multisample block")
+        blocks = len(re.findall(r'"count":\s*1', text))
+        self.assertEqual(blocks, text.count("multisample="),
+                         "a descriptor in raster.py carries a multisample block that does "
+                         "not pin count 1")
+        self.assertEqual(blocks, 4,
+                         "three stages, and the visibility stage builds each descriptor "
+                         "twice: the non indexed one every device gets and the indexed one "
+                         "a primitive-index device asks for")
 
     def test_stand_in_loader_refuses_a_duplicate_include(self):
         # type: () -> None
@@ -1113,16 +1131,21 @@ class _CpuBuffer(_CpuStub):
 class _CpuRenderPass(object):
     """The render pass: keeps the pipeline of every draw, in the order it was bound.
 
-    Two ledgers, because the draw loop is allowed to bind a pipeline once and draw several
-    rows with it. ``bound`` is appended on ``draw`` with whatever is in effect, so it stays
-    row aligned and a skipped ``set_pipeline`` cannot shorten it; ``binds`` is appended on
-    ``set_pipeline``, which is the count the memo exists to reduce.
+    Three ledgers. ``bound`` is appended on ``draw`` with whatever is in effect, not on
+    ``set_pipeline``, because the draw loop binds a pipeline once and draws several rows with
+    it -- a skipped rebind must not shorten a row-aligned history. ``binds`` is appended on
+    ``set_pipeline``, which is the count that memo exists to reduce. ``ops`` records the
+    calls that are not a pipeline bind: which draw method a row turned into, and what
+    buffers went under the vertex and index slots. ``draw`` and ``draw_indexed`` take the
+    same ``index_count`` as their first argument and mean completely different things by it,
+    so the cull cases alone can ignore it.
     """
 
-    def __init__(self, bound, binds=None):
-        # type: (list, object) -> None
+    def __init__(self, bound, binds=None, ops=None):
+        # type: (list, object, object) -> None
         self.bound = bound
         self.binds = binds
+        self.ops = [] if ops is None else ops
         self.current = None
 
     def set_viewport(self, *args, **kwargs):
@@ -1143,9 +1166,22 @@ class _CpuRenderPass(object):
         if self.binds is not None:
             self.binds.append(pipeline)
 
+    def set_vertex_buffer(self, *args, **kwargs):
+        # type: (*object, **object) -> None
+        self.ops.append(("set_vertex_buffer", args))
+
+    def set_index_buffer(self, *args, **kwargs):
+        # type: (*object, **object) -> None
+        self.ops.append(("set_index_buffer", args))
+
     def draw(self, *args, **kwargs):
         # type: (*object, **object) -> None
         self.bound.append(self.current)
+        self.ops.append(("draw", args))
+
+    def draw_indexed(self, *args, **kwargs):
+        # type: (*object, **object) -> None
+        self.ops.append(("draw_indexed", args))
 
     def end(self):
         # type: () -> None
@@ -1153,14 +1189,15 @@ class _CpuRenderPass(object):
 
 
 class _CpuEncoder(object):
-    def __init__(self, bound, binds=None):
-        # type: (list, object) -> None
+    def __init__(self, bound, binds=None, ops=None):
+        # type: (list, object, object) -> None
         self.bound = bound
         self.binds = binds
+        self.ops = [] if ops is None else ops
 
     def begin_render_pass(self, **kwargs):
         # type: (**object) -> _CpuRenderPass
-        return _CpuRenderPass(self.bound, self.binds)
+        return _CpuRenderPass(self.bound, self.binds, self.ops)
 
 
 class _CullDevice(object):
@@ -1217,6 +1254,30 @@ class _CullDevice(object):
     def create_command_encoder(self, **kwargs):
         # type: (**object) -> _CpuEncoder
         return _CpuEncoder(self.bound, self.binds)
+
+
+class _FeatureDevice(_CullDevice):
+    """The same recorder, on a device that advertises one feature.
+
+    ``wgpu`` exposes ``device.features`` as a set of enum-like strings, and
+    ``ArpVisibilityStage`` asks it once and caches the answer. That is the whole gate for
+    the indexed raster: a product device asks for nothing, so it never builds one, and a
+    caller that passes ``required_features=("primitive-index",)`` -- which the shipped
+    ``render/device.py`` does not do yet -- gets the ``draw_indexed`` variants.
+    """
+
+    def __init__(self, features=("primitive-index",), indexed_refusal=None):
+        # type: (object, object) -> None
+        _CullDevice.__init__(self)
+        self.features = set(features or ())
+        self._indexed_refusal = indexed_refusal
+
+    def create_render_pipeline(self, **kwargs):
+        # type: (**object) -> _CpuStub
+        label = str(kwargs.get("label") or "")
+        if self._indexed_refusal is not None and "indexed" in label:
+            raise self._indexed_refusal("refusing the indexed descriptor in a test")
+        return _CullDevice.create_render_pipeline(self, **kwargs)
 
 
 class _CullDrawSet(object):
@@ -1450,6 +1511,289 @@ class ArpVisibilityCullTest(unittest.TestCase):
                          "mesh single, mesh double and one voxel variant: a voxel's "
                          "two_sided flag changes nothing in its descriptor")
         self.assertIs(bound[2], bound[3], "the two voxel rows bind different objects")
+
+
+# ---------------------------------------------------------------------------
+# The indexed raster: what a device that asked for primitive-index builds
+# ---------------------------------------------------------------------------
+
+class ArpVisibilityIndexedTest(unittest.TestCase):
+    """The ``draw_indexed`` variants, and the one gate that lets them exist at all.
+
+    ``arp_mesh.wgsl`` expands every box into 36 non indexed vertices because the primitive
+    id has to come from ``vertex_index / 3u``, and that only counts primitives while the
+    draw is non indexed. Measured on wgpu-py 0.33 / wgpu-native, Vulkan, NVIDIA GeForce
+    RTX 4070 SUPER, the builtin the indexed form needs -- ``@builtin(primitive_index)`` --
+    is refused at the VERTEX stage and accepted at the FRAGMENT stage, and a module that
+    mentions it at all is refused unless it carries ``enable primitive_index;`` AND the
+    device requested ``primitive-index``. So the fast form cannot live in the shipped file:
+    the shipped module would stop compiling on every device that has not asked, which is
+    every device the product creates. These cases hold that split in place from both sides:
+    the builtin appears in exactly one file, the shipped descriptors do not move when the
+    feature is absent, and when it is present the draw call carries the merged offsets.
+    """
+
+    def setUp(self):
+        # type: () -> None
+        _install_loader_stand_in().clear_cache()
+
+    def tearDown(self):
+        # type: () -> None
+        _install_loader_stand_in().clear_cache()
+
+    @staticmethod
+    def _stage(device, records):
+        # type: (object, tuple) -> tuple
+        """(pipelines bound, ops, stats, notes) for ``records`` on ``device``."""
+        draws = _CullDrawSet(())
+        draws.records = tuple(records)
+        draws.vertex_buffer = _CpuBuffer(1 << 16, 0)
+        draws.index_buffer = _CpuBuffer(1 << 16, 0)
+        state = _state()
+        ctx = _Context(
+            camera=_camera_block(), params=_params_block(state), shadow=_shadow_block(),
+            state=state, draws=draws,
+            scene_aabb=((-HALF, -HALF, 0.0), (HALF, HALF, 0.0)),
+            scene_radius=1.4142135, frame_group=_CpuStub("frame_group"),
+            targets=_CullTargets())
+        stage = raster_module.ArpVisibilityStage(device)
+        try:
+            stage.ensure(ctx)
+            built = list(device.pipelines)
+            encoder = device.create_command_encoder(label="arp-cpu")
+            stage.encode(encoder, ctx, ctx.targets)
+            return built, list(encoder.ops), stage.stats(), stage.notes()
+        finally:
+            stage.dispose()
+
+    # ------------------------------------------------------------------ the split
+    def test_the_builtin_appears_in_one_file_and_the_feature_gate_in_the_other(self):
+        # type: () -> None
+        """The shipped module may not mention the builtin; the indexed one must."""
+        stage = raster_module.ArpVisibilityStage
+        shipped = _code("arp_mesh.wgsl")
+        self.assertNotIn("primitive_index", shipped,
+                         "arp_mesh.wgsl carries the builtin, so a device that has not "
+                         "asked for primitive-index cannot compile the shipped raster")
+        self.assertNotIn("enable ", shipped)
+        indexed = _install_loader_stand_in().read_arp_source(
+            stage.INDEXED_SHADER, stage.INDEXED_INCLUDES)
+        self.assertIn("@builtin(primitive_index)", indexed)
+        self.assertIn("@fragment", indexed)
+        # The vertex stage refuses the builtin on this backend, so taking it there and
+        # passing it down is not a form this file may regress into.
+        for chunk in re.findall(r"@vertex\s*\n\s*fn[^{]*\{", _code("arp_mesh_indexed.wgsl")):
+            self.assertNotIn("primitive_index", chunk, chunk)
+        # The enable directive has to precede every item of the ASSEMBLED module, and the
+        # loader puts arp_abi.wgsl in front, so the stage prepends it to the text.
+        probe = types.SimpleNamespace(SHADER=stage.SHADER,
+                                      INDEXED_SHADER=stage.INDEXED_SHADER,
+                                      INDEXED_INCLUDES=stage.INDEXED_INCLUDES)
+        source = raster_module.ArpVisibilityStage._indexed_source(probe)
+        self.assertTrue(source.startswith(raster_module.PRIMITIVE_INDEX_ENABLE),
+                        source.splitlines()[:2])
+
+    def test_the_shared_position_block_is_a_verbatim_copy(self):
+        # type: () -> None
+        """The two rasters reach a corner through the same three lines, or these fail.
+
+        ``arp_mesh_indexed.wgsl`` cannot include ``arp_mesh.wgsl`` -- SPEC 14 treats a file
+        that declares bindings as an entry file and the loader refuses it -- so the binding
+        lines, the DrawParams stride and ``arp_row_transform`` are copied. Copied text drifts
+        unless something pins it, and a drifted transform is a tree drawn in two places.
+        """
+        shipped = _source("arp_mesh.wgsl")
+        indexed = _source("arp_mesh_indexed.wgsl")
+        for line in ("@group(0) @binding(0) var<uniform> arp_camera: ArpCamera;",
+                     "@group(0) @binding(4) var<storage, read> arp_draws: array<ArpDraw>;",
+                     "@group(0) @binding(5) var<uniform> arp_scratch: vec4<u32>;",
+                     "@group(3) @binding(0) var<storage, read> arp_draw_params: "
+                     "array<vec4<f32>>;",
+                     "const ARP_PARAM_VEC4S: u32 = 8u;"):
+            self.assertIn(line, shipped, "%s is not in arp_mesh.wgsl any more" % line)
+            self.assertIn(line, indexed, "%s is not copied into the indexed file" % line)
+        pattern = re.compile(r"fn arp_row_transform\(params_row: u32\)[\s\S]*?\n\}")
+        head = pattern.search(shipped)
+        tail = pattern.search(indexed)
+        self.assertIsNotNone(head)
+        self.assertIsNotNone(tail, "the indexed file has no arp_row_transform to pin")
+        self.assertEqual(head.group(0), tail.group(0),
+                         "the two arp_row_transform definitions have drifted apart")
+
+    def test_the_indexed_header_records_what_the_driver_answered(self):
+        # type: () -> None
+        """The probe result lives with the code that needs it, not only in a report."""
+        # The findings are quoted in the header, and a header comment wraps: fold
+        # the ``//`` markers away and the line breaks with them before comparing.
+        text = " ".join(re.sub(r"//+", " ",
+                             _source("arp_mesh_indexed.wgsl")).split())
+        for finding in ("the `primitive_index` enable extension is not enabled",
+                        "the `primitive_index` extension is not supported in the current "
+                        "environment",
+                        "Built-in PrimitiveIndex is not available at this stage",
+                        "it is an entry file and cannot be included"):
+            self.assertIn(finding, text, "the header no longer records: %s" % finding)
+
+    # ------------------------------------------------------------- the feature gate
+    def test_a_device_that_did_not_ask_builds_exactly_the_shipped_three(self):
+        # type: () -> None
+        """No feature, no new object: the inertness the byte identity gate depends on."""
+        built, ops, stats, notes = self._stage(_CullDevice(), self._ROWS)
+        self.assertEqual(notes, [], notes)
+        self.assertEqual([p.descriptor["label"] for p in built],
+                         ["arp-visibility-mesh-back", "arp-visibility-mesh-none",
+                          "arp-visibility-voxel-back"],
+                         "a device without primitive-index built something new")
+        self.assertEqual([name for name, _ in ops if name in ("draw", "draw_indexed")],
+                         ["draw"] * len(self._ROWS), ops)
+        self.assertNotIn("index_slots", stats)
+        self.assertNotIn("indexed_pipelines", stats)
+        self.assertEqual(stats["vertex_slots"],
+                         sum(row.index_count for row in self._ROWS), stats)
+
+    def test_a_device_that_asked_still_builds_the_shipped_three(self):
+        # type: () -> None
+        """The fallback is compiled first, because a driver can change its mind mid build."""
+        built, _ops, _stats, notes = self._stage(_FeatureDevice(), self._ROWS)
+        self.assertEqual(notes, [], notes)
+        labels = [p.descriptor["label"] for p in built]
+        for label in ("arp-visibility-mesh-back", "arp-visibility-mesh-none",
+                      "arp-visibility-voxel-back"):
+            self.assertIn(label, labels, labels)
+        self.assertEqual(len([label for label in labels if "indexed" in label]), 3, labels)
+
+    def test_an_indexed_pipeline_binds_the_merged_streams_as_buffers(self):
+        # type: () -> None
+        """Stride 128, one float32x4 at offset 0, and the same cull table as the shipped one.
+
+        The vertex state is the only thing that differs from the shipped descriptor: the
+        merged record reaches the stage as an attribute instead of being read out of a
+        storage array, and the merged index list reaches the fetch as an index buffer.
+        """
+        built, _ops, _stats, notes = self._stage(_FeatureDevice(), self._ROWS)
+        self.assertEqual(notes, [], notes)
+        indexed = [p.descriptor for p in built if "indexed" in p.descriptor["label"]]
+        shipped = [p.descriptor for p in built if "indexed" not in p.descriptor["label"]]
+        self.assertEqual(len(indexed), len(shipped),
+                         "the indexed table does not cover the variants the rows name")
+        for descriptor in indexed:
+            self.assertEqual(descriptor["vertex"]["buffers"],
+                             [dict(raster_module.INDEXED_VERTEX_STATE)],
+                             descriptor["label"])
+            self.assertEqual(descriptor["vertex"]["buffers"][0]["array_stride"], 128)
+            self.assertEqual(descriptor["fragment"]["entry_point"], "fs_indexed")
+            self.assertEqual(descriptor["depth_stencil"]["depth_compare"],
+                             wgpu.CompareFunction.less)
+            self.assertEqual(descriptor["multisample"]["count"], 1)
+            self.assertEqual(descriptor["vertex"]["entry_point"][-len("indexed"):], "indexed")
+        # Same rows, same variants, same cull answer, whatever the entry point is called.
+        self.assertEqual([d["primitive"]["cull_mode"] for d in indexed],
+                         [d["primitive"]["cull_mode"] for d in shipped])
+
+    def test_an_indexed_draw_carries_the_merged_offsets(self):
+        # type: () -> None
+        """``draw_indexed(count, 1, index_base, vertex_base, 0)``, once per row.
+
+        ``index_base`` is where the row's range sits in the merged list, which is what
+        ``ArpDraw.prim_base = index_base / 3`` already says, and ``vertex_base`` turns the
+        geometry local index values back into merged record offsets -- the rule
+        ``shadow._draw_range`` encodes for these same two buffers. Get either one wrong and
+        the id the raster writes names a triangle the shading pass will not rebuild.
+        """
+        built, ops, stats, notes = self._stage(_FeatureDevice(), self._ROWS)
+        self.assertEqual(notes, [], notes)
+        binds = [args for name, args in ops if name == "set_vertex_buffer"]
+        indices = [args for name, args in ops if name == "set_index_buffer"]
+        self.assertEqual(len(binds), 1, "the merged streams are bound per row")
+        self.assertEqual(len(indices), 1)
+        draws = [args for name, args in ops if name == "draw_indexed"]
+        self.assertEqual(len(draws), len(self._ROWS), ops)
+        for args, row in zip(draws, self._ROWS):
+            self.assertEqual(args, (row.index_count, 1, row.index_base, row.vertex_base, 0),
+                             "%r for a row at index_base %d vertex_base %d" % (
+                                 args, row.index_base, row.vertex_base))
+        self.assertNotIn("draw", [name for name, _ in ops])
+        self.assertEqual(stats["index_slots"],
+                         sum(row.index_count for row in self._ROWS), stats)
+        self.assertEqual(stats["primitives"], stats["index_slots"] // 3, stats)
+
+    def test_a_voxel_row_costs_eight_records_and_not_thirty_six_slots(self):
+        # type: () -> None
+        """The whole point: one box, 36 index slots, 8 vertex invocations.
+
+        ``voxel._BOX_TRIANGLES`` stages twelve counter clockwise triangles per box out of
+        eight corners, so a voxel row's range spans ``index_count / 36 * 8`` records however
+        the order goes. The shipped form asks the vertex stage for 36 of them.
+        """
+        _built, _ops, stats, notes = self._stage(_FeatureDevice(), self._ROWS)
+        self.assertEqual(notes, [], notes)
+        voxel = raster_module.ARP_FLAG_VOXEL
+        want = sum((row.index_count // 36) * 8 if row.flags & voxel else row.index_count
+                   for row in self._ROWS)
+        self.assertEqual(stats["vertex_records"], want, stats)
+        self.assertEqual(stats["index_slots"], 36 + 36 + 108, stats)
+        self.assertLess(stats["vertex_records"], stats["index_slots"])
+        self.assertNotIn("vertex_slots", stats,
+                         "an indexed frame counted both ways: %r" % (stats,))
+
+    def test_a_refused_indexed_descriptor_keeps_the_shipped_draw(self):
+        # type: () -> None
+        """A driver that changes its mind costs the fast path, not the frame.
+
+        ``_disable_indexed`` is the only place a build failure may land: a stage that latched
+        down here would drop the visibility plane and turn every pixel into sky.
+        """
+        built, ops, stats, notes = self._stage(
+            _FeatureDevice(indexed_refusal=RuntimeError), self._ROWS)
+        self.assertEqual(len(notes), 1, notes)
+        self.assertIn("indexed visibility disabled, non indexed draw kept", notes[0])
+        self.assertNotIn("draw_indexed", [name for name, _ in ops])
+        self.assertEqual([name for name, _ in ops if name == "draw"],
+                         [name for name, _ in ops if name in ("draw", "draw_indexed")])
+        self.assertTrue(stats["active"], stats)
+        self.assertEqual(stats["vertex_slots"],
+                         sum(row.index_count for row in self._ROWS), stats)
+        self.assertNotIn("indexed_pipelines", stats)
+        self.assertNotIn("primitive_index", stats)
+        self.assertEqual([p.descriptor["label"] for p in built],
+                         [p.descriptor["label"] for p in built if "indexed" not in
+                          p.descriptor["label"]])
+
+    def test_a_frame_without_a_group_to_bind_keeps_the_shipped_draw(self):
+        # type: () -> None
+        """``_bind_merged`` is a guard, and a guard has to be reachable.
+
+        The shipped path cannot get here -- ``_build_resources`` refuses a draw set with no
+        ``vertex_buffer`` long before the pass opens -- so the one way to see the branch is
+        to hand a stage whose indexed bind group was never built the pass it would have
+        used. Falling back to the non indexed draw is the whole point of returning False
+        instead of raising: a frame that loses the fast path must not lose the tree.
+        """
+        device = _FeatureDevice()
+        built, ops, stats, notes = self._stage(device, self._ROWS)
+        self.assertEqual(notes, [], notes)
+        self.assertIn("draw_indexed", [name for name, _ in ops], ops)
+        stage = raster_module.ArpVisibilityStage(device)
+        draws = _CullDrawSet(())
+        draws.records = tuple(self._ROWS)
+        draws.vertex_buffer = _CpuBuffer(1 << 16, 0)
+        draws.index_buffer = _CpuBuffer(1 << 16, 0)
+        render_pass = _CpuRenderPass(device.bound)
+        try:
+            stage._ensure_indexed()
+            stage._indexed_group0 = None
+            self.assertFalse(stage._bind_merged(render_pass, draws))
+            self.assertIn("no merged vertex and index buffer to bind",
+                          " ".join(stage.notes()), stage.notes())
+        finally:
+            stage.dispose()
+
+    #: Three rows: two boxes' worth of voxel range and one mesh range, at distinct offsets.
+    _ROWS = (
+        _Record(index_count=36, voxel=True, index_base=0, vertex_base=0),
+        _Record(index_count=36, voxel=True, two_sided=True, index_base=36, vertex_base=8),
+        _Record(index_count=108, voxel=False, index_base=72, vertex_base=16),
+    )
 
 
 # ---------------------------------------------------------------------------
