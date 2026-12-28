@@ -258,6 +258,17 @@ def shared_session() -> dict:
     """
     if _SHARED:
         return _SHARED
+    if threading.current_thread() is not threading.main_thread():
+        # An invariant, not a preference: building here runs product render code, which
+        # assembles its shaders through ``renderer.read_shader`` and
+        # ``renderer.common_source`` -- ordinary module globals that any other suite in
+        # this process is free to patch for the length of one case (see the note above
+        # ``_WARMUP``).  A build on a worker thread can land inside such a window; a
+        # build on the thread that owns the case cannot.
+        raise AssertionError(
+            "the shared empty session has to be built by the class that reads it, not "
+            "from a background thread that outlives the suite which asked for it"
+        )
     controller = controller_module.HeadlessController()
     directory = harness.cache_dir("cli_empty_session")
     png = os.path.join(directory, "empty_startup_%dx%d.png" % (STARTUP_WIDTH, STARTUP_HEIGHT))
@@ -293,53 +304,57 @@ def _frame_of(controller, line: str) -> dict:
 
 
 #: Contract 10.8 bills this group for its setup, and its setup is one adapter probe plus a
-#: controller and three frames: 0.89 s and 1.45 s measured on this box, all of it spent inside
-#: ``setUpClass`` with the interpreter otherwise idle, which is why the suite reported 3.16 s
-#: against 16 ms of cases.  Building that same session on a worker thread when the module is
-#: imported moves the wait and no claim: the cases below read the same memoised dicts, the
-#: device is still created once (wgpu accepts a worker thread, and every frame a *case* draws
-#: is drawn on the main thread against the same cached device), and :func:`_join_warmup`
-#: re-raises whatever the builder raised so a missing adapter still skips, and a broken frame
-#: still fails, in the class that owns the assertion.
+#: controller and three frames, all of it spent inside ``setUpClass``.  This build used to be
+#: fired on a daemon thread from module scope, and that is what made the two drawing classes
+#: fail in a full-suite run while the module passed on its own.  ``unittest`` imports every
+#: named module during its *load* phase, before a single case runs, so the thread was alive --
+#: and drawing the session's very first frame -- while whatever suite came next held the
+#: interpreter.  ``atreeviewer/render/renderer.py`` reaches ``read_shader`` and
+#: ``common_source`` as *module globals* every time ``Renderer._module`` builds a shader it has
+#: not built before, so a patch of either attribute is live for whoever is drawing, and
+#: ``tests/test_advrender_abi.py`` -- alphabetically ahead of this module, so it runs first --
+#: replaces both with ``self.fail`` sentinels inside
+#: ``LoaderTest.test_common_is_not_prefixed_by_default``.  When the warm-up frame was assembled
+#: inside that window it answered ``loader called read_shader`` instead of drawing,
+#: :func:`shared_session` turned the refusal into its phase 8 assertion, and
+#: :func:`_ensure_shared_session` re-raised it as a class-setup error in both classes.  The
+#: window only opens when the machine is busy enough to keep the build alive that long, which
+#: is how it survived this many rounds.
+#:
+#: Building on the caller's thread moves those seconds back into the class that contract 10.8
+#: already bills them to, and it is the only property the overlap was never allowed to trade:
+#: no product code of this suite runs while another suite owns the mutable module globals.  No
+#: claim moves -- the cases below still read the same memoised dicts, the device is still
+#: created exactly once, and a missing adapter still skips while a broken frame still fails, in
+#: the class that owns the assertion.
 _WARMUP: dict = {}
 
 
-def _warmup() -> None:
-    """Probe the adapter and build :func:`shared_session` off the main thread, once."""
-    if _WARMUP.get("thread") is not None:
-        return
-
-    def work() -> None:
-        try:
-            require_adapter("the empty session frame suite")
-            shared_session()
-            _wire_session()
-        except BaseException as exc:  # pragma: no cover - reported by the class that joins
-            _WARMUP["error"] = exc
-        _WARMUP["done"] = True
-
-    thread = threading.Thread(target=work, name="atreeviewer-empty-session-warmup", daemon=True)
-    _WARMUP["thread"] = thread
-    thread.start()
+def _build_shared_session() -> None:
+    """Probe the adapter and build :func:`shared_session`, once per process, on the caller."""
+    require_adapter("the empty session frame suite")
+    shared_session()
+    _WARMUP["built"] = True
 
 
-def _join_warmup(timeout_s: float = 60.0) -> None:
-    """Wait for the up-front build, so ``setUpClass`` reads a session instead of making one.
+def _ensure_shared_session() -> None:
+    """Build the shared session once per process, on the caller's thread, and replay a bad build.
 
-    A build that never finished is an error rather than a silent retry: the alternative is a
-    second device in the same process, which is exactly what the frame-count claims below count.
+    Memoised, so the second class to ask is free; a build that raised -- an absent adapter, or
+    a frame verb that refused -- is replayed for every class that asks instead of being tried
+    again, because a second attempt would build a second device in the same process, which is
+    exactly what the frame-count claims below count.
     """
-    thread = _WARMUP.get("thread")
-    if thread is None:
-        return  # nobody fired the build, so the caller does it right here
-    thread.join(timeout_s)
-    if thread.is_alive():
-        raise AssertionError(
-            "the overlapped empty-session build was still running %.0f s later (contract 10.8)" % timeout_s
-        )
     error = _WARMUP.get("error")
     if error is not None:
         raise error
+    if _WARMUP.get("built"):
+        return
+    try:
+        _build_shared_session()
+    except BaseException as exc:  # a SkipTest is a result too, and the next class must see it
+        _WARMUP["error"] = exc
+        raise
 
 
 class _EmptySessionCase(unittest.TestCase):
@@ -349,7 +364,7 @@ class _EmptySessionCase(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        _join_warmup()
+        _ensure_shared_session()
         require_adapter(cls.CONTEXT)
         cls.session = shared_session()
 
@@ -967,11 +982,12 @@ _WIRE: dict = {}
 def _wire_session() -> dict:
     """One run of the empty-session conversation across the real process boundary.
 
-    Memoised, and built on the warm thread above when one exists, because the child costs
-    1.5 to 2 s of interpreter, adapter and frames that no case measures -- CONTRACT.md 10.8's
-    setup half again.  The same lines go to the same child in the same order, so every reply a
-    case reads below is the reply it read before this moved; only the moment it was paid for
-    changed.  A failure inside the child conversation surfaces in the class that joins it.
+    Memoised, and paid for by ``EmptySessionWireTest.setUpClass`` alone: no case measures the
+    child, so CONTRACT.md 10.8 bills it to the class that reads its replies.  It used to ride on
+    the module-scope warm thread, which is also why the frame class reported its failures.  The
+    same lines go to the same child in the same order, so every reply a case reads below is the
+    reply it read before this moved; only the moment it was paid for changed.  A failure inside
+    the child conversation surfaces in the class that asks for it.
     """
     if _WIRE:
         return _WIRE
@@ -1028,7 +1044,6 @@ class EmptySessionWireTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        _join_warmup()
         require_adapter("the empty session REPL session")
         session = _wire_session()
         cls.png_a = session["png_a"]
@@ -1205,6 +1220,3 @@ class EmptySessionWireTest(unittest.TestCase):
             "stats.errors is not one per refused line: %d refused, %d counted" % (refused, int(stats["errors"])),
         )
         self.assertEqual(int(stats["loads"]), 1, "the wire session miscounted loads")
-
-
-_warmup()  # the module is imported when its suite is selected
