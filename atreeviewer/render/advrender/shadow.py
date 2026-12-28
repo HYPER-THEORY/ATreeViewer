@@ -436,6 +436,25 @@ SHADOW_BIAS_TEXEL_BUDGET = (1.0, 3.0)
 #: it skips the renormalisation the band still pays, and it is the row asking for no blur.
 SHADOW_BLUR_TEXEL_FLOOR = 0.5
 
+#: The largest variance a moment map of window depths can hold, in square window-depth units.
+#: ``arp_shadow_moments_of`` clamps a depth into 0..1 before it packs ``(d, d*d)``, and both axes of
+#: ``arp_shadow_blur_axis`` mix those pairs with positive weights over a summed total, so the
+#: ``m.g - m.r*m.r`` ``arp_shadow_vsm`` reads is a variance over values confined to an interval of
+#: length one -- which cannot pass a quarter of it, whatever the scene, the caster list or the blur
+#: radius is. ``shadow.vsm_max_variance`` is published 0.0..1.0 as the ceiling of that same
+#: quantity, so a value at or over this cap cuts nothing: it is not a looser ceiling, it is no
+#: ceiling, and 0.25 through 1.0 -- three quarters of the slider, and the shipped default is the
+#: first of them -- are one picture. Measured on the reference bake in one session with
+#: ``arp taa.enable off``, 0.5, 0.75 and 1.0 move no texel against 0.25 (0 over one luma code, the
+#: worst channel a third of one across a four frame average) while 0.05 moves 148 and 0.01 moves
+#: 2223. Quoted and never enforced, like the two bias numbers above: the row still sets the one
+#: sigma ramp of the Chebyshev tail, which is a real function of it, and a scene whose moment
+#: spread stays narrow has that band reach lower than the cap still -- 0.24 is the default's own
+#: picture on this bake. ``ARP_SHADOW_VSM_SPAN`` in the library is the ramp's divide guard (1.0e-6,
+#: below every published stop) and has nothing to say about where the ceiling stops binding.
+#: :meth:`ShadowStage._report_variance` is the sentence, on the pattern of :data:`SHADOW_BIAS_TEXEL_FLOOR`.
+SHADOW_VSM_VARIANCE_CAP = 0.25
+
 
 class ShadowVolume:
     """The resolved light volume for one frame: everything ArpShadow carries.
@@ -1140,6 +1159,11 @@ class ShadowStage:
         # from "never blurred" the way 10.71 wants an empty answer spelled out.
         self._blur_painted_for: Optional[float] = None
         self._blur_floored = False
+        # The variance report: whether the ceiling ``shadow.vsm_max_variance`` asked for can cut
+        # anything on this map (``_variance_inert``) and whether the filter took the floor instead
+        # (``_variance_raised``). Both are set by :meth:`_report_variance` and read out of stats().
+        self._variance_inert = False
+        self._variance_raised = False
         self._probes = 0
         self._rebuilds = 0
         self._released = 0
@@ -1432,6 +1456,7 @@ class ShadowStage:
             # whether or not this frame goes on to paint, and a note that only the paint route
             # could add would be silent for exactly the frames a still session spends.
             self._report_blur(edge)
+            self._report_variance()
             key = self._cache_key(
                 int(getattr(ctx, "scene_revision", 0) or 0),
                 state,
@@ -1632,6 +1657,52 @@ class ShadowStage:
             % (radius, SHADOW_BLUR_TEXEL_FLOOR, int(resolution), SHADOW_BLUR_TEXEL_FLOOR)
         )
 
+    def _report_variance(self) -> None:
+        """Record what ``shadow.vsm_max_variance`` can ceiling, and say so when it cannot.
+
+        Two dead bands, one sentence each, both on the :meth:`_report_blur` shape. The row is read
+        by the vsm filter alone -- ``params.py`` gates it on ``shadow.mode``, and the panel already
+        says why a pcf or pcss frame ignores it -- so this method has nothing to report there.
+
+        * at or above :data:`SHADOW_VSM_VARIANCE_CAP` the ceiling is out of the moment map's reach:
+          both moments are built from depths confined to the 0..1 window, so their variance cannot
+          pass a quarter of it and ``clamp(m.g - m.r*m.r, floor, ceiling)`` answers the raw variance
+          for every stop in the band. The shipped default is the bottom of that band, which is the
+          shape the audit filed against the row;
+        * below ``shadow.vsm_min_variance`` the library takes the larger of the two knobs, so the
+          stop 0.0 -- which the CLI does accept, since the row is published from 0.0 -- packs the
+          floor rather than a ceiling of nothing.
+
+        Between them the row is effective and measurably so: 0.01 against the default moves 2223
+        texels on the reference bake and 0.05 moves 148, while 0.5, 0.75 and 1.0 move none.
+        """
+        ceiling = float(self._max_variance)
+        floor = float(self._min_variance)
+        self._variance_inert = False
+        self._variance_raised = False
+        if self._filter != ARP_SHADOW_VSM:
+            return
+        if ceiling < floor:
+            self._variance_raised = True
+            self._note_once(
+                "shadow.vsm_max_variance %.4f is under shadow.vsm_min_variance %.4f, so the filter "
+                "takes the larger of the two: the ceiling on the map is %.4f, which is the floor's "
+                "own setting rather than a wider band of softness" % (ceiling, floor, floor)
+            )
+        if ceiling >= SHADOW_VSM_VARIANCE_CAP:
+            default = float(_param_value({}, "shadow.vsm_max_variance",
+                                         SHADOW_VSM_VARIANCE_CAP))
+            self._variance_inert = True
+            self._note_once(
+                "shadow.vsm_max_variance is %.2f, past the %.2f that is all a moment map of 0..1 "
+                "window depths can carry, so from %.2f up -- the shipped default %g among them -- "
+                "the ceiling cuts nothing. The Chebyshev tail's one sigma ramp still reads it: a "
+                "receiver %.2f window depths behind the mean is where a texel first moves; below "
+                "%.2f the ceiling binds"
+                % (ceiling, SHADOW_VSM_VARIANCE_CAP, SHADOW_VSM_VARIANCE_CAP, default,
+                   ceiling ** 0.5, SHADOW_VSM_VARIANCE_CAP)
+            )
+
     def notes(self) -> List[str]:
         """Degrade notes given this round, oldest first. Read, not consumed."""
         return list(self._notes)
@@ -1703,6 +1774,14 @@ class ShadowStage:
             ),
             "shadow_blur_floored": bool(self._blur_floored),
             "shadow_blur_texel_floor": float(SHADOW_BLUR_TEXEL_FLOOR),
+            # The variance ceiling as the map has it: the number the row asked for, the cap the two
+            # moments put on it, and the two answers that say whether it binds. Both flags are vsm
+            # only, both are spoken on the note lane, and an operator who parks the row at 1.0 can
+            # read from ``shadow_variance_inert`` that the picture is the one 0.25 already gives.
+            "shadow_max_variance": round(float(self._max_variance), 4),
+            "shadow_variance_cap": float(SHADOW_VSM_VARIANCE_CAP),
+            "shadow_variance_inert": bool(self._variance_inert),
+            "shadow_variance_raised": bool(self._variance_raised),
             "shadow_probe_ms": round(self._probe_ms, 4),
             "shadow_cpu_only": True,
         }
@@ -2640,6 +2719,7 @@ class ShadowStage:
         self._volume = volume
         self._report_bias(volume, bias_feature)
         self._report_blur(volume.resolution)
+        self._report_variance()
         self.materialise(volume.resolution)
         self._adopt(targets)
         if self._filter == ARP_SHADOW_VSM:

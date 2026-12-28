@@ -3470,6 +3470,130 @@ class ShadowBlurSwitchTest(_DeviceCase):
         self.assertEqual(moved, 0, "the same radius asked for twice drew two different frames")
 
 
+
+class ShadowVsmVarianceReportTest(unittest.TestCase):
+    """``shadow.vsm_max_variance`` explains itself when its ceiling is out of the map's reach.
+
+    The row is published 0.0..1.0 and is the upper bound of ``clamp(m.g - m.r*m.r, min, max)`` in
+    ``arp_shadow_vsm``. Both moments are built from window depths confined to 0..1 and mixed with
+    positive renormalised weights, so their variance cannot pass a quarter of that window: every
+    stop from 0.25 up leaves the term exactly where the map put it, and 0.25 is the shipped default
+    -- measured on the reference bake with ``arp taa.enable off``, 0.5, 0.75 and 1.0 move no texel
+    against the default while 0.05 moves 148 and 0.01 moves 2223. At the other end the row cannot
+    go under ``shadow.vsm_min_variance`` at all, because the library takes the larger of the two,
+    and the CLI does accept 0.
+
+    Nothing is enforced -- the request is what the pass is told -- so CONTRACT 10.101 wants the
+    sentence, which is what this class pins: the same shape ``ShadowBlurReuseTest`` established for
+    ``shadow.vsm_blur``, and readable from ``stats()["arp"]["notes"]`` and
+    ``fidelity_notes()["arp"]`` without a pixel.
+
+    Device-free by construction: a resource-less device, a refusing encoder and a spy on ``paint``,
+    so a note can only come from the report path.
+    """
+
+    INERT = (0.25, 0.26, 0.5, 0.75, 1.0)
+    REACHABLE = (0.0002, 0.01, 0.05, 0.2, 0.24)
+
+    def setUp(self):
+        from atreeviewer.render.advrender import params as params_module
+
+        self.params = params_module
+        self.draws = _DrawSet(
+            [_Draw(index_base=0, index_count=6, prim_base=0, prim_count=1, node=11,
+                   representation=0, material=0, params_row=0)],
+            None, None, None, None)
+        self.targets = _Targets(320, 180)
+        self.state = dict(STATE_BASE, **{"shadow.mode": "vsm", "ground.enable": False})
+
+    def _stage(self, **over):
+        """One still frame of a fresh stage under ``over``, with the blur band kept out of the way."""
+        stage = shadow_mod.ShadowStage(_NoResourceDevice(), adapter=None)
+        self.addCleanup(stage.dispose)
+        _PaintSpy(stage)
+        state = dict(self.state, **over)
+        stage.encode(_RefusingEncoder(),
+                     _FrameContext(state, self.draws, self.targets, scene_radius=1.0),
+                     self.targets)
+        return stage
+
+    def _notes(self, stage, key="shadow.vsm_max_variance"):
+        return [line for line in stage.notes() if key in line]
+
+    def test_a_ceiling_the_moments_cannot_reach_says_so(self):
+        for value in self.INERT:
+            stage = self._stage(**{"shadow.vsm_max_variance": value})
+            stats = stage.stats()
+            self.assertTrue(stats.get("shadow_variance_inert"), (value, stats))
+            self.assertFalse(stats.get("shadow_variance_raised"), (value, stats))
+            self.assertEqual(stats.get("shadow_max_variance"), value, stats)
+            self.assertEqual(stats.get("shadow_variance_cap"),
+                             shadow_mod.SHADOW_VSM_VARIANCE_CAP, stats)
+            said = self._notes(stage)
+            self.assertEqual(len(said), 1, (value, stage.notes()))
+            # The sentence has to carry the number that bounds it and not just complain.
+            self.assertIn("0.25", said[0], said[0])
+            self.assertIn("moment map", said[0], said[0])
+            self.assertTrue(said[0].isascii() and "\n" not in said[0], said[0])
+
+    def test_a_ceiling_the_moments_can_outgrow_stays_quiet(self):
+        """0.24 and below is where the row does bind: a note there would teach a reader to skip it."""
+        for value in self.REACHABLE:
+            stage = self._stage(**{"shadow.vsm_max_variance": value})
+            stats = stage.stats()
+            self.assertFalse(stats.get("shadow_variance_inert"), (value, stats))
+            self.assertFalse(stats.get("shadow_variance_raised"), (value, stats))
+            self.assertEqual(self._notes(stage), [], (value, stage.notes()))
+
+    def test_a_ceiling_under_the_floor_names_the_floor_instead(self):
+        """The other silent stop: the row is published from 0.0 and the filter takes the maximum."""
+        stage = self._stage(**{"shadow.vsm_max_variance": 0.0,
+                               "shadow.vsm_min_variance": 0.002})
+        stats = stage.stats()
+        self.assertTrue(stats.get("shadow_variance_raised"), stats)
+        self.assertFalse(stats.get("shadow_variance_inert"), stats)
+        said = self._notes(stage)
+        self.assertEqual(len(said), 1, stage.notes())
+        self.assertIn("shadow.vsm_min_variance", said[0], said[0])
+        self.assertIn("0.0020", said[0], said[0])
+
+    def test_a_filter_that_never_reads_the_row_reports_nothing(self):
+        for mode in ("pcf", "pcss"):
+            stage = self._stage(**{"shadow.mode": mode, "shadow.vsm_max_variance": 1.0})
+            stats = stage.stats()
+            self.assertFalse(stats.get("shadow_variance_inert"), (mode, stats))
+            self.assertFalse(stats.get("shadow_variance_raised"), (mode, stats))
+            self.assertEqual(self._notes(stage), [], (mode, stage.notes()))
+
+    def test_one_sentence_for_one_value_across_a_still_session(self):
+        """A slider parked at 0.6 must not fill the lane, and the row stays readable in stats()."""
+        stage = shadow_mod.ShadowStage(_NoResourceDevice(), adapter=None)
+        self.addCleanup(stage.dispose)
+        _PaintSpy(stage)
+        state = dict(self.state, **{"shadow.vsm_max_variance": 0.6})
+        for step in range(4):
+            state["shadow.extent"] = 1.2 + 0.05 * step
+            stage.encode(_RefusingEncoder(),
+                         _FrameContext(state, self.draws, self.targets, scene_radius=1.0),
+                         self.targets)
+        self.assertEqual(len(self._notes(stage)), 1, stage.notes())
+        self.assertEqual(stage.stats().get("shadow_max_variance"), 0.6, stage.stats())
+
+    def test_the_band_is_wider_than_the_table_and_the_default_is_its_floor(self):
+        """Tripwire for the route, not a claim that the numbers are good.
+
+        The note exists because the published ``maximum`` reaches past the cap the moments impose.
+        Narrowing the row to 0.25 -- the fix this round was not permitted to make -- would make both
+        assertions below false, and the right response would be to delete the note and this class
+        together rather than to leave a sentence about a band nobody can select.
+        """
+        row = self.params.spec("shadow.vsm_max_variance")
+        self.assertGreater(row.maximum, shadow_mod.SHADOW_VSM_VARIANCE_CAP,
+                           "the published range no longer reaches past the cap: retire the note")
+        self.assertEqual(row.default, shadow_mod.SHADOW_VSM_VARIANCE_CAP,
+                         "the shipped default moved off the cap the note is about")
+
+
 CHAIN = hiz_mod.CHAIN_FORMAT
 
 if __name__ == "__main__":

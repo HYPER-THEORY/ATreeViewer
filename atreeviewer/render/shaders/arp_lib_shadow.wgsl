@@ -382,6 +382,17 @@ fn arp_shadow_pcss(
 // map from lighting the far side of a thin caster, and it is also the unit the blend below
 // measures in.
 //
+// How far that ceiling reaches is set by the moments rather than by the parameter. Both
+// lanes come from depths clamped into the 0..1 window (arp_shadow_moments_of), and both
+// blur axes mix them with positive, renormalised weights, so m.g - m.r*m.r is a variance
+// over a unit interval and cannot pass a quarter of it: a shadow_vsm_max_variance at or
+// over 0.25 never cuts sigma2, because sigma2 is already at or below that number. Only
+// the ramp below still reads the ceiling there, and it needs a receiver further than
+// sqrt(ceiling) of window depth behind the mean to move a texel at all.
+// ARP_SHADOW_VSM_SPAN is that sqrt's divide guard, not the edge of the reachable band:
+// at 1.0e-6 it sits under every published stop, so no part of the row's range dies there.
+// ShadowStage._report_variance states the same two facts on the frame lane.
+//
 // The bound is an upper bound rather than an estimate, and near an edge it is loose: a
 // small delta pushes it toward 1, which is the halo VSM is known for and which makes a thin
 // caster glow at its own silhouette. Past one sigma of the ceiling variance the answer is
