@@ -8166,7 +8166,7 @@ ask(s))`，即窗口没拿到前台；改后那次读 `ours True after 0 activat
 渲染器那两处（`_evict_views`、`post` 的绑定位置）由既有的 `_render` 与视图缓存用例覆盖，
 本节不新增守卫：前者行为等价，后者的失败形态是错误被顶掉，需要注入抛出点才能测，那属于 10.98
 以来对"为清理路径造桩"的一贯保留。本轮对外文案一字未改：`py tools/_rename.py --gate` 读到的
-仍是 1404 串 / 63 143 字符，`FROZEN_FINGERPRINT` 停在 `d57c1aa8bc4f4329`（本仓库里唯一改了
+仍是 1404 串 / 63 143 字符，`FROZEN_FINGERPRINT` 停在 `d57c1aa8bc4f4329`。**这两个数字是本节当时的快照，不是重录该对准的目标**：那份记录后来被 10.101 的重录推到 `fe5c0f5795d7c22d`（2046 串 / 49 个文件 / 86 967 字符），而实时普查每改一次对外文案就走一步，要哪一头的数就自己读 `py tools/_rename.py --gate` 里 `gate: outward copy:` 那一行，别信本档抄下来的快照——本节写下它的时候是 2280 串 / 50 个文件 / 99 284 字符 / `f3a524a0e8f8213d`，`--gate` 仍红，红的是未签的漂移而不是档案过期。（本仓库里唯一改了
 markdown 与 `tools/` 的段落是上面那条行号指针，而 `tools/_rename.py` 的对外串普查只扫
 `atreeviewer/` 之下的 `.py`）。交叉引用门同时确认了那条 `voxel_compute.py 946-950` 落在文件之内。
 
@@ -8485,7 +8485,7 @@ SPEC 第 3 节说的"5 个默认开启"指的是这五个，不是布尔默认�
 `tests/test_material_autoload.py` 38 例（旁挂扫描 8、词族 5、匹配规则 11、动词 9、
 tier D 4、渲染对照 1），`tools/check_ascii.py` 与 `tools/check_py310.py` 通过，整轮
 `py -3.11 tests/selftest.py --full` 读 1318 pass / 0 fail / 0 error / 0 skip（104.6 s）。对外文案指纹：`tools/outward_freeze.json` 里那份记录仍是
-`d57c1aa8bc4f4329`（1404 串 / 63 143 字符，未改动、未重录），本次改动后的实时普查是
+`d57c1aa8bc4f4329`（1404 串 / 63 143 字符，未改动、未重录——同样只是本节快照，重录的目标是10.101 之后的 `fe5c0f5795d7c22d`，见 10.100 末段那条更正），本次改动后的实时普查是
 1469 串 / 66 333 字符 / `dd0955901e0fb7eb` —— 按 10.98 那句"带新文案的能力无法在不碰
 普查的前提下合入"处理，新增的是拒绝与报告句子，不是改名，因此不动 `FROZEN_FINGERPRINT`，
 也不跑 `--freeze --write`。
