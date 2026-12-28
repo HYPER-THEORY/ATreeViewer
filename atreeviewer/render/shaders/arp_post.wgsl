@@ -318,7 +318,13 @@ fn cs_taa(@builtin(global_invocation_id) gid: vec3<u32>) {
                     }
                 }
                 // taa.clamp grows or shrinks the box around its centre before
-                // the history sample is cut into it.
+                // the history sample is cut into it. The 0.05 is a guard on the
+                // width of that box, not a floor the parameter is allowed to
+                // disagree with: half would otherwise be the bare 1.0e-4 the line
+                // ends with, which is a box no history sample survives rather than
+                // an error. params.py publishes 0.05 as taa.clamp's minimum, so no
+                // value the CLI accepts reaches this max() at all, and the row's
+                // bottom stop is the tightest box this pass can be asked for.
                 let mid = (bmin + bmax) * 0.5;
                 let half = (bmax - bmin) * 0.5 * max(par.taa_clamp, 0.05)
                     + vec3<f32>(1.0e-4);
