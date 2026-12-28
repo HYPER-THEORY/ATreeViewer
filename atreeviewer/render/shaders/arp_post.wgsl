@@ -246,12 +246,39 @@ fn cs_composite_sky(@builtin(global_invocation_id) gid: vec3<u32>) {
 // is needed: geometry cannot move between frames except with the camera, and
 // the camera handler decides when a jump invalidates the history.
 //
+// The lane is filled for THIS pass by advrender/post.py's _taa_camera_bytes, from
+// the matrix the stage recorded when it wrote the read slot, so the temporal pass
+// no longer depends on a caller having kept the record straight. Two things follow
+// for whoever reads the block next:
+//
+//   * arp_abi.wgsl documents prev_view_proj as "the previous frame's view_proj,
+//     jitter included". For this pass that is the other reading, and it is the
+//     unjittered one measured here that holds: with the previous frame's shear in
+//     the lane the reprojected texel sits up to taa.jitter texels from the 3x3
+//     neighbourhood box that gates it, and the box pulls the sample back toward the
+//     current image. Unjittered, the reach is one texel and the box keeps it.
+//   * A lane that is not a previous projection at all is invisible from outside.
+//     The reprojection either lands inside the window or it does not, and both the
+//     reject branch and a successful blend of a history that equals the current
+//     image end at "the frame is the current image". Detected by arithmetic, not by
+//     looking: with the lane holding view * proj instead of proj * view, the frames
+//     at taa.history 0.0 and taa.history 0.98 moved 0.2% of their texels against
+//     each other on the tier D cherry, which is two blend weights that cannot agree
+//     unless neither blended with anything but the current image.
+//
 // Blend: w = min(taa.history, 1 - 1/frames), so frame 1 keeps only the current
 // image (the frames <= 1 branch never reads history, which is what makes the
 // first frame after a clear byte-equal to a cold-start first frame). The
 // history sample is pushed into the 3x3 neighbourhood box of the CURRENT image
 // -- scaled by taa.clamp around the box centre, so taa.clamp 1.0 is the plain
 // box -- which kills the ghost a moved edge would otherwise leave.
+//
+// The min() is an exponential average with a deliberate ceiling, so the weight
+// stops growing at 1 - 1/frames == taa.history and the fresh sample keeps
+// 1 - taa.history of the resolved image forever after. convergence_frames
+// reaching zero on the host means that schedule has saturated, not that the frame
+// has stopped moving; with no motion vectors, a bounded fresh share is what lets a
+// moving edge leave the history at all.
 // ---------------------------------------------------------------------------
 @compute @workgroup_size(8, 8, 1)
 fn cs_taa(@builtin(global_invocation_id) gid: vec3<u32>) {

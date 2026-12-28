@@ -18,6 +18,21 @@ State the stage owns (all resettable, all disposable):
   only destroys what it created.
 * SMAA pair     edge/weights attachments, allocated ONLY when the degrade path
   is actually taken -- "disabled enables must not allocate their texture".
+* prev product  the previous frame's unjittered ``proj * view``, which is the
+  matrix that put the history on screen. ``ArpCamera.prev_view_proj`` has exactly
+  one reader in the whole pipeline -- ``cs_taa`` -- and the history it reprojects
+  into belongs to this stage, so the stage keeps the matrix next to the history
+  and writes it into its own copy of the camera block for the TAA pass. A caller
+  that leaves the lane empty, or fills it with the reversed product, turns the
+  temporal pass into a copy of the current frame and nothing downstream shows it.
+
+  Measured on the tier D cherry at 700x700 with the shipped defaults while the
+  caller filled the lane with ``view * proj``: ``taa.history`` 0.0 and
+  ``taa.history`` 0.98 moved 0.2% of their texels against each other, and
+  ``taa.clamp`` 0.05 against 2.0 the same again. A blend weight of zero and a
+  blend weight of 0.98 cannot agree unless both blend with the current image, so
+  the reprojection was failing at 99.8% of the frame and no history sample was
+  being read at all.
 
 History clearing (SPEC section 5.2), each of which makes the next frame exactly
 the current image:
@@ -37,10 +52,22 @@ continuous redraws stops when it reads 0. The countdown is CPU-side bookkeeping
 of the weight schedule, not a pixel test (the GPU side converges smoothly; the
 test measures the real per-frame difference decay).
 
+Reaching 0 means the weight has saturated, not that the frame has stopped
+moving. Past that point the schedule is a fixed exponential average and the fresh
+jittered sample keeps ``1 - taa.history`` of every resolved frame for as long as
+TAA runs -- 15% at the shipped 0.85. That is the design of an exponential TAA
+rather than a bug in it: ARP has no motion vector buffer anywhere, so a bounded
+fresh share is what lets a moving edge or a relit surface escape the history at
+all. A frame that goes byte-still needs ``taa.history`` near 1.0, and the
+parameter's help says what that costs.
+
 Per-frame note: queue uniform writes are ordered by submission, so passes that
 read different ctl values (frames/smaa flags) each get their OWN control
 buffer -- one shared ctl buffer would make the composite read the tone pass's
-values. Camera and params are identical for every pass and stay shared.
+values. Camera and params are identical for every pass and stay shared, with one
+exception: the TAA pass reads a private camera copy whose prev-view_proj lanes
+carry this stage's own record of the frame that wrote the history, because no
+caller can be trusted to have kept it (``_taa_camera_bytes``).
 """
 
 from __future__ import annotations
@@ -69,6 +96,33 @@ JUMP_FOV_RATIO = 1.06
 #: in float32 anyway, and an unbounded counter would drift the schedule.
 FRAMES_CAP = 4096
 
+#: ``ArpCamera`` matrix lanes as ``cs_taa`` reads them. Every matrix is uploaded
+#: column major (``abi.mat4_column_major``), so one matrix is 16 consecutive
+#: floats and ``lane[32:48]`` is ``view_proj``.
+CAMERA_VIEW_LANES = slice(0, 16)
+CAMERA_PROJ_LANES = slice(16, 32)
+CAMERA_PREV_LANES = slice(64, 80)
+
+
+def unjittered_view_proj(cam):
+    """The plain ``proj * view`` of a camera block, as 16 block lanes.
+
+    ``abi.pack_camera`` stores ``view`` and ``proj`` unjittered and folds the
+    frame's sub-texel offset into ``view_proj`` alone, so the product of the two
+    stored matrices is the frame's unjittered projection -- the matrix that lands
+    a world point on the texel it would hold with no jitter, which is the grid the
+    history image is addressed in (``cs_taa``'s header in ``arp_post.wgsl``).
+
+    Host-side and exported for the same reason ``occlusion_value`` is: it is the
+    CPU form of a rule the shader applies, and a test that wants to know which
+    matrix a reprojection used should call this rather than decode the uploaded
+    bytes. Column major on both sides, hence the transposes.
+    """
+    lanes = np.asarray(cam, dtype=np.float32).reshape(-1)
+    view = lanes[CAMERA_VIEW_LANES].reshape(4, 4).T
+    proj = lanes[CAMERA_PROJ_LANES].reshape(4, 4).T
+    return np.ascontiguousarray((proj @ view).T.reshape(-1), dtype=np.float32)
+
 _UF_FS = wgpu.ShaderStage.FRAGMENT
 _UF_CS = wgpu.ShaderStage.COMPUTE
 
@@ -94,7 +148,8 @@ def occlusion_value(gtao=1.0, dfao=1.0, contact=1.0, lanes=7):
 
 __all__ = ["PostStage", "POST_SHADER", "POST_INCLUDES", "FRAMES_CAP",
            "JUMP_EYE_FRAC", "JUMP_VIEW_MAX", "JUMP_FOV_RATIO",
-           "occlusion_value"]
+           "CAMERA_VIEW_LANES", "CAMERA_PROJ_LANES", "CAMERA_PREV_LANES",
+           "occlusion_value", "unjittered_view_proj"]
 
 
 def _val(state: Dict[str, Any], key: str, default):
@@ -157,6 +212,7 @@ class PostStage:
         self._last_enable: Optional[bool] = None
         self._last_scene_revision: Optional[int] = None
         self._last_cam = None       # (eye3, view16, p11) of the last frame
+        self._prev_base = None      # unjittered view_proj of the last TAA frame
         self._frames_total = 0
         self._clears = 0
         self._notes: List[str] = []
@@ -311,6 +367,7 @@ class PostStage:
 
     def _clear(self, reason: str) -> None:
         self._accum = 0
+        self._prev_base = None      # nothing left for it to reproject onto
         self._read, self._write = "history_a", "history_b"
         self._clears += 1
         self._notes.append("arp post: history cleared (%s)" % reason)
@@ -333,6 +390,21 @@ class PostStage:
             return True
         ratio = max(p11 / old_p11, old_p11 / p11)
         return ratio > JUMP_FOV_RATIO
+
+    def _taa_camera_bytes(self, cam: np.ndarray) -> bytes:
+        """This frame's camera block with the prev lane filled from the stage record.
+
+        Only lanes 64..79 move, and only in this pass's private copy of the
+        buffer, so every other pass keeps the block the caller handed over. The
+        record is of the frame that wrote the read slot, which is the previous
+        encode whenever the history survived (``_clear`` drops both together) and
+        empty on the frame after a clear, where ``cs_taa`` short-circuits on
+        ``frames <= 1`` and cannot reach the lane anyway.
+        """
+        out = np.array(cam, dtype=np.float32, copy=True)
+        if self._prev_base is not None:
+            out[CAMERA_PREV_LANES] = self._prev_base
+        return out.tobytes()
 
     # -- bind group layouts ------------------------------------------------------------
 
@@ -630,7 +702,8 @@ class PostStage:
                 raise _Aborted("arp post skipped: taa needs the arp depth view")
             taa = self._compute_pipeline("taa", "cs_taa")
             group0 = self._bind("taa", 0, {
-                0: self._buffers["camera"], 1: self._buffers["params"],
+                0: self._uniform("camera_taa", self._taa_camera_bytes(cam), 384),
+                1: self._buffers["params"],
                 5: self._ctl("ctl_taa", lanes, srgb, frames, 0)})
             group3 = self._bind("taa", 3, {
                 4: self._view("resolved"), 5: depth_view,
@@ -642,6 +715,7 @@ class PostStage:
                                ((width + 7) // 8, (height + 7) // 8, 1))
             self._timings["taa_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
             self._accum = frames
+            self._prev_base = unjittered_view_proj(cam)
             self._read, self._write = self._write, self._read
             tone_in = self._views[self._read]   # the slot just written
             smaa_active = 0
