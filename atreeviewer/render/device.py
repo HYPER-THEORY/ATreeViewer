@@ -12,6 +12,16 @@ requests its own adapter when the caller forces a backend or asks for a
 specific power preference, because the global default cannot be re-selected
 once it exists.
 
+Preferred features
+------------------
+:data:`PREFERRED_FEATURES` names the device features the product wants on that shared device
+and renders without. They go to wgpu as *preferred*, never as *required*: the adapter's own
+feature set decides, and an adapter that lacks one yields exactly the device this module
+returned before the ask existed. That is what keeps a feature request out of the shipped
+behaviour -- a demanded feature can fail the call, change which adapter a session lands on, or
+split one session across two devices that cannot share buffers. See
+:func:`preferred_feature_report` for the outcome of the last ask.
+
 Environment variables
 ---------------------
 ``ATREEVIEWER_BACKEND``
@@ -286,6 +296,104 @@ def preferred_canvas_format(context: Any, adapter: Any = None) -> str:
 _FORCED_BACKEND: List[str] = [""]
 
 
+#: Features the product wants on the shared device and can render without.
+#: ``primitive-index`` is what lets the ARP indexed visibility arm read
+#: ``@builtin(primitive_index)`` at the fragment stage (measured on this backend: the vertex
+#: stage refuses that builtin whatever the device carries, and without the device feature the
+#: WGSL ``enable primitive_index;`` directive is refused at parse time for the whole module).
+#: It has to arrive on the device the whole session shares, because buffers created on one
+#: device cannot be bound by a pipeline from another -- which is why :func:`get_device` hands
+#: back ``wgpu.utils.get_default_device()`` rather than its own adapter. A hard requirement
+#: cannot be expressed on that door at all, and would turn a machine without the feature into a
+#: ``RenderDeviceError`` before a single frame. So the ask goes through wgpu's soft door, whose
+#: own definition is the rule wanted here: preferred features are intersected with
+#: ``adapter.features`` inside ``get_default_device`` -- against the very adapter the device is
+#: about to come from -- so an adapter that lacks them yields today's device and no error.
+#: Being preferred also means an adapter that stops offering it costs a slower draw, never a
+#: broken one, which is the only degradation shape compatible with "ARP off stays byte
+#: identical".
+#:
+#: One door is deliberately left alone: a call that names a backend, a power preference or its
+#: own ``required_features`` -- including ``ATREEVIEWER_BACKEND``, which nothing in the product
+#: sets and which exists for a developer comparing adapters -- builds its device through
+#: ``adapter.request_device_sync`` with exactly the list it was handed. Those devices stay
+#: feature-minimal on purpose (``render/gpu_time.py`` and ``tools/gpu_frame_time.py`` are
+#: measured ones, and ``DeviceFeatureRequestTest`` pins what reaches that adapter), and the
+#: cost is only that the indexed ARP arm stays inert on a session that forced its own backend.
+#: :func:`preferred_feature_report` says so: an empty ``asked`` lane means the shared door was
+#: never the one taken.
+PREFERRED_FEATURES: Tuple[str, ...] = ("primitive-index",)
+
+#: The outcome of the most recent shared-device feature ask (``asked``, ``granted``,
+#: ``error``), published by :func:`preferred_feature_report` and reset on every
+#: :func:`get_device` call that takes the shared door. Three lanes because the three outcomes
+#: are different facts: asked and carried, asked and dropped by the adapter, and never asked
+#: because a device already existed. ``describe()`` reports it because "the indexed arm is
+#: absent" must not read as "the indexed arm was never written".
+_preferred: Dict[str, Any] = {}
+
+
+def preferred_feature_report() -> Dict[str, Any]:
+    """The preferred-feature record of the last shared-device door, freshly empty if it never ran."""
+    return {
+        "asked": list(_preferred.get("asked", ())),
+        "granted": list(_preferred.get("granted", ())),
+        "error": str(_preferred.get("error", "")),
+    }
+
+
+def _prefer_shared_device_features() -> None:
+    """Ask the shared default device for :data:`PREFERRED_FEATURES` before it is created.
+
+    ``wgpu.utils.preconfigure_default_device`` is the documented door for this and it is
+    additive: it unions the wish into the helper's device arguments, and the union is filtered
+    against the adapter when ``get_default_device`` builds the device. Doing it here rather than
+    at import time is what makes the ask belong to the device this module is about to create
+    instead of being a side effect of importing the package.
+
+    Nothing in here can break a frame. The call raises once a default device exists --
+    rendercanvas or an earlier caller got there first -- and that is recorded as ``error`` and
+    dropped, leaving the shared device exactly as it would have been; the ARP indexed arm then
+    downgrades to the shipped non-indexed draw on its own ``device.features`` gate. The
+    attribute is read off ``wgpu.utils`` at call time instead of imported, so a wheel without
+    the hook takes the same recorded no-op path.
+    """
+    asked = tuple(str(f) for f in PREFERRED_FEATURES)
+    _preferred.clear()
+    _preferred["asked"] = list(asked)
+    _preferred["granted"] = []
+    _preferred["error"] = ""
+    if not asked:
+        return
+    preconfigure = getattr(wgpu.utils, "preconfigure_default_device", None)
+    if not callable(preconfigure):  # pragma: no cover - a wheel without the hook
+        _preferred["error"] = "wgpu.utils.preconfigure_default_device is not available"
+        return
+    try:
+        preconfigure("atreeviewer.render.device", preferred_features=set(asked))
+    except Exception as exc:
+        # ``_exception_line`` rather than an inline ``str(exc)``: the same reason the MSAA probe
+        # has one -- formatting someone else's exception must not be the thing that escapes.
+        _preferred["error"] = _exception_line(exc)
+
+
+def _record_preferred_grant(device: Any) -> None:
+    """Read :data:`PREFERRED_FEATURES` back off the device that came from the shared door.
+
+    The grant is read off the object rather than trusted from the ask, the rule
+    :func:`msaa_sample_count` applies to a sample count: an adapter that dropped the feature,
+    and a hook that never ran, have to stay tellable apart from a device that carries it. A
+    device object with no ``features`` attribute (the suite's stubs) answers "nothing".
+    """
+    if not _preferred:
+        return
+    try:
+        carried = {str(f) for f in (getattr(device, "features", None) or ())}
+    except Exception:  # pragma: no cover - a fabricated feature set
+        carried = set()
+    _preferred["granted"] = sorted(f for f in _preferred["asked"] if f in carried)
+
+
 def get_device(
     backend: Optional[str] = None,
     power_preference: Optional[str] = None,
@@ -297,6 +405,15 @@ def get_device(
     wgpu global default device when one has not been created yet, so objects
     stay shareable with rendercanvas. Forcing a backend creates (and caches) a
     dedicated device instead.
+
+    The shared door is the only one that reads :data:`PREFERRED_FEATURES`, through
+    :func:`_prefer_shared_device_features`, and it reads them as wishes rather than demands:
+    an argument-free call still returns the same object it returned before, on the same
+    adapter, and the only thing a grant changes about it is the set the device advertises.
+    An explicit call -- a backend, a power preference, or a ``required_features`` tuple --
+    states its own contract and gets exactly that, so :func:`gpu_time.timestamp_probe` keeps
+    the one-feature device it was measured with instead of acquiring a second feature nobody
+    asked for.
     """
     features = tuple(required_features or ())
     key = (_norm(backend), _norm(power_preference), features)
@@ -325,6 +442,7 @@ def get_device(
         # the one pass through it above already consumed it.
         return get_device(backend=forced, required_features=features)
     if not explicit:
+        _prefer_shared_device_features()
         try:
             device = wgpu.utils.get_default_device()
         except Exception as exc:  # pragma: no cover
@@ -332,6 +450,7 @@ def get_device(
                 "could not create the default wgpu device: %s: %s"
                 % (type(exc).__name__, exc)
             ) from exc
+        _record_preferred_grant(device)
         adapter = device.adapter
         entry = (adapter, device, device.queue)
         _CACHE[key] = entry
@@ -580,6 +699,10 @@ def describe() -> Dict[str, Any]:
             "adapter_type": None,
             "features": None,
             "requested_features": None,
+            # An empty report, not the last one this process made: no door ran on a machine
+            # that produced no device, and a stale ask from an earlier call would read as an
+            # answer about this one.
+            "preferred_features": {"asked": [], "granted": [], "error": ""},
             "msaa_requested": None,
             "msaa_samples": None,
             "msaa_note": None,
@@ -633,6 +756,11 @@ def describe() -> Dict[str, Any]:
         "adapter_type": info.get("adapter_type", ""),
         "features": sorted(str(f) for f in adapter.features),
         "requested_features": sorted(str(f) for f in device.features),
+        # What this module asked the shared device for, and what it came back carrying.
+        # ``requested_features`` already holds the truth about the device, so this lane is not
+        # evidence -- it is the difference between "nothing was asked" and "it was asked and the
+        # adapter dropped it", which is the sentence an absent indexed ARP arm needs.
+        "preferred_features": preferred_feature_report(),
         "msaa_requested": MSAA_SAMPLES,
         "msaa_samples": msaa_samples,
         "msaa_note": last_msaa_note(),
@@ -664,3 +792,7 @@ def reset_device_cache() -> None:
     # verdict of the device it replaced.
     _MSAA_PROBES.clear()
     _last_msaa.clear()
+    # Same argument, one door earlier: the preferred-feature record describes the shared
+    # device this module last built, and once that entry is dropped the report has to read
+    # "nothing asked" rather than keep answering for a device nobody holds.
+    _preferred.clear()
