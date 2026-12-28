@@ -6,9 +6,10 @@
 // and the colour-space contract this chain must not drift from.
 //
 // Entry points:
-//   cs_composite      fixed rule min(gtao, dfao) * contact applied to the linear
-//                     HDR image, per SPEC section 5.4; writes the internal
-//                     "resolved" target
+//   cs_composite      fixed rule min(gtao, dfao) * contact, applied to the
+//                     ambient share of the linear HDR image per SPEC section 5.4
+//                     plus the reach rule below; writes the internal "resolved"
+//                     target
 //   cs_taa            reproject with prev_view_proj + depth (there is no motion
 //                     vector buffer anywhere in ARP), neighbourhood-clamp the
 //                     history sample, blend, write the ping-pong history slot
@@ -170,13 +171,71 @@ fn arp_post_background(frag: vec2<f32>) -> vec3<f32> {
 }
 
 // ---------------------------------------------------------------------------
-// cs_composite -- the fixed AO rule
+// cs_composite -- the fixed AO rule, and how far that rule is allowed to reach
 //
 // SPEC section 5.4: occlusion = min(gtao, dfao) * contact, absent terms 1.0.
-// Applied once, here, linear-on-linear. A disabled lane is not sampled at all
+// Computed once, here, linear-on-linear. A disabled lane is not sampled at all
 // (its mask bit is clear), which is what keeps the frame byte-identical to the
 // effect never having run: the multiplication chain simply omits the term.
+//
+// What the term may darken is the other half of the rule and SPEC 5.4 does not
+// state it. Occlusion measures how much of the sky a surface can see, so it
+// attenuates the light that arrives FROM the sky; the lamp is untouched by what
+// hangs above the surface. arp_shade_light writes
+//
+//     hdr = albedo * (ndl * radiance + ambient)
+//
+// into one rgba16float buffer, so the split it made is gone by the time this
+// pass runs. The composite cannot recover THIS texel's ambient part -- that
+// needs the normal, which never reaches a post pass -- but it can take the
+// ambient part of the rig, whose two vectors are pinned ArpParams fields the
+// shading pass multiplied by. With m = ndl the share is
+//
+//     share(m) = amb / (amb + m * radiance)
+//
+// and isotropic normals make max(m, 0) uniform on [-1, 1], so averaging share
+// over that population gives the closed form below per channel. Unweighted,
+// because the term shades surfaces rather than conserving frame energy: a dark
+// texel counts as much as a bright one. The two limits are why this is an
+// estimator and not a dial -- with no ambient there is nothing to occlude and
+// the reach is 0, with no direct light the shading IS the ambient and it is 1.
+//
+// Applying it as 1 - (1 - occ) * reach keeps every law the composite is pinned
+// to: it is the exact identity at occ 1, so a neutral lane, a zeroed
+// dfao.range and a lone body that occludes nothing all stay byte-identical; it
+// is strictly increasing in occ, so min(gtao, dfao) still equals the per-texel
+// minimum of the separately-run images and the term stays monotonic in every AO
+// knob; it never exceeds 1, so occlusion cannot brighten a texel; and it never
+// falls below 1 - reach, so no surface goes to black -- the deepest occlusion
+// keeps the direct light the rig supplies.
+//
+// Per channel rather than one scalar of the luminance ratio because the sky fill
+// here is cool and the lamp is warm: taking the cool part away leaves warm direct
+// light behind, which reads as a shaded surface, while scaling the whole colour
+// toward zero is a neutral-density filter and turns lilac blossom black-purple.
 // ---------------------------------------------------------------------------
+
+// Mean ambient share of the shading over an unoriented surface population.
+fn arp_post_reach_scalar(amb: f32, rad: f32) -> f32 {
+    if (amb <= 0.0) {
+        return 0.0;                      // no sky term: occlusion has no purchase
+    }
+    if (rad <= 0.0) {
+        return 1.0;                      // the shading IS the sky term
+    }
+    return clamp(0.5 + 0.5 * (amb / rad) * log(1.0 + rad / amb), 0.0, 1.0);
+}
+
+fn arp_post_ambient_reach() -> vec3<f32> {
+    let par = arp_post_par;
+    let rad = srgb_to_linear(par.light_color.rgb) * max(par.light_intensity, 0.0);
+    let amb = srgb_to_linear(par.light_ambient.rgb)
+        * max(par.light_ambient_intensity, 0.0);
+    return vec3<f32>(arp_post_reach_scalar(amb.r, rad.r),
+                     arp_post_reach_scalar(amb.g, rad.g),
+                     arp_post_reach_scalar(amb.b, rad.b));
+}
+
 // The composite's per-texel rule, split from the entry point so the variant below can
 // add one test without a second copy of the lane reads. Kept as a plain function rather
 // than a uniform branch because a binding an entry point does not reference cannot appear
@@ -198,7 +257,12 @@ fn arp_post_shaded(coord: vec2i) -> vec4<f32> {
     // min of the two hemisphere estimates, then the independent ground-contact
     // scale: the rule of SPEC section 5.4 and nothing else.
     let occ = clamp(min(gtao, dfao) * contact, 0.0, 1.0);
-    return vec4<f32>(hdr.rgb * occ, hdr.a);
+    // The term reaches the ambient share of the colour only, so the sunlit part
+    // of a texel survives an occluded sky and no multiply can empty a pixel.
+    let scale = clamp(vec3<f32>(1.0)
+                      - (vec3<f32>(1.0) - vec3<f32>(occ)) * arp_post_ambient_reach(),
+                      vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(hdr.rgb * scale, hdr.a);
 }
 
 @compute @workgroup_size(8, 8, 1)

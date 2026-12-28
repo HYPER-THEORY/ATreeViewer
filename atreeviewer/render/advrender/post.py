@@ -135,14 +135,17 @@ _UF_CS = wgpu.ShaderStage.COMPUTE
 #: Re-exported here so a caller only needs this module to assemble a mask.
 
 def occlusion_value(gtao=1.0, dfao=1.0, contact=1.0, lanes=7):
-    """CPU reference for the fixed composite rule of SPEC section 5.4.
+    """CPU reference for the occlusion TERM of SPEC section 5.4.
 
-    Mirrors cs_composite exactly: ``min(gtao, dfao) * contact`` with any term
-    whose lane bit is clear (or whose value is missing) equal to 1.0 -- the
-    multiplication chain simply omits it, so a disabled effect is byte-identical
-    to one that never ran. Values may be scalars or numpy arrays. The shader is
-    the picture; this function is what the tests measure the shader's image
-    against, so the two spellings can never drift apart silently.
+    ``min(gtao, dfao) * contact`` with any term whose lane bit is clear (or whose
+    value is missing) equal to 1.0 -- the multiplication chain simply omits it, so
+    a disabled effect is byte-identical to one that never ran. Values may be
+    scalars or numpy arrays.
+
+    This is the term, not the picture: the composite then scales the shading by
+    ``occlusion_apply`` of it, because occlusion reaches the ambient share of a
+    surface and not the direct light. Feed the two to a test in that order or it
+    measures a shutter the shader no longer builds.
     """
     g = gtao if lanes & LANE_GTAO else 1.0
     d = dfao if lanes & LANE_DFAO else 1.0
@@ -151,10 +154,91 @@ def occlusion_value(gtao=1.0, dfao=1.0, contact=1.0, lanes=7):
     return float(out) if np.ndim(out) == 0 else out
 
 
+#: Display-referred rig the composite reads, taken from params.py so the CPU twin
+#: cannot drift from the shipped defaults. Read lazily and defensively: this module
+#: is imported by the pipeline table, and a hard import of params here would put the
+#: parameter registry inside the stage's import graph.
+_LIGHT_KEYS = ("light.color", "light.intensity", "light.ambient",
+               "light.ambient_intensity")
+
+
+def light_defaults():
+    """The four rig fields the composite's reach reads, at their declared defaults."""
+    try:
+        from . import params as _params  # noqa: PLC0415
+        return dict((k, _params.default(k)) for k in _LIGHT_KEYS)
+    except Exception:
+        return dict(zip(_LIGHT_KEYS,
+                        ((0.82, 0.82, 0.78), 1.6, (0.28, 0.28, 0.30), 2.0)))
+
+
+def _srgb_to_linear(c):
+    """CPU twin of common.wgsl:srgb_to_linear, componentwise."""
+    c = np.asarray(c, np.float64)
+    return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+
+
+def ambient_reach(light_color=None, light_intensity=None, light_ambient=None,
+                  light_ambient_intensity=None):
+    """CPU twin of arp_post_ambient_reach: the ambient share per channel.
+
+    Returns the length-3 reach the composite multiplies ``(1 - occ)`` by, i.e.
+    how much of a texel's colour the occlusion term is allowed to remove. The
+    closed form is the mean of ``amb / (amb + m * radiance)`` over isotropic
+    surface normals, which makes ``max(m, 0)`` uniform on ``[-1, 1]``:
+
+        reach = 1/2 + (amb / (2 * radiance)) * ln(1 + radiance / amb)
+
+    with both vectors de-encoded from the display-referred rig the shading pass
+    used. Defaults come from params.py. It is 0 when there is no ambient to
+    occlude and 1 when there is no direct light, so the estimator carries its own
+    limits rather than a dial.
+    """
+    base = light_defaults()
+    color = base["light.color"] if light_color is None else light_color
+    amb = base["light.ambient"] if light_ambient is None else light_ambient
+    inten = base["light.intensity"] if light_intensity is None else light_intensity
+    a_inten = (base["light.ambient_intensity"]
+               if light_ambient_intensity is None else light_ambient_intensity)
+    rad = _srgb_to_linear(color) * max(float(inten), 0.0)
+    am = _srgb_to_linear(amb) * max(float(a_inten), 0.0)
+    out = np.zeros(3, np.float64)
+    for i in range(3):
+        a, r = float(am[i]), float(rad[i])
+        if a <= 0.0:
+            out[i] = 0.0
+        elif r <= 0.0:
+            out[i] = 1.0
+        else:
+            out[i] = min(max(0.5 + 0.5 * (a / r) * np.log1p(r / a), 0.0), 1.0)
+    return out
+
+
+def occlusion_apply(occ, reach=None):
+    """CPU twin of the composite's application of the term.
+
+    ``1 - (1 - occ) * reach``, clipped to [0, 1] exactly as the shader does.
+    ``occ`` is :func:`occlusion_value`'s output (scalar or array), ``reach`` the
+    per-channel vector from :func:`ambient_reach`. Monotonic increasing in
+    ``occ``, equal to 1 where ``occ`` is 1, never above 1 for ``occ`` <= 1, and
+    floored at ``1 - reach`` -- the four properties the composite is pinned to.
+    """
+    r = ambient_reach() if reach is None else np.asarray(reach, np.float64)
+    o = np.clip(np.asarray(occ, np.float64), 0.0, 1.0)
+    # A bare 1-D ``occ`` is a list of terms, not a single term with channels, so
+    # it gets a trailing axis against the length-3 reach. A shaped array
+    # (H, W, 1) already broadcasts on its own and must not gain one.
+    if o.ndim == 1 and r.ndim == 1 and o.size != r.size:
+        o = o[..., np.newaxis]
+    out = np.clip(1.0 - (1.0 - o) * r, 0.0, 1.0)
+    return float(out) if np.ndim(out) == 0 else out
+
+
 __all__ = ["PostStage", "POST_SHADER", "POST_INCLUDES", "FRAMES_CAP",
            "JUMP_EYE_FRAC", "JUMP_VIEW_MAX", "JUMP_FOV_RATIO",
            "CAMERA_VIEW_LANES", "CAMERA_PROJ_LANES", "CAMERA_PREV_LANES",
-           "occlusion_value", "unjittered_view_proj"]
+           "light_defaults", "ambient_reach", "occlusion_value",
+           "occlusion_apply", "unjittered_view_proj"]
 
 
 def _val(state: Dict[str, Any], key: str, default):
@@ -435,8 +519,8 @@ class PostStage:
 
         wgpu rejects a pipeline whose layout declares bindings the entry point
         does not use, so every list below was taken from the shader text:
-        cs_composite: cam, ctl | hdr, 3 lanes | resolved
-        cs_composite_sky: cam, ctl | hdr, 3 lanes, depth | resolved
+        cs_composite: cam, par, ctl | hdr, 3 lanes | resolved
+        cs_composite_sky: cam, par, ctl | hdr, 3 lanes, depth | resolved
         cs_taa:       cam, par, ctl | resolved, depth, history read | history w
         fs_smaa_edge: cam, par | resolved
         fs_smaa_weights: cam, par | resolved, edges
@@ -457,7 +541,10 @@ class PostStage:
         spec: Dict[int, List[Any]]
         visibility = _UF_CS
         if pipeline_key == "composite":
-            spec = {0: [(0, camera), (5, camera)],
+            # par joins cam and ctl because the composite now reads the light rig: the
+            # occlusion term reaches the ambient share of the shading and that share is
+            # computed from the same two ArpParams vectors arp_shade_light multiplied by.
+            spec = {0: [(0, camera), (1, camera), (5, camera)],
                     3: [(0, float_tex), (1, float_tex), (2, float_tex),
                         (3, float_tex)],
                     4: [(0, out16)]}
@@ -467,7 +554,7 @@ class PostStage:
             # layout may not declare a binding the entry point ignores, so an entry point
             # that tests for an empty texel has to be the one that reads the depth, and the
             # frames that never ask for one must not grow a binding.
-            spec = {0: [(0, camera), (5, camera)],
+            spec = {0: [(0, camera), (1, camera), (5, camera)],
                     3: [(0, float_tex), (1, float_tex), (2, float_tex),
                         (3, float_tex), (5, depth_tex)],
                     4: [(0, out16)]}
@@ -701,6 +788,7 @@ class PostStage:
                                            "cs_composite" + ("_sky" if sky_clear else ""))
         group0 = self._bind(composite_key, 0, {
             0: self._buffers["camera"],
+            1: self._buffers["params"],
             5: self._ctl("ctl_" + composite_key, lanes, srgb, 1, 0)})
         group3 = {
             0: hdr_view,
