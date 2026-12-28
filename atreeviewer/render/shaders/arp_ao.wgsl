@@ -755,10 +755,11 @@ fn arp_ao_voxel_edge(range_w: f32) -> f32 {
 // render/advrender/ao.py mirrors both entries as dfao_voxel_edge and
 // dfao_tap_weight for the device-free laws in tests/test_advrender_ao.py, which
 // pin the entries by text so a drift cannot leave the mirror describing a march
-// the GPU no longer runs. The voxel entry is unchanged; the tap entry below
-// moved and ao.py's copy still quotes the anchored (k^2 + n^2) numerator, so
-// that module needs the same one line, and the suite names the pending drift
-// instead of letting the mirror go quietly.
+// the GPU no longer runs. Both halves are mirrored at this head: the voxel entry
+// is unchanged and the tap entry below carries the anchored max(k, n)^2
+// numerator, and ao.py's copy was transcribed from the kernel independently
+// rather than pasted from it, so the agreement case fails if either half moves
+// on its own.
 fn arp_ao_tap_weight(t: f32, voxel: f32, range_w: f32, near: f32) -> f32 {
     if (near >= range_w) {
         return 0.0;

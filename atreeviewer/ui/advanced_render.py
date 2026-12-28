@@ -93,9 +93,9 @@ What is inert under ARP, and said out loud
 
     * the key has no slot in the uniform, read live off ``params.lane_map``, so the value could not
       reach a shader even with every switch up;
-    * the row is live and a composition rule can discard it -- ``dfao.resolution`` is the measured
-      case, because ``arp_post.wgsl`` resolves the composite as ``min(gtao, dfao)``, which spends one
-      identical frame at 32, 64 and 128 voxels while GTAO is on (:data:`SWALLOWED_ROWS`);
+    * the row is live and a composition rule can discard it (:data:`SWALLOWED_ROWS` is that lane, and
+      it carries no entry today -- ``dfao.resolution`` was measured on again after the anchor tap was
+      fixed and moves 4.6719 per cent of the frame's texels, so the row is simply live);
     * the row already sits on the bound the table declares, where the control has travel in one
       direction only and an out of range value is clamped here rather than refused by the session;
     * and, panel-wide rather than per row, the temporal resolve is accumulating: with ``taa.enable``
@@ -313,29 +313,30 @@ ACCUMULATION_KEY = "taa.enable"
 
 #: A live row a composition rule can discard: ``(key, witness, sentence, clause)``.  The mark prints
 #: only while ``witness`` reads true, so a row whose competitor has been switched off stops claiming
-#: a swallow it no longer has.
+#: a swallow it no longer has.  That is still what the lane exists for; it is empty today because the
+#: one entry it carried was overtaken by measurement, not because the mechanism was wrong.
 #:
-#: One entry today, and it is the entry that was measured rather than reasoned out: with ARP on and
-#: every default untouched, ``dfao.resolution`` spends one identical frame at 32, 64 and 128 voxels.
-#: Both halves of the cause are in the shader and neither is in the gate table.  ``arp_post.wgsl``
-#: resolves the composite as ``clamp(min(gtao, dfao) * contact, 0, 1)`` (SPEC 5.4), so a DFAO lighter
-#: than GTAO is discarded where the min is taken; and ``arp_ao.wgsl`` weights a tap by the squared
-#: voxel edge against the squared near and lift anchors, where at 64 and 128 voxels the edge term is
-#: small enough to cancel.  ``ARP_GATES`` cannot carry either fact -- the pass *does* read the key,
-#: it just cannot win with it -- and a gate whose sentence meant "this value may lose the min" would
-#: stop meaning "no pass reads this key", which is what every other entry says.
+#: Its sentence blamed the composite -- ``arp_post.wgsl`` resolves the occlusion as ``clamp(min(gtao,
+#: dfao) * contact, 0, 1)`` (SPEC 5.4), and a lane that always loses that min cannot move a pixel --
+#: but the composite was never why ``dfao.resolution`` printed an identical frame at 32, 64 and 128
+#: voxels.  ``arp_ao.wgsl`` weighted its anchor tap by ``reach * (k2 + n2) / max(k2 + t*t)``, and the
+#: march's first tap sits at ``t == near``, so numerator and denominator were the same number and the
+#: voxel cancelled itself out exactly; that is also why the row stayed dead with ``gtao.enable`` off.
+#: ``750e4cd`` made the kernel credit ``max(voxel, near)**2`` and ``fb833f3`` landed the CPU mirror.
 #:
-#: ``TestQuietRowsSayWhy`` in ``tests/test_advrender_panel.py`` pins every entry against the source it
-#: describes, so the day the composite or the weight moves the pin fails here instead of leaving the
-#: panel explaining a rule that no longer runs.
-SWALLOWED_ROWS = (
-    ("dfao.resolution", "gtao.enable",
-     "no pixel yet: the composite keeps the more occluding of the two hemisphere lanes, min(gtao,"
-     " dfao), so while Enable GTAO (gtao.enable) is on this row reaches the frame only where the"
-     " distance field is darker than GTAO.",
-     "loses to min(gtao, dfao) while Enable GTAO (gtao.enable) is on, so the three choices spend"
-     " one identical frame"),
-)
+#: Re-measured on tier D with the null proven -- ARP on, ``node draw all``, ``camera fit``, ``material
+#: autoload`` reporting ``2 of 2 row(s) bound``, ``voxel_granularity voxel``, accumulation taken down
+#: (``arp taa.enable false``, ``arp taa.jitter 0.0``, ``arp smaa.threshold 0.0``) so two renders of one
+#: state differ by 0 texels and are byte-identical -- the row moves 4.6719 per cent of texels between
+#: its choices and ``dfao.enable`` 4.5685 per cent, at ``items 296``.  The earlier 32/64/128 figures in
+#: the commit messages were read off an accumulating frame, where re-setting a key to its own default
+#: moved 4.6-5.1 per cent, so they evidence nothing.  A panel printing "no pixel yet" about a row that
+#: moves nearly five per cent of the frame misrepresents the picture worse than one printing nothing.
+#:
+#: ``ARP_GATES`` still cannot carry such a row: a gate entry means no pass reads the key at all, and a
+#: gate meaning "this may lose a min" would stop meaning that.  ``TestQuietRowsSayWhy`` pins the lane's
+#: machinery against a stand-in entry and pins this table's emptiness, so re-adding a row is deliberate.
+SWALLOWED_ROWS = ()
 
 #: What a row sitting on a bound the table declares says, and what the summary prints for it.  The
 #: bound is written with ``params.format_value``, so the sentence cannot disagree with the reset mark
