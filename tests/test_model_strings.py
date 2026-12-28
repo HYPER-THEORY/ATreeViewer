@@ -159,9 +159,20 @@ from atreeviewer.core.model import HierarchyIndex, HierarchyProjection  # noqa: 
 #: this drift is the exempt case rather than the lag: the freeze, this constant and the figure in
 #: docs/CONTRACT.md 10.101 travel together.
 #:
+#: Re-frozen a sixth time, and again in the same commit as the copy that moved it: 2046 strings
+#: in 49 files (86 285 -> 86 967 characters). All twelve literals joined ``advrender/shadow.py``
+#: and they are four sentences plus the two words ``shadow_bias_sized_by`` answers with: the
+#: volume that could not measure a caster and fell back to the scene radius, the packed depth
+#: lane a one-texel floor raised, the lane that sits past ``SHADOW_BIAS_TEXEL_BUDGET``, and a
+#: caster row that carries no material group of its own -- each sentence an implicit
+#: concatenation the census counts piece by piece. The exemption is the same shape 10.101
+#: records: a bias knob whose substitution stays invisible is the defect this round was asked
+#: to fix, so every substitution is said out loud through ``ShadowStage._note_once`` and the
+#: freeze carries the wording with it. No file joined or left the census.
+#:
 #: The owner's exemption for a feature that cannot ship without new copy is recorded at
 #: docs/CONTRACT.md 10.101, in the form 10.98 and 10.96 set.
-FROZEN_FINGERPRINT = "9557c9df61035bea"
+FROZEN_FINGERPRINT = "fe5c0f5795d7c22d"
 
 #: The label byte bound measured over every label of the four shipped bakes in round 6 and
 #: re-measured by round 7's probe (retired with that forensic record). It is a property of those

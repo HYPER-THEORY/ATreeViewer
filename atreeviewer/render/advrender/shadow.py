@@ -391,6 +391,23 @@ def pack_shadow(
     return block
 
 
+#: The smallest depth bias this stage will pack, in map texels. See
+#: :class:`ShadowVolume`: the compare the filter makes is per texel, so a bias under one texel
+#: cannot bridge the rasterisation error it is meant to cover, and a knob that cannot do its
+#: job has to say so rather than look like a setting with no effect. A floor and not a band:
+#: ``shadow.bias`` keeps running all the way to the parameter ceiling, which is the property
+#: ``tests/test_advrender_acceptance.py`` measures as a monotone frame mean.
+SHADOW_BIAS_TEXEL_FLOOR = 1.0
+
+#: The bias range a shadow is expected to live in, in map texels, quoted by ``stats()`` and by
+#: the note that fires when the packed bias leaves it. Below the low end the floor bound and the
+#: filter is acne-prone; above the high end the bias is a distance larger than the feature it
+#: shadows, which is what detaches a leaf's shadow from the leaf. Both ends are reported rather
+#: than enforced: the ceiling is the user's, not the stage's, and a scene the stage cannot
+#: measure a feature from (no caster boxes) can legitimately land outside.
+SHADOW_BIAS_TEXEL_BUDGET = (1.0, 3.0)
+
+
 class ShadowVolume:
     """The resolved light volume for one frame: everything ArpShadow carries.
 
@@ -401,8 +418,10 @@ class ShadowVolume:
 
     ``bias = (constant, slope scale, normal offset, texel world size)``. The bias lanes are
     given their unit here, once: the first three leave this class as **world units measured
-    against the scene radius the volume was fitted to**, and a reader that wants the compare
-    amount is the product ``arp_shadow_bias_window`` makes in ``arp_lib_shadow.wgsl`` --
+    against the feature size the stage named** -- the smallest thing in frame that casts, which
+    is what a bias must not outgrow, and the scene radius when no caster carries a box -- and a
+    reader that wants the compare amount is the product ``arp_shadow_bias_window`` makes in
+    ``arp_lib_shadow.wgsl`` --
     ``(constant + slope_scale * gradient) * window_per_world`` -- and the prepass library
     reaches the window amount from the same world pair, which is what keeps the shading pass
     and the probes answering for one surface. A caller that wants the compare amount for a
@@ -411,6 +430,21 @@ class ShadowVolume:
     shadow texel, which the PCSS penumbra converts with and no
     bias term multiplies, so ``shadow.bias`` and ``shadow.normal_bias`` mean the same
     distance at 512 and at 4096.
+
+    :attr:`bias_effective` is :attr:`bias` with :data:`SHADOW_BIAS_TEXEL_FLOOR` applied, and it
+    is the tuple :attr:`block` carries, so it is what both filter libraries compare with. That is
+    the one place a texel enters a bias lane, and only as a floor on the two depth lanes: the
+    compare is made per map texel, so a bias smaller than one texel cannot bridge the
+    quantisation error it exists to cover, and the knob would read as a switch that does nothing.
+    :attr:`bias` itself keeps the distances the parameters asked for, because the resolution is
+    not allowed to resize a knob: halving ``shadow.resolution`` doubles
+    :attr:`texel_world` and must leave the world distance the surface is pushed by alone, which is
+    the law ``tests/test_advrender_shadow.py`` pins on both tuples. What the floor can do is raise
+    the packed value, so :attr:`bias_floored` records that the two answers differ -- which is what
+    lets the stage name the condition instead of quietly packing a number the user did not ask
+    for. The floor is a lower bound rather than a band, so the parameter stays monotone all the way
+    to ``params.py``'s own ceiling, which is what ``tests/test_advrender_acceptance.py`` measures.
+    The normal offset keeps no floor: 0.0 is the documented meaning of "do not move the receiver".
     """
 
     __slots__ = (
@@ -427,6 +461,8 @@ class ShadowVolume:
         "texel_world",
         "window_scale",
         "bias",
+        "bias_effective",
+        "bias_floored",
         "fade",
         "dir_hash",
     )
@@ -464,11 +500,49 @@ class ShadowVolume:
         while len(terms) < 4:
             terms.append(0.0)
         self.bias = (terms[0], terms[1], terms[2], self.texel_world)
+        # The floor, in the one unit it is allowed to be stated in, and on the packed tuple only.
+        # Lane 2 is the normal offset, where 0.0 is a request rather than a mistake, so it keeps
+        # its value exactly in both tuples.
+        floor = SHADOW_BIAS_TEXEL_FLOOR * self.texel_world
+        self.bias_floored = bool(terms[0] < floor or terms[1] < floor)
+        self.bias_effective = (
+            max(terms[0], floor),
+            max(terms[1], floor),
+            terms[2],
+            self.texel_world,
+        )
         self.fade = (float(fade[0]), float(fade[1]))
-        self.block = pack_shadow(self.matrix, self.resolution, self.fade, self.bias)
+        self.block = pack_shadow(
+            self.matrix, self.resolution, self.fade, self.bias_effective
+        )
         # Quantised at 1e-5: two slider steps that round to the same hundred thousandth must
         # not force a repaint, and no light change a user can see hides inside that.
         self.dir_hash = tuple(int(round(part * 100000.0)) for part in self.light_dir)
+
+    @property
+    def bias_texels(self) -> Tuple[float, float]:
+        """The two packed depth lanes as map texels: ``(constant, slope scale)``.
+
+        The quantity the floor and the budget are both stated in, which is why it reads
+        :attr:`bias_effective` rather than :attr:`bias`: the number a knob asked for is not the
+        number the map compares. It is still a *report*, not a law -- the lanes stay world units,
+        this divides by the map's own texel size after the fact, and no bias term is allowed to be
+        built from it.
+        """
+        return (
+            self.bias_effective[0] / self.texel_world,
+            self.bias_effective[1] / self.texel_world,
+        )
+
+    @property
+    def bias_normal_texels(self) -> float:
+        """The normal offset in map texels, for the report only.
+
+        Unfloored and un-budgeted by design: :data:`SHADOW_BIAS_TEXEL_FLOOR` bounds the depth
+        compare, and a receiver slid along its own normal is a different distance with a
+        documented zero.
+        """
+        return self.bias[2] / self.texel_world
 
     def window_depth(self, world: Sequence[float]) -> float:
         """The window depth a surface at ``world`` writes into the map."""
@@ -499,6 +573,63 @@ def _param_value(state: Dict[str, Any], key: str, fallback: Any) -> Any:
         return fallback
 
 
+def _positive_or_none(value: Any) -> Optional[float]:
+    """``value`` as a float when it is a finite positive number, else ``None``.
+
+    A measured size that arrives as 0.0, a NaN or a string is not a measurement, and taking it
+    as one would pack a zero bias and report nothing.
+    """
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or number <= 0.0:
+        return None
+    return number
+
+
+def caster_feature_size(draws: Any) -> Optional[float]:
+    """The smallest thing this frame's caster list paints, in world units, or ``None``.
+
+    This is the size a depth bias has to be measured against. A bias exists to cover the error
+    one surface makes on another through the same map texel, and the error it has to beat is a
+    fraction of the *caster*, not of the scene: a 0.14 unit leaf card and a 1.3 unit canopy ball
+    need the same relative bias and wildly different absolute ones. Sized from the scene radius
+    the whole canopy is 9x the leaf, which is how the shipped default ended up 18.8 map texels
+    wide -- a distance bigger than the leaf itself, so the leaf's shadow leaves the leaf and
+    lands on the branch behind it.
+
+    The minimum over the caster boxes is the honest statistic because it is the smallest thing
+    that must stay attached to its own shadow: one 20 mm scale card in a 40 m tree decides how
+    far a bias may reach before the picture starts to float. Rows with no geometry (the analytic
+    ground plane, which receives and never casts) and rows whose box is absent are skipped, so a
+    set of nothing but ground answers ``None`` and the caller falls back to the scene radius.
+    """
+    records = getattr(draws, "records", None) or ()
+    smallest: Optional[float] = None
+    for record in records:
+        if getattr(record, "analytic", False):
+            continue
+        if not int(getattr(record, "index_count", 0) or 0):
+            continue
+        box = getattr(record, "world_box", None)
+        if box is None:
+            continue
+        try:
+            array = np.asarray(box, np.float64)
+            extent = array[1] - array[0]
+            thickness = float(np.min(extent))
+        except Exception:  # noqa: BLE001 - a box that will not subtract is no measurement
+            continue
+        if not np.isfinite(thickness) or thickness <= 0.0:
+            continue
+        if smallest is None or thickness < smallest:
+            smallest = thickness
+    return smallest
+
+
 def resolve_volume(
     state: Optional[Dict[str, Any]] = None,
     *,
@@ -507,6 +638,7 @@ def resolve_volume(
     scene_radius: Optional[float] = None,
     resolution: Optional[int] = None,
     bias_radius: Optional[float] = None,
+    bias_feature: Optional[float] = None,
 ) -> ShadowVolume:
     """Build the light volume a frame paints with.
 
@@ -514,6 +646,12 @@ def resolve_volume(
     light direction is not the panel's, and a test needs a scene radius that has nothing to
     do with an asset. Anything missing comes from ``params.py``, so the defaults here are
     the shipped defaults rather than a second opinion on them.
+
+    ``bias_feature`` is :func:`caster_feature_size` for the list this frame paints. When it is
+    a number the two bias knobs are fractions of it, which is the size the shadow has to stay
+    attached to; when it is ``None`` they are fractions of ``bias_radius`` (the asset's own
+    radius) as they have always been, which is all a caller without a measured caster list can
+    ask for. Either way the lanes leave here in world units.
     """
     values = dict(state or {})
     direction = light_dir
@@ -526,20 +664,27 @@ def resolve_volume(
     radius = float(scene_radius) if scene_radius is not None else 1.0
     # Two sizes, because :func:`shadow_fit` widens the first one and must not widen the
     # second. ``radius`` is how far the window reaches, which includes the floor a caster's
-    # shadow lands on; ``unit`` is the asset itself, and every bias knob is a fraction of
-    # that. A long shadow therefore does not buy a long bias, which is what would erase it.
+    # shadow lands on; ``unit`` is what a bias knob is a fraction *of*, and it is the measured
+    # feature the frame cast with when there is one and the asset itself when there is not. A
+    # long shadow therefore does not buy a long bias, and neither does a wide canopy: a bias
+    # that reaches past the smallest caster detaches that caster's shadow from it, which is the
+    # failure the feature size exists to prevent.
     unit = float(bias_radius) if bias_radius is not None else radius
+    feature = _positive_or_none(bias_feature)
+    if feature is not None:
+        unit = feature
     middle = center if center is not None else (0.0, 0.0, 0.0)
     # One depth bias control feeds both lanes: the constant term, which keeps a face-on
     # surface from shadowing itself, and the slope coefficient, which is the term that has
     # to grow where the light rakes across. A user gets one knob and the acne metric moves
     # monotonically with it. Like shadow.normal_bias and every other ARP distance it is
-    # entered as a fraction of a scene radius, because a millimetre leaf and a forty metre
-    # tree need the same fraction of themselves, and it leaves here in world units, which is
-    # the unit arp_shadow_bias_window converts by window_per_world.
+    # entered as a fraction of the size ``unit`` names -- the caster's own thinnest feature
+    # where the stage measured one, a scene radius where it did not -- because a millimetre
+    # leaf and a forty metre tree need the same fraction of themselves, and it leaves here in
+    # world units, which is the unit arp_shadow_bias_window converts by window_per_world.
     constant = float(_param_value(values, "shadow.bias", 0.04)) * max(unit, 1.0e-6)
-    # The normal offset is in scene radii, the only unit a viewer of an unknown asset can
-    # reason about, and it becomes world units for arp_shadow_shift_along_normal().
+    # The normal offset is in the same unit, and it becomes world units for
+    # arp_shadow_shift_along_normal().
     normal_bias = float(_param_value(values, "shadow.normal_bias", 0.02)) * max(unit, 1.0e-6)
     # The fade window is not a parameter: there is nothing for a user to set it to, and the
     # number that matters is "start dissolving the shadow before the far wall", which is a
@@ -861,6 +1006,11 @@ class ShadowStage:
         self._const_values = (0, 0, 0, 0)
         self._dummy_table: Optional[Any] = None
         self._dummy_params: Optional[Any] = None
+        # The material stand-in of :meth:`_material_standby`, kept as three lists so dispose
+        # can destroy each object it made rather than only the bind group that names them.
+        self._standby_textures: List[Any] = []
+        self._standby_samplers: List[Any] = []
+        self._standby_buffers: List[Any] = []
 
         # -- compiled state ----------------------------------------------
         self._modules: Dict[Tuple[int, int], Any] = {}
@@ -884,6 +1034,13 @@ class ShadowStage:
         self._released = 0
         self._truncations = 0
         self._texture_creations = 0
+        # The bias report: how big the packed depth bias actually is on this map, and what the
+        # knob was a fraction of. ``shadow_bias_unit`` is None until a frame resolves one.
+        self._bias_texels: Tuple[float, float] = (0.0, 0.0)
+        self._bias_normal_texels: float = 0.0
+        self._bias_unit: Optional[float] = None
+        self._bias_sized_by: Optional[str] = None
+        self._bias_floored = False
         self._ensure_ms = 0.0
         self._encode_ms = 0.0
         self._paint_ms = 0.0
@@ -1108,12 +1265,14 @@ class ShadowStage:
             if not self._enabled:
                 return
             center, radius, unit = self._fit_bounds(ctx, state)
+            draws = getattr(ctx, "draws", None)
+            feature = caster_feature_size(draws)
             key = self._cache_key(
                 int(getattr(ctx, "scene_revision", 0) or 0),
                 state,
                 center,
                 radius,
-                getattr(ctx, "draws", None),
+                draws,
                 unit,
             )
             if key is not None and key == self._painted_for:
@@ -1123,6 +1282,22 @@ class ShadowStage:
                 # map that was quietly repainted.
                 self._draw_calls_last = 0
                 self._reuses += 1
+                # Nothing about the map changed, but the block the shading pass reads is this
+                # stage's volume, and ``shadow.bias``, ``shadow.normal_bias`` and the fade window
+                # live only in that block -- they are not part of the key because repainting a
+                # map for a compare amount would repaint it for nothing. Re-resolving is CPU
+                # work on numbers the key already pinned (resolution, light, extent, centre), so
+                # the transform cannot drift, and it is what keeps a bias slider a switch instead
+                # of a setting that takes effect whenever something else happens to repaint.
+                self._volume = resolve_volume(
+                    state,
+                    center=center,
+                    scene_radius=radius,
+                    resolution=self._res or self._res_wanted,
+                    bias_radius=unit,
+                    bias_feature=feature,
+                )
+                self._report_bias(self._volume, feature)
                 self._publish_block(ctx)
                 return
             painted = self.paint(
@@ -1131,7 +1306,8 @@ class ShadowStage:
                 center=center,
                 scene_radius=radius,
                 bias_radius=unit,
-                draws=getattr(ctx, "draws", None),
+                bias_feature=feature,
+                draws=draws,
                 targets=targets,
             )
             if painted:
@@ -1199,6 +1375,45 @@ class ShadowStage:
             _draw_signature(draws),
         )
 
+    def _report_bias(self, volume: ShadowVolume, feature: Optional[float]) -> None:
+        """Record what the bias knobs actually bought on this map, and say so when they did not.
+
+        Three conditions are worth a sentence, and none of them is an error:
+
+        * no caster size, so the knob is a fraction of a scene radius and a canopy-sized bias
+          can be an order of magnitude wider than the leaf it is supposed to hug;
+        * the one texel floor bound a depth lane, so the knob cannot lower the compare any further
+          at this ``shadow.resolution`` and the map compares a number the panel did not ask for;
+        * a packed depth lane left :data:`SHADOW_BIAS_TEXEL_BUDGET`, which is the arithmetic form
+          of "this bias is bigger than the thing casting the shadow".
+        """
+        constant, slope = volume.bias_texels
+        self._bias_texels = (float(constant), float(slope))
+        self._bias_normal_texels = float(volume.bias_normal_texels)
+        self._bias_unit = float(feature) if feature else float(volume.scene_radius)
+        self._bias_sized_by = "caster feature" if feature else "scene radius"
+        self._bias_floored = bool(volume.bias_floored)
+        low, high = SHADOW_BIAS_TEXEL_BUDGET
+        if not feature:
+            self._note_once(
+                "no caster carries a world box, so shadow.bias is a fraction of the scene radius "
+                "(%.4f) rather than of the caster's own feature" % volume.scene_radius
+            )
+        if volume.bias_floored:
+            self._note_once(
+                "shadow.bias is under one map texel, so the floor of %.6f world units was packed "
+                "in its place: at shadow.resolution %d the knob cannot lower the depth compare any "
+                "further, and a larger map or a larger shadow.bias is what moves it"
+                % (SHADOW_BIAS_TEXEL_FLOOR * volume.texel_world, volume.resolution)
+            )
+        worst = max(constant, slope)
+        if worst > high:
+            self._note_once(
+                "shadow.bias is %.1f map texels, past the %g to %g texel budget: the depth "
+                "compare is a wider distance than the caster's own feature, so a shadow detaches "
+                "from what casts it" % (worst, low, high)
+            )
+
     def notes(self) -> List[str]:
         """Degrade notes given this round, oldest first. Read, not consumed."""
         return list(self._notes)
@@ -1240,6 +1455,21 @@ class ShadowStage:
             "shadow_painted_for": self._painted_for,
             "shadow_scratch_slots": self._scratch_slots,
             "shadow_variants": len(self._modules),
+            # The bias, as the size it actually is: the packed depth lanes and the normal offset,
+            # each in map texels, the world distance a knob is a fraction of, and which of the two
+            # answers that number. ``shadow_bias_floored`` is the one case where the packed value
+            # is not the value the parameter asked for, and ``shadow_bias_texel_budget`` is the
+            # range this stage expects a bias to live in -- quoted, never enforced.
+            "shadow_bias_texels": round(float(self._bias_texels[0]), 3),
+            "shadow_bias_slope_texels": round(float(self._bias_texels[1]), 3),
+            "shadow_bias_normal_texels": round(float(self._bias_normal_texels), 3),
+            "shadow_bias_unit": (
+                None if self._bias_unit is None else round(float(self._bias_unit), 6)
+            ),
+            "shadow_bias_sized_by": self._bias_sized_by,
+            "shadow_bias_floored": bool(self._bias_floored),
+            "shadow_bias_texel_budget": [float(SHADOW_BIAS_TEXEL_BUDGET[0]),
+                                         float(SHADOW_BIAS_TEXEL_BUDGET[1])],
             "shadow_ensure_ms": round(self._ensure_ms, 4),
             "shadow_encode_ms": round(self._encode_ms, 4),
             "shadow_paint_ms": round(self._paint_ms, 4),
@@ -1270,6 +1500,16 @@ class ShadowStage:
         self._scratch_draws = -1
         self._groups.clear()
         self._group_owner = ()
+        # The material stand-in is the one group this stage makes that :meth:`_release` never
+        # touches -- it belongs to no resolution -- so its own objects are destroyed here. A
+        # sampler has no destroy(): ``_destroy`` takes the AttributeError that raises as the
+        # second release it is not, and the object goes with the device.
+        for lane in (self._standby_textures, self._standby_buffers, self._standby_samplers):
+            for resource in lane:
+                _destroy(resource)
+        self._standby_textures = []
+        self._standby_buffers = []
+        self._standby_samplers = []
         # The pipeline layout is dropped with the pipelines: wgpu-py does not take ownership
         # of the layout object, so a rebuilt pipeline leaves one reachable from nowhere else.
         self._layouts.clear()
@@ -1522,7 +1762,7 @@ class ShadowStage:
         return module
 
     def _layout(self, which: str) -> Any:
-        """One of the stage's three bind group layouts, built once and cached."""
+        """One of the stage's four bind group layouts, built once and cached."""
         cached = self._layouts.get(which)
         if cached is not None:
             return cached
@@ -1531,6 +1771,9 @@ class ShadowStage:
         )
         vertex_only = int(wgpu.ShaderStage.VERTEX)
         read_stages = int(wgpu.ShaderStage.FRAGMENT | wgpu.ShaderStage.COMPUTE)
+        # The draw table is read by the vertex stage for its transform row and by the fragment
+        # stage for the two lanes the alpha cutout asks about, so it cannot stay vertex only.
+        geometry_stages = int(wgpu.ShaderStage.VERTEX | wgpu.ShaderStage.FRAGMENT)
         uniform = str(wgpu.BufferBindingType.uniform)
         storage = str(wgpu.BufferBindingType.read_only_storage)
         if which == "g0":
@@ -1546,7 +1789,7 @@ class ShadowStage:
                 },
                 {
                     "binding": 4,
-                    "visibility": vertex_only,
+                    "visibility": geometry_stages,
                     "buffer": {
                         "type": storage,
                         "has_dynamic_offset": False,
@@ -1616,6 +1859,54 @@ class ShadowStage:
                     },
                 },
             ]
+        elif which == "g2":
+            from ..geometry import MATERIAL_SIZE
+
+            # The shipped material group, entry for entry, because the groups bound here are the
+            # ones ``materials_gpu`` built for the shading pass and wgpu 0.33 matches a bind
+            # group's layout against the pipeline's structurally (measured, and the same argument
+            # ``raster._material_layout`` makes for the pass that shades). The mask is the
+            # library's FRAGMENT | COMPUTE rather than this stage's FRAGMENT for exactly that
+            # reason: a narrower copy of a wider layout is not a match, and the objects being
+            # bound were made against the wide one.
+            #
+            # ``ctx`` is not consulted for the layout object the way the shading pass is: this
+            # stage runs before anything has packed a frame group to borrow, and the seam hands
+            # no material layout over in ``ArpFrameContext`` at all.
+            entries = [
+                {
+                    "binding": 0,
+                    "visibility": read_stages,
+                    "sampler": {"type": str(wgpu.SamplerBindingType.filtering)},
+                },
+                {
+                    "binding": 1,
+                    "visibility": read_stages,
+                    "texture": {
+                        "sample_type": str(wgpu.TextureSampleType.float),
+                        "view_dimension": str(wgpu.TextureViewDimension.d2),
+                        "multisampled": False,
+                    },
+                },
+                {
+                    "binding": 2,
+                    "visibility": read_stages,
+                    "texture": {
+                        "sample_type": str(wgpu.TextureSampleType.float),
+                        "view_dimension": str(wgpu.TextureViewDimension.d2),
+                        "multisampled": False,
+                    },
+                },
+                {
+                    "binding": 3,
+                    "visibility": read_stages,
+                    "buffer": {
+                        "type": storage,
+                        "has_dynamic_offset": False,
+                        "min_binding_size": MATERIAL_SIZE,
+                    },
+                },
+            ]
         elif which == "g4":
             entries = [
                 {
@@ -1644,9 +1935,12 @@ class ShadowStage:
         A pipeline layout is a list indexed by group, so reaching group 3 from group 0 means
         naming groups 1 and 2, and wgpu-py takes no ``None`` placeholder there. wgpu-core then
         treats every named layout as one that must be bound, even an empty one, which is why
-        :meth:`_empty_group` exists next to it: an unbound empty group is a rejected draw, and
-        the shading pass's own frame and material groups are of no use to a prepass that
-        evaluates no material at all.
+        :meth:`_empty_group` exists next to it: an unbound empty group is a rejected draw.
+
+        Group 1 -- the shipped frame block -- is the only hole left since the prepass started
+        reading a material: the cutout needs the record's own ``Material`` row and nothing the
+        camera knows, so group 2 is a real layout now and the frame block stays a pass the
+        shadow map has no use for.
         """
         key = "empty%d" % index
         cached = self._layouts.get(key)
@@ -1679,7 +1973,7 @@ class ShadowStage:
             bind_group_layouts=[
                 self._layout("g0"),
                 self._empty_layout(1),
-                self._empty_layout(2),
+                self._layout("g2"),
                 self._layout("g3"),
                 self._layout("g4"),
             ],
@@ -1687,16 +1981,91 @@ class ShadowStage:
         self._layouts["pipeline"] = layout
         return layout
 
-    def _bind_holes(self, pass_obj: Any) -> None:
-        """Bind the two empty groups a pipeline layout has to name.
+    def _material_standby(self) -> Any:
+        """The group bound at group 2 by a pass that evaluates no material.
 
-        One helper because every pass in this stage owes the same two binds, and a pass that
-        forgets one fails at draw time with a message that does not say which group.
+        Three callers need it. Every blur, copy, acne and probe pass shares this stage's one
+        pipeline layout -- one WGSL module is one layout -- and that layout now names a material
+        group the entry points in question never read, so something has to sit in the slot. The
+        second is a paint whose caster list came back empty: the pass still exists to clear the
+        map, and wgpu wants the groups a pipeline names bound even behind zero draws. The third is
+        one caster row of a live paint that carries no ``material_group``: the cutout is answered
+        for it as "cut nothing" -- the conservative direction, the same one a material row with no
+        threshold of its own takes -- and :meth:`_paint_pass` says so in ``notes()`` rather than
+        letting a denser-than-screen shadow arrive without a sentence.
+
+        The row is ``pack_material((1, 1, 1, 1), 0.0, 0, 0)`` -- opaque, no maps, the standard
+        model -- and the threshold is ``0.0`` rather than :data:`ALPHA_CLIP_UNSET` on purpose.
+        0.0 is the value the material API reserves for "discard no fragments", which is the
+        honest statement for a stand-in; the negative sentinel means "ask the frame", and this
+        stage binds no frame block to ask. The two placeholder views are what
+        ``materials_gpu`` binds for a material whose map file is missing, in 1x1 form: a
+        complete group, not a partial one.
+        """
+        cached = self._layouts.get("standby_group")
+        if cached is not None:
+            return cached
+        from ..geometry import MATERIAL_SIZE, pack_material
+
+        white = np.zeros((1, 1, 4), np.uint8)
+        white[:, :] = (255, 255, 255, 255)
+        binding = int(wgpu.TextureUsage.TEXTURE_BINDING) | int(wgpu.TextureUsage.COPY_DST)
+        views = []
+        for name in ("bc", "nm"):
+            texture = self._device.create_texture(
+                label="arp-shadow-%s-placeholder" % name,
+                size=(1, 1, 1),
+                sample_count=1,
+                dimension=str(wgpu.TextureDimension.d2),
+                format="rgba8unorm",
+                usage=binding,
+            )
+            self._queue.write_texture(
+                {"texture": texture, "mip_level": 0, "origin": (0, 0, 0)},
+                white.tobytes(),
+                {"bytes_per_row": 4, "rows_per_image": 1},
+                (1, 1, 1),
+            )
+            views.append(texture.create_view(label="arp-shadow-%s-placeholder-view" % name))
+            self._standby_textures.append(texture)
+        buffer = self._device.create_buffer(
+            label="arp-shadow-material-placeholder",
+            size=MATERIAL_SIZE,
+            usage=int(wgpu.BufferUsage.STORAGE) | int(wgpu.BufferUsage.COPY_DST),
+        )
+        self._queue.write_buffer(
+            buffer, 0, pack_material((1.0, 1.0, 1.0, 1.0), 0.0, 0, 0).tobytes()
+        )
+        self._standby_buffers.append(buffer)
+        sampler = self._device.create_sampler(
+            label="arp-shadow-map-sampler",
+            address_mode_u="clamp-to-edge",
+            address_mode_v="clamp-to-edge",
+        )
+        self._standby_samplers.append(sampler)
+        group = self._device.create_bind_group(
+            label="arp-shadow-standby-g2",
+            layout=self._layout("g2"),
+            entries=[
+                {"binding": 0, "resource": sampler},
+                {"binding": 1, "resource": views[0]},
+                {"binding": 2, "resource": views[1]},
+                {"binding": 3, "resource": {"buffer": buffer, "offset": 0, "size": MATERIAL_SIZE}},
+            ],
+        )
+        self._layouts["standby_group"] = group
+        return group
+
+    def _bind_holes(self, pass_obj: Any) -> None:
+        """Bind the groups a pass names in its layout without drawing anything that reads them.
+
+        One helper because every pass in this stage owes the same binds, and a pass that forgets
+        one fails at draw time with a message that does not say which group.
         """
         # No dynamic offsets: an empty layout has no dynamic binding to offset, and wgpu
         # counts the offsets it is given against the layout rather than ignoring extras.
         pass_obj.set_bind_group(1, self._empty_group(1), ())
-        pass_obj.set_bind_group(2, self._empty_group(2), ())
+        pass_obj.set_bind_group(2, self._material_standby(), ())
 
     def _vertex_state(self) -> List[Dict[str, Any]]:
         """Eight float32x4 slots, stride 128 -- dev2's merged vertex record.
@@ -1995,12 +2364,15 @@ class ShadowStage:
         draws: Any = None,
         targets: Any = None,
         bias_radius: Optional[float] = None,
+        bias_feature: Optional[float] = None,
     ) -> bool:
         """Record the prepass, and the blur if the variant is vsm.
 
         Always paints; :meth:`encode` is what consults the reuse cache first. Returns True
         when a pass was opened. ``draws`` is dev2's ``ArpDrawSet`` or any object with the
-        same five attributes.
+        same five attributes. ``bias_feature`` is the caster size the bias knobs are fractions
+        of -- :func:`caster_feature_size` of the same list, normally -- and ``None`` keeps the
+        scene radius as the unit.
         """
         if self._disposed:
             raise ShadowStageError("shadow stage is disposed")
@@ -2012,8 +2384,10 @@ class ShadowStage:
             scene_radius=scene_radius,
             resolution=resolution or self._res or self._res_wanted,
             bias_radius=bias_radius,
+            bias_feature=bias_feature,
         )
         self._volume = volume
+        self._report_bias(volume, bias_feature)
         self.materialise(volume.resolution)
         self._adopt(targets)
         if self._filter == ARP_SHADOW_VSM:
@@ -2071,6 +2445,11 @@ class ShadowStage:
             },
         )
         drawn = 0
+        # :meth:`_bind_holes` opens the pass with the stand-in material, so the bookkeeping below
+        # starts from that object: the first record with a material of its own is the one that has
+        # to change the slot, and the first without one has to leave it alone.
+        standby = self._material_standby()
+        bound_material = standby
         try:
             render_pass.set_pipeline(self._pipeline(self._filter, self._taps, "paint"))
             self._bind_holes(render_pass)
@@ -2111,6 +2490,21 @@ class ShadowStage:
                         self._skipped_draws += 1
                         continue
                     index_count, first_index, base_vertex = shape
+                    # Group 2 is the draw's own material, because the alpha cutout reads it: a
+                    # leaf card has to lose the same holes in the map that it loses on screen.
+                    # A row that carries no group gets the stand-in rather than the previous
+                    # row's -- the bound group survives to the next draw, so an omitted bind here
+                    # would cut one caster with another one's material.
+                    material_group = getattr(record, "material_group", None)
+                    if material_group is None:
+                        self._note_once(
+                            "a shadow caster row carries no material group, so the prepass cuts "
+                            "it with the stand-in row: its shadow is its geometry silhouette"
+                        )
+                    group = standby if material_group is None else material_group
+                    if group is not bound_material:
+                        render_pass.set_bind_group(2, group, ())
+                        bound_material = group
                     render_pass.set_bind_group(
                         0, groups["g0"], (stride * (SHADOW_CONST_SLOTS + position),)
                     )
