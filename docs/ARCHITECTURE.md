@@ -187,3 +187,252 @@ fixture 缓存在 `cache/selftest/synth` 下，不管缓存和写入器是否还
 一律复用（`harness.py:synthetic_assets` `:179`）。所以格式变更之后，`--refresh`
 是正确性步骤，不是速度步骤：fixture 比自己的写入器更旧时，现象和读取器回归一模一
 样。
+
+## 9. ARP 接在出货路径的哪一处
+
+`render/advrender/` 是实验性的 Advanced Render Pipeline（ARP），它是一条旁路：一
+帧走 ARP 还是走出货路径，只由 `renderer.py:_render` `:4064` 里的一次判断决定。判
+断的位次是被算过的 -- `_render` 先把帧级计数器清完（`:4081-4096`），再读
+`self._arp_enabled`（`:4097`），命中就把整帧交给 `renderer.py:_render_arp`
+`:3683` 并当场 `return`（`:4114`）。
+
+两条路径对同一帧互斥，证据写在编码器的标签上：`_render_arp` 开的是
+`atree-arp-frame`（`:3706`），而出货编码器 `atree-frame` 到 `:4120` 才被建立，一
+个 ARP 帧根本不会走到那一行。`tools/gpu_frame_time.py:ARP_FRAME_ENCODER` `:443`
+因此按标签、而不是按 `stats()["arp"]["enabled"]` 判定一帧走的哪条路 -- 一个相信
+了自己开关的会话，在 ARP 模块缺失或上一帧 ARP 失败而回落之后，那个字段照样回答
+`True`。
+
+分叉必须在清零之后而不是之前，理由写在分支自己的注释里（`:4106-4111`）：这一支跳
+过的行正是每帧状态 -- `_voxel_fallback_ranges`、witness 那一对、三个高亮计数、
+`_last_gpu_wait_ms`、`_frame_notes` 和光栅器的帧报告 -- 一个提前 `return` 的 ARP
+帧若把分叉挪到重置之上，就会拿上一张出货帧的数字汇报一次它从没做过的测量。这条顺
+序由 `tests/test_advrender_parity.py:ArpFrameOrderPinTest` `:228` 从语法树上读出
+来钉住，挪动一次重置就是一红。
+
+降级也在这处收口。`renderer.py:_ensure_arp` `:3272` 是唯一构造 ARP 对象的地方，
+它建不出来时返回 `None`，本帧仍由出货路径绘制，`_arp_frame_notes` 留下一句
+`arp is on but unavailable (%s), so the shipped path drew this frame`
+（`:4117-4119`）；一帧真的跑坏了也是同一条路：`_render_arp` 把异常帧和跑完了却没
+画出新东西的帧都按一次 strike 处理（`:3746-3752`），释放 ARP 资源、置
+`_arp_failed`、回 `_render` 重画，于是坏掉的旁路代价是一帧，不是一个视口。
+
+## 10. advrender 的模块分工
+
+14 个文件各管一段：模块文档的第一行写的是职责，dev 段也大多写在同一行，只有
+`stages.py` 没有（它是装配点，不属某一段）。分工的依据是*谁能不碰设备就跑*，不
+是*谁长得像哪一遍*：
+
+    __init__.py   包契约与 ARP ABI 版本（dev1）
+    params.py     49 个参数、9 个分组、默认值与区间（dev1）
+    abi.py        表里的值 -> arp_abi.wgsl 声明的字节（dev1）
+    ids.py        可见性 texel 的四个字与共享的采样序列（dev1）
+    loader.py     ARP 自己的 WGSL 读取、拼装与模块缓存（dev1）
+    sources.py    渲染器已解析的绘制记录 -> 一套合并绘制集（dev2）
+    raster.py     visibility、ground、shading 三个光栅遍（dev3）
+    shadow.py     阴影图：光体积、自适应 bias、滤波、VSM 模糊（dev4）
+    hiz.py        min-max Hi-Z 金字塔与它的 CPU 镜像（dev4）
+    ao.py         GTAO、接触阴影 march、DFAO 距离体积（dev5）
+    post.py       composite、TAA、SMAA 回落、色调映射（dev5）
+    context.py    ARP 的靶池与每帧上下文（dev6）
+    pipeline.py   遍序、开关路由、失败策略与上报（dev6）
+    stages.py     哪个对象注册在哪个遍槽位上（装配）
+
+依赖方向是硬性的。`render/advrender/params.py` 运行时只导入 `__future__`
+（`:30`），`advrender/abi.py` 只加 `struct`（`:43-45`），`advrender/ids.py` 再加
+`math`，`advrender/stages.py` 只有 `importlib`、`inspect` 与 `typing`
+（`:71-73`）。设备对象只出现在 `sources`、`raster`、`shadow`、`hiz`、`ao`、
+`post`、`context` 与 `pipeline` 里，而整个包没有一处 Qt。`advrender/pipeline.py`
+的模块文档末尾逐条列出它刻意不导入的东西：`ui`（分层）、`core`（包契约）、
+`channels` 与 `debug_overlay`（ARP 没有的两个特性）、以及 `device` -- ARP 是单采
+样，不该成为第二个探测 MSAA、并可能跟那一份缓存答案不一致的人。整个包伸手进
+`core` 的只有 `advrender/ao.py` 与 `advrender/post.py` 两个模块，取的都是
+`core.errors.single_line_ascii`，也就是第 6 节那套单行 ASCII 词汇。
+
+`params.py` 的纯 Python 是刻意选的，理由写在它的模块文档里：面板
+（`ui/advanced_render.py:arp_params` `:185`）、CLI 的 `arp` 动词
+（`cli/controller.py:HeadlessController.arp_keys` `:2850`）和打包器 `abi.py` 读
+的是同一张表，这张表必须在没有 GPU 也没有 GUI 的机器上照样能回答。每个键名因此只
+在这里写一次，连同默认值、区间与含义：面板从表里派生控件，控制器从表里派生会话状
+态，两边都发明不出一个跟对方不一致的默认值。协议侧的那份副本也被钉住了 --
+`cli/protocol.py:ARP_KEYS` `:117` 是 `arp` 动词的文法，存在的理由是渲染层缺失时
+`arp` 与 `help arp` 仍要能答，而
+`tests/test_static_rules.py:OwnershipBoundaryTest` 的
+`test_the_protocol_arp_keys_equal_the_parameter_table`（`:1178`）逐键比对它与
+`params.ARP_PARAM_NAMES`（`:477`）。
+
+## 11. 着色器各自独立
+
+出货遍编译的是 `mesh.wgsl`、`voxel.wgsl`、`voxel_compute.wgsl`、
+`voxel_resolve.wgsl`、`background.wgsl`、`debug.wgsl` 与 `highlight.wgsl`；ARP
+的 13 个文件全部带 `arp_` 前缀，两边没有一个遍共用同一个入口文件。ARP 也不走出货
+路径那个读取器：`renderer.py:read_shader` 无条件把 `common.wgsl` 拼在最前面，而
+ARP 需要 `arp_abi.wgsl` 排在最前，所以它有自己的 `advrender/loader.py` --
+`read_arp_source`（`:322`）按 `arp_abi` → 调用方给的每个 include → body 的顺序拼
+装，`module_for`（`:371`）编译并按设备缓存，标签是 `_module_label`（`:359`）给出
+的 `atree-arp-<name>`。`read_shader` 与 `common_source` 这两个名字在 `advrender`
+的源码里一次都没被调用过，只出现在 `advrender/loader.py` 的模块文档里。
+
+`common.wgsl` 是唯一跨管线的文本，它进来的身份是普通 include，范围被
+`loader.check_library_text`（`:280`）框死：被包含的文件只要有一行声明以
+`@group(`/`@binding(`（`loader.py:BINDING_DIRECTIVES` `:92`）开头，或以
+`@compute`/`@fragment`/`@vertex`（`ENTRY_DIRECTIVES` `:85`）开头，就直接拒绝，所
+以 ARP 能共享的只有不占绑定槽、也不设入口点的东西。判据看的是声明行的开头
+（`binding_lines` `:273`），所以 `common.wgsl` 那 868 行里唯一的九条 `@` 照样合
+法：它们全在 vertex 输出的 struct 里标注成员，而 `BINDING_DIRECTIVES` 上方那段注
+释写的就是这个例外。三处调用点分别是 `advrender/ao.py:AO_INCLUDES` `:93`、
+`advrender/post.py:POST_INCLUDES` `:90` 与
+`advrender/raster.py:ArpShadeStage.INCLUDES` `:1326`。
+
+这条隔离换来的是一句可以照着改代码的保证：动一个出货遍的着色器不会动一帧 ARP 的
+画面，动一个 `arp_*.wgsl` 也不会动出货像素，因为两边拼进 shader module 的文本没
+有交集（那些无绑定的纯函数除外）。同一意图还有三处落地：
+`render/__init__.py:ABI_VERSION` `:40` 记的是 `FrameUniform`/`DrawParams`，ARP
+改动不推它，ARP 自己那一版在 `advrender/__init__.py:ARP_ABI_VERSION` `:55`；
+`renderer.py:ARP_TARGET_SAMPLES` `:187` 把 ARP 钉在单采样，出货路径的 4x MSAA 与
+它无关；ARP 也不沿用出货的绑定约定 -- `arp_abi.wgsl` 是它自己的 include，而不是
+那套 group 0/1/2。
+
+## 12. 总开关与它承诺的字节
+
+`arp enable off` 是那条总开关：
+`cli/controller.py:HeadlessController.ARP_SWITCH_KEY` `:2831` 把它接到
+`renderer.py:set_arp_enabled` `:3100`。它要满足的不止是关掉之后画面还得对，而是
+`docs/CONTRACT.md` 10.101 那句更强的话：没人要这条旁路的时候，出货路径逐字节等于
+ARP 出现之前的那条路径：同样的设备操作、同样的帧摘要、同样的像素。
+
+这个承诺在代码侧是结构性的。`renderer.py` 顶层一次都不导入 `advrender`：伸手进去
+的三处都在函数体里 -- `arp_params_module` `:342`、`_ensure_arp` 取模块的那一次
+（`:3289`）与取装配的那一次（`:3358`） -- 后两处又只被 ARP 分支调用，所以一个没
+用 ARP 的进程从不加载那条管线。`_arp_note_lane`（`:4052`）在会话从没跑过 ARP 帧
+时返回 `None` 而不是空列表；`_arp_section`（`:3891`）给一个关闭会话的是一块两个
+flag 都为假、reason 为空串的结构；而没被问过的车道与测出是关的车道是两件事，前者
+不许写成零。
+
+钉住它的是 `tests/test_advrender_parity.py`：三道 CPU 侧守卫加一道帧应答守卫 --
+惰性导入（`ArpInertImportTest` `:151`）、帧顺序（`ArpFrameOrderPinTest`
+`:228`）、224 字节 `FrameUniform` 里 36..47 那 12 条保留通道只在 light 键离开默
+认值时才填（`ArpInertUniformTest` `:329`、`ArpInertSeamTest` `:399`）、以及同一
+次会话里 `arp enable` / `arp enable off` 往返前后的像素摘要与整块 measured 字段
+不变（`ArpInertFrameDigestTest` `:462`）。需要真适配器的五个用例走
+`ATREEVIEWER_FULL=1`，跳过时报设备探测给出的原因。像素级的判定属验收门
+`tools/visual_acceptance.py:Capture.step_arp_pair` `:8050`：同一个场景、同一个渲
+染器拍四帧 -- `reference`（本次会话从没开过开关）、`off`、`on`、`back` -- 比较
+PNG 字节，三条关系都要成立：off 就是 reference，on 不是，回落以后又是。中间那条
+是断言而不是描述，否则一个开关画了两遍出货帧的构建照样能过。这一遍写进
+`out_dir`，不写进 `BASELINE_DIR`，并用 step 12 那对归档指纹自证；`finally` 里把
+开关放回原样，因为同一条裁定还禁止持久化 ARP。面板一侧另有一条：ARP 的参数一个都
+不落 `QSettings`，由 `tests/test_advrender_panel.py` 的
+`test_no_arp_parameter_is_written_to_the_store`（`:1715`）守着。
+
+## 13. 无效的开关必须自证
+
+没生效的开关要说出为什么 -- 第 6 节的错误词汇管的是抛异常的一侧，
+`docs/CONTRACT.md` 10.3 把同一条规则推给什么都不画的叠加层，10.101 再把它推到这
+条旁路上，并要求分三层交代：管线那一层的每一遍、渲染器那一层的每一帧，最后是可归
+因到画面的一层。ARP 三层都接了线，缺任何一层都会留下一个只能靠猜的开关。
+
+槽位级在 `advrender/pipeline.py`。`PASS_SLOTS` `:159` 是 11 个槽位，一个被开关拿
+掉的遍根本不进这一帧的 `route` -- 开关是减一遍，不是乘上一个中性值 -- 于是
+`arp_stats`（`:823`）的 `passes[slot]` 同时给出 `in_route`、`encoded`、
+`contributed`、`skips` 与 `last_reason`（`:255`），后者是一条 ASCII 句子，说明这
+一遍为什么没编码，按 `REASON_LIMIT` `:190` 截断，因为它得活着走完一条状态栏。
+
+帧级在同文件的 `frame_defect` `:550` 与 `renderer.py:_arp_frame_verdict`
+`:3798`。`CORE_SLOTS` `:185` -- `visibility`、`shading`、`tonemap` -- 是开关拿不
+掉的三个槽位，也是这一帧画面的三个写入者；任何一遍这一帧什么都没画，
+`frame_defect` 就把答案写成一句话，`_render_arp` 拒绝提交这一帧，而不是把上一帧
+留在附件里的 texel 当作新画面呈出去。被扣下那一帧的 stage 报告照样保留
+（`:3753-3762`）：`reason` 引用它们，一句没有数字支撑的指控不算交代。
+
+出货开关在 ARP 帧里失效要有一句：`_arp_frame_notes_for` `:3602` 按固定顺序写。真
+实的一条是通道选择 -- 用户把通道切到非默认值而这一帧是 ARP 帧，`notes` 里就会出
+现一句以
+`arp draws the shaded colour, so the channel selection '%s' is not applied` 起头
+的话（`:3630-3633`），后半句给的正是原因：读通道的 pass A 在这个分支里根本不跑。
+同一张表还负责 debug 叠层、选中描边、compute 体素后端、`voxel_brick` 粒度与背景
+开关。
+
+这些句子最终落在应答里：`_arp_note_lane` `:4052` 把列表交给
+`stats()["arp"]["notes"]`（`:3946`），`cli/controller.py:_arp_stats_block`
+`:5372` 原样转发，应答的 `texts.arp` 车道由
+`cli/controller.py:HeadlessController._renderer_notes`（`:4355`）列出。只想知道
+为什么没开的调用方走 `HeadlessController.arp_availability` `:2882`：三种不同的空
+-- 表不在树里、绑定的渲染器没有 ARP 成员、渲染器接了请求但建不出旁路 -- 各占一条
+gap，最后合成一句 `reason`，其中第三种是从渲染器自己的
+`stats()["arp"]["reason"]` 读回来的，控制器不另立一套说法。
+
+## 14. 计时有两种口径
+
+`renderer.py` 的模块文档先把出货口径说死：`last_frame_ms` 是
+`time.perf_counter()` 夹住编码与 `queue.submit` 的墙钟，读作*应用为产出这一帧忙
+了多久*，永远不是一句关于 GPU 的话。ARP 侧的每一个毫秒都是同一种东西：
+`arp_stats` 给的是每条遍的 `cpu_ms` 与 `cpu_ms_total`，整块带着
+`"timing": "cpu"`（`:862`），`ao.py`、`hiz.py`、`shadow.py`、`post.py`、
+`raster.py` 的 `*_ms` 键全是这么量的。`advrender/pipeline.py` 为此专门写了一段：
+时间戳查询在这台机器上确实存在，但渲染用的共享默认设备只申请
+`device.py:PREFERRED_FEATURES` `:329` 这一条（`("primitive-index",)`），不含
+`timestamp-query`，所以这张表里没有任何一条车道装得下设备侧数字 -- 而它连那一样
+也只是一厢情愿：`advrender/raster.py:ArpVisibilityStage._wants_primitive_index`
+`:658` 读的是 `device.features`，`arp_mesh_indexed.wgsl` 那一支要等这扇软门验过
+才走，`tests/test_advrender_device_features.py` 守的就是门本身。
+
+设备侧只有一个数：`gpu_time.py:CompletionSentinel` `:67`。`arm`（`:131`）在编码
+器末尾追加一条四字节 copy，`collect`（`:146`）对这条 copy 的目的地做 `map_sync`
+-- wgpu-core 只在队列走过那条 copy 之后才让 map 返回，所以映射成功且读回
+`SENTINEL_MAGIC`（`:54`）就是这一帧完成的证据，读不回那个魔数就报 `None` 而不是
+猜一个。两条分支都装它：`_render_arp` 在 `submit` 前一行（`:3773`），出货
+`_render` 也在同一位置（`:4438`），门是 `set_gpu_wait_measurement`（`:4566`），
+默认关着，只有本来就要下载这一帧的调用方才打开它 -- CLI 的帧门、验收跑、
+`tools/gpu_wait_baseline.py`。
+
+两种口径各自能说什么、不能说什么，代码写得很清楚。`last_gpu_wait_ms` 从 `submit`
+之前一刻起算，含 `submit` 调用本身与 CPU 的唤醒，因此它是 GPU 区间的上界而不是那
+个区间；`_arp_section` 拿到它时把 `timing` 从 `cpu` 翻成 `cpu+gpu_wait`
+（`:3941`）。`_arp_pipeline_stats` 的文档（`:3846-3852`）补了另一半：那一个设备
+读数覆盖的是整条提交，不是每条遍，所以 per-pass 那张表读不到它，也绝不能反过来用
+帧的等待去解释某一遍的 `cpu_ms`。真正的设备时间戳留在 `gpu_time.timestamp_probe`
+`:237` 里量：它自建设备、申请 `timestamp-query`，把同一段 GPU 工作报成 `gpu_ms`
+（纯 GPU 区间）与 `wait_ms`（渲染器公布的那个量），于是上界与区间差多少是一条测
+出来的句子，而不是一句断言。它只是文档与工具的证人，不进渲染路径。
+
+## 15. ARP 的测试分布
+
+ARP 的测试基本按模块边界一个文件（21 个文件里 10 个贴着模块，另外 11 个管的是跨
+边界的事）：
+
+    test_advrender_params.py       参数表本身：49 键、区间、门禁表与表一致
+    test_advrender_abi.py          shader 文本、打包字节、可见性 id、loader 拼装
+    test_advrender_sources.py      合并绘制集：四块缓冲与渲染器自己的记录
+    test_advrender_visibility.py   visibility、ground、shading 三遍的绑定与含义
+    test_advrender_shadow.py       阴影图与 Hi-Z 金字塔
+    test_advrender_shadowlib.py    两个阴影/Hi-Z 库文件：纪律、签名、CPU 镜像
+    test_advrender_ao.py           三个 AO 遍与 post 链
+    test_advrender_ao_shading.py   遮蔽项的作用半径：已着色纹素还能被改多少
+    test_advrender_post.py         合成与色调映射欠画面什么
+    test_advrender_taa_history.py  时域遍到底有没有拿到上一帧
+    test_advrender_stages.py       槽位装配：SLOT_MAP 与 pipeline 的顺序一致
+    test_advrender_pipeline.py     遍序、开关路由、失败策略、靶的生命周期
+    test_advrender_bindcache.py    什么都没改的一帧不必重绑任何东西
+    test_advrender_frame_truth.py  一帧必须呈上自己画的图，而不是继承来的那张
+    test_advrender_determinism.py  同一套配置的两次渲染是同一张图
+    test_advrender_seam.py         renderer.py 自己欠的那两条：路由与自证
+    test_advrender_parity.py       ARP-off 的结构性承诺（第 12 节）
+    test_advrender_panel.py        面板：控件全部来自表，且没有值落进 QSettings
+    test_advrender_cli.py          arp 动词三种形态端到端
+    test_advrender_device_features.py 共享设备的 preferred-feature 软门
+    test_advrender_acceptance.py   旁路帧要在真资产上证明的东西
+
+档位这条线要说清楚，否则一次绿跑会被读成一次全跑：这些文件不建窗口，
+`test_advrender_panel.py` 之外的连 Qt 都不碰；需要真适配器的帧用例一律在 `setUp`
+里读 `ATREEVIEWER_FULL=1` 与设备探测
+（`tests/test_advrender_acceptance.py:TestArpFrame` `:398`、
+`tests/test_advrender_ao.py:AoGpuCase` `:2764`），条件不满足就整块跳过并报出探测
+给的原因 -- 门放在 `setUp` 而不是用例体内，是因为体内跳过照样付了那次设备探测。
+设备级的最终判定不属任何套件，属两道门：`tools/visual_acceptance.py` 的像素与
+arp pair，以及 `tools/gpu_frame_time.py` 的逐单元格 GPU 时间。后者的判读规则由
+`tests/test_gpu_frame_time.py` 守着，其中两条与 ARP 直接有关：`arp` 列按编码器标
+签定性（第 9 节），而一次 resize 之后 ARP 的 Hi-Z 会在还开着的 `atree-arp-frame`
+里面另起一条 `arp-hiz-clear`（`advrender/hiz.py:HizStage.reset` `:785`），所以一
+帧等于一条提交在这条管线上并不成立 -- 探针只解析那次提交有权触达的那段槽位
+（`tools/gpu_frame_time.py:FrameProbe._resolvable_prefix` `:850`）。
