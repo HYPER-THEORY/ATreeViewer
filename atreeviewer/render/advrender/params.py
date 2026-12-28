@@ -415,7 +415,11 @@ ARP_PARAMS = (
        "700x700, texels moved over 2 luma codes between consecutive frames: 17.0% "
        "at 0.0, where nothing accumulates at all, 13.9% here, 7.7% at the 0.98 "
        "ceiling -- which smears, and is why the ceiling is not the default."),
-    _f("taa.clamp", GROUP_TAA, "Neighbourhood Clamp", 0.35, 0.0, 2.0, 0.05,
+    # The floor is the shader's, not a rounding choice: cs_taa packs the weight through
+    # max(par.taa_clamp, 0.05) (arp_post.wgsl:323), so a declared 0.0 would be a slider
+    # stop that silently paints 0.05's picture. Naming the reachable minimum instead is
+    # what keeps the row honest; 0.05 is already the tightest behaviour the pass has.
+    _f("taa.clamp", GROUP_TAA, "Neighbourhood Clamp", 0.35, 0.05, 2.0, 0.05,
        "Size of the colour box a history sample must land inside before it is kept, "
        "scaled by the 3x3 spread of the CURRENT image around the texel, so 1.0 is "
        "the plain box and 0.05 rejects history nearly everywhere -- the frame then "
