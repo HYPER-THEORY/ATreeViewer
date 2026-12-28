@@ -4153,6 +4153,223 @@ class RepresentationChoiceSurvivesSelectionTest(unittest.TestCase):
             )
 
 
+class FramePreparationMemoTest(unittest.TestCase):
+    """Contract 10.32, controller side: a presented frame does not re-derive what it already has.
+
+    ``render`` sits on the pump's hot path, and it used to rebuild all of its own inputs every
+    time.  Measured on the shipped tier D asset at 1280x720 with every leaf drawn, one frame
+    cost 4.72 ms in :meth:`HeadlessController.render_items` -- 3.27 ms of it in
+    :meth:`HeadlessController.chosen_representation`, called once per node -- plus 5.81 ms in
+    :meth:`HeadlessController._push_to_renderer`, of which 1.09 ms was 146
+    :meth:`GeometryCache.upload` key rebuilds.  All of it was the same answer every frame: the
+    rows are a pure function of the resource, the draw set and the picks, and a frame changes
+    none of the three.
+
+    Both halves are memoed now, keyed on exactly those inputs, and the counters land in
+    ``stats()["metrics"]`` because a wall time on hardware shared with other agents cannot prove
+    a cache is engaged.  What these cases pin is the three ways a memo can be wrong rather than
+    merely slow: it rebuilds anyway, it serves a row the scene no longer describes, or it hands
+    out the stored object so a caller's edit changes the next frame.  The stub renderer is enough
+    for all three and costs no device.
+    """
+
+    def setUp(self):
+        # type: () -> None
+        from atreeviewer.cli.controller import HeadlessController
+
+        self.controller = HeadlessController(stub_renderer=True)
+        self.path = synthetic()
+        self.controller.load(self.path)
+        drawable = [node for node in range(self.controller.node_count())
+                    if self.controller.default_representation(node) is not None]
+        self.assertGreater(len(drawable), 3,
+                           "the fixture has too few drawable rows to test a cache: %r" % (drawable,))
+        self.pair_a = drawable[:2]
+        self.pair_b = drawable[2:4]
+        self.controller.draw_nodes(self.pair_a)
+        self.controller.render(64, 48)
+        warm = self._counters()
+        # The positive control for every delta below: a frame that had nothing stored really did
+        # build, so a later zero means the cache worked and not that the counter is dead.
+        self.assertGreaterEqual(warm["render_item_builds"], 1, warm)
+        self.assertGreaterEqual(warm["draw_push_builds"], 1, warm)
+        self.base = warm
+
+    def tearDown(self):
+        # type: () -> None
+        self.controller.dispose()
+
+    def _counters(self):
+        # type: () -> dict
+        """The four memo counters as ints, so a delta cannot come back ``None``.
+
+        Contract 9.5 lets an unmeasured metric read ``None``; that would make a subtraction here
+        raise on a missing key rather than on a cache that never engaged.  Either way the case
+        fails by name, which is the point.
+        """
+        metrics = self.controller.stats()["metrics"]
+        wanted = ("render_item_builds", "render_item_hits",
+                  "draw_push_builds", "draw_push_hits")
+        missing = [key for key in wanted if metrics.get(key) is None]
+        self.assertEqual(missing, [],
+                         "stats()['metrics'] reports no memo counters for %s" % (missing,))
+        return {key: int(metrics[key]) for key in wanted}
+
+    def _delta(self):
+        # type: () -> dict
+        """What one still frame cost, measured against the last checkpoint."""
+        now = self._counters()
+        return {key: now[key] - self.base[key] for key in now}
+
+    def test_two_still_frames_build_nothing_and_hit_twice(self):
+        for _pass in range(2):
+            self.controller.render(64, 48)
+        delta = self._delta()
+        self.assertEqual(delta["render_item_builds"], 0,
+                         "frames that changed nothing rebuilt the draw rows: %r" % (delta,))
+        self.assertEqual(delta["draw_push_builds"], 0,
+                         "frames that changed nothing re-uploaded every geometry: %r" % (delta,))
+        self.assertGreaterEqual(delta["render_item_hits"], 2, delta)
+        self.assertGreaterEqual(delta["draw_push_hits"], 2, delta)
+
+    def test_a_changed_draw_set_rebuilds_once_and_the_rows_follow_the_set(self):
+        """The invalidation half: the memo must not outlive the draw set it describes."""
+        # ``draw_nodes`` unions onto the set (ruling 10.42: nothing cascades), so replacing the
+        # draw set has to be asked for; otherwise the rows below still name pair_a and the claim
+        # that the memo invalidated is tested against a scene that never changed.
+        self.controller.undraw_nodes([], everything=True)
+        self.controller.draw_nodes(self.pair_b)
+        self.controller.render(64, 48)
+        delta = self._delta()
+        self.assertEqual(delta["render_item_builds"], 1,
+                         "a new draw set must rebuild exactly once, got %d: %r"
+                         % (delta["render_item_builds"], delta))
+        self.assertEqual(delta["draw_push_builds"], 1,
+                         "the upload memo served rows for a draw set that no longer exists")
+        rows = sorted(int(item["node"]) for item in self.controller.render_items())
+        self.assertEqual(rows, sorted(int(node) for node in self.pair_b),
+                         "the frame still names the nodes from before the change: %r" % (rows,))
+        self.base = self._counters()
+
+    def test_a_representation_choice_rebuilds_once_and_reaches_the_frame(self):
+        node, target = self._choosable_node()
+        self.controller.undraw_nodes([], everything=True)
+        self.controller.draw_nodes([node])
+        self.controller.render(64, 48)
+        self.base = self._counters()
+        self.controller.choose(node, int(target["index"]))
+        self.controller.render(64, 48)
+        delta = self._delta()
+        self.assertEqual(delta["render_item_builds"], 1,
+                         "a pick changed the answer but not the memo key: %r" % (delta,))
+        self.assertEqual(delta["draw_push_builds"], 1,
+                         "the row changed but the geometry was not re-uploaded: %r" % (delta,))
+        row = next((item for item in self.controller.render_items()
+                    if int(item["node"]) == int(node)), None)
+        self.assertIsNotNone(row, "the picked node left the frame entirely")
+        self.assertEqual(int(row["representation_index"]), row_id(target),
+                         "the frame still carries the representation the pick replaced")
+
+    def _choosable_node(self):
+        # type: () -> tuple
+        """A node offering a representation other than the one it shows by default.
+
+        Asking for the default would let a stale memo hide: a pick equal to the fallback reads
+        the same whether or not the row was rebuilt, so only a genuine alternative can show that
+        the key contains the picks.
+        """
+        # Every node, not just the two setUp drew: the fixture's first rows carry one
+        # representation each, so scanning the drawn set would skip the choice that exists.
+        for node in range(self.controller.node_count()):
+            default = self.controller.default_representation(node)
+            if default is None:
+                continue
+            unwanted = row_id(default)
+            for rep in self.controller.representations(node):
+                if row_id(rep) != unwanted:
+                    return node, rep
+        self.fail("the fixture asset offers no node with a representation to choose")
+
+    def test_a_reused_row_list_is_a_copy_of_the_memo_not_the_memo(self):
+        """Aliasing: callers sort and annotate these rows, so the stored list stays private.
+
+        The shared values are the point as well as the risk.  ``geometry`` and ``transform`` have
+        to stay the same objects across frames, because :meth:`ViewerRenderer._draw_signature`
+        and :meth:`GeometryCache.upload` key on their identity; rebuilding them per frame would
+        undo the reason for the memo.
+        """
+        first = self.controller.render_items()
+        second = self.controller.render_items()
+        self.assertGreater(len(first), 0, "the fixture frame carried no rows to alias")
+        self.assertIsNot(first, second, "the memo handed out its own list")
+        self.assertIsNot(first[0], second[0], "the memo handed out a stored row dict")
+        self.assertIs(first[0]["geometry"], second[0]["geometry"],
+                      "a copied geometry defeats the renderer's own rebuild gate")
+        self.assertIs(first[0]["transform"], second[0]["transform"],
+                      "a copied transform defeats the same gate")
+        first[0]["node"] = -7
+        first.append({"node": 424242})
+        del first[1]
+        third = self.controller.render_items()
+        nodes = [int(item["node"]) for item in third]
+        self.assertNotIn(-7, nodes, "a caller's edit reached the stored rows")
+        self.assertNotIn(424242, nodes, "a caller's append reached the stored rows")
+        self.assertEqual(len(third), len(second), "a caller's delete reached the stored rows")
+
+    def test_a_new_asset_answers_for_itself_and_not_for_the_one_it_replaced(self):
+        """``_adopt`` and ``dispose`` drop both memos, so a reload cannot inherit rows."""
+        held = [item["geometry"] for item in self.controller.render_items()]
+        self.assertTrue(held, "the frame carried no geometry to hold")
+        # Held by reference on purpose: an ``id`` of a freed object can be handed to the next
+        # asset's geometry, and the disjointness below would then pass for the wrong reason.
+        old_ids = set(id(geometry) for geometry in held)
+        self.controller.load(synthetic("torture_lz4"))
+        # Re-derived rather than reused: the draw set is per asset and ``_adopt`` clears it, so a
+        # node number from the outgoing container is not a promise about the incoming one.
+        incoming = [node for node in range(self.controller.node_count())
+                    if self.controller.default_representation(node) is not None][:2]
+        self.assertTrue(incoming, "the reloaded asset offers nothing to draw")
+        self.controller.draw_nodes(incoming)
+        self.controller.render(64, 48)
+        delta = self._delta()
+        self.assertEqual(delta["render_item_builds"], 1,
+                         "a fresh asset was answered from the previous asset's memo: %r" % (delta,))
+        self.assertEqual(delta["draw_push_builds"], 1,
+                         "the upload memo survived a reload it cannot describe: %r" % (delta,))
+        fresh = self.controller.render_items()
+        self.assertGreater(len(fresh), 0, "the reloaded asset draws nothing")
+        self.assertEqual(set(id(item["geometry"]) for item in fresh) & old_ids, set(),
+                         "the reloaded frame names geometry of the asset it replaced")
+
+    def test_dispose_releases_the_rows_and_their_geometry(self):
+        """The leak half of the same rule: a disposed session keeps no reference to buffers.
+
+        ``dispose`` runs on every exit and on every rebind, so a memo still holding the last
+        frame would hold the asset with it -- and through the rows, the renderer's geometry cache
+        and everything parked behind it.
+        """
+        self.controller.dispose()
+        self.assertIsNone(self.controller._render_items_cache,
+                          "dispose kept the row memo, and with it the asset's geometry")
+        self.assertIsNone(self.controller._draw_push_cache,
+                          "dispose kept the upload memo, and with it the renderer it outlived")
+        self.assertEqual(self.controller._uploaded, {},
+                         "dispose kept the byte tally of a frame that no longer exists")
+
+    def test_the_counters_are_session_totals_not_one_frames_answer(self):
+        """A gate reads these across a session, so they accumulate and never reset per frame."""
+        start = self._counters()
+        for _pass in range(3):
+            self.controller.render(64, 48)
+        end = self._counters()
+        self.assertGreaterEqual(end["render_item_hits"], start["render_item_hits"] + 3,
+                                "%r -> %r over three still frames" % (start, end))
+        self.assertGreaterEqual(end["draw_push_hits"], start["draw_push_hits"] + 3,
+                                "%r -> %r over three still frames" % (start, end))
+        self.assertEqual(end["render_item_builds"], start["render_item_builds"],
+                         "still frames rebuilt the rows: %r -> %r" % (start, end))
+
+
 class RepresentationChoicePublicationTest(unittest.TestCase):
     """Ruling 10.77: the verb that chooses, the report that reads, and the event that follows.
 

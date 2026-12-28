@@ -46,9 +46,17 @@ frame stays reproducible and a signature still identifies a picture, and it is s
 so row medians, endpoints and frame means are the analytic numbers. Compare a readback byte
 for byte against ``expected_bytes``; use ``expected_pixels`` only where the ramp itself,
 rather than the store, is the thing under test.
+
+Both whole frame maps are memoed (``cache_stats``, ``clear_caches``), because the model is
+pure and a caller that grades several frames from one pose asks for the identical map every
+time. A memo hit returns the same array object, so treat these outputs as read only; see
+:data:`_EXPECTED_CACHE_ITEMS` for the limits and what one entry costs.
 """
 
 from __future__ import annotations
+
+from collections import OrderedDict
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
 
@@ -68,6 +76,55 @@ IGN_A = 0.06711056
 IGN_B = 0.00583715
 IGN_SCALE = 52.9829189
 
+#: Every function here is a pure function of its arguments, and the two whole frame maps
+#: are called often enough to matter: :meth:`HeadlessController._frame_stats` grades a
+#: presented frame with :func:`expected_bytes`, ``cli/_stub_renderer`` paints its
+#: background with it, and ``tools/visual_acceptance`` compares each captured frame against
+#: it. At 1280x720 that measured 105 ms of numpy per call (56 ms for the ray field, 13 ms
+#: for the noise table, the rest the byte mix), almost all of it float64 temporaries across
+#: 921,600 pixels. So the last few results are kept. The limits are small because the maps
+#: are big: one 1920x1080 byte map is 50 MB, which is why two entries is the ceiling and why
+#: a map over :data:`_CACHE_MAX_BYTES` is computed fresh rather than parked in RAM.
+#:
+#: A hit hands back the *same array object*, so a caller must treat it as read only. That is
+#: the convention :meth:`ViewerRenderer.read_pixels` already uses for its own memo, and it is
+#: what every caller here does: each one reduces, rounds or downcasts the map rather than
+#: writing into it.
+_EXPECTED_CACHE_ITEMS = 2
+_DITHER_CACHE_ITEMS = 4
+_CACHE_MAX_BYTES = 64 * 1024 * 1024
+_expected_cache: "OrderedDict" = OrderedDict()
+_dither_cache: "OrderedDict" = OrderedDict()
+#: Process wide hit/miss tally, so a gate can say the memo was exercised rather than infer it
+#: from a wall time on shared hardware.
+_cache_counts = {"expected_hits": 0, "expected_misses": 0,
+                 "dither_hits": 0, "dither_misses": 0}
+
+
+def _cache_put(cache: "OrderedDict", key: Any, value: Any, limit: int) -> None:
+    """Store one memo entry, evicting the least recently used above the limit."""
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > limit:
+        cache.popitem(last=False)
+
+
+def _pose_key(view: Any, proj: Any) -> Tuple[bytes, bytes]:
+    """Content key for a view/projection pair, in the form the model reads it.
+
+    :func:`ray_basis` upcasts both matrices to float64 and reshapes each to 4x4, so the
+    float64 bytes of a pair *are* its whole observable input: a float32 view and the float64
+    view beside it agree on the key because they agree on every value the ramp uses, and two
+    poses that differ by one bit differ here too. ``None`` is keyed as the identity matrix
+    :func:`expected_pixels` substitutes for it, so the two spellings of "no camera" share one
+    entry -- which is only honest because they compute the same map.
+    """
+    parts: List[bytes] = []
+    for matrix in (view, proj):
+        value = np.eye(4, dtype=np.float64) if matrix is None else matrix
+        parts.append(np.ascontiguousarray(value, np.float64).tobytes())
+    return (parts[0], parts[1])
+
 
 def dither_offsets(height, width):
     """The ``(height, width)`` offset the shader adds, in byte units, ``[-0.5, 0.5)``.
@@ -82,7 +139,27 @@ def dither_offsets(height, width):
     samples is this offset. The noise is a function of position only: no time, no seed, so
     two renders of one camera are byte identical and a comparison of two frames stays
     meaningful.
+
+    The table depends on nothing but the size, so it is memoed per size and a hit is the same
+    array: read only, like every map this module returns.
     """
+    height = int(height)
+    width = int(width)
+    key = (height, width)
+    value = _dither_cache.get(key)
+    if value is not None:
+        _dither_cache.move_to_end(key)
+        _cache_counts["dither_hits"] += 1
+        return value
+    _cache_counts["dither_misses"] += 1
+    value = _compute_dither_offsets(height, width)
+    if value.nbytes <= _CACHE_MAX_BYTES:
+        _cache_put(_dither_cache, key, value, _DITHER_CACHE_ITEMS)
+    return value
+
+
+def _compute_dither_offsets(height, width) -> np.ndarray:
+    """Uncached body of :func:`dither_offsets`; see that function for the contract."""
     columns = (np.arange(int(width), dtype=np.float32) + np.float32(0.5))[None, :]
     rows = (np.arange(int(height), dtype=np.float32) + np.float32(0.5))[:, None]
     dot = columns * np.float32(IGN_A) + rows * np.float32(IGN_B)
@@ -99,7 +176,31 @@ def expected_bytes(height, width, view=None, proj=None, dither=True):
     the rounding the 8 bit store does. This is what a byte comparison against a readback
     has to use: ``expected_pixels`` alone is the analytic ramp, and the picture the
     shader paints is that ramp with one step of noise on it.
+
+    Pure in ``(height, width, view, proj, dither)``, and the most expensive thing here, so the
+    last couple of maps are kept: a caller that grades several frames from one pose -- the
+    controller's pixel evidence, the acceptance tool's per requirement checks -- gets the same
+    array back instead of 105 ms of numpy again. A hit shares the object, so the map is read
+    only.
     """
+    height = int(height)
+    width = int(width)
+    dither = bool(dither)
+    key = (height, width, dither) + _pose_key(view, proj)
+    value = _expected_cache.get(key)
+    if value is not None:
+        _expected_cache.move_to_end(key)
+        _cache_counts["expected_hits"] += 1
+        return value
+    _cache_counts["expected_misses"] += 1
+    value = _compute_expected_bytes(height, width, view, proj, dither)
+    if value.nbytes <= _CACHE_MAX_BYTES:
+        _cache_put(_expected_cache, key, value, _EXPECTED_CACHE_ITEMS)
+    return value
+
+
+def _compute_expected_bytes(height, width, view, proj, dither) -> np.ndarray:
+    """Uncached body of :func:`expected_bytes`; see that function for the contract."""
     t = expected_pixels(height, width, view, proj)
     sky = np.asarray(SKY_TOP, dtype=np.float64)
     ground = np.asarray(GROUND_BOTTOM, dtype=np.float64)
@@ -107,6 +208,33 @@ def expected_bytes(height, width, view=None, proj=None, dither=True):
     if dither:
         rgb = rgb + dither_offsets(height, width)[..., None]
     return rgb
+
+
+def cache_stats() -> Dict[str, Any]:
+    """What the two whole frame memos currently hold, for a test or a report.
+
+    The counters are process totals and :func:`clear_caches` does not reset them, so a zero
+    reads "nothing has asked this model in this process" rather than "this caller missed". A
+    gate should compare deltas across its own calls, which is what the suite does.
+    """
+    return {
+        "expected_entries": len(_expected_cache),
+        "expected_limit": _EXPECTED_CACHE_ITEMS,
+        "expected_bytes": sum(int(v.nbytes) for v in _expected_cache.values()),
+        "expected_hits": _cache_counts["expected_hits"],
+        "expected_misses": _cache_counts["expected_misses"],
+        "dither_entries": len(_dither_cache),
+        "dither_limit": _DITHER_CACHE_ITEMS,
+        "dither_bytes": sum(int(v.nbytes) for v in _dither_cache.values()),
+        "dither_hits": _cache_counts["dither_hits"],
+        "dither_misses": _cache_counts["dither_misses"],
+    }
+
+
+def clear_caches() -> None:
+    """Drop both whole frame memos. Public because a test needs the cold path on demand."""
+    _expected_cache.clear()
+    _dither_cache.clear()
 
 
 def device_rows(height):
