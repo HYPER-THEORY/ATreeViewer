@@ -30,6 +30,7 @@ merged loader will produce.
 from __future__ import annotations
 
 import os
+import re
 import unittest
 
 import numpy as np
@@ -594,7 +595,7 @@ class TestAoCpuHelpers(unittest.TestCase):
             type("R", (), {})(),
         ]
         draws = type("D", (), {"records": recs, "signature": 7})()
-        boxes = ao_mod._box_records(draws)
+        boxes, _census = ao_mod._box_records(draws)
         self.assertEqual(len(boxes), 3)
         np.testing.assert_allclose(boxes[1][1], [2, 2, 2])
         lo, hi = boxes[2]
@@ -617,7 +618,7 @@ class TestAoCpuHelpers(unittest.TestCase):
             for _ in range(3):                     # three material ranges per body
                 recs.append(type("R", (), {"world_box": np.array(
                     [[i, i, i], [i + 1, i + 1, i + 1]], np.float32)})())
-        boxes = ao_mod._box_records(type("D", (), {"records": recs})())
+        boxes, _census = ao_mod._box_records(type("D", (), {"records": recs})())
         self.assertEqual(len(boxes), 4)
         for i, (lo, hi) in enumerate(boxes):
             np.testing.assert_allclose(lo, [i, i, i])
@@ -629,19 +630,19 @@ class TestAoCpuHelpers(unittest.TestCase):
         for i in range(MAX_BOXES + 8):
             recs.append(type("R", (), {"world_box": [0, 0, 0, 1, 1, 1]})())
             recs.append(type("R", (), {"world_box": [i, i, i, i + 1, i + 1, i + 1]})())
-        boxes = ao_mod._box_records(type("D", (), {"records": recs})())
+        boxes, _census = ao_mod._box_records(type("D", (), {"records": recs})())
         self.assertEqual(len(boxes), MAX_BOXES)
         self.assertEqual(boxes[0][1][0], 1.0)      # the repeated shared box is kept once
 
     def test_reversed_bounds_normalised(self):
         recs = [type("R", (), {"bounds": ((2.0, 2.0, 2.0), (0.0, 0.0, 0.0))})()]
-        boxes = ao_mod._box_records(type("D", (), {"records": recs})())
+        boxes, _census = ao_mod._box_records(type("D", (), {"records": recs})())
         np.testing.assert_allclose(boxes[0][0], [0, 0, 0])
         np.testing.assert_allclose(boxes[0][1], [2, 2, 2])
 
     def test_dfao_signature_moves(self):
         stage = AoStage(_FakeDevice())
-        boxes = ao_mod._box_records(_Draws(signature=1))
+        boxes, _census = ao_mod._box_records(_Draws(signature=1))
         ctx = type("C", (), {"draws": _Draws(signature=1),
                              "state": {"dfao.resolution": 16, "dfao.range": 0.3}})()
         key1 = stage._dfao_signature(ctx, boxes, 16, 0.3)
@@ -671,6 +672,119 @@ class TestAoCpuHelpers(unittest.TestCase):
 
     def test_lane_bits_shared_spelling(self):
         self.assertEqual((LANE_GTAO, LANE_DFAO, LANE_CONTACT), (1, 2, 4))
+
+    def test_duplicate_box_rows_fold_before_the_ceiling(self):
+        """Two rows with the same bounds are one occluder, and the census says so.
+
+        The shipped canopy's 592 usable rows are 296 distinct boxes (every node
+        is reached by two representations of the same world AABB), so without the
+        fold a 512-slot table would report no loss while dropping a third of the
+        scene.
+        """
+        def rec(lo, hi):
+            return type("R", (), {"bounds": np.array([lo, hi], np.float32)})()
+        recs = [rec([-1, 0, -1], [1, 2, 1])] * 4
+        recs.append(rec([5, 0, 5], [6, 1, 6]))
+        boxes, census = ao_mod._box_records(type("D", (), {"records": recs})())
+        self.assertEqual(2, len(boxes))
+        self.assertEqual({"rows": 5, "boxed": 5, "duplicates": 3, "distinct": 2,
+                          "kept": 2, "dropped": 0}, census)
+
+    def test_the_ceiling_keeps_the_largest_boxes_and_counts_the_rest(self):
+        """Overflow is an eviction with a rule, not a silent ``break``.
+
+        An arm of many small overlapping rows past the ceiling: MAX_BOXES + 40
+        distinct boxes, the last 40 of them an order of magnitude smaller than
+        the rest. The kept table has to be the big ones, in draw order, and the
+        census has to name the 40 that did not fit.
+        """
+        over = 40
+        total = ao_mod.MAX_BOXES + over
+        recs = []
+        for index in range(total):
+            half = 0.5 if index < total - over else 0.05
+            x = float(index)
+            recs.append(type("R", (), {"bounds": np.array(
+                [[x - half, 0.0, 0.0], [x + half, 2.0 * half, 2.0 * half]],
+                np.float32)})())
+        boxes, census = ao_mod._box_records(type("D", (), {"records": recs})())
+        self.assertEqual(ao_mod.MAX_BOXES, len(boxes))
+        self.assertEqual(total, census["distinct"])
+        self.assertEqual(over, census["dropped"])
+        self.assertEqual(0, census["duplicates"])
+        starts = [float(lo[0]) for lo, _hi in boxes]
+        self.assertEqual(sorted(starts), starts, "the kept table lost draw order")
+        self.assertTrue(all(float(hi[0]) - float(lo[0]) > 0.5 for lo, hi in boxes),
+                        "an evicted small box took the place of a large one")
+
+    def test_the_box_ceiling_is_the_same_on_both_sides(self):
+        """MAX_BOXES and ARP_AO_MAX_BOXES are one number spelled twice."""
+        path = os.path.join(SHADER_DIR, "arp_ao.wgsl")
+        with open(path, "r", encoding="utf-8") as handle:
+            text = handle.read()
+        match = re.search(r"const ARP_AO_MAX_BOXES: u32 = (\d+)u;", text)
+        self.assertIsNotNone(match, "arp_ao.wgsl no longer names its box ceiling")
+        self.assertEqual(ao_mod.MAX_BOXES, int(match.group(1)))
+        self.assertEqual(1, text.count("ARP_AO_MAX_BOXES: u32"),
+                         "the shader declares the ceiling more than once")
+        # The parameter table quotes the ceiling to the user, so it must not be
+        # a stale number after the ceiling moves.
+        from atreeviewer.render.advrender import params as params_mod
+        blurb = params_mod.description("dfao.enable")
+        self.assertIn("holds %d world boxes" % ao_mod.MAX_BOXES, blurb,
+                      "dfao.enable still advertises another ceiling")
+        self.assertIn("box table", params_mod.description("dfao.resolution"),
+                      "the rebuild tooltip no longer says what the table costs")
+
+    def test_the_ceiling_note_names_the_loss_and_survives_a_frame(self):
+        """Truncation speaks once in the notes lane, not once per frame, not never.
+
+        ``encode`` clears the frame notes, so a ceiling reported through them
+        would flash for one frame out of a session. The ceiling list is
+        persistent, deduplicated by its own text, and re-armed by ``reset`` --
+        the ShadowStage._note_once shape, for the same reason.
+        """
+        stage = AoStage(_FakeDevice())
+        census = {"rows": 1200, "boxed": 1200, "duplicates": 0,
+                  "distinct": ao_mod.MAX_BOXES + 120,
+                  "kept": ao_mod.MAX_BOXES, "dropped": 120}
+        stage._note_ceiling(census)
+        stage._note_ceiling(census)
+        self.assertEqual(1, len(stage.notes()),
+                         "the same truncation was reported %d times" % len(stage.notes()))
+        line = stage.notes()[0]
+        for token in ("box table", str(ao_mod.MAX_BOXES), "120", "draw rows"):
+            self.assertIn(token, line)
+        self.assertNotIn("\n", line)
+        self.assertTrue(all(ord(char) < 128 for char in line))
+        stage._notes = []                       # what encode() does every frame
+        self.assertEqual([line], stage.notes())
+        stage.reset("scene revision")
+        self.assertEqual([], stage.notes())
+        stage._note_ceiling(census)
+        self.assertEqual(1, len(stage.notes()))
+
+    def test_no_note_without_a_truncation(self):
+        stage = AoStage(_FakeDevice())
+        stage._note_ceiling({"rows": 592, "boxed": 592, "duplicates": 296,
+                             "distinct": 296, "kept": 296, "dropped": 0})
+        self.assertEqual([], stage.notes())
+
+    def test_stats_report_the_table_the_stage_filled(self):
+        """Every count of the census is readable in ``stats()``, not just in a note."""
+        stage = AoStage(_FakeDevice())
+        stage._census = {"rows": 592, "boxed": 592, "duplicates": 296,
+                         "distinct": 296, "kept": 296, "dropped": 0}
+        out = stage.stats()
+        self.assertEqual(ao_mod.MAX_BOXES, out["box_limit"])
+        self.assertEqual(592, out["boxes_rows"])
+        self.assertEqual(592, out["boxes_boxed"])
+        self.assertEqual(296, out["boxes_duplicates"])
+        self.assertEqual(296, out["boxes_distinct"])
+        self.assertEqual(296, out["boxes_kept"])
+        self.assertEqual(0, out["boxes_dropped"])
+        empty = AoStage(_FakeDevice()).stats()
+        self.assertEqual(0, empty["boxes_rows"])
 
 
 # ---------------------------------------------------------------------------
@@ -1144,6 +1258,136 @@ class TestAoGpu(AoGpuCase):
         ao.reset("representation")
         run_stages(self.env, [ao], ctx)
         self.assertEqual(ao.stats()["dfao_rebuilds"], 3)
+
+    def dfao_frame(self, records, **over):
+        """One DFAO-only frame over a chosen box table: (lane, box mask, stage).
+
+        The other two lanes are off so the number below is the field's own answer,
+        and the mask is the fixture cube's own faces -- the receivers whose volume
+        the table has to be able to exclude.
+        """
+        ao = self.new_ao()
+        self.env.draws = type("D", (), {"signature": 1, "records": list(records)})()
+        state = base_state(**{"gtao.enable": False, "contact.enable": False})
+        state.update(over)
+        ctx = self.env.make_ctx(state, 3)
+        run_stages(self.env, [ao], ctx)
+        lane = read_f16(self.env, ao._targets["dfao"]["texture"])[..., 0]
+        cam = np.frombuffer(ctx.camera, np.float32)
+        raster = raster_scene(self.env.width, self.env.height, cam)
+        return ao, lane, raster["face"]
+
+    def test_dfao_excludes_the_volume_the_receiver_sits_in(self):
+        """A box that swallows the receiver is the receiver, not an occluder.
+
+        The defect this pins: every draw row is a WORLD AABB, so the shaded point
+        lies inside the box of its own surface, the field is a minimum over the
+        union, and each ray met its own volume at the first tap. The shipped
+        canopy came out at one flat 0.151 of visibility with no structure at all
+        (p10 = p50 = p90), i.e. the term was a constant dimmer, not an occlusion.
+
+        Three arms, all on the same fixture cube:
+
+        * ``open`` -- one box that holds the cube entirely, clear of every face.
+          Nothing is between the receiver and its sky, so the lane is the
+          unoccluded reference.
+        * ``wall`` -- a box off in the corner of the scene, out of range of
+          everything: the same reference from the other direction, and the proof
+          that the arm below is not bright because the field stopped working.
+        * ``lid`` -- the swallowing box plus a slab over the cube's top face,
+          0.15 above it and inside ``dfao.range`` 0.35. The slab holds no receiver,
+          so it is a real occluder: the face under it has to darken and the side
+          faces, which it cannot reach, have to stay bright.
+
+        The floor is the regression (``open`` keeping 60 per cent of ``wall``); the
+        lid is the honesty check, because a term that got bright by being switched
+        off would pass the floor alone, and a global dimmer would pass the floor and
+        darken the sides with the top.
+        """
+        def rec(lo, hi):
+            return type("R", (), {"bounds": np.array([lo, hi], np.float32)})()
+        arms = {
+            "wall": [rec([3.0, 3.0, 3.0], [3.4, 3.4, 3.4])],
+            "open": [rec([-0.75, -0.2, -0.75], [0.75, 1.25, 0.75])],
+            "lid": [rec([-0.75, -0.2, -0.75], [0.75, 1.25, 0.75]),
+                    rec([-1.2, 1.15, -1.2], [1.2, 1.5, 1.2])],
+        }
+        means = {}
+        tops = {}
+        sides = {}
+        for tag, records in arms.items():
+            ao, lane, face = self.dfao_frame(records)
+            box = face >= 2
+            self.assertGreater(int(box.sum()), 200, "no cube in the raster")
+            self.assertEqual(0, int((~np.isfinite(lane)).sum()))
+            means[tag] = float(lane[box].mean())
+            tops[tag] = float(lane[face == 3].mean())      # under the lid
+            sides[tag] = float(lane[np.isin(face, (2, 4))].mean())
+            ao.dispose()
+            self._stages.remove(ao)
+        self.assertGreaterEqual(means["open"], 0.6 * means["wall"],
+                                "a receiver inside its own AABB kept only %.3f of the "
+                                "%.3f it sees with nothing around it: the field is "
+                                "occluding the surface with itself"
+                                % (means["open"], means["wall"]))
+        self.assertLess(means["lid"], means["open"],
+                        "a slab over the cube stopped darkening it (lid %.3f, open %.3f)"
+                        % (means["lid"], means["open"]))
+        self.assertLess(tops["lid"], 0.9 * tops["open"],
+                        "the face under the lid did not take the occluder above it: "
+                        "%.3f against %.3f" % (tops["lid"], tops["open"]))
+        self.assertGreater(sides["lid"], 0.97 * sides["open"],
+                           "faces the lid cannot reach darkened with it (%.3f against "
+                           "%.3f), so the term is a dimmer and not an occlusion"
+                           % (sides["lid"], sides["open"]))
+
+    def test_an_overflowing_box_table_reports_itself_in_a_live_frame(self):
+        """Past the ceiling, the loss is a note and a stat, not a silent break.
+
+        MAX_BOXES + 40 distinct boxes, every row drawn twice, so 1104 rows reach a
+        512-slot table: the duplicates fold, 40 distinct boxes do not fit, and the
+        frame has to say which of the two happened. The note is once per session
+        and re-arms on reset; the census is per frame.
+        """
+        over = 40
+        total = ao_mod.MAX_BOXES + over
+        records = []
+        for index in range(total):
+            x = (index % 16) * 0.05
+            y = (index // 16 % 16) * 0.05
+            z = (index // 256) * 0.05
+            half = 0.02 + 0.001 * (index % 7)
+            records.append(type("R", (), {"world_box": np.array(
+                [[x - half, y - half, z - half], [x + half, y + half, z + half]],
+                np.float32)})())
+            records.append(type("R", (), {"world_box": np.array(
+                [[x - half, y - half, z - half], [x + half, y + half, z + half]],
+                np.float32)})())
+        ao, lane, _box = self.dfao_frame(records)
+        notes = ao.notes()
+        ceiling = [line for line in notes if "box table" in line]
+        self.assertEqual(1, len(ceiling), "notes lane: %s" % notes)
+        for token in ("512 of %d" % total, "40 dropped", "552 duplicate", "1104 draw rows"):
+            self.assertIn(token, ceiling[0])
+        self.assertFalse([line for line in notes if "skipped" in line])
+        stats = ao.stats()
+        self.assertEqual(2 * total, stats["boxes_rows"])
+        self.assertEqual(total, stats["boxes_distinct"])
+        self.assertEqual(total, stats["boxes_duplicates"])
+        self.assertEqual(ao_mod.MAX_BOXES, stats["boxes_kept"])
+        self.assertEqual(over, stats["boxes_dropped"])
+        self.assertEqual(ao_mod.MAX_BOXES, stats["box_limit"])
+        self.assertTrue(np.all(np.isfinite(lane)))
+        self.assertTrue(ao.lane_mask & LANE_DFAO)
+        # A second frame does not repeat itself.
+        ctx = self.env.make_ctx(base_state(**{"gtao.enable": False,
+                                              "contact.enable": False}), 4)
+        run_stages(self.env, [ao], ctx)
+        self.assertEqual(1, len([n for n in ao.notes() if "box table" in n]))
+        ao.reset("representation")
+        run_stages(self.env, [ao], self.env.make_ctx(
+            base_state(**{"gtao.enable": False, "contact.enable": False}), 5))
+        self.assertEqual(1, len([n for n in ao.notes() if "box table" in n]))
 
     def test_taa_off_reports_smaa_and_differs(self):
         env = self.env

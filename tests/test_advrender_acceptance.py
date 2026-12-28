@@ -932,6 +932,13 @@ class TestArpFrame(unittest.TestCase):
         fixed-step sampling caveat that the reversal used to carry now has no measured
         instance in this scene, so it is stated where it belongs -- in the sampler's comment
         in ``arp_ao.wgsl`` -- rather than asserted from a picture.
+        Darkening is only half of the contract, and the half that the monotonicity
+        chains cannot see: a field that occludes every surface with its own volume also
+        produces a strictly falling range curve, so every knob can behave and the frame can
+        still be a dimmer. The shipped canopy measured that shape -- 25.6 per cent of the
+        unoccluded mean survived -- before the receiver's own box was excluded. The case
+        therefore floors the two-body retention at 60 per cent, which is the difference
+        between an occlusion term and a shutter.
         """
         cube_off = {"gtao.enable": False, "contact.enable": False, "ground.enable": False,
                     "shadow.enable": False, "taa.enable": False}
@@ -953,6 +960,17 @@ class TestArpFrame(unittest.TestCase):
         moved = self.changed_texels(field_off, field_on)
         self.assertGreater(moved, 1000,
                            "two bodies and DFAO still moved %d texels" % moved)
+        # Darkening is only half of the contract. A field that occludes every
+        # surface with its own volume keeps almost none of the light, and that is
+        # what this group measured on the shipped canopy before the receiver's own
+        # box was excluded: the lit frame at 25.6 per cent of the unoccluded one.
+        # The floor is the difference between an occlusion term and a dimmer.
+        lit = round(float(self.luma(field_on).mean()), 4)
+        open_frame = round(float(self.luma(field_off).mean()), 4)
+        self.assertGreaterEqual(lit, 0.6 * open_frame,
+                                "DFAO on means %.4f against %.4f with the group off: the "
+                                "term costs more than 40 per cent of the frame, which is "
+                                "self-occlusion, not shading" % (lit, open_frame))
         means = []
         for rng in (0.0, 0.12, 0.25, 0.5, 1.0):
             _r, px = self.two_body_arp_frame(**{"dfao.enable": True, "dfao.range": rng})

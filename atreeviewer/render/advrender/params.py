@@ -347,20 +347,29 @@ ARP_PARAMS = (
        "Exponent on the visibility term, so how much of the ambient survives contact."),
     _b("dfao.enable", GROUP_DFAO, "Enable DFAO", True,
        "Sample a distance field volume built from the occupied cells of the scene, which "
-       "is what occludes a surface from behind it where the depth buffer cannot see."),
+       "is what occludes a surface from behind it where the depth buffer cannot see. A "
+       "box that swallows the shaded point counts as that point's own surface and is "
+       "skipped, so the term darkens contacts instead of the whole picture. The table "
+       "holds 512 world boxes after duplicate rows are folded out, keeps the largest ones "
+       "when a scene overflows it, and names the loss once in the notes lane."),
     _c("dfao.resolution", GROUP_DFAO, "Distance Field Resolution", 64, (32, 64, 128),
-       "Edge of the distance field volume in voxels. A new value rebuilds the volume; "
-       "the asset or its representation decides the contents."),
+       "Edge of the distance field volume in voxels. A new value rebuilds the volume, and "
+       "a rebuild walks the box table once per voxel, so a full 512-box table nearly "
+       "doubles the stage against 128 boxes (12 ms against 6 ms over a 512x256 frame at 64 "
+       "voxels, wall clock including the read-back). The asset or its representation "
+       "decides the contents."),
     _f("dfao.range", GROUP_DFAO, "DFAO Range", 0.5, 0.0, 1.0, 0.01,
        "Distance over which the field occludes, in scene radii. Beyond it the field reads "
-       "as fully open. A ray must first leave the box that contains its own surface, and the "
-       "march reaches 1.2 times this value, so a range under the asset's typical box size "
-       "leaves the pass with nothing to report: on the cherry bake, whose median draw box is "
-       "0.33 scene radii, 0.25 occluded 5.6 percent of the frame against GTAO's 11.3, and "
-       "0.5 occluded 12.2."),
+       "as fully open. A ray has to leave the box that contains its own surface before "
+       "anything further counts as an occluder, so a range under the asset's typical box "
+       "size leaves the pass with little to report: the cherry bake's median draw box is "
+       "0.33 scene radii, and its whole-canopy frame falls from 2.14 at range 0.03 to 1.43 "
+       "at 0.25 as more of that box becomes reachable."),
     _c("dfao.steps", GROUP_DFAO, "DFAO Steps", 6, (2, 4, 6, 8, 12, 16),
        "Rays cast per pixel into the field. Each ray marches by the distance field "
-       "itself, so the step count is an upper bound rather than a fixed cost."),
+       "itself, so the step count is an upper bound rather than a fixed cost. A ray the "
+       "field has swallowed walks the box table instead, which is where the table size "
+       "shows up: about 0.8 ms per hundred boxes per 130k pixels."),
     _f("dfao.power", GROUP_DFAO, "DFAO Power", 1.0, 0.25, 4.0, 0.05,
        "Exponent on the field's visibility term."),
     _b("taa.enable", GROUP_TAA, "Enable TAA", True,

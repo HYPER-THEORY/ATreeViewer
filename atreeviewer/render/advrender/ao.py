@@ -30,7 +30,10 @@ the same story is in arp_ao.wgsl's header):
   ``.r`` lane is read, so the semantics are the pinned ones.
 * the DFAO boxes come from ``ctx.draws`` records through a defensive
   attribute chain (dev2's ``ArpDrawRecord`` is not merged yet); see
-  ``_box_records``.
+  ``_box_records``. The table holds at most ``MAX_BOXES`` distinct boxes and a
+  draw set that overflows it is reported -- once per session in the notes lane,
+  every frame in ``stats()`` -- because a silently dropped tail is an invisible
+  quality loss.
 """
 
 from __future__ import annotations
@@ -50,9 +53,17 @@ from ...core.errors import single_line_ascii
 AO_SHADER = "arp_ao"
 AO_INCLUDES = ("arp_lib_hiz", "common")
 
-#: Max box pairs the build entry reads (arp_ao.wgsl cs_dfao_build clamps the
-#: scratch count to the same number, so the two sides cannot disagree).
-MAX_BOXES = 256
+#: Max box pairs either DFAO entry reads. ``cs_dfao_build`` clamps the scratch
+#: count to the same number and ``cs_dfao_sample`` walks the table to it per
+#: self-check, so this is both the memory bound and the cost bound of the term,
+#: and ARP_AO_MAX_BOXES in arp_ao.wgsl is the other half of the spelling
+#: (tests.test_advrender_ao.test_the_box_ceiling_is_the_same_on_both_sides).
+#: Measured over a 512x256 frame at dfao.resolution 64 the stage costs about
+#: 0.7 ms per hundred table entries on a warm frame and about twice as much
+#: again when a frame rebuilds the field, so the ceiling prices the term rather
+#: than only its bytes. 512 holds the shipped asset's 296 distinct boxes with
+#: room; what it cannot hold is reported by name in the notes lane.
+MAX_BOXES = 512
 
 #: Lane bits of ArpPostCtl.lanes (shared spelling with arp_post.wgsl).
 LANE_GTAO = 1
@@ -122,30 +133,40 @@ def _as_f32_array(value, count: int) -> Optional[np.ndarray]:
     return arr
 
 
-def _box_records(draws) -> List[tuple]:
-    """AABB pairs ``(min3, max3)`` from the draw set, defensively.
+def _box_records(draws) -> tuple[List[tuple], Dict[str, int]]:
+    """AABB pairs ``(min3, max3)`` from the draw set, plus a census of the table.
 
     dev2's ``ArpDrawSet.records`` layout is not merged; every record shape that
     is plausibly shipped is tried here: an ``arp_aabb``/``world_bounds``/
     ``bounds``/``box_bounds`` attribute given as ((mn),(mx)), a flat six
     numbers, or a (3, 2) array. Records without any usable box are dropped.
 
-    Repeats are folded out before the ``MAX_BOXES`` cap is applied. A draw set
-    carries one record per material range, so a body split over three ranges
-    offers the same world box three times: the cherry D bake measures 292 records
-    over 146 nodes with 146 distinct boxes, and records come in per-node pairs, so
-    an unfolded table filled its 256 slots with the first 128 nodes and the last 18
-    never entered the volume at all. Deduplicating first makes the cap mean "the
-    number of distinct bounding volumes the field can hold", which is what it is
-    documented as. The scene aabb bounds the volume, so a dropped tail can only
-    shrink detail, never corrupt.
+    Two boxes with identical bounds are the same occluder: the field is a
+    minimum over the union, so the second copy changes nothing and only spends a
+    table slot and a loop step. Duplicates are folded before the ceiling. The
+    shipped asset measures 592 usable rows as 296 distinct boxes, which is why
+    the ceiling is a real risk only for scenes bigger than the one on disk.
+
+    Order in the table is draw order, because the union is order-independent and
+    a stable table keeps a rebuild's bytes comparable. Draw order is dropped
+    only where it has to be paid for: when the distinct count exceeds
+    MAX_BOXES, the largest boxes by volume claim the slots first (measured on the
+    shipped table: its 256 largest cover 92.2 per cent of its box volume, the
+    first 256 rows in draw order cover 74.1 per cent), and the survivors are put
+    back in draw order.
+
+    The census names every row the table did not take. A dropped tail can only
+    shrink detail, never corrupt, but it has to be visible when it happens --
+    AoStage._note_ceiling turns ``dropped`` into a note and ``stats()`` reports
+    all five counts every frame.
     """
     records = getattr(draws, "records", None) or ()
-    boxes: List[tuple] = []
     seen: set = set()
+    picked: List[tuple] = []
+    rows = 0
+    boxed = 0
     for rec in records:
-        if len(boxes) >= MAX_BOXES:
-            break
+        rows += 1
         raw = None
         for attr in ("world_box", "arp_aabb", "world_bounds", "bounds", "box_bounds"):
             raw = getattr(rec, attr, None)
@@ -168,12 +189,26 @@ def _box_records(draws) -> List[tuple]:
             continue
         lo = np.minimum(mn, mx)
         hi = np.maximum(mn, mx)
+        boxed += 1
         key = (lo.tobytes(), hi.tobytes())
         if key in seen:
             continue
         seen.add(key)
-        boxes.append((lo, hi))
-    return boxes
+        edge = (hi - lo).astype(np.float64)
+        picked.append((len(picked), float(edge[0] * edge[1] * edge[2]), lo, hi))
+    if len(picked) > MAX_BOXES:
+        picked = sorted(picked, key=lambda item: (-item[1], item[0]))[:MAX_BOXES]
+        picked.sort(key=lambda item: item[0])
+    boxes = [(lo, hi) for _order, _volume, lo, hi in picked]
+    census = {
+        "rows": rows,
+        "boxed": boxed,
+        "duplicates": boxed - len(seen),
+        "distinct": len(seen),
+        "kept": len(boxes),
+        "dropped": len(seen) - len(boxes),
+    }
+    return boxes, census
 
 
 def _scene_bounds(ctx, boxes: List[tuple]):
@@ -233,6 +268,8 @@ class AoStage:
         self.field_view = None
         self.outputs_ready = False
         self._notes: List[str] = []
+        self._ceiling_notes: List[str] = []
+        self._census: Dict[str, int] = {}
         self._timings: Dict[str, float] = {}
         self._frames = 0
         self._failed_once: set = set()
@@ -419,8 +456,11 @@ class AoStage:
                 4: [(1, field3d)],
             }
         elif entry == "cs_dfao_sample":
+            # Binding 5 is the same scratch uniform the build pass gets: the
+            # sample entry walks the box table for its self-check and has to
+            # know how far the table reaches.
             layouts = {
-                0: [(0, camera), (1, camera)],
+                0: [(0, camera), (1, camera), (5, camera)],
                 3: [(0, uint_tex), (1, depth_tex), (3, storage_ro),
                     (4, field_tex), (5, sampler)],
                 4: [(2, out16)],
@@ -629,7 +669,9 @@ class AoStage:
         self._dfao_rebuilds += 1
 
     def _encode_dfao(self, encoder, ctx, targets) -> bool:
-        boxes = _box_records(ctx.draws)
+        boxes, census = _box_records(ctx.draws)
+        self._census = census
+        self._note_ceiling(census)
         if not boxes:
             raise RuntimeError("no aabb records for dfao")
         self._ensure_field(ctx, boxes)
@@ -662,7 +704,7 @@ class AoStage:
                            [(0, g0_build), (3, g3_build), (4, g4_build)],
                            (blocks, blocks, blocks))
         g0_sample = self._group(self.device, "arp_dfao_sample_g0", sample_layouts[0], {
-            0: g0[0], 1: g0[1]})
+            0: g0[0], 1: g0[1], 5: scratch})
         g3_sample = self._group(self.device, "arp_dfao_sample_g3", sample_layouts[3], {
             0: vis, 1: depth, 3: self._shared["boxes"],
             4: self._shared["field_view"], 5: self._shared["sampler"]})
@@ -680,12 +722,42 @@ class AoStage:
         return max(int(_val(state, "dfao.resolution", 32)), 4)
 
     def _box_count(self, ctx, boxes: List[tuple]) -> int:
-        return min(len(boxes), MAX_BOXES)
+        """Boxes actually uploaded, which is every box _box_records kept.
+
+        Kept as a method because the scratch uniform is built from it. It can no
+        longer hide a truncation: _box_records applies MAX_BOXES and reports the
+        tail it dropped in the census, so the count here is the count that
+        reached the table.
+        """
+        if len(boxes) > MAX_BOXES:
+            raise RuntimeError("dfao box table exceeds MAX_BOXES")
+        return len(boxes)
+
+    def _note_ceiling(self, census: Dict[str, int]) -> None:
+        """Once per session, name the rows the box table could not take.
+
+        The ceiling is a quality bound and not only a memory one: a dropped box
+        is an occluder the volume never sees and the self-check never walks, so
+        an overflowing scene reads as flatter than it is. The line lives in its
+        own list because encode() clears the per-frame notes and a truncation is
+        not a per-frame surprise -- the same once-per-spelling discipline as
+        ShadowStage._note_once, and it reaches the notes lane through notes().
+        """
+        dropped = int(census.get("dropped", 0))
+        if dropped <= 0:
+            return
+        line = single_line_ascii(
+            "arp dfao box table holds %d of %d distinct boxes: %d dropped, "
+            "%d duplicate rows folded out of %d draw rows"
+            % (MAX_BOXES, int(census.get("distinct", 0)), dropped,
+               int(census.get("duplicates", 0)), int(census.get("rows", 0))))
+        if line and line not in self._ceiling_notes:
+            self._ceiling_notes.append(line)
 
     # -- reporting ---------------------------------------------------------------
 
     def notes(self) -> List[str]:
-        return list(self._notes)
+        return list(self._notes) + list(self._ceiling_notes)
 
     def stats(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
@@ -693,7 +765,10 @@ class AoStage:
             "frames": self._frames,
             "dfao_rebuilds": self._dfao_rebuilds,
             "lane_mask": self.lane_mask,
+            "box_limit": MAX_BOXES,
         }
+        for key in ("rows", "boxed", "duplicates", "distinct", "kept", "dropped"):
+            out["boxes_" + key] = int(self._census.get(key, 0))
         for key in ("gtao", "contact", "dfao"):
             out[key + "_ms"] = round(self._timings.get(key, 0.0), 3)
         return out
@@ -704,9 +779,15 @@ class AoStage:
         The picture never changes (the rebuilt field is a rebuild of the same
         data), only ``dfao_rebuilds`` in ``stats()`` moves. ``reason`` is kept
         for the caller's bookkeeping; nothing here needs it to act.
+
+        The box ceiling note is re-armed here and not in encode(): a reset is
+        the point where the draw set can have changed enough that the next
+        frame's truncation is a different fact worth saying again.
         """
         self._dfao_key = None
         self._failed_once = set()
+        self._ceiling_notes = []
+        self._census = {}
 
     def dispose(self) -> None:
         self._drop_size_resources()
@@ -719,6 +800,8 @@ class AoStage:
                 pass
         self._shared.clear()
         self._notes = []
+        self._ceiling_notes = []
+        self._census = {}
 
 
 def scratch_bytes(count: int, res: int) -> bytes:

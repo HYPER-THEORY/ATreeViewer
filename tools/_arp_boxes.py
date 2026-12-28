@@ -101,8 +101,9 @@ def main():
     print("scene_radius", radius)
     print("scene_aabb", np.asarray(ctx.scene_aabb, np.float32).reshape(-1))
     from atreeviewer.render.advrender import ao as AO
-    boxes = AO._box_records(ctx.draws)
+    boxes, census = AO._box_records(ctx.draws)
     print("box count:", len(boxes))
+    print("census:", census)
     lo = np.array([b[0] for b in boxes], np.float32)
     hi = np.array([b[1] for b in boxes], np.float32)
     size = hi - lo
