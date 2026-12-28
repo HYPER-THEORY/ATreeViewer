@@ -559,8 +559,8 @@ png。行 `4.3` 依赖的就是同一对，外加
 查与内容检查一致，而不是让其中一项把某个修复正要消除的缺陷固定下来；
 `--allow-offscreen` 也不再是任何一行的举证方式（已知限制）。像素归档同样重新录制
 过：一次运行 `tools/visual_acceptance.py --update-baseline`，在可见桌面上，针对
-随包发布的 `Tree_Yoshino_Cherry_01_D.atree`（5 889 654 字节，格式 5，296 个节
-点，167 个表示，146 个实例），把 `BASELINE_SUBSET` 指明的全部五个 id 重新归档 --
+随包发布的 `Tree_Yoshino_Cherry_01_D.atree`（6 814 485 字节，格式 5，296 个节
+点，170 个表示，146 个实例），把 `BASELINE_SUBSET` 指明的全部五个 id 重新归档 --
 `01_empty_viewport`、`02_viewport_after_load`、`02_hierarchy_outliner`、
 `03_selection_single_viewport` 与 `09_material_editor` -- 按 10.23 的桌面条件，
 而不是 `--allow-offscreen` 的那个条件（`tools/pixel_baseline`，提交
@@ -2295,7 +2295,7 @@ RESOLVED，受阻表则是空的。`material <i> double_sided <on|off>` 如今�
   与 `detach_target`，还有可迭代的 `MaterialTable` 反转。硬件与计算的轮廓彼此一
   致，六个叠加层各自都会改变这一帧，而 `render_to_target` 报告实测覆盖面，所以这
   些动词里没有一个还只是语法层面的覆盖面。
-* 选中层级 A 的每个节点（1231 个表示之上的 2367 个节点），设备如今仍然拒绝，区别
+* 选中层级 A 的每个节点（1242 个表示之上的 2367 个节点），设备如今仍然拒绝，区别
   只是回一句写明的错误，而不是让进程直接死掉。对全部 2367 个节点 `select`，应答
   在 0.03 s 之内。`render 256 256` 回
   `geometry upload failed for representation 15: GPUValidationError: ... Not enough memory left.`
@@ -2337,7 +2337,7 @@ RESOLVED，受阻表则是空的。`material <i> double_sided <on|off>` 如今�
   役 665.0 MiB；一次拒绝都没有，子进程以 0 退出（`EvictionChurnSurvivalTest`，帧
   耗时 1.96 到 2.08 s，而那份记录打印的是 2.85 s 内退役 911.5 MiB）。那份已退役
   套件的头部为资产 A 引用过 25.9 GB（若什么都不退役，则是 1574331 个体素与
-  1916340 个三角；随包发布的容器读作 1018516 个体素与 1916371 个三角）。那个
+  1916340 个三角；随包发布的容器读作 1577827 个体素与 1916371 个三角）。那个
   25.9 GB 是一个规模估算，不是打印出来的计数器，所以本页引用逐出的字节数。两者都
   是 `--full` 用例；交付的默认层级保留 `TightBudgetPressureTest`，断言的是边界本
   身，而不是某次烘焙的字节数字（`stats` 回复报告环境设定的 4 MiB 上限，一次上传

@@ -159,14 +159,14 @@ u16。
 - 内部节点：instance_index 与 mesh_representation_index 无效，自己的体素表示就是
   代理层级。
 
-已发布资产的实测值，2026-12-20 从四个文件的头部重新读出：container 2、format 5、
+已发布资产的实测值，2026-12-28 从四个文件的头部重新读出：container 2、format 5、
 flags 1、num_tex_coords 1、has_tangents 0、has_vertex_colors 0、normal_bits 8、
 uv_bits 16、num_rays 64、voxel_ndf 1、separable 0、voxel_opacity 0、
 normal_precision -1、voxel_materials_mask 3，每个文件 2 个材质
 （`/Tree_.../Materials/TwoSided_Material` 与
 `/Tree_.../Materials/Tileable_Material`），Y 是上轴，D = 146 instances / 296
-nodes / 167 representations，C = 618 / 1240 / 639，B = 787 / 1579 / 837，A =
-1181 / 2367 / 1231。四个文件各带一条共享属性流，每条流的字节数等于该文件表示表各
+nodes / 170 representations，C = 618 / 1240 / 642，B = 787 / 1579 / 848，A =
+1181 / 2367 / 1242。四个文件各带一条共享属性流，每条流的字节数等于该文件表示表各
 行 rows * attribute_stride 之和，且每行的 `attribute_stride` 都是 12。已发布的资
 产没有切线、没有顶点颜色，也只有 UV0，所以切线、顶点颜色、UV1..UV3 与多材质的代
 码路径，必须由 `tests/fixtures/synth_atree.py` 覆盖：这个脚本按同一布局写出一个
@@ -6253,9 +6253,9 @@ Material Editor 之上，同处右列 -- 即 `split_v` 排布 -- 而
 
 **网格并非 LOD 层级一档的证据。** 网格行是另一种行，文件两处都这么说。体素区间引
 用的每个表示行都带 `type` 1，引用到的网格行却没有一个如此：拿 A 来说，经
-`voxel_index_offset` 抵达的 1224 行都是 `type == REPRESENTATION_TYPE_VOXEL`，只
+`voxel_index_offset` 抵达的 1235 行都是 `type == REPRESENTATION_TYPE_VOXEL`，只
 能经 `mesh_representation_index` 抵达的 7 行都是
-`type == REPRESENTATION_TYPE_MESH`（B 830/7、C 636/3、D 164/3 也是同样的划分 --
+`type == REPRESENTATION_TYPE_MESH`（B 841/7、C 639/3、D 167/3 也是同样的划分 --
 键 `rows_referenced` 与 `mesh_rows`）。四个资产一共 20 个这样的网格行，存储的
 `lod_error` 全是 0.0；同一张表里，体素行的取值范围是 0.001627 到 19.793034
 （A）、0.001627 到 13.340306（B）、0.001627 到 5.583223（C）与 0.001627 到
@@ -6553,8 +6553,8 @@ and must quote both spellings -->
 审计记录了同样的形态，另外记下让归属*可靠*的两半：每个实例恰好由一个叶节点命名
 （`unreferenced = 0`、`referenced_more_than_once = 0`）；网格行数在 A/B 上是 7，
 在 C/D 上是 3（`guards.distinct_leaf_mesh_rows`）。同一套算术也能对上：这些区间
-引用了 A 的 1231 行中的 1224 行（`guards.rows_referenced`），B 上是 830/837，C
-上是 636/639，D 上是 164/167；四个资产上没人引用的那点余量，恰好就是那些网格行。
+引用了 A 的 1242 行中的 1235 行（`guards.rows_referenced`），B 上是 841/848，C
+上是 639/642，D 上是 167/170；四个资产上没人引用的那点余量，恰好就是那些网格行。
 
 **为何仍然拒绝这条捷径。** 因为重复*本身*就是理由。一条被 260 个叶节点复用的叶
 LOD 层级链，它的长度说的是一个源网格，不是一个节点，所以按连续性分组得到的划分，
