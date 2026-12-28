@@ -4011,5 +4011,100 @@ class VoxelGranularityTest(unittest.TestCase):
         )
 
 
+class VoxelBoxFaceCullTest(unittest.TestCase):
+    """The hardware voxel pipeline draws a box's three near faces, not its six.
+
+    Contract 10.61 says the shipped leaf material is literally named
+    ``TwoSided_Material`` and the renderer picks the pipeline from that flag. A mesh draw
+    has to honour it -- a leaf card is a sheet whose back is on screen -- but a voxel draw
+    carries a box, and a box is closed: the material's answer about its own surface says
+    nothing about whether the inside of the stand in should be rasterized. These cases
+    hold the two halves of that claim, the winding the cull depends on and the picture it
+    must not change.
+    """
+
+    def test_the_box_template_winds_every_face_outward(self):
+        """Every triangle's normal points away from its own box centre.
+
+        ``front_face="ccw"`` plus ``cull_mode="back"`` only removes the far half of a box
+        if the expansion winds outward; a single inward face would punch a hole in that
+        box instead. The sign of ``cross(b - a, c - a)`` against the face centroid is the
+        whole test, and it is the precondition the renderer's rule names.
+        """
+        corners, indices = voxel_module.box_template()
+        self.assertEqual(int(indices.size), INDICES_PER_VOXEL)
+        self.assertEqual(int(indices.size // 3), TRIS_PER_VOXEL)
+        inward = []
+        for step in range(TRIS_PER_VOXEL):
+            a, b, c = (corners[int(v)] for v in indices[step * 3:step * 3 + 3])
+            normal = np.cross(b - a, c - a)
+            centroid = (a + b + c) / np.float32(3.0)
+            if float(np.dot(normal, centroid)) <= 0.0:
+                inward.append(step)
+        self.assertEqual(inward, [], "box faces wound inward, so a back face cull would "
+                                     "delete the visible half: triangles %s" % inward)
+
+    def test_cull_mode_follows_the_material_for_meshes_and_not_for_boxes(self):
+        """``_cull_mode`` is the one place the two answers are kept apart.
+
+        Built on a bare instance because the rule is a lookup, not a device: a real
+        pipeline would need an adapter, and this has to answer on a machine without one.
+        """
+        cull = renderer_module.wgpu.CullMode
+        probe = object.__new__(ViewerRenderer)
+        probe._voxel_cull_back = True
+        self.assertEqual(probe._cull_mode("voxel", True), cull.back,
+                         "a two sided material still drew the inside of every voxel box")
+        self.assertEqual(probe._cull_mode("voxel", False), cull.back)
+        self.assertEqual(probe._cull_mode("mesh", True), cull.none,
+                         "the sheet a leaf is made of lost its back side")
+        self.assertEqual(probe._cull_mode("mesh", False), cull.back)
+        self.assertEqual(probe._cull_mode("highlight", True), cull.none)
+        self.assertEqual(probe._cull_mode("background", True), cull.none)
+        probe._voxel_cull_back = False
+        self.assertEqual(probe._cull_mode("voxel", True), cull.none,
+                         "the switch does not hand the frame back to the old rule")
+
+    @gpu
+    def test_culling_the_far_faces_leaves_the_frame_alone(self):
+        """The culled half of a closed box was never the pixel anyone saw.
+
+        Both frames are the same boxes through the same shaders with the same camera; the
+        only difference is which triangles the rasterizer is told to keep. Any real
+        difference here is either a face that should not have been culled -- an inward
+        winding, which the case above refuses -- or a fragment the alpha clip threw away
+        and the interior wall used to fill, and on a solid voxel record neither happens.
+        """
+        renderer = _STATE["renderer"]
+        item = _STATE["voxel_item"]
+        previous = bool(renderer._two_sided_default)
+        previous_cull = bool(renderer._voxel_cull_back)
+        renderer.set_two_sided(True)
+
+        def frame(cull_back):
+            renderer._voxel_cull_back = bool(cull_back)
+            for key in [k for k in renderer._pipelines if k[0] == "voxel"]:
+                renderer._pipelines.pop(key)
+            return shoot(NEUTRAL_CHANNEL, "hardware", items=[item],
+                         camera=_STATE["camera"], background=False)
+
+        try:
+            kept = frame(True)[0]
+            whole = frame(False)[0]
+        finally:
+            renderer._voxel_cull_back = previous_cull
+            for key in [k for k in renderer._pipelines if k[0] == "voxel"]:
+                renderer._pipelines.pop(key)
+            renderer.set_two_sided(bool(previous))
+        a, b = coverage(kept), coverage(whole)
+        self.assertTrue(np.array_equal(a, b),
+                        "cull changed the silhouette: %d pixels only with the cull, %d only "
+                        "without" % (int((a & ~b).sum()), int((b & ~a).sum())))
+        mad, samples = centre_half_mad(kept, whole, a & b)
+        self.assertLessEqual(mad, 1, "the culled faces were carrying colour: %s LSB" % mad)
+        print("  box face cull: %d covered px, colour difference %s LSB over %d px"
+              % (int(a.sum()), mad, samples))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
