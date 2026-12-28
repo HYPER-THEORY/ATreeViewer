@@ -282,17 +282,36 @@ class GpuGeometry:
     #: draw can say which payload its colour A lane carries. 0 for a mesh, whose
     #: lane is the imported vertex alpha.
     voxel_ndf: int = 0
-    #: Bytes this entry occupies in the device, the sum of the buffers it created.
-    #: ``GeometryCache`` uses it for the byte budget; it stays correct after the
-    #: buffers are destroyed, because it is an accounting figure, not a query.
+    #: Device bytes of the buffers this entry draws with -- the whole of one
+    #: :class:`SharedBuffers`, whether this entry uploaded them or joined a neighbour
+    #: that had. It stays correct after the buffers are destroyed, because it is an
+    #: accounting figure, not a query.
+    #:
+    #: It is deliberately NOT what this entry cost the byte budget: 146 placements of
+    #: one representation each read the same 20 MiB and the device holds 20 MiB once,
+    #: so the budget is charged per :attr:`buffers`, not per entry. See
+    #: :attr:`GeometryCache.live_bytes`.
     byte_size: int = 0
+    #: The buffer trio this entry draws through, shared with every other entry built
+    #: from the same :class:`GeometryPayload`. ``None`` only for an entry nobody
+    #: uploaded, which then owns whatever buffers it carries outright.
+    buffers: Optional["SharedBuffers"] = None
+    #: Whether ``GeometryCache._entries`` currently holds this entry. The cache sets
+    #: and clears it; it is what lets the budget stop counting a retired entry's bytes
+    #: while the entry object itself keeps drawing.
+    in_cache: bool = False
 
     @property
     def is_voxel(self) -> bool:
         return self.kind == "voxel"
 
     def release(self) -> None:
-        """Destroy the GPU buffers. Safe to call more than once.
+        """Give up this entry's claim on its buffers, destroying them if it was the last.
+
+        Safe to call more than once, and safe to call while a neighbour draws the same
+        payload at another transform: the buffers are shared, so this clears this
+        entry's accessors -- which is what ``renderer._buffer_unusable`` reads to drop
+        the record -- and only reaches the device when no other holder is left.
 
         Only the owner that knows no submitted command still reads these buffers
         may call this: a buffer destroyed while a submitted command references it
@@ -301,7 +320,22 @@ class GpuGeometry:
         Python handler can catch. ``GeometryCache`` therefore evicts by dropping
         its own reference instead of calling this, and only ``release``/``clear``
         -- explicit caller intent at a moment the caller controls -- destroy.
+
+        A cache-resident entry hands its budget claim back through
+        :meth:`GeometryCache.release` rather than by calling this directly: the byte
+        budget is the cache's account, and this method cannot debit it.
         """
+        shared = self.buffers
+        self.buffers = None
+        self.in_cache = False
+        self.vertex_buffer = None
+        self.index_buffer = None
+        self.voxel_buffer = None
+        if shared is not None:
+            if shared.drop_holder():
+                shared.destroy()
+            return
+        # An entry that was never uploaded through a payload owns its buffers outright.
         for buffer in (self.vertex_buffer, self.index_buffer, self.voxel_buffer):
             if buffer is None:
                 continue
@@ -317,13 +351,11 @@ class GpuGeometry:
             # reads as uploaded, and the next frame that names it in a submit aborts
             # the process inside ``wgpuQueueSubmit`` -- the uncatchable panic above.
             # Dropping this ``except`` trades a swallowed cleanup error for a crash.
+            # ``SharedBuffers.destroy`` repeats the ruling for the shared path.
             try:
                 buffer.destroy()
             except Exception:
                 pass
-        self.vertex_buffer = None
-        self.index_buffer = None
-        self.voxel_buffer = None
 
 
 @dataclass
@@ -1160,6 +1192,110 @@ def _owner(geo: Any) -> Any:
         return lambda: geo
 
 
+class SharedBuffers:
+    """The device buffer trio one :class:`GeometryPayload` was uploaded into.
+
+    Why this exists is a measurement rather than a preference. Tier D's 146 leaf
+    placements pack from 3 distinct representations, and the vertex buffer holds
+    *local* positions -- the instance transform is a per draw uniform, not baked
+    geometry -- so 146 placements wanted 146 byte-identical copies of 3 payloads.
+    That is 2 990 795 520 device bytes holding 78 685 440 of information, and the
+    frame went DRAM bound on vertex fetch. Sharing the set is the difference between
+    drawing a tree and re-reading it once per leaf.
+
+    One payload, one set. Two counters, because two different questions get asked:
+
+    ``holders``
+        How many ``GpuGeometry`` objects draw through these buffers. A cache entry
+        retired by eviction keeps its reference because it may still be in a live item
+        list, and this count reaching zero is the only moment ``destroy()`` is allowed
+        to run at all.
+    ``cached``
+        How many of those ``GeometryCache._entries`` still holds. That is what the
+        device byte budget bounds: the moment the last cache-resident entry is gone the
+        budget stops counting the bytes, whether or not a retired item still draws them.
+
+    The payload keeps only a *weak* reference to a set. That is not tidiness: a strong
+    reference would make the memo pin device allocations, so retiring a cache entry --
+    the mechanism the ``GPUValidationError: Not enough memory left`` fix runs on --
+    would stop freeing anything, and the budget would bound the entry map while the
+    buffers grew behind it. Weak means the set dies with the last entry that draws it,
+    exactly as an unshared buffer did, and ``holders`` stays what it always was: an
+    instruction about whether an explicit release may reach the device, never a
+    lifetime the cache has to honour.
+    """
+
+    def __init__(self, vertex_buffer: Any, index_buffer: Optional[Any],
+                 voxel_buffer: Optional[Any], byte_size: int, owner: Any) -> None:
+        self.vertex_buffer = vertex_buffer
+        self.index_buffer = index_buffer
+        self.voxel_buffer = voxel_buffer
+        #: Exact allocation bytes, the same expressions used at create_buffer time.
+        self.byte_size = int(byte_size)
+        self.holders = 0
+        self.cached = 0
+        self.destroyed = False
+        #: Recycled-address guard, the same check ``upload`` and ``_payload_for`` apply:
+        #: ``id(geo)`` is a cache key and CPython hands the address to the next object.
+        self.owner = owner
+
+    def add_holder(self, in_cache: bool) -> int:
+        """Register one entry against this set; return the device bytes it charges.
+
+        A set is charged to the budget the first time it becomes reachable from the
+        cache, so the 145th placement of one representation adds nothing to
+        ``live_bytes`` -- which is the honest number, because it adds nothing to the
+        device either.
+        """
+        charge = self.byte_size if (in_cache and self.cached == 0) else 0
+        self.holders += 1
+        if in_cache:
+            self.cached += 1
+        return charge
+
+    def drop_cache(self) -> int:
+        """Retire one cache-resident entry; return the device bytes the budget lost.
+
+        The whole set is released only when no cache entry is left drawing it. Entries
+        that survive outside the cache keep drawing and keep the bytes uncharged, which
+        is the pre-sharing behaviour of an evicted ``GpuGeometry`` renamed, not a change
+        in what the ceiling is allowed to under-report.
+        """
+        if self.cached <= 0:
+            return 0
+        self.cached -= 1
+        return self.byte_size if self.cached == 0 else 0
+
+    def drop_holder(self) -> bool:
+        """Hand back one entry's reference; answer whether this was the last holder.
+
+        Releasing a neighbour must not destroy a buffer another neighbour reads, so the
+        caller only calls :meth:`destroy` when this says true.
+        """
+        if self.holders > 0:
+            self.holders -= 1
+        return self.holders <= 0
+
+    def destroy(self) -> None:
+        """Destroy the three buffers. Safe to call more than once.
+
+        Same per-buffer swallow ruling as ``GpuGeometry.release`` documents, for the same
+        reason: a teardown that raises half way would leave this set -- and every entry
+        still drawing through it -- naming a destroyed buffer, and the next submit that
+        names one is the uncatchable Rust panic rather than an exception.
+        """
+        if self.destroyed:
+            return
+        self.destroyed = True
+        for buffer in (self.vertex_buffer, self.index_buffer, self.voxel_buffer):
+            if buffer is None:
+                continue
+            try:
+                buffer.destroy()
+            except Exception:
+                pass
+
+
 @dataclass
 class GeometryPayload:
     """The host side streams one decoded ``Geometry`` packs into.
@@ -1187,6 +1323,11 @@ class GeometryPayload:
     box_bounds: np.ndarray
     host_bytes: int
     owner: Any = None
+    #: Weak reference to the device buffers these streams were uploaded into, alive
+    #: while some entry still draws them. This is what a second placement of one
+    #: representation joins instead of copying the payload to the device again; the
+    #: payload keeps it weakly so retiring the last entry really does free the device.
+    buffers: Optional[Any] = None
 
 
 def pack_geometry_payload(
@@ -1249,13 +1390,23 @@ class GeometryCache:
 
     Keyed on the geometry identity and the transform bytes so the same representation
     shown at two instance transforms produces two independent ``GpuGeometry``
-    objects. Uploads are deduplicated while the same object is still referenced
+    objects: each carries its own ``transform``, which is the uniform the shader
+    multiplies the vertices by, so the entries are separate draws even when they are
+    the same leaves of one tree. What they no longer duplicate is the buffers. A
+    payload's vertex data is local space and byte identical for every placement, so
+    all entries made from one payload draw through one :class:`SharedBuffers`, and
+    tier D's 146 leaf placements are 3 uploads rather than 146 -- 78 685 440 device
+    bytes instead of the 2 990 795 520 identical ones they used to be, which is what
+    had the frame reading vertices off DRAM instead of reading them once.
+
+    Uploads are deduplicated while the same object is still referenced
     by the active item list. Every entry also keeps a weak reference to its
     source, because ``id()`` alone is not a stable key: CPython hands the same
     address to the next object after the old one is collected, and the cache
     would otherwise serve one geometry's buffers to another.
 
-    The byte budget bounds how much device memory that identity map may hold.
+    The byte budget bounds how much device memory that identity map may hold --
+    counting each buffer set once, because that is what the device holds.
     An asset's representation set is far larger than any usable selection
     history, and the size is header arithmetic rather than a measured accident:
     the biggest tree of the current asset set -- tier A, whose counts are read off
@@ -1287,13 +1438,16 @@ class GeometryCache:
     #: second share of the device budget -- an entry costs device bytes and retires,
     #: a payload costs host bytes and is what the retirement threw away.
     #:
-    #: The device budget cannot be raised to fit a draw set, because a representation
-    #: uploaded at 146 instance transforms is charged 146 times: the 146 leaf voxel
-    #: representations of tier D are 2 990 795 520 device bytes and only 3 distinct
-    #: geometries, so the streams they all pack from are 78 685 440 host bytes -- 38
-    #: times smaller than the buffers they are copied into. One GiB therefore holds a
-    #: whole voxel draw set's streams with more than ten times to spare, and still
-    #: refuses to grow past what a machine has to spare for it.
+    #: The two ceilings bound different things and neither one is a share of the other.
+    #: A representation drawn at 146 instance transforms is now charged to the *device*
+    #: once -- the 146 leaf voxel placements of tier D are 3 distinct geometries, so 3
+    #: buffer sets and 78 685 440 device bytes, not 2 990 795 520 -- while it is charged
+    #: to the host once as well, because the packed streams behind those sets are the
+    #: same 78 685 440 bytes whichever way they are counted. What the host ceiling is for
+    #: is the pack: retire a payload and the next placement re-derives the streams, and on
+    #: tier D that was 3.2 to 3.7 s of CPU per frame. One GiB therefore holds a whole
+    #: voxel draw set's streams with more than ten times to spare, and still refuses to
+    #: grow past what a machine has to spare for it.
     DEFAULT_PAYLOAD_MAX_BYTES = 1 << 30
 
     def __init__(self, device: Any, max_bytes: Optional[int] = None,
@@ -1316,6 +1470,11 @@ class GeometryCache:
             "payload_reuses": 0,
             "payload_stale": 0,
             "payload_evictions": 0,
+            #: Distinct device buffer sets uploaded, and entries that joined a set a
+            #: neighbour had already put on the device. ``uploads`` minus ``sets`` is the
+            #: copy the sharing removed, and it is the number the tier D frame moved on.
+            "sets": 0,
+            "shares": 0,
         }
         self._live_bytes = 0
         self._max_bytes = self._resolve_max_bytes(max_bytes)
@@ -1495,6 +1654,119 @@ class GeometryCache:
         self._evict_payloads()
         return payload
 
+    def _buffer_set_for(self, geo: Any,
+                        payload: GeometryPayload) -> Tuple[SharedBuffers, bool]:
+        """Return the device buffers holding ``payload``; return ``(set, was_uploaded)``.
+
+        An already uploaded payload hands back the same set, which is the entire fix: the
+        second placement of one representation costs one more entry and no bytes on the
+        wire, because the vertex data it wants is the same local space bytes at a
+        different uniform.
+
+        The address guard runs again here and not only in :meth:`_payload_for`. A live set
+        is reachable through a weak reference, so it is live because some entry is drawing
+        it, and that entry came from this payload -- but a payload retired by the host
+        ceiling is re-packed, and a re-pack of a recycled ``id()`` is exactly the case where
+        the bytes on the device belong to a geometry that no longer exists. A set whose
+        owner cannot be confirmed is uploaded again rather than served, the same way the
+        entry and payload lookups fail closed.
+        """
+        reference = payload.buffers
+        if reference is not None:
+            shared = reference()
+            if shared is not None and not shared.destroyed:
+                owner = shared.owner
+                if owner is None or owner() is geo:
+                    return shared, False
+            # Nothing of this geometry is drawing it. Let the payload drop the claim so a
+            # retired set cannot be handed to anybody, and upload the real one below.
+            payload.buffers = None
+        device = self._device
+        block = payload.block
+        indices = payload.indices
+        records = payload.records
+        label = getattr(geo, "representation_index", -1)
+        vertex_buffer = None
+        if block.shape[0]:
+            vertex_buffer = device.create_buffer(
+                label="atree-verts-%s" % label,
+                size=max(4, int(block.nbytes)),
+                usage=wgpu_buffer_usage("VERTEX", "COPY_DST"),
+            )
+            device.queue.write_buffer(vertex_buffer, 0, block.tobytes())
+
+        index_buffer = None
+        if indices.size:
+            index_buffer = device.create_buffer(
+                label="atree-index-%s" % label,
+                size=max(4, int(indices.nbytes)),
+                usage=wgpu_buffer_usage("INDEX", "COPY_DST"),
+            )
+            device.queue.write_buffer(index_buffer, 0, indices.tobytes())
+
+        # COPY_SRC because the compute backend copies these records into the
+        # per texture set block its single dispatch reads.
+        voxel_buffer = None
+        if records is not None:
+            voxel_buffer = device.create_buffer(
+                label="atree-voxels-%s" % label,
+                size=max(16, int(records.nbytes)),
+                usage=wgpu_buffer_usage("STORAGE", "COPY_DST", "COPY_SRC"),
+            )
+            device.queue.write_buffer(voxel_buffer, 0, records.tobytes())
+
+        # Exact allocation sizes, the same expressions used at create_buffer time, so the
+        # budget tracks what the device actually holds and not an estimate.
+        byte_size = 0
+        if vertex_buffer is not None:
+            byte_size += max(4, int(block.nbytes))
+        if index_buffer is not None:
+            byte_size += max(4, int(indices.nbytes))
+        if voxel_buffer is not None and records is not None:
+            byte_size += max(16, int(records.nbytes))
+        shared = SharedBuffers(
+            vertex_buffer, index_buffer, voxel_buffer, byte_size, _owner(geo)
+        )
+        # Weak on purpose: the entries decide whether these buffers exist. See the class.
+        payload.buffers = weakref.ref(shared)
+        self._stats["sets"] += 1
+        self._stats["vertex_bytes"] += int(block.nbytes)
+        self._stats["index_bytes"] += int(indices.nbytes)
+        if records is not None:
+            self._stats["voxel_bytes"] = (
+                self._stats.get("voxel_bytes", 0) + int(records.nbytes)
+            )
+        return shared, True
+
+    def _detach(self, entry: GpuGeometry) -> int:
+        """Retire one cache-resident entry from the sharing; return bytes the budget lost.
+
+        A whole set leaves ``live_bytes`` only when this was the last cache entry drawing
+        it, so a retired neighbour keeps the ceiling counting the memory a live neighbour
+        still occupies. Nothing here destroys anything or touches the entry's buffers: the
+        item list may still be naming them, which is the ruling ``_evict`` documents.
+        """
+        if not entry.in_cache:
+            return 0
+        entry.in_cache = False
+        shared = entry.buffers
+        released = int(entry.byte_size) if shared is None else shared.drop_cache()
+        self._live_bytes -= released
+        return released
+
+    def _retire(self, entry: GpuGeometry) -> int:
+        """Explicitly retire a cache entry: drop its claim, then its reference.
+
+        The only path that reaches ``destroy``, and it reaches it through
+        :meth:`GpuGeometry.release`, which declines unless this entry was the last holder.
+        Releasing one placement of a payload therefore leaves the other 145 draws intact
+        where it used to destroy the bytes they read -- and it still frees the device when
+        the last placement goes, which is what keeps the byte budget real.
+        """
+        released = self._detach(entry)
+        entry.release()
+        return released
+
     def _touch(self, key: Tuple[int, bytes, str]) -> None:
         """Move an existing key to the most recent end of the insertion order."""
         entry = self._entries.pop(key)
@@ -1513,6 +1785,12 @@ class GeometryCache:
         submitted command still references aborts the process inside
         ``wgpuQueueSubmit`` with an uncatchable Rust panic. The entry is reclaimed
         when the last holder lets it go, so an in-flight frame finishes drawing it.
+
+        Sharing did not soften that, it made it load bearing: a retired entry is now
+        one holder of a set other entries are drawing, so ``_detach`` hands back the
+        cache's claim and nothing else. There is no destroy call reachable from this
+        method, and ``test_no_retirement_path_can_destroy_a_shared_buffer`` fails if one
+        is ever added.
         """
         if self._max_bytes is None:
             return 0
@@ -1532,9 +1810,10 @@ class GeometryCache:
             if victim is None:
                 break
             entry = self._entries.pop(victim)
-            self._live_bytes -= entry.byte_size
+            # Charged back through the set, not through the entry: a retired sharer
+            # released no memory, so charging it one would understate what lives here.
             self._stats["evicted"] += 1
-            self._stats["evicted_bytes"] += entry.byte_size
+            self._stats["evicted_bytes"] += self._detach(entry)
             retired += 1
         return retired
 
@@ -1567,6 +1846,12 @@ class GeometryCache:
         (geometry, transform, unit) is the honest shape of the cache. Switching back is
         then a hit rather than a second expansion, which is what the LRU is for.
 
+        The entry is per transform; the buffers are not. ``transform`` reaches the shader
+        as a uniform, so 146 placements of one representation read one
+        :class:`SharedBuffers`, which :meth:`_buffer_set_for` finds through the payload's
+        weak reference and reference counts. The budget charges the set once, and
+        :meth:`GpuGeometry.release` destroys it only when the last entry naming it goes.
+
         ``has_vertex_colors`` is the asset header's answer for the colour field of a mesh
         representation, which format 5 stores whether or not the asset has colours. Left at
         ``None`` the cache's own answer serves, and when that is ``None`` too the column's
@@ -1598,7 +1883,7 @@ class GeometryCache:
             # mid frame.  An entry nothing else holds is freed by the garbage collector
             # through the same path eviction relies on.
             self._entries.pop(key, None)
-            self._live_bytes -= hit.byte_size
+            self._detach(hit)
             self._stats["stale"] += 1
             hit = None
         if hit is not None:
@@ -1610,71 +1895,31 @@ class GeometryCache:
             self._has_vertex_colors if has_vertex_colors is None else has_vertex_colors
         )
         payload = self._payload_for(geo, key[2], colors_declared)
-        block = payload.block
-        indices = payload.indices
         meta = payload.meta
-        device = self._device
-        vertex_buffer = None
-        if block.shape[0]:
-            vertex_buffer = device.create_buffer(
-                label="atree-verts-%s" % getattr(geo, "representation_index", -1),
-                size=max(4, int(block.nbytes)),
-                usage=wgpu_buffer_usage("VERTEX", "COPY_DST"),
-            )
-            device.queue.write_buffer(vertex_buffer, 0, block.tobytes())
-
-        index_buffer = None
-        if indices.size:
-            index_buffer = device.create_buffer(
-                label="atree-index-%s" % getattr(geo, "representation_index", -1),
-                size=max(4, int(indices.nbytes)),
-                usage=wgpu_buffer_usage("INDEX", "COPY_DST"),
-            )
-            device.queue.write_buffer(index_buffer, 0, indices.tobytes())
-
+        # One payload, one buffer set. The second placement of a representation lands here
+        # with the same three device buffers the first one uploaded, which is the whole
+        # performance claim of this method.
+        shared, uploaded_set = self._buffer_set_for(geo, payload)
         notes = list(meta["notes"])
-        voxel_buffer = None
         voxel_count = payload.voxel_count
         voxel_size = payload.voxel_size
         box_bounds = payload.box_bounds
-        if payload.records is not None:
-            records = payload.records
-            voxel_buffer = device.create_buffer(
-                label="atree-voxels-%s" % getattr(geo, "representation_index", -1),
-                size=max(16, int(records.nbytes)),
-                # COPY_SRC because the compute backend copies these records into the
-                # per texture set block its single dispatch reads.
-                usage=wgpu_buffer_usage("STORAGE", "COPY_DST", "COPY_SRC"),
-            )
-            device.queue.write_buffer(voxel_buffer, 0, records.tobytes())
-            self._stats["voxel_bytes"] = (
-                self._stats.get("voxel_bytes", 0) + int(records.nbytes)
-            )
         # A geometry whose material split cannot be derived raises here. It is not
         # degraded to material 0: that would paint a whole representation in one colour and
         # the caller would never hear about it.
         ranges = payload.ranges
 
         bounds = np.asarray(getattr(geo, "bounds", np.zeros((2, 3), np.float32)), np.float32)
-        # Exact allocation sizes, the same expressions used at create_buffer time,
-        # so the budget tracks what the device actually holds and not an estimate.
-        byte_size = 0
-        if vertex_buffer is not None:
-            byte_size += max(4, int(block.nbytes))
-        if index_buffer is not None:
-            byte_size += max(4, int(indices.nbytes))
-        if voxel_buffer is not None and payload.records is not None:
-            byte_size += max(16, int(payload.records.nbytes))
         entry = GpuGeometry(
             representation_index=int(getattr(geo, "representation_index", -1)),
             kind=str(getattr(geo, "kind", "mesh")),
             space=normalize_draw_space(
                 getattr(geo, "space", DRAW_SPACE_LOCAL)),
             lod_error=float(getattr(geo, "lod_error", 0.0) or 0.0),
-            vertex_count=int(block.shape[0]),
-            index_count=int(indices.size),
-            vertex_buffer=vertex_buffer,
-            index_buffer=index_buffer,
+            vertex_count=int(payload.block.shape[0]),
+            index_count=int(payload.indices.size),
+            vertex_buffer=shared.vertex_buffer,
+            index_buffer=shared.index_buffer,
             ranges=ranges,
             has_tangent=bool(meta["has_tangent"]),
             has_color=bool(meta["has_color"]),
@@ -1682,24 +1927,38 @@ class GeometryCache:
             transform=matrix,
             notes=notes,
             owner=_owner(geo),
-            voxel_buffer=voxel_buffer,
+            voxel_buffer=shared.voxel_buffer,
             voxel_count=voxel_count,
             voxel_size=voxel_size,
             unit=key[2],
             box_bounds=box_bounds,
             voxel_ndf=1 if int(getattr(geo, "voxel_ndf", 0) or 0) else 0,
-            byte_size=byte_size,
+            byte_size=shared.byte_size,
+            buffers=shared,
         )
+        entry.in_cache = True
         self._entries[key] = entry
-        self._live_bytes += byte_size
+        # Charged through the set, not through the entry: 145 of these 146 placements add
+        # nothing to the device, and the budget says so.
+        self._live_bytes += shared.add_holder(True)
         self._stats["uploads"] += 1
-        self._stats["vertex_bytes"] += int(block.nbytes)
-        self._stats["index_bytes"] += int(indices.nbytes)
+        if not uploaded_set:
+            # This entry added a draw, not a buffer set. The pair with ``sets`` is what
+            # shows the sharing working: tier D's 146 leaves are 3 sets and 143 shares.
+            self._stats["shares"] += 1
         self._evict(protect_newest=True)
         return entry
 
     def release(self, geo: Any, transform: Optional[np.ndarray] = None) -> None:
-        """Drop one cache entry and destroy its buffers."""
+        """Retire cache entries and free their buffers once nothing draws them.
+
+        With one transform this retires that placement: the shared buffers stay alive for
+        every other placement of the same payload, and the device is reached only when this
+        was the last holder. With no transform it retires the whole geometry -- every
+        placement plus the packed streams behind them -- so the last one does destroy, which
+        is what the caller means by asking. Both halves are pinned by
+        ``test_an_explicit_release_still_destroys``.
+        """
         if transform is None:
             wanted = None
             matrix = None
@@ -1720,8 +1979,7 @@ class GeometryCache:
         for key in keys:
             entry = self._entries.pop(key, None)
             if entry is not None:
-                self._live_bytes -= entry.byte_size
-                entry.release()
+                self._retire(entry)
         if matrix is None:
             # No transform named means this geometry is being retired rather than one
             # of its placements, and a retired geometry has no stream worth remembering.
@@ -1730,9 +1988,13 @@ class GeometryCache:
             self._forget_payloads(id(geo))
 
     def clear(self) -> None:
-        """Destroy every cached buffer. The cache stays usable afterwards."""
-        for entry in self._entries.values():
-            entry.release()
+        """Destroy every cached buffer. The cache stays usable afterwards.
+
+        Entries go through :meth:`_retire`, so a set shared by 146 placements is destroyed
+        once, by the last one, and not 146 times.
+        """
+        for entry in list(self._entries.values()):
+            self._retire(entry)
         self._entries.clear()
         self._live_bytes = 0
         self._payloads.clear()

@@ -30,12 +30,15 @@ has to be added to that list on purpose; ``debug.wgsl`` joined it with the overl
 
 from __future__ import annotations
 
+import ast
 import hashlib
+import inspect
 import math
 import os
 import re
 import statistics
 import sys
+import textwrap
 import time
 import unittest
 
@@ -58,6 +61,7 @@ from atreeviewer.render.geometry import (  # noqa: E402
     FLAG_NORMAL_MAP,
     FLAG_TWO_SIDED,
     GeometryCache,
+    GpuGeometry,
     MATERIAL_ALPHA_CLIP_INDEX,
     MATERIAL_DEFAULTS,
     MATERIAL_FLAGS_INDEX,
@@ -70,6 +74,7 @@ from atreeviewer.render.geometry import (  # noqa: E402
     MODEL_STANDARD,
     MODEL_TRUNK,
     RenderItem,
+    SharedBuffers,
     build_vertex_block,
     pack_material,
     vertex_attributes,
@@ -333,6 +338,27 @@ def _runnable(case):
     return _STATE.get("skip") is None
 
 
+def _call_names(func):
+    """Every callable name ``func``'s own body reaches, read off its syntax tree.
+
+    The retirement cases ask what a method can touch without running it. An ``ast`` walk
+    sees calls only, so a method whose *prose* documents ``destroy()`` -- which several of
+    them do, precisely to forbid it -- cannot fool the check, and a method that really calls
+    it cannot hide behind a comment either.
+    """
+    tree = ast.parse(textwrap.dedent(inspect.getsource(func)))
+    names = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        target = node.func
+        if isinstance(target, ast.Attribute):
+            names.append(target.attr)
+        elif isinstance(target, ast.Name):
+            names.append(target.id)
+    return names
+
+
 def _retire_key(cache, key):
     """Drop whatever entry already owns ``key``, so a collision test starts clean.
 
@@ -348,8 +374,12 @@ def _retire_key(cache, key):
     entry = cache._entries.pop(key, None)
     if entry is None:
         return False
-    cache._live_bytes -= entry.byte_size
+    # The cache's own handback rather than a hand-rolled subtraction: the entry may share
+    # its buffer set with a resident neighbour, and only the set knows what leaving costs.
+    cache._detach(entry)
     cache._stats["stale"] += 1
+    # Explicit teardown, as before: the fixture is being thrown away, and nothing outside
+    # this helper holds the entry. It reaches the device only when this was the last holder.
     entry.release()
     return True
 
@@ -2096,11 +2126,20 @@ class RenderChannelTest(unittest.TestCase):
         after = renderer.geometry_cache.stats()
         self.assertEqual(after["uploads"], uploads + 1)
         self.assertEqual(after["entries"], entries + 1)
-        expect_bytes = int(_STATE["cube"].positions.shape[0]) * VERTEX_STRIDE
+        # The moved placement is a second draw over bytes the device already holds, because
+        # the transform is a per draw uniform rather than baked geometry. So it writes
+        # nothing and allocates nothing: that is the entire performance claim, and the entry
+        # count above is what stays independent of it.
+        self.assertIs(other.vertex_buffer, again.vertex_buffer)
+        self.assertIs(other.index_buffer, again.index_buffer)
+        self.assertEqual(other.byte_size, again.byte_size)
         self.assertEqual(
-            after["vertex_bytes"] - stats["vertex_bytes"], expect_bytes,
-            "vertex_bytes must account for the packed stride, not the raw xyz",
+            after["vertex_bytes"], stats["vertex_bytes"],
+            "a placement that reused a buffer set uploaded it again",
         )
+        self.assertEqual(after["sets"], stats["sets"], "a placement made a second buffer set")
+        self.assertEqual(after["shares"], stats["shares"] + 1,
+                         "a placement that joined a set was not counted as a share")
         # release(geo) without a transform drops every entry for that geometry,
         # so both cube entries go and the live entry count falls below the start.
         renderer.geometry_cache.release(_STATE["cube"])
@@ -2121,6 +2160,23 @@ class RenderChannelTest(unittest.TestCase):
             int(np.count_nonzero(drawn[..., 3] > 0)), 2000,
             "the restored cube item does not draw after re-upload",
         )
+
+        # The packed-stride claim belongs to an upload that really allocates, so it runs
+        # last and on a representation this cache has never seen. Two reasons: the entry
+        # and upload arithmetic above then describes the cube alone, and a failure here
+        # cannot leave _STATE["cube_item"] naming buffers this case had already destroyed.
+        fresh_geo = _fake.cube_geometry(representation_index=39, half=0.35)
+        mark = renderer.geometry_cache.stats()
+        renderer.geometry_cache.upload(fresh_geo, ident)
+        grown = renderer.geometry_cache.stats()
+        expect_bytes = int(fresh_geo.positions.shape[0]) * VERTEX_STRIDE
+        self.assertEqual(
+            grown["vertex_bytes"] - mark["vertex_bytes"], expect_bytes,
+            "vertex_bytes must account for the packed stride, not the raw xyz",
+        )
+        self.assertEqual(grown["sets"] - mark["sets"], 1,
+                         "a representation nobody had drawn made no buffer set")
+        renderer.geometry_cache.release(fresh_geo)
 
     def test_geometry_cache_detects_a_recycled_id(self):
         """A reused address must not inherit another geometry's buffers.
@@ -3111,6 +3167,20 @@ class GeometryCacheBudgetTest(unittest.TestCase):
     ``wgpuDeviceCreateBuffer`` with ``GPUValidationError: Not enough memory left``. No
     budget means no ceiling.
 
+    What those bytes count changed with shared buffer sets, and the change is the point
+    rather than a side effect: the ceiling now bounds the ``device``, one charge per buffer
+    set, where it used to bound the entry map, one charge per placement. The audit's 23 GiB
+    was 2367 placements of a far smaller number of representations, and a placement's vertex
+    buffer holds local positions, so nearly all of it was the same payload copied per
+    instance. Tier D is the exact case: 146 leaf placements over 3 representations charged
+    2 990 795 520 device bytes and now charge 78 685 440, so one 1 GiB ceiling holds the
+    whole draw set instead of emptying itself on every frame. ``live_bytes`` therefore no
+    longer tracks how many entries are resident -- ``controller`` reports the entry count
+    beside it, and ``stats`` gained ``sets`` and ``shares`` to make the difference visible.
+    Every budget case below is written against distinct representations where the point is
+    order or arithmetic, and against placements of one representation where the point is that
+    they cost nothing extra.
+
     The bound is in bytes rather than entries because the two kinds of representation do
     not cost the same order of magnitude: the largest voxel representation of tier A holds
     221 829 voxels, and a voxel is a box of :data:`VERTS_PER_VOXEL` vertices at
@@ -3127,7 +3197,15 @@ class GeometryCacheBudgetTest(unittest.TestCase):
             self.skipTest(_STATE.get("skip", "no device"))
 
     def _unit(self, geo):
-        """Bytes one mesh entry for ``geo`` costs, measured from a real upload."""
+        """Device bytes one mesh buffer SET for ``geo`` costs, from a real upload.
+
+        Every budget assertion in this class divides by the returned number, so the helper
+        has to prove what that number is: the whole of one set -- both buffers this entry
+        draws with, at the exact allocated sizes -- and the cost of the ``geo`` payload
+        rather than of an entry. The second half is what sharing changed: a placement is
+        still an entry and is no longer a pair of buffers, so ``N`` placements of one
+        representation make one set, and the budget charges ``unit`` once for all of them.
+        """
         self.assertEqual(geo.kind, "mesh", "the formula below is the mesh one")
         device = _StubDevice()
         cache = GeometryCache(device, max_bytes=-1)
@@ -3138,11 +3216,24 @@ class GeometryCacheBudgetTest(unittest.TestCase):
             geo.positions.shape[0] * VERTEX_STRIDE + geo.indices.size * 4,
             "byte_size is not the sum of the buffers the entry created",
         )
-        self.assertEqual(len(device.buffers), 2)
+        self.assertEqual(len(device.buffers), 2, "one upload did not make exactly 2 buffers")
         self.assertEqual(cache.stats()["evicted"], 0)
+        self.assertEqual(cache.stats()["sets"], 1)
+        self.assertEqual(cache.live_bytes, unit)
+        # The sharing half: another placement of the same representation is another draw,
+        # not another allocation.
+        second = cache.upload(geo, self._shift(9))
+        self.assertIs(second.vertex_buffer, entry.vertex_buffer)
+        self.assertEqual(second.byte_size, unit)
+        self.assertEqual(len(device.buffers), 2, "a placement uploaded the payload again")
+        self.assertEqual(cache.live_bytes, unit, "a placement charged a second set")
+        self.assertEqual(cache.stats()["shares"], 1)
         cache.clear()
         self.assertEqual(cache.live_bytes, 0)
+        self.assertEqual(len(cache), 0)
+        # Both placements went, so the set went with the last one -- once, not twice.
         self.assertEqual(device.destroyed_count(), 2, "clear must still destroy")
+        self.assertEqual(len(device.buffers), 2, "clear destroyed more than one set")
         return unit
 
     def _shift(self, distance):
@@ -3151,15 +3242,32 @@ class GeometryCacheBudgetTest(unittest.TestCase):
         return matrix
 
     def test_the_budget_bounds_entries_and_live_bytes(self):
-        geo = _STATE["cube"]
-        unit = self._unit(geo)
+        """A ceiling on device bytes, measured per set, and two consequences of it.
+
+        Half one is the audit's arithmetic on distinct representations, which is what a
+        sweep of a tree is: 7 representations are 7 sets, a budget of 3 holds 3, retires 4,
+        and hands back every byte it retired. Half two is what sharing did to that
+        arithmetic and it is a real semantic change, not a mechanical one: 7 PLACEMENTS of
+        one representation are 1 set, so the same budget holds all 7 entries, retires
+        nothing, and the number that used to bound the entry map now bounds the device.
+        Both halves are asserted here because either one alone can be broken while the
+        other stays green: charge per entry and tier D evicts itself every frame, charge per
+        set without the ceiling and the device fills up behind a short entry map.
+        """
+        unit = self._unit(_STATE["cube"])
+        # --- distinct representations: the ceiling still bites exactly as audited.
+        geo = _fake.cube_geometry
+        geos = [geo(representation_index=700 + step, half=0.4) for step in range(8)]
         device = _StubDevice()
         cache = GeometryCache(device, max_bytes=unit * 3)
         self.assertEqual(cache.max_bytes, unit * 3)
         entries = {}
         for step in range(7):
-            entries[step] = cache.upload(geo, self._shift(step))
-            self.assertLessEqual(cache.live_bytes, unit * 3)
+            entries[step] = cache.upload(geos[step], self._shift(step))
+            self.assertLessEqual(
+                cache.live_bytes, unit * 3,
+                "the budget let %d sets through" % (step + 1),
+            )
         self.assertEqual(len(cache), 3, "the cache kept more than the budget allows")
         self.assertEqual(cache.live_bytes, unit * 3)
         stats = cache.stats()
@@ -3169,49 +3277,141 @@ class GeometryCacheBudgetTest(unittest.TestCase):
         self.assertEqual(stats["live_bytes"], unit * 3)
         self.assertEqual(stats["entries"], 3)
         self.assertEqual(stats["max_bytes"], unit * 3)
+        self.assertEqual(stats["sets"], 7, "7 representations did not make 7 buffer sets")
+        self.assertEqual(stats["shares"], 0, "distinct geometries joined one another's set")
+        # One set is two device allocations, so the allocation count is the sharing proof.
+        self.assertEqual(len(device.buffers), 14, "7 uploads did not make 7 sets")
         # The three most recent transforms are the ones that survived.
         for step in (4, 5, 6):
-            self.assertIn(cache.key_for(geo, self._shift(step)), cache._entries)
+            self.assertIn(cache.key_for(geos[step], self._shift(step)), cache._entries)
         for step in (0, 1, 2, 3):
-            self.assertNotIn(cache.key_for(geo, self._shift(step)), cache._entries)
-        # Re-uploading a retired transform is a fresh upload, not a dead hit.
-        reborn = cache.upload(geo, self._shift(0))
+            self.assertNotIn(cache.key_for(geos[step], self._shift(step)), cache._entries)
+        # Re-uploading a retired transform whose holder let go is a fresh upload, not a
+        # dead hit. ``entries[0]`` is still referenced here, which is the interesting case:
+        # the retired entry kept the buffers alive, so the new placement joins that set
+        # instead of allocating a third copy of bytes nobody freed.
+        reborn = cache.upload(geos[0], self._shift(0))
         self.assertIsNot(reborn, entries[0])
         self.assertIsNotNone(reborn.vertex_buffer)
-        # Retiring created no destroy call at all: 12 buffers made for 12 entries
-        # (7 uploads plus the probe), none destroyed by eviction.
+        self.assertIs(reborn.vertex_buffer, entries[0].vertex_buffer)
+        self.assertEqual(len(device.buffers), 14, "a re-upload of live bytes allocated more")
+        self.assertEqual(cache.live_bytes, unit * 3)
+        self.assertEqual(cache.stats()["entries"], 3)
+        # The eighth representation is only reached to show the ceiling is not a one-off.
+        cache.upload(geos[7], self._shift(7))
+        self.assertEqual(len(cache), 3)
+        self.assertLessEqual(cache.live_bytes, unit * 3)
+        # Retiring created no destroy call at all: 14 buffers made for 7 sets, none
+        # destroyed by eviction, because an evicted entry may still be in a live item list.
         self.assertEqual(device.destroyed_count(), 0)
 
-    def test_a_hit_moves_the_entry_to_the_recent_end(self):
-        """Reuse counts as recency, or LRU evicts what the UI keeps showing."""
+    def test_placements_of_one_payload_cost_one_set(self):
+        """The new half of the budget's meaning, stated on its own.
+
+        Tier D's shape: 146 leaves, 3 representations. Under the old per entry charge a
+        budget of 3 units held 3 placements and evicted the other 143 every frame, which is
+        the loop that made the voxel LOD0 frame re-upload 2 990 795 520 bytes per redraw.
+        Under the per set charge all of them fit, and the ceiling still stops the fourth
+        representation.
+        """
         geo = _STATE["cube"]
         unit = self._unit(geo)
         device = _StubDevice()
         cache = GeometryCache(device, max_bytes=unit * 3)
+        rows = [cache.upload(geo, self._shift(step)) for step in range(7)]
+        stats = cache.stats()
+        self.assertEqual(stats["uploads"], 7, "a placement was served as a hit")
+        self.assertEqual(stats["hits"], 0)
+        self.assertEqual(stats["sets"], 1, "7 placements of one payload made sets again")
+        self.assertEqual(stats["shares"], 6)
+        self.assertEqual(stats["evicted"], 0, "the budget evicted a placement that costs 0")
+        self.assertEqual(stats["evicted_bytes"], 0)
+        self.assertEqual(len(cache), 7)
+        self.assertEqual(cache.live_bytes, unit)
+        self.assertEqual(len(device.buffers), 2, "a placement allocated buffers")
+        self.assertEqual(device.destroyed_count(), 0)
+        # All 7 draw through one trio, which is what makes the frame not re-read the tree.
+        self.assertEqual(
+            len({id(row.vertex_buffer) for row in rows}), 1,
+            "placements of one payload did not share one vertex buffer",
+        )
+        self.assertEqual({row.byte_size for row in rows}, {unit})
+        # And the ceiling is still a ceiling: a fourth representation does not fit.
+        other = _fake.cube_geometry(representation_index=760, half=0.45)
+        cache.upload(other, self._shift(0))
+        self.assertEqual(cache.stats()["sets"], 2)
+        self.assertEqual(cache.live_bytes, unit * 2)
+        self.assertLessEqual(cache.live_bytes, cache.max_bytes)
+        # The retired placements still draw, and only the caller's release reaches the
+        # device -- then once per set, at the last holder.
+        cache.clear()
+        self.assertEqual(cache.live_bytes, 0)
+        self.assertEqual(len(cache), 0)
+        self.assertEqual(device.destroyed_count(), 4, "clear destroyed a set per placement")
+
+    def test_a_hit_moves_the_entry_to_the_recent_end(self):
+        """Reuse counts as recency, or LRU evicts what the UI keeps showing.
+
+        Driven with distinct representations on purpose. Sharers of one payload are charged
+        nothing, so they can never be the byte budget's victim, and an order test written
+        with placements would pass while proving nothing about which entry retires next.
+        """
+        unit = self._unit(_STATE["cube"])
+        device = _StubDevice()
+        cache = GeometryCache(device, max_bytes=unit * 3)
+        geos = [
+            _fake.cube_geometry(representation_index=770 + step, half=0.4)
+            for step in range(4)
+        ]
+        ident = np.eye(4, dtype=np.float32)
         for step in (0, 1, 2):
-            cache.upload(geo, self._shift(step))
+            cache.upload(geos[step], self._shift(step))
         self.assertEqual(
             [key[1] for key in cache._entries],
             [self._shift(step).tobytes() for step in (0, 1, 2)],
         )
-        oldest = cache._entries[cache.key_for(geo, self._shift(0))]
-        hit = cache.upload(geo, self._shift(0))
+        self.assertEqual(len(device.buffers), 6, "3 representations made other than 3 sets")
+        oldest = cache._entries[cache.key_for(geos[0], ident)]
+        hit = cache.upload(geos[0], ident)
         self.assertIs(hit, oldest, "a hit allocated a new entry")
         self.assertEqual(len(device.buffers), 6, "a hit allocated buffers")
         stats = cache.stats()
         self.assertEqual(stats["hits"], 1)
         self.assertEqual(stats["uploads"], 3, "a hit must not allocate again")
+        self.assertEqual(stats["sets"], 3, "a hit allocated a buffer set")
         self.assertEqual(
             [key[1] for key in cache._entries],
             [self._shift(step).tobytes() for step in (1, 2, 0)],
             "the hit did not become the most recent entry",
         )
-        cache.upload(geo, self._shift(3))
-        self.assertIn(cache.key_for(geo, self._shift(0)), cache._entries)
-        self.assertNotIn(cache.key_for(geo, self._shift(1)), cache._entries)
+        # The fourth representation does not fit, and the entry the UI just refreshed has
+        # to be the last thing to go.
+        cache.upload(geos[3], self._shift(3))
+        self.assertIn(cache.key_for(geos[0], ident), cache._entries)
+        self.assertNotIn(cache.key_for(geos[1], ident), cache._entries)
 
     def test_an_explicit_release_still_destroys(self):
-        """Only the caller's release/clear may destroy, and both account for it."""
+        """Only the caller's release/clear may destroy, and both account for it.
+
+        Rewritten for shared buffer sets, keeping both halves the old case had, because a
+        reference count fails in two opposite directions and each one is a product defect:
+
+        * release the FIRST holder of a set and destroy anyway -- every other placement of
+          that representation is then drawing a destroyed buffer, which is the uncatchable
+          ``wgpuQueueSubmit`` panic rather than an exception. The old form of this test
+          asserted exactly that half wrongly, because without sharing no neighbour could
+          exist; the assertion at ``release destroyed a neighbour`` survives here as
+          ``neighbour kept drawing``, and it still fails a count that ignores holders.
+        * release the LAST holder and destroy nothing -- then the byte budget hands the
+          device back to nothing and the cache cannot bound memory at all. The old form's
+          ``destroyed`` assertion survives here as ``last release destroyed``, one step
+          later, and it still fails a count that never reaches zero.
+
+        The accounting moved with it: releasing one of two placements used to drop
+        ``live_bytes`` by one set because it really did free one; now it drops nothing,
+        because the neighbour still occupies the bytes, and the set leaves the account only
+        when the last cache-resident holder goes.
+        """
         geo = _STATE["cube"]
         unit = self._unit(geo)
         device = _StubDevice()
@@ -3220,17 +3420,42 @@ class GeometryCacheBudgetTest(unittest.TestCase):
         entry = cache.upload(geo, ident)
         other = cache.upload(geo, self._shift(1))
         buffers = [entry.vertex_buffer, entry.index_buffer]
-        self.assertEqual(cache.live_bytes, unit * 2)
+        self.assertIs(other.vertex_buffer, entry.vertex_buffer)
+        self.assertEqual(cache.live_bytes, unit, "two placements of one payload charged twice")
+        self.assertEqual(len(device.buffers), 2, "a placement uploaded the payload again")
         cache.release(geo, ident)
-        self.assertEqual(cache.live_bytes, unit, "release did not account for the entry")
         self.assertEqual(len(cache), 1)
         self.assertIsNone(entry.vertex_buffer, "release left the buffers attached")
-        self.assertTrue(all(buffer.destroyed for buffer in buffers))
-        self.assertFalse(other.vertex_buffer.destroyed, "release destroyed a neighbour")
-        # A released entry is re-created on the next upload, not resurrected.
+        self.assertIsNone(entry.buffers, "release left the shared set attached")
+        # Half one: the neighbour is untouched, in the account and on the device.
+        self.assertEqual(
+            cache.live_bytes, unit,
+            "release debited bytes the neighbour placement still occupies",
+        )
+        self.assertFalse(
+            any(buffer.destroyed for buffer in buffers),
+            "release destroyed a neighbour",
+        )
+        self.assertIsNotNone(other.vertex_buffer, "release cleared a neighbour")
+        self.assertEqual(other.buffers.holders, 1, "release did not hand back its count")
+        self.assertEqual(other.buffers.cached, 1, "release did not leave the cache claim")
+        # Half two: the last holder really does destroy, and really does leave the account.
+        cache.release(geo, self._shift(1))
+        self.assertEqual(cache.live_bytes, 0, "the last release kept the bytes charged")
+        self.assertEqual(len(cache), 0)
+        self.assertTrue(
+            all(buffer.destroyed for buffer in buffers),
+            "releasing the last holder left the buffers on the device",
+        )
+        self.assertEqual(device.destroyed_count(), 2, "one set did not go as one set")
+        # A released placement is re-created on the next upload -- as new buffers, because
+        # nothing of this geometry is drawing the old ones any more.
         fresh = cache.upload(geo, ident)
         self.assertIsNot(fresh, entry)
+        self.assertIsNotNone(fresh.vertex_buffer)
         self.assertFalse(fresh.vertex_buffer.destroyed)
+        self.assertNotIn(fresh.vertex_buffer, buffers)
+        self.assertEqual(cache.live_bytes, unit)
         cache.clear()
         self.assertEqual(cache.live_bytes, 0)
         self.assertEqual(len(cache), 0)
@@ -3279,10 +3504,19 @@ class GeometryCacheBudgetTest(unittest.TestCase):
         ident = np.eye(4, dtype=np.float32)
         kept = cache.upload(geo, ident)
         buffer = kept.vertex_buffer
+        # Distinct representations do the pressuring. Placements of ``geo`` would share its
+        # one set and could never push it past the ceiling -- see the count that cannot
+        # destroy in ``test_no_retirement_path_can_destroy_a_shared_buffer`` -- so the
+        # budget has to be filled with bytes that really are extra.
         for step in range(1, 6):
-            cache.upload(geo, self._shift(step))
+            cache.upload(
+                _fake.cube_geometry(representation_index=790 + step, half=0.4),
+                self._shift(step),
+            )
         self.assertNotIn(cache.key_for(geo, ident), cache._entries)
         self.assertEqual(cache.stats()["evicted"], 3)
+        self.assertEqual(cache.stats()["sets"], 6)
+        self.assertEqual(cache.live_bytes, unit * 3)
         self.assertIs(kept.vertex_buffer, buffer, "eviction replaced the buffer")
         self.assertIsNotNone(kept.vertex_buffer, "eviction dropped the vertex buffer")
         self.assertIsNotNone(kept.index_buffer, "eviction dropped the index buffer")
@@ -3297,6 +3531,101 @@ class GeometryCacheBudgetTest(unittest.TestCase):
             int(np.count_nonzero(pixels[..., 3] > 0)), 2000,
             "a retired cache entry stopped drawing",
         )
+
+    def test_no_retirement_path_can_destroy_a_shared_buffer(self):
+        """Not one cache-side retirement reaches the device, count or no count.
+
+        The hazard is measured, not theoretical: ``destroy()`` on a buffer a submitted
+        command still references aborts the process inside ``wgpuQueueSubmit`` with a Rust
+        panic no Python handler catches, and phase 7 saw the shape of it on this product --
+        three renderers over one device, 144 of 291 draws losing their buffers mid frame.
+
+        Sharing did not remove that hazard, it moved callers in front of it. An evicted
+        placement now very often has neighbours drawing the same set, and the neighbour's
+        frame is exactly the submitted submission that must not be reading a destroyed
+        buffer. So two rulings have to hold at once, and this case pins both:
+
+        * retiring any number of placements frees no device memory and destroys nothing,
+          whatever ``holders`` says, because a retired entry may still be in a live item list
+          and its neighbours certainly are;
+        * the count still survives the retirement, so the eventual explicit release does
+          destroy -- once per set, at the last holder. A count that double-decrements on
+          eviction would destroy at the first release, which is the panic again.
+
+        Runs a real budget sweep on a device stub that counts destroys; the source level
+        tripwire for the same ruling is ``test_the_retirement_paths_have_no_destroy_call``,
+        because a behavioural test can only cover the orderings someone thought of.
+        """
+        unit = self._unit(_STATE["cube"])
+        geo = _STATE["cube"]
+        device = _StubDevice()
+        cache = GeometryCache(device, max_bytes=unit)
+        ident = np.eye(4, dtype=np.float32)
+        first = cache.upload(geo, ident)
+        second = cache.upload(geo, self._shift(1))
+        self.assertIs(second.vertex_buffer, first.vertex_buffer)
+        self.assertEqual(first.buffers.holders, 2)
+        self.assertEqual(first.buffers.cached, 2)
+        # A second representation is a second set, and a one set budget cannot hold both.
+        other = _fake.cube_geometry(representation_index=801, half=0.4)
+        resident = cache.upload(other, ident)
+        stats = cache.stats()
+        self.assertEqual(stats["evicted"], 2, "the budget retired neither sharer")
+        self.assertEqual(stats["evicted_bytes"], unit, "retiring neighbours freed a set")
+        self.assertEqual(cache.live_bytes, unit)
+        self.assertEqual(len(cache), 1)
+        self.assertEqual(device.destroyed_count(), 0, "eviction destroyed a shared buffer")
+        for row in (first, second):
+            self.assertIsNotNone(row.vertex_buffer, "eviction cleared a retired entry")
+            self.assertIsNotNone(row.index_buffer, "eviction cleared a retired index buffer")
+            self.assertIs(row.vertex_buffer, first.vertex_buffer)
+        # The count is untouched by retirement, so the two holders are still both claimed.
+        self.assertEqual(first.buffers.holders, 2, "eviction handed back a holder count")
+        self.assertEqual(first.buffers.cached, 0, "the retired set is still charged")
+        self.assertEqual(second.buffers.holders, 2)
+        # And now the explicit release runs at a moment the caller controls: first of the
+        # two destroys nothing, the second is the last holder and goes.
+        first.release()
+        self.assertEqual(device.destroyed_count(), 0, "the first holder destroyed the set")
+        second.release()
+        self.assertEqual(device.destroyed_count(), 2, "the last holder did not destroy the set")
+        self.assertTrue(all(buffer.destroyed for buffer in device.buffers[:2]))
+        self.assertIsNotNone(resident.vertex_buffer, "a neighbour release reached other bytes")
+        cache.clear()
+        self.assertEqual(cache.live_bytes, 0)
+
+    def test_the_retirement_paths_have_no_destroy_call(self):
+        """Structural half of the same ruling: the code cannot reach ``destroy`` either.
+
+        ``test_no_retirement_path_can_destroy_a_shared_buffer`` covers the orderings anyone
+        has thought to run. This one is the tripwire for the next person: eviction, detach,
+        payload retirement and the stale hit path are the cache freeing its claim, and a
+        ``destroy`` call added to any of them turns a budget sweep into a submitted frame
+        reading a destroyed buffer. Only ``_retire`` -- reached from the caller's ``release``
+        and ``clear`` -- may destroy, and only through ``GpuGeometry.release``, which declines
+        unless the holder count says this was the last one.
+        """
+        quiet = (
+            "_evict", "_detach", "upload", "release", "clear", "_forget_payloads",
+            "_evict_payloads", "_drop_payload", "_touch", "_buffer_set_for",
+        )
+        for name in quiet:
+            calls = _call_names(getattr(GeometryCache, name))
+            self.assertNotIn(
+                "destroy", calls,
+                "GeometryCache.%s calls destroy(); eviction may now abort a submit" % name,
+            )
+        # The counters themselves must not decide to destroy either -- the caller does.
+        for name in ("add_holder", "drop_cache", "drop_holder"):
+            self.assertNotIn("destroy", _call_names(getattr(SharedBuffers, name)))
+        # ``_retire`` is the one route, and it walks it through the entry's own release.
+        retired = _call_names(GeometryCache._retire)
+        self.assertIn("release", retired, "_retire stopped asking the entry to let go")
+        self.assertNotIn("destroy", retired, "_retire destroys behind the entry's back")
+        # ``GpuGeometry.release`` may destroy, but only past the holder count.
+        body = _call_names(GpuGeometry.release)
+        self.assertIn("destroy", body, "release stopped destroying, so the budget leaks")
+        self.assertIn("drop_holder", body, "release destroys without asking the count")
 
     def test_an_oversized_entry_survives_long_enough_to_draw(self):
         """A geometry larger than the whole budget is still shown, once."""
@@ -3320,10 +3649,17 @@ class GeometryCacheBudgetTest(unittest.TestCase):
             int(np.count_nonzero(pixels[..., 3] > 0)), 2000,
             "the oversized entry could not be drawn",
         )
-        # Two entries of it cannot both fit, so the older one retires on re-upload.
+        # The set alone is over the ceiling, so the older placement is retired on
+        # re-upload -- ``protect_newest`` saves only the entry the caller just asked for.
+        # What it hands back is nothing: the surviving placement still occupies every byte,
+        # which is the accounting sharing introduced and the reason a retired entry must
+        # never be counted as freed memory it does not hold any more.
         cache.upload(geo, self._shift(1))
         self.assertEqual(len(cache), 1)
         self.assertEqual(cache.stats()["evicted"], 1)
+        self.assertEqual(cache.stats()["evicted_bytes"], 0, "a retired sharer freed a set")
+        self.assertEqual(cache.stats()["sets"], 1, "the second placement uploaded it again")
+        self.assertEqual(cache.live_bytes, unit)
 
 
 class _TranscriptBuffer:
@@ -3392,9 +3728,12 @@ class GeometryPayloadMemoTest(unittest.TestCase):
     objects were still alive holding the whole 2 990 795 520 bytes, because the renderer's
     item list and the controller's push memo both still reference them.
 
-    The budget is kept exactly as the audit wrote it -- a retired entry comes back as a
-    fresh entry with fresh buffers, which is what ``test_the_budget_bounds_entries_and_live_bytes``
-    pins -- and only the *packing* is remembered, because what the packing reads is the
+    The budget is kept as the audit wrote it, with one amendment that sharing makes honest:
+    an entry that comes back has to have buffers to draw with, and it gets them either by
+    rejoining a set a neighbour never left or by uploading a fresh one -- which is what
+    ``test_the_budget_bounds_entries_and_live_bytes`` and
+    ``test_placements_of_one_payload_cost_one_set`` pin from the two opposite sides. Only the
+    *packing* is remembered here, because what the packing reads is the
     geometry, the drawn unit and the colour declaration, and never the transform. These cases
     hold the two halves apart: the counters say the streams were not rebuilt, and the
     transcript says the device was still handed the same bytes in the same order.
@@ -3414,27 +3753,54 @@ class GeometryPayloadMemoTest(unittest.TestCase):
         return entry
 
     def test_a_retired_entry_rebuilds_the_buffers_and_not_the_streams(self):
+        """The rebuild half, stated for a set that really is gone.
+
+        Written against ``max_bytes=unit`` before sharing, this case retired the older of
+        two placements and expected the third upload to rebuild. It no longer retires: two
+        placements are one set, so they are one charge, and a budget of one set holds both of
+        them -- which is the fix, not a loophole. Getting the same claim now needs the state
+        the claim is about, namely buffers nobody draws with any more, so the retirement runs
+        through the caller's release of the last holder. The streams still must not be
+        re-packed, and the counters still say so.
+        """
         geo = _fake.brick_voxel_geometry(representation_index=61)
         unit = self._unit(geo).byte_size
-        cache = GeometryCache(_TranscriptDevice(), max_bytes=unit, payload_max_bytes=-1)
+        device = _TranscriptDevice()
+        cache = GeometryCache(device, max_bytes=unit, payload_max_bytes=-1)
         first = cache.upload(geo, self._shift(0))
         self.assertEqual(cache.stats()["payload_packs"], 1)
         self.assertEqual(cache.stats()["payload_reuses"], 0)
         second = cache.upload(geo, self._shift(1))
-        self.assertEqual(cache.stats()["evicted"], 1, "one entry per budget did not retire the older")
+        self.assertEqual(cache.stats()["evicted"], 0, "a placement of a resident set retired")
+        self.assertIs(second.vertex_buffer, first.vertex_buffer)
+        self.assertEqual(cache.live_bytes, unit, "two placements charged the set twice")
+        old_buffers = [first.vertex_buffer, first.index_buffer]
+        # Nothing draws these bytes any more, and only the caller's release may say so.
+        cache.release(geo, self._shift(0))
+        self.assertEqual(device.destroyed_count(), 0, "releasing one holder destroyed the set")
+        cache.release(geo, self._shift(1))
+        # A voxel set is three buffers, not the mesh two: vertices, indices, records.
+        self.assertEqual(device.destroyed_count(), 3, "the last holder did not destroy")
         again = cache.upload(geo, self._shift(0))
         after = cache.stats()
         self.assertIsNot(again, first, "a retired entry came back instead of being rebuilt")
         self.assertIsNot(again, second)
         self.assertIsNotNone(again.vertex_buffer)
+        self.assertNotIn(again.vertex_buffer, old_buffers, "the destroyed set was served again")
+        self.assertFalse(again.vertex_buffer.destroyed)
         self.assertEqual(after["uploads"], 3, "the device upload was skipped")
         self.assertEqual(after["hits"], 0, "a retired entry must not be reported as a hit")
+        self.assertEqual(after["sets"], 2, "a rebuild did not allocate a fresh set")
+        self.assertEqual(after["shares"], 1, "the rebuild was reported as a share")
         self.assertEqual(after["payload_packs"], 1, "the third upload packed the streams again")
         self.assertEqual(after["payload_reuses"], 2)
         self.assertEqual(
-            [entry.byte_size for entry in (first, second, again)], [unit] * 3,
+            [row.byte_size for row in (first, second, again)], [unit] * 3,
             "a memoised payload was charged against the budget differently",
         )
+        self.assertEqual(cache.live_bytes, unit, "the rebuilt set is not charged")
+        cache.clear()
+        self.assertEqual(cache.live_bytes, 0)
 
     def test_the_written_bytes_do_not_depend_on_the_memo(self):
         """The memo may skip a pack, never change what the device is given.
@@ -3624,9 +3990,13 @@ class BufferReleaseSwallowTest(unittest.TestCase):
 
         cache = GeometryCache(_StubDevice(), max_bytes=-1)
         entry = cache.upload(_STATE["cube"], np.eye(4, dtype=np.float32))
+        shared = entry.buffers
         index_buffer = entry.index_buffer
         angry = AngryBuffer()
-        entry.vertex_buffer = angry
+        # The destroy loop now reads the shared set, not the entry's mirror of it, so the
+        # threat has to be planted where the loop looks. The entry keeps its accessors for
+        # the draw records, which is why an entry level patch would test dead code.
+        shared.vertex_buffer = angry
         try:
             entry.release()
         except Exception as exc:
@@ -3643,8 +4013,14 @@ class BufferReleaseSwallowTest(unittest.TestCase):
         self.assertIsNone(entry.vertex_buffer)
         self.assertIsNone(entry.index_buffer)
         self.assertIsNone(entry.voxel_buffer)
+        self.assertIsNone(entry.buffers, "release left the shared set attached")
+        # The set is marked spent before it is walked, so a half failed destroy cannot be
+        # retried at a second holder and hit the same buffer twice.
+        self.assertTrue(shared.destroyed, "a set whose destroy raised stayed claimable")
+        self.assertIs(shared.index_buffer, index_buffer)
         entry.release()
         self.assertEqual(angry.calls, 1, "a released entry destroys its buffers again")
+        self.assertEqual(shared.holders, 0, "release did not hand back its count")
 
     def test_double_destroy_of_a_real_buffer_is_silent(self):
         """The no-op that lets a cleanup run twice without a flag."""
