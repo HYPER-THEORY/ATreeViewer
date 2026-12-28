@@ -4714,6 +4714,13 @@ class HeadlessController(object):
         index_bytes = 0
         device_bytes = 0
         record_bytes = 0
+        # Rows whose entry draws through an already uploaded buffer set. The device holds
+        # one set per distinct payload, so the byte account is kept per set while the row
+        # account stays per row: 146 leaves of tier D are 146 rows and 3 buffer sets, and a
+        # reply that called that 2 990 795 520 device bytes was describing the copy, not
+        # the memory.
+        counted_sets = set()
+        buffer_sets = 0
         # The vertex pitch belongs to dev2's layout and is read from ``atreeviewer.render.geometry``,
         # so a widened vertex cannot turn the uploaded byte count into a number that quietly stops
         # matching the device.  The literal is the pre-layout answer, kept for a session with no
@@ -4744,15 +4751,26 @@ class HeadlessController(object):
                 index_bytes += int(getattr(gpu, "index_count", 0)) * index_stride
                 vertices += int(getattr(gpu, "vertex_count", 0))
                 indices += int(getattr(gpu, "index_count", 0))
-                # ``byte_size`` is dev2's own tally of the buffers this entry created, which
+                # ``byte_size`` is dev2's own tally of the buffers this entry draws with, which
                 # includes the compute backend's voxel record buffer -- the same payload the
                 # box expansion repeats over eight corners. Vertex times stride cannot see it,
                 # so the difference is reported as its own number rather than dropped: a voxel
                 # representation measured 154176 bytes this way against the 166848 the device held.
+                #
+                # It is counted once per shared set. An entry that joined a payload another
+                # row already uploaded has ``buffers`` set to that payload's set, so the two
+                # rows answer to one allocation and one device bill.
                 entry_bytes = int(getattr(gpu, "byte_size", 0) or 0)
-                device_bytes += entry_bytes
-                record_bytes += max(0, entry_bytes - int(getattr(gpu, "vertex_count", 0)) * vertex_stride
-                                    - int(getattr(gpu, "index_count", 0)) * index_stride)
+                shared = getattr(gpu, "buffers", None)
+                set_key = id(shared) if shared is not None else ("sole", id(gpu))
+                if set_key not in counted_sets:
+                    counted_sets.add(set_key)
+                    buffer_sets += 1
+                    device_bytes += entry_bytes
+                    record_bytes += max(
+                        0, entry_bytes
+                        - int(getattr(gpu, "vertex_count", 0)) * vertex_stride
+                        - int(getattr(gpu, "index_count", 0)) * index_stride)
                 notes.extend(str(note) for note in _as_list(getattr(gpu, "notes", [])))
             if geometry_module is not None and hasattr(geometry_module, "RenderItem"):
                 # Positional on purpose: NAMING 3.5 freezes the field order of dev7's RenderItem as
@@ -4767,6 +4785,7 @@ class HeadlessController(object):
             "index_bytes": index_bytes,
             "voxel_record_bytes": record_bytes,
             "device_bytes": device_bytes,
+            "buffer_sets": buffer_sets,
             "items": len(prepared),
             "vertices": vertices,
             "indices": indices,
@@ -5433,6 +5452,10 @@ class HeadlessController(object):
             "index_bytes_uploaded": self._uploaded.get("index_bytes"),
             "voxel_record_bytes_uploaded": self._uploaded.get("voxel_record_bytes"),
             "device_bytes_uploaded": self._uploaded.get("device_bytes"),
+            # How many distinct device buffer sets the frame's rows read. Equal to
+            # ``items`` when nothing is shared and to the payload count when it is, which is
+            # the difference a viewer can see: the rows are the draws, the sets are the memory.
+            "buffer_sets_uploaded": self._uploaded.get("buffer_sets"),
             "geometry_uploads": geometry_stats.get("uploads"),
             "geometry_cache_hits": geometry_stats.get("hits"),
             "geometry_cache_stale": geometry_stats.get("stale"),
@@ -5440,6 +5463,12 @@ class HeadlessController(object):
             "geometry_evicted_bytes": geometry_stats.get("evicted_bytes"),
             "geometry_cache_entries": geometry_stats.get("entries"),
             "geometry_live_bytes": geometry_stats.get("live_bytes"),
+            # The device buffers the cache uploaded and the entries that joined one instead of
+            # uploading another. ``geometry_uploads`` minus these two is a hit; ``shares`` is a
+            # placement drawn from bytes a neighbour already put on the device, which is what
+            # stopped tier D's leaf frame paying 146 copies of 3 payloads.
+            "geometry_buffer_sets": geometry_stats.get("sets"),
+            "geometry_buffer_shares": geometry_stats.get("shares"),
             "geometry_max_bytes": geometry_stats.get("max_bytes"),
             # The host side packed-stream memo. A wall time on a GPU shared with other
             # agents cannot show that a cache engaged, so the rebuild the memo skipped is
