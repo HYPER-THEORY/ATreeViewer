@@ -111,14 +111,16 @@ def build(arm, lines):
         "levels": px.get("foreground_levels"),
         "black_px": hist.get("0_0_0"),
         "hist": hist,
-        "gpu_ms": (reply or {}).get("gpu_ms"),
+        # The retired "gpu_ms" reply key was a wall clock. gpu_wait_ms is the
+        # device-side completion wait, and is None when nobody asked for one.
+        "gpu_wait_ms": (reply or {}).get("gpu_wait_ms"),
     }
     notes = (run(session, "stats")[0] or {})
     lane = notes.get("arp_notes") or notes.get("arp") or {}
     row["notes"] = str(lane)[:600]
-    print("ARM %-12s cov %-7s mean %-14s levels %-4s black %-7s gpu %-7s err %s" % (
+    print("ARM %-12s cov %-7s mean %-14s levels %-4s black %-7s gpu_wait %-7s err %s" % (
         arm, row["coverage"], row["mean_rgb"], row["levels"], row["black_px"],
-        row["gpu_ms"], row["err"]))
+        row["gpu_wait_ms"], row["err"]))
     print("   hist: %s" % json.dumps(hist)[:300])
     print("   notes: %s" % row["notes"])
     renderer = getattr(session, "renderer", None)
