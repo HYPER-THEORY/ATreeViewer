@@ -84,8 +84,31 @@ _DFAO_FALLBACK = 64
 
 # Usage masks, spelled out per format because the sets differ and a storage binding that
 # is not on the texture fails at ``encoder.finish``, i.e. after the whole frame is encoded.
+# The two SPEC 5.1 flags below, and no ``COPY_SRC``: a decision rather than a gap. Nothing in
+# the tree copies from a texture under this mask, and the one target of it that is read at all
+# is read by sampling -- the visibility texels are counted by a compute pass over
+# ``visibility_view``, in ``tests/test_advrender_stages.py::_occupied_texels``, which is written
+# that way because a straight copy of this target is refused. ``smaa_edge``, ``smaa_weights``
+# and the two shadow moment maps are per-frame intermediates no caller downloads. Measured on
+# wgpu-py 0.33.0, that refusal raises ``GPUValidationError`` out of ``wgpuCommandEncoderFinish``
+# -- loud, and scoped to the encoder rather than the device. A debug channel wanting raw texels
+# adds the bit here, and knows it is adding it to five textures at once; narrowing the mask to
+# ``visibility`` alone is the cheaper change and belongs to the slice that has a reader.
 _USAGE_VISIBILITY = int(wgpu.TextureUsage.RENDER_ATTACHMENT) | int(
     wgpu.TextureUsage.TEXTURE_BINDING)
+# Same two flags, and this is the mask where the bit costs the most to ask for: it lands on
+# both ``depth32float`` attachments of a set -- ``depth`` here and ``arp-shadow-depth`` in
+# ``_build`` -- and a depth attachment is the shape a driver is likeliest to price for a copy.
+# The shipped renderer draws the same line on its own pair: the target ``read_pixels``
+# downloads carries ``COPY_SRC`` (``renderer.py:1621``) and ``atree-depth`` does not
+# (``renderer.py:1633``). This device does take the bit -- ``depth32float`` with
+# ``COPY_SRC`` was created and copied back without complaint on wgpu-native -- so asking
+# for it here would be a widening and not a fix. It is declined because nothing needs it:
+# the depth values already reach the host twice over without a texel download, through the
+# hi-z chain, whose level 0 is written from ``targets.depth_view``
+# (``HizStage.encode``) and which carries ``COPY_SRC`` for it just below, and through the
+# shadow stage, which paints its depth map into an ``r32float`` field for exactly this reason
+# (``shadow.FIELD_FORMAT``). Both sample or paste; neither copies the attachment.
 _USAGE_DEPTH = int(wgpu.TextureUsage.RENDER_ATTACHMENT) | int(
     wgpu.TextureUsage.TEXTURE_BINDING)
 _USAGE_HDR = int(wgpu.TextureUsage.RENDER_ATTACHMENT) | int(

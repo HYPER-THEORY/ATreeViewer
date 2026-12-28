@@ -703,7 +703,12 @@ class PlanTableTest(unittest.TestCase):
         self.assertTrue(any("no index range" in note for note in merged.notes), merged.notes)
 
     def test_cpu_fallback_stages_the_same_bytes_the_upload_did(self):
-        """The measured fact: geometry.py's buffers carry no COPY_SRC, so a copy is refused."""
+        """A stand-in without the bit is re-packed, and the re-pack lands the upload's bytes.
+
+        The shipped upload does carry ``COPY_SRC`` now, so this is the borrowed-table shape:
+        ``_Geo(copy_src=False)`` is what ``sources._copyable`` refuses, and the note the build
+        emits for it is a frozen string whose line anchors predate the flag (contract 10.90).
+        """
         source = _fake.cube_geometry(representation_index=0)
         block, indices, meta = geometry.build_vertex_block(source, "mesh", None)
         geo = _Geo(
@@ -2219,12 +2224,36 @@ class PayloadSharingGpuTest(unittest.TestCase):
                 pass
             staging.destroy()
 
+    def test_the_shared_upload_is_a_legal_copy_source_for_the_merge(self):
+        """The usage half of the sharing, on the buffers the shipped path really made.
+
+        ``sources._copyable`` is the only thing standing between an ARP table build and a host
+        side re-pack of every payload, and it reads one bit. ``geometry._buffer_set_for`` sets
+        it on the vertex and index pair so the merge takes a device copy; a regression that
+        drops it is silent for the shipped frame and costs ARP a full re-pack per payload, so
+        it is pinned here rather than left to the ``cpu_staged`` counter of the case below.
+        The voxel record buffer already carried the bit for the compute backend and stays put.
+        """
+        uploads = geometry.GeometryCache(self.device, max_bytes=64 * 1024 * 1024)
+        entry = uploads.upload(_fake.brick_voxel_geometry(representation_index=0),
+                               np.eye(4, dtype=np.float32), unit="voxel")
+        copy_src = int(wgpu.BufferUsage.COPY_SRC)
+        for name in ("vertex_buffer", "index_buffer", "voxel_buffer"):
+            buffer = getattr(entry, name, None)
+            self.assertIsNotNone(buffer, "%s was never uploaded" % name)
+            self.assertTrue(int(buffer.usage) & copy_src,
+                            "%s lost the COPY_SRC the arp merge copies through" % name)
+            self.assertTrue(int(buffer.usage) & int(wgpu.BufferUsage.COPY_DST),
+                            "%s is filled by write_buffer and needs COPY_DST with it" % name)
+        uploads.clear()
+
     def test_uploads_of_one_representation_share_one_slice_on_the_device(self):
         """Four transforms of one voxel representation, staged once, read back whole.
 
-        The shipped ``GeometryCache`` carries no ``COPY_SRC`` on its uploads, so this is the
-        cpu re-pack path a real frame takes: the re-pack runs once per payload rather than once
-        per placement, and every row still addresses the records the upload wrote.
+        The shipped ``GeometryCache`` uploads carry ``COPY_SRC``, so this is the device copy path
+        a real frame takes: one slice per payload rather than one per placement, and every row
+        still addresses the records the upload wrote. The cpu re-pack that used to be the shipped
+        shape is pinned by ``test_the_cpu_fallback_lands_the_same_bytes``, which strips the bit.
         """
         uploads = geometry.GeometryCache(self.device, max_bytes=256 * 1024 * 1024)
         source = _fake.brick_voxel_geometry(representation_index=0)
@@ -2245,10 +2274,15 @@ class PayloadSharingGpuTest(unittest.TestCase):
                          "four placements of one payload took four attribute slices")
         self.assertEqual(merged.counts["payload_shares"], 3)
         self.assertEqual(merged.counts["vertices"], records)
+        self.assertTrue(all(stage.copyable for stage in merged.vertices),
+                        "the shipped upload is not a legal copy source, so the merge "
+                        "re-packs it on the host")
+        self.assertEqual(merged.counts["cpu_staged"], 0,
+                         "a copyable payload went through the host anyway")
         draw_set = sources.build(self.device, draws, None, 1)
         self.addCleanup(draw_set.dispose)
-        self.assertEqual(draw_set.counts["cpu_staged"], 1,
-                         "the re-pack ran once per placement instead of once per payload")
+        self.assertEqual(draw_set.counts["cpu_staged"], 0,
+                         "the merge staged a copyable payload on the cpu instead of on the device")
         self.assertEqual(draw_set.counts["dropped"], 0, draw_set.notes)
         self.assertEqual(self._read_back(draw_set.vertex_buffer, records * VERTEX_STRIDE),
                          np.ascontiguousarray(block).tobytes(),

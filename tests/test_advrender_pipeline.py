@@ -1561,6 +1561,19 @@ class ArpTargetPoolDeviceTest(unittest.TestCase):
         self.assertEqual(int(ctx_mod._USAGE_VISIBILITY), int(targets.visibility.usage))
         self.assertEqual(int(ctx_mod._USAGE_HIZ), int(targets.hiz.usage))
         self.assertEqual(int(ctx_mod._USAGE_FIELD), int(targets.dfao_field.usage))
+        # And what is deliberately absent from those masks. No attachment of this set other than
+        # the chain is copyable, because nothing copies from it: the visibility texels are read
+        # through a sampling compute probe, and the depth values reach the host through the hi-z
+        # chain, whose level 0 is written from ``targets.depth_view`` and which does carry the
+        # bit. wgpu-py 0.33.0 refuses an unflagged copy at ``encoder.finish()``, so a future
+        # reader widens the mask first -- and this is the assertion that makes that widening a
+        # decision rather than a quiet fix for a bug nobody had.
+        copy_src = int(wgpu.TextureUsage.COPY_SRC)
+        for name in ("visibility", "depth", "shadow_depth", "resolved", "smaa_edge"):
+            self.assertFalse(int(getattr(targets, name).usage) & copy_src,
+                             "%s took COPY_SRC, which no reader in the tree asks for" % name)
+        self.assertTrue(int(targets.hiz.usage) & copy_src,
+                        "the chain lost the COPY_SRC that HizStage.readback is built on")
 
     def test_the_hiz_chain_has_spec_s_mip_count_and_one_view_per_level(self):
         targets = self.acquire()
