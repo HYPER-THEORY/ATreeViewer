@@ -108,8 +108,31 @@ from .geometry import (
 )
 from .materials_gpu import DEFAULT_ALPHA_CLIP, MaterialLibrary
 
+
+def _frame_content_signature(renderer: Any, block: Any) -> Tuple[bytes, str]:
+    """The scene-only half of :meth:`ViewerRenderer._frame_state_signature`.
+
+    The same pair of facts with :data:`FRAME_CAMERA_LANES` dropped from the front of the
+    block, so two calls that hash equal here can differ only in where the viewer stands.
+    ``_scene_revision`` keeps the full-block answer because its other consumer -- the ARP
+    history rules -- has to see a camera jump. This one feeds the caches whose content a
+    camera jump provably cannot change, and it is a module function rather than a method so
+    that a seam stand-in which never mentions it keeps working.
+    """
+    return (np.asarray(block).reshape(-1)[FRAME_CAMERA_LANES:].tobytes(),
+            str(renderer._sample_format))
+
+
 SHADER_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shaders")
 DEPTH_FORMAT = "depth24plus-stencil8"
+
+#: The lanes of the frame uniform that a camera occupies: ``pack_frame_uniform`` writes
+#: ``view`` into 0..15, ``proj`` into 16..31 and ``eye`` into 32..35. Every lane from here
+#: on is scene state -- the light trio, the channel code, the sRGB lane, the mip level, the
+#: two sided default, the alpha clip and the vertex colour mode.
+#: :func:`_frame_content_signature` hashes from this lane, which is what
+#: keeps a camera push from being reported to the draw set caches as a scene change.
+FRAME_CAMERA_LANES = 36
 #: The stencil plane is not decoration. One render pass owns one depth-stencil
 #: attachment, and the stencil half of it is the only per-pixel memory that can say
 #: "this pixel is already tinted", which is what holds the selection wash to a single
@@ -996,6 +1019,17 @@ class ViewerRenderer:
         #: render that does change the target moves the key.
         self._scene_revision = 0
         self._frame_scene_revision = 0
+        #: Scene revision counted WITHOUT the camera. ``_scene_revision`` moves when ANY
+        #: byte of the frame uniform moves, and the view, projection and eye are lanes
+        #: 0..35 of that block, so a camera push moves it too. ARP's temporal stages want
+        #: precisely that -- a camera jump has to restart the accumulation -- but the draw
+        #: set caches do not: ``advrender/sources.plan`` and ``draw_signature`` read the
+        #: draw list and the parameter table and nothing else, so a camera push changes no
+        #: byte of what they build. This counter moves with the scene alone, and it is what
+        #: :meth:`advrender.sources.build` gates on, so orbiting reuses the merged draw set
+        #: instead of re-planning it -- 41 ms of host time a frame on tier D.
+        self._content_revision = 0
+        self._content_signature = _frame_content_signature(self, self._frame_block)
         self._frame_buffer = device.create_buffer(
             label="atree-frame",
             size=FRAME_UNIFORM_SIZE,
@@ -1729,6 +1763,7 @@ class ViewerRenderer:
             # material revision moves with them.
             self._material_revision += 1
             self._scene_revision += 1
+            self._content_revision = int(getattr(self, "_content_revision", 0)) + 1
             self._rebuild_draws()
         self._write_frame()
 
@@ -1803,6 +1838,12 @@ class ViewerRenderer:
         if signature != self._frame_signature:
             self._frame_signature = signature
             self._scene_revision += 1
+        content = _frame_content_signature(self, block)
+        # A stand-in that never seeded the baseline starts from the frame it is handed, so
+        # the first repack is a no-op for it rather than a spurious revision.
+        if content != getattr(self, "_content_signature", content):
+            self._content_signature = content
+            self._content_revision = int(getattr(self, "_content_revision", 0)) + 1
         # The upload is not gated on the revision. A no-op setter leaves the same bytes
         # pending, which is what ``_flush_frame`` already tolerates, and keeping the write
         # unconditional keeps ``frame_flushes`` and the deferred-state contract of contract
@@ -1873,6 +1914,7 @@ class ViewerRenderer:
         self._material_syncs += 1
         self._material_revision += 1
         self._scene_revision += 1
+        self._content_revision = int(getattr(self, "_content_revision", 0)) + 1
         self._rebuild_draws()
 
     @property
@@ -2070,6 +2112,7 @@ class ViewerRenderer:
         self._draw_signature_keep = tuple(self._items)
         self._draw_rebuilds += 1
         self._scene_revision += 1
+        self._content_revision = int(getattr(self, "_content_revision", 0)) + 1
         self._stats = RenderStats(
             draws=len(draws),
             items=len(self._items),
@@ -2456,6 +2499,7 @@ class ViewerRenderer:
             return self._selection_highlight_enabled
         self._selection_highlight_enabled = flag
         self._scene_revision += 1
+        self._content_revision = int(getattr(self, "_content_revision", 0)) + 1
         return self._selection_highlight_enabled
 
     def selection_highlight_enabled(self) -> bool:
@@ -3072,6 +3116,7 @@ class ViewerRenderer:
         # is a no-op and the guard in ``_write_frame`` correctly refuses to move the
         # revision for it. The switch still owes one, per its own docstring.
         self._scene_revision += 1
+        self._content_revision = int(getattr(self, "_content_revision", 0)) + 1
         self._write_frame()
 
     def arp_enabled(self) -> bool:
@@ -3465,8 +3510,16 @@ class ViewerRenderer:
             # representation live in the parameter table, not in ``_draws``, and the cache is
             # ARP's own ``ArpSourceCache``: the shipped ``GeometryCache`` has no ``disposed``
             # flag and would be restaged byte for byte every frame.
+            # Gated on the CONTENT revision, not on ``_scene_revision``: ``sources.build``
+            # returns the cached set only while the revision it is handed matches, and the
+            # renderer moves ``_scene_revision`` for a camera push because the camera shares
+            # the frame uniform block. ``plan`` and ``draw_signature`` read the draw list and
+            # the parameter table only, so that push made every orbit frame re-plan a draw
+            # set whose bytes were identical. A real scene edit still moves this counter --
+            # through the non-camera lanes of the block and through every explicit bump.
             draws = builder(self._device, self._draws, self._arp_source_cache,
-                            int(self._scene_revision), state)
+                            int(getattr(self, "_content_revision",
+                                        self._scene_revision)), state)
         mip_count = max(1, int(ids.mip_chain_size(width, height)))
         # ``ArpShadow`` is a claim about a map: it says where the light's depth lives, and it
         # says it in the light basis the map was painted with. Two Python builders of that
