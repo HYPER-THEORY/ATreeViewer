@@ -492,6 +492,16 @@ def _module_definition(tree, name):
     return found[0] if len(found) == 1 else None
 
 
+def _decorator_name(dec):
+    """The trailing attribute of a decorator call, or its bare name, without a guess.
+
+    Both ``@unittest.skipUnless(...)`` and an unparenthesised decorator reach here, and a rule
+    that only understands call decorators would read a plain one as no gate at all.
+    """
+    func = getattr(dec, "func", dec)
+    return getattr(func, "attr", None) or getattr(func, "id", None) or ""
+
+
 def _module_constants(tree):
     """``{name: value}`` for the module level string assignments of a syntax tree."""
     out = {}
@@ -829,16 +839,25 @@ class RenderOffGoldenFileTest(unittest.TestCase):
         gated = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef) and any(
-                    getattr(dec.func, "attr", "") == "skipUnless" for dec in node.decorator_list):
+                    _decorator_name(dec) == "skipUnless" for dec in node.decorator_list):
                 gated.add(node.name)
-        for name in ("RenderOffPixelAnchorTest", "RenderOffExternalProofTest",
+        for name in ("RenderOffPixelAnchorTest", "RenderOffExternalProofTest"):
+            self.assertIn(name, gated, "%s lost the tier gate that keeps it off the delivered run, "
+                                       "where no adapter is probed" % name)
+        for name in ("RenderOffGoldenFileTest", "RenderOffConstantTest",
                      "RenderOffTierProofTest"):
-            self.assertIn(name, gated, "%s lost the tier gate that keeps it off the delivered "
-                                      "run, where no adapter is probed" % name)
-        for name in ("RenderOffGoldenFileTest", "RenderOffConstantTest"):
             self.assertNotIn(name, gated,
-                             "%s is the half that must always run: it needs no adapter, so gating "
-                             "it would leave the delivered tier with no anchor at all" % name)
+                             "%s is gated as a whole now, and it carries a case that has to run "
+                             "without an adapter: the delivered tier would stop reading it entirely"
+                             % name)
+        methods = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and any(
+                    _decorator_name(dec) == "skipUnless" for dec in node.decorator_list):
+                methods.add(node.name)
+        self.assertIn("test_the_full_tier_measured_every_anchored_cell", methods,
+                      "the ledger case lost its own gate, so it would report a failure on the "
+                      "delivered tier, where measuring nothing is the intended behaviour")
 
 
 class RenderOffConstantTest(unittest.TestCase):
@@ -1257,32 +1276,74 @@ class RenderOffExternalProofTest(unittest.TestCase):
             % (packed, GOLDEN_SHA256["ship-reference"]))
 
 
-@unittest.skipUnless(FULL, _NO_DEVICE)
 class RenderOffTierProofTest(unittest.TestCase):
-    """Green must not mean empty: the tier that owns the pixels has to have run."""
+    """Green must not mean empty: a run has to say which of its anchors actually executed."""
 
+    def test_the_within_run_device_tier_is_still_gated_and_still_explains_itself(self):
+        """GUARD (c) item 4, the half that needs no adapter and no verdict from another module.
+
+        ``ArpOffDeviceParityTest`` is where the five within-run device cases live; the audit's
+        complaint was that a FULL run with no adapter lets all five report a skip and still return
+        success. Running them from here would make this anchor's outcome depend on somebody else's
+        GPU work, so the structural half is pinned instead, off the file's syntax tree: the class is
+        still there, it still carries at least five cases, it is still gated on the tier, and its
+        skip sentence still names "no wgpu device" rather than swallowing the reason. Deleting or
+        silencing that tier is then visible in the delivered run, and the behavioural half -- whether
+        a pixel anchor actually got measured -- is answered by
+        :meth:`test_the_full_tier_measured_every_anchored_cell` for the cells this file owns.
+        """
+        path = os.path.join(HERE, "test_advrender_parity.py")
+        self.assertTrue(os.path.isfile(path), "the within-run parity suite is gone: %s" % path)
+        with io.open(path, "r", encoding="utf-8") as handle:
+            source = handle.read()
+            tree = ast.parse(source)
+        classes = _test_classes(path)
+        self.assertIn("ArpOffDeviceParityTest", classes,
+                      "the device tier that the absolute anchor is a companion to has been renamed "
+                      "or removed, so nothing in the tree compares an off frame to its own build "
+                      "any more")
+        self.assertGreaterEqual(len(classes["ArpOffDeviceParityTest"]), 5,
+                                "the parity device tier now has %d cases, and the audit counted it "
+                                "at five: a case deleted quietly is the same hole with less coverage"
+                                % len(classes["ArpOffDeviceParityTest"]))
+        self.assertIn("no wgpu device", source,
+                      "the parity device tier no longer says what a skip means, so a green run there "
+                      "cannot be read")
+        gated = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and any(
+                    _decorator_name(dec) == "skipUnless" for dec in node.decorator_list):
+                gated.add(node.name)
+        self.assertIn("ArpOffDeviceParityTest", gated,
+                      "the parity device tier lost its tier gate, so the delivered self test would "
+                      "try to open an adapter inside contract 10.8's budget")
+
+    @unittest.skipUnless(FULL, _NO_DEVICE)
     def test_the_full_tier_measured_every_anchored_cell(self):
         """The cheapest change GUARD (c) item 4 asked for, applied to this gate.
 
-        ``ArpOffDeviceParityTest`` skips all five of its cases silently on a FULL machine that has
-        no adapter, which is how a run can be green while pinning no picture. This case reads the
-        ledger the pixel tier fills as it renders and refuses a FULL run on a machine with a device
-        that measured nothing, or measured less than the frozen set. Sorted after the pixel class,
-        so it reports on the run that just happened.
+        ``ATREEVIEWER_FULL=1`` is the operator saying this machine runs the pixel tiers. If it is
+        set and no adapter answers, this run pinned no picture, and the honest verdict is a failure
+        with a reason rather than a skip that reads as a pass -- the audit measured exactly that
+        distinction as ``OK (skipped=5)``. The machine that legitimately has no GPU does not set the
+        flag, and gets the skipped tier it expects.
         """
         if _STATE.get("skip"):
-            self.skipTest("the ledger is empty because no adapter answered (%s), which stops "
-                          "protecting every pixel claim in this file and leaves only the constant "
-                          "and integrity pins above" % (_STATE["skip"],))
+            self.fail(
+                "ATREEVIEWER_FULL=1 was set and no adapter answered (%s), so this run measured none "
+                "of the %d frozen cells and the shipped picture is unanchored here. Every pixel "
+                "claim in this file stopped protecting on this machine; only the constant and "
+                "integrity pins above ran" % (_STATE["skip"], len(GOLDEN_SHA256)))
         self.assertIsNotNone(_STATE.get("device"),
-                             "FULL was set and setUpModule's probe succeeded, but the tier recorded "
-                             "no device, so an empty ledger would read as a pass")
+                            "FULL was set, the probe reported no failure, but the tier recorded no "
+                            "device, so an empty ledger would read as a pass")
         self.assertEqual(
             sorted(GOLDEN_SHA256), sorted(MEASURED),
             "the device tier reported no measurement for %s, so this run anchored no picture even "
             "though it was green" % (sorted(set(GOLDEN_SHA256) - set(MEASURED)),))
         for name in sorted(GOLDEN_SHA256):
             self.assertRegex(MEASURED[name], r"^[0-9a-f]{64}$", name)
+            self.assertEqual(GOLDEN_SHA256[name], MEASURED[name], name)
 
 
 def _sampled_deltas(array, name):
