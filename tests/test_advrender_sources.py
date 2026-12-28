@@ -1482,6 +1482,73 @@ class ArpSourceGpuTest(unittest.TestCase):
                          np.ascontiguousarray(indices, np.uint32).tobytes())
         cache.dispose()
 
+    def test_a_scene_move_reuses_the_staged_stream_without_repacking(self):
+        """A camera push must not re-pack 835 MB of vertices the streams already hold.
+
+        The re-pack is what ``_cpu_payload`` costs a frame, and its only consumer is the write
+        that the geometry gate skips, so a second build of the same geometry has to report the
+        skip and still read back the same merged bytes.
+        """
+        cache = sources.ArpSourceCache()
+        geo, block, indices = self._packed_buffers("mesh")
+        geo.vertex_buffer = self.device.create_buffer(
+            label="arp-nocopy-vertices", size=max(4, int(block.nbytes)),
+            usage=int(wgpu.BufferUsage.VERTEX) | int(wgpu.BufferUsage.COPY_DST))
+        geo.index_buffer = self.device.create_buffer(
+            label="arp-nocopy-indices", size=max(4, int(indices.nbytes)),
+            usage=int(wgpu.BufferUsage.INDEX) | int(wgpu.BufferUsage.COPY_DST))
+        draws = [_Draw(geo)]
+        first = sources.build(self.device, draws, cache, 1)
+        self.assertEqual(first.counts["cpu_staged"], 1)
+        self.assertEqual(first.counts["payload_skips"], 0,
+                         "the build that stages a stream has to pack it")
+        writes = cache.stats()["cpu_writes"]
+        second = sources.build(self.device, draws, cache, 2)
+        self.assertEqual(second.counts["payload_skips"], 1,
+                         "an unchanged geometry was re-packed on the host for a camera push")
+        self.assertEqual(second.counts["cpu_staged"], 1,
+                         "the skipped re-pack left the geometry out of the table")
+        self.assertEqual(second.counts["dropped"], 0, second.notes)
+        self.assertGreater(cache.stats()["cpu_writes"], writes,
+                           "a rebuild restaged nothing at all, not even the table")
+        self.assertEqual(self._read_back(second.vertex_buffer, block.nbytes),
+                         np.ascontiguousarray(block).tobytes(),
+                         "the stream a skipped re-pack vouched for no longer holds it")
+        self.assertEqual(self._read_back(second.index_buffer, int(indices.size) * 4),
+                         np.ascontiguousarray(indices, np.uint32).tobytes())
+        cache.dispose()
+
+    def test_a_refused_repack_is_still_refused_when_the_repack_is_skipped(self):
+        """The verdict cache carries the drop, and the sentence that explains it.
+
+        A geometry that cannot be re-packed is left out of the table, so a build that skips the
+        pack has to reach the same layout for the same reason or the skip would silently put a
+        broken geometry back into the draw table.
+        """
+        cache = sources.ArpSourceCache()
+        geo, block, indices = self._packed_buffers("mesh")
+        geo.owner = None
+        geo.vertex_buffer = self.device.create_buffer(
+            label="arp-nocopy-vertices", size=max(4, int(block.nbytes)),
+            usage=int(wgpu.BufferUsage.VERTEX) | int(wgpu.BufferUsage.COPY_DST))
+        geo.index_buffer = self.device.create_buffer(
+            label="arp-nocopy-indices", size=max(4, int(indices.nbytes)),
+            usage=int(wgpu.BufferUsage.INDEX) | int(wgpu.BufferUsage.COPY_DST))
+        draws = [_Draw(geo)]
+        first = sources.build(self.device, draws, cache, 1)
+        self.assertEqual(first.counts["geoms"], 0, first.notes)
+        self.assertGreaterEqual(first.counts["dropped_unstageable"], 1)
+        refused = [line for line in first.notes if "no live source" in line]
+        self.assertEqual(len(refused), 1, first.notes)
+        second = sources.build(self.device, draws, cache, 2)
+        self.assertEqual(second.counts["geoms"], 0,
+                         "a skipped re-pack put the refused geometry back in the table")
+        self.assertEqual(second.counts["payload_skips"], 1,
+                         "the verdict was not consulted, so the geometry was packed again")
+        self.assertEqual([line for line in second.notes if "no live source" in line], refused,
+                         "the frame that skipped the pack stopped saying why the row is absent")
+        cache.dispose()
+
     def test_a_real_cache_upload_enters_the_table(self):
         """One mesh and one voxel representation through the shipped upload path."""
         uploads = geometry.GeometryCache(self.device, max_bytes=64 * 1024 * 1024)

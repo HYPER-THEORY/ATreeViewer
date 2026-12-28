@@ -653,12 +653,22 @@ def _cpu_payload(geo: Any, record_count: int,
         np.asarray(indices, np.uint32)).reshape(-1)
 
 
-def plan(draws: Optional[Sequence[Any]], state: Any = None) -> _Plan:
+def plan(draws: Optional[Sequence[Any]], state: Any = None, geometry: bool = True,
+         verdicts: Optional[Dict[int, Tuple[int, bool, Tuple[str, ...]]]] = None) -> _Plan:
     """Turn the renderer's draw list into the merged layout, without a device.
 
     Pure cpu work by design: record order, the dedup and every arithmetic invariant a shader
     relies on are checkable with no adapter present, which is what lets
     ``tests/test_advrender_sources.py`` assert them on a machine whose driver is missing.
+
+    ``geometry`` says whether the merged vertex and index streams are about to be written.
+    When it is false they are not, so a geometry whose upload cannot be copied has its host
+    side re-pack skipped: :func:`_cpu_payload` re-packs and serialises the whole attribute
+    block, which is the only reason ``plan`` is expensive at all, and the bytes it makes would
+    be thrown away. ``verdicts`` is where the answer survives instead -- a mapping from
+    ``id(geo)`` to ``(record_count, stageable, notes)`` -- so the drop decision, the notes that
+    explain it and the resulting record layout are the same as if the pack had run. A geometry
+    the verdicts do not know, or know at a different vertex count, is packed anyway.
     """
     notes: List[str] = []
     counts: Dict[str, int] = {
@@ -675,6 +685,7 @@ def plan(draws: Optional[Sequence[Any]], state: Any = None) -> _Plan:
         "params_missing": 0,
         "index_pad": 0,
         "cpu_staged": 0,
+        "payload_skips": 0,
         "mesh": 0,
         "voxel": 0,
         "ground": 0,
@@ -748,12 +759,31 @@ def plan(draws: Optional[Sequence[Any]], state: Any = None) -> _Plan:
                       "ranges are in the arp table" % (position, problem))
                 continue
             if not copyable:
-                vertex_bytes, index_array = _cpu_payload(geo, record_count, notes)
-                if vertex_bytes is None:
-                    broken.add(key)
-                    counts["dropped"] += 1
-                    counts["dropped_unstageable"] += 1
-                    continue
+                verdict = None
+                if not geometry and verdicts is not None:
+                    held = verdicts.get(key)
+                    if held is not None and held[0] == record_count:
+                        verdict = held
+                if verdict is None:
+                    before = len(notes)
+                    vertex_bytes, index_array = _cpu_payload(geo, record_count, notes)
+                    stageable = vertex_bytes is not None
+                    if verdicts is not None:
+                        verdicts[key] = (record_count, stageable, tuple(notes[before:]))
+                    if not stageable:
+                        broken.add(key)
+                        counts["dropped"] += 1
+                        counts["dropped_unstageable"] += 1
+                        continue
+                else:
+                    counts["payload_skips"] += 1
+                    if not verdict[1]:
+                        for line in verdict[2]:
+                            _note(notes, line)
+                        broken.add(key)
+                        counts["dropped"] += 1
+                        counts["dropped_unstageable"] += 1
+                        continue
                 counts["cpu_staged"] += 1
             stage = _VertexStage(
                 key=key,
@@ -860,7 +890,10 @@ def plan(draws: Optional[Sequence[Any]], state: Any = None) -> _Plan:
     if counts["cpu_staged"]:
         _note(notes, "%d geometries were staged on the cpu because the shared upload carries "
               "no COPY_SRC (render/geometry.py:1389 and :1401): the merged streams hold the "
-              "same bytes either way" % counts["cpu_staged"])
+              "same bytes either way%s" % (
+                  counts["cpu_staged"],
+                  ", and %d of their re-packs were skipped because those streams were already "
+                  "staged" % counts["payload_skips"] if counts["payload_skips"] else ""))
     if counts["dropped"]:
         _note(notes, "%d draw records were left out of the arp table this build"
               % counts["dropped"])
@@ -1216,6 +1249,9 @@ class ArpSourceCache:
         #: buffers that hold it. ``None`` means "nothing is known to be in there".
         self._geometry_key: Optional[Tuple[Any, ...]] = None
         self._geometry_buffers: Optional[Tuple[int, int]] = None
+        #: Per geometry ``(record_count, stageable, notes)`` from the last build that actually
+        #: packed it, so a build that skips the packing still makes the same drop decision.
+        self._payload_verdicts: Dict[int, Tuple[int, bool, Tuple[str, ...]]] = {}
         self.disposed = False
         self._stats = {
             "builds": 0,
@@ -1283,6 +1319,30 @@ class ArpSourceCache:
         """The merged streams no longer hold anything this cache can vouch for."""
         self._geometry_key = None
         self._geometry_buffers = None
+        self._payload_verdicts = {}
+
+    def geometry_ready(self, key: Tuple[Any, ...]) -> bool:
+        """Whether the pooled streams still hold ``key``, without asking for a buffer.
+
+        :meth:`geometry_staged` needs the two buffers in hand, which a caller only learns after
+        it has planned. This is the same test read off the pool: the layout matches, the pair is
+        recorded, and the pool has not replaced either stream since. A pool that still names the
+        same two objects cannot have grown them either, and growth is the only way the recorded
+        bytes go missing, so a plan that skips the host side re-pack here is safe.
+        """
+        if self.disposed or self._geometry_buffers is None:
+            return False
+        if key != self._geometry_key:
+            return False
+        vertex = self._buffers.get(ROLE_VERTEX)
+        index = self._buffers.get(ROLE_INDEX)
+        if vertex is None or index is None:
+            return False
+        return (id(vertex), id(index)) == self._geometry_buffers
+
+    def payload_verdicts(self) -> Dict[int, Tuple[int, bool, Tuple[str, ...]]]:
+        """The mutable per geometry re-pack verdicts of the current staged layout."""
+        return self._payload_verdicts
 
     def geometry_staged(self, key: Tuple[Any, ...], vertex_buffer: Any,
                         index_buffer: Any) -> bool:
@@ -1298,10 +1358,15 @@ class ArpSourceCache:
                 and (id(vertex_buffer), id(index_buffer)) == self._geometry_buffers)
 
     def note_geometry_staged(self, key: Tuple[Any, ...], vertex_buffer: Any,
-                             index_buffer: Any) -> None:
-        """Record that ``key`` is what the two streams now hold."""
+                             index_buffer: Any,
+                             verdicts: Optional[Dict[int, Tuple[int, bool,
+                                                                Tuple[str, ...]]]] = None
+                             ) -> None:
+        """Record that ``key`` is what the two streams now hold, and how it was judged."""
         self._geometry_key = key
         self._geometry_buffers = (id(vertex_buffer), id(index_buffer))
+        if verdicts is not None:
+            self._payload_verdicts = verdicts
 
     # -- the revision gate ------------------------------------------------
 
@@ -1774,22 +1839,39 @@ def build(device: Any, draws: Optional[Sequence[Any]], cache: Optional[ArpSource
         hit = cache.lookup(signature, scene_revision)
         if hit is not None:
             return hit
-    merged = plan(draws, state)
+    # The gate, decided before the plan rather than after it, because the plan is where the
+    # expensive part lives: a geometry whose upload carries no COPY_SRC is re-packed and
+    # serialised on the host, which for the 146 leaf cherry tree is 410 ms of the frame and
+    # exists only to be written. The layout cannot change between the two checks unless the pool
+    # replaced a stream, and :meth:`ArpSourceCache.geometry_ready` reads the pool directly, so
+    # the pre-check is the same test the post-check makes; the post-check still runs and a build
+    # that lost the race plans again with the streams back on. Everything small -- the DrawParams
+    # block and the draw table -- is restaged regardless, because a material edit rewrites those
+    # rows in place and the ids that name them do not move.
+    geometry_key = geometry_signature(draws)
+    stage_geometry = True
+    verdicts: Optional[Dict[int, Tuple[int, bool, Tuple[str, ...]]]] = None
+    if cache is not None:
+        stage_geometry = not cache.geometry_ready(geometry_key)
+        verdicts = {} if stage_geometry else cache.payload_verdicts()
+    merged = plan(draws, state, geometry=stage_geometry, verdicts=verdicts)
     sizes = _stream_sizes(merged)
     buffers = {
         role: _create(device, role, sizes[role], cache)
         for role in (ROLE_VERTEX, ROLE_INDEX, ROLE_PARAMS, ROLE_TABLE)
     }
-    # The gate, in the order that makes it cheap to check. ``plan`` has already run, so the
-    # layout is known; the two large streams are skipped only when the cache says the very
-    # buffers it just handed back already hold this very layout. Everything small -- the
-    # DrawParams block and the draw table -- is restaged regardless, because a material edit
-    # rewrites those rows in place and the ids that name them do not move.
-    geometry_key = geometry_signature(draws)
-    stage_geometry = True
+    if cache is not None and not stage_geometry and not cache.geometry_staged(
+            geometry_key, buffers[ROLE_VERTEX], buffers[ROLE_INDEX]):
+        # A stream was replaced while planning, so the bytes the skip assumed are gone.
+        stage_geometry = True
+        verdicts = {}
+        merged = plan(draws, state, geometry=True, verdicts=verdicts)
+        sizes = _stream_sizes(merged)
+        buffers = {
+            role: _create(device, role, sizes[role], cache)
+            for role in (ROLE_VERTEX, ROLE_INDEX, ROLE_PARAMS, ROLE_TABLE)
+        }
     if cache is not None:
-        stage_geometry = not cache.geometry_staged(
-            geometry_key, buffers[ROLE_VERTEX], buffers[ROLE_INDEX])
         cache.count("geometry_restages" if stage_geometry else "geometry_reuses")
     counts = dict(merged.counts)
     counts["table_bytes"] = len(merged.records) * DRAW_BYTES
@@ -1811,7 +1893,8 @@ def build(device: Any, draws: Optional[Sequence[Any]], cache: Optional[ArpSource
     )
     _stage(device, merged, draw_set, cache, geometry=stage_geometry)
     if cache is not None and stage_geometry:
-        cache.note_geometry_staged(geometry_key, buffers[ROLE_VERTEX], buffers[ROLE_INDEX])
+        cache.note_geometry_staged(geometry_key, buffers[ROLE_VERTEX], buffers[ROLE_INDEX],
+                                   verdicts)
     if cache is not None:
         cache.store(signature, scene_revision, draw_set)
     return draw_set
