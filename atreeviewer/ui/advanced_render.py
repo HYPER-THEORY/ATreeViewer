@@ -81,8 +81,34 @@ What is inert under ARP, and said out loud
     for.  The rows stay editable so a state can be arranged before the switch that reads it is
     turned on -- the session accepts and stores such a value either way -- and the marks are
     recomputed from the table on every write, so flipping a parent is all it takes for its
-    children to light up.  This file never calls ``setEnabled`` on a row, and a test pins that
-    the two shipped notes and the gate marks are the only prose the panel adds on its own.
+    children to light up.  This file never calls ``setEnabled`` on a row, and every sentence it
+    writes for itself is one of the two shipped notes, a gate mark, or a quiet mark -- the second
+    lane, described next.
+
+    A gate answer is not the whole question.  ``params.ARP_GATES`` says whether a pass *reads* a
+    key; it cannot say whether the value survives the pass that reads it, and the second question is
+    the one a person is asking while they drag a slider and watch nothing move.  So every row carries
+    a second, panel-written verdict -- :meth:`AdvancedRenderTab.is_quiet` -- for the four cases the
+    first lane cannot reach:
+
+    * the key has no slot in the uniform, read live off ``params.lane_map``, so the value could not
+      reach a shader even with every switch up;
+    * the row is live and a composition rule can discard it -- ``dfao.resolution`` is the measured
+      case, because ``arp_post.wgsl`` resolves the composite as ``min(gtao, dfao)``, which spends one
+      identical frame at 32, 64 and 128 voxels while GTAO is on (:data:`SWALLOWED_ROWS`);
+    * the row already sits on the bound the table declares, where the control has travel in one
+      direction only and an out of range value is clamped here rather than refused by the session;
+    * and, panel-wide rather than per row, the temporal resolve is accumulating: with ``taa.enable``
+      up the frame on screen is a running average, so a change shows over the next frames.
+
+    A quiet row is *not* a gated one and is not drawn like one: the name keeps its colour, because
+    dimming it would claim a switch is off when the claim being made is that the picture discards the
+    answer.  Everything else is the gate lane's vocabulary reused -- the tooltip opens with the
+    sentence, the accessible description is the sentence, an ``arpQuiet`` widget property carries it
+    for ``tools/`` and a test, a click on the name column jumps to the switch the sentence blames, and
+    one line under the rows names every quiet row at once.  Which rows are temporal is a shader fact
+    the table does not carry, so that case is stated once for the panel rather than guessed per row:
+    a wrong per row claim is the misrepresentation this lane exists to remove.
 
 
 Material for README.md (owned by dev8, listed here so the integration pass has it)
@@ -93,6 +119,7 @@ Material for README.md (owned by dev8, listed here so the integration pass has i
     * Channel selection and debug layers do not apply while Advanced Render is on.
     * The analytic ground plane exists only inside Advanced Render.
     * A control whose effect is switched off elsewhere is dimmed, says which switch gates it in its tooltip, and its name can be clicked to jump to that switch.  No control on the panel is disabled.
+    * A control that is switched on and still reaches no pixel says so too, and keeps its normal colour because nothing is off: the sentence names the rule that discards it -- a missing uniform lane, a composition the other lane wins, a value already on its declared bound. One line under the rows lists them and adds that a TAA frame is still averaging.
 """
 
 from __future__ import annotations
@@ -252,6 +279,223 @@ def gate_summary(state: Dict[str, Any]) -> str:
     return INERT_SUMMARY_TITLE + "; ".join(parts)
 
 
+# ---------------------------------------------------------------- quiet lane
+# The gate lane answers "does a pass read this key".  This lane answers what a person holding a
+# slider is really asking -- "will the picture change" -- for the cases the gate table cannot see.
+# It lives here rather than in ``params.py`` for two reasons: that file's copy is frozen for this
+# round, and three of the four cases are not switch states at all, so no gate could carry them.
+# Every verdict here is a pair -- the sentence the row speaks and the clause the summary line prints
+# -- plus the one switch the sentence blames, which is what a click on the name column jumps to.
+
+#: The lead-in for rows that are switched on and reach no pixel.  Deliberately not
+#: :data:`INERT_SUMMARY_TITLE`: these rows are not inert, they are answered by a rule that throws
+#: the answer away, and a person who is told "inert" looks for a switch to turn on.
+QUIET_SUMMARY_TITLE = "Switched on, not seen: "
+#: The lead-in for the accumulation case, which is not an inertness either -- the row does move the
+#: frame, the frame is simply not finished.
+SETTLING_SUMMARY_TITLE = "Not settled yet: "
+#: The ceiling on the quiet lane's line, shared by the label and :meth:`AdvancedRenderTab.quiet_note`
+#: for the reason :data:`GATE_NOTE_LIMIT` gives that pair: neither half may be a cut version of the
+#: other.
+QUIET_NOTE_LIMIT = 1000
+#: How many quiet rows the summary names before it counts the rest (:data:`SUMMARY_KEYS` is the same
+#: rule on the gate side).  The clauses are longer than a gate's and the families are smaller, so the
+#: list is shorter.
+QUIET_KEYS = 4
+#: How long one row's quiet sentence may read.  Longer than a gate sentence on purpose: a gate names
+#: a switch, and this has to name a rule.
+QUIET_REASON_LIMIT = 400
+
+#: The key whose state puts the resolve into accumulation mode.  Spelled once because the answer is
+#: read through ``params.gate_value``, the same door the gate lane uses, so a partial session state
+#: cannot make the mark and the tooltip disagree about it.
+ACCUMULATION_KEY = "taa.enable"
+
+#: A live row a composition rule can discard: ``(key, witness, sentence, clause)``.  The mark prints
+#: only while ``witness`` reads true, so a row whose competitor has been switched off stops claiming
+#: a swallow it no longer has.
+#:
+#: One entry today, and it is the entry that was measured rather than reasoned out: with ARP on and
+#: every default untouched, ``dfao.resolution`` spends one identical frame at 32, 64 and 128 voxels.
+#: Both halves of the cause are in the shader and neither is in the gate table.  ``arp_post.wgsl``
+#: resolves the composite as ``clamp(min(gtao, dfao) * contact, 0, 1)`` (SPEC 5.4), so a DFAO lighter
+#: than GTAO is discarded where the min is taken; and ``arp_ao.wgsl`` weights a tap by the squared
+#: voxel edge against the squared near and lift anchors, where at 64 and 128 voxels the edge term is
+#: small enough to cancel.  ``ARP_GATES`` cannot carry either fact -- the pass *does* read the key,
+#: it just cannot win with it -- and a gate whose sentence meant "this value may lose the min" would
+#: stop meaning "no pass reads this key", which is what every other entry says.
+#:
+#: ``TestQuietRowsSayWhy`` in ``tests/test_advrender_panel.py`` pins every entry against the source it
+#: describes, so the day the composite or the weight moves the pin fails here instead of leaving the
+#: panel explaining a rule that no longer runs.
+SWALLOWED_ROWS = (
+    ("dfao.resolution", "gtao.enable",
+     "no pixel yet: the composite keeps the more occluding of the two hemisphere lanes, min(gtao,"
+     " dfao), so while Enable GTAO (gtao.enable) is on this row reaches the frame only where the"
+     " distance field is darker than GTAO.",
+     "loses to min(gtao, dfao) while Enable GTAO (gtao.enable) is on, so the three choices spend"
+     " one identical frame"),
+)
+
+#: What a row sitting on a bound the table declares says, and what the summary prints for it.  The
+#: bound is written with ``params.format_value``, so the sentence cannot disagree with the reset mark
+#: beside it.  The clamping half matters as much as the number: the widget stops at the bound rather
+#: than sending an out of range value, so ``params.coerce``'s refusal sentence never runs and the
+#: row's own bound is the only place a person can learn which end that was.
+BOUNDED_CEILING_NOTE = (
+    "no travel left upward: this row already sits on the ceiling the table declares ({0}), the"
+    " control can only move back down, and a value past the bound is clamped on the widget rather"
+    " than refused by the session."
+)
+BOUNDED_FLOOR_NOTE = (
+    "no travel left downward: this row already sits on the floor the table declares ({0}), the"
+    " control can only move back up, and a value past the bound is clamped on the widget rather"
+    " than refused by the session."
+)
+BOUNDED_CEILING_CLAUSE = "sits on its declared ceiling ({0}), so it can only move down"
+BOUNDED_FLOOR_CLAUSE = "sits on its declared floor ({0}), so it can only move up"
+#: A choice row with one value is a readout wearing a control's shape.
+SINGLE_CHOICE_NOTE = (
+    "no travel left: the parameter table declares {0} as this row's only value, so the control"
+    " cannot express a second one and no frame can differ."
+)
+SINGLE_CHOICE_CLAUSE = "declares one value ({0}), which the row cannot be moved away from"
+
+#: A key with no slot in ``ArpParams``: the session stores it, ``abi`` packs nothing, and no pass can
+#: see it.  Read off ``params.lane_map`` rather than from a second list, so the mark cannot drift from
+#: the table it describes.
+NO_LANE_NOTE = (
+    "no shader reads this row: the parameter table gives the key no lane in the ArpParams uniform,"
+    " so the value is stored and packed nowhere."
+)
+NO_LANE_CLAUSE = "has no lane in ArpParams, so no pass can read it"
+
+#: The accumulation line, and the pump's own ceiling on how many frames it gets.  Panel-wide rather
+#: than per row on purpose: which keys the resolve averages is a shader fact the table does not
+#: expose, and naming a row that is not temporal would be this same defect pointing the other way.
+#: The tail sentence about a still picture is the counterpart of ``taa.history``'s own warning -- a
+#: converged frame keeps moving, and a user who reads "settled" as "finished" draws the wrong
+#: conclusion about the row they just moved.
+SETTLING_NOTE = (
+    "Enable TAA (taa.enable) is on, so the frame on screen is a running average of the frames"
+    " before it: a row that changes what is sampled settles over the next frames rather than on the"
+    " click, and a still picture is not what converging looks like."
+)
+SETTLING_PUMP_NOTE = " The viewport asks for up to {0} of them on its own, then goes idle."
+
+
+def _pump_frames() -> int:
+    """``ui.viewport_tab.ARP_CONVERGENCE_ASKS``, read at call time, or 0 when it cannot be read.
+
+    The number belongs to the pump, so it is read from there instead of copied: a panel quoting its
+    own ceiling would go on promising frames after the pump's stopped meaning that.  A call time
+    import is the route :func:`arp_params` already uses; 0 on failure is the honest answer, because a
+    session with no viewport tab has no pump for a sentence to describe.
+    """
+    try:
+        from .viewport_tab import ARP_CONVERGENCE_ASKS
+    except Exception:  # pragma: no cover - the ui package imports as a whole
+        return 0
+    try:
+        return max(0, int(ARP_CONVERGENCE_ASKS))
+    except (TypeError, ValueError):  # pragma: no cover - a non numeric constant is a bug elsewhere
+        return 0
+
+
+def bound_mark(name: str, spec: Any, value: Any) -> Tuple[str, str]:
+    """(``sentence``, ``clause``) for a row with no travel left, or ``("", "")``.
+
+    Two shapes qualify.  A float already on its ceiling or its floor can move in one direction only,
+    and the widget hides that by clamping rather than by refusing.  A choice row with a single value
+    cannot move at all.  A choice row at the *end* of a longer list is deliberately not marked: the
+    list is on screen when the row opens, so the control already says what it can do, and the two
+    mode rows that sit first in their list today are there because the tokens are sorted, not
+    because anything has run out of travel.
+    """
+    module = arp_params()
+    if spec.kind == module.FLOAT:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return ("", "")
+        if number >= float(spec.maximum) - 1e-12:
+            shown = module.format_value(name, spec.maximum)
+            return (BOUNDED_CEILING_NOTE.format(shown), BOUNDED_CEILING_CLAUSE.format(shown))
+        if number <= float(spec.minimum) + 1e-12:
+            shown = module.format_value(name, spec.minimum)
+            return (BOUNDED_FLOOR_NOTE.format(shown), BOUNDED_FLOOR_CLAUSE.format(shown))
+        return ("", "")
+    if spec.kind in (module.COUNT, module.MODE) and len(spec.choices) == 1:
+        shown = module.format_value(name, spec.choices[0])
+        return (SINGLE_CHOICE_NOTE.format(shown), SINGLE_CHOICE_CLAUSE.format(shown))
+    return ("", "")
+
+
+def quiet_mark(name: str, state: Dict[str, Any], spec: Any = None,
+               lanes: Any = None, value: Any = None) -> Tuple[str, str, str]:
+    """Why a row the gate table calls live still cannot move a pixel, and where to point at it.
+
+    Returns ``(sentence, clause, witness)`` -- all empty for a row that can.  Ordered by how absolute
+    the fact is: a key with no lane reaches no pass at all, a swallowed value reaches one and loses
+    to its neighbour, and a bounded row can still move, in one direction.  The witness is the switch
+    the sentence tells a person to look at; it is empty for the cases that name no switch, which is
+    what keeps a click on such a row from jumping them to a row nothing to do with.
+    """
+    module = arp_params()
+    key = str(name)
+    lanes = module.lane_map() if lanes is None else lanes
+    if key not in lanes:
+        return (NO_LANE_NOTE, NO_LANE_CLAUSE, "")
+    for entry in SWALLOWED_ROWS:
+        if entry[0] == key and module.gate_value(entry[1], state):
+            return (entry[2], entry[3], entry[1])
+    if value is None:
+        value = module.gate_value(key, state)
+    spec = spec if spec is not None else module.spec(key)
+    sentence, clause = bound_mark(key, spec, value)
+    return (sentence, clause, "")
+
+
+def settling_note(state: Dict[str, Any]) -> str:
+    """The panel-wide line for a frame that is still averaging, or ``""`` when nothing is.
+
+    Two keys decide, both read the way a gate is: with the master switch down there is no ARP frame
+    to converge, and with ``taa.enable`` down the resolve is not accumulating -- it is a plain SMAA
+    pass over one frame, which is finished the moment it is drawn.
+    """
+    module = arp_params()
+    if not (module.gate_value(module.MASTER_KEY, state)
+            and module.gate_value(ACCUMULATION_KEY, state)):
+        return ""
+    text = SETTLING_NOTE
+    asks = _pump_frames()
+    if asks:
+        text = text + SETTLING_PUMP_NOTE.format(asks)
+    return SETTLING_SUMMARY_TITLE + text
+
+
+def quiet_summary(clauses: List[Tuple[str, str]], state: Dict[str, Any]) -> str:
+    """The line naming every quiet row, then the accumulation line, as one label's text.
+
+    The gate summary groups by switch because forty eight rows have five causes; this one has no
+    family to fold, so each clause carries its own reason and the whole line stays short.  Both
+    halves share :func:`_single_line` with the label that prints them, so what a test reads and what
+    a person reads are the same sentence.
+    """
+    module = arp_params()
+    parts: List[str] = []
+    if clauses:
+        shown = ["{0} ({1}) {2}.".format(module.label(name), name, clause)
+                 for name, clause in list(clauses)[:QUIET_KEYS]]
+        if len(clauses) > QUIET_KEYS:
+            shown.append("+{0} more.".format(len(clauses) - QUIET_KEYS))
+        parts.append(QUIET_SUMMARY_TITLE + " ".join(shown))
+    settling = settling_note(state)
+    if settling:
+        parts.append(settling)
+    return _single_line(" ".join(parts), QUIET_NOTE_LIMIT)
+
+
 def _single_line(value: Any, limit: int = 200) -> str:
     """Fold anything into one ASCII line fit for a status bar.
 
@@ -311,7 +555,8 @@ class _Row(object):
     """
 
     __slots__ = ("name", "spec", "host", "name_label", "check", "spin", "slider", "combo",
-                 "axes", "swatch", "reset", "guard", "inert", "gate", "tips")
+                 "axes", "swatch", "reset", "guard", "inert", "gate", "quiet", "quiet_clause",
+                 "witness", "tips")
 
     def __init__(self, name: str, spec: Any) -> None:
         self.name = name
@@ -332,6 +577,16 @@ class _Row(object):
         #: The key this row is waiting on -- the nearest one, which for several alternatives is
         #: the first the user could turn, not a claim that it is the only way.
         self.gate = ""
+        #: The second lane: the sentence for a row every switch in front of it is up for and the
+        #: picture still cannot be moved by.  "" when the row can move, and -- unlike ``inert`` --
+        #: when it is set the row is NOT dimmed, because nothing here is switched off.  Also on the
+        #: row's widget as ``property("arpQuiet")``.
+        self.quiet = ""
+        #: The same fact as the summary line prints it, which is shorter than the tooltip's.
+        self.quiet_clause = ""
+        #: The switch the quiet sentence blames, and what a click on a quiet row's name jumps to.
+        #: "" for the quiet cases that name no switch (no lane, no travel left).
+        self.witness = ""
         #: ``(widget, the tooltip it was built with)`` for every control that carries the mark.
         #: Kept because a row returning to live has to be handed back the table's own sentence
         #: rather than a reconstruction of it.
@@ -362,6 +617,9 @@ class _GateNameLabel(QLabel):
     :meth:`AdvancedRenderTab._refresh_gates` for why), so the mark has to sit where a person is
     already looking and be something they can act on.  The name column is both: it carries the
     colour change, and while the row is inert a click on it asks the panel to point at the gate.
+    A row the gate lane calls live and the quiet lane explains is clickable on the same terms --
+    :meth:`AdvancedRenderTab.focus_gate` falls back to the switch the quiet sentence blames -- but
+    it keeps its colour, because a dim name would say a switch is off.
     A live row hands the press back to ``QLabel``, which keeps the widget the plain label it was
     before any of this existed.
     """
@@ -373,7 +631,8 @@ class _GateNameLabel(QLabel):
         self._name = name
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt naming
-        if event.button() == Qt.LeftButton and self._tab.is_inert(self._name):
+        if event.button() == Qt.LeftButton and (self._tab.is_inert(self._name)
+                                                or self._tab.is_quiet(self._name)):
             self._tab.focus_gate(self._name)
             event.accept()
             return
@@ -415,6 +674,10 @@ class AdvancedRenderTab(QWidget):
         self.gate_note: Optional[QLabel] = None
         self._gate_text = ""
         self._gate_focus = ""
+        #: The quiet lane's line, under the gate line and kept the same way: a Python copy, so
+        #: :meth:`quiet_note` answers for a released panel and the label is only ever the display.
+        self.quiet_note_label: Optional[QLabel] = None
+        self._quiet_text = ""
 
         root = QVBoxLayout(self)
         root.setContentsMargins(theme.SPACING * 2, theme.SPACING * 2,
@@ -467,6 +730,7 @@ class AdvancedRenderTab(QWidget):
                     self._add_row(module.spec(name), heading=heading, title=title)
         self._add_inert_notes()
         self._add_gate_note()
+        self._add_quiet_note()
 
     def _add_row(self, spec: Any, heading: str = "", title: str = "") -> _Row:
         """Build one row out of one ``ArpParam``: name, control set, way back.
@@ -675,6 +939,25 @@ class AdvancedRenderTab(QWidget):
         self.host.layout().addWidget(self.gate_note)
         self._note_labels.append(self.gate_note)
 
+    def _add_quiet_note(self) -> None:
+        """The line under the gate line for rows that are on and unseen, built like the notes above.
+
+        Not merged into :meth:`_add_gate_note`: a gate sentence and a quiet sentence answer different
+        questions -- "turn this on first" against "this is on and the frame throws it away" -- and one
+        label would have to say both at once or drop one.  Same ``role``, same wrap, same selectable
+        text, because the panel already has a look for an inertness stated in prose.  Hidden until the
+        lane has something: at the shipped defaults every row is dim for a reason and has nothing left
+        to say here.
+        """
+        self.quiet_note_label = QLabel("", self.host)
+        self.quiet_note_label.setObjectName("arpQuietNote")
+        self.quiet_note_label.setProperty("role", "dim")
+        self.quiet_note_label.setWordWrap(True)
+        self.quiet_note_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.quiet_note_label.setVisible(False)
+        self.host.layout().addWidget(self.quiet_note_label)
+        self._note_labels.append(self.quiet_note_label)
+
     # ---------------------------------------------------------------- readout
     def parameter_names(self) -> List[str]:
         """Every key this panel shows, in table order."""
@@ -753,7 +1036,12 @@ class AdvancedRenderTab(QWidget):
         return dict((name, self.value_of(name)) for name in self._order)
 
     def _refresh_gates(self) -> None:
-        """Mark every row no pass reads in this state, and say which switch is holding it.
+        """Mark every row no pass reads in this state, and every row a pass reads and discards.
+
+        Two lanes, one walk: the gate lane comes from ``params.gate_reason`` and says which switch is
+        holding the row back; the quiet lane comes from :func:`quiet_mark` and says why a row with
+        every switch up still reaches no pixel.  A row can carry only one sentence, so a gated row
+        never grows a second one.
 
         Marking is not disabling, and that is a decision taken against the obvious
         implementation.  ``setEnabled(False)`` would be louder, and it would cost three things
@@ -769,28 +1057,44 @@ class AdvancedRenderTab(QWidget):
 
         Every write route ends here, so a parent flipping is enough to move its children: the
         marks come from the table on each pass and never from a copy of the last answer.
+
+        The quiet lane is decided in the same walk rather than a second one, and only for a row the
+        gate lane found live.  A gated row already has its answer -- nothing computes it -- and
+        stacking a second sentence about what would happen once it computed would be a claim about a
+        frame nobody can see.  The order also means one write per mark change: :meth:`_mark_row` skips
+        a row whose two lanes both stayed put, and a slider drag must not restyle the panel.
         """
         if self._disposed:
             return
         module = arp_params()
         state = self.gate_state()
+        lanes = module.lane_map()
         owners: Dict[str, int] = {}
+        clauses: List[Tuple[str, str]] = []
         for name in self._order:
             row = self._rows[name]
             reason = module.gate_reason(name, state)
             gate = module.primary_gate(name, state)
             key = "" if gate is None else gate.keys[0]
-            self._mark_row(row, reason, key)
+            if reason:
+                quiet, clause, witness = ("", "", "")
+            else:
+                quiet, clause, witness = quiet_mark(name, state, row.spec, lanes)
+            self._mark_row(row, reason, key, quiet, clause, witness)
             if key and reason:
                 owners[key] = owners.get(key, 0) + 1
+            if quiet:
+                clauses.append((name, clause))
         for row in self._rows.values():
             held = owners.get(row.name, 0)
             if row.host is not None and row.host.property("arpGateOwner") != held:
                 row.host.setProperty("arpGateOwner", held)
         self._write_gate_note(gate_summary(state))
+        self._write_quiet_note(quiet_summary(clauses, state))
 
-    def _mark_row(self, row: _Row, reason: str, gate: str) -> None:
-        """Put one row's gate state on its controls, or take it back off again.
+    def _mark_row(self, row: _Row, reason: str, gate: str, quiet: str = "",
+                  clause: str = "", witness: str = "") -> None:
+        """Put one row's two verdicts on its controls, or take them back off again.
 
         The sentence reaches the row four ways, because a panel is read four ways: the colour of
         the name column, the first line of each control's tooltip, the accessible description a
@@ -798,23 +1102,37 @@ class AdvancedRenderTab(QWidget):
         state without going through Qt's text.  A row whose state did not change is left alone
         entirely: writing a tooltip restyles a widget, and a slider drag would otherwise retint
         every row for each settled value.
+
+        Only the gate lane is allowed to dim the name, and only the gate lane writes ``arpInert``,
+        ``arpGate`` and the row's count of dependents: those four are the shipped vocabulary, and a
+        reader that counts them must keep counting the same thing.  The quiet lane therefore lands on
+        its own property, :meth:`AdvancedRenderTab.is_quiet` and the summary line, plus the tooltip and
+        the spoken description, which a row has to share -- one row, one sentence, gate first.
         """
-        if row.inert == reason and row.gate == gate:
+        if (row.inert == reason and row.gate == gate and row.quiet == quiet
+                and row.quiet_clause == clause and row.witness == witness):
             return
         row.inert = reason
         row.gate = gate
+        row.quiet = quiet
+        row.quiet_clause = clause
+        row.witness = witness
+        spoken = reason or quiet
         if row.host is not None:
             row.host.setProperty("arpInert", reason)
             row.host.setProperty("arpGate", gate)
+            row.host.setProperty("arpQuiet", quiet)
+            row.host.setProperty("arpWitness", witness)
         if row.name_label is not None:
             row.name_label.setStyleSheet(
                 "QLabel {{ color: {0}; background: transparent; border: none; }}".format(
                     theme.PALETTE["fg_dim"] if reason else theme.PALETTE["fg"]))
+            clickable = bool(reason and gate) or bool(quiet and witness)
             row.name_label.setCursor(
-                Qt.PointingHandCursor if reason else Qt.ArrowCursor)
+                Qt.PointingHandCursor if clickable else Qt.ArrowCursor)
         for widget, base in row.tips:
-            widget.setToolTip(_marked_tip(reason, base))
-            widget.setAccessibleDescription(reason)
+            widget.setToolTip(_marked_tip(spoken, base))
+            widget.setAccessibleDescription(spoken)
 
     def _write_gate_note(self, text: str) -> None:
         """Set the line under the rows, keeping a Python copy for :meth:`panel_state`."""
@@ -823,6 +1141,19 @@ class AdvancedRenderTab(QWidget):
             return
         self.gate_note.setText(text)
         self.gate_note.setVisible(bool(text))
+
+    def _write_quiet_note(self, text: str) -> None:
+        """Set the quiet lane's line the same way, for the same reason.
+
+        The Python copy is written before the Qt guard so that a panel whose label is gone -- disposed,
+        or never built on a headless tree -- still answers :meth:`quiet_note` with the text the marks
+        describe, exactly as :meth:`_write_gate_note` does for the lane above it.
+        """
+        self._quiet_text = text
+        if self.quiet_note_label is None or self.quiet_note_label.text() == text:
+            return
+        self.quiet_note_label.setText(text)
+        self.quiet_note_label.setVisible(bool(text))
 
     # ------------------------------------------------------- gate readout doors
     def is_inert(self, name: str) -> bool:
@@ -836,7 +1167,11 @@ class AdvancedRenderTab(QWidget):
         return _single_line(row.inert) if row is not None else ""
 
     def gate_of(self, name: str) -> str:
-        """The key ``name`` is waiting on, or ``""``: what :meth:`focus_gate` would jump to."""
+        """The key ``name`` is waiting on, or ``""``: the gate lane's half of :meth:`jump_key`.
+
+        Deliberately the gate and nothing else, because that is what ``arpGate`` on the row widget
+        carries and what the shipped tests read.  A quiet row's target lives on :meth:`witness_of`.
+        """
         row = self._rows.get(str(name))
         return str(row.gate) if row is not None else ""
 
@@ -848,9 +1183,51 @@ class AdvancedRenderTab(QWidget):
         """The panel-wide line under the rows, or ``""`` when nothing is being held back."""
         return _single_line(self._gate_text, GATE_NOTE_LIMIT)
 
+    # ------------------------------------------------------- quiet readout doors
+    def is_quiet(self, name: str) -> bool:
+        """Whether ``name`` is live by the gate table and still cannot move the picture.
+
+        Kept apart from :meth:`is_inert` on purpose.  The two words mean different things to a
+        caller: an inert row needs a switch moved, a quiet row needs a decision explained, and a tool
+        that counts one must not start counting the other.
+        """
+        row = self._rows.get(str(name))
+        return bool(row is not None and row.quiet)
+
+    def quiet_reason(self, name: str) -> str:
+        """The sentence the quiet lane shows for ``name``; ``""`` when there is nothing to say."""
+        row = self._rows.get(str(name))
+        return _single_line(row.quiet, QUIET_REASON_LIMIT) if row is not None else ""
+
+    def witness_of(self, name: str) -> str:
+        """The switch a quiet row's sentence blames, or ``""`` when it blames no switch."""
+        row = self._rows.get(str(name))
+        return str(row.witness) if row is not None else ""
+
+    def quiet_rows(self) -> List[str]:
+        """Every key the panel marks quiet, in table order."""
+        return [name for name in self._order if self._rows[name].quiet]
+
+    def quiet_note(self) -> str:
+        """The quiet lane's line, including the accumulation sentence when it applies."""
+        return _single_line(self._quiet_text, QUIET_NOTE_LIMIT)
+
+    def jump_key(self, name: str) -> str:
+        """The key a click on ``name``'s name column leads to: its gate first, else its witness.
+
+        One door rather than two call sites, so the row, the cursor and the click cannot disagree
+        about where they point.  A gated row is never asked about its witness: the switch that has to
+        move is the one the gate sentence already named.
+        """
+        return self.gate_of(name) or self.witness_of(name)
+
     def gate_control(self, name: str) -> Optional[QWidget]:
-        """The widget a person has to move before ``name`` can do anything."""
-        row = self._rows.get(self.gate_of(name))
+        """The widget a person has to move before ``name`` can do anything.
+
+        The row this finds is the gate's for an inert row and the witness's for a quiet one -- in both
+        cases it is the control the sentence on screen just named.
+        """
+        row = self._rows.get(self.jump_key(name))
         if row is None:
             return None
         editors = row.editors()
@@ -864,10 +1241,12 @@ class AdvancedRenderTab(QWidget):
         The "point at it" half of contract 10.3's answer.  A key named in a tooltip is only
         useful if the row can be found, so the name column is clickable and this is what a click
         runs: the gate's row is scrolled into view and its control takes focus, which is also how
-        a keyboard user reaches the same place.  Nothing is emitted and no command is sent --
-        this is navigation inside the panel, not an edit of the session.
+        a keyboard user reaches the same place.  A quiet row lands on the switch its sentence blames,
+        which is why the method covers both lanes: naming a switch in a sentence and leaving the
+        person to find it is the same dead end a tooltip without a target is.  Nothing is emitted and
+        no command is sent -- this is navigation inside the panel, not an edit of the session.
         """
-        key = self.gate_of(name)
+        key = self.jump_key(name)
         control = self.gate_control(name)
         row = self._rows.get(key)
         if not key or control is None or row is None:
@@ -1262,6 +1641,8 @@ class AdvancedRenderTab(QWidget):
             "values": self.displayed() if not self._disposed else {},
             "inert": [] if self._disposed else self.inert_rows(),
             "inert_note": self.inert_note(),
+            "quiet": [] if self._disposed else self.quiet_rows(),
+            "quiet_note": self.quiet_note(),
         }
 
     def frames_taken(self) -> int:
@@ -1330,6 +1711,8 @@ class AdvancedRenderTab(QWidget):
         self.gate_note = None
         self._gate_text = ""
         self._gate_focus = ""
+        self.quiet_note_label = None
+        self._quiet_text = ""
         self._facade = None
 
 
