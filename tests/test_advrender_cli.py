@@ -308,6 +308,37 @@ class ArpRoundTripTest(_ArpCase):
         self.assertIn("wants one of: 4, 8, 16, 32", outside["error"], outside["error"])
         self.assertEqual(self.session.arp_state()["shadow.samples"], 32, outside["error"])
 
+    def test_the_resolution_row_round_trips_at_every_stop_the_owner_declares(self):
+        """``arp dfao.resolution <value>`` still means the row it always meant.
+
+        The row now carries a second job -- the voxel it sets is the width of the DFAO
+        tap kernel, so a value that arrives as a string, gets clamped on the way to the
+        table, or fails to read back is a picture bug and not a cosmetic one. The verb
+        must still take the ladder as an int, keep it as an int, answer it in the text it
+        was given, refuse what is not on the ladder, and leave the old value standing.
+        """
+        for written in ("32", "64", "128"):
+            reply = self.run_line("arp dfao.resolution %s" % written)
+            self.assertTrue(reply["ok"], reply["error"])
+            self.assertIsInstance(reply["value"], int, reply)
+            self.assertEqual(reply["value"], int(written), reply)
+            self.assertNotEqual(reply["value"], written,
+                                "the reply handed back the text that was typed")
+            self.assertEqual(reply["text"], written, reply)
+            self.assertEqual(reply["state"]["dfao.resolution"], int(written), reply)
+            self.assertEqual(self.session.arp_state()["dfao.resolution"], int(written),
+                             "the session table lost what the verb reported")
+            again = self.run_line("arp dfao.resolution")
+            self.assertTrue(again["ok"], again["error"])
+            self.assertEqual(again["value"], int(written),
+                             "the read-back of the row just written disagrees")
+            self.assertIsInstance(again["value"], int, again)
+        outside = self.run_line("arp dfao.resolution 96")
+        self.assertFalse(outside["ok"], "a resolution off the declared ladder was accepted")
+        self.assertIn("wants one of: 32, 64, 128", outside["error"], outside["error"])
+        self.assertEqual(self.session.arp_state()["dfao.resolution"], 128,
+                         "the refusal moved the row it refused")
+
     def test_the_switch_key_moves_the_table_lane_and_the_session_flag_together(self):
         off = self.run_line("arp %s" % SWITCH)
         self.assertTrue(off["ok"], off["error"])

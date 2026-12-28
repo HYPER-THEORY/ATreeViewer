@@ -392,8 +392,11 @@ ARP_PARAMS = (
        "Edge of the distance field volume in voxels. A new value rebuilds the volume, and "
        "a rebuild walks the box table once per voxel, so a full 512-box table nearly "
        "doubles the stage against 128 boxes (12 ms against 6 ms over a 512x256 frame at 64 "
-       "voxels, wall clock including the read-back). The asset or its representation "
-       "decides the contents."),
+       "voxels, wall clock including the read-back). The voxel is also the width of the tap "
+       "kernel, so this row weights occlusion as well as sizing it: a coarse field cannot "
+       "tell a near hit from a far one and falls back on the range falloff alone, a fine "
+       "one lets a contact outweigh the far wall of the box. The asset or its "
+       "representation decides the contents."),
     _f("dfao.range", GROUP_DFAO, "DFAO Range", 0.5, 0.0, 1.0, 0.01,
        "Distance over which the field occludes, in scene radii. Beyond it the field reads "
        "as fully open. Every ray starts inside the box its own draw contributed, which "

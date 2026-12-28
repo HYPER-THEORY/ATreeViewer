@@ -612,8 +612,9 @@ fn cs_dfao_build(@builtin(global_invocation_id) gid: vec3<u32>) {
 // R1 sequence, no RNG -- sphere-traced through the field: a texel value is
 // remaining clearance in world units, so the trace step IS the distance field,
 // which is how the volume skips its own empty regions. A trace that shrinks
-// below the step floor is a hit; its weight decays with distance over
-// dfao.range; dfao.power is the final exponent.
+// below the step floor is a hit; its weight is arp_ao_tap_weight -- the solid
+// angle a field cell subtends at the shaded point, gated by the query's own
+// reach -- and dfao.power is the final exponent.
 //
 // Self-occlusion, and why neither the field nor a geometric guess can answer it.
 // Every box in the table is a draw's WORLD AABB, so the shaded point sits inside
@@ -641,9 +642,11 @@ fn cs_dfao_build(@builtin(global_invocation_id) gid: vec3<u32>) {
 // scored with that fraction in both places it matters:
 //
 //   * the hit keeps its shape -- solid, near, heavy -- but is worth only fill of it.
-//     A closed box scores exactly as shipped, and the walk and the march around it are
-//     untouched, so every law written against box-shaped fixtures still measures the
-//     same arithmetic. A hull that is mostly air is allowed to say "blocked" at only
+//     A closed box leaves the walk and the march around it untouched, so every law
+//     written against box-shaped fixtures still measures the same arithmetic; the
+//     distance factor fill multiplies is arp_ao_tap_weight's, and it is bounded by
+//     the weight the shipped range falloff already granted that same tap. A hull
+//     that is mostly air is allowed to say "blocked" at only
 //     that fraction of its strength, which is what the term was always meant to report: the
 //     fraction of the hemisphere a body covers, not whether a bounding volume reaches.
 //
@@ -667,7 +670,8 @@ fn cs_dfao_build(@builtin(global_invocation_id) gid: vec3<u32>) {
 // stretch of clear air, and a box distance is 1-Lipschitz -- which is what keeps
 // the walk count at ARP_AO_SELF_GUARDS per ray instead of one per tap. The field
 // still decides where the walks happen and how far each one reaches, so
-// dfao.resolution and dfao.steps stay load-bearing.
+// dfao.resolution and dfao.steps stay load-bearing -- and resolution now carries
+// a second weight, because the voxel it sets is the width of the tap kernel.
 // ---------------------------------------------------------------------------
 @group(3) @binding(4) var arp_ao_field_tex: texture_3d<f32>;
 @group(3) @binding(5) var arp_ao_samp: sampler;
@@ -679,6 +683,65 @@ fn arp_ao_field_uv(par: ArpParams, world: vec3<f32>) -> vec3<f32> {
     let lo = arp_ao_boxes[0].xyz - vec3<f32>(range_w);
     let hi = arp_ao_boxes[1].xyz + vec3<f32>(range_w);
     return (world - lo) / max(hi - lo, vec3<f32>(1.0e-5));
+}
+
+// The edge of one voxel of the field, in world units. cs_dfao_build lays
+// arp_ao_scratch.y^3 cells over the scene AABB inflated by range_w, which is the
+// same lo/hi map arp_ao_field_uv reads, so the two cannot disagree about where a
+// cell is. The mean of the three cell edges is taken because the kernel is
+// isotropic and the volume is not: a flat wide scene has a coarse x and a fine
+// y, and what bounds localisation is the length the grid actually spends.
+fn arp_ao_voxel_edge(range_w: f32) -> f32 {
+    let res = max(arp_ao_scratch.y, 1u);
+    let lo = arp_ao_boxes[0].xyz - vec3<f32>(range_w);
+    let hi = arp_ao_boxes[1].xyz + vec3<f32>(range_w);
+    let cell = (hi - lo) / vec3<f32>(f32(res));
+    return max((cell.x + cell.y + cell.z) / 3.0, 1.0e-5);
+}
+
+// arp_ao_tap_weight -- what one DFAO hit is worth, by how far away it is.
+//
+// A tap is not a binary blocker. The field localises a hit to one cell, and a
+// body one cell across takes light off the shaded point in proportion to the
+// solid angle it subtends there, which falls with the square of its distance:
+// g(t) = k^2 / (k^2 + t^2), k the voxel edge. That is a statement about the tap
+// rather than about the query, which is the model the ruling asked for: the
+// shipped weight was 1 - t / range_w, a straight line off dfao.range that let a
+// tap at the far wall keep a third of a contact's authority and left
+// dfao.resolution able to say nothing at all about the picture.
+//
+// k is one voxel, and that is the matched-filter bound rather than a knob. The
+// march's read is a trilinear sample of a res^3 grid, so two hits inside one
+// cell of each other are the SAME measurement, and a kernel narrower than the
+// cell would credit distance detail cs_dfao_build never wrote. It is also why
+// dfao.resolution now moves the weighting as well as the volume: a coarse field
+// has a wide k, the ratio flattens toward one and the tap falls back on the
+// range falloff alone, while a fine field has a narrow k, so the falloff is
+// steep and a contact outranks the far wall outright.
+//
+// The range factor is kept rather than replaced. cs_dfao_build defines the
+// volume to read fully open at range_w and the march breaks there, so a tap
+// beyond the query occludes nothing and the product is exactly 0 at the wall: a
+// tap the wall refuses and a tap the wall outreaches answer alike, which is what
+// leaves no step along the volume's edge. Anchoring the ratio at the lift then
+// bounds the kernel by the weight the shipped falloff already granted that same
+// tap -- the ruling moves weight toward contacts, it does not deepen a tap past
+// what the query itself claimed -- and it keeps the lane away from the zero a
+// fully enclosed texel would otherwise reach, which is the difference between a
+// dark crevice and a texel that has stopped answering its own material.
+//
+// render/advrender/ao.py mirrors both entries as dfao_voxel_edge and
+// dfao_tap_weight for the device-free laws in tests/test_advrender_ao.py, which
+// pin the arithmetic below by text so a drift cannot leave the mirror describing
+// a march the GPU no longer runs.
+fn arp_ao_tap_weight(t: f32, voxel: f32, range_w: f32, near: f32) -> f32 {
+    if (near >= range_w) {
+        return 0.0;
+    }
+    let k2 = voxel * voxel;
+    let n2 = near * near;
+    let reach = max(1.0 - t / range_w, 0.0);
+    return clamp(reach * (k2 + n2) / max(k2 + t * t, 1.0e-9), 0.0, 1.0);
 }
 
 // Cosine-weighted hemisphere direction from two low discrepancy numbers; the
@@ -718,6 +781,10 @@ fn cs_dfao_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
     let rot = arp_r1(u32(cam.jitter.z), arp_hash2(f32(coord.x) + 17.0, f32(coord.y) + 3.0));
     let rays = min(max(par.dfao_steps, 1u), ARP_MAX_SAMPLES);
     let step_floor = max(range_w * 0.1, 1.0e-4);
+    // The lift is where the query's authority starts, so it is the near anchor of
+    // the tap kernel; the voxel is its width. Both are per-frame constants.
+    let lift = step_floor * 1.5;
+    let voxel = arp_ao_voxel_edge(range_w);
     var occ_sum = 0.0;
     var used = 0.0;
     for (var k: u32 = 0u; k < ARP_MAX_SAMPLES; k = k + 1u) {
@@ -726,7 +793,7 @@ fn cs_dfao_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
             arp_r1(k + 1u, rot), arp_r1(k + 7u, rot * 0.5));
         // Lift the origin off the surface so the field cannot read the sheet the
         // sample sits on; the owned-box exclusion below is what handles the volume.
-        var t = step_floor * 1.5;
+        var t = lift;
         var hit = 0.0;
         var guards = 0u;
         var span_at = -1.0;      // march distance of the last ownership walk
@@ -771,8 +838,10 @@ fn cs_dfao_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // A foreign box does fill this tap, so the ray is blocked. How much
                 // of a block it is -- the whole hemisphere or the tenth of it that has
                 // petals in it -- is the box's own answer, and for a closed box that
-                // answer is 1.0, which leaves this arithmetic exactly the shipped one.
-                hit = open_fill * clamp(1.0 - t / range_w, 0.0, 1.0);
+                // answer is 1.0. What the tap is worth from here is the other
+                // factor's business: arp_ao_tap_weight scores the distance, and it
+                // moves for a closed box and a sparse hull alike.
+                hit = open_fill * arp_ao_tap_weight(t, voxel, range_w, lift);
                 break;   // hit and stop
             }
         }

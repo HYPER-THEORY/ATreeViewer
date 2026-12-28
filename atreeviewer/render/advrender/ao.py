@@ -124,7 +124,7 @@ _UF = wgpu.ShaderStage.COMPUTE
 
 __all__ = ["AoStage", "AO_SHADER", "AO_INCLUDES", "MAX_BOXES", "NO_BOX",
            "LANE_GTAO", "LANE_DFAO", "LANE_CONTACT", "scratch_bytes",
-           "contact_start_distance"]
+           "contact_start_distance", "dfao_voxel_edge", "dfao_tap_weight"]
 
 
 def _default_module_provider(device, name, includes):
@@ -227,6 +227,95 @@ def contact_start_distance(min_distance, length, scene_radius=None):
     length_max = max(reach * scene_r, _CONTACT_WORLD_FLOOR)
     ceiling = _f32(length_max * 0.5 / scene_r)
     return asked, min(max(asked, 0.0), ceiling), ceiling
+
+
+#: World-unit floor ``arp_ao_voxel_edge`` writes under the scene AABB -- ``max(cell,
+#: 1.0e-5)`` -- which is what keeps a collapsed volume from narrowing the kernel to
+#: nothing rather than to the reach falloff.
+_DFAO_VOXEL_FLOOR = 1.0e-5
+
+
+def dfao_voxel_edge(scene_lo, scene_hi, range_w, res):
+    # type: (object, object, object, object) -> Optional[float]
+    """One voxel of the DFAO volume, as the world length ``arp_ao_voxel_edge`` uses.
+
+    The host mirror of the entry's own lines::
+
+        let res = max(arp_ao_scratch.y, 1u);
+        let lo = arp_ao_boxes[0].xyz - vec3<f32>(range_w);
+        let hi = arp_ao_boxes[1].xyz + vec3<f32>(range_w);
+        let cell = (hi - lo) / vec3<f32>(f32(res));
+        return max((cell.x + cell.y + cell.z) / 3.0, 1.0e-5);
+
+    The volume is the scene AABB inflated by ``dfao.range`` in world units, swept on a
+    ``dfao.resolution`` cubed grid, so this is the length under which the field cannot
+    localise a hit at all -- two taps one cell apart are the same trilinear read -- and
+    therefore the width of the kernel :func:`dfao_tap_weight` scores a hit with. That is
+    the one place ``dfao.resolution`` reaches into the shading instead of stopping at the
+    allocation: halving it doubles this edge and flattens the weighting onto the reach
+    falloff alone. Each input goes through float32 because that is the arithmetic the
+    pass runs. ``None`` for a malformed table or a non-finite number, which is an input
+    the entry could not build a volume from either.
+    """
+    try:
+        rng = _f32(range_w)
+        edge = int(res)
+        lo = np.asarray(scene_lo, dtype=_FLOAT32).reshape(-1)
+        hi = np.asarray(scene_hi, dtype=_FLOAT32).reshape(-1)
+    except (TypeError, ValueError):
+        return None
+    if lo.size != 3 or hi.size != 3:
+        return None
+    values = [rng, edge] + lo.tolist() + hi.tolist()
+    if not all(math.isfinite(float(v)) for v in values):
+        return None
+    res_f = _f32(max(edge, 1))
+    cell = ((hi + _f32(rng)) - (lo - _f32(rng))) / res_f
+    mean = _f32((cell[0] + cell[1] + cell[2]) / _f32(3.0))
+    return max(float(mean), _DFAO_VOXEL_FLOOR)
+
+
+def dfao_tap_weight(t, voxel, range_w, near):
+    # type: (object, object, object, object) -> Optional[float]
+    """What one DFAO hit at distance ``t`` is worth, mirrored from the shader.
+
+    The host mirror of ``arp_ao_tap_weight``::
+
+        if (near >= range_w) { return 0.0; }
+        let k2 = voxel * voxel;
+        let n2 = near * near;
+        let reach = max(1.0 - t / range_w, 0.0);
+        return clamp(reach * (k2 + n2) / max(k2 + t * t, 1.0e-9), 0.0, 1.0);
+
+    The solid angle a blocker one voxel across subtends at the shaded point,
+    ``k^2 / (k^2 + t^2)``, anchored at the march's lift so the ratio is 1 for a contact
+    and falling from there, multiplied by the reach factor the march already used, which
+    carries the whole term to exactly 0 at ``range_w``. Both halves are needed: the ratio
+    alone leaves a tap at the wall of the volume saying "not quite zero" where the query
+    says "nothing", and the reach alone is the shipped straight line that never mentions
+    the voxel. This is the distance half only -- the march multiplies it by the hull fill,
+    which is a property of the occluder rather than of the gap -- and ``None`` for an
+    input the entry could not evaluate, following :func:`contact_start_distance` in
+    running the arithmetic at float32 so the note agrees with the pass instead of
+    re-deriving it in a second precision.
+    """
+    try:
+        d = _f32(t)
+        k = _f32(voxel)
+        r = _f32(range_w)
+        n = _f32(near)
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in (d, k, r, n)):
+        return None
+    if n >= r:
+        return 0.0
+    k2 = _f32(k * k)
+    n2 = _f32(n * n)
+    reach = max(_f32(1.0 - _f32(d / r)), 0.0)
+    num = _f32(reach * _f32(k2 + n2))
+    den = max(_f32(k2 + _f32(d * d)), 1.0e-9)
+    return min(max(num / den, 0.0), 1.0)
 
 
 def _as_f32_array(value, count: int) -> Optional[np.ndarray]:

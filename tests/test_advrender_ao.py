@@ -1076,6 +1076,358 @@ class TestAoCpuHelpers(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# The DFAO tap kernel (CPU tier: the weighting is a device-free fact)
+# ---------------------------------------------------------------------------
+
+
+class TestDfaoTapKernelCPU(unittest.TestCase):
+    """A DFAO hit is worth the angle it subtends, not a share of the range.
+
+    The shipped march scored a hit at distance ``t`` with ``1 - t / range_w``: a straight
+    ramp off ``dfao.range`` that made a tap's weight a question about the QUERY and never
+    about the tap, and left ``dfao.resolution`` sizing the volume while saying nothing
+    about the picture (``README.md`` records 32/64/128 as buying rebuild cost and no
+    difference). The owner's ruling replaces it with a distance weighting: a sample close
+    to the shaded point counts for more than one at the far wall of the box.
+
+    The kernel is the solid angle a blocker one voxel across subtends at the shaded point
+    -- ``k^2 / (k^2 + t^2)``, anchored at the march's lift so a contact carries the whole
+    of it -- times the reach factor the march already used, which is what carries the
+    product to exactly 0 at the box wall the build defines as fully open. Anchoring at
+    the lift also bounds the kernel by the weight the shipped ramp granted that same tap:
+    the ruling moves weight toward contacts, it does not deepen any tap past what the
+    query itself claimed. These cases pin the arithmetic (``ao.dfao_tap_weight`` and
+    ``ao.dfao_voxel_edge`` mirror the two WGSL entries), pin the entries by text so the
+    mirror cannot drift, and march a fake field whose weighted answer is written out in
+    decimals a reader can re-derive in longhand.
+
+    Constants throughout: ``range_w`` 1.0, ``voxel`` 0.25, lift ``max(0.1, 1e-4) * 1.5`` =
+    0.15, so ``k^2 + n^2 = 0.0625 + 0.0225 = 0.085`` and the reachable window is
+    0.15 .. 1.0.
+    """
+
+    RANGE = 1.0
+    VOXEL = 0.25
+
+    def lift(self, range_w=None):
+        """The march's own first tap: ``step_floor * 1.5`` in world units."""
+        rng = self.RANGE if range_w is None else range_w
+        return max(rng * 0.1, 1.0e-4) * 1.5
+
+    def by_hand(self, t, voxel=None, range_w=None, near=None):
+        """``max(1 - t / r, 0) * (k^2 + n^2) / (k^2 + t^2)``, in float64."""
+        k = self.VOXEL if voxel is None else voxel
+        r = self.RANGE if range_w is None else range_w
+        n = self.lift() if near is None else near
+        if n >= r:
+            return 0.0
+        return max(1.0 - t / r, 0.0) * (k * k + n * n) / (k * k + t * t)
+
+    def weight(self, t, voxel=None, range_w=None, near=None):
+        return ao_mod.dfao_tap_weight(
+            t, self.VOXEL if voxel is None else voxel,
+            self.RANGE if range_w is None else range_w,
+            self.lift() if near is None else near)
+
+    def march(self, hits, voxel=None, range_w=None, power=1.0):
+        """``cs_dfao_sample``'s accumulation over a fake field, replayed by hand.
+
+        ``hits`` is the ``(distance, hull fill)`` pair the box walk returns for each ray,
+        which is all the entry knows when it scores one: the tap it stopped on and how much
+        of the toucher is geometry rather than a filled triangle.
+        """
+        rng = self.RANGE if range_w is None else range_w
+        near = self.lift(rng)
+        occ = 0.0
+        for t, fill in hits:
+            # 0.15 and ``max(0.1, 1e-4) * 1.5`` are the same float32 tap and different
+            # float64 ones; the guard is against a tap the march could not reach.
+            self.assertGreaterEqual(t, near - 1.0e-12,
+                                    "a tap under the lift never happens")
+            self.assertLess(t, rng, "a tap past the wall never happens")
+            occ += fill * ao_mod.dfao_tap_weight(
+                t, self.VOXEL if voxel is None else voxel, rng, near)
+        vis = max(1.0 - occ / len(hits), 0.0)
+        return vis ** power
+
+    # -- the mirror is only honest while it matches the entry ------------------
+
+    def test_the_shader_still_scores_a_hit_with_the_kernel_this_file_mirrors_it(self):
+        """The two WGSL entries are the authority; a drift re-reads this file."""
+        with open(os.path.join(SHADER_DIR, "arp_ao.wgsl"), encoding="utf-8") as handle:
+            text = handle.read()
+        kernel = text[text.index("fn arp_ao_tap_weight("):]
+        kernel = kernel[:kernel.index("\n}") + 2]
+        for line in (
+            "    if (near >= range_w) {",
+            "    let k2 = voxel * voxel;",
+            "    let n2 = near * near;",
+            "    let reach = max(1.0 - t / range_w, 0.0);",
+            "    return clamp(reach * (k2 + n2) / max(k2 + t * t, 1.0e-9), 0.0, 1.0);",
+        ):
+            self.assertEqual(1, kernel.count(line),
+                             "arp_ao_tap_weight no longer spells %r" % line)
+        edge = text[text.index("fn arp_ao_voxel_edge("):]
+        edge = edge[:edge.index("\n}") + 2]
+        for line in (
+            "    let res = max(arp_ao_scratch.y, 1u);",
+            "    let cell = (hi - lo) / vec3<f32>(f32(res));",
+            "    return max((cell.x + cell.y + cell.z) / 3.0, 1.0e-5);",
+        ):
+            self.assertEqual(1, edge.count(line),
+                             "arp_ao_voxel_edge no longer spells %r" % line)
+        entry = text[text.index("fn cs_dfao_sample("):]
+        entry = entry[:entry.index("\n}") + 2]
+        self.assertEqual(1, entry.count("    let lift = step_floor * 1.5;"))
+        self.assertEqual(1, entry.count(
+            "    let voxel = arp_ao_voxel_edge(range_w);"))
+        self.assertEqual(1, entry.count("        var t = lift;"))
+        self.assertEqual(1, entry.count(
+            "                hit = open_fill * arp_ao_tap_weight(t, voxel, range_w,"
+            " lift);"))
+        # The ramp this kernel replaces is gone, not merely unused beside it.
+        self.assertNotIn("clamp(1.0 - t / range_w, 0.0, 1.0)", text)
+
+    def test_the_volume_the_kernel_measures_is_the_volume_the_build_wrote(self):
+        """The kernel's voxel is the build's grid, or resolution means two things."""
+        with open(os.path.join(SHADER_DIR, "arp_ao.wgsl"), encoding="utf-8") as handle:
+            text = handle.read()
+        # cs_dfao_build, arp_ao_field_uv and arp_ao_voxel_edge all inflate the scene
+        # AABB by range_w; a fourth spelling would be a fourth opinion on the map, and
+        # a kernel measured against a different grid than the field it reads is wrong in
+        # a way no picture localises.
+        self.assertEqual(3, text.count("arp_ao_boxes[0].xyz - vec3<f32>(range_w);"),
+                         "the volume's near corner is derived more than three times")
+        self.assertEqual(3, text.count("arp_ao_boxes[1].xyz + vec3<f32>(range_w);"))
+
+    # -- the kernel's own shape ------------------------------------------------
+
+    def test_the_kernel_is_the_ramp_at_the_lift_and_zero_at_the_box_wall(self):
+        """Both ends of the window, and nothing between them out of order.
+
+        At the lift the ratio is exactly 1, so the kernel hands that tap the same weight
+        the shipped ramp did -- 0.85 here -- and it never hands a tap more than the ramp
+        would have. At the wall the reach factor is 0, so the product is 0 and a tap the
+        volume refuses matches a tap past it.
+        """
+        near = self.lift()
+        self.assertAlmostEqual(0.85, self.weight(near), places=6)
+        self.assertEqual(0.0, self.weight(self.RANGE))
+        steps = [near + (self.RANGE - near) * i / 16.0 for i in range(17)]
+        weights = [self.weight(t) for t in steps]
+        self.assertTrue(all(later < earlier for earlier, later in zip(
+            weights, weights[1:])), "the tap weight is not strictly falling: %s"
+            % weights)
+        self.assertTrue(all(0.0 <= w <= 1.0 for w in weights))
+
+    def test_no_tap_is_worth_more_than_the_ramp_paid_it(self):
+        """The conservatism the anchor buys: the term moves, it does not deepen.
+
+        ``(k^2 + n^2) / (k^2 + t^2)`` is at most 1 for every tap the march can stop on,
+        so weighting a hit by the kernel can only ever take authority away from a far tap
+        and never give it one. Whatever the picture does, it cannot come out darker than
+        the shipped arithmetic at the same ``dfao.range`` and ``dfao.power``.
+        """
+        for t in (0.15, 0.2, 0.4, 0.7, 0.999, 1.0, 1.3):
+            shipped = max(1.0 - t / self.RANGE, 0.0)
+            self.assertLessEqual(self.weight(t), shipped + 1.0e-7,
+                                 "tap at %s: kernel %r, ramp %r"
+                                 % (t, self.weight(t), shipped))
+        self.assertAlmostEqual(0.85, self.weight(self.lift()), places=6,
+                               msg="equality belongs at the lift and nowhere later")
+
+    def test_a_near_hit_outranks_the_far_wall_by_the_inverse_square_law(self):
+        """The owner's sentence, as arithmetic: close counts for more than far.
+
+        The mid numbers are ``(1 - t) * 0.085 / (0.0625 + t^2)`` written in longhand, not
+        read back from the mirror: t 0.25 leaves 0.06375 / 0.125, t 0.5 leaves
+        0.0425 / 0.3125, t 0.75 leaves 0.02125 / 0.625. A tap three times as far out is
+        worth a twelfth of the nearer one, where the ramp called the same pair a factor of
+        two, and half of a contact's weight is spent before the ray has crossed 0.54 of a
+        voxel -- which is the softening doing its job: the field cannot localise inside a
+        cell, so the fall starts one cell out.
+        """
+        for t in (0.2, 0.35, 0.5, 0.75, 0.9):
+            self.assertAlmostEqual(self.by_hand(t), self.weight(t), places=6,
+                                   msg="tap at %s" % t)
+        self.assertAlmostEqual(0.51, self.weight(0.25), places=6)
+        self.assertAlmostEqual(0.136, self.weight(0.5), places=6)
+        self.assertAlmostEqual(0.034, self.weight(0.75), places=6)
+        contact = self.weight(self.lift())
+        self.assertGreater(self.weight(0.2), 8.0 * self.weight(0.6),
+                           "a tap three times closer is worth less than eight times more")
+        self.assertGreater(self.weight(0.28), 0.5 * contact)
+        self.assertLess(self.weight(0.29), 0.5 * contact)
+        self.assertLess((0.284 - self.lift()) / self.VOXEL, 0.6)
+
+    # -- a fake field, weighted by hand ---------------------------------------
+
+    def test_a_fake_field_march_lands_the_weighted_value_by_hand(self):
+        """Two rays, two distances, one number a reader can re-derive in longhand.
+
+        Both boxes closed (fill 1.0). The near ray stops on the lift and keeps the whole
+        0.85. The far ray stops at t = 0.55, where the reach factor is 0.45 and the angle
+        ratio is ``0.085 / (0.0625 + 0.3025) = 0.085 / 0.365``:
+
+            0.45 * 0.085 / 0.365 = 0.038250 / 0.365 = 0.1047945
+
+        and the lane is ``1 - (0.85 + 0.1047945) / 2`` = 0.5226027. The same field under
+        the shipped ramp scored the two taps 0.85 and 0.45 for a lane of 0.35: the wall tap
+        kept more than half of the contact's authority, and that is the model this replaces.
+        """
+        far = 0.038250 / 0.365
+        self.assertAlmostEqual(0.1047945, far, places=6)
+        got = self.march([(0.15, 1.0), (0.55, 1.0)])
+        self.assertAlmostEqual(0.5226027, got, places=6)
+        self.assertAlmostEqual(1.0 - (0.85 + far) / 2.0, got, places=7)
+        self.assertGreater(got, 0.35,
+                           "the kernel must occlude LESS than the ramp at the wall")
+        self.assertAlmostEqual(got * got,
+                               self.march([(0.15, 1.0), (0.55, 1.0)], power=2.0),
+                               places=9, msg="dfao.power is still the outer exponent")
+
+    def test_a_sparse_hull_and_a_closed_box_differ_only_by_fill(self):
+        """The kernel multiplies the hull fraction; it does not replace it.
+
+        The ruling moved the distance factor and nothing else, so a row whose triangles
+        spread over a tenth of its box still scores a tenth of the tap, at whatever
+        distance that tap is worth.
+        """
+        for t in (0.15, 0.4, 0.9):
+            self.assertAlmostEqual(0.1 * self.weight(t), 1.0 - self.march([(t, 0.1)]),
+                                   places=6)
+        self.assertAlmostEqual(1.0 - self.march([(0.4, 1.0)]),
+                               2.0 * (1.0 - self.march([(0.4, 0.5)])), places=6)
+
+    def test_the_weighting_is_neutral_when_the_box_holds_no_window(self):
+        """A wall at or inside the lift takes no tap, so the lane stays at 1.
+
+        The march starts at ``step_floor * 1.5`` and breaks at the wall, so the kernel must
+        answer 0 for a window that contains nothing -- that is what keeps ``dfao.range`` 0
+        identity, and identity is what the composite's absent terms are specified against.
+        """
+        self.assertEqual(0.0, ao_mod.dfao_tap_weight(0.2, 0.25, 0.1, 0.15))
+        self.assertEqual(0.0, ao_mod.dfao_tap_weight(0.05, 0.25, 0.1, 0.1))
+        self.assertEqual(0.0, ao_mod.dfao_tap_weight(0.1, 0.25, 0.1, 0.1))
+        # The floor the anchor keeps: every tap is worth at most the ramp at the lift, so
+        # a texel walled in on all sides still answers ``lift / range_w`` of ambient. The
+        # shipped arithmetic floored at the same number, which is why the flat-0.15
+        # self-occlusion story in the entry's comment stays a story about identity.
+        self.assertAlmostEqual(0.15, self.march([(self.lift(), 1.0)]), places=6)
+        self.assertAlmostEqual(self.lift() / self.RANGE,
+                               self.march([(self.lift(), 1.0)]), places=6)
+        worst = self.march([(self.lift(), 1.0)] * 8)
+        for mix in ([(0.15, 1.0), (0.4, 1.0), (0.9, 1.0)], [(0.2, 1.0)] * 4,
+                    [(0.15, 0.5)] * 4, [(0.99, 1.0)] * 4):
+            self.assertGreaterEqual(self.march(mix), worst,
+                                    "a field darker than all-contacts: %s" % mix)
+
+    def test_the_kernel_stays_finite_over_every_degenerate_volume(self):
+        """No input the stage can build mints a NaN, an infinity or an out-of-range tap.
+
+        Both limits of the closed form are finite: a wide voxel leaves the reach factor
+        alone, a collapsed one leaves it scaled by ``(n / t)^2``. The clamps are what keep a
+        caller that asks outside the window inside the answer.
+        """
+        near = self.lift()
+        for voxel in (1.0e-9, 1.0e-5, 0.25, 1.0, 1.0e6):
+            for t in (near, 0.3, 0.999, 1.0, 1.5):
+                got = self.weight(t, voxel=voxel)
+                self.assertIsNotNone(got)
+                self.assertTrue(got == got, "NaN at voxel %r t %r" % (voxel, t))
+                self.assertLessEqual(0.0, got)
+                self.assertGreaterEqual(1.0, got)
+            self.assertAlmostEqual(0.85, self.weight(near, voxel=voxel), places=6)
+            self.assertEqual(0.0, self.weight(1.0, voxel=voxel))
+        self.assertAlmostEqual(0.7, self.weight(0.3, voxel=1.0e6), places=6,
+                               msg="an unresolvable blocker is the shipped line")
+        self.assertAlmostEqual(0.5 * (near / 0.5) ** 2, self.weight(0.5, voxel=1.0e-9),
+                               places=6, msg="a point blocker is the pure inverse square")
+        self.assertIsNone(ao_mod.dfao_tap_weight(float("nan"), 0.25, 1.0, 0.15))
+        self.assertIsNone(ao_mod.dfao_tap_weight(0.3, "x", 1.0, 0.15))
+
+    # -- the coupling to dfao.resolution --------------------------------------
+
+    def test_a_coarse_field_flattens_the_weighting_and_a_fine_one_sharpens_it(self):
+        """Why the tooltip now says the row weights as well as sizes.
+
+        The voxel is ``span / resolution``, and at any fixed tap the angle ratio
+        ``(k^2 + n^2) / (k^2 + t^2)`` rises with ``k``: doubling the cell by halving the
+        resolution takes a tap at half the box from 0.136 of a contact to 0.2725, and the
+        shipped ramp's 0.5 is the limit that flattening tends toward rather than a separate
+        mode. A field too coarse to tell near from far is allowed no opinion about which is
+        which. Every number here is ``(1 - 0.5) * (k^2 + 0.0225) / (k^2 + 0.25)``.
+        """
+        mid = 0.5
+        ladder = [(1.0e-9, 0.045), (0.125, 0.0717647), (0.25, 0.136), (0.5, 0.2725),
+                  (1.0, 0.409), (1.0e6, 0.5)]
+        for voxel, want in ladder:
+            self.assertAlmostEqual(want, self.weight(mid, voxel=voxel), places=6,
+                                   msg="voxel %r" % voxel)
+        rising = [self.weight(mid, voxel=k) for k in (0.02, 0.05, 0.125, 0.25, 0.5, 2.0)]
+        self.assertTrue(all(later > earlier for earlier, later in zip(
+            rising, rising[1:])), "a coarser field did not flatten: %s" % rising)
+        for t in (0.16, 0.25, 0.5, 0.9):
+            self.assertGreater(self.weight(t, voxel=0.5), self.weight(t, voxel=0.125),
+                               msg="tap at %s" % t)
+            self.assertLess(self.weight(t, voxel=1.0e-9), self.weight(t, voxel=0.5))
+
+    def test_the_voxel_edge_is_the_build_grid_and_halves_with_resolution(self):
+        """``dfao_voxel_edge`` is ``(scene + 2 * range) / res``, averaged over axes."""
+        lo = [-1.0, -1.0, -1.0]
+        hi = [1.0, 1.0, 1.0]
+        self.assertAlmostEqual(0.5, ao_mod.dfao_voxel_edge(lo, hi, 0.0, 4), places=6)
+        self.assertAlmostEqual(0.25, ao_mod.dfao_voxel_edge(lo, hi, 0.0, 8), places=6)
+        self.assertAlmostEqual(1.0, ao_mod.dfao_voxel_edge(lo, hi, 1.0, 4), places=6,
+                               msg="the volume is the scene AABB inflated by the range")
+        self.assertAlmostEqual(2.0, ao_mod.dfao_voxel_edge([0.0, 0.0, 0.0],
+                                                          [2.0, 4.0, 6.0], 0.0, 2),
+                               places=6, msg="the mean of the three cell edges")
+        self.assertEqual(ao_mod._DFAO_VOXEL_FLOOR,
+                         ao_mod.dfao_voxel_edge([0.0] * 3, [0.0] * 3, 0.0, 64),
+                         "a collapsed volume must not narrow the kernel to nothing")
+        self.assertAlmostEqual(2.0, ao_mod.dfao_voxel_edge(lo, hi, 0.0, 0), places=6,
+                               msg="a 0 row still gets the shader's max(res, 1u)")
+        self.assertIsNone(ao_mod.dfao_voxel_edge([1.0, 2.0], [3.0, 4.0], 0.0, 4))
+        self.assertIsNone(ao_mod.dfao_voxel_edge([0, 0, 0], [1, 1, float("nan")], 0.0, 4))
+
+    def test_the_shipped_canopy_ladder_moves_the_weighting_as_well_as_the_box(self):
+        """The tier D bake, as the frame reports it: k is 8.6 per cent of the query.
+
+        Measured off the live draw set (scene radius 1.2939 against ``dfao.range`` 0.5, so
+        ``range_w`` 0.6470, scene AABB 2.499 x 1.725 x 2.588). At the default 64 voxels the
+        kernel is 0.0557 wide, the lift sits at 0.0970 -- 1.7 voxels -- and the reachable
+        window is eleven voxels across, which is why the weighting has somewhere to fall
+        instead of being all contact. This is the law the ``dfao.resolution`` tooltip
+        sells: the same tap half the box out is worth 0.093 of ambient at 32 voxels and
+        0.048 at 128, so the row changes the picture and not only the rebuild cost.
+        """
+        lo = [-1.06778169, 0.80319595, -1.23691154]
+        hi = [1.43107128, 2.52826786, 1.35092354]
+        range_w = 0.5 * 1.2939175367355347
+        lift = max(range_w * 0.1, 1.0e-4) * 1.5
+        self.assertAlmostEqual(0.097044, lift, places=5)
+        seen = {}
+        for res in (32, 64, 128):
+            voxel = ao_mod.dfao_voxel_edge(lo, hi, range_w, res)
+            seen[res] = voxel
+            self.assertAlmostEqual(0.85, ao_mod.dfao_tap_weight(lift, voxel, range_w,
+                                                               lift), places=6,
+                                   msg="the contact's weight is resolution-independent")
+            self.assertLess(ao_mod.dfao_tap_weight(0.9 * range_w, voxel, range_w, lift),
+                            0.01, "the far wall must barely answer")
+        self.assertAlmostEqual(0.111391, seen[32], places=5)
+        self.assertAlmostEqual(0.055695, seen[64], places=5)
+        self.assertAlmostEqual(0.027848, seen[128], places=5)
+        half = {res: ao_mod.dfao_tap_weight(0.5 * range_w, voxel, range_w, lift)
+                for res, voxel in seen.items()}
+        self.assertGreater(half[32], 1.5 * half[128])
+        self.assertAlmostEqual(0.093234, half[32], places=5)
+        self.assertAlmostEqual(0.058100, half[64], places=5)
+        self.assertAlmostEqual(0.048347, half[128], places=5)
+
+
+# ---------------------------------------------------------------------------
 # The contact start ceiling (CPU tier: the clamp is a device-free fact)
 # ---------------------------------------------------------------------------
 
