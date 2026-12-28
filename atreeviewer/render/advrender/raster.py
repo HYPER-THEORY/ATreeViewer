@@ -119,6 +119,34 @@ SCRATCH_STRIDE = 256
 ARP_FLAG_VOXEL = 1
 ARP_FLAG_TWO_SIDED = 2
 
+#: What makes ``@builtin(primitive_index)`` readable at the fragment stage: the device
+#: must have requested this feature AND the module must carry the enable directive.
+#: Measured on wgpu-py 0.33 / wgpu-native, Vulkan/NVIDIA: without the feature the
+#: directive itself is refused ("unsupported enable-extension"); with both, the fragment
+#: stage accepts the builtin and the vertex stage still refuses it ("Built-in
+#: PrimitiveIndex is not available at this stage"). The shipped non-indexed raster needs
+#: neither, so an ARP session on a device that does not carry the feature builds exactly
+#: the pipelines it built before this constant existed.
+PRIMITIVE_INDEX_FEATURE = "primitive-index"
+PRIMITIVE_INDEX_ENABLE = "enable primitive_index;\n"
+
+#: ``geometry.VERTEX_STRIDE`` in bytes: one merged vertex record, of which the indexed
+#: raster reads slot 0, the position. Bound as ``array_stride``, which is what lets one
+#: box cost its 8 corner records instead of its 36 index slots.
+VERTEX_RECORD_BYTES = 128
+
+#: The vertex state of the indexed pipelines: the merged vertex buffer, stride 128, one
+#: float32x4 attribute at offset 0 (slot 0 of the record). ``arp_vertices`` is the same
+#: bytes this pass already reads as storage through ``(vertex_base + index) * 8u``; the
+#: fixed-function fetch and that expression name the same record because
+#: ``ArpDraw.vertex_base`` is the offset the merged stream was staged with, which is also
+#: what ``arp_shade.wgsl`` rebuilds its triangle from.
+INDEXED_VERTEX_STATE = {
+    "array_stride": VERTEX_RECORD_BYTES,
+    "step_mode": wgpu.VertexStepMode.vertex,
+    "attributes": [{"format": "float32x4", "offset": 0, "shader_location": 0}],
+}
+
 #: The id ``arp_ground.wgsl`` writes, and the sentinel the shading pass uses for the
 #: ground's extra call. Same number, and ``params.GROUND_PLANE_ID`` is its owner.
 ARP_GROUND_ID = GROUND_PLANE_ID
@@ -385,6 +413,11 @@ class _RasterStage:
         del self._permanent[:]
         self._shader_module = None
         self._pipelines.clear()
+        if hasattr(self, "_indexed_pipelines"):
+            self._indexed_pipelines.clear()
+            self._indexed_module = None
+            self._indexed_pipeline_layout = None
+            self._indexed_layout0 = None
         self._dead = True
 
     def _drop_set(self) -> None:
@@ -532,6 +565,15 @@ class ArpVisibilityStage(_RasterStage):
     LABEL = "arp-visibility"
     SHADER = "arp_mesh"
     INCLUDES: Tuple[str, ...] = ()
+    #: The indexed entry points live in a file of their own so that the shipped module
+    #: keeps compiling on a device that has not asked for ``primitive-index``: a module
+    #: that mentions the builtin -- or its enable directive -- is refused at PARSE time,
+    #: whatever entry point is asked for. Its chain is arp_abi.wgsl alone: SPEC 14 treats a
+    #: file that declares bindings as an entry file and refuses to include it, so
+    #: ``arp_mesh.wgsl`` cannot be one, and the three shared lines are a verbatim copy that
+    #: the visibility tests pin equal.
+    INDEXED_SHADER = "arp_mesh_indexed"
+    INDEXED_INCLUDES: Tuple[str, ...] = ()
 
     def __init__(self, device: Any, adapter: Any = None) -> None:
         _RasterStage.__init__(self, device, adapter)
@@ -539,6 +581,18 @@ class ArpVisibilityStage(_RasterStage):
         self._empty: Any = None
         self._empty_group_object: Any = None
         self._pipeline_layout: Any = None
+        # The indexed raster (``vs_*_indexed`` + ``fs_indexed`` in ``arp_mesh_indexed.wgsl``) and
+        # what it needs that the shipped form does not: a second module compiled with the
+        # enable directive, a second pipeline layout whose group 0 lets the fragment read
+        # the draw record, the pipelines keyed apart from ``_pipelines`` so
+        # ``stats()["pipelines"]`` keeps counting the shipped three, and the answer to
+        # whether this device may use any of it.
+        self._indexed_module: Any = None
+        self._indexed_pipelines: Dict[Any, Any] = {}
+        self._indexed_pipeline_layout: Any = None
+        self._indexed_layout0: Any = None
+        self._indexed_group0: Any = None
+        self._primitive_index: Optional[bool] = None
 
     # ------------------------------------------------------------------ interface
     def ensure(self, ctx: Any) -> None:
@@ -569,6 +623,137 @@ class ArpVisibilityStage(_RasterStage):
             self._spent("encode", time.perf_counter() - started)
 
     # ------------------------------------------------------------------ internals
+    def _drop_set(self) -> None:
+        """The shipped drop, plus the indexed group that names this draw set's scratch.
+
+        The indexed pipelines and their layout are device objects and stay; the bind
+        group does not, so it goes in the set bucket with ``_g0``.
+        """
+        _RasterStage._drop_set(self)
+        self._indexed_group0 = None
+
+    def _wants_primitive_index(self) -> bool:
+        """Whether this device may read ``@builtin(primitive_index)`` at all.
+
+        Asked once and remembered, because the answer belongs to the device and not to
+        the frame. A device object that carries no ``features`` -- the recorder stubs of
+        ``tests/test_advrender_visibility.py`` -- answers no, which is the right answer
+        for them: they exist to read the descriptors of the shipped form.
+        """
+        if self._primitive_index is None:
+            try:
+                names = {str(f) for f in (getattr(self._device, "features", None) or ())}
+            except Exception:
+                names = set()
+            self._primitive_index = PRIMITIVE_INDEX_FEATURE in names
+            if self._primitive_index:
+                self._counters["primitive_index"] = 1
+        return bool(self._primitive_index)
+
+    def _indexed_source(self) -> str:
+        """``arp_mesh_indexed.wgsl`` with the enable directive in front of the module.
+
+        ``loader.read_arp_source`` assembles ``arp_abi.wgsl`` + ``arp_mesh_indexed.wgsl``,
+        and an ``enable`` directive has to precede every item, so it goes on the assembled
+        text here rather than into the file, where the prefix would push it second. It
+        cannot go in ``arp_mesh.wgsl`` at all: that file compiles the SHIPPED non-indexed
+        entry points too, without the feature, and a module carrying either the builtin or
+        its directive is refused outright by a device that has not requested
+        ``primitive-index`` -- which is every device the product builds today.
+        """
+        return PRIMITIVE_INDEX_ENABLE + _loader().read_arp_source(
+            self.INDEXED_SHADER, self.INDEXED_INCLUDES)
+
+    def _ensure_indexed(self) -> None:
+        """Build the ``draw_indexed`` variants, or quietly stop asking for them.
+
+        A device that advertises ``primitive-index`` is expected to compile the
+        directive, but a driver that changed its mind should not take the whole ARP frame
+        down: a refusal here downgrades this stage to the shipped non-indexed form and
+        records it in the notes, instead of latching the stage dead.
+        """
+        if self._indexed_pipelines or not self._wants_primitive_index():
+            return
+        try:
+            self._indexed_module = self._track(self._device.create_shader_module(
+                label="atree-arp-%s" % self.INDEXED_SHADER[4:],
+                code=self._indexed_source()))
+        except Exception as exc:
+            self._disable_indexed(exc)
+            return
+        module = self._indexed_module
+        for voxel in (False, True):
+            for two_sided in (False, True):
+                cull_mode = self._cull_mode(voxel, two_sided)
+                key = (voxel, cull_mode)
+                if key in self._indexed_pipelines:
+                    continue
+                try:
+                    self._indexed_pipelines[key] = self._track(
+                        self._device.create_render_pipeline(
+                            label="arp-visibility-indexed-%s-%s" % (
+                                "voxel" if voxel else "mesh", cull_mode),
+                            layout=self._indexed_pipeline_layout,
+                            vertex={
+                                "module": module,
+                                "entry_point": ("vs_voxel_indexed" if voxel
+                                                else "vs_mesh_indexed"),
+                                # The merged stream IS the vertex buffer now: the record
+                                # reaches the stage as an attribute and ``arp_indices`` is
+                                # read by nothing in this pipeline.
+                                "buffers": [dict(INDEXED_VERTEX_STATE)],
+                            },
+                            fragment={
+                                "module": module,
+                                "entry_point": "fs_indexed",
+                                "targets": [{"format": VISIBILITY_FORMAT}],
+                            },
+                            primitive={
+                                "topology": wgpu.PrimitiveTopology.triangle_list,
+                                "front_face": wgpu.FrontFace.ccw,
+                                "cull_mode": cull_mode,
+                            },
+                            depth_stencil={
+                                "format": DEPTH_FORMAT,
+                                "depth_write_enabled": True,
+                                "depth_compare": wgpu.CompareFunction.less,
+                            },
+                            multisample={"count": 1, "mask": 0xFFFFFFFF,
+                                         "alpha_to_coverage_enabled": False}))
+                except Exception as exc:
+                    for held in self._indexed_pipelines.values():
+                        _release(held)
+                    self._indexed_pipelines.clear()
+                    self._disable_indexed(exc)
+                    return
+        self._counters["indexed_pipelines"] = len(self._indexed_pipelines)
+
+    def _disable_indexed(self, exc: BaseException) -> None:
+        """Fall back to the shipped raster and say why, without failing the stage."""
+        self._primitive_index = False
+        self._counters.pop("primitive_index", None)
+        self._counters.pop("indexed_pipelines", None)
+        self._note("indexed visibility disabled, non indexed draw kept: %s"
+                   % _one_line(exc))
+
+    def _bind_merged(self, render_pass: Any, draws: Any) -> bool:
+        """Bind the merged streams for the indexed variants; ``False`` when they are off.
+
+        One pair of calls for the whole pass, which is the reason the ranges are offsets:
+        the same shape ``shadow.py``'s caster paint uses on the same two buffers.
+        """
+        if not self._indexed_pipelines:
+            return False
+        vertex = getattr(draws, "vertex_buffer", None)
+        index = getattr(draws, "index_buffer", None)
+        if vertex is None or index is None or self._indexed_group0 is None:
+            self._note("indexed visibility skipped for this frame: the draw set carries "
+                       "no merged vertex and index buffer to bind")
+            return False
+        render_pass.set_vertex_buffer(0, vertex, 0, 0)
+        render_pass.set_index_buffer(index, str(wgpu.IndexFormat.uint32), 0, 0)
+        return True
+
     @staticmethod
     def _cull_mode(voxel: bool, two_sided: bool) -> Any:
         """Which faces of one visibility draw the rasterizer is allowed to skip.
@@ -692,6 +877,11 @@ class ArpVisibilityStage(_RasterStage):
                                  "alpha_to_coverage_enabled": False},
                 )
         self._counters["pipelines"] = len(self._pipelines)
+        # The shipped variants are built first and unconditionally: they are what a
+        # device without ``primitive-index`` draws with, and what the indexed build
+        # falls back to if the directive or a pipeline descriptor is refused.
+        if self._wants_primitive_index():
+            self._ensure_indexed()
 
     def _build_resources(self, draws: Any, ctx: Any) -> None:
         """Group 0, group 3 and the scratch array for one draw set."""
@@ -738,6 +928,27 @@ class ArpVisibilityStage(_RasterStage):
                 bind_group_layouts=[layout0, self._empty_layout(),
                                     self._empty_layout(), layout3],
             ))
+            if self._wants_primitive_index():
+                # One difference from ``layout0``: ``fs_indexed`` turns
+                # @builtin(primitive_index) into a global primitive id by reading
+                # ``arp_draws[].prim_base``, so binding 4 and the scratch lane have to be
+                # visible to the fragment as well as the vertex stage. Group 3 is shared
+                # unchanged -- the indexed vertex stage reads only the DrawParams rows.
+                self._indexed_layout0 = self._track(self._device.create_bind_group_layout(
+                    label="arp-visibility-g0-indexed",
+                    entries=[
+                        _buffer_entry(0, _VS, CAMERA_BYTES),
+                        _buffer_entry(4, _VS | _FS, None,
+                                      wgpu.BufferBindingType.read_only_storage),
+                        _buffer_entry(5, _VS | _FS, SCRATCH_BYTES, dynamic=True),
+                    ],
+                ))
+                self._indexed_pipeline_layout = self._track(
+                    self._device.create_pipeline_layout(
+                        label="arp-visibility-pipeline-indexed",
+                        bind_group_layouts=[self._indexed_layout0, self._empty_layout(),
+                                            self._empty_layout(), layout3],
+                    ))
         layout0, layout3 = self._layout_pair
         self._g0 = self._track_set(self._device.create_bind_group(
             label="arp-visibility-g0-group",
@@ -757,6 +968,19 @@ class ArpVisibilityStage(_RasterStage):
                 {"binding": 2, "resource": buffers["vertex_buffer"]},
             ],
         ))
+        if self._indexed_pipeline_layout is not None:
+            # The same three resources as ``_g0``, against the layout that lets the
+            # fragment read them: a bind group belongs to the layout it was created for,
+            # so the indexed pipelines get their own object.
+            self._indexed_group0 = self._track_set(self._device.create_bind_group(
+                label="arp-visibility-g0-indexed-group",
+                layout=self._indexed_layout0,
+                entries=[
+                    {"binding": 0, "resource": self._camera_buffer},
+                    {"binding": 4, "resource": buffers["table_buffer"]},
+                    {"binding": 5, "resource": {"buffer": scratch, "size": SCRATCH_BYTES}},
+                ],
+            ))
         self._set_key = key
         self._counters["draw_set_switches"] = self._counters.get("draw_set_switches", 0) + 1
 
@@ -792,6 +1016,9 @@ class ArpVisibilityStage(_RasterStage):
             render_pass.set_bind_group(1, empty)
             render_pass.set_bind_group(2, empty)
             render_pass.set_bind_group(3, self._g3)
+            indexed = self._bind_merged(render_pass, draws)
+            tables = self._indexed_pipelines if indexed else self._pipelines
+            group = self._indexed_group0 if indexed else self._g0
             drawn = 0
             for index, record in enumerate(records):
                 count = int(getattr(record, "index_count", 0) or 0)
@@ -814,12 +1041,41 @@ class ArpVisibilityStage(_RasterStage):
                     self._counters["draws_skipped"] += 1
                     self._note("draw %d has no scratch lane" % index)
                     continue
-                pipeline = self._pipelines[self._variant(record)]
+                pipeline = tables[self._variant(record)]
                 render_pass.set_pipeline(pipeline)
-                render_pass.set_bind_group(0, self._g0, [index * SCRATCH_STRIDE])
-                # Vertices, one per index slot: the draw is deliberately non indexed, so
-                # ``index_count`` is the count argument and not an index buffer range.
-                render_pass.draw(count, 1, 0, 0)
+                render_pass.set_bind_group(0, group, [index * SCRATCH_STRIDE])
+                if indexed:
+                    # ``index_base`` is the offset of this range in the merged index list
+                    # and ``vertex_base`` the offset of its attribute records in the
+                    # merged vertex stream, so base_vertex turns the geometry-local
+                    # indices ``sources.py`` copied verbatim back into merged ones -- the
+                    # rule ``shadow._draw_range`` states for these same two buffers.
+                    render_pass.draw_indexed(
+                        count, 1,
+                        int(getattr(record, "index_base", 0) or 0),
+                        int(getattr(record, "vertex_base", 0) or 0), 0)
+                    self._counters["index_slots"] = (
+                        self._counters.get("index_slots", 0) + count)
+                    self._counters["primitives"] = (
+                        self._counters.get("primitives", 0) + count // 3)
+                    # The bound on what the vertex stage is asked to do. A voxel row is
+                    # the CPU expanded box soup ``voxel._BOX_TRIANGLES`` stages: 8 records
+                    # and 36 indices per box, so its range reaches exactly
+                    # ``index_count * 8 / 36`` records whatever the order. A mesh row is
+                    # counted at its index slots because nothing in ``ArpDraw`` says how
+                    # far its list shares records, and a bound has to come from the ABI.
+                    voxel_row = bool(int(getattr(record, "flags", 0) or 0) & ARP_FLAG_VOXEL)
+                    self._counters["vertex_records"] = (
+                        self._counters.get("vertex_records", 0)
+                        + ((count // 36) * 8 if voxel_row else count))
+                else:
+                    # Vertices, one per index slot: the draw is deliberately non indexed,
+                    # so ``index_count`` is the count argument and not an index buffer
+                    # range. This is the shipped form, kept for a device whose
+                    # ``features`` do not carry ``primitive-index``.
+                    render_pass.draw(count, 1, 0, 0)
+                    self._counters["vertex_slots"] = (
+                        self._counters.get("vertex_slots", 0) + count)
                 drawn += 1
         finally:
             render_pass.end()

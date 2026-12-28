@@ -1,0 +1,140 @@
+// arp_mesh_indexed.wgsl -- the ARP visibility raster, indexed form (raster.py).
+//
+// Reads   the same g0 b0/b4/b5 and g3 b0 bindings as arp_mesh.wgsl. The merged streams
+//         arrive as a VERTEX buffer (slot 0, stride 128) and an INDEX buffer instead of
+//         as g3 b1/b2 storage, which is the whole point of this file: a box costs its 8
+//         corner records rather than its 36 expanded ones.
+// Writes  the same visibility attachment (rgba32uint) with vec4u(draw id, global
+//         primitive id, node id, 1u), and the same depth plane.
+//
+// Why this is a separate module and not the bottom of arp_mesh.wgsl
+// ---------------------------------------------------------------
+// @builtin(primitive_index) is an enable-gated builtin, and a module that mentions it has
+// to carry `enable primitive_index;` in front of every item AND compile on a device that
+// requested the ``primitive-index`` feature. Measured on wgpu-py 0.33 / wgpu-native,
+// Vulkan, NVIDIA GeForce RTX 4070 SUPER:
+//   * directive absent: "the `primitive_index` enable extension is not enabled";
+//   * directive present, feature not requested: "the `primitive_index` extension is not
+//     supported in the current environment" / "unsupported enable-extension";
+//   * both present, VERTEX stage: "Built-in PrimitiveIndex is not available at this
+//     stage" -- the builtin cannot be taken at the vertex stage and carried down as a
+//     varying, so the fragment stage has to take it itself;
+//   * both present, FRAGMENT stage: accepted, and the value is the triangle's position in
+//     this draw call, counted in index order (a 4 indexed triangle draw read back 0, 1, 2,
+//     3).
+// The refusal is a PARSE-time one: it does not matter which entry point a pipeline asks
+// for. Appending the builtin to arp_mesh.wgsl therefore takes the SHIPPED module down on
+// every device that has not asked for the feature -- which is every device the product
+// creates today -- and with it the whole ARP frame. A separate module can only cost the
+// pass that asks for it.
+//
+// Why the declarations below are copied and not included
+// ----------------------------------------------------
+// SPEC 14 makes an ARP shader that declares @group/@binding entries an ENTRY file and the
+// loader refuses to include one: "arp include arp_mesh declares @group(0) @binding(0)
+// var<uniform> arp_camera: ArpCamera;, so it is an entry file and cannot be included (9
+// such lines)". So this file cannot sit on top of arp_mesh.wgsl, and the three binding
+// lines, the DrawParams stride constant and ``arp_row_transform`` appear here as a
+// verbatim copy of arp_mesh.wgsl's. They are pinned equal by
+// ``tests/test_advrender_visibility.py``: an edit to the shared block of arp_mesh.wgsl
+// that does not move this one with it fails a test rather than drawing a different tree.
+// ``arp_clip`` and every struct come from arp_abi.wgsl, which the loader prefixes and
+// which declares nothing, so the clip half of the position is the same function.
+//
+// The enable directive itself is prepended by ArpVisibilityStage._indexed_source(), not
+// written here, because the loader places this file AFTER arp_abi.wgsl and an enable
+// directive that is not first in the module is refused.
+//
+// Why prim cannot come from vertex_index in an indexed draw
+// --------------------------------------------------------
+// Measured on the same device: for an INDEXED draw @builtin(vertex_index) is the index
+// VALUE plus base_vertex, not the slot of the index in the list -- [2, 3, 4] for a draw
+// that read 12 indices from first_index 6 of a list whose values were 0, 1 and 2. It
+// stops counting primitives and starts naming vertices, so arp_mesh.wgsl's
+// ``prim_base + slot / 3u`` has no indexed counterpart and the fragment builtin is load
+// bearing, not cosmetic.
+//
+// Geometry-local index convention (dev2 ABI, SPEC 6.5)
+// ---------------------------------------------------
+// The merged list holds each source geometry's own index values, so the fixed-function
+// fetch needs ``base_vertex = ArpDraw.vertex_base`` to turn one into a merged record
+// offset -- the rule shadow.py's ``_draw_range`` already encodes, on these same two
+// buffers, for the caster paint. arp_shade.wgsl rebuilds the named triangle from
+// ``arp_vertices[(vertex_base + arp_indices[index_base + 3 * prim + k])]``, which is the
+// record the fetch selected for the same corner, so the triangle the visibility raster
+// covers and the triangle the shading pass resolves stay one triangle.
+
+struct ArpIndexedVarying {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) @interpolate(flat) draw_id: u32,
+    @location(1) @interpolate(flat) node_id: u32,
+};
+
+// ---- verbatim from arp_mesh.wgsl: the bindings the merged draw stream is read through
+@group(0) @binding(0) var<uniform> arp_camera: ArpCamera;
+@group(0) @binding(4) var<storage, read> arp_draws: array<ArpDraw>;
+@group(0) @binding(5) var<uniform> arp_scratch: vec4<u32>;
+
+@group(3) @binding(0) var<storage, read> arp_draw_params: array<vec4<f32>>;
+// ---- verbatim from arp_mesh.wgsl: the DrawParams row and its transform
+// One DrawParams record is eight vec4 words: geometry.DRAW_PARAMS_SIZE is 128 BYTES and
+// common.wgsl's DrawParams fills all 32 of its float lanes, so the stride is the byte
+// size over four, not the lane count. With the lane count here every range after the
+// first reads its matrix from past the end of the stream, gets zeros, and collapses the
+// whole range onto the origin: no area, no coverage, and no error to say so.
+const ARP_PARAM_VEC4S: u32 = 8u;
+fn arp_row_transform(params_row: u32) -> mat4x4<f32> {
+    let base = params_row * ARP_PARAM_VEC4S;
+    return mat4x4<f32>(
+        arp_draw_params[base],
+        arp_draw_params[base + 1u],
+        arp_draw_params[base + 2u],
+        arp_draw_params[base + 3u]
+    );
+}
+
+// Slot 0 of one merged vertex record (geometry.VERTEX_STRIDE is 128 bytes, eight vec4
+// lanes, position first), bound by ArpVisibilityStage with array_stride 128 and a single
+// float32x4 attribute at offset 0. mesh.wgsl writes ``Draw.transform * vec4(position.xyz,
+// 1.0)`` and then ``Frame.proj * Frame.view * world``; the first half is the copy above
+// and the second is arp_clip, so this pass and every ARP reprojection agree on the one
+// jittered matrix (arp_abi.wgsl, arp_clip).
+fn arp_visibility_vertex_record(record: vec4<f32>) -> ArpIndexedVarying {
+    var out: ArpIndexedVarying;
+    let draw = arp_draws[arp_scratch.x];
+    let world = arp_row_transform(draw.params_row) * vec4<f32>(record.xyz, 1.0);
+    out.clip = arp_clip(arp_camera, world.xyz);
+    out.draw_id = arp_scratch.x;
+    // ArpDraw.node is an i32 and the attachment is unsigned: the bit pattern is stored so
+    // ids.unpack_visibility can hand -1 back for a record with no node. The same word the
+    // non-indexed entry points write, from the same record.
+    out.node_id = bitcast<u32>(draw.node);
+    return out;
+}
+
+// The merged vertex buffer is a storage array of vec4 in arp_mesh.wgsl and a vertex stream
+// here; both name a record, so one entry point pair covers both representations exactly as
+// vs_mesh and vs_voxel do -- a voxel's box corners are records like a mesh's are, and the
+// difference between them is the cull mode the pipeline carries, not the shader.
+@vertex
+fn vs_mesh_indexed(@location(0) record: vec4<f32>) -> ArpIndexedVarying {
+    return arp_visibility_vertex_record(record);
+}
+
+@vertex
+fn vs_voxel_indexed(@location(0) record: vec4<f32>) -> ArpIndexedVarying {
+    return arp_visibility_vertex_record(record);
+}
+
+@fragment
+fn fs_indexed(in: ArpIndexedVarying,
+              @builtin(primitive_index) prim: u32) -> @location(0) vec4<u32> {
+    // prim counts the triangles of THIS draw call in index order, which is the order the
+    // merged list holds them, so draw.prim_base + prim is the same global primitive id
+    // arp_mesh.wgsl derives from slot / 3u. arp_shade.wgsl multiplies it back by three to
+    // find its three index slots and reads nothing else.
+    let draw = arp_draws[arp_scratch.x];
+    // w = 1 marks "a surface owns this texel"; a cleared texel stays vec4u(0,0,0,0), so a
+    // miss remains distinguishable from draw 0 (SPEC 5.1). Same store as fs_main.
+    return vec4<u32>(in.draw_id, draw.prim_base + prim, in.node_id, 1u);
+}
