@@ -5123,6 +5123,145 @@ class BackgroundAnchoredToCameraTest(unittest.TestCase):
         self.assertLessEqual(top_pitched, int(SKY_TOP[0]) - LSB_TOLERANCE)
 
 
+class BackgroundModelMemoTest(unittest.TestCase):
+    """The CPU background twin is pure, so it is memoed -- and a memo needs pinning.
+
+    ``atreeviewer.render/background.py`` is the ground truth every byte gate in this
+    repository compares a frame against: :meth:`HeadlessController._frame_stats` grades a
+    presented frame with :func:`background.expected_bytes`, ``cli/_stub_renderer`` paints its
+    background with it, and both acceptance doors compare a capture against it. At 1280x720 that
+    measured 105 ms of numpy per call -- 56 ms for the ray field, 13 ms for the noise table, the
+    rest the byte mix -- and a caller that grades several frames from one pose asked for the
+    identical map every time.
+
+    These cases hold the two things that make the memo safe rather than a shortcut: a hit is
+    bit-for-bit the value the uncached body computes, and the key is exactly the model's real
+    dependence, so a pose, a size or a dither change cannot be served a stale map. The counters
+    are read as deltas because the caches are module level and shared by every suite in the
+    process.
+    """
+
+    def setUp(self):
+        # type: () -> None
+        from atreeviewer.render import background as bg
+
+        self.bg = bg
+
+    def _pose(self, distance=4.0, yaw=0.0):
+        # type: (float, float) -> tuple
+        """A view/projection pair built by the same camera code the renderer is fed."""
+        angle = float(yaw)
+        eye = np.array([distance * math.sin(angle), 1.0, distance * math.cos(angle)], np.float32)
+        view = np.asarray(camera_util.look_at(eye, np.array([0.0, 1.0, 0.0], np.float32),
+                                             np.array([0.0, 0.0, -1.0], np.float32)), np.float32)
+        proj = np.asarray(camera_util.perspective(50.0, 1.6, 0.01, 200.0), np.float32)
+        return view, proj
+
+    def _delta(self, before):
+        # type: (dict) -> dict
+        after = self.bg.cache_stats()
+        return {key: after[key] - before[key] for key in after
+                if key.endswith("_hits") or key.endswith("_misses")}
+
+    def test_a_second_call_for_one_pose_is_bit_identical_and_free(self):
+        view, proj = self._pose()
+        self.bg.clear_caches()
+        cold = self.bg._compute_expected_bytes(HEIGHT, WIDTH, view, proj, True)
+        first = self.bg.expected_bytes(HEIGHT, WIDTH, view, proj)
+        self.assertEqual(self.bg.cache_stats()["expected_entries"], 1,
+                         "the cold call stored nothing, so the hit below proves nothing")
+        before = self.bg.cache_stats()
+        second = self.bg.expected_bytes(HEIGHT, WIDTH, view, proj)
+        delta = self._delta(before)
+        self.assertEqual(delta["expected_hits"], 1,
+                         "a repeated pose did not hit the memo: %r" % (delta,))
+        self.assertIs(second, first, "a hit must be the stored map, not a rebuild")
+        self.assertTrue(np.array_equal(second, cold),
+                        "the memo changed the answer: max %s"
+                        % float(np.abs(second - cold).max()))
+
+    def test_the_key_is_the_models_real_dependence(self):
+        """Every input the ramp reads has to split the entry, and nothing else may."""
+        view, proj = self._pose()
+        tilted, _same = self._pose(yaw=0.7)
+        wider = np.asarray(proj * 1.01, np.float32)
+        self.bg.clear_caches()
+        base = self.bg.expected_bytes(HEIGHT, WIDTH, view, proj)
+        for what, value in (
+            ("a different view", self.bg.expected_bytes(HEIGHT, WIDTH, tilted, proj)),
+            ("a different projection", self.bg.expected_bytes(HEIGHT, WIDTH, view, wider)),
+            ("another size", self.bg.expected_bytes(HEIGHT + 7, WIDTH, view, proj)),
+            ("the undithered map", self.bg.expected_bytes(HEIGHT, WIDTH, view, proj, dither=False)),
+        ):
+            self.assertFalse(np.array_equal(value, base),
+                             "%s was served the map of a different frame" % what)
+        # Each distinct input above had to reach the compute path, and the memo is two entries
+        # deep, so the sharing checks below start from a cache that holds only the pair they ask
+        # about. Otherwise a legitimate eviction reads as a key that is too narrow.
+        self.bg.clear_caches()
+        base = self.bg.expected_bytes(HEIGHT, WIDTH, view, proj)
+        # A dtype spelling is not an input: ray_basis upcasts both matrices itself, so the
+        # float64 pair and the float32 pair describe one camera and must give one answer.
+        exact = self.bg.expected_bytes(HEIGHT, WIDTH,
+                                       np.asarray(view, np.float64), np.asarray(proj, np.float64))
+        self.assertTrue(np.array_equal(exact, base),
+                        "the same pose in float64 disagrees with the float32 map: max %s"
+                        % float(np.abs(exact - base).max()))
+        self.assertIs(exact, base, "a wider spelling of one pose cost a second entry")
+        # None is the identity pose, and the body substitutes exactly that matrix.
+        self.bg.clear_caches()
+        named = self.bg.expected_bytes(HEIGHT, WIDTH, np.eye(4), np.eye(4))
+        self.assertIs(self.bg.expected_bytes(HEIGHT, WIDTH, None, None), named,
+                      "the identity pose spelled two ways cost two entries and two answers")
+
+    def test_the_caches_are_bounded_and_report_what_they_hold(self):
+        view, proj = self._pose()
+        self.bg.clear_caches()
+        stats = self.bg.cache_stats()
+        self.assertEqual(stats["expected_entries"], 0, "clear_caches left an entry behind")
+        self.assertEqual(stats["dither_entries"], 0, stats)
+        for index in range(self.bg._EXPECTED_CACHE_ITEMS + 2):
+            self.bg.expected_bytes(HEIGHT, WIDTH + 13 * index, view, proj)
+        stats = self.bg.cache_stats()
+        self.assertLessEqual(stats["expected_entries"], stats["expected_limit"],
+                             "the memo grew past its own limit: %r" % (stats,))
+        self.assertEqual(stats["expected_entries"], stats["expected_limit"],
+                         "a bounded cache that never evicts is not bounded: %r" % (stats,))
+        self.assertGreater(stats["expected_bytes"], 0, stats)
+
+    def test_the_model_does_not_write_through_its_callers_matrices(self):
+        """A key made of a matrix's bytes is only honest if the function leaves them alone.
+
+        If the model wrote into ``view`` or ``proj``, a second call would compute from altered
+        input while the memo served the first answer -- the two paths would disagree without any
+        test here being able to see the edit.
+        """
+        view, proj = self._pose()
+        held = (view.copy(), proj.copy())
+        self.bg.clear_caches()
+        self.bg.expected_bytes(HEIGHT, WIDTH, view, proj)
+        self.bg.expected_pixels(HEIGHT, WIDTH, view, proj)
+        self.bg.dither_offsets(HEIGHT, WIDTH)
+        self.assertTrue(np.array_equal(view, held[0]), "the model altered the caller's view matrix")
+        self.assertTrue(np.array_equal(proj, held[1]), "the model altered the caller's projection")
+
+    def test_the_noise_table_is_shared_by_size_and_still_the_same_noise(self):
+        """Contract 10.40's dither is a function of position only, so one table serves a size."""
+        self.bg.clear_caches()
+        table = self.bg.dither_offsets(HEIGHT, WIDTH)
+        before = self.bg.cache_stats()
+        again = self.bg.dither_offsets(HEIGHT, WIDTH)
+        self.assertEqual(self._delta(before)["dither_hits"], 1,
+                         "a repeat size did not hit the noise memo")
+        self.assertIs(again, table)
+        self.assertTrue(np.array_equal(again, self.bg._compute_dither_offsets(HEIGHT, WIDTH)),
+                        "the memoised noise is not the noise the shader paints")
+        self.assertGreaterEqual(float(again.min()), -0.5 * self.bg.DITHER_STEP, again.min())
+        self.assertLess(float(again.max()), 0.5 * self.bg.DITHER_STEP + 1.0e-6, again.max())
+        other = self.bg.dither_offsets(HEIGHT, WIDTH + 1)
+        self.assertEqual(other.shape, (HEIGHT, WIDTH + 1), other.shape)
+
+
 class _CallForwarder:
     """Forwards every attribute to ``target`` so one renderer can be watched.
 
