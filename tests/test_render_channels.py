@@ -30,6 +30,7 @@ has to be added to that list on purpose; ``debug.wgsl`` joined it with the overl
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import re
@@ -3323,6 +3324,250 @@ class GeometryCacheBudgetTest(unittest.TestCase):
         cache.upload(geo, self._shift(1))
         self.assertEqual(len(cache), 1)
         self.assertEqual(cache.stats()["evicted"], 1)
+
+
+class _TranscriptBuffer:
+    """A buffer that remembers its own size so a write can be attributed to it."""
+
+    def __init__(self, size, label):
+        self.size = int(size)
+        self.label = label
+        self.destroyed = False
+
+    def destroy(self):
+        self.destroyed = True
+
+
+class _TranscriptDevice:
+    """A stub device that records what an upload put on the wire.
+
+    ``_StubDevice`` throws the written bytes away, which is enough for the eviction
+    arithmetic and not enough for the payload memo: the whole claim of that memo is
+    that the bytes a rebuilt entry writes are the bytes the retired entry wrote. So
+    every ``create_buffer`` lands as ``(label, size, usage)`` and every ``write_buffer``
+    as ``(label, offset, sha256 of the payload)``, and a run can be compared against
+    another run as a transcript rather than as a timing.
+    """
+
+    def __init__(self):
+        self.queue = _TranscriptQueue(self)
+        self.buffers = []
+        self.created = []
+        self.written = []
+
+    def create_buffer(self, label, size, usage):
+        buffer = _TranscriptBuffer(size, label)
+        self.buffers.append(buffer)
+        self.created.append((label, int(size), int(usage)))
+        return buffer
+
+    def transcript(self):
+        return (tuple(self.created), tuple(self.written))
+
+    def destroyed_count(self):
+        return sum(1 for buffer in self.buffers if buffer.destroyed)
+
+
+class _TranscriptQueue:
+    def __init__(self, device):
+        self._device = device
+
+    def write_buffer(self, buffer, offset, data):
+        self._device.written.append(
+            (buffer.label, int(offset), hashlib.sha256(bytes(data)).hexdigest())
+        )
+
+
+class GeometryPayloadMemoTest(unittest.TestCase):
+    """A retired entry rebuilds its buffers; it must not rebuild its geometry.
+
+    The measured shape of the defect. Tier D with its 146 leaf voxel representations
+    drawn needs 2 990 795 520 device bytes and the entry budget is 1 GiB, so the LRU
+    cannot hold the draw set: every one of the 146 uploads missed, on every frame that
+    asked for the draw set again (``geometry_cache_hits`` read 0 across four rebuilds of
+    the same 146 rows). ``upload`` then re-ran ``build_vertex_block`` and
+    ``pack_voxel_records`` for all 146 geometries -- 3.2 to 3.7 s of CPU before the frame
+    encoder even opened, against 1.5 to 3.2 ms for the same frame with the draw set
+    unchanged. And the eviction bought nothing: after such a frame all 146 ``GpuGeometry``
+    objects were still alive holding the whole 2 990 795 520 bytes, because the renderer's
+    item list and the controller's push memo both still reference them.
+
+    The budget is kept exactly as the audit wrote it -- a retired entry comes back as a
+    fresh entry with fresh buffers, which is what ``test_the_budget_bounds_entries_and_live_bytes``
+    pins -- and only the *packing* is remembered, because what the packing reads is the
+    geometry, the drawn unit and the colour declaration, and never the transform. These cases
+    hold the two halves apart: the counters say the streams were not rebuilt, and the
+    transcript says the device was still handed the same bytes in the same order.
+    """
+
+    @staticmethod
+    def _shift(distance):
+        matrix = np.eye(4, dtype=np.float32)
+        matrix[0, 3] = float(distance)
+        return matrix
+
+    def _unit(self, geo):
+        """Device bytes one entry of ``geo`` costs, measured from a real upload."""
+        probe = GeometryCache(_TranscriptDevice(), max_bytes=-1)
+        entry = probe.upload(geo, self._shift(0))
+        self.assertGreater(entry.byte_size, 0)
+        return entry
+
+    def test_a_retired_entry_rebuilds_the_buffers_and_not_the_streams(self):
+        geo = _fake.brick_voxel_geometry(representation_index=61)
+        unit = self._unit(geo).byte_size
+        cache = GeometryCache(_TranscriptDevice(), max_bytes=unit, payload_max_bytes=-1)
+        first = cache.upload(geo, self._shift(0))
+        self.assertEqual(cache.stats()["payload_packs"], 1)
+        self.assertEqual(cache.stats()["payload_reuses"], 0)
+        second = cache.upload(geo, self._shift(1))
+        self.assertEqual(cache.stats()["evicted"], 1, "one entry per budget did not retire the older")
+        again = cache.upload(geo, self._shift(0))
+        after = cache.stats()
+        self.assertIsNot(again, first, "a retired entry came back instead of being rebuilt")
+        self.assertIsNot(again, second)
+        self.assertIsNotNone(again.vertex_buffer)
+        self.assertEqual(after["uploads"], 3, "the device upload was skipped")
+        self.assertEqual(after["hits"], 0, "a retired entry must not be reported as a hit")
+        self.assertEqual(after["payload_packs"], 1, "the third upload packed the streams again")
+        self.assertEqual(after["payload_reuses"], 2)
+        self.assertEqual(
+            [entry.byte_size for entry in (first, second, again)], [unit] * 3,
+            "a memoised payload was charged against the budget differently",
+        )
+
+    def test_the_written_bytes_do_not_depend_on_the_memo(self):
+        """The memo may skip a pack, never change what the device is given.
+
+        Two caches, the same seven uploads, the same entry budget. One of them is only
+        allowed to remember one geometry's packed streams while the draw set names three,
+        so it has to re-pack nearly every time; the other remembers everything. If skipping
+        the work were also changing the result, the two transcripts would disagree.
+        """
+        geos = [
+            _fake.brick_voxel_geometry(representation_index=i) for i in (62, 72, 82)
+        ]
+        probe = GeometryCache(_TranscriptDevice(), max_bytes=-1, payload_max_bytes=-1)
+        probe.upload(geos[0], self._shift(0))
+        one_host = probe.stats()["payload_bytes"]
+        unit = min(
+            self._unit(geo).byte_size for geo in geos
+        )
+        plan = [(step, index) for index, step in ((0, 0), (1, 1), (2, 2), (0, 0),
+                                                  (1, 1), (2, 2), (0, 0))]
+        runs = {}
+        for ceiling in (one_host, -1):
+            device = _TranscriptDevice()
+            cache = GeometryCache(device, max_bytes=unit, payload_max_bytes=ceiling)
+            for step, index in plan:
+                cache.upload(geos[index], self._shift(step))
+            runs[ceiling] = (device.transcript(), cache.stats(), device.destroyed_count())
+        tight = runs[one_host]
+        open_ = runs[-1]
+        self.assertEqual(tight[0], open_[0], "the payload memo changed the device transcript")
+        self.assertEqual(tight[2], open_[2], "the payload memo changed which buffers were destroyed")
+        for key in ("uploads", "hits", "stale", "evicted", "evicted_bytes",
+                    "entries", "live_bytes", "max_bytes", "vertex_bytes", "index_bytes"):
+            self.assertEqual(tight[1][key], open_[1][key], "%s moved with the memo" % key)
+        # The comparison above would also pass if neither run remembered anything, so pin
+        # that it is the memo being engaged that the two runs disagree about.
+        self.assertEqual(open_[1]["payload_packs"], 3, "three geometries packed more than three times")
+        self.assertEqual(open_[1]["payload_reuses"], 4)
+        self.assertGreater(tight[1]["payload_packs"], open_[1]["payload_packs"],
+                           "a one geometry ceiling did not force any re-packing")
+
+    def test_the_payload_ceiling_bounds_host_bytes_and_retires_the_oldest(self):
+        a = _fake.brick_voxel_geometry(representation_index=63)
+        b = _fake.brick_voxel_geometry(representation_index=64)
+        probe = GeometryCache(_TranscriptDevice(), max_bytes=-1, payload_max_bytes=-1)
+        probe.upload(a, self._shift(0))
+        one = probe.stats()["payload_bytes"]
+        probe.upload(b, self._shift(0))
+        other = probe.stats()["payload_bytes"] - one
+        self.assertGreater(one, 0)
+        self.assertGreater(other, 0)
+        cache = GeometryCache(_TranscriptDevice(), max_bytes=-1, payload_max_bytes=one)
+        cache.upload(a, self._shift(0))
+        cache.upload(b, self._shift(0))
+        stats = cache.stats()
+        self.assertLessEqual(stats["payload_bytes"], one, "the host ceiling was not engaged")
+        self.assertEqual(stats["payload_evictions"], 1)
+        self.assertEqual(stats["payload_entries"], 1)
+        self.assertEqual(stats["payload_packs"], 2, "both uploads must still have packed")
+        self.assertGreaterEqual(stats["entries"], 2, "the payload ceiling moved the entry budget")
+
+    def test_retiring_a_placement_keeps_the_streams_and_retiring_the_geometry_drops_them(self):
+        geo = _fake.brick_voxel_geometry(representation_index=65)
+        cache = GeometryCache(_TranscriptDevice(), max_bytes=-1, payload_max_bytes=-1)
+        cache.upload(geo, self._shift(0))
+        cache.upload(geo, self._shift(1))
+        self.assertEqual(cache.stats()["payload_entries"], 1)
+        cache.release(geo, self._shift(0))
+        self.assertEqual(
+            cache.stats()["payload_entries"], 1,
+            "one placement retired bytes the other placement still draws",
+        )
+        cache.release(geo)
+        stats = cache.stats()
+        self.assertEqual(stats["payload_entries"], 0, "a retired geometry kept its streams")
+        self.assertEqual(stats["payload_bytes"], 0)
+        self.assertEqual(stats["entries"], 0)
+        cache.upload(geo, self._shift(0))
+        self.assertEqual(cache.stats()["payload_packs"], 2, "the streams were not really dropped")
+
+    def test_a_recycled_address_cannot_inherit_another_geometrys_streams(self):
+        """Same hazard ``upload`` guards for an entry, guarded for a payload.
+
+        The payload key holds ``id(geo)``. A mesh representation cannot be drawn from a
+        voxel representation's expanded box stream, so serving one under the other's
+        address would change the picture rather than only the time, and the collision is
+        installed by hand for the same reason the entry case installs it: waiting for
+        CPython to repeat an address is not reproducible.
+        """
+        cache = GeometryCache(_TranscriptDevice(), max_bytes=-1, payload_max_bytes=-1)
+        victim = _fake.brick_voxel_geometry(representation_index=66)
+        cache.upload(victim, np.eye(4, dtype=np.float32))
+        stolen_key = next(iter(cache._payloads))
+        self.assertEqual(stolen_key[0], id(victim), "the payload key lost the geometry address")
+        self.assertEqual(stolen_key[1], "voxel", "the payload key lost the drawn unit")
+        stolen = cache._payloads.pop(stolen_key)
+        heir = _fake.cube_geometry(representation_index=67, half=0.25)
+        heir_key = (id(heir),) + stolen_key[1:]
+        cache._payloads[heir_key] = stolen
+        before = cache.stats()
+        entry = cache.upload(heir, np.eye(4, dtype=np.float32))
+        after = cache.stats()
+        self.assertEqual(after["payload_stale"], before["payload_stale"] + 1)
+        self.assertEqual(after["payload_packs"], before["payload_packs"] + 1,
+                         "the heir was served the victim's streams")
+        self.assertEqual(after["payload_reuses"], before["payload_reuses"],
+                         "a refused payload was counted as a reuse")
+        self.assertEqual(entry.vertex_count, heir.positions.shape[0],
+                         "the heir drew the victim's box expansion")
+        self.assertEqual(entry.index_count, heir.indices.size)
+        kept = cache._payloads[heir_key]
+        self.assertIsNot(kept, stolen, "the refused payload stayed under the heir's address")
+        self.assertEqual(kept.block.shape[0], heir.positions.shape[0])
+
+    def test_a_payload_is_not_shared_across_colour_declarations(self):
+        """The pack reads the colour declaration, so the memo key carries it.
+
+        ``build_vertex_block`` uploads a mesh's colour column either way, so the two blocks
+        are the same bytes and only ``meta["has_color"]`` differs -- and that flag is the
+        gate the ``vertex_color`` channel reads, so it decides a pixel while nothing in the
+        buffers records it. A key without the declaration would answer the second draw with
+        the first draw's gate and no transcript could show the difference.
+        """
+        geo = _fake.cube_geometry(representation_index=68, with_colors=True)
+        cache = GeometryCache(_TranscriptDevice(), max_bytes=-1, payload_max_bytes=-1)
+        declared = cache.upload(geo, self._shift(0), has_vertex_colors=True)
+        refused = cache.upload(geo, self._shift(1), has_vertex_colors=False)
+        self.assertTrue(bool(declared.has_color), "the fixture stopped declaring colour data")
+        self.assertFalse(bool(refused.has_color), "one declaration was served the other's gate")
+        stats = cache.stats()
+        self.assertEqual(stats["payload_packs"], 2,
+                         "two declarations packed the same streams once")
+        self.assertEqual(stats["payload_reuses"], 0, "a refused declaration counted as a reuse")
 
 
 class _MapFailed(Exception):

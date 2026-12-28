@@ -37,6 +37,14 @@ same slots in the same order.
 every distinct (geometry, transform) pair a session touches, and the largest
 asset fails with ``Not enough memory left`` long before the driver says so; see
 the budget notes next to ``GeometryCache.DEFAULT_MAX_BYTES``.
+
+That budget bounds device bytes, and a retired entry is rebuilt from scratch --
+which would be free if rebuilding meant only the buffers, but the packed streams
+it copies into them are a pure function of the geometry, the drawn unit and the
+colour declaration, so they are remembered separately in a host side memo. See
+``GeometryCache.DEFAULT_PAYLOAD_MAX_BYTES`` and ``GeometryCache._payload_for``:
+one voxel draw set that does not fit the device budget stops paying for the same
+box expansion on every rebuild.
 """
 
 from __future__ import annotations
@@ -1152,6 +1160,90 @@ def _owner(geo: Any) -> Any:
         return lambda: geo
 
 
+@dataclass
+class GeometryPayload:
+    """The host side streams one decoded ``Geometry`` packs into.
+
+    Every field here is a pure function of ``(geo, unit, colors_declared)``: the
+    transform is not read by :func:`build_vertex_block`,
+    :func:`pack_voxel_records` or :func:`element_ranges`, so two cache entries of
+    one representation at two instance transforms want the same bytes.  The entry
+    keeps the transform because the buffers belong to it; this keeps only what
+    cannot differ between them.
+
+    ``host_bytes`` is what this object itself holds in system memory, which is what
+    the payload ceiling bounds.  The *device* total an entry of this payload costs is
+    still summed inside :meth:`GeometryCache.upload`, from the buffers it actually
+    created, so retiring a payload can never move the byte budget.
+    """
+
+    block: np.ndarray
+    indices: np.ndarray
+    meta: Dict[str, Any]
+    ranges: List[ElementRange]
+    records: Optional[np.ndarray]
+    voxel_size: float
+    voxel_count: int
+    box_bounds: np.ndarray
+    host_bytes: int
+    owner: Any = None
+
+
+def pack_geometry_payload(
+    geo: Any,
+    unit: str = "voxel",
+    colors_declared: Optional[bool] = None,
+) -> GeometryPayload:
+    """Pack ``geo`` into the transform independent streams an entry needs.
+
+    This is :meth:`GeometryCache.upload` minus the device calls: the same three
+    derivations, in the same order, reading the same three inputs.  Splitting it out
+    is what makes the work memoisable; nothing here decides a pixel that
+    ``upload`` did not already decide from the geometry alone.
+    """
+    name = _unit_name(unit)
+    block, indices, meta = build_vertex_block(geo, name, colors_declared)
+    is_voxel = str(getattr(geo, "kind", "mesh")) == "voxel"
+    records = None
+    voxel_size = 0.0
+    voxel_count = 0
+    box_bounds = np.zeros((2, 3), np.float32)
+    if is_voxel and block.shape[0]:
+        records, voxel_size = pack_voxel_records(geo, name)
+        voxel_count = int(records.shape[0])
+    if records is not None and voxel_count:
+        # The hull of the boxes that will actually be drawn, from the same two
+        # lanes the compute shader rasterizes against. No second pass over the
+        # source geometry: the records are already in hand here, and a brick's
+        # reach is exactly its centre lane plus its extent lane. A row with no
+        # number in it leaves the hull zeroed, which is the absent box
+        # ``voxel_cull_bounds`` falls back away from the hull on -- the centre span
+        # grown by half a cell, and the renderer says when that is a brick.
+        corners = np.stack([
+            records[:, 0:3] - records[:, 24:27],
+            records[:, 0:3] + records[:, 24:27],
+        ])
+        hull = np.stack([corners.min(axis=(0, 1)), corners.max(axis=(0, 1))])
+        if bool(np.isfinite(hull).all()):
+            box_bounds = hull.astype(np.float32)
+    ranges = element_ranges(geo, int(indices.size))
+    host_bytes = int(block.nbytes) + int(indices.nbytes)
+    if records is not None and voxel_count:
+        host_bytes += int(records.nbytes)
+    return GeometryPayload(
+        block=block,
+        indices=indices,
+        meta=meta,
+        ranges=ranges,
+        records=records if voxel_count else None,
+        voxel_size=voxel_size,
+        voxel_count=voxel_count,
+        box_bounds=box_bounds,
+        host_bytes=host_bytes,
+        owner=_owner(geo),
+    )
+
+
 class GeometryCache:
     """Turns decoded ``Geometry`` objects into GPU buffers, once per representation.
 
@@ -1189,10 +1281,29 @@ class GeometryCache:
     #: audit measured the failure of.
     DEFAULT_MAX_BYTES = 1 << 30
 
+    #: Default system bytes one cache may hold for packed streams it has built once.
+    #: The same figure as the device budget, and for the same reason: this is the same
+    #: geometry counted the same way, in the memory that has more of it. It is not a
+    #: second share of the device budget -- an entry costs device bytes and retires,
+    #: a payload costs host bytes and is what the retirement threw away.
+    #:
+    #: The device budget cannot be raised to fit a draw set, because a representation
+    #: uploaded at 146 instance transforms is charged 146 times: the 146 leaf voxel
+    #: representations of tier D are 2 990 795 520 device bytes and only 3 distinct
+    #: geometries, so the streams they all pack from are 78 685 440 host bytes -- 38
+    #: times smaller than the buffers they are copied into. One GiB therefore holds a
+    #: whole voxel draw set's streams with more than ten times to spare, and still
+    #: refuses to grow past what a machine has to spare for it.
+    DEFAULT_PAYLOAD_MAX_BYTES = 1 << 30
+
     def __init__(self, device: Any, max_bytes: Optional[int] = None,
-                 has_vertex_colors: Optional[bool] = None) -> None:
+                 has_vertex_colors: Optional[bool] = None,
+                 payload_max_bytes: Optional[int] = None) -> None:
         self._device = device
         self._entries: Dict[Tuple[int, bytes, str], GpuGeometry] = {}
+        self._payloads: Dict[Tuple[int, str, Any], GeometryPayload] = {}
+        self._payload_bytes = 0
+        self._payload_ceiling = self._resolve_payload_max_bytes(payload_max_bytes)
         self._stats = {
             "uploads": 0,
             "hits": 0,
@@ -1201,6 +1312,10 @@ class GeometryCache:
             "index_bytes": 0,
             "evicted": 0,
             "evicted_bytes": 0,
+            "payload_packs": 0,
+            "payload_reuses": 0,
+            "payload_stale": 0,
+            "payload_evictions": 0,
         }
         self._live_bytes = 0
         self._max_bytes = self._resolve_max_bytes(max_bytes)
@@ -1246,6 +1361,33 @@ class GeometryCache:
         value = int(max_bytes)
         return None if value < 0 else max(0, value)
 
+    @classmethod
+    def _resolve_payload_max_bytes(cls, payload_max_bytes: Optional[int]) -> Optional[int]:
+        """Turn the payload argument into a host byte ceiling, or ``None`` for unbounded.
+
+        The payload memo has no environment override on purpose: the device ceiling is
+        tunable from outside because the device runs out, and a second outside knob would
+        let one run pack the geometry and the next reuse it, which is two different
+        amounts of work for one picture. A negative value means unbounded; anything else
+        is a byte count, and a ceiling smaller than one payload keeps that payload for the
+        upload that built it and retires it for the next one, exactly as ``_evict``
+        protects the newest entry.
+        """
+        if payload_max_bytes is None:
+            return cls.DEFAULT_PAYLOAD_MAX_BYTES
+        value = int(payload_max_bytes)
+        return None if value < 0 else max(0, value)
+
+    @property
+    def payload_bytes(self) -> int:
+        """System bytes held by the packed streams this cache remembers."""
+        return self._payload_bytes
+
+    @property
+    def payload_max_bytes(self) -> Optional[int]:
+        """Host byte ceiling in force for packed streams, or ``None`` when unbounded."""
+        return self._payload_ceiling
+
     @property
     def device(self) -> Any:
         return self._device
@@ -1266,7 +1408,92 @@ class GeometryCache:
         out["entries"] = len(self._entries)
         out["live_bytes"] = self._live_bytes
         out["max_bytes"] = -1 if self._max_bytes is None else self._max_bytes
+        out["payload_entries"] = len(self._payloads)
+        out["payload_bytes"] = self._payload_bytes
+        out["payload_max_bytes"] = (
+            -1 if self._payload_ceiling is None else self._payload_ceiling
+        )
         return out
+
+    def _touch_payload(self, key: Tuple[int, str, Any]) -> None:
+        """Move one remembered packed stream to the most recent end."""
+        entry = self._payloads.pop(key)
+        self._payloads[key] = entry
+
+    def _drop_payload(self, key: Tuple[int, str, Any]) -> int:
+        """Forget one packed stream, answering the host bytes it was holding."""
+        entry = self._payloads.pop(key, None)
+        if entry is None:
+            return 0
+        self._payload_bytes -= entry.host_bytes
+        return entry.host_bytes
+
+    def _forget_payloads(self, geo_id: int) -> None:
+        """Drop every packed stream of one geometry id."""
+        for key in [key for key in self._payloads if key[0] == int(geo_id)]:
+            self._drop_payload(key)
+
+    def _evict_payloads(self, protect_newest: bool = True) -> int:
+        """Retire least recently used packed streams until the host ceiling is met.
+
+        Same shape as ``_evict`` and for the same reason: the newest payload is the one
+        this call just built, and the order is a use order because a hit promotes. A
+        payload nothing else can reach is freed here -- unlike an entry, whose buffers
+        outlive the cache by design -- so this is what actually bounds the memory the
+        memo costs.
+        """
+        if self._payload_ceiling is None:
+            return 0
+        newest = None  # type: Optional[Tuple[int, str, Any]]
+        if protect_newest and self._payloads:
+            newest = next(reversed(self._payloads))
+        retired = 0
+        while self._payload_bytes > self._payload_ceiling:
+            victim = None
+            for key in self._payloads:
+                if key == newest:
+                    continue
+                victim = key
+                break
+            if victim is None:
+                break
+            self._drop_payload(victim)
+            self._stats["payload_evictions"] += 1
+            retired += 1
+        return retired
+
+    def _payload_for(self, geo: Any, unit: str,
+                    colors_declared: Optional[bool]) -> GeometryPayload:
+        """Return the packed streams of ``geo`` at ``unit``, packing them once.
+
+        The key is ``(id(geo), unit, colors_declared)`` and deliberately holds no
+        transform: what :func:`pack_geometry_payload` reads is the geometry, the drawn
+        unit and that colour declaration, so a representation shown at a new instance
+        transform wants the same bytes and only a new ``GpuGeometry`` around them. The
+        declaration has no place in the *entry* key, per the ruling in :meth:`upload`,
+        because two calls that name it differently for one object disagree about the asset;
+        a memo has no such excuse for picking one of the two answers, and the argument is
+        free to carry. ``None`` and ``False`` stay distinct because the pack treats them
+        differently. The owner check is the same recycled-address guard ``upload`` applies
+        to an entry, and it fails closed the same way: a payload whose geometry cannot be
+        confirmed is packed again rather than served.
+        """
+        key = (id(geo), unit, colors_declared)
+        hit = self._payloads.get(key)
+        if hit is not None and hit.owner is not None and hit.owner() is not geo:
+            self._drop_payload(key)
+            self._stats["payload_stale"] += 1
+            hit = None
+        if hit is not None:
+            self._stats["payload_reuses"] += 1
+            self._touch_payload(key)
+            return hit
+        payload = pack_geometry_payload(geo, unit, colors_declared)
+        self._payloads[key] = payload
+        self._payload_bytes += payload.host_bytes
+        self._stats["payload_packs"] += 1
+        self._evict_payloads()
+        return payload
 
     def _touch(self, key: Tuple[int, bytes, str]) -> None:
         """Move an existing key to the most recent end of the insertion order."""
@@ -1382,7 +1609,10 @@ class GeometryCache:
         colors_declared = (
             self._has_vertex_colors if has_vertex_colors is None else has_vertex_colors
         )
-        block, indices, meta = build_vertex_block(geo, unit, colors_declared)
+        payload = self._payload_for(geo, key[2], colors_declared)
+        block = payload.block
+        indices = payload.indices
+        meta = payload.meta
         device = self._device
         vertex_buffer = None
         if block.shape[0]:
@@ -1404,42 +1634,26 @@ class GeometryCache:
 
         notes = list(meta["notes"])
         voxel_buffer = None
-        voxel_count = 0
-        voxel_size = 0.0
-        box_bounds = np.zeros((2, 3), np.float32)
-        if str(getattr(geo, "kind", "mesh")) == "voxel" and block.shape[0]:
-            records, voxel_size = pack_voxel_records(geo, unit)
-            voxel_count = int(records.shape[0])
-            if voxel_count:
-                # The hull of the boxes that will actually be drawn, from the same two
-                # lanes the compute shader rasterizes against. No second pass over the
-                # source geometry: the records are already in hand here, and a brick's
-                # reach is exactly its centre lane plus its extent lane. A row with no
-                # number in it leaves the hull zeroed, which is the absent box
-                # ``voxel_cull_bounds`` falls back away from the hull on -- the centre span
-                # grown by half a cell, and the renderer says when that is a brick.
-                corners = np.stack([
-                    records[:, 0:3] - records[:, 24:27],
-                    records[:, 0:3] + records[:, 24:27],
-                ])
-                hull = np.stack([corners.min(axis=(0, 1)), corners.max(axis=(0, 1))])
-                if bool(np.isfinite(hull).all()):
-                    box_bounds = hull.astype(np.float32)
-                voxel_buffer = device.create_buffer(
-                    label="atree-voxels-%s" % getattr(geo, "representation_index", -1),
-                    size=max(16, int(records.nbytes)),
-                    # COPY_SRC because the compute backend copies these records into the
-                    # per texture set block its single dispatch reads.
-                    usage=wgpu_buffer_usage("STORAGE", "COPY_DST", "COPY_SRC"),
-                )
-                device.queue.write_buffer(voxel_buffer, 0, records.tobytes())
-                self._stats["voxel_bytes"] = (
-                    self._stats.get("voxel_bytes", 0) + int(records.nbytes)
-                )
+        voxel_count = payload.voxel_count
+        voxel_size = payload.voxel_size
+        box_bounds = payload.box_bounds
+        if payload.records is not None:
+            records = payload.records
+            voxel_buffer = device.create_buffer(
+                label="atree-voxels-%s" % getattr(geo, "representation_index", -1),
+                size=max(16, int(records.nbytes)),
+                # COPY_SRC because the compute backend copies these records into the
+                # per texture set block its single dispatch reads.
+                usage=wgpu_buffer_usage("STORAGE", "COPY_DST", "COPY_SRC"),
+            )
+            device.queue.write_buffer(voxel_buffer, 0, records.tobytes())
+            self._stats["voxel_bytes"] = (
+                self._stats.get("voxel_bytes", 0) + int(records.nbytes)
+            )
         # A geometry whose material split cannot be derived raises here. It is not
         # degraded to material 0: that would paint a whole representation in one colour and
         # the caller would never hear about it.
-        ranges = element_ranges(geo, int(indices.size))
+        ranges = payload.ranges
 
         bounds = np.asarray(getattr(geo, "bounds", np.zeros((2, 3), np.float32)), np.float32)
         # Exact allocation sizes, the same expressions used at create_buffer time,
@@ -1449,8 +1663,8 @@ class GeometryCache:
             byte_size += max(4, int(block.nbytes))
         if index_buffer is not None:
             byte_size += max(4, int(indices.nbytes))
-        if voxel_buffer is not None:
-            byte_size += max(16, int(records.nbytes))
+        if voxel_buffer is not None and payload.records is not None:
+            byte_size += max(16, int(payload.records.nbytes))
         entry = GpuGeometry(
             representation_index=int(getattr(geo, "representation_index", -1)),
             kind=str(getattr(geo, "kind", "mesh")),
@@ -1508,6 +1722,12 @@ class GeometryCache:
             if entry is not None:
                 self._live_bytes -= entry.byte_size
                 entry.release()
+        if matrix is None:
+            # No transform named means this geometry is being retired rather than one
+            # of its placements, and a retired geometry has no stream worth remembering.
+            # A named transform leaves the payload alone: the other placements of the
+            # same representation still want those exact bytes.
+            self._forget_payloads(id(geo))
 
     def clear(self) -> None:
         """Destroy every cached buffer. The cache stays usable afterwards."""
@@ -1515,6 +1735,8 @@ class GeometryCache:
             entry.release()
         self._entries.clear()
         self._live_bytes = 0
+        self._payloads.clear()
+        self._payload_bytes = 0
 
     def __len__(self) -> int:
         return len(self._entries)

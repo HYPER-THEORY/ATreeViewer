@@ -5401,6 +5401,18 @@ class HeadlessController(object):
             "geometry_cache_entries": geometry_stats.get("entries"),
             "geometry_live_bytes": geometry_stats.get("live_bytes"),
             "geometry_max_bytes": geometry_stats.get("max_bytes"),
+            # The host side packed-stream memo. A wall time on a GPU shared with other
+            # agents cannot show that a cache engaged, so the rebuild the memo skipped is
+            # counted: ``geometry_payload_packs`` says how many times the box expansion
+            # really ran, and a frame whose draw set did not change new geometry must not
+            # raise it.
+            "geometry_payload_packs": geometry_stats.get("payload_packs"),
+            "geometry_payload_reuses": geometry_stats.get("payload_reuses"),
+            "geometry_payload_stale": geometry_stats.get("payload_stale"),
+            "geometry_payload_evictions": geometry_stats.get("payload_evictions"),
+            "geometry_payload_entries": geometry_stats.get("payload_entries"),
+            "geometry_payload_bytes": geometry_stats.get("payload_bytes"),
+            "geometry_payload_max_bytes": geometry_stats.get("payload_max_bytes"),
             #: Contract 10.32, controller side: the draw-row memo is judged by these two,
             #: not by a frame time.  A still scene must build once and then only hit.
             "render_item_builds": int(self._render_item_builds),
