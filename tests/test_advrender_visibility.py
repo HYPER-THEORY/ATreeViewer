@@ -60,6 +60,7 @@ from atreeviewer.render import camera_util  # noqa: E402
 from atreeviewer.render import device as device_util  # noqa: E402
 from atreeviewer.render import geometry as geometry_module  # noqa: E402
 from atreeviewer.render import materials_gpu  # noqa: E402
+from atreeviewer.render import renderer as renderer_module  # noqa: E402
 from atreeviewer.render.advrender import params as arp_params  # noqa: E402
 from atreeviewer.render.advrender import raster as raster_module  # noqa: E402
 
@@ -378,13 +379,23 @@ def _ray_to_plane(texel_x, texel_y):
 # ---------------------------------------------------------------------------
 
 class _Record(object):
-    """The fields of ``renderer._Draw`` that ``raster.py`` reads (SPEC 6.5)."""
+    """The fields of ``sources.ArpDrawRecord`` that ``raster.py`` reads (SPEC 6.5).
+
+    The representation kind and the material's sidedness are keyword sugar for two bits of
+    ``flags`` and nothing else. ``ArpDrawRecord`` is the sixteen ``ArpDraw`` lanes plus the
+    cpu side facts ``screen_rect`` needs; it declares no ``voxel`` attribute and no
+    ``two_sided`` one. Bare attributes here are what let a draw loop that read
+    ``getattr(record, "voxel", False)`` pass every case in this file while binding
+    ``vs_mesh`` for all 292 voxel rows of the reference asset's LOD0 arm, so they stay out.
+    """
 
     def __init__(self, **kwargs):
         # type: (** object) -> None
+        voxel = bool(kwargs.pop("voxel", False))
+        two_sided = bool(kwargs.pop("two_sided", False))
         self.index_count = 0
-        self.voxel = False
-        self.two_sided = False
+        self.flags = ((raster_module.ARP_FLAG_VOXEL if voxel else 0)
+                      | (raster_module.ARP_FLAG_TWO_SIDED if two_sided else 0))
         self.material_group = None
         self.params_row = 0
         self.node = NODE
@@ -1061,6 +1072,344 @@ class ArpRasterFailureTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# Pipeline variants: no device, the descriptors exactly as they were handed over
+# ---------------------------------------------------------------------------
+
+#: The shipped cull rule, read off ``ViewerRenderer`` without building one.
+#: ``_cull_mode`` (``renderer.py:1180``) touches nothing but its two arguments and
+#: ``self._voxel_cull_back``, so a shim carrying that one attribute answers for the
+#: whole class. This is the rule ARP is being held to, not a restatement of it here.
+class _ShippedCullRule(object):
+    _voxel_cull_back = True
+    _cull_mode = renderer_module.ViewerRenderer._cull_mode
+
+
+class _CpuStub(object):
+    """A device object that is only asked to be identifiable and releasable."""
+
+    def __init__(self, kind):
+        # type: (str) -> None
+        self.kind = kind
+
+    def _release(self):
+        # type: () -> None
+        pass
+
+    def destroy(self):
+        # type: () -> None
+        pass
+
+
+class _CpuBuffer(_CpuStub):
+    """Enough of a buffer for ``_block_buffer``'s reuse test: a size and a usage."""
+
+    def __init__(self, size, usage):
+        # type: (object, object) -> None
+        _CpuStub.__init__(self, "buffer")
+        self.size = int(size or 0)
+        self.usage = int(usage or 0)
+
+
+class _CpuRenderPass(object):
+    """The render pass: keeps the pipeline of every draw, in the order it was bound."""
+
+    def __init__(self, bound):
+        # type: (list) -> None
+        self.bound = bound
+
+    def set_viewport(self, *args, **kwargs):
+        # type: (*object, **object) -> None
+        pass
+
+    def set_scissor_rect(self, *args, **kwargs):
+        # type: (*object, **object) -> None
+        pass
+
+    def set_bind_group(self, *args, **kwargs):
+        # type: (*object, **object) -> None
+        pass
+
+    def set_pipeline(self, pipeline):
+        # type: (object) -> None
+        self.bound.append(pipeline)
+
+    def draw(self, *args, **kwargs):
+        # type: (*object, **object) -> None
+        pass
+
+    def end(self):
+        # type: () -> None
+        pass
+
+
+class _CpuEncoder(object):
+    def __init__(self, bound):
+        # type: (list) -> None
+        self.bound = bound
+
+    def begin_render_pass(self, **kwargs):
+        # type: (**object) -> _CpuRenderPass
+        return _CpuRenderPass(self.bound)
+
+
+class _CullDevice(object):
+    """A device that creates nothing and keeps every pipeline descriptor it was handed.
+
+    ``ArpVisibilityStage`` cannot report what it built: a render pipeline is the one object
+    in a frame whose descriptor wgpu lets nobody read back afterwards. This is the recorder
+    ``tests/test_advrender_parity._OpsDevice`` runs against a real device, pointed at a
+    device that does not exist, so the cull table of the visibility variants is pinned on a
+    machine where wgpu cannot create anything.
+
+    The stage never learns the difference: it validates nothing it does not hand to
+    ``create_render_pipeline``, which is the call this object is here to read.
+    """
+
+    def __init__(self):
+        # type: () -> None
+        self.pipelines = []
+        self.bound = []
+        self.queue = self
+
+    def create_shader_module(self, **kwargs):
+        # type: (**object) -> _CpuStub
+        return _CpuStub("shader_module")
+
+    def create_buffer(self, **kwargs):
+        # type: (**object) -> _CpuBuffer
+        return _CpuBuffer(kwargs.get("size"), kwargs.get("usage"))
+
+    def write_buffer(self, *args, **kwargs):
+        # type: (*object, **object) -> None
+        pass
+
+    def create_bind_group_layout(self, **kwargs):
+        # type: (**object) -> _CpuStub
+        return _CpuStub("bind_group_layout")
+
+    def create_pipeline_layout(self, **kwargs):
+        # type: (**object) -> _CpuStub
+        return _CpuStub("pipeline_layout")
+
+    def create_bind_group(self, **kwargs):
+        # type: (**object) -> _CpuStub
+        return _CpuStub("bind_group")
+
+    def create_render_pipeline(self, **kwargs):
+        # type: (**object) -> _CpuStub
+        pipeline = _CpuStub("render_pipeline")
+        pipeline.descriptor = kwargs
+        self.pipelines.append(pipeline)
+        return pipeline
+
+    def create_command_encoder(self, **kwargs):
+        # type: (**object) -> _CpuEncoder
+        return _CpuEncoder(self.bound)
+
+
+class _CullDrawSet(object):
+    """A draw set whose only content is the two flags the visibility pass selects on."""
+
+    def __init__(self, flags):
+        # type: (tuple) -> None
+        self.records = tuple(
+            _Record(index_count=6, voxel=voxel, two_sided=two_sided)
+            for voxel, two_sided in flags)
+        shared = _CpuBuffer(4096, 0)
+        self.table_buffer = shared
+        self.params_buffer = shared
+        self.index_buffer = shared
+        self.vertex_buffer = shared
+
+
+class _CullTargets(object):
+    def __init__(self):
+        # type: () -> None
+        self.width = 4
+        self.height = 4
+        self.visibility_view = _CpuStub("visibility_view")
+        self.depth_view = _CpuStub("depth_view")
+
+
+def _cull_context(flags):
+    # type: (tuple) -> _Context
+    """``_context`` with a device-free draw set, so no GPU is needed to read a variant."""
+    state = _state()
+    targets = _CullTargets()
+    return _Context(
+        camera=_camera_block(),
+        params=_params_block(state),
+        shadow=_shadow_block(),
+        state=state,
+        draws=_CullDrawSet(flags),
+        scene_aabb=((-HALF, -HALF, 0.0), (HALF, HALF, 0.0)),
+        scene_radius=1.4142135,
+        frame_group=_CpuStub("frame_group"),
+        targets=targets,
+    )
+
+
+class ArpVisibilityCullTest(unittest.TestCase):
+    """Which faces the visibility raster may skip, per representation kind and per flag.
+
+    ``two_sided`` is the source material's answer, and it means "this surface has a back
+    worth drawing". For a mesh it does: a leaf card is a sheet. For a voxel it does not,
+    because the row carries the CPU expanded box the shipped triangle path draws -- twelve
+    triangles wound counter clockwise seen from outside (``voxel._BOX_TRIANGLES``), read
+    straight out of the same vertex and index buffers by ``arp_mesh.wgsl``'s ``vs_voxel``,
+    which is byte for byte ``vs_mesh``. A closed box seen from anywhere outside shows at
+    most three of its six faces, and the other three are behind them, so they lose the
+    depth test this pass runs with ``compare: less`` before they can write an id. Keeping
+    them is half the rasterised triangles of every two sided voxel row for no pixel.
+
+    ``ViewerRenderer._cull_mode`` already makes that cut and ARP was the only path that did
+    not. These cases pin the cut in one place, and pin mesh rows to the material's own
+    answer, which for a sheet is still the whole answer.
+    """
+
+    #: (voxel, two_sided) for four rows, in the order the draw loop binds them.
+    FLAGS = ((False, False), (False, True), (True, False), (True, True))
+
+    def setUp(self):
+        # type: () -> None
+        _install_loader_stand_in().clear_cache()
+
+    def tearDown(self):
+        # type: () -> None
+        # The stand-in caches a compiled module per (name, includes) with no device in the
+        # key, so a stub left behind here would be handed to the GPU cases as their shader.
+        _install_loader_stand_in().clear_cache()
+
+    def _variants(self):
+        # type: () -> tuple
+        """(built pipelines, pipelines bound per record, stats, notes) for the four rows."""
+        device = _CullDevice()
+        ctx = _cull_context(self.FLAGS)
+        stage = raster_module.ArpVisibilityStage(device)
+        try:
+            stage.ensure(ctx)
+            built = list(device.pipelines)
+            stage.encode(device.create_command_encoder(label="arp-cpu"), ctx, ctx.targets)
+            return built, list(device.bound), stage.stats(), stage.notes()
+        finally:
+            stage.dispose()
+
+    @staticmethod
+    def _describe(voxel, two_sided):
+        # type: (bool, bool) -> str
+        return "%s, %s sided" % ("voxel" if voxel else "mesh",
+                                 "double" if two_sided else "single")
+
+    def test_the_pass_encodes_every_row_it_was_handed(self):
+        # type: () -> None
+        """The scaffold: four rows, four draws, no stage failure note, one variant per row.
+
+        Without this the cull assertions below could be graded against a frame that drew
+        nothing -- a stage that latched itself down hands back an empty ``bound`` list and
+        an empty comparison, which is a green test that proves nothing.
+        """
+        built, bound, stats, notes = self._variants()
+        self.assertEqual(notes, [], "the stage noted a failure: %s" % (notes,))
+        self.assertTrue(stats["active"], stats)
+        self.assertEqual(len(bound), 4, "the draw loop bound %d of 4 rows" % len(bound))
+        self.assertEqual(stats["draws"], 4, stats)
+        self.assertEqual([p.descriptor["vertex"]["entry_point"] for p in bound],
+                         ["vs_mesh", "vs_mesh", "vs_voxel", "vs_voxel"],
+                         "the row kind does not select the entry point")
+
+    def test_a_voxel_row_culls_backfaces_even_when_the_material_is_two_sided(self):
+        # type: () -> None
+        """The defect: ``two_sided`` was taken as the answer for a box as well as a sheet."""
+        built, bound, stats, notes = self._variants()
+        culled = [p.descriptor["primitive"]["cull_mode"] for p in bound]
+        for (voxel, two_sided), mode in zip(self.FLAGS, culled):
+            want = wgpu.CullMode.back if voxel else (
+                wgpu.CullMode.none if two_sided else wgpu.CullMode.back)
+            self.assertEqual(
+                str(mode), str(want),
+                "%s row bound cull_mode %r, want %r" % (
+                    self._describe(voxel, two_sided), str(mode), str(want)))
+
+    def test_the_table_matches_the_shipped_renderer_row_for_row(self):
+        # type: () -> None
+        """The rule lives once, in ``ViewerRenderer._cull_mode``; ARP reads it, not a copy.
+
+        Asserted against the shipped callable rather than a second local table so that a
+        future change to either side has to move both, which is the whole reason the voxel
+        arm of ARP drifted away from the forward path in the first place.
+        """
+        built, bound, stats, notes = self._variants()
+        rule = _ShippedCullRule()
+        for (voxel, two_sided), pipeline in zip(self.FLAGS, bound):
+            want = rule._cull_mode("voxel" if voxel else "mesh", two_sided)
+            got = pipeline.descriptor["primitive"]["cull_mode"]
+            self.assertEqual(str(got), str(want),
+                             "ARP diverged from the shipped cull for %s: %r vs %r" % (
+                                 self._describe(voxel, two_sided), str(got), str(want)))
+
+    def test_the_variant_comes_from_the_flag_lane_the_table_actually_carries(self):
+        # type: () -> None
+        """Kind and sidedness live in ``ArpDraw.flags``, which is where this must read them.
+
+        The companion defect, and the reason the cull one stayed invisible for as long as it
+        did. ``ArpDrawRecord`` carries neither a ``voxel`` nor a ``two_sided`` attribute:
+        ``sources.py`` folds both into the ``flags`` lane on the way in, as
+        ``ARP_FLAG_VOXEL`` and ``ARP_FLAG_TWO_SIDED``, and ``arp_abi.wgsl`` reads the same two
+        bits back. A draw loop that read the attribute names instead answered ``(mesh,
+        single)`` for every row of every shipped frame, so the voxel entry point was dead, no
+        material's ``two_sided`` answer ever reached the raster, and the three variants that
+        would have differed were built and never bound. Measured on asset D: 292 rows of the
+        voxel arm all carry ``ARP_FLAG_VOXEL`` and 146 rows of the mesh arm carry
+        ``ARP_FLAG_TWO_SIDED``, and the old code bound one single sided mesh pipeline for all
+        of both.
+        """
+        built, bound, stats, notes = self._variants()
+        for record in _cull_context(self.FLAGS).draws.records:
+            self.assertFalse(hasattr(record, "voxel"),
+                             "the stand-in grew an attribute the real record lacks")
+            self.assertFalse(hasattr(record, "two_sided"),
+                             "the stand-in grew an attribute the real record lacks")
+        for (voxel, two_sided), pipeline in zip(self.FLAGS, bound):
+            descriptor = pipeline.descriptor
+            self.assertEqual(
+                descriptor["vertex"]["entry_point"], "vs_voxel" if voxel else "vs_mesh",
+                "flags %d of a %s row selected %s" % (
+                    int(bool(two_sided)) * raster_module.ARP_FLAG_TWO_SIDED
+                    + int(voxel) * raster_module.ARP_FLAG_VOXEL,
+                    self._describe(voxel, two_sided), descriptor["vertex"]["entry_point"]))
+            self.assertEqual(
+                descriptor["label"].rsplit("-", 1)[1], str(descriptor["primitive"]["cull_mode"]),
+                "the pipeline label names a cull the descriptor does not carry: %s" % (
+                    descriptor["label"],))
+
+    def test_only_the_variants_a_record_can_name_are_built(self):
+        # type: () -> None
+        """The variant key names what exists, so no pipeline is built that nothing binds.
+
+        A voxel descriptor does not depend on ``two_sided`` any more, so the two voxel rows
+        are one pipeline and the cache holds three: mesh single, mesh double, voxel. The
+        bound list is the honest census -- a variant no row of ``self.FLAGS`` reaches is a
+        variant the encode path could not have asked for, and one it asks for and did not
+        build would raise ``KeyError`` inside ``_encode`` and take the ARP frame down.
+        """
+        built, bound, stats, notes = self._variants()
+        distinct = set(id(p) for p in bound)
+        self.assertEqual(len(built), len(distinct),
+                         "%d variants built, %d of them ever bound" % (len(built), len(distinct)))
+        self.assertEqual(stats["pipelines"], len(built),
+                         "stats counts %r against %d built" % (
+                             stats["pipelines"], len(built)))
+        self.assertEqual(str(bound[2].descriptor["primitive"]["cull_mode"]),
+                         str(bound[3].descriptor["primitive"]["cull_mode"]),
+                         "the two voxel rows disagree on cull, so the count below is not "
+                         "a dead variant but a real distinction")
+        self.assertEqual(len(built), 3,
+                         "mesh single, mesh double and one voxel variant: a voxel's "
+                         "two_sided flag changes nothing in its descriptor")
+        self.assertIs(bound[2], bound[3], "the two voxel rows bind different objects")
+
+
+# ---------------------------------------------------------------------------
 # Device cases
 # ---------------------------------------------------------------------------
 
@@ -1092,11 +1441,12 @@ class ArpVisibilityGpuTest(unittest.TestCase):
     @gpu
     def test_pipelines_and_targets_build(self):
         # type: () -> None
-        """A rgba32uint + depth32float pipeline, and the four variants the flag needs."""
+        """A rgba32uint + depth32float pipeline, and the three variants the flags allow."""
         self.stages[0].ensure(_context())
         stats = self.stages[0].stats()
-        self.assertEqual(stats["pipelines"], 4,
-                         "mesh and voxel, single and double sided")
+        self.assertEqual(stats["pipelines"], 3,
+                         "mesh single sided, mesh double sided, and one voxel variant: "
+                         "a box culls its back faces whatever the material claims")
         self.assertTrue(stats["active"])
         self.assertEqual(stats["stage"], "arp-visibility")
         self.stages[2].ensure(_context())
