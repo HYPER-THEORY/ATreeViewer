@@ -8529,6 +8529,251 @@ tier D 4、渲染对照 1），`tools/check_ascii.py` 与 `tools/check_py310.py`
 同状态第二帧逐字节相同；ARP 关的参考帧仍是 `684c5581a374e944`，`5 compared, 0 drifted`，
 `shots 66 ok / 0 failed / 0 blocked`。多出来的 8.02M 三角要重新量一次 GPU 时间才能再谈 5 ms。
 
+## 10.104 缓存的键里只许放这件产物真的读过的输入：相机占帧 uniform 的 0..35，而 `plan` 一条都不读
+
+**裁定。** 一个缓存键的合法内容是"被缓存的那件产物读过的输入"的并集，不是"这一帧可能
+动过的一切"。渲染器因此有两个计数器而不是一个：`_scene_revision` 是历史闸门，帧 uniform
+任何一个字节动了它都抬；`_content_revision`（`renderer.py:1031`）是内容闸门，切点是
+`renderer.py:FRAME_CAMERA_LANES = 36`（`:135`），因为 `geometry.py:pack_frame_uniform` 把
+view 写进 0..15、proj 写进 16..31、eye 写进 32..35（`:1079-1083`），从 36 往后全是场景状
+态——灯那三条、通道码、sRGB lane、mip、双面默认、alpha clip、顶点色模式。
+`renderer.py:_frame_content_signature`（`:112`）算的是同一对事实去掉相机那一段前缀。
+
+**旧的键把相机算了进去，而它喂的那个产物读不到相机。** 接缝从前把 `_scene_revision` 交
+给 `advrender/sources.py:build`（`:2259`）当合并顶点流与索引流的缓存键，落点
+`renderer.py:3520`（现在交的是 `_content_revision`）；可是 `sources.py:plan`（`:1032`）和
+`sources.py:draw_signature`（`:2133`）读的是绘制表与参数表，一条相机 lane 都不碰。于是
+每一帧轨道都在重建一张它刚刚建好、逐字节相同的绘制表。合入 `19b48bf`，改动与守卫在
+`4a5e49b`。
+
+**代价是一整轮拖动的 CPU，而它压在闸门上。** tier D 的 1280x720 上，一次轨道帧花 81 个绑
+组、7 个缓冲、1 个纹理，同一状态的静止帧是 17/0/0（`4a5e49b` 的读数，那里还给的是 host
+42.6 ms 对 7.5、GPU 7.2 ms 对 4.6，后者已在 5 ms 闸门之上）。同一会话改前改后：轨道 host
+38.6 ms -> 11.4 ms，源缓存 18 帧里 18 次重建 + 36 次 cpu 写 -> 0 次重建 + 18 次复用，轨道
+GPU 中位 11.3 -> 6.6 ms，静止那一侧 4.2 -> 3.9。`_sync_state` 至今仍在同一帧里并排列出 "scene revision" 与 "camera
+revision"（`pipeline.py:527`、`:529`）——本节的键修好了，报告的这一半没修，它是 10.108 的对象。
+
+**没动的那一半和动掉的那一半一样重要。** `_scene_revision` 的语义一字未改：相机推近照样抬
+它，`pipeline.py:_sync_state` 的复位原因、post 的阈值跳变判定与 TAA 的累积规则全按出货的
+样子留着——历史闸门要看见的正是相机跳。ARP 关着的出货路径不读这两个计数器中的任何一个
+（10.101 的旁路律）。本节从轨道帧里拿掉的是一次重算，不是一次清历史：后一个是另一条裁定
+（10.108），`4a5e49b` 当时就把它点名留下了，理由是 "a TAA policy change, not a cache fix,
+so it stays on the list for an owner decision"。
+
+**谁守住它。** `tests/test_advrender_seam.py:SceneRevisionGuardTest`（`:678`），两头各一条：
+`test_a_camera_move_asks_no_streams_and_a_shading_switch_does`（`:769`）钉相机动不再向源缓存
+索要流、而一个着色开关照样要；`test_the_content_cut_drops_the_camera_lanes_and_keeps_the_rest`
+（`:795`）把切点摆在打包器自己的输出上试——一次看不见的 view 转向要落进被丢掉的前缀里，
+灯光、mip 与通道那几条不能，换一张采样格式表同样要算一次内容变化，56 条 lane 逐条问过边界。守卫钉的是
+"36 与打包器一致"，不是"36 这个数对"：以后谁往帧 uniform 前面插一条非相机的 lane，这条
+用例必须红。
+
+**没有覆盖到什么。** 本节只管 `sources` 的合并绘制集这一处缓存。几何上传、影子的重画与绑组
+的抖动都骑在 reset 上，相机一动它们仍然全部重来——那是 10.108 的对象，本节留下的数字里仍
+含着那一笔（轨道 GPU 中位 6.6 ms 仍在 5 ms 闸门之上）。`_content_revision` 现在没有自己的
+对外读数：`stats()["arp"]` 报的是 `scene_revision`，一个人从报告里看不出内容闸门动没动。
+
+## 10.105 从别人手里借来的 view 仍然是按尺寸 keyed 的状态："我已经绑着一个了"不等于"我绑着对的那个"
+
+**缺陷的形状。** `advrender/post.py:PostStage._ensure_history_views`（`:837`）从前第一条语句
+是"这两个键都在 `self._views` 里就返回"。而它在 `_views`（`:207`）与 `_external`（`:215`）
+里存的那一对，是靶持有者的 `history_a_view`/`history_b_view`（`advrender/context.py:665`）
+——一块本阶段从未分配过的借来物。于是 resize 之后：`_drop_size_textures`（`:325`）够不着
+它，一条借来的键按定义不在 `_textures` 里；`reset`（`:897`）从前只动计数器。管线那一侧其实
+看见了尺寸变化——`_sync_state` 从 holder 上读 extent、记下 "resize"（`pipeline.py:535`）、
+把每个阶段都复位一遍，`ArpTargetPool` 也交出一整套新的 1280x720——只有 post 这一环把上一档
+的那对留在了绑定里。合入 `cac079f`，改动与守卫在 `1afa621`。
+
+**它为什么读成透明的黑，而不是一个错误。** `arp_post.wgsl` 按 texel 坐标寻址历史对与 tone 的
+输入（`textureLoad`，从不采样归一化 uv），而 `textureLoad` 不钳位坐标——这条就写在
+`arp_post.wgsl:113`。越界读答 `vec4(0)`，也就是透明黑，且只落在旧范围之外：新相机块的 screen
+lane 把坐标钉进新档的边界内，所以没有任何一次读取会被驱动报告成越界。`cs_taa` 与 `fs_tone`
+因此在一棵树的外圈读了个空，而天空是 `fs_tone_bg` 程序化画的，那里永远有值。
+
+**四条观察，一个因。** 实测 640x360 -> 1280x720 这一趟（voxel0、hardware、体素粒度、2 采样、
+`--no-control`）：0.0165 的帧读 `RGB(0,0,0)` 且 alpha 为 0，形状是树自己的轮廓（bbox
+x 505..751、y 265..499），第 0、1、2 帧不变，两个独立进程逐字节相同。第一格干净，因为它没被
+改过尺寸；冷启动 1280x720 干净；**下调**干净——借来的那张更大的纹理仍然盖得住更小的帧；
+`--arp off` 两个尺寸都干净——那一档根本不建这个阶段。四条观察合起来只有一个解释。直接测量落
+在守卫自己的打印里：`resize(1280, 720)` 之后 pool 的 live set 是 1280x720，而绑着的
+`history_a` 是 `(640, 360, 1)`，三个入口仍指着上一档：`arp_post_taa_g3[6]`、
+`arp_post_taa_g4[1]`、`arp_post_tone_bg_g1[3]`。
+
+**裁定，一般形式。** 凡是由尺寸决定的资源，复用判定只能按**对象身份**做，不能按"槽位非空"做。
+借来的东西不会因为没有经过本阶段的分配器就不按尺寸 keyed；`context.py:34` 那句 "History lives
+with the extent it was drawn at" 从前只对 holder 成立，现在对借方同样成立。改后
+`_ensure_history_views` 按 identity 重新收养，`post.py:_drop_borrowed_views`（`:335`）在
+`_encode_inner` 的 resize 分支（`:629`）与 `reset` 里各叫一次。松开绑定不销毁任何东西：那块
+纹理归 holder，而销毁仍被已提交命令点名的资源正是 10.100 那条无人接得住的 Rust panic。同一份
+遍、同样的顺序、同样的内容，改的只是"每一遍绑的是哪一档 extent"。
+
+**谁守住它。** `tests/test_advrender_post.py:TestArpPostExtent`（`:311`）——不要设备，假设备
+记下它被要求创建的每一张纹理的尺寸：`test_a_resize_re_derives_every_texture_view_the_chain_binds`
+（`:362`）、`test_the_borrowed_history_pair_follows_the_holder_not_the_stage_memory`（`:381`）、
+`test_a_down_resize_re_derives_and_the_grids_follow_the_extent`（`:417`）、
+`test_reset_makes_the_chain_re_adopt_from_the_next_frame_holder`（`:440`）。改前第一例报"仍绑
+着 3 个上一档的 view"（上面那三个入口），改后四例全绿；卡上读数
+`transparent_black` 0.0165/0.0166 -> 0.0000/0.0000，下调四帧与冷启动参考都是 0.0000。
+
+**顺带结清的一条决定，它约束以后的每一轮。** **透明空洞是一道硬失败，不是一列附注**：一帧里
+全透明纹素超过整帧的 0.1 % 就在 `tools/visual_acceptance.py` 与 `tools/gpu_frame_time.py`
+两边都判失败、非零退出。这条必须有，因为上面那个形状在两道现成的尺子下都是绿的：
+`visual_acceptance.py:read_rgb`（`:980`）按 `Format_RGB888` 读，注释里写着 "alpha is not
+evidence (a window grab is opaque)"（`:984`），而 `gpu_frame_time.py:cell_defects`（`:1877`）
+的画面链只问三件事——`MAX_BLACK_FRACTION = 0.95`（`:422`）、`MIN_COVERAGE_FRACTION = 0.001`
+（`:414`）、是否单色——一帧里 1.65 % 是洞，三条都碰不到。这条新地板与那条覆盖率地板取同一
+个数（0.001），是刻意的：本仓库里"没画到"从此是一种失败而不是一个颜色。本决定随空洞那一轮的
+工具改动落地，本节先把范围钉住。
+
+## 10.106 负责人签署了三条冻结 tooltip 的改写，签署的依据只能是 DFAO 的模型变了
+
+**签署了什么。** 10.90 自 `2e39fa7` 之后冻结每一个对外可见的字符串，一条工具提示在名单里，
+而它给这条冻结留的唯一出路是"仅限负责人亲自批准"。本节登记那次批准：负责人授权改写
+`atreeviewer/render/advrender/params.py` 里 ARP 参数的 description，**授权的唯一依据是
+10.107 改了 `dfao.resolution` 的加权模型，于是旧句子会变成一句假陈述**。这不是给措辞偏好开
+门，本节也不为措辞偏好开门：文案没有因此变短、变顺或变统一，只有变真。
+
+**范围到哪一步，以及一处对不上。** 请求点名 `dfao.resolution` 与"那一行 gtao"，行号给的是
+387 与 407。主线上 `params.py:391-396` 确实是 `dfao.resolution`；而 387 落在 `dfao.enable`
+（`:382-390`）的字面量之内，407 落在 `dfao.range`（`:397-408`）的字面量之内。gtao 那一组
+（`:368-381`）的五条 description 没有一句的真假依赖 DFAO 的加权——`gtao.enable`、`gtao.radius`、
+`gtao.samples`、`gtao.scale`、`gtao.power` 说的都是深度缓冲那一遍。所以本节按行号的实际落
+点登记 DFAO 组的这三条，一条 `gtao.*` 都不签；若负责人点的确实是 gtao 的某一行，那需要另
+写一次署名并点名那个键。
+
+**OLD 文案（逐字，取自主线 `cac079f` 的 `params.py`，按界面实际收到的那条拼装结果）。**
+
+`dfao.resolution`（`:391-396`，label `Distance Field Resolution`）：
+
+    Edge of the distance field volume in voxels. A new value rebuilds the volume, and a
+    rebuild walks the box table once per voxel, so a full 512-box table nearly doubles the
+    stage against 128 boxes (12 ms against 6 ms over a 512x256 frame at 64 voxels, wall
+    clock including the read-back). The asset or its representation decides the contents.
+
+`dfao.enable`（`:382-390`，label `Enable DFAO`）：
+
+    Sample a distance field volume built from the occupied cells of the scene, which is what
+    occludes a surface from behind it where the depth buffer cannot see. The box the shaded
+    point's own draw contributed is skipped, so the term darkens contacts instead of the
+    whole picture, and a box that is struck occludes only in proportion to the share of its
+    own hull its triangles spread over, so a sparse cluster does not paint its bounding
+    volume. The table holds 512 world boxes after duplicate rows are folded out, keeps the
+    largest ones when a scene overflows it, and names the loss once in the notes lane.
+
+`dfao.range`（`:397-408`，label `DFAO Range`）：
+
+    Distance over which the field occludes, in scene radii. Beyond it the field reads as
+    fully open. Every ray starts inside the box its own draw contributed, which the field
+    reads as solid and the march skips by identity, so the share of this distance the box's
+    own extent eats decides how much is left to occlude with. A range under the asset's
+    typical box size leaves the pass with little to report: the cherry bake's median draw
+    box is 0.33 scene radii, and its whole 700x700 frame reads 107.43 with the group off,
+    103.82 at range 0.03, 103.14 at 0.25 and 102.52 at the 0.5 default (mean over every
+    channel, DFAO the only live occlusion term, TAA off). The sweep is gentle because a box
+    now occludes in proportion to how much of its own hull its triangles spread over, and a
+    cherry branch spreads over a tenth of its box.
+
+**NEW 文案（待负责人交下来，另一轮正在产出；在它填上之前，本节的授权不算被用掉）。**
+
+- `dfao.resolution`: __PENDING__
+- `dfao.enable`: __PENDING__
+- `dfao.range`: __PENDING__
+
+**改一条 tooltip 的代价，写在授权旁边。** 这几条 description 不只活在面板上：
+`cli/controller.py:3615` 把 `description` 放进回复，`cli/controller.py:2945` 在同一条枚举里
+带上它，而 `ui/advanced_render.py:5` 那句 "every default and every tooltip comes out of
+`render/advrender/params.py`" 是它的另一侧。所以改写会同时动对外普查。按 10.96、10.98、
+10.101 定下的豁免形状：动文案的那一个提交必须把 `tools/outward_freeze.json`、
+`tests/test_model_strings.py:FROZEN_FINGERPRINT`（`:175`，现在钉在 `fe5c0f5795d7c22d`，对应
+2046 串 / 49 文件 / 86 967 字符）与本节那个数字一起带走；只重跑 `--freeze --write` 而不动
+常量，`test_the_outward_copy_still_sums_to_the_frozen_point`（`:718`）会把漂移原封不动留给下
+一个人。另记一笔账，免得下一个人把它算在本节头上：`py tools/_rename.py --gate` 在 `cac079f`
+上已经报 outward copy 在 17 个文件上漂了，实时普查是 2263 串 / 50 文件 / 98 383 字符 /
+`0726734e8e5e4545`——冻结点落后主线这一段早于本节，本节没有让它变好也没有让它变坏。
+
+**签署不覆盖什么。** 只覆盖上面那三条 description 的文字。不覆盖 label（`Distance Field
+Resolution` 这类是另一批冻结串）、不覆盖键名、不覆盖参数表的条数与 lane（仍是 49 个键，
+`("dfao.resolution", 11)` 在 `params.py:499`，见 10.107），也不覆盖 `docs/` 与 `README.md`
+里的中文陈述：`README.md:891` 那段讲的正是 10.107 要改掉的旧模型，而文档正文按 10.90 末段本
+来就不在冻结之内，落地那一轮直接改它，不占署名。
+
+## 10.107 `dfao.resolution` 从今以后也买遮挡的答案，不只是买重建的开销
+
+**裁定。** 负责人决定：距离场体素的边长要进到命中的权重里去。旧模型里这个键只定被采样的那只
+盒子有多大——体素更细，场把"在哪儿"说得更准，但**打中一个盒子之后打几分**与它无关：场存的是
+全表的最小值且已经饱和（`arp_ao.wgsl:749` 那句 "the field is saturated -- it stores 'inside
+something'"），于是盒内的一个空点与盒壁读回同一个值，而权重全部出自 `arp_ao.wgsl:775` 的
+`hit = open_fill * clamp(1.0 - t / range_w, 0.0, 1.0)`——那个 `t` 是射线走了多远，
+不是这一次采样落点在盒子里有多深。新模型按采到的距离给这一次采样加权，`dfao.resolution`
+因此第一次同时是个画质旋钮。实现与读数由落地那一轮补进本节；本节钉的是范围与不变量。
+
+**参数表不加键。** 49 条键、9 个分组这个形状不动（`params.py:ARP_PARAM_NAMES`、`ARP_PARAMS`、
+`ARP_GROUPS`，实测 49/49/9），`dfao.resolution` 仍在 lane 11（`params.py:499`），
+`arp_abi.wgsl` 的 `ArpParams.dfao_resolution` 字段、`ABI_VERSION` 与那 56 lane 的帧 uniform
+布局都不动。这一条要写死，因为 10.101 已经把"多一个键得先有一次跨资产扫描来给它定价"立成了
+规矩（10.101 债务表第 2 条）；本节买的是**同一个键多一条读法**，不是第二个键。
+
+**"惰性"那套说法要跟着重出。** `params.py:763` 把 `dfao.resolution` 门在 `dfao.enable` 与总
+开关之下，这一条不变；变的是"它动了画面没有"。此前有两处文字替旧模型说话：
+`advrender/ao.py:100` 的成本注释仍然成立，因为它量的是重建的开销；`README.md:891` 那一段——
+"32/64/128 逐字节相同（0 个纹素），它买到的是重建的开销而不是画面的差别"——从本节起不成立，
+由落地那一轮改掉。`arp_ao.wgsl:670` 那句 "The field still decides where the walks happen and
+how far each one reaches, so dfao.resolution and dfao.steps stay load-bearing" 讲的是行军往哪
+走、走多远，与命中的权重是两件事，本节不动它。
+
+**画面的账，和一条接受而不是回退的决定。** ARP 开着那一侧的默认图会变——这是这一档的目的，
+不是副作用。负责人在本轮定下的形状是：**ARP-ON 的默认画面漂移属于"已接受并已记录"，不走回
+退**，先例是 10.103 把可见性变体修好之后那一帧从 mean 100.14 移到 99.83——处理方式是把新读
+数记进裁定，而不是把修复退回去。约束在另一头：ARP 关着的参考帧一个字节都不许动（10.101 的旁
+路律），尺子仍是 `684c5581a374e944` 与 `5 compared, 0 drifted`；而归档的那五帧
+（`tools/visual_acceptance.py:BASELINE_SUBSET`，`:404`）全是出货路径的帧，一张 ARP 帧都不在
+其中，所以"接受一次 ARP-ON 的漂移"绝不等于"允许重录基线"——`tools/pixel_baseline/` 不在这一
+档的授权之内，10.90 末段那句话照旧管着它。本档自己的读数（默认帧均值、参考 sha、32/64/128
+三档现在各动多少纹素）由落地那一轮补在这里：__PENDING__。
+
+**没有覆盖到什么。** 本节没有替这个权重挑形状（线性衰减、按体素对角线、直接按场值都是候选），
+那是落地那一轮的实测；没有一次跨资产扫描说明默认 64 在新模型下是不是同一档画质；
+`dfao.steps` 与它的耦合没单独量过；ARP 关着的一侧本节什么都不授权——为它做任何改动都直接违反
+10.101。
+
+## 10.108 清历史与丢缓存是两个动作，不是一个：相机作废不了任何一张缓存
+
+**现状是一段响应吃五种来路。** `advrender/pipeline.py:_sync_state`（`:511`）把五种变化各自记
+名——"parameter change"（`:525`）、"scene revision"（`:527`）、"camera revision"（`:529`）、
+"resize"（`:535`）、"caller request"（`:540`）——攒成一个 `reasons` 列表，然后用同一段处理所
+有：`_history_frames = 0`、`_history_valid = False`、`pool.invalidate_history("+".join(reasons))`
+（`:547`）、`_call_all("reset", ...)`（`:548`）。`_sync_state` 自己的 docstring（`:514-518`）就把
+这件事说明白了：`reset` 是管线在"不知道各阶段缓存了什么"的前提下清掉可复用状态的唯一途径，
+而清的是影子图的 "painted for this signature"、DFAO 的视场、累积计数。
+
+**代价。** 一次相机移动因此丢掉了相机作废不了的缓存。`shadow.py:reset`（`:1710`）的注释就是
+"Drop the reuse cache so the next frame repaints. Contents stay resident."——于是轨道的每一帧
+重画一次影子图（`4a5e49b` 记的那一笔是那一帧里的 2.6 ms），并把绑组重新建一遍（10.104 那个
+81 对 17/0/0 是同一件事的另一面）。`4a5e49b` 把这两样点名留下不动，理由是 "a TAA policy
+change, not a cache fix, so it stays on the list for an owner decision"。本节就是那一次决定，
+它正落在另一支上，尚未合入主线。
+
+**拆法。** 只动相机（camera revision）=> 清历史：TAA 的累积必须重启，这是 10.101 的时域律
+要求的，也正是 `post.py:_camera_jumped`（`:397`）按 view 幅度 `JUMP_VIEW_MAX`（`:97`）与
+FOV 比值 `JUMP_FOV_RATIO`（`:98`）自己判定的那件事——而重画一张与相机无关的图不在它的要求
+之内。参数变化、resize、内容 revision（10.104 的 `_content_revision`）、以及显式的 caller
+request（`pipeline.py:reset`，`:783`）=> 丢缓存。resize 那一支要连着 10.105 读：借来的 view
+必须跟着新 extent 重收养，"只清历史"这个较轻的动作覆盖不了它，反过来也一样——把重收养写成
+一次全量丢弃，等于把 10.105 的修法退回一半。
+
+**观测律跟着要多一条。** 10.101 立的"无效的开关必须自己解释"在这里变成一个更具体的要求：
+**两种动作必须在报告里分得开**。今天只有一个 `resets` 计数字典（`pipeline.py:754`，键是那串
+`"+".join(reasons)`；`arp_stats`（`:697`）把它交给 `renderer.py:3811` 那扇门，再到
+`stats()["arp"]`）。拆分之后若仍只报"这一帧复位了"，一次只清了历史的帧就会冒充一次真正的缓存
+丢弃——那正是 10.101 判过的"编码成功不是生效"的形状。具体形式（两个键、两条原因前缀、还是
+把 `resets` 分成 `history_clears` 与 `cache_drops`）由落地那一轮定，本节钉的是"必须分得开"。
+
+**状态与欠账。** 本节记录决定与范围，实现正在进行。落地那一轮要往本节补：轨道帧因此省下多少
+host 与 GPU（对照 10.104 之后仍在线上的 6.6 ms 中位）、`stats()["arp"]` 里那两把尺子的键名、
+以及 `tools/gpu_frame_time.py` 的 arp=on 单元格读数是否随之变化。仍欠一条：清历史与丢缓存的
+边界对 `hiz.py:reset`（`:758`）与 `raster.py:reset`（`:356`）各意味着什么，本节没有逐阶段划
+定——那要按每个阶段自己的复用键一条条回答。
+
 ## 附录 C. 文档清理，以及一个已退役指针的去向
 
 
