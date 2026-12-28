@@ -4803,6 +4803,26 @@ class HeadlessController(object):
         """
         return None if self._last_frame_ms is None else float(self._last_frame_ms)
 
+    def last_gpu_wait_ms(self) -> Optional[float]:
+        """Device ms of the last frame that was waited on, or ``None`` when none was.
+
+        The device-side sibling of :meth:`last_frame_ms`, and it keeps that method's shape
+        rather than its floor: ``last_frame_ms`` answers ``0.0`` for a session that never
+        painted because the process genuinely spent nothing, whereas a frame nobody blocked on
+        has no GPU number at all, and contract 9.5 forbids dressing that up as a zero.  The
+        renderer only fills the lane when a caller armed the completion sentinel, which the
+        frame door does and the paint path deliberately does not.
+        """
+        renderer = self.renderer
+        getter = getattr(renderer, "last_gpu_wait_ms", None)
+        if not callable(getter):
+            return None
+        try:
+            value = getter()
+        except Exception:
+            return None
+        return float(value) if isinstance(value, (int, float)) else None
+
     # -- describe -----------------------------------------------------------------------
 
     def node_summary(self, node: int) -> Dict[str, Any]:
