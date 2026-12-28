@@ -164,6 +164,13 @@ class ViewerFacade(Protocol):
     def load_material(self, index: int, path: str) -> Dict[str, Any]:
         ...
 
+    #: ``autoload_materials`` is optional on exactly these terms too, and answers the dict
+    #: the CLI's ``material autoload`` replies with.  The material panel has no widget for
+    #: it -- ``MaterialEditorTab.autoload_materials`` states the pixel-archive reason --
+    #: but a session driven through the panel reaches the scan through this door.
+    def autoload_materials(self, directory: str = "") -> Dict[str, Any]:
+        ...
+
     #: Three further material doors are optional in exactly the same way, and are
     #: probed with ``getattr`` rather than required: ``reset_material`` hands back the
     #: parameters the model declares, ``clear_double_sided`` drops one row's explicit
@@ -2454,6 +2461,37 @@ class FakeController:
         if model:
             self.set_material_model(int(index), str(model))
         return dict(self._material(index))
+
+    def autoload_materials(self, directory: str = "") -> Dict[str, Any]:
+        """Stand in for the sidecar scan: pair the stub rows by their sidedness only.
+
+        The real rule is ``MaterialTable.match_materials`` and the stand-in does not
+        reproduce it -- it has no ``.T3D`` to read and no textures to resolve.  What it
+        does keep is the *shape* of the reply, including the reason a row was left alone,
+        so a panel test can assert that a scan refreshed the rows without depending on
+        dev1's weights.
+        """
+        bound: List[Dict[str, Any]] = []
+        unbound: List[Dict[str, Any]] = []
+        for position, material in enumerate(self.materials_list):
+            sided = bool(material.get("two_sided"))
+            # The stub catalog carries two models, not dev1's three, so the single sided
+            # rows stay where they are instead of the stand-in inventing a model its own
+            # ``material_models`` would refuse.
+            model = "megaplant_leaves" if sided else str(material.get("model") or "standard")
+            self.set_material_model(position, model)
+            row = dict(self._material(position))
+            row["source_material"] = "Stub_%s.T3D" % ("Foliage" if sided else "Bark")
+            self.materials_list[position] = row
+            bound.append({"row": position, "candidate": position, "score": 4,
+                          "file": row["source_material"], "reasons": [
+                              "sidedness: stub row is double_sided=%s (+4)" % sided]})
+        return {"directory": str(directory or ""), "searched": [str(directory or "")],
+                "explicit": bool(directory), "found": [], "read": len(bound),
+                "unreadable": [], "rule": "stub sidedness only",
+                "bound": bound, "unbound_rows": unbound, "unused_candidates": [],
+                "collisions": [], "contested": [], "maps_missing": [],
+                "reason": "%d stub row(s) bound by sidedness" % len(bound)}
 
     def reset_material(self, index: int) -> Dict[str, Any]:
         """Stand in for ``MaterialTable.reset_params``: the model's defaults, re-keyed."""

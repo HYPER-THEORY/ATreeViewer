@@ -70,7 +70,7 @@ COMMANDS: Tuple[Tuple[str, str, str], ...] = (
     ("highlight", "[on|off]", "tint the selected nodes' representations through geometry"),
     ("camera", "fit|focus <x0> <y0> <z0> <x1> <y1> <z1>|orbit <dx> <dy>|pan <dx> <dy>|zoom <delta>", "drive the orbit camera; focus frames one box, which is what the outliner's camera flight steps through, and a non-finite number is refused because the orbit adds what it is given"),
     ("render", "<width> <height> [png_path]", "draw one frame offscreen and measure the pixels; answers with nothing loaded, and the frame is the background gradient"),
-    ("material", "list | show <i> | models | <i> load <t3d-path> | <i> model <name> | <i> param <name> <value...> | <i> reset | <i> map <bc|normal> <path> | <i> clear_map <bc|normal> | <i> alpha_clip <value> | <i> double_sided <on|off>", "material editing: load applies a .T3D material instance to the row"),
+    ("material", "list | show <i> | models | autoload [dir] | <i> load <t3d-path> | <i> model <name> | <i> param <name> <value...> | <i> reset | <i> map <bc|normal> <path> | <i> clear_map <bc|normal> | <i> alpha_clip <value> | <i> double_sided <on|off>", "material editing: load applies a .T3D material instance to the row; autoload scans the sidecar Material folder for .T3D instances, binds each to the row it matches and reports every match, miss and tie it decided"),
     ("tab", "new <hierarchy|viewport|material> [title] | list | hide <index> | show <index>", "tab model"),
     ("layout", "<tabs|split_h|split_v|grid>", "dock layout mode"),
     ("stats", "", "session counters, timings and active backends"),

@@ -3400,6 +3400,210 @@ class HeadlessController(object):
         self.notify("material", payload)
         return payload
 
+    #: The sentence a scan answers with when there is nothing to bind, per case.  These
+    #: are the ways ``material autoload`` can do nothing *after* it was accepted, and the
+    #: standing rule is that a switch which did nothing has to say which of them it was:
+    #: "0 bound" is not an answer, the reason under it is.  An asset with no material
+    #: rows is not in this table because that one is a refusal, not an empty result.  The
+    #: middle two are the distinction contract section 5 asks a caller to be able to make
+    #: -- a bake that never wrote a ``Material`` folder is not a bake whose folder turned
+    #: out empty -- and each one names the folder it actually looked at.
+    _AUTOLOAD_EMPTY = (
+        ("no_read", "%s holds .T3D files and none of them parsed; the per-file errors are "
+                    "under unreadable"),
+        ("no_t3d", "%s holds no .T3D file"),
+        ("no_sidecar_dir",
+         "no Material folder beside the loaded asset and no directory was named, so %s was "
+         "scanned instead and it holds no .T3D file either"),
+        ("no_folder",
+         "no Material folder beside %s and no directory was named, so there was nothing to "
+         "scan at all"),
+    )
+
+    def _autoload_empty_reason(self, payload, found, failures, module) -> str:
+        """Which empty-handed case a scan hit, said with the folder it checked.
+
+        Three of these look identical in the one field a caller reads first (``bound``
+        empty) and say three different things about the bake, so the sentence has to carry
+        the folder name rather than only the outcome.
+        """
+        templates = dict(self._AUTOLOAD_EMPTY)
+        searched = [str(item) for item in (payload.get("searched") or [])]
+        listed = ", ".join(item.replace("\\", "/") for item in searched)
+        if found:
+            return templates["no_read"] % listed
+        sidecar = str(getattr(module, "SIDECAR_DIR_NAME", "Material")).lower()
+        has_sidecar = any(os.path.basename(item).lower() == sidecar for item in searched)
+        if payload.get("explicit") or has_sidecar:
+            return templates["no_t3d"] % (listed or "(no directory)")
+        if searched:
+            return templates["no_sidecar_dir"] % listed
+        anchor = os.path.dirname(os.path.abspath(self.path)) if self.path else ""
+        return templates["no_folder"] % (anchor.replace("\\", "/") or "(no loaded asset)")
+
+    def autoload_dirs(self, directory: str = "") -> List[str]:
+        """The folders ``material autoload`` would scan, best first, and why.
+
+        An explicit ``directory`` is one directory and nothing else -- a caller who
+        names a folder gets that folder, not the caller's guess about what beside it.
+        With none given, :func:`atreeviewer.core.t3d.sidecar_dirs` offers
+        ``<asset dir>/Material`` and then ``<asset dir>``, dropping whichever does not
+        exist, which is what lets the reply tell "the folder is not there" apart from
+        "the folder is there and nothing in it matched".
+        """
+        if str(directory or "").strip():
+            return [os.path.abspath(str(directory))]
+        anchor = os.path.abspath(self.path) if self.path else ""
+        module = _optional("t3d")
+        if module is not None and anchor:
+            try:
+                return [str(item) for item in module.sidecar_dirs(anchor)]
+            except Exception:
+                pass
+        base = os.path.dirname(anchor) if anchor else ""
+        out: List[str] = []
+        for candidate in (os.path.join(base, "Material"), base):
+            if candidate and os.path.isdir(candidate) and candidate not in out:
+                out.append(candidate)
+        return out
+
+    def autoload_materials(self, directory: str = "") -> Dict[str, Any]:
+        """Bind the sidecar ``.T3D`` files of one folder to the material rows.
+
+        This is the opt-in half of ``material <i> load <path>``: it discovers the
+        instances a bake left beside the asset and picks the row for each, so a caller
+        does not have to name two files by hand to see the asset's own colours.  What it
+        is *not* is automatic.  ``load`` never calls it, and an asset with a complete
+        ``Material/`` folder next to it keeps its empty maps and its flat colours until
+        somebody asks, because the shipped contract treats a texture as viewer state the
+        operator chose.
+
+        The choice is the interesting part and it is reported, not hidden: the reply
+        carries the rule text, the score each binding won on and the sentence each signal
+        contributed, plus every row left unbound, every file left unused, and every place
+        two rows wanted the same file.  ``material <i> load <path>`` overrides any of it.
+        """
+        rows = self.materials()
+        if not rows:
+            raise CommandError(
+                "material autoload needs a loaded asset with material rows; nothing is "
+                "loaded, so there is no row a sidecar .T3D could be bound to"
+            )
+        table = self._materials
+        binder = getattr(table, "autoload_materials", None)
+        if not callable(binder):
+            raise CommandError(
+                "autoload is not available: %s has no autoload_materials (owner dev1), so "
+                "no row can be matched for you; name each one with 'material <i> load <path>'"
+                % (type(table).__name__ if table is not None else "no material table")
+            )
+        module = _optional("t3d")
+        if module is None:
+            raise CommandError(
+                "atreeviewer.core.t3d is not available, so .T3D materials cannot be read (owner dev1)"
+            )
+
+        wanted = str(directory or "").strip()
+        searched = self.autoload_dirs(wanted)
+        if wanted and not os.path.isdir(searched[0]):
+            raise CommandError(
+                "no such material directory: %s" % searched[0].replace("\\", "/")
+            )
+        asset_dir = os.path.dirname(os.path.abspath(self.path)) if self.path else ""
+        roots = [asset_dir] if asset_dir and os.path.isdir(asset_dir) else []
+
+        found: List[str] = []
+        failures: List[Dict[str, str]] = []
+        materials: List[Any] = []
+        for folder in searched:
+            try:
+                here = [str(item) for item in module.find_material_files(folder)]
+            except Exception as exc:
+                failures.append({
+                    "file": folder.replace("\\", "/"),
+                    "error": "%s: %s" % (type(exc).__name__, self._one_line(exc)),
+                })
+                continue
+            if not here:
+                continue
+            loaded, errors = module.load_material_dir(folder, roots)
+            found.extend(here)
+            materials.extend(loaded)
+            failures.extend(errors)
+            break
+
+        payload: Dict[str, Any] = {
+            "directory": searched[0].replace("\\", "/") if searched else "",
+            "searched": [item.replace("\\", "/") for item in searched],
+            "explicit": bool(wanted),
+            "found": [item.replace("\\", "/") for item in found],
+            "read": len(materials),
+            "unreadable": failures,
+            "rule": "",
+            "bound": [],
+            "unbound_rows": [],
+            "unused_candidates": [],
+            "collisions": [],
+            "contested": [],
+            #: contract section 5, the line the whole diagnosis of a flat frame turns on:
+            #: a map that is empty because nobody looked is not a map the bake never
+            #: wrote, and this says which of the two a row is.
+            "maps_missing": [],
+            "reason": "",
+        }
+        if not materials:
+            payload["reason"] = self._autoload_empty_reason(payload, found, failures, module)
+            self.notify("material", payload)
+            return payload
+
+        plan = dict(binder(materials) or {})
+        payload["rule"] = str(plan.get("rule") or "")
+        short_of = {int(item["index"]): str(item.get("short_name") or "") for item in rows}
+        for binding in _as_list(plan.get("bindings")):
+            row = dict(binding or {})
+            index = int(row.get("row", -1))
+            source = str(row.get("file") or "")
+            if source and 0 <= index < len(rows):
+                self._material_sources[index] = source
+            gap: Dict[str, str] = {}
+            material = materials[int(row.get("candidate", 0))] if row.get("candidate") is not None else None
+            if material is not None:
+                try:
+                    gap = dict(module.texture_gap(material) or {})
+                except Exception:
+                    gap = {}
+            row["maps_missing"] = dict(gap)
+            row["short_name"] = short_of.get(index) or str(row.get("short_name") or "")
+            row["params"] = dict(self._material_params(index)) if 0 <= index < len(rows) else {}
+            if material is not None:
+                row["ignored"] = [str(word) for word in
+                                  _as_list(getattr(material, "ignored", []))]
+            payload["bound"].append(row)
+            for slot, name in gap.items():
+                payload["maps_missing"].append({
+                    "row": index, "slot": slot, "texture": str(name),
+                    "why": "the .T3D names this map and no file of that name was found "
+                           "in the folders searched",
+                })
+        payload["unbound_rows"] = list(_as_list(plan.get("unbound_rows")))
+        payload["unused_candidates"] = list(_as_list(plan.get("unused_candidates")))
+        payload["collisions"] = list(_as_list(plan.get("collisions")))
+        payload["contested"] = list(_as_list(plan.get("contested")))
+        if payload["bound"]:
+            payload["reason"] = "%d of %d row(s) bound from %d instance(s) in %s" % (
+                len(payload["bound"]), len(rows), len(materials),
+                payload["directory"] or "(no directory)")
+        else:
+            payload["reason"] = (
+                "%d instance(s) read and none of them agrees with a row: the best score "
+                "each row reached and the sentences behind it are in unbound_rows"
+                % len(materials))
+
+        if payload["bound"]:
+            self._invalidate_frame()
+        self.notify("material", payload)
+        return payload
+
     def material_table(self) -> Any:
         """The real MaterialTable handed to the renderer, or the mirror rows."""
         if self._materials is not None:
@@ -4929,6 +5133,8 @@ class HeadlessController(object):
             return {"material": self._material_row(command.int_at(1, "material index"))}
         if args[0] == "models":
             return {"models": self.material_models()}
+        if args[0] == "autoload":
+            return self.autoload_materials(command.rest(1) if len(args) > 1 else "")
         index = command.int_at(0, "material index")
         command.require(2)
         sub = args[1]

@@ -31,6 +31,15 @@ families in the shipped assets inherit ``MA_Foliage_Trees``, so the model is
 inferred from the parameters the instance actually overrides (see
 :data:`LEAVES_MARKERS` and :data:`TRUNK_MARKERS`) before falling back to the
 file name.
+
+Beyond one named file, this module also answers the question an ``.atree`` cannot:
+which instances are sitting beside it.  :func:`sidecar_dirs` and
+:func:`find_material_files` locate the dumps, :func:`load_material_dir` reads a whole
+folder without letting one broken file cancel the rest, and :func:`texture_gap` says
+which maps an instance asked for that the bake never wrote -- the difference between
+a texture that is missing and a texture nobody looked for.  Nothing here is called by
+a load: :mod:`atreeviewer.core.materials` and the CLI's ``material autoload`` own the
+decision about which row a file belongs to.
 """
 
 from __future__ import annotations
@@ -439,3 +448,114 @@ def load_material_file(
     for slot, file_path in resolve_textures(material, roots).items():
         material.params[slot] = file_path
     return material
+
+
+#: Suffixes a material instance export is written with.  The shipped sidecars spell
+#: it ``.T3D``, so a scan always compares case insensitively.
+MATERIAL_SUFFIXES = (".t3d",)
+
+#: The directory a bake drops the sidecars in, beside the ``.atree`` itself.  The same
+#: word :func:`_find_texture` walks when it looks for a map, which is why a folder
+#: that holds the ``.T3D`` files is found by the map search without being named.
+SIDECAR_DIR_NAME = "Material"
+
+
+def sidecar_dirs(anchor: str) -> List[str]:
+    """Where an autoload scan looks for ``.T3D`` files, best first, for one path.
+
+    ``anchor`` is an ``.atree`` path or the directory holding one.  The shipped
+    layout is ``<asset>/Material/*.T3D`` and a flat bake puts the dumps beside the
+    asset, so both are offered in that order.  A directory that does not exist is
+    left out rather than listed as a candidate: that is what lets the caller say
+    "there is no sidecar folder here" instead of "nothing matched", which are two
+    different answers to the same question.
+    """
+    text = str(anchor or "").strip()
+    if not text:
+        return []
+    base = text if os.path.isdir(text) else os.path.dirname(os.path.abspath(text))
+    out: List[str] = []
+    for directory in (os.path.join(base, SIDECAR_DIR_NAME), base):
+        full = os.path.abspath(directory)
+        if full not in out and os.path.isdir(full):
+            out.append(full)
+    return out
+
+
+def find_material_files(directory: str) -> List[str]:
+    """The ``.T3D`` paths directly in ``directory``, in a repeatable order.
+
+    Sorting by the folded name is not cosmetic.  :func:`os.listdir` hands back the
+    file system's own order, so an unsorted scan gives a folder a different
+    candidate list on another volume, and a matcher that breaks ties by candidate
+    position would then decide something else for the same folder.
+
+    Only the directory itself is walked, never its subdirectories: a bake that
+    nests its instances has stated a layout, and silently flattening it would
+    match a row against a file the caller never pointed at.
+    """
+    try:
+        entries = sorted(os.listdir(directory), key=lambda item: (item.lower(), item))
+    except OSError as exc:
+        raise AtreeIoError("cannot list material directory %s: %s" % (directory, exc))
+    out: List[str] = []
+    for entry in entries:
+        stem, suffix = os.path.splitext(entry)
+        if not stem or suffix.lower() not in MATERIAL_SUFFIXES:
+            continue
+        path = os.path.join(directory, entry)
+        if os.path.isfile(path):
+            out.append(os.path.abspath(path))
+    return out
+
+
+def load_material_dir(
+    directory: str, roots: Optional[List[str]] = None
+) -> Tuple[List[T3DMaterial], List[Dict[str, str]]]:
+    """Every readable instance of one directory, plus one line per unreadable file.
+
+    A dump that will not parse does not cancel the scan: a folder with three
+    instances and one truncated file should still bind three rows, and the caller
+    has to be able to say which file was left out and why.  Each failure is a
+    single line ASCII sentence.
+    """
+    loaded: List[T3DMaterial] = []
+    failures: List[Dict[str, str]] = []
+    for path in find_material_files(directory):
+        try:
+            loaded.append(load_material_file(path, roots))
+        except Exception as exc:
+            failures.append({
+                "file": os.path.abspath(path).replace("\\", "/"),
+                "error": "%s: %s" % (type(exc).__name__, " ".join(str(exc).split())),
+            })
+    return loaded, failures
+
+
+def texture_slot_of(ue_name: str) -> str:
+    """The viewer slot a ``.T3D`` texture parameter name fills, or ``""``."""
+    slot = UE_NAME_TO_PARAM.get(normalize_name(ue_name))
+    return str(slot) if slot and str(slot).endswith("_map") else ""
+
+
+def texture_gap(material: T3DMaterial) -> Dict[str, str]:
+    """Slots an instance names a texture for but has no file for: slot -> map name.
+
+    This is the distinction the picture cannot make.  A row with an empty
+    ``base_color_map`` has either been left alone by a session that never looked
+    for a sidecar, or had one say "the base colour is ``T_Foo``" while the bake
+    never wrote ``T_Foo.TGA``.  Contract section 5 lets the second case render as a
+    constant colour; the first is nobody having asked yet, and a report that
+    collapses the two tells the reader the asset is flat when it is not.
+
+    An instance that names no textures at all answers with an empty dict: the file
+    asked for nothing, so there is nothing missing from it.
+    """
+    params = getattr(material, "params", None) or {}
+    gap: Dict[str, str] = {}
+    for ue_name, texture_name in (getattr(material, "textures", None) or {}).items():
+        slot = texture_slot_of(ue_name)
+        if not slot or str(params.get(slot) or ""):
+            continue
+        gap[slot] = str(texture_name or "")
+    return gap

@@ -531,6 +531,7 @@ camera fit|focus <x0> <y0> <z0> <x1> <y1> <z1>|orbit <dx> <dy>|pan <dx> <dy>|zoo
                            # the numbers are finite; nan, inf and -inf are refused (10.76)
 render <width> <height> [png_path]
 material list
+material autoload [dir]      # opt-in sidecar scan; see 10.100
 material <index> map <bc|normal> <path>
 material <index> clear_map <bc|normal>
 material <index> alpha_clip <value>
@@ -8152,7 +8153,100 @@ POSIX 分支未改也未测。`material_entries` 的键优先序在"两个 list 
 用例覆盖，因为仓库里不存在这种输入。像素那一段的两个零是本资产集在这个机位下的性质，不是"改平面
 不会改像素"的一般论断 -- 恰好是那段薄片里的盒子，改前会被算进绘制集、改后不会。
 
+## 10.100 旁挂材质目录的自动匹配是可选动作，不是加载的一部分：`material autoload` 绑定 tier D 的两行，而默认路径一个像素都不动
+
+**裁定。** `.atree` 存材质名，不存材质：`MaterialTable.from_resource` 抄的是
+`res.material_names`，贴图是烘焙留在资产旁边的旁挂件（`Material/` 里的 `.T3D` 与
+`.TGA`）。本节把"读旁挂件"定成一次**显式动作**：新增 CLI 动词
+`material autoload [dir]`，`atreeviewer/core/t3d.py` 新增 `sidecar_dirs`、
+`find_material_files`、`load_material_dir`、`texture_slot_of`、`texture_gap`，
+`atreeviewer/core/materials.py` 新增 `surface_words`、`surface_family`、
+`material_sidedness`、`score_material_pair` 与 `MaterialTable.match_materials` /
+`autoload_materials`。**`load` 不调用其中任何一个**，`from_resource` 也不调用；`render`
+不导入 `ui`，`core` 不碰 GUI，`materials` 依旧不导入 `t3d`（匹配按鸭子类型读
+`name`/`model`/`params`/`two_sided`，与既有的 `apply_material` 同一套约定）。
+
+**为什么"默认不许动"是这一节最硬的那条。** 整条 ARP 交付押在一个不变量上：既有 3D
+视口的输出从不改变，而 `tools/pixel_baseline/` 里存着那份记录。旁挂件齐全却不去找，
+看上去像个缺陷；把它"顺手"绑上，就是把一次没人批准的着色变化写进归档帧。所以缺陷被
+留在原处，用一个新的动词去修，而不是用 `load` 的一次越权去修。
+`tests/test_material_autoload.py::TierDSidecarTest.test_a_load_never_binds_the_sidecar_beside_it`
+断言的是这个状态：贴图文件就在旁边（用例先证明 `.tga` 确实在目录里），而 `material list`
+两行仍是空串。
+
+**匹配规则是三条信号、一个下限、两个平分破法，而且每条都印出来。** 每一对（行，
+`.T3D`）打分：行槽位名与实例名同属一个植物表面词族 `SURFACE_AGREEMENT = +8`、相反
+`SURFACE_CONFLICT = -8`；行的 `double_sided` 判定与实例 `TwoSided`（缺省时退到
+`MODEL_DOUBLE_SIDED`）一致 `SIDED_AGREEMENT = +4`、矛盾 `SIDED_CONFLICT = -4`；实例
+带来的贴图里至少一张真实存在 `TEXTURE_EVIDENCE = +2`。词族按整词比较，分隔符与驼峰
+都切；`twosided`、`tileable` 这类 UE 槽位词**不算**表面证据（否则 tier D 的两行会被
+自己的槽位名定成任意一侧），只留正反面色说话；一个名字同时点两族（`Bark_And_Leaves`）
+等于没说。`AUTOLOAD_MIN_SCORE = 1` 以下不绑定。平分先让给行号小的行，再让给排序扫描
+里靠前的文件，两个破法都印进 `collisions` / `contested` 的 `basis`。`surface_words`
+只读行的**末段槽位**，不读整条 USD 路径：一个名叫 `Oak_Bark` 的资产否则会把"树皮"宣布
+给自己的每一行，包括叶片那一行。绑定一律走既有的 `load_material`，所以自动绑上的行与
+`material <i> load <path>` 手写的行是同一张参数集，回复里的 `applied` 逐键相等。
+计划先算完再写第一行（`match_materials` 与 `autoload_materials` 因此分开）：绑一行会把
+它的正反面色从"由名字推"变成"已写定"，事后再给第二行打分，打的是扫描自己改过的表。
+
+**tier D 上定夺的是正反面色，不是顺序，也不是名字。** 容器给的两行是
+`TwoSided_Material` 与 `Tileable_Material`，实例叫
+`MI_Yoshino_Cherry_01_Foliage` 与 `MI_Yoshino_Cherry_01_Bark`：两边没有共同的词族，
+`name` 那一路是沉默的（回复里写作 `no surface family in the row slot ... (0)`）。按字
+母排扫描给出 Bark 在前，而 Bark 该贴的是行 1，所以字母序、"第一个文件赢"在这份资产上
+都是错的。实测两行各得 6 分（`+4` 来自 `double_sided=True/False (from name)` 与实例的
+`TwoSided` 一致，`+2` 来自两份 `.TGA` 都在盘上），`unbound_rows`、`unused_candidates`、
+`collisions`、`contested`、`maps_missing` 全为空，`reason` 为
+`2 of 2 row(s) bound from 2 instance(s) in .../Material`。
+
+**空手而归分四种，各说各的；`maps_missing` 是第五件独立的事。** 契约第 5 节允许一张
+缺失贴图悄悄退成常数色，于是"文件在、只是没人找"和"烘焙根本没写"在 `material list` 里
+长得一模一样。这一节要求两者在回复里不同形：`_AUTOLOAD_EMPTY` 的四条分别是有目录却没
+有 `.T3D`、扫的是资产自己那层而不是 `Material/`、目录里的文件一个都没解析成功（坏文件
+连同 `AtreeFormatError` 句子进 `unreadable`）、以及读到实例但没有一行与它 agree（此时
+`unbound_rows` 给出每行最高到过几分、那几分怎么来的）。绑定成功的行若被实例指名了某张
+贴图而磁盘上没有，`texture_gap` 把它列进 `maps_missing`，带纹理名 —— 这是
+`resolve_textures` 的"没有就不写"之上的那一层说法，前者是行为，后者是账目。
+`load_material_dir` 一个文件读坏不会取消整个目录，这条有独立用例。
+
+**UI 有门无钮。** `MaterialEditorTab.autoload_materials()` 走控制器同一个动词，把结果
+并进面板自己的行重读、`last_ignored` 与 `change_log`；`Facade` 协议里加了可选成员，
+`StubFacade` 给一个只按正反面色配对的替身，保证假门面仍然答得出同样的回复形状。面板上
+**没有**新增按钮，理由是 `09_material_editor` 是那五张归档帧之一，而 0.2 % 的位移上限
+是硬线：一条与这条能力无关的新按钮会移动一张归档帧。想让用户点，得等 ARP 那轮像素基线
+落定之后另立一节。
+
+**实测。** 本机 RTX 4070 SUPER / Vulkan / wgpu-py 0.33.0，资产
+`assets/yoshino_cherry_01/Tree_Yoshino_Cherry_01_D.atree`（6 814 485 字节，容器 2 /
+格式 5，296 节点，146 实例，170 表示）。`channel base_color` + `render 128 128`，两臂
+各自新建控制器（免测试顺序决定谁看到了默认状态）：不 autoload 时
+`coverage 0.07074`、`foreground_levels 8`、`mean_rgb [98, 111, 124]`、签名
+`6f7118ddcd65859a`；autoload 后 `coverage 0.07062`、`foreground_levels 91`、
+`mean_rgb [92, 105, 119]`、签名 `b4cef12c33bba171`。几何没动（覆盖率差 0.00012），动的
+是表面：单色那一臂只有 8 个 4-bit 电平，绑上图之后 91 个。900x900 那一臂
+`foreground_levels 238`、`coverage 0.20208`。像素归档 `py -3.11 tools/visual_acceptance.py`
+**不带** `--update-baseline` 重跑，五帧全部相符、零位移。新套件
+`tests/test_material_autoload.py` 38 例（旁挂扫描 6、词族 5、匹配规则 11、动词 7、
+tier D 4、渲染对照 1、其余为边界），`tools/check_ascii.py` 与 `tools/check_py310.py`
+通过。对外文案指纹：`tools/outward_freeze.json` 里那份记录仍是
+`d57c1aa8bc4f4329`（1404 串 / 63 143 字符，未改动、未重录），本次改动后的实时普查是
+1469 串 / 66 333 字符 / `dd0955901e0fb7eb` —— 按 10.98 那句"带新文案的能力无法在不碰
+普查的前提下合入"处理，新增的是拒绝与报告句子，不是改名，因此不动 `FROZEN_FINGERPRINT`，
+也不跑 `--freeze --write`。
+
+**没有覆盖到什么。** 词表只有两个族（`SURFACE_WORDS` 的叶片侧与树皮侧），针叶、花朵、
+气生根之外没有第三个族，一个既不含叶片词也不含树皮词的实例只能靠正反面色定夺；这不是
+通用地面，是 tier D 这一份资产的实况，换一个命名习惯就要加词。规则不读 `.atree` 里
+`voxel_materials_mask` 那种"哪一行真的被画到"的信息，所以一个只用来命名、从不覆盖像素
+的行照样会被绑上图。平分的两个破法（行号、扫描序）是**约定**而非证据，`contested` 把它
+印出来正是为了让操作者能推翻它，而不是因为它对。UI 那一半没有新增控件，因此
+`autoload_materials()` 在真实面板里目前没有产品调用方，只有测试与协议形状守着他；这条
+能力的可见入口仍然是 CLI。渲染那一臂只断言"电平数变多、签名变了"，不断言粉色——通道
+图里读出来的是花还是树皮，靠的是负责人要求的那次人工看图，不是一条能自动跑的判据。
+
 ## 附录 C. 文档清理，以及一个已退役指针的去向
+
+
 
 提交 `56b44a5` 删掉了 93 条受跟踪的路径：排查评审目录下 91 条（33 份 markdown 报
 告、28 个探针脚本、28 份运行日志与 4 份文本转储），外加两份 wave-1 手册 -- 顺序

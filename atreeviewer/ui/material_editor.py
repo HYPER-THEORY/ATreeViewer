@@ -1806,6 +1806,68 @@ class MaterialEditorTab(QWidget):
         self.material_loaded.emit(int(index), stored)
         return dict(reply if isinstance(reply, dict) else {})
 
+    def autoload_materials(self, directory: str = "") -> Dict[str, Any]:
+        """Bind the sidecar ``.T3D`` instances of one folder to the rows, in bulk.
+
+        The panel door for the CLI's ``material autoload``: the controller picks the row
+        for each instance and states every match, miss and tie, and this only refreshes
+        what the rows now hold.  Nothing about it is automatic -- a load leaves the maps
+        empty and the panel showing the asset's own flat colours until a caller asks --
+        for the same reason :meth:`load_material_file` is behind a button and not behind
+        a file picker's default.
+
+        There is deliberately no widget for it.  ``09_material_editor`` is one of the five
+        ids the committed pixel archive compares, and
+        ids the committed pixel archive compares, and the ``tools/visual_acceptance.py``
+        subset holds it to a 0.2 per cent shifted-pixel ceiling, so a second button on the
+        ``.T3D`` row -- or a context menu the row never had -- moves an archived picture
+        that has nothing to do with this capability.  The door is here so the UI layer can
+        reach it and so a session scripted through the panel gets the same reply the CLI
+        does; the visible control is a separate decision with a pixel cost attached, and it
+        is not this one's to pay.
+        """
+        door = getattr(self._facade, "autoload_materials", None)
+        if not callable(door):
+            message = ("this session cannot scan for .T3D materials; each row still takes "
+                       "'Load Material' on its own")
+            self.last_map_error = message
+            self.error.emit(message)
+            return {}
+        try:
+            reply = door(str(directory or "")) or {}
+        except Exception as exc:
+            message = "{0}: {1}".format(type(exc).__name__, exc)
+            self.last_map_error = message
+            self.error.emit(message)
+            return {}
+        if not isinstance(reply, dict):
+            return {}
+        self.last_map_error = ""
+        # The refused names of the last instance the scan applied, so the report under the
+        # rows describes the scan and not only the last file somebody picked by hand.
+        ignored: List[str] = []
+        for binding in list(reply.get("bound") or []):
+            for word in list(dict(binding or {}).get("ignored") or []):
+                if str(word) and str(word) not in ignored:
+                    ignored.append(str(word))
+        if reply.get("bound"):
+            self.last_ignored = ignored
+            self._show_ignored()
+        # Every row may have moved -- model, parameters, both maps, the sidedness answer
+        # and the source file -- so the list is re-read rather than patched from the reply.
+        self.refresh()
+        for binding in list(reply.get("bound") or []):
+            row = dict(binding or {})
+            try:
+                index = int(row.get("row"))
+            except (TypeError, ValueError):
+                continue
+            self.change_log.append(
+                (index, "autoload_materials", str(row.get("file") or "")))
+            self.material_changed.emit(index, dict(self.material(index) or {}))
+            self.material_loaded.emit(index, str(row.get("file") or ""))
+        return dict(reply)
+
     def _on_clip_changed(self, value: float) -> None:
         if self._loading or self._current is None:
             return
