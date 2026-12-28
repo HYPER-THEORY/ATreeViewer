@@ -24,9 +24,12 @@
 //     3).
 // The refusal is a PARSE-time one: it does not matter which entry point a pipeline asks
 // for. Appending the builtin to arp_mesh.wgsl therefore takes the SHIPPED module down on
-// every device that has not asked for the feature -- which is every device the product
-// creates today -- and with it the whole ARP frame. A separate module can only cost the
-// pass that asks for it.
+// every device that has not asked for the feature, and with it the whole ARP frame. The
+// shared device the product runs on does ask now -- device.PREFERRED_FEATURES carries
+// primitive-index and this machine grants it -- but the ask is a wish, so a session that
+// forced its own door (a named backend, a power preference, its own required_features) and
+// any adapter without the feature still build a device that has not. A separate module can
+// only cost the pass that asks for it.
 //
 // Why the declarations below are copied and not included
 // ----------------------------------------------------

@@ -6,24 +6,38 @@ Runnable three ways, no pytest::
     python tests/test_advrender_visibility.py -v
     python -m unittest tests.test_advrender_visibility
 
-What this file covers is dev3's half of the ARP raster: ``shaders/arp_mesh.wgsl`` (the
-visibility id pass), ``shaders/arp_ground.wgsl`` (the analytic floor), the deferred
-shading pass in ``shaders/arp_shade.wgsl`` and ``render/advrender/raster.py``, the Python
-side of all three. SPEC 5's order is what the device cases encode: visibility raster,
-ground, shading.
+What this file covers is dev3's half of the ARP raster: ``shaders/arp_mesh.wgsl`` and
+``shaders/arp_mesh_indexed.wgsl`` (the visibility id pass, in its shipped non-indexed form
+and its indexed one), ``shaders/arp_ground.wgsl`` (the analytic floor), the deferred shading
+pass in ``shaders/arp_shade.wgsl`` and ``render/advrender/raster.py``, the Python side of all
+of them. ``ARP_SHADERS`` below names all five ARP sources this file reads, the
+``arp_abi.wgsl`` library along with the four files that carry entry points. SPEC 5's order is
+what the device cases encode: visibility raster, ground, shading.
 
-Two of the inputs the stages want do not exist in this worktree yet, so this file supplies
-them and says so at every stand-in:
+Two of the inputs the stages wanted were not in the tree when this file was written. Both
+have landed since -- ``render/advrender/loader.py`` exists, ``shaders/arp_lib_shadow.wgsl``
+exists, and ``ArpShadeStage.INCLUDES`` in ``raster.py`` names the shadow library in the
+product's own shade chain -- and this file still substitutes both, so the text cases keep
+running with no device and no assembly step. Note that ``setUpModule`` installs the loader
+stand-in before the module's GPU cases too, so nothing here exercises the real loader even
+though it could. The stand-ins and what each one leaves out:
 
-* dev1's ``render/advrender/loader.py`` -- stood in by ``_StandInLoader``, which follows
-  SPEC 14's contract exactly (``arp_abi`` first, then the caller's includes, then the body,
-  duplicate includes refused, modules cached on ``(name, includes)``). The include chain
-  this test proves therefore proves the chain, not a convenience.
+* dev1's ``render/advrender/loader.py`` -- stood in by ``_StandInLoader``, which follows the
+  include *order* of SPEC 14 (``arp_abi`` first, then the caller's includes, then the body,
+  duplicate includes refused, modules cached on ``(name, includes)``) but not the rest of
+  that contract. The live ``loader.read_arp_source`` additionally refuses an include that
+  declares a bind slot or an entry point (``loader.check_library_text``), refuses an assembly
+  that is not pure ASCII, and ``loader.module_for`` labels its module ``atree-arp-*`` where
+  the stand-in writes ``arp-*``. So the include ORDER this file proves is the shipped one and
+  nothing more: a chain the real loader would reject can still pass here.
 * dev4's ``shaders/arp_lib_shadow.wgsl`` -- stood in by ``SHADOW_LIB_STAND_IN``, which is
   the one function ``arp_shade.wgsl`` names, with the signature pinned in that file's
-  header comment. The stand-in implements a hard depth compare and nothing else; it exists
-  so the shading pass links and so the signature mismatch shows up here rather than at a
-  merge.
+  header comment. That library has landed since, with the signature this stand-in already
+  copied, and ``tests/test_advrender_shadowlib.py`` is the file that pins the real one;
+  the stand-in stays only so that no case here has to read dev4's text to link. It
+  implements a hard depth compare and nothing else, so a shadow number asserted here is a
+  simple one: dev4's real function adds a normal offset, a window bias and a moments read on
+  top of the compare, and none of those belong in an expectation this file computes.
 
 The scene is analytically computable on purpose: one axis aligned grid of quads in the XY
 plane at z = 0, a camera that is a pure translation, so the ray through a texel reaches the
@@ -1088,7 +1102,7 @@ class ArpRasterFailureTest(unittest.TestCase):
             stage.ensure(ctx)
         stats = stage.stats()
         self.assertEqual(stats["timing"], "cpu",
-                         "SPEC 6.2: this repository has no timestamp query")
+                         "SPEC 6.2: a stage on the shared device has no timestamp query")
         self.assertEqual(stats["stage"], "arp-shade")
         self.assertEqual(stats["shader"], "arp_shade")
         self.assertEqual(stats["includes"], ["arp_lib_shadow", "common"])
@@ -1555,10 +1569,15 @@ class ArpVisibilityIndexedTest(unittest.TestCase):
     is refused at the VERTEX stage and accepted at the FRAGMENT stage, and a module that
     mentions it at all is refused unless it carries ``enable primitive_index;`` AND the
     device requested ``primitive-index``. So the fast form cannot live in the shipped file:
-    the shipped module would stop compiling on every device that has not asked, which is
-    every device the product creates. These cases hold that split in place from both sides:
-    the builtin appears in exactly one file, the shipped descriptors do not move when the
-    feature is absent, and when it is present the draw call carries the merged offsets.
+    the shipped module would stop compiling on every device that has not asked. The shared
+    device does ask now -- ``primitive-index`` sits in ``device.PREFERRED_FEATURES`` and this
+    machine grants it -- but the ask is a wish, so a session that forced its own door and any
+    adapter without the feature still get a device that did not ask, and the shipped trio
+    stays the only thing they can draw. These cases hold that split in place from both sides,
+    not just the absent one: the builtin appears in exactly one file, the shipped descriptors
+    do not move when the feature is absent, a device that does ask builds the shipped three
+    alongside the indexed three, and when it is present the draw call carries the merged
+    offsets.
     """
 
     def setUp(self):

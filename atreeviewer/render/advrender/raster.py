@@ -1,11 +1,13 @@
 """Raster stages of the experimental Advanced Render Pipeline (owner dev3).
 
-Three stages, one per WGSL entry file this role owns, in SPEC 5's order:
+Three stages in SPEC 5's order, across four WGSL entry files: the visibility stage owns two
+of them, so "one stage, one entry file" is no longer the shape of this module.
 
-* ``ArpVisibilityStage`` -- ``shaders/arp_mesh.wgsl``, SPEC 5 step 3. A depth tested
-  raster over dev2's merged draw set writes the rgba32uint id buffer and the
-  depth32float plane. No colour and no attribute leaves this pass: the packed id is the
-  only thing the shading pass needs in order to find the surface again.
+* ``ArpVisibilityStage`` -- ``shaders/arp_mesh.wgsl``, plus ``shaders/arp_mesh_indexed.wgsl``
+  on a device that carries ``primitive-index``; ``stats()`` names only the first. SPEC 5
+  step 3. A depth tested raster over dev2's merged draw set writes the rgba32uint id
+  buffer and the depth32float plane. No colour and no attribute leaves this pass: the packed
+  id is the only thing the shading pass needs in order to find the surface again.
 * ``ArpGroundStage`` -- ``shaders/arp_ground.wgsl``, the analytic floor SPEC 5 step 5
   counts as part of shading. A second pass over the same two attachments claims the
   texels the plane covers and writes the plane's own depth with them, so every later
@@ -51,8 +53,12 @@ Contracts this module keeps:
   marks itself down, and ``pipeline.py`` gets one exception message it can turn into a
   fidelity note (SPEC 6.2). Staying down until ``reset`` is what stops a broken pass from
   being retried on every frame of an idle viewer.
-* Every number ``stats`` reports is CPU time. There is no timestamp query in this
-  repository, so a wall clock around ``encode`` is all there is, and the key says so.
+* Every number ``stats`` reports is CPU time. Not because the library lacks a query set --
+  ``render/gpu_time.py`` has one -- but because these stages draw on the shared device, which
+  asks for ``device.PREFERRED_FEATURES`` only and so carries no ``timestamp-query``. A wall
+  clock around ``encode`` is all a stage here can measure, and the key says so; the
+  device-side reading the renderer does publish lives at ``stats()["arp"]``, not in a
+  stage's ``cpu_ms``.
 """
 
 from __future__ import annotations
@@ -100,9 +106,12 @@ VISIBILITY_CLEAR: Tuple[int, int, int, int] = (0, 0, 0, 0)
 HDR_CLEAR: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)
 DEPTH_CLEAR = 1.0
 
-#: Lane bytes. Restated here instead of imported from dev1's ``abi.py`` so this module
-#: loads before that file lands; ``tests/test_advrender_visibility.py`` pins all four
-#: against the field lists in ``shaders/arp_abi.wgsl``.
+#: Lane bytes. dev1's ``abi.py`` has landed and publishes the same table, but these are
+#: restated rather than imported from it -- ``raster.py`` takes no ``abi`` import at all, and
+#: only ``PARAMS_BYTES`` comes from another advrender module (``params.ARPPARAMS_SIZE``). The
+#: drift risk that import would have removed is closed by pins instead:
+#: ``tests/test_advrender_visibility.py`` checks these against the field lists in
+#: ``shaders/arp_abi.wgsl``, and ``tests/test_advrender_abi.py`` checks ``abi.py``'s copies.
 CAMERA_BYTES = 384            # ArpCamera, 96 lanes
 PARAMS_BYTES = ARPPARAMS_SIZE  # ArpParams, 64 lanes, owned by params.py
 SHADOW_BYTES = 128            # ArpShadow, 32 lanes
@@ -560,7 +569,21 @@ class _RasterStage:
 
 
 class ArpVisibilityStage(_RasterStage):
-    """SPEC 5 step 3: the visibility raster (``shaders/arp_mesh.wgsl``)."""
+    """SPEC 5 step 3: the visibility raster, in both its entry files.
+
+    ``shaders/arp_mesh.wgsl`` is the shipped non-indexed pass and ``INDEXED_SHADER`` below is
+    its indexed counterpart; ``SHADER`` names only the first because that is the table
+    ``stats()["pipelines"]`` counts, whatever a given frame actually drew.
+
+    No key of ``stats()`` says which table a frame drew with: ``shader``, ``includes``,
+    ``pipelines`` and ``timing`` read the same either way, because they describe the shipped
+    table. The record is in the counters, since the two arms grow different ones -- an indexed
+    draw adds to ``index_slots``, ``primitives`` and ``vertex_records``, a shipped one to
+    ``vertex_slots``, and ``_bind_merged`` decides once for a whole pass. ``indexed_pipelines``
+    says the indexed table was built, which is a weaker claim: a pass that found no merged
+    buffers or no group to bind falls back to the shipped draw, so that frame grows only
+    ``vertex_slots``.
+    """
 
     LABEL = "arp-visibility"
     SHADER = "arp_mesh"
@@ -659,7 +682,12 @@ class ArpVisibilityStage(_RasterStage):
         cannot go in ``arp_mesh.wgsl`` at all: that file compiles the SHIPPED non-indexed
         entry points too, without the feature, and a module carrying either the builtin or
         its directive is refused outright by a device that has not requested
-        ``primitive-index`` -- which is every device the product builds today.
+        ``primitive-index``. The shared device does request it now -- it is in
+        ``device.PREFERRED_FEATURES`` -- and ``_wants_primitive_index`` is precisely the check
+        on whether the adapter granted it, since it reads ``device.features``. The ask is a wish
+        and not a demand, so a caller that forced its own door (a named backend, a power
+        preference, an explicit ``required_features``) still builds a device that never asked,
+        and an adapter without the feature has nothing to grant anyone.
         """
         return PRIMITIVE_INDEX_ENABLE + _loader().read_arp_source(
             self.INDEXED_SHADER, self.INDEXED_INCLUDES)
@@ -853,8 +881,18 @@ class ArpVisibilityStage(_RasterStage):
                         "entry_point": "vs_voxel" if voxel else "vs_mesh",
                         # No vertex buffer, deliberately. The merged index list is read as
                         # a storage buffer so that ``vertex_index`` can name an index slot
-                        # and the primitive id stay exact; ``arp_mesh.wgsl`` carries the
-                        # measured naga refusals that forced the non-indexed form.
+                        # and the primitive id stay exact. The naga refusals that this form
+                        # grew out of are recorded in both mesh files now -- each quotes the
+                        # ``enable primitive_index;`` refusals and the stage refusals -- and
+                        # ``arp_mesh.wgsl`` adds that the original "primitive_index is
+                        # unavailable" reading was taken on a device that had not asked for
+                        # the feature, so it was wrong about its own reason. What still
+                        # forces the shipped form is the separate vertex-stage refusal both
+                        # files quote: ``Built-in PrimitiveIndex is not available at this
+                        # stage``, whatever the device carries. Without a vertex-side prim,
+                        # the only way to name one is ``vertex_index / 3u`` over a list the
+                        # vertex stage reads itself, which is what these empty buffers
+                        # buy.
                         "buffers": [],
                     },
                     fragment={
