@@ -8226,9 +8226,9 @@ POSIX 分支未改也未测。`material_entries` 的键优先序在"两个 list 
 是表面：单色那一臂只有 8 个 4-bit 电平，绑上图之后 91 个。900x900 那一臂
 `foreground_levels 238`、`coverage 0.20208`。像素归档 `py -3.11 tools/visual_acceptance.py`
 **不带** `--update-baseline` 重跑，五帧全部相符、零位移。新套件
-`tests/test_material_autoload.py` 38 例（旁挂扫描 6、词族 5、匹配规则 11、动词 7、
-tier D 4、渲染对照 1、其余为边界），`tools/check_ascii.py` 与 `tools/check_py310.py`
-通过。对外文案指纹：`tools/outward_freeze.json` 里那份记录仍是
+`tests/test_material_autoload.py` 38 例（旁挂扫描 8、词族 5、匹配规则 11、动词 9、
+tier D 4、渲染对照 1），`tools/check_ascii.py` 与 `tools/check_py310.py` 通过，整轮
+`py -3.11 tests/selftest.py --full` 读 1318 pass / 0 fail / 0 error / 0 skip（104.6 s）。对外文案指纹：`tools/outward_freeze.json` 里那份记录仍是
 `d57c1aa8bc4f4329`（1404 串 / 63 143 字符，未改动、未重录），本次改动后的实时普查是
 1469 串 / 66 333 字符 / `dd0955901e0fb7eb` —— 按 10.98 那句"带新文案的能力无法在不碰
 普查的前提下合入"处理，新增的是拒绝与报告句子，不是改名，因此不动 `FROZEN_FINGERPRINT`，
