@@ -761,5 +761,79 @@ class PurityTest(unittest.TestCase):
                                  name + " carries the machine path " + marker)
 
 
+
+class ReadmeTableTest(unittest.TestCase):
+    """README's ARP table is a published contract that nothing was holding to.
+
+    ``taa.clamp`` shipped a row reading ``0.0..2.0`` after its reachable floor moved to
+    0.05, and the suite stayed green, because to the suite the table is prose. This reads
+    the real rows out of README.md and compares them against the module that generates the
+    panel, so a range, a default or a kind that drifts on either side fails here.
+    """
+
+    README = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                          "README.md")
+
+    def _rows(self):
+        import re
+
+        with open(self.README, "rb") as handle:
+            text = handle.read().decode("utf-8").replace("\r\n", "\n")
+        rows = {}
+        for match in re.finditer(r"^\|\s*`([a-z0-9_.]+)`\s*\|(.*)$", text, re.M):
+            cells = [c.strip() for c in re.split(r"(?<!\\)\|", match.group(2)) if c.strip()]
+            rows[match.group(1)] = cells
+        return rows
+
+    def test_the_table_exists_and_covers_every_parameter(self):
+        rows = self._rows()
+        self.assertGreater(len(rows), 0, "no ARP parameter rows were found in README.md")
+        missing = sorted(r.name for r in params.ARP_PARAMS if r.name not in rows)
+        self.assertEqual([], missing, "README.md documents no row for these parameters")
+        unknown = sorted(n for n in rows if n not in
+                         {r.name for r in params.ARP_PARAMS} and "." in n)
+        self.assertEqual([], unknown,
+                         "README.md carries ARP-looking rows no parameter answers to")
+
+    def test_each_row_agrees_with_the_module(self):
+        rows = self._rows()
+        for row in params.ARP_PARAMS:
+            cells = rows.get(row.name)
+            if cells is None or len(cells) < 3:
+                self.fail("%s has no three-cell row in README.md: %r" % (row.name, cells))
+            kind, shown_default, shown_range = cells[0], cells[1], cells[2]
+            self.assertEqual(row.kind, kind, "%s kind" % row.name)
+            if isinstance(row.default, bool):
+                expected = "true" if row.default else "false"
+            elif isinstance(row.default, tuple):
+                expected = ", ".join(str(v) for v in row.default)
+            else:
+                expected = str(row.default)
+            self.assertEqual(expected, shown_default, "%s default" % row.name)
+            if row.choices:
+                expected = " / ".join(str(v) for v in row.choices)
+                self.assertEqual(expected, shown_range, "%s choices" % row.name)
+            elif row.kind == "bool":
+                self.assertEqual("true \\| false", shown_range, "%s bool range" % row.name)
+            elif row.kind in ("color", "direction"):
+                # The table describes these with prose, so the tie to the module is the
+                # component clamp inside that prose plus the default it publishes.
+                self.assertEqual(3, len(row.default), "%s component count" % row.name)
+                for value in row.default:
+                    self.assertTrue(row.minimum <= value <= row.maximum,
+                                    "%s default %s outside %s..%s"
+                                    % (row.name, value, row.minimum, row.maximum))
+                bound = "%g..%g" % (row.minimum, row.maximum)
+                if row.kind == "color":
+                    self.assertIn(bound, shown_range, "%s component clamp" % row.name)
+                self.assertNotIn("%s..%s" % (row.minimum, row.maximum), shown_default,
+                                 "%s default is a range, not a vector" % row.name)
+            else:
+                self.assertEqual("%s..%s" % (row.minimum, row.maximum),
+                                 shown_range.split("\uff0c")[0].strip(),
+                                 "%s range" % row.name)
+
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main(verbosity=2)
