@@ -28,6 +28,12 @@ Two of these cases were written red, against wiring that has since been fixed:
 renderer's empty ARP reason went through the exception-shaped ``_one_line`` and came back as
 a gap named ``str``, and the ``availability`` half of ``ArpSwitchReplayTest``, which reads
 the same lane. Their docstrings say what they keep green.
+
+The last two classes cover the other door: what a caller of ``stats`` is told about ARP. A
+stage census and a bias measurement live on the stage objects, so the lane builders of
+``_arp_section`` are bound to a report fixture here and read back off the reply, which is the
+same one hop ``stats()["geometry"]`` has always taken -- and the same one hop an ineffective
+switch used to have no answer behind.
 """
 
 from __future__ import annotations
@@ -46,6 +52,7 @@ for entry in (ROOT, HERE, os.path.join(ROOT, "tests", "fixtures")):
 from atreeviewer.cli import controller as controller_module  # noqa: E402
 from atreeviewer.cli import protocol  # noqa: E402
 from atreeviewer.cli._stub_renderer import StubRenderer  # noqa: E402
+from atreeviewer.render import renderer as renderer_module  # noqa: E402
 from atreeviewer.render.advrender import params as arp_params  # noqa: E402
 
 #: The table the verb is supposed to read: 49 keys in nine groups, one owner.
@@ -768,6 +775,356 @@ class ArpSwitchReplayTest(unittest.TestCase):
         )
         self.assertEqual(seam.switches, [True], seam.switches)
         self.assertEqual(session.arp_state()["gtao.radius"], 0.3, seam.states)
+
+
+class _LiveHandle(object):
+    """A stand-in for the live objects a stage report names (``shadow_painted_for`` does).
+
+    ``ShadowStage.stats()`` keeps the identity of the draw set it last painted for, and that
+    identity is a tuple holding buffers. It is why the reply cannot carry a stage's raw report:
+    ``protocol.envelope`` dumps with no ``default=``, so one of these on the wire is a
+    ``TypeError`` on the whole ``stats`` line rather than a dropped field.
+    """
+
+    def __repr__(self):
+        return '<GPUBuffer "arp_vertices" (68)>'
+
+
+#: The DFAO box census, under ``AoStage.stats()``'s own key names, and the shadow stage's bias
+#: sizes under ``ShadowStage.stats()``'s. ``tests/test_advrender_stages.py`` pins those names
+#: against the assembled stage table; what this file pins is that they survive the two hops from
+#: a stage object to a reply. The numbers are fixture values and never assertions: a case that
+#: pinned a census count would break on the next asset.
+_CENSUS_KEYS = ("boxes_rows", "boxes_boxed", "boxes_duplicates", "boxes_distinct",
+                "boxes_kept", "boxes_dropped", "box_limit")
+_BIAS_KEYS = ("shadow_bias_texels", "shadow_bias_slope_texels", "shadow_bias_normal_texels",
+              "shadow_bias_unit", "shadow_bias_sized_by", "shadow_bias_floored",
+              "shadow_bias_texel_budget")
+_NOTE = ("shadow.bias is 34.1 map texels, past the 1 to 3 texel budget: the depth compare is "
+         "a wider distance than the caster's own feature, so a shadow detaches from what casts it")
+#: A field no reply can name and no caller reads: a live buffer inside a tuple, plus a key that
+#: is not a string at all. Both have to be refused by the lane rather than reach a dump.
+_LIVE_FIELD = ("shadow_painted_for", ("buffer", 1))
+
+
+def _frame_pipeline(ao_ran=True, shadow_ran=True, hiz_ran=False):
+    """A frame report shaped like ``advrender/pipeline.py``'s ``arp_stats()`` answer.
+
+    Both per stage lanes of that shape are here. ``stages`` is each stage object's own
+    ``stats()`` -- and so names live objects -- while ``passes`` is the pipeline's truth about
+    whether a slot ever encoded. ``_arp_stage_lane`` reads the first for the fields and the
+    second for the did-it-run decision, which is the whole method.
+    """
+    stages = {}
+    passes = {}
+    for name, ran, keys in (("dfao", ao_ran, _CENSUS_KEYS),
+                            ("shadow", shadow_ran, _BIAS_KEYS),
+                            ("hiz", hiz_ran, ())):
+        entry = {"timing": "cpu", "frames": 3 if ran else 0}
+        for index, key in enumerate(keys):
+            if key.endswith("budget"):
+                entry[key] = [1.0, 3.0]
+            elif key == "box_limit":
+                entry[key] = 512
+            else:
+                entry[key] = index + 1
+        if name == "shadow":
+            entry["mode"] = "pcf"
+            entry[_LIVE_FIELD[1]] = _LIVE_FIELD[0]
+            entry[_LIVE_FIELD[0]] = (4, 2048, _LiveHandle())
+        passes[name] = {"registered": True, "in_route": ran, "encoded": ran,
+                        "encodes": 3 if ran else 0, "skips": 0 if ran else 3,
+                        "failures": 0, "cpu_ms": 0.5, "cpu_ms_total": 1.5,
+                        "last_reason": "" if ran else "the switch is off"}
+        stages[name] = entry
+    return {"route": sorted(stages), "produced": sorted(stages), "passes": passes,
+            "stages": stages, "frames": 3, "extent": [320, 240], "resets": {},
+            "history_valid": True,
+            "notes": ["arp: pass hiz is not available: the switch is off"],
+            "targets": {"resident": 2, "texture_creates": 3, "live": [320, 240, 1, 0]}}
+
+
+class _SeamReport(object):
+    """Just enough renderer for the two lane methods to run as production code.
+
+    The lane touches two attributes, so the cases need no adapter -- the same delivery the rest
+    of this file makes. Binding the real methods as class attributes keeps them unmodified: what
+    is under test is ``renderer.py``, not a re-telling of it.
+    """
+
+    _arp_stage_lane = renderer_module.ViewerRenderer._arp_stage_lane
+    _build_arp_stage_lane = renderer_module.ViewerRenderer._build_arp_stage_lane
+    _arp_note_lane = renderer_module.ViewerRenderer._arp_note_lane
+    _arp_section = renderer_module.ViewerRenderer._arp_section
+
+    def __init__(self, report=None):
+        self._arp_report = report
+        self._arp_stage_view = None
+        self._arp_enabled = False
+        self._arp_seen = False
+        self._arp_error = "no arp frame has run yet"
+        self._arp_frames = 0
+        self._arp_state = {}
+        self._arp_frame_notes = []
+        self._arp_convergence_target = 32
+        self._arp_frame_ms = 0.0
+        self._arp_encode_ms = 0.0
+        self._last_gpu_wait_ms = None
+
+    def convergence_frames_needed(self):
+        return 0
+
+    def _arp_changed_view(self):
+        return {}
+
+
+class ArpStageLaneTest(unittest.TestCase):
+    """``stats()["arp"]["stages"]``: the per stage measurements leave the renderer at all.
+
+    The gap was structural and not conceptual. ``_box_records`` counted the DFAO boxes,
+    ``ShadowStage`` measured its bias, ``AoStage.stats()`` and ``ShadowStage.stats()`` reported
+    both, ``_arp_pipeline_stats`` gathered them off the live objects -- and ``_arp_section``
+    forwarded only the ``pipeline`` block while the CLI forwarded nothing at all, so a caller of
+    ``stats`` got frame timings with no stage behind them. Contract 10's rule is that an
+    ineffective switch explains itself; here the explanation was unreachable rather than
+    unwritten.
+
+    Three claims, none of which needs a device:
+
+    1. A frame that ran answers in the stages' own key names, refusing the fields a reply
+       cannot carry instead of stringifying them into it.
+    2. Absent is stated as absent. No report is ``{"reported": False}`` -- the spelling
+       ``_arp_pipeline_stats`` already uses -- a registered stage that never encoded says it did
+       not run rather than quoting the zeros it was constructed with, and the note lane keeps
+       ``None`` until ARP has been asked to draw (10.71).
+    3. The lane is built once per frame report and copied after that, so a richer report costs
+       no walk per ``stats()`` call -- which is what lets the idle pump read it every tick.
+    """
+
+    def test_a_frame_report_answers_in_the_stages_own_key_names(self):
+        lane = _SeamReport(report={"pipeline": _frame_pipeline()})._arp_stage_lane()
+        self.assertTrue(lane["reported"], lane)
+        self.assertEqual(
+            ["dfao", "hiz", "shadow"], sorted(key for key in lane if key != "reported"),
+            "the lane is keyed by pass slot and nothing else: %s" % sorted(lane),
+        )
+        for key in _CENSUS_KEYS:
+            self.assertIn(key, lane["dfao"], lane["dfao"])
+        for key in _BIAS_KEYS:
+            self.assertIn(key, lane["shadow"], lane["shadow"])
+        self.assertIs(True, lane["dfao"]["reported"], lane["dfao"])
+        self.assertEqual(3, lane["shadow"]["encodes"], lane["shadow"])
+
+    def test_a_field_that_names_a_live_object_is_left_out_of_the_lane(self):
+        """Dropped by its key, not reduced to a repr nobody can assert on."""
+        raw = _frame_pipeline()["stages"]["shadow"]
+        lane = _SeamReport(report={"pipeline": _frame_pipeline()})._arp_stage_lane()
+        self.assertIn(_LIVE_FIELD[0], raw, "the fixture stopped quoting the field to refuse")
+        self.assertIn(_LIVE_FIELD[1], raw, raw)
+        self.assertNotIn(_LIVE_FIELD[0], lane["shadow"], lane["shadow"])
+        self.assertNotIn(_LIVE_FIELD[0], json.dumps(lane["shadow"]), lane["shadow"])
+        self.assertIn("mode", lane["shadow"], "a plain field went missing with it")
+
+    def test_the_lane_is_the_frames_own_json(self):
+        """Every value that survives into the lane has a form the transport carries."""
+        lane = _SeamReport(report={"pipeline": _frame_pipeline()})._arp_stage_lane()
+        self.assertEqual(lane, json.loads(json.dumps(lane, allow_nan=False)))
+
+    def test_a_registered_stage_that_never_encoded_says_it_did_not_run(self):
+        """Constructor zeros are not a measurement, so the fields go and the reason stays."""
+        lane = _SeamReport(report={"pipeline": _frame_pipeline()})._arp_stage_lane()
+        self.assertEqual(
+            {"reported": False, "encodes": 0, "reason": "the switch is off"}, lane["hiz"],
+            "a slot that encoded nothing was reported with the zeros it never measured: %s"
+            % (lane["hiz"],),
+        )
+        self.assertEqual([], sorted(k for k in lane["hiz"] if k.startswith("hiz_")), lane["hiz"])
+
+    def test_no_frame_report_leaves_the_lane_at_not_reported(self):
+        """``{"reported": False}`` is the shape ``_arp_pipeline_stats`` already answers with."""
+        seam = _SeamReport(report=None)
+        self.assertEqual({"reported": False}, seam._arp_stage_lane())
+        seam._arp_report = {"pipeline": {"reported": False}}
+        self.assertEqual({"reported": False}, seam._arp_stage_lane(),
+                         "a pipeline that refused to report was read as an empty table")
+        seam._arp_report = {"pipeline": {"passes": {}, "route": []}}
+        self.assertEqual({"reported": False}, seam._arp_stage_lane())
+
+    def test_the_lane_is_rebuilt_only_when_the_frame_report_is_replaced(self):
+        """One walk per ARP frame: ``stats()`` is read on every tick of the idle pump."""
+        seam = _SeamReport(report={"pipeline": _frame_pipeline()})
+        first = seam._arp_stage_lane()
+        self.assertIs(first, seam._arp_stage_lane(), "the lane was rebuilt between two reads")
+        self.assertIs(first, seam._arp_stage_lane())
+        seam._arp_report = {"pipeline": _frame_pipeline(ao_ran=False)}
+        second = seam._arp_stage_lane()
+        self.assertIsNot(first, second, "a new frame report was answered from the old lane")
+        self.assertIs(False, second["dfao"]["reported"], second["dfao"])
+        # Letting go of the branch releases the memo and with it the disposed frame's handles.
+        seam._arp_report = None
+        self.assertEqual({"reported": False}, seam._arp_stage_lane())
+        self.assertIsNone(seam._arp_stage_view, "the lane kept a disposed frame report alive")
+
+    def test_an_arp_off_session_owes_both_lanes_and_invents_nothing(self):
+        """``stages`` not reported and ``notes`` absent, in one block, from one state."""
+        section = _SeamReport()._arp_section()
+        self.assertEqual({"reported": False}, section["stages"], section)
+        self.assertIsNone(section["notes"], section)
+        self.assertFalse(section["active"], section)
+        self.assertEqual("no arp frame has run yet", section["reason"], section)
+        self.assertNotIn("pipeline", section, "a session that never drew has no route to report")
+        for key in ("asked", "active", "reason", "samples", "frames", "changed", "stages",
+                    "notes", "timing"):
+            self.assertIn(key, section, "the block lost a documented field: %s" % key)
+
+
+class ArpStatsReplyTest(_ArpCase):
+    """The ``stats`` reply carries the ARP block, the way it has always carried geometry.
+
+    ``renderer.stats()["geometry"]`` reaching ``metrics.geometry_*`` is the precedent: one hop
+    from a renderer's own report into a reply, with the session adding no measurement of its
+    own. The ARP lane needed that hop and did not have it, so ``s.run_line("stats")`` could not
+    show a box census, a bias size, or one note sentence to a caller that holds no renderer --
+    which is every caller of the wire protocol.
+    """
+
+    def setUp(self):
+        _ArpCase.setUp(self)
+        self.seam = _ArpReportSeam()
+        self.session.renderer = self.seam
+
+    def arp(self):
+        reply = self.run_line("stats")
+        self.assertTrue(reply["ok"], reply["error"])
+        self.assertIn("arp", reply, "the stats reply answers no arp block at all")
+        return _plain(reply["arp"])
+
+    def test_the_reply_carries_the_stages_and_the_sentences(self):
+        self.run_line("arp enable on")
+        self.seam.arp_notes = []
+        self.run_line("render 64 48")
+        block = self.arp()
+        self.assertTrue(block["stages"]["reported"], block["stages"])
+        for key in _CENSUS_KEYS:
+            self.assertIn(key, block["stages"]["dfao"], block["stages"]["dfao"])
+        for key in _BIAS_KEYS:
+            self.assertIn(key, block["stages"]["shadow"], block["stages"]["shadow"])
+        self.assertEqual([], block["notes"], "a frame with nothing to say was silenced")
+        self.assertEqual(self.seam.frame_count, block["frames"], block)
+        self.seam.arp_notes = None
+        self.assertIsNone(self.arp()["notes"], "an absent lane became an empty one")
+
+    def test_the_live_stage_reports_do_not_reach_the_reply(self):
+        """``pipeline.stages`` is the raw report; the reply carries the curated lane only."""
+        self.run_line("arp enable on")
+        self.run_line("render 64 48")
+        block = self.arp()
+        self.assertIn(_LIVE_FIELD[0], self.seam.arp_pipeline["stages"]["shadow"])
+        self.assertNotIn("stages", block["pipeline"], block["pipeline"])
+        for key in ("route", "produced", "passes", "targets", "notes", "extent"):
+            self.assertIn(key, block["pipeline"], block["pipeline"])
+        self.assertEqual(
+            3, block["pipeline"]["passes"]["dfao"]["encodes"], block["pipeline"])
+
+    def test_the_reply_line_survives_the_transport(self):
+        """The claim the forwarding rests on: one line, strict JSON, no exception, no loss."""
+        self.run_line("arp enable on")
+        self.run_line("render 64 48")
+        reply = self.run_line("stats")
+        line = protocol.envelope(True, "stats", reply, 1.0, "")
+        self.assertEqual(reply["arp"], json.loads(line)["data"]["arp"], line[:200])
+
+    def test_the_note_lane_of_the_reply_is_the_fidelity_lane_of_the_frame(self):
+        """One source, two doors: a caller of stats and a caller of notes cannot disagree."""
+        self.run_line("arp enable on")
+        self.run_line("render 64 48")
+        self.seam.arp_notes = [_NOTE]
+        frame = self.run_line("render 64 48")
+        self.assertEqual([_NOTE], frame["renderer_notes"]["arp"], frame["renderer_notes"])
+        self.assertEqual(frame["renderer_notes"]["arp"], self.arp()["notes"], self.arp())
+        self.assertIn("shadow.bias is", self.arp()["notes"][0], self.arp()["notes"])
+
+    def test_a_renderer_with_no_arp_lane_answers_not_reported(self):
+        """The stub's own ``stats()`` has no arp key, so the reply states the absence."""
+        session = controller_module.HeadlessController(stub_renderer=True)
+        self.addCleanup(session.dispose)
+        _run(session, "render 64 48")
+        block = _plain(_run(session, "stats")["arp"])
+        self.assertEqual({"stages": {"reported": False}, "notes": None}, block, block)
+
+    def test_the_absent_arms_answer_one_shape(self):
+        """No renderer, and a renderer with no seam, are the same answer to a reader.
+
+        Both are "nobody measured this stage", which 10.71 refuses to let a reply spell as a
+        zero, and both have to keep the two keys so a caller reads a null rather than a
+        ``KeyError`` that looks like a crash.
+        """
+        session = controller_module.HeadlessController()
+        self.addCleanup(session.dispose)
+        self.assertIsNone(session.renderer, "warm-up has to be asked for, not implied")
+        bare = _plain(_run(session, "stats")["arp"])
+        self.assertEqual(["notes", "stages"], sorted(bare), bare)
+        self.assertEqual({"reported": False}, bare["stages"], bare)
+        self.assertIsNone(bare["notes"], bare)
+
+    def test_the_flat_metrics_lanes_and_the_block_cannot_disagree(self):
+        """One fetch answers both doors, so the two readings of a frame are one reading."""
+        self.run_line("arp enable on")
+        self.run_line("render 64 48")
+        reply = self.run_line("stats")
+        block, metrics = reply["arp"], reply["metrics"]
+        self.assertEqual(metrics["arp_frames"], block["frames"], metrics)
+        self.assertEqual(metrics["arp_active"], block["active"], metrics)
+        self.assertEqual(metrics["arp_enabled"], block["enabled"], metrics)
+        self.assertEqual(metrics["arp_reason"], block["reason"], metrics)
+        self.assertEqual(metrics["arp_samples"], block["samples"], metrics)
+
+
+class _ArpReportSeam(_ArpSeam):
+    """The seam above with the two report doors ``ViewerRenderer`` answers on.
+
+    ``stats()`` returns the renderer's shape rather than the stub's four counters because a
+    forwarding is what is under test, and both ARP doors read one object: the fixture cannot
+    make the note lane disagree with the block, which is the property
+    :meth:`ArpStatsReplyTest.test_the_note_lane_of_the_reply_is_the_fidelity_lane_of_the_frame`
+    is about. Deliberately a new class rather than a wider ``_ArpSeam``: three cases above pin
+    that a seam with no ``arp`` key in its ``stats()`` answers the absent shape, and a seam that
+    answered would stop proving it.
+    """
+
+    def __init__(self, device=None, sample_format="rgba8unorm", width=64, height=64):
+        _ArpSeam.__init__(self, device, sample_format, width, height)
+        self.arp_pipeline = _frame_pipeline()
+        # The shadow entry as ``_arp_stage_lane`` would hand it over: the two fields a reply
+        # cannot carry are already gone, because this seam stands in for the renderer's lane and
+        # not for the stage object underneath it.
+        shadow = dict(self.arp_pipeline["stages"]["shadow"])
+        for refused in _LIVE_FIELD:
+            shadow.pop(refused, None)
+        self.arp_stages = {"reported": True,
+                           "dfao": dict(self.arp_pipeline["stages"]["dfao"]),
+                           "shadow": shadow,
+                           "hiz": {"reported": False, "encodes": 0,
+                                   "reason": "the switch is off"}}
+
+    def stats(self):
+        data = StubRenderer.stats(self)
+        data["geometry"] = {"uploads": 3, "hits": 11, "entries": 2, "stale": 0}
+        asked = bool(self.switches and self.switches[-1])
+        data["arp"] = {
+            "enabled": asked,
+            "asked": asked,
+            "active": bool(asked and self.frame_count),
+            "reason": "" if asked else "no arp frame has run yet",
+            "samples": 1,
+            "frames": int(self.frame_count),
+            "changed": {"enable": True} if asked else {},
+            "stages": ({"reported": False} if not asked else dict(self.arp_stages)),
+            "notes": self.arp_notes,
+            "pipeline": dict(self.arp_pipeline),
+            "timing": "cpu",
+        }
+        return data
 
 
 class ArpMissingTableTest(unittest.TestCase):
