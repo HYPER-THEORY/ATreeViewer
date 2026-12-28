@@ -1111,11 +1111,19 @@ class _CpuBuffer(_CpuStub):
 
 
 class _CpuRenderPass(object):
-    """The render pass: keeps the pipeline of every draw, in the order it was bound."""
+    """The render pass: keeps the pipeline of every draw, in the order it was bound.
 
-    def __init__(self, bound):
-        # type: (list) -> None
+    Two ledgers, because the draw loop is allowed to bind a pipeline once and draw several
+    rows with it. ``bound`` is appended on ``draw`` with whatever is in effect, so it stays
+    row aligned and a skipped ``set_pipeline`` cannot shorten it; ``binds`` is appended on
+    ``set_pipeline``, which is the count the memo exists to reduce.
+    """
+
+    def __init__(self, bound, binds=None):
+        # type: (list, object) -> None
         self.bound = bound
+        self.binds = binds
+        self.current = None
 
     def set_viewport(self, *args, **kwargs):
         # type: (*object, **object) -> None
@@ -1131,11 +1139,13 @@ class _CpuRenderPass(object):
 
     def set_pipeline(self, pipeline):
         # type: (object) -> None
-        self.bound.append(pipeline)
+        self.current = pipeline
+        if self.binds is not None:
+            self.binds.append(pipeline)
 
     def draw(self, *args, **kwargs):
         # type: (*object, **object) -> None
-        pass
+        self.bound.append(self.current)
 
     def end(self):
         # type: () -> None
@@ -1143,13 +1153,14 @@ class _CpuRenderPass(object):
 
 
 class _CpuEncoder(object):
-    def __init__(self, bound):
-        # type: (list) -> None
+    def __init__(self, bound, binds=None):
+        # type: (list, object) -> None
         self.bound = bound
+        self.binds = binds
 
     def begin_render_pass(self, **kwargs):
         # type: (**object) -> _CpuRenderPass
-        return _CpuRenderPass(self.bound)
+        return _CpuRenderPass(self.bound, self.binds)
 
 
 class _CullDevice(object):
@@ -1169,6 +1180,7 @@ class _CullDevice(object):
         # type: () -> None
         self.pipelines = []
         self.bound = []
+        self.binds = []
         self.queue = self
 
     def create_shader_module(self, **kwargs):
@@ -1204,7 +1216,7 @@ class _CullDevice(object):
 
     def create_command_encoder(self, **kwargs):
         # type: (**object) -> _CpuEncoder
-        return _CpuEncoder(self.bound)
+        return _CpuEncoder(self.bound, self.binds)
 
 
 class _CullDrawSet(object):
@@ -1282,7 +1294,13 @@ class ArpVisibilityCullTest(unittest.TestCase):
 
     def _variants(self):
         # type: () -> tuple
-        """(built pipelines, pipelines bound per record, stats, notes) for the four rows."""
+        """(built, pipeline in effect per record, pipelines actually bound, stats, notes).
+
+        The second list is row aligned on purpose: it says what each of the four rows drew
+        with, which is the cull question. The third says how many times the pass was told,
+        which is the memo question, and it is the shorter one by exactly the rows that
+        repeated the variant before them.
+        """
         device = _CullDevice()
         ctx = _cull_context(self.FLAGS)
         stage = raster_module.ArpVisibilityStage(device)
@@ -1290,7 +1308,8 @@ class ArpVisibilityCullTest(unittest.TestCase):
             stage.ensure(ctx)
             built = list(device.pipelines)
             stage.encode(device.create_command_encoder(label="arp-cpu"), ctx, ctx.targets)
-            return built, list(device.bound), stage.stats(), stage.notes()
+            return (built, list(device.bound), list(device.binds),
+                    stage.stats(), stage.notes())
         finally:
             stage.dispose()
 
@@ -1308,19 +1327,43 @@ class ArpVisibilityCullTest(unittest.TestCase):
         nothing -- a stage that latched itself down hands back an empty ``bound`` list and
         an empty comparison, which is a green test that proves nothing.
         """
-        built, bound, stats, notes = self._variants()
+        built, bound, binds, stats, notes = self._variants()
         self.assertEqual(notes, [], "the stage noted a failure: %s" % (notes,))
         self.assertTrue(stats["active"], stats)
-        self.assertEqual(len(bound), 4, "the draw loop bound %d of 4 rows" % len(bound))
+        self.assertEqual(len(bound), 4, "the draw loop drew %d of 4 rows" % len(bound))
         self.assertEqual(stats["draws"], 4, stats)
         self.assertEqual([p.descriptor["vertex"]["entry_point"] for p in bound],
                          ["vs_mesh", "vs_mesh", "vs_voxel", "vs_voxel"],
                          "the row kind does not select the entry point")
 
+    def test_a_repeated_variant_is_not_rebound(self):
+        """``set_pipeline`` is a state write, so a row may inherit the row before it.
+
+        The pass was told 292 times per frame at 7192dcf for 292 rows, one per draw, and the
+        only thing each of those calls could do was name a pipeline the pass already had: all
+        four variants share the one pipeline layout, so a rebind unsets no bind group, moves
+        no viewport and changes no texel. The memo keeps the row-aligned truth (``bound`` is
+        still four entries, and every row still draws with the variant its flags select) and
+        drops the redundant tells -- here one, because the two voxel rows are one pipeline.
+        ``stats()["pipeline_binds"]`` is the stage's own count of the same thing, and it has
+        to agree with what the device saw or the counter is decoration.
+        """
+        built, bound, binds, stats, notes = self._variants()
+        self.assertEqual(len(bound), 4, "the guard lost a row: %d draws" % len(bound))
+        self.assertEqual(len(binds), 3,
+                         "4 rows over 3 variants bound %d pipelines: the guard does not hold"
+                         % len(binds))
+        self.assertEqual([id(p) for p in binds], [id(bound[0]), id(bound[1]), id(bound[2])],
+                         "the binds that survived are not the first of each run")
+        self.assertIs(bound[2], bound[3], "the two voxel rows drew with different pipelines")
+        self.assertEqual(len(binds), stats.get("pipeline_binds"),
+                         "the stage counted %r against %d real binds" % (
+                             stats.get("pipeline_binds"), len(binds)))
+
     def test_a_voxel_row_culls_backfaces_even_when_the_material_is_two_sided(self):
         # type: () -> None
         """The defect: ``two_sided`` was taken as the answer for a box as well as a sheet."""
-        built, bound, stats, notes = self._variants()
+        built, bound, binds, stats, notes = self._variants()
         culled = [p.descriptor["primitive"]["cull_mode"] for p in bound]
         for (voxel, two_sided), mode in zip(self.FLAGS, culled):
             want = wgpu.CullMode.back if voxel else (
@@ -1338,7 +1381,7 @@ class ArpVisibilityCullTest(unittest.TestCase):
         future change to either side has to move both, which is the whole reason the voxel
         arm of ARP drifted away from the forward path in the first place.
         """
-        built, bound, stats, notes = self._variants()
+        built, bound, binds, stats, notes = self._variants()
         rule = _ShippedCullRule()
         for (voxel, two_sided), pipeline in zip(self.FLAGS, bound):
             want = rule._cull_mode("voxel" if voxel else "mesh", two_sided)
@@ -1363,7 +1406,7 @@ class ArpVisibilityCullTest(unittest.TestCase):
         ``ARP_FLAG_TWO_SIDED``, and the old code bound one single sided mesh pipeline for all
         of both.
         """
-        built, bound, stats, notes = self._variants()
+        built, bound, binds, stats, notes = self._variants()
         for record in _cull_context(self.FLAGS).draws.records:
             self.assertFalse(hasattr(record, "voxel"),
                              "the stand-in grew an attribute the real record lacks")
@@ -1392,7 +1435,7 @@ class ArpVisibilityCullTest(unittest.TestCase):
         variant the encode path could not have asked for, and one it asks for and did not
         build would raise ``KeyError`` inside ``_encode`` and take the ARP frame down.
         """
-        built, bound, stats, notes = self._variants()
+        built, bound, binds, stats, notes = self._variants()
         distinct = set(id(p) for p in bound)
         self.assertEqual(len(built), len(distinct),
                          "%d variants built, %d of them ever bound" % (len(built), len(distinct)))
