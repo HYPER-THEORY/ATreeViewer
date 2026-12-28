@@ -458,6 +458,13 @@ class AoStage:
         self._census: Dict[str, int] = {}
         self._timings: Dict[str, float] = {}
         self._frames = 0
+        # The reset ledger. ``_notes`` is rebuilt by ``ensure`` every frame, so the one
+        # report that can still say "this stage was asked to drop its field, and why" after
+        # the fact is a counter, and under the two-action split of
+        # ``pipeline._sync_state`` it is the only way to see that a camera-only frame did
+        # NOT ask.
+        self._resets = 0
+        self._last_reset = ""
         self._failed_once: set = set()
 
     # -- state reads ---------------------------------------------------------
@@ -1136,6 +1143,10 @@ class AoStage:
         out: Dict[str, Any] = {
             "timing": "cpu",
             "frames": self._frames,
+            # The reset ledger, and the reason the last one was asked for. A stage that
+            # served a camera-only frame with no reset has to be able to prove it.
+            "resets": int(self._resets),
+            "last_reset": str(self._last_reset),
             "dfao_rebuilds": self._dfao_rebuilds,
             # DFAO frames the lane encoded, of which how many refilled the volume and how
             # many were answered out of it. ``dfao_builds == dfao_frames`` is the shape
@@ -1156,8 +1167,26 @@ class AoStage:
         """Forget reusable state; the DFAO field rebuilds on the next frame.
 
         The picture never changes (the rebuilt field is a rebuild of the same
-        data), only ``dfao_rebuilds`` in ``stats()`` moves. ``reason`` is kept
-        for the caller's bookkeeping; nothing here needs it to act.
+        data), only ``dfao_builds``/``dfao_build_skips`` in ``stats()`` moves.
+
+        ``reason`` reaches ``stats()["last_reset"]`` rather than a note: the audit this
+        stage got for the history/cache split was "what survives a frame that only moved the
+        camera", and the honest answer is that this stage is never asked on such a frame at
+        all -- so it has to be able to say what it *was* asked, and when. Nothing here acts
+        on the name, which is the correct outcome: every product this stage keeps is keyed on
+        content, so there is no reason that should make it drop more than another.
+
+        What ``reset`` deliberately does not drop is ``_targets`` and ``_size``, and that is
+        the part of the audit worth writing down. Those three textures are the AO lanes'
+        *outputs*: ``cs_gtao``, ``cs_contact`` and ``cs_dfao_sample`` overwrite them in full
+        on the frame that runs them, no lane is ever sampled before the pass that writes it
+        has encoded, and their only staleness axis is the extent, which ``ensure`` rechecks
+        against ``_frame_size`` and answers with :meth:`_drop_size_resources`. So keeping
+        them across a reset -- and across a camera-only frame, which is no longer a reset --
+        cannot serve a stale texel. The claim that *does* have to die on a reset is the
+        field's, and it does: :meth:`_forget_build` retires the rebuild key together with the
+        volume and the input tuple the build gate names, because that gate is a claim about
+        one texture and can only outlive it as long as it does.
 
         The box ceiling note is re-armed here and not in encode(): a reset is
         the point where the draw set can have changed enough that the next
@@ -1167,6 +1196,8 @@ class AoStage:
         self._failed_once = set()
         self._ceiling_notes = []
         self._census = {}
+        self._resets += 1
+        self._last_reset = single_line_ascii(reason) or "reset"
 
     def dispose(self) -> None:
         self._drop_size_resources()

@@ -28,7 +28,21 @@ write one texture through two bindings, so the colour chain alternates between `
 is what tells it: the tuple of slots that encoded, in order, up to and excluding the stage
 being asked. A stage never has to guess whether the pass before it ran.
 
-Three rules hold that rule:
+Four rules hold that rule:
+
+*An invalidation is two actions, not one.* SPEC 5.2 asks a frame to stop reading a history
+that no longer describes it, and a stage to stop serving a product that no longer describes
+the scene. They are different claims and they have different causes, so ``_sync_state``
+classifies every reason it finds into one of the two and acts on each separately (the table
+is :data:`RESET_ACTIONS`). A camera push is the case the split exists for: it moves
+``scene_revision`` because the camera owns the first 36 lanes of the frame uniform, and an
+orbit genuinely invalidates the accumulated image -- the texels are in different places --
+while it invalidates no shadow map painted in the light basis and no bind group whose only
+content is a buffer id. Dropping those for a camera move was a cost the reason string did
+not earn. Both actions are counted, so a frame that cleared the history while keeping its
+caches reads differently from one that dropped everything, in ``stats()["arp"]`` and in the
+stage notes: contract 10.3's "an ineffective switch must explain why" cuts both ways, and a
+reset that was never needed owes an explanation too.
 
 *Every switch removes a pass from the frame.* A disabled effect is not encoded, so nothing
 it writes is read, and the downstream chain runs the shorter multiply sequence rather than
@@ -69,17 +83,62 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import params as arp_params
-from .context import VIEW_CACHE_LIMIT, ArpFrameContext, ArpTargetPool
+from .context import (VIEW_CACHE_LIMIT, ArpFrameContext, ArpTargetPool,
+                     cache_revision_of)
 
 __all__ = [
     "ARP_CONVERGENCE_FRAMES",
     "PASS_SLOTS",
     "CORE_SLOTS",
+    "RESET_ACTIONS",
+    "reset_drops_caches",
     "AdvRenderPipeline",
     "ArpPipeline",
     "ArpPipelineError",
     "stage_names",
 ]
+
+#: What each invalidation reason of ``_sync_state`` is allowed to throw away: ``True`` drops
+#: the caches a stage keeps across frames -- a painted shadow map, a built bind group, a
+#: filled DFAO volume -- and ``False`` clears only the temporal history.
+#:
+#: The classification is by *what the product reads*, not by how the reason is named:
+#:
+#: * ``"camera revision"`` -- the only one that does not drop a cache. The view, the
+#:   projection and the eye moved. Nothing a stage keeps across a frame is a function of
+#:   where the viewer stands: a shadow map is painted along the light axis from the caster
+#:   set, a bind group names buffers and views whose identity a camera write does not
+#:   change, and a DFAO volume is a function of the box table, the field edge and the scene
+#:   radius. What an orbit does invalidate is the *image* the accumulation holds, because
+#:   its texels move with the view -- so the history goes, and the products stay.
+#: * ``"content revision"`` and ``"scene revision"`` -- the frame uniform's non-camera lanes
+#:   (light, channel, sRGB, mip, alpha clip, colour mode) or the drawn streams keyed on
+#:   them moved, and every stage product reads at least one of those.
+#: * ``"parameter change"`` -- the merged switch table is the recipe for the products
+#:   themselves: ``shadow.resolution`` and ``shadow.mode`` size and repaint a map,
+#:   ``dfao.resolution`` is the volume, ``ground.enable`` moves the shadow fit. A key change
+#:   cannot be traced to one stage, so no stage may keep anything.
+#: * ``"resize"`` -- an extent is a texture, and a texture is inside every bind group and
+#:   every attachment a stage holds.
+#: * ``"caller request"`` -- ``ctx.reset_history`` exists for the changes the counters
+#:   cannot see (an asset swap, a representation change), and a caller that sees more than
+#:   the counters gets the wider action, not the narrower one.
+#:
+#: A reason missing from this table drops caches. An unclassified invalidation has to fail
+#: on the side of a correct picture rather than of a fast one.
+RESET_ACTIONS = {
+    "camera revision": False,
+    "content revision": True,
+    "scene revision": True,
+    "parameter change": True,
+    "resize": True,
+    "caller request": True,
+}
+
+
+def reset_drops_caches(reason: str) -> bool:
+    """One reason's action, defaulting to the wider one for an unlisted name."""
+    return bool(RESET_ACTIONS.get(str(reason), True))
 
 #: Frames a converged TAA image needs, SPEC 7.1. Lives here rather than in ``params``
 #: because it is a property of the accumulation schedule, not a user-facing knob: the panel
@@ -234,6 +293,14 @@ class AdvRenderPipeline:
         self._soft: List[str] = []
         self._notes: List[str] = []
         self._resets: Dict[str, int] = {}
+        # The two actions of SPEC 5.2, counted apart so a reader can tell a frame that
+        # cleared the temporal history from one that also dropped the caches. Every frame
+        # that appears in ``_cache_drops`` also appears in ``_history_clears``; the reverse
+        # is the whole point of the split.
+        self._history_clears = 0
+        self._cache_drops = 0
+        self._last_reset = ""
+        self._last_cache_reset = ""
         self._frames = 0
         self._history_frames = 0
         self._history_valid = False
@@ -245,6 +312,7 @@ class AdvRenderPipeline:
         self._last_state: Dict[str, Any] = {}
         self._last_scene_revision = -1
         self._last_camera_revision = -1
+        self._last_cache_revision = -1
         self._last_frame_index = -1
         self._state_key: Tuple[Any, ...] = ()
         self.set_stages(stages or {})
@@ -509,23 +577,56 @@ class AdvRenderPipeline:
     # -- history ----------------------------------------------------------
 
     def _sync_state(self, ctx: ArpFrameContext) -> None:
-        """Apply SPEC 5.2's history rules: size change, switch change, camera jump.
+        """Apply SPEC 5.2's invalidation rules, as the two actions they actually are.
 
-        Clearing is a flag plus a ``reset`` call on every stage that keeps reusable state:
-        the shadow map's "painted for this signature", the DFAO field, the accumulation
-        count. A stage's ``reset`` is the only way the pipeline can ask for that without
-        knowing what is cached, and the reason string is what the stage records in its own
-        ``stats`` so the two reports can be reconciled.
+        One pass collects every reason this frame is invalid, and then *two* things happen,
+        independently:
+
+        *the history clears* -- the accumulation counters go to zero and the target pool is
+        told to make its history pair unreadable. Any reason at all earns this, because the
+        accumulated image is a function of the view, the parameters and the extent together.
+
+        *the caches drop* -- ``reset`` on every stage that keeps a product across frames.
+        Only the reasons in :data:`RESET_ACTIONS` marked ``True`` earn this. A camera push
+        is the reason that does not: an orbit moves ``scene_revision`` (the camera is 36 of
+        the frame uniform's lanes) and moves no shadow map, no bind group and no DFAO
+        volume, so the frame that used to lump the two together was paying a full repaint of
+        products the camera provably cannot invalidate.
+
+        A stage's ``reset`` is still the only way the pipeline can ask for a product to be
+        dropped without knowing what is cached, and the reason string is what the stage
+        records in its own ``stats``/``notes`` so the two reports reconcile. The string a
+        stage now receives names only the cache-dropping reasons, so a stage note reading
+        "shadow map cache dropped: resize" cannot be a frame that merely orbited -- and a
+        frame that orbited leaves no such note, which is the honest record of a cache that
+        survived. ``stats()["arp"]`` counts the two actions apart
+        (``history_clears``/``cache_drops``) and reports the last frame's strings.
         """
         reasons: List[str] = []
         first = self._frames == 0
         key = _state_key(ctx.state or {})
+        content = cache_revision_of(ctx)
+        # Whether the caller reports a content counter at all. ``-1`` is the pre-split shape:
+        # ``content`` resolved to ``scene_revision`` above, so a scene move cannot be
+        # attributed to the camera and every revision reason keeps dropping caches.
+        reported = int(getattr(ctx, "content_revision", -1)) >= 0
+        camera_moved = False
         if not first:
             if key != self._state_key:
                 reasons.append("parameter change")
-            if ctx.scene_revision != self._last_scene_revision:
+            scene_moved = ctx.scene_revision != self._last_scene_revision
+            camera_moved = ctx.camera_revision != self._last_camera_revision
+            content_moved = content != self._last_cache_revision
+            if reported and content_moved:
+                reasons.append("content revision")
+            if scene_moved and not (reported and camera_moved and not content_moved):
+                # A camera push moves the whole-block counter on its way to the lanes the
+                # caches cannot read. Once the content counter says "outside the camera,
+                # nothing moved", naming the scene move as well would claim a cache drop the
+                # counters do not support. A scene move the camera does not explain is still
+                # a scene move, and it drops.
                 reasons.append("scene revision")
-            if ctx.camera_revision != self._last_camera_revision:
+            if camera_moved:
                 reasons.append("camera revision")
             if self._pool is not None:
                 targets = self._pool.live_targets()
@@ -540,16 +641,26 @@ class AdvRenderPipeline:
             reasons.append("caller request")
         for reason in reasons:
             self._resets[reason] = self._resets.get(reason, 0) + 1
+        # ``"+".join`` of each half, and the halves are what make the two strings tell a
+        # history-only frame from a full drop apart: "camera revision" alone can only mean
+        # the first, and any cache-dropping name in a string means the second ran.
+        caches = [name for name in reasons if reset_drops_caches(name)]
+        self._last_reset = "+".join(reasons)
+        self._last_cache_reset = "+".join(caches)
         if reasons:
+            self._history_clears += 1
             self._history_frames = 0
             self._history_valid = False
             if self._pool is not None:
                 self._pool.invalidate_history("+".join(reasons))
-            self._call_all("reset", "+".join(reasons))
+        if caches:
+            self._cache_drops += 1
+            self._call_all("reset", "+".join(caches))
         self._state_key = key
         self._last_state = dict(ctx.state or {})
         self._last_scene_revision = int(ctx.scene_revision)
         self._last_camera_revision = int(ctx.camera_revision)
+        self._last_cache_revision = content
         self._last_frame_index = int(ctx.frame_index)
 
     def _advance_history(self, ctx: ArpFrameContext, encoded: Sequence[str]) -> None:
@@ -629,7 +740,14 @@ class AdvRenderPipeline:
         if (width, height) == (self._width, self._height):
             return
         self._width, self._height = width, height
+        # An extent is a texture and a texture is inside every bind group a stage holds, so
+        # a resize is the wider of the two actions: history *and* caches. Both counters move
+        # for exactly that reason -- see ``_sync_state``.
         self._resets["resize"] = self._resets.get("resize", 0) + 1
+        self._history_clears += 1
+        self._cache_drops += 1
+        self._last_reset = "resize"
+        self._last_cache_reset = "resize"
         self._history_frames = 0
         self._history_valid = False
         if self._pool is not None:
@@ -752,6 +870,17 @@ class AdvRenderPipeline:
             "history_valid": bool(self._history_valid),
             "extent": [int(self._width), int(self._height)],
             "resets": dict(self._resets),
+            # SPEC 5.2's two actions, counted apart. ``_resets`` says *why* a frame
+            # invalidated; these two say *how much* it threw away, which is the question a
+            # reader of an orbit has to be able to ask. A frame is in ``cache_drops`` only
+            # if it also cleared the history, never the other way round.
+            "history_clears": int(self._history_clears),
+            "cache_drops": int(self._cache_drops),
+            # The last frame's own strings: every reason it saw, and the subset of them that
+            # dropped caches. An empty ``caches`` beside a non-empty ``reasons`` is the split
+            # doing its work, and the only way to see it after the fact.
+            "last_reset": {"reasons": str(self._last_reset),
+                           "caches": str(self._last_cache_reset)},
             "notes": self.notes(),
         }
         if self._pool is not None:
@@ -785,6 +914,10 @@ class AdvRenderPipeline:
         self._require_live()
         reason = str(reason) or "manual"
         self._resets[reason] = self._resets.get(reason, 0) + 1
+        self._history_clears += 1
+        self._cache_drops += 1
+        self._last_reset = reason
+        self._last_cache_reset = reason
         self._history_frames = 0
         self._history_valid = False
         if self._pool is not None:

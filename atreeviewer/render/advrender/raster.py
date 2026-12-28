@@ -64,6 +64,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import wgpu
 
 from ..geometry import FRAME_UNIFORM_SIZE, MATERIAL_SIZE
+from .context import cache_revision_of
 from .params import ARPPARAMS_SIZE, GROUND_PLANE_ID, default as arp_default
 
 __all__ = [
@@ -359,6 +360,16 @@ class _RasterStage:
         Pipelines and layouts survive: they depend on the device and the shader text, not
         on the scene, and rebuilding them is the expensive half. ``reason`` is kept in the
         stats so a frame trace can say why the caches emptied.
+
+        Under the split this is a cache-dropping action, and the audit question is whether
+        anything here outlives a frame that only moved the camera. It does not, and the
+        reason is that a bind group holds no camera value: every product of this stage is
+        either a per-frame write (the visibility raster, the shading pass, the ground plane's
+        scratch row -- re-issued from ``ctx.camera`` at ``encode`` time whatever the cache
+        says) or a binding of objects that only a content change replaces. ``_drop_set``
+        therefore has nothing that a camera-only frame needs it for, which is exactly why the
+        pipeline stopped calling it, and ``resets`` in ``stats()`` is the counter that says
+        how often it did.
         """
         self._drop_set()
         self._dead = False
@@ -486,11 +497,23 @@ class _RasterStage:
         A released buffer keeps its id, which is why ``reset`` exists for the cases the id
         cannot see -- and dev2's own ``_buffer_unusable`` gate keeps dead buffers out of
         the draw set in the first place (SPEC 6.5).
+
+        The revision member is ``cache_revision_of(ctx)`` rather than ``scene_revision``. A
+        bind group is a list of *objects*, and a camera push changes no object: the frame's
+        matrices reach the shader through a uniform buffer this stage owns and rewrites in
+        place (``_write(self._camera_buffer, ...)``), so the binding outlives the value and
+        rebuilding it for an orbit was a device allocation bought with a byte the pass reads
+        out of a buffer anyway. The objects that *can* move a binding -- the draw set's
+        buffers, and the merged streams that come with them -- all follow the content
+        counter, which is why the guard stays in the key instead of being dropped from it.
+        The views this stage binds from ``ArpTargets`` are keyed by their own identity in
+        :meth:`ArpShadeStage._sync_input_group`, so nothing here is relying on the revision
+        to notice a rebuilt attachment.
         """
         return tuple(
             [id(getattr(draws, name, None)) for name in
              ("table_buffer", "params_buffer", "index_buffer", "vertex_buffer")]
-            + [len(self._records(draws)), getattr(ctx, "scene_revision", None),
+            + [len(self._records(draws)), cache_revision_of(ctx),
                getattr(ctx, "frame_index", None) is not None]
             + list(extra)
         )

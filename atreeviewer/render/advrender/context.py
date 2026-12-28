@@ -64,6 +64,7 @@ __all__ = [
     "ArpFrameContext",
     "ArpTargetPool",
     "ArpContextError",
+    "cache_revision_of",
     "hiz_mip_count",
     "screen_textures_for",
     "shadow_textures_for",
@@ -109,6 +110,29 @@ _USAGE_FIELD = int(wgpu.TextureUsage.TEXTURE_BINDING) | int(wgpu.TextureUsage.CO
 
 class ArpContextError(RuntimeError):
     """An ARP context or target pool was used outside the window in which it is valid."""
+
+
+def cache_revision_of(ctx: Any) -> int:
+    """The revision a cache that outlives one frame may be keyed on.
+
+    A stage's reusable product -- a shadow map, a bind group, a DFAO volume -- is a
+    function of what it *reads*, and the camera is not among those inputs for a map painted
+    in the light basis or a group that names buffers and views. ``scene_revision`` cannot
+    answer that question because the camera shares the frame uniform block it is derived
+    from; ``content_revision`` is the same block with the camera's lanes cut out, and it is
+    what this function hands back.
+
+    ``-1`` -- the field's default -- means the caller reports no content counter at all, and
+    the answer falls back to ``scene_revision``. That direction matters: a hand-made or
+    pre-split context then keys a cache on every change it can see, exactly as it did before
+    the two counters existed, rather than loosening a cache nobody audited. A caller that
+    DOES report the field and leaves it unchanged is making a positive claim -- nothing
+    outside the camera lanes moved -- and the cache is allowed to act on it.
+    """
+    value = int(getattr(ctx, "content_revision", -1))
+    if value < 0:
+        return int(getattr(ctx, "scene_revision", 0) or 0)
+    return value
 
 
 def hiz_mip_count(width: int, height: int) -> int:
@@ -295,6 +319,14 @@ class ArpFrameContext:
         A caller's request to drop the history for this frame, whatever the revision
         counters say. Used for the cases only the caller can see: an asset swap, a
         representation change, a camera the utility layer reports as a jump.
+    ``content_revision``
+        The third of the three revision counters, and the only one a cross-frame *cache*
+        may gate on. ``scene_revision`` moves when any byte of the renderer's frame uniform
+        moves, and the camera owns the first 36 lanes of that block, so an orbit moves it;
+        this one moves when a byte outside them does. ``-1`` means the caller reports no
+        separate counter, which is the pre-split shape and resolves to ``scene_revision``
+        through :func:`cache_revision_of`. See ``pipeline._sync_state`` for what each
+        counter is allowed to throw away.
     ``targets``
         Filled by the pipeline during ``render``; a stage reads its textures off it.
     """
@@ -312,6 +344,9 @@ class ArpFrameContext:
     height: int = 0
     scene_revision: int = 0
     camera_revision: int = 0
+    #: ``renderer._content_revision``: the frame uniform with the camera's 36 lanes cut out
+    #: of the signature. ``-1`` = not reported, so a cache falls back to ``scene_revision``.
+    content_revision: int = -1
     frame_index: int = 0
     jitter: Tuple[float, float] = (0.0, 0.0)
     scene_aabb: Tuple[Any, Any] = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))

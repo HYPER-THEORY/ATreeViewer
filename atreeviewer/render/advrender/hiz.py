@@ -762,6 +762,18 @@ class HizStage:
         build would otherwise march through the previous asset's depths and get a confident
         wrong answer. The levels are cleared coarse first so a reader that peeks between submits
         sees a chain that is empty above it rather than one that is half new.
+
+        The camera audit, since this is the one stage whose product IS the view: a pyramid is
+        a reduction of the depth buffer of the frame that wrote it, so it can never be reused
+        across a view change -- and it does not have to be *told* so. :meth:`encode` keys
+        ``_built_for`` on ``camera_revision`` (and ``frame_index``, and the depth view's
+        identity) beside the extent, so the frame after an orbit misses the cache on its own
+        and rebuilds. That is why this stage surviving a camera-only frame -- which is what
+        the two-action split of ``pipeline._sync_state`` does to it, by not calling ``reset``
+        at all -- serves nothing stale: the answer it holds is already the answer for a
+        revision that no frame carries. What ``reset`` is for, and still the only reason it
+        runs, is the case the key cannot see: depths from a scene that is gone, which no
+        ``camera_revision`` will ever distinguish from depths of this one.
         """
         if self._levels <= 0:
             self._built_for = None
