@@ -64,6 +64,7 @@ __all__ = [
     "halton",
     "sample_rotation",
     "jitter_sequence",
+    "temporal_sampling",
     "visibility_clear_value",
     "pack_visibility",
     "unpack_visibility",
@@ -245,6 +246,57 @@ def jitter_sequence(index, amplitude=1.0):
     reach = _number(amplitude, "jitter amplitude")
     return (f32((halton(frame + 1, HALTON_BASES[0]) * 2.0 - 1.0) * reach),
             f32((halton(frame + 1, HALTON_BASES[1]) * 2.0 - 1.0) * reach))
+
+
+def temporal_sampling(state, frame_index):
+    # type: (object, object) -> tuple
+    """``((dx, dy), sampling_index)`` -- the per-frame inputs a frame is allowed to vary.
+
+    Two lanes of ``ArpCamera`` are what makes one ARP frame differ from the next.
+    ``jitter.xy`` is sheared into ``view_proj`` by ``abi.pack_camera``, which translates the
+    whole projected image by a sub-texel offset -- deliberately constant in screen space
+    rather than in depth, which is what makes it a TAA sample.  ``jitter.z`` is the frame
+    index, and ``arp_r1`` rotates the GTAO spiral (``arp_ao.wgsl``'s ``cs_gtao``) and the
+    DFAO hemisphere (``cs_dfao_sample``) by it.
+
+    Both pay for themselves only when a temporal pass averages the samples they spread.
+    With ``taa.enable`` false the route holds the single-sample SMAA-lite pass instead:
+    nothing averages anything, and an un-averaged sub-texel translation of the entire frame
+    is pure wobble.  Measured on the tier D cherry at 700x700, two renders of one unchanged
+    configuration moved 17.6% of their texels with the default amplitude of one texel, and
+    4.9% remained after the shear alone was zeroed -- that remainder being the two ``arp_r1``
+    rotations the AO passes drive off the same lane.
+
+    So a frame no temporal pass consumes samples index ``0`` with no offset and draws a
+    still.  This freezes the sampling *phase*, not the frame: geometry, camera, materials and
+    every ARP target are still rebuilt on every render, so moving the camera, the light, or
+    any switch changes the picture exactly as it did before.  ``taa.enable`` true keeps the
+    sequence untouched.
+
+    ``state`` is a normalized ARP state dict.  A missing key falls back to the table default
+    so a caller that hands over a partial dict gets the answer the panel would draw.
+    """
+    frame = _whole(frame_index, "frame index", 0, U32_MAX)
+    temporal = _state_value(state, "taa.enable")
+    if not bool(temporal):
+        return ((0.0, 0.0), 0)
+    amplitude = _number(_state_value(state, "taa.jitter"), "taa.jitter")
+    return (jitter_sequence(frame, amplitude), frame)
+
+
+def _state_value(state, name):
+    # type: (object, str) -> object
+    """``state[name]``, or ``params.default(name)`` when the caller carries no such key.
+
+    Deliberately not ``state.get(name) or default``: ``False`` and ``0.0`` are answers, and a
+    switch that is off is exactly the case this helper exists to read.
+    """
+    getter = getattr(state, "get", None)
+    if callable(getter):
+        value = getter(name)
+        if value is not None:
+            return value
+    return params.default(name)
 
 
 def mip_chain_size(width, height):

@@ -606,6 +606,10 @@ class AdvRenderPipeline:
             "cpu_ms_total": round(float(self._cpu_ms_total), 4),
             "convergence_frames": int(self._convergence_frames),
             "convergence_frames_needed": int(self.convergence_frames_needed()),
+            # Whether a temporal pass is in this frame's route at all. Without it a reader
+            # cannot tell "the countdown reached zero" from "nothing was ever counting", and
+            # the two look identical in the two keys above.
+            "accumulating": bool(self._accumulating),
             "history_frames": int(self._history_frames),
             "history_valid": bool(self._history_valid),
             "extent": [int(self._width), int(self._height)],
