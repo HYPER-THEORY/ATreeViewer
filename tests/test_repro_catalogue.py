@@ -361,7 +361,7 @@ class CatalogueRunTest(unittest.TestCase):
 
     def test_gpu_time_stays_null_while_the_cpu_number_is_measured(self):
         for arm, row in self.rows.items():
-            self.assertIsNone(row["gpu_ms"], "%s reports a GPU time this repository cannot take"
+            self.assertIsNone(row["gpu_ms"], "%s reports a GPU time this tool never measures"
                                              % arm)
             self.assertEqual(row["gpu_ms_note"], self.tool.GPU_MS_NOTE)
             self.assertIsInstance(row["ms"], (int, float),

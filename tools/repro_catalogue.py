@@ -52,11 +52,11 @@ Timing
 ``ms`` is the CPU wall clock of the ``render`` verb -- encode, submit, pixel download and frame
 statistics -- exactly as the rescued catalogue used it, and ``ms_kind`` says so in the file.
 ``gpu_ms`` is ``null`` in every arm, on purpose: ``ViewerRenderer.render()`` returns CPU
-milliseconds ("``Draw the current scene and return CPU milliseconds``"), wgpu-py has no timestamp
-query wrapper in this repository, and CONTRACT.md states that the ``gpu_ms`` lane of a CLI reply
-carries that same CPU number because there is no GPU-side timing path.  Copying it into a field
-named ``gpu_ms`` would be the same category of error as calling a black frame fully covered, so
-the lane is left blank and :data:`GPU_MS_NOTE` says who has to fill it.
+milliseconds ("``Draw the current scene and return CPU milliseconds``"), and this repository does
+have device-side lanes -- ``render/gpu_time.py``'s ``CompletionSentinel`` on the shipped frame and
+``timestamp_probe`` on a dedicated one -- which ``2e06f70`` published as ``gpu_wait_ms`` while it
+retired the ``gpu_ms`` key from every reply.  Copying ``cpu_ms`` into a field named ``gpu_ms``
+would repeat that retired mistake, so the lane stays blank and :data:`GPU_MS_NOTE` says why.
 
 Usage
 -----
@@ -116,9 +116,9 @@ PNG_READ_NOTE = (
 )
 #: The honest label for the blank GPU lane.  See the Timing section of the module docstring.
 GPU_MS_NOTE = (
-    "no GPU-side timer in this repository: ViewerRenderer.render() returns CPU encode+submit "
-    "milliseconds and the CLI gpu_ms lane carries that number, so this field stays null instead "
-    "of restating it as GPU time"
+    "no GPU number measured by this tool: ViewerRenderer.render() returns CPU encode+submit "
+    "milliseconds, the CLI reports that as cpu_ms and keeps the device's completion wait in a "
+    "separate gpu_wait_ms lane, so this field stays null rather than restating a CPU number"
 )
 #: ``ms`` is kept as the rescued key so the two catalogues line up, but a bare ``ms`` in a
 #: report is exactly how a CPU number came to be read as a GPU one.
@@ -963,7 +963,7 @@ def main(argv=None):
     print("png_read: %d of %d arms opened by eye -- %s"
           % (catalogue["reading"]["png_read"], catalogue["reading"]["arms"],
              catalogue["reading"]["note"]))
-    print("gpu_ms: null in every arm (%s)" % "no GPU-side timing path in this repository")
+    print("gpu_ms: null in every arm (%s)" % "this tool measures the CPU frame clock only")
     if code == EXIT_OK:
         print("repro_catalogue: catalogue completed; the picture verdict is not this exit code")
     return code

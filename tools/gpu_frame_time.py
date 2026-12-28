@@ -4,9 +4,9 @@ Why this tool exists
 --------------------
 The owner demands a hard ceiling: drawing the whole shipped tier D tree must cost
 strictly under 5 ms of *GPU execution time* per frame. ``ViewerRenderer.render()``
-cannot answer that question -- it returns CPU wall milliseconds, and the product
-says so out loud (``atreeviewer/render/renderer.py`` "Timing": "both are CPU side
-because wgpu-py has no timestamp query wrapper here").
+cannot answer that question -- it returns CPU wall milliseconds, and the product says so in
+``atreeviewer/render/renderer.py`` (Timing), which no longer carries the sentence this section
+used to quote from it: "both are CPU side because wgpu-py has no timestamp query wrapper here".
 
 That claim is false on the installed stack, and this tool is the proof. wgpu-py
 0.33.0 on the wgpu-native backend exposes the whole timestamp path:
@@ -448,10 +448,10 @@ def frame_encoder_for(arp: Any) -> str:
 
     Both labels name a whole frame, so neither is a slice and neither is a wish:
     ``renderer._render`` hands an ARP frame to ``_render_arp`` and RETURNES from the top of
-    that branch (``renderer.py:4080``) before the line that would create ``atree-frame``
-    (``renderer.py:4086``), and ``_render_arp`` records every pass of its frame in the one
-    encoder it opens (``renderer.py:3675``) and the one submission it makes
-    (``renderer.py:3744``). The label therefore follows the pipeline, not the appetite of the
+    that branch (``renderer.py:4114``) before the line that would create ``atree-frame``
+    (``renderer.py:4120``), and ``_render_arp`` records every pass of its frame in the one
+    encoder it opens (``renderer.py:3706``) and the one submission it makes
+    (``renderer.py:3775``). The label therefore follows the pipeline, not the appetite of the
     test, and the only thing a checker may assert about it is that it matches the cell's own
     ``arp`` request -- which is what :func:`frame_span_defects` does with this one function
     rather than re-deriving the pair at three call sites.
