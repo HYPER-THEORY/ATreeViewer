@@ -10,7 +10,7 @@ controller stores its ``defaults()`` as session state, and ``abi.py`` packs it i
 ``ArpParams`` uniform.  That is four consumers on one table, so this suite pins the
 properties all four rely on rather than any individual value.
 
-Five families of assertion, one class each:
+Six families of assertion, one class each:
 
 ``TableModelTest``
     The table is well formed: unique names, every group used, kinds from the declared
@@ -41,6 +41,14 @@ Five families of assertion, one class each:
     and the block size follows from the lane count.  ``tests/test_advrender_abi.py``
     compares the same tables against ``shaders/arp_abi.wgsl``; this class only needs the
     table to be internally sound, which is the half that a missing lane would break.
+
+``GateTableTest``
+    ``ARP_GATES`` covers all 49 keys, every gate names a switch or a mode that can hold the
+    value it asks for, and each reason is one ASCII line under the tooltip's 200 characters that
+    names every switch it blames.  The families themselves are asserted by their exact sentence --
+    the ground behind ``ground.enable``, eleven shadow rows behind ``shadow.enable``, the filter
+    lanes behind ``shadow.mode``, the resolve rows one way and the SMAA threshold the other -- and
+    every claim is checked in both directions: inert while the parent holds, silent once it flips.
 
 ``PurityTest``
     ``params.py`` imports nothing but ``__future__``, ``abi.py`` and ``ids.py`` add only
@@ -689,6 +697,364 @@ class LaneTableTest(unittest.TestCase):
             self.assertTrue(params.is_known(key),
                             "override for the unknown parameter " + key)
 
+
+class GateTableTest(unittest.TestCase):
+    """Which switch decides whether a parameter is read at all, and what that costs a sentence.
+
+    ``ARP_GATES`` is the model's copy of the pipeline's control flow: a key is inert in a state
+    when the pass that would read it asks a question first and the answer comes out the other way.
+    The route itself belongs to the passes and is pinned where it lives --
+    ``tests/test_advrender_visibility.py``, ``tests/test_advrender_shadow.py``,
+    ``tests/test_advrender_post.py`` -- and a pixel sweep on the mesh arm measured each of the
+    claims below as "0 texels moved".  What this class pins is the four things only the table has
+    to get right: that all 49 keys are answered for, that every gate names a switch or a mode that
+    exists and can hold the value, that the sentences are fit for a tooltip, and that a parent
+    flipping is what clears its children.
+    """
+
+    def _state(self, **overrides):
+        # type: (object) -> dict
+        state = params.defaults()
+        state.update(overrides)
+        return state
+
+    #: The five rows that describe a plane no pass draws while ``ground.enable`` is off.
+    GROUND_ROWS = ("ground.color", "ground.size", "ground.offset", "ground.shadow", "ground.ao")
+
+    #: The shadow group: the switch itself plus the eleven rows that hang off it.
+    SHADOW_ROWS = tuple(params.names("shadow"))
+
+    def test_every_key_is_answered_for(self):
+        """The table is complete, so "no gate" is a finding and not an omission."""
+        self.assertEqual(set(params.ARP_PARAM_NAMES), set(params.ARP_GATES))
+        self.assertEqual((), params.gates(params.MASTER_KEY))
+        self.assertEqual(48, len(params.gated_names()))
+        self.assertFalse(params.is_inert("enable", params.defaults()))
+        for name in params.gated_names():
+            keys = [key for gate in params.gates(name) for key in gate.keys]
+            self.assertIn(params.MASTER_KEY, keys, name + " is not behind the master switch")
+
+    def test_a_gate_names_a_switch_or_a_mode_it_can_actually_hold(self):
+        """No gate asks a float row for a value, and none asks a mode for a token it refuses."""
+        self.assertEqual(49, len(params.ARP_PARAM_NAMES))
+        for name, entry in params.ARP_GATES.items():
+            self.assertIsInstance(entry, tuple)
+            for gate in entry:
+                self.assertTrue(gate.keys, name + " carries a gate that asks nothing")
+                self.assertTrue(gate.values, name + " carries a gate with no acceptable value")
+                self.assertNotIn(name, gate.keys, name + " gates itself")
+                for key in gate.keys:
+                    self.assertTrue(params.is_known(key), name + " gates the unknown key " + key)
+                    kind = params.spec(key).kind
+                    if kind == params.BOOL:
+                        self.assertTrue(gate.is_switch(),
+                                        name + " asks a non boolean value of " + key)
+                        continue
+                    self.assertIn(kind, (params.MODE, params.COUNT),
+                                  name + " gates the range row " + key)
+                    self.assertFalse(gate.is_switch(), key + " is not a switch")
+                    choices = [str(choice) for choice in params.spec(key).choices]
+                    for value in gate.values:
+                        self.assertIn(str(value), choices,
+                                      name + " asks " + key + " for a value it refuses")
+
+    def test_the_master_switch_holds_back_every_other_row(self):
+        """With ARP off the shipped pipeline draws the viewport, so 48 rows say so."""
+        off = params.defaults()
+        self.assertEqual(48, len(params.inert_names(off)))
+        for name in params.ARP_PARAM_NAMES:
+            self.assertEqual(name != params.MASTER_KEY, params.is_inert(name, off), name)
+            reason = params.gate_reason(name, off)
+            if name != params.MASTER_KEY:
+                self.assertIn(" (enable) is off", reason, name)
+                self.assertIn(params.label(params.MASTER_KEY), reason, name)
+        live = self._state(enable=True)
+        self.assertNotIn(params.MASTER_KEY, params.inert_names(live))
+        self.assertFalse(any(" (enable)" in params.gate_reason(name, live)
+                             for name in params.ARP_PARAM_NAMES),
+                         "the master gate still shows once the pipeline is on")
+
+    def test_the_gate_families_have_the_sizes_the_panel_assumes(self):
+        """Fifteen rows wait on the master alone; thirty three sit behind a nearer switch.
+
+        The split is what makes the summary line worth writing: only fifteen of the forty eight
+        dim rows are dim for the reason "nothing is running yet", and the panel has to tell the
+        other thirty three apart from them.
+        """
+        master_only = [name for name in params.gated_names() if len(params.gates(name)) == 1]
+        self.assertEqual(15, len(master_only))
+        self.assertEqual(
+            set(("ground.enable", "shadow.enable", "contact.enable", "gtao.enable",
+                 "dfao.enable", "taa.enable", "light.dir", "light.intensity", "light.color",
+                 "light.ambient", "light.ambient_intensity", "tone.exposure", "tone.operator",
+                 "tone.white", "tone.contrast")),
+            set(master_only))
+        nearer = [name for name in params.gated_names() if len(params.gates(name)) > 1]
+        self.assertEqual(33, len(nearer))
+        for name in nearer:
+            entry = params.gates(name)
+            self.assertGreater(len(entry), 1, name + " is listed as gated by a nearer switch")
+            self.assertEqual(params.MASTER_KEY, entry[-1].keys[0],
+                             name + " does not end on the master gate")
+            self.assertNotEqual(params.MASTER_KEY, entry[0].keys[0],
+                                name + " opens on the master gate instead of the nearest switch")
+
+    def test_the_ground_rows_wait_for_the_ground_switch(self):
+        """Five rows describe a plane that no pass draws: the reason names that switch."""
+        state = self._state(enable=True)
+        for name in self.GROUND_ROWS:
+            self.assertEqual("no effect while Enable Ground Plane (ground.enable) is off",
+                             params.gate_reason(name, state), name)
+            self.assertEqual("ground.enable", params.primary_gate(name, state).keys[0], name)
+        state["ground.enable"] = True
+        for name in self.GROUND_ROWS:
+            self.assertFalse(params.is_inert(name, state), name)
+            self.assertEqual("", params.gate_reason(name, state), name)
+            self.assertIsNone(params.primary_gate(name, state), name)
+
+    def test_the_shadow_rows_wait_for_the_map_that_would_be_read(self):
+        """``shadow_enable`` answers 1.0 before a texel coordinate is computed, so its eleven
+        rows are inert together, and one flip frees all of them at once."""
+        self.assertEqual(12, len(self.SHADOW_ROWS))
+        state = self._state(enable=True, **{"shadow.enable": False})
+        # Seven of the eleven only ever wait on the map; four also wait on the filter, and the
+        # reason says both, nearest switch first.
+        single = ("shadow.resolution", "shadow.mode", "shadow.samples", "shadow.normal_bias",
+                  "shadow.extent", "shadow.radius", "shadow.bias")
+        both = ("shadow.blocker", "shadow.vsm_min_variance", "shadow.vsm_max_variance",
+                "shadow.vsm_blur")
+        self.assertEqual(11, len(single) + len(both))
+        for name in single + both:
+            reason = params.gate_reason(name, state)
+            self.assertIn("Enable Shadow (shadow.enable) is off", reason, name)
+            self.assertEqual(name in single, reason ==
+                             "no effect while Enable Shadow (shadow.enable) is off", name)
+        state["shadow.enable"] = True
+        for name in single:
+            self.assertFalse(params.is_inert(name, state), name)
+            self.assertEqual("", params.gate_reason(name, state), name)
+        for name in both:
+            self.assertEqual("no effect while Shadow Filter (shadow.mode) is pcf, not "
+                             + ("vsm" if name.startswith("shadow.vsm") else "pcss"),
+                             params.gate_reason(name, state), name)
+
+    def test_the_filter_mode_gates_the_lanes_only_it_reads(self):
+        """Each mode's own set, and the exact wording of both directions.
+
+        The VSM lanes are the obvious half.  The half an audit of the switch list misses is
+        ``shadow.radius`` and ``shadow.bias``: ``arp_shadow_visibility`` builds ``receiver`` as
+        the raw window depth, spends the bias window only on the pcf and pcss routes, and hands
+        ``arp_shadow_vsm`` no radius at all -- so those two rows go inert when vsm is chosen,
+        which the sweep measured as 0 texels moved against a control that moved 16915.
+        """
+        base = self._state(enable=True, **{"shadow.enable": True})
+        expected = {
+            "pcf": ("shadow.blocker", "shadow.vsm_min_variance", "shadow.vsm_max_variance",
+                    "shadow.vsm_blur"),
+            "pcss": ("shadow.vsm_min_variance", "shadow.vsm_max_variance", "shadow.vsm_blur"),
+            "vsm": ("shadow.radius", "shadow.bias", "shadow.blocker"),
+        }
+        for mode, blocked in expected.items():
+            state = dict(base)
+            state["shadow.mode"] = mode
+            shadow = set(name for name in params.inert_names(state) if name.startswith("shadow."))
+            self.assertEqual(set(blocked), shadow, mode)
+        self.assertEqual("no effect while Shadow Filter (shadow.mode) is pcf, not vsm",
+                         params.gate_reason("shadow.vsm_blur", base))
+        self.assertEqual("no effect while Shadow Filter (shadow.mode) is pcf, not pcss",
+                         params.gate_reason("shadow.blocker", base))
+        vsm = dict(base)
+        vsm["shadow.mode"] = "vsm"
+        self.assertEqual("no effect while Shadow Filter (shadow.mode) is vsm, not pcf or pcss",
+                         params.gate_reason("shadow.bias", vsm))
+        # Two rows survive every filter: the tap count because the blur is compiled per count,
+        # the normal offset because it moves the receiver before the modes part company.
+        for name in ("shadow.samples", "shadow.normal_bias"):
+            for mode in params.spec("shadow.mode").choices:
+                state = dict(base)
+                state["shadow.mode"] = mode
+                self.assertFalse(params.is_inert(name, state), name + " under " + mode)
+
+    def test_the_three_ao_groups_gate_their_own_rows_and_nobody_elses(self):
+        """The composite multiplies the terms, so a term never silences its neighbours."""
+        families = {
+            "contact.enable": ("contact.steps", "contact.length", "contact.thickness",
+                               "contact.power", "contact.min_distance"),
+            "gtao.enable": ("gtao.radius", "gtao.samples", "gtao.scale", "gtao.power"),
+            "dfao.enable": ("dfao.resolution", "dfao.range", "dfao.steps", "dfao.power"),
+        }
+        for switch, rows in families.items():
+            state = self._state(enable=True, **{switch: False})
+            for name in rows:
+                self.assertEqual(
+                    "no effect while %s (%s) is off" % (params.label(switch), switch),
+                    params.gate_reason(name, state), name)
+            state[switch] = True
+            for name in rows:
+                self.assertFalse(params.is_inert(name, state), name)
+            # And the neighbouring terms keep their own switches: the composite multiplies
+            # ``min(gtao, dfao) * contact``, so no term can silence another.
+            off = self._state(enable=True, **{switch: False})
+            for other, other_rows in families.items():
+                if other == switch:
+                    continue
+                for name in other_rows:
+                    self.assertFalse(params.is_inert(name, off),
+                                     name + " should not wait on " + switch)
+
+    def test_the_resolve_rows_wait_while_taa_is_off(self):
+        state = self._state(enable=True, **{"taa.enable": False})
+        for name in ("taa.history", "taa.clamp", "taa.jitter"):
+            self.assertEqual("no effect while Enable TAA (taa.enable) is off",
+                             params.gate_reason(name, state), name)
+        state["taa.enable"] = True
+        for name in ("taa.history", "taa.clamp", "taa.jitter"):
+            self.assertFalse(params.is_inert(name, state), name)
+
+    def test_smaa_waits_for_the_switch_that_would_have_handled_it(self):
+        """The one gate that runs the other way, and it ships closed.
+
+        ``post.py`` encodes the three SMAA passes on the degrade path only -- the path a frame
+        takes when there is no resolve to average.  With the table's own default of
+        ``taa.enable`` on, the edge threshold is inert in the shipped state, which is the opposite
+        direction from every other row here and the reason the gate is a value and not a phrase.
+        """
+        state = params.defaults()
+        self.assertTrue(self._state(enable=True)["taa.enable"], "the table ships TAA on")
+        self.assertEqual("no effect while Enable TAA (taa.enable) is on",
+                         params.gate_reason("smaa.threshold", self._state(enable=True)))
+        live = self._state(enable=True, **{"taa.enable": False})
+        self.assertFalse(params.is_inert("smaa.threshold", live))
+        self.assertEqual("", params.gate_reason("smaa.threshold", live))
+        self.assertEqual((False,), params.gates("smaa.threshold")[0].values)
+
+    def test_the_ground_needs_two_switches_for_a_shadow_and_any_term_for_ao(self):
+        """Two compound gates the switch list cannot express, because they are AND and OR."""
+        no_map = self._state(enable=True, **{"ground.enable": True, "shadow.enable": False})
+        self.assertEqual("no effect while Enable Shadow (shadow.enable) is off",
+                         params.gate_reason("ground.shadow", no_map))
+        self.assertEqual("shadow.enable", params.primary_gate("ground.shadow", no_map).keys[0])
+        # The plane's own colour never needed the map, and saying so is as useful as the gate.
+        self.assertFalse(params.is_inert("ground.color", no_map))
+        no_terms = self._state(enable=True, **{"ground.enable": True, "gtao.enable": False,
+                                               "dfao.enable": False, "contact.enable": False})
+        self.assertEqual(
+            "no effect while none of Enable GTAO (gtao.enable), Enable DFAO (dfao.enable)"
+            " and Enable Contact Shadow (contact.enable) is on",
+            params.gate_reason("ground.ao", no_terms))
+        self.assertEqual(params.GROUND_AO_TERMS, params.primary_gate("ground.ao", no_terms).keys)
+        for term in params.GROUND_AO_TERMS:
+            state = dict(no_terms)
+            state[term] = True
+            self.assertFalse(params.is_inert("ground.ao", state), term + " alone should free it")
+
+    def test_the_lighting_and_tone_rows_are_gated_by_the_master_only(self):
+        """Nine rows have no nearer switch, and the table must not invent one.
+
+        The operator selects which curve the three tone numbers travel through; ``arp_post.wgsl``
+        reads exposure, white point and contrast before it branches, so no tone row gates another
+        and ``tone.operator`` gates none of them.
+        """
+        for name in list(params.names("light")) + ["tone.exposure", "tone.operator",
+                                                   "tone.white", "tone.contrast"]:
+            self.assertEqual((params.MASTER_KEY,),
+                             tuple(gate.keys[0] for gate in params.gates(name)), name)
+            self.assertEqual("", params.gate_reason(name, self._state(enable=True)), name)
+            self.assertTrue(params.is_inert(name, params.defaults()), name)
+
+    def test_reasons_are_one_ascii_line_and_name_every_switch_they_blame(self):
+        states = (
+            params.defaults(),
+            self._state(enable=True),
+            self._state(enable=True, **{"ground.enable": True, "shadow.enable": False}),
+            self._state(enable=True, **{"shadow.mode": "vsm", "taa.enable": False}),
+            self._state(enable=True, **{"gtao.enable": False, "dfao.enable": False,
+                                         "contact.enable": False}),
+            {},
+        )
+        for state in states:
+            for name in params.ARP_PARAM_NAMES:
+                reason = params.gate_reason(name, state)
+                blocking = params.blocking_gates(name, state)
+                self.assertEqual(bool(blocking), bool(reason), name)
+                self.assertEqual(reason.startswith(params.GATE_PREFIX), bool(reason), name)
+                self.assertTrue(reason.isascii(), repr(reason))
+                self.assertNotIn("\n", reason, name)
+                self.assertNotIn("\r", reason, name)
+                self.assertLessEqual(len(reason), 200, name + " will not fit a tooltip")
+                for gate in blocking:
+                    for key in gate.unmet(state):
+                        self.assertIn(key, reason, name + " does not name " + key)
+                        self.assertIn(params.label(key), reason, name)
+                primary = params.primary_gate(name, state)
+                self.assertIs(blocking[0] if blocking else None, primary, name)
+
+    def test_the_marks_are_never_all_clear_because_two_switches_are_the_choice(self):
+        """No state frees every row, and that is the pipeline's shape rather than the table's.
+
+        ``shadow.mode`` can only answer one filter at a time while three lanes want vsm, two want
+        a radius and one wants pcss, and ``taa.enable`` gates its own rows one way and the SMAA
+        threshold the other.  So the summary line is never empty, which is why the per row reason
+        is the part a person actually reads.
+        """
+        for mode in params.spec("shadow.mode").choices:
+            for taa in (True, False):
+                state = self._state(enable=True, **{"ground.enable": True, "shadow.enable": True,
+                                                    "shadow.mode": mode, "taa.enable": taa})
+                blocked = set(params.inert_names(state))
+                self.assertTrue(blocked, mode)
+                shadow = set(name for name in blocked if name.startswith("shadow."))
+                self.assertTrue(shadow, mode + " leaves no shadow row gated")
+                self.assertLess(len(shadow), len(self.SHADOW_ROWS),
+                                mode + " gates the whole shadow group")
+                self.assertEqual("smaa.threshold" in blocked, taa, mode)
+                self.assertEqual(bool(set(blocked) & set(params.names("taa"))), not taa, mode)
+        per_mode = {}
+        for mode in params.spec("shadow.mode").choices:
+            state = self._state(enable=True, **{"shadow.enable": True, "shadow.mode": mode})
+            per_mode[mode] = set(name for name in params.inert_names(state)
+                                 if name.startswith("shadow."))
+        self.assertEqual(set(), set.intersection(*[per_mode[m] for m in per_mode]))
+
+    def test_a_partial_state_is_answered_from_the_table(self):
+        """A session that replies with three keys still gets a complete, honest sentence.
+
+        ``gate_reason`` is called on states nobody completed: a controller reply that carries one
+        key, a test that names one, a panel row that cannot yet say a legal value.  A key the
+        state omits is the table default -- the same reading ``changed`` uses -- and an unreadable
+        object falls back the same way rather than reporting "live" for a state it never saw.
+        """
+        self.assertEqual("no effect while Enable Ground Plane (ground.enable) is off",
+                         params.gate_reason("ground.size", {"enable": True}))
+        self.assertTrue(params.is_inert("ground.color", {}))
+        self.assertEqual(48, len(params.inert_names({})))
+        self.assertEqual(48, len(params.inert_names(None)))
+        self.assertEqual(params.default("shadow.mode"),
+                         params.gate_value("shadow.mode", {"shadow.mode": "not-a-mode"}))
+        self.assertEqual(params.gate_value("taa.enable", params.defaults()), True)
+        self.assertEqual(params.gate_value("enable", {"enable": "off"}), False)
+        self.assertRaises(ValueError, params.gates, "shadow.not_a_key")
+        self.assertRaises(ValueError, params.gate_value, "shadow.not_a_key", {})
+
+    def test_a_gate_clause_is_the_sentence_without_the_prefix(self):
+        """The panel composes one line per blocking switch, so it needs the bare clause."""
+        state = self._state(enable=True)
+        gate = params.primary_gate("ground.color", state)
+        self.assertEqual("Enable Ground Plane (ground.enable) is off",
+                         params.gate_clause(gate, state))
+        self.assertTrue(params.gate_reason("ground.color", state).endswith(
+            params.gate_clause(gate, state)), "the clause is the head of the reason")
+        vsm = params.gates("shadow.vsm_blur")[0]
+        self.assertEqual("Shadow Filter (shadow.mode) is pcf, not vsm",
+                         params.gate_clause(vsm, state))
+        no_terms = self._state(enable=True, **{"gtao.enable": False, "dfao.enable": False,
+                                               "contact.enable": False})
+        ao_gate = params.gates("ground.ao")[1]
+        self.assertEqual(params.GROUND_AO_TERMS, ao_gate.keys)
+        self.assertEqual(
+            "none of Enable GTAO (gtao.enable), Enable DFAO (dfao.enable) and Enable Contact"
+            " Shadow (contact.enable) is on",
+            params.gate_clause(ao_gate, no_terms))
 
 class PurityTest(unittest.TestCase):
     """The three pure modules import nothing that could tie them to a GPU or a GUI."""

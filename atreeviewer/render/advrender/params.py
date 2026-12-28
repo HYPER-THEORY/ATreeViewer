@@ -45,6 +45,20 @@ __all__ = [
     "SHADOW_MODE_CODE",
     "TONE_OPERATOR_CODE",
     "GROUND_PLANE_ID",
+    "MASTER_KEY",
+    "GROUND_AO_TERMS",
+    "ArpGate",
+    "ARP_GATES",
+    "GATE_PREFIX",
+    "gates",
+    "gated_names",
+    "blocking_gates",
+    "is_inert",
+    "inert_names",
+    "primary_gate",
+    "gate_value",
+    "gate_clause",
+    "gate_reason",
     "defaults",
     "spec",
     "is_known",
@@ -543,6 +557,298 @@ del _pair
 
 
 # ---------------------------------------------------------------------------
+# Gates: the switch that decides whether a key is read at all
+# ---------------------------------------------------------------------------
+# A parameter is *inert* in a state when no pass consults it there.  The pipeline asks a
+# question before it reads most lanes -- is the ground plane up, is the shadow map being
+# rendered, which filter did the user pick -- and while that question answers the other
+# way the key never reaches a shader.  The shipped state is the plain case: ``enable`` is
+# off, so the other forty eight keys describe a pipeline that never runs, and
+# ``ground.enable`` is off on top of that.
+#
+# This belongs to the model and not to the panel.  What reads a key is decided by
+# ``advrender/raster.py``, ``advrender/shadow.py``, ``advrender/ao.py``,
+# ``advrender/post.py`` and the ``arp_*.wgsl`` passes, none of which know that a widget
+# exists; the table below is that route written back as data, so the panel, the ``arp``
+# verb and a test can each answer "why did moving this change nothing" without any of
+# them owning the answer a second time.  ``tools/`` and the tests reach the same sentences
+# through :func:`gate_reason`, which is the only reason the wording is here too.
+#
+# One ``ArpGate`` is one question with one or more acceptable answers, and a tuple of
+# gates is the conjunction: every gate has to hold for the key to be read.
+# ``_is("shadow.mode", "pcf", "pcss")`` is "the filter is not vsm";
+# ``_on("gtao.enable", "dfao.enable", "contact.enable")`` is "some term exists that this
+# ground could take occlusion from", and any one of the three satisfies it.  The order
+# inside a tuple is the order a reason reads in and it is chosen, not incidental: most
+# specific first, so a row that only the vsm filter reads names ``shadow.mode`` before it
+# names ``shadow.enable``, and the master switch always comes last because the panel shows
+# it once, at the top.  ``_check_gates`` and ``GateTableTest`` both pin that the master gate
+# is the final entry, which is what lets the panel treat ``gates(name)[0]`` as the row to
+# point a click at.
+
+#: The master switch's key.  Everything except this row is inert while it is off.
+MASTER_KEY = "enable"
+
+#: The three switches that can put an occlusion term on the ground.  Named here because
+#: ``ground.ao`` hangs on their disjunction, and a reason has to list them in one order.
+GROUND_AO_TERMS = ("gtao.enable", "dfao.enable", "contact.enable")
+
+
+class ArpGate(object):
+    """One requirement a parameter has to meet before any pass reads it.
+
+    ``keys`` are the switches able to answer it and ``values`` the values any one of them
+    must hold, so the gate holds when at least one key carries at least one of the values.
+    That single rule covers both shapes the pipeline uses: several keys make a disjunction
+    ("some AO term runs"), several values make a mode set ("the filter is not vsm").
+    """
+
+    __slots__ = ("keys", "values")
+
+    def __init__(self, keys, values):
+        # type: (tuple, tuple) -> None
+        self.keys = tuple(str(key) for key in keys)
+        self.values = tuple(values)
+
+    def holds(self, state):
+        # type: (object) -> bool
+        """Whether ``state`` answers this question the way the key needs."""
+        for key in self.keys:
+            if _gate_value(state, key) in self.values:
+                return True
+        return False
+
+    def unmet(self, state):
+        # type: (object) -> tuple
+        """The keys a caller has to move -- the whole disjunction when it fails."""
+        return tuple(key for key in self.keys
+                     if _gate_value(state, key) not in self.values)
+
+    def is_switch(self):
+        # type: () -> bool
+        """Whether this gate asks an on/off question rather than a mode question.
+
+        A reason says "``ground.enable`` is off" for one and "``shadow.mode`` is pcf, not
+        vsm" for the other; the split is worth one lookup here rather than a second table
+        that can disagree with the first.
+        """
+        return set(self.values) in ({True}, {False})
+
+
+def _on(*keys):
+    # type: (str) -> ArpGate
+    """The requirement that at least one of ``keys`` is on."""
+    return ArpGate(keys, (True,))
+
+
+def _off(key):
+    # type: (str) -> ArpGate
+    """The requirement that a switch is off -- which is what SMAA asks of TAA."""
+    return ArpGate((key,), (False,))
+
+
+def _is(key, *values):
+    # type: (str, str) -> ArpGate
+    """The requirement that ``key`` holds one of the mode tokens ``values``."""
+    return ArpGate((key,), tuple(str(value) for value in values))
+
+
+def _gate_value(state, name):
+    # type: (object, str) -> object
+    """``state``'s coerced answer for the gate key ``name``.
+
+    Gates are read on partial states: a session reply that carries a handful of keys, a
+    test that names one, a panel row that cannot yet say a legal value.  A key the state
+    does not mention is therefore the table default, exactly as :func:`_value_of` treats
+    it.  Unlike ``_value_of``, the fallback also covers a value that will not coerce -- a
+    lane out of range says nothing about which switch is holding a row back, and the
+    default is the answer the pipeline would have used for it.
+    """
+    getter = getattr(state, "get", None)
+    if callable(getter):
+        try:
+            return coerce(name, getter(name, default(name)))
+        except (ValueError, KeyError):
+            return default(name)
+    return default(name)
+
+
+#: ``{key: (ArpGate, ...)}`` -- the conjunction of the questions that have to answer a
+#: parameter's way before a pass reads it.  Every one of the forty nine keys is a key here,
+#: including the ones with nothing in front of them, on purpose: a complete map is what
+#: lets :func:`gates` tell "this row has no gate" apart from "nobody looked at this row",
+#: and ``_check_gates`` refuses an import that leaves one out.
+ARP_GATES = {
+    # The master row is the question every other row waits on; it waits on nothing.
+    MASTER_KEY: (),
+
+    # The plane exists only inside an ARP frame (advrender/raster.py's ArpGroundStage
+    # returns no payload and posts nothing when the switch is off, so the visibility
+    # buffer never carries GROUND_PLANE_ID), and two of its five rows need a second pass
+    # to exist as well: it cannot receive a shadow from a map that was not rendered, and
+    # it cannot receive occlusion from a term that never ran.
+    "ground.enable": (_on(MASTER_KEY),),
+    "ground.color": (_on("ground.enable"), _on(MASTER_KEY)),
+    "ground.size": (_on("ground.enable"), _on(MASTER_KEY)),
+    "ground.offset": (_on("ground.enable"), _on(MASTER_KEY)),
+    "ground.shadow": (_on("ground.enable"), _on("shadow.enable"), _on(MASTER_KEY)),
+    "ground.ao": (_on("ground.enable"), _on(*GROUND_AO_TERMS), _on(MASTER_KEY)),
+
+    # Every lighting row feeds the same shading pass, which the master switch alone
+    # decides runs.  No light key gates another: ``arp_shade.wgsl`` adds the ambient and
+    # the direct term before it filters either, so an intensity of zero dims the term
+    # rather than removing the question -- see the note above ``_check_gates``.
+    "light.dir": (_on(MASTER_KEY),),
+    "light.intensity": (_on(MASTER_KEY),),
+    "light.color": (_on(MASTER_KEY),),
+    "light.ambient": (_on(MASTER_KEY),),
+    "light.ambient_intensity": (_on(MASTER_KEY),),
+
+    # The shadow group hangs on the prepass: ``arp_shadow_visibility`` returns 1.0 while
+    # ``params.shadow_enable`` is 0 -- before it computes a single texture coordinate --
+    # and ``advrender/shadow.py`` releases the depth and moment attachments, so the map a
+    # filter would read is not there to read.
+    "shadow.enable": (_on(MASTER_KEY),),
+    "shadow.resolution": (_on("shadow.enable"), _on(MASTER_KEY)),
+    "shadow.mode": (_on("shadow.enable"), _on(MASTER_KEY)),
+    # Live in all three filters, which is why it carries no mode gate: pcf and pcss take it
+    # as the disk loop, and the moment blur takes it as its compiled tap count (one
+    # pipeline per ``shadow.samples``, per ``shadow.py``'s variant rule).
+    "shadow.samples": (_on("shadow.enable"), _on(MASTER_KEY)),
+    # The two lanes below stop at vsm.  ``arp_shadow_visibility`` builds ``receiver`` as the
+    # raw window depth, subtracts ``arp_shadow_bias_window`` only on the pcf/pcss routes,
+    # and hands ``arp_shadow_vsm`` neither a radius nor a bias -- the moment test is the
+    # receiver's own depth against the stored mean.  ``shadow.normal_offset`` is what moves
+    # ``receiver`` for every mode, which is why ``shadow.normal_bias`` stays live here.
+    "shadow.radius": (_is("shadow.mode", "pcf", "pcss"), _on("shadow.enable"),
+                      _on(MASTER_KEY)),
+    "shadow.bias": (_is("shadow.mode", "pcf", "pcss"), _on("shadow.enable"),
+                    _on(MASTER_KEY)),
+    "shadow.normal_bias": (_on("shadow.enable"), _on(MASTER_KEY)),
+    # Penumbra widening is the one thing pcss does that the other two filters cannot:
+    # ``arp_shadow_pcss`` is the only reader of the blocker search lanes.
+    "shadow.blocker": (_is("shadow.mode", "pcss"), _on("shadow.enable"),
+                       _on(MASTER_KEY)),
+    # The three variance lanes are read inside ``arp_shadow_vsm`` and the blur pass that
+    # feeds it, and nothing else.
+    "shadow.vsm_min_variance": (_is("shadow.mode", "vsm"), _on("shadow.enable"),
+                                _on(MASTER_KEY)),
+    "shadow.vsm_max_variance": (_is("shadow.mode", "vsm"), _on("shadow.enable"),
+                                _on(MASTER_KEY)),
+    "shadow.vsm_blur": (_is("shadow.mode", "vsm"), _on("shadow.enable"),
+                        _on(MASTER_KEY)),
+    "shadow.extent": (_on("shadow.enable"), _on(MASTER_KEY)),
+
+    # Contact shadows are their own march, encoded only while the switch is on.  The
+    # composite multiplies the three terms, so a term is never silenced by its two
+    # neighbours: this group's rows need ``contact.enable`` and nothing besides it.
+    "contact.enable": (_on(MASTER_KEY),),
+    "contact.steps": (_on("contact.enable"), _on(MASTER_KEY)),
+    "contact.length": (_on("contact.enable"), _on(MASTER_KEY)),
+    "contact.thickness": (_on("contact.enable"), _on(MASTER_KEY)),
+    "contact.power": (_on("contact.enable"), _on(MASTER_KEY)),
+    "contact.min_distance": (_on("contact.enable"), _on(MASTER_KEY)),
+
+    "gtao.enable": (_on(MASTER_KEY),),
+    "gtao.radius": (_on("gtao.enable"), _on(MASTER_KEY)),
+    "gtao.samples": (_on("gtao.enable"), _on(MASTER_KEY)),
+    "gtao.scale": (_on("gtao.enable"), _on(MASTER_KEY)),
+    "gtao.power": (_on("gtao.enable"), _on(MASTER_KEY)),
+
+    "dfao.enable": (_on(MASTER_KEY),),
+    "dfao.resolution": (_on("dfao.enable"), _on(MASTER_KEY)),
+    "dfao.range": (_on("dfao.enable"), _on(MASTER_KEY)),
+    "dfao.steps": (_on("dfao.enable"), _on(MASTER_KEY)),
+    "dfao.power": (_on("dfao.enable"), _on(MASTER_KEY)),
+
+    # The history and the clamp are both half of one resolve, and the jitter is not read at
+    # all when TAA is off: ``ids.temporal_sampling`` returns the zero offset before it looks
+    # at the amplitude, so the jitter knob cannot move a frame that is never resampled.
+    "taa.enable": (_on(MASTER_KEY),),
+    "taa.history": (_on("taa.enable"), _on(MASTER_KEY)),
+    "taa.clamp": (_on("taa.enable"), _on(MASTER_KEY)),
+    "taa.jitter": (_on("taa.enable"), _on(MASTER_KEY)),
+    # The one gate that runs the other way.  ``post.py`` encodes the three SMAA passes only
+    # on the degrade path, which is the path a frame takes when there is no resolve to
+    # average -- with TAA on, the threshold sits in a block no pass binds.
+    "smaa.threshold": (_off("taa.enable"), _on(MASTER_KEY)),
+
+    # The operator picks which curve the same three numbers go through; ``arp_post.wgsl``
+    # reads exposure, white point and contrast before it branches, so no tone row gates
+    # another.
+    "tone.exposure": (_on(MASTER_KEY),),
+    "tone.operator": (_on(MASTER_KEY),),
+    "tone.white": (_on(MASTER_KEY),),
+    "tone.contrast": (_on(MASTER_KEY),),
+}
+
+
+def _check_gates():
+    # type: () -> None
+    """Refuse an import whose gate table does not describe the parameter table.
+
+    A gate is the only reason the panel dims a row, so a table naming a key that does not
+    exist, asking a range row for a value it cannot hold, or dropping a parameter would
+    print a confident sentence about a control nobody had checked.  Which pass reads which
+    lane is pinned where it lives -- ``tests/test_advrender_visibility.py``,
+    ``tests/test_advrender_shadow.py``, ``tests/test_advrender_post.py`` -- and this is the
+    weaker claim those files cannot make from ``params.py``'s side: that the table is
+    complete, and that its sentences come out fit for a tooltip.
+
+    Deliberately not modelled: inertness that a *value* at an endpoint causes.  An exposure
+    of 0.0 or an intensity of 0.0 silences the term downstream of it, and a person can
+    recover from that by moving the same slider back.  A gate is a switch the user is
+    looking at while a different switch decides its effect, which is the case the panel
+    cannot guess at; stretching the table to endpoints would mark half the rows dim in the
+    state they were shipped in and say nothing a readout does not already say.
+    """
+    missing = [name for name in ARP_PARAM_NAMES if name not in ARP_GATES]
+    if missing:
+        raise ValueError("arp parameters without a gate entry: " + ", ".join(missing))
+    extra = [name for name in sorted(ARP_GATES) if name not in _BY_NAME]
+    if extra:
+        raise ValueError("arp gates named by no parameter: " + ", ".join(extra))
+    if ARP_GATES[MASTER_KEY]:
+        raise ValueError("arp master switch carries gates")
+    for name, entry in ARP_GATES.items():
+        if not isinstance(entry, tuple):
+            raise ValueError("arp gates for " + name + " are not a tuple")
+        for gate in entry:
+            if not isinstance(gate, ArpGate):
+                raise ValueError("arp gate for " + name + " is not an ArpGate")
+            if not gate.keys or not gate.values:
+                raise ValueError("arp gate for " + name + " asks nothing")
+            if name in gate.keys:
+                raise ValueError("arp gate for " + name + " names the key itself")
+            for key in gate.keys:
+                item = _BY_NAME[key]
+                if item.kind == BOOL:
+                    if not gate.is_switch():
+                        raise ValueError("arp switch gate for " + name
+                                         + " asks a non boolean value of " + key)
+                elif item.kind in (MODE, COUNT):
+                    for value in gate.values:
+                        if str(value) not in [str(choice) for choice in item.choices]:
+                            raise ValueError("arp gate for " + name + " asks " + key
+                                             + " for a value outside its choices")
+                else:
+                    raise ValueError("arp gate for " + name + " asks a range row of " + key)
+    for name in ARP_PARAM_NAMES:
+        reason = gate_reason(name, defaults())
+        if reason and (not reason.isascii() or "\n" in reason or "\r" in reason):
+            raise ValueError("arp gate reason for " + name + " is not one ASCII line")
+        blocking = blocking_gates(name, defaults())
+        if bool(blocking) != bool(reason):
+            raise ValueError("arp gate reason for " + name
+                             + " disagrees with its blocking gates")
+        for gate in blocking:
+            for key in gate.keys:
+                if key not in reason:
+                    raise ValueError("arp gate reason for " + name
+                                     + " does not name the switch " + key)
+
+
+# ---------------------------------------------------------------------------
 # Queries
 # ---------------------------------------------------------------------------
 
@@ -630,6 +936,128 @@ def lane_map():
     # type: () -> dict
     """``{name: lane}`` for every parameter that reaches ``ArpParams``."""
     return dict(_ARP_LANES)
+
+
+#: Every sentence :func:`gate_reason` produces opens with these words, so a caller that
+#: wants to know whether a string is a gate reason has one test, and the panel can print the
+#: clause without the prefix inside a summary line.
+GATE_PREFIX = "no effect while "
+
+
+def gates(name):
+    # type: (str) -> tuple
+    """The gates declared for ``name``, in the order a reason reads them.
+
+    ``()`` means the row is never inert, which only the master switch achieves.
+    """
+    return ARP_GATES[spec(name).name]
+
+
+def gated_names():
+    # type: () -> tuple
+    """Every key that at least one gate can hold back, in declaration order."""
+    return tuple(name for name in ARP_PARAM_NAMES if ARP_GATES[name])
+
+
+def blocking_gates(name, state):
+    # type: (str, object) -> tuple
+    """The gates of ``name`` that ``state`` does not satisfy; empty when the row is live.
+
+    The order is the table's, so the first element is the gate a panel should point at and
+    the last is normally the master switch.
+    """
+    return tuple(gate for gate in gates(name) if not gate.holds(state))
+
+
+def is_inert(name, state):
+    # type: (str, object) -> bool
+    """Whether no pass reads ``name`` in ``state``."""
+    return bool(blocking_gates(name, state))
+
+
+def inert_names(state):
+    # type: (object) -> tuple
+    """Every key the state holds back, in declaration order."""
+    return tuple(name for name in ARP_PARAM_NAMES if is_inert(name, state))
+
+
+def primary_gate(name, state):
+    # type: (str, object) -> ArpGate
+    """The nearest gate ``state`` fails, or ``None`` when the row has an effect.
+
+    One gate rather than the conjunction because a person needs one place to go: the
+    group's own switch is nearer than the master row, and moving the nearer one is what
+    makes the reason change, which is the fastest way to discover the rest.
+    """
+    for gate in blocking_gates(name, state):
+        return gate
+    return None
+
+
+def gate_reason(name, state):
+    # type: (str, object) -> str
+    """One ASCII line naming the switches that hold ``name`` back, or ``""``.
+
+    Contract 10.3's rule is that an ineffective switch has to say why, and the sentence is
+    built only out of the table: the labels and the keys on both sides of the gate, plus
+    the values the rows display today.  That is why the wording lives here rather than in
+    the panel -- the CLI's ``arp`` note, the tooltip and a test have to be able to say the
+    same thing about the same state, and a second copy of a sentence is a second copy that
+    can drift.
+    """
+    blocking = blocking_gates(name, state)
+    if not blocking:
+        return ""
+    return GATE_PREFIX + " and ".join(gate_clause(gate, state) for gate in blocking)
+
+
+def gate_value(name, state):
+    # type: (str, object) -> object
+    """The answer ``state`` gives for the gate key ``name``, the default when it says nothing.
+
+    Public because a gate is only useful beside the value that failed it: the panel's summary
+    line asks whether the master switch is on, and a second default lookup written there is how
+    a mark and a tooltip come to disagree about one state.
+    """
+    return _gate_value(state, spec(name).name)
+
+
+def gate_clause(gate, state):
+    # type: (ArpGate, object) -> str
+    """One gate, in one clause: what the caller has to change and what it says today.
+
+    Without :data:`GATE_PREFIX`, so a caller composing several rows into one sentence -- the
+    panel's summary line -- can state the fact once instead of trimming a prefix off it.
+
+    A switch reads as the answer it gives today ("``ground.enable`` is off"); a mode reads as
+    that answer plus the one it needs ("``shadow.mode`` is pcf, not vsm"); a disjunction names
+    every alternative, because "turn the AO on" has no single row to point at.
+    """
+    keys = gate.unmet(state) or gate.keys
+    named = ["%s (%s)" % (label(key), key) for key in keys]
+    if not gate.is_switch():
+        key = keys[0]
+        return "%s is %s, not %s" % (named[0],
+                                     format_value(key, _gate_value(state, key)),
+                                     _gate_words(gate.values))
+    if len(named) > 1:
+        return "none of %s and %s is %s" % (", ".join(named[:-1]), named[-1],
+                                            _gate_words(gate.values))
+    return "%s is %s" % (named[0], _switch_word(_gate_value(state, keys[0])))
+
+
+def _gate_words(values):
+    # type: (tuple) -> str
+    """The acceptable side of a gate, in the words the row itself prints."""
+    if set(values) in ({True}, {False}):
+        return "on" if values[0] else "off"
+    return " or ".join(str(value) for value in values)
+
+
+def _switch_word(value):
+    # type: (object) -> str
+    """How this table says a switch's state: on and off, the panel's own words."""
+    return "on" if value else "off"
 
 
 # ---------------------------------------------------------------------------
@@ -884,3 +1312,6 @@ def _check_lane_tables():
 
 
 _check_lane_tables()
+
+
+_check_gates()
