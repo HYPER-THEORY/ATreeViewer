@@ -62,6 +62,64 @@ RATIO_FLOOR = 4.0
 #: The floor is a flat-fill detector, not a quality bar -- the fixture lands on 9.
 LEVEL_FLOOR = 4
 
+#: The same four-bit bucket read as a magnitude: one bucket is ``256 // 16`` codes of a
+#: channel, so a texel that moves by this much under an occlusion arm moved by an amount
+#: the module already agrees a person can see. The depth claim in the occlusion case is
+#: held to this rather than to a remembered quotient of the ratio.
+VISIBLE_STEP_CODES = 256 // 16
+
+
+#: How far the occlusion term has to move from texel to texel, in units of the display
+#: ratio, before the composite counts as carrying a picture instead of a shutter. The
+#: value is the one calibrated while the composite applied the term with slope 1, and it
+#: is deliberately not the number the current build happens to clear. The application is
+#: affine -- ``1 - (1 - occ) * reach`` -- so the term's spread arrives multiplied by the
+#: rig's reach, and the case that holds this floor divides the reach back out.
+SPATIAL_SIGNAL_FLOOR = 0.05
+
+
+def _srgb_to_linear_np(value):
+    """CPU twin of common.wgsl:srgb_to_linear, componentwise."""
+    c = np.asarray(value, np.float64)
+    return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+
+
+def ambient_reach(state):
+    """The per-channel reach the composite read out of the rig it was handed.
+
+    Re-derived here from the four pinned ``ArpParams`` fields -- ``light.color`` and
+    ``light.intensity`` for the lamp, ``light.ambient`` and ``light.ambient_intensity``
+    for the sky -- instead of being taken from ``advrender.post``, so a bound built on it
+    says something about the rig rather than restating the module that ships the twin.
+    ``state`` has to be a complete normalised state (``renderer.arp_state()``) because the
+    fixture does not run the table defaults: it puts ``light.ambient_intensity`` at 1.0,
+    which moves the reach by a tenth and the derived floor with it. The result is
+    cross-checked against the shipped twin so the two cannot drift apart in silence.
+    """
+    rad = _srgb_to_linear_np(state["light.color"]) * max(
+        float(state["light.intensity"]), 0.0)
+    amb = _srgb_to_linear_np(state["light.ambient"]) * max(
+        float(state["light.ambient_intensity"]), 0.0)
+    out = np.zeros(3, np.float64)
+    for index in range(3):
+        a, r = float(amb[index]), float(rad[index])
+        if a <= 0.0:
+            out[index] = 0.0          # no sky term: occlusion has no purchase
+        elif r <= 0.0:
+            out[index] = 1.0          # the shading IS the sky term
+        else:
+            out[index] = min(max(0.5 + 0.5 * (a / r) * np.log1p(r / a), 0.0), 1.0)
+    from atreeviewer.render.advrender import post as post_module
+    twin = np.asarray(post_module.ambient_reach(
+        light_color=state["light.color"], light_intensity=state["light.intensity"],
+        light_ambient=state["light.ambient"],
+        light_ambient_intensity=state["light.ambient_intensity"]), np.float64)
+    np.testing.assert_allclose(
+        out, twin, rtol=0.0, atol=1e-12,
+        err_msg="the reach derived here disagrees with advrender.post.ambient_reach, "
+                "so the bound built on it is not the one the composite applies")
+    return out
+
 
 def _harness():
     """The acceptance suite, imported on first use.
@@ -110,14 +168,63 @@ class TestArpPostSource(unittest.TestCase):
         composite *replaced* the shaded colour with a lane, or if ``fs_tone`` read a
         lane a second time, then a pinned lane could reorder texels and the ordering
         argument would say nothing.
+
+        What the term is allowed to darken is the half SPEC 5.4 does not state, so it is
+        pinned by the properties those frame cases lean on rather than by one spelling:
+        the composite returns ``hdr`` times a factor (a scale, never a replacement), the
+        factor is built from ``occ`` and not from a constant, it is the exact identity at
+        ``occ`` 1 because it is affine as ``1 - (1 - occ) * reach``, it is clamped into
+        ``[0, 1]`` so the term can neither brighten a texel nor empty one, and its slope
+        comes from a function that reads the rig rather than from a dial in the shader.
+        Scaling the whole colour by the raw term -- slope 1, the sun dimmed as hard as the
+        sky -- is the picture defect the affine form exists to remove, and it fails here
+        even though it satisfies every frame case below.
         """
         with open(POST_SHADER, encoding="ascii") as handle:
             source = handle.read()
         shaded = _body(source, "fn arp_post_shaded")
+        # SPEC section 5.4's own words, and nothing else decides them: the term is the min
+        # of the two hemisphere estimates, scaled by the independent contact lane.
         self.assertIn("let occ = clamp(min(gtao, dfao) * contact, 0.0, 1.0);", shaded)
-        self.assertIn("return vec4<f32>(hdr.rgb * occ, hdr.a);", shaded)
         for lane in ("gtao", "dfao", "contact"):
             self.assertRegex(shaded, r"var %s = 1\.0;" % lane)
+        applied = re.search(
+            r"return vec4<f32>\(\s*hdr\.rgb \* ([A-Za-z_][A-Za-z0-9_]*)\s*,"
+            r"\s*hdr\.a\s*\);", shaded)
+        self.assertIsNotNone(
+            applied, "the composite no longer returns the shaded colour times a factor "
+                     "with the alpha lane beside it, so it replaces hdr instead of "
+                     "scaling it")
+        scale_name = applied.group(1)
+        definition = re.search(r"let %s = ([\s\S]+?);" % re.escape(scale_name), shaded)
+        self.assertIsNotNone(definition,
+                             "the composite scales hdr by an undefined %s" % scale_name)
+        scale = definition.group(1)
+        slope = re.search(
+            r"1\.0\)\s*-\s*\(\s*vec3<f32>\(1\.0\)\s*-\s*vec3<f32>\(occ\)\s*\)"
+            r"\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\(\)", scale)
+        self.assertIsNotNone(
+            slope, "the term is not applied as 1 - (1 - occ) * reach(), so it is not the "
+                   "identity at occ 1 with a sub-unit slope: a neutral lane stops being "
+                   "byte-identical, or the whole colour is scaled again: %s"
+                   % " ".join(scale.split()))
+        self.assertIn("occ", scale,
+                      "the factor the composite scales hdr by never reads the occlusion "
+                      "term, so the three lanes cannot reach the picture at all")
+        self.assertRegex(
+            scale, r"clamp\([\s\S]*vec3<f32>\(0\.0\),\s*vec3<f32>\(1\.0\)\)",
+            "the applied factor is not clamped into [0, 1], so occlusion can brighten a "
+            "texel or empty one: %s" % " ".join(scale.split()))
+        slope_fn = slope.group(1)
+        self.assertIn("fn %s(" % slope_fn, source,
+                      "the composite's slope %s is not a function of this file, so it is "
+                      "a constant dressed as a call" % slope_fn)
+        slope_body = _body(source, "fn %s" % slope_fn)
+        for field in ("light_color", "light_intensity", "light_ambient",
+                      "light_ambient_intensity", "srgb_to_linear"):
+            self.assertIn(field, slope_body,
+                          "the slope reads no %s, so the reach is a dial and not the "
+                          "rig's own ambient share" % field)
         # The tone arithmetic lives in ``arp_post_tone_body`` now that ``fs_tone_bg`` shares
         # it, so both spellings are checked: the entry point that names it and the body that
         # computes it. Reading only ``fs_tone`` would let a lane move into the body and out
@@ -591,25 +698,60 @@ class TestArpPostFrame(unittest.TestCase):
         two neighbours can hand it, and only for the fraction of them that sit on an edge.
 
         The variation claim is read on both pairs but not with the same ruler. The live
-        pair's ratio standard deviation (0.069 measured) is inflated by the blend smearing
+        pair's ratio standard deviation (0.069 measured against a composite that scaled the
+        whole colour, 0.033 against one that scales the ambient share by the rig's 0.60
+        reach) is inflated by the blend smearing
         each darkened edge across its neighbourhood, so the inert pair cannot be held to the
         same 0.05; there the product's own spread is read as its extremes instead -- 6 637 of
-        7 325 painted texels byte for byte against a floor of 0.68, a band no single
-        multiplier spans -- plus the adjacent-pair re-ranking the helper documents as
-        sufficient evidence in one direction.
+        7 325 painted texels byte for byte against a deepest drop of one four-bit step, a
+        band no single multiplier spans -- plus the adjacent-pair re-ranking the helper
+        documents as sufficient evidence in one direction.
+
+        The inert pair's depth claim used to be an absolute quotient: the deepest ratio at
+        most 0.8. An application that scales the term cannot be held to a floor written
+        against slope 1. Two things put a quotient of 0.8 out of reach now, and the case
+        says which is which: the composite is bounded below by ``1 - reach``, so the term
+        has to reach 0.2 for the multiply alone to give 0.8, and every texel of this body
+        sits in the tone map's white shoulder, where the codes move by less than the
+        linear darkening they come from. The claim it carried -- that the excursion is a
+        visible tail and not a shift -- is read in codes against the mean drop instead,
+        both of which the application scales together.
         """
         _a, off = self.frame()
-        _b, on = self.frame(**{"gtao.enable": True, "dfao.enable": True,
-                               "contact.enable": True})
+        occluded, on = self.frame(**{"gtao.enable": True, "dfao.enable": True,
+                                     "contact.enable": True})
         mask = self.mask(off)
         moved = self.changed(off, on)
         self.assertGreater(moved, 1000,
                            "the three occlusion groups together moved %d texels" % moved)
         stats = self.ordering(off, on, mask)
-        self.assertGreaterEqual(stats["ratio_std"], 0.05,
-                                "the occlusion product scales the whole body by one number: "
-                                "ratio mean %.4f, standard deviation %.4f over %d texels"
-                                % (stats["ratio_mean"], stats["ratio_std"], int(mask.sum())))
+        # The composite leaves the direct light alone, so the term's own spread arrives at
+        # the readback multiplied by the rig's reach. Dividing the measurement by the
+        # LARGEST channel reach is the sound direction: no per-texel mix of the three
+        # channels can attenuate harder than that, so the quotient can only ever
+        # under-estimate the un-attenuated spread, and holding it to the original 0.05
+        # calibration is the same claim the case always made.
+        reach = ambient_reach(occluded.arp_state())
+        floor = SPATIAL_SIGNAL_FLOOR * float(np.max(reach))
+        self.assertGreaterEqual(
+            stats["ratio_std"], floor,
+            "the occlusion product scales the whole body by one number: ratio mean %.4f, "
+            "standard deviation %.4f over %d texels, short of the %.4f the %s calibration "
+            "of %.2f leaves after the rig's largest reach of %.4f (per channel %s)"
+            % (stats["ratio_mean"], stats["ratio_std"], int(mask.sum()), floor,
+               "un-attenuated", SPATIAL_SIGNAL_FLOOR, float(np.max(reach)),
+               np.array2string(reach, precision=4)))
+        # The derived floor also has to stay a bar the readback can see at all. A frame
+        # wide constant differs from the body's own codes only by how the quantiser lands,
+        # so this statistic measured on that degenerate picture is the noise the claim has
+        # to clear; a rig with no ambient would drive the floor to zero and fail here first.
+        base = self.luma(off)[mask]
+        shutter = np.round(base * stats["ratio_mean"]) / np.maximum(base, 1e-3)
+        self.assertGreater(floor, 8.0 * float(np.std(shutter)),
+                           "the derived floor of %.4f sits within a few readback steps of "
+                           "what one frame-wide multiplier measures on this body (%.4f), so "
+                           "this case can no longer tell a term from a shutter"
+                           % (floor, float(np.std(shutter))))
         self.assertGreater(stats["inversions"], 0,
                            "the occlusion product preserved the ranking of all %d pairs, "
                            "so it carries no spatial signal (ratio mean %.4f)"
@@ -674,11 +816,20 @@ class TestArpPostFrame(unittest.TestCase):
         held = int(mask_x.sum()) - int(((np.abs(on_x[:, :, :3].astype(np.int32)
                                           - off_x[:, :, :3].astype(np.int32)).max(axis=2)
                                          > 0)[mask_x].sum()))
-        self.assertLessEqual(stats_x["ratio_min"], 0.8,
-                             "the deepest occlusion of the body only reaches ratio %.4f against "
-                             "a mean of %.4f, so the product is a gentle uniform rather than a "
-                             "term that reads the geometry"
-                             % (stats_x["ratio_min"], stats_x["ratio_mean"]))
+        drop_x = self.luma(off_x)[mask_x] - self.luma(on_x)[mask_x]
+        depth = float(drop_x.max())
+        self.assertGreaterEqual(
+            depth, float(VISIBLE_STEP_CODES),
+            "the deepest occlusion of the body darkened it by %.2f codes, under the one "
+            "visible four-bit step of %d the term has to be worth, so it reads the geometry "
+            "no better than a shade cloth (ratio min %.4f against a mean of %.4f)"
+            % (depth, VISIBLE_STEP_CODES, stats_x["ratio_min"], stats_x["ratio_mean"]))
+        self.assertGreater(
+            depth, 8.0 * float(max(drop_x.mean(), 1e-9)),
+            "the deepest drop of %.2f codes is within a factor of 8 of the mean drop of "
+            "%.2f over the body, so every texel came back with nearly the same quotient "
+            "and the product is a gentle uniform rather than a term that reads the geometry"
+            % (depth, float(drop_x.mean())))
         self.assertGreaterEqual(held, int(mask_x.sum()) // 2,
                              "with the blend inert only %d of %d painted texels came through "
                              "byte for byte while another reached ratio %.4f, so a single "

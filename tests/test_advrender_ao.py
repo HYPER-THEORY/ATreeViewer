@@ -2354,9 +2354,16 @@ class TestAoGpu(AoGpuCase):
         self.assertLess(float(c[y, x]), float(g[y, x]))
 
     def test_composite_is_min_rule_per_texel(self):
-        # Full run: resolved == hdr * (min(gtao, dfao) * contact) texel by
-        # texel, and single-lane runs reproduce their own reduced chain, so
+        # Full run: resolved == hdr * (1 - (1 - min(gtao, dfao) * contact) * reach)
+        # texel by texel, and single-lane runs reproduce their own reduced chain, so
         # "both on" equals the min of the separately-run images.
+        #
+        # The term still arrives whole and untouched; only what it is allowed to
+        # darken moved, from the shaded colour to that colour's ambient share. The
+        # application is affine and strictly increasing in the term, so every claim
+        # this case made about the min rule it still makes about the min rule -- and
+        # it makes them on the same numbers, because the reach comes from the rig the
+        # frame was run with rather than from anything measured here.
         env = self.env
         state = base_state()
         ao = self.new_ao()
@@ -2374,12 +2381,65 @@ class TestAoGpu(AoGpuCase):
                             (0.85, 0.75, 0.60)], np.float32)
         hdr_lin = srgb_to_linear_np(palette[raster["face"].astype(np.intp)])
         occ = occlusion_value(g[..., None], d[..., None], c[..., None], 7)
-        expected = hdr_lin * occ
+        # The rig the frame ran on, read back out of the state this case handed the
+        # chain, so the reach below is the one the composite actually applied.
+        reach = post_mod.ambient_reach(
+            light_color=state["light.color"],
+            light_intensity=state["light.intensity"],
+            light_ambient=state["light.ambient"],
+            light_ambient_intensity=state["light.ambient_intensity"])
+        expected = hdr_lin * post_mod.occlusion_apply(occ, reach)
         np.testing.assert_allclose(resolved[..., :3], expected,
                                    rtol=0.02, atol=0.004)
         # The composite actually darkens: the rule is not a no-op here.
         dark = hdr_lin[..., 0] - resolved[..., 0]
         self.assertGreater(float(np.max(dark)), 0.02)
+        # The tolerance is not what decides the combination rule; the disagreement
+        # between the candidates is. The composite is affine in the term with slope
+        # ``reach``, so a candidate that differs from the min by ``gap`` on average
+        # owes a mean residual of at least the colour level times that gap times the
+        # shallowest channel reach. Half of that prediction is required of every
+        # candidate, and the min rule itself has to land under it, which is what makes
+        # the case read the minimum rather than a curve that fits anything.
+        base_fit = float(np.mean(np.abs(resolved[..., :3] - expected)))
+        level = float(np.mean(hdr_lin))
+        candidates = (
+            ("max(gtao, dfao) * contact",
+             np.maximum(g, d)[..., None] * c[..., None]),
+            ("gtao * contact", g[..., None] * c[..., None]),
+            ("dfao * contact", d[..., None] * c[..., None]),
+            ("contact alone", c[..., None]),
+            ("gtao * dfao * contact",
+             g[..., None] * d[..., None] * c[..., None]),
+        )
+        for tag, term in candidates:
+            term = np.clip(term, 0.0, 1.0)
+            gap = float(np.mean(np.abs(term - occ)))
+            self.assertGreater(gap, 1e-4,
+                               "%s is the same term as the min rule on this frame, so "
+                               "it cannot be discriminated against it" % tag)
+            predicted = 0.5 * level * gap * float(reach.min())
+            alt_fit = float(np.mean(np.abs(
+                resolved[..., :3] - hdr_lin * post_mod.occlusion_apply(term, reach))))
+            self.assertGreater(
+                alt_fit, base_fit + predicted,
+                "the composite fits %s (residual %.6f) as well as it fits the min rule "
+                "(%.6f), against the %.6f a term that disagrees by %.6f on average must "
+                "leave on a body of level %.3f" % (tag, alt_fit, base_fit, predicted,
+                                                   gap, level))
+        # And the shutter the case used to expect is rejected on the same grounds, not
+        # merely by a tolerance: scaling the whole colour by the raw term removes
+        # ``(1 - reach) * (1 - occ)`` more than the rig lets it, which is a residual of
+        # the colour level times that, and the picture is nowhere near that far away.
+        shutter_fit = float(np.mean(np.abs(resolved[..., :3] - hdr_lin * occ)))
+        shutter_predicted = 0.5 * level * (1.0 - float(reach.min())) * float(
+            np.mean(1.0 - occ))
+        self.assertGreater(
+            shutter_fit, base_fit + shutter_predicted,
+            "the picture is the shaded colour scaled by the raw occlusion term (residual "
+            "%.6f against the min rule's %.6f), so the term is dimming the direct light "
+            "as hard as the sky instead of the ambient share of %.4f"
+            % (shutter_fit, base_fit, 1.0 - float(reach.min())))
         self.assertEqual(ao.notes(), [])
         self.assertEqual(post.notes(), [])
 
