@@ -1374,5 +1374,120 @@ class LibraryGpuTest(unittest.TestCase):
         self.assertEqual(found[2], found[4], "both must land on the coarsest mip")
 
 
+class VsmCeilingReachabilityTest(unittest.TestCase):
+    """Where ``shadow.vsm_max_variance`` stops being a switch, proved with no device in sight.
+
+    The row is published 0.0..1.0 as the ceiling of the moment variance, and the audit that filed
+    the defect blamed ``ARP_SHADOW_VSM_SPAN`` for the inert top of that range. The span is not it:
+    it is ``1.0e-6``, the divide guard of the one sigma ramp, and it sits below every stop the row
+    offers. What really bounds the ceiling is the moment map. ``arp_shadow_moments_of`` clamps a
+    depth into the 0..1 window before packing ``(d, d*d)`` and both axes of ``arp_shadow_blur_axis``
+    mix those pairs with positive weights over a summed total, so ``m.g - m.r*m.r`` is a variance
+    over values confined to an interval of length one, which cannot exceed a quarter of it. A
+    ceiling at or above 0.25 therefore never cuts ``sigma2`` -- and 0.25 is the shipped default.
+
+    Every premise is read out of the shipped shader text by :meth:`test_the_moment_lanes_keep_their
+    _unit_window`, so a shader that stops clamping a depth or starts mixing with signed weights
+    fails this class instead of quietly invalidating it.
+    """
+
+    PAINT_TEXT = None
+
+    @classmethod
+    def setUpClass(cls):
+        cls.PAINT_TEXT = loader.read_arp_file("arp_lib_shadow_paint")
+
+    def moments(self, depths, weights):
+        """``(m.r, m.g)`` of one convex blur tap set, exactly as the kernel forms it."""
+        total = sum(weights)
+        self.assertGreater(total, 0.0)
+        mean = f32(sum(f32(w) * f32(d) for w, d in zip(weights, depths)) / f32(total))
+        square = f32(sum(f32(w) * f32(d * d) for w, d in zip(weights, depths)) / f32(total))
+        return mean, square
+
+    def mixtures(self):
+        """Depth multisets a moment texel can hold: window depths, positive normalised weights."""
+        pairs = ((0.0, 1.0), (0.0, 0.5), (0.2, 0.9), (0.45, 0.55), (1.0, 1.0),
+                 (0.0, 0.0), (0.05, 0.95, 0.5), (0.3, 0.31), (0.0, 0.25, 0.5, 0.75, 1.0))
+        shares = (0.0, 0.05, 0.25, 0.5, 0.75, 0.95, 1.0)
+        for depths in pairs:
+            for share in shares:
+                weights = [1.0 - share] + [share / max(len(depths) - 1, 1)] * (len(depths) - 1)
+                yield depths, weights
+
+    def test_the_reachable_variance_stops_at_a_quarter_of_the_window(self):
+        worst = 0.0
+        for depths, weights in self.mixtures():
+            mean, square = self.moments(depths, weights)
+            variance = f32(square - f32(mean * mean))
+            self.assertTrue(variance <= 0.25 + 1.0e-7, (depths, weights, variance))
+            worst = max(worst, variance)
+        # The bound is tight rather than merely safe: an even split of the two window ends is a
+        # quarter of the window, which is exactly where the ceiling stops being able to bite.
+        self.assertAlmostEqual(worst, 0.25, places=6)
+
+    def test_the_moment_lanes_keep_their_unit_window(self):
+        """The two shader facts the bound rests on, read off the shipped source.
+
+        A depth that could leave 0..1, or a blur that could mix with a signed or unnormalised
+        weight, would let the variance past a quarter and make the inert band smaller than the
+        table's ceiling -- which is the case the note has to stop claiming, so it is the case this
+        assertion is here to catch.
+        """
+        moments = function_region(self.PAINT_TEXT, "arp_shadow_moments_of")
+        self.assertIn("clamp(depth, 0.0, 1.0)", flat(moments), moments)
+        self.assertIn("d * d", flat(moments), moments)
+        blur = flat(function_region(self.PAINT_TEXT, "arp_shadow_blur_axis"))
+        self.assertIn("total / weight_sum", blur, blur)
+        self.assertIn("1.0 - abs(t) + 0.05", blur, "the tap weights stopped being positive")
+        # And the repair the kernel applies only ever lowers the second moment, never raises it.
+        self.assertIn("if (mean.y < mean.x * mean.x)", blur, blur)
+
+    def test_the_span_is_a_divide_guard_and_not_the_dead_band(self):
+        """The audit's mechanism, measured: 1.0e-6 cannot floor any stop the row publishes.
+
+        ``ARP_SHADOW_VSM_SPAN`` is what keeps ``sqrt(max_variance)`` from dividing by zero when the
+        row is set to 0.0. It is five orders of magnitude below the row's own step, so a stop of
+        0.01 is nowhere near it -- and the mirror shows such a stop is effective, which is what the
+        band claim has to be tested against rather than assumed.
+        """
+        # binary32 of 1.0e-6, which is what shader_const hands back: the point is the
+        # five orders of magnitude, not the last bit.
+        self.assertAlmostEqual(SHADOW_CONSTS["vsm_span"], 1.0e-6, delta=1.0e-13)
+        self.assertLess(SHADOW_CONSTS["vsm_span"], params.spec("shadow.vsm_max_variance").step)
+        live = vsm_visibility(0.5, 0.5 ** 2 + 0.05, 0.65, 0.0, 0.01)
+        wider = vsm_visibility(0.5, 0.5 ** 2 + 0.05, 0.65, 0.0, 0.25)
+        self.assertNotEqual(live, wider,
+                            "a ceiling under the cap answered like a ceiling at it")
+
+    def test_a_ceiling_at_or_over_the_cap_is_one_answer(self):
+        """0.25, 0.5, 0.75 and 1.0 -- the shipped default and the whole band above it -- are one.
+
+        Held to receivers inside one sigma of the cap, which is the condition the measured frame
+        satisfies: the ramp has not started there either, so the row does nothing at all up there.
+        A ceiling the map can outgrow is shown to differ in the same case, so the equality below is
+        a statement about the band and not about a mirror that ignores its arguments.
+        """
+        for mean, square, receiver in ((0.5, 0.3, 0.6), (0.25, 0.1, 0.55), (0.8, 0.68, 0.9)):
+            delta = receiver - mean
+            self.assertLessEqual(delta, 0.5, "this case wants a ramp that has not started")
+            at_cap = vsm_visibility(mean, square, receiver, 0.0, 0.25)
+            for ceiling in (0.26, 0.5, 0.75, 1.0):
+                self.assertEqual(vsm_visibility(mean, square, receiver, 0.0, ceiling), at_cap,
+                                 (mean, square, receiver, ceiling))
+            self.assertNotEqual(vsm_visibility(mean, square, receiver, 0.0, 0.01), at_cap,
+                                (mean, square, receiver))
+
+    def test_the_cap_the_host_quotes_is_the_quarter_the_window_allows(self):
+        """``shadow.py``'s published cap is the arithmetic bound, not an invented number."""
+        from atreeviewer.render.advrender import shadow as shadow_module
+
+        self.assertEqual(shadow_module.SHADOW_VSM_VARIANCE_CAP, 0.25)
+        self.assertEqual(shadow_module.SHADOW_VSM_VARIANCE_CAP,
+                         params.spec("shadow.vsm_max_variance").default,
+                         "the default stopped sitting on the cap the note speaks about")
+
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1201,5 +1201,107 @@ class ReadmeTableTest(unittest.TestCase):
 
 
 
+class DeclaredRangeReachesTheShaderTest(unittest.TestCase):
+    """A published bound has to be a bound the shader honours.
+
+    ``taa.clamp`` shipped ``minimum=0.0`` while ``cs_taa`` packs the neighbourhood width through
+    ``max(par.taa_clamp, 0.05)``: the bottom stop and the stop above it painted the same frame, and
+    nothing between the panel and the WGSL compared the two numbers. The row was then narrowed to
+    the reachable floor, so the invariant worth keeping is not any particular value but the relation
+    -- the declared minimum is never below the floor the shader applies, and a value under the floor
+    is refused with the bounds named instead of rewritten on its way into a lane.
+
+    Device-free: the floor is read out of ``arp_post.wgsl`` through the same loader the renderer
+    uses, the lane is packed by ``abi.pack_params``, and no device is asked for.
+    """
+
+    def shader_floors(self, module):
+        """``{wgsl field: floor}`` for every ``max(par.field, K)`` in a shader's live text."""
+        import re
+
+        from atreeviewer.render.advrender import loader
+
+        pattern = re.compile(r"max\(par\.([a-z0-9_]+),\s*([0-9.eE+-]+)\)")
+        text = loader.read_arp_file(module)
+        body = loader._without_comments(text)
+        found = {}
+        for field, value in pattern.findall(body):
+            floor = float(value)
+            if field in found and found[field] != floor:
+                self.fail("%s.%s is floored twice, at %g and %g"
+                          % (module, field, found[field], floor))
+            found[field] = floor
+        return found
+
+    def test_taa_clamp_declares_the_floor_the_shader_applies(self):
+        floors = self.shader_floors("arp_post")
+        self.assertIn("taa_clamp", floors,
+                      "cs_taa stopped flooring the clamp, so the row's minimum is a free number "
+                      "and this tie has to be retired with the floor")
+        row = params.spec("taa.clamp")
+        self.assertLessEqual(floors["taa_clamp"], row.minimum,
+                             "arp_post.wgsl floors par.taa_clamp at %g while the row publishes a "
+                             "minimum of %g: the stops between them are one picture"
+                             % (floors["taa_clamp"], row.minimum))
+
+    def test_every_slider_stop_is_one_the_shader_honours(self):
+        floors = self.shader_floors("arp_post")
+        floor = floors["taa_clamp"]
+        row = params.spec("taa.clamp")
+        stop = row.minimum
+        seen = 0
+        while stop <= row.maximum + 1.0e-9:
+            self.assertGreaterEqual(round(stop, 6), floor,
+                                    "the stop %g is floored to %g by the shader" % (stop, floor))
+            stop = round(stop + row.step, 6)
+            seen += 1
+        self.assertGreaterEqual(seen, 3, "the sweep walked no stops")
+
+    def test_a_value_below_the_floor_is_refused_with_the_bounds_named(self):
+        """An input of 0 does not reach the shader at all, floored or otherwise."""
+        for raw in ("0", 0, 0.0, "0.04", -1):
+            with self.assertRaises(ValueError) as caught:
+                params.coerce("taa.clamp", raw)
+            message = str(caught.exception)
+            self.assertTrue(message.isascii(), message)
+            self.assertNotIn("\n", message, message)
+            self.assertIn("taa.clamp", message)
+            self.assertIn("0.05", message, "the refusal does not name the reachable minimum")
+            self.assertIn("2", message, "the refusal does not name the ceiling")
+
+    def test_the_lane_a_reachable_floor_packs_as_the_value_asked(self):
+        """0.05 arrives as 0.05: the floor is inside the range, so ``max()`` is a pass-through."""
+        import struct
+
+        from atreeviewer.render.advrender import abi
+
+        row = params.spec("taa.clamp")
+        lane = params.lane_map()["taa.clamp"]
+        for value in (row.minimum, row.default, row.maximum):
+            state = dict(params.defaults())
+            state["taa.clamp"] = value
+            data = abi.pack_params(state)
+            packed = struct.unpack_from("<f", data, lane * 4)[0]
+            self.assertAlmostEqual(value, packed, places=6,
+                                   msg="the lane disagrees with the state for %g" % value)
+
+    def test_the_floor_guard_is_the_epsilon_and_not_the_max(self):
+        """Why 0.05 was never a crash guard: the degenerate box is what ``+ 1.0e-4`` is for.
+
+        With the multiplier at zero ``half`` is the flat 1.0e-4 tail -- a box no history sample
+        survives, not a divide by nothing -- so the floor was a tightness choice. It stays because
+        the row now names it as its minimum, and this case is here so the next reader checks the
+        arithmetic instead of assuming the floor is load bearing.
+        """
+        from atreeviewer.render.advrender import loader
+
+        body = loader._without_comments(loader.read_arp_file("arp_post"))
+        self.assertIn("* max(par.taa_clamp, 0.05)", " ".join(body.split()))
+        self.assertIn("+ vec3<f32>(1.0e-4)", " ".join(body.split()))
+        self.assertNotIn("/ max(par.taa_clamp", body,
+                         "taa.clamp became a divisor; a floor of 0.05 would then be load bearing")
+
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main(verbosity=2)
