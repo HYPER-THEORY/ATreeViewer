@@ -74,7 +74,12 @@ NVIDIA GeForce RTX 4070 SUPER, DiscreteGPU, backend Vulkan, adapter
 "b" power preference, wgpu-py 0.33.0, Windows 10 (build 22631). That record also
 carries the verdict the tool reached here -- the 146 leaf nodes in their mesh representation
 inside the ceiling at every resolution, the same set in voxel LOD0 outside it -- and the
-card state each number was taken in, because this box shares its GPU with other processes.
+card state each number was taken in, because this box shares its GPU with other processes. Its
+whole ``arp`` column is VOID and the file says so: not one frame of any cell recorded there carried
+the ``atree-arp-frame`` encoder, and each ``arp=on`` PNG hashed equal to its ``arp=off`` partner, so
+that grid timed the shipped path twice and never measured ARP. The numbers are kept -- they are the
+history of what this instrument measured -- and the two guards above are what make that failure
+impossible to repeat unnoticed.
 
 The two voxel levers, and why a swept row has to prove it moved
 ----------------------------------------------------------------
@@ -108,6 +113,23 @@ Because a refusal is invisible at the clock, every cell carries its own evidence
   ``ViewerRenderer.stats()`` for the backend and granularity the frame really used, which outranks
   the CLI reply, and :func:`_decline_delta` counts the voxel decline counters over just this cell,
   since one renderer serves the whole run.
+* which encoder the timed frames actually held (:func:`arp_frame_encoder_defects`), checked against
+  the cell's own ``arp`` value: an ``arp=on`` cell needs at least one frame carrying
+  ``atree-arp-frame`` and an ``arp=off`` cell must carry none. ``renderer.py`` hands an ARP frame to
+  ``_render_arp``, which never creates ``atree-frame``, so the label is the only proof that an
+  ``arp`` row timed the pipeline it names -- ``stats()["arp"]["enabled"]`` answers for the session's
+  flag, and a renderer whose ARP modules are missing, or whose last ARP frame failed, degrades to
+  the shipped path with that flag still true. The per-frame label sets ride in the cell JSON as
+  ``encoder_labels`` and ``frame_encoder_labels``, so the claim stays auditable after the run
+  instead of being checked only in the moment. All six ``arp=on`` cells of the recorded baseline
+  failed this test: their frames held ``atree-frame`` and nothing else.
+* and the same question asked of the pixels (:func:`pair_arp_pictures`,
+  :func:`arp_picture_defects`): each frame PNG of the cell is hashed against the same frame index of
+  the arp=off twin of that arm at the same size, and an ``arp=on`` cell whose frames all equal their
+  partners is void. Equal pictures across a pipeline switch are the signature of a fallback, not a
+  result about ARP; the sentence stays distinct from the encoder one, so a reader can tell "ARP did
+  not run" from "ARP ran and changed nothing". All 120 on/off frame pairs of the recorded baseline
+  are byte-identical, frame for frame, which is the half of it this guard sees.
 * one graded picture per cell (:func:`picture_evidence`): foreground coverage against the contract
   background model from ``tests.harness._foreground_mask``, the distinct colour levels, the black
   share, and the PNG path. Coverage of zero, one flat colour, or a failed readback invalidates.
@@ -232,6 +254,7 @@ nothing else moved.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import statistics
@@ -274,6 +297,17 @@ NS_PER_MS = 1.0e6
 #: submission of it (``renderer.py`` builds ``atree-frame``, submits it, and opens the
 #: separate ``atree-readback`` only later), so the ceiling is checked on this one.
 FRAME_ENCODER = "atree-frame"
+
+#: The label the product gives the encoder of an ARP frame instead of ``atree-frame``.
+#: ``renderer.py`` returns ``self._render_arp(view, width, height)`` from the top of the frame,
+#: before the shipped encoder is created, and :func:`_render_arp` opens ``atree-arp-frame``. The
+#: two labels are therefore mutually exclusive for one frame, which makes the label the only
+#: evidence that survives a session believing its own switch: ``stats()["arp"]["enabled"]`` answers
+#: True for a frame that fell back to the shipped path because the ARP modules were missing or a
+#: previous ARP frame failed. Every ``arp`` column this repo recorded did exactly that -- see the
+#: void notice in ``tools/gpu_frame_time_baseline.json`` -- so the label, not the flag, is what an
+#: ``arp=on`` row now has to show.
+ARP_FRAME_ENCODER = "atree-arp-frame"
 
 EXIT_OK = 0
 EXIT_USAGE = 1
@@ -1367,13 +1401,225 @@ def material_lanes(report: Dict[str, Any]) -> Dict[str, Any]:
     return lanes
 
 
+def frame_encoder_labels(timing: Dict[str, Any]) -> Optional[List[List[str]]]:
+    """One sorted list of encoder labels per timed frame, or ``None`` if the cell recorded none.
+
+    Reads the ``encoder_labels`` lane :func:`time_frames` writes, and falls back to the keys of each
+    frame's ``encoder_ms`` so a record written before that lane existed is still auditable. ``None``
+    means this timing carries no per-frame evidence at all, and the guard says nothing about it --
+    the same rule :func:`cell_defects` applies to a channel it could not read back, so a lane the
+    instrument never took cannot be either a pass or a defect.
+    """
+    rows = timing.get("frames")
+    if not isinstance(rows, list) or not rows:
+        return None
+    out: List[List[str]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        labels = row.get("encoder_labels")
+        if labels is None:
+            labels = sorted((row.get("encoder_ms") or {}).keys())
+        out.append(sorted(str(name) for name in labels))
+    return out or None
+
+
+def _label_summary(labels: Sequence[Sequence[str]]) -> str:
+    """The distinct per-frame encoder label sets, each with the number of frames that held it."""
+    counts: Dict[str, int] = {}
+    for frame in labels:
+        key = ", ".join("'%s'" % name for name in frame) or "(no encoder was bracketed)"
+        counts[key] = counts.get(key, 0) + 1
+    return "; ".join("%s x%d" % (key, counts[key]) for key in sorted(counts))
+
+
+def _sha256_file(path: str) -> str:
+    """sha256 of a file's bytes, chunked so a 1080p PNG costs nothing."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def arp_frame_encoder_defects(record: Dict[str, Any], timing: Dict[str, Any]) -> List[str]:
+    """Did the frames this cell timed belong to the pipeline the row says they belong to?
+
+    ``--arp`` is a request; the encoder label of the frame is the fact. An ARP frame is built inside
+    ``renderer._render_arp`` under ``atree-arp-frame`` and never creates ``atree-frame``, so a
+    frame holding only ``atree-frame`` was drawn by the shipped path no matter what
+    ``stats()["arp"]["enabled"]`` answers -- that flag reports the session's wish, and the renderer
+    degrades to the shipped path on its own when ``_ensure_arp`` finds the ARP modules missing or a
+    previous ARP frame failed.
+
+    This guard exists because :func:`FrameProbe.collect` keys ``gpu_ms`` on
+    ``spans.get(FRAME_ENCODER, max(spans.values()))``: the instrument CAN time an ARP frame through
+    that fallback, so a wrong pipeline produced a plausible number instead of an error, and the
+    ``arp`` column of ``tools/gpu_frame_time_baseline.json`` certified six cells that way. The
+    fallback stays (an encoder rename must not kill a measurement) and the label check is what stops
+    it passing a frame it was never asked to time.
+
+    An ``arp`` of ``none`` -- the cell that drove no ARP verb -- gets no sentence either way, and
+    neither does a timing that recorded no frames: both are unrecorded, not proven.
+    """
+    asked = str(record.get("arp", "")).strip().lower()
+    if asked not in ("on", "off"):
+        return []
+    labels = frame_encoder_labels(timing)
+    if labels is None:
+        return []
+    holders = [index for index, frame in enumerate(labels) if ARP_FRAME_ENCODER in frame]
+    seen = _label_summary(labels)
+    if asked == "on" and not holders:
+        return ["not one of the %d timed frames held an '%s' encoder span, they held %s, while the "
+                "cell asked for arp on: every frame fell back to the shipped path, so this row "
+                "timed the shipped pipeline a second time and no ARP frame was measured here"
+                % (len(labels), ARP_FRAME_ENCODER, seen)]
+    if asked == "off" and holders:
+        return ["%d of the %d timed frames held an '%s' encoder span, they held %s, while the cell "
+                "asked for arp off: ARP drew part of what this row reports as the shipped path"
+                % (len(holders), len(labels), ARP_FRAME_ENCODER, seen)]
+    return []
+
+
+def frame_pngs(timing: Dict[str, Any]) -> List[str]:
+    """The frame PNGs this timing photographed, in frame order, with forward slashes.
+
+    Three shapes, newest first: ``frames[i]["png"]`` while the cell is still in the process,
+    ``pngs`` once :func:`main` has flattened the list and dropped the per-frame key (which is what
+    a record file on disk holds), and the single graded ``picture["png"]`` for a cell that only kept
+    the frame it graded. A cell that wrote nothing returns an empty list, which the pairing rule
+    below reads as "not comparable" rather than as "identical".
+    """
+    rows = timing.get("frames")
+    if isinstance(rows, list):
+        paths = [str(row["png"]).replace("\\", "/") for row in rows
+                 if isinstance(row, dict) and row.get("png")]
+        if paths:
+            return paths
+    listed = timing.get("pngs")
+    if isinstance(listed, (list, tuple)):
+        paths = [str(path).replace("\\", "/") for path in listed if path]
+        if paths:
+            return sorted(paths)
+    graded = str((timing.get("picture") or {}).get("png") or "").replace("\\", "/")
+    return [graded] if graded else []
+
+
+def _picture_identity(on: Dict[str, Any], off: Dict[str, Any]) -> Dict[str, Any]:
+    """Hash every frame PNG of one arp=on / arp=off pair and report what the bytes said.
+
+    Frames are compared in order, so the claim is about the same frame of the two cells and not
+    about two sets that happen to contain the same pictures. ``compared`` says whether the pair
+    could be hashed at all; a pair that could not is neither a pass nor a defect, because the
+    instrument has no evidence about it.
+    """
+    on_pngs, off_pngs = frame_pngs(on), frame_pngs(off)
+    lane: Dict[str, Any] = {"compared": False, "identical": False,
+                            "on_frames": len(on_pngs), "off_frames": len(off_pngs)}
+    if not on_pngs or not off_pngs:
+        lane["reason"] = ("the arp=on cell left %d frame PNG(s) and its arp=off twin %d, so this "
+                          "pair was never photographed twice" % (len(on_pngs), len(off_pngs)))
+        return lane
+    if len(on_pngs) != len(off_pngs):
+        lane["reason"] = ("the pair photographed a different number of frames (%d on, %d off), so "
+                          "there is no frame-by-frame comparison to make"
+                          % (len(on_pngs), len(off_pngs)))
+        return lane
+    pairs: List[Dict[str, Any]] = []
+    try:
+        for index, (path_on, path_off) in enumerate(zip(on_pngs, off_pngs)):
+            pair: Dict[str, Any] = {"frame": index, "on_png": path_on, "off_png": path_off,
+                                    "on_bytes": int(os.path.getsize(path_on)),
+                                    "off_bytes": int(os.path.getsize(path_off))}
+            pair["on_sha256"] = _sha256_file(path_on)
+            pair["off_sha256"] = _sha256_file(path_off)
+            pair["equal"] = bool(pair["on_sha256"] == pair["off_sha256"])
+            pairs.append(pair)
+    except OSError as exc:
+        lane["reason"] = "could not hash the frame PNGs of this pair: %s" % _one_line(exc)
+        return lane
+    lane["pairs"] = pairs
+    lane["compared"] = True
+    lane["identical_frames"] = sum(1 for pair in pairs if pair["equal"])
+    lane["identical"] = bool(lane["identical_frames"] == len(pairs))
+    return lane
+
+
+def pair_arp_pictures(records: Sequence[Dict[str, Any]]) -> None:
+    """Attach each arp=on cell's picture identity against its arp=off twin, in place.
+
+    The pair is the same arm, node set and voxel switches at the same width and height, so the only
+    thing the two rows claim to differ in is the pipeline mode. Bytes matching across that pair are
+    not a finding about the two pipelines -- they are what a fallback leaves behind, which is the
+    state the recorded baseline got to: all 120 on/off frame pairs in the grid hashed equal.
+
+    The lane goes onto BOTH cells so the off cell's JSON shows it was the comparison's partner, and
+    :func:`arp_picture_defects` voids only the on cell: an arp=off frame equal to the shipped path
+    is precisely what it claims to be, and voiding it too would discard the only valid half of the
+    pair. This is a byte comparison of the frame files, not a judgement of what the tree looks like.
+    """
+    groups: Dict[Any, Dict[str, Dict[str, Any]]] = {}
+    for record in records:
+        for timing in record.get("timings") or []:
+            key = (str(record.get("arm")), str(record.get("node_set")),
+                   str(record.get("backend")), str(record.get("granularity")),
+                   int(timing.get("width") or 0), int(timing.get("height") or 0))
+            groups.setdefault(key, {})[str(record.get("arp", "none"))] = timing
+    for cells in groups.values():
+        on, off = cells.get("on"), cells.get("off")
+        if on is None or off is None:
+            continue
+        lane = _picture_identity(on, off)
+        on["arp_picture_identity"] = dict(lane, role="on")
+        off["arp_picture_identity"] = dict(lane, role="off")
+
+
+def arp_picture_defects(record: Dict[str, Any], timing: Dict[str, Any]) -> List[str]:
+    """The pixel half of the same argument: an arp=on frame identical to its arp=off partner.
+
+    Kept apart from :func:`arp_frame_encoder_defects` on purpose, because the two sentences answer
+    two different questions and a reader has to be able to tell them apart. No ARP encoder in the
+    frames means ARP did not run; an ARP encoder plus an unchanged picture means ARP ran and this
+    still cannot be quoted as a result about ARP. The first case is a broken cell, the second a
+    null pair, and both are void rather than a pass.
+    """
+    lane = timing.get("arp_picture_identity") or {}
+    if str(record.get("arp", "")).strip().lower() != "on":
+        return []
+    if not lane.get("compared"):
+        return []
+    if not lane.get("identical"):
+        return []
+    size = "%dx%d" % (int(timing.get("width") or 0), int(timing.get("height") or 0))
+    pairs = lane.get("pairs") or []
+    first = pairs[0] if pairs else {}
+    detail = ("frame %s: %s vs %s, %s bytes, both sha256 %s"
+              % (first.get("frame"), str(first.get("on_png") or "?").rsplit("/", 1)[-1],
+                 str(first.get("off_png") or "?").rsplit("/", 1)[-1],
+                 first.get("on_bytes"), str(first.get("on_sha256") or "")[:16]))
+    count = len(pairs)
+    labels = frame_encoder_labels(timing) or []
+    if any(ARP_FRAME_ENCODER in frame for frame in labels):
+        return ["every one of the %d arp=on frame PNGs of this cell is byte-identical to its "
+                "arp=off twin of the same arm at %s (%s), and these frames did hold an '%s' "
+                "encoder, so ARP ran and changed nothing in this picture: the pair measures no "
+                "difference between the pipelines and it certifies neither"
+                % (count, size, detail, ARP_FRAME_ENCODER)]
+    return ["every one of the %d arp=on frame PNGs of this cell is byte-identical to its arp=off "
+            "twin of the same arm at %s (%s), which is the signature of a frame that never left "
+            "the shipped path and not a finding about the two pipelines; read it beside the "
+            "encoder sentence above, which names what ran" % (count, size, detail)]
+
+
 def cell_defects(record: Dict[str, Any], timing: Dict[str, Any]) -> List[str]:
     """Every reason this cell may not be read as a pass, in the order a reader checks them.
 
     An empty list means the cell is a measurement of the scene it names: the draw set held the
     whole node set the arm could name, the arm named the whole set that was asked for, every
     setting verb was accepted and landed on the renderer unchanged, the frame it drew contains
-    geometry that this instrument can photograph, and every material row that was asked for applied.
+    geometry that this instrument can photograph, every material row that was asked for applied, and
+    the encoder inside the timed frames is the one the row's ``arp`` value says it should be.
     Anything else makes the millisecond figure a statement about some other picture, and a cheap
     wrong picture is exactly how this project produced two false passes under the 5 ms ceiling.
     """
@@ -1415,6 +1661,12 @@ def cell_defects(record: Dict[str, Any], timing: Dict[str, Any]) -> List[str]:
                 defects.append("renderer reports arp enabled %s, the cell asked for %s, so the "
                                "session flag and the frame disagree"
                                % (reported.get("arp_enabled"), arp_lane.get("requested")))
+    # The lane above only ever reports the SESSION's flag, which is why six arp=on cells could be
+    # certified while every one of their frames ran the shipped path. The encoder label inside the
+    # frames is the fact about which pipeline ran, and the picture identity against the arp=off twin
+    # is the same question asked of the bytes instead of the labels.
+    defects.extend(arp_frame_encoder_defects(record, timing))
+    defects.extend(arp_picture_defects(record, timing))
     picture = timing.get("picture") or {}
     if picture.get("error"):
         defects.append("the frame's pixels could not be graded: %s" % picture["error"])
@@ -1554,6 +1806,9 @@ def time_frames(controller: Any, renderer: Any, width: int, height: int,
             row = {
                 "gpu_ms": round(frame["gpu_ms"], 6),
                 "encoder_ms": {k: round(v, 6) for k, v in frame["encoder_ms"].items()},
+                # The names, kept apart from the milliseconds, so that "this frame was an ARP frame"
+                # is a claim the JSON still makes after anyone has edited the numbers.
+                "encoder_labels": sorted(frame["encoder_ms"]),
                 "submission_span_ms": round(frame["submission_span_ms"], 6),
                 "pass_ms": {k: round(v, 6) for k, v in frame["pass_ms"].items()},
                 "cpu_render_ms": round(float(_cpu_ms(renderer)), 3),
@@ -1635,6 +1890,12 @@ def time_frames(controller: Any, renderer: Any, width: int, height: int,
         "texture_state": textures,
         "pass_ms_median": {name: round(statistics.median(vals), 4)
                            for name, vals in sorted(per_pass.items())},
+        # Which pipeline the timed frames really were, recorded rather than only judged: the counts
+        # ride in the cell JSON so a future reader can re-run
+        # :func:`arp_frame_encoder_defects` against the file instead of trusting this run.
+        "frame_encoder_labels": [list(row["encoder_labels"]) for row in rows],
+        "arp_encoder_frames": sum(1 for row in rows
+                                  if ARP_FRAME_ENCODER in row["encoder_labels"]),
         "frames": rows,
     }
 
@@ -1833,8 +2094,8 @@ def defect_lines(records: Sequence[Dict[str, Any]]) -> str:
                 lines.append("%s: %s" % (head, defect))
     if clean == total and total:
         lines.append("  no defect: all %d cells drew their set, every setting verb was accepted "
-                     "and reported back unchanged by the renderer, and every frame held a "
-                     "photographable picture" % total)
+                     "and reported back unchanged by the renderer, every frame carried the encoder "
+                     "its arp value names, and every frame held a photographable picture" % total)
     elif clean:
         lines.append("  %d of %d cells are quotable, the rest carry a defect above"
                      % (clean, total))
@@ -2342,6 +2603,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # One verdict per cell, computed once and shared by the printed table, the record and the exit
     # code, so a run cannot say "yes" in a column and 0 at the door. A defective cell is never
     # counted as a ceiling breach: its milliseconds describe some other picture.
+    # Both of the ARP guards are questions about a PAIR of cells, so they can only be settled once
+    # every cell of the sweep exists: the encoder labels are already per cell, the picture identity
+    # needs the arp=off twin this arp=on row is being compared with.
+    pair_arp_pictures(records)
     verdicts = [(r, t, cell_defects(r, t)) for r in records for t in r["timings"]]
     certified = [(r, t) for r, t, defects in verdicts if not defects]
     broken = [(r, t, defects) for r, t, defects in verdicts if defects]

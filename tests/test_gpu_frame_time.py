@@ -30,7 +30,15 @@ What is asserted instead:
    accepted, the tokens the renderer reports it used, the node and voxel counts behind the
    frame, and a picture grading of the frame itself -- and a cell that lacks any of it is
    reported invalid and cannot pass, which is exit 6 rather than a renumbered exit 3;
-10. an arm that has no lever gets one row, not a fake sweep.
+10. an ``arp`` row is judged on the pipeline its frames actually ran: at least one timed frame has
+    to carry the ``atree-arp-frame`` encoder for ``arp=on``, and none may carry it for ``arp=off``;
+    an ``arp=on`` picture that is byte-identical to its ``arp=off`` twin at the same size is void
+    as well, with a sentence of its own so a reader can tell "ARP did not run" from "ARP ran and
+    changed nothing". Both halves are needed: ``tools/gpu_frame_time_baseline.json`` recorded six
+    ``arp=on`` cells whose every frame held ``atree-frame``, whose PNGs hashed equal to the off
+    cells', and whose session flag still answered ``enabled``. The per-frame label sets ride in the
+    cell JSON, so the claim can be re-checked after the run and not only during it;
+11. an arm that has no lever gets one row, not a fake sweep.
 
 Everything GPU-side is skipped when the tier is not ``--full`` or the device cannot be
 asked for timestamps. A device without ``timestamp-query`` is a capability the instrument
@@ -238,6 +246,34 @@ class GpuFrameTimeTest(_ProbeCase):
         self.assertEqual(tuple(pixels.shape[:2]), (360, 640))
         self.assertGreaterEqual(len(color_histogram(pixels, 8)), 2,
                                 "the timed frame holds no colors at all")
+
+    def test_every_timed_frame_records_the_encoder_it_ran_under(self) -> None:
+        """The pipeline claim survives the run, because the labels are written into the record.
+
+        ``arp_frame_encoder_defects`` is only re-checkable afterwards by a reader of the JSON if
+        :func:`time_frames` writes the per-frame label sets down, so this reads them back off a real
+        frame. The shipped path measured here is the one every ``arp=on`` cell of
+        ``tools/gpu_frame_time_baseline.json`` timed: it holds ``atree-frame`` and no
+        ``atree-arp-frame``, which is exactly what makes those rows void rather than ARP results.
+        """
+        timing = self._timings(self.leaves[:6], self.HEAVY_ARM)
+        labels = timing["frame_encoder_labels"]
+        self.assertEqual(len(labels), int(timing["samples"]))
+        self.assertEqual(labels, [sorted(row["encoder_ms"]) for row in timing["frames"]])
+        self.assertTrue(all(self.tool.FRAME_ENCODER in names for names in labels), labels)
+        self.assertNotIn(self.tool.ARP_FRAME_ENCODER,
+                         [name for names in labels for name in names],
+                         "an arp=off frame must not be bracketed by the ARP encoder")
+        self.assertEqual(int(timing["arp_encoder_frames"]), 0)
+        record = {"arm": "voxel0", "arp": "off", "backend": "hardware",
+                  "granularity": "voxel", "node_set": "leaves", "items": 6, "rows": 1,
+                  "triangles": 0, "voxels": 1000, "nodes_named": 6,
+                  "nodes_skipped_by_arm": 0, "materials": {}, "settings": {}}
+        self.assertEqual(self.tool.arp_frame_encoder_defects(record, timing), [])
+        record["arp"] = "on"
+        self.assertTrue(any("no ARP frame was measured here" in line
+                            for line in self.tool.arp_frame_encoder_defects(record, timing)),
+                        "the same frames under an arp=on row are void")
 
     def test_measurement_is_monotone_in_work(self) -> None:
         """Nothing drawn is cheaper than a few nodes, which is cheaper than everything.
@@ -1273,6 +1309,315 @@ class RowValidityTest(unittest.TestCase):
         quiet = tool.defect_lines([dict(clean, timings=[clean_timing])])
         self.assertIn("no defect", quiet)
         self.assertIn("cell validity", quiet)
+
+    def _arp_frames(self, *label_sets):
+        """A ``frames`` list in the shape :func:`time_frames` writes, one entry per label set."""
+        return [{"gpu_ms": 1.5, "encoder_ms": {name: 1.5 for name in names},
+                 "encoder_labels": sorted(names)} for names in label_sets]
+
+    def test_an_arp_on_cell_that_never_ran_arp_is_void(self) -> None:
+        """The recorded baseline's every arp=on frame held ``atree-frame``, and that is no evidence.
+
+        Measured from the record files: all six ``arp=on`` cells of
+        ``tools/gpu_frame_time_baseline.json`` held the shipped encoder in every timed frame and
+        never once the ``atree-arp-frame`` one, because ``renderer.py`` hands an ARP frame to
+        ``_render_arp`` before it creates ``atree-frame``, and ``stats()["arp"]["enabled"]``
+        answers True for a session whose frames fell straight back out of ARP.
+        ``FrameProbe.collect`` then keys
+        ``gpu_ms`` on the widest span it did see, so the run produced a number instead of an error
+        and certified it. The cell has to be void, not quietly reinterpreted.
+        """
+        tool = self.tool
+        record, timing = self._cell({"arp": "on"},
+                                    {"frames": self._arp_frames(["atree-frame"],
+                                                                ["atree-frame"])})
+        defects = tool.cell_defects(record, timing)
+        self.assertTrue(any("atree-arp-frame" in line for line in defects), defects)
+        self.assertTrue(any("no ARP frame was measured here" in line for line in defects), defects)
+        self.assertTrue(any("asked for arp on" in line for line in defects),
+                        "the sentence has to name what the cell asked for: %s" % defects)
+        self.assertTrue(any("'atree-frame' x2" in line for line in defects),
+                        "and what the frames actually held: %s" % defects)
+        self.assertFalse(tool.cell_certified(record, timing, 5.0))
+        table = tool.format_table([dict(record, timings=[timing])], 5.0)
+        self.assertNotIn("yes", table)
+        self.assertIn("invalid", table)
+        text = tool.defect_lines([dict(record, timings=[timing])])
+        self.assertIn("fell back to the shipped path", text)
+        code, breach, invalid = tool.run_verdict([(record, timing, defects)], 5.0)
+        self.assertEqual(code, tool.EXIT_INVALID_CELLS)
+        self.assertEqual(breach, [], "a fallback frame has no milliseconds worth calling a breach")
+        self.assertIn("arp=on", invalid[0])
+
+    def test_an_arp_on_cell_with_a_real_arp_frame_certifies(self) -> None:
+        """The guard voids a claim, not a pipeline: one genuine ARP frame is what it asks for."""
+        record, timing = self._cell({"arp": "on"},
+                                    {"frames": self._arp_frames(["atree-arp-frame"],
+                                                                ["atree-arp-frame"])})
+        self.assertEqual(self.tool.cell_defects(record, timing), [])
+        self.assertTrue(self.tool.cell_certified(record, timing, 5.0))
+        # A frame of the set that fell back is visible in the lane and does not void the cell:
+        # the rule is "at least one ARP frame", and the per-frame counts ride in the JSON so a
+        # reader can see the mix rather than being told only that the cell passed.
+        mixed, mixed_timing = self._cell({"arp": "on"},
+                                         {"frames": self._arp_frames(["atree-frame"],
+                                                                     ["atree-arp-frame"])})
+        self.assertEqual(self.tool.cell_defects(mixed, mixed_timing), [])
+        self.assertEqual(self.tool.frame_encoder_labels(mixed_timing),
+                         [["atree-frame"], ["atree-arp-frame"]])
+
+    def test_an_arp_off_cell_that_ran_arp_is_void_too(self) -> None:
+        """The symmetric half: a row sold as the shipped path that turns out to hold ARP frames."""
+        record, timing = self._cell({"arp": "off"},
+                                    {"frames": self._arp_frames(["atree-arp-frame"])})
+        defects = self.tool.cell_defects(record, timing)
+        self.assertTrue(any("asked for arp off" in line for line in defects), defects)
+        self.assertTrue(any("atree-arp-frame" in line for line in defects), defects)
+        self.assertFalse(self.tool.cell_certified(record, timing, 5.0))
+
+    def test_the_encoder_rule_waits_on_recorded_evidence_it_does_not_invent(self) -> None:
+        """A cell with no per-frame lane says "unrecorded"; it is neither proof nor refutation.
+
+        Two shapes are checked here. A hand built timing with no ``frames`` at all cannot claim an
+        ARP frame and cannot be accused of missing one -- the same rule the unreadable channel
+        follows -- while a record that keeps ``encoder_ms`` but predates the ``encoder_labels`` lane
+        is still judged from the keys it does hold, because those keys are what the probe timed.
+        """
+        tool = self.tool
+        record, timing = self._cell({"arp": "on"})
+        self.assertIsNone(tool.frame_encoder_labels(timing))
+        self.assertEqual(tool.cell_defects(record, timing), [])
+        legacy = [{"gpu_ms": 1.5, "encoder_ms": {"atree-frame": 5.59}}]
+        record, timing = self._cell({"arp": "on"}, {"frames": legacy})
+        self.assertEqual(tool.frame_encoder_labels(timing), [["atree-frame"]])
+        self.assertTrue(any("atree-arp-frame" in line
+                            for line in tool.cell_defects(record, timing)))
+        record, timing = self._cell({"arp": "none"},
+                                    {"frames": self._arp_frames(["atree-frame"])})
+        self.assertEqual(tool.cell_defects(record, timing), [],
+                         "arp none drove no ARP verb, so it makes no pipeline claim either way")
+
+
+class ArpPictureIdentityTest(unittest.TestCase):
+    """An arp=on PNG whose bytes equal its arp=off twin is the mark of a fallback.
+
+    The recorded baseline stated this as a finding -- "for every arm x size pair the off frame and
+    the on frame were pixel-identical, and the timing difference is inside the contention spread" --
+    for six pairs in which ARP never ran at all. Equality across a pipeline switch cannot separate
+    two pipelines, so the pair is void; the sentence is kept distinct from the encoder one because
+    "ARP did not run" and "ARP ran and changed nothing" are different facts to hand on. These cases
+    build both cells by hand with real temporary files, so they run with no GPU at all.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tool = _load_tool()
+
+    def _pair(self, on_payload, off_payload, on_labels=("atree-arp-frame",),
+              off_labels=("atree-frame",), size=(640, 360)):
+        """Two cells of one arm, one node set and one size, differing only in ``arp``."""
+        import tempfile
+
+        staging = tempfile.mkdtemp(prefix="atree_gpu_frame_time_identity_")
+        cells = []
+        for arp, payload, labels in (("on", on_payload, on_labels),
+                                     ("off", off_payload, off_labels)):
+            path = os.path.join(staging, "mesh_%s_%dx%d.png" % (arp, size[0], size[1]))
+            with open(path, "wb") as handle:
+                handle.write(payload)
+            record = {"arm": "mesh", "arp": arp, "backend": "n/a", "granularity": "n/a",
+                      "node_set": "leaves", "nodes_named": 146, "nodes_skipped_by_arm": 0,
+                      "items": 146, "rows": 3, "triangles": 400000, "voxels": 0,
+                      "materials": {}, "settings": {"channel": _lane("base_color")}}
+            timing = _clean_timing(self.tool, "hardware", "voxel")
+            timing["width"], timing["height"] = size
+            timing["picture"] = {"coverage": 0.2, "black_fraction": 0.0,
+                                 "distinct_rgb_levels": 900, "all_one_colour": False,
+                                 "png": path.replace("\\", "/")}
+            timing["frames"] = [{"gpu_ms": 1.5, "encoder_ms": {n: 1.5 for n in labels},
+                                 "encoder_labels": sorted(labels)}]
+            record["timings"] = [timing]
+            cells.append((record, timing))
+        return [cells[0][0], cells[1][0]], cells
+
+    def test_identical_pictures_void_the_on_cell_even_when_arp_ran(self) -> None:
+        """The distinct sentence: ARP ran, and the picture says the pair proves nothing."""
+        tool = self.tool
+        records, cells = self._pair(b"THE SAME BYTES", b"THE SAME BYTES",
+                                   on_labels=("atree-arp-frame",))
+        on, on_timing = cells[0]
+        off, off_timing = cells[1]
+        tool.pair_arp_pictures(records)
+        self.assertTrue(on_timing["arp_picture_identity"]["identical"])
+        self.assertTrue(on_timing["arp_picture_identity"]["compared"])
+        defects = tool.cell_defects(on, on_timing)
+        self.assertEqual(len(defects), 1, defects)
+        self.assertIn("byte-identical", defects[0])
+        self.assertIn("ARP ran and changed nothing", defects[0])
+        self.assertIn("640x360", defects[0], "the size the pair was compared at")
+        self.assertIn("sha256", defects[0], "and the digests that said so")
+        self.assertNotIn("fell back", defects[0],
+                         "this cell's frames did hold an ARP encoder: %s" % defects[0])
+        self.assertFalse(tool.cell_certified(on, on_timing, 5.0))
+        self.assertEqual(tool.cell_defects(off, off_timing), [],
+                         "the arp=off row is exactly what it claims, so it keeps its measurement")
+        code, breach, invalid = tool.run_verdict([(on, on_timing, defects)], 5.0)
+        self.assertEqual(code, tool.EXIT_INVALID_CELLS)
+        self.assertEqual(breach, [])
+
+    def test_a_fallback_pair_is_told_apart_from_a_null_pair(self) -> None:
+        """Two sentences, two facts: the encoder one says ARP never ran, the pixel one agrees."""
+        tool = self.tool
+        records, cells = self._pair(b"THE SAME BYTES", b"THE SAME BYTES",
+                                    on_labels=("atree-frame",))
+        on, on_timing = cells[0]
+        tool.pair_arp_pictures(records)
+        defects = tool.cell_defects(on, on_timing)
+        encoder = [line for line in defects if "atree-arp-frame" in line and "timed frames" in line]
+        pixels = [line for line in defects if "byte-identical" in line]
+        self.assertEqual(len(encoder), 1, defects)
+        self.assertEqual(len(pixels), 1, defects)
+        self.assertNotEqual(encoder[0], pixels[0])
+        self.assertIn("no ARP frame was measured here", encoder[0])
+        self.assertIn("signature of a frame that never left the shipped path", pixels[0])
+        self.assertIn("ARP ran and changed nothing" in pixels[0], [False],
+                      "the pixel sentence must not claim ARP ran here: %s" % pixels[0])
+        self.assertFalse(tool.cell_certified(on, on_timing, 5.0))
+
+    def test_a_pair_that_differs_certifies_and_says_so_by_digest(self) -> None:
+        """The guard is not a ban on equal timings or similar pictures: different bytes pass."""
+        tool = self.tool
+        records, cells = self._pair(b"THE ARP PICTURE", b"THE SHIPPED PICTURE")
+        on, on_timing = cells[0]
+        off, off_timing = cells[1]
+        tool.pair_arp_pictures(records)
+        lane = on_timing["arp_picture_identity"]
+        self.assertTrue(lane["compared"])
+        self.assertFalse(lane["identical"])
+        self.assertEqual(lane["identical_frames"], 0)
+        pair = lane["pairs"][0]
+        self.assertFalse(pair["equal"])
+        self.assertNotEqual(pair["on_sha256"], pair["off_sha256"])
+        self.assertEqual(tool.cell_defects(on, on_timing), [])
+        self.assertTrue(tool.cell_certified(on, on_timing, 5.0))
+        self.assertTrue(tool.cell_certified(off, off_timing, 5.0))
+
+    def test_only_a_real_partner_of_the_same_cell_gets_compared(self) -> None:
+        """No twin, no claim: an unpaired on cell and a size mismatch both leave the lane absent.
+
+        The comparison is only meaningful against the same arm, node set, voxel switches and size,
+        which is the pairing the baseline's "arm x size pair" sentence already assumed. A run that
+        asked for ``--arp on`` alone has no off picture to compare with, and inventing one would be
+        the same kind of overreach as the fallback this whole guard exists to catch.
+        """
+        tool = self.tool
+        records, cells = self._pair(b"BYTES", b"BYTES")
+        on, on_timing = cells[0]
+        off, off_timing = cells[1]
+        self.assertEqual(tool.cell_defects(on, on_timing), [])
+        off["arp"] = "none"
+        tool.pair_arp_pictures(records)
+        self.assertNotIn("arp_picture_identity", on_timing)
+
+        records, cells = self._pair(b"BYTES", b"BYTES")
+        on, on_timing = cells[0]
+        off, off_timing = cells[1]
+        off_timing["width"], off_timing["height"] = 1280, 720
+        tool.pair_arp_pictures(records)
+        self.assertNotIn("arp_picture_identity", on_timing)
+        self.assertNotIn("arp_picture_identity", off_timing)
+        self.assertTrue(tool.cell_certified(on, on_timing, 5.0))
+
+    def test_an_ungradable_pair_reports_the_gap_it_cannot_bridge(self) -> None:
+        """One cell photographed nothing: the lane says it was never compared, and passes nobody."""
+        tool = self.tool
+        records, cells = self._pair(b"BYTES", b"BYTES")
+        on, on_timing = cells[0]
+        off, off_timing = cells[1]
+        off_timing["picture"].pop("png")
+        tool.pair_arp_pictures(records)
+        lane = on_timing["arp_picture_identity"]
+        self.assertFalse(lane["compared"])
+        self.assertFalse(lane["identical"])
+        self.assertIn("never photographed twice", lane["reason"])
+        self.assertEqual([line for line in tool.cell_defects(on, on_timing)
+                          if "byte-identical" in line], [])
+
+
+    def _pair_as_record_files(self, on_payloads, off_payloads,
+                              on_labels=("atree-arp-frame",), off_labels=("atree-frame",)):
+        """Two cells in the shape a record FILE holds: ``pngs`` set, per-frame ``png`` popped.
+
+        :func:`main` flattens ``frames[i]["png"]`` into ``timing["pngs"]`` and deletes the per-frame
+        key, so a record read back off disk -- the shape the six baseline cells point at -- has
+        nothing else to offer. The helper builds that shape rather than the in-process one.
+        """
+        import tempfile
+
+        staging = tempfile.mkdtemp(prefix="atree_gpu_frame_time_pngs_")
+        cells = []
+        for arp, payloads, labels in (("on", on_payloads, on_labels),
+                                      ("off", off_payloads, off_labels)):
+            paths = []
+            for index, payload in enumerate(payloads):
+                path = os.path.join(staging, "mesh_%s_640x360_f%02d_640x360.png" % (arp, index))
+                with open(path, "wb") as handle:
+                    handle.write(payload)
+                paths.append(path.replace("\\", "/"))
+            record = {"arm": "mesh", "arp": arp, "backend": "n/a", "granularity": "n/a",
+                      "node_set": "leaves", "nodes_named": 146, "nodes_skipped_by_arm": 0,
+                      "items": 146, "rows": 3, "triangles": 400000, "voxels": 0,
+                      "materials": {}, "settings": {"channel": _lane("base_color")}}
+            timing = _clean_timing(self.tool, "hardware", "voxel")
+            timing["width"], timing["height"] = 640, 360
+            timing["frames"] = [{"gpu_ms": 1.5, "encoder_ms": {n: 1.5 for n in labels},
+                                 "encoder_labels": sorted(labels)} for _ in payloads]
+            timing["pngs"] = sorted(paths)
+            timing["picture"] = {"coverage": 0.2, "black_fraction": 0.0,
+                                 "distinct_rgb_levels": 900, "all_one_colour": False}
+            record["timings"] = [timing]
+            cells.append((record, timing))
+        return [cells[0][0], cells[1][0]], cells
+
+    def test_record_files_are_compared_frame_by_frame(self) -> None:
+        """The disk shape is judged too, and one differing frame is a difference, not a fallback.
+
+        Walking both lists in order is what makes the claim about the same frame of each cell; a set
+        match would call two cells identical when they merely photographed the same pictures in
+        another order, which is a different fact and not a void one.
+        """
+        tool = self.tool
+        records, cells = self._pair_as_record_files([b"F0 SAME", b"F1 SAME"],
+                                                    [b"F0 SAME", b"F1 SAME"])
+        on, on_timing = cells[0]
+        off, off_timing = cells[1]
+        tool.pair_arp_pictures(records)
+        lane = on_timing["arp_picture_identity"]
+        self.assertEqual(lane["on_frames"], 2)
+        self.assertEqual(lane["off_frames"], 2)
+        self.assertTrue(lane["compared"])
+        self.assertTrue(lane["identical"])
+        self.assertEqual(lane["identical_frames"], 2)
+        defects = tool.cell_defects(on, on_timing)
+        self.assertEqual(len(defects), 1, defects)
+        self.assertIn("the 2 arp=on frame PNGs", defects[0])
+        self.assertIn("ARP ran and changed nothing", defects[0])
+        self.assertTrue(all(pair["equal"] for pair in lane["pairs"]))
+        self.assertEqual(tool.cell_defects(off, off_timing), [])
+
+        records, cells = self._pair_as_record_files([b"F0 SAME", b"F1 ARP DREW"],
+                                                    [b"F0 SAME", b"F1 SHIPPED"])
+        on, on_timing = cells[0]
+        off, off_timing = cells[1]
+        tool.pair_arp_pictures(records)
+        lane = on_timing["arp_picture_identity"]
+        self.assertTrue(lane["compared"])
+        self.assertFalse(lane["identical"], "one changed frame is a pipeline difference, not a "
+                                           "pair that measured nothing")
+        self.assertEqual(lane["identical_frames"], 1)
+        self.assertEqual(tool.cell_defects(on, on_timing), [])
+        self.assertTrue(tool.cell_certified(on, on_timing, 5.0))
+        self.assertTrue(tool.cell_certified(off, off_timing, 5.0))
 
 
 class RendererReadbackTest(unittest.TestCase):

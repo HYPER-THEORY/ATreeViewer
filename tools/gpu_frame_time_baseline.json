@@ -91,8 +91,14 @@
   },
   "arp": {
     "requested": "both arms with ARP off and on",
-    "found": "the switch exists at this base commit. ViewerRenderer.set_arp_enabled is at atreeviewer/render/renderer.py:2768; HeadlessController has no such method, so tools/gpu_frame_time.py's arp_switch() drives the renderer directly. --arp off and --arp on both take effect and are recorded per cell as arp_modes. The previous entry in this file said 'nothing to toggle' because it was written against 8661f03398e1eb4d47a5d8f673e56d4248e71521, which predates the merge; this record was remeasured on e2c96e6, which contains it. Do not read the old sentence as current.",
-    "consequence": "ARP off/on pairs are measured. For every arm x size pair the off frame and the on frame were pixel-identical, and the timing difference is inside the contention spread: mesh off best medians 1.801/2.009/2.207 against on 1.801/2.037/2.268, voxel0 off 6.820/5.709/5.963 against on 5.567/5.739/5.940. Nothing in this grid separates the two pipeline modes at 5 ms."
+    "found": "VOID -- the switch was found, but this session drove it by setting the renderer member rather than the session, and the frames it then timed came out of the shipped path. The sentence below is kept word for word because it is the history of what was believed and measured here; read it with that notice, not as a claim about ARP. ORIGINAL: the switch exists at this base commit. ViewerRenderer.set_arp_enabled is at atreeviewer/render/renderer.py:2768; HeadlessController has no such method, so tools/gpu_frame_time.py's arp_switch() drives the renderer directly. --arp off and --arp on both take effect and are recorded per cell as arp_modes. The previous entry in this file said 'nothing to toggle' because it was written against 8661f03398e1eb4d47a5d8f673e56d4248e71521, which predates the merge; this record was remeasured on e2c96e6, which contains it. Do not read the old sentence as current.",
+    "consequence": "VOID -- no ARP pair was measured. Not one frame of any arp=on cell in this grid carried the 'atree-arp-frame' encoder its row claims, and the pixel-identity this sentence reports is the signature of that fallback rather than a result about the two pipelines: it compares the shipped path with itself, twice. The numbers and the wording below are preserved unchanged. ORIGINAL: ARP off/on pairs are measured. For every arm x size pair the off frame and the on frame were pixel-identical, and the timing difference is inside the contention spread: mesh off best medians 1.801/2.009/2.207 against on 1.801/2.037/2.268, voxel0 off 6.820/5.709/5.963 against on 5.567/5.739/5.940. Nothing in this grid separates the two pipeline modes at 5 ms.",
+    "voided_utc": "2026-12-28",
+    "correction": "Every arp=on cell of this record timed the shipped pipeline, so this file holds no measurement of ARP at all. Verified in this session against the files this record names: across the four best-of passes under F:/PerLeafLab/_rescue/gpu_mat_859e492e/best/ all 120 frames of the arp=on cells list exactly one encoder in timings[i].frames[j].encoder_ms -- 'atree-frame' -- and 0 frames list 'atree-arp-frame', while the arp=off cells list the same single label; and all 120 arp=on / arp=off PNG pairs in those directories hash byte-identical (sha256 of the file bytes, 0 pairs differing). That is decisive on its own, because atreeviewer/render/renderer.py returns self._render_arp(view, width, height) from the frame BEFORE it creates the atree-frame encoder, and _render_arp opens atree-arp-frame: an ARP frame never builds atree-frame. The session flag was never the evidence -- renderer.py falls back to the shipped path when _ensure_arp finds the ARP modules missing or a previous ARP frame failed, and stats()['arp']['enabled'] still answers True through that fallback. The instrument read gpu_ms off spans.get(FRAME_ENCODER, max(spans.values)), so a frame with no atree-frame span would still have produced a plausible number: nothing at the time asked whether the encoder a cell requested had actually appeared.",
+    "guards_added": "tools/gpu_frame_time.py now voids this exact shape twice over. arp_frame_encoder_defects makes an arp=on cell void unless at least one timed frame carries an atree-arp-frame encoder span, and voids an arp=off cell that carries one; arp_picture_defects voids an arp=on cell every one of whose frame PNGs hashes byte-identical to the matching frame PNG of its arp=off twin at the same size (pair_arp_pictures lays the arp_picture_identity lane under both cells, with each frame's two digests), with its own sentence so a reader can tell 'ARP did not run' from 'ARP ran and changed nothing'. Both feed the existing defect list, so the cell prints invalid, cannot satisfy the ceiling and takes EXIT_INVALID_CELLS. time_frames writes the per-frame encoder label sets into the cell JSON (frames[].encoder_labels, frame_encoder_labels, arp_encoder_frames), so the claim is auditable after the run instead of only checked during it. Pinned by tests/test_gpu_frame_time.py::RowValidityTest and ::ArpPictureIdentityTest.",
+    "how_to_recheck": "py -3.11 over the record JSONs: collect the keys of arms[k].timings[i].frames[j].encoder_ms grouped by arms[k].arp (all 120 arp=on frames give ['atree-frame']), and sha256 each arp=on PNG against the arp=off frame of the same arm, size and index in the same pass directory (120 of 120 equal). Both checks are file reads; neither is a visual inspection of a picture.",
+    "what_a_real_arp_row_would_need": "a run in which at least one timed frame of the arp=on cell reports an atree-arp-frame encoder -- which also requires the ARP side path to survive _ensure_arp on this asset -- and an arp=on picture whose bytes differ from its arp=off twin. Until then the ARP columns of this file are a shipped-path measurement under a second label, and the mesh and voxel0 verdicts above stand on the arp=off cells only.",
+    "live_recheck_2026_12_28": "Two fresh runs on this machine the same day, kept outside this file under F:/PerLeafLab/_rescue/gft_audit_386f7973/. A --arm mesh --arp both --sizes 320x180 --samples 2 --warmup 1 --no-control run left exit 0 with both cells certified, and its arp=on cell held an atree-arp-frame encoder in 2 of 2 timed frames (4.739 ms against 1.720 ms for arp=off) with every frame PNG differing from its arp=off twin, so the two new guards passed that pair on its merits rather than voiding it. A --arm voxel0 --arp both --sizes 640x360 --backend hardware --granularity voxel run left exit 3: its arp=on frames carried atree-arp-frame too, but the readback was 100.0% black, so the pre-existing black guard voided that cell and the ARP voxel arm still has no photographable picture. Neither run rewrote anything above: the figures in this file remain the shipped-path measurements they were, and no ARP number here has been replaced."
   },
   "measurements": {
     "shipped_leaves_146": [
@@ -525,6 +531,17 @@
         "arm": "mesh",
         "arp": "on",
         "size": "640x360",
+        "void": "VOID -- this cell measured the shipped path, not ARP. All 5 timed frames of _rescue/gpu_mat_859e492e/best/p1/mesh_on_640_360.json carry an 'atree-frame' encoder span and none carries 'atree-arp-frame', and all 5 of this cell's PNGs in that pass dir hash byte-identical to the 5 PNGs of the mesh arp=off cell at 640x360. renderer.py returns to _render_arp (which opens atree-arp-frame) BEFORE it creates atree-frame, so a frame holding atree-frame was not drawn by ARP whatever stats()['arp']['enabled'] answered. The millisecond figures below are kept because this file is the record of what the instrument timed; they are not ARP's, and no ARP frame has ever been timed on this machine. tools/gpu_frame_time.py's arp_frame_encoder_defects and arp_picture_defects now void a cell that reports either of these two facts.",
+        "void_evidence": {
+          "record_named_by_this_cell": "_rescue/gpu_mat_859e492e/best/p1/mesh_on_640_360.json",
+          "timed_frames_in_that_record": 5,
+          "encoder_labels_seen_in_those_frames": ["atree-frame"],
+          "frames_holding_atree_arp_frame": 0,
+          "png_frames_of_this_cell": 5,
+          "png_frames_byte_identical_to_the_arp_off_twin": 5,
+          "checked_utc": "2026-12-28",
+          "method": "encoder_ms keys read out of the record JSON and sha256 over the PNG files; no visual inspection was performed for this annotation"
+        },
         "runs": 5,
         "samples_per_run": 5,
         "materials_bound": 2,
@@ -568,6 +585,17 @@
         "arm": "mesh",
         "arp": "on",
         "size": "1280x720",
+        "void": "VOID -- this cell measured the shipped path, not ARP. All 5 timed frames of _rescue/gpu_mat_859e492e/best/p1/mesh_on_1280_720.json carry an 'atree-frame' encoder span and none carries 'atree-arp-frame', and all 5 of this cell's PNGs in that pass dir hash byte-identical to the 5 PNGs of the mesh arp=off cell at 1280x720. renderer.py returns to _render_arp (which opens atree-arp-frame) BEFORE it creates atree-frame, so a frame holding atree-frame was not drawn by ARP whatever stats()['arp']['enabled'] answered. The millisecond figures below are kept because this file is the record of what the instrument timed; they are not ARP's, and no ARP frame has ever been timed on this machine. tools/gpu_frame_time.py's arp_frame_encoder_defects and arp_picture_defects now void a cell that reports either of these two facts.",
+        "void_evidence": {
+          "record_named_by_this_cell": "_rescue/gpu_mat_859e492e/best/p1/mesh_on_1280_720.json",
+          "timed_frames_in_that_record": 5,
+          "encoder_labels_seen_in_those_frames": ["atree-frame"],
+          "frames_holding_atree_arp_frame": 0,
+          "png_frames_of_this_cell": 5,
+          "png_frames_byte_identical_to_the_arp_off_twin": 5,
+          "checked_utc": "2026-12-28",
+          "method": "encoder_ms keys read out of the record JSON and sha256 over the PNG files; no visual inspection was performed for this annotation"
+        },
         "runs": 5,
         "samples_per_run": 5,
         "materials_bound": 2,
@@ -611,6 +639,17 @@
         "arm": "mesh",
         "arp": "on",
         "size": "1920x1080",
+        "void": "VOID -- this cell measured the shipped path, not ARP. All 5 timed frames of _rescue/gpu_mat_859e492e/best/p1/mesh_on_1920_1080.json carry an 'atree-frame' encoder span and none carries 'atree-arp-frame', and all 5 of this cell's PNGs in that pass dir hash byte-identical to the 5 PNGs of the mesh arp=off cell at 1920x1080. renderer.py returns to _render_arp (which opens atree-arp-frame) BEFORE it creates atree-frame, so a frame holding atree-frame was not drawn by ARP whatever stats()['arp']['enabled'] answered. The millisecond figures below are kept because this file is the record of what the instrument timed; they are not ARP's, and no ARP frame has ever been timed on this machine. tools/gpu_frame_time.py's arp_frame_encoder_defects and arp_picture_defects now void a cell that reports either of these two facts.",
+        "void_evidence": {
+          "record_named_by_this_cell": "_rescue/gpu_mat_859e492e/best/p1/mesh_on_1920_1080.json",
+          "timed_frames_in_that_record": 5,
+          "encoder_labels_seen_in_those_frames": ["atree-frame"],
+          "frames_holding_atree_arp_frame": 0,
+          "png_frames_of_this_cell": 5,
+          "png_frames_byte_identical_to_the_arp_off_twin": 5,
+          "checked_utc": "2026-12-28",
+          "method": "encoder_ms keys read out of the record JSON and sha256 over the PNG files; no visual inspection was performed for this annotation"
+        },
         "runs": 5,
         "samples_per_run": 5,
         "materials_bound": 2,
@@ -783,6 +822,17 @@
         "arm": "voxel0",
         "arp": "on",
         "size": "640x360",
+        "void": "VOID -- this cell measured the shipped path, not ARP. All 5 timed frames of _rescue/gpu_mat_859e492e/best/p4/voxel0_on_640_360.json carry an 'atree-frame' encoder span and none carries 'atree-arp-frame', and all 5 of this cell's PNGs in that pass dir hash byte-identical to the 5 PNGs of the voxel0 arp=off cell at 640x360. renderer.py returns to _render_arp (which opens atree-arp-frame) BEFORE it creates atree-frame, so a frame holding atree-frame was not drawn by ARP whatever stats()['arp']['enabled'] answered. The millisecond figures below are kept because this file is the record of what the instrument timed; they are not ARP's, and no ARP frame has ever been timed on this machine. tools/gpu_frame_time.py's arp_frame_encoder_defects and arp_picture_defects now void a cell that reports either of these two facts.",
+        "void_evidence": {
+          "record_named_by_this_cell": "_rescue/gpu_mat_859e492e/best/p4/voxel0_on_640_360.json",
+          "timed_frames_in_that_record": 5,
+          "encoder_labels_seen_in_those_frames": ["atree-frame"],
+          "frames_holding_atree_arp_frame": 0,
+          "png_frames_of_this_cell": 5,
+          "png_frames_byte_identical_to_the_arp_off_twin": 5,
+          "checked_utc": "2026-12-28",
+          "method": "encoder_ms keys read out of the record JSON and sha256 over the PNG files; no visual inspection was performed for this annotation"
+        },
         "runs": 5,
         "samples_per_run": 5,
         "materials_bound": 2,
@@ -826,6 +876,17 @@
         "arm": "voxel0",
         "arp": "on",
         "size": "1280x720",
+        "void": "VOID -- this cell measured the shipped path, not ARP. All 5 timed frames of _rescue/gpu_mat_859e492e/best/p3/voxel0_on_1280_720.json carry an 'atree-frame' encoder span and none carries 'atree-arp-frame', and all 5 of this cell's PNGs in that pass dir hash byte-identical to the 5 PNGs of the voxel0 arp=off cell at 1280x720. renderer.py returns to _render_arp (which opens atree-arp-frame) BEFORE it creates atree-frame, so a frame holding atree-frame was not drawn by ARP whatever stats()['arp']['enabled'] answered. The millisecond figures below are kept because this file is the record of what the instrument timed; they are not ARP's, and no ARP frame has ever been timed on this machine. tools/gpu_frame_time.py's arp_frame_encoder_defects and arp_picture_defects now void a cell that reports either of these two facts.",
+        "void_evidence": {
+          "record_named_by_this_cell": "_rescue/gpu_mat_859e492e/best/p3/voxel0_on_1280_720.json",
+          "timed_frames_in_that_record": 5,
+          "encoder_labels_seen_in_those_frames": ["atree-frame"],
+          "frames_holding_atree_arp_frame": 0,
+          "png_frames_of_this_cell": 5,
+          "png_frames_byte_identical_to_the_arp_off_twin": 5,
+          "checked_utc": "2026-12-28",
+          "method": "encoder_ms keys read out of the record JSON and sha256 over the PNG files; no visual inspection was performed for this annotation"
+        },
         "runs": 5,
         "samples_per_run": 5,
         "materials_bound": 2,
@@ -869,6 +930,17 @@
         "arm": "voxel0",
         "arp": "on",
         "size": "1920x1080",
+        "void": "VOID -- this cell measured the shipped path, not ARP. All 5 timed frames of _rescue/gpu_mat_859e492e/best/p1/voxel0_on_1920_1080.json carry an 'atree-frame' encoder span and none carries 'atree-arp-frame', and all 5 of this cell's PNGs in that pass dir hash byte-identical to the 5 PNGs of the voxel0 arp=off cell at 1920x1080. renderer.py returns to _render_arp (which opens atree-arp-frame) BEFORE it creates atree-frame, so a frame holding atree-frame was not drawn by ARP whatever stats()['arp']['enabled'] answered. The millisecond figures below are kept because this file is the record of what the instrument timed; they are not ARP's, and no ARP frame has ever been timed on this machine. tools/gpu_frame_time.py's arp_frame_encoder_defects and arp_picture_defects now void a cell that reports either of these two facts.",
+        "void_evidence": {
+          "record_named_by_this_cell": "_rescue/gpu_mat_859e492e/best/p1/voxel0_on_1920_1080.json",
+          "timed_frames_in_that_record": 5,
+          "encoder_labels_seen_in_those_frames": ["atree-frame"],
+          "frames_holding_atree_arp_frame": 0,
+          "png_frames_of_this_cell": 5,
+          "png_frames_byte_identical_to_the_arp_off_twin": 5,
+          "checked_utc": "2026-12-28",
+          "method": "encoder_ms keys read out of the record JSON and sha256 over the PNG files; no visual inspection was performed for this annotation"
+        },
         "runs": 5,
         "samples_per_run": 5,
         "materials_bound": 2,
@@ -1193,10 +1265,11 @@
     "voxel_lod0_only_146_leaves": "OVER the ceiling, in every run, without exception. All 30 voxel0 medians across six cells, both ARP modes and five passes are at or above 5.0 ms; the lowest of them is 5.567 ms. Best median per cell: 6.820 ms off / 5.567 ms on at 640x360, 5.709 / 5.739 ms at 1280x720, 5.963 / 5.940 ms at 1920x1080. Fastest single frame: 5.528 ms. The honest number is therefore 5.57 to 6.82 ms -- a miss of 11 to 36 percent, not the 6.19 ms the old texture-less entry quoted and nothing like the 12 to 127 ms the contended captures printed. The same 30 runs untextured are also all over 5 ms, so no amount of material work explains it.",
     "what_the_textures_changed": "Almost nothing in milliseconds, everything in the picture. That is the finding the old record could not make because it never bound a .T3D: the voxel LOD0 frame is the cost of rasterising 2 336 559 voxels, and sampling four 16 MB atlases adds 0 to 1.3 ms on top of it -- and in one cell (voxel0 off 1920x1080) the textured run measured FASTER than the untextured one, which prices the residual as contention rather than work.",
     "biggest_single_attributable_cost": "pass_0, which is 99.9 percent of the frame span in every cell of the textured grid too (e.g. 5.561 of 5.567 ms, 2.002 of 2.009 ms). For voxel0 that pass is 2 336 559 voxels from 3 shared rows instanced 146 times; for mesh it is 8 074 793 triangles from the same 3 rows. The resolve, the copies and the query readback together account for under 0.01 ms. The 3-rows-for-146-items shape is also what makes the per-transform re-upload in cross_checks cost 1.59 GB a frame.",
-    "arp": "Indistinguishable at this ceiling. Mesh best medians 1.801/2.009/2.207 off against 1.801/2.037/2.268 on; voxel0 6.820/5.709/5.963 off against 5.567/5.739/5.940 on. The frames were pixel-identical between modes in all six pairs, and the timing gap is smaller than each cell's own spread of medians.",
+    "arp": "VOID -- this compares the shipped path with itself, so it is not a statement about ARP. See arp.correction: no arp=on frame in this grid ever carried the atree-arp-frame encoder and the six PNG pairs hashed byte-identical, which is what a fallback leaves behind. The sentence below is kept verbatim. ORIGINAL: Indistinguishable at this ceiling. Mesh best medians 1.801/2.009/2.207 off against 1.801/2.037/2.268 on; voxel0 6.820/5.709/5.963 off against 5.567/5.739/5.940 on. The frames were pixel-identical between modes in all six pairs, and the timing gap is smaller than each cell's own spread of medians.",
     "confidence": "The mesh verdict is safe to quote. The voxel0 verdict is now bounded rather than merely directional: 12 cells x 5 runs, all textured, all acceptance pictures, and the minimum over every one of those runs still misses 5 ms. What is NOT established is the exact figure. No run here had the card to itself -- utilization touched 100 percent and 11.6 GiB of 12.3 GiB -- and the spread of medians per cell runs from 0.07 ms (mesh off 1280x720, the quietest cell in the grid) to 95.5 ms (voxel0 on 640x360). A 5 ms ceiling argued on a card shared with a dozen processes is argued against noise. Re-run on an idle box before treating any single number here as the baseline."
   },
   "not_measured": [
+    "ARP itself, in every figure this file carries. The six arp=on cells of measurements.shipped_leaves_146_textured timed frames whose only encoder was atree-frame, and their PNGs hash identical to the arp=off twins, so no ARP frame has ever been measured on this machine and the arp block says by how much the record is short. The mesh and voxel0 ceiling verdicts stand because they were reached on the arp=off cells.",
     "A run of any cell with the card genuinely idle. The box carries a dozen concurrent agent worktrees; utilization touched 100 percent and 11.6 GiB of the 12.3 GiB during the grid, and the best-of passes were timed to quiet windows rather than to a guaranteed idle one.",
     "ARP on for the untextured A/B. The attribution ladder ran arp off only, which is enough to price the textures, because the textured grid already shows off and on agreeing to within the spread.",
     "test_measurement_is_monotone_in_work on the shipped bake. It cannot allocate at AMPLIFY 8 for the reason recorded in cross_checks, and _skip_if_no_vram reports that as a skip. The instrument's monotonicity in drawn work is therefore untested on tier D; it holds only for assets light enough to amplify.",
@@ -1244,7 +1317,7 @@
     "no_name_match_is_possible": "The .T3D's own internal name is MI_Yoshino_Cherry_01_Foliage / _Bark. Neither matches a row name, so there is no auto-match to fall back on and the pairing is a decision, not a lookup. MaterialTable.load_material also re-infers double_sided from the shading model, which overrides the row's name-based inference: row 1 comes back single_sided even though the folder order could have made it double sided.",
     "heuristic": "default_materials() reads a role word out of each row name and each .T3D stem (foliage: foliage/leaf/leaves/frond/canopy/needle; bark: bark/trunk/branch/twig/wood/stem/tileable) and pairs a row with a file whose role agrees. A name that claims both roles, or neither, binds nothing and the row is reported NOT BOUND. material_files() sorts for stable OUTPUT only; the binding never walks the rows in filename order.",
     "wrong_order_warning": "Alphabetical order of the sidecar folder puts MI_Yoshino_Cherry_01_Bark.T3D FIRST, which would bind bark to row 0, the leaf row. That was rendered on purpose (F:/PerLeafLab/_rescue/gpu_mat_859e492e/swap/) and it is unmistakable: the canopy becomes a uniform dark brown mass with no blossom. tests.test_gpu_frame_time.MaterialBindingTest.test_default_binding_is_by_role_not_by_filename_order states the alphabetical order and then asserts the binding contradicts it.",
-    "verified_by_eye": "Confirmed against the produced PNGs at 1080p, 3x crops, in this session: the mesh arm shows individual pink/lilac blossom clusters with darker pink-red flower centres, and olive / brown-green twig and branch structure threading between and behind them. Both ARP states were byte-identical (maxdiff 0, mean 0.0000, zero pixels over 8) for all six arm x size pairs, so the switch changes timing here and not the picture.",
+    "verified_by_eye": "Confirmed against the produced PNGs at 1080p, 3x crops, in this session: the mesh arm shows individual pink/lilac blossom clusters with darker pink-red flower centres, and olive / brown-green twig and branch structure threading between and behind them. Both ARP states were byte-identical (maxdiff 0, mean 0.0000, zero pixels over 8) for all six arm x size pairs, so the switch changes timing here and not the picture. CORRECTED 2026-12-28: the clause after 'so' is withdrawn -- the equality is real (re-hashed here, 120 of 120 frame pairs), but no arp=on frame ever carried the atree-arp-frame encoder, so neither the timing nor the picture came from a second pipeline. What was seen by eye stands; what was concluded about ARP does not.",
     "gpu_side_proof": "texture_state(renderer) reads MaterialLibrary.stats(): every textured cell below records materials 2, cached_textures 4, texture_bytes 67108864, decodes 4, two_sided_declared 2. decodes stays at 4 across the whole sample run, so the atlases are decoded once and not per frame -- the timing is not paying for a JPEG/TGA decode inside the bracket.",
     "recorded_as": "materials_bound, material_rows, gpu_textures, texture_state, channel_ok and acceptance_picture on every timing; material_binding and channel_effective on machine; a 'tex' column in the printed table reading rows_bound/rows_total+decoded."
   },
@@ -1256,7 +1329,7 @@
     "mesh_arm": "3x crops of the 1920x1080 frame, bbox x 689-1129 y 389-749, and of the 640x360 frame. GEOMETRY: individual leaf cards, each a distinct quad with a crisp alpha-clipped silhouette; a main branch reads diagonally across the lower right; secondary twigs thread between the clusters. MATERIAL COLOUR: the clusters are pale pink to lilac with smaller darker pink-red flower centres; the twigs and branch are olive and brown-green. This is the pairing the brief required -- blossom on the leaf row, bark on the tileable row. OCCLUSION: front clusters hide the ones behind them, and background sky shows through the gaps in the canopy as dark openings; no z-fighting, no stipple, no swimming. ARTIFACTS: the card quads are visible as slightly angular clusters, which is the geometry and not a defect, and there is minor dark speckling where alpha edges overlap.",
     "voxel_lod0_arm": "Same crop region at 1920x1080, plus the 1280x720 frame. GEOMETRY: the branching architecture survives -- the main limb sweeping down-right and the secondary branches are still legible -- but the leaf cards are gone, replaced by a dense stipple of voxel splats, and every cluster boundary is stair-stepped instead of crisp. MATERIAL COLOUR: the mass reads pale pink and lilac overall with scattered olive-brown flecks where bark-coloured voxels appear on the twigs. Pink, not brown, so the rows are bound the right way round in this arm too. OCCLUSION: weaker than the mesh arm -- the clusters merge into a fairly continuous field and the interior depth is lost, though darker gaps still open onto the sky at the silhouette. ARTIFACTS: visible voxel quantization, a regular speckle from the splat grid, and mild colour bleeding between the pink and olive voxels. No bark texture on the leaves in either arm.",
     "wrong_order_control": "Rendered on purpose as the negative control, with bark bound to row 0: the canopy becomes a uniform dark brown mass and the blossom is gone entirely. That is the signature this record is guarding against, and it is not what the baseline frames show. F:/PerLeafLab/_rescue/gpu_mat_859e492e/swap/",
-    "arp_modes_identical": "For all six arm x size pairs the ARP-off and ARP-on frames are byte-identical (maxdiff 0, mean 0.0000, zero pixels over 8). The switch changes which passes run, not what tier D looks like.",
+    "arp_modes_identical": "For all six arm x size pairs the ARP-off and ARP-on frames are byte-identical (maxdiff 0, mean 0.0000, zero pixels over 8). The switch changes which passes run, not what tier D looks like. CORRECTED 2026-12-28: the byte-identity is confirmed -- all 120 on/off frame pairs under F:/PerLeafLab/_rescue/gpu_mat_859e492e/best/ hash equal -- but the last sentence is withdrawn, because it is the opposite of what the encoder lane shows: 0 of those 120 frames carried atree-arp-frame, so no switch ran and there were never two pipelines to look the same. This correction rests on sha256 over the PNG files and on the encoder maps in the record JSONs; no picture was opened to make it. Any visual claim in this block belongs to the shipped path only.",
     "frames": "F:/PerLeafLab/_rescue/gpu_mat_859e492e/grid/ (60 PNGs, 5 per cell), plus the crops named above"
   }
 }
