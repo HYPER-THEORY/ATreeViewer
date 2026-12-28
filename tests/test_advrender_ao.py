@@ -463,6 +463,34 @@ class _FakeDevice:
         self.queue = None
 
 
+class _TableDevice:
+    """A device that keeps nothing and remembers what it was handed.
+
+    Enough of ``create_texture``/``create_buffer``/``queue.write_buffer`` for
+    ``AoStage._ensure_field`` to run to the end without a GPU, which is the only way
+    to read the bytes a box row actually reaches the shader in.
+    """
+
+    def __init__(self):
+        self.writes = []
+        self.queue = self
+
+    def create_texture(self, **kwargs):
+        return self
+
+    def create_view(self, **kwargs):
+        return self
+
+    def create_buffer(self, **kwargs):
+        return type("B", (), {"size": int(kwargs["size"])})()
+
+    def write_buffer(self, buf, offset, data):
+        self.writes.append(bytes(data))
+
+    def destroy(self):
+        pass
+
+
 # ---------------------------------------------------------------------------
 # CPU tier
 # ---------------------------------------------------------------------------
@@ -603,9 +631,71 @@ class TestAoCpuHelpers(unittest.TestCase):
         boxes, _census, _owners = ao_mod._box_records(draws)
         self.assertEqual(len(boxes), 3)
         np.testing.assert_allclose(boxes[1][1], [2, 2, 2])
-        lo, hi = boxes[2]
+        lo, hi, fill = boxes[2]
         np.testing.assert_allclose(lo, [3, 3, 3])
         np.testing.assert_allclose(hi, [4, 4, 4])
+
+    def test_a_box_without_a_fill_answer_is_a_closed_box(self):
+        """The fill is advisory, so an absent one is the shipped behaviour exactly.
+
+        ``_box_records`` reads ``box_fill`` beside the box chain, and a record that has
+        no such attribute -- a bounds-only fixture, a stand-in row, a number that is
+        a number that is not a number -- has to land on 1.0 rather than 0.0, because
+        the shader reads
+        the lane as "how much of this solid reading is real". An absent answer that
+        read as 0.0 would switch the whole term off and the picture would go flat
+        while every law in this file stayed green.
+        """
+        recs = [
+            type("R", (), {"bounds": [0, 0, 0, 1, 1, 1], "box_fill": 0.25})(),
+            type("R", (), {"bounds": [2, 2, 2, 3, 3, 3]})(),
+            type("R", (), {"bounds": [4, 4, 4, 5, 5, 5], "box_fill": "x"})(),
+            type("R", (), {"bounds": [6, 6, 6, 7, 7, 7], "box_fill": 9.0})(),  # clamps
+            type("R", (), {"bounds": [8, 8, 8, 9, 9, 9], "box_fill": -3.0})(),
+        ]
+        boxes, _census, _owners = ao_mod._box_records(type("D", (), {"records": recs})())
+        # A number out of the range is a number, so it is clamped rather than
+        # forgiven: 9.0 means "more solid than solid" and -3.0 means "this box is
+        # emptier than empty", and both answers have to land inside [0, 1] before the
+        # shader sees them. Only a value that is not a number at all falls back.
+        self.assertEqual([round(b[2], 3) for b in boxes], [0.25, 1.0, 1.0, 1.0, 0.0])
+
+    def test_the_fill_lane_reaches_the_uploaded_table(self):
+        """The fourth slot of a box row is the pad lane ``arp_ao_box_fill`` reads.
+
+        The table is two vec4 per box with the ``.w`` lanes unused, which is what lets
+        a per-box weight join without moving an offset, a stride or an ABI test. This
+        runs the real uploader and decodes the bytes it handed the queue: slot 0 is the
+        scene low corner, slot 1 the scene high corner, and box ``i`` starts at
+        ``2 + 2i`` with its fill in lane 3 of the low corner.
+        """
+        recs = [type("R", (), {"bounds": [0, 0, 0, 1, 1, 1], "box_fill": 0.4})(),
+                type("R", (), {"bounds": [2, 2, 2, 3, 3, 3], "box_fill": 0.9})()]
+        boxes, _census, _owners = ao_mod._box_records(type("D", (), {"records": recs})())
+        device = _TableDevice()
+        stage = AoStage(device)
+        ctx = type("C", (), {"draws": _Draws(signature=1), "scene_aabb": None,
+                             "state": {"dfao.resolution": 4, "dfao.range": 0.3}})()
+        stage._ensure_field(ctx, boxes)
+        self.assertEqual(len(device.writes), 1)
+        table = np.frombuffer(device.writes[0], np.float32).reshape(
+            (2 + 4 * len(boxes), 4))
+        np.testing.assert_allclose(table[2, :3], [0, 0, 0])
+        np.testing.assert_allclose(table[3, :3], [1, 1, 1])
+        self.assertAlmostEqual(float(table[2, 3]), 0.4, places=5)
+        self.assertAlmostEqual(float(table[4, 3]), 0.9, places=5)
+        # The high corner of a row keeps its pad lane clear: arp_ao_box_fill reads the
+        # low corner only, and a stray weight there would be a second, silent answer.
+        self.assertEqual(float(table[3, 3]), 0.0)
+        self.assertEqual(float(table[5, 3]), 0.0)
+        # A box with no measured answer still uploads a closed box, not zero.
+        plain = ao_mod._box_records(type("D", (), {"records": [
+            type("R", (), {"bounds": [0, 0, 0, 1, 1, 1]})()]})())[0]
+        quiet = _TableDevice()
+        AoStage(quiet)._ensure_field(ctx, plain)
+        self.assertAlmostEqual(
+            float(np.frombuffer(quiet.writes[0], np.float32).reshape(-1, 4)[2, 3]),
+            1.0, places=5)
 
     def test_repeated_boxes_fold_before_the_cap(self):
         """A draw set carries one record per material range, not per body.
@@ -625,7 +715,7 @@ class TestAoCpuHelpers(unittest.TestCase):
                     [[i, i, i], [i + 1, i + 1, i + 1]], np.float32)})())
         boxes, _census, _owners = ao_mod._box_records(type("D", (), {"records": recs})())
         self.assertEqual(len(boxes), 4)
-        for i, (lo, hi) in enumerate(boxes):
+        for i, (lo, hi, _fill) in enumerate(boxes):
             np.testing.assert_allclose(lo, [i, i, i])
             np.testing.assert_allclose(hi, [i + 1, i + 1, i + 1])
 
@@ -664,16 +754,22 @@ class TestAoCpuHelpers(unittest.TestCase):
 
     def test_signature_derived_from_boxes_without_dev2(self):
         stage = AoStage(_FakeDevice())
-        boxes_a = [np.array([0, 0, 0], np.float32), np.array([1, 1, 1], np.float32)]
-        boxes_a = [(np.array([0, 0, 0], np.float32), np.array([1, 1, 1], np.float32))]
-        boxes_b = [(np.array([0, 0, 0], np.float32), np.array([1, 2, 1], np.float32))]
+        boxes_a = [(np.array([0, 0, 0], np.float32), np.array([1, 1, 1], np.float32),
+                    1.0)]
+        boxes_b = [(np.array([0, 0, 0], np.float32), np.array([1, 2, 1], np.float32),
+                    1.0)]
+        boxes_c = [(np.array([0, 0, 0], np.float32), np.array([1, 1, 1], np.float32),
+                    0.1)]
         ctx = type("C", (), {"draws": type("D", (), {"records": ()})(),
                              "state": {}})()
         ka = stage._dfao_signature(ctx, boxes_a, 16, 0.25)
         kb = stage._dfao_signature(ctx, boxes_b, 16, 0.25)
         kc = stage._dfao_signature(ctx, boxes_a, 16, 0.25)
+        kd = stage._dfao_signature(ctx, boxes_c, 16, 0.25)
         self.assertNotEqual(ka, kb)
         self.assertEqual(ka, kc)
+        # The same box measured against different geometry is a different field.
+        self.assertNotEqual(ka, kd)
 
     def test_lane_bits_shared_spelling(self):
         self.assertEqual((LANE_GTAO, LANE_DFAO, LANE_CONTACT), (1, 2, 4))
@@ -717,9 +813,10 @@ class TestAoCpuHelpers(unittest.TestCase):
         self.assertEqual(total, census["distinct"])
         self.assertEqual(over, census["dropped"])
         self.assertEqual(0, census["duplicates"])
-        starts = [float(lo[0]) for lo, _hi in boxes]
+        starts = [float(lo[0]) for lo, _hi, _f in boxes]
         self.assertEqual(sorted(starts), starts, "the kept table lost draw order")
-        self.assertTrue(all(float(hi[0]) - float(lo[0]) > 0.5 for lo, hi in boxes),
+        self.assertTrue(all(float(hi[0]) - float(lo[0]) > 0.5
+                            for lo, hi, _f in boxes),
                         "an evicted small box took the place of a large one")
 
     def test_the_box_ceiling_is_the_same_on_both_sides(self):
@@ -1282,7 +1379,65 @@ class TestAoGpu(AoGpuCase):
         raster = raster_scene(self.env.width, self.env.height, cam)
         return ao, lane, raster["face"]
 
+    def test_a_loose_hull_does_not_paint_its_footprint(self):
+        """The floor regression, stated as the shape of the picture.
+
+        A box that reaches the ground with nothing inside it used to answer "solid
+        ceiling" for every texel of its footprint, and the shipped asset showed that
+        as a hard-edged parallelogram next to the trunk -- straight lines, sharper
+        than the shadow beside them, and gone with ``ground.ao`` off.
+
+        One arm each, one box, one number different: ``box_fill`` 1.0 for the arm that
+        has to keep its cliff (a closed box really is a ceiling, and the two-body and
+        lid laws of this file rest on it) and 0.05 for the arm that has to read as the
+        haze of a spray of petals. The measure is the largest step between adjacent
+        ground texels -- a silhouette is a step the picture cannot explain -- and the
+        spread of the lane across the ground. An integral of a distance field makes
+        neither, and a fill lane that never reached the device would leave the arms
+        identical and fail here rather than quietly passing.
+        """
+        def rec(fill):
+            return type("R", (), {
+                "bounds": np.array([[0.05, 0.2, 0.05], [1.9, 1.6, 1.9]], np.float32),
+                "box_fill": np.float32(fill)})()
+        shots = {}
+        for tag, fill in (("solid", 1.0), ("hull", 0.05)):
+            ao, lane, face = self.dfao_frame([rec(fill)],
+                                               **{"ground.enable": True,
+                                                  "ground.ao": True})
+            ground = face == 1
+            self.assertGreater(int(ground.sum()), 400, "no ground in the raster")
+            flat = np.asarray(lane, np.float64)
+            step = []
+            if int((ground[:, :-1] & ground[:, 1:]).sum()) > 100:
+                step.append(float(np.max(np.abs(
+                    flat[:, :-1] - flat[:, 1:])[ground[:, :-1] & ground[:, 1:]])))
+            if int((ground[:-1, :] & ground[1:, :]).sum()) > 100:
+                step.append(float(np.max(np.abs(
+                    flat[:-1, :] - flat[1:, :])[ground[:-1, :] & ground[1:, :]])))
+            shots[tag] = (float(flat[ground].min()), float(flat[ground].max()),
+                          max(step))
+            ao.dispose()
+            self._stages.remove(ao)
+        (s_min, s_max, s_step) = shots["solid"]
+        (h_min, h_max, h_step) = shots["hull"]
+        self.assertGreater(s_max - s_min, 0.05,
+                           "the closed box arm shows no footprint at all (%.3f..%.3f), "
+                           "so the fixture stopped measuring the thing" % (s_min, s_max))
+        self.assertGreater(s_step, 0.02,
+                           "neither arm has an edge (solid %.4f), so there is no cliff "
+                           "to compare against" % s_step)
+        self.assertLess(h_step, 0.5 * s_step,
+                        "a hull of 0.05 fill still steps like a wall: ground p99 "
+                        "neighbour step %.4f against %.4f for the same box closed"
+                        % (h_step, s_step))
+        self.assertLess(h_max - h_min, 0.5 * (s_max - s_min),
+                        "a hull of 0.05 fill still spans %.3f of the lane against the "
+                        "%.3f of a closed box, so the footprint was faded and not "
+                        "redeemed" % (h_max - h_min, s_max - s_min))
+
     def test_dfao_excludes_the_volume_the_receiver_sits_in(self):
+
         """The box the receiver's own draw contributed is not an occluder.
 
         The defect this pins: every draw row is a WORLD AABB, so the shaded point

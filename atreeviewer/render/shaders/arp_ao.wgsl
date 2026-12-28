@@ -494,6 +494,20 @@ fn arp_ao_box_distance(p: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> f32 {
     return length(q) + min(max(inside.x, max(inside.y, inside.z)), 0.0);
 }
 
+// How much of its own box one row's geometry actually covers, in [0, 1]. A box
+// says what a draw reaches, not what it fills: a diagonal branch inside a cube of
+// air, a flower cluster whose convex hull is mostly sky, a two-triangle sprite.
+// render/advrender/sources.py measures the fraction off the triangles and
+// render/advrender/ao.py uploads it in the pad lane of the row's low corner, which
+// the table left unused, so the box keeps its two vec4 slots and its ABI. A row
+// that reaches the table through ao.py always has an answer: the fraction is
+// written for every kept row, and the absence of geometry -- the analytic ground, a
+// record built without a mesh, a bounds-only test fixture -- answers 1.0, a closed
+// box, which is what the march below assumed before this lane existed.
+fn arp_ao_box_fill(index: u32) -> f32 {
+    return clamp(arp_ao_boxes[2u + index * 2u].w, 0.0, 1.0);
+}
+
 // The box the receiver belongs to, from the draw id the visibility texel carries.
 //
 // This is a lookup and not a geometric question, and the difference is the whole
@@ -518,14 +532,21 @@ fn arp_ao_own_box(draw_id: u32) -> u32 {
     return arp_ao_owners[draw_id];
 }
 
-// Distance from p to the nearest box other than the receiver's own.
-// stop_at is the caller's "close enough to be a hit" threshold, so the walk can
-// end at the first box that clears it rather than finding the true minimum, and
-// the answer is a radius: every point within it of p is outside all of the boxes
-// that a ray from p may legitimately be occluded by.
-fn arp_ao_open_distance(p: vec3<f32>, own_box: u32,
-                        stop_at: f32) -> f32 {
+// Distance from p to the nearest box other than the receiver's own, and how much of
+// that box is geometry. stop_at is the caller's "close enough to be a hit" threshold,
+// so the walk can end at the first box that clears it rather than finding the true
+// minimum, and the answer is a radius: every point within it of p is outside all of
+// the boxes that a ray from p may legitimately be occluded by.
+//
+// The walk is also the only place that names a box, so it reports that box's hull fill
+// through out_fill. The field cannot answer this: it stores one saturated minimum over
+// the union, and the box that wins the minimum is not the box that wins the walk -- the
+// receiver's own volume is usually the deeper of the two -- so a density read off the
+// volume would apply the receiver's own to somebody else's occluder.
+fn arp_ao_open_distance(p: vec3<f32>, own_box: u32, stop_at: f32,
+                        out_fill: ptr<function, f32>) -> f32 {
     var best = 1.0e6;
+    var best_fill = 1.0;
     let count = min(arp_ao_scratch.x, ARP_AO_MAX_BOXES);
     for (var i: u32 = 0u; i < ARP_AO_MAX_BOXES; i = i + 1u) {
         if (i >= count) { break; }
@@ -535,9 +556,13 @@ fn arp_ao_open_distance(p: vec3<f32>, own_box: u32,
         let b_lo = arp_ao_boxes[2u + i * 2u].xyz;
         let b_hi = arp_ao_boxes[3u + i * 2u].xyz;
         let d = arp_ao_box_distance(p, b_lo, b_hi);
-        if (d < best) { best = d; }
+        if (d < best) {
+            best = d;
+            best_fill = arp_ao_box_fill(i);
+        }
         if (best < stop_at) { break; }
     }
+    *out_fill = best_fill;
     return best;
 }
 
@@ -601,7 +626,37 @@ fn cs_dfao_build(@builtin(global_invocation_id) gid: vec3<u32>) {
 // So the exclusion is by identity. When the field says a tap is solid, the ray
 // walks the box table for the nearest box that is not the one its own draw
 // contributed (arp_ao_own_box, from the visibility texel's draw id) and only that
-// counts as a hit. It has to be identity because containment gets both ends wrong:
+// counts as a hit. Identity is necessary but not sufficient, and the second half of
+// the answer is the fill lane. A box that swallows a probe is only an occluder if
+// there is something there to occlude, and for a canopy drawn as 146 instances of
+// three sparse meshes there is mostly not: the boxes of a branch and of the flowers
+// around it overlap for a body a tenth their size, so the union is a solid the
+// shader believes and the frame shows a branch's footprint as a hard-edged
+// parallelogram on the ground and the canopy at one flat dark purple. Each row now
+// carries the fraction of its own box its triangles actually cover, and a ray is
+// scored with that fraction in both places it matters:
+//
+//   * the hit keeps its shape -- solid, near, heavy -- but is worth only fill of it.
+//     A closed box scores exactly as shipped, and the walk and the march around it are
+//     untouched, so every law written against box-shaped fixtures still measures the
+//     same arithmetic. A hull that is ninety per cent air is allowed to say "blocked"
+//     at one tenth strength, which is what the term was always meant to report: the
+//     fraction of the hemisphere a body covers, not whether a bounding volume reaches.
+//
+// The reach of a box is deliberately left at dfao.range. Narrowing it to the fill
+// instead -- a cloud may only occlude as far as its material extends -- was measured
+// and rejected: the field stores one saturated minimum over the union, so a per-box
+// reach has to be paid for in the clearance lane the march steps by, and the estimate
+// it leaves (d / fill) lets the trace jump clean over the thin shell it now trusts.
+// Integrating the field along a ray that never touched anything -- the other candidate,
+// and the one that makes a silhouette impossible -- was measured too, and it is wrong
+// here for the same reason the shipped hit rule is wrong for a hull: a big box close to
+// a surface reads as more blocked than a surface inside it. The lid law of
+// tests/test_advrender_ao.py states the constraint: a slab that hangs beside a face is
+// not allowed to darken that face at all, so no term may score a near miss. Only a
+// touch, weighted by how much of the toucher is geometry.
+//
+// The exclusion has to be identity because containment gets both ends wrong:
 // a body's surface lies on its own box, so "strictly inside" never recognised the
 // receiver's own volume, while "inside at all" exempts a neighbour's box that
 // merely overlaps it. The walk also answers for the taps after it -- it proved a
@@ -706,9 +761,14 @@ fn cs_dfao_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             guards = guards + 1u;
             span_at = t;
-            span_open = arp_ao_open_distance(probe, own_box, step_floor);
+            var open_fill = 1.0;
+            span_open = arp_ao_open_distance(probe, own_box, step_floor, &open_fill);
             if (span_open < step_floor) {
-                hit = clamp(1.0 - t / range_w, 0.0, 1.0);
+                // A foreign box does fill this tap, so the ray is blocked. How much
+                // of a block it is -- the whole hemisphere or the tenth of it that has
+                // petals in it -- is the box's own answer, and for a closed box that
+                // answer is 1.0, which leaves this arithmetic exactly the shipped one.
+                hit = open_fill * clamp(1.0 - t / range_w, 0.0, 1.0);
                 break;   // hit and stop
             }
         }
