@@ -1116,10 +1116,11 @@ class RenderOffPixelAnchorTest(unittest.TestCase):
     def test_the_shipped_pixels_hash_to_the_frozen_digests(self):
         """The absolute anchor: 9 shipped cells, each against a number recorded before this build.
 
-        This is the case the counterexample cannot pass. Shifting ``SKY_TOP`` by 3/255 moves the
-        ramp in every cell that draws a background, so seven of the nine digests move and the run is
-        red -- no tolerance, no second build, no reference captured in the same process, and no
-        ARP involvement anywhere in the chain.
+        This is the case the counterexample cannot pass. Moving ``SKY_TOP`` by one LSB of one lane
+        shifts the ramp in every cell that draws a background, so seven of the nine digests move and
+        the run is red -- measured, in the demonstration this file was written to require. No
+        tolerance, no second build, no reference captured in the same process, and no ARP
+        involvement anywhere in the chain.
         """
         self.assertEqual(len(GOLDEN_SHA256), len(self.frames), sorted(self.frames))
         for name in sorted(self.frames):
