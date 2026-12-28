@@ -5,6 +5,18 @@ blocks of SPEC section 5 step 6 -- GTAO, the contact shadow march and DFAO --
 and the on-demand rebuild of the DFAO distance volume. The WGSL entries live in
 ``shaders/arp_ao.wgsl`` (include chain: arp_abi, arp_lib_hiz, common).
 
+SPEC section 5.3's rebuild-only-on-change rule reaches the volume's *allocation*; this
+module extends it to the allocation's *contents*, and skips ``cs_dfao_build`` on a frame
+that neither made a volume nor moved anything the pass reads. ``stats()`` reports the
+two counts apart (``dfao_rebuilds``, ``dfao_builds``) so a frame that filled the field
+and a frame that read it are never the same number.
+
+The walk the gate skips is not free, which is the point of skipping it: over the
+shipped asset's 146-box mesh arm at ``dfao.resolution`` 64, forty static frames
+measure 63.6 ms each with the pass dispatched and 54.9 ms without it, so refilling a
+field that nothing moved costs about 8.7 ms -- one frame in seven -- and the picture
+is the same bytes either way.
+
 Contract kept from SPEC section 6.2: one stage class with the pinned method
 shape. ``encode`` isolates each block: a block whose pipeline or bind group
 fails is recorded with one single-line ASCII note and skipped, and the rest of
@@ -345,6 +357,12 @@ class AoStage:
         self._size = (0, 0)
         self._dfao_key = None
         self._dfao_rebuilds = 0
+        # The ``cs_dfao_build`` gate: the volume this stage has filled, and every value
+        # that pass reads. See :meth:`_build_inputs`.
+        self._dfao_volume = None
+        self._dfao_inputs = None
+        self._dfao_builds = 0
+        self._dfao_frames = 0
         self.lane_mask = 0
         self.lane_views: Dict[str, Any] = {}
         self.field_view = None
@@ -453,7 +471,20 @@ class AoStage:
                     obj.destroy()
                 except Exception:  # noqa: BLE001
                     pass
+        self._forget_build()
+
+    def _forget_build(self) -> None:
+        """Retire the rebuild key and the build gate together.
+
+        The gate is a claim about one texture -- "the volume the sample pass binds is the
+        volume the last build filled" -- so it can only live as long as the texture it
+        names. Every path that releases the volume goes through here, and ``reset`` uses
+        it too, because a reset is the caller saying the field no longer describes the
+        scene.
+        """
         self._dfao_key = None
+        self._dfao_volume = None
+        self._dfao_inputs = None
 
     # -- uniform helpers -------------------------------------------------------
 
@@ -622,6 +653,16 @@ class AoStage:
                                    % (name, single_line_ascii(exc)))
             if ran[name]:
                 self._timings[name] = (time.perf_counter() - started) * 1000.0
+        if not ran["dfao"]:
+            # The gate is a claim this frame makes or does not make. A DFAO that was off,
+            # that errored part way through, or that could not allocate never reached the
+            # end of ``_encode_dfao``, so nothing re-validated the volume across the gap;
+            # the first frame after the switch refills instead of resting on an argument
+            # about what the gap could have done. One build per deliberate toggle is the
+            # cheap side of that trade, and it is what makes ``dfao.enable`` off then on --
+            # a switch that tears nothing down -- an invalidation event and not a hole.
+            self._dfao_volume = None
+            self._dfao_inputs = None
         for name in ("gtao", "contact", "dfao"):
             if ran[name]:
                 self.lane_mask |= _LANE_BITS[name]
@@ -704,14 +745,23 @@ class AoStage:
             sig = digest
         return (sig, res, round(float(rng), 6))
 
-    def _ensure_field(self, ctx, boxes: List[tuple]) -> None:
-        """Create/rebuild the DFAO volume only when the key moved (SPEC 5.3)."""
+    def _ensure_field(self, ctx, boxes: List[tuple]) -> bool:
+        """Create/rebuild the DFAO volume only when the key moved (SPEC 5.3).
+
+        Answers whether this call *made* the volume: True when it created a texture,
+        False when it left the resident one alone. That is the first half of
+        :meth:`_encode_dfao`'s gate on ``cs_dfao_build``, and it is cheap here because
+        the rebuild branch is the only writer of the texture. It is a necessary condition
+        for a refill and not a sufficient one -- the build pass also reads a per-frame
+        uniform this key never names -- so the gate leans on :meth:`_build_inputs` for
+        the rest.
+        """
         state = getattr(ctx, "state", None) or {}
         res = max(int(_val(state, "dfao.resolution", 32)), 4)
         rng = float(_val(state, "dfao.range", 0.25))
         key = self._dfao_signature(ctx, boxes, res, rng)
         if self._dfao_key == key and self._shared.get("field_texture") is not None:
-            return
+            return False
         lo, hi = _scene_bounds(ctx, boxes)
         # The volume is the scene AABB inflated by the range (the shader expands
         # by range_w again from the same lane, so pack the bare scene box).
@@ -757,6 +807,51 @@ class AoStage:
         self.field_view = view
         self._dfao_key = key
         self._dfao_rebuilds += 1
+        return True
+
+    # -- the build gate --------------------------------------------------------
+
+    def _build_inputs(self, ctx, boxes: List[tuple], res: int):
+        """Every value ``cs_dfao_build`` reads, as the pass itself sees it.
+
+        The entry is a pure function of five things, and :meth:`_ensure_field`'s rebuild
+        key names only three of them:
+
+        * the box table, which nothing but a rebuild writes, so a frame that did not
+          rebuild one reads the bytes the last build read;
+        * ``arp_ao_scratch`` -- the box count and the volume edge, both here;
+        * ``arp_ao_par.dfao_range``, which the key carries as ``rng``;
+        * ``arp_ao_cam.eye.w``, the **scene radius**. It scales the range into world
+          units, so it sets both the volume's extent and the divide in
+          ``1 - best / range_w``: every texel moves with it. It rides the per-frame
+          camera block and the rebuild key never names it. A range and a radius are the
+          same distance in different units, and keying on only one of them would freeze
+          a field the other had moved, which is the whole reason the gate is not simply
+          ``if not refilled: return``;
+        * the destination volume, matched by object identity in the caller.
+
+        What it does not read is the point: ``cs_dfao_build``'s group 0 is camera, params
+        and scratch and nothing else, its group 3 the box table, and the entry names no
+        matrix lane, no jitter, no frame index, no depth and no HiZ. So a push of an
+        unchanged scene moves nothing the pass can see, which is what makes the skip
+        worth taking. ``None`` for blocks the uniform path will not parse means "cannot
+        tell", and the caller builds.
+        """
+        cam = _as_f32_array(getattr(ctx, "camera", None), 96)
+        par = _as_f32_array(getattr(ctx, "params", None), 64)
+        if cam is None or par is None:
+            return None
+        # Lane 83: ``eye`` owns lanes 80..83 of ``ArpCamera`` and its ``.w`` carries the
+        # radius (``arp_abi.wgsl``) -- the lane :meth:`_frame_size` steps past at 84/85
+        # when it reads the extent.
+        radius = float(cam[83])
+        # The whole params block rather than the one lane the entry reads, because
+        # ``abi.pack_params`` is a pure function of the normalised state the frame
+        # carries: an unchanged block is an unchanged ``dfao_range``, and no lane index
+        # in this file then has to keep step with ``params.ARPPARAMS_FLOAT_LANES``.
+        # Conservative in the safe direction only -- a state edit moves the block, and a
+        # steady frame repeats it byte for byte.
+        return (len(boxes), int(res), radius, par.tobytes())
 
     def _ensure_owners(self, owners: List[int]):
         """Upload this draw set's draw-id -> box-index table and return its buffer.
@@ -798,35 +893,54 @@ class AoStage:
         self._note_ceiling(census)
         if not boxes:
             raise RuntimeError("no aabb records for dfao")
-        self._ensure_field(ctx, boxes)
-        if self._shared.get("field_write_view") is None:
-            # Storage use needs its own view from the same texture.
-            tex = self._shared["field_texture"]
-            self._shared["field_write_view"] = tex.create_view(
-                label="arp_dfao_field_store")
+        refilled = self._ensure_field(ctx, boxes)
         vis = getattr(targets, "visibility_view", None)
         depth = getattr(targets, "depth_view", None)
         if vis is None or depth is None:
             raise RuntimeError("arp dfao needs visibility/depth views")
         _, _, _hiz = self._uniform_bytes(ctx)  # validates the packed blocks
-        scratch = self._uniform_buffer(
-            "scratch", scratch_bytes(self._box_count(ctx, boxes),
-                                     self._field_res(ctx), len(owners)), 16)
-        build_layouts = self._bind_layout("cs_dfao_build")
-        sample_layouts = self._bind_layout("cs_dfao_sample")
-        g0 = self._g0_buffers(ctx)
-        g0_build = self._group(self.device, "arp_dfao_build_g0", build_layouts[0], {
-            0: g0[0], 1: g0[1], 5: scratch})
-        g3_build = self._group(self.device, "arp_dfao_build_g3", build_layouts[3], {
-            3: self._shared["boxes"]})
-        g4_build = self._group(self.device, "arp_dfao_build_g4", build_layouts[4], {
-            1: self._shared["field_write_view"]})
         res = self._field_res(ctx)
-        build = self._pipeline("cs_dfao_build")
-        blocks = (res + 3) // 4
-        self._compute_pass(encoder, "arp_dfao_build", build,
-                           [(0, g0_build), (3, g3_build), (4, g4_build)],
-                           (blocks, blocks, blocks))
+        scratch = self._uniform_buffer(
+            "scratch", scratch_bytes(self._box_count(ctx, boxes), res,
+                                     len(owners)), 16)
+        g0 = self._g0_buffers(ctx)
+        volume = self._shared.get("field_texture")
+        inputs = self._build_inputs(ctx, boxes, res)
+        # The build walk is ``res`` cubed sweeps of the box table -- 262,144 cells and
+        # the same 146 box distances each at the shipped 64 voxels and 146 kept boxes --
+        # against a field a steady scene already holds. It goes with the refill, and the
+        # refill goes with the texture: ``_ensure_field`` answers whether this frame made
+        # the volume, and ``_build_inputs`` whether anything the pass reads moved since
+        # the frame that last filled it. Both halves have to hold. An unanswerable frame
+        # (``inputs is None``) builds, and so does any frame whose volume is not the
+        # object the last build wrote, because a new texture is an empty texture.
+        if (refilled or inputs is None or volume is not self._dfao_volume
+                or inputs != self._dfao_inputs):
+            if self._shared.get("field_write_view") is None:
+                # Storage use needs its own view from the same texture.
+                self._shared["field_write_view"] = volume.create_view(
+                    label="arp_dfao_field_store")
+            build_layouts = self._bind_layout("cs_dfao_build")
+            g0_build = self._group(self.device, "arp_dfao_build_g0",
+                                   build_layouts[0],
+                                   {0: g0[0], 1: g0[1], 5: scratch})
+            g3_build = self._group(self.device, "arp_dfao_build_g3",
+                                   build_layouts[3], {3: self._shared["boxes"]})
+            g4_build = self._group(self.device, "arp_dfao_build_g4",
+                                   build_layouts[4],
+                                   {1: self._shared["field_write_view"]})
+            build = self._pipeline("cs_dfao_build")
+            blocks = (res + 3) // 4
+            self._compute_pass(encoder, "arp_dfao_build", build,
+                               [(0, g0_build), (3, g3_build), (4, g4_build)],
+                               (blocks, blocks, blocks))
+            # Armed only once the dispatch is recorded, and only with the volume this
+            # frame reached. A raise between ``_ensure_field`` and here has to leave the
+            # next frame building rather than trusting a volume it never wrote.
+            self._dfao_volume = volume
+            self._dfao_inputs = inputs
+            self._dfao_builds += 1
+        sample_layouts = self._bind_layout("cs_dfao_sample")
         g0_sample = self._group(self.device, "arp_dfao_sample_g0", sample_layouts[0], {
             0: g0[0], 1: g0[1], 5: scratch})
         g3_sample = self._group(self.device, "arp_dfao_sample_g3", sample_layouts[3], {
@@ -840,6 +954,7 @@ class AoStage:
         self._compute_pass(encoder, "arp_dfao_sample", sample,
                            [(0, g0_sample), (3, g3_sample), (4, g4_sample)],
                            ((width + 7) // 8, (height + 7) // 8, 1))
+        self._dfao_frames += 1
         return True
 
     def _field_res(self, ctx) -> int:
@@ -889,6 +1004,12 @@ class AoStage:
             "timing": "cpu",
             "frames": self._frames,
             "dfao_rebuilds": self._dfao_rebuilds,
+            # DFAO frames the lane encoded, of which how many refilled the volume and how
+            # many were answered out of it. ``dfao_builds == dfao_frames`` is the shape
+            # the stage shipped with; the gate's whole case is the gap between them.
+            "dfao_frames": self._dfao_frames,
+            "dfao_builds": self._dfao_builds,
+            "dfao_build_skips": max(0, self._dfao_frames - self._dfao_builds),
             "lane_mask": self.lane_mask,
             "box_limit": MAX_BOXES,
         }
@@ -909,7 +1030,7 @@ class AoStage:
         the point where the draw set can have changed enough that the next
         frame's truncation is a different fact worth saying again.
         """
-        self._dfao_key = None
+        self._forget_build()
         self._failed_once = set()
         self._ceiling_notes = []
         self._census = {}

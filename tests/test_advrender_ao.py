@@ -1036,6 +1036,594 @@ class TestAoCpuHelpers(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# The cs_dfao_build gate (CPU tier: the dispatch is a device-free fact)
+# ---------------------------------------------------------------------------
+
+
+class _GateObject:
+    """One fake device resource: distinct per creation, and it says when it died.
+
+    Identity is not incidental here. The gate's whole claim is that the texture the
+    sample pass binds is the texture the last build filled, so a stand-in that answered
+    the same object for every ``create_texture`` would let a rebuilt volume read as an
+    untouched one and pass a frame on an empty texture.
+    """
+
+    def __init__(self, kind, label, size=None):
+        self.kind = kind
+        self.label = label
+        self.size = size
+        self.writes = []
+        self.views = []
+        self.destroyed = False
+
+    def create_view(self, **kwargs):
+        view = _GateObject("view", kwargs.get("label") or (self.label + "/view"))
+        self.views.append(view)
+        return view
+
+    def destroy(self):
+        self.destroyed = True
+
+
+class _GatePass:
+    """A compute pass that counts its dispatches and can be made to fail inside one."""
+
+    def __init__(self, record, device):
+        self._record = record
+        self._device = device
+
+    def set_pipeline(self, pipeline):
+        self._record["pipeline"] = pipeline
+
+    def set_bind_group(self, index, group):
+        self._record["groups"].append((index, group))
+
+    def dispatch_workgroups(self, *size):
+        self._record["dispatches"] += 1
+        self._record["extent"] = tuple(size)
+        if self._device.fail_in == self._record["label"]:
+            raise RuntimeError("injected failure in %s" % self._record["label"])
+
+    def end(self):
+        self._record["closed"] = True
+
+
+class _GateEncoder:
+    """The one door ``AoStage`` uses on an encoder: ``begin_compute_pass``."""
+
+    def __init__(self, device):
+        self._device = device
+
+    def begin_compute_pass(self, **kwargs):
+        record = {"label": kwargs.get("label"), "dispatches": 0, "groups": [],
+                  "pipeline": None, "closed": False}
+        self._device.passes.append(record)
+        return _GatePass(record, self._device)
+
+
+class _GateDevice:
+    """Enough ``wgpu`` surface for a whole ``AoStage.encode`` to run with no GPU.
+
+    The point is the pass ledger. ``stats()["dfao_builds"]`` and the absence of a
+    ``cs_dfao_build`` dispatch could disagree with each other and agree with the frame
+    just as happily, so every case below reads the ledger for the dispatch and the stats
+    for the counter, and requires both.
+    """
+
+    def __init__(self):
+        self.queue = self
+        self.objects = []
+        self.passes = []
+        self.fail_in = None
+
+    def _make(self, kind, label, size=None):
+        obj = _GateObject(kind, label, size)
+        self.objects.append(obj)
+        return obj
+
+    def create_texture(self, **kwargs):
+        return self._make("texture", kwargs.get("label", ""), kwargs.get("size"))
+
+    def create_buffer(self, **kwargs):
+        return self._make("buffer", kwargs.get("label", ""), kwargs.get("size"))
+
+    def create_sampler(self, **kwargs):
+        return self._make("sampler", kwargs.get("label", ""))
+
+    def create_bind_group_layout(self, **kwargs):
+        return self._make("bind_group_layout", kwargs.get("label", ""))
+
+    def create_bind_group(self, **kwargs):
+        return self._make("bind_group", kwargs.get("label", ""))
+
+    def create_pipeline_layout(self, **kwargs):
+        return self._make("pipeline_layout", kwargs.get("label", ""))
+
+    def create_compute_pipeline(self, **kwargs):
+        return self._make("pipeline", kwargs.get("label", ""))
+
+    def write_buffer(self, buf, offset, data):
+        buf.writes.append(bytes(data))
+
+    def volumes(self):
+        """Every DFAO volume this device was asked to create, oldest first."""
+        return [obj for obj in self.objects if obj.label == "arp_dfao_field"]
+
+    def dispatches(self, label):
+        return sum(record["dispatches"] for record in self.passes
+                   if record["label"] == label)
+
+    def passes_named(self, label):
+        return [record for record in self.passes if record["label"] == label]
+
+
+class _GateTargets:
+    """The three views the AO lanes read, plus the attributes it publishes onto."""
+
+    def __init__(self, width, height):
+        self.visibility_view = _GateObject("view", "gate_visibility_view")
+        self.depth_view = _GateObject("view", "gate_depth_view")
+        self.hiz_view = _GateObject("view", "gate_hiz_view")
+        self.width = width
+        self.height = height
+        self.hiz_mips = 1
+
+
+class TestDfaoBuildGate(unittest.TestCase):
+    """``cs_dfao_build`` rides the refill of the volume, not the frame (SPEC 5.3).
+
+    The waste was structural: ``_ensure_field`` already keys the distance field on
+    (box table, resolution, range) and measured one rebuild in 34 frames on the shipped
+    asset, while the dispatch that fills it ran on every encoded frame -- ``res`` cubed
+    cells, each walking the whole kept-box table, to recompute bytes that were already
+    there. These cases pin the removed work from both sides: a steady frame issues no
+    build, and every event that could leave the volume wrong issues exactly one.
+
+    Two things make this more than ``if not refilled: return``, and both are tested by
+    name rather than argued:
+
+    * the build pass also reads the scene radius off the per-frame camera block
+      (``arp_ao_cam.eye.w``), which the rebuild key never names, so the gate has to know
+      about it (:meth:`AoStage._build_inputs`);
+    * the answer is a claim about one texture object, so every case that skips a build
+      also shows the volume is the same live object the last build filled, and every
+      case that invalidates shows it is a different one or a destroyed one.
+    """
+
+    WIDTH = 64
+    HEIGHT = 32
+
+    def setUp(self):
+        self.device = _GateDevice()
+        self.module = _GateObject("module", "arp_ao")
+        self.targets = _GateTargets(self.WIDTH, self.HEIGHT)
+        # DFAO alone: the pass ledger then has exactly two names in it and the counts
+        # below cannot be somebody else's dispatch.
+        self.state = base_state(**{"gtao.enable": False, "contact.enable": False,
+                                   "dfao.resolution": 8, "dfao.steps": 4})
+        self.draws = _Draws(signature=1)
+
+    def new_stage(self):
+        return AoStage(self.device,
+                       module_provider=lambda d, n, inc: self.module)
+
+    def ctx(self, frame=1, state=None, draws=None, width=None, height=None,
+            radius=SCENE_RADIUS):
+        """One frame's context. ``frame`` moves the jitter and the frame index.
+
+        Deliberately: the jitter and the frame counter are the only lanes of the camera
+        block a steady scene moves, and a gate keyed on the block would never fire. The
+        cases below vary ``frame`` across every skipped frame so that "steady" means
+        "the camera block churned and nothing the build reads moved".
+        """
+        width = self.WIDTH if width is None else width
+        height = self.HEIGHT if height is None else height
+        state = self.state if state is None else state
+        cam, _jx, _jy = pack_camera(width, height, frame)
+        cam[83] = radius
+        ctx = type("C", (), {})()
+        ctx.camera = cam.tobytes()
+        ctx.params = pack_params(state).tobytes()
+        ctx.hiz = np.array([width, height, 1, 0.0, 1.0 / width, 1.0 / height,
+                            0.0, 0.0], np.float32).tobytes()
+        ctx.state = state
+        ctx.draws = self.draws if draws is None else draws
+        ctx.scene_revision = 1
+        ctx.camera_revision = frame
+        ctx.frame_index = frame
+        ctx.jitter = (0.0, 0.0)
+        ctx.scene_aabb = ((-1.0, 0.0, -1.0), (1.0, 1.0, 1.0))
+        ctx.scene_radius = radius
+        ctx.srgb_target = 0
+        ctx.target_format = "rgba8unorm"
+        return ctx
+
+    def frame(self, stage, ctx):
+        """One encoded frame, and the note lane has to stay clean for it to count."""
+        stage.ensure(ctx)
+        stage.encode(_GateEncoder(self.device), ctx, self.targets)
+        self.assertEqual([], stage.notes(), "the frame was not encoded clean")
+        self.assertTrue(stage.lane_mask & LANE_DFAO, "the DFAO lane did not run")
+
+    def drain(self, stage, count=5, **over):
+        for step in range(count):
+            self.frame(stage, self.ctx(frame=step + 1, **over))
+
+    # -- the steady case ---------------------------------------------------
+
+    def test_a_steady_frame_issues_no_build_dispatch(self):
+        stage = self.new_stage()
+        self.drain(stage, 6)
+        stats = stage.stats()
+        self.assertEqual(1, self.device.dispatches("arp_dfao_build"),
+                         "six clean frames issued %d builds: the gate does not hold"
+                         % self.device.dispatches("arp_dfao_build"))
+        self.assertEqual(6, self.device.dispatches("arp_dfao_sample"),
+                         "the consumer still has to run every frame; only the fill moved")
+        self.assertEqual(1, stats["dfao_rebuilds"])
+        self.assertEqual(1, stats["dfao_builds"])
+        self.assertEqual(6, stats["dfao_frames"])
+        self.assertEqual(5, stats["dfao_build_skips"])
+
+    def test_the_skipped_build_is_the_whole_pass_and_not_a_narrower_one(self):
+        """A frame that skips must not shrink the sample pass it still encodes."""
+        stage = self.new_stage()
+        self.drain(stage, 1)
+        first = self.device.passes_named("arp_dfao_sample")[0]
+        self.drain(stage, 3)
+        later = self.device.passes_named("arp_dfao_sample")[-1]
+        self.assertEqual(first["extent"], later["extent"])
+        self.assertEqual(1, first["dispatches"])
+        self.assertEqual(len(first["groups"]), len(later["groups"]))
+
+    def test_the_volume_a_skip_reads_is_the_one_the_build_filled(self):
+        """The texture-lifetime evidence, read off the device rather than asserted.
+
+        One volume object across six frames, alive, and both of its views made from it:
+        that is what makes a skipped fill safe instead of merely cheap.
+        """
+        stage = self.new_stage()
+        self.drain(stage, 1)
+        volume = stage._shared["field_texture"]
+        read_view = stage._shared["field_view"]
+        write_view = stage._shared["field_write_view"]
+        self.drain(stage, 5)
+        self.assertIs(volume, stage._shared["field_texture"])
+        self.assertIs(read_view, stage._shared["field_view"])
+        self.assertIs(write_view, stage._shared["field_write_view"])
+        self.assertFalse(volume.destroyed, "a skipped fill on a dead volume is garbage")
+        self.assertEqual([volume], self.device.volumes(),
+                         "the steady frames created another volume")
+        self.assertIs(stage._dfao_volume, volume)
+        self.assertIn(read_view, volume.views)
+        self.assertIn(write_view, volume.views)
+
+    def test_the_fill_dispatch_covers_the_whole_volume_once(self):
+        """The build that did run covered ``res`` cubed workgroups, as it always did."""
+        stage = self.new_stage()
+        self.drain(stage, 4)
+        build = self.device.passes_named("arp_dfao_build")
+        self.assertEqual(1, len(build))
+        res = int(self.state["dfao.resolution"])
+        blocks = (res + 3) // 4
+        self.assertEqual((blocks, blocks, blocks), build[0]["extent"])
+        self.assertTrue(build[0]["closed"], "the pass has to close even so")
+
+    # -- the events that must still fill ---------------------------------
+
+    def test_a_new_draw_set_fills(self):
+        stage = self.new_stage()
+        self.drain(stage, 3)
+        self.draws = _Draws(signature=2)
+        self.drain(stage, 1, draws=self.draws)
+        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+        self.assertEqual(2, stage.stats()["dfao_rebuilds"])
+        self.assertTrue(self.device.volumes()[0].destroyed,
+                        "the replaced volume is destroyed, not merely unreferenced")
+        self.drain(stage, 2, draws=self.draws)
+        self.assertEqual(2, self.device.dispatches("arp_dfao_build"),
+                         "and the frames after it settle back to reading")
+
+    def test_a_moved_box_without_a_new_signature_fills(self):
+        """Without an explicit signature the digest is the key, so a moved box rebuilds.
+
+        With one, the caller has said the table is the same table, and a changed box
+        count is still caught: it is an input the pass reads (``arp_ao_scratch.x``) and
+        the rebuild key does not name it, which is the second gap the gate closes.
+        """
+        stage = self.new_stage()
+        self.drain(stage, 2)
+        self.assertEqual(1, self.device.dispatches("arp_dfao_build"))
+        moved = type("D", (), {"signature": 1, "records": list(self.draws.records)}
+                      )()
+        moved.records.append(type("R", (), {"bounds": np.array(
+            [(10.0, 10.0, 10.0), (11.0, 11.0, 11.0)], np.float32)})())
+        self.drain(stage, 1, draws=moved)
+        self.assertEqual(2, self.device.dispatches("arp_dfao_build"),
+                         "a longer table is a field with one more occluder in it")
+        self.assertEqual(1, stage.stats()["dfao_rebuilds"],
+                         "the rebuild key did not move; the gate caught it on the pass's own input")
+        self.drain(stage, 2, draws=moved)
+        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+
+    def test_a_box_content_change_without_a_signature_fills(self):
+        stage = self.new_stage()
+        plain = type("D", (), {"records": [
+            type("R", (), {"bounds": np.array([BOX_LO, BOX_HI], np.float32)})()]})()
+        self.draws = plain
+        self.drain(stage, 2)
+        self.assertEqual(1, self.device.dispatches("arp_dfao_build"))
+        moved = type("D", (), {"records": [
+            type("R", (), {"bounds": np.array(
+                [(0.2, 0.08, -0.5), (1.2, 1.0, 0.5)], np.float32)})()]})()
+        self.drain(stage, 1, draws=moved)
+        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+        self.assertEqual(2, stage.stats()["dfao_rebuilds"])
+        self.drain(stage, 2, draws=moved)
+        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+
+    def test_a_resolution_change_fills_and_rebuilds(self):
+        stage = self.new_stage()
+        self.drain(stage, 3)
+        state = base_state(**{"gtao.enable": False, "contact.enable": False,
+                              "dfao.resolution": 16, "dfao.steps": 4})
+        self.drain(stage, 1, state=state)
+        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+        self.assertEqual(2, stage.stats()["dfao_rebuilds"])
+        res = self.device.passes_named("arp_dfao_build")[-1]["extent"]
+        self.assertEqual((4, 4, 4), res, "the refill covers the new edge, not the old")
+        self.drain(stage, 2, state=state)
+        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+
+    def test_a_range_change_fills(self):
+        stage = self.new_stage()
+        self.drain(stage, 3)
+        state = base_state(**{"gtao.enable": False, "contact.enable": False,
+                              "dfao.resolution": 8, "dfao.steps": 4,
+                              "dfao.range": 0.6})
+        self.drain(stage, 1, state=state)
+        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+        self.assertEqual(2, stage.stats()["dfao_rebuilds"])
+
+    def test_a_scene_radius_change_fills_without_a_rebuild(self):
+        """The one input of the build pass the rebuild key cannot see.
+
+        ``cs_dfao_build`` multiplies ``dfao.range`` by ``arp_ao_cam.eye.w`` to get the
+        world distance the field saturates over, and it inflates the scene box by that
+        same number. The radius lives in the per-frame camera block and
+        ``_dfao_signature`` never names it, so a gate built on the rebuild answer alone
+        would hold a stale field through a radius change -- every texel in it wrong, and
+        every counter in ``stats()`` reading calm. Keying the rebuild on it instead would
+        allocate a fresh volume for a field whose box table did not move. So the radius
+        is the gate's own input: fill, no rebuild.
+        """
+        stage = self.new_stage()
+        self.drain(stage, 3)
+        self.drain(stage, 1, radius=SCENE_RADIUS * 1.5)
+        stats = stage.stats()
+        self.assertEqual(2, self.device.dispatches("arp_dfao_build"),
+                         "a moved radius changed every texel of the field it filled")
+        self.assertEqual(1, stats["dfao_rebuilds"],
+                         "and it did that without repacking the box table")
+        self.assertIs(self.device.volumes()[0], stage._shared["field_texture"])
+        self.drain(stage, 2, radius=SCENE_RADIUS * 1.5)
+        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+
+    def test_a_viewport_resize_fills_a_new_volume(self):
+        stage = self.new_stage()
+        self.drain(stage, 3)
+        old = stage._shared["field_texture"]
+        self.targets = _GateTargets(96, 48)
+        self.drain(stage, 1, width=96, height=48)
+        self.assertTrue(old.destroyed, "the resize released the volume it invalidated")
+        new = stage._shared["field_texture"]
+        self.assertIsNot(old, new)
+        self.assertEqual((8, 8, 8), tuple(new.size))
+        self.assertEqual(2, self.device.dispatches("arp_dfao_build"),
+                         "a created texture has no contents until the fill says so")
+        self.assertEqual(2, stage.stats()["dfao_rebuilds"])
+        self.drain(stage, 2, width=96, height=48)
+        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+
+    def test_a_stage_reset_fills(self):
+        """``reset(reason)``: the documented contract is that the field comes back."""
+        stage = self.new_stage()
+        self.drain(stage, 3)
+        volume = stage._shared["field_texture"]
+        stage.reset("scene changed")
+        self.assertIsNone(stage._dfao_volume,
+                          "a reset disarms the gate and not only the rebuild key")
+        self.drain(stage, 1)
+        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+        self.assertEqual(2, stage.stats()["dfao_rebuilds"])
+        self.assertTrue(volume.destroyed)
+        self.drain(stage, 2)
+        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+
+    def test_turning_dfao_off_and_on_fills(self):
+        """The switch tears nothing down, and the frames inside the gap reach no gate.
+
+        ``dfao.enable`` off leaves the volume allocated and filled, so a skip would in
+        fact be sound -- and is still not taken. A frame that does not run ``_encode_dfao``
+        does not re-validate the claim either, and ``encode`` disarms it on that account:
+        the refill happens on the way back in, and the case is an invalidation event
+        rather than a hole to argue about.
+        """
+        stage = self.new_stage()
+        self.drain(stage, 2)
+        volume = stage._shared["field_texture"]
+        off = base_state(**{"gtao.enable": False, "contact.enable": False,
+                            "dfao.enable": False, "dfao.resolution": 8,
+                            "dfao.steps": 4})
+        for step in (1, 2):
+            ctx = self.ctx(frame=step + 10, state=off)
+            stage.ensure(ctx)
+            stage.encode(_GateEncoder(self.device), ctx, self.targets)
+            self.assertFalse(stage.lane_mask & LANE_DFAO)
+            self.assertIsNone(stage._dfao_volume,
+                          "a frame without the lane leaves no claim behind")
+        self.assertIs(volume, stage._shared["field_texture"])
+        self.assertFalse(volume.destroyed)
+        self.drain(stage, 3)
+        self.assertEqual(2, self.device.dispatches("arp_dfao_build"),
+                         "the first frame back fills rather than trusting the gap")
+        self.assertEqual(1, stage.stats()["dfao_rebuilds"],
+                         "and it fills the volume it already had: no reallocation")
+        self.assertIs(volume, stage._shared["field_texture"])
+
+    def test_a_disposed_stage_fills_the_volume_it_recreates(self):
+        """The device-lost shape: everything is thrown away and re-made from nothing."""
+        stage = self.new_stage()
+        self.drain(stage, 2)
+        stage.dispose()
+        self.assertEqual([], self.device.volumes()[1:])
+        self.assertIsNone(stage._dfao_volume)
+        self.assertIsNone(stage._shared.get("field_texture"))
+        self.drain(stage, 2)
+        self.assertEqual(2, len(self.device.volumes()))
+        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+        self.assertFalse(self.device.volumes()[-1].destroyed)
+        self.drain(stage, 1)
+        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+
+    def test_a_frame_that_failed_to_fill_leaves_no_claim_behind(self):
+        """The gate is armed after the dispatch, so a half frame cannot bank a fill.
+
+        The one way this optimisation goes wrong quietly is a frame that creates a volume,
+        tells ``_ensure_field`` it rebuilt, and then never fills it -- because the encoder
+        was dropped, or because the pass raised on the way out. ``_dfao_volume`` is set
+        only past the dispatch, so the next frame is a first frame again.
+        """
+        stage = self.new_stage()
+        self.device.fail_in = "arp_dfao_build"
+        ctx = self.ctx(frame=1)
+        stage.ensure(ctx)
+        stage.encode(_GateEncoder(self.device), ctx, self.targets)
+        self.assertFalse(stage.lane_mask & LANE_DFAO,
+                         "the block failed, and one failing block never kills a frame")
+        self.assertEqual(1, len(self.device.passes_named("arp_dfao_build")),
+                         "the pass was opened and closed around the failure")
+        self.assertTrue(self.device.passes_named("arp_dfao_build")[0]["closed"])
+        self.assertEqual(0, stage.stats()["dfao_builds"],
+                         "a dispatch that never completed is not a fill")
+        self.assertIsNone(stage._dfao_volume)
+        self.device.fail_in = None
+        self.drain(stage, 1)
+        self.assertEqual(2, self.device.dispatches("arp_dfao_build"),
+                         "so the recovery frame fills the volume the failed frame made")
+        self.assertEqual(1, stage.stats()["dfao_rebuilds"],
+                         "and it reuses that volume rather than allocating a third time")
+
+    def test_a_volume_swapped_behind_the_key_still_gets_filled(self):
+        """The identity half of the gate, pinned on its own rather than by luck.
+
+        Every invalidation above also moves the rebuild key, so each would fill with the
+        ``_dfao_volume`` term deleted -- which is exactly how a guard like this rots. The
+        term exists for the case those paths do not cover: a volume the consumer binds
+        from a different allocation than the one the last build wrote, with the key
+        agreeing it is unchanged. ``_forget_build`` is what keeps the paths this file owns
+        honest; the identity compare is what keeps the gate honest if that ever stops
+        being true.
+        """
+        stage = self.new_stage()
+        self.drain(stage, 3)
+        self.assertEqual(1, self.device.dispatches("arp_dfao_build"))
+        swapped = self.device._make("texture", "arp_dfao_field", (8, 8, 8))
+        stage._shared["field_texture"] = swapped
+        stage._shared["field_view"] = swapped.create_view(
+            label="arp_dfao_field_view")
+        stage._shared.pop("field_write_view", None)
+        self.drain(stage, 1)
+        self.assertEqual(2, self.device.dispatches("arp_dfao_build"),
+                         "a volume nobody has filled is not a volume to read")
+        self.assertIs(swapped, stage._dfao_volume)
+        self.drain(stage, 2)
+        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+
+    # -- what the gate must NOT do ----------------------------------------
+
+    def test_a_camera_push_still_skips(self):
+        """The win, stated as the thing that must not regress.
+
+        Moving the eye, the matrices, the jitter, the frame index, the depth window or
+        ``camera_revision`` moves nothing ``cs_dfao_build`` reads. A gate that keyed on
+        the camera block, or on ``frame_index``, would rebuild constantly and the whole
+        saving would be a rounding error.
+        """
+        stage = self.new_stage()
+        self.drain(stage, 2)
+        for step in range(3, 9):
+            cam, _jx, _jy = pack_camera(self.WIDTH, self.HEIGHT, step)
+            cam[0:16] = np.float32(step * 0.01)      # view, arbitrary bytes
+            cam[16:32] = np.float32(step * 0.02)     # proj
+            cam[80:83] = np.float32([step, -step, 0.5 * step])   # eye xyz
+            cam[90] = step
+            cam[92] = 0.1 + 0.01 * step
+            ctx = self.ctx(frame=step)
+            ctx.camera = cam.tobytes()
+            ctx.camera_revision = step
+            stage.ensure(ctx)
+            stage.encode(_GateEncoder(self.device), ctx, self.targets)
+            self.assertEqual([], stage.notes())
+        self.assertEqual(1, self.device.dispatches("arp_dfao_build"),
+                         "a push of an unchanged scene is the steady case, not an event")
+        self.assertEqual(8, self.device.dispatches("arp_dfao_sample"))
+
+    def test_an_unrelated_parameter_moves_the_fill_and_not_the_volume(self):
+        """The gate is conservative about the params block, in the safe direction only.
+
+        ``_build_inputs`` hashes the whole 64 lane block instead of naming lane 55, so a
+        ``gtao.power`` edit refills a field that did not need it. That is one dispatch on
+        a deliberate edit, and the alternative is a lane index in this file that has to
+        keep step with ``params.ARPPARAMS_FLOAT_LANES`` forever. ``dfao_rebuilds`` proves
+        the box table was not repacked behind it.
+        """
+        stage = self.new_stage()
+        self.drain(stage, 2)
+        state = base_state(**{"gtao.enable": False, "contact.enable": False,
+                              "dfao.resolution": 8, "dfao.steps": 4,
+                              "tone.contrast": 1.75})
+        self.drain(stage, 1, state=state)
+        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+        self.assertEqual(1, stage.stats()["dfao_rebuilds"])
+        self.assertIs(self.device.volumes()[0], stage._shared["field_texture"])
+        self.drain(stage, 2, state=state)
+        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+
+    def test_the_gate_does_not_touch_the_lane_picture_it_publishes(self):
+        """Work removed, contract untouched: the lane still publishes every frame."""
+        stage = self.new_stage()
+        self.drain(stage, 1)
+        view = stage.lane_views["dfao"]
+        published = self.targets.ao_dfao_view
+        self.drain(stage, 4)
+        self.assertEqual(LANE_DFAO, stage.lane_mask)
+        self.assertIs(view, stage.lane_views["dfao"])
+        self.assertIs(published, self.targets.ao_dfao_view)
+        self.assertTrue(stage.outputs_ready)
+        self.assertEqual(5, stage.stats()["frames"])
+        self.assertEqual([], stage.notes())
+
+    def test_the_dfaodisabled_case_reports_a_zero_gate(self):
+        """No lane, no frames on the counter: a skip is never counted from nothing."""
+        stage = self.new_stage()
+        off = base_state(**{"gtao.enable": False, "contact.enable": False,
+                            "dfao.enable": False})
+        for step in (1, 2, 3):
+            ctx = self.ctx(frame=step, state=off)
+            stage.ensure(ctx)
+            stage.encode(_GateEncoder(self.device), ctx, self.targets)
+        stats = stage.stats()
+        self.assertEqual(0, stats["dfao_frames"])
+        self.assertEqual(0, stats["dfao_builds"])
+        self.assertEqual(0, stats["dfao_build_skips"])
+        self.assertEqual(0, stats["dfao_rebuilds"])
+        self.assertEqual([], self.device.volumes())
+        self.assertEqual([], self.device.passes)
+
+
+# ---------------------------------------------------------------------------
 # GPU tier
 # ---------------------------------------------------------------------------
 
@@ -1488,6 +2076,53 @@ class TestAoGpu(AoGpuCase):
         # min actually selects (mean/maximum chains would not move this much).
         disagree = np.abs(only_g - only_d) > 0.05
         self.assertGreater(int((disagree & (upper - both > 0.03)).sum()), 16)
+
+    def test_a_skipped_fill_leaves_the_lane_byte_identical(self):
+        """The gate's claim measured on a real volume instead of argued from the code.
+
+        Two stages see the same five frames. One has its gate disarmed before every
+        encode, so it refills the distance field every frame exactly as the stage shipped;
+        the other fills once and reads. Their DFAO lanes have to be the same ``uint16``
+        words, not merely close: the field is the only thing between them, and a texel
+        that differed would say a skipped fill left a hole in it.
+
+        The frames carry a moving jitter and frame index, which is the shape the gate is
+        claiming to be steady under.
+        """
+        env = self.env
+        state = base_state(**{"gtao.enable": False, "contact.enable": False})
+        gated = self.new_ao()
+        ungated = self.new_ao()
+        for step in range(1, 7):
+            ctx = env.make_ctx(state, step)
+            if step >= 4:
+                # A radius change and nothing else: the rebuild key does not move, so
+                # this is the frame a gate built on ``_ensure_field``'s answer alone
+                # skips and shows a field from before the scene was resized.
+                cam = np.frombuffer(ctx.camera, np.float32).copy()
+                cam[83] = SCENE_RADIUS * 1.5
+                ctx.camera = cam.tobytes()
+                ctx.scene_radius = SCENE_RADIUS * 1.5
+            ungated._dfao_volume = None
+            ungated._dfao_inputs = None
+            run_stages(env, [gated], ctx)
+            run_stages(env, [ungated], ctx)
+            if step == 1:
+                continue
+            held = read_f16(env, gated._targets["dfao"]["texture"])[..., 0]
+            built = read_f16(env, ungated._targets["dfao"]["texture"])[..., 0]
+            self.assertEqual(held.tobytes(), built.tobytes(),
+                             "frame %d: skipping the fill moved the DFAO lane" % step)
+            self.assertFalse(np.all(held == held[0, 0]),
+                             "an all-one-value lane proves nothing about the field")
+        stats = gated.stats()
+        self.assertEqual(2, stats["dfao_builds"],
+                         "the radius frame refills, and only the radius frame")
+        self.assertEqual(6, stats["dfao_frames"])
+        self.assertEqual(4, stats["dfao_build_skips"])
+        self.assertEqual(1, stats["dfao_rebuilds"],
+                         "the radius moved the field, not the box table")
+        self.assertEqual(6, ungated.stats()["dfao_builds"])
 
     def test_dfao_rebuild_once_per_representation(self):
         # SPEC 5.3: rebuild only when (signature, resolution, range) moves.
