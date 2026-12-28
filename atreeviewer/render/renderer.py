@@ -3563,6 +3563,14 @@ class ViewerRenderer:
             "draws": draws,
             "scene_revision": int(self._scene_revision),
             "camera_revision": int(self._arp_camera_revision),
+            # The third counter of the pair ``_write_frame`` derives from one repack, handed
+            # over so the frame can say which of its two invalidation actions a revision
+            # change earns: ``_scene_revision`` moves for a camera push because the camera
+            # owns lanes 0..35 of the block, and this one does not. A stand-in that never
+            # seeded it reports the scene counter, which is the pre-split shape and keeps
+            # every cache dropping exactly as it did before (``context.cache_revision_of``).
+            "content_revision": int(getattr(self, "_content_revision",
+                                            self._scene_revision)),
             "frame_index": frame,
             "jitter": jitter,
             "scene_aabb": aabb,

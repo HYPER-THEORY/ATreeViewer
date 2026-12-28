@@ -21,14 +21,19 @@ shipped path staying untouched:
 4. A picture that accumulates cannot be downloaded half accumulated, so ``read_pixels``
    draws the frames still owed before it keys its memo -- and spends nothing at all on that
    wait while ARP is off.
-5. ``_scene_revision`` means what its name says. The ARP pipeline reads a moved revision as
+5. ``_scene_revision`` means what its name says, and its narrower sibling is what the two
+   halves of an invalidation are classified with. The ARP pipeline reads a moved revision as
    "the scene moved" and drops the TAA history, the Hi-Z pyramid and the shadow map for it,
    so ``_write_frame`` may only move it when the repack changed the bytes the GPU reads. The
    frame cases of ``tests/test_advrender_acceptance.py`` measure the same claim against a live
    pipeline; what is pinned here is the rule, and the setters that still owe a bump. The
    narrower sibling ``_content_revision`` -- the same uniform with the camera's lanes cut out of
-   it -- is the gate the merged draw streams are cached against, and it is pinned in
-   :class:`SceneRevisionGuardTest` as well.
+   it -- is the gate the merged draw streams are cached against, and it is what the ARP pipeline
+   reads to decide whether an invalidation drops the caches or only the temporal history
+   (``advrender/pipeline.RESET_ACTIONS``). Two things are pinned about it in
+   :class:`SceneRevisionGuardTest`: that it separates from ``_scene_revision`` for exactly the
+   camera, and that it is handed to the frame context, because a pipeline that cannot see the
+   second counter has to keep dropping everything.
 
 Both methods read a handful of attributes, so the cases call them unbound on a stand-in
 instead of through ``_spied_renderer``: the real production code runs either way, and this
@@ -589,6 +594,7 @@ class ArpShadowBlockTest(unittest.TestCase):
                      "eye": numpy.array([1.0, 2.0, 3.0], dtype=numpy.float32)},
             _draws=[], _device=None, _frames=4, _arp_state=None,
             _arp_source_cache=None, _scene_revision=1, _arp_camera_revision=1,
+            _content_revision=5,
             _arp_camera_stamp=None, _arp_prev_matrix=None, _arp_bounds_key=None,
             _arp_bounds_value=None, _draw_signature_value=(), _srgb_target=0,
             _sample_format="rgba8unorm", _frame_group=None,
@@ -661,6 +667,33 @@ class ArpShadowBlockTest(unittest.TestCase):
         seam._arp = object()
         context = ViewerRenderer._arp_context(seam, None, 64, 48)
         self.assertIsNone(context.shadow)
+
+    def test_the_context_carries_the_content_revision_and_not_the_scene_one(self):
+        """The pipeline's two-action split is only as good as the counter the seam hands it.
+
+        ``_scene_revision`` moves for a camera push, so a pipeline that sees only that counter
+        must keep dropping every cache. ``content_revision`` is the field that lets it say
+        "outside the camera, nothing moved", and it is the renderer's ``_content_revision``
+        that belongs there -- not the scene one, and not a zero that would read as a frozen
+        content gate and strand a stale shadow map on every orbit.
+
+        The stand-in is seeded with the two counters deliberately unequal, which is the shape
+        of an orbit: the scene counter moved, the content counter did not.
+        """
+        seam = self._seam(None)
+        context = ViewerRenderer._arp_context(seam, None, 64, 48)
+        self.assertEqual(5, int(context.content_revision),
+                         "the frame context does not carry the renderer's content counter")
+        self.assertEqual(1, int(context.scene_revision),
+                         "the scene counter arrived changed on the way to the context")
+        self.assertNotEqual(int(context.content_revision), int(context.scene_revision),
+                            "both counters were handed over as the same number")
+        # A stand-in that predates the split answers the scene counter, which is the pre-split
+        # shape and resolves through ``cache_revision_of`` to the conservative action.
+        del seam._content_revision
+        fallback = ViewerRenderer._arp_context(seam, None, 64, 48)
+        self.assertEqual(int(fallback.scene_revision), int(fallback.content_revision),
+                         "an unseeded content counter was reported instead of falling back")
 
     def test_the_context_names_the_frame_group_the_shading_pass_binds(self):
         """``arp_shade.wgsl`` reads the shipped ``FrameUniform`` at group 1 (SPEC 4).
@@ -937,6 +970,100 @@ class SceneRevisionGuardTest(unittest.TestCase):
         ViewerRenderer._write_frame(seam)
         self.assertEqual(1, self._revision(seam),
                          "a light lane the block carries moved no revision")
+
+    def test_a_scene_move_the_content_gate_does_not_see_is_all_camera(self):
+        """The invariant ``pipeline._sync_state`` rests its suppression rule on.
+
+        The pipeline stops calling a stage's ``reset`` for a revision change that the content
+        counter cannot see, and it may only do that because the two signatures are the same
+        bytes cut at one place: the scene signature is the packed block plus the sample format,
+        the content signature is the same block from lane :data:`FRAME_CAMERA_LANES`. So a
+        moved scene signature with an unmoved content signature is not "probably the camera" --
+        it is a proof that the differing lanes are the view, the projection and the eye, which
+        is exactly the set of lanes no shadow map, bind group or DFAO volume reads.
+
+        Pinned in both directions, and on the bytes rather than on a restated index: an orbit
+        moves the cut prefix and repeats the rest, a light edit moves the rest and repeats the
+        prefix. A packer that started writing scene state below lane 36 or camera state above
+        it breaks one of the two halves here instead of stranding a stale cache.
+        """
+        cut = renderer_module.FRAME_CAMERA_LANES
+        seam = self._renderer()
+        camera = seam._camera
+        before = numpy.asarray(seam._frame_block).reshape(-1).copy()
+
+        turned = numpy.asarray(camera["view"], numpy.float32).copy()
+        turned[0, 0] = 0.5
+        ViewerRenderer.set_camera(seam, turned, camera["proj"], camera["eye"])
+        after = numpy.asarray(seam._frame_block).reshape(-1)
+        self.assertEqual(1, self._revision(seam), "an orbit moved no scene revision")
+        self.assertEqual(0, self._content(seam), "an orbit moved the content gate")
+        self.assertNotEqual(list(before[:cut]), list(after[:cut]),
+                            "the scene revision moved without the camera lanes")
+        self.assertEqual(list(before[cut:]), list(after[cut:]),
+                         "an orbit wrote outside the camera lanes, so the content gate lies "
+                         "and a cache keyed on it is serving a picture nobody asked for")
+
+        # And the other way round: the light shares the block two lanes over and is scene, not
+        # camera, so the gate has to see it.
+        seam._arp_light = {"light_dir": (0.0, 1.0, 0.0)}
+        ViewerRenderer._write_frame(seam)
+        lit = numpy.asarray(seam._frame_block).reshape(-1)
+        self.assertEqual(2, self._revision(seam), "a light lane moved no scene revision")
+        self.assertEqual(1, self._content(seam), "a light lane moved no content revision")
+        self.assertEqual(list(after[:cut]), list(lit[:cut]),
+                         "a light edit moved a camera lane")
+        self.assertNotEqual(list(after[cut:]), list(lit[cut:]),
+                            "a light edit was invisible to the content gate")
+
+    def test_every_revision_mover_the_seam_knows_earns_its_action(self):
+        """One row per state the seam can be handed, and what each of the two gates sees.
+
+        A camera is the only history-only reason in ``RESET_ACTIONS``, so every other entry in
+        this table has to move the content counter -- and the camera has to move the scene one
+        as well, because that is the pair the pipeline cross-checks before it suppresses the
+        ``"scene revision"`` reason.
+        """
+        def orbit(seam):
+            camera = seam._camera
+            turned = numpy.asarray(camera["view"], numpy.float32).copy()
+            turned[0, 0] = 0.5
+            ViewerRenderer.set_camera(seam, turned, camera["proj"], camera["eye"])
+
+        def channel(seam):
+            ViewerRenderer.set_channel(seam, "material_id")
+
+        def mip(seam):
+            ViewerRenderer.set_mip(seam, 3)
+
+        def clip(seam):
+            ViewerRenderer.set_alpha_clip(seam, 0.25)
+
+        def light(seam):
+            seam._arp_light = {"light_dir": (0.0, 1.0, 0.0)}
+            ViewerRenderer._write_frame(seam)
+
+        def fmt(seam):
+            seam._sample_format = "bgra8unorm"
+            ViewerRenderer._write_frame(seam)
+
+        for name, apply_change, history_only in (
+                ("camera", orbit, True),
+                ("channel", channel, False),
+                ("mip", mip, False),
+                ("alpha clip", clip, False),
+                ("light lane", light, False),
+                ("sample format", fmt, False),
+        ):
+            seam = self._renderer()
+            apply_change(seam)
+            moved_scene = self._revision(seam) != 0
+            moved_content = self._content(seam) != 0
+            self.assertTrue(moved_scene, "%s: the frame changed and no gate saw it" % name)
+            self.assertEqual(not history_only, moved_content,
+                             "%s: history-only was %s for the cache action, gates were "
+                             "scene=%d content=%d" % (name, not history_only,
+                                                      self._revision(seam), self._content(seam)))
 
     def test_a_no_op_still_uploads_the_uniform(self):
         """The guard spared the revision, not the write: the deferred-state contract stands.
