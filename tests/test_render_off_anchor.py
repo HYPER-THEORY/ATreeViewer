@@ -30,14 +30,16 @@ How the anchor resists the three ways an anchor rots:
   :data:`FOREIGN_FLAG`, is refused outright when the live adapter is the adapter the golden was
   cut on, so it cannot rescue a regression on the machine the regression would be introduced on.
 * **Silent emptiness.** The audit measured ``OK (skipped=5)``: real-pixel cases that skip, and
-  skip, and report success. :class:`RenderOffTierProofTest` fails a FULL run that had a device and
-  measured nothing, and every skip sentence in this file has to contain the phrase that names the
-  protection it withdraws -- which :class:`RenderOffGoldenFileTest` checks off the syntax tree.
+  skip, and report success. :class:`RenderOffTierProofTest` fails a run that set
+  ``ATREEVIEWER_FULL=1`` and then measured nothing -- with or without an adapter answering -- and
+  every skip sentence in this file has to contain the phrase that names the protection it
+  withdraws, which :class:`RenderOffGoldenFileTest` checks off the syntax tree.
 
 Byte-exact, never tolerance-based: the comparison is ``sha256(readback.tobytes())`` plus literal
 per-texel byte checks plus literal empty-texel counts. One texel of one channel moves the hash, so
-the 3/255 sky shift of the counterexample cannot pass here. A changed-texel count appears in the
-failure text as a diagnosis and is never compared against a limit.
+the counterexample cannot pass here: this file was seen red on a single 1/255 step of ``SKY_TOP``,
+one tenth of the step the audit used. A changed-texel count appears in the failure text as a
+diagnosis and is never compared against a limit.
 
 No cell touches ``assets/``: every scene is ``atreeviewer/render/_fake.py`` plus deterministic
 numpy placements, so a re-bake of a shipped asset cannot move a digest. That matters, because the
@@ -1323,10 +1325,15 @@ class RenderOffTierProofTest(unittest.TestCase):
         """The cheapest change GUARD (c) item 4 asked for, applied to this gate.
 
         ``ATREEVIEWER_FULL=1`` is the operator saying this machine runs the pixel tiers. If it is
-        set and no adapter answers, this run pinned no picture, and the honest verdict is a failure
-        with a reason rather than a skip that reads as a pass -- the audit measured exactly that
-        distinction as ``OK (skipped=5)``. The machine that legitimately has no GPU does not set the
-        flag, and gets the skipped tier it expects.
+        set and no adapter answers, nothing was anchored and the honest verdict is red, not a skip
+        that reads as a pass -- the audit measured exactly that distinction as ``OK (skipped=5)``.
+        A machine without a GPU leaves the flag alone and gets the skipped tier it expects.
+
+        The ledger is the array of digests the render loop recorded, one line per cell, and this
+        case compares those to the literals above instead of reading the ``mismatches`` list
+        ``setUpClass`` assembles. That is deliberate duplication: a run that neutered the comparison
+        in that loop -- by making its ``if`` a no-op, say -- would still fail here, because this
+        case does not trust the collection it also reports on.
         """
         if _STATE.get("skip"):
             self.fail(
