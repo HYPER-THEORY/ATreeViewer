@@ -888,9 +888,14 @@ class AdvRenderPipeline:
         else:
             data["targets"] = {"resident": 0, "texture_creates": 0}
         stage_stats: Dict[str, Any] = {}
+        # Built from :meth:`_route_rows`, the same two fields an explicit ``stage_stats()``
+        # read hands over, so a stage cannot answer one frame to the pipeline and another to
+        # a caller. The ``passes`` block above is the wider claim and stays the only place it
+        # lives: a stage report needs the route verdict, not the lane's millisecond rows.
+        rows = self._route_rows()
         for name, stage in self._stages.items():
             try:
-                stage_stats[name] = stage.stats()
+                stage_stats[name] = self._stage_report(stage, rows.get(name))
             except Exception as exc:
                 stage_stats[name] = {"error": _reason(exc)}
         if stage_stats:
@@ -898,14 +903,49 @@ class AdvRenderPipeline:
         return data
 
     def stage_stats(self) -> Dict[str, Any]:
-        """Each stage's own ``stats()`` report, keyed by slot."""
+        """Each stage's own ``stats()`` report, keyed by slot.
+
+        Keying one object's report under four slot names is only honest if the report can say
+        which of its numbers belong to the slot it is filed under, so the frame's own route row
+        goes with it -- see :meth:`_stage_report`. An explicit read and the frame report answer
+        the same question from the same rows, because both call this method.
+        """
+        rows = self._route_rows()
         out: Dict[str, Any] = {}
         for name, stage in self._stages.items():
             try:
-                out[name] = stage.stats()
+                out[name] = self._stage_report(stage, rows.get(name))
             except Exception as exc:
                 out[name] = {"error": _reason(exc)}
         return out
+
+    def _stage_report(self, stage: Any, row: Any) -> Dict[str, Any]:
+        """One stage's report, with this slot's route row handed over when it takes one.
+
+        A slot covered by several registrations (``stages.SharedStage``) cannot see its own
+        frame from inside the object: the chain ran once, under whichever sibling led, and the
+        decision to leave this slot out of the route was made here and nowhere else. The row is
+        what lets that report separate the counters the slot produced from the ones it merely
+        shares a dict with. A stage with no ``slot_stats`` door is called exactly as before.
+        """
+        door = getattr(stage, "slot_stats", None)
+        if callable(door):
+            return door(row if isinstance(row, dict) else None)
+        return stage.stats()
+
+    def _route_rows(self) -> Dict[str, Any]:
+        """The two per-slot facts a shared stage has no other way to learn, for the last frame.
+
+        The same source the ``passes`` block of ``arp_stats`` reads -- ``plan``'s verdict on the
+        route and the lane's last stated reason -- so a stage report and the pipeline row it is
+        filed beside can never disagree about whether this slot was in this frame.
+        """
+        rows: Dict[str, Any] = {}
+        for record in self._records:
+            lane = self._lanes.get(record.name)
+            rows[record.name] = {"in_route": bool(record.in_route),
+                                 "last_reason": str(getattr(lane, "last_reason", "") or "")}
+        return rows
 
     # -- teardown ---------------------------------------------------------
 
