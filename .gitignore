@@ -4,3 +4,4 @@ cache/
 worktrees/
 *.pyc
 .pytest_cache/
+tools/gpu_frame_time_last.json
