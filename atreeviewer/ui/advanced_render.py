@@ -64,6 +64,27 @@ What is inert under ARP, and said out loud
     reports the same two facts as ``arp`` notes in ``fidelity_notes()`` (SPEC 7.1, owner
     dev8); the text below is the panel side of that sentence.
 
+    The same rule covers the far more common case, which is a row of *this* panel that cannot
+    have an effect yet.  Most ARP keys sit behind a switch: the ground rows behind
+    ``ground.enable``, the shadow rows behind ``shadow.enable``, the VSM lanes behind
+    ``shadow.mode`` being vsm, the history and the clamp behind ``taa.enable`` -- and SMAA
+    behind ``taa.enable`` being off, which is why its threshold is dim in the state the table
+    ships with.  ``params.ARP_GATES`` is that graph; :meth:`AdvancedRenderTab._refresh_gates`
+    marks every row the current state holds back, in three places at once: the name column
+    dims, every control's tooltip opens with the sentence from ``params.gate_reason`` -- which
+    names the gating key -- and a click on the name column asks :meth:`focus_gate` to scroll to
+    that key and focus it.  One summary line under the rows says the same thing for the panel
+    as a whole.
+
+    Nothing on this panel is ever disabled, and the reason is the rule itself: a greyed control
+    whose explanation the user cannot reach is worse than a live one that says what it waits
+    for.  The rows stay editable so a state can be arranged before the switch that reads it is
+    turned on -- the session accepts and stores such a value either way -- and the marks are
+    recomputed from the table on every write, so flipping a parent is all it takes for its
+    children to light up.  This file never calls ``setEnabled`` on a row, and a test pins that
+    the two shipped notes and the gate marks are the only prose the panel adds on its own.
+
+
 Material for README.md (owned by dev8, listed here so the integration pass has it)
     * Tabs menu: a fourth item, "New Advanced Render", which opens the panel; the panel is
       not open at startup and its parameters are never saved between runs.
@@ -71,6 +92,7 @@ Material for README.md (owned by dev8, listed here so the integration pass has i
       (Ctrl+W, or the CLI's ``tab close``) releases the panel.
     * Channel selection and debug layers do not apply while Advanced Render is on.
     * The analytic ground plane exists only inside Advanced Render.
+    * A control whose effect is switched off elsewhere is dimmed, says which switch gates it in its tooltip, and its name can be clicked to jump to that switch.  No control on the panel is disabled.
 """
 
 from __future__ import annotations
@@ -173,6 +195,63 @@ def row_object_name(name: str) -> str:
     return "arpRow_" + ascii_slug(name)
 
 
+#: The panel's own line about the rows that cannot do anything in the current state.  The
+#: sentence for a single row comes from ``params.gate_reason``; this prefix and the summary
+#: under it are the panel's, because they describe the panel and not the table.
+INERT_SUMMARY_TITLE = "Inert now: "
+
+#: Shown instead of the per-gate summary while the master switch is off.  Forty eight rows
+#: then have one cause each, and grouping them by their nearest gate would hide the fact a
+#: person actually needs: the pipeline itself is not running.  The sentence also states the
+#: one thing a dim row cannot say for itself -- that it is still editable on purpose.
+MASTER_OFF_NOTE = (
+    "Nothing on this panel has an effect yet: Enable Advanced Render Pipeline (enable), the"
+    " first row here, leaves the viewport with the shipped pipeline. The rows below stay"
+    " editable so a value can be set before the switch that reads it is turned on."
+)
+
+#: How many keys one clause of the summary lists before it counts the rest.  The list is there
+#: to show the shape of what is blocked; each row's own tooltip is the full answer.
+SUMMARY_KEYS = 5
+#: The ceiling on the folded summary line.  Six switches off at once is eight clauses, and the
+#: limit is what ``inert_note`` and the label share so that neither can be a cut version of
+#: the other.
+GATE_NOTE_LIMIT = 1000
+
+
+def gate_summary(state: Dict[str, Any]) -> str:
+    """One clause per switch that currently holds rows back, naming the rows it blocks.
+
+    A row's tooltip explains that row.  When the panel dims all at once the question is
+    different -- "what did I just turn off" -- and one line per blocking switch answers it.
+    Keys are printed as keys rather than as labels: they are the words the ``arp`` verb takes,
+    and forty eight labels would be a paragraph nobody reads.
+    """
+    module = arp_params()
+    blocked = list(module.inert_names(state))
+    if not blocked:
+        return ""
+    if not module.gate_value(module.MASTER_KEY, state):
+        return MASTER_OFF_NOTE
+    owners: List[Tuple[str, List[str]]] = []
+    for name in blocked:
+        gate = module.primary_gate(name, state)
+        key = "" if gate is None else gate.keys[0]
+        for entry in owners:
+            if entry[0] == key:
+                entry[1].append(name)
+                break
+        else:
+            owners.append((key, [name]))
+    parts: List[str] = []
+    for key, names in owners:
+        tail = "" if len(names) <= SUMMARY_KEYS else ", +{0} more".format(
+            len(names) - SUMMARY_KEYS)
+        parts.append("{0} ({1}) blocks {2}{3}".format(
+            module.label(key), key, ", ".join(names[:SUMMARY_KEYS]), tail))
+    return INERT_SUMMARY_TITLE + "; ".join(parts)
+
+
 def _single_line(value: Any, limit: int = 200) -> str:
     """Fold anything into one ASCII line fit for a status bar.
 
@@ -189,6 +268,18 @@ def _single_line(value: Any, limit: int = 200) -> str:
     if len(text) > limit:
         text = text[:limit].rstrip() + "..."
     return text
+
+
+def _marked_tip(reason: str, base: str) -> str:
+    """One tooltip: the gate sentence first, then the words the control was built with.
+
+    The separator belongs there only when there is something to separate.  A float row ships its
+    sentence on the slider and its spin box carries none, so an inert spin box has to read as the
+    reason alone rather than as a reason with a dangling "--" after it.
+    """
+    if not reason:
+        return base
+    return reason + " -- " + base if base else reason
 
 
 def _decimals(step: float, fallback: int = 3) -> int:
@@ -219,13 +310,14 @@ class _Row(object):
     and that route must not be read back as a user edit.
     """
 
-    __slots__ = ("name", "spec", "host", "check", "spin", "slider", "combo", "axes",
-                 "swatch", "reset", "guard")
+    __slots__ = ("name", "spec", "host", "name_label", "check", "spin", "slider", "combo",
+                 "axes", "swatch", "reset", "guard", "inert", "gate", "tips")
 
     def __init__(self, name: str, spec: Any) -> None:
         self.name = name
         self.spec = spec
         self.host: Optional[QWidget] = None
+        self.name_label: Optional[QLabel] = None
         self.check: Optional[QCheckBox] = None
         self.spin: Optional[Any] = None
         self.slider: Optional[QSlider] = None
@@ -234,6 +326,16 @@ class _Row(object):
         self.swatch: Optional[QToolButton] = None
         self.reset: Optional[QToolButton] = None
         self.guard = False
+        #: The gate sentence for this row, "" when a pass reads it.  Also on the row's widget
+        #: as ``property("arpInert")``, which is what ``tools/`` reads.
+        self.inert = ""
+        #: The key this row is waiting on -- the nearest one, which for several alternatives is
+        #: the first the user could turn, not a claim that it is the only way.
+        self.gate = ""
+        #: ``(widget, the tooltip it was built with)`` for every control that carries the mark.
+        #: Kept because a row returning to live has to be handed back the table's own sentence
+        #: rather than a reconstruction of it.
+        self.tips: List[Tuple[Any, str]] = []
 
     def editors(self) -> List[QWidget]:
         """Every widget whose edit counts as a change to this parameter."""
@@ -251,6 +353,31 @@ class _Row(object):
             if widget is not None:
                 out.append(widget)
         return [w for w in out if w is not None]
+
+
+class _GateNameLabel(QLabel):
+    """A row's name, which doubles as the way to the switch that holds the row back.
+
+    The panel never disables an inert control (see
+    :meth:`AdvancedRenderTab._refresh_gates` for why), so the mark has to sit where a person is
+    already looking and be something they can act on.  The name column is both: it carries the
+    colour change, and while the row is inert a click on it asks the panel to point at the gate.
+    A live row hands the press back to ``QLabel``, which keeps the widget the plain label it was
+    before any of this existed.
+    """
+
+    def __init__(self, tab: "AdvancedRenderTab", name: str, text: str,
+                 parent: Optional[QWidget] = None) -> None:
+        super().__init__(text, parent)
+        self._tab = tab
+        self._name = name
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        if event.button() == Qt.LeftButton and self._tab.is_inert(self._name):
+            self._tab.focus_gate(self._name)
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
 
 class AdvancedRenderTab(QWidget):
@@ -283,6 +410,11 @@ class AdvancedRenderTab(QWidget):
         self._disposed = False
         self._syncing = False
         self._note_labels: List[QLabel] = []
+        #: The line under the rows that names what is holding them back; None before build and
+        #: after dispose, which is why :meth:`inert_note` reads the copy below rather than Qt.
+        self.gate_note: Optional[QLabel] = None
+        self._gate_text = ""
+        self._gate_focus = ""
 
         root = QVBoxLayout(self)
         root.setContentsMargins(theme.SPACING * 2, theme.SPACING * 2,
@@ -334,6 +466,7 @@ class AdvancedRenderTab(QWidget):
                 for name in module.names_in_group(group):
                     self._add_row(module.spec(name), heading=heading, title=title)
         self._add_inert_notes()
+        self._add_gate_note()
 
     def _add_row(self, spec: Any, heading: str = "", title: str = "") -> _Row:
         """Build one row out of one ``ArpParam``: name, control set, way back.
@@ -356,10 +489,12 @@ class AdvancedRenderTab(QWidget):
         row.host = host
 
         tip = _single_line(spec.description)
-        name_label = QLabel(spec.label, host)
+        name_label = _GateNameLabel(self, spec.name, spec.label, host)
         name_label.setFixedWidth(ROW_LABEL_W)
         name_label.setToolTip(tip or spec.name)
         layout.addWidget(name_label)
+        row.name_label = name_label
+        row.tips.append((name_label, tip or spec.name))
 
         if spec.kind == module.BOOL:
             # The words live in the name column, so the box carries none of its own: a
@@ -439,6 +574,12 @@ class AdvancedRenderTab(QWidget):
                     lambda _checked=False, n=spec.name: self._on_pick_color(n))
                 row.swatch = swatch
                 layout.insertWidget(1, swatch)
+        # Every control that can carry a gate sentence keeps the sentence the table wrote for
+        # it, collected once here while the base tooltips are the only ones they have.
+        for widget in row.editors():
+            row.tips.append((widget, _single_line(widget.toolTip())))
+        if row.swatch is not None:
+            row.tips.append((row.swatch, _single_line(row.swatch.toolTip())))
         row.reset = self._make_reset(spec, host)
         layout.addWidget(row.reset, 0)
         self.host.layout().addWidget(host)
@@ -517,6 +658,23 @@ class AdvancedRenderTab(QWidget):
             self.host.layout().addWidget(label)
             self._note_labels.append(label)
 
+    def _add_gate_note(self) -> None:
+        """The line answering "why is the whole panel dim", built like the notes above it.
+
+        Same ``role`` property, same wrap, same selectable text: an inertness this panel already
+        states in prose has a look, and a second sentence about the same subject should not
+        arrive wearing a new one.  It starts hidden, because a panel whose every row has an
+        effect has nothing to say here.
+        """
+        self.gate_note = QLabel("", self.host)
+        self.gate_note.setObjectName("arpGateNote")
+        self.gate_note.setProperty("role", "dim")
+        self.gate_note.setWordWrap(True)
+        self.gate_note.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.gate_note.setVisible(False)
+        self.host.layout().addWidget(self.gate_note)
+        self._note_labels.append(self.gate_note)
+
     # ---------------------------------------------------------------- readout
     def parameter_names(self) -> List[str]:
         """Every key this panel shows, in table order."""
@@ -582,6 +740,151 @@ class AdvancedRenderTab(QWidget):
             out[name] = module.format_value(name, self.value_of(name))
         return out
 
+    # ------------------------------------------------------------------ gates
+    def gate_state(self) -> Dict[str, Any]:
+        """The state the marks are read from: what the rows say right now.
+
+        Not :attr:`_confirmed`, because the rows are what the session last had either taken or
+        written back.  After any :meth:`apply`, accepted or refused, the marks and the picture
+        describe the same state, so a rollback moves them along with the row instead of needing
+        a route of their own, and the panel stays a view of one authority rather than a second
+        opinion about it.
+        """
+        return dict((name, self.value_of(name)) for name in self._order)
+
+    def _refresh_gates(self) -> None:
+        """Mark every row no pass reads in this state, and say which switch is holding it.
+
+        Marking is not disabling, and that is a decision taken against the obvious
+        implementation.  ``setEnabled(False)`` would be louder, and it would cost three things
+        this panel has already committed to: a value could no longer be arranged before the
+        switch that reads it is turned on, which is how anyone reaches a state that takes four
+        flips to see; the reason would sit inside a widget that cannot be clicked, so the
+        sentence would be unreachable exactly when it is needed; and forty eight greyed rows on
+        a panel opened for the first time would read as a broken panel rather than an
+        unstarted pipeline.  ``INERT_NOTES`` set the convention this follows -- the panel states
+        an inertness in words and keeps every control usable -- and :meth:`focus_gate` closes
+        the gap a disabled widget would have left: the reason names the switch, and a click on
+        the row's name puts the cursor on it.
+
+        Every write route ends here, so a parent flipping is enough to move its children: the
+        marks come from the table on each pass and never from a copy of the last answer.
+        """
+        if self._disposed:
+            return
+        module = arp_params()
+        state = self.gate_state()
+        owners: Dict[str, int] = {}
+        for name in self._order:
+            row = self._rows[name]
+            reason = module.gate_reason(name, state)
+            gate = module.primary_gate(name, state)
+            key = "" if gate is None else gate.keys[0]
+            self._mark_row(row, reason, key)
+            if key and reason:
+                owners[key] = owners.get(key, 0) + 1
+        for row in self._rows.values():
+            held = owners.get(row.name, 0)
+            if row.host is not None and row.host.property("arpGateOwner") != held:
+                row.host.setProperty("arpGateOwner", held)
+        self._write_gate_note(gate_summary(state))
+
+    def _mark_row(self, row: _Row, reason: str, gate: str) -> None:
+        """Put one row's gate state on its controls, or take it back off again.
+
+        The sentence reaches the row four ways, because a panel is read four ways: the colour of
+        the name column, the first line of each control's tooltip, the accessible description a
+        screen reader speaks, and a widget property, which is how ``tools/`` and a test read the
+        state without going through Qt's text.  A row whose state did not change is left alone
+        entirely: writing a tooltip restyles a widget, and a slider drag would otherwise retint
+        every row for each settled value.
+        """
+        if row.inert == reason and row.gate == gate:
+            return
+        row.inert = reason
+        row.gate = gate
+        if row.host is not None:
+            row.host.setProperty("arpInert", reason)
+            row.host.setProperty("arpGate", gate)
+        if row.name_label is not None:
+            row.name_label.setStyleSheet(
+                "QLabel {{ color: {0}; background: transparent; border: none; }}".format(
+                    theme.PALETTE["fg_dim"] if reason else theme.PALETTE["fg"]))
+            row.name_label.setCursor(
+                Qt.PointingHandCursor if reason else Qt.ArrowCursor)
+        for widget, base in row.tips:
+            widget.setToolTip(_marked_tip(reason, base))
+            widget.setAccessibleDescription(reason)
+
+    def _write_gate_note(self, text: str) -> None:
+        """Set the line under the rows, keeping a Python copy for :meth:`panel_state`."""
+        self._gate_text = text
+        if self.gate_note is None or self.gate_note.text() == text:
+            return
+        self.gate_note.setText(text)
+        self.gate_note.setVisible(bool(text))
+
+    # ------------------------------------------------------- gate readout doors
+    def is_inert(self, name: str) -> bool:
+        """Whether this panel currently marks ``name`` as having no effect."""
+        row = self._rows.get(str(name))
+        return bool(row is not None and row.inert)
+
+    def inert_reason(self, name: str) -> str:
+        """The sentence the panel shows for ``name``; ``""`` when the row has an effect."""
+        row = self._rows.get(str(name))
+        return _single_line(row.inert) if row is not None else ""
+
+    def gate_of(self, name: str) -> str:
+        """The key ``name`` is waiting on, or ``""``: what :meth:`focus_gate` would jump to."""
+        row = self._rows.get(str(name))
+        return str(row.gate) if row is not None else ""
+
+    def inert_rows(self) -> List[str]:
+        """Every key the panel marks inert, in table order."""
+        return [name for name in self._order if self._rows[name].inert]
+
+    def inert_note(self) -> str:
+        """The panel-wide line under the rows, or ``""`` when nothing is being held back."""
+        return _single_line(self._gate_text, GATE_NOTE_LIMIT)
+
+    def gate_control(self, name: str) -> Optional[QWidget]:
+        """The widget a person has to move before ``name`` can do anything."""
+        row = self._rows.get(self.gate_of(name))
+        if row is None:
+            return None
+        editors = row.editors()
+        if editors:
+            return editors[0]
+        return row.host
+
+    def focus_gate(self, name: str) -> str:
+        """Scroll to and focus the switch holding ``name`` back; ``""`` when there is none.
+
+        The "point at it" half of contract 10.3's answer.  A key named in a tooltip is only
+        useful if the row can be found, so the name column is clickable and this is what a click
+        runs: the gate's row is scrolled into view and its control takes focus, which is also how
+        a keyboard user reaches the same place.  Nothing is emitted and no command is sent --
+        this is navigation inside the panel, not an edit of the session.
+        """
+        key = self.gate_of(name)
+        control = self.gate_control(name)
+        row = self._rows.get(key)
+        if not key or control is None or row is None:
+            return ""
+        self._gate_focus = key
+        try:
+            if row.host is not None:
+                self.scroll.ensureWidgetVisible(row.host, 0, ROW_H)
+            control.setFocus(Qt.OtherFocusReason)
+        except RuntimeError:  # pragma: no cover - the C++ side went away first
+            return key
+        return key
+
+    def focused_gate(self) -> str:
+        """Which key the last :meth:`focus_gate` pointed at; "" until one did."""
+        return str(self._gate_focus)
+
     # ----------------------------------------------------------------- writer
     def _write(self, name: str, value: Any) -> bool:
         """Put ``value`` on the row for ``name``, through the table's coercion.
@@ -641,6 +944,7 @@ class AdvancedRenderTab(QWidget):
                     self._write(name, state[name])
         finally:
             self._syncing = False
+        self._refresh_gates()
 
     def _paint_swatch(self, name: str, row: Optional[_Row] = None) -> None:
         """Repaint a colour row's chip from the values its fields hold."""
@@ -897,6 +1201,10 @@ class AdvancedRenderTab(QWidget):
             self._confirmed.update(
                 {str(k): v for k, v in state.items() if module.is_known(str(k))})
             self._write_all(state)
+        else:
+            # One row moved and no whole state came back: the marks still have to follow the
+            # value that did move, which is the point at which a parent can flip its children.
+            self._refresh_gates()
 
     def _same(self, key: str, left: Any, right: Any) -> bool:
         module = arp_params()
@@ -914,6 +1222,7 @@ class AdvancedRenderTab(QWidget):
         key = str(name)
         fallback = arp_params().default(key) if arp_params().is_known(key) else None
         self._write(key, self._confirmed.get(key, fallback))
+        self._refresh_gates()
 
     def _report(self, message: str) -> None:
         text = _single_line(message)
@@ -951,6 +1260,8 @@ class AdvancedRenderTab(QWidget):
             "error": _single_line(self._last_refusal),
             "rows": len(self._rows),
             "values": self.displayed() if not self._disposed else {},
+            "inert": [] if self._disposed else self.inert_rows(),
+            "inert_note": self.inert_note(),
         }
 
     def frames_taken(self) -> int:
@@ -1016,6 +1327,9 @@ class AdvancedRenderTab(QWidget):
         self._order = []
         self._confirmed = {}
         self._note_labels = []
+        self.gate_note = None
+        self._gate_text = ""
+        self._gate_focus = ""
         self._facade = None
 
 

@@ -24,11 +24,13 @@ The five things these cases refuse to soften:
     * a title bar button hides and keeps the values, a tab close releases them;
     * a change is on screen only once the session has taken it, and a refusal puts the row back;
     * no ARP parameter is written to :class:`QSettings`, which holds dock layout and nothing else;
+    * a row that cannot have an effect yet names the switch that gates it, and stays editable rather than greyed out;
     * the shell's teardown leaves no panel, no row widget and no live session reference behind.
 """
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import sys
@@ -40,7 +42,10 @@ _PKG_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _PKG_ROOT not in sys.path:
     sys.path.insert(0, _PKG_ROOT)
 
-from PySide6.QtCore import QEvent, QSettings, Qt, qInstallMessageHandler  # noqa: E402
+from PySide6.QtCore import (  # noqa: E402
+    QEvent, QPointF, QSettings, Qt, qInstallMessageHandler,
+)
+from PySide6.QtGui import QMouseEvent  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QLabel, QMenu, QScrollArea, QSlider,
     QToolButton, QWidget,
@@ -48,8 +53,8 @@ from PySide6.QtWidgets import (  # noqa: E402
 
 from atreeviewer.render.advrender import params  # noqa: E402
 from atreeviewer.ui.advanced_render import (  # noqa: E402
-    DOOR_RESET, DOOR_SET, DOOR_STATE, INERT_NOTES, RENDER_SETTINGS_TITLE, TAB_KIND,
-    AdvancedRenderTab, row_object_name, sections,
+    DOOR_RESET, DOOR_SET, DOOR_STATE, GATE_NOTE_LIMIT, INERT_NOTES, RENDER_SETTINGS_TITLE,
+    TAB_KIND, AdvancedRenderTab, _single_line, row_object_name, sections,
 )
 from atreeviewer.ui.facade import FakeController  # noqa: E402
 from atreeviewer.ui.main_window import MainWindow, TAB_KINDS  # noqa: E402
@@ -511,6 +516,384 @@ class TestRowsComeFromTheTable(_PanelCase):
             self.assertIn(note, texts, note)
             self.assertTrue(note.isascii(), note)
             self.assertNotIn("\n", note, note)
+        self.assertQuietQt()
+
+
+# ---------------------------------------------------------------------------
+# two b: a row that cannot do anything yet says what it is waiting on
+# ---------------------------------------------------------------------------
+
+class TestInertRowsSayWhy(_PanelCase):
+    """The panel's half of contract 10.3: an ineffective switch has to explain why.
+
+    ``params.ARP_GATES`` owns the graph and ``tests/test_advrender_params.py`` pins its shape;
+    these cases are about the *mark* -- that it reaches the control the user is holding, that it
+    names the gating key rather than gesturing, that it disappears when the parent flips, and that
+    it never arrives as a disabled widget.  Everything here runs offscreen: the assertions read
+    widget state, tooltips and properties, not pixels, and no case claims to have seen the panel.
+    """
+
+    def open_panel_on(self, **overrides) -> AdvancedRenderTab:
+        """A panel mounted the way a person mounts one, over a session holding ``overrides``.
+
+        The state is seeded on the session rather than pushed through ``apply`` because the marks
+        have to come out of a *read*: a panel that could only describe its own edits would pass
+        every case here while ignoring the state a CLI ``arp`` verb put there.
+        """
+        session = _ArpSession()
+        session.arp.update(params.normalize(overrides))
+        window = self.open_window(session=session)
+        tab = self.open_panel(window)
+        self.assertTrue(tab.sync_from_session(), "the panel did not read the seeded state")
+        return tab
+
+    def _row_text(self, tab, name):
+        """The name column of one row -- the widget that carries the colour and the click."""
+        labels = tab.row_widget(name).findChildren(QLabel)
+        self.assertEqual(1, len(labels), name + " has no single name column")
+        return labels[0]
+
+    def _controls(self, tab, name):
+        """Every widget of one row that a person can hold: editors, name column, colour chip."""
+        row = tab.row_widget(name)
+        out = list(row.findChildren(QCheckBox)) + list(row.findChildren(QComboBox))
+        out += list(row.findChildren(QSlider)) + list(row.findChildren(QDoubleSpinBox))
+        return out + [self._row_text(tab, name)]
+
+    def test_the_shipped_state_marks_every_row_but_the_one_that_matters(self):
+        """ARP is off, so forty eight rows explain themselves and the switch that is asked for does not."""
+        tab = self.open_panel_on()
+        inert = tab.inert_rows()
+        self.assertEqual(48, len(inert), inert)
+        self.assertEqual(params.names(), tuple(tab.parameter_names()))
+        self.assertNotIn("enable", inert)
+        self.assertEqual("", tab.inert_reason("enable"))
+        self.assertFalse(tab.is_inert("enable"))
+        for name in ("ground.color", "shadow.vsm_blur", "smaa.threshold", "light.intensity"):
+            reason = tab.inert_reason(name)
+            self.assertTrue(reason, name)
+            self.assertIn(" (enable) is off", reason, name)
+            self.assertEqual(params.gate_reason(name, tab.values()), reason, name)
+        self.assertEqual(inert, tab.panel_state()["inert"])
+        self.assertQuietQt()
+
+    def test_the_reason_names_the_switch_and_not_merely_a_group(self):
+        """A sentence has to be checkable, so the key is printed next to the label it belongs to.
+
+        Asserting on the text rather than on a boolean is the whole point of the rule: "the ground
+        rows are dim" is not an answer a person can act on, "ground.enable is off" is.
+        """
+        tab = self.open_panel_on(enable=True)
+        for name in ("ground.color", "ground.size", "ground.offset", "ground.shadow",
+                     "ground.ao"):
+            self.assertEqual("no effect while Enable Ground Plane (ground.enable) is off",
+                             tab.inert_reason(name), name)
+        self.assertIn("Shadow Filter (shadow.mode) is pcf, not vsm",
+                      tab.inert_reason("shadow.vsm_blur"))
+        self.assertIn("Enable TAA (taa.enable) is on", tab.inert_reason("smaa.threshold"))
+        self.assertEqual("", tab.inert_reason("shadow.resolution"))
+        self.assertQuietQt()
+
+    def test_an_inert_row_stays_editable_and_still_takes_a_value(self):
+        """The mark is an annotation, not a lock: a state can be arranged before it is switched on.
+
+        ``setEnabled(False)`` would be the obvious implementation and the wrong one -- the session
+        accepts and stores a value either way, so a greyed control would refuse a person the edit
+        that makes the panel worth opening.  This is the case that pins the choice behaviourally.
+        """
+        tab = self.open_panel_on()
+        for name in tab.inert_rows():
+            for widget in self._controls(tab, name):
+                self.assertTrue(widget.isEnabled(), name + " was disabled instead of explained")
+        self.assertTrue(tab.is_inert("ground.size"))
+        self.assertTrue(tab.apply("ground.size", 12.5))
+        self.assertAlmostEqual(12.5, tab.value_of("ground.size"), places=4)
+        self.assertTrue(tab.is_inert("ground.size"), "a stored value is still not a read value")
+        self.assertQuietQt()
+
+    def test_the_panel_never_calls_setEnabled_on_a_row(self):
+        """The decision, pinned at the source: this file explains, it does not disable.
+
+        An ``ast`` walk rather than a substring search, because the module docstring has to *name*
+        ``setEnabled`` to explain why it is not called.
+        """
+        path = sys.modules[AdvancedRenderTab.__module__].__file__
+        with open(path, "rb") as handle:
+            tree = ast.parse(handle.read().decode("ascii"), filename=path)
+        banned = ("setEnabled", "setDisabled", "setReadOnly")
+        found = [node.lineno for node in ast.walk(tree)
+                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                 and node.func.attr in banned]
+        self.assertEqual([], found,
+                         "advanced_render.py takes a control out of the user's hands at "
+                         + str(found))
+
+    def test_flipping_the_parent_clears_every_child_row_at_once(self):
+        """The marks follow the same route the values do, so a parent is all it takes."""
+        tab = self.open_panel_on(enable=True)
+        rows = ("ground.color", "ground.size", "ground.offset", "ground.shadow", "ground.ao")
+        for name in rows:
+            self.assertTrue(tab.is_inert(name), name)
+        self.assertTrue(tab.apply("ground.enable", True))
+        for name in rows:
+            self.assertFalse(tab.is_inert(name), name)
+            self.assertEqual("", tab.inert_reason(name), name)
+            for widget in self._controls(tab, name):
+                self.assertFalse(widget.toolTip().startswith(params.GATE_PREFIX), name)
+        self.assertNotIn("ground.color", tab.inert_rows())
+        # and switching it back off puts the sentence on again, unchanged
+        self.assertTrue(tab.apply("ground.enable", False))
+        for name in rows:
+            self.assertEqual("no effect while Enable Ground Plane (ground.enable) is off",
+                             tab.inert_reason(name), name)
+        self.assertQuietQt()
+
+    def test_the_filter_mode_moves_the_shadow_rows_from_one_set_to_the_other(self):
+        """Six rows change state on a mode change, four of them in the direction the audit missed.
+
+        ``shadow.bias`` and ``shadow.radius`` stop being read the moment vsm is selected --
+        ``arp_shadow_visibility`` spends them on the pcf and pcss routes only -- while the three
+        variance lanes and the blur wake up.  ``shadow.samples`` and ``shadow.normal_bias`` move in
+        neither direction, which is what a live control in a pixel sweep showed beside them.
+        """
+        tab = self.open_panel_on(enable=True, **{"shadow.enable": True})
+
+        def shadow_rows():
+            return set(name for name in tab.inert_rows() if name.startswith("shadow."))
+
+        self.assertEqual({"shadow.blocker", "shadow.vsm_min_variance", "shadow.vsm_max_variance",
+                          "shadow.vsm_blur"}, shadow_rows())
+        self.assertEqual("shadow.mode", tab.gate_of("shadow.vsm_blur"))
+        self.assertTrue(tab.apply("shadow.mode", "vsm"))
+        self.assertEqual({"shadow.radius", "shadow.bias", "shadow.blocker"}, shadow_rows())
+        self.assertEqual("no effect while Shadow Filter (shadow.mode) is vsm, not pcf or pcss",
+                         tab.inert_reason("shadow.bias"))
+        self.assertEqual("no effect while Shadow Filter (shadow.mode) is vsm, not pcss",
+                         tab.inert_reason("shadow.blocker"))
+        self.assertEqual("", tab.inert_reason("shadow.vsm_blur"))
+        for name in ("shadow.samples", "shadow.normal_bias", "shadow.resolution", "shadow.extent"):
+            self.assertFalse(tab.is_inert(name), name)
+        self.assertTrue(tab.apply("shadow.mode", "pcss"))
+        self.assertEqual({"shadow.vsm_min_variance", "shadow.vsm_max_variance",
+                          "shadow.vsm_blur"}, shadow_rows())
+        self.assertQuietQt()
+
+    def test_smaa_waits_for_the_switch_it_would_have_replaced(self):
+        """One gate runs the other way, and the shipped default sits on the inert side of it."""
+        tab = self.open_panel_on(enable=True)
+        self.assertTrue(tab.value_of("taa.enable"))
+        self.assertEqual("no effect while Enable TAA (taa.enable) is on",
+                         tab.inert_reason("smaa.threshold"))
+        self.assertEqual("taa.enable", tab.gate_of("smaa.threshold"))
+        for name in ("taa.history", "taa.clamp", "taa.jitter"):
+            self.assertFalse(tab.is_inert(name), name)
+        self.assertTrue(tab.apply("taa.enable", False))
+        self.assertEqual("", tab.inert_reason("smaa.threshold"))
+        for name in ("taa.history", "taa.clamp", "taa.jitter"):
+            self.assertEqual("no effect while Enable TAA (taa.enable) is off",
+                             tab.inert_reason(name), name)
+        self.assertQuietQt()
+
+    def test_a_row_behind_two_switches_names_the_map_it_also_needs(self):
+        """``ground.shadow`` is an AND: the plane has to exist and the shadow has to be rendered."""
+        tab = self.open_panel_on(enable=True, **{"ground.enable": True, "shadow.enable": False})
+        self.assertEqual("no effect while Enable Shadow (shadow.enable) is off",
+                         tab.inert_reason("ground.shadow"))
+        self.assertEqual("shadow.enable", tab.gate_of("ground.shadow"))
+        # The plane's colour and size never needed the map, and a mark that claimed so would be a
+        # lie about the pipeline rather than a hint.
+        for name in ("ground.color", "ground.size", "ground.offset"):
+            self.assertEqual("", tab.inert_reason(name), name)
+        self.assertTrue(tab.apply("shadow.enable", True))
+        self.assertFalse(tab.is_inert("ground.shadow"))
+        self.assertQuietQt()
+
+    def test_one_row_can_wait_on_a_choice_of_three_switches(self):
+        """``ground.ao`` needs any AO term, so the reason lists all three and points at the first.
+
+        Naming the alternatives is what keeps the disjunction usable: the sentence has no single
+        switch to name, and the click still lands somewhere the user can act on.
+        """
+        tab = self.open_panel_on(enable=True, **{"ground.enable": True, "gtao.enable": False,
+                                                "dfao.enable": False, "contact.enable": False})
+        reason = tab.inert_reason("ground.ao")
+        self.assertEqual(
+            "no effect while none of Enable GTAO (gtao.enable), Enable DFAO (dfao.enable) and"
+            " Enable Contact Shadow (contact.enable) is on", reason)
+        self.assertEqual("gtao.enable", tab.gate_of("ground.ao"))
+        for key in params.GROUND_AO_TERMS:
+            self.assertIn(params.label(key), reason, key)
+            self.assertIn(key, reason, key)
+        self.assertTrue(tab.apply("dfao.enable", True))
+        self.assertEqual("", tab.inert_reason("ground.ao"))
+        self.assertQuietQt()
+
+    def test_the_sentence_reaches_the_tooltip_the_reader_and_the_property(self):
+        """A panel is read four ways, so the reason is written in all four at once."""
+        tab = self.open_panel_on()
+        for name in ("ground.size", "shadow.vsm_blur", "gtao.radius", "taa.jitter",
+                     "smaa.threshold"):
+            reason = tab.inert_reason(name)
+            self.assertTrue(reason, name)
+            for widget in self._controls(tab, name):
+                self.assertTrue(widget.toolTip().startswith(reason),
+                                "{0} tooltip does not open with the reason: {1}".format(
+                                    name, widget.toolTip()[:80]))
+                self.assertFalse(widget.toolTip().endswith(" -- "),
+                                 "{0} tooltip keeps a dangling separator".format(name))
+                self.assertEqual(reason, widget.accessibleDescription(), name)
+            # The name column always has a sentence of its own, so both halves are in order, and
+            # the second half is the folded one the row was built with, not a re-derivation.
+            self.assertEqual(reason + " -- " + _single_line(params.description(name)),
+                             self._row_text(tab, name).toolTip(), name)
+            self.assertEqual(reason, tab.row_widget(name).property("arpInert"), name)
+            self.assertEqual(tab.gate_of(name), tab.row_widget(name).property("arpGate"), name)
+        self.assertQuietQt()
+
+    def test_a_freed_row_is_handed_back_the_sentence_the_table_wrote(self):
+        """The base tooltip is kept from build time, not rebuilt from the spec on the way out.
+
+        A float row ships its sentence on the slider and nothing on the spin box, so the spin box is
+        the case that separates "restored" from "re-derived": it has to be empty again, not empty of
+        the reason and full of a guess.
+        """
+        tab = self.open_panel_on()
+        slider = tab.row_widget("gtao.radius").findChild(QSlider)
+        spin = tab.row_widget("gtao.radius").findChild(QDoubleSpinBox)
+        label = self._row_text(tab, "gtao.radius")
+        self.assertTrue(slider.toolTip().startswith(params.GATE_PREFIX), slider.toolTip())
+        self.assertTrue(label.toolTip().startswith(params.GATE_PREFIX), label.toolTip())
+        self.assertEqual(tab.inert_reason("gtao.radius"), spin.toolTip(),
+                         "an inert spin box reads as the reason alone, not a reason with a tail")
+        tab.apply("enable", True)
+        # gtao.radius had the master alone in its way, so the whole mark goes.
+        self.assertEqual("", tab.inert_reason("gtao.radius"))
+        self.assertEqual("", label.accessibleDescription())
+        for control in self._controls(tab, "gtao.radius"):
+            self.assertNotIn("no effect while", control.toolTip(), control.objectName())
+        self.assertEqual(_single_line(params.description("gtao.radius")), label.toolTip())
+        self.assertIn(_single_line(params.description("gtao.radius")), slider.toolTip())
+        self.assertEqual("", spin.toolTip(), "the mark left text where the row had no base tip")
+        # ground.size was gated twice over, so it keeps a mark and only changes the sentence.
+        still = tab.inert_reason("ground.size")
+        self.assertIn("(ground.enable)", still, still)
+        self.assertNotIn(" (enable)", still, still)
+        self.assertEqual(still, self._row_text(tab, "ground.size").accessibleDescription())
+        self.assertQuietQt()
+
+    def test_the_name_column_dims_and_brightens_with_the_row(self):
+        """The colour is the mark a person sees without hovering, taken from the panel's palette."""
+        from atreeviewer.ui import theme
+        tab = self.open_panel_on(enable=True)
+        dimmed = self._row_text(tab, "ground.size").styleSheet()
+        live = self._row_text(tab, "shadow.resolution").styleSheet()
+        self.assertIn(theme.PALETTE["fg_dim"], dimmed)
+        self.assertNotIn(theme.PALETTE["fg_dim"], live)
+        self.assertIn(theme.PALETTE["fg"], live)
+        tab.apply("ground.enable", True)
+        self.assertIn(theme.PALETTE["fg"], self._row_text(tab, "ground.size").styleSheet())
+        self.assertQuietQt()
+
+    def test_the_name_column_points_at_the_switch_it_blames(self):
+        """A reason the user cannot find is a dead end, so the label carries them to it."""
+        tab = self.open_panel_on(enable=True)
+        self.assertEqual("ground.enable", tab.focus_gate("ground.color"))
+        self.assertEqual("ground.enable", tab.focused_gate())
+        self.assertIs(tab.gate_control("ground.color"),
+                      tab.row_widget("ground.enable").findChild(QCheckBox))
+        label = self._row_text(tab, "ground.color")
+        event = QMouseEvent(QEvent.MouseButtonPress, QPointF(4.0, 4.0), QPointF(4.0, 4.0),
+                            QPointF(4.0, 4.0), Qt.LeftButton, Qt.NoButton, Qt.NoModifier)
+        tab.apply("ground.enable", False)
+        label.mousePressEvent(event)
+        self.assertEqual("ground.enable", tab.focused_gate())
+        # A row with an effect has nowhere to point, and a live label leaves the click alone.
+        self.assertEqual("", tab.focus_gate("light.intensity"))
+        self.assertEqual("", tab.gate_of("enable"))
+        self.assertIsNone(tab.gate_control("enable"))
+        self.assertQuietQt()
+
+    def test_a_gate_row_carries_the_weight_of_the_rows_it_holds_back(self):
+        """The rows waiting on a switch are counted on the switch's own row."""
+        tab = self.open_panel_on(enable=True)
+        self.assertEqual(5, tab.row_widget("ground.enable").property("arpGateOwner"))
+        self.assertEqual(4, tab.row_widget("shadow.mode").property("arpGateOwner"))
+        self.assertEqual(0, tab.row_widget("shadow.resolution").property("arpGateOwner"))
+        tab.apply("ground.enable", True)
+        self.assertEqual(0, tab.row_widget("ground.enable").property("arpGateOwner"))
+        self.assertQuietQt()
+
+    def test_the_summary_line_wears_the_same_clothes_as_the_inert_notes(self):
+        """One line under the rows answers "why is all of this dim", in the shipped shape."""
+        tab = self.open_panel_on()
+        note = tab.findChild(QLabel, "arpGateNote")
+        self.assertIsInstance(note, QLabel)
+        self.assertEqual("dim", note.property("role"))
+        self.assertTrue(note.wordWrap())
+        self.assertEqual(tab.inert_note(), note.text())
+        self.assertLess(len(note.text()), GATE_NOTE_LIMIT)
+        self.assertIn("Nothing on this panel has an effect yet", tab.inert_note())
+        self.assertIn(" (enable), the first row here", tab.inert_note())
+        self.assertTrue(note.isVisibleTo(tab.host))
+        for note_text in INERT_NOTES:
+            self.assertIn(note_text, [label.text() for label in tab.findChildren(QLabel)])
+        tab.apply("enable", True)
+        self.assertIn("Enable Ground Plane (ground.enable) blocks ground.color",
+                      tab.inert_note())
+        self.assertIn("Shadow Filter (shadow.mode) blocks", tab.inert_note())
+        self.assertNotIn("Nothing on this panel", tab.inert_note())
+        self.assertQuietQt()
+
+    def test_the_summary_lists_a_gate_rows_and_counts_the_rest(self):
+        """One clause names its rows, and a family too long to read is counted rather than spelt."""
+        tab = self.open_panel_on(enable=True, **{"shadow.enable": True, "shadow.mode": "vsm"})
+        note = tab.inert_note()
+        self.assertTrue(note.startswith("Inert now: "), note)
+        self.assertIn("Shadow Filter (shadow.mode) blocks shadow.radius, shadow.bias,"
+                      " shadow.blocker", note)
+        self.assertNotIn(" (enable)", note, "the master is on, so it has no business here")
+        # Every other switch off: fifteen keys wait on the master row alone, and five are enough.
+        off = self.open_panel_on(enable=True, **{"ground.enable": False, "shadow.enable": False,
+                                                 "contact.enable": False, "gtao.enable": False,
+                                                 "dfao.enable": False, "taa.enable": False})
+        counted = off.inert_note()
+        for key in ("ground.enable", "shadow.enable", "contact.enable", "gtao.enable",
+                    "dfao.enable", "taa.enable"):
+            self.assertIn("({0}) blocks".format(key), counted, key)
+        self.assertIn("+2 more", counted, "the map's last two rows are counted, not spelt")
+        self.assertLess(len(counted), GATE_NOTE_LIMIT, counted)
+        self.assertEqual(counted, off.findChild(QLabel, "arpGateNote").text())
+
+    def test_a_refused_edit_leaves_the_marks_describing_the_sessions_state(self):
+        """A row that rolls back rolls its gate sentence back with it, on the same route."""
+        session = _ArpSession()
+        session.arp.update(params.normalize({"enable": True, "ground.enable": True}))
+        session.refuse.add("ground.enable")
+        window = self.open_window(session=session)
+        tab = self.open_panel(window)
+        self.assertTrue(tab.sync_from_session())
+        self.assertEqual("", tab.inert_reason("ground.color"))
+        self.assertFalse(tab.apply("ground.enable", False))
+        self.assertTrue(tab.value_of("ground.enable"), "the refused value came back on the row")
+        self.assertEqual("", tab.inert_reason("ground.color"),
+                         "a refusal must not leave the children marked inert")
+        self.assertQuietQt()
+
+    def test_the_marks_are_readable_after_the_release_that_removes_the_widgets(self):
+        """A closed panel has no rows to mark, and says so without reaching for dead Qt objects."""
+        window = self.open_window()
+        tab = self.open_panel(window)
+        self.assertEqual(48, len(tab.inert_rows()))
+        window.close_tab(self.arp_tab_id(window))
+        _drain()
+        block = tab.panel_state()
+        self.assertTrue(block["disposed"])
+        self.assertEqual([], block["inert"])
+        self.assertEqual("", block["inert_note"])
+        self.assertEqual("", tab.inert_reason("ground.color"))
+        self.assertFalse(tab.is_inert("ground.color"))
+        self.assertEqual("", tab.focus_gate("ground.color"))
+        self.assertEqual(block, json.loads(json.dumps(block)))
         self.assertQuietQt()
 
 
