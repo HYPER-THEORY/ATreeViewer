@@ -30,10 +30,13 @@ The cases below pin the three properties neither the WGSL nor the stage code can
    "asked, granted nothing, no error", and what comes back is the device this product rendered
    with before the ask existed. That is the ARP-off path on a machine without the feature.
 3. **An explicit call gets only what it asked for.** ``get_device(required_features=...)``
-   does not pick up the preferred list, so ``render/gpu_time.py``'s timestamp device and
-   ``tools/gpu_frame_time.py``'s device keep the exact feature contract their numbers were
-   measured on, and the hard-door behaviour pinned by
-   ``tests/test_render_channels.py::DeviceFeatureRequestTest`` stays as that file states it.
+   never picks up the preferred list on its own. ``render/gpu_time.py``'s probe therefore keeps
+   its one-feature device, and ``tools/gpu_frame_time.py`` keeps whatever contract it states --
+   which since the indexed visibility arm shipped is its timestamp features plus
+   ``primitive-index`` when the adapter offers it, asked for by name and not inherited here.
+   The hard-door behaviour stays as ``tests/test_render_channels.py::DeviceFeatureRequestTest``
+   states it, and ``test_an_explicit_call_gets_only_what_it_asked_for`` keeps its meaning: it
+   pins the leak, not the harness's list.
 
 The fake helper re-implements the one line of ``wgpu.utils.device.DefaultDeviceHelper`` this
 design leans on -- ``preferred & adapter.features`` -- rather than a guess about it, and

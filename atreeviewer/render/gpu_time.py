@@ -18,10 +18,11 @@ The witness is :func:`timestamp_probe`. wgpu 0.33 does expose timestamp queries
 machine advertise ``timestamp-query``, ``timestamp-query-inside-encoders`` and
 ``timestamp-query-inside-passes``. What blocks the renderer from using them is
 not the library but the device: the process-wide default device the renderer,
-``offscreen.py`` and rendercanvas all share is requested with an empty feature
-list, and a query set on it fails validation inside
-``wgpuDeviceCreateQuerySet``. Asking for the feature yields a *different* device,
-and wgpu objects do not cross devices. :func:`timestamp_probe` therefore runs on
+``offscreen.py`` and rendercanvas all share carries no timestamp feature -- it
+asks for ``device.PREFERRED_FEATURES`` as wishes, which since ``8b4bcba`` means
+``primitive-index`` and nothing else -- and a query set on it fails validation
+inside ``wgpuDeviceCreateQuerySet``. Asking for the feature yields a *different*
+device, and wgpu objects do not cross devices. :func:`timestamp_probe` therefore runs on
 its own dedicated device and reports the pure GPU span, so a reader can compare
 the two numbers and see how much of the completion wait is the GPU.
 

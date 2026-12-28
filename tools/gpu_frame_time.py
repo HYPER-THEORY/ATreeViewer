@@ -22,6 +22,15 @@ honours ``required_features``, so the features can actually be enabled on a devi
 Nothing in the product was changed to get them: this tool builds its own device and
 its own renderer, and borrows the controller only to name the nodes and build items.
 
+The device ask is :data:`TIMESTAMP_FEATURES` plus, ONLY when the adapter offers it,
+:data:`INDEXED_ARM_FEATURES`. That second half is not about timing, it is about WHAT is timed:
+since ``8b4bcba`` every product door reaches a device that carries ``primitive-index``, and
+``advrender/raster.py`` builds its visibility raster as ``draw_indexed`` exactly when the device
+does. A timing device without the feature brackets the other arm -- the one nobody ships. Asking
+conditionally rather than requiring it keeps a card without an indexed arm measuring the arm that
+card really runs instead of dying at the device door, and the record of every run says which of
+the two it was (``machine.indexed_arm_feature``, ``renderer_state.arp_visibility_path``).
+
 What the numbers mean (read this before quoting one)
 ----------------------------------------------------
 ``gpu_ms``        The GPU span of the frame's single command buffer, measured by two
@@ -376,6 +385,21 @@ TIMESTAMP_FEATURES = (
     "timestamp-query",
     "timestamp-query-inside-encoders",
 )
+
+#: The feature that decides WHICH visibility raster this frame draws. ``advrender/raster.py``
+#: builds its ``draw_indexed`` arm only when ``device.features`` carries ``primitive-index``
+#: (:meth:`ArpVisibilityStage._wants_primitive_index`), and every product door -- the offscreen
+#: shot, the renderer, the CLI controller, the UI, ``tools/visual_acceptance.py`` -- reaches a
+#: device that carries it, because ``render/device.py`` puts the wish on the shared default device.
+#: A timing device without it brackets a frame the shipped renderer never builds, so the ask
+#: belongs here too.
+#:
+#: Deliberately NOT folded into :data:`TIMESTAMP_FEATURES`: that tuple is read as "the timestamp
+#: contract" by :class:`FrameProbe` (which raises when a device lacks it) and by the recorder's
+#: ``_FakeDevice`` in ``tests/test_gpu_frame_time.py``, and a card that has no indexed arm must
+#: keep producing the measurement of the arm that card really runs rather than dying at the
+#: device door, which is the same reason ``PREFERRED_FEATURES`` is a wish and not a demand.
+INDEXED_ARM_FEATURES = ("primitive-index",)
 
 #: Query budget for one armed frame. Every command encoder the renderer creates while
 #: the probe is armed takes a bracketing pair, and every pass inside one takes a pair of
@@ -1073,9 +1097,25 @@ def timestamped_device() -> Tuple[Any, Any, Any]:
 
 
 def harness_require_device() -> Tuple[Any, Any, Any]:
-    from atreeviewer.render.device import get_device
+    """The timing device: the timestamp contract, plus the shipped visibility arm when it exists.
 
-    return get_device(required_features=TIMESTAMP_FEATURES)
+    This is the explicit door, so ``render/device.py`` consults ``adapter.features`` and raises
+    ``RenderDeviceError`` for anything asked for that the adapter lacks. That is the right shape
+    for the timestamp features -- a device without them cannot be timed at all -- and the wrong
+    shape for the indexed-arm feature, whose absence should cost a slower draw and not a run. So
+    the arm feature is added only when the adapter advertises it, which is the shipped product's
+    own degradation shape (``PREFERRED_FEATURES`` is a wish for exactly this reason), and the
+    record says which device was built either way.
+    """
+    from atreeviewer.render.device import get_device, pick_adapter
+
+    wanted = list(TIMESTAMP_FEATURES)
+    try:
+        offered = {str(f) for f in pick_adapter().features}
+    except Exception:
+        offered = set()
+    wanted += [f for f in INDEXED_ARM_FEATURES if f in offered]
+    return get_device(required_features=tuple(wanted))
 
 
 #: What the card was doing between two frames is part of what a frame cost, so the tool
@@ -1128,7 +1168,16 @@ def gpu_load() -> Dict[str, Any]:
 #: Schema tag every record written from here on carries, and the first thing a loader reads. The
 #: recorded baseline has no such tag and no provenance block, which is what :data:`LEGACY_SCHEMA`
 #: names, and what :func:`classify_record` refuses to treat as a measurement of anything.
-RECORD_SCHEMA = "gpu-frame-time-record/2"
+#:
+#: ``/2`` to ``/3`` is the visibility-arm lanes: ``machine.device_features`` and its
+#: ``indexed_arm_feature`` pair, the per-cell ``device_features``, and
+#: ``renderer_state.arp_visibility_path`` with its counters and the cell's own delta. They are a
+#: schema change and not an extra column because of what a record is FOR: an ``arp``=on cell of a
+#: ``/2`` file timed SOME raster and the file cannot say which, so its milliseconds survive as a
+#: number and lose their claim to be the frame the product ships. :func:`classify_record` says so at
+#: read time rather than leaving an old file to look current, and :func:`record_completeness_gaps`
+#: stops a ``/3`` writer from omitting the lane in the first place.
+RECORD_SCHEMA = "gpu-frame-time-record/3"
 
 #: The name a record with no provenance block is filed under by :func:`classify_record`.
 LEGACY_SCHEMA = "legacy (no provenance block)"
@@ -1493,6 +1542,19 @@ def build_provenance(args: Any, records: Sequence[Dict[str, Any]],
         "arp_modes": sorted({str(r.get("arp")) for r in records if r.get("arp")}),
         "shadow_state": overall,
         "shadow_states": counted,
+        # The two lanes that say what KIND of frame these medians priced, as run-level answers
+        # beside the per-cell ones: the device's feature list, and every visibility arm the sweep
+        # reported. A run that mixed arms across cells is visible here as two names, the way a run
+        # that mixed cached with repainted is visible in ``shadow_states``.
+        "device_features": sorted({str(f) for record in records
+                                   for f in (record.get("device_features") or ())}),
+        "visibility_paths": sorted({
+            str(((timing.get("renderer_state") or {}).get("arp_visibility_path")))
+            for record in records if str(record.get("arp", "")).strip().lower() == "on"
+            for timing in record.get("timings") or []
+            if isinstance(timing.get("renderer_state") or {}, dict)
+            and (timing.get("renderer_state") or {}).get("available")
+            and "arp_visibility_path" in (timing.get("renderer_state") or {})}),
         "cells": len(cells),
         "thresholds": {"min_samples": MIN_CERTIFY_SAMPLES,
                        "max_utilization_percent": MAX_CERTIFY_UTILIZATION_PERCENT},
@@ -1567,7 +1629,7 @@ def verdict_contradictions(payload: Dict[str, Any]) -> List[str]:
        which is how a void ``arp=on`` run leaks into a sentence about the arm;
     3. an arm lane asserts pass/fail while saying out loud that its evidence spans the withdrawn mode
        ("both ARP modes"), which is the only thing that can speak about a hand written or legacy file
-       whose cells are not in the record/2 layout.
+       whose cells are not in the record/3 layout.
 
     Returns sentences, not booleans: the caller has to be able to tell a reader WHICH pair is at fault.
     """
@@ -1702,13 +1764,16 @@ def record_cell_lanes(payload: Dict[str, Any]) -> List[Tuple[Dict[str, Any], Dic
 
 
 def record_completeness_gaps(payload: Dict[str, Any]) -> List[str]:
-    """Lanes a record/2 file has to fill in, because no reader can reconstruct them later.
+    """Lanes a record/3 file has to fill in, because no reader can reconstruct them later.
 
     A frame count and a shadow lane per cell are the two facts the recorded baseline left out and that
     change what its milliseconds mean: three timed frames is a median of three, and a cell whose shadow
     map was painted inside the bracket measures a different quantity from one that reused it. Both come
     off the instrument for free at record time, so a fresh record that omits one is a bug in the writer,
-    and the writer is where the bug should be stopped.
+    and the writer is where the bug should be stopped. The visibility arm of an ``arp``=on cell is the
+    third of them, added with this schema: it prices a different raster depending on which one ran, and
+    it is the reason a ``/2`` arp=on cell may not be quoted as the shipped frame even when its commit
+    is this one.
     """
     gaps: List[str] = []
     for record, timing in record_cell_lanes(payload):
@@ -1720,6 +1785,16 @@ def record_completeness_gaps(payload: Dict[str, Any]) -> List[str]:
         if timing.get("shadow_state") not in SHADOW_STATES:
             gaps.append("%s states no shadow lane (one of %s)"
                         % (label, "/".join(SHADOW_STATES)))
+        # The same argument one level deeper, and the reason the schema moved to /3. Which raster
+        # the frame drew is free at record time and unrecoverable afterwards: a writer that lets it
+        # through is the next week's legacy file, and "it drew the indexed arm" and "nobody looked"
+        # are the same sentence once the card is cold.
+        state = timing.get("renderer_state")
+        if (str(record.get("arp", "")).strip().lower() == "on"
+                and isinstance(state, dict) and state.get("available")
+                and "arp_visibility_path" not in state):
+            gaps.append("%s states no ARP visibility arm (indexed/non-indexed/asked-not-built), so "
+                        "its milliseconds belong to a raster the file cannot name" % label)
     provenance = payload.get(PROVENANCE_KEY) or {}
     if provenance.get("thresholds", {}) != {"min_samples": MIN_CERTIFY_SAMPLES,
                                             "max_utilization_percent":
@@ -1800,6 +1875,16 @@ def classify_record(payload: Dict[str, Any],
     elif attributed and provenance.get("dirty"):
         warnings.append("DIRTY SOURCE: recorded at commit %s with a modified working tree, so the "
                         "sha alone does not describe the code these frames ran" % commit)
+    # A record/2 sweep is attributed, on this very commit, and still cannot name the raster its
+    # arp=on cells timed. Commit staleness is the wrong lens for that: the file is not out of date,
+    # it is out of vocabulary, and only the arp=on cells are affected by it.
+    prior_schema = bool(provenance) and provenance.get("schema") != RECORD_SCHEMA
+    if prior_schema:
+        warnings.append("OLDER SCHEMA: this record names %s and this tool writes %s, so it carries "
+                        "no visibility-arm lane -- an arp=on cell of it timed SOME raster and the "
+                        "file cannot say which, which makes its milliseconds a measurement of a "
+                        "frame this checkout may not build"
+                        % (provenance.get("schema"), RECORD_SCHEMA))
     for record in payload.get("arms") or []:
         if not isinstance(record, dict):
             continue
@@ -1812,6 +1897,12 @@ def classify_record(payload: Dict[str, Any],
             defects = [_one_line(text) for text in cell_defects(record, timing)]
             if legacy and timing.get("samples") is None:
                 gaps.append("the record never stated how many frames this cell timed")
+            if (prior_schema and str(record.get("arp", "")).strip().lower() == "on"
+                    and "arp_visibility_path"
+                    not in (timing.get("renderer_state") or {})):
+                gaps.append("an arp=on cell of a %s record states no visibility arm, so it cannot "
+                            "be certified as a measurement of the shipped indexed frame"
+                            % (provenance.get("schema") or "unlabelled"))
             cells.append({"cell": "%s arp=%s %s %s+%s %dx%d" % (
                 record.get("arm"), record.get("arp"), record.get("node_set"),
                 record.get("backend") or "n/a", record.get("granularity") or "n/a",
@@ -1836,6 +1927,8 @@ def classify_record(payload: Dict[str, Any],
         warnings.append("CONTRADICTION: %s" % sentence)
     return {
         "schema": provenance.get("schema") or LEGACY_SCHEMA,
+        "current_schema": RECORD_SCHEMA,
+        "prior_schema": prior_schema,
         "provenance": provenance,
         "commit": commit,
         "current_commit": current.get("commit"),
@@ -2522,6 +2615,113 @@ def drive_session_switches(controller: Any, backend: Optional[str] = None,
     return out
 
 
+#: The stage counters that name WHICH visibility raster drew. ``primitive_index`` and
+#: ``indexed_pipelines`` are the stage's capability gauges: :meth:`ArpVisibilityStage
+#: ._wants_primitive_index` sets the first once the device answers yes, ``_ensure_indexed`` sets
+#: the second once the ``draw_indexed`` pipelines compile, and ``_disable_indexed`` POPS BOTH when
+#: a driver refuses the directive or a descriptor. ``index_slots`` and ``vertex_records`` are only
+#: ever written beside ``render_pass.draw_indexed`` and ``vertex_slots`` only beside
+#: ``render_pass.draw``, so one of those two names is proof of the arm the frame actually took.
+ARP_VISIBILITY_ARM_KEYS = ("primitive_index", "indexed_pipelines", "vertex_slots",
+                           "index_slots", "vertex_records")
+
+#: The counters of one visibility stage that ADD UP over the frames a stage draws, and therefore
+#: mean something as a difference between two readings. The two gauges above are deliberately
+#: excluded from that arithmetic: ``indexed_pipelines`` is ``len(self._indexed_pipelines)``, the
+#: same three objects on every reading, so a delta of it reports a change that cannot happen.
+ARP_VISIBILITY_TOTALS = ("index_slots", "vertex_slots", "vertex_records", "primitives",
+                         "draws", "frames", "draws_skipped", "pipeline_binds",
+                         "draw_set_switches")
+
+
+def _visibility_reports(renderer: Any) -> List[Dict[str, Any]]:
+    """Every stage object behind the ``visibility`` slot, as its own ``stats()`` report.
+
+    ``stats()["arp"]["stages"]["visibility"]`` CANNOT answer which raster encoded: the slot is a
+    :class:`advrender.stages.StagePair` whose report nests past ``ARP_WIRE_DEPTH``, so on both arms
+    that lane collapses to ``{"reported": true, "encodes": N}``. This walks the door
+    ``renderer.py`` already walks for its own shadow block -- ``_arp.stage(slot).members`` -- and
+    asks each member. All the reports come back rather than the first non-empty one, because the
+    slot pairs ``ArpVisibilityStage`` with ``ArpGroundStage``, and the ground stage reports
+    ``frames`` and ``draws`` and no arm key at any time.
+    """
+    try:
+        pair = renderer._arp.stage("visibility")
+    except Exception:
+        return []
+    members = getattr(pair, "members", None)
+    if members is None:
+        # A slot wired to a bare stage object, which is what a stub or a single-member pair is.
+        members = (("", pair),) if callable(getattr(pair, "stats", None)) else ()
+    out: List[Dict[str, Any]] = []
+    for _label, stage in members:
+        try:
+            report = getattr(stage, "stats", lambda: {})() or {}
+        except Exception:
+            continue
+        if isinstance(report, dict):
+            out.append(report)
+    return out
+
+
+def arp_visibility_path(renderer: Any) -> Dict[str, Any]:
+    """Which visibility raster the live ARP frames built, read off the stage object itself.
+
+    Four answers. ``indexed``: the stage holds compiled ``draw_indexed`` pipelines and has asked
+    for no plain ``draw`` vertex slots. ``non-indexed``: ``vertex_slots`` counted, which is
+    :meth:`ArpVisibilityStage._disable_indexed` downgrading a device that DOES advertise the
+    feature, or a device that never advertised it at all -- :func:`visibility_arm_defects` tells
+    those two apart by the record's own ``device_features`` lane. ``asked-not-built``: the stage
+    reported counters and none of them is an arm name, which is a stage that registered before it
+    encoded anything. ``None``: the renderer would not answer.
+
+    The answer is the RENDERER's, cumulative over its life, because that is what the stage knows;
+    the per-cell question is answered from :func:`_visibility_delta` beside it.
+    """
+    reports = _visibility_reports(renderer)
+    report = next((one for one in reports
+                   if any(key in one for key in ARP_VISIBILITY_ARM_KEYS)), {})
+    if not report:
+        report = next((one for one in reports if one), {})
+    counters = {key: report.get(key) for key in
+                ("primitive_index", "indexed_pipelines", "index_slots", "vertex_slots",
+                 "vertex_records", "primitives", "draws", "frames") if key in report}
+    if not counters:
+        return {"path": None, "counters": {}}
+    if counters.get("vertex_slots"):
+        return {"path": "non-indexed", "counters": counters}
+    if counters.get("indexed_pipelines"):
+        return {"path": "indexed", "counters": counters}
+    return {"path": "asked-not-built", "counters": counters}
+
+
+def _visibility_delta(before: Optional[Dict[str, Any]],
+                      after: Optional[Dict[str, Any]]) -> Dict[str, int]:
+    """This cell's own visibility draw counters, out of the two readings that bracket its frames.
+
+    The stage totals count from the renderer's birth and one renderer serves every cell of a run,
+    exactly like the voxel decline counters :func:`_decline_delta` exists for. Judged on the
+    absolute lane instead, a cell that drew nothing but the indexed arm would inherit an earlier
+    cell's ``vertex_slots`` and be accused of a raster it never encoded -- the same confusion, one
+    level deeper, that the comment above :func:`cell_defects`' encoder rule records for ``arp``.
+    An empty answer means a reading carried no lane at all, which the caller falls back on; it is
+    never read as "this cell drew nothing".
+    """
+    first = (before or {}).get("arp_visibility_counters")
+    last = (after or {}).get("arp_visibility_counters")
+    if not isinstance(first, dict) or not isinstance(last, dict):
+        return {}
+    out: Dict[str, int] = {}
+    for key in ARP_VISIBILITY_TOTALS:
+        if key not in first and key not in last:
+            continue
+        try:
+            out[key] = max(0, int(last.get(key) or 0) - int(first.get(key) or 0))
+        except (TypeError, ValueError):
+            out[key] = 0
+    return out
+
+
 def renderer_voxel_state(renderer: Any) -> Dict[str, Any]:
     """What the renderer itself says it draws with, read off its own report.
 
@@ -2554,8 +2754,15 @@ def renderer_voxel_state(renderer: Any) -> Dict[str, Any]:
                 continue
     compute = stats.get("voxel_compute") or {}
     arp = stats.get("arp") or {}
+    visibility = arp_visibility_path(renderer)
     return {
         "available": True,
+        # The frame's own answer about which raster encoded, not the device's capability:
+        # ``ArpVisibilityStage._disable_indexed`` downgrades a device that HAS the feature to the
+        # shipped draw when the directive or a pipeline descriptor is refused, and that is a fact
+        # about this cell's milliseconds.
+        "arp_visibility_path": visibility.get("path"),
+        "arp_visibility_counters": visibility.get("counters"),
         "shadow": renderer_shadow_lane(arp),
         "voxel_backend": None if backend is None else str(backend),
         "voxel_granularity": None if granularity is None else str(granularity),
@@ -2809,6 +3016,62 @@ def arp_frame_encoder_defects(record: Dict[str, Any], timing: Dict[str, Any]) ->
                 "asked for arp off: ARP drew part of what this row reports as the shipped path"
                 % (len(holders), len(labels), ARP_FRAME_ENCODER, seen)]
     return []
+
+
+def visibility_arm_defects(record: Dict[str, Any], timing: Dict[str, Any]) -> List[str]:
+    """An arp=on cell that did not draw the raster its own device can build certifies nothing.
+
+    ``renderer_state["arp_enabled"]`` says the SESSION switched ARP on and the frame's encoder
+    label says an ARP frame ran; neither of them says WHICH visibility raster, and the two there
+    are now four and a half times apart at the vertex stage (``49ddd56``: 84,116,124 ``vertex_slots``
+    against 18,692,472 ``vertex_records``, same triangles, same 292 draws). A device that carries
+    ``primitive-index`` whose stage still counted ``vertex_slots`` is
+    :meth:`ArpVisibilityStage._disable_indexed` -- a refused directive or descriptor, downgraded in
+    silence -- and a median out of that frame prices a picture the product does not ship.
+
+    The record's own ``device_features`` lane is what makes this an asymmetry rather than a demand,
+    which is the shape :func:`harness_require_device` asks in: a card that never advertised the
+    feature was handed the timestamp contract ALONE and timed the only raster that card is able to
+    build, and its number is as good as the machine allows. So a cell whose record does not name the
+    feature is not judged at all -- an old file, or a hand built cell, is "not proven", which is the
+    same reading :func:`arp_frame_encoder_defects` gives a cell that recorded no frame labels.
+    """
+    if str(record.get("arp", "")).strip().lower() != "on":
+        return []
+    features = {str(f) for f in (record.get("device_features") or ())}
+    asked = [f for f in INDEXED_ARM_FEATURES if f in features]
+    if not asked:
+        return []
+    state = timing.get("renderer_state") or record.get("renderer_state") or {}
+    counters = timing.get("arp_visibility_delta") or state.get("arp_visibility_counters") or {}
+
+    def _total(key: str) -> int:
+        try:
+            return int(counters.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    detail = ", ".join("%s=%s" % kv for kv in sorted(counters.items())) or "no counters"
+    wrong = ("the timed frames drew the NON indexed ARP visibility raster (%s) on a device that "
+             "carries %s, so this cell timed a pipeline the product does not build"
+             % (detail, " and ".join(asked)))
+    if _total("vertex_slots"):
+        return [wrong]
+    if _total("index_slots") or _total("vertex_records"):
+        return []
+    # Nothing moved in this cell's own draw counters, so the stage's capability lane is all there
+    # is to go on. It is enough to clear a cell and not quite enough to convict one it cannot read.
+    path = state.get("arp_visibility_path")
+    if path == "non-indexed":
+        return [wrong]
+    if path == "indexed":
+        return []
+    if "arp_visibility_path" not in state:
+        return ["nothing in this record says which ARP visibility raster its frames encoded, so its "
+                "milliseconds cannot be attributed to the frame the product ships"]
+    return ["the device carries %s and the timed frames never reported which ARP visibility raster "
+            "encoded (path %s; %s), so this cell cannot be quoted as the shipped frame"
+            % (" and ".join(asked), path or "unreadable", detail)]
 
 
 def frame_pngs(timing: Dict[str, Any]) -> List[str]:
@@ -3518,6 +3781,9 @@ def cell_defects(record: Dict[str, Any], timing: Dict[str, Any]) -> List[str]:
     defects.extend(draw_set_defects(record, timing))
     defects.extend(frame_span_defects(record, timing))
     defects.extend(arp_frame_encoder_defects(record, timing))
+    # ...and one level deeper, WHICH visibility raster that ARP frame drew. Same cure, same reason:
+    # a cell can hold a real ARP frame and still time the other arm of it.
+    defects.extend(visibility_arm_defects(record, timing))
     defects.extend(arp_picture_defects(record, timing))
     picture = timing.get("picture") or {}
     if picture.get("error"):
@@ -3866,6 +4132,9 @@ def time_frames(controller: Any, renderer: Any, width: int, height: int,
         "samples": len(rows),
         "renderer_state": state_after,
         "renderer_declines": _decline_delta(state_before, state_after),
+        # Which raster THIS cell drew, as a difference, because the stage counters above it are
+        # cumulative over the renderer's life and one renderer times every cell of the sweep.
+        "arp_visibility_delta": _visibility_delta(state_before, state_after),
         "picture": picture,
         "gpu_load_before": load_before,
         "gpu_load_after": load_after,
@@ -4748,8 +5017,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "asset": path.replace("\\", "/"),
             "asset_origin": origin,
             "adapter": str(adapter.summary),
+            "device_features": sorted(str(f) for f in device.features),
             "device_features_timestamp": sorted(
                 str(f) for f in device.features if "timest" in str(f)),
+            # Which visibility raster this device is able to build, named in the file beside the
+            # milliseconds it produced. Without this lane a reader of a record cannot tell the
+            # indexed frame from the non indexed one at all: the filtered list above hides
+            # ``primitive-index`` by construction.
+            "indexed_arm_feature": sorted(
+                f for f in INDEXED_ARM_FEATURES
+                if f in {str(x) for x in device.features}),
             "nodes_in_asset": controller.node_count(),
             "leaf_nodes": len(leaves),
             "draw_all_nodes": len(storing),
@@ -4825,6 +5102,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         "settings": settings,
                         "materials": material_lanes_by_row,
                         "node_set": args.node_set,
+                        # The device is part of the scene description: it is what decides which
+                        # raster the frames below COULD draw, and :func:`visibility_arm_defects`
+                        # has to be able to answer that from the file and not from a live card.
+                        "device_features": sorted(str(f) for f in device.features),
                         "materials_bound": int(materials["materials_bound"]),
                         "material_rows": int(materials["rows_total"]),
                         "acceptance_picture": bool(materials["acceptance_picture"]),
@@ -4945,7 +5226,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                "acceptance": acceptance_payload,
                "arms": records}
     print("machine: %s" % info["adapter"])
-    print("features: %s" % ", ".join(info["device_features_timestamp"]))
+    print("features: %s (visibility raster: %s)" % (
+        ", ".join(info["device_features_timestamp"]),
+        ", ".join(info["indexed_arm_feature"])
+        or "NON INDEXED: device lacks primitive-index"))
     print("asset %s [%s]: %d nodes, %d leaves, %d named by draw_all" % (
         os.path.basename(path), info["asset_origin"], info["nodes_in_asset"],
         info["leaf_nodes"], info["draw_all_nodes"]))
