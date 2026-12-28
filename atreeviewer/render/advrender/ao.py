@@ -39,8 +39,13 @@ the same story is in arp_ao.wgsl's header):
   the ``lane_views``/``lane_mask`` attributes below.
 * a box is what a draw reaches, not what it fills, so every row of the table also
   carries a ``fill``: the geometry's surface area over its own box shell area, both
-  in the same local units so a uniform scale cancels. ``sources.py`` measures it off
-  the triangles; a record without geometry answers 1.0, a closed box. It travels in
+  in the same local units so a uniform scale cancels. ``sources.py`` measures it --
+  off the triangles for a mesh row, off the exposed faces of the occupied cells for a
+  voxel row -- and a record without geometry answers 1.0, a closed box. Both arms answer a
+  ratio of areas inside [0, 1], because the march reads one float per box and cannot tell an
+  area ratio from a volume fraction: the two arms of the shipped cherry's leaf payloads
+  measure 0.27-0.38 and 0.40-0.55 that way, where a volume fraction would have said
+  0.002-0.006. It travels in
   the unused pad lane of the row's low corner, so the two vec4 slots per box and the
   whole ABI of the table are untouched.
 * ``dfao_field`` is ``rgba8unorm`` in 3D instead of ``r8unorm``: wgpu here
@@ -197,10 +202,11 @@ def _box_records(draws) -> tuple[List[tuple], Dict[str, int], List[int]]:
     the field takes the union minimum either way and two copies of one box with two
     different densities is not a case the shipped draw set can make.
 
-    The fill is measured off triangles, so the attribute is only ever present on a
-    record that names geometry: a draw whose mesh is a brick, a branch, a spray of
-    petals. A 0.0 answer is real and means "this box is all air", which is the row
-    that stops painting its footprint on the ground.
+    Both arms measure it -- triangles for a mesh row, the exposed faces of the occupied
+    cells for a voxel row -- so the attribute is only ever present on a record that names
+    geometry: a draw whose mesh is a brick, a branch, a spray of petals, or a puff of
+    them. A 0.0 answer is real and means "this box is all air", which is the row that
+    stops painting its footprint on the ground.
 
     dev2's ``ArpDrawSet.records`` layout is not merged; every record shape that
     is plausibly shipped is tried here: an ``arp_aabb``/``world_bounds``/

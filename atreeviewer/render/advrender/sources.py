@@ -576,6 +576,128 @@ def _local_box(draw: Any) -> Optional[np.ndarray]:
 #: measurement anyone audits.
 FILL_SAMPLE_LIMIT = 20000
 
+#: Cells a single voxel row's hull fill may cost to measure. The count is exact below the
+#: ceiling and declined above it, not sampled: an even stride through rows the decoder laid
+#: out in lattice order picks a sub-lattice, which hides almost every shared face and so
+#: reports a near-solid sheet for a sparse one. A representation coarse enough to pass the
+#: ceiling is also dense enough that its hull is nearly solid, which is the answer declining
+#: to measure gives anyway.
+#:
+#: Its price, measured on the shipped cherry (one run, one card): 2 to 6 ms for a leaf
+#: payload of ~26 000 cells and ~15 ms per plan, against the mesh branch's ~3 ms, paid once
+#: per distinct payload. A still frame plans once and the number is invisible; a camera move
+#: re-plans every frame, where the same run measures 79 ms/frame against 28 ms for a frame
+#: that plans nothing, so this is ~15 ms added to a ~51 ms re-plan. ``tools/gpu_frame_time.py``
+#: ceilings GPU executor time and excludes host encode, so no gate moves on it; a ceiling that
+#: ever does wants the adjacency count on the device, next to ``cs_dfao_build``.
+FILL_CELL_LIMIT = 200000
+
+#: How close to a lattice node a cell centre has to sit for the adjacency count to mean
+#: anything, in pitches. A decoded representation lands within ~1e-4 of its node; past a
+#: quarter pitch a centre is nearer to the neighbour's node than to its own, so the set is
+#: not a voxelisation of anything this path draws and its surface cannot be counted.
+LATTICE_TOLERANCE = 0.25
+
+#: Largest packed lattice key the adjacency search sorts. Three axes at ``side`` nodes each
+#: have to fit a positive int64, and the ceiling is the round number under the true one.
+FILL_PACK_LIMIT = 1 << 62
+
+
+def _geometry_source(geo: Any) -> Any:
+    """The decoded source one uploaded geometry was packed from, or ``None``.
+
+    ``GpuGeometry.owner`` is a weak callable, so a source released between frames answers
+    ``None`` here rather than raising. ``source`` is the fallback for an entry that names its
+    bytes without vouching for their lifetime, which is the shape a stand-in record has.
+    """
+    owner = getattr(geo, "owner", None)
+    source = owner() if callable(owner) else None
+    if source is None:
+        source = getattr(geo, "source", None)
+    return source
+
+
+def _voxel_pitch(geo: Any, draw: Any, source: Any) -> float:
+    """The cell edge one voxel of this row occupies, in the row's own local units.
+
+    The same derivation ``voxel._center_size`` uses (``voxel.py:220-235``) so the pitch the
+    fill counts at is the pitch the boxes were drawn at: the uploaded entry first, which is
+    where ``pack_voxel_records`` put the number it rasterised against, then the draw's copy,
+    then the decoded record's own ``voxel_size`` and ``lod_error``. ``0.0`` when none of them
+    answers a positive finite number, which is the caller's cue to decline.
+    """
+    for holder, lane in ((geo, "voxel_size"), (draw, "voxel_size"),
+                         (source, "voxel_size"), (source, "lod_error")):
+        try:
+            size = float(getattr(holder, lane, 0.0) or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if size > 0.0 and bool(np.isfinite(size)):
+            return size
+    return 0.0
+
+
+def _voxel_hull_fill(draw: Any, geo: Any, source: Any, shell: float) -> float:
+    """The fraction of its box shell one voxel row's occupied cells paint, in ``[0, 1]``.
+
+    The numerator is the surface area of the UNION of the drawn cells: six faces per cell,
+    less the two a face-sharing neighbour hides, times the cell's face area. That is exactly
+    what ``cs_dfao_sample`` wants to know about a row whose geometry is a pile of boxes, and
+    it is the same kind of quantity the mesh branch takes off triangles -- an area over an
+    area -- so one float per box in the table means one thing to both arms.
+
+    Two properties make it safe to replace the asserted 1.0. A row whose cells fill their hull
+    solid has a union surface equal to the shell, so it still answers exactly 1.0: the trunk,
+    the brick column, and every box-shaped fixture on this path are unchanged. A row whose
+    cells are a spray inside a hull answers the spray's surface over that hull, which is what
+    the shipped cherry's leaf instances are -- about 26 000 cells of 1.7 mm through a hull they
+    fill under one half per cent of, drawn 146 times over.
+
+    The cells, not the drawn boxes, set the numerator at brick granularity too: a
+    ``voxel_brick`` row repeats one solid box per stored brick, so its union surface is larger
+    than its cells'. That is a lower bound on the row's real opacity, and a low ``fill`` only
+    ever lifts the darkening this function exists to limit, so the coarse unit errs toward the
+    frame that was drawn before the weight existed rather than toward a harder one.
+    """
+    try:
+        pos = np.asarray(getattr(source, "positions", None), np.float32).reshape(-1, 3)
+        if pos.shape[0] < 1 or pos.shape[0] > FILL_CELL_LIMIT:
+            return 1.0
+        if not bool(np.all(np.isfinite(pos))):
+            return 1.0
+        pitch = _voxel_pitch(geo, draw, source)
+        if not pitch > 0.0:
+            return 1.0
+        steps = (pos.astype(np.float64) - pos[0].astype(np.float64)) / pitch
+        residual = steps - np.rint(steps)
+        if float(np.abs(residual).max()) > LATTICE_TOLERANCE:
+            return 1.0          # not a lattice, so not a surface that can be counted
+        lattice = np.rint(steps).astype(np.int64)
+        shift = lattice.min(0)
+        side = int((lattice.max(0) - shift).max()) + 2
+        if side ** 3 > FILL_PACK_LIMIT:
+            return 1.0
+        # One int64 per cell, three axes wide, sorted and de-duplicated: a cell that appears
+        # twice in the decoded record is one cell of the union, not two.
+        keys = np.unique((lattice[:, 0] - shift[0]) * np.int64(side * side)
+                         + (lattice[:, 1] - shift[1]) * np.int64(side)
+                         + (lattice[:, 2] - shift[2]))
+        faces = 6 * int(keys.size)
+        for step in (side * side, side, 1):
+            # A neighbour exists along this axis wherever key + step is in the set. Each such
+            # pair hides one face from each of its two cells, and every pair is found once
+            # because the step points only the positive way.
+            moved = keys + np.int64(step)
+            at = np.searchsorted(keys, moved)
+            np.minimum(at, keys.size - 1, out=at)
+            faces -= 2 * int(np.count_nonzero(keys[at] == moved))
+        area = float(faces) * pitch * pitch
+    except Exception:  # noqa: BLE001 -- advisory measurement, never a build failure
+        return 1.0
+    if not shell > 0.0 or not np.isfinite(area):
+        return 1.0
+    return min(max(area / shell, 0.0), 1.0)
+
 
 def _hull_fill(draw: Any, geo: Any) -> float:
     """The fraction of its own box one draw's surface actually covers, in ``[0, 1]``.
@@ -589,20 +711,29 @@ def _hull_fill(draw: Any, geo: Any) -> float:
     and crushes the canopy to one flat value.
 
     The ratio is surface area over box shell area, both in the same local units, so a
-    uniform scale cancels. A closed cube scores 1.0 and changes nothing anywhere; a
-    branch scores around 0.05 and a petal spray around 0.1, which is the honest reading
-    of "mostly you are looking at air". Voxel rows score 1.0 by construction: their
-    ``box_bounds`` is the hull of the cells that are drawn, so the box is the geometry.
+    uniform scale cancels. A closed cube scores 1.0 and changes nothing anywhere; the
+    shipped cherry's leaf payloads score 0.27 to 0.38 on the mesh arm, which is the honest
+    reading of "mostly you are looking at air".
+
+    Both arms are measured, and both are measured as areas. A mesh row sums the area of the
+    triangles it draws (the tail of this function); a voxel row sums the exposed faces of the
+    cells it draws (:func:`_voxel_hull_fill`), which is the surface of the same body had it been
+    triangulated, because a voxel representation's decoded record carries no index buffer to
+    walk. Voxel rows used to answer 1.0 on the argument that ``box_bounds`` is "the hull of the
+    cells that are drawn, so the box is the geometry". It is the hull's *extent*: on the
+    shipped asset those cells fill 0.24 to 0.60 per cent of the volume it bounds, so the box
+    is emphatically not the geometry, and 146 overlapping boxes scored solid is what blacked
+    out the canopy. A volume fraction is not the substitute -- it is a different quantity, an
+    order of magnitude smaller, and the shader reads one float per box.
 
     Everything about this is advisory, so everything that can go wrong goes wrong
     quietly to 1.0 -- a stand-in record with no ``geo``, a decoded source released
-    between frames, an index range that runs past the vertex count. 1.0 is the value
-    the shipped field used for every row, so a failure here cannot make the picture
-    worse than the frame that is being replaced.
+    between frames, an index range that runs past the vertex count, cells that are not on
+    any lattice, a row too coarse to count exactly. 1.0 is the value the shipped field used
+    for every row, so a failure here cannot make the picture worse than the frame that is
+    being replaced.
     """
     try:
-        if _kind_is_voxel(draw):
-            return 1.0
         box = _local_box(draw)
         if box is None:
             return 1.0
@@ -611,12 +742,11 @@ def _hull_fill(draw: Any, geo: Any) -> float:
                        + float(edge[2]) * float(edge[0]))
         if not shell > 0.0:
             return 1.0          # a flat representation: its hull is its surface
-        owner = getattr(geo, "owner", None)
-        source = owner() if callable(owner) else None
-        if source is None:
-            source = getattr(geo, "source", None)
+        source = _geometry_source(geo)
         if source is None:
             return 1.0
+        if _kind_is_voxel(draw):
+            return _voxel_hull_fill(draw, geo, source, shell)
         pos = np.asarray(getattr(source, "positions", None), np.float32).reshape(-1, 3)
         idx = np.asarray(getattr(source, "indices", None), np.uint32).reshape(-1)
     except Exception:  # noqa: BLE001 -- advisory measurement, never a build failure
