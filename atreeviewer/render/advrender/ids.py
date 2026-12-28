@@ -235,10 +235,11 @@ def jitter_sequence(index, amplitude=1.0):
     # type: (object, object) -> tuple
     """The ``(dx, dy)`` sub-texel jitter of frame ``index``, centred on zero.
 
-    ``index`` is the renderer's monotonic frame counter, which the camera block also
-    carries in ``jitter.z``; it is mapped to the 1 based Halton term so frame 0 is the
-    first sample of the sequence rather than its origin.  The two lanes come from
-    ``HALTON_BASES`` -- ``x`` from base 2, ``y`` from base 3 -- and the sequence has no
+    ``index`` is the frame index the camera block carries in ``jitter.z``; the renderer
+    hands over its monotonic ``_frames`` counter.  It is mapped to the 1 based Halton term
+    so frame 0 is the first sample of the sequence rather than its origin.  The two lanes
+    come from ``HALTON_BASES`` -- ``x`` from base 2, ``y`` from base 3 -- and the
+    sequence has no
     fixed period: it is not a kernel of N phases that cycles, it keeps refining, so a
     longer accumulation does not repeat an offset it already spent.  Nothing rewinds this
     counter and no history clear does, so the first frame of a restarted accumulation
