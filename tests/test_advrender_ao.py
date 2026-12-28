@@ -1086,11 +1086,11 @@ def shader_tap_weight(t, voxel, range_w, near):
 
     The WGSL is the authority for every number in the class below, and the entry's text is
     pinned line by line by ``test_the_shader_still_scores_a_hit_with_the_kernel_this_file_
-    mirrors_it``, so this transcription cannot drift from the shader unnoticed. It is a
-    transcription rather than a call into ``ao.dfao_tap_weight`` because that function is the
-    product's mirror and it is one line behind the shader right now -- it still quotes the
-    anchored numerator ``k^2 + n^2`` where the entry credits ``max(k, n)^2``. That gap is kept
-    on the record, in decimals, by the mirror case at the end of this file's kernel class.
+    mirrors_it``, so this transcription cannot drift from the shader unnoticed. It stays a
+    transcription rather than a call into ``ao.dfao_tap_weight`` on purpose: the two are
+    independent readings of one entry, so a change to either side trips a case, where
+    grading the mirror against itself would grade nothing. Their agreement is pinned by
+    ``test_the_cpu_mirror_now_scores_the_same_weight_as_the_shader``.
     """
     if near >= range_w:
         return 0.0
@@ -1270,36 +1270,35 @@ class TestDfaoTapKernelCPU(unittest.TestCase):
                          "the volume's near corner is derived more than three times")
         self.assertEqual(3, text.count("arp_ao_boxes[1].xyz + vec3<f32>(range_w);"))
 
-    def test_the_cpu_mirror_still_credits_the_anchor_with_the_older_numerator(self):
-        """The one line this file cannot fix, written down where it will be read.
+    def test_the_cpu_mirror_now_scores_the_same_weight_as_the_shader(self):
+        """The mirror and the transcription are two readings of one entry, so they must agree.
 
-        ``ao.dfao_tap_weight`` is the product's CPU mirror of the entry and ``ao.py`` is not
-        this edit's file to touch, so the mirror is one line stale: it still adds the lift to
-        the voxel, which is the term the entry dropped. These pins are NOT the law the frame
-        runs -- ``shader_tap_weight`` above is, and every case below reads that one. They are
-        here because a stale mirror is worse than a missing one: it is the function a caller
-        outside the shader will reach for, and it now answers 0.85 for a contact the pass books
-        at 0.64. When the mirror lands, replace these three lines with ``shader_tap_weight`` and
-        delete this case; do not leave it passing next to a fixed mirror.
+        ``ao.dfao_tap_weight`` used to sit one line behind the entry, crediting the anchor with
+        ``k^2 + n^2`` where the shader had moved to ``max(k, n)^2``. That gap made the mirror
+        answer 0.85 for a contact the pass booked at 0.64, and the mirror is the function a
+        caller outside the shader reaches for, so it is pinned against the transcription here
+        across the whole window rather than at one tap: the two disagree everywhere except at
+        the ends, and a case that only checked the ends would have passed on the stale copy.
         """
         near = self.lift()
-        self.assertAlmostEqual(0.85, ao_mod.dfao_tap_weight(near, 0.25, self.RANGE, near),
-                               places=6, msg="the mirror still anchors, so it cannot move")
-        for res in (32, 64, 128):
+        steps = [near + (self.RANGE - near) * i / 8.0 for i in range(9)]
+        for voxel in (0.05, 0.1114, 0.25):
+            for t in steps:
+                self.assertAlmostEqual(
+                    shader_tap_weight(t, voxel, self.RANGE, near),
+                    ao_mod.dfao_tap_weight(t, voxel, self.RANGE, near),
+                    places=6, msg="mirror drift at voxel %s, t %s" % (voxel, t))
+        # The anchor is what the fix was for, so it is named in decimals as well as compared.
+        for res, booked in ((32, 0.483231), (64, 0.639394), (128, 0.785331)):
             voxel = ao_mod.dfao_voxel_edge(self.CANOPY_LO, self.CANOPY_HI,
                                            self.CANOPY_RANGE_W, res)
             lift = self.lift(self.CANOPY_RANGE_W)
             self.assertAlmostEqual(
-                0.85, ao_mod.dfao_tap_weight(lift, voxel, self.CANOPY_RANGE_W, lift),
-                places=6, msg="mirror anchor at res %d: if this moved, the mirror landed and "
-                              "this case has to go with it" % res)
-            self.assertAlmostEqual(shader_tap_weight(lift, voxel, self.CANOPY_RANGE_W, lift),
-                                   {32: 0.483231, 64: 0.639394,
-                                    128: 0.785331}[res], places=6,
-                                   msg="res %d: the frame books a contact the mirror does not "
-                                       "name, which is the drift, not a passing comparison" % res)
-        # What the mirror still gets right, so a caller can use it for the guards: the
-        # no-window answer, the wall, and the ordering of taps do not depend on the numerator.
+                booked, ao_mod.dfao_tap_weight(lift, voxel, self.CANOPY_RANGE_W, lift),
+                places=6, msg="mirror anchor at res %d is no longer the law the frame books"
+                              % res)
+        # Guards that never depended on the numerator, kept on both readings so a future
+        # edit to either side cannot drop the no-window answer or the wall.
         for args in ((0.2, 0.25, 0.1, 0.15), (0.05, 0.25, 0.1, 0.1), (0.1, 0.25, 0.1, 0.1)):
             self.assertEqual(0.0, ao_mod.dfao_tap_weight(*args))
             self.assertEqual(0.0, shader_tap_weight(*args))

@@ -283,17 +283,20 @@ def dfao_tap_weight(t, voxel, range_w, near):
 
         if (near >= range_w) { return 0.0; }
         let k2 = voxel * voxel;
-        let n2 = near * near;
+        let solid = max(voxel, near);
         let reach = max(1.0 - t / range_w, 0.0);
-        return clamp(reach * (k2 + n2) / max(k2 + t * t, 1.0e-9), 0.0, 1.0);
+        return clamp(reach * solid * solid / max(k2 + t * t, 1.0e-9), 0.0, 1.0);
 
-    The solid angle a blocker one voxel across subtends at the shaded point,
-    ``k^2 / (k^2 + t^2)``, anchored at the march's lift so the ratio is 1 for a contact
-    and falling from there, multiplied by the reach factor the march already used, which
-    carries the whole term to exactly 0 at ``range_w``. Both halves are needed: the ratio
-    alone leaves a tap at the wall of the volume saying "not quite zero" where the query
-    says "nothing", and the reach alone is the shipped straight line that never mentions
-    the voxel. This is the distance half only -- the march multiplies it by the hull fill,
+    The solid angle a blocker subtends at the shaded point falls with the square of its
+    distance, ``s^2 / (s^2 + t^2)``, with ``s = max(voxel, near)`` -- the wider of the
+    cell the field can resolve and the gap the march's first tap proves solid. Multiplying
+    by the reach factor the march already used carries the whole term to exactly 0 at
+    ``range_w``. Both halves are needed: the ratio alone leaves a tap at the wall of the
+    volume saying "not quite zero" where the query says "nothing", and the reach alone is
+    the shipped straight line that never mentions the voxel. Crediting the anchor with
+    ``max(k, n)^2`` rather than ``k^2 + n^2`` is what lets ``resolution`` bite at all: the
+    sum is identically 1 at ``t == near`` for every voxel the row can pick, so the anchor
+    booked 0.85 at 32, 64 and 128 alike. This is the distance half only -- the march multiplies it by the hull fill,
     which is a property of the occluder rather than of the gap -- and ``None`` for an
     input the entry could not evaluate, following :func:`contact_start_distance` in
     running the arithmetic at float32 so the note agrees with the pass instead of
@@ -311,9 +314,9 @@ def dfao_tap_weight(t, voxel, range_w, near):
     if n >= r:
         return 0.0
     k2 = _f32(k * k)
-    n2 = _f32(n * n)
+    solid = _f32(max(k, n))
     reach = max(_f32(1.0 - _f32(d / r)), 0.0)
-    num = _f32(reach * _f32(k2 + n2))
+    num = _f32(_f32(reach * solid) * solid)
     den = max(_f32(k2 + _f32(d * d)), 1.0e-9)
     return min(max(num / den, 0.0), 1.0)
 
