@@ -546,18 +546,99 @@ class ArpVisibilityStage(_RasterStage):
             self._spent("encode", time.perf_counter() - started)
 
     # ------------------------------------------------------------------ internals
+    @staticmethod
+    def _cull_mode(voxel: bool, two_sided: bool) -> Any:
+        """Which faces of one visibility draw the rasterizer is allowed to skip.
+
+        One place, because this is ``renderer.ViewerRenderer._cull_mode`` restricted to the
+        two kinds this pass draws, and it has to stay that restriction: the id and depth
+        planes written here are the surface the shading pass resolves and the shipped
+        forward path resolves on its own, and a face one path draws while the other culls it
+        is a depth winner the two frames disagree about.
+        ``tests/test_advrender_visibility.py`` asserts this table against that callable
+        row for row rather than against a copy of it written down twice.
+
+        For a mesh row ``two_sided`` is the whole answer, exactly as in the shipped
+        pipeline. A leaf card is a sheet, the back of the sheet is on screen, and a single
+        sided sheet that kept its back faces would win its own depth test and be its own
+        occluder.
+
+        For a voxel row it is not, and the sheet argument does not travel. ``sources.py``
+        stages a voxel representation as the CPU expanded box the shipped triangle path
+        already draws -- twelve triangles wound counter clockwise seen from outside,
+        ``voxel._BOX_TRIANGLES`` -- and ``vs_voxel`` in ``arp_mesh.wgsl`` is ``vs_mesh``
+        unchanged, so what this pass rasterises is that box and not the surface the material
+        flag was set for. A box is solid: seen from anywhere outside it at most three of the
+        six faces are nearer than the rest, and with ``depth_compare: less`` and a depth
+        write the far three lose the test they already sit behind, so they cannot be their
+        own occluder and cannot reach a texel. Honouring ``two_sided`` there draws the inside
+        of every box instead. The reference asset's leaf material is literally named
+        ``TwoSided_Material`` (docs/CONTRACT.md 10.61) and 146 of asset D's 292 voxel-arm
+        records carry that bit, so taking the flag at its word there puts 12,780,690 hidden
+        box faces -- half of the 25,561,380 triangles those rows hold, out of an arm total of
+        28,038,708 -- in front of the rasteriser for no texel the depth test had not already
+        lost.
+
+        The case this rule cannot see is the case the shipped rule names as well: a mirrored
+        instance flips every counter clockwise face clockwise and the culled half becomes the
+        visible one. No shipped bake makes one -- measured over the 146 instances of asset D's
+        leaf arm, every ``_Draw.model`` has a determinant between 0.79 and 1.10 -- and a file
+        that did would show it as a box drawn from the inside, not a silently wrong texel
+        count. ``ViewerRenderer._voxel_cull_back`` is the shipped escape hatch for that
+        pairing test; ARP has no compute voxel backend to pair against, so it needs none.
+        """
+        if voxel:
+            return wgpu.CullMode.back
+        return wgpu.CullMode.none if two_sided else wgpu.CullMode.back
+
+    @classmethod
+    def _variant(cls, record: Any) -> Tuple[Any, Any]:
+        """``_ensure``'s cache key for one draw record.
+
+        Both inputs come out of ``ArpDraw.flags``, because that lane is the only place the
+        record says either of them. ``ArpDrawRecord`` is sixteen uint32 lanes and no
+        attribute of its own for sidedness or kind: ``sources.py`` folds the representation
+        kind into ``ARP_FLAG_VOXEL`` and the material answer into ``ARP_FLAG_TWO_SIDED`` on
+        the way in, and ``arp_abi.wgsl`` reads the same two bits back. Reading
+        ``getattr(record, "voxel", False)`` and ``getattr(record, "two_sided", False)``
+        instead answered ``(mesh, single)`` for every row of the reference asset -- measured
+        on asset D's voxel arm: 292 records, 146 of them carrying both ``ARP_FLAG_VOXEL`` and
+        ``ARP_FLAG_TWO_SIDED`` for 25,561,380 triangles and 146 the voxel bit alone for
+        2,477,328, with one mesh pipeline bound for all of them -- so this pass bound
+        ``vs_mesh`` for boxes, honoured no material's ``two_sided`` answer anywhere, and
+        left the three other variants built and unreachable. The name was easy to reach for:
+        ``renderer._Draw``, the record this table is staged FROM, does carry both attributes
+        (``renderer.py:447-448``), and :func:`sources.build` is what folds them into the lane
+        before handing the record over. ``arp_mesh.wgsl`` documents the other half of the
+        contract in words -- "``ARP_FLAG_VOXEL`` on this record is what makes Python bind the
+        other pipeline, not a difference in this code" (``arp_mesh.wgsl:107-108``) -- and the
+        two ``ARP_FLAG_*`` constants at the top of this module were declared for that binding
+        and read by nothing. The stand-in record in ``tests/test_advrender_visibility.py``
+        carried the attributes the real one does not, which is why the suite agreed with the
+        draw loop instead of catching it. On the mesh arm the same fold sets
+        ``ARP_FLAG_TWO_SIDED`` on 146 records holding 8,020,931 triangles, and those are now
+        drawn both ways: the work this key ADDS to the raster, and the reason the mesh arm's
+        frame moves while the voxel arm's does not.
+        """
+        flags = int(getattr(record, "flags", 0) or 0)
+        voxel = bool(flags & ARP_FLAG_VOXEL)
+        return (voxel, cls._cull_mode(voxel, bool(flags & ARP_FLAG_TWO_SIDED)))
+
     def _ensure(self, ctx: Any) -> None:
         draws = self._draw_set(ctx)
         module = self._module()
         self._build_resources(draws, ctx)
+        # The four flag pairs a table can carry, keyed by the two facts that decide the
+        # descriptor. A voxel's ``two_sided`` bit changes nothing in it, so the two voxel
+        # rows land on one entry and the cache holds three pipelines, every one of which
+        # ``_variant`` can name; ``tests/test_advrender_visibility.py`` counts them.
         for voxel in (False, True):
             for two_sided in (False, True):
+                cull_mode = self._cull_mode(voxel, two_sided)
                 self._pipeline(
-                    (voxel, two_sided),
+                    (voxel, cull_mode),
                     label="arp-visibility-%s-%s" % (
-                        "voxel" if voxel else "mesh",
-                        "double" if two_sided else "single",
-                    ),
+                        "voxel" if voxel else "mesh", cull_mode),
                     layout=self._pipeline_layout,
                     vertex={
                         "module": module,
@@ -576,11 +657,7 @@ class ArpVisibilityStage(_RasterStage):
                     primitive={
                         "topology": wgpu.PrimitiveTopology.triangle_list,
                         "front_face": wgpu.FrontFace.ccw,
-                        # The same cull decision the shipped mesh and voxel pipelines make
-                        # from ``DrawParams.two_sided``: a single sided leaf that kept its
-                        # back faces would win its own depth test and be its own occluder.
-                        "cull_mode": (
-                            wgpu.CullMode.none if two_sided else wgpu.CullMode.back),
+                        "cull_mode": cull_mode,
                     },
                     depth_stencil={
                         "format": DEPTH_FORMAT,
@@ -714,10 +791,7 @@ class ArpVisibilityStage(_RasterStage):
                     self._counters["draws_skipped"] += 1
                     self._note("draw %d has no scratch lane" % index)
                     continue
-                pipeline = self._pipelines[(
-                    bool(getattr(record, "voxel", False)),
-                    bool(getattr(record, "two_sided", False)),
-                )]
+                pipeline = self._pipelines[self._variant(record)]
                 render_pass.set_pipeline(pipeline)
                 render_pass.set_bind_group(0, self._g0, [index * SCRATCH_STRIDE])
                 # Vertices, one per index slot: the draw is deliberately non indexed, so
