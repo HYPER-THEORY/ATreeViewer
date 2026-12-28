@@ -241,15 +241,19 @@ def _v(name, group, label, default, kind=COLOR, desc=""):
 # stored colours are display referred, so the unit rig lights with 0.638 linear sun and
 # 0.065 linear sky, a tenth of the sun, which puts the brightest surface the default
 # scene can produce at about 0.70 -- under a third of a white point of 2.2, which leaves
-# every texel of the frame in the toe of the curve.  Measured on the Yoshino cherry
-# at 700 px with the AO passes and the shadow map off (``tools/arp_probe.py`` describe
-# the run), the unit rig gave tree p50/p99/max 45/130/149 against the shipped base colour
-# view's 161/201/213.  Raising only the ambient cannot close that: at the lane's ceiling
-# of 4.0 it reads 74/149/168, because the fill lifts the floor and leaves the ceiling
-# alone.  Moving the white point onto the rig's own range does, on its own, at
-# 108/205/217.  The defaults below are that calibration split between the two places it
-# belongs: the light carries enough energy that a face-on white surface reaches unit
-# radiance, and the tone curve maps unit radiance to display white.
+# every texel of the frame in the toe of the curve.  Measured on the Yoshino cherry bake
+# at 900 px with the AO lanes and the shadow map off, read over a canopy mask against the
+# same bake drawn unlit in the base colour channel: the unit rig put the canopy at
+# p50/p99/max 45/119/150 where the unlit body sits at 115/199/213.  One knob cannot close
+# that.  At the ambient lane's ceiling of 4.0 the canopy reads 67/139/166, because the fill
+# lifts the floor and leaves the ceiling alone, and moving only the white point onto the
+# rig's own range reaches 85/174/199.  The defaults below are that calibration split between
+# the two places it belongs: the light carries enough energy that a face-on white surface
+# reaches unit radiance, and the tone curve maps unit radiance to display white.  Together
+# they land the canopy at 118/203/222.  The relation is pinned in
+# ``tests/test_advrender_acceptance.py`` by the case
+# ``test_the_default_rig_pictures_the_body_no_darker_than_the_same_body_unlit``, which
+# measures the body against the same body drawn unlit and fails for the trio replaced here.
 ARP_PARAMS = (
     _b("enable", GROUP_MASTER, "Enable Advanced Render Pipeline", False,
        "Draw the 3D Viewport from the experimental pipeline instead of the shipped "

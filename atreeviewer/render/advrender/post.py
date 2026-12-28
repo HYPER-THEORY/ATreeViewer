@@ -710,7 +710,7 @@ class PostStage:
         # for the attachment and the wrong reason to paint a sky: a frame built without the
         # field is a frame that is not asking about the background at all, and the ramp would
         # arrive in the middle of a measurement of the tone curve. ``ArpFrameContext`` declares
-        # the field and ``renderer._arp_frame_context`` fills it, so every real frame states
+        # the field and ``renderer._arp_context`` fills it, so every real frame states
         # its clear and only a stated opaque one buys the gradient.
         declared = getattr(ctx, "clear_color", None)
         clear = _clear_color(declared)
