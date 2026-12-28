@@ -91,9 +91,66 @@ AO_SLOTS: Tuple[str, ...] = ("dfao", "gtao", "contact")
 #: ``AoStage`` lane keys, i.e. the ``targets.ao_<key>_view`` attributes it publishes.
 AO_LANES: Tuple[str, ...] = ("gtao", "dfao", "contact")
 
+#: The counters that describe an accumulation, which only a pass that keeps a history of.
+#: ``post.py`` states them once for the chain, so on a row other than ``taa`` they read as a
+#: countdown that is not running: ``frames_to_convergence`` never reaches 0 while TAA is off
+#: because nothing advances ``history_frames``, and a spatial pass that was final on its first
+#: frame is indistinguishable from a temporal one that has not settled.
+TEMPORAL_COUNTERS: Tuple[str, ...] = ("history_frames", "history_clears",
+                                      "frames_to_convergence")
+
+#: Which names of a shared stage's flat report each slot answers for, by the name the landed
+#: module publishes them under. One object runs several passes in one call and publishes one
+#: dict, so without this a slot quotes its siblings' numbers as its own: defect D9, where the
+#: ``smaa`` row carries ``taa_ms`` and the tone map's ``tone_ms`` and a caller cannot say which
+#: of them the anti-aliasing pass produced. A published name that appears nowhere here is
+#: nobody's pass's own claim and is counted as the chain's (``timing``, ``frames``,
+#: ``total_ms``, the ``boxes_*`` census), which is what those numbers are. Slots the landed
+#: modules rename simply lose the declaration and keep reporting the inner's dict as before.
+SLOT_COUNTERS: Dict[str, Tuple[str, ...]] = {
+    "composite": ("composite_ms",),
+    "taa": ("taa_ms",) + TEMPORAL_COUNTERS,
+    "smaa": ("smaa_edge_ms", "smaa_weights_ms"),
+    "tonemap": ("tone_ms",),
+    "gtao": ("gtao_ms",),
+    "dfao": ("dfao_ms", "dfao_rebuilds", "dfao_frames", "dfao_builds",
+             "dfao_build_skips"),
+    "contact": ("contact_ms",),
+}
+
+#: The keys the shim adds to a report itself. They are bookkeeping, not counters, and a
+#: reader that found ``shared`` listed among the numbers a pass owns would be told the
+#: assembly was a render stage.
+REPORT_KEYS: Tuple[str, ...] = ("shared", "own")
+
+#: The name a shared stage publishes its own processed-frame count under. It is the group's
+#: clock, not any slot's, and it is what a slot measures "the chain took a frame while I was
+#: in the route" against -- see :meth:`SharedStage.slot_stats`.
+CHAIN_CLOCK = "frames"
+
 
 class ArpStagesError(RuntimeError):
     """The assembly was asked for something it cannot answer. Single line ASCII."""
+
+
+class _ChainLedger:
+    """What one shared group knows about the frame its leader drove.
+
+    Four registrations, one object, and only the leader touches it, so the question "did the
+    chain actually take a frame this time" can be answered only by the leader and must be
+    answered once per frame rather than once per shim. The read is safe because frame order
+    puts the leader first: a slot that does not lead is, by the definition of
+    ``SharedStage.leads``, a later member of the group than the one that does.
+
+    ``clock`` is the inner's own frame count and ``moved`` whether this frame advanced it;
+    ``None`` on either is the honest answer of a stage that makes no such claim.
+    """
+
+    __slots__ = ("clock", "moved")
+
+    def __init__(self) -> None:
+        self.clock = None
+        self.moved = None
 
 
 class _Group:
@@ -339,7 +396,8 @@ class SharedStage:
 
     def __init__(self, slot: str, inner: Any, group: Sequence[str],
                  before: Optional[Callable[[Any, Any, Any], None]] = None,
-                 after: Optional[Callable[[Any, Any, Any], None]] = None) -> None:
+                 after: Optional[Callable[[Any, Any, Any], None]] = None,
+                 ledger: Optional[_ChainLedger] = None) -> None:
         self.slot = str(slot)
         self.inner = inner
         self.group: Tuple[str, ...] = tuple(group)
@@ -348,6 +406,14 @@ class SharedStage:
         self.primary = bool(self.group) and self.group[0] == self.slot
         self._before = before
         self._after = after
+        #: The group's frame ledger. One per shared group, so a slot reports the frame the
+        #: chain actually took rather than its own memory of the last time it was spoken to.
+        self._ledger = ledger if ledger is not None else _ChainLedger()
+        #: The inner's frame count at this slot's last turn, whether that turn took a frame,
+        #: and whether the slot has ever had a turn. Only :meth:`_note_turn` writes them.
+        self._chain_frames: Optional[int] = None
+        self._chain_moved: Optional[bool] = None
+        self._asked = False
 
     def __repr__(self) -> str:
         return "<SharedStage %s of %s for %s>" % (
@@ -369,24 +435,172 @@ class SharedStage:
 
     def encode(self, encoder: Any, ctx: Any, targets: Any) -> None:
         if not self.leads(ctx):
+            # Reached only by a slot that IS in this frame's route: the pipeline skips the
+            # call entirely for a switched-off slot, so the absence of a turn is itself the
+            # fact ``slot_stats`` reports as ``"skipped"``. The group's ledger already holds
+            # this frame's verdict, which the leader wrote before any sibling was asked.
+            self._note_turn()
             return
         if self._before is not None:
             self._before(ctx, targets, self.inner)
+        before = self._clock()
+        self._ledger.moved = None
         self.inner.encode(encoder, ctx, targets)
+        after = self._clock()
+        self._ledger.clock = after
+        self._ledger.moved = None if after is None else bool(after != before)
         if self._after is not None:
             self._after(ctx, targets, self.inner)
+        self._note_turn()
+
+    def _note_turn(self) -> None:
+        """Copy this frame's ledger into the account :meth:`slot_stats` publishes."""
+        self._asked = True
+        self._chain_frames = self._ledger.clock
+        self._chain_moved = self._ledger.moved
+
+    def _clock(self) -> Optional[int]:
+        """How many frames the shared object says it has processed, or ``None``.
+
+        Read out of the inner's own report rather than off a private attribute, because the
+        assembly's rule is that it asks a stage through the doors SPEC 6.2 names. A reporting
+        fault costs the claim and nothing else: an account without a clock says so rather
+        than guessing, and no encode path changes.
+        """
+        door = getattr(self.inner, "stats", None)
+        if not callable(door):
+            return None
+        try:
+            report = door()
+        except Exception:  # noqa: BLE001 - a stage that cannot count simply does not claim
+            return None
+        if not isinstance(report, dict):
+            return None
+        try:
+            return int(report.get(CHAIN_CLOCK))
+        except (TypeError, ValueError):
+            return None
 
     def notes(self) -> List[str]:
         return list(getattr(self.inner, "notes", lambda: [])() or ())
 
     def stats(self) -> Dict[str, Any]:
+        """The inner's report, plus this slot's account of it with no frame to quote.
+
+        Same fields as :meth:`slot_stats`; only the two the pipeline owns are absent, and
+        ``own["state"]`` then answers the narrower question the shim can still answer for
+        itself. The shape is additive on purpose: the reply keys of a shipped frame are frozen
+        (CONTRACT 10.90) and a reader that asks for ``stages[smaa]["frames"]`` today must go
+        on getting it.
+        """
+        return self.slot_stats(None)
+
+    def slot_stats(self, frame: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """The inner's report plus ``own``: the counters this slot, and only it, answers for.
+
+        ``frame`` is the pipeline's row for this slot -- it needs ``in_route`` and
+        ``last_reason`` -- and ``None`` for a caller that holds no frame. The inner runs the
+        composite multiply, the temporal *or* the spatial pass and the tone map in one call and
+        publishes one dict, so every number this returns is the *group's* until ``own`` says
+        otherwise. Before ``own``, a reader of the ``smaa`` row of a TAA-off frame found
+        ``frames_to_convergence: 8`` beside ``history_frames: 0`` and no way to say whether the
+        anti-aliasing pass ran at all, was skipped because the temporal sibling owns the pass,
+        or ran and drew nothing -- the three answers a switch that did nothing has to choose
+        between (SPEC 5.4, and the rule 10.90 exists to protect).
+
+        ``own`` carries, and ``state`` is the first three fields read together:
+
+        ``keys`` / ``values``
+            this slot's declared counters (:data:`SLOT_COUNTERS`) and the ones the inner
+            actually published, with their values. This is the slot's own accounting.
+        ``foreign_keys``
+            names on this row that belong to a sibling slot of the group -- ``taa_ms`` on
+            ``smaa``, ``tone_ms`` on ``composite``. They stay on the row because a key cannot
+            be dropped, and they are now named as not this slot's.
+        ``chain_keys``
+            names that belong to no slot: the chain's own claims, ``timing``, ``frames``,
+            ``total_ms``, the ``boxes_*`` census.
+        ``temporal``
+            whether the history counters describe this slot. ``False`` is the sentence
+            "the countdown on my row is not mine, and it is not running for me".
+        ``state``
+            ``"ran"``: in this frame's route, the chain took the frame, and this slot
+            published counters of its own.
+            ``"skipped"``: the switch sent the slot out of the route; ``route_reason`` is the
+            pipeline's own words for it, verbatim -- for ``smaa`` that is "off: taa owns the
+            temporal pass".
+            ``"idle"``: in the route, but the shared object took no frame while this slot was
+            asked, or took one and this slot published nothing in it -- a stage that latched
+            itself down, or a chain that aborted before this slot's step. The counters on the
+            row are an older frame's, which is the reading the row used to make impossible.
+            ``"never"``: nothing has asked this slot since the assembly was built.
+        ``chain_frames``
+            the inner's frame count at this slot's last turn, so the claim is checkable
+            against ``frames`` rather than taken on faith.
+        ``route_reason``
+            the pipeline's ``last_reason`` for this slot, forwarded unchanged.
+
+        A slot with no declaration in :data:`SLOT_COUNTERS` reports empty ``keys``/``values``,
+        which is the honest answer and costs the row nothing it had before.
+        """
         try:
             out = dict(getattr(self.inner, "stats", lambda: {})() or {})
         except Exception as exc:  # noqa: BLE001
             out = {"error": _one_line(exc)}
         out["shared"] = {"slot": self.slot, "group": list(self.group),
                          "inner": self.label, "primary": bool(self.primary)}
+        out["own"] = self._account(out if "error" not in out else {}, frame)
         return out
+
+    def _account(self, report: Dict[str, Any],
+                 frame: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """``own`` for one slot: what it published, what it does not own, and its state."""
+        owned = SLOT_COUNTERS.get(self.slot, ())
+        present = [name for name in owned if name in report]
+        foreign: List[str] = []
+        chain: List[str] = []
+        for name in report:
+            if name in owned or name in REPORT_KEYS:
+                continue
+            if any(name in SLOT_COUNTERS.get(other, ()) for other in self.group):
+                foreign.append(name)
+            else:
+                chain.append(name)
+        in_route = None
+        reason = ""
+        if isinstance(frame, dict):
+            raw = frame.get("in_route")
+            in_route = bool(raw) if raw is not None else None
+            # Quoted only while the slot is out of the route, because ``last_reason`` is a
+            # lane's last *stated* reason and is never cleared on the way back in: a slot that
+            # ran would otherwise read "off: taa owns the temporal pass" as its own excuse for
+            # running. An in-route slot has nothing to explain, and says so with "".
+            reason = ""
+            if in_route is False:
+                reason = str(frame.get("last_reason", "") or "")
+                if reason:
+                    reason = _one_line(reason)
+        if in_route is False:
+            state = "skipped"
+        elif not self._asked:
+            state = "never"
+        elif self._chain_moved is None:
+            state = "ran" if present else "idle"
+        elif self._chain_moved and present:
+            state = "ran"
+        else:
+            state = "idle"
+        return {
+            "slot": self.slot,
+            "state": state,
+            "keys": list(owned),
+            "values": dict((name, report[name]) for name in present),
+            "foreign_keys": foreign,
+            "chain_keys": chain,
+            "temporal": bool(set(owned) & set(TEMPORAL_COUNTERS)),
+            "chain_frames": self._chain_frames,
+            "route_reason": reason,
+        }
 
     def reset(self, reason: str) -> None:
         if self.primary:
@@ -558,9 +772,12 @@ def build_stages(device: Any, adapter: Any = None,
             table[group.slots[0]] = StagePair(group.slots[0], built)
         elif group.kind == "shared":
             before, after = _handoffs(group)
+            # One ledger for the whole group: the four registrations are four views of one
+            # object, and the frame's verdict on what that object did is not four answers.
+            ledger = _ChainLedger()
             for slot in group.slots:
                 table[slot] = SharedStage(slot, built[0][1], group.slots,
-                                          before=before, after=after)
+                                          before=before, after=after, ledger=ledger)
         else:
             table[group.slots[0]] = built[0][1]
     return table

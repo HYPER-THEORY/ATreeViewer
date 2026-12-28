@@ -206,6 +206,25 @@ class _PartialStage:
                 setattr(self, name, lambda *a, **k: None)
 
 
+class _RowTakingStage(StubStage):
+    """A stub with the extra door ``stages.SharedStage`` has: ``stats`` plus the frame's row.
+
+    Only the pipeline knows that a slot was left out of the route, so a stage covering several
+    slots learns it from the row this class records. ``seen_rows`` is the proof of the handoff.
+    """
+
+    def __init__(self, name, log, **over) -> None:
+        StubStage.__init__(self, name, log, **over)
+        self.seen_rows = []
+
+    def slot_stats(self, row):
+        self.stats_calls += 1
+        self.seen_rows.append(row)
+        out = dict(self.stats_given)
+        out["row"] = row
+        return out
+
+
 class RecordingEncoder:
     """A stand-in for ``device.create_command_encoder()``, recording pass labels."""
 
@@ -1336,6 +1355,47 @@ class ArpReportTest(unittest.TestCase):
         self.assertIn("RuntimeError", data["stages"]["dfao"]["error"])
         self.assertTrue(data["enabled"])
         self.assertEqual({"passes": 1}, data["stages"]["gtao"])
+
+    def test_the_route_row_reaches_a_stage_that_asks_for_it(self):
+        """The keying of one object's report under four slots is the pipeline's job.
+
+        ``stage_stats`` and the frame report are the two readers, and both hand the stage the
+        slot's own row, so a shared stage can separate the counters its passes produced from
+        the ones a sibling shares its dict with. An ``encodes``-counting row is the pipeline's
+        existing claim, quoted rather than reinvented.
+        """
+        stage = _RowTakingStage("smaa", [])
+        pipe, _stages, _log = build(stages={"smaa": stage})
+        draw(pipe)
+        off = pipe.arp_stats()["stages"]["smaa"]["row"]
+        self.assertFalse(off["in_route"], off)
+        self.assertIn("taa", off["last_reason"], off)
+        state = make_state()
+        state["taa.enable"] = False
+        draw(pipe, state=state)
+        on = pipe.arp_stats()["stages"]["smaa"]["row"]
+        self.assertTrue(on["in_route"], on)
+        # ``last_reason`` is a lane's last STATED reason and survives the way back into the
+        # route; the row hands it over unchanged and ``stages.SlotAccount`` decides what to do
+        # with it, which is the division these two files keep.
+        self.assertIn("taa", on["last_reason"], on)
+        self.assertEqual(on, pipe.stage_stats()["smaa"]["row"],
+                         "an explicit read and the frame report answered differently")
+        # Every read of a frame is handed that frame's row, and nothing else: the frame report
+        # ``render`` returns, the explicit ``arp_stats`` and ``stage_stats`` reads all agree.
+        self.assertIn(off, stage.seen_rows, stage.seen_rows)
+        self.assertEqual(on, stage.seen_rows[-1], stage.seen_rows)
+        self.assertEqual([off, off, on, on, on], stage.seen_rows, stage.seen_rows)
+
+    def test_a_stage_without_the_door_is_called_exactly_as_before(self):
+        """A plain stage keeps its own ``stats`` and is not handed a row it cannot read."""
+        log, stages = all_stages()
+        pipe = make_pipeline(stages)
+        draw(pipe)
+        data = pipe.arp_stats()
+        self.assertEqual({"passes": 1}, data["stages"]["gtao"], data["stages"]["gtao"])
+        self.assertEqual(data["stages"], pipe.stage_stats(),
+                         "the two readers disagree about an unshared stage")
 
     def test_a_missing_stage_is_reported_once_and_the_frame_still_runs(self):
         log, stages = all_stages()

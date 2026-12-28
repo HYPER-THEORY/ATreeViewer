@@ -616,6 +616,285 @@ class NoteAndStatsTest(_AssembleCase):
                          ["arp post skipped: no hdr view"])
 
 
+# -- one object, four accounts ------------------------------------------
+
+#: The convergence target the stand-in counts against, as ``post.py`` holds its own.
+TARGET = 32
+
+
+class _ChainStage:
+    """A post-group stand-in shaped like ``post.py``: one object, four slots, one flat report.
+
+    It keeps the landed counter names and the landed branch -- the temporal pass *or* the
+    spatial pass, never both, off ``ctx.state["taa.enable"]`` -- and it keeps them the way the
+    landed module does: a timing once written stays in the report, because nothing in
+    ``post.py`` clears ``_timings``. That persistence is half of defect D9, and a stand-in that
+    answered only the passes of this frame would hide it.
+    """
+
+    LABEL = "arp-post"
+    #: ``latched`` reproduces ``PostStage._dead``: asked for a frame, takes none. ``aborted``
+    #: reproduces the chain raising before step 2, so the frame is counted and the spatial
+    #: counters never appear.
+    mode = ""
+
+    def __init__(self, device=None, **_extra):
+        self.frames = 0
+        self.history = 0
+        self.clears = 0
+        self.timings = {}
+        self.encodes = 0
+        self.notes_list = []
+
+    def ensure(self, ctx) -> None:
+        pass
+
+    def encode(self, encoder, ctx, targets) -> None:
+        self.encodes += 1
+        if self.mode == "latched":
+            return
+        self.frames += 1
+        self.timings["composite_ms"] = 0.011
+        if bool((getattr(ctx, "state", None) or {}).get("taa.enable", True)):
+            self.timings["taa_ms"] = 0.022
+            self.history = min(self.history + 1, TARGET)
+        elif self.mode != "aborted":
+            self.timings["smaa_edge_ms"] = 0.033
+            self.timings["smaa_weights_ms"] = 0.044
+        self.timings["tone_ms"] = 0.055
+
+    def notes(self):
+        return list(self.notes_list)
+
+    def stats(self):
+        out = {"timing": "cpu", "frames": self.frames, "total_ms": 0.301,
+               "history_frames": self.history, "history_clears": self.clears,
+               "frames_to_convergence": max(0, TARGET - self.history)}
+        out.update(self.timings)
+        return out
+
+    def reset(self, reason) -> None:
+        self.clears += 1
+
+    def dispose(self) -> None:
+        pass
+
+
+#: The frame's route for each arm, as ``AdvRenderPipeline.plan`` decides it: TAA on leaves
+#: ``smaa`` out, TAA off leaves ``taa`` out, and the tone map is in either way.
+_TAA_ROUTE = ["composite", "taa", "tonemap"]
+_SMAA_ROUTE = ["composite", "smaa", "tonemap"]
+_SMAA_OFF = {"in_route": False, "last_reason": "off: taa owns the temporal pass"}
+_SMAA_ON = {"in_route": True, "last_reason": ""}
+_TAA_ON = {"in_route": True, "last_reason": ""}
+
+
+class SlotAccountTest(_AssembleCase):
+    """What one slot may say about numbers four slots share an object for.
+
+    The assembly registers the same ``PostStage`` under ``composite``, ``taa``, ``smaa`` and
+    ``tonemap``, and the object publishes one dict for the whole chain, so a row keyed by slot
+    quotes counters it did not produce unless the report separates them. These cases drive the
+    three readings a caller of the ``smaa`` row has to be able to tell apart, and then check the
+    separation itself.
+    """
+
+    def _table(self, mode=""):
+        cls = type(str("_Chain%s" % (mode or "Live")), (_ChainStage,), {"mode": mode})
+        return self.build(post=types.SimpleNamespace(PostStage=cls))
+
+    def test_the_ran_slot_reports_its_own_passes_for_this_frame(self):
+        table = self._table()
+        frame = _Frame()
+        frame.state = {"taa.enable": False}
+        self.assertEqual(frame.run(table, _SMAA_ROUTE), _SMAA_ROUTE)
+        own = table["smaa"].slot_stats(_SMAA_ON)["own"]
+        self.assertEqual("ran", own["state"], own)
+        self.assertEqual(sorted(["smaa_edge_ms", "smaa_weights_ms"]),
+                         sorted(own["values"]), own)
+        self.assertEqual(1, own["chain_frames"], own)
+
+    def test_the_skipped_slot_says_which_sibling_took_the_pass(self):
+        table = self._table()
+        first = _Frame()
+        first.state = {"taa.enable": False}
+        first.run(table, _SMAA_ROUTE)
+        second = _Frame()
+        second.state = {"taa.enable": True}
+        self.assertEqual(second.run(table, _TAA_ROUTE), _TAA_ROUTE)
+        stats = table["smaa"].slot_stats(_SMAA_OFF)
+        self.assertEqual("skipped", stats["own"]["state"], stats["own"])
+        self.assertEqual("off: taa owns the temporal pass",
+                         stats["own"]["route_reason"], stats["own"])
+        # The frame that skipped smaa still moved the chain, and the row must not read that
+        # movement as this slot's own: the counters are one frame older than the report.
+        self.assertEqual(1, stats["own"]["chain_frames"], stats["own"])
+        self.assertEqual(2, stats["frames"], stats)
+
+    def test_the_idle_slot_is_in_the_route_and_took_no_frame(self):
+        """A stage that latched itself down keeps a rising ``frames`` from reading as work."""
+        table = self._table("latched")
+        frame = _Frame()
+        frame.state = {"taa.enable": False}
+        frame.run(table, _SMAA_ROUTE)
+        stats = table["smaa"].slot_stats(_SMAA_ON)
+        self.assertEqual("idle", stats["own"]["state"], stats["own"])
+        self.assertEqual({}, stats["own"]["values"], stats["own"])
+        self.assertEqual(0, stats["own"]["chain_frames"], stats["own"])
+
+    def test_the_idle_slot_covers_a_chain_that_never_reached_its_step(self):
+        """The other nothing: the frame was taken, and it aborted before the spatial pass."""
+        table = self._table("aborted")
+        frame = _Frame()
+        frame.state = {"taa.enable": False}
+        frame.run(table, _SMAA_ROUTE)
+        own = table["smaa"].slot_stats(_SMAA_ON)["own"]
+        self.assertEqual("idle", own["state"], own)
+        self.assertEqual(1, own["chain_frames"], own)
+
+    def test_the_three_readings_are_never_alike(self):
+        ran = self._table()
+        ran_frame = _Frame()
+        ran_frame.state = {"taa.enable": False}
+        ran_frame.run(ran, _SMAA_ROUTE)
+        skipped = self._table()
+        asked = _Frame()
+        asked.state = {"taa.enable": False}
+        asked.run(skipped, _SMAA_ROUTE)
+        off = _Frame()
+        off.state = {"taa.enable": True}
+        off.run(skipped, _TAA_ROUTE)
+        idle = self._table("latched")
+        idle_frame = _Frame()
+        idle_frame.state = {"taa.enable": False}
+        idle_frame.run(idle, _SMAA_ROUTE)
+        states = [ran["smaa"].slot_stats(_SMAA_ON)["own"]["state"],
+                  skipped["smaa"].slot_stats(_SMAA_OFF)["own"]["state"],
+                  idle["smaa"].slot_stats(_SMAA_ON)["own"]["state"]]
+        self.assertEqual(["ran", "skipped", "idle"], states, states)
+        self.assertEqual(3, len(set(states)), states)
+
+    def test_a_slot_does_not_own_a_sibling_counter(self):
+        table = self._table()
+        frame = _Frame()
+        frame.state = {"taa.enable": False}
+        frame.run(table, _SMAA_ROUTE)
+        frame.state = {"taa.enable": True}
+        frame.run(table, _TAA_ROUTE)
+        for slot, row in (("smaa", _SMAA_ON), ("tonemap", _TAA_ON),
+                          ("composite", _TAA_ON)):
+            stats = table[slot].slot_stats(row)
+            own = stats["own"]
+            declared = set(stages_module.SLOT_COUNTERS[slot])
+            self.assertTrue(declared, slot)
+            self.assertFalse(set(own["values"]) - declared,
+                             "%s reported a counter it does not own: %s" % (slot, own))
+            for name in own["foreign_keys"]:
+                self.assertIn(name, stats, "%s named %s foreign and dropped it" % (slot, name))
+                self.assertNotIn(name, declared, "%s owns %s" % (slot, name))
+            self.assertNotIn("history_frames", own["values"], own)
+            self.assertNotIn("taa_ms", own["values"], own)
+            self.assertFalse(own["temporal"], own)
+            if slot != "composite":
+                self.assertIn("composite_ms", own["foreign_keys"], own)
+
+    def test_only_the_temporal_slot_answers_for_the_history_counters(self):
+        table = self._table()
+        frame = _Frame()
+        frame.state = {"taa.enable": True}
+        frame.run(table, _TAA_ROUTE)
+        taa = table["taa"].slot_stats(_TAA_ON)
+        self.assertTrue(taa["own"]["temporal"], taa["own"])
+        self.assertEqual(1, taa["own"]["values"]["history_frames"], taa["own"])
+        self.assertEqual(TARGET - 1,
+                         taa["own"]["values"]["frames_to_convergence"], taa["own"])
+        for slot in ("composite", "tonemap"):
+            own = table[slot].slot_stats(_TAA_ON)["own"]
+            self.assertFalse(own["temporal"], own)
+            self.assertNotIn("frames_to_convergence", own["values"], own)
+            self.assertIn("frames_to_convergence", own["foreign_keys"], own)
+
+    def test_a_slot_that_came_back_into_the_route_quotes_no_old_excuse(self):
+        """``last_reason`` outlives the skip, so an in-route slot must not inherit it.
+
+        The pipeline clears nothing on the way back in, and the shipped ``smaa`` row is the one
+        a caller reads after toggling TAA: a reason that names a pass which just ran is worse
+        than no reason.
+        """
+        table = self._table()
+        off = _Frame()
+        off.state = {"taa.enable": True}
+        off.run(table, _TAA_ROUTE)
+        self.assertEqual("skipped", table["smaa"].slot_stats(_SMAA_OFF)["own"]["state"])
+        on = _Frame()
+        on.state = {"taa.enable": False}
+        on.run(table, _SMAA_ROUTE)
+        own = table["smaa"].slot_stats(_SMAA_ON)["own"]
+        self.assertEqual("ran", own["state"], own)
+        self.assertEqual("", own["route_reason"], own)
+        stale = table["smaa"].slot_stats({"in_route": True,
+                                         "last_reason": "off: taa owns the temporal pass"})
+        self.assertEqual("", stale["own"]["route_reason"], stale["own"])
+
+    def test_the_account_adds_names_and_drops_none(self):
+        """The reply keys of a shipped frame are frozen, so nothing here may go missing."""
+        table = self._table()
+        frame = _Frame()
+        frame.state = {"taa.enable": False}
+        frame.run(table, _SMAA_ROUTE)
+        inner = table["smaa"].inner.stats()
+        for slot in ("composite", "taa", "smaa", "tonemap"):
+            stats = table[slot].slot_stats(_SMAA_ON)
+            self.assertEqual(sorted(list(inner) + ["shared", "own"]),
+                             sorted(stats), slot)
+            self.assertEqual(inner["frames"], stats["frames"], slot)
+            self.assertEqual(["composite", "taa", "smaa", "tonemap"],
+                             stats["shared"]["group"], slot)
+
+    def test_the_chain_names_belong_to_nobody_in_particular(self):
+        table = self._table()
+        frame = _Frame()
+        frame.state = {"taa.enable": False}
+        frame.run(table, _SMAA_ROUTE)
+        own = table["smaa"].slot_stats(_SMAA_ON)["own"]
+        for name in ("timing", "frames", "total_ms"):
+            self.assertIn(name, own["chain_keys"], own)
+        self.assertEqual(["smaa_edge_ms", "smaa_weights_ms"], own["keys"], own)
+
+    def test_the_plain_stats_read_reports_the_account_it_can_afford(self):
+        """A caller with no frame gets the shim's own facts and no invented route."""
+        table = self._table()
+        fresh = table["smaa"].stats()
+        self.assertEqual("never", fresh["own"]["state"], fresh["own"])
+        self.assertEqual("", fresh["own"]["route_reason"], fresh["own"])
+        self.assertIsNone(fresh["own"]["chain_frames"], fresh["own"])
+        frame = _Frame()
+        frame.state = {"taa.enable": False}
+        frame.run(table, _SMAA_ROUTE)
+        self.assertEqual("ran", table["smaa"].stats()["own"]["state"],
+                         table["smaa"].stats()["own"])
+
+    def test_the_ao_lanes_are_separated_on_the_same_rule(self):
+        """The AO group is the other shared table, so it gets the same accounting."""
+        table = self.build(**_landed_modules())
+        frame = _Frame()
+        frame.run(table, ["dfao", "gtao", "contact"])
+        for slot, owned in (("gtao", ("gtao_ms",)), ("contact", ("contact_ms",)),
+                            ("dfao", ("dfao_ms", "dfao_rebuilds", "dfao_frames",
+                                      "dfao_builds", "dfao_build_skips"))):
+            own = table[slot].slot_stats({"in_route": True, "last_reason": ""})["own"]
+            self.assertEqual(list(owned), own["keys"], own)
+            self.assertFalse(own["temporal"], own)
+        gtao = table["gtao"].slot_stats({"in_route": True, "last_reason": ""})["own"]
+        # The landed ``AoStage`` publishes one flat dict whose lane names are the only claim
+        # a lane has; a stand-in that names none of them gets an empty account rather than a
+        # borrowed one, and nothing the shim adds is ever counted as a counter.
+        self.assertEqual({}, gtao["values"], gtao)
+        self.assertEqual([], gtao["foreign_keys"], gtao)
+        self.assertIn("stage", gtao["chain_keys"], gtao)
+        self.assertNotIn("shared", gtao["chain_keys"], gtao)
+
+
 # -- what is missing or broken ------------------------------------------
 
 class AbsentModuleTest(_AssembleCase):
