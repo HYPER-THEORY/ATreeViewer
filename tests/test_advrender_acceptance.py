@@ -416,10 +416,12 @@ class TestArpFrame(unittest.TestCase):
         application can reach -- and the table's ``enable`` is what
         ``arp_ground.wgsl`` tests before it draws the plane.
 
-        A fresh renderer per arm is not tidiness, it is the law: any
-        ``set_arp_params`` call bumps the scene revision, and ``_sync_state`` treats a
-        new revision as a reason to drop the accumulation, so arms driven from one
-        kept renderer would measure a partially refilled history.
+        A fresh renderer per arm is not tidiness, it is the law: a table the kept renderer has
+        never been handed moves the scene revision and the ARP parameter key, and ``_sync_state``
+        treats either as a reason to drop the accumulation, so arms driven from one
+        kept renderer would measure a partially refilled history. Replaying a table it
+        already holds is deliberately free of that -- ``set_arp_params`` returns on an equal
+        state -- which is what lets a still viewport converge at all.
         ``test_the_same_state_requested_twice_returns_the_same_bytes`` is what makes
         the fresh-session form meaningful.
         """
@@ -438,6 +440,23 @@ class TestArpFrame(unittest.TestCase):
         if not background:
             renderer.set_background_enabled(False)
         return renderer, offscreen.render_to_array(renderer)
+
+    @staticmethod
+    def _replay_frame_push(renderer):
+        """The state ``Controller._push_to_renderer`` hands over on every frame, unchanged.
+
+        Read back off the renderer itself rather than hardcoded, so this is the replay a
+        running session performs and not a copy of the menu defaults. Every one of these
+        setters routes through ``_write_frame``, which is where the scene revision used to
+        move once per call.
+        """
+        camera = renderer._camera
+        renderer.set_camera(camera["view"], camera["proj"], camera["eye"])
+        renderer.set_channel(renderer.channel)
+        renderer.set_vertex_color_mode(renderer.vertex_color_mode())
+        renderer.set_selection_highlight(renderer.selection_highlight_enabled())
+        renderer.set_mip(renderer._mip)
+        renderer.set_alpha_clip(renderer._alpha_clip)
 
     def multi_range_renderer(self):
         """A renderer holding a body that carries more than one material range.
@@ -1305,6 +1324,101 @@ class TestArpFrame(unittest.TestCase):
         self.assertGreater(int(self.painted(pixels).sum()), 1000,
                            "the resized frame painted %d texels"
                            % int(self.painted(pixels).sum()))
+
+    def test_replaying_the_frame_push_unchanged_accumulates_instead_of_restarting(self):
+        """A still viewport has to converge, so a replayed state has to move no revision.
+
+        ``Controller._push_to_renderer`` hands the renderer its whole menu state on every
+        frame: the camera it already has, the channel already selected, the colour mode, the
+        highlight switch, the mip and the clip. While ``_write_frame`` bumped
+        ``_scene_revision`` per call, that replay read to the ARP pipeline as the scene
+        moving -- ``_sync_state`` counted a ``"scene revision"`` reset, the post chain dropped
+        its TAA history pair, the Hi-Z pyramid went and the shadow map was repainted, every
+        single frame. Measured on the real tier D asset before the guard: twelve still renders
+        at a fixed camera moved the revision 9 -> 57, counted ``{'scene revision': 12}``, and
+        left between 3 912 and 5 953 texels of a 640x360 picture still moving per frame.
+
+        What this case pins is the opposite shape on a live pipeline: the revision frozen, no
+        ``"scene revision"`` reason, the target pool clearing no history, and the accumulation
+        climbing by one sample a frame until it reaches the convergence target. The state that
+        ``test_a_camera_move_clears_the_history_and_the_picture_comes_back`` checks is the same
+        counter moving for a frame that really did change.
+        """
+        renderer = self.new_renderer()
+        state = arp_params.defaults()
+        state["enable"] = True
+        renderer.set_arp_params(state)
+        renderer.set_arp_enabled(True)
+        renderer.render()
+        first = renderer.stats()["arp"]["pipeline"]
+        self.assertEqual(1, first["history_frames"],
+                         "the first ARP frame did not count itself as one sample: %s" % first)
+        revision = renderer.stats()["gates"]["scene_revision"]
+        clears = renderer._arp.target_pool.stats()["history_clears"]
+        marks = [first["history_frames"]]
+        steps = max(1, arp_pipeline.ARP_CONVERGENCE_FRAMES - 1)
+        for _ in range(steps):
+            self._replay_frame_push(renderer)
+            renderer.render()
+            marks.append(renderer.stats()["arp"]["pipeline"]["history_frames"])
+        settled = renderer.stats()["arp"]["pipeline"]
+        self.assertEqual(revision, renderer.stats()["gates"]["scene_revision"],
+                         "a frame push that changed no state moved the scene revision %d -> %d"
+                         % (revision, renderer.stats()["gates"]["scene_revision"]))
+        self.assertNotIn("scene revision", settled["resets"],
+                         "a still viewport reset the accumulation: %s" % settled["resets"])
+        self.assertEqual(clears, renderer._arp.target_pool.stats()["history_clears"],
+                         "a still viewport cleared the TAA history pair")
+        self.assertTrue(all(b > a for a, b in zip(marks, marks[1:])),
+                        "the history did not gain one sample a frame: %s" % marks)
+        self.assertEqual(arp_pipeline.ARP_CONVERGENCE_FRAMES, settled["history_frames"],
+                         "a still viewport settled at %d of %d samples"
+                         % (settled["history_frames"], arp_pipeline.ARP_CONVERGENCE_FRAMES))
+        self.assertTrue(settled["history_valid"])
+        self.assertEqual(0, renderer.convergence_frames_needed(),
+                         "a settled frame still asks the viewport for convergence frames")
+
+    def test_a_camera_move_clears_the_history_and_the_picture_comes_back(self):
+        """The guard is a filter, not a mute: a frame that moved has to restart.
+
+        Three arms, each a change the GPU can see, each measured against one converged
+        renderer. A moved camera matrix (what an orbit, a pan and a zoom all are), a channel
+        the shading pass reads, and a draw list that changed shape. Each has to bill a
+        ``"scene revision"`` reset, drop the history below the target, ask the viewport for
+        the frames back -- and then converge again, which is the half that says the reset
+        cost nothing permanent.
+        """
+        for name, apply_change in (
+                ("camera", lambda r: r.set_camera(
+                    np.asarray(r._camera["view"], np.float32) * 0.9,
+                    r._camera["proj"], r._camera["eye"])),
+                ("channel", lambda r: r.set_channel("material_id")),
+                ("draw list", lambda r: r.set_items([])),
+        ):
+            renderer = self.new_renderer()
+            state = arp_params.defaults()
+            state["enable"] = True
+            renderer.set_arp_params(state)
+            renderer.set_arp_enabled(True)
+            offscreen.render_to_array(renderer)
+            before = renderer.stats()["arp"]["pipeline"]
+            self.assertEqual(arp_pipeline.ARP_CONVERGENCE_FRAMES, before["history_frames"])
+            apply_change(renderer)
+            renderer.render()
+            after = renderer.stats()["arp"]["pipeline"]
+            self.assertGreater(after["resets"].get("scene revision", 0),
+                               before["resets"].get("scene revision", 0),
+                               "%s: a real change reset nothing: %s" % (name, after["resets"]))
+            self.assertLess(after["history_frames"], arp_pipeline.ARP_CONVERGENCE_FRAMES,
+                            "%s: the history kept %d samples across a change"
+                            % (name, after["history_frames"]))
+            self.assertGreater(renderer.convergence_frames_needed(), 0,
+                               "%s: nothing asks the viewport to refill the history" % name)
+            pixels = offscreen.render_to_array(renderer)
+            back = renderer.stats()["arp"]["pipeline"]
+            self.assertEqual(arp_pipeline.ARP_CONVERGENCE_FRAMES, back["history_frames"],
+                             "%s: the picture never re-converged after the reset" % name)
+            self.assertEqual([HEIGHT, WIDTH, 4], list(pixels.shape))
 
     def test_disable_enable_dispose_leaves_no_arp_objects_and_survives_a_second_call(self):
         """SPEC 6.2's teardown duty, counted rather than trusted.

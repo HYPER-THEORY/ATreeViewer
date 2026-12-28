@@ -804,12 +804,20 @@ class ViewerRenderer:
             mip=self._mip,
             color_mode=self._color_mode,
         )
+        #: What the constructor's pack says the frame looks like, in the same form
+        #: ``_write_frame`` compares against. Seed it here so the first no-op setter
+        #: after construction is recognised as a no-op rather than a change.
+        self._frame_signature = self._frame_state_signature(self._frame_block)
         #: The frame uniform is only uploaded by ``_flush_frame``. Before the first
         #: rendered frame nothing touches the GPU, so a caller may set the channel,
         #: the color mode, the voxel backend and the debug layers the moment the
         #: renderer exists, before it has a camera, an item list or a target.
         self._frame_dirty = True
         self._frame_flushes = 0
+        #: How many times the frame uniform was repacked. ``_write_frame`` counts every
+        #: call; ``_scene_revision`` only moves when the pack changed the bytes, so the
+        #: pair separates "a setter ran" from "the scene moved".
+        self._frame_repacks = 0
         #: Scene revision counter, and the revision the frame now in the color
         #: target was drawn from. ``read_pixels`` keys its per frame memo on the
         #: second one (contract 10.32): the copy describes the drawn frame, so a
@@ -1526,6 +1534,24 @@ class ViewerRenderer:
         self._overlay_dirty = True
         self._write_frame()
 
+    def _frame_state_signature(self, block: np.ndarray) -> Tuple[bytes, str]:
+        """The pair of facts that say what the next frame would put on the target.
+
+        The packed uniform is the whole story for every setter that routes through
+        ``_write_frame``: ``pack_frame_uniform`` holds the view, projection and eye, the
+        channel code, the sRGB lane, the mip level, the two sided default, the alpha clip,
+        the vertex colour mode and the three ARP light lanes. Two calls that produce equal
+        bytes cannot make the GPU draw a different picture, whatever the Python state that
+        produced them looked like -- a float32 truncation is part of that claim, so
+        re-issuing an alpha clip that differs in the tenth decimal is a no-op for the
+        shader and is reported as one.
+
+        The format name rides along because it selects the attachment the frame is drawn
+        into and is not a lane of the block; ``set_sample_format`` is the only caller that
+        moves it, and it re-packs for the sRGB lane besides.
+        """
+        return (block.tobytes(), str(self._sample_format))
+
     def _write_frame(self) -> None:
         """Repack the frame uniform and record it as pending.
 
@@ -1538,15 +1564,21 @@ class ViewerRenderer:
         ``_flush_frame`` is what actually touches the queue, and ``_render`` calls
         it before encoding, so the uniform is always current when a frame reads it.
 
-        Every call also moves ``_scene_revision``, because this is the funnel every
-        pixel changing setter runs through. ``_render`` records the value it drew
-        with, and that recorded pair is what the ``read_pixels`` memo keys on, so a
-        setter never invalidates a copy that is still the truth about the target.
+        ``_scene_revision`` moves only when the repack changed the bytes the GPU would
+        read, and that is what the name means: the ARP pipeline treats a moved revision as
+        "the scene moved" and drops the TAA history, the Hi-Z pyramid and the shadow map for
+        it (``advrender/pipeline.py`` ``_sync_state``). Bumping it on every call made a
+        no-op ``set_channel`` -- the controller replays its menu state on each frame push --
+        a repeated camera packet and a re-issued colour mode each cost a full history
+        reset, so the picture could never accumulate. A setter whose state does reach the
+        block still moves it, and the setters that change what is drawn without touching the
+        block say so themselves: ``_build_draws``, ``set_materials``, ``set_two_sided``,
+        ``set_selection_highlight`` and ``set_arp_enabled``.
         """
         if self._disposed:
             return
-        self._scene_revision += 1
-        self._frame_block = pack_frame_uniform(
+        self._frame_repacks += 1
+        block = pack_frame_uniform(
             self._camera["view"],
             self._camera["proj"],
             self._camera["eye"],
@@ -1562,6 +1594,15 @@ class ViewerRenderer:
             # kwargs are the reserved lanes 36..47 the packer already defaulted.
             **self._arp_light_kwargs()
         )
+        self._frame_block = block
+        signature = self._frame_state_signature(block)
+        if signature != self._frame_signature:
+            self._frame_signature = signature
+            self._scene_revision += 1
+        # The upload is not gated on the revision. A no-op setter leaves the same bytes
+        # pending, which is what ``_flush_frame`` already tolerates, and keeping the write
+        # unconditional keeps ``frame_flushes`` and the deferred-state contract of contract
+        # 10 measured against one number rather than two.
         self._frame_dirty = True
         if self._frames:
             self._flush_frame()
@@ -2197,12 +2238,19 @@ class ViewerRenderer:
         and is dropped. One layer per pixel however thick the node is along the ray,
         which is what makes the washed region read even instead of brightening where the
         geometry stacks. The switch stores the normalized
-        bool and moves ``_scene_revision`` so the ``read_pixels`` memo cannot serve a
-        copy of a target drawn under the other setting; it never rebuilds the draw
-        records, because it changes only what the frame encodes. Returns the value
-        now in effect.
+        bool and moves ``_scene_revision`` when the value actually moves, so the
+        ``read_pixels`` memo cannot serve a copy of a target drawn under the other setting;
+        it never rebuilds the draw records, because it changes only what the frame encodes.
+        Re-issuing the value already in effect changes nothing the GPU would draw, so it
+        claims no revision: the controller replays this switch on every frame push, and a
+        bump per push would read to the ARP pipeline as the scene moving and drop its TAA
+        history, Hi-Z pyramid and shadow map on a still viewport. Returns the value now in
+        effect.
         """
-        self._selection_highlight_enabled = bool(enabled)
+        flag = bool(enabled)
+        if flag == bool(self._selection_highlight_enabled):
+            return self._selection_highlight_enabled
+        self._selection_highlight_enabled = flag
         self._scene_revision += 1
         return self._selection_highlight_enabled
 
@@ -2789,6 +2837,11 @@ class ViewerRenderer:
         else:
             self._arp_report = None
             self._reset_arp_history("arp was switched off")
+        # Stated rather than inherited from ``_write_frame``: the switch changes which
+        # encoder draws the frame without changing the frame uniform, so the repack below
+        # is a no-op and the guard in ``_write_frame`` correctly refuses to move the
+        # revision for it. The switch still owes one, per its own docstring.
+        self._scene_revision += 1
         self._write_frame()
 
     def arp_enabled(self) -> bool:
@@ -4214,6 +4267,7 @@ class ViewerRenderer:
                     "post_resolves": int(self._post_resolves),
                     "scene_revision": int(self._scene_revision),
                     "frame_scene_revision": int(self._frame_scene_revision),
+                    "frame_repacks": int(self._frame_repacks),
                 },
             }
         )
