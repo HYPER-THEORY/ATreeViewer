@@ -64,10 +64,15 @@ const ARP_MAX_STEPS: u32 = 48u;
 
 // group 0 of every ARP pass that transforms or unprojects geometry. 96 lanes.
 //
-// prev_view_proj is the matrix that actually produced the history, so it carries the
-// previous frame's jitter. A pass that wants the previous *unjittered* projection
-// rebuilds that offset from the same R1 rule which generated it; the previous frame index
-// is jitter.z - 1u, and the block has no spare lane to store a second matrix.
+// prev_view_proj is the matrix that put the history on screen, so cs_taa wants the
+// previous frame's UNJITTERED proj * view product, not the previous frame's view_proj
+// lane. It is this block's only reader in the whole pipeline and the history it
+// reprojects belongs to the post stage, so post.py keeps that matrix beside the history
+// and writes it into a private copy of this block for the TAA pass
+// (post.py:_taa_camera_bytes); the shared block carries only what the caller packed.
+// A caller that fills this lane with the reversed product turns the temporal pass into a
+// copy of the current frame and nothing downstream shows it; post.py records the
+// measurement that proved it.
 //
 // jitter.xy and jitter.z are the only lanes here that change from one frame to the next
 // with nothing else moved, so the host fills them only while a temporal pass is in the
@@ -82,7 +87,7 @@ struct ArpCamera {
     proj: mat4x4<f32>,            // 16..31  view -> clip
     view_proj: mat4x4<f32>,       // 32..47   the projected frame, jittered by taa.jitter
     inv_view_proj: mat4x4<f32>,   // 48..63   inverse of the jittered view_proj
-    prev_view_proj: mat4x4<f32>,  // 64..79   the previous frame's view_proj, jitter included
+    prev_view_proj: mat4x4<f32>,  // 64..79   previous unjittered proj * view; cs_taa reads post.py's copy
     eye: vec4<f32>,               // 80..83   xyz camera position, w scene radius
     screen: vec4<f32>,            // 84..87   width, height, 1/width, 1/height
     jitter: vec4<f32>,            // 88..91   jitter x, jitter y (texels), frame index, 0

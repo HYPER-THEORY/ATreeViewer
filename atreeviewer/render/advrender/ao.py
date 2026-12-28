@@ -26,10 +26,11 @@ the same story is in arp_ao.wgsl's header):
   ``ao_gtao_view``/``ao_dfao_view``/``ao_contact_view`` (best effort) and via
   the ``lane_views``/``lane_mask`` attributes below.
 * a box is what a draw reaches, not what it fills, so every row of the table also
-  carries a ``fill``: the fraction of its own volume the geometry spreads its surface
-  over. ``sources.py`` measures it off the triangles; a record without geometry
-  answers 1.0, a closed box. It travels in the unused pad lane of the row's low
-  corner, so the two vec4 slots per box and the whole ABI of the table are untouched.
+  carries a ``fill``: the geometry's surface area over its own box shell area, both
+  in the same local units so a uniform scale cancels. ``sources.py`` measures it off
+  the triangles; a record without geometry answers 1.0, a closed box. It travels in
+  the unused pad lane of the row's low corner, so the two vec4 slots per box and the
+  whole ABI of the table are untouched.
 * ``dfao_field`` is ``rgba8unorm`` in 3D instead of ``r8unorm``: wgpu here
   refuses to create an r8unorm texture with STORAGE_BINDING at all. Only the ``.r``
   lane is read, so the semantics are the pinned ones. A box's hull fill does not ride
