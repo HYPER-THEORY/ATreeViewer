@@ -129,6 +129,337 @@ class TestArpPostSource(unittest.TestCase):
                               "not the single place SPEC section 5.4 is applied" % signature)
 
 
+# ---------------------------------------------------------------------------
+# Extent bookkeeping: a fake device, no wgpu backend, always runs
+# ---------------------------------------------------------------------------
+
+
+def _post_stage_class():
+    """``PostStage``, imported on first use.
+
+    Lazy for the same reason ``_harness`` is: this module's default tier has to stay
+    importable on a machine with no render stack wired up, and the class below needs no
+    device -- only the class body and a recording stand-in for one.
+    """
+    from atreeviewer.render.advrender.post import PostStage
+
+    return PostStage
+
+
+#: The stand-in ``PostStage`` is handed instead of ``loader.module_for``, so no shader is
+#: compiled and no driver is asked for anything.
+def _no_module(_device, _name, _includes):
+    return object()
+
+
+class _FakeView(object):
+    """A texture view: its own identity and its texture's extent are all a stage can see."""
+
+    def __init__(self, texture, label):
+        self.texture = texture
+        self.label = label
+        self.size = texture.size
+
+    def __repr__(self):
+        return "<view %s %dx%d>" % (self.label, self.size[0], self.size[1])
+
+
+class _FakeTexture(object):
+    def __init__(self, size, label):
+        self.size = tuple(int(v) for v in size)
+        self.label = label
+        self.destroyed = False
+
+    def create_view(self, **kwargs):
+        return _FakeView(self, str(kwargs.get("label") or self.label))
+
+    def destroy(self):
+        self.destroyed = True
+
+
+class _FakeBuffer(object):
+    def __init__(self, size):
+        self.size = int(size)
+
+
+class _FakeGroup(object):
+    def __init__(self, label, resources):
+        self.label = label
+        self.resources = resources
+
+
+class _FakeQueue(object):
+    def write_buffer(self, buffer, offset, data):
+        pass
+
+    def write_texture(self, destination, data, data_layout, size):
+        pass
+
+
+class _ExtentDevice(object):
+    """Every resource ``PostStage`` asks for, with the extent it was asked at."""
+
+    def __init__(self):
+        self.queue = _FakeQueue()
+        self.groups = []
+
+    def create_texture(self, **kwargs):
+        return _FakeTexture(kwargs["size"], str(kwargs.get("label") or ""))
+
+    def create_buffer(self, **kwargs):
+        return _FakeBuffer(kwargs["size"])
+
+    def create_bind_group_layout(self, **kwargs):
+        return object()
+
+    def create_pipeline_layout(self, **kwargs):
+        return object()
+
+    def create_compute_pipeline(self, **kwargs):
+        return object()
+
+    def create_render_pipeline(self, **kwargs):
+        return object()
+
+    def create_bind_group(self, **kwargs):
+        group = _FakeGroup(str(kwargs.get("label") or ""),
+                           {int(entry["binding"]): entry["resource"]
+                            for entry in kwargs["entries"]})
+        self.groups.append(group)
+        return group
+
+
+class _FakePass(object):
+    def __init__(self, label, kind):
+        self.label = label
+        self.kind = kind
+        self.groups = []
+        self.dispatch = None
+        self.attachment = None
+        self.closed = False
+
+    def set_pipeline(self, pipeline):
+        self.pipeline = pipeline
+
+    def set_bind_group(self, index, group, *dynamic):
+        self.groups.append((int(index), group))
+
+    def dispatch_workgroups(self, x, y, z=1):
+        self.dispatch = (int(x), int(y), int(z))
+
+    def draw(self, vertices, instances=1, first_vertex=0, first_instance=0):
+        self.drawn = (int(vertices), int(instances))
+
+    def end(self):
+        self.closed = True
+
+
+class _ExtentEncoder(object):
+    def __init__(self):
+        self.passes = []
+
+    def begin_compute_pass(self, **kwargs):
+        record = _FakePass(str(kwargs.get("label") or ""), "compute")
+        self.passes.append(record)
+        return record
+
+    def begin_render_pass(self, **kwargs):
+        record = _FakePass(str(kwargs.get("label") or ""), "render")
+        attachments = kwargs.get("color_attachments") or [{}]
+        record.attachment = attachments[0].get("view")
+        self.passes.append(record)
+        return record
+
+
+def _holder(width, height):
+    """An ``ArpTargets`` stand-in: one full-size view per chain slot, at this extent."""
+
+    def view(name):
+        return _FakeTexture((width, height, 1), "arp_" + name).create_view(label=name)
+
+    return type("Holders", (), {
+        "width": width, "height": height, "color_format": "rgba8unorm",
+        "hdr_view": view("hdr"), "resolved_view": view("resolved"),
+        "depth_view": view("depth"), "visibility_view": view("visibility"),
+        "shadow_depth_view": view("shadow_depth"),
+        "shadow_moments_view": view("shadow_moments"),
+        "history_a_view": view("history_a"), "history_b_view": view("history_b"),
+        "color_view": view("color"),
+        "ao_gtao_view": None, "ao_dfao_view": None, "ao_contact_view": None,
+    })()
+
+
+def _context(width, height, holder):
+    """The lanes ``_encode_inner`` reads: a 96 lane camera, a 64 lane params block, switches."""
+    camera = np.zeros(96, np.float32)
+    camera[0:16] = np.eye(4, dtype=np.float32).reshape(-1)
+    camera[16:32] = np.eye(4, dtype=np.float32).reshape(-1)
+    camera[48:64] = np.eye(4, dtype=np.float32).reshape(-1)
+    camera[80:83] = (2.2, 1.6, -2.2)
+    camera[83] = 1.0
+    camera[84] = width
+    camera[85] = height
+    return type("Ctx", (), {
+        "camera": camera, "params": np.full(64, 0.5, np.float32),
+        "targets": holder, "draws": None, "state": {"enable": True, "taa.enable": True},
+        "scene_revision": 1, "camera_revision": 1, "frame_index": 0, "jitter": (0.0, 0.0),
+        "ao_lane_mask": 0, "clear_color": (0.0, 0.0, 0.0, 1.0), "srgb_target": 0,
+        "target_format": "rgba8unorm", "produced": (), "slot": "",
+    })()
+
+
+class TestArpPostExtent(unittest.TestCase):
+    """What extent the post chain actually binds, measured on the resources it is handed.
+
+    Why this file exists alongside the frame cases: ``arp_post.wgsl`` addresses the history
+    pair and its tone input by texel coordinate (``textureLoad``, never a sampling of a
+    normalised uv), so a view of a SMALLER texture than the frame is not an error the driver
+    reports -- it is a frame whose outer ring reads out of bounds and comes back as
+    ``vec4(0)``, which is transparent black. That is invisible to every case here before it:
+    the suite's frame fixture runs with ``taa.enable`` false, so it takes the SMAA branch
+    where the tone input is the stage's own ``resolved`` texture, which IS reallocated on a
+    resize.
+
+    The relation held below is ``context.py``'s own sentence -- "history lives with the extent
+    it was drawn at" -- read off the stage rather than off the holder: after a resize every
+    texture view the post chain binds covers the frame it is binding it for, and the borrowed
+    history pair is the pair of THIS frame's holder.
+    """
+
+    def _stage(self):
+        device = _ExtentDevice()
+        return device, _post_stage_class()(device, None, module_provider=_no_module)
+
+    def _frame(self, stage, holder):
+        """One encode; returns the bind groups and passes it produced."""
+        device_groups = len(stage.device.groups)
+        encoder = _ExtentEncoder()
+        ctx = _context(holder.width, holder.height, holder)
+        stage.ensure(ctx)
+        stage.encode(encoder, ctx, holder)
+        silent = [note for note in stage.notes() if "skipped" in note or "needs" in note]
+        self.assertEqual([], silent,
+                         "the fake chain aborted instead of encoding: %s" % silent)
+        return (stage.device.groups[device_groups:], encoder.passes)
+
+    @staticmethod
+    def _views(groups):
+        """Every texture view bound this frame, with the group entry that named it.
+
+        The 1x1 ``arp_post_white`` stand-in is left out: it is a neutral lane on purpose,
+        not a texture the frame has to be the same shape as.
+        """
+        out = []
+        for group in groups:
+            for binding, resource in group.resources.items():
+                if not isinstance(resource, _FakeView):
+                    continue
+                if resource.texture.label == "arp_post_white":
+                    continue
+                out.append((group.label, binding, resource))
+        return out
+
+    def test_a_resize_re_derives_every_texture_view_the_chain_binds(self):
+        """The up resize: no binding of the new frame may still name the old extent."""
+        _device, stage = self._stage()
+        small = _holder(640, 360)
+        groups, _passes = self._frame(stage, small)
+        self.assertTrue(self._views(groups), "the first frame bound no texture at all")
+
+        big = _holder(1280, 720)
+        groups, _passes = self._frame(stage, big)
+        stale = [(label, binding, view) for label, binding, view in self._views(groups)
+                 if tuple(view.size) != (1280, 720, 1)]
+        self.assertEqual([], stale,
+                         "after resize(1280, 720) the post chain still binds %d view(s) of the "
+                         "previous extent: %s" % (
+                             len(stale),
+                             ", ".join("%s[%d]=%dx%d" % (label, binding, view.size[0],
+                                                         view.size[1])
+                                       for label, binding, view in stale)))
+
+    def test_the_borrowed_history_pair_follows_the_holder_not_the_stage_memory(self):
+        """The defect, named by the object that owns it.
+
+        ``_ensure_history_views`` prefers dev6's pair over allocating its own, and the pair
+        is per extent on the holder. Keeping the first pair it ever saw made the TAA write
+        past the end of the previous set's texture and made the tone pass read the ring of
+        the new frame out of bounds -- which is how a grown viewport came back with the
+        tree's own silhouette transparent at ``x >= 640`` or ``y >= 360``.
+        """
+        _device, stage = self._stage()
+        small = _holder(640, 360)
+        self._frame(stage, small)
+        borrowed = {id(small.history_a_view), id(small.history_b_view)}
+
+        big = _holder(1280, 720)
+        groups, passes = self._frame(stage, big)
+        bound = [view for _label, _binding, view in self._views(groups)
+                 if view.texture.label in ("arp_history_a", "arp_history_b")]
+        self.assertTrue(bound,
+                        "no history view was bound, so this case cannot see the pair at all "
+                        "(is the temporal pass still the branch taa.enable picks?)")
+        held = {id(view) for view in bound}
+        self.assertEqual(set(), held & borrowed,
+                         "the frame at 1280x720 binds the 640x360 holder's history pair")
+        self.assertEqual({id(big.history_a_view), id(big.history_b_view)}, held,
+                         "the temporal frame binds %s instead of this holder's pair"
+                         % sorted(view.label for view in bound))
+        # The tone pass reads whichever slot TAA just wrote, so its input is full-size too.
+        tone = [record for record in passes if record.label == "arp_post_tone"]
+        self.assertEqual(1, len(tone), "the tone pass did not run: %s"
+                         % [record.label for record in passes])
+        self.assertIsNotNone(tone[0].attachment)
+        self.assertEqual((1280, 720, 1), tuple(tone[0].attachment.size),
+                         "the tone pass draws into a %s attachment for a 1280x720 frame"
+                         % (tone[0].attachment.size,))
+
+    def test_a_down_resize_re_derives_and_the_grids_follow_the_extent(self):
+        """Both directions, so the fix is a re-derivation and not a preference for large.
+
+        The up case is the one that shows on screen; a down resize was already clean because
+        a borrowed LARGER texture still covers the smaller frame. That asymmetry is the
+        mechanism, not a licence -- a stage that only ever kept the biggest pair it had would
+        pass the case above and fail this one.
+        """
+        _device, stage = self._stage()
+        self._frame(stage, _holder(1280, 720))
+        small = _holder(640, 360)
+        groups, passes = self._frame(stage, small)
+        held = {id(view) for _l, _b, view in self._views(groups)
+                if view.texture.label in ("arp_history_a", "arp_history_b")}
+        self.assertEqual({id(small.history_a_view), id(small.history_b_view)}, held,
+                         "the frame at 640x360 did not re-adopt this holder's pair")
+        for record in passes:
+            if record.dispatch is None:
+                continue
+            self.assertEqual(((640 + 7) // 8, (360 + 7) // 8, 1), record.dispatch,
+                             "compute pass %s dispatched %s for a 640x360 frame"
+                             % (record.label, record.dispatch))
+
+    def test_reset_makes_the_chain_re_adopt_from_the_next_frame_holder(self):
+        """SPEC 5.2's reset is the pipeline's only lever on a stage it does not inspect.
+
+        ``AdvRenderPipeline._sync_state`` sees the extent move on the holder and calls
+        ``reset("resize")`` on every stage; a stage whose ``reset`` drops only its counters
+        keeps the extent it cached. After a reset the pair has to come from the holder of the
+        frame that follows, even when that holder is the same object as before.
+        """
+        _device, stage = self._stage()
+        holder = _holder(640, 360)
+        self._frame(stage, holder)
+        stage.reset("resize")
+        groups, _passes = self._frame(stage, holder)
+        held = {id(view) for _l, _b, view in self._views(groups)
+                if view.texture.label in ("arp_history_a", "arp_history_b")}
+        self.assertEqual({id(holder.history_a_view), id(holder.history_b_view)}, held,
+                         "after a reset the chain binds a pair that is not the holder it "
+                         "was handed")
+        self.assertFalse([view for _l, _b, view in self._views(groups)
+                          if tuple(view.size) != (640, 360, 1)],
+                         "a reset left a view of another extent bound to this frame")
+
+
 class TestArpPostFrame(unittest.TestCase):
     """Composite, tone map and the frame they hand back.
 
