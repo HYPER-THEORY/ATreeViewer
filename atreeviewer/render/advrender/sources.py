@@ -653,12 +653,22 @@ def _cpu_payload(geo: Any, record_count: int,
         np.asarray(indices, np.uint32)).reshape(-1)
 
 
-def plan(draws: Optional[Sequence[Any]], state: Any = None) -> _Plan:
+def plan(draws: Optional[Sequence[Any]], state: Any = None, geometry: bool = True,
+         verdicts: Optional[Dict[int, Tuple[int, bool, Tuple[str, ...]]]] = None) -> _Plan:
     """Turn the renderer's draw list into the merged layout, without a device.
 
     Pure cpu work by design: record order, the dedup and every arithmetic invariant a shader
     relies on are checkable with no adapter present, which is what lets
     ``tests/test_advrender_sources.py`` assert them on a machine whose driver is missing.
+
+    ``geometry`` says whether the merged vertex and index streams are about to be written.
+    When it is false they are not, so a geometry whose upload cannot be copied has its host
+    side re-pack skipped: :func:`_cpu_payload` re-packs and serialises the whole attribute
+    block, which is the only reason ``plan`` is expensive at all, and the bytes it makes would
+    be thrown away. ``verdicts`` is where the answer survives instead -- a mapping from
+    ``id(geo)`` to ``(record_count, stageable, notes)`` -- so the drop decision, the notes that
+    explain it and the resulting record layout are the same as if the pack had run. A geometry
+    the verdicts do not know, or know at a different vertex count, is packed anyway.
     """
     notes: List[str] = []
     counts: Dict[str, int] = {
@@ -675,6 +685,7 @@ def plan(draws: Optional[Sequence[Any]], state: Any = None) -> _Plan:
         "params_missing": 0,
         "index_pad": 0,
         "cpu_staged": 0,
+        "payload_skips": 0,
         "mesh": 0,
         "voxel": 0,
         "ground": 0,
@@ -748,12 +759,31 @@ def plan(draws: Optional[Sequence[Any]], state: Any = None) -> _Plan:
                       "ranges are in the arp table" % (position, problem))
                 continue
             if not copyable:
-                vertex_bytes, index_array = _cpu_payload(geo, record_count, notes)
-                if vertex_bytes is None:
-                    broken.add(key)
-                    counts["dropped"] += 1
-                    counts["dropped_unstageable"] += 1
-                    continue
+                verdict = None
+                if not geometry and verdicts is not None:
+                    held = verdicts.get(key)
+                    if held is not None and held[0] == record_count:
+                        verdict = held
+                if verdict is None:
+                    before = len(notes)
+                    vertex_bytes, index_array = _cpu_payload(geo, record_count, notes)
+                    stageable = vertex_bytes is not None
+                    if verdicts is not None:
+                        verdicts[key] = (record_count, stageable, tuple(notes[before:]))
+                    if not stageable:
+                        broken.add(key)
+                        counts["dropped"] += 1
+                        counts["dropped_unstageable"] += 1
+                        continue
+                else:
+                    counts["payload_skips"] += 1
+                    if not verdict[1]:
+                        for line in verdict[2]:
+                            _note(notes, line)
+                        broken.add(key)
+                        counts["dropped"] += 1
+                        counts["dropped_unstageable"] += 1
+                        continue
                 counts["cpu_staged"] += 1
             stage = _VertexStage(
                 key=key,
@@ -860,7 +890,10 @@ def plan(draws: Optional[Sequence[Any]], state: Any = None) -> _Plan:
     if counts["cpu_staged"]:
         _note(notes, "%d geometries were staged on the cpu because the shared upload carries "
               "no COPY_SRC (render/geometry.py:1389 and :1401): the merged streams hold the "
-              "same bytes either way" % counts["cpu_staged"])
+              "same bytes either way%s" % (
+                  counts["cpu_staged"],
+                  ", and %d of their re-packs were skipped because those streams were already "
+                  "staged" % counts["payload_skips"] if counts["payload_skips"] else ""))
     if counts["dropped"]:
         _note(notes, "%d draw records were left out of the arp table this build"
               % counts["dropped"])
@@ -1048,11 +1081,11 @@ class ArpDrawSet:
             if self._rect_token != token:
                 self._rects = {}
                 self._rect_token = token
-            else:
-                found = self._rects.get(position)
-                if found is not None:
-                    self._count_rect(found[0], found[1])
-                    return found[0]
+                self._fill_rects(matrix, camera_problem, width, height)
+            found = self._rects.get(position)
+            if found is not None:
+                self._count_rect(found[0], found[1])
+                return found[0]
         rect, expanded = self._project(self.records[position], position, matrix,
                                        camera_problem, width, height)
         if memoised:
@@ -1096,11 +1129,40 @@ class ArpDrawSet:
         if corners is True:
             return ((0, 0, int(width), int(height)), True)
         x0, y0, x1, y1 = corners
-        left = max(0, int(np.floor(x0)))
-        top = max(0, int(np.floor(y0)))
-        right = min(int(width), int(np.ceil(x1)))
-        bottom = min(int(height), int(np.ceil(y1)))
-        return ((left, top, max(0, right - left), max(0, bottom - top)), False)
+        return (_clamp_rect(x0, y0, x1, y1, width, height), False)
+
+    def _fill_rects(self, matrix: Any, camera_problem: Optional[str],
+                    width: Optional[int], height: Optional[int]) -> None:
+        """Project every row of the table at once into :attr:`_rects`.
+
+        :meth:`screen_rect` memoises per row, but the memo only survives as long as the set
+        does, and a frame that re-plans gets a fresh set: the 292 leaf rows of the Yoshino
+        tree were therefore projected one at a time, fifteen numpy calls each, which measured
+        as the bulk of the shading pass's cpu. The rows this cannot answer silently are left
+        out so :meth:`_project` still runs for them and says why.
+        """
+        if camera_problem is not None or width is None or height is None:
+            return
+        if width <= 0 or height <= 0:
+            for position in range(len(self.records)):
+                if self.records[position].world_box is not None:
+                    self._rects[position] = ((0, 0, 0, 0), False)
+            return
+        positions = [i for i, record in enumerate(self.records)
+                     if record.world_box is not None]
+        if not positions:
+            return
+        outcomes = _corner_texels_batch(
+            [self.records[i].world_box for i in positions], matrix, width, height)
+        for position, corners in zip(positions, outcomes):
+            if corners is None:
+                self._rects[position] = (None, False)
+            elif corners is True:
+                self._rects[position] = ((0, 0, int(width), int(height)), True)
+            else:
+                self._rects[position] = (
+                    _clamp_rect(corners[0], corners[1], corners[2], corners[3],
+                                width, height), False)
 
     def screen_rects(self, ctx: Any) -> Tuple[Optional[Tuple[int, int, int, int]], ...]:
         """Every row's scissor box, in table order: the per pass convenience."""
@@ -1164,6 +1226,14 @@ class ArpSourceCache:
     are already large enough, which is the shipped pattern for the merged DrawParams block
     (``renderer.py:1629-1650``): grow by dropping the old reference, never by destroying a
     buffer a submitted command may still read.
+
+    Re-planning is not the same as re-uploading, and the two are gated apart on purpose. A
+    re-plan restages the DrawParams block and the draw table -- tens of kilobytes -- but the
+    merged vertex and index streams are only restaged when :func:`geometry_signature` moves or
+    the pool replaced one of the two buffers. ``scene_revision`` is not in that key: the
+    renderer moves it for a camera push, and a camera push changes no vertex byte. Bundling
+    the streams into the revision gate was measured to upload the whole cherry tree, 835 MB,
+    once per frame.
     """
 
     def __init__(self, growth: float = 1.25) -> None:
@@ -1174,6 +1244,14 @@ class ArpSourceCache:
         self._signature: Optional[Tuple[Any, ...]] = None
         self._revision: Optional[int] = None
         self._set: Optional[ArpDrawSet] = None
+        #: What the pooled vertex and index streams currently hold: the
+        #: :func:`geometry_signature` they were staged from, and the identity of the two
+        #: buffers that hold it. ``None`` means "nothing is known to be in there".
+        self._geometry_key: Optional[Tuple[Any, ...]] = None
+        self._geometry_buffers: Optional[Tuple[int, int]] = None
+        #: Per geometry ``(record_count, stageable, notes)`` from the last build that actually
+        #: packed it, so a build that skips the packing still makes the same drop decision.
+        self._payload_verdicts: Dict[int, Tuple[int, bool, Tuple[str, ...]]] = {}
         self.disposed = False
         self._stats = {
             "builds": 0,
@@ -1183,6 +1261,8 @@ class ArpSourceCache:
             "buffer_growths": 0,
             "device_copies": 0,
             "cpu_writes": 0,
+            "geometry_restages": 0,
+            "geometry_reuses": 0,
             "bytes": 0,
         }
 
@@ -1216,6 +1296,10 @@ class ArpSourceCache:
         self._capacities[role] = capacity
         self._stats["buffer_creations"] += 1
         self._stats["bytes"] += capacity
+        if role in (ROLE_VERTEX, ROLE_INDEX):
+            # A stream nobody has written to yet. The other one may still be current, but the
+            # pair is staged as a unit, so the pair is forgotten as a unit.
+            self._forget_geometry()
         if held is not None:
             # Retired, not destroyed: the frames already submitted still name it, and wgpu-py
             # releases the native object once the last Python reference goes.
@@ -1226,6 +1310,63 @@ class ArpSourceCache:
         """Drop one pooled buffer, by retiring it rather than destroying it."""
         self._buffers.pop(role, None)
         self._capacities.pop(role, None)
+        if role in (ROLE_VERTEX, ROLE_INDEX):
+            self._forget_geometry()
+
+    # -- the geometry gate ------------------------------------------------
+
+    def _forget_geometry(self) -> None:
+        """The merged streams no longer hold anything this cache can vouch for."""
+        self._geometry_key = None
+        self._geometry_buffers = None
+        self._payload_verdicts = {}
+
+    def geometry_ready(self, key: Tuple[Any, ...]) -> bool:
+        """Whether the pooled streams still hold ``key``, without asking for a buffer.
+
+        :meth:`geometry_staged` needs the two buffers in hand, which a caller only learns after
+        it has planned. This is the same test read off the pool: the layout matches, the pair is
+        recorded, and the pool has not replaced either stream since. A pool that still names the
+        same two objects cannot have grown them either, and growth is the only way the recorded
+        bytes go missing, so a plan that skips the host side re-pack here is safe.
+        """
+        if self.disposed or self._geometry_buffers is None:
+            return False
+        if key != self._geometry_key:
+            return False
+        vertex = self._buffers.get(ROLE_VERTEX)
+        index = self._buffers.get(ROLE_INDEX)
+        if vertex is None or index is None:
+            return False
+        return (id(vertex), id(index)) == self._geometry_buffers
+
+    def payload_verdicts(self) -> Dict[int, Tuple[int, bool, Tuple[str, ...]]]:
+        """The mutable per geometry re-pack verdicts of the current staged layout."""
+        return self._payload_verdicts
+
+    def geometry_staged(self, key: Tuple[Any, ...], vertex_buffer: Any,
+                        index_buffer: Any) -> bool:
+        """Whether the merged streams already hold ``key``.
+
+        Both the layout and the buffers have to match: the same layout staged into a buffer
+        the pool replaced in the meantime is an empty buffer, and a matching pair of buffers
+        holding a different layout is a half overwritten stream.
+        """
+        if self.disposed:
+            return False
+        return (key == self._geometry_key
+                and (id(vertex_buffer), id(index_buffer)) == self._geometry_buffers)
+
+    def note_geometry_staged(self, key: Tuple[Any, ...], vertex_buffer: Any,
+                             index_buffer: Any,
+                             verdicts: Optional[Dict[int, Tuple[int, bool,
+                                                                Tuple[str, ...]]]] = None
+                             ) -> None:
+        """Record that ``key`` is what the two streams now hold, and how it was judged."""
+        self._geometry_key = key
+        self._geometry_buffers = (id(vertex_buffer), id(index_buffer))
+        if verdicts is not None:
+            self._payload_verdicts = verdicts
 
     # -- the revision gate ------------------------------------------------
 
@@ -1261,6 +1402,7 @@ class ArpSourceCache:
         self._signature = None
         self._revision = None
         self._set = None
+        self._forget_geometry()
         if held is not None and not held.disposed:
             held.supersede()
         self._stats["invalidations"] += 1
@@ -1407,6 +1549,78 @@ def _viewport_size(ctx: Any, camera: Any) -> Tuple[Optional[int], Optional[int]]
     return None, None
 
 
+def _box_corners(box: Any) -> np.ndarray:
+    """One world box as the ``(8, 4)`` homogeneous corners ``_corner_texels`` projects."""
+    xs = (float(box[0][0]), float(box[1][0]))
+    ys = (float(box[0][1]), float(box[1][1]))
+    zs = (float(box[0][2]), float(box[1][2]))
+    return np.array([(x, y, z, 1.0) for x in xs for y in ys for z in zs], np.float64)
+
+
+def _clamp_rect(x0: float, y0: float, x1: float, y1: float,
+                width: int, height: int) -> Tuple[int, int, int, int]:
+    """Projected corner extents as the scissor box, clamped into the viewport."""
+    left = max(0, int(np.floor(x0)))
+    top = max(0, int(np.floor(y0)))
+    right = min(int(width), int(np.ceil(x1)))
+    bottom = min(int(height), int(np.ceil(y1)))
+    return (left, top, max(0, right - left), max(0, bottom - top))
+
+
+def _corner_texels_batch(boxes: Sequence[Any], matrix: np.ndarray,
+                         width: int, height: int) -> List[Any]:
+    """``_corner_texels`` for a whole table in one matmul.
+
+    Every box is stacked into a single ``(M * 8, 4)`` array, projected once, and reduced with
+    a masked ``min``/``max``, so a frame pays one numpy call per stage instead of fifteen per
+    draw. The arithmetic is the function above's, in the same order: the same float64 corner
+    construction, the same ``clip @ M.T``, the same ``weight > 1e-6`` front test, the same
+    ``arp_texel`` mapping. Per box the answer is one of ``None`` (nothing in front of the eye,
+    or a clip that is not finite), ``True`` (it straddles the eye plane, or a texel that is not
+    finite) and ``(x0, y0, x1, y1)``, and ``None``/``True`` are handed back unresolved for
+    :meth:`ArpDrawSet._project` to turn into a rect, because which of the two it was changes
+    what the caller says about the draw.
+    """
+    count = len(boxes)
+    if not count:
+        return []
+    corners = np.stack([_box_corners(box) for box in boxes]).reshape(count * 8, 4)
+    clip = corners @ matrix.astype(np.float64).T
+    shape = (count, 8)
+    finite = np.isfinite(clip).all(axis=1).reshape(shape).all(axis=1)
+    weight = clip[:, 3]
+    front = (weight > 1.0e-6).reshape(shape)
+    any_front = front.any(axis=1)
+    all_front = front.all(axis=1)
+    # A box that is not wholly in front never reaches the division below, so the weight is
+    # only ever read where it already passed the 1e-6 gate.
+    safe = np.where(front.reshape(-1), weight, 1.0)
+    ndc = clip[:, :3] / safe[:, None]
+    texel_x = (ndc[:, 0] * 0.5 + 0.5) * float(width)
+    texel_y = (0.5 - ndc[:, 1] * 0.5) * float(height)
+    texels_finite = (np.isfinite(texel_x) & np.isfinite(texel_y)).reshape(shape).all(axis=1)
+    # Whatever a box never uses is pushed out of the reduction rather than masked afterwards,
+    # so the surviving entries are exactly the ones ``_corner_texels`` would have min/maxed.
+    usable = (finite & any_front & all_front & texels_finite)[:, None]
+    xs = np.where(usable, texel_x.reshape(shape), np.inf)
+    ys = np.where(usable, texel_y.reshape(shape), np.inf)
+    x0 = xs.min(axis=1)
+    y0 = ys.min(axis=1)
+    x1 = np.where(usable, texel_x.reshape(shape), -np.inf).max(axis=1)
+    y1 = np.where(usable, texel_y.reshape(shape), -np.inf).max(axis=1)
+    out: List[Any] = []
+    for row in range(count):
+        if not bool(finite[row]) or not bool(any_front[row]):
+            out.append(None)
+        elif not bool(all_front[row]):
+            out.append(True)
+        elif not bool(texels_finite[row]):
+            out.append(True)
+        else:
+            out.append((float(x0[row]), float(y0[row]), float(x1[row]), float(y1[row])))
+    return out
+
+
 def _corner_texels(box: Any, matrix: np.ndarray, width: int, height: int) -> Any:
     """Projected corners as ``(x0, y0, x1, y1)`` float texels.
 
@@ -1415,10 +1629,7 @@ def _corner_texels(box: Any, matrix: np.ndarray, width: int, height: int) -> Any
     mirrors ``arp_texel`` in ``arp_abi.wgsl`` -- x from ``ndc.x * 0.5 + 0.5``, y from ``0.5 -
     ndc.y * 0.5`` -- so the cpu rect and the shader's texel land on the same pixel.
     """
-    xs = (float(box[0][0]), float(box[1][0]))
-    ys = (float(box[0][1]), float(box[1][1]))
-    zs = (float(box[0][2]), float(box[1][2]))
-    corners = np.array([(x, y, z, 1.0) for x in xs for y in ys for z in zs], np.float64)
+    corners = _box_corners(box)
     clip = corners @ matrix.astype(np.float64).T
     if not bool(np.all(np.isfinite(clip))):
         return None
@@ -1440,6 +1651,44 @@ def _corner_texels(box: Any, matrix: np.ndarray, width: int, height: int) -> Any
 # ---------------------------------------------------------------------------
 # The build
 # ---------------------------------------------------------------------------
+
+
+def geometry_signature(draws: Optional[Sequence[Any]]) -> Tuple[Any, ...]:
+    """Content key of the merged *vertex and index streams* alone.
+
+    :func:`draw_signature` keys the whole cached set, and :meth:`ArpSourceCache.lookup`
+    additionally demands ``scene_revision``. That combination was measured to miss on every
+    frame of the 146 leaf cherry tree: ``renderer._write_frame`` (``renderer.py:1541-1548``)
+    moves ``_scene_revision`` for a camera, channel, mip or colour mode push, the controller
+    pushes all of those before every frame it is asked to draw, and so the merged streams --
+    835 MB of vertex and index bytes for this asset -- were re-uploaded once per frame for a
+    scene that had not changed. The streams are a function of the geometry only, so they get
+    a key of the geometry only.
+
+    What the tuple names is everything :func:`plan` reads to lay the streams out: the draw
+    order, the identity of each geometry, how much of it is copied where, whether it is a
+    voxel representation, and whether its upload buffer died. ``render/geometry.py`` writes a
+    representation's vertex and index buffers once, at :mod:`atreeviewer.render.geometry`
+    lines 1394 and 1403, and never rewrites them in place, so ``id(geo)`` is a content key and
+    not merely an address; :func:`buffer_unusable` is what catches the release, and
+    :attr:`ArpDrawSet._pinned` is what keeps the address from being recycled underneath the
+    key. A material edit is deliberately absent: it changes the params rows, not a vertex.
+    """
+    key: List[Any] = [len(draws or ())]
+    for draw in draws or ():
+        geo = getattr(draw, "geo", None)
+        vertex_buffer, index_buffer = _buffers_of(draw)
+        key.append((
+            id(geo) if geo is not None else 0,
+            _i32(getattr(draw, "node", NO_NODE)),
+            _u32(getattr(draw, "representation_index", 0)),
+            _u32(getattr(draw, "index_count", 0)),
+            _u32(getattr(draw, "first_index", 0)),
+            _kind_is_voxel(draw),
+            buffer_unusable(vertex_buffer),
+            buffer_unusable(index_buffer),
+        ))
+    return tuple(key)
 
 
 def draw_signature(draws: Optional[Sequence[Any]], state: Any = None) -> Tuple[Any, ...]:
@@ -1498,12 +1747,17 @@ def _create(device: Any, role: str, size: int,
 
 
 def _stage(device: Any, merged: _Plan, draw_set: ArpDrawSet,
-           cache: Optional[ArpSourceCache]) -> None:
+           cache: Optional[ArpSourceCache], geometry: bool = True) -> None:
     """Fill the merged streams, by device copy wherever the source allows it.
 
     The copies go in one encoder and one submit, so the whole merged set lands between two
     frames rather than in a hundred pieces, and no vertex byte travels through the host unless
     the source buffer refused to be a copy source.
+
+    ``geometry`` is the gate the caller could not apply itself: when it is false the vertex and
+    index loops are skipped and only the params block and the draw table are written, because
+    the cache already vouches for what the two large streams hold. Leaving it true every frame
+    restaged 835 MB for the 146 leaf cherry tree, which is the whole of that frame's cost.
     """
     queue = getattr(device, "queue", None)
     vertices = draw_set._vertex_buffer
@@ -1511,9 +1765,9 @@ def _stage(device: Any, merged: _Plan, draw_set: ArpDrawSet,
     copies = 0
     writes = 0
     encoder = None
-    if any(stage.copyable for stage in merged.vertices):
+    if geometry and any(stage.copyable for stage in merged.vertices):
         encoder = device.create_command_encoder(label="atree-arp-sources")
-    for stage in merged.vertices:
+    for stage in (merged.vertices if geometry else ()):
         if stage.copyable:
             if encoder is None:
                 continue
@@ -1525,7 +1779,7 @@ def _stage(device: Any, merged: _Plan, draw_set: ArpDrawSet,
             queue.write_buffer(vertices, stage.vertex_base * VERTEX_STRIDE,
                                stage.vertex_bytes)
             writes += 1
-    for op in merged.indices:
+    for op in (merged.indices if geometry else ()):
         stage = op.stage
         if stage.copyable:
             if encoder is None:
@@ -1585,12 +1839,40 @@ def build(device: Any, draws: Optional[Sequence[Any]], cache: Optional[ArpSource
         hit = cache.lookup(signature, scene_revision)
         if hit is not None:
             return hit
-    merged = plan(draws, state)
+    # The gate, decided before the plan rather than after it, because the plan is where the
+    # expensive part lives: a geometry whose upload carries no COPY_SRC is re-packed and
+    # serialised on the host, which for the 146 leaf cherry tree is 410 ms of the frame and
+    # exists only to be written. The layout cannot change between the two checks unless the pool
+    # replaced a stream, and :meth:`ArpSourceCache.geometry_ready` reads the pool directly, so
+    # the pre-check is the same test the post-check makes; the post-check still runs and a build
+    # that lost the race plans again with the streams back on. Everything small -- the DrawParams
+    # block and the draw table -- is restaged regardless, because a material edit rewrites those
+    # rows in place and the ids that name them do not move.
+    geometry_key = geometry_signature(draws)
+    stage_geometry = True
+    verdicts: Optional[Dict[int, Tuple[int, bool, Tuple[str, ...]]]] = None
+    if cache is not None:
+        stage_geometry = not cache.geometry_ready(geometry_key)
+        verdicts = {} if stage_geometry else cache.payload_verdicts()
+    merged = plan(draws, state, geometry=stage_geometry, verdicts=verdicts)
     sizes = _stream_sizes(merged)
     buffers = {
         role: _create(device, role, sizes[role], cache)
         for role in (ROLE_VERTEX, ROLE_INDEX, ROLE_PARAMS, ROLE_TABLE)
     }
+    if cache is not None and not stage_geometry and not cache.geometry_staged(
+            geometry_key, buffers[ROLE_VERTEX], buffers[ROLE_INDEX]):
+        # A stream was replaced while planning, so the bytes the skip assumed are gone.
+        stage_geometry = True
+        verdicts = {}
+        merged = plan(draws, state, geometry=True, verdicts=verdicts)
+        sizes = _stream_sizes(merged)
+        buffers = {
+            role: _create(device, role, sizes[role], cache)
+            for role in (ROLE_VERTEX, ROLE_INDEX, ROLE_PARAMS, ROLE_TABLE)
+        }
+    if cache is not None:
+        cache.count("geometry_restages" if stage_geometry else "geometry_reuses")
     counts = dict(merged.counts)
     counts["table_bytes"] = len(merged.records) * DRAW_BYTES
     counts["vertex_bytes"] = sum(stage.record_count for stage in merged.vertices) * VERTEX_STRIDE
@@ -1609,7 +1891,10 @@ def build(device: Any, draws: Optional[Sequence[Any]], cache: Optional[ArpSource
         pinned=merged.pinned,
         ground_index=merged.ground_index,
     )
-    _stage(device, merged, draw_set, cache)
+    _stage(device, merged, draw_set, cache, geometry=stage_geometry)
+    if cache is not None and stage_geometry:
+        cache.note_geometry_staged(geometry_key, buffers[ROLE_VERTEX], buffers[ROLE_INDEX],
+                                   verdicts)
     if cache is not None:
         cache.store(signature, scene_revision, draw_set)
     return draw_set
