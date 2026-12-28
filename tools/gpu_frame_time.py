@@ -1648,7 +1648,12 @@ def picture_evidence(controller: Any, renderer: Any, width: int, height: int,
         if src.ndim == 3 and src.shape[2] > 3:
             holes = src[:, :, 3] == 0
             transparent_pixels = int(np.count_nonzero(holes))
-            transparent_fraction = round(float(holes.mean()), 5)
+            # Six places, not the five the two older columns keep: the ceiling here is 0.001, and a
+            # share rounded to 0.0001 lands on the wrong side of it -- 307 unpainted texels of a
+            # 640x480 frame is 0.0999%, which this lane must call a rounding, and a five place round
+            # called it 0.001 and refused the cell. The capture harness's transparent_texels rounds
+            # the same mean to six places, so one frame now reaches both gates with one number.
+            transparent_fraction = round(float(holes.mean()), 6)
         return {
             "width": int(pixels.shape[1]),
             "height": int(pixels.shape[0]),

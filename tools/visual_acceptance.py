@@ -784,6 +784,14 @@ ARP_GROW_TO = (640, 480)
 #: bypass, and every shipped ARP-off frame including both grown ones, reads exactly ZERO transparent
 #: texels, so this is the room given to a rounding rather than a defect allowed to stand.  The
 #: growth this is here to catch measures 3.9% of the frame, thirty nine times the ceiling.
+#:
+#: The pair rule, since the owner ruled a hole a HARD failure in BOTH harnesses: this is the same
+#: number ``tools/gpu_frame_time.py`` grades the same frame against (``MAX_TRANSPARENT_FRACTION``),
+#: the same comparison with it -- a share AT the ceiling is a defect, never a rounding -- and the
+#: same answer, a non zero exit.  Here by :data:`EXIT_BASELINE_DRIFT` through the growth checks of
+#: :meth:`Capture.step_arp_pair`, there by ``EXIT_INVALID_CELLS`` through ``cell_defects``.  Neither
+#: lane is a printed warning, because a check that cannot fail a run is not a check, and
+#: ``tests/test_visual_acceptance.py`` feeds both tools one frame and pins both directions.
 ARP_GROW_MAX_TRANSPARENT = 0.001
 
 #: The frame measure the pair reports, in the tool's own words.  ``lit`` counts pixels whose brightest
@@ -1335,6 +1343,29 @@ STEPS = (
 _RADIUS_RE = re.compile(r"border-radius:\s*([0-9.]+)")
 
 
+def checks_exit_code(checks: list, errors: list) -> int:
+    """The number a finished run leaves by, read off the checks it recorded and nothing else.
+
+    Split out of :meth:`Capture.run` for one reason: the growth lane's alpha guard is only a
+    gate if the exit code moves with it, and the way to prove that without a monitor, a GPU
+    and a live resize is to make the derivation a function.  :meth:`Capture.run` still owns
+    the printing and the branches that come from a step raising; this owns only the last
+    three lines of its decision, unchanged.
+
+    Two different answers, and an operator used to get one code for both.  A check that
+    failed for a bookkeeping reason -- a debt row nobody measured, an archive a comparing run
+    rewrote -- is not drift, and neither is a run that recorded an error anywhere, including
+    outside the step loop: that is a broken capture and answers 6. Nothing crashed and every
+    failure on the list is a ceiling on the picture or the device is a drift: 7.
+    """
+    failed = [item for item in (checks or []) if not item.get("ok")]
+    if not failed:
+        return EXIT_OK
+    if all(item.get("drift") for item in failed) and not (errors or []):
+        return EXIT_BASELINE_DRIFT
+    return EXIT_CAPTURE_FAILED
+
+
 class Deadline:
     """One shared wall clock bound, so no wait can outlive the run."""
 
@@ -1616,6 +1647,55 @@ def transparent_texels(path: str) -> dict:
             "share": round(float(holes.mean()) if width and height else 1.0, 6),
             "bbox": [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())]
             if holes.any() else []}
+
+
+def transparent_hole_defects(frames: dict, names,
+                              ceiling: float = ARP_GROW_MAX_TRANSPARENT,
+                              scene_lit=None) -> list:
+    """One line per viewport-growth frame that leaves texels unpainted; empty means clean.
+
+    This is the whole verdict of the growth lane of :meth:`Capture.step_arp_pair`, in one
+    place, so it can be handed a frame nobody rendered.  :file:`tools/gpu_frame_time.py`
+    keeps its own version of the same guard inside :func:`cell_defects` (the
+    :data:`ARP_GROW_MAX_TRANSPARENT` twin of its ``MAX_TRANSPARENT_FRACTION``), and
+    ``tests/test_visual_acceptance.py`` pins the two of them to one number, one direction
+    and one exit code, because a hole gate that only bites on one of the two harnesses is
+    a check the other harness can still print over.
+
+    Three ways a frame earns a line here, and every one of them is a refusal rather than a
+    note -- the owner's rule is that a check which cannot fail is not a check:
+
+    * a share at or above ``ceiling`` is named with its count, because an unwritten texel
+      reads ``(0, 0, 0, 0)`` and is invisible to every RGB lane this file has;
+    * a frame the lane could not measure is a defect with a share of one.  A missing
+      reading used to be the one shape that could read as a clean zero;
+    * ``scene_lit`` is the caller's scene claim for the arm.  Pass a value for an arm whose
+      picture has to still hold the tree -- the armed arm, where an empty frame would have
+      no holes to be caught for -- and pass ``None`` for the control arm, which is graded
+      on alpha alone.
+
+    The refusal is ``share >= ceiling``, matching the other tool rather than the ``<=`` this
+    lane used to read with: at the ceiling itself the two harnesses now answer the same way.
+    """
+    defects = []
+    for name in names:
+        row = (frames or {}).get(name) or {}
+        if not row or row.get("error"):
+            defects.append("%s: the frame was never measured (%s), so the alpha guard did not "
+                           "run, and an unmeasured guard is not a pass"
+                           % (name, _ascii(str(row.get("error") or "no frame"))[:48]))
+            continue
+        share = float(row.get("share") or 0.0)
+        if share >= ceiling:
+            defects.append("%s: %d of %d texels (%.4f%% of the frame) sit at alpha 0, over the "
+                           "%.3f%% ceiling, so no pass of this frame ever painted them: the "
+                           "picture is the previous extent pasted into a target of the current one"
+                           % (name, int(row.get("transparent") or 0), int(row.get("pixels") or 0),
+                              100.0 * share, 100.0 * ceiling))
+    if scene_lit is not None and not scene_lit:
+        defects.append("the grown frame carries no scene (lit fraction %r), so a picture of "
+                       "nothing would pass this lane by having no hole in it" % (scene_lit,))
+    return defects
 
 
 def _measure_line(measure: dict) -> str:
@@ -7794,13 +7874,6 @@ class Capture:
             grow["left_enabled"] = bool(self.controller.arp_enabled())
         block["grow"] = grow
 
-        def grow_share(name):
-            """The transparent share of one growth frame; a frame the lane could not read is 1."""
-            row = grow["frames"].get(name) or {}
-            if not row or row.get("error"):
-                return 1.0
-            return float(row.get("share") or 0.0)
-
         def grow_line(name):
             """One growth frame as the line the detail quotes: count, share, and where."""
             row = grow["frames"].get(name) or {}
@@ -7815,29 +7888,37 @@ class Capture:
         armed_names = ("armed_base", "armed_grown", "armed_grown_again")
         off_names = ("shipped_base", "shipped_grown")
         grew_scene = bool(((up or {}).get("measure") or {}).get("lit_fraction"))
-        armed_clean = (all(not (grow["frames"].get(n) or {}).get("error") for n in armed_names)
-                       and all(grow_share(n) <= ARP_GROW_MAX_TRANSPARENT for n in armed_names)
-                       and grew_scene)
-        shipped_clean = (all(not (grow["frames"].get(n) or {}).get("error") for n in off_names)
-                         and all(grow_share(n) <= ARP_GROW_MAX_TRANSPARENT for n in off_names))
+        armed_defects = transparent_hole_defects(grow["frames"], armed_names,
+                                                 ARP_GROW_MAX_TRANSPARENT, scene_lit=grew_scene)
+        shipped_defects = transparent_hole_defects(grow["frames"], off_names,
+                                                ARP_GROW_MAX_TRANSPARENT)
+        armed_clean = not armed_defects
+        shipped_clean = not shipped_defects
+        grow["defects"] = {"armed": armed_defects, "shipped": shipped_defects}
         grow["ok"] = bool(armed_clean and shipped_clean and not grow.get("error"))
+        # A refusal first, the measurement after it: ``check`` prints the leading 90 characters,
+        # so a detail that opened with the numbers would show a FAIL line that reads exactly like
+        # the PASS one and hides which of the five frames moved.
         self.check("13 an ARP frame that grows the viewport leaves no transparent texels",
                    armed_clean,
-                   "grew %dx%d -> %dx%d with the bypass armed; %s; %s; %s; ceiling %.3f%% of the "
-                   "frame; the grown frame still carries the scene (lit %.4f), so an empty picture "
-                   "cannot pass this by having no holes at all"
-                   % (ARP_GROW_FROM[0], ARP_GROW_FROM[1], ARP_GROW_TO[0], ARP_GROW_TO[1],
-                      grow_line("armed_base"), grow_line("armed_grown"),
-                      grow_line("armed_grown_again"), 100.0 * ARP_GROW_MAX_TRANSPARENT,
-                      float(((up or {}).get("measure") or {}).get("lit_fraction") or 0.0)),
+                   "; ".join(armed_defects + [
+                       "grew %dx%d -> %dx%d with the bypass armed; %s; %s; %s; ceiling %.3f%% of "
+                       "the frame; the grown frame still carries the scene (lit %.4f), so an "
+                       "empty picture cannot pass this by having no holes at all"
+                       % (ARP_GROW_FROM[0], ARP_GROW_FROM[1], ARP_GROW_TO[0], ARP_GROW_TO[1],
+                          grow_line("armed_base"), grow_line("armed_grown"),
+                          grow_line("armed_grown_again"), 100.0 * ARP_GROW_MAX_TRANSPARENT,
+                          float(((up or {}).get("measure") or {}).get("lit_fraction") or 0.0))]),
                    drift=True)
         self.check("13 the shipped ARP-off frame that grows the viewport leaves no transparent "
                    "texels",
                    shipped_clean,
-                   "the same growth with the switch down: %s; %s; ceiling %.3f%% -- this is the "
-                   "control that keeps the claim above about the bypass rather than about resizing"
-                   % (grow_line("shipped_base"), grow_line("shipped_grown"),
-                      100.0 * ARP_GROW_MAX_TRANSPARENT),
+                   "; ".join(shipped_defects + [
+                       "the same growth with the switch down: %s; %s; ceiling %.3f%% -- this is "
+                       "the control that keeps the claim above about the bypass rather than about "
+                       "resizing"
+                       % (grow_line("shipped_base"), grow_line("shipped_grown"),
+                          100.0 * ARP_GROW_MAX_TRANSPARENT)]),
                    drift=True)
         self.check("13 the arp growth lane left the session switch down as it found it",
                    not grow.get("error") and not grow.get("left_enabled")
@@ -7914,27 +7995,21 @@ class Capture:
         # A check is an assertion, not a note, so it has to be able to fail the run: a
         # baseline that prints FAIL and exits 0 is a baseline nobody can use as a gate.
         # Observations that are not assertions go through ``note``/``missing`` and never
-        # reach this list.
-        failed_checks = [item for item in self.manifest["checks"]
-                         if not item["ok"]]
-        if failed_checks:
+        # reach this list.  The derivation of the number itself lives in
+        # :func:`checks_exit_code`, which is what pins it.
+        code = checks_exit_code(self.manifest["checks"], self.manifest["errors"])
+        if code != EXIT_OK:
+            failed_checks = [item for item in self.manifest["checks"]
+                             if not item["ok"]]
             print("visual_acceptance: %d check(s) failed: %s"
                   % (len(failed_checks),
                      ", ".join(str(item["name"])
                                for item in failed_checks[:8])))
-            # Two different answers, and an operator used to get one code for both.  A step that
-            # raised, a step that is missing, or a debt row that was never measured is a broken
-            # capture: 6. Nothing crashed and the only assertions that failed are ceilings on the
-            # picture or the device is a drift: 7.  ``errors`` is checked as well as ``failed``
-            # because an error recorded outside the step loop must not read as a moved picture.
-            drift_only = (all(item.get("drift") for item in failed_checks)
-                          and not self.manifest["errors"])
-            if drift_only:
+            if code == EXIT_BASELINE_DRIFT:
                 print("visual_acceptance: exit %d -- the picture or the gate ceiling moved, nothing "
                       "crashed (%d failed checks, errors %d)"
                       % (EXIT_BASELINE_DRIFT, len(failed_checks), len(self.manifest["errors"])))
-                return EXIT_BASELINE_DRIFT
-            return EXIT_CAPTURE_FAILED
+            return code
         return EXIT_OK
 
     def _wanted_steps(self) -> set:
