@@ -49,10 +49,15 @@ attribute records.
 CPU timings
 -----------
 
-wgpu-py exposes no timestamp query here, so every millisecond in :meth:`stats` brackets
-Python calls with ``time.perf_counter``: "how long the app was busy building this pass",
-not "how long the GPU spent". That is the same convention ``renderer.py`` documents for
-``last_frame_ms``.
+wgpu-py does expose timestamp queries on this wheel -- ``render/gpu_time.py`` runs a
+real set on a device of its own -- but not on the device this pass draws with. The
+process-wide shared device is asked for ``device.PREFERRED_FEATURES``
+(``primitive-index``, nothing else), so ``timestamp-query`` is absent and a query set
+here fails validation. Every millisecond in :meth:`stats` therefore brackets Python
+calls with ``time.perf_counter``: "how long the app was busy building this pass", not
+"how long the GPU spent". That is the same convention ``renderer.py`` documents for
+``last_frame_ms``; the device side reading the renderer publishes beside it is one
+completion wait for the whole frame, and no stage adds such a number.
 """
 
 from __future__ import annotations
@@ -1735,7 +1740,8 @@ class ShadowStage:
         """Counts and CPU milliseconds.
 
         ``shadow_reused`` is SPEC section 5.3's name for the cache hit. Every ``*_ms`` entry
-        brackets Python calls: there is no GPU timestamp in this build, so a big number here
+        brackets Python calls -- the device this pass draws on carries no
+        ``timestamp-query``, so there is no GPU timestamp to read here -- and a big number
         means the app was busy, not that the map was expensive.
         """
         return {

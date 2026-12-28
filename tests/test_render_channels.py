@@ -4098,10 +4098,12 @@ class DeviceFeatureRequestTest(unittest.TestCase):
     ``wgpu.utils.get_default_device()`` -- a device wgpu or rendercanvas built without being
     told, whose adapter features this path never reads, whose ``missing`` list is never
     built, and which therefore answers an unsatisfiable request by handing back the device
-    that cannot satisfy it. Nothing in the tree asks for a feature yet, which is what makes
-    this latent rather than live: the first caller to ask would have gotten a device that
-    silently lacked the ask, and the failure would have surfaced as a shader or a validation
-    error far from the request.
+    that cannot satisfy it. The tree does ask, and on both doors: ``device.PREFERRED_FEATURES``
+    goes through the shared one, while ``render/gpu_time.py``, ``tools/gpu_frame_time.py``
+    and ``tools/gpu_timestamps.py`` each carry their own ``required_features`` through this
+    explicit one. So the fall-through was never latent for that second group: each of them
+    would have gotten a device that silently lacked the ask, and the failure would have
+    surfaced as a shader or a validation error far from the request.
     """
 
     FEATURE = "depth-clip-control"

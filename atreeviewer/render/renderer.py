@@ -51,10 +51,17 @@ machine (RTX 4070 SUPER, Vulkan, wgpu 0.33.0) ``create_query_set``,
 ``resolve_query_set`` and ``begin_render_pass(timestamp_writes=...)`` all exist,
 the adapter advertises ``timestamp-query``, and a device requested with
 ``required_features=("timestamp-query",)`` yields readable 1 ns counters. The
-process wide default device this renderer draws on is requested with *no*
-features at all, so a query set on it is a validation error; enabling the
-counter would mean a second device, and buffers do not cross devices. That is
-why the honest number here is a completion wait and not a GPU timestamp, and
+process wide default device this renderer draws on is asked for
+``device.PREFERRED_FEATURES`` -- ``primitive-index`` and nothing else -- so
+``timestamp-query`` is not among its features and a query set on it is a
+validation error (a ``GPUValidationError`` on this machine). The gap is that
+list rather than the library: naming the feature in it reaches the *same*
+shared device, because the door unions the wish with what the adapter carries,
+whereas a second device would still not share buffers with the one the frame
+draws on. The ask stays a wish because a hard requirement cannot be expressed
+on the shared door at all, and no query set has been measured on a shared
+device that does carry the feature. That is why the honest number here is a
+completion wait and not a GPU timestamp, and
 :func:`atreeviewer.render.gpu_time.timestamp_probe` measures both on a dedicated
 device so the substitution stays checkable.
 

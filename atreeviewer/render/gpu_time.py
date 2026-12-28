@@ -17,13 +17,16 @@ The witness is :func:`timestamp_probe`. wgpu 0.33 does expose timestamp queries
 ``wgpu.backends.wgpu_native.extras`` -- and the adapters on the development
 machine advertise ``timestamp-query``, ``timestamp-query-inside-encoders`` and
 ``timestamp-query-inside-passes``. What blocks the renderer from using them is
-not the library but the device: the process-wide default device the renderer,
-``offscreen.py`` and rendercanvas all share carries no timestamp feature -- it
-asks for ``device.PREFERRED_FEATURES`` as wishes, which since ``8b4bcba`` means
-``primitive-index`` and nothing else -- and a query set on it fails validation
-inside ``wgpuDeviceCreateQuerySet``. Asking for the feature yields a *different*
-device, and wgpu objects do not cross devices. :func:`timestamp_probe` therefore runs on
-its own dedicated device and reports the pure GPU span, so a reader can compare
+not the library but the wish list: the process-wide default device the renderer,
+``offscreen.py`` and rendercanvas all share is asked for
+``device.PREFERRED_FEATURES`` -- ``primitive-index``, nothing else -- so
+``timestamp-query`` is not among its features and a query set on it fails
+validation inside ``wgpuDeviceCreateQuerySet``. Naming the feature in that list
+would put it on the *same* device, since the shared door unions the wish with
+what the adapter carries; what would not survive a move is the buffers, because
+wgpu objects do not cross devices. :func:`timestamp_probe` therefore keeps a
+dedicated device of its own -- the one it was measured with, carrying exactly the
+feature it asked for -- and reports the pure GPU span, so a reader can compare
 the two numbers and see how much of the completion wait is the GPU.
 
 Nothing in this module is imported by ``ui``; ``render`` must not reach upward,
@@ -236,7 +239,8 @@ def timestamp_probe() -> Dict[str, Any]:
 
     Runs on a device dedicated to the probe (``get_device`` with
     ``required_features=("timestamp-query",)``) because the shared default device is
-    requested with no features at all and answers a query set with a validation error.
+    asked for ``device.PREFERRED_FEATURES`` only -- ``primitive-index``, never this
+    feature -- and answers a query set with a validation error.
     When the feature is granted the report carries ``gpu_ms`` (the counter delta, pure GPU)
     and ``wait_ms`` (the completion wait of the same submission, the quantity the renderer
     publishes), so the substitution the renderer had to make is a measured sentence rather
