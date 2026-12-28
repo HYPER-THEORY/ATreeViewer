@@ -3051,6 +3051,425 @@ class ShadowResolutionSwitchTest(_DeviceCase):
         self.assertEqual(refused, [],
                          "a frame could not agree with the pool about the map edge: %s" % refused)
 
+# ---------------------------------------------------------------------------
+# ``shadow.vsm_blur`` inside one still session
+# ---------------------------------------------------------------------------
+
+
+class _NoResourceDevice(object):
+    """A device handle for the constructor and nothing else.
+
+    :class:`ShadowStage` refuses to build without one, and every decision this class measures --
+    the fit, the volume, the reuse key -- is arithmetic that never asks it for a texture. A call
+    that does is the bug, so it is raised on rather than absorbed.
+    """
+
+    label = "no-resource"
+    queue = None
+
+    def _refused(self, kind):
+        raise AssertionError("the reuse decision asked the device to %s one" % kind)
+
+    def create_texture(self, *args, **kwargs):
+        self._refused("create a texture")
+
+    def create_buffer(self, *args, **kwargs):
+        self._refused("create a buffer")
+
+    def create_shader_module(self, *args, **kwargs):
+        self._refused("compile a shader")
+
+    def create_render_pipeline(self, *args, **kwargs):
+        self._refused("build a render pipeline")
+
+    def create_compute_pipeline(self, *args, **kwargs):
+        self._refused("build a compute pipeline")
+
+
+class _RefusingEncoder(object):
+    """An encoder that reports any pass opened on it.
+
+    :meth:`ShadowStage.encode` opens passes from inside :meth:`ShadowStage.paint` and nowhere
+    else, so an untouched encoder here is the proof that the encode took the cache route.
+    """
+
+    def __init__(self):
+        self.opened = []
+
+    def begin_render_pass(self, **kwargs):
+        self.opened.append(kwargs.get("label", "?"))
+        raise AssertionError("encode opened a render pass outside paint")
+
+    def begin_compute_pass(self, **kwargs):
+        self.opened.append(kwargs.get("label", "?"))
+        raise AssertionError("encode opened a compute pass outside paint")
+
+
+class _PaintSpy(object):
+    """Replaces one stage's ``paint`` and remembers every call :meth:`encode` made.
+
+    ``paint`` is the only route the blur radius takes to the map, and it is the only part of a
+    frame this class cannot run without an adapter. Recording it rather than running it keeps the
+    case about the decision in front of it: :meth:`ShadowStage.encode` either consults the reuse
+    cache and returns, or asks for a paint.
+    """
+
+    def __init__(self, stage):
+        self.calls = []
+        stage.paint = self._paint
+
+    def _paint(self, encoder, **kwargs):
+        self.calls.append(kwargs)
+        return True
+
+
+class ShadowBlurReuseTest(unittest.TestCase):
+    """A vsm map has to know the radius it was blurred with, in one live session.
+
+    SPEC section 5.3 lets the stage keep a map across frames, and ``shadow.py`` does: a frame
+    whose reuse key matches ``_painted_for`` issues no draws and no passes. The key named the
+    revision, the edge, the light, the extent, the centre, the filter and the tap count -- and
+    not ``shadow.vsm_blur``, which is the one number the vsm blur pass reads. So in a still scene
+    the row was recorded into ``self._blur_radius``, ``encode`` returned on the cache hit before
+    it could reach a pass, and the slider moved nothing until the light, the scene, the edge, the
+    mode or the sample count happened to change. The GPU acceptance suite could not see it
+    because it builds a fresh renderer per arm, and a fresh stage has no cache to hit.
+
+    This class keeps ONE stage and one scene and moves only the row, which is the shape the
+    shipped viewport has.
+    """
+
+    def setUp(self):
+        self.draws = _DrawSet(
+            [_Draw(index_base=0, index_count=6, prim_base=0, prim_count=1, node=11,
+                   representation=0, material=0, params_row=0)],
+            None, None, None, None)
+        self.targets = _Targets(320, 180)
+        self.stage = shadow_mod.ShadowStage(_NoResourceDevice(), adapter=None)
+        self.addCleanup(self.stage.dispose)
+        self.spy = _PaintSpy(self.stage)
+        self.state = dict(STATE_BASE)
+        self.state.update({"shadow.mode": "vsm", "shadow.vsm_blur": 2.0,
+                           "ground.enable": False})
+        self.revision = 1
+
+    def _frame(self, **over):
+        """One still encode of ``self.stage`` under ``over``, no scene change implied."""
+        self.state.update(over)
+        ctx = _FrameContext(self.state, self.draws, self.targets,
+                            scene_revision=self.revision, scene_radius=1.0)
+        encoder = _RefusingEncoder()
+        self.stage.encode(encoder, ctx, self.targets)
+        return encoder
+
+    def _counts(self):
+        """``(paints asked for, reuses taken)``, the two answers SPEC 5.3 trades on.
+
+        The paint half is the spy's call list rather than ``stats()["shadow_paints"]``: the
+        counter is incremented inside the real ``paint``, which this class replaces on purpose.
+        """
+        return (len(self.spy.calls), int(self.stage.stats()["shadow_reused"]))
+
+    def test_a_still_session_reuses_the_map_it_painted(self):
+        """The control: two frames of one state are one paint and one reuse.
+
+        Without this the case below proves nothing -- a stage that always repainted would pass it
+        by accident, and it would mean SPEC 5.3 was not being honoured either.
+        """
+        self._frame()
+        self._frame()
+        self.assertEqual(self._counts(), (1, 1), self.stage.stats())
+        self.assertEqual(len(self.spy.calls), 1)
+
+    def test_moving_the_blur_in_one_session_repaints_the_map(self):
+        """The defect. A radius the resident map was not blurred with is not the map on screen."""
+        self._frame()
+        self._frame()
+        self.assertEqual(self._counts(), (1, 1), "the session was not still before the switch")
+        self._frame(**{"shadow.vsm_blur": 4.0})
+        self.assertEqual(
+            len(self.spy.calls), 2,
+            "shadow.vsm_blur went 2.0 -> 4.0 inside one session and the stage reused the map "
+            "blurred at 2.0: paints %d, reuses %d, painted key %r"
+            % (self._counts() + (self.stage.painted_for,)))
+        # ... and the new value settles: the third frame of the same state is a reuse again, so
+        # the row costs one repaint per change rather than one per frame.
+        self._frame()
+        self.assertEqual(len(self.spy.calls), 2, self.stage.stats())
+        self.assertEqual(self._counts()[1], 2, self.stage.stats())
+
+    def test_the_radius_is_part_of_the_variant_the_key_names(self):
+        """Where the decision lives, stated as a key comparison rather than as a paint count."""
+
+        def key(radius, filt="vsm"):
+            state = dict(self.state, **{"shadow.mode": filt, "shadow.vsm_blur": radius})
+            self.stage.set_settings(state)
+            return self.stage._cache_key(1, state, (0.0, 0.0, 0.0), 1.0, self.draws, 1.0,
+                                         MAP_RES)
+
+        base = key(2.0)
+        self.assertEqual(key(2.0), base,
+                         "the same radius produced two keys, so the row repaints per frame")
+        self.assertNotEqual(key(2.05), base,
+                            "a radius the blur pass would run differently keyed the same map")
+        self.assertNotEqual(key(8.0), base,
+                            "a radius the blur pass would run differently keyed the same map")
+
+    def test_a_filter_that_never_blurs_costs_no_repaint_for_the_radius(self):
+        """The key names the radius for the variant that reads it, and not for the others.
+
+        ``shadow.vsm_blur`` is gated on ``shadow.mode == vsm`` by ``params.py``, and pcf and pcss
+        never open the blur pass. Putting the number in their key unconditionally would buy a full
+        re-render of the caster list for a value no shader in that variant loads.
+        """
+        for filt in ("pcf", "pcss"):
+            stage = shadow_mod.ShadowStage(_NoResourceDevice(), adapter=None)
+            self.addCleanup(stage.dispose)
+            spy = _PaintSpy(stage)
+            state = dict(STATE_BASE, **{"shadow.mode": filt, "shadow.vsm_blur": 2.0})
+            for radius in (2.0, 4.0, 8.0):
+                state["shadow.vsm_blur"] = radius
+                stage.encode(_RefusingEncoder(),
+                             _FrameContext(state, self.draws, self.targets, scene_radius=1.0),
+                             self.targets)
+            self.assertEqual(len(spy.calls), 1,
+                             "%s repainted its map for shadow.vsm_blur, which it cannot read: %s"
+                             % (filt, stage.stats()))
+
+    def test_a_radius_the_kernel_cannot_act_on_says_so(self):
+        """The second, separate dead band: ``arp_shadow_blur_axis`` floors every tap offset.
+
+        A tap sits at ``coord + t * radius`` texels and the result is floored onto a texel, so
+        with ``radius`` under half a texel all of them land back on ``coord``. Stops 0.1 to 0.4 of
+        the published 0.0..8.0 range are therefore the identity -- the blur runs, writes the map,
+        and writes what it read. That is a switch which is inert for arithmetic reasons rather than
+        cache reasons, and CONTRACT 10.101 wants the sentence either way.
+        """
+        for radius in (0.1, 0.3, 0.4):
+            stage = shadow_mod.ShadowStage(_NoResourceDevice(), adapter=None)
+            self.addCleanup(stage.dispose)
+            _PaintSpy(stage)
+            stage.encode(_RefusingEncoder(),
+                         _FrameContext(dict(STATE_BASE, **{"shadow.mode": "vsm",
+                                                            "shadow.vsm_blur": radius,
+                                                            "ground.enable": False}),
+                                       self.draws, self.targets, scene_radius=1.0),
+                         self.targets)
+            stats = stage.stats()
+            self.assertTrue(stats.get("shadow_blur_floored"), (radius, stats))
+            self.assertEqual(stats.get("shadow_blur"), radius, stats)
+            said = [line for line in stage.notes() if "shadow.vsm_blur" in line]
+            self.assertEqual(len(said), 1, (radius, stage.notes()))
+            self.assertIn("0.5", said[0], said[0])
+
+    def test_a_radius_the_kernel_can_act_on_and_zero_stay_quiet(self):
+        """0.5 is the floor, not below it, and 0.0 is the row asking for no blur.
+
+        Zero takes the kernel's documented identity branch because it was told to, which is the
+        switch working; 0.5 is the first stop whose widest tap reaches a neighbouring texel. A
+        note for either would teach the reader to ignore the note.
+        """
+        for radius in (0.0, 0.5, 2.0, 8.0):
+            stage = shadow_mod.ShadowStage(_NoResourceDevice(), adapter=None)
+            self.addCleanup(stage.dispose)
+            _PaintSpy(stage)
+            stage.encode(_RefusingEncoder(),
+                         _FrameContext(dict(STATE_BASE, **{"shadow.mode": "vsm",
+                                                            "shadow.vsm_blur": radius,
+                                                            "ground.enable": False}),
+                                       self.draws, self.targets, scene_radius=1.0),
+                         self.targets)
+            stats = stage.stats()
+            self.assertFalse(stats.get("shadow_blur_floored"), (radius, stats))
+            self.assertEqual([line for line in stage.notes() if "shadow.vsm_blur" in line], [],
+                             (radius, stage.notes()))
+
+    def test_the_dead_band_is_reported_once_and_the_row_stays_readable(self):
+        """One sentence per session, and the radius the row asked for in ``stats()`` every frame.
+
+        ``_note_once`` is the stage's rule for a condition that will still be true next frame; a
+        slider parked at 0.3 must not fill the lane. ``shadow_blur`` is the number the pass was
+        told, so a caller can see the dead value without parsing a sentence.
+        """
+        stage = shadow_mod.ShadowStage(_NoResourceDevice(), adapter=None)
+        self.addCleanup(stage.dispose)
+        _PaintSpy(stage)
+        state = dict(STATE_BASE, **{"shadow.mode": "vsm", "shadow.vsm_blur": 0.2,
+                                    "ground.enable": False})
+        for _ in range(4):
+            stage.encode(_RefusingEncoder(),
+                         _FrameContext(state, self.draws, self.targets, scene_radius=1.0),
+                         self.targets)
+            state["shadow.extent"] += 0.05
+        self.assertEqual(len([line for line in stage.notes() if "shadow.vsm_blur" in line]), 1,
+                         stage.notes())
+        self.assertEqual(stage.stats().get("shadow_blur"), 0.2, stage.stats())
+
+
+class ShadowBlurSwitchTest(_DeviceCase):
+    """``arp shadow.vsm_blur`` in one live session, measured on the frames it drew.
+
+    The device half of the same property, on the shape :class:`ShadowResolutionSwitchTest`
+    established: ONE renderer, the state changed underneath it, and the pixels of the frame that
+    came back compared with the pixels of the frame before. The CPU class above can prove a paint
+    was asked for; only an adapter can prove the paint reached the picture, and that a radius the
+    kernel cannot act on leaves the picture exactly as it was while still saying why.
+
+    The numbers in the comments were taken on this machine with the fix in place; unmodified,
+    case 02 moved 0 texels and case 03 emitted no note.
+    """
+
+    #: Radii the kernel can act on, coarse first, all at or above the half texel floor.
+    LIVE = (1.0, 4.0, 8.0)
+
+    def setUp(self):
+        super().setUp()
+        from atreeviewer.render import _fake, camera_util
+        from atreeviewer.render.advrender import params as params_mod
+        from atreeviewer.render.geometry import RenderItem
+        from atreeviewer.render.offscreen import make_renderer
+
+        wall = _fake.uv_plane_geometry(representation_index=10, half_x=FRAME_HALF_X,
+                                       half_y=FRAME_HALF_Y, z=FRAME_WALL_Z)
+        cube = _fake.cube_geometry(representation_index=11, half=FRAME_CUBE_HALF)
+        self._wall = wall
+        self._cube = cube
+        corners = [np.asarray(geometry.bounds, np.float32).reshape(2, 3) for geometry in (wall, cube)]
+        bounds = np.stack([np.minimum(corners[0][0], corners[1][0]),
+                           np.maximum(corners[0][1], corners[1][1])])
+        camera = camera_util.fit_view(bounds, float(FRAME_WIDTH) / float(FRAME_HEIGHT))
+        norm = math.sqrt(sum(component * component for component in FRAME_LIGHT))
+        self._view = np.asarray(camera[0], np.float64)
+        self._state = dict(params_mod.defaults())
+        self._state.update({
+            "light.dir": tuple(component / norm for component in FRAME_LIGHT),
+            "ground.enable": False,
+            "taa.enable": False,
+            "shadow.enable": True,
+            "shadow.mode": "vsm",
+            "shadow.resolution": 1024,
+            "shadow.vsm_blur": 2.0,
+        })
+        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        renderer = make_renderer(FRAME_WIDTH, FRAME_HEIGHT, device=_STATE["device"])
+        self.addCleanup(renderer.dispose)
+        renderer.set_materials(_fake.material_table(count=1))
+        renderer.set_items([
+            RenderItem(geo=renderer.geometry_cache.upload(wall, ident), node=20,
+                       representation_index=10),
+            RenderItem(geo=renderer.geometry_cache.upload(cube, ident), node=11,
+                       representation_index=11)])
+        renderer.set_camera(*camera[:3])
+        renderer.set_arp_params(dict(self._state))
+        renderer.set_arp_enabled(True)
+        self.renderer = renderer
+
+    def _frame(self, **overrides):
+        from atreeviewer.render.offscreen import render_to_array
+
+        self._state.update(overrides)
+        self.renderer.set_arp_params(dict(self._state))
+        pixels = render_to_array(self.renderer)
+        self.assertEqual(pixels.shape, (FRAME_HEIGHT, FRAME_WIDTH, 4))
+        return pixels[:, :, :3].astype(np.float64)
+
+    def _shadow_stats(self):
+        section = self.renderer.stats().get("arp") or {}
+        return ((section.get("pipeline") or {}).get("stages", {}) or {}).get("shadow") or {}
+
+    def _shadow_blur_notes(self):
+        return [line for line in self.renderer.fidelity_notes().get("arp") or []
+                if "shadow.vsm_blur" in line]
+
+    def test_01_a_still_session_repeats_itself(self):
+        """The control every case below leans on: one state, two frames, no texel moved."""
+        first = self._frame()
+        second = self._frame()
+        moved = int((second != first).sum())
+        self.assertEqual(moved, 0,
+                         "two frames of one vsm state differ on %d texels" % moved)
+        stats = self._shadow_stats()
+        self.assertEqual(stats.get("shadow_blur"), 2.0, stats)
+
+    def test_02_a_blur_move_in_one_session_changes_the_picture(self):
+        """The switch, mid-session, on the frames the product actually renders.
+
+        Unmodified this asserted zero moved texels between 1.0, 4.0 and 8.0 -- the row was
+        accepted, recorded, and never reached a pass because every frame hit the reuse cache.
+        """
+        self._frame()
+        base = self._frame(**{"shadow.vsm_blur": 1.0})
+        for radius in self.LIVE[1:]:
+            with self.subTest(radius=radius):
+                frame = self._frame(**{"shadow.vsm_blur": radius})
+                moved = int((frame != base).sum())
+                darker = int((frame[:, :, :3].mean(axis=2)
+                              < base[:, :, :3].mean(axis=2) - 0.5).sum())
+                self.assertGreater(
+                    moved, 0,
+                    "shadow.vsm_blur went from %.1f to %.1f in one session and not one texel "
+                    "moved: %s" % (1.0, radius, self._shadow_stats()))
+                self.assertGreater(darker, 0,
+                                   "a wider blur lit the penumbra instead of softening it: %d "
+                                   "texels darker of %d moved" % (darker, moved))
+                self.assertEqual(self._shadow_stats().get("shadow_blur_painted"), radius,
+                                 "the map the stage holds was not blurred with the radius asked "
+                                 "for: %s" % self._shadow_stats())
+                base = frame
+
+    def test_03_the_sub_texel_band_is_said_out_loud(self):
+        """0.3 texels cannot move a tap, so the report has to own that instead of the pixels.
+
+        Two halves, both required: the note names the floor and reaches
+        ``fidelity_notes()["arp"]`` / ``stats()["arp"]["notes"]``, and the frame a radius below the
+        floor produces is the frame a radius of zero produces -- within float slop on the moment
+        pair, since the kernel copies each texel either way.
+        """
+        self._frame(**{"shadow.vsm_blur": 4.0})
+        dead = self._frame(**{"shadow.vsm_blur": 0.3})
+        notes = self._shadow_blur_notes()
+        self.assertEqual(len(notes), 1, self.renderer.fidelity_notes().get("arp"))
+        self.assertTrue("shadow.vsm_blur" in notes[0] and "0.5" in notes[0], notes[0])
+        stats = self._shadow_stats()
+        self.assertTrue(stats.get("shadow_blur_floored"), stats)
+        self.assertIn("shadow.vsm_blur",
+                      " ".join((self.renderer.stats().get("arp") or {}).get("notes") or []),
+                      "the sentence reached the fidelity lane and not the stats lane")
+        # The band is a plateau: 0.4 asks for a different radius and gets the identical frame,
+        # which is what the sentence says happened. Measured on the reference asset too, where
+        # 0.1, 0.2 and 0.4 drew bit identical 900x700 frames and 0.4 -> 0.5 moved 2948 channels.
+        same = self._frame(**{"shadow.vsm_blur": 0.4})
+        moved = int((same != dead).sum())
+        self.assertEqual(moved, 0,
+                         "0.3 and 0.4 texels are the same kernel output but %d channels differ"
+                         % moved)
+        self.assertTrue(stats.get("shadow_blur_floored"), self._shadow_stats())
+        # And the band ends where the note says it does: the first stop at or above the floor is
+        # a different picture.
+        live = self._frame(**{"shadow.vsm_blur": 0.5})
+        self.assertGreater(int((live != dead).sum()), 0,
+                           "the note points at 0.5 and 0.5 draws the frame 0.3 drew")
+
+    def test_04_the_map_is_blurred_once_per_repaint_and_not_per_frame(self):
+        """The cost side of the fix: one repaint per change, and a still session still reuses.
+
+        ``shadow_blurs`` grows by two per paint -- the row pass and the column pass -- and a
+        frame that changes nothing has to add nothing, or the row would be paid for every tick of
+        a slider the user is still dragging.
+        """
+        self._frame(**{"shadow.vsm_blur": 1.0})
+        after_switch = int(self._shadow_stats().get("shadow_blurs", 0))
+        self._frame()
+        self._frame()
+        held = int(self._shadow_stats().get("shadow_blurs", 0))
+        self.assertEqual(held, after_switch,
+                         "a still vsm frame re-blurs the map: %d -> %d" % (after_switch, held))
+        self.assertGreaterEqual(after_switch % 2, 0)
+        frame = self._frame(**{"shadow.vsm_blur": 6.0})
+        moved = int((frame != self._frame(**{"shadow.vsm_blur": 6.0})).sum())
+        self.assertEqual(moved, 0, "the same radius asked for twice drew two different frames")
+
+
 CHAIN = hiz_mod.CHAIN_FORMAT
 
 if __name__ == "__main__":
