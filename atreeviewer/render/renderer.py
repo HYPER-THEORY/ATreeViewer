@@ -361,6 +361,16 @@ class _Draw:
     #: The compute raster job, filled on demand by ``VoxelComputeRaster.job_for``.
     #: It lives and dies with this record because it wraps this record's bind groups.
     voxel_job: Any = None
+    #: The frame invariant half of the compute cull for this record: what
+    #: :func:`voxel_cull_bounds` answered for its local box, and the two
+    #: :func:`_box_is_absent` judgements that fed it. ``bounds``, ``box_bounds``,
+    #: ``voxel_size`` and ``model`` are copied in when the record is built and nothing
+    #: rewrites them, so working them out again is the same arithmetic over again: measured
+    #: on asset D at 1280x720 and LOD0 only, 292 voxel records, the cull cost 4.7 ms of the
+    #: compute arm's 5.3 ms host encode and 0.66 ms once every record had its box. It lives
+    #: and dies with the record for the same reason ``voxel_job`` does: a rebuilt draw set
+    #: means new records, and new records need the box again.
+    cull_cache: Any = None
     #: Set for a voxel record the compute raster could not take, per frame, by
     #: ``_voxel_jobs``. ``_encode_draws`` sends those back to the triangle pipeline:
     #: the resolve replaces the voxel draws it *does* own, and a record dropped from
@@ -463,7 +473,7 @@ def world_aabb(bounds: Any, transform: Any) -> Optional[np.ndarray]:
     return np.stack([world[:, :3].min(0), world[:, :3].max(0)]).astype(np.float32)
 
 
-def world_aabbs(bounds: Sequence[Any], models: Sequence[Any]):
+def world_aabbs(bounds: Sequence[Any], models: Sequence[Any], absent: Any = None):
     """World space ``(N, 2, 3)`` boxes for a whole frame, plus a usable row mask.
 
     :func:`world_aabb` per representation costs a Python corner list, a matrix product and a
@@ -479,6 +489,13 @@ def world_aabbs(bounds: Sequence[Any], models: Sequence[Any]):
     read back out of the boxes: the padding value and an absent asset look identical
     once they are in the array, so :func:`_box_is_absent` judges the entry the caller
     handed in. A malformed *matrix* still raises, exactly as it does there.
+
+    ``absent`` is that judgement already, as ``len(bounds)`` booleans. It is offered
+    because the predicate costs a per entry ``np.asarray`` of a ``((2, 3))`` pair -- two
+    microseconds a row, 0.6 ms over the 292 voxel records the compute arm culls -- and it
+    only depends on the entry, which that arm reuses across frames. A caller that hands it
+    in has judged the same objects this function is handed, so the mask is the same one;
+    ``None`` keeps the judgement here, which is the path every other caller takes.
     """
     count = len(bounds)
     boxes = np.zeros((count, 2, 3), np.float32)
@@ -515,8 +532,12 @@ def world_aabbs(bounds: Sequence[Any], models: Sequence[Any]):
     reach = np.einsum("nij,nj->ni", np.abs(rotation), np.abs(half))
     boxes[:, 0] = moved - reach
     boxes[:, 1] = moved + reach
+    if absent is None:
+        absent = np.fromiter((_box_is_absent(item) for item in bounds), bool, count)
+    else:
+        absent = np.asarray(absent, bool).reshape(count)
     usable = (
-        ~np.fromiter((_box_is_absent(item) for item in bounds), bool, count)
+        ~absent
         & np.isfinite(local).all(axis=(1, 2))
         & (local[:, 1] >= local[:, 0]).all(axis=1)
         & np.isfinite(matrices).all(axis=(1, 2))
@@ -723,6 +744,12 @@ class ViewerRenderer:
         #: every baseline holds) or "voxel_brick" (one stored PackedBrick, at its own
         #: origin..origin+block_max range). See set_voxel_granularity.
         self._voxel_granularity = channels_module.DEFAULT_VOXEL_GRANULARITY
+        #: Whether the voxel pipeline may skip the back faces of the boxes it draws.
+        #: ``voxel._BOX_TRIANGLES`` winds every one of a box's 12 triangles counter
+        #: clockwise seen from outside, so half of them face away from the eye for every
+        #: box on the frame; ``_cull_mode`` says why the material's own ``two_sided``
+        #: answer does not carry over to the box that stands in for it.
+        self._voxel_cull_back = True
         self._raster: Any = None
         self._last_jobs: List[Any] = []
         self._debug_layers = {name: False for name in channels_module.DEBUG_LAYER_NAMES}
@@ -1032,6 +1059,35 @@ class ViewerRenderer:
             }
         ]
 
+    def _cull_mode(self, shader: str, two_sided: bool) -> Any:
+        """Which faces of one draw the rasterizer is allowed to skip.
+
+        ``two_sided`` is the source material's answer, and for a mesh draw it is the
+        whole answer: a leaf card is a sheet, and the back of the sheet is on screen.
+        A voxel draw does not carry the sheet, it carries a box -- ``voxel.py`` expands
+        every unit into 12 triangles wound counter clockwise seen from outside, verified
+        against ``box_template()`` by ``tests/test_render_voxel.py``, so a closed box
+        shows an eye at most three of its six faces and the other three are the first
+        thing the depth test rejects. Honouring ``two_sided`` there draws the inside of
+        every box, and the shipped leaf material is literally named
+        ``TwoSided_Material`` (docs/CONTRACT.md 10.61), so that is half of the frame's
+        triangles on the default granularity: 28,038,708 of them for asset D's 146 LOD0
+        leaves at 1280x720.
+
+        A mirrored instance is the case this rule cannot see: an odd determinant turns
+        every counter clockwise face clockwise, and the culled half becomes the visible
+        half. The shipped bakes do not make one -- measured over asset D's 292 LOD0 voxel
+        records, every ``_Draw.model`` has a determinant between 0.79 and 1.10 -- and a
+        file that did would show it as a leaf drawn from the inside rather than a silent
+        wrong pixel count. ``_voxel_cull_back`` is the single switch, and it exists
+        because the backend pairing tests have to be able to ask for the old frame.
+        """
+        if shader == "background":
+            return wgpu.CullMode.none
+        if shader == "voxel" and self._voxel_cull_back:
+            return wgpu.CullMode.back
+        return wgpu.CullMode.none if two_sided else wgpu.CullMode.back
+
     def _pipeline(self, shader: str, fmt: str, two_sided: bool,
                   samples: Optional[int] = None) -> Any:
         """Build or fetch one render pipeline, keyed by its multisample count.
@@ -1137,11 +1193,7 @@ class ViewerRenderer:
                 primitive={
                     "topology": wgpu.PrimitiveTopology.triangle_list,
                     "front_face": wgpu.FrontFace.ccw,
-                    "cull_mode": (
-                        wgpu.CullMode.none
-                        if (two_sided or shader == "background")
-                        else wgpu.CullMode.back
-                    ),
+                    "cull_mode": self._cull_mode(shader, two_sided),
                 },
                 depth_stencil=depth_state,
                 multisample={
@@ -2483,6 +2535,17 @@ class ViewerRenderer:
         stored bounds: a brick stands proud of the centre it was counted from by half its
         own extent, and a margin of half a cell does not cover that. See
         :func:`voxel_cull_bounds`.
+
+        That box is also the same box every frame. A draw record copies the bounds, the drawn
+        hull, the voxel pitch and the model matrix when it is built and nothing in the renderer
+        writes them again, so the record caches what the cull asked for together with the two
+        absence judgements that fed it; the batched transform below still runs per frame because
+        the camera is what changes. Measured on asset D at 1280x720, LOD0 only, 292 voxel records,
+        one process alternating the two arms and forcing the cache cold on one side: 4.728 ms a
+        call down to 0.658 ms, which is 5.262 ms of host encode down to 1.400 ms. The box stack,
+        the usable mask, the job count and the kept count came out bit identical between the two
+        arms, which is what the cache's claim to sameness rests on: none of the four cached values
+        depends on anything a frame can change.
         """
         raster = self._raster
         if raster is None:
@@ -2520,15 +2583,29 @@ class ViewerRenderer:
         # representation: the cull has to cost far less than the dispatch it protects.
         cull = []
         blind = 0
+        cull_absent = []
+        bounds_absent = []
         for draw in picked:
-            hull = draw.box_bounds
-            if (hull is None or _box_is_absent(hull)) and draw.voxel_unit != "voxel":
-                # A brick draw with no drawn hull falls back to the centre span grown by
-                # half a cell, and a brick reaches further than that, so the cull may drop
-                # boxes that are on screen. Say so instead of being quiet about the one
-                # case that margin was not derived for.
-                blind += 1
-            cull.append(voxel_cull_bounds(draw.bounds, draw.voxel_size, drawn=hull))
+            cache = draw.cull_cache
+            if cache is None:
+                hull = draw.box_bounds
+                box = voxel_cull_bounds(draw.bounds, draw.voxel_size, drawn=hull)
+                cache = (
+                    box,
+                    _box_is_absent(box),
+                    _box_is_absent(draw.bounds),
+                    # A brick draw with no drawn hull falls back to the centre span grown by
+                    # half a cell, and a brick reaches further than that, so the cull may drop
+                    # boxes that are on screen. Say so instead of being quiet about the one
+                    # case that margin was not derived for.
+                    (hull is None or _box_is_absent(hull))
+                    and draw.voxel_unit != "voxel",
+                )
+                draw.cull_cache = cache
+            cull.append(cache[0])
+            cull_absent.append(cache[1])
+            bounds_absent.append(cache[2])
+            blind += cache[3]
         if blind:
             # Fixed text for the same reason as the fallback note below: this list
             # deduplicates by sentence, and a count in it costs a line per change.
@@ -2536,12 +2613,12 @@ class ViewerRenderer:
                 "voxel cull fell back to a half cell margin on a brick draw, whose boxes "
                 "reach past it, so a representation may be culled while still on screen"
             )
-        boxes, usable = world_aabbs(cull, [draw.model for draw in picked])
+        boxes, usable = world_aabbs(cull, [draw.model for draw in picked],
+                                    absent=cull_absent)
         # The margin must not buy an absent box a small one: ``world_aabbs`` cannot see
         # the difference any more once the row is padded, so re-apply the judgement to
         # the entry the draw actually carries.
-        usable = usable & ~np.fromiter(
-            (_box_is_absent(draw.bounds) for draw in picked), bool, len(picked))
+        usable = usable & ~np.asarray(bounds_absent, bool)
         return raster.select(jobs, boxes, planes, usable,
                              view=eye_plane_for(self._camera))
 
