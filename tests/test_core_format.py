@@ -3865,7 +3865,7 @@ def batch_and_sweep(res, label):
 class HierarchyProjectionAssetTest(unittest.TestCase):
     """The batch projection must agree with the per node API on real trees.
 
-    Tier A is 2361 nodes deep 11, tier D 291, and both are checked row by row
+    Tier A is 2367 nodes deep 11, tier D 296, and both are checked row by row
     against ``node_summary`` and ``default_representation`` and against the
     independent recursive ``dfs_reference``. The cost half of the contract 10.23
     argument lives here too: one test proves the build makes no per node calls.
@@ -4191,7 +4191,7 @@ class HierarchyProjectionAssetTest(unittest.TestCase):
         just moving the per node cost somewhere else. The eight recorded labels are
         the A/B/C/D table the wave report quotes: absolute milliseconds are reported
         and never asserted, and the scaling of the batch side across four row counts
-        (291, 1235, 1573, 2361) is read from those records rather than gated here,
+        (296, 1240, 1579, 2367) is read from those records rather than gated here,
         because a sub millisecond sample is too close to the timer resolution to be a
         budget. The structural half of the same claim is
         ``test_projection_does_not_call_the_per_node_api``, which refuses to let any

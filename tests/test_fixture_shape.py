@@ -65,8 +65,8 @@ node record) is not two. Split by node kind, the shipped files say a leaf -- the
 ``child0`` is the invalid index, docs/FORMAT.md:316 -- stores its archetype's whole ladder, and an
 internal node stores exactly one proxy row::
 
-    A real leaf n=1181  hist={4: 251, 5: 572, 6: 264, 7: 94}  branch hist={1: 1186}  indices=7292
-    D real leaf n=146   hist={4: 101, 5: 45}                  branch hist={1: 150}   indices=779
+    A real leaf n=1181  hist={5: 251, 6: 509, 7: 63, 8: 264, 9: 94}  branch hist={1: 1186}  indices=8894
+    D real leaf n=146   hist={5: 101, 6: 45}                  branch hist={1: 150}   indices=925
 
 The value 2 appears in no shipped histogram, and a replica of the shape the round 6 note described
 would therefore be a shape no shipped bake has. That half of the suite is ``FixtureNodeShapeTest``:
