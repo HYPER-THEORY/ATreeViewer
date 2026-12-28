@@ -1076,6 +1076,304 @@ class TestAoCpuHelpers(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# The contact start ceiling (CPU tier: the clamp is a device-free fact)
+# ---------------------------------------------------------------------------
+
+
+class TestContactStartCeiling(unittest.TestCase):
+    """An inert half of ``contact.min_distance`` has to name its ceiling.
+
+    The row is published 0.0..0.2 step 0.002 with a default of 0.01, and ``cs_contact``
+    clamps the start to half the march distance before it derives the step:
+
+        let length_max = max(par.contact_length * scene_r, 1.0e-4);
+        let start = clamp(par.contact_min_distance * scene_r, 0.0, length_max * 0.5);
+
+    At the shipped ``contact.length`` of 0.14 that ceiling is 0.07, so stops
+    0.072..0.200 -- 65 of the 101 a caller can reach -- are one identical frame, and
+    nothing outside the shader says which of them the picture ever saw. The rule this
+    pins is the project rule: a switch that did nothing explains what limited it. The
+    explanation is one line on ``stats()["arp"]["notes"]``, and these cases sweep the
+    published range against a device-free stub of the stage state, so the wording, the
+    boundary and the count are measured rather than asserted from the shader.
+    """
+
+    def setUp(self):
+        self.spec = params_mod.spec("contact.min_distance")
+        self.length_default = float(params_mod.default("contact.length"))
+
+    def published(self):
+        """Every stop the row advertises, off its own bounds and step."""
+        count = int(round((self.spec.maximum - self.spec.minimum) / self.spec.step))
+        return [self.spec.minimum + index * self.spec.step
+                for index in range(count + 1)]
+
+    def ctx(self, **over):
+        """One stage state as ``encode`` sees it: the keys, and maybe a camera block."""
+        state = {"contact.enable": True, "gtao.enable": False, "dfao.enable": False,
+                 "contact.length": self.length_default,
+                 "contact.min_distance": self.spec.default}
+        camera = over.pop("camera", None)
+        state.update(over)
+        return type("C", (), {"state": state, "camera": camera})()
+
+    def notes_at(self, **over):
+        stage = AoStage(_FakeDevice())
+        stage._note_contact_start(self.ctx(**over))
+        return stage.notes()
+
+    def test_the_shader_still_clamps_where_this_file_mirrors_it(self):
+        """The mirror is only honest while it matches the entry line for line.
+
+        ``arp_ao.wgsl`` is the authority and ``ao.py`` quotes it, so the two lines are
+        pinned by text here: an edit that moves the clamp fails this case and forces the
+        mirror to be re-read, instead of leaving a note that describes a march the GPU no
+        longer runs.
+        """
+        with open(os.path.join(SHADER_DIR, "arp_ao.wgsl"), encoding="utf-8") as handle:
+            text = handle.read()
+        entry = text[text.index("fn cs_contact("):]
+        entry = entry[:entry.index("\n}") + 2]
+        self.assertEqual(1, entry.count(
+            "let length_max = max(par.contact_length * scene_r, 1.0e-4);"))
+        self.assertEqual(1, entry.count(
+            "let start = clamp(par.contact_min_distance * scene_r, 0.0, "
+            "length_max * 0.5);"))
+        # ``start`` is the key's only read, which is what makes the clamped stops a
+        # identical march rather than a weaker one: definition, step_world, travelled.
+        self.assertEqual(3, len(re.findall(r"\bstart\b", entry)),
+                         "cs_contact reads its clamped start a different number of times "
+                         "than the mirror in ao.py assumes")
+
+    def test_the_sweep_notes_exactly_the_inert_stops(self):
+        """A note for every stop past half of ``contact.length`` and none below it.
+
+        The expectation is the law stated in decimal, independently of the mirror: a stop
+        is inert iff it is greater than half the march distance. 65 of the 101 published
+        stops are, and the boundary stop 0.07 is honoured -- it sits on the ceiling, and
+        the entry's clamp keeps a value that does not exceed it.
+        """
+        stops = self.published()
+        self.assertEqual(101, len(stops))
+        self.assertAlmostEqual(0.002, self.spec.step, places=9)
+        self.assertAlmostEqual(0.2, self.spec.maximum, places=9)
+        half = round(self.length_default / 2.0, 6)
+        inert = []
+        for value in stops:
+            notes = self.notes_at(**{"contact.min_distance": value})
+            self.assertLessEqual(len(notes), 1,
+                                 "one stop wrote %d notes" % len(notes))
+            if round(float(value), 6) > half:
+                self.assertEqual(1, len(notes),
+                                 "min_distance %.3f is past the %.3f ceiling and said "
+                                 "nothing" % (value, half))
+                inert.append(value)
+            else:
+                self.assertEqual([], notes,
+                                 "min_distance %.3f reaches the march and was reported "
+                                 "anyway" % (value,))
+        self.assertEqual(65, len(inert),
+                         "%d of the 101 published stops were inert, not the audited 65"
+                         % len(inert))
+        self.assertAlmostEqual(0.072, min(inert), places=6)
+        self.assertAlmostEqual(0.200, max(inert), places=6)
+
+    def test_the_note_names_the_effective_value_and_the_key_that_gates_it(self):
+        """Whoever reads the reply learns both numbers and who owns the ceiling."""
+        notes = self.notes_at(**{"contact.min_distance": 0.15})
+        self.assertEqual(1, len(notes))
+        line = notes[0]
+        for token in ("contact.min_distance", "0.1500", "0.0700", "contact.length"):
+            self.assertIn(token, line, line)
+        self.assertEqual(len(line.splitlines()), 1, line)
+        self.assertTrue(line.isascii(), line)
+        self.assertTrue(all(ord(char) < 128 for char in line))
+
+    def test_the_ceiling_follows_contact_length_and_not_a_hardcoded_number(self):
+        """The note reports the bound of *this* frame, so it moves with the gate.
+
+        A wide march honours a 0.15 start; a narrow one caps it at 0.05. The ceiling in
+        the sentence tracks ``contact.length`` in both, because that is the only reading
+        under which the note and the pass agree.
+        """
+        wide = self.notes_at(**{"contact.min_distance": 0.15, "contact.length": 0.4})
+        self.assertEqual([], wide,
+                         "a 0.4 march has room for a 0.15 start and said something")
+        narrow = self.notes_at(**{"contact.min_distance": 0.15, "contact.length": 0.1})
+        self.assertEqual(1, len(narrow))
+        self.assertIn("0.0500", narrow[0], narrow[0])
+
+    def test_a_scene_radius_cancels_out_of_the_ceiling(self):
+        """The entry scales both sides by ``cam.eye.w``, so the note must not depend on it.
+
+        The two ``1.0e-4`` floors are the only world-unit terms, and they bite far below
+        any radius a session frames, which is why a state with no camera block reads as
+        radius 1.0 and still agrees with the pass.
+        """
+        for radius in (0.2, 1.0, 40.0):
+            cam = np.zeros(96, np.float32)
+            cam[83] = radius
+            notes = self.notes_at(**{"contact.min_distance": 0.15,
+                                     "contact.length": 0.14,
+                                     "camera": cam.tobytes()})
+            self.assertEqual(1, len(notes), "radius %s: %s" % (radius, notes))
+            self.assertIn("clamped to 0.0700", notes[0], notes[0])
+        self.assertEqual(self.notes_at(**{"contact.min_distance": 0.15}),
+                         self.notes_at(**{"contact.min_distance": 0.15,
+                                          "camera": np.ones(96, np.float32).tobytes()}))
+
+    def test_an_unreadable_state_writes_no_note(self):
+        """The mirror refuses what the entry could not clamp, instead of guessing.
+
+        ``coerce`` keeps a CLI state inside 0..0.2, so these shapes only arrive from a
+        hand-built dict, and a sentence about a march nobody ran is worse than silence.
+        """
+        for value in (None, "wide", float("nan"), float("inf"), -1.0):
+            self.assertEqual([], self.notes_at(**{"contact.min_distance": value}),
+                             "min_distance %r produced a note" % (value,))
+
+    def test_the_note_is_a_frame_note_and_not_a_session_one(self):
+        """It names the value the caller has on the switch now.
+
+        ``encode`` clears the frame notes and ``reset`` clears them too, so a start lifted
+        back under the ceiling stops being reported in the same frame. The box-ceiling
+        sentence beside it is deliberately the other shape -- once per session -- because
+        a scene that overflows the table stays overflowing every frame.
+        """
+        stage = AoStage(_FakeDevice())
+        stage._note_contact_start(self.ctx(**{"contact.min_distance": 0.15}))
+        self.assertEqual(1, len(stage.notes()))
+        stage._notes = []                       # what encode() does every frame
+        stage._note_contact_start(self.ctx(**{"contact.min_distance": 0.01}))
+        self.assertEqual([], stage.notes(), "an honoured start was still reported")
+        stage._notes = []
+        stage._note_contact_start(self.ctx(**{"contact.min_distance": 0.15}))
+        self.assertEqual(1, len(stage.notes()))
+        # ``reset`` re-arms the session ceiling sentence and leaves a frame note to the
+        # next encode, which is this stage's existing split; ``dispose`` clears both.
+        stage.reset("state")
+        self.assertEqual(1, len(stage.notes()))
+        stage.dispose()
+        self.assertEqual([], stage.notes())
+
+    def test_encode_puts_the_note_on_the_lane_before_the_pass_can_fail(self):
+        """Wired into the frame, and not only into a helper nothing calls.
+
+        The clamp is a fact about the parameters, so it belongs on the lane even for a
+        block whose pipeline cannot be built: the device here is a stub, the contact pass
+        fails into its own skip note, and both sentences stand together.
+        """
+        stage = AoStage(_FakeDevice())
+        stage.encode(None, self.ctx(**{"contact.min_distance": 0.15}),
+                     type("T", (), {})())
+        notes = stage.notes()
+        self.assertEqual(0, stage.lane_mask & LANE_CONTACT)
+        self.assertTrue(any("min_distance" in line for line in notes), notes)
+        self.assertTrue(any("skipped" in line for line in notes), notes)
+        for line in notes:
+            self.assertEqual(len(line.splitlines()), 1)
+            self.assertTrue(line.isascii())
+
+    def test_the_mirror_matches_the_entry_over_a_grid_of_march_lengths(self):
+        """The clamp replayed by hand against the mirror, for every published stop.
+
+        The expected column is the shader's own arithmetic in the shader's own order
+        (world units, then back to radii) with no call into ``ao.py``. The two have to
+        agree on which stops survive or the note is a second opinion, not a report.
+        """
+        for length in (0.14, 0.3, 0.6, 0.0):
+            length_max = max(np.float32(length) * np.float32(1.0), np.float32(1.0e-4))
+            ceiling = float(np.float32(length_max * np.float32(0.5)))
+            for value in self.published():
+                asked = float(np.float32(value))
+                want = min(max(asked, 0.0), ceiling)
+                got = ao_mod.contact_start_distance(value, length)
+                self.assertIsNotNone(got)
+                self.assertEqual(asked, got[0])
+                self.assertEqual(want, got[1],
+                                 "length %s stop %s: mirror %r, entry %r"
+                                 % (length, value, got[1], want))
+                self.assertEqual(want < asked, got[1] < got[0])
+
+
+# ---------------------------------------------------------------------------
+# The defaults ao.py falls back to are the table's, not a second copy of its own
+# ---------------------------------------------------------------------------
+
+
+class TestFallbackDefaultsMatchTheTable(unittest.TestCase):
+    """One source of truth for a DFAO value, including the fallback of a partial state.
+
+    ``_ensure_field`` reads ``dfao.resolution`` and ``dfao.range`` and ``_field_res``
+    reads the edge again, each through ``_val`` -- which hands back the caller's own
+    fallback when a state omits the key. Those were 32 and 0.25 against a table shipping
+    64 and 0.5, so a bare state built a 32-cubed volume and then priced a 32-cubed
+    scratch for it while ``stats()`` and every documented number described 64. Reachable
+    only around ``ViewerRenderer.set_arp_params`` (which normalises), and unreachable
+    through the CLI, which is exactly why it survived: two declared defaults, neither
+    wrong on its own, disagreeing with the table and with each other.
+    """
+
+    def test_the_module_fallbacks_are_the_table_defaults(self):
+        self.assertEqual(int(params_mod.default("dfao.resolution")),
+                         ao_mod._DFAO_RESOLUTION_DEFAULT)
+        self.assertEqual(float(params_mod.default("dfao.range")),
+                         ao_mod._DFAO_RANGE_DEFAULT)
+        self.assertEqual(float(params_mod.default("contact.length")),
+                         ao_mod._CONTACT_LENGTH_DEFAULT)
+        self.assertEqual(float(params_mod.default("contact.min_distance")),
+                         ao_mod._CONTACT_MIN_DISTANCE_DEFAULT)
+
+    def test_a_bare_state_sizes_the_volume_and_the_signature_at_the_table(self):
+        """One reading, one number: the texture edge, the scratch cost and the key."""
+        class _Sized(_TableDevice):
+            def __init__(self):
+                _TableDevice.__init__(self)
+                self.sizes = []
+
+            def create_texture(self, **kwargs):
+                self.sizes.append(tuple(kwargs["size"]))
+                return _TableDevice.create_texture(self, **kwargs)
+
+        boxes = [(np.array([0, 0, 0], np.float32),
+                  np.array([1, 1, 1], np.float32), 1.0)]
+        device = _Sized()
+        stage = AoStage(device)
+        ctx = type("C", (), {"draws": _Draws(signature=1), "scene_aabb": None,
+                             "state": {}})()
+        want_res = int(params_mod.default("dfao.resolution"))
+        want_rng = round(float(params_mod.default("dfao.range")), 6)
+        self.assertTrue(stage._ensure_field(ctx, boxes), "a bare state built no volume")
+        self.assertEqual([(want_res, want_res, want_res)], device.sizes)
+        self.assertEqual(want_res, stage._field_res(ctx))
+        self.assertEqual((want_res, want_rng),
+                         (stage._dfao_key[1], stage._dfao_key[2]),
+                         "the rebuild key priced a range the table does not declare")
+
+    def test_a_state_that_names_the_keys_still_wins(self):
+        """The fallback is a fallback: a state that spells a key is never overruled."""
+        stage = AoStage(_FakeDevice())
+        named = type("C", (), {"state": {"dfao.resolution": 16,
+                                         "dfao.range": 0.3}})()
+        self.assertEqual(16, stage._field_res(named))
+        small = type("C", (), {"state": {"dfao.resolution": 1}})()
+        self.assertEqual(4, stage._field_res(small), "the volume floor moved")
+
+    def test_no_private_default_is_left_in_the_dfao_readings(self):
+        """Two readings, zero literals: the shipped source carries no second copy.
+
+        The divergence was invisible because each number looked reasonable on its own.
+        Pinning the absence of the old pair is cheap, and it is what stops the next edit
+        from re-introducing one rather than reading the table.
+        """
+        with open(ao_mod.__file__, encoding="utf-8") as handle:
+            source = handle.read()
+        for needle in ('"dfao.resolution", 32', '"dfao.range", 0.25'):
+            self.assertNotIn(needle, source,
+                             "ao.py carries a private default again: %s" % needle)
+
+
+# ---------------------------------------------------------------------------
 # The cs_dfao_build gate (CPU tier: the dispatch is a device-free fact)
 # ---------------------------------------------------------------------------
 
