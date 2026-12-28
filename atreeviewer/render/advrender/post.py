@@ -15,7 +15,12 @@ State the stage owns (all resettable, all disposable):
 * history pair  ping-pong of pre-tonemap linear images. The
   ``history_a``/``history_b`` views of SPEC section 6.1 are used when the
   targets holder carries BOTH; the stage creates its own pair otherwise and
-  only destroys what it created.
+  only destroys what it created. A borrowed pair is ADOPTED, not remembered:
+  it belongs to the holder, the holder belongs to an extent, so a resize (and
+  a ``reset``, which is how the pipeline reports one) drops the bindings and
+  the next frame takes the pair of the extent it is actually drawing. The
+  passes below address the pair by texel coordinate, so a view of the previous
+  extent would read its outer ring out of bounds and answer transparent black.
 * SMAA pair     edge/weights attachments, allocated ONLY when the degrade path
   is actually taken -- "disabled enables must not allocate their texture".
 * prev product  the previous frame's unjittered ``proj * view``, which is the
@@ -327,6 +332,23 @@ class PostStage:
             except Exception:  # noqa: BLE001
                 pass
 
+    def _drop_borrowed_views(self) -> None:
+        """Unadopt dev6's history pair, destroying nothing of it.
+
+        A borrowed view names a texture of the extent the holder was built at, so it is
+        size-keyed state even though this stage did not allocate it -- and
+        :meth:`_drop_size_textures` cannot reach it, because a borrowed key is by
+        definition absent from ``_textures``. Held across a resize it is worse than stale:
+        the pair keeps the PREVIOUS extent alive (the pool caches its sets), so every
+        coordinate the TAA and tone passes use stays legal, and only the texels outside
+        the old box come back as the out-of-bounds read they are. Dropping the bindings
+        here is what makes ``context.py``'s "history lives with the extent it was drawn
+        at" true of this stage as well as of the holder.
+        """
+        for key in list(self._external):
+            self._views.pop(key, None)
+            self._external.discard(key)
+
     def _white_view(self):
         """1x1 rgba16float (1,1,1,1): bound for lanes that never ran."""
         if "white" not in self._textures:
@@ -602,6 +624,9 @@ class PostStage:
             # is not a resize, and noting it would read as history loss.
             cold = self._size == (0, 0)
             self._drop_size_textures()
+            # The pair borrowed from this frame's holder is sized with it, so a new
+            # extent invalidates the binding exactly like a texture of this stage's.
+            self._drop_borrowed_views()
             self._size = (width, height)
             self._last_cam = None
             if not cold:
@@ -810,17 +835,29 @@ class PostStage:
         self._timings["tone_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
 
     def _ensure_history_views(self, targets) -> None:
-        """Use dev6's history pair when the holder carries both, else our own."""
-        if self._read in self._views and self._write in self._views:
-            return
+        """Use dev6's history pair when the holder carries both, else our own.
+
+        Re-adoption is by IDENTITY, not by "do I already have something": the pair is the
+        holder's, the holder is per extent, and a resize hands over a different pair. An
+        early return on mere presence kept the pair of the extent before the resize bound
+        into ``cs_taa`` and into the tone pass, which reads the frame's whole new box out of
+        a texture that stops at the old one.
+        """
         ext_a = getattr(targets, "history_a_view", None)
         ext_b = getattr(targets, "history_b_view", None)
         if ext_a is not None and ext_b is not None:
-            self._views["history_a"] = ext_a
-            self._views["history_b"] = ext_b
-            self._external.update(("history_a", "history_b"))
+            if (self._views.get("history_a") is not ext_a
+                    or self._views.get("history_b") is not ext_b):
+                self._views["history_a"] = ext_a
+                self._views["history_b"] = ext_b
+                self._external.update(("history_a", "history_b"))
             return
         for key in ("history_a", "history_b"):
+            if key in self._external:
+                # Borrowed from a holder that no longer names a pair: another set's
+                # texture is not this frame's history either way.
+                self._views.pop(key, None)
+                self._external.discard(key)
             if key in self._views:
                 continue
             self._2d_texture(key, "rgba16float",
@@ -859,6 +896,10 @@ class PostStage:
 
     def reset(self, reason: str) -> None:
         self._clear(single_line_ascii(reason) or "reset")
+        # The caller resets for a size change it detected on the holder, and the borrowed
+        # pair belongs to that holder: forget it so the next frame adopts the pair of the
+        # extent it is actually drawing, rather than this stage's memory of the last one.
+        self._drop_borrowed_views()
 
     def dispose(self) -> None:
         # Only textures this stage created are destroyed; dev6's views die with
