@@ -117,7 +117,7 @@ class CompletionSentinel:
                     usage=int(wgpu.BufferUsage.COPY_DST) | int(wgpu.BufferUsage.MAP_READ),
                 )
         except Exception as exc:
-            self._error = "%s: %s" % (type(exc).__name__, _one_line(str(exc)))
+            self._error = _refusal(exc)
             self._src = None
             self._dst = None
             self.refused += 1
@@ -134,7 +134,7 @@ class CompletionSentinel:
             # An encoder that will not take the copy is an encoder about to fail anyway;
             # the frame reports its own error, and this lane reports only that it measured
             # nothing.
-            self._error = "%s: %s" % (type(exc).__name__, _one_line(str(exc)))
+            self._error = _refusal(exc)
             self.refused += 1
             return False
         return True
@@ -152,14 +152,14 @@ class CompletionSentinel:
         try:
             self._dst.map_sync(wgpu.MapMode.READ)
         except Exception as exc:
-            self._error = "%s: %s" % (type(exc).__name__, _one_line(str(exc)))
+            self._error = _refusal(exc)
             self.refused += 1
             return None
         try:
             raw = bytes(self._dst.read_mapped()[:4])
             done = time.perf_counter()
         except Exception as exc:
-            self._error = "%s: %s" % (type(exc).__name__, _one_line(str(exc)))
+            self._error = _refusal(exc)
             self.refused += 1
             return None
         finally:
@@ -192,6 +192,20 @@ class CompletionSentinel:
 def _one_line(text: str) -> str:
     """First line of a device message, with the control characters that follow it dropped."""
     return " ".join(str(text).split())[:200]
+
+
+#: The most characters a refusal may occupy, prefix counted. The witness test quotes it.
+ERROR_BUDGET = 200
+
+
+def _refusal(exc: BaseException) -> str:
+    """``TypeName: first line``, clamped with the type name counted.
+
+    :func:`_one_line` bounds the message, and every caller puts a type name in front of
+    it, so a device message at the bound arrives longer than the bound and a refusal stops
+    fitting the one line it promised to be.
+    """
+    return ("%s: %s" % (type(exc).__name__, _one_line(str(exc))))[:ERROR_BUDGET]
 
 
 #: Workgroup size of :data:`PROBE_SHADER`, and the iteration count that makes the span long
@@ -249,7 +263,7 @@ def timestamp_probe() -> Dict[str, Any]:
     try:
         adapter, device, queue = get_device(required_features=(TIMESTAMP_FEATURE,))
     except Exception as exc:
-        report["error"] = "%s: %s" % (type(exc).__name__, _one_line(str(exc)))
+        report["error"] = _refusal(exc)
         return report
     info = getattr(adapter, "info", None) or {}
     report["adapter"] = _one_line(str(info.get("device") or info.get("description") or ""))
@@ -336,7 +350,7 @@ def timestamp_probe() -> Dict[str, Any]:
         if not report["ok"]:
             report["error"] = "the two counters came back identical or out of order"
     except Exception as exc:
-        report["error"] = "%s: %s" % (type(exc).__name__, _one_line(str(exc)))
+        report["error"] = _refusal(exc)
     try:
         sentinel.dispose()
     except Exception:

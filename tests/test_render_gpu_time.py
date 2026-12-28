@@ -407,6 +407,17 @@ class TimestampWitnessTest(unittest.TestCase):
             self.assertIsInstance(report["wait_ms"], float, report)
             self.assertGreater(report["wait_ms"], 0.0, report)
 
+    def test_a_refusal_is_bounded_after_its_prefix_is_added(self):
+        # The bound above is on the composed string, and the message alone is what
+        # ``_one_line`` clamps, so a device answer at the bound arrives over it. That is
+        # how a card under memory pressure turned a passing witness into a failing one:
+        # the refusal was honest, it was just nineteen characters too tall.
+        exc = RuntimeError("Validation Error" + " x" * 300 + "\nIn wgpuDeviceCreateBuffer")
+        text = gpu_time._refusal(exc)
+        self.assertLessEqual(len(text), gpu_time.ERROR_BUDGET, text)
+        self.assertTrue(text.startswith("RuntimeError: "), text[:40])
+        self.assertNotIn("\n", text, text)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
