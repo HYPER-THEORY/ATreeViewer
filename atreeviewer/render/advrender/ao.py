@@ -129,11 +129,20 @@ def _box_records(draws) -> List[tuple]:
     is plausibly shipped is tried here: an ``arp_aabb``/``world_bounds``/
     ``bounds``/``box_bounds`` attribute given as ((mn),(mx)), a flat six
     numbers, or a (3, 2) array. Records without any usable box are dropped.
-    The count is capped at MAX_BOXES and the scene aabb bounds the volume, so
-    a dropped tail can only shrink detail, never corrupt.
+
+    Repeats are folded out before the ``MAX_BOXES`` cap is applied. A draw set
+    carries one record per material range, so a body split over three ranges
+    offers the same world box three times: the cherry D bake measures 292 records
+    over 146 nodes with 146 distinct boxes, and records come in per-node pairs, so
+    an unfolded table filled its 256 slots with the first 128 nodes and the last 18
+    never entered the volume at all. Deduplicating first makes the cap mean "the
+    number of distinct bounding volumes the field can hold", which is what it is
+    documented as. The scene aabb bounds the volume, so a dropped tail can only
+    shrink detail, never corrupt.
     """
     records = getattr(draws, "records", None) or ()
     boxes: List[tuple] = []
+    seen: set = set()
     for rec in records:
         if len(boxes) >= MAX_BOXES:
             break
@@ -159,6 +168,10 @@ def _box_records(draws) -> List[tuple]:
             continue
         lo = np.minimum(mn, mx)
         hi = np.maximum(mn, mx)
+        key = (lo.tobytes(), hi.tobytes())
+        if key in seen:
+            continue
+        seen.add(key)
         boxes.append((lo, hi))
     return boxes
 

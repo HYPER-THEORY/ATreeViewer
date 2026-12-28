@@ -40,7 +40,7 @@ FULL = os.environ.get("ATREEVIEWER_FULL", "") == "1"
 from atreeviewer.render.advrender import ao as ao_mod          # noqa: E402
 from atreeviewer.render.advrender import post as post_mod      # noqa: E402
 from atreeviewer.render.advrender.ao import (                  # noqa: E402
-    LANE_CONTACT, LANE_DFAO, LANE_GTAO, AoStage,
+    LANE_CONTACT, LANE_DFAO, LANE_GTAO, MAX_BOXES, AoStage,
 )
 from atreeviewer.render.advrender.post import PostStage, occlusion_value  # noqa: E402
 
@@ -600,6 +600,38 @@ class TestAoCpuHelpers(unittest.TestCase):
         lo, hi = boxes[2]
         np.testing.assert_allclose(lo, [3, 3, 3])
         np.testing.assert_allclose(hi, [4, 4, 4])
+
+    def test_repeated_boxes_fold_before_the_cap(self):
+        """A draw set carries one record per material range, not per body.
+
+        The field is a union over bounding volumes, so handing the same box twice
+        changes nothing it can read while spending two of ``MAX_BOXES`` slots. On
+        the real foliage asset that is 146 nodes over 340 ranges: the cap was
+        reached with 94 repeats in it and the lowest clusters -- the ones whose
+        bounds reach the floor, and the ones the black ground rectangles came from
+        -- were the tail that never entered the volume at all. Folding repeats
+        before the cap is what makes ``MAX_BOXES`` mean distinct volumes.
+        """
+        recs = []
+        for i in range(4):
+            for _ in range(3):                     # three material ranges per body
+                recs.append(type("R", (), {"world_box": np.array(
+                    [[i, i, i], [i + 1, i + 1, i + 1]], np.float32)})())
+        boxes = ao_mod._box_records(type("D", (), {"records": recs})())
+        self.assertEqual(len(boxes), 4)
+        for i, (lo, hi) in enumerate(boxes):
+            np.testing.assert_allclose(lo, [i, i, i])
+            np.testing.assert_allclose(hi, [i + 1, i + 1, i + 1])
+
+    def test_cap_counts_distinct_boxes_not_records(self):
+        """Past the cap the table keeps the first ``MAX_BOXES`` *distinct* boxes."""
+        recs = []
+        for i in range(MAX_BOXES + 8):
+            recs.append(type("R", (), {"world_box": [0, 0, 0, 1, 1, 1]})())
+            recs.append(type("R", (), {"world_box": [i, i, i, i + 1, i + 1, i + 1]})())
+        boxes = ao_mod._box_records(type("D", (), {"records": recs})())
+        self.assertEqual(len(boxes), MAX_BOXES)
+        self.assertEqual(boxes[0][1][0], 1.0)      # the repeated shared box is kept once
 
     def test_reversed_bounds_normalised(self):
         recs = [type("R", (), {"bounds": ((2.0, 2.0, 2.0), (0.0, 0.0, 0.0))})()]

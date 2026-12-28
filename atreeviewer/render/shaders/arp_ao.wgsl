@@ -500,6 +500,33 @@ fn cs_dfao_build(@builtin(global_invocation_id) gid: vec3<u32>) {
 // skips its own empty regions. A trace that shrinks below the step floor is a
 // hit; its weight decays with distance over dfao.range; dfao.power is the
 // final exponent.
+//
+// The one rule the box source forces, and the reason it is not a knob:
+// cs_dfao_build is fed per-draw axis-aligned bounding boxes, and a bounding box
+// says where a draw's geometry lives -- it does not say the space inside it is
+// solid. So the occupied stretch a ray STARTS inside is the surface's own
+// container, and a container cannot occlude the thing it contains. The trace
+// therefore has to leave that stretch before any later one counts: the first tap
+// decides whether this ray begins inside, and while it does the march crawls at
+// the step floor instead of stopping. Two pictures come out of that single rule.
+// A leaf inside its own cluster's bounds -- which is every leaf of a foliage
+// asset, and the reason a default ARP frame of one came out near black -- stops
+// reading as fully occluded, and the analytic ground under a branch box that
+// grazes it stops carrying that box's footprint as a hard black rectangle: the
+// box is taller than dfao.range, so the ray never gets out of it and answers
+// "nothing to see from here" rather than "solid". What DFAO does keep is the
+// occlusion it was for: a surface that starts in free space and has to look
+// THROUGH occupied bounds to reach the sky.
+//
+// The estimator's own caveat, which no knob removes: occlusion over a ball of
+// radius r only grows with r when the samples at r are nested in the samples at a
+// larger radius, and a march of dfao_steps samples placed at fractions of the
+// range doubles its step when the range doubles, so which bounds sit between the
+// taps changes. The crawl inside the own container has the same shape -- 12 taps
+// of step_floor reach 1.2 * dfao.range, so a container thicker than that is
+// unreadable from inside and answers "clear". Both are why the range and step
+// chains in the acceptance case are measured on two bodies rather than trusted
+// from the arithmetic.
 // ---------------------------------------------------------------------------
 @group(3) @binding(4) var arp_ao_field_tex: texture_3d<f32>;
 @group(3) @binding(5) var arp_ao_samp: sampler;
@@ -543,16 +570,13 @@ fn cs_dfao_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureStore(arp_ao_dfao_out, coord, vec4<f32>(1.0, 1.0, 1.0, 1.0));
         return;
     }
-    if (arp_ao_ground_exempt(par, vis)) {
-        textureStore(arp_ao_dfao_out, coord, vec4<f32>(1.0, 1.0, 1.0, 1.0));
-        return;
-    }
     let s = arp_ao_surface(cam, coord);
     let scene_r = max(cam.eye.w, 1.0e-4);
     let range_w = max(par.dfao_range * scene_r, 1.0e-4);
     let rot = arp_r1(u32(cam.jitter.z), arp_hash2(f32(coord.x) + 17.0, f32(coord.y) + 3.0));
     let rays = min(max(par.dfao_steps, 1u), ARP_MAX_SAMPLES);
     let step_floor = max(range_w * 0.1, 1.0e-4);
+    let trace_taps = 12u;   // sphere trace budget: 12 taps per ray, shared with the crawl
     var occ_sum = 0.0;
     var used = 0.0;
     for (var k: u32 = 0u; k < ARP_MAX_SAMPLES; k = k + 1u) {
@@ -562,8 +586,13 @@ fn cs_dfao_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Lift the origin off the surface so the field cannot read its own box.
         var t = step_floor * 1.5;
         var hit = 0.0;
+        // "own" is the state the first tap decides: this ray begins inside the
+        // occupied stretch that contains the surface. Until it has seen free space
+        // nothing it meets is an occluder, it is still the same container.
+        var own = true;
+        var probed = false;
         for (var m: u32 = 0u; m < ARP_MAX_STEPS; m = m + 1u) {
-            if (m >= 12u) { break; }   // sphere trace budget: 12 taps per ray
+            if (m >= trace_taps) { break; }   // sphere trace budget: 12 taps per ray
             if (t >= range_w) { break; }
             let uvw = arp_ao_field_uv(par, s.world + dir * t);
             if (uvw.x < 0.0 || uvw.x > 1.0 || uvw.y < 0.0 || uvw.y > 1.0
@@ -572,11 +601,30 @@ fn cs_dfao_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             let shade = textureSampleLevel(arp_ao_field_tex, arp_ao_samp, uvw, 0.0).r;
             let clearance = (1.0 - shade) * range_w;
-            if (clearance < step_floor) {
-                hit = clamp(1.0 - t / range_w, 0.0, 1.0);
-                break;   // hit and stop
+            let blocked = clearance < step_floor;
+            if (!probed) {
+                probed = true;
+                own = blocked;
             }
-            t = t + max(step_floor, clearance * 0.8);
+            if (!blocked) {
+                // Free space: whatever comes after this is a separate body of
+                // bounds and can hide the sky.
+                own = false;
+                t = t + max(step_floor, clearance * 0.8);
+                continue;
+            }
+            if (own) {
+                // Still inside the stretch the ray started in. The field cannot
+                // sphere trace out of a solid region -- its own value is the step,
+                // and the step is zero there -- so this crawls at the floor and
+                // spends the tap budget doing it. A container deeper than the
+                // range answers "no occluder within range", which is the honest
+                // reading of a bounding volume.
+                t = t + step_floor;
+                continue;
+            }
+            hit = clamp(1.0 - t / range_w, 0.0, 1.0);
+            break;   // hit and stop: the first occluder outside the own container
         }
         occ_sum = occ_sum + hit;
         used = used + 1.0;
