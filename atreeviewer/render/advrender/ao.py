@@ -30,9 +30,9 @@ past that ceiling the key changes nothing at all, and
 place -- :func:`contact_start_distance`, which mirrors the entry's clamp instead of
 restating it -- so the note and the pass cannot disagree about the same frame.
 
-Timing is CPU-side: ``time.perf_counter`` around each block's encode. This
-repository has no timestamp-query path, so ``stats()`` only reports CPU times
-and says so in the ``"timing"`` key.
+Timing is CPU-side: ``time.perf_counter`` around each block's encode, which is
+what the ``"timing": "cpu"`` key reports. ``render/gpu_time.py`` does arm a
+device counter, but on the frame encoder as a whole rather than per lane.
 
 SPEC deviations owned by this file (reported for the merge; the shader side of
 the same story is in arp_ao.wgsl's header):
