@@ -8673,11 +8673,48 @@ evidence (a window grab is opaque)"（`:984`），而 `gpu_frame_time.py:cell_de
     now occludes in proportion to how much of its own hull its triangles spread over, and a
     cherry branch spreads over a tenth of its box.
 
-**NEW 文案（待负责人交下来，另一轮正在产出；在它填上之前，本节的授权不算被用掉）。**
+- `dfao.resolution`（`e57a022` 落地后的现文，`params.py`）：
 
-- `dfao.resolution`: __PENDING__
-- `dfao.enable`: __PENDING__
-- `dfao.range`: __PENDING__
+      Edge of the distance field volume in voxels. A new value rebuilds the volume, and a
+      rebuild walks the box table once per voxel, so a full 512-box table nearly doubles the
+      stage against 128 boxes (12 ms against 6 ms over a 512x256 frame at 64 voxels, wall
+      clock including the read-back). The voxel is also the width of the tap kernel, so this
+      row weights occlusion as well as sizing it: a coarse field cannot tell a near hit from
+      a far one and falls back on the range falloff alone, a fine one lets a contact outweigh
+      the far wall of the box. The asset or its representation decides the contents.
+
+- `dfao.enable`（现文，`e4e7376`/`b81df91` 那一轮之后未再动）：
+
+      Sample a distance field volume built from the occupied cells of the scene, which is what
+      occludes a surface from behind it where the depth buffer cannot see. The box the shaded
+      point's own draw contributed is skipped, so the term darkens contacts instead of the
+      whole picture, and a box that is struck occludes only in proportion to the share of its
+      own hull its triangles spread over, so a sparse cluster does not paint its bounding
+      volume. The table holds 512 world boxes after duplicate rows are folded out, keeps the
+      largest ones when a scene overflows it, and names the loss once in the notes lane.
+
+- `dfao.range`（现文，`e4e7376` 那一轮之后未再动）：
+
+      Distance over which the field occludes, in scene radii. Beyond it the field reads as
+      fully open. Every ray starts inside the box its own draw contributed, which the field
+      reads as solid and the march skips by identity, so the share of this distance the box's
+      own extent eats decides how much is left to occlude with. A range under the asset's
+      typical box size leaves the pass with little to report: the cherry bake's median draw
+      box is 0.33 scene radii, and its whole 700x700 frame reads 107.43 with the group off,
+      103.82 at range 0.03, 103.14 at 0.25 and 102.52 at the 0.5 default (mean over every
+      channel, DFAO the only live occlusion term, TAA off). The sweep is gentle because a box
+      now occludes in proportion to how much of its own hull its triangles spread over, and a
+      cherry branch spreads over a tenth of its box.
+
+**上面第一条的最后一句超出了实测，签之前先记下来。** `dfao.resolution` 的现文说 "this row
+weights occlusion as well as sizing it"，而 10.107 末尾那组读数是：出货默认下 32/64/128 逐字节
+相同，关掉 GTAO 之后 64 与 128 仍然逐字节相同。也就是说这一行**此刻并不买画面的差别**，那句
+话描述的是这一档想要达到的形状，不是量到的事实。这与 `tone.white` 那条被 10.90 审计点名的
+"冻结文案断言了与出货行为相反的方向" 是同一类缺陷，只是方向相反：那条是旧话说反了，这条是新
+话说满了。两条出路，负责人二选一，本节不替它选：把权重归一改好让这句话变成真的（`arp_ao.wgsl`
+的 `arp_ao_tap_weight` 里 `k2 = voxel*voxel` 比 `n2` 与 `t*t` 小一到两个数量级，因此
+`(k2+n2)/(k2+t*t)` 塌向 `n2/(t*t)`，体素项被自己约掉），或者把那句 "weights occlusion as well
+as sizing it" 改成有条件的说法。
 
 **改一条 tooltip 的代价，写在授权旁边。** 这几条 description 不只活在面板上：
 `cli/controller.py:3615` 把 `description` 放进回复，`cli/controller.py:2945` 在同一条枚举里
@@ -8716,8 +8753,10 @@ something'"），于是盒内的一个空点与盒壁读回同一个值，而权
 **"惰性"那套说法要跟着重出。** `params.py:763` 把 `dfao.resolution` 门在 `dfao.enable` 与总
 开关之下，这一条不变；变的是"它动了画面没有"。此前有两处文字替旧模型说话：
 `advrender/ao.py:100` 的成本注释仍然成立，因为它量的是重建的开销；`README.md:891` 那一段——
-"32/64/128 逐字节相同（0 个纹素），它买到的是重建的开销而不是画面的差别"——从本节起不成立，
-由落地那一轮改掉。`arp_ao.wgsl:670` 那句 "The field still decides where the walks happen and
+"32/64/128 逐字节相同（0 个纹素），它买到的是重建的开销而不是画面的差别"——**这句话在出货
+默认下仍然成立，本节把它从"从本节起不成立"收回**：落地那一轮量过，`gtao.enable` 开着时三档
+逐字节相同，关掉之后 32 与 64 之间动 3 个纹素、64 与 128 之间动 0 个。`README.md:891` 那一段
+因此不改。`arp_ao.wgsl:670` 那句 "The field still decides where the walks happen and
 how far each one reaches, so dfao.resolution and dfao.steps stay load-bearing" 讲的是行军往哪
 走、走多远，与命中的权重是两件事，本节不动它。
 
@@ -8729,7 +8768,16 @@ how far each one reaches, so dfao.resolution and dfao.steps stay load-bearing" �
 （`tools/visual_acceptance.py:BASELINE_SUBSET`，`:404`）全是出货路径的帧，一张 ARP 帧都不在
 其中，所以"接受一次 ARP-ON 的漂移"绝不等于"允许重录基线"——`tools/pixel_baseline/` 不在这一
 档的授权之内，10.90 末段那句话照旧管着它。本档自己的读数（默认帧均值、参考 sha、32/64/128
-三档现在各动多少纹素）由落地那一轮补在这里：__PENDING__。
+三档现在各动多少纹素）实测如下，tier D、ARP 开、`voxel_backend hardware`、
+`voxel_granularity voxel`、`node draw all` + `camera fit`、560x560、十二帧、八条命令全部被接受：
+默认（`gtao.enable` 开）32/64/128 三档扁平化后 sha 同为 `914210a18d93c614`，帧均值 100.3699，
+动 **0** 个纹素；`gtao.enable` 关时 32 为 `09ebf4b678e4f525`、64 与 128 同为 `bbf119978075d075`，
+32→64 动 **3** 个纹素（313,600 分之 3，0.0010%，最大通道差 1），64→128 动 **0** 个。同一相机下
+把 GTAO 整个关掉动 6952 个纹素（2.2168%，最大通道差 20），所以死的只是 `dfao.resolution` 这一行，
+不是 DFAO 这一条道。原因两条，叠加：SPEC 5.4 的 `occ = clamp(min(gtao, dfao) * contact, 0, 1)`
+让 GTAO 在场地上处处赢下这个 min，而 `arp_ao_tap_weight` 的体素项被自己约掉（见 10.106 末段）。
+ARP 关着那一侧的尺子在本头重跑并通过：`reference sha 684c5581a374e944`、`5 compared, 0 drifted`、
+`shots 66 ok / 0 failed / 0 blocked`、exit 0，`tools/pixel_baseline/` 的 md5 前后一致。
 
 **没有覆盖到什么。** 本节没有替这个权重挑形状（线性衰减、按体素对角线、直接按场值都是候选），
 那是落地那一轮的实测；没有一次跨资产扫描说明默认 64 在新模型下是不是同一档画质；
