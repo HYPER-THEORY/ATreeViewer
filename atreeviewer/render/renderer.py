@@ -183,12 +183,25 @@ ARP_LIGHT_KWARGS: Dict[str, str] = {
 #: the seam no longer touches would be a gate on somebody else's contract. A missing
 #: ``shadow.py`` costs the shadow slot its registration and a named reason
 #: (``advrender/stages.py``), never the whole side path.
-ARP_REQUIRED_MEMBERS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+#:
+#: One entry may be a tuple of names instead of a name: that means the module answers the one
+#: call under any of them, and the row is satisfied when one is callable. ``sources`` is the
+#: only such row today, and it exists because the draw-set builder was renamed.
+#:
+#: Every entry in the row is required. A row used to be satisfied by *any* of its names, which
+#: is how ``ids.jitter_sequence`` certified the ``ids`` row: the seam stopped calling it when
+#: ``ids.temporal_sampling`` took the jitter over, but the name stayed callable inside that
+#: helper, so the row kept passing while ``temporal_sampling`` -- absent from an older
+#: ``ids.py`` -- went uncertified. The seam would then have raised at its first frame on a name
+#: the door had just declared present, and the note lane would have said nothing about it. So a
+#: stale certified name cannot hide a missing required one, and a row that offers alternatives
+#: names all of them in the gap it reports.
+ARP_REQUIRED_MEMBERS: Tuple[Tuple[str, Tuple[Any, ...]], ...] = (
     ("pipeline", ("AdvRenderPipeline",)),
     ("context", ("ArpFrameContext",)),
     ("abi", ("pack_camera", "pack_params", "pack_hiz")),
-    ("ids", ("jitter_sequence", "mip_chain_size")),
-    ("sources", ("build", "build_arp_draws")),
+    ("ids", ("temporal_sampling", "mip_chain_size")),
+    ("sources", (("build_arp_draws", "build"),)),
     ("params", ("defaults", "normalize")),
 )
 
@@ -252,6 +265,43 @@ def arp_wire_field(value: Any, depth: int = ARP_WIRE_DEPTH) -> Any:
                 return ARP_UNPLAIN
             rows.append(field)
         return rows
+    return ARP_UNPLAIN
+
+
+def arp_plain_fields(value: Any, depth: int = ARP_WIRE_DEPTH,
+                     path: str = "", held: Optional[List[str]] = None) -> Any:
+    """A report with the fields a reply cannot carry dropped one key at a time.
+
+    :func:`arp_wire_field` is a veto: one live object anywhere inside a field makes the field
+    uncarryable, which is right for a reply line and too blunt for a whole stage table, where
+    ``shadow_painted_for`` naming three buffers should not take that stage's ``frames`` count down
+    with it. This applies the same rule per key: a mapping keeps the members it can carry, a live
+    object is left out and the table holding it records that member's dotted path in ``held``, and
+    a list stays one value because dropping one row of a table would read as a row that never
+    existed. A field only the depth budget dropped is named the same way: ``held`` means "not
+    quoted here", which is the truth in either case.
+
+    The depth budget is the lane's, so a projected report has nothing in it that
+    ``stats()["arp"]["stages"]`` is not already allowed to show. A container whose every member is
+    uncarryable answers ``ARP_UNPLAIN`` like its member does: there is nothing left to name.
+    """
+    field = arp_wire_field(value, depth)
+    if field is not ARP_UNPLAIN:
+        return field
+    if isinstance(value, dict) and depth > 0:
+        out: Dict[str, Any] = {}
+        for key, member in value.items():
+            if not isinstance(key, str):
+                # The table itself has no reply form: a non string key cannot be named either.
+                return ARP_UNPLAIN
+            kept = arp_plain_fields(member, depth - 1,
+                                    "%s.%s" % (path, key) if path else key, held)
+            if kept is ARP_UNPLAIN:
+                if held is not None:
+                    held.append("%s.%s" % (path, key) if path else key)
+                continue
+            out[key] = kept
+        return out
     return ARP_UNPLAIN
 
 
@@ -3190,10 +3240,14 @@ class ViewerRenderer:
                 return None
         gaps: List[str] = []
         for name, wanted in ARP_REQUIRED_MEMBERS:
-            found = [member for member in wanted
-                     if callable(getattr(modules[name], member, None))]
-            if not found:
-                gaps.append("advrender/%s.%s" % (name, wanted[0]))
+            module = modules[name]
+            for entry in wanted:
+                # An entry is one required member, or the several names one module answers the
+                # same call under. Nothing in a row can certify another: the door's whole purpose
+                # is to name what the seam would otherwise trip over mid-frame.
+                options = (entry,) if isinstance(entry, str) else tuple(entry)
+                if not any(callable(getattr(module, member, None)) for member in options):
+                    gaps.append("advrender/%s.%s" % (name, " or ".join(options)))
         if gaps:
             self._arp_failed = True
             self._arp_error = "missing arp members: %s" % ", ".join(gaps)
@@ -3316,14 +3370,29 @@ class ViewerRenderer:
         return block, radius, aabb
 
     def _arp_prev_view_proj(self, camera: Dict[str, Any]) -> Optional[Any]:
-        """Last frame's combined matrix, or ``None`` the first time round."""
+        """Last frame's combined matrix, or ``None`` the first time round.
+
+        Projection on the left, view on the right, because that is the only product a frame
+        has ever projected with: ``abi.pack_camera`` derives ``base = mat4_mul(proj_m, view_m)``
+        for ``view_proj`` itself, and ``post.unjittered_view_proj`` -- the reprojection grid the
+        history image is addressed in -- states the same order and transposes twice to get it
+        out of the block's column-major lanes.
+
+        The operands are stored row major, which is what makes this a place a "fix" can invert
+        twice and still look right: ``np.asarray(m).reshape(-1)`` and ``abi.mat4_flat`` agree on
+        reading ``m[row * 4 + column]``, so swapping the multiplication here changes the matrix
+        and nothing else, while transposing the arrays would have changed the same lane twice
+        and hidden the defect again. ``tests/test_advrender_frame_truth.py`` pins the value
+        against ``abi.mat4_mul`` and against ``post.unjittered_view_proj`` rather than against a
+        literal, and pins the left factor of the expression in this file's own syntax tree.
+        """
         stamp = (camera["view"].tobytes(), camera["proj"].tobytes(),
                  camera["eye"].tobytes())
         if stamp == self._arp_camera_stamp:
             return self._arp_prev_matrix
         self._arp_camera_revision += 1
         previous = getattr(self, "_arp_prev_matrix", None)
-        self._arp_prev_matrix = np.asarray(camera["view"]) @ np.asarray(camera["proj"])
+        self._arp_prev_matrix = np.asarray(camera["proj"]) @ np.asarray(camera["view"])
         self._arp_camera_stamp = stamp
         return previous
 
@@ -3527,6 +3596,15 @@ class ViewerRenderer:
         the frame counters and the fallback. A frame whose pipeline raised is submitted
         nowhere, reported, and then drawn again by the shipped path, so a broken side path
         costs one frame instead of a viewport.
+
+        The same treatment is given to a frame that completed and drew nothing. "Raised" and
+        "completed" are not the two states an ARP frame has: a stage the driver refused keeps
+        its own latch and returns from ``encode`` without raising, so a frame can arrive at the
+        submit with every pass counted and an attachment full of texels from a scene the viewer
+        is no longer looking at. Such a frame is not presentable, ``frame_defect`` says so in
+        one line, and this seam refuses the submit through the one strike path above -- which
+        means the pixels on screen are the shipped path's, and the note lane, ``stats()["arp"]``
+        and ``stats()["arp"]["stages"]`` all carry the reason the ARP frame was withheld.
         """
         started = time.perf_counter()
         self._arp_report = None
@@ -3536,6 +3614,9 @@ class ViewerRenderer:
         encoder = self._device.create_command_encoder(label="atree-arp-frame")
         ok = True
         detail = ""
+        error_text = ""
+        verdict_note = ""
+        frame_stats = None
         try:
             context = self._arp_context(view, width, height)
             encode_start = time.perf_counter()
@@ -3544,22 +3625,56 @@ class ViewerRenderer:
         except Exception as exc:
             ok = False
             detail = sanitize(str(exc)) or exc.__class__.__name__
+            error_text = "arp frame failed (%s)" % detail
             try:
                 encoder.finish()
             except Exception:
                 pass
+        else:
+            # The pipeline reached the end of the frame without raising, which is a weaker claim
+            # than it looks. A raster stage the driver refused latches itself down and answers
+            # the next ``encode`` by returning at once, so the pass is counted, nothing is drawn,
+            # and the attachment it owns still holds an earlier frame's texels -- including the
+            # ones the tone map then presents. ``frame_defect`` is the pipeline saying whether
+            # this frame drew the picture it is about to show; a frame that says no has its
+            # encoder finished into the fire rather than submitted.
+            defect, verdict_note = self._arp_frame_verdict()
+            frame_stats = self._arp_pipeline_stats()
+            if defect:
+                ok = False
+                error_text = "the arp frame is not presentable: " + defect
+                try:
+                    encoder.finish()
+                except Exception:
+                    pass
         if not ok:
             # One strike: the session stops trying and says what it saw. ``_render``
-            # re-enters, finds no pipeline and draws the frame the shipped way.
+            # re-enters, finds no pipeline and draws the frame the shipped way, so the picture
+            # the viewer gets is one somebody drew for the scene that is actually loaded.
             self._arp = None
             self._arp_modules = {}
             self._release_arp_objects()
             self._arp_failed = True
-            self._arp_error = "arp frame failed (%s)" % detail
+            self._arp_error = error_text
             self._note("arp is unavailable: " + self._arp_error)
-            return self._render(view, width, height)
-        pipeline_stats = self._arp_pipeline_stats()
+            drawn = self._render(view, width, height)
+            if frame_stats is not None:
+                # The refused frame is not an ARP frame and raises no count, but the stage
+                # reports are the only place the sentence above is evidenced: ``reason`` quotes
+                # them and a panel that shows the note has to be able to show which pass said
+                # it stopped drawing. Taken after the fallback so the note lane is the one the
+                # viewer of this frame actually got, and through the snapshot because the objects
+                # that report described were disposed two lines above it.
+                self._arp_report = {
+                    "frames": int(self._arp_frames),
+                    "pipeline": self._arp_frame_snapshot(frame_stats),
+                    "notes": list(self._arp_frame_notes),
+                }
+            return drawn
+        pipeline_stats = frame_stats
         self._arp_frame_notes = self._arp_frame_notes_for()
+        if verdict_note:
+            self._arp_frame_notes.append(verdict_note)
         self._arp_frames += 1
         self._arp_history_frames += 1
         # The last command of this encoder, so its completion is the ARP frame's completion.
@@ -3587,6 +3702,32 @@ class ViewerRenderer:
         }
         self._arp_convergence = self._arp_convergence_after()
         return self._last_frame_ms
+
+    def _arp_frame_verdict(self) -> Tuple[str, str]:
+        """``(defect, note)`` for the ARP frame that just finished encoding.
+
+        ``frame_defect`` is the pipeline's own claim about its frame, and it is read here
+        rather than inferred from the pass table because only the pipeline asked the stages
+        whether they drew anything this frame; a caller comparing ``encoded`` counters cannot
+        tell a pass that drew from a pass that returned.
+
+        Two ways the question does not reach the frame. A pipeline that has no such door is a
+        pipeline that predates it: no defect, no note, the frame is submitted as it always was,
+        because an absent report is not evidence of staleness. A door that raises is a reporting
+        fault and gets the second string as this frame's note -- the frame still goes out, since
+        a verdict that cannot be read has condemned nothing, and the note says which of the two
+        the viewer is looking at.
+        """
+        door = getattr(self._arp, "frame_defect", None)
+        if not callable(door):
+            return "", ""
+        try:
+            text = sanitize(str(door() or ""))
+        except Exception as exc:  # noqa: BLE001 - a report that fails must not fail the frame
+            why = sanitize(str(exc)) or exc.__class__.__name__
+            return "", ("arp: the pipeline's verdict on this frame could not be read (%s), "
+                        "so the frame was presented unchecked" % why)
+        return text, ""
 
     def _arp_convergence_after(self) -> int:
         """Frames left to settle, once the frame that just ran is counted."""
@@ -3625,6 +3766,32 @@ class ViewerRenderer:
             if isinstance(value, dict):
                 return {str(key): item for key, item in value.items()}
         return {"reported": False}
+
+    def _arp_frame_snapshot(self, stats: Any) -> Dict[str, Any]:
+        """``stats`` of a refused frame, as a report this renderer is allowed to keep.
+
+        A refused frame's snapshot outlives the pipeline it describes: ``_render_arp`` takes it
+        before the one strike and stores it after ``_release_arp_objects`` has disposed the
+        stages, so a raw copy would be a report naming buffers the session has already destroyed --
+        ``shadow.shadow_painted_for`` is exactly such a table -- and would hold their wrappers alive
+        for the rest of the session. ``arp_plain_fields`` is the seam's own rule for that, the one
+        ``_build_arp_stage_lane`` applies field by field to the same reports, reused here instead of
+        inventing a second filter.
+
+        Nothing readable is dropped: ``core``, ``passes``, ``displayable``, ``defect`` and the notes
+        are numbers, flags and sentences, which is everything the refusal is evidenced by, and a
+        stage keeps its counters when only another key of that stage named an object. ``held`` lists
+        the dotted paths left out, so a reader tells a withheld table from an absent one.
+        """
+        held: List[str] = []
+        field = arp_plain_fields(stats, path="", held=held)
+        if isinstance(field, dict):
+            out = field
+        else:
+            out = {"value": None if field is ARP_UNPLAIN else field}
+        if held:
+            out["held"] = sorted(held)
+        return out
 
     def _arp_section(self) -> Dict[str, Any]:
         """``stats()["arp"]`` in the MSAA three field style: asked, actual, why.
@@ -3713,6 +3880,11 @@ class ViewerRenderer:
 
         Nothing is rebuilt per frame: the lane is memoised against the report object, which
         one ARP frame replaces, so ``stats()`` pays for a copy and not for a walk.
+
+        A frame the seam withheld also leaves a report, and it is the exception to the sentence
+        above about producing the picture: those stages measured the frame that was thrown away,
+        kept on purpose because the reason line quotes them and a withheld frame with no stage
+        lane would be an accusation with nothing under it.
         """
         report = self._arp_report
         if not report:

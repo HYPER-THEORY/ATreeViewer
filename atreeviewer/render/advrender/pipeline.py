@@ -106,7 +106,31 @@ PASS_SLOTS: Tuple[str, ...] = (
 #: Slots no switch can remove. A frame that loses one of these has no picture to report,
 #: so their failures are noted and the chain still runs, but nothing downstream pretends
 #: the result is complete.
+#:
+#: "Nothing downstream pretends it" is now enforced rather than hoped: ``render`` asks each
+#: of these three whether it put anything in this frame, ``frame_defect`` states the answer
+#: as one line, and ``renderer._render_arp`` refuses to submit a frame the verdict condemns.
+#: ``tonemap`` is in the list because it is the only writer of the surface the caller
+#: presents, and ``visibility`` and ``shading`` because they are the only writers of the
+#: attachments it reads. Lose any one of the three and the texels that reach the screen are
+#: the ones an earlier frame left there -- a picture of a scene that is no longer being
+#: drawn, which is what a viewer cannot tell from looking at it.
 CORE_SLOTS: Tuple[str, ...] = ("visibility", "shading", "tonemap")
+
+#: How much of one stage's reason line reaches the defect sentence. The full line stays in
+#: ``arp_stats()["core"][slot]["why"]`` and in the stage's own report; a note has to survive
+#: one trip through a status bar.
+REASON_LIMIT = 160
+
+#: The key a stage uses to say whether it is still drawing anything.
+#: ``advrender/raster.py`` latches itself down on the first refusal the driver makes and its
+#: ``encode`` returns at once from then on: nothing raises, the pass is counted as encoded,
+#: and the attachment it owns keeps the previous frame's contents. ``stats()["active"]`` is
+#: the only place that claim is written, and a frame cannot be judged without it. A stage
+#: that reports no such key is not accused of anything -- ``post.py``, ``ao.py``, ``hiz.py``
+#: and ``shadow.py`` report timings and counters and no liveness claim, and they are asked
+#: for one only if they ever start making it.
+_LIVENESS_KEY = "active"
 
 #: Slots that write an AO term into ``ao``, which is what decides whether ``composite`` has
 #: a reason to run at all.
@@ -200,6 +224,14 @@ class AdvRenderPipeline:
         self._records: List[_Record] = []
         self._route: Tuple[str, ...] = ()
         self._produced: Tuple[str, ...] = ()
+        #: Per-slot "this frame put texels in the chain", computed by ``_tally_contribution``.
+        self._contrib: Dict[str, bool] = {}
+        #: ``CORE_SLOTS`` only: ``{"ran": bool, "why": str}`` for the last frame.
+        self._core: Dict[str, Dict[str, Any]] = {}
+        self._displayable = True
+        self._defect = ""
+        #: The optional half of a pair that stopped drawing: a note, never a verdict.
+        self._soft: List[str] = []
         self._notes: List[str] = []
         self._resets: Dict[str, int] = {}
         self._frames = 0
@@ -322,6 +354,13 @@ class AdvRenderPipeline:
         The caller owns ``encoder`` and the submit, exactly as ``ViewerRenderer._render``
         owns them today: this method only records passes into the encoder it is handed, so
         the readback, the canvas and the screenshot keep working off the same submit.
+
+        It also decides whether the frame it just encoded is worth submitting. Encoding
+        completing without an exception is not that decision: a stage can answer ``encode``
+        by returning at once -- see ``_LIVENESS_KEY`` -- and leave the attachment it owns
+        holding the previous frame's texels. ``_tally_contribution`` runs at the end of every
+        frame and ``frame_defect`` states the outcome, so the caller can refuse a frame whose
+        picture is somebody else's.
         """
         self._require_live()
         if encoder is None:
@@ -361,6 +400,7 @@ class AdvRenderPipeline:
             produced.append(record.name)
         ctx.produced = tuple(produced)
         ctx.slot = ""
+        self._tally_contribution(records)
         taa_record = next((r for r in records if r.name == "taa"), None)
         self._accumulating = bool(taa_record is not None and taa_record.in_route)
         self._records = records
@@ -374,6 +414,75 @@ class AdvRenderPipeline:
         return self.arp_stats()
 
     # -- one stage --------------------------------------------------------
+
+    def _tally_contribution(self, records: Sequence[_Record]) -> None:
+        """Say, per slot, whether this frame put anything in the chain it just encoded.
+
+        Three ways a pass can end a frame without a texel of its own, and each needs its own
+        sentence because the reader's next action differs: the slot has no stage (a wiring
+        gap -- fix the assembly), the stage refused this frame (an exception -- the reason is
+        this frame's), and the stage ran and drew nothing (a latched failure -- the reason is
+        an older frame's, and the counters kept climbing while the picture went stale).
+
+        Only the third is invisible without asking the stage, which is why the question is
+        asked here rather than left to the caller: a frame that never asks it cannot answer
+        later either.
+        """
+        contrib: Dict[str, bool] = {}
+        core: Dict[str, Dict[str, Any]] = {}
+        parts: List[str] = []
+        self._soft = []
+        for record in records:
+            name = record.name
+            if record.encoded and name not in CORE_SLOTS:
+                contrib[name] = True
+                continue
+            if not record.encoded:
+                contrib[name] = False
+                if name not in CORE_SLOTS:
+                    continue
+                why = str(record.reason or "")
+                if record.stage is None:
+                    parts.append("%s has no stage" % name)
+                elif why in ("", _ABSENT):
+                    parts.append("%s left the frame (%s)" % (name, _ABSENT))
+                else:
+                    parts.append("%s failed (%s)" % (name, _clip(why)))
+                core[name] = {"ran": False, "why": why or _ABSENT}
+                continue
+            active, why, soft = _liveness(record.stage)
+            contrib[name] = bool(active)
+            core[name] = {"ran": bool(active), "why": why}
+            if not active:
+                parts.append("%s drew nothing (%s)" % (name, _clip(why)))
+            for label, text in soft:
+                self._soft.append("arp: pass %s is not drawing (%s): %s"
+                                  % (name, label, _clip(text)))
+        for name in CORE_SLOTS:
+            if name not in core:
+                core[name] = {"ran": False, "why": _ABSENT}
+                parts.append("%s has no stage" % name)
+            contrib[name] = bool(core[name]["ran"])
+        # For a frame that ran, ``displayable`` is exactly "every required slot says it drew", so
+        # a reader can hold the boolean and the per-slot rows against each other and never find
+        # them disagree. A disposed pipeline has no rows and is never displayable.
+        self._contrib = contrib
+        self._core = core
+        self._defect = "; ".join(parts)
+        self._displayable = not parts
+
+    def frame_defect(self) -> str:
+        """Why the last frame cannot be shown as a frame, or ``""`` when it can.
+
+        One printable ASCII line naming each ``CORE_SLOTS`` pass that contributed nothing and
+        what it said about itself, sized for a status bar. ``arp_stats()["core"]`` carries the
+        same verdict one row per slot and the stages' own reports keep the full text; this
+        method exists so the caller that owns the submit has one thing to read.
+
+        The value describes the last ``render`` call only. A frame that drew everything
+        retracts it, and a caller that never renders cannot be told anything by it.
+        """
+        return self._defect
 
     def _run_stage(self, record: _Record, encoder: Any, ctx: ArpFrameContext,
                    targets: Any) -> Tuple[bool, str]:
@@ -547,15 +656,28 @@ class AdvRenderPipeline:
         debug overlay. Saying so is the requirement (contract 10.3: a switch that does
         nothing must say why) -- silently drawing them as if they were honoured would make
         the panel and the picture disagree.
+
+        A frame the verdict condemns puts one more line in front of those, because it is the
+        only entry that changes what the picture on screen means: see ``frame_defect``.
         """
         if self._disposed:
             return list(self._notes)
-        out = [
+        out: List[str] = []
+        if self._defect:
+            # The headline, and the only line of this method that a panel has to show. The
+            # two always-present sentences below explain what ARP does not draw; this one
+            # explains why the picture on screen is not the picture this frame produced,
+            # which is the difference between a dim frame and a frame that is a lie.
+            out.append("arp: frame is not presentable: " + self._defect)
+        out.extend((
             "arp: channel selection has no effect here; ARP shades from the visibility "
             "buffer and binds the frame block with channel forced to 0 (SPEC 4)",
             "arp: debug overlays are not drawn; ARP replaces the shipped pass B that "
             "records them, so the layer switches report their shipped state unchanged",
-        ]
+        ))
+        for line in self._soft:
+            if line not in out:
+                out.append(line)
         for record in self._records:
             if record.in_route and not record.encoded and record.reason:
                 out.append("arp: pass %s left the frame: %s"
@@ -579,8 +701,14 @@ class AdvRenderPipeline:
         measurement: this repository has no timestamp query wrapper, so a per-pass number
         is CPU time and the shape of the report has to carry that claim rather than leave
         it implied.
+
+        ``displayable`` and ``core`` are the frame's own verdict on whether it is its own
+        picture, and ``passes[slot]["contributed"]`` is the same claim one row per slot. They
+        describe the last frame; before the first one nothing contributed and the verdict is
+        the empty string rather than an accusation.
         """
         passes: Dict[str, Any] = {}
+        contrib = self._contrib
         for name in PASS_SLOTS:
             lane = self._lanes[name]
             record = next((r for r in self._records if r.name == name), None)
@@ -588,6 +716,10 @@ class AdvRenderPipeline:
                 "registered": name in self._stages,
                 "in_route": bool(record.in_route) if record is not None else False,
                 "encoded": bool(record.encoded) if record is not None else False,
+                # Whether the slot put texels in this frame, which ``encoded`` cannot say on
+                # its own: a stage that returns at once because it latched itself down was
+                # encoded and empty at the same time. See ``_tally_contribution``.
+                "contributed": bool(contrib.get(name, False)),
                 "cpu_ms": round(float(lane.cpu_ms_last), 4),
                 "cpu_ms_total": round(float(lane.cpu_ms_total), 4),
                 "encodes": int(lane.encodes),
@@ -602,6 +734,12 @@ class AdvRenderPipeline:
             "route": list(self._route),
             "produced": list(self._produced),
             "passes": passes,
+            # The verdict, in the two shapes a caller wants it in: one boolean for a panel
+            # that only decides what to draw, and one row per required slot with the stage's
+            # own words for a panel that has to say why.
+            "displayable": bool(self._displayable),
+            "defect": str(self._defect),
+            "core": dict((name, dict(row)) for name, row in self._core.items()),
             "cpu_ms": round(float(self._cpu_ms), 4),
             "cpu_ms_total": round(float(self._cpu_ms_total), 4),
             "convergence_frames": int(self._convergence_frames),
@@ -665,6 +803,11 @@ class AdvRenderPipeline:
         self._notes = ["arp: pipeline disposed; no further ARP frame may be encoded"]
         self._route = ()
         self._records = []
+        self._contrib = {}
+        self._core = {}
+        self._soft = []
+        self._displayable = False
+        self._defect = "the arp pipeline is disposed"
 
     # -- internals --------------------------------------------------------
 
@@ -777,6 +920,79 @@ def _state_key(state: Dict[str, Any]) -> Tuple[Any, ...]:
             value = tuple(round(float(v), 6) for v in value)
         out.append((name, value))
     return tuple(out)
+
+
+def _liveness(stage):
+    # type: (Any) -> Tuple[bool, str, List[Tuple[str, str]]]
+    """``(still_drawing, its_own_reason, non_mandatory_deaths)`` for one registered stage.
+
+    The pipeline's only window into a stage that stopped drawing, which is why it is generous
+    in the direction that matters: a stage that makes no liveness claim, or whose report cannot
+    be read, or whose report is not a mapping, is taken at its word that it drew. Condemning a
+    frame on silence would trade a real ARP picture for a shipped one, and the rule has to earn
+    that; the repro this exists for does make the claim, and it is made by ``advrender/raster.py``,
+    the one module in the assembly that latches itself down instead of raising again.
+
+    A ``stages.StagePair`` reports ``{"slot", "members": {...}}`` with the mandatory half first,
+    so its claim is read from that entry; a member after it can die without voiding the slot,
+    and comes back in the third element for the note lane.
+    """
+    try:
+        report = stage.stats()
+    except Exception:  # noqa: BLE001  - a reporting fault costs the claim, not the frame
+        return True, "", []
+    return _report_liveness(report)
+
+
+def _report_liveness(report):
+    # type: (Any) -> Tuple[bool, str, List[Tuple[str, str]]]
+    if not isinstance(report, dict):
+        return True, "", []
+    if _LIVENESS_KEY in report:
+        if report[_LIVENESS_KEY]:
+            return True, "", []
+        return False, _claim_reason(report), []
+    members = report.get("members")
+    if isinstance(members, dict) and members:
+        labels = list(members)
+        active, why, _unused = _report_liveness(members.get(labels[0]))
+        if why:
+            why = "%s: %s" % (labels[0], why)
+        soft: List[Tuple[str, str]] = []
+        for label in labels[1:]:
+            ok, text, _ = _report_liveness(members.get(label))
+            if not ok:
+                soft.append((str(label), text or "reported itself inactive"))
+        return active, why, soft
+    return True, "", []
+
+
+def _claim_reason(report):
+    # type: (Dict[str, Any]) -> str
+    """The stage's own explanation for a dead claim, or a sentence that says it gave none."""
+    for key in ("error", "last_error", "reason", "note"):
+        text = report.get(key)
+        if text:
+            return _ascii(text)
+    return "reported itself inactive"
+
+
+def _clip(value, limit=REASON_LIMIT):
+    # type: (Any, int) -> str
+    """A stage's reason squeezed into the defect sentence's budget, one printable ASCII run.
+
+    The mark at the end is what makes the truncation honest: a clipped driver message reads
+    like a complete one otherwise, and the whole line is still available in
+    ``arp_stats()["core"][slot]["why"]`` and in the stage's own report.
+    """
+    text = _ascii(value)
+    if text == "?":
+        text = ""
+    if not text:
+        return "no reason given"
+    if len(text) <= int(limit):
+        return text
+    return text[:max(1, int(limit) - 3)].rstrip() + "..."
 
 
 def _ascii(value: Any) -> str:
