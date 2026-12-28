@@ -76,12 +76,60 @@ carries the verdict the tool reached here -- the 146 leaf nodes in their mesh re
 inside the ceiling at every resolution, the same set in voxel LOD0 outside it -- and the
 card state each number was taken in, because this box shares its GPU with other processes.
 
+Material binding, and why a number is worthless without it
+----------------------------------------------------------
+The ``.atree`` container stores material NAMES only (``atreeviewer/core/materials.py``,
+``MaterialTable.from_resource``). The textures live in sidecar files beside the bake, in
+``<asset dir>/Material/``, and nothing in the loader reaches for them. A harness that never
+binds them therefore measures a frame the shipped viewer never draws: no base colour map,
+no normal map, no alpha clip against a leaf atlas, and a materially different cost. That was
+this tool's original blind spot -- ``grep -n material`` in its first version returned
+nothing -- and every texture-less number it produced is a floor for a different workload.
+
+Three ways to bind, in this order of precedence:
+
+* ``--materials INDEX=PATH`` -- explicit, repeatable and/or comma separated. This is the
+  mapping the owner verified for tier D: row 0 (``TwoSided_Material``, double sided,
+  alpha clip 0.3333) takes ``MI_Yoshino_Cherry_01_Foliage.T3D``, row 1
+  (``Tileable_Material``) takes ``MI_Yoshino_Cherry_01_Bark.T3D``.
+* No flag at all: :func:`default_materials` reads the asset's own ``Material/`` folder and
+  matches each ``.T3D`` to a row by SURFACE ROLE (leaf words vs bark words, with a double
+  sided declaration as the fallback hint for a row whose name says nothing). It prints every
+  pairing it made and every file or row it could not match. It refuses to guess when a role
+  is ambiguous or two files claim one role.
+* ``--allow-untextured`` -- the old behaviour, on purpose, loudly.
+
+Do NOT bind by filename order. Alphabetically ``MI_Yoshino_Cherry_01_Bark`` sorts before
+``MI_Yoshino_Cherry_01_Foliage``, which hangs bark on the leaf row and is visible in the
+render as brown twigs flowering in bark texture. There is also no name based auto match to
+save it: the ``.T3D``'s own internal name is ``MI_Yoshino_Cherry_01_Foliage`` while the
+baked row is called ``TwoSided_Material``, so the index is the only thing that ties them.
+
+Because the whole tier D argument is argued over pictures, a run that binds nothing is
+refused by default (exit code 5) rather than allowed to hand back texture-less PNGs that
+look like acceptance evidence. ``materials_bound`` and ``acceptance_picture`` ride in the
+JSON, every timing carries the texture count the render layer really held, and an
+untextured run writes its PNGs with ``_UNTEXTURED`` in the file name.
+
+Binding the table is only half of it. ``atreeviewer/render/channels.DEFAULT_CHANNEL`` is
+``vertex_normal``: the shipped viewer's default frame packs normals into RGB, every material
+looks like blue-green static, and a swapped foliage/bark pairing is invisible in it. So this
+tool also sets a channel, by default ``base_color`` (:data:`PICTURE_CHANNEL`), and a frame
+only counts as an acceptance picture when it has materials bound AND is drawn under that
+channel. ``--channel`` overrides it when the question is about a different pass. The channel
+is READ BACK after the frames (:func:`channel_state`) rather than trusted from the request:
+``set_channel`` answers ``applied: False, pending: True`` on a session that has not rendered
+yet, which is normal and proves nothing, so ``renderer.channel()`` is the evidence and a
+mismatch withdraws the picture claim.
+
 Usage
 -----
     py -3.11 tools/gpu_frame_time.py --node-set leaves --sizes 640x360,1280x720,1920x1080
     py -3.11 tools/gpu_frame_time.py --node-set all --samples 15 --json tools/gpu_frame_time_baseline.json
     py -3.11 tools/gpu_frame_time.py --arm mesh --asset path/to/tree.atree --repeat 8
+    py -3.11 tools/gpu_frame_time.py --materials 0=/abs/MI_Yoshino_Cherry_01_Foliage.T3D,1=/abs/MI_Yoshino_Cherry_01_Bark.T3D
     py -3.11 tools/gpu_frame_time.py --list-node-sets
+    py -3.11 tools/gpu_frame_time.py --allow-untextured
 
 Both arms (``mesh`` and ``voxel0``) run unless ``--arm`` names one. No path to the shipped
 asset is written into this file: ``tests.harness.assets_dir`` walks up from the checkout
@@ -146,6 +194,10 @@ EXIT_USAGE = 1
 EXIT_INTERNAL = 2
 EXIT_OVER_CEILING = 3
 EXIT_NO_ROOM = 4
+#: Nothing was textured, so nothing here could be the picture the owner is owed. Distinct
+#: from EXIT_USAGE because the arguments can be perfectly well formed and the asset can
+#: simply have no sidecar materials beside it.
+EXIT_NO_MATERIALS = 5
 
 
 class ProbeError(RuntimeError):
@@ -533,6 +585,311 @@ def instanced_totals(controller: Any, chosen: Dict[int, int]) -> Dict[str, int]:
 
 
 # -----------------------------------------------------------------------------
+# material binding
+# -----------------------------------------------------------------------------
+
+#: The subfolder of the asset's own directory that holds the sidecar materials. The
+#: ``.atree`` container stores material NAMES only (``core/materials.py``,
+#: ``MaterialTable.from_resource``), so a frame drawn without this folder is a frame drawn
+#: with no texture at all -- and texture sampling changes what a frame costs.
+MATERIAL_SUBDIR = "Material"
+
+#: The surface roles the default heuristic recognises, and the words that claim one.
+#: Two roles because tier D has two materials: the leaf surface and the bark surface.
+#: "tileable" reads as bark because a tiled surface is the continuous trunk/branch skin;
+#: a leaf surface is atlased, not tiled.
+ROLE_WORDS = (
+    ("foliage", ("foliage", "leaf", "leaves", "frond", "canopy", "needle")),
+    ("bark", ("bark", "trunk", "branch", "twig", "wood", "stem", "tileable")),
+)
+
+#: What a row's shading says when its name claims no word of its own. A row that declares
+#: itself double sided draws a surface with two faces, which is a leaf.
+DOUBLE_SIDED_ROLE = "foliage"
+
+#: The channel a frame must be drawn under to be judgeable as a picture.
+#: ``atreeviewer/render/channels.DEFAULT_CHANNEL`` is ``vertex_normal`` -- normals packed
+#: into RGB, in which every material looks like a blue-green static field and a swapped
+#: foliage/bark binding is simply not visible. ``base_color`` is the channel that puts the
+#: bound textures on screen, so it is what this harness renders by default.
+PICTURE_CHANNEL = "base_color"
+
+
+def role_of(label: str) -> Optional[str]:
+    """The surface role ``label`` claims, or ``None`` when it claims none or claims both.
+
+    Ambiguity is REFUSED rather than guessed: a name that carries a leaf word and a bark
+    word has no honest reading, and picking one is how a tree ends up wearing bark as
+    leaves. An ambiguous file is reported as unmatched instead of bound.
+    """
+    lowered = str(label or "").lower()
+    claimed = [role for role, words in ROLE_WORDS
+               if any(word in lowered for word in words)]
+    if len(claimed) == 1:
+        return claimed[0]
+    return None
+
+
+def material_files(asset_path: str) -> List[str]:
+    """The ``.T3D`` files in the asset's own ``Material/`` folder, sorted for printing.
+
+    Sorted so the OUTPUT is stable and nothing else. Binding by position in this list is
+    wrong for tier D: alphabetical order puts ``MI_Yoshino_Cherry_01_Bark`` first, which
+    would hang bark on row 0 (the double sided leaf material) and foliage on row 1.
+    """
+    folder = os.path.join(os.path.dirname(os.path.abspath(asset_path)), MATERIAL_SUBDIR)
+    if not os.path.isdir(folder):
+        return []
+    return sorted(os.path.abspath(os.path.join(folder, name))
+                  for name in os.listdir(folder)
+                  if name.lower().endswith(".t3d")
+                  and os.path.isfile(os.path.join(folder, name)))
+
+
+def row_roles(controller: Any) -> Dict[int, Dict[str, Any]]:
+    """``index -> {name, role, ...}`` for every material row the asset declares."""
+    out: Dict[int, Dict[str, Any]] = {}
+    for item in controller.material_list().get("items") or []:
+        index = int(item["index"])
+        name = str(item.get("short_name") or item.get("name") or "")
+        role = role_of(name)
+        basis = "name"
+        if role is None and bool(item.get("double_sided")):
+            role = DOUBLE_SIDED_ROLE
+            basis = "double_sided declaration"
+        out[index] = {"name": name, "role": role, "role_basis": basis,
+                      "double_sided": bool(item.get("double_sided"))}
+    return out
+
+
+def default_materials(controller: Any,
+                      asset_path: str) -> Tuple[Dict[int, str], List[str]]:
+    """Match the asset's ``Material/`` folder to its rows by surface role, and say how.
+
+    Returns ``(index -> .T3D path, notes)``. A file or row whose role cannot be read, and a
+    role two files both claim, are LEFT UNBOUND and named in ``notes``; this never guesses a
+    row into a texture it did not ask for.
+    """
+    notes: List[str] = []
+    files = material_files(asset_path)
+    if not files:
+        notes.append("no %s folder beside the asset, so nothing could be bound"
+                     % MATERIAL_SUBDIR)
+        return {}, notes
+
+    by_role: Dict[str, List[str]] = {}
+    for path in files:
+        role = role_of(os.path.splitext(os.path.basename(path))[0])
+        if role is None:
+            notes.append("unmatched file %s: its name claims no leaf or bark role"
+                         % os.path.basename(path))
+            continue
+        by_role.setdefault(role, []).append(path)
+
+    roles = row_roles(controller)
+    mapping: Dict[int, str] = {}
+    for role, candidates in sorted(by_role.items()):
+        if len(candidates) > 1:
+            notes.append("unmatched files %s: %d of them claim the %s role, so the tool "
+                         "will not pick one"
+                         % (", ".join(os.path.basename(c) for c in candidates),
+                            len(candidates), role))
+            continue
+        wanted = sorted(i for i, row in roles.items() if row["role"] == role)
+        if not wanted:
+            notes.append("unmatched file %s: no material row reads as %s"
+                         % (os.path.basename(candidates[0]), role))
+            continue
+        mapping[wanted[0]] = candidates[0]
+        notes.append("row %d (%s) <- %s: both read as %s, row role from its %s"
+                     % (wanted[0], roles[wanted[0]]["name"], os.path.basename(candidates[0]),
+                        role, roles[wanted[0]]["role_basis"]))
+        for extra in wanted[1:]:
+            notes.append("row %d (%s) left unbound: only one %s material file exists"
+                         % (extra, roles[extra]["name"], role))
+    for index, row in sorted(roles.items()):
+        if index in mapping:
+            continue
+        if row["role"] is None:
+            notes.append("row %d (%s) left unbound: neither its name nor its shading "
+                         "declares a leaf or bark role" % (index, row["name"]))
+        elif not by_role.get(row["role"]):
+            notes.append("row %d (%s) left unbound: no %s file in %s/"
+                         % (index, row["name"], row["role"], MATERIAL_SUBDIR))
+    return mapping, notes
+
+
+def parse_material_specs(specs: Sequence[str]) -> Dict[int, str]:
+    """``--materials`` values to ``{index: path}``; repeatable and/or comma separated.
+
+    These pairs are the owner's verified mapping and always win over :func:`default_materials`.
+    For tier D that is ``0=<...>MI_Yoshino_Cherry_01_Foliage.T3D`` and
+    ``1=<...>MI_Yoshino_Cherry_01_Bark.T3D``. Row 0 is ``TwoSided_Material`` and row 1 is
+    ``Tileable_Material``; the names the ``.T3D`` files carry do not match the rows' names,
+    so there is no name based auto match to lean on and the INDEX is the only thing that
+    decides which row wears which skin. Swapping the two indices puts bark on the leaves.
+    """
+    out: Dict[int, str] = {}
+    for chunk in specs:
+        for piece in str(chunk).split(","):
+            piece = piece.strip()
+            if not piece:
+                continue
+            if "=" not in piece:
+                raise ProbeError("bad --materials '%s', expected INDEX=PATH" % piece)
+            head, _sep, tail = piece.partition("=")
+            try:
+                index = int(head.strip())
+            except ValueError:
+                raise ProbeError("bad --materials '%s': index '%s' is not an integer"
+                                 % (piece, head.strip()))
+            if index < 0:
+                raise ProbeError("bad --materials '%s': index must not be negative" % piece)
+            if not tail.strip():
+                raise ProbeError("bad --materials '%s': no path after the '='" % piece)
+            path = os.path.abspath(tail.strip())
+            if index in out and out[index] != path:
+                raise ProbeError("material row %d named twice with different files" % index)
+            out[index] = path
+    return out
+
+
+def bind_materials(controller: Any, asset_path: str,
+                   explicit: Optional[Dict[int, str]] = None) -> Dict[str, Any]:
+    """Apply ``.T3D`` materials to the controller's rows and report exactly what landed.
+
+    This record is what lets a measured frame be quoted as a textured one. ``bound`` names
+    each row, the file applied, the name that file carries internally, the shading model it
+    selected, and which map paths the table resolved to. A row that could not be matched is
+    LISTED rather than skipped in silence, because a texture-less frame costs a different
+    amount than a textured one.
+    """
+    roles = row_roles(controller)
+    if explicit is not None:
+        mapping = dict(explicit)
+        how = "explicit --materials"
+        notes: List[str] = []
+    else:
+        mapping, notes = default_materials(controller, asset_path)
+        how = "Material/ role heuristic" if mapping else "no binding found"
+
+    bound: List[Dict[str, Any]] = []
+    errors: List[str] = []
+    for index in sorted(mapping):
+        path = mapping[index]
+        if not os.path.isfile(path):
+            errors.append("row %d: no such material file %s"
+                          % (index, path.replace("\\", "/")))
+            continue
+        try:
+            reply = controller.load_material(int(index), path)
+        except Exception as exc:
+            errors.append("row %d: %s" % (index, " ".join(str(exc).split())[:200]))
+            continue
+        maps = dict(reply.get("maps") or {})
+        resolved = {slot: str(maps.get(slot) or "") for slot in ("base_color", "normal")}
+        after = {int(item["index"]): item
+                 for item in controller.material_list().get("items") or []}
+        bound.append({
+            "index": int(index),
+            "row_name": roles.get(int(index), {}).get("name", ""),
+            "source": path.replace("\\", "/"),
+            "t3d_name": str(reply.get("material") or ""),
+            "model": str(reply.get("model") or ""),
+            "maps": resolved,
+            "maps_resolved": sum(1 for one in resolved.values()
+                                 if one and os.path.isfile(one)),
+            "ignored": [str(word) for word in reply.get("ignored") or []],
+            "double_sided": bool(after.get(int(index), {}).get("double_sided")),
+        })
+    covered = set(int(row["index"]) for row in bound)
+    return {
+        "how": how,
+        "sidecar_folder": bool(material_files(asset_path)),
+        "rows_total": len(roles),
+        "materials_bound": len(bound),
+        "bound": bound,
+        "unbound_rows": [{"index": i, "name": roles[i]["name"], "role": roles[i]["role"]}
+                         for i in sorted(roles) if i not in covered],
+        "errors": errors,
+        "notes": notes,
+        # A frame is the acceptance picture only if it wore the asset's materials.
+        "acceptance_picture": len(bound) > 0,
+    }
+
+
+def texture_state(renderer: Any) -> Dict[str, Any]:
+    """What the render layer actually holds, read off its material library.
+
+    ``materials_bound`` alone only proves the table was TOLD about a ``.T3D``. The GPU side
+    is the one that decides the frame's cost, and ``cached_textures`` counts the decoded
+    textures the library is really holding. A bound table with zero cached textures is a
+    frame drawn with the material's scalars and no pixels, and may not be sold as textured.
+    """
+    try:
+        library = getattr(renderer, "material_library", None)
+        stats = library.stats() if library is not None else {}
+    except Exception as exc:
+        return {"readable": False, "reason": " ".join(str(exc).split())[:160]}
+    keep = ("materials", "cached_textures", "texture_bytes", "decodes", "two_sided_declared")
+    out = {key: stats.get(key) for key in keep if key in stats}
+    out["readable"] = True
+    return out
+
+
+def channel_state(controller: Any, renderer: Any) -> Dict[str, Any]:
+    """Which channel the frame is really drawn under, read back from the two modules that decide it.
+
+    ``set_channel`` answers with ``applied: False, pending: True`` on a session that has not
+    rendered since the request, which is normal and not a refusal: the renderer consumes the
+    option on its next frame. That makes the reply useless as evidence, and the evidence
+    matters in one specific way -- ``channels.DEFAULT_CHANNEL`` is ``vertex_normal``, a view
+    where material colour is invisible. Textures bound but drawn as packed normals is a
+    picture no human can judge, so the tool reads the channel back AFTER the frames and
+    refuses to call the result an acceptance picture unless it comes back ``base_color``.
+    """
+    out: Dict[str, Any] = {}
+    for label, owner in (("controller", controller), ("renderer", renderer)):
+        try:
+            getter = getattr(owner, "channel", None)
+            out[label] = None if getter is None else str(getter if not callable(getter)
+                                                          else getter())
+        except Exception as exc:
+            # ``channel`` is a property on some renderers, so reading it can be the failure.
+            out[label] = "unreadable: %s" % " ".join(str(exc).split())[:80]
+    real = [v for v in (out.get("renderer"), out.get("controller"))
+            if v and not str(v).startswith("unreadable")]
+    out["drawn_as"] = real[0] if real else None
+    return out
+
+
+def material_lines(report: Dict[str, Any]) -> str:
+    """The printed account of which row got which file, which maps resolved, which did not."""
+    lines = ["materials: %d of %d rows bound (%s)"
+             % (report["materials_bound"], report["rows_total"], report["how"])]
+    for row in report["bound"]:
+        maps = ", ".join(
+            "%s=%s" % (slot, os.path.basename(path) if path else "none")
+            for slot, path in sorted(row["maps"].items()))
+        lines.append("  row %d (%s) <- %s [t3d name %s, model %s, double_sided %s, "
+                     "maps resolved %d: %s]"
+                     % (row["index"], row["row_name"], os.path.basename(row["source"]),
+                        row["t3d_name"], row["model"], row["double_sided"],
+                        row["maps_resolved"], maps))
+        if row["ignored"]:
+            lines.append("    params the viewer has no math for, dropped: %s"
+                         % ", ".join(row["ignored"]))
+    for row in report["unbound_rows"]:
+        lines.append("  row %d (%s) NOT BOUND -- no .T3D matched it"
+                     % (row["index"], row["name"]))
+    for note in report["notes"]:
+        lines.append("  note: %s" % note)
+    for error in report["errors"]:
+        lines.append("  FAILED: %s" % error)
+    return "\n".join(lines)
+
+
+# -----------------------------------------------------------------------------
 # timing
 # -----------------------------------------------------------------------------
 
@@ -580,8 +937,16 @@ def plain_control_renderer(width: int, height: int) -> Optional[Any]:
 
 def time_frames(controller: Any, renderer: Any, width: int, height: int,
                 samples: int, warmup: int, png_dir: Optional[str],
-                stem: str, repeat: int = 1, control: Any = None) -> Dict[str, Any]:
+                stem: str, repeat: int = 1, control: Any = None,
+                materials: Optional[Dict[str, Any]] = None,
+                channel: Optional[str] = None) -> Dict[str, Any]:
     """Render ``samples`` timed frames and return their GPU time statistics.
+
+    ``materials`` is the record :func:`bind_materials` produced, carried into every timing so
+    a quoted millisecond figure can always be traced to the material state that produced it.
+    The renderer's own texture count is read AFTER the frames, because the library decodes a
+    texture the first time a pass binds it; read before, it would say zero for a frame that
+    did sample images.
 
     ``repeat`` pushes the same draw set ``repeat`` times in one frame. This is the
     instrument's lever for an asset whose per instance cost sits under the fixed
@@ -637,6 +1002,12 @@ def time_frames(controller: Any, renderer: Any, width: int, height: int,
         controller._push_to_renderer(control, list(items), width, height)
         wall_plain = round(wall_ms_per_frame(control, samples, warmup), 4)
     load_after = gpu_load()
+    textures = texture_state(renderer) if materials is not None else {}
+    drawn = channel_state(controller, renderer) if channel else {}
+    drawn_as = drawn.get("drawn_as")
+    # A requested channel is a request; the read-back is the fact. Only a module that answers
+    # with a name can contradict it, so an unreadable channel disqualifies nothing.
+    channel_ok = (not channel) or (drawn.get("drawn_as") in (None, channel))
     if not rows:
         raise ProbeError("no timed frames were produced")
     values = [float(r["gpu_ms"]) for r in rows]
@@ -659,6 +1030,16 @@ def time_frames(controller: Any, renderer: Any, width: int, height: int,
             [float(r["cpu_render_ms"]) for r in rows]), 3),
         "wall_ms_per_frame": round(wall_ms, 4),
         "wall_ms_plain_device": wall_plain,
+        "materials_bound": (int(materials["materials_bound"]) if materials else 0),
+        "material_rows": (int(materials["rows_total"]) if materials else 0),
+        "acceptance_picture": bool(materials and materials.get("acceptance_picture")
+                                   and channel_ok),
+        "channel_requested": channel,
+        "channel_drawn": drawn or None,
+        "channel_ok": bool(channel_ok),
+        "gpu_textures": textures.get("cached_textures"),
+        "gpu_texture_bytes": textures.get("texture_bytes"),
+        "texture_state": textures,
         "pass_ms_median": {name: round(statistics.median(vals), 4)
                            for name, vals in sorted(per_pass.items())},
         "frames": rows,
@@ -682,7 +1063,7 @@ def harness_save(pixels: np.ndarray, path: str) -> str:
 # -----------------------------------------------------------------------------
 
 TABLE_HEADERS = ("arm", "arp", "node set", "drawn", "rows", "tris", "voxels", "size",
-                 "gpu ms", "p95", "min", "max", "wall ms", "cpu ms", "under 5ms")
+                 "tex", "gpu ms", "p95", "min", "max", "wall ms", "cpu ms", "under 5ms")
 
 
 def _size_cell(timing: Dict[str, Any]) -> str:
@@ -692,9 +1073,31 @@ def _size_cell(timing: Dict[str, Any]) -> str:
     return cell if repeat <= 1 else "%s x%d" % (cell, repeat)
 
 
+def _tex_cell(timing: Dict[str, Any]) -> str:
+    """Material account for the row: bound rows / declared rows, plus GPU texture count.
+
+    ``2/2+4`` means both material rows wore a ``.T3D`` and the render layer was holding four
+    decoded textures when the frame was timed. ``0/2`` means the frame was texture-less and
+    its milliseconds describe a different frame than the shipped one draws.
+    """
+    bound = timing.get("materials_bound")
+    rows = timing.get("material_rows")
+    if bound is None or rows is None:
+        return "unrecorded"
+    cell = "%d/%d" % (int(bound), int(rows))
+    textures = timing.get("gpu_textures")
+    if textures is not None:
+        cell += "+%d" % int(textures)
+    return cell
+
+
 def format_table(records: Sequence[Dict[str, Any]], ceiling: float) -> str:
     lines = ["what each column is: drawn = nodes the frame held, rows = distinct "
              "representation records in the draw table,",
+             "tex = material rows wearing a .T3D / rows the asset declares, plus the number "
+             "of decoded textures the",
+             "render layer held while the frame was timed (a bare 0/N cell means the frame "
+             "was texture-less),",
              "gpu ms = GPU span of the frame command buffer (host encode, submit, "
              "readback and present are excluded),",
              "cpu ms = ViewerRenderer.last_frame_ms, a host wall clock number, not a "
@@ -710,7 +1113,7 @@ def format_table(records: Sequence[Dict[str, Any]], ceiling: float) -> str:
             ok = "yes" if timing["gpu_ms_median"] < ceiling else "NO"
             cells = (rec["arm"], rec.get("arp", "none"), rec["node_set"], str(rec["items"]),
                      str(rec["rows"]), str(rec["triangles"]), str(rec["voxels"]),
-                     _size_cell(timing),
+                     _size_cell(timing), _tex_cell(timing),
                      "%.3f" % timing["gpu_ms_median"], "%.3f" % timing["gpu_ms_p95"],
                      "%.3f" % timing["gpu_ms_min"], "%.3f" % timing["gpu_ms_max"],
                      "%.1f" % timing.get("wall_ms_per_frame", 0.0),
@@ -805,6 +1208,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                              "features; its wall ms is what proves the bracket is not "
                              "the thing that costs the time")
     parser.add_argument("--ceiling", type=float, default=5.0)
+    parser.add_argument("--materials", action="append", default=[],
+                        metavar="INDEX=PATH",
+                        help="bind one .atree material row to one sidecar .T3D; repeatable "
+                             "and/or comma separated, e.g. --materials 0=a/T3D,1=b.T3D. The "
+                             "index is the only thing that fixes which row wears which skin: "
+                             "a .T3D's own name does not match the row's baked name. Without "
+                             "this the tool matches the asset's Material/ folder by leaf/bark "
+                             "role and prints what it did")
+    parser.add_argument("--allow-untextured", dest="allow_untextured", action="store_true",
+                        help="measure anyway when no material row got a .T3D. The frames are "
+                             "then texture-less, which is a different frame than the shipped "
+                             "one and NOT a tier D acceptance picture; the run says so in "
+                             "every place it can")
+    parser.add_argument("--channel", default=PICTURE_CHANNEL,
+                        help="which render channel the frame is drawn and saved under. "
+                             "Default '%s': the product's own DEFAULT_CHANNEL is "
+                             "'vertex_normal', a debug normals view in which no material "
+                             "colour exists to judge, so a picture taken there cannot be "
+                             "the acceptance picture either way the rows are bound"
+                             % PICTURE_CHANNEL)
     parser.add_argument("--png-dir", default=None,
                         help="write every timed frame here (default: cache dir)")
     parser.add_argument("--json", dest="json_path", default=None)
@@ -830,12 +1253,45 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         path, origin = resolve_asset(args.asset, args.allow_replica)
-        adapter, device, queue = timestamped_device()
         from atreeviewer.cli import controller as controller_module
         from atreeviewer.render.offscreen import make_renderer
 
         controller = controller_module.HeadlessController()
         controller.load(path)
+        # Binding and its refusal happen BEFORE a device is asked for: a run that cannot
+        # produce a textured frame should say so in a second rather than after paying for a
+        # Vulkan device, and the guard is then testable without a GPU at all.
+        try:
+            explicit = parse_material_specs(args.materials)
+        except ProbeError as exc:
+            print("gpu_frame_time: %s" % exc, file=sys.stderr)
+            return EXIT_USAGE
+        materials = bind_materials(controller, path, explicit if explicit else None)
+        print(material_lines(materials))
+        if not materials["materials_bound"]:
+            if not args.allow_untextured:
+                print("gpu_frame_time: no material row got a .T3D, so every frame this run "
+                      "could draw would be texture-less. A texture-less frame is not the "
+                      "picture the tier D ceiling is argued over and its milliseconds are "
+                      "not the shipped frame's. Put the asset's Material/ folder beside it, "
+                      "name the rows with --materials INDEX=PATH, or pass --allow-untextured "
+                      "if you want the old texture-less measurement on purpose.",
+                      file=sys.stderr)
+                return EXIT_NO_MATERIALS
+            print("WARNING: --allow-untextured, so these frames carry NO material textures "
+                  "and none of the PNGs below is a tier D acceptance picture")
+        adapter, device, queue = timestamped_device()
+        available = [str(name) for name in (controller.available_channels() or [])]
+        if args.channel not in available:
+            raise ProbeError("channel '%s' is not one this asset offers (%s), so the frame "
+                             "would be drawn under a name the renderer ignores"
+                             % (args.channel, ", ".join(available) or "none at all"))
+        channel_reply = dict(controller.set_channel(args.channel) or {})
+        # A frame is only the acceptance picture if it wears the asset's materials AND was
+        # drawn under a channel that shows them. Textures bound but rendered as packed
+        # normals is a picture no human can judge.
+        picture = bool(materials["acceptance_picture"] and args.channel == PICTURE_CHANNEL)
+        materials["acceptance_picture"] = picture
         leaves = leaf_nodes(controller)
         storing = storing_nodes(controller)
         named = leaves if args.node_set == "leaves" else storing
@@ -870,6 +1326,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "arp_note": arp_note,
             "msaa_samples": int(renderer.stats().get("msaa_samples") or 0),
             "control_device": control is not None,
+            # The material account travels with the record: a millisecond figure from a
+            # texture-less frame must be identifiable as one without reading the notes.
+            "materials_bound": int(materials["materials_bound"]),
+            "material_rows": int(materials["rows_total"]),
+            "material_how": materials["how"],
+            "material_binding": materials,
+            "acceptance_picture": bool(materials["acceptance_picture"]),
+            "channel": args.channel,
+            "channel_default": "vertex_normal",
+            "channel_applied": bool(channel_reply.get("applied")),
+            "channel_pending": bool(channel_reply.get("pending")),
+            "untextured_override": bool(
+                args.allow_untextured and not materials["acceptance_picture"]),
         }
         if args.list_node_sets:
             print(json.dumps(info, indent=2, sort_keys=True))
@@ -899,6 +1368,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "arm": arm,
                     "arp": arp_name,
                     "node_set": args.node_set,
+                    "materials_bound": int(materials["materials_bound"]),
+                    "material_rows": int(materials["rows_total"]),
+                    "acceptance_picture": bool(materials["acceptance_picture"]),
                     "nodes_named": len(named),
                     "nodes_arm_can_draw": len(chosen),
                     "nodes_skipped_by_arm": len(skipped),
@@ -916,9 +1388,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     stem = "%s_%s_%s_%dx%d" % (
                         os.path.splitext(os.path.basename(path))[0], arm, arp_name,
                         width, height)
+                    if not materials["materials_bound"]:
+                        # Named into the file so a PNG cannot be quoted as the acceptance
+                        # picture by someone who never opened the JSON beside it.
+                        stem += "_UNTEXTURED"
                     timing = time_frames(controller, renderer, width, height,
                                          args.samples, args.warmup, png_dir, stem,
-                                         repeat=max(1, int(args.repeat)), control=control)
+                                         repeat=max(1, int(args.repeat)), control=control,
+                                         materials=materials, channel=args.channel)
                     timing["pngs"] = sorted(f["png"] for f in timing["frames"] if "png" in f)
                     for row in timing["frames"]:
                         row.pop("png", None)
@@ -941,7 +1418,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
              for r in records for t in r["timings"]]
     utils += [int((t.get("gpu_load_after") or {}).get("utilization_percent") or 0)
               for r in records for t in r["timings"]]
+    # Reconcile the claim with the read-back. set_channel's own reply only says the request
+    # is queued, so the channel the renderer reports after the frames is the one that counts.
+    drawn_all = [t.get("channel_drawn") or {} for r in records for t in r["timings"]]
+    info["channel_drawn"] = drawn_all[0] if drawn_all else {}
+    info["channel_effective"] = next((d.get("drawn_as") for d in drawn_all
+                                      if d.get("drawn_as")), None)
+    if any(not t.get("channel_ok", True) for r in records for t in r["timings"]):
+        info["acceptance_picture"] = False
+        materials["acceptance_picture"] = False
+        for r in records:
+            r["acceptance_picture"] = False
+            for t in r["timings"]:
+                t["acceptance_picture"] = False
     payload = {"machine": info, "ceiling_ms": args.ceiling,
+               "materials_bound": int(info["materials_bound"]),
+               "acceptance_picture": bool(info["acceptance_picture"]),
                "card_peak_utilization_percent": max(utils) if utils else None,
                "arms": records}
     print("machine: %s" % info["adapter"])
@@ -950,6 +1442,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         os.path.basename(path), info["asset_origin"], info["nodes_in_asset"],
         info["leaf_nodes"], info["draw_all_nodes"]))
     print("arp: %s" % info["arp_note"])
+    first_timing = records[0]["timings"][0] if records else {}
+    texture_state_seen = first_timing.get("texture_state") or {}
+    print("materials: %d of %d rows bound (%s); render layer held %s decoded textures "
+          "(%s bytes) while the first cell was timed" % (
+              info["materials_bound"], info["material_rows"], info["material_how"],
+              texture_state_seen.get("cached_textures", "?"),
+              texture_state_seen.get("texture_bytes", "?")))
+    if not info["acceptance_picture"]:
+        reason = ("the frames below carry no material textures"
+                  if not info["materials_bound"] else
+                  "the renderer drew them under '%s', not '%s', so material colour is "
+                  "not on screen" % (info.get("channel_effective"), PICTURE_CHANNEL))
+        print("NOT AN ACCEPTANCE PICTURE: %s" % reason)
+    print("channel: requested %s, drawn as %s%s" % (
+        info["channel"], info.get("channel_effective") or "unreadable",
+        "" if info["channel"] == PICTURE_CHANNEL else
+        " -- NOT %s, so material colour is not on screen in these frames" % PICTURE_CHANNEL))
     if args.repeat > 1:
         print("note: every frame drew its set %d times (--repeat), so gpu ms there is "
               "%d frames worth of instances" % (args.repeat, args.repeat))
@@ -975,7 +1484,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     pngs = [p for r in records for t in r["timings"] for p in t["pngs"]]
     if pngs:
         print("")
-        print("%d frame PNGs:" % len(pngs))
+        print("%d frame PNGs%s:" % (
+            len(pngs),
+            "" if info["acceptance_picture"] else " (UNTEXTURED -- none of these is the "
+            "tier D acceptance picture)"))
         for p in pngs:
             print("  %s" % p)
 
