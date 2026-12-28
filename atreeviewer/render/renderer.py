@@ -107,6 +107,10 @@ from .geometry import (
     vertex_attributes,
 )
 from .materials_gpu import DEFAULT_ALPHA_CLIP, MaterialLibrary
+# ``UNIT_BRICK`` is ``render/voxel.py``'s own name for the granularity, mirrored by
+# ``channels.VOXEL_GRANULARITY_NAMES``; the note branch below compares against it rather
+# than spelling the id again so one switch has one spelling of its own name in the layer.
+from .voxel import UNIT_BRICK
 
 
 def _frame_content_signature(renderer: Any, block: Any) -> Tuple[bytes, str]:
@@ -3596,6 +3600,13 @@ class ViewerRenderer:
         why, and the honest list is longer than "channel and overlay": the selection tint
         is drawn by pass B too.
 
+        ``voxel_granularity`` is the fourth: it is never inert -- brick boxes really are what
+        an ARP frame rasterises -- but at a close framing one brick is wider than the viewport,
+        so the picture it makes is a handful of flat shades rather than the shaded leaves a
+        caller is looking for. That is the switch's definition and not a stage failing, and the
+        lane is the only place a reader can be told so, so the branch carries the sentence.
+        It is the developer's reading of the stored ranges; ``voxel`` is the shipped picture.
+
         ``set_background_enabled`` is the shipped switch whose two halves this branch has to
         describe rather than confess to. Off is two things: no gradient, and a transparent
         clear whose alpha a widget behind the canvas can show through. The shipped path gets
@@ -3626,6 +3637,19 @@ class ViewerRenderer:
             notes.append(
                 "arp shades from the geometry draw set, so the compute voxel backend does "
                 "not decide this frame's pixels")
+        # The other voxel lever, and the one whose effect a viewer misreads. Read through
+        # ``getattr`` for the same reason as the background branch below it: a seam stand-in
+        # that carries only the shipped defaults must still be asked. Nothing here is a fault
+        # -- the box lattice is what ``voxel_brick`` was defined to draw -- so the sentence is
+        # a description of the picture, not a refusal of it.
+        if getattr(self, "_voxel_granularity",
+                   channels_module.DEFAULT_VOXEL_GRANULARITY) == UNIT_BRICK:
+            notes.append(
+                "voxel granularity voxel_brick draws one box per stored brick with that "
+                "brick's normal, colour and uv averaged into one row, so a box as wide as "
+                "the view paints a single flat shade and the frame collapses to a handful "
+                "of colours; this is the developer's view of the ranges the builder culls "
+                "and LODs with, not the picture the pipeline ships")
         if not getattr(self, "_background_enabled", True):
             notes.append(
                 "arp has no background pass of its own and draws the gradient from its tone "

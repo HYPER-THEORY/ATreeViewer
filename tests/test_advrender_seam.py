@@ -15,6 +15,11 @@ shipped path staying untouched:
    their effect for the duration. Contract 10.3 says a switch that does nothing has to say
    why, so ``_arp_frame_notes_for`` owes one ASCII sentence per inert switch, in a fixed
    order, and ``_arp_note_lane`` decides when that list is allowed to be read at all.
+   ``voxel_granularity`` joins that list on a different footing -- it is never inert, the
+   brick boxes really are what the frame rasterises -- but at a framing closer than one
+   brick the viewport is a handful of flat shades, and a reader has no way to tell that
+   legitimate developer view from a broken stage. :class:`BrickGranularityNoteTest` pins
+   the sentence, its absence under ``voxel``, and the doors 10.90 keeps shut.
 3. The sub-pixel jitter belongs to ARP alone: the seam hands the packer the camera's own
    matrices, writes no camera matrix from inside the branch, and never packs a shipped frame
    uniform from a jittered expression (SPEC 7.1's iron rule).
@@ -147,6 +152,47 @@ def _assigned_names(path, prefix, target):
     return sorted(set(hits))
 
 
+def _returned_dict_keys(path, function_name):
+    """The literal keys of every ``return {...}`` in one function, in source order.
+
+    A source level pin for contract 10.90: adding a member to a reply dict is an outward
+    change of exactly the kind adding a sentence is, so the door a fix may not use is
+    checked by counting the keys it does use.
+    """
+    with open(path, "r", encoding="utf-8") as handle:
+        tree = ast.parse(handle.read(), filename=path)
+    keys = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef) or node.name != function_name:
+            continue
+        for inner in ast.walk(node):
+            if isinstance(inner, ast.Return) and isinstance(inner.value, ast.Dict):
+                keys.extend(part.value for part in inner.value.keys
+                            if isinstance(part, ast.Constant))
+    return keys
+
+
+def _append_targets(path, function_name):
+    """The objects ``.append(...)`` writes to inside one function, as source text.
+
+    Used to prove a note joined the list the lane already publishes rather than opening a
+    new disclosure lane, which would be a new outward member.
+    """
+    with open(path, "r", encoding="utf-8") as handle:
+        source = handle.read()
+    tree = ast.parse(source, filename=path)
+    found = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef) or node.name != function_name:
+            continue
+        for inner in ast.walk(node):
+            if isinstance(inner, ast.Call) and \
+                    getattr(inner.func, "attr", None) == "append":
+                found.append(
+                    ast.get_source_segment(source, inner.func.value) or "")
+    return found
+
+
 def _reaches(node, target):
     """True for ``self.<target>`` and ``self.<target>[...]``."""
     if isinstance(node, ast.Subscript):
@@ -175,6 +221,7 @@ class _Seam(object):
         self._debug_layers = {name: False for name in channels_module.DEBUG_LAYER_NAMES}
         self._selection_highlight_enabled = False
         self._voxel_backend = "hardware"
+        self._voxel_granularity = channels_module.DEFAULT_VOXEL_GRANULARITY
         self._arp = None
         self._arp_light = {}
         self._arp_enabled = False
@@ -514,6 +561,216 @@ class ArpInertSwitchNoteTest(unittest.TestCase):
             pass
 
         self.assertEqual([], self._notes(_arp=_NoDoor()))
+
+
+class BrickGranularityNoteTest(unittest.TestCase):
+    """``voxel_brick`` has to say what it is for, and the lane it says it in is ``arp``.
+
+    The switch is honest and so is the picture: one box per stored brick, each box carrying
+    that brick's single averaged normal, colour and uv, so at a framing closer than one brick
+    the viewport is one flat shade. An audit at this HEAD measured that collapse as geometric
+    and found every stage innocent, which leaves the sentence as the only missing part: a
+    caller who watches twelve thousand distinct colours become fifteen cannot tell a developer
+    view from a broken pipeline without it.
+
+    The vehicle matters as much as the text. Contract 10.90 freezes every outward string and
+    every reply key, so this fix may not add either: it appends to the list
+    ``_arp_frame_notes_for`` already builds, which is the lane whose whole job is to say why a
+    lever did not produce the picture the caller expected. The last four cases are the doors
+    10.90 keeps shut, pinned so a later wave cannot open one while "finishing" this fix.
+    """
+
+    def _notes(self, **overrides):
+        return ViewerRenderer._arp_frame_notes_for(_Seam(**overrides))
+
+    def _brick_notes(self, **overrides):
+        overrides.setdefault("_voxel_granularity", renderer_module.UNIT_BRICK)
+        return self._notes(**overrides)
+
+    def test_the_brick_granularity_adds_exactly_one_sentence(self):
+        notes = self._brick_notes()
+        self.assertEqual(1, len(notes), notes)
+        self.assertIn("voxel_brick", notes[0])
+
+    def test_the_cell_granularity_adds_nothing_at_all(self):
+        """The default arm must not gain a line: it is the shipped picture.
+
+        Three spellings, because the attribute has three ways of meaning "cell": set to the
+        default name, left at the shipped default by a bare seam, and missing from the object
+        entirely -- which is the case the ``getattr`` fallback inside the branch exists for.
+        """
+        self.assertEqual([], self._notes())
+        self.assertEqual([], self._notes(
+            _voxel_granularity=channels_module.DEFAULT_VOXEL_GRANULARITY))
+        seam = _Seam(_voxel_granularity=renderer_module.UNIT_BRICK)
+        del seam._voxel_granularity
+        self.assertEqual([], ViewerRenderer._arp_frame_notes_for(seam),
+                         "a renderer that never stored a granularity was read as brick")
+
+    def test_the_sentence_says_what_brick_is_for_and_why_it_goes_flat(self):
+        """Both halves of the disclosure, and neither of them a diagnosis.
+
+        ``voxel_brick`` is the developer's look at the unit the builder culls and LODs with;
+        the frame collapses because a box that covers the view carries one averaged normal,
+        colour and uv. If a future edit drops either half the note stops answering the question
+        that was actually asked, so both are pinned by content.
+        """
+        note = self._brick_notes()[0]
+        for fragment in ("averaged", "normal", "colour", "uv", "flat",
+                         "handful of colours", "developer", "culls"):
+            self.assertIn(fragment, note, "the note lost %r: %s" % (fragment, note))
+        self.assertTrue(note.startswith("voxel granularity"), note)
+
+    def test_the_note_reads_as_a_description_and_never_as_a_fault(self):
+        """Nothing is wrong, so nothing may be said as though it were.
+
+        The lane does carry failures -- "arp is unavailable", a stage that could not report its
+        notes -- and a brick frame that joined them would send a reader to the shader instead
+        of to the switch they had just moved.
+        """
+        note = self._brick_notes()[0]
+        lowered = note.lower()
+        for word in ("error", "fail", "unavailable", "refused", "invalid",
+                     "broken", "unable", "missing", "warning", "degrad"):
+            self.assertNotIn(word, lowered, "the brick note reads as a fault: %s" % note)
+
+    def test_the_note_is_one_printable_ascii_line(self):
+        """Contract section 7 and the wire format: one line, no exotic bytes.
+
+        The CLI writes the lane onto a single json line, so a newline inside a note breaks the
+        reply. The sanitising the neighbouring branches lean on is applied to the forwarded
+        stage sentences, not to these literals, so the shape is pinned here instead.
+        """
+        note = self._brick_notes()[0]
+        self.assertNotIn("\n", note)
+        self.assertNotIn("\r", note)
+        self.assertEqual(note, " ".join(note.split()), "the note has a doubled space")
+        self.assertTrue(note.isascii(), "the note is not ascii")
+        self.assertEqual(note, renderer_module.sanitize(note))
+
+    def test_the_note_is_the_same_bytes_whenever_brick_is_selected(self):
+        """Stability: the lane is rebuilt for every ARP frame, and a frame must not invent a
+        fresh wording of the same fact, or a caller diffing two frames reads motion where the
+        only change was the shutter.
+        """
+        first = self._brick_notes()
+        for _ in range(4):
+            self.assertEqual(first, self._brick_notes())
+
+    def test_brick_leaves_every_other_inert_switch_sentence_byte_identical(self):
+        """The regression that matters most: the new line joins the list, it does not edit it.
+
+        Swept across every combination the branch sits among, so an insertion that shuffled,
+        swallowed or reworded a neighbour fails here rather than in a screenshot.
+        """
+        layers = {name: True for name in channels_module.DEBUG_LAYER_NAMES}
+        settings = (
+            {},
+            {"_channel": channels_module.WORLD_NORMAL},
+            {"_debug_layers": layers},
+            {"_selection_highlight_enabled": True},
+            {"_voxel_backend": "compute"},
+            {"_background_enabled": False},
+            {"_channel": channels_module.WORLD_NORMAL, "_debug_layers": layers,
+             "_selection_highlight_enabled": True, "_voxel_backend": "compute",
+             "_background_enabled": False},
+        )
+        for overrides in settings:
+            cells = self._notes(**overrides)
+            bricks = self._brick_notes(**overrides)
+            self.assertEqual(len(cells) + 1, len(bricks), overrides)
+            self.assertEqual(cells, [line for line in bricks if "voxel_brick" not in line],
+                             "a neighbour sentence moved: %r" % (overrides,))
+
+    def test_the_note_is_listed_before_the_stage_sentences_it_explains(self):
+        """The lane's fixed order: the renderer's own disclosures, then the stages'.
+
+        A reader scanning for "why is this frame flat" has to hit the switch sentence before
+        any per stage reset line, which is the ordering the builder's docstring promises.
+        """
+        class _Stages(object):
+            def notes(self):
+                return ["the shadow map was never built"]
+
+        notes = self._brick_notes(_arp=_Stages())
+        self.assertEqual(2, len(notes), notes)
+        self.assertIn("voxel_brick", notes[0])
+        self.assertIn("shadow map", notes[1])
+
+    def test_the_sentence_reaches_the_product_through_the_existing_arp_lane_only(self):
+        """No new lane and no new reporter: the append goes to the list the lane publishes.
+
+        ``_note`` would park the sentence in the session lane, where NOTE_LIMIT caps it beside
+        backend refusals and where it would outlive the setting that made it true;
+        ``_note_frame`` would put it in the shipped frame lane, which is not the one named
+        ``arp``. Both would leave a reader of ``stats()["arp"]["notes"]`` with the silence.
+        """
+        targets = _append_targets(renderer_module.__file__, "_arp_frame_notes_for")
+        self.assertTrue(targets, "the note builder appends nothing at all")
+        self.assertEqual(["notes"] * len(targets), targets,
+                         "a sentence was appended somewhere other than the local list: %s"
+                         % targets)
+        for name in ("_note", "_note_frame"):
+            self.assertNotIn(
+                "_arp_frame_notes_for",
+                _defining_functions(renderer_module.__file__, name),
+                "the note builder now writes the %s lane" % name)
+
+    def test_the_guard_names_the_unit_the_channels_table_offers(self):
+        """``renderer.UNIT_BRICK`` is borrowed from ``render/voxel.py`` deliberately.
+
+        Spelling the id a second time inside the renderer would be one more outward literal for
+        10.90 to freeze and one more place for the two name lists to drift apart.
+        """
+        self.assertEqual("voxel_brick", renderer_module.UNIT_BRICK)
+        self.assertIn(renderer_module.UNIT_BRICK, channels_module.VOXEL_GRANULARITY_NAMES)
+        self.assertNotEqual(renderer_module.UNIT_BRICK,
+                            channels_module.DEFAULT_VOXEL_GRANULARITY)
+        self.assertEqual(2, len(channels_module.VOXEL_GRANULARITY_NAMES))
+
+    # ---- the doors contract 10.90 keeps shut --------------------------------------
+
+    def test_the_granularity_reply_still_carries_no_reason_key(self):
+        """A reply member is outward copy; the note lives in a list instead.
+
+        ``_voxel_backend_reason`` is the precedent the audit pointed at, and mirroring it here
+        would have been the cheapest fix and an unsigned one at the same time.
+        """
+        path = os.path.join(_ROOT, "atreeviewer", "cli", "controller.py")
+        self.assertEqual(
+            ["voxel_granularity", "applied", "pending", "renderer", "offered", "default"],
+            _returned_dict_keys(path, "set_voxel_granularity"),
+            "the granularity reply gained, lost or reordered a key")
+
+    def test_the_granularity_grammar_line_is_still_the_frozen_one(self):
+        """``cli/protocol.py`` still says what the switch selects and nothing about the picture.
+
+        Widening it was the audit's cheaper suggestion; it is an outward sentence, so this fix
+        leaves it alone and the note carries the explanation instead.
+        """
+        path = os.path.join(_ROOT, "atreeviewer", "cli", "protocol.py")
+        self.assertIn(
+            '"what a drawn voxel box stands for: one cell or one stored brick"',
+            _source_of(path), "the grammar line for voxel_granularity was edited")
+
+    def test_the_granularity_tooltip_is_still_the_combo_text(self):
+        """No UI copy either: the combo's tooltip is still ``currentText()``.
+
+        A tooltip is outward copy that 10.90 names outright, and the disclosure belongs in the
+        lane a developer already reads back from a reply.
+        """
+        path = os.path.join(_ROOT, "atreeviewer", "ui", "status_overlay.py")
+        self.assertIn("combo.setToolTip(combo.currentText())", _source_of(path),
+                      "the tooltip line the audit reported is no longer the shipped one")
+
+    def test_the_renderer_stats_answer_about_the_switch_is_still_a_name(self):
+        """``stats()["voxel_granularity"]`` stays one string; no consequence key joined it."""
+        source = _source_of(renderer_module.__file__)
+        self.assertIn('"voxel_granularity": self._voxel_granularity,', source)
+        for stray in ("voxel_granularity_reason", "voxel_granularity_note",
+                      "voxel_granularity_explained"):
+            self.assertNotIn(stray, source, "stats grew a %s member" % stray)
+
 
 
 class ArpNoteLaneTest(unittest.TestCase):
