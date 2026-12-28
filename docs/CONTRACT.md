@@ -8245,6 +8245,45 @@ tab kind，默认不建、也不只是"建好再藏"，因为 `DockManager` 会�
 `restore_note()`（同文件 `test_a_load_cannot_unask_a_panel_the_person_opened_first`）。
 标题栏关闭只隐藏；真正的卸载走 `close_tab` + `_release_closed_tab` + `dispose()`。
 
+**一个盒子说的是几何住在哪，不是它把空间填满了。** 盒表的每一行本来就是一条 draw 记录的
+紧世界 AABB（`arp_ao.wgsl` 的 `arp_ao_own_box` 上方点明），缺陷不在盒松，在紧盒被当成实心打分：
+`cs_dfao_sample` 原先按第一次触碰答一个二值，于是稀疏的花树把自己的包围盒整块印在地板上。
+现在每行还带一个填充率，`sources._hull_fill` 量这个 draw 的三角形铺开的面积占它自己外壳表面积
+多少（同一套局部单位，均匀缩放约掉；闭盒 1.0，枝条约 0.05，花瓣喷雾约 0.1，体素行按构造 1.0，
+因为它的盒就是被画出来的那些格子的外壳），超过 `sources.FILL_SAMPLE_LIMIT` 个三角形就按等间隔
+抽样并把面积折算回总数。命中随之变成 `hit = open_fill * clamp(1 - t / range_w, 0, 1)`，而**射程
+按裁定不动**，仍是 `dfao.range`：把 march 的步长下限也按比例缩小，射线会一步跳过它刚刚肯信的
+那层薄壳。值走盒行低角的第四个槽（`ao.py` 写 `table[2 + 2i][3]`，`arp_ao_box_fill` 读它），每盒
+两个 vec4、步长与偏移都不动，所以这不是 ABI 变更；它也不搭视场纹理那一趟——视场存的是并集上
+取饱和最小值的结果，忘了是哪个盒给的，而填充率必须读自挡住的那一个盒，正是归属行走出的那个。
+量不到的一律退回 1.0，且退得没有声音：替身记录、帧间被放掉的解码源、顶点数管不住的索引区间、
+不是数的值、NaN，都在 `ao.py:_record_fill` 处读回闭盒，于是这条通道不可能把画面变得比它替换掉
+的那一帧更坏，也令写在盒形夹具上的律量到逐位相同的算术。填充率进 `_dfao_key` 的签名，同一批
+盒子换了几几何就重建视场。守它的是 `tests/test_advrender_ao.py` 的
+`test_a_box_without_a_fill_answer_is_a_closed_box`、`test_the_fill_lane_reaches_the_uploaded_table`
+与 `TestAoGpu::test_a_loose_hull_does_not_paint_its_footprint`（后者一臂 1.0 一臂 0.05，量的
+是相邻地面纹素之间的最大台阶）。
+
+**没有时域遍的帧不许带新的采样相位。** `ArpCamera` 里只有 `jitter.xy` 与 `jitter.z` 能在别的
+一切都不动时逐帧变：前者由 `abi.py:_shear_rows` 折进 `view_proj`（`pack_camera` 是唯一用处），
+整幅投影因此每次渲染平移不超过一个纹素；后者是帧序号，`cs_gtao` 的螺旋与 `cs_dfao_sample` 的
+半球拿它当 `arp_r1` 的种子。两条都只有时域遍能把它们平均掉，所以裁定是**路由里没有 `taa` 的
+一帧把采样索引钉在 0、偏移钉在 (0, 0)**，`view_proj` 退回 `proj * view` 的乘积，AO 旋转冻住。
+说这话的地方只有一处（`advrender/ids.py:temporal_sampling`），`renderer._arp_context` 留一个
+调用点且只喂相机块（`ArpFrameContext.frame_index` 仍是真计数器，重建与复位的判定不受影响），
+`arp_abi.wgsl` 的 `ArpCamera` 头部记着哪几条通道允许逐帧变、由谁裁定。裁的是**相位**
+而不是帧：每个靶照样每次重建，动相机、动灯、动开关都改画面，改回去就还原字节。`taa.enable`
+为真的一侧序列一字不动，出货默认那张画因此没变，那一档能立的律是可复现而非静止——
+`w = min(taa.history, 1 - 1/frames)`（`arp_post.wgsl`）饱和在 `taa.history`，当前样本永远占着一份，所以断言的是
+两次冷跑的第 N 帧同字节。报告跟着补两把尺子：`stats()["arp"]["convergence_frames"]` 是倒计时
+（还想要几帧），一个零有两种互不相干的来路——历史满了，或根本没有时域遍——`accumulating` 与
+`accumulated_frames` 分开的就是这两种零，前者抄自 `arp_stats` 的同名键，后者是它的 `history_frames`。
+守它的是 `tests/test_advrender_determinism.py`：`TestArpTemporalGate` 不要设备（钉 `(0, 0)` 与索引 0、钉
+`view_proj` 等于 `proj * view`、钉 90 号通道归零、钉 TAA-on 的序列没动），
+`TestArpFrameDeterminism` 在 `ATREEVIEWER_FULL=1` 与活设备上量真实回读（不改配置的连续两次渲染
+逐元素相等、五个输入动则画面动且复原即还原、`taa.jitter` 在无时域遍的帧里惰性、相机动则画面动、
+TAA-on 两次冷跑同字节、收敛三键分得开"满"与"无"）。
+
 **度量。** 参数表是 49 个键、9 个分组（`advrender/params.py` 的 `ARP_GROUPS`、`ARP_PARAMS`、
 `ARP_PARAM_NAMES`）；布尔开关 9 个，其中 7 个默认为真，而这 7 个里恰好 5 个是 `.enable`
 开关（`shadow.enable`、`contact.enable`、`gtao.enable`、`dfao.enable`、`taa.enable`）--
@@ -8270,7 +8309,8 @@ SPEC 第 3 节说的"5 个默认开启"指的是这五个，不是布尔默认�
 `tests/test_advrender_params.py`、`tests/test_advrender_abi.py`，以及
 `tests/test_static_rules.py` 把 `protocol.ARP_KEYS` 钉在 `params.ARP_PARAM_NAMES` 上（这条是
 静态规则，`ARP_KEYS` 上方的注释从此不是空话）；计划表与出货默认 --
-`tests/test_advrender_sources.py`；层的方向 -- `tests/test_advrender_pipeline.py::ArpLayerTest`
+`tests/test_advrender_sources.py`；一帧的确定性 -- `tests/test_advrender_determinism.py`；层的
+方向 -- `tests/test_advrender_pipeline.py::ArpLayerTest`
 的禁 import、禁二次 MSAA 探测、构造期零分配，加上 `tests/test_advrender_stages.py` 对装配表
 的形态断言；文档与命名 -- `tests/test_static_rules.py`（`FROZEN_MEMBER_COPIES`）、
 `tests/test_static_checks.py` 的 `QT_ALLOWED_FILES`、`tools/check_ascii.py`、
@@ -8324,9 +8364,11 @@ SPEC 第 3 节说的"5 个默认开启"指的是这五个，不是布尔默认�
    开调的尺子，真要分开就得多一个键，而多一个键得先有第 1 条那条跨资产扫描来说明取值。
 3. 每遍的 CPU 计时是编码器两侧的挂钟：本仓没有 timestamp query 封装，所以 `stats` 里的
    "pass time" 说的是提交前的编码耗时，不是 GPU 上那一遍的真实长度。
-4. ARP 收敛之后仍会按抖动相位逐帧交替（同一场景连续两帧的 `mean_abs` 约 2.5），所以任何写
-   进像素律的断言都必须钉住帧序号或走 `render_to_array` 的收敛回读；离屏那条已经这么做，
-   视口侧的实时画面还没有一条"收敛后不再变"的尺子。
+4. 抖动相位那一半已经在本档关掉：`taa.enable` 关的帧不再逐帧交替，同一份不改的配置连续两次渲染
+   逐字节相同（裁定在上面那段，`ids.py:temporal_sampling`）。开 TAA 的一侧按构造仍要变，那里
+   能立的律是"同一配置的第二次冷跑第 N 帧同字节"，两条都在 `tests/test_advrender_determinism.py`
+   里、都经 `read_pixels` 取帧。仍欠的是视口那侧：实时画布上没有一条"这一帧之后不再变"的尺子，
+   本条原先记的 `mean_abs 约 2.5` 是裁定之前的画面。
 ## 10.102 旁挂材质目录的自动匹配是可选动作，不是加载的一部分：`material autoload` 绑定 tier D 的两行，而默认路径一个像素都不动
 
 **裁定。** `.atree` 存材质名，不存材质：`MaterialTable.from_resource` 抄的是

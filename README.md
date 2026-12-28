@@ -832,9 +832,9 @@ facade 命令进控制器；成功之后 `mark_dirty()`，失败时把控制器�
 
 | 位置 | 回答 | 关键字段 |
 | --- | --- | --- |
-| `stats()["arp"]` | 这台渲染器有没有在跑旁路、跑了多久 | `asked`、`active`、`reason`、`samples`、`frames`、`changed`、`convergence_frames`、`last_frame_ms`、`last_encode_ms`、`timing`、`stages`、`notes` |
-| `stats()["arp"]["stages"]` | 每一遍自己量到了什么，没跑的那遍为什么没跑 | `reported`，加按 pass 槽取名的每遍块：`dfao.boxes_*` 是盒表普查（`rows`、`boxed`、`duplicates`、`distinct`、`kept`、`dropped`），`shadow.shadow_bias_*` 是把 `shadow.bias` 换算成纹素的读数 |
-| `stats()["arp"]["pipeline"]` | 这一帧真的走了哪几遍，没走的那遍为什么 | `route`、`produced`、`passes[name].{registered,in_route,encoded,encodes,skips,failures,cpu_ms,last_reason}`、`targets`、`history_valid`、`resets` |
+| `stats()["arp"]` | 这台渲染器有没有在跑旁路、跑了多久 | `enabled`、`asked`、`active`、`reason`、`samples`、`frames`、`changed`、`convergence_frames`、`convergence_target`、`accumulating`、`accumulated_frames`、`last_frame_ms`、`last_encode_ms`、`last_gpu_wait_ms`、`timing`、`stages`、`notes`，另有一帧报过之后才挂上的 `pipeline` |
+| `stats()["arp"]["stages"]` | 每一遍自己量到了什么，没跑的那遍为什么没跑 | `reported`，加按 pass 槽取名的每遍块：`dfao.boxes_*` 是盒表普查（`rows`、`boxed`、`duplicates`、`distinct`、`kept`、`dropped`），`shadow.shadow_bias_*` 是把 `shadow.bias` 换算成纹素的读数；共用一个阶段对象的几个槽各自报同一份读数（AO 一遍占 `dfao`/`gtao`/`contact`，post 一遍占 `composite`/`taa`/`smaa`/`tonemap`） |
+| `stats()["arp"]["pipeline"]` | 这一帧真的走了哪几遍，没走的那遍为什么 | `route`、`produced`、`passes[name].{registered,in_route,encoded,encodes,skips,failures,cpu_ms,last_reason}`、`targets`、`accumulating`、`history_frames`、`history_valid`、`resets` |
 | `fidelity_notes()["arp"]`，同一条 Lane 也在 `stats()["arp"]["notes"]` | 哪些出货开关这一帧失了效，以及为什么 | 单行 ASCII 句子列表；ARP 从未跑过一帧时整条 Lane 是 `null` |
 
 `stages` 与 `notes` 都挂在 `stats()["arp"]` 下面，是因为"我改了开关，画面为什么没动"只有一个入口：
@@ -860,14 +860,95 @@ GTAO 与 DFAO 都关掉之后合成遍整段跳过，而不是跑出一个中性
 的面积占它自己 AABB 外壳的多少，DFAO 按这个比例给命中加权，于是 `arp_ao.wgsl` 里一次触碰的答案是
 `hit = open_fill * clamp(1 - t/range_w)`，一棵稀疏的花树不再把自己的包围盒当成一整块挡板印在地上。
 填充率走盒行低角的 `.w` 备用通道，步长与偏移都没动，所以这不是 ABI 变更；量不到几何的盒按闭盒（1.0）
-回答，夹具里那些实心盒子因此量到与改动前逐位相同的算术。
+回答，夹具里那些实心盒子因此量到与改动前逐位相同的算术。加权只减命中的分量，不动射程：盒子到达的距离
+仍是 `dfao.range`，因为把 march 的步长下限也按比例缩小，射线会跳过它刚刚肯信的这层薄壳。比例同时进
+盒表的签名，同一批盒子换了几何就重建视场；一份几何超过 `sources.FILL_SAMPLE_LIMIT` 个三角形时按等间隔
+抽样量——它是着色权重，不是有人复核的测量。
 
-收敛是另一件事：`convergence_frames_needed` 报几帧，`ViewportTab` 就把空闲泵多挂几帧，上限
+一帧与下一帧的差别只剩两条通道，裁定者是 `ids.temporal_sampling`，调用点只有一处（`renderer._arp_context`，
+它喂的是相机块，`ArpFrameContext.frame_index` 仍是真计数器）：
+`ArpCamera.jitter.xy` 被 `abi._shear_rows` 折进 `view_proj`，整幅投影因此每次渲染平移不超过一个纹素，
+`jitter.z` 是帧序号，`cs_gtao` 与 `cs_dfao_sample` 拿它当 `arp_r1` 的旋转种子。这两样都只有时域遍能把它们
+摊平，所以路由里没有 TAA 的一帧答 `(0, 0)` 与索引 0：同一份不改的配置连续两次渲染逐字节相同（改之前
+tier D 樱桃在 700x700 上动 17.6% 的纹素，只把剪切归零仍剩 4.9%，那剩下的就是两个 `arp_r1`），`view_proj`
+退回 `proj * view` 的乘积。冻的是采样**相位**，不是帧内容——每个靶照样每次重建，动灯、动开关、动相机都
+改画面，`tests/test_advrender_determinism.py` 把两侧同时钉住，`taa.enable` 为真时序列一字不动，出货默认
+那张画因此没有变化。那一档要的东西是可复现而不是静止：同一次冷跑的第 N 帧在两次运行里必须同字节。两条
+副产品写在这里免得被当成 bug——没有时域遍时 `taa.jitter` 是惰性键，动它画面不动；AO 的每帧旋转也停了，
+`gtao.samples` 调低时看到的是固定图案而不是待平均的噪声。`arp_abi.wgsl` 里 `ArpCamera` 的头部写着哪几条
+通道允许逐帧变、由谁裁定。
+
+收敛是另一件事，而且 `stats()["arp"]["convergence_frames"]` 报的是一把倒计时：还想要几帧，不是已经攒下
+几帧样本。同一个零有两种互不相干的来路——历史满了，或者这条路由里根本没有时域遍——把它对着
+`convergence_target` 念出来，一幅还在晃的画面就成了"0 of 32，已收敛"。分开这两件事的是紧挨着它的两个键：
+`accumulating` 答这一帧到底有没有时域遍（读自管线的同名键），`accumulated_frames` 才是历史里真攒下的帧数，
+`taa.enable` 关掉时它们答 `false` 与 `0`，视口因此一帧空闲泵也不多挂。泵本身照旧：
+`convergence_frames_needed` 报几帧，`ViewportTab` 就把空闲泵多挂几帧，上限
 `ARP_CONVERGENCE_ASKS` 次后交还给普通空闲停止；到点停止与收敛完成都会在
 `arp_convergence_state()["note"]` 留一行话，离屏回读也等到报 0 才下载像素
 （`tests/test_advrender_seam.py` 的 `ArpReadbackConvergenceTest`）。ARP 的靶始终是单采样
 （`stats()["arp"]["samples"]`），出货可视化的 4x 仍只由 `render/device.msaa_sample_count()`
 一处决定。
+
+参数表是 49 个键，下面这张就是全部，次序取 `params.ARP_PARAMS` 的声明顺序，也就是面板里
+`params.ARP_GROUPS` 那 9 个分组的次序；逐键的一句话在 `arp <key>` 回答的 `param.description`
+里，这里只钉类型、默认与合法取值。越界是拒绝而不是夹紧，`count` 与 `mode` 只接受候选之一，
+`color` 要三个 0..1 的分量，`direction` 要三个非全零的有限数（归一化发生在打包那一步），
+布尔认 `true/1/on/yes` 与 `false/0/off/no`。九个布尔里 7 个默认为真，其中 5 个是 `*.enable`
+（`shadow`、`contact`、`gtao`、`dfao`、`taa`），默认关着的两个是 `enable` 与 `ground.enable`。
+`arp reset` 回到这一列的默认，`arp reset all`（`*` 同义）回到整张表。
+
+| 键 | 类型 | 默认 | 取值 |
+| --- | --- | --- | --- |
+| `enable` | bool | false | true \| false |
+| `ground.enable` | bool | false | true \| false |
+| `ground.color` | color | 0.42, 0.42, 0.44 | 三个 0..1 分量 |
+| `ground.size` | float | 6.0 | 1.0..40.0，步长 0.5 |
+| `ground.offset` | float | 0.002 | 0.0..0.05，步长 0.0005 |
+| `ground.shadow` | bool | true | true \| false |
+| `ground.ao` | bool | true | true \| false |
+| `light.dir` | direction | 0.466, 0.744, 0.478 | 非零三元组 |
+| `light.intensity` | float | 1.6 | 0.0..8.0，步长 0.05 |
+| `light.color` | color | 0.82, 0.82, 0.78 | 三个 0..1 分量 |
+| `light.ambient` | color | 0.28, 0.28, 0.3 | 三个 0..1 分量 |
+| `light.ambient_intensity` | float | 2.0 | 0.0..4.0，步长 0.05 |
+| `shadow.enable` | bool | true | true \| false |
+| `shadow.resolution` | count | 2048 | 512 / 1024 / 2048 / 4096 |
+| `shadow.mode` | mode | pcf | pcf / pcss / vsm |
+| `shadow.samples` | count | 16 | 4 / 8 / 16 / 32 |
+| `shadow.radius` | float | 1.6 | 0.0..8.0，步长 0.1 |
+| `shadow.bias` | float | 0.04 | 0.0..0.5，步长 0.005 |
+| `shadow.normal_bias` | float | 0.02 | 0.0..0.2，步长 0.005 |
+| `shadow.blocker` | float | 1.0 | 0.5..4.0，步长 0.1 |
+| `shadow.vsm_min_variance` | float | 0.002 | 0.0..0.1，步长 0.0005 |
+| `shadow.vsm_max_variance` | float | 0.25 | 0.0..1.0，步长 0.01 |
+| `shadow.vsm_blur` | float | 2.0 | 0.0..8.0，步长 0.1 |
+| `shadow.extent` | float | 1.2 | 0.5..4.0，步长 0.05 |
+| `contact.enable` | bool | true | true \| false |
+| `contact.steps` | count | 16 | 4 / 8 / 16 / 24 / 32 / 48 |
+| `contact.length` | float | 0.14 | 0.0..1.0，步长 0.005 |
+| `contact.thickness` | float | 0.03 | 0.0..0.5，步长 0.002 |
+| `contact.power` | float | 2.5 | 0.25..8.0，步长 0.1 |
+| `contact.min_distance` | float | 0.01 | 0.0..0.2，步长 0.002 |
+| `gtao.enable` | bool | true | true \| false |
+| `gtao.radius` | float | 0.12 | 0.0..1.0，步长 0.005 |
+| `gtao.samples` | count | 16 | 4 / 8 / 16 / 32 |
+| `gtao.scale` | float | 1.0 | 0.0..4.0，步长 0.05 |
+| `gtao.power` | float | 1.0 | 0.25..4.0，步长 0.05 |
+| `dfao.enable` | bool | true | true \| false |
+| `dfao.resolution` | count | 64 | 32 / 64 / 128 |
+| `dfao.range` | float | 0.5 | 0.0..1.0，步长 0.01 |
+| `dfao.steps` | count | 6 | 2 / 4 / 6 / 8 / 12 / 16 |
+| `dfao.power` | float | 1.0 | 0.25..4.0，步长 0.05 |
+| `taa.enable` | bool | true | true \| false |
+| `taa.history` | float | 0.85 | 0.0..0.98，步长 0.01 |
+| `taa.clamp` | float | 0.35 | 0.0..2.0，步长 0.05 |
+| `taa.jitter` | float | 1.0 | 0.0..2.0，步长 0.05 |
+| `smaa.threshold` | float | 0.08 | 0.0..1.0，步长 0.005 |
+| `tone.exposure` | float | 1.0 | 0.0..8.0，步长 0.05 |
+| `tone.operator` | mode | aces | aces / filmic / reinhard |
+| `tone.white` | float | 1.0 | 0.5..8.0，步长 0.05 |
+| `tone.contrast` | float | 1.0 | 0.0..2.0，步长 0.01 |
 
 ## 自测
 
