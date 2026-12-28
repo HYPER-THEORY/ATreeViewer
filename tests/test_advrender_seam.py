@@ -25,7 +25,10 @@ shipped path staying untouched:
    "the scene moved" and drops the TAA history, the Hi-Z pyramid and the shadow map for it,
    so ``_write_frame`` may only move it when the repack changed the bytes the GPU reads. The
    frame cases of ``tests/test_advrender_acceptance.py`` measure the same claim against a live
-   pipeline; what is pinned here is the rule, and the setters that still owe a bump.
+   pipeline; what is pinned here is the rule, and the setters that still owe a bump. The
+   narrower sibling ``_content_revision`` -- the same uniform with the camera's lanes cut out of
+   it -- is the gate the merged draw streams are cached against, and it is pinned in
+   :class:`SceneRevisionGuardTest` as well.
 
 Both methods read a handful of attributes, so the cases call them unbound on a stand-in
 instead of through ``_spied_renderer``: the real production code runs either way, and this
@@ -688,6 +691,13 @@ class SceneRevisionGuardTest(unittest.TestCase):
     block does not carry and the frame still has to be redrawn for -- ``set_arp_enabled``,
     which chooses the encoder, and ``set_selection_highlight``, which chooses a whole extra
     pass -- and those state their bump themselves.
+
+    ``_content_revision`` is a second gate over the same repack with the camera's lanes cut out of
+    it, and it is what the seam hands ``sources.build`` as the cache key of the merged vertex and
+    index streams. ``_scene_revision`` cannot be that key: the camera shares the uniform block, so
+    an orbit moves it every frame, while ``sources.plan`` is cpu work over the draw list and the
+    parameter table that never reads a camera at all. The camera cases below pin that the two
+    counters separate and stay separated.
     """
 
     def _renderer(self, frames=0, queue=None):
@@ -710,9 +720,13 @@ class SceneRevisionGuardTest(unittest.TestCase):
             _two_sided_default=0, _mip=0, _color_mode=0, _sample_format="rgba8unorm",
             _frame_block=block, _frame_signature=None, _frame_dirty=False,
             _frame_repacks=0, _frame_flushes=0, _scene_revision=0, _frames=frames,
-            _disposed=False, _queue=queue, _frame_buffer=None, _overlay=None,
+            _content_revision=0, _disposed=False, _queue=queue, _frame_buffer=None,
+            _overlay=None,
         )
         seam._frame_signature = ViewerRenderer._frame_state_signature(seam, block)
+        # The content gate is seeded from the constructor's own block as well, so the cases
+        # exercise the comparison rather than the attribute-absent fallback.
+        seam._content_signature = renderer_module._frame_content_signature(seam, block)
         # The collaborators ``_write_frame`` and the setters reach through ``self``. Bound to
         # the production methods, so the guard is exercised as shipped code and not restated.
         seam._frame_state_signature = (
@@ -724,6 +738,9 @@ class SceneRevisionGuardTest(unittest.TestCase):
 
     def _revision(self, seam):
         return int(seam._scene_revision)
+
+    def _content(self, seam):
+        return int(seam._content_revision)
 
     def test_repacking_unchanged_state_moves_no_revision(self):
         """The shape of the bug: a repack is not a scene change.
@@ -748,6 +765,88 @@ class SceneRevisionGuardTest(unittest.TestCase):
         turned[0, 0] = 0.5
         ViewerRenderer.set_camera(seam, turned, camera["proj"], camera["eye"])
         self.assertEqual(1, self._revision(seam), "a real camera move moved no revision")
+
+    def test_a_camera_move_asks_no_streams_and_a_shading_switch_does(self):
+        """The orbit finding, pinned: the history gate is not the draw-set gate.
+
+        Both counters ride the same repack and they have to separate. A turned camera still
+        resets the temporal history -- that is what keeps an accumulation from smearing across a
+        move -- but it must not re-ask the merged streams, which are tens of megabytes of cpu
+        work a frame spent to hand back an identical table. Everything outside the camera's
+        lanes does ask, the conservative side of the split: ``plan`` reads only the draw list and
+        the parameter table today, and a lane it starts reading later cannot land on the wrong
+        side of this gate unnoticed.
+        """
+        seam = self._renderer()
+        camera = seam._camera
+        turned = numpy.asarray(camera["view"], numpy.float32).copy()
+        turned[0, 0] = 0.5
+        ViewerRenderer.set_camera(seam, turned, camera["proj"], camera["eye"])
+        self.assertEqual(1, self._revision(seam),
+                         "a camera move stopped resetting the temporal history")
+        self.assertEqual(0, self._content(seam),
+                         "an orbit re-asked the merged draw streams a camera cannot change")
+        ViewerRenderer.set_channel(seam, "material_id")
+        self.assertEqual(2, self._revision(seam), "the shading channel moved no history")
+        self.assertEqual(1, self._content(seam), "a lane outside the camera moved no content")
+        ViewerRenderer.set_mip(seam, 2)
+        self.assertEqual(2, self._content(seam), "the mip lane moved no content")
+
+    def test_the_content_cut_drops_the_camera_lanes_and_keeps_the_rest(self):
+        """The cut is a lane range, so it is only correct while the packer's layout is.
+
+        Three checks on :func:`_frame_content_signature`, driven through the shipped packer
+        instead of a restated index: a view turn the history gate has to see is invisible here,
+        the light that shares the block is not, and the boundary is exactly the prefix the camera
+        occupies -- no dropped shading lane hiding below it, no kept camera lane above it.
+        """
+        seam = self._renderer()
+        camera = seam._camera
+        cut = renderer_module.FRAME_CAMERA_LANES
+        self.assertEqual(36, cut, "view 0..15, proj 16..31 and eye 32..35 are the camera's, so "
+                                  "the cut belongs on the lane right after them")
+
+        def content(**kwargs):
+            args = dict(view=camera["view"], proj=camera["proj"], eye=camera["eye"],
+                        channel=seam._channel_code, srgb_target=0, alpha_clip=0.5)
+            args.update(kwargs)
+            return renderer_module._frame_content_signature(
+                seam, geometry_module.pack_frame_uniform(**args))
+
+        turned = numpy.asarray(camera["view"], numpy.float32).copy()
+        turned[0, 0] = 0.5
+        before = geometry_module.pack_frame_uniform(
+            camera["view"], camera["proj"], camera["eye"], seam._channel_code, 0, 0.5)
+        after = geometry_module.pack_frame_uniform(
+            turned, camera["proj"], camera["eye"], seam._channel_code, 0, 0.5)
+        self.assertNotEqual(ViewerRenderer._frame_state_signature(seam, before),
+                            ViewerRenderer._frame_state_signature(seam, after),
+                            "the packer no longer carries a camera, so the split proves nothing")
+        self.assertEqual(content(), content(view=turned),
+                         "a view turn survives the content cut, so the camera is not the first "
+                         "%d lanes any more" % cut)
+        self.assertNotEqual(content(), content(light_dir=(0.0, 1.0, 0.0)),
+                            "the light lanes fell inside the camera half")
+        self.assertNotEqual(content(), content(mip=3), "the mip lane is below the cut")
+        self.assertNotEqual(content(), content(channel=seam._channel_code + 1),
+                            "the channel lane is below the cut")
+        block = geometry_module.pack_frame_uniform(
+            camera["view"], camera["proj"], camera["eye"], seam._channel_code, 0, 0.5)
+        self.assertNotEqual(
+            renderer_module._frame_content_signature(seam, block),
+            renderer_module._frame_content_signature(
+                _Seam(_sample_format="bgra8unorm"), block),
+            "the gate is blind to the target format the streams are keyed with")
+
+        blank = numpy.zeros(geometry_module.FRAME_UNIFORM_LANES, numpy.float32)
+        quiet = renderer_module._frame_content_signature(seam, blank)
+        for lane in range(blank.size):
+            probe = blank.copy()
+            probe[lane] = 1.0
+            self.assertEqual(lane >= cut,
+                             renderer_module._frame_content_signature(seam, probe) != quiet,
+                             "lane %d of the frame uniform sits on the wrong side of the cut"
+                             % lane)
 
     def test_a_channel_that_changes_shading_moves_the_revision(self):
         seam = self._renderer()

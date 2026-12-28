@@ -2422,10 +2422,11 @@ class VoxelArmFrameTest(unittest.TestCase):
 
         # The guard, on the same session: a scene the device cannot bind has to say so and be
         # drawn by the shipped path anyway. The ceiling drops under a session that has already
-        # built a working arp frame, and the camera move is what asks the question again -- the
-        # cached set still answers an unchanged frame, and a build that re-plans is the one that
-        # has to refuse. ``device.limits`` is a python side dict handed out by reference, so this
-        # puts the real question to ``sources`` without allocating 60 MB to prove a refusal.
+        # built a working arp frame, and the draw-set change below is what asks the question
+        # again -- the cached streams still answer a frame whose content is unchanged, and the
+        # build that re-plans is the one that has to refuse. ``device.limits`` is a python side
+        # dict handed out by reference, so this puts the real question to ``sources`` without
+        # allocating 60 MB to prove a refusal.
         armed = int(arp.get("frames") or 0)
         self.assertGreater(armed, 0, "the session drew no arp frame before the ceiling moved")
         limits = session.renderer._device.limits
@@ -2433,11 +2434,13 @@ class VoxelArmFrameTest(unittest.TestCase):
         real = int(limits[name])
         self.addCleanup(limits.__setitem__, name, real)
         self.assertGreater(real, 1 << 30, "the device reports no ceiling to refuse against")
-        # The scene is tens of megabytes past a megabyte of merged stream. The camera move after
-        # the ceiling drops is what asks the question again: the cached set still answers an
-        # unchanged frame, and a build that re-plans is the one that has to say no.
+        # The scene is tens of megabytes past a megabyte of merged stream. The question has to be
+        # re-asked by something that changes the DRAW SET: the merged streams are cached against a
+        # camera-free content signature, so a camera move alone reuses the working set and never
+        # reaches ``plan`` at all. The analytic ground plane is a row of that table, so switching
+        # it on forces the re-plan that has to say no under the dropped ceiling.
         limits[name] = 1 << 20
-        self.assertTrue(self._reply(session, "camera zoom 1")[0])
+        self.assertTrue(self._reply(session, "arp ground.enable on")[0])
         path = self._render(session, "refused.png")
 
         arp = (session.renderer.stats() or {}).get("arp") or {}
