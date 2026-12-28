@@ -9001,6 +9001,27 @@ preferred_features=...)`；`_record_preferred_grant` 把结果读回设备对象
    `required_features` 测试写着 "Nothing in the tree asks for a feature yet"。三句都不再为真，
    其中第三句在 `092af0b` 之前就不为真。修它们要改 `atreeviewer/` 与 `tests/`，不在文书任务
    范围内，登记在此请负责人点名。
+7. 10.98 补记里"`gpu_ms` 那一栏按 9.5 的定义装的就是 `render()` 返回的那个数（本仓库没有 GPU
+   侧计时通路）"：这个键和括号里那句都过期。`2e06f70` 把那一栏拆成 `cpu_ms`（渲染器自报的 CPU
+   挂钟，就是原来的那个数）与 `gpu_wait_ms`（同一帧的设备侧完成等待），`gpu_ms` 如今只剩
+   `atreeviewer/cli/controller.py` 注释里那句"退役而不重定义"的说明，任何应答上都没有它了，
+   `tests/test_cli_empty_session.py` 就断言它不在回复里。那句理由同样不再为真：本仓库现在有两条
+   设备侧通路，`atreeviewer/render/gpu_time.py` 的 `CompletionSentinel` 是出货帧在用的那条，
+   `timestamp_probe` 是另一台只申请 `timestamp-query` 的探针设备上那条真时间戳。（那一句把定义
+   指给了 9.5，而 9.5 没有定义过任何计时键，另案。）本节只登记，不改写那一段：它当时的结论
+   ——那一趟不算第二个独立量——不受影响。
+8. 10.101 第 3 项里"本仓没有 timestamp query 封装，所以 `stats` 里的 "pass time" 说的是提交前的
+   编码耗时"：结论不变，理由不成立。封装就在 `atreeviewer/render/gpu_time.py` 里
+   （`create_query_set` 加 `resolve_query_set` 加带 `timestamp_writes` 的 pass，本机读得出计数），
+   `tools/gpu_frame_time.py` 与 `tools/gpu_timestamps.py` 都在用它；这些阶段量不到它，是因为渲染器
+   与它们共用的那台设备只按 `device.PREFERRED_FEATURES` 申请了 `primitive-index`，不带
+   `timestamp-query`（本机实测：共享设备上建查询集报 `GPUValidationError`）。也就是说这条的限制
+   在设备那一侧，不在仓库那一侧，把该项写进 wish 列表就能在同一台设备上量到。同一句旧话在代码
+   文档串里还有出处：本批（`stale-claims-batch-a`）已把 `render/renderer.py`、`render/gpu_time.py`
+   两处、`render/advrender/shadow.py` 两处改成"这台设备不带那一项"的口径，并把上面第 6 条登记的
+   `tests/test_render_channels.py` 那句 "Nothing in the tree asks for a feature yet" 一并改成现况；
+   `advrender/pipeline.py` 两处与 `advrender/raster.py`、`advrender/ao.py`、`advrender/hiz.py`
+   各一处不在本批权限内，仍按上一条的规矩待裁。
 
 ---
 

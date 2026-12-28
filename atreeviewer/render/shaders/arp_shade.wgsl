@@ -65,10 +65,12 @@
 // draw id -> ArpDraw -> the primitive's three slots inside this record's range -> the
 // three vertex records -> barycentric weights from the world position the depth buffer
 // gives back.
-// arp_mesh.wgsl names the primitive the same way (prim_base + slot / 3u over the same
-// index list), so this is the same triangle, not a re-derivation of it -- and the
-// subtraction of prim_base at the read-back is what turns that shared name back into the
-// draw-local slot both helpers index by.
+// Both rasters name the primitive the same way. arp_mesh.wgsl derives it as
+// prim_base + slot / 3u over the same index list; the indexed arm that draws today --
+// arp_mesh_indexed.wgsl, reached by draw_indexed from the visibility stage -- reads it
+// as prim_base + @builtin(primitive_index). Either way this is the same triangle, not a
+// re-derivation of it, and the subtraction of prim_base at the read-back is what turns
+// that shared name back into the draw-local slot both helpers index by.
 //
 // The weights come from the unprojected point rather than from the rasterizer, so they
 // are only as good as the depth buffer's precision: a texel on a steep surface lands a
