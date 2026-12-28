@@ -275,6 +275,7 @@ SHADOW_CONSTS = dict(
     slope_cap=shader_const(SHADOW_TEXT, "ARP_SHADOW_SLOPE_CAP"),
     slope_floor=shader_const(SHADOW_TEXT, "ARP_SHADOW_SLOPE_FLOOR"),
     vsm_span=shader_const(SHADOW_TEXT, "ARP_SHADOW_VSM_SPAN"),
+    edge_fade=shader_const(SHADOW_TEXT, "ARP_SHADOW_EDGE_FADE"),
 )
 
 HIZ_NONE = shader_const(HIZ_TEXT, "ARP_HIZ_NONE")
@@ -296,6 +297,17 @@ def fade_weight(fade_x, fade_y, receiver):
     # assertions below would be measuring the mirror rather than the law.
     recv = f32(receiver)
     return f32(clamp(f32(stop - recv) / f32(stop - start), 0.0, 1.0))
+
+
+def edge_weight(uv_x, uv_y):
+    # type: (float, float) -> float
+    """``arp_shadow_edge_weight``: 1 inside the map, 0 on its border, linear across the band.
+
+    The distance to the nearest edge is what the shader takes the minimum of, so all four sides
+    are the same rule and the value is symmetric about uv 0.5 in both axes.
+    """
+    nearest = min(min(f32(uv_x), f32(1.0 - uv_x)), min(f32(uv_y), f32(1.0 - uv_y)))
+    return f32(clamp(f32(nearest / f32(max(SHADOW_CONSTS["edge_fade"], 1.0e-6))), 0.0, 1.0))
 
 
 def visibility_term(vis, weight):
@@ -673,6 +685,27 @@ class ShadowBranchTest(unittest.TestCase):
         self.assertIn("if (p.z <= 0.0) { return 1.0; }", body)
         self.assertRegex(body, r"if \(res\.x < 1\.0 \|\| res\.y < 1\.0\) \{ return 1\.0; \}")
 
+    def test_the_volume_border_dissolves_instead_of_clipping(self):
+        # A receiver one texel inside the map edge reads as fully shadowed and one outside reads
+        # as lit, so the border of the light volume is drawn on the floor as a straight line
+        # whenever the ground plane outruns the fitted window -- the ordinary case, since
+        # ground.size is a scene radius and the fit is capped. Releasing the shadow across the
+        # last band of uv is what turns that line into a gradient. Pinned as text because a
+        # Python mirror can only say what the formula does, not that the caller reaches it.
+        weight = flat(function_region(SHADOW_TEXT, "arp_shadow_edge_weight"))
+        self.assertIn("min(uv.x, 1.0 - uv.x)", weight)
+        self.assertIn("min(uv.y, 1.0 - uv.y)", weight)
+        self.assertIn("clamp(nearest / max(ARP_SHADOW_EDGE_FADE, 1.0e-6), 0.0, 1.0)", weight)
+        public = flat(function_region(SHADOW_TEXT, "arp_shadow_visibility"))
+        self.assertIn("1.0 - (1.0 - vis) * arp_shadow_edge_weight(p.xy)", public,
+                      "the side walls have to release the shadow, not gate the term off")
+        # The order matters for the safety argument, not for the value: the mixed product is the
+        # same either way, but a band guard ahead of the last mix is what lets the file claim it
+        # only ever scales an ordered number.
+        self.assertGreater(public.index("arp_shadow_edge_weight(p.xy)"),
+                           public.index("if (!(vis >= 0.0) && !(vis <= 1.0))"),
+                           "the edge mix runs after the band guard, so it cannot rescale a NaN")
+
     def test_the_band_guard_keeps_a_hard_shadow_hard(self):
         # The obvious NaN escape -- `if (!(vis > 0.0)) return 1.0;` -- is also true for the
         # exactly zero that a fully shadowed texel produces, and it erases every shadow in the
@@ -839,6 +872,28 @@ class VsmFadeMirrorTest(unittest.TestCase):
                 self.assertEqual(visibility_term(0.0, fade_weight(pair[0], pair[1], receiver)),
                                  1.0)
 
+    def test_the_side_band_is_the_identity_away_from_the_border(self):
+        band = SHADOW_CONSTS["edge_fade"]
+        self.assertEqual(edge_weight(0.5, 0.5), 1.0)
+        for uv in (band, 0.25, 0.5, 1.0 - band):
+            self.assertEqual(edge_weight(uv, 0.5), 1.0, uv)
+            self.assertEqual(edge_weight(0.5, uv), 1.0, uv)
+        # The band is a fraction of the window, so a map that is bigger, smaller or a different
+        # aspect than the volume all dissolve over the same part of the floor.
+        self.assertAlmostEqual(edge_weight(band * 0.5, 0.5), 0.5, delta=1.0e-6)
+
+    def test_the_side_band_releases_a_hard_shadow_at_the_border(self):
+        for uv in ((0.0, 0.0), (0.0, 0.5), (1.0, 0.5), (0.5, 0.0), (0.5, 1.0),
+                   (-0.4, 0.5), (0.5, 1.7)):
+            self.assertEqual(edge_weight(*uv), 0.0, uv)
+            self.assertEqual(visibility_term(0.0, edge_weight(*uv)), 1.0, uv)
+        # Symmetric about the centre in both axes, and monotone from the border inward, so the
+        # wall cannot be softer on one side of the map than the other.
+        for probe in (0.002, 0.005, 0.009):
+            self.assertAlmostEqual(edge_weight(probe, 0.5), edge_weight(1.0 - probe, 0.5),
+                                   places=7)
+            self.assertLess(edge_weight(probe, 0.5), edge_weight(probe + 0.001, 0.5), probe)
+
     def test_the_guard_only_fires_on_a_value_that_cannot_be_ordered(self):
         self.assertEqual(visibility_term(float("nan"), 1.0), 1.0)
         self.assertEqual(visibility_term(4.0, 1.0), 1.0)
@@ -884,9 +939,15 @@ class VsmFadeMirrorTest(unittest.TestCase):
         # Cheap and load-bearing: if a constant is renamed the parse above raises, and if it is
         # renamed to something the mirror does not read the case list below goes quiet.
         self.assertEqual(sorted(SHADOW_CONSTS), sorted(
-            ["bias_max", "fade_guard", "slope_cap", "slope_floor", "vsm_span", "w_guard"]))
+            ["bias_max", "edge_fade", "fade_guard", "slope_cap", "slope_floor", "vsm_span",
+             "w_guard"]))
         self.assertLess(SHADOW_CONSTS["w_guard"], 1.0)
         self.assertGreater(SHADOW_CONSTS["slope_cap"], 1.0)
+        # The side wall band is a fraction of the window's own uv range: a value at or above 1.0
+        # would dissolve the whole map rather than its border, and a negative one is a hard edge
+        # with extra arithmetic on it.
+        self.assertGreater(SHADOW_CONSTS["edge_fade"], 0.0)
+        self.assertLess(SHADOW_CONSTS["edge_fade"], 0.5)
 
 
 # ---------------------------------------------------------------------------

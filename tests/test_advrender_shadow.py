@@ -809,6 +809,112 @@ class ShadowVolumeTest(unittest.TestCase):
         self.assertAlmostEqual(fade(0.5 * (start + stop)), 0.5, places=6)
         self.assertAlmostEqual(fade(1.0), 0.0, places=6)
 
+    def test_the_texel_floor_bounds_the_packed_lanes_only(self):
+        # A depth bias under one map texel cannot bridge the quantisation it exists to cover, so
+        # the packed pair is raised to the floor. It is raised in ``bias_effective`` -- what
+        # ``block`` carries and therefore what both filter libraries compare -- and NOT in
+        # ``bias``, because the case above pins that halving shadow.resolution must not resize a
+        # knob. A floor that reached into ``bias`` would make the map a multiplier of the distance
+        # the user set, which is the defect that law was written against.
+        floor = shadow_mod.SHADOW_BIAS_TEXEL_FLOOR
+        budget_low, budget_high = shadow_mod.SHADOW_BIAS_TEXEL_BUDGET
+        self.assertEqual(floor, budget_low, "the floor and the budget's low end are one number")
+        thin = shadow_mod.resolve_volume(
+            dict(STATE_BASE, **{"shadow.bias": 0.0, "shadow.normal_bias": 0.0}),
+            light_dir=LIGHT_DIR, center=(0.0, 0.0, 0.0), scene_radius=1.0,
+            resolution=MAP_RES,
+        )
+        world = floor * thin.texel_world
+        self.assertTrue(thin.bias_floored, "a zero depth bias is under one texel")
+        self.assertAlmostEqual(thin.bias_effective[0], world, places=9)
+        self.assertAlmostEqual(thin.bias_effective[1], world, places=9)
+        self.assertAlmostEqual(thin.bias[0], 0.0, places=9)
+        self.assertAlmostEqual(thin.bias[1], 0.0, places=9)
+        self.assertAlmostEqual(thin.bias_texels[0], floor, places=6)
+        self.assertAlmostEqual(thin.bias_texels[1], floor, places=6)
+        # The block is the floored pair, lanes 24 and 25 (the library's numbering), and lane 26 is
+        # the normal offset, which keeps no floor: 0.0 there is the documented "do not move the
+        # receiver", not a mistake to correct.
+        lanes = tuple(float(v) for v in np.asarray(thin.block, np.float32)[24:28])
+        self.assertAlmostEqual(lanes[0], world, places=6)
+        self.assertAlmostEqual(lanes[1], world, places=6)
+        self.assertEqual(lanes[2], 0.0)
+        self.assertAlmostEqual(lanes[3], thin.texel_world, places=6)
+        self.assertEqual(thin.bias_normal_texels, 0.0)
+        # A bias at or over one texel is packed untouched and the volume stays quiet about it, so
+        # the disclosure is a fact about the substitution rather than a sentence on every frame.
+        wide = shadow_mod.resolve_volume(
+            STATE_BASE, light_dir=LIGHT_DIR, center=(0.0, 0.0, 0.0), scene_radius=1.0,
+            resolution=MAP_RES,
+        )
+        self.assertGreater(wide.bias[0], world, "the fixture no longer sits above the floor")
+        self.assertFalse(wide.bias_floored)
+        self.assertEqual(tuple(wide.bias), tuple(wide.bias_effective))
+        self.assertAlmostEqual(wide.bias_texels[0], wide.bias[0] / wide.texel_world, places=6)
+
+    def test_a_caster_box_is_the_unit_the_bias_knobs_are_fractions_of(self):
+        # A bias has to stay small against the thing it clears, so the knob is a fraction of the
+        # thinnest casting feature and not of the scene: 0.04 of a canopy is a distance several
+        # leaf-card thicknesses wide, which is a shadow that leaves its leaf. Rows with no indices
+        # and rows with no box -- the analytic ground plane, which receives and never casts --
+        # answer nothing, and a set of nothing but those answers None so the caller falls back.
+        class _Boxed(object):
+            __slots__ = ("index_count", "analytic", "world_box")
+
+            def __init__(self, box, count=36, analytic=False):
+                self.index_count = count
+                self.analytic = analytic
+                self.world_box = box
+
+            @staticmethod
+            def _box(lo, hi):
+                return np.array([lo, hi], np.float64)
+
+        class _Set(object):
+            def __init__(self, records):
+                self.records = records
+
+        leaf = _Boxed(_Boxed._box([0.0, 0.0, 0.0], [0.30, 0.02, 0.25]))
+        branch = _Boxed(_Boxed._box([-1.0, -1.0, -1.0], [1.0, 1.3, 0.9]))
+        ground = _Boxed(_Boxed._box([-9.0, 0.0, -9.0], [9.0, 0.0, 9.0]), count=0, analytic=True)
+        unmeasured = _Boxed(None)
+        flat_card = _Boxed(_Boxed._box([0.0, 1.0, 0.0], [0.5, 1.0, 0.5]))
+        self.assertAlmostEqual(shadow_mod.caster_feature_size(_Set([branch, leaf])), 0.02, places=9)
+        self.assertAlmostEqual(
+            shadow_mod.caster_feature_size(_Set([ground, unmeasured, flat_card, branch])),
+            1.9, places=9,
+        )
+        self.assertIsNone(shadow_mod.caster_feature_size(_Set([ground, unmeasured])))
+        self.assertIsNone(shadow_mod.caster_feature_size(_Set([])))
+        self.assertIsNone(shadow_mod.caster_feature_size(None))
+        # And the feature is what the two knobs multiply, in place of the radius the caller named,
+        # while a feature that is not a measurement (0.0, negative, NaN, a string) keeps the
+        # radius rather than packing a bias of zero.
+        volume = shadow_mod.resolve_volume(
+            dict(STATE_BASE, **{"shadow.bias": 0.5, "shadow.normal_bias": 0.25}),
+            light_dir=LIGHT_DIR, center=(0.0, 0.0, 0.0), scene_radius=1.0,
+            resolution=MAP_RES, bias_radius=1.3, bias_feature=0.02,
+        )
+        self.assertAlmostEqual(volume.bias[0], 0.5 * 0.02, places=9)
+        self.assertAlmostEqual(volume.bias[2], 0.25 * 0.02, places=9)
+        for not_a_size in (0.0, -1.0, float("nan"), "wide", float("inf")):
+            kept = shadow_mod.resolve_volume(
+                dict(STATE_BASE, **{"shadow.bias": 0.5}),
+                light_dir=LIGHT_DIR, center=(0.0, 0.0, 0.0), scene_radius=1.0,
+                resolution=MAP_RES, bias_radius=1.3, bias_feature=not_a_size,
+            )
+            self.assertAlmostEqual(kept.bias[0], 0.5 * 1.3, places=9, msg=repr(not_a_size))
+        # The sub-texel case is why the budget's low end is the floor: a feature the map cannot
+        # resolve is reported as floored, not packed as a distance that compares to nothing.
+        tiny = shadow_mod.resolve_volume(
+            dict(STATE_BASE, **{"shadow.bias": 0.02}),
+            light_dir=LIGHT_DIR, center=(0.0, 0.0, 0.0), scene_radius=1.0,
+            resolution=MAP_RES, bias_feature=0.02,
+        )
+        self.assertLess(tiny.bias[0], tiny.texel_world)
+        self.assertTrue(tiny.bias_floored)
+        self.assertAlmostEqual(tiny.bias_texels[0], shadow_mod.SHADOW_BIAS_TEXEL_FLOOR, places=6)
+
 
 class HizTableTest(unittest.TestCase):
     """Pyramid extents, level arithmetic and the reduce, all on the CPU."""
@@ -1202,6 +1308,86 @@ class ShadowVariantTest(unittest.TestCase):
         self.assertEqual(sorted(set(counts)), ["1"], "a sample count that is not one: %s" % sorted(set(counts)))
         self.assertRegex(module, r"multisample[ \t]*[=:][ \t]*\{[ \t]*\"count\"[ \t]*:[ \t]*1[ \t]*,")
         self.assertIn("sample_count=1,", module)
+
+    def test_the_cutout_mirrors_the_shading_rule_it_claims(self):
+        """The prepass discards on the material's own alpha, so it owes the shade pass one rule.
+
+        Group 2 exists for this and nothing else. A drifted mirror is a shadow with the wrong
+        holes -- denser or leakier than the silhouette on screen -- and no pixel gate can tell
+        that apart from a scene that simply has more leaves, so the codes, the row offsets and the
+        precedence are pinned against both sides they copy: ``common.wgsl`` and ``geometry.py``.
+        """
+        with open(os.path.join(SHADER_DIR, "common.wgsl"), "rb") as handle:
+            regular = _wgsl_code(handle.read().decode("ascii"))
+        source = _wgsl_code(self.source)
+
+        def value(text, name):
+            match = self._line(text, name)
+            self.assertIsNotNone(match, "%s is not declared" % name)
+            return int(match.group(1).strip().rstrip("u"))
+
+        for mirrored, original in (
+            ("ARP_SHADOW_A_DATA_OPACITY", "A_DATA_OPACITY"),
+            ("ARP_SHADOW_MODEL_LEAVES", "MODEL_LEAVES"),
+            ("ARP_SHADOW_MODEL_TRUNK", "MODEL_TRUNK"),
+            ("ARP_SHADOW_FLAG_BASE_COLOR_MAP", "FLAG_BASE_COLOR_MAP"),
+        ):
+            self.assertEqual(value(source, mirrored), value(regular, original), mirrored)
+        # And the Python side of the same four numbers, or the mirror is of a shader only.
+        self.assertEqual(value(source, "ARP_SHADOW_MODEL_LEAVES"), geom.MODEL_LEAVES)
+        self.assertEqual(value(source, "ARP_SHADOW_MODEL_TRUNK"), geom.MODEL_TRUNK)
+        self.assertEqual(value(source, "ARP_SHADOW_FLAG_BASE_COLOR_MAP"), geom.FLAG_BASE_COLOR_MAP)
+
+        # One whole Material row, at the width geometry.py writes: sixteen vec4 lanes, and the two
+        # lanes this pass bitcasts are the two indexes the packer names. Read from the raw file,
+        # because the lane map is the row's own trailing comment.
+        struct = re.search(
+            r"(?m)^struct[ \t]+ArpShadowMaterial[ \t]*\{(.*?)^\};", self.source, re.S)
+        self.assertIsNotNone(struct, "ArpShadowMaterial is gone")
+        lanes = 0
+        for line in struct.group(1).splitlines():
+            declaration = line.split("//", 1)[0]
+            sized = re.search(r"array<vec4<f32>,[ \t]*(\d+)>", declaration)
+            if sized is not None:
+                lanes += int(sized.group(1))
+            elif "vec4<f32>" in declaration:
+                lanes += 1
+        self.assertEqual(lanes * 16, geom.MATERIAL_SIZE, "the mirrored row is not one Material")
+        self.assertIn("f29 flags", struct.group(1))
+        self.assertIn("f30 model", struct.group(1))
+        self.assertEqual(geom.MATERIAL_FLAGS_INDEX, 29)
+        self.assertEqual(geom.MATERIAL_MODEL_INDEX, 30)
+
+        # Four slots, in the order materials_gpu.bind_group_layout builds them: sampler, two
+        # textures, one read only storage row. Anything narrower is a layout wgpu will refuse to
+        # match against the group the material library made.
+        slots = re.findall(r"@group\(2\)[ \t]*@binding\((\d)\)[ \t]*var[^;]*;", source)
+        self.assertEqual(len(slots), 4, "group 2 declares %d slots" % len(slots))
+        self.assertEqual([int(s) for s in re.findall(r"@group\(2\) @binding\((\d)", source)],
+                         [0, 1, 2, 3])
+        self.assertIn("var ShadowMapSampler: sampler;", source)
+        # The two map slots group 2 binds, matched on their group and their binding: a bare
+        # "Shadow..Map: texture_2d<f32>" also matches the moment map, which lives in group 3 and
+        # has nothing to do with the material, so the count would have been three for reasons the
+        # sentence does not claim.
+        self.assertEqual(len(re.findall(
+            r"@group\(2\)[ \t]*@binding\([12]\)[ \t]*var Shadow\w+Map: texture_2d<f32>;", source)), 2)
+        self.assertRegex(source, r"@group\(2\) @binding\(3\) var<storage,[ \t]*read> ShadowMaterial")
+
+        clipped = source.split("fn arp_shadow_clipped(", 1)
+        self.assertEqual(len(clipped), 2, "the cutout function is gone")
+        body = clipped[1].split("\n}", 1)[0]
+        self.assertIn("if (clip < 0.0) {", body, "a silent row must cut nothing")
+        self.assertIn("return alpha < clip;", body, "the comparison runs the wrong way")
+        self.assertIn("ShadowMaterial.standard.x", body, "alpha_clip is not lane 4")
+        self.assertIn("return false;", body.split("model == ARP_SHADOW_MODEL_LEAVES", 1)[-1][:80])
+        self.assertIn("textureSampleLevel(ShadowBaseColorMap, ShadowMapSampler, in.uv, 0.0).a", body)
+        self.assertIn("record.color_a_data == ARP_SHADOW_A_DATA_OPACITY", body)
+        # Both geometry entry points cut, or the depth map and the moment map disagree about which
+        # fragments exist and switching shadow.filter changes the silhouette as well as the blur.
+        self.assertEqual(len(re.findall(r"if \(arp_shadow_clipped\(in\)\) \{\s*discard;", source)), 2)
+        self.assertIn("out.alpha = in.color.a;", source)
+        self.assertIn("out.uv = in.uv0.xy;", source)
 
 
 class RegularPipelineUntouchedTest(unittest.TestCase):
@@ -1694,6 +1880,130 @@ class ShadowMapTest(_DeviceCase):
             for note in stage.notes():
                 self.assertNotIn("\n", note)
                 self.assertTrue(all(0x20 <= ord(char) <= 0x7E for char in note), repr(note))
+        finally:
+            stage.dispose()
+
+    def test_10_the_bias_report_names_every_substitution_it_made(self):
+        """A knob the map overrules has to say so, out of the stage and not out of a shader.
+
+        Three cases, in the order that lets the first one assert silence: the default bias is
+        inside the budget and above the floor, so the report carries the arithmetic and no note;
+        zero is under one map texel, so the packed lane is the floor and the note names both the
+        floor and the resolution that fixed it; the ceiling is past the budget, which is the
+        arithmetic form of "wider than the caster", so it is said as well. Nothing here is an
+        error, and all of it is the difference between a switch that moved the picture and one
+        that only moved a number.
+        """
+        low, high = shadow_mod.SHADOW_BIAS_TEXEL_FLOOR, shadow_mod.SHADOW_BIAS_TEXEL_BUDGET[1]
+        stage = shadow_mod.ShadowStage(self.device, adapter=None)
+        try:
+            def paint(bias):
+                state = dict(STATE_BASE, **{"shadow.bias": bias})
+                stage.set_settings(state)
+                encoder = self.device.create_command_encoder(label="bias-report")
+                painted = stage.paint(
+                    encoder, state=state, center=(0.0, 0.0, 0.0), scene_radius=1.0,
+                    draws=self.draws, targets=self.targets,
+                )
+                self.queue.submit([encoder.finish()])
+                self.assertTrue(painted)
+                return stage.stats()
+
+            default = paint(BASE_BIAS)
+            volume = stage.volume
+            self.assertFalse(default["shadow_bias_floored"], default)
+            self.assertAlmostEqual(default["shadow_bias_texels"],
+                                   round(volume.bias_texels[0], 3), places=3)
+            self.assertEqual(default["shadow_bias_texel_budget"],
+                             [float(shadow_mod.SHADOW_BIAS_TEXEL_BUDGET[0]), float(high)])
+            self.assertEqual(default["shadow_bias_unit"], round(volume.scene_radius, 6))
+            self.assertEqual(default["shadow_bias_sized_by"], "scene radius")
+            # The two bias judgements are not on the list yet. The unit one is, because this
+            # fixture's rows carry no world box, and that is the condition the caster feature
+            # exists to avoid -- admitted rather than packed quietly.
+            baseline = " || ".join(stage.notes())
+            self.assertIn("no caster carries a world box", baseline)
+            self.assertNotIn("under one map texel", baseline, stage.notes())
+            self.assertNotIn("texel budget", baseline, stage.notes())
+
+            floored = paint(0.0)
+            self.assertTrue(floored["shadow_bias_floored"], floored)
+            self.assertAlmostEqual(floored["shadow_bias_texels"], low, places=3,
+                                   msg="the packed lane is not one texel: %s" % floored)
+            text = " || ".join(stage.notes())
+            self.assertIn("under one map texel", text)
+            self.assertIn("shadow.resolution", text)
+
+            wide = paint(0.5)
+            self.assertGreater(wide["shadow_bias_texels"], high, wide)
+            self.assertIn("texel budget", " || ".join(stage.notes()))
+        finally:
+            stage.dispose()
+
+    def test_11_a_caster_is_cut_with_its_own_material(self):
+        """Group 2 follows the record, not the pass.
+
+        The cutout reads the draw's own material row, so a paint whose rows differ has to rebind
+        the slot on every range: a row that carries no group must fall back to the stand-in rather
+        than inherit the previous row's, or one leaf card gets cut by another one's opacity map.
+        The render pass is faked because what is measured is which object reaches which slot, and
+        a submitted command buffer cannot be read back.
+        """
+        class _Row(object):
+            __slots__ = ("index_count", "index_base", "vertex_base", "material_group")
+
+            def __init__(self, group):
+                self.index_count = 36
+                self.index_base = 0
+                self.vertex_base = 0
+                self.material_group = group
+
+        class _Pass(object):
+            def __init__(self, calls):
+                self._calls = calls
+
+            def set_pipeline(self, pipeline):
+                self._calls.append(("pipeline", pipeline))
+
+            def set_bind_group(self, index, group, offsets=()):
+                self._calls.append(("bind", int(index), group))
+
+            def set_vertex_buffer(self, *args):
+                self._calls.append(("vertex", args))
+
+            def set_index_buffer(self, *args):
+                self._calls.append(("index", args))
+
+            def draw_indexed(self, *args):
+                self._calls.append(("draw", args))
+
+            def end(self):
+                self._calls.append(("end",))
+
+        class _Encoder(object):
+            def __init__(self, calls):
+                self._calls = calls
+
+            def begin_render_pass(self, **kwargs):
+                return _Pass(self._calls)
+
+        own = object()
+        rows = [_Row(own), _Row(None), _Row(own)]
+        calls = []
+        stage = shadow_mod.ShadowStage(self.device, adapter=None)
+        try:
+            stage.set_settings(dict(STATE_BASE))
+            drawn = stage._paint_pass(
+                _Encoder(calls),
+                {"g0": object(), "g3_paint": object(), "g4": object()},
+                rows, 16, _DrawSet(rows, object(), object(), None, None),
+            )
+            self.assertEqual(drawn, 3, calls)
+            at_two = [call[2] for call in calls if call[0] == "bind" and call[1] == 2]
+            standby = stage._material_standby()
+            self.assertEqual(at_two, [standby, own, standby, own],
+                             "group 2 did not follow the record: %r" % at_two)
+            self.assertIn("carries no material group", " || ".join(stage.notes()))
         finally:
             stage.dispose()
 

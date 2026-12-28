@@ -80,9 +80,17 @@
 // the unit arp_lib_shadow_paint.wgsl reads them in; one law, three places that state it:
 //   * lanes 24, 25 and 26 are light axis world, light axis world per unit of surface
 //     gradient, and world along the receiver normal. params.py enters shadow.bias and
-//     shadow.normal_bias as fractions of a SCENE RADIUS and resolve_volume multiplies both
-//     by that radius, so the same numbers describe the same distance whatever the asset's
-//     size, whatever the map's resolution and whatever the volume's extent.
+//     shadow.normal_bias as fractions of a LENGTH, and resolve_volume in
+//     advrender/shadow.py picks that length: the caster's own smallest feature when the draw
+//     set carries world boxes (the thinnest thing that casts, because that is the feature a
+//     bias can hide) and the scene radius when it does not. A bias is a distance measured
+//     against the surface that has to stay out of the way of the map's quantisation, so
+//     scaling it by the whole scene made it enormous on a tree whose leaves are two hundredths
+//     of a radius thick. The two depth lanes are then packed at no less than one map texel, so
+//     below a texel it is the quantisation and not the knob that decides the answer; the floor is
+//     on the packed value only, which is what leaves the same numbers describing the same feature
+//     whatever the asset's size, whatever the map's resolution and whatever the volume's extent --
+//     a sharper map can only ever lower a floor, never resize the distance the knob names.
 //   * what this file compares is window depth, so the constant and slope lanes are
 //     converted here and only here: the window bias is
 //     clamp((constant + slope_scale * gradient) * window_per_world, 0, 0.5), where gradient
@@ -142,6 +150,12 @@ const ARP_SHADOW_SLOPE_FLOOR: f32 = 1.0e-3;
 const ARP_SHADOW_VSM_SPAN: f32 = 1.0e-6;
 const ARP_SHADOW_PCSS_SPAN: f32 = 1.0e-6;
 const ARP_SHADOW_PCSS_KERNEL_MAX: f32 = 64.0;
+
+// How wide a band of map the side walls dissolve their shadow across, as a fraction of the
+// window's own uv range. See arp_shadow_edge_weight(): the number is a fraction of the light
+// volume rather than a texel count because the volume is the thing whose edge is in question,
+// and a texel count would make the band move when the user sharpened the map.
+const ARP_SHADOW_EDGE_FADE: f32 = 0.01;
 
 // ---------------------------------------------------------------------------
 // Projection
@@ -411,6 +425,26 @@ fn arp_shadow_fade_weight(shadow: ArpShadow, receiver: f32) -> f32 {
     return clamp((stop - receiver) / (stop - start), 0.0, 1.0);
 }
 
+// The side walls of the light volume, treated the way the far wall above treats its depth.
+//
+// A receiver outside the window answers 1.0 -- the map simply does not cover it -- and that is
+// the right answer for the sky and for floor the light never reaches. It is the wrong *shape*
+// of answer for a receiver just inside the border when a shadow happens to run up to it: the
+// texel on the inside is dark and the texel on the outside is lit, so the edge of the map is
+// drawn on the floor as a straight line, and a floor plane that is larger than the fitted volume
+// (ground.size is a whole scene radius, the fit is capped by SHADOW_FIT_REACH_CAP) shows that
+// line whether or not anything was cut. Releasing the shadow across the last
+// ARP_SHADOW_EDGE_FADE of uv makes the same 1.0 arrive as a gradient instead of a boundary, so
+// the worst a too small window can do is run out of shadow gradually.
+//
+// 1.0 at the centre, 0.0 on the border, linear between: multiplied into the shadow *amount* the
+// way the depth fade is, so the value at the border is exactly the value outside it and the two
+// answers cannot disagree by one step.
+fn arp_shadow_edge_weight(uv: vec2<f32>) -> f32 {
+    let nearest = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    return clamp(nearest / max(ARP_SHADOW_EDGE_FADE, 1.0e-6), 0.0, 1.0);
+}
+
 // ---------------------------------------------------------------------------
 // The one public function
 // ---------------------------------------------------------------------------
@@ -502,5 +536,12 @@ fn arp_shadow_visibility(
     if (!(vis >= 0.0) && !(vis <= 1.0)) {
         return 1.0;
     }
+    // (5) Release the term across the last band of map uv, so the border of the light volume is
+    // not a straight edge drawn on the floor. Both factors multiply the same shadow amount, so
+    // the order against the depth fade above changes nothing: the product is what the receiver
+    // sees. It sits after the band test because a uv that was not finite never reached here --
+    // step (3) returns for anything outside [0, 1] -- so this line can only scale a value already
+    // known to be ordered, and the clamp stays the last word.
+    vis = 1.0 - (1.0 - vis) * arp_shadow_edge_weight(p.xy);
     return clamp(vis, 0.0, 1.0);
 }

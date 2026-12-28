@@ -1,5 +1,5 @@
 {
- "characters": 86285,
+ "characters": 86967,
  "copy": {
   "atreeviewer/__main__.py": [
    "python -m atreeviewer",
@@ -1235,6 +1235,16 @@
    "outside the map",
    "frame context would not take the shadow block, so the shading pass reads ",
    "the previous one (%s)",
+   "caster feature",
+   "scene radius",
+   "no caster carries a world box, so shadow.bias is a fraction of the scene radius ",
+   "(%.4f) rather than of the caster's own feature",
+   "shadow.bias is under one map texel, so the floor of %.6f world units was packed ",
+   "in its place: at shadow.resolution %d the knob cannot lower the depth compare any ",
+   "further, and a larger map or a larger shadow.bias is what moves it",
+   "shadow.bias is %.1f map texels, past the %g to %g texel budget: the depth ",
+   "compare is a wider distance than the caster's own feature, so a shadow detaches ",
+   "from what casts it",
    "shadow map cache dropped: %s",
    "shadow stage is disposed",
    "shadow map rebuilt at %d texels (was %d)",
@@ -1251,6 +1261,8 @@
    "index buffer, so a range has nothing to offset into",
    "shadow paint skipped caster row %d (index_count %d, prim_count ",
    "%d): a range with no indices has nothing to project",
+   "a shadow caster row carries no material group, so the prepass cuts ",
+   "it with the stand-in row: its shadow is its geometry silhouette",
    "shadow %s attachment is not %d texels, the stage kept its own",
    "shadow %s attachment is %s, not %s, so it was not adopted",
    "shadow readback needs a queue to submit to",
@@ -2135,9 +2147,9 @@
   ]
  },
  "files": 49,
- "fingerprint": "9557c9df61035bea",
+ "fingerprint": "fe5c0f5795d7c22d",
  "format": "atreeviewer-outward-freeze/1",
  "generated_by": "py tools/_rename.py --freeze --write",
  "rule": "non-docstring string literal under atreeviewer/ whose text contains whitespace and at least 6 characters",
- "strings": 2034
+ "strings": 2046
 }
