@@ -442,6 +442,22 @@ FRAME_ENCODER = "atree-frame"
 #: ``arp=on`` row now has to show.
 ARP_FRAME_ENCODER = "atree-arp-frame"
 
+
+def frame_encoder_for(arp: Any) -> str:
+    """The label the frame's OWN encoder carries on the pipeline a cell asked for.
+
+    Both labels name a whole frame, so neither is a slice and neither is a wish:
+    ``renderer._render`` hands an ARP frame to ``_render_arp`` and RETURNES from the top of
+    that branch (``renderer.py:4080``) before the line that would create ``atree-frame``
+    (``renderer.py:4086``), and ``_render_arp`` records every pass of its frame in the one
+    encoder it opens (``renderer.py:3675``) and the one submission it makes
+    (``renderer.py:3744``). The label therefore follows the pipeline, not the appetite of the
+    test, and the only thing a checker may assert about it is that it matches the cell's own
+    ``arp`` request -- which is what :func:`frame_span_defects` does with this one function
+    rather than re-deriving the pair at three call sites.
+    """
+    return ARP_FRAME_ENCODER if str(arp or "").strip().lower() == "on" else FRAME_ENCODER
+
 EXIT_OK = 0
 EXIT_USAGE = 1
 EXIT_INTERNAL = 2
@@ -1020,8 +1036,23 @@ class FrameProbe:
         # encoder it DID open -- one pass, one clear, one resolve -- and the row still read as a whole
         # frame time under the ceiling. The fallback stays (an encoder rename must not kill a
         # measurement) and :func:`frame_span_defects` is what stops it passing a slice as a frame.
-        named = spans.get(FRAME_ENCODER)
-        gpu_encoder = FRAME_ENCODER if named is not None else max(
+        #
+        # What could not stay is the SINGLE key. A frame's own encoder answers to
+        # ``atree-frame`` on the shipped path and to ``atree-arp-frame`` on the ARP one, and the two
+        # are mutually exclusive for one frame -- see :func:`frame_encoder_for`. Keying only on the
+        # first made every ARP frame look nameless while the instrument held its whole bracket:
+        # ``gpu_ms_named`` came back False, the aggregate read that as ``fallback``, and
+        # :func:`frame_span_defects` convicted cells of carrying no ``atree-arp-frame`` bracket whose
+        # every recorded frame DID carry one. The probe sees one frame at a time and cannot know
+        # which pipeline its cell asked for, so it accepts either label as the frame's own and the
+        # cell's ``arp`` request is what decides whether the right one was used. A frame holding
+        # BOTH is the third bullet of that docstring in its plainest form -- one frame split across
+        # two frame encoders, so neither one brackets the whole frame -- and it stays nameless on
+        # purpose.
+        holders = [label for label in (FRAME_ENCODER, ARP_FRAME_ENCODER) if label in spans]
+        only = holders[0] if len(holders) == 1 else None
+        named = spans[only] if only is not None else None
+        gpu_encoder = only if named is not None else max(
             spans, key=lambda key: spans[key])
         return {
             "gpu_ms": named if named is not None else max(spans.values()),
@@ -2988,12 +3019,14 @@ def arp_frame_encoder_defects(record: Dict[str, Any], timing: Dict[str, Any]) ->
     degrades to the shipped path on its own when ``_ensure_arp`` finds the ARP modules missing or a
     previous ARP frame failed.
 
-    This guard exists because :func:`FrameProbe.collect` keys ``gpu_ms`` on
-    ``spans.get(FRAME_ENCODER, max(spans.values()))``: the instrument CAN time an ARP frame through
-    that fallback, so a wrong pipeline produced a plausible number instead of an error, and the
-    ``arp`` column of ``tools/gpu_frame_time_baseline.json`` certified six cells that way. The
-    fallback stays (an encoder rename must not kill a measurement) and the label check is what stops
-    it passing a frame it was never asked to time.
+    This guard exists because a plausible number is cheap to produce. :func:`FrameProbe.collect`
+    takes the frame's span from WHICHEVER of the two frame brackets the frame opened, and falls back
+    to ``max(spans.values())`` when it opened neither, so a cell on the wrong pipeline still hands
+    back a milliseconds column that reads like a frame time -- the ``arp`` column of
+    ``tools/gpu_frame_time_baseline.json`` certified six cells whose frames never opened an ARP
+    bracket at all. The fallback stays (an encoder rename must not kill a measurement), and this
+    check is the broader of the two label rules: :func:`frame_span_defects` can only judge the
+    bracket that WON each span, while this reads every timed frame's whole label set.
 
     An ``arp`` of ``none`` -- the cell that drove no ARP verb -- gets no sentence either way, and
     neither does a timing that recorded no frames: both are unrecorded, not proven.
@@ -3431,8 +3464,8 @@ def frame_span_defects(record: Dict[str, Any], timing: Dict[str, Any]) -> List[s
     that produced it is the frame's own encoder and every timed frame used the same one. Three ways
     the column can otherwise come back looking like a frame time:
 
-    * ``FrameProbe.collect`` falls back to ``max(spans.values())`` when the frame encoder is absent,
-      which is a slice of the frame presented as the frame;
+    * ``FrameProbe.collect`` falls back to ``max(spans.values())`` when NEITHER frame encoder is
+      present, which is a slice of the frame presented as the frame;
     * only some of the frames carried it, so the median mixes two different pipelines;
     * the renderer recorded real work in a second, non-nested encoder, which the submission span
       sees and the encoder bracket does not.
@@ -3446,7 +3479,7 @@ def frame_span_defects(record: Dict[str, Any], timing: Dict[str, Any]) -> List[s
         return defects
     labels = list(timing.get("gpu_ms_encoders") or [])
     asked = str(record.get("arp", "")).strip().lower()
-    want = ARP_FRAME_ENCODER if asked == "on" else FRAME_ENCODER
+    want = frame_encoder_for(asked)
     if mode == "fallback":
         defects.append("not one timed frame of this cell carried the '%s' encoder bracket, so the "
                        "milliseconds are the span of '%s' alone -- a slice of the frame, not the "
@@ -3467,7 +3500,7 @@ def frame_span_defects(record: Dict[str, Any], timing: Dict[str, Any]) -> List[s
             defects.append("the frame's whole submission is %.3f ms against a reported frame span "
                            "of %.3f ms, so this cell timed %s of the frame and the ceiling is being "
                            "read off the part that was left out"
-                           % (float(whole), float(median), FRAME_ENCODER))
+                           % (float(whole), float(median), want))
     high = timing.get("gpu_ms_max")
     if median is not None and high is not None and float(median) <= 0.0 and float(high) <= 0.0:
         defects.append("every timestamp bracket of this cell came back as 0.000 ms, which is a "
@@ -3528,7 +3561,8 @@ def acceptance_strict_defects(record: Dict[str, Any], timing: Dict[str, Any]) ->
         defects.append("the draw set was never audited, so nothing proves the rows are the arm's")
     if timing.get("gpu_ms_encoder_mode") != "frame-encoder":
         defects.append("the frame span is not recorded as coming from the '%s' device bracket "
-                       "(mode '%s')" % (FRAME_ENCODER, timing.get("gpu_ms_encoder_mode")))
+                       "(mode '%s')" % (frame_encoder_for(record.get("arp")),
+                                        timing.get("gpu_ms_encoder_mode")))
     if not timing.get("frame_encoder_labels"):
         defects.append("no per-frame encoder labels were recorded for this cell")
     if arm == "voxel0":
@@ -5280,7 +5314,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("ACCEPTANCE GRID -- %d cells, ceiling %.3f ms on gpu_ms (the device timestamp bracket "
               "of the '%s' encoder), tier D's %d leaf placements, arp %s, backend %s, granularity %s, "
               "channel %s, materials bound, one pass of the set" % (
-                  required, args.ceiling, FRAME_ENCODER, ACCEPTANCE_LEAF_NODES, ACCEPTANCE_ARP,
+                  required, args.ceiling, frame_encoder_for(ACCEPTANCE_ARP),
+                  ACCEPTANCE_LEAF_NODES, ACCEPTANCE_ARP,
                   ACCEPTANCE_BACKEND, ACCEPTANCE_GRANULARITY, PICTURE_CHANNEL))
         print("  a PASS is the only state that answers the criteria. FAIL is a measured breach; "
               "INVALID means the cell proves nothing and MISSING means the sweep never ran it.")

@@ -4649,5 +4649,160 @@ class VisibilityArmRecordTest(unittest.TestCase):
 
 
 
+class ArpFrameEncoderNamingTest(unittest.TestCase):
+    """An ARP frame's own bracket is ``atree-arp-frame``, and the probe has to NAME it.
+
+    ``renderer._render`` returns ``_render_arp`` from the top of its ARP branch, before the line
+    that creates ``atree-frame``, and ``_render_arp`` records the whole frame in the one encoder it
+    opens and makes the one submission of. So an arp=on frame carries ``atree-arp-frame`` and never
+    ``atree-frame``, and :meth:`FrameProbe.collect` keying "is this the frame" on the shipped label
+    alone called every ARP frame nameless: ``gpu_ms_named`` False, the cell aggregate reading that
+    as ``fallback``, and :func:`frame_span_defects` then saying "not one timed frame carried the
+    'atree-arp-frame' encoder bracket" of a cell whose recorded ``frame_encoder_labels`` show all of
+    them did. That is how an arp=on cell became uncertifiable, and these are the four halves of it.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tool = _load_tool()
+
+    def setUp(self) -> None:
+        self.devices = []
+
+    def tearDown(self) -> None:
+        for device in self.devices:
+            device.release()
+
+    def _device(self, ticks):
+        device = _FakeDevice(self.tool, ticks=ticks)
+        self.devices.append(device)
+        return device
+
+    def _ticks(self, pairs):
+        """A readback whose slot contents are the bracket ticks named here, in pair order."""
+        ticks = [0] * self.tool.QUERY_COUNT
+        slot = 0
+        for begin, end in pairs:
+            ticks[slot], ticks[slot + 1] = begin, end
+            slot += 2
+        return ticks
+
+    def test_the_arp_bracket_names_the_frame_even_when_a_nested_encoder_closes_first(self) -> None:
+        """The resize shape from ``QueryLedgerTest``, read for its NAME instead of its ledger.
+
+        ``arp-hiz-clear`` closes inside the still open ``atree-arp-frame`` and is only 0.5 ms of
+        it. If the outer label is not honoured the frame is named by nothing and falls back, which
+        is exactly the state that voided every arp=on cell.
+        """
+        tool = self.tool
+        device = self._device(self._ticks([(1_000_000, 3_000_000), (1_500_000, 2_000_000)]))
+        probe = tool.FrameProbe(device)
+        probe.begin()
+        outer = probe.create_command_encoder(label=tool.ARP_FRAME_ENCODER)
+        inner = probe.create_command_encoder(label="arp-hiz-clear")
+        inner.finish()
+        outer.finish()
+        frame = probe.collect()
+        self.assertTrue(frame["gpu_ms_named"],
+                        "the frame opened its own ARP bracket and the probe called it nameless")
+        self.assertEqual(frame["gpu_ms_encoder"], tool.ARP_FRAME_ENCODER)
+        self.assertAlmostEqual(frame["gpu_ms"], 2.0, places=6,
+                               msg="gpu_ms must be the ARP frame encoder's own span")
+
+    def test_the_shipped_bracket_still_names_an_arp_off_frame(self) -> None:
+        """The fix is a second accepted key, not a replacement: ``atree-frame`` still counts."""
+        tool = self.tool
+        device = self._device(self._ticks([(1_000_000, 3_000_000), (1_500_000, 2_000_000)]))
+        probe = tool.FrameProbe(device)
+        probe.begin()
+        outer = probe.create_command_encoder(label=tool.FRAME_ENCODER)
+        inner = probe.create_command_encoder(label="arp-hiz-clear")
+        inner.finish()
+        outer.finish()
+        frame = probe.collect()
+        self.assertTrue(frame["gpu_ms_named"])
+        self.assertEqual(frame["gpu_ms_encoder"], tool.FRAME_ENCODER)
+        self.assertAlmostEqual(frame["gpu_ms"], 2.0, places=6)
+
+    def test_a_frame_that_is_not_named_by_the_fallback_is_left_unnamed(self) -> None:
+        """An encoder set with NO frame label in it is still a slice, and still says so.
+
+        Without this half the guard would be gone: a frame that opened only a post pass would read
+        as a named frame time, which is the shape the baseline's void notice exists for.
+        """
+        tool = self.tool
+        device = self._device(self._ticks([(1_000_000, 4_000_000), (1_500_000, 2_000_000)]))
+        probe = tool.FrameProbe(device)
+        probe.begin()
+        post = probe.create_command_encoder(label="arp-post-taa")
+        other = probe.create_command_encoder(label="atree-voxel-raster")
+        other.finish()
+        post.finish()
+        frame = probe.collect()
+        self.assertFalse(frame["gpu_ms_named"],
+                         "neither frame label was opened, so the span is not a frame")
+        self.assertEqual(frame["gpu_ms_encoder"], "arp-post-taa")
+        self.assertAlmostEqual(frame["gpu_ms"], 3.0, places=6)
+
+    def test_a_frame_split_across_both_brackets_is_nameless_on_purpose(self) -> None:
+        """Both frame labels in one submission means NEITHER one is the frame.
+
+        The product cannot make one today -- ``_render`` returns before creating ``atree-frame`` --
+        so this is the seam kept honest for the day it can: taking the ARP bracket because it is
+        the bigger of two would present half a frame as a whole one, which is the very failure mode
+        :func:`frame_span_defects` was written to catch.
+        """
+        tool = self.tool
+        device = self._device(self._ticks([(1_000_000, 2_000_000), (1_500_000, 4_500_000)]))
+        probe = tool.FrameProbe(device)
+        probe.begin()
+        shipped = probe.create_command_encoder(label=tool.FRAME_ENCODER)
+        arp = probe.create_command_encoder(label=tool.ARP_FRAME_ENCODER)
+        arp.finish()
+        shipped.finish()
+        frame = probe.collect()
+        self.assertFalse(frame["gpu_ms_named"],
+                         "two frame encoders in one frame is a split, not a named frame")
+        self.assertEqual(frame["gpu_ms_encoder"], tool.ARP_FRAME_ENCODER)
+        self.assertAlmostEqual(frame["gpu_ms"], 3.0, places=6)
+
+    def test_the_owed_label_follows_the_cells_own_arp_request(self) -> None:
+        self.assertEqual(self.tool.frame_encoder_for("on"), self.tool.ARP_FRAME_ENCODER)
+        self.assertEqual(self.tool.frame_encoder_for("ON"), self.tool.ARP_FRAME_ENCODER)
+        self.assertEqual(self.tool.frame_encoder_for("off"), self.tool.FRAME_ENCODER)
+        self.assertEqual(self.tool.frame_encoder_for(None), self.tool.FRAME_ENCODER)
+
+    def test_an_arp_on_cell_whose_frames_all_carry_the_bracket_is_not_a_slice(self) -> None:
+        """The conviction this project lost its arp=on evidence to, asserted at the rule.
+
+        Every timed frame held ``atree-arp-frame``; the cell asked for arp on; the span therefore IS
+        the frame and the rule owes the row silence.
+        """
+        tool = self.tool
+        record, timing = _mesh_cell(tool, arp="on", _timing={
+            "gpu_ms_encoder_mode": "frame-encoder",
+            "gpu_ms_encoders": [tool.ARP_FRAME_ENCODER],
+            "frame_encoder_labels": [[tool.ARP_FRAME_ENCODER]] * 2,
+        })
+        self.assertEqual(tool.frame_span_defects(record, timing), [])
+        self.assertEqual(tool.arp_frame_encoder_defects(record, timing), [])
+
+    def test_an_arp_on_cell_still_convicts_a_frame_encoder_that_is_not_the_owed_one(self) -> None:
+        """Naming both labels must not retire the label check: the cell's request still decides.
+
+        An arp=on row whose span came from ``atree-frame`` timed the shipped pipeline, and that is a
+        defect whatever the probe is willing to call a frame.
+        """
+        tool = self.tool
+        record, timing = _mesh_cell(tool, arp="on", _timing={
+            "gpu_ms_encoder_mode": "frame-encoder",
+            "gpu_ms_encoders": [tool.FRAME_ENCODER],
+            "frame_encoder_labels": [[tool.FRAME_ENCODER]] * 2,
+        })
+        defects = tool.frame_span_defects(record, timing)
+        self.assertEqual(len(defects), 1, defects)
+        self.assertIn("which is the 'atree-arp-frame' encoder", defects[0])
+
+
 if __name__ == "__main__":
     unittest.main()
