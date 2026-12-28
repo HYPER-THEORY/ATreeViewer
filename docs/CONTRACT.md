@@ -8887,6 +8887,121 @@ tooltip，本节只登记事实，不替它定文案。
 读回来：`ao.py:936-999` 的 `_ensure_field` 不给它 `COPY_SRC`，加 usage 属于禁改范围，所以上面
 那句"内容变了 37.1% 但判断只翻 0.069%"是在 CPU 上重建同一个场算的，不是从 GPU 取的。本节不修任何东西，只把普查结果和它推翻的那句旧话一起登记下来。
 
+## 10.110 索引化那条臂从此是活的：共享设备把 `primitive-index` 当 wish 申请，"应用从不申请 feature"那句旧话作废
+
+**本节只登记，不改写。** `49ddd56` 把索引化可见性预遍并了进来，`8b4bcba` 把 `092af0b` 的设备门
+并了进来，`1df214a` 把可见性的 GPU 替身补上索引化那遍要绑的两条流。三笔之后，仓库里"这台设备从不申请
+feature""索引化那条臂是死码""旁路着色器合计 12 个文件"这几句话不再为真。10.90 冻住的是
+`atreeviewer/` 下的出位串、本文定成 append-only，所以本节不动任何已有小节：作废的句子按处抄在
+末段的冲突登记里，等负责人逐条裁定。改的只有叙述文书——README 的抗锯齿读数的第二段与 ARP
+报告那一节，加上本节；没有新增任何一个回复键，`atreeviewer/` 下没有一字节变化，
+`tools/_rename.py --gate` 那一行出位普查在本节前后相同
+（`gate: outward copy: 2312 strings in 50 files, 101151 characters, fingerprint
+4f451f49de3d83db`）。那道门本就在红，红在"18 个文件自冻结点漂移"这一条上；本节一字都没有
+加进 `atreeviewer/`，所以它既没修好那笔账，也没使它更坏。
+
+**索引化那条臂买的是什么。** 出货形态把每个盒子摊成 36 个顶点、每行发一次 `draw`，
+`arp_mesh.wgsl` 里的 `primitive id` 只能从 `vertex_index / 3u` 反推。`49ddd56` 之后
+`atreeviewer/render/advrender/raster.py:ArpVisibilityStage` 另备一组 `arp_mesh_indexed` 管线：
+顶点流就是合并流本身（`INDEXED_VERTEX_STATE` 以 `VERTEX_RECORD_BYTES` 即 128 字节为
+`array_stride`，只取 offset 0 那条 `float32x4`），索引流是 `ArpDrawSet` 早为着色遍备好的那份，
+编码时发 `render_pass.draw_indexed`，`primitive id` 直接来自 `@builtin(primitive_index)`。一个盒子
+因此按它的 8 条顶点记录记账（`atreeviewer/render/voxel.py:VERTS_PER_VOXEL` 对
+`atreeviewer/render/voxel.py:INDICES_PER_VOXEL` 是 8 对 36，4.5 倍），而不是 36 个索引槽。
+
+**为什么非要有第二个入口文件。** 两条边界都在本机量过（同一块 NVIDIA GeForce RTX 4070 SUPER、
+Vulkan、wgpu 0.33.0，仓外只读脚本直接 `create_shader_module` 加 `create_render_pipeline`）：
+`@builtin(primitive_index)` 放在 `fs_indexed` 那种 fragment 位置上编得过，放在 vertex 入口上，
+即使设备带着那一项、模块带着那条 enable，也照样报
+`Built-in PrimitiveIndex is not available at this stage`；反过来，`enable primitive_index;` 在没有
+`primitive-index` 的设备上是解析期就拒、整个模块出不来（`unsupported enable-extension`），而
+`arp_mesh.wgsl` 里同时编译着出货入口。所以那三件套只能另开一文件：`49ddd56` 写了
+`arp_mesh_indexed.wgsl`，前缀由 `atreeviewer/render/advrender/raster.py:PRIMITIVE_INDEX_ENABLE`
+在装配好的文本最前面补上（`enable` 必须先于所有条目，写进文件反而排第二），
+`atreeviewer/render/advrender/raster.py:ArpVisibilityStage.INDEXED_INCLUDES` 是空元组，装配链是
+`arp_abi.wgsl` 加本体——SPEC 14 不许声明绑定的文件被 include，所以两边共享的三行是逐字副本，
+由可见性测试钉相等。清单为此长了一格：`fc8781d` 把 `arp_mesh_indexed.wgsl` 记进
+`tests/test_render_channels.py:test_all_shaders_are_pure_ascii` 的名字表。本机数的 arp 文件因此是
+13 个（原 12 个），带入口的 arp 文件 8 个（原 7 个），带入口的遍仍是 7 遍——多出来的是同一个
+可见性 pass 的第二个入口，不是一遍新的东西。
+
+**那扇门只在共享那一侧开。** `atreeviewer/render/device.py:PREFERRED_FEATURES` 是
+`("primitive-index",)`，`_prefer_shared_device_features` 只在无参数的 `get_device()` 里被调，
+走的是 `wgpu.utils.preconfigure_default_device("atreeviewer.render.device",
+preferred_features=...)`；`_record_preferred_grant` 把结果读回设备对象本身而不是相信那次申请，
+理由与 `msaa_sample_count` 对采样数用的一致。为什么不写成硬要求：共享那一侧的出口是
+`wgpu.utils.get_default_device()`，这条道上没有 `request_device_sync`，硬要求无处表达，硬要就
+得改成自建设备，而缓冲与管线不能跨设备互绑——那等于换掉整个会话共用的那一台；preconfigure 是
+软门，`get_default_device` 在建设备时把 wish 与 `adapter.features` 求交，适配器不给就是今天这台
+设备、一个错都不报，"没有这一项"最多退化成慢一点的 draw，不会在第一个三角形之前就变成
+`RenderDeviceError`。这也是 10.101 的"ARP 关掉时画面逐字节不变"能继续成立的前提。
+
+**实测。** 全部为本机只读运行（`py -3.11`，仓外脚本，不落文件、不改基线）：
+
+- 共享门：`get_device()` 回来的 `device.features` 是 `['primitive-index']`；
+  `atreeviewer/render/device.py:preferred_feature_report` 答
+  `{'asked': ['primitive-index'], 'granted': ['primitive-index'], 'error': ''}`；
+  `describe()["requested_features"]` 是 `['primitive-index']`，`describe()["preferred_features"]`
+  是同一份记录，`describe()["selection"]["path"]` 是 `wgpu global default`；适配器的 61 项
+  `adapter.features` 里 `primitive-index` 在、`multisample` 不在。
+- 显式门一概如旧：`get_device(backend='vulkan')` → `[]`；
+  `get_device(power_preference='high-performance')` → `[]`；
+  `get_device(required_features=('timestamp-query',))` → `['timestamp-query']`。点名后端、功耗档
+  或特性的调用只拿到自己给的那份；`explicit` 那个判定自 `8661f03` 起把特性要求也算显式，所以
+  那样的调用根本不会去敲 wish 门。
+- 那份记录是进程级的：`_preferred` 只在走共享门时清空重写。一次先走过共享门的进程，之后再走
+  显式门，`preferred_feature_report()` 仍返回共享那次申请的 `asked`/`granted`。所以
+  `{'asked': [], ...}` 说的是"这个进程没经过共享门"，不是"手上这台设备不带这一项"——后者要看
+  `device.features`。
+- 阶段侧（同一台设备，`atreeviewer/render/advrender/raster.py:ArpVisibilityStage.ensure`）：
+  `primitive_index` 1、`indexed_pipelines` 3、`pipelines` 仍是 3、notes 空。`pipelines` 不变是
+  刻意的：索引化那组管线另存在 `_indexed_pipelines`，就是为了不让这个计数器变成 6。
+- 出货 CLI 的一帧（tier D，`node draw all` + `material autoload` + `camera fit` +
+  `arp taa.enable off`，`python -m atreeviewer.cli --json-stdio` 里 `render 560 420`，只渲一帧，
+  因为 `index_slots`、`primitives`、`vertex_records` 跨帧累加而 `draws` 按帧重报）：
+  `stats()["arp"]["stages"]["visibility"]["members"]["arp-visibility"]` 报 `frames` 1、`draws` 592、
+  `index_slots` 27 552 867、`primitives` 9 184 289（恰为 `index_slots` 的三分之一）、
+  `vertex_records` 24 964 043、`pipeline_binds` 365、`draw_set_switches` 1、`uniform_buffers` 2、
+  `pipelines` 3、`indexed_pipelines` 3、`primitive_index` 1，没有 `vertex_slots`，ARP 的 notes 里
+  没有一条提到 indexed 被跳过。注意那一块的 `shader` 仍写 `arp_mesh`：`SHADER` 报的是阶段的
+  出货入口，真正说明这一帧走了哪条臂的是那四个索引化计数器在不在。
+- 两条臂互斥这点在无 GPU 的替身设备上量：同一份阶段对象，设备不带那一项时报 `vertex_slots` 180、
+  四个索引化键整条缺席、op 序列是三次 `draw`；带上时报 `index_slots` 180、`primitives` 60、
+  `vertex_records` 124，`vertex_slots` 不出现，op 序列是三次 `draw_indexed`，`index_base` 与
+  `vertex_base` 逐条递进（0/0、36/8、72/16——体素行按 `(count // 36) * 8` 记 8 条记录）。
+  退路的另一半由 `_disable_indexed` 守住：编译被拒时它把 `primitive_index`/`indexed_pipelines`
+  两个键摘掉、发一句 `indexed visibility disabled, non indexed draw kept: ...`，阶段不死。
+
+**谁守住它。** `tests/test_advrender_visibility.py:ArpVisibilityIndexedTest` 从两侧钉两条臂（该文件本轮
+42 例全绿），`tests/test_advrender_device_features.py` 13 例全绿——`PreferredFeatureDoorTest`
+钉那扇门只在共享那一侧敲、`SharedDeviceFeatureTest` 钉 wish 被拒时帧照跑。本节所有的数都来自
+跑，不来自读：脚本在仓外，`tests/`、`atreeviewer/`、`tools/` 一字未动。
+
+**没有覆盖到什么，以及冲突登记。** 本节没有量索引化那条臂买回来多少（不报毫秒，GPU 与并发代理
+共用，永远不静）；没有验 AMD / Intel 后端在这两条边界上的行为；没有验别的机器上适配器是否仍
+提供这一项。以下句子在本节之后为假，都在已有小节或代码文档串里，按 10.90 与 append-only 一节
+未改，逐条待裁：
+
+1. README 抗锯齿一节的"第一，`describe()` 的 `requested_features` 是空列表"——已按 HEAD 改写为
+   现读数，原句其余部分（`multisample` 不在 61 项里）仍为真。
+2. 10.96 段内"（实测 `dev.features` 为空）"：那台设备现在带一项。它支撑的结论（模板去重不需要
+   feature）不受影响，但括号里的读数过期。
+3. 10.98 段内"不需要申请任何 feature。`describe()["requested_features"]`（本机
+   `device.features`）是空列表，零项已启用"：读数过期，结论（4x 采样不需要 feature）不变。
+4. 10.101 段内"旁路着色器 8 个……合计 12 个文件"：现在是 13 个 arp 文件、8 个带入口的 arp
+   文件；"一共七个带入口的遍"仍为真。
+5. 10.100 段内"`get_device(required_features=...)` 把要求丢在门口……本轮核实目前没有调用方传
+   这个参数"：修法已在 `8661f03` 落地（见本节上文 `explicit` 那一段），而且确实有调用方在传
+   ——`atreeviewer/render/gpu_time.py`、`tools/gpu_frame_time.py`、`tools/gpu_timestamps.py`
+   都带着 `required_features` 进门。
+6. 代码文档串（非本节权限）：`atreeviewer/render/advrender/raster.py` 的
+   `ArpVisibilityStage._indexed_source` 写着 "-- which is every device the product builds
+   today"，`tests/test_advrender_visibility.py` 的 `ArpVisibilityIndexedTest` 文档串写着
+   "every device the product creates"，`tests/test_render_channels.py` 里那条
+   `required_features` 测试写着 "Nothing in the tree asks for a feature yet"。三句都不再为真，
+   其中第三句在 `092af0b` 之前就不为真。修它们要改 `atreeviewer/` 与 `tests/`，不在文书任务
+   范围内，登记在此请负责人点名。
+
 ---
 
 ## 附录 C. 文档清理，以及一个已退役指针的去向

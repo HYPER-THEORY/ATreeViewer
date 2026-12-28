@@ -821,9 +821,19 @@ worst channel 全部为 0。被写进基线的改动逐帧归属（两张面板�
 10.96 与 10.97 的着色层加上 MSAA 这 1 529 px）与前后字节账都记在契约 10.98。
 
 这台设备上还有两条读数值得单独记下，它们决定了 10.98 的形态。第一，`describe()` 的
-`requested_features` 是空列表，`features` 那 61 项里也没有 `multisample` -- 4x 采样不需要
-申请任何 feature，这与 10.96 为模板去重量到的"`depth24plus-stencil8` 在这台设备上不需要
-feature"是同一条事实的两面，所以这次改动不动应用的 feature 策略。第二，以 1920x1080 建纹
+`features` 是那 61 项 `adapter.features`，里面没有 `multisample` -- 4x 采样不需要申请
+任何 feature，这与 10.96 为模板去重量到的 `depth24plus-stencil8` 在这台设备上不需要
+feature 是同一条事实的两面，所以这次改动不动应用的 feature 策略。这一段当年还记着同一个
+`describe()` 的 `requested_features`（它读回的是 `device.features`）是空列表；自 `8b4bcba`
+起那句话不再成立，按 HEAD 重取：本机（Vulkan、NVIDIA GeForce RTX 4070 SUPER、wgpu 0.33.0）
+跑不带参数的 `atreeviewer/render/device.py:get_device`，`device.features` 答
+`['primitive-index']`，`atreeviewer/render/device.py:preferred_feature_report` 答
+`{'asked': ['primitive-index'], 'granted': ['primitive-index'], 'error': ''}`。申请走的是
+`wgpu.utils.preconfigure_default_device` 那扇 wish 门，只挂在共享默认设备上，任何点名后端、
+功耗档或 `required_features` 的调用仍然只拿到自己给的那份，理由与代价记在契约 10.110。
+买下来的是可见性遍的 `draw_indexed`（`49ddd56`），与采样数无关，`multisample` 依旧不在那
+61 项里，所以本段为抗锯齿记的 feature 账一字不改，作废的只是应用从不申请 feature 那句
+一般说法。第二，以 1920x1080 建纹
 理实测 `rgba8unorm`、`bgra8unorm`、`depth24plus-stencil8`、`depth32float` 四种格式，只接受
 采样数 1 与 4，2、8、16 一律报 `Sample count N is not supported by format X on this device`
 （12 个失败格无一例外）。所以 4 既是本仓库固定的请求，也是这台设备唯一提供的多采样档。
@@ -857,7 +867,7 @@ tooltip 用那句话起头、点一下名字列就经 `focus_gate` 滚到并聚�
 | --- | --- | --- |
 | `stats()["arp"]` | 这台渲染器有没有在跑旁路、跑了多久 | `enabled`、`asked`、`active`、`reason`、`samples`、`frames`、`changed`、`convergence_frames`、`convergence_target`、`accumulating`、`accumulated_frames`、`last_frame_ms`、`last_encode_ms`、`last_gpu_wait_ms`、`timing`、`stages`、`notes`，另有一帧报过之后才挂上的 `pipeline` |
 | `stats()["arp"]["stages"]` | 每一遍自己量到了什么，没跑的那遍为什么没跑 | `reported`，加按 pass 槽取名的每遍块：`dfao.boxes_*` 是盒表普查（`rows`、`boxed`、`duplicates`、`distinct`、`kept`、`dropped`），`shadow.shadow_bias_*` 是把 `shadow.bias` 换算成纹素的读数，`shadow.shadow_blur*` 是把
-`shadow.vsm_blur` 对照模糊核 0.5 纹素下限的读数；共用一个阶段对象的几个槽各自报同一份读数（AO 一遍占 `dfao`/`gtao`/`contact`，post 一遍占 `composite`/`taa`/`smaa`/`tonemap`） |
+`shadow.vsm_blur` 对照模糊核 0.5 纹素下限的读数；共用一个阶段对象的几个槽各自报同一份读数（AO 一遍占 `dfao`/`gtao`/`contact`，post 一遍占 `composite`/`taa`/`smaa`/`tonemap`）；`visibility` 那个槽由一个 `StagePair` 占着，它把两个阶段对象各自摊进 `members`，索引化的计数器与 `primitive_index` 就在 `members["arp-visibility"]` 里，读法见下文 |
 | `stats()["arp"]["pipeline"]` | 这一帧真的走了哪几遍，没走的那遍为什么 | `route`、`produced`、`passes[name].{registered,in_route,encoded,encodes,skips,failures,cpu_ms,last_reason}`、`targets`、`accumulating`、`history_frames`、`history_valid`、`resets` |
 | `fidelity_notes()["arp"]`，同一条 Lane 也在 `stats()["arp"]["notes"]` | 哪些出货开关这一帧失了效，以及为什么 | 单行 ASCII 句子列表；ARP 从未跑过一帧时整条 Lane 是 `null` |
 
@@ -868,6 +878,39 @@ tooltip 用那句话起头、点一下名字列就经 `focus_gate` 滚到并聚�
 只在下一帧换掉报表时重建，ARP 关掉的那条路一次都不建它，所以取数变富不等于帧变慢。
 `pipeline["stages"]` 是原始报表，里面可能挂着渲染器持有的实时句柄，所以不上线；上线的是洗过的浅通道，
 只留严格 JSON 装得下的字段，装不下的按 key 整条丢掉而不是留一个没人能断言的 repr。
+
+可见性那一遍还多答一个问题：这一帧它是用哪条臂画的。出货形态在 `arp_mesh.wgsl` 里把每个
+盒子摊成 36 个顶点、每行发一次 `draw`，着色器要的 `primitive id` 只能从 `vertex_index / 3u`
+推；索引化形态在 `atreeviewer/render/shaders/arp_mesh_indexed.wgsl` 里改发 `draw_indexed`，
+`primitive id` 直接取自 `@builtin(primitive_index)`，一个盒子因此只占它的 8 条顶点记录
+（`atreeviewer/render/voxel.py:VERTS_PER_VOXEL` 是 8，
+`atreeviewer/render/voxel.py:INDICES_PER_VOXEL` 是 36；
+`atreeviewer/render/advrender/raster.py:VERTEX_RECORD_BYTES` 把合并流按 128 字节一条记录绑成
+顶点缓冲，正是那个比例赖以成立的绑法）。第二个着色器文件不是排版选择，两条边界都在本机量过
+（同一块 NVIDIA GeForce RTX 4070 SUPER、wgpu 0.33.0，直接 `create_shader_module` 加
+`create_render_pipeline`）：`@builtin(primitive_index)` 放在 `fs_indexed` 那种 fragment 位置上
+编得过，放在 vertex 入口上，即使设备带着那一项、模块带着那条 enable，也照样报
+`Built-in PrimitiveIndex is not available at this stage`；反过来，`enable primitive_index;` 在
+没有 `primitive-index` 的设备上是解析期就被拒、整个模块出不来（`unsupported enable-extension`），
+所以它进不了 `arp_mesh.wgsl`——那文件里还编译着出货入口。`49ddd56` 因此单独开了这一遍入口，
+`atreeviewer/render/advrender/raster.py:ArpVisibilityStage.INDEXED_INCLUDES` 是空元组，装配链只有
+`arp_abi.wgsl` 加本体，那条前缀由 `atreeviewer/render/advrender/raster.py:PRIMITIVE_INDEX_ENABLE`
+在装配好的文本最前面补上。自 `8b4bcba` 起出货的共享设备带着 `primitive-index`，这条臂不再是
+死码。两处读数因此互斥：走索引化时报 `index_slots`、`primitives`、`vertex_records`、
+`indexed_pipelines` 与 `primitive_index` 而不报 `vertex_slots`，退回出货形态时反过来，分岔的两头
+是 `atreeviewer/render/advrender/raster.py:ArpVisibilityStage._ensure_indexed` 与
+`atreeviewer/render/advrender/raster.py:ArpVisibilityStage._disable_indexed`，后者还会把一句以
+`indexed visibility disabled` 开头的 note 写进 ARP 的 notes。本机一次 `node draw all` 加
+`material autoload` 加 `camera fit` 的 tier D 会话，用出货 CLI 跑 `render 560 420`
+（`python -m atreeviewer.cli --json-stdio`，一条命令一行回），那一帧的
+`stats()["arp"]["stages"]["visibility"]["members"]["arp-visibility"]` 报 `frames` 为 1、
+`draws` 为 592、`primitive_index` 为 1、`indexed_pipelines` 为 3、`pipelines` 仍是 3、
+`index_slots` 为 27 552 867、`primitives` 为 9 184 289（恰为 `index_slots` 的三分之一）、
+`vertex_records` 为 24 964 043，没有 `vertex_slots`，notes 里没有一条提到 indexed 被跳过；
+同一份阶段对象换到不带这一项的设备上报 `vertex_slots`，那几个索引化键整条缺席。退路不是猜的：
+`tests/test_advrender_visibility.py:ArpVisibilityIndexedTest` 在无 GPU 的替身设备上把两条臂的
+计数器与 op 序列逐行钉住，`tests/test_advrender_device_features.py:PreferredFeatureDoorTest`
+钉住那扇门只在共享那一侧开。
 
 `arp` 动词的 JSON 回答第五个问题：当前值、默认值与被改过的那几项 —— `state`、`values`、`keys`、
 `applied`、`pending`、`renderer`、`availability`、`reason`，裸读另带 `defaults` 与 `groups`，点名某个
