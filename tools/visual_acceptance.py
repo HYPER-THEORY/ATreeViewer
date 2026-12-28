@@ -755,6 +755,37 @@ ARP_CONVERGENCE_FRAMES_EXPECTED = 32
 #: in the tree yet (``advrender/shadow.py``, ``advrender/hiz.py`` are reported as gaps by the seam).
 ARP_MIN_MEAN_ABS = 2.0
 ARP_MIN_SHIFT_RATIO = 0.01
+
+#: The two sizes of the ARP viewport-growth lane of :meth:`Capture.step_arp_pair`, and the
+#: ceiling it grades.  The pair above renders four frames at :data:`ARP_FRAME_SIZE` and never moves
+#: the renderer while the bypass is armed, which is why the shipped gate could report
+#: ``shots 66 ok / 0 failed / 0 blocked`` over a frame whose colour-writing stage still paints the
+#: PREVIOUS extent: the texels a bypass leaves outside the extent it last knew are never written, and
+#: an unwritten texel of the freshly allocated ``atree-color`` texture reads back as
+#: ``(0, 0, 0, 0)``.  Measured in this lane on this bake, tier D, the 296 node draw book, two
+#: sittings of this very check: growing 320x240 -> 640x480 with the bypass armed leaves 12 013 and
+#: 12 108 fully transparent texels in the first settled frame -- 3.91% and 3.94% of it, every one of
+#: them black, bbox [221,167,410,325], none of them inside the old extent -- and 12 171 and 12 075 in
+#: the frame after, so a second readback does not wash them out.  The armed frame at the un-grown
+#: size, and the same growth with the switch down, read ZERO on both sittings.  The same shape shows
+#: in the :file:`tools/gpu_frame_time.py` sweep at 640x360 -> 1280x720 (15 334 texels, 1.65%), and
+#: there it survives an orbit (15 225), a zoom (19 085), a pan (20 315), an ``arp`` shadow lever
+#: (20 306) and a full ARP re-arm (15 230); it clears only when the switch goes down (0) or the
+#: viewport shrinks again (0 at 900x520), and a scratch probe through ``attach_target`` counted the
+#: same 15 244 texels in the EXTERNAL target a window presents from, so the frame this lane grades is
+#: the frame a person sees.  The leftover band hugs the old extent's boundary through the canopy, so
+#: this ratio is what separates the arms: the same lane run 240x180 -> 480x360 measured 34 and 49
+#: texels there, which grades as noise.  Four readbacks at these two sizes cost 2.4 s of
+#: :data:`DEFAULT_BUDGET_S` on this machine, and the whole step 13 stays at 4.0 s of it.
+ARP_GROW_FROM = ARP_FRAME_SIZE
+ARP_GROW_TO = (640, 480)
+#: Share of a viewport-growth frame that may be fully transparent.  Not a percentage of a
+#: tolerated defect: every frame this bake measured that does not grow the viewport under an armed
+#: bypass, and every shipped ARP-off frame including both grown ones, reads exactly ZERO transparent
+#: texels, so this is the room given to a rounding rather than a defect allowed to stand.  The
+#: growth this is here to catch measures 3.9% of the frame, thirty nine times the ceiling.
+ARP_GROW_MAX_TRANSPARENT = 0.001
+
 #: The frame measure the pair reports, in the tool's own words.  ``lit`` counts pixels whose brightest
 #: channel clears 8 of 255, which is the same separation :func:`rgb_stats` draws with its ``red +
 #: green + blue > 24`` test, on every pixel instead of on a grid.
@@ -1543,6 +1574,48 @@ def frame_measure(path: str) -> dict:
             "max": [int(v) for v in array.max(axis=(0, 1))],
             "lit_fraction": round(float((brightest > 8).mean()), 5),
             "lit_pixels": int((brightest > 8).sum())}
+
+
+def transparent_texels(path: str) -> dict:
+    """``{size, pixels, transparent, share, bbox}`` counting one PNG's fully transparent texels.
+
+    :func:`read_rgb` drops the alpha channel on purpose -- a window grab is opaque, and it is the
+    format whose bytes the pixel archive compares -- so until now nothing in this file could see a
+    texel that no pass ever wrote.  The frames the ARP growth lane grades are not grabs: they are
+    PNGs the product wrote from its own readback, and their alpha is the renderer's, so "nothing
+    drew here" is a claim only the fourth channel can make.
+
+    A transparent texel is an ``alpha == 0`` sample; the ``black`` field says how many of those are
+    also ``(0, 0, 0)``, which is the signature of a texel the target was allocated with and never
+    painted, as opposed to one a stage deliberately cleared to a colour.  ``{"error": ...}`` for an
+    unreadable file, like :func:`frame_measure`, so a caller that would fail on a missing picture
+    has to say so rather than read a zero as a pass.
+    """
+    from PySide6.QtGui import QImage
+
+    image = QImage(path)
+    if image.isNull():
+        return {"error": "unreadable image: %s" % _fwd(path)}
+    image = image.convertToFormat(QImage.Format_RGBA8888)
+    width, height = int(image.width()), int(image.height())
+    stride = int(image.bytesPerLine())
+    try:
+        import numpy as np
+    except Exception:
+        return {"error": "numpy is not importable, so a frame's alpha cannot be measured"}
+    raw = np.frombuffer(bytes(image.constBits()), dtype=np.uint8)
+    rows = raw.reshape(height, stride)[:, :width * 4].reshape(height, width, 4)
+    alpha = rows[:, :, 3]
+    rgb = rows[:, :, :3].astype(np.int32)
+    holes = alpha == 0
+    black = holes & (rgb.max(axis=2) == 0)
+    ys, xs = np.nonzero(holes)
+    return {"size": [width, height], "pixels": int(width * height),
+            "transparent": int(holes.sum()),
+            "transparent_black": int(black.sum()),
+            "share": round(float(holes.mean()) if width and height else 1.0, 6),
+            "bbox": [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())]
+            if holes.any() else []}
 
 
 def _measure_line(measure: dict) -> str:
@@ -7531,10 +7604,15 @@ class Capture:
                           "camera": self.camera_state(),
                           "size": [int(size[0]), int(size[1])]}
 
-        def frame(tag: str) -> dict:
-            """One frame of the pair, measured off the file the product wrote."""
+        def frame(tag: str, shot_size=None) -> dict:
+            """One frame of the pair, measured off the file the product wrote.
+
+            ``shot_size`` overrides :data:`ARP_FRAME_SIZE` for the growth lane below; a call that
+            leaves it out asks for exactly the frame the pair has always asked for.
+            """
+            want = tuple(shot_size or size)
             path = os.path.join(self.out_dir, "arp_%s.png" % tag)
-            reply = self.controller.render(int(size[0]), int(size[1]), path)
+            reply = self.controller.render(int(want[0]), int(want[1]), path)
             return {"png": _fwd(path), "sha256": _sha256_file(path),
                     "bytes": int(os.path.getsize(path)) if os.path.isfile(path) else 0,
                     "size": [int(reply.get("width") or 0), int(reply.get("height") or 0)],
@@ -7682,6 +7760,94 @@ class Capture:
                    "%d archive files, changed by this lane %r (mode %s)"
                    % (len(block["archive_after"]), moved[:4],
                       "update-baseline" if self.args.update_baseline else "compare"))
+        # ---- the viewport-growth lane, ARP on and ARP off, through the same door ----
+        # Everything above renders one size and leaves the renderer there, so the base frame below
+        # costs a re-convergence and nothing else; the frame after it doubles both dimensions with
+        # the bypass armed, which is the moment a person dragging the 3D Viewport wider actually
+        # sits in, and it asks the one question an RGB comparison cannot: did the frame leave texels
+        # that no pass ever wrote?
+        grow = {"from": [int(size[0]), int(size[1])],
+                "base": list(ARP_GROW_FROM), "grow": list(ARP_GROW_TO),
+                "ceiling": ARP_GROW_MAX_TRANSPARENT, "frames": {}}
+        grow_started = time.monotonic()
+        up = None
+        try:
+            armed = self.controller.arp("enable", True)
+            grow["rearm"] = {"applied": bool(armed.get("applied")),
+                             "enabled": bool(armed.get("enabled"))}
+            base = frame("grow_base", ARP_GROW_FROM)
+            grow["frames"]["armed_base"] = transparent_texels(base["png"])
+            up = frame("grow_up", ARP_GROW_TO)
+            grow["frames"]["armed_grown"] = transparent_texels(up["png"])
+            again = frame("grow_up_again", ARP_GROW_TO)
+            grow["frames"]["armed_grown_again"] = transparent_texels(again["png"])
+            down = self.controller.arp("enable", False)
+            grow["switch_down"] = {"applied": bool(down.get("applied")),
+                                   "enabled": bool(down.get("enabled"))}
+            off_base = frame("grow_off_base", ARP_GROW_FROM)
+            grow["frames"]["shipped_base"] = transparent_texels(off_base["png"])
+            off_up = frame("grow_off_up", ARP_GROW_TO)
+            grow["frames"]["shipped_grown"] = transparent_texels(off_up["png"])
+            grow["left_enabled"] = bool(self.controller.arp_enabled())
+        except Exception as exc:
+            grow["error"] = "%s: %s" % (type(exc).__name__, _ascii(str(exc)))[:200]
+            grow["left_enabled"] = bool(self.controller.arp_enabled())
+        block["grow"] = grow
+
+        def grow_share(name):
+            """The transparent share of one growth frame; a frame the lane could not read is 1."""
+            row = grow["frames"].get(name) or {}
+            if not row or row.get("error"):
+                return 1.0
+            return float(row.get("share") or 0.0)
+
+        def grow_line(name):
+            """One growth frame as the line the detail quotes: count, share, and where."""
+            row = grow["frames"].get(name) or {}
+            if not row or row.get("error"):
+                return "%s unreadable(%s)" % (name, _ascii(str(row.get("error")
+                                                              or "no frame"))[:48])
+            return ("%s %d/%d transparent %.4f%% of %s black bbox %s"
+                    % (name, int(row.get("transparent") or 0), int(row.get("pixels") or 0),
+                       100.0 * float(row.get("share") or 0.0),
+                       int(row.get("transparent_black") or 0), row.get("bbox")))
+
+        armed_names = ("armed_base", "armed_grown", "armed_grown_again")
+        off_names = ("shipped_base", "shipped_grown")
+        grew_scene = bool(((up or {}).get("measure") or {}).get("lit_fraction"))
+        armed_clean = (all(not (grow["frames"].get(n) or {}).get("error") for n in armed_names)
+                       and all(grow_share(n) <= ARP_GROW_MAX_TRANSPARENT for n in armed_names)
+                       and grew_scene)
+        shipped_clean = (all(not (grow["frames"].get(n) or {}).get("error") for n in off_names)
+                         and all(grow_share(n) <= ARP_GROW_MAX_TRANSPARENT for n in off_names))
+        grow["ok"] = bool(armed_clean and shipped_clean and not grow.get("error"))
+        self.check("13 an ARP frame that grows the viewport leaves no transparent texels",
+                   armed_clean,
+                   "grew %dx%d -> %dx%d with the bypass armed; %s; %s; %s; ceiling %.3f%% of the "
+                   "frame; the grown frame still carries the scene (lit %.4f), so an empty picture "
+                   "cannot pass this by having no holes at all"
+                   % (ARP_GROW_FROM[0], ARP_GROW_FROM[1], ARP_GROW_TO[0], ARP_GROW_TO[1],
+                      grow_line("armed_base"), grow_line("armed_grown"),
+                      grow_line("armed_grown_again"), 100.0 * ARP_GROW_MAX_TRANSPARENT,
+                      float(((up or {}).get("measure") or {}).get("lit_fraction") or 0.0)),
+                   drift=True)
+        self.check("13 the shipped ARP-off frame that grows the viewport leaves no transparent "
+                   "texels",
+                   shipped_clean,
+                   "the same growth with the switch down: %s; %s; ceiling %.3f%% -- this is the "
+                   "control that keeps the claim above about the bypass rather than about resizing"
+                   % (grow_line("shipped_base"), grow_line("shipped_grown"),
+                      100.0 * ARP_GROW_MAX_TRANSPARENT),
+                   drift=True)
+        self.check("13 the arp growth lane left the session switch down as it found it",
+                   not grow.get("error") and not grow.get("left_enabled")
+                   and bool((grow.get("switch_down") or {}).get("applied")),
+                   "switch down applied %s, session reads enabled %s, %s"
+                   % ((grow.get("switch_down") or {}).get("applied"), grow.get("left_enabled"),
+                      grow.get("error") or "no error"))
+        print("arp grow %s  %.2f s  %s"
+              % ("PASS" if grow["ok"] else "FAIL", time.monotonic() - grow_started,
+                 "; ".join(grow_line(n) for n in sorted(grow["frames"]))[:220]))
         block["elapsed_s"] = round(time.monotonic() - started, 2)
         failed = [item["name"] for item in self.manifest["checks"]
                   if str(item["name"]).startswith("13 ") and not item["ok"]]

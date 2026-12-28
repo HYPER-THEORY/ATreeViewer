@@ -421,6 +421,19 @@ MIN_COVERAGE_FRACTION = 0.001
 #: clock looks, and it says so rather than passing.
 MAX_BLACK_FRACTION = 0.95
 
+#: Share of the readback that may sit at alpha 0 -- a texel no pass ever wrote.  Darkness cannot see
+#: this failure and this lane cannot see darkness, which is why both are graded: an unwritten texel
+#: and a painted black one read the same to :data:`MAX_BLACK_FRACTION`.  Measured on this bake, tier
+#: D, the 296 node draw book, in the sweep this tool prints: an ARP-on cell whose frame GREW from
+#: 640x360 to 1280x720 keeps 15 212 alpha-0 texels in its first settled frame and 15 334 in the next,
+#: 1.65% and 1.66% of the picture, none of them inside the extent the renderer had before the resize.
+#: Ordinary use does not clear them either: an orbit left 15 225, a zoom 19 085, a pan 20 315, an
+#: ``arp`` shadow lever 20 306 and a full ARP re-arm 15 230, while the un-grown 640x360 cell of the
+#: same sweep, the same two sizes with the switch down, and every cell that never grew, read 0.  So
+#: the ceiling is not a defect allowed to stand but the room left to a rounding, and the failure it
+#: names is a frame of the old viewport pasted into a picture of the new one.
+MAX_TRANSPARENT_FRACTION = 0.001
+
 
 class ProbeError(RuntimeError):
     """A single line reason why nothing could be measured."""
@@ -1610,6 +1623,16 @@ def picture_evidence(controller: Any, renderer: Any, width: int, height: int,
     which the background model scores as coverage 1.0000 -- every pixel differs from the gradient,
     including the sky that is not there. A near black readback is therefore reported as a defect,
     because a picture that cannot be seen cannot confirm that the frame drew anything.
+
+    ``transparent_fraction`` is the third guard and it asks the question the other two cannot: did the
+    frame leave texels whose alpha nobody wrote.  A viewport growth is where that shows, because
+    :meth:`ViewerRenderer.resize` reallocates the internal colour target and a bypass still holding
+    the previous extent paints only part of the new one.  Measured on this bake: the grown 1280x720
+    cell carries 15 334 alpha-0 texels where the shipped path carries none, and the two cells of
+    that sweep print the SAME coverage (0.0266) with 0.0% against 1.7% black while the darkness
+    ceiling sits at 95% -- neither of the two existing columns can see this defect, and this lane is
+    the only one of the three that does.  A readback with no alpha channel reports the pair as
+    ``null`` and the table prints ``?``, which is an unmeasured guard rather than a clean one.
     """
     try:
         if pixels is None:
@@ -1619,6 +1642,13 @@ def picture_evidence(controller: Any, renderer: Any, width: int, height: int,
         rgb = np.asarray(pixels)[:, :, :3].astype(np.int32)
         packed = (rgb[:, :, 0] * 1024 + rgb[:, :, 1]) * 1024 + rgb[:, :, 2]
         black_fraction = float((rgb.max(axis=2) < 8).mean())
+        src = np.asarray(pixels)
+        transparent_fraction = None
+        transparent_pixels = None
+        if src.ndim == 3 and src.shape[2] > 3:
+            holes = src[:, :, 3] == 0
+            transparent_pixels = int(np.count_nonzero(holes))
+            transparent_fraction = round(float(holes.mean()), 5)
         return {
             "width": int(pixels.shape[1]),
             "height": int(pixels.shape[0]),
@@ -1627,6 +1657,8 @@ def picture_evidence(controller: Any, renderer: Any, width: int, height: int,
             "distinct_rgb_levels": int(len(np.unique(packed))),
             "mean_rgb": [round(float(rgb[:, :, c].mean()), 1) for c in range(3)],
             "black_fraction": round(black_fraction, 5),
+            "transparent_fraction": transparent_fraction,
+            "transparent_pixels": transparent_pixels,
             "all_one_colour": bool(len(np.unique(packed)) <= 1),
             "camera": [[round(float(v), 6) for v in np.asarray(view).reshape(-1)],
                        [round(float(v), 6) for v in np.asarray(proj).reshape(-1)]],
@@ -1953,6 +1985,13 @@ def cell_defects(record: Dict[str, Any], timing: Dict[str, Any]) -> List[str]:
                        % float(picture.get("coverage") or 0.0))
     elif picture.get("all_one_colour"):
         defects.append("the frame is one flat colour")
+    elif float(picture.get("transparent_fraction") or 0.0) >= MAX_TRANSPARENT_FRACTION:
+        defects.append("the readback leaves %d texels (%.2f%% of the frame) at alpha 0, so no pass "
+                       "of this frame ever painted there: the picture is the previous extent pasted "
+                       "into a target of the current one, and the millisecond column below is a "
+                       "measurement of that frame rather than of the scene this cell names"
+                       % (int(picture.get("transparent_pixels") or 0),
+                          100.0 * float(picture.get("transparent_fraction"))))
     asked = (settings.get("channel") or {}).get("requested")
     if asked:
         drawn_as = (timing.get("channel_drawn") or {}).get("drawn_as")
@@ -2297,7 +2336,7 @@ def harness_save(pixels: np.ndarray, path: str) -> str:
 
 TABLE_HEADERS = ("arm", "arp", "backend", "gran", "node set", "drawn", "unnamed", "rows",
                  "tris", "voxels", "size", "tex", "gpu ms", "p95", "min", "max", "wall ms",
-                 "cpu ms", "cov", "black", "set", "frame used", "valid", "under 5ms")
+                 "cpu ms", "cov", "black", "alpha", "set", "frame used", "valid", "under 5ms")
 
 
 def _size_cell(timing: Dict[str, Any]) -> str:
@@ -2403,6 +2442,18 @@ def _black_cell(timing: Dict[str, Any]) -> str:
     return "%.1f%%" % (100.0 * float(picture["black_fraction"]))
 
 
+def _alpha_cell(timing: Dict[str, Any]) -> str:
+    """The unwritten-texel half of the picture guard, printed per cell beside the dark half.
+
+    ``?`` here means the readback carried no alpha channel, so :data:`MAX_TRANSPARENT_FRACTION`
+    could not run on this cell; it is not a clean reading and the legend under the table says so.
+    """
+    picture = timing.get("picture") or {}
+    if picture.get("transparent_fraction") is None:
+        return "?"
+    return "%.2f%%" % (100.0 * float(picture["transparent_fraction"]))
+
+
 def format_table(records: Sequence[Dict[str, Any]], ceiling: float) -> str:
     lines = ["what each column is: drawn = nodes the frame held, unnamed = nodes the arm could "
              "not name, rows = distinct representation records in the draw table,",
@@ -2420,6 +2471,10 @@ def format_table(records: Sequence[Dict[str, Any]], ceiling: float) -> str:
              "that this instrument cannot photograph" % int(100 * MAX_BLACK_FRACTION),
              "the frame rather than passing on the coverage a black clear fakes, so it reads "
              "'invalid' and never a pass,",
+             "alpha = share of the readback sitting at alpha 0, i.e. texels no pass wrote; at or above "
+             "%.1f%% the cell is a defect, because a frame that left part of itself unpainted is a "
+             "picture of the previous viewport rather than of this size, and '?' means the readback "
+             "carried no alpha channel so this one guard could not run" % (100 * MAX_TRANSPARENT_FRACTION),
              "set = every setting verb accepted and reached a renderer; valid = no defect is "
              "listed under this table,",
              "gpu ms = GPU span of the frame command buffer (host encode, submit, readback and "
@@ -2452,7 +2507,7 @@ def format_table(records: Sequence[Dict[str, Any]], ceiling: float) -> str:
                      _ms_cell(timing, "gpu_ms_min"), _ms_cell(timing, "gpu_ms_max"),
                      _ms_cell(timing, "wall_ms_per_frame", "%.1f"),
                      _ms_cell(timing, "cpu_render_ms_median", "%.1f"), _coverage_cell(timing),
-                     _black_cell(timing),
+                     _black_cell(timing), _alpha_cell(timing),
                      _setting_cell(rec), _used_label(rec, timing),
                      "ok" if not defects else "NO(%d)" % len(defects), ok)
             body.append(cells)
