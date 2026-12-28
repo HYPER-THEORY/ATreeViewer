@@ -896,7 +896,7 @@ tier D 樱桃在 700x700 上动 17.6% 的纹素，只把剪切归零仍剩 4.9%�
 `color` 要三个 0..1 的分量，`direction` 要三个非全零的有限数（归一化发生在打包那一步），
 布尔认 `true/1/on/yes` 与 `false/0/off/no`。九个布尔里 7 个默认为真，其中 5 个是 `*.enable`
 （`shadow`、`contact`、`gtao`、`dfao`、`taa`），默认关着的两个是 `enable` 与 `ground.enable`。
-`arp reset` 回到这一列的默认，`arp reset all`（`*` 同义）回到整张表。
+`arp reset <键>` 回到这一列的默认，空着的 `arp reset`、`all`、`*` 回到整张表；把 `enable` 那列复位会把会话开关一起放掉。
 
 | 键 | 类型 | 默认 | 取值 |
 | --- | --- | --- | --- |
