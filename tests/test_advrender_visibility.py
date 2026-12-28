@@ -32,9 +32,12 @@ though it could. The stand-ins and what each one leaves out:
   nothing more: a chain the real loader would reject can still pass here.
 * dev4's ``shaders/arp_lib_shadow.wgsl`` -- stood in by ``SHADOW_LIB_STAND_IN``, which is
   the one function ``arp_shade.wgsl`` names, with the signature pinned in that file's
-  header comment. The stand-in implements a hard depth compare and nothing else; it exists
-  so the shading pass links and so the signature mismatch shows up here rather than at a
-  merge.
+  header comment. That library has landed since, with the signature this stand-in already
+  copied, and ``tests/test_advrender_shadowlib.py`` is the file that pins the real one;
+  the stand-in stays only so that no case here has to read dev4's text to link. It
+  implements a hard depth compare and nothing else, so a shadow number asserted here is a
+  simple one: dev4's real function adds a normal offset, a window bias and a moments read on
+  top of the compare, and none of those belong in an expectation this file computes.
 
 The scene is analytically computable on purpose: one axis aligned grid of quads in the XY
 plane at z = 0, a camera that is a pure translation, so the ray through a texel reaches the
