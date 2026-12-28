@@ -443,6 +443,52 @@ class TestTaaHistoryFrame(unittest.TestCase):
                         "0.0 weight moves at %.4f, so no history is being averaged"
                         % (float(np.mean(blended)), float(np.mean(raw))))
 
+    def test_the_history_weight_quiets_the_frame_at_a_still_sample(self):
+        """The same ratio at the same factor, with the shear out of the measurement.
+
+        ``test_a_weight_that_blends_quiets_the_frame`` is a ratio of two numbers and only
+        the denominator belongs to the temporal pass, which is why it reads 0.795 here and
+        read 0.479 before the distance-weighted DFAO taps landed. On that merge the numerator
+        did not move at all -- 0.0347 of the texels per frame before it, 0.0346 after -- while
+        the denominator fell from 0.0725 to 0.0459 because the ambient share stopped dimming
+        the sun as hard as the sky. A calmer scene therefore reads as a blend that failed.
+        This case measures the blend with the part the blend is not answerable for removed.
+
+        What the sheared arm is answering for is ``taa.clamp``, not the lane and not the
+        countdown. ``_accum`` reads 32 at the first sample of an arm and 45 at the last, so
+        the schedule is saturated before the first measured pair, and stretching the arm to
+        forty samples moves the ratio from 0.760 to 0.765 -- there is no convergence left
+        off-screen. ``taa.jitter`` is a RADIUS, so its shipped 1.0 translates the image by up
+        to a texel between adjacent frames, and the 3x3 box a history sample has to survive is
+        scaled to 35 percent of a range that is itself three texels wide: a sample a whole
+        texel off lands outside it and the pass pulls the current colour back. Three
+        reprojections of the same frame agree because of it -- the unjittered lane 0.0346, the
+        previous frame's jittered product 0.0343, the current frame's own matrix so the read
+        lands on the same texel 0.0403 -- while ``taa.clamp`` 1.0, the plain box, reaches
+        0.0241 and its 0.05 floor 0.0414. A matrix worth 17 percent and a guard worth 72: the
+        sheared arm measures the disocclusion guard. Widening that guard or narrowing the
+        jitter are the owner's calls against the shipped picture, not a test's, so this case
+        leaves every default alone except the shear, where the guard has nothing to reject and
+        the weight schedule is the only variable left.
+
+        Measured at ``taa.jitter`` 0.0: 0.0025 of the texels move per frame at the 0.98 weight
+        against 0.0334 at 0.0 -- a ratio of 0.076, ten times the quieting the sheared arm
+        reaches, and stable across the merge that broke it (0.050 at 7192dcf against 0.057
+        here, matched arms). Forcing the blend weight to zero, clearing the history on every
+        frame, binding the caller's camera block instead of the stage's copy, and handing the
+        lane the reversed ``view * proj`` product each leave the 0.98 arm at exactly the 0.0
+        arm's number, so this is a witness for the lane and the schedule and not for the clamp.
+        """
+        raw = self.pair_changes(self.arm("jitter0history0", **{
+            "taa.history": 0.0, "taa.jitter": 0.0}))[2:]
+        blended = self.pair_changes(self.arm("jitter0history098", **{
+            "taa.history": 0.98, "taa.jitter": 0.0}))[2:]
+        self.assertLess(np.mean(blended), 0.75 * np.mean(raw),
+                        "with no shear to widen the neighbourhood box a 0.98 history weight "
+                        "still leaves %.4f of the texels moving where a 0.0 weight moves "
+                        "%.4f, so the accumulation is not reaching the frame"
+                        % (float(np.mean(blended)), float(np.mean(raw))))
+
     def test_the_accumulated_frame_sits_closer_to_its_own_average(self):
         """Convergence, measured as where the frame is rather than what the counter says.
 
