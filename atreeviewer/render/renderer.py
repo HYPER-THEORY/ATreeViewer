@@ -3844,8 +3844,11 @@ class ViewerRenderer:
         often it was skipped and the one ASCII line saying why, plus the CPU milliseconds of
         each. ``stage_stats`` and ``stats`` are the narrower names, kept as fallbacks so an
         owner that reports only per stage still reaches ``stats()``. Every timing in here is a
-        CPU side number: this repository has no timestamp query wrapper, so a "pass time" is
-        the wall clock around the encode call and says so.
+        CPU side number: each lane is clocked with ``perf_counter`` around its own encode call,
+        which is what the ``cpu_ms`` key says, so a "pass time" bounds the GPU span rather
+        than being it. ``render/gpu_time.py`` does put a device counter on an ARP frame -- the
+        ARP path arms a ``CompletionSentinel`` on the encoder -- but that is one span for the
+        whole submission, not one per lane, so this table cannot read it.
         """
         for name in ("arp_stats", "stage_stats", "stats"):
             door = getattr(self._arp, name, None)
