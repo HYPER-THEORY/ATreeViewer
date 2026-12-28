@@ -63,6 +63,25 @@ CONTROL_HEIGHT = 24
 #: so the three rows agree by construction instead of by a measured correction factor.
 CONTROL_TEXT_COLUMN = 5
 
+#: The one line the frame-time row is allowed to spell, and the reason it is a constant.
+#: ``RENDER`` names the wall clock of the call that produced the picture: encode plus
+#: ``queue.submit``, no wait for the device.  It is *not* a GPU number, and the row keeps that
+#: width on purpose -- the card is exactly as wide as this line (measured on this tree: a
+#: 1280x720 host gives the readout 196 px of a 208 px card at Consolas 9, about 12 px per
+#: character, while the widest control combo needs less), so a longer string here widens the
+#: card and slides every row below it left.  The pixel baseline masks this row's pixels and
+#: compares the controls, so the row may say more but may not grow.
+#: The honest device-side number therefore goes to the tooltip and to
+#: :meth:`status_text`, and a person who wants it on screen gets it from
+#: ``ViewportTab.snapshot()["gpu_wait_ms"]``.
+FRAME_TEXT_FORMAT = "RENDER {0:7.2f} ms"
+
+#: The tooltip the frame-time row carries.  ``{0}`` is the row's own text, ``{1}`` the GPU
+#: completion wait spelled out, or :data:`GPU_NOTE_UNMEASURED` for a frame nobody blocked on.
+GPU_NOTE_FORMAT = ("{0}  -  the wall clock of the render call (encode and submit), not device "
+                   "time.  GPU completion wait {1}.")
+GPU_NOTE_UNMEASURED = "not measured for this frame"
+
 #: How far left of the card the frame-time row's exclusion band reaches, in
 #: :meth:`StatusOverlay.readout_geometry`.  The card hangs off the host's right edge at
 #: :data:`MARGIN`, so its right edge never moves while its left edge travels with the width of
@@ -81,6 +100,10 @@ class StatusOverlay(QWidget):
         super().__init__(parent if parent is not None else host)
         self._host: Optional[QWidget] = host if host is not None else parent
         self._frame_ms = 0.0
+        #: The last frame's GPU completion wait, or ``None`` when no frame waited.  Kept
+        #: separate from :attr:`_frame_ms` because the two numbers measure different clocks and
+        #: only one of them is the device.
+        self._gpu_wait_ms: Optional[float] = None
         # The channel the HUD shows before a controller says otherwise.  Kept in step
         # with dev2's DEFAULT_CHANNEL by tests/test_render_channels.py: the vertex
         # Normal is the one channel every representation carries, so the first frame
@@ -153,12 +176,46 @@ class StatusOverlay(QWidget):
 
     # ------------------------------------------------------------------- state
     def set_frame_ms(self, value: float) -> None:
+        """Print the frame call's own wall clock -- the CPU side, not the device.
+
+        The number is what :meth:`atreeviewer.render.renderer.ViewerRenderer.render`
+        measures: building the encoder and handing it to the queue.  The queue is never
+        waited on here, so a frame whose device work outlives its submission shows a small
+        number and a large :meth:`set_gpu_wait_ms` next to it.
+        """
         self._frame_ms = float(value)
-        self.time_label.setText("RENDER {0:7.2f} ms".format(self._frame_ms))
+        self.time_label.setText(FRAME_TEXT_FORMAT.format(self._frame_ms))
+        self._sync_gpu_note()
         self._refit()
 
     def frame_ms(self) -> float:
         return self._frame_ms
+
+    def set_gpu_wait_ms(self, value: Optional[float]) -> None:
+        """Record the frame's GPU completion wait, in milliseconds (``None`` = unmeasured).
+
+        This is the only device-side reading the card carries: the wall clock from the
+        instant before ``queue.submit`` until the submitted work was known to be finished,
+        which the render layer gets by making the frame's own encoder end in a buffer copy
+        it then maps (``atreeviewer/render/gpu_time.py``).  ``None`` stays ``None`` -- an
+        unwaited frame is reported as unmeasured, never as a zero (contract 9.5).
+
+        Nothing here touches the painted line: :data:`FRAME_TEXT_FORMAT` fixes the row's
+        width, and the wait is written into the tooltip and :meth:`status_text` instead.
+        """
+        self._gpu_wait_ms = None if value is None else float(value)
+        self._sync_gpu_note()
+
+    def gpu_wait_ms(self) -> Optional[float]:
+        return self._gpu_wait_ms
+
+    def _sync_gpu_note(self) -> None:
+        """Rewrite the readout's tooltip from the two clocks it knows."""
+        wait = self._gpu_wait_ms
+        text = (GPU_NOTE_UNMEASURED if wait is None
+                else "{0:.2f} ms".format(wait))
+        self.time_label.setToolTip(GPU_NOTE_FORMAT.format(
+            self.time_label.text().strip(), text))
 
     def set_channel(self, name: str) -> None:
         self._channel = str(name)
@@ -191,19 +248,30 @@ class StatusOverlay(QWidget):
         HUD tests still want a single string that names the active channel and
         the pump state, so this synthesises what the old three labels used to
         spell.  Same shape as the pre-cleanup line: ``RENDER ... ms|CHANNEL xxx|IDLE[ n]``.
+
+        One more segment comes after those when a GPU completion wait exists:
+        ``GPU 43.21 ms``.  The row on screen cannot carry it -- see
+        :data:`FRAME_TEXT_FORMAT` for the width argument and the pixel baseline for the
+        layout one -- so this line is where a reader of a log or a screenshot of the CLI
+        output sees that the device took far longer than the render call did.  An
+        unmeasured frame prints nothing here rather than a zero.
         """
         state = "IDLE" if self._idle else "ACTIVE"
         if self._items:
             state = "%s %d" % (state, self._items)
-        return "%s|CHANNEL %s|%s" % (
+        line = "%s|CHANNEL %s|%s" % (
             self.time_label.text().strip(),
             _clip(self._channel, CHANNEL_TEXT_WIDTH),
             state,
         )
+        if self._gpu_wait_ms is not None:
+            line += "|GPU {0:.2f} ms".format(self._gpu_wait_ms)
+        return line
 
     def values(self) -> Dict[str, Any]:
         return {
             "frame_ms": self._frame_ms,
+            "gpu_wait_ms": self._gpu_wait_ms,
             "channel": self._channel,
             "idle": self._idle,
             "items": self._items,
