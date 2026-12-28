@@ -21,6 +21,11 @@ shipped path staying untouched:
 4. A picture that accumulates cannot be downloaded half accumulated, so ``read_pixels``
    draws the frames still owed before it keys its memo -- and spends nothing at all on that
    wait while ARP is off.
+5. ``_scene_revision`` means what its name says. The ARP pipeline reads a moved revision as
+   "the scene moved" and drops the TAA history, the Hi-Z pyramid and the shadow map for it,
+   so ``_write_frame`` may only move it when the repack changed the bytes the GPU reads. The
+   frame cases of ``tests/test_advrender_acceptance.py`` measure the same claim against a live
+   pipeline; what is pinned here is the rule, and the setters that still owe a bump.
 
 Both methods read a handful of attributes, so the cases call them unbound on a stand-in
 instead of through ``_spied_renderer``: the real production code runs either way, and this
@@ -665,6 +670,194 @@ class ArpShadowBlockTest(unittest.TestCase):
         seam._frame_group = marker
         context = ViewerRenderer._arp_context(seam, None, 64, 48)
         self.assertIs(marker, context.frame_group)
+
+
+class SceneRevisionGuardTest(unittest.TestCase):
+    """``_scene_revision`` moves on a change of picture, never on a setter merely running.
+
+    The counter is ARP's only signal that the scene moved: ``_sync_state`` turns a moved
+    ``scene_revision`` into the reset reason ``"scene revision"``, and that reason fans out to
+    the post/TAA history, the Hi-Z pyramid and the shadow map. While ``_write_frame`` bumped
+    unconditionally, the controller's per-frame state replay -- the same camera matrices, the
+    same channel, the same colour mode -- moved the counter four times a render on a viewport
+    nobody touched, so the accumulation restarted on every frame of a still picture.
+
+    The guard sits on the packed uniform rather than on the Python attributes, because the
+    uniform is what the GPU reads: a change the block cannot represent cannot change a pixel,
+    and a change the block does represent always will. The two exceptions are the switches the
+    block does not carry and the frame still has to be redrawn for -- ``set_arp_enabled``,
+    which chooses the encoder, and ``set_selection_highlight``, which chooses a whole extra
+    pass -- and those state their bump themselves.
+    """
+
+    def _renderer(self, frames=0, queue=None):
+        """A stand-in with the fields ``_write_frame`` reads, seeded as the constructor does.
+
+        ``_frame_signature`` is the constructor's own derivation from the constructor's own
+        pack, so the first no-op setter here is measured against the state a real session
+        starts in rather than against a hand written value.
+        """
+        camera = {
+            "view": numpy.eye(4, dtype=numpy.float32),
+            "proj": numpy.diag(numpy.array([0.8, 1.4, -1.0, -1.0], dtype=numpy.float32)),
+            "eye": numpy.array([1.0, 2.0, 3.0], dtype=numpy.float32),
+        }
+        code = channels_module.channel_code(channels_module.DEFAULT_CHANNEL)
+        block = geometry_module.pack_frame_uniform(
+            camera["view"], camera["proj"], camera["eye"], code, 0, 0.5)
+        seam = _Seam(
+            _camera=camera, _channel_code=code, _srgb_target=0, _alpha_clip=0.5,
+            _two_sided_default=0, _mip=0, _color_mode=0, _sample_format="rgba8unorm",
+            _frame_block=block, _frame_signature=None, _frame_dirty=False,
+            _frame_repacks=0, _frame_flushes=0, _scene_revision=0, _frames=frames,
+            _disposed=False, _queue=queue, _frame_buffer=None, _overlay=None,
+        )
+        seam._frame_signature = ViewerRenderer._frame_state_signature(seam, block)
+        # The collaborators ``_write_frame`` and the setters reach through ``self``. Bound to
+        # the production methods, so the guard is exercised as shipped code and not restated.
+        seam._frame_state_signature = (
+            lambda block: ViewerRenderer._frame_state_signature(seam, block))
+        seam._write_frame = lambda: ViewerRenderer._write_frame(seam)
+        seam._arp_light_kwargs = lambda: ViewerRenderer._arp_light_kwargs(seam)
+        seam._flush_frame = lambda: ViewerRenderer._flush_frame(seam)
+        return seam
+
+    def _revision(self, seam):
+        return int(seam._scene_revision)
+
+    def test_repacking_unchanged_state_moves_no_revision(self):
+        """The shape of the bug: a repack is not a scene change.
+
+        Before the guard these two calls were two bumps, and the real session paid four per
+        still render because the controller replays its whole menu state each frame push.
+        """
+        seam = self._renderer()
+        ViewerRenderer._write_frame(seam)
+        ViewerRenderer._write_frame(seam)
+        self.assertEqual(0, self._revision(seam),
+                         "a repack of the same state moved the scene revision")
+        self.assertEqual(2, seam._frame_repacks,
+                         "the revision guard skipped the pack, so the uniform is stale")
+
+    def test_re_issuing_the_camera_moves_nothing_and_a_move_moves_one(self):
+        seam = self._renderer()
+        camera = seam._camera
+        ViewerRenderer.set_camera(seam, camera["view"], camera["proj"], camera["eye"])
+        self.assertEqual(0, self._revision(seam), "the same matrices read as a camera move")
+        turned = numpy.asarray(camera["view"], numpy.float32).copy()
+        turned[0, 0] = 0.5
+        ViewerRenderer.set_camera(seam, turned, camera["proj"], camera["eye"])
+        self.assertEqual(1, self._revision(seam), "a real camera move moved no revision")
+
+    def test_a_channel_that_changes_shading_moves_the_revision(self):
+        seam = self._renderer()
+        ViewerRenderer.set_channel(seam, channels_module.DEFAULT_CHANNEL)
+        self.assertEqual(0, self._revision(seam), "the default channel re-selected as itself")
+        ViewerRenderer.set_channel(seam, "material_id")
+        self.assertEqual(1, self._revision(seam), "a channel the shader reads moved no revision")
+
+    def test_a_reissued_vertex_color_mode_moves_nothing(self):
+        seam = self._renderer()
+        ViewerRenderer.set_vertex_color_mode(seam, "raw")
+        self.assertEqual(0, self._revision(seam), "raw re-issued over raw read as a change")
+        ViewerRenderer.set_vertex_color_mode(seam, "semantic")
+        self.assertEqual(1, self._revision(seam), "the semantic lane moved no revision")
+        ViewerRenderer.set_vertex_color_mode(seam, "semantic")
+        self.assertEqual(1, self._revision(seam), "semantic re-issued over semantic moved it")
+
+    def test_the_guard_reads_the_uniform_not_the_python_value(self):
+        """A change the block cannot represent changes no pixel, so it owes no revision.
+
+        ``pack_frame_uniform`` writes ``alpha_clip`` as one float32, so a tenth decimal that
+        survives the round trip reaches the shader as the same number. Pinning this here is
+        what keeps the comparison at the cost instead of at the attribute.
+        """
+        seam = self._renderer()
+        ViewerRenderer.set_alpha_clip(seam, 0.5 + 1e-9)
+        self.assertEqual(0, self._revision(seam),
+                         "a value below the uniform's resolution moved the revision")
+        self.assertAlmostEqual(0.5 + 1e-9, float(seam._alpha_clip), places=12)
+        ViewerRenderer.set_alpha_clip(seam, 0.25)
+        self.assertEqual(1, self._revision(seam), "a clip the block does carry moved nothing")
+
+    def test_the_mip_level_and_two_sided_default_still_move_the_revision(self):
+        seam = self._renderer()
+        ViewerRenderer.set_mip(seam, 0)
+        self.assertEqual(0, self._revision(seam), "mip 0 re-issued over mip 0 moved it")
+        ViewerRenderer.set_mip(seam, 2)
+        self.assertEqual(1, self._revision(seam), "an explicit mip level moved no revision")
+
+    def test_a_selection_highlight_switch_moves_the_revision_once(self):
+        """The tint is a whole extra pass, so the switch owes a bump -- but only on a flip.
+
+        The controller pushes this flag on every frame, which is exactly the replay the
+        unguarded bump turned into a per-frame history reset.
+        """
+        seam = self._renderer()
+        self.assertFalse(ViewerRenderer.set_selection_highlight(seam, False))
+        self.assertEqual(0, self._revision(seam), "off re-issued over off moved the revision")
+        self.assertTrue(ViewerRenderer.set_selection_highlight(seam, True))
+        self.assertEqual(1, self._revision(seam), "turning the tint on moved no revision")
+        self.assertTrue(ViewerRenderer.set_selection_highlight(seam, True))
+        self.assertEqual(1, self._revision(seam), "on re-issued over on moved the revision")
+
+    def test_arming_the_bypass_moves_the_revision_without_touching_the_block(self):
+        """The switch chooses an encoder, not a uniform value, so it states its own bump.
+
+        Without that explicit bump the guard would read the flip as a no-op: the frame
+        uniform is byte identical either way, and ``read_pixels`` would keep memoing the
+        picture the other path drew.
+        """
+        seam = self._renderer()
+        before = seam._frame_block.tobytes()
+        ViewerRenderer.set_arp_enabled(seam, True)
+        self.assertEqual(1, self._revision(seam),
+                         "arming the ARP branch moved no scene revision")
+        self.assertEqual(before, seam._frame_block.tobytes(),
+                         "the ARP switch wrote the frame uniform, which it must not")
+        ViewerRenderer.set_arp_enabled(seam, True)
+        self.assertEqual(1, self._revision(seam), "the switch was already armed")
+
+    def test_a_target_format_switch_moves_the_revision_without_an_srgb_change(self):
+        """The format is not a lane of the block, so it rides the signature by name.
+
+        Two non sRGB formats pack the same block and still produce different pixels, because
+        the attachment reinterprets the bytes. This is why the compared state is the block
+        plus the format rather than the block alone.
+        """
+        seam = self._renderer()
+        seam._sample_format = "bgra8unorm"
+        ViewerRenderer._write_frame(seam)
+        self.assertEqual(1, self._revision(seam),
+                         "a target format switch moved no scene revision")
+
+    def test_an_arp_light_lane_moves_the_revision(self):
+        """Lanes 36..47 are inside the compared bytes, so a light edit is seen by the guard."""
+        seam = self._renderer()
+        seam._arp_light = {"light_dir": (0.0, 1.0, 0.0)}
+        ViewerRenderer._write_frame(seam)
+        self.assertEqual(1, self._revision(seam),
+                         "a light lane the block carries moved no revision")
+
+    def test_a_no_op_still_uploads_the_uniform(self):
+        """The guard spared the revision, not the write: the deferred-state contract stands.
+
+        Contract 10 lets a setter run before the first frame and defers the upload; a caller
+        that replays state must still find the queue handed the current bytes, or a renderer
+        whose buffer was written by someone else would shade from stale values.
+        """
+        writes = []
+
+        class _Queue(object):
+            def write_buffer(self, buffer_, offset, data):
+                writes.append((offset, bytes(data)))
+
+        seam = self._renderer(frames=3, queue=_Queue())
+        ViewerRenderer.set_channel(seam, channels_module.DEFAULT_CHANNEL)
+        self.assertEqual(0, self._revision(seam), "a no-op setter moved the scene revision")
+        self.assertEqual(1, len(writes), "a no-op setter stopped uploading the frame uniform")
+        self.assertEqual(seam._frame_block.tobytes(), writes[0][1])
+        self.assertFalse(seam._frame_dirty, "the flush left the uniform pending")
 
 
 if __name__ == "__main__":

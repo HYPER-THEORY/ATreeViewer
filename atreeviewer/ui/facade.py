@@ -648,16 +648,19 @@ def frame_ms(result: Any, default: float = -1.0) -> float:
     """CPU wall clock milliseconds out of any documented frame reply.
 
     ``ViewerRenderer.render()`` and the controller answer with a dict, an injected
-    test renderer returns the number itself.  Key order is ``cpu_ms`` before ``ms``
-    before ``gpu_ms``: only the first two are a CPU submission cost, and reading a
-    GPU number as a frame time would report a sub millisecond submit instead of the
-    cost the user sees.  Absent and ``None`` keys are skipped, because the merged
-    controller writes ``cpu_ms: None`` for a backend that does not measure it.
+    test renderer returns the number itself.  Key order is ``cpu_ms`` before
+    ``ms``: both are a CPU cost the app paid while producing the frame, and
+    :func:`frame_gpu_wait_ms` is the door for the device side number.  The
+    sequence deliberately reads no GPU key -- a sub millisecond GPU wait is not
+    the frame cost the user sees, and the key that used to sit at the end of this
+    chain (``gpu_ms``) was a CPU number wearing that label.  Absent and ``None``
+    keys are skipped, because the merged controller writes ``cpu_ms: None`` for a
+    backend that does not measure it.
     """
     if result is None:
         return default
     if isinstance(result, dict):
-        for name in ("cpu_ms", "ms", "gpu_ms"):
+        for name in ("cpu_ms", "ms"):
             value = result.get(name)
             if value is None:
                 continue
@@ -667,6 +670,37 @@ def frame_ms(result: Any, default: float = -1.0) -> float:
                 continue
         return default
     return _as_float(result, default)
+
+
+#: The reply keys that carry a GPU completion measurement, in preference order.
+GPU_WAIT_KEYS = ("gpu_wait_ms", "last_gpu_wait_ms")
+
+
+def frame_gpu_wait_ms(result: Any) -> Optional[float]:
+    """The frame's GPU completion milliseconds, or ``None`` when nothing waited.
+
+    Reads :data:`GPU_WAIT_KEYS` off a frame reply, then the renderer-facing
+    ``last_gpu_wait_ms`` a caller may have handed in directly.  ``None`` is the
+    honest answer for a frame nobody blocked on -- contract 9.5 keeps "the GPU was
+    instant" apart from "nobody looked", and a HUD that printed ``0.00`` for the
+    second one would be re-running the mistake that made ``gpu_ms`` a lie.
+    """
+    if isinstance(result, dict):
+        for name in GPU_WAIT_KEYS:
+            value = result.get(name)
+            if value is None:
+                continue
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                continue
+        return None
+    if result is None:
+        return None
+    try:
+        return float(result)
+    except (TypeError, ValueError):
+        return None
 
 
 def frame_pixels(result: Any) -> Dict[str, Any]:
@@ -4149,6 +4183,31 @@ class ControllerBridge(object):
             if value is None:
                 value = stats.get("last_render_ms")
         return _as_float(value, 0.0)
+
+    def last_gpu_wait_ms(self) -> Optional[float]:
+        """Device milliseconds of the last frame, or ``None`` when nothing waited.
+
+        The device-side sibling of :meth:`last_frame_ms`, and it deliberately does not copy
+        that method's shape: ``last_frame_ms`` floors at ``0.0`` because a window that never
+        painted did no CPU work, while ``0.0`` here would be the claim that a submitted frame
+        retired instantly.  A frame nobody blocked on has no GPU number at all (contract 9.5),
+        so ``None`` is what this returns -- including for a session whose renderer refused the
+        completion probe, which records its own reason in ``stats``.
+
+        Two reads, first answer wins: a source that times its own completion (the renderer's
+        documented ``last_gpu_wait_ms``), then the key the same source merged into its status
+        report -- the controller puts it in ``stats()["metrics"]``, next to the two CPU lanes.
+        """
+        value = self._call_safe(("last_gpu_wait_ms",))
+        if isinstance(value, (int, float)):
+            return float(value)
+        stats = self.stats()
+        if not isinstance(stats, dict):
+            return None
+        for block in (stats, stats.get("metrics"), stats.get("renderer")):
+            if isinstance(block, dict) and isinstance(block.get("last_gpu_wait_ms"), (int, float)):
+                return float(block["last_gpu_wait_ms"])
+        return None
 
 
 def _child_ids(row: Dict[str, Any]) -> List[int]:

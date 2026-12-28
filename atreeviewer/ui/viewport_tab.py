@@ -61,7 +61,7 @@ from . import icons, status_text, theme
 from .facade import (
     FallbackOrbitCamera, async_load_pending, box_numbers, camera_frame_box,
     default_available_channels, default_channel_name, facade_attempt, facade_call,
-    facade_probe, facade_value, focus_camera, frame_ms, frame_pixels,
+    facade_probe, facade_value, focus_camera, frame_gpu_wait_ms, frame_ms, frame_pixels,
     warmup_is_running, warmup_state_reader,
 )
 from .status_overlay import StatusOverlay, MARGIN
@@ -1743,6 +1743,11 @@ class ViewportTab(QWidget):
         self._needs_render = False
         self._consume_camera_dirty()
         self.overlay.set_frame_ms(self.last_frame_ms())
+        # The second clock goes to the card too, but not to its painted line: the row is what
+        # fixes the card's width, and the pixel baseline compares the controls under it.  So
+        # the wait reaches the tooltip, ``status_text`` and ``snapshot`` and leaves the pixels
+        # where the archive has them.
+        self.overlay.set_gpu_wait_ms(self.last_gpu_wait_ms())
         self.overlay.set_channel(self._channel)
         self.overlay.set_idle(False)
         self._last_activity = time.monotonic()
@@ -2149,6 +2154,35 @@ class ViewportTab(QWidget):
         if isinstance(reported, (int, float)):
             return float(reported)
         return self._last_ms
+
+    def last_gpu_wait_ms(self) -> Optional[float]:
+        """Device milliseconds for the last frame, or ``None`` when nothing waited.
+
+        The sibling of :meth:`last_frame_ms` and deliberately not the same question: that one
+        is the wall clock of the render call, this one is how long the submitted work took the
+        device, read from the completion sentinel the frame's own encoder ends with.  The
+        sources are the same three, in the same order -- the renderer, the reply of the last
+        frame, the facade -- and the first of them that answers wins.
+
+        ``None`` is a real answer and the common one: the pump paints with ``pixel_evidence``
+        off, and a frame nobody blocked on has no device number (contract 9.5 keeps that apart
+        from "the GPU was instant", which is what a ``0.0`` here would claim).
+        """
+        if self._frame_count == 0:
+            return None
+        waiter = getattr(self._renderer, "last_gpu_wait_ms", None)
+        if self._renderer is not None and callable(waiter):
+            try:
+                value = waiter()
+            except Exception:  # pragma: no cover - defensive
+                value = None
+            if isinstance(value, (int, float)):
+                return float(value)
+        value = frame_gpu_wait_ms(self._last_frame)
+        if value is not None:
+            return value
+        reported = facade_value(self._facade, ("last_gpu_wait_ms",))
+        return None if not isinstance(reported, (int, float)) else float(reported)
 
     def last_frame(self) -> Dict[str, Any]:
         """The normalized reply of the last frame (``{}`` before the first)."""
@@ -3152,9 +3186,14 @@ class ViewportTab(QWidget):
         super().closeEvent(event)
 
     def snapshot(self) -> Dict[str, Any]:
+        wait_ms = self.last_gpu_wait_ms()
         return {
             "frames": self._frame_count,
             "last_ms": round(self.last_frame_ms(), 3),
+            # ``last_ms`` is the render call's wall clock.  The device number is a separate
+            # field and ``null`` when the frame was never waited on, so a reader of this
+            # snapshot cannot mistake one for the other.
+            "gpu_wait_ms": None if wait_ms is None else round(wait_ms, 3),
             "idle": self.is_idle(),
             "pump": self.pump_active(),
             "channel": self._channel,

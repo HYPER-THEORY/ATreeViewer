@@ -932,7 +932,15 @@ class FrameReplyDisclosureTest(unittest.TestCase):
 
     def test_an_unmeasured_gpu_stage_stays_unmeasured_in_the_reply(self):
         reply = self._render_with(0)
-        self.assertIsNone(reply["gpu_ms"], reply)
+        # The two clocks, both unmeasured here.  ``gpu_ms`` used to sit in this reply and it
+        # carried the CPU number: the milliseconds around the encode and the submit call.  The
+        # pair is now ``cpu_ms`` for that same measurement and ``gpu_wait_ms`` for the device
+        # side one, and a renderer that times neither has to leave both ``None``.
+        self.assertIsNone(reply["cpu_ms"], reply)
+        self.assertIsNone(reply["gpu_wait_ms"], reply)
+        # And the old name stays retired rather than quietly redefined: a reader of a reply who
+        # finds ``gpu_ms`` would read it as the GPU's own number again.
+        self.assertNotIn("gpu_ms", reply, sorted(reply))
         # The wall clock the session measured itself is still a number, so the reply is not
         # simply all-None: only the stage nobody timed is missing.
         self.assertIsInstance(reply["ms"], float)
