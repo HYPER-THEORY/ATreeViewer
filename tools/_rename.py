@@ -2371,6 +2371,17 @@ W5_PRODUCT_CAP = 1
 # Rewording one, adding one, deleting one, splitting one across two literals, or moving one
 # between files is.
 #
+# The report settles that judgement by *text*, not by position, because the two are not the
+# same record here. A tokenizer hands one literal per fragment of an implicit concatenation, so
+# a sentence written across several adjacent quotes is frozen as several entries, and editing one
+# of them re-wraps every line below it. A positional walk calls each of those shifts a pair that
+# changed, and it stops at the end of the shorter list, so in a corpus where every drifted file
+# grew it never reached a deletion: hundreds of invented changes and no loss reported at all.
+# :func:`freeze_diff` compares the two lists as multisets, which is the only comparison that can
+# name the sentences that left and the sentences that arrived. Order is still not free: the
+# fingerprint digests each file's list in order, and a file that keeps its sentences and trades
+# their places is reported as reordered rather than as a match.
+#
 # The baseline is the tracked file :data:`FREEZE_BASELINE` and it has exactly one generator::
 #
 #     py tools/_rename.py --freeze --write    # regenerate the baseline
@@ -2531,23 +2542,78 @@ def freeze_document(root):
     return doc, degraded
 
 
+#: The three things one file's frozen copy can report. Named because :func:`freeze_status`
+#: counts them and :func:`freeze_selfcheck` pins them, and a fourth kind would be silently
+#: dropped by both.
+FREEZE_MISSING = "missing"
+FREEZE_ADDED = "added"
+FREEZE_REORDERED = "reordered"
+
+#: How many arriving sentences one file lists before the report says how many it left out.
+#: Losses are never capped: what left the product is the judgement a reviewer has to make, and
+#: a freeze that truncates it has stopped being a freeze.
+FREEZE_PRINT_ADDED = 6
+
+
 def freeze_diff(base, current):
     # type: (Sequence[str], Sequence[str]) -> List[Tuple[int, str, str, str]]
-    """Positional drift of one file's frozen strings.
+    """Copy drift of one file's frozen strings, matched by text instead of by position.
 
-    ``(ordinal, "changed" | "added" | "removed", frozen text, live text)``. Positional on
-    purpose: the freeze is an ordered record of what the product says, so reordering two
-    sentences is reported as two changes rather than being waved through as a match.
+    ``(ordinal, kind, frozen text, live text)``, where ``kind`` is one of
+
+    * :data:`FREEZE_MISSING` -- a frozen sentence the shipped code no longer says, with
+      ``ordinal`` its place in the frozen record;
+    * :data:`FREEZE_ADDED` -- a sentence the shipped code says with no copy in the frozen
+      record, with ``ordinal`` its place in the live one;
+    * :data:`FREEZE_REORDERED` -- one row only, when both records hold exactly the same
+      sentences in a different order, at the place the two orders first part, carrying the two
+      sentences that sit there.
+
+    Rows keep one deterministic order: the losses in frozen order, then the reorder row, then
+    the arrivals in live order. Rows are matched by content, so a re-wrapped literal shifts the
+    entries below it without inventing a change, and a deletion cannot hide behind a growth the
+    way a positional walk lets it. A sentence is accounted for only by another sentence with the
+    same bytes.
     """
-    out = []  # type: List[Tuple[int, str, str, str]]
-    shared = min(len(base), len(current))
-    for index in range(shared):
-        if base[index] != current[index]:
-            out.append((index, "changed", base[index], current[index]))
-    for index in range(shared, len(current)):
-        out.append((index, "added", "", current[index]))
-    for index in range(shared, len(base)):
-        out.append((index, "removed", base[index], ""))
+    spare = Counter(current)
+    gone = []  # type: List[Tuple[int, str, str, str]]
+    for ordinal, body in enumerate(base):
+        left = spare.get(body, 0)
+        if left:
+            spare[body] = left - 1
+        else:
+            gone.append((ordinal, FREEZE_MISSING, body, ""))
+    kept = Counter(base)
+    new = []  # type: List[Tuple[int, str, str, str]]
+    for ordinal, body in enumerate(current):
+        left = kept.get(body, 0)
+        if left:
+            kept[body] = left - 1
+        else:
+            new.append((ordinal, FREEZE_ADDED, "", body))
+    rows = gone + new
+    if not rows and list(base) != list(current):
+        index = 0
+        while base[index] == current[index]:
+            index += 1
+        rows.append((index, FREEZE_REORDERED, base[index], current[index]))
+    return rows
+
+
+def _freeze_rows(rel, rows):
+    # type: (str, Sequence[Tuple[int, str, str, str]]) -> List[str]
+    """Report lines for the drift rows of one file, in the order they were handed over."""
+    out = []  # type: List[str]
+    for ordinal, kind, was, now in rows:
+        if kind == FREEZE_REORDERED:
+            out.append("  %s entry %d reordered: the same sentences, a different order"
+                       % (rel, ordinal))
+        else:
+            out.append("  %s entry %d %s" % (rel, ordinal, kind))
+        if was:
+            out.append("      frozen: %s" % freeze_head(was))
+        if now:
+            out.append("      now:    %s" % freeze_head(now))
     return out
 
 
@@ -2612,6 +2678,11 @@ def freeze_status(root, baseline=None, write=False):
         return out, 1
     live = doc["copy"]  # type: Mapping[str, Sequence[str]]
     drifted = 0
+    lost = 0
+    lost_files = 0
+    gained = 0
+    gained_files = 0
+    reordered = []  # type: List[str]
     for rel in sorted(set(frozen) | set(live)):
         base = frozen.get(rel) or []
         current = list(live.get(rel) or [])
@@ -2623,17 +2694,34 @@ def freeze_status(root, baseline=None, write=False):
         elif not current:
             out.append("  %s: all %d frozen strings left the shipped code" % (rel, len(base)))
         changes = freeze_diff(base, current)
-        for index, kind, was, now in changes[:12]:
-            out.append("  %s entry %d %s" % (rel, index, kind))
-            if was:
-                out.append("      frozen: %s" % freeze_head(was))
-            if now:
-                out.append("      now:    %s" % freeze_head(now))
-        if len(changes) > 12:
-            out.append("      ... %d more in this file" % (len(changes) - 12))
+        gone = [row for row in changes if row[1] == FREEZE_MISSING]
+        moved = [row for row in changes if row[1] == FREEZE_REORDERED]
+        new = [row for row in changes if row[1] == FREEZE_ADDED]
+        if gone:
+            lost += len(gone)
+            lost_files += 1
+        if new:
+            gained += len(new)
+            gained_files += 1
+        if moved:
+            reordered.append(rel)
+        out.extend(_freeze_rows(rel, gone))
+        out.extend(_freeze_rows(rel, moved))
+        out.extend(_freeze_rows(rel, new[:FREEZE_PRINT_ADDED]))
+        if len(new) > FREEZE_PRINT_ADDED:
+            out.append("      ... %d more sentence(s) arrived in this file"
+                       % (len(new) - FREEZE_PRINT_ADDED))
     if drifted:
         out.append("  verdict: outward copy drifted from the frozen point in %d file(s)"
                    % drifted)
+        out.append("  verdict: %d outward sentences left the product in %d file(s); "
+                   "%d arrived in %d file(s)" % (lost, lost_files, gained, gained_files))
+        if reordered:
+            out.append("  verdict: %d file(s) kept every sentence and changed their order: %s%s"
+                       % (len(reordered), ", ".join(reordered[:4]),
+                          ", ..." if len(reordered) > 4 else ""))
+        out.append("      rows are matched by text, so a re-wrapped literal is not a loss and "
+                   "no loss is hidden by a growth")
         out.append("      restore the wording, or regenerate after an approved change:")
         out.append("      py tools/_rename.py --freeze --write")
         return out, 1
@@ -2664,7 +2752,10 @@ def freeze_selfcheck():
 
     A green freeze line means nothing if the extraction cannot fail. These cases pin the
     four properties the gate depends on: a docstring is not copy, an f-string is copy and is
-    read as its source span, a moved line is not a change, and one character is.
+    read as its source span, a moved line is not a change, and one character is. They then pin
+    the report, which is the only place a reviewer meets the row shape: a rewording reads as
+    one sentence lost and one arrived, a loss and an arrival each read on their own, and two
+    sentences that trade places are caught as a reordered row and as a moved fingerprint.
     """
     problems = []  # type: List[str]
     for raw, want in FREEZE_CASES:
@@ -2704,22 +2795,37 @@ def freeze_selfcheck():
     if freeze_fingerprint({"a.py": changed}) == freeze_fingerprint({"a.py": bodies}):
         problems.append("rewording a frozen sentence left the fingerprint alone")
     drift = freeze_diff(bodies, changed)
-    if [(index, kind) for index, kind, _was, _now in drift] != [(0, "changed")]:
-        problems.append("a one character rewording reported %r, want [(0, 'changed')]" % drift)
+    if [(kind, was, now) for _ordinal, kind, was, now in drift] != [
+            (FREEZE_MISSING, bodies[0], ""), (FREEZE_ADDED, "", changed[0])]:
+        problems.append("a one character rewording reported %r, want one sentence lost and one "
+                        "arrived" % (drift,))
     if freeze_diff(bodies, bodies):
         problems.append("an identical corpus reported drift")
     tail = freeze_diff(bodies, bodies + ["one more sentence here"])
-    if [(index, kind) for index, kind, _was, _now in tail] != [(2, "added")]:
-        problems.append("an added sentence reported %r, want [(2, 'added')]" % tail)
+    if [(ordinal, kind, now) for ordinal, kind, _was, now in tail] != [
+            (2, FREEZE_ADDED, "one more sentence here")]:
+        problems.append("an added sentence reported %r, want one arrival at 2" % (tail,))
     gone = freeze_diff(bodies, bodies[:1])
-    if [(index, kind) for index, kind, _was, _now in gone] != [(1, "removed")]:
-        problems.append("dropping the last sentence reported %r, want one removal at 1" % gone)
+    if [(ordinal, kind, was) for ordinal, kind, was, _now in gone] != [
+            (1, FREEZE_MISSING, bodies[1])]:
+        problems.append("dropping the last sentence reported %r, want one loss at 1" % (gone,))
     wide = ["first sentence here", "second sentence here",
             "third sentence here", "fourth sentence here"]
     cut = freeze_diff(wide, wide[:2])
-    if [(index, kind) for index, kind, _was, _now in cut] != [(2, "removed"),
-                                                              (3, "removed")]:
-        problems.append("two dropped sentences reported %r, want removals at 2 and 3" % cut)
+    if [(ordinal, kind) for ordinal, kind, _was, _now in cut] != [
+            (2, FREEZE_MISSING), (3, FREEZE_MISSING)]:
+        problems.append("two dropped sentences reported %r, want two losses at 2 and 3" % (cut,))
+    # A file that keeps every sentence and swaps two of them has nothing lost and nothing
+    # arrived, so a comparison that only counts content would read it as clean. The reordered
+    # row is what keeps the order of the record visible, and the fingerprint is what keeps it
+    # expensive.
+    swapped = [wide[1], wide[0], wide[2], wide[3]]
+    moved = freeze_diff(wide, swapped)
+    if [(ordinal, kind, was, now) for ordinal, kind, was, now in moved] != [
+            (0, FREEZE_REORDERED, wide[0], wide[1])]:
+        problems.append("swapping two sentences reported %r, want one reorder at 0" % (moved,))
+    if freeze_fingerprint({"a.py": wide}) == freeze_fingerprint({"a.py": swapped}):
+        problems.append("swapping two frozen sentences left the fingerprint alone")
     return problems
 
 
