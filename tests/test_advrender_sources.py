@@ -62,6 +62,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import tempfile
 import unittest
 
 import numpy as np
@@ -73,6 +74,7 @@ if _ROOT not in sys.path:
 
 import wgpu  # noqa: E402
 
+from tests import harness  # noqa: E402
 from atreeviewer.render import _fake  # noqa: E402
 from atreeviewer.render import camera_util  # noqa: E402
 from atreeviewer.render import device as device_util  # noqa: E402
@@ -1590,5 +1592,589 @@ class ArpSourceGpuTest(unittest.TestCase):
         uploads.clear()
 
 
+
+# ---------------------------------------------------------------------------
+# payload sharing, and the ceiling a merged stream has to fit under
+# ---------------------------------------------------------------------------
+
+
+class _Limits(object):
+    """A device-shaped holder for a ``limits`` mapping."""
+
+    def __init__(self, limits):
+        self.limits = dict(limits)
+
+
+def _placement_entries(placements=4, payloads=3, shared=True, **over):
+    """``placements`` uploads of each of ``payloads`` representations, as ``GpuGeometry`` shapes.
+
+    ``GeometryCache`` keys its *entries* on ``(id(geo), transform, unit)`` and its *payloads*
+    on ``(id(geo), unit, colors_declared)``: one representation drawn at four instance
+    transforms is four entries whose two host streams are the same bytes. That is what
+    ``shared=True`` builds -- one ``source`` object per payload, one entry per placement, and
+    the content seed taken from the payload so the buffers really do agree.
+
+    ``shared=False`` is the control: the same twelve entries, the same bytes, twelve distinct
+    payloads. The two plans differ only in how many slices the merged streams need.
+    """
+    pool = [object() for _ in range(int(payloads))]
+    out = []
+    for index in range(int(placements) * int(payloads)):
+        slot = index // int(placements)
+        out.append(_Geo(representation_index=slot, seed=slot * 1024,
+                        source=(pool[slot] if shared else object()), **over))
+    return out
+
+
+def _placement_draws(entries):
+    """Two material ranges per entry, which is the shipped 146 leaf shape at 292 draws."""
+    draws = []
+    for index, geo in enumerate(entries):
+        draws.append(_Draw(geo, node=index + 1, index_count=12, first_index=0,
+                           material_index=0))
+        draws.append(_Draw(geo, node=index + 1, index_count=CUBE_INDICES - 12,
+                           first_index=12, material_index=1))
+    return draws
+
+
+class PayloadSharingTest(unittest.TestCase):
+    """One payload placed at many transforms is one stream slice, and the table says so.
+
+    The defect this group pins is the ARP voxel arm on the shipped cherry tree: 146 leaf
+    instances of 3 distinct representations were given 146 slices of ``arp_vertices``, which is
+    2 392 636 416 bytes against this device's 2 147 483 644 byte storage binding ceiling. wgpu
+    refused both bind groups, the visibility and shading stages died with ``frames: 0`` and the
+    frame came out empty while the panel still showed a picture.
+    """
+
+    def setUp(self):
+        self.device = _Device()
+
+    def test_placements_of_one_payload_get_one_stream_slice_each(self):
+        entries = _placement_entries(placements=6, payloads=3)
+        merged = sources.plan(_placement_draws(entries))
+        self.assertEqual(len(merged.vertices), 3,
+                         "the merged attribute stream holds one slice per placement instead of "
+                         "one per payload")
+        self.assertEqual(merged.counts["geoms"], 3)
+        self.assertEqual(merged.counts["geometries"], 18,
+                         "the count of distinct geometry objects went missing, so a reader "
+                         "cannot tell sharing from a small scene")
+        self.assertEqual(merged.counts["payload_shares"], 15)
+        self.assertEqual(merged.counts["vertices"], 3 * CUBE_VERTICES)
+        self.assertEqual(merged.counts["dropped"], 0, merged.notes)
+        self.assertEqual(len(merged.records), 36)
+
+    def test_the_shared_rows_keep_their_own_range_offsets(self):
+        """146 rows pointing at 3 bases is the whole claim, so the bases are pinned.
+
+        A row that shares a base must still name its own range inside it: ``first_index`` is
+        the offset into the payload, ``index_base`` where that run landed in ``arp_indices``,
+        and ``prim_base`` stays ``index_base / 3`` for the merged buffer.
+        """
+        merged = sources.plan(_placement_draws(_placement_entries(placements=4, payloads=3)))
+        bases = sorted({record.vertex_base for record in merged.records})
+        self.assertEqual(bases, [0, CUBE_VERTICES, 2 * CUBE_VERTICES],
+                         "the rows do not point at the three payload slices")
+        index_bases = sorted({record.index_base for record in merged.records})
+        self.assertEqual(len(index_bases), 6,
+                         "the index stream still holds one run per placement rather than one "
+                         "per distinct range of a payload")
+        for record in merged.records:
+            self.assertEqual(record.prim_base, record.index_base // INDICES_PER_PRIMITIVE,
+                             "prim_base stopped being the merged offset divided by three")
+            self.assertEqual(record.first_index % 12, 0,
+                             "the offset into the source payload was overwritten by the merge")
+        by_payload = {}
+        for record in merged.records:
+            by_payload.setdefault(record.representation, set()).add(record.vertex_base)
+        self.assertEqual([len(by_payload[slot]) for slot in sorted(by_payload)], [1, 1, 1],
+                         "one payload's ranges landed on more than one attribute slice")
+
+    def test_the_shared_stream_holds_the_bytes_the_per_placement_stream_held(self):
+        """The pixel claim, settled on the fake device: same addressed bytes, fewer copies.
+
+        The same twelve entries are planned twice -- once sharing three payloads, once with
+        twelve of them -- and both are staged. Every row of the shared table then has to address
+        the attribute records and the index run that its row in the unshared table addresses,
+        and every other field of the two rows has to agree. That is the statement the shading
+        pass acts on: ``arp_vertices[vertex_base + arp_indices[index_base + slot]]`` cannot read
+        a different vertex, so the picture cannot move.
+        """
+        shared = sources.build(self.device, _placement_draws(_placement_entries()), None, 1)
+        other = _Device()
+        alone = sources.build(other, _placement_draws(_placement_entries(shared=False)), None, 1)
+        self.assertEqual(len(shared.records), len(alone.records))
+        self.assertEqual(shared.counts["geoms"], 3)
+        self.assertEqual(alone.counts["geoms"], 12)
+        self.assertLess(shared.counts["vertex_bytes"], alone.counts["vertex_bytes"])
+        masked = (0, 1, 7)
+        for position, (mine, theirs) in enumerate(zip(shared.records, alone.records)):
+            left = mine.as_words()
+            right = theirs.as_words()
+            self.assertEqual([word for i, word in enumerate(left) if i not in masked],
+                             [word for i, word in enumerate(right) if i not in masked],
+                             "row %d differs in more than its merged offsets" % position)
+            records = CUBE_VERTICES * VERTEX_STRIDE
+            left = _merged_bytes(shared.vertex_buffer, mine.vertex_base * VERTEX_STRIDE,
+                                 records)
+            right = _merged_bytes(alone.vertex_buffer, theirs.vertex_base * VERTEX_STRIDE,
+                                  records)
+            # Read back the whole window, not whatever the buffer happened to be long enough
+            # for: a truncated slice on both sides compares equal and proves nothing.
+            self.assertEqual(len(left), records, "row %d reads past the shared stream" % position)
+            self.assertEqual(len(right), records, "row %d reads past the per placement stream"
+                             % position)
+            self.assertEqual(left, right,
+                             "row %d reads different attribute records once the payloads are "
+                             "shared" % position)
+            window = mine.index_count * 4
+            left = _merged_bytes(shared.index_buffer, mine.index_base * 4, window)
+            right = _merged_bytes(alone.index_buffer, theirs.index_base * 4, window)
+            self.assertEqual(len(left), window, "row %d reads past the shared index stream"
+                             % position)
+            self.assertEqual(len(right), window,
+                             "row %d reads past the per placement index stream" % position)
+            self.assertEqual(left, right,
+                             "row %d reads a different index run once the payloads are shared"
+                             % position)
+        self.assertEqual(shared.counts["vertices"], 3 * CUBE_VERTICES)
+        self.assertEqual(alone.counts["vertices"], 12 * CUBE_VERTICES)
+
+    def test_a_payload_that_differs_is_not_shared(self):
+        """Every input the streams are packed from splits a placement when it moves.
+
+        These are the arguments ``build_vertex_block`` reads plus the two gates it reports:
+        the drawn unit, the colour and tangent declarations, the kind, and the record count.
+        Two entries that differ in any of them hold different bytes, so sharing them would
+        shade one representation with another's attributes.
+        """
+        cases = (
+            ("unit", dict(unit="mesh"), dict(unit="voxel")),
+            ("has_color", dict(has_color=False), dict(has_color=True)),
+            ("has_tangent", dict(has_tangent=True), dict(has_tangent=False)),
+            ("kind", dict(kind="mesh"), dict(kind="voxel")),
+            ("vertex_count", dict(vertex_count=24), dict(vertex_count=32)),
+        )
+        for name, left, right in cases:
+            source = object()
+            entries = [
+                _Geo(representation_index=0, seed=0, source=source, **left),
+                _Geo(representation_index=0, seed=0, source=source, **right),
+            ]
+            merged = sources.plan([_Draw(entry, node=index + 1)
+                                   for index, entry in enumerate(entries)])
+            self.assertEqual(len(merged.vertices), 2,
+                             "two entries that differ in their %s were merged into one stream "
+                             "slice" % name)
+            self.assertEqual([record.vertex_base for record in merged.records], [0, 24],
+                             "the second entry was pointed at the first one's records")
+
+    def test_the_same_payload_at_two_units_costs_two_slices(self):
+        """A cell draw and a brick draw of one representation are different bytes."""
+        source = object()
+        entries = [_Geo(representation_index=0, seed=0, source=source, unit="voxel"),
+                   _Geo(representation_index=0, seed=0, source=source, unit="voxel_brick")]
+        merged = sources.plan([_Draw(entry) for entry in entries])
+        self.assertEqual(len(merged.vertices), 2)
+        self.assertEqual(merged.counts["payload_shares"], 0)
+
+    def test_an_entry_without_a_live_source_is_still_placed_by_identity(self):
+        """No ``owner`` means no proof the bytes agree, so nothing is shared and nothing is lost.
+
+        A stand-in record whose geometry names no source cannot be shown to agree with any
+        other entry, so it keeps the old behaviour: one slice per object, and a released or
+        sourceless geometry is still dropped with its sentence rather than merged into a
+        neighbour it may not resemble.
+        """
+        entries = [_Geo(representation_index=0, seed=0) for _ in range(3)]
+        merged = sources.plan([_Draw(entry) for entry in entries])
+        self.assertEqual(len(merged.vertices), 3)
+        self.assertEqual(merged.counts["payload_shares"], 0)
+        self.assertEqual(merged.counts["dropped"], 0, merged.notes)
+        self.assertEqual([record.vertex_base for record in merged.records], [0, 24, 48])
+
+    def test_a_released_placement_still_leaves_its_rows_out(self):
+        """The release guard is per draw, so sharing must not rescue a dead geometry.
+
+        Entry 1 of the payload was released by the caller. Its rows leave the table with the
+        sentence they always had; the surviving placements keep sharing the one slice that
+        entry 0 staged, which is a live buffer.
+        """
+        entries = _placement_entries(placements=3, payloads=1)
+        entries[1].release()
+        merged = sources.plan(_placement_draws(entries))
+        self.assertEqual(merged.counts["dropped_released"], 2, merged.notes)
+        self.assertEqual(len(merged.records), 4)
+        self.assertEqual(merged.counts["geoms"], 1)
+        self.assertTrue([line for line in merged.notes if "no buffers" in line], merged.notes)
+
+    def test_stream_sizes_are_the_shared_layout_not_the_placement_count(self):
+        merged = sources.plan(_placement_draws(_placement_entries(placements=6, payloads=3)))
+        sizes = sources._stream_sizes(merged)
+        self.assertEqual(sizes[sources.ROLE_VERTEX], 3 * CUBE_VERTICES * VERTEX_STRIDE)
+        self.assertEqual(sizes[sources.ROLE_INDEX], merged.counts["indices"] * 4)
+        self.assertLess(sizes[sources.ROLE_VERTEX], 18 * CUBE_VERTICES * VERTEX_STRIDE)
+
+    def test_the_geometry_signature_sees_the_shared_payloads(self):
+        """The gate that skips a re-pack has to know which layout the streams hold.
+
+        The same twelve ``GpuGeometry`` objects, the same draw order, nodes, ranges and
+        counts, keyed twice: once with their sources shared three ways, then with each entry
+        re-pointed at a payload of its own. Only the payload identities moved, and that is
+        exactly what decides how many slices ``arp_vertices`` needs -- left out of the key, a
+        build that skipped the host re-pack would vouch for a layout the streams do not hold.
+        """
+        def owned_by(source):
+            return lambda: source
+
+        entries = _placement_entries(shared=True)
+        draws = _placement_draws(entries)
+        shared = sources.geometry_signature(draws)
+        self.assertEqual(shared, sources.geometry_signature(draws),
+                         "the layout key moved for a draw list nobody changed, so a frame "
+                         "would restage the whole tree it cannot tell apart from the last")
+        self.assertEqual(3, len(sources.plan(draws).vertices))
+        for entry in entries:
+            entry.owner = owned_by(object())
+        alone = sources.geometry_signature(draws)
+        self.assertNotEqual(shared, alone,
+                            "the staged stream gate cannot tell a shared layout from a per "
+                            "placement one: same objects, same ranges, different streams")
+        self.assertEqual(len(shared), len(alone))
+        self.assertEqual(12, len(sources.plan(draws).vertices))
+
+    def test_binding_problems_names_the_bytes_and_the_limit(self):
+        """The guard's sentence is the deliverable: bytes, limit, and what to do about it."""
+        sizes = {sources.ROLE_VERTEX: 2392636416, sources.ROLE_INDEX: 336464496,
+                 sources.ROLE_PARAMS: 37376, sources.ROLE_TABLE: 18688}
+        problems = sources.binding_problems(sizes, 2147483644)
+        self.assertEqual(len(problems), 1, problems)
+        line = problems[0]
+        self.assertTrue(line.isascii(), repr(line))
+        self.assertNotIn("\n", line, repr(line))
+        self.assertIn(sources.ROLE_VERTEX, line)
+        self.assertIn("2392636416", line)
+        self.assertIn("2147483644", line)
+        self.assertIn("max-storage-buffer-binding-size", line)
+        self.assertIn("turn arp off", line, "the sentence has to say what to do")
+        self.assertEqual(sources.binding_problems(sizes, None), [],
+                         "a device that names no limit was reported as refusing the frame")
+        self.assertEqual(sources.binding_problems(
+            {sources.ROLE_VERTEX: 4096, sources.ROLE_INDEX: 4096}, 4096), [])
+
+    def test_the_binding_limit_is_read_in_the_devices_own_spelling(self):
+        """``device.limits`` is kebab cased on wgpu-py 0.33; a snake cased stand-in also reads."""
+        self.assertEqual(sources.binding_limit(_Limits(
+            {"max-storage-buffer-binding-size": 2147483644})), 2147483644)
+        self.assertEqual(sources.binding_limit(_Limits(
+            {"max_storage_buffer_binding_size": 1024})), 1024)
+        self.assertIsNone(sources.binding_limit(_Limits({})))
+        self.assertIsNone(sources.binding_limit(None))
+        self.assertIsNone(sources.binding_limit(_Limits(
+            {"max-storage-buffer-binding-size": 0})))
+
+    def test_a_stream_over_the_binding_limit_is_refused_before_it_is_allocated(self):
+        """No buffer, no bind group, and one sentence that says what happened.
+
+        The alternative is what the shipped arm did: the streams were allocated, wgpu refused
+        the binding, the two stages reported ``frames: 0`` and the frame came out empty. A
+        refusal here costs the ARP branch and nothing else -- the renderer falls back to the
+        shipped path, which draws the tree.
+        """
+        self.device.limits = {"max-storage-buffer-binding-size": 4096}
+        draws = _placement_draws(_placement_entries(placements=1, payloads=3))
+        before = len(self.device.buffers)
+        with self.assertRaises(sources.ArpSourceError) as caught:
+            sources.build(self.device, draws, None, 1)
+        text = str(caught.exception)
+        self.assertTrue(text.isascii(), repr(text))
+        self.assertNotIn("\n", text, repr(text))
+        self.assertIn(sources.ROLE_VERTEX, text)
+        self.assertIn(str(3 * CUBE_VERTICES * VERTEX_STRIDE), text)
+        self.assertIn("4096", text)
+        self.assertIn("turn arp off", text)
+        self.assertEqual(len(self.device.buffers), before,
+                         "the oversized stream was allocated anyway, so the build bound it")
+        self.assertEqual(self.device.encoders, [],
+                         "the build staged into a stream the device cannot bind")
+
+    def test_a_stream_under_the_binding_limit_builds_as_before(self):
+        """The guard is a ceiling, not a policy: the same plan fits and runs."""
+        self.device.limits = {"max-storage-buffer-binding-size":
+                              3 * CUBE_VERTICES * VERTEX_STRIDE}
+        draws = _placement_draws(_placement_entries(placements=1, payloads=3))
+        draw_set = sources.build(self.device, draws, None, 1)
+        self.assertEqual(draw_set.counts["geoms"], 3)
+        self.assertEqual(len(self.device.buffers), 4)
+        self.assertFalse([line for line in draw_set.notes if "exceeds" in line],
+                         draw_set.notes)
+
+    def test_the_pool_never_grows_past_the_binding_limit(self):
+        """A capacity that overshoots is refused at the bind, exactly like a needed size.
+
+        ``buffer_for`` grows by a factor, so a pool one step under the ceiling can allocate a
+        buffer over it. The growth is capped at the limit, a need the limit cannot hold is
+        refused rather than served short, and the pool keeps the buffer it already has when
+        that is enough.
+        """
+        cache = sources.ArpSourceCache()
+        self.device.limits = {"max-storage-buffer-binding-size": 8192}
+        first = cache.buffer_for(sources.ROLE_VERTEX, 7000, self.device)
+        self.assertEqual(first.size, 7000)
+        second = cache.buffer_for(sources.ROLE_VERTEX, 8000, self.device)
+        self.assertEqual(second.size, 8192, "the pool grew past a ceiling it was told about")
+        self.assertIsNot(second, first)
+        self.assertEqual(cache.capacity(sources.ROLE_VERTEX), 8192)
+        with self.assertRaises(sources.ArpSourceError):
+            cache.buffer_for(sources.ROLE_VERTEX, 9000, self.device)
+        cache.dispose()
+
+
+@_gpu
+class PayloadSharingGpuTest(unittest.TestCase):
+    """The shared slices on a live device, through the shipped upload path."""
+
+    def setUp(self):
+        if _STATE.get("device") is None:
+            self.skipTest("no wgpu device: %s" % _STATE.get("skip"))
+        self.device = _STATE["device"]
+
+    def _read_back(self, buffer, size):
+        room = max(4, (int(size) + 3) // 4 * 4)
+        staging = self.device.create_buffer(
+            label="arp-test-readback", size=room,
+            usage=int(wgpu.BufferUsage.COPY_DST) | int(wgpu.BufferUsage.MAP_READ))
+        encoder = self.device.create_command_encoder(label="arp-test-readback")
+        encoder.copy_buffer_to_buffer(buffer, 0, staging, 0, room)
+        self.device.queue.submit([encoder.finish()])
+        try:
+            staging.map_sync(wgpu.MapMode.READ)
+            return bytes(staging.read_mapped()[:int(size)])
+        finally:
+            try:
+                staging.unmap()
+            except Exception:
+                pass
+            staging.destroy()
+
+    def test_uploads_of_one_representation_share_one_slice_on_the_device(self):
+        """Four transforms of one voxel representation, staged once, read back whole.
+
+        The shipped ``GeometryCache`` carries no ``COPY_SRC`` on its uploads, so this is the
+        cpu re-pack path a real frame takes: the re-pack runs once per payload rather than once
+        per placement, and every row still addresses the records the upload wrote.
+        """
+        uploads = geometry.GeometryCache(self.device, max_bytes=256 * 1024 * 1024)
+        source = _fake.brick_voxel_geometry(representation_index=0)
+        entries = []
+        for step in range(4):
+            matrix = np.eye(4, dtype=np.float32)
+            matrix[3][0] = float(step)
+            entries.append(uploads.upload(source, matrix, unit="voxel"))
+        self.assertEqual(4, len({id(entry) for entry in entries}),
+                         "the cache served one entry for four transforms, so there is nothing "
+                         "to share")
+        block, indices, _meta = geometry.build_vertex_block(source, "voxel", None)
+        records = int(block.shape[0])
+        draws = [_Draw(entry, node=index + 1, index_count=int(indices.size), first_index=0,
+                       voxel=True) for index, entry in enumerate(entries)]
+        merged = sources.plan(draws)
+        self.assertEqual(len(merged.vertices), 1,
+                         "four placements of one payload took four attribute slices")
+        self.assertEqual(merged.counts["payload_shares"], 3)
+        self.assertEqual(merged.counts["vertices"], records)
+        draw_set = sources.build(self.device, draws, None, 1)
+        self.addCleanup(draw_set.dispose)
+        self.assertEqual(draw_set.counts["cpu_staged"], 1,
+                         "the re-pack ran once per placement instead of once per payload")
+        self.assertEqual(draw_set.counts["dropped"], 0, draw_set.notes)
+        self.assertEqual(self._read_back(draw_set.vertex_buffer, records * VERTEX_STRIDE),
+                         np.ascontiguousarray(block).tobytes(),
+                         "the shared slice does not hold the uploaded records")
+        stream = self._read_back(draw_set.index_buffer,
+                                 (max(record.index_base + record.index_count
+                                      for record in draw_set.records)) * 4)
+        for record in draw_set.records:
+            self.assertEqual(record.vertex_base, 0)
+            self.assertEqual(stream[record.index_base * 4:
+                                     (record.index_base + record.index_count) * 4],
+                             np.ascontiguousarray(indices, np.uint32).tobytes()
+                             [:record.index_count * 4],
+                             "a placement read the wrong run of the shared index stream")
+        pinned = entries
+        self.assertEqual(len(pinned), 4)
+        uploads.clear()
+
+
+@unittest.skipUnless(os.environ.get("ATREEVIEWER_FULL", "") == "1",
+                     "full tier case: ATREEVIEWER_FULL=1 required")
+@_gpu
+class VoxelArmFrameTest(unittest.TestCase):
+    """A fresh session, LOD0 voxels, ARP on: the arm has to draw something.
+
+    This is the defect as the product reaches it, so it is pinned as the product runs it: the
+    headless controller, asset D, every leaf node drawn, the voxel representation chosen for
+    each, materials autoloaded, the camera fitted and zoomed, then ``arp enable on`` and a
+    frame. Nothing in this session has ever drawn the mesh arm, so no pixel can have survived
+    from another arm's pass.
+
+    Three claims. The stages have to report the frames they encoded -- ``visibility`` and
+    ``shading`` at ``frames: 0`` is the signature of a bind group wgpu refused -- the bitmap
+    has to carry more than one colour, and a stream the device cannot bind has to be refused in
+    words with the shipped path drawing the frame instead. An empty ARP frame is a black square
+    the panel still calls a render, which is the worst outcome this repository can produce, so
+    the last claim is the one that keeps that outcome from coming back quietly.
+
+    One session, because a second full asset D session in the same process is what the driver
+    runs out of memory over, not what either claim is about.
+    """
+
+    TIER = "D"
+
+    def setUp(self):
+        if not harness.has_asset(self.TIER):
+            self.skipTest("asset %s is not installed" % self.TIER)
+
+    def _reply(self, session, line):
+        """One controller command, as the ``(ok, name, result, elapsed, error)`` it answered."""
+        out = session.run_line(line)
+        self.assertTrue(out, "the controller answered nothing for %s" % line)
+        return out[0]
+
+    def _voxel_arp_session(self, prefix="atree-arp-voxel-"):
+        """A fresh session on asset D: every leaf drawn as voxels, materials loaded, arp on.
+
+        The scene the defect was reported on, reached only through the shipped command door,
+        so what the assertions read is what the panel would show.
+        """
+        from atreeviewer.cli import controller as controller_module
+
+        session = controller_module.HeadlessController()
+        self.addCleanup(session.dispose)
+        ok, _name, _result, _elapsed, err = self._reply(
+            session, "load %s" % harness.asset_file(self.TIER).replace("\\", "/"))
+        self.assertTrue(ok, err)
+        items = self._reply(session, "nodes 400")[2].get("items") or []
+        leaves = [item["node"] for item in items if item.get("instance") is not None]
+        self.assertTrue(leaves, "asset D handed back no instanced leaf nodes")
+        self.assertTrue(self._reply(session, "node draw none")[0])
+        for start in range(0, len(leaves), 40):
+            self.assertTrue(self._reply(
+                session,
+                "node draw " + " ".join(str(node) for node in leaves[start:start + 40]))[0])
+        for node in leaves:
+            for row in session.representations(int(node)):
+                if bool(row.get("is_voxel")):
+                    session.choose(int(node), {"representation_index":
+                                               int(row["representation_index"])})
+                    break
+        self.assertTrue(self._reply(session, "material autoload")[0])
+        self.assertTrue(self._reply(session, "camera fit")[0])
+        for _step in range(6):
+            self.assertTrue(self._reply(session, "camera zoom 1")[0])
+        self.assertTrue(self._reply(session, "arp enable on")[0])
+        self._scratch = tempfile.mkdtemp(prefix=prefix)
+        return session
+
+    def _render(self, session, name):
+        """One frame into this test's scratch directory, as the path it was written to."""
+        path = os.path.join(self._scratch, name).replace("\\", "/")
+        self.assertTrue(self._reply(session, "render 320 180 %s" % path)[0])
+        return path
+
+    def test_a_fresh_voxel_lod0_arp_frame_is_not_empty(self):
+        session = self._voxel_arp_session()
+        path = self._render(session, "frame.png")
+
+        arp = (session.renderer.stats() or {}).get("arp") or {}
+        stages = arp.get("stages") or {}
+        for slot in ("visibility", "shading"):
+            row = stages.get(slot) or {}
+            self.assertTrue(row.get("reported"), "%s never reported a frame: %s"
+                            % (slot, row))
+            # A slot is a lane of stage objects, not one stage: the visibility slot holds
+            # the raster and the ground pass, the shading slot the shader and its variants.
+            members = [member for member in (row.get("members") or {slot: row}).values()
+                       if isinstance(member, dict)]
+            frames = sum(int(member.get("frames") or 0) for member in members)
+            self.assertGreater(frames, 0,
+                               "arp %s encoded no frame: %s | notes %s"
+                               % (slot, str(row.get("reason") or row.get("error"))[:240],
+                                  " || ".join(str(note)[:160]
+                                              for note in (arp.get("notes") or ()))))
+            self.assertTrue(any(member.get("active") for member in members),
+                            "arp %s reports frames on a dead stage: %s" % (slot, members))
+        for note in arp.get("notes") or ():
+            self.assertNotIn("exceeds", str(note), note)
+            self.assertNotIn("turn arp off", str(note), note)
+
+        array = harness.load_png(path)
+        luma = array[:, :, :3].astype(np.float64).mean(axis=2)
+        self.assertGreater(float(luma.mean()), 1.0,
+                           "the arp voxel frame is empty: mean luma %.3f" % float(luma.mean()))
+        distinct = len(np.unique(array.reshape(-1, array.shape[2]), axis=0))
+        self.assertGreater(distinct, 8,
+                           "the arp voxel frame carries %d colours" % distinct)
+
+        cache = getattr(session.renderer, "_arp_source_cache", None)
+        held = getattr(cache, "current", None) if cache is not None else None
+        counts = dict(getattr(held, "counts", None) or {})
+        self.assertTrue(counts, "the source cache holds no build to read the streams off")
+        limit = int(session.renderer._device.limits["max-storage-buffer-binding-size"])
+        self.assertLess(int(counts.get("vertex_bytes", 1 << 62)), limit,
+                        "the merged attribute stream is over the binding ceiling again")
+        self.assertLess(int(counts.get("index_bytes", 1 << 62)), limit,
+                        "the merged index stream is over the binding ceiling again")
+        self.assertEqual(int(counts["vertices"]) * VERTEX_STRIDE,
+                         int(counts["vertex_bytes"]),
+                         "the stream is not the size of the layout the table names")
+        self.assertEqual(int(counts["geoms"]),
+                         int(counts["geometries"]) - int(counts["payload_shares"]))
+        self.assertGreaterEqual(int(counts["payload_shares"]), 100,
+                                "the 146 leaf placements of asset D were not collapsed onto "
+                                "their distinct payloads")
+        self.assertLess(int(counts["geoms"]), int(counts["geometries"]))
+
+        # The guard, on the same session: a scene the device cannot bind has to say so and be
+        # drawn by the shipped path anyway. The ceiling drops under a session that has already
+        # built a working arp frame, and the camera move is what asks the question again -- the
+        # cached set still answers an unchanged frame, and a build that re-plans is the one that
+        # has to refuse. ``device.limits`` is a python side dict handed out by reference, so this
+        # puts the real question to ``sources`` without allocating 60 MB to prove a refusal.
+        armed = int(arp.get("frames") or 0)
+        self.assertGreater(armed, 0, "the session drew no arp frame before the ceiling moved")
+        limits = session.renderer._device.limits
+        name = "max-storage-buffer-binding-size"
+        real = int(limits[name])
+        self.addCleanup(limits.__setitem__, name, real)
+        self.assertGreater(real, 1 << 30, "the device reports no ceiling to refuse against")
+        # The scene is tens of megabytes past a megabyte of merged stream. The camera move after
+        # the ceiling drops is what asks the question again: the cached set still answers an
+        # unchanged frame, and a build that re-plans is the one that has to say no.
+        limits[name] = 1 << 20
+        self.assertTrue(self._reply(session, "camera zoom 1")[0])
+        path = self._render(session, "refused.png")
+
+        arp = (session.renderer.stats() or {}).get("arp") or {}
+        text = " || ".join([str(note) for note in (arp.get("notes") or ())]
+                           + [str(arp.get("reason") or "")])
+        self.assertIn("arp is on but unavailable", text, text or arp)
+        self.assertIn("max-storage-buffer-binding-size", text)
+        self.assertIn("turn arp off", text, "the sentence has to say what to do")
+        self.assertIn("1048576", text, "the limit it refused against is not named: %s" % text)
+        planned = re.findall(r"would be (\d+) bytes", text)
+        self.assertTrue(planned, "the refusal does not name the byte count: %s" % text)
+        self.assertTrue(all(int(size) > 1 << 20 for size in planned), planned)
+        self.assertIn("arp_vertices", text)
+        self.assertEqual(int(arp.get("frames") or 0), armed,
+                         "the refused frame was counted as an arp frame: %s over %s"
+                         % (arp.get("frames"), armed))
+
+        array = harness.load_png(path)
+        luma = array[:, :, :3].astype(np.float64).mean(axis=2)
+        self.assertGreater(float(luma.mean()), 1.0,
+                           "the refusal left the panel with nothing to show")
+        self.assertGreater(len(np.unique(array.reshape(-1, array.shape[2]), axis=0)), 8)
 if __name__ == "__main__":
     unittest.main(verbosity=2)

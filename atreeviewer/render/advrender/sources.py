@@ -12,11 +12,16 @@ buffers:
 ``arp_vertices``
     one merged stream of interleaved attribute records -- the layout ``shaders/mesh.wgsl``
     declares as ``MeshVertex`` (eight ``vec4`` slots, :data:`VERTEX_STRIDE` bytes each). One
-    visible geometry occupies the stream once, so the raster pass binds it once and the
-    shading pass can pull an attribute out of a storage array.
+    distinct payload occupies the stream once, so the raster pass binds it once and the
+    shading pass can pull an attribute out of a storage array. A payload is the byte content
+    a ``GpuGeometry`` entry was uploaded from, not the entry: a representation drawn at 146
+    instance transforms is 146 table rows over 3 slices, because ``render/geometry.py``
+    packs one representation once and hands every placement the same block (:func:`plan`
+    keys its dedup on the same inputs that payload memo keys on).
 ``arp_indices``
-    one merged uint32 index stream. Each material range gets its own run, so a range's
-    ``index_base`` is its own offset rather than an offset into a shared copy.
+    one merged uint32 index stream. Each distinct range of each payload gets its own run,
+    so a range's ``index_base`` is its own offset rather than an offset into a shared copy,
+    and two placements of one payload drawing one range address the same run.
 ``arp_draw_params``
     the renderer's own 128 byte ``DrawParams`` records, copied byte for byte. Nothing here
     re-packs a lane, so the shading pass reads the exact record the shipped pipeline packed
@@ -36,8 +41,12 @@ range's triangle draw with the compute resolve (``renderer.py:2457-2470``); ARP 
 compute voxel backend, so a voxel range stays in this table as geometry and is never dropped
 on that account.
 
-Staging deduplicates by ``id(geo)`` and prefers ``encoder.copy_buffer_to_buffer``, so no
-vertex byte crosses to the host twice and none crosses at all. That preference has one
+Staging deduplicates by payload content (see :func:`_payload_key`) and prefers
+``encoder.copy_buffer_to_buffer``, so no vertex byte crosses to the host twice and none
+crosses at all. Keying that dedup on ``id(geo)`` instead cost the shipped cherry tree 146
+attribute slices for 3 distinct payloads -- 2 392 636 416 bytes of ``arp_vertices`` against
+the 2 147 483 644 byte ceiling this device binds at -- which is the defect :func:`plan`
+closes and :func:`binding_problems` refuses to hide. That preference has one
 condition: the shared upload does not ask for ``COPY_SRC`` (``geometry.py:1389`` creates the
 vertex buffer ``VERTEX|COPY_DST`` and ``geometry.py:1401`` the index buffer ``INDEX|COPY_DST``,
 and on wgpu-py 0.33.0 a copy from either is refused by ``wgpuCommandEncoderFinish``). A
@@ -68,6 +77,12 @@ Contracts this module keeps
   retired by dropping the reference (``renderer.py:1629-1648``); :meth:`ArpDrawSet.dispose`
   and :meth:`ArpSourceCache.dispose` -- explicit caller intent at a moment the caller
   controls -- are the only routes that destroy.
+* A merged stream is never bound past what the device can bind. :func:`binding_limit` reads
+  ``max-storage-buffer-binding-size`` off ``device.limits`` and :func:`build` refuses the
+  frame, before allocating, with the byte count, the limit and the remedy in one sentence.
+  wgpu's own answer to an over limit binding is to reject the bind group and leave the pass
+  with ``frames: 0``, which renders an empty frame while the panel still shows a picture --
+  the one outcome this repository treats as worse than not drawing at all.
 """
 
 from __future__ import annotations
@@ -106,6 +121,10 @@ __all__ = [
     "ArpDrawSet",
     "ArpSourceCache",
     "buffer_unusable",
+    "BINDING_LIMIT_KEYS",
+    "BINDING_LIMIT_REMEDY",
+    "binding_limit",
+    "binding_problems",
     "pack_draw_table",
     "plan",
     "draw_signature",
@@ -281,6 +300,95 @@ def _i32(value: Any) -> int:
 def _round4(value: int) -> int:
     """``value`` up to the next multiple of four, the buffer and copy alignment step."""
     return int(value) + 3 & ~3
+
+
+#: The storage binding ceiling, in the two spellings it is found in. ``device.limits`` on
+#: wgpu-py 0.33.0 is kebab cased, the WebGPU IDL and any host side stand-in are snake
+#: cased; both are read because guessing wrong here reads no limit and skips the guard.
+BINDING_LIMIT_KEYS = (
+    "max-storage-buffer-binding-size",
+    "max_storage_buffer_binding_size",
+)
+
+#: The remedy half of a refusal sentence. A guard that only names a number is a bug report
+#: the reader cannot act on, and the switch that fixes this one is in the panel.
+BINDING_LIMIT_REMEDY = (
+    "draw a smaller level of detail, raise arp.lod.bias, keep less of the tree in "
+    "camera.clip, or turn arp off -- the shipped path draws the frame either way"
+)
+
+
+def binding_limit(device: Any) -> Optional[int]:
+    """The largest buffer ``device`` may bind as a storage buffer, or ``None``.
+
+    The ceiling that matters for the merged streams: all four are bound as storage, so the
+    smallest of the reported limits is the one a bind group is checked against. ``None`` for
+    a device that names none -- a stand-in, an old binding, a query that failed -- because an
+    invented ceiling would refuse frames the device accepts, which is the same class of harm
+    as binding past one.
+    """
+    limits = getattr(device, "limits", None)
+    if limits is None:
+        return None
+    found: Optional[int] = None
+    for name in BINDING_LIMIT_KEYS:
+        value = None
+        try:
+            value = limits.get(name)
+            if value is None:
+                value = limits.get(name.replace("-", "_"))
+        except AttributeError:
+            value = getattr(limits, name.replace("-", "_"), None)
+        except Exception:  # noqa: BLE001 -- an unreadable limit is no limit
+            value = None
+        if value is None:
+            continue
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            continue
+        if number <= 0:
+            continue
+        found = number if found is None else min(found, number)
+    return found
+
+
+def binding_problems(sizes: Dict[str, int], limit: Optional[int]) -> List[str]:
+    """One sentence per stream ``sizes`` that ``limit`` cannot bind.
+
+    Each line names the role, the byte count that was planned, the ceiling, the device key
+    the ceiling came from and what to do about it. This is the whole point of the check: the
+    device reports an over limit binding by refusing the bind group, and a refused bind group
+    is a stage that renders nothing while the panel keeps showing a frame -- so the
+    explanation has to arrive before the binding does, in words.
+    """
+    if not limit:
+        return []
+    problems: List[str] = []
+    for role in (ROLE_VERTEX, ROLE_INDEX, ROLE_PARAMS, ROLE_TABLE):
+        try:
+            size = int(sizes.get(role, 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if size <= int(limit):
+            continue
+        _note(problems, "the arp stream %s would be %d bytes, over this device's storage "
+              "binding limit of %d bytes (device.limits['%s']), so the frame is refused "
+              "instead of bound: %s" % (
+                  role, size, int(limit), BINDING_LIMIT_KEYS[0], BINDING_LIMIT_REMEDY))
+    return problems
+
+
+def _binding_refusal(sizes: Dict[str, int], device: Any) -> Optional[ArpSourceError]:
+    """The error a build raises when ``device`` cannot bind ``sizes``, or ``None``.
+
+    One line even for several streams, because the renderer copies a build failure into a
+    frame note and into ``stats()['arp']['reason']`` verbatim.
+    """
+    problems = binding_problems(sizes, binding_limit(device))
+    if not problems:
+        return None
+    return ArpSourceError(_plain("; ".join(problems)))
 
 
 # ---------------------------------------------------------------------------
@@ -609,6 +717,54 @@ def _buffers_of(draw: Any) -> Tuple[Any, Any]:
     return vertex, index
 
 
+def _payload_key(geo: Any, draw: Any) -> Any:
+    """What one placement's merged bytes are decided by, so equal keys mean equal streams.
+
+    :class:`atreeviewer.render.geometry.GeometryCache` keys its *entries* on
+    ``(id(geo), transform_bytes, unit)`` and its packed host side streams on
+    ``(id(geo), unit, colors_declared)``: one representation drawn at many instance
+    transforms is many entries wrapped around ONE payload, and every attribute record and
+    every index run it uploads is the same bytes. Keying the merge on the entry (the old
+    ``id(geo)``) therefore copied identical payloads over and over -- 146 slices for 3
+    payloads on the shipped cherry tree, which is what pushed ``arp_vertices`` past the
+    device's binding ceiling and left the frame empty.
+
+    So the key names exactly the inputs the bytes are a function of: the decoded source the
+    weak reference resolves to, the drawn unit (``voxel`` and ``voxel_brick`` pack different
+    record counts from one cell set), the two declarations ``pack_geometry_payload`` branches
+    on, the kind and the record counts that say what the streams hold, and the two things
+    :func:`_hull_fill` reads off the draw -- whether it stands for voxels and what its local
+    hull is -- because a shared slice also shares the DFAO box weight it carries. It is
+    deliberately the same tuple the payload memo is keyed on, plus the fill inputs: no new
+    assumption about a geometry's immutability is added here that ``render/geometry.py`` does
+    not already make, and no byte is shared that the shipped upload did not already write
+    twice.
+
+    ``id(geo)`` is the answer when the source cannot be named. A geometry with a dead or
+    absent owner reference has nothing to vouch for its bytes against, so it keeps the old
+    per object placement: one extra slice, never a wrong one.
+    """
+    try:
+        owner = getattr(geo, "owner", None)
+        source = owner() if callable(owner) else None
+        if source is None:
+            return id(geo)
+        box = _local_box(draw)
+        return (
+            id(source),
+            str(getattr(geo, "kind", "")),
+            str(getattr(geo, "unit", "")),
+            bool(getattr(geo, "has_color", False)),
+            bool(getattr(geo, "has_tangent", False)),
+            int(getattr(geo, "vertex_count", 0) or 0),
+            int(getattr(geo, "index_count", 0) or 0),
+            bool(_kind_is_voxel(draw)),
+            b"" if box is None else np.ascontiguousarray(box, np.float32).tobytes(),
+        )
+    except Exception:  # noqa: BLE001 -- an unreadable key means no sharing, never a drop
+        return id(geo)
+
+
 def _extent_of(geo: Any, vertex_buffer: Any) -> Tuple[int, Optional[str]]:
     """``(vertex_count, problem)`` for one uploaded geometry.
 
@@ -660,6 +816,10 @@ class _VertexStage:
     #: Measured once with the placement because it is a property of the geometry and not
     #: of the range, and it is the DFAO box table that spends it.
     box_fill: float = 1.0
+    #: The decoded source :attr:`key` was taken from, when there was one. The plan pins it
+    #: the way it pins the geometry: an ``id()`` is only a key while the object behind it
+    #: lives, and a payload key outlives its entry's buffer if nothing holds the asset.
+    source: Any = None
 
 
 @dataclass
@@ -746,14 +906,20 @@ def plan(draws: Optional[Sequence[Any]], state: Any = None, geometry: bool = Tru
     relies on are checkable with no adapter present, which is what lets
     ``tests/test_advrender_sources.py`` assert them on a machine whose driver is missing.
 
+    The dedup is by payload content rather than by geometry object: ``counts["geoms"]`` is how
+    many slices ``arp_vertices`` needs, ``counts["geometries"]`` how many distinct geometries
+    were drawn, and the difference ``counts["payload_shares"]`` is the placements that rode on
+    a slice somebody else staged. Those three are the difference between a merged stream that
+    fits the device and one 2.4 GB of it.
+
     ``geometry`` says whether the merged vertex and index streams are about to be written.
     When it is false they are not, so a geometry whose upload cannot be copied has its host
     side re-pack skipped: :func:`_cpu_payload` re-packs and serialises the whole attribute
     block, which is the only reason ``plan`` is expensive at all, and the bytes it makes would
-    be thrown away. ``verdicts`` is where the answer survives instead -- a mapping from
-    ``id(geo)`` to ``(record_count, stageable, notes)`` -- so the drop decision, the notes that
-    explain it and the resulting record layout are the same as if the pack had run. A geometry
-    the verdicts do not know, or know at a different vertex count, is packed anyway.
+    be thrown away. ``verdicts`` is where the answer survives instead -- a mapping from a
+    :func:`_payload_key` to ``(record_count, stageable, notes)`` -- so the drop decision, the
+    notes that explain it and the resulting record layout are the same as if the pack had run.
+    A geometry the verdicts do not know, or know at a different vertex count, is packed anyway.
     """
     notes: List[str] = []
     counts: Dict[str, int] = {
@@ -761,6 +927,8 @@ def plan(draws: Optional[Sequence[Any]], state: Any = None, geometry: bool = Tru
         "indices": 0,
         "draws": 0,
         "geoms": 0,
+        "geometries": 0,
+        "payload_shares": 0,
         "dropped": 0,
         "dropped_no_geometry": 0,
         "dropped_released": 0,
@@ -771,13 +939,21 @@ def plan(draws: Optional[Sequence[Any]], state: Any = None, geometry: bool = Tru
         "index_pad": 0,
         "cpu_staged": 0,
         "payload_skips": 0,
+        "index_reuses": 0,
         "mesh": 0,
         "voxel": 0,
         "ground": 0,
     }
     result = _Plan(counts=counts, notes=notes)
-    seen: Dict[int, _VertexStage] = {}
+    seen: Dict[Any, _VertexStage] = {}
     broken: set = set()
+    #: Distinct ``GpuGeometry`` objects that reached the table. The difference against
+    #: ``geoms`` is the sharing, and a reader has to be able to tell 146 placements of 3
+    #: payloads from 3 placements of 3 payloads.
+    placed: set = set()
+    #: One index run per (payload, range), so the placements of a payload that draw the
+    #: same material range point at one copy rather than at N identical ones.
+    runs: Dict[Tuple[Any, int, int], _IndexStage] = {}
     cursor_records = 0
     cursor_indices = 0
     for position, draw in enumerate(draws or ()):
@@ -787,7 +963,7 @@ def plan(draws: Optional[Sequence[Any]], state: Any = None, geometry: bool = Tru
             counts["dropped_no_geometry"] += 1
             _note(notes, "draw %d names no geometry, so it is not in the arp table" % position)
             continue
-        key = id(geo)
+        key = _payload_key(geo, draw)
         if key in broken:
             counts["dropped"] += 1
             counts["dropped_unstageable"] += 1
@@ -830,7 +1006,7 @@ def plan(draws: Optional[Sequence[Any]], state: Any = None, geometry: bool = Tru
             continue
         stage = seen.get(key)
         if stage is None:
-            # One placement per geometry, so the decision to copy or to re-pack is made once
+            # One placement per payload, so the decision to copy or to re-pack is made once
             # too, and a failure here costs the whole representation rather than one range.
             record_count, problem = _extent_of(geo, vertex_buffer)
             copyable = _copyable(vertex_buffer) and _copyable(index_buffer)
@@ -870,9 +1046,11 @@ def plan(draws: Optional[Sequence[Any]], state: Any = None, geometry: bool = Tru
                         counts["dropped_unstageable"] += 1
                         continue
                 counts["cpu_staged"] += 1
+            owner = getattr(geo, "owner", None)
             stage = _VertexStage(
                 key=key,
                 geo=geo,
+                source=(owner() if callable(owner) else None),
                 vertex_buffer=vertex_buffer,
                 index_buffer=index_buffer,
                 vertex_base=cursor_records,
@@ -886,6 +1064,7 @@ def plan(draws: Optional[Sequence[Any]], state: Any = None, geometry: bool = Tru
             result.vertices.append(stage)
             cursor_records += record_count
             counts["geoms"] += 1
+        placed.add(id(geo))
         words = _param_words(getattr(draw, "params_row", None))
         params_row = NO_PARAMS
         if words is None:
@@ -930,16 +1109,26 @@ def plan(draws: Optional[Sequence[Any]], state: Any = None, geometry: bool = Tru
         material = _lane(words, "material_index")
         if material is None:
             material = _u32(getattr(draw, "material_index", NO_NODE))
-        index_base = cursor_indices
-        pad = (-index_count) % INDICES_PER_PRIMITIVE
-        counts["index_pad"] += pad
-        cursor_indices += index_count + pad
-        result.indices.append(_IndexStage(
-            stage=stage,
-            src_offset=first_index * 4,
-            dst_offset=index_base * 4,
-            byte_count=index_count * 4,
-        ))
+        run = runs.get((key, first_index, index_count))
+        if run is None:
+            # A run of a payload is copied once, however many placements draw it, and the
+            # pad keeps every run in the stream starting on a primitive boundary so a row's
+            # ``prim_base`` stays ``index_base / 3`` for the merged buffer.
+            index_base = cursor_indices
+            pad = (-index_count) % INDICES_PER_PRIMITIVE
+            counts["index_pad"] += pad
+            cursor_indices += index_count + pad
+            run = _IndexStage(
+                stage=stage,
+                src_offset=first_index * 4,
+                dst_offset=index_base * 4,
+                byte_count=index_count * 4,
+            )
+            runs[(key, first_index, index_count)] = run
+            result.indices.append(run)
+        else:
+            index_base = run.dst_offset // 4
+            counts["index_reuses"] += 1
         result.records.append(ArpDrawRecord(
             vertex_base=stage.vertex_base,
             index_base=index_base,
@@ -962,6 +1151,8 @@ def plan(draws: Optional[Sequence[Any]], state: Any = None, geometry: bool = Tru
         counts["voxel" if voxel else "mesh"] += 1
     counts["vertices"] = cursor_records
     counts["indices"] = cursor_indices
+    counts["geometries"] = len(placed)
+    counts["payload_shares"] = max(0, len(placed) - counts["geoms"])
     if _ground_enabled(state):
         # The analytic ground plane is no node and owns no geometry, so it is the last row,
         # with a range of no indices: a pass that walks the table for triangles skips it, a
@@ -981,10 +1172,18 @@ def plan(draws: Optional[Sequence[Any]], state: Any = None, geometry: bool = Tru
                   counts["cpu_staged"],
                   ", and %d of their re-packs were skipped because those streams were already "
                   "staged" % counts["payload_skips"] if counts["payload_skips"] else ""))
+    if counts["payload_shares"]:
+        _note(notes, "%d of the %d geometries drawn are placements of a payload the merged "
+              "streams already hold, so they share its attribute slice and its index runs "
+              "instead of taking one each" % (
+                  counts["payload_shares"], counts["geometries"]))
     if counts["dropped"]:
         _note(notes, "%d draw records were left out of the arp table this build"
               % counts["dropped"])
-    result.pinned = tuple([stage.geo for stage in result.vertices] + list(draws or ()))
+    result.pinned = tuple(
+        [stage.geo for stage in result.vertices]
+        + [stage.source for stage in result.vertices if stage.source is not None]
+        + list(draws or ()))
     return result
 
 
@@ -1360,7 +1559,12 @@ class ArpSourceCache:
         return int(self._capacities.get(role, 0))
 
     def buffer_for(self, role: str, size: int, device: Any = None) -> Any:
-        """The pooled buffer for ``role``, grown to at least ``size`` bytes."""
+        """The pooled buffer for ``role``, grown to at least ``size`` bytes.
+
+        Never grown past :func:`binding_limit`, and :class:`ArpSourceError` when ``size``
+        itself is past it: a short buffer is a bind group that fails, and a frame that fails
+        at the binding is a frame that draws nothing.
+        """
         if self.disposed:
             raise ArpSourceError("the arp source cache is disposed: build a new one")
         if device is not None:
@@ -1373,8 +1577,21 @@ class ArpSourceCache:
         held = self._buffers.get(role)
         if held is not None and self._capacities[role] >= needed:
             return held
+        # A pool grows by a factor, and a factor overshoots a ceiling. Growing past the
+        # binding limit would allocate a buffer the very next bind group refuses, which is
+        # the failure this module exists to name, so the growth stops at the limit and a need
+        # the limit cannot hold is refused here rather than at the binding.
+        limit = binding_limit(self._device)
+        if limit and needed > limit:
+            raise ArpSourceError(_plain(
+                "the arp stream %s needs %d bytes, over this device's storage binding limit "
+                "of %d bytes (device.limits['%s']), so it is not allocated: %s" % (
+                    role, needed, int(limit), BINDING_LIMIT_KEYS[0],
+                    BINDING_LIMIT_REMEDY)))
         current = self._capacities.get(role, 0)
         capacity = needed if not current else max(needed, _round4(int(current * self._growth)))
+        if limit:
+            capacity = min(capacity, _round4(int(limit)))
         usage = 0
         for name in BUFFER_USAGES[role]:
             usage |= int(getattr(wgpu.BufferUsage, name))
@@ -1753,7 +1970,8 @@ def geometry_signature(draws: Optional[Sequence[Any]]) -> Tuple[Any, ...]:
     a key of the geometry only.
 
     What the tuple names is everything :func:`plan` reads to lay the streams out: the draw
-    order, the identity of each geometry, how much of it is copied where, whether it is a
+    order, the payload each geometry shares (which decides how many slices the layout needs),
+    the identity of each geometry, how much of it is copied where, whether it is a
     voxel representation, and whether its upload buffer died. ``render/geometry.py`` writes a
     representation's vertex and index buffers once, at :mod:`atreeviewer.render.geometry`
     lines 1394 and 1403, and never rewrites them in place, so ``id(geo)`` is a content key and
@@ -1767,6 +1985,9 @@ def geometry_signature(draws: Optional[Sequence[Any]]) -> Tuple[Any, ...]:
         vertex_buffer, index_buffer = _buffers_of(draw)
         key.append((
             id(geo) if geo is not None else 0,
+            # The payload, not just the entry: two caches that disagree about which of their
+            # placements share a slice would otherwise vouch for the same layout key.
+            _payload_key(geo, draw) if geo is not None else 0,
             _i32(getattr(draw, "node", NO_NODE)),
             _u32(getattr(draw, "representation_index", 0)),
             _u32(getattr(draw, "index_count", 0)),
@@ -1916,6 +2137,11 @@ def build(device: Any, draws: Optional[Sequence[Any]], cache: Optional[ArpSource
     A build whose signature and revision already match what the cache holds returns the same
     object without touching the device; ``cache.stats()["reuses"]`` is the counter that says so.
     Anything else re-plans and restages, growing a stream only when the need outgrew it.
+
+    Raises :class:`ArpSourceError` before allocating anything when a planned stream would be
+    larger than :func:`binding_limit`, with the byte count, the limit and the remedy in the
+    message. ``counts["binding_limit"]`` of a set that did build is that ceiling, or ``-1``
+    for a device that names none.
     """
     if device is None:
         raise ArpSourceError("arp sources need a wgpu device to merge buffers into")
@@ -1943,6 +2169,13 @@ def build(device: Any, draws: Optional[Sequence[Any]], cache: Optional[ArpSource
         verdicts = {} if stage_geometry else cache.payload_verdicts()
     merged = plan(draws, state, geometry=stage_geometry, verdicts=verdicts)
     sizes = _stream_sizes(merged)
+    refusal = _binding_refusal(sizes, device)
+    if refusal is not None:
+        # Before a byte is allocated: wgpu's own answer to this is a bind group that will not
+        # build, a stage that encodes no frame and a picture that is black while the panel
+        # still says arp is on. The renderer turns this into the note the switch explains
+        # itself with, and draws the frame the shipped path draws.
+        raise refusal
     buffers = {
         role: _create(device, role, sizes[role], cache)
         for role in (ROLE_VERTEX, ROLE_INDEX, ROLE_PARAMS, ROLE_TABLE)
@@ -1954,6 +2187,9 @@ def build(device: Any, draws: Optional[Sequence[Any]], cache: Optional[ArpSource
         verdicts = {}
         merged = plan(draws, state, geometry=True, verdicts=verdicts)
         sizes = _stream_sizes(merged)
+        refusal = _binding_refusal(sizes, device)
+        if refusal is not None:
+            raise refusal
         buffers = {
             role: _create(device, role, sizes[role], cache)
             for role in (ROLE_VERTEX, ROLE_INDEX, ROLE_PARAMS, ROLE_TABLE)
@@ -1964,6 +2200,7 @@ def build(device: Any, draws: Optional[Sequence[Any]], cache: Optional[ArpSource
     counts["table_bytes"] = len(merged.records) * DRAW_BYTES
     counts["vertex_bytes"] = sum(stage.record_count for stage in merged.vertices) * VERTEX_STRIDE
     counts["index_bytes"] = merged.counts["indices"] * 4
+    counts["binding_limit"] = int(binding_limit(device) or -1)
     counts["params_bytes"] = len(merged.rows) * DRAW_PARAMS_SIZE
     draw_set = ArpDrawSet(
         device,
