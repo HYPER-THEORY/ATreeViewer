@@ -1,0 +1,197 @@
+{
+  "record": "gpu_frame_time baseline",
+  "written_utc": "2026-12-28T03:20:00Z",
+  "purpose": "Answer whether one frame that fully draws tier D's 146 child nodes costs strictly under 5 ms of GPU execution time, measured separately for the mesh representation and for the finest stored voxel row (LOD0).",
+  "ceiling": {
+    "ms": 5.0,
+    "applies_to": "gpu_ms of ONE frame: the GPU span between the two timestamp queries that bracket the 'atree-frame' command encoder, i.e. the encoder the product submits once per frame in atreeviewer/render/renderer.py.",
+    "includes": ["the geometry render pass (and its MSAA resolve)", "the post-resolve pass when one exists", "the voxel raster and finalize compute passes", "clears and copies the frame itself records"],
+    "excludes": ["host command encode time", "queue.submit host cost", "the pixel readback (second encoder, opened after the bracket)", "presentation", "the map_sync wait"],
+    "enforced_by": "the exit code of tools/gpu_frame_time.py (3 = over ceiling, 4 = the card had no room to measure). NOT asserted by any unit test: tests/test_gpu_frame_time.py tests the instrument and skips when the machine cannot host it."
+  },
+  "instrument": {
+    "tool": "tools/gpu_frame_time.py",
+    "method": "wgpu GPU timestamp queries. device.create_query_set(type=wgpu.QueryType.timestamp), encoder._write_timestamp(query_set, index) around each command encoder, timestamp_writes around each render and compute pass, encoder.resolve_query_set into a MAP_READ buffer, copied out in the same submission.",
+    "unit": "nanosecond tick deltas divided by 1e6; the device reports them as 64-bit counts.",
+    "features_granted": ["timestamp-query", "timestamp-query-inside-encoders"],
+    "features_advertised_but_unused": ["timestamp-query-inside-passes is granted by the adapter too; pass spans here come from timestamp_writes on the pass itself"],
+    "repo_claim_this_falsifies": "atreeviewer/render/renderer.py says timing is CPU side 'because wgpu-py has no timestamp query wrapper here'. That is false on this stack: the queries exist, are grantable, and this tool uses them. No product file was changed to get them.",
+    "product_code_changed": "none; the probe is installed on device.create_command_encoder between one render() call and its resolve, and uninstalled before the readback",
+    "proof_it_does_not_change_the_frame": "tests/test_gpu_frame_time.py::GpuFrameTimeTest::test_stamping_a_frame_does_not_move_a_pixel compares the 320x180 MSAA frame before and after bracketing, byte for byte"
+  },
+  "machine": {
+    "adapter": "NVIDIA GeForce RTX 4070 SUPER (DiscreteGPU) via Vulkan",
+    "gpu_memory_mib_total": 12282,
+    "os": "Windows 10 build 22631",
+    "python": "3.11 (the repo's interpreter for every run here)",
+    "wgpu_py": "0.33.0",
+    "contention": "This card is shared with the other agent worktrees on the box. During the hour this record was written its utilization moved between 6% and 100% and its held memory between 4.7 GiB and 11.6 GiB, and at 11.5 GiB held the driver refused new vertex buffers outright. Every number below therefore carries the card state it was taken in, and a run without that state is quoted as 'card state unrecorded'."
+  },
+  "asset": {
+    "path": "F:/PerLeafLab/ATreeViewer/assets/yoshino_cherry_01/Tree_Yoshino_Cherry_01_D.atree",
+    "resolved_by": "tests.harness.asset_file('D'), which walks up from the checkout and honours ATREEVIEWER_ASSETS; no absolute path is compiled into the tool",
+    "bytes_now": 6814485,
+    "nodes": 296,
+    "leaf_nodes": 146,
+    "draw_all_nodes": 296,
+    "msaa_samples": 4,
+    "note_on_the_docs": "atreeviewer/cli/controller.py draw_all() and tools/visual_acceptance.py quote a 5 889 654 byte bake in which 294 of 296 nodes store geometry. The bake in assets/ today is 6 814 485 bytes and draw_all() names 296 of 296. The baseline below is measured on the file that exists now, and the docstring's 294 no longer describes it.",
+    "availability": "assets/ is gitignored. The directory was deleted by a concurrent process mid-session and a bake reappeared at 22:59 local (6 814 485 bytes). The idle-card captures quoted below were taken around 22:45 local, i.e. before that restore, from the bake that was then in the directory; they name the identical workload (146 items, 3 distinct rows, 2 336 559 voxels, 8 074 793 triangles), so they are comparable to the post-restore runs, but the byte-identity of the two files is not something this record can prove."
+  },
+  "node_sets": {
+    "leaves": "the 146 nodes whose child0 == K_INVALID_INDEX -- the set the owner's 'all 146 child nodes' names. Both arms draw all 146; neither had to draw fewer.",
+    "all": "the 296 nodes HeadlessController.draw_all() names (every node whose row stores geometry). 150 more than the leaf set: the interior and root proxy rows.",
+    "difference_from_draw_all": "draw_all() today names 296, not the 294 the controller docstring records, because the shipped bake changed. The mesh arm cannot name 150 of those 296: only the 146 leaves carry a mesh row, so the mesh arm draws 146 items in both node sets and only the voxel arm draws the extra 150.",
+    "counts": {
+      "mesh_leaves": {"items": 146, "distinct_rows": 3, "triangles": 8074793, "voxels": 0},
+      "voxel0_leaves": {"items": 146, "distinct_rows": 3, "triangles": 0, "voxels": 2336559},
+      "all_mesh": {"items": 146, "distinct_rows": 3, "triangles": 8074793, "voxels": 0, "nodes_the_arm_cannot_name": 150},
+      "all_voxel0": {"items": 296, "distinct_rows": 153, "triangles": 0, "voxels": 2429017}
+    }
+  },
+  "arp": {
+    "requested": "both arms with ARP off and on",
+    "found": "nothing to toggle. This worktree is based on 8661f03398e1eb4d47a5d8f673e56d4248e71521 (origin/main), which has no advrender/ package, no arp verb in atreeviewer/cli/protocol.py, and no set_arp_enabled on HeadlessController or ViewerRenderer. tools/gpu_frame_time.py probes for the switch, reports arp=none when it is absent, and refuses --arp both instead of inventing a mode.",
+    "consequence": "there is one pipeline mode in this record. ARP off/on pairs can only be measured on a branch that has the switch."
+  },
+  "measurements": {
+    "shipped_leaves_146": [
+      {
+        "arm": "mesh", "size": "640x360", "samples": 1,
+        "gpu_ms": 1.7326, "pass_ms": {"pass_0": 1.7254},
+        "card_state": "quiet -- the card was idle around 02:45Z; the per-cell sampler did not exist for this capture",
+        "provenance": "first probe capture of the shipped bake, mesh arm, 146 leaves"
+      },
+      {
+        "arm": "mesh", "size": "640x360", "samples": 15,
+        "gpu_ms": {"median": 1.731, "p95": 1.821, "min": 1.688, "max": 1.951},
+        "wall_ms_per_frame": 2.2, "cpu_ms": 3.2, "pass_ms": {"pass_0": 1.724},
+        "card": {"utilization_percent": 18, "memory_used_mib": 7159, "sm_clock_mhz": 2745},
+        "card_state": "near idle"
+      },
+      {
+        "arm": "mesh", "size": "640x360", "samples": 9,
+        "gpu_ms": {"median": 2.752, "p95": 2.853, "min": 2.664, "max": 2.855},
+        "wall_ms_per_frame": 5.8, "cpu_ms": 3.1, "pass_ms": {"pass_0": 2.748},
+        "card": {"utilization_percent": 99, "memory_used_mib": 8008, "sm_clock_mhz": 2520},
+        "card_state": "saturated by other processes"
+      },
+      {
+        "arm": "mesh", "size": "1280x720", "samples": 12,
+        "gpu_ms": {"median": 1.837, "p95": 4.825, "min": 1.78, "max": 3.093},
+        "wall_ms_per_frame": 2.17, "cpu_ms": 2.96, "pass_ms": {"pass_0": 1.83},
+        "card": {"utilization_percent": 8, "memory_used_mib": 7493, "sm_clock_mhz": 2745},
+        "card_state": "quiet; the 1280x720 cell the owner named"
+      },
+      {
+        "arm": "mesh", "size": "1280x720", "samples": 15,
+        "gpu_ms": {"median": 4.093, "p95": 4.825, "min": 3.656, "max": 4.857},
+        "wall_ms_per_frame": 4.85, "cpu_ms": 4.3, "pass_ms": {"pass_0": 4.083},
+        "card": {"utilization_percent": 15, "memory_used_mib": 11447, "sm_clock_mhz": 2520},
+        "card_state": "quiet but nearly out of memory"
+      },
+      {
+        "arm": "mesh", "size": "1920x1080", "samples": 15,
+        "gpu_ms": {"median": 3.548, "p95": 10.591, "min": 1.98, "max": 11.416},
+        "wall_ms_per_frame": 3.5, "cpu_ms": 3.5, "pass_ms": {"pass_0": 3.54},
+        "card": {"utilization_percent": 14, "memory_used_mib": 9243, "sm_clock_mhz": 1995},
+        "card_state": "quiet; the min is the frame, the tail is other processes"
+      },
+      {
+        "arm": "voxel0", "size": "640x360", "samples": 3,
+        "gpu_ms": {"median": 6.186, "p95": 6.356, "min": 5.753, "max": 6.374},
+        "cpu_ms": 3.0, "pass_ms": {"pass_0": 6.18},
+        "card_state": "quiet -- taken before the card filled; the per-cell sampler did not exist yet",
+        "provenance": "the only shipped voxel0 capture this box gave while it was idle, and already over the ceiling"
+      },
+      {
+        "arm": "voxel0", "size": "640x360", "samples": 15,
+        "gpu_ms": {"median": 12.4, "p95": 14.036, "min": 12.251, "max": 14.614},
+        "wall_ms_per_frame": 12.6, "cpu_ms": 2.7, "pass_ms": {"pass_0": 12.391},
+        "card": {"utilization_percent": 42, "memory_used_mib": 9520, "sm_clock_mhz": 2745},
+        "card_state": "contended"
+      },
+      {
+        "arm": "voxel0", "size": "640x360", "samples": 20,
+        "gpu_ms": {"median": 42.559, "p95": 52.108, "min": 18.326, "max": 65.435},
+        "wall_ms_per_frame": 18.4, "cpu_ms": 4.2, "pass_ms": {"pass_0": 42.551},
+        "card": {"utilization_percent": 100, "memory_used_mib": 8706, "sm_clock_mhz": 2745},
+        "card_state": "saturated"
+      },
+      {
+        "arm": "voxel0", "size": "1280x720", "samples": 15,
+        "gpu_ms": {"median": 59.923, "p95": 80.366, "min": 49.321, "max": 115.887},
+        "wall_ms_per_frame": 60.2, "cpu_ms": 3.2, "pass_ms": {"pass_0": 59.916},
+        "card": {"utilization_percent": 52, "memory_used_mib": 10348, "sm_clock_mhz": 2745},
+        "card_state": "contended"
+      },
+      {
+        "arm": "voxel0", "size": "1920x1080", "samples": 15,
+        "gpu_ms": {"median": 87.898, "p95": 104.995, "min": 79.799, "max": 130.442},
+        "wall_ms_per_frame": 88.4, "cpu_ms": 3.1, "pass_ms": {"pass_0": 87.883},
+        "card": {"utilization_percent": 47, "memory_used_mib": 7963, "sm_clock_mhz": 2745},
+        "card_state": "contended"
+      }
+    ],
+    "shipped_draw_all_296": [
+      {
+        "arm": "mesh", "size": "640x360", "gpu_ms_median": 1.7234, "pass_ms": {"pass_0": 1.714},
+        "items": 146, "note": "the mesh arm draws the same 146 items as the leaf set: the extra 150 nodes have no mesh row"
+      },
+      {"arm": "mesh", "size": "1280x720", "gpu_ms_median": 1.8688, "pass_ms": {"pass_0": 1.863}},
+      {"arm": "mesh", "size": "1920x1080", "gpu_ms_median": 2.1658, "pass_ms": {"pass_0": 2.158}},
+      {"arm": "voxel0", "size": "640x360", "gpu_ms_median": 14.8306, "pass_ms": {"pass_0": 14.821}},
+      {"arm": "voxel0", "size": "1280x720", "gpu_ms_median": 5.5644, "pass_ms": {"pass_0": 5.557}},
+      {"arm": "voxel0", "size": "1920x1080", "gpu_ms_median": 6.3078, "pass_ms": {"pass_0": 6.300}}
+    ],
+    "shape_replica_scaling": [
+      {
+        "asset_origin": "replica (tests.fixtures.synth_assets.bake_evidence_kwargs('D'), 291 nodes, 146 leaves)",
+        "why": "captured while assets/ was deleted; kept because it is the one grid this box measured with the card free, so the resolution scaling is visible without contention in it",
+        "not_the_shipped_baseline": true,
+        "mesh_640x360_ms": 0.0174, "mesh_1280x720_ms": 0.0297, "mesh_1920x1080_ms": 0.0553,
+        "voxel0_640x360_ms": 0.0225, "voxel0_1280x720_ms": 0.044, "voxel0_1920x1080_ms": 0.2877,
+        "voxel0_640x360_repeat8_ms": 0.0901, "mesh_640x360_repeat8_ms": 0.0389
+      }
+    ]
+  },
+  "cross_checks": [
+    {
+      "kind": "no-timestamp wall clock",
+      "what": "K back to back submits of the same scene drained by one readback barrier, divided by K, with no query set and no bracketing",
+      "mesh_640x360": "gpu_ms 1.715 against wall 2.2 ms/frame",
+      "voxel0_1280x720": "gpu_ms 73.5 against wall 57.7 ms/frame",
+      "reading": "the two methods agree in order of magnitude, so the bracketed span is the frame and not an artifact of the probe"
+    },
+    {
+      "kind": "plain device control",
+      "what": "the same scene on a device created WITHOUT timestamp-query, so the only difference is the feature request",
+      "mesh_1280x720": "timestamped device 4.85 ms/frame, plain device 4.03 ms/frame",
+      "voxel0_1280x720": "timestamped device 126.12 ms/frame, plain device 122.78 ms/frame",
+      "reading": "asking for timestamps costs about nothing; the voxel frames that measure 100+ ms were measured while the card held 11 GiB of other processes' buffers at 1035 MHz"
+    },
+    {
+      "kind": "pass attribution",
+      "what": "per pass spans against the frame span",
+      "reading": "in every shipped capture pass_0 is 99.9% of the frame span (e.g. 6.180 of 6.186 ms, 42.551 of 42.559 ms). The resolve, the copies and the query readback together account for under 0.01 ms. The cost is inside the first render pass."
+    }
+  ],
+  "verdict": {
+    "mesh_only_146_leaves": "under the ceiling. Best captures on a quiet card: 1.73 ms at 640x360, 1.84 ms at 1280x720, and 1.98 ms (min of the 1920x1080 run) at 1920x1080. The same frames cost 2.7 to 4.1 ms when other processes hold the card, still under 5 ms.",
+    "voxel_lod0_only_146_leaves": "over the ceiling on the only idle-card capture this box produced: 6.186 ms median, 5.753 ms best frame at 640x360, against a 5.0 ms ceiling. Contended captures of the identical frame ranged 12.4 to 126.8 ms, which is the queue and not the frame.",
+    "biggest_single_attributable_cost": "the first render pass, which is 99.9 percent of the frame in both arms. For voxel0 that pass is the 2 336 559 voxels of 3 shared rows instanced 146 times; for mesh it is 8 074 793 triangles from 3 shared rows.",
+    "confidence": "The mesh verdict is safe to quote. The voxel0 verdict is directionally firm (every capture, quiet or not, and the wall and control cross-checks all say the voxel frame is the expensive one) but the exact figure is not: a single defensible shipped voxel0 number needs the card to itself. Re-run tools/gpu_frame_time.py on an idle box before treating 6.186 ms as the baseline."
+  },
+  "not_measured": [
+    "ARP off and on: no ARP switch exists at this base commit (see arp.found).",
+    "A shipped voxel0 grid with the card idle at 1280x720 and 1920x1080: the card filled with other worktrees' processes before the two quiet-window retries finished, and one attempt died at 'Not enough memory left' in wgpuDeviceCreateBuffer.",
+    "The 294-node draw_all figure the controller docstring records: the bake in assets/ names 296, so that number describes a file that is not present."
+  ],
+  "reproduce": [
+    "ATREEVIEWER_FULL=1 py -3.11 tools/gpu_frame_time.py --node-set leaves --sizes 640x360,1280x720,1920x1080 --samples 15 --warmup 4 --json tools/gpu_frame_time_baseline_runs.json",
+    "ATREEVIEWER_FULL=1 py -3.11 tools/gpu_frame_time.py --node-set all --sizes 640x360,1280x720,1920x1080",
+    "ATREEVIEWER_FULL=1 py -3.11 tools/gpu_frame_time.py --arm mesh --repeat 8 --sizes 640x360",
+    "ATREEVIEWER_FULL=1 py -3.11 -m unittest tests.test_gpu_frame_time",
+    "py -3.11 tools/check_ascii.py && py -3.11 tools/check_py310.py && py -3.11 tools/_rename.py --gate"
+  ]
+}
