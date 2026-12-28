@@ -422,6 +422,20 @@ SHADOW_BIAS_TEXEL_FLOOR = 1.0
 #: measure a feature from (no caster boxes) can legitimately land outside.
 SHADOW_BIAS_TEXEL_BUDGET = (1.0, 3.0)
 
+#: The smallest moment blur radius that can move a tap, in map texels.
+#: ``arp_shadow_blur_axis`` offsets each tap by ``t * radius`` texels and floors the result onto
+#: a texel centre, so with ``radius`` under a half texel every tap -- including the two ends,
+#: which are the widest -- lands back on the texel it started from and the pass averages the
+#: painted map with itself. ``shadow.vsm_blur`` is published from 0.0 to 8.0 at step 0.1, so
+#: 0.1 .. 0.4 fall in that band: measured on the reference asset in one session, 0.1, 0.2 and 0.4
+#: draw bit identical frames (0 of 900x700x3 channels move) while 0.4 -> 0.5 moves 2948. They are
+#: not a gentler blur, they are no blur. A floor quoted and never enforced -- the request is what
+#: the pass is told -- and :meth:`ShadowStage._report_blur` is the sentence that says it, on the
+#: pattern of :data:`SHADOW_BIAS_TEXEL_FLOOR` above. The zero stop is not in the band it speaks
+#: for: ``reach <= 0.0`` takes the kernel's own identity branch before the weights are summed, so
+#: it skips the renormalisation the band still pays, and it is the row asking for no blur.
+SHADOW_BLUR_TEXEL_FLOOR = 0.5
+
 
 class ShadowVolume:
     """The resolved light volume for one frame: everything ArpShadow carries.
@@ -1120,6 +1134,12 @@ class ShadowStage:
         self._draw_calls_last = 0
         self._skipped_draws = 0
         self._blurs = 0
+        # The blur report: the radius the resident map was actually blurred with, and whether
+        # that radius could move a tap. ``_blur_painted_for`` is None while no map holds a blur
+        # -- before the first paint, and after a release -- so a caller can tell "blurred at 0"
+        # from "never blurred" the way 10.71 wants an empty answer spelled out.
+        self._blur_painted_for: Optional[float] = None
+        self._blur_floored = False
         self._probes = 0
         self._rebuilds = 0
         self._released = 0
@@ -1385,7 +1405,8 @@ class ShadowStage:
         """Record one frame's shadow work into ``encoder``.
 
         This is the reuse point. When the scene revision, the resolution, the light, the
-        volume extent, the variant and the caster count are all unchanged, no pass is
+        volume extent, the variant -- filter, tap count and, for vsm, the moment blur radius --
+        and the caster count are all unchanged, no pass is
         opened, no draw is issued and no buffer is written, and ``stats()["shadow_reused"]``
         grows instead. The draw count is what makes that provable rather than asserted: a
         cache hit leaves ``shadow_draw_calls`` where it was.
@@ -1407,6 +1428,10 @@ class ShadowStage:
             # resolution change came to miss the cache, repaint, and repaint the size it had
             # already had.
             edge = self.map_edge(targets)
+            # Before the cache decision, not after: the row is inert on a sub-texel radius
+            # whether or not this frame goes on to paint, and a note that only the paint route
+            # could add would be silent for exactly the frames a still session spends.
+            self._report_blur(edge)
             key = self._cache_key(
                 int(getattr(ctx, "scene_revision", 0) or 0),
                 state,
@@ -1494,7 +1519,11 @@ class ShadowStage:
 
         ``(revision, res, dir_hash, extent)`` is the contract's tuple; the variant and the
         caster count are added because both change what the map holds -- a vsm frame needs
-        the moment pair painted, and a draw set that gained a range gained a caster.
+        the moment pair painted, and a draw set that gained a range gained a caster. The blur
+        radius joins the variant for the same reason and no other: it is a value the vsm map is
+        painted *with*, so a key that left it out described a map the frame was not holding.
+        :meth:`_report_blur` is where a radius too small for the kernel to act is stated, and
+        ``stats()`` carries both numbers, so an inert tick of the row is visible without pixels.
         """
         volume = resolve_volume(
             state,
@@ -1516,7 +1545,16 @@ class ShadowStage:
             # Quantised at 1e-3 world units, well under one map texel at any resolution.
             round(volume.half, 3),
             tuple(int(round(part * 1000.0)) for part in volume.center),
-            (self._filter, self._taps),
+            # ``shadow.vsm_blur`` rides here as the third member of the variant pair because
+            # the radius reaches the map through the blur pass inside :meth:`paint` and through
+            # nothing else: a key that did not name it let a still frame reuse a map blurred with
+            # the previous value, which made the row inert until the light, the scene, the edge,
+            # the mode or the tap count happened to move. Read only for the vsm filter -- pcf and
+            # pcss never open the blur, so for them the tuple member is a constant and a radius
+            # the map cannot read costs no repaint. Quantised at 1e-3, an order under the row's
+            # 0.1 step: a table that hands back 2.3000000000000003 for 2.3 must not repaint.
+            (self._filter, self._taps,
+             round(float(self._blur_radius), 3) if self._filter == ARP_SHADOW_VSM else 0.0),
             _draw_signature(draws),
         )
 
@@ -1558,6 +1596,41 @@ class ShadowStage:
                 "compare is a wider distance than the caster's own feature, so a shadow detaches "
                 "from what casts it" % (worst, low, high)
             )
+
+    def _report_blur(self, resolution: int) -> None:
+        """Record what ``shadow.vsm_blur`` bought on this map, and say so when it bought nothing.
+
+        Two conditions, one sentence. The row is read by :meth:`_blur_pass` only, and only when
+        the filter is vsm, so a pcf or pcss frame has nothing to report -- ``params.py`` already
+        gates the row on the mode and the panel says why. For a vsm frame the one unreachable
+        part of the published range is the sub-texel band: the blur offsets every tap by a
+        fraction of ``radius`` texels and floors the result onto a texel centre, so under
+        :data:`SHADOW_BLUR_TEXEL_FLOOR` the pass runs, writes the map back, and writes the same
+        texels it read. That is the contract 10.101 shape -- the pass encoded, the counters moved
+        and no pixel changed -- so it is stated instead of left to the reader.
+
+        The radius is quoted in map texels, which is what the row says it is, so this floor is
+        the same at every ``shadow.resolution``. What a coarser map changes is how *little*
+        screen area half a texel of it covers, and the note names the map size so that the two
+        readings of "it still looks hard edged" can be told apart.
+        """
+        radius = float(self._blur_radius)
+        self._blur_floored = False
+        if self._filter != ARP_SHADOW_VSM:
+            return
+        # Zero is excluded on purpose: it is the row asking for no blur, the kernel takes its
+        # documented identity branch, and the switch did exactly what it was told. The dead band
+        # is the one that asks for a blur and cannot get one.
+        if not 0.0 < radius < SHADOW_BLUR_TEXEL_FLOOR:
+            return
+        self._blur_floored = True
+        self._note_once(
+            "shadow.vsm_blur is %.2f map texels, under the %.1f the blur kernel floors a tap "
+            "step to: every tap lands back on the texel it started from, so the pass averages "
+            "the painted map with itself and any stop in the band gives the same picture. At "
+            "shadow.resolution %d the row cannot soften an edge until it reaches %.1f"
+            % (radius, SHADOW_BLUR_TEXEL_FLOOR, int(resolution), SHADOW_BLUR_TEXEL_FLOOR)
+        )
 
     def notes(self) -> List[str]:
         """Degrade notes given this round, oldest first. Read, not consumed."""
@@ -1619,6 +1692,17 @@ class ShadowStage:
             "shadow_encode_ms": round(self._encode_ms, 4),
             "shadow_paint_ms": round(self._paint_ms, 4),
             "shadow_blur_ms": round(self._blur_ms, 4),
+            # The blur, as the map has it: the radius in force this frame, the radius the
+            # resident map was painted with, whether that radius could move a tap, and the floor
+            # the answer was measured against. ``shadow_blur`` != ``shadow_blur_painted`` on a vsm
+            # frame reads as a stale map, which is the exact shape this row used to have.
+            "shadow_blur": round(float(self._blur_radius), 4),
+            "shadow_blur_painted": (
+                None if self._blur_painted_for is None
+                else round(float(self._blur_painted_for), 4)
+            ),
+            "shadow_blur_floored": bool(self._blur_floored),
+            "shadow_blur_texel_floor": float(SHADOW_BLUR_TEXEL_FLOOR),
             "shadow_probe_ms": round(self._probe_ms, 4),
             "shadow_cpu_only": True,
         }
@@ -1775,6 +1859,10 @@ class ShadowStage:
         self._groups.clear()
         self._group_owner = ()
         self._blurred = False
+        # No attachments, so no blurred map to account for. Left as None rather than the last
+        # radius: the next frame has to paint, and a number that outlives the texture it
+        # describes is a report of something that is not there.
+        self._blur_painted_for = None
         if reason == "disabled":
             self._notes.append("shadow map released: shadow.enable is off")
 
@@ -2551,6 +2639,7 @@ class ShadowStage:
         )
         self._volume = volume
         self._report_bias(volume, bias_feature)
+        self._report_blur(volume.resolution)
         self.materialise(volume.resolution)
         self._adopt(targets)
         if self._filter == ARP_SHADOW_VSM:
@@ -2569,6 +2658,13 @@ class ShadowStage:
         drawn = self._paint_pass(encoder, groups, records[:count], stride, draws)
         if self._filter == ARP_SHADOW_VSM:
             self._blur_pass(encoder, groups)
+            # The map that exists now was blurred with this radius, and :meth:`encode` will not
+            # reuse it for any other. Recorded as measured rather than read back off the state
+            # table: ``stats()`` can then show a disagreement as ``shadow_blur`` differing from
+            # ``shadow_blur_painted`` instead of hiding it behind one number.
+            self._blur_painted_for = float(self._blur_radius)
+        else:
+            self._blur_painted_for = None
         self._paints += 1
         self._paint_ms += (time.perf_counter() - started) * 1000.0
         return drawn >= 0
