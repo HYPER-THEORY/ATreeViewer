@@ -5052,8 +5052,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     code, breach_lines, invalid_lines = run_verdict(verdicts, args.ceiling)
     thin_lines = thin_evidence_lines(verdicts)
     if breach_lines:
-        print("CEILING EXCEEDED (%.3f ms) by %d certified cell(s): %s" % (
-            args.ceiling, len(breach_lines), "; ".join(breach_lines)), file=sys.stderr)
+        # A thin cell keeps its breach on the line, marked NOT CERTIFIED, so a slow frame is
+        # never hidden by the gate; the count says how many of the breaches a reader may quote.
+        quotable = sum(1 for line in breach_lines if "NOT CERTIFIED" not in line)
+        print("CEILING EXCEEDED (%.3f ms) by %d cell(s), %d of them certified: %s" % (
+            args.ceiling, len(breach_lines), quotable, "; ".join(breach_lines)),
+            file=sys.stderr)
     if invalid_lines:
         print("%d of %d cells carry a defect and certify nothing: %s" % (
             len(invalid_lines), len(verdicts), "; ".join(invalid_lines)), file=sys.stderr)
