@@ -502,6 +502,37 @@ class TestArpFrame(unittest.TestCase):
         renderer.set_arp_enabled(True)
         return renderer, offscreen.render_to_array(renderer)
 
+    def two_body_renderer(self):
+        """A renderer holding two separate bodies, so one has something to occlude.
+
+        ``brick_voxel_geometry`` beside the cube: two nodes means two draw records means
+        two world boxes in the DFAO table, which is the smallest scene where a bounding
+        volume of one body stands between another body's surface and the sky. One body
+        cannot: its own box is the container of every one of its surfaces, and SPEC 5.4's
+        distance field is built from boxes, not from solids.
+        """
+        renderer = offscreen.make_renderer(WIDTH, HEIGHT, device=self.device)
+        self.addCleanup(renderer.dispose)
+        renderer.set_materials(self.trc._STATE["default_materials"])
+        renderer.set_items([self.trc._STATE["cube_item"], self.trc._STATE["voxel_item"]])
+        renderer.set_camera(*self.trc._STATE["scene_camera"])
+        renderer.set_background_enabled(False)
+        return renderer
+
+    def two_body_arp_frame(self, **over):
+        """The two body scene through the bypass chain."""
+        renderer = self.two_body_renderer()
+        state = arp_params.defaults()
+        state["enable"] = True
+        state.update({"ground.enable": False, "shadow.enable": False,
+                      "gtao.enable": False, "contact.enable": False,
+                      "dfao.enable": False, "taa.enable": False,
+                      "light.ambient_intensity": 1.0})
+        state.update(over)
+        renderer.set_arp_params(state)
+        renderer.set_arp_enabled(True)
+        return renderer, offscreen.render_to_array(renderer)
+
     def visibility_draws(self, renderer):
         """How many table rows the visibility raster was handed for this frame."""
         members = dict(renderer._arp.stage("visibility").members)
@@ -865,63 +896,77 @@ class TestArpFrame(unittest.TestCase):
                               int(np.where(ship_mask.any(axis=0))[0].max())))
 
     def test_the_dfao_group_darkens_the_picture_monotonically(self):
-        """SPEC 5.4's composite is ``min(gtao, dfao) * contact``, and DFAO is the live term.
+        """SPEC 5.4's composite is ``min(gtao, dfao) * contact``: a live term, and a law.
 
-        ``dfao.range`` is the ray length in scene radii: a zero range samples nothing,
-        and the composite treats an absent term as one, so ``dfao.range`` 0 has to be
-        *byte identical* to turning the group off rather than merely close to it -- the
-        exact form of SPEC 5.4's rule, which ``tests/test_advrender_ao.py`` pins at the
-        composite's own arithmetic and this pins in a real frame. ``dfao.power`` acts on a
-        value already in ``[0,1]``, so raising it can only darken, and that chain is
-        strictly monotone over the whole domain (0.25, 1.0, 2.0, 4.0 give frame means
-        29.2564, 24.1694, 18.148, 9.7101). ``dfao.steps`` and ``dfao.resolution`` have to
-        move something, which is what keeps the group's remaining keys from being quietly
-        dead.
+        The law first, because it is what the box source forces. ``cs_dfao_build`` is fed
+        per-draw axis-aligned bounding boxes, and a box says where a draw's geometry lives,
+        not that the space inside it is solid. So the occupied stretch a ray starts inside
+        is the surface's own container and cannot hide the sky from the thing it contains.
+        A lone body is therefore the exact test of that: one box, every surface inside it or
+        outside it by a lift, and no second container anywhere. On the cube fixture with the
+        ground off, turning DFAO on has to change *no texel at all* -- measured 0, and 33088
+        of 144000 before the rule existed, which was the pass reading its own box through
+        grazing rays and is the same arithmetic that painted a foliage asset's canopy near
+        black and a branch box's footprint onto the floor.
 
-        The range knob gets a shorter chain than the domain, and the reason is the
-        estimator's own: occlusion over a ball of radius r only grows with r if the samples
-        at r are nested in the samples at a larger radius, and a march of a fixed
-        ``dfao.steps`` places its samples at fractions of the range, so doubling the range
-        doubles the step and changes which geometry is between them. Within the resolved
-        part the means fall strictly (0.0, 0.12, 0.25, 0.5 give 31.0434, 25.4328, 24.1694,
-        23.4318); past it they do not, and the measured reversal is recorded rather than
-        hidden -- 0.75 gives 23.6423 and 1.0 gives 23.529, i.e. a longer ray ends up
-        brighter by 0.9 per cent of the frame mean. The same aliasing shows in the step
-        count at a fixed default range (2, 6, 16 steps give 23.868, 24.1694, 24.2943, which
-        is neither monotone nor flat), so this is a property of a fixed-step march and not
-        of one knob: worth a note in the parameter help, not a failure here. What the case
-        does assert at the top of the domain is the weaker statement that has to hold for
-        any sampling -- a range of 1 still darkens against a range of 0.
+        The darkening claims then need a scene with two containers, which is what
+        ``two_body_arp_frame`` is: the cube and the brick body on a fitted scene camera, two
+        nodes, two world boxes, so one body's bounds stand between the other's surfaces and
+        the sky. There the group is live and ordered. ``dfao.range`` 0 samples nothing and the
+        composite treats an absent term as one, so it is byte identical to the group being
+        off -- the exact form of SPEC 5.4's rule that ``tests/test_advrender_ao.py`` pins at
+        the composite's arithmetic. Over the whole domain the range chain falls strictly
+        (0.0, 0.12, 0.25, 0.5, 1.0 give 27.3945, 27.3751, 27.3341, 27.2553, 27.2342) and the
+        texels it moves grow with it (0, 935, 2185, 4387, 4945); ``dfao.power`` acts on a
+        value already in ``[0,1]`` so raising it can only darken, and it does (0.25, 1.0,
+        2.0, 4.0 give 27.3769, 27.3341, 27.2797, 27.1782). ``dfao.steps`` and
+        ``dfao.resolution`` each move texels against the default arm (1999 and 1026), which is
+        what keeps the group's remaining keys from being quietly dead.
+
+        The old arm of this case ran the same chains on the single cube and recorded them as
+        frame means 31.0434 down to 23.4318 with a reversal past range 0.5. Those numbers were
+        the self-occlusion: a march that stops on its own container resolves every knob
+        against the surface it started in, so it never empties out and its step aliasing
+        showed as a non-monotone tail. With the container rule the reversal is gone (the
+        chain above is monotone over the whole domain, not a shortened part of it), and the
+        fixed-step sampling caveat that the reversal used to carry now has no measured
+        instance in this scene, so it is stated where it belongs -- in the sampler's comment
+        in ``arp_ao.wgsl`` -- rather than asserted from a picture.
         """
-        off = {"gtao.enable": False, "contact.enable": False, "ground.enable": False}
-        _a, field_off = self.arp_frame(**dict(off, **{"dfao.enable": False}))
-        armed, field_on = self.arp_frame(**dict(off, **{"dfao.enable": True}))
-        _c, zero_range = self.arp_frame(**dict(off, **{"dfao.enable": True,
-                                                      "dfao.range": 0.0}))
+        cube_off = {"gtao.enable": False, "contact.enable": False, "ground.enable": False,
+                    "shadow.enable": False, "taa.enable": False}
+        _a, lone_off = self.arp_frame(**dict(cube_off, **{"dfao.enable": False}))
+        _b, lone_on = self.arp_frame(**dict(cube_off, **{"dfao.enable": True}))
+        self.assertEqual(0, self.changed_texels(lone_off, lone_on),
+                         "DFAO darkened %d texels of a lone body, which has no container but "
+                         "its own: a bounding box is not a solid, so its own surfaces are not "
+                         "occluded by it"
+                         % self.changed_texels(lone_off, lone_on))
+
+        _c, field_off = self.two_body_arp_frame()
+        armed, field_on = self.two_body_arp_frame(**{"dfao.enable": True})
+        _d, zero_range = self.two_body_arp_frame(**{"dfao.enable": True, "dfao.range": 0.0})
         self.assertEqual(0, self.changed_texels(field_off, zero_range),
                          "dfao.range 0 differs from the group being off in %d texels, so a "
                          "zero term is not the neutral value the composite promises"
                          % self.changed_texels(field_off, zero_range))
         moved = self.changed_texels(field_off, field_on)
-        self.assertGreater(moved, 1000, "turning DFAO on moved %d texels" % moved)
+        self.assertGreater(moved, 1000,
+                           "two bodies and DFAO still moved %d texels" % moved)
         means = []
-        for rng in (0.0, 0.12, 0.25, 0.5):
-            _r, px = self.arp_frame(**dict(off, **{"dfao.enable": True, "dfao.range": rng}))
+        for rng in (0.0, 0.12, 0.25, 0.5, 1.0):
+            _r, px = self.two_body_arp_frame(**{"dfao.enable": True, "dfao.range": rng})
             means.append(round(float(self.luma(px).mean()), 4))
         self.assertTrue(all(later < earlier for earlier, later in zip(means, means[1:])),
-                        "dfao.range did not darken monotonically inside the resolved part "
-                        "of its domain: %s" % means)
-        _f, far = self.arp_frame(**dict(off, **{"dfao.enable": True, "dfao.range": 1.0}))
-        self.assertLess(float(self.luma(far).mean()), float(self.luma(field_off).mean()),
-                        "dfao.range 1.0 is no darker than no occlusion at all")
+                        "dfao.range did not darken monotonically over its domain: %s" % means)
         powers = []
         for power in (0.25, 1.0, 2.0, 4.0):
-            _p, px = self.arp_frame(**dict(off, **{"dfao.enable": True, "dfao.power": power}))
+            _p, px = self.two_body_arp_frame(**{"dfao.enable": True, "dfao.power": power})
             powers.append(round(float(self.luma(px).mean()), 4))
         self.assertTrue(all(later < earlier for earlier, later in zip(powers, powers[1:])),
                         "dfao.power did not darken monotonically: %s" % powers)
         for key, value in (("dfao.steps", 16), ("dfao.resolution", 128)):
-            _v, px = self.arp_frame(**dict(off, **{"dfao.enable": True, key: value}))
+            _v, px = self.two_body_arp_frame(**{"dfao.enable": True, key: value})
             self.assertGreater(self.changed_texels(field_on, px), 0,
                                "dfao.%s moved no texels at all" % key.split(".")[-1])
         self.assertEqual(0, self.passes(armed)["dfao"]["failures"],

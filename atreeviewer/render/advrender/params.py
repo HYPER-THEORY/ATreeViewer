@@ -351,9 +351,13 @@ ARP_PARAMS = (
     _c("dfao.resolution", GROUP_DFAO, "Distance Field Resolution", 64, (32, 64, 128),
        "Edge of the distance field volume in voxels. A new value rebuilds the volume; "
        "the asset or its representation decides the contents."),
-    _f("dfao.range", GROUP_DFAO, "DFAO Range", 0.25, 0.0, 1.0, 0.01,
-       "Distance over which the field occludes, in scene radii. Beyond it the field "
-       "reads as fully open."),
+    _f("dfao.range", GROUP_DFAO, "DFAO Range", 0.5, 0.0, 1.0, 0.01,
+       "Distance over which the field occludes, in scene radii. Beyond it the field reads "
+       "as fully open. A ray must first leave the box that contains its own surface, and the "
+       "march reaches 1.2 times this value, so a range under the asset's typical box size "
+       "leaves the pass with nothing to report: on the cherry bake, whose median draw box is "
+       "0.33 scene radii, 0.25 occluded 5.6 percent of the frame against GTAO's 11.3, and "
+       "0.5 occluded 12.2."),
     _c("dfao.steps", GROUP_DFAO, "DFAO Steps", 6, (2, 4, 6, 8, 12, 16),
        "Rays cast per pixel into the field. Each ray marches by the distance field "
        "itself, so the step count is an upper bound rather than a fixed cost."),
