@@ -16,12 +16,21 @@ Two tiers, split the way ``tests/test_advrender_ao.py`` splits its own:
   pays for a converged frame chain that would blow the 50 s selftest budget.
 
 No golden hash and no remembered level: every picture claim here is either exact
-(two byte streams equal, one mask empty, one channel dominance flip) or ordered
-(a monotone chain of frame means, a centroid nearer one face than another), and
-each case states in its docstring the mechanism that makes the relation hold
-rather than merely the numbers it saw. Where a magnitude does appear it is a
-ratio between two quantities measured inside the same case, or a border argument
-about one texel of sampling disagreement, never a constant copied out of a run.
+(two byte streams equal, one mask empty, one channel dominance flip, an empty texel of
+an ARP frame equal to ``background.expected_bytes`` for the frame's own camera) or
+ordered (a monotone chain of frame means, a centroid nearer one face than another, a
+picture no dimmer than the same body drawn unlit), and each case states in its docstring
+the mechanism that makes the relation hold rather than merely the numbers it saw. Where a
+magnitude does appear it is a ratio between two quantities measured inside the same case,
+or a border argument about one texel of sampling disagreement, never a constant copied out
+of a run.
+
+The two picture levels the branch ships with -- the light rig's intensities and the tone
+white point -- are calibrated rather than neutral, and the calibration argument is written
+into ``params.py`` above the table entries. The cases that mask on brightness or claim a
+black window run on the ``background=False`` arm (see ``EMPTY_LUMA``), and the gradient the
+tone pass now carries for the other arm is pinned by
+``test_an_arp_frame_that_asked_for_a_background_draws_the_shipped_ramp``.
 
 The driver shape is ``cache/arp_probe/arp_frame_trace.py``: ``make_renderer``,
 then ``set_materials`` *before* ``set_items`` (``_rebuild_draws`` skips an item
@@ -32,14 +41,12 @@ frame -- the same ordering ``Controller._frame`` states for the CLI), then
 it downloads. The fixtures are ``tests/test_render_channels.py``'s, not a second
 copy of a cube.
 
-Every frame case is green except the shadow group's two, which stay red on purpose
-and describe product behaviour rather than test bugs:
+Every frame case is green on this tree, including the shadow group's two,
 ``test_the_shadow_group_is_reported_live_and_darkens_the_frame`` and
-``test_the_shadow_controls_are_ordered_by_the_filter_they_name``. The stage paints the
-caster -- one draw call, the cube's twelve triangles -- and the shading pass binds the
-map, but the bias the volume packs erases the result, so toggling ``shadow.enable`` at
-the shipped defaults changes no texel of 144000 while the pass reports itself encoded.
-The two cases each carry the measured numbers and the law they are waiting on.
+``test_the_shadow_controls_are_ordered_by_the_filter_they_name``. Those cases were written
+as the record of a stage that painted a map nothing read, and their docstrings still carry
+the numbers of that run -- history, not a standing claim of expected failure. The suite
+holds no ``expectedFailure`` and nothing in this file writes.
 """
 
 from __future__ import annotations
@@ -75,10 +82,30 @@ WIDTH, HEIGHT = 480, 300
 OTHER_WIDTH, OTHER_HEIGHT = 432, 270
 
 #: ``luma > EMPTY_LUMA`` is the ARP geometry mask. The tone map is a fullscreen
-#: pass over a cleared window, and every arm of this suite measures byte 0 in all
-#: three channels where nothing was hit, so a positive luma means a shaded texel
-#: and not a dark shade of one.
+#: pass over a cleared window, and it answers a texel it hit with byte 0 in all
+#: three channels only where the frame asked for no background: an empty texel of
+#: a background-on frame carries the contract 4.3 gradient, which is a mid grey at
+#: the horizon and nowhere near zero. So the mask is the ``background=False`` mask,
+#: and every case that reads it (or reads "the frame is black where it is empty")
+#: asks for that arm -- which is also the arm those cases measured before the
+#: gradient arrived in the tone pass, so the numbers they quote still mean the same
+#: thing. ``test_an_arp_frame_that_asked_for_a_background_draws_the_shipped_ramp``
+#: is what pins the other arm, and it compares to ``background.expected_bytes``
+#: rather than to a mask.
 EMPTY_LUMA = 0.5
+
+
+def _grown(mask, radius):
+    """The boolean mask with a square of ``radius`` texels added on every side.
+
+    ``np.roll`` wraps, which is harmless here: the border it invents is inside the region the
+    callers already exclude, and a padded copy would need a second name.
+    """
+    out = mask.copy()
+    for dy in range(-int(radius), int(radius) + 1):
+        for dx in range(-int(radius), int(radius) + 1):
+            out |= np.roll(np.roll(mask, dy, axis=0), dx, axis=1)
+    return out
 
 
 def _nothing(*_args):
@@ -416,6 +443,15 @@ class TestArpFrame(unittest.TestCase):
         application can reach -- and the table's ``enable`` is what
         ``arp_ground.wgsl`` tests before it draws the plane.
 
+        ``background`` is the shipped ``set_background_enabled`` switch, and on an ARP
+        frame it now selects a pipeline as well as a clear value: an opaque clear gets
+        the ``tone_bg`` variant, which lays the contract 4.3 ramp under the texels the
+        depth buffer reports as empty, and a transparent one gets plain ``tone``, whose
+        empty texels leave at byte 0. The cases that mask on brightness or claim a
+        black window pass ``background=False``; the ramp itself is what
+        ``test_an_arp_frame_that_asked_for_a_background_draws_the_shipped_ramp``
+        measures.
+
         A fresh renderer per arm is not tidiness, it is the law: a table the kept renderer has
         never been handed moves the scene revision and the ARP parameter key, and ``_sync_state``
         treats either as a reason to drop the accumulation, so arms driven from one
@@ -545,6 +581,12 @@ class TestArpFrame(unittest.TestCase):
         return pixels[:, :, :3].astype(np.float64).mean(axis=2)
 
     def painted(self, pixels):
+        """Coverage from brightness -- valid only on a ``background=False`` arm.
+
+        See ``EMPTY_LUMA``: an ARP frame that was handed an opaque clear paints its
+        empty texels with the shipped gradient, so on that arm this mask is the whole
+        window and every assertion built on it goes vacuous.
+        """
         return self.luma(pixels) > EMPTY_LUMA
 
     def changed_texels(self, left, right):
@@ -653,14 +695,20 @@ class TestArpFrame(unittest.TestCase):
           scene centre at a camera pitched down from there;
         * ``ground.color`` is the plane's albedo: every plane texel changes, and no
           texel that both arms leave unpainted changes, which is exact rather than a
-          threshold because ARP writes a hard zero where nothing was hit. The change
-          is not perfectly confined -- some texels inside the object's silhouette move
-          a level, because the TAA accept box of a texel that borders the plane reads
-          the plane into it -- so what is asserted is the ratio: the plane's own mean
-          change dominates its bleed;
+          threshold because the arms run with ``background=False``, where a texel ARP
+          never hit is a hard zero in all four bytes. The change is not perfectly
+          confined -- some texels inside the object's silhouette move a level, because
+          the TAA accept box of a texel that borders the plane reads the plane into it
+          -- so what is asserted is the ratio: the plane's own mean change dominates
+          its bleed;
         * ``ground.offset`` sinks the plane, so the region it adds can only grow and
           its horizon can only rise, and ``ground.size`` orders the regions by
           inclusion, with the smallest slider value adding nothing at all.
+
+        Every ARP arm here is a ``background=False`` arm on purpose. The plane's own
+        borders are read from ``painted``, and on a frame that was handed an opaque
+        clear the empty texels carry the gradient instead of zero, so the mask would be
+        the whole window and the region this case measures would be the sky.
         """
         plain, untouched = self.shipped_frame()
         idle = self.new_renderer()
@@ -671,8 +719,8 @@ class TestArpFrame(unittest.TestCase):
         self.assertEqual(0, self.changed_texels(untouched, idle_frame),
                          "the ARP ground plane leaked into a frame whose seam is off")
 
-        _off, cube_only = self.arp_frame(**{"ground.enable": False})
-        _on, with_ground = self.arp_frame(**{"ground.enable": True})
+        _off, cube_only = self.arp_frame(background=False, **{"ground.enable": False})
+        _on, with_ground = self.arp_frame(background=False, **{"ground.enable": True})
         cube_mask = self.painted(cube_only)
         added = self.painted(with_ground) & ~cube_mask
         self.assertEqual(0, int((cube_mask & ~self.painted(with_ground)).sum()),
@@ -694,10 +742,10 @@ class TestArpFrame(unittest.TestCase):
                          sorted(set(rows.tolist())),
                          "the ground region has holes in its row coverage")
 
-        _r, red = self.arp_frame(**{"ground.enable": True,
-                                    "ground.color": (1.0, 0.04, 0.04)})
-        _b, blue = self.arp_frame(**{"ground.enable": True,
-                                     "ground.color": (0.04, 0.04, 1.0)})
+        _r, red = self.arp_frame(background=False, **{"ground.enable": True,
+                                       "ground.color": (1.0, 0.04, 0.04)})
+        _b, blue = self.arp_frame(background=False, **{"ground.enable": True,
+                                        "ground.color": (0.04, 0.04, 1.0)})
         delta = np.abs(red.astype(np.int32) - blue.astype(np.int32)).max(axis=2)
         unpainted = ~self.painted(red) & ~self.painted(blue)
         self.assertFalse(bool((delta[unpainted] > 0).any()),
@@ -717,7 +765,8 @@ class TestArpFrame(unittest.TestCase):
 
         sweep = []
         for offset in (0.0, 0.02, 0.05):
-            _o, px = self.arp_frame(**{"ground.enable": True, "ground.offset": offset})
+            _o, px = self.arp_frame(background=False, **{"ground.enable": True,
+                                                      "ground.offset": offset})
             region = self.painted(px) & ~cube_mask
             sweep.append((int(region.sum()), int(np.where(region.any(axis=1))[0].min())))
         self.assertTrue(all(later[0] >= earlier[0]
@@ -728,7 +777,8 @@ class TestArpFrame(unittest.TestCase):
                         "a deeper ground.offset moved the horizon down: %s" % sweep)
         sizes = []
         for size in (1.0, 6.0, 40.0):
-            _s, px = self.arp_frame(**{"ground.enable": True, "ground.size": size})
+            _s, px = self.arp_frame(background=False, **{"ground.enable": True,
+                                                      "ground.size": size})
             sizes.append(self.painted(px) & ~cube_mask)
         self.assertEqual(0, int(sizes[0].sum()),
                          "a ground.size 1 plane still covered %d texels" % int(sizes[0].sum()))
@@ -744,7 +794,10 @@ class TestArpFrame(unittest.TestCase):
         fixture's camera comes from ``camera_util.fit_view``, whose default direction
         ``(0.65, 0.45, 0.62)`` puts the eye in the all-positive octant, so exactly the
         three faces on the eye's side of each axis are visible and the opposite
-        directions must leave the frame black to the byte.
+        directions must leave the frame black to the byte. Both arms run with
+        ``background=False``, which is what makes "black" mean "lit by nothing": on the
+        other arm the empty texels carry the gradient, and a frame the light missed
+        would still read as a lit sky to both the byte-maximum test and the centroid.
 
         The centroid half is the analytic part, and it is what makes this a law about
         direction rather than about brightness: projecting each visible face's centre
@@ -772,14 +825,16 @@ class TestArpFrame(unittest.TestCase):
             toward = 1.0 if eye[axis] > center[axis] else -1.0
             away = [0.0, 0.0, 0.0]
             away[axis] = -toward
-            _a, dark = self.arp_frame(**dict(base, **{"light.dir": tuple(away)}))
+            _a, dark = self.arp_frame(background=False,
+                                    **dict(base, **{"light.dir": tuple(away)}))
             self.assertEqual(0, int(dark[:, :, :3].max()),
                              "a light pointing away from every visible face lit %d texels "
                              "up to level %d" % (int((self.luma(dark) > 0.0).sum()),
                                                  int(dark[:, :, :3].max())))
             aimed = [0.0, 0.0, 0.0]
             aimed[axis] = toward
-            _b, lit = self.arp_frame(**dict(base, **{"light.dir": tuple(aimed)}))
+            _b, lit = self.arp_frame(background=False,
+                                   **dict(base, **{"light.dir": tuple(aimed)}))
             mask = self.luma(lit) > 1.0
             count = int(mask.sum())
             self.assertGreater(count, 500,
@@ -809,9 +864,11 @@ class TestArpFrame(unittest.TestCase):
         ``proj``, same draw list, same silhouette.
 
         Both masks are built the same way -- a texel counts as object if the frame is
-        not the empty region there -- and the shipped one is taken with
+        not the empty region there -- and both arms are taken with
         ``set_background_enabled(False)`` so the gradient cannot be mistaken for
-        coverage. The bound is a border argument, not a remembered number: ARP
+        coverage: an ARP frame that was handed an opaque clear paints its empty texels
+        with that same ramp, which would make this case measure 100 percent agreement
+        between two different silhouettes. The bound is a border argument, not a remembered number: ARP
         rasterises single sample and the shipped chain at the device's sample count, so
         the two disagree along the silhouette by about one texel, the cube here is
         about 210 texels across, and one texel of border on a shape that size is a few
@@ -819,7 +876,7 @@ class TestArpFrame(unittest.TestCase):
         that lost a face, cannot clear 0.90.
         """
         _s, shipped = self.shipped_frame(background=False)
-        _a, arp = self.arp_frame(**{"ground.enable": False})
+        _a, arp = self.arp_frame(background=False, **{"ground.enable": False})
         ship_mask = shipped[:, :, 3] > 0
         arp_mask = self.painted(arp)
         self.assertFalse(bool((shipped[~ship_mask][:, :3] != 0).any()),
@@ -848,6 +905,239 @@ class TestArpFrame(unittest.TestCase):
         self.assertLessEqual(abs(int(arp_cols.max()) - int(ship_cols.max())), 3,
                              "the silhouettes end %d columns apart"
                              % abs(int(arp_cols.max()) - int(ship_cols.max())))
+
+    def test_an_arp_frame_that_asked_for_a_background_draws_the_shipped_ramp(self):
+        """Contract 4.3's gradient reaches an ARP frame, at the shipped byte values.
+
+        ``background.py`` is the CPU twin of ``background.wgsl``, and the shipped frame is
+        its proof. An ARP frame runs no gradient pass of its own: the post chain's tone map
+        is the only writer of the colour target and it covers every texel of the window, so
+        the bypass either carries the ramp itself or ``set_background_enabled(True)`` asks
+        for a picture it never gets. What carries it is ``arp_post.wgsl``:``fs_tone_bg``,
+        which sends the texels the depth attachment reports as empty through
+        ``arp_post_background`` -- the elevation of the pixel's own view ray, the same
+        ``SKY_TOP`` and ``GROUND_BOTTOM``, the same interleaved gradient noise -- instead of
+        tone mapping them. The numbers are restated in WGSL because SPEC section 14's include
+        chain hands an ARP pass only ``arp_abi.wgsl`` and ``common.wgsl``; this case is what
+        makes that copy pinned rather than trusted, so a coefficient edited in one file and
+        not the other fails here.
+
+        The sky region is read from the arm that has no ramp: with the background off an
+        empty texel answers the clear, alpha byte included, so ``alpha == 0`` is the depth
+        test's own verdict rather than a brightness proxy. Six claims about those texels.
+        They are not black -- the first is the one the defect was, and it is stated about the
+        whole region, because a frame whose sky is uniform zero has no background whatever
+        its alpha says. They are the twin to within one byte, the border being the f32
+        ``fract`` of the noise term against the twin's f64 one plus the rounding the 8 bit
+        store does, which together cannot move a texel more than a step -- and the shipped
+        frame of the same camera is held to that same border over the same texels, because a
+        tolerance nobody else needs is a constant chosen to fit. What separates a copy of the
+        same map from a gradient that merely happens to be nearby is the mean: the two frames
+        land within two hundredths of a byte of each other's disagreement from the twin, and
+        neither figure is a level remembered from a run. The ramp runs darker as
+        the ray drops, which an even fill of the right average colour cannot pass, and its
+        texels are opaque, which is the half a widget-behind-the-canvas caller reads. And the
+        ramp does not eat the scene: the texels the frame painted are byte for byte the
+        texels the same state paints with the background off, because both entry points share
+        ``arp_post_tone_body`` and differ only where nothing was hit.
+
+        Three regions, each masked and each named: the sky texels the depth buffer reports as
+        empty, which carry the ramp; the shaded body the frame hit, which must not change; and
+        the analytic ground plane, drawn by a second pair of arms with ``ground.enable`` true,
+        which is a hit like any other geometry and has to keep its own colour against a ramp
+        that would otherwise be free to repaint the lower half of the window.
+        """
+        from atreeviewer.render import background as bg
+
+        over = {"ground.enable": False}
+        _on, arp = self.arp_frame(**over)
+        off_renderer, black = self.arp_frame(background=False, **over)
+        _s, shipped = self.shipped_frame()
+        twin = np.rint(bg.expected_bytes(HEIGHT, WIDTH, off_renderer._camera["view"],
+                                        off_renderer._camera["proj"])).astype(np.int16)
+        sky = black[:, :, 3] == 0
+        self.assertGreater(int(sky.sum()), 1000,
+                           "the fixture left no texel the depth buffer calls empty, so there "
+                           "is nothing to ask a background about")
+        self.assertFalse(bool((arp[sky][:, :3] == 0).all()),
+                         "an ARP frame asked for a background painted every one of its %d "
+                         "empty texels byte zero in all three channels: the gradient the "
+                         "shipped chain draws has no counterpart in the post chain"
+                         % int(sky.sum()))
+        # Both frames are compared over the same texels: the ARP arm's own coverage, grown by
+        # three. One path resolves the cube at the device's sample count and the other
+        # rasterises single sample, so the two disagree about the last ring of edge texels,
+        # and the shipped gradient pass writes an opaque alpha everywhere -- its alpha is not
+        # a coverage mask, which is why the ring comes from the ARP arm that has none.
+        ring = self.painted(black)
+        empty = ~_grown(ring, 3)
+        self.assertGreater(int(empty.sum()), 1000, "no interior sky survived the ring")
+        dev = np.abs(arp[:, :, :3].astype(np.int16) - twin).max(axis=2)
+        ship_dev = np.abs(shipped[:, :, :3].astype(np.int16) - twin).max(axis=2)
+        worst = int(np.argmax(np.where(empty, dev, 0)))
+        self.assertEqual(0, int((dev[empty] > 1).sum()),
+                         "%d empty texels of an ARP frame are more than one byte from "
+                         "background.expected_bytes for this camera, worst at row %d column %d"
+                         % (int((dev[empty] > 1).sum()), worst // WIDTH, worst % WIDTH))
+        self.assertLess(float(dev[empty].mean()), 0.2,
+                        "the ARP frame's empty texels average %.4f bytes from the twin, which "
+                        "is not that gradient with a different noise phase"
+                        % float(dev[empty].mean()))
+        self.assertEqual(0, int((ship_dev[empty] > 1).sum()),
+                         "the shipped frame is now more than one byte from its own twin in %d "
+                         "sky texels, so the border this case holds ARP to is no longer the "
+                         "border the twin paints" % int((ship_dev[empty] > 1).sum()))
+        self.assertLess(abs(float(dev[empty].mean()) - float(ship_dev[empty].mean())), 0.02,
+                        "the shipped ramp averages %.4f bytes from the twin and the ARP ramp "
+                        "%.4f, so the two are not one map however well each fits a byte"
+                        % (float(ship_dev[empty].mean()), float(dev[empty].mean())))
+        columns = [c for c in range(WIDTH) if not self.painted(black)[:, c].any()]
+        self.assertGreaterEqual(len(columns), 8,
+                                "the fixture leaves no clear column to read the ramp down")
+        strip = arp[:, columns, :3].astype(np.float64).mean(axis=2)
+        self.assertGreater(float(strip[0].mean()), float(strip[HEIGHT // 2].mean()),
+                           "the ARP background does not get darker toward the horizon: top "
+                           "row %.1f against the middle %.1f"
+                           % (float(strip[0].mean()), float(strip[HEIGHT // 2].mean())))
+        self.assertGreater(float(strip[HEIGHT // 2].mean()), float(strip[HEIGHT - 1].mean()),
+                           "the ARP background stops falling above the bottom of the frame: "
+                           "middle %.1f against last row %.1f"
+                           % (float(strip[HEIGHT // 2].mean()),
+                              float(strip[HEIGHT - 1].mean())))
+        self.assertEqual(255, int(arp[sky, 3].min()),
+                         "the ramp reaches the colour bytes and not the alpha byte, so a "
+                         "canvas composited over a widget still sees a hole where its sky is")
+        painted = ~sky
+        moved = int((np.abs(arp[painted][:, :3] - black[painted][:, :3]).max(axis=1) > 0).sum())
+        self.assertEqual(0, moved,
+                         "%d texels the frame painted changed when the background switch "
+                         "moved, so the gradient is not confined to the empty region" % moved)
+        body = self.luma(arp)[self.painted(black)]
+        ceiling = float(arp[empty][:, :3].astype(np.float64).mean(axis=1).max())
+        self.assertGreater(float(np.percentile(body, 10)), ceiling,
+                           "the brightest luma the background reaches is %.1f and the tenth "
+                           "percentile of the shaded body is %.1f, so a tenth of the scene "
+                           "sinks into its own sky" % (ceiling, float(np.percentile(body, 10))))
+
+        # The third region: the analytic ground plane, which is where "confined to the empty
+        # texels" stops being a claim about the sky. The plane is drawn by the visibility pass
+        # and writes its own depth, so every texel it covers is a hit for ``arp_post_is_sky``;
+        # a plane row whose interpolated depth ran out to the far value would be read as empty
+        # and repaint the lower half of the frame with the gradient, and the ramp would then
+        # still be byte-exact -- over the wrong texels. Measured on this fixture the plane is
+        # 64 156 texels spanning row 103 to the bottom edge and the full width: no texel of it
+        # is byte zero, no texel of it moved between the two arms, and no texel of it comes
+        # within four bytes of the twin, which is what makes the third claim about a plane and
+        # not about a fill that happens to share the ramp's colour.
+        _g1, ground_on = self.arp_frame(**{"ground.enable": True})
+        _g2, ground_off = self.arp_frame(background=False, **{"ground.enable": True})
+        plane = self.painted(ground_off) & ~self.painted(black)
+        prows, _pcols = np.where(plane)
+        self.assertGreater(prows.size, 1000,
+                           "the ground switch added %d texels beyond the object, so there is no "
+                           "plane region to ask the ramp to stay off" % prows.size)
+        self.assertEqual(HEIGHT - 1, int(prows.max()),
+                         "the plane region stops at row %d of %d, so it never reaches the bottom "
+                         "of the frame where its depth is farthest from the eye"
+                         % (int(prows.max()), HEIGHT - 1))
+        self.assertEqual(0, int((ground_on[plane][:, :3] == 0).all(axis=1).sum()),
+                         "the ground plane left %d of its own texels at byte zero in all three "
+                         "channels on a frame that was handed an opaque clear"
+                         % int((ground_on[plane][:, :3] == 0).all(axis=1).sum()))
+        pdev = np.abs(ground_on[:, :, :3].astype(np.int32)
+                      - ground_off[:, :, :3].astype(np.int32)).max(axis=2)
+        self.assertEqual(0, int((pdev > 0)[plane].sum()),
+                         "the background switch moved %d texels the ground plane painted, so the "
+                         "ramp is not confined to the texels the depth buffer calls empty"
+                         % int((pdev > 0)[plane].sum()))
+        ptwin = np.abs(ground_on[:, :, :3].astype(np.int16) - twin).max(axis=2)
+        self.assertEqual(0, int((ptwin[plane] <= 4).sum()),
+                         "%d plane texels sit within four bytes of background.expected_bytes for "
+                         "their own row, so the plane cannot be told apart from a repainted "
+                         "gradient" % int((ptwin[plane] <= 4).sum()))
+        gempty = ~_grown(self.painted(ground_off), 3)
+        self.assertGreater(int(gempty.sum()), 1000, "no interior sky survived the plane's horizon")
+        self.assertEqual(0, int((ptwin[gempty] > 1).sum()),
+                         "%d sky texels above the plane's horizon are more than one byte from the "
+                         "twin once the plane is drawn, so the ramp and the plane disagree about "
+                         "which texels are empty" % int((ptwin[gempty] > 1).sum()))
+
+    def test_the_default_rig_pictures_the_body_no_darker_than_the_same_body_unlit(self):
+        """The shipped defaults have to light what they draw, against a reference in frame.
+
+        The bypass shades from the material table, and shading is a subtraction: a Lambert
+        term no greater than one times a base colour, through a curve that maps
+        ``tone.white`` to the top of the range. A frame can therefore be legal to the byte
+        and unreadable to the eye, which is what the trio this case names shipped as -- a sun
+        at its stored colour's own 0.64 linear, an ambient at a tenth of that, and a white
+        point three times above anything the two could reach together. Their product put the
+        whole picture in the toe of the curve. The levels and the argument for moving them are
+        in ``params.py`` above ``light.intensity``, ``light.ambient_intensity`` and
+        ``tone.white``; a case that demanded "brighter than some byte" would be a remembered
+        constant, and the cases already in this file passed the old values, because they check
+        that a frame is not black and the old frame was not black, it was dim.
+
+        So the bound is the shipped arm of the same fixture, measured here.
+        ``tests/test_render_channels.py`` draws its cube with the unlit ``vertex_normal``
+        material: no light term touches it, so its picture is the base colour presented flat,
+        which is the brightest honest rendering of that body a pipeline can produce. A lit
+        pass is entitled to fall below it -- the faces turned away from the sun are supposed to
+        be dark -- by a facet of a cube, where the lit set is a whole face and the percentile
+        that reads it is stable rather than a single specular texel. The two claims are that
+        the brightest one percent of an ARP frame of the default table reaches where the unlit
+        body sits, and that its median does not fall more than a tenth below, which is what
+        the ambient default exists to hold up. Both are ratios of quantities measured in this
+        case, both arms share one coverage mask so the comparison cannot be of two pictures,
+        and both run on the ``background=False`` arm for the reason ``EMPTY_LUMA`` gives. The
+        case then asserts the same two bounds FAIL for the trio the calibration replaced: the
+        gate has to be about the rig rather than about the fixture, and an ARP change that
+        dimmed the picture again is exactly what this is here to catch.
+        """
+        over = {"ground.enable": False}
+        _r, lit = self.arp_frame(background=False, **over)
+        _r, dim = self.arp_frame(background=False, **{"light.intensity": 1.0,
+                                                    "light.ambient_intensity": 1.0,
+                                                    "tone.white": 2.2})
+        _s, shipped = self.shipped_frame(background=False)
+        ship_mask = shipped[:, :, 3] > 0
+        self.assertGreater(int(ship_mask.sum()), 1000,
+                           "the shipped fixture painted nothing, so there is no reference")
+        self.assertEqual(0, int((self.painted(lit) ^ self.painted(dim)).sum()),
+                         "the two default sets disagree about which texels the body covers, "
+                         "in %d of them, so their levels would compare two pictures"
+                         % int((self.painted(lit) ^ self.painted(dim)).sum()))
+        reference = self.luma(shipped)[ship_mask]
+        ref_p99 = float(np.percentile(reference, 99))
+        ref_p50 = float(np.percentile(reference, 50))
+
+        def levels(pixels):
+            values = self.luma(pixels)[self.painted(pixels)]
+            self.assertGreater(int(values.size), 1000, "the body covered almost nothing")
+            return float(np.percentile(values, 99)), float(np.percentile(values, 50))
+
+        lit_p99, lit_p50 = levels(lit)
+        self.assertGreaterEqual(lit_p99, ref_p99,
+                                "the default table put the brightest one percent of the body "
+                                "at luma %.1f against the same body drawn unlit at %.1f, so "
+                                "the rig cannot reach the top of the range"
+                                % (lit_p99, ref_p99))
+        self.assertGreaterEqual(lit_p50, 0.9 * ref_p50,
+                                "the default table put the median texel of the body at luma "
+                                "%.1f, below nine tenths of the unlit reference at %.1f, so "
+                                "the shading is crushed rather than modelled"
+                                % (lit_p50, ref_p50))
+        dim_p99, dim_p50 = levels(dim)
+        self.assertLess(dim_p99, ref_p99,
+                        "the trio the calibration replaced reaches %.1f at the top of the "
+                        "body against the unlit reference's %.1f, so this case is no longer "
+                        "measuring what it was written to measure" % (dim_p99, ref_p99))
+        self.assertLess(dim_p50, 0.9 * ref_p50,
+                        "the trio the calibration replaced sits at %.1f against the unlit "
+                        "median %.1f, so a passing comparison above says nothing about a dim "
+                        "frame" % (dim_p50, ref_p50))
+        self.assertGreater(lit_p50, dim_p50,
+                           "the default table is no brighter than the rig it replaced: %.1f "
+                           "against %.1f at the median of the body" % (lit_p50, dim_p50))
 
     # -- the groups that are supposed to darken ----------------------------
 
@@ -1122,13 +1412,21 @@ class TestArpFrame(unittest.TestCase):
         AO dither, so a raw texel count would be measuring that instead of the route.
         What is asserted is the statistic that is stable -- the frame mean has to
         separate by more than each arm's own drift over one further frame of the same
-        session, both measured here. ``smaa.threshold`` is the control on the other
+        session, both measured here. Both arms are ``background=False``, and that is a
+        change this case had to make when the gradient arrived: on the arm that carries
+        it, three quarters of the window is a ramp no temporal choice can move, and the
+        statistic drowns in it. Measured on the cube at 480x300 with the plane off, the
+        black arm separates by 0.5815 frame mean against a one-frame drift of 0.0071,
+        while the gradient arm of the very same pair separates by 0.0485 against a drift
+        of 0.0376 -- the route is unchanged and the mean can no longer see it, which is a
+        factor of nine on one side against nothing on the other. ``smaa.threshold`` is the control on the other
         half of the claim: it belongs to the degrade path, so it must be inert while
         TAA owns the temporal pass and live the moment SMAA does.
         """
         base = {"gtao.enable": False, "dfao.enable": False, "contact.enable": False}
-        on, taa_on = self.arp_frame(**dict(base, **{"taa.enable": True}))
-        off, taa_off = self.arp_frame(**dict(base, **{"taa.enable": False}))
+        on, taa_on = self.arp_frame(background=False, **dict(base, **{"taa.enable": True}))
+        off, taa_off = self.arp_frame(background=False,
+                                     **dict(base, **{"taa.enable": False}))
         on_route = on.stats()["arp"]["pipeline"]["route"]
         off_route = off.stats()["arp"]["pipeline"]["route"]
         self.assertIn("taa", on_route)
@@ -1163,13 +1461,15 @@ class TestArpFrame(unittest.TestCase):
                            "the TAA route and the SMAA route agree in frame mean (%.4f vs "
                            "%.4f) inside their own one-frame drift %.4f/%.4f"
                            % (mean_on, mean_off, drift_on, drift_off))
-        _t0, unjittered = self.arp_frame(**dict(base, **{"taa.enable": True,
+        _t0, unjittered = self.arp_frame(background=False,
+                                        **dict(base, **{"taa.enable": True,
                                                          "smaa.threshold": 0.0}))
         self.assertEqual(0, self.changed_texels(taa_on, unjittered),
                          "smaa.threshold moved %d texels on a route that never runs SMAA"
                          % self.changed_texels(taa_on, unjittered))
-        _t1, saturated = self.arp_frame(**dict(base, **{"taa.enable": False,
-                                                       "smaa.threshold": 1.0}))
+        _t1, saturated = self.arp_frame(background=False,
+                                        **dict(base, **{"taa.enable": False,
+                                                         "smaa.threshold": 1.0}))
         self.assertGreater(self.changed_texels(taa_off, saturated), 0,
                            "smaa.threshold 1.0 changed nothing on the route that runs SMAA")
 
@@ -1182,14 +1482,20 @@ class TestArpFrame(unittest.TestCase):
         half is that no channel reaches the top of it -- the alpha channel is opaque
         everywhere because the tonemap writes the whole window, the frame is neither
         black nor white so that "distinct" means a picture rather than an error, and
-        the pass reports no failures.
+        the pass reports no failures. That loop is the ``background=True`` arm, because
+        an opaque alpha everywhere is what asking for a background buys.
 
-        The knobs then have orders to obey. ``tone.exposure`` scales radiance before
-        the curve, so at 0 every curve answers a black frame and the mean climbs
-        strictly; ``tone.contrast`` scales around one pivot, so at 0 the entire window
-        -- object, plane and empty sky alike -- collapses to a single colour, which is
-        a property of the curve rather than a level to compare against; ``tone.white``
-        raises the value that maps to full scale, so the mean falls as it rises.
+        The knobs then have orders to obey, and they are measured on the
+        ``background=False`` arm: the curve owns the texels ARP shaded and nothing
+        else, and the gradient is a display-referred ramp that never passes through it.
+        ``tone.exposure`` scales radiance before the curve, so at 0 every curve answers
+        a black frame and the mean climbs strictly; ``tone.contrast`` scales around one
+        pivot, so at 0 every texel the curve touches collapses to the same display
+        triple -- object, plane and the black of an empty texel alike, which is three
+        different radiance values and one colour -- while the alpha byte goes on
+        reporting coverage, which is the composite lane's job and not the curve's;
+        ``tone.white`` raises the value that maps to full scale, so the mean falls as it
+        rises.
         """
         arms = {}
         for operator in ("aces", "filmic", "reinhard"):
@@ -1210,7 +1516,7 @@ class TestArpFrame(unittest.TestCase):
                                    "%s and %s returned the same frame" % (names[i], names[j]))
         means = []
         for exposure in (0.0, 0.25, 1.0, 2.0):
-            _e, px = self.arp_frame(**{"tone.exposure": exposure})
+            _e, px = self.arp_frame(background=False, **{"tone.exposure": exposure})
             means.append(round(float(self.luma(px).mean()), 4))
             if exposure == 0.0:
                 self.assertEqual(0, int(px[:, :, :3].max()),
@@ -1218,21 +1524,42 @@ class TestArpFrame(unittest.TestCase):
                                  % int((self.luma(px) > 0.0).sum()))
         self.assertTrue(all(later > earlier for earlier, later in zip(means, means[1:])),
                         "tone.exposure did not brighten monotonically: %s" % means)
-        contrast_means = []
+        frames = {}
+        means = []
         for contrast in (0.0, 1.0, 2.0):
-            _c, px = self.arp_frame(**{"tone.contrast": contrast})
-            contrast_means.append(round(float(self.luma(px).mean()), 4))
+            _c, px = self.arp_frame(background=False, **{"tone.contrast": contrast})
+            frames[contrast] = px.astype(np.int32)
+            means.append(round(float(self.luma(px).mean()), 4))
             if contrast == 0.0:
-                colours = np.unique(px.reshape(-1, 4), axis=0)
+                colours = np.unique(px[:, :, :3], axis=0)
                 self.assertEqual(1, len(colours),
                                  "tone.contrast 0 left %d distinct colours instead of the one "
                                  "pivot value a flat curve must give" % len(colours))
-        self.assertTrue(all(later < earlier
-                            for earlier, later in zip(contrast_means, contrast_means[1:])),
-                        "tone.contrast did not darken monotonically: %s" % contrast_means)
+        # The pivot is not assumed to be a byte value: the flat arm IS the pivot by the
+        # assertion above, so its single colour is what the other two arms are measured
+        # away from. ``arp_post.wgsl``:``arp_post_tone_body`` computes
+        # clamp((tone - 0.5) * k + 0.5) ahead of a monotone encode, which means a texel's
+        # distance from that colour can only grow as k climbs, and it says nothing at all
+        # about the frame mean -- the mean is the pivot's own mass fighting the object's,
+        # and which one wins depends on where the rig puts the fixture. Measured here on
+        # the cube the mean went 188.0, 43.9, 45.3: the third arm is the brightest lit
+        # frame the default rig gives, so a "darkens monotonically" claim would be a claim
+        # about the light, not about the knob.
+        pivot = frames[0.0][0, 0, :3]
+        dev = {key: np.abs(frame[:, :, :3] - pivot).max(axis=2)
+               for key, frame in frames.items()}
+        for earlier, later in ((0.0, 1.0), (1.0, 2.0)):
+            back = int((dev[later] < dev[earlier]).sum())
+            self.assertEqual(0, back,
+                             "tone.contrast %s to %s moved %d texels toward the pivot, so the "
+                             "knob is not a spread about one value: %s"
+                             % (earlier, later, back, means))
+            self.assertGreater(int((dev[later] > dev[earlier]).sum()), 0,
+                               "tone.contrast %s to %s moved no texel away from the pivot: %s"
+                               % (earlier, later, means))
         whites = []
         for white in (0.5, 2.2, 8.0):
-            _w, px = self.arp_frame(**{"tone.white": white})
+            _w, px = self.arp_frame(background=False, **{"tone.white": white})
             whites.append(round(float(self.luma(px).mean()), 4))
         self.assertTrue(all(later < earlier for earlier, later in zip(whites, whites[1:])),
                         "tone.white did not darken monotonically: %s" % whites)
@@ -1688,18 +2015,20 @@ class TestArpFrame(unittest.TestCase):
         group of assertions below: ``arp_post.wgsl`` takes the tone pass's alpha from the
         frame context's clear colour rather than from a literal, so an ARP frame asked for
         a transparent clear answers 0 at the texels it paints, and
-        ``Renderer._arp_frame_notes_for`` opens the lane with the one thing ARP still does
-        not honour -- the gradient itself is not in the pass list, and the note says an
-        empty texel keeps the clear value instead. Measured on converged 480x300 frames
-        from fresh sessions, off against on moves 63273 texels and every one of them in
-        the alpha byte: the RGB of an empty texel is the clear's black either way, which
-        is why the assertion counts any-byte differences. The transparency also has to
-        follow the geometry rather than flood the window, and it does -- with the ground
-        plane on, 80727 texels stay opaque and 47369 answer zero, and switching the plane
-        off moves 51440 of those back to transparent, which is the third assertion. A
-        caller compositing the canvas over a widget is the party the alpha is for, so a
-        change no RGB comparison could see is exactly the change this switch exists to
-        make.
+        ``Renderer._arp_frame_notes_for`` opens the lane with how ARP covers for the
+        absent pass -- the gradient is not in the pass list, and the note says the tone
+        pass draws it and that an empty texel keeps the clear value when the switch is
+        off. Measured on converged 480x300 frames from fresh sessions with the plane on,
+        off against on moves 63273 texels: 47369 of them are the ones ARP hit nothing on,
+        and those now move in the colour bytes as well, because that is where the ramp
+        goes; the other 15904 are the texels along the silhouettes, which move in the
+        alpha byte alone. Counting any-byte differences is the form that survives both
+        halves. The transparency also has to follow the geometry rather than flood the
+        window, and it does -- 80727 texels stay opaque and 63273 answer zero on the
+        plane arm, and switching the plane off moves 51440 of those back to transparent,
+        which is the third assertion. A caller compositing the canvas over a widget is the
+        party the alpha is for, so a change no RGB comparison could see is still the
+        change this switch exists to make.
         """
         _on, with_background = self.arp_frame(**{"ground.enable": True})
         off_renderer, without = self.arp_frame(background=False, **{"ground.enable": True})

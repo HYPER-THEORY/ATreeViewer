@@ -3389,13 +3389,16 @@ class ViewerRenderer:
         why, and the honest list is longer than "channel and overlay": the selection tint
         is drawn by pass B too.
 
-        ``set_background_enabled`` loses its effect by a different mechanism and needs its
-        own sentence: off is two things -- no gradient pass, and a transparent clear whose
-        alpha a widget behind the canvas can show through -- and ARP defeats the second one
-        structurally rather than by skipping a pass. The tone map stores every texel of the
-        window, so no fragment is ever discarded and the clear value cannot survive to the
-        readback. A caller that turned the background on for the alpha clip test therefore
-        gets an opaque frame back and no hint why.
+        ``set_background_enabled`` is the shipped switch whose two halves this branch has to
+        describe rather than confess to. Off is two things: no gradient, and a transparent
+        clear whose alpha a widget behind the canvas can show through. The shipped path gets
+        both from a fragment that never runs, but an ARP frame has one writer of the target,
+        so no fragment is ever discarded and the clear could not survive on its own. The post
+        chain therefore carries both halves by name: ``cs_composite_sky`` hands the empty
+        texels the clear's alpha, and ``fs_tone_bg`` paints contract 4.3's ramp where the
+        frame is asked to have a background. The note is what is left to say -- that the
+        gradient arrives from the tone pass and not from the background pass, so a caller
+        reading the pass list finds no ``background`` slot there.
         """
         notes: List[str] = []
         if self._channel != channels_module.DEFAULT_CHANNEL:
@@ -3418,9 +3421,9 @@ class ViewerRenderer:
                 "not decide this frame's pixels")
         if not getattr(self, "_background_enabled", True):
             notes.append(
-                "arp runs no background gradient, so an empty texel keeps this frame's clear "
-                "value -- the transparent black set_background_enabled(False) asks for here, "
-                "and an opaque black one otherwise")
+                "arp has no background pass of its own and draws the gradient from its tone "
+                "pass, so with the background off an empty texel keeps this frame's clear "
+                "value -- the transparent black set_background_enabled(False) asks for")
         door = getattr(self._arp, "notes", None)
         if callable(door):
             try:
