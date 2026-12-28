@@ -447,8 +447,9 @@ fn cs_contact(@builtin(global_invocation_id) gid: vec3<u32>) {
 // 5.3) and counts every rebuild in stats().
 //
 // This is the "from voxels or bounding boxes" side of DFAO: a voxel draw enters
-// the table through its box bounds, so a coarse representation keeps a coarse
-// but stable field, and the field itself is what lets a surface see an occluder
+// the table through its box bounds and through its cells' exposed faces for the fill
+// lane, so a coarse representation keeps a coarse but stable field, and the field
+// itself is what lets a surface see an occluder
 // the depth buffer cannot -- behind it, off screen.
 //
 // The field is a MINIMUM over the whole table, so it cannot tell whose box a
@@ -497,12 +498,14 @@ fn arp_ao_box_distance(p: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> f32 {
 // How much of its own box one row's geometry actually covers, in [0, 1]. A box
 // says what a draw reaches, not what it fills: a diagonal branch inside a cube of
 // air, a flower cluster whose convex hull is mostly sky, a two-triangle sprite.
-// render/advrender/sources.py measures the fraction off the triangles and
+// render/advrender/sources.py measures the fraction off a mesh row's triangles and a
+// voxel row's exposed cell faces, and
 // render/advrender/ao.py uploads it in the pad lane of the row's low corner, which
 // the table left unused, so the box keeps its two vec4 slots and its ABI. A row
 // that reaches the table through ao.py always has an answer: the fraction is
-// written for every kept row, and the absence of geometry -- the analytic ground, a
-// record built without a mesh, a bounds-only test fixture -- answers 1.0, a closed
+// written for every kept row, and the absence of any measurable geometry -- the analytic
+// ground, a released source, a row that fails the lattice or the cell ceiling, a
+// bounds-only test fixture -- answers 1.0, a closed
 // box, which is what the march below assumed before this lane existed.
 fn arp_ao_box_fill(index: u32) -> f32 {
     return clamp(arp_ao_boxes[2u + index * 2u].w, 0.0, 1.0);
@@ -628,19 +631,20 @@ fn cs_dfao_build(@builtin(global_invocation_id) gid: vec3<u32>) {
 // contributed (arp_ao_own_box, from the visibility texel's draw id) and only that
 // counts as a hit. Identity is necessary but not sufficient, and the second half of
 // the answer is the fill lane. A box that swallows a probe is only an occluder if
-// there is something there to occlude, and for a canopy drawn as 146 instances of
-// three sparse meshes there is mostly not: the boxes of a branch and of the flowers
-// around it overlap for a body a tenth their size, so the union is a solid the
+// there is something there to occlude, and for a canopy drawn as 146 leaf placements
+// whose cells fill under one per cent of the volume their boxes bound there is mostly
+// not: the boxes of a branch and of the flowers around it overlap for a body far
+// smaller than any of them, so the union is a solid the
 // shader believes and the frame shows a branch's footprint as a hard-edged
 // parallelogram on the ground and the canopy at one flat dark purple. Each row now
-// carries the fraction of its own box its triangles actually cover, and a ray is
+// carries the fraction of its own box its surface actually covers, and a ray is
 // scored with that fraction in both places it matters:
 //
 //   * the hit keeps its shape -- solid, near, heavy -- but is worth only fill of it.
 //     A closed box scores exactly as shipped, and the walk and the march around it are
 //     untouched, so every law written against box-shaped fixtures still measures the
-//     same arithmetic. A hull that is ninety per cent air is allowed to say "blocked"
-//     at one tenth strength, which is what the term was always meant to report: the
+//     same arithmetic. A hull that is mostly air is allowed to say "blocked" at only
+//     that fraction of its strength, which is what the term was always meant to report: the
 //     fraction of the hemisphere a body covers, not whether a bounding volume reaches.
 //
 // The reach of a box is deliberately left at dfao.range. Narrowing it to the fill

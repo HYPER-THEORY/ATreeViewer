@@ -437,7 +437,8 @@ class ArpDrawRecord:
     #: destroyed bind group.
     material_group: Any = field(default=None, repr=False, compare=False)
     #: How much of ``world_box`` this record's geometry spreads its surface over, in
-    #: ``[0, 1]``: triangle area over the box's own shell area. 1.0 is a closed box.
+    #: ``[0, 1]``: an area over the box's own shell area -- triangles for a mesh row,
+    #: exposed cell faces for a voxel row. 1.0 is a closed box.
     #: Outside the ABI with the box it describes -- SPEC 6.5 gives the record no lane
     #: for it -- and read by exactly one consumer, ``advrender.ao._box_records``, which
     #: uploads it in the pad lane of the DFAO table. A hull is the right thing to
@@ -942,7 +943,7 @@ class _VertexStage:
     #: uint32 index array, made once here so staging is a write per stream and nothing else.
     vertex_bytes: Optional[bytes] = None
     index_array: Optional[np.ndarray] = None
-    #: How much of the geometry's own box its triangles cover, from :func:`_hull_fill`.
+    #: How much of the geometry's own box its surface covers, from :func:`_hull_fill`.
     #: Measured once with the placement because it is a property of the geometry and not
     #: of the range, and it is the DFAO box table that spends it.
     box_fill: float = 1.0

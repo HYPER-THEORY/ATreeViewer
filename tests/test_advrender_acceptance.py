@@ -1201,8 +1201,9 @@ class TestArpFrame(unittest.TestCase):
         its own shell read as occluded. A lone body proves that and no more, and on the
         foliage asset both visible symptoms outlived it: the canopy stayed near black, and a
         branch box went on printing its footprint over 31280 floor texels of a 700 by 700
-        frame, 14.4% of the visible ground. Both went only when a tight box of a sparse mesh
-        stopped reading as a solid -- the hull fill law in ``test_advrender_ao``, not this.
+        frame, 14.4% of the visible ground. Both went only when a tight box stopped reading
+        as a solid -- measured for mesh and voxel rows alike, the hull fill law in
+        ``test_advrender_ao``, not this.
 
         The darkening claims then need a scene with two containers, which is what
         ``two_body_arp_frame`` is: the cube and the brick body on a fitted scene camera, two
