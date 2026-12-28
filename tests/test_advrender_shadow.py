@@ -176,7 +176,6 @@ class _FrameContext(object):
         "targets",
         "width",
         "height",
-        "shadow_resolution",
     )
 
     def __init__(self, state, draws, targets, **kwargs):
@@ -194,7 +193,6 @@ class _FrameContext(object):
         self.scene_radius = float(kwargs.get("scene_radius", 1.0))
         self.width = getattr(targets, "width", 0)
         self.height = getattr(targets, "height", 0)
-        self.shadow_resolution = 0
 
 
 def _quad(positions, normal):
@@ -2628,6 +2626,430 @@ class ShadowFrameTest(_DeviceCase):
         self.assertLess(brighter, 64,
                         "turning the shadow on brightened %d texels by more than 8 luma" % brighter)
 
+
+class _EdgeTexture(object):
+    """A foreign shadow attachment: only ``size`` and ``format`` are ever read off it."""
+
+    def __init__(self, edge, fmt=None):
+        self.size = (int(edge), int(edge), 1)
+        if fmt is not None:
+            self.format = fmt
+
+
+class ShadowEdgeAuthorityTest(_DeviceCase):
+    """One owner for ``shadow.resolution``, measured where no frame can hide it.
+
+    The map used to have two owners. ``ArpTargetPool.acquire`` sized the frame's
+    ``shadow_depth`` from ``state["shadow.resolution"]`` while the stage allocated from
+    ``resolution or self._res or self._res_wanted``, so once a map existed the resident edge
+    beat the requested one: the stage painted 2048, :meth:`ShadowStage._adopt` refused the
+    pool's texture over the size disagreement, and ``raster.py``'s group 3 kept binding the
+    pool's view -- an attachment no pass had written. There was a third channel,
+    ``ctx.shadow_resolution``, which nothing in the tree ever set, so the branch that read it
+    never ran.
+
+    :meth:`ShadowStage.map_edge` is the single answer now, and these cases pin its order:
+    the attachment the frame samples, then a named one-paint request, then the request from
+    ``shadow.resolution``, then the map that happens to exist. The frame-level consequences
+    are in :class:`ShadowResolutionSwitchTest`.
+    """
+
+    def _stage(self):
+        stage = shadow_mod.ShadowStage(_STATE["device"], adapter=None)
+        self.addCleanup(stage.dispose)
+        return stage
+
+    def test_01_the_attachment_the_frame_samples_outranks_the_request(self):
+        stage = self._stage()
+        stage.set_settings(dict(STATE_BASE, **{"shadow.resolution": 512}))
+        self.assertEqual(stage.map_edge(), 512,
+                         "with no pool to answer for it the request decides the edge")
+        pool = _Targets(320, 180)
+        pool.shadow_depth = _EdgeTexture(1024)
+        self.assertEqual(stage.map_edge(pool), 1024,
+                         "the shading pass binds the pool's view, so the pool's edge is the "
+                         "edge that has to be painted whatever was asked for")
+        # A named request sits between the two: it beats the request from the state table, and
+        # it loses to a texture that already exists and is already bound.
+        self.assertEqual(stage.map_edge(None, 2048), 2048)
+        self.assertEqual(stage.map_edge(pool, 2048), 1024)
+        # The view alone counts too -- that is the object the bind group actually holds.
+        views_only = _Targets(320, 180)
+        views_only.shadow_depth_view = _EdgeTexture(4096)
+        self.assertEqual(stage.map_edge(views_only), 4096)
+        # And the resident map is the last voice, not the first: a stage holding a 2048 map is
+        # no reason to paint 2048 when the frame asked for 512.
+        stage.set_settings(dict(STATE_BASE, **{"shadow.resolution": 2048}))
+        stage.materialise()
+        self.assertEqual(stage.resolution, 2048)
+        stage.set_settings(dict(STATE_BASE, **{"shadow.resolution": 512}))
+        self.assertEqual(stage.map_edge(), 512,
+                         "the resident map outranked the request, which is the split this "
+                         "case exists to keep closed")
+
+    def test_02_an_edge_outside_the_allocatable_range_is_clamped_once(self):
+        # One clamp, shared by set_settings, map_edge and materialise. A falsy request falls to
+        # the shipped default rather than to the floor, because that is what ArpTargetPool does
+        # with the same value and the two have to land on one texture.
+        stage = self._stage()
+        cases = (
+            (4, shadow_mod.SHADOW_EDGE_FLOOR),
+            (10 ** 7, shadow_mod.SHADOW_EDGE_CEILING),
+            (0, shadow_mod.DEFAULT_SHADOW_RESOLUTION),
+            (None, shadow_mod.DEFAULT_SHADOW_RESOLUTION),
+            (False, shadow_mod.DEFAULT_SHADOW_RESOLUTION),
+            ("wide", shadow_mod.DEFAULT_SHADOW_RESOLUTION),
+            (1024.0, 1024),
+            (MAP_RES, MAP_RES),
+        )
+        for asked, want in cases:
+            with self.subTest(asked=asked):
+                stage.set_settings(dict(STATE_BASE, **{"shadow.resolution": asked}))
+                self.assertEqual(stage.map_edge(), want)
+                if want > 2048:
+                    # An allocation claim is one thing, handing the driver a gigabyte of depth
+                    # attachment is another: the ceiling case stops at the number.
+                    continue
+                self.assertEqual(stage.materialise(), want)
+                self.assertEqual(
+                    tuple(int(v) for v in stage.views()["shadow_depth"].size[:2]),
+                    (want, want))
+
+    def test_03_a_second_channel_on_the_context_cannot_steer_the_edge(self):
+        """``ctx.shadow_resolution`` is gone, and setting it anyway must change nothing.
+
+        The dead hook is removed from the stage and from the fixture's ``__slots__``. A caller
+        from an older build that still writes it gets the state table's answer, because a
+        second channel is exactly how the pool and the stage came to hold two maps at once.
+        """
+        self.assertFalse(hasattr(_FrameContext({}, None, _Targets(320, 180)), "shadow_resolution"),
+                         "the fixture still advertises a channel nothing reads")
+
+        class _HookedContext(_FrameContext):
+            """A context with the old attribute, which a subclass's dict allows."""
+
+        stage = self._stage()
+        ctx = _HookedContext(dict(STATE_BASE, **{"shadow.resolution": 512}),
+                             _STATE["draws"], _Targets(320, 180))
+        ctx.shadow_resolution = 4096
+        stage.ensure(ctx)
+        self.assertEqual(stage.map_edge(), 512,
+                         "a context attribute moved the edge the state table asked for")
+        self.assertEqual(stage.materialise(), 512)
+
+    def test_04_a_new_request_rebuilds_the_resident_map(self):
+        """The defect in three lines: ask for 512 after a 2048 map exists and get 512.
+
+        Before the fix ``materialise()`` with no argument answered ``self._res``, so this asked
+        for a rebuild and got the texture it already had, while the pool built a 512 attachment
+        beside it.
+        """
+        stage = self._stage()
+        stage.set_settings(dict(STATE_BASE, **{"shadow.resolution": 2048}))
+        self.assertEqual(stage.materialise(), 2048)
+        first = stage.views()["shadow_depth"]
+        before = stage.stats()
+        noted = len(stage.notes())
+        stage.set_settings(dict(STATE_BASE, **{"shadow.resolution": 512}))
+        second = stage.materialise()
+        self.assertEqual(second, 512,
+                         "a mid-session request left the map at %d texels" % stage.resolution)
+        self.assertEqual(tuple(int(v) for v in stage.views()["shadow_depth"].size[:2]),
+                         (512, 512))
+        self.assertIsNot(stage.views()["shadow_depth"], first, "the 2048 texture was kept")
+        after = stage.stats()
+        self.assertGreater(after["shadow_rebuilds"], before["shadow_rebuilds"],
+                           "nothing was rebuilt")
+        self.assertGreater(after["shadow_released"], before["shadow_released"],
+                           "the old map was not released")
+        self.assertTrue([note for note in stage.notes()[noted:]
+                         if "rebuilt at 512 texels" in note],
+                        "the rebuild said nothing: %s" % stage.notes()[noted:])
+
+    def test_05_a_refused_attachment_names_what_the_frame_read(self):
+        """A size disagreement is still a refusal, and now it is a refusal with a consequence.
+
+        CONTRACT section 10.101: an ineffective switch has to say what the picture read. "the
+        stage kept its own" named the stage; the frame's half is that the shading pass binds the
+        pool's view, so the sampled attachment is the unwritten one.
+        """
+        stage = self._stage()
+        stage.set_settings(dict(STATE_BASE, **{"shadow.resolution": 512}))
+        stage.materialise()
+        own = stage.views()["shadow_depth"]
+        pool = _Targets(320, 180)
+        pool.shadow_depth = _EdgeTexture(1024)
+        pool.shadow_depth_view = object()
+        before = len(stage.notes())
+        stage._adopt(pool)
+        fresh = stage.notes()[before:]
+        lines = [note for note in fresh if "shadow depth attachment" in note]
+        self.assertEqual(len(lines), 1, "the refusal was not recorded: %s" % fresh)
+        line = lines[0]
+        self.assertIn("1024", line)
+        self.assertIn("512", line)
+        self.assertIn("was not adopted", line)
+        self.assertIn("shadow_depth_view", line,
+                      "the note names the stage's choice, not what the frame read: %s" % line)
+        self.assertIn("shadow", line)
+        self.assertIs(stage.views()["shadow_depth"], own,
+                      "a mismatched texture was adopted anyway")
+
+
+class ShadowResolutionSwitchTest(_DeviceCase):
+    """``arp shadow.resolution`` inside one live session, measured on the frame it drew.
+
+    :class:`ShadowFrameTest` renders every frame in its own session, which is the right shape
+    for a switch that is set before the first frame. It cannot see this bug: a fresh stage has
+    no resident map, so the request won by default. The defect only shows up mid-session, once
+    a 2048 map exists and the stage keeps painting it while the pool builds the new edge beside
+    it. So this class keeps ONE renderer and changes the state under it.
+
+    That is safe here and was measured rather than assumed: two frames of one unchanging state
+    in this fixture are bit identical (``taa.enable`` off, nothing else moving), which the first
+    case below re-asserts before it attributes anything to the switch.
+
+    The numbers in the comments were taken on this machine, before and after the fix:
+
+    * unmodified code, 2048 -> 512: the stage's texture stayed 2048 while the pool's became 512,
+      the two shared no object, 7364 texels moved with EVERY one of them darker, mean luma
+      -12.47, and 512, 1024 and 4096 drew three byte identical frames.
+    * fixed: the stage holds the pool's texture at every edge, 512 moves 70 texels (32 darker,
+      38 brighter, mean +0.008), 1024 moves 36, 4096 moves 15, going back to 2048 restores the
+      original frame bit for bit.
+    """
+
+    #: The non-default choices ``params.py`` offers, coarse first.
+    EDGES = (512, 1024, 4096)
+
+    def setUp(self):
+        super().setUp()
+        from atreeviewer.render import _fake, camera_util
+        from atreeviewer.render.advrender import params as params_mod
+        from atreeviewer.render.geometry import RenderItem
+        from atreeviewer.render.offscreen import make_renderer
+
+        # Held on self, never local: the geometry cache keys on the object's id and refuses a
+        # hit whose owner has died, so a temporary geometry loses its buffers part way through
+        # the case and every frame below comes back as an empty scene.
+        self._wall = _fake.uv_plane_geometry(representation_index=10, half_x=FRAME_HALF_X,
+                                             half_y=FRAME_HALF_Y, z=FRAME_WALL_Z)
+        self._cube = _fake.cube_geometry(representation_index=11, half=FRAME_CUBE_HALF)
+        corners = [np.asarray(geometry.bounds, np.float32).reshape(2, 3)
+                   for geometry in (self._wall, self._cube)]
+        bounds = np.stack([np.minimum(corners[0][0], corners[1][0]),
+                           np.maximum(corners[0][1], corners[1][1])])
+        camera = camera_util.fit_view(bounds, float(FRAME_WIDTH) / float(FRAME_HEIGHT))
+        norm = math.sqrt(sum(component * component for component in FRAME_LIGHT))
+        self._light = tuple(component / norm for component in FRAME_LIGHT)
+        self._view = np.asarray(camera[0], np.float64)
+        self._proj = np.asarray(camera[1], np.float64)
+        self._state = dict(params_mod.defaults())
+        self._state.update({
+            "light.dir": self._light,
+            "ground.enable": False,
+            "taa.enable": False,
+            "shadow.enable": True,
+            "shadow.resolution": 2048,
+        })
+        self._ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        renderer = make_renderer(FRAME_WIDTH, FRAME_HEIGHT, device=_STATE["device"])
+        self.addCleanup(renderer.dispose)
+        renderer.set_materials(_fake.material_table(count=1))
+        renderer.set_items([
+            RenderItem(geo=renderer.geometry_cache.upload(self._wall, self._ident), node=20,
+                       representation_index=10),
+            RenderItem(geo=renderer.geometry_cache.upload(self._cube, self._ident), node=11,
+                       representation_index=11)])
+        renderer.set_camera(*camera[:3])
+        renderer.set_arp_params(dict(self._state))
+        renderer.set_arp_enabled(True)
+        self.renderer = renderer
+
+    def _frame(self, **overrides):
+        """Push ``overrides`` into the live session, draw, and hand back its luma field."""
+        from atreeviewer.render.offscreen import render_to_array
+
+        self._state.update(overrides)
+        self.renderer.set_arp_params(dict(self._state))
+        pixels = render_to_array(self.renderer)
+        self.assertEqual(pixels.shape, (FRAME_HEIGHT, FRAME_WIDTH, 4))
+        return pixels[:, :, :3].astype(np.float64).mean(axis=2)
+
+    def _map_state(self):
+        """What the stage and the pool each hold, as one dict, straight off the live objects."""
+        stage = self.renderer._arp.stage("shadow")
+        targets = self.renderer._arp.targets
+        views = stage.views()
+
+        def edge(texture):
+            return 0 if texture is None else int(tuple(texture.size)[0])
+
+        shared = [lane for lane in ("shadow_depth", "shadow_moments")
+                  if getattr(targets, lane, None) is not None
+                  and getattr(targets, lane) is views.get(lane)]
+        return {
+            "asked": int(self._state["shadow.resolution"]),
+            "painted": edge(views.get("shadow_depth")),
+            "pool": edge(getattr(targets, "shadow_depth", None)),
+            "shared": shared,
+            "stats_resolution": int((self._shadow_stats().get("resolution") or 0)),
+        }
+
+    def _shadow_stats(self):
+        section = self.renderer.stats().get("arp") or {}
+        return (section.get("pipeline") or {}).get("stages", {}).get("shadow") or {}
+
+    def _shadow_window(self, radius=9):
+        """The receiver texels the caster has to shade, from the frame's own matrices."""
+        depth = -FRAME_WALL_Z / self._light[2]
+        point = (-self._light[0] * depth, -self._light[1] * depth, FRAME_WALL_Z)
+        position = np.append(np.asarray(point, np.float64), 1.0)
+        clip = self._proj @ (self._view @ position)
+        self.assertNotEqual(float(clip[3]), 0.0, "the predicted shadow has no screen position")
+        ndc = clip[:3] / clip[3]
+        cx = int((ndc[0] * 0.5 + 0.5) * FRAME_WIDTH)
+        cy = int((0.5 - ndc[1] * 0.5) * FRAME_HEIGHT)
+        return (slice(cy - radius, cy + radius), slice(cx - radius, cx + radius))
+
+    def test_01_the_session_repeats_itself_before_the_switch_is_blamed(self):
+        """The control for every case below: one state, two frames, no difference at all.
+
+        An in-session before/after is only evidence if the session is otherwise still. Measured
+        here with ``taa.enable`` off: bit identical, which is also the guarantee the shipped
+        viewport needs from a frame that changes nothing.
+        """
+        first = self._frame()
+        info = self._map_state()
+        self.assertEqual(info["painted"], 2048,
+                         "the session did not start at the default edge: %s" % info)
+        self.assertEqual(info["shared"], ["shadow_depth", "shadow_moments"],
+                         "the stage is not painting the pool's textures at the default: %s" % info)
+        second = self._frame()
+        moved = int((second != first).sum())
+        self.assertEqual(moved, 0,
+                         "two frames of one state differ on %d texels, so nothing below can be "
+                         "attributed to the switch" % moved)
+
+    def test_02_a_mid_session_change_repaints_the_map_at_the_asked_edge(self):
+        """The switch, the pool and the stage have to agree, in one session, in that order."""
+        self._frame()
+        for edge in self.EDGES:
+            with self.subTest(edge=edge):
+                self._frame(**{"shadow.resolution": edge})
+                info = self._map_state()
+                self.assertEqual(info["asked"], edge)
+                self.assertEqual(info["painted"], edge,
+                                 "the map the stage paints is still %d texels after the switch "
+                                 "to %d: %s" % (info["painted"], edge, info))
+                self.assertEqual(info["pool"], edge,
+                                 "the pool did not follow the switch: %s" % info)
+                self.assertEqual(info["stats_resolution"], edge,
+                                 "the stage reported a different edge than it holds: %s" % info)
+                self.assertEqual(info["shared"], ["shadow_depth", "shadow_moments"],
+                                 "pool and stage hold two textures for one shadow: %s" % info)
+                # One texture per lane means one allocation for the new edge, not a leak of the
+                # old one beside it.
+                self.assertEqual(
+                    tuple(int(v) for v in
+                          self.renderer._arp.targets.shadow_depth.size[:2]), (edge, edge))
+
+    def test_03_the_frame_moves_the_way_a_map_edge_moves(self):
+        """A coarser edge has to change the picture, and change it like an edge does.
+
+        Three things at once, because "different" is not "fixed". The frame must differ from the
+        2048 frame at all (the switch reached the picture); the difference must shrink as the
+        edge grows (it is quantisation, and finer maps quantise less); and it must be balanced
+        between darker and brighter, because the broken frame sampled an attachment nobody
+        painted, which moves the whole receiver one way only. Measured after the fix at 512:
+        70 texels, 32 darker against 38 brighter, mean +0.008 luma. Measured before it: 7364
+        texels, 7364 darker against 0 brighter, mean -12.47 luma, and three identical frames.
+        """
+        base = self._frame()
+        total = float(base.size)
+        frames = {}
+        for edge in self.EDGES:
+            frames[edge] = self._frame(**{"shadow.resolution": edge})
+        deviations = {}
+        for edge in self.EDGES:
+            with self.subTest(edge=edge):
+                delta = frames[edge] - base
+                moved = int((delta != 0.0).sum())
+                self.assertGreater(moved, 0,
+                                   "shadow.resolution %d drew the 2048 frame again" % edge)
+                self.assertLess(moved, 0.02 * total,
+                                "%d of %d texels moved, which is a repaint of the receiver, not "
+                                "an edge that changed" % (moved, int(total)))
+                darker = int((delta[delta != 0.0] < 0.0).sum())
+                brighter = int((delta[delta != 0.0] > 0.0).sum())
+                self.assertGreater(brighter, 0,
+                                   "nothing brightened: the frame went uniformly darker, which "
+                                   "is what an unwritten depth map looks like (%d moved)" % moved)
+                self.assertLess(darker, 4 * max(brighter, 1),
+                                "%d darker against %d brighter is a shadow over the whole "
+                                "picture" % (darker, brighter))
+                self.assertLess(abs(float(delta.mean())), 1.0,
+                                "the frame lifted by %.3f luma on average" % float(delta.mean()))
+                deviations[edge] = moved
+        self.assertGreater(deviations[512], deviations[1024],
+                           "a 512 map moved %d texels and a 1024 map %d: the coarse edge is "
+                           "not coarser" % (deviations[512], deviations[1024]))
+        self.assertGreater(deviations[1024], deviations[4096],
+                           "1024 moved %d and 4096 %d" % (deviations[1024], deviations[4096]))
+        for pair in ((512, 1024), (1024, 4096), (512, 4096)):
+            with self.subTest(pair=pair):
+                self.assertGreater(int((frames[pair[0]] != frames[pair[1]]).sum()), 0,
+                                   "shadow.resolution %d and %d drew the same frame" % pair)
+
+    def test_04_the_coarse_frame_still_shades_where_the_light_says(self):
+        """Not merely a different frame: the shadow is still the caster's, at the new edge.
+
+        A map that is merely coarse keeps the shadow where the geometry puts it; a map that is
+        not the one being sampled covers the receiver in shadow. The same window test
+        :class:`ShadowFrameTest` uses, run after switching mid-session.
+        """
+        lit = self._frame(**{"shadow.enable": False})
+        shaded = self._frame(**{"shadow.enable": True, "shadow.resolution": 512})
+        info = self._map_state()
+        self.assertEqual(info["painted"], 512, "the switch did not reach the map: %s" % info)
+        window = self._shadow_window()
+        dark = lit[window] - shaded[window]
+        self.assertGreater(float(dark.mean()), 20.0,
+                           "at 512 the receiver darkened by %.2f luma where the caster predicts "
+                           "a shadow" % float(dark.mean()))
+        self.assertGreater(float(dark.max()), 40.0,
+                           "the darkest predicted texel moved %.2f luma" % float(dark.max()))
+        # And it is a shadow, not a dimming: most of the frame is untouched by the switch.
+        untouched = int((np.abs(shaded - lit) > 2.0).sum())
+        self.assertLess(untouched, 0.35 * float(lit.size),
+                        "the map at 512 texels changed %d of %d texels"
+                        % (untouched, int(lit.size)))
+
+    def test_05_returning_to_the_default_edge_restores_the_default_frame(self):
+        """The shipped picture survives a round trip through the switch.
+
+        2048, then 512, then 2048 again, in one session: the last frame is bit identical to the
+        first. Measured after the fix: no texel moves. This is the guarantee the non-default
+        choices are allowed to be tested at all -- a change that cannot be undone is not a
+        setting.
+        """
+        base = self._frame()
+        self._frame(**{"shadow.resolution": 512})
+        self.assertNotEqual(int((self._frame(**{"shadow.resolution": 1024}) != base).sum()), 0,
+                            "the switch had no effect to undo")
+        back = self._frame(**{"shadow.resolution": 2048})
+        moved = int((back != base).sum())
+        self.assertEqual(moved, 0,
+                         "after 512 and 1024 the 2048 frame differs on %d texels, worst %.2f"
+                         % (moved, float(np.abs(back - base).max())))
+        info = self._map_state()
+        self.assertEqual(info["painted"], 2048)
+        self.assertEqual(info["shared"], ["shadow_depth", "shadow_moments"],
+                         "the round trip left the stage off the pool's textures: %s" % info)
+        refused = [note for note in self.renderer.fidelity_notes().get("arp") or []
+                   if "shadow" in note and "attachment is" in note]
+        self.assertEqual(refused, [],
+                         "a frame could not agree with the pool about the map edge: %s" % refused)
 
 CHAIN = hiz_mod.CHAIN_FORMAT
 

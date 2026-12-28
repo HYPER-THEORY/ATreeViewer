@@ -19,13 +19,20 @@ Nothing here runs while ARP is off, and nothing here allocates while
 Attachments
 -----------
 
-SPEC section 5.1 says ``context.py`` (dev6) names the textures, so the stage honours
-``targets.shadow_depth``, ``targets.shadow_moments`` and ``targets.shadow_moment_ping_view``
-whenever dev6 has built them at the resolution the map needs. When it has not -- a
-test, an early integration, a resolution dev6 has not reacted to yet -- the stage
-allocates its own set and publishes it through :meth:`ShadowStage.views`, so a frame
-has exactly one owner per attachment and the shadow map does not depend on another
-agent landing first.
+SPEC section 5.1 says ``context.py`` (dev6) names the textures, and the shading pass binds
+*dev6's* view -- ``raster.py``'s group 3 binds ``targets.shadow_depth_view`` -- so dev6's
+attachment decides the edge this stage paints: :meth:`ShadowStage.map_edge` reads it off the
+frame's own targets and :meth:`ShadowStage._adopt` takes the texture over. When the frame has
+no attachment to offer -- a test, an early integration -- the stage allocates its own set at
+``shadow.resolution`` and publishes it through :meth:`ShadowStage.views`, so a frame has
+exactly one owner per attachment and the shadow map does not depend on another agent landing
+first.
+
+The order is not a courtesy. A map painted at an edge other than the sampled attachment's is
+two textures for one shadow: the stage's, which nobody binds, and the frame's, which nobody
+wrote. An unwritten depth32float answers "closer to the lamp than you" for every receiver, so
+the frame does not go back to unshadowed, it goes fully shadowed -- CONTRACT section 10.101's
+"an absent map must not carry the opposite number", arrived at from the other direction.
 
 Geometry
 --------
@@ -74,6 +81,14 @@ ARP_DRAW_PARAMS_SIZE = 128
 #: ``params.py`` gives ``shadow.resolution`` this default; restated so a caller with no
 #: normalised state yet still gets the shipped map size.
 DEFAULT_SHADOW_RESOLUTION = 2048
+
+#: The allocation range a map edge is honoured at. ``params.py`` only ever offers the four
+#: choices ``(512, 1024, 2048, 4096)``, so the bounds exist for the caller that names a size
+#: directly -- an allocation case, a validation entry, a state table from another build. The
+#: floor is the smallest map a filter tap still lands inside; the ceiling is the largest depth
+#: attachment of this shape a session should be holding per cache key.
+SHADOW_EDGE_FLOOR = 16
+SHADOW_EDGE_CEILING = 16384
 
 #: The tap counts ``params.py`` allows for ``shadow.samples``. A variant is compiled per
 #: pair, so this tuple bounds the pipeline cache in normal use.
@@ -944,6 +959,82 @@ def _size_matches(texture: Any, res: int) -> bool:
         return False
 
 
+def _texture_edge(texture: Any) -> int:
+    """One side of an attachment, or 0 when there is nothing there to measure.
+
+    :func:`_size_matches` answers "is this the map I wanted", which is only useful once
+    something has decided what the map should be. This answers "what map is it", and 0 is kept
+    separate from 16: a frame with no shadow attachment has no opinion, while a frame with one
+    has already made it, and the stage has to tell those apart.
+    """
+    size = getattr(texture, "size", None)
+    if size is None:
+        return 0
+    try:
+        edge = int(size[0])
+    except (TypeError, ValueError, IndexError, KeyError):
+        return 0
+    return edge if edge > 0 else 0
+
+
+def _edge_number(value: Any) -> int:
+    """A requested map edge as a plain number, or 0 when the value names none.
+
+    ``params.py`` hands an int, a table from another build can hand a float or a string, and an
+    absent key hands ``None``. Zero means "no answer" here for the same reason it does in
+    ``ArpTargetPool.acquire``, which reads ``state.get("shadow.resolution") or ...``: a falsy
+    request has to fall back to the shipped edge on both sides of the pool, or the stage clamps
+    it to the floor while the pool builds the default, and the two end up holding two textures
+    for one shadow.
+    """
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        edge = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return edge if edge > 0 else 0
+
+
+def _clamp_edge(value: Any) -> int:
+    """:func:`_edge_number` inside the allocation range, 0 for "no request".
+
+    One function so that :meth:`ShadowStage.set_settings`, :meth:`ShadowStage.materialise` and
+    :meth:`ShadowStage.map_edge` cannot each invent their own answer for ``shadow.resolution``
+    999 -- three clamps written three ways is a split ownership with a nicer name.
+    """
+    edge = _edge_number(value)
+    if not edge:
+        return 0
+    return max(SHADOW_EDGE_FLOOR, min(edge, SHADOW_EDGE_CEILING))
+
+
+#: What failing to adopt a lane costs the *frame*, which is the clause the adoption note ends
+#: with. "The stage kept its own map" is a fact about the stage; what a report owes the reader
+#: is the picture, because CONTRACT section 10.101 makes an ineffective switch explain what the
+#: frame read instead. The numbers are the driver's zero fill, not the pass's clear value: an
+#: untouched depth lane would read 1.0 after a paint pass cleared it, and an attachment nobody
+#: opened reads 0.0.
+_ADOPT_CONSEQUENCE = {
+    "depth": (
+        "the shading pass binds the pool's shadow_depth_view, so it samples an attachment this "
+        "frame never painted, and an unwritten depth32float sits nearer than every receiver: "
+        "the whole picture falls into shadow while the map that was painted is sampled by "
+        "nobody, which reads as a shadow.resolution that does nothing rather than as a size "
+        "the stage and the pool disagree about"
+    ),
+    "moments": (
+        "a vsm shading pass binds the pool's shadow_moments_view, so it filters a moment map "
+        "this frame never painted, and zero moments are a blocker at the near plane: the "
+        "picture is fully shadowed and the blurred map the stage wrote is sampled by nobody"
+    ),
+    "ping": (
+        "the blur pings into the stage's own scratch instead, so the sampled map is still the "
+        "one that was painted and the cost is one allocation the pool is paying for twice"
+    ),
+}
+
+
 # ---------------------------------------------------------------------------
 # The stage
 # ---------------------------------------------------------------------------
@@ -1149,8 +1240,12 @@ class ShadowStage:
         values = dict(state or {})
         if "shadow.enable" in values:
             self._enabled = bool(values["shadow.enable"])
-        res = int(_param_value(values, "shadow.resolution", DEFAULT_SHADOW_RESOLUTION))
-        self._res_wanted = max(16, min(res, 16384))
+        # Read through the same fallback the pool uses (see :func:`_edge_number`): this key is
+        # what ``ArpTargetPool.acquire`` sizes the sampled attachment from, so a value the two
+        # of them interpret differently is a split ownership written straight back into the
+        # frame.
+        res = _edge_number(_param_value(values, "shadow.resolution", DEFAULT_SHADOW_RESOLUTION))
+        self._res_wanted = _clamp_edge(res) or DEFAULT_SHADOW_RESOLUTION
         filt = mode_code(mode if mode is not None else _param_value(values, "shadow.mode", "pcf"))
         self._filter = filt
         self._taps = clamp_taps(taps if taps is not None else _param_value(values, "shadow.samples", 16))
@@ -1172,24 +1267,63 @@ class ShadowStage:
             "max_variance": self._max_variance,
         }
 
+    # -- the frame's map edge ---------------------------------------------
+
+    def map_edge(self, targets: Any = None, resolution: Optional[int] = None) -> int:
+        """The edge this frame's map is painted at, decided once and in one place.
+
+        The shading pass binds ``targets.shadow_depth_view`` -- ``raster.py``'s group 3 -- and
+        the pool builds that texture from ``shadow.resolution`` in ``ArpTargetPool.acquire``, so
+        the sampled attachment *is* the map the picture reads. Painting at any other edge buys
+        two textures for one shadow: this stage's, which nobody binds, and the frame's, which
+        nobody wrote. Hence the order of authority:
+
+        1. the frame's own shadow attachment, read off ``targets``;
+        2. ``resolution``, for a caller that names a size for one paint with no pool to answer
+           for it -- the allocation cases, a validation entry;
+        3. ``shadow.resolution`` as :meth:`set_settings` read it, which is the very key step 1
+           was built from and serves a frame the pool has not sized yet;
+        4. the map that already exists, then :data:`DEFAULT_SHADOW_RESOLUTION`.
+
+        Clamped between :data:`SHADOW_EDGE_FLOOR` and :data:`SHADOW_EDGE_CEILING`. Step 1
+        outranking an explicit request is deliberate: the request is a wish, the attachment is a
+        texture that already exists, and the frame is only correct when the one it samples is
+        the one that was painted. A request that cannot be met is not swallowed -- :meth:`paint`
+        and :meth:`_adopt` each say which edge they overruled and what the picture read as a
+        result, which is CONTRACT section 10.101's rule for a switch that does not reach it.
+        """
+        for candidate in (_texture_edge(getattr(targets, "shadow_depth", None)),
+                          _texture_edge(getattr(targets, "shadow_depth_view", None)),
+                          _clamp_edge(resolution),
+                          _clamp_edge(self._res_wanted),
+                          _clamp_edge(self._res)):
+            if candidate > 0:
+                return candidate
+        return DEFAULT_SHADOW_RESOLUTION
+
     # -- stage contract ---------------------------------------------------
 
     def ensure(self, ctx: Any) -> None:
         """Prepare for one frame of ``ctx``. Allocates nothing while ``shadow`` is off.
 
-        A resolution change releases the old attachments and drops the reuse key, which is
-        the whole of SPEC section 5.3's invalidation rule for this stage: the map is either
-        the map the frame wants or it is gone.
+        ``shadow.resolution`` arrives through ``ctx.state`` and through nothing else. It used to
+        have a second channel here: ``ctx.shadow_resolution``, which no caller in the tree ever
+        set, so the branch it guarded never ran while ``ArpTargetPool.acquire`` was reading the
+        same request out of the same state table and building a new map. The stage then painted
+        the edge it already had, :meth:`_adopt` refused the pool's texture over the size
+        disagreement, and the shading pass was left binding an attachment no pass had written: a
+        wrong picture rather than an inert control. One source, read once, applied where it is
+        honoured -- :meth:`map_edge` decides the frame's edge, and :meth:`materialise` releases
+        the old attachments and drops the reuse key when that edge moved, which is SPEC section
+        5.3's invalidation rule for this stage: the map is either the map the frame wants or it
+        is gone.
         """
         started = time.perf_counter()
         try:
             if self._disposed:
                 raise ShadowStageError("shadow stage is disposed")
             state = getattr(ctx, "state", None) or {}
-            wanted_res = int(getattr(ctx, "shadow_resolution", 0) or 0)
             settings = self.set_settings(state, mode=state.get("shadow.mode"), taps=state.get("shadow.samples"))
-            if wanted_res > 0:
-                self._res_wanted = max(16, min(wanted_res, 16384))
             if not self._enabled:
                 # Off means off: no texture, no buffer, no shader module. Anything a previous
                 # frame left behind goes back, because a stage holding its map resident is
@@ -1267,6 +1401,12 @@ class ShadowStage:
             center, radius, unit = self._fit_bounds(ctx, state)
             draws = getattr(ctx, "draws", None)
             feature = caster_feature_size(draws)
+            # One edge for the whole frame. The reuse key, the volume the shading pass reads and
+            # the attachments that get painted are all decided from this number, because a key
+            # built on the request and a map built on the old allocation is exactly how a
+            # resolution change came to miss the cache, repaint, and repaint the size it had
+            # already had.
+            edge = self.map_edge(targets)
             key = self._cache_key(
                 int(getattr(ctx, "scene_revision", 0) or 0),
                 state,
@@ -1274,6 +1414,7 @@ class ShadowStage:
                 radius,
                 draws,
                 unit,
+                edge,
             )
             if key is not None and key == self._painted_for:
                 # A reuse issued no draws, and "last" means this encode. Leaving the previous
@@ -1293,7 +1434,7 @@ class ShadowStage:
                     state,
                     center=center,
                     scene_radius=radius,
-                    resolution=self._res or self._res_wanted,
+                    resolution=edge,
                     bias_radius=unit,
                     bias_feature=feature,
                 )
@@ -1309,6 +1450,7 @@ class ShadowStage:
                 bias_feature=feature,
                 draws=draws,
                 targets=targets,
+                resolution=edge,
             )
             if painted:
                 self._painted_for = key
@@ -1346,6 +1488,7 @@ class ShadowStage:
         radius: float,
         draws: Any,
         bias_radius: Optional[float] = None,
+        edge: Optional[int] = None,
     ) -> Tuple[Any, ...]:
         """The section 5.3 identity of a map's contents.
 
@@ -1357,7 +1500,9 @@ class ShadowStage:
             state,
             center=center,
             scene_radius=radius,
-            resolution=self._res_wanted,
+            # The frame's edge, not the request: a key that names one size while the map is
+            # painted at another is a cache that can never hit on the texture it describes.
+            resolution=edge or self.map_edge(),
             bias_radius=bias_radius,
         )
         return (
@@ -1527,11 +1672,15 @@ class ShadowStage:
         test that measures "the 2048 texture is gone after a 1024 request" needs the
         allocation to happen outside a frame. Idempotent at the same size; a different size
         releases the old set first, which is the rebuild the contract asks for.
+
+        With no argument this allocates the *requested* map and not the one that happens to be
+        resident: ``_res_wanted`` outranks ``_res`` inside :meth:`map_edge`. A frame that has an
+        attachment to paint into asks :meth:`map_edge` for the pool's size instead and reaches
+        this method through :meth:`paint` with that number already chosen.
         """
         if self._disposed:
             raise ShadowStageError("shadow stage is disposed")
-        res = int(resolution if resolution is not None else (self._res or self._res_wanted))
-        res = max(16, min(res, 16384))
+        res = self.map_edge(None, resolution)
         if res != self._res:
             if self._res:
                 self._notes.append(
@@ -2373,16 +2522,30 @@ class ShadowStage:
         same five attributes. ``bias_feature`` is the caster size the bias knobs are fractions
         of -- :func:`caster_feature_size` of the same list, normally -- and ``None`` keeps the
         scene radius as the unit.
+
+        ``resolution`` is a request and not a verdict: :meth:`map_edge` honours the frame's own
+        attachment when there is one, so the volume, the attachments and the texture the shading
+        pass binds are all the same size, and a request that cannot be met is reported instead of
+        painted into an orphan map.
         """
         if self._disposed:
             raise ShadowStageError("shadow stage is disposed")
         started = time.perf_counter()
+        edge = self.map_edge(targets, resolution)
+        asked = _edge_number(resolution)
+        if asked and asked != edge:
+            self._notes.append(
+                "shadow.paint was handed a %d texel request beside a frame that samples a %d "
+                "texel attachment, so the map was painted at %d: the shading pass binds the "
+                "attachment, so a map at the requested size is one it would never sample and "
+                "the one it does sample would arrive unpainted" % (asked, edge, edge)
+            )
         volume = resolve_volume(
             state or {},
             light_dir=light_dir,
             center=center,
             scene_radius=scene_radius,
-            resolution=resolution or self._res or self._res_wanted,
+            resolution=edge,
             bias_radius=bias_radius,
             bias_feature=bias_feature,
         )
@@ -2568,10 +2731,16 @@ class ShadowStage:
     def _adopt(self, targets: Any) -> None:
         """Take dev6's attachments when they are there and are the size the map needs.
 
-        A mismatched size is not adopted. Painting into a map whose edge is not the edge
-        ``ArpShadow.texel`` describes would make every bias, radius and penumbra in the
-        filter wrong by the ratio of the two, so the stage keeps its own texture and reports
-        the mismatch in ``notes()`` instead of quietly producing that picture.
+        :meth:`map_edge` is what makes the size test below pass on an ordinary frame: the stage
+        now paints at the edge this pool set was built with, so a refused adoption means the
+        frame and the request genuinely disagree -- a pool that has not reacted, a caller that
+        handed :meth:`paint` a size of its own, an attachment from another extent. Those are
+        rare, and none of them is silent: the note names both edges *and* what the picture reads
+        as a result, because "the stage kept its own map" is only half of a bug whose other half
+        is a shading pass sampling a texture no pass wrote. A mismatched size is still refused
+        rather than adopted and rescaled: painting into a map whose edge is not the edge
+        ``ArpShadow.texel`` describes would make every bias, radius and penumbra in the filter
+        wrong by the ratio of the two.
         """
         if targets is None:
             return
@@ -2587,8 +2756,11 @@ class ShadowStage:
             if not _size_matches(texture, self._res):
                 if texture is not None:
                     self._notes.append(
-                        "shadow %s attachment is not %d texels, the stage kept its own"
-                        % (name, self._res)
+                        "shadow %s attachment is %d texels and this frame paints its map at "
+                        "%d, so the pool's texture was not adopted: %s"
+                        % (name, _texture_edge(texture), self._res,
+                           _ADOPT_CONSEQUENCE.get(name, "the sampled attachment is not the "
+                                                        "painted one"))
                     )
                 continue
             if getattr(texture, "format", fmt) != fmt:
