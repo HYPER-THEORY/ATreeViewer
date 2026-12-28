@@ -65,7 +65,7 @@ from atreeviewer.render import device as device_util  # noqa: E402
 FULL = os.environ.get("ATREEVIEWER_FULL", "") == "1"
 
 #: The feature the ARP indexed arm needs to read its builtin. Spelled here instead of imported
-#: from ``advrender/raster.py`` so this file reads on a tree where that arm has not landed, and
+#: from ``advrender/raster.py`` so neither owner pulls the other in at import time, and
 #: so a rename in either owner shows up as a diff rather than a silent pass.
 PRIMITIVE_INDEX = "primitive-index"
 

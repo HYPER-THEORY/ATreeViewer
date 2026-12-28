@@ -6,7 +6,7 @@ real ``ShadowStage`` for its reuse key and hands it a device object no method of
 ever calls, because the key is pure arithmetic and that key is precisely what an orbit has to
 leave alone. Every other stage is a stub that writes down what it was asked to do.
 That is the point. SPEC 6.2 fixes six methods, so the orchestrator can be pinned against a
-recorder long before dev3, dev4 and dev5 land, and a merge that changes a stage's internals
+recorder with dev3, dev4 and dev5 long landed, so a merge that changes a stage's internals
 cannot quietly change the frame.
 
 What the cases decide, in order:
