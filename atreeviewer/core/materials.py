@@ -32,8 +32,10 @@ Double sided
 from __future__ import annotations
 
 import json
+import os
+import re
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Union
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -722,9 +724,244 @@ class MaterialParams(object):
         )
 
 
+# ---------------------------------------------------------------------------
+# Sidecar auto matching
+# ---------------------------------------------------------------------------
+
+#: The two surface families a foliage bake splits a plant across.  A tier D
+#: ``.atree`` names its rows with the *Unreal slot* names and the ``.T3D`` beside it
+#: carries the *authored instance* name, and both sides are read with this one
+#: vocabulary, so neither has to be spelled a particular way to be understood.
+SURFACE_FOLIAGE = "foliage"
+SURFACE_BARK = "bark"
+
+#: Whole words that say which family a name speaks of.
+#:
+#: Deliberately absent, and this is the part a later reader must not "fix":
+#: ``twosided``, ``tileable``, ``default``, ``material``, ``mi``, ``inst``.  A tier D
+#: asset names its rows ``TwoSided_Material`` and ``Tileable_Material`` -- the slot
+#: names the DCC exporter invented -- and those words describe how the *shader* is
+#: configured, not which part of the plant the row draws.  Reading a botanical family
+#: out of them would be reading the bake convention, and it would be alphabetical
+#: order wearing a lab coat.  Sidedness is what carries those two rows, and it is
+#: scored as sidedness, in the open, below.
+SURFACE_WORDS = {
+    SURFACE_FOLIAGE: (
+        "leaf", "leaves", "foliage", "frond", "fronds", "blossom", "blossoms",
+        "flower", "flowers", "petal", "petals", "canopy", "needle", "needles",
+    ),
+    SURFACE_BARK: (
+        "bark", "trunk", "wood", "bole", "branch", "branches", "stem", "stems",
+        "twig", "twigs", "log", "logs",
+    ),
+}
+
+#: The viewer's own texture slots, in report order.
+MAP_SLOT_KEYS = ("base_color_map", "normal_map")
+
+#: Weights of the three signals.  Name evidence outranks sidedness because a name is
+#: the file *saying* which surface it is, while sidedness is a property the two
+#: families happen to differ in; texture evidence only breaks a tie that the first two
+#: left standing, which is why it cannot outvote either of them.  A conflict is scored
+#: negative rather than zero on purpose: ``-8 + 4 + 2`` is below the binding floor, so
+#: an instance the names contradict stays unbound and gets reported instead of being
+#: pushed onto the row that has nothing else to lose.
+SURFACE_AGREEMENT = 8
+SURFACE_CONFLICT = -8
+SIDED_AGREEMENT = 4
+SIDED_CONFLICT = -4
+TEXTURE_EVIDENCE = 2
+#: The least a pairing has to be worth before anything is written to the row.  A score
+#: of zero means the two sides gave each other no positive evidence at all, and binding
+#: on that is a guess with the word "match" painted over it.
+AUTOLOAD_MIN_SCORE = 1
+
+#: The rule as the verb states it.  This string, and not a paragraph written somewhere
+#: else, is what ``material autoload`` answers with, so the sentence a caller reads
+#: cannot drift from the code that scored the row.
+AUTOLOAD_RULE_TEXT = (
+    "each (row, .T3D) pair is scored: +8 when the row's slot name and the instance's "
+    "name say the same surface family, -8 when they say opposite families; +4 when "
+    "the row's double sided answer and the instance's sidedness agree, -4 when they "
+    "contradict; +2 when the instance brought at least one texture file that exists. "
+    "Unreal slot words (twosided, tileable) are not surface evidence and are decided "
+    "by sidedness alone. The best pair wins, ties break to the lower row index and "
+    "then to the earlier file in sorted-by-name order, and a pair scoring 0 or less is "
+    "left unbound and reported. 'material <i> load <path>' overrides any row by hand "
+    "and always wins."
+)
+
+
+def surface_words(text):
+    # type: (object) -> List[str]
+    """The lowercase whole words a material name is built out of.
+
+    Both separator runs and camel case boundaries split, because the two sides of a
+    tier D asset are spelled differently: the asset's slot is ``TwoSided_Material``
+    and Megaplant's instance is ``MI_Yoshino_Cherry_01_Foliage``.  Matching on
+    substrings instead would let ``unroll`` answer for ``roll`` and a decade of
+    renamed assets find families in each other.
+    """
+    parts = []  # type: List[str]
+    for chunk in re.split(r"[^A-Za-z0-9]+", str(text or "")):
+        if not chunk:
+            continue
+        for piece in re.split(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", chunk):
+            if piece:
+                parts.append(piece.lower())
+    return parts
+
+
+def surface_family(text):
+    # type: (object) -> str
+    """:data:`SURFACE_FOLIAGE`, :data:`SURFACE_BARK`, or ``""`` when nothing says.
+
+    A name that words *both* families says neither: ``Bark_And_Leaves`` is the name of
+    a whole plant, and choosing a side from it would be the matcher answering a
+    question the file never asked.
+    """
+    words = set(surface_words(text))
+    found = set()  # type: set
+    for family in (SURFACE_FOLIAGE, SURFACE_BARK):
+        if words.intersection(SURFACE_WORDS[family]):
+            found.add(family)
+    if len(found) == 1:
+        return found.pop()
+    return ""
+
+
+def material_sidedness(material):
+    # type: (object) -> Optional[bool]
+    """The sidedness a parsed instance answers with, or ``None`` when neither says.
+
+    The file outranks the model: ``TwoSided`` is what this instance overrode, while
+    :data:`MODEL_DOUBLE_SIDED` is only what this viewer's port of the master material
+    starts with.  An instance of an unknown model answers ``None`` and scores nothing,
+    which is the honest reading of a file that said nothing about the switch.
+    """
+    stated = getattr(material, "two_sided", None)
+    if stated is not None:
+        return bool(stated)
+    return MODEL_DOUBLE_SIDED.get(str(getattr(material, "model", "") or ""))
+
+
+def _material_face(material, position):
+    # type: (object, int) -> Dict[str, object]
+    """The row-independent facts one candidate brings to the matching.
+
+    Duck typed on the same members :meth:`MaterialParams.apply_material` reads, so
+    this module still does not import :mod:`atreeviewer.core.t3d`.
+    """
+    source = str(getattr(material, "source_path", "") or "")
+    stem = os.path.basename(source).rsplit(".", 1)[0] if source else ""
+    families = set()  # type: set
+    for text in (str(getattr(material, "name", "") or ""), stem):
+        family = surface_family(text)
+        if family:
+            families.add(family)
+    params = getattr(material, "params", None) or {}
+    maps = {}  # type: Dict[str, str]
+    for slot in MAP_SLOT_KEYS:
+        maps[slot] = str(params.get(slot) or "")
+    found = [
+        slot for slot in MAP_SLOT_KEYS
+        if maps[slot] and os.path.isfile(maps[slot].replace("/", os.sep))
+    ]
+    return {
+        "position": int(position),
+        "file": os.path.abspath(source).replace("\\", "/") if source else "",
+        "file_name": os.path.basename(source).replace("\\", "/") if source else "",
+        "material": str(getattr(material, "name", "") or ""),
+        "model": str(getattr(material, "model", "") or ""),
+        "family": families.pop() if len(families) == 1 else "",
+        "sided": material_sidedness(material),
+        "maps": maps,
+        "maps_on_disk": found,
+    }
+
+
+def _row_face(table, index):
+    # type: (MaterialTable, int) -> Dict[str, object]
+    """What a row can say about itself at matching time, including where it learned it.
+
+    ``sided_source`` travels with the answer because the tier D rows are double sided
+    *because of their names*, and a report that quotes the bool without the
+    provenance reads as if the asset had stated a switch.
+    """
+    name = table._names[int(index)]
+    params = table._params[int(index)]
+    short = str(name).rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    return {
+        "index": int(index),
+        "name": str(name),
+        "short_name": short,
+        #: Only the slot is read, never the USD path: the path carries the asset's own
+        #: name, and an asset called ``Oak_Bark`` would otherwise declare every one of
+        #: its rows bark, leaves included.
+        "family": surface_family(short),
+        "double_sided": bool(params.resolve_double_sided(name)),
+        "sided_source": str(getattr(params, "_sided_source", None) or ""),
+        "model": str(params.model),
+    }
+
+
+def score_material_pair(row, candidate):
+    # type: (Dict[str, object], Dict[str, object]) -> Tuple[int, List[str]]
+    """One pairing as a score plus the sentence each signal contributed.
+
+    Every signal is stated, including the ones that stayed silent, because the
+    standing rule is that a switch which does nothing has to say why: a caller who
+    reads "row 1 took nothing" has to be able to tell "nothing agreed with it" from
+    "nothing was looked at".
+    """
+    score = 0
+    reasons = []  # type: List[str]
+    row_family = str(row.get("family") or "")
+    cand_family = str(candidate.get("family") or "")
+    if row_family and cand_family and row_family == cand_family:
+        score += SURFACE_AGREEMENT
+        reasons.append("name: the row and the instance both say %s (+%d)"
+                       % (row_family, SURFACE_AGREEMENT))
+    elif row_family and cand_family:
+        score += SURFACE_CONFLICT
+        reasons.append("name: the row says %s and the instance says %s (%d)"
+                       % (row_family, cand_family, SURFACE_CONFLICT))
+    else:
+        missing = []  # type: List[str]
+        if not row_family:
+            missing.append("the row slot '%s'" % row.get("short_name"))
+        if not cand_family:
+            missing.append("the instance name '%s'" % candidate.get("material"))
+        reasons.append("name: no surface family in %s (0)" % " or ".join(missing))
+
+    row_sided = bool(row.get("double_sided"))
+    cand_sided = candidate.get("sided")
+    row_words = "row is double_sided=%s (from %s)" % (
+        row_sided, row.get("sided_source") or "nothing")
+    if cand_sided is None:
+        reasons.append("sidedness: the instance states no TwoSided answer and model "
+                       "'%s' has no default (0)" % (candidate.get("model") or ""))
+    elif bool(cand_sided) == row_sided:
+        score += SIDED_AGREEMENT
+        reasons.append("sidedness: %s and the instance says %s (+%d)"
+                       % (row_words, cand_sided, SIDED_AGREEMENT))
+    else:
+        score += SIDED_CONFLICT
+        reasons.append("sidedness: %s and the instance says %s (%d)"
+                       % (row_words, cand_sided, SIDED_CONFLICT))
+
+    found = list(candidate.get("maps_on_disk") or [])
+    if found:
+        score += TEXTURE_EVIDENCE
+        reasons.append("textures: %d map file(s) of this instance are on disk (+%d)"
+                       % (len(found), TEXTURE_EVIDENCE))
+    else:
+        reasons.append("textures: this instance brought no map file that exists (0)")
+    return score, reasons
+
+
 class MaterialTable(object):
     """The material list of one resource plus its editable parameters.
-
     Iterating the table, indexing it or reading ``materials`` all yield the live
     :class:`MaterialParams` objects in name order, which is what the renderer
     consumes. Every parameter set leaves the constructor with a resolved
@@ -850,6 +1087,236 @@ class MaterialTable(object):
         applied = params.apply_material(material)
         params.resolve_double_sided(self._names[int(index)])
         return applied
+
+    # -- sidecar auto matching ---------------------------------------------------
+
+    def match_materials(self, materials):
+        # type: (Sequence[object]) -> Dict[str, object]
+        """Plan which sidecar instance belongs to which row, writing nothing.
+
+        Separated from :meth:`autoload_materials` because a plan is the answer to a
+        question a caller is allowed to ask before committing to it, and because the
+        plan has to be *complete* before the first row is written: binding one row
+        makes its sidedness explicit, so scoring row 1 afterwards would be scoring a
+        row that row 0 had already changed.
+
+        The returned plan reports four things rather than one list, which is the whole
+        point of it: :attr:`bindings` (with the sentences that decided each),
+        :attr:`unbound_rows` and :attr:`unused_candidates` (what got left over, and the
+        best score the loser ever reached), and :attr:`collisions` and
+        :attr:`contested` (where two rows wanted one instance, or one row was wanted
+        equally by two).  A silent tie-break is still a tie-break, so it is printed.
+        """
+        entries = list(materials or [])
+        rows = [_row_face(self, index) for index in range(len(self._names))]
+        faces = [_material_face(material, position) for position, material in enumerate(entries)]
+        scores = {}  # type: Dict[Tuple[int, int], Tuple[int, List[str]]]
+        for row_index in range(len(rows)):
+            for position in range(len(faces)):
+                scores[(row_index, position)] = score_material_pair(
+                    rows[row_index], faces[position])
+
+        # Highest score first, then the lower row index, then the earlier file.  The
+        # last two are not "whichever came out of os.listdir": faces are built in the
+        # order the caller scanned, which t3d.find_material_files sorts by name.
+        ordered = sorted(
+            [
+                (-scores[(row_index, position)][0], row_index, position)
+                for row_index in range(len(rows))
+                for position in range(len(faces))
+                if scores[(row_index, position)][0] >= AUTOLOAD_MIN_SCORE
+            ]
+        )
+        row_winner = {}  # type: Dict[int, int]
+        candidate_owner = {}  # type: Dict[int, int]
+        for _negative, row_index, position in ordered:
+            if row_index in row_winner or position in candidate_owner:
+                continue
+            row_winner[row_index] = position
+            candidate_owner[position] = row_index
+
+        bindings = []  # type: List[Dict[str, object]]
+        for row_index in sorted(row_winner):
+            position = row_winner[row_index]
+            score, reasons = scores[(row_index, position)]
+            rivals = [
+                scores[(row_index, other)][0] for other in range(len(faces))
+                if other != position and (row_index, other) in scores
+                and scores[(row_index, other)][0] > 0
+            ]
+            bindings.append({
+                "row": row_index,
+                "candidate": position,
+                "name": rows[row_index]["name"],
+                "short_name": rows[row_index]["short_name"],
+                "file": faces[position]["file"],
+                "material": faces[position]["material"],
+                "model": faces[position]["model"],
+                "maps": dict(faces[position]["maps"]),
+                "score": score,
+                "reasons": reasons,
+                "tied": bool(rivals and max(rivals) >= score),
+            })
+
+        collisions = []  # type: List[Dict[str, object]]
+        for position in range(len(faces)):
+            wanted = [
+                scores[(row_index, position)] [0] for row_index in range(len(rows))
+                if scores[(row_index, position)][0] >= AUTOLOAD_MIN_SCORE
+            ]
+            if len(wanted) < 2:
+                continue
+            best = max(wanted)
+            tied = [
+                row_index for row_index in range(len(rows))
+                if scores[(row_index, position)][0] == best
+            ]
+            if len(tied) < 2:
+                continue
+            owner = candidate_owner.get(position)
+            collisions.append({
+                "file": faces[position]["file"],
+                "material": faces[position]["material"],
+                "rows": tied,
+                "score": best,
+                "chosen": owner,
+                "basis": (
+                    "lower row index, which is the stated tie-break"
+                    if owner is not None and owner in tied
+                    else "no row: each of these rows scored a different instance higher"
+                ),
+            })
+
+        contested = []  # type: List[Dict[str, object]]
+        for row_index in range(len(rows)):
+            reachable = [
+                scores[(row_index, position)][0] for position in range(len(faces))
+                if scores[(row_index, position)][0] >= AUTOLOAD_MIN_SCORE
+            ]
+            if len(reachable) < 2:
+                continue
+            best = max(reachable)
+            tied = [
+                faces[position]["file"] for position in range(len(faces))
+                if scores[(row_index, position)][0] == best
+            ]
+            if len(tied) < 2:
+                continue
+            contested.append({
+                "row": row_index,
+                "name": rows[row_index]["name"],
+                "score": best,
+                "files": tied,
+                "chosen": faces[row_winner[row_index]]["file"] if row_index in row_winner else "",
+                "basis": "earlier file in the sorted scan, which is the stated tie-break",
+            })
+
+        unbound_rows = []  # type: List[Dict[str, object]]
+        for row_index in range(len(rows)):
+            if row_index in row_winner:
+                continue
+            ranked = sorted(
+                [(-scores[(row_index, position)][0], position) for position in range(len(faces))]
+            )
+            best_score, best_position = (-ranked[0][0], ranked[0][1]) if ranked else (0, 0)
+            took = candidate_owner.get(best_position)
+            if best_score >= AUTOLOAD_MIN_SCORE and took is not None and took != row_index:
+                reason = ("its best instance went to row %d, which scored the same or "
+                          "more and is the lower row" % took)
+            elif best_score >= AUTOLOAD_MIN_SCORE:
+                reason = "its best instance was taken by another row"
+            elif ranked:
+                reason = ("no instance agrees with this row: the closest reached %d, "
+                          "and a pair has to score at least %d to be bound"
+                          % (best_score, AUTOLOAD_MIN_SCORE))
+            else:
+                reason = "the scan found no .T3D file to match against"
+            score, reasons = scores[(row_index, best_position)] if ranked else (0, [])
+            unbound_rows.append({
+                "row": row_index,
+                "name": rows[row_index]["name"],
+                "short_name": rows[row_index]["short_name"],
+                "double_sided": rows[row_index]["double_sided"],
+                "sided_source": rows[row_index]["sided_source"],
+                "family": rows[row_index]["family"],
+                "reason": reason,
+                "best_file": faces[best_position]["file"] if ranked else "",
+                "best_score": best_score,
+                "best_reasons": reasons,
+            })
+
+        unused_candidates = []  # type: List[Dict[str, object]]
+        for position in range(len(faces)):
+            if position in candidate_owner:
+                continue
+            ranked = sorted(
+                [(-scores[(row_index, position)][0], row_index) for row_index in range(len(rows))]
+            )
+            best_score, best_row = (-ranked[0][0], ranked[0][1]) if rows else (0, -1)
+            if best_score >= AUTOLOAD_MIN_SCORE and best_row in row_winner:
+                reason = ("row %d scored it %d but matched '%s' higher or earlier"
+                          % (best_row, best_score,
+                             faces[row_winner[best_row]]["file_name"]))
+            elif not rows:
+                reason = "the table has no rows"
+            else:
+                reason = ("no row agrees with it: the closest reached %d against a "
+                          "binding floor of %d" % (best_score, AUTOLOAD_MIN_SCORE))
+            score, reasons = scores[(best_row, position)] if rows else (0, [])
+            unused_candidates.append({
+                "file": faces[position]["file"],
+                "material": faces[position]["material"],
+                "model": faces[position]["model"],
+                "maps": dict(faces[position]["maps"]),
+                "reason": reason,
+                "best_row": best_row,
+                "best_score": best_score,
+                "best_reasons": reasons,
+            })
+
+        return {
+            "rule": AUTOLOAD_RULE_TEXT,
+            "row_count": len(rows),
+            "candidate_count": len(faces),
+            "rows": rows,
+            "candidates": faces,
+            "bindings": bindings,
+            "unbound_rows": unbound_rows,
+            "unused_candidates": unused_candidates,
+            "collisions": collisions,
+            "contested": contested,
+        }
+
+    def autoload_materials(self, materials):
+        # type: (Sequence[object]) -> Dict[str, object]
+        """Match a folder of sidecar instances to the rows and apply what matched.
+
+        This is the opt-in half of :meth:`match_materials` and it is the only place the
+        rows change.  Nothing about it happens during a load: a resource whose
+        ``Material/`` folder is sitting right there keeps its empty maps until a caller
+        asks, because the picture a viewer paints from a sidecar the operator never
+        chose is not a picture anyone agreed to.
+
+        Each binding goes through :meth:`load_material`, so an autoloaded row is the
+        same row a hand written ``material <i> load <path>`` would have produced --
+        same model switch, same dropped parameters under ``not_applied``, same explicit
+        sidedness, same map paths.  ``applied`` carries that reply per row.
+        """
+        entries = list(materials or [])
+        plan = self.match_materials(entries)
+        for binding in plan["bindings"]:
+            material = entries[int(binding["candidate"])]
+            index = int(binding["row"])
+            try:
+                binding["applied"] = dict(self.load_material(index, material) or {})
+            except AtreeFormatError as exc:
+                # A file that parsed but whose model or values the row cannot hold is
+                # reported against that row rather than unwinding the rows already
+                # bound, which the operator can see and reset individually.
+                binding["applied"] = {}
+                binding["error"] = " ".join(str(exc).split())
+        plan["bound"] = len([row for row in plan["bindings"] if not row.get("error")])
+        return plan
 
     def set_alpha_clip(self, index, value):
         # type: (int, object) -> None

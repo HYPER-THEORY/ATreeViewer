@@ -217,7 +217,7 @@ GUI 分支转发的内容恰好是 `atreeviewer/__main__.gui_argv`：`--load PAT
 | `arp` | `[key] [value] \| reset [key\|all]` | 高级渲染管线（ARP）：不带参数读整张参数表，只给一个键就读那个键，给键和值就设它，`reset` 回到声明的默认；先下发再记录，被拒绝的值不会改写表 |
 | `camera` | `fit\|orbit <dx> <dy>\|pan <dx> <dy>\|zoom <delta>` | 驱动轨道相机 |
 | `render` | `<width> <height> [png_path]` | 离屏绘制一帧并测量像素；什么都没加载时照样应答，那一帧就是背景渐变 |
-| `material` | `list \| show <i> \| models \| <i> load <t3d-path> \| <i> model <name> \| <i> param <name> <value...> \| <i> reset \| <i> map <bc\|normal> <path> \| <i> clear_map <bc\|normal> \| <i> alpha_clip <value> \| <i> double_sided <on\|off>` | 材质编辑；`load` 把一个 `.T3D` 材质实例应用到这一行 |
+| `material` | `list \| show <i> \| models \| autoload [dir] \| <i> load <t3d-path> \| <i> model <name> \| <i> param <name> <value...> \| <i> reset \| <i> map <bc\|normal> <path> \| <i> clear_map <bc\|normal> \| <i> alpha_clip <value> \| <i> double_sided <on\|off>` | 材质编辑；`load` 把一个 `.T3D` 材质实例应用到这一行，`autoload` 扫描旁边的 `Material` 目录并按行匹配（规则在下面的 `autoload` 一段） |
 | `tab` | `new <hierarchy\|viewport\|material\|advanced_render> [title] \| list \| hide <index> \| show <index>` | 标签页模型 |
 | `layout` | `<tabs\|split_h\|split_v\|grid>` | 停靠布局模式 |
 | `stats` |  | 会话计数器、时间与活动的后端 |
@@ -266,6 +266,49 @@ material 0 load C:/.../MI_Yoshino_Cherry_01_Foliage.T3D
 能看出哪些行来自一个写定实例。叶片材质加载进来时带有 `double_sided: true`，因为
 这个移植自身的背面规则就是这么定的。一次加载不会往 `.atree` 或 `.T3D` 写回任何东
 西：改动只存在于会话里，重新加载资产后就不复存在。
+
+`.atree` 里存的是材质的*名字*，仅此而已：`MaterialTable.from_resource` 抄的就是
+`res.material_names`。真正带贴图的文件是烘焙留在资产旁边的旁挂件（`Material/` 目录
+里的 `.T3D` 定义与 `.TGA` 贴图）。所以一个贴图齐全的 tier D 资产在 `load` 之后仍然
+是 `material list` 两行空串、渲染出一片写定颜色。这不是格式缺什么，而是没有人问过
+`Material/`。`material autoload [dir]` 就是那一句问话，而且是**可选**的一句：不带
+它，`load` 的行为和像素与今天逐字节一致，这是整条 ARP 交付押住的不变量，也是随包发
+布的像素归档在守的东西。
+
+不给目录参数时，扫描顺序是资产旁边的 `Material/`，然后是资产自己所在的目录；给了目
+录就只扫那一个目录，不再猜。每个 `.T3D`（大小写两种拼法都收）按名字排序读入，一个
+文件读坏了不会取消整个目录，坏文件会连同原因列在 `unreadable` 里。
+
+匹配规则是写死的、可复述的，`autoload` 的回复里就带着这段 `rule`：每一对（行，
+`.T3D`）打分，同名同植物的表面词族 +8、词族相反 -8；行的 `double_sided` 判定与实例
+的 `TwoSided` 一致 +4、矛盾 -4；实例带来的贴图文件确实存在于磁盘 +2。UE 的槽位名
+（`twosided`、`tileable`）不算表面证据，只由正反面色决定；0 分或以下的配对不予绑
+定，并照样报告。取最高分，平分先让位给行号小的那一行，再让给排序后靠前的那个文件，
+两个平分都印在 `collisions` 与 `contested` 里。`material <i> load <path>` 依旧覆盖
+一切，手工写的永远赢。
+
+```
+material autoload
+{"ok": true, "cmd": "material", "data": {"directory": "C:/.../assets/yoshino_cherry_01/Material", "searched": ["C:/.../assets/yoshino_cherry_01/Material", "C:/.../assets/yoshino_cherry_01"], "explicit": false, "found": [".../MI_Yoshino_Cherry_01_Bark.T3D", ".../MI_Yoshino_Cherry_01_Foliage.T3D"], "read": 2, "unreadable": [], "rule": "each (row, .T3D) pair is scored: ...", "bound": [{"row": 0, "short_name": "TwoSided_Material", "file": ".../MI_Yoshino_Cherry_01_Foliage.T3D", "model": "megaplant_leaves", "score": 6, "reasons": ["name: no surface family in the row slot 'TwoSided_Material' (0)", "sidedness: row is double_sided=True (from name) and the instance says True (+4)", "textures: 2 map file(s) of this instance are on disk (+2)"], "maps_missing": [], "applied": {...}}, ...], "unbound_rows": [], "unused_candidates": [], "collisions": [], "contested": [], "maps_missing": [], "reason": "2 of 2 row(s) bound from 2 instance(s) in C:/.../assets/yoshino_cherry_01/Material"}, "ms": 3.4, "err": ""}
+```
+
+行 0 是 `TwoSided_Material`、行 1 是 `Tileable_Material`，而实例叫
+`MI_Yoshino_Cherry_01_Foliage` 与 `MI_Yoshino_Cherry_01_Bark`：名字对不上，按字母排
+序反而会把树皮贴到树冠上，所以这里由正反面色定夺。绑定之后 `material list` 的那两行
+就是真实的 `.TGA` 路径，`channel base_color` 的那一帧不再是单色。
+
+没绑上的东西必须自己说明自己，这是项目里那条“无效开关要讲清为什么”的规矩。空手而归
+有四种，回复的 `reason` 按种区分：没有 `Material` 目录、也没指名目录（于是退化去扫
+资产自己那一层）；扫的那个目录里没有 `.T3D`；目录里的文件一个都没解析成功；以及文
+件读进来了但没有一行和它 agree（这时 `unbound_rows` 给出每行最高到过几分、那几分是
+怎么来的）。绑定成功的行如果实例指名了某张贴图而磁盘上找不到，那张图进
+`maps_missing`，带上纹理名——这就是“文件在，只是没人找”和“烘焙根本没写”两件事的区
+别，契约第 5 节允许后者悄悄退成常数色，但不允许把它和前一种混成一个空串。
+
+UI 的材质面板走同一扇门：`MaterialEditorTab.autoload_materials()` 调这个控制器动词，
+把绑定结果并进它自己的行重读与改动日志。面板上*没有*新增按钮，因为
+`09_material_editor` 是随包发布的五张像素归档帧之一，而这条能力不需要一次点击就能被
+UI 用；要按钮的话应该等 ARP 那一轮像素基线落定之后再谈。
 
 材质表建不出来是错误，不是降级。`load` 会回答 `ok: false`，附上
 `building the material table failed (<Exception>: <detail>), so materials cannot be used; the resource names ...`
