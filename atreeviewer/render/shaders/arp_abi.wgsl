@@ -68,6 +68,15 @@ const ARP_MAX_STEPS: u32 = 48u;
 // previous frame's jitter. A pass that wants the previous *unjittered* projection
 // rebuilds that offset from the same R1 rule which generated it; the previous frame index
 // is jitter.z - 1u, and the block has no spare lane to store a second matrix.
+//
+// jitter.xy and jitter.z are the only lanes here that change from one frame to the next
+// with nothing else moved, so the host fills them only while a temporal pass is in the
+// route. With taa.enable off the route holds the single-sample SMAA-lite pass, nothing
+// averages the samples, and an un-averaged shear of view_proj translates every triangle in
+// the frame: ids.temporal_sampling answers (0, 0) and index 0 for that case, which leaves
+// view_proj equal to the plain proj * view product and freezes the arp_r1 rotation that
+// cs_gtao and cs_dfao_sample drive off jitter.z. A frame with taa.enable on keeps the
+// Halton sequence untouched. advrender/ids.py is the owner of that decision.
 struct ArpCamera {
     view: mat4x4<f32>,            // 0..15   world -> view
     proj: mat4x4<f32>,            // 16..31  view -> clip

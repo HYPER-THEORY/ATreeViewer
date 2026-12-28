@@ -3380,9 +3380,15 @@ class ViewerRenderer:
         # picture the panel claims as its defaults instead of a second set of literals.
         state = modules["params"].normalize(self._arp_state or {})
         frame = int(self._frames)
-        amplitude = float(state["taa.jitter"])
-        jitter = tuple(float(v) for v in ids.jitter_sequence(frame, amplitude))
-        camera_block, radius, aabb = self._arp_camera_block(width, height, frame, jitter)
+        # The jitter shear and the AO rotation index are temporal sampling inputs. They are
+        # the only thing that makes two renders of one unchanged configuration differ, and
+        # they earn their noise only while a temporal pass averages the samples they spread:
+        # with ``taa.enable`` false the route holds the single-sample SMAA-lite pass, so
+        # ``temporal_sampling`` returns a frozen phase and the frame is a still. ``frame``
+        # itself stays the real counter for the context's cache and reset bookkeeping.
+        jitter, sample_frame = ids.temporal_sampling(state, frame)
+        camera_block, radius, aabb = self._arp_camera_block(
+            width, height, sample_frame, jitter)
         draws = None
         builder = modules.get("sources_build")
         if builder is not None:
@@ -3650,8 +3656,20 @@ class ViewerRenderer:
             # full state is the ``arp`` verb's answer, and a stats block that carried it
             # per frame would bury the frame evidence in a table nobody changed.
             "changed": self._arp_changed_view(),
+            # ``convergence_frames`` is the COUNTDOWN -- frames still wanted -- and not the
+            # number of samples the history holds. A countdown of zero has two unrelated
+            # causes, "the accumulation is full" and "there is no accumulation to fill", and
+            # the target alone cannot tell them apart: read against ``convergence_target``
+            # this key said "0 of 32" while the TAA-off route was wobbling 17.6% of its
+            # texels per frame, which is the sentence that made the frame look settled.
+            # ``accumulating`` and ``accumulated_frames`` are what make the two readable.
             "convergence_frames": int(self.convergence_frames_needed()),
             "convergence_target": int(self._arp_convergence_target),
+            "accumulating": bool(((self._arp_report or {}).get("pipeline") or {})
+                                 .get("accumulating", False)),
+            "accumulated_frames": int(
+                ((self._arp_report or {}).get("pipeline") or {})
+                .get("history_frames", 0) or 0),
             "last_frame_ms": round(float(self._arp_frame_ms), 3),
             "last_encode_ms": round(float(self._arp_encode_ms), 3),
             "last_gpu_wait_ms": (None if self._last_gpu_wait_ms is None
