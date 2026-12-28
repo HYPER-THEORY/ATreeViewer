@@ -856,6 +856,12 @@ GTAO 与 DFAO 都关掉之后合成遍整段跳过，而不是跑出一个中性
 构造函数的零当成测量；ARP 关掉，或者会话还没有渲染器，`stats` 的这一块都是同一个回答：
 `{"stages": {"reported": false}, "notes": null}`。空会话里 `None` 与空列表的分工沿用 10.71。
 
+盒表里的一个框说的是几何住在哪，不是说框里的空间是实的。`sources._hull_fill` 量一个 draw 的三角形铺开
+的面积占它自己 AABB 外壳的多少，DFAO 按这个比例给命中加权，于是 `arp_ao.wgsl` 里一次触碰的答案是
+`hit = open_fill * clamp(1 - t/range_w)`，一棵稀疏的花树不再把自己的包围盒当成一整块挡板印在地上。
+填充率走盒行低角的 `.w` 备用通道，步长与偏移都没动，所以这不是 ABI 变更；量不到几何的盒按闭盒（1.0）
+回答，夹具里那些实心盒子因此量到与改动前逐位相同的算术。
+
 收敛是另一件事：`convergence_frames_needed` 报几帧，`ViewportTab` 就把空闲泵多挂几帧，上限
 `ARP_CONVERGENCE_ASKS` 次后交还给普通空闲停止；到点停止与收敛完成都会在
 `arp_convergence_state()["note"]` 留一行话，离屏回读也等到报 0 才下载像素
