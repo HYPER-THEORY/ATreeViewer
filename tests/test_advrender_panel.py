@@ -26,8 +26,10 @@ The seven things these cases refuse to soften:
     * no ARP parameter is written to :class:`QSettings`, which holds dock layout and nothing else;
     * a row that cannot have an effect yet names the switch that gates it, and stays editable rather than greyed out;
     * a row that is switched on, read by a pass and discarded anyway says what discards it, in a
-      second sentence, and keeps the live row's colour while doing so -- the case ``dfao.resolution``
-      was measured in, where ``min(gtao, dfao)`` wins the composite and no gate says a word;
+      second sentence, and keeps the live row's colour while doing so -- the shape of that claim is
+      exercised here through a stand-in entry, because ``SWALLOWED_ROWS`` ships empty: the one row it
+      named, ``dfao.resolution``, was measured live again once the anchor tap stopped cancelling
+      itself out;
     * the shell's teardown leaves no panel, no row widget and no live session reference behind.
 """
 
@@ -933,25 +935,58 @@ class _ParamsWithoutLane(object):
         return lanes
 
 
+#: A swallowed row of our own making, with the shape a real entry has: ``(key, witness, sentence,
+#: clause)``.  The shipped ``SWALLOWED_ROWS`` is empty -- its one entry was measured live again once
+#: the anchor tap stopped cancelling itself out -- and the lane's machinery still has to be covered,
+#: so these cases install this tuple over the module global and restore it with ``addCleanup``.
+#: ``quiet_mark`` reads ``advanced_render.SWALLOWED_ROWS`` at call time, so the patch reaches a panel
+#: that is already built as soon as a write re-marks the rows.
+#:
+#: The key is a real one and the witness is a real switch, because the machinery being tested resolves
+#: both through ``params``: a stand-in naming an invented key would only prove that nothing matched.
+#: The wording is deliberately ours rather than the retired entry's, so no case can pass by remembering
+#: a product string instead of reading the table it installed.
+STAND_IN_SWALLOW = (
+    ("dfao.resolution", "gtao.enable",
+     "no pixel yet: the sample harness keeps the darker of the two hemisphere lanes here, so while"
+     " Enable GTAO (gtao.enable) is on this row reaches the frame only where the field is darker.",
+     "loses the sample harness comparison while Enable GTAO (gtao.enable) is on"),
+)
+
+
+def _install_swallow(case):
+    """Put :data:`STAND_IN_SWALLOW` on the module global for one case, restored afterwards."""
+    previous = advanced_render.SWALLOWED_ROWS
+    advanced_render.SWALLOWED_ROWS = STAND_IN_SWALLOW
+    case.addCleanup(setattr, advanced_render, "SWALLOWED_ROWS", previous)
+
+
 class TestQuietRowsSayWhy(_PanelCase):
     """Contract 10.3's other shape: a row that is on, read by a pass, and discarded before it lands.
 
-    ``dfao.resolution`` is the case that was measured rather than reasoned out -- with ARP on and
-    nothing else touched, its three choices paint one identical frame, because ``arp_post.wgsl``
-    resolves the composite as ``min(gtao, dfao) * contact`` and GTAO wins the min.  ``ARP_GATES``
-    cannot carry that and should not: the pass *does* read the key, it just cannot win with it, and a
-    gate whose sentence meant "this may lose a min" would stop meaning "no pass reads this at all".
+    The lane is for a fact ``ARP_GATES`` cannot carry and should not: the pass *does* read the key, it
+    just cannot win with it, and a gate whose sentence meant "this may lose a composition rule" would
+    stop meaning "no pass reads this at all".  So the panel says it in a second sentence.
 
-    So the panel says it in a second sentence, and these cases are the difference between the two
-    lanes held honest: a quiet row is not dimmed, not ``arpInert``, not disabled, and not silent in any
-    of the four ways a row is read (colour, tooltip, spoken description, widget property); it points at
-    the switch its sentence blames when it names one; and every sentence goes away the moment the
-    reason for it does -- the competing lane switched off, the value moved off its bound, the lane
-    put back.  No case here claims to have seen a frame.
+    ``SWALLOWED_ROWS`` ships empty.  Its one entry blamed ``min(gtao, dfao)`` for ``dfao.resolution``
+    painting an identical frame at 32, 64 and 128 voxels, and that claim is retracted: the cause was
+    the DFAO anchor tap in ``arp_ao.wgsl``, weighted ``reach * (k2 + n2) / max(k2 + t*t)``, which at the
+    march's first tap (`t == near`) had numerator and denominator equal and cancelled the voxel out
+    exactly.  ``750e4cd`` credited ``max(voxel, near)**2`` instead, and on the clean preamble the row
+    now moves 4.6719 per cent of texels.  Saying "no pixel yet" about a row that moves nearly five per
+    cent of the frame is a worse panel than one that says nothing, so the entry went.
+
+    What these cases cover is therefore the *machinery*, driven off :data:`STAND_IN_SWALLOW` patched
+    over the module global: a quiet row is not dimmed, not ``arpInert``, not disabled, and not silent in
+    any of the four ways a row is read (colour, tooltip, spoken description, widget property); it points
+    at the switch its sentence blames; and every sentence goes away the moment the reason for it does --
+    the competing lane switched off, the value moved off its bound, the lane put back.  Separate cases
+    pin that the shipped table really is empty.  No case here claims to have seen a frame.
     """
 
-    def test_the_measured_case_is_marked_and_is_not_called_inert(self):
-        """One quiet row at these defaults, and it is the one the frame difference was measured on."""
+    def test_a_swallowed_row_is_marked_and_is_not_called_inert(self):
+        """One quiet row from an installed entry, and the panel never calls it switched off."""
+        _install_swallow(self)
         tab = self.open_panel_on(enable=True)
         self.assertEqual(["dfao.resolution"], tab.quiet_rows(), tab.quiet_rows())
         self.assertTrue(tab.is_quiet("dfao.resolution"))
@@ -964,15 +999,37 @@ class TestQuietRowsSayWhy(_PanelCase):
         self.assertEqual(tab.quiet_reason("dfao.resolution"), host.property("arpQuiet"))
         self.assertEqual("gtao.enable", host.property("arpWitness"))
         reason = tab.quiet_reason("dfao.resolution")
-        self.assertIn("min(gtao, dfao)", reason)
+        self.assertIn("Enable GTAO (gtao.enable)", reason)
         self.assertIn("gtao.enable", reason, "a sentence has to name the switch it waits on")
         self.assertLess(len(reason), QUIET_REASON_LIMIT, reason)
         self.assertQuietQt()
 
+    def test_the_shipped_table_is_empty_because_its_only_entry_measured_live(self):
+        """Nothing may print "no pixel yet" at these defaults: ``dfao.resolution`` moves 4.6719 per cent.
+
+        The retired entry blamed ``min(gtao, dfao)``, but the row was dead because the DFAO anchor tap
+        cancelled the voxel out, and ``750e4cd`` fixed that.  Measured on tier D with accumulation taken
+        down -- two renders of one state differing by 0 texels and byte-identical -- the three choices
+        move 4.6719 per cent of texels at ``items 296``, so the honest shipped answer is silence.
+        """
+        self.assertEqual((), advanced_render.SWALLOWED_ROWS,
+                         "every entry here is a claim about a frame; add one only with a measurement")
+        tab = self.open_panel_on(enable=True)
+        self.assertEqual([], tab.quiet_rows(),
+                         "the shipped table names a row the frame says is live")
+        self.assertFalse(tab.is_quiet("dfao.resolution"))
+        self.assertEqual("", tab.quiet_reason("dfao.resolution"))
+        self.assertEqual("", tab.witness_of("dfao.resolution"))
+        self.assertEqual("", tab.jump_key("dfao.resolution"))
+        self.assertNotIn(QUIET_SUMMARY_TITLE, tab.quiet_note(), tab.quiet_note())
+        self.assertQuietQt()
+
     def test_the_sentence_reaches_every_way_a_row_is_read(self):
         """Colour, tooltip, reader, property: a mark a person has to hover for is not an answer."""
+        _install_swallow(self)
         tab = self.open_panel_on(enable=True)
         reason = tab.quiet_reason("dfao.resolution")
+        self.assertTrue(reason, "the installed entry bought no sentence at all")
         for control in self._controls(tab, "dfao.resolution"):
             self.assertTrue(control.toolTip().startswith(reason),
                             "{0} says {1}".format(control.metaObject().className(),
@@ -987,6 +1044,7 @@ class TestQuietRowsSayWhy(_PanelCase):
     def test_a_quiet_row_keeps_its_colour_and_every_editor(self):
         """The distinction a person sees without hovering: nothing is off, so nothing is greyed."""
         from atreeviewer.ui import theme
+        _install_swallow(self)
         tab = self.open_panel_on(enable=True)
         quiet = self._row_text(tab, "dfao.resolution").styleSheet()
         gated = self._row_text(tab, "ground.size").styleSheet()
@@ -1000,11 +1058,13 @@ class TestQuietRowsSayWhy(_PanelCase):
         self.assertTrue(tab.apply("dfao.resolution", 128))
         self.assertEqual(128, tab.value_of("dfao.resolution"))
         self.assertTrue(tab.is_quiet("dfao.resolution"),
-                        "the row loses the min at 128 as well, so the mark stays with it")
+                        "the installed entry blames a composition rule, not a value, so the mark"
+                        " stays with the row as it moves")
         self.assertQuietQt()
 
     def test_the_mark_blames_a_switch_and_the_click_lands_on_it(self):
         """A key named in a tooltip the user cannot find is the dead end the gate lane already refused."""
+        _install_swallow(self)
         tab = self.open_panel_on(enable=True)
         event = QMouseEvent(QEvent.MouseButtonPress, QPointF(4.0, 4.0), QPointF(4.0, 4.0),
                             QPointF(4.0, 4.0), Qt.LeftButton, Qt.NoButton, Qt.NoModifier)
@@ -1027,6 +1087,7 @@ class TestQuietRowsSayWhy(_PanelCase):
 
     def test_turning_the_competing_lane_off_lifts_the_mark(self):
         """The sentence is conditional on a switch, so it has to leave when that switch does."""
+        _install_swallow(self)
         tab = self.open_panel_on(enable=True, **{"gtao.enable": False})
         self.assertEqual([], tab.quiet_rows(), tab.quiet_rows())
         self.assertEqual("", tab.quiet_reason("dfao.resolution"))
@@ -1035,16 +1096,17 @@ class TestQuietRowsSayWhy(_PanelCase):
         self.assertEqual(_single_line(params.description("dfao.resolution")),
                          self._row_text(tab, "dfao.resolution").toolTip())
         for control in self._controls(tab, "dfao.resolution"):
-            self.assertNotIn("min(gtao, dfao)", control.toolTip(), control.objectName())
+            self.assertNotIn("no pixel yet", control.toolTip(), control.objectName())
         self.assertNotIn(QUIET_SUMMARY_TITLE, tab.quiet_note())
         self.assertQuietQt()
 
     def test_a_gated_row_never_carries_a_second_sentence(self):
-        """One row, one sentence, gate first -- and the shipped panel does not change appearance."""
+        """One row, one sentence, gate first -- even for a key the quiet lane has an entry about."""
+        _install_swallow(self)
         tab = self.open_panel_on()
         inert = tab.inert_rows()
         self.assertEqual(48, len(inert), inert)
-        self.assertEqual([], tab.quiet_rows(), "at the shipped defaults the quiet lane says nothing")
+        self.assertEqual([], tab.quiet_rows(), "with the master down the quiet lane says nothing")
         self.assertEqual("", tab.quiet_note())
         for name in inert:
             self.assertEqual("", tab.quiet_reason(name), name)
@@ -1052,7 +1114,10 @@ class TestQuietRowsSayWhy(_PanelCase):
             self.assertEqual(tab.inert_reason(name), host.property("arpInert"), name)
             self.assertEqual("", host.property("arpQuiet"), name)
             self.assertEqual("", host.property("arpWitness"), name)
-        # the measured row is gated by the master here, and that is the only thing it says
+        # the installed entry names this key and its witness is up, so only the live walk proves the
+        # precedence: a gated row must not grow a second sentence on top of the gate's
+        self.assertIn("dfao.resolution", [entry[0] for entry in STAND_IN_SWALLOW])
+        self.assertTrue(params.gate_value("gtao.enable", tab.values()))
         self.assertIn(" (enable) is off", tab.inert_reason("dfao.resolution"))
         self.assertEqual("enable", tab.focus_gate("dfao.resolution"))
         self.assertQuietQt()
@@ -1078,6 +1143,7 @@ class TestQuietRowsSayWhy(_PanelCase):
 
     def test_a_key_with_no_uniform_lane_says_that_instead_of_the_bound(self):
         """A stored value nothing packs is the most absolute case, so it is said first."""
+        _install_swallow(self)
         self.assertIn("tone.exposure", params.lane_map(), "the real table gives this key a lane")
         previous = advanced_render._params
         advanced_render._params = _ParamsWithoutLane(params, "tone.exposure")
@@ -1097,6 +1163,7 @@ class TestQuietRowsSayWhy(_PanelCase):
 
     def test_the_quiet_line_is_a_second_lane_and_not_a_rewrite_of_the_first(self):
         """Two labels, one per lane: the gate summary keeps its text and its object name."""
+        _install_swallow(self)
         tab = self.open_panel_on(enable=True)
         gate = tab.findChild(QLabel, "arpGateNote")
         quiet = tab.findChild(QLabel, "arpQuietNote")
@@ -1115,6 +1182,7 @@ class TestQuietRowsSayWhy(_PanelCase):
     def test_the_accumulation_line_follows_the_resolve_and_quotes_the_pump(self):
         """Case (e): a frame that is still averaging says so, with the pump's own frame count."""
         from atreeviewer.ui import viewport_tab
+        _install_swallow(self)
         self.assertEqual(viewport_tab.ARP_CONVERGENCE_ASKS, advanced_render._pump_frames(),
                          "the panel quotes a number it copied rather than read")
         tab = self.open_panel_on(enable=True)
@@ -1139,6 +1207,7 @@ class TestQuietRowsSayWhy(_PanelCase):
 
     def test_the_lane_is_json_before_the_release_and_empty_after_it(self):
         """The same discipline the gate lane has: readable after the widgets are gone."""
+        _install_swallow(self)
         session = _ArpSession()
         session.arp.update(params.normalize({"enable": True}))
         window = self.open_window(session=session)
@@ -1162,6 +1231,27 @@ class TestQuietRowsSayWhy(_PanelCase):
         self.assertEqual(gone, json.loads(json.dumps(gone)))
         self.assertQuietQt()
 
+    def test_the_lane_reads_its_table_at_call_time_rather_than_at_import(self):
+        """Why the stand-in works, and a property of the shipped lane: an installed row marks a panel.
+
+        If :func:`quiet_mark` copied the table into a module-level lookup at import, patching the global
+        would leave a mounted panel silent and every case above would be asserting on nothing.  The
+        reverse half matters just as much: taking the entry back out must clear the marks that were put
+        on, or a panel would keep explaining a discard that no longer has an entry.
+        """
+        tab = self.open_panel_on(enable=True)
+        self.assertEqual([], tab.quiet_rows(), "before the install the shipped table says nothing")
+        _install_swallow(self)
+        tab.apply("dfao.resolution", 128)
+        self.assertEqual(["dfao.resolution"], tab.quiet_rows(),
+                         "an installed entry never reached a panel that was already mounted")
+        self.assertEqual("gtao.enable", tab.witness_of("dfao.resolution"))
+        advanced_render.SWALLOWED_ROWS = ()
+        tab.apply("dfao.resolution", 32)
+        self.assertEqual([], tab.quiet_rows(), "the mark survived the entry being taken away")
+        self.assertEqual("", tab.row_widget("dfao.resolution").property("arpQuiet"))
+        self.assertQuietQt()
+
 
 # ---------------------------------------------------------------------------
 # two d: the quiet lane's sentences are claims about sources, so they are pinned there
@@ -1172,10 +1262,12 @@ class TestQuietLaneClaimsMatchTheirSources(unittest.TestCase):
 
     A gate sentence needs no such anchor: ``params.ARP_GATES`` is the source and ``gate_reason`` moves
     with it.  The quiet lane claims things the table does not record -- that a composition keeps the
-    darker of two lanes, that a tap weight runs on a squared voxel edge, that a key has no slot in the
-    uniform -- and the day one of those stops being true the panel would go on explaining a discard
-    that no longer happens.  These cases read the sources; they prove the words are still about
-    something, and they deliberately do not pretend to prove a frame.
+    darker of two lanes, that a tap weight credits the wider of cell and lift, that a key has no slot in
+    the uniform -- and the day one of those stops being true the panel would go on explaining a discard
+    that no longer happens.  That is exactly how the shipped table lost its only entry: the row was live
+    all along and the shader had changed under the claim, so these cases read the sources rather than
+    trusting a sentence.  They prove the words are still about something, and they deliberately do not
+    pretend to prove a frame.
     """
 
     def _source(self, name: str) -> str:
@@ -1184,34 +1276,73 @@ class TestQuietLaneClaimsMatchTheirSources(unittest.TestCase):
             return " ".join(handle.read().split())
 
     def test_the_composite_still_keeps_the_more_occluding_of_the_two_lanes(self):
+        """The rule the retired entry blamed is still in the shader -- and no row loses to it today."""
         self.assertIn("let occ = clamp(min(gtao, dfao) * contact, 0.0, 1.0);",
                       self._source("arp_post.wgsl"),
-                      "the dfao.resolution sentence is a reading of this line; if it moved, the "
-                      "sentence in SWALLOWED_ROWS has to move with it")
+                      "this is the composition rule the swallowed lane exists for; if it moved, the "
+                      "lane's docstring describes a rule that no longer runs")
+        self.assertEqual((), SWALLOWED_ROWS,
+                         "the line above is a real rule, but measurement has not yet found a row that"
+                         " always loses it -- dfao.resolution was claimed and retracted")
 
-    def test_the_tap_weight_still_runs_on_the_squared_voxel_edge(self):
-        """The second half of the same measurement: the edge term is small against the anchors."""
+    def test_the_tap_weight_credits_the_wider_of_cell_and_lift(self):
+        """The kernel text whose anchored numerator made ``dfao.resolution`` print an identical frame.
+
+        ``750e4cd`` replaced ``(k^2 + n^2) / (k^2 + t^2)`` with ``max(k, n)^2 / (k^2 + t^2)``, which is
+        why the row is live: at the march's first tap ``t == near``, so the old ratio was 1 whatever the
+        voxel was.  Pinned by text because the swallowed lane's whole reason for existing was a claim
+        about this ratio, and the fix landed here rather than in the composite.
+        """
         text = self._source("arp_ao.wgsl")
         self.assertIn("let k2 = voxel * voxel;", text)
-        self.assertIn("reach * (k2 + n2) / max(k2 + t * t", text,
-                      "the claim that a finer voxel cancels out of the weight lives in this ratio")
+        self.assertIn("let solid = max(voxel, near);", text)
+        self.assertIn("reach * solid * solid / max(k2 + t * t", text,
+                      "the voxel must stay in the denominator or a finer field cancels out again")
+        self.assertNotIn("k2 + n2", text,
+                         "the self-cancelling anchor numerator is back; dfao.resolution would be dead"
+                         " again and the panel would need a swallowed row it does not have")
+
+    def test_no_shipped_entry_is_left_to_describe_a_dead_row(self):
+        """``quiet_mark`` says nothing about the row whose retraction emptied the table.
+
+        Pins the shipped answer at the shipped defaults, so nobody re-adds the entry on the strength of
+        the old commit messages: the 32/64/128 pixel-diff figures those quote were read off an
+        accumulating frame, where re-setting a key to its own default moved 4.6-5.1 per cent of texels.
+        """
+        live = dict(params.defaults())
+        live.update(params.normalize({"enable": True, "gtao.enable": True}))
+        self.assertEqual(("", "", ""),
+                         quiet_mark("dfao.resolution", live, lanes=params.lane_map()),
+                         "dfao.resolution moves 4.6719 per cent of texels on the clean preamble")
+        self.assertEqual((), SWALLOWED_ROWS)
 
     def test_every_entry_names_a_known_pair_and_reads_as_one_line(self):
-        for key, witness, sentence, clause in SWALLOWED_ROWS:
-            self.assertIn(key, params.names(), key)
-            self.assertIn(witness, params.names(), key)
-            self.assertIs(params.BOOL, params.spec(witness).kind, key)
-            self.assertTrue(sentence.isascii() and "\n" not in sentence, key)
-            self.assertTrue(clause.isascii() and "\n" not in clause, key)
-            self.assertIn(witness, sentence, key)
-            self.assertIn(witness, clause, key)
-            self.assertLess(len(sentence), QUIET_REASON_LIMIT, key)
-            self.assertNotIn(params.GATE_PREFIX.strip(), sentence,
-                             key + ": the quiet lane must not wear the gate lane's opening")
+        """The shape contract for the table, run over :data:`STAND_IN_SWALLOW` plus what ships.
+
+        The shipped table is empty, so a loop over it alone would be a case with no assertions that
+        reads like coverage.  The stand-in goes through the same checks, which is what keeps the
+        contract enforceable for whoever adds the next row.
+        """
+        self.assertEqual((), SWALLOWED_ROWS, "the shipped table grew; say why in this file")
+        checked = 0
+        for group in (STAND_IN_SWALLOW, SWALLOWED_ROWS):
+            for key, witness, sentence, clause in group:
+                checked += 1
+                self.assertIn(key, params.names(), key)
+                self.assertIn(witness, params.names(), key)
+                self.assertIs(params.BOOL, params.spec(witness).kind, key)
+                self.assertTrue(sentence.isascii() and "\n" not in sentence, key)
+                self.assertTrue(clause.isascii() and "\n" not in clause, key)
+                self.assertIn(witness, sentence, key)
+                self.assertIn(witness, clause, key)
+                self.assertLess(len(sentence), QUIET_REASON_LIMIT, key)
+                self.assertNotIn(params.GATE_PREFIX.strip(), sentence,
+                                 key + ": the quiet lane must not wear the gate lane's opening")
+        self.assertEqual(len(STAND_IN_SWALLOW) + len(SWALLOWED_ROWS), checked)
 
     def test_the_gate_table_still_calls_the_swallowed_rows_live(self):
         """If a gate ever covers these keys, the quiet lane is dead prose and has to go."""
-        for key, witness, _sentence, _clause in SWALLOWED_ROWS:
+        for key, witness, _sentence, _clause in STAND_IN_SWALLOW + SWALLOWED_ROWS:
             state = dict(params.defaults())
             state.update(params.normalize({"enable": True, witness: True}))
             self.assertEqual("", params.gate_reason(key, state), key)
@@ -1248,12 +1379,17 @@ class TestQuietLaneClaimsMatchTheirSources(unittest.TestCase):
                          "four tokens is travel; one token is a readout wearing a control's shape")
 
     def test_a_lane_gap_outranks_a_bound_and_a_swall_needs_its_witness_on(self):
+        """The three-way ordering in :func:`quiet_mark`, driven off the stand-in entry."""
+        previous = advanced_render.SWALLOWED_ROWS
+        advanced_render.SWALLOWED_ROWS = STAND_IN_SWALLOW
+        self.addCleanup(setattr, advanced_render, "SWALLOWED_ROWS", previous)
         live = dict(params.defaults())
         live.update(params.normalize({"enable": True, "gtao.enable": True}))
         all_lanes = params.lane_map()
         sentence, clause, witness = quiet_mark("dfao.resolution", live, lanes=all_lanes)
-        self.assertIn("min(gtao, dfao)", sentence)
+        self.assertIn("no pixel yet", sentence)
         self.assertEqual("gtao.enable", witness)
+        self.assertIn("gtao.enable", clause)
         off = dict(live)
         off["gtao.enable"] = False
         self.assertEqual(("", "", ""), quiet_mark("dfao.resolution", off, lanes=all_lanes),
