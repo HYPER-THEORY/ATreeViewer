@@ -5597,8 +5597,8 @@ class Capture:
                   asset_frame)
         # "Draw everything" and "draw the roots" are different answers on format 5, and the outliner is
         # where the difference shows: a root carries the coarse proxy row that closes its branch and
-        # stores nothing, while every node under it has a row of its own, so tier D's button names 294
-        # of its 296 nodes and node 0 is not among them.  The check pins the set the panel put on the
+        # stores no vertices, though its 581 voxels do paint, while every node under it has its own
+        # row, so tier D's button names its full 296.  The check pins the set the panel put on the
         # frame against the nodes that store geometry -- the same rule tests/test_cli_draw_cover.py
         # holds on the CLI side -- and that naming them did put rows on the session's book.
         self.check("03 drawing everything names every node that stores geometry",
@@ -7211,7 +7211,7 @@ class Capture:
         # On the shipped bake this check is green for tier D (0.240938 of the frame) and red for
         # tier A (0.000248 with ``--allow-offscreen``, 0.0 with only steps 02 and 11 run), and the
         # reason is in the table printed beside it: the draw set at this point is every node that
-        # stores, 2361 of them on tier A, and the device retires most of that before the frame
+        # stores, 2367 of them on tier A, and the device retires most of that before the frame
         # reaches it (``draw_records`` 2, ``render_items`` 1 there against 582 and 294 on D).  That
         # is the refusal 10.42 measures on the draw verb, arriving through the export door instead
         # of the CLI one, so the tier A reading is a fact about the asset rather than a defect this

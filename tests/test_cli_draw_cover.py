@@ -52,8 +52,8 @@ class DrawAllCoverTest(unittest.TestCase):
         pixels = one(controller, "render 64 48")["pixels"]
         self.assertGreater(pixels["covered_pixels"], 0,
                            "the whole-asset verb left a blank frame: %s" % pixels["coverage"])
-        # The floor is the one that mattered: naming the roots alone painted nothing at all, and a
-        # frame that answers a shaded asset with one flat tone is the same failure in another costume.
+        # The floor is the one that mattered when a root-only frame came out blank; node 0's proxy
+        # does paint now, so it is the foreground levels below that hold the shading claim.
         self.assertGreater(pixels["coverage"], 0.01,
                            "the cover painted %s of the frame" % pixels["coverage"])
         self.assertGreaterEqual(pixels["foreground_levels"], 8,

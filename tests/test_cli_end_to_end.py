@@ -1543,9 +1543,9 @@ class NodeDrawSetTest(CliSessionCase):
         every = self.ok("node draw all", "the toolbar's whole-asset button")
         self.assertEqual(every["action"], "draw", every)
         # The 5-row stand-in stores geometry in every one of its rows, so naming the asset means
-        # naming all 5 of them.  A shipped tier is not like this -- its root closes with a coarse
-        # proxy row that stores nothing -- and that split is pinned against the real asset in
-        # tests/test_cli_draw_cover.py rather than assumed about this one.
+        # naming all 5 of them.  A shipped tier now behaves the same way, and for the same reason:
+        # its root closes on a coarse proxy that stores no vertices but does store voxels, so it
+        # clears the row gate too -- what tests/test_cli_draw_cover.py holds on the real asset.
         self.assertEqual(every["drawn"], list(range(every["nodes"])), every)
         self.assertEqual(every["changed"], [0, 1, 2, 3], every)
         # The extra row is the one this case drew by hand: the button adds to the frame, it does
@@ -3163,14 +3163,14 @@ class TierSweepTest(CliSessionCase):
                             % (tier, nodes.get("shown")))
             self.ok("select %d" % leaf[0], "select a leaf of tier %s" % tier)
             # Ruling 10.42: a selection is a cursor, so the frame has to be asked for by name.
-            # The node it asks for is the first one the asset's own whole-asset verb names, not the
-            # first row of the listing.  A format 5 listing begins with node 0, and node 0 carries
-            # the coarse proxy that stores nothing, so naming it renders the background ramp; a leaf
-            # does store, but one leaf of a 2367 node tree is a speck -- measured on this bake, tier
-            # A's leaf 11 covers 0.00012 of a 128x128 frame and tier D's leaf 8 covers 0.00067, both
+            # The node it asks for is the first one the asset's own whole-asset verb names, which on
+            # this build is also the listing's first row: both come back ascending from node 0.  That
+            # row is no longer the empty one it was taken for -- node 0's proxy stores no vertices but
+            # 581 voxels on tier D and 392 on tier A, so it clears the row gate and alone covers the
+            # 0.06134 and 0.04425 of a 128x128 frame this case prints below.  A leaf is the speck:
+            # measured on this bake, tier A's leaf 11 covers 0.00012 and tier D's leaf 8 0.00067, both
             # under the 0.001 the sweep holds a *frame* to, because a leaf row is one branch's surface
-            # rather than the asset.  Asking the verb costs no upload: it names rows and the geometry
-            # moves on the first render, which is the laziness 10.42 records.
+            # rather than the asset.  Asking the verb costs no upload: the geometry moves on render.
             every = harness.assert_ok(self.send("node draw all"), "node draw all %s" % tier)
             carriers = [int(node) for node in (every.get("drawn") or [])]
             self.assertEqual(int(every["drawn_count"]), len(carriers),

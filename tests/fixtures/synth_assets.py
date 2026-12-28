@@ -1808,11 +1808,11 @@ def write_bake_asset(
             # the order knob. A tie on a branch span is a separate shape, which
             # write_shape_asset(internal_tie=...) makes on purpose rather than by accident.
             error = 4.0 + 2.0 * (step % 7) + 1.0 * level
-            # The root's proxy is the empty row of the format 5 range law: every shipped tier
-            # keeps a root whose chosen representation row stores zero vertices and zero voxels
-            # (the all-zero decode rows A 1230, C 638 and D 165-166), and such a row names no
-            # material range at all. Only the root and only its first level, so every other
-            # branch keeps a pair row and internal_levels stays a real knob.
+            # The root's proxy here is the empty row the format 5 range law permits and no shipped
+            # bake uses: measured on A, C and D, no row any ladder publishes stores zero vertices
+            # and zero voxels, and each root's own row holds voxels (A 392, C 661, D 581). This
+            # fixture closes on the empty shape on purpose. Only the root and only its first level,
+            # so every other branch keeps a pair row and internal_levels stays a real knob.
             level_bricks = (
                 [] if (step == 0 and level == 0)
                 else shipped_range_bricks(2, step + level)
