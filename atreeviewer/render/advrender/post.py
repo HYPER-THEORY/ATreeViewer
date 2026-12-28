@@ -297,6 +297,11 @@ class PostStage:
         self._read = "history_a"    # view key of the history read slot
         self._write = "history_b"   # view key of the history write slot
         self._external: set = set()  # view keys owned by dev6's targets
+        # Bind groups already naming exactly the objects a pass is about to bind. See
+        # :meth:`_bind`.
+        self._groups: Dict[tuple, tuple] = {}
+        self._group_builds = 0
+        self._group_hits = 0
         self._last_taa: Optional[bool] = None
         self._last_enable: Optional[bool] = None
         self._last_scene_revision: Optional[int] = None
@@ -415,6 +420,8 @@ class PostStage:
                 obj.destroy()
             except Exception:  # noqa: BLE001
                 pass
+        # Every view a cached group could name has just been destroyed with its texture.
+        self._groups.clear()
 
     def _drop_borrowed_views(self) -> None:
         """Unadopt dev6's history pair, destroying nothing of it.
@@ -432,6 +439,9 @@ class PostStage:
         for key in list(self._external):
             self._views.pop(key, None)
             self._external.discard(key)
+        # The pair is inside ``cs_taa``'s group 3/4 and inside ``fs_tone``'s group 1, so
+        # unadopting it retires those groups with it.
+        self._groups.clear()
 
     def _white_view(self):
         """1x1 rgba16float (1,1,1,1): bound for lanes that never ran."""
@@ -597,12 +607,59 @@ class PostStage:
         self._layouts[pipeline_key] = built
         return built
 
+    #: How many distinct identity sets this stage remembers a group for. Past the limit the
+    #: table is dropped, which is the pre-cache behaviour: a bound cost, never a wrong texel.
+    _GROUP_CACHE_LIMIT = 24
+
     def _bind(self, pipeline_key: str, group: int, resources: Dict[int, Any]):
+        """The bind group for one pass's group index, reused while every name still holds.
+
+        *Why reuse cannot move a pixel.* A bind group records which buffer, which texture view
+        and which sampler a binding refers to; it is not a snapshot of what they contained when
+        it was made. Everything this stage varies per frame reaches a pass through the contents
+        of a persistent object -- :meth:`_uniform` and :meth:`_ctl` ``write_buffer`` into the
+        same buffer for a given key, and the TAA weight and the AO lane mask live there rather
+        than in the group. A cached group therefore reads this frame's bytes, and re-creating
+        it would read the same bytes. The only way a cached group could serve a stale resource
+        is if this stage wrote a frame's values through a *different* object while the group
+        still named the old one, and the key forbids exactly that.
+
+        *What the key holds, and what clears it.* A view is sized by the texture it came from
+        and a buffer by its ``size``, both immutable, so identity carries the extent of anything
+        the group names. It carries nothing about the frame the group is bound into, and about
+        the pair borrowed from ``ArpTargets`` in particular -- which is the trap that bit this
+        stage twice (``1afa621``, ``cac079f``: a borrowed history pair is sized by the holder
+        that lent it). So the key also names this stage's ``(width, height)``, and the table is
+        cleared by every path that releases a named object: :meth:`_drop_size_textures`,
+        :meth:`_drop_borrowed_views` (reached by a resize in ``_encode_inner`` and by
+        :meth:`reset`), and :meth:`reset` itself. That is ``pipeline.RESET_ACTIONS`` applied
+        rather than a third rule: a camera-only frame sends no reset and changes no identity,
+        so its groups survive the orbit; a resize or a content change rebuilds them.
+
+        The history ping-pong is why this is a table and not one slot per group index:
+        ``self._read``/``self._write`` exchange on every accepted frame, so ``cs_taa`` binds two
+        alternating identity sets and both are resident after the second frame.
+        """
         layout = self._layouts_for(pipeline_key)[group]
-        return self.device.create_bind_group(
+        ordered = [resources[b] for b in sorted(resources)]
+        key = ("%s:g%d" % (pipeline_key, group), self._size, id(layout)) \
+            + tuple(id(obj) for obj in ordered)
+        held = self._groups.get(key)
+        if held is not None and held[2] is layout and \
+                all(a is b for a, b in zip(held[1], ordered)):
+            self._group_hits += 1
+            return held[0]
+        group_object = self.device.create_bind_group(
             label="arp_post_%s_g%d" % (pipeline_key, group), layout=layout,
             entries=[{"binding": b, "resource": r} for b, r in resources.items()],
         )
+        if len(self._groups) >= self._GROUP_CACHE_LIMIT:
+            self._groups.clear()
+        # The held list is what keeps ``id`` honest: an object named here cannot be collected,
+        # so its address cannot be recycled onto a different resource.
+        self._groups[key] = (group_object, ordered, layout)
+        self._group_builds += 1
+        return group_object
 
     # -- pipelines ---------------------------------------------------------------
 
@@ -978,6 +1035,11 @@ class PostStage:
             "history_frames": self._accum,
             "history_clears": self._clears,
             "frames_to_convergence": self.frames_to_convergence(),
+            # The bind-group cache ledger, same shape as ``AoStage.stats()``: ``builds`` is
+            # what this stage used to pay once per frame, ``cached`` the resident identity sets.
+            "bind_group_builds": int(self._group_builds),
+            "bind_group_hits": int(self._group_hits),
+            "bind_group_cached": len(self._groups),
         }
         out.update(self._timings)
         return out

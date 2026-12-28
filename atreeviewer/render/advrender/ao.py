@@ -441,6 +441,11 @@ class AoStage:
         self._layouts: Dict[str, Dict[int, Any]] = {}
         self._shared: Dict[str, Any] = {}
         self._size = (0, 0)
+        # Bind groups this stage has already named the same objects with. See
+        # :meth:`_bind_group` for what may be reused and for how long.
+        self._groups: Dict[tuple, tuple] = {}
+        self._group_builds = 0
+        self._group_hits = 0
         self._dfao_key = None
         self._dfao_rebuilds = 0
         # The ``cs_dfao_build`` gate: the volume this stage has filled, and every value
@@ -565,6 +570,11 @@ class AoStage:
                 except Exception:  # noqa: BLE001
                     pass
         self._forget_build()
+        # Every object the remembered groups named was either destroyed just above or is
+        # about to be rebuilt at the new extent. Clearing here is the "dies on a resize"
+        # half of :meth:`_bind_group`'s rule, and it is also what keeps the table from
+        # holding destroyed views alive.
+        self._groups.clear()
 
     def _forget_build(self) -> None:
         """Retire the rebuild key and the build gate together.
@@ -714,6 +724,59 @@ class AoStage:
             entries=[{"binding": b, "resource": r} for b, r in resources.items()],
         )
 
+    #: How many distinct identity sets one stage remembers a group for. Past this the table
+    #: is dropped, which is the pre-cache behaviour: a bound cost, never a wrong picture.
+    _GROUP_CACHE_LIMIT = 24
+
+    def _bind_group(self, slot: str, label: str, layout, resources: Dict[int, Any]):
+        """The group for one pass's group index, re-bound only when a name stopped holding.
+
+        *Why reuse cannot move a pixel.* A bind group is a list of NAMES, not a snapshot of
+        what they contained when it was made: it records which buffer object, which texture
+        view object and which sampler object a binding refers to. Every per-frame value this
+        stage passes through a group -- the camera block, the params block, the Hi-Z block,
+        the scratch row, the box table, the ownership table -- is rewritten into the SAME
+        object by :meth:`_uniform_buffer` / :meth:`_ensure_owners` / :meth:`_ensure_field`
+        via ``queue.write_buffer``. A group that already names that buffer reads the new
+        bytes, and re-creating the group would read exactly the same new bytes. The only way
+        a cached group could serve stale data is if the stage wrote a frame's values into a
+        *different* object while the group still named the old one -- which is precisely the
+        failure the key below forbids.
+
+        *What the key has to hold.* A view is sized by the texture it came from and a buffer
+        by its ``size``, both immutable after creation, so "the same object" already carries
+        "the same extent" for anything the group names. It says nothing about the frame the
+        group is bound into, and this project has been bitten twice by sized state that
+        outlived its holder (``1afa621``, ``cac079f``: a borrowed history pair is sized by
+        the holder that lent it). So the key names the stage's own ``(width, height)`` too,
+        and every release path clears the table:
+
+        * :meth:`_drop_size_resources` -- an extent change destroys the lane targets, the
+          field and the box/owner tables. Called by :meth:`ensure` and by :meth:`dispose`.
+        * :meth:`reset` -- called by ``pipeline._sync_state`` exactly when
+          ``RESET_ACTIONS`` says the reason drops caches, i.e. never for a camera-only frame.
+
+        That is the ``pipeline.py`` rule applied rather than a third one invented here: a
+        group whose names are stage-owned buffers plus a pool view survives an orbit (a
+        camera write cannot change either identity) and dies on a resize, a content revision,
+        a parameter change or a caller request.
+        """
+        ordered = [resources[b] for b in sorted(resources)]
+        key = (slot, self._size, id(layout)) + tuple(id(obj) for obj in ordered)
+        held = self._groups.get(key)
+        if held is not None and held[2] is layout and \
+                all(a is b for a, b in zip(held[1], ordered)):
+            self._group_hits += 1
+            return held[0]
+        group = self._group(self.device, label, layout, resources)
+        if len(self._groups) >= self._GROUP_CACHE_LIMIT:
+            self._groups.clear()
+        # The held tuple is what keeps ``id`` honest: an object referenced here cannot be
+        # collected, so its address cannot be recycled onto a different resource.
+        self._groups[key] = (group, ordered, layout)
+        self._group_builds += 1
+        return group
+
     # -- encode ----------------------------------------------------------------
 
     def encode(self, encoder, ctx, targets) -> None:
@@ -808,12 +871,12 @@ class AoStage:
         layouts = self._bind_layout(entry)
         g0 = self._g0_buffers(ctx)
         vis, depth, hiz = self._march_inputs(targets)
-        group0 = self._group(self.device, "arp_ao_%s_g0" % name, layouts[0], {
-            0: g0[0], 1: g0[1], 3: g0[3]})
-        group3 = self._group(self.device, "arp_ao_%s_g3" % name, layouts[3], {
-            0: vis, 1: depth, 2: hiz})
-        group4 = self._group(self.device, "arp_ao_%s_g4" % name, layouts[4], {
-            0: self._targets[name]["view"]})
+        group0 = self._bind_group("march:%s:g0" % name, "arp_ao_%s_g0" % name,
+                                  layouts[0], {0: g0[0], 1: g0[1], 3: g0[3]})
+        group3 = self._bind_group("march:%s:g3" % name, "arp_ao_%s_g3" % name,
+                                  layouts[3], {0: vis, 1: depth, 2: hiz})
+        group4 = self._bind_group("march:%s:g4" % name, "arp_ao_%s_g4" % name,
+                                  layouts[4], {0: self._targets[name]["view"]})
         width, height = self._size
         self._compute_pass(encoder, "arp_ao_" + name, pipeline,
                            [(0, group0), (3, group3), (4, group4)],
@@ -1021,14 +1084,14 @@ class AoStage:
                 self._shared["field_write_view"] = volume.create_view(
                     label="arp_dfao_field_store")
             build_layouts = self._bind_layout("cs_dfao_build")
-            g0_build = self._group(self.device, "arp_dfao_build_g0",
-                                   build_layouts[0],
-                                   {0: g0[0], 1: g0[1], 5: scratch})
-            g3_build = self._group(self.device, "arp_dfao_build_g3",
-                                   build_layouts[3], {3: self._shared["boxes"]})
-            g4_build = self._group(self.device, "arp_dfao_build_g4",
-                                   build_layouts[4],
-                                   {1: self._shared["field_write_view"]})
+            g0_build = self._bind_group("dfao_build:g0", "arp_dfao_build_g0",
+                                        build_layouts[0],
+                                        {0: g0[0], 1: g0[1], 5: scratch})
+            g3_build = self._bind_group("dfao_build:g3", "arp_dfao_build_g3",
+                                        build_layouts[3], {3: self._shared["boxes"]})
+            g4_build = self._bind_group("dfao_build:g4", "arp_dfao_build_g4",
+                                        build_layouts[4],
+                                        {1: self._shared["field_write_view"]})
             build = self._pipeline("cs_dfao_build")
             blocks = (res + 3) // 4
             self._compute_pass(encoder, "arp_dfao_build", build,
@@ -1041,14 +1104,18 @@ class AoStage:
             self._dfao_inputs = inputs
             self._dfao_builds += 1
         sample_layouts = self._bind_layout("cs_dfao_sample")
-        g0_sample = self._group(self.device, "arp_dfao_sample_g0", sample_layouts[0], {
-            0: g0[0], 1: g0[1], 5: scratch})
-        g3_sample = self._group(self.device, "arp_dfao_sample_g3", sample_layouts[3], {
-            0: vis, 1: depth, 3: self._shared["boxes"],
-            4: self._shared["field_view"], 5: self._shared["sampler"],
-            6: self._ensure_owners(owners)})
-        g4_sample = self._group(self.device, "arp_dfao_sample_g4", sample_layouts[4], {
-            2: self._targets["dfao"]["view"]})
+        g0_sample = self._bind_group("dfao_sample:g0", "arp_dfao_sample_g0",
+                                     sample_layouts[0],
+                                     {0: g0[0], 1: g0[1], 5: scratch})
+        g3_sample = self._bind_group("dfao_sample:g3", "arp_dfao_sample_g3",
+                                     sample_layouts[3],
+                                     {0: vis, 1: depth, 3: self._shared["boxes"],
+                                      4: self._shared["field_view"],
+                                      5: self._shared["sampler"],
+                                      6: self._ensure_owners(owners)})
+        g4_sample = self._bind_group("dfao_sample:g4", "arp_dfao_sample_g4",
+                                     sample_layouts[4],
+                                     {2: self._targets["dfao"]["view"]})
         sample = self._pipeline("cs_dfao_sample")
         width, height = self._size
         self._compute_pass(encoder, "arp_dfao_sample", sample,
@@ -1156,6 +1223,13 @@ class AoStage:
             "dfao_build_skips": max(0, self._dfao_frames - self._dfao_builds),
             "lane_mask": self.lane_mask,
             "box_limit": MAX_BOXES,
+            # The bind-group cache ledger. ``bind_group_builds`` is what this stage used to
+            # pay every frame; a still frame reads builds == the frame that armed the cache
+            # and hits growing from there. ``live`` is the table size, i.e. how many distinct
+            # identity sets the stage has seen without a reset since.
+            "bind_group_builds": int(self._group_builds),
+            "bind_group_hits": int(self._group_hits),
+            "bind_group_cached": len(self._groups),
         }
         for key in ("rows", "boxed", "duplicates", "distinct", "kept", "dropped"):
             out["boxes_" + key] = int(self._census.get(key, 0))
@@ -1191,8 +1265,17 @@ class AoStage:
         The box ceiling note is re-armed here and not in encode(): a reset is
         the point where the draw set can have changed enough that the next
         frame's truncation is a different fact worth saying again.
+
+        The bind-group table goes with it, and that is the narrower claim it has to carry:
+        a reset is only ever sent for a reason ``RESET_ACTIONS`` marks cache-dropping, and
+        each of those names something a group can point at -- an extent (every pool view
+        and every lane target), or a content/parameter change (the box table, the field,
+        the ownership rows). A camera-only frame sends no reset, which is the other half of
+        the rule: those groups name stage-owned uniform buffers and pool views a camera write
+        cannot replace, so they survive an orbit unchanged.
         """
         self._forget_build()
+        self._groups.clear()
         self._failed_once = set()
         self._ceiling_notes = []
         self._census = {}

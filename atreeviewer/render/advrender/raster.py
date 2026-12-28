@@ -792,6 +792,17 @@ class ArpVisibilityStage(_RasterStage):
             render_pass.set_bind_group(1, empty)
             render_pass.set_bind_group(2, empty)
             render_pass.set_bind_group(3, self._g3)
+            # ``set_pipeline`` is a state write and not a draw argument. Every variant this
+            # loop can name was built against the ONE ``self._pipeline_layout`` object
+            # (``_ensure`` passes ``layout=self._pipeline_layout`` to all four of them), so
+            # rebinding the pipeline that is already bound cannot change a texel: the
+            # raster state, the vertex stage, the fragment stage and all four group layouts
+            # are the same objects. What it does cost is one driver command per record. The
+            # memo is seeded empty because a fresh render pass has nothing bound -- the same
+            # shape ``shadow.py``'s paint loop uses for its material slot with
+            # ``if group is not bound_material``, and it starts from ``standby`` there for the
+            # same reason this one starts from ``None``.
+            bound_pipeline = None
             drawn = 0
             for index, record in enumerate(records):
                 count = int(getattr(record, "index_count", 0) or 0)
@@ -815,7 +826,11 @@ class ArpVisibilityStage(_RasterStage):
                     self._note("draw %d has no scratch lane" % index)
                     continue
                 pipeline = self._pipelines[self._variant(record)]
-                render_pass.set_pipeline(pipeline)
+                if pipeline is not bound_pipeline:
+                    render_pass.set_pipeline(pipeline)
+                    bound_pipeline = pipeline
+                    self._counters["pipeline_binds"] = \
+                        self._counters.get("pipeline_binds", 0) + 1
                 render_pass.set_bind_group(0, self._g0, [index * SCRATCH_STRIDE])
                 # Vertices, one per index slot: the draw is deliberately non indexed, so
                 # ``index_count`` is the count argument and not an index buffer range.
