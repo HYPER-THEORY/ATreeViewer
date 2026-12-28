@@ -235,12 +235,19 @@ def jitter_sequence(index, amplitude=1.0):
     # type: (object, object) -> tuple
     """The ``(dx, dy)`` sub-texel jitter of frame ``index``, centred on zero.
 
-    ``index`` is the 0 based TAA frame counter the camera block carries in
-    ``jitter.z``; it is mapped to the 1 based Halton term so frame 0 is the first
-    sample of the sequence rather than its origin.  ``amplitude`` is the radius in
-    texels the offset may reach -- ``0.5`` covers one texel, which is the largest
-    jitter that cannot sample outside the render target.  ``abi.pack_camera`` turns
-    the pair into a clip space row shear, so the offset stays constant in NDC.
+    ``index`` is the frame index the camera block carries in ``jitter.z``; the renderer
+    hands over its monotonic ``_frames`` counter.  It is mapped to the 1 based Halton term
+    so frame 0 is the first sample of the sequence rather than its origin.  The two lanes
+    come from ``HALTON_BASES`` -- ``x`` from base 2, ``y`` from base 3 -- and the
+    sequence has no
+    fixed period: it is not a kernel of N phases that cycles, it keeps refining, so a
+    longer accumulation does not repeat an offset it already spent.  Nothing rewinds this
+    counter and no history clear does, so the first frame of a restarted accumulation
+    resumes mid sequence at the global index instead of returning to the first sample.
+    ``amplitude`` is the radius in texels the offset may reach -- ``0.5`` covers one
+    texel, which is the largest jitter that cannot sample outside the render target.
+    ``abi.pack_camera`` turns the pair into a clip space row shear, so the offset stays
+    constant in NDC.
     """
     frame = _whole(index, "jitter frame", 0, U32_MAX)
     reach = _number(amplitude, "jitter amplitude")
@@ -272,6 +279,14 @@ def temporal_sampling(state, frame_index):
     every ARP target are still rebuilt on every render, so moving the camera, the light, or
     any switch changes the picture exactly as it did before.  ``taa.enable`` true keeps the
     sequence untouched.
+
+    While TAA is on the phase rides that same global counter and no history rule touches it.
+    ``pipeline._sync_state`` clears the accumulation on a parameter change, a scene or camera
+    revision, a resize or a caller request, and zeroes ``_history_frames``; ``_advance_history``
+    counts the samples back up against the convergence budget.  ``renderer._frames`` only ever
+    counts up, so the first frame of a restarted accumulation opens mid sequence on the term
+    the global index selects, not at the first sample of the pattern.  The convergence
+    countdown and the sampling phase are two clocks that separate on every invalidation.
 
     ``state`` is a normalized ARP state dict.  A missing key falls back to the table default
     so a caller that hands over a partial dict gets the answer the panel would draw.
