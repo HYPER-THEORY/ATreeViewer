@@ -193,6 +193,68 @@ ARP_REQUIRED_MEMBERS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
 )
 
 
+#: How far into a stage's own report the ``stats()["arp"]["stages"]`` lane is followed. Two
+#: levels are the lane itself -- ``{slot: {key: value}}`` -- and the two below that are the
+#: tables a stage groups (``members``, ``calls``, ``shared``). Deeper than that is an object
+#: a frame owns, not a number a caller can read.
+ARP_WIRE_DEPTH = 4
+
+#: Marker for "this value has no form a reply can carry". It is never a value: a key whose
+#: content answers with it is dropped from the lane whole, because a stage report that names
+#: a live texture or buffer (``shadow_painted_for`` is one) has no reading in a process that
+#: holds no device, and a ``repr()`` of an address would be a field nobody can assert on.
+ARP_UNPLAIN = object()
+
+
+def arp_wire_field(value: Any, depth: int = ARP_WIRE_DEPTH) -> Any:
+    """One field of a stage report as a reply can carry it, or :data:`ARP_UNPLAIN`.
+
+    Scalars travel as themselves and a container travels only when every member of it
+    travels, so dropping is per key and never a silently truncated table. ``numpy`` scalars
+    are unwrapped because a stage counts with them, and a float with no JSON form is answered
+    with ``None``: ``protocol.envelope`` dumps with ``allow_nan=False``, and contract 9.5
+    already says a value that cannot be stated is null rather than a number.
+    """
+    if value is None or isinstance(value, (bool, str, int)):
+        return value
+    if isinstance(value, float):
+        return value if bool(np.isfinite(value)) else None
+    unwrap = getattr(value, "item", None)
+    if callable(unwrap):
+        # A numpy scalar answers ``item()`` with the Python number the reply carries anyway;
+        # an array raises, and an array is not one field of a report.
+        try:
+            scalar = unwrap()
+        except Exception:  # noqa: BLE001 - not a scalar, which is the answer
+            return ARP_UNPLAIN
+        if scalar is None or isinstance(scalar, (bool, str, int)):
+            return scalar
+        if isinstance(scalar, float):
+            return scalar if bool(np.isfinite(scalar)) else None
+        return ARP_UNPLAIN
+    if depth <= 0:
+        return ARP_UNPLAIN
+    if isinstance(value, dict):
+        out: Dict[str, Any] = {}
+        for key, member in value.items():
+            if not isinstance(key, str):
+                return ARP_UNPLAIN
+            field = arp_wire_field(member, depth - 1)
+            if field is ARP_UNPLAIN:
+                return ARP_UNPLAIN
+            out[key] = field
+        return out
+    if isinstance(value, (list, tuple)):
+        rows: List[Any] = []
+        for member in value:
+            field = arp_wire_field(member, depth - 1)
+            if field is ARP_UNPLAIN:
+                return ARP_UNPLAIN
+            rows.append(field)
+        return rows
+    return ARP_UNPLAIN
+
+
 def arp_params_module() -> Tuple[Any, str]:
     """``(params module, reason)`` for the ARP parameter table.
 
@@ -842,6 +904,12 @@ class ViewerRenderer:
         #: Per frame ARP report: timings, stage notes and the pass list. Rebuilt by
         #: every ``_render_arp``, which is the scope the ``arp`` notes lane uses.
         self._arp_report: Optional[Dict[str, Any]] = None
+        #: Memo for the ``stats()["arp"]["stages"]`` lane, held as ``(report, lane)``: the
+        #: report object is replaced by every ARP frame, so identity is the whole invalidation
+        #: rule and a caller that asks for stats ten times between two frames reads the frame
+        #: it is looking at rather than rebuilding a copy ten times. ``None`` whenever there is
+        #: no report, which also releases the last frame's stage handles.
+        self._arp_stage_view: Optional[Tuple[Dict[str, Any], Dict[str, Any]]] = None
         #: Sessions never saw an ARP frame: the ``arp`` lane reports ``None`` until one
         #: has run, which is the difference between "nothing to report" and "no lane".
         self._arp_seen = False
@@ -2947,6 +3015,7 @@ class ViewerRenderer:
             self._arp_seen = True
         else:
             self._arp_report = None
+            self._arp_stage_view = None
             self._reset_arp_history("arp was switched off")
         # Stated rather than inherited from ``_write_frame``: the switch changes which
         # encoder draws the frame without changing the frame uniform, so the repack below
@@ -3209,6 +3278,8 @@ class ViewerRenderer:
         self._arp = None
         self._arp_modules = {}
         self._arp_source_cache = None
+        # The stage lane memo quotes the disposed objects' own reports, so it goes with them.
+        self._arp_stage_view = None
         self._arp_stage_notes = []
         for owner in (pipeline, cache):
             door = getattr(owner, "dispose", None)
@@ -3453,6 +3524,7 @@ class ViewerRenderer:
         """
         started = time.perf_counter()
         self._arp_report = None
+        self._arp_stage_view = None
         self._arp_convergence = 0
         self._arp_seen = True
         encoder = self._device.create_command_encoder(label="atree-arp-frame")
@@ -3555,6 +3627,13 @@ class ViewerRenderer:
         ``reason`` is the sentence that tells the two apart. An ARP off session gets the
         block with both flags false and an empty reason, which is the shape SPEC 10 accepts
         for "this lane did not run".
+
+        Two lanes ride with those three, both always present so a caller can read a missing
+        answer as an answer: ``stages`` is what each stage measured, in the stage's own key
+        names, and ``notes`` is the ``fidelity_notes()["arp"]`` lane beside the numbers it
+        explains. The rule they serve is the project rule -- a switch that did nothing has to
+        say what limited it, and the caller who asks for stats is the caller who has to be
+        able to read that without a second door.
         """
         running = bool(self._arp_enabled and self._arp is not None)
         reason = "" if running else str(self._arp_error)
@@ -3580,12 +3659,98 @@ class ViewerRenderer:
             # What the numbers above are measured in. ``cpu`` is the honest label for a
             # frame nobody waited on; the completion wait is a second, GPU side reading.
             "timing": "cpu+gpu_wait" if self._last_gpu_wait_ms is not None else "cpu",
+            # The per stage measurements and the sentences, both under this block rather than
+            # only inside ``pipeline``: a caller reading stats wants the box census and the
+            # bias with the frame timings, not one dict deeper and three levels down.
+            "stages": self._arp_stage_lane(),
+            "notes": self._arp_note_lane(),
         }
         if self._arp_report:
             # One key for the whole pipeline report: ``passes[name]`` is where a switch that
             # did nothing says why, and nothing else in this block can answer that question.
             section["pipeline"] = self._arp_report.get("pipeline")
         return section
+
+    def _arp_stage_lane(self) -> Dict[str, Any]:
+        """``stats()["arp"]["stages"]``: each ARP stage's own report, as a reply can carry it.
+
+        Gathered from the live stage objects by the frame that produced the picture on screen
+        (``advrender/pipeline.py`` calls ``stats()`` on every registered stage inside
+        ``arp_stats``, and this copies that snapshot), keyed by pass slot in SPEC 5 order. The
+        shadow stage's ``shadow_bias_*`` sizes and the AO stage's ``boxes_*`` census are what a
+        caller needs to answer "the switch moved and the picture did not", and until this lane
+        existed both were reachable only through ``pipeline.stages``, whose reports also name
+        live buffers and so cannot leave the process.
+
+        Three answers, and the difference between them is the point:
+
+        * ``{"reported": False}`` -- no ARP frame has reported, so nothing was measured. This
+          is ``_arp_pipeline_stats``'s own spelling of the same claim, reused rather than
+          reinvented: a zero here would be a measurement nobody took (10.71).
+        * ``{slot: {"reported": False, "encodes": 0}}`` -- the slot is registered and has
+          never encoded, so the fields its object would answer with are construction values.
+          The lane's own ``last_reason`` is passed through when the pipeline holds one.
+        * ``{slot: {"reported": True, ...the stage's fields}}`` -- measured, in the stage's
+          key names, with nothing added.
+
+        Nothing is rebuilt per frame: the lane is memoised against the report object, which
+        one ARP frame replaces, so ``stats()`` pays for a copy and not for a walk.
+        """
+        report = self._arp_report
+        if not report:
+            # Clearing the memo here is the release: the report holds the stage objects'
+            # reports, and those name textures and buffers this session may be tearing down.
+            self._arp_stage_view = None
+            return {"reported": False}
+        memo = self._arp_stage_view
+        if memo is not None and memo[0] is report:
+            return memo[1]
+        lane = self._build_arp_stage_lane(report)
+        self._arp_stage_view = (report, lane)
+        return lane
+
+    def _build_arp_stage_lane(self, report: Dict[str, Any]) -> Dict[str, Any]:
+        """The one copy of the frame's stage reports that reaches ``stats()["arp"]``."""
+        pipeline = report.get("pipeline")
+        if not isinstance(pipeline, dict):
+            return {"reported": False}
+        stages = pipeline.get("stages")
+        if not isinstance(stages, dict) or not stages:
+            # ``arp_stats`` adds the key only once a stage exists, so its absence is the
+            # pipeline's own statement that nothing is registered to have measured anything.
+            return {"reported": False}
+        passes = pipeline.get("passes")
+        passes = passes if isinstance(passes, dict) else {}
+        lane: Dict[str, Any] = {"reported": True}
+        for name, measured in stages.items():
+            if not isinstance(name, str) or not isinstance(measured, dict):
+                continue
+            lane_pass = passes.get(name)
+            lane_pass = lane_pass if isinstance(lane_pass, dict) else {}
+            encodes = lane_pass.get("encodes")
+            entry: Dict[str, Any] = {}
+            if isinstance(encodes, int) and encodes <= 0:
+                entry["reported"] = False
+                entry["encodes"] = 0
+                reason = str(lane_pass.get("last_reason") or "")
+                if reason:
+                    entry["reason"] = reason
+                lane[name] = entry
+                continue
+            for key, value in measured.items():
+                if not isinstance(key, str):
+                    continue
+                field = arp_wire_field(value)
+                if field is ARP_UNPLAIN:
+                    continue
+                entry[key] = field
+            # Written after the stage's own fields, and reserved: no stage reports a pass
+            # count, and if one ever does the pipeline's number is the one the reply means.
+            entry["reported"] = True
+            if isinstance(encodes, int):
+                entry["encodes"] = int(encodes)
+            lane[name] = entry
+        return lane
 
     def _arp_changed_view(self) -> Dict[str, Any]:
         """Only the ARP keys this session moved off their defaults, in table order."""

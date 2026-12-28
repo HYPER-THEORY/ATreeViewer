@@ -828,22 +828,33 @@ facade 命令进控制器；成功之后 `mark_dirty()`，失败时把控制器�
 面板自己不存值，也不写 `QSettings`（`tests/test_advrender_panel.py` 的
 `test_no_arp_parameter_is_written_to_the_store` 逐键检查存储）。
 
-三处报告回答三个不同的问题：
+四处报告回答四个不同的问题：
 
 | 位置 | 回答 | 关键字段 |
 | --- | --- | --- |
-| `stats()["arp"]` | 这台渲染器有没有在跑旁路、跑了多久 | `asked`、`active`、`reason`、`samples`、`frames`、`changed`、`convergence_frames`、`last_frame_ms`、`last_encode_ms`、`timing` |
+| `stats()["arp"]` | 这台渲染器有没有在跑旁路、跑了多久 | `asked`、`active`、`reason`、`samples`、`frames`、`changed`、`convergence_frames`、`last_frame_ms`、`last_encode_ms`、`timing`、`stages`、`notes` |
+| `stats()["arp"]["stages"]` | 每一遍自己量到了什么，没跑的那遍为什么没跑 | `reported`，加按 pass 槽取名的每遍块：`dfao.boxes_*` 是盒表普查（`rows`、`boxed`、`duplicates`、`distinct`、`kept`、`dropped`），`shadow.shadow_bias_*` 是把 `shadow.bias` 换算成纹素的读数 |
 | `stats()["arp"]["pipeline"]` | 这一帧真的走了哪几遍，没走的那遍为什么 | `route`、`produced`、`passes[name].{registered,in_route,encoded,encodes,skips,failures,cpu_ms,last_reason}`、`targets`、`history_valid`、`resets` |
-| `fidelity_notes()["arp"]` | 哪些出货开关这一帧失了效，以及为什么 | 单行 ASCII 句子列表；ARP 从未跑过一帧时整条 Lane 是 `null` |
+| `fidelity_notes()["arp"]`，同一条 Lane 也在 `stats()["arp"]["notes"]` | 哪些出货开关这一帧失了效，以及为什么 | 单行 ASCII 句子列表；ARP 从未跑过一帧时整条 Lane 是 `null` |
 
-`arp` 动词的 JSON 回答第四个问题：当前值、默认值与被改过的那几项 —— `state`、`values`、`keys`、
+`stages` 与 `notes` 都挂在 `stats()["arp"]` 下面，是因为"我改了开关，画面为什么没动"只有一个入口：
+拿得到 `stats` 的调用方不一定拿得到 `fidelity_notes`，更不一定愿意为一次诊断去自己建渲染器。转发只有
+渲染器到自己 `stats()` 的那一跳，与 `stats()["geometry"]` 同一条形状，控制器不加自己的测量；`stats`
+动词的回答因此也带 `data.arp` 这块，`pipeline` 仍只在渲染器给出之后出现。通道按帧报表的对象身份缓存，
+只在下一帧换掉报表时重建，ARP 关掉的那条路一次都不建它，所以取数变富不等于帧变慢。
+`pipeline["stages"]` 是原始报表，里面可能挂着渲染器持有的实时句柄，所以不上线；上线的是洗过的浅通道，
+只留严格 JSON 装得下的字段，装不下的按 key 整条丢掉而不是留一个没人能断言的 repr。
+
+`arp` 动词的 JSON 回答第五个问题：当前值、默认值与被改过的那几项 —— `state`、`values`、`keys`、
 `applied`、`pending`、`renderer`、`availability`、`reason`，裸读另带 `defaults` 与 `groups`，点名某个
 键时另带 `key`、`text` 与 `param`。先下发再记录（10.73），所以被拒绝的值不会改写表。
 
 两处刻意的"没生效"是有名字的，不必读代码：TAA 关掉之后 SMAA 接手，`route` 里 `smaa` 顶掉 `taa`；
 GTAO 与 DFAO 都关掉之后合成遍整段跳过，而不是跑出一个中性值。第三种最容易被当成 bug —— 旁路建不起来
 时会一次性记下原因并退回出货路径，`stats()["arp"]["reason"]` 与 `availability["gaps"]` 说的就是那一句。
-空会话里 `None` 与空列表的分工沿用 10.71。
+在 `stages` 里，注册了却一帧没编的那一遍答 `{"reported": false, "encodes": 0, "reason": ...}`，不会把
+构造函数的零当成测量；ARP 关掉，或者会话还没有渲染器，`stats` 的这一块都是同一个回答：
+`{"stages": {"reported": false}, "notes": null}`。空会话里 `None` 与空列表的分工沿用 10.71。
 
 收敛是另一件事：`convergence_frames_needed` 报几帧，`ViewportTab` 就把空闲泵多挂几帧，上限
 `ARP_CONVERGENCE_ASKS` 次后交还给普通空闲停止；到点停止与收敛完成都会在

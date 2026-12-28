@@ -5335,17 +5335,57 @@ class HeadlessController(object):
             "arp_samples": block.get("samples") if block else None,
         }
 
-    def metrics(self) -> Dict[str, Any]:
-        """Contract section 9.5: unmeasured values are None, never a zero."""
+    def _renderer_stats(self) -> Dict[str, Any]:
+        """One fetch of the renderer's own report, ``{}`` when nobody answers it.
+
+        A session with no renderer, one injected as a stand-in, and a ``stats()`` that raises
+        all answer the same way: an empty dict, which every reader below turns into nulls or
+        into the ``{"reported": False}`` shape 10.71 asks for. Never a zeroed report.
+        """
+        getter = getattr(self.renderer, "stats", None) if self.renderer is not None else None
+        if not callable(getter):
+            return {}
+        try:
+            return dict(getter())
+        except Exception:
+            return {}
+
+    def _arp_stats_block(self, stats: Dict[str, Any]) -> Dict[str, Any]:
+        """The ``stats`` reply's ``arp`` lane: the renderer's ARP block, carried through.
+
+        The forwarding is the geometry block's method -- read the renderer's own report and
+        hand the caller its fields, with the session adding nothing it did not measure -- and
+        it exists because a caller of ``stats`` could not read a stage at all before it. The
+        block answers ``{"reported": False}`` for both ``stages`` and a renderer with no ARP
+        seam: the lane not having been asked is not a lane that measured nothing.
+
+        One key is left behind on purpose. ``pipeline.stages`` is each stage object's live
+        report, and a live report names textures, buffers and bind groups (``shadow`` keeps the
+        identity of what it last painted for), which have no form in a reply whose transport
+        is strict JSON. The curated, wire-safe per stage lane the renderer builds as
+        ``stats()["arp"]["stages"]`` is the one the reply carries, and it is right beside it.
+        """
+        block = stats.get("arp")
+        block = dict(block) if isinstance(block, dict) else {}
+        pipeline = block.get("pipeline")
+        if isinstance(pipeline, dict):
+            pipeline = dict(pipeline)
+            pipeline.pop("stages", None)
+            block["pipeline"] = pipeline
+        block.setdefault("stages", {"reported": False})
+        block.setdefault("notes", None)
+        return block
+
+    def metrics(self, renderer_stats: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Contract section 9.5: unmeasured values are None, never a zero.
+
+        ``renderer_stats`` is the report a caller has already fetched, taken once by the
+        ``stats`` reply so that the ``metrics`` block and the ``arp`` block describe one frame
+        instead of two reads of a renderer that keeps drawing between them.
+        """
         renderer = self.renderer
-        stats: Dict[str, Any] = {}
-        if renderer is not None:
-            getter = getattr(renderer, "stats", None)
-            if callable(getter):
-                try:
-                    stats = dict(getter())
-                except Exception:
-                    stats = {}
+        stats = (dict(renderer_stats) if isinstance(renderer_stats, dict)
+                 else self._renderer_stats())
         geometry_stats = stats.get("geometry") if isinstance(stats.get("geometry"), dict) else {}
         material_stats = stats.get("materials") if isinstance(stats.get("materials"), dict) else {}
         return {
@@ -5438,6 +5478,7 @@ class HeadlessController(object):
     def stats(self) -> Dict[str, Any]:
         with self._async_lock:
             record = self._async
+        renderer_stats = self._renderer_stats()
         pending = None
         if record is not None:
             pending = {
@@ -5463,7 +5504,13 @@ class HeadlessController(object):
             "session_s": round(time.time() - self._session_start, 3),
             "camera": self.camera_state() if self._camera is not None else {},
             "state": self.state(),
-            "metrics": self.metrics(),
+            "metrics": self.metrics(renderer_stats),
+            # The ARP block, forwarded: the asked/active/why trio, the per stage measurements
+            # (the DFAO box census, the shadow bias sizes) and the note sentences that explain
+            # an inert switch, all reachable from the reply a caller already asks for. The
+            # geometry block above is the same kind of forwarding, one lane of the renderer's
+            # own report reaching a caller that has no handle on the renderer.
+            "arp": self._arp_stats_block(renderer_stats),
             "pending_load": pending,
             "last_error": self.last_error,
             "counters_total": sum(self._counters.values()),
