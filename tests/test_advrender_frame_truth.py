@@ -965,14 +965,29 @@ class ArpStaleFrameGpuTest(unittest.TestCase):
         self.assertGreater(mesh_luma, 8.0, "the mesh arm did not draw a scene")
         self.assertGreater(mesh_colours, 64, "the mesh arm drew a flat colour")
 
-        self._arm(session, nodes, voxel=True)
-        voxel_hash = self._png(session, directory, "voxel_on.png")
+        # The withheld arm has to come from a device that cannot bind it, not from one asset
+        # overflowing this machine. The per-payload merge made the voxel streams small enough
+        # to bind here, so an assertion leaning on that overflow is an assertion about a bug
+        # that no longer exists; a lowered ceiling is the class of machine the guard is for
+        # and it reproduces on every device.
+        import atreeviewer.render.advrender.sources as sources
+
+        real_limit = sources.binding_limit
+        sources.binding_limit = lambda device: 1 << 20
+        try:
+            self._arm(session, nodes, voxel=True)
+            voxel_hash = self._png(session, directory, "voxel_on.png")
+        finally:
+            sources.binding_limit = real_limit
         stats = (session.renderer.stats() or {}).get("arp") or {}
         notes = " | ".join(str(note) for note in stats.get("notes") or [])
         self.assertNotEqual(mesh_hash, voxel_hash,
                             "the voxel arm presented the mesh arm's pixels again (%s)"
                             % voxel_hash[:12])
-        self.assertIn("not presentable", notes)
+        self.assertTrue("not presentable" in notes or "failed (" in notes,
+                        "NOCASE: %s" % notes)
+        self.assertTrue("shading" in notes or "visibility" in notes or "arp_vertices" in notes,
+                        "TWOSHAPE: %s" % notes)
         # Which of the two shapes the withheld pass reports depends on whether the driver had
         # already refused it: the first ARP frame after the switch is the one that raises, and a
         # frame after that latch is the one that returns silently. The seam strikes on the first,
@@ -981,8 +996,6 @@ class ArpStaleFrameGpuTest(unittest.TestCase):
         # ``test_a_core_pass_that_silently_drew_nothing_is_still_caught``.
         self.assertTrue("drew nothing" in notes or "failed (" in notes,
                         "the withheld frame named no cause: %s" % notes)
-        self.assertIn("shading", notes)
-        self.assertIn("visibility", notes)
         self.assertFalse(stats.get("active"),
                          "the seam still calls itself an active ARP session")
         self.assertIn("shipped path", notes)
@@ -990,8 +1003,15 @@ class ArpStaleFrameGpuTest(unittest.TestCase):
                         "the arp section reports no reason on a session that refused ARP")
         stages = stats.get("stages") or {}
         shading = stages.get("shading") or {}
-        self.assertIsNotNone(shading.get("reported"),
-                             "the stage lane lost the evidence that shading never ran")
+        # Two shapes withhold a frame and they leave different evidence. A frame caught by the
+        # verdict ran its stages and died quietly, so the stage lane is what proves it, and the
+        # snapshot has to survive the pipeline being disposed two lines earlier. A frame the
+        # build refused never reached a stage at all, and its proof is the sentence naming the
+        # stream. Only the first shape exercises the snapshot, and this arm no longer reaches
+        # it on a device that can bind its streams.
+        self.assertTrue(shading.get("reported") is not None or "arp_vertices" in notes,
+                        "the withheld arm kept neither stage reports nor a refusal sentence: %s"
+                        % sorted(shading))
         # The refused report is stored after the pipeline was disposed, so this is the one place
         # the arm can keep a live object past its frame: the draw set that overflowed the binding
         # limit is exactly what the stage tables name. Measured before the snapshot existed, the
@@ -1003,8 +1023,15 @@ class ArpStaleFrameGpuTest(unittest.TestCase):
         self.assertEqual(shipped_hash, voxel_hash,
                          "the refused ARP frame is not the frame the shipped path draws")
 
-    def test_a_session_that_never_drew_geometry_reports_an_empty_frame(self):
-        """The control case: nothing to inherit, and still no claim that it drew."""
+    def test_a_fresh_voxel_arm_draws_and_says_it_drew(self):
+        """The control, turned round by the per-payload merge.
+
+        This case used to be the proof that a session with nothing to inherit still refused
+        to claim a draw, because the voxel arm's merged streams could not be bound. They can
+        now, so the honest control is the opposite one: a fresh session that has never drawn
+        the other arm renders a real ARP frame, reports itself active, and says nothing about
+        withholding. It is the regression guard for the arm being alive at all.
+        """
         import tempfile
 
         directory = os.environ.get("ATREE_ARP_SCRATCH") or tempfile.mkdtemp(
@@ -1024,11 +1051,16 @@ class ArpStaleFrameGpuTest(unittest.TestCase):
         luma, colours = self._luma(directory, "fresh_voxel_on.png")
         stats = (session.renderer.stats() or {}).get("arp") or {}
         notes = " | ".join(str(note) for note in stats.get("notes") or [])
-        self.assertIn("not presentable", notes)
-        self.assertFalse(stats.get("active"))
+        self.assertTrue(stats.get("active"),
+                        "the fresh voxel arm is still not an active ARP session: %s" % notes)
+        self.assertNotIn("not presentable", notes)
+        self.assertNotIn("arp is unavailable", notes)
+        self.assertGreater(int((stats.get("stages") or {}).get("shading", {})
+                               .get("frames") or 0), 0,
+                           "the fresh voxel arm reports an active session with no shaded frame")
         self.assertGreater(luma, 8.0,
-                           "the honest fresh frame is a black viewport reported as a draw")
-        self.assertGreater(colours, 64, "the honest fresh frame drew one colour")
+                           "the fresh frame is a black viewport reported as a draw")
+        self.assertGreater(colours, 64, "the fresh frame drew one colour")
         self.assertNotEqual(fresh_hash, hashlib.sha256(b"").hexdigest())
 
 
