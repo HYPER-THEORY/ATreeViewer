@@ -144,6 +144,32 @@ A cell with a defect prints ``invalid`` in the verdict column, cannot satisfy th
 column, and makes the run exit ``EXIT_INVALID_CELLS`` even when every one of its clocks looked
 fast. Cells that are clean and over the ceiling still exit ``EXIT_OVER_CEILING``.
 
+The instrument never waits forever for a frame
+----------------------------------------------
+Reading a frame's timestamps ends in ``GPUBuffer.map_sync``, which takes no timeout and has nothing
+to interrupt it: it blocks on a thread event only the wgpu poll callback ever sets. A resolve and
+copy that no submission will complete therefore does not fail -- it parks the process at zero CPU
+with a live context and an idle card, with no device lost callback and no wgpu error to notice.
+Reproduced here: a ``--sizes 640x360,1280x720`` sweep froze on the first frame after
+``renderer.resize()``, five times, while every single size run of the same cell finished in about
+five seconds.
+
+Two changes, one for the cause and one so that no future cause can hang a run:
+
+* :meth:`FrameProbe.close_encoder` resolves only the slots the closing submission is allowed to
+  reach (:meth:`FrameProbe._resolvable_prefix`). A frame is not always one submission: after a
+  resize the ARP hi-Z pyramid resets itself in an ``arp-hiz-clear`` encoder opened inside the still
+  open ``atree-arp-frame``, so the first close used to resolve a range holding that main encoder's
+  own end stamp -- a write that only exists in the submission after it.
+* :meth:`FrameProbe._mapped_ticks` bounds the map by ``--map-timeout`` (default
+  :data:`MAP_WAIT_SECONDS`). A frame that needs it raises :class:`ProbeStall`, its cell comes back
+  from :func:`stalled_timing` with ``map-stall`` where the milliseconds would be and the query
+  ledger in the JSON, and that device is refused for the rest of the run so one bad frame costs
+  one wait.
+
+A stall is a defect, not a second verdict: it rides the ``valid`` column, the printed defect list
+and ``EXIT_INVALID_CELLS`` like every other cell whose numbers may not be quoted.
+
 The ``--channel`` lane and the material lane are the same argument one level up: the row prints
 the texture account (``tex``), the channel the renderer reported it drew under, and the picture
 group (an attribute channel such as the session default ``vertex_normal`` cannot show a material,
@@ -260,6 +286,7 @@ import os
 import statistics
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -292,6 +319,21 @@ MAX_TIMED_PASSES = 20
 QUERY_COUNT = 2 * (MAX_TIMED_ENCODERS + MAX_TIMED_PASSES)
 RESOLVE_BYTES = ((QUERY_COUNT * 8 + 255) // 256) * 256
 NS_PER_MS = 1.0e6
+
+#: How long one frame's timestamp readback may wait for its map, in seconds, before the cell is
+#: reported as stalled. ``GPUBuffer.map_sync`` cannot be interrupted and has no timeout of its
+#: own: it waits on a thread event that only the wgpu poll callback ever sets, so a copy that no
+#: submission will complete waits forever -- zero CPU seconds accrued, a live context, an idle
+#: card, and no device lost callback to notice. Measured here, not theorised: the first frame
+#: after ``renderer.resize()`` in a two size sweep wedged exactly that way, five times, while
+#: every single size run of the same cell finished in about five seconds. The bound turns that
+#: dead process into one invalid row with a reason, which is what
+#: :meth:`FrameProbe._mapped_ticks` and :func:`cell_defects` are for.
+MAP_WAIT_SECONDS = 20.0
+
+#: The knob is capped because a run pays it once per cell: an hour of requested patience buys
+#: the hang back, one cell at a time.
+MAP_WAIT_MAX = 120.0
 
 #: The label the product gives the encoder that holds a frame. A frame is exactly one
 #: submission of it (``renderer.py`` builds ``atree-frame``, submits it, and opens the
@@ -382,6 +424,50 @@ MAX_BLACK_FRACTION = 0.95
 
 class ProbeError(RuntimeError):
     """A single line reason why nothing could be measured."""
+
+
+class ProbeStall(ProbeError):
+    """The timestamp readback of a frame did not map inside the bounded wait.
+
+    Two shapes reach it: the bounded map wait expired, or this frame's readback was never written at
+    all and mapping it would wait on a completion that no submission will make. Either way it has to
+    be handled differently from every other probe failure -- the CELL is voided and the run carries
+    on, instead of the process waiting on a queue that may never drain.
+    """
+
+
+#: Devices whose timestamp readback stalled, keyed by ``id(device)`` and holding the device itself
+#: so a key cannot be recycled underneath the registry. One stall means this instrument may not
+#: ask that device again in this process: the outstanding submission it waited on is still there,
+#: so every later frame would pay the whole bounded wait to collect nothing. The reason rides
+#: along so a cell that never rendered can say what its predecessor did.
+_MAP_STALLS = {}
+
+
+def map_stall_reason(device: Any) -> Optional[str]:
+    """The stall sentence of a device that already wedged this run, or ``None``."""
+    entry = _MAP_STALLS.get(id(device))
+    return entry[1] if entry else None
+
+
+def clear_map_stalls() -> None:
+    """Forget every stalled device, for a caller that rebuilt its device on purpose."""
+    _MAP_STALLS.clear()
+
+
+def clamp_map_wait(seconds: Any) -> float:
+    """The bounded wait knob, itself bounded: a missing, non-positive or absurd request still bounds.
+
+    Nothing a caller can type may turn this instrument back into a process that sits there
+    forever, because that is the exact failure this lane exists to replace.
+    """
+    try:
+        want = float(seconds)
+    except (TypeError, ValueError):
+        want = float(MAP_WAIT_SECONDS)
+    if want <= 0.0:
+        want = float(MAP_WAIT_SECONDS)
+    return min(want, float(MAP_WAIT_MAX))
 
 
 class UsageError(RuntimeError):
@@ -496,9 +582,14 @@ class FrameProbe:
     window is bracketed and every pass inside one is bracketed, so a frame that ever
     grows a second submission is still measured instead of silently half measured. The
     pixel readback opens its encoder after :meth:`disarm`, so it never leaks in.
+
+    Two submissions in one frame is not a corner case, it is what the shipped renderer does after
+    a resize: the ARP hi-Z pyramid resets itself in an ``arp-hiz-clear`` encoder opened INSIDE the
+    still open ``atree-arp-frame``. That is what :meth:`close_encoder`'s resolvable prefix and
+    :meth:`_mapped_ticks`'s bounded wait both exist for.
     """
 
-    def __init__(self, device: Any) -> None:
+    def __init__(self, device: Any, map_timeout: Optional[float] = None) -> None:
         self._device = device
         missing = [f for f in TIMESTAMP_FEATURES if str(f) not in
                    set(str(x) for x in device.features)]
@@ -527,6 +618,16 @@ class FrameProbe:
         self._next = 0
         self._armed = False
         self._written = 0
+        # Slot -> index into ``_encoders`` of the encoder whose submission stamps that slot. This
+        # list is the whole resolve-safety argument: a query may only be resolved from a command
+        # buffer submitted AFTER the buffer that writes it, so a slot owned by an encoder that is
+        # still open is off limits however much room is left in the range.
+        self._owner: List[int] = []
+        self._closed = set()
+        #: Closes that had nothing legal to resolve, i.e. an interleaved encoder that closed first.
+        self._resolve_skips = 0
+        self._map_timeout = clamp_map_wait(
+            MAP_WAIT_SECONDS if map_timeout is None else map_timeout)
 
     # -- installation -------------------------------------------------------
 
@@ -546,6 +647,9 @@ class FrameProbe:
         self._passes = []
         self._next = 0
         self._written = 0
+        self._owner = []
+        self._closed = set()
+        self._resolve_skips = 0
         self._armed = True
 
     def disarm(self) -> None:
@@ -564,8 +668,15 @@ class FrameProbe:
 
     # -- recording ----------------------------------------------------------
 
-    def _alloc(self, kind: str, label: str) -> Optional[Tuple[int, int]]:
-        """Take the next two query slots for ``kind``, or refuse if the set is full."""
+    def _alloc(self, kind: str, label: str,
+               owner: Optional[int] = None) -> Optional[Tuple[int, int]]:
+        """Take the next two query slots for ``kind``, or refuse if the set is full.
+
+        A pass pair is owned by the encoder whose wrapper asked for it (``owner``); an encoder pair
+        is owned by the index the encoder is about to be appended as. An unowned pass lands on
+        owner ``-1``, which no close can ever resolve, so a bookkeeping hole costs timings rather
+        than the run.
+        """
         used = len(self._encoders) if kind == "encoder" else len(self._passes)
         limit = MAX_TIMED_ENCODERS if kind == "encoder" else MAX_TIMED_PASSES
         if self._next + 2 > QUERY_COUNT or used >= limit:
@@ -574,41 +685,182 @@ class FrameProbe:
         while any(existing == name for existing, _, _ in
                   (self._encoders if kind == "encoder" else self._passes)):
             name = name + "+"
+        holder = len(self._encoders) if kind == "encoder" else (
+            int(owner) if owner is not None else -1)
         pair = (self._next, self._next + 1)
+        self._owner.extend([holder, holder])
         self._next += 2
         (self._encoders if kind == "encoder" else self._passes).append(
             (name, pair[0], pair[1]))
         return pair
 
-    def _take_pass_pair(self, label: str) -> Optional[Tuple[int, int]]:
-        return self._alloc("pass", label)
+    def _take_pass_pair(self, label: str,
+                        owner: Optional[int] = None) -> Optional[Tuple[int, int]]:
+        return self._alloc("pass", label, owner)
 
-    def close_encoder(self, encoder: Any, pair: Tuple[int, int]) -> None:
-        """Stamp the end of one encoder and resolve everything written so far."""
+    def _resolvable_prefix(self, closing: int) -> int:
+        """How many slots from 0 the command buffer of encoder ``closing`` may resolve.
+
+        A slot is fair game once the encoder that owns it has finished, because that write lives in
+        this submission or in one already handed to the queue. The first slot owned by an encoder
+        that is still open stops the walk: resolving it would depend on a write that happens
+        later, and the copy whose map the frame waits on travels in the same submission as the
+        resolve. Rounded down to a whole pair, so a half bracket is never resolved.
+        """
+        safe = 0
+        while safe < self._next:
+            holder = self._owner[safe] if safe < len(self._owner) else -1
+            if holder != closing and holder not in self._closed:
+                break
+            safe += 1
+        return safe - (safe % 2)
+
+    def close_encoder(self, encoder: Any, pair: Tuple[int, int],
+                      index: Optional[int] = None) -> None:
+        """Stamp the end of one encoder and resolve only the queries THIS submission reaches.
+
+        Two rules, both measured on the tier D card rather than assumed:
+
+        * The range may not reach a slot whose write lives in a LATER submission. This is the
+          wedge: after ``renderer.resize()`` the ARP pyramid reset opens ``arp-hiz-clear`` inside
+          the still open ``atree-arp-frame``, so the FIRST close resolved a range that held the
+          main encoder's own end stamp -- 6 slots of 44 allocated, two of them written only by the
+          submission that came after. The copy never landed, ``map_sync`` waited forever, and wgpu
+          reported NOTHING: no device lost callback, and no error of any type through the library's
+          error handler. The note that used to sit here, that an unwritten tail loses the device,
+          is what hid that failure: it is true of a never written slot and useless about a slot
+          written too late, which is the case a resize produces.
+        * A slot nothing ever wrote stays out of the range too. An encoder created and never
+          finished keeps its pair open forever and caps every later prefix there, so the frame
+          reports the spans it could reach instead of a range that can never be satisfied.
+
+        Skipping a resolve costs nothing the last close does not recover: prefixes only grow, every
+        encoder of a frame is closed before ``render()`` returns, and that final submission
+        therefore carries the frame's whole range.
+        """
         encoder._write_timestamp(self._query_set, pair[1])
-        # ``written`` is the high water mark of allocated slots, and every allocated pair
-        # is closed by the time the last encoder finishes. wgpu refuses to resolve a range
-        # that still holds a query nothing ever wrote -- it loses the device outright -- so
-        # an unwritten tail is the one thing this must never do.
-        if self._next > self._written:
-            self._written = self._next
+        holder = len(self._encoders) - 1 if index is None else int(index)
+        safe = self._resolvable_prefix(holder)
+        self._closed.add(holder)
+        if safe <= 0:
+            self._resolve_skips += 1
+            return
+        if safe > self._written:
+            self._written = safe
         encoder.resolve_query_set(self._query_set, 0, self._written, self._resolve, 0)
         encoder.copy_buffer_to_buffer(self._resolve, 0, self._readback, 0,
                                       self._written * 8)
 
     # -- reading ------------------------------------------------------------
 
+    def _map_state(self) -> str:
+        """The readback buffer's own map state, or what a stand-in said when it has none."""
+        try:
+            return str(self._readback.map_state)
+        except Exception:  # noqa: BLE001 - a diagnostic lane must not cost the diagnosis
+            return "unreadable"
+
+    def stall_evidence(self) -> Dict[str, Any]:
+        """The query ledger of this frame, as data, for the JSON of a cell that stalled.
+
+        Everything that tells the ways a frame fails to map apart: slots handed out but never
+        resolvable because an encoder never closed, and slots still owned by an open encoder when
+        the last submission went out.
+        """
+        open_now = [name for index, (name, _, _) in enumerate(self._encoders)
+                    if index not in self._closed]
+        return {
+            "map_wait_seconds": round(self._map_timeout, 3),
+            "queries_allocated": int(self._next),
+            "queries_resolved": int(self._written),
+            "query_count": int(QUERY_COUNT),
+            "resolve_calls_skipped": int(self._resolve_skips),
+            "encoders": [{"label": name, "pair": [int(begin), int(end)],
+                          "closed": index in self._closed}
+                         for index, (name, begin, end) in enumerate(self._encoders)],
+            "open_encoders_at_stall": open_now,
+            "passes_recorded": len(self._passes),
+            "readback_map_state": self._map_state(),
+        }
+
+    def stall_reason(self) -> str:
+        """The one line a stalled cell carries: the wait, the ledger, and what it voids.
+
+        Kept inside the 200 characters :func:`_one_line` allows a message, with the numbers up front,
+        because this sentence is what a reader of the defect list sees. The per encoder account --
+        every label, its pair, and whether it closed -- rides in
+        ``timing["map_stall_evidence"]`` of the cell JSON, from :meth:`stall_evidence`.
+        """
+        evidence = self.stall_evidence()
+        open_now = evidence["open_encoders_at_stall"]
+        named = ", ".join(open_now[:3]) + (" (+%d more)" % (len(open_now) - 3) if len(open_now) > 3 else "")
+        return ("timestamp readback did not map within %.1f s: %d of %d slots resolvable, "
+                "%d close(s) skipped as reaching forward, still open: %s, map state %s; no ms "
+                "figure of this cell may be quoted"
+                % (evidence["map_wait_seconds"], evidence["queries_resolved"],
+                   evidence["queries_allocated"], evidence["resolve_calls_skipped"],
+                   named or "none", evidence["readback_map_state"]))
+
+    def _mapped_ticks(self) -> np.ndarray:
+        """Read the resolve buffer, but never for longer than ``self._map_timeout`` seconds.
+
+        ``map_sync`` takes no timeout and has nothing to interrupt it, so the bound goes around it
+        rather than inside it: the read runs on a daemon thread this harness is willing to abandon.
+        A thread left blocked inside wgpu costs the run one thread and nothing else -- the process
+        still exits, the card still idles -- where blocking the main thread costs the sweep. A
+        device that stalled once is then refused outright, so one bad frame costs one wait.
+        """
+        stalled = map_stall_reason(self._device)
+        if stalled:
+            raise ProbeStall("this device already stalled an earlier frame: %s" % stalled)
+        if not self._written:
+            # Nothing in this frame wrote the readback, so there is no completion for a map to wait
+            # on and ``map_sync`` would be asked to wait for it anyway. That is the same dead end,
+            # reached one step earlier, and it is reported as one so the cell is void and the sweep
+            # continues. The device is NOT poisoned: no submission is outstanding, so the next frame
+            # gets its own chance to close its encoders in a resolvable order.
+            evidence = self.stall_evidence()
+            raise ProbeStall(
+                "no timestamp resolve of this frame could be issued: %d of %d slots resolvable, "
+                "%d close(s) skipped as reaching forward, still open: %s -- the readback holds "
+                "nothing to map, so the renderer opened an encoder it never finished or closed them "
+                "in an order the query ledger cannot follow"
+                % (evidence["queries_resolved"], evidence["queries_allocated"],
+                   evidence["resolve_calls_skipped"],
+                   ", ".join(evidence["open_encoders_at_stall"][:3]) or "none"))
+        box: Dict[str, Any] = {}
+
+        def read():
+            try:
+                self._readback.map_sync(wgpu.MapMode.READ)
+                try:
+                    raw = np.frombuffer(self._readback.read_mapped(), dtype=np.uint8)
+                    box["ticks"] = raw.view(np.uint64)[:QUERY_COUNT].copy()
+                finally:
+                    self._readback.unmap()
+            except BaseException as exc:  # noqa: BLE001 - reported, never lost in a thread
+                box["error"] = "%s: %s" % (type(exc).__name__, _one_line(exc))
+
+        worker = threading.Thread(target=read, name="atree-gpu-map", daemon=True)
+        worker.start()
+        worker.join(self._map_timeout)
+        if worker.is_alive():
+            reason = self.stall_reason()
+            _MAP_STALLS[id(self._device)] = (self._device, reason)
+            raise ProbeStall(reason)
+        if "error" in box:
+            raise ProbeError("the timestamp readback failed: %s" % box["error"])
+        ticks_read = box.get("ticks")
+        if ticks_read is None:
+            raise ProbeError("the timestamp readback mapped and returned nothing")
+        return ticks_read
+
     def collect(self) -> Dict[str, Any]:
         """Map the timestamps and return this frame's GPU measurements."""
         if not self._encoders:
             raise ProbeError("the renderer recorded no command encoder while armed")
         if self._ticks is None:
-            self._readback.map_sync(wgpu.MapMode.READ)
-            try:
-                raw = np.frombuffer(self._readback.read_mapped(), dtype=np.uint8)
-                self._ticks = raw.view(np.uint64)[:QUERY_COUNT].copy()
-            finally:
-                self._readback.unmap()
+            self._ticks = self._mapped_ticks()
         ticks = self._ticks
         spans: Dict[str, float] = {}
         begins: List[int] = []
@@ -634,6 +886,13 @@ class FrameProbe:
             "encoder_ms": spans,
             "submission_span_ms": (max(ends) - min(begins)) / NS_PER_MS,
             "pass_ms": passes,
+            # What the instrument could reach, recorded beside what it measured: a tail sitting
+            # behind an encoder that never closed costs those spans, and saying so in the row is
+            # what stops a missing pass reading as a cheap one.
+            "queries_allocated": int(self._next),
+            "queries_resolved": int(self._written),
+            "resolve_calls_skipped": int(self._resolve_skips),
+            "unresolved_queries": int(max(0, self._next - self._written)),
         }
 
 
@@ -644,6 +903,9 @@ class _ProbedEncoder:
         self._probe = probe
         self._real = real
         self._pair = probe._encoders[-1][1:]
+        # Which entry of ``probe._encoders`` this is -- the same key the owner ledger uses, so a
+        # pass bracketed here becomes resolvable exactly when THIS encoder has closed.
+        self._index = len(probe._encoders) - 1
 
     def _stamp(self, kwargs: Dict[str, Any], label: str) -> Dict[str, Any]:
         if kwargs.get("timestamp_writes") is not None:
@@ -651,7 +913,7 @@ class _ProbedEncoder:
             # leave it unwritten -- and an unwritten query in the resolved range is the
             # validation error :meth:`FrameProbe.close_encoder` exists to avoid.
             return kwargs
-        pair = self._probe._take_pass_pair(label)
+        pair = self._probe._take_pass_pair(label, self._index)
         if pair is None:
             return kwargs
         out = dict(kwargs)
@@ -671,7 +933,7 @@ class _ProbedEncoder:
             *args, **self._stamp(kwargs, str(kwargs.get("label") or "")))
 
     def finish(self, *args: Any, **kwargs: Any) -> Any:
-        self._probe.close_encoder(self._real, self._pair)
+        self._probe.close_encoder(self._real, self._pair, self._index)
         return self._real.finish(*args, **kwargs)
 
     def __getattr__(self, name: str) -> Any:
@@ -1624,6 +1886,11 @@ def cell_defects(record: Dict[str, Any], timing: Dict[str, Any]) -> List[str]:
     wrong picture is exactly how this project produced two false passes under the 5 ms ceiling.
     """
     defects: List[str] = []
+    # First, because every other sentence here is about numbers the cell may not quote: the frame's
+    # timestamp readback never came back, so the milliseconds below are not measurements at all.
+    stall = timing.get("map_stall")
+    if stall:
+        defects.append("the cell stalled instead of measuring: %s" % _one_line(stall))
     drawn = int(record.get("items") or 0)
     if drawn <= 0:
         defects.append("the draw set held no node, so the frame is not the scene")
@@ -1637,6 +1904,12 @@ def cell_defects(record: Dict[str, Any], timing: Dict[str, Any]) -> List[str]:
             defects.append("%s was refused: %s" % (verb, lane.get("error") or "no reply"))
         elif not (lane.get("applied") or lane.get("pending")):
             defects.append("%s was accepted but never reached a renderer" % verb)
+    if stall:
+        # Everything below interrogates the frame this cell did not finish: its picture, its
+        # encoder labels, its channel, its textures. A void record has no answers for those, only
+        # the placeholders :func:`stalled_timing` leaves behind, so printing them would report the
+        # shape of the void as if it were a finding about the render.
+        return defects
     reported = timing.get("renderer_state") or record.get("renderer_state") or {}
     declines = timing.get("renderer_declines") or {}
     if not reported.get("available"):
@@ -1691,6 +1964,14 @@ def cell_defects(record: Dict[str, Any], timing: Dict[str, Any]) -> List[str]:
         if not lane.get("accepted"):
             defects.append("material row %s was refused: %s"
                            % (row, lane.get("error") or "no reply"))
+    # The quieter half of the same failure: slots sat behind an encoder that never closed, so part
+    # of this frame is unmeasured even though the map answered in time.
+    unresolved = int(timing.get("unresolved_queries") or 0)
+    if unresolved:
+        defects.append("%d of the %d timestamp queries of this cell sat behind an encoder that "
+                       "never closed, so the ranges they bracket are unmeasured here rather than "
+                       "absent from the frame"
+                       % (unresolved, int(timing.get("queries_allocated") or 0)))
     return defects
 
 
@@ -1703,7 +1984,8 @@ def cell_certified(record: Dict[str, Any], timing: Dict[str, Any], ceiling: floa
     """
     if cell_defects(record, timing):
         return False
-    return bool(timing.get("gpu_ms_median", 1.0e9) < ceiling)
+    median = timing.get("gpu_ms_median")
+    return bool(median is not None and float(median) < ceiling)
 
 
 # -----------------------------------------------------------------------------
@@ -1752,12 +2034,83 @@ def plain_control_renderer(width: int, height: int) -> Optional[Any]:
         return None
 
 
+def stalled_timing(width: int, height: int, repeat: int, reason: str,
+                   evidence: Optional[Dict[str, Any]] = None,
+                   state: Optional[Dict[str, Any]] = None,
+                   rows: Optional[List[Dict[str, Any]]] = None,
+                   materials: Optional[Dict[str, Any]] = None,
+                   channel: Optional[str] = None) -> Dict[str, Any]:
+    """The timing record of a cell whose timestamp readback stalled.
+
+    The same keys :func:`time_frames` returns, with every millisecond lane ``None`` instead of a
+    number -- that is the point. A wedged frame has no GPU time, and a table column or a JSON lane
+    holding a plausible float from one is what this instrument has already been wrong about twice.
+    ``map_stall`` is what :func:`cell_defects` reads, so the row loses its ``ok`` in the valid
+    column, the reason is printed under the table, and the run leaves by ``EXIT_INVALID_CELLS``.
+
+    Nothing after the frames runs either: the picture grading, the wall clock loop and the control
+    renderer all wait on the same queue that just failed to answer.
+    """
+    done = list(rows or [])
+    evidence = evidence or {}
+    allocated = int(evidence.get("queries_allocated") or 0)
+    resolved = int(evidence.get("queries_resolved") or 0)
+    return {
+        "width": int(width),
+        "height": int(height),
+        "repeat": int(repeat),
+        "samples": len(done),
+        "renderer_state": state or {},
+        "renderer_declines": {},
+        "picture": {"error": "not graded: the timestamp readback of this cell stalled"},
+        "map_stall": _one_line(reason),
+        "map_wait_seconds": evidence.get("map_wait_seconds"),
+        "map_stall_evidence": evidence,
+        "gpu_ms_median": None,
+        "gpu_ms_min": None,
+        "gpu_ms_max": None,
+        "gpu_ms_p95": None,
+        "wait_ms_median": None,
+        "wait_ms_min": None,
+        "submit_host_ms_median": None,
+        "cpu_render_ms_median": None,
+        "wall_ms_per_frame": None,
+        "wall_ms_plain_device": None,
+        "gpu_load_before": None,
+        "gpu_load_after": None,
+        "pass_ms_median": {},
+        "frame_encoder_labels": [list(row.get("encoder_labels") or []) for row in done],
+        "arp_encoder_frames": sum(1 for row in done
+                                  if ARP_FRAME_ENCODER in (row.get("encoder_labels") or [])),
+        "queries_allocated": allocated,
+        "queries_resolved": resolved,
+        "resolve_calls_skipped": int(evidence.get("resolve_calls_skipped") or 0),
+        "unresolved_queries": max(0, allocated - resolved),
+        "materials_bound": (int(materials["materials_bound"]) if materials else 0),
+        "material_rows": (int(materials["rows_total"]) if materials else 0),
+        "acceptance_picture": False,
+        "channel_requested": channel,
+        "channel_drawn": None,
+        "channel_ok": True,
+        "gpu_textures": None,
+        "gpu_texture_bytes": None,
+        "texture_state": {},
+        "frames": done,
+        "pngs": [str(row["png"]) for row in done if row.get("png")],
+    }
+
+
 def time_frames(controller: Any, renderer: Any, width: int, height: int,
                 samples: int, warmup: int, png_dir: Optional[str],
                 stem: str, repeat: int = 1, control: Any = None,
                 materials: Optional[Dict[str, Any]] = None,
-                channel: Optional[str] = None) -> Dict[str, Any]:
+                channel: Optional[str] = None,
+                map_timeout: Optional[float] = None) -> Dict[str, Any]:
     """Render ``samples`` timed frames and return their GPU time statistics.
+
+    ``map_timeout`` bounds one frame's timestamp readback. A frame that needs it is not slow, it is
+    stuck, and the cell comes back through :func:`stalled_timing` instead: invalid, reason attached,
+    no milliseconds, and the sweep continues with the next size.
 
     ``materials`` is the record :func:`bind_materials` produced, carried into every timing so
     a quoted millisecond figure can always be traced to the material state that produced it.
@@ -1783,11 +2136,13 @@ def time_frames(controller: Any, renderer: Any, width: int, height: int,
     controller._push_to_renderer(renderer, items, width, height)
     state_before = renderer_voxel_state(renderer)
     load_before = gpu_load()
-    probe = FrameProbe(renderer._device)
+    probe = FrameProbe(renderer._device, map_timeout=map_timeout)
     probe.install()
     rows: List[Dict[str, Any]] = []
     last_pixels: Optional[np.ndarray] = None
     last_png: Optional[str] = None
+    stall: Optional[str] = None
+    stall_evidence: Optional[Dict[str, Any]] = None
     try:
         for index in range(samples + warmup):
             probe.begin()
@@ -1805,6 +2160,13 @@ def time_frames(controller: Any, renderer: Any, width: int, height: int,
                 continue
             row = {
                 "gpu_ms": round(frame["gpu_ms"], 6),
+                # The instrument's own account of the frame, beside the milliseconds it produced:
+                # slots allocated, slots any submission was allowed to resolve, and closes skipped
+                # for reaching forward into an encoder that was still open.
+                "allocated_slots": int(frame.get("queries_allocated") or 0),
+                "resolved_slots": int(frame.get("queries_resolved") or 0),
+                "resolve_skips": int(frame.get("resolve_calls_skipped") or 0),
+                "unresolved_slots": int(frame.get("unresolved_queries") or 0),
                 "encoder_ms": {k: round(v, 6) for k, v in frame["encoder_ms"].items()},
                 # The names, kept apart from the milliseconds, so that "this frame was an ARP frame"
                 # is a claim the JSON still makes after anyone has edited the numbers.
@@ -1824,8 +2186,18 @@ def time_frames(controller: Any, renderer: Any, width: int, height: int,
                 last_pixels = pixels
                 last_png = row["png"]
             rows.append(row)
+    except ProbeStall as exc:
+        # The readback of THIS frame never came back. Void the cell and let the sweep continue;
+        # :func:`map_stall_reason` refuses every later cell of this device at once, so one bad
+        # frame costs the run one bounded wait rather than one wait per cell.
+        stall = _one_line(exc)
+        stall_evidence = probe.stall_evidence()
     finally:
         probe.uninstall()
+    if stall:
+        return stalled_timing(width, height, repeat, stall, stall_evidence,
+                              state=state_before, rows=rows, materials=materials,
+                              channel=channel)
     # Read the renderer back before the cross-check loops touch it: the decline counters are
     # cumulative, and the wall-clock pass below runs dozens more frames that belong to no cell.
     state_after = renderer_voxel_state(renderer)
@@ -1897,6 +2269,13 @@ def time_frames(controller: Any, renderer: Any, width: int, height: int,
         "arp_encoder_frames": sum(1 for row in rows
                                   if ARP_FRAME_ENCODER in row["encoder_labels"]),
         "frames": rows,
+        # The worst frame's ledger, so the cell says what the instrument could reach without
+        # anyone having to open the frame rows. Rows never disagree here in a normal frame; when
+        # they do, the biggest gap is the one that matters.
+        "queries_allocated": max(int(r.get("allocated_slots") or 0) for r in rows),
+        "queries_resolved": max(int(r.get("resolved_slots") or 0) for r in rows),
+        "resolve_calls_skipped": max(int(r.get("resolve_skips") or 0) for r in rows),
+        "unresolved_queries": max(int(r.get("unresolved_slots") or 0) for r in rows),
     }
 
 
@@ -1996,6 +2375,19 @@ def _used_label(rec: Dict[str, Any], timing: Dict[str, Any]) -> str:
     return used
 
 
+def _ms_cell(timing: Dict[str, Any], key: str, spec: str = "%.3f") -> str:
+    """One millisecond column, or the reason there is no number to print.
+
+    A stalled cell prints ``map-stall`` where its medians would go. Printing 0.000 there would
+    hand a reader the cheapest looking number in the table for the one frame that was never
+    measured, which is exactly the mistake this column exists to make impossible.
+    """
+    value = timing.get(key)
+    if value is None:
+        return "map-stall" if timing.get("map_stall") else "unrecorded"
+    return spec % float(value)
+
+
 def _coverage_cell(timing: Dict[str, Any]) -> str:
     picture = timing.get("picture") or {}
     if picture.get("coverage") is None:
@@ -2045,7 +2437,8 @@ def format_table(records: Sequence[Dict[str, Any]], ceiling: float) -> str:
     for rec in records:
         for timing in rec["timings"]:
             defects = cell_defects(rec, timing)
-            under = bool(timing["gpu_ms_median"] < ceiling)
+            median = timing.get("gpu_ms_median")
+            under = bool(median is not None and float(median) < ceiling)
             if defects:
                 ok = "NO+invalid" if not under else "invalid"
             else:
@@ -2055,10 +2448,10 @@ def format_table(records: Sequence[Dict[str, Any]], ceiling: float) -> str:
                      str(rec.get("nodes_skipped_by_arm", 0)), str(rec["rows"]),
                      str(rec["triangles"]), str(rec["voxels"]), _size_cell(timing),
                      _tex_cell(timing),
-                     "%.3f" % timing["gpu_ms_median"], "%.3f" % timing["gpu_ms_p95"],
-                     "%.3f" % timing["gpu_ms_min"], "%.3f" % timing["gpu_ms_max"],
-                     "%.1f" % timing.get("wall_ms_per_frame", 0.0),
-                     "%.1f" % timing["cpu_render_ms_median"], _coverage_cell(timing),
+                     _ms_cell(timing, "gpu_ms_median"), _ms_cell(timing, "gpu_ms_p95"),
+                     _ms_cell(timing, "gpu_ms_min"), _ms_cell(timing, "gpu_ms_max"),
+                     _ms_cell(timing, "wall_ms_per_frame", "%.1f"),
+                     _ms_cell(timing, "cpu_render_ms_median", "%.1f"), _coverage_cell(timing),
                      _black_cell(timing),
                      _setting_cell(rec), _used_label(rec, timing),
                      "ok" if not defects else "NO(%d)" % len(defects), ok)
@@ -2214,10 +2607,11 @@ def pass_breakdown(records: Sequence[Dict[str, Any]]) -> str:
     for rec in records:
         for timing in rec["timings"]:
             parts = ", ".join("%s=%.3f" % (name, ms)
-                              for name, ms in timing["pass_ms_median"].items())
-            lines.append("  %s %s %s frame=%.3f  [%s]" % (
+                              for name, ms in (timing.get("pass_ms_median") or {}).items())
+            lines.append("  %s %s %s frame=%s  [%s]" % (
                 _cell_head(rec), rec["node_set"], _size_cell(timing),
-                timing["gpu_ms_median"], parts or "no pass timestamps recorded"))
+                _ms_cell(timing, "gpu_ms_median"),
+                parts or "no pass timestamps recorded"))
     return "\n".join(lines)
 
 
@@ -2328,6 +2722,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                              "features; its wall ms is what proves the bracket is not "
                              "the thing that costs the time")
     parser.add_argument("--ceiling", type=float, default=5.0)
+    parser.add_argument("--map-timeout", dest="map_timeout", type=float,
+                        default=MAP_WAIT_SECONDS, metavar="SECONDS",
+                        help="how long one frame's GPU timestamp readback may wait before the cell "
+                             "is reported as stalled (default %.0f s, capped at %.0f s). A frame that "
+                             "needs it is stuck, not slow: the cell prints its defect with the query "
+                             "ledger, the run continues, and the exit code is %d rather than a process "
+                             "sitting there with an idle card"
+                             % (MAP_WAIT_SECONDS, MAP_WAIT_MAX, EXIT_INVALID_CELLS))
     parser.add_argument("--material", "--materials", dest="materials", action="append",
                         default=[], metavar="INDEX=PATH",
                         help="bind one .atree material row to one sidecar .T3D; repeatable "
@@ -2563,7 +2965,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         timing = time_frames(controller, renderer, width, height,
                                              args.samples, args.warmup, png_dir, stem,
                                              repeat=max(1, int(args.repeat)), control=control,
-                                             materials=materials, channel=wanted_channel)
+                                             materials=materials, channel=wanted_channel,
+                                             map_timeout=args.map_timeout)
+                        if timing.get("map_stall"):
+                            # Loud where a silent process was before: the size that stalled, and
+                            # the ledger that says why, as soon as the cell is over.
+                            print("gpu_frame_time: %s %s STALLED: %s" % (
+                                _cell_head(record), _size_cell(timing),
+                                timing["map_stall"]), file=sys.stderr)
                         timing["pngs"] = sorted(f["png"] for f in timing["frames"]
                                                 if "png" in f)
                         for row in timing["frames"]:

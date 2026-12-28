@@ -38,7 +38,17 @@ What is asserted instead:
     ``arp=on`` cells whose every frame held ``atree-frame``, whose PNGs hashed equal to the off
     cells', and whose session flag still answered ``enabled``. The per-frame label sets ride in the
     cell JSON, so the claim can be re-checked after the run and not only during it;
-11. an arm that has no lever gets one row, not a fake sweep.
+11. an arm that has no lever gets one row, not a fake sweep;
+12. the instrument cannot be held by its own readback. ``resolve_query_set`` of a timestamp slot whose
+    write lives in a LATER submission does not lose the device and does not raise: the copy never
+    lands and ``map_sync`` -- which takes no timeout -- waits forever at zero CPU. That is what froze
+    five sweeps on the first frame after ``renderer.resize()``, where the ARP hi-Z pyramid resets
+    itself in an ``arp-hiz-clear`` encoder closed inside the still open ``atree-arp-frame``. So the
+    resolve range of a close is capped at the slots that close may legally reach, the map itself is
+    bounded by ``--map-timeout``, and a frame that needs the bound is reported through the existing
+    defect lane: ``map-stall`` in the millisecond columns, the query ledger under the table, and
+    ``EXIT_INVALID_CELLS`` at the door. Both halves are pinned without a GPU by ``QueryLedgerTest``
+    and ``MapBoundTest``, which drive the probe against a hand built device.
 
 Everything GPU-side is skipped when the tier is not ``--full`` or the device cannot be
 asked for timestamps. A device without ``timestamp-query`` is a capability the instrument
@@ -52,6 +62,8 @@ import json
 import os
 import statistics
 import sys
+import threading
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -185,6 +197,536 @@ class ProbePlumbingTest(unittest.TestCase):
         # cannot name a slot that no writer was told about.
         self.assertEqual(second[0], pair[1] + 1)
         self.assertEqual(probe._next, 4)
+
+
+class _FakeBuffer(object):
+    """A buffer stand-in, optionally one whose map never answers.
+
+    ``map_sync`` on the real buffer is the call that wedged this instrument: it takes no timeout, and
+    it waits on an event only the wgpu poll callback sets. ``gate`` reproduces that exactly -- the
+    reader thread blocks with no CPU and no error -- while still being releasable from ``tearDown``
+    so an abandoned test thread does not linger for the rest of the suite.
+    """
+
+    def __init__(self, label, size, ticks=None, block=False, gate=None, device=None):
+        self.label = label
+        self.size = size
+        self.map_state = "unmapped"
+        self.map_calls = 0
+        self._device = device
+        self._block = bool(block)
+        self._gate = gate
+        if ticks is None:
+            self.payload = bytes(size)
+        else:
+            body = b"".join(int(v).to_bytes(8, "little") for v in ticks)
+            self.payload = (body + bytes(size))[:size]
+
+    def map_sync(self, mode):
+        # The real call leaves ``map_state`` at "pending" for the whole wait, which is the only thing
+        # a bystander can see about a wedge, so the stand-in says the same.
+        self.map_calls += 1
+        self.map_state = "pending"
+        if self._device is not None:
+            self._device.map_requests += 1
+        if self._block:
+            self._gate.wait()
+        self.map_state = "mapped"
+
+    def read_mapped(self):
+        return self.payload
+
+    def unmap(self):
+        self.map_state = "unmapped"
+
+
+class _FakeEncoder(object):
+    """Records, in order, every timestamp question the probe asked, so a range can be read back."""
+
+    def __init__(self, log, label=""):
+        self.log = log
+        self.label = label
+
+    def _write_timestamp(self, query_set, index):
+        self.log.append(("write", int(index)))
+
+    def resolve_query_set(self, query_set, start, count, destination, offset):
+        self.log.append(("resolve", int(start), int(count)))
+
+    def copy_buffer_to_buffer(self, source, source_offset, destination,
+                              destination_offset, size):
+        self.log.append(("copy", int(size)))
+
+    def begin_render_pass(self, **kwargs):
+        self.log.append(("pass", str(kwargs.get("label") or "")))
+        return object()
+
+    def begin_compute_pass(self, **kwargs):
+        self.log.append(("pass", str(kwargs.get("label") or "")))
+        return object()
+
+    def finish(self):
+        self.log.append(("finish", self.label))
+        return object()
+
+
+class _FakeDevice(object):
+    """Just enough of a wgpu device to drive :class:`FrameProbe` with no GPU in the room."""
+
+    def __init__(self, tool, ticks=None, block_map=False):
+        self.tool = tool
+        self.features = set(str(name) for name in tool.TIMESTAMP_FEATURES)
+        self.log = []
+        self.buffers = {}
+        self.encoders = []
+        #: Map requests across EVERY buffer of this device: a probe owns its own readback, so a
+        #: second probe on the same device allocates a second one and a per buffer count would read 0.
+        self.map_requests = 0
+        self.gate = threading.Event()
+        self._ticks = ticks
+        self._block = bool(block_map)
+
+    def release(self):
+        """Let any reader thread still parked in a blocked map finish and retire."""
+        self.gate.set()
+
+    def create_query_set(self, **kwargs):
+        return object()
+
+    def create_buffer(self, **kwargs):
+        label = str(kwargs.get("label") or "")
+        readback = label == "atree-gpu-time-read"
+        buf = _FakeBuffer(label, int(kwargs.get("size") or 0),
+                          ticks=self._ticks if readback else None,
+                          block=readback and self._block, gate=self.gate, device=self)
+        self.buffers[label] = buf
+        return buf
+
+    def create_command_encoder(self, **kwargs):
+        encoder = _FakeEncoder(self.log, str(kwargs.get("label") or ""))
+        self.encoders.append(encoder)
+        return encoder
+
+
+class _FakeRenderer(object):
+    """A renderer whose one submission is a single bracketed encoder."""
+
+    def __init__(self, device):
+        self._device = device
+        self.last_frame_ms = 1.0
+        self.frames = 0
+
+    def render(self):
+        self.frames += 1
+        encoder = self._device.create_command_encoder(label="atree-frame")
+        encoder.finish()
+
+    def stats(self):
+        return {"voxel_backend": "hardware", "voxel_granularity": "voxel_brick"}
+
+
+class _FakeController(object):
+    """A controller that holds two nodes and needs no asset."""
+
+    def __init__(self):
+        self.pushed = []
+
+    def render_items(self):
+        return [{"node": "a"}, {"node": "b"}]
+
+    def _push_to_renderer(self, renderer, items, width, height):
+        self.pushed.append((len(list(items)), width, height))
+
+
+class QueryLedgerTest(unittest.TestCase):
+    """Which timestamp slots a submission may resolve, asserted with no GPU at all.
+
+    These are the numbers behind the wedge. ``resolve_query_set`` of a slot whose write lives in a
+    LATER submission does not lose the device and does not raise -- it makes the readback copy never
+    land, and the frame's ``map_sync`` wait forever. The only defence is to never ask for such a
+    range, and the only proof that this holds is a ledger test that can run without a card.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tool = _load_tool()
+
+    def setUp(self) -> None:
+        self.devices = []
+
+    def tearDown(self) -> None:
+        for device in self.devices:
+            device.release()
+
+    def _device(self, ticks=None, block_map=False):
+        device = _FakeDevice(self.tool, ticks=ticks, block_map=block_map)
+        self.devices.append(device)
+        return device
+
+    def test_an_interleaved_encoder_resolves_nothing_until_the_outer_one_closes(self) -> None:
+        """The resize shape: ``arp-hiz-clear`` closes inside the still open ``atree-arp-frame``.
+
+        Its own pair is slots 2,3, but slots 0,1 -- the outer encoder's bracket -- are written by the
+        submission that comes AFTER this one, so a resolve riding the inner close may name neither.
+        The correct action is to resolve nothing at all and let the outer close carry the frame.
+        """
+        tool = self.tool
+        device = self._device()
+        probe = tool.FrameProbe(device)
+        probe.begin()
+        outer = probe.create_command_encoder(label="atree-arp-frame")
+        inner = probe.create_command_encoder(label="arp-hiz-clear")
+        inner.begin_compute_pass(label="arp-hiz-reset")
+        outer.begin_render_pass(label="atree-voxel-raster")
+        self.assertEqual(probe._next, 8, "two encoders and two passes take four pairs")
+        inner.finish()
+        self.assertEqual([entry for entry in device.log if entry[0] == "resolve"], [],
+                         "a resolve on the inner submission would reach the outer encoder's slots")
+        self.assertEqual(probe._written, 0)
+        self.assertEqual(probe._resolve_skips, 1)
+        outer.finish()
+        resolves = [entry for entry in device.log if entry[0] == "resolve"]
+        self.assertEqual(resolves, [("resolve", 0, 8)],
+                         "the last close carries the whole frame, so nothing was lost by waiting")
+        self.assertEqual([entry for entry in device.log if entry[0] == "copy"], [("copy", 64)])
+        self.assertEqual(probe._written, probe._next)
+        self.assertEqual(probe._resolve_skips, 1)
+
+    def test_a_never_closed_encoder_caps_the_range_instead_of_wedging_the_run(self) -> None:
+        """An encoder created and dropped keeps its pair open forever.
+
+        That is a hole in the timings, not a licence to resolve it: the walk stops at the dead pair,
+        the spans before it still come back, and the gap is recorded so the cell cannot read as a
+        frame that simply had no more passes in it.
+        """
+        tool = self.tool
+        ticks = [0] * tool.QUERY_COUNT
+        ticks[0], ticks[1] = 1000000, 2000000
+        device = self._device(ticks=ticks)
+        probe = tool.FrameProbe(device)
+        probe.begin()
+        outer = probe.create_command_encoder(label="atree-frame")
+        outer.begin_render_pass(label="atree-voxel-raster")
+        probe.create_command_encoder(label="arp-post-taa")
+        outer.finish()
+        frame = probe.collect()
+        self.assertEqual(probe._written, 4, "only the closed encoder's own bracket is resolvable")
+        self.assertAlmostEqual(frame["gpu_ms"], 1.0, places=6)
+        self.assertEqual(sorted(frame["encoder_ms"]), ["atree-frame"])
+        self.assertEqual(frame["queries_allocated"], 6)
+        self.assertEqual(frame["queries_resolved"], 4)
+        self.assertEqual(frame["unresolved_queries"], 2)
+        self.assertEqual(frame["resolve_calls_skipped"], 0)
+
+    def test_a_frame_that_could_resolve_nothing_is_refused_before_the_map(self) -> None:
+        """With no resolvable slot the readback was never written, so a map is not even asked for.
+
+        Waiting on a buffer that no submission will ever complete is the same dead end as the wedge,
+        reached one step earlier, and it is reported as one. The device is deliberately NOT poisoned:
+        nothing is outstanding on it, so the next frame gets its own chance.
+        """
+        tool = self.tool
+        device = self._device()
+        probe = tool.FrameProbe(device, map_timeout=30.0)
+        probe.begin()
+        probe.create_command_encoder(label="arp-post-tone")
+        inner = probe.create_command_encoder(label="arp-hiz-clear")
+        inner.finish()
+        started = time.perf_counter()
+        with self.assertRaises(tool.ProbeStall) as caught:
+            probe.collect()
+        self.assertLess(time.perf_counter() - started, 1.0,
+                        "the refusal is immediate; no bounded wait is spent on a buffer nobody wrote")
+        self.assertIn("no timestamp resolve of this frame could be issued", str(caught.exception))
+        self.assertEqual(device.map_requests, 0)
+        self.assertIsNone(tool.map_stall_reason(device),
+                          "a frame that failed to close is not a dead device")
+
+    def test_a_resolve_never_names_a_slot_whose_encoder_is_still_open(self) -> None:
+        """The invariant, stated once for every close order.
+
+        Any slot inside a resolved range must belong to an encoder that had already closed, or to the
+        encoder whose submission carries the resolve. The interleaved case is checked at every close,
+        not only the first, because a frame grows as many encoders as a resize leaves behind.
+        """
+        tool = self.tool
+        device = self._device()
+        probe = tool.FrameProbe(device)
+        probe.begin()
+        first = probe.create_command_encoder(label="atree-arp-frame")
+        second = probe.create_command_encoder(label="arp-hiz-clear")
+        second.begin_compute_pass(label="arp-hiz-reset")
+        first.begin_render_pass(label="atree-voxel-raster")
+        third = probe.create_command_encoder(label="arp-post-taa")
+        third.begin_compute_pass(label="arp-post-resolve")
+        owners = dict(enumerate(probe._owner))
+        self.assertEqual(len(owners), probe._next,
+                         "every slot handed out is accounted for, and nothing else is")
+        closed = set()
+        for encoder, index in ((second, 1), (third, 2), (first, 0)):
+            before = len([entry for entry in device.log if entry[0] == "resolve"])
+            encoder.finish()
+            fresh = [entry for entry in device.log if entry[0] == "resolve"][before:]
+            closed.add(index)
+            for _, start, count in fresh:
+                for slot in range(start, start + count):
+                    holder = owners.get(slot, -1)
+                    self.assertTrue(holder == index or holder in closed,
+                                    "resolve of %d slots reached slot %d, owned by encoder %d "
+                                    "(%s), which was still open" % (count, slot, holder,
+                                                                    probe._encoders[holder][0]
+                                                                    if holder >= 0 else "unowned"))
+        self.assertEqual(probe._written, probe._next, "the last close of a frame resolves it all")
+        self.assertEqual(probe._resolve_skips, 2,
+                         "both inner encoders closed while the main one was still open, so neither "
+                         "could resolve anything of its bracket; the frame's last submission carries "
+                         "all of it, which is what makes waiting free here and fatal before")
+
+
+class MapBoundTest(unittest.TestCase):
+    """A readback that never maps costs one invalid cell, not the run: asserted with no GPU.
+
+    ``tools/gpu_frame_time.py`` used to sit inside ``map_sync`` forever on the first frame after
+    ``renderer.resize()``: zero CPU, a live context, an idle card, no device lost callback and no
+    wgpu error of any type. Whatever the next cause of that shape turns out to be, the wait below is
+    what stops it from taking a sweep with it.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tool = _load_tool()
+
+    def setUp(self) -> None:
+        self.devices = []
+        self._stalls = dict(self.tool._MAP_STALLS)
+        self.tool.clear_map_stalls()
+
+    def tearDown(self) -> None:
+        for device in self.devices:
+            device.release()
+        self.tool._MAP_STALLS.clear()
+        self.tool._MAP_STALLS.update(self._stalls)
+
+    def _device(self, ticks=None, block_map=False):
+        device = _FakeDevice(self.tool, ticks=ticks, block_map=block_map)
+        self.devices.append(device)
+        return device
+
+    def _frame(self, probe):
+        encoder = probe.create_command_encoder(label="atree-frame")
+        encoder.begin_render_pass(label="atree-voxel-raster")
+        encoder.finish()
+        return encoder
+
+    def test_a_map_that_never_answers_becomes_a_stall(self) -> None:
+        tool = self.tool
+        device = self._device(block_map=True)
+        probe = tool.FrameProbe(device, map_timeout=0.3)
+        probe.begin()
+        self._frame(probe)
+        started = time.perf_counter()
+        with self.assertRaises(tool.ProbeStall) as caught:
+            probe.collect()
+        took = time.perf_counter() - started
+        self.assertLess(took, 10.0, "the wait expired instead of the process doing so")
+        self.assertGreaterEqual(took, 0.29, "the bound is the one that was asked for")
+        reason = str(caught.exception)
+        self.assertIn("did not map within 0.3 s", reason)
+        self.assertIn("4 of 4 slots resolvable", reason,
+                      "the ledger is in the sentence, so a stall names what it held")
+        self.assertLessEqual(len(reason), 200, "one line survives the reporter's truncation")
+        evidence = probe.stall_evidence()
+        self.assertEqual(evidence["queries_allocated"], 4)
+        self.assertEqual(evidence["query_count"], tool.QUERY_COUNT)
+        self.assertEqual([row["label"] for row in evidence["encoders"]], ["atree-frame"])
+        self.assertTrue(evidence["encoders"][0]["closed"])
+        self.assertEqual(evidence["readback_map_state"], "pending")
+
+    def test_a_stalled_device_is_refused_at_once_thereafter(self) -> None:
+        """One bad frame costs the sweep one wait, not one wait per cell."""
+        tool = self.tool
+        device = self._device(block_map=True)
+        first = tool.FrameProbe(device, map_timeout=0.3)
+        first.begin()
+        self._frame(first)
+        with self.assertRaises(tool.ProbeStall):
+            first.collect()
+        second = tool.FrameProbe(device, map_timeout=30.0)
+        second.begin()
+        self._frame(second)
+        started = time.perf_counter()
+        with self.assertRaises(tool.ProbeStall) as caught:
+            second.collect()
+        self.assertLess(time.perf_counter() - started, 1.0)
+        self.assertIn("this device already stalled an earlier frame", str(caught.exception))
+        self.assertEqual(device.map_requests, 1,
+                         "the second cell never asks the card for a map it knows will not answer")
+        tool.clear_map_stalls()
+        self.assertIsNone(tool.map_stall_reason(device))
+
+    def test_the_bound_cannot_be_switched_off(self) -> None:
+        tool = self.tool
+        self.assertEqual(tool.clamp_map_wait(None), tool.MAP_WAIT_SECONDS)
+        self.assertEqual(tool.clamp_map_wait(0), tool.MAP_WAIT_SECONDS)
+        self.assertEqual(tool.clamp_map_wait(-5), tool.MAP_WAIT_SECONDS)
+        self.assertEqual(tool.clamp_map_wait("not a number"), tool.MAP_WAIT_SECONDS)
+        self.assertEqual(tool.clamp_map_wait(10 ** 6), tool.MAP_WAIT_MAX)
+        self.assertEqual(tool.clamp_map_wait(7.5), 7.5)
+        device = self._device(block_map=True)
+        for request in (None, 0, -1, "nonsense"):
+            probe = tool.FrameProbe(device, map_timeout=request)
+            self.assertEqual(probe._map_timeout, tool.MAP_WAIT_SECONDS)
+        self.assertLessEqual(tool.MAP_WAIT_MAX, 120.0)
+
+    def test_time_frames_returns_a_void_cell_instead_of_waiting(self) -> None:
+        """The whole cell, end to end, on a hand built device: no milliseconds and no hang."""
+        tool = self.tool
+        device = self._device(block_map=True)
+        renderer = _FakeRenderer(device)
+        controller = _FakeController()
+        saved = (tool.gpu_load, tool.renderer_voxel_state)
+        tool.gpu_load = lambda: {}
+        tool.renderer_voxel_state = lambda ignored: {
+            "available": True, "voxel_backend": "hardware", "voxel_granularity": "voxel_brick"}
+        try:
+            started = time.perf_counter()
+            timing = tool.time_frames(controller, renderer, 640, 360, 2, 0, None, "cell",
+                                      map_timeout=0.3)
+            first = time.perf_counter() - started
+            frames_after_stall = renderer.frames
+            second_started = time.perf_counter()
+            again = tool.time_frames(controller, renderer, 1280, 720, 2, 0, None, "cell",
+                                     map_timeout=30.0)
+            second = time.perf_counter() - second_started
+        finally:
+            tool.gpu_load, tool.renderer_voxel_state = saved
+        self.assertTrue(timing["map_stall"])
+        self.assertIn("did not map within 0.3 s", timing["map_stall"])
+        self.assertLess(first, 10.0)
+        self.assertLess(second, 1.0, "the next cell of the stalled device does not wait again")
+        self.assertIn("already stalled", again["map_stall"])
+        for key in ("gpu_ms_median", "gpu_ms_min", "gpu_ms_max", "gpu_ms_p95",
+                    "cpu_render_ms_median", "wall_ms_per_frame", "wait_ms_median",
+                    "wall_ms_plain_device"):
+            self.assertIsNone(timing[key], "%s may not be quoted from a wedged frame" % key)
+        self.assertEqual(timing["samples"], 0)
+        self.assertEqual(timing["frames"], [])
+        self.assertEqual(timing["picture"]["error"],
+                         "not graded: the timestamp readback of this cell stalled")
+        self.assertEqual(timing["map_stall_evidence"]["queries_allocated"], 2)
+        self.assertLessEqual(len(timing["map_stall"]), 200)
+        defects = tool.cell_defects({"arm": "voxel0", "arp": "none", "items": 2, "settings": {}},
+                                    timing)
+        self.assertEqual(len(defects), 1, defects)
+        self.assertTrue(defects[0].startswith("the cell stalled instead of measuring"), defects[0])
+        self.assertEqual(frames_after_stall, 1,
+                         "the stalled cell rendered one frame and was cut off at its readback")
+        self.assertEqual(renderer.frames, 2, "the refused cell still renders exactly one")
+
+    def _stalled_cell(self):
+        """One stalled timing plus the record its row names, as the reporting layer sees them."""
+        tool = self.tool
+        timing = tool.stalled_timing(
+            1280, 720, 1,
+            "timestamp readback did not map within 20.0 s: 6 of 44 slots resolvable, "
+            "1 close(s) skipped as reaching forward, still open: atree-arp-frame, map state pending; "
+            "no ms figure of this cell may be quoted",
+            evidence={"map_wait_seconds": 20.0, "queries_allocated": 44, "queries_resolved": 6,
+                      "query_count": tool.QUERY_COUNT, "resolve_calls_skipped": 1,
+                      "encoders": [{"label": "atree-arp-frame", "pair": [0, 1], "closed": False},
+                                   {"label": "arp-hiz-clear", "pair": [2, 3], "closed": True}],
+                      "open_encoders_at_stall": ["atree-arp-frame"], "passes_recorded": 18,
+                      "readback_map_state": "pending"},
+            state={"available": True, "voxel_backend": "hardware",
+                   "voxel_granularity": "voxel_brick"},
+            materials={"materials_bound": 2, "rows_total": 2}, channel="base_color")
+        record = {"arm": "voxel0", "arp": "on", "backend": "hardware",
+                  "granularity": "voxel_brick", "node_set": "leaves", "nodes_named": 146,
+                  "nodes_arm_can_draw": 146, "nodes_skipped_by_arm": 0, "items": 146, "rows": 3,
+                  "triangles": 0, "voxels": 2336559, "materials": {},
+                  "settings": {"voxel_backend": _lane("hardware"),
+                               "voxel_granularity": _lane("voxel_brick"),
+                               "arp_enable": _lane("on"), "channel": _lane("base_color")},
+                  "timings": [timing]}
+        return record, timing
+
+    def test_a_stalled_cell_is_a_defect_and_not_a_measurement(self) -> None:
+        tool = self.tool
+        record, timing = self._stalled_cell()
+        defects = tool.cell_defects(record, timing)
+        self.assertTrue(defects, "a stall must reach the invalid column")
+        self.assertTrue(defects[0].startswith("the cell stalled instead of measuring:"), defects[0])
+        self.assertIn("did not map within 20.0 s", defects[0])
+        self.assertIn("6 of 44", defects[0], "the refusal names the ledger it found")
+        self.assertFalse(tool.cell_certified(record, timing, 5.0))
+        code, breach, invalid = tool.run_verdict([(record, timing, defects)], 5.0)
+        self.assertEqual(code, tool.EXIT_INVALID_CELLS)
+        self.assertEqual(breach, [], "a cell that never measured cannot breach a ceiling")
+        self.assertIn("stalled", invalid[0])
+
+    def test_a_stall_voids_the_frame_lanes_rather_than_inventing_defects_about_them(self) -> None:
+        """The picture, encoder labels and channel of a cell that never finished are placeholders.
+
+        Reporting them as defects would blame the render for the shape of the void record.
+        """
+        tool = self.tool
+        record, timing = self._stalled_cell()
+        record["items"] = 0
+        record["settings"]["channel"] = _lane("normal", accepted=False)
+        defects = tool.cell_defects(record, timing)
+        self.assertEqual(len(defects), 3, defects)
+        self.assertTrue(defects[0].startswith("the cell stalled instead of measuring"))
+        self.assertIn("the draw set held no node", defects[1])
+        self.assertIn("channel was refused", defects[2])
+
+    def test_the_table_prints_the_stall_where_the_milliseconds_would_be(self) -> None:
+        tool = self.tool
+        record, timing = self._stalled_cell()
+        table = tool.format_table([record], 5.0)
+        body = [line for line in table.splitlines() if line.strip().startswith("voxel0")]
+        self.assertEqual(len(body), 1, table)
+        self.assertIn("NO+invalid", body[0],
+                      "an unquotable cell can never read as under the ceiling")
+        self.assertIn("NO(1)", body[0])
+        self.assertEqual(body[0].count("map-stall"), 6,
+                         "gpu ms, p95, min, max, wall ms and cpu ms all name the stall: %s" % body[0])
+        self.assertNotRegex(body[0], r"\b\d+\.\d{3}\b", body[0])
+        for key in ("gpu_ms_median", "gpu_ms_p95", "gpu_ms_min", "gpu_ms_max",
+                    "wall_ms_per_frame", "cpu_render_ms_median"):
+            self.assertEqual(tool._ms_cell(timing, key), "map-stall", key)
+        self.assertEqual(tool._ms_cell(timing, "gpu_ms_median", "%.1f"), "map-stall")
+        clean = _clean_timing(tool, "hardware", "voxel_brick")
+        self.assertEqual(tool._ms_cell(clean, "gpu_ms_median"), "1.500")
+        self.assertEqual(tool._ms_cell(clean, "wall_ms_per_frame", "%.1f"), "2.0")
+        self.assertEqual(tool._ms_cell({}, "gpu_ms_median"), "unrecorded")
+        self.assertEqual(tool._coverage_cell(timing), "?")
+        breakdown = tool.pass_breakdown([record])
+        self.assertIn("frame=map-stall", breakdown)
+        self.assertIn("no pass timestamps recorded", breakdown)
+        self.assertIn("stalled", tool.defect_lines([record]))
+
+    def test_an_unmeasured_tail_is_a_defect_of_its_own(self) -> None:
+        """Slots behind an encoder that never closed leave the map on time and still void the cell."""
+        tool = self.tool
+        record, timing = self._stalled_cell()
+        timing.pop("map_stall")
+        timing.update({"gpu_ms_median": 4.0, "gpu_ms_min": 3.9, "gpu_ms_max": 4.1,
+                       "gpu_ms_p95": 4.05, "cpu_render_ms_median": 2.0,
+                       "wall_ms_per_frame": 4.5, "wall_ms_plain_device": 4.4,
+                       "unresolved_queries": 2, "queries_allocated": 6, "queries_resolved": 4,
+                       "picture": {"coverage": 0.2, "black_fraction": 0.0,
+                                   "all_one_colour": False, "png": "frame.png"},
+                       "renderer_declines": {"voxel_fallbacks": 0},
+                       "channel_drawn": {"drawn_as": "base_color"},
+                       "frame_encoder_labels": [["atree-arp-frame"]],
+                       "arp_encoder_frames": 1})
+        defects = tool.cell_defects(record, timing)
+        self.assertEqual(len(defects), 1, defects)
+        self.assertIn("sat behind an encoder that never closed", defects[0])
+        self.assertIn("2 of the 6", defects[0])
+        self.assertTrue(tool.cell_certified(record, timing, 5.0) is False)
+        timing["unresolved_queries"] = 0
+        self.assertEqual(tool.cell_defects(record, timing), [])
 
 
 # -----------------------------------------------------------------------------
