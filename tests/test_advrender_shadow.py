@@ -2399,6 +2399,7 @@ class HizPyramidTest(_DeviceCase):
         for key in ("width", "height", "hiz_mips", "hiz_builds", "hiz_rebuilds", "hiz_skipped",
                     "hiz_cleared_levels", "hiz_probes", "hiz_released", "hiz_textures",
                     "hiz_scratch_rows", "hiz_passes", "hiz_dispatches", "hiz_cpu_only",
+                    "hiz_adopted", "hiz_handoffs", "hiz_refusals", "hiz_readable",
                     "hiz_ensure_ms", "hiz_encode_ms", "hiz_clear_ms", "hiz_probe_ms"):
             self.assertIn(key, stats)
         self.assertTrue(stats["hiz_cpu_only"], "the timings claim to be GPU timestamps")
@@ -2407,6 +2408,570 @@ class HizPyramidTest(_DeviceCase):
             self.assertTrue(all(0x20 <= ord(char) <= 0x7E for char in note), repr(note))
         self.assertLessEqual(len(self.stage.notes()), 32)
 
+
+# ---------------------------------------------------------------------------
+# The handoff accounting, moved with no adapter in sight
+# ---------------------------------------------------------------------------
+
+_HIZ_STORAGE = int(wgpu.TextureUsage.STORAGE_BINDING)
+_HIZ_SAMPLED = int(wgpu.TextureUsage.TEXTURE_BINDING)
+_HIZ_COPY = int(wgpu.TextureUsage.COPY_SRC)
+#: What ``context._USAGE_HIZ`` asks the pool for, so an attachment built with these bits is the
+#: well behaved dev6 case. Every narrower combination below is a foreign chain, which is what
+#: SPEC section 6.1 permits and what :meth:`HizStage._adopt` has to survive either way.
+_HIZ_POOL_USAGE = _HIZ_STORAGE | _HIZ_SAMPLED | _HIZ_COPY
+
+#: Two of the three sentences the handoff writes, pinned as literals because they are outward
+#: copy: CONTRACT section 10.101 makes the sentence the reason the switch is worth having, so a
+#: reword that drops what the frame read is a regression and not a cleanup.
+REFUSE_USAGE_NOTE = "targets.hiz lacks the storage or sampling usage; the stage keeps its own"
+REFUSE_COPY_NOTE = "adopted targets.hiz has no COPY_SRC; readback is unavailable"
+#: The fragment the general refusal sentence is identified by; it carries the extent and the
+#: level count inside it, so it is matched rather than equalled.
+REFUSE_GENERAL_MARK = "could not take targets.hiz"
+
+
+class _FakeView(object):
+    """A view of a fake texture; ``_texture`` mirrors the field wgpu-py exposes on a view."""
+
+    def __init__(self, texture, kwargs):
+        self._texture = texture
+        self.label = str(kwargs.get("label", ""))
+
+
+class _FakeTexture(object):
+    """A texture as far as the handoff decision is concerned: four fields and two methods.
+
+    :meth:`HizStage._adopt` reads ``size``, ``mip_level_count``, ``format`` and ``usage`` and
+    then calls ``create_view``, so this is the whole interface the three counters are a function
+    of. The stage's own allocations come from the same class, which is what makes an ``is``
+    comparison between a pool chain and a stage chain mean here what it means on a device.
+    """
+
+    def __init__(self, size, mip_level_count, usage, fmt):
+        self.size = tuple(int(v) for v in size)
+        self.mip_level_count = int(mip_level_count)
+        self.usage = int(usage)
+        self.format = str(fmt)
+        self.label = ""
+        self.views = []
+        self.destroys = 0
+
+    def create_view(self, **kwargs):
+        view = _FakeView(self, kwargs)
+        self.views.append(view)
+        return view
+
+    def destroy(self):
+        self.destroys += 1
+
+
+class _FakeBuffer(object):
+    """A buffer that describes the pyramid to a device that is not there."""
+
+    def __init__(self, label, size):
+        self.label = str(label)
+        self.size = int(size)
+        self.destroys = 0
+
+    def destroy(self):
+        self.destroys += 1
+
+
+class _FakeQueue(object):
+    """``write_buffer`` is all the allocation path asks, and the payload is not the subject."""
+
+    def __init__(self):
+        self.writes = 0
+
+    def write_buffer(self, buffer, offset, data):
+        self.writes += 1
+
+    def submit(self, *args, **kwargs):
+        raise AssertionError("the handoff decision submitted work it has no encoder for")
+
+
+class _LedgerDevice(object):
+    """A device that hands out records, so a counter can be moved without an adapter.
+
+    The handoff is a decision about objects -- extent, format, usage bits -- and every branch of
+    it is reachable before a single pipeline exists, so the accounting class below never asks for
+    one. Anything that would compile, bind, submit or march is raised on rather than absorbed:
+    ``encode`` is the GPU half and it is not what is under test here. This draws the same line
+    :class:`ShadowBlurReuseTest` draws with ``_NoResourceDevice``.
+    """
+
+    def __init__(self):
+        self.queue = _FakeQueue()
+        self.limits = {"min-uniform-buffer-offset-alignment": 64}
+        self.textures = []
+        self.buffers = []
+
+    def create_texture(self, **kwargs):
+        texture = _FakeTexture(
+            kwargs["size"],
+            kwargs.get("mip_level_count", 1),
+            kwargs["usage"],
+            kwargs.get("format", hiz_mod.CHAIN_FORMAT),
+        )
+        texture.label = str(kwargs.get("label", ""))
+        self.textures.append(texture)
+        return texture
+
+    def create_buffer(self, **kwargs):
+        buffer = _FakeBuffer(kwargs.get("label", ""), kwargs.get("size", 0))
+        self.buffers.append(buffer)
+        return buffer
+
+    def _refused(self, kind):
+        raise AssertionError("the handoff decision asked the device to %s" % kind)
+
+    def create_shader_module(self, *args, **kwargs):
+        self._refused("compile a shader")
+
+    def create_compute_pipeline(self, *args, **kwargs):
+        self._refused("build a compute pipeline")
+
+    def create_bind_group_layout(self, *args, **kwargs):
+        self._refused("build a bind group layout")
+
+    def create_bind_group(self, *args, **kwargs):
+        self._refused("build a bind group")
+
+    def create_command_encoder(self, *args, **kwargs):
+        self._refused("open an encoder")
+
+
+class HizHandoffAccountingTest(unittest.TestCase):
+    """``hiz_adopted``, ``hiz_handoffs`` and ``hiz_refusals``, moved by the decision itself.
+
+    The three keys are published by :meth:`HizStage.stats` (``hiz.py:743-745``) and are the only
+    outward sign of whether the chain a march samples is the chain this pass built. Nothing in
+    ``tests/`` read any of them, which left the distinction the design rests on -- adopted the
+    caller's pyramid, or refused it and kept its own -- one refactor away from being a sentence
+    nobody checks, on counters that are outward-facing enough that a silent change to them is an
+    unsigned copy change.
+
+    The decision is object inspection, so these cases run against :class:`_LedgerDevice` with no
+    adapter; what only a device can answer is in :class:`HizHandoffRenderTest`. The accounting
+    pinned below is the shipped one, deliberately: :meth:`HizStage._handoff` returns early when
+    the attachment already IS the min chain (``hiz.py:943-944``) and deduplicates a refusal on
+    ``(extent, levels, attachment identity)`` (``hiz.py:946-949``), so both counters count
+    *attachments* rather than frames. A per-frame counter would make ``hiz_refusals`` climb in
+    precisely the still scene the note exists to describe.
+
+    Every pool below is held in a local for the length of its case: the refusal key carries
+    ``id(texture)``, and CPython reuses the address of a freed same-size object, so a pool allowed
+    to die between two refusals could be mistaken for the one already recorded.
+    """
+
+    #: 64x64 gives the seven level chain every other pyramid case in this file uses.
+    EDGE = 64
+
+    def setUp(self):
+        self.device = _LedgerDevice()
+        self.stage = hiz_mod.HizStage(self.device, adapter=None)
+        self.addCleanup(self.stage.dispose)
+        self.levels = hiz_mod.mip_chain_size(self.EDGE, self.EDGE)
+        self.assertEqual(self.levels, 7)
+
+    def _pool(self, usage=_HIZ_POOL_USAGE, fmt=None, width=None, height=None, mips=None):
+        """A dev6-shaped attachment, wrong in whichever way the case is about."""
+        return _FakeTexture(
+            (self.EDGE if width is None else width,
+             self.EDGE if height is None else height, 1),
+            self.levels if mips is None else mips,
+            usage,
+            hiz_mod.CHAIN_FORMAT if fmt is None else fmt,
+        )
+
+    def _targets(self, pool=None):
+        """Frame targets at the stage's extent, holding ``targets.hiz`` only when given one.
+
+        ``_Targets`` has no ``hiz`` field, so leaving the argument out is a third answer -- no
+        attachment at all -- which is neither a handoff nor a refusal.
+        """
+        targets = _Targets(self.EDGE, self.EDGE)
+        if pool is not None:
+            targets.hiz = pool
+        return targets
+
+    def _frame(self, targets, frame=0):
+        """One :meth:`HizStage.ensure`, which is where a live frame decides the handoff."""
+        ctx = _FrameContext({"gtao.enable": True}, None, targets)
+        ctx.frame_index = int(frame)
+        self.stage.ensure(ctx)
+        return ctx
+
+    def _counters(self, stats=None):
+        stats = self.stage.stats() if stats is None else stats
+        return (stats["hiz_adopted"], stats["hiz_handoffs"], stats["hiz_refusals"])
+
+    def _own_chain(self):
+        """The stage's own min chain, from a first frame that had no pool to be offered."""
+        self._frame(self._targets())
+        own = self.stage.views()["hiz"]
+        self.assertIsNotNone(own, "the stage allocated no chain of its own")
+        return own
+
+    def test_01_the_three_counters_are_published_and_typed(self):
+        stats = self.stage.stats()
+        for key in ("hiz_adopted", "hiz_handoffs", "hiz_refusals"):
+            self.assertIn(key, stats, "stats() no longer publishes %s" % key)
+        self.assertIs(type(stats["hiz_adopted"]), bool, "hiz_adopted stopped being a bool")
+        self.assertIs(type(stats["hiz_handoffs"]), int, "hiz_handoffs stopped being a count")
+        self.assertIs(type(stats["hiz_refusals"]), int, "hiz_refusals stopped being a count")
+        self.assertEqual(self._counters(stats), (False, 0, 0),
+                         "a stage that has never seen a frame already counts something")
+        # The types hold on the other side of the work too, from one stage that has both handed
+        # a chain over and refused one.
+        good = self._pool()
+        bad = self._pool(fmt=str(wgpu.TextureFormat.r16float))
+        self._frame(self._targets(good))
+        self._frame(self._targets(bad))
+        stats = self.stage.stats()
+        self.assertIs(type(stats["hiz_adopted"]), bool)
+        self.assertIs(type(stats["hiz_handoffs"]), int)
+        self.assertIs(type(stats["hiz_refusals"]), int)
+        self.assertEqual(self._counters(stats), (True, 1, 1))
+
+    def test_02_a_matching_attachment_is_a_handoff_and_costs_no_refusal(self):
+        own = self._own_chain()
+        pool = self._pool()
+        self._frame(self._targets(pool))
+        stats = self.stage.stats()
+        self.assertEqual(self._counters(stats), (True, 1, 0),
+                         "a handoff that was taken moved the wrong counters: %r" % (stats,))
+        self.assertIs(self.stage.views()["hiz"], pool,
+                      "the chain published is not the attachment that was offered")
+        self.assertIs(self.stage.views()["hiz_view"]._texture, pool)
+        self.assertEqual(len(self.stage.views()["hiz_min_level_views"]), self.levels)
+        self.assertTrue(all(v._texture is pool for v in self.stage.views()["hiz_min_level_views"]),
+                        "a per level view names a chain other than the adopted one")
+        self.assertEqual(pool.destroys, 0, "adopting an attachment destroyed it")
+        self.assertEqual(own.destroys, 1, "the chain dev6 replaced was left bound and unmade")
+        # A successful handoff says nothing: the sentence is the price of the refusal, and a
+        # panel that reports a working path as a degrade is a defect of its own.
+        self.assertEqual(self.stage.notes(), [],
+                         "a taken handoff reported itself as a degrade: %s" % self.stage.notes())
+
+    def test_03_a_handoff_survives_the_frames_that_follow_it(self):
+        pool = self._pool()
+        self._frame(self._targets(pool), frame=0)
+        self.assertEqual(self._counters(), (True, 1, 0))
+        # Four still frames over one attachment: ``hiz_adopted`` is a state and must not drift,
+        # and the handoff belongs to the attachment rather than to the frame.
+        for frame in (1, 2, 3, 4):
+            self._frame(self._targets(pool), frame=frame)
+        stats = self.stage.stats()
+        self.assertEqual(self._counters(stats), (True, 1, 0),
+                         "one attachment was counted as %d handoffs" % stats["hiz_handoffs"])
+        self.assertIs(self.stage.views()["hiz"], pool)
+        # A second attachment is a second handoff, which is the half that keeps the number from
+        # being a mere "did it ever work" flag.
+        second = self._pool()
+        self._frame(self._targets(second), frame=5)
+        self.assertEqual(self._counters(), (True, 2, 0))
+        self.assertIs(self.stage.views()["hiz"], second)
+
+    def test_04_no_attachment_moves_neither_counter(self):
+        self._frame(self._targets())
+        stats = self.stage.stats()
+        self.assertEqual(self._counters(stats), (False, 0, 0),
+                         "a frame with no pool was scored as a handoff or a refusal: %r" % (stats,))
+        self.assertEqual(stats["hiz_mips"], self.levels)
+        self.assertIsNotNone(self.stage.views()["hiz"])
+        # Nor does an absent pool undo an adoption: ``_handoff`` returns before it reaches
+        # ``_adopt``, so the state keeps naming the chain that is still bound.
+        pool = self._pool()
+        self._frame(self._targets(pool))
+        self.assertEqual(self._counters(), (True, 1, 0))
+        self._frame(self._targets(), frame=1)
+        self.assertEqual(self._counters(), (True, 1, 0))
+        self.assertIs(self.stage.views()["hiz"], pool)
+
+    def test_05_a_chain_that_does_not_match_is_refused_once_per_attachment(self):
+        own = self._own_chain()
+        cases = (
+            ("format", self._pool(fmt=str(wgpu.TextureFormat.r16float))),
+            ("width", self._pool(width=self.EDGE * 2)),
+            ("height", self._pool(height=self.EDGE // 2)),
+            ("mip count", self._pool(mips=self.levels - 1)),
+        )
+        for why, pool in cases:
+            before = self.stage.stats()
+            self._frame(self._targets(pool))
+            stats = self.stage.stats()
+            self.assertEqual(stats["hiz_refusals"], before["hiz_refusals"] + 1,
+                             "a pool with the wrong %s was not refused" % why)
+            self.assertEqual(stats["hiz_handoffs"], before["hiz_handoffs"],
+                             "a pool with the wrong %s was adopted anyway" % why)
+            self.assertFalse(stats["hiz_adopted"])
+            self.assertIs(self.stage.views()["hiz"], own,
+                          "the stage gave up its own chain over a %s mismatch" % why)
+        # Each refusal is recorded, and the sentence names the extent and the level count it
+        # asked for -- that is what tells a resize race from a pool sized against another formula.
+        lines = [note for note in self.stage.notes() if REFUSE_GENERAL_MARK in note]
+        self.assertEqual(len(lines), len(cases), "a refusal went unrecorded: %s" % lines)
+        self.assertIn("%dx%d" % (self.EDGE, self.EDGE), lines[-1])
+        self.assertIn("%d mips" % self.levels, lines[-1])
+        self.assertIn("gtao.enable", lines[-1])
+        self.assertIn("contact.enable", lines[-1])
+        # A different attachment carrying the same old defect is a different question, because
+        # the deduplication key is the identity of the pool rather than its shape (``hiz.py:946``).
+        again = self._pool(fmt=str(wgpu.TextureFormat.r16float))
+        self._frame(self._targets(again), frame=1)
+        after = self.stage.stats()
+        self.assertEqual(after["hiz_refusals"], len(cases) + 1,
+                         "a fresh attachment with a known defect went uncounted: %r" % (after,))
+        # The same attachment twice more is the same unanswered question: neither the counter nor
+        # the panel moves. That is what stops ``hiz_refusals`` climbing through a scene that is
+        # not changing, which is the case the note exists to describe rather than to report on.
+        noted = len(self.stage.notes())
+        self._frame(self._targets(again), frame=2)
+        self._frame(self._targets(again), frame=3)
+        stats = self.stage.stats()
+        self.assertEqual(stats["hiz_refusals"], after["hiz_refusals"],
+                         "a still refusal counted once per frame")
+        self.assertEqual(stats["hiz_handoffs"], 0, "a refused pool was eventually adopted")
+        self.assertEqual(len(self.stage.notes()), noted, "a still refusal wrote a note per frame")
+        self.assertEqual(len([n for n in self.stage.notes() if REFUSE_GENERAL_MARK in n]),
+                         len(cases) + 1, "the repeated refusal wrote a note anyway")
+
+    def test_06_a_missing_usage_bit_names_the_bit_it_missed(self):
+        # SAMPLED without STORAGE is the shape SPEC 5.1 does not describe and a pool built for
+        # another purpose arrives with. The stage has to say the attachment was unusable rather
+        # than fall back quietly, and it has to say it in the panel's own vocabulary.
+        own = self._own_chain()
+        pool = self._pool(usage=_HIZ_SAMPLED)
+        noted = len(self.stage.notes())
+        self._frame(self._targets(pool))
+        stats = self.stage.stats()
+        self.assertEqual(self._counters(stats), (False, 0, 1),
+                         "a storage-less attachment was not refused by counter: %r" % (stats,))
+        self.assertTrue(stats["hiz_readable"], "the stage-owned chain lost its own COPY_SRC")
+        self.assertIs(self.stage.views()["hiz"], own)
+        fresh = self.stage.notes()[noted:]
+        self.assertEqual(len(fresh), 2, "the usage refusal wrote %d notes: %s" % (len(fresh), fresh))
+        self.assertIn(REFUSE_USAGE_NOTE, fresh)
+        general = [note for note in fresh if REFUSE_GENERAL_MARK in note]
+        self.assertEqual(len(general), 1, "the refusal lost its consequence: %s" % fresh)
+        self.assertIn("%dx%d" % (self.EDGE, self.EDGE), general[0])
+        self.assertNotIn(REFUSE_COPY_NOTE, fresh, "a chain that was never adopted claimed to be")
+
+    def test_07_an_uncopyable_attachment_is_adopted_and_says_so_without_a_refusal(self):
+        """The COPY_SRC branch is a degrade note on a success, not a refusal: the chain IS taken.
+
+        ``_adopt`` returns ``True`` after writing this note (``hiz.py:914-919``), so
+        ``hiz_handoffs`` moves and ``hiz_refusals`` does not, while ``hiz_readable`` goes False
+        and :meth:`HizStage.readback` refuses with its own sentence instead of a raw wgpu usage
+        error. Conflating the branch with the refusal paths would report a working handoff as a
+        broken one and hide the only case where a test can no longer read the pyramid back.
+        """
+        own = self._own_chain()
+        pool = self._pool(usage=_HIZ_STORAGE | _HIZ_SAMPLED)
+        self._frame(self._targets(pool))
+        stats = self.stage.stats()
+        self.assertEqual(self._counters(stats), (True, 1, 0),
+                         "an uncopyable adoption was scored as a refusal: %r" % (stats,))
+        self.assertFalse(stats["hiz_readable"], "readback claims it can copy an uncopyable chain")
+        self.assertIs(self.stage.views()["hiz"], pool)
+        self.assertEqual(own.destroys, 1)
+        self.assertIn(REFUSE_COPY_NOTE, self.stage.notes())
+        self.assertEqual([n for n in self.stage.notes() if REFUSE_GENERAL_MARK in n], [],
+                         "an adoption wrote a refusal sentence too")
+        with self.assertRaises(hiz_mod.HizStageError) as caught:
+            self.stage.readback(0)
+        self.assertIn("COPY_SRC", str(caught.exception))
+
+    def test_08_a_refusal_leaves_the_stage_able_to_finish_the_job(self):
+        """Refusal is a detour: the chain, the block and the cache all stay usable."""
+        own = self._own_chain()
+        pool = self._pool(usage=_HIZ_SAMPLED)
+        self._frame(self._targets(pool))
+        stats = self.stage.stats()
+        views = self.stage.views()
+        self.assertEqual((stats["width"], stats["height"], stats["hiz_mips"]),
+                         (self.EDGE, self.EDGE, self.levels))
+        self.assertEqual(len(views["hiz_min_level_views"]), self.levels)
+        self.assertEqual(len(views["hiz_max_level_views"]), self.levels)
+        self.assertIsNotNone(views["hiz_max"], "the max half went with the refused min")
+        self.assertIsNot(views["hiz"], pool, "a refused attachment became the bound chain")
+        self.assertIs(views["hiz_view"]._texture, own)
+        self.assertEqual(stats["hiz_released"], 0, "the refusal destroyed the chain it kept")
+        self.assertEqual([tex for tex in self.device.textures if tex.destroys], [],
+                         "a refusal destroyed a texture it was still publishing")
+        block = self.stage.hiz_block()
+        self.assertEqual([float(block[0]), float(block[2])],
+                         [float(self.EDGE), float(self.levels)],
+                         "the block describes something other than the chain that is bound")
+        # And the next frame with a usable attachment is taken: the refusal did not poison the
+        # stage, and ``hiz_handoffs`` is not gated behind the ``hiz_refusals`` already recorded.
+        good = self._pool()
+        self._frame(self._targets(good), frame=1)
+        after = self.stage.stats()
+        self.assertEqual(self._counters(after), (True, 1, 1))
+        self.assertIs(self.stage.views()["hiz"], good)
+        # ``_adopt`` releases the whole owned set before taking the pool, so min, max and probe
+        # all go; nothing of dev6's does.
+        self.assertEqual(after["hiz_released"], stats["hiz_released"] + 3)
+        self.assertEqual(pool.destroys, 0, "the refused attachment was destroyed after all")
+
+    def test_09_adopted_is_a_state_the_rebuild_clears_without_untouching_the_counts(self):
+        pool = self._pool()
+        self._frame(self._targets(pool))
+        self.assertEqual(self._counters(), (True, 1, 0))
+        # ``_allocate`` to a new extent releases the chains, and ``_release`` must unadopt dev6's
+        # texture rather than destroy it (``hiz.py:1085-1090``). ``hiz_adopted`` goes back with
+        # the state; the counters, being counters, do not move at all.
+        self.stage._allocate(self.EDGE * 2, self.EDGE * 2)
+        stats = self.stage.stats()
+        self.assertEqual(self._counters(stats), (False, 1, 0))
+        self.assertEqual(pool.destroys, 0, "the stage destroyed an attachment it did not make")
+        self.assertGreater(stats["hiz_released"], 0, "its own chains leaked across the resize")
+        self.assertTrue(stats["hiz_readable"],
+                        "the stage-owned chain that replaced the adopted one is not readable")
+        self.assertEqual(self.stage.views()["hiz"].size[:2], (self.EDGE * 2, self.EDGE * 2))
+        self.assertEqual(len(self.stage.views()["hiz_min_level_views"]),
+                         hiz_mod.mip_chain_size(self.EDGE * 2, self.EDGE * 2))
+
+    def test_10_hiz_adopted_is_normalised_to_a_bool(self):
+        # ``hiz.py:743`` publishes ``bool(self._adopted_min)`` rather than the flag. Today the
+        # flag only ever holds True or False, so this pins the outward contract instead of a
+        # reachable product value: whatever ``_adopted_min`` turns into -- the adopted attachment,
+        # a level count -- the key a panel reads stays a bool and keeps meaning "is it bound".
+        for held, wants in ((0, False), (1, True), (self._pool(), True), (None, False)):
+            self.stage._adopted_min = held
+            stats = self.stage.stats()
+            self.assertIs(type(stats["hiz_adopted"]), bool,
+                          "hiz_adopted published the raw flag %r" % (held,))
+            self.assertIs(stats["hiz_adopted"], wants)
+        self.stage._adopted_min = False
+
+
+# ---------------------------------------------------------------------------
+# The handoff with a device under it: a taken chain and a refused one both render
+# ---------------------------------------------------------------------------
+
+
+class HizHandoffRenderTest(_DeviceCase):
+    """That the counters describe a pyramid a march can read, in both directions.
+
+    :class:`HizHandoffAccountingTest` moves the counters with no adapter because the decision is
+    arithmetic over fields. What no stand-in can establish is the consequence: that the chain
+    ``hiz_adopted`` names is the chain the build actually filled -- ``gtao.enable`` and
+    ``contact.enable`` bind ``targets.hiz_view``, so the adopted texture has to hold the pyramid
+    -- and that a refusal left a chain just as correct behind it. Both halves compare what the
+    device holds against :func:`hiz.expected_pyramid` of the stripe field this file rasterises,
+    so a handoff that counted without writing anything cannot pass, and neither can a refusal
+    that stopped the build.
+    """
+
+    EDGE = 64
+
+    def setUp(self):
+        _DeviceCase.setUp(self)
+        self.device = _STATE["device"]
+        self.queue = _STATE["queue"]
+        self.levels = hiz_mod.mip_chain_size(self.EDGE, self.EDGE)
+        texture, view, self.field = _stripe_depth_attachment(self.device, self.queue, self.EDGE)
+        self.addCleanup(texture.destroy)
+        self.depth_texture, self.depth_view = texture, view
+        stage = hiz_mod.HizStage(self.device, adapter=None)
+        self.addCleanup(stage.dispose)
+        self.stage = stage
+
+    def _targets(self, usage):
+        """Real frame targets whose ``hiz`` attachment carries exactly ``usage``."""
+        pool = self.device.create_texture(
+            label="test-hiz-handoff-pool",
+            size=(self.EDGE, self.EDGE, 1),
+            dimension=str(wgpu.TextureDimension.d2),
+            format=hiz_mod.CHAIN_FORMAT,
+            mip_level_count=self.levels,
+            sample_count=1,
+            usage=usage,
+        )
+        self.addCleanup(pool.destroy)
+        targets = _Targets(self.EDGE, self.EDGE, self.depth_texture, self.depth_view)
+        targets.hiz = pool
+        targets.hiz_view = pool.create_view(label="test-hiz-handoff-view")
+        return targets, pool
+
+    def _build(self, targets, frame=0):
+        ctx = _FrameContext({"gtao.enable": True}, None, targets)
+        ctx.frame_index = int(frame)
+        self.stage.ensure(ctx)
+        encoder = self.device.create_command_encoder(label="test-hiz-handoff-frame")
+        self.stage.encode(encoder, ctx, targets)
+        self.queue.submit([encoder.finish()])
+        return ctx
+
+    def _pyramid_is_the_depth_it_was_given(self):
+        want = hiz_mod.expected_pyramid(self.field, self.stage.mips)
+        self.assertEqual(len(want), self.levels)
+        worst = 0.0
+        for level in range(self.stage.mips):
+            got = self.stage.readback(level)
+            self.assertIsNotNone(got, "there is no chain to read at level %d" % level)
+            self.assertEqual(got.shape, want[level].shape, "level %d extent" % level)
+            worst = max(worst, float(np.abs(got - want[level]).max()))
+        self.assertLess(worst, 1e-6,
+                        "the built pyramid disagrees with the CPU mirror by %.6f" % worst)
+
+    def test_01_the_adopted_attachment_is_the_chain_that_holds_the_pyramid(self):
+        targets, pool = self._targets(_HIZ_POOL_USAGE)
+        self._build(targets)
+        stats = self.stage.stats()
+        self.assertEqual(
+            (stats["hiz_adopted"], stats["hiz_handoffs"], stats["hiz_refusals"]), (True, 1, 0),
+            "a pool with every bit was not handed off: %r" % (stats,))
+        self.assertIs(self.stage.views()["hiz"], pool)
+        # readback copies out ``_min_tex``, which is dev6's texture from here on, so the
+        # comparison below is a statement about the attachment the AO march binds.
+        self._pyramid_is_the_depth_it_was_given()
+        self.assertGreaterEqual(stats["hiz_builds"], 1)
+        self.assertGreaterEqual(stats["hiz_passes"], self.levels)
+        self.assertEqual(self.stage.notes(), [],
+                         "the handoff reported itself as a degrade: %s" % self.stage.notes())
+
+    def test_02_a_refused_attachment_leaves_a_readable_pyramid_behind(self):
+        # A pool that cannot be written as storage: the note says so, the counters say so, and
+        # the frame is no worse for it. That is the whole difference between a fallback and a
+        # failure, and the reason the refusal has to be counted as well as written.
+        targets, pool = self._targets(_HIZ_SAMPLED)
+        self._build(targets)
+        stats = self.stage.stats()
+        self.assertEqual(
+            (stats["hiz_adopted"], stats["hiz_handoffs"], stats["hiz_refusals"]), (False, 0, 1),
+            "a storage-less pool was not refused cleanly: %r" % (stats,))
+        self.assertIsNot(self.stage.views()["hiz"], pool)
+        self.assertTrue(stats["hiz_readable"])
+        self.assertIn(REFUSE_USAGE_NOTE, self.stage.notes())
+        self.assertIn(REFUSE_GENERAL_MARK, " ".join(self.stage.notes()))
+        self._pyramid_is_the_depth_it_was_given()
+        limit = 64.0
+        field = self.stage.probe(step=(1.0, 0.0, 0.05), limit=limit)
+        self.assertIsNotNone(field, "a stage that refused cannot march")
+        self.assertLess(float(field[0, 8]), 1e-4, "a solid stripe reported no occluder")
+        self.assertGreater(float(field[0, 60]), limit - 1e-3, "the empty stripe reported a hit")
+        again = self.stage.stats()
+        self.assertEqual(
+            (again["hiz_adopted"], again["hiz_handoffs"], again["hiz_refusals"]), (False, 0, 1),
+            "rendering after a refusal moved the counters again")
+
+    def test_03_a_second_frame_shares_one_handoff_and_still_builds(self):
+        targets, pool = self._targets(_HIZ_POOL_USAGE)
+        self._build(targets, frame=0)
+        builds = self.stage.stats()["hiz_builds"]
+        self._build(targets, frame=1)
+        stats = self.stage.stats()
+        self.assertEqual(stats["hiz_handoffs"], 1, "the same attachment was adopted twice")
+        self.assertEqual(stats["hiz_refusals"], 0)
+        self.assertTrue(stats["hiz_adopted"])
+        self.assertGreater(stats["hiz_builds"], builds, "the second frame built nothing")
+        self.assertIs(self.stage.views()["hiz"], pool)
+        self._pyramid_is_the_depth_it_was_given()
 
 # ---------------------------------------------------------------------------
 # The frame: the switch moves pixels, and only where a caster puts them
