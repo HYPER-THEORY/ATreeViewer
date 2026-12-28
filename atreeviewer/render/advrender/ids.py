@@ -281,12 +281,14 @@ def temporal_sampling(state, frame_index):
     sequence untouched.
 
     While TAA is on the phase rides that same global counter and no history rule touches it.
-    ``pipeline._sync_state`` clears the accumulation on a parameter change, a scene or camera
-    revision, a resize or a caller request, and zeroes ``_history_frames``; ``_advance_history``
-    counts the samples back up against the convergence budget.  ``renderer._frames`` only ever
-    counts up, so the first frame of a restarted accumulation opens mid sequence on the term
-    the global index selects, not at the first sample of the pattern.  The convergence
-    countdown and the sampling phase are two clocks that separate on every invalidation.
+    ``pipeline._sync_state`` clears the accumulation on every invalidation reason it names --
+    a content, scene or camera revision, a parameter change, a resize or a caller request --
+    and zeroes ``_history_frames``; ``RESET_ACTIONS`` decides only which of those also drop a
+    stage cache.  ``_advance_history`` counts the samples back up against the convergence
+    budget.  ``renderer._frames`` only ever counts up, so the first frame of a restarted
+    accumulation opens mid sequence on the term the global index selects, not at the first
+    sample of the pattern.  The convergence countdown and the sampling phase are two clocks
+    that separate on every invalidation, including the camera move that keeps every cache.
 
     ``state`` is a normalized ARP state dict.  A missing key falls back to the table default
     so a caller that hands over a partial dict gets the answer the panel would draw.
