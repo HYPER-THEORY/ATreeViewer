@@ -8711,10 +8711,26 @@ weights occlusion as well as sizing it"，而 10.107 末尾那组读数是：出
 相同，关掉 GTAO 之后 64 与 128 仍然逐字节相同。也就是说这一行**此刻并不买画面的差别**，那句
 话描述的是这一档想要达到的形状，不是量到的事实。这与 `tone.white` 那条被 10.90 审计点名的
 "冻结文案断言了与出货行为相反的方向" 是同一类缺陷，只是方向相反：那条是旧话说反了，这条是新
-话说满了。两条出路，负责人二选一，本节不替它选：把权重归一改好让这句话变成真的（`arp_ao.wgsl`
-的 `arp_ao_tap_weight` 里 `k2 = voxel*voxel` 比 `n2` 与 `t*t` 小一到两个数量级，因此
-`(k2+n2)/(k2+t*t)` 塌向 `n2/(t*t)`，体素项被自己约掉），或者把那句 "weights occlusion as well
-as sizing it" 改成有条件的说法。
+话说满了。两条出路，负责人二选一，本节不替它选：把权重修好让这句话变成真的，或者把那句
+"weights occlusion as well as sizing it" 改成有条件的说法。
+
+**这一节先写错过一次原因，现在更正，并把结论钉在实测上。** 本节原先给的机制是
+`arp_ao_tap_weight` 里 `k2 = voxel*voxel` 比 `n2` 与 `t*t` 小一到两个数量级，于是
+`(k2+n2)/(k2+t*t)` 塌向 `n2/(t*t)`，体素项被自己约掉。**那句是错的**，不用等修好权重再
+说：实测 k²/n² 在 res 32 / 64 / 128 分别是 1.318 / 0.329 / 0.082，最粗那一档的 `k2` 比
+`n2` 还大，谈不上小一到两个数量级。真正的原因在锚点那一步。`cs_dfao_sample` 把 `near`
+直接传成 `lift`（`arp_ao.wgsl:783` `step_floor = max(range_w * 0.1, 1.0e-4)`、`:786`
+`lift = step_floor * 1.5`、`:796` `var t = lift`、`:844` `hit = open_fill *
+arp_ao_tap_weight(t, voxel, range_w, lift)`），所以第一次就被挡住的那一步满足
+`t == near`，比值 `(k2+n2)/(k2+t*t)` 恒等于 **1.0**，与 `k` 一点关系都没有。量到的
+`w(lift)` 在 32/64/128 三档都是 0.8500，正好是 `1 - lift/range_w` 这个纯锚点值，说明被
+记录的权重绝大多数就是这一步给的。半宽确实随 `k` 动（半高在 `t = sqrt(k2 + 2*n2)`，
+1.82n 对 1.44n，差 26%），但射线几乎总在锚点就停下，这段宽度根本没被走到。因此要修的
+是**锚点退化**而不是量级比，改法也随之不同：得让 `t == near` 处的权重本身带上 `voxel`，
+而不是把 `voxel` 塞进一个已经在 `near` 处归一到 1 的比值里。另有一层叠在上面：场重建
+确实改了内容（res 128 对 64 有 37.1% 的读数在 u8 存储上变了值，24.3% 变化超过 1/255），
+但 `clearance >= step_floor` 这个二值判断只在 0.069% 的点上翻面，所以内容这一路也传不
+到画面。
 
 **改一条 tooltip 的代价，写在授权旁边。** 这几条 description 不只活在面板上：
 `cli/controller.py:3615` 把 `description` 放进回复，`cli/controller.py:2945` 在同一条枚举里
@@ -8775,7 +8791,8 @@ how far each one reaches, so dfao.resolution and dfao.steps stay load-bearing" �
 32→64 动 **3** 个纹素（313,600 分之 3，0.0010%，最大通道差 1），64→128 动 **0** 个。同一相机下
 把 GTAO 整个关掉动 6952 个纹素（2.2168%，最大通道差 20），所以死的只是 `dfao.resolution` 这一行，
 不是 DFAO 这一条道。原因两条，叠加：SPEC 5.4 的 `occ = clamp(min(gtao, dfao) * contact, 0, 1)`
-让 GTAO 在场地上处处赢下这个 min，而 `arp_ao_tap_weight` 的体素项被自己约掉（见 10.106 末段）。
+让 GTAO 在场地上处处赢下这个 min，而 `arp_ao_tap_weight` 在锚点 `t == near` 处恒等于
+`reach`，与体素无关（见 10.106 末段的更正——那里同时撤掉了我先前给出的量级比归因）。
 ARP 关着那一侧的尺子在本头重跑并通过：`reference sha 684c5581a374e944`、`5 compared, 0 drifted`、
 `shots 66 ok / 0 failed / 0 blocked`、exit 0，`tools/pixel_baseline/` 的 md5 前后一致。
 
@@ -8827,6 +8844,50 @@ host 与 GPU（对照 10.104 之后仍在线上的 6.6 ms 中位）、`stats()["
 以及 `tools/gpu_frame_time.py` 的 arp=on 单元格读数是否随之变化——这两项都要在一张安静的卡上量，与本节无关的并行工作正在进行时量出来的毫秒数不作数。仍欠一条：清历史与丢缓存的
 边界对 `hiz.py:reset`（`:758`）与 `raster.py:reset`（`:356`）各意味着什么，本节没有逐阶段划
 定——那要按每个阶段自己的复用键一条条回答。
+
+## 10.109 一行参数死了要能查出来：`dfao.resolution` 的全表普查，以及 `smaa.threshold`
+
+**这一节是 10.106 那两条出路的证据底稿。** 前一轮只量了 `dfao.resolution` 一档，结论是
+"默认下动 0 个纹素"，但没人说得清这是 DFAO 一条道坏了还是整条 AO 道都不通画面。这一轮
+把每个 `dfao.*` 行都在合法端点之间扫了一遍，另配 `gtao.*` 作对照组，tier D、ARP 开、
+`voxel_backend hardware`、`voxel_granularity voxel`、`node draw all` + `camera fit`、十二帧、
+52 个臂全部 `items 296`、distinct 1.2 万到 1.7 万、alpha==0 份额 0.0、RGB==0 份额约 6e-06、
+无被拒命令、首尾重复臂逐字节相同。尺子有效。
+
+| `dfao.*` 行 | 低→高 | 是否相同 | 变动纹素份额（低/高 对基线） | 平均通道差 |
+| --- | --- | --- | --- | --- |
+| `enable` | false→true | 否 | 6.301% / 0 | .738 |
+| **`resolution`** | **32→128** | **是** | **0.0 / 0.0** | **0.0** |
+| `range` | 0.0→1.0 | 否 | 6.301% / 0.275% | .738 / .003 |
+| `steps` | 2→16 | 否 | 0.155% / 0.111% | .001 |
+| `power` | 0.25→4.0 | 否 | 6.299% / 6.352% | .634 / 1.615 |
+
+关掉 GTAO 再看 `resolution`：128 仍动 0 个纹素，32 动 3 个（0.001%）。直接读
+`ao_dfao` 这条道本身（rgba16float，绕开输出量化）：64→128 在 313,600 个纹素里动 **0**
+个，64→32 动 **1** 个（Δ0.0537）。换个相机（`camera orbit 1.1 0.35`）再验一次，res 128
+那一帧与基线同为 `cff269152b809796`，res 32 不同——**128 的死与取景无关**，不是这一帧恰好
+看不见。对照组全部活着：`gtao.enable/radius/samples/scale/power` 动 1.69% 到 5.75%，
+`shadow.enable` 4.95%、`shadow.radius` 1.46% 到 3.16%，`taa.enable` 6.41%，
+`tone.exposure` 6.35%，`ground.enable` 65.9%，`light.intensity` 6.35%，`contact.enable` 2.22%。
+所以死的不是 AO 整条道，就是 `dfao.resolution` 这一行，与 10.106 末段那条更正给的机制一致。
+
+**顺带查出来一行新的死档，且它不是缺陷：`smaa.threshold`。** 两个端点逐字节相同（都是
+`914210a18d93c614`，与基线同），一旦关掉 TAA 就活了（`6ca58d007f3b6731` 对
+`f59d978569474b54`）。来路是 `params.py:781` 的 `_off("taa.enable")` 依赖门，配合
+`post.py:812/834/835-871`：TAA 在场时时序那一趟归 TAA，SMAA 的边阈值参数根本没进这条道。
+**这一行不该按 `dfao.resolution` 处理。** 前者是断了的意图，后者是被门挡住的正常依赖，
+两者在画面上的表现一模一样，这正是面板必须说清"这一档此刻为什么不生效"的理由：门挡住的
+行要说清被谁挡住，修好断掉的行才算完。`ui/advanced_render.py` 那一轮负责把前一类写进
+tooltip，本节只登记事实，不替它定文案。
+
+**没有覆盖到什么。** 本节没有扫 `ground.*` 的其余行、`light.dir/color/ambient*`、
+`contact.steps/length/thickness/power/min_distance`、`shadow.samples/mode/bias*/blocker/vsm_*
+/extent/resolution`、`taa.history/clamp/jitter`、`tone.operator/white/contrast`——一轮只按
+"每条道拿一行作对照"的口径扫，其余行是否还有死的，本头没人量过。DFAO 的体积累著本身也没
+读回来：`ao.py:936-999` 的 `_ensure_field` 不给它 `COPY_SRC`，加 usage 属于禁改范围，所以上面
+那句"内容变了 37.1% 但判断只翻 0.069%"是在 CPU 上重建同一个场算的，不是从 GPU 取的。本节不修任何东西，只把普查结果和它推翻的那句旧话一起登记下来。
+
+---
 
 ## 附录 C. 文档清理，以及一个已退役指针的去向
 
