@@ -862,6 +862,267 @@ class PlanTableTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# the DFAO box fill
+# ---------------------------------------------------------------------------
+
+
+class _Source(object):
+    """``core.model.Geometry`` stand-in with only the lanes :func:`sources._hull_fill` reads.
+
+    A decoded voxel representation carries centres and a pitch and *no* index buffer
+    (:class:`atreeviewer.core.model.Geometry`: "``indices`` is populated for mesh
+    representations only"), which is why the mesh measurement cannot run on it and why a voxel
+    row has to be measured a different way.
+    """
+
+    def __init__(self, positions=None, indices=None, kind="mesh", voxel_size=0.0,
+                 lod_error=0.0):
+        if positions is not None:
+            self.positions = np.asarray(positions, np.float32)
+        if indices is not None:
+            self.indices = np.asarray(indices, np.uint32)
+        self.kind = str(kind)
+        self.voxel_size = float(voxel_size)
+        self.lod_error = float(lod_error)
+
+
+def _voxel_draw(cells, pitch=1.0, hull=((0.0, 0.0, 0.0), (3.0, 3.0, 3.0)), offset=None,
+                size=None, kind="voxel", unit="voxel"):
+    """A voxel row: ``cells`` lattice coordinates at ``pitch``, inside the local ``hull``.
+
+    Answers ``(draw, geo)`` as :func:`sources._hull_fill` wants them. ``size`` overrides the
+    pitch the row reports, which is how a row with no usable pitch gets its case.
+    """
+    lattice = np.asarray(cells, np.float64).reshape(-1, 3)
+    base = np.zeros(3) if offset is None else np.asarray(offset, np.float64)
+    positions = (lattice * float(pitch) + base + float(pitch) * 0.5).astype(np.float32)
+    source = _Source(positions=positions, kind="voxel", voxel_size=pitch)
+    geo = _Geo(kind=kind, unit=unit, source=source)
+    geo.source = source
+    geo.voxel_size = float(pitch) if size is None else float(size)
+    draw = _Draw(geo, box_bounds=np.asarray(hull, np.float32),
+                 voxel_size=float(pitch) if size is None else float(size))
+    return draw, geo
+
+
+def _mesh_draw(triangles, hull):
+    """A mesh row drawn from ``triangles`` (a flat list of vertex triples) inside ``hull``."""
+    flat = np.asarray(triangles, np.float32).reshape(-1, 3)
+    source = _Source(positions=flat, indices=np.arange(flat.shape[0], dtype=np.uint32),
+                     kind="mesh")
+    geo = _Geo(kind="mesh", source=source, vertex_count=int(flat.shape[0]),
+               index_count=int(flat.shape[0]), unit="mesh")
+    geo.source = source
+    draw = _Draw(geo, box_bounds=np.asarray(hull, np.float32), index_count=int(flat.shape[0]))
+    return draw, geo
+
+
+def _lattice_box(*shape):
+    """Every lattice coordinate of a ``shape`` box, lowest corner at the origin."""
+    return [(x, y, z) for x in range(shape[0]) for y in range(shape[1])
+            for z in range(shape[2])]
+
+
+def _cube_faces():
+    """A unit cube as twelve triangles: six faces, each split along one of its diagonals."""
+    corners = [(i, j, k) for i in (0.0, 1.0) for j in (0.0, 1.0) for k in (0.0, 1.0)]
+    out = []
+    for axis in range(3):
+        for side in (0, 1):
+            face = [c for c in corners if int(c[axis]) == side]
+            out.extend([face[0], face[1], face[2], face[0], face[2], face[3]])
+    return out
+
+
+class VoxelHullFillTest(unittest.TestCase):
+    """:func:`sources._hull_fill` on a voxel row: measured, an area ratio, and 1.0 only truly.
+
+    The row's ``fill`` is the weight ``cs_dfao_sample`` multiplies a hit by, so a voxel row that
+    answers 1.0 claims to be a closed box. ``box_bounds`` is the *extent* of the occupied cells,
+    not the cells: the shipped cherry's leaf instance voxelises to 25 762 cells of 1.7 mm spread
+    through a 0.28 x 0.65 x 0.17 hull that they fill under one half per cent of, and 146 of those
+    hulls overlap -- which is what read as one coarse solid and crushed the canopy.
+
+    So the measure is the surface of the union of the drawn cells over the shell of the box that
+    hulls them: the same quotient of areas the mesh branch takes off triangles, so both arms feed
+    the shader a number of one kind and one range. A box the cells fill solid still scores exactly
+    1.0, so the closed-box law the rest of this path is written against survives the change.
+    """
+
+    def _fill(self, *args, **kwargs):
+        draw, geo = _voxel_draw(*args, **kwargs)
+        return sources._hull_fill(draw, geo)
+
+    def test_a_voxel_row_is_measured_and_not_asserted(self):
+        """One cell in a 3x3x3 hull is one face of a 54 face box, not a closed box.
+
+        This is the defect: the shipped row answered 1.0 for every voxel row whatever its cells,
+        so the field read 146 sparse blossom hulls as 146 solid ones.
+        """
+        fill = self._fill([(1, 1, 1)], pitch=1.0, hull=((0, 0, 0), (3, 3, 3)))
+        self.assertLess(fill, 0.5, "a single cell in a 27 cell hull scored as a closed box")
+        self.assertAlmostEqual(fill, 6.0 / 54.0, places=6)
+
+    def test_the_number_is_the_cells_surface_over_the_box_shell(self):
+        """Pinned against the analytic answer, so the formula cannot drift silently.
+
+        A 4x4x1 sheet inside a 4x4x4 hull: 16 cells, 96 faces, 24 shared interfaces hiding 48 of
+        them, so 48 unit faces against a shell of 96. Three other readings of "how full is this
+        box" give three other numbers -- a per-cell sum that ignores adjacency gives 96/96 = 1.0,
+        a volume fraction gives 16/64 = 0.25, the asserted shipped value gives 1.0 -- so this case
+        is what keeps the contract an area ratio.
+        """
+        fill = self._fill(_lattice_box(4, 4, 1), pitch=1.0, hull=((0, 0, 0), (4, 4, 4)))
+        self.assertAlmostEqual(fill, 48.0 / 96.0, places=6)
+
+    def test_adjacent_cells_cancel_the_face_they_share(self):
+        """Two touching cells are a dumbbell, not two boxes: twelve faces minus the two hidden."""
+        touching = self._fill([(0, 0, 0), (1, 0, 0)], hull=((0, 0, 0), (2, 2, 2)))
+        apart = self._fill([(0, 0, 0), (2, 1, 1)], hull=((0, 0, 0), (2, 2, 2)))
+        self.assertAlmostEqual(touching, 10.0 / 24.0, places=6)
+        self.assertAlmostEqual(apart, 12.0 / 24.0, places=6)
+        self.assertLess(touching, apart,
+                        "shared faces were counted twice, so a solid mass scores past 1.0")
+
+    def test_a_box_the_cells_fill_solid_still_scores_the_closed_box(self):
+        """1.0 survives as the *measured* answer for a row that really is solid.
+
+        Each shape below is its own hull, so its union surface equals the shell. This is the law
+        that makes the change safe: no fixture, brick column or trunk voxelisation that fills its
+        box moves when an assertion is replaced by a measurement.
+        """
+        for shape in ((2, 2, 2), (1, 1, 3), (3, 1, 2)):
+            fill = self._fill(_lattice_box(*shape),
+                              hull=((0, 0, 0), (shape[0], shape[1], shape[2])))
+            self.assertAlmostEqual(fill, 1.0, places=6,
+                                   msg="a solid %s block is its own box" % (shape,))
+
+    def test_the_fill_is_scale_free_like_the_mesh_branch(self):
+        """A uniform scale cancels: numerator and denominator carry the same units."""
+        coarse = self._fill(_lattice_box(4, 4, 1), pitch=1.0, hull=((0, 0, 0), (4, 4, 4)))
+        fine = self._fill(_lattice_box(4, 4, 1), pitch=0.017,
+                          hull=((0, 0, 0), (0.068, 0.068, 0.068)))
+        self.assertAlmostEqual(coarse, fine, places=5)
+
+    def test_a_voxel_row_and_a_mesh_row_of_one_shape_are_the_same_kind_of_number(self):
+        """The trap: an area ratio and a volume ratio cannot share one shader lane.
+
+        One unit sheet at the bottom of a 1x2x1 hull, drawn as two triangles and as a 4x1x4 cell
+        layer. Both arms land inside (0, 1) and within a small factor of each other, so the
+        march's single ``fill`` lane means one thing to both. A volume fraction would have put the
+        voxel row at 0.0625 against the mesh row's 0.1: different quantities, and one float per
+        box cannot tell them apart.
+        """
+        quad = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 0.0, 1.0), (0.0, 0.0, 1.0)]
+        mesh_draw, mesh_geo = _mesh_draw([quad[0], quad[1], quad[2],
+                                          quad[0], quad[2], quad[3]],
+                                         ((0, 0, 0), (1, 2, 1)))
+        mesh_fill = sources._hull_fill(mesh_draw, mesh_geo)
+        vox = self._fill([(x, 0, z) for x in range(4) for z in range(4)], pitch=0.25,
+                         hull=((0, 0, 0), (1, 2, 1)))
+        self.assertAlmostEqual(mesh_fill, 0.1, places=5)
+        self.assertGreater(vox, 0.0)
+        self.assertLessEqual(vox, 1.0)
+        self.assertLess(vox, 4.0 * mesh_fill,
+                        "the voxel row is a different order of magnitude from the mesh row")
+
+    def test_the_closed_box_law_agrees_between_the_two_arms(self):
+        """A cube of triangles and a single cell in a unit box both answer 1.0."""
+        mesh_draw, mesh_geo = _mesh_draw(_cube_faces(), ((0, 0, 0), (1, 1, 1)))
+        self.assertAlmostEqual(sources._hull_fill(mesh_draw, mesh_geo), 1.0, places=5)
+        self.assertAlmostEqual(self._fill([(0, 0, 0)], hull=((0, 0, 0), (1, 1, 1))), 1.0,
+                               places=6)
+
+    def test_a_row_that_cannot_be_measured_answers_the_shipped_closed_box(self):
+        """Every failure path lands on 1.0, so a broken measurement cannot darken a frame.
+
+        No source, no positions, no cells, no pitch, an off-lattice scatter, a degenerate hull, a
+        pitch that is not a number: each is "I could not measure", which is the value the shipped
+        field used for every row.
+        """
+        cases = []
+        draw, geo = _voxel_draw([(0, 0, 0)], hull=((0, 0, 0), (1, 1, 1)))
+        geo.owner = lambda: None
+        cases.append(("no source at all", draw, geo))
+        draw, geo = _voxel_draw([(0, 0, 0)], hull=((0, 0, 0), (1, 1, 1)))
+        geo.owner = lambda: _Source(kind="voxel")
+        cases.append(("no positions", draw, geo))
+        draw, geo = _voxel_draw([(0, 0, 0)], hull=((0, 0, 0), (1, 1, 1)))
+        draw.geo.source.positions = np.zeros((0, 3), np.float32)
+        cases.append(("no cells", draw, geo))
+        draw, geo = _voxel_draw([(0, 0, 0)], hull=((0, 0, 0), (3, 3, 3)), size=0.0)
+        geo.voxel_size = 0.0
+        draw.voxel_size = 0.0
+        geo.source.voxel_size = 0.0
+        cases.append(("no pitch anywhere", draw, geo))
+        draw, geo = _voxel_draw([(0.0, 0.0, 0.0), (0.5, 0.5, 0.5), (1.3, 0.2, 0.7)],
+                                pitch=1.0, hull=((0, 0, 0), (3, 3, 3)))
+        cases.append(("cells off every lattice", draw, geo))
+        draw, geo = _voxel_draw([(0, 0, 0)], hull=((0, 0, 0), (1, 1, 1)))
+        draw.geo.source.positions[0, 0] = np.float32("nan")
+        cases.append(("a non-finite centre", draw, geo))
+        draw, geo = _voxel_draw([(0, 0, 0)], hull=((0, 0, 0), (1, 0, 0)))
+        cases.append(("a hull with no shell", draw, geo))
+        draw, geo = _voxel_draw([(0, 0, 0)], hull=((0, 0, 0), (1, 1, 1)))
+        geo.voxel_size = float("inf")
+        draw.voxel_size = float("inf")
+        geo.source.voxel_size = float("inf")
+        cases.append(("a pitch that is not a finite number", draw, geo))
+        for label, draw, geo in cases:
+            self.assertAlmostEqual(sources._hull_fill(draw, geo), 1.0, places=6,
+                                   msg="%s: the row has to answer the shipped value" % label)
+
+    def test_the_measurement_never_raises_however_wrong_the_record_is(self):
+        """Advisory, quietly: junk that is not a draw, not a geometry, not a number."""
+        junk = [
+            (object(), object()),
+            (None, None),
+            (_Draw(_Geo()), _Geo()),
+            (_voxel_draw([(0, 0, 0)])[0], "not a geometry"),
+        ]
+        for draw, geo in junk:
+            value = sources._hull_fill(draw, geo)
+            self.assertIsInstance(value, float)
+            self.assertTrue(0.0 <= value <= 1.0, (draw, geo, value))
+
+    def test_the_fill_of_a_voxel_record_reaches_the_draw_set(self):
+        """``plan`` carries the measurement and ``ao._box_records`` reads it back.
+
+        The weight is useless if it dies on the stage: it has to ride the record into the box
+        table, because the march scores a hit with the fill of the box that occluded.
+        """
+        draw, _geo = _voxel_draw([(1, 1, 1)], hull=((0, 0, 0), (3, 3, 3)))
+        merged = sources.plan([draw])
+        self.assertEqual(len(merged.records), 1, merged.notes)
+        self.assertAlmostEqual(merged.records[0].box_fill, 6.0 / 54.0, places=6)
+        from atreeviewer.render.advrender import ao as arp_ao
+        boxes, _census, _owners = arp_ao._box_records(merged)
+        self.assertEqual(len(boxes), 1)
+        self.assertAlmostEqual(float(boxes[0][2]), 6.0 / 54.0, places=6)
+
+    def test_the_fill_survives_the_placements_that_share_a_payload(self):
+        """146 placements of one payload take one measurement and carry one weight each.
+
+        The merge shares the vertex slice, so it shares the box weight with it: a second
+        placement has to read the first one's number rather than re-measure it (that is the cost
+        :func:`_payload_key` exists to avoid) or default it (that is the defect).
+        """
+        cells = np.asarray(_lattice_box(4, 4, 1), np.float32) * np.float32(0.5) + np.float32(0.25)
+        source = _Source(positions=cells, kind="voxel", voxel_size=0.5)
+        entries = []
+        for _step in range(3):
+            geo = _Geo(kind="voxel", unit="voxel", source=source)
+            geo.voxel_size = 0.5
+            entries.append(geo)
+        hull = np.asarray([[0.0, 0.0, 0.0], [2.0, 2.0, 2.0]], np.float32)
+        draws = [_Draw(entry, box_bounds=hull, voxel_size=0.5) for entry in entries]
+        merged = sources.plan(draws)
+        self.assertEqual(merged.counts["geoms"], 1, "the three placements did not share")
+        fills = {round(float(record.box_fill), 6) for record in merged.records}
+        self.assertEqual(len(fills), 1, fills)
+        self.assertAlmostEqual(fills.pop(), 48.0 * 0.25 / 24.0, places=6)
+
+# ---------------------------------------------------------------------------
 # scissor boxes
 # ---------------------------------------------------------------------------
 
@@ -2019,12 +2280,14 @@ class VoxelArmFrameTest(unittest.TestCase):
     frame. Nothing in this session has ever drawn the mesh arm, so no pixel can have survived
     from another arm's pass.
 
-    Three claims. The stages have to report the frames they encoded -- ``visibility`` and
+    Four claims. The stages have to report the frames they encoded -- ``visibility`` and
     ``shading`` at ``frames: 0`` is the signature of a bind group wgpu refused -- the bitmap
-    has to carry more than one colour, and a stream the device cannot bind has to be refused in
-    words with the shipped path drawing the frame instead. An empty ARP frame is a black square
-    the panel still calls a render, which is the worst outcome this repository can produce, so
-    the last claim is the one that keeps that outcome from coming back quietly.
+    has to carry more than one colour, a stream the device cannot bind has to be refused in
+    words with the shipped path drawing the frame instead, and every voxel row has to reach the
+    march with a fill it was measured rather than the 1.0 the hull was asserted to be. An empty
+    ARP frame is a black square the panel still calls a render, which is the worst outcome this
+    repository can produce, so the third claim is the one that keeps that outcome from coming
+    back quietly.
 
     One session, because a second full asset D session in the same process is what the driver
     runs out of memory over, not what either claim is about.
@@ -2135,6 +2398,27 @@ class VoxelArmFrameTest(unittest.TestCase):
                                 "the 146 leaf placements of asset D were not collapsed onto "
                                 "their distinct payloads")
         self.assertLess(int(counts["geoms"]), int(counts["geometries"]))
+
+        # The fill lane, read off the same build of the same session. This is the reported
+        # defect at the door the product uses: 146 leaf placements of a canopy that fills
+        # under one per cent of the volume its boxes bound answered the asserted 1.0 for every
+        # row, and the march painted the union of those hulls as one solid. Measured, the
+        # three payloads of this asset say 0.40 to 0.55, where the mesh arm of the identical
+        # scene says 0.27 to 0.38 -- the same kind of number, an area over an area, and close
+        # enough that the two arms can be read as one tree.
+        records = list(getattr(held, "records", None) or ())
+        self.assertTrue(records, "the build left no records to read a fill off")
+        fills = sorted({round(float(getattr(rec, "box_fill", 1.0)), 4) for rec in records})
+        self.assertEqual(len(fills), int(counts["geoms"]),
+                         "the fill is not one value per distinct payload: %s vs geoms %s"
+                         % (fills, counts["geoms"]))
+        self.assertTrue(all(0.0 < f < 1.0 for f in fills),
+                        "a voxel row still claims the asserted closed box: %s" % fills)
+        # A volume fraction -- the number a voxel row's own arithmetic offers -- is 0.002 to
+        # 0.006 here. Anything that drifts back to it, or to a per-cell 6/6 count, is a
+        # different quantity in this slot and this assertion is where it gets caught.
+        self.assertTrue(all(f > 0.25 for f in fills),
+                        "the voxel fill is not an area ratio any more: %s" % fills)
 
         # The guard, on the same session: a scene the device cannot bind has to say so and be
         # drawn by the shipped path anyway. The ceiling drops under a session that has already

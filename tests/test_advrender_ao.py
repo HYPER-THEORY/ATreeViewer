@@ -39,6 +39,7 @@ import wgpu
 FULL = os.environ.get("ATREEVIEWER_FULL", "") == "1"
 
 from atreeviewer.render.advrender import ao as ao_mod          # noqa: E402
+from atreeviewer.render.advrender import sources as src_mod     # noqa: E402
 from atreeviewer.render.advrender import params as params_mod  # noqa: E402
 from atreeviewer.render.advrender import post as post_mod      # noqa: E402
 from atreeviewer.render.advrender.ao import (                  # noqa: E402
@@ -833,6 +834,45 @@ class TestAoCpuHelpers(unittest.TestCase):
         # The high corner of a row keeps its pad lane clear: arp_ao_box_fill reads the
         # low corner only, and a stray weight there would be a second, silent answer.
         self.assertEqual(float(table[3, 3]), 0.0)
+
+    def test_a_voxel_rows_fill_reaches_the_table_measured(self):
+        """A voxel row crosses this boundary with a number it was measured, not asserted.
+
+        The fix lives on the measuring side: ``_box_records`` and ``_ensure_field`` read one
+        float beside one box and have no idea which representation painted it. So the whole
+        of it has to show up in the uploaded table with nothing on this side changed, and a
+        row that was measured as an open sheet of cells has to arrive under 1.0 -- the value
+        every voxel row used to claim, and the reason 146 overlapping petal hulls crushed the
+        canopy flat.
+
+        The fixture is the shape a decoded voxel record actually has: cell centres, a pitch,
+        and no index buffer at all, so the mesh path cannot measure it even to try.
+        """
+        cells = [(x, y, 0) for x in range(4) for y in range(4)]
+        pos = np.asarray([(i + 0.5, j + 0.5, k + 0.5) for i, j, k in cells], np.float32)
+        source = type("S", (), {"positions": pos, "kind": "voxel",
+                                "voxel_size": 1.0, "lod_error": 0.0})()
+        geo = type("G", (), {"kind": "voxel", "unit": "voxel", "voxel_size": 1.0,
+                             "source": source})()
+        draw = type("D", (), {"geo": geo, "voxel": True, "voxel_size": 1.0,
+                              "box_bounds": np.array([[0, 0, 0], [4, 4, 4]], np.float32)})()
+        fill = src_mod._hull_fill(draw, geo)
+        # A 4x4x1 sheet: 48 exposed faces over a shell of 96.
+        self.assertAlmostEqual(fill, 0.5, places=5)
+        rec = type("R", (), {"bounds": [0, 0, 0, 4, 4, 4], "box_fill": fill})()
+        boxes, _census, _owners = ao_mod._box_records(type("D", (), {"records": [rec]})())
+        self.assertEqual(len(boxes), 1)
+        self.assertAlmostEqual(float(boxes[0][2]), fill, places=6)
+        device = _TableDevice()
+        stage = AoStage(device)
+        ctx = type("C", (), {"draws": _Draws(signature=1), "scene_aabb": None,
+                             "state": {"dfao.resolution": 4, "dfao.range": 0.3}})()
+        stage._ensure_field(ctx, boxes)
+        table = np.frombuffer(device.writes[0], np.float32).reshape(
+            (2 + 4 * len(boxes), 4))
+        self.assertTrue(float(table[2, 3]) < 1.0,
+                        "an open voxel row reached the march as a closed box")
+        self.assertAlmostEqual(float(table[2, 3]), fill, places=5)
         self.assertEqual(float(table[5, 3]), 0.0)
         # A box with no measured answer still uploads a closed box, not zero.
         plain = ao_mod._box_records(type("D", (), {"records": [
