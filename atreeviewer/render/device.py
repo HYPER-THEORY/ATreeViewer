@@ -316,12 +316,16 @@ _FORCED_BACKEND: List[str] = [""]
 #: One door is deliberately left alone: a call that names a backend, a power preference or its
 #: own ``required_features`` -- including ``ATREEVIEWER_BACKEND``, which nothing in the product
 #: sets and which exists for a developer comparing adapters -- builds its device through
-#: ``adapter.request_device_sync`` with exactly the list it was handed. Those devices stay
-#: feature-minimal on purpose (``render/gpu_time.py`` and ``tools/gpu_frame_time.py`` are
-#: measured ones, and ``DeviceFeatureRequestTest`` pins what reaches that adapter), and the
-#: cost is only that the indexed ARP arm stays inert on a session that forced its own backend.
-#: :func:`preferred_feature_report` says so: an empty ``asked`` lane means the shared door was
-#: never the one taken.
+#: ``adapter.request_device_sync`` with exactly the list it was handed, and the cost is that the
+#: indexed ARP arm stays inert on a session that forced its own backend. Two of those explicit
+#: calls are measured ones and each now states its own contract rather than inheriting this one:
+#: ``render/gpu_time.py`` asks for ``timestamp-query`` alone, because its probe runs a compute
+#: kernel and encodes no visibility raster, while ``tools/gpu_frame_time.py`` asks for its
+#: timestamp features AND for the names in :data:`PREFERRED_FEATURES` that the adapter offers --
+#: because a millisecond budget is a claim about the frame the product ships, and the shipped
+#: frame is the indexed one. ``DeviceFeatureRequestTest`` pins what reaches that adapter either
+#: way. :func:`preferred_feature_report` still says an empty ``asked`` lane means the shared door
+#: was never the one taken.
 PREFERRED_FEATURES: Tuple[str, ...] = ("primitive-index",)
 
 #: The outcome of the most recent shared-device feature ask (``asked``, ``granted``,

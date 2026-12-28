@@ -781,6 +781,36 @@ class GpuFrameTimeTest(_ProbeCase):
         cls.renderer = make_renderer(320, 240, device=cls.device)
         cls.png_dir = harness.cache_dir("gpu_frame_time_test")
 
+    def test_the_harness_device_carries_the_arm_the_adapter_offered(self) -> None:
+        """The conditional ask on the real card: granted if and only if the adapter advertised it.
+
+        Nothing is timed here -- both feature lists already exist from :meth:`setUpClass`, which went
+        through :func:`harness_require_device`. The direction that matters is the second one: a card
+        without the indexed arm must still yield a timestamp device, because making that machine fail
+        at the door is what an unconditional ask would do.
+        """
+        offered = set(str(f) for f in self.adapter.features)
+        granted = set(str(f) for f in self.device.features)
+        for feature in self.tool.TIMESTAMP_FEATURES:
+            self.assertIn(feature, granted, "the timestamp contract did not reach the device")
+        self.assertEqual("primitive-index" in granted, "primitive-index" in offered,
+                         "the adapter offers %s and the device carries %s"
+                         % (sorted(offered), sorted(granted)))
+
+    def test_a_timed_cell_records_which_visibility_raster_its_frame_drew(self) -> None:
+        """:func:`time_frames` writes the arm lanes off a real frame, not only off a stub.
+
+        This is the shipped path with ARP off, so there is no ARP visibility stage to ask about and
+        the honest answer is a lane that exists and says nothing: ``None``, rather than the tool
+        guessing "indexed" -- which is the exact shape of hole this schema bump closes.
+        """
+        timing = self._timings(self.leaves[:6], self.HEAVY_ARM)
+        self.assertIn("arp_visibility_delta", timing, sorted(timing))
+        state = timing["renderer_state"]
+        self.assertIn("arp_visibility_path", state, sorted(state))
+        self.assertIsNone(state["arp_visibility_path"],
+                          "a frame with no ARP stage must not be reported as one arm or the other")
+
     def _timings(self, nodes, arm, samples=5, warmup=2, repeat=1):
         """Time one frame state and return the tool's timing block."""
         chosen, skipped = self.tool.arm_rows(self.controller, nodes, arm)
@@ -3626,8 +3656,17 @@ class RecordProvenanceTest(unittest.TestCase):
         """
         tool = self.tool
         record, timing = self._cell(tool)
-        on = dict(record, arp="on", timings=[dict(timing, arp_encoder_frames=0,
-                                                  frame_encoder_labels=[["atree-frame"]] * 6)])
+        # A record/3 arp=on cell has to name the raster its frames drew -- the same door that stops
+        # it shipping without a frame count. The fault under test is the void arp lane, so the lane
+        # gets filled in and the ENCODER labels stay the lying ones.
+        on_timing = dict(timing, arp_encoder_frames=0,
+                         frame_encoder_labels=[["atree-frame"]] * 6)
+        on_timing["renderer_state"] = dict(on_timing["renderer_state"],
+                                           arp_visibility_path="indexed",
+                                           arp_visibility_counters={"primitive_index": 1,
+                                                                   "indexed_pipelines": 3,
+                                                                   "index_slots": 3600})
+        on = dict(record, arp="on", timings=[on_timing])
         payload = _record_payload(tool, [on])
         self.assertTrue(payload["verdict"]["arp"].lower().startswith("void"),
                         payload["verdict"]["arp"])
@@ -4076,6 +4115,538 @@ class AcceptanceEvidenceTest(unittest.TestCase):
         lines, _gaps, payload = tool.acceptance_report(
             [mesh, voxel], verdicts, ["mesh", "voxel0"], [(1280, 720), (1920, 1080)], 5.0)
         return payload, lines
+
+
+# -----------------------------------------------------------------------------
+# which visibility raster the timed frame drew
+# -----------------------------------------------------------------------------
+#
+# ``8b4bcba`` put ``primitive-index`` on the shared default device, so from that commit every
+# product door builds the ``draw_indexed`` visibility raster while a timing device that never asked
+# for the feature keeps bracketing the plain ``draw`` one. The two are four and a half times apart
+# at the vertex stage on the tier D bake (``49ddd56``: 84,116,124 ``vertex_slots`` against
+# 18,692,472 ``vertex_records``, same triangles, same 292 draws), so "under 5 ms" stopped being one
+# claim and became a claim about whichever arm the harness happened to build. These classes pin the
+# three things that make the split visible: the ask, which is conditional because a card without the
+# feature has exactly one arm to measure; the lane, which is read off the live stage object because
+# ``stats()["arp"]["stages"]["visibility"]`` collapses to the same answer either way; and the defect
+# rule, which voids the cell that timed the arm the product does not ship.
+
+
+class _StubStage(object):
+    """One ARP stage object that answers ``stats()`` with exactly the counters named here."""
+
+    def __init__(self, report):
+        self._report = dict(report or {})
+
+    def stats(self):
+        return dict(self._report)
+
+
+class _StubPair(object):
+    """The ``advrender.stages.StagePair`` shape: an ordered ``members`` of ``(label, stage)``."""
+
+    def __init__(self, members):
+        self.members = tuple(members)
+
+
+class _StubArp(object):
+    """``renderer._arp``: a slot name to the object that slot holds."""
+
+    def __init__(self, slots):
+        self._slots = dict(slots)
+
+    def stage(self, name):
+        return self._slots.get(name)
+
+
+class _StubVisibilityRenderer(object):
+    """A renderer whose ``visibility`` slot reports the counters named here, and nothing else.
+
+    ``visibility_members`` is the pair the real slot holds (``ArpVisibilityStage`` first,
+    ``ArpGroundStage`` second); ``bare`` stands for a slot wired to a single stage object, which is
+    what a stub pipeline hands back.
+    """
+
+    def __init__(self, visibility_members=None, bare=None, raises=False):
+        if raises:
+            class _Boom(object):
+                def stage(self, name):
+                    raise RuntimeError("the pipeline is gone")
+            self._arp = _Boom()
+            return
+        if bare is not None:
+            self._arp = _StubArp({"visibility": _StubStage(bare)})
+        elif visibility_members is not None:
+            self._arp = _StubArp({"visibility": _StubPair(
+                [("arp-visibility", _StubStage(visibility_members[0])),
+                 ("arp-ground", _StubStage(visibility_members[1]))])})
+        else:
+            self._arp = None
+
+    def stats(self):
+        return {}
+
+
+def _arm_cell(tool, path=None, counters=None, delta=None, features=None, arp="on"):
+    """A clean arp=on mesh cell carrying the lanes this schema writes beside the milliseconds.
+
+    ``features`` of ``None`` leaves the ``device_features`` lane out entirely, which is the shape of
+    a hand built cell and of every record written before this schema; the defect rule reads that
+    absence as "not proven", exactly as the encoder guard reads an absent frame label lane.
+    """
+    record, timing = _mesh_cell(tool)
+    timing = _instrumented(timing, samples=6, utilization=0, shadow_state="cached")
+    state = dict(timing["renderer_state"])
+    if path is not None or counters is not None:
+        state["arp_visibility_path"] = path
+        state["arp_visibility_counters"] = dict(counters or {})
+    timing["renderer_state"] = state
+    if delta is not None:
+        timing["arp_visibility_delta"] = dict(delta)
+    want = tool.ARP_FRAME_ENCODER if str(arp).strip().lower() == "on" else tool.FRAME_ENCODER
+    timing = dict(timing, gpu_ms_encoders=[want])
+    record = dict(record, arp=arp)
+    if features is not None:
+        record["device_features"] = sorted(features)
+    return record, timing
+
+
+CAPABLE = ("timestamp-query", "timestamp-query-inside-encoders", "primitive-index")
+PLAIN_CARD = ("timestamp-query", "timestamp-query-inside-encoders")
+INDEXED_TALLY = {"primitive_index": 1, "indexed_pipelines": 3, "index_slots": 72673137,
+                 "vertex_records": 72673137, "primitives": 24224379, "draws": 292, "frames": 34}
+PLAIN_TALLY = {"vertex_slots": 823628886, "draws": 292, "frames": 34}
+
+
+class VisibilityArmLaneTest(unittest.TestCase):
+    """What the live stage object says, and the four answers the lane is allowed to give.
+
+    No card: every case here is a stub whose ``stats()`` returns the counters
+    ``advrender/raster.py`` writes, so the reader of the lane is pinned without a GPU and without
+    the picture being re-rendered three hundred times.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tool = _load_tool()
+
+    def test_an_indexed_stage_reports_indexed(self) -> None:
+        renderer = _StubVisibilityRenderer(bare=dict(INDEXED_TALLY))
+        lane = self.tool.arp_visibility_path(renderer)
+        self.assertEqual(lane["path"], "indexed", lane)
+        self.assertEqual(lane["counters"]["indexed_pipelines"], 3)
+        self.assertNotIn("vertex_slots", lane["counters"],
+                         "the indexed arm never writes vertex_slots; a reader must not invent one")
+
+    def test_a_plain_draw_stage_reports_non_indexed(self) -> None:
+        renderer = _StubVisibilityRenderer(bare=dict(PLAIN_TALLY))
+        lane = self.tool.arp_visibility_path(renderer)
+        self.assertEqual(lane["path"], "non-indexed", lane)
+        self.assertEqual(lane["counters"]["vertex_slots"], 823628886,
+                         "the number that hid in the record has to reach the record by name")
+
+    def test_a_stage_that_registered_but_never_drew_says_asked_not_built(self) -> None:
+        """``_counters`` is born with frames/draws/draws_skipped, so an empty slot is not silence."""
+        renderer = _StubVisibilityRenderer(bare={"frames": 0, "draws": 0, "draws_skipped": 0})
+        self.assertEqual(self.tool.arp_visibility_path(renderer)["path"], "asked-not-built")
+
+    def test_the_ground_stage_of_the_same_slot_is_not_read_as_an_answer(self) -> None:
+        """``visibility`` is a PAIR, and only the first member knows about rasters.
+
+        ``ArpGroundStage`` reports ``draws`` and ``frames`` and no arm key at all. A reader that took
+        the first member with any counters would call an indexed frame ``asked-not-built`` the
+        moment the ordering changed, so the arm-bearing member is searched for by its keys.
+        """
+        renderer = _StubVisibilityRenderer(visibility_members=[dict(INDEXED_TALLY),
+                                                              {"draws": 1, "frames": 34}])
+        self.assertEqual(self.tool.arp_visibility_path(renderer)["path"], "indexed")
+        flipped = _StubVisibilityRenderer(visibility_members=[{"draws": 1, "frames": 34},
+                                                             dict(INDEXED_TALLY)])
+        self.assertEqual(self.tool.arp_visibility_path(flipped)["path"], "indexed",
+                         "the arm answer must not depend on which member of the pair is asked")
+
+    def test_a_renderer_that_cannot_answer_says_nothing(self) -> None:
+        for maker in (lambda: _StubVisibilityRenderer(), lambda: _StubVisibilityRenderer(raises=True),
+                      lambda: object()):
+            with self.subTest(renderer=maker().__class__.__name__):
+                lane = self.tool.arp_visibility_path(maker())
+                self.assertIsNone(lane["path"], lane)
+                self.assertEqual(lane["counters"], {})
+
+    def test_renderer_state_carries_the_lanes_the_verdict_reads(self) -> None:
+        renderer = _StubVisibilityRenderer(bare=dict(PLAIN_TALLY))
+        state = self.tool.renderer_voxel_state(renderer)
+        self.assertTrue(state["available"])
+        self.assertEqual(state["arp_visibility_path"], "non-indexed", state)
+        self.assertEqual(state["arp_visibility_counters"]["vertex_slots"], 823628886)
+        blank = self.tool.renderer_voxel_state(_StubVisibilityRenderer())
+        self.assertIsNone(blank["arp_visibility_path"],
+                          "a renderer with no ARP slot states that it knows nothing, not that it "
+                          "drew the shipped arm")
+
+    def test_the_delta_differences_the_draw_counters_and_never_the_gauges(self) -> None:
+        """``indexed_pipelines`` is ``len(dict)``, the same three objects every reading.
+
+        A difference of a gauge is a number that cannot mean anything, and the delta is what decides
+        whether this cell drew the shipped raster, so the gauges stay out of it.
+        """
+        before = {"arp_visibility_counters": {"primitive_index": 1, "indexed_pipelines": 3,
+                                            "index_slots": 100, "vertex_slots": 7, "frames": 2}}
+        after = {"arp_visibility_counters": {"primitive_index": 1, "indexed_pipelines": 3,
+                                           "index_slots": 400, "vertex_slots": 7, "frames": 5}}
+        delta = self.tool._visibility_delta(before, after)
+        self.assertEqual(delta["index_slots"], 300, delta)
+        self.assertEqual(delta["frames"], 3, delta)
+        self.assertEqual(delta["vertex_slots"], 0, "the cell drew no plain vertices")
+        self.assertNotIn("indexed_pipelines", delta, "a gauge has no delta to report")
+        self.assertNotIn("primitive_index", delta)
+
+    def test_the_delta_is_silent_when_a_reading_has_no_lane(self) -> None:
+        self.assertEqual(self.tool._visibility_delta({}, {}), {})
+        self.assertEqual(self.tool._visibility_delta(
+            {"arp_visibility_counters": {"index_slots": 5}}, None), {})
+
+
+class VisibilityArmDefectTest(unittest.TestCase):
+    """The cell that timed the wrong raster answers for nothing -- and the one that could not help
+    itself does not.
+
+    Both halves are the point. Asking for ``primitive-index`` unconditionally would turn the explicit
+    door into ``RenderDeviceError`` on a card that has no indexed arm, so the harness asks only when
+    the adapter offers it; the price of that courtesy is that a non-indexed cell is now ambiguous,
+    and the rule has to tell "this card has no indexed arm" from "this card built one and the stage
+    refused it".
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tool = _load_tool()
+
+    def test_a_capable_device_that_drew_plain_vertices_is_invalid(self) -> None:
+        tool = self.tool
+        record, timing = _arm_cell(tool, path="non-indexed", counters=dict(PLAIN_TALLY),
+                                   delta=dict(PLAIN_TALLY), features=CAPABLE)
+        defects = tool.visibility_arm_defects(record, timing)
+        self.assertTrue(defects, defects)
+        self.assertIn("NON indexed", defects[0])
+        self.assertIn("primitive-index", defects[0], "the sentence has to name the feature it asked")
+        self.assertIn("vertex_slots=823628886", defects[0],
+                      "and the counter that proves it: %s" % defects[0])
+        self.assertEqual(tool.frame_encoder_labels(timing) is None, True,
+                         "this case is about the raster, not the encoder label")
+
+    def test_the_same_cell_on_a_card_without_the_feature_is_not_convicted(self) -> None:
+        """The asymmetry the conditional ask buys: a card with no indexed arm measured its only arm.
+
+        Same counters, same stage answer, one feature name missing from the record's device lane.
+        Flagging this cell would make the harness fail a machine for what the machine is, which is
+        the thing :func:`harness_require_device` refuses to do.
+        """
+        tool = self.tool
+        record, timing = _arm_cell(tool, path="non-indexed", counters=dict(PLAIN_TALLY),
+                                   delta=dict(PLAIN_TALLY), features=PLAIN_CARD)
+        self.assertEqual(tool.visibility_arm_defects(record, timing), [])
+        self.assertEqual(tool.cell_defects(record, timing), [])
+        self.assertTrue(tool.cell_certified(record, timing, 5.0),
+                        "a degraded card is a slow card, not a defective measurement")
+
+    def test_an_indexed_cell_on_a_capable_device_is_clean(self) -> None:
+        tool = self.tool
+        record, timing = _arm_cell(tool, path="indexed", counters=dict(INDEXED_TALLY),
+                                   delta={"index_slots": 72673137, "vertex_slots": 0,
+                                          "vertex_records": 72673137, "frames": 6},
+                                   features=CAPABLE)
+        self.assertEqual(tool.visibility_arm_defects(record, timing), [])
+        self.assertEqual(tool.cell_defects(record, timing), [])
+        self.assertTrue(tool.cell_certified(record, timing, 5.0))
+
+    def test_this_cells_own_draws_outrank_the_renderers_life_totals(self) -> None:
+        """One renderer times every cell, so an earlier cell's arm is not this cell's crime.
+
+        ``_decline_delta`` exists for exactly this reason on the voxel counters; the stage totals are
+        the same shape one door later. Without the delta, the cell after a downgraded frame would be
+        voided for vertices it never drew.
+        """
+        tool = self.tool
+        record, timing = _arm_cell(
+            tool, path="non-indexed",
+            counters={"vertex_slots": 823628886, "index_slots": 72673137, "frames": 40},
+            delta={"vertex_slots": 0, "index_slots": 72673137, "vertex_records": 72673137},
+            features=CAPABLE)
+        self.assertEqual(tool.visibility_arm_defects(record, timing), [],
+                         "the cumulative lane blamed this cell for an earlier cell's plain draws")
+
+    def test_a_record_that_never_named_its_device_is_not_judged(self) -> None:
+        """"Unrecorded" is neither proof nor refutation, the rule the encoder label already follows."""
+        tool = self.tool
+        record, timing = _arm_cell(tool, path="non-indexed", counters=dict(PLAIN_TALLY),
+                                   delta=dict(PLAIN_TALLY))
+        self.assertNotIn("device_features", record)
+        self.assertEqual(tool.visibility_arm_defects(record, timing), [])
+
+    def test_a_capable_device_that_reported_no_raster_at_all_says_so(self) -> None:
+        tool = self.tool
+        record, timing = _arm_cell(tool, features=CAPABLE)
+        timing = dict(timing, renderer_state={"available": True})
+        defects = tool.visibility_arm_defects(record, timing)
+        self.assertTrue(defects, defects)
+        self.assertIn("cannot be attributed to the frame the product ships", defects[0])
+        unknown = _arm_cell(tool, path="asked-not-built", counters={"draws": 0, "frames": 0},
+                            delta={}, features=CAPABLE)
+        self.assertTrue(any("never reported which ARP visibility raster" in line
+                            for line in tool.visibility_arm_defects(*unknown)),
+                        tool.visibility_arm_defects(*unknown))
+
+    def test_the_rule_only_speaks_about_arp_on_cells(self) -> None:
+        tool = self.tool
+        for arp in ("off", "none", None, ""):
+            with self.subTest(arp=arp):
+                record, timing = _arm_cell(tool, path="non-indexed", counters=dict(PLAIN_TALLY),
+                                           delta=dict(PLAIN_TALLY), features=CAPABLE, arp=arp)
+                self.assertEqual(tool.visibility_arm_defects(record, timing), [],
+                                 "an arp=off cell draws no ARP raster to be wrong about")
+
+    def test_the_defect_voids_the_cell_and_the_run(self) -> None:
+        """The whole point of the rule: a wrong arm must not read as a fast frame.
+
+        Checked at all three places a reader meets it -- the per-cell certification, the table, and
+        the exit code -- because the recorded baseline is the proof that a gate which only prints a
+        note is a gate that gets walked past.
+        """
+        tool = self.tool
+        record, timing = _arm_cell(tool, path="non-indexed", counters=dict(PLAIN_TALLY),
+                                   delta=dict(PLAIN_TALLY), features=CAPABLE)
+        defects = tool.cell_defects(record, timing)
+        self.assertTrue(any("NON indexed" in line for line in defects), defects)
+        cert = tool.cell_certification(record, timing, 5.0)
+        self.assertFalse(cert["defect_free"], cert)
+        self.assertFalse(cert["certified"], cert)
+        self.assertTrue(any("NON indexed" in line for line in cert["defects"]), cert["defects"])
+        code, breach, invalid = tool.run_verdict([(record, timing, defects, [])], 5.0)
+        self.assertEqual(code, tool.EXIT_INVALID_CELLS, "a wrong-arm cell left by %d" % code)
+        self.assertEqual(breach, [], "an invalid cell has no milliseconds worth calling a breach")
+        self.assertIn("arp=on", invalid[0])
+        table = tool.format_table([dict(record, timings=[timing])], 5.0)
+        rows = [line for line in table.splitlines() if line.strip().startswith("mesh")]
+        self.assertEqual(len(rows), 1, table)
+        fields = [field.strip() for field in rows[0].split("  ") if field.strip()]
+        self.assertEqual(fields[-2], "NO(1)", "the valid column read %r" % fields[-2])
+        self.assertEqual(fields[-1], "invalid",
+                         "a wrong-arm cell under the ceiling must not offer a pass: %s" % rows[0])
+
+    def test_the_evidence_gates_stay_separate_from_the_arm_gate(self) -> None:
+        """Thin evidence is a GAP and a wrong arm is a DEFECT; the two must not merge."""
+        tool = self.tool
+        record, timing = _arm_cell(tool, path="indexed", counters=dict(INDEXED_TALLY),
+                                   delta={"index_slots": 100}, features=CAPABLE)
+        thin = dict(timing, samples=2)
+        self.assertEqual(tool.visibility_arm_defects(record, thin), [])
+        self.assertEqual(tool.cell_defects(record, thin), [])
+        self.assertTrue(tool.cell_evidence_gaps(record, thin),
+                        "2 frames is still too few to certify, arm lane or not")
+
+
+class HarnessDeviceAskTest(unittest.TestCase):
+    """The ask itself, against stand-in adapters. No device is created by this class.
+
+    :func:`harness_require_device` goes through the explicit door, which RAISES for a required
+    feature the adapter lacks. That is correct for the two timestamp features -- a device without
+    them cannot be timed at all -- and wrong for the arm feature, whose absence should cost a slower
+    draw. So the arm name is added only when the adapter advertises it, and these cases prove the
+    door can never be handed a name the card cannot grant.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tool = _load_tool()
+
+    def setUp(self) -> None:
+        from atreeviewer.render import device as device_module
+        self.device_module = device_module
+        self.saved = (device_module.get_device, device_module.pick_adapter)
+        self.asked = []
+
+    def tearDown(self) -> None:
+        self.device_module.get_device, self.device_module.pick_adapter = self.saved
+
+    def _install(self, offered, adapter_raises=False):
+        tool = self.tool
+        module = self.device_module
+
+        class _Adapter(object):
+            features = set(str(f) for f in offered)
+            summary = "stand-in adapter"
+
+            def __init__(self):
+                if adapter_raises:
+                    raise RuntimeError("no adapter in the room")
+
+        def pick_adapter(*args, **kwargs):
+            return _Adapter()
+
+        def get_device(required_features=(), **kwargs):
+            """The real door's one relevant rule: a name the adapter lacks is refused, loudly."""
+            self.asked.append(tuple(required_features))
+            missing = [f for f in required_features if f not in _Adapter.features]
+            if missing:
+                raise module.RenderDeviceError(
+                    "adapter %s lacks required feature(s): %s" % (_Adapter.summary, missing))
+            return object(), object(), object()
+
+        self.device_module.pick_adapter = pick_adapter
+        self.device_module.get_device = get_device
+        return tool
+
+    def test_the_arm_feature_is_asked_for_when_the_adapter_offers_it(self) -> None:
+        tool = self._install(PLAIN_CARD + ("primitive-index",))
+        adapter, device, queue = tool.harness_require_device()
+        self.assertEqual(self.asked, [tuple(tool.TIMESTAMP_FEATURES) + ("primitive-index",)],
+                         "the timing device was not asked to carry the shipped arm")
+        self.assertTrue(adapter is not None and device is not None and queue is not None)
+
+    def test_the_arm_feature_is_left_alone_when_the_adapter_lacks_it(self) -> None:
+        """The stand-in card has no indexed arm: the harness must degrade, not die."""
+        tool = self._install(PLAIN_CARD)
+        try:
+            adapter, device, queue = tool.harness_require_device()
+        except Exception as exc:
+            self.fail("a card without primitive-index turned the device door into %s: %s"
+                      % (type(exc).__name__, exc))
+        self.assertEqual(self.asked, [tuple(tool.TIMESTAMP_FEATURES)],
+                         "the ask named a feature this adapter cannot grant")
+        self.assertNotIn("primitive-index", self.asked[0])
+
+    def test_a_card_that_offers_more_is_still_asked_for_less(self) -> None:
+        """The invariant under every shape: nothing is required that the adapter does not offer.
+
+        The real door raises ``RenderDeviceError`` for a required name the adapter lacks, so this is
+        the one property that keeps a slow card a measurable card.
+        """
+        shapes = (PLAIN_CARD,
+                  PLAIN_CARD + ("primitive-index",),
+                  PLAIN_CARD + ("primitive-index", "depth24plus-stencil8"),
+                  tuple(list(PLAIN_CARD) + ["timestamp-query-inside-passes"]))
+        for offered in shapes:
+            with self.subTest(adapter=sorted(offered)):
+                self.asked = []
+                tool = self._install(offered)
+                try:
+                    tool.harness_require_device()
+                except Exception as exc:
+                    self.fail("harness_require_device raised %s for an adapter offering %s"
+                              % (type(exc).__name__, sorted(offered)))
+                asked = self.asked[0]
+                self.assertTrue(set(tool.TIMESTAMP_FEATURES) <= set(asked),
+                                "the timestamp contract was not asked for: %s" % (asked,))
+                self.assertTrue(set(asked) <= set(offered),
+                                "the ask named %s, the adapter offers %s"
+                                % (sorted(asked), sorted(offered)))
+                self.assertEqual("primitive-index" in asked, "primitive-index" in offered,
+                                 "the arm ask does not track the adapter: asked %s, offered %s"
+                                 % (sorted(asked), sorted(offered)))
+
+    def test_an_adapter_that_cannot_be_probed_still_yields_the_timestamp_device(self) -> None:
+        """``pick_adapter`` raising is a reason to ask less, not a reason to fail the run.
+
+        The adapter object is the thing that refuses to be built, so the arm feature is never learned
+        and never asked for; the door behind it is a normal one that grants this card's timestamp
+        pair, which is the whole point: a probe that cannot answer must not cost the measurement.
+        """
+        tool = self._install(PLAIN_CARD, adapter_raises=True)
+        adapter, device, queue = tool.harness_require_device()
+        self.assertEqual(self.asked, [tuple(tool.TIMESTAMP_FEATURES)])
+        self.assertNotIn("primitive-index", self.asked[0])
+
+    def test_the_arm_tuple_is_not_folded_into_the_timestamp_contract(self) -> None:
+        """``FrameProbe`` and ``_FakeDevice`` read ``TIMESTAMP_FEATURES`` as THE timestamp ask.
+
+        Adding the arm name to that tuple would make a probe refuse a card that can be timed
+        perfectly well on the non-indexed arm, which is the whole portability argument.
+        """
+        tool = self.tool
+        self.assertEqual(tuple(tool.TIMESTAMP_FEATURES),
+                         ("timestamp-query", "timestamp-query-inside-encoders"))
+        self.assertEqual(tuple(tool.INDEXED_ARM_FEATURES), ("primitive-index",))
+        self.assertFalse(set(tool.INDEXED_ARM_FEATURES) & set(tool.TIMESTAMP_FEATURES))
+
+
+class VisibilityArmRecordTest(unittest.TestCase):
+    """The lane is a schema change: a record that cannot name its raster is no longer a full record."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tool = _load_tool()
+
+    def test_the_schema_moved_for_the_arm_lanes(self) -> None:
+        self.assertEqual(self.tool.RECORD_SCHEMA, "gpu-frame-time-record/3",
+                         "the arm lanes changed what a record can answer, so the tag has to say it")
+
+    def test_a_fresh_arp_on_record_may_not_omit_the_visibility_arm(self) -> None:
+        tool = self.tool
+        import tempfile
+        record, timing = _arm_cell(tool, features=CAPABLE)
+        payload = _record_payload(tool, [dict(record, timings=[timing])])
+        self.assertIn("states no ARP visibility arm", " ".join(tool.record_completeness_gaps(payload)))
+        self.assertRaises(tool.ProvenanceError, tool.write_record,
+                          os.path.join(tempfile.mkdtemp(prefix="atree_gft_arm_"), "r.json"), payload)
+        filled = dict(timing, renderer_state=dict(
+            timing["renderer_state"], arp_visibility_path="indexed",
+            arp_visibility_counters=dict(INDEXED_TALLY)))
+        clean = _record_payload(tool, [dict(record, timings=[filled])])
+        self.assertEqual(tool.record_completeness_gaps(clean), [],
+                         tool.record_completeness_gaps(clean))
+
+    def test_an_arp_off_cell_still_needs_no_arm_lane(self) -> None:
+        """The gate is about the raster an ARP frame chose, so a cell with no ARP frame is exempt."""
+        tool = self.tool
+        record, timing = _mesh_cell(tool)
+        timing = _instrumented(timing, samples=6, utilization=0, shadow_state="cached")
+        payload = _record_payload(tool, [dict(record, timings=[timing])])
+        self.assertEqual(tool.record_completeness_gaps(payload), [])
+
+    def test_a_record_from_before_the_lane_is_not_quotable_for_arp_on_cells(self) -> None:
+        """``/2`` is attributed and on this very commit, and still silent about the raster.
+
+        Commit staleness is the wrong lens: the file is not out of date, it is out of vocabulary.
+        Checked on both halves of one sweep, because an arp=off cell of the same run says nothing
+        about any raster and must keep its standing.
+        """
+        tool = self.tool
+        on_record, on_timing = _arm_cell(tool, path="indexed", counters=dict(INDEXED_TALLY),
+                                         delta={"index_slots": 10}, features=CAPABLE)
+        off_record, off_timing = _arm_cell(tool, path="indexed", counters=dict(INDEXED_TALLY),
+                                           delta={"index_slots": 10}, features=CAPABLE, arp="off")
+        payload = _record_payload(tool, [
+            dict(on_record, timings=[on_timing]), dict(off_record, timings=[off_timing])])
+        self.assertEqual(tool.classify_record(
+            payload, current={"commit": "abc1234", "dirty": False})["cells_certified"], 2)
+        payload["provenance"]["schema"] = "gpu-frame-time-record/2"
+        for state in (on_timing, off_timing):
+            state["renderer_state"] = {k: v for k, v in state["renderer_state"].items()
+                                        if not k.startswith("arp_visibility")}
+        audit = tool.classify_record(payload, current={"commit": "abc1234", "dirty": False})
+        self.assertTrue(audit["prior_schema"], audit["schema"])
+        self.assertIn("OLDER SCHEMA", " ".join(audit["warnings"]))
+        rows = {str(row["cell"].split()[1]): row for row in audit["cells"]}
+        self.assertFalse(rows["arp=on"]["certified"], rows["arp=on"])
+        self.assertTrue(any("states no visibility arm" in gap for gap in rows["arp=on"]["gaps"]),
+                        rows["arp=on"])
+        self.assertTrue(rows["arp=off"]["certified"],
+                        "an arp=off cell drew no ARP raster, so the old schema costs it nothing")
+        self.assertEqual(audit["cells_certified"], 1, audit["cells"])
+
+    def test_the_provenance_block_names_the_device_and_the_arms(self) -> None:
+        tool = self.tool
+        record, timing = _arm_cell(tool, path="indexed", counters=dict(INDEXED_TALLY),
+                                   delta={"index_slots": 10}, features=CAPABLE)
+        provenance = tool.build_provenance(_Args(samples=6, arp="on"), [dict(record, timings=[timing])],
+                                           5.0, git={"commit": "abc1234", "dirty": False,
+                                                     "error": ""})
+        self.assertEqual(provenance["device_features"], sorted(CAPABLE), provenance["device_features"])
+        self.assertEqual(provenance["visibility_paths"], ["indexed"],
+                         "the run has to say which raster its medians priced")
+
 
 
 if __name__ == "__main__":
