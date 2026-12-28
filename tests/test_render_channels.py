@@ -2638,6 +2638,13 @@ class RenderChannelTest(unittest.TestCase):
                 "arp_lib_shadow.wgsl",
                 "arp_lib_shadow_paint.wgsl",
                 "arp_mesh.wgsl",
+                # A second entry file for the same stage, not a variant of the first:
+                # ``@builtin(primitive_index)`` is refused at the vertex stage on this
+                # backend and the enable directive is refused module-wide, so putting the
+                # indexed trio in arp_mesh.wgsl would take the shipped path down with it.
+                # SPEC 14 makes both entry files, so what they share is copied and pinned
+                # equal rather than included.
+                "arp_mesh_indexed.wgsl",
                 "arp_post.wgsl",
                 "arp_shade.wgsl",
                 "arp_shadow.wgsl",
