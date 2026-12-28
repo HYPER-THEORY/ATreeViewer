@@ -586,6 +586,15 @@ png。行 `4.3` 依赖的就是同一对，外加
 `ATREEVIEWER_GPU_CACHE_BYTES` 修改，`-1` 表示无界），第一帧之前为 `null` -- 缓存
 对象要等渲染器第一次上传时才创建，而契约 9.5 禁止在什么都没测到的地方放一个好看
 的零。
+同一区块还带着主机侧的打包流记忆（memo）计数：`geometry_payload_packs`、
+`geometry_payload_reuses`、`geometry_payload_stale`、`geometry_payload_evictions`、
+`geometry_payload_entries`、`geometry_payload_bytes` 与 `geometry_payload_max_bytes`。
+需要它们是因为缓存键含变换字节：tier D 的 146 个叶子实例只对应 3 份不同几何，却每次
+换入绘制集都未命中，于是重排那些与变换无关的流。这份 memo 与缓存条目同址复用判据，
+但独立计 1 GiB 上限，且不改设备侧预算、逐出顺序、条目身份和上面任何一个既有计数。
+一次绘制集变更的实测是 2.9–3.3 s 降到 1.18–1.23 s，`pack_vertices` 从 291 次调用变成
+0 次。与几何缓存一样，第一帧之前这些字段为 `null`；绘制集没有引入新几何的静止帧，
+`geometry_payload_packs` 必须不再增长。
 ### 等待后台加载
 
 `load` 会一直阻塞到容器解析完成。需要保持窗口响应的驱动程序（或不得超过启动预算
