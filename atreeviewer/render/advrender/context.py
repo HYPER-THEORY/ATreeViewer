@@ -64,6 +64,7 @@ __all__ = [
     "ArpFrameContext",
     "ArpTargetPool",
     "ArpContextError",
+    "cache_revision_of",
     "hiz_mip_count",
     "screen_textures_for",
     "shadow_textures_for",
@@ -84,8 +85,31 @@ _DFAO_FALLBACK = 64
 
 # Usage masks, spelled out per format because the sets differ and a storage binding that
 # is not on the texture fails at ``encoder.finish``, i.e. after the whole frame is encoded.
+# The two SPEC 5.1 flags below, and no ``COPY_SRC``: a decision rather than a gap. Nothing in
+# the tree copies from a texture under this mask, and the one target of it that is read at all
+# is read by sampling -- the visibility texels are counted by a compute pass over
+# ``visibility_view``, in ``tests/test_advrender_stages.py::_occupied_texels``, which is written
+# that way because a straight copy of this target is refused. ``smaa_edge``, ``smaa_weights``
+# and the two shadow moment maps are per-frame intermediates no caller downloads. Measured on
+# wgpu-py 0.33.0, that refusal raises ``GPUValidationError`` out of ``wgpuCommandEncoderFinish``
+# -- loud, and scoped to the encoder rather than the device. A debug channel wanting raw texels
+# adds the bit here, and knows it is adding it to five textures at once; narrowing the mask to
+# ``visibility`` alone is the cheaper change and belongs to the slice that has a reader.
 _USAGE_VISIBILITY = int(wgpu.TextureUsage.RENDER_ATTACHMENT) | int(
     wgpu.TextureUsage.TEXTURE_BINDING)
+# Same two flags, and this is the mask where the bit costs the most to ask for: it lands on
+# both ``depth32float`` attachments of a set -- ``depth`` here and ``arp-shadow-depth`` in
+# ``_build`` -- and a depth attachment is the shape a driver is likeliest to price for a copy.
+# The shipped renderer draws the same line on its own pair: the target ``read_pixels``
+# downloads carries ``COPY_SRC`` (``renderer.py:1621``) and ``atree-depth`` does not
+# (``renderer.py:1633``). This device does take the bit -- ``depth32float`` with
+# ``COPY_SRC`` was created and copied back without complaint on wgpu-native -- so asking
+# for it here would be a widening and not a fix. It is declined because nothing needs it:
+# the depth values already reach the host twice over without a texel download, through the
+# hi-z chain, whose level 0 is written from ``targets.depth_view``
+# (``HizStage.encode``) and which carries ``COPY_SRC`` for it just below, and through the
+# shadow stage, which paints its depth map into an ``r32float`` field for exactly this reason
+# (``shadow.FIELD_FORMAT``). Both sample or paste; neither copies the attachment.
 _USAGE_DEPTH = int(wgpu.TextureUsage.RENDER_ATTACHMENT) | int(
     wgpu.TextureUsage.TEXTURE_BINDING)
 _USAGE_HDR = int(wgpu.TextureUsage.RENDER_ATTACHMENT) | int(
@@ -109,6 +133,29 @@ _USAGE_FIELD = int(wgpu.TextureUsage.TEXTURE_BINDING) | int(wgpu.TextureUsage.CO
 
 class ArpContextError(RuntimeError):
     """An ARP context or target pool was used outside the window in which it is valid."""
+
+
+def cache_revision_of(ctx: Any) -> int:
+    """The revision a cache that outlives one frame may be keyed on.
+
+    A stage's reusable product -- a shadow map, a bind group, a DFAO volume -- is a
+    function of what it *reads*, and the camera is not among those inputs for a map painted
+    in the light basis or a group that names buffers and views. ``scene_revision`` cannot
+    answer that question because the camera shares the frame uniform block it is derived
+    from; ``content_revision`` is the same block with the camera's lanes cut out, and it is
+    what this function hands back.
+
+    ``-1`` -- the field's default -- means the caller reports no content counter at all, and
+    the answer falls back to ``scene_revision``. That direction matters: a hand-made or
+    pre-split context then keys a cache on every change it can see, exactly as it did before
+    the two counters existed, rather than loosening a cache nobody audited. A caller that
+    DOES report the field and leaves it unchanged is making a positive claim -- nothing
+    outside the camera lanes moved -- and the cache is allowed to act on it.
+    """
+    value = int(getattr(ctx, "content_revision", -1))
+    if value < 0:
+        return int(getattr(ctx, "scene_revision", 0) or 0)
+    return value
 
 
 def hiz_mip_count(width: int, height: int) -> int:
@@ -295,6 +342,14 @@ class ArpFrameContext:
         A caller's request to drop the history for this frame, whatever the revision
         counters say. Used for the cases only the caller can see: an asset swap, a
         representation change, a camera the utility layer reports as a jump.
+    ``content_revision``
+        The third of the three revision counters, and the only one a cross-frame *cache*
+        may gate on. ``scene_revision`` moves when any byte of the renderer's frame uniform
+        moves, and the camera owns the first 36 lanes of that block, so an orbit moves it;
+        this one moves when a byte outside them does. ``-1`` means the caller reports no
+        separate counter, which is the pre-split shape and resolves to ``scene_revision``
+        through :func:`cache_revision_of`. See ``pipeline._sync_state`` for what each
+        counter is allowed to throw away.
     ``targets``
         Filled by the pipeline during ``render``; a stage reads its textures off it.
     """
@@ -312,6 +367,9 @@ class ArpFrameContext:
     height: int = 0
     scene_revision: int = 0
     camera_revision: int = 0
+    #: ``renderer._content_revision``: the frame uniform with the camera's 36 lanes cut out
+    #: of the signature. ``-1`` = not reported, so a cache falls back to ``scene_revision``.
+    content_revision: int = -1
     frame_index: int = 0
     jitter: Tuple[float, float] = (0.0, 0.0)
     scene_aabb: Tuple[Any, Any] = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))

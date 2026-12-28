@@ -1777,21 +1777,28 @@ class TestArpFrame(unittest.TestCase):
                          "a settled frame still asks the viewport for convergence frames")
 
     def test_a_camera_move_clears_the_history_and_the_picture_comes_back(self):
-        """The guard is a filter, not a mute: a frame that moved has to restart.
+        """The guard is a filter, not a mute -- and the reset is two actions, not one.
 
         Three arms, each a change the GPU can see, each measured against one converged
         renderer. A moved camera matrix (what an orbit, a pan and a zoom all are), a channel
-        the shading pass reads, and a draw list that changed shape. Each has to bill a
-        ``"scene revision"`` reset, drop the history below the target, ask the viewport for
-        the frames back -- and then converge again, which is the half that says the reset
-        cost nothing permanent.
+        the shading pass reads, and a draw list that changed shape. Each has to clear the
+        temporal history, ask the viewport for the frames back -- and then converge again,
+        which is the half that says the clear cost nothing permanent.
+
+        What separates them is the second action. The channel and the draw list move bytes the
+        cached products are made of, so they bill a ``"scene revision"`` reset and a cache drop.
+        The camera moves 36 lanes of the frame uniform and nothing a shadow map, a bind group
+        or a DFAO volume reads, so it bills ``"camera revision"`` and drops no cache at all --
+        which is the owner's ruling, and this is the live-pipeline case that keeps it honest:
+        the same frame has to still restart the accumulation and still re-converge, so the
+        narrower action cannot be an excuse for a stale picture.
         """
-        for name, apply_change in (
+        for name, apply_change, drops_caches in (
                 ("camera", lambda r: r.set_camera(
                     np.asarray(r._camera["view"], np.float32) * 0.9,
-                    r._camera["proj"], r._camera["eye"])),
-                ("channel", lambda r: r.set_channel("material_id")),
-                ("draw list", lambda r: r.set_items([])),
+                    r._camera["proj"], r._camera["eye"]), False),
+                ("channel", lambda r: r.set_channel("material_id"), True),
+                ("draw list", lambda r: r.set_items([]), True),
         ):
             renderer = self.new_renderer()
             state = arp_params.defaults()
@@ -1804,9 +1811,30 @@ class TestArpFrame(unittest.TestCase):
             apply_change(renderer)
             renderer.render()
             after = renderer.stats()["arp"]["pipeline"]
-            self.assertGreater(after["resets"].get("scene revision", 0),
-                               before["resets"].get("scene revision", 0),
-                               "%s: a real change reset nothing: %s" % (name, after["resets"]))
+            self.assertGreater(after["history_clears"], before["history_clears"],
+                               "%s: a real change cleared no history: %s"
+                               % (name, after["resets"]))
+            if drops_caches:
+                self.assertGreater(after["resets"].get("scene revision", 0),
+                                   before["resets"].get("scene revision", 0),
+                                   "%s: a real change reset nothing: %s"
+                                   % (name, after["resets"]))
+                self.assertGreater(after["cache_drops"], before["cache_drops"],
+                                   "%s: a content change kept every cache" % name)
+            else:
+                self.assertGreater(after["resets"].get("camera revision", 0),
+                                   before["resets"].get("camera revision", 0),
+                                   "%s: an orbit cleared nothing at all: %s"
+                                   % (name, after["resets"]))
+                self.assertNotIn("scene revision", after["resets"],
+                                 "%s: an orbit was billed as a scene change: %s"
+                                 % (name, after["resets"]))
+                self.assertEqual(before["cache_drops"], after["cache_drops"],
+                                 "%s: an orbit dropped a cache the camera cannot invalidate"
+                                 % name)
+                self.assertEqual({"reasons": "camera revision", "caches": ""},
+                                 after["last_reset"],
+                                 "%s: the report cannot tell the two actions apart" % name)
             self.assertLess(after["history_frames"], arp_pipeline.ARP_CONVERGENCE_FRAMES,
                             "%s: the history kept %d samples across a change"
                             % (name, after["history_frames"]))

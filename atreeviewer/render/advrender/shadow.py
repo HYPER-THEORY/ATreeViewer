@@ -67,6 +67,8 @@ import numpy as np
 
 import wgpu
 
+from .context import cache_revision_of
+
 #: The ArpShadow block is 32 float lanes / 128 bytes (``arp_abi.wgsl``). The count is a
 #: constant here rather than a struct read off disk, because the buffer size has to exist
 #: before any shader text is read.
@@ -1404,12 +1406,21 @@ class ShadowStage:
     def encode(self, encoder: Any, ctx: Any, targets: Any) -> None:
         """Record one frame's shadow work into ``encoder``.
 
-        This is the reuse point. When the scene revision, the resolution, the light, the
+        This is the reuse point. When the content revision, the resolution, the light, the
         volume extent, the variant -- filter, tap count and, for vsm, the moment blur radius --
         and the caster count are all unchanged, no pass is
         opened, no draw is issued and no buffer is written, and ``stats()["shadow_reused"]``
         grows instead. The draw count is what makes that provable rather than asserted: a
         cache hit leaves ``shadow_draw_calls`` where it was.
+
+        The revision named in the key is ``cache_revision_of(ctx)``, not ``scene_revision``.
+        A depth map is painted along the light axis over the caster set; ``paint`` reads no
+        viewer matrix, and nothing in :meth:`_cache_key` is derived from one -- the light
+        trio, the extent, the fit centre and the draw signature are all scene state. The
+        whole-block counter moves for a camera push as well, because the camera shares the
+        frame uniform the renderer derives it from, and keying on it made an orbit repaint a
+        map whose bytes were provably identical. A context that reports no content revision
+        falls back to the scene one, so a hand-made frame keeps the wider behaviour.
         """
         started = time.perf_counter()
         try:
@@ -1433,7 +1444,7 @@ class ShadowStage:
             # could add would be silent for exactly the frames a still session spends.
             self._report_blur(edge)
             key = self._cache_key(
-                int(getattr(ctx, "scene_revision", 0) or 0),
+                cache_revision_of(ctx),
                 state,
                 center,
                 radius,
@@ -1517,7 +1528,9 @@ class ShadowStage:
     ) -> Tuple[Any, ...]:
         """The section 5.3 identity of a map's contents.
 
-        ``(revision, res, dir_hash, extent)`` is the contract's tuple; the variant and the
+        ``(revision, res, dir_hash, extent)`` is the contract's tuple, on the *content*
+        revision (``context.cache_revision_of``) because that is the half of the frame the
+        tuple's other members are a function of; the variant and the
         caster count are added because both change what the map holds -- a vsm frame needs
         the moment pair painted, and a draw set that gained a range gained a caster. The blur
         radius joins the variant for the same reason and no other: it is a value the vsm map is
@@ -1708,7 +1721,17 @@ class ShadowStage:
         }
 
     def reset(self, reason: str) -> None:
-        """Drop the reuse cache so the next frame repaints. Contents stay resident."""
+        """Drop the reuse cache so the next frame repaints. Contents stay resident.
+
+        A cache-dropping action only, under the split in ``pipeline._sync_state``: a frame
+        that moved the camera and nothing else does not reach here. That is the correct
+        reach, not a licence -- the map this key describes is painted along the light axis
+        over the caster set, and :meth:`_cache_key` reads no viewer quantity and no
+        ``camera_revision``, so the entry that survives the orbit is the entry the orbit
+        would have repainted byte for byte. The note is what keeps the claim checkable: it is
+        appended only when a key was actually dropped, so a session that only turned the
+        camera leaves no "cache dropped" line in ``notes()`` to be read as one.
+        """
         if self._painted_for is not None:
             self._notes.append("shadow map cache dropped: %s" % one_line(reason)[:96])
         self._painted_for = None

@@ -47,15 +47,18 @@ crosses at all. Keying that dedup on ``id(geo)`` instead cost the shipped cherry
 attribute slices for 3 distinct payloads -- 2 392 636 416 bytes of ``arp_vertices`` against
 the 2 147 483 644 byte ceiling this device binds at -- which is the defect :func:`plan`
 closes and :func:`binding_problems` refuses to hide. That preference has one
-condition: the shared upload does not ask for ``COPY_SRC`` (``geometry.py:1389`` creates the
-vertex buffer ``VERTEX|COPY_DST`` and ``geometry.py:1401`` the index buffer ``INDEX|COPY_DST``,
-and on wgpu-py 0.33.0 a copy from either is refused by ``wgpuCommandEncoderFinish``). A
-geometry whose buffers cannot be named as a copy source is therefore staged from the decoded
-geometry instead, through the very same :func:`atreeviewer.render.geometry.build_vertex_block`
-that filled the shipped buffers, and the build says so in a note and in
-``counts["cpu_staged"]``. A geometry that can be neither copied nor re-packed is dropped,
-counted in ``counts["dropped"]`` and named in a note, because contract 10.3 forbids letting a
-frame lose geometry silently.
+condition, which is the source's: the buffer has to carry ``COPY_SRC``, and the shared upload
+does ask for it (``geometry._buffer_set_for`` creates ``VERTEX|COPY_DST|COPY_SRC`` and
+``INDEX|COPY_DST|COPY_SRC``). The bit is what the fallback is for rather than decoration -- on
+wgpu-py 0.33.0 a copy from a buffer without it is refused by ``wgpuCommandEncoderFinish`` with
+a ``GPUValidationError``, measured, and it is refused at ``finish()`` for the whole encoder, so
+one uncopyable payload would take the rest of the merged set down with it. A geometry whose
+buffers cannot be named as a copy source -- a borrowed table, a hand-made one -- is therefore
+staged from the decoded geometry instead, through the very same
+:func:`atreeviewer.render.geometry.build_vertex_block` that filled the shipped buffers, and the
+build says so in a note and in ``counts["cpu_staged"]``. A geometry that can be neither copied
+nor re-packed is dropped, counted in ``counts["dropped"]`` and named in a note, because contract
+10.3 forbids letting a frame lose geometry silently.
 
 Contracts this module keeps
 ---------------------------

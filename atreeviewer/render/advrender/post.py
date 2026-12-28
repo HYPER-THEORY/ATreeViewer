@@ -895,6 +895,23 @@ class PostStage:
         return out
 
     def reset(self, reason: str) -> None:
+        """Drop the accumulation AND the borrowed history pair: a cache-dropping action.
+
+        The two halves are different claims and they arrive here together only because the
+        caller that reaches this method always means both. ``_clear`` retires the accumulated
+        image -- the history is a picture of a view, so any reason at all voids it, and this
+        stage voids it on its own from :meth:`_encode_inner` (the ``scene_revision``, resize,
+        TAA-toggle and camera-jump gates) whether or not the pipeline asks.
+        ``_drop_borrowed_views`` retires an *object*, the pair lent by the holder at the
+        extent it was built for, and only an extent change or a teardown can make it the
+        wrong object.
+
+        That is the audit result for a camera-only frame, which no longer calls this method:
+        the history still clears, through the stage's own gate, and the borrowed pair stays
+        bound because the extent that sized it did not move. ``_encode_inner`` drops it on
+        any ``self._size`` change of its own, so the re-adoption rule the resize fix rests on
+        does not depend on reaching ``reset`` at all.
+        """
         self._clear(single_line_ascii(reason) or "reset")
         # The caller resets for a size change it detected on the holder, and the borrowed
         # pair belongs to that holder: forget it so the next frame adopts the pair of the

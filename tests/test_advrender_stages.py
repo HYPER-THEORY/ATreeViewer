@@ -841,9 +841,9 @@ class RealFrameTest(unittest.TestCase):
                                         self.HEIGHT)
         self.addCleanup(renderer.dispose)
         # Held on the instance rather than in a local, and the reason is a lifetime: the
-        # uploaded ``GpuGeometry`` keeps its source behind ``owner``, a weakref, and ARP merges
-        # its streams from those CPU bytes because the shared upload carries no ``COPY_SRC``
-        # (``render/geometry.py:1389``). A local here dies when this method returns, the merge
+        # uploaded ``GpuGeometry`` keeps its source behind ``owner``, a weakref, and a frame
+        # that borrows the table has to re-pack from those CPU bytes whenever the buffers are
+        # not legal copy sources. A local here dies when this method returns, the merge
         # finds no live source, the table comes back empty, and the frame measures a scene the
         # test still believes it built.
         self.geometry = self._fake.cube_geometry(representation_index=11, half=0.7)
@@ -988,16 +988,18 @@ class RealFrameTest(unittest.TestCase):
             self.assertNotIn(slot, route, "a switch that was off reached the route")
         self.assertTrue(stats["passes"]["visibility"]["encoded"], stats["passes"])
 
-    def test_a_table_that_could_not_merge_the_scene_reports_the_empty_frame(self):
-        """The one scene shape where every pass succeeds and the picture is sky.
+    def test_a_released_source_still_merges_because_the_upload_is_a_copy_source(self):
+        """The released-asset case, which the device copy path no longer strands.
 
-        ``_renderer`` keeps the source object alive on purpose; letting go of it here is the
-        released-asset case, and it is not hypothetical -- this fixture measured a green frame
-        with nothing in it until the note was added. The shipped draw list still holds its one
-        draw, the vertex and index buffers are still alive on the device, and the only thing
-        that knows the ARP table came out empty is the builder that refused the merge, because
-        each stage is handed the table it is expected to rasterise. Contract 10.71 refuses a
-        null that reads as a value; the same rule refuses an empty table that reads as a frame.
+        ``_renderer`` keeps the source object alive because a host side re-pack needs it. This
+        frame does not re-pack: ``geometry._buffer_set_for`` carries ``COPY_SRC``, so
+        ``sources._stage`` copies the attribute and index streams on the device and the merge
+        needs only the buffers -- which the live ``GpuGeometry`` still holds. The shipped draw
+        list kept its one draw across the collection, so an ARP table that came out empty here
+        would be the parity break, not the answer. What a released *entry* costs the table is
+        still refused and still noted: ``buffer_unusable`` drops the record, and the note lane
+        for a table that merged nothing is pinned in ``tests/test_advrender_sources.py`` by
+        :meth:`PlanTableTest.test_a_geometry_with_no_source_and_no_copy_src_is_dropped`.
         """
         renderer = self._renderer()
         del self.geometry
@@ -1012,10 +1014,10 @@ class RealFrameTest(unittest.TestCase):
         self.assertEqual(1, len(renderer._draws),
                          "the shipped path lost its draw too, so this is not the arp merge alone")
         notes = renderer._arp.arp_stats()["notes"]
-        self.assertTrue(any("draw table" in note for note in notes),
-                        "a table that merged nothing left no trace: %s" % notes)
-        self.assertEqual(0, self._occupied_texels(renderer),
-                         "the refused geometry somehow reached the visibility buffer")
+        self.assertFalse(any("draw table" in note for note in notes),
+                         "the merge refused a geometry the device still holds: %s" % notes)
+        self.assertGreater(self._occupied_texels(renderer), 0,
+                           "a copyable upload left the visibility buffer empty")
 
 
 if __name__ == "__main__":

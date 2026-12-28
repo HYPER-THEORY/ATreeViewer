@@ -1,7 +1,10 @@
 """The ARP frame order, switch routes, failure policy and target lifetime (owner dev6).
 
 Nothing in ``atreeviewer/render/advrender`` besides ``params``, ``context`` and ``pipeline``
-is needed to run this file: every stage is a stub that writes down what it was asked to do.
+is needed to run this file -- with one exception, :class:`ArpResetSplitTest`, which asks the
+real ``ShadowStage`` for its reuse key and hands it a device object no method of this file
+ever calls, because the key is pure arithmetic and that key is precisely what an orbit has to
+leave alone. Every other stage is a stub that writes down what it was asked to do.
 That is the point. SPEC 6.2 fixes six methods, so the orchestrator can be pinned against a
 recorder long before dev3, dev4 and dev5 land, and a merge that changes a stage's internals
 cannot quietly change the frame.
@@ -19,12 +22,17 @@ What the cases decide, in order:
 5. ``dispose`` reaches each stage object once, is idempotent, and a later frame is refused
    with a message that says what was refused
 6. an extent change rebuilds the target set, clears the history and resets the stages
-7. ``context`` allocates and releases as many device objects as it created, on a real device
-8. the frame ends on the surface the caller owns: the tone map is the last pass, it is
+7. SPEC 5.2's invalidation is two actions and every reason is classified between them: a
+   camera push clears the temporal history without reaching one stage's ``reset``, while a
+   parameter change, a content change, a resize and a caller request drop the caches as well.
+   The report counts the two apart, and the shadow reuse key is what proves the camera half is
+   a cache that survived rather than a picture that went stale.
+8. ``context`` allocates and releases as many device objects as it created, on a real device
+9. the frame ends on the surface the caller owns: the tone map is the last pass, it is
    handed the view it was given, and the pool never allocates a target of its own
-9. ``pipeline`` and ``context`` never reach the channel table, the debug overlay, the
-   renderer, or a second MSAA probe -- the four things SPEC 5 says an ARP frame must not
-   touch
+10. ``pipeline`` and ``context`` never reach the channel table, the debug overlay, the
+    renderer, or a second MSAA probe -- the four things SPEC 5 says an ARP frame must not
+    touch
 
 No pytest (contract 7), every line ASCII. The device cases skip with a reason when wgpu has
 no adapter, the same rule ``tests/test_render_msaa.py`` states; the ordering cases need no
@@ -46,6 +54,8 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(_HERE)
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
+
+import types  # noqa: E402
 
 from atreeviewer.render.advrender import context as ctx_mod  # noqa: E402
 from atreeviewer.render.advrender import params as arp_params  # noqa: E402
@@ -949,6 +959,13 @@ class ArpHistoryTest(unittest.TestCase):
         self.assertEqual(0, shared.dispose_calls)
 
     def test_a_camera_revision_change_clears_the_history(self):
+        """A moved camera is a history action; section 7 pins that it is not a cache action.
+
+        The assertion that used to close this case -- that the temporal stage was handed a
+        ``"camera revision"`` reset -- was the single-action shape, and it asked a stage to
+        throw away a product for the one change that cannot reach it. The history half stays
+        exactly as demanding as it was.
+        """
         pipe, stages, _log = build()
         draw(pipe, camera_revision=1)
         draw(pipe, camera_revision=1)
@@ -957,7 +974,7 @@ class ArpHistoryTest(unittest.TestCase):
         self.assertEqual(1, pipe._history_frames)
         self.assertEqual([False, True, False], stages["taa"].seen_history,
                          "the frame after a camera jump read the pre-jump history")
-        self.assertIn("camera revision", stages["taa"].reset_calls)
+        self.assertEqual(["camera revision"], list(pipe._resets))
 
     def test_a_scene_revision_change_clears_the_history(self):
         pipe, stages, _log = build()
@@ -1026,7 +1043,221 @@ class ArpHistoryTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# 7. reporting surface
+# 7. the two reset actions
+# ---------------------------------------------------------------------------
+
+
+def _caster_set(count):
+    """A draw set the shadow reuse key can name, with no device and no buffer behind it."""
+    return types.SimpleNamespace(
+        records=tuple(range(count)),
+        table_buffer=object(), vertex_buffer=object(), index_buffer=object())
+
+
+class ArpResetSplitTest(unittest.TestCase):
+    """SPEC 5.2 split in two: clearing the temporal history, and dropping the caches.
+
+    The pipeline used to answer every invalidation reason with the same action, so an orbit --
+    which moves the camera and nothing a cached product is a function of -- discarded a painted
+    shadow map, a built bind group and a filled DFAO volume along with the accumulated image.
+    These cases pin the two actions apart on the reason each one earns, on the report that has
+    to say which of them ran, and on the product whose survival is the actual risk: the shadow
+    map, keyed on light and caster set, which has to survive an orbit and must not survive a
+    new caster.
+
+    Device free. ``content_revision`` on the context is the seam's contract, pinned in
+    ``tests/test_advrender_seam.py``: the renderer moves ``scene_revision`` for a camera push
+    because the camera owns 36 lanes of the frame uniform, and leaves the content counter
+    alone for it.
+    """
+
+    def test_a_camera_only_frame_clears_history_and_calls_no_stage_reset(self):
+        pipe, stages, _log = build()
+        draw(pipe, scene_revision=1, camera_revision=1, content_revision=1)
+        draw(pipe, scene_revision=1, camera_revision=1, content_revision=1)
+        self.assertEqual(2, pipe._history_frames)
+        # The orbit: the camera counter moves, and the whole-block counter moves with it
+        # because the camera shares the uniform. The content counter does not move.
+        draw(pipe, scene_revision=2, camera_revision=2, content_revision=1)
+        self.assertEqual(1, pipe._history_frames,
+                         "a camera move kept the accumulation across the move")
+        self.assertEqual(["camera revision"], list(pipe._resets))
+        self.assertEqual(1, len(pipe._pool.history_clears),
+                         "the history pair was not invalidated for the camera move")
+        for name, stage in stages.items():
+            self.assertEqual([], stage.reset_calls,
+                             "slot %s was told to drop its cache for a camera move" % name)
+        stats = pipe.arp_stats()
+        self.assertEqual(1, stats["history_clears"], "the history clear went uncounted")
+        self.assertEqual(0, stats["cache_drops"], "a camera move counted as a cache drop")
+        self.assertEqual({"reasons": "camera revision", "caches": ""}, stats["last_reset"])
+
+    def test_a_light_move_clears_the_history_and_drops_the_caches(self):
+        """``light.dir`` is lane 36 or higher, so it is content: both actions run."""
+        pipe, stages, _log = build()
+        draw(pipe, scene_revision=1, camera_revision=1, content_revision=1)
+        draw(pipe, scene_revision=2, camera_revision=1, content_revision=2)
+        self.assertEqual(1, pipe._history_frames)
+        self.assertEqual(1, len(pipe._pool.history_clears))
+        for name in ("shadow", "taa", "gtao", "composite"):
+            self.assertEqual(["content revision+scene revision"], stages[name].reset_calls,
+                             "slot %s kept its cache across a content change" % name)
+        stats = pipe.arp_stats()
+        self.assertEqual(1, stats["history_clears"])
+        self.assertEqual(1, stats["cache_drops"])
+
+    def test_a_resize_clears_the_history_and_drops_the_caches(self):
+        pipe, stages, _log = build()
+        draw(pipe, scene_revision=1, camera_revision=1, content_revision=1)
+        draw(pipe, scene_revision=1, camera_revision=1, content_revision=1,
+             width=OTHER_WIDTH, height=OTHER_HEIGHT)
+        self.assertEqual(1, pipe._history_frames)
+        self.assertEqual(["resize"], stages["shadow"].reset_calls,
+                         "a new extent left the shadow map keyed to the old one")
+        self.assertEqual(["resize"], stages["taa"].reset_calls)
+        stats = pipe.arp_stats()
+        self.assertEqual(1, stats["history_clears"])
+        self.assertEqual(1, stats["cache_drops"],
+                         "a resize cleared the history without dropping a cache")
+
+    def test_the_two_actions_are_recorded_in_two_different_strings(self):
+        """An action that did not run must not be reported, and one that did must be.
+
+        The pool's reason names every invalidation the frame saw. The string a stage receives
+        names only the cache-dropping ones, so ``"camera revision"`` on its own can only be
+        read as "history cleared, caches kept", and a frame that did both says both.
+        """
+        pipe, stages, _log = build()
+        draw(pipe, scene_revision=1, camera_revision=1, content_revision=1)
+        draw(pipe, scene_revision=1, camera_revision=2, content_revision=1)
+        draw(pipe, scene_revision=1, camera_revision=3, content_revision=1,
+             width=OTHER_WIDTH, height=OTHER_HEIGHT)
+        self.assertEqual(["camera revision", "camera revision+resize"],
+                         pipe._pool.history_clears,
+                         "the history report lost which frame had only moved the camera")
+        self.assertEqual(["resize"], stages["shadow"].reset_calls,
+                         "the stage report named a cache drop the camera alone did not earn")
+        stats = pipe.arp_stats()
+        self.assertEqual(2, stats["history_clears"])
+        self.assertEqual(1, stats["cache_drops"])
+        self.assertEqual({"reasons": "camera revision+resize", "caches": "resize"},
+                         stats["last_reset"])
+
+    def test_a_caller_request_and_a_parameter_change_both_drop_caches(self):
+        """The two reasons left, both of which the revision counters cannot localise."""
+        pipe, stages, _log = build()
+        draw(pipe, scene_revision=1, camera_revision=1, content_revision=1)
+        ctx = draw(pipe, scene_revision=1, camera_revision=1, content_revision=1)
+        ctx.reset_history = True
+        pipe.render(RecordingEncoder(), ctx)
+        self.assertEqual(["caller request"], stages["shadow"].reset_calls)
+        self.assertEqual(1, pipe.arp_stats()["cache_drops"])
+        state = make_state()
+        state["shadow.mode"] = "vsm"
+        draw(pipe, state=state, scene_revision=1, camera_revision=1, content_revision=1)
+        self.assertEqual(["caller request", "parameter change"],
+                         stages["shadow"].reset_calls,
+                         "a switch change never reached the shadow cache")
+        self.assertEqual(2, pipe.arp_stats()["cache_drops"])
+
+    def test_a_scene_move_the_content_counter_cannot_explain_still_drops_caches(self):
+        """The conservative edge of the table, in both directions it has to be conservative.
+
+        A context that reports no content revision (``-1``, the pre-split shape) resolves
+        through ``cache_revision_of`` to ``scene_revision``, so a moved scene has no narrower
+        story and keeps the full action. A context that DOES report one, with the scene moved
+        and neither the camera nor the content to account for it, is a frame whose counters
+        disagree -- and a disagreement is not a licence to keep a cache.
+        """
+        for label, over in (("unreported", {}), ("unexplained", {"content_revision": 1})):
+            pipe, stages, _log = build()
+            draw(pipe, scene_revision=1, camera_revision=1, **over)
+            draw(pipe, scene_revision=5, camera_revision=1, **over)
+            self.assertEqual(["scene revision"], stages["shadow"].reset_calls,
+                             "%s: a scene move with no content story dropped nothing" % label)
+            self.assertEqual(1, pipe.arp_stats()["cache_drops"],
+                             "%s: the cache drop went uncounted" % label)
+
+    def test_every_reason_the_pipeline_emits_is_classified_by_name(self):
+        """An unclassified reason drops caches, and the table is the audit trail of that.
+
+        ``RESET_ACTIONS`` is the one place the classification is written down. A reason added
+        to ``_sync_state`` without a row keeps today's behaviour by default, and this case is
+        what stops the table from quietly drifting away from the names the method emits.
+        """
+        self.assertEqual(
+            set(("parameter change", "scene revision", "content revision",
+                 "camera revision", "resize", "caller request")),
+            set(pipe_mod.RESET_ACTIONS),
+            "the reset action table no longer names every reason _sync_state can emit")
+        self.assertFalse(pipe_mod.RESET_ACTIONS["camera revision"],
+                         "a camera move is back to dropping caches")
+        self.assertTrue(pipe_mod.reset_drops_caches("a name nobody classified"),
+                        "an unknown reason stopped dropping caches by default")
+
+    def test_the_shadow_key_survives_an_orbit_and_repaints_for_a_new_caster(self):
+        """The product the split exists for, on the key ``encode`` actually compares.
+
+        :meth:`ShadowStage.encode` skips the paint while :meth:`ShadowStage._cache_key` repeats,
+        and the revision member of that key is ``context.cache_revision_of``. So a camera push
+        cannot move it -- and the caster set and the light are members in their own right, so
+        they still can. Were that second half false the split would not be a cache that
+        survived, it would be a shadow map painted for a scene that is gone.
+        """
+        from atreeviewer.render.advrender import shadow as shadow_mod
+        stage = shadow_mod.ShadowStage(object(), adapter=None)
+        state = make_state()
+        lit_elsewhere = dict(state)
+        lit_elsewhere["light.dir"] = (0.2, 1.0, 0.35)
+        edge = stage.map_edge(None, 1024)
+
+        def key(content, camera, draws, at=state):
+            return stage._cache_key(
+                ctx_mod.cache_revision_of(types.SimpleNamespace(
+                    scene_revision=content + camera, content_revision=content)),
+                at, (0.0, 0.0, 0.0), 1.0, draws, None, edge)
+
+        casters = _caster_set(3)
+        orbit = key(7, 2, casters)
+        self.assertEqual(key(7, 3, casters), orbit,
+                         "a camera push moved the shadow reuse key, so an orbit repaints")
+        self.assertEqual(key(7, 9, casters), orbit,
+                         "the reuse of a map depends on how far the camera went")
+        self.assertNotEqual(key(8, 3, casters), orbit,
+                            "a content move changed no shadow key")
+        self.assertNotEqual(key(7, 3, _caster_set(4)), orbit,
+                            "a draw set that gained a caster reused the old shadow map")
+        self.assertNotEqual(key(7, 3, casters, at=lit_elsewhere), orbit,
+                            "a moved light reused a map painted along the old axis")
+
+    def test_a_camera_only_frame_leaves_no_cache_dropped_note(self):
+        """The notes lane is the product-visible half of the honesty requirement.
+
+        ``ShadowStage.reset`` appends "shadow map cache dropped: <reason>" only when it had a
+        key to lose, and the pipeline forwards stage notes into ``notes()``. An orbit reaches
+        no ``reset``, so it cannot leave a line claiming a drop; a content change reaches one,
+        and the line has to be there.
+        """
+        class _Noting(StubStage):
+            def reset(self, reason):
+                StubStage.reset(self, reason)
+                self.notes_given.append("map cache dropped: %s" % reason)
+
+        log = []
+        stage = _Noting("shadow", log)
+        pipe = make_pipeline({"shadow": stage})
+        draw(pipe, scene_revision=1, camera_revision=1, content_revision=1, log=log)
+        draw(pipe, scene_revision=1, camera_revision=2, content_revision=1, log=log)
+        self.assertEqual([], [line for line in pipe.notes() if "dropped" in line],
+                         "an orbit reported a cache drop the split says never happened")
+        draw(pipe, scene_revision=2, camera_revision=2, content_revision=2, log=log)
+        self.assertEqual(["map cache dropped: content revision+scene revision"],
+                         [line for line in pipe.notes() if "dropped" in line],
+                         "a content drop left the note lane silent")
+
+
+# ---------------------------------------------------------------------------
+# 8. reporting surface
 # ---------------------------------------------------------------------------
 
 
@@ -1561,6 +1792,19 @@ class ArpTargetPoolDeviceTest(unittest.TestCase):
         self.assertEqual(int(ctx_mod._USAGE_VISIBILITY), int(targets.visibility.usage))
         self.assertEqual(int(ctx_mod._USAGE_HIZ), int(targets.hiz.usage))
         self.assertEqual(int(ctx_mod._USAGE_FIELD), int(targets.dfao_field.usage))
+        # And what is deliberately absent from those masks. No attachment of this set other than
+        # the chain is copyable, because nothing copies from it: the visibility texels are read
+        # through a sampling compute probe, and the depth values reach the host through the hi-z
+        # chain, whose level 0 is written from ``targets.depth_view`` and which does carry the
+        # bit. wgpu-py 0.33.0 refuses an unflagged copy at ``encoder.finish()``, so a future
+        # reader widens the mask first -- and this is the assertion that makes that widening a
+        # decision rather than a quiet fix for a bug nobody had.
+        copy_src = int(wgpu.TextureUsage.COPY_SRC)
+        for name in ("visibility", "depth", "shadow_depth", "resolved", "smaa_edge"):
+            self.assertFalse(int(getattr(targets, name).usage) & copy_src,
+                             "%s took COPY_SRC, which no reader in the tree asks for" % name)
+        self.assertTrue(int(targets.hiz.usage) & copy_src,
+                        "the chain lost the COPY_SRC that HizStage.readback is built on")
 
     def test_the_hiz_chain_has_spec_s_mip_count_and_one_view_per_level(self):
         targets = self.acquire()

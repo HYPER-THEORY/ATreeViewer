@@ -1686,7 +1686,8 @@ def _clean_timing(tool, backend, granularity):
             "channel_drawn": {"drawn_as": "base_color"},
             "picture": {"coverage": 0.2, "covered_pixels": 184320,
                         "distinct_rgb_levels": 900, "black_fraction": 0.0,
-                        "all_one_colour": False, "png": "frame.png"}}
+                        "all_one_colour": False, "transparent_fraction": 0.0,
+                        "transparent_pixels": 0, "png": "frame.png"}}
 
 
 class RowValidityTest(unittest.TestCase):
@@ -2476,6 +2477,194 @@ class PictureEvidenceTest(unittest.TestCase):
         timing["picture"] = pic
         defects = self.tool.cell_defects(record, timing)
         self.assertTrue(any("could not be graded" in line for line in defects), defects)
+
+
+# -----------------------------------------------------------------------------
+# the unwritten-texel guard, on hand built pixels (no device needed)
+# -----------------------------------------------------------------------------
+
+
+class _FixedCameraSession(object):
+    """The one thing :func:`picture_evidence` asks a controller: two matrices to score against."""
+
+    def camera_matrices(self, width, height):
+        import numpy as np
+
+        eye = np.eye(4)
+        return eye, eye, eye
+
+
+class TransparentTexelGuardTest(unittest.TestCase):
+    """A grown viewport that shaded only its old extent certifies nothing.
+
+    :data:`MAX_TRANSPARENT_FRACTION` is the third picture lane and the only one of the three that can
+    see this defect, which is why the sweep printed ``ok`` over it: a 1280x720 frame holding 15 334
+    texels no pass ever wrote measures coverage 0.0266 -- above :data:`MIN_COVERAGE_FRACTION`, because
+    the tree is still drawn inside the extent the bypass remembered -- and 1.7% black, against a
+    darkness ceiling of :data:`MAX_BLACK_FRACTION` 95%, so neither of the two older columns had a
+    reason to object. Unwritten texels are ``(0, 0, 0, 0)``: neither dark nor empty, just unpainted.
+
+    Everything here runs on arrays built by hand. The card is shared and a millisecond is worth
+    nothing while another process holds it, so no case here quotes a timing: the ceiling passed to
+    :func:`run_verdict` is deliberately absurd, which leaves the defect lane as the only thing that
+    can move the exit code off zero. Proof against the real device, both directions: with the resize
+    re-adoption reverted, ``tools/gpu_frame_time.py --arm voxel0 --arp on --sizes 640x360,1280x720``
+    refused all four grown 1280x720 cells (15 212, 17 287, 15 224 and 17 131 alpha-0 texels; 1.65% to
+    1.88%) and exited 6; with the fix in place the same sweep prints ``0.00%`` down the whole alpha
+    column and exits 0, and the two 640x360 cells -- the size nothing grew FROM -- read 0 in both runs.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tool = _load_tool()
+
+    def _cell(self, transparent_fraction=0.0165, transparent_pixels=15212, black_fraction=0.0):
+        """A cell that is clean on every other lane, with the caller's alpha reading on its frame."""
+        record = {"arm": "voxel0", "arp": "off", "backend": "hardware",
+                  "granularity": "voxel_brick", "node_set": "leaves", "items": 146,
+                  "rows": 3, "triangles": 0, "voxels": 2336559, "nodes_named": 146,
+                  "nodes_skipped_by_arm": 0, "materials": {},
+                  "settings": {"voxel_backend": _lane("hardware"),
+                               "voxel_granularity": _lane("voxel_brick"),
+                               "channel": _lane("base_color")}}
+        timing = _clean_timing(self.tool, "hardware", "voxel_brick")
+        timing["picture"] = dict(timing["picture"], black_fraction=black_fraction,
+                                 transparent_fraction=transparent_fraction,
+                                 transparent_pixels=transparent_pixels)
+        return record, timing
+
+    def test_the_ceiling_is_room_for_a_rounding_and_nothing_else(self) -> None:
+        """Pinned to the measured shape of the defect, not to a tolerance an operator may want.
+
+        The failure this exists for measured 1.65% to 1.88% of the frame on the grown cells and 3.9%
+        in the 320x240 -> 640x480 lane of ``tools/visual_acceptance.py``, against a ceiling of 0.1%:
+        sixteen to thirty nine times over. Every frame that does NOT grow an armed viewport reads
+        exactly zero, so the ceiling buys rounding, never a defect allowed to stand.
+        """
+        self.assertEqual(self.tool.MAX_TRANSPARENT_FRACTION, 0.001)
+        self.assertLessEqual(self.tool.MAX_TRANSPARENT_FRACTION,
+                             self.tool.MAX_BLACK_FRACTION / 100.0,
+                             "an alpha ceiling looser than a hundredth of the darkness one would "
+                             "be the loudest number in the file")
+
+    def test_an_unwritten_band_is_counted_from_the_fourth_channel(self) -> None:
+        """The measure itself: 40 of 200 texels at alpha 0, and nothing else about them."""
+        import numpy as np
+
+        pixels = np.zeros((10, 20, 4), dtype=np.uint8)
+        pixels[:, :, 0] = 140
+        pixels[:, :, 2] = 200
+        pixels[:, :, 1] = np.tile((np.arange(20) * 7 % 240).astype(np.uint8), (10, 1))
+        pixels[:, :, 3] = 255
+        pixels[4:8, 2:12, 3] = 0
+        self.assertEqual(int((pixels[:, :, 3] == 0).sum()), 40,
+                         "the fixture: 4 rows x 10 columns left at alpha 0")
+
+        pic = self.tool.picture_evidence(_FixedCameraSession(), None, 20, 10, pixels=pixels)
+        self.assertEqual(pic["transparent_pixels"], 40,
+                         "the count is of texels, so a band of 4 rows x 10 columns is 40")
+        self.assertEqual(pic["transparent_fraction"], 0.2)
+        self.assertFalse(pic["all_one_colour"], "this frame is not flat, so the flat lane is busy")
+        self.assertLess(pic["black_fraction"], self.tool.MAX_BLACK_FRACTION,
+                        "and the dark lane is busy too: only the alpha lane can see this frame")
+
+    def test_a_frame_that_is_painted_all_over_measures_zero(self) -> None:
+        """The fixed path's reading, and the reason a pass here is a claim rather than a silence."""
+        import numpy as np
+
+        pixels = np.zeros((10, 20, 4), dtype=np.uint8)
+        pixels[:, :, :3] = np.random.default_rng(7).integers(30, 250, (10, 20, 3),
+                                                             dtype=np.uint8)
+        pixels[:, :, 3] = 255
+        pic = self.tool.picture_evidence(_FixedCameraSession(), None, 20, 10, pixels=pixels)
+        self.assertEqual((pic["transparent_pixels"], pic["transparent_fraction"]), (0, 0.0))
+        self.assertFalse(self.tool.cell_defects(*self._cell(0.0, 0)),
+                         "a fully painted grown frame has to be the case this guard lets through")
+
+    def test_a_readback_without_alpha_is_an_unmeasured_guard_not_a_clean_one(self) -> None:
+        """Three channels means the lane never ran, which prints ``?`` rather than a zero.
+
+        The distinction is the whole point of the column: a ``0.00%`` this instrument could not read
+        would be the same false pass it already produced twice with an unquoted ceiling. It is not
+        itself a defect -- the cell may be perfectly clean on every lane that DID run -- and it cannot
+        happen on a frame this tool measures, because ``ViewerRenderer.read_pixels`` is contracted to
+        a contiguous ``(H, W, 4)`` array, so ``alpha`` is never ``?`` for a real cell. The pin here is
+        that the column SAYS so out loud instead of reporting a tidy 0.00%.
+        """
+        import numpy as np
+
+        rgb = np.zeros((6, 6, 3), dtype=np.uint8)
+        rgb[:, :, 0] = 150
+        rgb[:, :, 1] = np.tile(np.arange(6, dtype=np.uint8) * 9, (6, 1))
+        rgb[:, :, 2] = 90
+        pic = self.tool.picture_evidence(_FixedCameraSession(), None, 6, 6, pixels=rgb)
+        self.assertIsNone(pic["transparent_fraction"])
+        self.assertIsNone(pic["transparent_pixels"])
+        record, timing = self._cell()
+        timing["picture"] = pic
+        self.assertEqual(self.tool._alpha_cell(timing), "?")
+        self.assertEqual([line for line in self.tool.cell_defects(record, timing)
+                          if "alpha 0" in line], [],
+                         "an unrunnable lane is not evidence of a defect either: %s"
+                         % self.tool.cell_defects(record, timing))
+
+    def test_the_alpha_lane_refuses_at_the_ceiling_and_only_at_it(self) -> None:
+        """Both sides of the number, because a gate that cannot pass is as useless as one that
+        cannot fail: 0.099% of a frame is rounding, 0.1% of one is a defect named with its count."""
+        for fraction, refused in ((0.0, False), (0.0009, False), (0.001, True),
+                                  (0.0165, True), (1.0, True)):
+            with self.subTest(fraction=fraction):
+                defects = self.tool.cell_defects(*self._cell(fraction, int(fraction * 307200)))
+                holes = [line for line in defects if "alpha 0" in line]
+                self.assertEqual(bool(holes), refused, defects)
+                if refused:
+                    self.assertIn("%d texels" % int(fraction * 307200), holes[0],
+                                  "the refusal has to carry the count, not just the verdict")
+
+    def test_a_frame_that_is_holes_all_the_way_over_is_still_refused(self) -> None:
+        """The three picture lanes are an ``elif`` chain, so ordering may not launder a defect.
+
+        A fully unwritten frame trips the darkness lane first and never reaches the alpha wording.
+        That is only honest while it still costs the cell its verdict, which is what this asserts:
+        whichever branch speaks, the cell is invalid.
+        """
+        record, timing = self._cell(1.0, 921600, black_fraction=1.0)
+        defects = self.tool.cell_defects(record, timing)
+        self.assertTrue(defects, "a frame of nothing at all cannot certify anything")
+        self.assertFalse(self.tool.cell_certified(record, timing, 1e9))
+
+    def test_a_holey_cell_leaves_the_run_non_zero(self) -> None:
+        """The owner's ruling as a test: this is a hard failure, not a line under the table.
+
+        ``main`` returns the code :func:`run_verdict` reads off the defect lists and the module ends
+        in ``sys.exit(main())``, so the shell answer for a sweep containing a frame of the previous
+        extent is :data:`EXIT_INVALID_CELLS`. The ceiling here is 1e9 ms so that the only thing able
+        to move the exit code off zero is the alpha defect under test -- timings are not evidence
+        while the card is shared -- and ``breach`` staying empty is the proof of that.
+        """
+        cells = [self._cell(0.0165, 15212), self._cell(0.0188, 17287)]
+        verdicts = [(rec, tim, self.tool.cell_defects(rec, tim)) for rec, tim in cells]
+        code, breach, invalid = self.tool.run_verdict(verdicts, 1e9)
+        self.assertEqual(code, self.tool.EXIT_INVALID_CELLS)
+        self.assertNotEqual(code, self.tool.EXIT_OK)
+        self.assertEqual(breach, [], "a defective cell never becomes a ceiling breach")
+        self.assertEqual(len(invalid), 2, "both grown cells are reported, not just the first")
+        self.assertIn("alpha 0", invalid[0])
+
+    def test_the_alpha_column_prints_beside_the_black_one(self) -> None:
+        """The table has to carry the guard, or a run only says it failed at the door."""
+        self.assertIn("alpha", self.tool.TABLE_HEADERS)
+        self.assertEqual(self.tool.TABLE_HEADERS.index("black") + 1,
+                         self.tool.TABLE_HEADERS.index("alpha"),
+                         "the two halves of the picture guard read as one pair")
+        record, timing = self._cell(0.0165, 15212)
+        table = self.tool.format_table([dict(record, timings=[timing])], 5.0)
+        self.assertIn("1.65%", table, "the grown frame prints its holes")
+        self.assertIn("alpha = share of the readback sitting at alpha 0", table,
+                      "the legend says what the column is and what '?' means")
+        clean, clean_timing = self._cell(0.0, 0)
+        self.assertIn("0.00%", self.tool.format_table(
+            [dict(clean, timings=[clean_timing])], 5.0))
 
 
 if __name__ == "__main__":

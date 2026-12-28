@@ -936,6 +936,40 @@ tier D 樱桃在 700x700 上动 17.6% 的纹素，只把剪切归零仍剩 4.9%�
 （`stats()["arp"]["samples"]`），出货可视化的 4x 仍只由 `render/device.msaa_sample_count()`
 一处决定。
 
+绘制表的缓存键是 `_content_revision`，不是 `_scene_revision`，这两个计数器差的就是相机：
+`pack_frame_uniform` 把 `view` 写在 0..15、`proj` 写在 16..31、`eye` 写在 32..35，所以
+`FRAME_CAMERA_LANES = 36` 就是那条分界，`_frame_content_signature` 从这条泳道往后取块签名；
+`_scene_revision` 仍取整块的答案，因为时域规则要靠它看见一次推挤，历史才重得来。`sources.plan`
+与 `sources.draw_signature` 读的是绘制列表与参数表，从不读相机，从前却拿那个含相机的计数器当它们的
+缓存键，于是拖拽的每一帧都在重新规划一份自己刚刚建好、逐字节相同的绘制表：tier D 樱桃在 1280x720
+上，轨道中的每一帧要 81 个 bind group、7 个 buffer、1 张 texture，静置的帧只要 17/0/0，而同一趟改动
+把轨道帧的宿主时间从 38.6 ms 降到 11.4 ms、把 18 帧拖拽从 18 次重建变成 18 次复用。
+`tests/test_advrender_seam.py` 的 `SceneRevisionGuardTest` 钉住另一半：显式 bump（改灯、改 mip、
+改通道、改绘制集、改材质、动地面开关）一处不少地仍然同时动两个计数器。静置的一帧仍在
+`tools/gpu_frame_time.py` 那条 5 ms 之下，负责人自测的读数是 `19b48bf` 上网格臂 1.668 ms（640x360）
+与 2.071 ms（1280x720）、体素 LOD0 3.562 与 3.900 ms，`cac079f` 之后在一张空闲的卡上（利用率 11%、
+SM 时钟 2520 MHz）重取体素 LOD0 1280x720，得中位 3.983 ms、同轮最小 3.872、最大 4.737 ms。轨道那一
+帧仍然在这条线之上，这里有意不给它写数字：那个中位数要等一次串行的复测重新认定之后才落到本页。
+多出来的是重置的代价——一次推挤仍走 `_sync_state` 的 reset 分支，阴影图整遍重画（约占这一帧的
+2.8 ms），bind group 跟着重建。负责人已裁定把"清历史"与"丢缓存"在 `_sync_state` 里拆成两件事，
+让改视角只作废时域历史、不丢掉与相机无关的缓存；那是时域策略的改动而不是缓存的改动，工作在途，
+最后这一句记的是意图，不是结果。
+
+视口长大曾经让画面的一整圈根本没被画过，这条留在这里是因为它的一般规律比缺陷本身值钱。ARP 开着，
+把视口从 640x360 拉到 1280x720，tier D 第二格约 1.6% 的纹素是 `RGBA(0,0,0,0)`，形状正是树自己的
+轮廓，连续三帧以上原样留着：文件里读到的是黑，而把 alpha 叠在白底上的聊天看图窗口把它显示成白。
+管线是看见这次重设尺寸的——`AdvRenderPipeline._sync_state` 从持有者读出新的 extent、记下 "resize"、
+逐段 `reset`，`ArpTargetPool` 也交出一整组新的 1280x720 靶；没跟上的是 post 那一遍：它的 TAA 历史对
+是从上一位持有者那里借来的，借来的东西仍留着旧的 extent，而 `cs_taa` 与 `fs_tone` 由新的相机块驱动，
+屏幕泳道给出的纹素坐标夹到新 extent。放大因此留下一圈从没被写过的环，缩小不留——借来的大纹理照样
+盖得住小画面；`textureLoad` 也不做边界检查，越界答 `vec4(0)`，那正是透明黑，而天空由 `fs_tone_bg`
+程序化画出，所以脏的只有树。修法是认领而不是记住：`_drop_borrowed_views` 解绑借来的 view 而不销毁
+原物，resize 分支与 `reset()` 都走它，`_ensure_history_views` 按对象身份重新认领，不再"见着就返回"
+（`tests/test_advrender_post.py` 的 `TestArpPostExtent` 逐条钉住重设之后每个绑定都取新 extent）。
+留在本页的规律是：从别的持有者那里借来的一条 view 仍然是按尺寸定身份的状态，"我已经绑了个东西"
+不等于"我绑对了那个东西"。ARP 关掉时出货路径全程逐字节相同，像素基线也一动没动
+（`5 compared, 0 drifted`）。
+
 参数表是 49 个键，下面这张就是全部，次序取 `params.ARP_PARAMS` 的声明顺序，也就是面板里
 `params.ARP_GROUPS` 那 9 个分组的次序；逐键的一句话在 `arp <key>` 回答的 `param.description`
 里，这里只钉类型、默认与合法取值。越界是拒绝而不是夹紧，`count` 与 `mode` 只接受候选之一，
