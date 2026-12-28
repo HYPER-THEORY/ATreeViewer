@@ -15,9 +15,12 @@
 //   vs_post           fullscreen triangle for the three fragment entries below
 //   fs_smaa_edge      edge detect: second-derivative corner strength per axis
 //   fs_smaa_weights   blend weights from the edge map (degrade path, TAA off)
-//   fs_tone           exposure -> tone operator -> contrast -> encode into the
-//                     existing single-sample colour target; applies the SMAA
-//                     weights when the ctl block says the SMAA path ran
+//   fs_tone           exposure -> tone operator -> contrast -> into the existing
+//                     single-sample colour target; applies the SMAA weights when
+//                     the ctl block says the SMAA path ran
+//   fs_tone_bg        fs_tone with the shipped background ramp (contract 4.3) put
+//                     under the texels the depth buffer reports as empty, for a
+//                     frame whose clear is opaque and therefore shows no gradient
 //
 // The composite rule is exactly SPEC section 5.4 and is NOT a parameter:
 //
@@ -86,10 +89,12 @@ struct ArpPostCtl {
 //   fs_smaa_weights b0 = resolved, b1 = smaa_edge
 //   fs_tone         b2 = smaa_weights, b3 = the linear input (history write
 //                   slot when TAA ran, resolved otherwise)
+//   fs_tone_bg      b2, b3 as fs_tone, plus b4 = the ARP depth for the sky test
 @group(1) @binding(0) var arp_post_color_in: texture_2d<f32>;     // resolved
 @group(1) @binding(1) var arp_post_edge_in: texture_2d<f32>;      // smaa_edge
 @group(1) @binding(2) var arp_post_weight_in: texture_2d<f32>;    // smaa_weights
 @group(1) @binding(3) var arp_post_tone_in: texture_2d<f32>;      // linear input
+@group(1) @binding(4) var arp_post_bg_depth: texture_depth_2d;    // sky mask source
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -109,6 +114,59 @@ fn arp_post_luma(c: vec3<f32>) -> f32 {
 // goes through this.
 fn arp_post_load_clamped(tex: texture_2d<f32>, c: vec2i, hi: vec2i) -> vec4<f32> {
     return textureLoad(tex, clamp(c, vec2i(0, 0), hi), 0);
+}
+
+// ---------------------------------------------------------------------------
+// The shipped background ramp, for the entry point that has to carry it
+//
+// background.wgsl owns this gradient and atreeviewer/render/background.py is its byte
+// exact CPU twin. The numbers are restated here rather than shared because the include
+// chain (SPEC section 14) prefixes arp_abi.wgsl and common.wgsl only: a helper in
+// background.wgsl is not visible to an ARP pass, and one moved into common.wgsl would put
+// the shipped display path's background spec inside the file every other shader compiles.
+// The restatement is pinned, not trusted: the acceptance tier compares an ARP frame's
+// empty texels against background.expected_bytes for the same camera, so a coefficient
+// edited here and not there fails a test.
+//
+// Contract 4.3 again, in the shipped file's words: t = 0.5 + 0.5 * dot(normalize(ray), up)
+// is the elevation of the pixel's world space view ray, so orbiting swings the gradient
+// around the horizon instead of pasting a band on the top of the frame.
+// ---------------------------------------------------------------------------
+const ARP_BG_SKY_TOP: vec3<f32> = vec3<f32>(189.0 / 255.0, 195.0 / 255.0, 199.0 / 255.0);
+const ARP_BG_GROUND_BOTTOM: vec3<f32> = vec3<f32>(44.0 / 255.0, 62.0 / 255.0, 80.0 / 255.0);
+const ARP_BG_IGN_A: f32 = 0.06711056;
+const ARP_BG_IGN_B: f32 = 0.00583715;
+const ARP_BG_IGN_SCALE: f32 = 52.9829189;
+const ARP_BG_DITHER_STEP: f32 = 1.0;
+
+fn arp_post_background(frag: vec2<f32>) -> vec3<f32> {
+    // Device position to normalized device coordinates, the way arp_world_from_depth
+    // does it: the builtin is already the pixel centre, and the y axis flips.
+    let size = vec2<f32>(arp_post_cam.screen.x, arp_post_cam.screen.y);
+    let ndc = vec2<f32>(2.0 * frag.x / size.x - 1.0, 1.0 - 2.0 * frag.y / size.y);
+
+    // The two lines below are background.wgsl:fs_main, matrix for matrix. Column 1 of
+    // the view matrix is world up in camera space, and the camera space ray through
+    // device (x, y) is (x / px, y / py, -1) scaled by the positive px * py. The block's
+    // view and proj are the unjittered shipped pair (abi.pack_camera folds the jitter
+    // into view_proj alone), so the ramp sits where the shipped frame puts it even while
+    // the accumulation walks the geometry by half a texel.
+    let up_cam = arp_post_cam.view[1].xyz;
+    let px = arp_post_cam.proj[0][0];
+    let py = arp_post_cam.proj[1][1];
+    let ray = vec3<f32>(ndc.x * py, ndc.y * px, -px * py);
+    let elev = dot(ray, up_cam) / max(length(ray), 1.0e-6);
+    let t = clamp(0.5 + 0.5 * elev, 0.0, 1.0);
+
+    // Interleaved gradient noise, floored to the pixel origin exactly as the shipped
+    // ign_noise does, and added in display referred space: the caller hands the result
+    // straight to finalize(), which is where an 8 bit step here stays one byte on either
+    // kind of attachment. Behind the tone curve it would be a fraction of a step and the
+    // banding contract 10.40 exists to remove would return.
+    let centre = floor(frag) + vec2<f32>(0.5, 0.5);
+    let s = fract(dot(centre, vec2<f32>(ARP_BG_IGN_A, ARP_BG_IGN_B)));
+    let dither = (fract(ARP_BG_IGN_SCALE * s) - 0.5) / 255.0 * ARP_BG_DITHER_STEP;
+    return mix(ARP_BG_GROUND_BOTTOM, ARP_BG_SKY_TOP, t) + vec3<f32>(dither);
 }
 
 // ---------------------------------------------------------------------------
@@ -408,6 +466,33 @@ fn arp_post_tone_scalar(x: f32, op: u32, white: f32) -> f32 {
 
 @fragment
 fn fs_tone(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    return arp_post_tone_body(frag);
+}
+
+// The tone pass for a frame that has to show the shipped background. An ARP frame has one
+// writer of the colour target, so the gradient pass that the shipped pipeline runs over the
+// whole viewport is not merely missing here, it is unrecoverable from the attachment: every
+// texel was tone mapped, including the ones that hold nothing. This entry maps the empty
+// ones instead of tonemapping them, and it is selected by the Python side only when the
+// caller's clear is opaque -- with the background switched off the clear stays transparent
+// and cs_composite_sky's write of (0, 0, 0, 0) survives to the attachment, which is the
+// whole meaning of that switch behind this branch.
+//
+// The sky test is the depth window, the same one cs_composite_sky uses, and not the alpha
+// of the input: the history slots average alpha across frames, so a texel the camera just
+// uncovered carries its neighbour's coverage and would be read as geometry for a frame.
+@fragment
+fn fs_tone_bg(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let size = vec2i(i32(arp_post_cam.screen.x), i32(arp_post_cam.screen.y));
+    let coord = clamp(vec2i(i32(frag.x), i32(frag.y)), vec2i(0, 0), size - vec2i(1, 1));
+    if (arp_post_is_sky(textureLoad(arp_post_bg_depth, coord, 0))) {
+        return finalize(vec4<f32>(arp_post_background(frag.xy), 1.0),
+                        arp_post_ctl.srgb_target);
+    }
+    return arp_post_tone_body(frag);
+}
+
+fn arp_post_tone_body(frag: vec4<f32>) -> vec4<f32> {
     let ctl = arp_post_ctl;
     let par = arp_post_par;
     let size = vec2i(i32(arp_post_cam.screen.x), i32(arp_post_cam.screen.y));

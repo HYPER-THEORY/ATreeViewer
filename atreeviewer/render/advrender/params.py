@@ -236,8 +236,20 @@ def _v(name, group, label, default, kind=COLOR, desc=""):
 # ``light.dir``, ``light.color`` and ``light.ambient`` default to the same triples
 # ``geometry.pack_frame_uniform`` already writes into the reserved FrameUniform lanes
 # 36..47.  That is deliberate: an ARP frame with untouched lighting is the picture the
-# frozen layout already describes, and the ARP-only intensity factors start at one so
-# the default is the stored colour rather than a brightened one.
+# frozen layout already describes.  The two intensity factors do NOT start at one, and
+# neither does the white point, because at one they cannot make a legible frame.  The
+# stored colours are display referred, so the unit rig lights with 0.638 linear sun and
+# 0.065 linear sky, a tenth of the sun, which puts the brightest surface the default
+# scene can produce at about 0.70 -- under a third of a white point of 2.2, which leaves
+# every texel of the frame in the toe of the curve.  Measured on the Yoshino cherry
+# at 700 px with the AO passes and the shadow map off (``tools/arp_probe.py`` describe
+# the run), the unit rig gave tree p50/p99/max 45/130/149 against the shipped base colour
+# view's 161/201/213.  Raising only the ambient cannot close that: at the lane's ceiling
+# of 4.0 it reads 74/149/168, because the fill lifts the floor and leaves the ceiling
+# alone.  Moving the white point onto the rig's own range does, on its own, at
+# 108/205/217.  The defaults below are that calibration split between the two places it
+# belongs: the light carries enough energy that a face-on white surface reaches unit
+# radiance, and the tone curve maps unit radiance to display white.
 ARP_PARAMS = (
     _b("enable", GROUP_MASTER, "Enable Advanced Render Pipeline", False,
        "Draw the 3D Viewport from the experimental pipeline instead of the shipped "
@@ -264,14 +276,18 @@ ARP_PARAMS = (
        kind=DIRECTION,
        desc="Surface to light direction in world space. Normalised when packed; a zero "
             "vector is refused rather than silently pointed somewhere."),
-    _f("light.intensity", GROUP_LIGHT, "Light Intensity", 1.0, 0.0, 8.0, 0.05,
-       "Multiplier on the direct term. Zero is a legal value and leaves ambient only."),
+    _f("light.intensity", GROUP_LIGHT, "Light Intensity", 1.6, 0.0, 8.0, 0.05,
+       "Multiplier on the direct term. One leaves the sun at the stored colour's own 0.64 "
+       "linear, so a white face on it cannot reach display white; 1.6 is the level at "
+       "which it does. Zero is a legal value and leaves ambient only."),
     _v("light.color", GROUP_LIGHT, "Light Colour", (0.82, 0.82, 0.78),
        desc="Display-referred colour of the direct light."),
     _v("light.ambient", GROUP_LIGHT, "Ambient Colour", (0.28, 0.28, 0.30),
        desc="Display-referred colour of the sky term that stands in for indirect light."),
-    _f("light.ambient_intensity", GROUP_LIGHT, "Ambient Intensity", 1.0, 0.0, 4.0, 0.05,
-       "Multiplier on the ambient term. AO scales whatever is left of it."),
+    _f("light.ambient_intensity", GROUP_LIGHT, "Ambient Intensity", 2.0, 0.0, 4.0, 0.05,
+       "Multiplier on the ambient term. AO scales whatever is left of it. Two puts the "
+       "sky term at an eighth of the default sun, which is where the shadow side of the "
+       "default scene stops reading as black without flattening the shading."),
     _b("shadow.enable", GROUP_SHADOW, "Enable Shadow", True,
        "Render the scene depth from the light and darken what it occludes. Off removes "
        "the shadow map pass entirely, including its contact-shadow input."),
@@ -385,9 +401,11 @@ ARP_PARAMS = (
        tuple(sorted(TONE_OPERATOR_CODE)),
        "reinhard is a single limb curve, aces is the fitted filmic S curve, filmic is a "
        "Hable style shoulder. All three run after exposure and before the display encode."),
-    _f("tone.white", GROUP_POST, "White Point", 2.2, 0.5, 8.0, 0.05,
-       "Linear value mapped to display white. Raising it keeps highlights bright and "
-       "mid greys dark."),
+    _f("tone.white", GROUP_POST, "White Point", 1.0, 0.5, 8.0, 0.05,
+       "Linear radiance that maps to display white. Every operator is evaluated at "
+       "value / white, so raising it DARKENS the frame and lowering it brightens it. One "
+       "is the unit radiance the default light rig reaches head on; 2.2, the value this "
+       "table shipped with, put the whole frame in the toe of the curve."),
     _f("tone.contrast", GROUP_POST, "Contrast", 1.0, 0.0, 2.0, 0.01,
        "Slope applied around 0.5 after the operator. One is the identity and zero "
        "flattens the frame to mid grey."),

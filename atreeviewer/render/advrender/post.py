@@ -347,6 +347,7 @@ class PostStage:
         fs_smaa_edge: cam, par | resolved
         fs_smaa_weights: cam, par | resolved, edges
         fs_tone:      cam, par, ctl | weights, tone input
+        fs_tone_bg:   cam, par, ctl | weights, tone input, depth
         """
         cached = self._layouts.get(pipeline_key)
         if cached is not None:
@@ -392,6 +393,15 @@ class PostStage:
             visibility = _UF_FS
             spec = {0: [(0, camera), (1, camera), (5, camera)],
                     1: [(2, float_tex), (3, float_tex)]}
+        elif pipeline_key == "tone_bg":
+            # tone's references plus the depth view, which is what tells the empty texels
+            # from the covered ones. A separate key rather than a lane of the ctl block for
+            # the reason composite_sky above gives: a binding the entry point does not
+            # reference may not appear in its layout, so the frames that carry no background
+            # keep the pipeline they had before this entry point existed.
+            visibility = _UF_FS
+            spec = {0: [(0, camera), (1, camera), (5, camera)],
+                    1: [(2, float_tex), (3, float_tex), (4, depth_tex)]}
         else:
             raise RuntimeError("unknown post pipeline %s" % pipeline_key)
         built: Dict[int, Any] = {}
@@ -684,21 +694,39 @@ class PostStage:
                 break
         if final_view is None:
             raise _Aborted("arp post skipped: no single-sample color target view")
-        tone = self._render_pipeline("tone", "fs_tone", color_format)
         # ``set_background_enabled(False)`` is a claim about the clear value, and an ARP frame
         # has one writer of the target, so the switch has to reach this attachment or it means
         # nothing behind the branch. Two halves: the attachment clears with the caller's own
         # colour instead of a literal, and ``cs_composite_sky`` leaves the texels the depth
         # buffer reports as empty for that clear to survive in -- the same construct the
         # shipped path uses, where the gradient pass is absent and discarded fragments keep
-        # the clear. With the gradient on, the clear is opaque black and nothing changes.
-        clear = _clear_color(getattr(ctx, "clear_color", None))
-        g0 = self._bind("tone", 0, {
+        # the clear. With the gradient on, the clear is opaque black and nothing shows it: the
+        # gradient the shipped frame has behind its geometry had no way to reach an ARP frame,
+        # and ``fs_tone_bg`` is how it does now. One writer, two entry points, and the choice
+        # between them is the choice the caller already made about its clear colour.
+        #
+        # The colour has to be a colour the caller actually named. ``_clear_color`` falls back
+        # to opaque black for a context that never learned the value, which is the right clear
+        # for the attachment and the wrong reason to paint a sky: a frame built without the
+        # field is a frame that is not asking about the background at all, and the ramp would
+        # arrive in the middle of a measurement of the tone curve. ``ArpFrameContext`` declares
+        # the field and ``renderer._arp_frame_context`` fills it, so every real frame states
+        # its clear and only a stated opaque one buys the gradient.
+        declared = getattr(ctx, "clear_color", None)
+        clear = _clear_color(declared)
+        tone_key = ("tone_bg" if (declared is not None and clear[3] >= 1.0
+                                  and depth_view is not None) else "tone")
+        tone_entry = "fs_tone_bg" if tone_key == "tone_bg" else "fs_tone"
+        tone = self._render_pipeline(tone_key, tone_entry, color_format)
+        g0 = self._bind(tone_key, 0, {
             0: self._buffers["camera"], 1: self._buffers["params"],
             5: self._ctl("ctl_tone", lanes, srgb, frames, smaa_active)})
-        g1 = self._bind("tone", 1, {
+        tone_inputs = {
             2: self._views.get("smaa_weights") or white,
-            3: tone_in})
+            3: tone_in}
+        if tone_key == "tone_bg":
+            tone_inputs[4] = depth_view
+        g1 = self._bind(tone_key, 1, tone_inputs)
         t0 = time.perf_counter()
         self._draw_pass(
             encoder, "arp_post_tone",
