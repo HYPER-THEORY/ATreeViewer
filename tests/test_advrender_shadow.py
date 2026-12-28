@@ -969,75 +969,87 @@ class HizTableTest(unittest.TestCase):
         self.assertEqual(hiz_mod.level_texel(base, 6, (0.9, 0.9)), (0, 0))
 
     def test_leaf_marks_the_far_plane_empty(self):
-        self.assertEqual(hiz_mod.leaf(0.25), (0.25, 0.25))
-        self.assertEqual(hiz_mod.leaf(0.0), (0.0, 0.0))
-        self.assertEqual(hiz_mod.leaf(1.0), hiz_mod.EMPTY_LAYER)
-        self.assertEqual(hiz_mod.leaf(1.0 - 5e-7), hiz_mod.EMPTY_LAYER)
-        self.assertEqual(hiz_mod.leaf(0.999), (0.999, 0.999))
+        self.assertEqual(hiz_mod.leaf(0.25), 0.25)
+        self.assertEqual(hiz_mod.leaf(0.0), 0.0)
+        self.assertEqual(hiz_mod.leaf(1.0), hiz_mod.EMPTY_DEPTH)
+        self.assertEqual(hiz_mod.leaf(1.0 - 5e-7), hiz_mod.EMPTY_DEPTH)
+        self.assertEqual(hiz_mod.leaf(0.999), 0.999)
         # Out of range input is clamped rather than trusted: a negative depth would otherwise
         # become a min below the near plane and every ray would "hit" it.
-        self.assertEqual(hiz_mod.leaf(-3.0), (0.0, 0.0))
-        self.assertEqual(hiz_mod.leaf(7.0), hiz_mod.EMPTY_LAYER)
-
-    def test_merge_keeps_the_filled_side_of_an_empty_pair(self):
-        self.assertEqual(hiz_mod.merge_layers((0.2, 0.4), (0.3, 0.9)), (0.2, 0.9))
-        self.assertEqual(hiz_mod.merge_layers((1.0, 0.0), (0.3, 0.7)), (0.3, 0.7))
-        self.assertEqual(hiz_mod.merge_layers((0.3, 0.7), (1.0, 0.0)), (0.3, 0.7))
-        self.assertEqual(hiz_mod.merge_layers((1.0, 0.0), (1.0, 0.0)), (1.0, 0.0))
-        self.assertEqual(hiz_mod.merge_layers((0.5, 0.5), (0.5, 0.5)), (0.5, 0.5))
+        self.assertEqual(hiz_mod.leaf(-3.0), 0.0)
+        self.assertEqual(hiz_mod.leaf(7.0), hiz_mod.EMPTY_DEPTH)
+        # The marker is the top of the domain rather than an inverted pair, because one lane
+        # cannot invert. Everything above 1 - 1e-6 collapses onto it, which is what lets
+        # reduce_block_cpu treat an empty tap as the identity of its min.
+        self.assertEqual(hiz_mod.EMPTY_DEPTH, 1.0)
+        self.assertGreaterEqual(hiz_mod.leaf(1.0 + 1e-9), hiz_mod.leaf(0.999))
 
     def test_reduce_block_drops_the_ragged_tail_and_the_missing_taps(self):
-        # A 5 wide source halves to 2: the fifth column has no pair, so it is out of the chain
+        # A 5 wide source halves to 2: the fifth column has no block, so it is out of the chain
         # rather than merged with a phantom, exactly as the GPU's floor division does.
-        min_field = np.array([[0.1, 0.9, 0.1, 0.9, 0.4], [0.1, 0.9, 0.1, 0.9, 0.4]], np.float32)
-        max_field = np.array([[0.2, 0.95, 0.3, 0.95, 0.6], [0.2, 0.95, 0.3, 0.95, 0.6]], np.float32)
-        out = hiz_mod.reduce_block_cpu(min_field, max_field, 1)
-        self.assertEqual(out.shape, (1, 2, 2))
+        field = np.array([[0.1, 0.9, 0.1, 0.9, 0.4], [0.2, 0.95, 0.3, 0.95, 0.6]], np.float32)
+        out = hiz_mod.reduce_block_cpu(field, 1)
+        self.assertEqual(out.shape, (1, 2))
         self.assertEqual(out.dtype, np.float32)
-        self.assertAlmostEqual(float(out[0, 0, 0]), 0.1, places=6)
-        self.assertAlmostEqual(float(out[0, 0, 1]), 0.95, places=6)
-        self.assertAlmostEqual(float(out[0, 1, 0]), 0.1, places=6)
-        self.assertAlmostEqual(float(out[0, 1, 1]), 0.95, places=6)
+        # Column 0 covers 0.1, 0.9, 0.2, 0.95 and column 1 covers 0.1, 0.9, 0.3, 0.95: a min,
+        # not an average, which is the whole reason a coarse level is a bound a march can trust.
+        self.assertAlmostEqual(float(out[0, 0]), 0.1, places=6)
+        self.assertAlmostEqual(float(out[0, 1]), 0.1, places=6)
         # One row, two columns: the second row of every block is missing here, and a missing
-        # tap must not poison the pair with the empty marker it starts on.
-        thin = hiz_mod.reduce_block_cpu(
-            np.array([[0.3, 0.7]], np.float32), np.array([[0.4, 0.9]], np.float32), 1
-        )
-        self.assertEqual(thin.shape, (1, 1, 2))
-        self.assertAlmostEqual(float(thin[0, 0, 0]), 0.3, places=6)
-        self.assertAlmostEqual(float(thin[0, 0, 1]), 0.9, places=6)
+        # tap must not poison the result with the marker the accumulator starts on.
+        thin = hiz_mod.reduce_block_cpu(np.array([[0.3, 0.7]], np.float32), 1)
+        self.assertEqual(thin.shape, (1, 1))
+        self.assertAlmostEqual(float(thin[0, 0]), 0.3, places=6)
         # An all far plane block stays the marker, so a march that reaches it skips. The block
-        # has to be written the way the leaf layer writes a cleared texel -- nearest 1.0 against
-        # farthest 0.0 -- because an empty layer is defined by being inverted, not by its two
-        # values each being 1.0. Handing in (1.0, 1.0) on both sides describes a surface exactly
-        # at the far plane, which merge_layers is right to keep, and the assertion then proved
-        # nothing about the marker at all.
-        empty = hiz_mod.reduce_block_cpu(
-            np.ones((2, 2), np.float32), np.zeros((2, 2), np.float32), 1
-        )
-        self.assertEqual(tuple(float(v) for v in empty[0, 0]), hiz_mod.EMPTY_LAYER)
-        # Half of it empty: the filled pair survives instead of the marker, which is the tail
-        # column of a non power of two viewport.
-        tail = hiz_mod.reduce_block_cpu(
-            np.array([[1.0, 0.3], [1.0, 0.3]], np.float32),
-            np.array([[0.0, 0.7], [0.0, 0.7]], np.float32), 1,
-        )
-        self.assertAlmostEqual(float(tail[0, 0, 0]), 0.3, places=6)
-        self.assertAlmostEqual(float(tail[0, 0, 1]), 0.7, places=6)
+        # has to be written the way the leaf layer writes a cleared texel -- the marker itself,
+        # which is what arp_hiz_is_empty() reads -- rather than a depth of exactly 1.0 reached by
+        # some other route.
+        empty = hiz_mod.reduce_block_cpu(np.ones((2, 2), np.float32), 1)
+        self.assertAlmostEqual(float(empty[0, 0]), hiz_mod.EMPTY_DEPTH, places=6)
+        # Half of it empty: the filled depth survives instead of the marker, which is the tail
+        # column of a non power of two viewport. With one lane this needs no rule of its own --
+        # 1.0 is the largest value the lane holds, so min picks the surface it is sitting beside.
+        tail = hiz_mod.reduce_block_cpu(np.array([[1.0, 0.3], [1.0, 0.3]], np.float32), 1)
+        self.assertAlmostEqual(float(tail[0, 0]), 0.3, places=6)
         with self.assertRaises(hiz_mod.HizStageError):
-            hiz_mod.reduce_block_cpu(min_field, max_field, 0)
+            hiz_mod.reduce_block_cpu(field, 0)
+
+    def test_empty_marker_is_the_identity_of_the_reduce(self):
+        # The successor of the pair merge this stage used to build. A ``(nearest, farthest)``
+        # pair needed a rule for "one side empty, one side not"; the single lane needs the same
+        # property of its min, and this is where that property lives. Three empty taps around a
+        # real surface must still report the surface, because a coarse texel that reads the
+        # marker beside geometry tells ``arp_hiz_span()`` there is nothing there, and the march
+        # skips a block the AO would then darken with nothing to argue about.
+        block = np.array([[1.0, 1.0], [1.0, 0.4]], np.float32)
+        self.assertAlmostEqual(float(hiz_mod.reduce_block_cpu(block, 1)[0, 0]), 0.4, places=6)
+        # Four markers stay the marker: the min of the top of the domain is the top of the
+        # domain. That is what makes a cleared chain inert rather than merely empty handed, and
+        # it is the reason the clear pass writes one value where the pair wrote two.
+        cleared = hiz_mod.reduce_block_cpu(np.ones((2, 2), np.float32), 1)
+        self.assertAlmostEqual(float(cleared[0, 0]), hiz_mod.EMPTY_DEPTH, places=6)
+        # The library folds the same four taps with the same operator: one accumulator, three
+        # min folds over four reads, and no merge helper left anywhere to disagree with the
+        # replica. Comment stripped, because the header quotes the old shape while explaining it.
+        with open(os.path.join(SHADER_DIR, "arp_lib_hiz_build.wgsl"), "rb") as handle:
+            library = _wgsl_code(handle.read().decode("ascii"))
+        self.assertNotIn("arp_hiz_merge", library, "a merge helper came back with no writer")
+        self.assertEqual(library.count("fn arp_hiz_reduce_block"), 1)
+        folds = library.split("fn arp_hiz_reduce_block", 1)[1].split("}", 1)[0]
+        self.assertEqual(folds.count("arp_hiz_layer("), 4, "the block does not fold four taps")
+        self.assertEqual(folds.count("min("), 3, "four taps do not need three min folds")
 
     def test_expected_pyramid_bounds_are_exact(self):
         field = np.array([[0.2, 0.6, 0.9, 1.0], [0.2, 0.6, 0.9, 1.0]], np.float32)
         pyramid = hiz_mod.expected_pyramid(field, 2)
-        self.assertEqual(pyramid[0].shape, (2, 4, 2))
-        self.assertEqual(pyramid[1].shape, (1, 2, 2))
-        self.assertAlmostEqual(float(pyramid[1][0, 0, 0]), 0.2, places=6)
-        self.assertAlmostEqual(float(pyramid[1][0, 0, 1]), 0.6, places=6)
-        # The far column merges 0.9 with the empty marker and must keep 0.9 both ways.
-        self.assertAlmostEqual(float(pyramid[1][0, 1, 0]), 0.9, places=6)
-        self.assertAlmostEqual(float(pyramid[1][0, 1, 1]), 0.9, places=6)
-        self.assertEqual(tuple(float(v) for v in pyramid[0][0, 3]), hiz_mod.EMPTY_LAYER)
+        self.assertEqual(pyramid[0].shape, (2, 4))
+        self.assertEqual(pyramid[1].shape, (1, 2))
+        # Level 1 column 0 merges the 0.2 and 0.6 stripes and reports 0.2; a reduce that
+        # averaged would say 0.4 and pass no march test that matters.
+        self.assertAlmostEqual(float(pyramid[1][0, 0]), 0.2, places=6)
+        # The far column merges 0.9 with the empty marker and must keep 0.9.
+        self.assertAlmostEqual(float(pyramid[1][0, 1]), 0.9, places=6)
+        self.assertEqual(float(pyramid[0][0, 3]), hiz_mod.EMPTY_DEPTH)
         # Levels default to the chain the base implies.
         self.assertEqual(len(hiz_mod.expected_pyramid(field)), hiz_mod.mip_chain_size(4, 2))
         with self.assertRaises(hiz_mod.HizStageError):
@@ -1095,9 +1107,8 @@ class ArpLibraryTest(unittest.TestCase):
             "arp_hiz_level_size",
             "arp_hiz_level_texel",
             "arp_hiz_layer",
-            "arp_hiz_merge",
             "arp_hiz_reduce_block",
-            "arp_hiz_reduce_pair",
+            "arp_hiz_reduce_mip",
             "arp_hiz_leaf",
             "arp_hiz_is_empty",
             "arp_hiz_span",
@@ -1156,22 +1167,32 @@ class ArpLibraryTest(unittest.TestCase):
         # here is what dev5's march relies on. The branch order mirrors the WGSL.
         skip, maybe, full = hiz_mod.ARP_HIZ_SKIP, hiz_mod.ARP_HIZ_MAYBE, hiz_mod.ARP_HIZ_FULL
         self.assertEqual((skip, maybe, full), (0, 1, 2))
-        self.assertEqual(hiz_mod.EMPTY_LAYER, (1.0, 0.0))
+        self.assertEqual(hiz_mod.EMPTY_DEPTH, 1.0)
 
         def span(layer, ray_min, ray_max):
-            if layer[0] > layer[1]:
+            # The branch order mirrors arp_hiz_span() in arp_lib_hiz_build.wgsl, including the
+            # emptiness test the single lane replaced: the marker used to be an inverted pair.
+            if layer >= hiz_mod.EMPTY_DEPTH:
                 return skip
-            if ray_max <= layer[0]:
+            if ray_max <= layer:
                 return skip
-            if ray_min >= layer[1]:
+            if ray_min >= layer:
                 return full
             return maybe
 
-        self.assertEqual(span((1.0, 0.0), 0.0, 1.0), skip, "an empty block is skipped")
-        self.assertEqual(span((0.4, 0.6), 0.1, 0.2), skip, "the ray is nearer than the block")
-        self.assertEqual(span((0.4, 0.6), 0.7, 0.9), full, "the ray is past the block")
-        self.assertEqual(span((0.4, 0.6), 0.3, 0.5), maybe, "the ray crosses the range")
-        self.assertEqual(span((0.5, 0.5), 0.5, 0.7), full, "a zero thickness range is behind")
+        self.assertEqual(span(hiz_mod.EMPTY_DEPTH, 0.0, 1.0), skip, "an empty block is skipped")
+        self.assertEqual(span(0.4, 0.1, 0.2), skip, "the ray is nearer than the block")
+        self.assertEqual(span(0.4, 0.7, 0.9), full, "the ray is past the block")
+        self.assertEqual(span(0.4, 0.3, 0.5), maybe, "the ray crosses the range")
+        self.assertEqual(span(0.5, 0.5, 0.7), full, "a zero thickness range is behind")
+        # FULL and MAYBE are the two verdicts one lane can no longer tell apart, and the only
+        # verdict arp_hiz_march acts on is SKIP: it advances the ray on SKIP and refines to the
+        # level below on either of the other two. A march that starts branching on the third
+        # verdict needs the far edge back, and arp_lib_hiz_build.wgsl says how to get it without
+        # a second chain. Pinned here so that day arrives with this comment open.
+        self.assertNotEqual(full, maybe)
+        for verdict in (full, maybe):
+            self.assertNotEqual(verdict, skip)
 
     def test_source_chain_puts_the_abi_first(self):
         text = shadow_mod.read_source()
@@ -1271,18 +1292,38 @@ class ShadowVariantTest(unittest.TestCase):
         for entry in ("cs_hiz_base", "cs_hiz_reduce", "cs_hiz_clear", "cs_hiz_probe"):
             self.assertRegex(text, r"(?m)^fn[ \t]+%s[ \t]*\(" % re.escape(entry))
         self.assertEqual(len(re.findall(r"(?m)^@compute", text)), 4)
-        # Two chains, because naga cannot store rg16float: the comment says so, the code does
-        # not use the format.
+        # One chain, because SPEC 5.1's r32float texel is one lane and the lane holds the nearest
+        # depth. The second chain this pass used to build had no reader; see the header of
+        # arp_lib_hiz_build.wgsl for the account and the header of hiz.py for the same.
         self.assertIn("HizMinLevel", text)
-        self.assertIn("HizMaxLevel", text)
+        self.assertNotIn("HizMaxLevel", text, "the unread max chain came back")
+        self.assertNotIn("HizMaxChain", text, "the unread max chain came back")
         self.assertNotIn("texture_storage_2d<rg16float", text)
-        # Three write bindings, one per output the chain has: the min layer, the max layer and
-        # the probe's report. Counted as declarations in the comment-stripped source, because
-        # the header discusses the two chain format at length and names the type while doing it
-        # -- the raw substring count is five, and pinning that number would pin the prose.
+        # The bindings are pinned exactly because hiz.py builds the layouts by hand: an entry a
+        # pass declares and a layout omits, or the other way round, is a validation error at the
+        # first dispatch rather than a test failure, and a stale slot is a dead binding.
+        for want in (
+            "@group(3) @binding(0) var HizDepth: texture_depth_2d;",
+            "@group(3) @binding(1) var HizMinChain: texture_2d<f32>;",
+            "@group(4) @binding(0) var HizMinLevel: texture_storage_2d<r32float, write>;",
+            "@group(4) @binding(1) var HizProbeOut: texture_storage_2d<r32float, write>;",
+        ):
+            self.assertIn(want, text, "arp_hiz.wgsl does not declare %s" % want)
+        self.assertEqual(
+            len(re.findall(r"@group\(3\) @binding\(\d+\)", _wgsl_code(text))), 2,
+            "group 3 carries a binding no entry point declares",
+        )
+        self.assertEqual(
+            len(re.findall(r"@group\(4\) @binding\(\d+\)", _wgsl_code(text))), 2,
+            "group 4 carries a binding no entry point declares",
+        )
+        # Two write bindings, one per output the pyramid has: the level being filled and the
+        # probe's report. Counted as declarations in the comment-stripped source, because the
+        # header discusses the format at length and names the type while doing it -- a substring
+        # count over prose reports one more declaration than the module has.
         self.assertEqual(len(re.findall(
             r"var[ \t]+\w+[ \t]*:[ \t]*texture_storage_2d<r32float,[ \t]*write>",
-            _wgsl_code(text))), 3)
+            _wgsl_code(text))), 2)
 
     def test_shadow_pass_never_touches_a_multisample_attachment(self):
         # ARP is single sample only. The shader cannot say sample_count, so what is pinned here
@@ -2007,7 +2048,7 @@ class ShadowMapTest(_DeviceCase):
 
 
 # ---------------------------------------------------------------------------
-# GPU: the min-max pyramid
+# GPU: the depth pyramid
 # ---------------------------------------------------------------------------
 
 
@@ -2020,6 +2061,8 @@ def _stripe_depth_attachment(device, queue, size):
     still holding the cleared far plane, which must become the empty marker and must propagate
     upward instead of averaging into its neighbour. The analytic field is returned alongside so
     a case can compare the GPU pyramid against :func:`hiz.expected_pyramid` of the same numbers.
+    Each stripe is one flat depth, so a level's nearest value is that stripe's own number and a
+    boundary block takes the nearer of the two it straddles.
     """
     depths = [0.2, 0.6, 0.9, 1.0]
     verts = []
@@ -2160,17 +2203,17 @@ class HizPyramidTest(_DeviceCase):
         views = self.stage.views()
         self.assertEqual(views["hiz_mips"], 7)
         self.assertEqual(views["hiz_width"], self.SIZE)
-        self.assertEqual(len(views["hiz_min_level_views"]), 7)
-        self.assertEqual(len(views["hiz_max_level_views"]), 7)
+        self.assertEqual(len(views["hiz_level_views"]), 7)
         self.assertEqual(tuple(int(v) for v in views["hiz"].size[:2]), (self.SIZE, self.SIZE))
         self.assertEqual(int(views["hiz"].mip_level_count), 7)
-        self.assertEqual(int(views["hiz_max"].mip_level_count), 7)
+        self.assertNotIn("hiz_max", views, "a second chain came back")
         self.assertEqual(str(views["hiz"].format), CHAIN)
         self.assertIs(views["hiz_view"]._texture, views["hiz"])
         stats = self.stage.stats()
         # One compute pass per level: the base plus six reduces. A single pass that bound the
         # whole chain while storing a level of it would sample and write one subresource, which
-        # WebGPU refuses.
+        # WebGPU refuses. Both chains used to be written inside these same passes, so the pass
+        # count is what one chain costs, not two.
         self.assertEqual(stats["hiz_passes"], 7)
         self.assertEqual(stats["hiz_builds"], 1)
         self.assertEqual(stats["hiz_dispatches"], 7)
@@ -2185,51 +2228,47 @@ class HizPyramidTest(_DeviceCase):
         self.assertEqual(self.stage.mips, 7)
 
     def test_02_level_zero_holds_the_depth_it_was_given(self):
-        pair = self.stage.readback(0)
-        self.assertEqual(pair.shape, (self.SIZE, self.SIZE, 2))
-        self.assertEqual(pair.dtype, np.float32)
+        layer = self.stage.readback(0)
+        self.assertEqual(layer.shape, (self.SIZE, self.SIZE))
+        self.assertEqual(layer.dtype, np.float32)
         for x in (0, 15, 16, 31, 32, 47, 48, 63):
             want = float(self.field[0, x])
-            got = pair[0, x]
+            got = float(layer[0, x])
             if want >= 1.0 - 1e-6:
                 # The cleared column is the far plane: no surface, so the empty marker.
-                self.assertAlmostEqual(float(got[0]), 1.0, places=5, msg="x=%d min" % x)
-                self.assertAlmostEqual(float(got[1]), 0.0, places=5, msg="x=%d max" % x)
+                self.assertAlmostEqual(got, 1.0, places=5, msg="x=%d" % x)
             else:
-                self.assertAlmostEqual(float(got[0]), want, delta=1e-5, msg="x=%d min" % x)
-                self.assertAlmostEqual(float(got[1]), want, delta=1e-5, msg="x=%d max" % x)
-        # A leaf never reports a range wider than itself, and the only exception is the empty
-        # marker, which is (1.0, 0.0) exactly. The claim is per texel: this fixture has three
-        # painted stripes and one cleared one, so the old global disjunction -- every texel in
-        # range, or every texel out of it -- could not hold for any pyramid that mixes the two,
-        # and it passed for a while only because the reduce wrote the marker into a chain whose
-        # painted half was wrong in the same direction.
-        marker = pair[:, :, 0] > pair[:, :, 1] + 1e-6
-        self.assertTrue(bool((~marker | ((pair[:, :, 0] == 1.0) & (pair[:, :, 1] == 0.0))).all()),
+                self.assertAlmostEqual(got, want, delta=1e-5, msg="x=%d" % x)
+        # A leaf reports its own depth or the marker, never a value outside the domain. The
+        # claim is per texel: this fixture has three painted stripes and one cleared one, so a
+        # global disjunction -- every texel in range, or every texel out of it -- could not hold
+        # for any pyramid that mixes the two.
+        marker = layer >= 1.0
+        self.assertTrue(bool((~marker | (layer == 1.0)).all()),
                         "an out of range leaf is not the empty marker")
+        self.assertTrue(bool((layer >= 0.0).all()), "a leaf depth fell below the near plane")
         filled = self.field < 1.0 - 1e-6
         self.assertTrue(bool((~filled | (~marker)).all()), "a painted texel came back empty")
         self.assertTrue(bool((filled | marker).all()), "an empty texel sits over painted depth")
         # The cleared quarter of the stripe pattern is a quarter of the map, all of it marked.
         self.assertAlmostEqual(float(marker.mean()), 0.25, delta=0.01)
-        self.assertAlmostEqual(float(pair[0, 20, 0]), 0.6, delta=1e-5)
-        self.assertAlmostEqual(float(pair[0, 40, 1]), 0.9, delta=1e-5)
+        self.assertAlmostEqual(float(layer[0, 20]), 0.6, delta=1e-5)
+        self.assertAlmostEqual(float(layer[0, 40]), 0.9, delta=1e-5)
 
-    def test_03_upper_levels_are_the_min_and_max_of_the_ones_below(self):
+    def test_03_upper_levels_are_the_nearest_depth_of_the_ones_below(self):
         level0 = self.stage.readback(0)
         level1 = self.stage.readback(1)
-        self.assertEqual(level1.shape, (self.SIZE // 2, self.SIZE // 2, 2))
+        self.assertEqual(level1.shape, (self.SIZE // 2, self.SIZE // 2))
         # Concrete texels at a stripe boundary first: level 1 column 7 merges source columns 14
-        # and 15 (depth 0.2) with 16 and 17 (depth 0.6), so the pair is (0.2, 0.6) and nothing
-        # in between -- an averaged reduce would report 0.4 both ways.
+        # and 15 (depth 0.2) with 16 and 17 (depth 0.6), so it reports 0.2 and nothing in between
+        # -- an averaged reduce would say 0.4 and a marched ray would then be told it is in front
+        # of geometry it has already gone through.
         for (x, y) in ((7, 0), (8, 3), (15, 31), (0, 12), (1, 1)):
             block = level0[y * 2:y * 2 + 2, x * 2:x * 2 + 2]
-            nearest = float(block[:, :, 0].min())
-            farthest = float(block[:, :, 1].max())
-            got = level1[y, x]
-            self.assertLessEqual(nearest, farthest + 1e-6)
-            self.assertAlmostEqual(float(got[0]), nearest, delta=1e-5, msg="min at %d,%d" % (x, y))
-            self.assertAlmostEqual(float(got[1]), farthest, delta=1e-5, msg="max at %d,%d" % (x, y))
+            nearest = float(block.min())
+            self.assertAlmostEqual(float(level1[y, x]), nearest, delta=1e-5,
+                                   msg="nearest at %d,%d" % (x, y))
+            self.assertLessEqual(float(level1[y, x]), nearest + 1e-5, msg="widened at %d,%d" % (x, y))
         # Then the whole chain against the CPU mirror of the reduce: exact, not approximate.
         pyramid = hiz_mod.expected_pyramid(self.field, self.stage.mips)
         self.assertEqual(len(pyramid), self.stage.mips)
@@ -2240,10 +2279,12 @@ class HizPyramidTest(_DeviceCase):
             self.assertEqual(got.shape, want.shape, "level %d extent" % level)
             worst = max(worst, float(np.abs(got - want).max()))
         self.assertLess(worst, 1e-6, "the pyramid disagrees with the CPU reduce by %.6f" % worst)
-        # A bound may not narrow on the way up, and the coarsest level still describes the frame.
+        # A bound may not narrow on the way up, and the coarsest level still describes the frame:
+        # one texel of the top level is the nearest depth anywhere in the viewport, which is what
+        # lets a march start from a cell that covers every texel.
         top = self.stage.readback(self.stage.mips - 1)
-        self.assertAlmostEqual(float(top[:, :, 0].min()), float(level0[:, :, 0].min()), delta=1e-5)
-        self.assertAlmostEqual(float(top[:, :, 1].max()), float(level0[:, :, 1].max()), delta=1e-5)
+        self.assertEqual(top.shape, (1, 1))
+        self.assertAlmostEqual(float(top.min()), float(level0.min()), delta=1e-5)
         with self.assertRaises(hiz_mod.HizStageError):
             self.stage.readback(self.stage.mips)
 
@@ -2259,16 +2300,16 @@ class HizPyramidTest(_DeviceCase):
         self.assertIsNone(self.stage.built_for, "a rebuild kept the old contents claim")
         self.stage.set_depth_view(self.depth_view)
         self.assertEqual(self.stage.mips, 7)
-        pair = self.stage.readback(0)
-        self.assertLess(float(pair[:, :, 0].min()), 1.0, "the rebuilt chain is empty")
+        layer = self.stage.readback(0)
+        self.assertLess(float(layer.min()), 1.0, "the rebuilt chain is empty")
         self.stage.reset("case")
         self.assertIsNone(self.stage.built_for)
         cleared = self.stage.readback(0)
         # reset() clears texels and not only a cache key: an AO pass that runs before the next
         # build must find the empty marker, which every march skips, rather than last frame's
         # depths, which it would believe.
-        self.assertAlmostEqual(float(cleared[:, :, 0].min()), 1.0, places=5)
-        self.assertAlmostEqual(float(cleared[:, :, 1].max()), 0.0, places=5)
+        self.assertAlmostEqual(float(cleared.min()), 1.0, places=5)
+        self.assertAlmostEqual(float(cleared.max()), 1.0, places=5)
         self.assertGreaterEqual(self.stage.stats()["hiz_cleared_levels"], 7)
         self.stage.set_depth_view(self.depth_view)
 
@@ -2313,7 +2354,6 @@ class HizPyramidTest(_DeviceCase):
             self.assertGreaterEqual(stats["hiz_skipped"], 2)
             views = stage.views()
             self.assertIsNone(views["hiz"])
-            self.assertIsNone(views["hiz_max"])
             self.assertIsNone(stage.hiz_block().size and None) if False else None
             # Turning AO on is what makes it exist, and the same frame twice builds once.
             ctx.state = {"gtao.enable": True}
@@ -2342,8 +2382,10 @@ class HizPyramidTest(_DeviceCase):
             before = stage.stats()["hiz_released"]
             stage.dispose()
             self.assertGreater(stage.stats()["hiz_released"], before)
-            for key in ("hiz", "hiz_view", "hiz_max", "hiz_max_view"):
+            for key in ("hiz", "hiz_view"):
                 self.assertIsNone(stage.views()[key], "%s survived dispose" % key)
+            self.assertEqual(stage.views()["hiz_level_views"], [],
+                             "a per level view survived dispose")
             self.assertEqual(stage.mips, 0)
         finally:
             stage.dispose()
@@ -2355,15 +2397,14 @@ class HizPyramidTest(_DeviceCase):
         views = self.stage.views()
         handed = self.stage.bindings(1)
         self.assertIs(handed["min"], views["hiz_view"])
-        self.assertIs(handed["max"], views["hiz_max_view"])
+        self.assertNotIn("max", handed, "the unread max chain came back")
         self.assertEqual(handed["mips"], views["hiz_mips"])
         self.assertEqual(handed["size"], (self.SIZE, self.SIZE))
         self.assertEqual(handed["level"], 1)
-        self.assertEqual(handed["level_views"], (views["hiz_min_level_views"][1],
-                                                views["hiz_max_level_views"][1]))
+        self.assertIs(handed["level_view"], views["hiz_level_views"][1])
         self.assertEqual(len(handed["block_bytes"]), hiz_mod.ARP_HIZ_BLOCK_SIZE)
-        self.assertIsNone(self.stage.level_view("min", self.stage.mips))
-        self.assertIsNot(self.stage.level_view("min", 0), self.stage.level_view("min", 1))
+        self.assertIsNone(self.stage.level_view(self.stage.mips))
+        self.assertIsNot(self.stage.level_view(0), self.stage.level_view(1))
         self.assertEqual(
             self.stage.hiz_block().tobytes(), handed["block_bytes"], "block copies diverged"
         )
@@ -2378,19 +2419,14 @@ class HizPyramidTest(_DeviceCase):
                         "view_dimension": str(wgpu.TextureViewDimension.d2),
                     },
                 },
-                {
-                    "binding": 2,
-                    "visibility": int(wgpu.ShaderStage.FRAGMENT),
-                    "texture": {
-                        "sample_type": str(wgpu.TextureSampleType.unfilterable_float),
-                        "view_dimension": str(wgpu.TextureViewDimension.d2),
-                    },
-                },
             ],
         )
-        group = self.stage.bind_group_for(layout, min_binding=1, max_binding=2)
+        group = self.stage.bind_group_for(layout, binding=1)
         self.assertIsNotNone(group)
-        self.assertIs(self.stage.bind_group_for(layout, min_binding=1, max_binding=2), group)
+        self.assertIs(self.stage.bind_group_for(layout, binding=1), group)
+        # A layout that wants the block beside the chain gets both from the one call, and the
+        # call is keyed on the binding number, so a second consumer with a different layout is a
+        # second group rather than the first one handed back.
         with self.assertRaises(hiz_mod.HizStageError):
             self.stage.bind_group_for(None)
 
@@ -2645,8 +2681,8 @@ class HizHandoffAccountingTest(unittest.TestCase):
         self.assertIs(self.stage.views()["hiz"], pool,
                       "the chain published is not the attachment that was offered")
         self.assertIs(self.stage.views()["hiz_view"]._texture, pool)
-        self.assertEqual(len(self.stage.views()["hiz_min_level_views"]), self.levels)
-        self.assertTrue(all(v._texture is pool for v in self.stage.views()["hiz_min_level_views"]),
+        self.assertEqual(len(self.stage.views()["hiz_level_views"]), self.levels)
+        self.assertTrue(all(v._texture is pool for v in self.stage.views()["hiz_level_views"]),
                         "a per level view names a chain other than the adopted one")
         self.assertEqual(pool.destroys, 0, "adopting an attachment destroyed it")
         self.assertEqual(own.destroys, 1, "the chain dev6 replaced was left bound and unmade")
@@ -2793,9 +2829,7 @@ class HizHandoffAccountingTest(unittest.TestCase):
         views = self.stage.views()
         self.assertEqual((stats["width"], stats["height"], stats["hiz_mips"]),
                          (self.EDGE, self.EDGE, self.levels))
-        self.assertEqual(len(views["hiz_min_level_views"]), self.levels)
-        self.assertEqual(len(views["hiz_max_level_views"]), self.levels)
-        self.assertIsNotNone(views["hiz_max"], "the max half went with the refused min")
+        self.assertEqual(len(views["hiz_level_views"]), self.levels)
         self.assertIsNot(views["hiz"], pool, "a refused attachment became the bound chain")
         self.assertIs(views["hiz_view"]._texture, own)
         self.assertEqual(stats["hiz_released"], 0, "the refusal destroyed the chain it kept")
@@ -2812,9 +2846,10 @@ class HizHandoffAccountingTest(unittest.TestCase):
         after = self.stage.stats()
         self.assertEqual(self._counters(after), (True, 1, 1))
         self.assertIs(self.stage.views()["hiz"], good)
-        # ``_adopt`` releases the whole owned set before taking the pool, so min, max and probe
-        # all go; nothing of dev6's does.
-        self.assertEqual(after["hiz_released"], stats["hiz_released"] + 3)
+        # ``_adopt`` releases the whole owned set before taking the pool, so the chain and the
+        # probe both go; nothing of dev6's does. The count is the stage's own texture list, so it
+        # is one lower than it was with the max chain beside the min.
+        self.assertEqual(after["hiz_released"], stats["hiz_released"] + 2)
         self.assertEqual(pool.destroys, 0, "the refused attachment was destroyed after all")
 
     def test_09_adopted_is_a_state_the_rebuild_clears_without_untouching_the_counts(self):
@@ -2832,7 +2867,7 @@ class HizHandoffAccountingTest(unittest.TestCase):
         self.assertTrue(stats["hiz_readable"],
                         "the stage-owned chain that replaced the adopted one is not readable")
         self.assertEqual(self.stage.views()["hiz"].size[:2], (self.EDGE * 2, self.EDGE * 2))
-        self.assertEqual(len(self.stage.views()["hiz_min_level_views"]),
+        self.assertEqual(len(self.stage.views()["hiz_level_views"]),
                          hiz_mod.mip_chain_size(self.EDGE * 2, self.EDGE * 2))
 
     def test_10_hiz_adopted_is_normalised_to_a_bool(self):
