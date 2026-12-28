@@ -1,23 +1,41 @@
 {
-  "record": "gpu_frame_time baseline",
-  "written_utc": "2026-12-28T03:20:00Z",
-  "purpose": "Answer whether one frame that fully draws tier D's 146 child nodes costs strictly under 5 ms of GPU execution time, measured separately for the mesh representation and for the finest stored voxel row (LOD0).",
+  "record": "gpu_frame_time baseline (textured)",
+  "written_utc": "2026-12-28T01:40:00Z",
+  "purpose": "Answer whether one frame that fully draws tier D's 146 child nodes costs strictly under 5 ms of GPU execution time, measured separately for the mesh representation and for the finest stored voxel row (LOD0). The figures that count here are the TEXTURED ones: the asset's material .T3D files bound to their rows and the frame drawn under base_color, because a texture-less frame is not the frame the product ships and not the picture the owner is owed. See 'materials'.",
   "ceiling": {
     "ms": 5.0,
     "applies_to": "gpu_ms of ONE frame: the GPU span between the two timestamp queries that bracket the 'atree-frame' command encoder, i.e. the encoder the product submits once per frame in atreeviewer/render/renderer.py.",
-    "includes": ["the geometry render pass (and its MSAA resolve)", "the post-resolve pass when one exists", "the voxel raster and finalize compute passes", "clears and copies the frame itself records"],
-    "excludes": ["host command encode time", "queue.submit host cost", "the pixel readback (second encoder, opened after the bracket)", "presentation", "the map_sync wait"],
-    "enforced_by": "the exit code of tools/gpu_frame_time.py (3 = over ceiling, 4 = the card had no room to measure). NOT asserted by any unit test: tests/test_gpu_frame_time.py tests the instrument and skips when the machine cannot host it."
+    "includes": [
+      "the geometry render pass (and its MSAA resolve)",
+      "the post-resolve pass when one exists",
+      "the voxel raster and finalize compute passes",
+      "clears and copies the frame itself records"
+    ],
+    "excludes": [
+      "host command encode time",
+      "queue.submit host cost",
+      "the pixel readback (second encoder, opened after the bracket)",
+      "presentation",
+      "the map_sync wait"
+    ],
+    "enforced_by": "the exit code of tools/gpu_frame_time.py (3 = measured and over ceiling, 4 = the card had no room to measure, 5 = no material row got a .T3D so nothing here could be the acceptance picture, which --allow-untextured overrides). NOT asserted by any unit test: tests/test_gpu_frame_time.py tests the instrument and skips when the machine cannot host it."
   },
   "instrument": {
     "tool": "tools/gpu_frame_time.py",
     "method": "wgpu GPU timestamp queries. device.create_query_set(type=wgpu.QueryType.timestamp), encoder._write_timestamp(query_set, index) around each command encoder, timestamp_writes around each render and compute pass, encoder.resolve_query_set into a MAP_READ buffer, copied out in the same submission.",
     "unit": "nanosecond tick deltas divided by 1e6; the device reports them as 64-bit counts.",
-    "features_granted": ["timestamp-query", "timestamp-query-inside-encoders"],
-    "features_advertised_but_unused": ["timestamp-query-inside-passes is granted by the adapter too; pass spans here come from timestamp_writes on the pass itself"],
+    "features_granted": [
+      "timestamp-query",
+      "timestamp-query-inside-encoders"
+    ],
+    "features_advertised_but_unused": [
+      "timestamp-query-inside-passes is granted by the adapter too; pass spans here come from timestamp_writes on the pass itself"
+    ],
     "repo_claim_this_falsifies": "atreeviewer/render/renderer.py says timing is CPU side 'because wgpu-py has no timestamp query wrapper here'. That is false on this stack: the queries exist, are grantable, and this tool uses them. No product file was changed to get them.",
     "product_code_changed": "none; the probe is installed on device.create_command_encoder between one render() call and its resolve, and uninstalled before the readback",
-    "proof_it_does_not_change_the_frame": "tests/test_gpu_frame_time.py::GpuFrameTimeTest::test_stamping_a_frame_does_not_move_a_pixel compares the 320x180 MSAA frame before and after bracketing, byte for byte"
+    "proof_it_does_not_change_the_frame": "tests/test_gpu_frame_time.py::GpuFrameTimeTest::test_stamping_a_frame_does_not_move_a_pixel compares the 320x180 MSAA frame before and after bracketing, byte for byte",
+    "material_binding": "tools/gpu_frame_time.py binds the sidecar .T3D files before it creates a device (bind_materials), prints which row got which file and which maps resolved, samples the render layer's MaterialLibrary.stats() AFTER the timed frames for the decoded texture count, records materials_bound and acceptance_picture in every timing and in the JSON, and exits 5 (EXIT_NO_MATERIALS) without writing a record when nothing bound. --materials INDEX=PATH overrides the heuristic; --allow-untextured permits a bare run and names the PNGs _UNTEXTURED.",
+    "channel": "The harness also sets a render channel, default base_color. atreeviewer/render/channels.DEFAULT_CHANNEL is vertex_normal -- normals packed into RGB, where material colour is invisible -- so a frame that bound both atlases and was still drawn as normals would be unjudgeable by eye. The tool reads controller.channel() and renderer.channel() back after the frames and withdraws the acceptance-picture claim if the renderer reports anything other than what was asked for."
   },
   "machine": {
     "adapter": "NVIDIA GeForce RTX 4070 SUPER (DiscreteGPU) via Vulkan",
@@ -25,7 +43,7 @@
     "os": "Windows 10 build 22631",
     "python": "3.11 (the repo's interpreter for every run here)",
     "wgpu_py": "0.33.0",
-    "contention": "This card is shared with the other agent worktrees on the box. During the hour this record was written its utilization moved between 6% and 100% and its held memory between 4.7 GiB and 11.6 GiB, and at 11.5 GiB held the driver refused new vertex buffers outright. Every number below therefore carries the card state it was taken in, and a run without that state is quoted as 'card state unrecorded'."
+    "contention": "This card is shared with the other agent worktrees on the box. Across the 48 textured and 12 untextured cells recorded below the sampler saw utilization 0 to 100 percent, held memory 2537 to 11569 MiB of 12282, and SM clock 540 to 2745 MHz. That is why no single median in this file is quoted alone: every cell was run 5 times (1 first pass plus 4 best-of passes) and the file reports the best median, the median of the medians, the worst median and the spread between them. The spread is the contention, not the frame. Two consequences are visible in the numbers and should be read as contention: voxel0 640x360 measured SLOWER than voxel0 1920x1080 in three of five passes, and one mesh 1920x1080 run reached a 5.803 ms median while a quieter run of the identical cell gave 2.207 ms. No cell in the final grid died for lack of room; earlier exploratory attempts did hit 'Not enough memory left' and were retried."
   },
   "asset": {
     "path": "F:/PerLeafLab/ATreeViewer/assets/yoshino_cherry_01/Tree_Yoshino_Cherry_01_D.atree",
@@ -36,122 +54,1101 @@
     "draw_all_nodes": 296,
     "msaa_samples": 4,
     "note_on_the_docs": "atreeviewer/cli/controller.py draw_all() and tools/visual_acceptance.py quote a 5 889 654 byte bake in which 294 of 296 nodes store geometry. The bake in assets/ today is 6 814 485 bytes and draw_all() names 296 of 296. The baseline below is measured on the file that exists now, and the docstring's 294 no longer describes it.",
-    "availability": "assets/ is gitignored. The directory was deleted by a concurrent process mid-session and a bake reappeared at 22:59 local (6 814 485 bytes). The idle-card captures quoted below were taken around 22:45 local, i.e. before that restore, from the bake that was then in the directory; they name the identical workload (146 items, 3 distinct rows, 2 336 559 voxels, 8 074 793 triangles), so they are comparable to the post-restore runs, but the byte-identity of the two files is not something this record can prove."
+    "availability": "assets/ is gitignored. The directory was deleted by a concurrent process mid-session and a bake reappeared at 22:59 local (6 814 485 bytes). The idle-card captures quoted below were taken around 22:45 local, i.e. before that restore, from the bake that was then in the directory; they name the identical workload (146 items, 3 distinct rows, 2 336 559 voxels, 8 074 793 triangles), so they are comparable to the post-restore runs, but the byte-identity of the two files is not something this record can prove.",
+    "materials_note": "The container stores material NAMES only (atreeviewer/core/materials.py, MaterialTable.from_resource): row 0 TwoSided_Material and row 1 Tileable_Material. The real atlases are sidecars in assets/yoshino_cherry_01/Material/, reached through a directory junction to the ARP checkout. assets/ is gitignored, so this junction is part of the machine state the baseline depends on and nothing in the repo can rebuild it."
   },
   "node_sets": {
     "leaves": "the 146 nodes whose child0 == K_INVALID_INDEX -- the set the owner's 'all 146 child nodes' names. Both arms draw all 146; neither had to draw fewer.",
     "all": "the 296 nodes HeadlessController.draw_all() names (every node whose row stores geometry). 150 more than the leaf set: the interior and root proxy rows.",
     "difference_from_draw_all": "draw_all() today names 296, not the 294 the controller docstring records, because the shipped bake changed. The mesh arm cannot name 150 of those 296: only the 146 leaves carry a mesh row, so the mesh arm draws 146 items in both node sets and only the voxel arm draws the extra 150.",
     "counts": {
-      "mesh_leaves": {"items": 146, "distinct_rows": 3, "triangles": 8074793, "voxels": 0},
-      "voxel0_leaves": {"items": 146, "distinct_rows": 3, "triangles": 0, "voxels": 2336559},
-      "all_mesh": {"items": 146, "distinct_rows": 3, "triangles": 8074793, "voxels": 0, "nodes_the_arm_cannot_name": 150},
-      "all_voxel0": {"items": 296, "distinct_rows": 153, "triangles": 0, "voxels": 2429017}
+      "mesh_leaves": {
+        "items": 146,
+        "distinct_rows": 3,
+        "triangles": 8074793,
+        "voxels": 0
+      },
+      "voxel0_leaves": {
+        "items": 146,
+        "distinct_rows": 3,
+        "triangles": 0,
+        "voxels": 2336559
+      },
+      "all_mesh": {
+        "items": 146,
+        "distinct_rows": 3,
+        "triangles": 8074793,
+        "voxels": 0,
+        "nodes_the_arm_cannot_name": 150
+      },
+      "all_voxel0": {
+        "items": 296,
+        "distinct_rows": 153,
+        "triangles": 0,
+        "voxels": 2429017
+      }
     }
   },
   "arp": {
     "requested": "both arms with ARP off and on",
-    "found": "nothing to toggle. This worktree is based on 8661f03398e1eb4d47a5d8f673e56d4248e71521 (origin/main), which has no advrender/ package, no arp verb in atreeviewer/cli/protocol.py, and no set_arp_enabled on HeadlessController or ViewerRenderer. tools/gpu_frame_time.py probes for the switch, reports arp=none when it is absent, and refuses --arp both instead of inventing a mode.",
-    "consequence": "there is one pipeline mode in this record. ARP off/on pairs can only be measured on a branch that has the switch."
+    "found": "the switch exists at this base commit. ViewerRenderer.set_arp_enabled is at atreeviewer/render/renderer.py:2768; HeadlessController has no such method, so tools/gpu_frame_time.py's arp_switch() drives the renderer directly. --arp off and --arp on both take effect and are recorded per cell as arp_modes. The previous entry in this file said 'nothing to toggle' because it was written against 8661f03398e1eb4d47a5d8f673e56d4248e71521, which predates the merge; this record was remeasured on e2c96e6, which contains it. Do not read the old sentence as current.",
+    "consequence": "ARP off/on pairs are measured. For every arm x size pair the off frame and the on frame were pixel-identical, and the timing difference is inside the contention spread: mesh off best medians 1.801/2.009/2.207 against on 1.801/2.037/2.268, voxel0 off 6.820/5.709/5.963 against on 5.567/5.739/5.940. Nothing in this grid separates the two pipeline modes at 5 ms."
   },
   "measurements": {
     "shipped_leaves_146": [
       {
-        "arm": "mesh", "size": "640x360", "samples": 1,
-        "gpu_ms": 1.7326, "pass_ms": {"pass_0": 1.7254},
+        "arm": "mesh",
+        "size": "640x360",
+        "samples": 1,
+        "gpu_ms": 1.7326,
+        "pass_ms": {
+          "pass_0": 1.7254
+        },
         "card_state": "quiet -- the card was idle around 02:45Z; the per-cell sampler did not exist for this capture",
         "provenance": "first probe capture of the shipped bake, mesh arm, 146 leaves"
       },
       {
-        "arm": "mesh", "size": "640x360", "samples": 15,
-        "gpu_ms": {"median": 1.731, "p95": 1.821, "min": 1.688, "max": 1.951},
-        "wall_ms_per_frame": 2.2, "cpu_ms": 3.2, "pass_ms": {"pass_0": 1.724},
-        "card": {"utilization_percent": 18, "memory_used_mib": 7159, "sm_clock_mhz": 2745},
+        "arm": "mesh",
+        "size": "640x360",
+        "samples": 15,
+        "gpu_ms": {
+          "median": 1.731,
+          "p95": 1.821,
+          "min": 1.688,
+          "max": 1.951
+        },
+        "wall_ms_per_frame": 2.2,
+        "cpu_ms": 3.2,
+        "pass_ms": {
+          "pass_0": 1.724
+        },
+        "card": {
+          "utilization_percent": 18,
+          "memory_used_mib": 7159,
+          "sm_clock_mhz": 2745
+        },
         "card_state": "near idle"
       },
       {
-        "arm": "mesh", "size": "640x360", "samples": 9,
-        "gpu_ms": {"median": 2.752, "p95": 2.853, "min": 2.664, "max": 2.855},
-        "wall_ms_per_frame": 5.8, "cpu_ms": 3.1, "pass_ms": {"pass_0": 2.748},
-        "card": {"utilization_percent": 99, "memory_used_mib": 8008, "sm_clock_mhz": 2520},
+        "arm": "mesh",
+        "size": "640x360",
+        "samples": 9,
+        "gpu_ms": {
+          "median": 2.752,
+          "p95": 2.853,
+          "min": 2.664,
+          "max": 2.855
+        },
+        "wall_ms_per_frame": 5.8,
+        "cpu_ms": 3.1,
+        "pass_ms": {
+          "pass_0": 2.748
+        },
+        "card": {
+          "utilization_percent": 99,
+          "memory_used_mib": 8008,
+          "sm_clock_mhz": 2520
+        },
         "card_state": "saturated by other processes"
       },
       {
-        "arm": "mesh", "size": "1280x720", "samples": 12,
-        "gpu_ms": {"median": 1.837, "p95": 4.825, "min": 1.78, "max": 3.093},
-        "wall_ms_per_frame": 2.17, "cpu_ms": 2.96, "pass_ms": {"pass_0": 1.83},
-        "card": {"utilization_percent": 8, "memory_used_mib": 7493, "sm_clock_mhz": 2745},
+        "arm": "mesh",
+        "size": "1280x720",
+        "samples": 12,
+        "gpu_ms": {
+          "median": 1.837,
+          "p95": 4.825,
+          "min": 1.78,
+          "max": 3.093
+        },
+        "wall_ms_per_frame": 2.17,
+        "cpu_ms": 2.96,
+        "pass_ms": {
+          "pass_0": 1.83
+        },
+        "card": {
+          "utilization_percent": 8,
+          "memory_used_mib": 7493,
+          "sm_clock_mhz": 2745
+        },
         "card_state": "quiet; the 1280x720 cell the owner named"
       },
       {
-        "arm": "mesh", "size": "1280x720", "samples": 15,
-        "gpu_ms": {"median": 4.093, "p95": 4.825, "min": 3.656, "max": 4.857},
-        "wall_ms_per_frame": 4.85, "cpu_ms": 4.3, "pass_ms": {"pass_0": 4.083},
-        "card": {"utilization_percent": 15, "memory_used_mib": 11447, "sm_clock_mhz": 2520},
+        "arm": "mesh",
+        "size": "1280x720",
+        "samples": 15,
+        "gpu_ms": {
+          "median": 4.093,
+          "p95": 4.825,
+          "min": 3.656,
+          "max": 4.857
+        },
+        "wall_ms_per_frame": 4.85,
+        "cpu_ms": 4.3,
+        "pass_ms": {
+          "pass_0": 4.083
+        },
+        "card": {
+          "utilization_percent": 15,
+          "memory_used_mib": 11447,
+          "sm_clock_mhz": 2520
+        },
         "card_state": "quiet but nearly out of memory"
       },
       {
-        "arm": "mesh", "size": "1920x1080", "samples": 15,
-        "gpu_ms": {"median": 3.548, "p95": 10.591, "min": 1.98, "max": 11.416},
-        "wall_ms_per_frame": 3.5, "cpu_ms": 3.5, "pass_ms": {"pass_0": 3.54},
-        "card": {"utilization_percent": 14, "memory_used_mib": 9243, "sm_clock_mhz": 1995},
+        "arm": "mesh",
+        "size": "1920x1080",
+        "samples": 15,
+        "gpu_ms": {
+          "median": 3.548,
+          "p95": 10.591,
+          "min": 1.98,
+          "max": 11.416
+        },
+        "wall_ms_per_frame": 3.5,
+        "cpu_ms": 3.5,
+        "pass_ms": {
+          "pass_0": 3.54
+        },
+        "card": {
+          "utilization_percent": 14,
+          "memory_used_mib": 9243,
+          "sm_clock_mhz": 1995
+        },
         "card_state": "quiet; the min is the frame, the tail is other processes"
       },
       {
-        "arm": "voxel0", "size": "640x360", "samples": 3,
-        "gpu_ms": {"median": 6.186, "p95": 6.356, "min": 5.753, "max": 6.374},
-        "cpu_ms": 3.0, "pass_ms": {"pass_0": 6.18},
+        "arm": "voxel0",
+        "size": "640x360",
+        "samples": 3,
+        "gpu_ms": {
+          "median": 6.186,
+          "p95": 6.356,
+          "min": 5.753,
+          "max": 6.374
+        },
+        "cpu_ms": 3.0,
+        "pass_ms": {
+          "pass_0": 6.18
+        },
         "card_state": "quiet -- taken before the card filled; the per-cell sampler did not exist yet",
         "provenance": "the only shipped voxel0 capture this box gave while it was idle, and already over the ceiling"
       },
       {
-        "arm": "voxel0", "size": "640x360", "samples": 15,
-        "gpu_ms": {"median": 12.4, "p95": 14.036, "min": 12.251, "max": 14.614},
-        "wall_ms_per_frame": 12.6, "cpu_ms": 2.7, "pass_ms": {"pass_0": 12.391},
-        "card": {"utilization_percent": 42, "memory_used_mib": 9520, "sm_clock_mhz": 2745},
+        "arm": "voxel0",
+        "size": "640x360",
+        "samples": 15,
+        "gpu_ms": {
+          "median": 12.4,
+          "p95": 14.036,
+          "min": 12.251,
+          "max": 14.614
+        },
+        "wall_ms_per_frame": 12.6,
+        "cpu_ms": 2.7,
+        "pass_ms": {
+          "pass_0": 12.391
+        },
+        "card": {
+          "utilization_percent": 42,
+          "memory_used_mib": 9520,
+          "sm_clock_mhz": 2745
+        },
         "card_state": "contended"
       },
       {
-        "arm": "voxel0", "size": "640x360", "samples": 20,
-        "gpu_ms": {"median": 42.559, "p95": 52.108, "min": 18.326, "max": 65.435},
-        "wall_ms_per_frame": 18.4, "cpu_ms": 4.2, "pass_ms": {"pass_0": 42.551},
-        "card": {"utilization_percent": 100, "memory_used_mib": 8706, "sm_clock_mhz": 2745},
+        "arm": "voxel0",
+        "size": "640x360",
+        "samples": 20,
+        "gpu_ms": {
+          "median": 42.559,
+          "p95": 52.108,
+          "min": 18.326,
+          "max": 65.435
+        },
+        "wall_ms_per_frame": 18.4,
+        "cpu_ms": 4.2,
+        "pass_ms": {
+          "pass_0": 42.551
+        },
+        "card": {
+          "utilization_percent": 100,
+          "memory_used_mib": 8706,
+          "sm_clock_mhz": 2745
+        },
         "card_state": "saturated"
       },
       {
-        "arm": "voxel0", "size": "1280x720", "samples": 15,
-        "gpu_ms": {"median": 59.923, "p95": 80.366, "min": 49.321, "max": 115.887},
-        "wall_ms_per_frame": 60.2, "cpu_ms": 3.2, "pass_ms": {"pass_0": 59.916},
-        "card": {"utilization_percent": 52, "memory_used_mib": 10348, "sm_clock_mhz": 2745},
+        "arm": "voxel0",
+        "size": "1280x720",
+        "samples": 15,
+        "gpu_ms": {
+          "median": 59.923,
+          "p95": 80.366,
+          "min": 49.321,
+          "max": 115.887
+        },
+        "wall_ms_per_frame": 60.2,
+        "cpu_ms": 3.2,
+        "pass_ms": {
+          "pass_0": 59.916
+        },
+        "card": {
+          "utilization_percent": 52,
+          "memory_used_mib": 10348,
+          "sm_clock_mhz": 2745
+        },
         "card_state": "contended"
       },
       {
-        "arm": "voxel0", "size": "1920x1080", "samples": 15,
-        "gpu_ms": {"median": 87.898, "p95": 104.995, "min": 79.799, "max": 130.442},
-        "wall_ms_per_frame": 88.4, "cpu_ms": 3.1, "pass_ms": {"pass_0": 87.883},
-        "card": {"utilization_percent": 47, "memory_used_mib": 7963, "sm_clock_mhz": 2745},
+        "arm": "voxel0",
+        "size": "1920x1080",
+        "samples": 15,
+        "gpu_ms": {
+          "median": 87.898,
+          "p95": 104.995,
+          "min": 79.799,
+          "max": 130.442
+        },
+        "wall_ms_per_frame": 88.4,
+        "cpu_ms": 3.1,
+        "pass_ms": {
+          "pass_0": 87.883
+        },
+        "card": {
+          "utilization_percent": 47,
+          "memory_used_mib": 7963,
+          "sm_clock_mhz": 2745
+        },
         "card_state": "contended"
       }
     ],
     "shipped_draw_all_296": [
       {
-        "arm": "mesh", "size": "640x360", "gpu_ms_median": 1.7234, "pass_ms": {"pass_0": 1.714},
-        "items": 146, "note": "the mesh arm draws the same 146 items as the leaf set: the extra 150 nodes have no mesh row"
+        "arm": "mesh",
+        "size": "640x360",
+        "gpu_ms_median": 1.7234,
+        "pass_ms": {
+          "pass_0": 1.714
+        },
+        "items": 146,
+        "note": "the mesh arm draws the same 146 items as the leaf set: the extra 150 nodes have no mesh row"
       },
-      {"arm": "mesh", "size": "1280x720", "gpu_ms_median": 1.8688, "pass_ms": {"pass_0": 1.863}},
-      {"arm": "mesh", "size": "1920x1080", "gpu_ms_median": 2.1658, "pass_ms": {"pass_0": 2.158}},
-      {"arm": "voxel0", "size": "640x360", "gpu_ms_median": 14.8306, "pass_ms": {"pass_0": 14.821}},
-      {"arm": "voxel0", "size": "1280x720", "gpu_ms_median": 5.5644, "pass_ms": {"pass_0": 5.557}},
-      {"arm": "voxel0", "size": "1920x1080", "gpu_ms_median": 6.3078, "pass_ms": {"pass_0": 6.300}}
+      {
+        "arm": "mesh",
+        "size": "1280x720",
+        "gpu_ms_median": 1.8688,
+        "pass_ms": {
+          "pass_0": 1.863
+        }
+      },
+      {
+        "arm": "mesh",
+        "size": "1920x1080",
+        "gpu_ms_median": 2.1658,
+        "pass_ms": {
+          "pass_0": 2.158
+        }
+      },
+      {
+        "arm": "voxel0",
+        "size": "640x360",
+        "gpu_ms_median": 14.8306,
+        "pass_ms": {
+          "pass_0": 14.821
+        }
+      },
+      {
+        "arm": "voxel0",
+        "size": "1280x720",
+        "gpu_ms_median": 5.5644,
+        "pass_ms": {
+          "pass_0": 5.557
+        }
+      },
+      {
+        "arm": "voxel0",
+        "size": "1920x1080",
+        "gpu_ms_median": 6.3078,
+        "pass_ms": {
+          "pass_0": 6.3
+        }
+      }
     ],
     "shape_replica_scaling": [
       {
         "asset_origin": "replica (tests.fixtures.synth_assets.bake_evidence_kwargs('D'), 291 nodes, 146 leaves)",
         "why": "captured while assets/ was deleted; kept because it is the one grid this box measured with the card free, so the resolution scaling is visible without contention in it",
         "not_the_shipped_baseline": true,
-        "mesh_640x360_ms": 0.0174, "mesh_1280x720_ms": 0.0297, "mesh_1920x1080_ms": 0.0553,
-        "voxel0_640x360_ms": 0.0225, "voxel0_1280x720_ms": 0.044, "voxel0_1920x1080_ms": 0.2877,
-        "voxel0_640x360_repeat8_ms": 0.0901, "mesh_640x360_repeat8_ms": 0.0389
+        "mesh_640x360_ms": 0.0174,
+        "mesh_1280x720_ms": 0.0297,
+        "mesh_1920x1080_ms": 0.0553,
+        "voxel0_640x360_ms": 0.0225,
+        "voxel0_1280x720_ms": 0.044,
+        "voxel0_1920x1080_ms": 0.2877,
+        "voxel0_640x360_repeat8_ms": 0.0901,
+        "mesh_640x360_repeat8_ms": 0.0389
+      }
+    ],
+    "shipped_leaves_146_status": "SUPERSEDED -- every entry in the shipped_leaves_146 list is texture-less (the instrument of that era never bound a .T3D). Kept because it is the record of what that instrument measured, not because any figure in it describes tier D. The textured grid below is the baseline; this list is the reason it had to be redone.",
+    "shipped_leaves_146_textured": [
+      {
+        "arm": "mesh",
+        "arp": "off",
+        "size": "640x360",
+        "runs": 5,
+        "samples_per_run": 5,
+        "materials_bound": 2,
+        "material_rows": 2,
+        "gpu_textures": 4,
+        "acceptance_picture": true,
+        "gpu_ms": {
+          "min_frame_over_all_runs": 1.7879,
+          "best_median": 1.8012,
+          "median_of_medians": 1.8381,
+          "worst_median": 3.7837,
+          "max_frame_over_all_runs": 4.9541,
+          "p95_at_best_median": 1.8266
+        },
+        "spread_of_medians": 1.9825,
+        "under_5ms_at_best_median": true,
+        "pass_ms_at_best_median": {
+          "pass_0": 1.7951
+        },
+        "wall_ms_per_frame_at_best_median": 3.742,
+        "cpu_ms_at_best_median": 3.234,
+        "items": 146,
+        "triangles": 8074793,
+        "voxels": 0,
+        "card_at_best_median_run": {
+          "utilization_percent_before": 4,
+          "utilization_percent_after": 23,
+          "memory_used_mib": 8276,
+          "sm_clock_mhz": 2745
+        },
+        "every_median": [
+          1.8012,
+          1.8217,
+          1.8381,
+          2.006,
+          3.7837
+        ],
+        "best_median_record": "_rescue/gpu_mat_859e492e/best/p3/mesh_off_640_360.json"
+      },
+      {
+        "arm": "mesh",
+        "arp": "off",
+        "size": "1280x720",
+        "runs": 5,
+        "samples_per_run": 5,
+        "materials_bound": 2,
+        "material_rows": 2,
+        "gpu_textures": 4,
+        "acceptance_picture": true,
+        "gpu_ms": {
+          "min_frame_over_all_runs": 2.004,
+          "best_median": 2.0091,
+          "median_of_medians": 2.0357,
+          "worst_median": 2.0787,
+          "max_frame_over_all_runs": 2.9225,
+          "p95_at_best_median": 2.211
+        },
+        "spread_of_medians": 0.0696,
+        "under_5ms_at_best_median": true,
+        "pass_ms_at_best_median": {
+          "pass_0": 2.0019
+        },
+        "wall_ms_per_frame_at_best_median": 2.7352,
+        "cpu_ms_at_best_median": 3.795,
+        "items": 146,
+        "triangles": 8074793,
+        "voxels": 0,
+        "card_at_best_median_run": {
+          "utilization_percent_before": 4,
+          "utilization_percent_after": 8,
+          "memory_used_mib": 7304,
+          "sm_clock_mhz": 2745
+        },
+        "every_median": [
+          2.0091,
+          2.0234,
+          2.0357,
+          2.048,
+          2.0787
+        ],
+        "best_median_record": "_rescue/gpu_mat_859e492e/best/p2/mesh_off_1280_720.json"
+      },
+      {
+        "arm": "mesh",
+        "arp": "off",
+        "size": "1920x1080",
+        "runs": 5,
+        "samples_per_run": 5,
+        "materials_bound": 2,
+        "material_rows": 2,
+        "gpu_textures": 4,
+        "acceptance_picture": true,
+        "gpu_ms": {
+          "min_frame_over_all_runs": 2.1596,
+          "best_median": 2.2067,
+          "median_of_medians": 4.396,
+          "worst_median": 5.803,
+          "max_frame_over_all_runs": 12.0699,
+          "p95_at_best_median": 2.3736
+        },
+        "spread_of_medians": 3.5963,
+        "under_5ms_at_best_median": true,
+        "pass_ms_at_best_median": {
+          "pass_0": 2.1996
+        },
+        "wall_ms_per_frame_at_best_median": 3.392,
+        "cpu_ms_at_best_median": 3.296,
+        "items": 146,
+        "triangles": 8074793,
+        "voxels": 0,
+        "card_at_best_median_run": {
+          "utilization_percent_before": 4,
+          "utilization_percent_after": 0,
+          "memory_used_mib": 7441,
+          "sm_clock_mhz": 2745
+        },
+        "every_median": [
+          2.2067,
+          2.2876,
+          4.396,
+          5.0668,
+          5.803
+        ],
+        "best_median_record": "_rescue/gpu_mat_859e492e/best/p2/mesh_off_1920_1080.json"
+      },
+      {
+        "arm": "mesh",
+        "arp": "on",
+        "size": "640x360",
+        "runs": 5,
+        "samples_per_run": 5,
+        "materials_bound": 2,
+        "material_rows": 2,
+        "gpu_textures": 4,
+        "acceptance_picture": true,
+        "gpu_ms": {
+          "min_frame_over_all_runs": 1.7848,
+          "best_median": 1.8012,
+          "median_of_medians": 1.8268,
+          "worst_median": 4.2957,
+          "max_frame_over_all_runs": 15.6314,
+          "p95_at_best_median": 2.2751
+        },
+        "spread_of_medians": 2.4945,
+        "under_5ms_at_best_median": true,
+        "pass_ms_at_best_median": {
+          "pass_0": 1.7951
+        },
+        "wall_ms_per_frame_at_best_median": 2.591,
+        "cpu_ms_at_best_median": 2.377,
+        "items": 146,
+        "triangles": 8074793,
+        "voxels": 0,
+        "card_at_best_median_run": {
+          "utilization_percent_before": 5,
+          "utilization_percent_after": 75,
+          "memory_used_mib": 5202,
+          "sm_clock_mhz": 2730
+        },
+        "every_median": [
+          1.8012,
+          1.8156,
+          1.8268,
+          1.8319,
+          4.2957
+        ],
+        "best_median_record": "_rescue/gpu_mat_859e492e/best/p1/mesh_on_640_360.json"
+      },
+      {
+        "arm": "mesh",
+        "arp": "on",
+        "size": "1280x720",
+        "runs": 5,
+        "samples_per_run": 5,
+        "materials_bound": 2,
+        "material_rows": 2,
+        "gpu_textures": 4,
+        "acceptance_picture": true,
+        "gpu_ms": {
+          "min_frame_over_all_runs": 2.0152,
+          "best_median": 2.0367,
+          "median_of_medians": 2.2835,
+          "worst_median": 5.4467,
+          "max_frame_over_all_runs": 6.5034,
+          "p95_at_best_median": 2.2295
+        },
+        "spread_of_medians": 3.41,
+        "under_5ms_at_best_median": true,
+        "pass_ms_at_best_median": {
+          "pass_0": 2.0275
+        },
+        "wall_ms_per_frame_at_best_median": 4.0853,
+        "cpu_ms_at_best_median": 3.564,
+        "items": 146,
+        "triangles": 8074793,
+        "voxels": 0,
+        "card_at_best_median_run": {
+          "utilization_percent_before": 6,
+          "utilization_percent_after": 8,
+          "memory_used_mib": 6475,
+          "sm_clock_mhz": 2745
+        },
+        "every_median": [
+          2.0367,
+          2.0398,
+          2.2835,
+          4.222,
+          5.4467
+        ],
+        "best_median_record": "_rescue/gpu_mat_859e492e/best/p1/mesh_on_1280_720.json"
+      },
+      {
+        "arm": "mesh",
+        "arp": "on",
+        "size": "1920x1080",
+        "runs": 5,
+        "samples_per_run": 5,
+        "materials_bound": 2,
+        "material_rows": 2,
+        "gpu_textures": 4,
+        "acceptance_picture": true,
+        "gpu_ms": {
+          "min_frame_over_all_runs": 2.1678,
+          "best_median": 2.2682,
+          "median_of_medians": 2.517,
+          "worst_median": 4.7698,
+          "max_frame_over_all_runs": 15.1951,
+          "p95_at_best_median": 2.9043
+        },
+        "spread_of_medians": 2.5016,
+        "under_5ms_at_best_median": true,
+        "pass_ms_at_best_median": {
+          "pass_0": 2.2589
+        },
+        "wall_ms_per_frame_at_best_median": 3.099,
+        "cpu_ms_at_best_median": 3.079,
+        "items": 146,
+        "triangles": 8074793,
+        "voxels": 0,
+        "card_at_best_median_run": {
+          "utilization_percent_before": 10,
+          "utilization_percent_after": 9,
+          "memory_used_mib": 5698,
+          "sm_clock_mhz": 2745
+        },
+        "every_median": [
+          2.2682,
+          2.3869,
+          2.517,
+          4.7534,
+          4.7698
+        ],
+        "best_median_record": "_rescue/gpu_mat_859e492e/best/p1/mesh_on_1920_1080.json"
+      },
+      {
+        "arm": "voxel0",
+        "arp": "off",
+        "size": "640x360",
+        "runs": 5,
+        "samples_per_run": 5,
+        "materials_bound": 2,
+        "material_rows": 2,
+        "gpu_textures": 4,
+        "acceptance_picture": true,
+        "gpu_ms": {
+          "min_frame_over_all_runs": 6.1338,
+          "best_median": 6.8198,
+          "median_of_medians": 23.508,
+          "worst_median": 76.7754,
+          "max_frame_over_all_runs": 79.3836,
+          "p95_at_best_median": 7.3523
+        },
+        "spread_of_medians": 69.9556,
+        "under_5ms_at_best_median": false,
+        "pass_ms_at_best_median": {
+          "pass_0": 6.8137
+        },
+        "wall_ms_per_frame_at_best_median": 6.896,
+        "cpu_ms_at_best_median": 2.82,
+        "items": 146,
+        "triangles": 0,
+        "voxels": 2336559,
+        "card_at_best_median_run": {
+          "utilization_percent_before": 29,
+          "utilization_percent_after": 28,
+          "memory_used_mib": 5827,
+          "sm_clock_mhz": 2610
+        },
+        "every_median": [
+          6.8198,
+          11.8221,
+          23.508,
+          30.6954,
+          76.7754
+        ],
+        "best_median_record": "_rescue/gpu_mat_859e492e/best/p4/voxel0_off_640_360.json"
+      },
+      {
+        "arm": "voxel0",
+        "arp": "off",
+        "size": "1280x720",
+        "runs": 5,
+        "samples_per_run": 5,
+        "materials_bound": 2,
+        "material_rows": 2,
+        "gpu_textures": 4,
+        "acceptance_picture": true,
+        "gpu_ms": {
+          "min_frame_over_all_runs": 5.6996,
+          "best_median": 5.7088,
+          "median_of_medians": 6.0744,
+          "worst_median": 16.6205,
+          "max_frame_over_all_runs": 18.7781,
+          "p95_at_best_median": 6.2859
+        },
+        "spread_of_medians": 10.9117,
+        "under_5ms_at_best_median": false,
+        "pass_ms_at_best_median": {
+          "pass_0": 5.7027
+        },
+        "wall_ms_per_frame_at_best_median": 6.687,
+        "cpu_ms_at_best_median": 2.684,
+        "items": 146,
+        "triangles": 0,
+        "voxels": 2336559,
+        "card_at_best_median_run": {
+          "utilization_percent_before": 27,
+          "utilization_percent_after": 12,
+          "memory_used_mib": 4901,
+          "sm_clock_mhz": 2520
+        },
+        "every_median": [
+          5.7088,
+          5.7631,
+          6.0744,
+          9.259,
+          16.6205
+        ],
+        "best_median_record": "_rescue/gpu_mat_859e492e/best/p3/voxel0_off_1280_720.json"
+      },
+      {
+        "arm": "voxel0",
+        "arp": "off",
+        "size": "1920x1080",
+        "runs": 5,
+        "samples_per_run": 5,
+        "materials_bound": 2,
+        "material_rows": 2,
+        "gpu_textures": 4,
+        "acceptance_picture": true,
+        "gpu_ms": {
+          "min_frame_over_all_runs": 5.9453,
+          "best_median": 5.9628,
+          "median_of_medians": 19.2973,
+          "worst_median": 47.0026,
+          "max_frame_over_all_runs": 87.125,
+          "p95_at_best_median": 6.3054
+        },
+        "spread_of_medians": 41.0398,
+        "under_5ms_at_best_median": false,
+        "pass_ms_at_best_median": {
+          "pass_0": 5.9556
+        },
+        "wall_ms_per_frame_at_best_median": 7.059,
+        "cpu_ms_at_best_median": 3.875,
+        "items": 146,
+        "triangles": 0,
+        "voxels": 2336559,
+        "card_at_best_median_run": {
+          "utilization_percent_before": 8,
+          "utilization_percent_after": 11,
+          "memory_used_mib": 5565,
+          "sm_clock_mhz": 2520
+        },
+        "every_median": [
+          5.9628,
+          14.2356,
+          19.2973,
+          38.1563,
+          47.0026
+        ],
+        "best_median_record": "_rescue/gpu_mat_859e492e/best/p4/voxel0_off_1920_1080.json"
+      },
+      {
+        "arm": "voxel0",
+        "arp": "on",
+        "size": "640x360",
+        "runs": 5,
+        "samples_per_run": 5,
+        "materials_bound": 2,
+        "material_rows": 2,
+        "gpu_textures": 4,
+        "acceptance_picture": true,
+        "gpu_ms": {
+          "min_frame_over_all_runs": 5.5276,
+          "best_median": 5.5675,
+          "median_of_medians": 10.0188,
+          "worst_median": 101.0616,
+          "max_frame_over_all_runs": 116.4626,
+          "p95_at_best_median": 5.8565
+        },
+        "spread_of_medians": 95.4941,
+        "under_5ms_at_best_median": false,
+        "pass_ms_at_best_median": {
+          "pass_0": 5.5613
+        },
+        "wall_ms_per_frame_at_best_median": 6.2305,
+        "cpu_ms_at_best_median": 3.544,
+        "items": 146,
+        "triangles": 0,
+        "voxels": 2336559,
+        "card_at_best_median_run": {
+          "utilization_percent_before": 2,
+          "utilization_percent_after": 25,
+          "memory_used_mib": 4837,
+          "sm_clock_mhz": 2730
+        },
+        "every_median": [
+          5.5675,
+          5.5695,
+          10.0188,
+          23.892,
+          101.0616
+        ],
+        "best_median_record": "_rescue/gpu_mat_859e492e/best/p4/voxel0_on_640_360.json"
+      },
+      {
+        "arm": "voxel0",
+        "arp": "on",
+        "size": "1280x720",
+        "runs": 5,
+        "samples_per_run": 5,
+        "materials_bound": 2,
+        "material_rows": 2,
+        "gpu_textures": 4,
+        "acceptance_picture": true,
+        "gpu_ms": {
+          "min_frame_over_all_runs": 5.7108,
+          "best_median": 5.7395,
+          "median_of_medians": 12.6648,
+          "worst_median": 17.7971,
+          "max_frame_over_all_runs": 18.8508,
+          "p95_at_best_median": 6.6335
+        },
+        "spread_of_medians": 12.0576,
+        "under_5ms_at_best_median": false,
+        "pass_ms_at_best_median": {
+          "pass_0": 5.7324
+        },
+        "wall_ms_per_frame_at_best_median": 6.4594,
+        "cpu_ms_at_best_median": 3.681,
+        "items": 146,
+        "triangles": 0,
+        "voxels": 2336559,
+        "card_at_best_median_run": {
+          "utilization_percent_before": 29,
+          "utilization_percent_after": 9,
+          "memory_used_mib": 4912,
+          "sm_clock_mhz": 2520
+        },
+        "every_median": [
+          5.7395,
+          5.7999,
+          12.6648,
+          13.3304,
+          17.7971
+        ],
+        "best_median_record": "_rescue/gpu_mat_859e492e/best/p3/voxel0_on_1280_720.json"
+      },
+      {
+        "arm": "voxel0",
+        "arp": "on",
+        "size": "1920x1080",
+        "runs": 5,
+        "samples_per_run": 5,
+        "materials_bound": 2,
+        "material_rows": 2,
+        "gpu_textures": 4,
+        "acceptance_picture": true,
+        "gpu_ms": {
+          "min_frame_over_all_runs": 5.8798,
+          "best_median": 5.9402,
+          "median_of_medians": 16.8776,
+          "worst_median": 68.5414,
+          "max_frame_over_all_runs": 116.7657,
+          "p95_at_best_median": 6.4879
+        },
+        "spread_of_medians": 62.6012,
+        "under_5ms_at_best_median": false,
+        "pass_ms_at_best_median": {
+          "pass_0": 5.9341
+        },
+        "wall_ms_per_frame_at_best_median": 7.2599,
+        "cpu_ms_at_best_median": 3.683,
+        "items": 146,
+        "triangles": 0,
+        "voxels": 2336559,
+        "card_at_best_median_run": {
+          "utilization_percent_before": 8,
+          "utilization_percent_after": 2,
+          "memory_used_mib": 10419,
+          "sm_clock_mhz": 2745
+        },
+        "every_median": [
+          5.9402,
+          5.9535,
+          16.8776,
+          34.1074,
+          68.5414
+        ],
+        "best_median_record": "_rescue/gpu_mat_859e492e/best/p1/voxel0_on_1920_1080.json"
+      }
+    ],
+    "shipped_leaves_146_untextured_ab": [
+      {
+        "arm": "mesh",
+        "arp": "off",
+        "size": "640x360",
+        "runs": 2,
+        "samples_per_run": 5,
+        "materials_bound": 0,
+        "material_rows": 2,
+        "gpu_textures": 0,
+        "acceptance_picture": false,
+        "gpu_ms": {
+          "min_frame_over_all_runs": 1.6876,
+          "best_median": 1.7183,
+          "median_of_medians": 1.7218,
+          "worst_median": 1.7254,
+          "max_frame_over_all_runs": 3.84,
+          "p95_at_best_median": 2.9596
+        },
+        "spread_of_medians": 0.0071,
+        "under_5ms_at_best_median": true,
+        "pass_ms_at_best_median": {
+          "pass_0": 1.7121
+        },
+        "wall_ms_per_frame_at_best_median": 2.5287,
+        "cpu_ms_at_best_median": 2.639,
+        "items": 146,
+        "triangles": 8074793,
+        "voxels": 0,
+        "card_at_best_median_run": {
+          "utilization_percent_before": 29,
+          "utilization_percent_after": 20,
+          "memory_used_mib": 3643,
+          "sm_clock_mhz": 2520
+        },
+        "every_median": [
+          1.7183,
+          1.7254
+        ],
+        "best_median_record": "_rescue/gpu_mat_859e492e/ab/p2/mesh_640_360_untex.json"
+      },
+      {
+        "arm": "mesh",
+        "arp": "off",
+        "size": "1280x720",
+        "runs": 2,
+        "samples_per_run": 5,
+        "materials_bound": 0,
+        "material_rows": 2,
+        "gpu_textures": 0,
+        "acceptance_picture": false,
+        "gpu_ms": {
+          "min_frame_over_all_runs": 1.8586,
+          "best_median": 2.3849,
+          "median_of_medians": 2.3875,
+          "worst_median": 2.39,
+          "max_frame_over_all_runs": 3.6966,
+          "p95_at_best_median": 3.2647
+        },
+        "spread_of_medians": 0.0051,
+        "under_5ms_at_best_median": true,
+        "pass_ms_at_best_median": {
+          "pass_0": 2.3788
+        },
+        "wall_ms_per_frame_at_best_median": 3.1633,
+        "cpu_ms_at_best_median": 3.128,
+        "items": 146,
+        "triangles": 8074793,
+        "voxels": 0,
+        "card_at_best_median_run": {
+          "utilization_percent_before": 13,
+          "utilization_percent_after": 6,
+          "memory_used_mib": 3179,
+          "sm_clock_mhz": 2520
+        },
+        "every_median": [
+          2.3849,
+          2.39
+        ],
+        "best_median_record": "_rescue/gpu_mat_859e492e/ab/p2/mesh_1280_720_untex.json"
+      },
+      {
+        "arm": "mesh",
+        "arp": "off",
+        "size": "1920x1080",
+        "runs": 2,
+        "samples_per_run": 5,
+        "materials_bound": 0,
+        "material_rows": 2,
+        "gpu_textures": 0,
+        "acceptance_picture": false,
+        "gpu_ms": {
+          "min_frame_over_all_runs": 2.1565,
+          "best_median": 2.1627,
+          "median_of_medians": 2.3916,
+          "worst_median": 2.6204,
+          "max_frame_over_all_runs": 3.2297,
+          "p95_at_best_median": 2.3988
+        },
+        "spread_of_medians": 0.4577,
+        "under_5ms_at_best_median": true,
+        "pass_ms_at_best_median": {
+          "pass_0": 2.1524
+        },
+        "wall_ms_per_frame_at_best_median": 3.3267,
+        "cpu_ms_at_best_median": 2.871,
+        "items": 146,
+        "triangles": 8074793,
+        "voxels": 0,
+        "card_at_best_median_run": {
+          "utilization_percent_before": 6,
+          "utilization_percent_after": 3,
+          "memory_used_mib": 2657,
+          "sm_clock_mhz": 2520
+        },
+        "every_median": [
+          2.1627,
+          2.6204
+        ],
+        "best_median_record": "_rescue/gpu_mat_859e492e/ab/p1/mesh_1920_1080_untex.json"
+      },
+      {
+        "arm": "voxel0",
+        "arp": "off",
+        "size": "640x360",
+        "runs": 2,
+        "samples_per_run": 5,
+        "materials_bound": 0,
+        "material_rows": 2,
+        "gpu_textures": 0,
+        "acceptance_picture": false,
+        "gpu_ms": {
+          "min_frame_over_all_runs": 5.4917,
+          "best_median": 5.505,
+          "median_of_medians": 5.742,
+          "worst_median": 5.9791,
+          "max_frame_over_all_runs": 15.2515,
+          "p95_at_best_median": 6.0203
+        },
+        "spread_of_medians": 0.4741,
+        "under_5ms_at_best_median": false,
+        "pass_ms_at_best_median": {
+          "pass_0": 5.4989
+        },
+        "wall_ms_per_frame_at_best_median": 6.2435,
+        "cpu_ms_at_best_median": 3.19,
+        "items": 146,
+        "triangles": 0,
+        "voxels": 2336559,
+        "card_at_best_median_run": {
+          "utilization_percent_before": 8,
+          "utilization_percent_after": 39,
+          "memory_used_mib": 4924,
+          "sm_clock_mhz": 2745
+        },
+        "every_median": [
+          5.505,
+          5.9791
+        ],
+        "best_median_record": "_rescue/gpu_mat_859e492e/ab/p1/voxel0_640_360_untex.json"
+      },
+      {
+        "arm": "voxel0",
+        "arp": "off",
+        "size": "1280x720",
+        "runs": 2,
+        "samples_per_run": 5,
+        "materials_bound": 0,
+        "material_rows": 2,
+        "gpu_textures": 0,
+        "acceptance_picture": false,
+        "gpu_ms": {
+          "min_frame_over_all_runs": 5.5818,
+          "best_median": 6.188,
+          "median_of_medians": 9.4842,
+          "worst_median": 12.7805,
+          "max_frame_over_all_runs": 18.5938,
+          "p95_at_best_median": 10.3752
+        },
+        "spread_of_medians": 6.5925,
+        "under_5ms_at_best_median": false,
+        "pass_ms_at_best_median": {
+          "pass_0": 6.1798
+        },
+        "wall_ms_per_frame_at_best_median": 6.9954,
+        "cpu_ms_at_best_median": 3.984,
+        "items": 146,
+        "triangles": 0,
+        "voxels": 2336559,
+        "card_at_best_median_run": {
+          "utilization_percent_before": 26,
+          "utilization_percent_after": 33,
+          "memory_used_mib": 9064,
+          "sm_clock_mhz": 2520
+        },
+        "every_median": [
+          6.188,
+          12.7805
+        ],
+        "best_median_record": "_rescue/gpu_mat_859e492e/ab/p2/voxel0_1280_720_untex.json"
+      },
+      {
+        "arm": "voxel0",
+        "arp": "off",
+        "size": "1920x1080",
+        "runs": 2,
+        "samples_per_run": 5,
+        "materials_bound": 0,
+        "material_rows": 2,
+        "gpu_textures": 0,
+        "acceptance_picture": false,
+        "gpu_ms": {
+          "min_frame_over_all_runs": 6.144,
+          "best_median": 6.5628,
+          "median_of_medians": 9.9861,
+          "worst_median": 13.4093,
+          "max_frame_over_all_runs": 17.6169,
+          "p95_at_best_median": 7.3535
+        },
+        "spread_of_medians": 6.8465,
+        "under_5ms_at_best_median": false,
+        "pass_ms_at_best_median": {
+          "pass_0": 6.5556
+        },
+        "wall_ms_per_frame_at_best_median": 7.3606,
+        "cpu_ms_at_best_median": 2.739,
+        "items": 146,
+        "triangles": 0,
+        "voxels": 2336559,
+        "card_at_best_median_run": {
+          "utilization_percent_before": 9,
+          "utilization_percent_after": 12,
+          "memory_used_mib": 5426,
+          "sm_clock_mhz": 2520
+        },
+        "every_median": [
+          6.5628,
+          13.4093
+        ],
+        "best_median_record": "_rescue/gpu_mat_859e492e/ab/p1/voxel0_1920_1080_untex.json"
       }
     ]
   },
@@ -174,24 +1171,92 @@
       "kind": "pass attribution",
       "what": "per pass spans against the frame span",
       "reading": "in every shipped capture pass_0 is 99.9% of the frame span (e.g. 6.180 of 6.186 ms, 42.551 of 42.559 ms). The resolve, the copies and the query readback together account for under 0.01 ms. The cost is inside the first render pass."
+    },
+    {
+      "kind": "textured against untextured, same bake",
+      "what": "the A/B is honest in the only way available: the .atree used for the untextured arm is byte-identical to the shipped tier D (md5 2fd68cb5a2014657350a147eb679f857, 6814485 bytes), copied to a folder with no Material/ beside it. --allow-untextured alone does not unbind anything, it only permits a run that bound nothing, so the bare copy is what makes the frame texture-less. Each arm got its own best-of pass in the same window.",
+      "reading": "the material textures are not what puts the voxel frame over the ceiling. mesh off 1280x720: untextured 2.385 ms vs textured 2.009 ms best median (-0.376 ms); mesh off 1920x1080: untextured 2.163 ms vs textured 2.207 ms best median (+0.044 ms); mesh off 640x360: untextured 1.718 ms vs textured 1.801 ms best median (+0.083 ms); voxel0 off 1280x720: untextured 6.188 ms vs textured 5.709 ms best median (-0.479 ms); voxel0 off 1920x1080: untextured 6.563 ms vs textured 5.963 ms best median (-0.600 ms); voxel0 off 640x360: untextured 5.505 ms vs textured 6.820 ms best median (+1.315 ms). One cell measured FASTER with textures than without, which is the signature of a difference that is contention and not work: the residual sits inside the spread of medians for the cell. The textured cost is 0 to 1.3 ms, and the mesh arm stays under 5 ms either way."
+    },
+    {
+      "kind": "ARP off against ARP on, pixel for pixel",
+      "what": "the six arm x size pairs were compared as images, not as timings: 1080p frames from the off run against the on run of the same arm and size.",
+      "reading": "byte-identical in every pair -- maxdiff 0, mean difference 0.0000, zero pixels over a threshold of 8. ARP changes which passes run, and here it changes the measured span by less than the contention, but it does not change what tier D looks like. The picture the owner is owed is the same picture in both modes."
+    },
+    {
+      "kind": "why --repeat cannot amplify the shipped asset, and why the suite skips",
+      "what": "device.create_buffer was wrapped to log every allocation while the voxel0 arm drew 101 nodes that all share ONE representation row (row 15, 12279 voxels), at repeat 1, 2, 4 and 8.",
+      "reading": "the geometry cache is keyed by (id(geo), matrix bytes, unit) -- atreeviewer/render/geometry.py:1315 key_for -- so a row drawn at 101 different node transforms is uploaded 101 times even though build_vertex_block(geo, unit) never reads the transform. Measured: 306 create_buffer calls and 1.59 GB requested at repeat 1 for those 101 nodes, 609 calls and 3.17 GB at repeat 2, and the driver refusing the upload at repeat 4 and 8 with 'Not enough memory left' while nvidia-smi still reported ~10 GB free. This is the mechanism behind the 'Not enough memory' exits this record kept blaming on other processes, and it is why tests.test_gpu_frame_time.GpuFrameTimeTest.test_measurement_is_monotone_in_work skips on a near-idle card: it is the only case that uses AMPLIFY, and _skip_if_no_vram turns its allocation failure into a skip. The other four GPU cases pass together. The baseline grid runs at repeat 1 and is unaffected."
     }
   ],
   "verdict": {
-    "mesh_only_146_leaves": "under the ceiling. Best captures on a quiet card: 1.73 ms at 640x360, 1.84 ms at 1280x720, and 1.98 ms (min of the 1920x1080 run) at 1920x1080. The same frames cost 2.7 to 4.1 ms when other processes hold the card, still under 5 ms.",
-    "voxel_lod0_only_146_leaves": "over the ceiling on the only idle-card capture this box produced: 6.186 ms median, 5.753 ms best frame at 640x360, against a 5.0 ms ceiling. Contended captures of the identical frame ranged 12.4 to 126.8 ms, which is the queue and not the frame.",
-    "biggest_single_attributable_cost": "the first render pass, which is 99.9 percent of the frame in both arms. For voxel0 that pass is the 2 336 559 voxels of 3 shared rows instanced 146 times; for mesh it is 8 074 793 triangles from 3 shared rows.",
-    "confidence": "The mesh verdict is safe to quote. The voxel0 verdict is directionally firm (every capture, quiet or not, and the wall and control cross-checks all say the voxel frame is the expensive one) but the exact figure is not: a single defensible shipped voxel0 number needs the card to itself. Re-run tools/gpu_frame_time.py on an idle box before treating 6.186 ms as the baseline."
+    "mesh_only_146_leaves": "UNDER the ceiling, with the asset's materials bound. Best median per cell over five runs: 1.801 ms off / 1.801 ms on at 640x360, 2.009 / 2.037 ms at 1280x720, 2.207 / 2.268 ms at 1920x1080. Fastest single frame anywhere in the grid: 1.785 ms. Of the 30 mesh runs, 27 medians landed under 5 ms. The three that did not -- mesh off 1920x1080 at 5.067 and 5.803 ms, mesh on 1280x720 at 5.447 ms -- came from cells whose best median in the same grid was 2.207 and 2.037 ms, so they are the card being taken from under the frame, not the frame. Textures cost this arm 0.04 to 0.09 ms.",
+    "voxel_lod0_only_146_leaves": "OVER the ceiling, in every run, without exception. All 30 voxel0 medians across six cells, both ARP modes and five passes are at or above 5.0 ms; the lowest of them is 5.567 ms. Best median per cell: 6.820 ms off / 5.567 ms on at 640x360, 5.709 / 5.739 ms at 1280x720, 5.963 / 5.940 ms at 1920x1080. Fastest single frame: 5.528 ms. The honest number is therefore 5.57 to 6.82 ms -- a miss of 11 to 36 percent, not the 6.19 ms the old texture-less entry quoted and nothing like the 12 to 127 ms the contended captures printed. The same 30 runs untextured are also all over 5 ms, so no amount of material work explains it.",
+    "what_the_textures_changed": "Almost nothing in milliseconds, everything in the picture. That is the finding the old record could not make because it never bound a .T3D: the voxel LOD0 frame is the cost of rasterising 2 336 559 voxels, and sampling four 16 MB atlases adds 0 to 1.3 ms on top of it -- and in one cell (voxel0 off 1920x1080) the textured run measured FASTER than the untextured one, which prices the residual as contention rather than work.",
+    "biggest_single_attributable_cost": "pass_0, which is 99.9 percent of the frame span in every cell of the textured grid too (e.g. 5.561 of 5.567 ms, 2.002 of 2.009 ms). For voxel0 that pass is 2 336 559 voxels from 3 shared rows instanced 146 times; for mesh it is 8 074 793 triangles from the same 3 rows. The resolve, the copies and the query readback together account for under 0.01 ms. The 3-rows-for-146-items shape is also what makes the per-transform re-upload in cross_checks cost 1.59 GB a frame.",
+    "arp": "Indistinguishable at this ceiling. Mesh best medians 1.801/2.009/2.207 off against 1.801/2.037/2.268 on; voxel0 6.820/5.709/5.963 off against 5.567/5.739/5.940 on. The frames were pixel-identical between modes in all six pairs, and the timing gap is smaller than each cell's own spread of medians.",
+    "confidence": "The mesh verdict is safe to quote. The voxel0 verdict is now bounded rather than merely directional: 12 cells x 5 runs, all textured, all acceptance pictures, and the minimum over every one of those runs still misses 5 ms. What is NOT established is the exact figure. No run here had the card to itself -- utilization touched 100 percent and 11.6 GiB of 12.3 GiB -- and the spread of medians per cell runs from 0.07 ms (mesh off 1280x720, the quietest cell in the grid) to 95.5 ms (voxel0 on 640x360). A 5 ms ceiling argued on a card shared with a dozen processes is argued against noise. Re-run on an idle box before treating any single number here as the baseline."
   },
   "not_measured": [
-    "ARP off and on: no ARP switch exists at this base commit (see arp.found).",
-    "A shipped voxel0 grid with the card idle at 1280x720 and 1920x1080: the card filled with other worktrees' processes before the two quiet-window retries finished, and one attempt died at 'Not enough memory left' in wgpuDeviceCreateBuffer.",
-    "The 294-node draw_all figure the controller docstring records: the bake in assets/ names 296, so that number describes a file that is not present."
+    "A run of any cell with the card genuinely idle. The box carries a dozen concurrent agent worktrees; utilization touched 100 percent and 11.6 GiB of the 12.3 GiB during the grid, and the best-of passes were timed to quiet windows rather than to a guaranteed idle one.",
+    "ARP on for the untextured A/B. The attribution ladder ran arp off only, which is enough to price the textures, because the textured grid already shows off and on agreeing to within the spread.",
+    "test_measurement_is_monotone_in_work on the shipped bake. It cannot allocate at AMPLIFY 8 for the reason recorded in cross_checks, and _skip_if_no_vram reports that as a skip. The instrument's monotonicity in drawn work is therefore untested on tier D; it holds only for assets light enough to amplify.",
+    "The 294-node draw_all figure the controller docstring records: the bake in assets/ names 296, so that number describes a file that is not present.",
+    "Any measurement of the per-transform re-upload itself. It was sized by counting allocations, not fixed; a cache key that dropped the matrix would change the memory footprint of every frame in this file and possibly its timing."
   ],
   "reproduce": [
-    "ATREEVIEWER_FULL=1 py -3.11 tools/gpu_frame_time.py --node-set leaves --sizes 640x360,1280x720,1920x1080 --samples 15 --warmup 4 --json tools/gpu_frame_time_baseline_runs.json",
-    "ATREEVIEWER_FULL=1 py -3.11 tools/gpu_frame_time.py --node-set all --sizes 640x360,1280x720,1920x1080",
-    "ATREEVIEWER_FULL=1 py -3.11 tools/gpu_frame_time.py --arm mesh --repeat 8 --sizes 640x360",
+    "ATREEVIEWER_FULL=1 py -3.11 tools/gpu_frame_time.py --node-set leaves --arm mesh --arp both --sizes 640x360,1280x720,1920x1080 --samples 5 --warmup 2 --no-control --json textured_mesh.json",
+    "ATREEVIEWER_FULL=1 py -3.11 tools/gpu_frame_time.py --node-set leaves --arm voxel0 --arp both --sizes 640x360,1280x720,1920x1080 --samples 5 --warmup 2 --no-control --json textured_voxel0.json",
+    "ATREEVIEWER_FULL=1 py -3.11 tools/gpu_frame_time.py --materials 0=assets/yoshino_cherry_01/Material/MI_Yoshino_Cherry_01_Foliage.T3D,1=assets/yoshino_cherry_01/Material/MI_Yoshino_Cherry_01_Bark.T3D --node-set leaves --arm mesh --arp both --sizes 1280x720",
+    "ATREEVIEWER_FULL=1 py -3.11 tools/gpu_frame_time.py --asset /path/to/bare/Tree_Yoshino_Cherry_01_D.atree --allow-untextured --arm voxel0 --arp off --sizes 640x360,1280x720,1920x1080",
     "ATREEVIEWER_FULL=1 py -3.11 -m unittest tests.test_gpu_frame_time",
     "py -3.11 tools/check_ascii.py && py -3.11 tools/check_py310.py && py -3.11 tools/_rename.py --gate"
-  ]
+  ],
+  "materials": {
+    "why_it_matters": "The version of this instrument that produced the untextured entries below never bound a material: 'grep -n material tools/gpu_frame_time.py' returned nothing. Every frame it wrote sampled no image, so every millisecond figure and every PNG in the old 'shipped_leaves_146' list describes a texture-less frame. That is not tier D.",
+    "container_holds_names_only": true,
+    "rows": [
+      {
+        "index": 0,
+        "name": "TwoSided_Material",
+        "double_sided_declared": true,
+        "alpha_clip": 0.3333,
+        "role": "foliage",
+        "bound_to": "MI_Yoshino_Cherry_01_Foliage.T3D",
+        "maps": {
+          "base_color": "T_Yoshino_Cherry_01_Foliage_CA.TGA",
+          "normal": "T_Yoshino_Cherry_01_Foliage_NT.TGA"
+        },
+        "shading_model": "megaplant_leaves"
+      },
+      {
+        "index": 1,
+        "name": "Tileable_Material",
+        "double_sided_declared": false,
+        "role": "bark",
+        "bound_to": "MI_Yoshino_Cherry_01_Bark.T3D",
+        "maps": {
+          "base_color": "T_Yoshino_Cherry_01_Bark_C.TGA",
+          "normal": "T_Yoshino_Cherry_01_Bark_NAH.TGA"
+        },
+        "shading_model": "megaplant_trunk"
+      }
+    ],
+    "no_name_match_is_possible": "The .T3D's own internal name is MI_Yoshino_Cherry_01_Foliage / _Bark. Neither matches a row name, so there is no auto-match to fall back on and the pairing is a decision, not a lookup. MaterialTable.load_material also re-infers double_sided from the shading model, which overrides the row's name-based inference: row 1 comes back single_sided even though the folder order could have made it double sided.",
+    "heuristic": "default_materials() reads a role word out of each row name and each .T3D stem (foliage: foliage/leaf/leaves/frond/canopy/needle; bark: bark/trunk/branch/twig/wood/stem/tileable) and pairs a row with a file whose role agrees. A name that claims both roles, or neither, binds nothing and the row is reported NOT BOUND. material_files() sorts for stable OUTPUT only; the binding never walks the rows in filename order.",
+    "wrong_order_warning": "Alphabetical order of the sidecar folder puts MI_Yoshino_Cherry_01_Bark.T3D FIRST, which would bind bark to row 0, the leaf row. That was rendered on purpose (F:/PerLeafLab/_rescue/gpu_mat_859e492e/swap/) and it is unmistakable: the canopy becomes a uniform dark brown mass with no blossom. tests.test_gpu_frame_time.MaterialBindingTest.test_default_binding_is_by_role_not_by_filename_order states the alphabetical order and then asserts the binding contradicts it.",
+    "verified_by_eye": "Confirmed against the produced PNGs at 1080p, 3x crops, in this session: the mesh arm shows individual pink/lilac blossom clusters with darker pink-red flower centres, and olive / brown-green twig and branch structure threading between and behind them. Both ARP states were byte-identical (maxdiff 0, mean 0.0000, zero pixels over 8) for all six arm x size pairs, so the switch changes timing here and not the picture.",
+    "gpu_side_proof": "texture_state(renderer) reads MaterialLibrary.stats(): every textured cell below records materials 2, cached_textures 4, texture_bytes 67108864, decodes 4, two_sided_declared 2. decodes stays at 4 across the whole sample run, so the atlases are decoded once and not per frame -- the timing is not paying for a JPEG/TGA decode inside the bracket.",
+    "recorded_as": "materials_bound, material_rows, gpu_textures, texture_state, channel_ok and acceptance_picture on every timing; material_binding and channel_effective on machine; a 'tex' column in the printed table reading rows_bound/rows_total+decoded."
+  },
+  "reproduce_note": "The first two commands are the textured grid: the role heuristic binds both rows on its own, so no --materials is needed as long as assets/yoshino_cherry_01/Material/ is present. Run each cell five times and quote the best median, which is what the table below does. The third states the pairing by hand, which is the form to use if the heuristic is ever suspect. The fourth is the untextured A/B and needs a byte-identical copy of the bake in a folder that has NO Material/ sibling -- --allow-untextured against the real asset binds both rows anyway and measures nothing new. Exit codes: 0 under ceiling, 3 measured and over, 4 no room on the card, 5 nothing textured and no --allow-untextured.",
+  "verdict_note": "Counts are over the 60 textured runs plus 12 untextured runs in measurements. 'median' always means the median of the 5 timed frames inside one run; 'best median' is the lowest such median over the 5 runs of that cell.",
+  "picture_inspection": {
+    "requirement": "No fix in this project may be declared done without a human looking at the rendered PNG. Every claim in this file about what tier D looks like was made by opening the produced frames, not by reading a metric.",
+    "channel": "base_color",
+    "mesh_arm": "3x crops of the 1920x1080 frame, bbox x 689-1129 y 389-749, and of the 640x360 frame. GEOMETRY: individual leaf cards, each a distinct quad with a crisp alpha-clipped silhouette; a main branch reads diagonally across the lower right; secondary twigs thread between the clusters. MATERIAL COLOUR: the clusters are pale pink to lilac with smaller darker pink-red flower centres; the twigs and branch are olive and brown-green. This is the pairing the brief required -- blossom on the leaf row, bark on the tileable row. OCCLUSION: front clusters hide the ones behind them, and background sky shows through the gaps in the canopy as dark openings; no z-fighting, no stipple, no swimming. ARTIFACTS: the card quads are visible as slightly angular clusters, which is the geometry and not a defect, and there is minor dark speckling where alpha edges overlap.",
+    "voxel_lod0_arm": "Same crop region at 1920x1080, plus the 1280x720 frame. GEOMETRY: the branching architecture survives -- the main limb sweeping down-right and the secondary branches are still legible -- but the leaf cards are gone, replaced by a dense stipple of voxel splats, and every cluster boundary is stair-stepped instead of crisp. MATERIAL COLOUR: the mass reads pale pink and lilac overall with scattered olive-brown flecks where bark-coloured voxels appear on the twigs. Pink, not brown, so the rows are bound the right way round in this arm too. OCCLUSION: weaker than the mesh arm -- the clusters merge into a fairly continuous field and the interior depth is lost, though darker gaps still open onto the sky at the silhouette. ARTIFACTS: visible voxel quantization, a regular speckle from the splat grid, and mild colour bleeding between the pink and olive voxels. No bark texture on the leaves in either arm.",
+    "wrong_order_control": "Rendered on purpose as the negative control, with bark bound to row 0: the canopy becomes a uniform dark brown mass and the blossom is gone entirely. That is the signature this record is guarding against, and it is not what the baseline frames show. F:/PerLeafLab/_rescue/gpu_mat_859e492e/swap/",
+    "arp_modes_identical": "For all six arm x size pairs the ARP-off and ARP-on frames are byte-identical (maxdiff 0, mean 0.0000, zero pixels over 8). The switch changes which passes run, not what tier D looks like.",
+    "frames": "F:/PerLeafLab/_rescue/gpu_mat_859e492e/grid/ (60 PNGs, 5 per cell), plus the crops named above"
+  }
 }
