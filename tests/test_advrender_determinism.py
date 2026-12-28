@@ -31,6 +31,14 @@ accumulator stop accumulating. What must hold instead is that the sequence is a
 deterministic function of the configuration: the Nth frame of a cold run is the same bytes
 in every run. That is what a screenshot needs, and it is what
 ``test_the_taa_on_sequence_repeats_across_two_cold_runs`` measures.
+
+One warning about reading that ceiling as the whole explanation of a moving frame. The same
+reasoning was used to explain a static tier D cherry moving 17% of its texels per frame with
+no decay, and it was the wrong explanation: a saturated average still averages, and that
+frame was not averaging at all. ``tests/test_advrender_taa_history.py`` is where the
+difference between the two is pinned -- a ceiling that quiets the frame versus a history lane
+that nothing reads. Nothing here is weaker for the distinction; the claims below are about
+reproducibility and about the ``taa.enable off`` freeze, and both held before and after.
 """
 
 from __future__ import annotations
@@ -317,7 +325,8 @@ class TestArpFrameDeterminism(unittest.TestCase):
 
         With a temporal pass running the jitter is the mechanism, so consecutive resolved
         frames differ by construction -- ``w = min(taa.history, 1 - 1/frames)`` saturates at
-        ``taa.history`` and the current sample never drops out. What has to hold is that the
+        ``taa.history`` and the current sample never drops out (see the module docstring for
+        why that is not a licence for any amount of movement). What has to hold is that the
         sequence is a pure function of the configuration: the same frame number of two cold
         runs of one scene is the same bytes. A real write race or an unordered build would
         break this and the case says so.

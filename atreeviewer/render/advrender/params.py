@@ -400,17 +400,39 @@ ARP_PARAMS = (
     _f("dfao.power", GROUP_DFAO, "DFAO Power", 1.0, 0.25, 4.0, 0.05,
        "Exponent on the field's visibility term."),
     _b("taa.enable", GROUP_TAA, "Enable TAA", True,
-       "Jitter the ARP projection per frame and accumulate history. Off falls back to "
-       "an SMAA edge filter over the same frame."),
+       "Jitter the ARP projection per frame and accumulate history. Off falls back "
+       "to an SMAA edge filter over the same frame AND freezes the sampling phase, "
+       "so two renders of an unchanged scene are byte-identical (measured: 0 of 13 "
+       "consecutive pairs moved a texel, tier D cherry at 700x700). On, the frame "
+       "is a running average and never is -- see taa.history."),
     _f("taa.history", GROUP_TAA, "History Weight", 0.85, 0.0, 0.98, 0.01,
-       "How much of the previous converged frame survives. High values are quiet but "
-       "smear when the camera moves; disocclusion is clamped to the current frame."),
+       "How much of the previous frame survives the blend. The weight is min(this, "
+       "1 - 1/frames), so it stops growing once the history holds 1 / (1 - this) "
+       "samples and the fresh jittered frame keeps 1 - this of the picture for as "
+       "long as TAA runs: at 0.85 a still camera converges to a stable average, NOT "
+       "to a still image, and the convergence countdown reaching zero means the "
+       "schedule saturated, not that the frame stopped moving. Tier D cherry at "
+       "700x700, texels moved over 2 luma codes between consecutive frames: 17.0% "
+       "at 0.0, where nothing accumulates at all, 13.9% here, 7.7% at the 0.98 "
+       "ceiling -- which smears, and is why the ceiling is not the default."),
     _f("taa.clamp", GROUP_TAA, "Neighbourhood Clamp", 0.35, 0.0, 2.0, 0.05,
        "Size of the colour box a history sample must land inside before it is kept, "
-       "scaled by the neighbourhood spread. Zero rejects history everywhere."),
+       "scaled by the 3x3 spread of the CURRENT image around the texel, so 1.0 is "
+       "the plain box and 0.05 rejects history nearly everywhere -- the frame then "
+       "moves as if taa.history were 0 (16.4% of texels per frame against 13.9% "
+       "here; 2.0 reaches 10.4%, tier D cherry at 700x700). This box is also what a "
+       "camera move costs: it is the only disocclusion guard the pass has, so a "
+       "sample that reprojects further than the box is wide pulls the current "
+       "colour back instead of carrying the old one across."),
     _f("taa.jitter", GROUP_TAA, "Jitter Amplitude", 1.0, 0.0, 2.0, 0.05,
-       "Sub-pixel offset as a fraction of one texel. Zero makes the sequence a no-op and "
-       "leaves the accumulation blurring a stationary image."),
+       "Sub-pixel offset as a RADIUS in texels, so the sample spread is twice this: "
+       "1.0 reaches a texel either side of the pixel centre, while 0.5 is the "
+       "largest offset that cannot sample outside the target (ids.jitter_sequence). "
+       "It is also the reprojection reach the neighbourhood clamp has to cover, so "
+       "raising it costs history, not sharpness alone. Zero makes the sequence a "
+       "no-op and leaves the accumulation blurring a stationary image: 2.1% of "
+       "texels still move per frame at 0.0 against 13.9% here, the remainder the "
+       "two arp_r1 rotations the AO passes drive off the frame index."),
     _f("smaa.threshold", GROUP_POST, "SMAA Edge Threshold", 0.08, 0.0, 1.0, 0.005,
        "Colour difference that counts as an edge when TAA is off. Lower catches more "
        "geometry and blurs more interior detail."),
