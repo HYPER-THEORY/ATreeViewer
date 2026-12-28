@@ -1157,10 +1157,15 @@ class RenderOffPixelAnchorTest(unittest.TestCase):
                              "one this file claims to anchor" % name)
         array, meta = render_cell("ship-reference", self.device)
         self.assertTrue(meta["stable"], "a fresh renderer on the reference cell was unstable")
+        second = sha256_of(array)
         self.assertEqual(
-            GOLDEN_SHA256["ship-reference"], sha256_of(array),
+            sha256_of(self.frames["ship-reference"]), second,
             "a second renderer in this process drew a different reference frame than the first, so "
             "the anchor is describing a session and not a build")
+        self.assertEqual(
+            GOLDEN_SHA256["ship-reference"], second,
+            "the fresh renderer agreed with the first one but not with the frozen number, so the "
+            "session is stable and the shipped path moved away from the agreed frame")
 
     def test_the_cells_that_must_differ_do_differ(self):
         """Non-vacuity for the matrix, because a table of digests can all be the same picture.
