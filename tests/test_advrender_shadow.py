@@ -1466,9 +1466,41 @@ class ShadowVariantTest(unittest.TestCase):
         self.assertIn("if (clip < 0.0) {", body, "a silent row must cut nothing")
         self.assertIn("return alpha < clip;", body, "the comparison runs the wrong way")
         self.assertIn("ShadowMaterial.standard.x", body, "alpha_clip is not lane 4")
-        self.assertIn("return false;", body.split("model == ARP_SHADOW_MODEL_LEAVES", 1)[-1][:80])
         self.assertIn("textureSampleLevel(ShadowBaseColorMap, ShadowMapSampler, in.uv, 0.0).a", body)
         self.assertIn("record.color_a_data == ARP_SHADOW_A_DATA_OPACITY", body)
+        # A Megaplant row is the class the single-rule version missed: the shading path forces
+        # its alpha to 1 and ignores alpha_clip, so "mirror the shading rule" answered "cut
+        # nothing" and every leaf card wrote its rectangle -- the canopy sheet. The map now
+        # follows the atlas alpha lane, which is the silhouette such a row actually has, and
+        # the branch has to read in the order the law states it: a row without a declared map
+        # keeps the old answer (its silhouette is its geometry and cutting it would be a guess),
+        # at or above the margin clip stands, zero is cut, and the partial band is dithered by
+        # the world position hash with expected kept coverage equal to the atlas alpha. The
+        # window runs from the model test to the standard row's alpha, so a rearranged branch
+        # still has to carry all five answers in the megaplant half.
+        megaplant = body.split("model == ARP_SHADOW_MODEL_LEAVES", 1)[-1].split(
+            "var alpha = ShadowMaterial.base_color.a;", 1)[0]
+        self.assertTrue(megaplant, "the standard row's alpha is read before the model test")
+        self.assertIn("if (!has_map) {", megaplant,
+                      "a megaplant row without a map has no atlas lane to follow")
+        self.assertIn("return false;", megaplant)
+        self.assertIn("if (a >= ARP_SHADOW_MARGIN_CLIP) {", megaplant,
+                      "the margin clip comparison is missing")
+        self.assertIn("if (a <= 0.0) {", megaplant, "the zero alpha fast path is missing")
+        self.assertIn("return arp_hash3(in.world.x, in.world.y, in.world.z) > a;", megaplant,
+                      "the partial band must be dithered, not hard-cut or kept")
+        # The margin threshold is not a second copy of the user knob -- the stage binds no
+        # frame block -- so it is a stage constant, and it mirrors materials_gpu's
+        # DEFAULT_ALPHA_CLIP: the number the same atlas would cut at through the standard
+        # path. A drift either way is a shadow whose leaf edge sits at a different alpha
+        # than the screen's.
+        clip_line = re.search(
+            r"(?m)^const[ \t]+ARP_SHADOW_MARGIN_CLIP[ \t]*:[ \t]*f32[ \t]*=[ \t]*([^;\n]+);",
+            source)
+        self.assertIsNotNone(clip_line, "ARP_SHADOW_MARGIN_CLIP is not declared")
+        from atreeviewer.render import materials_gpu
+        self.assertEqual(float(clip_line.group(1)), float(materials_gpu.DEFAULT_ALPHA_CLIP),
+                         "the margin clip no longer mirrors the standard path's default")
         # Both geometry entry points cut, or the depth map and the moment map disagree about which
         # fragments exist and switching shadow.filter changes the silhouette as well as the blur.
         self.assertEqual(len(re.findall(r"if \(arp_shadow_clipped\(in\)\) \{\s*discard;", source)), 2)
@@ -3272,6 +3304,265 @@ class ShadowFrameTest(_DeviceCase):
         brighter = int((off - shaded < -8.0).sum())
         self.assertLess(brighter, 64,
                         "turning the shadow on brightened %d texels by more than 8 luma" % brighter)
+
+
+#: The margin cutout fixture. The card is a UV plane whose u sweeps with world x, so a
+#: texture split down its middle cuts the card down the middle too; the wall behind it is
+#: deliberately small, because the wall's own depth spread along the tilted light grows with
+#: its width and a spread wider than the card-to-wall separation would overlap the card's
+#: depth range in the map. With these sizes the card occupies depths [0.0, 0.18] of the map's
+#: range and the wall [0.60, 1.0], so one threshold separates them with room on both sides.
+CUT_WALL_Z = -1.5
+CUT_WALL_HALF_X = 1.2
+CUT_WALL_HALF_Y = 0.9
+CUT_CARD_HALF = 0.35
+CUT_CARD_Z = 0.0
+CUT_WIDTH, CUT_HEIGHT = 320, 240
+CUT_MAP_RES = 512
+
+
+class ShadowMarginCutoutTest(_DeviceCase):
+    """The megaplant margin law reaches the map, measured in the map and not on screen.
+
+    ``arp_shadow_clipped`` used to answer "cut nothing" for the whole Megaplant class,
+    which made the tier D canopy's shadow map a sheet of card rectangles. The map now
+    follows the atlas alpha lane -- at or above ``ARP_SHADOW_MARGIN_CLIP`` the texel
+    stands, zero is cut, the partial band is dithered by the world position hash. A screen
+    comparison cannot isolate this, because the shading path never clips a Megaplant row:
+    the frame looks the same whatever the map does. So every claim here is read straight
+    out of the painted map through the stage's own ``readback("copy")``, with one caster
+    card whose texture is the only thing that moves between frames.
+
+    Each frame runs in its own renderer, one frame per fresh session, the shape
+    ``ShadowFrameTest`` documents: the map itself is a plain raster of fixed geometry and
+    reproducible byte for byte, which is what the identity assertions below lean on.
+    """
+
+    def setUp(self):
+        super().setUp()
+        import shutil
+        import tempfile
+
+        from atreeviewer.render import _fake, camera_util
+        from atreeviewer.render.advrender import params as params_mod
+        from atreeviewer.render.geometry import RenderItem
+
+        self._RenderItem = RenderItem
+        self.device = _STATE["device"]
+        self._ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        self._wall = _fake.uv_plane_geometry(representation_index=10,
+                                             half_x=CUT_WALL_HALF_X, half_y=CUT_WALL_HALF_Y,
+                                             z=CUT_WALL_Z)
+        self._card = _fake.uv_plane_geometry(representation_index=11,
+                                             half_x=CUT_CARD_HALF, half_y=CUT_CARD_HALF,
+                                             z=CUT_CARD_Z)
+        # The card's two triangles both read material row 1; the wall stays on row 0, whose
+        # standard no-map silent-clip row the old and the new law answer identically.
+        self._card.element_material = np.array([1, 1], np.uint32)
+        corners = [np.asarray(geometry.bounds, np.float32).reshape(2, 3)
+                   for geometry in (self._wall, self._card)]
+        bounds = np.stack([np.minimum(corners[0][0], corners[1][0]),
+                           np.maximum(corners[0][1], corners[1][1])])
+        camera = camera_util.fit_view(bounds, float(CUT_WIDTH) / float(CUT_HEIGHT))
+        self._camera = camera
+        norm = math.sqrt(sum(component * component for component in FRAME_LIGHT))
+        self._light = tuple(component / norm for component in FRAME_LIGHT)
+        state = dict(params_mod.defaults())
+        state.update({
+            "light.dir": self._light,
+            "ground.enable": False,
+            "taa.enable": False,
+            "shadow.resolution": CUT_MAP_RES,
+        })
+        self._state = state
+        self._wall_row = {"name": "wall", "base_color": (1.0, 1.0, 1.0, 1.0)}
+        # Three 64x64 atlases: fully transparent, fully opaque, and a uniform partial band
+        # at 0.2 -- below the margin clip, above zero, so only the dither answers for it.
+        # The RGB is white everywhere so the alpha lane is the only thing that varies.
+        self._texdir = tempfile.mkdtemp(prefix="arp4-cutout-")
+        self.addCleanup(shutil.rmtree, self._texdir, ignore_errors=True)
+        from PIL import Image
+
+        def atlas(name, alpha_field):
+            image = np.empty((64, 64, 4), np.uint8)
+            image[:, :, :3] = 255
+            image[:, :, 3] = np.full((64, 64), int(alpha_field), np.uint8) \
+                if np.isscalar(alpha_field) else np.asarray(alpha_field, np.uint8)
+            path = os.path.join(self._texdir, name)
+            Image.fromarray(image, "RGBA").save(path)
+            return path
+
+        self._clear_png = atlas("clear.png", 0)
+        self._veil_png = atlas("veil.png", 51)
+        # Split down the middle in u: the card's u sweeps with world x, so the u<0.5 half
+        # of the card reads the transparent half and the u>0.5 half the opaque one. Two
+        # seam columns sample a blend of the two, which the half claim's tolerance covers.
+        split_field = np.zeros((64, 64), np.uint8)
+        split_field[:, 32:] = 255
+        self._split_png = atlas("split.png", split_field)
+        self._rows = {
+            # Megaplant, no map: the old answer, kept on purpose.
+            "nocut": {"name": "card", "model": "megaplant_leaves",
+                      "base_color": (1.0, 1.0, 1.0, 1.0)},
+            # Megaplant, fully transparent atlas: every fragment stands on margin.
+            "gone": {"name": "card", "model": "megaplant_leaves",
+                     "base_color": (1.0, 1.0, 1.0, 1.0),
+                     "base_color_map_path": self._clear_png},
+            # Megaplant, half the atlas transparent: the cut is half the card.
+            "split": {"name": "card", "model": "megaplant_leaves",
+                      "base_color": (1.0, 1.0, 1.0, 1.0),
+                      "base_color_map_path": self._split_png},
+            # Megaplant, uniform 0.2 atlas: the dithered partial band.
+            "veil": {"name": "card", "model": "megaplant_leaves",
+                     "base_color": (1.0, 1.0, 1.0, 1.0),
+                     "base_color_map_path": self._veil_png},
+            # Standard, silent clip, no map: the conservative answer, unchanged.
+            "silent": {"name": "card", "base_color": (1.0, 1.0, 1.0, 1.0)},
+            # Standard, silent clip, transparent map: silence beats the map.
+            "silent_map": {"name": "card", "base_color": (1.0, 1.0, 1.0, 1.0),
+                           "base_color_map_path": self._clear_png},
+            # Standard, own clip, transparent map: the row's own threshold governs.
+            "clip": {"name": "card", "alpha_clip": 0.333,
+                     "base_color": (1.0, 1.0, 1.0, 1.0),
+                     "base_color_map_path": self._clear_png},
+        }
+
+    def _map(self, card_row):
+        """One ARP frame; the painted depth map, read through the stage's own door."""
+        from atreeviewer.render.offscreen import make_renderer, render_to_array
+
+        renderer = make_renderer(CUT_WIDTH, CUT_HEIGHT, device=self.device)
+        self.addCleanup(renderer.dispose)
+        items = [
+            self._RenderItem(geo=renderer.geometry_cache.upload(self._wall, self._ident),
+                             node=20, representation_index=10),
+            self._RenderItem(geo=renderer.geometry_cache.upload(self._card, self._ident),
+                             node=21, representation_index=11),
+        ]
+        # A table before the items, always: ``_rebuild_draws`` drops every range whose
+        # material group is missing (the reason ``ShadowFrameTest`` orders it the same way).
+        renderer.set_materials([self._wall_row, card_row])
+        renderer.set_items(items)
+        renderer.set_camera(*self._camera[:3])
+        renderer.set_arp_params(self._state)
+        renderer.set_arp_enabled(True)
+        pixels = render_to_array(renderer)
+        self.assertEqual(pixels.shape, (CUT_HEIGHT, CUT_WIDTH, 4))
+        stage = renderer._arp.stage("shadow")
+        self.assertIsNotNone(stage, "the frame built no shadow stage")
+        field = stage.readback("copy")
+        self.assertEqual(field.shape, (CUT_MAP_RES, CUT_MAP_RES), field.shape)
+        return field
+
+    def _near(self, field, threshold):
+        """Texels the card's plane reached: depths shallower than the wall can answer."""
+        return field < threshold
+
+    def _threshold(self, control, wall_only):
+        """The midpoint of the depth gap between the card's range and the wall's range.
+
+        The card stands a full 1.5 world units in front of the wall along the light and the
+        wall is small enough that its own tilt spans less than that, so the card's deepest
+        texel is still far shallower than the wall's shallowest. The midpoint of the two
+        minima is inside that gap with room on both sides, and both premises are asserted
+        by the callers rather than assumed.
+        """
+        card_shallowest = float(control.min())
+        wall_shallowest = float(wall_only.min())
+        self.assertLess(card_shallowest, wall_shallowest,
+                        "the card's depth range does not sit in front of the wall's")
+        return 0.5 * (card_shallowest + wall_shallowest)
+
+    def test_01_the_transparent_half_of_the_atlas_stops_writing(self):
+        """A card whose atlas is opaque on one half and margin on the other writes half a card.
+
+        The u=0.5 line of the card maps to a line in light space -- the ortho light transform
+        is affine -- so the two texture halves cover equal areas of the map and the kept
+        fraction of the card's own footprint is one half, up to rasterisation edge effects.
+        """
+        control = self._map(self._rows["nocut"])
+        split = self._map(self._rows["split"])
+        wall_only = self._map(self._rows["gone"])
+        threshold = self._threshold(control, wall_only)
+        card_all = self._near(control, threshold)
+        card_kept = self._near(split, threshold)
+        # Premise: the wall alone never dips under the threshold, and the card's own
+        # footprint is a population worth halving.
+        self.assertEqual(int(self._near(wall_only, threshold).sum()), 0,
+                         "the wall's depths reached into the card's range")
+        self.assertGreaterEqual(int(card_all.sum()), 800,
+                                "the card wrote only %d texels: too few to halve" % int(card_all.sum()))
+        fraction = float(card_kept.sum()) / float(card_all.sum())
+        self.assertGreater(fraction, 0.35,
+                           "the opaque half did not survive: %.3f of the card kept" % fraction)
+        self.assertLess(fraction, 0.65,
+                        "the margin half did not stop writing: %.3f of the card kept" % fraction)
+        # And where the law kept the card it wrote the very depth the control wrote: the
+        # cutout changed which fragments exist, never the depth of a fragment that exists.
+        self.assertTrue(np.array_equal(split[card_kept], control[card_kept]),
+                        "the kept half's depths differ from the uncut card's")
+
+    def test_02_a_card_without_a_map_still_writes_its_whole_rectangle(self):
+        """The rows the new law does not answer for keep the old answer, byte for byte.
+
+        A Megaplant row with no declared map has no atlas lane to follow, so it cuts
+        nothing; a standard row that declares no threshold cuts nothing. Those two rows
+        answered identically before the margin law existed and must still: the map of the
+        one is the map of the other.
+        """
+        megaplant_bare = self._map(self._rows["nocut"])
+        standard_silent = self._map(self._rows["silent"])
+        self.assertTrue(np.array_equal(megaplant_bare, standard_silent),
+                        "a bare Megaplant row and a silent standard row disagree about "
+                        "which fragments exist: worst %.6f"
+                        % float(np.abs(megaplant_bare - standard_silent).max()))
+
+    def test_03_the_partial_band_is_dithered_not_cut_or_kept(self):
+        """A uniform 0.2 atlas keeps about a fifth of its footprint, not all and not none.
+
+        Hard answers are the two failure modes this law was written to avoid: a hard cut at
+        the margin clip would erase the band entirely, a pass-through would write it solid.
+        The dither keeps expected coverage equal to the atlas alpha, which the map's own
+        texel population measures directly.
+        """
+        control = self._map(self._rows["nocut"])
+        veil = self._map(self._rows["veil"])
+        wall_only = self._map(self._rows["gone"])
+        threshold = self._threshold(control, wall_only)
+        card_all = self._near(control, threshold)
+        self.assertEqual(int(self._near(wall_only, threshold).sum()), 0,
+                         "the wall's depths reached into the card's range")
+        self.assertGreaterEqual(int(card_all.sum()), 800,
+                                "the card wrote only %d texels: too few to sample a fifth"
+                                % int(card_all.sum()))
+        fraction = float(self._near(veil, threshold).sum()) / float(card_all.sum())
+        self.assertGreater(fraction, 0.08,
+                           "the 0.2 band was cut nearly solid: %.3f kept" % fraction)
+        self.assertLess(fraction, 0.35,
+                        "the 0.2 band was kept nearly whole: %.3f kept" % fraction)
+        # Where a dithered fragment survived, it wrote the control's own depth.
+        kept = self._near(veil, threshold)
+        self.assertTrue(np.array_equal(veil[kept], control[kept]),
+                        "the dithered survivors' depths differ from the uncut card's")
+
+    def test_04_the_standard_row_keeps_its_own_law(self):
+        """The restructure moved no byte for the rows the old rule already answered.
+
+        A standard row with its own threshold still cuts on it; a standard row that declares
+        nothing still cuts nothing even when it carries a map. Both claims are byte identity
+        against the frames the other tests measured, because the geometry and the transforms
+        are the same and only the card's material row moves.
+        """
+        control = self._map(self._rows["nocut"])
+        wall_only = self._map(self._rows["gone"])
+        silent_map = self._map(self._rows["silent_map"])
+        clipped = self._map(self._rows["clip"])
+        self.assertTrue(np.array_equal(silent_map, control),
+                        "a silent standard row with a map cut something: worst %.6f"
+                        % float(np.abs(silent_map - control).max()))
+        self.assertTrue(np.array_equal(clipped, wall_only),
+                        "a standard row with its own threshold kept fragments the row cuts: "
+                        "worst %.6f" % float(np.abs(clipped - wall_only).max()))
 
 
 class _EdgeTexture(object):
