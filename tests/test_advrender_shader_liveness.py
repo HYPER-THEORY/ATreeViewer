@@ -448,8 +448,10 @@ class ArpShaderLivenessDeviceTest(unittest.TestCase):
 #   counter ever moves. Each got a ``compile_refusals`` counter of its own,
 #   counted in ``_module`` before the raise -- the raster shape. Their real
 #   behaviors differ: ao retries the compile every frame the switch asks for it
-#   (the count climbs), post latches ``_dead`` for the stage's life (the count
-#   stays at one, and a pipeline reset does not revive it).
+#   (the count climbs), post latches ``_dead`` between resets (the count stays at
+#   one between them; dev1f's adjudication made ``PostStage.reset`` lift the latch,
+#   the raster rule, so a reset re-opens the door and a refusal after one counts
+#   again).
 # * the visibility stage's indexed downgrade (``_ensure_indexed`` ->
 #   ``_disable_indexed``) never latches the stage, only the capability: the note
 #   exists (pinned by ``tests.test_advrender_visibility``), the shipped draw
@@ -536,15 +538,19 @@ class PostCompileRefusalCounterTest(unittest.TestCase):
         self.assertEqual(stats["compile_refusals"], 0)
         self.assertEqual(stats["frames"], 0)
 
-    def test_a_refused_compile_latches_once_and_reset_does_not_revive(self):
+    def test_a_refused_compile_latches_once_and_a_reset_reopens_the_door(self):
         # type: () -> None
-        """One refusal, one count, one dead stage; nothing re-opens the door.
+        """One refusal, one count, one dead stage; a reset is the fresh attempt.
 
         ``ensure`` never raises -- it notes, latches, and returns -- and every later
-        ``ensure`` returns before reaching ``_module``, so the count cannot grow. The
-        note a refusal writes is cleared by the next ``ensure`` (the per-frame note
-        lane by design); what persists is ``_dead``, and the dead stage's ``encode``
-        answers every frame with its own skip note instead of drawing.
+        ``ensure`` between resets returns before reaching ``_module``, so the count
+        cannot grow there. The note a refusal writes is cleared by the next ``ensure``
+        (the per-frame note lane by design); what persists is ``_dead``, and the dead
+        stage's ``encode`` answers every frame with its own skip note instead of
+        drawing. ``PostStage.reset`` lifts the latch -- the ``_RasterStage.reset`` rule
+        ("including the failure latch"), the symmetry dev1f's adjudication closed -- so
+        the ensure after one refuses again: a new fact and a new count, the raster
+        counter's cumulative shape.
         """
         stage = self._stage()
         stage.ensure(types.SimpleNamespace())  # must not raise: the latch is inside
@@ -559,7 +565,7 @@ class PostCompileRefusalCounterTest(unittest.TestCase):
         self.assertTrue(notes[0].isascii())
         stage.ensure(types.SimpleNamespace())
         self.assertEqual(stage.stats()["compile_refusals"], 1,
-                         "a latched stage re-opened the compile door")
+                         "a latched stage re-opened the compile door before any reset")
         self.assertEqual(stage.notes(), [],
                          "the refusal note is a per-frame report; the latch persists")
         stage.encode(None, None, None)
@@ -569,7 +575,19 @@ class PostCompileRefusalCounterTest(unittest.TestCase):
         self.assertTrue(notes[0].isascii())
         stage.reset("manual")
         self.assertEqual(stage.stats()["compile_refusals"], 1,
-                         "a reset revived a stage the driver refused to compile")
+                         "a reset lost the refusal history: the counter is cumulative")
+        stage.ensure(types.SimpleNamespace())  # the reopened door refuses again
+        stats = stage.stats()
+        self.assertEqual(stats["compile_refusals"], 2,
+                         "the reopened door did not count the new refusal")
+        notes = stage.notes()
+        self.assertEqual(len(notes), 1, notes)
+        self.assertTrue(notes[0].startswith("arp post unavailable: "), notes)
+        self.assertEqual(len(notes[0].splitlines()), 1)
+        self.assertTrue(notes[0].isascii())
+        stage.encode(None, None, None)
+        notes = stage.notes()
+        self.assertEqual(notes, ["arp post skipped: stage unavailable"], notes)
 
 
 class IndexedDowngradeLatchTest(unittest.TestCase):
@@ -957,11 +975,14 @@ class PostDoorDeviceTest(ArpDoorFixtureTest):
     later encode reports ``"arp post skipped: stage unavailable"``. Since post
     stats carry no ``"active"`` key, the pipeline takes the stage at its word --
     ``displayable`` stays true, ``defect`` stays empty, and the frame presents a
-    picture that was never tone mapped. The counter is the latch evidence: it
-    stays at one through the repeats and through a pipeline reset, because
-    ``PostStage.reset`` drops the history but not ``_dead`` -- unlike the raster
-    reset, whose docstring says it drops "including the failure latch". A fresh
-    stage is the only revival, and the fresh session's zero count proves it.
+    picture that was never tone mapped. The latch holds between frames (the count
+    stays at one through the repeats, and the driver is not knocked per frame),
+    and a pipeline reset re-opens the door: ``PostStage.reset`` clears ``_dead``,
+    the ``_RasterStage.reset`` rule ("including the failure latch") that dev1f's
+    adjudication extended to this stage. Over a fixed source the frame after the
+    reset compiles, draws and presents, and the cumulative count keeps its one --
+    a recovery is not a new refusal. A fresh stage starts from zero, which the
+    next renderer session proves.
     """
 
     DEVICE_PARAMS = {
@@ -1039,13 +1060,12 @@ class PostDoorDeviceTest(ArpDoorFixtureTest):
         self.assertFalse(broken.read_pixels().copy().any(),
                          "the second untouched frame carried picture data")
 
-        # -- the reset does NOT revive this door: ``PostStage.reset`` drops the
-        # -- accumulation but not ``_dead`` (unlike ``_RasterStage.reset``, whose
-        # -- docstring says it drops "including the failure latch" -- that is why
-        # -- rev4's ground came back). The latch is terminal for the stage, so a
-        # -- reset over a fixed source keeps reporting and keeps submitting an
-        # -- untouched frame. The recovery is a NEW stage, which the next
-        # -- renderer session proves.
+        # -- the reset RE-OPENS this door: ``PostStage.reset`` clears ``_dead``, the
+        # -- same rule ``_RasterStage.reset`` states ("including the failure latch")
+        # -- and rev4's ground already rode. Over the restored source the next
+        # -- ensure compiles, the chain writes the target, and the frame presents;
+        # -- the cumulative count keeps its one, because a recovery is not a new
+        # -- refusal.
         self._restore_loader(saved_dir)
         broken._arp.reset("manual")
         broken.render()
@@ -1053,11 +1073,20 @@ class PostDoorDeviceTest(ArpDoorFixtureTest):
         pipeline = section["pipeline"]
         self.assertEqual(section["frames"], 3, "the reset frame did not submit")
         self.assertEqual(pipeline["stages"]["composite"]["compile_refusals"], 1,
-                         "the pipeline reset revived a latched post stage")
-        self.assertEqual(len(_notes_with(section, "arp post skipped: stage unavailable")), 1,
-                         "the reset frame stopped reporting: %r" % (section["notes"],))
-        self.assertFalse(broken.read_pixels().copy().any(),
-                         "the frame after the reset carried picture data")
+                         "the recovered compile lost or re-counted the refusal")
+        self.assertEqual(pipeline["passes"]["composite"]["failures"], 0,
+                         "a recovered post cost the pipeline lane a failure")
+        self.assertTrue(pipeline["displayable"], pipeline["defect"])
+        self.assertEqual(pipeline["defect"], "")
+        self.assertEqual(_notes_with(section, "arp post skipped: stage unavailable"), [],
+                         "the reset frame still reported the dead stage: %r"
+                         % (section["notes"],))
+        self.assertEqual(_notes_with(section, "arp post unavailable"), [],
+                         "the reset frame reported a refusal that did not happen: %r"
+                         % (section["notes"],))
+        bitmap = broken.read_pixels().copy()
+        self.assertTrue(bitmap.any(),
+                        "the frame after the reset over a fixed source carried no picture")
         broken.dispose()
 
         recovered = self._renderer()

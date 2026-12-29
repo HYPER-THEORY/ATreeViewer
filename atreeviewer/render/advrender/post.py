@@ -316,7 +316,9 @@ class PostStage:
         # refusal is swallowed inside ``ensure`` (it latches ``_dead`` instead of
         # raising), so no pipeline lane counter ever sees it -- the raster stage's
         # ``compile_refusals`` lesson again: a note is not an assertion. The latch
-        # means the door opens once; the count stays at one for the stage's life.
+        # holds between frames -- a latched stage never knocks on the compile door
+        # again -- and a reset is the fresh attempt: the count is cumulative for the
+        # stage's life, the ``_RasterStage`` counter's shape.
         self._compile_refusals = 0
         self._convergence_target = 8
         #: Optional pin from the controller; None lets the stage derive the
@@ -345,8 +347,10 @@ class PostStage:
             try:
                 cached = self._module_for(self.device, POST_SHADER, POST_INCLUDES)
             except Exception:  # noqa: BLE001 - counted, then ensure latches the stage down
-                # Counted before the raise, the ``_RasterStage._module`` shape. Nothing
-                # re-opens this door: a latched stage never calls ``_module`` again.
+                # Counted before the raise, the ``_RasterStage._module`` shape. Between
+                # resets nothing re-opens this door: a latched stage returns from
+                # ``ensure`` before reaching ``_module`` again. A reset does re-open it
+                # (``reset`` lifts the latch), and a refusal after one counts again.
                 self._compile_refusals += 1
                 raise
             self._modules[POST_SHADER] = cached
@@ -385,7 +389,10 @@ class PostStage:
         The whole chain shares one module, so if the shader will not compile
         the stage marks itself dead once and every later encode is a no-op,
         which reads exactly like "the post effects never ran": the colour
-        target is left to whatever the shading pass drew into it.
+        target is left to whatever the shading pass drew into it. The latch
+        holds between frames, and :meth:`reset` lifts it -- the
+        ``_RasterStage.reset`` fresh-attempt rule -- so the frame after a
+        reset asks the compile door once more; a refusal latches again.
         """
         self._notes = []
         if self._dead:
@@ -1044,9 +1051,11 @@ class PostStage:
         out: Dict[str, Any] = {
             "timing": "cpu",
             "frames": self._frames_total,
-            # Refused ``arp_post`` compiles since the stage was built. The stage
-            # latches itself dead on the first one, so the count is zero or one:
-            # it is the latch evidence, not a per-frame tally.
+            # Refused ``arp_post`` compiles since the stage was built, cumulative
+            # across resets: a reset re-opens the compile door, and a refusal after
+            # one counts again. Between resets the stage latches itself dead on the
+            # first refusal, so the count moves at most once per reset -- it is the
+            # latch evidence, not a per-frame tally.
             "compile_refusals": int(self._compile_refusals),
             "history_frames": self._accum,
             "history_clears": self._clears,
@@ -1077,12 +1086,25 @@ class PostStage:
         bound because the extent that sized it did not move. ``_encode_inner`` drops it on
         any ``self._size`` change of its own, so the re-adoption rule the resize fix rests on
         does not depend on reaching ``reset`` at all.
+
+        The failure latch lifts here too -- ``self._dead = False``, the rule
+        ``_RasterStage.reset`` states ("including the failure latch") and the symmetry rev5's
+        audit flagged: reset is the pipeline's one lever on everything a stage keeps across
+        frames, and ``_dead`` is exactly that, a cached refusal of the compile door. Between
+        resets the latch still holds (a dead stage never knocks on the driver per frame);
+        a reset is the wider action the caller already pays for, so the next ``ensure`` asks
+        the door once and a refusal latches again. What the old shape bought -- a post chain
+        that stayed dead through every reset until the renderer was rebuilt -- was the one
+        recovery no reset path could reach, and no docstring ever claimed it on purpose.
         """
         self._clear(single_line_ascii(reason) or "reset")
         # The caller resets for a size change it detected on the holder, and the borrowed
         # pair belongs to that holder: forget it so the next frame adopts the pair of the
         # extent it is actually drawing, rather than this stage's memory of the last one.
         self._drop_borrowed_views()
+        # The fresh attempt. Cleared last so a reset of an already-dead stage reads the
+        # same whichever order the two cache drops above ran in.
+        self._dead = False
 
     def dispose(self) -> None:
         # Only textures this stage created are destroyed; dev6's views die with
