@@ -15,8 +15,8 @@
 //       moments: texture_2d<f32>, map_sampler: sampler,
 //       world: vec3<f32>, normal: vec3<f32>) -> f32
 //
-// The return value is a unit visibility term: 1.0 fully lit, 0.0 fully shadowed. It is
-// always finite and always inside [0, 1] for any finite input, because arp_shade.wgsl
+// The return value is a unit visibility term: 1.0 fully lit, ARP_SHADOW_FLOOR fully shadowed.
+// It is always finite and always inside [0, 1] for any finite input, because arp_shade.wgsl
 // multiplies it straight into a radiance and stores the product.
 //
 // ---------------------------------------------------------------------------
@@ -136,9 +136,14 @@
 //                    early 1.0 when that search finds nothing in front of the receiver.
 //   ARP_SHADOW_VSM   the two-moment (Chebyshev, blended toward a hard edge past one
 //                    sigma of shadow_vsm_max_variance) test against the blurred moment
-//                    map the caller supplies.
+//                    map the caller supplies, read as ONE bilinear sample of the pair
+//                    whose bound is taken against the nearest caster in those four taps.
 // Anything else runs the PCF branch, so an unpacked or unknown code shades rather than
 // doing something undefined.
+//
+// What a filter cannot answer is a visibility below ARP_SHADOW_FLOOR. The three modes are
+// free to reach 0.0 on their own terms and step (4b) lifts them together, which is the
+// difference between a cast shadow and a black plate; see that block for the measurement.
 
 // The divide guards and the caps the laws above refer to. Named because six of them are
 // read back out of this text by tests/test_advrender_shadowlib.py's Python mirror.
@@ -150,6 +155,8 @@ const ARP_SHADOW_SLOPE_FLOOR: f32 = 1.0e-3;
 const ARP_SHADOW_VSM_SPAN: f32 = 1.0e-6;
 const ARP_SHADOW_PCSS_SPAN: f32 = 1.0e-6;
 const ARP_SHADOW_PCSS_KERNEL_MAX: f32 = 64.0;
+const ARP_SHADOW_RADIUS_SLOPE_MAX: f32 = 4.0;
+const ARP_SHADOW_FLOOR: f32 = 0.06;
 
 // The map size shadow.radius is quoted against. The radius is a TEXEL count, and the world
 // coverage of a texel moves with shadow.resolution, with shadow.extent and with how far the
@@ -168,6 +175,16 @@ const ARP_SHADOW_PCSS_KERNEL_MAX: f32 = 64.0;
 // the one every existing picture of this lane was taken at and the shipped default value keeps
 // the look it has today. The tap pattern, the tap count and the seeds are untouched: only the
 // disk's radius moves.
+//
+// The second factor is the receiver's own slope, and it is the same law one dimension up: a
+// penumbra of a given width MEASURED ACROSS THE LIGHT hits a surface tilted by theta away from
+// the plane perpendicular to the light over a footprint wider by 1/cos(theta). With
+// gradient = tan(theta) -- the quantity arp_shadow_gradient() already returns and caps --
+// 1/cos is sqrt(1 + gradient^2), so the widening is exact rather than a fudge, and it is capped
+// at ARP_SHADOW_RADIUS_SLOPE_MAX for the reason the slope term of the bias is capped at the same
+// number on the same page: a tan at exact grazing is unbounded, and an unbounded kernel erases
+// the shadow it is supposed to soften. This is why a low sun makes the ground edge so much
+// softer than the contact edge on a leaf facing it, which is what an artist means by penumbra.
 const ARP_SHADOW_RADIUS_REF: f32 = 2048.0;
 
 // How wide a band of map the side walls dissolve their shadow across, as a fraction of the
@@ -233,6 +250,17 @@ fn arp_shadow_gradient(normal: vec3<f32>, light_dir: vec3<f32>) -> f32 {
     let ndl = abs(dot(normal, light_dir)) / sqrt(squared);
     let side = sqrt(max(1.0 - ndl * ndl, 0.0));
     return min(side / max(ndl, ARP_SHADOW_SLOPE_FLOOR), ARP_SHADOW_SLOPE_CAP);
+}
+
+// How much a receiver's own slope widens the penumbra it is asked for, as a multiplier on the
+// kernel radius. See the ARP_SHADOW_RADIUS_REF note: a shadow of width w measured ACROSS the light
+// lands on a surface tilted by theta from the plane normal to the light as w / cos(theta), and
+// arp_shadow_gradient() returns tan(theta), so 1/cos is sqrt(1 + gradient^2) exactly. The cap is
+// the same number the slope term of the bias is capped at, for the same reason: an unbounded
+// multiplier at grazing turns one lookup into a kernel the size of the map.
+fn arp_shadow_slope_spread(gradient: f32) -> f32 {
+    let g = max(gradient, 0.0);
+    return min(sqrt(1.0 + g * g), ARP_SHADOW_RADIUS_SLOPE_MAX);
 }
 
 // The window-depth bias for a receiver: the world-unit constant plus the world-unit slope
@@ -388,6 +416,52 @@ fn arp_shadow_pcss(
 // VSM
 // ---------------------------------------------------------------------------
 
+// The moment pair as ONE bilinear sample, and the nearest caster that sample can see.
+//
+// shadow_moments is rg16float, which is not float-filterable, so the hardware cannot do this and
+// the library does it by hand: four loads, both channels from the same four taps with the same
+// weights, exactly as arp_lib_shadow_paint.wgsl's arp_shadow_vsm() reads the map it just wrote.
+// Reading ONE texel instead -- the shape this function had -- quantises a blurred field back onto
+// the texel grid: the smooth gradient the blur pass spent two render passes building arrives at
+// the shading pass as a staircase one texel wide, which is why vsm and a hard pcf came back the
+// same picture. The bilinear pair is what makes shadow.vsm_blur reach the frame.
+//
+// The third value is the leak control. Chebyshev bounds the LIT MASS of a depth distribution, and
+// near a silhouette the distribution it is given is bimodal -- part caster, part the cleared
+// window 1.0 -- so the bound is loose in exactly the direction that shows: a texel one step
+// outside a thin caster is told "mostly lit", and a texel the kernel only just touches a caster
+// on is told the same. The mean the bound is taken against is therefore the NEAREST caster depth
+// anywhere in the four taps rather than the interpolated mean. Inside a shadow nothing changes (all
+// four taps are the same caster), the penumbra still comes from the interpolated variance, and a
+// kernel that can see a caster cannot answer fully lit. The cost is stated where it belongs: this
+// makes a vsm shadow one kernel wider than the geometry, and it is the reason vsm reads as the
+// softest and darkest of the three modes rather than the same edge three ways.
+fn arp_shadow_moment_filter(
+    moments: texture_2d<f32>,
+    grid: vec2<f32>,
+    dims: vec2<f32>
+) -> vec3<f32> {
+    let frac = grid - floor(grid);
+    let wx = vec2<f32>(1.0 - frac.x, frac.x);
+    let wy = vec2<f32>(1.0 - frac.y, frac.y);
+    // Four taps, written out rather than looped: the file's own tap-loop rule is that every loop
+    // is bounded by ARP_MAX_SAMPLES with a break, which is the right law for a kernel whose width
+    // the user sets and the wrong one for a fixed bilinear cross. The weights are the same pair
+    // for both channels, which is the only way a moment average stays a moment average.
+    let c00 = textureLoad(moments, arp_shadow_texel(grid, vec2<f32>(-frac.x, -frac.y), dims), 0).xy;
+    let c10 = textureLoad(moments, arp_shadow_texel(grid, vec2<f32>(wx.x, -frac.y), dims), 0).xy;
+    let c01 = textureLoad(moments, arp_shadow_texel(grid, vec2<f32>(-frac.x, wy.y), dims), 0).xy;
+    let c11 = textureLoad(moments, arp_shadow_texel(grid, vec2<f32>(wx.x, wy.y), dims), 0).xy;
+    var pair = wx.x * (wy.x * c00 + wy.y * c01) + wx.y * (wy.x * c10 + wy.y * c11);
+    let nearest = min(min(c00.x, c10.x), min(c01.x, c11.x));
+    // E[d^2] >= E[d]^2 for any distribution, and the two averages are independent enough to
+    // break it near a step edge; a negative variance would invert the bound below.
+    if (pair.y < pair.x * pair.x) {
+        pair.y = pair.x * pair.x;
+    }
+    return vec3<f32>(pair.x, pair.y, min(nearest, pair.x));
+}
+
 // The two-moment test on the blurred moment map the caller hands over: x is the mean
 // window depth of the casters, y the mean of its square, so the variance is
 // y - x*x and Chebyshev bounds the occluded fraction of a texel by
@@ -419,15 +493,16 @@ fn arp_shadow_pcss(
 // inside one sigma the bound is untouched.
 fn arp_shadow_vsm(
     moments: texture_2d<f32>,
-    coord: vec2i,
+    grid: vec2<f32>,
+    dims: vec2<f32>,
     params: ArpParams,
     receiver: f32
 ) -> f32 {
-    let m = textureLoad(moments, coord, 0);
-    let mean = m.r;
+    let m = arp_shadow_moment_filter(moments, grid, dims);
+    let mean = m.z;
     let min_variance = max(params.shadow_vsm_min_variance, 0.0);
     let max_variance = max(params.shadow_vsm_max_variance, min_variance);
-    let sigma2 = clamp(m.g - mean * mean, min_variance, max_variance);
+    let sigma2 = clamp(m.y - m.x * m.x, min_variance, max_variance);
     let delta = receiver - mean;
     if (delta <= 0.0) {
         return 1.0;
@@ -531,11 +606,12 @@ fn arp_shadow_visibility(
     let base = p.xy * res - vec2<f32>(0.5, 0.5);
     let receiver = p.z;
     let samples = min(max(params.shadow_samples, 1u), ARP_MAX_SAMPLES);
-    // The one place shadow.radius stops being a texel count: see ARP_SHADOW_RADIUS_REF. The
-    // disk, its seeds and the tap count are untouched, so a frame that keeps the resolution
-    // keeps every bit of this picture, and a frame that changes it keeps the penumbra it had.
-    let radius = max(params.shadow_radius, 0.0) * (res.x / ARP_SHADOW_RADIUS_REF);
     let gradient = arp_shadow_gradient(n, light_dir);
+    // The one place shadow.radius stops being a texel count: see ARP_SHADOW_RADIUS_REF. The
+    // disk, its seeds and the tap count are untouched, so a frame that keeps the resolution and
+    // faces the light keeps every bit of this picture.
+    let radius = max(params.shadow_radius, 0.0) * (res.x / ARP_SHADOW_RADIUS_REF)
+                 * arp_shadow_slope_spread(gradient);
     let bias = arp_shadow_bias_window(shadow, gradient);
     // Per surface point, not per screen texel: the pattern a tap loop rotates by is stable
     // while a surface holds still, which is what lets TAA average the residual instead of
@@ -544,9 +620,11 @@ fn arp_shadow_visibility(
 
     var vis = 1.0;
     if (params.shadow_mode == ARP_SHADOW_VSM) {
-        let mres = vec2<f32>(textureDimensions(moments));
-        let coord = arp_shadow_texel(base, vec2<f32>(0.0, 0.0), min(mres, res));
-        vis = arp_shadow_vsm(moments, coord, params, receiver);
+        let dims = min(vec2<f32>(textureDimensions(moments)), res);
+        // The moment grid is built from the moment map's own dimensions, not from `base`: the two
+        // maps are allocated together and are the same edge in every shipped state, and a tap
+        // grid expressed in the wrong one of the two would move the penumbra rather than fail.
+        vis = arp_shadow_vsm(moments, p.xy * dims - vec2<f32>(0.5, 0.5), dims, params, receiver);
     } else if (params.shadow_mode == ARP_SHADOW_PCSS) {
         vis = arp_shadow_pcss(depth_map, shadow, params, samples, base, res, radius,
                               receiver, bias, seed);
@@ -569,6 +647,24 @@ fn arp_shadow_visibility(
     if (!(vis >= 0.0) && !(vis <= 1.0)) {
         return 1.0;
     }
+    // (4b) The floor a real light leaves in a shadow.
+    //
+    // A directional light with one radiance value has no extent, so the physically exact answer for
+    // a fully occluded texel is 0.0 -- and the frame is not a physically exact camera. The shipped
+    // rig lights with a hemisphere ambient as well (light.ambient_intensity), and a visibility of
+    // exactly zero takes the DIRECT term away entirely, which is what turns a cast shadow into a
+    // black plate: every leaf, branch and floor texel under the canopy loses the only term with a
+    // hue in it and reads as the background ramp. Measured on the reference bake at the shipped
+    // defaults -- the ground plate crop, cache/shadow/out/crops/*_C_default_plate.png, luminance
+    // read back over the source texels -- the plate sat at 19.4 min and 20.4 at p5 against a lit
+    // ground reaching 106, and the floor lifted them to 27.3 and 27.4 while leaving p95 at 106.14
+    // unchanged: the dark end moved and the bright end did not, which is a floor and not a wash.
+    // A small floor keeps a fraction of the light direction in the shadow -- which is what a
+    // skylit, non-point sun actually does -- without letting the shadow lift off the receiver.
+    // It sits after the band test rather than inside it, so the 0.0 above is still a legal, still
+    // still-checked answer; it sits before the edge release, so a receiver the volume lets go of
+    // still reaches 1.0 exactly, and "shadow off" and "the pass never ran" stay bit identical.
+    vis = max(vis, ARP_SHADOW_FLOOR);
     // (5) Release the term across the last band of map uv, so the border of the light volume is
     // not a straight edge drawn on the floor. Both factors multiply the same shadow amount, so
     // the order against the depth fade above changes nothing: the product is what the receiver

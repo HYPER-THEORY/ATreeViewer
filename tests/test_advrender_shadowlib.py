@@ -80,6 +80,7 @@ import struct
 import unittest
 
 from atreeviewer.render.advrender import abi, context, ids, loader, params
+from atreeviewer.render.advrender import shadow as shadow_mod
 
 #: The ``--full`` switch, spelled the way every other demoted suite spells it.
 FULL = os.environ.get("ATREEVIEWER_FULL", "") == "1"
@@ -277,6 +278,8 @@ SHADOW_CONSTS = dict(
     vsm_span=shader_const(SHADOW_TEXT, "ARP_SHADOW_VSM_SPAN"),
     edge_fade=shader_const(SHADOW_TEXT, "ARP_SHADOW_EDGE_FADE"),
     radius_ref=shader_const(SHADOW_TEXT, "ARP_SHADOW_RADIUS_REF"),
+    radius_slope_max=shader_const(SHADOW_TEXT, "ARP_SHADOW_RADIUS_SLOPE_MAX"),
+    vis_floor=shader_const(SHADOW_TEXT, "ARP_SHADOW_FLOOR"),
 )
 
 HIZ_NONE = shader_const(HIZ_TEXT, "ARP_HIZ_NONE")
@@ -707,6 +710,33 @@ class ShadowBranchTest(unittest.TestCase):
                            public.index("if (!(vis >= 0.0) && !(vis <= 1.0))"),
                            "the edge mix runs after the band guard, so it cannot rescale a NaN")
 
+    def test_the_visibility_floor_lifts_a_hard_shadow_off_black(self):
+        # ARP_SHADOW_FLOOR is the fraction of the direct term a shadow keeps. It has to be a
+        # floor and not a softening: a texel the filter answers 0.0 comes back at exactly the
+        # constant, a texel the filter answers 0.4 is left alone, and a receiver the volume lets
+        # go of still reaches 1.0 exactly -- otherwise "shadow off" and "shadow on over empty sky"
+        # stop agreeing, which SPEC 5.4 forbids.
+        floor = SHADOW_CONSTS["vis_floor"]
+        self.assertGreater(floor, 0.0)
+        self.assertLess(floor, 0.25)
+        self.assertAlmostEqual(shadow_mod.SHADOW_VISIBILITY_FLOOR, floor, places=6)
+        public = flat(function_region(SHADOW_TEXT, "arp_shadow_visibility"))
+        self.assertIn("vis = max(vis, ARP_SHADOW_FLOOR);", public)
+        # After the band guard, before the edge release: the guard still sees the filter's own
+        # zero, and a receiver outside the faded band or on the volume border still mixes to 1.0.
+        self.assertGreater(public.index("vis = max(vis, ARP_SHADOW_FLOOR)"),
+                           public.index("if (!(vis >= 0.0) && !(vis <= 1.0))"))
+        self.assertLess(public.index("vis = max(vis, ARP_SHADOW_FLOOR)"),
+                        public.index("arp_shadow_edge_weight(p.xy)"))
+        for raw in (0.0, -0.0):
+            self.assertEqual(max(raw, floor), floor)
+        for raw in (floor, f32(0.4), 1.0):
+            self.assertEqual(max(raw, floor), raw)
+        # A fully shadowed receiver keeps the floor through both mixes, and a released one does
+        # not keep anything: visibility_term is the fade half of the chain.
+        self.assertAlmostEqual(visibility_term(floor, 1.0), floor, places=6)
+        self.assertEqual(visibility_term(floor, 0.0), 1.0)
+
     def test_the_band_guard_keeps_a_hard_shadow_hard(self):
         # The obvious NaN escape -- `if (!(vis > 0.0)) return 1.0;` -- is also true for the
         # exactly zero that a fully shadowed texel produces, and it erases every shadow in the
@@ -940,8 +970,8 @@ class VsmFadeMirrorTest(unittest.TestCase):
         # Cheap and load-bearing: if a constant is renamed the parse above raises, and if it is
         # renamed to something the mirror does not read the case list below goes quiet.
         self.assertEqual(sorted(SHADOW_CONSTS), sorted(
-            ["bias_max", "edge_fade", "fade_guard", "radius_ref", "slope_cap", "slope_floor",
-             "vsm_span", "w_guard"]))
+            ["bias_max", "edge_fade", "fade_guard", "radius_ref", "radius_slope_max",
+             "slope_cap", "slope_floor", "vsm_span", "vis_floor", "w_guard"]))
         self.assertLess(SHADOW_CONSTS["w_guard"], 1.0)
         self.assertGreater(SHADOW_CONSTS["slope_cap"], 1.0)
         # The side wall band is a fraction of the window's own uv range: a value at or above 1.0
@@ -974,11 +1004,19 @@ class VsmFadeMirrorTest(unittest.TestCase):
         self.assertRegex(
             clean(SHADOW_TEXT),
             r"let\s+radius\s*=\s*max\(\s*params\.shadow_radius\s*,\s*0\.0\s*\)\s*"
-            r"\*\s*\(\s*res\.x\s*/\s*ARP_SHADOW_RADIUS_REF\s*\)\s*;")
+            r"\*\s*\(\s*res\.x\s*/\s*ARP_SHADOW_RADIUS_REF\s*\)\s*"
+            r"\*\s*arp_shadow_slope_spread\(\s*gradient\s*\)\s*;")
         # And the law as a number: half the map edges is half the texels for the same world
         # width, so a coarser map must not arrive with a wider penumbra attached.
-        def texels(param, res):
-            return f32(max(float(param), 0.0) * (f32(float(res)) / f32(ref)))
+        spread = SHADOW_CONSTS["radius_slope_max"]
+
+        def slope_spread(gradient):
+            g = max(float(gradient), 0.0)
+            return min(math.sqrt(1.0 + g * g), spread)
+
+        def texels(param, res, gradient=0.0):
+            return f32(max(float(param), 0.0) * (f32(float(res)) / f32(ref))
+                       * slope_spread(gradient))
         self.assertAlmostEqual(texels(1.6, 2048), 1.6, places=6)
         self.assertAlmostEqual(texels(1.6, 1024), 0.8, places=6)
         self.assertAlmostEqual(texels(1.6, 4096), 3.2, places=6)
@@ -987,6 +1025,19 @@ class VsmFadeMirrorTest(unittest.TestCase):
         # radius, it does not invent one.
         for edge in (16, 512, 2048, 4096):
             self.assertEqual(texels(0.0, edge), 0.0)
+        # The slope factor is the same 1/cos(theta) law the bias cap states, and it is bounded:
+        # a grazing receiver gets ARP_SHADOW_RADIUS_SLOPE_MAX times the disk, never an infinite one.
+        self.assertGreater(SHADOW_CONSTS["radius_slope_max"], 1.0)
+        self.assertEqual(slope_spread(0.0), 1.0)
+        self.assertAlmostEqual(slope_spread(1.0), math.sqrt(2.0), places=9)
+        self.assertEqual(slope_spread(9.0), SHADOW_CONSTS["radius_slope_max"])
+        self.assertEqual(slope_spread(-2.0), 1.0)
+        self.assertAlmostEqual(texels(1.6, 2048, 1.0), f32(1.6 * math.sqrt(2.0)), places=6)
+        self.assertAlmostEqual(texels(1.6, 2048, 4.0),
+                               f32(1.6 * SHADOW_CONSTS["radius_slope_max"]), places=6)
+        # A face-on surface is unaffected by the second factor at all, which is the half that
+        # keeps this a softness fix rather than a relight of every shadow in the frame.
+        self.assertEqual(texels(1.6, 2048, 0.0), texels(1.6, 2048))
 
 
 # ---------------------------------------------------------------------------
@@ -1331,7 +1382,14 @@ class LibraryGpuTest(unittest.TestCase):
             found = self._run("cs_arp_test_shadow", self._state(**{
                 "shadow.enable": True, "shadow.mode": mode, "shadow.samples": 16,
                 "shadow.radius": 1.6}), block, self.CASES, self.CASES)
-            self.assertEqual(found[0], 0.0, mode)
+            # The filter's own answer for case 0 is 0.0 -- every tap is a caster -- and step (4b)
+            # lifts it to ARP_SHADOW_FLOOR. What this line is guarding is that the lift is a
+            # constant and not an escape: the regression it catches is the band guard reading a
+            # legitimate near-zero as unordered and answering 1.0, which fails here as loudly as
+            # it failed when the floor was zero.
+            self.assertAlmostEqual(found[0], f32(SHADOW_CONSTS["vis_floor"]), places=6,
+                                   msg=mode)
+            self.assertLess(found[0], 0.5, mode)
             self.assertEqual(list(found[1:]), [1.0] * self.MAP_EDGE, mode)
         # Off, at the same surfaces the two modes above just shadowed: the whole lane answers
         # 1.0, which is the "off" half of the identity SPEC 5.4 asks for. The other half -- that

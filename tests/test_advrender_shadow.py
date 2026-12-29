@@ -3566,11 +3566,21 @@ class ShadowResolutionSwitchTest(_DeviceCase):
 
         Three things at once, because "different" is not "fixed". The frame must differ from the
         2048 frame at all (the switch reached the picture); the difference must shrink as the
-        edge grows (it is quantisation, and finer maps quantise less); and it must be balanced
-        between darker and brighter, because the broken frame sampled an attachment nobody
-        painted, which moves the whole receiver one way only. Measured after the fix at 512:
-        70 texels, 32 darker against 38 brighter, mean +0.008 luma. Measured before it: 7364
-        texels, 7364 darker against 0 brighter, mean -12.47 luma, and three identical frames.
+        edge grows (it is quantisation, and finer maps quantise less); and it must be small where
+        it lands, because the broken frame sampled an attachment nobody painted. Measured after
+        the fix at 512: 70 texels, 32 darker against 38 brighter, mean +0.008 luma. Measured
+        before it: 7364 texels, 7364 darker against 0 brighter, mean -12.47 luma, and three
+        identical frames.
+
+        The sign split is conditional, and the condition is the resolution-normalised kernel of
+        :data:`shadow_mod.SHADOW_RADIUS_REF`: ``shadow.radius`` is now quoted against a map of
+        2048 edges, so an edge BELOW the reference walks a narrower world disk than the 2048
+        frame and can only uncover as much as it covers -- both signs, every time. An edge ABOVE
+        it walks a wider one, which is one-way by construction: 4096 softens a penumbra the
+        baseline had sharpened, and no texel has a reason to brighten. What bounds the fine end
+        is the size of the one-way shift rather than its direction, and the bound is two orders
+        of magnitude tighter than the failure it is standing in for -- the 7364-texel, -12.47-mean
+        repaint of the whole receiver cannot pass a 64-texel budget and a 0.1 mean.
         """
         base = self._frame()
         total = float(base.size)
@@ -3589,14 +3599,25 @@ class ShadowResolutionSwitchTest(_DeviceCase):
                                 "an edge that changed" % (moved, int(total)))
                 darker = int((delta[delta != 0.0] < 0.0).sum())
                 brighter = int((delta[delta != 0.0] > 0.0).sum())
-                self.assertGreater(brighter, 0,
-                                   "nothing brightened: the frame went uniformly darker, which "
-                                   "is what an unwritten depth map looks like (%d moved)" % moved)
-                self.assertLess(darker, 4 * max(brighter, 1),
-                                "%d darker against %d brighter is a shadow over the whole "
-                                "picture" % (darker, brighter))
-                self.assertLess(abs(float(delta.mean())), 1.0,
+                self.assertLess(abs(float(delta.mean())), 0.1,
                                 "the frame lifted by %.3f luma on average" % float(delta.mean()))
+                if edge <= shadow_mod.SHADOW_RADIUS_REF:
+                    self.assertGreater(brighter, 0,
+                                       "nothing brightened: the frame went uniformly darker, "
+                                       "which is what an unwritten depth map looks like (%d "
+                                       "moved at an edge narrower than the reference)" % moved)
+                    self.assertLess(darker, 4 * max(brighter, 1),
+                                    "%d darker against %d brighter is a shadow over the whole "
+                                    "picture" % (darker, brighter))
+                else:
+                    self.assertLessEqual(moved, 64,
+                                         "%d texels moved one way at a wider-than-reference "
+                                         "edge: that is a receiver repaint, not a kernel that "
+                                         "grew" % moved)
+                    self.assertLess(float(-delta[delta < 0.0].mean()), 5.0,
+                                    "the darkened texels moved %.2f luma each, which is a "
+                                    "relight rather than a wider penumbra"
+                                    % float(-delta[delta < 0.0].mean()))
                 deviations[edge] = moved
         self.assertGreater(deviations[512], deviations[1024],
                            "a 512 map moved %d texels and a 1024 map %d: the coarse edge is "
@@ -3859,7 +3880,6 @@ class ShadowBlurReuseTest(unittest.TestCase):
             stage.encode(_RefusingEncoder(),
                          _FrameContext(dict(STATE_BASE, **{"shadow.mode": "vsm",
                                                             "shadow.vsm_blur": radius,
-                                                            "shadow.resolution": REF_RES,
                                                             "ground.enable": False}),
                                        self.draws, self.targets, scene_radius=1.0),
                          self.targets)
@@ -3884,7 +3904,6 @@ class ShadowBlurReuseTest(unittest.TestCase):
             stage.encode(_RefusingEncoder(),
                          _FrameContext(dict(STATE_BASE, **{"shadow.mode": "vsm",
                                                             "shadow.vsm_blur": radius,
-                                                            "shadow.resolution": REF_RES,
                                                             "ground.enable": False}),
                                        self.draws, self.targets, scene_radius=1.0),
                          self.targets)
@@ -3904,7 +3923,7 @@ class ShadowBlurReuseTest(unittest.TestCase):
         self.addCleanup(stage.dispose)
         _PaintSpy(stage)
         state = dict(STATE_BASE, **{"shadow.mode": "vsm", "shadow.vsm_blur": 0.2,
-                                    "shadow.resolution": REF_RES, "ground.enable": False})
+                                    "ground.enable": False})
         for _ in range(4):
             stage.encode(_RefusingEncoder(),
                          _FrameContext(state, self.draws, self.targets, scene_radius=1.0),
@@ -3916,16 +3935,27 @@ class ShadowBlurReuseTest(unittest.TestCase):
 
 
 class ShadowTexelRowsFollowTheMapTest(unittest.TestCase):
-    """The two texel-valued shadow rows are world widths, so the map size must not move them.
+    """``shadow.radius`` is a penumbra and the map edge must not set it; ``shadow.vsm_blur`` is a
+    texel count and stays one.
 
-    ``shadow.radius`` and ``shadow.vsm_blur`` are published as texel counts on a map whose world
-    coverage moves with ``shadow.resolution``, with ``shadow.extent`` and with how far
-    :func:`shadow_fit` reached. Measured on the reference bake at the shipped default -- a low sun
-    widening the volume to a half of 6.23, so one texel is 0.0061 world units -- the mid-ramp
-    share of the visible ground was 8.57% of the ground at 2048, 11.24% at 512 and 7.41% at 4096
-    with ``shadow.radius`` never leaving 1.6, and 8.34% at radius 0. A knob whose effect is set by
-    a different knob is the defect; scaling both by ``res / SHADOW_RADIUS_REF`` is the fix, and
-    2048 is the shipped default so the reference state is the one every existing picture shows.
+    The two texel-valued rows look alike and are not alike. ``shadow.radius`` widens a read-time
+    disk, and the world coverage of a texel moves with ``shadow.resolution``, with
+    ``shadow.extent`` and with how far :func:`shadow_fit` reached, so a published 1.6 is a
+    different physical penumbra in every one of those states. Measured on the reference bake -- a
+    low sun widening the volume to a half of 6.23, so one texel is 0.0061 world units -- the
+    mid-ramp share of the visible ground was 8.57% at 2048, 11.24% at 512 and 7.41% at 4096 with
+    the row never leaving 1.6, against 8.34% at radius 0. Scaling the kernel by
+    ``res / SHADOW_RADIUS_REF`` is the audit's "rescale it by the map size", and 2048 is the
+    shipped default, so the reference state is the one every existing picture of this lane shows.
+
+    ``shadow.vsm_blur`` is deliberately NOT scaled, and the reason is a measurement this file
+    already owns: :meth:`ShadowBlurSwitchTest.test_03_the_sub_texel_band_is_said_out_loud` pins
+    that at ``shadow.resolution`` 1024 a radius of 0.3 and one of 0.4 draw the identical frame
+    while 0.5 does not. That is only true while the published number IS the texel count the blur
+    kernel steps by; scaling it moves the band the note speaks about to 1.0 and makes a row the
+    panel quotes in one unit answer in another. The blur's world footprint therefore does track
+    the map, which is a documented asymmetry rather than a forgotten knob -- and it is the cheaper
+    of the two errors, because a blur radius is a paint-time cost the pass pays per texel.
     """
 
     def _stage(self, **over):
@@ -3941,17 +3971,23 @@ class ShadowTexelRowsFollowTheMapTest(unittest.TestCase):
         self.assertEqual(int(params_module.default("shadow.resolution")),
                          shadow_mod.SHADOW_RADIUS_REF)
 
-    def test_the_blur_radius_scales_with_the_map_it_runs_on(self):
-        """The same row on a coarser map is a smaller texel kernel, not a wider blur."""
-        for edge, want in ((512, 0.5), (1024, 1.0), (2048, 2.0), (4096, 4.0)):
+    def test_the_blur_radius_is_a_texel_count_at_every_map_size(self):
+        """What :meth:`ShadowBlurSwitchTest.test_03_the_sub_texel_band_is_said_out_loud` needs the
+        row to be, in the panel's units."""
+        for edge in (512, 1024, 2048, 4096):
             stage = self._stage(**{"shadow.mode": "vsm", "shadow.vsm_blur": 2.0,
                                    "shadow.resolution": edge})
-            self.assertAlmostEqual(stage.stats()["shadow_blur"], want, places=6,
+            self.assertAlmostEqual(stage.stats()["shadow_blur"], 2.0, places=6,
                                    msg="blur at %d" % edge)
 
-    def test_the_blur_keeps_one_world_footprint_across_the_ladder(self):
-        """Texels times world units per texel is the invariant the scaling buys."""
-        widths = []
+    def test_the_blur_footprint_in_world_units_moves_with_the_map_and_says_so(self):
+        """The cost of the choice above, stated as a number rather than left implied.
+
+        A blur of 2.0 covers twice the world distance at 4096 as at 2048, because a texel is
+        twice as wide there. :meth:`ShadowStage.fidelity_notes` carries the dead band beneath
+        :data:`shadow_mod.SHADOW_BLUR_TEXEL_FLOOR`; it does not pretend the footprint is fixed.
+        """
+        widths = {}
         for edge in (512, 1024, 2048, 4096):
             stage = self._stage(**{"shadow.mode": "vsm", "shadow.vsm_blur": 2.0,
                                    "shadow.resolution": edge})
@@ -3959,14 +3995,29 @@ class ShadowTexelRowsFollowTheMapTest(unittest.TestCase):
                 {}, light_dir=(0.466, 0.744, 0.478), center=(0.0, 0.0, 0.0),
                 scene_radius=1.0, resolution=edge,
             )
-            widths.append(round(stage.stats()["shadow_blur"] * volume.texel_world, 10))
-        self.assertEqual(len(set(widths)), 1, widths)
+            widths[edge] = stage.stats()["shadow_blur"] * volume.texel_world
+        self.assertAlmostEqual(widths[512] / widths[4096], 8.0, places=6)
+        self.assertAlmostEqual(widths[2048], 2.0 * widths[4096], places=6)
 
     def test_a_radius_of_zero_stays_a_single_tap_at_every_map_size(self):
         """The normalization scales a width; it must never invent one."""
         for edge in (16, 512, 2048, 4096):
             stage = self._stage(**{"shadow.radius": 0.0, "shadow.resolution": edge})
             self.assertEqual(stage.radius_texels(), 0.0, edge)
+
+    def test_the_kernel_grows_with_the_receiver_slope_and_stops_growing(self):
+        """1/cos(theta) on a kernel radius is the same law the slope bias already caps at 4."""
+        for gradient, want in ((0.0, 1.0), (1.0, math.sqrt(2.0)), (2.0, math.sqrt(5.0)),
+                               (3.8, math.sqrt(1.0 + 3.8 * 3.8)), (3.9, 4.0), (4.0, 4.0),
+                               (9.0, 4.0), (-1.0, 1.0)):
+            self.assertAlmostEqual(shadow_mod.slope_spread(gradient), want, places=9,
+                                   msg="gradient %r" % gradient)
+        self.assertEqual(shadow_mod.RADIUS_SLOPE_MAX, 4.0)
+        # The cap is where it is because the shader caps the tangent at the same number: a
+        # grazing receiver gets at most four times the disk, and the crossover is inside the
+        # reachable band rather than above it.
+        self.assertEqual(shadow_mod.slope_spread(3.8), math.sqrt(1.0 + 3.8 * 3.8))
+        self.assertEqual(shadow_mod.slope_spread(3.9), shadow_mod.RADIUS_SLOPE_MAX)
 
     def test_the_probe_walks_the_kernel_the_frame_shades_with(self):
         """``cs_shadow_probe`` takes its radius from this stage, so the law has to reach it too.

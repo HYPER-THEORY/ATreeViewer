@@ -456,8 +456,46 @@ SHADOW_BLUR_TEXEL_FLOOR = 0.5
 #: volume: sharpening the map then buys silhouette alone. 2048 is
 #: :data:`DEFAULT_SHADOW_RESOLUTION`, so the shipped state is unchanged by construction and every
 #: picture already taken of this lane still describes it. The read-time kernel applies the factor
-#: itself; :meth:`ShadowStage.set_settings` applies it to the blur, which the shader cannot reach.
+#: itself, from ``textureDimensions`` rather than from the block, for the reason the library header
+#: gives: the attachment is the only source that cannot disagree with itself. :func:`radius_texels`
+#: is the same law for the probe entries, and ``shadow.vsm_blur`` is deliberately NOT scaled here,
+#: which :meth:`ShadowStage.set_settings` states with the measurement that pins it.
 SHADOW_RADIUS_REF = 2048
+
+#: How much a receiver's own slope may widen the read-time kernel, mirroring
+#: ``ARP_SHADOW_RADIUS_SLOPE_MAX`` in ``arp_lib_shadow.wgsl``. A shadow of width ``w`` measured
+#: across the light lands on a surface tilted by ``theta`` away from the plane normal to the light
+#: over a footprint ``w / cos(theta)`` wide, and :func:`slope_spread` takes the tangent the shader
+#: already computes. The number is the same cap the slope term of the bias uses for the same
+#: reason, stated once in the library header: a tangent at exact grazing is unbounded, and a
+#: kernel that grows without bound at every grazing contact in the frame is a blur, not a shadow.
+RADIUS_SLOPE_MAX = 4.0
+
+#: The lowest visibility the read library hands back, mirroring ``ARP_SHADOW_FLOOR`` there.
+#: A directional light with one radiance value and no extent is exact about this and the answer
+#: is 0.0, which is also what turns a cast shadow into a black plate: the receiver keeps its
+#: hemisphere ambient and loses the only term with a direction and a hue in it. The floor is the
+#: fraction of the direct term a skylit, non-point sun leaves behind, and it is a library constant
+#: rather than a ``shadow.*`` row because a switch that decides how dark a dark thing is belongs
+#: with the physics of the map, not with the twelve knobs around it.
+SHADOW_VISIBILITY_FLOOR = 0.06
+
+
+def slope_spread(gradient: float) -> float:
+    """The kernel multiplier a receiver's slope buys: ``min(sqrt(1 + g*g), RADIUS_SLOPE_MAX)``.
+
+    ``g`` is ``tan(theta)`` between the surface and the plane perpendicular to the light -- the
+    quantity the shader's gradient step (``arp_shadow_gradient`` in ``arp_lib_shadow.wgsl``) already
+    returns and caps, and what :func:`caster_feature_size` callers already have as a slope. That
+    counterpart is quoted by path rather than by a ``:func:`` role because the naming gate resolves
+    roles against this tree's Python, and a ``.wgsl`` symbol has no node there to land on. The
+    Python half exists so the probe entries sweep the disk the picture is shaded with instead of a
+    narrower one; the law itself is pinned against the shader text by
+    ``tests/test_advrender_shadowlib.py``.
+    """
+    g = max(float(gradient), 0.0)
+    return min(math.sqrt(1.0 + g * g), RADIUS_SLOPE_MAX)
+
 
 #: The largest variance a moment map of window depths can hold, in square window-depth units.
 #: ``arp_shadow_moments_of`` clamps a depth into 0..1 before it packs ``(d, d*d)``, and both axes of
@@ -1330,13 +1368,19 @@ class ShadowStage:
         self._taps = clamp_taps(taps if taps is not None else _param_value(values, "shadow.samples", 16))
         self._radius = float(_param_value(values, "shadow.radius", 1.6))
         self._spread = float(_param_value(values, "shadow.blocker", 1.0))
-        # ``shadow.vsm_blur`` is a texel radius on a map whose world coverage moves, exactly the
-        # quantity :data:`SHADOW_RADIUS_REF` exists for, and the blur is the one knob the read
-        # library cannot rescale for us: ``arp_shadow_blur_axis`` takes the number straight out of
-        # the pass slot, so the normalization happens here or nowhere. The read-time kernel gets
-        # the same factor from ``arp_lib_shadow.wgsl``, which is why the two live together.
-        self._blur_radius = (float(_param_value(values, "shadow.vsm_blur", 2.0))
-                             * float(self._res_wanted) / SHADOW_RADIUS_REF)
+        # ``shadow.vsm_blur`` is NOT rescaled the way :data:`SHADOW_RADIUS_REF` rescales
+        # ``shadow.radius``, and that is a measured boundary rather than an omission. The blur is
+        # paid at paint time by ``arp_shadow_blur_axis``, which takes the number straight out of
+        # the pass slot, and the row's dead band is pinned in map texels by
+        # ``ShadowBlurSwitchTest.test_03_the_sub_texel_band_is_said_out_loud``: at
+        # ``shadow.resolution`` 1024 a radius of 0.3 and one of 0.4 draw the identical frame and
+        # 0.5 does not, which is only true while the published number IS the texel count. Scaling
+        # it would move that boundary to 1.0 at 1024 and make a row the panel quotes in one unit
+        # answer in another. What the choice costs is that a vsm penumbra does track the map edge
+        # -- sharpening the map narrows it -- which is the mirror image of what
+        # :data:`SHADOW_RADIUS_REF` buys ``shadow.radius``, and is written up as a description
+        # change in ``cache/handoff/dev6.md`` rather than papered over here.
+        self._blur_radius = float(_param_value(values, "shadow.vsm_blur", 2.0))
         self._min_variance = float(_param_value(values, "shadow.vsm_min_variance", 0.002))
         self._max_variance = float(_param_value(values, "shadow.vsm_max_variance", 0.25))
         return {
@@ -1955,6 +1999,15 @@ class ShadowStage:
             ),
             "shadow_blur_floored": bool(self._blur_floored),
             "shadow_blur_texel_floor": float(SHADOW_BLUR_TEXEL_FLOOR),
+            # The read-time kernel as the map has it, which is NOT the published row: the frame
+            # scales shadow.radius by the resident edge over SHADOW_RADIUS_REF and again by the
+            # receiver's slope, so a sweep that quotes the row cannot say what the disk was. These
+            # are the two ends of that law, and the floor every mode is lifted to.
+            "shadow_radius": round(float(self._radius), 4),
+            "shadow_radius_texels": round(self.radius_texels(), 4),
+            "shadow_radius_ref": int(SHADOW_RADIUS_REF),
+            "shadow_radius_slope_max": float(RADIUS_SLOPE_MAX),
+            "shadow_visibility_floor": float(SHADOW_VISIBILITY_FLOOR),
             # The variance ceiling as the map has it: the number the row asked for, the cap the two
             # moments put on it, and the two answers that say whether it binds. Both flags are vsm
             # only, both are spoken on the note lane, and an operator who parks the row at 1.0 can
@@ -1968,7 +2021,6 @@ class ShadowStage:
             # mechanism that says so. A caller that sees a row parked on a value it cannot read
             # off the picture should find the sentence here rather than infer a fault.
             "shadow_fidelity_notes": self.fidelity_notes(),
-            "shadow_cpu_only": True,
         }
 
     def reset(self, reason: str) -> None:
