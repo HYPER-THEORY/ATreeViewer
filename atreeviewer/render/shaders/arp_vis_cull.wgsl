@@ -1,9 +1,14 @@
 // arp_vis_cull.wgsl -- the ARP visibility raster's sub-texel box cull (raster.py).
 //
-// Reads   g1 b0 ArpCamera, g1 b1 the rows the host offered to this cull, g1 b2 array<ArpDraw>,
-//         g1 b3 the merged DrawParams rows, g1 b4 the merged vertex records.
-// Writes  g1 b5: one vec4 of ``draw_indirect`` arguments whose instance count lane is counted
-//         up here, and the list of boxes that survived it, as vec2(row, cell).
+// Reads   cs_cell_cull    g1 b0 ArpCamera, b1 the rows the host offered, b2 array<ArpDraw>,
+//                         b3 the merged DrawParams rows, b4 the merged vertex records,
+//                         b5 one u32 per workgroup (survivor counts), b6 the per block
+//                         scratch the survivors are staged into.
+//         cs_cell_bases   g0 b0 the counts (read), b1 one u32 per workgroup (exclusive
+//                         prefix, written here), b2 the draw-argument block (lane 1 is the
+//                         instance count the indirect draw reads).
+//         cs_cell_compact g0 b0 the counts, b1 the bases, b2 the scratch (read), b3 the
+//                         draw-argument block plus the packed survivor list the raster draws.
 //
 // This is the dispatch half of the cell form; ``arp_vis_cells.wgsl`` is the raster half that
 // consumes what it emits, and the two files are separate modules because a pipeline layout has
@@ -13,13 +18,13 @@
 // Why this pass exists
 // --------------------
 // The voxel arm's visibility span is linear in the index slots it submits, measured on the
-// certified instrument (``tools/gpu_frame_time.py``, commit e8898b4, quiet card, tier D leaves
-// at 1280x720, all three cells certifying): 84,116,124 slots cost 2.2641 ms, 48,467,088 cost
-// 1.3199 ms and 23,013,612 cost 0.6318 ms, which is 0.0269, 0.0272 and 0.0275 ms per million
-// slots. Nothing about that slope is per texel: the frame covers 2.7% of the target, and the
-// earlier size sweep found 2.2508 ms at 320x180 against 2.1094 ms at 1280x720. So the only
-// lever is submitting fewer primitives, and the primitives worth not submitting are the ones
-// that cannot reach a sample.
+// certified instrument (``tools/gpu_frame_time.py``, quiet card, tier D leaves at 1280x720):
+// 84,116,124 slots cost 2.2641 ms, 48,467,088 cost 1.3199 ms and 23,013,612 cost 0.6318 ms,
+// which is 0.0269, 0.0272 and 0.0275 ms per million slots. Nothing about that slope is per
+// texel: the fitted acceptance frame covers about a ninth of the target, and the earlier size
+// sweep found 2.2508 ms at 320x180 against 2.1094 ms at 1280x720. So the only lever is
+// submitting fewer primitives, and the primitives worth not submitting are the ones that
+// cannot reach a sample.
 //
 // A voxel box is an axis aligned cube. Project its eight corners through the frame's own
 // jittered ``view_proj``, take the screen bounds, and ask whether a sample centre of the
@@ -29,10 +34,6 @@
 // "frustum culling, back face culling where the material is single sided, and occlusion
 // culling against the frame's own depth" -- asked at the box instead of the row, and it is not
 // a node dropped, an LOD swapped, a proxy substituted or a resolution lowered.
-//
-// On the reference frame 196,479 of 2,336,559 boxes answer yes (``cache/mine4/subtexel.py``,
-// the same arithmetic in numpy over the live draw set), so 91.6% of the slots the voxel arm
-// submits cannot reach a texel.
 //
 // Why the answer has to be conservative
 // -----------------------------------
@@ -50,37 +51,53 @@
 //     the 12 primitives per box are the same convention, and
 //     ``tests/test_advrender_visibility.py`` pins both against the builder.
 //
-// Why one atomic per block
-// ----------------------
-// A per box ``atomicAdd`` on one counter is 196,479 serialised increments on the reference
-// frame and 2.3 million on a frame that culls nothing, which is the case where the cull has
-// already saved nothing and must not add a millisecond. So each 64 box block counts its own
-// survivors in shared memory and its lane 0 takes one base slot from the instance count lane of
-// the indirect args. The rank within the block is a scan over the block's own flags, so the
-// boxes of a block keep their table order -- a per lane atomic would have shuffled it.
+// Why three dispatches, and why none of them holds a lock
+// ----------------------------------------------------
+// The first cut of this file compacted the survivors with one ``atomicAdd`` per block: each
+// block took its base slot from the instance count lane in whatever order the scheduler
+// delivered it. The picture then depended on the delivery order -- two coplanar boxes at one
+// window depth covering one sample decide by arrival, not by table order, and re-shooting the
+// same state moved texels. So the compaction below is ordered by the table itself and holds
+// no atomic anywhere:
 //
-// The order BETWEEN blocks is the order the scheduler delivers them, which is the one thing
-// about this form that is not pinned to a sequence. Two boxes at an exactly equal window depth
-// covering one exactly common sample would then be able to swap. The fill rule gives the shared
-// edge of two coplanar voxels to exactly one of them, which is the everyday case, and
-// ``tests/test_advrender_visibility.py`` renders the same frame twice through this path and
-// requires the attachment byte for byte.
+//   1. ``cs_cell_cull`` runs the corner test and stages its survivors into a per block
+//      scratch region at fixed slots (``flat block * 64 + rank``, the rank an in-block scan
+//      of the shared flags), and writes one plain u32 survivor count per block. Rank within
+//      a block is table order by construction; nothing between blocks is shared.
+//   2. ``cs_cell_bases`` turns the per block counts into an exclusive prefix in flat block
+//      order -- row major, then block, which is exactly the order the indexed raster walks
+//      the same boxes in. One workgroup, two passes over the counts: a stripe sum per lane,
+//      a 64 wide prefix of the stripe sums, then each lane walks its stripe again. Integer
+//      adds only, so the answer is a function of the counts and of nothing else.
+//   3. ``cs_cell_compact`` gathers the staged boxes into the packed list at
+//      ``base + rank``. Lane ``k`` of a block always owns staged slot ``k`` (the staging is
+//      packed by the same rank the count came from), so the gather is a pure copy and the
+//      block that writes a slot is the only one that writes it.
+//
+// The instance count lane of the draw arguments is written by the second dispatch as
+// ``last base + last count`` -- a function of the counts, not of the delivery order. The
+// encoder still clears that lane first so a dispatch that never ran draws nothing rather than
+// last frame's boxes; the overwrite makes the clear redundant and cheap.
+//
+// The order BETWEEN rows is the table order, which is the order every other form of this pass
+// submits the same boxes in, so a depth tie between two coplanar voxels resolves the same way
+// it resolves without the cull. ``tests/test_advrender_visibility.py`` renders the same frame
+// twice through this path and requires the attachment byte for byte.
 
 struct ArpCellRow {
     row: u32,           // the table row this block walks, an index into arp_draws
     cells: u32,         // boxes in that row's range
     first_cell: u32,    // ArpDraw.first_index / 36: which box of the payload the range starts at
-    spare: u32,
+    blocks: u32,        // the dispatch grid's y dimension, so a block can name its flat slot
 };
 
-// The draw arguments and the surviving boxes, one buffer: lane 1 is the instance count the
-// dispatch counts up and the draw reads, so it is the counter itself rather than a value
-// copied across afterwards. The host zeroes THAT LANE on the GPU -- ``clear_buffer(stream,
-// 4, 4)`` at the head of the encoder, which wgpu orders before this dispatch and after the
-// previous frame's draw -- and writes lanes 0, 2 and 3 once per draw set, because a per frame
-// CPU write of a lane an in flight frame is still incrementing is a race the queue cannot see.
+// The draw arguments and the packed survivor list, one buffer: lane 1 is the instance count
+// the bases dispatch computes and the draw reads. The host zeroes THAT LANE on the GPU --
+// ``clear_buffer(stream, 4, 4)`` at the head of the encoder, before the three dispatches --
+// and writes lanes 0, 2 and 3 once per draw set, because a per frame CPU write of a lane an
+// in flight frame is still reading is a race the queue cannot see.
 struct ArpCellStream {
-    args: array<atomic<u32>, 4>,
+    args: array<u32, 4>,
     cells: array<vec2<u32>>,
 };
 
@@ -102,10 +119,21 @@ const ARP_CULL_BLOCK: u32 = 64u;
 @group(1) @binding(2) var<storage, read> arp_cull_draws: array<ArpDraw>;
 @group(1) @binding(3) var<storage, read> arp_cull_params: array<vec4<f32>>;
 @group(1) @binding(4) var<storage, read> arp_cull_vertices: array<vec4<f32>>;
-@group(1) @binding(5) var<storage, read_write> arp_cull_stream: ArpCellStream;
+@group(1) @binding(5) var<storage, read_write> arp_cull_counts: array<u32>;
+@group(1) @binding(6) var<storage, read_write> arp_cull_scratch: array<vec2<u32>>;
+
+// Dispatches 2 and 3 share one bind group: the counts they both read, the exclusive prefix
+// dispatch 2 writes and dispatch 3 reads, the scratch dispatch 1 staged into, the draw
+// argument block, and the row table the block grid repeats. One layout, two pipelines.
+@group(0) @binding(0) var<storage, read> arp_counts: array<u32>;
+@group(0) @binding(1) var<storage, read_write> arp_bases: array<u32>;
+@group(0) @binding(2) var<storage, read_write> arp_scratch: array<vec2<u32>>;
+@group(0) @binding(3) var<storage, read_write> arp_stream: ArpCellStream;
+@group(0) @binding(4) var<storage, read> arp_rows: array<ArpCellRow>;
 
 var<workgroup> arp_alive: array<u32, ARP_CULL_BLOCK>;
-var<workgroup> arp_block_base: u32;
+var<workgroup> arp_stripe_sum: array<u32, ARP_CULL_BLOCK>;
+var<workgroup> arp_stripe_base: array<u32, ARP_CULL_BLOCK>;
 
 // One corner record of one box, in the payload's own space.
 fn arp_corner(vertex_base: u32, record: u32) -> vec3<f32> {
@@ -176,15 +204,18 @@ fn arp_box_reaches_texel(model: mat4x4<f32>, center: vec3<f32>,
     return true;
 }
 
-// One thread per box of one row. ``block.x`` is the row of ``arp_cull_rows`` and
+// Dispatch 1: one thread per box of one row. ``block.x`` is the row of ``arp_cull_rows`` and
 // ``block.y * 64 + lane.x`` is the box, so a row whose box count is not a multiple of the
 // block size leaves threads that read the count and return: the dispatch is sized from the
-// largest row and the waste is bounded by one block per row.
+// largest row and the waste is bounded by one block per row. A survivor is staged at
+// ``flat * 64 + rank`` -- a slot only this block writes -- and the block's count is one
+// plain store by its lane 0.
 @compute
 @workgroup_size(ARP_CULL_BLOCK, 1, 1)
 fn cs_cell_cull(@builtin(workgroup_id) block: vec3<u32>,
                 @builtin(local_invocation_id) lane: vec3<u32>) {
     let entry = arp_cull_rows[block.x];
+    let flat = block.x * entry.blocks + block.y;
     let cell = block.y * ARP_CULL_BLOCK + lane.x;
     var alive: u32 = 1u;
     if (cell >= entry.cells) {
@@ -209,10 +240,7 @@ fn cs_cell_cull(@builtin(workgroup_id) block: vec3<u32>,
         for (var i: u32 = 0u; i < ARP_CULL_BLOCK; i = i + 1u) {
             total = total + arp_alive[i];
         }
-        // Lane 1 of the draw arguments is the instance count, which is the list length by
-        // construction. Lanes 0, 2 and 3 (vertex count, first vertex, first instance) belong
-        // to the host and this dispatch never writes them.
-        arp_block_base = atomicAdd(&arp_cull_stream.args[1u], total);
+        arp_cull_counts[flat] = total;
     }
     workgroupBarrier();
     if (alive == 0u) {
@@ -222,5 +250,57 @@ fn cs_cell_cull(@builtin(workgroup_id) block: vec3<u32>,
     for (var i: u32 = 0u; i < lane.x; i = i + 1u) {
         rank = rank + arp_alive[i];
     }
-    arp_cull_stream.cells[arp_block_base + rank] = vec2<u32>(entry.row, cell);
+    arp_cull_scratch[flat * ARP_CULL_BLOCK + rank] = vec2<u32>(entry.row, cell);
+}
+
+// Dispatch 2: one workgroup turns the per block counts into an exclusive prefix in flat
+// order, and the total into the instance count lane the indirect draw reads. Two passes
+// over the counts, one stripe per lane, integer adds only: the result is a function of the
+// counts and of nothing the scheduler chooses.
+@compute
+@workgroup_size(ARP_CULL_BLOCK, 1, 1)
+fn cs_cell_bases(@builtin(local_invocation_id) lane: vec3<u32>) {
+    let total_blocks = arrayLength(&arp_counts);
+    let stripe = (total_blocks + ARP_CULL_BLOCK - 1u) / ARP_CULL_BLOCK;
+    let lo = lane.x * stripe;
+    let hi = min(lo + stripe, total_blocks);
+    var sum: u32 = 0u;
+    for (var i: u32 = lo; i < hi; i = i + 1u) {
+        sum = sum + arp_counts[i];
+    }
+    arp_stripe_sum[lane.x] = sum;
+    workgroupBarrier();
+    if (lane.x == 0u) {
+        var run: u32 = 0u;
+        for (var i: u32 = 0u; i < ARP_CULL_BLOCK; i = i + 1u) {
+            arp_stripe_base[i] = run;
+            run = run + arp_stripe_sum[i];
+        }
+        // Lane 1 of the draw arguments is the instance count, which is the list length by
+        // construction. Lanes 0, 2 and 3 (vertex count, first vertex, first instance) belong
+        // to the host and no dispatch writes them.
+        arp_stream.args[1u] = run;
+    }
+    workgroupBarrier();
+    var run: u32 = arp_stripe_base[lane.x];
+    for (var i: u32 = lo; i < hi; i = i + 1u) {
+        arp_bases[i] = run;
+        run = run + arp_counts[i];
+    }
+}
+
+// Dispatch 3: one thread per staged slot gathers the packed list. Lane ``k`` of a block owns
+// staged slot ``k`` by the way dispatch 1 packs, so ``lane.x < count`` is the whole alive
+// question and the write target ``base + lane.x`` is a slot only this thread writes.
+@compute
+@workgroup_size(ARP_CULL_BLOCK, 1, 1)
+fn cs_cell_compact(@builtin(workgroup_id) block: vec3<u32>,
+                   @builtin(local_invocation_id) lane: vec3<u32>) {
+    let entry = arp_rows[block.x];
+    let flat = block.x * entry.blocks + block.y;
+    let count = arp_counts[flat];
+    if (lane.x < count) {
+        arp_stream.cells[arp_bases[flat] + lane.x] =
+            arp_scratch[flat * ARP_CULL_BLOCK + lane.x];
+    }
 }

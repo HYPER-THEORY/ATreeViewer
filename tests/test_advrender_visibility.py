@@ -1388,6 +1388,7 @@ class _CullDevice(object):
         # type: () -> None
         self.pipelines = []
         self.compute_pipelines = []
+        self.bind_groups = []
         self.bound = []
         self.binds = []
         self.writes = []
@@ -1420,7 +1421,20 @@ class _CullDevice(object):
 
     def create_bind_group(self, **kwargs):
         # type: (**object) -> _CpuStub
-        return _CpuStub("bind_group")
+        """The entries ledger, because an offset is a data-flow fact a stub can hold.
+
+        This recorder used to hand back an anonymous stub and keep nothing, which is how the
+        first cut of the cell form could bind its instance list at byte 0 of a buffer whose
+        byte 0 is the ``draw_indirect`` argument block -- ``arp_cells[0]`` aliasing the args,
+        every counter saying the boxes were submitted, 1,297 texels of the reference frame
+        gone -- and no test here could see it. A bind group is the one place the whole
+        buffer-or-slice answer is written down, so it is recorded whole: the entries list is
+        on the stub as ``descriptor``, and the cell cases pin the list offset against it.
+        """
+        group = _CpuStub("bind_group")
+        group.descriptor = kwargs
+        self.bind_groups.append(group)
+        return group
 
     def create_render_pipeline(self, **kwargs):
         # type: (**object) -> _CpuStub
@@ -2162,12 +2176,23 @@ class ArpVisibilityCellTest(unittest.TestCase):
         cull_code = _code("arp_vis_cull.wgsl")
         self.assertEqual(_struct_fields(cull_code, "ArpCellRow"),
                          [("row", "u32"), ("cells", "u32"), ("first_cell", "u32"),
-                          ("spare", "u32")])
+                          ("blocks", "u32")])
         self.assertEqual(raster_module.CELL_ROW_BYTES, 4 * 4)
         self.assertEqual(raster_module.CELL_RECORD_BYTES, 2 * 4)
         self.assertEqual(raster_module.CELL_ARGS_BYTES, 4 * 4)
         self.assertIn("cells: array<vec2<u32>>", cull_code)
-        self.assertIn("args: array<atomic<u32>, 4>", cull_code)
+        # The draw arguments are plain u32 now, and the count lane is the bases dispatch's
+        # output rather than an atomic the scheduler races on: the packed list is a function
+        # of the table order alone, which is what makes the form reproducible.
+        self.assertIn("args: array<u32, 4>", cull_code)
+        self.assertNotIn("atomic", cull_code,
+                         "the cull module still holds an atomic, so its output order is not "
+                         "a function of the table")
+        # The three dispatches are all present and in one module: the corner test, the
+        # exclusive prefix that turns its per block counts into bases, and the gather.
+        for entry in ("cs_cell_cull", "cs_cell_bases", "cs_cell_compact"):
+            self.assertIn("fn %s(" % entry, cull_code,
+                          "%s is missing, so the compaction cannot be table ordered" % entry)
         # The instance list the raster reads is the same vec2 the dispatch wrote, at the same
         # binding width, and the draw template is one box of 36 vertex slots.
         self.assertIn("arp_cells: array<vec2<u32>>", _code("arp_vis_cells.wgsl"))
@@ -2292,8 +2317,11 @@ class ArpVisibilityCellTest(unittest.TestCase):
         self.assertLess(names.index("dispatch_workgroups"), names.index("end_compute_pass"), ops)
         self.assertLess(names.index("end_compute_pass"), names.index("draw_indirect"), ops)
         dispatch = [args for name, args in ops if name == "dispatch_workgroups"]
-        # Two rows, and the longest is three boxes: one workgroup per row per 64 box block.
-        self.assertEqual(dispatch, [(2, 1, 1)], ops)
+        # Three dispatches, the deterministic compaction: the corner test over one workgroup
+        # per row per 64 box block (two rows, the longest three boxes), then the single
+        # workgroup exclusive prefix over the per block counts, then the same gather grid as
+        # the cull packing the staging into the list. All inside ONE pass, before the draw.
+        self.assertEqual(dispatch, [(2, 1, 1), (1, 1, 1), (2, 1, 1)], ops)
 
     def test_the_host_touches_the_instance_count_lane_on_the_gpu_and_once(self):
         # type: () -> None
@@ -2323,8 +2351,12 @@ class ArpVisibilityCellTest(unittest.TestCase):
         self.assertEqual(writes[0][2], struct.pack("<4I", raster_module.CELL_INDICES, 0, 0, 0))
         table = [entry for entry in device.writes if entry[0] is rows]
         self.assertEqual(len(table), 1, table)
+        # (row, cells, first_cell, blocks): the fourth lane is the dispatch grid's y size, the
+        # same 1 for both rows here, so the shader's flat block slot row * blocks + block.y is
+        # one function the host and the two gather dispatches agree on.
         self.assertEqual(table[0][2], struct.pack(
-            "<8I", 0, 3, 0, 0, 1, 1, 0, 0), "the ArpCellRow table is not (row, cells, first)")
+            "<8I", 0, 3, 0, 1, 1, 1, 0, 1), "the ArpCellRow table is not (row, cells, first, "
+            "blocks)")
 
     def test_the_buffers_are_sized_for_every_box_surviving(self):
         # type: () -> None
@@ -2347,6 +2379,57 @@ class ArpVisibilityCellTest(unittest.TestCase):
         self.assertEqual(stream.usage & int(wgpu.BufferUsage.STORAGE),
                          int(wgpu.BufferUsage.STORAGE))
         self.assertFalse(rows.usage & indirect, "the row table is read, never drawn from")
+        # The two per block arrays the deterministic compaction needs, sized for the same
+        # worst case: one u32 count and one u32 base per block (two rows, one block each,
+        # four blocks here), and one staged vec2 per lane of every block.
+        blocks = stage._cell_grid[0] * stage._cell_grid[1]
+        self.assertEqual(blocks, 2, stage._cell_grid)
+        self.assertEqual(stage._cell_counts_buffer.size, 4 * blocks)
+        self.assertEqual(stage._cell_bases_buffer.size, 4 * blocks)
+        self.assertEqual(stage._cell_scratch_buffer.size,
+                         raster_module.CULL_BLOCK * raster_module.CELL_RECORD_BYTES * blocks)
+
+    def test_the_instance_list_is_bound_after_the_argument_block_not_at_byte_zero(self):
+        # type: () -> None
+        """Binding 7 of the cell raster is THE LIST, and byte 0 of the stream is the args.
+
+        Byte 0 of the stream buffer is the ``draw_indirect`` argument block the GPU owns; the
+        packed survivor list starts at ``CELL_ARGS_BYTES``. Binding the buffer whole hands the
+        shader the argument block as ``arp_cells[0]`` -- row 36 of the table, read as corner
+        records at the head of the merged stream -- while the real last survivor falls off the
+        end of what is drawn: every index the raster computes is one list slot off. That is
+        the over-cull, whole and entire: the reference frame lost 1,297 texels of its leaf
+        material range while every counter said all five staged boxes were submitted, and the
+        recorder that could not see a bind group entry asserted none of it. The cull group and
+        the scan group are pinned in the same breath, because their bindings moved too: the
+        cull dispatch now takes the per block counts and the staging, and the scan and gather
+        dispatches take both plus the bases the scan writes.
+        """
+        device = _FeatureDevice()
+        _ops, _stats, notes, stage = self._stage(device, self._ROWS)
+        self.assertEqual(notes, [], notes)
+        by_label = dict((g.descriptor["label"], g) for g in device.bind_groups)
+        cells_group = by_label["arp-visibility-g0-cells-group"].descriptor
+        entry = [e for e in cells_group["entries"] if e["binding"] == 7][0]
+        resource = entry["resource"]
+        self.assertIsInstance(resource, dict,
+                              "binding 7 bound the buffer whole: the argument block is "
+                              "aliased into arp_cells[0]")
+        self.assertIs(resource["buffer"], stage._cell_stream_buffer)
+        self.assertEqual(resource["offset"], raster_module.CELL_ARGS_BYTES, resource)
+        self.assertEqual(resource["size"],
+                         stage._cell_stream_buffer.size - raster_module.CELL_ARGS_BYTES)
+        cull_group = by_label["arp-visibility-cull-group"].descriptor
+        bound = dict((e["binding"], e["resource"]) for e in cull_group["entries"])
+        self.assertIs(bound[5], stage._cell_counts_buffer)
+        self.assertIs(bound[6], stage._cell_scratch_buffer)
+        scan_group = by_label["arp-visibility-cell-scan-group"].descriptor
+        bound = dict((e["binding"], e["resource"]) for e in scan_group["entries"])
+        self.assertIs(bound[0], stage._cell_counts_buffer)
+        self.assertIs(bound[1], stage._cell_bases_buffer)
+        self.assertIs(bound[2], stage._cell_scratch_buffer)
+        self.assertIs(bound[3], stage._cell_stream_buffer)
+        self.assertIs(bound[4], stage._cell_rows_buffer)
 
     def test_the_cell_pipeline_is_the_id_store_the_other_two_are(self):
         # type: () -> None
@@ -2383,6 +2466,16 @@ class ArpVisibilityCellTest(unittest.TestCase):
         # keywords; a descriptor built the other way is accepted by no real device.
         self.assertEqual(compute["compute"]["entry_point"], "cs_cell_cull")
         self.assertEqual(compute["label"], "arp-visibility-cull-dispatch")
+        # The other two dispatches of the deterministic compaction, in creation order: the
+        # exclusive prefix and the gather. Three, and no fourth: a stray entry point here is
+        # a pass nobody encoded or a pipeline nobody bound.
+        self.assertEqual([p.descriptor["label"] for p in device.compute_pipelines],
+                         ["arp-visibility-cull-dispatch", "arp-visibility-cull-bases",
+                          "arp-visibility-cull-compact"])
+        self.assertEqual(device.compute_pipelines[1].descriptor["compute"]["entry_point"],
+                         "cs_cell_bases")
+        self.assertEqual(device.compute_pipelines[2].descriptor["compute"]["entry_point"],
+                         "cs_cell_compact")
 
     def test_the_flag_off_leaves_the_frame_exactly_as_it_was(self):
         # type: () -> None
