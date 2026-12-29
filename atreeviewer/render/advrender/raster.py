@@ -327,7 +327,8 @@ class _RasterStage:
         self._notes: List[str] = []
         self._seen_notes: set = set()
         self._timings: Dict[str, List[float]] = {}
-        self._counters: Dict[str, int] = {"frames": 0, "draws": 0, "draws_skipped": 0}
+        self._counters: Dict[str, int] = {"frames": 0, "draws": 0, "draws_skipped": 0,
+                                          "compile_refusals": 0}
         self._shader_module: Any = None
         self._pipelines: Dict[Any, Any] = {}
         self._dead = False
@@ -493,7 +494,14 @@ class _RasterStage:
 
     def _module(self) -> Any:
         if self._shader_module is None:
-            self._shader_module = _loader().module_for(self._device, self.SHADER, self.INCLUDES)
+            try:
+                self._shader_module = _loader().module_for(self._device, self.SHADER, self.INCLUDES)
+            except Exception:
+                # The refusal costs a note (the ``_fail`` path), but a note is not
+                # an assertion: count it so a liveness test can require the number
+                # to move, the way the cull counters do.
+                self._counters["compile_refusals"] = self._counters.get("compile_refusals", 0) + 1
+                raise
         return self._shader_module
 
     # ------------------------------------------------------------------ context reads
