@@ -84,6 +84,7 @@ import wgpu
 
 from ...core.errors import single_line_ascii
 from . import params
+from .context import cache_revision_of
 
 #: Include-chain spellings this module asks the loader for (SPEC section 14).
 #: loader.py is dev1's; until it is merged a caller can inject any callable
@@ -694,6 +695,19 @@ class AoStage:
         self._notes: List[str] = []
         self._ceiling_notes: List[str] = []
         self._census: Dict[str, int] = {}
+        # The box table the DFAO pass reads, keyed on the draw set and the content
+        # revision it reports: the table is a pure function of ``draws.records``, and a
+        # frame that only moves the camera rebuilds the same 296 boxes, one numpy walk
+        # per record, every frame. Cleared by ``reset``; see :meth:`_encode_dfao`.
+        self._box_cache = None
+        # The FNV digest ``_dfao_signature`` derives from that table, keyed on the list's
+        # identity: the table is not mutated while the cache holds it, so the digest is a
+        # fact about the object, not the frame.
+        self._sig_cache = None
+        # The owner rows ``_ensure_owners`` last uploaded, keyed on the owners list's
+        # identity: an unchanged draw set yields the same rows, so re-uploading repeats
+        # identical bytes into a buffer nobody else writes.
+        self._owners_memo = None
         self._timings: Dict[str, float] = {}
         self._frames = 0
         # The reset ledger. ``_notes`` is rebuilt by ``ensure`` every frame, so the one
@@ -858,8 +872,15 @@ class AoStage:
         self._queue.write_buffer(buf, 0, data)
         return buf
 
-    def _g0_buffers(self, ctx) -> Dict[int, Any]:
-        data = self._uniform_bytes(ctx)
+    def _g0_buffers(self, ctx, data=None) -> Dict[int, Any]:
+        """The group-0 uniforms, from an already packed frame when the caller has one.
+
+        ``_encode_dfao`` packs the blocks once to validate them and then hands the
+        same bytes here: packing twice per frame was two numpy walks over blocks the
+        first walk had already converted.
+        """
+        if data is None:
+            data = self._uniform_bytes(ctx)
         return {
             0: self._uniform_buffer("camera", data[0], 384),
             1: self._uniform_buffer("params", data[1], 256),
@@ -1149,15 +1170,23 @@ class AoStage:
         if sig is None:
             # FNV-1a over every box byte: truncating to a low word would let
             # boxes that share lo.x collide and freeze the field on moves.
-            digest = 2166136261
-            for lo, hi, fill in boxes:
-                raw = np.ascontiguousarray(
-                    np.asarray(np.concatenate(
-                        (lo, hi, np.array([fill], np.float32))),
-                        np.float32)).tobytes()
-                for byte in raw:
-                    digest = ((digest ^ byte) * 16777619) & 0xFFFFFFFF
-            sig = digest
+            cached = self._sig_cache
+            if cached is not None and cached[0] is boxes:
+                # The table is the one this stage built and holds: the digest is a fact
+                # about the object, so the walk over its bytes repeats itself until the
+                # object is replaced (a content change replaces it via the box cache).
+                sig = cached[1]
+            else:
+                digest = 2166136261
+                for lo, hi, fill in boxes:
+                    raw = np.ascontiguousarray(
+                        np.asarray(np.concatenate(
+                            (lo, hi, np.array([fill], np.float32))),
+                            np.float32)).tobytes()
+                    for byte in raw:
+                        digest = ((digest ^ byte) * 16777619) & 0xFFFFFFFF
+                sig = digest
+                self._sig_cache = (boxes, sig)
         return (sig, res, round(float(rng), 6))
 
     def _ensure_field(self, ctx, boxes: List[tuple]) -> bool:
@@ -1367,8 +1396,16 @@ class AoStage:
         evicting a different tail -- is the same field and a different owner for
         every texel in it, and only the owner follows the ids the visibility
         raster is writing this frame. The buffer is four bytes a record, so the
-        shipped 592-row set costs 2368 bytes an upload.
+        shipped 592-row set costs 2368 bytes an upload -- which an unchanged draw
+        set repeats as identical bytes into a buffer nothing else writes, so the
+        rows are memoised on the list's identity and the upload is skipped while
+        the table stands. ``reset`` drops the memo with the box table it came from.
         """
+        memo = self._owners_memo
+        if memo is not None and memo[0] is owners:
+            buf = self._shared.get("owners")
+            if buf is not None and buf.size >= max(len(owners), 1) * 4:
+                return buf
         data = np.asarray(owners, dtype=np.uint32).tobytes()
         want = max(len(data), 4)
         buf = self._shared.get("owners")
@@ -1390,10 +1427,22 @@ class AoStage:
             self._shared["owners"] = buf
         if data:
             self._queue.write_buffer(buf, 0, data)
+        self._owners_memo = (owners, data)
         return buf
 
     def _encode_dfao(self, encoder, ctx, targets) -> bool:
-        boxes, census, owners = _box_records(ctx.draws)
+        # The box table is a pure function of the draw set's records: keyed on the set
+        # and the content revision, an orbit reuses it and only a content change pays
+        # the per record numpy walk again. A context that reports no content counter
+        # falls back to ``scene_revision``, which moves with the camera, so a hand-made
+        # context merely loses the reuse rather than risking a stale table.
+        key = (id(ctx.draws), cache_revision_of(ctx))
+        cache = self._box_cache
+        if cache is not None and cache[0] == key:
+            boxes, census, owners = cache[1], cache[2], cache[3]
+        else:
+            boxes, census, owners = _box_records(ctx.draws)
+            self._box_cache = (key, boxes, census, owners)
         self._census = census
         self._note_ceiling(census)
         if not boxes:
@@ -1407,12 +1456,12 @@ class AoStage:
         depth = getattr(targets, "depth_view", None)
         if vis is None or depth is None:
             raise RuntimeError("arp dfao needs visibility/depth views")
-        _, _, _hiz = self._uniform_bytes(ctx)  # validates the packed blocks
+        packed = self._uniform_bytes(ctx)  # validates the packed blocks
         res = self._field_res(ctx)
         scratch = self._uniform_buffer(
             "scratch", scratch_bytes(self._box_count(ctx, boxes), res,
                                      len(owners)), 16)
-        g0 = self._g0_buffers(ctx)
+        g0 = self._g0_buffers(ctx, packed)
         volume = self._shared.get("field_texture")
         inputs = self._build_inputs(ctx, boxes, res)
         # The build walk is ``res`` cubed sweeps of the box table -- 262,144 cells and
@@ -1640,6 +1689,12 @@ class AoStage:
         self._failed_once = set()
         self._ceiling_notes = []
         self._census = {}
+        # The box table, its digest and the owner rows are keyed on the draw set and the
+        # content revision, and reset is sent for a reason one of those moves: drop them
+        # with the rest rather than letting a stale table survive to the next frame.
+        self._box_cache = None
+        self._sig_cache = None
+        self._owners_memo = None
         self._resets += 1
         self._last_reset = single_line_ascii(reason) or "reset"
 
@@ -1656,6 +1711,9 @@ class AoStage:
         self._notes = []
         self._ceiling_notes = []
         self._census = {}
+        self._box_cache = None
+        self._sig_cache = None
+        self._owners_memo = None
 
 
 def scratch_bytes(count: int, res: int, rows: int) -> bytes:

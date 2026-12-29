@@ -1516,6 +1516,12 @@ class ArpDrawSet:
         Results are memoised while the frame context reports the same ``camera_revision`` and
         the same extent, which is what makes a per pass loop over a few hundred draws cheap.
         A context that names no revision is not memoised, because nothing says it did not move.
+
+        The ``view_proj`` matrix is derived only when the memo cannot answer: a frame that
+        orbits fills the table once at the revision change and then answers rows from the
+        dict, so deriving the matrix per row spent most of the shading pass's cpu on numbers
+        the memo hit threw away. The answer is the same either way -- the hit path never
+        read the matrix.
         """
         self._live("screen_rect")
         position = self.position_of(index)
@@ -1524,9 +1530,20 @@ class ArpDrawSet:
             # A stand-in frame object that *is* the camera is as good a reading of the intent
             # as refusing, and dev6's frame context may hand us either shape.
             camera = ctx
+        revision = getattr(ctx, "camera_revision", None)
+        if (revision is not None and self._rect_token is not None
+                and self._rect_token[0] == revision):
+            # Same revision as the table already holds: the extent is the only other thing
+            # the token names, and a dict hit needs no projection at all.
+            width, height = _viewport_size(ctx, camera)
+            if (width, height) == (self._rect_token[1], self._rect_token[2]):
+                found = self._rects.get(position)
+                if found is not None:
+                    self._count_rect(found[0], found[1])
+                    return found[0]
         width, height = _viewport_size(ctx, camera)
         matrix, camera_problem = _camera_view_proj(camera)
-        token = (getattr(ctx, "camera_revision", None), width, height)
+        token = (revision, width, height)
         memoised = token[0] is not None
         if memoised:
             if self._rect_token != token:
@@ -1606,19 +1623,82 @@ class ArpDrawSet:
             return
         outcomes = _corner_texels_batch(
             [points for _, points in usable], matrix, width, height)
-        for position, corners in zip([i for i, _ in usable], outcomes):
+        positions = [i for i, _ in usable]
+        for position, corners in zip(positions, outcomes):
             if corners is None:
                 self._rects[position] = (None, False)
             elif corners is True:
                 self._rects[position] = ((0, 0, int(width), int(height)), True)
-            else:
-                self._rects[position] = (
-                    _clamp_rect(corners[0], corners[1], corners[2], corners[3],
-                                width, height), False)
+        # The numeric rows clamp as one array instead of one ``_clamp_rect`` per row: the
+        # per row form was four numpy floor/ceil calls and eight comparisons each, 290 rows
+        # a frame, and the arithmetic is row independent. It is the same arithmetic -- the
+        # same ``floor``/``ceil`` in float64, the same ``max(0, ...)``/``min(width, ...)``
+        # clip, the same ints -- just across an ``(N, 4)`` table at once.
+        numeric = [(position, corners) for position, corners in zip(positions, outcomes)
+                   if corners is not None and corners is not True]
+        if numeric:
+            arr = np.array([corners for _, corners in numeric], np.float64)
+            left = np.floor(arr[:, 0]).astype(np.int64)
+            top = np.floor(arr[:, 1]).astype(np.int64)
+            right = np.ceil(arr[:, 2]).astype(np.int64)
+            bottom = np.ceil(arr[:, 3]).astype(np.int64)
+            np.clip(left, 0, None, out=left)
+            np.clip(top, 0, None, out=top)
+            np.clip(right, None, width, out=right)
+            np.clip(bottom, None, height, out=bottom)
+            spans_w = right - left
+            spans_h = bottom - top
+            np.clip(spans_w, 0, None, out=spans_w)
+            np.clip(spans_h, 0, None, out=spans_h)
+            for (position, _corners), l, t, w, h in zip(numeric, left.tolist(),
+                                                        top.tolist(), spans_w.tolist(),
+                                                        spans_h.tolist()):
+                self._rects[position] = ((l, t, w, h), False)
 
     def screen_rects(self, ctx: Any) -> Tuple[Optional[Tuple[int, int, int, int]], ...]:
         """Every row's scissor box, in table order: the per pass convenience."""
         return tuple(self.screen_rect(position, ctx) for position in range(len(self.records)))
+
+    def screen_rect_table(self, ctx: Any) -> Dict[int, Tuple[Optional[Tuple[int, int, int, int]], bool]]:
+        """The whole scissor memo at once, for a caller that reads every row.
+
+        A per pass loop that reads every row asked for them one at a time, and each ask
+        re-walked ``position_of``, the token check and the viewport read to fetch a dict
+        entry the table already held -- 292 asks a frame for 292 rows the fill had already
+        answered. This hands the table itself back after making sure it is filled for this
+        frame's revision and extent, so the loop's remaining per row work is one dict read.
+
+        Rows the table cannot answer -- a record with no usable world box, the analytic
+        ground plane among them -- are absent on purpose, exactly as ``_fill_rects`` leaves
+        them, so a caller falls back to :meth:`screen_rect` for those rows and receives the
+        same refusal note and the same counters it would have had. A context that names no
+        ``camera_revision`` gets an empty table: ``screen_rect`` refuses to memoise such a
+        frame, so the caller asks row by row and nothing answers from a stale camera.
+
+        The dict is the stage's live memo -- read it, do not keep it: the next token change
+        replaces the object, which is what keeps a caller from pinning last frame's boxes.
+        The ``asked`` counter counts :meth:`screen_rect` calls, so a caller that reads the
+        table directly does not move it; the fallback rows still do.
+        """
+        self._live("screen_rect_table")
+        revision = getattr(ctx, "camera_revision", None)
+        if revision is None:
+            return {}
+        camera = getattr(ctx, "camera", None)
+        if camera is None:
+            camera = ctx
+        if (self._rect_token is not None and self._rect_token[0] == revision):
+            width, height = _viewport_size(ctx, camera)
+            if (width, height) == (self._rect_token[1], self._rect_token[2]):
+                return self._rects
+        width, height = _viewport_size(ctx, camera)
+        matrix, camera_problem = _camera_view_proj(camera)
+        token = (revision, width, height)
+        if self._rect_token != token:
+            self._rects = {}
+            self._rect_token = token
+            self._fill_rects(matrix, camera_problem, width, height)
+        return self._rects
 
     # -- teardown ---------------------------------------------------------
 

@@ -616,6 +616,11 @@ class ArpVisibilityStage(_RasterStage):
         self._indexed_layout0: Any = None
         self._indexed_group0: Any = None
         self._primitive_index: Optional[bool] = None
+        # The per draw set loop plan: every record's count, variant, bases and flags read
+        # once per set instead of once per frame per record. Keyed like the ao lane's box
+        # cache -- (id(draws), cache_revision_of(ctx), indexed) -- so an orbit reuses it
+        # and a content change pays the walk again. See ``_encode``.
+        self._vis_plan: Optional[Tuple[Any, Tuple[tuple, ...]]] = None
 
     # ------------------------------------------------------------------ interface
     def ensure(self, ctx: Any) -> None:
@@ -654,6 +659,7 @@ class ArpVisibilityStage(_RasterStage):
         """
         _RasterStage._drop_set(self)
         self._indexed_group0 = None
+        self._vis_plan = None
 
     def _wants_primitive_index(self) -> bool:
         """Whether this device may read ``@builtin(primitive_index)`` at all.
@@ -1068,12 +1074,49 @@ class ArpVisibilityStage(_RasterStage):
             indexed = self._bind_merged(render_pass, draws)
             tables = self._indexed_pipelines if indexed else self._pipelines
             group = self._indexed_group0 if indexed else self._g0
+            # The loop inputs are a per draw set product: every record's count, variant,
+            # bases and flags read once per set, not once per frame per record. The key
+            # names the set and the content it reports, so an orbit reuses the plan and a
+            # content change pays the walk again; ``indexed`` is in the key because the
+            # variant table it indexes into is the indexed one only when the merge bound.
+            plan_key = (id(draws), cache_revision_of(ctx), indexed)
+            plan = (self._vis_plan[1] if self._vis_plan is not None
+                    and self._vis_plan[0] == plan_key else None)
+            if plan is None:
+                plan = tuple(
+                    (
+                        int(getattr(record, "index_count", 0) or 0),
+                        self._variant(record),
+                        int(getattr(record, "index_base", 0) or 0),
+                        int(getattr(record, "vertex_base", 0) or 0),
+                        bool(int(getattr(record, "flags", 0) or 0) & ARP_FLAG_VOXEL),
+                        bool(getattr(record, "analytic", False)),
+                    )
+                    for record in records
+                )
+                self._vis_plan = (plan_key, plan)
+            # The scratch bound is monotonic in the row index, so the largest row decides
+            # for all of them: when it fits, no row needs the per record check that used
+            # to run 292 times a frame. When it does not, the per record check stays --
+            # only reachable if dev2's record count and the table disagree.
+            rows = len(records)
+            lane_ok = bool(rows) and (
+                (rows - 1) * SCRATCH_STRIDE + SCRATCH_BYTES <= self._scratch_buffer.size)
             drawn = 0
-            for index, record in enumerate(records):
-                count = int(getattr(record, "index_count", 0) or 0)
+            skipped = self._counters.get("draws_skipped", 0)
+            pipeline_binds = self._counters.get("pipeline_binds", 0)
+            index_slots = self._counters.get("index_slots", 0)
+            primitives = self._counters.get("primitives", 0)
+            vertex_records = self._counters.get("vertex_records", 0)
+            vertex_slots = self._counters.get("vertex_slots", 0)
+            skipped0, binds0 = skipped, pipeline_binds
+            index0, prim0 = index_slots, primitives
+            vrec0, vslot0 = vertex_records, vertex_slots
+            for index, row in enumerate(plan):
+                count, variant, index_base, vertex_base, voxel_row, analytic = row
                 if count <= 0:
-                    self._counters["draws_skipped"] += 1
-                    if getattr(record, "analytic", False):
+                    skipped += 1
+                    if analytic:
                         # Not a broken row. The analytic ground plane is in the table so a
                         # visibility texel can name it, and it owns no triangles by
                         # construction, so this pass has nothing to draw for it and the
@@ -1085,17 +1128,16 @@ class ArpVisibilityStage(_RasterStage):
                     else:
                         self._note("draw %d has index_count %d" % (index, count))
                     continue
-                if index * SCRATCH_STRIDE + SCRATCH_BYTES > self._scratch_buffer.size:
-                    # Only reachable if dev2's record count and the table disagree.
-                    self._counters["draws_skipped"] += 1
+                if not lane_ok and index * SCRATCH_STRIDE + SCRATCH_BYTES > \
+                        self._scratch_buffer.size:
+                    skipped += 1
                     self._note("draw %d has no scratch lane" % index)
                     continue
-                pipeline = tables[self._variant(record)]
+                pipeline = tables[variant]
                 if pipeline is not bound_pipeline:
                     render_pass.set_pipeline(pipeline)
                     bound_pipeline = pipeline
-                    self._counters["pipeline_binds"] = \
-                        self._counters.get("pipeline_binds", 0) + 1
+                    pipeline_binds += 1
                 render_pass.set_bind_group(0, group, [index * SCRATCH_STRIDE])
                 if indexed:
                     # ``index_base`` is the offset of this range in the merged index list
@@ -1103,33 +1145,39 @@ class ArpVisibilityStage(_RasterStage):
                     # merged vertex stream, so base_vertex turns the geometry-local
                     # indices ``sources.py`` copied verbatim back into merged ones -- the
                     # rule ``shadow._draw_range`` states for these same two buffers.
-                    render_pass.draw_indexed(
-                        count, 1,
-                        int(getattr(record, "index_base", 0) or 0),
-                        int(getattr(record, "vertex_base", 0) or 0), 0)
-                    self._counters["index_slots"] = (
-                        self._counters.get("index_slots", 0) + count)
-                    self._counters["primitives"] = (
-                        self._counters.get("primitives", 0) + count // 3)
+                    render_pass.draw_indexed(count, 1, index_base, vertex_base, 0)
+                    index_slots += count
+                    primitives += count // 3
                     # The bound on what the vertex stage is asked to do. A voxel row is
                     # the CPU expanded box soup ``voxel._BOX_TRIANGLES`` stages: 8 records
                     # and 36 indices per box, so its range reaches exactly
                     # ``index_count * 8 / 36`` records whatever the order. A mesh row is
                     # counted at its index slots because nothing in ``ArpDraw`` says how
                     # far its list shares records, and a bound has to come from the ABI.
-                    voxel_row = bool(int(getattr(record, "flags", 0) or 0) & ARP_FLAG_VOXEL)
-                    self._counters["vertex_records"] = (
-                        self._counters.get("vertex_records", 0)
-                        + ((count // 36) * 8 if voxel_row else count))
+                    vertex_records += (count // 36) * 8 if voxel_row else count
                 else:
                     # Vertices, one per index slot: the draw is deliberately non indexed,
                     # so ``index_count`` is the count argument and not an index buffer
                     # range. This is the shipped form, kept for a device whose
                     # ``features`` do not carry ``primitive-index``.
                     render_pass.draw(count, 1, 0, 0)
-                    self._counters["vertex_slots"] = (
-                        self._counters.get("vertex_slots", 0) + count)
+                    vertex_slots += count
                 drawn += 1
+            # A counter that did not move this frame is not written: the arms are told
+            # apart by which keys a frame's stats carries at all, so the loop keeps the
+            # old inline rule of touching a counter only when it counted something.
+            if skipped != skipped0:
+                self._counters["draws_skipped"] = skipped
+            if pipeline_binds != binds0:
+                self._counters["pipeline_binds"] = pipeline_binds
+            if index_slots != index0:
+                self._counters["index_slots"] = index_slots
+            if primitives != prim0:
+                self._counters["primitives"] = primitives
+            if vertex_records != vrec0:
+                self._counters["vertex_records"] = vertex_records
+            if vertex_slots != vslot0:
+                self._counters["vertex_slots"] = vertex_slots
         finally:
             render_pass.end()
         self._counters["draws"] = drawn
@@ -1334,6 +1382,16 @@ class ArpShadeStage(_RasterStage):
         self._neutral_group_cached: Any = None
         self._input_key: Optional[Tuple[Any, ...]] = None
         self._g3: Any = None
+        # The per draw set shade order: draws grouped by material group so the pass
+        # binds group 2 once per material instead of once per draw. Keyed like the
+        # ao lane's box cache -- (id(draws), cache_revision_of(ctx)) -- so an orbit
+        # reuses it and a content change pays the sort again. See ``_encode``.
+        self._shade_order: Optional[Tuple[Any, Tuple[int, ...]]] = None
+
+    def _drop_set(self) -> None:
+        """The shipped drop, plus the per draw set shade order (it names the records)."""
+        _RasterStage._drop_set(self)
+        self._shade_order = None
 
     # ------------------------------------------------------------------ interface
     def ensure(self, ctx: Any) -> None:
@@ -1617,8 +1675,61 @@ class ArpShadeStage(_RasterStage):
             render_pass.set_bind_group(3, self._g3)
             drawn = 0
             unrected = 0
-            for index, record in enumerate(records):
-                rect = self._rect(draws, index, ctx, width, height)
+            # Every row's box, read from the draw set's scissor table in one call: the
+            # table is filled once per frame's revision and extent, and the rows it does
+            # not name (a record with no usable world box, the analytic ground plane) fall
+            # back to the per row door, which answers them with the same refusal note and
+            # the same counters a row by row walk produced.
+            rects = None
+            rect_table = getattr(draws, "screen_rect_table", None)
+            if rect_table is not None:
+                try:
+                    rects = rect_table(ctx)
+                except Exception as exc:
+                    rects = None
+                    self._note("screen_rect_table(%d rows) failed: %s"
+                               % (len(records), _one_line(exc)))
+            screen_rect = getattr(draws, "screen_rect", None)
+            g0 = self._g0
+            # Draws are recorded grouped by material group. The pass writes each texel
+            # only from the draw whose visibility id that texel carries, so the sets the
+            # draws shade are disjoint and the order they are recorded in cannot move a
+            # texel; what the order does change is how often group 2 must be named --
+            # the shipped asset interleaves its two material rows per leaf card, which
+            # had the loop re-binding the same two groups 292 times a frame. The order
+            # is a per draw set product, keyed like the ao lane's caches, and a stable
+            # sort keeps every group's rows in table order (so the counters and the
+            # per draw notes this loop emits keep their record order within a group).
+            order_key = (id(draws), cache_revision_of(ctx))
+            order = (self._shade_order[1] if self._shade_order is not None
+                     and self._shade_order[0] == order_key else None)
+            if order is None:
+                order = tuple(sorted(range(len(records)),
+                                     key=lambda i: id(getattr(records[i],
+                                                              "material_group", None))))
+                self._shade_order = (order_key, order)
+            bound_group = None
+            for index in order:
+                record = records[index]
+                if rects is not None:
+                    entry = rects.get(index)
+                    if entry is None:
+                        # The table does not name this row: ask the per row door so the
+                        # refusal is noted and counted exactly as a row by row walk had it.
+                        rect = self._rect(draws, index, ctx, width, height, screen_rect)
+                    else:
+                        rect = entry[0]
+                        if rect is not None and (rect[2] <= 0 or rect[3] <= 0):
+                            # The fill clamps every box into the viewport already, so a
+                            # zero area box here is exactly what the per row door would
+                            # have refused; keep its counter, then refuse it the same way.
+                            self._count_rect(rect, entry[1])
+                            rect = None
+                        elif entry[1]:
+                            # A viewport straddler keeps its expanded counter.
+                            self._count_rect(rect, entry[1])
+                else:
+                    rect = self._rect(draws, index, ctx, width, height, screen_rect)
                 if rect is None:
                     unrected += 1
                     continue
@@ -1628,8 +1739,16 @@ class ArpShadeStage(_RasterStage):
                     self._note("draw %d carries no material_group (SPEC 6.5)" % index)
                     continue
                 render_pass.set_scissor_rect(*rect)
-                render_pass.set_bind_group(0, self._g0, [index * SCRATCH_STRIDE])
-                render_pass.set_bind_group(2, group)
+                render_pass.set_bind_group(0, g0, [index * SCRATCH_STRIDE])
+                if group is not bound_group:
+                    # A row that follows a row of the same material binds the same group
+                    # object again; re-recording that call changes no texel and only spends
+                    # a driver round trip, so it is elided -- the same bound-material elision
+                    # the shipped renderer's loop makes. The first row always binds because
+                    # ``bound_group`` starts empty, and the ground call below rebinds
+                    # unconditionally exactly as it always did.
+                    render_pass.set_bind_group(2, group)
+                    bound_group = group
                 render_pass.draw(3, 1, 0, 0)
                 drawn += 1
             if unrected:
@@ -1663,14 +1782,18 @@ class ArpShadeStage(_RasterStage):
         return bool(state.get("enable", False)) and bool(state.get("ground.enable", False))
 
     def _rect(self, draws: Any, index: int, ctx: Any, width: int,
-              height: int) -> Optional[Tuple[int, int, int, int]]:
+              height: int,
+              screen_rect: Any = None) -> Optional[Tuple[int, int, int, int]]:
         """``ArpDrawSet.screen_rect`` clamped into the viewport, or ``None``.
 
         A draw whose projected box is degenerate or behind the camera shades nothing.
         SPEC 6.5 asks for that to be counted rather than silent, so ``None`` leaves the
-        draw out and ``_encode``'s counter says how many went that way.
+        draw out and ``_encode``'s counter says how many went that way. ``screen_rect``
+        may be handed in pre-read: the per record loop asks for it several hundred times
+        a frame, and the ``getattr`` is the same answer every time.
         """
-        screen_rect = getattr(draws, "screen_rect", None)
+        if screen_rect is None:
+            screen_rect = getattr(draws, "screen_rect", None)
         if screen_rect is None:
             self._note("ArpDrawSet has no screen_rect(index, ctx) (SPEC 6.5)")
             return None
@@ -1681,7 +1804,10 @@ class ArpShadeStage(_RasterStage):
             return None
         if rect is None:
             return None
-        x, y, w, h = (int(value) for value in rect)
+        x = int(rect[0])
+        y = int(rect[1])
+        w = int(rect[2])
+        h = int(rect[3])
         x = max(0, min(x, width))
         y = max(0, min(y, height))
         w = max(0, min(w, width - x))
