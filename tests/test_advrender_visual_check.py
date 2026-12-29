@@ -1065,6 +1065,11 @@ class RefusalTest(unittest.TestCase):
         self.assertNotIn("\\", TOOL.fwd("C:\\temp\\a.png"))
         self.assertTrue(os.path.isabs(TOOL.absolute("cache/x.json")),
                         TOOL.absolute("cache/x.json"))
+        self.assertNotIn("\\", TOOL.absolute(os.path.join("cache", "x.json")),
+                         "a Windows path written into JSON arrives double escaped, and every lane of "
+                         "the manifest goes through this one function")
+        self.assertEqual(TOOL.fwd(TOOL.absolute("cache/x.json")), TOOL.absolute("cache/x.json"),
+                         "the normalisation has to be a fixed point, or two lanes disagree")
 
     def test_sha256_file_digests_a_real_file(self) -> None:
         digest = TOOL.sha256_file(os.path.join(HERE, "test_advrender_visual_check.py"))

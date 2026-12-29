@@ -942,7 +942,12 @@ def fwd(path: Any) -> str:
 
 
 def absolute(path: Any) -> str:
-    return os.path.abspath(str(path))
+    """An absolute path in the one shape a manifest may hold.
+
+    Forward slashes because the manifest exists so a reader can point a tool at an image without
+    editing the string, and a Windows path written into JSON arrives double escaped.
+    """
+    return fwd(os.path.abspath(str(path)))
 
 
 def sha256_file(path: str) -> str:
