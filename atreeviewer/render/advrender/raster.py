@@ -827,6 +827,32 @@ class ArpVisibilityStage(_RasterStage):
             return wgpu.CullMode.back
         return wgpu.CullMode.none if two_sided else wgpu.CullMode.back
 
+    @staticmethod
+    def _off_screen(draws: Any, index: int, ctx: Any) -> bool:
+        """Whether one row's projected box covers no texel, as dev2's rect table answers it.
+
+        ``ArpDrawSet.screen_rect(index, ctx)`` is the same call the shading pass scissors with
+        (``ArpShadeStage._rect``), on the same eight world corners of the same record, through
+        the same ``arp_texel`` arithmetic, and it is memoised for the frame. Three answers: a
+        rect with area, a rect with none, and ``None`` for the cases it cannot name -- a draw
+        with no usable world box, a box wholly behind the eye, a box straddling the eye plane,
+        an unreadable camera, no viewport size. Only the middle one is a cull here: ``None`` is
+        no opinion, and a visibility pass that acts on no opinion can drop a node the picture
+        needed. The rect is built with ``floor`` on the left and top and ``ceil`` on the right
+        and bottom, so an answer of zero width or zero height cannot be a row that covers a
+        texel and does not say so.
+        """
+        screen_rect = getattr(draws, "screen_rect", None)
+        if screen_rect is None:
+            return False
+        try:
+            rect = screen_rect(index, ctx)
+        except Exception:
+            return False
+        if rect is None:
+            return False
+        return int(rect[2]) <= 0 or int(rect[3]) <= 0
+
     @classmethod
     def _variant(cls, record: Any) -> Tuple[Any, Any]:
         """``_ensure``'s cache key for one draw record.
@@ -1033,6 +1059,11 @@ class ArpVisibilityStage(_RasterStage):
         # The pass is opened even with an empty draw set: its load ops are what clear the
         # id buffer and the depth plane, and arp_ground.wgsl reads that clear as "sky".
         render_pass = encoder.begin_render_pass(
+            # The name the timing tool prints for this lane. An unlabelled pass is numbered by
+            # submission order, so this one reported as ``pass_0`` -- a slot index that moves
+            # whenever a stage above it starts or stops opening a pass. Same shape as the
+            # ``arp_ao_*`` / ``arp_post_*`` labels the other advrender modules set.
+            label="arp_vis_visibility",
             color_attachments=[{
                 "view": self._view(targets, "visibility_view"),
                 "resolve_target": None,
@@ -1089,6 +1120,18 @@ class ArpVisibilityStage(_RasterStage):
                     # Only reachable if dev2's record count and the table disagree.
                     self._counters["draws_skipped"] += 1
                     self._note("draw %d has no scratch lane" % index)
+                    continue
+                if self._off_screen(draws, index, ctx):
+                    # The row's own projected box covers no texel of this frame, so it cannot
+                    # write an id: the shading pass already refuses to shade it (its scissor is
+                    # this same rect, and a degenerate one is what it skips on). Drawing it is
+                    # work that provably reaches no pixel, and at 292 rows of a box soup it is
+                    # the difference between the pass fitting a frame budget and not. Frustum
+                    # culling is the one cull the owner authorised outright for this pass, and
+                    # the one that cannot change the picture: the answer comes from the draw's
+                    # world box, not from a history, a threshold or a proxy.
+                    self._counters["draws_culled"] = \
+                        self._counters.get("draws_culled", 0) + 1
                     continue
                 pipeline = tables[self._variant(record)]
                 if pipeline is not bound_pipeline:
@@ -1248,6 +1291,10 @@ class ArpGroundStage(_RasterStage):
         # Load, not clear: the visibility pass wrote both attachments this pass reads, and
         # the floor only takes over the texels it wins.
         render_pass = encoder.begin_render_pass(
+            # Named for the same reason as the visibility pass above: the timing tool numbers
+            # an unlabelled pass by its submission order, and this one only exists while
+            # ``ground.enable`` is on, so it would shift every lane below it when it appears.
+            label="arp_vis_ground",
             color_attachments=[{
                 "view": self._view(targets, "visibility_view"),
                 "resolve_target": None,
@@ -1598,6 +1645,7 @@ class ArpShadeStage(_RasterStage):
         records = self._records(draws)
         count = max(len(records), 1)
         render_pass = encoder.begin_render_pass(
+            label="arp_vis_shade",
             color_attachments=[{
                 "view": self._view(targets, "hdr_view"),
                 "resolve_target": None,
