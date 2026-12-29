@@ -406,7 +406,8 @@ class ArpRefusalTest(_ArpCase):
         self.assert_refused("arp ground.color 0.4,0.5",
                             "arp ground.color wants three numbers, got '0.4,0.5'", snapshot)
         self.assert_refused("arp tone.operator nowhere",
-                            "arp tone.operator wants one of: aces, filmic, reinhard", snapshot)
+                            "arp tone.operator wants one of: aces, filmic, none, reinhard",
+                            snapshot)
 
     def test_a_number_outside_the_declared_interval_is_refused_rather_than_clamped(self):
         snapshot = self.session.arp_state()

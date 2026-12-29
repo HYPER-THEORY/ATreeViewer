@@ -255,7 +255,7 @@ F32_LANES = {
     "smaa.threshold": 60,
     "tone.exposure": 61, "tone.white": 62, "tone.contrast": 63,
 }
-TONE_CODE = {"reinhard": 0, "aces": 1, "filmic": 2}
+TONE_CODE = {"reinhard": 0, "aces": 1, "filmic": 2, "none": 3}
 
 
 def pack_params(state):
@@ -593,6 +593,16 @@ class TestHarnessLightRig(unittest.TestCase):
                          "so a colour or direction lane is unreachable from base_state")
         self.assertEqual(floats, F32_LANES,
                          "the harness f32 table drifted from ARPPARAMS_FLOAT_LANES")
+        # The tone codes are the fourth hand mirror here, and the one that actually drifted:
+        # ``tone.operator`` gained ``none`` (code 3) and this table went on packing a
+        # KeyError, so the arm was unreachable from base_state while the shipped packer
+        # accepted it. Lane maps and code maps drift the same way.
+        self.assertEqual(dict(params_mod.TONE_OPERATOR_CODE), TONE_CODE,
+                         "the harness tone table drifted from TONE_OPERATOR_CODE, so a "
+                         "shipped tone operator cannot be selected from this harness")
+        self.assertEqual(set(params_mod.spec("tone.operator").choices), set(TONE_CODE),
+                         "the tone choices in params.py and the harness codes are not the "
+                         "same set")
         # One lane, one owner: a collision silently overwrites whichever loop is last.
         claimed = (list(flags.values()) + [l + c for l in vecs.values() for c in range(4)]
                    + list(floats.values()))
@@ -3364,19 +3374,22 @@ class TestAoGpu(AoGpuCase):
 
     def test_history_converges_monotonically(self):
         # Drive continuous frames (the controller contract). The blend weight is
-        # min(taa.history, 1 - 1/frames), so the share of a fresh sample settles
-        # at 1 - taa.history: the plateau is that share of one raw jitter step,
-        # never zero. Measured for this env (128x64, taa.history 0.85, frames
-        # 1..12, cache/dbg_conv4.py): the accumulated byte sequence is
-        # [0.0241, 0.0385, 0.0249, 0.0208, 0.0120, 0.0116, 0.0194, 0.0125,
-        # 0.0118, 0.0126, 0.0134] and the same frames with weight 0 average
-        # 0.0957. The golden-ratio jitter steps alternate 0.227 / 0.332 / 0.423
-        # texels, so a single frame's difference swings by a factor 1.86 at every
-        # stage of the accumulation -- the decay is compared window to window and
-        # the plateau against the floor the weight schedule predicts. The old
-        # bounds (last < 0.35 * first, max growth < 0.25 * first) needed 0.0084
-        # and 0.0060 where the schedule floor sits at 0.0144, so no stage that
-        # honours taa.history can reach them.
+        # min(taa.history, 1 - 1/frames), and past a full window cs_taa stops taking in a
+        # fresh sample for any texel whose reprojection lands back on its own slot, so a
+        # still view settles at ZERO rather than at the share of one raw jitter step the
+        # schedule alone predicts. Measured for this env (128x64, taa.history 0.85, frames
+        # 1..12): the accumulated byte sequence is [0.0535, 0.0316, 0.0316, 0.0227, 0.0141,
+        # 0.0114, 0.0, 0.0, 0.0, 0.0, 0.0] and the same frames with weight 0 average 0.1054,
+        # which is the raw jitter step the schedule floor is made from.
+        #
+        # What used to sit here was a two-sided band on the plateau -- tail < 2.0 * floor and
+        # tail > 0.5 * floor -- and the second half was not a claim about AO at all. It was
+        # the only guard in the case against a history that had gone still because it was
+        # dead instead of because it was converged, and once a still view is *supposed* to be
+        # byte-identical, a lower bound above zero forbids the shipped behaviour. So the
+        # discrimination moves from "the plateau is nonzero" to "the plateau arrives when the
+        # window says and not before": still exactly two things to get wrong, and now each
+        # assertion can actually fail in both directions.
         env = self.env
         state = base_state(**{"dfao.enable": False})
 
@@ -3406,7 +3419,24 @@ class TestAoGpu(AoGpuCase):
         self.assertLess(tail, 0.60 * head, "the sequence must trend down")
         self.assertLess(max(diffs[3:]), head, "late frames must not re-accentuate")
         self.assertLess(tail, 2.0 * floor, "plateau must sit at the schedule floor")
-        self.assertGreater(tail, 0.5 * floor, "history must still track the frame")
+        # The freeze is not a plateau at some height, it is byte silence, and it is the
+        # window that decides where the silence starts. ``diffs[m]`` is what frame ``m + 2``
+        # changed, and ``post_mod.convergence_window`` is the one host spelling of the window
+        # ``encode`` counts down against, so the two have to agree frame for frame.
+        window = post_mod.convergence_window(float(state["taa.history"]))
+        self.assertGreater(len(diffs), window - 1, "the drive must outrun the window")
+        self.assertEqual(0.0, tail,
+                         "a still view past its window is not byte-still: %s" % diffs)
+        frozen = next((m for m, delta in enumerate(diffs) if delta == 0.0), len(diffs))
+        self.assertLess(frozen, len(diffs),
+                        "the still view never froze at all: %s" % diffs)
+        self.assertEqual(window, frozen + 2,
+                         "the still view went byte-still on frame %d but the window is %d "
+                         "samples, so the freeze is not the frame that empties the countdown: %s"
+                         % (frozen + 2, window, diffs))
+        self.assertTrue(all(delta > 0.0 for delta in diffs[:frozen]),
+                        "a still view froze before its window filled, which is a history that "
+                        "stopped accumulating rather than one that finished: %s" % diffs)
         # The AO lanes march per pixel: with the sub-pixel jitter removed the
         # accumulated picture is byte-frozen, so every term that reaches it
         # converges through the history.
@@ -3446,10 +3476,16 @@ class TestAoGpu(AoGpuCase):
     def test_tone_operators_distinct_and_in_range(self):
         # Each operator changes the picture; outputs stay in [0, 255] (bytes
         # by construction) and nothing lands on the default-clear 0 for a
-        # lit scene.
+        # lit scene. The arm list comes off TONE_OPERATOR_CODE rather than a
+        # literal triple, because the literal one silently stopped covering the
+        # table the day ``none`` was added. Every pair has to differ here, and the
+        # reason they all do is ``tone.white`` 2.0: at 1.0 the extended reinhard term
+        # x(1 + x/W^2)/(1 + x) cancels to the identity and ``none`` is the same picture
+        # as ``reinhard`` by construction, which is pinned as an agreement in
+        # test_advrender_acceptance rather than asked for as a difference anywhere.
         env = self.env
         images = {}
-        for op in ("reinhard", "aces", "filmic"):
+        for op in sorted(params_mod.TONE_OPERATOR_CODE):
             post = self.new_post()
             state = base_state(**{"gtao.enable": False, "dfao.enable": False,
                                   "contact.enable": False,
@@ -3459,10 +3495,12 @@ class TestAoGpu(AoGpuCase):
             images[op] = read_color(env).copy()
             post.dispose()
             self._stages.remove(post)
-        self.assertNotEqual(images["aces"].tobytes(), images["reinhard"].tobytes())
-        self.assertNotEqual(images["aces"].tobytes(), images["filmic"].tobytes())
-        self.assertNotEqual(images["filmic"].tobytes(),
-                            images["reinhard"].tobytes())
+        ops = sorted(images)
+        for i in range(len(ops)):
+            for j in range(i + 1, len(ops)):
+                self.assertNotEqual(images[ops[i]].tobytes(), images[ops[j]].tobytes(),
+                                    "%s and %s drew the same frame at white 2.0"
+                                    % (ops[i], ops[j]))
         for op, img in images.items():
             self.assertTrue(img.min() >= 0 and img.max() <= 255, op)
 
