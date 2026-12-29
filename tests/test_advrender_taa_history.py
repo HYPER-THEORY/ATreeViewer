@@ -278,7 +278,18 @@ class TestTaaReprojectionHost(unittest.TestCase):
         shader = _body(_text(POST_SHADER), "fn cs_taa")
         self.assertEqual(1, len(re.findall(r"cam\.prev_view_proj", shader)),
                          "cs_taa's reprojection lane moved or doubled")
-        self.assertIn("arp_world_from_depth(cam, coord, window)", shader)
+        # The ray and the depth it unprojects have to come off the same texel. The
+        # reprojection starts from the SAMPLE the thread gathered, and that is the sheared
+        # position round(coord + jitter), not the canonical one: the depth buffer belongs to
+        # the jittered raster, so reading coord's depth and calling it coord's world point
+        # asks a canonical screen position about a scene point the shear moved. Since the
+        # still-frame fix the pass takes the trip only on a moving frame, where the shear is
+        # the smaller term against the motion, and it takes both reads from src.
+        self.assertIn("let window = textureLoad(arp_post_depth, src, 0);", shader,
+                      "the depth window left the texel the current sample was gathered at")
+        self.assertIn("arp_world_from_depth(cam, src, window)", shader,
+                      "the reprojection unprojects a texel other than the one its own depth "
+                      "window came from")
 
 
 class TestTaaHistoryFrame(unittest.TestCase):
@@ -414,9 +425,18 @@ class TestTaaHistoryFrame(unittest.TestCase):
         """The inert-switch fingerprint that says whether history is being read at all.
 
         ``taa.history`` 0.0 makes the blend a straight copy of the current frame, so the two
-        arms can only agree if nothing is blending. Measured on this rig after the fix: 9.0%
-        of texels and 1.09 luma mean apart. Measured on the shipped renderer with the broken
-        lane: 0.21% and 0.06 luma, which is the same picture twice.
+        arms can only agree if nothing is blending. Measured on this rig: 2.13% of texels
+        differ by more than two codes and the frame sits 0.168 luma apart. Measured on the
+        shipped renderer with the broken lane: 0.21% and 0.06 luma, which is the same picture
+        twice -- so the fraction witness is the one with tenfold room, and the luma bar is
+        set at what separates these two readings rather than at a remembered level.
+
+        The luma figure this case used to remember was 1.09. It came down with the rest of
+        the temporal floor: while ``fs_tone_bg`` gated the background on the sheared depth,
+        the un-averaged arm and the averaged one both carried a per-frame ramp flicker that
+        the blend could not remove, because it entered after the accumulation, and that
+        flicker is most of what the two arms used to differ by. The 0.02 fraction bar moved
+        the other way for the same reason and now passes where it used to fail.
         """
         off = self.arm("history0", **{"taa.history": 0.0})["pixels"]
         high = self.arm("history098", **{"taa.history": 0.98})["pixels"]
@@ -425,9 +445,11 @@ class TestTaaHistoryFrame(unittest.TestCase):
         self.assertGreater(changed, 0.02,
                            "taa.history 0.0 and 0.98 agree at %.4f of texels, so neither "
                            "blend is mixing anything but the current image" % changed)
-        self.assertGreater(float(d.mean()), 0.3,
-                           "the two weights differ at %.4f luma mean, which is a rounding "
-                           "difference, not a blend" % float(d.mean()))
+        self.assertGreater(float(d.mean()), 0.10,
+                           "the two weights differ at %.4f luma mean, which is the level the "
+                           "inert lane measured (0.06) rather than a blend; the fraction "
+                           "witness above reads %.4f of the texels" % (float(d.mean()),
+                                                                       changed))
 
     def test_the_history_blends_when_the_guard_box_is_wide(self):
         """The accumulator on its own: shipped shear, 0.98 weight, ``taa.clamp`` 1.0.
@@ -553,29 +575,37 @@ class TestTaaHistoryFrame(unittest.TestCase):
         lives next door. What is left here is the shipped configuration's own level, held
         in a band, with the guard in the measurement where it actually is.
 
-        Measured: 0.037122 of the texels move per frame at ``taa.history`` 0.98 against
-        0.046711 at 0.0, ratio 0.7947, so the shipped blend quiets a fifth of the frame and
-        no more, because the shipped 0.35 box rejects the share of reprojections that a
-        one texel shear puts outside it. The name says the cap is the guard box so that a
-        passing 0.795 is not read as evidence the temporal pass is weak; it is evidence the
-        guard is doing what it is configured to do. Opening that box or narrowing
-        ``taa.jitter`` would change the shipped picture, which is not this test's call.
+        Measured: 0.005621 of the texels move per frame at ``taa.history`` 0.98 against
+        0.032940 at 0.0, ratio 0.1706. The shipped blend takes five sixths of the frame's
+        motion out, and the shipped 0.35 box is what keeps it from taking more: the same arm
+        with the box opened to the plain 3x3 neighbourhood reads 0.0180. The name says the
+        cap is the guard box so that a passing 0.17 is not read as a strong blend.
+
+        The level this pin remembered -- 0.7947 -- moved because the picture moved, not
+        because the blend got stronger. ``fs_tone_bg`` used to gate the background on the
+        sheared depth, and that gate flipped a silhouette texel between the whole ramp and
+        none of it on every step of the jitter sequence. It reached BOTH arms of every ratio
+        in this file, and no blend weight could quiet it, because it entered the frame
+        downstream of the accumulation: with a history pinned byte for byte the shipped
+        frame still moved 0.39 to 0.71 LSB per pair. Gating on the accumulated coverage
+        removed that term, the raw arm fell from 0.0467 to 0.0329 and the blended arm from
+        0.0371 to 0.0056. What is left is the schedule and the guard, which is what the
+        ladder case next door measures, and it is still monotone across the three widths.
 
         The second arm is the shipped configuration with nothing overridden at all: the
-        ``plain`` arm, which is ``taa.history`` 0.85 and the shipped box, measures 0.041811
-        for ratio 0.8951 against the same raw arm. It is here because a pin on the defaults
-        is the only place in this file that can see a default weight stop quieting the
-        frame -- every other case passes its weight explicitly. The room there is thin by
-        construction: the ceiling sits 0.05 of ratio under the inert value 1.0 and the
-        measurement 0.055 under the ceiling, because a default weight of 0.85 keeps 15
-        percent of every fresh sample however full the history is.
+        ``plain`` arm, which is ``taa.history`` 0.85 and the shipped box, measures 0.005621
+        for ratio 0.1706 against the same raw arm -- the same number as the explicit 0.98
+        arm. It has to be: on a frame the host proved still, ``blend_weight`` schedules
+        ``max(1 / frames, (1 - history) ** 2)``, 0.85 licenses 0.0225 and 0.98 licenses
+        0.0004, and ``_accum`` runs 32 to 45 across the measured window, where 1/frames is
+        the larger term until frame 45. The two weights separate only past that, so the
+        case cannot see the default weight through this measure -- what it can see, and is
+        here for, is a default that stopped quieting the frame at all.
 
         Both sides of both bands detect something. Up, an inert blend (weight forced to
-        zero, weight forced to ``1 / frames``, a lane that reprojects nowhere) lands at
-        1.0, and a box-rejected history averaged back in lands past it. Down, the arm has
-        quieted below the floor of its band, which cannot happen without the shipped
-        ``taa.clamp`` or ``taa.jitter`` moving -- so a picture change under this pin
-        surfaces here rather than as a green that nobody questions.
+        zero, weight forced to ``1 / frames``, a lane that reprojects nowhere) lands at 1.0.
+        Down, an arm that reaches the wide box's 0.018 has a guard that rejects nothing, and
+        the shipped arm would have to quiet by another tenfold to get there.
         """
         raw = self.pair_changes(self.arm("history0", **{"taa.history": 0.0}))[2:]
         raw_mean = float(np.mean(raw))
@@ -589,26 +619,27 @@ class TestTaaHistoryFrame(unittest.TestCase):
 
         shipped_mean, shipped = ratio("history098", **{"taa.history": 0.98})
         plain_mean, plain = ratio("plain")
-        self.assertLess(shipped, 0.88,
+        self.assertLess(shipped, 0.40,
                         "at shipped defaults a 0.98 history weight leaves %.4f of the texels "
-                        "moving per frame against %.4f at a weight of 0.0 (ratio %.4f), so the "
-                        "shipped arm moves as much as a frame with no history at all"
+                        "moving per frame against %.4f at a weight of 0.0 (ratio %.4f), which "
+                        "is the level of a frame that keeps no history"
                         % (shipped_mean, raw_mean, shipped))
-        self.assertGreater(shipped, 0.70,
-                        "the shipped arm quieted to ratio %.4f, under the 0.70 floor of the "
-                        "band this case pins at the measured 0.7947 (%.4f of texels per frame "
-                        "against %.4f): the shipped taa.clamp or taa.jitter moved, so re-read "
-                        "this against the wide box case before believing the blend improved"
+        self.assertGreater(shipped, 0.05,
+                        "the shipped arm quieted to ratio %.4f, under the 0.05 floor of the "
+                        "band this case pins at the measured 0.1706 (%.4f of texels per frame "
+                        "against %.4f): only a guard box that stops rejecting reprojections "
+                        "gets the shipped arm near the wide box's 0.0180, so re-read this "
+                        "against the ladder case before believing the blend improved"
                         % (shipped, shipped_mean, raw_mean))
-        self.assertLess(plain, 0.95,
+        self.assertLess(plain, 0.40,
                         "with no override at all the shipped frame moves %.4f of its texels "
                         "per frame against a weight of 0.0 at %.4f (ratio %.4f), which is what "
                         "a frame that keeps no history moves"
                         % (plain_mean, raw_mean, plain))
-        self.assertGreater(plain, 0.80,
+        self.assertGreater(plain, 0.05,
                         "the shipped default quieted to ratio %.4f (%.4f of texels per frame), "
-                        "under the 0.80 floor of the band this case pins at the measured "
-                        "0.8951, so taa.history's shipped value moved and the picture changed "
+                        "under the 0.05 floor of the band this case pins at the measured "
+                        "0.1706, so taa.clamp, taa.jitter or the still-frame licence moved "
                         "underneath the pin" % (plain, plain_mean))
 
 

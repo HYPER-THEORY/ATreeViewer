@@ -9,7 +9,8 @@
 //   cs_composite      fixed rule min(gtao, dfao) * contact, applied to the
 //                     ambient share of the linear HDR image per SPEC section 5.4
 //                     plus the reach rule below; writes the internal "resolved"
-//                     target
+//                     target, and its cs_composite_sky variant additionally leaves
+//                     an empty texel's alpha at 0 for the two consumers of that lane
 //   cs_taa            reproject with prev_view_proj + depth (there is no motion
 //                     vector buffer anywhere in ARP), neighbourhood-clamp the
 //                     history sample, blend, write the ping-pong history slot
@@ -20,7 +21,7 @@
 //                     single-sample colour target; applies the SMAA weights when
 //                     the ctl block says the SMAA path ran
 //   fs_tone_bg        fs_tone with the shipped background ramp (contract 4.3) put
-//                     under the texels the depth buffer reports as empty, for a
+//                     under the texels the accumulation reports as empty, for a
 //                     frame whose clear is opaque and therefore shows no gradient
 //
 // The composite rule is exactly SPEC section 5.4 and is NOT a parameter:
@@ -95,12 +96,12 @@ struct ArpPostCtl {
 //   fs_smaa_weights b0 = resolved, b1 = smaa_edge
 //   fs_tone         b2 = smaa_weights, b3 = the linear input (history write
 //                   slot when TAA ran, resolved otherwise)
-//   fs_tone_bg      b2, b3 as fs_tone, plus b4 = the ARP depth for the sky test
+//   fs_tone_bg      b2, b3 as fs_tone; the background gate is the accumulated
+//                   coverage in b3's alpha, so this entry reads no depth
 @group(1) @binding(0) var arp_post_color_in: texture_2d<f32>;     // resolved
 @group(1) @binding(1) var arp_post_edge_in: texture_2d<f32>;      // smaa_edge
 @group(1) @binding(2) var arp_post_weight_in: texture_2d<f32>;    // smaa_weights
 @group(1) @binding(3) var arp_post_tone_in: texture_2d<f32>;      // linear input
-@group(1) @binding(4) var arp_post_bg_depth: texture_depth_2d;    // sky mask source
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -280,14 +281,24 @@ fn cs_composite(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(arp_post_resolved, coord, arp_post_shaded(coord));
 }
 
-// Same rule with the empty texels handed back to the attachment's clear value. This is the
-// ARP answer to ``renderer.set_background_enabled(False)``, whose shipped mechanism is a
-// fragment that never runs: the gradient pass is absent and the discarded fragments keep a
-// transparent clear, which is how the canvas shows the widget behind it and how the alpha
-// clip test counts clipped pixels. Here the tone pass is the only writer of the target, so
-// without this variant every texel is tone mapped and the switch cannot be seen at all.
-// Writing the clear's own colour (transparent black) rather than discarding keeps the rule
-// in one place: the tone pass maps rgb 0 to black and takes alpha from this lane.
+// Same rule with the empty texels' coverage lane forced to zero. This is the ARP answer to
+// ``renderer.set_background_enabled(False)``, whose shipped mechanism is a fragment that never
+// runs: the gradient pass is absent and the discarded fragments keep a transparent clear, which
+// is how the canvas shows the widget behind it and how the alpha clip test counts clipped
+// pixels. Here the tone pass is the only writer of the target, so without this variant every
+// texel is tone mapped and the switch cannot be seen at all.
+//
+// What the variant changes is the lane and nothing else: the colour stays what the composite
+// rule produced, which for an empty texel is the HDR attachment's own clear multiplied by that
+// texel's ambient reach. Overwriting it with a literal would make the pass disagree with the
+// rule the CPU twin of the composite asserts texel by texel, and the disagreement is invisible
+// only on a chain that always clears to black.
+//
+// The same lane is also the coverage the whole post chain averages, which is why advrender/
+// post.py picks this variant whenever a depth view exists and not only for a transparent
+// clear: cs_taa weights its four taps by it, and fs_tone_bg mixes the gradient by the average
+// it accumulates into. A frame with an opaque clear and an alpha of 1 at its empty texels
+// would have no background to draw, however correct its gradient formula is.
 @compute @workgroup_size(8, 8, 1)
 fn cs_composite_sky(@builtin(global_invocation_id) gid: vec3<u32>) {
     let size = vec2u(u32(arp_post_cam.screen.x), u32(arp_post_cam.screen.y));
@@ -295,11 +306,12 @@ fn cs_composite_sky(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let coord = vec2i(i32(gid.x), i32(gid.y));
+    let shaded = arp_post_shaded(coord);
     if (arp_post_is_sky(textureLoad(arp_post_depth, coord, 0))) {
-        textureStore(arp_post_resolved, coord, vec4<f32>(0.0, 0.0, 0.0, 0.0));
+        textureStore(arp_post_resolved, coord, vec4<f32>(shaded.rgb, 0.0));
         return;
     }
-    textureStore(arp_post_resolved, coord, arp_post_shaded(coord));
+    textureStore(arp_post_resolved, coord, shaded);
 }
 
 // One tap of cs_taa's canonical resample: the bilinear weight times the tap's own
@@ -397,6 +409,12 @@ fn arp_post_clamp_history(back: vec4<f32>, cur: vec4<f32>, bmin: vec3<f32>,
 // parameters there are no moving edges, and the ceiling is dropped for the estimator
 // the jitter sequence exists to feed: a fresh share of 1/frames, the plain mean of
 // the samples so far, which is what finally makes a still image stop moving.
+//
+// The alpha lane of the slot is the same average applied to coverage, and it is a
+// contract rather than a side effect: advrender/post.py hands the tone pass this slot,
+// and fs_tone_bg reads the background strength out of it. A texel of a still frame
+// therefore states the fraction of itself the samples so far found empty, which is the
+// one quantity the sheared depth cannot state about the canonical grid.
 // ---------------------------------------------------------------------------
 @compute @workgroup_size(8, 8, 1)
 fn cs_taa(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -550,7 +568,17 @@ fn cs_taa(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     let mixed = mix(cur, hist, clamp(arp_post_ctl.blend, 0.0, 1.0));
-    textureStore(arp_post_history_out, coord, vec4<f32>(mixed.rgb, select(mixed.a, clamp(arp_post_ctl.blend, 0.0, 1.0), arp_post_ctl.frames > 1u)));
+    // The alpha lane is kept as the accumulation left it, which makes it the frame's
+    // canonical COVERAGE: cur.a is the bilinear mass of the four taps this thread gathered
+    // (arp_post_tap weights each one by its own alpha and drops an uncovered sample), and
+    // mix carries that average forward exactly as it carries the colour. The lane used to
+    // hold the blend weight instead, on the theory that the tone pass could use it as the
+    // background mask; it cannot, because a weight says how much of the history was kept
+    // and nothing about whether a surface is there. Written that way it was 0.9775 at the
+    // shipped default for every texel in the frame, sky included, which both destroyed the
+    // plain tone pass's documented promise that an empty texel leaves at byte 0 and left
+    // fs_tone_bg no choice but to re-derive emptiness from the depth. See that entry point.
+    textureStore(arp_post_history_out, coord, mixed);
 }
 
 // ---------------------------------------------------------------------------
@@ -724,21 +752,49 @@ fn fs_tone(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 // texel was tone mapped, including the ones that hold nothing. This entry maps the empty
 // ones instead of tonemapping them, and it is selected by the Python side only when the
 // caller's clear is opaque -- with the background switched off the clear stays transparent
-// and cs_composite_sky's write of (0, 0, 0, 0) survives to the attachment, which is the
-// whole meaning of that switch behind this branch.
+// and the zero cs_composite_sky leaves in an empty texel's alpha survives to the attachment,
+// which is the whole meaning of that switch behind this branch.
 //
-// The sky test is the depth window, the same one cs_composite_sky uses, and not the alpha
-// of the input: the history slots average alpha across frames, so a texel the camera just
-// uncovered carries its neighbour's coverage and would be read as geometry for a frame.
+// How much background a texel shows is the accumulated coverage in its alpha, not a fresh
+// depth test. The depth is the same one cs_composite_sky reads, and it was the only gate
+// here until the picture said otherwise: it is measured on the SHEARED grid, so as the
+// jitter walks it re-asks a silhouette texel the same question and gets the opposite answer,
+// and a gate that returns either the whole ramp or none of it turns that flip into a hard
+// pop behind the accumulation that smoothed everything else. Measured on the tier D cherry
+// with every other term of a still shot frozen -- the history pinned byte for byte, so no
+// fresh sample could reach the output -- the shipped frame still moved 0.39 to 0.71 LSB per
+// pair, entirely at the canopy silhouette and in the gaps between leaves: the only per-frame
+// input left to the pass was this depth read. The same freeze on the entry point below
+// moves nothing at all, 0.0000 across fifteen pairs.
+//
+// cs_taa resamples the sheared image onto the canonical grid and averages, so the lane says
+// the same thing every frame of a still shot and says it as a fraction, which anti-aliases
+// an edge against the sky instead of switching it.
+//
+// And it does not ghost, which is the failure the depth test was written to prevent. A texel
+// the camera has just uncovered never brings its neighbour's coverage here: the history read
+// happens INSIDE cs_taa, and the reprojected branch only takes one when arp_post_is_sky
+// reports the texel it reprojected from as covered. Where the depth is empty the branch
+// leaves hist at cur, so mixed -- colour and coverage alike -- is this frame's answer and
+// the ramp arrives the frame the surface left. The still branch reads its own slot with no
+// depth test, but a frame the host proved still has no texel that just got uncovered; the
+// only thing crossing it is the shear, and the coverage average is the correction for that.
+// On a frame with no accumulation at all the lane is binary -- cs_composite_sky writes 0
+// into an empty texel and the shading writes 1 -- so 1 - cover reproduces the depth gate
+// texel for texel, which is what keeps the background cases byte-identical with taa off.
 @fragment
 fn fs_tone_bg(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let size = vec2i(i32(arp_post_cam.screen.x), i32(arp_post_cam.screen.y));
-    let coord = clamp(vec2i(i32(frag.x), i32(frag.y)), vec2i(0, 0), size - vec2i(1, 1));
-    if (arp_post_is_sky(textureLoad(arp_post_bg_depth, coord, 0))) {
-        return finalize(vec4<f32>(arp_post_background(frag.xy), 1.0),
-                        arp_post_ctl.srgb_target);
+    let body = arp_post_tone_body(frag);
+    let sky = clamp(1.0 - body.a, 0.0, 1.0);
+    if (sky <= 0.0) {
+        return body;
     }
-    return arp_post_tone_body(frag);
+    let ramp = finalize(vec4<f32>(arp_post_background(frag.xy), 1.0),
+                        arp_post_ctl.srgb_target);
+    // Opaque either way, as it was when the branch returned the ramp or the body outright:
+    // a frame that paints its own background has nothing left for a compositor to blend,
+    // and the acceptance case that reads the ramp's texels asks that they leave at 255.
+    return vec4<f32>(mix(body.rgb, ramp.rgb, sky), 1.0);
 }
 
 fn arp_post_tone_body(frag: vec4<f32>) -> vec4<f32> {

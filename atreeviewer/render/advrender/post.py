@@ -636,7 +636,7 @@ class PostStage:
         fs_smaa_edge: cam, par | resolved
         fs_smaa_weights: cam, par | resolved, edges
         fs_tone:      cam, par, ctl | weights, tone input
-        fs_tone_bg:   cam, par, ctl | weights, tone input, depth
+        fs_tone_bg:   cam, par, ctl | weights, tone input
         """
         cached = self._layouts.get(pipeline_key)
         if cached is not None:
@@ -686,14 +686,14 @@ class PostStage:
             spec = {0: [(0, camera), (1, camera), (5, camera)],
                     1: [(2, float_tex), (3, float_tex)]}
         elif pipeline_key == "tone_bg":
-            # tone's references plus the depth view, which is what tells the empty texels
-            # from the covered ones. A separate key rather than a lane of the ctl block for
-            # the reason composite_sky above gives: a binding the entry point does not
-            # reference may not appear in its layout, so the frames that carry no background
-            # keep the pipeline they had before this entry point existed.
+            # The same references as "tone", and no more: the entry point tells an empty
+            # texel from a covered one with the accumulated coverage the taa pass left in
+            # its own input's alpha, so it reads no depth. The two keys stay apart because
+            # they are two entry points -- a pipeline names one -- and a frame that carries
+            # no background keeps the pipeline it had before this entry point existed.
             visibility = _UF_FS
             spec = {0: [(0, camera), (1, camera), (5, camera)],
-                    1: [(2, float_tex), (3, float_tex), (4, depth_tex)]}
+                    1: [(2, float_tex), (3, float_tex)]}
         else:
             raise RuntimeError("unknown post pipeline %s" % pipeline_key)
         built: Dict[int, Any] = {}
@@ -941,11 +941,14 @@ class PostStage:
                          wgpu.TextureUsage.STORAGE_BINDING
                          | wgpu.TextureUsage.TEXTURE_BINDING
                          | wgpu.TextureUsage.COPY_SRC)
-        # The sky variant runs only when the caller asked for a clear that can show through,
-        # so a frame with the gradient on keeps the entry point -- and the bind group -- it
-        # had before this switch existed.
-        sky_clear = 1 if (_clear_color(getattr(ctx, "clear_color", None))[3] < 1.0
-                          and depth_view is not None) else 0
+        # The sky variant of the composite is the frame's coverage mask, and two consumers
+        # read it: the transparent clear that ``set_background_enabled(False)`` is allowed to
+        # show through, and the ``fs_tone_bg`` gate, which mixes the gradient by the coverage
+        # the temporal pass accumulated instead of re-testing the sheared depth itself. So it
+        # runs whenever there is a depth view to ask, not only when the caller's clear can
+        # show through -- an opaque clear still has empty texels, and it is those the gradient
+        # goes under. A holder without a depth view keeps the plain entry point.
+        sky_clear = 1 if depth_view is not None else 0
         composite_key = "composite_sky" if sky_clear else "composite"
         composite = self._compute_pipeline(composite_key,
                                            "cs_composite" + ("_sky" if sky_clear else ""))
@@ -1069,8 +1072,7 @@ class PostStage:
         # its clear and only a stated opaque one buys the gradient.
         declared = getattr(ctx, "clear_color", None)
         clear = _clear_color(declared)
-        tone_key = ("tone_bg" if (declared is not None and clear[3] >= 1.0
-                                  and depth_view is not None) else "tone")
+        tone_key = ("tone_bg" if (declared is not None and clear[3] >= 1.0) else "tone")
         tone_entry = "fs_tone_bg" if tone_key == "tone_bg" else "fs_tone"
         tone = self._render_pipeline(tone_key, tone_entry, color_format)
         g0 = self._bind(tone_key, 0, {
@@ -1079,8 +1081,6 @@ class PostStage:
         tone_inputs = {
             2: self._views.get("smaa_weights") or white,
             3: tone_in}
-        if tone_key == "tone_bg":
-            tone_inputs[4] = depth_view
         g1 = self._bind(tone_key, 1, tone_inputs)
         t0 = time.perf_counter()
         self._draw_pass(

@@ -446,8 +446,8 @@ class TestArpFrame(unittest.TestCase):
         ``background`` is the shipped ``set_background_enabled`` switch, and on an ARP
         frame it now selects a pipeline as well as a clear value: an opaque clear gets
         the ``tone_bg`` variant, which lays the contract 4.3 ramp under the texels the
-        depth buffer reports as empty, and a transparent one gets plain ``tone``, whose
-        empty texels leave at byte 0. The cases that mask on brightness or claim a
+        accumulated coverage reports as empty, and a transparent one gets plain ``tone``,
+        whose empty texels leave at byte 0. The cases that mask on brightness or claim a
         black window pass ``background=False``; the ramp itself is what
         ``test_an_arp_frame_that_asked_for_a_background_draws_the_shipped_ramp``
         measures.
@@ -914,7 +914,7 @@ class TestArpFrame(unittest.TestCase):
         is the only writer of the colour target and it covers every texel of the window, so
         the bypass either carries the ramp itself or ``set_background_enabled(True)`` asks
         for a picture it never gets. What carries it is ``arp_post.wgsl``:``fs_tone_bg``,
-        which sends the texels the depth attachment reports as empty through
+        which sends the texels the accumulated coverage reports as empty through
         ``arp_post_background`` -- the elevation of the pixel's own view ray, the same
         ``SKY_TOP`` and ``GROUND_BOTTOM``, the same interleaved gradient noise -- instead of
         tone mapping them. The numbers are restated in WGSL because SPEC section 14's include
@@ -923,8 +923,9 @@ class TestArpFrame(unittest.TestCase):
         not the other fails here.
 
         The sky region is read from the arm that has no ramp: with the background off an
-        empty texel answers the clear, alpha byte included, so ``alpha == 0`` is the depth
-        test's own verdict rather than a brightness proxy. Six claims about those texels.
+        empty texel answers the clear, alpha byte included, so ``alpha == 0`` is the
+        accumulator's own coverage verdict rather than a brightness proxy. Six claims
+        about those texels.
         They are not black -- the first is the one the defect was, and it is stated about the
         whole region, because a frame whose sky is uniform zero has no background whatever
         its alpha says. They are the twin to within one byte, the border being the f32
@@ -1007,11 +1008,34 @@ class TestArpFrame(unittest.TestCase):
         self.assertEqual(255, int(arp[sky, 3].min()),
                          "the ramp reaches the colour bytes and not the alpha byte, so a "
                          "canvas composited over a widget still sees a hole where its sky is")
-        painted = ~sky
-        moved = int((np.abs(arp[painted][:, :3] - black[painted][:, :3]).max(axis=1) > 0).sum())
-        self.assertEqual(0, moved,
-                         "%d texels the frame painted changed when the background switch "
-                         "moved, so the gradient is not confined to the empty region" % moved)
+        # The gradient's reach, stated against the quantity the gate now reads. The entry
+        # mixes the ramp by one minus the accumulated coverage, so a texel the frame holds
+        # solid shows no ramp at all, a texel it leaves empty shows nothing else, and the
+        # texels where the two arms can disagree are the ones whose coverage came back a
+        # fraction -- the silhouette ring the temporal pass averaged over the jitter. A
+        # solid texel moving is the ramp eating the scene; a ring of zero says the lane
+        # carries no fractions, which is the depth-gate spelling this replaced, and it is
+        # the one that had this case find no empty texel at all with TAA on: every alpha
+        # held the blend weight, so the ``sky`` mask above came back empty.
+        solid = black[:, :, 3] == 255
+        ring = (black[:, :, 3] > 0) & ~solid
+        moved = np.abs(arp[:, :, :3].astype(np.int32)
+                       - black[:, :, :3].astype(np.int32)).max(axis=2)
+        eaten = int((moved[solid] > 1).sum())
+        self.assertEqual(0, eaten,
+                         "%d texels the frame covered solid moved by more than one code when "
+                         "the background switch moved, so the gradient is not confined to the "
+                         "texels the accumulation reports as partly or wholly empty. The one "
+                         "code of slack is the alpha byte, which rounds a coverage of 0.9995 "
+                         "up to 255 while the gate still sees the fraction and lets a trace of "
+                         "the ramp through" % eaten)
+        self.assertGreater(int(ring.sum()), 100,
+                           "no texel of the frame carries a fractional coverage, so the "
+                           "accumulator is not averaging any edge against its background")
+        self.assertLess(int(ring.sum()), WIDTH * HEIGHT // 50,
+                        "%d of %d texels are a partial coverage ring, which is a fill and "
+                        "not the edge a temporal average should be producing"
+                        % (int(ring.sum()), WIDTH * HEIGHT))
         body = self.luma(arp)[self.painted(black)]
         ceiling = float(arp[empty][:, :3].astype(np.float64).mean(axis=1).max())
         self.assertGreater(float(np.percentile(body, 10)), ceiling,
@@ -1021,14 +1045,15 @@ class TestArpFrame(unittest.TestCase):
 
         # The third region: the analytic ground plane, which is where "confined to the empty
         # texels" stops being a claim about the sky. The plane is drawn by the visibility pass
-        # and writes its own depth, so every texel it covers is a hit for ``arp_post_is_sky``;
+        # and writes its own depth, so every texel it covers reaches the accumulator as a hit;
         # a plane row whose interpolated depth ran out to the far value would be read as empty
         # and repaint the lower half of the frame with the gradient, and the ramp would then
         # still be byte-exact -- over the wrong texels. Measured on this fixture the plane is
         # 64 156 texels spanning row 103 to the bottom edge and the full width: no texel of it
-        # is byte zero, no texel of it moved between the two arms, and no texel of it comes
-        # within four bytes of the twin, which is what makes the third claim about a plane and
-        # not about a fill that happens to share the ramp's colour.
+        # is byte zero, no texel the plane covered solid moves by more than the code the
+        # alpha byte rounds away, and no texel of it comes within four bytes of the twin,
+        # which is what makes the third claim about a plane and not about a fill that
+        # happens to share the ramp's colour.
         _g1, ground_on = self.arp_frame(**{"ground.enable": True})
         _g2, ground_off = self.arp_frame(background=False, **{"ground.enable": True})
         plane = self.painted(ground_off) & ~self.painted(black)
@@ -1046,15 +1071,19 @@ class TestArpFrame(unittest.TestCase):
                          % int((ground_on[plane][:, :3] == 0).all(axis=1).sum()))
         pdev = np.abs(ground_on[:, :, :3].astype(np.int32)
                       - ground_off[:, :, :3].astype(np.int32)).max(axis=2)
-        self.assertEqual(0, int((pdev > 0)[plane].sum()),
-                         "the background switch moved %d texels the ground plane painted, so the "
-                         "ramp is not confined to the texels the depth buffer calls empty"
-                         % int((pdev > 0)[plane].sum()))
+        psolid = plane & (ground_off[:, :, 3] == 255)
+        pmoved = int((pdev[psolid] > 1).sum())
+        self.assertEqual(0, pmoved,
+                         "the background switch moved %d of the %d texels the ground plane "
+                         "covered solid by more than one code, so the ramp is not confined to "
+                         "the texels the accumulation reports as partly or wholly empty"
+                         % (pmoved, int(psolid.sum())))
         ptwin = np.abs(ground_on[:, :, :3].astype(np.int16) - twin).max(axis=2)
-        self.assertEqual(0, int((ptwin[plane] <= 4).sum()),
-                         "%d plane texels sit within four bytes of background.expected_bytes for "
-                         "their own row, so the plane cannot be told apart from a repainted "
-                         "gradient" % int((ptwin[plane] <= 4).sum()))
+        near = int((ptwin[psolid] <= 4).sum())
+        self.assertEqual(0, near,
+                         "%d plane texels the frame covered solid sit within four bytes of "
+                         "background.expected_bytes for their own row, so the plane cannot be "
+                         "told apart from a repainted gradient" % near)
         gempty = ~_grown(self.painted(ground_off), 3)
         self.assertGreater(int(gempty.sum()), 1000, "no interior sky survived the plane's horizon")
         self.assertEqual(0, int((ptwin[gempty] > 1).sum()),
