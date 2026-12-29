@@ -111,23 +111,6 @@ MAX_BOXES = 512
 #: rejected by the table's length, not by its value.
 NO_BOX = 0xFFFFFFFF
 
-#: How many times smaller than the frame the two screen-space marches run.
-#:
-#: Measured at 1280x720 tier D on the shipped canopy (F:/PerLeafLab/ATreeViewer
-#: /cache/dev2): the GTAO march cost 0.475 ms and the DFAO sample 0.320 ms for
-#: 921,600 texels, and the crevice either lane is paid for is between two and
-#: eight texels wide. Running a march on a quarter of the texels and lifting the
-#: answer back with ``cs_ao_upsample`` -- weighted by whether the block's surface
-#: is the surface the texel is standing on -- takes both lanes down by roughly the
-#: factor below, and the composite still binds one full-resolution texture per lane
-#: with one scalar in ``.r``, so nothing downstream has to know.
-#:
-#: 1 is the original route: the march writes the lane texture directly and no
-#: upsample pass is encoded. The number is a constant rather than a parameter
-#: because it prices a quality contract, not a look, and :mod:`tests` pins both
-#: routes.
-AO_MARCH_SCALE = 2
-
 #: Lane bits of ArpPostCtl.lanes (shared spelling with arp_post.wgsl).
 LANE_GTAO = 1
 LANE_DFAO = 2
@@ -140,24 +123,10 @@ _FLOAT32 = np.float32
 _UF = wgpu.ShaderStage.COMPUTE
 
 __all__ = ["AoStage", "AO_SHADER", "AO_INCLUDES", "MAX_BOXES", "NO_BOX",
-           "LANE_GTAO", "LANE_DFAO", "LANE_CONTACT", "AO_MARCH_SCALE",
-           "march_extent", "scratch_bytes", "contact_start_distance",
-           "dfao_voxel_edge", "dfao_tap_weight"]
-
-
-def march_extent(width: int, height: int, scale: int = None) -> tuple:
-    """The grid the two screen-space marches run on for a frame of this size.
-
-    One reading with ``arp_ao.wgsl``: the entries size themselves from the texture
-    they write, so a dispatch wider than the target would store outside it and a
-    narrower one would leave the lane holding last frame's bytes. A scale of 1, or
-    a frame so small that halving it would drop a dimension, is the frame itself,
-    and the caller then skips the upsample rather than resampling a 1:1 image.
-    """
-    scale = AO_MARCH_SCALE if scale is None else max(int(scale), 1)
-    if scale <= 1:
-        return (int(width), int(height))
-    return (max(int(width) // scale, 1), max(int(height) // scale, 1))
+           "LANE_GTAO", "LANE_DFAO", "LANE_CONTACT", "CELL_GRID",
+           "CELL_LIST_LIMIT", "scratch_bytes", "contact_start_distance",
+           "dfao_voxel_edge", "dfao_tap_weight", "ownership_cells",
+           "pack_cells_ctl", "cell_header_len"]
 
 
 def _default_module_provider(device, name, includes):
@@ -702,7 +671,6 @@ class AoStage:
         self._dfao_inputs = None
         self._dfao_builds = 0
         self._dfao_frames = 0
-        self._upsamples = 0
         self._cell_grid = 0
         self._cell_entries = 0
         self.lane_mask = 0
@@ -778,19 +746,6 @@ class AoStage:
                     "arp ao %s unavailable: %s" % (name, single_line_ascii(exc))
                 )
 
-    #: The lanes whose march may run below frame resolution. ``cs_contact`` is not
-    #: one of them: it stops at the first texel-sized crevice along a short ray, so
-    #: its answer is per texel by construction and it already costs a twentieth of
-    #: what either march does.
-    MARCH_LANES = ("gtao", "dfao")
-
-    def _march_size(self, name: str) -> tuple:
-        """The grid ``name``'s march runs on, and the frame it lands back on."""
-        width, height = self._size
-        if name not in self.MARCH_LANES:
-            return (width, height)
-        return march_extent(width, height)
-
     def _build_lane_target(self, name: str, width: int, height: int) -> None:
         # COPY_SRC has no per-frame cost and lets the acceptance suite read
         # the lane pictures back for the analytic assertions.
@@ -806,42 +761,17 @@ class AoStage:
             usage=usage,
             mip_level_count=1,
         )
-        entry = {
+        self._targets[name] = {
             "texture": tex,
             "view": tex.create_view(label="arp_ao_%s_view" % name),
         }
-        # The march target the low-resolution route writes into. At
-        # ``AO_MARCH_SCALE`` 1 -- or on a frame too small to halve -- it IS the lane
-        # texture, and the shared object is what tells :meth:`_encode_march` there is
-        # nothing to upsample: one pass, one route, the picture the lane has always
-        # held. The scratch texture needs no COPY_SRC, which is the only way the
-        # allocator tells the two apart.
-        entry["march_view"] = entry["view"]
-        if name in self.MARCH_LANES:
-            mw, mh = self._march_size(name)
-            if (mw, mh) != (width, height):
-                scratch = self.device.create_texture(
-                    label="arp_ao_%s_march" % name,
-                    size=(mw, mh, 1),
-                    sample_count=1,
-                    dimension="2d",
-                    format="rgba16float",
-                    usage=(wgpu.TextureUsage.STORAGE_BINDING
-                           | wgpu.TextureUsage.TEXTURE_BINDING),
-                    mip_level_count=1,
-                )
-                entry["march_texture"] = scratch
-                entry["march_view"] = scratch.create_view(
-                    label="arp_ao_%s_march_view" % name)
-        self._targets[name] = entry
 
     def _drop_size_resources(self) -> None:
         # ``id`` rather than identity-in-a-set because a view is not hashable on
-        # every backend, and at scale 1 the march view IS the lane view: releasing
-        # it once is the whole job.
+        # every backend.
         released = set()
         for entry in self._targets.values():
-            for key in ("view", "texture", "march_view", "march_texture"):
+            for key in ("view", "texture"):
                 obj = entry.get(key)
                 if obj is None or id(obj) in released:
                     continue
@@ -963,15 +893,6 @@ class AoStage:
                 0: [(0, camera), (1, camera), (3, camera)],
                 3: [(0, uint_tex), (1, depth_tex), (2, float_tex)],
                 4: [(0, out16)],
-            }
-        elif entry == "cs_ao_upsample":
-            # The bilateral lift. It names no Hi-Z block and no pyramid: a march
-            # answer is being moved between resolutions, not extended, and binding
-            # the pyramid here would be a second opinion on where a surface is.
-            layouts = {
-                0: [(0, camera), (1, camera)],
-                3: [(0, uint_tex), (1, depth_tex), (7, float_tex)],
-                4: [(3, out16)],
             }
         elif entry == "cs_dfao_build":
             layouts = {
@@ -1179,13 +1100,11 @@ class AoStage:
             pass_.end()
 
     def _encode_march(self, encoder, ctx, targets, name, entry) -> bool:
-        """One screen-space march, plus the lift back to frame resolution it needs.
+        """One screen-space march, straight into the texture the composite binds.
 
-        The lane is atomic: either both passes are recorded or the caller sees a
-        failure and the composite substitutes the identity for the whole lane. A
-        march that wrote a half-resolution answer and an upsample that then raised
-        would otherwise leave the lane texture holding last frame's bytes under a
-        mask bit that says it was refreshed.
+        A pass that raises leaves the lane out of ``lane_mask`` and the composite
+        substitutes the identity for the whole lane, so a lane is never read while it
+        holds last frame's bytes.
         """
         pipeline = self._pipeline(entry)
         layouts = self._bind_layout(entry)
@@ -1197,37 +1116,11 @@ class AoStage:
         group3 = self._bind_group("march:%s:g3" % name, "arp_ao_%s_g3" % name,
                                   layouts[3], {0: vis, 1: depth, 2: hiz})
         group4 = self._bind_group("march:%s:g4" % name, "arp_ao_%s_g4" % name,
-                                  layouts[4], {0: lane["march_view"]})
-        mwidth, mheight = self._march_size(name)
+                                  layouts[4], {0: lane["view"]})
+        width, height = self._size
         self._compute_pass(encoder, "arp_ao_" + name, pipeline,
                            [(0, group0), (3, group3), (4, group4)],
-                           ((mwidth + 7) // 8, (mheight + 7) // 8, 1))
-        if lane["march_view"] is lane["view"]:
-            return True
-        return self._encode_upsample(encoder, name, lane["march_view"], g0, vis,
-                                     depth, slot="march:%s" % name)
-
-    def _encode_upsample(self, encoder, name, src_view, g0, vis, depth,
-                         slot="dfao") -> bool:
-        """Fill one lane's frame-resolution texture from a low-resolution march.
-
-        ``dst`` is always the view the composite binds, so this pass is what makes
-        a downscale invisible outside the stage.
-        """
-        layouts = self._bind_layout("cs_ao_upsample")
-        lane = self._targets[name]
-        group0 = self._bind_group("%s:up:g0" % slot, "arp_ao_up_%s_g0" % name,
-                                  layouts[0], {0: g0[0], 1: g0[1]})
-        group3 = self._bind_group("%s:up:g3" % slot, "arp_ao_up_%s_g3" % name,
-                                  layouts[3], {0: vis, 1: depth, 7: src_view})
-        group4 = self._bind_group("%s:up:g4" % slot, "arp_ao_up_%s_g4" % name,
-                                  layouts[4], {3: lane["view"]})
-        width, height = self._size
-        self._compute_pass(encoder, "arp_ao_%s_up" % name,
-                           self._pipeline("cs_ao_upsample"),
-                           [(0, group0), (3, group3), (4, group4)],
                            ((width + 7) // 8, (height + 7) // 8, 1))
-        self._upsamples += 1
         return True
 
     def _dfao_signature(self, ctx, boxes: List[tuple], res: int, rng: float):
@@ -1551,25 +1444,16 @@ class AoStage:
                                       6: self._ensure_owners(owners),
                                       8: self._shared.get("cells_ctl"),
                                       9: self._shared.get("cells")})
-        # The sample pass writes the march target whenever the lane runs below frame
-        # resolution, and the lift below is what makes the lane texture the composite
-        # binds this frame's answer. Both halves or neither: a raise after the sample
-        # leaves ``_encode_dfao`` unsuccessful, and an unsuccessful lane is dropped
-        # from the mask rather than composited from a texture nobody refreshed.
-        lane = self._targets["dfao"]
         g4_sample = self._bind_group("dfao_sample:g4", "arp_dfao_sample_g4",
                                      sample_layouts[4],
-                                     {2: lane["march_view"]})
+                                     {2: self._targets["dfao"]["view"]})
         sample = self._pipeline("cs_dfao_sample")
-        mwidth, mheight = self._march_size("dfao")
+        width, height = self._size
         self._compute_pass(encoder, "arp_dfao_sample", sample,
                            [(0, g0_sample), (3, g3_sample), (4, g4_sample)],
-                           ((mwidth + 7) // 8, (mheight + 7) // 8, 1))
+                           ((width + 7) // 8, (height + 7) // 8, 1))
         self._dfao_frames += 1
-        if lane["march_view"] is lane["view"]:
-            return True
-        return self._encode_upsample(encoder, "dfao", lane["march_view"], g0,
-                                     vis, depth)
+        return True
 
     def _field_res(self, ctx) -> int:
         """The volume edge this frame asked for, at the table's default when it did not.
@@ -1668,10 +1552,6 @@ class AoStage:
             "dfao_frames": self._dfao_frames,
             "dfao_builds": self._dfao_builds,
             "dfao_build_skips": max(0, self._dfao_frames - self._dfao_builds),
-            # The resolution contract, in numbers: what the marches run on and how
-            # many frames paid for a lift. A lane that stopped upsampled mid-run
-            # would otherwise read as a free speed-up.
-            "march_scale": AO_MARCH_SCALE,
             # The narrowing the ownership grid actually bought on the live table:
             # cells per axis, the listing entries uploaded, and the walk length one
             # probe reads -- entries over cells, against the box count it would
@@ -1684,7 +1564,6 @@ class AoStage:
                                if self._cell_grid else
                                float(self._census.get("kept", 0))),
             "dfao_boxes": int(self._census.get("kept", 0)),
-            "upsamples": self._upsamples,
             "lane_mask": self.lane_mask,
             "box_limit": MAX_BOXES,
             # The bind-group cache ledger. ``bind_group_builds`` is what this stage used to
@@ -1716,8 +1595,8 @@ class AoStage:
 
         What ``reset`` deliberately does not drop is ``_targets`` and ``_size``, and that is
         the part of the audit worth writing down. Those three textures are the AO lanes'
-        *outputs*: whichever of ``cs_gtao``, ``cs_contact``, ``cs_dfao_sample`` and the
-        ``cs_ao_upsample`` lift a lane runs through overwrites the texture in full on the
+        *outputs*: whichever of ``cs_gtao``, ``cs_contact`` and ``cs_dfao_sample`` a lane
+        runs through overwrites the texture in full on the
         frame that runs it, no lane is ever sampled before the pass that writes it
         has encoded, and their only staleness axis is the extent, which ``ensure`` rechecks
         against ``_frame_size`` and answers with :meth:`_drop_size_resources`. So keeping
