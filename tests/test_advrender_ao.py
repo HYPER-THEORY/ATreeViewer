@@ -2566,6 +2566,54 @@ class TestDfaoBuildGate(unittest.TestCase):
         self.drain(stage, 2, draws=self.draws)
         self.assertEqual(2 * BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"))
 
+    def test_a_triangle_moved_in_place_rebuilds_through_a_warm_signature_cache(self):
+        """The identity caches hold the box table, never the seed it stamps.
+
+        task-arp6b's cache shape keyed the whole signature on the box list's
+        identity, and the box cache hands back that same list object whenever the
+        draw set and its content revision stand still -- which is precisely the
+        state of a record whose triangles moved under it: same object, same
+        bounds, same revision. Under that shape the moved triangle never reached
+        the rebuild key and the field froze on it. The ruling the merged gate
+        lands on: only the box-byte digest is identity-cached; the seed-table
+        hash is recomputed every frame and always rides the key, so this case
+        rebuilds. The steady tail after it settles back to reading, which is what
+        the cache is for.
+        """
+        streams = {"vertex_buffer": object(), "index_buffer": object(),
+                   "params_buffer": object()}
+        record = type("R", (), {
+            "bounds": np.array([BOX_LO, BOX_HI], np.float32),
+            "index_base": 0, "vertex_base": 0, "index_count": 12,
+            "params_row": 0})()
+        self.draws = type("D", (), dict(streams, records=[record]))()
+
+        stage = self.new_stage()
+        self.drain(stage, 2)
+        self.assertEqual(BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"))
+        stats = stage.stats()
+        self.assertEqual(1, stats["dfao_build_skips"],
+                         "the second frame did not read the warm caches, so the "
+                         "mutation below is not exercising the identity path")
+        # The triangle changes under a draw set and a content revision that do
+        # not move: the box cache answers from its key and hands back the same
+        # list object, so the identity cache fires and the box digest repeats.
+        # The rows the seed stamps are the key's other half, and only a fresh
+        # walk of them can see this move.
+        record.index_count = 36
+        self.drain(stage, 1)
+        self.assertEqual(2 * BUILD_DISPATCHES,
+                         self.device.dispatches("arp_dfao_build"),
+                         "three times the triangles under warm caches, and no fill: "
+                         "the seed-table hash stopped riding the rebuild key")
+        self.assertEqual(2, stage.stats()["dfao_rebuilds"],
+                         "the key itself moved, so the volume is re-made with it")
+        self.assertEqual(2, stage.stats()["dfao_builds"])
+        self.drain(stage, 2)
+        self.assertEqual(2 * BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"))
+        self.assertEqual(3, stage.stats()["dfao_build_skips"],
+                         "a steady scene after the move is not reading")
+
     def test_an_all_mesh_scene_seeds_a_whole_box_table(self):
         """The shipped asset's shape: every record carries triangles, so the
         box-only table is EMPTY -- and the queue refuses an empty write.

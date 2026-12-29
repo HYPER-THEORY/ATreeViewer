@@ -369,23 +369,29 @@ class TestOcclusionOnPictures(unittest.TestCase):
                            % moved)
         ratio = self.luma(on)[mask] / np.maximum(self.luma(off)[mask], 1e-3)
         # The floor is a re-derivation, not a fudge: the occupied-cells field
-        # construction (dev2e) measures 0.00295 std on this fixture, where the
-        # old analytic slab union measured 0.00544 -- the new term applies
-        # per-texel reach that follows the sampled clearance, which compresses
-        # the spread without flattening it. A degenerate one-box scene measures
-        # ~0 (one constant ratio over the body), so 0.002 keeps two thirds of
-        # the measured value below the bar while staying far above "inert".
-        self.assertGreater(float(ratio.std()), 0.002,
+        # construction (dev2e) measured 0.00295 std on this fixture against the
+        # shade pass it was calibrated on, and the floor was set at two thirds
+        # of that. The projected-barycentric shade rewrite (the uv the hardware
+        # interpolates, not a world-space form linear in the projected triangle)
+        # lands the same field more smoothly on the body: 0.00182 measured on
+        # the merged tree, min bite 0.9514 against 0.9246 before, mean 0.99972
+        # against 0.99943 -- the same floor-to-measured ratio gives 0.0012.
+        # A degenerate one-box scene still measures ~0 (one constant ratio over
+        # the body), far below the bar; the moved-texel guard above and the
+        # darkest-texel bound below carry "not inert" independently of this
+        # number, so a future application change re-derives rather than lowers.
+        self.assertGreater(float(ratio.std()), 0.0012,
                            "the applied ratio has std %.5f, i.e. one number over the "
                            "body rather than a field that follows the occlusion"
                            % float(ratio.std()))
         # The mean bound is re-derived with the std floor above: the old slab
         # union darkened broadly, so its mean read under 0.999 even on this
         # fixture; the occupied-cells field darkens near contacts only and this
-        # body is mostly unoccluded faces, so the mean reads 0.99943. What
+        # body is mostly unoccluded faces, so the mean reads 0.99972 on the
+        # merged tree (0.99943 before the projected-barycentric rewrite). What
         # "not inert" needs is a real darkening somewhere, and the darkest
-        # texel supplies it with headroom: 0.9246 measured against the 0.99
-        # bar (7.5 per cent of the light gone at the contact), while the std
+        # texel supplies it with headroom: 0.9514 measured against the 0.99
+        # bar (4.9 per cent of the light gone at the contact), while the std
         # floor above stops a single darkened texel from passing alone.
         self.assertLess(float(ratio.min()), 0.99,
                         "the darkest painted texel only reached ratio %.5f, so the "

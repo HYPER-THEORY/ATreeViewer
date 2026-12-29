@@ -1250,6 +1250,54 @@ class ScreenRectTest(unittest.TestCase):
         self.assertEqual(len(rects), 2)
         self.assertIsNone(rects[0])
 
+    def test_the_table_door_does_not_count_its_reads_only_the_fallback_asks(self):
+        """``screen_rect_table`` hands the memo back without moving ``asked``.
+
+        The task-arp6b re-land's resolution promises the new semantics: the shading
+        pass reads the whole table once per encode, so a named row read off the
+        handed-back dict costs nothing against the per row door's counters, and the
+        ``asked`` counter keeps meaning "asks the per row door answered". The three
+        kinds of row that still re-ask that door -- a row the table cannot name (no
+        usable world box, the analytic ground plane among them), a zero area row
+        (off screen), and a viewport straddler -- each move ``asked`` into its own
+        bucket, exactly as a row by row walk produced.
+        """
+        records = [
+            sources.ArpDrawRecord(world_box=_box(0.5, (0.0, 0.0, 0.0))),
+            sources.ArpDrawRecord(world_box=_box(0.5, (40.0, 0.0, 0.0))),
+            sources.ArpDrawRecord(world_box=_box(6.0, (0.0, 0.0, 2.0))),
+            sources.ArpDrawRecord(world_box=None),
+        ]
+        draw_set = self._set(records)
+        ctx = _Ctx(_camera(), 320, 240, revision=3)
+        table = draw_set.screen_rect_table(ctx)
+        self.assertEqual(len(table), 3, sorted(table))
+        self.assertEqual(draw_set.rect_stats["asked"], 0,
+                         "filling the table counted as per row asks; the table door is "
+                         "not the per row door")
+        # Reading the named rows off the handed-back dict is the shading pass's per
+        # row work now, and none of it may move the per row door's counters.
+        for index in (0, 1, 2):
+            self.assertIsNotNone(table[index])
+        self.assertEqual(draw_set.rect_stats["asked"], 0)
+        self.assertEqual(draw_set.rect_stats["empty"], 0)
+        self.assertEqual(draw_set.rect_stats["expanded"], 0)
+        self.assertEqual(draw_set.rect_stats["none"], 0)
+        # The table cannot name the boxless row: its fallback ask is the per row
+        # door's, refusal note and bucket and all.
+        self.assertIsNone(draw_set.screen_rect(3, ctx))
+        self.assertEqual(draw_set.rect_stats["asked"], 1)
+        self.assertEqual(draw_set.rect_stats["none"], 1)
+        # A zero area row re-asked at the per row door keeps the door's own bucket.
+        rect = draw_set.screen_rect(1, ctx)
+        self.assertTrue(rect[2] <= 0 or rect[3] <= 0)
+        self.assertEqual(draw_set.rect_stats["asked"], 2)
+        self.assertEqual(draw_set.rect_stats["empty"], 1)
+        # A viewport straddler re-asks too and keeps its expanded counter.
+        self.assertEqual(draw_set.screen_rect(2, ctx), (0, 0, 320, 240))
+        self.assertEqual(draw_set.rect_stats["asked"], 3)
+        self.assertEqual(draw_set.rect_stats["expanded"], 1)
+
     def test_the_scissor_follows_the_solid_and_not_the_wrap_around_it(self):
         """A rotated row scissors to the eight corners of its own box, not to their AABB.
 
@@ -1400,6 +1448,68 @@ class ScreenRectTest(unittest.TestCase):
                              "a memoised scissor ask still rebuilt the camera matrix")
         finally:
             sources._corner_texels = original
+
+    def test_the_table_door_counts_only_what_it_hands_to_the_per_row_door(self):
+        """REQUIRED pin (task-arp6b re-land): the bulk fill moves no counter.
+
+        The shading pass reads every row from ``screen_rect_table`` and walks back
+        through ``screen_rect`` only for the rows the table could not serve: a row
+        it does not name (no usable world box -- the analytic ground among them),
+        a zero area rect (the fill clamped an off screen box to nothing), and a
+        viewport straddler. Those are the asks ``rect_stats["asked"]`` counts --
+        the number the host ledger reads to check the bulk door is doing the work
+        -- and nothing else: the fill answers hundreds of rows a frame and must
+        stay silent about it, or the counter would report the whole table as per
+        row work again and no reading could tell the two doors apart. The walk
+        below is the decision table Shade's loop runs, driven here against the
+        door alone.
+        """
+        records = [
+            sources.ArpDrawRecord(world_box=_box(0.5, (0.0, 0.0, 0.0))),
+            sources.ArpDrawRecord(world_box=_box(0.5, (40.0, 0.0, 0.0))),
+            sources.ArpDrawRecord(world_box=_box(6.0, (0.0, 0.0, 2.0))),
+            sources.ArpDrawRecord(),
+        ]
+        draw_set = self._set(records)
+        ctx = _Ctx(_camera(), 320, 240, revision=1)
+        table = draw_set.screen_rect_table(ctx)
+        self.assertEqual(0, draw_set.rect_stats["asked"],
+                         "the bulk fill answered %d rows and counted them as asks"
+                         % len(table))
+        self.assertEqual(3, len(table),
+                         "a row with no usable world box is absent so a caller falls "
+                         "back, not silently shaded: %r" % (table,))
+        # The table read is silent, and repeating it answers nothing new.
+        self.assertIs(table, draw_set.screen_rect_table(ctx))
+        self.assertEqual(0, draw_set.rect_stats["asked"])
+        # Shade's walk: rows the table names with a positive rect are read from it;
+        # the three classes it cannot serve go back through the per row door.
+        re_asks = 0
+        for index in range(len(records)):
+            entry = table.get(index)
+            if entry is None or entry[0] is None or entry[0][2] <= 0 \
+                    or entry[0][3] <= 0 or entry[1]:
+                re_asks += 1
+                draw_set.screen_rect(index, ctx)
+        self.assertEqual(3, re_asks)
+        self.assertEqual(3, draw_set.rect_stats["asked"],
+                         "asked moved for a row the bulk door answered, or failed to "
+                         "move for one it handed back: %s" % (draw_set.rect_stats,))
+        self.assertEqual(1, draw_set.rect_stats["empty"],
+                         "the off screen row's refusal is the per row door's to count")
+        self.assertEqual(1, draw_set.rect_stats["expanded"],
+                         "the straddler's widening is the per row door's to count")
+        self.assertEqual(1, draw_set.rect_stats["none"],
+                         "the boxless row's refusal is the per row door's to count")
+        # Both doors fill through one counted matrix build per token: the bulk
+        # door reached the new token first and the three re-asks reused it.
+        self.assertEqual(1, draw_set.rect_stats["matrix_builds"],
+                         "a per row re-ask rebuilt the camera matrix the table built")
+        # A frame that names no revision gets an empty table: the per row door
+        # refuses to memoise such a frame, so a bulk answer would be stale. It
+        # answers without asking anything, so the counter holds where it was.
+        self.assertEqual({}, draw_set.screen_rect_table(_Ctx(_camera(), 320, 240)))
+        self.assertEqual(3, draw_set.rect_stats["asked"])
 
     def test_a_bad_index_is_a_plain_error_message(self):
         draw_set = self._set([sources.ArpDrawRecord(world_box=_box())])
