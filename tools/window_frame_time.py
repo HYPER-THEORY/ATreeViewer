@@ -295,10 +295,16 @@ NEST = {
     "T._present_frame": ("T._draw_once", "T._apply_frame"),
     "T._draw_once": ("R.render_to_canvas", "R._render_shipped", "R.read_pixels"),
     "T._apply_frame": ("T._blit_bitmap", "T._pump_conv", "T.frame_notes"),
-    "T._blit_bitmap": ("T._readback_array", "X.set_bitmap"),
+    "T._blit_bitmap": ("T._readback_array", "T._presentation_array",
+                       "T._drain_pipelined_readback", "X.set_bitmap"),
     "T._readback_array": ("R.read_pixels",),
+    "T._presentation_array": ("R.read_pixels_pipelined", "R.drain_readback", "T._readback_array"),
+    "T._drain_pipelined_readback": ("R.drain_readback",),
     "R.read_pixels": ("R._arp_converge", "R._ensure_targets", "R._readback_buffer",
                       "B.map_sync", "B.read_mapped"),
+    "R.read_pixels_pipelined": ("R._arp_converge", "R._harvest_slot", "R._issue_copy"),
+    "R.drain_readback": ("R._harvest_slot", "R._readback_buffer"),
+    "R._issue_copy": ("Q.submit.other",),
     "R._arp_converge": ("R._render_shipped",),
     "R._render_shipped": ("R._render_arp", "R._arp_context", "R.set_materials", "R.set_camera",
                           "R._ensure_targets"),
@@ -315,12 +321,14 @@ ATTRIBUTION_GROUPS = (
                                "R.set_materials", "R.set_camera", "R._ensure_targets",
                                "R._readback_buffer", "Q.submit.other")),
     ("arp_converge_bookkeeping_ms", ("R._arp_converge",)),
-    ("bitmap_conversion_ms", ("R.read_pixels", "B.map_sync", "B.read_mapped")),
+    ("bitmap_conversion_ms", ("R.read_pixels", "B.map_sync", "B.read_mapped",
+                              "R.read_pixels_pipelined", "R.drain_readback", "R._harvest_slot")),
     ("bitmap_push_ms", ("X.set_bitmap", "W.present_bitmap")),
     ("qt_paint_ms", ("W.paintEvent", "C.finish_present")),
     ("qt_schedule_ms", ("W.update", "W.request_paint", "C.request_draw")),
     ("tab_bookkeeping_ms", ("T._tick_body", "T._draw", "T._draw_once", "T._apply_frame",
-                            "T._blit_bitmap", "T._readback_array", "T._pump_conv",
+                            "T._blit_bitmap", "T._readback_array", "T._presentation_array",
+                            "T._drain_pipelined_readback", "T._pump_conv",
                             "T._present_now", "T._present_frame", "T.frame_notes",
                             "T._idle_elapsed")),
 )
@@ -755,6 +763,10 @@ def instrument():
                     ("_render_arp", "R._render_arp"),
                     ("render_to_canvas", "R.render_to_canvas"),
                     ("read_pixels", "R.read_pixels"),
+                    ("read_pixels_pipelined", "R.read_pixels_pipelined"),
+                    ("drain_readback", "R.drain_readback"),
+                    ("_harvest_slot", "R._harvest_slot"),
+                    ("_issue_copy", "R._issue_copy"),
                     ("_arp_converge", "R._arp_converge"),
                     ("_arp_context", "R._arp_context"),
                     ("_ensure_targets", "R._ensure_targets"),
@@ -767,6 +779,8 @@ def instrument():
                     ("_apply_frame", "T._apply_frame"),
                     ("_blit_bitmap", "T._blit_bitmap"),
                     ("_readback_array", "T._readback_array"),
+                    ("_presentation_array", "T._presentation_array"),
+                    ("_drain_pipelined_readback", "T._drain_pipelined_readback"),
                     ("_pump_arp_convergence", "T._pump_conv"),
                     ("_tick_body", "T._tick_body"),
                     ("_present_now", "T._present_now"),
@@ -1328,6 +1342,19 @@ def main():
             time.sleep(0.002)
         ticks_after_settle = tab._frame_count - f1
         g2 = canvas.grab()
+        # The pipelined route delivers its last copy when the idle stop drains the door, and
+        # that stop can fall anywhere in the window between the two grabs: a pair that
+        # straddles it differs by one accumulation step even though nothing is creeping.
+        # The honest "same final bytes one tick later" claim is a grab taken after the last
+        # delivery against one taken a second later -- with the stop, the drain and any
+        # re-render debt behind, one more delivery cannot happen, so this pair must match.
+        p2 = time.monotonic()
+        f2 = tab._frame_count
+        while time.monotonic() - p2 < 1.0:
+            app.processEvents()
+            time.sleep(0.002)
+        ticks_after_grab_b = tab._frame_count - f2
+        g3 = canvas.grab()
         # canvas.grab() hands back a QPixmap, which has no readable buffer of its own; the PNG
         # bytes of an unchanging image are stable, so hashing an encoded copy is both portable
         # across PySide builds and the cheaper thing to trust.
@@ -1339,6 +1366,7 @@ def main():
             img.save(buf, "PNG")
             return hashlib.sha256(bytes(buf.data())).hexdigest()
         h1, h2 = png_hash(g1), png_hash(g2)
+        h3 = png_hash(g3)
         # "Identical or not" is not enough: an image that is still creeping toward its settled
         # state is not identical either, and a smear trail is not identical either.  The sampled
         # channel distance says how much the two grabs disagree and where the change sits.
@@ -1368,6 +1396,10 @@ def main():
         if args.shot:
             g1.save(a)
             g2.save(b)
+            c_shot = args.shot.replace(".png", "_settled_c.png")
+            g3.save(c_shot)
+        else:
+            c_shot = ""
         settle_stats = (r.stats().get("arp") or {}) if r else {}
         settle_pipe = settle_stats.get("pipeline") or {}
         out["settle"] = {
@@ -1380,9 +1412,12 @@ def main():
             "conv_needed_after": int(r.convergence_frames_needed()) if r else None,
             "grab_identical": bool(h1 and h1 == h2),
             "grab_a": h1[:16], "grab_b": h2[:16],
+            "grab_c": h3[:16],
+            "final_stable": bool(h2 and h2 == h3),
+            "ticks_after_grab_b": int(ticks_after_grab_b),
             "pixel_diff": diff,
             "ticks_after_converged": int(ticks_after_settle),
-            "shot": a, "shot_b": b,
+            "shot": a, "shot_b": b, "shot_c": c_shot,
             "pump": tab.arp_pump_state(),
             "convergence": tab.arp_convergence_state(),
         }
