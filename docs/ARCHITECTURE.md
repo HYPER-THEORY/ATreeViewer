@@ -232,7 +232,7 @@ fixture 缓存在 `cache/selftest/synth` 下，不管缓存和写入器是否还
     raster.py     visibility、ground、shading 三个光栅遍（dev3）
     shadow.py     阴影图：光体积、自适应 bias、滤波、VSM 模糊（dev4）
     hiz.py        min-max Hi-Z 金字塔与它的 CPU 镜像（dev4）
-    ao.py         GTAO、接触阴影 march、DFAO 距离体积（dev5）
+    ao.py         GTAO、接触阴影 march、DFAO 距离体积（dev2）
     post.py       composite、TAA、SMAA 回落、色调映射（dev5）
     context.py    ARP 的靶池与每帧上下文（dev6）
     pipeline.py   遍序、开关路由、失败策略与上报（dev6）
