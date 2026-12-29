@@ -8,8 +8,12 @@
 //                   space, Hi-Z accelerated, writes ao_gtao.r
 //   cs_contact      contact shadow: short march along the frustum ray toward the
 //                   forward axis, writes ao_contact.r
-//   cs_dfao_build   build the DFAO distance volume from per-draw AABBs, writes
-//                   dfao_field (rgba8unorm 3D)
+//   cs_dfao_build chain (six dispatches, one pass, task-arp2d):
+//                   cs_dfao_init / cs_dfao_seed / cs_dfao_sweep_fwd_ab /
+//                   cs_dfao_sweep_fwd_ba / cs_dfao_sweep_bwd_ab / cs_dfao_encode
+//                   build the DFAO distance field from the merged streams' own
+//                   triangles (mesh sheets and voxel cells) plus the box-only
+//                   records, and write dfao_field (rgba8unorm 3D)
 //   cs_dfao_sample  sphere-trace the DFAO volume with the box the receiver's own
 //                   draw contributed excluded by identity, writes ao_dfao.r
 //
@@ -541,6 +545,29 @@ struct ArpAoCells {
 @group(3) @binding(9) var<storage, read> arp_ao_cells: array<u32>;
 @group(4) @binding(1) var arp_ao_field: texture_storage_3d<rgba8unorm, write>;
 
+// The build chain's own inputs (task-arp2d). The field is built from the geometry the
+// merged ARP streams already carry, so the seed entry reads those streams directly:
+// one row per record with triangles (the same index_base/vertex_base/index_count/
+// params_row facts the raster's draw_indexed uses), and one lo/hi pair per record that
+// has a box but no triangles (the analytic ground). advrender/ao.py uploads both beside
+// the box table and retires them with it. Binding numbers stay clear of the sample
+// entry's group 3 (0,1,2,3,4,5,6,8,9) and group 4 (0,1,2): each entry gets its own
+// pipeline layout, but the module's @group/@binding namespace is shared.
+@group(3) @binding(7) var<storage, read> arp_ao_seed_vtx: array<vec4<f32>>;
+@group(3) @binding(10) var<storage, read> arp_ao_seed_idx: array<u32>;
+@group(3) @binding(11) var<storage, read> arp_ao_seed_rows: array<vec4<u32>>;
+@group(3) @binding(12) var<storage, read> arp_ao_seed_params: array<vec4<f32>>;
+@group(3) @binding(13) var<storage, read> arp_ao_seed_boxes: array<vec4<f32>>;
+// The two working distance layers the chamfer sweeps ping-pong between, in world
+// units. Two TEXTURES, not one texture with a doubled depth: a dispatch that sampled
+// and storage-wrote the same subresource would be a hazard the validator rejects,
+// and the sweep is exactly that dispatch. rgba16float keeps the cell edge sums exact
+// enough that the chamfer never invents clearance the geometry does not have.
+@group(4) @binding(3) var arp_ao_dist_a: texture_storage_3d<rgba16float, write>;
+@group(4) @binding(4) var arp_ao_dist_b: texture_storage_3d<rgba16float, write>;
+@group(4) @binding(5) var arp_ao_dist_a_tex: texture_3d<f32>;
+@group(4) @binding(6) var arp_ao_dist_b_tex: texture_3d<f32>;
+
 // Box ceiling, shared by spelling with MAX_BOXES in render/advrender/ao.py
 // (tests.test_advrender_ao.test_the_box_ceiling_is_the_same_on_both_sides reads
 // both files and fails on drift). ao.py never uploads more than this many
@@ -696,37 +723,253 @@ fn arp_ao_field_hi() -> vec3<f32> {
     return arp_ao_boxes[1].xyz;
 }
 
+// ---------------------------------------------------------------------------
+// The DFAO field build chain -- task-arp2d.
+//
+// What the field stores changed, and with it how the volume is made. The shipped
+// cs_dfao_build wrote one saturated value per cell: the minimum over every record's
+// WORLD AABB of an analytic box SDF, encoded as clamp(1 - best/range_w). That answered
+// "how deep inside some hull am I", and for the shipped canopy -- 146 overlapping leaf
+// hulls under one per cent filled -- the answer was 0 nearly everywhere a surface
+// texel could stand. cs_dfao_sample read that as "something solid is here" at the very
+// first tap of every ray, the ownership walk found a foreign hull within step_floor of
+// nearly every probe, and the hit booked fill * weight(lift) with the march distance
+// carrying no share: one flat coat over the whole canopy (measured: lane mean 0.7582,
+// std 0.0548), faces losing more than crevice walls.
+//
+// The chain below builds the quantity the march actually wants: DISTANCE TO THE
+// NEAREST SURFACE. The merged streams already carry true geometry as triangles -- mesh
+// rows as their staged triangles, voxel rows as the per-cell box soup the raster draws
+// (12 triangles a cell) -- so the seed rasterizes those, cell by cell, onto the same
+// res^3 grid over the same scene box cs_dfao_build used; a record with a box but no
+// triangles (the analytic ground) seeds its box. Four chamfer sweeps then measure the
+// cell-graph distance to the nearest seeded cell in world units, and the last pass
+// encodes shade = clamp(1 - d/range_w, 0, 1) into the same rgba8unorm volume the
+// sample entry has always read. NOTHING in cs_dfao_sample moves: it still decodes
+// clearance = (1 - shade) * range_w, still walks when that falls under step_floor, and
+// still books open_fill * tap_weight at the march distance it stopped on. What changes
+// is WHEN the walk fires: no longer everywhere inside the receiver's own hull, but
+// only where true geometry -- its own sheet included -- is within step_floor of the
+// probe. The own-box exclusion by draw id stays exactly as it was, so the walk still
+// books a foreign hull; what it books now carries a real march distance, and a ray
+// with no foreign geometry within reach books nothing at all.
+//
+// The chain is six dispatches in ONE pass labelled "arp_dfao_build", in this order:
+//
+//   cs_dfao_init        every cell of layer A reads FAR (the air answer)
+//   cs_dfao_seed        per record: its triangles stamp 0 into every cell their world
+//                       AABB overlaps; then one workgroup for the box-only records.
+//                       Writes are idempotent, so overlapping stamps race harmlessly.
+//   cs_dfao_sweep_fwd_ab   forward chamfer, A -> B
+//   cs_dfao_sweep_fwd_ba   forward chamfer, B -> A
+//   cs_dfao_sweep_bwd_ab   backward chamfer, A -> B
+//   cs_dfao_encode      backward chamfer B -> (field): the last sweep IS the encode
+//
+// Why chamfer and not a per-cell SDF evaluation: the surface is no longer a closed
+// form. A cell's distance to a triangle soup is a point-primitive query the shipped
+// per-cell loop cannot afford over 262k cells, while a 13-neighbour chamfer sweep
+// reaches every cell in four passes and -- with the neighbour weights taken as the
+// EXACT world length of the cell offset -- never under-reports a distance: every
+// graph path is a polyline between cell centres, and a polyline is never shorter than
+// its chord. The residual is the path's detour around the chord, at worst about 8 per
+// cent for directions between two axes; the march already steps at 0.8 * clearance,
+// which eats that margin, and an OVER-report can only cost the march a tap while an
+// UNDER-report could book nothing -- the safe side is the one this has.
+//
+// Why the seed marks whole cells and not voxels of the surface: a cell is the smallest
+// thing the field can answer in, and the trilinear read between cell centres is the
+// coarser of the two errors anyway. Marking every cell a triangle's AABB touches puts
+// the zero set within half a cell of the true surface, on every axis, from both sides
+// -- which is what lets a leaf card (a two-triangle sheet whose world box is the same
+// one the old field read as solid) still carve a thin shell instead of filling its
+// hull. The distance the march then reads near a sheet is the distance to that shell,
+// exact to within the cell the sheet lies in; the tap weight's own kernel is wider
+// than that at every shipped resolution.
+//
+// Boundaries: out-of-range neighbour reads are SKIPPED, never read as zero -- a
+// texture load past the edge returns zero, which reads as "solid at the wall" and
+// would girdle the volume with phantom contact.
+// ---------------------------------------------------------------------------
+
+const ARP_AO_DIST_FAR: f32 = 1.0e4;
+
+// The forward chamfer's 13 neighbours: every offset with dx < 0, or dx == 0 with
+// dy < 0, or dx == dy == 0 with dz < 0. The backward sweep walks the negation.
+var<private> ARP_AO_SWEEP_OFF: array<vec3<i32>, 13> = array<vec3<i32>, 13>(
+    vec3<i32>(-1, -1, -1), vec3<i32>(-1, -1, 0), vec3<i32>(-1, -1, 1),
+    vec3<i32>(-1, 0, -1), vec3<i32>(-1, 0, 0), vec3<i32>(-1, 0, 1),
+    vec3<i32>(-1, 1, -1), vec3<i32>(-1, 1, 0), vec3<i32>(-1, 1, 1),
+    vec3<i32>(0, -1, -1), vec3<i32>(0, -1, 0), vec3<i32>(0, -1, 1),
+    vec3<i32>(0, 0, -1));
+
+// One cell's edge on each axis -- the same map arp_ao_field_uv and
+// arp_ao_voxel_edge read, so the grid the sweeps measure on cannot drift from
+// the grid the sample reads through.
+fn arp_ao_build_cell() -> vec3<f32> {
+    let res = max(arp_ao_scratch.y, 1u);
+    return (arp_ao_field_hi() - arp_ao_field_lo()) / vec3<f32>(f32(res));
+}
+
+// The cells a world-space AABB covers, seeded with 0. A degenerate or inverted
+// pair covers nothing, and the loops below simply do not run.
+fn arp_ao_seed_cells(lo: vec3<f32>, hi: vec3<f32>) {
+    let res = arp_ao_scratch.y;
+    let f_lo = arp_ao_field_lo();
+    let cell = arp_ao_build_cell();
+    let last = vec3<i32>(i32(res) - 1i);
+    let c0 = clamp(vec3<i32>(floor((lo - f_lo) / cell)), vec3<i32>(0i), last);
+    let c1 = clamp(vec3<i32>(floor((hi - f_lo) / cell)), vec3<i32>(0i), last);
+    for (var z = c0.z; z <= c1.z; z++) {
+        for (var y = c0.y; y <= c1.y; y++) {
+            for (var x = c0.x; x <= c1.x; x++) {
+                textureStore(arp_ao_dist_a, vec3<i32>(x, y, z),
+                    vec4<f32>(0.0, 0.0, 0.0, 1.0));
+            }
+        }
+    }
+}
+
 @compute @workgroup_size(4, 4, 4)
-fn cs_dfao_build(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cs_dfao_init(@builtin(global_invocation_id) gid: vec3<u32>) {
     let res = arp_ao_scratch.y;
     if (gid.x >= res || gid.y >= res || gid.z >= res) {
         return;
     }
-    let par = arp_ao_par;
-    let scene_r = max(arp_ao_cam.eye.w, 1.0e-4);
-    let range_w = max(par.dfao_range * scene_r, 1.0e-4);
-    let lo = arp_ao_field_lo();
-    let hi = arp_ao_field_hi();
-    let cell = (hi - lo) / vec3<f32>(f32(res));
-    let p = lo + (vec3<f32>(f32(gid.x), f32(gid.y), f32(gid.z))
-        + vec3<f32>(0.5, 0.5, 0.5)) * cell;
-    var best = 1.0e6;
-    let count = min(arp_ao_scratch.x, ARP_AO_MAX_BOXES);
-    for (var i: u32 = 0u; i < ARP_AO_MAX_BOXES; i = i + 1u) {
-        if (i >= count) { break; }
-        let b_lo = arp_ao_boxes[2u + i * 2u].xyz;
-        let b_hi = arp_ao_boxes[3u + i * 2u].xyz;
-        let d = arp_ao_box_distance(p, b_lo, b_hi);
-        if (d < best) { best = d; }
-        // Inside any box the field is already saturated, and a deeper box cannot
-        // make shade exceed 1.0, so the walk stops at the first one that swallows
-        // the texel. The stored value is a saturation level, not a distance, so
-        // this loses nothing the sample pass can use.
-        if (best <= 0.0) { break; }
+    textureStore(arp_ao_dist_a, vec3<i32>(gid),
+        vec4<f32>(ARP_AO_DIST_FAR, 0.0, 0.0, 1.0));
+}
+
+// One workgroup per record with triangles, one more for the box-only records
+// (the row count in the dispatch extent is the rows table's length). Threads
+// stride the record's triangles; each triangle is taken through its draw's
+// model -- the same arp_row_transform reading the raster uses -- and stamps the
+// cells its world AABB covers. Every read is guarded against a table that names
+// a shorter stream: a stale row skips its triangles instead of trapping the
+// pass, which is the fidelity rule (a note, never a lost frame).
+@compute @workgroup_size(64, 1, 1)
+fn cs_dfao_seed(@builtin(global_invocation_id) gid: vec3<u32>,
+                @builtin(local_invocation_id) lid: vec3<u32>,
+                @builtin(workgroup_id) wid: vec3<u32>) {
+    let n_rows = arrayLength(&arp_ao_seed_rows);
+    let n_vtx = arrayLength(&arp_ao_seed_vtx);
+    if (wid.x < n_rows) {
+        let row = arp_ao_seed_rows[wid.x];
+        let i_base = row.x;
+        let v_base = row.y;
+        let n_tri = row.z / 3u;
+        let n_idx = arrayLength(&arp_ao_seed_idx);
+        var m = mat4x4<f32>();
+        let n_par = arrayLength(&arp_ao_seed_params) / 8u;
+        if (row.w < n_par) {
+            let base = row.w * 8u;
+            m = mat4x4<f32>(arp_ao_seed_params[base], arp_ao_seed_params[base + 1u],
+                arp_ao_seed_params[base + 2u], arp_ao_seed_params[base + 3u]);
+        }
+        for (var ti = lid.x; ti < n_tri; ti += 64u) {
+            let i0 = i_base + ti * 3u;
+            if (i0 + 2u >= n_idx) { break; }
+            let v0 = v_base + arp_ao_seed_idx[i0];
+            let v1 = v_base + arp_ao_seed_idx[i0 + 1u];
+            let v2 = v_base + arp_ao_seed_idx[i0 + 2u];
+            // The merged stream is eight vec4 lanes a record, position first -- the
+            // exact walk arp_mesh.wgsl makes: (vertex_base + index) * 8u. An index
+            // past the stream skips its triangle instead of trapping the pass.
+            if (v0 * 8u >= n_vtx || v1 * 8u >= n_vtx || v2 * 8u >= n_vtx) { continue; }
+            let w0 = (m * vec4<f32>(arp_ao_seed_vtx[v0 * 8u].xyz, 1.0)).xyz;
+            let w1 = (m * vec4<f32>(arp_ao_seed_vtx[v1 * 8u].xyz, 1.0)).xyz;
+            let w2 = (m * vec4<f32>(arp_ao_seed_vtx[v2 * 8u].xyz, 1.0)).xyz;
+            arp_ao_seed_cells(min(min(w0, w1), w2), max(max(w0, w1), w2));
+        }
+        return;
     }
-    let shade = clamp(1.0 - best / range_w, 0.0, 1.0);
-    textureStore(arp_ao_field, vec3i(i32(gid.x), i32(gid.y), i32(gid.z)),
-        vec4<f32>(shade, 0.0, 0.0, 1.0));
+    // The geometry-less records: their box is all the field will ever know.
+    let n_boxes = arrayLength(&arp_ao_seed_boxes) / 2u;
+    for (var bi = lid.x; bi < n_boxes; bi += 64u) {
+        arp_ao_seed_cells(arp_ao_seed_boxes[bi * 2u].xyz,
+            arp_ao_seed_boxes[bi * 2u + 1u].xyz);
+    }
+}
+
+// One chamfer pass. `flip` +1 walks the offsets as listed (forward); -1 walks
+// their negation (backward). `read_z` is the layer the pass reads; the caller
+// stores into the other layer. Out-of-range neighbours are skipped, not read.
+// WGSL opaque handles cannot be function parameters, so the two textures get
+// two copies of this loop -- each reads its own binding and nothing else.
+fn arp_ao_swept_a(gid: vec3<u32>, flip: i32) -> f32 {
+    let res = arp_ao_scratch.y;
+    let cell = arp_ao_build_cell();
+    let me = vec3<i32>(gid);
+    var d = textureLoad(arp_ao_dist_a_tex, me, 0).r;
+    for (var j: u32 = 0u; j < 13u; j = j + 1u) {
+        let q = me + flip * ARP_AO_SWEEP_OFF[j];
+        if (q.x < 0 || q.y < 0 || q.z < 0
+                || q.x >= i32(res) || q.y >= i32(res) || q.z >= i32(res)) {
+            continue;
+        }
+        let dn = textureLoad(arp_ao_dist_a_tex, q, 0).r;
+        d = min(d, dn + length(vec3<f32>(flip * ARP_AO_SWEEP_OFF[j]) * cell));
+    }
+    return d;
+}
+
+fn arp_ao_swept_b(gid: vec3<u32>, flip: i32) -> f32 {
+    let res = arp_ao_scratch.y;
+    let cell = arp_ao_build_cell();
+    let me = vec3<i32>(gid);
+    var d = textureLoad(arp_ao_dist_b_tex, me, 0).r;
+    for (var j: u32 = 0u; j < 13u; j = j + 1u) {
+        let q = me + flip * ARP_AO_SWEEP_OFF[j];
+        if (q.x < 0 || q.y < 0 || q.z < 0
+                || q.x >= i32(res) || q.y >= i32(res) || q.z >= i32(res)) {
+            continue;
+        }
+        let dn = textureLoad(arp_ao_dist_b_tex, q, 0).r;
+        d = min(d, dn + length(vec3<f32>(flip * ARP_AO_SWEEP_OFF[j]) * cell));
+    }
+    return d;
+}
+
+fn arp_ao_sweep_extent(gid: vec3<u32>) -> bool {
+    let res = arp_ao_scratch.y;
+    return gid.x < res && gid.y < res && gid.z < res;
+}
+
+@compute @workgroup_size(4, 4, 4)
+fn cs_dfao_sweep_fwd_ab(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (!arp_ao_sweep_extent(gid)) { return; }
+    let d = arp_ao_swept_a(gid, 1);
+    textureStore(arp_ao_dist_b, vec3<i32>(gid),
+        vec4<f32>(d, 0.0, 0.0, 1.0));
+}
+
+@compute @workgroup_size(4, 4, 4)
+fn cs_dfao_sweep_fwd_ba(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (!arp_ao_sweep_extent(gid)) { return; }
+    let d = arp_ao_swept_b(gid, 1);
+    textureStore(arp_ao_dist_a, vec3<i32>(gid),
+        vec4<f32>(d, 0.0, 0.0, 1.0));
+}
+
+@compute @workgroup_size(4, 4, 4)
+fn cs_dfao_sweep_bwd_ab(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (!arp_ao_sweep_extent(gid)) { return; }
+    let d = arp_ao_swept_a(gid, -1);
+    textureStore(arp_ao_dist_b, vec3<i32>(gid),
+        vec4<f32>(d, 0.0, 0.0, 1.0));
+}
+
+// The last chamfer pass and the encode in one dispatch: the value this cell
+// sweeps to from layer B IS the field's clearance, and the field's encoding is
+// the shipped one -- shade = clamp(1 - d/range_w), alpha 1 -- so cs_dfao_sample
+// reads the new field through the old decode untouched.
+@compute @workgroup_size(4, 4, 4)
+fn cs_dfao_encode(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (!arp_ao_sweep_extent(gid)) { return; }
+    let d = arp_ao_swept_b(gid, -1);
+    let scene_r = max(arp_ao_cam.eye.w, 1.0e-4);
+    let range_w = max(arp_ao_par.dfao_range * scene_r, 1.0e-4);
+    let shade = clamp(1.0 - d / range_w, 0.0, 1.0);
+    textureStore(arp_ao_field, vec3<i32>(gid), vec4<f32>(shade, 0.0, 0.0, 1.0));
 }
 
 // ---------------------------------------------------------------------------

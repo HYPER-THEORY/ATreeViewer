@@ -227,9 +227,10 @@ class ArpFrameContributionTest(unittest.TestCase):
     def test_a_stage_that_reports_no_liveness_is_not_accused(self):
         """Absence of a claim is not a confession.
 
-        ``advrender/post.py``, ``ao.py``, ``hiz.py`` and ``shadow.py`` report timings and
-        counters and no ``active`` key at all; a rule that read silence as deadness would
-        turn every healthy frame into a refused one.
+        ``advrender/post.py``, ``hiz.py`` and ``shadow.py`` report timings and
+        counters and no ``active`` key at all (``ao.py`` scopes one to its DFAO
+        lane since the build chain learned the cull's shape); a rule that read
+        silence as deadness would turn every healthy frame into a refused one.
         """
         quiet = _lying_stage("tonemap", [], True, None)
         quiet.stats_given = {"frames": 1}
