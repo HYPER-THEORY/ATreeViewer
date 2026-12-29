@@ -221,6 +221,13 @@ fn arp_ao_texel_world(cam: ArpCamera, eye: f32) -> vec2<f32> {
     );
 }
 
+// How far out along the tangent plane the first slice step lands, as a fraction
+// of gtao_radius. The relief inside it is the query surface's own: this canopy is
+// a swarm of alpha-clipped petal cards whose depth wobbles by several texels from
+// one pixel to the next, and a horizon booked there is speckle over every petal
+// instead of shadow in a crevice.
+const ARP_GTAO_MARCH_START: f32 = 0.25;
+
 // ---------------------------------------------------------------------------
 // cs_gtao -- GTAO
 //
@@ -237,14 +244,15 @@ fn arp_ao_texel_world(cam: ArpCamera, eye: f32) -> vec2<f32> {
 // The slice mean is the hemisphere estimate; gtao_power is the final exponent,
 // so the value is monotone in both knobs: a bigger radius only ever admits more
 // (and nearer-weighted) occluders, and the exponent acts on a [0,1] base. The
-// march terminates a slice on a bound rather than on a hit: a tap at march
-// distance sw cannot be worth more than scale_cap * (1 - sw / radius), that
-// ceiling falls with sw, and the slice keeps a max -- so once the running max
-// reaches the next step's ceiling the rest of the slice cannot move it and the
-// loop stops. The "stop on hit" test this note used to describe was unreachable:
-// decay is strictly under 1 at every step the loop can take, so dir_occ never
-// reached 1. An empty footprint costs one compare because the pyramid answers
-// with the far plane (skip empty regions).
+// slice starts at ARP_GTAO_MARCH_START of the radius rather than at the query
+// texel: a depth-only estimator cannot tell an occluder from the surface it
+// stands on until it has left that surface's own relief behind, and booking the
+// first steps made every petal of this alpha-card canopy occlude itself. The
+// march terminates a slice once it is saturated -- scale_cap bounds every
+// remaining tap and the slice keeps a max, so a slice at the cap cannot move.
+// It used to stop on the next step's decay instead; that bound is not a bound
+// (see the note at the break). An empty footprint costs one compare because the
+// pyramid answers with the far plane (skip empty regions).
 // ---------------------------------------------------------------------------
 @compute @workgroup_size(8, 8, 1)
 fn cs_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -281,9 +289,9 @@ fn cs_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
     let texel_x = max(arp_ao_texel_world(cam, s.eye).x, 1.0e-6);
     // The most any single tap can ever be worth: horizon is at most 1, the scale
     // clamp caps the product at min(gtao_scale, 1), and decay is at most 1. A slice
-    // that has already reached scale_cap * decay cannot be raised by a later step,
-    // because decay falls with the march distance and nothing else in the term does.
+    // that has already reached it cannot be raised by any later tap.
     let scale_cap = min(max(par.gtao_scale, 0.0), 1.0);
+    let march_start = radius * ARP_GTAO_MARCH_START;
     var occ_sum = 0.0;
     var used = 0.0;
     for (var k: u32 = 0u; k < ARP_MAX_SAMPLES; k = k + 1u) {
@@ -299,7 +307,8 @@ fn cs_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
         var dir_occ = 0.0;
         for (var m: u32 = 0u; m < ARP_MAX_STEPS; m = m + 1u) {
             if (m >= march_steps) { break; }
-            let step_world = (f32(m) + 0.5) / f32(march_steps) * radius;
+            let step_world = march_start + (f32(m) + 0.5) / f32(march_steps)
+                * (radius - march_start);
             let level = arp_ao_level_for(max(step_world / texel_x, 1.0),
                 arp_ao_hz);
             for (var side: u32 = 0u; side < 2u; side = side + 1u) {
@@ -345,13 +354,15 @@ fn cs_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let w = clamp(horizon * max(par.gtao_scale, 0.0), 0.0, 1.0) * decay;
                 if (w > dir_occ) { dir_occ = w; }
             }
-            // Terminate the slice on the bound, not on a hit: the next step sits at
-            // (m + 1.5) / 8 of the radius, so its decay -- the ceiling on everything
-            // it can book -- is 1 - (m + 1.5) / 8. Once dir_occ is at or above that,
-            // every remaining step is capped below the answer already in hand and the
-            // max cannot move. This is the same arithmetic the loop would run, so the
-            // lane it writes is bit for bit the lane the unbroken march writes.
-            if (dir_occ >= scale_cap * (1.0 - (f32(m) + 1.5) / f32(march_steps))) {
+            // Saturated, not merely hit: no later step can top scale_cap. The bound
+            // this break used to test -- the next step's decay, 1 - step / radius --
+            // is not a bound. lateral is the in-plane distance to the surface found
+            // at the march texel, and a wall leaning over the query point is found
+            // late along the march while standing close along the plane, so a later
+            // step books a decay larger than an earlier step's ceiling promised. The
+            // march distance bounds the screen offset, not the lateral offset, and
+            // the term is measured in the latter.
+            if (dir_occ >= scale_cap) {
                 break;
             }
         }

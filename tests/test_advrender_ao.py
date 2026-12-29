@@ -1102,6 +1102,66 @@ def shader_tap_weight(t, voxel, range_w, near):
     return min(max(ao_mod._f32(num / den), 0.0), 1.0)
 
 
+class TestGtaoMarchShape(unittest.TestCase):
+    """The GTAO slice starts outside the query surface's own relief, and stops on a
+    bound that is a bound.
+
+    ``README.md`` and the panel both list ``gtao.enable`` as live; the audit's row 4e
+    refused the claim on a whole-frame lever of ~2 LSB and a crop with no crevice in
+    it. The lane was never inert -- at a framing where the canopy fills the frame the
+    switch moves 5.90 LSB of the picture and 20.6 LSB of the body, and the 2 LSB the
+    row quoted is that number divided by a silhouette that covers 0.113 of the default
+    field. What it moved was the wrong thing: 97.7 per cent of slices booked a hit and
+    the hit came from the far end of the march, because the first steps land inside the
+    query texel's own footprint, and this canopy is a swarm of alpha-clipped petal cards
+    whose depth wobbles several texels from one pixel to the next. Every petal was
+    occluding itself, which reads as grime over the bright faces rather than shadow in a
+    crevice. These cases pin the shape that fixed it, because the shape is cheap to lose
+    and expensive to re-diagnose: an edit that "restores the near field" puts the speckle
+    back and every picture number in this file with it.
+    """
+
+    @staticmethod
+    def _gtao_body():
+        with open(os.path.join(SHADER_DIR, "arp_ao.wgsl"), encoding="utf-8") as handle:
+            text = handle.read()
+        body = text[text.index("fn cs_gtao("):]
+        return body[:body.index("\n}") + 2], text
+
+    def test_the_slice_starts_a_fraction_of_the_radius_out(self):
+        """Step 0 is not at the query texel, and the fraction is named and bounded."""
+        body, text = self._gtao_body()
+        match = re.search(r"const ARP_GTAO_MARCH_START: f32 = ([0-9.]+);", text)
+        self.assertIsNotNone(match, "cs_gtao no longer names its march start")
+        start = float(match.group(1))
+        self.assertGreater(start, 0.0,
+                           "a march that starts at the query texel books the surface's own "
+                           "relief as occlusion, which is the speckle this term replaced")
+        self.assertLessEqual(start, 0.5,
+                             "ARP_GTAO_MARCH_START %s skips half the hemisphere: the crevice "
+                             "the lane exists to find would go with it" % start)
+        self.assertEqual(1, body.count("let march_start = radius * ARP_GTAO_MARCH_START;"))
+        self.assertEqual(1, body.count(
+            "            let step_world = march_start + (f32(m) + 0.5) / f32(march_steps)"))
+
+    def test_the_slice_stops_on_saturation_and_not_on_a_distance_ceiling(self):
+        """The early exit may only use a bound the term actually obeys.
+
+        The break used to test the next step's decay, ``1 - step_world / radius``, on the
+        assumption that a tap is never nearer along the tangent plane than the distance
+        marched. ``lateral`` is the in-plane distance to the surface found at the march
+        texel, and a wall leaning over the query point is found late along the march while
+        standing close along the plane, so a later step can book a decay larger than an
+        earlier step's ceiling promised -- the exit could cut a slice that was still rising.
+        Only ``scale_cap`` bounds every remaining tap. A distance bound may come back with
+        a proof, and until then it is a wrong answer that runs.
+        """
+        body, _text = self._gtao_body()
+        self.assertEqual(1, body.count("if (dir_occ >= scale_cap) {"))
+        self.assertNotIn("scale_cap * (1.0 - ", body)
+        self.assertIn("let scale_cap = min(max(par.gtao_scale, 0.0), 1.0);", body)
+
+
 class TestDfaoTapKernelCPU(unittest.TestCase):
     """A DFAO hit is worth the angle its own voxel subtends, at every resolution.
 
@@ -2921,6 +2981,115 @@ class TestAoGpu(AoGpuCase):
         self.assertLessEqual(r[1], r[0])
         p = [values["p_mid"], values["p_big"]]
         self.assertLess(p[1], p[0])
+
+    def test_gtao_darkens_the_crevice_and_leaves_the_open_floor_clear(self):
+        """What ``gtao.enable`` being live has to mean on a picture.
+
+        A whole-frame lever cannot answer the audit's row 4e: the number is the same
+        statistic whether the term found a crevice or grime, and on the shipped asset it
+        is divided away by a silhouette that covers 0.113 of the field. So this case asks
+        the question the crop asks, on the analytic scene, where the answer is known in
+        advance: a flat floor has no hemisphere to lose, and the place where the floor
+        disappears into the wall of a box has one.
+
+        Measured here at 128x64, frame 2, DFAO and contact off so the lane is alone:
+
+        * the floor ten texels clear of the box reads exactly 1.0000, and the composited
+          picture is byte-identical there with the switch thrown;
+        * the ring of floor touching the box reads mean 0.967, fifth percentile 0.823,
+          minimum 0.696, and the picture goes 1.6 LSB darker on average and 30 LSB at the
+          worst texel;
+        * 1.4 per cent of the floor moves at all.
+
+        The last number is the one that keeps the term honest. Occlusion that darkens
+        every texel equally is a tint, and a tint is the neutral-density filter the
+        composite used to be (see ``test_advrender_ao_shading``); the lane earns its place
+        by being zero almost everywhere and deep where geometry meets.
+        """
+        env = self.env
+
+        def frames(**over):
+            pics = {}
+            lanes = {}
+            for tag, state in (("on", {"gtao.enable": True}),
+                               ("off", {"gtao.enable": False})):
+                merged = dict(over)
+                merged.update(state)
+                merged.setdefault("dfao.enable", False)
+                merged.setdefault("contact.enable", False)
+                ao = self.new_ao()
+                post = self.new_post()
+                ctx = env.make_ctx(base_state(**merged), 2)
+                run_stages(env, [ao, post], ctx)
+                pics[tag] = read_color(env).astype(np.float64)
+                if tag == "on":
+                    lanes["on"] = read_f16(
+                        env, ao._targets["gtao"]["texture"])[..., 0]
+                ao.dispose()
+                post.dispose()
+                self._stages.remove(ao)
+                self._stages.remove(post)
+            return pics, lanes
+
+        pics, lanes = frames()
+        amp = float(base_state().get("taa.jitter", 0.5))
+        cam = pack_camera(env.width, env.height, 2, amp)[0]
+        face = raster_scene(env.width, env.height, cam)["face"]
+        ground = face == 1
+        box = face >= 2
+        self.assertGreater(int(ground.sum()), 1000, "the fixture lost its floor")
+        lane = lanes["on"]
+        delta = np.abs(pics["on"] - pics["off"]).max(axis=2)
+        signed = (pics["on"] - pics["off"]).mean(axis=2)
+
+        open_floor = ground & ~self._dilate(box, 10)
+        crevice = ground & self._dilate(box, 1) & ~box
+        self.assertGreater(int(open_floor.sum()), 1000)
+        self.assertGreater(int(crevice.sum()), 30)
+
+        # No grime: a flat surface the box cannot reach is not occluded at all.
+        self.assertGreaterEqual(float(np.min(lane[open_floor])), 0.999,
+                                "GTAO darkens open floor %.4f texels from the box (min %.4f): "
+                                "the slice is booking the query surface's own relief, which is "
+                                "the speckle wash the march start exists to stop"
+                                % (10, float(np.min(lane[open_floor]))))
+        self.assertLessEqual(float(np.max(delta[open_floor])), 1.0,
+                             "the picture moved %.2f LSB on floor the hemisphere cannot see"
+                             % float(np.max(delta[open_floor])))
+
+        # A real crevice dip, and it survives the composite to the picture.
+        self.assertLessEqual(float(np.mean(lane[crevice])), 0.98,
+                             "the lane reads mean %.4f where the floor meets the wall: the "
+                             "term finds no occlusion at a contact the eye is drawn to, so "
+                             "the switch has nothing left to be live about"
+                             % float(np.mean(lane[crevice])))
+        self.assertLessEqual(float(np.min(lane[crevice])), 0.90)
+        self.assertLessEqual(float(np.mean(signed[crevice])), -1.0,
+                             "GTAO on brightens the crevice by %.3f LSB instead of darkening it"
+                             % float(np.mean(signed[crevice])))
+        self.assertGreaterEqual(float(np.max(delta[crevice])), 8.0,
+                                "the darkest crevice texel moves %.2f LSB of the picture, which "
+                                "is not a level a reviewer can find in a crop"
+                                % float(np.max(delta[crevice])))
+
+        # And it stays there: the darkening is a field, not a filter.
+        moved = float((delta[ground] > 0.0).mean())
+        self.assertLessEqual(moved, 0.10,
+                             "GTAO moved %.1f per cent of the floor, so the lane is a tint over "
+                             "the surface rather than shadow in the crevice" % (100.0 * moved))
+
+    @staticmethod
+    def _dilate(mask, steps):
+        """Grow a boolean mask by ``steps`` texels in the four cardinal directions."""
+        out = mask.copy()
+        for _ in range(steps):
+            nxt = out.copy()
+            nxt[1:, :] |= out[:-1, :]
+            nxt[:-1, :] |= out[1:, :]
+            nxt[:, 1:] |= out[:, :-1]
+            nxt[:, :-1] |= out[:, 1:]
+            out = nxt
+        return out
 
     def contact_texel(self):
         """A ground texel where the box meets the ground: the row just under the
