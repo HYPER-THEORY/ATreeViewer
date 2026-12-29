@@ -60,13 +60,18 @@
 // ---------------------------------------------------------------------------
 
 // group 0 binding 5 (the per-pass scratch lane of SPEC section 14's g0 table).
-// Sixteen bytes, all u32: everything the CPU had to decide for this frame and
-// that is not in the pinned ArpParams block.
+// Thirty-two bytes: everything the CPU had to decide for this frame and that is
+// not in the pinned ArpParams block. The four tail lanes pad the struct to a
+// multiple of 16, which is what a uniform binding has to be.
 struct ArpPostCtl {
     lanes: u32,           // bit0 gtao ran, bit1 dfao ran, bit2 contact ran
     srgb_target: u32,     // passed straight to finalize()
     frames: u32,          // frames present in the history read slot, >= 1
     smaa_active: u32,     // 1 when the SMAA path ran instead of TAA
+    blend: f32,           // cs_taa's history weight, scheduled by post.py
+    static_grid: u32,     // 1 when post.py proved the camera and params unmoved
+    pad2: u32,
+    pad3: u32,
 };
 
 @group(0) @binding(0) var<uniform> arp_post_cam: ArpCamera;
@@ -297,18 +302,58 @@ fn cs_composite_sky(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(arp_post_resolved, coord, arp_post_shaded(coord));
 }
 
+// One tap of cs_taa's canonical resample: the bilinear weight times the tap's own
+// coverage, with the colour premultiplied by it so the caller can divide the sum of
+// the colours by the sum of the coverages. A texel that carries NO sample is dropped
+// outright rather than averaged: advrender/raster.py's HDR_CLEAR is (0, 0, 0, 1), and
+// an alpha clipped quad leaves exactly that -- the clip discards the fragment in
+// arp_shade.wgsl while the visibility raster has already written the quad's depth, so
+// the texel reads as covered and black. Blending four of the neighbourhood's colours
+// across such a texel paints the clear into every texel that touches it, which is a
+// speck count the pass has no business adding; skipping it costs an interpolated
+// sample on the texels beside an unresolved one. A surface that is genuinely black in
+// linear light is skipped by the same test and keeps its own aligned colour instead of
+// a neighbour's, which is the cheaper of the two errors.
+fn arp_post_tap(tex: texture_2d<f32>, c: vec2i, hi: vec2i, w: f32) -> vec4<f32> {
+    let t = arp_post_load_clamped(tex, c, hi);
+    let live = select(0.0, 1.0, max(t.r, max(t.g, t.b)) > 0.0);
+    let cover = t.a * w * live;
+    return vec4<f32>(t.rgb * cover, cover);
+}
+
+// The guard box a history sample has to pass, spelled once so the static read and the
+// reprojected read are cut into the same box. The neighbourhood shrunk toward its own mid
+// by taa.clamp, then widened only far enough to hold the current sample: see the
+// taa.clamp paragraph in cs_taa for why each of the two halves is needed.
+fn arp_post_clamp_history(back: vec4<f32>, cur: vec4<f32>, bmin: vec3<f32>,
+    bmax: vec3<f32>, half: vec3<f32>) -> vec4<f32> {
+    let mid = (bmin + bmax) * 0.5;
+    return vec4<f32>(clamp(back.rgb, min(mid - half, cur.rgb),
+        max(mid + half, cur.rgb)), back.a);
+}
 // ---------------------------------------------------------------------------
 // cs_taa -- temporal accumulation without a motion vector buffer
 //
-// The current resolved texel unprojects through the JITTERED inverse (that is
-// where its own ray went), and reprojects through prev_view_proj, which SPEC
-// section 3 pins as the PREVIOUS frame's UNJITTERED matrix: the history slots
-// are written at current-pixel coordinates, so they are addressed in the
-// unjittered grid and the projection lands on the same texel while the camera
-// stands still. Sub-pixel differences between frames are exactly the noise the
-// blend is here to average. There is no motion vector buffer in ARP, and none
-// is needed: geometry cannot move between frames except with the camera, and
-// the camera handler decides when a jump invalidates the history.
+// The thread runs on the UNJITTERED grid: it accumulates the scene point the
+// camera would put at `coord` with no shear, and writes it back at `coord`, so a
+// scene point keeps one history slot and the displayed frame carries no shear
+// either. That costs one offset: the resolved image was rasterised through the
+// jittered view_proj, so the point at canonical coord is the texel at
+// coord + jitter, and the current sample is resampled there from the four texels
+// that straddle it, weighted by their coverage.
+// From that sample the pass unprojects through the JITTERED inverse -- that is
+// where its own ray went -- and reprojects through prev_view_proj, which SPEC
+// section 3 pins as the PREVIOUS frame's UNJITTERED matrix: a canonical address
+// in the previous frame, which is exactly how the history slots are addressed.
+// With the camera standing still the two agree to the texel, so what a still
+// frame accumulates is one picture instead of a sequence of translations of it.
+// Sub-pixel differences between frames are still what the blend is here to
+// average: the four taps sit at different fractional distances from the canonical
+// position as the shear moves, which is a spread of one texel around the point the
+// slot stands for, and that is the sample spread a temporal AA is for. There is no
+// motion vector buffer in ARP, and none is
+// needed: geometry cannot move between frames except with the camera, and the
+// camera handler decides when a jump invalidates the history.
 //
 // The lane is filled for THIS pass by advrender/post.py's _taa_camera_bytes, from
 // the matrix the stage recorded when it wrote the read slot, so the temporal pass
@@ -320,7 +365,8 @@ fn cs_composite_sky(@builtin(global_invocation_id) gid: vec3<u32>) {
 //     unjittered one measured here that holds: with the previous frame's shear in
 //     the lane the reprojected texel sits up to taa.jitter texels from the 3x3
 //     neighbourhood box that gates it, and the box pulls the sample back toward the
-//     current image. Unjittered, the reach is one texel and the box keeps it.
+//     current image. Unjittered, the reach is the one texel the resample straddles
+//     and the box keeps it.
 //   * A lane that is not a previous projection at all is invisible from outside.
 //     The reprojection either lands inside the window or it does not, and both the
 //     reject branch and a successful blend of a history that equals the current
@@ -330,19 +376,27 @@ fn cs_composite_sky(@builtin(global_invocation_id) gid: vec3<u32>) {
 //     each other on the tier D cherry, which is two blend weights that cannot agree
 //     unless neither blended with anything but the current image.
 //
-// Blend: w = min(taa.history, 1 - 1/frames), so frame 1 keeps only the current
-// image (the frames <= 1 branch never reads history, which is what makes the
-// first frame after a clear byte-equal to a cold-start first frame). The
-// history sample is pushed into the 3x3 neighbourhood box of the CURRENT image
-// -- scaled by taa.clamp around the box centre, so taa.clamp 1.0 is the plain
-// box -- which kills the ghost a moved edge would otherwise leave.
+// Blend: the weight arrives in ArpPostCtl.blend, scheduled by advrender/post.py's
+// blend_weight(), so the numbers the history tests band are numbers a CPU can
+// reproduce instead of a formula only the GPU runs. What the pass guarantees is the
+// shape: frame 1 keeps only the current image (the frames <= 1 branch never reads
+// history, which is what makes the first frame after a clear byte-equal to a
+// cold-start first frame), and the history sample is pushed into the 3x3
+// neighbourhood box of the CURRENT image -- scaled by taa.clamp about the current
+// sample and intersected with the box, so taa.clamp 1.0 is the plain box and the
+// frame is always inside its own guard -- which kills the ghost a moved edge would
+// otherwise leave without cutting the frame off the blend.
 //
-// The min() is an exponential average with a deliberate ceiling, so the weight
-// stops growing at 1 - 1/frames == taa.history and the fresh sample keeps
-// 1 - taa.history of the resolved image forever after. convergence_frames
-// reaching zero on the host means that schedule has saturated, not that the frame
-// has stopped moving; with no motion vectors, a bounded fresh share is what lets a
-// moving edge leave the history at all.
+// While the picture moves that weight is min(taa.history, 1 - 1/frames): an
+// exponential average with a deliberate ceiling, so it stops growing at
+// 1 - 1/frames == taa.history and the fresh sample keeps 1 - taa.history of the
+// resolved image forever after. convergence_frames reaching zero on the host means
+// that schedule has saturated, not that the frame has stopped moving; with no motion
+// vectors, a bounded fresh share is what lets a moving edge leave the history at all.
+// On a frame the host can prove is the last frame's camera and the last frame's
+// parameters there are no moving edges, and the ceiling is dropped for the estimator
+// the jitter sequence exists to feed: a fresh share of 1/frames, the plain mean of
+// the samples so far, which is what finally makes a still image stop moving.
 // ---------------------------------------------------------------------------
 @compute @workgroup_size(8, 8, 1)
 fn cs_taa(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -353,52 +407,150 @@ fn cs_taa(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let coord = vec2i(i32(gid.x), i32(gid.y));
-    let cur = textureLoad(arp_post_resolved_tex, coord, 0);
+    let hi = vec2i(i32(size.x) - 1, i32(size.y) - 1);
+    // Canonical addressing. The history slot of a scene point has to stay put, so
+    // this thread accumulates the point the UNJITTERED camera puts at `coord` and
+    // writes it back at `coord`. The resolved image carries the shear in its
+    // view_proj, which moved that scene point to coord + jitter, so the sample is
+    // RESAMPLED at coord + jitter: the four texels that straddle it, blended by
+    // their distance, weighted by their own coverage. The centroid of a bilinear
+    // pair is exactly the requested position for either fractional weight, so the
+    // canonical grid is reached without a shift that changes between frames -- a
+    // nearest-texel gather would leave up to half a texel of translation riding on
+    // the sequence, which is a wobble the accumulation then has to average instead
+    // of a sample spread it gets to keep. With taa.jitter at zero the offset is
+    // zero, the first tap carries the whole weight and the read is the aligned
+    // texel, byte for byte.
+    let g = vec2<f32>(coord) + cam.jitter.xy;
+    let p0 = vec2i(i32(floor(g.x)), i32(floor(g.y)));
+    let fr = g - vec2<f32>(p0);
+    let src = clamp(vec2i(i32(round(g.x)), i32(round(g.y))), vec2i(0, 0), hi);
+    var acc = vec4<f32>(0.0);
+    acc = acc + arp_post_tap(arp_post_resolved_tex, p0, hi,
+        (1.0 - fr.x) * (1.0 - fr.y));
+    acc = acc + arp_post_tap(arp_post_resolved_tex, p0 + vec2i(1, 0), hi,
+        fr.x * (1.0 - fr.y));
+    acc = acc + arp_post_tap(arp_post_resolved_tex, p0 + vec2i(0, 1), hi,
+        (1.0 - fr.x) * fr.y);
+    acc = acc + arp_post_tap(arp_post_resolved_tex, p0 + vec2i(1, 1), hi,
+        fr.x * fr.y);
+    var cur = vec4<f32>(acc.rgb / max(acc.a, 1.0e-4), acc.a);
+    if (acc.a <= 1.0e-4) {
+        // Nothing around the canonical position carries a sample. The aligned
+        // texel is the honest answer, and it is the same read this pass made
+        // before the resample existed.
+        cur = textureLoad(arp_post_resolved_tex, clamp(coord, vec2i(0, 0), hi), 0);
+    }
     if (arp_post_ctl.frames <= 1u) {
         textureStore(arp_post_history_out, coord, cur);   // cold start: current only
         return;
     }
     var hist = cur;
-    let window = textureLoad(arp_post_depth, coord, 0);
-    if (!arp_post_is_sky(window)) {
-        let world = arp_world_from_depth(cam, coord, window);
-        let prev = cam.prev_view_proj * vec4<f32>(world, 1.0);
-        if (abs(prev.w) > 1.0e-5) {
-            let u = prev.x / prev.w * 0.5 + 0.5;
-            let v = 0.5 - prev.y / prev.w * 0.5;
-            if (u >= 0.0 && u < 1.0 && v >= 0.0 && v < 1.0) {
-                let pc = vec2i(i32(u * cam.screen.x), i32(v * cam.screen.y));
-                let back = textureLoad(arp_post_history_tex, pc, 0);
-                // 3x3 neighbourhood box of the current image (9 loads).
-                var bmin = cur.rgb;
-                var bmax = cur.rgb;
-                let hi = vec2i(i32(size.x) - 1, i32(size.y) - 1);
-                for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
-                    for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
-                        let nrgb = arp_post_load_clamped(arp_post_resolved_tex,
-                            coord + vec2i(dx, dy), hi).rgb;
-                        bmin = min(bmin, nrgb);
-                        bmax = max(bmax, nrgb);
-                    }
+    // Where the neighbourhood box is cut, and what is allowed into it. Both choices are the
+    // same claim -- the bounds a history sample is cut against have to be the bounds the
+    // NEXT frame cuts it against, or the cut chases the picture it exists to smooth.
+    //
+    // A moving frame cuts the box around `src`: that texel is where the current sample was
+    // gathered from and where the reprojection starts, so the box and the sample agree. A
+    // frame the host proved still has a better anchor available. `src` is
+    // round(coord + jitter), and the shear crosses a rounding boundary as the sequence
+    // walks, so a src-centred box steps a whole texel sideways on a picture that is not
+    // moving at all -- and because the output IS the box-clamped history, the step drags
+    // the accumulated image with it whatever the weight says. Measured on the tier D cherry
+    // with the weight pinned at 1.0, where no fresh sample can reach the output at all: a
+    // src-centred box still moved the frame by 0.79 LSB per pair, which is the whole
+    // temporal floor of the shipped schedule, so the drag was the floor and not the weight.
+    let box_at = select(src, coord, arp_post_ctl.static_grid != 0u);
+    // The 9 loads of the current image around that anchor, min and max per channel. They are
+    // NOT seeded with cur: cur is a weighted mean of four texels inside this window, so it
+    // already sits between the extremes, and letting it into the box would move both the mid
+    // and the width of the band with the shear -- the same motion the anchor removes. The
+    // widen step below is what protects a sample the coverage renormalisation pushed out.
+    let centre = arp_post_load_clamped(arp_post_resolved_tex, box_at, hi).rgb;
+    var bmin = centre;
+    var bmax = centre;
+    for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+        for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+            let nrgb = arp_post_load_clamped(arp_post_resolved_tex,
+                box_at + vec2i(dx, dy), hi).rgb;
+            bmin = min(bmin, nrgb);
+            bmax = max(bmax, nrgb);
+        }
+    }
+    // taa.clamp shrinks the neighbourhood box toward its own mid, and the shrunken box
+    // is then widened only as far as the current sample, which keeps the two properties
+    // the guard needs and which the shipped spelling had neither of.
+    //
+    // Scaled about the mid rather than about cur, because a band centred on this frame's own
+    // sample moves whenever the sample moves. cur is a different blend of the same texels on
+    // every frame of a static shot, so a cur-centred band walked with it and pulled the
+    // accumulated image back onto the current frame whatever the weight said. Measured, tier
+    // D cherry fitted at 1280x720, twelve sampled frames of a static camera: cur-centred, the
+    // temporal floor sat at 0.99 LSB with taa.history 0.85, which is a fresh share of 3.1 per
+    // cent, and at 0.99 again with the weight at 0.0 -- a blend weight that changes nothing
+    // cannot be a blend. Mid-centred, the same series reads 0.0049 at taa.jitter 0.0, where
+    // cur is constant, and see the temporal line for the shipped jitter.
+    //
+    // Widened to hold cur, because a saturated step puts the current sample AT a box end
+    // and a box that does not contain the frame's own value has no fixed point: shrinking
+    // to taa.clamp 0.35 cut cur off its own box and every converged edge texel landed 28
+    // per cent into its neighbour. Measured on the same cherry with every AO term, the
+    // shadow map and the jitter off, so one frozen sample is the whole input, the frame at
+    // taa.history 0.0 carries 4.4591 of edge energy and the frame at the default 0.85
+    // carried 3.0595 -- 31 per cent of a picture no filter was asked to touch.
+    //
+    // Both anchors of the knob survive: taa.clamp 1.0 makes half the whole neighbourhood
+    // range, so the guard IS the plain box and only a history sample outside the local
+    // neighbourhood is cut, and a tight setting still refuses a stale sample -- it refuses it
+    // toward the local neighbourhood instead of toward wherever this frame's resample happened
+    // to land. The 0.05 is a guard on the
+    // width of that box, not a floor the parameter is allowed to disagree with: half would
+    // otherwise be the bare 1.0e-4 the line ends with, which is a box no history sample
+    // survives rather than an error. params.py publishes 0.05 as taa.clamp's minimum, so no
+    // value the CLI accepts reaches this max() at all, and the row's bottom stop is the
+    // tightest box this pass can be asked for.
+    let half = (bmax - bmin) * 0.5 * max(par.taa_clamp, 0.05) + vec3<f32>(1.0e-4);
+    if (arp_post_ctl.static_grid != 0u) {
+        // The host proved this frame is the previous frame's camera with the previous
+        // frame's parameters, so the canonical grid did not move and a scene point sits
+        // in the slot it was in last frame: this thread's own coordinate. Skipping the
+        // trip is not an optimisation, it is the other half of the settling fix. The
+        // world point a reprojection starts from comes from the depth of the ROUNDED
+        // texel `src`, which stands at canonical coord + (src - coord - jitter), up to
+        // half a texel off the position this thread represents, so the round trip lands
+        // on `coord` or on a neighbour depending on where the frame's shear happens to
+        // sit -- and a neighbour's history is a different scene point at every edge.
+        // That was the floor under the temporal line: eleven pairs of a static shot
+        // sitting at ~1.0 LSB from the first to the last, while the weight says 3.1 per
+        // cent of a fresh sample should reach the picture at all. The box still applies,
+        // so a sample written before the camera stopped has to pass it to be used.
+        hist = arp_post_clamp_history(
+            textureLoad(arp_post_history_tex, coord, 0), cur, bmin, bmax, half);
+    } else {
+        let window = textureLoad(arp_post_depth, src, 0);
+        if (!arp_post_is_sky(window)) {
+            let world = arp_world_from_depth(cam, src, window);
+            let prev = cam.prev_view_proj * vec4<f32>(world, 1.0);
+            if (abs(prev.w) > 1.0e-5) {
+                let u = prev.x / prev.w * 0.5 + 0.5;
+                let v = 0.5 - prev.y / prev.w * 0.5;
+                if (u >= 0.0 && u < 1.0 && v >= 0.0 && v < 1.0) {
+                    // Texel centres land on u * width - 0.5, which for a still camera
+                    // is the integer the thread started from: the value sits exactly on
+                    // the .5 boundary that i32() truncates. Truncating there is not a
+                    // rounding choice, it is a coin flip resolved by float error, and
+                    // half the frame stepped one texel up and left.
+                    let pc = clamp(vec2i(i32(round(u * cam.screen.x - 0.5)),
+                                         i32(round(v * cam.screen.y - 0.5))),
+                                   vec2i(0, 0), hi);
+                    hist = arp_post_clamp_history(
+                        textureLoad(arp_post_history_tex, pc, 0), cur, bmin, bmax, half);
                 }
-                // taa.clamp grows or shrinks the box around its centre before
-                // the history sample is cut into it. The 0.05 is a guard on the
-                // width of that box, not a floor the parameter is allowed to
-                // disagree with: half would otherwise be the bare 1.0e-4 the line
-                // ends with, which is a box no history sample survives rather than
-                // an error. params.py publishes 0.05 as taa.clamp's minimum, so no
-                // value the CLI accepts reaches this max() at all, and the row's
-                // bottom stop is the tightest box this pass can be asked for.
-                let mid = (bmin + bmax) * 0.5;
-                let half = (bmax - bmin) * 0.5 * max(par.taa_clamp, 0.05)
-                    + vec3<f32>(1.0e-4);
-                hist = vec4<f32>(clamp(back.rgb, mid - half, mid + half), back.a);
             }
         }
     }
-    let w = min(par.taa_history, 1.0 - 1.0 / f32(arp_post_ctl.frames));
-    let mixed = mix(cur, hist, clamp(w, 0.0, 1.0));
-    textureStore(arp_post_history_out, coord, mixed);
+    let mixed = mix(cur, hist, clamp(arp_post_ctl.blend, 0.0, 1.0));
+    textureStore(arp_post_history_out, coord, vec4<f32>(mixed.rgb, select(mixed.a, clamp(arp_post_ctl.blend, 0.0, 1.0), arp_post_ctl.frames > 1u)));
 }
 
 // ---------------------------------------------------------------------------

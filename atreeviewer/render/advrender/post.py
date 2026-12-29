@@ -107,6 +107,54 @@ FRAMES_CAP = 4096
 CAMERA_VIEW_LANES = slice(0, 16)
 CAMERA_PROJ_LANES = slice(16, 32)
 CAMERA_PREV_LANES = slice(64, 80)
+CAMERA_JITTER_LANES = slice(88, 92)
+
+#: The ``ArpCamera`` ranges that say *where the camera is*, as opposed to where this
+#: frame's sample sits inside it. ``view_proj`` (32..48) and ``inv_view_proj``
+#: (48..64) are the products ``pack_camera`` shears by the jitter, the pair at 88..92
+#: is the jitter and the frame counter outright, and 64..80 is this stage's own
+#: record of the last frame -- all four move on two consecutive frames of a static
+#: shot, which is exactly the frame pair a still-frame test has to call the same.
+#: What is left is the two unjittered factors, the eye and scene radius, the viewport,
+#: and the depth window with the texel size derived from them.
+CAMERA_POSE_LANES = (slice(0, 32), slice(80, 88), slice(92, 96))
+
+#: The exponent ``taa.history``'s motion allowance is raised to on a still frame.
+#: Two keeps the parameter a live switch -- at 0.0 the allowance is still 1.0 and
+#: nothing accumulates -- while at the shipped 0.85 it is 2.25 per cent, which by
+#: the time the history holds 44 frames is *below* the 1/frames the plain mean is
+#: already admitting, so the floor only ever binds at the far end of a long still
+#: and never stops the average from converging. Measured, tier D cherry at
+#: 1280x720: eleven consecutive sampled frames of a static camera moved 2.02 LSB at
+#: the shipped ceiling of 15 per cent and 0.20 LSB here, which is the difference
+#: between a temporal line that reads SETTLED and one that does not.
+STILL_ALLOWANCE_POWER = 2.0
+
+
+def blend_weight(history, frames, still):
+    """``cs_taa``'s history weight for one frame, as a float in [0, 1].
+
+    The whole blend schedule lives here rather than in the shader so the numbers the
+    history tests band can be reproduced on a CPU instead of inferred from pixels.
+
+    While anything moves, ``min(taa.history, 1 - 1/frames)``: an exponential average
+    whose ceiling is the parameter, so a moving edge leaves the history at all. On a
+    frame the stage can prove is the previous frame's camera and the previous frame's
+    parameters there is no moving edge to answer for, and the ceiling comes off in
+    favour of the estimator the jitter sequence exists to feed -- the plain mean of
+    the samples so far, which is ``1 - 1/frames`` at the ramp's start and tends to 1.
+    What is left of ``1 - taa.history`` after being raised to
+    :data:`STILL_ALLOWANCE_POWER` is the fresh share that survives, so a still frame
+    keeps answering a relight the host cannot see instead of freezing, and so
+    ``taa.history`` at 0.0 still means "do not blend with anything".
+    """
+    h = max(0.0, min(float(history), 1.0))
+    count = max(1, int(frames))
+    plain = 1.0 - 1.0 / count
+    if not still:
+        return max(0.0, min(1.0, min(h, plain)))
+    fresh = max(1.0 / count, (1.0 - h) ** STILL_ALLOWANCE_POWER)
+    return max(0.0, min(1.0, 1.0 - fresh))
 
 
 def unjittered_view_proj(cam):
@@ -127,6 +175,27 @@ def unjittered_view_proj(cam):
     view = lanes[CAMERA_VIEW_LANES].reshape(4, 4).T
     proj = lanes[CAMERA_PROJ_LANES].reshape(4, 4).T
     return np.ascontiguousarray((proj @ view).T.reshape(-1), dtype=np.float32)
+
+
+def pose_key(cam, par=None):
+    """The bytes that name a frame's viewpoint, or ``None`` for a short block.
+
+    The comparison :meth:`PostStage._frame_is_still` makes, spelled out so a test can
+    ask the same question of two camera blocks without a GPU. Jittered and
+    stage-recorded lanes are cut (see :data:`CAMERA_POSE_LANES`); ``par`` -- the packed
+    params block, when the caller has it -- is appended because a light the user moves
+    changes the picture without moving the camera, and a still frame is a licence to
+    trust the old history, so it has to mean the old picture too.
+    """
+    lanes = np.asarray(cam, dtype=np.float32).reshape(-1)
+    if lanes.size < 96:
+        return None
+    parts = [np.ascontiguousarray(lanes[s], dtype=np.float32).tobytes()
+             for s in CAMERA_POSE_LANES]
+    if par is not None:
+        extra = np.asarray(par, dtype=np.float32).reshape(-1)
+        parts.append(extra.tobytes())
+    return b"".join(parts)
 
 _UF_FS = wgpu.ShaderStage.FRAGMENT
 _UF_CS = wgpu.ShaderStage.COMPUTE
@@ -237,8 +306,10 @@ def occlusion_apply(occ, reach=None):
 __all__ = ["PostStage", "POST_SHADER", "POST_INCLUDES", "FRAMES_CAP",
            "JUMP_EYE_FRAC", "JUMP_VIEW_MAX", "JUMP_FOV_RATIO",
            "CAMERA_VIEW_LANES", "CAMERA_PROJ_LANES", "CAMERA_PREV_LANES",
+           "CAMERA_JITTER_LANES", "CAMERA_POSE_LANES", "STILL_ALLOWANCE_POWER",
            "light_defaults", "ambient_reach", "occlusion_value",
-           "occlusion_apply", "unjittered_view_proj"]
+           "occlusion_apply", "unjittered_view_proj", "blend_weight",
+           "pose_key"]
 
 
 def _val(state: Dict[str, Any], key: str, default):
@@ -307,6 +378,9 @@ class PostStage:
         self._last_scene_revision: Optional[int] = None
         self._last_cam = None       # (eye3, view16, p11) of the last frame
         self._prev_base = None      # unjittered view_proj of the last TAA frame
+        self._still_key = None      # camera+params bytes of the last frame
+        self._last_blend = 0.0      # the weight the last TAA frame was handed
+        self._last_still = False    # whether that frame was proved still
         self._frames_total = 0
         self._clears = 0
         self._notes: List[str] = []
@@ -475,18 +549,45 @@ class PostStage:
         self._queue.write_buffer(buf, 0, data)
         return buf
 
-    def _ctl(self, key: str, lanes: int, srgb: int, frames: int, smaa: int):
-        data = np.array([lanes, srgb, frames, smaa], dtype=np.uint32).tobytes()
-        return self._uniform(key, data, 16)
+    def _ctl(self, key: str, lanes: int, srgb: int, frames: int, smaa: int,
+             blend: float = 0.0, still: bool = False):
+        """ArpPostCtl, eight lanes, thirty-two bytes.
+
+        ``blend`` travels as the float32 bit pattern in lane 4 and ``still`` as a 0/1 in
+        lane 5, which is ``cs_taa``'s licence to read the history at its own coordinate
+        instead of reprojecting; the two lanes behind them are the padding that makes the
+        uniform a multiple of 16. Passes that neither blend nor reproject read 0.0 and 0
+        and never look.
+        """
+        bits = int(np.frombuffer(np.float32(blend).tobytes(), np.uint32)[0])
+        data = np.array([lanes, srgb, frames, smaa, bits, 1 if still else 0, 0, 0],
+                        dtype=np.uint32).tobytes()
+        return self._uniform(key, data, 32)
 
     # -- history bookkeeping --------------------------------------------------------
 
     def _clear(self, reason: str) -> None:
         self._accum = 0
         self._prev_base = None      # nothing left for it to reproject onto
+        self._still_key = None      # a cleared history is not the last picture
         self._read, self._write = "history_a", "history_b"
         self._clears += 1
         self._notes.append("arp post: history cleared (%s)" % reason)
+
+    def _frame_is_still(self, cam: np.ndarray, par_arr: np.ndarray) -> bool:
+        """Whether this frame shows the same picture as the one in the read slot.
+
+        True only when the pose bytes (:func:`pose_key`) and the params block match the
+        previous frame's *and* the read slot really holds the previous frame, which is
+        what ``self._accum > 0`` after this frame's clear gates guarantees. A camera
+        that creeps below the jump thresholds still changes these bytes, so a slow dolly
+        is never mistaken for a tripod; a fixed camera with a walking jitter phase is.
+        """
+        key = pose_key(cam, par_arr)
+        previous = self._still_key
+        self._still_key = key
+        return key is not None and previous is not None and key == previous \
+            and self._accum > 0
 
     def _camera_jumped(self, cam: np.ndarray) -> bool:
         eye = cam[80:83].copy()
@@ -800,6 +901,11 @@ class PostStage:
         self._uniform("params", par_arr.tobytes(), 256)
         if self._camera_jumped(cam):
             self._clear("camera jump")
+        # Asked after every clear gate above, so _accum still describes the slot this
+        # frame reads. Tracked even when TAA is off: the flag is a claim about the
+        # picture, not about the pass that would use it.
+        still = self._frame_is_still(cam, par_arr)
+        self._last_still = still
 
         # AO lanes: an explicit mask on ctx (dev6/tests) wins, else the lanes
         # are whichever views the AO stage published. A lane whose bit is set
@@ -870,11 +976,15 @@ class PostStage:
             self._ensure_history_views(targets)
             if depth_view is None:
                 raise _Aborted("arp post skipped: taa needs the arp depth view")
+            history = float(_val(getattr(ctx, "state", None) or {},
+                                 "taa.history", 0.85))
+            blend = blend_weight(history, frames, still)
+            self._last_blend = blend
             taa = self._compute_pipeline("taa", "cs_taa")
             group0 = self._bind("taa", 0, {
                 0: self._uniform("camera_taa", self._taa_camera_bytes(cam), 384),
                 1: self._buffers["params"],
-                5: self._ctl("ctl_taa", lanes, srgb, frames, 0)})
+                5: self._ctl("ctl_taa", lanes, srgb, frames, 0, blend, still)})
             group3 = self._bind("taa", 3, {
                 4: self._view("resolved"), 5: depth_view,
                 6: self._views[self._read]})
@@ -926,6 +1036,7 @@ class PostStage:
                 (time.perf_counter() - t0) * 1000.0, 3)
             tone_in = self._view("resolved")
             smaa_active = 1
+            self._last_blend = 0.0   # nothing blended this frame
 
         # 3) tone + one display encode into the existing single-sample target.
         color_format = str(getattr(ctx, "target_format", "")
@@ -1034,6 +1145,11 @@ class PostStage:
             "frames": self._frames_total,
             "history_frames": self._accum,
             "history_clears": self._clears,
+            # The blend weight the last TAA frame was handed and whether a still-frame
+            # proof earned the plain-mean schedule. A temporal line that will not settle
+            # is a weight question, so the answer has to be readable without a pixel.
+            "blend_weight": round(float(self._last_blend), 6),
+            "still_frame": bool(self._last_still),
             "frames_to_convergence": self.frames_to_convergence(),
             # The bind-group cache ledger, same shape as ``AoStage.stats()``: ``builds`` is
             # what this stage used to pay once per frame, ``cached`` the resident identity sets.
