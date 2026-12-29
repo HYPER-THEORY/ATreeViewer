@@ -4020,7 +4020,7 @@ class ViewerRenderer:
             "frames": int(self._arp_frames),
             # Reads that took the picture as it stood instead of drawing the rest of the
             # history first: the count behind the note lane, and the number a caller checks
-            # to learn that a 2.7 frame rate came from a paint, not from the renderer.
+            # to learn that a 3.5 frame rate came from a paint, not from the renderer.
             "readback_unconverged": int(getattr(self, "_arp_readback_unconverged", 0)),
             # The keys the caller moved away from the table's defaults, never all 49: the
             # full state is the ``arp`` verb's answer, and a stats block that carried it
@@ -4786,13 +4786,17 @@ class ViewerRenderer:
         the accumulation still wants before the copy. ``False`` is for a caller that has a
         pump and is using it: ``ui/viewport_tab.py`` rides the same accumulation out across
         its own ticks (``_pump_arp_convergence``), so a blit that also caught up inline paid
-        for the frames twice. Paying twice is not a small tax: measured on the 146 leaf cherry
-        tree at 1280x720 with the tab presenting through the bitmap route, one presented frame
-        costs 390 ms of wall clock and delivers 2.7 frames a second with the catch-up, and 21 ms
-        and 51 frames a second without it, while ``stats()["arp"]["frames"]`` advances 32 per
-        presented frame against 1. The HUD cannot see the difference because ``last_frame_ms``
-        brackets one encode, which is the shape of the complaint that a laggy window keeps
-        reporting 11 ms. A readback that declines the catch-up says so where a caller can
+        for the frames twice. Paying twice is not a small tax, and the number is a window
+        measurement rather than a harness one: the 146 leaf cherry tree at 1280x720, the
+        shipped ``MainWindow`` presenting through the bitmap route with an orbit under way and
+        the card warm at 2520 MHz, a presented frame cost 292 ms of wall clock at 3.5 frames a
+        second with the catch-up and 13.7 ms at 58 frames a second without it, while
+        ``stats()["arp"]["frames"]`` advanced 32 per presented frame against 1. The old HUD
+        could not see the difference because ``last_frame_ms`` brackets one encode -- 11.7 ms
+        median on that same route -- which is the shape of the complaint that a laggy window
+        keeps reporting 11 ms. The row is fed from the tab's presentation clock now, so it
+        moves with the tick that delivers the frame instead of with the draw inside it.
+        A readback that declines the catch-up says so where a caller can
         read it: the ``arp`` note lane gains the line and
         ``stats()["arp"]["readback_unconverged"]`` counts them, so an unsettled picture is
         never mistaken for a settled one.
@@ -4803,9 +4807,11 @@ class ViewerRenderer:
         if self._frame_target != "internal":
             # The frame the caller means is the one that went to the canvas, and the
             # readable target never saw it: it holds whatever offscreen frame came before.
-            # So draw it where it can be read. The paint path of an attached canvas never
-            # arrives here -- ``render_to_canvas`` does not read back -- which leaves this
-            # repaint costing a frame only for a caller that asked for the pixels.
+            # So draw it where it can be read. Only a presentation that drew into an
+            # attached canvas leaves an external target behind for a later read; the
+            # Windows route in ``ui/viewport_tab.py`` draws offscreen and blits a read of
+            # that same internal target, so its per-frame blit takes no repaint here at all
+            # (``_readback_repaints`` stays 0 across a live orbit).
             self._readback_repaints += 1
             self._render(self._color_view, width, height)
         # An ARP picture is accumulated over frames, and a caller that downloads it has no

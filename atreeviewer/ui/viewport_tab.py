@@ -79,9 +79,13 @@ FIRST_FRAME_ATTEMPTS = 8
 #: rather than rendering forever.
 FIRST_FRAME_BUDGET_MS = 250.0
 #: Extra frames the pump may keep alive for an accumulating side pipeline (SPEC.md 7.2).
-#: ARP wants one frame per history step, up to 32 of them, so the bound is that target with
-#: room for a resized or interrupted run, and it is a *cap*, not a wait: when it is spent the
-#: ordinary idle halt stands exactly as it does today and the tab reports the shortfall.
+#: ARP wants one frame per history step, up to 32 of them, and the pump now buys exactly one per
+#: tick -- the presentation read declines the renderer's inline catch-up, see
+#: :meth:`ViewportTab._blit_bitmap` -- so the bound is that target with room for a resized or
+#: interrupted run.  It counts asks since the last request that came from something other than the
+#: pump (:meth:`ViewportTab.mark_dirty`), so a long drag cannot spend the allowance of the frame
+#: that ends it.  It is a *cap*, not a wait: when it is spent the ordinary idle halt stands exactly
+#: as it does today and the tab reports the shortfall.
 ARP_CONVERGENCE_ASKS = 48
 #: Wheel delta for one notch, in the units ``OrbitCamera.zoom`` expects.
 WHEEL_UNIT = 120.0
@@ -94,6 +98,13 @@ FLY_STEPS = 12
 #: measure it".  The interactive pump sends ``False``; :meth:`ViewportTab.last_pixels` is the
 #: only sender of ``True``, so an on-screen frame never enters the pixel statistics.
 EVIDENCE_KWARG = "pixel_evidence"
+#: Keyword :meth:`atreeviewer.render.renderer.ViewerRenderer.read_pixels` takes to say "give me
+#: the target as it stands, do not draw the rest of the accumulation first".  The pump owns that
+#: catch-up (:meth:`_pump_arp_convergence`), so a presentation that also caught up inline paid for
+#: the same frames twice -- measured at 31 extra ARP frames per presented frame.  A frame source
+#: whose readback does not declare the keyword is called the old way and the fact is counted in
+#: :meth:`arp_convergence_state`, never assumed away.
+CONVERGE_KWARG = "converge"
 #: Seconds a refused camera probe is held before the route is worked out again. A
 #: refusal is a state of the session, not a fact about the controller: an async load
 #: that has not finished says no, and the session that answers yes a moment later has to
@@ -213,6 +224,38 @@ class ViewportTab(QWidget):
         self._arp_convergence_frames = 0
         self._arp_convergence_stops = 0
         self._arp_convergence_note = ""
+        #: ``frame_count`` of the frame whose pump tick found the history full, ``0`` before one.
+        self._arp_convergence_settled_at = 0
+        #: Largest countdown seen in the current run, so "needed per tick" is readable.
+        self._arp_convergence_last_wanted = 0
+        #: Frames this tab presented while its readback declined the renderer's inline
+        #: catch-up.  The count that says the pump, not the blit, owns the accumulation.
+        self._arp_readbacks_declined = 0
+        #: Presentations where the frame source had no way to decline, so the blit paid for
+        #: the whole history inline anyway.  Reported, never retried.
+        self._arp_readbacks_inline = 0
+        #: Whether THIS frame's presentation read declined the catch-up, cleared before the blit.
+        #: The pump needs the fact, not the lifetime count, to know that the picture it is
+        #: looking at was taken short by this tab and not by a source without the door.
+        self._arp_blit_declined = False
+        #: The sentence published while the picture on screen was read short, pinned at the
+        #: first declined read of a run so a drag costs the status bar one line and not thirty,
+        #: and cleared by the tick that fills the history so it never outlives the claim.
+        self._arp_read_note = ""
+        #: The countdown that sentence was pinned at, ``0`` when nothing is owed.
+        self._arp_run_short_wanted = 0
+        #: Set when a note line appeared or disappeared outside a frame reply, so
+        #: :meth:`_apply_frame` republishes the lane at the tail of the very tick that moved it.
+        self._arp_notes_stale = False
+        #: True only while :meth:`_pump_arp_convergence` asks for its own next tick, which is
+        #: what lets :meth:`mark_dirty` tell a person's interaction from the pump's bookkeeping.
+        self._arming_own_ask = False
+        #: Wall clock milliseconds of the tick that produced the frame now on screen, measured
+        #: by this tab around everything it does for that frame.  See :meth:`presented_frame_ms`.
+        self._presented_ms = 0.0
+        # ``(holder, honored)`` for the ``converge`` keyword of the pixel readback, so the
+        # signature is inspected once per frame source and not once per presented frame.
+        self._converge_capability: Tuple[Any, bool] = (None, False)
         # True once the controller itself handed over a channel list, so the asset
         # capability fallback below stops overriding it.
         self._channels_from_controller = False
@@ -1304,7 +1347,7 @@ class ViewportTab(QWidget):
         self._canvas_present = "none"
         return self._canvas_present
 
-    def _readback_array(self, reuse: bool = True) -> Any:
+    def _readback_array(self, reuse: bool = True, converge: bool = True) -> Any:
         """Pixels the frame source read back from the frame it just drew.
 
         Readback belongs to the frame source, never to this tab: the documented
@@ -1322,21 +1365,73 @@ class ViewportTab(QWidget):
         drops it because the route that produced the held array is gone.  ``reuse=False`` is
         for a caller that has just drawn a frame this tab does not count (an export): reusing
         the held array there could hand back the frame before that one.
+
+        ``converge`` is handed to the frame source as :data:`CONVERGE_KWARG` when its readback
+        declares that keyword.  ``True`` -- the default, and the whole behaviour of a source that
+        does not know the word -- lets the source draw the frames an accumulating picture still
+        wants before it copies, which is what a screenshot or a test needs and what a presentation
+        must not pay for.  A declined read is deliberately not memoized here: the array describes a
+        history that is still filling, and the next tick's read has to come from the device.  The
+        source memoizes its own read against the frame, so a declined read that lands twice in one
+        frame costs nothing extra anyway.
         """
         memo = self._readback_memo
-        if reuse and memo is not None and memo[0] == self._frame_count:
+        if reuse and converge and memo is not None and memo[0] == self._frame_count:
             return memo[1]
         for holder in self._target_holders():
-            array = facade_value(holder, ("read_pixels", "readback", "get_pixels"))
+            array = self._readback_of(holder, converge)
             shape = getattr(array, "shape", None)
             if array is None or shape is None or len(shape) < 2:
                 continue
             if str(getattr(array, "dtype", "")) not in ("uint8", "ubyte"):
                 continue
-            if reuse:
+            if reuse and converge:
                 self._readback_memo = (self._frame_count, array)
             return array
         return None
+
+    def _readback_of(self, holder: Any, converge: bool) -> Any:
+        """Ask one holder for its pixels, declining the inline catch-up when it can.
+
+        ``(holder, honored)`` memoizes the signature test: a source that takes the keyword is
+        called with it, and one that does not -- a stand-in with ``readback()``, a controller that
+        has not grown the door -- is called exactly as it always was and the miss is counted so the
+        shortfall reaches :meth:`arp_convergence_state` instead of hiding in a silently slow window.
+        A call that raises with the keyword is retried without it, because a source that rejects
+        the word at runtime must not cost the window its picture.  A declined read also marks the
+        frame in :attr:`_arp_blit_declined`, which is how :meth:`_pump_arp_convergence` learns
+        that the countdown it is about to read was left standing by this tab's own paint.
+        """
+        if converge:
+            return facade_value(holder, ("read_pixels", "readback", "get_pixels"))
+        door = getattr(holder, "read_pixels", None)
+        if callable(door) and self._converge_honored(holder, door):
+            try:
+                array = door(**{CONVERGE_KWARG: False})
+                self._arp_readbacks_declined += 1
+                self._arp_blit_declined = True
+                return array
+            except TypeError:
+                pass
+            except Exception:
+                return None
+        self._arp_readbacks_inline += 1
+        return facade_value(holder, ("read_pixels", "readback", "get_pixels"))
+
+    def _converge_honored(self, holder: Any, door: Any) -> bool:
+        """Whether ``holder``'s ``read_pixels`` takes :data:`CONVERGE_KWARG`. Same rule as
+        :meth:`_evidence_kwargs`: asked once per holder, by signature, never sent blind.
+        """
+        cached_holder, cached_value = self._converge_capability
+        if cached_holder is holder:
+            return bool(cached_value)
+        supported = False
+        try:
+            supported = CONVERGE_KWARG in inspect.signature(door).parameters
+        except (TypeError, ValueError):
+            supported = False
+        self._converge_capability = (holder, supported)
+        return supported
 
     def _blit_bitmap(self) -> None:
         """Feed the last drawn frame to the canvas' bitmap context.
@@ -1344,6 +1439,17 @@ class ViewportTab(QWidget):
         Cheap by construction: a route that turns out to be unusable is retired with
         a recorded reason instead of being retried, and one frame is never pushed
         twice, so the pump and a canvas draw handler cannot double the readback cost.
+
+        The read declines the renderer's inline convergence catch-up
+        (:meth:`_readback_array` with ``converge=False``).  This presentation is the one caller
+        that has a pump and is using it: :meth:`_pump_arp_convergence` asks for the frames the
+        accumulation still wants at the pump's own rate, so catching up here as well drew the same
+        frames a second time inside the paint -- 31 extra ARP frames per presented frame on the
+        cherry tree at 1280x720, which is the whole of "the window is laggy and the HUD says
+        otherwise".  A picture read short of its history is not silently half-accumulated either:
+        the renderer counts the decline in ``stats()["arp"]["readback_unconverged"]`` and writes a
+        line to the ``arp`` note lane, and this tab reports its own side in
+        :meth:`arp_convergence_state`.
         """
         canvas = self._canvas
         if canvas is None or self._disposed:
@@ -1359,7 +1465,7 @@ class ViewportTab(QWidget):
         context = self._bitmap_context
         if self._blit_frame == self._frame_count:
             return
-        array = self._readback_array() if context is not None else None
+        array = self._readback_array(converge=False) if context is not None else None
         if context is None or array is None:
             if not self._canvas_note:
                 self._canvas_note = ("bitmap presentation stopped: the frame source "
@@ -1462,12 +1568,22 @@ class ViewportTab(QWidget):
     def render_items(self) -> List[Any]:
         return list(self._items)
 
-    def mark_dirty(self) -> None:
-        """Request frames again (interaction, selection or channel change)."""
+    def mark_dirty(self, arp_ask: bool = False) -> None:
+        """Request frames again (interaction, selection or channel change).
+
+        ``arp_ask`` separates the pump's own re-arm from a request that came from a person or from
+        an edit.  The two have to be told apart because the accumulation service is capped at
+        :data:`ARP_CONVERGENCE_ASKS` *asks per run*: counting the pump's re-arms against a run that
+        never ends (a long drag) used to spend the whole budget mid-drag and leave a camera that
+        stopped moving with a permanently unfilled history.  A non-pump request is the start of a
+        new run, so it resets the counter.
+        """
         if self._disposed:
             return
         self._needs_render = True
         self._last_activity = time.monotonic()
+        if not arp_ask:
+            self._arp_convergence_frames = 0
         if self._has_frame_source() and self.isVisible():
             # The request stands either way, only the pump is gated: a hidden tab has
             # no surface to show a frame, so it must not spend GPU time making one.
@@ -1696,7 +1812,15 @@ class ViewportTab(QWidget):
 
     def _apply_frame(self, ms: float,
                      error: Optional[Exception]) -> float:
-        """Bookkeeping shared by every way a frame can be produced."""
+        """Bookkeeping shared by every way a frame can be produced.
+
+        The tail of this method is where a frame stops being a render call and becomes a picture
+        on screen: the note emit, the HUD, the presentation, the ask for the next accumulation
+        frame.  All of it is inside the clock this method keeps (:meth:`presented_frame_ms`),
+        because the whole of the complaint this answers is that a person watching a laggy window
+        was being shown the milliseconds of one encode.
+        """
+        tail_started = time.perf_counter()
         if error is not None:
             if status_text.is_not_loaded(error):
                 # "There is nothing to draw yet" is a state, not a failure: it belongs in the
@@ -1735,19 +1859,16 @@ class ViewportTab(QWidget):
         # material loads, a range moves past the near plane or the overlay fills up --
         # none of which the window otherwise refreshes for.  One emit per change, so a
         # steady scene does not reprint the same line every tick.
-        lines = self.frame_notes()
-        if lines != self._reported_notes:
-            self._reported_notes = lines
-            self.fidelity_notes_changed.emit(list(lines))
+        self._publish_frame_notes()
         self._items_dirty = False
         self._needs_render = False
         self._consume_camera_dirty()
-        self.overlay.set_frame_ms(self.last_frame_ms())
-        # The second clock goes to the card too, but not to its painted line: the row is what
-        # fixes the card's width, and the pixel baseline compares the controls under it.  So
-        # the wait reaches the tooltip, ``status_text`` and ``snapshot`` and leaves the pixels
-        # where the archive has them.
-        self.overlay.set_gpu_wait_ms(self.last_gpu_wait_ms())
+        # The two clocks the card carries are written after the frame has been *delivered*, not
+        # before: ``RENDER`` used to be fed here from :meth:`last_frame_ms` -- the wall clock of
+        # one encode -- and the download and the bitmap push that made the frame cost what it cost
+        # happened underneath that line, so an ARP window could spend 292 ms on a tick while
+        # printing 11.  ``FRAME_TEXT_FORMAT`` fixes the row's width, so the number may change and
+        # the card may not; the pixel baseline masks this row and compares the controls under it.
         self.overlay.set_channel(self._channel)
         self.overlay.set_idle(False)
         self._last_activity = time.monotonic()
@@ -1766,9 +1887,43 @@ class ViewportTab(QWidget):
             # it is what lets a test tell "frames were drawn" from "the widget was fed".
             width, height = self.physical_size()
             self._note_presented((int(height), int(width)))
+        self._arp_blit_declined = False
         self._blit_bitmap()
         self._pump_arp_convergence()
+        # The pump's own disclosure (this paint read the picture short; the history is now
+        # full) is written by the read and the countdown below it, both of which happen after
+        # the frame reply was snapshotted, so the lane this tab publishes can only be re-read
+        # here.  Done on the ticks that moved a line, never per frame.
+        if self._arp_notes_stale:
+            self._arp_notes_stale = False
+            self._publish_frame_notes()
+        # What the frame cost this tab to put it on the screen: the source's own encode plus
+        # everything below did with it.  Measured, not summed from guesses -- ``ms`` is the reply the
+        # frame door gave, and the tail is this method from the note emit onwards.
+        self._presented_ms = float(ms) + (time.perf_counter() - tail_started) * 1000.0
+        # The second clock goes to the card too, but not to its painted line: the row is what
+        # fixes the card's width, and the pixel baseline compares the controls under it.  So
+        # the wait reaches the tooltip, ``status_text`` and ``snapshot`` and leaves the pixels
+        # where the archive has them.
+        self.overlay.set_gpu_wait_ms(self.last_gpu_wait_ms())
+        self.overlay.set_frame_ms(self.presented_frame_ms())
         return ms
+
+    def _publish_frame_notes(self) -> None:
+        """Emit :meth:`frame_notes` if, and only if, the lane actually changed.
+
+        Two callers per frame, for two different moments in it: :meth:`_apply_frame` asks once
+        before the presentation, so a frame that never reaches the widget still announces what
+        it was substituted from, and once more at the tail on the ticks where the accumulation
+        disclosure moved the lane.  The comparison is a list identity check against what was
+        last announced, so a steady scene costs nothing and a status bar never sees the same
+        set of lines twice.
+        """
+        lines = self.frame_notes()
+        if lines == self._reported_notes:
+            return
+        self._reported_notes = lines
+        self.fidelity_notes_changed.emit(list(lines))
 
     def _arp_frames_wanted(self) -> int:
         """Frames the side pipeline still owes, from the first holder that answers.
@@ -1802,14 +1957,49 @@ class ViewportTab(QWidget):
         :meth:`mark_dirty`, so :meth:`_idle_elapsed`, the 10.20 first-frame debt and the
         ordinary stop condition are read and decided exactly as before.  With ARP off the
         renderer's own door answers 0 and this returns without touching a single flag.
+
+        This is now the only route by which an ARP history fills in a live window: the
+        presentation read (see :meth:`_blit_bitmap`) declines the renderer's inline catch-up, so
+        one accumulation frame is bought per pump tick.  That is what the counter below has to be
+        readable against, and it exposed a bookkeeping bug worth naming: :data:`ARP_CONVERGENCE_ASKS`
+        used to be a *lifetime* budget for all but the run that ended in history-full, because
+        ``_arp_convergence_frames`` was cleared only when ``wanted`` reached zero while pending.  A
+        drag longer than the cap therefore saturated the counter, and every later stop was silent --
+        after the cap, a settled camera was never filled, because the ordinary idle halt arrived
+        first and the tab no longer asked.  The counter is now the asks spent *since the last
+        person-caused frame request* (:meth:`mark_dirty`, which the pump's own re-arm does not
+        reset), so a drag costs the cap once, a release starts a fresh allowance, and a pipeline
+        that never converges still cannot keep a window spinning.
+
+        This is also where the tab's own disclosure lives.  A paint that declined the catch-up
+        left a short picture on screen, and the renderer's sentence for that fact is written into
+        the frame lane after the controller copied it, so no window would ever show it: the tick
+        that reads a nonzero countdown after a declined read pins :attr:`_arp_read_note` instead,
+        and the tick that finds the history full clears it, both of them marking the lane stale so
+        :meth:`_apply_frame` announces the change in the same tick that made it true.
         """
         wanted = self._arp_frames_wanted()
+        if wanted > 0:
+            if self._arp_blit_declined and not self._arp_read_note:
+                # Pinned once per run, at the worst shortfall it sees: the countdown only ever
+                # comes down from here, and a line that changed every tick would be a status bar
+                # counting down rather than a statement about the picture.
+                self._arp_read_note = (
+                    "arp paint read this picture short: up to %d frame(s) still to accumulate"
+                    % int(wanted))
+                self._arp_run_short_wanted = int(wanted)
+                self._arp_notes_stale = True
+        elif self._arp_read_note:
+            self._arp_read_note = ""
+            self._arp_run_short_wanted = 0
+            self._arp_notes_stale = True
         if wanted <= 0:
-            if self._arp_convergence_pending:
+            if self._arp_convergence_frames:
                 self._arp_convergence_note = (
                     "arp history filled after %d kept-alive frames"
                     % self._arp_convergence_frames)
-                self._arp_convergence_frames = 0
+                self._arp_convergence_settled_at = int(self._frame_count)
+            self._arp_convergence_frames = 0
             self._arp_convergence_pending = False
             return
         if self._arp_convergence_frames >= ARP_CONVERGENCE_ASKS:
@@ -1822,7 +2012,8 @@ class ViewportTab(QWidget):
             return
         self._arp_convergence_frames += 1
         self._arp_convergence_pending = True
-        self.mark_dirty()
+        self._arp_convergence_last_wanted = int(wanted)
+        self.mark_dirty(arp_ask=True)
 
     def arp_convergence_state(self) -> Dict[str, Any]:
         """What the accumulation pump did, so a panel and a test can read it.
@@ -1830,6 +2021,10 @@ class ViewportTab(QWidget):
         ``pending`` is the live answer to "is the tab still asking for frames for ARP";
         ``frames`` counts the re-arms of the current run, ``stops`` how many runs hit the cap,
         and ``note`` is the single ASCII line that says which of the two happened last.
+
+        The five keys and their json-safety are pinned by ``tests/test_ui_warmup.py``, so the
+        numbers the readback decline added are reported by :meth:`arp_pump_state`, next to these
+        and never inside them.
         """
         return {
             "pending": bool(self._arp_convergence_pending),
@@ -1837,6 +2032,32 @@ class ViewportTab(QWidget):
             "stops": int(self._arp_convergence_stops),
             "limit": int(ARP_CONVERGENCE_ASKS),
             "note": str(self._arp_convergence_note),
+        }
+
+    def arp_pump_state(self) -> Dict[str, Any]:
+        """The readback decline's own counters, beside :meth:`arp_convergence_state`.
+
+        ``needed`` is the accumulation countdown as it stands (``0`` once the history is full) and
+        ``settled_at`` the :meth:`frame_count` of the frame that filled it, so "how many ticks did a
+        still camera take" is a number a reader takes off the tab instead of reconstructing from a
+        log.  ``declined`` and ``inline`` are the two halves of the presentation read: blits that
+        told the renderer not to catch up, and blits whose frame source has no such door and so
+        still pays for the whole history inside the paint.  ``short_wanted`` and ``read_note`` are
+        the disclosure of the shortfall: the countdown the run was pinned at, and the one ASCII
+        line the window is showing (or stopped showing) for it -- non-empty exactly while a picture
+        this tab presented is waiting on the accumulation.  Kept out of
+        :meth:`arp_convergence_state` because that shape is pinned elsewhere and is what the ARP
+        panel reads.
+        """
+        return {
+            "needed": int(self._arp_frames_wanted()),
+            "settled_at": int(self._arp_convergence_settled_at),
+            "declined": int(self._arp_readbacks_declined),
+            "inline": int(self._arp_readbacks_inline),
+            "asked": int(self._arp_convergence_frames),
+            "last_wanted": int(self._arp_convergence_last_wanted),
+            "short_wanted": int(self._arp_run_short_wanted),
+            "read_note": str(self._arp_read_note),
         }
 
     def _evidence_kwargs(self, holder: Any, wanted: bool) -> Dict[str, bool]:
@@ -2155,6 +2376,26 @@ class ViewportTab(QWidget):
             return float(reported)
         return self._last_ms
 
+    def presented_frame_ms(self) -> float:
+        """Wall clock milliseconds this tab spent producing the frame that is on screen.
+
+        :meth:`last_frame_ms` answers a different and narrower question: what the frame door said
+        the encode cost.  For an ARP-off frame the two are nearly the same number and nobody has
+        ever complained.  For an ARP frame they are not, and the gap is the complaint -- the
+        download of a picture that is still accumulating, the bitmap push, the note emit and the
+        re-arm of the next accumulation frame all happen *after* the render call returns, and until
+        the readback learned to decline the catch-up they cost more than the render did.
+
+        So the HUD prints this one.  It is measured by :meth:`_apply_frame` (the source's own reply
+        plus everything the tab did with it), not added up from per-stage figures, and it carries no
+        GPU completion time: a frame nobody blocked on is not waited for here either.
+        ``snapshot()`` keeps both numbers, and :meth:`last_frame_ms` keeps its meaning, because
+        ``tools/visual_acceptance.py`` samples that one as the cost of a render call.
+        """
+        if self._frame_count == 0:
+            return 0.0
+        return float(self._presented_ms)
+
     def last_gpu_wait_ms(self) -> Optional[float]:
         """Device milliseconds for the last frame, or ``None`` when nothing waited.
 
@@ -2198,6 +2439,11 @@ class ViewportTab(QWidget):
         :meth:`frame_error` -- which is exactly why they need their own way to the user.
         Prefixed with the lane that wrote it, because "3 materials" from the table and "3
         ranges" from the raster mean different things.
+        Last comes the tab's own line, when this picture was presented by a paint that declined
+        the renderer's catch-up: the renderer writes that disclosure into the lane of the frame
+        it is read from, which is a lane the controller snapshotted before the read happened, so
+        the sentence a window can show is the tab's (the renderer's own line stays in
+        ``fidelity_notes()["arp"]`` for a caller that polls it after the read).
         """
         reply = self._last_frame if isinstance(self._last_frame, dict) else {}
         grouped = reply.get("renderer_notes")
@@ -2218,6 +2464,9 @@ class ViewportTab(QWidget):
         pinned = status_text.one_line(self.color_mode_note)
         if pinned and pinned not in lines:
             lines.append(pinned)
+        read = status_text.one_line(self._arp_read_note)
+        if read and read not in lines:
+            lines.append(read)
         return lines
 
     def last_pixels(self) -> Dict[str, Any]:
@@ -3190,6 +3439,13 @@ class ViewportTab(QWidget):
         return {
             "frames": self._frame_count,
             "last_ms": round(self.last_frame_ms(), 3),
+            # ``last_ms`` is the render call's wall clock; ``presented_ms`` is what the same frame
+            # cost this tab to draw *and* deliver, which is the number the HUD prints and the number
+            # a slow window is slow by.  For an ARP-off frame they are within a millisecond of each
+            # other; for an ARP frame they used to differ by a hundredfold.
+            "presented_ms": round(self.presented_frame_ms(), 3),
+            "arp_convergence": self.arp_convergence_state(),
+            "arp_pump": self.arp_pump_state(),
             # ``last_ms`` is the render call's wall clock.  The device number is a separate
             # field and ``null`` when the frame was never waited on, so a reader of this
             # snapshot cannot mistake one for the other.
