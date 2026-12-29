@@ -962,6 +962,32 @@ class ArpStageLaneTest(unittest.TestCase):
         lane = _SeamReport(report={"pipeline": _frame_pipeline()})._arp_stage_lane()
         self.assertEqual(lane, json.loads(json.dumps(lane, allow_nan=False)))
 
+    def test_a_stage_field_is_published_by_its_content_and_not_by_a_name_list(self):
+        """The lane vetoes what a field *is*, so a stage gains a published field for free.
+
+        ``task-arp4`` adds ``shadow_paints_last`` (an int) and ``shadow_fidelity_notes`` (a list
+        of sentences) to ``ShadowStage.stats()``.  Nothing in ``renderer.py`` was taught either
+        name: the filter is :func:`atreeviewer.render.renderer.arp_wire_field`, which keeps a
+        scalar, a list or a dict while it stays plain and shallow and drops it the moment it names
+        a live object.  A whitelist of key names would have swallowed both fields in silence, and
+        a stage that measures something no caller can read is the defect this class exists to keep
+        out -- so the decision is recorded here as "no renderer change", not left as an assumption.
+        """
+        report = _frame_pipeline()
+        report["stages"]["shadow"]["shadow_paints_last"] = 7
+        report["stages"]["shadow"]["shadow_fidelity_notes"] = [
+            "the map is 2048 texels wide across a 34 texel caster",
+            "bias floor held at 1 texel",
+        ]
+        lane = _SeamReport(report={"pipeline": report})._arp_stage_lane()
+        self.assertEqual(7, lane["shadow"]["shadow_paints_last"], lane["shadow"])
+        self.assertEqual(report["stages"]["shadow"]["shadow_fidelity_notes"],
+                         lane["shadow"]["shadow_fidelity_notes"], lane["shadow"])
+        self.assertEqual(lane, json.loads(json.dumps(lane, allow_nan=False)),
+                         "a published field the transport cannot carry")
+        self.assertNotIn(_LIVE_FIELD[0], lane["shadow"],
+                         "the veto moved with the new fields: %s" % (lane["shadow"],))
+
     def test_a_registered_stage_that_never_encoded_says_it_did_not_run(self):
         """Constructor zeros are not a measurement, so the fields go and the reason stays."""
         lane = _SeamReport(report={"pipeline": _frame_pipeline()})._arp_stage_lane()
