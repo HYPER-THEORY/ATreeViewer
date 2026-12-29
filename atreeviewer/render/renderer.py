@@ -4787,26 +4787,35 @@ class ViewerRenderer:
         pump and is using it: ``ui/viewport_tab.py`` rides the same accumulation out across
         its own ticks (``_pump_arp_convergence``), so a blit that also caught up inline paid
         for the frames twice. Paying twice is not a small tax. The figures below were read off a
-        live window with ``tools/window_frame_time.py`` -- the shipped ``MainWindow`` on the native
-        Qt platform, the 146-leaf cherry tree at tier D, 1280x720 logical which this box turns into
-        2240x1124 physical at its 1.75 device pixel ratio, the card warm at 2745 MHz, six seconds of
-        continuous orbit -- and the two arms differ by an order of magnitude:
+        live window with ``tools/window_frame_time.py --arp on --arm mesh --seconds 6 --settle 4``
+        -- the shipped ``MainWindow`` on the native Qt platform, 1280x720 logical which this box
+        turns into 2240x1124 physical at its 1.75 device pixel ratio -- and on the framing the
+        acceptance run is shot at: the 146 leaf nodes of the tier D cherry tree and only those,
+        each on the arm it asks for, so every row the mesh arm puts on the frame is a mesh row.
+        ``tools/gpu_frame_time.py`` certifies the GPU ceiling on that same node set and the window
+        instrument refuses a draw set that contradicts its own arm label, which is what makes the
+        two sets of figures comparable. Six seconds of continuous orbit, the card warm, and stated
+        rather than hidden: other lanes were live on this GPU throughout, with utilisation samples
+        of 25 to 51 percent and clock samples of 1830 to 2730 MHz across these runs, so the numbers
+        below carry the ratio between the arms, not a certified rate.
 
-        * presentation read taking the inline catch-up: 11 frames on screen in 6 s, 1.8 frames a
-          second, 500 to 545 ms of wall clock per presented frame, ``stats()["arp"]["frames"]``
-          advancing 32 per presented frame (31 of them inside the one readback).
-        * presentation read declining it, which is what this branch does: 151 to 157 frames,
-          25 to 27 a second, 38 to 40 ms each, and exactly 1 accumulation frame per presented one.
-        * ARP off on the same route: 18 ms and 56 frames a second, so the pump still costs about
-          twice a plain frame; what it no longer costs is the history of the previous one.
+        * presentation read taking the inline catch-up: 21 frames on screen in 6 s, 3.5 a second,
+          307 ms median between presented frames, ``stats()["arp"]["frames"]`` advancing 32 per
+          presented frame (31 of them inside the one readback).
+        * presentation read declining it, which is what this branch does: 216 to 226 frames,
+          36 to 38 a second, 26 to 28 ms between presented frames, and exactly 1 accumulation
+          frame per presented one.
+        * ARP off on the same route: 359 frames, 60 a second, 16.6 ms each, so the pump still
+          costs roughly the frame the pipeline renders plus its readback; what it no longer costs
+          is the history of the previous one.
 
-        The card's ``RENDER`` row tracks that wall clock rather than the encode: 32 ms on the
-        declining arm against 588 ms on the inline one, while ``last_frame_ms`` -- the bracket round
-        one encode -- reads 15 to 20 ms on both. That is the shape of the complaint that a laggy
-        window keeps reporting 11 ms, and the row is fed from the tab's presentation clock now, so
+        The card's ``RENDER`` row tracks that wall clock rather than the encode: 20 to 27 ms on the
+        declining arm against 325 ms on the inline one, while ``last_frame_ms`` -- the bracket round
+        one encode -- reads 8 to 12 ms on both. That is the shape of the complaint that a laggy
+        window keeps reporting 9 ms, and the row is fed from the tab's presentation clock now, so
         it moves with the tick that delivers the frame instead of with the draw inside it. What the
-        eye gets is one step slower again: the widget repainted every 77 to 79 ms on the declining
-        arm against every 549 to 561 ms inline, because two presented frames share one paint.
+        eye gets is one step slower again: the widget repainted every 53 to 56 ms on the declining
+        arm against every 614 ms inline, because two presented frames share one paint.
         A readback that declines the catch-up says so where a caller can
         read it: the ``arp`` note lane gains the line and
         ``stats()["arp"]["readback_unconverged"]`` counts them, so an unsettled picture is

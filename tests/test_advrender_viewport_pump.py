@@ -4,14 +4,17 @@
 takes ``converge=False`` and says so in ``stats()`` when the picture it hands back is short of
 its accumulation.  That half is worthless on its own -- the window presents through a pixel
 readback on every frame, so until the *caller* declines the catch-up the live path still draws
-up to 32 whole ARP frames inside the paint.  Measured on the cherry tree through a real
-``MainWindow`` -- 1280x720 logical, 2240x1124 physical at this box's 1.75 device pixel ratio, six
-seconds of continuous orbit, card warm: the inline route presented 11 to 12 frames in that window
-(1.8 to 2.0 a second, 500 to 545 ms per frame) with 477 ms of every 507 ms tick spent inside
-``_arp_converge``, while this branch presents 151 to 159 frames (25 to 27 a second, 38 to 40 ms)
-with ``_arp_converge`` never called at all.  ``last_frame_ms`` reads 15 to 20 ms on both arms,
-which is the original complaint.  Reproduce with
-``tools/window_frame_time.py --arp on --arm mesh --seconds 6 --settle 4 [--inline-converge]``.
+up to 32 whole ARP frames inside the paint.  Measured through a real ``MainWindow`` on the
+acceptance framing -- the 146 leaf nodes of the tier D cherry tree and only those, mesh rows on
+this arm, which the instrument audits and refuses to mislabel -- at 1280x720 logical (2240x1124
+physical at this box's 1.75 device pixel ratio), six seconds of continuous orbit, the card warm
+and other lanes live on the GPU, so the rate is indicative rather than certified: the inline route
+presented 21 frames in that window (3.5 a second, 307 ms between them) with 271 ms of every 292 ms
+tick spent inside ``_arp_converge``, while this branch presents 216 to 226 frames (36 to 38 a
+second, 26 to 28 ms) with ``_arp_converge`` never called at all.  ``last_frame_ms`` reads 8 to 12 ms
+on both arms, which is the original complaint.  Reproduce with
+``tools/window_frame_time.py --arp on --arm mesh --seconds 6 --settle 4 [--inline-converge]``; the
+runs behind these figures are ``cache/lag/win3_n5_mesh*.json`` and ``win3_n5_inline.json``.
 
 This file pins the caller half, in the only form that does not need a device:
 
@@ -32,6 +35,13 @@ This file pins the caller half, in the only form that does not need a device:
   of a run, publishes it in the tick that earned it, and drops it in the tick that fills the
   history -- the renderer's own lane line cannot do this work because the controller copies the
   lane before the read that moves it.
+* The instrument that published the figures above refuses a frame that contradicts its label.  The
+  first version of them came off a ``mesh`` arm that drew tier D's 296 storing nodes and armed only
+  the 146 that own a mesh row, so the picture was 146 mesh cards plus 150 voxel cubes wearing a
+  mesh name.  ``tools/window_frame_time.py`` now frames the 146 leaves the way
+  ``tools/gpu_frame_time.py`` does and reads the rows back before the window opens; that audit is
+  pinned here, without a window and without a device, because a label nobody checks is a label
+  somebody will publish again.
 
 No pytest (contract 7), ASCII only, no device: a stand-in frame source counts the calls, which is
 the invariant.  The picture itself is evidenced with real frames in ``cache/host/``.
@@ -39,6 +49,7 @@ the invariant.  The picture itself is evidenced with real frames in ``cache/host
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import sys
 import unittest
@@ -479,6 +490,117 @@ class TestShortReadDisclosure(_TabCase):
         self.assertEqual(0, state["declined"], state)
         self.assertEqual("", state["read_note"], state)
         self.assertFalse(any("short:" in line for line in tab.frame_notes()), tab.frame_notes())
+
+
+class _RowRecords(object):
+    """``resource.representation(i)``: what a row IS, which is the only evidence a label has."""
+
+    def __init__(self, records):
+        self._records = records
+
+    def representation(self, index):
+        return self._records[int(index)]
+
+
+class _AuditedScene(object):
+    """The two doors :func:`window_frame_time.audit_drawn_rows` reads off a controller.
+
+    ``resource.representation`` gives the row's own shape, ``representations(node)`` the arm kinds
+    the CLI would have picked from.  Nothing here draws, so the case needs no device and no window:
+    the audit is a question about a list, and it is asked the same way by the live tool.
+    """
+
+    def __init__(self, records, node_rows):
+        self.resource = _RowRecords(records)
+        self._node_rows = node_rows
+
+    def representations(self, node):
+        return list(self._node_rows.get(int(node), []))
+
+
+_MESH_RECORD = {"num_tris": 96, "num_voxels": 0, "num_verts": 0}
+_VOXEL_RECORD = {"num_tris": 0, "num_voxels": 27, "num_verts": 0}
+_MESH_ROW = {"representation_index": 0, "kind": "mesh", "is_voxel": False}
+_VOXEL_ROW = {"representation_index": 1, "kind": "voxel", "is_voxel": True}
+_RECORDS = {0: _MESH_RECORD, 1: _VOXEL_RECORD}
+#: Nodes 0 and 1 are leaves with both a mesh row and a voxel row; node 2 is the branch that has
+#: only ever had a voxel row, which is the node the shipped tool drew and never armed.
+_NODE_ROWS = {0: [_MESH_ROW, _VOXEL_ROW], 1: [_MESH_ROW, _VOXEL_ROW], 2: [_VOXEL_ROW]}
+
+
+def _item(node, rep):
+    return {"node": node, "representation_index": rep}
+
+
+def _instrument():
+    """``tools/window_frame_time.py`` loaded as a module, with no window and no device."""
+    path = os.path.join(_PKG_ROOT, "tools", "window_frame_time.py")
+    spec = importlib.util.spec_from_file_location("window_frame_time", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["window_frame_time"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class TestInstrumentFramesWhatItLabels(unittest.TestCase):
+    """A window run that arms fewer nodes than it draws is refused, not published.
+
+    The defect this pins is the one that put the published ``mesh`` figures on a picture of cubes:
+    ``node draw all`` named tier D's 296 storing nodes, ``pick <node> rep:<mesh>`` armed the 146 that
+    own a mesh row, and the JSON filed the result as ``mesh``.  ``audit_drawn_rows`` reads the rows
+    back off the controller and refuses, and the refusal has to arrive as one ASCII line before the
+    window opens -- an error a caller cannot print is an error a tool works around.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.wft = _instrument()
+
+    def audit(self, arm, items, planned, armed, named, allow_mixed=False):
+        return self.wft.audit_drawn_rows(_AuditedScene(_RECORDS, _NODE_ROWS), arm, items,
+                                         planned, armed, named, allow_mixed)
+
+    def test_a_mesh_frame_carrying_unarmed_voxel_rows_is_refused(self):
+        """Drew three nodes, armed two with a mesh row: that is a mixed frame under a mesh name."""
+        with self.assertRaises(self.wft.ScopingError) as caught:
+            self.audit("mesh", [_item(0, 0), _item(1, 0), _item(2, 1)], {0, 1, 2}, 2, 3)
+        message = str(caught.exception)
+        self.assertIn("voxel rows", message, message)
+        self.assertIn("armed", message, message)
+        self.assertNotIn("\n", message, "a multi-line error leaves the CLI lane: %r" % message)
+        self.assertEqual(message, message.encode("ascii").decode("ascii"), "non-ASCII in an error")
+
+    def test_the_same_frame_under_an_honest_label_is_kept(self):
+        """``--allow-mixed`` still measures the old framing, and files it as what it is."""
+        out = self.audit("mesh", [_item(0, 0), _item(1, 0), _item(2, 1)], {0, 1, 2}, 2, 3,
+                         allow_mixed=True)
+        self.assertEqual("mixed", out["label"], out)
+        self.assertEqual("mesh", out["refused_label"], out)
+        self.assertEqual(1, out["voxel_items"], out)
+        self.assertTrue(out["problems"], out)
+
+    def test_the_leaf_framing_passes_on_both_arms(self):
+        """146 leaves and only those: the mesh arm holds mesh rows, the voxel0 arm holds voxel rows."""
+        mesh = self.audit("mesh", [_item(0, 0), _item(1, 0)], {0, 1}, 2, 2)
+        self.assertEqual("mesh", mesh["label"], mesh)
+        self.assertEqual((2, 0), (mesh["mesh_items"], mesh["voxel_items"]), mesh)
+        voxel = self.audit("voxel0", [_item(0, 1), _item(1, 1), _item(2, 1)], {0, 1, 2}, 3, 3)
+        self.assertEqual("voxel0", voxel["label"], voxel)
+        self.assertEqual((0, 3), (voxel["mesh_items"], voxel["voxel_items"]), voxel)
+
+    def test_a_frame_wider_than_the_framing_it_claims_is_refused(self):
+        """The subset case: 296 named, 146 on the frame is a claim about a different run."""
+        with self.assertRaises(self.wft.ScopingError) as caught:
+            self.audit("mesh", [_item(0, 0)], {0}, 1, 2)
+        self.assertIn("the framing names 2 nodes", str(caught.exception), caught.exception)
+
+    def test_the_shared_rules_are_the_offscreen_instruments(self):
+        """One framing, two instruments: the window imports the rules instead of restating them."""
+        leaf_nodes, storing_nodes, arm_rows, source = self.wft.load_shared_scoping()
+        self.assertEqual("gpu_frame_time", source,
+                         "the window fell back to its local copy of the arm rules")
+        for name in (leaf_nodes, storing_nodes, arm_rows):
+            self.assertTrue(callable(name), name)
 
 
 if __name__ == "__main__":

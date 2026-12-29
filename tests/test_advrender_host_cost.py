@@ -8,11 +8,13 @@ and all three are invisible to a GPU timer because they are Python:
   presented frame. That is up to 32 whole ``_render`` calls -- encodes and submissions
   included -- inside the paint, on top of the frames the pump is already spending the
   same accumulation on. ``converge=False`` is the opt-out for a caller that has a pump;
-  measured in the shipped window on the cherry tree with an orbit under way and the card
-  warm -- 1280x720 logical, 2240x1124 physical at 1.75x, six seconds -- a presented frame
-  went from 500 to 545 ms and 1.8 to 2.0 frames a second to 38 to 40 ms and 25 to 27, with
+  measured in the shipped window on the acceptance framing -- the 146 leaf nodes of the tier D
+  cherry tree, and on this arm only their mesh rows, which is what the instrument audits before
+  it opens the window -- with an orbit under way and the card warm (1280x720 logical, 2240x1124
+  physical at 1.75x, six seconds, other lanes live on the GPU so the rate is indicative): a
+  presented frame went from 307 ms and 3.5 frames a second to 26 to 28 ms and 36 to 38, with
   ``stats()["arp"]["frames"]`` advancing 32 per presented frame before and 1 after
-  (``tools/window_frame_time.py``, ``cache/lag/win3_s3_mesh_*.json``).
+  (``tools/window_frame_time.py``, ``cache/lag/win3_n5_mesh*.json``, ``win3_n5_inline.json``).
 * ``_render_arp`` threw away the report ``AdvRenderPipeline.render`` returns and then
   asked ``arp_stats`` to build the same table again -- eleven pass rows, the stage
   census and the note list, twice a frame, measured 0.11 ms of the second build.
