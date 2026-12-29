@@ -351,10 +351,10 @@ ARP_PARAMS = (
     _b("contact.enable", GROUP_CONTACT, "Enable Contact Shadow", True,
        "March the depth buffer along the view ray for a short range and darken where it "
        "hits, which is the only shadow that survives a coarse shadow map. On the tier D "
-       "cherry at 1280x720 fitted to 0.80 it is the term that behaves like a contact: 35.7 "
-       "per cent of the canopy's texels move, 3.14 LSB of shade buys 0.66 LSB of extra "
-       "crevice-to-face separation, and where it does bite it bites harder than either "
-       "screen-space term."),
+       "cherry at 1280x720 fitted to 0.80 it is the term that behaves most like a contact: "
+       "35.7 per cent of the canopy's texels move, and 3.14 LSB of shade buys 0.66 LSB of "
+       "extra crevice-to-face separation -- the best separation per unit of darkening the "
+       "group has, because it stops at the first hit instead of tinting everything."),
     _c("contact.steps", GROUP_CONTACT, "Contact Steps", 16, (4, 8, 16, 24, 32, 48),
        "Screen space marches per pixel. The march stops early on the first hit and "
        "skips empty regions through the Hi-Z pyramid, so the cost is below this count."),
@@ -371,16 +371,16 @@ ARP_PARAMS = (
        "surface find itself in the depth buffer."),
     _b("gtao.enable", GROUP_GTAO, "Enable GTAO", True,
        "Estimate hemispherical visibility from the depth buffer in screen space and "
-       "multiply it into the ambient term. On a canopy of thin alpha-tested cards it is the "
-       "only one of the three occlusion terms whose darkening lands where the geometry "
-       "actually is: measured on the tier D cherry at 1280x720 fitted to 0.80 with the "
-       "sample pinned, it takes 6.28 LSB off a canopy body of 108.6 over 94.7 per cent of "
-       "its texels, and the luminance gap between a crevice band and an open petal face "
-       "widens by 0.52 LSB of that. The crevice part is small at this extent because the "
-       "camera frames the whole tree, and it does not grow by turning the dial: radius 0.25 "
-       "and 0.50 buy 7.19 and 7.87 LSB of level for 0.44 and 0.48 LSB of gap. What decides "
-       "whether any of it reaches the picture is the composite, which clips this term under "
-       "the DFAO floor."),
+       "multiply it into the ambient term. Of the three occlusion terms only it and the "
+       "contact shadow darken a crevice more than an open face on a canopy of thin "
+       "alpha-tested cards; the distance field does the opposite. Measured on the tier D "
+       "cherry at 1280x720 fitted to 0.80 with the sample pinned, it takes 6.28 LSB off a "
+       "canopy body of 108.6 over 94.7 per cent of its texels, and the luminance gap "
+       "between a crevice band and an open petal face widens by 0.52 LSB of that. The "
+       "crevice part is small at this extent because the camera frames the whole tree, and "
+       "it does not grow by turning the dial: radius 0.25 and 0.50 buy 7.19 and 7.87 LSB of "
+       "level for 0.44 and 0.48 LSB of gap. What decides whether any of it reaches the "
+       "picture is the composite, which clips this term under the DFAO floor."),
     _f("gtao.radius", GROUP_GTAO, "GTAO Radius", 0.12, 0.0, 1.0, 0.005,
        "Occlusion query radius in scene radii. Larger values darken crevices and, past "
        "a point, darken whole flat surfaces."),
