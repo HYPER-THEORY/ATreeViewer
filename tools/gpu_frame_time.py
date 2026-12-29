@@ -335,7 +335,9 @@ the scene at all, the other two about there being enough of it to name a median,
 ever checked. ``shadow_state`` is the third question -- cached, repainted or unknown -- and it is read
 off ``stats()["arp"]["stages"]["shadow"]``, the shadow stage's own paint/reuse counters, beside the
 recorded pass labels, because a cell that paid for a depth pass is not the same workload as one that
-sampled a map painted before the bracket.
+sampled a map painted before the bracket. The bracket for that question is the TIMED frames only: the
+warm-up paint is real work but it belongs to no median, and counting it named every ARP cell
+``repainted`` while not one paint fell inside the span being measured.
 
 One 12 GiB card does not hold every arm at once
 -----------------------------------------------
@@ -4049,6 +4051,13 @@ def time_frames(controller: Any, renderer: Any, width: int, height: int,
         items = items * int(repeat)
     controller._push_to_renderer(renderer, items, width, height)
     state_before = renderer_voxel_state(renderer)
+    #: The shadow window starts at the FIRST TIMED frame, not before the warm-up. Counting the
+    #: warm-up paint made every ARP cell claim `repainted(0/N frames)` -- the word came from a
+    #: paint delta that included a frame nobody timed, the fraction from the labels of the frames
+    #: that were -- and the provenance line then said `repainted` about a bracket that held no
+    #: paint at all. Decline attribution still reads `state_before`, because a range refused
+    #: during warm-up belongs to this cell.
+    state_timed = state_before
     load_before = gpu_load()
     probe = FrameProbe(renderer._device, map_timeout=map_timeout)
     probe.install()
@@ -4059,6 +4068,8 @@ def time_frames(controller: Any, renderer: Any, width: int, height: int,
     stall_evidence: Optional[Dict[str, Any]] = None
     try:
         for index in range(samples + warmup):
+            if index == int(warmup):
+                state_timed = renderer_voxel_state(renderer)
             probe.begin()
             started = time.perf_counter()
             renderer.render()
@@ -4123,7 +4134,7 @@ def time_frames(controller: Any, renderer: Any, width: int, height: int,
     # A median over frames that painted the shadow map is a different quantity from one over frames
     # that sampled a map painted outside the bracket: about 2.8 ms apart on this asset, which is more
     # than half the ceiling, and the recorded file said nothing either way about which it timed.
-    shadow = shadow_evidence(state_before, state_after, rows)
+    shadow = shadow_evidence(state_timed, state_after, rows)
     picture = picture_evidence(controller, renderer, width, height, pixels=last_pixels)
     if last_png:
         picture["png"] = last_png
