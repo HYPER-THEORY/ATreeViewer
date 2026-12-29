@@ -134,9 +134,12 @@
 // Modes, from params.shadow_mode
 // ---------------------------------------------------------------------------
 //   ARP_SHADOW_PCF   shadow_samples taps of a rotated golden disk inside shadow_radius.
-//   ARP_SHADOW_PCSS  the same tap loop with a radius grown by a penumbra estimate that a
-//                    blocker search over radius * shadow_blocker texels produces, and an
-//                    early 1.0 when that search finds nothing in front of the receiver.
+//   ARP_SHADOW_PCSS  the same tap loop with a radius grown by a penumbra estimate. A blocker
+//                    search over max(radius * shadow_blocker, ARP_SHADOW_PCSS_SEARCH_MIN)
+//                    texels finds the occluders in front of the receiver, their mean depth and
+//                    their depth spread, and the kernel widens by ARP_SHADOW_PCSS_SUN times the
+//                    receiver's distance BEHIND that mean plus the spread itself, both scaled by
+//                    shadow_blocker. An early 1.0 answers when the search finds nothing.
 //   ARP_SHADOW_VSM   the two-moment test against the blurred moment map the caller supplies, read
 //                    as ONE bilinear sample of the pair and answered as twice the one-sided Gaussian
 //                    tail of that pair behind its mean -- doubled so a receiver at the caster's own
@@ -159,6 +162,27 @@ const ARP_SHADOW_SLOPE_FLOOR: f32 = 1.0e-3;
 const ARP_SHADOW_VSM_SPAN: f32 = 1.0e-6;
 const ARP_SHADOW_PCSS_SPAN: f32 = 1.0e-6;
 const ARP_SHADOW_PCSS_KERNEL_MAX: f32 = 64.0;
+
+// The half-angle, in radians, of the virtual sun the pcss penumbra is measured against. A
+// directional light has no source disc, so nothing in the rig says how wide a shadow's edge
+// should be, and the classic estimate w = size * (receiver - blocker) needs a "size" invented
+// on purpose. 0.04 rad is 2.3 degrees, four times the real sun: enough that a receiver a whole
+// canopy below its occluder -- 1.2 world units on the reference bake, at 0.0015 units per texel
+// -- asks for a kernel of thirty-odd texels rather than the three the fixed radius gives, and
+// small enough that a leaf resting on its neighbour, whose gap is a few hundredths of a unit,
+// keeps the tight edge that stops the picture turning into a wash. shadow_blocker scales it, so
+// the pair covers the useful range on either side without a rebuild.
+const ARP_SHADOW_PCSS_SUN: f32 = 0.04;
+
+// The narrowest blocker search, in map texels. shadow_blocker was described as widening the
+// search "relative to the filter radius", and at the shipped defaults that radius is three
+// texels, so the search looked at a 3x3 patch. A 3x3 patch of a depth map under a canopy holds
+// ONE leaf surface, whose depth spread is the map's own quantisation, so the penumbra estimate
+// came back at nothing and pcss answered exactly what pcf answers -- measured on the reference
+// bake at 1280x720, mean RGB [105.7, 107.7, 114.3] against pcf's [105.6, 107.7, 114.3] and an
+// edge energy of 3.1893 against 3.1903, i.e. the same picture. The floor is what makes the
+// search reach far enough to see that a receiver sits under a STACK rather than under a sheet.
+const ARP_SHADOW_PCSS_SEARCH_MIN: f32 = 6.0;
 const ARP_SHADOW_RADIUS_SLOPE_MAX: f32 = 4.0;
 const ARP_SHADOW_FLOOR: f32 = 0.06;
 
@@ -381,12 +405,14 @@ fn arp_shadow_blockers(
 }
 
 // PCSS. The light is directional, so there is no source point whose size could set a
-// penumbra and no distance ratio to divide by: what stands in for the light size is the
-// DEPTH SPREAD of the blockers themselves (a caster that occupies a range of depths and a
-// cluster of casters at different depths both blur the edge), and what stands in for the
-// blocker-to-receiver ratio is how far the receiver sits into the light volume. Contact
-// stays sharp, the far end of the volume gets the widest kernel, and shadow_blocker scales
-// both, which is what its description in params.py promises.
+// penumbra and no distance ratio to divide by: what stands in for the light size is a named
+// virtual sun angle ARP_SHADOW_PCSS_SUN applied to how far the receiver sits BEHIND the
+// blockers the search found, and the depth spread of those blockers is added to it because a
+// caster that occupies a range of depths blurs its own edge the same way. Both are scaled by
+// shadow_blocker, which is what its description in params.py promises: the width of the search
+// and how much of what the search learns the penumbra keeps. Contact stays sharp -- a gap of
+// zero buys nothing beyond the fixed radius -- the far end of the volume gets the widest
+// kernel, and a receiver under nothing at all is lit before any of it is considered.
 fn arp_shadow_pcss(
     depth_map: texture_depth_2d,
     shadow: ArpShadow,
@@ -401,7 +427,8 @@ fn arp_shadow_pcss(
 ) -> f32 {
     let limit = receiver - bias;
     let knob = max(params.shadow_blocker, 0.0);
-    let search = max(radius * knob, 1.0);
+    let search = clamp(max(radius * knob, ARP_SHADOW_PCSS_SEARCH_MIN),
+                       1.0, ARP_SHADOW_PCSS_KERNEL_MAX);
     let block = arp_shadow_blockers(depth_map, samples, base, res, search, limit, seed);
     if (block.z <= 0.0) {
         return 1.0;
@@ -410,8 +437,11 @@ fn arp_shadow_pcss(
     let gap_world = max(receiver - block.x, 0.0) / per_world;
     let spread_world = block.y / per_world;
     let volume_world = 1.0 / per_world;
+    // The stack term is still bounded by how deep into the volume the receiver is: a receiver
+    // at the far wall is behind everything the map can say, and one at the near wall is behind
+    // nothing, so a spread it did not have to see through must not soften its edge.
     let reach = clamp(gap_world / max(volume_world, ARP_SHADOW_PCSS_SPAN), 0.0, 1.0);
-    let penumbra_world = spread_world * knob * reach;
+    let penumbra_world = (gap_world * ARP_SHADOW_PCSS_SUN + spread_world * reach) * knob;
     let texel_world = max(shadow.bias.w, ARP_SHADOW_PCSS_SPAN);
     // Never smaller than what was asked for, and capped, so a deep stack of casters cannot
     // turn one lookup into a kernel the size of the map.

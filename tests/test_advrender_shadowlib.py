@@ -280,6 +280,9 @@ SHADOW_CONSTS = dict(
     radius_ref=shader_const(SHADOW_TEXT, "ARP_SHADOW_RADIUS_REF"),
     radius_slope_max=shader_const(SHADOW_TEXT, "ARP_SHADOW_RADIUS_SLOPE_MAX"),
     vis_floor=shader_const(SHADOW_TEXT, "ARP_SHADOW_FLOOR"),
+    pcss_kernel_max=shader_const(SHADOW_TEXT, "ARP_SHADOW_PCSS_KERNEL_MAX"),
+    pcss_sun=shader_const(SHADOW_TEXT, "ARP_SHADOW_PCSS_SUN"),
+    pcss_search_min=shader_const(SHADOW_TEXT, "ARP_SHADOW_PCSS_SEARCH_MIN"),
 )
 
 HIZ_NONE = shader_const(HIZ_TEXT, "ARP_HIZ_NONE")
@@ -624,6 +627,46 @@ class ShadowBranchTest(unittest.TestCase):
         # only calls the blocker search returns a binary shadow.
         self.assertIn("arp_shadow_pcf(", function_region(SHADOW_TEXT, "arp_shadow_pcss"))
         self.assertIn("arp_shadow_blockers(", function_region(SHADOW_TEXT, "arp_shadow_pcss"))
+
+    def test_the_pcss_kernel_grows_with_the_gap_and_not_only_with_the_spread(self):
+        """``pcss`` must be a law of the receiver's distance behind the occluders.
+
+        Measured on the reference bake at 1280x720 before this was fixed, mode pcss answered
+        mean RGB [105.7, 107.7, 114.3] against pcf's [105.6, 107.7, 114.3] and an edge energy
+        of 3.1893 against 3.1903 -- the same picture, because the old law grew the kernel only
+        by the DEPTH SPREAD of the blockers inside a ``radius * shadow_blocker`` search, and
+        over a locally flat sheet that spread is the map's own quantisation. Three things have
+        to be true in the code for the law to reach the frame, and all three are pinned here
+        because each one failing on its own puts pcss back onto pcf silently:
+
+        1. the search has a floor in texels, so it can see a stack and not one leaf;
+        2. the gap -- receiver minus the blockers' mean depth, in world units -- enters the
+           penumbra directly, against the named virtual sun angle;
+        3. the spread term is still bounded by how deep into the volume the receiver sits.
+        """
+        body = flat(function_region(SHADOW_TEXT, "arp_shadow_pcss"))
+        self.assertIn("ARP_SHADOW_PCSS_SUN", body)
+        self.assertIn("ARP_SHADOW_PCSS_SEARCH_MIN", body)
+        self.assertRegex(body, r"let\s+search\s*=\s*clamp\(")
+        self.assertRegex(
+            body,
+            r"let\s+gap_world\s*=\s*max\(\s*receiver\s*-\s*block\.x\s*,\s*0\.0\s*\)")
+        self.assertRegex(
+            body,
+            r"let\s+penumbra_world\s*=\s*\(gap_world\s*\*\s*ARP_SHADOW_PCSS_SUN"
+            r"\s*\+\s*spread_world\s*\*\s*reach\s*\)\s*\*\s*knob\s*;")
+        # The kernel still converts a world penumbra with the map's own texel, and it is still
+        # capped, so a deep stack cannot turn one lookup into a kernel the size of the map.
+        self.assertRegex(
+            body,
+            r"let\s+kernel\s*=\s*min\(\s*radius\s*\+\s*penumbra_world\s*/\s*texel_world\s*,")
+        # And the two constants are real numbers in the published domain: a virtual sun at or
+        # above a quarter of a circle is not a sun, and a search floor at or above the kernel
+        # cap would make the search wider than anything the kernel could use.
+        self.assertGreater(SHADOW_CONSTS["pcss_sun"], 0.0)
+        self.assertLess(SHADOW_CONSTS["pcss_sun"], 0.5)
+        self.assertGreaterEqual(SHADOW_CONSTS["pcss_search_min"], 2.0)
+        self.assertLess(SHADOW_CONSTS["pcss_search_min"], SHADOW_CONSTS["pcss_kernel_max"])
 
     def test_the_public_function_dispatches_on_the_mode_lane(self):
         body = flat(function_region(SHADOW_TEXT, "arp_shadow_visibility"))
@@ -1023,7 +1066,8 @@ class VsmFadeMirrorTest(unittest.TestCase):
         # renamed to something the mirror does not read the case list below goes quiet.
         self.assertEqual(sorted(SHADOW_CONSTS), sorted(
             ["bias_max", "edge_fade", "fade_guard", "radius_ref", "radius_slope_max",
-             "slope_cap", "slope_floor", "vsm_span", "vis_floor", "w_guard"]))
+             "slope_cap", "slope_floor", "vsm_span", "vis_floor", "w_guard",
+             "pcss_kernel_max", "pcss_sun", "pcss_search_min"]))
         self.assertLess(SHADOW_CONSTS["w_guard"], 1.0)
         self.assertGreater(SHADOW_CONSTS["slope_cap"], 1.0)
         # The side wall band is a fraction of the window's own uv range: a value at or above 1.0
