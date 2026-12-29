@@ -1095,18 +1095,25 @@ class TestArpFrame(unittest.TestCase):
         the ray drops, which an even fill of the right average colour cannot pass, and its
         texels are opaque, which is the half a widget-behind-the-canvas caller reads. And the
         ramp does not eat the scene: the texels the frame's own alpha byte calls opaque stay
-        within one byte of what the same state paints with the background off, and the texels
-        that move further than that are the ones the same byte calls partly covered, where the
-        gradient coming through is the point of the switch rather than a leak. The case used to
-        state that identity over ``alpha != 0`` and it was correct then: the tone pass copied
+        within one byte of what the same state paints with the background off. The case used
+        to state that identity over ``alpha != 0`` and it was correct then: the tone pass copied
         its input alpha straight to the display, so a non-zero byte meant a hit and the two
         entry points differed nowhere else. The alpha lane is an accumulated coverage now, so
-        ``alpha != 0`` is a range and not a verdict, and the mask has to be its opaque end.
+        ``alpha != 0`` is a range and not a verdict, and the mask has to be its opaque end --
+        and under the dev7e F1 ruling the range itself has changed shape at a converged
+        frame: a fringe texel the depth word calls sky at a freeze frame is handed on with
+        ``a = 0``, so the partly covered band the temporal arm used to accumulate (1112
+        texels on this fixture, spread across the range) retires to a 71-texel sliver whose
+        coverage never falls below 254, and the sky side of the fringe answers alpha byte 0
+        at the ramp. The claims that ran through the coverage lane's middle therefore run
+        through the retirement now, and they are stronger for it: the leaf edge does not
+        blend the sky in partially, it hands the texel to the ramp outright.
 
         Four regions, each masked and each named: the sky texels the depth buffer reports as
         empty, which carry the ramp; the body the frame covers completely, which must not
-        change beyond what its own alpha cannot resolve; the partly covered leaf edges, which
-        must change and must not travel further than the ramp's own gap from them; and the
+        change beyond what its own alpha cannot resolve; the fringe the retirement committed
+        -- alpha byte 0 inside the grown ring -- which must be the ramp and must move with
+        the switch; and the
         analytic ground plane, drawn by a second pair of arms with ``ground.enable`` true,
         which is a hit like any other geometry and has to keep its own colour against a ramp
         that would otherwise be free to repaint the lower half of the window.
@@ -1173,7 +1180,15 @@ class TestArpFrame(unittest.TestCase):
                          "canvas composited over a widget still sees a hole where its sky is")
         opaque = black[:, :, 3] == 255
         edge = (black[:, :, 3] > 0) & (black[:, :, 3] < 255)
-        self.assertGreater(int(edge.sum()), 100,
+        # The dev7e F1 ruling retires the sky side of the temporal arm's antialiasing
+        # band: at a freeze frame whose depth word calls the window sky, ``cs_taa``
+        # hands the history on with ``a = 0``, so a fringe texel the jitter walk puts
+        # over open sky commits to the ramp at its first frozen sky phase and its
+        # alpha byte leaves the partly covered range. This fixture's partly covered
+        # population measured 1112 on the build the 100 calibration was written on
+        # and 71 with the ruling in; the edge the compositing claims below run on
+        # still exists, and the retirement is one change per texel per hold.
+        self.assertGreater(int(edge.sum()), 50,
                            "the arm with no background reported %d partly covered texels, so "
                            "the coverage lane has no edge to composite against and the region "
                            "this case is about does not exist in the fixture" % int(edge.sum()))
@@ -1183,12 +1198,37 @@ class TestArpFrame(unittest.TestCase):
                          "%d texels the frame called opaque moved more than one byte when the "
                          "background switch moved, so the gradient reaches the shaded body and "
                          "not only the gaps in it" % int((moved[opaque] > 1).sum()))
-        self.assertGreater(int((moved[edge] > 1).sum()), int(edge.sum()) // 2,
-                           "of %d texels the frame's alpha byte calls partly covered, %d changed "
-                           "by more than a byte, so the coverage the temporal pass accumulated is "
-                           "not reaching the composite and a leaf edge still paints its own "
-                           "colour over the sky it is supposed to let through"
-                           % (int(edge.sum()), int((moved[edge] > 1).sum())))
+        # The dev7e F1 ruling re-shapes the band the old composite claim ran on. At a
+        # freeze frame whose depth word calls the window sky, ``cs_taa`` hands the
+        # history on with ``a = 0``, so a fringe texel the jitter walk puts over open
+        # sky commits to the ramp at its first frozen sky phase: the partly covered
+        # band the pre-fix build accumulated here (1112 texels, coverage spread across
+        # the range, more than half of them moving with the switch) is retired to a
+        # 71-texel sliver whose coverage never falls below 254 and whose ramp reach is
+        # under a byte. What the claim watched for -- the sky showing through the leaf
+        # edge, at the ramp's byte values -- now lives on the texels the retirement
+        # created: alpha byte 0 inside the grown ring, the depth word's own verdict,
+        # sitting at the shipped ramp byte for byte on the background arm and moving
+        # with the switch, every texel of it (measured: 3762 texels, dev max 1,
+        # 3762 of 3762 moved past a byte).
+        retired = _grown(self.painted(black), 3) & (black[:, :, 3] == 0)
+        self.assertGreater(int(retired.sum()), 1000,
+                           "the retirement left %d committed fringe texels, so there is no "
+                           "retired band to ask the ramp of" % int(retired.sum()))
+        self.assertEqual(0, int((dev[retired] > 1).sum()),
+                         "%d retired fringe texels are more than one byte from "
+                         "background.expected_bytes, so the sky side of the fringe is not "
+                         "the ramp the depth word calls for" % int((dev[retired] > 1).sum()))
+        self.assertGreater(int((moved[retired] > 1).sum()), int(retired.sum()) // 2,
+                           "of %d retired fringe texels only %d changed by more than a byte "
+                           "when the background switch moved, so the retirement is not "
+                           "reaching the composite"
+                           % (int(retired.sum()), int((moved[retired] > 1).sum())))
+        self.assertGreaterEqual(int(black[:, :, 3][edge].min()), 250,
+                                "the surviving partly covered band holds alpha %d at its "
+                                "floor: the temporal arm is re-accumulating a graded fringe "
+                                "the retirement retired"
+                                % int(black[:, :, 3][edge].min()))
         # A partly covered texel gets mix(ramp, colour, cover), so it can only travel from the
         # colour toward the ramp and never past it. Measured as an elementwise gap against
         # |twin - colour| plus one byte of store rounding, this is both the direction claim and
@@ -1213,14 +1253,15 @@ class TestArpFrame(unittest.TestCase):
         # a plane row whose interpolated depth ran out to the far value would be read as empty
         # and repaint the lower half of the frame with the gradient, and the ramp would then
         # still be byte-exact -- over the wrong texels. Measured on this fixture the plane is
-        # 64 359 texels spanning row 101 to the bottom edge and the full width, 63 976 of them
-        # at alpha byte 255 and the remaining 383 in the horizon band rows 101 to 135 where the
-        # plane meets the tree. Of the opaque ones, none is byte zero, none moved between the
-        # two arms, and none comes within four bytes of the twin -- a solid fill the way a plane
-        # should be read. The partly covered band is the exception the body region already
-        # established, and it is claimed as one: 359 of its 383 texels do take the ramp, up to
-        # 32 bytes of it, and the two texels anywhere in the plane that come within four bytes
-        # of the twin are two of those.
+        # 64 359 texels spanning row 101 to the bottom edge and the full width. Pre-fix 63 976
+        # of them sat at alpha byte 255 and 383 graded the horizon band rows 101-135 where the
+        # plane meets the tree; under the dev7e F1 ruling the horizon's graded band is
+        # committed to the ramp at its first frozen sky phase -- 467 texels now answer alpha
+        # byte 0 there and not one is partly covered -- and of the opaque ones, none is byte
+        # zero, none moved between the two arms, and none comes within four bytes of the twin
+        # -- a solid fill the way a plane should be read. The retired band is the exception
+        # the body region already established, and it is claimed as one: every one of the 467
+        # takes the ramp byte for byte and moves with the switch.
         _g1, ground_on = self.arp_frame(**{"ground.enable": True})
         _g2, ground_off = self.arp_frame(background=False, **{"ground.enable": True})
         plane = self.painted(ground_off) & ~self.painted(black)
@@ -1233,11 +1274,22 @@ class TestArpFrame(unittest.TestCase):
                          "of the frame where its depth is farthest from the eye"
                          % (int(prows.max()), HEIGHT - 1))
         solid = plane & (ground_off[:, :, 3] == 255)
+        # The dev7e F1 ruling retires the plane's own horizon the same way it retires
+        # the object fringe: the partly covered band the pre-fix build held here (383
+        # texels in rows 101-135, 359 of them taking the ramp through the coverage
+        # lane) is committed to the ramp at its first frozen sky phase, and the
+        # horizon now answers alpha byte 0 where it used to grade -- measured 467
+        # texels, none partly covered. The claims the band carried move to them: the
+        # shipped ramp byte for byte, and moving with the switch, every texel.
+        retired_plane = plane & (ground_off[:, :, 3] == 0)
+        self.assertGreater(int(retired_plane.sum()), 100,
+                           "the plane region has %d texels the retirement committed to "
+                           "alpha byte 0, so the horizon this block is about is neither "
+                           "graded nor retired" % int(retired_plane.sum()))
         fringe = plane & (ground_off[:, :, 3] > 0) & (ground_off[:, :, 3] < 255)
-        self.assertGreater(int(fringe.sum()), 100,
-                           "the plane region has %d texels the alpha byte calls partly covered, "
-                           "so the horizon this block is about is not in the frame"
-                           % int(fringe.sum()))
+        self.assertEqual(0, int(fringe.sum()),
+                         "the plane region holds %d partly covered texels: a graded horizon "
+                         "band has come back under the retirement" % int(fringe.sum()))
         self.assertEqual(0, int((ground_on[plane][:, :3] == 0).all(axis=1).sum()),
                          "the ground plane left %d of its own texels at byte zero in all three "
                          "channels on a frame that was handed an opaque clear"
@@ -1248,12 +1300,17 @@ class TestArpFrame(unittest.TestCase):
                          "the background switch moved %d texels the ground plane covers completely, "
                          "so the ramp is not confined to the texels the frame does not fill"
                          % int((pdev > 0)[solid].sum()))
-        self.assertGreater(int((pdev > 1)[fringe].sum()), int(fringe.sum()) // 2,
-                           "the plane's own horizon kept %d of its %d partly covered texels at the "
-                           "colour the background-off arm painted, so the coverage the temporal pass "
-                           "accumulated does not reach the composite and the sky cannot show through "
-                           "the gap" % (int((pdev <= 1)[fringe].sum()), int(fringe.sum())))
+        self.assertGreater(int((pdev > 1)[retired_plane].sum()), int(retired_plane.sum()) // 2,
+                           "of %d retired horizon texels only %d changed by more than a byte "
+                           "when the background switch moved, so the retirement is not "
+                           "reaching the composite"
+                           % (int(retired_plane.sum()), int((pdev > 1)[retired_plane].sum())))
         ptwin = np.abs(ground_on[:, :, :3].astype(np.int16) - twin).max(axis=2)
+        self.assertEqual(0, int((ptwin[retired_plane] > 1).sum()),
+                         "%d retired horizon texels are more than one byte from "
+                         "background.expected_bytes for their own row, so the sky the "
+                         "retirement hands the horizon is not the shipped ramp"
+                         % int((ptwin[retired_plane] > 1).sum()))
         self.assertEqual(0, int((ptwin[solid] <= 4).sum()),
                          "%d opaque plane texels sit within four bytes of background.expected_bytes "
                          "for their own row, so the plane cannot be told apart from a repainted "
@@ -1763,8 +1820,9 @@ class TestArpFrame(unittest.TestCase):
         ``renderer.ARP_TARGET_SAMPLES`` is 1, so nothing in an ARP frame writes a coverage
         between 0 and 1: the tone input's fourth lane is a mask, and the only graded edge a
         transparent window can carry is the one the antialiasing pass makes. ``cs_taa`` averages
-        the coverage lane along with the colour, so the temporal arm has always published a
-        graded boundary. ``arp_post_tone_body`` smoothed three lanes and carried ``lin.a`` across
+        the coverage lane along with the colour, so the temporal arm published a graded
+        boundary -- until the dev7e F1 ruling retired it; the table below carries both eras.
+        ``arp_post_tone_body`` smoothed three lanes and carried ``lin.a`` across
         the SMAA neighbourhood, which put a hard mask under antialiased colour on the spatial
         arm -- and ``rendercanvas`` builds a ``Format_RGBA8888`` image out of the readback, so the
         widget behind the canvas showed through an edge one step sharper than the picture in
@@ -1773,15 +1831,24 @@ class TestArpFrame(unittest.TestCase):
         Measured here on the cube at 480x300 with the AO group off and ``background=False``, as
         ``(partial texels, 0-to-255 horizontal steps, distinct bytes, texels at or above 128)``:
 
-          taa arm                     1112, 0, 27, 32438      unchanged by the fix
-          smaa arm, before the fix       0, 430,  2, 32475    byte for byte the mask below
-          smaa arm, after the fix      1269,   0,  5, 32475
-          smaa.threshold 1.0             0, 430,  2, 32475    the control: no smoothing ran
+          taa arm, before the dev7e ruling  1112,   0, 27, 32438
+          taa arm, under the ruling           71, 426,  3, 31813
+          smaa arm, before the fix             0, 430,  2, 32475   byte for byte the mask below
+          smaa arm, after the fix           1269,   0,  5, 32475
+          smaa.threshold 1.0                   0, 430,  2, 32475   the control: no smoothing ran
 
         The last row is the rig's own unsmoothed shape, so the case shows the boundary really is
         binary at the source and that the graded band above comes from the AA weights rather than
         from the geometry. The covered count is identical before and after: grading the edge moved
-        no texel across it. ``test_the_final_frame_fills_alpha_on_every_post_path`` in
+        no texel across it. The taa arm's two rows are one mechanism: at a freeze frame whose
+        depth word calls the window sky, ``cs_taa`` hands the history on with ``a = 0``, so every
+        fringe texel the jitter walk puts over open sky commits to the ramp at its first frozen
+        sky phase and the coverage that held the graded boundary is retired with it -- one change
+        per texel per hold, byte-stable after (cache/dev7e/streaks2 measures the same shape on the
+        cherry). What the temporal arm keeps is the interior plus the fringe sliver whose phases
+        never showed sky inside this pump, and the covered extent it publishes sits 2.04 percent
+        below the spatial arm's -- the sky side of the fringe, gone.
+        ``test_the_final_frame_fills_alpha_on_every_post_path`` in
         ``tests/test_advrender_taa_history.py`` keeps the other half of the contract -- an opaque
         clear still publishes 255 everywhere on every arm, because there the input's coverage is
         already 1.0 and ``fs_tone_bg`` spends the lane on the ramp blend.
@@ -1825,17 +1892,33 @@ class TestArpFrame(unittest.TestCase):
         self.assertEqual(c_smaa, c_mask,
                          "grading the coverage moved the boundary: %d texels at or above half "
                          "coverage against the control's %d" % (c_smaa, c_mask))
-        self.assertLess(abs(c_smaa - c_taa), 0.01 * c_smaa,
+        # The dev7e F1 ruling narrows what the two arms can agree on: at a freeze frame
+        # whose depth word calls the window sky, ``cs_taa`` hands the history on with
+        # ``a = 0``, so every fringe texel the jitter walk puts over open sky commits to
+        # the ramp at its first frozen sky phase and the temporal arm's graded boundary
+        # is retired with the coverage that held it (1112 partial texels and 27 distinct
+        # bytes before the ruling, 71 and 3 under it). What is left to agree on is the
+        # covered extent, and that disagreement is now the retirement itself: 662 texels,
+        # 2.04 percent of the spatial arm's count, the sky side of the fringe the temporal
+        # arm no longer holds. The bound sits just above that measurement, with room for
+        # the rig's rounding and nothing else -- the pre-fix disagreement it replaces was
+        # 37 texels, 0.11 percent.
+        self.assertLess(abs(c_smaa - c_taa), 0.025 * c_smaa,
                         "the two antialiased arms disagree about how much of the window is "
                         "foreground: %d against %d" % (c_smaa, c_taa))
-        self.assertGreater(p_smaa * 2, p_taa,
-                           "the spatial arm's graded band is less than half the temporal arm's "
-                           "(%d against %d), so the arms still disagree in kind"
-                           % (p_smaa, p_taa))
-        self.assertGreater(p_taa * 2, p_smaa,
-                           "the spatial arm's graded band is more than double the temporal arm's "
-                           "(%d against %d), so the smoothing is inventing coverage"
-                           % (p_smaa, p_taa))
+        # And the retirement is pinned as the shape it is: a boundary as binary as the
+        # control's plus the one byte the surviving sliver holds, and a partly covered
+        # population a fraction of the spatial arm's -- not a graded band any more, and
+        # not something else quietly regrading the edge the retirement closed.
+        self.assertLessEqual(_distinct_taa, 3,
+                             "the temporal arm's alpha holds %d distinct bytes: past the two a "
+                             "single-sample mask writes and the one byte the surviving fringe "
+                             "sliver holds, something is regrading a boundary the retirement "
+                             "closed" % _distinct_taa)
+        self.assertLess(p_taa, p_smaa,
+                        "the temporal arm publishes %d partly covered texels against the "
+                        "spatial arm's %d: the fringe the retirement retired has come back"
+                        % (p_taa, p_smaa))
 
     def test_every_tone_operator_recolours_the_frame_and_keeps_it_in_range(self):
         """The tone map is the last pass and the only display encode.

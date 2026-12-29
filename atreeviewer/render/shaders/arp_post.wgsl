@@ -546,9 +546,40 @@ fn cs_taa(@builtin(global_invocation_id) gid: vec3<u32>) {
         span = ARP_TAA_FRAMES_CAP;
     }
     let frames = f32(arp_post_ctl.frames);
-    if (par.taa_history > 0.0 && frames >= span && travel <= ARP_TAA_STILL_TEXELS) {
-        textureStore(arp_post_history_out, coord,
-                     textureLoad(arp_post_history_tex, coord, 0));
+    var frozen = textureLoad(arp_post_history_tex, coord, 0);
+    if (par.taa_history > 0.0 && frames >= span
+        && (travel <= ARP_TAA_STILL_TEXELS || frozen.a <= 0.0)) {
+        // The freeze hands the history on untouched -- except that it must not
+        // lock sky coverage in. A texel the depth plane calls sky IS sky this
+        // frame, but the jitter walk puts quad edges over such a texel on some
+        // phases, and the coverage those phases accumulated is exactly what this
+        // branch used to freeze forever: a sky texel skips the reprojection, so
+        // its ``travel`` is 0.0 and the still-band test passes every frame, and
+        // ``fs_tone_bg`` then mixes the ramp toward the frozen dark alpha for as
+        // long as the camera stands still -- the dev7d wisp (cache/dev7d: painted
+        // sky 540/129 at the converged frame, frozen coverage mean 0.407). F1, the
+        // dev7d ruling, hard zero and not a decay: when the window is sky the
+        // frozen copy is handed on with ``a = 0`` instead of the accumulated
+        // share, so the display is the ramp, which is where the depth says the
+        // texel belongs. The hand-on keeps the slot's rgb and the zero sticks:
+        // every later freeze hands the same (rgb, 0) on whether the window is sky
+        // or covered, so the slot's picture stops changing at its first frozen
+        // sky frame and the still contracts keep their byte-lock -- one move per
+        // texel, no oscillation. The zero deliberately does NOT extend to slots
+        // whose stored coverage is merely below 1.0: on the cherry the canopy is
+        // alpha-tested foliage whose silhouette band flips sky/covered with the
+        // jitter phases, and committing every slot that ever saw a sky phase
+        // dissolves the foliage into the ramp (cache/dev7e/streaks2/arp5f2: the
+        // converged canopy eaten to fragments). Canopy texels keep the existing
+        // path; only what the depth calls sky this frame is handed on zeroed.
+        // The travel test also relaxes for a slot whose coverage is already 0 --
+        // the commit owns that slot's display, and sending it through the blend
+        // on a frame whose far-depth round trip wobbled past the band would
+        // refill it to a fresh-weighted share and oscillate the picture back and
+        // forth for the rest of the settle (cache/dev7e: 4-20 texels a pair,
+        // steps to 99 LSB).
+        frozen.a = select(frozen.a, 0.0, arp_post_is_sky(window));
+        textureStore(arp_post_history_out, coord, frozen);
         return;
     }
     // min(taa.history, 1 - 1/min(frames, span)) is the old schedule wherever the
