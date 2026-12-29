@@ -91,6 +91,7 @@ __all__ = [
     "SHADOW_BYTES",
     "SCRATCH_BYTES",
     "SCRATCH_STRIDE",
+    "INSTANCE_BYTES",
 ]
 
 #: SPEC 5.1. rgba32uint carries vec4u(draw id, primitive id, node id, coverage) and is
@@ -116,6 +117,13 @@ CAMERA_BYTES = 384            # ArpCamera, 96 lanes
 PARAMS_BYTES = ARPPARAMS_SIZE  # ArpParams, 64 lanes, owned by params.py
 SHADOW_BYTES = 128            # ArpShadow, 32 lanes
 SCRATCH_BYTES = 16            # SPEC 14's g0 binding 5, one vec4<u32>
+#: The placement table of the grouped visibility raster (g0 binding 6): ONE uint32 per draw
+#: row that survives this frame's cull -- the row number, and nothing else. Every other fact
+#: the raster needs (``params_row``, ``prim_base``, ``node``) is read from ``arp_draws`` by
+#: that number, which is what keeps a texel's id naming the same row before and after grouping.
+#: Four bytes each, so one group's rows are contiguous and the group's scratch lane only has to
+#: say where they start.
+INSTANCE_BYTES = 4
 
 #: SPEC 14 gives binding 5 one vec4<u32> per call. The shading pass binds it with a
 #: dynamic offset -- one entry per draw, so a single group 0 serves the whole frame --
@@ -466,8 +474,8 @@ class _RasterStage:
             return buffer
         return cached
 
-    def _write(self, buffer: Any, payload: bytes) -> None:
-        self._device.queue.write_buffer(buffer, 0, payload)
+    def _write(self, buffer: Any, payload: bytes, offset: int = 0) -> None:
+        self._device.queue.write_buffer(buffer, offset, payload)
 
     def _empty_layout(self) -> Any:
         """A layout for a group this pipeline does not read.
@@ -583,6 +591,11 @@ class ArpVisibilityStage(_RasterStage):
     says the indexed table was built, which is a weaker claim: a pass that found no merged
     buffers or no group to bind falls back to the shipped draw, so that frame grows only
     ``vertex_slots``.
+
+    A frame that drew grouped adds two more: ``draw_calls`` is the number of ``draw_indexed``
+    calls the pass submitted and ``draws`` stays the number of TABLE ROWS inside them, so the
+    two can never be mistaken for each other and ``instances`` is what they meet at. The pass
+    costs milliseconds per index slot and per call, and only the second number fell.
     """
 
     LABEL = "arp-visibility"
@@ -616,6 +629,19 @@ class ArpVisibilityStage(_RasterStage):
         self._indexed_layout0: Any = None
         self._indexed_group0: Any = None
         self._primitive_index: Optional[bool] = None
+        # The grouped submission: the placement list the instance entry points read, the
+        # scratch lane that says where each group starts in it, and the grouping itself.
+        # ``_placements`` is the ``((key, rows), ...)`` tuple for the draw set this stage's
+        # buffers were built for, ``_lane_base`` is the row-lane count that the GROUP lanes are
+        # appended after in the same buffer, and the two payloads memo the two writes so a
+        # frame whose cull did not change re-names nothing. A device without
+        # ``primitive-index`` never gets here; a device that has it and cannot build the
+        # placement list keeps the shipped non indexed raster.
+        self._instance_buffer: Any = None
+        self._placements: Any = None
+        self._lane_base = 0
+        self._instance_payload: Optional[bytes] = None
+        self._lane_payload: Optional[bytes] = None
 
     # ------------------------------------------------------------------ interface
     def ensure(self, ctx: Any) -> None:
@@ -647,13 +673,20 @@ class ArpVisibilityStage(_RasterStage):
 
     # ------------------------------------------------------------------ internals
     def _drop_set(self) -> None:
-        """The shipped drop, plus the indexed group that names this draw set's scratch.
+        """The shipped drop, plus the indexed group and the placement list it names.
 
         The indexed pipelines and their layout are device objects and stay; the bind
-        group does not, so it goes in the set bucket with ``_g0``.
+        group does not, so it goes in the set bucket with ``_g0``. The placement memo goes
+        with it because the buffers the group binds are in that bucket too: a cached payload
+        that outlived its buffer would skip the write that fills the new one.
         """
         _RasterStage._drop_set(self)
         self._indexed_group0 = None
+        self._instance_buffer = None
+        self._placements = None
+        self._lane_base = 0
+        self._instance_payload = None
+        self._lane_payload = None
 
     def _wants_primitive_index(self) -> bool:
         """Whether this device may read ``@builtin(primitive_index)`` at all.
@@ -761,6 +794,11 @@ class ArpVisibilityStage(_RasterStage):
         self._primitive_index = False
         self._counters.pop("primitive_index", None)
         self._counters.pop("indexed_pipelines", None)
+        # The grouping is part of what is being given up: the group lanes live in a region of
+        # the scratch array that only the indexed entry points are told how to read.
+        self._placements = None
+        self._instance_payload = None
+        self._lane_payload = None
         self._note("indexed visibility disabled, non indexed draw kept: %s"
                    % _one_line(exc))
 
@@ -768,15 +806,27 @@ class ArpVisibilityStage(_RasterStage):
         """Bind the merged streams for the indexed variants; ``False`` when they are off.
 
         One pair of calls for the whole pass, which is the reason the ranges are offsets:
-        the same shape ``shadow.py``'s caster paint uses on the same two buffers.
+        the same shape ``shadow.py``'s caster paint uses on the same two buffers. The third
+        thing the indexed entry points need is the placement list: ``vs_*_indexed`` looks a
+        row up in ``arp_instances`` before it can look anything up in ``arp_draws``, so a
+        frame that grouped to nothing has nothing for them to draw.
         """
         if not self._indexed_pipelines:
             return False
+        if self._placements is not None and not self._placements:
+            # Grouped already, and the answer is that nothing in this table can be drawn: an
+            # empty table, or one whose rows all own no triangles. Not a degradation to report
+            # -- the shipped loop draws exactly as little of it, and it is that loop which
+            # notes the empty rows. ``None`` is the other case: no grouping was ever built, so
+            # the guard below has something to say about it.
+            return False
         vertex = getattr(draws, "vertex_buffer", None)
         index = getattr(draws, "index_buffer", None)
-        if vertex is None or index is None or self._indexed_group0 is None:
+        if (vertex is None or index is None or self._indexed_group0 is None
+                or self._instance_buffer is None):
             self._note("indexed visibility skipped for this frame: the draw set carries "
-                       "no merged vertex and index buffer to bind")
+                       "no merged vertex and index buffer to bind, or no placement list "
+                       "to group with")
             return False
         render_pass.set_vertex_buffer(0, vertex, 0, 0)
         render_pass.set_index_buffer(index, str(wgpu.IndexFormat.uint32), 0, 0)
@@ -852,6 +902,69 @@ class ArpVisibilityStage(_RasterStage):
         if rect is None:
             return False
         return int(rect[2]) <= 0 or int(rect[3]) <= 0
+
+    # ------------------------------------------------------------- the placement grouping
+    @classmethod
+    def _placement_key(cls, record: Any) -> Tuple[Any, ...]:
+        """What one grouped draw call needs every one of its instances to share.
+
+        ``index_base`` and ``index_count`` because a ``draw_indexed`` carries one index range
+        for the whole call, ``vertex_base`` because ``base_vertex`` is the same for all of them,
+        ``prim_base`` because the group's scratch lane publishes it once and ``fs_instances``
+        adds ``@builtin(primitive_index)`` to it, and ``_variant`` because the pipeline is bound
+        once per call. ``ArpDraw.prim_base`` is ``index_base / 3u`` by ``sources.py``'s own rule,
+        so the fourth component costs nothing as a key and buys the guarantee that a lane whose
+        ``prim_base`` ever disagrees with its ``index_base`` cannot be batched with one that
+        does not. A stand-in record that carries no ``prim_base`` at all is read by the same
+        rule rather than as zero.
+        """
+        index_base = int(getattr(record, "index_base", 0) or 0)
+        prim_base = getattr(record, "prim_base", None)
+        return (index_base, int(getattr(record, "index_count", 0) or 0),
+                int(getattr(record, "vertex_base", 0) or 0),
+                index_base // 3 if prim_base is None else int(prim_base),
+                cls._variant(record))
+
+    @classmethod
+    def _build_placements(cls, records: Sequence[Any]) -> Tuple[Any, ...]:
+        """``((placement_key, (row, row, ...)), ...)`` for one draw set, in table order.
+
+        Order of first appearance, so a frame that draws the table straight through draws each
+        group at the position of its earliest row. Rows with no triangles -- the analytic ground
+        plane -- are left out, because there is nothing to draw for them and a group of rows
+        that own no range would issue a call that writes nothing.
+
+        The rows are TABLE ROWS, not placement numbers or group offsets, and that is the whole
+        point of the list: ``arp_instances`` carries them verbatim, ``vs_*_indexed`` looks its
+        ``ArpDraw`` up with one, and so the id a texel holds names the same row of
+        ``arp_draws`` the shading pass resolves that it named when that row owned its own draw
+        call. ``tests/test_advrender_raster_perf.py`` pins the round trip.
+        """
+        groups: List[List[Any]] = []
+        where: Dict[Tuple[Any, ...], int] = {}
+        for index, record in enumerate(records):
+            if int(getattr(record, "index_count", 0) or 0) <= 0:
+                continue
+            key = cls._placement_key(record)
+            slot = where.get(key)
+            if slot is None:
+                slot = len(groups)
+                where[key] = slot
+                groups.append([key, []])
+            groups[slot][1].append(index)
+        return tuple((key, tuple(rows)) for key, rows in groups)
+
+    def _culled_rows(self, draws: Any, ctx: Any, records: Sequence[Any]) -> List[bool]:
+        """The frame's answer to "can this row reach a texel", asked once per row.
+
+        ``_off_screen`` is the cull the owner authorised outright and the previous commit
+        landed; this only asks it up front so the grouping can drop a whole group at once
+        instead of one row at a time, which is the same decision made at the same granularity.
+        """
+        out = []
+        for index in range(len(records)):
+            out.append(bool(self._off_screen(draws, index, ctx)))
+        return out
 
     @classmethod
     def _variant(cls, record: Any) -> Tuple[Any, Any]:
@@ -961,12 +1074,30 @@ class ArpVisibilityStage(_RasterStage):
                     "ArpDrawSet has no %s (SPEC 6.5), arp_mesh.wgsl cannot bind it" % name
                 )
             buffers[name] = buffer
-        count = max(len(self._records(draws)), 1)
+        records = self._records(draws)
+        count = max(len(records), 1)
+        # The grouping is asked for before the buffers exist because it sizes two of them: the
+        # scratch array carries one GROUP lane after the one lane per row, and the placement
+        # list carries one uint32 per row. A set whose grouping cannot be built is a set whose
+        # indexed raster cannot be built, so the answer is the shipped raster and a note.
+        self._placements = self._build_placements(records)
+        self._lane_base = len(records)
+        groups = len(self._placements) if self._wants_primitive_index() else 0
         self._camera_buffer = self._uniform(
             "_camera_buffer", "arp-visibility-camera", CAMERA_BYTES)
         scratch = self._uniform("_scratch_buffer", "arp-visibility-scratch",
-                                SCRATCH_STRIDE * count)
-        self._write(scratch, _scratch_rows([(index, 0, 0, 0) for index in range(count)]))
+                                SCRATCH_STRIDE * (count + groups))
+        self._write(scratch, _scratch_rows(
+            [(index, 0, 0, 0) for index in range(count)] + [(0, 0, 0, 0)] * groups))
+        if groups:
+            try:
+                self._instance_buffer = self._block_buffer(
+                    "_instance_buffer", "arp-visibility-instances",
+                    INSTANCE_BYTES * count, int(wgpu.BufferUsage.STORAGE))
+            except Exception as exc:
+                # ``_disable_indexed`` answers no to ``_wants_primitive_index``, so the indexed
+                # layout below is never built and the group lanes are never asked for.
+                self._disable_indexed(exc)
 
         if self._pipeline_layout is None:
             layout0 = self._track(self._device.create_bind_group_layout(
@@ -1005,6 +1136,9 @@ class ArpVisibilityStage(_RasterStage):
                         _buffer_entry(4, _VS | _FS, None,
                                       wgpu.BufferBindingType.read_only_storage),
                         _buffer_entry(5, _VS | _FS, SCRATCH_BYTES, dynamic=True),
+                        # The placement list, read at the vertex stage only: ``fs_indexed``
+                        # resolves the row it was handed out of binding 4 instead.
+                        _buffer_entry(6, _VS, None, wgpu.BufferBindingType.read_only_storage),
                     ],
                 ))
                 self._indexed_pipeline_layout = self._track(
@@ -1032,10 +1166,10 @@ class ArpVisibilityStage(_RasterStage):
                 {"binding": 2, "resource": buffers["vertex_buffer"]},
             ],
         ))
-        if self._indexed_pipeline_layout is not None:
-            # The same three resources as ``_g0``, against the layout that lets the
-            # fragment read them: a bind group belongs to the layout it was created for,
-            # so the indexed pipelines get their own object.
+        if self._indexed_layout0 is not None and self._instance_buffer is not None:
+            # The same three resources as ``_g0`` plus the placement list, against the layout
+            # that lets the fragment read them: a bind group belongs to the layout it was
+            # created for, so the indexed pipelines get their own object.
             self._indexed_group0 = self._track_set(self._device.create_bind_group(
                 label="arp-visibility-g0-indexed-group",
                 layout=self._indexed_layout0,
@@ -1043,6 +1177,7 @@ class ArpVisibilityStage(_RasterStage):
                     {"binding": 0, "resource": self._camera_buffer},
                     {"binding": 4, "resource": buffers["table_buffer"]},
                     {"binding": 5, "resource": {"buffer": scratch, "size": SCRATCH_BYTES}},
+                    {"binding": 6, "resource": self._instance_buffer},
                 ],
             ))
         self._set_key = key
@@ -1085,98 +1220,192 @@ class ArpVisibilityStage(_RasterStage):
             render_pass.set_bind_group(1, empty)
             render_pass.set_bind_group(2, empty)
             render_pass.set_bind_group(3, self._g3)
-            # ``set_pipeline`` is a state write and not a draw argument. Every variant this
-            # loop can name was built against the ONE ``self._pipeline_layout`` object
-            # (``_ensure`` passes ``layout=self._pipeline_layout`` to all four of them), so
-            # rebinding the pipeline that is already bound cannot change a texel: the
-            # raster state, the vertex stage, the fragment stage and all four group layouts
-            # are the same objects. What it does cost is one driver command per record. The
-            # memo is seeded empty because a fresh render pass has nothing bound -- the same
-            # shape ``shadow.py``'s paint loop uses for its material slot with
-            # ``if group is not bound_material``, and it starts from ``standby`` there for the
-            # same reason this one starts from ``None``.
-            bound_pipeline = None
-            indexed = self._bind_merged(render_pass, draws)
-            tables = self._indexed_pipelines if indexed else self._pipelines
-            group = self._indexed_group0 if indexed else self._g0
-            drawn = 0
-            for index, record in enumerate(records):
-                count = int(getattr(record, "index_count", 0) or 0)
-                if count <= 0:
-                    self._counters["draws_skipped"] += 1
-                    if getattr(record, "analytic", False):
-                        # Not a broken row. The analytic ground plane is in the table so a
-                        # visibility texel can name it, and it owns no triangles by
-                        # construction, so this pass has nothing to draw for it and the
-                        # ground pass does. Saying "draw N has index_count 0" made a row
-                        # that is exactly what it should be read like a dropped node.
-                        self._note(
-                            "row %d is the analytic ground plane (index_count 0, no geometry); "
-                            "the ground pass draws it" % index)
-                    else:
-                        self._note("draw %d has index_count %d" % (index, count))
-                    continue
-                if index * SCRATCH_STRIDE + SCRATCH_BYTES > self._scratch_buffer.size:
-                    # Only reachable if dev2's record count and the table disagree.
-                    self._counters["draws_skipped"] += 1
-                    self._note("draw %d has no scratch lane" % index)
-                    continue
-                if self._off_screen(draws, index, ctx):
-                    # The row's own projected box covers no texel of this frame, so it cannot
-                    # write an id: the shading pass already refuses to shade it (its scissor is
-                    # this same rect, and a degenerate one is what it skips on). Drawing it is
-                    # work that provably reaches no pixel, and at 292 rows of a box soup it is
-                    # the difference between the pass fitting a frame budget and not. Frustum
-                    # culling is the one cull the owner authorised outright for this pass, and
-                    # the one that cannot change the picture: the answer comes from the draw's
-                    # world box, not from a history, a threshold or a proxy.
-                    self._counters["draws_culled"] = \
-                        self._counters.get("draws_culled", 0) + 1
-                    continue
-                pipeline = tables[self._variant(record)]
-                if pipeline is not bound_pipeline:
-                    render_pass.set_pipeline(pipeline)
-                    bound_pipeline = pipeline
-                    self._counters["pipeline_binds"] = \
-                        self._counters.get("pipeline_binds", 0) + 1
-                render_pass.set_bind_group(0, group, [index * SCRATCH_STRIDE])
-                if indexed:
-                    # ``index_base`` is the offset of this range in the merged index list
-                    # and ``vertex_base`` the offset of its attribute records in the
-                    # merged vertex stream, so base_vertex turns the geometry-local
-                    # indices ``sources.py`` copied verbatim back into merged ones -- the
-                    # rule ``shadow._draw_range`` states for these same two buffers.
-                    render_pass.draw_indexed(
-                        count, 1,
-                        int(getattr(record, "index_base", 0) or 0),
-                        int(getattr(record, "vertex_base", 0) or 0), 0)
-                    self._counters["index_slots"] = (
-                        self._counters.get("index_slots", 0) + count)
-                    self._counters["primitives"] = (
-                        self._counters.get("primitives", 0) + count // 3)
-                    # The bound on what the vertex stage is asked to do. A voxel row is
-                    # the CPU expanded box soup ``voxel._BOX_TRIANGLES`` stages: 8 records
-                    # and 36 indices per box, so its range reaches exactly
-                    # ``index_count * 8 / 36`` records whatever the order. A mesh row is
-                    # counted at its index slots because nothing in ``ArpDraw`` says how
-                    # far its list shares records, and a bound has to come from the ABI.
-                    voxel_row = bool(int(getattr(record, "flags", 0) or 0) & ARP_FLAG_VOXEL)
-                    self._counters["vertex_records"] = (
-                        self._counters.get("vertex_records", 0)
-                        + ((count // 36) * 8 if voxel_row else count))
-                else:
-                    # Vertices, one per index slot: the draw is deliberately non indexed,
-                    # so ``index_count`` is the count argument and not an index buffer
-                    # range. This is the shipped form, kept for a device whose
-                    # ``features`` do not carry ``primitive-index``.
-                    render_pass.draw(count, 1, 0, 0)
-                    self._counters["vertex_slots"] = (
-                        self._counters.get("vertex_slots", 0) + count)
-                drawn += 1
+            # Two raster forms, and one call decides between them. ``_bind_merged`` binds the
+            # merged streams once for the whole frame and answers whether the indexed entry
+            # points have anything to read -- the two buffers, a group 0 that names them, and a
+            # placement list to group with. When they do not, this pass draws the shipped way:
+            # one bare non indexed ``draw`` per row. When they do, the rows go out by group.
+            if self._bind_merged(render_pass, draws):
+                drawn = self._draw_groups(render_pass, draws, records, ctx)
+            else:
+                drawn = self._draw_rows(render_pass, draws, records, ctx)
         finally:
             render_pass.end()
         self._counters["draws"] = drawn
         self._counters["frames"] += 1
+
+    def _note_empty_row(self, index: int, record: Any, count: int) -> None:
+        """One row that owns no triangles: skipped, counted, and said out loud once."""
+        self._counters["draws_skipped"] += 1
+        if getattr(record, "analytic", False):
+            # Not a broken row. The analytic ground plane is in the table so a
+            # visibility texel can name it, and it owns no triangles by
+            # construction, so this pass has nothing to draw for it and the
+            # ground pass does. Saying "draw N has index_count 0" made a row
+            # that is exactly what it should be read like a dropped node.
+            self._note(
+                "row %d is the analytic ground plane (index_count 0, no geometry); "
+                "the ground pass draws it" % index)
+        else:
+            self._note("draw %d has index_count %d" % (index, count))
+
+    def _draw_rows(self, render_pass: Any, draws: Any, records: Sequence[Any],
+                   ctx: Any) -> int:
+        """The shipped raster: one non indexed ``draw`` per table row.
+
+        Kept because it is the only form a device that never asked for ``primitive-index``
+        can build, and because a frame that loses the indexed path must not lose the tree.
+        """
+        drawn = 0
+        # ``set_pipeline`` is a state write and not a draw argument. Every variant this
+        # loop can name was built against the ONE ``self._pipeline_layout`` object
+        # (``_ensure`` passes ``layout=self._pipeline_layout`` to all four of them), so
+        # rebinding the pipeline that is already bound cannot change a texel: the
+        # raster state, the vertex stage, the fragment stage and all four group layouts
+        # are the same objects. What it does cost is one driver command per record. The
+        # memo is seeded empty because a fresh render pass has nothing bound -- the same
+        # shape ``shadow.py``'s paint loop uses for its material slot with
+        # ``if group is not bound_material``, and it starts from ``standby`` there for the
+        # same reason this one starts from ``None``.
+        bound_pipeline = None
+        for index, record in enumerate(records):
+            count = int(getattr(record, "index_count", 0) or 0)
+            if count <= 0:
+                self._note_empty_row(index, record, count)
+                continue
+            if index * SCRATCH_STRIDE + SCRATCH_BYTES > self._scratch_buffer.size:
+                # Only reachable if dev2's record count and the table disagree.
+                self._counters["draws_skipped"] += 1
+                self._note("draw %d has no scratch lane" % index)
+                continue
+            if self._off_screen(draws, index, ctx):
+                # The row's own projected box covers no texel of this frame, so it cannot
+                # write an id: the shading pass already refuses to shade it (its scissor is
+                # this same rect, and a degenerate one is what it skips on). Drawing it is
+                # work that provably reaches no pixel, and at 292 rows of a box soup it is
+                # the difference between the pass fitting a frame budget and not. Frustum
+                # culling is the one cull the owner authorised outright for this pass, and
+                # the one that cannot change the picture: the answer comes from the draw's
+                # world box, not from a history, a threshold or a proxy.
+                self._counters["draws_culled"] = \
+                    self._counters.get("draws_culled", 0) + 1
+                continue
+            pipeline = self._pipelines[self._variant(record)]
+            if pipeline is not bound_pipeline:
+                render_pass.set_pipeline(pipeline)
+                bound_pipeline = pipeline
+                self._counters["pipeline_binds"] = \
+                    self._counters.get("pipeline_binds", 0) + 1
+            render_pass.set_bind_group(0, self._g0, [index * SCRATCH_STRIDE])
+            # Vertices, one per index slot: the draw is deliberately non indexed, so
+            # ``index_count`` is the count argument and not an index buffer range. This is
+            # the shipped form, kept for a device whose ``features`` do not carry
+            # ``primitive-index``.
+            render_pass.draw(count, 1, 0, 0)
+            self._counters["vertex_slots"] = self._counters.get("vertex_slots", 0) + count
+            drawn += 1
+        return drawn
+
+    def _draw_groups(self, render_pass: Any, draws: Any, records: Sequence[Any],
+                     ctx: Any) -> int:
+        """The indexed raster: one ``draw_indexed`` per run of placements on one payload.
+
+        ``_build_placements`` grouped the table by the four things a ``draw_indexed`` carries
+        in its arguments -- index range, vertex base, primitive base, pipeline variant -- so
+        every instance of a group IS the same geometry, and the only per instance value the
+        raster needs is which ``ArpDraw`` row to take its transform from. That row number is
+        what goes into the placement list, and ``vs_*_indexed`` reads nothing else from it:
+        ``params_row``, ``prim_base`` and ``node`` still come out of ``arp_draws``, so the id a
+        texel carries names the same row and the same triangle it named when the row owned its
+        own draw call. The reference asset's 292 rows are 6 groups here; ``stats()`` says
+        ``draw_calls`` against ``draws`` so the two are never confused for each other.
+
+        The cull still runs per ROW, not per group. A group is a payload, and a payload's
+        placements point all over the scene: dropping a group because one of its rows missed
+        would drop the rows that did not. Compaction is what keeps the placement list, and so
+        the lane's start offset, pointing at the rows this frame actually draws.
+        """
+        drawn = 0
+        calls = 0
+        instances = 0
+        rows: List[int] = []
+        lanes: List[Tuple[int, int, int, int]] = []
+        bound_pipeline = None
+        for index, record in enumerate(records):
+            count = int(getattr(record, "index_count", 0) or 0)
+            if count <= 0:
+                self._note_empty_row(index, record, count)
+        for key, held in (self._placements or ()):
+            index_base, count, vertex_base, prim_base, variant = key
+            keep = [row for row in held if not self._off_screen(draws, row, ctx)]
+            missed = len(held) - len(keep)
+            if missed:
+                self._counters["draws_culled"] = \
+                    self._counters.get("draws_culled", 0) + missed
+            if not keep:
+                continue
+            if (len(lanes) + 1) * SCRATCH_STRIDE > self._scratch_buffer.size:
+                # Only reachable if this frame's grouping outgrew the scratch array it was
+                # sized against, which is a draw set whose record list changed underneath the
+                # set key. The rows are kept and drawn, so the count says what happened.
+                self._counters["draws_skipped"] += len(keep)
+                self._note("group at index_base %d has no scratch lane" % index_base)
+                continue
+            pipeline = self._indexed_pipelines[variant]
+            if pipeline is not bound_pipeline:
+                render_pass.set_pipeline(pipeline)
+                bound_pipeline = pipeline
+                self._counters["pipeline_binds"] = \
+                    self._counters.get("pipeline_binds", 0) + 1
+            lane = self._lane_base + len(lanes)
+            lanes.append((len(rows), len(keep), prim_base, 0))
+            rows.extend(keep)
+            # The same dynamic-offset group 0 the per row form bound, at a lane past the end
+            # of the row lanes: ``x`` where this call's instances start in the placement list.
+            # A multiple of the 256 byte stride, so it clears the alignment rule the row lanes
+            # clear.
+            render_pass.set_bind_group(0, self._indexed_group0, [lane * SCRATCH_STRIDE])
+            render_pass.draw_indexed(count, len(keep), index_base, vertex_base, 0)
+            calls += 1
+            instances += len(keep)
+            drawn += len(keep)
+            self._counters["index_slots"] = self._counters.get("index_slots", 0) + (
+                count * len(keep))
+            self._counters["primitives"] = self._counters.get("primitives", 0) + (
+                (count // 3) * len(keep))
+            # The bound on what the vertex stage is asked to do, and grouping does not move
+            # it: ``instanceCount`` rows of a range that spans ``index_count / 36 * 8`` corner
+            # records is the same number of invocations as that many separate calls. A mesh
+            # row is counted at its index slots because nothing in ``ArpDraw`` says how far
+            # its list shares records, and a bound has to come from the ABI.
+            voxel_row = bool(variant[0])
+            self._counters["vertex_records"] = self._counters.get("vertex_records", 0) + (
+                (((count // 36) * 8 if voxel_row else count)) * len(keep))
+        self._upload_placements(rows, lanes)
+        self._counters["draw_calls"] = calls
+        self._counters["instances"] = instances
+        return drawn
+
+    def _upload_placements(self, rows: Sequence[int],
+                           lanes: Sequence[Tuple[int, int, int, int]]) -> None:
+        """Write this frame's placement list and group lanes, when the frame changed them.
+
+        Both travel through buffers the bind group was built against, which is the reason one
+        group 0 serves a whole frame: a dynamic offset names a LANE, and a lane's content is
+        rewritten here rather than rebound there. The memos make a camera-only frame -- the
+        common case, and the one the timing loop runs -- re-name nothing.
+        """
+        if rows:
+            payload = struct.pack("<%dI" % len(rows), *[int(r) & 0xFFFFFFFF for r in rows])
+            if payload != self._instance_payload:
+                self._write(self._instance_buffer, payload)
+                self._instance_payload = payload
+        if lanes:
+            payload = _scratch_rows(lanes)
+            offset = self._lane_base * SCRATCH_STRIDE
+            if payload != self._lane_payload:
+                self._write(self._scratch_buffer, payload, offset)
+                self._lane_payload = payload
 
 
 class ArpGroundStage(_RasterStage):

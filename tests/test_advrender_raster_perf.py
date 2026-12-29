@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import os
 import re
+import struct
 import sys
 import unittest
 
@@ -102,31 +103,72 @@ class _RecordingEncoder(object):
         return record
 
 
-def _encode(stage, records, indexed=True):
-    # type: (object, tuple, bool) -> tuple
+def _encode(stage, records, indexed=True, answers=None):
+    # type: (object, tuple, bool, object) -> tuple
     """``(pass records, stats, notes)`` for one visibility encode of ``records``.
 
     ``indexed`` selects the device: with ``primitive-index`` the stage binds the merged
-    streams and draws the index ranges, without it every row becomes a bare ``draw``. The
-    recorder is hung on the device instance rather than subclassed, because the stage asks the
-    device for its encoder and nothing else about it.
+    streams and draws the index ranges grouped by payload, without it every row becomes a
+    bare ``draw``. The recorder is hung on the device instance rather than subclassed, because
+    the stage asks the device for its encoder and nothing else about it. ``answers``, when
+    given, is the per-row ``screen_rect`` table the cull reads.
 
     ``_cull_context`` builds its own one-line-per-flag rows, so the row list is replaced on
     the draw set afterwards -- which is the only way to ask about offsets, counts and slots,
     the three things the submission accounting is made of.
     """
-    device = (visibility_cases._FeatureDevice(("primitive-index",)) if indexed
-              else visibility_cases._CullDevice())
+    device = _recording_device(indexed)
     flags = tuple((bool(int(row.flags) & raster_module.ARP_FLAG_VOXEL),
                    bool(int(row.flags) & raster_module.ARP_FLAG_TWO_SIDED))
                   for row in records)
     ctx = visibility_cases._cull_context(flags)
     ctx.draws.records = tuple(records)
+    if answers is not None:
+        ctx.draws.screen_rect = lambda index, _ctx: answers[index]
     stage.ensure(ctx)
     encoder = _RecordingEncoder(device.bound, device.binds)
     device.create_command_encoder = lambda **kwargs: encoder
     stage.encode(device.create_command_encoder(), ctx, ctx.targets)
     return list(encoder.passes), stage.stats(), stage.notes()
+
+
+def _recording_device(indexed=True):
+    # type: (bool) -> object
+    """A stand-in device that names the buffers it hands out and keeps every write.
+
+    ``_CpuBuffer`` records a size and a usage and nothing else, and the two buffers the
+    grouped draw writes are only identifiable by what they were labelled -- so the label is
+    put back on the object here rather than in the shared stand-in, which a dozen other cases
+    build their draw sets with.
+
+    Returns the device, with ``device.writes`` the list of ``(label, offset, bytes)`` every
+    ``write_buffer`` produced, oldest first.
+    """
+    device = (visibility_cases._FeatureDevice(("primitive-index",)) if indexed
+              else visibility_cases._CullDevice())
+    built = device.create_buffer
+    writes = []
+
+    def create_buffer(**kwargs):
+        buffer = built(**kwargs)
+        buffer.label = str(kwargs.get("label") or "")
+        return buffer
+
+    def write_buffer(buffer, offset, payload, *args, **kwargs):
+        writes.append((getattr(buffer, "label", ""), int(offset), bytes(payload)))
+        return device_write(buffer, offset, payload, *args, **kwargs)
+
+    device_write = device.write_buffer
+    device.create_buffer = create_buffer
+    device.write_buffer = write_buffer
+    device.writes = writes
+    return device
+
+
+def _written(device, label):
+    # type: (object, str) -> list
+    """Every ``(offset, bytes)`` this device was asked to write into ``label``."""
+    return [(offset, payload) for name, offset, payload in device.writes if name == label]
 
 
 class ArpVisibilityLaneNameTest(unittest.TestCase):
@@ -252,19 +294,26 @@ class ArpVisibilitySubmissionTest(unittest.TestCase):
         finally:
             stage.dispose()
 
-    def test_one_bind_group_and_one_draw_per_row(self):
+    def test_one_bind_group_and_one_draw_per_group(self):
         # type: () -> None
-        """The host-side floor: a row costs one scratch lane, one bind and one draw.
+        """The host-side floor: a GROUP costs one scratch lane, one bind and one draw.
 
-        ``binding 5`` is the per-draw scratch lane with a dynamic offset, so its offset has to
-        walk the record index -- one lane per row, ``index * SCRATCH_STRIDE``. A loop that
-        bound per node, or rebound the merged streams per row, would multiply the driver
-        commands of a frame without touching a texel; the reference asset's 292 rows cost
-        about 0.7 microseconds of GPU time each, which is the only reason the count matters.
+        ``binding 5`` is a dynamic offset, so the lane it names has to walk something the pass
+        can enumerate cheaply. Per row it walked the record index; grouped it walks the GROUP
+        index, and the group lanes are appended after the row lanes in the same buffer, so
+        ``(len(rows) + group) * SCRATCH_STRIDE`` -- a multiple of the stride, which is what
+        ``min_uniform_buffer_offset_alignment`` requires, and past every lane the shipped
+        raster is still reading by record index.
+
+        These four rows are four groups, because four different ``index_base`` values are four
+        different index ranges and one call carries one range. That is the reference asset in
+        miniature: 292 rows of it are 6 groups, and the 286 calls that disappeared were worth
+        about 0.15 ms of a pass whose own measurement says it costs about 0.7 microseconds per
+        call. A loop that bound per node, or rebound the merged streams per row, would put
+        those commands back.
         """
         rows = self._rows()
-        stage = raster_module.ArpVisibilityStage(visibility_cases._FeatureDevice(
-            ("primitive-index",)))
+        stage = raster_module.ArpVisibilityStage(_recording_device())
         try:
             passes, stats, notes = _encode(stage, rows)
             self.assertEqual(notes, [], notes)
@@ -273,13 +322,185 @@ class ArpVisibilitySubmissionTest(unittest.TestCase):
                     and args[0] == 0]
             stride = raster_module.SCRATCH_STRIDE
             self.assertEqual([args[2] for args in zero],
-                             [(index * stride,) for index in range(len(rows))],
-                             "the scratch lane does not walk the rows")
+                             [((len(rows) + index) * stride,)
+                              for index in range(len(rows))],
+                             "the group lane does not walk the groups")
+            for offsets in [args[2] for args in zero]:
+                self.assertEqual(len(offsets), 1, offsets)
+                self.assertEqual(offsets[0] % stride, 0, offsets)
             draws = [name for name, _ in ops if name in ("draw", "draw_indexed")]
             self.assertEqual(draws, ["draw_indexed"] * len(rows), ops)
+            self.assertEqual(stats["draw_calls"], len(rows), stats)
+            self.assertEqual(stats["draws"], len(rows), stats)
+            self.assertEqual(stats["instances"], len(rows), stats)
             self.assertEqual(len([1 for name, _ in ops if name == "set_vertex_buffer"]), 1,
-                             "the merged streams are rebound inside the row loop")
+                             "the merged streams are rebound inside the draw loop")
             self.assertNotIn("vertex_slots", stats, stats)
+        finally:
+            stage.dispose()
+
+    #: Six placements of ONE payload: the same range, the same variant, six transforms.
+    def _shared(self, count=6, index_count=36, base=0, **kwargs):
+        # type: (int, int, int, **object) -> tuple
+        return tuple(
+            visibility_cases._Record(index_count=index_count, index_base=base,
+                                     vertex_base=base // 3, params_row=row, **kwargs)
+            for row in range(count))
+
+    def test_placements_that_share_a_payload_are_one_call(self):
+        # type: () -> None
+        """Six rows, one index range, one pipeline: ``instanceCount`` 6 and one ``draw_indexed``.
+
+        This is what the reference asset is made of -- three payloads carry its 146 nodes --
+        and it is the reason the pass stops paying a call per placement. The count argument
+        stays the range's own length, because the range is the thing the instances share.
+        """
+        rows = self._shared()
+        stage = raster_module.ArpVisibilityStage(_recording_device())
+        try:
+            passes, stats, notes = _encode(stage, rows)
+            self.assertEqual(notes, [], notes)
+            ops = [args for name, args in passes[0].ops if name == "draw_indexed"]
+            self.assertEqual(len(ops), 1, passes[0].ops)
+            self.assertEqual(ops[0], (rows[0].index_count, len(rows),
+                                      rows[0].index_base, rows[0].vertex_base, 0), ops)
+            self.assertEqual(stats["draw_calls"], 1, stats)
+            self.assertEqual(stats["instances"], len(rows), stats)
+            self.assertEqual(stats["draws"], len(rows), stats)
+            self.assertEqual(stats["index_slots"],
+                             rows[0].index_count * len(rows), stats)
+            self.assertEqual(stats["primitives"], stats["index_slots"] // 3, stats)
+        finally:
+            stage.dispose()
+
+    def test_two_payloads_and_two_variants_are_three_calls(self):
+        # type: () -> None
+        """Grouping is keyed on the call's arguments, so anything that differs splits it.
+
+        A second range is a second ``index_base`` and a second ``prim_base``; a second variant
+        is a second pipeline, and ``set_pipeline`` is bound once per call. Neither is allowed to
+        borrow the other's instances, which is what these six rows become three calls for.
+        """
+        rows = (self._shared(count=3)
+                + self._shared(count=2, base=108)
+                + self._shared(count=1, voxel=True))
+        stage = raster_module.ArpVisibilityStage(_recording_device())
+        try:
+            passes, stats, notes = _encode(stage, rows)
+            self.assertEqual(notes, [], notes)
+            ops = [args for name, args in passes[0].ops if name == "draw_indexed"]
+            self.assertEqual([args[1] for args in ops], [3, 2, 1], ops)
+            self.assertEqual([(args[2], args[3]) for args in ops],
+                             [(0, 0), (108, 36), (0, 0)], ops)
+            self.assertEqual(stats["draw_calls"], 3, stats)
+            self.assertEqual(stats["draws"], len(rows), stats)
+            self.assertEqual(stats["instances"], len(rows), stats)
+        finally:
+            stage.dispose()
+
+    def test_the_placement_list_holds_row_numbers_and_the_lane_points_at_them(self):
+        # type: () -> None
+        """The ids a texel carries are written from row numbers, so those are what travel.
+
+        Two writes make the grouped frame: the placement list at g0 b6 and this frame's group
+        lanes, appended after the row lanes of the scratch array. Each lane's ``x`` is where
+        its group starts in the list, and each list entry is a row of ``arp_draws`` -- the row
+        whose ``params_row``, ``prim_base`` and ``node`` the shader then reads out of the draw
+        table, which is why the entry has to be a row number and not a placement index or an
+        instance ordinal. Grouping that renumbered rows would put a leaf card's id on a
+        fragment that the shading pass resolves against a box.
+        """
+        rows = (self._shared(count=3)
+                + self._shared(count=2, base=108, voxel=True))
+        device = _recording_device()
+        stage = raster_module.ArpVisibilityStage(device)
+        try:
+            passes, _stats, notes = _encode(stage, rows)
+            self.assertEqual(notes, [], notes)
+            stride = raster_module.SCRATCH_STRIDE
+            instances = _written(device, "arp-visibility-instances")
+            self.assertEqual(len(instances), 1, instances)
+            offset, payload = instances[0]
+            self.assertEqual(offset, 0, payload)
+            self.assertEqual(struct.unpack("<%dI" % (len(payload) // 4), payload),
+                             tuple(range(len(rows))),
+                             "the placement list is not the table rows, in submission order")
+            lanes = [p for o, p in _written(device, "arp-visibility-scratch") if o > 0]
+            self.assertEqual(len(lanes), 1, _written(device, "arp-visibility-scratch"))
+            # One SCRATCH_STRIDE byte entry per group, its first four u32s the lane.
+            first = struct.unpack("<4I", lanes[0][0:raster_module.SCRATCH_BYTES])
+            second = struct.unpack("<4I", lanes[0][stride:stride + raster_module.SCRATCH_BYTES])
+            self.assertEqual(first, (0, 3, 0, 0), "the first group's lane: %r" % (first,))
+            self.assertEqual(second, (3, 2, 36, 0), "the second group's lane: %r" % (second,))
+            # One group 0 bind per call, at the lane the group was appended to.
+            zero = [args[2] for name, args in passes[0].ops
+                    if name == "set_bind_group" and args[0] == 0]
+            self.assertEqual(zero, [((len(rows)) * stride,), ((len(rows) + 1) * stride,)], zero)
+        finally:
+            stage.dispose()
+
+    def test_a_culled_placement_is_compacted_out_of_its_group(self):
+        # type: () -> None
+        """The cull runs per row, and the call carries what is left of the group.
+
+        A group is a PAYLOAD, and one payload's placements point all over the scene, so a group
+        is never dropped because one of its rows missed: the surviving rows keep their own
+        entries, the call's ``instanceCount`` is the number that survived, and the placement
+        list this frame writes holds exactly those row numbers in order. That is also the
+        ``primitive_index`` rule holding: an instance that is absent cannot shift the ids of
+        the instances that are not, because each one is addressed by its own lane entry.
+        """
+        rows = self._shared(count=4)
+        answers = [(0, 0, 4, 4), None, (1, 1, 0, 0), (0, 0, 2, 2)]
+        device = _recording_device()
+        stage = raster_module.ArpVisibilityStage(device)
+        try:
+            _passes, stats, notes = _encode(stage, rows, answers=answers)
+            self.assertEqual(notes, [], notes)
+            ops = [args for name, args in _passes[0].ops if name == "draw_indexed"]
+            self.assertEqual(len(ops), 1, _passes[0].ops)
+            self.assertEqual(ops[0][1], 3, ops)
+            self.assertEqual(stats["draws_culled"], 1, stats)
+            self.assertEqual(stats["draws"], 3, stats)
+            self.assertEqual(stats["instances"], 3, stats)
+            self.assertEqual(stats["index_slots"], rows[0].index_count * 3, stats)
+            payload = _written(device, "arp-visibility-instances")[0][1]
+            self.assertEqual(struct.unpack("<%dI" % (len(payload) // 4), payload), (0, 1, 3),
+                             "the culled row is still in the placement list")
+        finally:
+            stage.dispose()
+
+    def test_a_frame_that_drew_grouped_still_costs_the_same_vertex_work(self):
+        # type: () -> None
+        """Grouping buys calls, not invocations, and the ledger says so.
+
+        The pass is bound by what its vertex stage is asked to do, which a grouped call does
+        not reduce: 24.2 million index slots of the reference asset are still 24.2 million, in
+        six calls instead of 292. So ``index_slots``, ``primitives`` and ``vertex_records``
+        have to add up the same over instances as they did over separate calls, or the
+        speed-up that the timing run shows would be a coverage loss that the timing run cannot
+        see. ``@builtin(primitive_index)`` restarting at 0 for every instance -- measured, in
+        ``arp_mesh_indexed.wgsl`` -- is the third part of that same claim.
+        """
+        rows = self._shared(count=5, index_count=36, voxel=True)
+        stage = raster_module.ArpVisibilityStage(_recording_device())
+        try:
+            _passes, stats, _notes = _encode(stage, rows)
+            self.assertEqual(stats["vertex_records"], 5 * (36 // 36) * 8, stats)
+            self.assertEqual(stats["index_slots"], 5 * 36, stats)
+            self.assertEqual(stats["primitives"], 5 * 12, stats)
+            self.assertEqual(stats["draw_calls"], 1, stats)
+        finally:
+            stage.dispose()
+        # A mesh row of the same table is counted at its index slots, because nothing in
+        # ``ArpDraw`` says how far its list shares records. A fresh stage, so the counters
+        # above cannot add to the ones below.
+        stage = raster_module.ArpVisibilityStage(_recording_device())
+        try:
+            _passes, stats, _notes = _encode(stage, self._shared(count=2, index_count=120,
+                                                                 base=72))
+            self.assertEqual(stats["vertex_records"], 2 * 120, stats)
+            self.assertEqual(stats["primitives"], 2 * 40, stats)
         finally:
             stage.dispose()
 
