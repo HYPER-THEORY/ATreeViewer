@@ -147,6 +147,14 @@ does not get to also report a breach. Without ``--check`` the thresholds are sti
 and written to the manifest as ``violations``, and the run leaves 0 -- a report and a verdict are
 different asks, and the six states of a sweep are a report.
 
+Two ways this gate used to certify nothing, both closed. A ``--check`` run whose every row is the
+reference itself compared no row against any other -- its ``ratio`` column is a dash by design, since
+nothing is a quotient of itself -- and left 0; it now says so and leaves 6, because a table nobody was
+measured against is not a verdict. And a temporal table that never settles used to gate only if the
+caller remembered to pass ``--converge-within``, so the printed ``temporal: NOT SETTLED`` line rode
+along with exit 0 -- history that never stops moving is now a violation with or without a ceiling,
+and the ceiling only decides the case where it did settle, late.
+
 Note what the DEFAULT floor does to the build this file landed on: :data:`MIN_EDGE_RATIO` is 0.75 and
 every ARP row measured between 0.4553 and 0.6377, so ``--check`` on the shipped grid exits 6 with
 five violations naming the blur. That is the harness working, not a broken harness, and the floor was
@@ -950,13 +958,16 @@ def threshold_violations(row: Dict[str, Any], reference: Optional[Dict[str, Any]
                     if cross_formation_note(row, reference) else ""))
     within = thresholds.get("converge_within")
     temporal = row.get("temporal") or {}
-    if within is not None and temporal.get("rows"):
+    if temporal.get("rows"):
         settled = temporal.get("settled_at")
         if settled is None:
-            out.append("%s did not settle in %s frame pairs (last %s, tail mean %s), ceiling %s"
+            # History that never stops moving is a defect on its own terms, not a threshold
+            # somebody has to remember to ask for, so it gates with or without a ceiling.
+            out.append("%s did not settle in %s frame pairs (last %s, tail mean %s)%s"
                        % (row.get("name"), temporal.get("pairs"), temporal.get("last"),
-                          temporal.get("tail_mean"), int(within)))
-        elif int(settled) > int(within):
+                          temporal.get("tail_mean"),
+                          ", ceiling %s" % int(within) if within is not None else ""))
+        elif within is not None and int(settled) > int(within):
             out.append("%s settled at frame %s, ceiling %s"
                        % (row.get("name"), settled, int(within)))
     ceiling = thresholds.get("max_silhouette")
@@ -983,6 +994,24 @@ def threshold_violations(row: Dict[str, Any], reference: Optional[Dict[str, Any]
 # -----------------------------------------------------------------------------
 # misc house helpers
 # -----------------------------------------------------------------------------
+
+
+def vacuity_refusal(rows: int, compared: int, check_requested: bool,
+                    reference: Any) -> List[str]:
+    """One line when a ``--check`` run was asked to certify and compared nothing.
+
+    The reference row's edge ratio is a quotient of itself, so the tool prints a dash there and
+    waives the cross-row thresholds. That is right for one row and wrong for a run made only of
+    that row: the exit code would say "every claim held" about a run that measured no claim.
+    """
+    if not check_requested or compared or not rows:
+        return []
+    return [
+        "--check compared 0 of %d rows against a reference: the only reference in this run is %s, "
+        "which is one of the rows itself, so no edge, silhouette or convergence claim was measured. "
+        "Pass --reference a state other than the one under review"
+        % (rows, reference or "an empty name")
+    ]
 
 
 def one_line(value: Any) -> str:
@@ -1696,7 +1725,8 @@ def build_parser() -> argparse.ArgumentParser:
                              "same state without them (default %.2f LSB)" % MIN_LEVER_DIFF)
     parser.add_argument("--converge-within", dest="converge_within", type=int, default=None,
                         metavar="N",
-                        help="fail unless every state's temporal table settles by frame N of --frames")
+                        help="fail unless every state's temporal table settles by frame N of --frames "
+                             "(a table that never settles fails with or without this ceiling)")
     parser.add_argument("--epsilon", type=float, default=TEMPORAL_EPSILON, metavar="LSB",
                         help="what counts as a settled frame pair (default %.2f LSB)"
                              % TEMPORAL_EPSILON)
@@ -2034,12 +2064,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                   "max_silhouette": args.max_silhouette, "converge_within": args.converge_within,
                   "min_lever_diff": args.min_lever_diff}
     violations: List[str] = []
+    compared = 0
     for row in rows:
-        if row["name"] == reference:
-            row["violations"] = []
-            continue
-        row["violations"] = threshold_violations(row, by_name.get(reference), thresholds)
+        # Only the measures that need a second picture are waived for the reference row; its own
+        # edge ratio is 1.0 by construction and its silhouette cannot differ from itself. A row
+        # that duplicates another row, or a lever whose picture never moved, is still a finding
+        # when the reference holds it.
+        other = None if str(row["name"]) == str(reference) else by_name.get(reference)
+        if other is not None:
+            compared += 1
+        row["violations"] = threshold_violations(row, other, thresholds)
         violations.extend(row["violations"])
+    # A run whose every row IS the reference measured no cross-row threshold at all, and that is a
+    # refusal rather than a pass: see ``vacuity_refusal``.
+    refusals = vacuity_refusal(len(rows), compared, bool(args.check), reference)
+    violations.extend(refusals)
 
     # One sentence, said once, about the ratios in the table below. An ARP-on row measured against an
     # ARP-off reference is measured across two IMAGE FORMATIONS: the shipped frame at
