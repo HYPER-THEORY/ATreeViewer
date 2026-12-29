@@ -801,7 +801,8 @@ class TestInstrumentKeepsTheProcessItMeasures(unittest.TestCase):
         try:
             os.environ.pop("ATREEVIEWER_ASSETS", None)
             before = _deps.assets_dir()
-            self.assertTrue(before.is_dir(), before)
+            if not before.is_dir():
+                self.skipTest("shipped assets are not checked out beside this tree")
             _instrument()
             after = _deps.assets_dir()
             self.assertEqual(before, after, "importing an instrument moved the asset root")
@@ -813,13 +814,17 @@ class TestInstrumentKeepsTheProcessItMeasures(unittest.TestCase):
 
     def test_a_window_run_still_claims_the_environment_it_needs(self):
         """Refusing to edit the environment at import must not cost the tool its own settings."""
-        module = _instrument()
         saved = dict(os.environ)
         try:
             for name in ("ATREEVIEWER_ASSETS", "QT_QPA_PLATFORM", "QT_QPA_PLATFORM_OFFSCREEN"):
                 os.environ.pop(name, None)
+            # Executed with the variables already gone, so what the module resolves is its own
+            # fallback rather than whatever the caller of this suite happened to export.
+            module = _instrument()
             module.claim_environment()
             self.assertEqual(os.environ.get("ATREEVIEWER_ASSETS"), module.ASSETS)
+            self.assertTrue(module.ASSETS.endswith(os.path.join("assets", "yoshino_cherry_01")),
+                            module.ASSETS)
             self.assertNotIn("QT_QPA_PLATFORM", os.environ, "a native window needs the pop")
             self.assertNotIn("QT_QPA_PLATFORM_OFFSCREEN", os.environ)
         finally:
