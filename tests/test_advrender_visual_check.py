@@ -770,6 +770,37 @@ class DefectTest(unittest.TestCase):
         self.assertEqual(TOOL.threshold_violations(self._row(temporal={}), None, thresholds), [],
                          "no temporal rows is no claim, not a failed one")
 
+    def test_history_that_never_settles_gates_without_being_asked_to(self) -> None:
+        """A ceiling is a tolerance; "it never stops moving" is a defect at any tolerance.
+
+        The old code read ``converge_within`` before it looked at the table, so the shipped default
+        of ``None`` turned every printed ``temporal: NOT SETTLED`` line into a row that contributed
+        nothing to the verdict, and a ``--check`` run left 0 beside its own refusal.
+        """
+        moving = self._row(temporal={"rows": [{"frame": 1}, {"frame": 2}], "settled_at": None,
+                                     "pairs": 2, "last": 3.1, "tail_mean": 2.4})
+        out = TOOL.threshold_violations(moving, None, {})
+        self.assertEqual(len(out), 1, out)
+        self.assertIn("did not settle", out[0])
+        self.assertNotIn("ceiling", out[0],
+                         "no ceiling was asked for, so none may be quoted as the thing that was missed")
+        late = self._row(temporal={"rows": [{"frame": 1}], "settled_at": 7, "pairs": 1,
+                                   "last": 0.1, "tail_mean": 0.1})
+        self.assertEqual(TOOL.threshold_violations(late, None, {}), [],
+                         "settled, with no ceiling named, is no claim to breach")
+
+    def test_a_check_that_compared_nothing_is_a_refusal_and_not_a_pass(self) -> None:
+        """The single-row ``--check`` case: the only reference is the row under review itself."""
+        self.assertEqual(TOOL.vacuity_refusal(6, 5, True, "mesh_off"), [])
+        self.assertEqual(TOOL.vacuity_refusal(1, 0, False, "mesh_on"), [],
+                         "a report is not a verdict; only --check owes one")
+        self.assertEqual(TOOL.vacuity_refusal(0, 0, True, ""), [],
+                         "a run that photographed nothing leaves by the capture codes, not here")
+        out = TOOL.vacuity_refusal(1, 0, True, "mesh_on")
+        self.assertEqual(len(out), 1, out)
+        self.assertIn("compared 0 of 1 rows", out[0])
+        self.assertIn("mesh_on", out[0])
+
     def test_the_thresholds_are_overridable_without_touching_the_defaults(self) -> None:
         """A fixer mid-bisect needs a looser floor for one run, and the constants stay put."""
         row = self._row(metrics=dict(self._row()["metrics"], edge_energy=1.3))

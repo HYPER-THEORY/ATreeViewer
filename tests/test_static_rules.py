@@ -2992,23 +2992,23 @@ class ReadmeArpTableTest(unittest.TestCase):
                 if len(shown) != 1 or abs(shown[0] - float(spec.default)) > 1e-9:
                     problems.append("%s: published default %s, table default %s"
                                     % (name, default, params.format_value(name, spec.default)))
-                parts = values.split(_ARP_STEP_WORD)
-                if len(parts) != 2:
+                halves = values.split(_ARP_STEP_WORD)
+                if len(halves) != 2:
                     problems.append("%s: a float row reads a range, the step separator and a step, "
                                     "got %s" % (name, values))
                     continue
-                bounds, step = _arp_cell_numbers(parts[0]), _arp_cell_numbers(parts[1])
+                bounds, step = _arp_cell_numbers(halves[0]), _arp_cell_numbers(halves[1])
                 if len(step) != 1 or abs(step[0] - float(spec.step)) > 1e-9:
                     problems.append("%s: published step %s, table step %s"
-                                    % (name, parts[1], params.format_value(name, spec.step)))
+                                    % (name, halves[1], params.format_value(name, spec.step)))
                 want = [float(spec.minimum), float(spec.maximum)]
                 if len(bounds) != 2 or any(abs(a - b) > 1e-9 for a, b in zip(bounds, want)):
                     problems.append("%s: published range %s, table range %s..%s"
-                                    % (name, parts[0],
+                                    % (name, halves[0],
                                        params.format_value(name, spec.minimum),
                                        params.format_value(name, spec.maximum)))
-                if ".." not in parts[0]:
-                    problems.append("%s: the range cell lost its '..': %s" % (name, parts[0]))
+                if ".." not in halves[0]:
+                    problems.append("%s: the range cell lost its '..': %s" % (name, halves[0]))
             elif spec.kind in (params.COUNT, params.MODE):
                 spelled = [t.strip() for t in values.split("/")]
                 want = [params.format_value(name, choice) for choice in spec.choices]

@@ -318,6 +318,10 @@ class AdvRenderPipeline:
         self._cpu_ms_total = 0.0
         self._encode_ms_total = 0.0
         self._last_state: Dict[str, Any] = {}
+        #: The report the last ``render`` built, kept so the caller that owns the submit does
+        #: not ask for it a second time. Cleared by ``dispose``, which is the one event that
+        #: makes the frame it describes no longer the frame a reader is entitled to.
+        self._frame_report: Optional[Dict[str, Any]] = None
         self._last_scene_revision = -1
         self._last_camera_revision = -1
         self._last_cache_revision = -1
@@ -487,7 +491,9 @@ class AdvRenderPipeline:
         self._notes = self._collect_notes(notes, records, _table_notes(ctx))
         self._cpu_ms = (time.perf_counter() - started) * 1000.0
         self._cpu_ms_total += self._cpu_ms
-        return self.arp_stats()
+        report = self.arp_stats()
+        self._frame_report = report
+        return report
 
     # -- one stage --------------------------------------------------------
 
@@ -820,6 +826,23 @@ class AdvRenderPipeline:
                 out.append(note)
         return out
 
+    def arp_frame_report(self) -> Optional[Dict[str, Any]]:
+        """The report ``render`` returned for the frame that is in the target, or ``None``.
+
+        ``render`` builds the whole table as its own last act, so a seam that asks for it
+        again after the frame rebuilds eleven pass rows, the stage census and the note list to
+        arrive at the same contents -- a measured 0.18 ms of the caller's thread per frame, in
+        the path a drag runs. This door is how the seam takes the report once instead.
+
+        ``None`` before the first frame and after ``dispose``, which sends the caller back to
+        ``arp_stats``: a disposed pipeline has a report to make (the disposal itself), and a
+        stand-in that has this door and not ``arp_stats`` is not a pipeline that ever ran a
+        frame here.
+        """
+        if self._disposed:
+            return None
+        return self._frame_report
+
     def arp_stats(self) -> Dict[str, Any]:
         """The ``stats()["arp"]`` section, without the outer key.
 
@@ -986,6 +1009,7 @@ class AdvRenderPipeline:
         if self._pool is not None:
             self._pool.dispose()
         self._notes = ["arp: pipeline disposed; no further ARP frame may be encoded"]
+        self._frame_report = None
         self._route = ()
         self._records = []
         self._contrib = {}
