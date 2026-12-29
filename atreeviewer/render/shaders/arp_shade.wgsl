@@ -156,6 +156,35 @@ const ARP_SHADE_VERTEX_VEC4S: u32 = 8u;
 const ARP_GROUND_ROUGHNESS: f32 = 0.65;
 const ARP_GROUND_SPECULAR: f32 = 1.0;
 
+// The two halves of the ambient hemisphere, as gains around the one value the parameter
+// carries. light.ambient is the sky -- params.py says so in its own words -- and a
+// surface that tilts away from the sky sees the ground instead, which returns less light.
+// The pair is centred so that a surface exactly on the horizon (n.y == 0) keeps the flat
+// value: the split moves the ambient between the two halves of the normal population and
+// does not add any of its own. That is deliberate and it is load bearing twice over. The
+// default rig's levels were calibrated against a flat ambient (see the block above
+// ARP_PARAMS in params.py), and arp_post.wgsl's ambient share estimator is derived from
+// this pass writing "albedo * (ndl * radiance + ambient)"; a centred pair leaves both
+// readings true at the horizon, which is where most of a canopy's texels sit.
+const ARP_AMBIENT_SKY_GAIN: f32 = 1.4;
+const ARP_AMBIENT_GROUND_GAIN: f32 = 0.6;
+
+// Megaplant's back scattering lobe: the power and the shape are the reference's own
+// translucency defaults, and the material's strength and colour are already inside
+// surf.subsurface_color, which eval_megaplant_trunk and eval_standard both leave at
+// zero. So the term is self gating and costs nothing on a surface that has no
+// translucency to show, which is what lets the shipped cube and bark arms stay put.
+const ARP_TRANSMIT_POWER: f32 = 2.8;
+// How much of the shadow term a transmitted ray obeys. Light that reaches the eye
+// through a leaf has crossed the leaf's own interior, so the occlusion of the entry side
+// softens it rather than switching it off: at a half leak a fully shaded leaf keeps half
+// its glow, which is the difference between a canopy that reads as dense foliage and one
+// that reads as a silhouette cut out of the sky.
+const ARP_TRANSMIT_SHADOW_LEAK: f32 = 0.5;
+// The sky reaching the eye through a leaf too, at the same half the first version used
+// inline. Weaker than the direct lobe because it arrives from every direction at once.
+const ARP_TRANSMIT_AMBIENT: f32 = 0.5;
+
 // One vertex of the triangle the visibility texel named, in world space, after the
 // same per vertex transform mesh.wgsl's vs_main applies.
 struct ArpSurfaceVertex {
@@ -234,6 +263,17 @@ fn arp_shade_mix2(a: vec2<f32>, b: vec2<f32>, c: vec2<f32>, w: vec3<f32>) -> vec
     return a * w.x + b * w.y + c * w.z;
 }
 
+// The indirect half of the rig: the sky above the horizon and the ground below it, as
+// the two centred gains documented beside their constants. Its own function because the
+// ground branch and the asset branch differ in their normal and nowhere else, and a second
+// copy of the mix is how the two would drift.
+fn arp_shade_ambient_irradiance(n: vec3<f32>) -> vec3<f32> {
+    let sky = srgb_to_linear(arp_params.light_ambient.rgb)
+        * max(arp_params.light_ambient_intensity, 0.0);
+    let up = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
+    return sky * mix(ARP_AMBIENT_GROUND_GAIN, ARP_AMBIENT_SKY_GAIN, up);
+}
+
 // ARP's own light. common.wgsl has no BRDF at all -- shade_fragment is a channel
 // dispatcher, and the shipped pipeline is unlit by contract -- so the direct and
 // ambient terms ARP stores in the HDR buffer live here, and only here. The surface
@@ -244,13 +284,37 @@ fn arp_shade_mix2(a: vec2<f32>, b: vec2<f32>, c: vec2<f32>, w: vec3<f32>) -> vec
 //   normal   the world normal shade_fragment resolved, unit length
 //   view_dir normalize(world - eye), the same direction mesh.wgsl hands shade_fragment
 //   shadow   arp_shadow_visibility's term, applied to the direct light only
+//
+// Which normal arrives here is the double sided question, and the answer is deliberate.
+// shade_fragment turns a two sided material to face the camera -- row 0 of the shipped
+// tier D asset is double_sided, and every leaf card is drawn from both sides -- so the
+// vector this function gets is the outward normal of the SIDE THE EYE SEES, not of the
+// side the bake happened to write. For a two sided surface that is the correct shading
+// normal rather than a headlight: the visible side is a real face with a real outward
+// normal, and turning it is what stops a leaf whose back faces the sun from being lit as
+// though its front did. What the turn does lose is the far side, and the far side is
+// where a thin leaf gets most of its light, so the transmission term below rebuilds it as
+// -n instead of trusting n to carry a sign the dispatcher already spent.
+//
+// Three consequences, each one a defect this function used to have:
+//
+// * The back scattering lobe is its own geometry. The first version summed the subsurface
+//   colour into the same bracket the Lambert factor multiplied, so it gated a term that
+//   peaks at ndl == 0 by ndl itself: a backlit canopy went dark exactly when transmission
+//   is the whole story, and the dark side of a two sided leaf fell back to the ambient
+//   alone. The lobe now owns its own direction test.
+// * Ambient is a hemisphere, not a fill. A flat ambient is base colour times a constant,
+//   which is the one term in the model that cannot show a direction, and at the shipped
+//   ambient default it carried a third of the frame. That is what made the canopy read as
+//   the unlit base_colour channel with extra steps.
+// * The direct term stays a hard Lambert. The softening a real canopy needs comes from the
+//   two terms beside it, not from a wrapped diffuse, which would spend the very contrast
+//   the light direction is being asked to demonstrate.
 fn arp_shade_light(surf: MegaplantSurface, normal: vec3<f32>, view_dir: vec3<f32>,
                    shadow: f32) -> vec3<f32> {
     let ldir = normalize(arp_params.light_dir.xyz);
     let radiance = srgb_to_linear(arp_params.light_color.rgb)
         * max(arp_params.light_intensity, 0.0);
-    let ambient = srgb_to_linear(arp_params.light_ambient.rgb)
-        * max(arp_params.light_ambient_intensity, 0.0);
 
     let n = normalize(normal);
     let v = -normalize(view_dir);
@@ -279,18 +343,32 @@ fn arp_shade_light(surf: MegaplantSurface, normal: vec3<f32>, view_dir: vec3<f32
     let spec = fresnel * d * g;
 
     let diffuse = surf.base_color * (vec3<f32>(1.0) - fresnel) * (1.0 - metallic);
+    let sh = clamp(shadow, 0.0, 1.0);
 
-    // Megaplant's back-scattering: light arriving through a thin leaf. subsurface_color
-    // is the linear translucency colour the leaves model already tinted, scaled and
-    // powered, and it is zero for a trunk and for the standard model, so the term is
-    // self-gating and costs nothing where there is no translucency to show.
-    let back = max(dot(v, -ldir), 0.0);
-    let wrap = pow(back, 3.0) * 1.5 + back * 0.5;
-    let subsurf = surf.subsurface_color * wrap;
+    // Megaplant's back scattering, in the reference's own half vector form: the light
+    // enters through the far side, so the lobe axis is that side's normal added to the
+    // direction the light travels, which is (n - ldir) once n is the visible side's. It
+    // peaks with the sun behind the leaf and the eye in front of it, and it falls to zero
+    // on the lit side, where the Lambert term already answers. The length test comes
+    // before the normalize because n == ldir is the coincident case, and normalize of a
+    // zero vector is the NaN this pass would otherwise store into the HDR buffer.
+    let axis = n - ldir;
+    let axis_len2 = dot(axis, axis);
+    var back = 0.0;
+    if (axis_len2 > 1.0e-6) {
+        // 1.0 / sqrt rather than inversesqrt: this naga build has no inversesqrt, the
+        // same short list that already rules out textureGather (SPEC 0).
+        let facing = dot(v, axis) / sqrt(axis_len2);
+        back = pow(max(facing, 0.0), ARP_TRANSMIT_POWER);
+    }
 
-    let direct = (diffuse + subsurf + spec) * radiance * ndl * clamp(shadow, 0.0, 1.0);
-    let indirect = (diffuse + subsurf * 0.5) * ambient * clamp(surf.ao, 0.0, 1.0);
-    return direct + indirect;
+    let irradiance = arp_shade_ambient_irradiance(n);
+    let direct = (diffuse + spec) * radiance * ndl * sh;
+    let transmit = surf.subsurface_color * radiance * back
+        * mix(vec3<f32>(sh), vec3<f32>(1.0), vec3<f32>(ARP_TRANSMIT_SHADOW_LEAK));
+    let indirect = (diffuse + surf.subsurface_color * ARP_TRANSMIT_AMBIENT)
+        * irradiance * clamp(surf.ao, 0.0, 1.0);
+    return direct + transmit + indirect;
 }
 
 // A texel the visibility raster wrote for the draw this call is shading.

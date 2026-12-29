@@ -250,7 +250,12 @@ def _v(name, group, label, default, kind=COLOR, desc=""):
 # ``light.dir``, ``light.color`` and ``light.ambient`` default to the same triples
 # ``geometry.pack_frame_uniform`` already writes into the reserved FrameUniform lanes
 # 36..47.  That is deliberate: an ARP frame with untouched lighting is the picture the
-# frozen layout already describes.  The two intensity factors do NOT start at one, and
+# frozen layout already describes.  It is not the picture the frozen layout lights,
+# though -- no shader on either path reads those twelve lanes, the shipped pipeline is
+# unlit by contract and ``arp_shade.wgsl`` takes its rig from this block, which is the
+# only one with room for the two intensity factors.  The mirror is inert on purpose;
+# ``abi.py``'s module docstring says where every lane of both blocks goes.  The two
+# intensity factors do NOT start at one, and
 # neither does the white point, because at one they cannot make a legible frame.  The
 # stored colours are display referred, so the unit rig lights with 0.638 linear sun and
 # 0.065 linear sky, a tenth of the sun, which puts the brightest surface the default
@@ -293,19 +298,26 @@ ARP_PARAMS = (
     _v("light.dir", GROUP_LIGHT, "Light Direction", (0.466, 0.744, 0.478),
        kind=DIRECTION,
        desc="Surface to light direction in world space. Normalised when packed; a zero "
-            "vector is refused rather than silently pointed somewhere."),
+            "vector is refused rather than silently pointed somewhere. The shadow map "
+            "looks along the same vector, so this one line moves the lit side and the "
+            "cast shadow together."),
     _f("light.intensity", GROUP_LIGHT, "Light Intensity", 1.6, 0.0, 8.0, 0.05,
        "Multiplier on the direct term. One leaves the sun at the stored colour's own 0.64 "
        "linear, so a white face on it cannot reach display white; 1.6 is the level at "
-       "which it does. Zero is a legal value and leaves ambient only."),
+       "which it does. It scales the light reaching a surface and the light coming "
+       "through one, so zero is a legal value and leaves the ambient hemisphere only."),
     _v("light.color", GROUP_LIGHT, "Light Colour", (0.82, 0.82, 0.78),
-       desc="Display-referred colour of the direct light."),
+       desc="Display-referred colour of the direct light, and therefore of the "
+            "transmission a thin leaf passes on: a warm lamp makes a backlit canopy warm."),
     _v("light.ambient", GROUP_LIGHT, "Ambient Colour", (0.28, 0.28, 0.30),
-       desc="Display-referred colour of the sky term that stands in for indirect light."),
+       desc="Display-referred colour of the sky term that stands in for indirect light. "
+            "It is a hemisphere, not a fill: a surface reads it in full facing up and a "
+            "dimmed copy of itself facing down, which is what keeps the shaded side of a "
+            "leaf from reading as a hole punched in the picture."),
     _f("light.ambient_intensity", GROUP_LIGHT, "Ambient Intensity", 2.0, 0.0, 4.0, 0.05,
-       "Multiplier on the ambient term. AO scales whatever is left of it. Two puts the "
-       "sky term at an eighth of the default sun, which is where the shadow side of the "
-       "default scene stops reading as black without flattening the shading."),
+       "Multiplier on the ambient hemisphere. AO scales whatever is left of it. Two puts "
+       "the sky term at an eighth of the default sun, which is where the shadow side of "
+       "the default scene stops reading as black without flattening the shading."),
     _b("shadow.enable", GROUP_SHADOW, "Enable Shadow", True,
        "Render the scene depth from the light and darken what it occludes. Off removes "
        "the shadow map pass entirely, including its contact-shadow input."),
