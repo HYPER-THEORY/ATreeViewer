@@ -4,7 +4,7 @@ Run it directly, no pytest needed::
 
     py -X utf8 -m unittest tests.test_advrender_params
 
-``atreeviewer/render/advrender/params.py`` is the single source of truth for the 49
+``atreeviewer/render/advrender/params.py`` is the single source of truth for the 50
 ARP parameters: the panel builds its widgets from it, the CLI validates against it, the
 controller stores its ``defaults()`` as session state, and ``abi.py`` packs it into the
 ``ArpParams`` uniform.  That is four consumers on one table, so this suite pins the
@@ -43,7 +43,7 @@ Six families of assertion, one class each:
     table to be internally sound, which is the half that a missing lane would break.
 
 ``GateTableTest``
-    ``ARP_GATES`` covers all 49 keys, every gate names a switch or a mode that can hold the
+    ``ARP_GATES`` covers all 50 keys, every gate names a switch or a mode that can hold the
     value it asks for, and each reason is one ASCII line under the tooltip's 200 characters that
     names every switch it blames.  The families themselves are asserted by their exact sentence --
     the ground behind ``ground.enable``, eleven shadow rows behind ``shadow.enable``, the filter
@@ -150,8 +150,8 @@ class TableModelTest(unittest.TestCase):
     """The table itself: one row per parameter, every row complete."""
 
     def test_expected_parameter_count(self):
-        self.assertEqual(len(params.ARP_PARAMS), 49,
-                         "the contract names 49 ARP parameters; a fifth consumer reads "
+        self.assertEqual(len(params.ARP_PARAMS), 50,
+                         "the contract names 50 ARP parameters; a fifth consumer reads "
                          "this table, so a change here is a spec change")
         self.assertEqual(len(params.ARP_PARAM_NAMES), len(params.ARP_PARAMS))
 
@@ -173,7 +173,7 @@ class TableModelTest(unittest.TestCase):
                  "unknown name")
 
     def test_groups_are_declared_and_all_used(self):
-        self.assertEqual(len(params.ARP_GROUPS), 9)
+        self.assertEqual(len(params.ARP_GROUPS), 10)
         used = set()
         for item in params.ARP_PARAMS:
             self.assertIn(item.group, params.ARP_GROUPS,
@@ -212,7 +212,7 @@ class TableModelTest(unittest.TestCase):
         tally = {}
         for item in params.ARP_PARAMS:
             tally[item.kind] = tally.get(item.kind, 0) + 1
-        self.assertEqual(tally, {"bool": 9, "float": 28, "count": 6, "mode": 2,
+        self.assertEqual(tally, {"bool": 10, "float": 28, "count": 6, "mode": 2,
                                  "color": 3, "direction": 1},
                          "the parameter mix moved; the lane tables and the panel sections "
                          "are sized by this")
@@ -671,9 +671,9 @@ class LaneTableTest(unittest.TestCase):
     def test_reserved_lanes_are_named_and_zero_defaulted(self):
         reserved = [name for name, _lane in params.ARPPARAMS_FLAG_LANES
                     if name.startswith("reserved_")]
-        self.assertEqual(len(reserved), 3,
-                         "section 14 hands the next parameter reserved_17/18/19; the table "
-                         "must show them as claimed but unused")
+        self.assertEqual(len(reserved), 2,
+                         "section 14 handed reserved_17 to ``vis.cells``, so the table shows "
+                         "two claimed-but-unused lanes where it showed three")
         for name in reserved:
             self.assertFalse(params.is_known(name),
                              name + " is reserved and must not be a parameter yet")
@@ -707,7 +707,7 @@ class GateTableTest(unittest.TestCase):
     ``tests/test_advrender_visibility.py``, ``tests/test_advrender_shadow.py``,
     ``tests/test_advrender_post.py`` -- and a pixel sweep on the mesh arm measured each of the
     claims below as "0 texels moved".  What this class pins is the four things only the table has
-    to get right: that all 49 keys are answered for, that every gate names a switch or a mode that
+    to get right: that all 50 keys are answered for, that every gate names a switch or a mode that
     exists and can hold the value, that the sentences are fit for a tooltip, and that a parent
     flipping is what clears its children.
     """
@@ -728,7 +728,7 @@ class GateTableTest(unittest.TestCase):
         """The table is complete, so "no gate" is a finding and not an omission."""
         self.assertEqual(set(params.ARP_PARAM_NAMES), set(params.ARP_GATES))
         self.assertEqual((), params.gates(params.MASTER_KEY))
-        self.assertEqual(48, len(params.gated_names()))
+        self.assertEqual(49, len(params.gated_names()))
         self.assertFalse(params.is_inert("enable", params.defaults()))
         for name in params.gated_names():
             keys = [key for gate in params.gates(name) for key in gate.keys]
@@ -736,7 +736,7 @@ class GateTableTest(unittest.TestCase):
 
     def test_a_gate_names_a_switch_or_a_mode_it_can_actually_hold(self):
         """No gate asks a float row for a value, and none asks a mode for a token it refuses."""
-        self.assertEqual(49, len(params.ARP_PARAM_NAMES))
+        self.assertEqual(50, len(params.ARP_PARAM_NAMES))
         for name, entry in params.ARP_GATES.items():
             self.assertIsInstance(entry, tuple)
             for gate in entry:
@@ -759,9 +759,9 @@ class GateTableTest(unittest.TestCase):
                                       name + " asks " + key + " for a value it refuses")
 
     def test_the_master_switch_holds_back_every_other_row(self):
-        """With ARP off the shipped pipeline draws the viewport, so 48 rows say so."""
+        """With ARP off the shipped pipeline draws the viewport, so 49 rows say so."""
         off = params.defaults()
-        self.assertEqual(48, len(params.inert_names(off)))
+        self.assertEqual(49, len(params.inert_names(off)))
         for name in params.ARP_PARAM_NAMES:
             self.assertEqual(name != params.MASTER_KEY, params.is_inert(name, off), name)
             reason = params.gate_reason(name, off)
@@ -775,19 +775,20 @@ class GateTableTest(unittest.TestCase):
                          "the master gate still shows once the pipeline is on")
 
     def test_the_gate_families_have_the_sizes_the_panel_assumes(self):
-        """Fifteen rows wait on the master alone; thirty three sit behind a nearer switch.
+        """Sixteen rows wait on the master alone; thirty three sit behind a nearer switch.
 
-        The split is what makes the summary line worth writing: only fifteen of the forty eight
+        The split is what makes the summary line worth writing: only sixteen of the forty nine
         dim rows are dim for the reason "nothing is running yet", and the panel has to tell the
         other thirty three apart from them.
         """
         master_only = [name for name in params.gated_names() if len(params.gates(name)) == 1]
-        self.assertEqual(15, len(master_only))
+        self.assertEqual(16, len(master_only))
         self.assertEqual(
             set(("ground.enable", "shadow.enable", "contact.enable", "gtao.enable",
                  "dfao.enable", "taa.enable", "light.dir", "light.intensity", "light.color",
                  "light.ambient", "light.ambient_intensity", "tone.exposure", "tone.operator",
-                 "tone.white", "tone.contrast")),
+                 "tone.white", "tone.contrast",
+                 "vis.cells")),
             set(master_only))
         nearer = [name for name in params.gated_names() if len(params.gates(name)) > 1]
         self.assertEqual(33, len(nearer))
@@ -1027,8 +1028,8 @@ class GateTableTest(unittest.TestCase):
         self.assertEqual("no effect while Enable Ground Plane (ground.enable) is off",
                          params.gate_reason("ground.size", {"enable": True}))
         self.assertTrue(params.is_inert("ground.color", {}))
-        self.assertEqual(48, len(params.inert_names({})))
-        self.assertEqual(48, len(params.inert_names(None)))
+        self.assertEqual(49, len(params.inert_names({})))
+        self.assertEqual(49, len(params.inert_names(None)))
         self.assertEqual(params.default("shadow.mode"),
                          params.gate_value("shadow.mode", {"shadow.mode": "not-a-mode"}))
         self.assertEqual(params.gate_value("taa.enable", params.defaults()), True)

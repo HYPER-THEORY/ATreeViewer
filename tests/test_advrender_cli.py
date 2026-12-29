@@ -55,9 +55,9 @@ from atreeviewer.cli._stub_renderer import StubRenderer  # noqa: E402
 from atreeviewer.render import renderer as renderer_module  # noqa: E402
 from atreeviewer.render.advrender import params as arp_params  # noqa: E402
 
-#: The table the verb is supposed to read: 49 keys in nine groups, one owner.
-KEY_COUNT = 49
-GROUP_COUNT = 9
+#: The table the verb is supposed to read: 50 keys in ten groups, one owner.
+KEY_COUNT = 50
+GROUP_COUNT = 10
 
 #: The table lane that is also the session switch, read off the controller instead of
 #: restated as a literal, because the pairing of the two is the behaviour under test.

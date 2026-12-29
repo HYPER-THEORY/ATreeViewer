@@ -582,7 +582,7 @@ del _pair
 # question before it reads most lanes -- is the ground plane up, is the shadow map being
 # rendered, which filter did the user pick -- and while that question answers the other
 # way the key never reaches a shader.  The shipped state is the plain case: ``enable`` is
-# off, so the other forty eight keys describe a pipeline that never runs, and
+# off, so the other forty nine keys describe a pipeline that never runs, and
 # ``ground.enable`` is off on top of that.
 #
 # This belongs to the model and not to the panel.  What reads a key is decided by
@@ -693,7 +693,7 @@ def _gate_value(state, name):
 
 
 #: ``{key: (ArpGate, ...)}`` -- the conjunction of the questions that have to answer a
-#: parameter's way before a pass reads it.  Every one of the forty nine keys is a key here,
+#: parameter's way before a pass reads it.  Every one of the fifty keys is a key here,
 #: including the ones with nothing in front of them, on purpose: a complete map is what
 #: lets :func:`gates` tell "this row has no gate" apart from "nobody looked at this row",
 #: and ``_check_gates`` refuses an import that leaves one out.

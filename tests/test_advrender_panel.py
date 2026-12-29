@@ -454,7 +454,7 @@ class TestRowsComeFromTheTable(_PanelCase):
         window = self.open_window()
         tab = self.open_panel(window)
         names = [item.name for item in params.ARP_PARAMS]
-        self.assertEqual(49, len(names), "the owner's table is the 49 key contract")
+        self.assertEqual(50, len(names), "the owner's table is the 50 key contract")
         self.assertEqual(names, tab.parameter_names(),
                          "the panel's rows are the table, in the table's order")
         self.assertEqual(len(names), len(set(tab.parameter_names())))
@@ -576,10 +576,10 @@ class TestInertRowsSayWhy(_PanelCase):
     """
 
     def test_the_shipped_state_marks_every_row_but_the_one_that_matters(self):
-        """ARP is off, so forty eight rows explain themselves and the switch that is asked for does not."""
+        """ARP is off, so forty nine rows explain themselves and the switch that is asked for does not."""
         tab = self.open_panel_on()
         inert = tab.inert_rows()
-        self.assertEqual(48, len(inert), inert)
+        self.assertEqual(49, len(inert), inert)
         self.assertEqual(params.names(), tuple(tab.parameter_names()))
         self.assertNotIn("enable", inert)
         self.assertEqual("", tab.inert_reason("enable"))
@@ -898,7 +898,7 @@ class TestInertRowsSayWhy(_PanelCase):
         """A closed panel has no rows to mark, and says so without reaching for dead Qt objects."""
         window = self.open_window()
         tab = self.open_panel(window)
-        self.assertEqual(48, len(tab.inert_rows()))
+        self.assertEqual(49, len(tab.inert_rows()))
         window.close_tab(self.arp_tab_id(window))
         _drain()
         block = tab.panel_state()
@@ -1108,7 +1108,7 @@ class TestQuietRowsSayWhy(_PanelCase):
         _install_swallow(self)
         tab = self.open_panel_on()
         inert = tab.inert_rows()
-        self.assertEqual(48, len(inert), inert)
+        self.assertEqual(49, len(inert), inert)
         self.assertEqual([], tab.quiet_rows(), "with the master down the quiet lane says nothing")
         self.assertEqual("", tab.quiet_note())
         for name in inert:
@@ -1766,7 +1766,7 @@ class TestVisibilityPersistenceAndRelease(_PanelCase):
     def test_repeated_open_hide_close_and_resize_release_everything(self):
         """Churn leaves no panel, no row widget and no release error behind.
 
-        The counts are the evidence: one panel is a scroll body over forty nine rows, each with its
+        The counts are the evidence: one panel is a scroll body over fifty rows, each with its
         label, its editors and its reset mark, so a close that leaked would still be holding hundreds
         of children of the window.  Measured on this tree: 433 widgets while mounted, 59 after the
         close, and the 374 that went are the rows plus the panel's own headings and notes.
@@ -1858,7 +1858,7 @@ class TestVisibilityPersistenceAndRelease(_PanelCase):
         self.assertEqual(2, block["dirty"])
         self.assertEqual(2, tab.frames_taken())
         state = block["state"]
-        self.assertEqual(49, state["rows"])
+        self.assertEqual(50, state["rows"])
         self.assertEqual("5.5", state["values"]["light.intensity"])
         self.assertEqual("true", state["values"]["enable"])
         self.assertFalse(state["disposed"])
@@ -2180,7 +2180,7 @@ class TestThePanelFollowsTheSession(_LiveArpCase):
         self.assertQuietQt()
 
     def test_a_reset_from_elsewhere_moves_every_row_it_touched(self):
-        """``arp reset`` is one broadcast over forty nine keys, and the rows all take it.
+        """``arp reset`` is one broadcast over fifty keys, and the rows all take it.
 
         The claim is stronger than "the panel followed": after a reset every row shows the value
         its own table entry declares, which is only reachable if a number field can display the
@@ -2229,7 +2229,7 @@ class TestThePanelFollowsTheSession(_LiveArpCase):
 
         The switch is the master one.  Its sentence covers every row the table holds back behind
         ``enable``, so a panel that followed an ``arp enable on`` only in its values would go on
-        dimming forty eight names -- and the dim name is the sentence a person reads, not a
+        dimming forty nine names -- and the dim name is the sentence a person reads, not a
         decoration.  Ten rows stay dimmed and have to: each is held back by a second switch the
         master does not move (``ground.enable`` is off, ``shadow.mode`` is ``pcf`` rather than
         ``pcss``, SMAA needs TAA off), and the case reads those names back so a mark that went away
@@ -2386,7 +2386,7 @@ class TestFourWayAgreement(_LiveArpCase):
         return "nothing took the member's value: " + str(reply.get("reason") or reply)
 
     def test_every_key_agrees_over_every_route(self):
-        """The sweep: 49 keys x 3 routes x 4 report doors."""
+        """The sweep: 50 keys x 3 routes x 4 report doors."""
         tab = self.open_live_panel()
         bad = []
         for name in params.ARP_PARAM_NAMES:
@@ -2489,7 +2489,7 @@ class TestFourWayAgreement(_LiveArpCase):
 
         "Only the keys the caller moved, never the whole table" is the fourth place a value can be
         reported, and it is the one a caller reads without asking for the table.  A lane that started
-        carrying all 49 keys would bury the frame evidence the block exists for.
+        carrying all 50 keys would bury the frame evidence the block exists for.
         """
         tab = self.open_live_panel()
         self.session.reset_arp("all")
@@ -2576,7 +2576,7 @@ class TestChurnRestoresTheRenderSide(_LiveArpCase):
     def test_the_switch_round_trip_costs_the_panel_nothing_it_cannot_show(self):
         """``arp enable on`` and back off: every other row keeps its value, and so does the renderer.
 
-        The master switch is the one key whose write moves forty eight marks as well as its own row,
+        The master switch is the one key whose write moves forty nine marks as well as its own row,
         and it is the key a person is most likely to throw across twice.  What has to survive the
         trip is the rest of the table -- the values and the ``changed`` lane the frame samples.
         """

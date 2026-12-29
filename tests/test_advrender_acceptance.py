@@ -130,16 +130,16 @@ class TestArpParameterModel(unittest.TestCase):
     def test_the_table_is_the_single_source_of_the_switch_shape(self):
         """SPEC 8's parameter table, and the accessors that must agree with it.
 
-        The counts are the contract's, not a snapshot of a mood: nine groups, one
+        The counts are the contract's, not a snapshot of a mood: ten groups, one
         entry per name, and every helper reading the same ``ARP_PARAMS`` tuple
         rather than a list somebody kept beside it. ``format_value``/``parse`` are
         the CLI's round trip (README's ``arp <key> <value>`` verb), so a default
         that does not survive text form would make ``arp reset`` answer a different
         number than the panel shows.
         """
-        self.assertEqual(49, len(arp_params.ARP_PARAM_NAMES))
-        self.assertEqual(49, len(arp_params.ARP_PARAMS))
-        self.assertEqual(9, len(arp_params.ARP_GROUPS))
+        self.assertEqual(50, len(arp_params.ARP_PARAM_NAMES))
+        self.assertEqual(50, len(arp_params.ARP_PARAMS))
+        self.assertEqual(10, len(arp_params.ARP_GROUPS))
         self.assertEqual(len(arp_params.ARP_PARAM_NAMES),
                          len(set(arp_params.ARP_PARAM_NAMES)))
         partition = []
@@ -337,12 +337,12 @@ class TestArpParameterModel(unittest.TestCase):
     def test_every_table_key_reaches_the_frame(self):
         """A key in the table is a promise that something on the way to a frame reads it.
 
-        The law: each of the 49 names has at least one consumer outside the table
+        The law: each of the 50 names has at least one consumer outside the table
         itself -- a WGSL field the packed ``ARPPARAMS`` block exposes, spelled by
         ``params.wgsl_field`` (which is why ``enable`` arrives as ``arp_enable``), or the
         key named as a string in a module that builds the frame, ``renderer.py`` included
         because the seam packs part of the shadow block itself. ``params.py`` is excluded
-        deliberately: its lane table mentions all 49 keys, so counting it would make the
+        deliberately: its lane table mentions all 50 keys, so counting it would make the
         check vacuous. A key with no consumer is not a switch waiting for a stage to
         notice it, it is a dead row the panel can move while the picture never answers,
         and no sentence in ``fidelity_notes()["arp"]`` can ever say so because no code is
