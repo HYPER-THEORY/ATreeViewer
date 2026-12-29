@@ -56,10 +56,13 @@ from PySide6.QtWidgets import (  # noqa: E402
     QToolButton, QWidget,
 )
 
+from atreeviewer.cli import controller as controller_module  # noqa: E402
+from atreeviewer.cli._stub_renderer import StubRenderer  # noqa: E402
 from atreeviewer.render.advrender import params  # noqa: E402
 from atreeviewer.ui import advanced_render  # noqa: E402
 from atreeviewer.ui.advanced_render import (  # noqa: E402
-    ACCUMULATION_KEY, DOOR_RESET, DOOR_SET, DOOR_STATE, GATE_NOTE_LIMIT, INERT_NOTES,
+    ACCUMULATION_KEY, ARP_EVENT, DOOR_LISTEN, DOOR_RESET, DOOR_SET, DOOR_STATE, DOOR_UNLISTEN,
+    GATE_NOTE_LIMIT, INERT_NOTES,
     INERT_SUMMARY_TITLE, NO_LANE_CLAUSE, NO_LANE_NOTE, QUIET_KEYS, QUIET_NOTE_LIMIT,
     QUIET_REASON_LIMIT,
     QUIET_SUMMARY_TITLE, RENDER_SETTINGS_TITLE, SETTLING_SUMMARY_TITLE, SWALLOWED_ROWS, TAB_KIND,
@@ -1811,11 +1814,18 @@ class TestVisibilityPersistenceAndRelease(_PanelCase):
         self.assertIsNone(window.advanced_render_tab())
         self.assertFalse(window.snapshot()["advanced_render"]["created"])
 
-        # A reopen after a real close is a fresh panel, not the released one.
+        # A reopen after a real close is a fresh panel, not the released one -- and a fresh panel
+        # mounted over a session that has been driven comes up showing that session, not the table.
+        # The assertion below used to read ``params.defaults()``: the panel only re-read the session
+        # in ``showEvent``, so a window that was never shown reopened onto values the session, the
+        # verb and the renderer had all left behind.  That is the four-way disagreement, not a rule.
         again = self.open_panel(window)
         self.assertIsNot(again, mounted)
         self.assertFalse(again.is_disposed())
-        self.assertEqual(params.defaults(), again.values())
+        self.assertEqual(3.0, round(float(again.values()["light.intensity"]), 5))
+        self.assertEqual(params.spec("shadow.resolution").choices[2],
+                         again.values()["shadow.resolution"])
+        self.assertNotEqual(params.defaults(), again.values())
         self.assertQuietQt()
 
     def test_the_panel_survives_the_windows_own_teardown(self):
@@ -1871,6 +1881,722 @@ class TestVisibilityPersistenceAndRelease(_PanelCase):
         self.assertEqual({}, tab.panel_state()["values"])
         self.assertTrue(tab.panel_state()["disposed"])
         self.assertEqual(0, tab.panel_state()["rows"])
+        self.assertQuietQt()
+
+
+class _CountedSession(controller_module.HeadlessController):
+    """A real session that keeps its own list of the subscriptions it was handed.
+
+    The controller stores listeners in a private list and offers no count, and a case about
+    taking a subscription *back* has to see one or the other.  A subclass is the only place that
+    can watch the door without reaching into the session's own bookkeeping, and it keeps every
+    reply, every refusal and every broadcast the real object makes -- which is the point of the
+    four-way cases below, so a stand-in for the session is not an option.
+    """
+
+    def __init__(self, **kwargs) -> None:
+        controller_module.HeadlessController.__init__(self, **kwargs)
+        self.subscriptions: list = []
+
+    def add_listener(self, callback) -> None:
+        if callback not in self.subscriptions:
+            self.subscriptions.append(callback)
+        controller_module.HeadlessController.add_listener(self, callback)
+
+    def remove_listener(self, callback) -> None:
+        if callback in self.subscriptions:
+            self.subscriptions.remove(callback)
+        controller_module.HeadlessController.remove_listener(self, callback)
+
+
+class _StateKeepingSeam(StubRenderer):
+    """A CPU frame target that keeps the ARP table it was handed, and answers with it.
+
+    ``atreeviewer/cli/_stub_renderer.py`` has no ARP doors at all -- that absence is what
+    ``arp_availability`` reports -- so the doors are a subclass, the way the CLI suite puts its
+    own seam.  This seam differs from that one in the single way a four-way readback needs: it
+    stores the state instead of only logging the call.  Both of ``ViewerRenderer``'s report doors
+    are mirrored, :meth:`arp_state` for the whole table and the ``changed`` lane of :meth:`stats`
+    for the keys moved off their defaults, so a case written against the seam asks the same
+    questions it asks of a live renderer in the ``--full`` tier.
+    """
+
+    def __init__(self) -> None:
+        StubRenderer.__init__(self, None, "rgba8unorm", 64, 64)
+        self.arp_table: dict = {}
+        self.arp_on = False
+        self.param_writes = 0
+
+    def set_arp_params(self, state) -> None:
+        # The same normalisation the real seam applies: the table a renderer holds is the table
+        # it filled out, not the one the caller happened to bring.
+        self.arp_table = params.normalize(dict(state))
+        self.param_writes += 1
+
+    def set_arp_enabled(self, enabled) -> None:
+        self.arp_on = bool(enabled)
+
+    def arp_state(self) -> dict:
+        return dict(self.arp_table)
+
+    def stats(self) -> dict:
+        found = StubRenderer.stats(self)
+        found["arp"] = {
+            "enabled": self.arp_on,
+            "changed": dict((key, value) for key, value in self.arp_table.items()
+                            if value != params.default(key)),
+        }
+        return found
+
+
+class _LiveArpCase(_PanelCase):
+    """One real session, one real panel, and a render side that answers for its own state.
+
+    :class:`_ArpSession` above is the cheapest way to ask what the *panel* does; it cannot answer
+    what the renderer ended up holding, because it is not one.  Every case here therefore goes
+    through a real :class:`~atreeviewer.cli.controller.HeadlessController` -- the same object the
+    console drives -- over a render target whose ARP doors are real methods.  In the delivered
+    tier that target is :class:`_StateKeepingSeam`; with ``ATREEVIEWER_FULL=1`` and an adapter in
+    reach it is a real ``ViewerRenderer``, and the same assertions then bind the shipped frame's
+    own state.  Which of the two a run used is carried on ``cls.renderer_kind`` and named in the
+    docstrings below, so a green tier is never mistaken for the other one.
+    """
+
+    #: One renderer for the whole class: building a ``ViewerRenderer`` costs about two seconds and
+    #: every case below starts from the table's defaults, so nothing needs one of its own.
+    renderer = None
+    renderer_kind = "seam"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        _app()
+        cls.renderer = None
+        cls.renderer_kind = "seam"
+        if os.environ.get("ATREEVIEWER_FULL", "") != "1":
+            return
+        from atreeviewer.render import device as device_util
+        from atreeviewer.render.renderer import ViewerRenderer
+
+        try:
+            _adapter, device, _queue = device_util.get_device()
+        except Exception as exc:  # pragma: no cover - environment dependent
+            raise unittest.SkipTest(
+                "no adapter for the live renderer leg: " + str(exc).splitlines()[0][:120])
+        cls.renderer = ViewerRenderer(device, "rgba8unorm", 64, 64)
+        cls.renderer_kind = "ViewerRenderer"
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls.renderer is not None:
+            cls.renderer.dispose()
+        cls.renderer = None
+
+    def setUp(self) -> None:
+        _PanelCase.setUp(self)
+        if self.renderer is None:
+            self.seam = _StateKeepingSeam()
+            self.renderer = self.seam
+        self.session = _CountedSession(renderer=self.renderer)
+        self.addCleanup(self.session.dispose)
+        # Back to the table's own defaults before every case: the class shares one render target,
+        # and a case must not read a value the case before it left there.
+        self.session.reset_arp("all")
+
+    def open_live_panel(self) -> AdvancedRenderTab:
+        """The panel a person mounts: through the window's Tabs menu, over the real session."""
+        window = self.open_window(session=self.session)
+        self.window = window
+        return self.open_panel(window)
+
+    def read_legs(self, name: str, tab: AdvancedRenderTab) -> dict:
+        """The four places this key's value is reported, each read through its own door."""
+        reply = self.session.arp(name)
+        renderer_state = self.renderer.arp_state()
+        legs = {
+            "panel": tab.value_of(name),
+            "controller": self.session.arp_state().get(name),
+            "cli": reply.get("value"),
+            "renderer": renderer_state.get(name),
+        }
+        if name in (self.renderer.stats().get("arp") or {}).get("changed", {}):
+            legs["renderer_changed"] = self.renderer.stats()["arp"]["changed"][name]
+        return legs
+
+
+def _reads(name: str, value) -> object:
+    """One value in the shape the table says it has, for a comparison across four report doors.
+
+    The legs disagree about container types before they agree about anything else -- a combo hands
+    back the ``int`` it was given as item data, a JSON reply a float, a spin box a rounded double --
+    so every leg is put through the owner's own coercion and then through the rounding its kind
+    needs.  Rounding is what lets a colour survive ``abi``'s float32 trip without turning a real
+    disagreement into a false one.
+    """
+    spec = params.spec(name)
+    try:
+        value = params.coerce(name, value)
+    except (TypeError, ValueError):
+        return value
+    if spec.is_vector():
+        return tuple(round(float(part), 5) for part in value)
+    if spec.kind == params.BOOL:
+        return bool(value)
+    if spec.kind == params.COUNT:
+        return int(value)
+    if spec.kind == params.FLOAT:
+        return round(float(value), 5)
+    return value
+
+
+def _candidate_values(name: str) -> list:
+    """Three values a row can be moved to, in the shape its own kind declares.
+
+    The sweep needs a value *different* from the one the row already holds, three times over, so a
+    kind with two legal answers repeats its pool: a bool can only be on or off, and that is still
+    three routes to take it down and four places to read it back up from.
+    """
+    spec = params.spec(name)
+    if spec.kind == params.BOOL:
+        pool = [True, False]
+    elif spec.kind == params.FLOAT:
+        low, high = float(spec.minimum), float(spec.maximum)
+        pool = [low, high, (low + high) / 2.0, spec.default]
+    elif spec.kind in (params.COUNT, params.MODE):
+        pool = list(spec.choices)
+    elif spec.kind == params.COLOR:
+        pool = [(0.25, 0.5, 0.75), (0.9, 0.1, 0.2), (0.05, 0.95, 0.5)]
+    else:
+        pool = [(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)]
+    return pool if len(pool) >= 3 else pool + pool
+
+
+def _row_says(tab: AdvancedRenderTab, name: str) -> object:
+    """What one row's widgets actually hold, in the shape the table declares.
+
+    Not :meth:`AdvancedRenderTab.value_of`, which answers a row that cannot express a legal value
+    with the table's default.  That fallback is the right thing to show a person and the wrong thing
+    to compare a default against: a field that rounded ``0.25`` to ``0.3`` would otherwise be read
+    back as holding ``0.25`` whenever ``0.25`` is also the fallback.
+    """
+    return _reads(name, tab.raw_value(name))
+
+
+def _illegal_value(name: str):
+    """A value the table has to refuse for this key, in the kind's own shape."""
+    spec = params.spec(name)
+    if spec.kind == params.FLOAT:
+        return float(spec.maximum) + 1.0
+    if spec.kind == params.COUNT:
+        return int(spec.choices[-1]) * 2 + 3
+    if spec.kind == params.MODE:
+        return "not-a-token"
+    if spec.kind == params.BOOL:
+        return "perhaps"
+    if spec.kind == params.COLOR:
+        return (2.0, 0.0, 0.0)
+    return (0.0, 0.0, 0.0)
+
+
+class TestThePanelFollowsTheSession(_LiveArpCase):
+    """The panel is a view of the session's state, and nothing else.
+
+    A row write goes out through the session and the reply is what the row shows, which is the
+    half the suite has always pinned.  The other half is that the session is not written only by
+    this panel: the ``arp`` verb, a controller member, a script calling ``reset_arp``.  A panel
+    that only re-read on :meth:`~PySide6.QtWidgets.QWidget.showEvent` -- which is all a hidden
+    panel needs -- shows the value from before the change to a person looking at the picture while
+    the change happens.  That is the disagreement these cases refuse, and it is the panel's side of
+    the four-way agreement, because the row *is* the panel's claim about the state.
+
+    The subscription is through the session's own listener door (:data:`DOOR_LISTEN`, probed the
+    way the three write doors are), and it is one-way: the panel reads the state back through
+    :data:`DOOR_STATE` and never answers for the event itself.  Emitting :attr:`frames_requested`
+    on somebody else's write would make the panel a second requester for a frame the session
+    already asked the viewport for, and would turn :meth:`frames_taken` from a count of this
+    panel's edits into a count of the session's.
+    """
+
+    def test_a_console_write_moves_the_row_it_changed(self):
+        """``arp <key> <value>`` on a mounted panel: the row follows without a show."""
+        tab = self.open_live_panel()
+        name = "gtao.radius"
+        default = _reads(name, params.default(name))
+        target = max(float(params.spec(name).minimum),
+                     float(params.spec(name).maximum) / 2.0)
+        self.assertNotEqual(default, _reads(name, target), "the case needs a value to change")
+        self.assertEqual(default, _row_says(tab, name))
+
+        ok, _name, _data, _ms, error = self.session.run_line("arp {0} on".format(name))[-1]
+        # "on" is not a float; the line above must fail, and the failure must not move the row.
+        self.assertFalse(ok, "the verb took a word for a number")
+        self.assertEqual(default, _row_says(tab, name))
+
+        ok, _name, _data, _ms, error = self.session.run_line(
+            "arp {0} {1}".format(name, params.format_value(name, target)))[-1]
+        self.assertTrue(ok, error)
+
+        self.assertEqual(_reads(name, target), _row_says(tab, name),
+                         "the row still said what it said before the console wrote")
+        self.assertEqual(_reads(name, target), _reads(name, self.session.arp_state()[name]))
+        self.assertEqual(_reads(name, target), _reads(name, self.renderer.arp_state()[name]))
+        self.assertEqual(tab.panel_state()["sends"], 0,
+                         "following a write made the panel send a command of its own")
+        self.assertQuietQt()
+
+    def test_a_panel_mounted_over_a_session_starts_on_the_session(self):
+        """Building the panel is a read, not only a show.
+
+        The window's ``snapshot()`` is a door the CLI and the acceptance tools read without ever
+        painting a pixel, and a panel that waited for :meth:`showEvent` to learn the state answered
+        "every key at its default" for a session that had been driven for an hour.  The same case
+        carries the default-hidden proof over a *real* session: the block says ``created: false``
+        until the Tabs menu runs.
+        """
+        self.session.set_arp_param("tone.exposure", 2.5)
+        window = self.open_window(session=self.session)
+        empty = window.snapshot()["advanced_render"]
+        self.assertFalse(empty["created"], "the panel existed before anybody asked for it")
+
+        tab = self.open_panel(window)
+
+        self.assertEqual(2.5, round(float(tab.raw_value("tone.exposure")), 5),
+                         "a panel built over a driven session came up on the table instead")
+        block = window.snapshot()["advanced_render"]["state"]["values"]
+        self.assertEqual("2.5", block["tone.exposure"])
+        self.assertEqual(_reads("tone.exposure", self.renderer.arp_state()["tone.exposure"]),
+                         _reads("tone.exposure", tab.raw_value("tone.exposure")))
+        self.assertQuietQt()
+
+    def test_a_controller_member_write_moves_the_row(self):
+        """The same agreement on the member door a script or a future panel uses."""
+        tab = self.open_live_panel()
+        target = float(params.spec("shadow.radius").maximum)
+
+        reply = self.session.set_arp_param("shadow.radius", target)
+
+        self.assertTrue(reply["applied"] or reply["pending"], reply)
+        self.assertEqual(round(target, 5), round(float(tab.value_of("shadow.radius")), 5))
+        self.assertEqual(_reads("shadow.radius", target), _reads("shadow.radius", tab.values()["shadow.radius"]))
+        self.assertQuietQt()
+
+    def test_a_reset_from_elsewhere_moves_every_row_it_touched(self):
+        """``arp reset`` is one broadcast over forty nine keys, and the rows all take it.
+
+        The claim is stronger than "the panel followed": after a reset every row shows the value
+        its own table entry declares, which is only reachable if a number field can display the
+        default it is given.  ``contact.power`` declares ``0.25`` as its minimum and steps by
+        ``0.1``, and a field whose decimals come from the step alone shows that ``0.3`` -- the
+        wrong number on the row, and the wrong number a refusal rolls back to.
+        """
+        tab = self.open_live_panel()
+        self.assertTrue(tab.apply("gtao.enable", False), tab.last_refusal())
+        self.assertTrue(tab.apply("gtao.radius", 0.9), tab.last_refusal())
+        self.assertTrue(tab.apply("contact.power", 5.5), tab.last_refusal())
+        self.assertNotEqual(params.defaults(), tab.values())
+
+        ok, _name, _data, _ms, error = self.session.run_line("arp reset")[-1]
+        self.assertTrue(ok, error)
+
+        self.assertEqual(params.defaults(), tab.values(),
+                         "a reset left a row off the value its table declares")
+        self.assertEqual(params.defaults(), self.session.arp_state())
+        self.assertQuietQt()
+
+    def test_every_row_displays_the_default_its_entry_declares(self):
+        """The whole table, one row at a time: what the entry declares is what the row shows."""
+        tab = self.open_live_panel()
+        self.session.reset_arp("all")
+        tab.sync_from_session()
+        wrong = [name for name in tab.parameter_names()
+                 if _row_says(tab, name) != _reads(name, params.default(name))]
+        self.assertEqual([], wrong, "these rows cannot show their own default")
+        for name in params.ARP_PARAM_NAMES:
+            spec = params.spec(name)
+            if spec.kind != params.FLOAT:
+                continue
+            for bound in (spec.minimum, spec.maximum, spec.default):
+                # ``apply`` answers False for a value the row already holds, which is the short
+                # circuit in :meth:`AdvancedRenderTab.apply` and not a refusal; what is under test
+                # is whether the number the row ended up showing is the number it was given.
+                tab.apply(name, bound)
+                self.assertEqual(_reads(name, bound), _row_says(tab, name),
+                                 "{0} displayed {1} as {2}".format(
+                                     name, bound, tab.raw_value(name)))
+        self.assertQuietQt()
+
+    def test_the_gate_marks_follow_an_external_switch(self):
+        """A dimming the table decides has to move when the table moves from outside.
+
+        The switch is the master one.  Its sentence covers every row the table holds back behind
+        ``enable``, so a panel that followed an ``arp enable on`` only in its values would go on
+        dimming forty eight names -- and the dim name is the sentence a person reads, not a
+        decoration.  Ten rows stay dimmed and have to: each is held back by a second switch the
+        master does not move (``ground.enable`` is off, ``shadow.mode`` is ``pcf`` rather than
+        ``pcss``, SMAA needs TAA off), and the case reads those names back so a mark that went away
+        wholesale fails as loudly as one that never moved.
+        """
+        tab = self.open_live_panel()
+        self.assertFalse(tab.value_of("enable"), "the switch starts off; the case depends on it")
+        gated = set(name for name in tab.parameter_names() if tab.is_inert(name))
+        self.assertGreater(len(gated), 40, sorted(gated))
+
+        ok, _name, _data, _ms, error = self.session.run_line("arp enable on")[-1]
+        self.assertTrue(ok, error)
+        self.assertTrue(tab.value_of("enable"), "the switch row did not follow the verb")
+        still = set(name for name in tab.parameter_names() if tab.is_inert(name))
+        self.assertLess(len(still), len(gated), "no mark moved when the master switch went on")
+        for name in ("shadow.radius", "gtao.radius", "taa.history", "tone.exposure",
+                     "contact.power", "light.intensity"):
+            self.assertNotIn(name, still, "{0} stayed dim on its own".format(name))
+        for name in ("ground.size", "shadow.blocker", "smaa.threshold"):
+            self.assertIn(name, still, "{0} lost the mark its own switch still earns".format(name))
+
+        ok, _name, _data, _ms, error = self.session.run_line("arp enable off")[-1]
+        self.assertTrue(ok, error)
+        self.assertEqual(sorted(gated), sorted(name for name in tab.parameter_names()
+                                               if tab.is_inert(name)),
+                         "the switch went back off and the dim lane did not follow it")
+        self.assertEqual(0, tab.panel_state()["sends"],
+                         "the panel sent a command for a switch it did not touch")
+        self.assertQuietQt()
+
+    def test_following_a_write_leaves_the_frames_alone(self):
+        """No frame request, no dirty count, and no new value for the panel to claim."""
+        tab = self.open_live_panel()
+        requested = []
+        tab.frames_requested.connect(lambda: requested.append(1))
+        frames = tab.frames_taken()
+
+        self.session.set_arp_param("tone.exposure", 3.5)
+
+        self.assertEqual([], requested, "the panel asked for a frame it did not change")
+        self.assertEqual(frames, tab.frames_taken())
+        self.assertEqual(3.5, round(float(tab.value_of("tone.exposure")), 5))
+        self.assertQuietQt()
+
+    def test_the_panel_ignores_the_echo_of_its_own_write(self):
+        """The session broadcasts the panel's own command back to it; the panel does not answer.
+
+        Counted as calls to :meth:`AdvancedRenderTab.sync_from_session`, which is what a follow does:
+        the echo arrives *inside* :meth:`apply`, so a panel that took it would re-read the session
+        mid-command and write the rows a second time before the reply was adopted.  One read per
+        command, and it is the reply that is adopted -- not a second opinion fetched back from the
+        session, which is what SPEC.md section 7.4's apply-then-record order asks for.
+        """
+        tab = self.open_live_panel()
+        syncs: list = []
+        sync_door = tab.sync_from_session
+
+        def counting_sync():
+            syncs.append(1)
+            return sync_door()
+
+        tab.sync_from_session = counting_sync
+
+        del syncs[:]
+        self.assertTrue(tab.apply("ground.size", 12.0), tab.last_refusal())
+        self.assertEqual([], syncs,
+                         "the panel answered the echo of its own write with a re-read")
+        self.assertEqual(12.0, round(float(tab.raw_value("ground.size")), 5))
+
+        del syncs[:]
+        self.session.set_arp_param("ground.size", 20.0)
+        self.assertEqual(1, len(syncs),
+                         "a write made elsewhere did not reach the panel through the session")
+        self.assertEqual(20.0, round(float(tab.raw_value("ground.size")), 5))
+        self.assertQuietQt()
+
+    def test_a_repoint_moves_the_subscription_with_the_reference(self):
+        """``set_controller`` is the window's swap door; the panel cannot keep watching the old session."""
+        tab = self.open_live_panel()
+        other = _CountedSession(renderer=_StateKeepingSeam())
+        self.addCleanup(other.dispose)
+
+        tab.set_controller(other)
+        self.assertEqual(1, len(other.subscriptions),
+                         "the new session was handed no subscription when the panel was re-pointed")
+        self.session.set_arp_param("light.intensity", 6.0)
+        self.assertEqual(params.default("light.intensity"),
+                         round(float(tab.value_of("light.intensity")), 5),
+                         "the panel kept watching the session it was handed before this one")
+
+        other.set_arp_param("light.intensity", 6.0)
+        self.assertEqual(6.0, round(float(tab.value_of("light.intensity")), 5))
+        self.assertQuietQt()
+
+    def test_a_close_takes_the_subscription_back_off(self):
+        """A released panel is not a listener: no read, no write, no exception on the next event."""
+        window = self.open_window(session=self.session)
+        tab = self.open_panel(window)
+        self.assertEqual(1, len(self.session.subscriptions),
+                         "a mounted panel took no subscription on the session")
+
+        self.assertTrue(window.close_tab(self.arp_tab_id(window)))
+        _drain()
+
+        self.assertEqual([], self.session.subscriptions)
+        self.assertTrue(tab.is_disposed())
+        # And the session goes on broadcasting with nobody watching: the ARP write that follows a
+        # close has to land on the session and the renderer without touching the released panel.
+        ok, _name, _data, _ms, error = self.session.run_line("arp taa.enable on")[-1]
+        self.assertTrue(ok, error)
+        self.assertTrue(self.session.arp_state()["taa.enable"])
+        self.assertQuietQt()
+
+
+class TestFourWayAgreement(_LiveArpCase):
+    """One key, three ways in, four places out, and they have to agree.
+
+    The routes are the three a person can actually use -- the row itself, the ``arp <key> <value>``
+    verb, the ``set_arp_param`` member a script calls -- and the places a value is reported are the
+    four that exist: the widgets, the session's stored table, the verb's own reply, and the state the
+    render side holds after it has normalised what it was given.  Every key in the table is taken
+    down every route, because a per-kind sample is exactly the thing that misses one key's odd
+    declaration: ``contact.power`` steps by ``0.1`` from a minimum of ``0.25``, which is the first
+    float in the table whose row could not display the value the table itself named.
+
+    On the ``--full`` tier the render leg is a real ``ViewerRenderer`` (``cls.renderer_kind`` says
+    which one ran, and it is printed in the failure text); below it the leg is
+    :class:`_StateKeepingSeam`, which keeps and normalises the table the same way but is not the
+    shipped code.
+    """
+
+    #: The three write routes, in the order a person is most likely to try them.
+    ROUTES = ("panel", "cli", "member")
+
+    def _drive(self, tab: AdvancedRenderTab, name: str, route: str, value) -> str:
+        """Move one key by one route.  Empty string means it moved; anything else is the reason."""
+        if route == "panel":
+            if tab.apply(name, value):
+                return ""
+            # A row already holding the value is not a failure; :meth:`apply` says so with False.
+            return ("" if _row_says(tab, name) == _reads(name, value)
+                    else "the panel would not take it: " + tab.last_refusal())
+        text = params.format_value(name, value)
+        if route == "cli":
+            ok, _command, _data, _ms, error = self.session.run_line(
+                "arp {0} {1}".format(name, text))[-1]
+            return "" if ok else "the verb refused {0}: {1}".format(text, error)
+        try:
+            reply = self.session.set_arp_param(name, value)
+        except Exception as exc:
+            return "the member raised " + str(exc)
+        if reply.get("applied") or reply.get("pending"):
+            return ""
+        return "nothing took the member's value: " + str(reply.get("reason") or reply)
+
+    def test_every_key_agrees_over_every_route(self):
+        """The sweep: 49 keys x 3 routes x 4 report doors."""
+        tab = self.open_live_panel()
+        bad = []
+        for name in params.ARP_PARAM_NAMES:
+            pool = _candidate_values(name)
+            for route in self.ROUTES:
+                held = _reads(name, self.session.arp_state()[name])
+                value = None
+                for candidate in pool:
+                    if _reads(name, candidate) != held:
+                        value = candidate
+                        break
+                if value is None:  # pragma: no cover - a kind with one legal value
+                    bad.append((name, route, "no candidate differs from " + repr(held)))
+                    continue
+                note = self._drive(tab, name, route, value)
+                if note:
+                    bad.append((name, route, note))
+                    continue
+                want = _reads(name, value)
+                legs = self.read_legs(name, tab)
+                legs["row"] = tab.raw_value(name)
+                seen = dict((leg, _reads(name, held)) for leg, held in legs.items())
+                off = dict((leg, seen[leg]) for leg in sorted(seen) if seen[leg] != want)
+                if off:
+                    bad.append((name, route, "want {0!r} but {1}".format(want, off)))
+        self.assertEqual(
+            [], bad,
+            "{0} ARP keys are not the same value in every place it is reported "
+            "(render leg: {1})".format(len(params.ARP_PARAM_NAMES), self.renderer_kind))
+
+    def test_the_reply_and_the_stored_table_answer_the_same_value(self):
+        """``arp`` / ``arp <key>`` are a read of the table, not of what a caller last handed in."""
+        tab = self.open_live_panel()
+        for name in params.ARP_PARAM_NAMES:
+            value = _candidate_values(name)[-1]
+            self.session.set_arp_param(name, value)
+            reply = self.session.arp(name)
+            whole = self.session.arp()
+            stored = self.session.arp_state()[name]
+            self.assertEqual(_reads(name, stored), _reads(name, reply.get("value")), name)
+            self.assertEqual(_reads(name, stored), _reads(name, (reply.get("state") or {}).get(name)),
+                             name + " (keyed reply state)")
+            self.assertEqual(_reads(name, stored),
+                             _reads(name, (whole.get("state") or {}).get(name)),
+                             name + " (bare reply state)")
+            self.assertEqual(_reads(name, stored), _row_says(tab, name),
+                             name + " (the row after the read)")
+            self.assertEqual(reply.get("text"), params.format_value(name, stored),
+                             name + " (the reply's own text)")
+
+    def test_a_refused_value_rolls_the_row_back_and_moves_nothing(self):
+        """Every key, an illegal value, and all four legs still saying the value they said before."""
+        tab = self.open_live_panel()
+        bad = []
+        for name in params.ARP_PARAM_NAMES:
+            illegal = _illegal_value(name)
+            before = _reads(name, self.session.arp_state()[name])
+            errors = []
+            tab.error.connect(errors.append)
+            taken = tab.apply(name, illegal)
+            tab.error.disconnect()
+            after = _reads(name, self.session.arp_state()[name])
+            if taken:
+                bad.append((name, "the panel took " + repr(illegal)))
+            if after != before:
+                bad.append((name, "the session moved to " + repr(after)))
+            if _reads(name, self.renderer.arp_state().get(name)) != before:
+                bad.append((name, "the renderer moved to " + repr(self.renderer.arp_state().get(name))))
+            if _row_says(tab, name) != before:
+                bad.append((name, "the row shows " + repr(tab.raw_value(name))))
+            if not errors:
+                bad.append((name, "no sentence reached the status bar"))
+            else:
+                self.assertTrue(_is_single_line_ascii(errors[-1]),
+                                name + " refused with a message that is not one ASCII line")
+        self.assertEqual([], bad, "a refused edit left something behind")
+
+    def test_a_refused_verb_line_leaves_all_four_legs_alone(self):
+        """The same promise on the console route, where the panel is a listener rather than an author."""
+        tab = self.open_live_panel()
+        bad = []
+        for name in params.ARP_PARAM_NAMES:
+            before = _reads(name, self.session.arp_state()[name])
+            ok, _command, _data, _ms, error = self.session.run_line(
+                "arp {0} zzz-not-a-value".format(name))[-1]
+            if ok:
+                bad.append((name, "the verb accepted garbage"))
+            if not error:
+                bad.append((name, "the refusal carried no reason"))
+            if _reads(name, self.session.arp_state()[name]) != before:
+                bad.append((name, "the session moved"))
+            if _reads(name, self.renderer.arp_state().get(name)) != before:
+                bad.append((name, "the renderer moved"))
+            if _row_says(tab, name) != before:
+                bad.append((name, "the row moved to " + repr(tab.raw_value(name))))
+        self.assertEqual([], bad, "a refused console line changed a leg it should not touch")
+
+    def test_the_changed_lane_names_exactly_the_keys_moved_off_default(self):
+        """README's sentence about ``stats()["arp"]["changed"]``, read off the render side.
+
+        "Only the keys the caller moved, never the whole table" is the fourth place a value can be
+        reported, and it is the one a caller reads without asking for the table.  A lane that started
+        carrying all 49 keys would bury the frame evidence the block exists for.
+        """
+        tab = self.open_live_panel()
+        self.session.reset_arp("all")
+        self.assertEqual({}, self.renderer.stats()["arp"]["changed"],
+                         "the defaults are not a change anybody made")
+        for name, value in (("shadow.radius", 4.0), ("tone.contrast", 1.5)):
+            self.assertTrue(tab.apply(name, value), name + " " + tab.last_refusal())
+        changed = self.renderer.stats()["arp"]["changed"]
+        self.assertEqual({"shadow.radius", "tone.contrast"}, set(changed))
+        self.assertEqual(4.0, round(float(changed["shadow.radius"]), 5))
+        self.assertEqual(1.5, round(float(changed["tone.contrast"]), 5))
+        self.assertQuietQt()
+
+
+def _is_single_line_ascii(text: str) -> bool:
+    """One line, and every byte of it ASCII -- the shape every refusal in this project has."""
+    return "\n" not in str(text) and "\r" not in str(text) and str(text).isascii()
+
+
+class TestChurnRestoresTheRenderSide(_LiveArpCase):
+    """A panel churn moves widgets and nothing else; the render side keeps the state it was given.
+
+    SPEC.md section 8's release rule is that ARP costs nothing while nobody asks for it, and the
+    panel is the thing a person asks.  Two things have to be true across a hide, a resize, a close
+    and a reopen: the widgets go away with the tab -- the count below is the same measure
+    :meth:`TestVisibilityPersistenceAndRelease` uses -- and the ARP state the render side holds does
+    not move, because no parameter write happened.  ``stats()["arp"]`` is read before and after for
+    that second half, together with :meth:`ViewerRenderer.arp_state`, which is the table the frame
+    actually samples.
+    """
+
+    def test_a_churn_releases_the_widgets_and_leaves_the_state_alone(self):
+        tab = self.open_live_panel()
+        self.assertTrue(tab.apply("gtao.enable", False), tab.last_refusal())
+        self.assertTrue(tab.apply("shadow.radius", 3.5), tab.last_refusal())
+
+        window = self.window
+        mounted = window.findChild(AdvancedRenderTab, "advancedRenderTab")
+        self.assertIsNotNone(mounted)
+        rows = sum(len(mounted.row_widget(name).findChildren(QWidget))
+                   for name in mounted.parameter_names())
+        self.assertGreater(rows, 200, rows)
+        state_before = self.renderer.arp_state()
+        stats_before = dict(self.renderer.stats()["arp"])
+        children_before = len(window.findChildren(QWidget))
+        self.assertNotEqual(params.defaults(), state_before,
+                            "nothing was written, so there is no state to restore")
+
+        for cycle in range(3):
+            tab_id = self.arp_tab_id(window)
+            window.docks.set_tab_visible(tab_id, False)
+            _pump(1)
+            window.docks.set_tab_visible(tab_id, True)
+            window.resize(980 + 30 * cycle, 640 - 25 * cycle)
+            _pump(2)
+            self.assertIs(mounted, window.advanced_render_tab(),
+                          "cycle {0} rebuilt the panel on a hide".format(cycle))
+            self.assertEqual(state_before, self.renderer.arp_state(),
+                             "cycle {0} of hide and show moved the render side".format(cycle))
+
+        self.assertTrue(window.close_tab(self.arp_tab_id(window)))
+        _drain()
+        self.assertEqual([], window.findChildren(AdvancedRenderTab))
+        self.assertIsNone(window.findChild(QScrollArea, "advancedRenderScroll"))
+        self.assertLessEqual(len(window.findChildren(QWidget)), children_before - rows,
+                             "the closed tab left its rows parented to the window")
+        self.assertEqual(state_before, self.renderer.arp_state(),
+                         "closing the tab moved the state the frame samples")
+        after = dict(self.renderer.stats()["arp"])
+        for key in ("enabled", "asked", "active", "changed"):
+            self.assertEqual(stats_before.get(key), after.get(key),
+                             "the churn moved stats()['arp']['{0}']".format(key))
+
+        again = self.open_panel(window)
+        self.assertIsNot(again, mounted)
+        self.assertEqual(_reads("shadow.radius", state_before["shadow.radius"]),
+                         _row_says(again, "shadow.radius"),
+                         "a reopened panel did not read back the state it was closed with")
+        self.assertEqual(_reads("gtao.enable", False), _row_says(again, "gtao.enable"))
+        self.assertNotEqual(params.defaults(), again.values(),
+                            "the reopened panel came back on the table instead of the session")
+        self.assertQuietQt()
+
+    def test_the_switch_round_trip_costs_the_panel_nothing_it_cannot_show(self):
+        """``arp enable on`` and back off: every other row keeps its value, and so does the renderer.
+
+        The master switch is the one key whose write moves forty eight marks as well as its own row,
+        and it is the key a person is most likely to throw across twice.  What has to survive the
+        trip is the rest of the table -- the values and the ``changed`` lane the frame samples.
+        """
+        tab = self.open_live_panel()
+        self.assertTrue(tab.apply("light.intensity", 3.0), tab.last_refusal())
+        self.assertFalse(tab.value_of("enable"), "the trip below starts and ends with the switch off")
+        shown = dict(tab.displayed())
+        shown.pop("enable")
+
+        for spelling, want in (("arp enable on", "true"), ("arp enable off", "false")):
+            ok, _name, _data, _ms, error = self.session.run_line(spelling)[-1]
+            self.assertTrue(ok, spelling + ": " + str(error))
+            after = dict(tab.displayed())
+            self.assertEqual(want, after.pop("enable"),
+                             "{0} did not move the row it is about".format(spelling))
+            self.assertEqual(shown, after,
+                             "{0} rewrote a row the switch does not own".format(spelling))
+        self.assertFalse(self.renderer.stats()["arp"]["enabled"])
+        self.assertEqual(3.0, round(float(self.renderer.arp_state()["light.intensity"]), 5))
+        self.assertIn("light.intensity", self.renderer.stats()["arp"]["changed"])
         self.assertQuietQt()
 
 
