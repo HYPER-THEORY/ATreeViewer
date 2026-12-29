@@ -114,7 +114,9 @@ What is inert under ARP, and said out loud
       reach a shader even with every switch up;
     * the row is live and a composition rule can discard it (:data:`SWALLOWED_ROWS` is that lane, and
       it carries no entry today -- ``dfao.resolution`` was measured on again after the anchor tap was
-      fixed and moves 4.6719 per cent of the frame's texels, so the row is simply live);
+      fixed and after the volume stopped inflating with ``dfao.range``, and at the acceptance framing
+      its two off-default choices move 11.0432 and 10.7106 per cent of the frame's texels against
+      the default, so the row is simply live);
     * the row already sits on the bound the table declares, where the control has travel in one
       direction only and an out of range value is clamped here rather than refused by the session;
     * and, panel-wide rather than per row, the temporal resolve is accumulating: with ``taa.enable``
@@ -361,14 +363,21 @@ ACCUMULATION_KEY = "taa.enable"
 #: voxel cancelled itself out exactly; that is also why the row stayed dead with ``gtao.enable`` off.
 #: ``750e4cd`` made the kernel credit ``max(voxel, near)**2`` and ``fb833f3`` landed the CPU mirror.
 #:
-#: Re-measured on tier D with the null proven -- ARP on, ``node draw all``, ``camera fit``, ``material
-#: autoload`` reporting ``2 of 2 row(s) bound``, ``voxel_granularity voxel``, accumulation taken down
-#: (``arp taa.enable false``, ``arp taa.jitter 0.0``, ``arp smaa.threshold 0.0``) so two renders of one
-#: state differ by 0 texels and are byte-identical -- the row moves 4.6719 per cent of texels between
-#: its choices and ``dfao.enable`` 4.5685 per cent, at ``items 296``.  The earlier 32/64/128 figures in
-#: the commit messages were read off an accumulating frame, where re-setting a key to its own default
-#: moved 4.6-5.1 per cent, so they evidence nothing.  A panel printing "no pixel yet" about a row that
-#: moves nearly five per cent of the frame misrepresents the picture worse than one printing nothing.
+#: Re-measured on tier D with the null proven -- ARP on, the 146-leaf mesh arm (``arm mesh``,
+#: ``node_set leaves``, so ``items 146``: under the mesh arm ``node draw all`` selects the same 146
+#: leaves, which is a format fact of docs/FORMAT.md and not a truncation), 1280x720 at the fitted
+#: ``fill 0.80``, ``material autoload`` reporting ``2 of 2 row(s) bound``, ``taa.jitter 0`` so the
+#: state's picture is its own -- the tool's temporal table settles that frame at frame 1 with tail
+#: mean 0.0, and the same state in two separate processes lands on one sha256.  There the row moves
+#: 11.0432 per cent of texels from 64 to 32 voxels and 10.7106 per cent from 64 to 128, and
+#: ``dfao.enable`` 11.1344 per cent (against ``gtao.enable`` 5.1491 and ``contact.enable`` 8.5189).
+#: The figures this block used to carry -- 4.6719 per cent for the ladder and 4.5685 for the switch,
+#: quoted "at ``items 296``" -- were read before ``_ensure_field`` stopped inflating the volume with
+#: ``dfao.range``, on a draw set the mesh arm cannot name, and the commit-message 32/64/128 diffs
+#: before them were read off an accumulating frame, where re-setting a key to its own default moved
+#: 4.6-5.1 per cent, so neither set evidences anything now.  A panel printing "no pixel yet" about a
+#: row that moves nearly twelve per cent of the frame misrepresents the picture worse than one
+#: printing nothing.
 #:
 #: ``ARP_GATES`` still cannot carry such a row: a gate entry means no pass reads the key at all, and a
 #: gate meaning "this may lose a min" would stop meaning that.  ``TestQuietRowsSayWhy`` pins the lane's

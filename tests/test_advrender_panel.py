@@ -975,8 +975,9 @@ class TestQuietRowsSayWhy(_PanelCase):
     painting an identical frame at 32, 64 and 128 voxels, and that claim is retracted: the cause was
     the DFAO anchor tap in ``arp_ao.wgsl``, weighted ``reach * (k2 + n2) / max(k2 + t*t)``, which at the
     march's first tap (`t == near`) had numerator and denominator equal and cancelled the voxel out
-    exactly.  ``750e4cd`` credited ``max(voxel, near)**2`` instead, and on the clean preamble the row
-    now moves 4.6719 per cent of texels.  Saying "no pixel yet" about a row that moves nearly five per
+    exactly.  ``750e4cd`` credited ``max(voxel, near)**2`` instead, and after ``_ensure_field`` stopped
+    inflating the volume with ``dfao.range`` the row moves 11.0432 per cent of texels from 64 to 32
+    voxels at the acceptance framing.  Saying "no pixel yet" about a row that moves nearly twelve per
     cent of the frame is a worse panel than one that says nothing, so the entry went.
 
     What these cases cover is therefore the *machinery*, driven off :data:`STAND_IN_SWALLOW` patched
@@ -1008,12 +1009,16 @@ class TestQuietRowsSayWhy(_PanelCase):
         self.assertQuietQt()
 
     def test_the_shipped_table_is_empty_because_its_only_entry_measured_live(self):
-        """Nothing may print "no pixel yet" at these defaults: ``dfao.resolution`` moves 4.6719 per cent.
+        """Nothing may print "no pixel yet" at these defaults: ``dfao.resolution`` moves 11.0432 per cent.
 
         The retired entry blamed ``min(gtao, dfao)``, but the row was dead because the DFAO anchor tap
-        cancelled the voxel out, and ``750e4cd`` fixed that.  Measured on tier D with accumulation taken
-        down -- two renders of one state differing by 0 texels and byte-identical -- the three choices
-        move 4.6719 per cent of texels at ``items 296``, so the honest shipped answer is silence.
+        cancelled the voxel out, and ``750e4cd`` fixed that.  Measured on tier D at the acceptance
+        framing -- 1280x720 at ``fill 0.80``, the 146-leaf mesh arm at ``items 146``, ``taa.jitter 0``
+        so the state settles at frame 1 and lands on one sha256 in two separate processes -- the two
+        off-default choices move 11.0432 per cent of texels (32 voxels) and 10.7106 per cent (128)
+        against the shipped one, so the honest shipped answer is silence.  The 4.6719 per cent at
+        ``items 296`` this case used to quote was read before the volume stopped inflating with
+        ``dfao.range``, on a draw set the mesh arm cannot name.
         """
         self.assertEqual((), advanced_render.SWALLOWED_ROWS,
                          "every entry here is a claim about a frame; add one only with a measurement")
@@ -1310,13 +1315,15 @@ class TestQuietLaneClaimsMatchTheirSources(unittest.TestCase):
 
         Pins the shipped answer at the shipped defaults, so nobody re-adds the entry on the strength of
         the old commit messages: the 32/64/128 pixel-diff figures those quote were read off an
-        accumulating frame, where re-setting a key to its own default moved 4.6-5.1 per cent of texels.
+        accumulating frame, where re-setting a key to its own default moved 4.6-5.1 per cent of texels,
+        and before the volume stopped inflating with ``dfao.range`` -- neither is a reading of this
+        build, which now gives 11.0432 per cent for 32 voxels against the shipped 64.
         """
         live = dict(params.defaults())
         live.update(params.normalize({"enable": True, "gtao.enable": True}))
         self.assertEqual(("", "", ""),
                          quiet_mark("dfao.resolution", live, lanes=params.lane_map()),
-                         "dfao.resolution moves 4.6719 per cent of texels on the clean preamble")
+                         "dfao.resolution moves 11.0432 per cent of texels at the acceptance framing")
         self.assertEqual((), SWALLOWED_ROWS)
 
     def test_every_entry_names_a_known_pair_and_reads_as_one_line(self):

@@ -8730,8 +8730,8 @@ weights occlusion as well as sizing it"，而 10.107 末尾那组读数是：出
 `(k2+n2)/(k2+t*t)` 塌向 `n2/(t*t)`，体素项被自己约掉。**那句是错的**，不用等修好权重再
 说：实测 k²/n² 在 res 32 / 64 / 128 分别是 1.318 / 0.329 / 0.082，最粗那一档的 `k2` 比
 `n2` 还大，谈不上小一到两个数量级。真正的原因在锚点那一步。`cs_dfao_sample` 把 `near`
-直接传成 `lift`（`arp_ao.wgsl:783` `step_floor = max(range_w * 0.1, 1.0e-4)`、`:786`
-`lift = step_floor * 1.5`、`:796` `var t = lift`、`:844` `hit = open_fill *
+直接传成 `lift`（`arp_ao.wgsl:925` `step_floor = max(range_w * 0.1, 1.0e-4)`、`:930`
+`lift = step_floor * 1.5`、`:940` `var t = lift`、`:1004` `hit = open_fill *
 arp_ao_tap_weight(t, voxel, range_w, lift)`），所以第一次就被挡住的那一步满足
 `t == near`，比值 `(k2+n2)/(k2+t*t)` 恒等于 **1.0**，与 `k` 一点关系都没有。量到的
 `w(lift)` 在 32/64/128 三档都是 0.8500，正好是 `1 - lift/range_w` 这个纯锚点值，说明被
@@ -8757,33 +8757,34 @@ arp_ao_tap_weight(t, voxel, range_w, lift)`），所以第一次就被挡住的�
 
 **签署不覆盖什么。** 只覆盖上面那三条 description 的文字。不覆盖 label（`Distance Field
 Resolution` 这类是另一批冻结串）、不覆盖键名、不覆盖参数表的条数与 lane（仍是 49 个键，
-`("dfao.resolution", 11)` 在 `params.py:499`，见 10.107），也不覆盖 `docs/` 与 `README.md`
-里的中文陈述：`README.md:891` 那段讲的正是 10.107 要改掉的旧模型，而文档正文按 10.90 末段本
+`("dfao.resolution", 11)` 在 `params.py:522`，见 10.107），也不覆盖 `docs/` 与 `README.md`
+里的中文陈述：`README.md:953` 那段讲的正是 10.107 要改掉的旧模型，而文档正文按 10.90 末段本
 来就不在冻结之内，落地那一轮直接改它，不占署名。
 
 ## 10.107 `dfao.resolution` 从今以后也买遮挡的答案，不只是买重建的开销
 
 **裁定。** 负责人决定：距离场体素的边长要进到命中的权重里去。旧模型里这个键只定被采样的那只
 盒子有多大——体素更细，场把"在哪儿"说得更准，但**打中一个盒子之后打几分**与它无关：场存的是
-全表的最小值且已经饱和（`arp_ao.wgsl:749` 那句 "the field is saturated -- it stores 'inside
-something'"），于是盒内的一个空点与盒壁读回同一个值，而权重全部出自 `arp_ao.wgsl:775` 的
-`hit = open_fill * clamp(1.0 - t / range_w, 0.0, 1.0)`——那个 `t` 是射线走了多远，
+全表的最小值且已经饱和（`arp_ao.wgsl:976` 那句 "the field is saturated -- it stores 'inside
+something'"），于是盒内的一个空点与盒壁读回同一个值，而权重全部出自 10.107 落地前的 `arp_ao.wgsl:775` 的
+`hit = open_fill * clamp(1.0 - t / range_w, 0.0, 1.0)`（这一行现在是 `:1004` 的
+`arp_ao_tap_weight` 调用）——那个 `t` 是射线走了多远，
 不是这一次采样落点在盒子里有多深。新模型按采到的距离给这一次采样加权，`dfao.resolution`
 因此第一次同时是个画质旋钮。实现与读数由落地那一轮补进本节；本节钉的是范围与不变量。
 
 **参数表不加键。** 49 条键、9 个分组这个形状不动（`params.py:ARP_PARAM_NAMES`、`ARP_PARAMS`、
-`ARP_GROUPS`，实测 49/49/9），`dfao.resolution` 仍在 lane 11（`params.py:499`），
+`ARP_GROUPS`，实测 49/49/9），`dfao.resolution` 仍在 lane 11（`params.py:522`），
 `arp_abi.wgsl` 的 `ArpParams.dfao_resolution` 字段、`ABI_VERSION` 与那 56 lane 的帧 uniform
 布局都不动。这一条要写死，因为 10.101 已经把"多一个键得先有一次跨资产扫描来给它定价"立成了
 规矩（10.101 债务表第 2 条）；本节买的是**同一个键多一条读法**，不是第二个键。
 
-**"惰性"那套说法要跟着重出。** `params.py:763` 把 `dfao.resolution` 门在 `dfao.enable` 与总
+**"惰性"那套说法要跟着重出。** `params.py:786` 把 `dfao.resolution` 门在 `dfao.enable` 与总
 开关之下，这一条不变；变的是"它动了画面没有"。此前有两处文字替旧模型说话：
-`advrender/ao.py:100` 的成本注释仍然成立，因为它量的是重建的开销；`README.md:891` 那一段——
+`advrender/ao.py:100` 的成本注释仍然成立，因为它量的是重建的开销；`README.md:956` 那一段——
 "32/64/128 逐字节相同（0 个纹素），它买到的是重建的开销而不是画面的差别"——**这句话在出货
 默认下仍然成立，本节把它从"从本节起不成立"收回**：落地那一轮量过，`gtao.enable` 开着时三档
-逐字节相同，关掉之后 32 与 64 之间动 3 个纹素、64 与 128 之间动 0 个。`README.md:891` 那一段
-因此不改。`arp_ao.wgsl:670` 那句 "The field still decides where the walks happen and
+逐字节相同，关掉之后 32 与 64 之间动 3 个纹素、64 与 128 之间动 0 个。`README.md:956` 那一段
+因此不改。`arp_ao.wgsl:777` 那句 "The field still decides where the walks happen and
 how far each one reaches, so dfao.resolution and dfao.steps stay load-bearing" 讲的是行军往哪
 走、走多远，与命中的权重是两件事，本节不动它。
 
