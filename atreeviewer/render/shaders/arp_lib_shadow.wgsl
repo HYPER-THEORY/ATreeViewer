@@ -164,7 +164,8 @@ const ARP_SHADOW_FLOOR: f32 = 0.06;
 // The map size shadow.radius is quoted against. The radius is a TEXEL count, and the world
 // coverage of a texel moves with shadow.resolution, with shadow.extent and with how far the
 // fit had to reach, so one number is a different physical penumbra in every one of those
-// states. Measured on the reference bake at the shipped default -- low sun, so the fit widened
+// states. Measured on the reference bake at what was then the shipped default -- low sun, so
+// the fit widened
 // to a half of 6.23 and one texel is 0.0061 world units -- `shadow.radius` parked on 1.6 gave
 // a mid-ramp ground area of 8.57% of the visible ground at 2048, 11.24% at 512 and 7.41% at
 // 4096, while radius 0 gave 8.34% and radius 8 gave 11.35%. In other words the row that is
@@ -174,9 +175,11 @@ const ARP_SHADOW_FLOOR: f32 = 0.06;
 // Scaling the kernel by res / ARP_SHADOW_RADIUS_REF makes the parameter mean "texels on a map
 // of this many edges", which is a fixed world width for a fixed light volume: sharpening the
 // map then buys silhouette detail without softening the edge, and coarsening it stops buying a
-// penumbra nobody asked for. 2048 is the shipped default resolution, so the reference state is
-// the one every existing picture of this lane was taken at and the shipped default value keeps
-// the look it has today. The tap pattern, the tap count and the seeds are untouched: only the
+// penumbra nobody asked for. 2048 is the shipped default resolution, so in the shipped state the
+// published number IS the texel count the disk walks, and the reference state is the one every
+// picture of this lane was taken at. The default VALUE has since moved off 1.6 (see
+// DEFAULT_SHADOW_RADIUS in advrender/shadow.py for the measured ladder), which changes the
+// picture and not this law. The tap pattern, the tap count and the seeds are untouched: only the
 // disk's radius moves.
 //
 // The second factor is the receiver's own slope, and it is the same law one dimension up: a

@@ -89,6 +89,35 @@ ARP_DRAW_PARAMS_SIZE = 128
 #: normalised state yet still gets the shipped map size.
 DEFAULT_SHADOW_RESOLUTION = 2048
 
+#: ``params.py`` gives ``shadow.radius`` this default; restated here for the same reason
+#: :data:`DEFAULT_SHADOW_RESOLUTION` exists, so a caller with no normalised state yet gets the
+#: shipped penumbra and not the one before it.
+#:
+#: It used to be 1.6, and 1.6 was too small to be a default. Measured on the reference bake at
+#: the acceptance framing (1280x720, mesh arm, 146 leaves, ``ground.enable=true``,
+#: ``taa.enable=false``, ``shadow.resolution`` 2048, so :data:`SHADOW_RADIUS_REF` makes the
+#: kernel exactly the published number), the ground shadow's 25..75 per cent ramp was
+#:
+#:   radius  0.0   1.6    2.4    3.0    4.0    8.0
+#:   width   1.86  2.63   2.98   3.11   3.26   3.60  screen pixels
+#:   band   12.45 15.04  15.95  16.24  16.87  18.26  per cent of the ground box
+#:   edge   4.043 3.356  3.255  3.215  3.168  3.110  (whole-frame edge energy)
+#:
+#: strictly monotone in every one of the three columns, and visible in the same order: at 0 the
+#: shadow is a binary cut-out whose small far clusters stair-step at the map's own resolution;
+#: at 1.6 the stair-stepping is only mostly gone and the boundary is still a line rather than a
+#: rim; at 3.0 every cluster has a soft rim and the branch-shaped streaks inside the mass are
+#: still readable; at 4.0 the small clusters start merging into one wash; at 8.0 -- the published
+#: ceiling -- the internal structure is gone and the shadow reads as a blur with a tree on top.
+#:
+#: 3.0 is picked from that ladder, not fitted to one picture: it is the smallest published step
+#: at which no part of the ground shadow still reads as a hard cut-out, it leaves three whole
+#: steps of headroom below it and fifty above it on the 0.0..8.0 slider, and 1.6 was already
+#: inside the regime the row's own description warns about ("Zero makes a hard edged mask, which
+#: shows the map resolution as stair-stepping") -- a default that sits near the stop whose defect
+#: the stop is named for is not a default, it is the hard mask with a nudge applied.
+DEFAULT_SHADOW_RADIUS = 3.0
+
 #: The allocation range a map edge is honoured at. ``params.py`` only ever offers the four
 #: choices ``(512, 1024, 2048, 4096)``, so the bounds exist for the caller that names a size
 #: directly -- an allocation case, a validation entry, a state table from another build. The
@@ -515,8 +544,9 @@ SHADOW_BLUR_TEXEL_FLOOR = 0.5
 #: ``ARP_SHADOW_RADIUS_REF`` in ``arp_lib_shadow.wgsl``. A texel is not a fixed distance: one
 #: map texel is ``(2 * half) / resolution`` world units, and ``half`` moves with
 #: ``shadow.extent``, with the caster bounds and with how far :func:`shadow_fit` had to reach to
-#: cover where the shadow lands. Measured on the reference bake at the shipped default
-#: ``shadow.radius`` of 1.6, with a low sun that widened the volume to a half of 6.23: the
+#: cover where the shadow lands. Measured on the reference bake at what was then the shipped
+#: ``shadow.radius`` of 1.6 -- the default is :data:`DEFAULT_SHADOW_RADIUS` now, and that
+#: measurement is part of why -- with a low sun that widened the volume to a half of 6.23: the
 #: mid-ramp share of the visible ground was 8.57% at 2048, 11.24% at 512 and 7.41% at 4096, so
 #: the resolution row was setting the softness and the softness row was worth about three screen
 #: pixels. Scaling a texel radius by ``resolution / SHADOW_RADIUS_REF`` makes the published
@@ -1268,7 +1298,7 @@ class ShadowStage:
         self._res_wanted = DEFAULT_SHADOW_RESOLUTION
         self._filter = ARP_SHADOW_PCF
         self._taps = 16
-        self._radius = 1.6
+        self._radius = DEFAULT_SHADOW_RADIUS
         self._spread = 1.0
         self._blur_radius = 2.0
         self._min_variance = 0.002
@@ -1478,7 +1508,7 @@ class ShadowStage:
         filt = mode_code(mode if mode is not None else _param_value(values, "shadow.mode", "pcf"))
         self._filter = filt
         self._taps = clamp_taps(taps if taps is not None else _param_value(values, "shadow.samples", 16))
-        self._radius = float(_param_value(values, "shadow.radius", 1.6))
+        self._radius = float(_param_value(values, "shadow.radius", DEFAULT_SHADOW_RADIUS))
         self._spread = float(_param_value(values, "shadow.blocker", 1.0))
         # ``shadow.vsm_blur`` is NOT rescaled the way :data:`SHADOW_RADIUS_REF` rescales
         # ``shadow.radius``, and that is a measured boundary rather than an omission. The blur is

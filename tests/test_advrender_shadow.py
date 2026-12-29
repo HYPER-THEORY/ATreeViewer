@@ -4106,6 +4106,101 @@ class ShadowTexelRowsFollowTheMapTest(unittest.TestCase):
         self.assertAlmostEqual(stage2.radius_texels(), 1.6, places=6)
 
 
+class ShadowRadiusDefaultTest(unittest.TestCase):
+    """``shadow.radius`` ships at 3.0 map texels, and the row that says so is one number.
+
+    The law is :data:`shadow_mod.SHADOW_RADIUS_REF`'s business -- a published texel count scaled
+    to the map it is read against -- and it is unchanged here. What changed is the VALUE, because
+    1.6 was measured to be a hard mask with a nudge applied rather than a penumbra. The ladder
+    below is the one the change was picked from, taken on the reference bake at the acceptance
+    framing (1280x720, mesh arm, 146 leaves, ``ground.enable=true``, ``taa.enable=false``,
+    ``shadow.resolution`` 2048) and written up in ``docs/CONTRACT.md`` 10.111: the ground
+    shadow's 25..75 per cent ramp measured 1.86 / 2.63 / 2.98 / 3.11 / 3.26 / 3.60 screen pixels
+    at radius 0 / 1.6 / 2.4 / 3.0 / 4.0 / 8.0, over a band that grew 12.45 / 15.04 / 15.95 /
+    16.24 / 16.87 / 18.26 per cent of the ground box, and the pictures in
+    ``cache/shots/rad/sheet_mid.png`` show 1.6 still stair-stepping its far clusters while 8.0
+    has dissolved the branch structure inside the mass. 3.0 is the knee: 1.6 to 3.0 buys 0.48 of
+    a pixel of ramp, and so does the whole of 3.0 to 8.0.
+
+    This class pins the three things that have to move together and would silently drift apart:
+    the ``params.py`` default, the stage's own fallback for a caller with no normalised state,
+    and the README row :class:`tests.test_static_rules` compares against the first of them.
+    """
+
+    def _stage(self, **over):
+        stage = shadow_mod.ShadowStage(_NoResourceDevice(), adapter=None)
+        self.addCleanup(stage.dispose)
+        stage.set_settings(dict(STATE_BASE, **over))
+        return stage
+
+    def test_the_published_default_is_the_stages_own_fallback(self):
+        """One number, or a frame with no state table draws a different penumbra than one with."""
+        from atreeviewer.render.advrender import params as params_mod
+        from atreeviewer.render.advrender import shadow as shadow_mod
+
+        published = float(params_mod.spec("shadow.radius").default)
+        self.assertEqual(published, shadow_mod.DEFAULT_SHADOW_RADIUS)
+        self.assertEqual(published, 3.0)
+        stage = self._stage()
+        stage.set_settings({})
+        self.assertAlmostEqual(stage.radius_texels(), 3.0, places=6)
+        # And the fallback is not merely equal, it is the value the row resolves to when the
+        # state carries the key: an absent key and a present default must not disagree.
+        stage2 = self._stage()
+        stage2.set_settings({"shadow.radius": 3.0})
+        self.assertAlmostEqual(stage2.radius_texels(), stage.radius_texels(), places=9)
+
+    def test_the_default_sits_inside_its_domain_with_room_both_ways(self):
+        """A default on a stop is a dead row; 3.0 has the whole hard end below it to walk."""
+        from atreeviewer.render.advrender import params as params_mod
+
+        spec = params_mod.spec("shadow.radius")
+        self.assertGreater(float(spec.default), float(spec.minimum))
+        self.assertLess(float(spec.default), float(spec.maximum))
+        # Two published steps of headroom below and fifty above, so the row is a control and not
+        # a corner. The step is 0.1, so 3.0 is a legal stop on the slider the panel draws.
+        self.assertEqual(spec.step, 0.1)
+        self.assertAlmostEqual((float(spec.default) - float(spec.minimum)) / spec.step, 30.0)
+        self.assertAlmostEqual((float(spec.maximum) - float(spec.default)) / spec.step, 50.0)
+
+    def test_the_ladder_is_monotone_in_map_texels_at_every_published_size(self):
+        """Every step up buys a wider kernel, at 512, 1024, 2048 and 4096, without exception.
+
+        Monotone in the KNOWN unit and monotone in the picture are different claims; the picture
+        half is the ``penumbra.json`` table above and the crops beside it. This is the half that
+        can be checked without an adapter: the stage must never hand the shader a disk that got
+        smaller because something else moved.
+        """
+        ladder = (0.0, 1.6, 2.4, 3.0, 4.0, 8.0)
+        for edge in (512, 1024, 2048, 4096):
+            stage = self._stage()
+            stage.set_settings({"shadow.radius": 3.0, "shadow.resolution": edge})
+            seen = [stage.radius_texels(value) for value in ladder]
+            self.assertEqual(seen, sorted(seen), "radius ladder not monotone at %d" % edge)
+            self.assertEqual(len(set(seen)), len(seen), "ladder has a dead step at %d" % edge)
+            # The published default is the texel count on the reference map and scales onto any
+            # other, which is the SHADOW_RADIUS_REF law and not a second opinion on it.
+            want = 3.0 * edge / float(shadow_mod.SHADOW_RADIUS_REF)
+            self.assertAlmostEqual(stage.radius_texels(), want, places=6)
+
+    def test_a_bigger_kernel_costs_the_picture_the_same_at_every_map_size(self):
+        """The world width a radius buys must not depend on the map, or the row is two rows.
+
+        ``texel_world`` halves when the map doubles, and the kernel doubles in texels to match,
+        so the product is fixed. This is the arithmetic behind the resolution-invariance reading
+        the coordinator photographed; the assertion here is that the two factors really do cancel.
+        """
+        widths = []
+        for edge in (512, 1024, 2048, 4096):
+            volume = shadow_mod.resolve_volume(
+                {"shadow.radius": 3.0, "shadow.resolution": edge, "shadow.extent": 1.2},
+                light_dir=(0.466, 0.744, 0.478), center=(0.0, 0.0, 0.0), scene_radius=2.0)
+            stage = self._stage()
+            stage.set_settings({"shadow.radius": 3.0, "shadow.resolution": edge})
+            widths.append(stage.radius_texels() * volume.texel_world)
+        self.assertAlmostEqual(max(widths) - min(widths), 0.0, places=9)
+
+
 class ShadowBlurSwitchTest(_DeviceCase):
     """``arp shadow.vsm_blur`` in one live session, measured on the frames it drew.
 
