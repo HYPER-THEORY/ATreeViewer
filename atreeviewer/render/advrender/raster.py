@@ -92,6 +92,14 @@ __all__ = [
     "SCRATCH_BYTES",
     "SCRATCH_STRIDE",
     "INSTANCE_BYTES",
+    "CULL_BLOCK",
+    "CELL_INDICES",
+    "CELL_TRIANGLES",
+    "CELL_CORNERS",
+    "CELL_RECORD_BYTES",
+    "CELL_ARGS_BYTES",
+    "CELL_ROW_BYTES",
+    "CELL_CAPACITY_BYTES",
 ]
 
 #: SPEC 5.1. rgba32uint carries vec4u(draw id, primitive id, node id, coverage) and is
@@ -167,6 +175,34 @@ INDEXED_VERTEX_STATE = {
 #: The id ``arp_ground.wgsl`` writes, and the sentinel the shading pass uses for the
 #: ground's extra call. Same number, and ``params.GROUND_PLANE_ID`` is its owner.
 ARP_GROUND_ID = GROUND_PLANE_ID
+
+# ---------------------------------------------------------------- the sub texel cell cull
+#
+#: The block width ``arp_vis_cull.wgsl``'s ``ARP_CULL_BLOCK`` dispatches and scans with. One
+#: workgroup walks 64 boxes of one row, so a row whose box count is not a multiple of it
+#: wastes the tail of one block and nothing else.
+CULL_BLOCK = 64
+#: What one voxel box costs the merged streams: ``voxel.INDICES_PER_VOXEL`` index slots, twelve
+#: primitives, eight corner records. The cull offers a row only when its range divides by the
+#: first, which is what makes ``cell`` a box number rather than a fraction of one.
+CELL_INDICES = 36
+CELL_TRIANGLES = 12
+CELL_CORNERS = 8
+#: Bytes of the buffer the cull writes: one ``vec2<u32>(row, cell)`` per surviving box, and the
+#: four ``u32`` lanes of the ``draw_indirect`` arguments the same dispatch counts up.
+CELL_RECORD_BYTES = 8
+CELL_ARGS_BYTES = 16
+#: Bytes of one ``ArpCellRow`` (row, cells, first_cell, spare) in the table the dispatch reads.
+CELL_ROW_BYTES = 16
+#: The largest box list this will stage for one draw set. The list is sized for every box
+#: surviving, which is the honest worst case, so a pile large enough to want more than this
+#: keeps the grouped indexed raster: 18.7 MB is what the reference asset's 2.34 million boxes
+#: cost, and a form that had to fail rather than over-run an instance list would be trading a
+#: millisecond for a hole in the tree.
+CELL_CAPACITY_BYTES = 96 << 20
+#: ``limits.maxComputeWorkgroupsPerDimension``, which bounds both halves of the dispatch grid:
+#: one workgroup per row of the table and one per ``CULL_BLOCK`` boxes of a row.
+CELL_WORKGROUP_LIMIT = 65535
 
 
 class ArpRasterError(RuntimeError):
@@ -248,6 +284,24 @@ def _scratch_rows(words: Sequence[Tuple[Any, Any, Any, Any]]) -> bytes:
 def _plane_words(values: Sequence[float]) -> bytes:
     """The ground plane's four f32 lanes as the 16 bytes g0 binding 5 holds."""
     return struct.pack("<4f", *[float(value) for value in values])
+
+
+def _cell_row_payload(entries: Sequence[Tuple[Any, Any, Any, Any]]) -> bytes:
+    """One ``CELL_ROW_BYTES`` record per offered row: row, boxes, first box, spare.
+
+    The tight four u32 packing ``arp_vis_cull.wgsl``'s ``ArpCellRow`` reads, and the same order
+    the shader's field list states. ``row`` is a row of ``arp_draws`` -- the number a texel
+    stores and the shading pass resolves -- and never a group, an instance or a placement index,
+    which is the property that keeps the ids of the other two forms identical to this one's.
+    """
+    rows = list(entries)
+    out = bytearray(CELL_ROW_BYTES * len(rows))
+    for index, row in enumerate(rows):
+        base = index * CELL_ROW_BYTES
+        out[base:base + CELL_ROW_BYTES] = struct.pack(
+            "<4I", *[int(word) & 0xFFFFFFFF for word in row]
+        )
+    return bytes(out)
 
 
 def _loader() -> Any:
@@ -435,6 +489,16 @@ class _RasterStage:
             self._indexed_module = None
             self._indexed_pipeline_layout = None
             self._indexed_layout0 = None
+        if hasattr(self, "_cell_pipelines"):
+            self._cell_pipelines.clear()
+            self._cell_module = None
+            self._cull_module = None
+            self._cell_pipeline = None
+            self._cell_pipeline_layout = None
+            self._cell_layout0 = None
+            self._cull_pipeline = None
+            self._cull_pipeline_layout = None
+            self._cull_layout = None
         self._dead = True
 
     def _drop_set(self) -> None:
@@ -615,6 +679,16 @@ class ArpVisibilityStage(_RasterStage):
     #: the visibility tests pin equal.
     INDEXED_SHADER = "arp_mesh_indexed"
     INDEXED_INCLUDES: Tuple[str, ...] = ()
+    #: The sub texel cell form, in its two halves: ``CULL_SHADER`` is the compute entry point
+    #: that decides which boxes of a voxel row can reach a sample, ``CELL_SHADER`` is the raster
+    #: that draws the survivors out of the list that dispatch wrote. Two modules and not one for
+    #: the same reason ``INDEXED_SHADER`` is a module of its own -- SPEC 14 treats a file that
+    #: declares bindings as an entry file, and a compute entry point sharing the raster's module
+    #: would drag its group 0 and group 3 into the compute pipeline layout.
+    CULL_SHADER = "arp_vis_cull"
+    CULL_INCLUDES: Tuple[str, ...] = ()
+    CELL_SHADER = "arp_vis_cells"
+    CELL_INCLUDES: Tuple[str, ...] = ()
 
     def __init__(self, device: Any, adapter: Any = None) -> None:
         _RasterStage.__init__(self, device, adapter)
@@ -647,6 +721,31 @@ class ArpVisibilityStage(_RasterStage):
         self._lane_base = 0
         self._instance_payload: Optional[bytes] = None
         self._lane_payload: Optional[bytes] = None
+        # The sub texel cell form: the cull dispatch, the one indirect draw it feeds, and the
+        # per draw set bookkeeping that ties them to this table. ``_cell_entries`` is the
+        # ``ArpCellRow`` list (row, boxes, first box, spare) for the rows the cull can walk,
+        # ``_cell_row_set`` is its row numbers -- which the other two rasters must NOT draw --
+        # and ``_cell_grid`` is the ``(rows, blocks)`` dispatch. ``_cells_off`` latches the
+        # whole form out, the way ``_primitive_index = False`` latches the indexed one out, when
+        # a build is refused; a device that has never been asked is the ``_cell_pipelines``
+        # being empty with that flag still false.
+        self._cull_module: Any = None
+        self._cell_module: Any = None
+        self._cull_layout: Any = None
+        self._cull_pipeline_layout: Any = None
+        self._cull_pipeline: Any = None
+        self._cell_layout0: Any = None
+        self._cell_pipeline_layout: Any = None
+        self._cell_pipeline: Any = None
+        self._cell_pipelines: Dict[Any, Any] = {}
+        self._cells_off = False
+        self._cell_stream_buffer: Any = None
+        self._cell_rows_buffer: Any = None
+        self._cell_group0: Any = None
+        self._cull_group: Any = None
+        self._cell_entries: Tuple[Any, ...] = ()
+        self._cell_row_set: Any = frozenset()
+        self._cell_grid: Tuple[int, int] = (0, 0)
 
     # ------------------------------------------------------------------ interface
     def ensure(self, ctx: Any) -> None:
@@ -692,6 +791,17 @@ class ArpVisibilityStage(_RasterStage):
         self._lane_base = 0
         self._instance_payload = None
         self._lane_payload = None
+        # The cell form's two bind groups and its two buffers name this set's merged streams and
+        # this set's box list, so they go in the set bucket with ``_g0``. The row table goes
+        # because it is derived from the record list: a memo of the old table would size the new
+        # buffers and hand the dispatch a row number that now names a different geometry.
+        self._cell_stream_buffer = None
+        self._cell_rows_buffer = None
+        self._cell_group0 = None
+        self._cull_group = None
+        self._cell_entries = ()
+        self._cell_row_set = frozenset()
+        self._cell_grid = (0, 0)
 
     def _wants_primitive_index(self) -> bool:
         """Whether this device may read ``@builtin(primitive_index)`` at all.
@@ -908,6 +1018,302 @@ class ArpVisibilityStage(_RasterStage):
             return False
         return int(rect[2]) <= 0 or int(rect[3]) <= 0
 
+    # ------------------------------------------------------- the sub texel cell form
+    @staticmethod
+    def _cells_enabled(ctx: Any) -> bool:
+        """Whether the box cull is asked for, which is ``vis.cells`` and nothing else.
+
+        A host side switch rather than a parameter lane, and that is the point: a pass that had
+        to read the flag out of the block to decide whether to run is a pass that had to be
+        built to run it, so the off frame would still pay for the dispatch. ``params.ARP_GATES``
+        ties the key to ``enable``, and the answer travels in the set identity so that flipping
+        it rebuilds the buffers it sizes instead of leaving a stale row table bound.
+        """
+        return bool(_RasterStage._state(ctx).get("vis.cells", True))
+
+    @classmethod
+    def _cell_range(cls, record: Any) -> Tuple[int, int]:
+        """``(boxes, first_box)`` for a row whose range is a run of whole boxes.
+
+        ``(0, 0)`` means the row keeps whichever raster already draws it, and three things have
+        to hold before a row is offered, because both new files index with the numbers this
+        returns:
+
+        * ``ARP_FLAG_VOXEL``. A mesh payload shares its corner records between triangles however
+          its builder chose to, so ``cell * 8`` names nothing for it and the cull would be
+          guessing at geometry it cannot see. Mesh rows therefore keep the grouped indexed draw
+          either way, which is what makes ``vis.cells`` a no-op on the mesh arm instead of a
+          risk on it. The flag is the same read ``_variant`` makes, so an offered row is a row
+          whose pipeline this class would already have picked for it -- ``back`` culling included.
+        * ``index_count % 36 == 0``, so the range ends on a box. A trailing partial box would be
+          walked by a thread whose remaining index slots belong to the next box's records.
+        * ``first_index % 36 == 0``, so the range also STARTS on a box. ``cell`` is counted from
+          ``index_base`` in the merged list, and the corner lookup is
+          ``vertex_base + (first_box + cell) * 8`` in the payload; a row that began mid box would
+          read a neighbour's corners and be culled on a lie about where it is.
+
+        ``voxel.voxel_boxes`` numbers a payload's units from 0 with 36 slots apiece and
+        ``sources.py`` copies a whole payload's index list, so both divisibilities hold for
+        every voxel row of a shipped bake. They are checked rather than assumed, and the check
+        costs one modulo per row per draw set build.
+        """
+        count = int(getattr(record, "index_count", 0) or 0)
+        first = int(getattr(record, "first_index", 0) or 0)
+        if count <= 0 or count % CELL_INDICES or first % CELL_INDICES:
+            return (0, 0)
+        if not int(getattr(record, "flags", 0) or 0) & ARP_FLAG_VOXEL:
+            return (0, 0)
+        return (count // CELL_INDICES, first // CELL_INDICES)
+
+    def _cell_offer(self, records: Sequence[Any]) -> Tuple[Any, ...]:
+        """The ``ArpCellRow`` table for one draw set: structural questions only.
+
+        A row is listed with the boxes its own range holds and the box its range starts at,
+        which is all the dispatch needs to walk it; the grid is sized for the longest row, so a
+        short row's tail threads read the count and return, and the waste is under one workgroup
+        per row.
+
+        Nothing here touches the device, which is what lets ``_build_resources`` ask it before it
+        compiles the form: a mesh only table, or a scaffold whose rows are six slots long, gets no
+        compute pipeline and no note, because there was never a box for one to walk.
+        """
+        entries = []
+        for index, record in enumerate(records):
+            boxes, first_box = self._cell_range(record)
+            if boxes:
+                entries.append((index, boxes, first_box, 0))
+        if not entries:
+            return ()
+        boxes = sum(int(entry[1]) for entry in entries)
+        if boxes * CELL_RECORD_BYTES > CELL_CAPACITY_BYTES:
+            self._counters["cell_capacity_refused"] = boxes
+            self._note(
+                "sub texel cell cull skipped for this draw set: %d boxes need %d bytes of "
+                "instance list, over the %d byte ceiling, so the grouped indexed raster keeps "
+                "these rows" % (boxes, boxes * CELL_RECORD_BYTES, CELL_CAPACITY_BYTES))
+            return ()
+        rows = len(entries)
+        blocks = max((int(entry[1]) + CULL_BLOCK - 1) // CULL_BLOCK for entry in entries)
+        if rows > CELL_WORKGROUP_LIMIT or blocks > CELL_WORKGROUP_LIMIT:
+            self._counters["cell_grid_refused"] = rows * blocks
+            self._note(
+                "sub texel cell cull skipped for this draw set: a %d by %d workgroup grid is "
+                "over the %d per dimension compute limit, so the grouped indexed raster keeps "
+                "these rows" % (rows, blocks, CELL_WORKGROUP_LIMIT))
+            return ()
+        self._cell_grid = (rows, blocks)
+        return tuple(entries)
+
+    def _ensure_cells(self) -> None:
+        """Compile the cull dispatch and the cell raster, or quietly stop asking for either.
+
+        One compute pipeline and one render pipeline, where the shipped form needed four and the
+        indexed form three. The per instance variety that forced those variants to be split by
+        cull mode and payload is carried in the instance list here, and an offered row is a
+        voxel row, so ``_cull_mode`` answers ``back`` for all of them and this is one descriptor.
+        A refusal downgrades the stage to the two rasters that were here before, exactly like
+        ``_disable_indexed``: the box cull is a saving and not a requirement.
+        """
+        if self._cell_pipelines or self._cells_off or self._layout_pair is None:
+            return
+        layout3 = self._layout_pair[1]
+        loader = _loader()
+        try:
+            self._cull_module = loader.module_for(
+                self._device, self.CULL_SHADER, self.CULL_INCLUDES)
+            self._cell_module = loader.module_for(
+                self._device, self.CELL_SHADER, self.CELL_INCLUDES)
+        except Exception as exc:
+            self._disable_cells(exc)
+            return
+        try:
+            storage = wgpu.BufferBindingType.read_only_storage
+            cull_layout = self._track(self._device.create_bind_group_layout(
+                label="arp-visibility-cull",
+                entries=[
+                    _buffer_entry(0, _CS, CAMERA_BYTES),
+                    _buffer_entry(1, _CS, None, storage),
+                    _buffer_entry(2, _CS, None, storage),
+                    _buffer_entry(3, _CS, None, storage),
+                    _buffer_entry(4, _CS, None, storage),
+                    # The instance list and its count: written, not read, so this one is not
+                    # a ``read_only_storage`` entry, and the minimum size is the argument
+                    # block alone because a set that offered no box never binds it.
+                    _buffer_entry(5, _CS, CELL_ARGS_BYTES, wgpu.BufferBindingType.storage),
+                ]))
+            self._cull_layout = cull_layout
+            # Group 0 is the shipped renderer's and is read by nothing here, and a pipeline
+            # layout names every group up to the highest one its modules use.
+            self._cull_pipeline_layout = self._track(self._device.create_pipeline_layout(
+                label="arp-visibility-cull-pipeline",
+                bind_group_layouts=[self._empty_layout(), cull_layout]))
+            self._cull_pipeline = self._track(self._device.create_compute_pipeline(
+                label="arp-visibility-cull-dispatch",
+                layout=self._cull_pipeline_layout,
+                module=self._cull_module,
+                entry_point="cs_cell_cull"))
+            layout0 = self._track(self._device.create_bind_group_layout(
+                label="arp-visibility-g0-cells",
+                entries=[
+                    _buffer_entry(0, _VS, CAMERA_BYTES),
+                    _buffer_entry(4, _VS, None, storage),
+                    _buffer_entry(7, _VS, None, storage),
+                ]))
+            self._cell_layout0 = layout0
+            self._cell_pipeline_layout = self._track(self._device.create_pipeline_layout(
+                label="arp-visibility-pipeline-cells",
+                bind_group_layouts=[layout0, self._empty_layout(),
+                                    self._empty_layout(), layout3]))
+            self._cell_pipeline = self._track(self._device.create_render_pipeline(
+                label="arp-visibility-cells",
+                layout=self._cell_pipeline_layout,
+                vertex={
+                    "module": self._cell_module,
+                    "entry_point": "vs_cell_box",
+                    # No vertex buffer, as in the other two forms: the box template is walked by
+                    # ``vertex_index`` and the corner records come out of ``arp_vertices``.
+                    "buffers": [],
+                },
+                fragment={
+                    "module": self._cell_module,
+                    "entry_point": "fs_cell",
+                    "targets": [{"format": VISIBILITY_FORMAT}],
+                },
+                primitive={
+                    "topology": wgpu.PrimitiveTopology.triangle_list,
+                    "front_face": wgpu.FrontFace.ccw,
+                    "cull_mode": wgpu.CullMode.back,
+                },
+                depth_stencil={
+                    "format": DEPTH_FORMAT,
+                    "depth_write_enabled": True,
+                    "depth_compare": wgpu.CompareFunction.less,
+                },
+                # SPEC 5.2: ARP is single sample, always. The cull's sample-centre test is
+                # written for one sample per texel and this line is what makes it true.
+                multisample={"count": 1, "mask": 0xFFFFFFFF,
+                             "alpha_to_coverage_enabled": False}))
+        except Exception as exc:
+            self._disable_cells(exc)
+            return
+        self._cell_pipelines["cells"] = self._cell_pipeline
+        self._counters["cell_pipelines"] = len(self._cell_pipelines)
+
+    def _disable_cells(self, exc: BaseException) -> None:
+        """Give up on the box cull and say so, without failing the stage.
+
+        The latch is for the life of the stage, like ``_disable_indexed``'s answer to
+        ``_wants_primitive_index``: a driver that refused the descriptor once is asked again
+        only by a ``dispose``, not by every frame.
+        """
+        self._cells_off = True
+        self._cell_entries = ()
+        self._cell_row_set = frozenset()
+        self._cell_grid = (0, 0)
+        for name in ("cell_pipelines",):
+            self._counters.pop(name, None)
+        self._note("sub texel cell cull disabled, indexed raster kept: %s" % _one_line(exc))
+
+    def _build_cells(self, buffers: Dict[str, Any], entries: Tuple[Any, ...]) -> None:
+        """The instance list, the row table and the two bind groups that reach them.
+
+        Both buffers are sized for the worst case -- every box surviving -- so no dispatch can
+        write past the list it was handed and a capacity surprise is impossible by construction
+        rather than by a count the host cannot see. The ``INDIRECT`` usage is what lets the same
+        buffer carry the ``draw_indirect`` arguments the dispatch counts up.
+
+        The argument block is written ONCE here and never again: lanes 0, 2 and 3 (a box's 36
+        vertex slots, first vertex 0, first instance 0) belong to the draw set and never change
+        under a set the bind group was built for, and lane 1 -- the instance count -- is reset on
+        the GPU by ``_encode_cull``. A per frame CPU write of that 16 byte block would race the
+        still in flight frame that is incrementing the same lane, and a lost reset does not fail,
+        it draws stale boxes forever.
+        """
+        if not entries:
+            return
+        boxes = sum(int(entry[1]) for entry in entries)
+        usages = int(wgpu.BufferUsage.STORAGE) | int(wgpu.BufferUsage.INDIRECT)
+        stream = self._block_buffer("_cell_stream_buffer", "arp-visibility-cell-stream",
+                                    CELL_ARGS_BYTES + CELL_RECORD_BYTES * boxes, usages)
+        rows = self._block_buffer("_cell_rows_buffer", "arp-visibility-cell-rows",
+                                  CELL_ROW_BYTES * len(entries),
+                                  int(wgpu.BufferUsage.STORAGE))
+        self._write(rows, _cell_row_payload(entries))
+        self._write(stream, struct.pack("<4I", CELL_INDICES, 0, 0, 0))
+        self._cell_group0 = self._track_set(self._device.create_bind_group(
+            label="arp-visibility-g0-cells-group",
+            layout=self._cell_layout0,
+            entries=[
+                {"binding": 0, "resource": self._camera_buffer},
+                {"binding": 4, "resource": buffers["table_buffer"]},
+                {"binding": 7, "resource": stream},
+            ],
+        ))
+        self._cull_group = self._track_set(self._device.create_bind_group(
+            label="arp-visibility-cull-group",
+            layout=self._cull_layout,
+            entries=[
+                {"binding": 0, "resource": self._camera_buffer},
+                {"binding": 1, "resource": rows},
+                {"binding": 2, "resource": buffers["table_buffer"]},
+                {"binding": 3, "resource": buffers["params_buffer"]},
+                {"binding": 4, "resource": buffers["vertex_buffer"]},
+                {"binding": 5, "resource": stream},
+            ],
+        ))
+        self._cell_entries = entries
+        self._cell_row_set = frozenset(int(entry[0]) for entry in entries)
+        self._counters["cell_rows"] = len(entries)
+        self._counters["cell_boxes"] = boxes
+        self._counters["cell_blocks"] = self._cell_grid[0] * self._cell_grid[1]
+        self._counters["cell_stream_bytes"] = stream.size
+        self._counters["cell_rows_bytes"] = rows.size
+
+    def _encode_cull(self, encoder: Any) -> bool:
+        """Dispatch the box cull ahead of the visibility pass; ``False`` when there is none.
+
+        The pass is ordered before the render pass by where it is encoded, which is all the
+        synchronisation the list needs: wgpu puts the write of ``arp_vis_cull`` before the read
+        of ``arp_vis_cells`` without help from here, and the same ordering is what makes the
+        lane 1 clear safe to issue on the GPU instead of from the host.
+        """
+        if not self._cell_entries or self._cell_stream_buffer is None:
+            return False
+        started = time.perf_counter()
+        try:
+            # Bytes [4, 8) of the argument block: lane 1, the instance count, and only lane 1.
+            # Both numbers are 4 because a u32 lane is 4 bytes and lane 1 starts at 4.
+            encoder.clear_buffer(self._cell_stream_buffer, 4, 4)
+            compute = encoder.begin_compute_pass(label="arp_vis_cull")
+            try:
+                compute.set_pipeline(self._cull_pipeline)
+                compute.set_bind_group(0, self._empty_group())
+                compute.set_bind_group(1, self._cull_group)
+                compute.dispatch(self._cell_grid[0], self._cell_grid[1], 1)
+            finally:
+                compute.end()
+        except Exception as exc:
+            raise self._fail(exc)
+        finally:
+            self._spent("cull", time.perf_counter() - started)
+        self._counters["cell_dispatches"] = self._counters.get("cell_dispatches", 0) + 1
+        return True
+
+    def _draw_cells(self, render_pass: Any) -> int:
+        """The one indirect call that carries every box row of the arm.
+
+        Returns the number of TABLE ROWS it covers, so the caller's ``draws`` counter says what
+        the pass drew and not how many times it drew it. The surviving-box count -- the number
+        this actually submits -- lives in the argument block on the GPU and is never read back:
+        reading it would be a submit and wait per frame, and the count is not what the picture
+        depends on.
+        """
+        render_pass.set_pipeline(self._cell_pipeline)
+        render_pass.set_bind_group(0, self._cell_group0)
+        render_pass.draw_indirect(self._cell_stream_buffer, 0)
+        self._counters["cell_calls"] = self._counters.get("cell_calls", 0) + 1
+        return len(self._cell_entries)
+
     # ------------------------------------------------------------- the placement grouping
     @classmethod
     def _placement_key(cls, record: Any) -> Tuple[Any, ...]:
@@ -1066,8 +1472,14 @@ class ArpVisibilityStage(_RasterStage):
             self._ensure_indexed()
 
     def _build_resources(self, draws: Any, ctx: Any) -> None:
-        """Group 0, group 3 and the scratch array for one draw set."""
-        key = self._set_key_of(draws, ctx)
+        """Group 0, group 3, the scratch array and the cell list for one draw set.
+
+        The ``vis.cells`` answer is part of the set identity, not a per frame branch: the row
+        table and the box list are derived from the record list and the switch decides whether
+        they exist, so a frame that flips it has to re-name the buffers rather than keep binding
+        the table the other answer built.
+        """
+        key = self._set_key_of(draws, ctx, extra=(self._cells_enabled(ctx),))
         if key == self._set_key:
             return
         self._drop_set()
@@ -1081,6 +1493,9 @@ class ArpVisibilityStage(_RasterStage):
             buffers[name] = buffer
         records = self._records(draws)
         count = max(len(records), 1)
+        # Asked once for the set, so the cell block at the end of this method and the key above
+        # agree about what this table was built for.
+        self._cells_wanted = self._cells_enabled(ctx)
         # The grouping is asked for before the buffers exist because it sizes two of them: the
         # scratch array carries one GROUP lane after the one lane per row, and the placement
         # list carries one uint32 per row. A set whose grouping cannot be built is a set whose
@@ -1185,6 +1600,22 @@ class ArpVisibilityStage(_RasterStage):
                     {"binding": 6, "resource": self._instance_buffer},
                 ],
             ))
+        # The sub texel cell form, last and on purpose: it needs ``layout3`` from the layout
+        # block above, ``self._camera_buffer`` from the buffer block, and the record list, and it
+        # has to be able to fail without disturbing any of them. A refusal here leaves the two
+        # rasters that were built before exactly as they were, the same downgrade
+        # ``_disable_indexed`` performs.
+        self._cell_entries = ()
+        self._cell_row_set = frozenset()
+        if self._cells_wanted:
+            entries = self._cell_offer(records)
+            if entries:
+                self._ensure_cells()
+                if not self._cells_off:
+                    try:
+                        self._build_cells(buffers, entries)
+                    except Exception as exc:
+                        self._disable_cells(exc)
         self._set_key = key
         self._counters["draw_set_switches"] = self._counters.get("draw_set_switches", 0) + 1
 
@@ -1195,6 +1626,10 @@ class ArpVisibilityStage(_RasterStage):
                     _block(getattr(ctx, "camera", None), CAMERA_BYTES, "ArpCamera"))
         draws = self._draw_set(ctx)
         records = self._records(draws)
+        # The box cull runs ahead of the pass, in its own compute pass, because the list it
+        # writes is what the cell draw reads. Nothing is encoded when the form is off, and
+        # nothing below changes shape when it is: the two rasters keep their own order.
+        cells = self._encode_cull(encoder)
 
         # The pass is opened even with an empty draw set: its load ops are what clear the
         # id buffer and the depth plane, and arp_ground.wgsl reads that clear as "sky".
@@ -1230,10 +1665,23 @@ class ArpVisibilityStage(_RasterStage):
             # points have anything to read -- the two buffers, a group 0 that names them, and a
             # placement list to group with. When they do not, this pass draws the shipped way:
             # one bare non indexed ``draw`` per row. When they do, the rows go out by group.
+            #
+            # A third form is in front of both when ``vis.cells`` is on: the boxes the cull
+            # standing left go out as one ``draw_indirect``, and the rows it took over are the
+            # ones the two loops below skip through ``self._cell_row_set``. Drawn first because
+            # it is the pile the other two are drawing over, and the only sequence this form
+            # changes is a tie between a box face and a triangle at bit equal depth -- which
+            # no shipped arm puts in one table, a voxel row and a mesh row being the two answers
+            # a node's representation can give.
+            drawn = self._draw_cells(render_pass) if cells else 0
             if self._bind_merged(render_pass, draws):
-                drawn = self._draw_groups(render_pass, draws, records, ctx)
+                drawn += self._draw_groups(render_pass, draws, records, ctx)
             else:
-                drawn = self._draw_rows(render_pass, draws, records, ctx)
+                drawn += self._draw_rows(render_pass, draws, records, ctx)
+            if cells:
+                # ``_draw_groups`` owns ``draw_calls`` and assigns it, so the cell call is added
+                # after it rather than before. One call for the whole arm, however many rows.
+                self._counters["draw_calls"] = self._counters.get("draw_calls", 0) + 1
         finally:
             render_pass.end()
         self._counters["draws"] = drawn
@@ -1273,7 +1721,13 @@ class ArpVisibilityStage(_RasterStage):
         # ``if group is not bound_material``, and it starts from ``standby`` there for the
         # same reason this one starts from ``None``.
         bound_pipeline = None
+        cells = self._cell_row_set
         for index, record in enumerate(records):
+            if index in cells:
+                # The box cull drew this row with its one indirect call. This loop is the form a
+                # device without ``primitive-index`` falls back to, and the cell form does not
+                # need that feature, so the two meet here more often than the naming suggests.
+                continue
             count = int(getattr(record, "index_count", 0) or 0)
             if count <= 0:
                 self._note_empty_row(index, record, count)
@@ -1336,14 +1790,20 @@ class ArpVisibilityStage(_RasterStage):
         rows: List[int] = []
         lanes: List[Tuple[int, int, int, int]] = []
         bound_pipeline = None
+        # The rows the indirect cell draw is carrying this frame, skipped here so a box is never
+        # rasterised twice. They stay in the placement groups -- which are built from the payload
+        # they share with nothing -- and a group whose every row was taken over simply does not
+        # issue a call, which is what keeps the group lanes and the placement list consistent.
+        cells = self._cell_row_set
         for index, record in enumerate(records):
             count = int(getattr(record, "index_count", 0) or 0)
             if count <= 0:
                 self._note_empty_row(index, record, count)
         for key, held in (self._placements or ()):
             index_base, count, vertex_base, prim_base, variant = key
-            keep = [row for row in held if not self._off_screen(draws, row, ctx)]
-            missed = len(held) - len(keep)
+            offered = [row for row in held if row not in cells]
+            keep = [row for row in offered if not self._off_screen(draws, row, ctx)]
+            missed = len(offered) - len(keep)
             if missed:
                 self._counters["draws_culled"] = \
                     self._counters.get("draws_culled", 0) + missed

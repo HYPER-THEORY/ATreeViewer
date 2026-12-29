@@ -164,6 +164,7 @@ ARP_KEYS = (
     "tone.operator",
     "tone.white",
     "tone.contrast",
+    "vis.cells",
 )
 
 #: The visualization channels, in the order the picker lists them: the vertex
