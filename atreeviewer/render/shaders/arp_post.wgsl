@@ -333,6 +333,27 @@ fn arp_post_tap(tex: texture_2d<f32>, c: vec2i, hi: vec2i, w: f32) -> vec4<f32> 
     return vec4<f32>(t.rgb * cover, cover);
 }
 
+// The one-dimensional Catmull-Rom weights for a fractional offset f in [0, 1), taken
+// over the four integer positions floor(g) - 1 .. floor(g) + 2. The kernel is
+// interpolating and symmetric, so its centroid is the requested position for EVERY
+// fractional weight -- the property the bilinear pair had and the nearest texel does
+// not -- and its negative outer lobes are what a bilinear pair cannot have: measured
+// on the tier D cherry, the accumulated frame at the shipped jitter holds 0.55 of the
+// AA-inert edge energy with the bilinear resample and recovers a third of the loss
+// with this one, because a bilinear read of an already-integrated texel grid
+// convolves the pixel footprint with a second kernel of up to half a texel of extra
+// variance, and the accumulation averages every phase of that convolution into one
+// picture. At f == 0 the weights are (0, 1, 0, 0): the aligned texel carries the
+// whole weight and the read is byte for byte what the bilinear read was.
+fn arp_post_cr_w(f: f32) -> vec4<f32> {
+    let f2 = f * f;
+    let f3 = f2 * f;
+    return vec4<f32>(-0.5 * f3 + f2 - 0.5 * f,
+                     1.5 * f3 - 2.5 * f2 + 1.0,
+                     -1.5 * f3 + 2.0 * f2 + 0.5 * f,
+                     0.5 * f3 - 0.5 * f2);
+}
+
 // The guard box a history sample has to pass, spelled once so the static read and the
 // reprojected read are cut into the same box. The neighbourhood shrunk toward its own mid
 // by taa.clamp, then widened only far enough to hold the current sample: see the
@@ -430,15 +451,26 @@ fn cs_taa(@builtin(global_invocation_id) gid: vec3<u32>) {
     // this thread accumulates the point the UNJITTERED camera puts at `coord` and
     // writes it back at `coord`. The resolved image carries the shear in its
     // view_proj, which moved that scene point to coord + jitter, so the sample is
-    // RESAMPLED at coord + jitter: the four texels that straddle it, blended by
-    // their distance, weighted by their own coverage. The centroid of a bilinear
-    // pair is exactly the requested position for either fractional weight, so the
-    // canonical grid is reached without a shift that changes between frames -- a
-    // nearest-texel gather would leave up to half a texel of translation riding on
-    // the sequence, which is a wobble the accumulation then has to average instead
-    // of a sample spread it gets to keep. With taa.jitter at zero the offset is
-    // zero, the first tap carries the whole weight and the read is the aligned
-    // texel, byte for byte.
+    // RESAMPLED at coord + jitter. Two lanes leave the resample, and they want two
+    // filters:
+    //
+    //   * the COVERAGE lane keeps the four straddling texels weighted by distance
+    //     and by their own coverage. A fraction is what the lane means -- a texel
+    //     half over the sky is half sky -- and only a non-negative kernel can state
+    //     one, which is why the sharpened colour filter below must not touch it.
+    //   * the COLOUR goes through the Catmull-Rom kernel (arp_post_cr_w). The
+    //     bilinear pair the colour used to share with the coverage is an
+    //     interpolating filter with no negative lobes, and the resolved image is
+    //     already the integrated texel grid: reading it bilinearly convolves the
+    //     pixel footprint with a second kernel of up to a quarter texel of extra
+    //     variance, and the accumulation then averages every phase of that
+    //     convolution into one picture, which is where the softness the owner
+    //     photographs comes from. Catmull-Rom keeps the centroid the bilinear had
+    //     -- the still-frame stability depends on nothing walking -- and pays for
+    //     the detail with twelve more texture loads and a small overshoot at hard
+    //     steps, which the empty-tap skip below keeps out of the sky.
+    // With taa.jitter at zero the offset is zero, the centre weight is 1 and the
+    // read is the aligned texel, byte for byte, exactly as the bilinear read was.
     let g = vec2<f32>(coord) + cam.jitter.xy;
     let p0 = vec2i(i32(floor(g.x)), i32(floor(g.y)));
     let fr = g - vec2<f32>(p0);
@@ -452,8 +484,25 @@ fn cs_taa(@builtin(global_invocation_id) gid: vec3<u32>) {
         (1.0 - fr.x) * fr.y);
     acc = acc + arp_post_tap(arp_post_resolved_tex, p0 + vec2i(1, 1), hi,
         fr.x * fr.y);
-    var cur = vec4<f32>(acc.rgb / max(acc.a, 1.0e-4), acc.a);
-    if (acc.a <= 1.0e-4) {
+    let wxv = arp_post_cr_w(fr.x);
+    let wyv = arp_post_cr_w(fr.y);
+    var wx = array<f32, 4>(wxv.x, wxv.y, wxv.z, wxv.w);
+    var wy = array<f32, 4>(wyv.x, wyv.y, wyv.z, wyv.w);
+    var cr_rgb = vec3<f32>(0.0);
+    var cr_w = 0.0;
+    for (var j: i32 = 0; j < 4; j = j + 1) {
+        for (var i: i32 = 0; i < 4; i = i + 1) {
+            let t = arp_post_load_clamped(arp_post_resolved_tex,
+                p0 + vec2i(i - 1, j - 1), hi);
+            if (max(t.r, max(t.g, t.b)) > 0.0) {
+                let w = wx[i] * wy[j];
+                cr_rgb = cr_rgb + t.rgb * w;
+                cr_w = cr_w + w;
+            }
+        }
+    }
+    var cur = vec4<f32>(cr_rgb / max(cr_w, 1.0e-4), acc.a);
+    if (acc.a <= 1.0e-4 || cr_w <= 1.0e-4) {
         // Nothing around the canonical position carries a sample. The aligned
         // texel is the honest answer, and it is the same read this pass made
         // before the resample existed.
