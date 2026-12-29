@@ -151,6 +151,25 @@ const ARP_SHADOW_VSM_SPAN: f32 = 1.0e-6;
 const ARP_SHADOW_PCSS_SPAN: f32 = 1.0e-6;
 const ARP_SHADOW_PCSS_KERNEL_MAX: f32 = 64.0;
 
+// The map size shadow.radius is quoted against. The radius is a TEXEL count, and the world
+// coverage of a texel moves with shadow.resolution, with shadow.extent and with how far the
+// fit had to reach, so one number is a different physical penumbra in every one of those
+// states. Measured on the reference bake at the shipped default -- low sun, so the fit widened
+// to a half of 6.23 and one texel is 0.0061 world units -- `shadow.radius` parked on 1.6 gave
+// a mid-ramp ground area of 8.57% of the visible ground at 2048, 11.24% at 512 and 7.41% at
+// 4096, while radius 0 gave 8.34% and radius 8 gave 11.35%. In other words the row that is
+// supposed to control softness was controlled by shadow.resolution, and the shipped default
+// was worth about three screen pixels of the eleven that a quarter of the same map covers.
+//
+// Scaling the kernel by res / ARP_SHADOW_RADIUS_REF makes the parameter mean "texels on a map
+// of this many edges", which is a fixed world width for a fixed light volume: sharpening the
+// map then buys silhouette detail without softening the edge, and coarsening it stops buying a
+// penumbra nobody asked for. 2048 is the shipped default resolution, so the reference state is
+// the one every existing picture of this lane was taken at and the shipped default value keeps
+// the look it has today. The tap pattern, the tap count and the seeds are untouched: only the
+// disk's radius moves.
+const ARP_SHADOW_RADIUS_REF: f32 = 2048.0;
+
 // How wide a band of map the side walls dissolve their shadow across, as a fraction of the
 // window's own uv range. See arp_shadow_edge_weight(): the number is a fraction of the light
 // volume rather than a texel count because the volume is the thing whose edge is in question,
@@ -512,7 +531,10 @@ fn arp_shadow_visibility(
     let base = p.xy * res - vec2<f32>(0.5, 0.5);
     let receiver = p.z;
     let samples = min(max(params.shadow_samples, 1u), ARP_MAX_SAMPLES);
-    let radius = max(params.shadow_radius, 0.0);
+    // The one place shadow.radius stops being a texel count: see ARP_SHADOW_RADIUS_REF. The
+    // disk, its seeds and the tap count are untouched, so a frame that keeps the resolution
+    // keeps every bit of this picture, and a frame that changes it keeps the penumbra it had.
+    let radius = max(params.shadow_radius, 0.0) * (res.x / ARP_SHADOW_RADIUS_REF);
     let gradient = arp_shadow_gradient(n, light_dir);
     let bias = arp_shadow_bias_window(shadow, gradient);
     // Per surface point, not per screen texel: the pattern a tap loop rotates by is stable

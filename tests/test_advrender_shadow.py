@@ -32,6 +32,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import struct
 import sys
 import unittest
 
@@ -74,6 +75,12 @@ EXTENT = 2.0
 #: spends. The allocation cases ask for 2048 and 1024 because that is the property measured,
 #: and those never paint.
 MAP_RES = 128
+#: The map size the two texel-valued rows -- ``shadow.radius`` and ``shadow.vsm_blur`` -- are
+#: quoted against, so a published stop means the stop the pass runs. ``shadow.resolution`` scales
+#: both by ``res / SHADOW_RADIUS_REF``: at 128 a row of 2.0 is a 0.125 texel kernel, which is a
+#: different fact about the map than the same row at 2048, and the dead-band cases below are about
+#: the row. See :meth:`ShadowTexelRowsFollowTheMapTest`.
+REF_RES = shadow_mod.SHADOW_RADIUS_REF
 #: Tolerance on a window depth read off the map. A plane rasterises to its analytic value in
 #: float32, so this covers interpolation and format slop only: 0.01 of the window is 1.3 texels
 #: of depth at 128, against surfaces 0.33 apart.
@@ -3852,6 +3859,7 @@ class ShadowBlurReuseTest(unittest.TestCase):
             stage.encode(_RefusingEncoder(),
                          _FrameContext(dict(STATE_BASE, **{"shadow.mode": "vsm",
                                                             "shadow.vsm_blur": radius,
+                                                            "shadow.resolution": REF_RES,
                                                             "ground.enable": False}),
                                        self.draws, self.targets, scene_radius=1.0),
                          self.targets)
@@ -3876,6 +3884,7 @@ class ShadowBlurReuseTest(unittest.TestCase):
             stage.encode(_RefusingEncoder(),
                          _FrameContext(dict(STATE_BASE, **{"shadow.mode": "vsm",
                                                             "shadow.vsm_blur": radius,
+                                                            "shadow.resolution": REF_RES,
                                                             "ground.enable": False}),
                                        self.draws, self.targets, scene_radius=1.0),
                          self.targets)
@@ -3895,7 +3904,7 @@ class ShadowBlurReuseTest(unittest.TestCase):
         self.addCleanup(stage.dispose)
         _PaintSpy(stage)
         state = dict(STATE_BASE, **{"shadow.mode": "vsm", "shadow.vsm_blur": 0.2,
-                                    "ground.enable": False})
+                                    "shadow.resolution": REF_RES, "ground.enable": False})
         for _ in range(4):
             stage.encode(_RefusingEncoder(),
                          _FrameContext(state, self.draws, self.targets, scene_radius=1.0),
@@ -3904,6 +3913,74 @@ class ShadowBlurReuseTest(unittest.TestCase):
         self.assertEqual(len([line for line in stage.notes() if "shadow.vsm_blur" in line]), 1,
                          stage.notes())
         self.assertEqual(stage.stats().get("shadow_blur"), 0.2, stage.stats())
+
+
+class ShadowTexelRowsFollowTheMapTest(unittest.TestCase):
+    """The two texel-valued shadow rows are world widths, so the map size must not move them.
+
+    ``shadow.radius`` and ``shadow.vsm_blur`` are published as texel counts on a map whose world
+    coverage moves with ``shadow.resolution``, with ``shadow.extent`` and with how far
+    :func:`shadow_fit` reached. Measured on the reference bake at the shipped default -- a low sun
+    widening the volume to a half of 6.23, so one texel is 0.0061 world units -- the mid-ramp
+    share of the visible ground was 8.57% of the ground at 2048, 11.24% at 512 and 7.41% at 4096
+    with ``shadow.radius`` never leaving 1.6, and 8.34% at radius 0. A knob whose effect is set by
+    a different knob is the defect; scaling both by ``res / SHADOW_RADIUS_REF`` is the fix, and
+    2048 is the shipped default so the reference state is the one every existing picture shows.
+    """
+
+    def _stage(self, **over):
+        stage = shadow_mod.ShadowStage(_NoResourceDevice(), adapter=None)
+        self.addCleanup(stage.dispose)
+        stage.set_settings(dict(STATE_BASE, **over))
+        return stage
+
+    def test_the_reference_map_size_is_the_shipped_default(self):
+        """Otherwise the shipped look moves under the fix, and the fix is a relight."""
+        from atreeviewer.render.advrender import params as params_module
+        self.assertEqual(shadow_mod.SHADOW_RADIUS_REF, shadow_mod.DEFAULT_SHADOW_RESOLUTION)
+        self.assertEqual(int(params_module.default("shadow.resolution")),
+                         shadow_mod.SHADOW_RADIUS_REF)
+
+    def test_the_blur_radius_scales_with_the_map_it_runs_on(self):
+        """The same row on a coarser map is a smaller texel kernel, not a wider blur."""
+        for edge, want in ((512, 0.5), (1024, 1.0), (2048, 2.0), (4096, 4.0)):
+            stage = self._stage(**{"shadow.mode": "vsm", "shadow.vsm_blur": 2.0,
+                                   "shadow.resolution": edge})
+            self.assertAlmostEqual(stage.stats()["shadow_blur"], want, places=6,
+                                   msg="blur at %d" % edge)
+
+    def test_the_blur_keeps_one_world_footprint_across_the_ladder(self):
+        """Texels times world units per texel is the invariant the scaling buys."""
+        widths = []
+        for edge in (512, 1024, 2048, 4096):
+            stage = self._stage(**{"shadow.mode": "vsm", "shadow.vsm_blur": 2.0,
+                                   "shadow.resolution": edge})
+            volume = shadow_mod.resolve_volume(
+                {}, light_dir=(0.466, 0.744, 0.478), center=(0.0, 0.0, 0.0),
+                scene_radius=1.0, resolution=edge,
+            )
+            widths.append(round(stage.stats()["shadow_blur"] * volume.texel_world, 10))
+        self.assertEqual(len(set(widths)), 1, widths)
+
+    def test_a_radius_of_zero_stays_a_single_tap_at_every_map_size(self):
+        """The normalization scales a width; it must never invent one."""
+        for edge in (16, 512, 2048, 4096):
+            stage = self._stage(**{"shadow.radius": 0.0, "shadow.resolution": edge})
+            self.assertEqual(stage.radius_texels(), 0.0, edge)
+
+    def test_the_probe_walks_the_kernel_the_frame_shades_with(self):
+        """``cs_shadow_probe`` takes its radius from this stage, so the law has to reach it too.
+
+        An acne or filter sweep that walked a different disk than the picture would report a
+        softness no frame ever had, which is the shape of the instrument fault this lane started
+        with.
+        """
+        stage = self._stage(**{"shadow.radius": 1.6, "shadow.resolution": 512})
+        lane = struct.unpack("<f", struct.pack("<I", stage.probe_scratch(radius=None)[1]))[0]
+        self.assertAlmostEqual(lane, 0.4, places=6)
+        self.assertAlmostEqual(stage.radius_texels(10.0), 2.5, places=6)
+        stage2 = self._stage(**{"shadow.radius": 1.6, "shadow.resolution": 2048})
+        self.assertAlmostEqual(stage2.radius_texels(), 1.6, places=6)
 
 
 class ShadowBlurSwitchTest(_DeviceCase):

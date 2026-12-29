@@ -276,6 +276,7 @@ SHADOW_CONSTS = dict(
     slope_floor=shader_const(SHADOW_TEXT, "ARP_SHADOW_SLOPE_FLOOR"),
     vsm_span=shader_const(SHADOW_TEXT, "ARP_SHADOW_VSM_SPAN"),
     edge_fade=shader_const(SHADOW_TEXT, "ARP_SHADOW_EDGE_FADE"),
+    radius_ref=shader_const(SHADOW_TEXT, "ARP_SHADOW_RADIUS_REF"),
 )
 
 HIZ_NONE = shader_const(HIZ_TEXT, "ARP_HIZ_NONE")
@@ -939,8 +940,8 @@ class VsmFadeMirrorTest(unittest.TestCase):
         # Cheap and load-bearing: if a constant is renamed the parse above raises, and if it is
         # renamed to something the mirror does not read the case list below goes quiet.
         self.assertEqual(sorted(SHADOW_CONSTS), sorted(
-            ["bias_max", "edge_fade", "fade_guard", "slope_cap", "slope_floor", "vsm_span",
-             "w_guard"]))
+            ["bias_max", "edge_fade", "fade_guard", "radius_ref", "slope_cap", "slope_floor",
+             "vsm_span", "w_guard"]))
         self.assertLess(SHADOW_CONSTS["w_guard"], 1.0)
         self.assertGreater(SHADOW_CONSTS["slope_cap"], 1.0)
         # The side wall band is a fraction of the window's own uv range: a value at or above 1.0
@@ -948,6 +949,44 @@ class VsmFadeMirrorTest(unittest.TestCase):
         # with extra arithmetic on it.
         self.assertGreater(SHADOW_CONSTS["edge_fade"], 0.0)
         self.assertLess(SHADOW_CONSTS["edge_fade"], 0.5)
+
+    def test_the_radius_is_a_world_width_and_not_a_texel_count(self):
+        """``shadow.radius`` is a penumbra, so it cannot be allowed to track the texel.
+
+        A texel is a distance that moves -- with ``shadow.resolution``, with ``shadow.extent``
+        and with how far the fit had to reach -- while the softness a caller asked for does not.
+        Measured on the reference bake at the shipped 1.6 (low sun, so the volume widened to a
+        half of 6.23 and one texel is 0.0061 world units), the mid-ramp share of the visible
+        ground came to 8.57% at 2048, 11.24% at 512 and 7.41% at 4096, against 8.34% at radius
+        0: the resolution row was setting the softness, and the softness row was worth about
+        three screen pixels of the eleven a quarter of the same map covers. Scaling the kernel by
+        ``res / ARP_SHADOW_RADIUS_REF`` is the audit's "rescale it by the map size", and these
+        are the three ways it can silently stop happening.
+        """
+        ref = SHADOW_CONSTS["radius_ref"]
+        self.assertGreater(ref, 0.0)
+        # The reference map size IS the shipped default, so the shipped picture is the picture
+        # this law describes: the factor is 1.0 there and no existing frame changes.
+        self.assertEqual(ref, float(params.default("shadow.resolution")))
+        # The scaling sits on the radius itself, ahead of every branch, because pcf, the pcss
+        # blocker search and its kernel cap all read this one value. A per-branch factor would
+        # make the modes disagree about what the same row means.
+        self.assertRegex(
+            clean(SHADOW_TEXT),
+            r"let\s+radius\s*=\s*max\(\s*params\.shadow_radius\s*,\s*0\.0\s*\)\s*"
+            r"\*\s*\(\s*res\.x\s*/\s*ARP_SHADOW_RADIUS_REF\s*\)\s*;")
+        # And the law as a number: half the map edges is half the texels for the same world
+        # width, so a coarser map must not arrive with a wider penumbra attached.
+        def texels(param, res):
+            return f32(max(float(param), 0.0) * (f32(float(res)) / f32(ref)))
+        self.assertAlmostEqual(texels(1.6, 2048), 1.6, places=6)
+        self.assertAlmostEqual(texels(1.6, 1024), 0.8, places=6)
+        self.assertAlmostEqual(texels(1.6, 4096), 3.2, places=6)
+        self.assertAlmostEqual(texels(1.6, 512) * 4.0, texels(1.6, 2048), places=6)
+        # A row parked on zero stays a single tap at every map size: the normalization scales a
+        # radius, it does not invent one.
+        for edge in (16, 512, 2048, 4096):
+            self.assertEqual(texels(0.0, edge), 0.0)
 
 
 # ---------------------------------------------------------------------------

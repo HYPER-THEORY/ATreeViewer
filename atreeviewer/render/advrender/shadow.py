@@ -443,6 +443,22 @@ SHADOW_BIAS_TEXEL_BUDGET = (1.0, 3.0)
 #: it skips the renormalisation the band still pays, and it is the row asking for no blur.
 SHADOW_BLUR_TEXEL_FLOOR = 0.5
 
+#: The map size the texel-valued shadow knobs are quoted against, mirrored by
+#: ``ARP_SHADOW_RADIUS_REF`` in ``arp_lib_shadow.wgsl``. A texel is not a fixed distance: one
+#: map texel is ``(2 * half) / resolution`` world units, and ``half`` moves with
+#: ``shadow.extent``, with the caster bounds and with how far :func:`shadow_fit` had to reach to
+#: cover where the shadow lands. Measured on the reference bake at the shipped default
+#: ``shadow.radius`` of 1.6, with a low sun that widened the volume to a half of 6.23: the
+#: mid-ramp share of the visible ground was 8.57% at 2048, 11.24% at 512 and 7.41% at 4096, so
+#: the resolution row was setting the softness and the softness row was worth about three screen
+#: pixels. Scaling a texel radius by ``resolution / SHADOW_RADIUS_REF`` makes the published
+#: number mean "texels on a map this many edges", which is a fixed world width for a fixed light
+#: volume: sharpening the map then buys silhouette alone. 2048 is
+#: :data:`DEFAULT_SHADOW_RESOLUTION`, so the shipped state is unchanged by construction and every
+#: picture already taken of this lane still describes it. The read-time kernel applies the factor
+#: itself; :meth:`ShadowStage.set_settings` applies it to the blur, which the shader cannot reach.
+SHADOW_RADIUS_REF = 2048
+
 #: The largest variance a moment map of window depths can hold, in square window-depth units.
 #: ``arp_shadow_moments_of`` clamps a depth into 0..1 before it packs ``(d, d*d)``, and both axes of
 #: ``arp_shadow_blur_axis`` mix those pairs with positive weights over a summed total, so the
@@ -1156,6 +1172,18 @@ class ShadowStage:
         # -- accounting --------------------------------------------------
         self._paints = 0
         self._reuses = 0
+        # Whether the ENCODE that just ran painted. ``shadow_paints`` is cumulative over the
+        # renderer's life, so a caller that brackets a handful of frames sees one paint in the
+        # delta and cannot say from that number whether it landed inside the bracket or in the
+        # warm-up frames before it -- which is exactly how a still map came to be reported as a
+        # repainting one. This is the per-frame half of the same fact: 1 on a frame that opened
+        # the paint pass, 0 on a reuse and on a frame the stage skipped.
+        self._paints_last = 0
+        # The bytes last written to the GPU ``ArpShadowBlock``, so :meth:`_publish_block_buffer`
+        # can skip a write that would put the same 128 bytes in the same place. Empty means the
+        # buffer holds nothing this stage would vouch for, which is the state right after it is
+        # created or re-created.
+        self._block_bytes = b""
         self._draw_calls = 0
         self._draw_calls_last = 0
         self._skipped_draws = 0
@@ -1302,7 +1330,13 @@ class ShadowStage:
         self._taps = clamp_taps(taps if taps is not None else _param_value(values, "shadow.samples", 16))
         self._radius = float(_param_value(values, "shadow.radius", 1.6))
         self._spread = float(_param_value(values, "shadow.blocker", 1.0))
-        self._blur_radius = float(_param_value(values, "shadow.vsm_blur", 2.0))
+        # ``shadow.vsm_blur`` is a texel radius on a map whose world coverage moves, exactly the
+        # quantity :data:`SHADOW_RADIUS_REF` exists for, and the blur is the one knob the read
+        # library cannot rescale for us: ``arp_shadow_blur_axis`` takes the number straight out of
+        # the pass slot, so the normalization happens here or nowhere. The read-time kernel gets
+        # the same factor from ``arp_lib_shadow.wgsl``, which is why the two live together.
+        self._blur_radius = (float(_param_value(values, "shadow.vsm_blur", 2.0))
+                             * float(self._res_wanted) / SHADOW_RADIUS_REF)
         self._min_variance = float(_param_value(values, "shadow.vsm_min_variance", 0.002))
         self._max_variance = float(_param_value(values, "shadow.vsm_max_variance", 0.25))
         return {
@@ -1453,6 +1487,9 @@ class ShadowStage:
         """
         started = time.perf_counter()
         try:
+            # "This encode painted" is a per frame claim, so it is cleared before anything can
+            # decide not to paint: an early return for a disabled stage has to read 0 too.
+            self._paints_last = 0
             if not self._enabled:
                 return
             state = getattr(ctx, "state", None) or {}
@@ -1505,6 +1542,11 @@ class ShadowStage:
                     bias_feature=feature,
                 )
                 self._report_bias(self._volume, feature)
+                # The map did not change, and neither should the block the prepass binds. This
+                # is the half that used to be missing: the bias lanes are not in the key, so a
+                # frame that only moved ``shadow.bias`` reused the map AND kept the buffer the
+                # last paint filled.
+                self._publish_block_buffer()
                 self._publish_block(ctx)
                 return
             painted = self.paint(
@@ -1520,6 +1562,7 @@ class ShadowStage:
             )
             if painted:
                 self._painted_for = key
+                self._paints_last = 1
             self._publish_block(ctx)
         finally:
             self._encode_ms += (time.perf_counter() - started) * 1000.0
@@ -1545,6 +1588,49 @@ class ShadowStage:
                 "frame context would not take the shadow block, so the shading pass reads "
                 "the previous one (%s)" % one_line(exc)
             )
+
+    def _publish_block_buffer(self) -> bool:
+        """Put the resolved volume into the GPU ``ArpShadowBlock``, and say whether it changed.
+
+        :meth:`_publish_block` covers the frame uniform the shading pass reads. This covers the
+        stage's own uniform buffer, which every prepass entry binds: the blur, the copy, the acne
+        map and the filter probe. It used to be written from :meth:`paint` and from nowhere else,
+        and the bias lanes are deliberately not part of the reuse key -- a map does not change
+        when the compare does -- so moving ``shadow.bias`` or ``shadow.normal_bias`` on a still
+        scene left the buffer holding the bias the last paint happened to use. Nothing in the
+        shipped picture noticed, because the shading pass reads the frame lane, but the two
+        readback entries that exist to answer "is this bias acne or is it peter panning" both
+        take ``ArpShadowBlock``, so they measured a number the panel had not asked for and every
+        bias sweep run through them came back flat. Measured on the reference bake at 2048,
+        ``shadow.bias`` 0.0, 0.02, 0.04, 0.12 and 0.30 -- 1.0 to 15.1 map texels of packed
+        constant lane -- returned the identical acne field to six figures, which is the shape of
+        an instrument that is not reading its input.
+
+        The write is skipped when the 128 bytes are unchanged, so a steady frame costs a
+        comparison and no submission. Returns whether anything was written.
+        """
+        if self._block_buffer is None or self._volume is None:
+            return False
+        try:
+            packed = np.asarray(self._volume.block, np.float32).tobytes()
+        except Exception as exc:  # noqa: BLE001 - a block that will not pack is no block
+            self._note_once(
+                "shadow block would not pack for the prepass buffer, so the filter probes read "
+                "the previous one (%s)" % one_line(exc)
+            )
+            return False
+        if packed == self._block_bytes:
+            return False
+        try:
+            self._write(self._block_buffer, packed)
+        except Exception as exc:  # noqa: BLE001 - a block that will not upload costs a note
+            self._note_once(
+                "shadow block would not reach the prepass buffer, so the filter probes read the "
+                "previous one (%s)" % one_line(exc)
+            )
+            return False
+        self._block_bytes = packed
+        return True
 
     def _cache_key(
         self,
@@ -1725,6 +1811,81 @@ class ShadowStage:
         """Degrade notes given this round, oldest first. Read, not consumed."""
         return list(self._notes)
 
+    def fidelity_notes(self) -> List[str]:
+        """Every shadow switch that cannot move this frame's picture, with the reason.
+
+        :meth:`notes` is the degrade lane: it says what went wrong. This is the fidelity lane: it
+        says what is *asking for nothing*, so that a row which leaves the frame alone reads as a
+        row with a stated reach rather than as a broken switch. Each line names the parameter, the
+        setting that decides it has no effect, and the mechanism, because "inert" without the
+        mechanism cannot be told apart from a wiring fault from the outside.
+
+        Three sources, in the order a reader is likely to need them:
+
+        * the filter in force -- the mode is a compile time branch, so a lane only one branch
+          loads is a lane the other two never read;
+        * the dead bands the reporters already measured: a blur radius that cannot move a tap, a
+          variance ceiling above what a moment map can hold, a bias under one texel;
+        * ``shadow.enable`` off, which is the whole lane asking for nothing and the one case where
+          the answer is a single sentence rather than eleven.
+
+        Read only, and rebuilt per call: the flags it consults are written by
+        :meth:`_report_bias`, :meth:`_report_blur` and :meth:`_report_variance` on every encode,
+        so a list assembled here cannot outlive the frame that produced it.
+        """
+        if not self._enabled:
+            return ["shadow.enable is off, so no shadow row can change the picture"]
+        mode = mode_name(self._filter)
+        out: List[str] = []
+        if self._filter == ARP_SHADOW_VSM:
+            out.append(
+                "shadow.mode is %s, which reads the moment map and no depth kernel, so "
+                "shadow.bias and shadow.radius reach nothing: the blur radius and the variance "
+                "pair are the softness controls here" % mode
+            )
+        else:
+            out.append(
+                "shadow.mode is %s, which filters the depth map at read time, so "
+                "shadow.vsm_blur, shadow.vsm_min_variance and shadow.vsm_max_variance reach "
+                "nothing" % mode
+            )
+            if self._filter != ARP_SHADOW_PCSS:
+                out.append(
+                    "shadow.mode is %s, which takes a fixed kernel, so shadow.blocker reaches "
+                    "nothing: only pcss searches for blockers and scales the search with it" % mode
+                )
+        if self._filter == ARP_SHADOW_VSM:
+            out.append(
+                "shadow.mode is %s, so shadow.samples is the tap count of the moment blur "
+                "rather than of a read time kernel: it widens the blur footprint, it does not "
+                "smooth the edge by itself" % mode
+            )
+        if self._blur_floored:
+            out.append(
+                "shadow.vsm_blur %.2f is under the %.1f texel a tap step is floored to, so "
+                "every tap lands back on the texel it started from and the band gives one "
+                "picture" % (float(self._blur_radius), SHADOW_BLUR_TEXEL_FLOOR)
+            )
+        if self._variance_inert:
+            out.append(
+                "shadow.vsm_max_variance %.3f is at or over the %.2f a moment map of window "
+                "depths can hold, so the ceiling cuts nothing above it"
+                % (float(self._max_variance), SHADOW_VSM_VARIANCE_CAP)
+            )
+        if self._variance_raised:
+            out.append(
+                "shadow.vsm_max_variance %.3f is under shadow.vsm_min_variance, so the filter "
+                "takes the floor and the stop packs a number the row did not ask for"
+                % float(self._max_variance)
+            )
+        if self._bias_floored:
+            out.append(
+                "shadow.bias is under one map texel at shadow.resolution %d, so the floor is "
+                "packed in its place and the row cannot lower the depth compare any further"
+                % int(self._res)
+            )
+        return out
+
     def _note_once(self, text: str) -> None:
         """Record a condition that will still be true next frame, at most once.
 
@@ -1750,6 +1911,7 @@ class ShadowStage:
             "mode": mode_name(self._filter),
             "samples": self._taps,
             "shadow_paints": self._paints,
+            "shadow_paints_last": int(self._paints_last),
             "shadow_reused": self._reuses,
             "shadow_draw_calls": self._draw_calls,
             "shadow_draw_calls_last": self._draw_calls_last,
@@ -1802,6 +1964,10 @@ class ShadowStage:
             "shadow_variance_inert": bool(self._variance_inert),
             "shadow_variance_raised": bool(self._variance_raised),
             "shadow_probe_ms": round(self._probe_ms, 4),
+            # The fidelity lane, beside the degrade lane: which rows cannot move this frame and the
+            # mechanism that says so. A caller that sees a row parked on a value it cannot read
+            # off the picture should find the sentence here rather than infer a fault.
+            "shadow_fidelity_notes": self.fidelity_notes(),
             "shadow_cpu_only": True,
         }
 
@@ -1982,6 +2148,10 @@ class ShadowStage:
             size=ARP_SHADOW_BLOCK_SIZE,
             usage=int(wgpu.BufferUsage.UNIFORM) | int(wgpu.BufferUsage.COPY_DST),
         )
+        # A buffer that has never been written holds whatever the driver handed out, not the
+        # block this stage last resolved, so the byte memo starts empty and the next publish
+        # writes for real.
+        self._block_bytes = b""
 
     def _ensure_scratch(self, draws: int) -> int:
         """Grow the per draw scratch to ``draws`` ranges plus the pass constants.
@@ -2761,7 +2931,7 @@ class ShadowStage:
                 "shadow casters truncated at %d of %d ranges" % (MAX_SHADOW_DRAWS, len(records))
             )
         self._blurred = False
-        self._write(self._block_buffer, np.asarray(volume.block, np.float32).tobytes())
+        self._publish_block_buffer()
         stride = self._ensure_scratch(count)
         groups = self._bind_groups(draws)
         drawn = self._paint_pass(encoder, groups, records[:count], stride, draws)
@@ -3058,6 +3228,21 @@ class ShadowStage:
         self._probe_ms += (time.perf_counter() - started) * 1000.0
         return field
 
+    def radius_texels(self, value: Optional[float] = None) -> float:
+        """``shadow.radius`` as the kernel the read library actually walks, in map texels.
+
+        The published row is a penumbra quoted against a map of :data:`SHADOW_RADIUS_REF`
+        edges, because a texel is a distance that moves with the fit and with
+        ``shadow.resolution`` while the softness a caller asked for does not.
+        ``arp_lib_shadow.wgsl`` applies that factor to the same number for the frame; this is the
+        probe's half of the law, so an acne or filter sweep measures the kernel the picture is
+        shaded with instead of a different one. ``value`` lets a caller sweep the row directly,
+        and it is scaled the same way: the entry is about the map, not about the parameter.
+        """
+        param = float(self._radius if value is None else value)
+        edge = int(self._res or self._res_wanted or DEFAULT_SHADOW_RESOLUTION)
+        return max(param, 0.0) * float(edge) / float(SHADOW_RADIUS_REF)
+
     def probe_scratch(
         self,
         *,
@@ -3074,7 +3259,7 @@ class ShadowStage:
         """
         return (
             _f32_bits(receiver),
-            _f32_bits(self._radius if radius is None else radius),
+            _f32_bits(self.radius_texels(radius)),
             _f32_bits(self._min_variance if min_variance is None else min_variance),
             _f32_bits(self._max_variance if max_variance is None else max_variance),
         )
