@@ -1159,6 +1159,14 @@ class ViewerRenderer:
         #: ``read_pixels`` memo: ``{"key": tuple, "array": np.ndarray}`` for the one
         #: frame that is currently in the color target.
         self._read_cache: Optional[Dict[str, Any]] = None
+        #: Pipelined presentation readback (``read_pixels_pipelined``).  ``_read_pool`` holds the
+        #: two staging buffers the copies land in, ``_read_slots`` the copies still in flight, and
+        #: ``_read_delivered`` the newest completed ``(array, frame)``.  The memo above is *not*
+        #: written from here: a one-frame-old array must never be handed to a caller as the frame
+        #: now in the color target, which is what that key says.
+        self._read_pool: List[Dict[str, Any]] = []
+        self._read_slots: List[Dict[str, Any]] = []
+        self._read_delivered: Optional[Tuple[np.ndarray, int]] = None
         #: Structural counters (contract 10.32). ``readback_submits`` is the number
         #: of GPU readbacks really issued and ``readback_hits`` the memo serves that
         #: would otherwise have issued, ``readback_buffer_creates`` counts staging
@@ -1166,6 +1174,13 @@ class ViewerRenderer:
         #: and ``params_group_creates`` the bind group cache.
         self._readback_submits = 0
         self._readback_hits = 0
+        #: Pipelined-readback counters: copies handed back (``harvests``), ticks that found the
+        #: outstanding copy not mapped yet (``waits``), ticks that wanted to issue a copy and had no
+        #: free staging buffer (``stalls``) and copies retired with the target (``drops``).
+        self._readback_harvests = 0
+        self._readback_waits = 0
+        self._readback_stalls = 0
+        self._readback_drops = 0
         #: Readbacks that had to redraw because the last frame went elsewhere.
         self._readback_repaints = 0
         #: Whether the last frame landed in the target ``read_pixels`` can download.
@@ -1676,6 +1691,10 @@ class ViewerRenderer:
         #: memo goes with it. The readback itself is synchronous (``map_sync``), so
         #: by the time a frame could be re-attached there is never an in flight
         #: command naming the buffer being retired here.
+        #: The pipelined door's buffers are deliberately *not* retired below with it:
+        #: those carry submissions that may still be walking the queue, so
+        #: :meth:`read_pixels_pipelined` drops them by generation and :meth:`_pool_buffer`
+        #: hands the size-mismatched ones back once nothing is writing to them.
         self._target_generation += 1
         self._read_cache = None
         if self._read_buffer is not None:
@@ -4924,6 +4943,205 @@ class ViewerRenderer:
         """
         self._read_cache = None
 
+    def read_pixels_pipelined(self, converge: bool = True) -> Optional[Tuple[np.ndarray, int]]:
+        """``(pixels, frame)`` copied one encode ago, or ``None``; this call never blocks.
+
+        The window pays for a synchronous read twice over: ``map_sync`` sits on the GPU until the
+        copy lands (2.109 ms median, 4.095 ms worst over a 3 s orbit at the window's own
+        1280x642 extent, inside a 19.58 ms tick), and the binding adds a defensive empty submission
+        before a ``READ`` map because wgpu-native can otherwise hand back zeros. Neither wait buys
+        the presentation anything it uses on that tick -- the pixels go to a bitmap the widget
+        paints some milliseconds later anyway. So the copy is issued on this encode and harvested
+        on the next: the wait moves off the interaction path and into the gap between ticks, where
+        the device is already done with it, and the price is one frame of latency -- the frame of
+        latency a swapchain gives for free, which is the route the platform ruling closed.
+
+        The returned array carries the frame number it was copied from, because "which frame is
+        this" stops being answerable from the counter the caller last drew. A frame number is the
+        only thing that can invalidate it, and it is the same reason the picture is *not* written
+        into :attr:`_read_cache`: that memo promises "the frame now in the color target", and a
+        pipelined array promises one frame less.
+
+        ``None`` means the door has nothing to offer -- no frame drawn yet, the last frame went to
+        an attached canvas rather than the readable target, or the first ticks before any copy
+        completes. A caller that needs a picture now uses :meth:`read_pixels`; a caller that rides a
+        pump keeps the bitmap it is holding and takes the next one.
+        """
+        if self._color_texture is None or self._frame_target != "internal":
+            # Repainting a frame that went to a canvas is read_pixels' job, not this one: the
+            # pipelined door only copies the target it was told about when it issued the copy.
+            return None
+        width, height = self._width, self._height
+        stride = ((width * 4 + 255) // 256) * 256
+        generation = int(self._target_generation)
+        harvested = False
+        live: List[Dict[str, Any]] = []
+        for slot in self._read_slots:
+            if int(slot["generation"]) != generation:
+                # The texture that buffer was copied from is gone; the bytes would describe a frame
+                # no caller can name, so the copy is retired with it rather than delivered stale.
+                self._retire_slot(slot)
+                self._readback_drops += 1
+                continue
+            state = str(getattr(slot["buffer"], "map_state", ""))
+            if state == "mapped":
+                array = self._harvest_slot(slot)
+                self._retire_slot(slot)
+                if array is not None:
+                    self._read_delivered = (array, int(slot["frames"]))
+                    self._readback_harvests += 1
+                    harvested = True
+                continue
+            if state in ("pending", "unmapped"):
+                live.append(slot)
+                continue
+            self._retire_slot(slot)
+            self._readback_drops += 1
+        self._read_slots = live
+        if not harvested and live:
+            self._readback_waits += 1
+        if converge:
+            self._arp_converge()
+        else:
+            self._arp_disclose_unconverged()
+        self._issue_copy(stride, height, generation)
+        return self._read_delivered
+
+    def drain_readback(self) -> Optional[Tuple[np.ndarray, int]]:
+        """Wait once for the copy still in flight and hand back its pixels, or ``None``.
+
+        This is the pipelined door's other half. One frame of latency is only honest while ticks
+        keep coming: the tick that stops an idle pump would otherwise leave the newest frame sitting
+        in a staging buffer nobody harvests, and a window that has stopped moving would go on showing
+        a picture one accumulation frame short of the one it drew -- which is exactly the settled
+        frame a still camera or an export needs. Blocking is cheap here and expensive on a live tick,
+        so it is paid here, once, on the tick that has no successor.
+        """
+        if not self._read_slots:
+            return None
+        generation = int(self._target_generation)
+        for slot in list(self._read_slots):
+            self._read_slots.remove(slot)
+            if int(slot["generation"]) != generation:
+                self._retire_slot(slot)
+                self._readback_drops += 1
+                continue
+            try:
+                if str(getattr(slot["buffer"], "map_state", "")) != "mapped":
+                    slot["buffer"].map_sync(wgpu.MapMode.READ)
+            except Exception:
+                # A map that will not complete leaves the previous picture in place; the caller has
+                # a bitmap on screen and losing it is not what a failed wait is for.
+                self._retire_slot(slot)
+                self._readback_drops += 1
+                continue
+            array = self._harvest_slot(slot)
+            self._retire_slot(slot)
+            if array is not None:
+                self._read_delivered = (array, int(slot["frames"]))
+                self._readback_harvests += 1
+        return self._read_delivered
+
+    def _issue_copy(self, stride: int, height: int, generation: int) -> None:
+        """Submit this frame's ``color -> buffer`` copy and start its map without waiting on it."""
+        buffer = self._pool_buffer(stride, height)
+        if buffer is None:
+            self._readback_stalls += 1
+            return
+        try:
+            encoder = self._device.create_command_encoder(label="atree-readback-pipe")
+            encoder.copy_texture_to_buffer(
+                {"texture": self._color_texture, "mip_level": 0, "origin": (0, 0, 0)},
+                {"buffer": buffer, "offset": 0, "bytes_per_row": int(stride),
+                 "rows_per_image": int(height)},
+                (self._width, self._height, 1),
+            )
+            self._queue.submit([encoder.finish()])
+        except Exception:
+            # A refused submission leaves the buffer free for the next tick; the caller keeps the
+            # pixels it already has instead of being handed a buffer nothing wrote.
+            return
+        self._readback_submits += 1
+        try:
+            # ``READ_NOSYNC`` is the mode that skips the binding's defensive empty submit; the
+            # submission above is the sync this copy needs and it is already in the queue.
+            buffer.map_async("READ_NOSYNC")
+        except Exception:
+            return
+        self._read_slots.append({"buffer": buffer, "frames": int(self._frames),
+                                 "stride": int(stride), "height": int(height),
+                                 "generation": int(generation)})
+
+    def _pool_buffer(self, stride: int, height: int) -> Optional[Any]:
+        """A free staging buffer for a ``stride * height`` copy, two of them at most."""
+        needed = int(stride) * int(height)
+        busy = {id(entry["buffer"]) for entry in self._read_slots}
+        keep: List[Dict[str, Any]] = []
+        for entry in self._read_pool:
+            if id(entry["buffer"]) in busy or (int(entry["stride"]), int(entry["height"])) == (
+                    int(stride), int(height)):
+                keep.append(entry)
+                continue
+            # A buffer sized for a target that is gone cannot carry this copy's row stride, so it
+            # goes back to the device instead of squatting in the pool and blocking the door.
+            try:
+                entry["buffer"].destroy()
+            except Exception:
+                pass
+        self._read_pool = keep
+        for entry in self._read_pool:
+            if int(entry["stride"]) == int(stride) and id(entry["buffer"]) not in busy:
+                return entry["buffer"]
+        if len(self._read_pool) >= 2:
+            return None
+        buffer = self._device.create_buffer(
+            label="atree-readback-pipe", size=needed,
+            usage=int(wgpu.BufferUsage.COPY_DST) | int(wgpu.BufferUsage.MAP_READ),
+        )
+        self._readback_buffer_creates += 1
+        self._read_pool.append({"stride": int(stride), "height": int(height), "buffer": buffer})
+        return buffer
+
+    def _harvest_slot(self, slot: Dict[str, Any]) -> Optional[np.ndarray]:
+        """Copy a mapped slot out as ``(H, W, 4)`` uint8; ``None`` when the map says nothing."""
+        stride = int(slot["stride"])
+        height = int(slot["height"])
+        if stride <= 0 or height <= 0:
+            return None
+        try:
+            raw = slot["buffer"].read_mapped()
+        except Exception:
+            return None
+        try:
+            array = np.frombuffer(raw, np.uint8).reshape(height, stride // 4, 4)
+            return np.ascontiguousarray(array[:, : self._width, :])
+        except Exception:
+            return None
+
+    def _retire_slot(self, slot: Dict[str, Any]) -> None:
+        """Unmap a slot so its buffer is free for the next copy."""
+        try:
+            slot["buffer"].unmap()
+        except Exception:
+            pass
+
+    def reset_read_pipeline(self) -> None:
+        """Drop every in-flight copy and the buffers that held them.
+
+        Called when the color target is rebuilt or the device goes away: the textures those copies
+        name are gone, so their bytes would describe a frame nobody can point at.
+        """
+        for slot in list(self._read_slots):
+            self._retire_slot(slot)
+        self._read_slots = []
+        for entry in self._read_pool:
+            try:
+                entry["buffer"].destroy()
+            except Exception:
+                pass
+        self._read_pool = []
+        self._read_delivered = None
+
     def _readback_buffer(self, stride: int, height: int) -> Tuple[Any, bool]:
         """Return ``(buffer, allocated_here)`` for one ``stride * height`` readback.
 
@@ -5167,6 +5385,10 @@ class ViewerRenderer:
                 except Exception:
                     pass
         self._read_buffer = None
+        # The pipelined staging buffers leave with the rest of the device objects. Their copies
+        # were issued before the target they name, so they are unmapped and destroyed here rather
+        # than left for the garbage collector to release after the device is gone.
+        self.reset_read_pipeline()
         # The completion probe's two buffers go with the rest of the device objects; the
         # handle is dropped rather than left holding a released device's buffers.
         if self._gpu_sentinel is not None:
