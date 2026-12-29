@@ -220,6 +220,9 @@ U32_LANES = {
     "tone.operator": 14,
     "shadow.mode": 15,
     "shadow.resolution": 16,
+    # ``vis.cells`` took lane 17 from ``reserved_17`` when the box cull landed
+    # (SPEC 14); the mirror tracks ``ARPPARAMS_FLAG_LANES`` like every other row.
+    "vis.cells": 17,
 }
 # Lanes 20..35: the four vec4 words of ``struct ArpParams``. ``params.py``
 # ARPPARAMS_VECTOR_LANES is the source of this order and ``arp_abi.wgsl`` declares
