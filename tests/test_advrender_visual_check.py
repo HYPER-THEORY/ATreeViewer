@@ -779,6 +779,83 @@ class DefectTest(unittest.TestCase):
         self.assertEqual(TOOL.MIN_EDGE_RATIO, 0.75)
 
 
+class FormationTest(unittest.TestCase):
+    """An ARP-on frame and a shipped channel frame are not two sharpness levels of one picture.
+
+    ``mesh_off`` at ``channel base_color`` is the UNLIT albedo; an ARP frame cannot answer a channel
+    and is always the light, the AO composite, the tone operator and an AA stage on top of the same
+    surface. A ratio across the two measures that chain, and it flips sign with the subject, so the
+    harness has to say so rather than print a number a reader will call a blur.
+    """
+
+    def _row(self, **over):
+        row = {"name": "s", "requests": [], "ignored": [], "refused": [],
+               "metrics": {"coverage": 0.12, "edge_energy": 2.6, "black_fraction": 0.0002,
+                           "alpha0_fraction": 0.0, "alpha0_pixels": 0,
+                           "mean_rgb": [90, 102, 116], "distinct_rgb_bins": 205}}
+        row.update(over)
+        return row
+
+    def test_the_two_formations_are_named_by_the_arp_mode(self) -> None:
+        self.assertEqual(TOOL.formation_of(False), TOOL.FORMATION_UNLIT)
+        self.assertEqual(TOOL.formation_of(True), TOOL.FORMATION_LIT)
+        self.assertEqual(TOOL.formation_of(0), TOOL.FORMATION_UNLIT)
+
+    def test_a_pair_of_the_same_formation_is_a_fair_comparison(self) -> None:
+        left = self._row(name="a", formation=TOOL.FORMATION_LIT)
+        right = self._row(name="b", formation=TOOL.FORMATION_LIT)
+        self.assertEqual(TOOL.cross_formation_note(left, right), "")
+        self.assertEqual(TOOL.cross_formation_note(left, None), "")
+
+    def test_a_row_without_a_formation_lane_convicts_nothing(self) -> None:
+        """A manifest written before the lane existed must not be read as a cross-formation claim."""
+        self.assertEqual(TOOL.cross_formation_note(self._row(), self._row()), "")
+        self.assertEqual(TOOL.cross_formation_note(
+            self._row(formation=TOOL.FORMATION_LIT), self._row()), "")
+
+    def test_the_note_names_both_states_and_the_baseline_to_use(self) -> None:
+        row = self._row(name="mesh_on", formation=TOOL.FORMATION_LIT)
+        ref = self._row(name="mesh_off", formation=TOOL.FORMATION_UNLIT)
+        note = TOOL.cross_formation_note(row, ref)
+        self.assertIn("mesh_on", note)
+        self.assertIn("mesh_off", note)
+        self.assertIn(TOOL.FORMATION_LIT, note)
+        self.assertIn(TOOL.FORMATION_UNLIT, note)
+        self.assertIn("--reference", note)
+        self.assertEqual(TOOL.one_line(note), note, "the note is one line, as every message must be")
+        self.assertTrue(note.isascii(), "the note is ASCII: %r" % note)
+
+    def test_an_edge_violation_across_formations_says_so(self) -> None:
+        thresholds = {"min_edge_ratio": 0.75}
+        ref = self._row(name="mesh_off", formation=TOOL.FORMATION_UNLIT,
+                        metrics=dict(self._row()["metrics"], edge_energy=5.0617))
+        soft = self._row(name="mesh_on", formation=TOOL.FORMATION_LIT,
+                         metrics=dict(self._row()["metrics"], edge_energy=2.5751))
+        out = TOOL.threshold_violations(soft, ref, thresholds)
+        self.assertEqual(len(out), 1, out)
+        self.assertIn("floor 0.7500", out[0])
+        self.assertIn("two image formations", out[0], out[0])
+
+    def test_an_edge_violation_within_one_formation_is_the_plain_sentence(self) -> None:
+        """The gate a fixer bisects against is ARP against ARP, and it carries no caveat."""
+        thresholds = {"min_edge_ratio": 0.75}
+        ref = self._row(name="arp_bare", formation=TOOL.FORMATION_LIT,
+                        metrics=dict(self._row()["metrics"], edge_energy=5.5413))
+        soft = self._row(name="mesh_on", formation=TOOL.FORMATION_LIT,
+                         metrics=dict(self._row()["metrics"], edge_energy=2.5751))
+        out = TOOL.threshold_violations(soft, ref, thresholds)
+        self.assertEqual(len(out), 1, out)
+        self.assertNotIn("formation", out[0], out[0])
+
+    def test_an_unknown_formation_leaves_the_message_exactly_as_it_was(self) -> None:
+        """Rows built by an older capture have no lane; their violation text must not drift."""
+        thresholds = {"min_edge_ratio": 0.75}
+        ref = self._row(name="ref", metrics=dict(self._row()["metrics"], edge_energy=2.6))
+        soft = self._row(name="s", metrics=dict(self._row()["metrics"], edge_energy=1.3))
+        self.assertEqual(TOOL.threshold_violations(soft, ref, thresholds),
+                         ["s edge energy 1.3 is 0.5000 of the reference 2.6, floor 0.7500"])
+
+
 class FrameMetricsTest(unittest.TestCase):
     """:func:`frame_metrics` is the row a reviewer checks against the PNG, so it is checked here."""
 
