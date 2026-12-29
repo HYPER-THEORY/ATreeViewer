@@ -1347,6 +1347,18 @@ class ShadowStage:
         # -- the reuse cache, SPEC section 5.3 ---------------------------
         self._painted_for: Optional[Tuple[Any, ...]] = None
 
+        # The caster-feature cache behind ``shadow.normal_bias``'s unit. The walk under
+        # :func:`caster_feature_size` is O(records) with an ``np.asarray`` and a ``np.min``
+        # per record, which at the shipped 292-caster scene measures ~1.0 ms of every
+        # encode -- and its answer is a function of the caster set alone, so it is memoised
+        # against the same inputs the map cache trusts, with the light joined on because a
+        # light change must invalidate. :meth:`_caster_feature` owns the key; ``reset`` and
+        # :meth:`dispose` drop the pair the way they drop the map key.
+        self._feature_cache: Optional[Tuple[Tuple[Any, ...], Optional[float]]] = None
+        self._feature_walks = 0
+        self._feature_hits = 0
+        self._feature_ms = 0.0
+
         # -- accounting --------------------------------------------------
         self._paints = 0
         self._reuses = 0
@@ -1652,6 +1664,66 @@ class ShadowStage:
             )
         return fitted, fitted_radius, unit
 
+    def _caster_feature(
+        self, draws: Any, ctx: Any, state: Dict[str, Any]
+    ) -> Optional[float]:
+        """:func:`caster_feature_size` for this frame's casters, memoised against its inputs.
+
+        The walk is O(records) with an ``np.asarray`` and a ``np.min`` per record, which at
+        the shipped 292-caster scene is about a millisecond of every encode on this machine
+        -- the largest single addressable line item in the ARP host frame -- and its answer
+        is a function of the caster list alone. So the value is cached behind change
+        detection in the shape the visibility stage's plan cache uses: a key naming the
+        draw set, the content revision, the draw signature and the light, and the cached
+        pair replaced wholesale on a miss.
+
+        The key is deliberately at least as strong as the map reuse key's scene half.
+        ``cache_revision_of(ctx)`` and ``_draw_signature(draws)`` are the two members
+        :meth:`_cache_key` trusts for "the casters changed", so a scene change this cache
+        could miss is a scene change the map cache would miss too -- there is no failure
+        here that the shipped covenant does not already own -- and ``_draw_signature``
+        holding the buffers keeps an ``id(draws)`` from being answered by an unrelated later
+        allocation that reused the address. The light direction is joined even though a
+        caster's box does not depend on it: a light change repaints the map anyway, so
+        re-deriving the feature on the frames that already pay for a paint costs nothing,
+        and it makes "a light change invalidates" a property of the code rather than of an
+        argument about geometry.
+
+        The seam stays honest: :meth:`encode` reaches the walk only through this method, and
+        this method reaches it through the module name, so an instrument that wraps
+        :func:`caster_feature_size` still sees every walk the stage does and none of the
+        frames it now skips. ``shadow_feature_walks`` and ``shadow_feature_hits`` count the
+        two outcomes and ``shadow_feature_ms`` brackets the walks.
+        """
+        direction = _param_value(state, "light.dir", None)
+        if direction is None:
+            light: Optional[Tuple[Any, ...]] = None
+        else:
+            try:
+                # The same 1e-5 quantisation ``ShadowVolume.dir_hash`` uses, so a state that
+                # hands the direction back at a different float spelling still hits.
+                light = tuple(
+                    int(round(float(part) * 100000.0)) for part in direction
+                )
+            except (TypeError, ValueError):
+                light = (str(direction),)
+        key = (
+            id(draws),
+            cache_revision_of(ctx),
+            _draw_signature(draws),
+            light,
+        )
+        cached = self._feature_cache
+        if cached is not None and cached[0] == key:
+            self._feature_hits += 1
+            return cached[1]
+        started = time.perf_counter()
+        value = caster_feature_size(draws)
+        self._feature_ms += (time.perf_counter() - started) * 1000.0
+        self._feature_walks += 1
+        self._feature_cache = (key, value)
+        return value
+
     def encode(self, encoder: Any, ctx: Any, targets: Any) -> None:
         """Record one frame's shadow work into ``encoder``.
 
@@ -1684,7 +1756,7 @@ class ShadowStage:
                 return
             center, radius, unit = self._fit_bounds(ctx, state)
             draws = getattr(ctx, "draws", None)
-            feature = caster_feature_size(draws)
+            feature = self._caster_feature(draws, ctx, state)
             # One edge for the whole frame. The reuse key, the volume the shading pass reads and
             # the attachments that get painted are all decided from this number, because a key
             # built on the request and a map built on the old allocation is exactly how a
@@ -2104,6 +2176,19 @@ class ShadowStage:
             "shadow_paints": self._paints,
             "shadow_paints_last": int(self._paints_last),
             "shadow_reused": self._reuses,
+            # The caster-feature cache: walks (misses), hits (frames the walk was skipped
+            # on), the CPU milliseconds the walks cost, and the value itself so a reader
+            # can check a cached answer against a fresh derivation without wrapping the
+            # module seam. ``shadow_bias_unit``/``shadow_bias_sized_by`` remain the pair
+            # that says what the value was spent on.
+            "shadow_feature_walks": self._feature_walks,
+            "shadow_feature_hits": self._feature_hits,
+            "shadow_feature_ms": round(self._feature_ms, 4),
+            "shadow_feature": (
+                None if self._feature_cache is None
+                else None if self._feature_cache[1] is None
+                else round(float(self._feature_cache[1]), 6)
+            ),
             "shadow_draw_calls": self._draw_calls,
             "shadow_draw_calls_last": self._draw_calls_last,
             "shadow_skipped_draws": self._skipped_draws,
@@ -2194,6 +2279,10 @@ class ShadowStage:
         if self._painted_for is not None:
             self._notes.append("shadow map cache dropped: %s" % one_line(reason)[:96])
         self._painted_for = None
+        # The feature cache rides the same covenant as the map key: an action that refuses
+        # to vouch for the map's contents cannot vouch for the walk's either, and the cost
+        # of one re-derivation on a frame that is about to repaint is nothing.
+        self._feature_cache = None
 
     def dispose(self) -> None:
         """Release every texture, buffer, layout, bind group and pipeline made here."""
@@ -2228,6 +2317,7 @@ class ShadowStage:
         self._modules.clear()
         self._volume = None
         self._painted_for = None
+        self._feature_cache = None
 
     # -- allocation -------------------------------------------------------
 

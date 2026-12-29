@@ -3306,6 +3306,200 @@ class ShadowFrameTest(_DeviceCase):
                         "turning the shadow on brightened %d texels by more than 8 luma" % brighter)
 
 
+class ShadowFeatureCacheTest(_DeviceCase):
+    """The caster-feature walk is memoised, and the memo answers exactly the walk.
+
+    :func:`caster_feature_size` is O(records) with an ``np.asarray`` and a ``np.min`` per
+    record, so ``ShadowStage.encode`` caches the answer behind change detection. The two
+    things this class owes the covenant: a steady session must stop re-deriving the value
+    (that is the milliseconds the cache exists for), and every change the routing names --
+    the light direction, then the scene's content -- must re-derive it, with the recomputed
+    value equal to what an uncached walk of the same casters answers. Every case renders
+    real frames through the shipped renderer, and the fresh derivation is the module
+    function itself called on the draw set the stage was last handed, captured by wrapping
+    the module seam the stage reaches the walk through.
+
+    The fixture is :class:`ShadowFrameTest`'s wall and cube, chosen for a second reason:
+    the wall is a flat plane, so its box has zero thickness and the walk skips it, while
+    the cube is a 0.35-half solid. With both casters the walk answers the cube's thickness;
+    with the cube removed the walk answers ``None`` -- a scene change that moves the answer,
+    not only the key.
+    """
+
+    def setUp(self):
+        super().setUp()
+        from atreeviewer.render import _fake, camera_util
+        from atreeviewer.render.advrender import params as params_mod
+        from atreeviewer.render.geometry import RenderItem
+
+        self._fake = _fake
+        self._RenderItem = RenderItem
+        self.device = _STATE["device"]
+        self._ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        self._materials = _fake.material_table(count=1)
+        self._wall = _fake.uv_plane_geometry(representation_index=10, half_x=FRAME_HALF_X,
+                                             half_y=FRAME_HALF_Y, z=FRAME_WALL_Z)
+        self._cube = _fake.cube_geometry(representation_index=11, half=FRAME_CUBE_HALF)
+        corners = [np.asarray(geometry.bounds, np.float32).reshape(2, 3)
+                   for geometry in (self._wall, self._cube)]
+        bounds = np.stack([np.minimum(corners[0][0], corners[1][0]),
+                           np.maximum(corners[0][1], corners[1][1])])
+        camera = camera_util.fit_view(bounds, float(FRAME_WIDTH) / float(FRAME_HEIGHT))
+        self._camera = camera
+        norm = math.sqrt(sum(component * component for component in FRAME_LIGHT))
+        self._light = tuple(component / norm for component in FRAME_LIGHT)
+        state = dict(params_mod.defaults())
+        state.update({
+            "light.dir": self._light,
+            "ground.enable": False,
+            "taa.enable": False,
+            "shadow.resolution": 512,
+        })
+        self._state = state
+        # The seam recorder. The stage reaches the walk through the module name, so this
+        # wrapper sees every walk the stage does and none of the frames it now skips, and
+        # it keeps the draw set each walk was handed -- what the fresh uncached derivation
+        # below runs on. Restored in the cleanup so no other case meets the wrapper.
+        self._walked_draws = []
+        self._original_cfs = shadow_mod.caster_feature_size
+
+        def _record(draws):
+            self._walked_draws.append(draws)
+            return self._original_cfs(draws)
+
+        shadow_mod.caster_feature_size = _record
+        self.addCleanup(self._restore_seam)
+
+    def _restore_seam(self):
+        shadow_mod.caster_feature_size = self._original_cfs
+
+    def _session(self, with_cube):
+        from atreeviewer.render.offscreen import make_renderer
+
+        renderer = make_renderer(FRAME_WIDTH, FRAME_HEIGHT, device=self.device)
+        self.addCleanup(renderer.dispose)
+        items = [self._RenderItem(
+            geo=renderer.geometry_cache.upload(self._wall, self._ident), node=20,
+            representation_index=10)]
+        if with_cube:
+            items.append(self._RenderItem(
+                geo=renderer.geometry_cache.upload(self._cube, self._ident), node=11,
+                representation_index=11))
+        renderer.set_materials(self._materials)
+        renderer.set_items(items)
+        renderer.set_camera(*self._camera[:3])
+        renderer.set_arp_params(dict(self._state))
+        renderer.set_arp_enabled(True)
+        return renderer
+
+    def _render(self, renderer):
+        from atreeviewer.render.offscreen import render_to_array
+
+        pixels = render_to_array(renderer)
+        self.assertEqual(pixels.shape, (FRAME_HEIGHT, FRAME_WIDTH, 4))
+        return pixels
+
+    def _stage(self, renderer):
+        stage = renderer._arp.stage("shadow")
+        self.assertIsNotNone(stage, "the frame carried no shadow stage to read")
+        return stage
+
+    def _published(self, stage):
+        value = stage.stats().get("shadow_feature")
+        self.assertIsNotNone(value,
+                             "the stage published no caster feature at all: %s"
+                             % stage.stats())
+        return value
+
+    def test_01_a_steady_session_walks_once_and_caches_the_rest(self):
+        renderer = self._session(True)
+        self._render(renderer)
+        stage = self._stage(renderer)
+        stats = stage.stats()
+        self.assertEqual(stats.get("shadow_feature_walks"), 1,
+                         "the first frame did not walk the casters: %s" % stats)
+        self.assertEqual(stats.get("shadow_feature_hits"), 0,
+                         "the first frame hit a cache nothing had filled: %s" % stats)
+        published = self._published(stage)
+        fresh = self._original_cfs(self._walked_draws[-1])
+        self.assertEqual(published, round(float(fresh), 6),
+                         "the published feature is not the walk's own answer")
+        # The second frame of an unchanged session must not pay the walk again.
+        self._render(renderer)
+        stats = stage.stats()
+        self.assertEqual(stats.get("shadow_feature_walks"), 1,
+                         "an unchanged frame re-derived the caster feature: %s" % stats)
+        self.assertEqual(stats.get("shadow_feature_hits"), 1,
+                         "the second frame did not take the cached answer: %s" % stats)
+        self.assertEqual(self._published(stage), published,
+                         "the cached value drifted without any input moving")
+
+    def test_02_a_light_change_invalidates_the_cache(self):
+        renderer = self._session(True)
+        self._render(renderer)
+        stage = self._stage(renderer)
+        self.assertEqual(stage.stats().get("shadow_feature_walks"), 1)
+        before = self._published(stage)
+        # Rotate the light well away from the fixture's own, through the same door a panel
+        # push uses. A caster box does not depend on the light, so the recomputed value
+        # must still equal the fresh derivation -- the point of the assert is that the
+        # cache answers for the *new* key rather than replaying the old value.
+        moved = (self._light[2], self._light[0], self._light[1])
+        norm = math.sqrt(sum(component * component for component in moved))
+        state = dict(self._state)
+        state["light.dir"] = tuple(component / norm for component in moved)
+        renderer.set_arp_params(state)
+        self._render(renderer)
+        stats = stage.stats()
+        self.assertEqual(stats.get("shadow_feature_walks"), 2,
+                         "a light change did not re-derive the caster feature: %s" % stats)
+        fresh = self._original_cfs(self._walked_draws[-1])
+        self.assertEqual(self._published(stage), round(float(fresh), 6),
+                         "the recomputed feature is not the uncached derivation")
+
+    def test_03_a_scene_change_invalidates_the_cache_and_moves_the_answer(self):
+        renderer = self._session(True)
+        self._render(renderer)
+        stage = self._stage(renderer)
+        with_cube = self._published(stage)
+        fresh = self._original_cfs(self._walked_draws[-1])
+        self.assertEqual(with_cube, round(float(fresh), 6))
+        self.assertAlmostEqual(with_cube, 2.0 * FRAME_CUBE_HALF, places=5,
+                               msg="the cube's own thickness is not what the walk answered")
+        # Drop the cube: a new draw set, a new content revision, and a walk whose answer
+        # genuinely changes -- the flat wall has no thickness, so the walk answers None and
+        # the caller falls back to the scene radius.
+        renderer.set_items([self._RenderItem(
+            geo=renderer.geometry_cache.upload(self._wall, self._ident), node=20,
+            representation_index=10)])
+        self._render(renderer)
+        stats = stage.stats()
+        self.assertEqual(stats.get("shadow_feature_walks"), 2,
+                         "a scene change did not re-derive the caster feature: %s" % stats)
+        fresh = self._original_cfs(self._walked_draws[-1])
+        self.assertIsNone(fresh,
+                          "the wall-only walk should skip a zero-thickness caster: %r" % fresh)
+        self.assertIsNone(stage.stats().get("shadow_feature"),
+                          "the scene change left the previous scene's feature published: %s"
+                          % stage.stats())
+
+    def test_04_reset_drops_the_cache_with_the_map_key(self):
+        renderer = self._session(True)
+        self._render(renderer)
+        stage = self._stage(renderer)
+        self.assertEqual(stage.stats().get("shadow_feature_walks"), 1)
+        # A cache-dropping action refuses to vouch for the map's contents; the feature
+        # cache rides the same covenant, so the next frame re-derives even though the
+        # steady key is unchanged.
+        stage.reset("the case asked")
+        self._render(renderer)
+        stats = stage.stats()
+        self.assertEqual(stats.get("shadow_feature_walks"), 2,
+                         "a reset did not drop the caster-feature cache: %s" % stats)
+        fresh = self._original_cfs(self._walked_draws[-1])
+        self.assertEqual(self._published(stage), round(float(fresh), 6))
+
+
 #: The margin cutout fixture. The card is a UV plane whose u sweeps with world x, so a
 #: texture split down its middle cuts the card down the middle too; the wall behind it is
 #: deliberately small, because the wall's own depth spread along the tilted light grows with
