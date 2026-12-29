@@ -750,7 +750,8 @@ class ArpVisibilityStage(_RasterStage):
         self._cell_pipeline: Any = None
         self._cell_pipelines: Dict[Any, Any] = {}
         self._cells_off = False
-        self._cell_stream_buffer: Any = None
+        self._cell_args_buffer: Any = None
+        self._cell_list_buffer: Any = None
         self._cell_rows_buffer: Any = None
         self._cell_counts_buffer: Any = None
         self._cell_bases_buffer: Any = None
@@ -808,28 +809,26 @@ class ArpVisibilityStage(_RasterStage):
         self._indexed_group0 = None
         self._instance_buffer = None
         self._placements = None
+        self._lane_base = 0
+        self._instance_payload = None
+        self._lane_payload = None
+        # The cell form's groups and buffers name this set's merged streams and this set's
+        # box count, so they go in the set bucket with ``_g0`` -- and the attributes have to
+        # forget them in the same breath ``_set_objects`` releases them, because
+        # ``_block_buffer`` reuses a cached buffer on a size match and a size match against a
+        # destroyed buffer is exactly the reuse that turns into a device error on the frame
+        # after a set switch. The row table goes too because it is derived from the record
+        # list: a memo of the old table would size the new buffers and hand the dispatch a
+        # row number that now names a different geometry.
         self._cell_group0 = None
         self._cull_group = None
         self._scan_group = None
-        self._cell_stream_buffer = None
+        self._cell_args_buffer = None
+        self._cell_list_buffer = None
         self._cell_rows_buffer = None
         self._cell_counts_buffer = None
         self._cell_bases_buffer = None
         self._cell_scratch_buffer = None
-        self._cell_entries = ()
-        self._cell_row_set = frozenset()
-        self._cell_grid = (0, 0)
-        self._lane_base = 0
-        self._instance_payload = None
-        self._lane_payload = None
-        # The cell form's two bind groups and its two buffers name this set's merged streams and
-        # this set's box list, so they go in the set bucket with ``_g0``. The row table goes
-        # because it is derived from the record list: a memo of the old table would size the new
-        # buffers and hand the dispatch a row number that now names a different geometry.
-        self._cell_stream_buffer = None
-        self._cell_rows_buffer = None
-        self._cell_group0 = None
-        self._cull_group = None
         self._cell_entries = ()
         self._cell_row_set = frozenset()
         self._cell_grid = (0, 0)
@@ -1199,23 +1198,21 @@ class ArpVisibilityStage(_RasterStage):
                 compute={"module": self._cull_module, "entry_point": "cs_cell_cull"}))
             # Group 0 of the scan and gather dispatches: the counts they both read, the bases
             # the scan writes and the gather reads, the staging the cull filled, the draw
-            # argument block whose instance count lane the scan computes, and the row table
-            # both gather workgroups walk. One layout, two pipelines.
+            # arguments whose instance count lane the scan computes, the row table both gather
+            # workgroups walk, and the packed list the gather fills. One layout, two pipelines.
             scan_layout = self._track(self._device.create_bind_group_layout(
                 label="arp-visibility-cell-scan",
                 entries=[
                     _buffer_entry(0, _CS, 4, storage),
                     _buffer_entry(1, _CS, 4, rw),
                     _buffer_entry(2, _CS, 8, rw),
-                    # The instance list and its count: written, not read, so this one is not
-                    # a ``read_only_storage`` entry. The minimum is the argument block plus ONE
-                    # list element, not the block alone: the module's ``ArpCellStream`` ends in an
-                    # unbound array, so wgpu sizes the binding at 16 + 8 and a layout that names
-                    # 16 does not match the shader, which reads as binding 3 being absent.
-                    # A set that offered no box never binds it at all, and a set that did has
-                    # room for every box it offered.
-                    _buffer_entry(3, _CS, CELL_ARGS_BYTES + CELL_RECORD_BYTES, rw),
+                    # The four draw_indirect arguments, written by the scan dispatch, read by
+                    # nothing here: the indirect draw reads the buffer itself.
+                    _buffer_entry(3, _CS, CELL_ARGS_BYTES, rw),
                     _buffer_entry(4, _CS, CELL_ROW_BYTES, storage),
+                    # The packed list, written and never read here: the cell raster's own
+                    # binding reads it in the render pass that follows.
+                    _buffer_entry(5, _CS, CELL_RECORD_BYTES, rw),
                 ]))
             self._scan_layout = scan_layout
             self._scan_pipeline_layout = self._track(self._device.create_pipeline_layout(
@@ -1299,7 +1296,19 @@ class ArpVisibilityStage(_RasterStage):
         The list and the scratch are sized for the worst case -- every box surviving -- so no
         dispatch can write past the list it was handed and a capacity surprise is impossible by
         construction rather than by a count the host cannot see. The ``INDIRECT`` usage is what
-        lets the same stream buffer carry the ``draw_indirect`` arguments the scan computes.
+        lets the draw read its arguments from the 16 byte block the scan dispatch computes.
+
+        The arguments and the list are TWO buffers, and that is an alignment answer, not a
+        taste: a storage binding whose resource carries an offset has to respect the device's
+        ``min_storage_buffer_offset_alignment`` (measured, 32 bytes on this card), and the list
+        would start 16 bytes into a shared buffer. Two whole-buffer bindings carry no offset,
+        so no device limit has a say. The first cut bound one buffer with the list at byte 16
+        and the card refused the bind group outright; an earlier cut bound one buffer with the
+        list at byte 0 and the argument block aliased into ``arp_cells[0]`` -- row 36 of the
+        table read as corner records, the real last survivor off the end of what is drawn, and
+        1,297 texels of the reference frame gone while every counter said all five staged
+        boxes were submitted. Whole buffer, own binding: the aliasing is not possible and the
+        offset is not a number the host has to get right.
 
         The argument block is written ONCE here and never again: lanes 0, 2 and 3 (a box's 36
         vertex slots, first vertex 0, first instance 0) belong to the draw set and never change
@@ -1307,24 +1316,15 @@ class ArpVisibilityStage(_RasterStage):
         the GPU by ``_encode_cull``'s clear and computed by the bases dispatch. A per frame CPU
         write of that 16 byte block would race the still in flight frame whose bases dispatch is
         writing the same lane, and a lost reset does not fail, it draws stale boxes forever.
-
-        Binding 7 of the cell raster's group 0 is THE LIST, not the stream's byte 0: the packed
-        survivor list starts at ``CELL_ARGS_BYTES`` where the ``draw_indirect`` argument block
-        ends, and ``arp_vis_cells.wgsl``'s ``arp_cells`` is declared as the list alone. A binding
-        at offset 0 hands the shader the argument block as ``arp_cells[0]`` -- row 36 of the
-        table, a garbage row the raster reads as corner records at vertex 0 of the merged
-        stream -- while the real last survivor is never drawn at all, because every index the
-        shader computes is shifted one list slot off the end of what was drawn. That aliasing is
-        what over culled the reference frame: the attachment lost 1,297 texels while every
-        counter said all five staged boxes were submitted. The offset here and the shader's
-        declaration are one contract, and ``tests/test_advrender_visibility.py`` pins it.
         """
         if not entries:
             return
         boxes = sum(int(entry[1]) for entry in entries)
         usages = int(wgpu.BufferUsage.STORAGE) | int(wgpu.BufferUsage.INDIRECT)
-        stream = self._block_buffer("_cell_stream_buffer", "arp-visibility-cell-stream",
-                                    CELL_ARGS_BYTES + CELL_RECORD_BYTES * boxes, usages)
+        args = self._block_buffer("_cell_args_buffer", "arp-visibility-cell-args",
+                                  CELL_ARGS_BYTES, usages)
+        boxes_buf = self._block_buffer("_cell_list_buffer", "arp-visibility-cell-list",
+                                       CELL_RECORD_BYTES * boxes, int(wgpu.BufferUsage.STORAGE))
         rows = self._block_buffer("_cell_rows_buffer", "arp-visibility-cell-rows",
                                   CELL_ROW_BYTES * len(entries),
                                   int(wgpu.BufferUsage.STORAGE))
@@ -1337,18 +1337,17 @@ class ArpVisibilityStage(_RasterStage):
                                      CULL_BLOCK * CELL_RECORD_BYTES * blocks,
                                      int(wgpu.BufferUsage.STORAGE))
         self._write(rows, _cell_row_payload(entries))
-        self._write(stream, struct.pack("<4I", CELL_INDICES, 0, 0, 0))
+        self._write(args, struct.pack("<4I", CELL_INDICES, 0, 0, 0))
         self._cell_group0 = self._track_set(self._device.create_bind_group(
             label="arp-visibility-g0-cells-group",
             layout=self._cell_layout0,
             entries=[
                 {"binding": 0, "resource": self._camera_buffer},
                 {"binding": 4, "resource": buffers["table_buffer"]},
-                # Byte 0 of this buffer is the draw_indirect argument block the GPU owns; the
-                # list the raster reads starts after it. Binding the buffer whole would alias
-                # the argument block into ``arp_cells[0]`` (see the docstring).
-                {"binding": 7, "resource": {"buffer": stream, "offset": CELL_ARGS_BYTES,
-                                            "size": stream.size - CELL_ARGS_BYTES}},
+                # The list, bound WHOLE: the buffer is the list and nothing else, so the
+                # shader's ``arp_cells[0]`` is the first survivor and not a lane of a
+                # neighbouring block (see the docstring for the aliasing this replaces).
+                {"binding": 7, "resource": boxes_buf},
             ],
         ))
         self._cull_group = self._track_set(self._device.create_bind_group(
@@ -1371,8 +1370,9 @@ class ArpVisibilityStage(_RasterStage):
                 {"binding": 0, "resource": counts},
                 {"binding": 1, "resource": bases},
                 {"binding": 2, "resource": scratch},
-                {"binding": 3, "resource": stream},
+                {"binding": 3, "resource": args},
                 {"binding": 4, "resource": rows},
+                {"binding": 5, "resource": boxes_buf},
             ],
         ))
         self._cell_entries = entries
@@ -1380,7 +1380,8 @@ class ArpVisibilityStage(_RasterStage):
         self._counters["cell_rows"] = len(entries)
         self._counters["cell_boxes"] = boxes
         self._counters["cell_blocks"] = blocks
-        self._counters["cell_stream_bytes"] = stream.size
+        self._counters["cell_args_bytes"] = args.size
+        self._counters["cell_list_bytes"] = boxes_buf.size
         self._counters["cell_rows_bytes"] = rows.size
         self._counters["cell_scratch_bytes"] = scratch.size
 
@@ -1403,13 +1404,13 @@ class ArpVisibilityStage(_RasterStage):
         overwrite is redundant and cheap, and it is what makes a dead pass fail the frame
         instead of silently resubmitting stale geometry.
         """
-        if not self._cell_entries or self._cell_stream_buffer is None:
+        if not self._cell_entries or self._cell_args_buffer is None:
             return False
         started = time.perf_counter()
         try:
             # Bytes [4, 8) of the argument block: lane 1, the instance count, and only lane 1.
             # Both numbers are 4 because a u32 lane is 4 bytes and lane 1 starts at 4.
-            encoder.clear_buffer(self._cell_stream_buffer, 4, 4)
+            encoder.clear_buffer(self._cell_args_buffer, 4, 4)
             compute = encoder.begin_compute_pass(label="arp_vis_cull")
             try:
                 rows_n, blocks_n = self._cell_grid
@@ -1447,7 +1448,7 @@ class ArpVisibilityStage(_RasterStage):
         """
         render_pass.set_pipeline(self._cell_pipeline)
         render_pass.set_bind_group(0, self._cell_group0)
-        render_pass.draw_indirect(self._cell_stream_buffer, 0)
+        render_pass.draw_indirect(self._cell_args_buffer, 0)
         self._counters["cell_calls"] = self._counters.get("cell_calls", 0) + 1
         return len(self._cell_entries)
 

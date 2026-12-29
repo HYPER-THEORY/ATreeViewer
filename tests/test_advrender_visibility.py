@@ -2180,14 +2180,19 @@ class ArpVisibilityCellTest(unittest.TestCase):
         self.assertEqual(raster_module.CELL_ROW_BYTES, 4 * 4)
         self.assertEqual(raster_module.CELL_RECORD_BYTES, 2 * 4)
         self.assertEqual(raster_module.CELL_ARGS_BYTES, 4 * 4)
-        self.assertIn("cells: array<vec2<u32>>", cull_code)
-        # The draw arguments are plain u32 now, and the count lane is the bases dispatch's
-        # output rather than an atomic the scheduler races on: the packed list is a function
-        # of the table order alone, which is what makes the form reproducible.
+        # The draw arguments are plain u32 and the count lane is the bases dispatch's output
+        # rather than an atomic the scheduler races on: the packed list is a function of the
+        # table order alone, which is what makes the form reproducible.
         self.assertIn("args: array<u32, 4>", cull_code)
         self.assertNotIn("atomic", cull_code,
                          "the cull module still holds an atomic, so its output order is not "
                          "a function of the table")
+        # The draw arguments and the survivor list are TWO buffers, bound whole: a storage
+        # binding with an offset has to respect min_storage_buffer_offset_alignment (measured,
+        # 32 bytes on the reference card) and the list would start 16 bytes into a shared one.
+        self.assertNotIn("cells: array<vec2<u32>>", cull_code)
+        self.assertIn("arp_list: array<vec2<u32>>", cull_code)
+        self.assertIn("arp_args: array<u32, 4>", cull_code)
         # The three dispatches are all present and in one module: the corner test, the
         # exclusive prefix that turns its per block counts into bases, and the gather.
         for entry in ("cs_cell_cull", "cs_cell_bases", "cs_cell_compact"):
@@ -2322,6 +2327,12 @@ class ArpVisibilityCellTest(unittest.TestCase):
         # workgroup exclusive prefix over the per block counts, then the same gather grid as
         # the cull packing the staging into the list. All inside ONE pass, before the draw.
         self.assertEqual(dispatch, [(2, 1, 1), (1, 1, 1), (2, 1, 1)], ops)
+        # The indirect draw reads the 16 byte argument buffer, byte 0 -- the buffer whose
+        # lane 1 the scan dispatch wrote, and not the list buffer the raster binds.
+        indirect = [args for name, args in ops if name == "draw_indirect"]
+        self.assertEqual(len(indirect), 1, ops)
+        self.assertIs(indirect[0][0], stage._cell_args_buffer, ops)
+        self.assertEqual(indirect[0][1], 0, ops)
 
     def test_the_host_touches_the_instance_count_lane_on_the_gpu_and_once(self):
         # type: () -> None
@@ -2335,17 +2346,17 @@ class ArpVisibilityCellTest(unittest.TestCase):
         device = _FeatureDevice()
         ops, _stats, notes, stage = self._stage(device, self._ROWS, times=2)
         self.assertEqual(notes, [], notes)
-        stream = stage._cell_stream_buffer
+        args_buf = stage._cell_args_buffer
         rows = stage._cell_rows_buffer
-        self.assertIsNotNone(stream)
+        self.assertIsNotNone(args_buf)
         self.assertIsNotNone(rows)
         clears = [args for name, args in ops if name == "clear_buffer"]
         self.assertEqual(len(clears), 2, "one reset per frame: %s" % (clears,))
         for args in clears:
-            self.assertIs(args[0], stream)
+            self.assertIs(args[0], args_buf)
             # Bytes [4, 8): lane 1 of the argument block, and no other lane.
             self.assertEqual(args[1:], (4, 4), args)
-        writes = [entry for entry in device.writes if entry[0] is stream]
+        writes = [entry for entry in device.writes if entry[0] is args_buf]
         self.assertEqual(len(writes), 1, "the argument block was rewritten per frame: %s"
                          % (writes,))
         self.assertEqual(writes[0][2], struct.pack("<4I", raster_module.CELL_INDICES, 0, 0, 0))
@@ -2363,21 +2374,26 @@ class ArpVisibilityCellTest(unittest.TestCase):
         """Worst case capacity, so no dispatch can overrun a list the host cannot count.
 
         The instance count lives on the GPU and is never read back, so the list has to be long
-        enough whatever it decides. ``INDIRECT`` on the same buffer is what lets the draw read its
-        arguments out of the block the dispatch counted up.
+        enough whatever it decides. ``INDIRECT`` on the arguments buffer is what lets the draw
+        read its arguments out of the block the scan dispatch computed, and the arguments and
+        the list are two buffers because a storage binding with an offset answers to the
+        device's ``min_storage_buffer_offset_alignment`` -- measured, 32 -- and the list would
+        start 16 bytes into a shared one. Whole buffers, whole bindings, no alignment trap.
         """
         device = _FeatureDevice()
         _ops, _stats, notes, stage = self._stage(device, self._ROWS)
         self.assertEqual(notes, [], notes)
-        stream = stage._cell_stream_buffer
+        args_buf = stage._cell_args_buffer
+        list_buf = stage._cell_list_buffer
         rows = stage._cell_rows_buffer
-        self.assertEqual(stream.size, raster_module.CELL_ARGS_BYTES
-                         + raster_module.CELL_RECORD_BYTES * 4)
+        self.assertEqual(args_buf.size, raster_module.CELL_ARGS_BYTES)
+        self.assertEqual(list_buf.size, raster_module.CELL_RECORD_BYTES * 4)
         self.assertEqual(rows.size, raster_module.CELL_ROW_BYTES * 2)
         indirect = int(wgpu.BufferUsage.INDIRECT)
-        self.assertEqual(stream.usage & indirect, indirect, stream.usage)
-        self.assertEqual(stream.usage & int(wgpu.BufferUsage.STORAGE),
+        self.assertEqual(args_buf.usage & indirect, indirect, args_buf.usage)
+        self.assertEqual(args_buf.usage & int(wgpu.BufferUsage.STORAGE),
                          int(wgpu.BufferUsage.STORAGE))
+        self.assertFalse(list_buf.usage & indirect, "the list is read, never drawn from")
         self.assertFalse(rows.usage & indirect, "the row table is read, never drawn from")
         # The two per block arrays the deterministic compaction needs, sized for the same
         # worst case: one u32 count and one u32 base per block (two rows, one block each,
@@ -2389,21 +2405,25 @@ class ArpVisibilityCellTest(unittest.TestCase):
         self.assertEqual(stage._cell_scratch_buffer.size,
                          raster_module.CULL_BLOCK * raster_module.CELL_RECORD_BYTES * blocks)
 
-    def test_the_instance_list_is_bound_after_the_argument_block_not_at_byte_zero(self):
+    def test_the_cell_raster_binds_the_list_whole_and_the_args_never_reach_it(self):
         # type: () -> None
-        """Binding 7 of the cell raster is THE LIST, and byte 0 of the stream is the args.
+        """Binding 7 of the cell raster is the LIST buffer, and the args are another buffer.
 
-        Byte 0 of the stream buffer is the ``draw_indirect`` argument block the GPU owns; the
-        packed survivor list starts at ``CELL_ARGS_BYTES``. Binding the buffer whole hands the
-        shader the argument block as ``arp_cells[0]`` -- row 36 of the table, read as corner
-        records at the head of the merged stream -- while the real last survivor falls off the
-        end of what is drawn: every index the raster computes is one list slot off. That is
-        the over-cull, whole and entire: the reference frame lost 1,297 texels of its leaf
-        material range while every counter said all five staged boxes were submitted, and the
-        recorder that could not see a bind group entry asserted none of it. The cull group and
-        the scan group are pinned in the same breath, because their bindings moved too: the
-        cull dispatch now takes the per block counts and the staging, and the scan and gather
-        dispatches take both plus the bases the scan writes.
+        The first cut of this form bound ONE stream buffer with the list at byte 16 behind the
+        ``draw_indirect`` argument block -- a bind group the reference card refused outright,
+        a storage offset having to respect ``min_storage_buffer_offset_alignment`` (measured,
+        32). The cut before that bound the shared buffer WHOLE, which handed the shader the
+        argument block as ``arp_cells[0]`` -- row 36 of the table, read as corner records at
+        the head of the merged stream -- while the real last survivor fell off the end of what
+        is drawn: every index the raster computes is one list slot off. That is the over-cull,
+        whole and entire: the reference frame lost 1,297 texels of its leaf material range
+        while every counter said all five staged boxes were submitted, and the recorder that
+        could not see a bind group entry asserted none of it. The arguments and the list are
+        two buffers now and every binding is whole, so neither failure is expressible; the
+        recorder now keeps the entries, and this pin is what holds the shape. The cull group
+        and the scan group are pinned in the same breath: the cull dispatch takes the per
+        block counts and the staging, and the scan and gather dispatches take both plus the
+        bases the scan writes, the args block it computes, and the list it fills.
         """
         device = _FeatureDevice()
         _ops, _stats, notes, stage = self._stage(device, self._ROWS)
@@ -2411,14 +2431,10 @@ class ArpVisibilityCellTest(unittest.TestCase):
         by_label = dict((g.descriptor["label"], g) for g in device.bind_groups)
         cells_group = by_label["arp-visibility-g0-cells-group"].descriptor
         entry = [e for e in cells_group["entries"] if e["binding"] == 7][0]
-        resource = entry["resource"]
-        self.assertIsInstance(resource, dict,
-                              "binding 7 bound the buffer whole: the argument block is "
-                              "aliased into arp_cells[0]")
-        self.assertIs(resource["buffer"], stage._cell_stream_buffer)
-        self.assertEqual(resource["offset"], raster_module.CELL_ARGS_BYTES, resource)
-        self.assertEqual(resource["size"],
-                         stage._cell_stream_buffer.size - raster_module.CELL_ARGS_BYTES)
+        # A plain buffer object, not a buffer/offset/size mapping: the binding is WHOLE.
+        self.assertIs(entry["resource"], stage._cell_list_buffer,
+                      "binding 7 is not the whole list buffer: an offset here is the "
+                      "alignment trap, byte 0 of a shared buffer is the aliasing trap")
         cull_group = by_label["arp-visibility-cull-group"].descriptor
         bound = dict((e["binding"], e["resource"]) for e in cull_group["entries"])
         self.assertIs(bound[5], stage._cell_counts_buffer)
@@ -2428,8 +2444,13 @@ class ArpVisibilityCellTest(unittest.TestCase):
         self.assertIs(bound[0], stage._cell_counts_buffer)
         self.assertIs(bound[1], stage._cell_bases_buffer)
         self.assertIs(bound[2], stage._cell_scratch_buffer)
-        self.assertIs(bound[3], stage._cell_stream_buffer)
+        self.assertIs(bound[3], stage._cell_args_buffer)
         self.assertIs(bound[4], stage._cell_rows_buffer)
+        self.assertIs(bound[5], stage._cell_list_buffer)
+        # And the draw reads the arguments buffer, the one whose lane 1 the scan wrote.
+        _ops, _stats, notes, stage = self._stage(_FeatureDevice(), self._ROWS)
+        self.assertEqual(notes, [], notes)
+        self.assertIsNotNone(stage._cell_args_buffer)
 
     def test_the_cell_pipeline_is_the_id_store_the_other_two_are(self):
         # type: () -> None
@@ -2494,7 +2515,7 @@ class ArpVisibilityCellTest(unittest.TestCase):
                      "set_compute_pipeline"):
             self.assertNotIn(name, names, ops)
         self.assertEqual(device.compute_pipelines, [])
-        self.assertIsNone(stage._cell_stream_buffer)
+        self.assertIsNone(stage._cell_list_buffer)
         self.assertEqual(names.count("draw_indexed"), 6, ops)
         for key in ("cell_rows", "cell_boxes", "cell_dispatches", "cell_calls"):
             self.assertNotIn(key, stats, stats)
@@ -2556,7 +2577,7 @@ class ArpVisibilityCellTest(unittest.TestCase):
         ops, stats, notes, stage = self._stage(device, rows)
         self.assertEqual(stats["cell_capacity_refused"], boxes, stats)
         self.assertIn("over the", " ".join(notes), notes)
-        self.assertIsNone(stage._cell_stream_buffer)
+        self.assertIsNone(stage._cell_list_buffer)
         self.assertEqual([name for name, _ in ops].count("draw_indirect"), 0, ops)
         self.assertEqual([name for name, _ in ops].count("draw_indexed"), 1, ops)
 

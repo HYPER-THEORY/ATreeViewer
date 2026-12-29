@@ -5,15 +5,20 @@
 //                         b5 one u32 per workgroup (survivor counts), b6 the per block
 //                         scratch the survivors are staged into.
 //         cs_cell_bases   g0 b0 the counts (read), b1 one u32 per workgroup (exclusive
-//                         prefix, written here), b2 the draw-argument block (lane 1 is the
-//                         instance count the indirect draw reads).
+//                         prefix, written here), b2 the four draw_indirect arguments
+//                         (lane 1, the instance count, is written here).
 //         cs_cell_compact g0 b0 the counts, b1 the bases, b2 the scratch (read), b3 the
-//                         draw-argument block plus the packed survivor list the raster draws.
+//                         draw arguments, b4 the row table, b5 the packed survivor list
+//                         the raster draws.
 //
 // This is the dispatch half of the cell form; ``arp_vis_cells.wgsl`` is the raster half that
 // consumes what it emits, and the two files are separate modules because a pipeline layout has
 // to name every binding its module declares: a compute entry point sharing a module with the
-// raster's would drag the raster's group 0 and group 3 into the compute layout.
+// raster's would drag the raster's group 0 and group 3 into the compute layout. The draw
+// arguments and the list are TWO buffers and not one stream with the list at an offset,
+// because a storage binding's offset has to respect the device's
+// ``min_storage_buffer_offset_alignment`` -- 32 bytes here, measured -- and an argument block
+// is 16. Buffer zero plus two buffers beats one buffer plus an alignment trap.
 //
 // Why this pass exists
 // --------------------
@@ -91,14 +96,15 @@ struct ArpCellRow {
     blocks: u32,        // the dispatch grid's y dimension, so a block can name its flat slot
 };
 
-// The draw arguments and the packed survivor list, one buffer: lane 1 is the instance count
-// the bases dispatch computes and the draw reads. The host zeroes THAT LANE on the GPU --
-// ``clear_buffer(stream, 4, 4)`` at the head of the encoder, before the three dispatches --
-// and writes lanes 0, 2 and 3 once per draw set, because a per frame CPU write of a lane an
-// in flight frame is still reading is a race the queue cannot see.
-struct ArpCellStream {
+// The draw arguments, their own 16 byte buffer with the ``INDIRECT`` usage: lane 1 is the
+// instance count the bases dispatch computes and the draw reads. The host zeroes THAT LANE on
+// the GPU -- ``clear_buffer(args, 4, 4)`` at the head of the encoder, before the three
+// dispatches -- and writes lanes 0, 2 and 3 once per draw set, because a per frame CPU write
+// of a lane an in flight frame is still reading is a race the queue cannot see. The packed
+// survivor list is a second buffer bound whole, so no binding carries an offset and no
+// alignment limit has a say.
+struct ArpCellArgs {
     args: array<u32, 4>,
-    cells: array<vec2<u32>>,
 };
 
 // ---- verbatim from arp_mesh.wgsl: the DrawParams stride, and one vertex record's width.
@@ -124,12 +130,14 @@ const ARP_CULL_BLOCK: u32 = 64u;
 
 // Dispatches 2 and 3 share one bind group: the counts they both read, the exclusive prefix
 // dispatch 2 writes and dispatch 3 reads, the scratch dispatch 1 staged into, the draw
-// argument block, and the row table the block grid repeats. One layout, two pipelines.
+// arguments, the row table the block grid repeats, and the packed list dispatch 3 fills. One
+// layout, two pipelines.
 @group(0) @binding(0) var<storage, read> arp_counts: array<u32>;
 @group(0) @binding(1) var<storage, read_write> arp_bases: array<u32>;
 @group(0) @binding(2) var<storage, read_write> arp_scratch: array<vec2<u32>>;
-@group(0) @binding(3) var<storage, read_write> arp_stream: ArpCellStream;
+@group(0) @binding(3) var<storage, read_write> arp_args: array<u32, 4>;
 @group(0) @binding(4) var<storage, read> arp_rows: array<ArpCellRow>;
+@group(0) @binding(5) var<storage, read_write> arp_list: array<vec2<u32>>;
 
 var<workgroup> arp_alive: array<u32, ARP_CULL_BLOCK>;
 var<workgroup> arp_stripe_sum: array<u32, ARP_CULL_BLOCK>;
@@ -279,7 +287,7 @@ fn cs_cell_bases(@builtin(local_invocation_id) lane: vec3<u32>) {
         // Lane 1 of the draw arguments is the instance count, which is the list length by
         // construction. Lanes 0, 2 and 3 (vertex count, first vertex, first instance) belong
         // to the host and no dispatch writes them.
-        arp_stream.args[1u] = run;
+        arp_args[1u] = run;
     }
     workgroupBarrier();
     var run: u32 = arp_stripe_base[lane.x];
@@ -300,7 +308,7 @@ fn cs_cell_compact(@builtin(workgroup_id) block: vec3<u32>,
     let flat = block.x * entry.blocks + block.y;
     let count = arp_counts[flat];
     if (lane.x < count) {
-        arp_stream.cells[arp_bases[flat] + lane.x] =
+        arp_list[arp_bases[flat] + lane.x] =
             arp_scratch[flat * ARP_CULL_BLOCK + lane.x];
     }
 }
