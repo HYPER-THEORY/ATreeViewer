@@ -653,7 +653,7 @@ stats
 
 契约 10.32 接口 3。两个帧入口 -- `render` 动词与视口标签页调用的门面方法 -- 共用
 同一个函数体 `HeadlessController.render`
-（`atreeviewer/cli/controller.py:3425`），这个函数现在接受 `pixel_evidence`。这
+（`atreeviewer/cli/controller.py:4126`），这个函数现在接受 `pixel_evidence`。这
 个关键字决定一帧是只*绘制*，还是*绘制并测量*：
 
 | 路径 | 绘制 | 像素回读 | `pixels` 块 | `readback_ms`、`stats_ms` |
@@ -664,10 +664,10 @@ stats
 默认值故意设为 `True`，所以今天任何索取一帧的调用方都不必改变：wire、空会话套
 件、VRAM 套件和验收工具仍然收到键完全相同的同一个 `pixels` 块。调用方要退出，就
 得显式写出这个关键字，这时应答会带上一条明确的 `"pixel_evidence": false`
-（`controller.py:3510`），把它没运行的两个阶段设成 `null` -- 这是契约 9.5 的规
+（`controller.py:4251`），把它没运行的两个阶段设成 `null` -- 这是契约 9.5 的规
 则：没测的阶段绝不包装成零 -- 同时整个 `pixels` 键不复存在
-（`controller.py:3525`）。`rendered` 通知照旧剥掉这个块
-（`controller.py:3535`），两种情况下事件的形状都不变。
+（`controller.py:4266`）。`rendered` 通知照旧剥掉这个块
+（`controller.py:4276`），两种情况下事件的形状都不变。
 `tests/test_static_rules.py` 里的 `FrameEvidenceGateTest` 是这套做法中“被破坏就
 立刻失败”的那一半：应答必须写明自己承诺了哪些证据，拿 `0` 顶替 `false` 就会失
 败。
@@ -719,7 +719,7 @@ blit，呈现出来的画面才能供像素断言与 CLI 截图契约抓取，�
 ### HUD 现在报告什么
 
 `stats.metrics.last_render_ms`、`HeadlessController.last_frame_ms()`
-（`atreeviewer/cli/controller.py:4241`）和应答自身的 `ms`，过去共用一个很短的时
+（`atreeviewer/cli/controller.py:5130`）和应答自身的 `ms`，过去共用一个很短的时
 钟：基线在 `renderer.render()` 的前一刻起表，后一刻立即停表（`7471529`、
 `controller.py:1980`、`1985` 与 `1988`），所以那个数字量到的只是提交这一段的 CPU
 实际耗时 -- 热设备上 0.14 到 0.25 ms，与渲染器自报的 `gpu_ms` 吻合到百分之一 --
@@ -728,10 +728,10 @@ blit，呈现出来的画面才能供像素断言与 CLI 截图契约抓取，�
 读数说的是绘制调用，不是整帧。
 
 三者现在承载同一个数字：本控制器产出这一帧的端到端实际耗时，从调用方索取这一帧的
-那一刻起表（`controller.py:3453`、`:3490`）。
+那一刻起表（`controller.py:4162`、`:4222`）。
 `tests/test_cli_end_to_end.py:test_frame_surface_reports_measured_numbers`（断言
-`:3776`）仍然锁定 `last_frame_ms() == payload["ms"]`，于是 HUD 与 wire 无法各自
-漂移；`test_cli_empty_session.py:707` 仍然锁定：帧一经呈现，这个数字就大于零。
+`:3865`）仍然锁定 `last_frame_ms() == payload["ms"]`，于是 HUD 与 wire 无法各自
+漂移；`test_cli_empty_session.py:722` 仍然锁定：帧一经呈现，这个数字就大于零。
 
 这个数字包含：
 
