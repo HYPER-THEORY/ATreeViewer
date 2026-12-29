@@ -4,9 +4,14 @@
 takes ``converge=False`` and says so in ``stats()`` when the picture it hands back is short of
 its accumulation.  That half is worthless on its own -- the window presents through a pixel
 readback on every frame, so until the *caller* declines the catch-up the live path still draws
-up to 32 whole ARP frames inside the paint.  Measured on the cherry tree at 1280x720 through a
-real ``MainWindow``: 3.5 frames a second presented while orbiting, 2165 ms of 2240 ms sampled
-inside ``_arp_converge``, and a HUD printing 11 ms (``cache/lag/qt3_on.json``).
+up to 32 whole ARP frames inside the paint.  Measured on the cherry tree through a real
+``MainWindow`` -- 1280x720 logical, 2240x1124 physical at this box's 1.75 device pixel ratio, six
+seconds of continuous orbit, card warm: the inline route presented 11 to 12 frames in that window
+(1.8 to 2.0 a second, 500 to 545 ms per frame) with 477 ms of every 507 ms tick spent inside
+``_arp_converge``, while this branch presents 151 to 159 frames (25 to 27 a second, 38 to 40 ms)
+with ``_arp_converge`` never called at all.  ``last_frame_ms`` reads 15 to 20 ms on both arms,
+which is the original complaint.  Reproduce with
+``tools/window_frame_time.py --arp on --arm mesh --seconds 6 --settle 4 [--inline-converge]``.
 
 This file pins the caller half, in the only form that does not need a device:
 
@@ -238,6 +243,30 @@ class TestPresentationDeclines(_TabCase):
         self.assertEqual(0, state["declined"], state)
         self.assertGreater(state["inline"], 0,
                            "a blit that could not decline reported no shortfall: %r" % (state,))
+
+    def test_the_shipped_renderer_still_declares_the_keyword(self):
+        """The decline is only live while the door the window uses advertises ``converge``.
+
+        Every case above exercises a stand-in, so none of them can notice the real renderer
+        becoming unrecognisable to :meth:`ViewportTab._converge_honored`, which decides by reading
+        a *signature*.  A ``*args, **kwargs`` shim over ``read_pixels`` -- a profiler, a logging
+        decorator, a measurement harness that wraps the class -- hides the keyword, the tab falls
+        back to the old call, and the whole accumulation history goes back inside the paint without
+        a single assertion here failing.  ``tools/window_frame_time.py`` did exactly that and
+        reported 2 frames a second on the branch that presents 25, which is why the tool wraps with
+        ``functools.wraps`` and why this pin exists.
+        """
+        import inspect
+
+        from atreeviewer.render.renderer import ViewerRenderer
+
+        tab = self._tab(_Source(wanted=0))
+        params = inspect.signature(ViewerRenderer.read_pixels).parameters
+        self.assertIn("converge", params,
+                      "read_pixels lost the keyword the presentation read depends on")
+        self.assertTrue(ViewportTab._converge_honored(tab, ViewerRenderer,
+                                                      ViewerRenderer.read_pixels),
+                        "the tab would call the shipped renderer the old way")
 
     def test_a_declined_read_is_not_memoized_against_the_frame(self):
         """Two ticks of one frame number must not share an array of a filling history."""

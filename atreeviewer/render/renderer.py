@@ -4786,16 +4786,27 @@ class ViewerRenderer:
         the accumulation still wants before the copy. ``False`` is for a caller that has a
         pump and is using it: ``ui/viewport_tab.py`` rides the same accumulation out across
         its own ticks (``_pump_arp_convergence``), so a blit that also caught up inline paid
-        for the frames twice. Paying twice is not a small tax, and the number is a window
-        measurement rather than a harness one: the 146 leaf cherry tree at 1280x720, the
-        shipped ``MainWindow`` presenting through the bitmap route with an orbit under way and
-        the card warm at 2520 MHz, a presented frame cost 292 ms of wall clock at 3.5 frames a
-        second with the catch-up and 13.7 ms at 58 frames a second without it, while
-        ``stats()["arp"]["frames"]`` advanced 32 per presented frame against 1. The old HUD
-        could not see the difference because ``last_frame_ms`` brackets one encode -- 11.7 ms
-        median on that same route -- which is the shape of the complaint that a laggy window
-        keeps reporting 11 ms. The row is fed from the tab's presentation clock now, so it
-        moves with the tick that delivers the frame instead of with the draw inside it.
+        for the frames twice. Paying twice is not a small tax. The figures below were read off a
+        live window with ``tools/window_frame_time.py`` -- the shipped ``MainWindow`` on the native
+        Qt platform, the 146-leaf cherry tree at tier D, 1280x720 logical which this box turns into
+        2240x1124 physical at its 1.75 device pixel ratio, the card warm at 2745 MHz, six seconds of
+        continuous orbit -- and the two arms differ by an order of magnitude:
+
+        * presentation read taking the inline catch-up: 11 frames on screen in 6 s, 1.8 frames a
+          second, 500 to 545 ms of wall clock per presented frame, ``stats()["arp"]["frames"]``
+          advancing 32 per presented frame (31 of them inside the one readback).
+        * presentation read declining it, which is what this branch does: 151 to 157 frames,
+          25 to 27 a second, 38 to 40 ms each, and exactly 1 accumulation frame per presented one.
+        * ARP off on the same route: 18 ms and 56 frames a second, so the pump still costs about
+          twice a plain frame; what it no longer costs is the history of the previous one.
+
+        The card's ``RENDER`` row tracks that wall clock rather than the encode: 32 ms on the
+        declining arm against 588 ms on the inline one, while ``last_frame_ms`` -- the bracket round
+        one encode -- reads 15 to 20 ms on both. That is the shape of the complaint that a laggy
+        window keeps reporting 11 ms, and the row is fed from the tab's presentation clock now, so
+        it moves with the tick that delivers the frame instead of with the draw inside it. What the
+        eye gets is one step slower again: the widget repainted every 77 to 79 ms on the declining
+        arm against every 549 to 561 ms inline, because two presented frames share one paint.
         A readback that declines the catch-up says so where a caller can
         read it: the ``arp`` note lane gains the line and
         ``stats()["arp"]["readback_unconverged"]`` counts them, so an unsettled picture is

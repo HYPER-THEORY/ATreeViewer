@@ -85,7 +85,12 @@ FIRST_FRAME_BUDGET_MS = 250.0
 #: interrupted run.  It counts asks since the last request that came from something other than the
 #: pump (:meth:`ViewportTab.mark_dirty`), so a long drag cannot spend the allowance of the frame
 #: that ends it.  It is a *cap*, not a wait: when it is spent the ordinary idle halt stands exactly
-#: as it does today and the tab reports the shortfall.
+#: as it does today and the tab reports the shortfall.  That the cap is not what stops a live
+#: window filling its history was checked in a real window, not in a harness: with
+#: ``tools/window_frame_time.py --arp on --arm mesh --seconds 6 --settle 4``, a camera held still
+#: after the orbit filled all 32 history frames in 32 pump ticks (1.07 to 1.31 s), the renderer's
+#: countdown reached 0, and two grabs of the viewport widget 250 ms later were byte identical with
+#: no frame drawn between them -- the picture stops moving rather than creeping forever.
 ARP_CONVERGENCE_ASKS = 48
 #: Wheel delta for one notch, in the units ``OrbitCamera.zoom`` expects.
 WHEEL_UNIT = 120.0
@@ -1444,9 +1449,10 @@ class ViewportTab(QWidget):
         (:meth:`_readback_array` with ``converge=False``).  This presentation is the one caller
         that has a pump and is using it: :meth:`_pump_arp_convergence` asks for the frames the
         accumulation still wants at the pump's own rate, so catching up here as well drew the same
-        frames a second time inside the paint -- 31 extra ARP frames per presented frame on the
-        cherry tree at 1280x720, which is the whole of "the window is laggy and the HUD says
-        otherwise".  A picture read short of its history is not silently half-accumulated either:
+        frames a second time inside the paint -- 31 of them inside the one readback, 32 accumulation
+        frames per frame on screen, on the cherry tree at 1280x720 logical (2240x1124 physical on a
+        1.75x display), which is the whole of "the window is laggy and the HUD says otherwise": the
+        same orbit cost 500 to 545 ms per presented frame that way against 38 to 40 ms this way.  A picture read short of its history is not silently half-accumulated either:
         the renderer counts the decline in ``stats()["arp"]["readback_unconverged"]`` and writes a
         line to the ``arp`` note lane, and this tab reports its own side in
         :meth:`arp_convergence_state`.
@@ -1866,8 +1872,11 @@ class ViewportTab(QWidget):
         # The two clocks the card carries are written after the frame has been *delivered*, not
         # before: ``RENDER`` used to be fed here from :meth:`last_frame_ms` -- the wall clock of
         # one encode -- and the download and the bitmap push that made the frame cost what it cost
-        # happened underneath that line, so an ARP window could spend 292 ms on a tick while
-        # printing 11.  ``FRAME_TEXT_FORMAT`` fixes the row's width, so the number may change and
+        # happened underneath that line, so an ARP window could spend 588 ms producing a frame
+        # while that row printed 20 ms.  Both figures are window measurements from
+        # ``tools/window_frame_time.py``, the first on the arm where the presentation read still
+        # caught up inline and the second the encode bracket on the same run.
+        # ``FRAME_TEXT_FORMAT`` fixes the row's width, so the number may change and
         # the card may not; the pixel baseline masks this row and compares the controls under it.
         self.overlay.set_channel(self._channel)
         self.overlay.set_idle(False)
