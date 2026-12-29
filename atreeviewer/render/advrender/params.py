@@ -501,10 +501,18 @@ ARP_PARAMS = (
        "identical either way -- measured 0 differing bytes of 3,686,400 at both the acceptance "
        "framing and a frame filling one, tier D leaves at 1280x720. On the voxel arm it offers "
        "2,336,559 boxes over 292 rows, the GPU cull keeps 793,806 of them (33.97%, read back "
-       "from the draw arguments' own instance count lane by tools/cell_survivors.py), and the "
-       "frame goes from 3.4519 ms to 2.0654 ms, all of it in the visibility lane: 2.2825 ms "
-       "becomes 0.3676 ms of raster plus 0.5383 ms of cull (tools/gpu_frame_time.py, --arp on, "
-       "9 samples, both cells certified; the certified sweep is the coordinator's). The two "
+       "from the draw arguments' own instance count lane by tools/cell_survivors.py), and it "
+       "buys the voxel arm back its ceiling miss: OFF was measured at 3.4519 ms by the "
+       "predecessor on this instrument, ON reads 2.599 and 2.596 ms in two certified 9 sample "
+       "runs on the final build (card 5-18% utilization, clock 2520 MHz, the fit pose whose "
+       "coverage the tool's own record states: the subject spans 0.372 of the frame and covers "
+       "2.7% of it) -- still OVER the owner's 2.5 ms ARP-on bar by about 4%, and the cull's own "
+       "compute pass is 1.089/1.098 ms of that with the visibility raster it feeds at "
+       "0.368/0.370 ms (arp_vis_cull and arp_vis_visibility in the tool's per pass list). An "
+       "earlier read on this branch quoted 2.0654 ms ON with a 0.5383 ms cull pass and both "
+       "cells under the bar; that split is not reproducible here and the two certified reads "
+       "above stand for this build. The certified sweep is the coordinator's; these are shape, "
+       "not certificate. The two "
        "defects that held the default at OFF are fixed and re measured on this build: the "
        "first cut bound the packed list at byte 0 of the argument stream, so the cull's table "
        "aliased the draw arguments and the real last survivor fell off the end -- that over "
@@ -519,8 +527,10 @@ ARP_PARAMS = (
        "was the nearest surface only within depth32float's tie window resolves to a different "
        "triangle, the shade pass rebuilds a near tangent plane instead, and the id lane names "
        "a face the indexed form also contains. Off submits every box of every row the row "
-       "level test of raster._off_screen leaves standing and costs 3.4519 ms on the voxel "
-       "arm, past the 2.5 ms bar the cull was written to meet.")
+       "level test of raster._off_screen leaves standing and cost the predecessor's certified "
+       "read 3.4519 ms on the voxel arm, far past the 2.5 ms bar the cull was written to "
+       "meet -- which is why the default stays ON with the cell 4% over it rather than OFF "
+       "with it 38% over.")
 )
 
 ARP_PARAM_NAMES = tuple(item.name for item in ARP_PARAMS)
