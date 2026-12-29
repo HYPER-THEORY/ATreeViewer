@@ -2311,6 +2311,28 @@ class ArpVisibilityCellTest(unittest.TestCase):
         self.assertEqual(stats["cell_rows"], 2, stats)
         self.assertEqual(stats["cell_boxes"], 4, stats)
         self.assertEqual(stats["instances"], 1, stats)
+        # The liveness counter the clear-before-encode guard added: three dispatch calls for
+        # one cull frame -- cull, bases, gather. A counter that exists so a liveness check can
+        # require it to move has to be REQUIRED to move somewhere, or it is a note again, and
+        # a note is how the first cut's dead cull stayed green.
+        self.assertEqual(stats["cell_dispatches"], 3, stats)
+
+    def test_the_dispatch_counter_moves_with_the_frames_the_cull_ran_in(self):
+        # type: () -> None
+        """Two cull frames, six dispatch calls -- and the off state pins the counter at absent.
+
+        The dead code this stage shipped once latched itself off and appended a note, which is
+        not an assertion, so every ledger stayed green about a raster no device ever drew. The
+        counter ``_encode_cull`` adds three to per run exists precisely so a check like this can
+        ask whether the cull executed for the state under test; a drop between encode and submit
+        still cannot be seen from the host, but a latch-off can: it shows up as the counter not
+        moving at all.
+        """
+        device = _FeatureDevice()
+        _ops, stats, notes, _stage = self._stage(device, self._ROWS, times=2)
+        self.assertEqual(notes, [], notes)
+        self.assertEqual(stats["cell_dispatches"], 6, stats)
+        self.assertEqual(stats["cell_calls"], 2, stats)
 
     def test_the_dispatch_is_ordered_ahead_of_the_draw_that_reads_its_list(self):
         # type: () -> None
