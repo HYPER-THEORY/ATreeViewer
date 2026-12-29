@@ -112,6 +112,26 @@ def _nothing(*_args):
     """A cleanup body whose only work is to keep its arguments referenced until it runs."""
 
 
+class _SpelledAs(object):
+    """An object whose whole claim to be a value is that printing it looks like one.
+
+    ``params.coerce`` used to interrogate an unknown type with ``str()``, so anything here
+    that spells a legal token was a legal value: an object printing ``"aces"`` selected a
+    tone operator, one printing ``"8"`` was a sample count, and a dict with three numeric
+    keys was a direction because ``list()`` of it has three items. Every refusal row that
+    names this class is a case where the old gate accepted and the picture changed.
+    """
+
+    def __init__(self, text):
+        self._text = text
+
+    def __str__(self):
+        return self._text
+
+    def __repr__(self):
+        return "<spelled %r>" % (self._text,)
+
+
 def _channels():
     """The module that owns the offscreen fixtures, imported on first use.
 
@@ -172,6 +192,23 @@ class TestArpParameterModel(unittest.TestCase):
         of the wrong arity -- each with the accepted set written into the message,
         because the refusal is what the status bar shows the user (contract 10.73:
         a rejected value must not move the table either).
+
+        The second half of the table is the *type* hole, which is the same contract
+        with a different failure mode: a value that is not text and not a number used
+        to be interrogated with ``str()``, so it became whatever its ``__str__``
+        spelled. ``None`` was the one that bit -- ``str(None)`` is the word ``none``,
+        which ``tone.operator`` now ships as a real choice, so a half-filled state
+        silently selected a mode instead of refusing. The rows below are every
+        non-string input that spells a legal token after ``str()`` (``_SpelledAs``),
+        every one that spells one after ``list()`` (a three-key dict for a vector),
+        and the two text grammars Python accepts that neither the panel nor the CLI
+        nor a session file can produce: a Unicode digit (``float("\\uff11")`` is 1.0)
+        and an underscore separator (``float("0.000_1")`` is in range). Those two are
+        refusals because the rest of the project's grammar is ASCII digits, and a
+        value that only ``float()`` understands is a value no ``format_value`` can
+        print back. A key is held to the same rule: an object that prints a declared
+        key used to address that row, so the key rows below are the same hole on the
+        other argument.
         """
         cases = (
             ("ground.offset", 0.5, "0..0.05"),
@@ -183,6 +220,54 @@ class TestArpParameterModel(unittest.TestCase):
             ("gtao.samples", 7, "4, 8, 16, 32"),
             ("light.dir", (1.0, 2.0), "three numbers"),
             ("ground.color", "red", "three numbers"),
+            # A mode is text or nothing. The three rows are the incident, the same trap one
+            # token away (``False`` against a hypothetical choice named ``false``) and the
+            # general form: an object that only prints a choice.
+            ("tone.operator", None, "aces, filmic, none, reinhard"),
+            ("tone.operator", False, "aces, filmic, none, reinhard"),
+            ("tone.operator", _SpelledAs("aces"), "aces, filmic, none, reinhard"),
+            ("shadow.mode", _SpelledAs("vsm"), "pcf, pcss, vsm"),
+            ("tone.operator", "", "one of"),
+            # A bool is an ``int`` in Python, so a switch has to be a bool and a number has to
+            # not be a bool; both directions are the same one-line rule stated twice.
+            ("enable", 1, "true or false"),
+            ("enable", _SpelledAs("true"), "true or false"),
+            ("enable", "perhaps", "true or false"),
+            # A count is the ladder, in any spelling ``float`` reads, and the ladder member is
+            # stored as an ``int`` -- see the identity asserts below the loop.
+            ("gtao.samples", None, "4, 8, 16, 32"),
+            ("gtao.samples", _SpelledAs("8"), "4, 8, 16, 32"),
+            ("gtao.samples", True, "4, 8, 16, 32"),
+            ("gtao.samples", "\uff18", "4, 8, 16, 32"),
+            ("gtao.samples", "1_6", "4, 8, 16, 32"),
+            ("gtao.samples", "inf", "4, 8, 16, 32"),
+            ("gtao.samples", float("inf"), "4, 8, 16, 32"),
+            ("dfao.steps", 4.5, "2, 4, 6, 8, 12, 16"),
+            # A float keeps its range sentence for a number and swaps it for the finite one for
+            # the three values ``float()`` reads that no slider can hold.
+            ("tone.exposure", None, "0..8"),
+            ("tone.exposure", _SpelledAs("2.0"), "0..8"),
+            ("tone.exposure", [1.0], "0..8"),
+            ("tone.exposure", "", "0..8"),
+            ("tone.exposure", "   ", "0..8"),
+            ("tone.exposure", "\uff11", "0..8"),
+            ("tone.exposure", "0.000_1", "0..8"),
+            ("tone.exposure", "nan", "finite"),
+            ("tone.exposure", float("nan"), "finite"),
+            ("tone.exposure", float("inf"), "finite"),
+            ("tone.exposure", 10 ** 400, "0..8"),
+            # A vector is three numbers in text or in a sequence, and nothing else. The dict is
+            # the row ``list(raw)`` used to accept: three numeric keys are three pieces.
+            ("light.dir", None, "three numbers"),
+            ("light.dir", {"1": 0.0, "2": 0.0, "3": 0.0}, "three numbers"),
+            ("light.dir", _SpelledAs("1, 2, 3"), "three numbers"),
+            ("light.dir", (1, 2, 3, 4), "three numbers"),
+            ("light.dir", (1.0, 2.0, None), "three numbers"),
+            ("light.dir", (1.0, float("nan"), 0.0), "three finite numbers"),
+            ("ground.color", " , , ", "three numbers"),
+            ("ground.color", "1,,2", "three numbers"),
+            ("ground.color", "1, 2, red", "three numbers"),
+            ("ground.color", ("1", "2", "x"), "three numbers"),
         )
         for name, value, wanted in cases:
             with self.assertRaises(ValueError) as caught:
@@ -191,15 +276,40 @@ class TestArpParameterModel(unittest.TestCase):
             self.assertIn("arp " + name, message, message)
             self.assertIn(wanted, message, message)
             self.assertNotIn("\n", message, message)
+        # An unknown key refuses with its *type*, never with its text, so a caller cannot use
+        # ``__str__`` to name a key it was not holding.
+        for key in (None, 1, True, _SpelledAs("tone.operator"), ["tone.operator"]):
+            with self.assertRaises(ValueError) as caught:
+                arp_params.coerce(key, "aces")
+            self.assertIn("unknown arp parameter", str(caught.exception))
+            self.assertNotIn("tone.operator", str(caught.exception),
+                             "a key reached the table through its text form")
+            self.assertIs(False, arp_params.is_known(key))
+        with self.assertRaises(ValueError) as caught:
+            arp_params.normalize({_SpelledAs("tone.white"): 3.0})
+        self.assertIn("keys must be text", str(caught.exception))
         self.assertFalse(arp_params.is_known("ground.aos"))
         with self.assertRaises(ValueError):
             arp_params.coerce("ground.aos", True)
+        # Identity, the other half of the type rule: what a kind *stores* is what its packer
+        # reads. A count is an ``int`` even when the caller hands over ``8.0``, and a float is a
+        # ``float`` even when the caller hands over ``1``, because a lane of the ``ARPPARAMS``
+        # block is typed and ``changed()`` compares the table to itself.
+        self.assertEqual(8, arp_params.coerce("gtao.samples", 8.0))
+        self.assertIs(int, type(arp_params.coerce("gtao.samples", 8.0)))
+        self.assertEqual(8, arp_params.coerce("gtao.samples", "8.0"))
+        self.assertIs(float, type(arp_params.coerce("tone.exposure", 2)))
+        self.assertIs(True, arp_params.coerce("enable", True))
         state = arp_params.defaults()
         with self.assertRaises(ValueError):
             broken = dict(state)
             broken["tone.white"] = 0.0
             arp_params.normalize(broken)
         self.assertEqual(state, arp_params.normalize(state))
+        # A legal text value still round trips through the refusal gate: the rows above refuse
+        # spellings, not domains, and ``none`` has to stay typeable as a mode.
+        self.assertEqual("none", arp_params.coerce("tone.operator", "NONE"))
+        self.assertEqual(0.0, arp_params.coerce("tone.exposure", "0"))
 
     def test_the_mode_code_maps_cover_every_mode_choice(self):
         """The ABI spells the two enumerated keys as integers; the table owns the names.
@@ -252,6 +362,53 @@ class TestArpParameterModel(unittest.TestCase):
             for node in ast.walk(tree):
                 self.assertNotEqual("msaa_sample_count", getattr(node, "attr", None),
                                     "advrender/%s asks the MSAA probe a second time" % name)
+
+    def test_the_shadow_stage_mirrors_of_the_table_agree_with_the_table(self):
+        """The two hand-kept copies of a table domain, pinned to the table.
+
+        ``advrender/shadow.py`` keeps its own spellings of the two enumerated shadow domains --
+        ``SHADOW_MODES``/``SHADOW_MODE_CODE``/``ARP_SHADOW_*`` for the filter mode, and
+        ``SHADOW_TAP_CHOICES`` for ``shadow.samples`` -- because the stage packs a block of its
+        own and cannot take the table's ``str`` keys into a ``uint`` lane. That is a duplicated
+        constant in the sense the lane rule cares about: a value the table can hold that the
+        stage would refuse, or the reverse, is a key that passes the gate and then mis-packs.
+        ``params.py`` documents the same relation in a comment and nothing checked it, so the
+        drift path was open.
+
+        The read is over the syntax tree and the names are required to exist: a renamed constant
+        has to fail here rather than turn the case into a pass over an empty set. The other two
+        mirrors of this table are pinned elsewhere and not repeated here -- ``cli/protocol.py``'s
+        ``ARP_KEYS`` and README's ARP table are both held by ``tests/test_static_rules.py``
+        against ``ARP_PARAMS``' declaration order.
+        """
+        wanted = ("SHADOW_MODES", "SHADOW_MODE_CODE", "SHADOW_TAP_CHOICES",
+                  "ARP_SHADOW_PCF", "ARP_SHADOW_PCSS", "ARP_SHADOW_VSM")
+        path = os.path.join(ADVRENDER_DIR, "shadow.py")
+        with open(path, encoding="ascii") as handle:
+            tree = ast.parse(handle.read(), path)
+        found = {}
+        for node in tree.body:
+            if not isinstance(node, ast.Assign):
+                continue
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id in wanted:
+                    found[target.id] = ast.literal_eval(node.value)
+        self.assertEqual(set(wanted), set(found),
+                         "advrender/shadow.py no longer declares one of the mirrored names")
+        mode = arp_params.spec("shadow.mode")
+        taps = arp_params.spec("shadow.samples")
+        self.assertEqual(tuple(mode.choices), found["SHADOW_MODES"],
+                         "the stage's mode list is not the table's")
+        self.assertEqual(dict(arp_params.SHADOW_MODE_CODE), found["SHADOW_MODE_CODE"],
+                         "the stage codes a mode differently than the table does")
+        for label, const in (("pcf", "ARP_SHADOW_PCF"), ("pcss", "ARP_SHADOW_PCSS"),
+                             ("vsm", "ARP_SHADOW_VSM")):
+            self.assertEqual(arp_params.SHADOW_MODE_CODE[label], found[const],
+                             "%s is not the code the table gives %s" % (const, label))
+        self.assertEqual(tuple(taps.choices), tuple(found["SHADOW_TAP_CHOICES"]),
+                         "the stage's tap ladder is not the table's shadow.samples ladder")
+        self.assertIn(taps.default, found["SHADOW_TAP_CHOICES"])
+        self.assertIn(mode.default, found["SHADOW_MODES"])
 
     def test_the_history_clear_keys_are_keys_a_frame_can_move(self):
         """Two tables decide what drops an accumulation, and they must not disagree.

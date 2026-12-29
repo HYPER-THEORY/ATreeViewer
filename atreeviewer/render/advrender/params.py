@@ -911,16 +911,25 @@ def _check_gates():
 
 def spec(name):
     # type: (str) -> ArpParam
-    """The parameter named ``name``, or a refusal that names what is accepted."""
-    item = _BY_NAME.get(str(name))
+    """The parameter named ``name``, or a refusal that names what is accepted.
+
+    The lookup is on the object, not on ``str(name)``.  Stringifying a key is the same
+    mistake the value side just stopped making: an argument whose ``__str__`` spells a
+    declared key -- which is precisely what a half-built state object is -- would otherwise
+    name a parameter its caller never typed, through ``coerce``, ``normalize`` and
+    ``set_arp_params`` all at once.
+    """
+    if not isinstance(name, str):
+        raise ValueError("unknown arp parameter: " + type(name).__name__)
+    item = _BY_NAME.get(name)
     if item is None:
-        raise ValueError("unknown arp parameter: " + str(name))
+        raise ValueError("unknown arp parameter: " + name)
     return item
 
 
 def is_known(name):
     # type: (str) -> bool
-    return str(name) in _BY_NAME
+    return isinstance(name, str) and name in _BY_NAME
 
 
 def names(group=None):
@@ -1126,6 +1135,50 @@ def _refuse(item, raw, wanted):
     raise ValueError("arp " + item.name + " wants " + wanted + ", got " + _plain(raw))
 
 
+def _as_number(value):
+    # type: (object) -> object
+    """``value`` as a float, or ``None`` when it is neither a number nor numeric text.
+
+    Only three things count: a real ``int``, a real ``float``, and text.  That exclusion is
+    the point, because the gate used to widen itself.  ``coerce`` reached for
+    ``float(str(value).strip())`` on the COUNT branch and ``float(value)`` on the FLOAT
+    branch, and either one accepts an object that merely *knows how to say a number* --
+    a ``Decimal``, a ``Fraction``, anything with ``__float__``, and on the COUNT side
+    anything whose ``__str__`` spells digits.  A caller cannot be caught lying to a
+    validator that agrees to believe its ``repr``.  The panel hands over ``float`` and
+    ``int``, the CLI hands over ``str``, ``json`` hands over ``float``, ``int`` and ``str``,
+    and those three spellings are the whole grammar this table can also emit back through
+    :func:`format_value`, which is the round trip the acceptance case pins.
+
+    Text has to be ASCII and free of the underscore separator.  Python reads Unicode
+    decimal digits, so a full-width 2048 pasted out of a document is the number 2048 to
+    ``float``, and its literal separators make 2_048 the same.  Both reach a shader lane
+    from a spelling no control can show and no :func:`format_value` will ever write back.
+    Exponents stay legal for exactly that round trip: ``"%.6g"`` prints ``1e-05``, so
+    refusing the ``e`` form would break the CLI text loop.
+    """
+    if isinstance(value, bool):
+        # ``bool`` is an ``int``, and ``True`` is not a number to a render table: it is a
+        # switch handed to a lane that stores floats.  Refused on every numeric branch.
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            # OverflowError: float(10 ** 400) is a plain int that is too large to be a lane
+            # value, and it is exactly what a CLI caller typing a big number gets.
+            return float(value)
+        except OverflowError:
+            return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text or not text.isascii() or "_" in text:
+            return None
+        try:
+            return float(text)
+        except ValueError:
+            return None
+    return None
+
+
 def _plain(value):
     # type: (object) -> str
     """One ASCII token for the offending value in a refusal.
@@ -1144,22 +1197,25 @@ def _plain(value):
 
 def _vector(item, raw):
     # type: (ArpParam, object) -> tuple
+    # Text, tuple or list, and nothing else.  The old branch would take *any* iterable and
+    # ``list()`` it, which is a hole with three separate shapes: a ``set`` of three colours
+    # came out ordered by hash rather than by position, so the same input gave a different
+    # red after a rehash; a ``dict`` was read by its KEYS, so ``{0: 0.4, 1: 0.4, 2: 0.44}``
+    # became the direction (0, 1, 2) and the values were silently thrown away; and
+    # ``b"\x01\x02\x03"`` was a direction too.  A component of a colour is positional, so a
+    # container with no agreed order cannot express one.
     if isinstance(raw, str):
         parts = [piece for piece in raw.replace(";", ",").split(",") if piece.strip()]
+    elif isinstance(raw, (tuple, list)):
+        parts = list(raw)
     else:
-        try:
-            parts = list(raw)
-        except TypeError:
-            parts = None
+        parts = None
     if parts is None or len(parts) != 3:
         _refuse(item, raw, "three numbers")
     values = []
     for piece in parts:
-        if isinstance(piece, bool):
-            _refuse(item, raw, "three numbers")
-        try:
-            value = float(piece)
-        except (TypeError, ValueError, OverflowError):
+        value = _as_number(piece)
+        if value is None:
             _refuse(item, raw, "three numbers")
         if value != value or value in (float("inf"), float("-inf")):
             _refuse(item, raw, "three finite numbers")
@@ -1181,6 +1237,14 @@ def coerce(name, value):
     Out of range is a refusal and not a clamp.  The panel cannot ask for it (its
     controls are bounded) and a CLI caller who types ``arp gtao.radius 40`` should get
     the sentence that says the bound rather than a silent different answer.
+
+    Wrong *type* is a refusal too, and on every branch.  The rule is that a value arrives
+    either as the text the CLI typed or as the Python type the parameter stores, and an
+    object of some other type is a caller bug rather than something to interrogate with
+    ``str()``.  That is the general form of the hole ``tone.operator none`` exposed:
+    ``str(None)`` is the word ``none``, so a validator that stringifies accepts what an
+    author never chose.  ``name`` follows the same rule -- it has to be text, or an object
+    that knows how to print a key can move that key.
     """
     item = spec(name)
     if item.kind == BOOL:
@@ -1197,9 +1261,11 @@ def coerce(name, value):
         # Text only, and not ``str(value)``.  ``tone.operator`` acquired the choice
         # ``none``, and ``str(None)`` spells exactly that word, so a ``None`` leaking out
         # of a half-filled state used to be refused and would now silently select a mode
-        # -- the same trap with ``False`` against a choice named ``false``.  A missing
-        # value is a refusal because a mode has no sensible reading of one, whereas a
-        # COUNT and a FLOAT already refuse non-numerics on their own parse.
+        # -- the same trap with ``False`` against a choice named ``false``, which it only
+        # escaped because no shipped table has a choice with that name.  A missing value is
+        # a refusal because a mode has no sensible reading of one.  Text that *means* none
+        # is still accepted, and has to be: ``arp tone.operator none`` is the verb, and
+        # ``None``/``NONE`` fold to it case-insensitively like every other mode token.
         if not isinstance(value, str):
             _refuse(item, value, "one of: %s" % ", ".join(item.choices))
         token = value.strip().lower()
@@ -1207,12 +1273,12 @@ def coerce(name, value):
             _refuse(item, value, "one of: %s" % ", ".join(item.choices))
         return token
     if item.kind == COUNT:
-        if isinstance(value, bool):
-            _refuse(item, value, "one of: %s" % ", ".join(
-                str(v) for v in item.choices))
-        try:
-            number = float(str(value).strip())
-        except (TypeError, ValueError):
+        # Was ``float(str(value).strip())``: the same ``str()`` that turned ``None`` into the
+        # mode ``none``.  Here it turned any object whose ``__str__`` spells digits into a
+        # legal count, so a ladder member could be reached by an argument that is not a
+        # number at all.  ``_as_number`` keeps the text path the CLI needs.
+        number = _as_number(value)
+        if number is None:
             _refuse(item, value, "one of: %s" % ", ".join(
                 str(v) for v in item.choices))
         # float("inf") survives the parse above, and int(inf) raises OverflowError
@@ -1232,13 +1298,8 @@ def coerce(name, value):
     if item.kind in (COLOR, DIRECTION):
         return _vector(item, value)
     # FLOAT
-    if isinstance(value, bool):
-        _refuse(item, value, "a number in %g..%g" % (item.minimum, item.maximum))
-    try:
-        number = float(str(value).strip() if isinstance(value, str) else value)
-    except (TypeError, ValueError, OverflowError):
-        # OverflowError: float(10 ** 400) is a plain int that is too large to be a
-        # lane value, and it is exactly what a CLI caller typing a big number gets.
+    number = _as_number(value)
+    if number is None:
         _refuse(item, value, "a number in %g..%g" % (item.minimum, item.maximum))
     if number != number or number in (float("inf"), float("-inf")):
         _refuse(item, value, "a finite number in %g..%g" % (item.minimum, item.maximum))
@@ -1274,17 +1335,23 @@ def normalize(state, known_only=False):
     """A complete state from a partial one, every value coerced to its stored type.
 
     Unknown keys raise, unless ``known_only`` is set, which is how a caller that
-    persisted a state older than this table can still read it back.
+    persisted a state older than this table can still read it back.  A key that is not
+    text raises either way: ``str(key)`` was the lookup, and an object that only prints as
+    a declared parameter is a caller bug rather than a name -- the same rule ``spec`` and
+    ``coerce`` hold on the other side of the pair.
     """
     result = defaults()
     if not isinstance(state, dict):
         raise ValueError("arp state must be a dict, got " + type(state).__name__)
     for key, value in state.items():
-        name = str(key)
+        if not isinstance(key, str):
+            raise ValueError("arp parameter keys must be text, got "
+                             + type(key).__name__)
+        name = key
         if not is_known(name):
             if known_only:
                 continue
-            raise ValueError("unknown arp parameter: " + str(name))
+            raise ValueError("unknown arp parameter: " + name)
         result[name] = coerce(name, value)
     return result
 

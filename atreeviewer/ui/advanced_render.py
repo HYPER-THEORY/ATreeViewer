@@ -1690,10 +1690,20 @@ class AdvancedRenderTab(QWidget):
         change the picture does not know about.
         """
         module = arp_params()
-        row = self._rows.get(str(name))
+        if not isinstance(name, str):
+            # ``self._rows.get(str(name))`` used to be the row lookup, so an object that
+            # prints a declared key addressed that row and could send through it.  A key is
+            # text or there is no row, which is what ``params.spec`` and the controller now
+            # say too -- the panel is one of the four surfaces the refusal table pins.
+            self._refusals += 1
+            self._last_refusal = ("arp keys must be text, got %s"
+                                  % type(name).__name__)
+            self._report(self._last_refusal)
+            return False
+        row = self._rows.get(name)
         if row is None or self._disposed:
             return False
-        key = str(name)
+        key = name
         try:
             wanted = module.coerce(key, value)
         except ValueError as exc:

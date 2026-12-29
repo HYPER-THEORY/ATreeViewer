@@ -1949,6 +1949,18 @@ class _StateKeepingSeam(StubRenderer):
         return found
 
 
+class _ParamDoorStandIn(object):
+    """Enough of a ``ViewerRenderer`` for its unbound state door: it refuses before it reads.
+
+    :meth:`ViewerRenderer.set_arp_params` validates the table before it touches any renderer
+    state, so the render side of the refusal can be asked without a device.  That is what lets
+    the case below pin all four doors in the delivered tier rather than only under
+    ``ATREEVIEWER_FULL``, where a real renderer is the object under test anyway.
+    """
+
+    _arp_state = None
+
+
 class _LiveArpCase(_PanelCase):
     """One real session, one real panel, and a render side that answers for its own state.
 
@@ -2095,6 +2107,65 @@ def _illegal_value(name: str):
     if spec.kind == params.COLOR:
         return (2.0, 0.0, 0.0)
     return (0.0, 0.0, 0.0)
+
+
+class _SpelledAs(object):
+    """An object whose only claim to be a legal value is that printing it looks like one.
+
+    ``params.coerce`` used to run an unknown type through ``str()`` before matching it, so this
+    class *was* a legal value for every kind: ``_SpelledAs("aces")`` picked a tone operator,
+    ``_SpelledAs("16")`` was a sample count, ``_SpelledAs("0.5, 0.5, 0.5")`` a colour.  The
+    incident the audit records is the same hole with Python's own text in it: ``str(None)`` is
+    the word ``none``, which ``tone.operator`` now ships as a choice.
+    """
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+
+    def __str__(self) -> str:
+        return self._text
+
+
+def _legal_text(name: str):
+    """The key's default in the one spelling the CLI types, so each hole has a control."""
+    return params.format_value(name, params.default(name))
+
+
+def _type_holes(name: str):
+    """``(spelling, value)`` pairs this key has to refuse although they read as legal.
+
+    The pairs are the audit's list, keyed off the kind: an object printing the key's own legal
+    text, the two number grammars only ``float()`` knows (a Unicode digit, an underscore between
+    two digits -- both built from the default so they equal a value the slider can hold), a
+    ``bool`` where a number belongs, ``None``, and a container that is not the kind's shape.  A
+    three-key dict is the vector case that ``list(raw)`` used to read as three pieces.  ``True``
+    and ``False`` are absent from a switch's list because a bool is what a switch stores, and
+    ``None`` is absent because the member door reads a missing value rather than writing one.
+    """
+    spec = params.spec(name)
+    text = _legal_text(name)
+    holes = [("spelled " + repr(text), _SpelledAs(text))]
+    if spec.kind == params.BOOL:
+        holes += [("int one", 1), ("int zero", 0), ("list", [True])]
+        return holes
+    holes += [("None", None), ("bool", True), ("empty text", "")]
+    if spec.kind in (params.COLOR, params.DIRECTION):
+        holes += [("three-key dict", {"1": 0.0, "2": 0.0, "3": 0.0}),
+                  ("short triple", (0.5, 0.5, None)), ("list of one", [0.5])]
+        return holes
+    holes += [("list", [0.5]), ("huge int", 10 ** 400), ("infinity", float("inf"))]
+    digits = "".join(chr(0xFF10 + int(c)) if c.isdigit() else c for c in text)
+    if digits != text:
+        holes.append(("unicode digits", digits))
+    for i in range(len(text) - 1):
+        if text[i].isdigit() and text[i + 1].isdigit():
+            holes.append(("underscore", text[:i + 1] + "_" + text[i + 1:]))
+            break
+    if spec.kind == params.COUNT:
+        holes += [("fractional", int(spec.choices[0]) + 0.5), ("not a token", "nan")]
+    else:
+        holes += [("not a number", "nan")]
+    return holes
 
 
 class TestThePanelFollowsTheSession(_LiveArpCase):
@@ -2501,6 +2572,148 @@ class TestFourWayAgreement(_LiveArpCase):
         self.assertEqual({"shadow.radius", "tone.contrast"}, set(changed))
         self.assertEqual(4.0, round(float(changed["shadow.radius"]), 5))
         self.assertEqual(1.5, round(float(changed["tone.contrast"]), 5))
+        self.assertQuietQt()
+
+    def test_a_value_that_only_prints_like_a_legal_one_is_refused_by_all_four(self):
+        """The type hole, taken down every door: refused as an object, taken as text.
+
+        ``test_every_key_agrees_over_every_route`` pins that a legal value reaches four report
+        places.  This is the mirror half -- an illegal value reaches none of them -- and the
+        illegal values here are not the out-of-domain ones ``_illegal_value`` already walks
+        every key for.  They are inputs whose only qualification is that ``str()`` of them reads
+        as legal, which is precisely how ``arp tone.operator None`` once selected a mode instead
+        of refusing, plus the two number grammars only ``float()`` knows.
+
+        Four doors, because that is how many write the table: :meth:`AdvancedRenderTab.apply`,
+        the ``set_arp_param`` member a script calls, the ``arp`` verb's own implementation and
+        the text line a person types, and :meth:`ViewerRenderer.set_arp_params`.  Each one has
+        to refuse with the same one ASCII line the table's gate produces, and the session, the
+        render side and the row have to hold what they held before.  The control for every row
+        is the identical token as *text*: it is accepted, so a green run says the gate refused a
+        type and not a value.
+        """
+        from atreeviewer.render.renderer import ViewerRenderer
+
+        tab = self.open_live_panel()
+        bad = []
+        for name in params.ARP_PARAM_NAMES:
+            text = _legal_text(name)
+            try:
+                want = params.coerce(name, text)
+            except ValueError as exc:
+                bad.append((name, "control", "the key's own default text now refuses: "
+                           + str(exc)))
+                continue
+            if params.format_value(name, want) != text:
+                bad.append((name, "control", "the default text is not a fixed point"))
+            before_session = _reads(name, self.session.arp_state()[name])
+            before_render = _reads(name, self.renderer.arp_state().get(name))
+            before_row = _row_says(tab, name)
+            for spelling, value in _type_holes(name):
+                label = "%s %s" % (name, spelling)
+                try:
+                    params.coerce(name, value)
+                    bad.append((label, "gate", "the table took it"))
+                    sentence = ""
+                except ValueError as exc:
+                    sentence = str(exc)
+                if not _is_single_line_ascii(sentence):
+                    bad.append((label, "gate", "not one ASCII line: " + repr(sentence)))
+                if tab.apply(name, value):
+                    bad.append((label, "panel", "the row took it"))
+                elif tab.last_refusal() != sentence:
+                    bad.append((label, "panel", "said " + repr(tab.last_refusal())))
+                try:
+                    reply = self.session.set_arp_param(name, value)
+                    bad.append((label, "member", "the door returned " + str(reply)))
+                except Exception as exc:
+                    note = getattr(controller_module, "CommandError", ValueError)
+                    if not isinstance(exc, note):
+                        bad.append((label, "member", "raised " + type(exc).__name__))
+                    elif value is None:
+                        # ``None`` is the one hole the member door refuses for its own reason:
+                        # a missing value is not a write at all, and says so.
+                        if "needs a value" not in str(exc):
+                            bad.append((label, "member", "said " + str(exc)))
+                    elif str(exc) != sentence:
+                        bad.append((label, "member", "said " + str(exc)))
+                if isinstance(value, str) and value.strip():
+                    ok, _cmd, _data, _ms, error = self.session.run_line(
+                        "arp {0} {1}".format(name, value))[-1]
+                    if ok:
+                        bad.append((label, "verb", "the console line was accepted"))
+                    elif str(error) != sentence:
+                        bad.append((label, "verb", "said " + str(error)))
+                try:
+                    ViewerRenderer.set_arp_params(_ParamDoorStandIn(), {name: value})
+                    bad.append((label, "renderer", "the state door took it"))
+                except ValueError as exc:
+                    if str(exc) != sentence:
+                        bad.append((label, "renderer", "said " + str(exc)))
+                except Exception as exc:  # pragma: no cover - wrong door
+                    bad.append((label, "renderer", "raised " + type(exc).__name__))
+            if _reads(name, self.session.arp_state()[name]) != before_session:
+                bad.append((name, "legs", "the session moved to "
+                            + repr(self.session.arp_state()[name])))
+            if _reads(name, self.renderer.arp_state().get(name)) != before_render:
+                bad.append((name, "legs", "the render side moved to "
+                            + repr(self.renderer.arp_state().get(name))))
+            if _row_says(tab, name) != before_row:
+                bad.append((name, "legs", "the row shows " + repr(tab.raw_value(name))))
+        self.assertEqual([], bad,
+                         "a value that only prints like a legal one was not refused the same "
+                         "way by all four doors (render leg: %s)" % self.renderer_kind)
+        self.assertQuietQt()
+
+    def test_a_key_that_only_prints_like_a_declared_one_moves_nothing_on_any_door(self):
+        """The same hole on the other argument: a key is text, or there is no key.
+
+        Every door used to take an object that knows how to print a declared name -- the panel
+        looked its row up with ``str(name)``, the controller stringified before matching, the
+        renderer normalised a dict keyed by whatever ``str`` of the argument gave, and
+        ``params.normalize`` accepted any hashable.  An object that prints ``"tone.operator"``
+        therefore set tone.operator from a door nobody typed a key into.  ``reset_arp`` had the
+        same hole on the reset direction, which is the more expensive one: an object printing
+        ``"all"`` resets the whole table.
+        """
+        from atreeviewer.render.renderer import ViewerRenderer
+
+        tab = self.open_live_panel()
+        bad = []
+        for name in ("tone.operator", "enable", "gtao.samples", "light.dir"):
+            key = _SpelledAs(name)
+            state = dict(self.session.arp_state())
+            value = _legal_text(name)
+            if tab.apply(key, value):
+                bad.append((name, "panel", "the row was reached through the key's text"))
+            if not _is_single_line_ascii(tab.last_refusal()):
+                bad.append((name, "panel", "no sentence: " + repr(tab.last_refusal())))
+            if "keys must be text" not in tab.last_refusal():
+                bad.append((name, "panel", tab.last_refusal()))
+            for door, call in (
+                    ("verb", lambda: self.session.arp(key, value)),
+                    ("member", lambda: self.session.set_arp_param(key, value)),
+                    ("reset", lambda: self.session.reset_arp(key)),
+                    ("renderer", lambda: ViewerRenderer.set_arp_params(
+                        _ParamDoorStandIn(), {key: value})),
+                    ("param", lambda: ViewerRenderer.set_arp_param(
+                        _ParamDoorStandIn(), key, value)),
+                    ("table", lambda: params.normalize({key: value}))):
+                try:
+                    call()
+                    bad.append((name, door, "the door took a printed key"))
+                except Exception as exc:
+                    line = str(exc)
+                    if "unknown arp parameter:" in line or name in line:
+                        bad.append((name, door,
+                                    "the refusal repeated the key's text: " + line))
+                    if not _is_single_line_ascii(line):
+                        bad.append((name, door, "not one ASCII line: " + repr(line)))
+            if self.session.arp_state() != state:
+                bad.append((name, "legs", "a refused key moved the table"))
+            if _row_says(tab, name) != _reads(name, state[name]):
+                bad.append((name, "legs", "the row shows " + repr(tab.raw_value(name))))
+        self.assertEqual([], bad, "a key reached some door through its text form")
         self.assertQuietQt()
 
 

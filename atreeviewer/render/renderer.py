@@ -3185,8 +3185,13 @@ class ViewerRenderer:
         module, reason = arp_params_module()
         if module is None:
             raise ValueError("arp parameters are unavailable (%s)" % reason)
+        if not isinstance(name, str):
+            # ``state[str(name)]`` used to be the write, so the renderer normalised an
+            # object that only prints a key into that key's parameter.  The state door
+            # refuses a non-text key and so does this one.
+            raise ValueError("arp keys must be text, got %s" % type(name).__name__)
         state = dict(self._arp_state or module.defaults())
-        state[str(name)] = value
+        state[name] = value
         self.set_arp_params(state)
 
     def _apply_arp_light(self, state: Dict[str, Any], module: Any) -> None:
