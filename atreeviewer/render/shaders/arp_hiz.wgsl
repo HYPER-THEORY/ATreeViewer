@@ -1,23 +1,28 @@
-// arp_hiz.wgsl -- build the ARP min-max depth pyramid (owner dev4).
+// arp_hiz.wgsl -- build the ARP depth pyramid (owner dev4).
 //
 // Include chain, fixed by SPEC section 14: arp_abi.wgsl, arp_lib_hiz_build.wgsl, this file.
 // The library declares no bindings, so everything below belongs to this pass.
 //
 // What it reads: the ARP colour pass's depth32float attachment, single sample, at
-// group 3 binding 0. What it writes: two r32float mip chains, one holding the nearest
-// depth of each block and one the farthest, one compute dispatch per level.
+// group 3 binding 0. What it writes: one r32float mip chain, holding the NEAREST depth of
+// each block, one compute dispatch per level.
 //
-// Why two chains and not one two channel chain. SPEC section 5.1 fixes the pyramid
-// format as r32float with a mip chain carrying min-max, and naga refuses an rg16float
-// storage texture (SPEC section 0), so a single texture cannot hold a pair that a
-// compute pass is allowed to write. Two chains reduced side by side is the remaining
-// conformant shape; arp_lib_hiz_build.wgsl hides it behind one logical vec2(min, max) per
-// texel, so a caller sees a pair and hiz.py owns the split.
+// Why one chain and not two. SPEC section 5.1 names ONE ``hiz`` texture whose mip chain
+// carries the pyramid, and the format it fixes is r32float -- naga refuses an rg16float
+// storage texture (SPEC section 0) -- so one texel carries one lane either way. This pass used
+// to reduce a second chain beside the first, holding the farthest depth of every block, in the
+// same dispatches. Nothing read it in a frame: the only consumer of the pyramid in the
+// shipped pipeline is dev5's AO, which binds one ``texture_2d<f32>`` and includes
+// arp_lib_hiz.wgsl rather than this file, and the only other reader was the march below,
+// which branches on one of its three verdicts. The far lane bought the difference between two
+// verdicts that the march treats identically, so it is gone; arp_lib_hiz_build.wgsl carries
+// the account. What remains here is the shape SPEC describes: one texture, one lane, one
+// reduce per level.
 //
-// Why compute and not a raster mip chain: a min/max reduce needs a per texel
-// comparison of four sources, and the only way to get exact bounds on a non power of
-// two tail is to read the level below directly. Rasterised mip generation would take
-// the hardware's average, which is not a bound.
+// Why compute and not a raster mip chain: a min reduce needs a per texel comparison of four
+// sources, and the only way to get an exact bound on a non power of two tail is to read the
+// level below directly. Rasterised mip generation would take the hardware's average, which is
+// not a bound.
 //
 // Levels. hiz.py derives the count by delegating to ids.mip_chain_size -- floor(log2(max(w,
 // h))) + 1, the same number context.py allocates targets.hiz with and dev5's AO reads through
@@ -32,8 +37,8 @@
 // a subresource as a sampled read and a storage write in the same pass, and a reduce that
 // bound the whole chain while storing a level of it would do exactly that. So the source
 // of a reduce is the level below, bound as its own view, which is why cs_hiz_reduce calls
-// arp_hiz_reduce_pair() (source level pinned to 0) rather than arp_hiz_reduce_block() with
-// a level argument. A march writes nothing, so dev5's AO pass binds the full chain views
+// arp_hiz_reduce_mip() (source level pinned to 0) rather than arp_hiz_reduce_block() with
+// a level argument. A march writes nothing, so dev5's AO pass binds the full chain view
 // and keeps the level argument form.
 //
 // No textureGather, no depth copy back, no MSAA attachment (SPEC sections 0 and 5.2):
@@ -46,22 +51,20 @@
 
 @group(3) @binding(0) var HizDepth: texture_depth_2d;
 @group(3) @binding(1) var HizMinChain: texture_2d<f32>;
-@group(3) @binding(2) var HizMaxChain: texture_2d<f32>;
 
 // One texel of the level this dispatch fills. The view is bound per level because a
 // storage texture binding cannot name a mip from a uniform, which is the whole reason
 // hiz.py keeps a list of storage views instead of one view of the whole chain.
 @group(4) @binding(0) var HizMinLevel: texture_storage_2d<r32float, write>;
-@group(4) @binding(1) var HizMaxLevel: texture_storage_2d<r32float, write>;
 
 // The probe's own output, bound only by the probe pipeline.
-@group(4) @binding(2) var HizProbeOut: texture_storage_2d<r32float, write>;
+@group(4) @binding(1) var HizProbeOut: texture_storage_2d<r32float, write>;
 
 const ARP_HIZ_WORKGROUP: u32 = 8u;
 
 // Level 0: the pyramid's leaf layer, straight from the depth attachment.
-// min == max for a real surface and the empty marker for the cleared far plane, both
-// decided by arp_hiz_leaf() in the library so the rule cannot drift from the reduce.
+// A real surface records its own depth and the cleared far plane records the empty marker,
+// both decided by arp_hiz_leaf() in the library so the rule cannot drift from the reduce.
 @compute
 @workgroup_size(8, 8, 1)
 fn cs_hiz_base(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -72,13 +75,12 @@ fn cs_hiz_base(@builtin(global_invocation_id) gid: vec3<u32>) {
     // textureLoad on a depth texture returns the stored window depth; the level
     // argument is 0 because the ARP depth attachment has no mip chain.
     let layer = arp_hiz_leaf(textureLoad(HizDepth, vec2i(gid.xy), 0));
-    textureStore(HizMinLevel, vec2i(gid.xy), vec4<f32>(layer.x, 0.0, 0.0, 1.0));
-    textureStore(HizMaxLevel, vec2i(gid.xy), vec4<f32>(layer.y, 0.0, 0.0, 1.0));
+    textureStore(HizMinLevel, vec2i(gid.xy), vec4<f32>(layer, 0.0, 0.0, 1.0));
 }
 
 // One coarser level. Scratch lane 0 carries the level this dispatch writes, and the
 // source is that level minus one, bound as its own view, so this pass reads a mip range it
-// does not write. HizMinChain and HizMaxChain are those two single level views here.
+// does not write. HizMinChain is that single level view here.
 @compute
 @workgroup_size(8, 8, 1)
 fn cs_hiz_reduce(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -89,9 +91,8 @@ fn cs_hiz_reduce(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let coord = vec2i(gid.xy);
-    let layer = arp_hiz_reduce_pair(HizMinChain, HizMaxChain, coord);
-    textureStore(HizMinLevel, coord, vec4<f32>(layer.x, 0.0, 0.0, 1.0));
-    textureStore(HizMaxLevel, coord, vec4<f32>(layer.y, 0.0, 0.0, 1.0));
+    let layer = arp_hiz_reduce_mip(HizMinChain, coord);
+    textureStore(HizMinLevel, coord, vec4<f32>(layer, 0.0, 0.0, 1.0));
 }
 
 // Clear one level to the empty marker. hiz.py runs this down the chain from reset(), so
@@ -111,7 +112,6 @@ fn cs_hiz_clear(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let coord = vec2i(gid.xy);
     textureStore(HizMinLevel, coord, vec4<f32>(1.0, 0.0, 0.0, 1.0));
-    textureStore(HizMaxLevel, coord, vec4<f32>(0.0, 0.0, 0.0, 1.0));
 }
 
 // A march probe over the level 0 grid: one screen space ray per texel, started at that
@@ -150,7 +150,6 @@ fn cs_hiz_probe(@builtin(global_invocation_id) gid: vec3<u32>) {
     let limit = bitcast<f32>(ArpScratch.w);
     var hit = arp_hiz_march(
         HizMinChain,
-        HizMaxChain,
         base,
         arp_hiz_levels(ArpHiZBlock),
         origin,

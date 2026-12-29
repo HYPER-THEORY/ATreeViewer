@@ -1,18 +1,18 @@
-"""The ARP min-max Hi-Z pyramid stage (owner dev4).
+"""The ARP Hi-Z depth pyramid stage (owner dev4).
 
 What this module owns
 ---------------------
 
-The two r32float mip chains that make a screen space march cheap, the block that
-describes them to a shader, and the compute passes that fill them: level 0 straight out of
-the visibility pass's depth attachment, one reduce per coarser level, a clear pass for
-:meth:`HizStage.reset`, and a march probe that exists so the pyramid can be *tested* rather
-than trusted. ``shaders/arp_hiz.wgsl`` is the GPU half; ``shaders/arp_lib_hiz_build.wgsl`` is
-the build library it compiles against, and the CPU mirrors in this module are how a test
-knows the two agree. ``shaders/arp_lib_hiz.wgsl`` is the read side dev5's ``arp_ao.wgsl``
-includes, and both hold WebGPU window depths -- the depth attachment's own ``[0, 1]`` values,
-which is what ``leaf()`` and :meth:`HizStage.readback` compare against -- so a march that
-works in eye depth converts them with its own camera.
+The r32float mip chain that makes a screen space march cheap, the block that describes it to
+a shader, and the compute passes that fill it: level 0 straight out of the visibility pass's
+depth attachment, one reduce per coarser level, a clear pass for :meth:`HizStage.reset`, and
+a march probe that exists so the pyramid can be *tested* rather than trusted.
+``shaders/arp_hiz.wgsl`` is the GPU half; ``shaders/arp_lib_hiz_build.wgsl`` is the build
+library it compiles against, and the CPU mirrors in this module are how a test knows the two
+agree. ``shaders/arp_lib_hiz.wgsl`` is the read side dev5's ``arp_ao.wgsl`` includes, and both
+hold WebGPU window depths -- the depth attachment's own ``[0, 1]`` values, which is what
+``leaf()`` and :meth:`HizStage.readback` compare against -- so a march that works in eye depth
+converts them with its own camera.
 
 Who the pyramid is for
 ----------------------
@@ -25,12 +25,19 @@ published a dictionary with no reader, and the texture the march sampled held no
 the pool's zero clear. The frame still reported a clean route, because nothing was *failing*
 -- a step that read an empty chain simply asked no questions.
 
-Two chains, not one two channel chain. SPEC section 5.1 names one ``hiz`` texture whose mip
-chain carries min-max, and naga will not accept an ``rg16float`` storage texture (SPEC
-section 0), so a compute pass cannot write a pair into a single format. The library hides
-the split behind one logical ``vec2(nearest, farthest)`` per texel and this module owns both
-halves of it: ``views()`` publishes the min chain under the 5.1 ``hiz`` key and the max chain
-beside it, and a caller that reads the pair through the library never learns about the split.
+One chain, one lane. SPEC section 5.1 names one ``hiz`` texture whose mip chain carries the
+pyramid, and the format it fixes is ``r32float`` -- naga will not accept an ``rg16float``
+storage texture (SPEC section 0) -- so one texel holds ONE depth: the nearest surface in the
+block it covers. This module used to own a second chain beside the first, holding the farthest
+depth of each block and reduced inside the same passes, and ``views()`` published it beside the
+5.1 ``hiz`` key. Nothing sampled it. The one consumer of the pyramid in the shipped pipeline is
+dev5's AO, which binds a single ``texture_2d<f32>`` -- ``targets.hiz_view``, the nearest-depth
+chain -- and the only other reader was the march behind :meth:`HizStage.probe`, whose loop acts
+on exactly one of the three verdicts ``arp_hiz_span`` can return: SKIP advances the ray, while
+FULL and MAYBE both fall through to the finer level and are indistinguishable there. The far
+lane existed to separate those two. Removing it costs a frame nothing and saves one r32float mip
+chain of allocation and stores per build; ``shaders/arp_lib_hiz_build.wgsl`` carries the account
+and the note for a caller that genuinely wants a block's far edge.
 
 One compute pass per level, and why
 ------------------------------------
@@ -38,7 +45,7 @@ One compute pass per level, and why
 WebGPU forbids binding a texture subresource as a sampled read and a storage write in the
 same pass, and a reduce does exactly that to the chain: it reads level ``L - 1`` and writes
 level ``L``. The build therefore records one pass per level and binds *single mip* views on
-both sides, so the two ranges the pass touches never overlap. ``arp_hiz_reduce_pair`` in the
+both sides, so the two ranges the pass touches never overlap. ``arp_hiz_reduce_mip`` in the
 library is the same arithmetic with the source level pinned to 0, which is what makes a
 single mip view the right thing to hand it. A march, by contrast, samples the whole chain and
 writes none of it, so dev5's AO pass binds one full-chain view and needs no such separation
@@ -103,14 +110,15 @@ SHADER_ENTRY_PROBE = "cs_hiz_probe"
 #: submit leave only the last of them in the buffer.
 HIZ_PROBE_ROW = 1
 
-#: The empty marker, as arp_lib_hiz_build.wgsl spells it: a min of 1 over a max of 0, which is inert
-#: against a real pair and reads as "no geometry here" to ``arp_hiz_is_empty()``.
-EMPTY_LAYER = (1.0, 0.0)
+#: The empty marker, as arp_lib_hiz_build.wgsl spells it: the top of the depth domain, which is
+#: neutral against a real min and is the value ``arp_hiz_is_empty()`` reads.
+EMPTY_DEPTH = 1.0
 
 #: The three verdicts of ``arp_hiz_span`` in arp_lib_hiz_build.wgsl, mirrored under the same names so
-#: a CPU consumer of :meth:`HizStage.readback` classifies a block the way the march does: an
-#: inverted layer (the empty marker) is SKIP, a segment in front of the near surface is SKIP, a
-#: segment entirely behind the far surface is FULL, anything that straddles is MAYBE.
+#: a CPU consumer of :meth:`HizStage.readback` classifies a block the way the march does: the empty
+#: marker is SKIP, a segment in front of the recorded surface is SKIP, a segment entirely behind it
+#: is FULL, anything that straddles is MAYBE. The march acts on SKIP alone -- FULL and MAYBE both
+#: refine -- which is why one lane is enough for it. See ``shaders/arp_lib_hiz_build.wgsl``.
 ARP_HIZ_SKIP = 0
 ARP_HIZ_MAYBE = 1
 ARP_HIZ_FULL = 2
@@ -210,8 +218,8 @@ def pack_hiz(width: int, height: int, mip_count: int) -> np.ndarray:
 # ---------------------------------------------------------------------------
 
 
-def leaf(depth: Any) -> Tuple[float, float]:
-    """Mirror of ``arp_hiz_leaf``: one depth texel as a ``(nearest, farthest)`` pair.
+def leaf(depth: Any) -> float:
+    """Mirror of ``arp_hiz_leaf``: one depth texel as the nearest depth its block reports.
 
     A texel still holding the clear value is the far plane, not a surface, and becomes the
     empty marker; the same 1e-6 tolerance is used because that is the tolerance the pyramid's
@@ -219,78 +227,61 @@ def leaf(depth: Any) -> Tuple[float, float]:
     """
     value = min(max(float(depth), 0.0), 1.0)
     if value >= 1.0 - 1.0e-6:
-        return EMPTY_LAYER
-    return (value, value)
+        return EMPTY_DEPTH
+    return value
 
 
-def merge_layers(a: Sequence[float], b: Sequence[float]) -> Tuple[float, float]:
-    """Mirror of ``arp_hiz_merge``: the exact bound of two blocks' union.
-
-    An inverted pair means "empty", and when only one side is empty the other side's bounds
-    survive rather than a merged (1, 0): a half filled tail block must still describe the
-    geometry it holds, or a non power of two viewport loses its right column from the march.
-    """
-    lo = min(float(a[0]), float(b[0]))
-    hi = max(float(a[1]), float(b[1]))
-    if lo > hi:
-        if float(a[0]) > float(a[1]):
-            return (float(b[0]), float(b[1]))
-        if float(b[0]) > float(b[1]):
-            return (float(a[0]), float(a[1]))
-    return (lo, hi)
-
-
-def reduce_block_cpu(min_field: np.ndarray, max_field: np.ndarray, level: int) -> np.ndarray:
+def reduce_block_cpu(min_field: np.ndarray, level: int) -> np.ndarray:
     """The CPU mirror of the reduce for a whole level at once.
 
-    Returns a ``(height, width, 2)`` float32 array of ``(nearest, farthest)`` pairs. ``level``
-    is the level being *written*, so the fields handed in must be ``level - 1``'s. Outside the
-    source extent the layer is the empty marker, which is what makes a non power of two tail
-    come out the way the GPU's four loads do. This is the oracle in
-    tests/test_advrender_shadow.py: a reduce that quietly averaged instead of taking bounds
+    Returns a ``(height, width)`` float32 array of nearest depths. ``level`` is the level being
+    *written*, so the field handed in must be ``level - 1``'s. Missing taps read as the empty
+    marker, which is the top of the domain and therefore the identity for a min: that is what
+    makes a non power of two tail come out the way the GPU's four loads do, and it is why there
+    is no empty-side rule to carry here the way a min-max pair needed one. This is the oracle in
+    tests/test_advrender_shadow.py: a reduce that quietly averaged instead of taking the bound
     fails here rather than in a shadow.
     """
     if int(level) < 1:
         raise HizStageError("reduce_block_cpu needs a level above zero")
     source_h, source_w = int(min_field.shape[0]), int(min_field.shape[1])
     wide, high = (max(source_w // 2, 1), max(source_h // 2, 1))
-    out = np.zeros((high, wide, 2), np.float32)
+    out = np.zeros((high, wide), np.float32)
     for y in range(high):
         for x in range(wide):
-            acc = EMPTY_LAYER
+            acc = EMPTY_DEPTH
             for dy in (0, 1):
                 for dx in (0, 1):
                     sx = x * 2 + dx
                     sy = y * 2 + dy
                     if sx >= source_w or sy >= source_h:
                         continue
-                    acc = merge_layers(acc, (min_field[sy, sx], max_field[sy, sx]))
-            out[y, x, 0] = acc[0]
-            out[y, x, 1] = acc[1]
+                    acc = min(acc, float(min_field[sy, sx]))
+            out[y, x] = acc
     return out
 
 
 def expected_pyramid(field: np.ndarray, levels: Optional[int] = None) -> List[np.ndarray]:
-    """Every level of the pair pyramid implied by a ``(h, w)`` depth field.
+    """Every level of the pyramid implied by a ``(h, w)`` depth field.
 
     Index 0 is the leaf layer from :func:`leaf`, index ``i`` is level ``i`` from
-    :func:`reduce_block_cpu`. A test builds a depth buffer it chose by hand, runs this over it,
-    and compares the result against :meth:`HizStage.readback` level by level, which is the
-    difference between "the pyramid has the right number of mips" and "the pyramid says what
-    the depth buffer says".
+    :func:`reduce_block_cpu`. Each entry is a ``(height, width)`` float32 array. A test builds a
+    depth buffer it chose by hand, runs this over it, and compares the result against
+    :meth:`HizStage.readback` level by level, which is the difference between "the pyramid has
+    the right number of mips" and "the pyramid says what the depth buffer says".
     """
     depth = np.asarray(field, np.float32)
     if depth.ndim != 2:
         raise HizStageError("expected_pyramid needs a 2d depth field")
     high, wide = depth.shape
     count = mip_chain_size(wide, high) if levels is None else max(int(levels), 1)
-    leaf_pair = np.zeros((high, wide, 2), np.float32)
+    leaf_layer = np.zeros((high, wide), np.float32)
     for y in range(high):
         for x in range(wide):
-            leaf_pair[y, x] = leaf(depth[y, x])
-    out = [leaf_pair]
+            leaf_layer[y, x] = leaf(depth[y, x])
+    out = [leaf_layer]
     for level in range(1, count):
-        out.append(reduce_block_cpu(out[level - 1][:, :, 0], out[level - 1][:, :, 1], level))
+        out.append(reduce_block_cpu(out[level - 1], level))
     return out
 
 
@@ -452,7 +443,7 @@ def _ao_requested(ctx: Any) -> bool:
 
 
 class HizStage:
-    """The min-max pyramid build, its clear, and its march probe.
+    """The depth pyramid build, its clear, and its march probe.
 
     The contract shape is SPEC section 6.2. Two things beyond the shape are here for dev5:
     :meth:`bindings`, which hands over the objects an AO pass needs in its own bind group, and
@@ -475,13 +466,10 @@ class HizStage:
 
         # -- attachments --
         self._min_tex: Optional[Any] = None
-        self._max_tex: Optional[Any] = None
         self._probe_tex: Optional[Any] = None
         self._min_view: Optional[Any] = None
-        self._max_view: Optional[Any] = None
         self._probe_view: Optional[Any] = None
         self._min_levels: List[Any] = []
-        self._max_levels: List[Any] = []
         self._adopted_min = False
 
         # -- stand ins for the bindings a layout declares and a pass does not read --
@@ -560,33 +548,28 @@ class HizStage:
         """The ArpHiZ block as float32 lanes, for dev6 to publish as ``ctx.hiz``."""
         return np.array(self._block, np.float32)
 
-    def level_view(self, which: str, level: int) -> Any:
-        """One mip's storage view of one chain, or ``None`` past the end of the chain."""
-        table = self._min_levels if str(which).startswith("min") else self._max_levels
+    def level_view(self, level: int) -> Any:
+        """One mip's storage view of the chain, or ``None`` past the end of it."""
         index = int(level)
-        if index < 0 or index >= len(table):
+        if index < 0 or index >= len(self._min_levels):
             return None
-        return table[index]
+        return self._min_levels[index]
 
     def views(self) -> Dict[str, Any]:
-        """The pyramid keys of SPEC section 6.1 plus the second chain and the per level views.
+        """The pyramid keys of SPEC section 6.1 plus the per level storage views.
 
-        ``hiz`` is the min chain, because 6.1 names one texture and a reader that samples
-        ``hiz`` and ``hiz_max`` together gets the pair the library describes. Once
-        :meth:`_handoff` has taken dev6's attachment, ``views()["hiz"] is targets.hiz``: the
-        dictionary and the texture the AO stage binds are then the same chain, which is the
-        only way a consumer of ``targets.hiz_view`` sees anything this pass wrote. A key is
-        present with ``None`` when the chain does not exist yet rather than being left out, so
-        a frame cannot mistake a stale dictionary for a fresh one.
+        ``hiz`` is the chain 6.1 names, and the only chain there is: once :meth:`_handoff` has
+        taken dev6's attachment, ``views()["hiz"] is targets.hiz``, so the dictionary and the
+        texture the AO stage binds are the same object. That is the only way a consumer of
+        ``targets.hiz_view`` sees anything this pass wrote. A key is present with ``None`` when
+        the chain does not exist yet rather than being left out, so a frame cannot mistake a
+        stale dictionary for a fresh one.
         """
         return {
             "hiz": self._min_tex,
             "hiz_view": self._min_view,
             "hiz_mips": self._levels,
-            "hiz_max": self._max_tex,
-            "hiz_max_view": self._max_view,
-            "hiz_min_level_views": list(self._min_levels),
-            "hiz_max_level_views": list(self._max_levels),
+            "hiz_level_views": list(self._min_levels),
             "hiz_width": self._width,
             "hiz_height": self._height,
         }
@@ -594,7 +577,7 @@ class HizStage:
     def bindings(self, level: int = 0) -> Dict[str, Any]:
         """What an AO pass needs to march the pyramid, by role instead of by binding number.
 
-        The full chain views are what a march samples, since it changes level per step; a per
+        The full chain view is what a march samples, since it changes level per step; a per
         level view is only for a pass that writes one level, which is this stage's job and not
         dev5's. ``block_bytes`` is the ArpHiZ payload, so a consumer that packs its own group
         can write the block into its own uniform instead of binding this stage's buffer.
@@ -602,11 +585,10 @@ class HizStage:
         index = max(int(level), 0)
         return {
             "min": self._min_view,
-            "max": self._max_view,
             "mips": self._levels,
             "size": (self._width, self._height),
             "level": index,
-            "level_views": (self.level_view("min", index), self.level_view("max", index)),
+            "level_view": self.level_view(index),
             "block": self._block_buffer,
             "block_bytes": self._block.tobytes(),
         }
@@ -615,33 +597,27 @@ class HizStage:
         self,
         layout: Any,
         *,
-        min_binding: int = 1,
-        max_binding: int = 2,
+        binding: int = 1,
         block_binding: Optional[int] = None,
     ) -> Any:
-        """One bind group for a consumer's own layout, holding the two sampled chains.
+        """One bind group for a consumer's own layout, holding the sampled chain.
 
         The escape hatch SPEC section 14 asks for: a pass that wants the pyramid in its group
-        3 declares the binding numbers it uses and calls this, rather than reaching into
-        ``views()`` and guessing which entries its layout wants. The numbers are arguments and
+        3 declares the binding number it uses and calls this, rather than reaching into
+        ``views()`` and guessing which entries its layout wants. The number is an argument and
         not sniffed out of the layout because a bind group is defined by the *shader* that reads
         it, and this stage cannot see that shader. Cached per layout and per pyramid, since a
-        rebuild changes the views inside.
+        rebuild changes the view inside.
         """
         if layout is None:
             raise HizStageError("bind_group_for needs a bind group layout")
-        if self._min_view is None or self._max_view is None:
+        if self._min_view is None:
             raise HizStageError("the pyramid is not built; call ensure() first")
-        key = ("consumer", id(layout), int(min_binding), int(max_binding), block_binding)
+        key = ("consumer", id(layout), int(binding), block_binding)
         cached = self._layouts.get(key)
         if cached is not None:
             return cached
-        entries = []
-        for binding, resource in (
-            (int(min_binding), self._min_view),
-            (int(max_binding), self._max_view),
-        ):
-            entries.append({"binding": binding, "resource": resource})
+        entries = [{"binding": int(binding), "resource": self._min_view}]
         if block_binding is not None:
             if self._block_buffer is None:
                 raise HizStageError("bind_group_for asked for a block buffer that is not there")
@@ -655,9 +631,9 @@ class HizStage:
     # -- stage contract ---------------------------------------------------
 
     def ensure(self, ctx: Any) -> None:
-        """Learn the viewport from ``ctx``/``targets`` and make the chains fit it.
+        """Learn the viewport from ``ctx``/``targets`` and make the chain fit it.
 
-        A size change releases the old chains: a pyramid whose level 0 is not the depth
+        A size change releases the old chain: a pyramid whose level 0 is not the depth
         attachment's size would be addressed with the wrong texel stride by every march, and
         half a frame of stale bounds is worse than a rebuild.
 
@@ -840,7 +816,7 @@ class HizStage:
         self._module = None
         self._built_for = None
         self._depth_view = None
-        # The description goes with the textures. ``_release`` dropped the chains, so leaving
+        # The description goes with the textures. ``_release`` dropped them, so leaving
         # ``_levels`` at the old count made :meth:`mips` and ``views()["hiz_mips"]`` report a
         # seven level pyramid beside ``views()["hiz"] is None``, and the packed block still
         # named that count to any AO pass that read it -- an out of range ``textureLoad`` at
@@ -852,7 +828,7 @@ class HizStage:
     # -- allocation -------------------------------------------------------
 
     def _allocate(self, width: int, height: int) -> int:
-        """Make the chains exist for a ``width`` by ``height`` base; returns the level count.
+        """Make the chain exist for a ``width`` by ``height`` base; returns the level count.
 
         Idempotent at the same extent. The mip count comes from :func:`mip_chain_size`, which
         is the same formula the shader's level arithmetic is fed through the block, so a caller
@@ -883,7 +859,7 @@ class HizStage:
         return levels
 
     def _adopt(self, targets: Any) -> bool:
-        """Take ``targets.hiz`` as the min chain when it is already the pyramid we want.
+        """Take ``targets.hiz`` as the chain when it is already the pyramid we want.
 
         SPEC section 6.1 lets dev6 own the attachment; this stage must then not fight it for
         the object. The match is exact -- format, extent and mip count -- because adopting a
@@ -953,8 +929,8 @@ class HizStage:
                     % (self._width, self._height, self._levels)
                 )
             return False
-        # ``_adopt`` released the chains it owned, so the max half and both level view
-        # tables are gone with them; the build binds those, not the adopted min alone.
+        # ``_adopt`` released the chain it owned, so its level view table went with it; the
+        # build binds that table, not the adopted texture alone.
         self._ensure_textures(self._levels)
         # A chain that was adopted a moment ago is empty, so the frame that adopted it may not
         # be served from the built cache: the key says "this depth is already in the pyramid",
@@ -984,11 +960,6 @@ class HizStage:
                 "arp-hiz-min", (self._width, self._height, 1), levels, usage
             )
             self._min_view = self._min_tex.create_view(label="arp-hiz-min-chain")
-        if self._max_tex is None:
-            self._max_tex = self._make_texture(
-                "arp-hiz-max", (self._width, self._height, 1), levels, usage
-            )
-            self._max_view = self._max_tex.create_view(label="arp-hiz-max-chain")
         if self._probe_tex is None:
             # The probe's output is its own texture because a pass may not sample a subresource
             # it writes: writing the march result into a level of the chain being marched would
@@ -997,14 +968,11 @@ class HizStage:
                 "arp-hiz-probe", (self._width, self._height, 1), 1, usage
             )
             self._probe_view = self._probe_tex.create_view(label="arp-hiz-probe-view")
-        # Two guards and not one: an adopted min chain arrives with its level views (from
-        # ``_adopt``) while the release that made room for it dropped the max chain's. Testing
-        # ``_min_levels`` alone left ``_max_levels`` empty after a handoff, and the build binds
-        # both, so the first reduce raised "hi-z level 1 is beyond the chain".
+        # Guarded rather than unconditional: an adopted chain arrives with its level views
+        # already made by ``_adopt``, and rebuilding them here would hand the build a second set
+        # of views on the same texture for nothing.
         if not self._min_levels:
             self._min_levels = self._level_views(self._min_tex, levels, "arp-hiz-min-l")
-        if not self._max_levels:
-            self._max_levels = self._level_views(self._max_tex, levels, "arp-hiz-max-l")
 
     def _level_views(self, texture: Any, levels: int, prefix: str) -> List[Any]:
         """One single mip view per level.
@@ -1077,8 +1045,8 @@ class HizStage:
             self._sink_view = self._sink_tex.create_view(label="arp-hiz-sink-view")
 
     def _release(self) -> None:
-        """Drop the chains this stage owns and every group that named them."""
-        for name in ("min", "max", "probe"):
+        """Drop the textures this stage owns and every group that named them."""
+        for name in ("min", "probe"):
             texture = getattr(self, "_%s_tex" % name)
             if texture is None:
                 continue
@@ -1091,7 +1059,6 @@ class HizStage:
             setattr(self, "_%s_tex" % name, None)
             setattr(self, "_%s_view" % name, None)
         self._min_levels = []
-        self._max_levels = []
         self._groups.clear()
         self._group_owner = ()
         for key in [k for k in self._layouts if isinstance(k, tuple) and k[0] == "consumer"]:
@@ -1223,11 +1190,6 @@ class HizStage:
                     "visibility": compute,
                     "texture": {"sample_type": unfilterable, "view_dimension": d2},
                 },
-                {
-                    "binding": 2,
-                    "visibility": compute,
-                    "texture": {"sample_type": unfilterable, "view_dimension": d2},
-                },
             ]
         elif which == "g4":
             entries = [
@@ -1240,7 +1202,7 @@ class HizStage:
                         "access": str(wgpu.StorageTextureAccess.write_only),
                     },
                 }
-                for number in (0, 1, 2)
+                for number in (0, 1)
             ]
         elif which in ("empty1", "empty2"):
             entries = []
@@ -1322,7 +1284,6 @@ class HizStage:
         depth = depth_view if depth_view is not None else self._depth_dummy_view
         owner = (
             self._min_tex,
-            self._max_tex,
             self._probe_tex,
             self._sink_tex,
             self._block_buffer,
@@ -1349,7 +1310,7 @@ class HizStage:
                     },
                 ],
             ),
-            # The base and clear passes read only the depth attachment, so both chain slots are
+            # The base and clear passes read only the depth attachment, so the chain slot is
             # the float dummy: binding a chain here while writing a level of it would be a
             # sampled plus storage overlap on the same subresource.
             "g3_clear": self._device.create_bind_group(
@@ -1358,18 +1319,16 @@ class HizStage:
                 entries=[
                     {"binding": 0, "resource": self._depth_dummy_view},
                     {"binding": 1, "resource": self._float_dummy_view},
-                    {"binding": 2, "resource": self._float_dummy_view},
                 ],
             ),
-            # The probe samples the whole chain and writes its own texture; the two storage
-            # slots it does not use get the sink, which no pass samples.
+            # The probe samples the whole chain and writes its own texture; the storage slot it
+            # does not use gets the sink, which no pass samples.
             "g4_probe": self._device.create_bind_group(
                 label="arp-hiz-g4-probe",
                 layout=self._layout("g4"),
                 entries=[
                     {"binding": 0, "resource": self._sink_view},
-                    {"binding": 1, "resource": self._sink_view},
-                    {"binding": 2, "resource": self._probe_view},
+                    {"binding": 1, "resource": self._probe_view},
                 ],
             ),
         }
@@ -1380,7 +1339,6 @@ class HizStage:
                 entries=[
                     {"binding": 0, "resource": depth_view},
                     {"binding": 1, "resource": self._float_dummy_view},
-                    {"binding": 2, "resource": self._float_dummy_view},
                 ],
             )
             groups["g3_probe"] = self._device.create_bind_group(
@@ -1389,7 +1347,6 @@ class HizStage:
                 entries=[
                     {"binding": 0, "resource": depth_view},
                     {"binding": 1, "resource": self._min_view},
-                    {"binding": 2, "resource": self._max_view},
                 ],
             )
         for level in range(self._levels):
@@ -1398,7 +1355,6 @@ class HizStage:
                 entries = [
                     {"binding": 0, "resource": depth_view or self._depth_dummy_view},
                     {"binding": 1, "resource": self._min_levels[level]},
-                    {"binding": 2, "resource": self._max_levels[level]},
                 ]
                 groups[key] = self._device.create_bind_group(
                     label="arp-hiz-g3-src%d" % level, layout=self._layout("g3"), entries=entries
@@ -1408,24 +1364,24 @@ class HizStage:
         return groups
 
     def _level_group(self, level: int, groups: Dict[str, Any]) -> Any:
-        """Group 4 for one level: the two chain texels this dispatch writes.
+        """Group 4 for one level: the chain texel this dispatch writes.
 
         Cached in ``groups`` beside the rest, because a ten level pyramid would otherwise build
-        ten storage groups per encode and throw them away each frame.
+        ten storage groups per encode and throw them away each frame. The probe slot carries the
+        probe texture, which a build pass declares and never writes.
         """
         key = "g4_level%d" % level
         cached = groups.get(key)
         if cached is not None:
             return cached
-        if level >= len(self._min_levels) or level >= len(self._max_levels):
+        if level >= len(self._min_levels):
             raise HizStageError("hi-z level %d is beyond the chain" % level)
         group = self._device.create_bind_group(
             label="arp-hiz-g4-%d" % level,
             layout=self._layout("g4"),
             entries=[
                 {"binding": 0, "resource": self._min_levels[level]},
-                {"binding": 1, "resource": self._max_levels[level]},
-                {"binding": 2, "resource": self._probe_view},
+                {"binding": 1, "resource": self._probe_view},
             ],
         )
         groups[key] = group
@@ -1507,14 +1463,14 @@ class HizStage:
     # -- readback and probe ----------------------------------------------
 
     def readback(self, level: int = 0, timeout_s: float = 5.0) -> Optional[np.ndarray]:
-        """Copy one level of both chains to the CPU as a ``(h, w, 2)`` float32 array.
+        """Copy one level of the chain to the CPU as a ``(h, w)`` float32 array.
 
         Not part of a frame. r32float has COPY_SRC, so the pyramid needs no compute proxy the
         shadow map needs: what a test reads here is what a march samples. ``None`` means the
         chain does not exist. Rows are padded to WebGPU's 256 byte alignment and the padding is
         dropped here rather than leaking into an assertion.
         """
-        if self._min_tex is None or self._max_tex is None:
+        if self._min_tex is None:
             return None
         level = int(level)
         if level < 0 or level >= self._levels:
@@ -1522,40 +1478,37 @@ class HizStage:
         if not self._readable:
             raise HizStageError("the adopted pyramid cannot be copied back; it lacks COPY_SRC")
         wide, high = level_size((self._width, self._height), level)
-        pair = np.zeros((high, wide, 2), np.float32)
-        for slot, texture in enumerate((self._min_tex, self._max_tex)):
-            stride = _row_stride(wide)
-            buffer = self._device.create_buffer(
-                label="arp-hiz-read-l%d-%d" % (level, slot),
-                size=stride * high,
-                usage=int(wgpu.BufferUsage.COPY_DST) | int(wgpu.BufferUsage.MAP_READ),
-            )
-            encoder = self._device.create_command_encoder(label="arp-hiz-readback")
-            encoder.copy_texture_to_buffer(
-                {"texture": texture, "mip_level": level, "origin": (0, 0, 0)},
-                {
-                    "buffer": buffer,
-                    "offset": 0,
-                    "bytes_per_row": stride,
-                    "rows_per_image": high,
-                },
-                (wide, high, 1),
-            )
-            self._queue.submit([encoder.finish()])
+        stride = _row_stride(wide)
+        buffer = self._device.create_buffer(
+            label="arp-hiz-read-l%d" % level,
+            size=stride * high,
+            usage=int(wgpu.BufferUsage.COPY_DST) | int(wgpu.BufferUsage.MAP_READ),
+        )
+        encoder = self._device.create_command_encoder(label="arp-hiz-readback")
+        encoder.copy_texture_to_buffer(
+            {"texture": self._min_tex, "mip_level": level, "origin": (0, 0, 0)},
+            {
+                "buffer": buffer,
+                "offset": 0,
+                "bytes_per_row": stride,
+                "rows_per_image": high,
+            },
+            (wide, high, 1),
+        )
+        self._queue.submit([encoder.finish()])
+        try:
+            _map_and_read(buffer, timeout_s)
+            raw = buffer.read_mapped()[: stride * high]
+            values = np.frombuffer(raw, np.uint8).reshape(high, stride // 4, 4)
+            values = values.view(np.float32)[:, :wide, 0]
+            return np.ascontiguousarray(values)
+        finally:
             try:
-                _map_and_read(buffer, timeout_s)
-                raw = buffer.read_mapped()[: stride * high]
-                values = np.frombuffer(raw, np.uint8).reshape(high, stride // 4, 4)
-                values = values.view(np.float32)[:, :wide, 0]
-                pair[:, :, slot] = np.ascontiguousarray(values)
-            finally:
-                try:
-                    buffer.unmap()
-                except Exception:
-                    pass
-                _destroy(buffer)
-                self._released += 1
-        return pair
+                buffer.unmap()
+            except Exception:
+                pass
+            _destroy(buffer)
+            self._released += 1
 
     def probe(
         self,
