@@ -393,47 +393,51 @@ ARP_PARAMS = (
     _f("gtao.power", GROUP_GTAO, "GTAO Power", 1.0, 0.25, 4.0, 0.05,
        "Exponent on the visibility term, so how much of the ambient survives contact."),
     _b("dfao.enable", GROUP_DFAO, "Enable DFAO", True,
-       "Sample a distance field volume built from the occupied cells of the scene, which "
-       "is what occludes a surface from behind it where the depth buffer cannot see. "
-       "The box the shaded point's own draw contributed is skipped, and a box that is "
-       "struck occludes only in proportion to the share of its own hull its triangles "
-       "spread over, so a sparse cluster does not paint its bounding volume. The table "
-       "holds 512 world boxes after duplicate rows are folded out, keeps the largest ones "
-       "when a scene overflows it, and names the loss once in the notes lane. On a canopy "
-       "of alpha-tested cards this term is a floor and not a field, and it is sold as one: "
-       "the volume is a union of world boxes, so a petal sheet enters it as a slab and "
-       "never as its silhouette, every ray stops on its first tap, and what is left to vary "
-       "is how full the boxes are. Measured on the tier D cherry at 1280x720 fitted to 0.80 "
-       "with the sample pinned, the lane reads 0.7582 mean over the canopy with 0.0549 "
-       "spread against GTAO's 0.8296 and 0.1496, it moves 99.6 per cent of the canopy's "
-       "texels by 9.80 LSB of 108.6, and its crevice differential has the opposite sign to "
-       "GTAO's, so the gaps between two blossom clusters come out lighter than the faces."),
+       "Sample a distance field volume built from the occupied cells of the scene: the "
+       "merged streams' triangles are rasterized into a res-cubed grid over the scene "
+       "box, three 13-neighbour chamfer sweeps carry exact world-length distances, and "
+       "the encode writes clamp(1 - d / range) into the volume the sampler sphere-"
+       "traces. The box the shaded point's own draw contributed is skipped by identity, "
+       "and a box that is struck occludes only in proportion to the share of its own "
+       "hull its triangles spread over, so a sparse cluster does not paint its bounding "
+       "volume. The ownership table holds 512 world boxes after duplicate rows are "
+       "folded out, keeps the largest ones when a scene overflows it, and names the "
+       "loss once in the notes lane. Measured on the tier D cherry at 1280x720 fitted "
+       "to 0.80 with the sample pinned, the lane reads 0.788 mean over the canopy with "
+       "0.072 spread against GTAO's 0.830 and 0.150, it moves 99.5 per cent of the "
+       "canopy's texels by 9.49 LSB of a 102.1 mean frame luminance, and its crevice "
+       "differential keeps the opposite sign to GTAO's: faces lose about 1.1 LSB more "
+       "than the crack walls, so the gaps between two blossom clusters come out lighter "
+       "than the faces."),
     _c("dfao.resolution", GROUP_DFAO, "Distance Field Resolution", 64, (32, 64, 128),
-       "Edge of the distance field volume in voxels. A new value rebuilds the volume, and "
-       "a rebuild walks the box table once per voxel, so a full 512-box table nearly "
-       "doubles the stage against 128 boxes (12 ms against 6 ms over a 512x256 frame at 64 "
-       "voxels, wall clock including the read-back). The voxel is also the width of the tap "
-       "kernel, so this row weights occlusion as well as sizing it: a coarse field cannot "
-       "tell a near hit from a far one and falls back on the range falloff alone, a fine "
-       "one lets a contact outweigh the far wall of the box. The asset or its "
-       "representation decides the contents."),
+       "Edge of the distance field volume in voxels. A new value rebuilds the volume: "
+       "the rebuild rasterizes the seeded triangles and runs the chamfer sweeps over "
+       "res-cubed cells, so its cost follows the cube of this edge and the seeded "
+       "triangle count, not the length of the box table. The voxel is also the width "
+       "of the tap kernel, so this row weights occlusion as well as sizing it: the "
+       "anchored kernel books the near contact at 0.554 / 0.750 / 0.823 at 32 / 64 / "
+       "128 voxels (tier D bake), rising toward the lift's own 0.85 reach as the field "
+       "sharpens, so a coarse cell keeps its occlusion broad and soft while a fine one "
+       "spends its authority on the contact and takes it back from the far wall. The "
+       "asset or its representation decides the contents."),
     _f("dfao.range", GROUP_DFAO, "DFAO Range", 0.5, 0.0, 1.0, 0.01,
-       "Distance over which the field occludes, in scene radii. Beyond it the field reads "
-       "as fully open. Every ray starts inside the box its own draw contributed, which "
-       "the field reads as solid and the march skips by identity, so the share of this "
-       "distance the box's own extent eats decides how much is left to occlude with. A "
-       "range under the asset's typical box size leaves the pass with little to report: "
-       "the cherry bake's median draw box is 0.33 scene radii, and its whole 700x700 "
-       "frame reads 107.43 with the group off, 103.82 at range 0.03, 103.14 at 0.25 and "
-       "102.52 at the 0.5 default (mean over every channel, DFAO the only live "
-       "occlusion term, TAA off). The sweep is gentle because a box now occludes in "
-       "proportion to how much of its own hull its triangles spread over, and a cherry "
-       "branch spreads over a tenth of its box."),
+       "Distance over which the field occludes, in scene radii. Beyond it the field "
+       "reads as fully open and the march breaks at the volume's wall. The query's "
+       "lift and hit floor both scale with it, so narrowing it spends authority on the "
+       "contact while widening it lets more rays find a hull: measured on the tier D "
+       "cherry at 480x480 with DFAO the only live lane and the sample pinned, the lane "
+       "reads 0.784 / 0.843 / 0.788 / 0.775 mean at 0.03 / 0.25 / 0.5 / 1.0 and its "
+       "darkest canopy texel 0.710 / 0.786 / 0.735 / 0.714, so the mean response is "
+       "not monotone -- the middle undershoots because the widening floor takes "
+       "authority from the near tap faster than the widened window pays it back in "
+       "hits."),
     _c("dfao.steps", GROUP_DFAO, "DFAO Steps", 6, (2, 4, 6, 8, 12, 16),
-       "Rays cast per pixel into the field. Each ray marches by the distance field "
-       "itself, so the step count is an upper bound rather than a fixed cost. A ray the "
-       "field has swallowed walks the box table instead, which is where the table size "
-       "shows up: about 0.8 ms per hundred boxes per 130k pixels."),
+       "Rays cast per pixel into the field. Each ray sphere-traces by the distance "
+       "field itself with a 12-tap budget, so the step count is an upper bound rather "
+       "than a fixed cost. When the field says a tap is solid, the ownership walk "
+       "names the blocker and a box distance is 1-Lipschitz, so the walk runs at most "
+       "twice per ray and the table's length prices two passes per ray rather than "
+       "one per tap."),
     _f("dfao.power", GROUP_DFAO, "DFAO Power", 1.0, 0.25, 4.0, 0.05,
        "Exponent on the field's visibility term."),
     _b("taa.enable", GROUP_TAA, "Enable TAA", True,

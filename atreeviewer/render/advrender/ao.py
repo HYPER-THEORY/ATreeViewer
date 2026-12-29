@@ -84,6 +84,7 @@ import wgpu
 
 from ...core.errors import single_line_ascii
 from . import params
+from .sources import NO_PARAMS
 
 #: Include-chain spellings this module asks the loader for (SPEC section 14).
 #: loader.py is dev1's; until it is merged a caller can inject any callable
@@ -92,16 +93,20 @@ from . import params
 AO_SHADER = "arp_ao"
 AO_INCLUDES = ("arp_lib_hiz", "common")
 
-#: Max box pairs either DFAO entry reads. ``cs_dfao_build`` clamps the scratch
-#: count to the same number and ``cs_dfao_sample`` walks the table to it per
-#: self-check, so this is both the memory bound and the cost bound of the term,
-#: and ARP_AO_MAX_BOXES in arp_ao.wgsl is the other half of the spelling
+#: Max box pairs either DFAO entry reads. ``_box_records`` applies it to the
+#: table it uploads and ``cs_dfao_sample`` walks the table to it per self-check
+#: (its scratch clamp is ARP_AO_MAX_BOXES), so this is both the memory bound and
+#: the cost bound of the term, and ARP_AO_MAX_BOXES in arp_ao.wgsl is the other
+#: half of the spelling
 #: (tests.test_advrender_ao.test_the_box_ceiling_is_the_same_on_both_sides).
-#: Measured over a 512x256 frame at dfao.resolution 64 the stage costs about
-#: 0.7 ms per hundred table entries on a warm frame and about twice as much
-#: again when a frame rebuilds the field, so the ceiling prices the term rather
-#: than only its bytes. 512 holds the shipped asset's 296 distinct boxes with
-#: room; what it cannot hold is reported by name in the notes lane.
+#: The sample side reads the table only through the ownership walk, which the
+#: span carry bounds at two passes per ray, so the ceiling prices two table
+#: walks per ray rather than one per tap -- no wall-clock figure is quoted
+#: because the card is shared and timings are contended. 512 holds the shipped
+#: asset's 296 distinct boxes with room; what it cannot hold is reported by name
+#: in the notes lane. The build chain reads rows 0 and 1 of the same table --
+#: the scene box -- and stamps the surface off the merged streams instead of
+#: walking the pairs.
 MAX_BOXES = 512
 
 #: Marker for "this draw owns no box in the table": a record with no usable
@@ -110,6 +115,22 @@ MAX_BOXES = 512
 #: convenient rather than load-bearing -- the analytic ground's visibility id is
 #: rejected by the table's length, not by its value.
 NO_BOX = 0xFFFFFFFF
+
+#: The DFAO field's build chain, in dispatch order, inside one compute pass
+#: labelled ``arp_dfao_build``. init clears the working layer, seed stamps the
+#: streams' triangles and the box-only records' boxes, three sweeps carry the
+#: chamfer forward and back, and the encode is the last sweep writing the
+#: encoded field. The order is load-bearing (seed over init's FAR, each sweep
+#: over the previous one's layer) and the count is pinned by name in
+#: tests.test_advrender_ao's build gate as ``BUILD_DISPATCHES``.
+DFAO_BUILD_ENTRIES = (
+    "cs_dfao_init",
+    "cs_dfao_seed",
+    "cs_dfao_sweep_fwd_ab",
+    "cs_dfao_sweep_fwd_ba",
+    "cs_dfao_sweep_bwd_ab",
+    "cs_dfao_encode",
+)
 
 #: Lane bits of ArpPostCtl.lanes (shared spelling with arp_post.wgsl).
 LANE_GTAO = 1
@@ -126,7 +147,7 @@ __all__ = ["AoStage", "AO_SHADER", "AO_INCLUDES", "MAX_BOXES", "NO_BOX",
            "LANE_GTAO", "LANE_DFAO", "LANE_CONTACT", "CELL_GRID",
            "CELL_LIST_LIMIT", "scratch_bytes", "contact_start_distance",
            "dfao_voxel_edge", "dfao_tap_weight", "ownership_cells",
-           "pack_cells_ctl", "cell_header_len"]
+           "pack_cells_ctl", "cell_header_len", "DFAO_BUILD_ENTRIES"]
 
 
 def _default_module_provider(device, name, includes):
@@ -484,6 +505,40 @@ def _record_fill(rec) -> float:
     return min(max(value, 0.0), 1.0)
 
 
+def _record_bounds(rec) -> Optional[tuple]:
+    """A record's bounds as normalized ``(lo, hi)`` float32 triples, or ``None``.
+
+    The one bounds parser both consumers share: the box table in
+    :func:`_box_records` and the seed tables in :meth:`AoStage._ensure_seed`.
+    Every record shape that is plausibly shipped is tried here: an
+    ``arp_aabb``/``world_bounds``/``bounds``/``box_bounds`` attribute given as
+    ((mn),(mx)), a flat six numbers, or a (3, 2) array. A record without any
+    usable box answers ``None``, which the box table reads as "no row" and the
+    seed reads as "nothing to stamp".
+    """
+    raw = None
+    for attr in ("world_box", "arp_aabb", "world_bounds", "bounds", "box_bounds"):
+        raw = getattr(rec, attr, None)
+        if raw is not None:
+            break
+    if raw is None:
+        return None
+    try:
+        arr = np.asarray(raw, dtype=_FLOAT32)
+        if arr.shape == (3, 2):
+            mn, mx = arr[:, 0].copy(), arr[:, 1].copy()
+        elif arr.shape == (2, 3):
+            mn, mx = arr[0].copy(), arr[1].copy()
+        elif arr.size == 6:
+            flat = arr.reshape(-1)
+            mn, mx = flat[:3].copy(), flat[3:].copy()
+        else:
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    return np.minimum(mn, mx), np.maximum(mn, mx)
+
+
 def _box_records(draws) -> tuple[List[tuple], Dict[str, int], List[int]]:
     """AABB triples ``(min3, max3, fill)`` from the draw set, a census, the owners.
 
@@ -505,9 +560,9 @@ def _box_records(draws) -> tuple[List[tuple], Dict[str, int], List[int]]:
     stops painting its footprint on the ground.
 
     dev2's ``ArpDrawSet.records`` layout is not merged; every record shape that
-    is plausibly shipped is tried here: an ``arp_aabb``/``world_bounds``/
-    ``bounds``/``box_bounds`` attribute given as ((mn),(mx)), a flat six
-    numbers, or a (3, 2) array. Records without any usable box are dropped.
+    is plausibly shipped is tried by the shared parser :func:`_record_bounds`
+    (the seed tables read the same one, so a row's box and its seed can never
+    disagree). Records without any usable box are dropped.
 
     The attribute chain for the box is the shipped one and the chain for the fill is
     deliberately short: a record that predates the measurement is a closed box, not a
@@ -552,31 +607,11 @@ def _box_records(draws) -> tuple[List[tuple], Dict[str, int], List[int]]:
     boxed = 0
     for rec in records:
         rows += 1
-        raw = None
-        for attr in ("world_box", "arp_aabb", "world_bounds", "bounds", "box_bounds"):
-            raw = getattr(rec, attr, None)
-            if raw is not None:
-                break
-        if raw is None:
+        parsed = _record_bounds(rec)
+        if parsed is None:
             row_box.append(None)
             continue
-        try:
-            arr = np.asarray(raw, dtype=_FLOAT32)
-            if arr.shape == (3, 2):
-                mn, mx = arr[:, 0].copy(), arr[:, 1].copy()
-            elif arr.shape == (2, 3):
-                mn, mx = arr[0].copy(), arr[1].copy()
-            elif arr.size == 6:
-                flat = arr.reshape(-1)
-                mn, mx = flat[:3].copy(), flat[3:].copy()
-            else:
-                row_box.append(None)
-                continue
-        except Exception:  # noqa: BLE001
-            row_box.append(None)
-            continue
-        lo = np.minimum(mn, mx)
-        hi = np.maximum(mn, mx)
+        lo, hi = parsed
         boxed += 1
         key = (lo.tobytes(), hi.tobytes())
         row_box.append(key)
@@ -683,8 +718,20 @@ class AoStage:
         # that pass reads. See :meth:`_build_inputs`.
         self._dfao_volume = None
         self._dfao_inputs = None
+        # The seed tables this frame reached the build through, walked once and
+        # dead with the frame. See :meth:`_frame_seed`.
+        self._frame_seed_plan = None
         self._dfao_builds = 0
         self._dfao_frames = 0
+        # The lane's liveness claim, the cull's ``active`` shape scoped to one
+        # block: frames that asked for the DFAO lane, and the fault the last
+        # refused one named. A lane asked and never completed is the dead-pass
+        # shape -- a pass that dies has to fail a test, not just print a note --
+        # and :meth:`stats` turns the pair into the claim the pipeline's reader
+        # understands. ``dfao_frames`` counts only encodes that reached their
+        # last dispatch, so a chain that dies before its sample never moves it.
+        self._dfao_asks = 0
+        self._dfao_fault = ""
         self._cell_grid = 0
         self._cell_entries = 0
         self.lane_mask = 0
@@ -799,7 +846,9 @@ class AoStage:
         self._layouts = {}
         self.field_view = None
         for key in ("field_texture", "field_view", "field_write_view", "boxes",
-                    "owners", "cells", "cells_ctl"):
+                    "owners", "cells", "cells_ctl", "dist_a", "dist_b",
+                    "dist_a_write", "dist_a_read", "dist_b_write", "dist_b_read",
+                    "seed_rows", "seed_boxes", "seed_dummy"):
             obj = self._shared.pop(key, None)
             if obj is not None:
                 try:
@@ -902,18 +951,50 @@ class AoStage:
         field3d = {"storage_texture": {"format": "rgba8unorm",
                                        "view_dimension": "3d",
                                        "access": "write-only"}}
+        dist3d = {"storage_texture": {"format": "rgba16float",
+                                      "view_dimension": "3d",
+                                      "access": "write-only"}}
+        dist_tex = {"texture": {"sample_type": "float", "view_dimension": "3d",
+                                "multisampled": False}}
         if entry in ("cs_gtao", "cs_contact"):
             layouts = {
                 0: [(0, camera), (1, camera), (3, camera)],
                 3: [(0, uint_tex), (1, depth_tex), (2, float_tex)],
                 4: [(0, out16)],
             }
-        elif entry == "cs_dfao_build":
+        elif entry in DFAO_BUILD_ENTRIES:
+            # Per-entry interfaces, one group per role a body actually reaches. A
+            # dispatch's usage scope is every resource its bind groups carry, and
+            # the two working layers are EXCLUSIVE-WRITE storage when stored and
+            # sampled resources when swept: a sweep whose group also held the layer
+            # it reads as a write view would trip the usage-scope rule on a binding
+            # its body never names. Group 0 is the frame blocks (the cell map reads
+            # the scratch row), group 3 the box table -- the volume's corners, which
+            # every body after the init reaches through arp_ao_field_lo/hi -- plus,
+            # for the seed only, the merged streams and the rows/box-seed tables;
+            # group 4 the one field/layer pair the entry touches. The init has no
+            # group 3 at all: it writes air into layer A and reads nothing else.
+            chain = {
+                "cs_dfao_init": ({}, {3: dist3d}),
+                "cs_dfao_seed": ({3: storage_ro, 7: storage_ro, 10: storage_ro,
+                                  11: storage_ro, 12: storage_ro,
+                                  13: storage_ro}, {3: dist3d}),
+                "cs_dfao_sweep_fwd_ab": ({3: storage_ro},
+                                         {4: dist3d, 5: dist_tex}),
+                "cs_dfao_sweep_fwd_ba": ({3: storage_ro},
+                                         {3: dist3d, 6: dist_tex}),
+                "cs_dfao_sweep_bwd_ab": ({3: storage_ro},
+                                         {4: dist3d, 5: dist_tex}),
+                "cs_dfao_encode": ({3: storage_ro},
+                                   {1: field3d, 6: dist_tex}),
+            }
+            g3_spec, g4_spec = chain[entry]
             layouts = {
                 0: [(0, camera), (1, camera), (5, camera)],
-                3: [(3, storage_ro)],
-                4: [(1, field3d)],
+                3: [(binding, spec) for binding, spec in sorted(g3_spec.items())],
+                4: [(binding, spec) for binding, spec in sorted(g4_spec.items())],
             }
+            layouts = {group: items for group, items in layouts.items() if items}
         elif entry == "cs_dfao_sample":
             # Group 0 binding 5 is the same scratch uniform the build pass gets:
             # the sample entry walks the box table for its ownership answer and
@@ -1038,6 +1119,8 @@ class AoStage:
         self.lane_views = {}
         self.outputs_ready = False
         flags = self._state_flags(ctx)
+        if flags["dfao"]:
+            self._dfao_asks += 1
         if flags["contact"]:
             # Ahead of the dispatch, and not inside it: the clamp is a fact about the
             # frame's parameters, so it belongs on the lane even for a block whose
@@ -1059,6 +1142,8 @@ class AoStage:
                 ran[name] = False
                 self._notes.append("arp ao %s skipped: %s"
                                    % (name, single_line_ascii(exc)))
+                if name == "dfao":
+                    self._dfao_fault = self._notes[-1]
             if ran[name]:
                 self._timings[name] = (time.perf_counter() - started) * 1000.0
         if not ran["dfao"]:
@@ -1141,9 +1226,17 @@ class AoStage:
         """Rebuild key: (asset/representation signature, resolution, range).
 
         dev2's draw set may carry an explicit ``signature``; without one the
-        box payload itself is the signature, so an identical scene never
-        rebuilds and any representation change (different boxes, or the same boxes
-        measured against different geometry) does.
+        payload the field is built from is the signature: the box bytes (as
+        shipped) PLUS the seed tables the chain now stamps the field from -- one
+        row per triangle-carrying record and one lo/hi pair per geometry-less
+        record, :meth:`_seed_plan`'s exact upload. An identical scene never
+        rebuilds, and any representation change (different boxes, or the same
+        boxes measured against different geometry, or a record whose triangles
+        moved within them) does. The merged streams' bytes themselves are not
+        hashed -- they are restaged exactly when the draw set is rebuilt, and a
+        set whose rows and boxes are unchanged is a scene whose seed is
+        unchanged -- so the digest stays a per-frame walk over a few thousand
+        record integers and floats, numpy's ``tobytes`` plus one ``hash``.
         """
         sig = getattr(ctx.draws, "signature", None)
         if sig is None:
@@ -1157,7 +1250,18 @@ class AoStage:
                         np.float32)).tobytes()
                 for byte in raw:
                     digest = ((digest ^ byte) * 16777619) & 0xFFFFFFFF
-            sig = digest
+            rows_data, boxes_data, _n, (slo, shi) = self._frame_seed(ctx.draws)
+            # The seed tables ride the same key under one content hash of their
+            # exact bytes plus the hull they widen the volume with: a changed row
+            # or a record that moved moves the digest, a steady scene repeats the
+            # bytes and the key holds.
+            if slo is None:
+                hull_bytes = b""
+            else:
+                hull_bytes = b"".join(
+                    np.ascontiguousarray(np.asarray(a, np.float32)).tobytes()
+                    for a in (slo, shi))
+            sig = (digest, hash(rows_data + boxes_data + hull_bytes))
         return (sig, res, round(float(rng), 6))
 
     def _ensure_field(self, ctx, boxes: List[tuple]) -> bool:
@@ -1180,6 +1284,18 @@ class AoStage:
         if self._dfao_key == key and self._shared.get("field_texture") is not None:
             return False
         lo, hi = _scene_bounds(ctx, boxes)
+        # The seed stamps every record's own geometry, not only the boxes the
+        # ceiling kept, and ``arp_ao_field_outside``'s bound -- a probe outside
+        # the volume is at least that far from every solid thing -- holds only
+        # while the volume contains what was stamped. So the records' own hull
+        # folds in beside the table, the same fold ``_scene_bounds`` makes for
+        # the boxes it was handed; a record whose hull moves moves the seed
+        # digest, which is the key's other half, so the volume cannot go stale
+        # over an extent this fold grew.
+        slo, shi = self._frame_seed(ctx.draws)[3]
+        if slo is not None:
+            lo = np.minimum(lo, slo)
+            hi = np.maximum(hi, shi)
         # The bare scene box, with no range term anywhere near it: arp_ao_field_lo and
         # arp_ao_field_hi hand these two rows to the build, to the sample's uv map and to
         # the tap kernel's voxel, so this is the one place the volume is defined and the
@@ -1194,14 +1310,41 @@ class AoStage:
             table[3 + 2 * i, :3] = bhi
         data = table.tobytes()
         old = self._shared.get("field_texture")
+        # COPY_SRC has no per-frame cost and lets the acceptance suite read the
+        # encoded volume back for occupancy assertions, the same door the lane
+        # textures open (``_build_lane_target``).
         usage = (wgpu.TextureUsage.STORAGE_BINDING
-                 | wgpu.TextureUsage.TEXTURE_BINDING)
+                 | wgpu.TextureUsage.TEXTURE_BINDING
+                 | wgpu.TextureUsage.COPY_SRC)
         tex = self.device.create_texture(
             label="arp_dfao_field",
             size=(res, res, res), sample_count=1, dimension="3d",
             format="rgba8unorm", usage=usage, mip_level_count=1,
         )
         view = tex.create_view(label="arp_dfao_field_view")
+        # The two working distance layers the build chain's chamfer sweeps
+        # ping-pong through, in world units. Same edge as the field, same
+        # lifetime: a sweep reads only what the previous sweep of the same
+        # chain wrote, so the pair is retired with the volume it feeds. (The
+        # loop walks ``dist_key``: ``key`` is the rebuild key this method ends
+        # by storing.)
+        for dist_key in ("dist_a", "dist_b"):
+            old_dist = self._shared.get(dist_key)
+            if old_dist is not None:
+                try:
+                    old_dist.destroy()
+                except Exception:  # noqa: BLE001
+                    pass
+            dist = self.device.create_texture(
+                label="arp_dfao_" + dist_key,
+                size=(res, res, res), sample_count=1, dimension="3d",
+                format="rgba16float", usage=usage, mip_level_count=1,
+            )
+            self._shared[dist_key] = dist
+            self._shared[dist_key + "_write"] = dist.create_view(
+                label="arp_dfao_%s_store" % dist_key)
+            self._shared[dist_key + "_read"] = dist.create_view(
+                label="arp_dfao_%s_read" % dist_key)
         buf = self._shared.get("boxes")
         if buf is None or buf.size != len(data):
             if buf is not None:
@@ -1316,31 +1459,177 @@ class AoStage:
 
     # -- the build gate --------------------------------------------------------
 
+    def _seed_streams(self, draws) -> tuple:
+        """The merged streams the seed entry reads, or ``None`` where absent.
+
+        The draw set's buffer properties raise on a disposed or superseded set
+        rather than answering ``None`` -- a set whose buffers belong to a newer
+        build must not be bound -- so every stream is read through this guard and
+        a set that cannot name its streams falls back to the box-seed path: the
+        field is then built from the rows' bounds alone, which is what the
+        bounds-only fixtures and a superseded set both want.
+        """
+        streams = []
+        for name in ("vertex_buffer", "index_buffer", "params_buffer"):
+            try:
+                streams.append(getattr(draws, name, None))
+            except Exception:  # noqa: BLE001 -- the property's own refusal
+                streams.append(None)
+        return tuple(streams)
+
+    def _seed_plan(self, draws) -> tuple:
+        """Walk the records once and answer what the seed tables will hold.
+
+        ``(rows_bytes, boxes_bytes, row_count, bounds)`` -- the exact bytes
+        :meth:`_ensure_seed` uploads plus the hull of every record's bounds,
+        rows and box-only rows alike, so the volume can be widened over the
+        geometry the seed stamps and not only over the table it keeps. Total
+        over any record: a record the parser cannot read falls to the box path
+        with no bounds and contributes nothing, which is where the shipped
+        ``_box_records`` leaves it too.
+        """
+        vertex, index, params = self._seed_streams(draws)
+        rows: List[tuple] = []
+        boxes: List[float] = []
+        lo = hi = None
+        for rec in getattr(draws, "records", None) or ():
+            count = int(getattr(rec, "index_count", 0) or 0)
+            bounds = _record_bounds(rec)
+            if count > 0 and vertex is not None and index is not None \
+                    and params is not None:
+                rows.append((int(getattr(rec, "index_base", 0) or 0),
+                             int(getattr(rec, "vertex_base", 0) or 0),
+                             int(count),
+                             int(getattr(rec, "params_row", NO_PARAMS))))
+            elif bounds is not None:
+                blo, bhi = bounds
+                boxes.extend((float(blo[0]), float(blo[1]), float(blo[2]), 0.0,
+                              float(bhi[0]), float(bhi[1]), float(bhi[2]), 0.0))
+            if bounds is not None:
+                blo, bhi = bounds
+                lo = blo.copy() if lo is None else np.minimum(lo, blo)
+                hi = bhi.copy() if hi is None else np.maximum(hi, bhi)
+        rows_data = (np.asarray(rows, np.uint32).reshape(-1, 4).tobytes()
+                     if rows else b"")
+        boxes_data = (np.asarray(boxes, np.float32).tobytes()
+                      if boxes else b"")
+        return rows_data, boxes_data, len(rows), (lo, hi)
+
+    def _frame_seed(self, draws) -> tuple:
+        """The seed tables this frame reaches the build through, walked once.
+
+        One encode touches the tables three times -- the rebuild key digests
+        them, the build inputs name their row count, and a fill uploads them --
+        so the record walk is answered once and the slot dies with the frame:
+        ``_encode_dfao`` clears it at its top, and the draws identity in the
+        slot keeps a direct (test) call from reading another context's plan.
+        """
+        if self._frame_seed_plan is not None and self._frame_seed_plan[0] is draws:
+            return self._frame_seed_plan[1]
+        plan = self._seed_plan(draws)
+        self._frame_seed_plan = (draws, plan)
+        return plan
+
+    def _ensure_seed(self, ctx, draws) -> int:
+        """Upload the seed tables the build chain's ``cs_dfao_seed`` reads.
+
+        One ``vec4<u32>`` row per record that carries triangles -- exactly the
+        ``index_base``/``vertex_base``/``index_count``/``params_row`` facts the
+        raster's ``draw_indexed`` dispatches with -- and one lo/hi pair per record
+        that has a box but no triangles (the analytic ground, a released source).
+        The seed stamps the merged streams' OWN geometry: mesh rows as their
+        staged triangles, voxel rows as the per-cell box soup the raster draws, so
+        the field's zero set is the surface and not the hull. Re-uploaded on every
+        fill, which is the only frame that reads it -- a fill is already the rare
+        event, so the tables carry no key of their own.
+        """
+        rows_data, boxes_data, n_rows, _hull = self._frame_seed(draws)
+        # A row padded in is (0, 0, 0, 0): the seed entry reads n_tri off lane z,
+        # zero triangles means the stamping loop never runs, so the row is inert.
+        # A box pair padded in is deliberately INVERTED -- hi under lo -- which
+        # seeds nothing: the stamping range ends before it starts. A zero pair
+        # would stamp the field's near corner as solid, which is the one way
+        # padding could paint.
+        self._seed_buffer("seed_rows", rows_data,
+                          b"\x00" * 16)
+        self._seed_buffer("seed_boxes", boxes_data,
+                          np.asarray([1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                                     np.float32).tobytes())
+        dummy = self._shared.get("seed_dummy")
+        if dummy is None:
+            dummy = self.device.create_buffer(
+                label="arp_dfao_seed_dummy", size=16,
+                usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST,
+            )
+            self._shared["seed_dummy"] = dummy
+        return n_rows
+
+    def _seed_buffer(self, key: str, data: bytes, pad: bytes) -> None:
+        """(Re)create one seed table buffer, exact-sized to its payload.
+
+        The payload is padded out to the buffer's own size, because the entry
+        reads its row count with ``arrayLength`` -- the buffer's whole extent,
+        not the length of the last write -- and a stale tail would be geometry
+        the draw set no longer holds. The pad is applied in whole units and the
+        surplus truncated, because a pad unit can be wider than an empty
+        table's floor: the box pad is a 32-byte pair and an all-mesh scene's
+        box table floors at 16, so a floor division there answered ZERO pads
+        and an empty payload -- and the queue refuses an empty write
+        (measured: ``arp ao dfao skipped: Invalid data_offset`` on the shipped
+        asset, every frame, the build chain never run once). A truncated pad
+        is safe on both tables: a zero row is inert, and a half pair is short
+        one vec4 of ``n_boxes = arrayLength / 2`` so the shader never reads it.
+        """
+        want = max(len(data), 16)
+        buf = self._shared.get(key)
+        if buf is not None and buf.size != want:
+            try:
+                buf.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+            buf = None
+        if buf is None:
+            buf = self.device.create_buffer(
+                label="arp_dfao_" + key, size=want,
+                usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST,
+            )
+            self._shared[key] = buf
+        gap = want - len(data)
+        units = (gap + len(pad) - 1) // len(pad)
+        payload = (data + pad * units)[:want]
+        self._queue.write_buffer(buf, 0, payload)
+
     def _build_inputs(self, ctx, boxes: List[tuple], res: int):
-        """Every value ``cs_dfao_build`` reads, as the pass itself sees it.
+        """Every value the build chain reads, as the pass itself sees it.
 
-        The entry is a pure function of five things, and :meth:`_ensure_field`'s rebuild
-        key names only three of them:
+        The chain is a pure function of six things, and :meth:`_ensure_field`'s rebuild
+        key names all but the radius (and the volume, which the caller matches by
+        identity):
 
-        * the box table, which nothing but a rebuild writes, so a frame that did not
+        * the seed tables, which only a rebuild writes, so a frame that did not
           rebuild one reads the bytes the last build read;
         * ``arp_ao_scratch`` -- the box count and the volume edge, both here;
         * ``arp_ao_par.dfao_range``, which the key carries as ``rng``;
         * ``arp_ao_cam.eye.w``, the **scene radius**. It scales the range into world
           units, so it sets both the volume's extent and the divide in
-          ``1 - best / range_w``: every texel moves with it. It rides the per-frame
+          ``1 - d / range_w``: every texel moves with it. It rides the per-frame
           camera block and the rebuild key never names it. A range and a radius are the
           same distance in different units, and keying on only one of them would freeze
           a field the other had moved, which is the whole reason the gate is not simply
           ``if not refilled: return``;
-        * the destination volume, matched by object identity in the caller.
+        * the destination volume, matched by object identity in the caller;
+        * the seed ROW COUNT, here. The key digests the tables' bytes when the draw
+          set carries no signature of its own, so production catches every record
+          change there; the count rides the inputs as the cheap observable for a set
+          that does carry one -- the same granularity the shipped gate held for box
+          payloads, where a changed payload under a constant count was the caller's
+          contract too.
 
-        What it does not read is the point: ``cs_dfao_build``'s group 0 is camera, params
-        and scratch and nothing else, its group 3 the box table, and the entry names no
-        matrix lane, no jitter, no frame index, no depth and no HiZ. So a push of an
-        unchanged scene moves nothing the pass can see, which is what makes the skip
-        worth taking. ``None`` for blocks the uniform path will not parse means "cannot
-        tell", and the caller builds.
+        What it does not read is the point: group 0 is camera, params and scratch, group
+        3 the seed tables, and the entries name no matrix lane, no jitter, no frame
+        index, no depth and no HiZ. So a push of an unchanged scene moves nothing the
+        pass can see, which is what makes the skip worth taking. ``None`` for blocks
+        the uniform path will not parse means "cannot tell", and the caller builds.
         """
         cam = _as_f32_array(getattr(ctx, "camera", None), 96)
         par = _as_f32_array(getattr(ctx, "params", None), 64)
@@ -1356,7 +1645,8 @@ class AoStage:
         # in this file then has to keep step with ``params.ARPPARAMS_FLOAT_LANES``.
         # Conservative in the safe direction only -- a state edit moves the block, and a
         # steady frame repeats it byte for byte.
-        return (len(boxes), int(res), radius, par.tobytes())
+        seed_rows = self._frame_seed(ctx.draws)[2]
+        return (len(boxes), int(res), radius, par.tobytes(), seed_rows)
 
     def _ensure_owners(self, owners: List[int]):
         """Upload this draw set's draw-id -> box-index table and return its buffer.
@@ -1393,6 +1683,9 @@ class AoStage:
         return buf
 
     def _encode_dfao(self, encoder, ctx, targets) -> bool:
+        # One frame, one record walk: the seed slot dies here, before the key,
+        # the inputs and a fill each reach it.
+        self._frame_seed_plan = None
         boxes, census, owners = _box_records(ctx.draws)
         self._census = census
         self._note_ceiling(census)
@@ -1415,37 +1708,102 @@ class AoStage:
         g0 = self._g0_buffers(ctx)
         volume = self._shared.get("field_texture")
         inputs = self._build_inputs(ctx, boxes, res)
-        # The build walk is ``res`` cubed sweeps of the box table -- 262,144 cells and
-        # the same 146 box distances each at the shipped 64 voxels and 146 kept boxes --
-        # against a field a steady scene already holds. It goes with the refill, and the
-        # refill goes with the texture: ``_ensure_field`` answers whether this frame made
-        # the volume, and ``_build_inputs`` whether anything the pass reads moved since
-        # the frame that last filled it. Both halves have to hold. An unanswerable frame
-        # (``inputs is None``) builds, and so does any frame whose volume is not the
-        # object the last build wrote, because a new texture is an empty texture.
+        # The build walk is ``res`` cubed cells swept four times over -- 262,144
+        # cells, an init, a seed and four chamfer passes at the shipped 64 voxels --
+        # against a field a steady scene already holds. It goes with the refill, and
+        # the refill goes with the texture: ``_ensure_field`` answers whether this
+        # frame made the volume, and ``_build_inputs`` whether anything the chain
+        # reads moved since the frame that last filled it. Both halves have to hold.
+        # An unanswerable frame (``inputs is None``) builds, and so does any frame
+        # whose volume is not the object the last build wrote, because a new texture
+        # is an empty texture.
         if (refilled or inputs is None or volume is not self._dfao_volume
                 or inputs != self._dfao_inputs):
             if self._shared.get("field_write_view") is None:
                 # Storage use needs its own view from the same texture.
                 self._shared["field_write_view"] = volume.create_view(
                     label="arp_dfao_field_store")
-            build_layouts = self._bind_layout("cs_dfao_build")
+            seed_rows = self._ensure_seed(ctx, ctx.draws)
+            # One bind group set per entry, each naming exactly the bindings that
+            # entry's call graph reaches (:meth:`_bind_layout` mirrors the split).
             g0_build = self._bind_group("dfao_build:g0", "arp_dfao_build_g0",
-                                        build_layouts[0],
+                                        self._bind_layout("cs_dfao_init")[0],
                                         {0: g0[0], 1: g0[1], 5: scratch})
-            g3_build = self._bind_group("dfao_build:g3", "arp_dfao_build_g3",
-                                        build_layouts[3], {3: self._shared["boxes"]})
-            g4_build = self._bind_group("dfao_build:g4", "arp_dfao_build_g4",
-                                        build_layouts[4],
-                                        {1: self._shared["field_write_view"]})
-            build = self._pipeline("cs_dfao_build")
+            vertex, index, params = self._seed_streams(ctx.draws)
+            seed_streams = {7: vertex or self._shared["seed_dummy"],
+                            10: index or self._shared["seed_dummy"],
+                            11: self._shared["seed_rows"],
+                            12: params or self._shared["seed_dummy"],
+                            13: self._shared["seed_boxes"]}
+            g3_seed = self._bind_group(
+                "dfao_build:seed:g3", "arp_dfao_seed_g3",
+                self._bind_layout("cs_dfao_seed")[3],
+                {3: self._shared["boxes"], **seed_streams})
+            g3_sweep = self._bind_group(
+                "dfao_build:sweep:g3", "arp_dfao_sweep_g3",
+                self._bind_layout("cs_dfao_sweep_fwd_ab")[3],
+                {3: self._shared["boxes"]})
+            g4_layer_a = self._bind_group(
+                "dfao_build:g4a", "arp_dfao_layer_a_g4",
+                self._bind_layout("cs_dfao_init")[4],
+                {3: self._shared["dist_a_write"]})
+            g4_fwd_ab = self._bind_group(
+                "dfao_build:g4fwd_ab", "arp_dfao_fwd_ab_g4",
+                self._bind_layout("cs_dfao_sweep_fwd_ab")[4],
+                {4: self._shared["dist_b_write"],
+                 5: self._shared["dist_a_read"]})
+            g4_fwd_ba = self._bind_group(
+                "dfao_build:g4fwd_ba", "arp_dfao_fwd_ba_g4",
+                self._bind_layout("cs_dfao_sweep_fwd_ba")[4],
+                {3: self._shared["dist_a_write"],
+                 6: self._shared["dist_b_read"]})
+            g4_encode = self._bind_group(
+                "dfao_build:g4enc", "arp_dfao_encode_g4",
+                self._bind_layout("cs_dfao_encode")[4],
+                {1: self._shared["field_write_view"],
+                 6: self._shared["dist_b_read"]})
+            # The chain, one pass, in the order the shader's header names: init,
+            # seed, forward-forward-backward chamfer, encode. The seed's extent
+            # is one workgroup per buffered row plus one for the box-only
+            # records; every other dispatch covers the volume once. Each entry
+            # binds only its own groups (the init declares no group 3 at all).
+            # Armed only after the pass closes, and only with the volume this
+            # frame reached. A raise inside leaves the next frame building
+            # rather than trusting a volume it never wrote.
             blocks = (res + 3) // 4
-            self._compute_pass(encoder, "arp_dfao_build", build,
-                               [(0, g0_build), (3, g3_build), (4, g4_build)],
-                               (blocks, blocks, blocks))
-            # Armed only once the dispatch is recorded, and only with the volume this
-            # frame reached. A raise between ``_ensure_field`` and here has to leave the
-            # next frame building rather than trusting a volume it never wrote.
+            chain = (
+                ("cs_dfao_init", None, g4_layer_a, (blocks, blocks, blocks)),
+                ("cs_dfao_seed", g3_seed, g4_layer_a, None),
+                ("cs_dfao_sweep_fwd_ab", g3_sweep, g4_fwd_ab,
+                 (blocks, blocks, blocks)),
+                ("cs_dfao_sweep_fwd_ba", g3_sweep, g4_fwd_ba,
+                 (blocks, blocks, blocks)),
+                ("cs_dfao_sweep_bwd_ab", g3_sweep, g4_fwd_ab,
+                 (blocks, blocks, blocks)),
+                ("cs_dfao_encode", g3_sweep, g4_encode,
+                 (blocks, blocks, blocks)),
+            )
+            pass_ = encoder.begin_compute_pass(label="arp_dfao_build")
+            try:
+                for entry, g3_entry, g4_entry, extent in chain:
+                    pass_.set_pipeline(self._pipeline(entry))
+                    pass_.set_bind_group(0, g0_build)
+                    if g3_entry is not None:
+                        pass_.set_bind_group(3, g3_entry)
+                    pass_.set_bind_group(4, g4_entry)
+                    if extent is None:
+                        # The seed entry reads its row count off the BUFFER
+                        # (arrayLength), and _seed_buffer pads that buffer to at
+                        # least one row even when no record carries triangles --
+                        # so the box-only workgroup is row ``max(seed_rows, 1)``,
+                        # one past whatever the buffer holds, and the extent has
+                        # to name it: a scene of boxes only would never seed
+                        # under a plain ``rows + 1``.
+                        pass_.dispatch_workgroups(max(seed_rows, 1) + 1, 1, 1)
+                    else:
+                        pass_.dispatch_workgroups(*extent)
+            finally:
+                pass_.end()
             self._dfao_volume = volume
             self._dfao_inputs = inputs
             self._dfao_builds += 1
@@ -1555,9 +1913,15 @@ class AoStage:
         return list(self._notes) + list(self._ceiling_notes)
 
     def stats(self) -> Dict[str, Any]:
+        # The cull's liveness shape, scoped to the DFAO lane: asked and never
+        # completed is a dead pass; asked-and-served, or never asked, is not. One
+        # completed frame keeps the claim alive -- a later frame that costs a note
+        # is the fault-tolerance contract, not a death -- and ``reset`` re-arms it.
+        dfao_dead = self._dfao_asks > 0 and self._dfao_frames == 0
         out: Dict[str, Any] = {
             "timing": "cpu",
             "frames": self._frames,
+            "active": not dfao_dead,
             # The reset ledger, and the reason the last one was asked for. A stage that
             # served a camera-only frame with no reset has to be able to prove it.
             "resets": int(self._resets),
@@ -1569,6 +1933,7 @@ class AoStage:
             "dfao_frames": self._dfao_frames,
             "dfao_builds": self._dfao_builds,
             "dfao_build_skips": max(0, self._dfao_frames - self._dfao_builds),
+            "dfao_asks": self._dfao_asks,
             # The narrowing the ownership grid actually bought on the live table:
             # cells per axis, the listing entries uploaded, and the walk length one
             # probe reads -- entries over cells, against the box count it would
@@ -1595,6 +1960,10 @@ class AoStage:
             out["boxes_" + key] = int(self._census.get(key, 0))
         for key in ("gtao", "contact", "dfao"):
             out[key + "_ms"] = round(self._timings.get(key, 0.0), 3)
+        if dfao_dead:
+            out["error"] = self._dfao_fault or (
+                "the dfao lane was asked %d times and never encoded a frame"
+                % self._dfao_asks)
         return out
 
     def reset(self, reason: str) -> None:
@@ -1640,6 +2009,10 @@ class AoStage:
         self._failed_once = set()
         self._ceiling_notes = []
         self._census = {}
+        # The liveness claim re-arms with everything else: a reset is a deliberate
+        # teardown, not a fault the claim should remember.
+        self._dfao_asks = 0
+        self._dfao_fault = ""
         self._resets += 1
         self._last_reset = single_line_ascii(reason) or "reset"
 

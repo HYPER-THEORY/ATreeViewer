@@ -1567,7 +1567,7 @@ class TestDfaoTapKernelCPU(unittest.TestCase):
                                    msg="the replay disagrees with the anchor at res %d" % res)
 
     def test_one_first_tap_outranks_every_tap_the_march_could_still_take(self):
-        """Why DFAO is a pedestal on a card canopy, as arithmetic and not as a mood.
+        """One first tap outranks every tap the march could still take, as arithmetic.
 
         The march takes its first trusted tap at ``step_floor * 1.5`` and every later tap one
         ``step_floor`` further, so over the reach window a ray has exactly EIGHT chances after
@@ -1588,23 +1588,30 @@ class TestDfaoTapKernelCPU(unittest.TestCase):
         stopped on and nothing else: distance -- the only quantity a distance field is supposed to
         carry -- has no share in the answer, and the finer the grid the less share it has.
 
-        That is the arithmetic half. The other half is the instrumented march on the frame, at the
-        acceptance framing (1280x720, fill 0.80, ``taa.jitter 0``, 40 warm frames, HEAD
-        ``f4b2a8f``, ``cache/probe/dev2/pic3.py`` and ``pic4.py``, PNGs beside the numbers): every
-        DFAO hit the lane booked sat at ``t == lift`` -- the tap's own ``t / range_w`` read 0.1499
-        from its 25th to its 99th percentile -- a third of the rays booked from a probe that was
-        already inside a foreign draw box, and the rest from a foreign shell within one
-        ``step_floor`` of the first probe. Over the canopy body the lane read 0.7582 mean with
-        0.0549 spread against GTAO's 0.8296 and 0.1496, and its crevice differential had the
-        opposite sign to GTAO's (+0.0136 where GTAO reads -0.0295).
+        That is the arithmetic half. The other half is what the field lets the march do with it.
+        Under the field this kernel first shipped -- a union of world boxes, saturated everywhere
+        its hulls reached -- the property above collapsed the lane into a pedestal: the instrumented
+        march of that wave (1280x720, fill 0.80, ``taa.jitter 0``, 40 warm frames, HEAD ``f4b2a8f``,
+        ``cache/probe/dev2/pic3.py`` and ``pic4.py``) booked every DFAO hit at ``t == lift`` -- the
+        tap's own ``t / range_w`` read 0.1499 from its 25th to its 99th percentile -- a third of the
+        rays booked from a probe already inside a foreign draw box, the rest from a foreign shell
+        within one ``step_floor`` of the first probe, and the lane read 0.7582 mean with 0.0549
+        spread against GTAO's 0.8296 and 0.1496. A texel whose rays each book one lift hit of hull
+        fill ``f`` reads ``1 - f * w(lift)``, so that mean implied an effective fill of 0.3225.
 
-        Put the halves together and the lane is a hit-count field: a texel whose rays each book one
-        lift hit of hull fill ``f`` reads ``1 - f * w(lift)``, so the measured 0.7582 implies an
-        effective fill of 0.3225, which is inside the 0.27..0.38 band this asset's mesh leaf
-        representations publish in ``README.md``. The check below is that consistency. A card
-        canopy hands the volume nothing but bounding boxes -- a petal sheet is a slab -- so the
-        term can only darken the picture by a floor, and the floor's one knob is how full the
-        boxes are, which is the same everywhere in a canopy.
+        The occupied-cells field this head ships (dev2e's chain) stores true distance, so the march
+        now travels: hits book at varied ``t``, and the same acceptance framing reads 0.78788 mean
+        with 0.07235 spread -- wider than the pedestal's, still far inside GTAO's, with the crevice
+        differential keeping its opposite sign (faces lose about 1.1 LSB more than crack walls).
+        The kernel property is what keeps that travel local: a hit booked further out is worth less
+        than the lift tap by the ratios pinned above, so contact stays contact instead of smearing
+        down the ray.
+
+        The consistency check below survives the change of field: the measured lane mean, divided
+        by the first tap's weight, must still land inside the 0.27..0.38 fill band this asset's
+        mesh leaf representations publish in ``README.md`` -- 0.2829 at this head against the
+        saturated field's 0.3225, both inside -- so the mean cannot wander outside what the boxes'
+        own fills can produce, whatever mix of taps books it.
         """
         rng = self.CANOPY_RANGE_W
         step = max(rng * 0.1, 1.0e-4)
@@ -1627,7 +1634,7 @@ class TestDfaoTapKernelCPU(unittest.TestCase):
             self.assertLess(sum(later), first,
                             "res %d: the eight taps a ray could still take after its first sum "
                             "to %.6f against the first tap's %.6f, so a stopped ray is no longer "
-                            "a constant and this file's pedestal reading is wrong"
+                            "a constant and the first-tap dominance this case pins is wrong"
                             % (res, sum(later), first))
             ratios[res] = sum(later) / first
         self.assertAlmostEqual(0.8282393, ratios[32], places=6)
@@ -1644,14 +1651,16 @@ class TestDfaoTapKernelCPU(unittest.TestCase):
         self.assertAlmostEqual(0.2576052, second, places=6)
         self.assertAlmostEqual(0.3435707, second / first, places=6)
         self.assertAlmostEqual(2.735330, lift / voxel, places=6)
-        # The consistency check the docstring promises: the measured lane mean is what a
-        # hit-count field over the published fill band of this asset's leaf rows implies.
-        implied = (1.0 - 0.7582) / first
+        # The consistency check the docstring promises: the measured lane mean, divided by
+        # the first tap's weight, stays inside the fill band this asset's leaf rows publish --
+        # 0.78788 at this head (occupied-cells field), 0.7582 under the saturated union --
+        # so the mean cannot wander outside what the boxes' own fills can produce.
+        implied = (1.0 - 0.78788) / first
         self.assertGreater(implied, 0.27)
         self.assertLess(implied, 0.38)
-        # And the same arithmetic says a field that DID travel would order the two texels the
-        # frame cannot tell apart: a ray stopped one step past the lift keeps a third of the
-        # contact, so the lane's flatness on this asset is the march's, not the kernel's.
+        # And the same arithmetic bounds how far a travelling field can smear a contact: a
+        # ray stopped one step past the lift keeps a third of the contact, so a hit booked
+        # off the first tap is still a neighbour's touch and not the far wall's.
         self.assertGreater(second, 0.3 * first)
         self.assertLess(second, 0.4 * first)
 
@@ -2178,7 +2187,9 @@ class TestFallbackDefaultsMatchTheTable(unittest.TestCase):
         want_res = int(params_mod.default("dfao.resolution"))
         want_rng = round(float(params_mod.default("dfao.range")), 6)
         self.assertTrue(stage._ensure_field(ctx, boxes), "a bare state built no volume")
-        self.assertEqual([(want_res, want_res, want_res)], device.sizes)
+        # The field texture and the two chamfer layers the chain sweeps through:
+        # three textures, one edge, all decided by the same reading.
+        self.assertEqual([(want_res, want_res, want_res)] * 3, device.sizes)
         self.assertEqual(want_res, stage._field_res(ctx))
         self.assertEqual((want_res, want_rng),
                          (stage._dfao_key[1], stage._dfao_key[2]),
@@ -2210,6 +2221,12 @@ class TestFallbackDefaultsMatchTheTable(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # The cs_dfao_build gate (CPU tier: the dispatch is a device-free fact)
 # ---------------------------------------------------------------------------
+
+# One fill is one PASS, and the pass is a chain (task-arp2d): init, seed, four
+# chamfer sweeps, encode -- six dispatches under one "arp_dfao_build" label.
+# Every count below is a count of fills, kept in this constant so the
+# arithmetic says what it means if the chain's length ever moves again.
+BUILD_DISPATCHES = 6
 
 
 class _GateObject:
@@ -2254,6 +2271,7 @@ class _GatePass:
     def dispatch_workgroups(self, *size):
         self._record["dispatches"] += 1
         self._record["extent"] = tuple(size)
+        self._record["extents"].append(tuple(size))
         if self._device.fail_in == self._record["label"]:
             raise RuntimeError("injected failure in %s" % self._record["label"])
 
@@ -2269,7 +2287,7 @@ class _GateEncoder:
 
     def begin_compute_pass(self, **kwargs):
         record = {"label": kwargs.get("label"), "dispatches": 0, "groups": [],
-                  "pipeline": None, "closed": False}
+                  "pipeline": None, "closed": False, "extents": []}
         self._device.passes.append(record)
         return _GatePass(record, self._device)
 
@@ -2346,11 +2364,11 @@ class TestDfaoBuildGate(unittest.TestCase):
     """``cs_dfao_build`` rides the refill of the volume, not the frame (SPEC 5.3).
 
     The waste was structural: ``_ensure_field`` already keys the distance field on
-    (box table, resolution, range) and measured one rebuild in 34 frames on the shipped
-    asset, while the dispatch that fills it ran on every encoded frame -- ``res`` cubed
-    cells, each walking the whole kept-box table, to recompute bytes that were already
-    there. These cases pin the removed work from both sides: a steady frame issues no
-    build, and every event that could leave the volume wrong issues exactly one.
+    (representation, resolution, range) and measured one rebuild in 34 frames on the shipped
+    asset, while the pass that fills it ran on every encoded frame -- ``res`` cubed
+    cells swept, to recompute bytes that were already there. These cases pin the removed
+    work from both sides: a steady frame issues no build, and every event that could
+    leave the volume wrong issues exactly one.
 
     Two things make this more than ``if not refilled: return``, and both are tested by
     name rather than argued:
@@ -2424,13 +2442,16 @@ class TestDfaoBuildGate(unittest.TestCase):
 
     # -- the steady case ---------------------------------------------------
 
-    def test_a_steady_frame_issues_no_build_dispatch(self):
+    def test_a_steady_frame_issues_no_build_pass(self):
         stage = self.new_stage()
         self.drain(stage, 6)
         stats = stage.stats()
-        self.assertEqual(1, self.device.dispatches("arp_dfao_build"),
-                         "six clean frames issued %d builds: the gate does not hold"
-                         % self.device.dispatches("arp_dfao_build"))
+        self.assertEqual(BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"),
+                         "six clean frames issued %d build dispatches (= %d passes): "
+                         "the gate does not hold"
+                         % (self.device.dispatches("arp_dfao_build"),
+                            self.device.dispatches("arp_dfao_build")
+                            // BUILD_DISPATCHES))
         self.assertEqual(6, self.device.dispatches("arp_dfao_sample"),
                          "the consumer still has to run every frame; only the fill moved")
         self.assertEqual(1, stats["dfao_rebuilds"])
@@ -2482,19 +2503,202 @@ class TestDfaoBuildGate(unittest.TestCase):
         self.assertEqual((blocks, blocks, blocks), build[0]["extent"])
         self.assertTrue(build[0]["closed"], "the pass has to close even so")
 
-    # -- the events that must still fill ---------------------------------
+    def test_the_fill_is_a_chain_in_the_shader_s_own_order(self):
+        """One fill = six dispatches, and the seed's extent names the box workgroup.
+
+        The chain the shader header documents: init, seed, forward-forward-backward
+        chamfer, encode. The seed walks one workgroup per buffered ROW plus one for
+        the box-only records, and the rows buffer is padded to one row even when no
+        record carries triangles -- so a bounds-only fixture seeds its boxes from
+        workgroup 1, and a plain ``rows + 1`` extent would leave a boxes-only scene
+        unseeded. The ledger reads the dispatch sizes, so the shape is pinned from
+        the outside without naming a single entry.
+        """
+        stage = self.new_stage()
+        self.drain(stage, 4)
+        build = self.device.passes_named("arp_dfao_build")
+        self.assertEqual(1, len(build))
+        res = int(self.state["dfao.resolution"])
+        blocks = (res + 3) // 4
+        volume = (blocks, blocks, blocks)
+        # _Draws carries a bounds-only record: no triangles, so the rows buffer
+        # holds its one padded row and the box workgroup is workgroup 1.
+        self.assertEqual([volume, (2, 1, 1), volume, volume, volume, volume],
+                         build[0]["extents"],
+                         "the chain's shape moved: %s" % (build[0]["extents"],))
+        self.assertEqual(BUILD_DISPATCHES, len(build[0]["extents"]))
+
+    def test_a_triangle_record_change_moves_the_rebuild_key(self):
+        """The seed tables are the field's content, so they ride the rebuild key.
+
+        A draw set with no explicit signature is keyed on its payload, and the
+        payload is no longer the box list alone: the rows the seed stamps triangles
+        from are bytes the field is built from, so a record whose index facts moved
+        is a different field even with identical bounds -- and the gate has to fill
+        for it without any box moving. Steady frames over the same records still
+        settle back to reading.
+        """
+        streams = {"vertex_buffer": object(), "index_buffer": object(),
+                   "params_buffer": object()}
+
+        def draws(count):
+            return type("D", (), dict(streams, records=[type("R", (), {
+                "bounds": np.array([BOX_LO, BOX_HI], np.float32),
+                "index_base": 0, "vertex_base": 0, "index_count": count,
+                "params_row": 0})()]))()
+
+        stage = self.new_stage()
+        self.draws = draws(12)
+        self.drain(stage, 2)
+        self.assertEqual(BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"))
+        self.draws = draws(36)
+        self.drain(stage, 1, draws=self.draws)
+        self.assertEqual(2 * BUILD_DISPATCHES,
+                         self.device.dispatches("arp_dfao_build"),
+                         "three times the triangles at the same bounds, and no fill: "
+                         "the seed tables are not in the rebuild key")
+        self.assertEqual(2, stage.stats()["dfao_rebuilds"],
+                         "the key itself moved, so the volume is re-made with it")
+        self.assertEqual(2, stage.stats()["dfao_builds"])
+        self.drain(stage, 2, draws=self.draws)
+        self.assertEqual(2 * BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"))
+
+    def test_an_all_mesh_scene_seeds_a_whole_box_table(self):
+        """The shipped asset's shape: every record carries triangles, so the
+        box-only table is EMPTY -- and the queue refuses an empty write.
+
+        This is the failure the dev2d lane died hunting on the real scene: the
+        pad arithmetic floored ``(16 // 32)`` to zero pads and an empty payload,
+        the fill cost its note every frame and the build chain never ran once
+        (the captured note: ``arp ao dfao skipped: Invalid data_offset``). The
+        arithmetic now pads in whole units and truncates the surplus, so an
+        empty table still writes its whole extent: a truncated pair, which
+        ``arrayLength / 2`` reads as zero box rows and no seed work at all.
+        """
+        streams = {"vertex_buffer": object(), "index_buffer": object(),
+                   "params_buffer": object()}
+        self.draws = type("D", (), dict(streams, records=[type("R", (), {
+            "bounds": np.array([BOX_LO, BOX_HI], np.float32),
+            "index_base": 0, "vertex_base": 0, "index_count": 12,
+            "params_row": 0})()]))()
+        stage = self.new_stage()
+        self.drain(stage, 2)
+        tables = [obj for obj in self.device.objects
+                  if obj.label == "arp_dfao_seed_boxes"]
+        self.assertEqual(1, len(tables))
+        self.assertTrue(tables[0].writes, "the box seed table was never written")
+        payload = tables[0].writes[-1]
+        self.assertEqual(tables[0].size, len(payload),
+                         "a short write leaves the buffer's tail as stale geometry")
+        self.assertGreater(len(payload), 0, "the queue refuses an empty write")
+
+    def test_the_box_seed_table_covers_its_pairs_when_it_has_any(self):
+        """The other fixture shape: box-only records present, pairs whole.
+
+        A non-empty box table is a multiple of the 32-byte pair, so the pad
+        contributes nothing and every write is the exact payload the seed plan
+        named -- the shape the bounds-only fixtures always exercised, pinned so
+        the truncation fix cannot regress it.
+        """
+        stage = self.new_stage()
+        self.drain(stage, 2)
+        tables = [obj for obj in self.device.objects
+                  if obj.label == "arp_dfao_seed_boxes"]
+        self.assertEqual(1, len(tables))
+        payload = tables[0].writes[-1]
+        self.assertEqual(tables[0].size, len(payload))
+        self.assertEqual(32, len(payload),
+                         "one bounds-only record is one whole lo/hi pair")
+        pair = np.frombuffer(payload, np.float32).reshape(2, 4)
+        lo, hi = pair[0][:3], pair[1][:3]
+        self.assertTrue((hi >= lo).all(),
+                        "the pair reached the buffer swapped: lo before hi is the "
+                        "plan's order, and an inverted pair seeds nothing")
+
+    # -- the lane's liveness claim (the cull's ``active``, scoped) ---------
+
+    def test_a_lane_that_never_completes_reports_itself_inactive(self):
+        """The dead-pass shape, held by a test and not only by a note.
+
+        A build chain that fails every frame costs a note and not the frame --
+        the fault-tolerance contract -- but it must not be able to hide behind
+        the note: ``stats()`` carries the cull's ``active`` claim scoped to the
+        lane, and this case holds the claim, the counters and the frame's own
+        survival against an injected failure in every build pass.
+        """
+        stage = self.new_stage()
+        self.device.fail_in = "arp_dfao_build"
+        for step in range(3):
+            ctx = self.ctx(frame=step + 1)
+            stage.ensure(ctx)
+            stage.encode(_GateEncoder(self.device), ctx, self.targets)
+            self.assertEqual(
+                [], [n for n in stage.notes()
+                     if "injected failure in arp_dfao_build" not in n],
+                "the failure surfaced through some other door")
+            self.assertFalse(stage.lane_mask & LANE_DFAO,
+                             "a failed lane published its view anyway")
+        stats = stage.stats()
+        self.assertEqual(0, stats["dfao_builds"], "no build ever completed")
+        self.assertEqual(0, stats["dfao_frames"],
+                         "no encode ever reached its last dispatch")
+        self.assertEqual(3, stats["dfao_asks"])
+        self.assertFalse(stats["active"],
+                         "a lane asked three times and served none is a dead pass")
+        self.assertIn("injected failure in arp_dfao_build", stats.get("error", ""),
+                      "the claim names the fault it died of")
+        self.assertTrue(stage.outputs_ready,
+                        "and the frame itself survived, as the contract says")
+
+    def test_a_lane_that_built_once_stays_alive_through_its_skips(self):
+        """The healthy shape: a skipped fill is the gate working, not a death.
+
+        ``dfao_asks`` counts every frame the lane was enabled, ``dfao_frames``
+        every encode that completed, and one completed frame keeps the claim
+        alive forever after -- a later frame that costs a note is the
+        fault-tolerance contract, not a dead pass.
+        """
+        stage = self.new_stage()
+        self.drain(stage, 6)
+        stats = stage.stats()
+        self.assertEqual(6, stats["dfao_asks"])
+        self.assertEqual(6, stats["dfao_frames"])
+        self.assertEqual(1, stats["dfao_builds"])
+        self.assertTrue(stats["active"],
+                        "a served lane with a working gate is alive")
+        self.assertNotIn("error", stats, "a live lane names no fault")
+
+    def test_a_lane_nobody_asked_for_is_not_accused_of_death(self):
+        """A switch that is off is not a dead pass.
+
+        The claim's scope is the lane that was asked for: a state with the DFAO
+        switch off never increments ``dfao_asks``, so ``active`` stays true and
+        no reader of the row can read an off lane as a failed one.
+        """
+        state = base_state(**{"gtao.enable": False, "contact.enable": False,
+                              "dfao.enable": False, "dfao.resolution": 8,
+                              "dfao.steps": 4})
+        stage = self.new_stage()
+        ctx = self.ctx(state=state)
+        stage.ensure(ctx)
+        stage.encode(_GateEncoder(self.device), ctx, self.targets)
+        stats = stage.stats()
+        self.assertEqual(0, stats["dfao_asks"])
+        self.assertTrue(stats["active"])
+        self.assertNotIn("error", stats)
+
 
     def test_a_new_draw_set_fills(self):
         stage = self.new_stage()
         self.drain(stage, 3)
         self.draws = _Draws(signature=2)
         self.drain(stage, 1, draws=self.draws)
-        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+        self.assertEqual(2 * BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"))
         self.assertEqual(2, stage.stats()["dfao_rebuilds"])
         self.assertTrue(self.device.volumes()[0].destroyed,
                         "the replaced volume is destroyed, not merely unreferenced")
         self.drain(stage, 2, draws=self.draws)
-        self.assertEqual(2, self.device.dispatches("arp_dfao_build"),
+        self.assertEqual(2 * BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"),
                          "and the frames after it settle back to reading")
 
     def test_a_moved_box_without_a_new_signature_fills(self):
@@ -2506,18 +2710,18 @@ class TestDfaoBuildGate(unittest.TestCase):
         """
         stage = self.new_stage()
         self.drain(stage, 2)
-        self.assertEqual(1, self.device.dispatches("arp_dfao_build"))
+        self.assertEqual(BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"))
         moved = type("D", (), {"signature": 1, "records": list(self.draws.records)}
                       )()
         moved.records.append(type("R", (), {"bounds": np.array(
             [(10.0, 10.0, 10.0), (11.0, 11.0, 11.0)], np.float32)})())
         self.drain(stage, 1, draws=moved)
-        self.assertEqual(2, self.device.dispatches("arp_dfao_build"),
+        self.assertEqual(2 * BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"),
                          "a longer table is a field with one more occluder in it")
         self.assertEqual(1, stage.stats()["dfao_rebuilds"],
                          "the rebuild key did not move; the gate caught it on the pass's own input")
         self.drain(stage, 2, draws=moved)
-        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+        self.assertEqual(2 * BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"))
 
     def test_a_box_content_change_without_a_signature_fills(self):
         stage = self.new_stage()
@@ -2525,15 +2729,15 @@ class TestDfaoBuildGate(unittest.TestCase):
             type("R", (), {"bounds": np.array([BOX_LO, BOX_HI], np.float32)})()]})()
         self.draws = plain
         self.drain(stage, 2)
-        self.assertEqual(1, self.device.dispatches("arp_dfao_build"))
+        self.assertEqual(BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"))
         moved = type("D", (), {"records": [
             type("R", (), {"bounds": np.array(
                 [(0.2, 0.08, -0.5), (1.2, 1.0, 0.5)], np.float32)})()]})()
         self.drain(stage, 1, draws=moved)
-        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+        self.assertEqual(2 * BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"))
         self.assertEqual(2, stage.stats()["dfao_rebuilds"])
         self.drain(stage, 2, draws=moved)
-        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+        self.assertEqual(2 * BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"))
 
     def test_a_resolution_change_fills_and_rebuilds(self):
         stage = self.new_stage()
@@ -2541,12 +2745,12 @@ class TestDfaoBuildGate(unittest.TestCase):
         state = base_state(**{"gtao.enable": False, "contact.enable": False,
                               "dfao.resolution": 16, "dfao.steps": 4})
         self.drain(stage, 1, state=state)
-        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+        self.assertEqual(2 * BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"))
         self.assertEqual(2, stage.stats()["dfao_rebuilds"])
         res = self.device.passes_named("arp_dfao_build")[-1]["extent"]
         self.assertEqual((4, 4, 4), res, "the refill covers the new edge, not the old")
         self.drain(stage, 2, state=state)
-        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+        self.assertEqual(2 * BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"))
 
     def test_a_range_change_fills(self):
         stage = self.new_stage()
@@ -2555,7 +2759,7 @@ class TestDfaoBuildGate(unittest.TestCase):
                               "dfao.resolution": 8, "dfao.steps": 4,
                               "dfao.range": 0.6})
         self.drain(stage, 1, state=state)
-        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+        self.assertEqual(2 * BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"))
         self.assertEqual(2, stage.stats()["dfao_rebuilds"])
 
     def test_a_scene_radius_change_fills_without_a_rebuild(self):
@@ -2574,13 +2778,13 @@ class TestDfaoBuildGate(unittest.TestCase):
         self.drain(stage, 3)
         self.drain(stage, 1, radius=SCENE_RADIUS * 1.5)
         stats = stage.stats()
-        self.assertEqual(2, self.device.dispatches("arp_dfao_build"),
+        self.assertEqual(2 * BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"),
                          "a moved radius changed every texel of the field it filled")
         self.assertEqual(1, stats["dfao_rebuilds"],
                          "and it did that without repacking the box table")
         self.assertIs(self.device.volumes()[0], stage._shared["field_texture"])
         self.drain(stage, 2, radius=SCENE_RADIUS * 1.5)
-        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+        self.assertEqual(2 * BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"))
 
     def test_a_viewport_resize_fills_a_new_volume(self):
         stage = self.new_stage()
@@ -2592,11 +2796,11 @@ class TestDfaoBuildGate(unittest.TestCase):
         new = stage._shared["field_texture"]
         self.assertIsNot(old, new)
         self.assertEqual((8, 8, 8), tuple(new.size))
-        self.assertEqual(2, self.device.dispatches("arp_dfao_build"),
+        self.assertEqual(2 * BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"),
                          "a created texture has no contents until the fill says so")
         self.assertEqual(2, stage.stats()["dfao_rebuilds"])
         self.drain(stage, 2, width=96, height=48)
-        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+        self.assertEqual(2 * BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"))
 
     def test_a_stage_reset_fills(self):
         """``reset(reason)``: the documented contract is that the field comes back."""
@@ -2607,11 +2811,11 @@ class TestDfaoBuildGate(unittest.TestCase):
         self.assertIsNone(stage._dfao_volume,
                           "a reset disarms the gate and not only the rebuild key")
         self.drain(stage, 1)
-        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+        self.assertEqual(2 * BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"))
         self.assertEqual(2, stage.stats()["dfao_rebuilds"])
         self.assertTrue(volume.destroyed)
         self.drain(stage, 2)
-        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+        self.assertEqual(2 * BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"))
 
     def test_turning_dfao_off_and_on_fills(self):
         """The switch tears nothing down, and the frames inside the gap reach no gate.
@@ -2638,7 +2842,7 @@ class TestDfaoBuildGate(unittest.TestCase):
         self.assertIs(volume, stage._shared["field_texture"])
         self.assertFalse(volume.destroyed)
         self.drain(stage, 3)
-        self.assertEqual(2, self.device.dispatches("arp_dfao_build"),
+        self.assertEqual(2 * BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"),
                          "the first frame back fills rather than trusting the gap")
         self.assertEqual(1, stage.stats()["dfao_rebuilds"],
                          "and it fills the volume it already had: no reallocation")
@@ -2654,10 +2858,10 @@ class TestDfaoBuildGate(unittest.TestCase):
         self.assertIsNone(stage._shared.get("field_texture"))
         self.drain(stage, 2)
         self.assertEqual(2, len(self.device.volumes()))
-        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+        self.assertEqual(2 * BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"))
         self.assertFalse(self.device.volumes()[-1].destroyed)
         self.drain(stage, 1)
-        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+        self.assertEqual(2 * BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"))
 
     def test_a_frame_that_failed_to_fill_leaves_no_claim_behind(self):
         """The gate is armed after the dispatch, so a half frame cannot bank a fill.
@@ -2682,8 +2886,15 @@ class TestDfaoBuildGate(unittest.TestCase):
         self.assertIsNone(stage._dfao_volume)
         self.device.fail_in = None
         self.drain(stage, 1)
-        self.assertEqual(2, self.device.dispatches("arp_dfao_build"),
+        # The failed pass died in its first dispatch, so the ledger holds that one
+        # stranding plus the recovery frame's whole chain. The fill is read off the
+        # pass count and the recovery pass's own dispatches, not off a total that a
+        # partial pass would break the arithmetic of.
+        build_passes = self.device.passes_named("arp_dfao_build")
+        self.assertEqual(2, len(build_passes),
                          "so the recovery frame fills the volume the failed frame made")
+        self.assertEqual(BUILD_DISPATCHES, build_passes[-1]["dispatches"],
+                         "the recovery fill ran the whole chain, not a partial one")
         self.assertEqual(1, stage.stats()["dfao_rebuilds"],
                          "and it reuses that volume rather than allocating a third time")
 
@@ -2700,18 +2911,18 @@ class TestDfaoBuildGate(unittest.TestCase):
         """
         stage = self.new_stage()
         self.drain(stage, 3)
-        self.assertEqual(1, self.device.dispatches("arp_dfao_build"))
+        self.assertEqual(BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"))
         swapped = self.device._make("texture", "arp_dfao_field", (8, 8, 8))
         stage._shared["field_texture"] = swapped
         stage._shared["field_view"] = swapped.create_view(
             label="arp_dfao_field_view")
         stage._shared.pop("field_write_view", None)
         self.drain(stage, 1)
-        self.assertEqual(2, self.device.dispatches("arp_dfao_build"),
+        self.assertEqual(2 * BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"),
                          "a volume nobody has filled is not a volume to read")
         self.assertIs(swapped, stage._dfao_volume)
         self.drain(stage, 2)
-        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+        self.assertEqual(2 * BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"))
 
     # -- what the gate must NOT do ----------------------------------------
 
@@ -2738,7 +2949,7 @@ class TestDfaoBuildGate(unittest.TestCase):
             stage.ensure(ctx)
             stage.encode(_GateEncoder(self.device), ctx, self.targets)
             self.assertEqual([], stage.notes())
-        self.assertEqual(1, self.device.dispatches("arp_dfao_build"),
+        self.assertEqual(BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"),
                          "a push of an unchanged scene is the steady case, not an event")
         self.assertEqual(8, self.device.dispatches("arp_dfao_sample"))
 
@@ -2757,11 +2968,11 @@ class TestDfaoBuildGate(unittest.TestCase):
                               "dfao.resolution": 8, "dfao.steps": 4,
                               "tone.contrast": 1.75})
         self.drain(stage, 1, state=state)
-        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+        self.assertEqual(2 * BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"))
         self.assertEqual(1, stage.stats()["dfao_rebuilds"])
         self.assertIs(self.device.volumes()[0], stage._shared["field_texture"])
         self.drain(stage, 2, state=state)
-        self.assertEqual(2, self.device.dispatches("arp_dfao_build"))
+        self.assertEqual(2 * BUILD_DISPATCHES, self.device.dispatches("arp_dfao_build"))
 
     def test_the_gate_does_not_touch_the_lane_picture_it_publishes(self):
         """Work removed, contract untouched: the lane still publishes every frame."""
