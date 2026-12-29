@@ -4146,6 +4146,14 @@ class ViewerRenderer:
             "accumulated_frames": int(
                 ((self._arp_report or {}).get("pipeline") or {})
                 .get("history_frames", 0) or 0),
+            # The sampling phase the NEXT frame of the current accumulation samples at: the
+            # position in the jitter and AO-rotation sequences, restarted wherever the
+            # history above restarts. It is the pipeline's own clock, surfaced here for the
+            # same reason the sample count is -- a caller that can read how many samples
+            # the picture holds can also read which terms of the sequences they spent.
+            "sampling_index": int(
+                ((self._arp_report or {}).get("pipeline") or {})
+                .get("sampling_index", 0) or 0),
             "last_frame_ms": round(float(self._arp_frame_ms), 3),
             "last_encode_ms": round(float(self._arp_encode_ms), 3),
             "last_gpu_wait_ms": (None if self._last_gpu_wait_ms is None
