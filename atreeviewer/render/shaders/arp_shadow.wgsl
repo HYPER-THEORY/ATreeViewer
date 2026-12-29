@@ -32,13 +32,15 @@
 // opaque box looks like. See arp_shadow_clipped() for the rule and for the one case it cannot
 // match -- a material row that declares no threshold of its own.
 //
-// The cutout is the second half of the story, not the first. An asset whose leaves are plain
-// quads with no base color map and no vertex colour opacity (the tier D reference tree is that
-// asset: has_vertex_colors off, neither material carries a map) has nothing to cut, and its
-// shadow silhouette is its geometry silhouette by construction. What made that canopy read as
-// a blob was a constant bias measured against the whole scene radius, which is a distance an
-// order of magnitude larger than the leaf it is supposed to clear; see ShadowVolume in
-// advrender/shadow.py, and the shadow.bias_texels the stage reports for a frame.
+// The cutout is the second half of the story, not the first. The shipped tier D asset
+// has has_vertex_colors off, so its leaf cards carry no vertex opacity -- but its
+// foliage row IS a Megaplant row WITH a base color atlas (T_Yoshino_Cherry_01_Foliage_CA),
+// and that atlas carries the silhouette in its alpha lane: measured over the shipped
+// texture, 99.55% of texels sit at alpha <= 0.05 or >= 0.95 and 33.35% of the atlas is
+// margin, alpha 0. The shading path renders that margin as opaque (see
+// arp_shadow_clipped below for why the shadow path may not), which is what made the
+// canopy read as a solid sheet of card rectangles: the blob was a rectangle union, not
+// a leaf union. See the margin law at ARP_SHADOW_MARGIN_CLIP.
 //
 // Three modes, three variants, no runtime mode branch in the painting passes.
 // shadow.py rewrites two module constants in this source before it compiles:
@@ -142,6 +144,22 @@ const ARP_SHADOW_MODEL_LEAVES: u32 = 1u;        // common.wgsl MODEL_LEAVES
 const ARP_SHADOW_MODEL_TRUNK: u32 = 2u;         // common.wgsl MODEL_TRUNK
 const ARP_SHADOW_FLAG_BASE_COLOR_MAP: u32 = 2u; // common.wgsl FLAG_BASE_COLOR_MAP
 
+// The margin law for Megaplant rows. A Megaplant row shades with alpha forced to 1 and
+// ignores its alpha_clip lane by definition, so the only silhouette the reference asset's
+// leaf cards have is the alpha lane of their base color atlas -- and that lane is a
+// cutout mask: measured over the shipped T_Yoshino_Cherry_01_Foliage_CA, 99.55% of texels
+// sit at alpha <= 0.05 or >= 0.95, 33.35% of the atlas is margin at alpha 0, and the
+// partial band in between is 0.45%. On screen that margin renders opaque (the shading
+// path never clips a Megaplant row), so the map is free to follow the atlas alone: the
+// margin's holes in the map are holes the card genuinely has, plus a band the eye reads
+// as edge. The number mirrors materials_gpu.DEFAULT_ALPHA_CLIP -- the same atlas played
+// through the standard-material path would cut at exactly this threshold -- but it is NOT
+// a second copy of the user knob: the shadow pass binds no frame block (a row's own
+// alpha_clip still governs the standard rows below), so the constant is the one place the
+// Megaplant margin threshold lives, and tests/test_advrender_shadow.py compares it
+// against the Python constant to keep the mirror honest.
+const ARP_SHADOW_MARGIN_CLIP: f32 = 0.333;
+
 @group(2) @binding(0) var ShadowMapSampler: sampler;
 @group(2) @binding(1) var ShadowBaseColorMap: texture_2d<f32>;
 @group(2) @binding(2) var ShadowNormalMap: texture_2d<f32>;
@@ -191,40 +209,76 @@ const ARP_SHADOW_TAPS: u32 = 16u;
 // Geometry pass
 // ---------------------------------------------------------------------------
 
-// The material's cutout, decided the way shade_fragment decides it and no other way.
+// The material's cutout, decided per model class, because the two classes do not agree
+// on where their silhouette lives.
 //
-// That file's rule, lane for lane: alpha is the material opacity, times the base color map's
-// alpha when the material declares a map, times the vertex colour A lane when the record
-// declares the lane is opacity rather than coverage or anisotropy; a Megaplant row has its
-// alpha forced to 1 and discards nothing at all, because the reference put the silhouette in a
-// channel the surface evaluation never reads. The threshold is the row's own when the row
-// states one (0.0 included, which is a legal "cut nothing"), and the frame's when the row is
-// silent.
+// A standard row decides the way shade_fragment decides it and no other way: alpha is the
+// material opacity, times the base color map's alpha when the material declares a map,
+// times the vertex colour A lane when the record declares the lane is opacity rather than
+// coverage or anisotropy; the threshold is the row's own when the row states one (0.0
+// included, which is a legal "cut nothing"), and the frame's when the row is silent.
 //
-// The one place the two cannot agree is that last case: this pass binds no frame block, so a
-// silent row is answered here as "cut nothing" rather than as the frame threshold. That is the
-// conservative direction -- a shadow can end up a shade denser than the holes on screen, never
-// a shade lighter, which is the failure a bias too small to bridge one texel also produces and
-// the one shadow.bias exists to move. The stage cannot see that row -- the frame context carries
-// no material table, so nothing on the Python side reads a threshold this pass binds blind -- and
-// it does not claim to. What advrender/shadow.py does report is the case it can see: a caster row
-// that carries no material group at all, which arrives here as the stand-in row and is named in
-// notes().
+// A Megaplant row is the class the single-rule version got wrong by omission. The shading
+// path forces such a row's alpha to 1 and ignores its alpha_clip lane by definition, so
+// "mirror the shading rule" degenerated to "cut nothing" -- which is exactly what shipped,
+// and what made the tier D canopy's shadow map a sheet: the leaf cards are full quads and
+// every quad wrote its rectangle, so the ground blob was a rectangle union and every
+// receiver under the near wall answered the floor. The silhouette such a row actually has
+// is the alpha lane of its base color atlas (see ARP_SHADOW_MARGIN_CLIP for the
+// measurement), so the map now follows that lane: texels at or above the margin clip
+// stand, texels at zero are cut, and the thin partial band in between is dithered --
+// arp_hash3 over the fragment's world position decides cut vs stand with expected kept
+// coverage a, which is stochastic transparency at the raster: exact for the binary alpha
+// the shipped atlas measures, unbiased in expectation for soft edges, and smoothed on the
+// receiving end by the same PCF/PCSS/VSM kernels that already integrate the map. The
+// dither needs no new binding, no uniform lane and no map format change, which is why it
+// lives here rather than in the map's stored data.
+//
+// A Megaplant row WITHOUT a declared base color map keeps the old answer -- cut nothing.
+// It has no atlas lane to follow, its silhouette is its geometry, and cutting it would be
+// a guess this pass has no measurement to back.
+//
+// The one place the standard rule still cannot agree with shade_fragment is the silent
+// threshold: this pass binds no frame block, so a silent standard row is answered here as
+// "cut nothing" rather than as the frame threshold. That is the conservative direction --
+// a shadow can end up a shade denser than the holes on screen, never a shade lighter,
+// which is the failure a bias too small to bridge one texel also produces and the one
+// shadow.bias exists to move. The stage cannot see that row -- the frame context carries
+// no material table, so nothing on the Python side reads a threshold this pass binds
+// blind -- and it does not claim to. What advrender/shadow.py does report is the case it
+// can see: a caster row that carries no material group at all, which arrives here as the
+// stand-in row and is named in notes().
 //
 // Returns true for a fragment that stands on the part of the card the material cuts away.
 fn arp_shadow_clipped(in: ArpShadowVaryings) -> bool {
     let record = ArpDraws[ArpScratch.x];
     let model = bitcast<u32>(ShadowMaterial.tail.z);
-    if (model == ARP_SHADOW_MODEL_LEAVES || model == ARP_SHADOW_MODEL_TRUNK) {
-        return false;
-    }
-    var alpha = ShadowMaterial.base_color.a;
     let flags = bitcast<u32>(ShadowMaterial.tail.y);
-    if ((flags & ARP_SHADOW_FLAG_BASE_COLOR_MAP) != 0u) {
-        // Level 0 rather than the frame's mip: the prepass has no frame block to read a bias
-        // from, and the unblurred texel is the hole as the artist cut it. A mip level chosen
-        // for the camera would also be a mip chosen for a surface the light sees at an
-        // entirely different rate.
+    let has_map = (flags & ARP_SHADOW_FLAG_BASE_COLOR_MAP) != 0u;
+
+    // Level 0 rather than the frame's mip, for both classes: the prepass has no frame
+    // block to read a bias from, and the unblurred texel is the hole as the artist cut
+    // it. A mip level chosen for the camera would also be a mip chosen for a surface the
+    // light sees at an entirely different rate.
+    if (model == ARP_SHADOW_MODEL_LEAVES || model == ARP_SHADOW_MODEL_TRUNK) {
+        if (!has_map) {
+            return false;
+        }
+        let a = textureSampleLevel(ShadowBaseColorMap, ShadowMapSampler, in.uv, 0.0).a;
+        if (a >= ARP_SHADOW_MARGIN_CLIP) {
+            return false;
+        }
+        if (a <= 0.0) {
+            return true;
+        }
+        // The partial band, dithered. The hash is over the world position, so the same
+        // leaf point answers the same way from every texel it lands on, and two cards
+        // sharing a point share the decision instead of double-counting coverage.
+        return arp_hash3(in.world.x, in.world.y, in.world.z) > a;
+    }
+
+    var alpha = ShadowMaterial.base_color.a;
+    if (has_map) {
         alpha *= textureSampleLevel(ShadowBaseColorMap, ShadowMapSampler, in.uv, 0.0).a;
     }
     if ((record.flags & ARP_FLAG_HAS_COLOR) != 0u
