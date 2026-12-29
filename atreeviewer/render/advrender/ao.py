@@ -1,4 +1,4 @@
-"""AO stages for the Advanced Render Pipeline (owner dev5).
+"""AO stages for the Advanced Render Pipeline (owner dev2).
 
 This module owns the pipeline/target lifecycle of the three ambient-occlusion
 blocks of SPEC section 5 step 6 -- GTAO, the contact shadow march and DFAO --
@@ -111,6 +111,23 @@ MAX_BOXES = 512
 #: rejected by the table's length, not by its value.
 NO_BOX = 0xFFFFFFFF
 
+#: How many times smaller than the frame the two screen-space marches run.
+#:
+#: Measured at 1280x720 tier D on the shipped canopy (F:/PerLeafLab/ATreeViewer
+#: /cache/dev2): the GTAO march cost 0.475 ms and the DFAO sample 0.320 ms for
+#: 921,600 texels, and the crevice either lane is paid for is between two and
+#: eight texels wide. Running a march on a quarter of the texels and lifting the
+#: answer back with ``cs_ao_upsample`` -- weighted by whether the block's surface
+#: is the surface the texel is standing on -- takes both lanes down by roughly the
+#: factor below, and the composite still binds one full-resolution texture per lane
+#: with one scalar in ``.r``, so nothing downstream has to know.
+#:
+#: 1 is the original route: the march writes the lane texture directly and no
+#: upsample pass is encoded. The number is a constant rather than a parameter
+#: because it prices a quality contract, not a look, and :mod:`tests` pins both
+#: routes.
+AO_MARCH_SCALE = 2
+
 #: Lane bits of ArpPostCtl.lanes (shared spelling with arp_post.wgsl).
 LANE_GTAO = 1
 LANE_DFAO = 2
@@ -123,8 +140,24 @@ _FLOAT32 = np.float32
 _UF = wgpu.ShaderStage.COMPUTE
 
 __all__ = ["AoStage", "AO_SHADER", "AO_INCLUDES", "MAX_BOXES", "NO_BOX",
-           "LANE_GTAO", "LANE_DFAO", "LANE_CONTACT", "scratch_bytes",
-           "contact_start_distance", "dfao_voxel_edge", "dfao_tap_weight"]
+           "LANE_GTAO", "LANE_DFAO", "LANE_CONTACT", "AO_MARCH_SCALE",
+           "march_extent", "scratch_bytes", "contact_start_distance",
+           "dfao_voxel_edge", "dfao_tap_weight"]
+
+
+def march_extent(width: int, height: int, scale: int = None) -> tuple:
+    """The grid the two screen-space marches run on for a frame of this size.
+
+    One reading with ``arp_ao.wgsl``: the entries size themselves from the texture
+    they write, so a dispatch wider than the target would store outside it and a
+    narrower one would leave the lane holding last frame's bytes. A scale of 1, or
+    a frame so small that halving it would drop a dimension, is the frame itself,
+    and the caller then skips the upsample rather than resampling a 1:1 image.
+    """
+    scale = AO_MARCH_SCALE if scale is None else max(int(scale), 1)
+    if scale <= 1:
+        return (int(width), int(height))
+    return (max(int(width) // scale, 1), max(int(height) // scale, 1))
 
 
 def _default_module_provider(device, name, includes):
@@ -319,6 +352,127 @@ def dfao_tap_weight(t, voxel, range_w, near):
     num = _f32(_f32(reach * solid) * solid)
     den = max(_f32(k2 + _f32(d * d)), 1.0e-9)
     return min(max(num / den, 0.0), 1.0)
+
+
+#: Cells per axis of the grid the ownership walk is restricted to.
+#:
+#: Measured at 1280x720 on the shipped canopy: with the walk disabled the DFAO
+#: sample pass costs 0.009 ms and with it enabled 0.267 ms, so the walk -- not the
+#: volume, not the sphere trace -- is the lane. It is a linear scan of every kept
+#: box per guard, and a receiver in clear air is the common case, so the scan runs
+#: to the end of the table for the taps that find nothing. Eight cells per axis
+#: bounds the listing to the boxes that can be within ``dfao.range`` of the probe at
+#: all, which is the only question the walk answers.
+CELL_GRID = 8
+
+#: Boxes one cell may hold before the grid is coarsened a step. The limit trades the
+#: walk's length against the table's size: 32 keeps the shipped canopy's 146 boxes on
+#: eight cells an axis, which is a fifth of the table per probe, and a scene of large
+#: overlapping boxes settles at a coarser grid rather than at a long listing.
+CELL_LIST_LIMIT = 32
+
+#: Bytes of the u32 buffer that are cell ends rather than box indices: grid^3 + 1.
+def cell_header_len(grid: int) -> int:
+    return int(grid) ** 3 + 1
+
+
+#: Byte offsets inside the ownership grid's control block, which is exactly
+#: ``struct ArpAoCells`` in ``shaders/arp_ao.wgsl``: ``lo`` and ``size`` as ``vec3<f32>``,
+#: then ``grid`` and ``total`` as ``u32``. WGSL aligns a ``vec3<f32>`` to 16 bytes, not to
+#: 4, so ``size`` begins a quarter-float after the third lane of ``lo`` rather than in it,
+#: and the two integers land at 28 and 32. Packing this by hand with a C reader's offsets
+#: names a listing length where the shader reads a cell count, the header it computes
+#: points past the end of the table, every read comes back zero, and the walk finds no
+#: occluder at all -- a DFAO term that costs nothing and darkens nothing.
+#: ``tests/test_advrender_ao_perf.py`` reads the struct out of the shader and fails on drift.
+CELLS_BYTES = 48
+CELLS_OFFSET_LO = 0
+CELLS_OFFSET_SIZE = 16
+CELLS_OFFSET_GRID = 28
+CELLS_OFFSET_TOTAL = 32
+
+
+def pack_cells_ctl(grid: int, origin, edge, total: int) -> np.ndarray:
+    """``struct ArpAoCells`` as 12 float32 lanes, at the offsets the shader declares.
+
+    Pure, no wgpu: the integers are written through a uint32 view of the same four
+    bytes, so the buffer holds the bits ``arp_ao_cell_listing`` reinterprets.
+    """
+    ctl = np.zeros(CELLS_BYTES // 4, _FLOAT32)
+    base = CELLS_OFFSET_LO // 4
+    ctl[base:base + 3] = np.asarray(origin, _FLOAT32).reshape(3)
+    base = CELLS_OFFSET_SIZE // 4
+    ctl[base:base + 3] = np.asarray(edge, _FLOAT32).reshape(3)
+    lanes = ctl.view(np.uint32)
+    lanes[CELLS_OFFSET_GRID // 4] = np.uint32(max(int(grid), 1))
+    lanes[CELLS_OFFSET_TOTAL // 4] = np.uint32(max(int(total), 0))
+    return ctl
+
+
+def ownership_cells(boxes, lo, hi, range_w, grid: int = CELL_GRID):
+    """Box indices per grid cell, for ``arp_ao_open_distance``'s restricted scan.
+
+    Pure, no Qt, no wgpu: ``(table, grid, lo, size)``, where ``table`` is a flat
+    uint32 array of ``grid**3 + 1`` cell ends followed by the listings, ``lo`` is the
+    near corner of the grid and ``size`` one cell's edge. A box is listed in every
+    cell its AABB inflated by ``range_w`` touches, so any box within ``range_w`` of a
+    probe in that cell is in its listing -- which is exactly the set the walk can act
+    on, because a hit is booked at ``step_floor`` and ``step_floor`` is a tenth of
+    ``range_w``, and a box beyond ``range_w`` is beyond the march.
+
+    The listing keeps the table's own order, so the scan visits the same boxes in the
+    same sequence as the full-table walk it replaces. A grid that would put more than
+    :data:`CELL_LIST_LIMIT` boxes in one cell is coarsened a step at a time, and one
+    cell holding every box is the old walk.
+
+    The grid is widened to swallow the table it indexes as well as the scene box it was
+    handed, because a probe reads one cell and one listing: a box clipped into a
+    boundary cell by a context AABB tighter than the rows would be missing from the
+    listing of the cell its own far end reaches.
+    """
+    grid = max(int(grid), 1)
+    lo = np.asarray(lo, _FLOAT32).reshape(3)
+    hi = np.asarray(hi, _FLOAT32).reshape(3)
+    reach = _FLOAT32(max(float(range_w), 0.0))
+    rows = [(np.asarray(record[0], _FLOAT32).reshape(3),
+             np.asarray(record[1], _FLOAT32).reshape(3))
+            for record in list(boxes)[:MAX_BOXES]]
+    for blo, bhi in rows:
+        lo = np.minimum(lo, blo)
+        hi = np.maximum(hi, bhi)
+    span = np.maximum(hi - lo, _FLOAT32(1.0e-4)) + _FLOAT32(2.0) * reach
+    while True:
+        edge = np.maximum(span / _FLOAT32(grid), _FLOAT32(1.0e-6)).astype(_FLOAT32)
+        ilo = (lo - reach).astype(_FLOAT32)
+        cells = grid ** 3
+        lists = [[] for _ in range(cells)]
+        for index, (blo, bhi) in enumerate(rows):
+            a = np.clip(np.floor((blo - reach - ilo) / edge).astype(np.int64),
+                        0, grid - 1)
+            b = np.clip(np.floor((bhi + reach - ilo) / edge).astype(np.int64),
+                        0, grid - 1)
+            for x in range(int(a[0]), int(b[0]) + 1):
+                for y in range(int(a[1]), int(b[1]) + 1):
+                    for z in range(int(a[2]), int(b[2]) + 1):
+                        lists[x + grid * (y + grid * z)].append(index)
+        # The question the coarsener asks is how long a probe's walk gets, and a probe
+        # walks one cell: the occupancy is the longest listing, not the widest box. The
+        # two are not the same number and the difference is the whole narrowing -- a
+        # reach of half the scene makes every box touch dozens of cells, so measuring
+        # the footprint coarsens any useful grid straight down to one cell holding the
+        # whole table, which is the walk the grid was cut to avoid.
+        widest = max((len(entry) for entry in lists), default=0)
+        if grid == 1 or widest <= CELL_LIST_LIMIT:
+            break
+        grid = max(grid // 2, 1)
+    table = [0] * (cells + 1)
+    for i in range(cells):
+        table[i + 1] = table[i] + len(lists[i])
+    flat = table[:cells + 1]
+    for i in range(cells):
+        flat.extend(lists[i])
+    return (np.asarray(flat, np.uint32), grid, ilo.astype(_FLOAT32),
+            edge.astype(_FLOAT32))
 
 
 def _as_f32_array(value, count: int) -> Optional[np.ndarray]:
@@ -539,6 +693,8 @@ class AoStage:
         self._group_builds = 0
         self._group_hits = 0
         self._dfao_key = None
+        # The ownership listing's key: (field key, reach). See :meth:`_ensure_cells`.
+        self._cells_key = None
         self._dfao_rebuilds = 0
         # The ``cs_dfao_build`` gate: the volume this stage has filled, and every value
         # that pass reads. See :meth:`_build_inputs`.
@@ -546,6 +702,9 @@ class AoStage:
         self._dfao_inputs = None
         self._dfao_builds = 0
         self._dfao_frames = 0
+        self._upsamples = 0
+        self._cell_grid = 0
+        self._cell_entries = 0
         self.lane_mask = 0
         self.lane_views: Dict[str, Any] = {}
         self.field_view = None
@@ -619,6 +778,19 @@ class AoStage:
                     "arp ao %s unavailable: %s" % (name, single_line_ascii(exc))
                 )
 
+    #: The lanes whose march may run below frame resolution. ``cs_contact`` is not
+    #: one of them: it stops at the first texel-sized crevice along a short ray, so
+    #: its answer is per texel by construction and it already costs a twentieth of
+    #: what either march does.
+    MARCH_LANES = ("gtao", "dfao")
+
+    def _march_size(self, name: str) -> tuple:
+        """The grid ``name``'s march runs on, and the frame it lands back on."""
+        width, height = self._size
+        if name not in self.MARCH_LANES:
+            return (width, height)
+        return march_extent(width, height)
+
     def _build_lane_target(self, name: str, width: int, height: int) -> None:
         # COPY_SRC has no per-frame cost and lets the acceptance suite read
         # the lane pictures back for the analytic assertions.
@@ -634,17 +806,46 @@ class AoStage:
             usage=usage,
             mip_level_count=1,
         )
-        self._targets[name] = {
+        entry = {
             "texture": tex,
             "view": tex.create_view(label="arp_ao_%s_view" % name),
         }
+        # The march target the low-resolution route writes into. At
+        # ``AO_MARCH_SCALE`` 1 -- or on a frame too small to halve -- it IS the lane
+        # texture, and the shared object is what tells :meth:`_encode_march` there is
+        # nothing to upsample: one pass, one route, the picture the lane has always
+        # held. The scratch texture needs no COPY_SRC, which is the only way the
+        # allocator tells the two apart.
+        entry["march_view"] = entry["view"]
+        if name in self.MARCH_LANES:
+            mw, mh = self._march_size(name)
+            if (mw, mh) != (width, height):
+                scratch = self.device.create_texture(
+                    label="arp_ao_%s_march" % name,
+                    size=(mw, mh, 1),
+                    sample_count=1,
+                    dimension="2d",
+                    format="rgba16float",
+                    usage=(wgpu.TextureUsage.STORAGE_BINDING
+                           | wgpu.TextureUsage.TEXTURE_BINDING),
+                    mip_level_count=1,
+                )
+                entry["march_texture"] = scratch
+                entry["march_view"] = scratch.create_view(
+                    label="arp_ao_%s_march_view" % name)
+        self._targets[name] = entry
 
     def _drop_size_resources(self) -> None:
+        # ``id`` rather than identity-in-a-set because a view is not hashable on
+        # every backend, and at scale 1 the march view IS the lane view: releasing
+        # it once is the whole job.
+        released = set()
         for entry in self._targets.values():
-            for key in ("view", "texture"):
+            for key in ("view", "texture", "march_view", "march_texture"):
                 obj = entry.get(key)
-                if obj is None:
+                if obj is None or id(obj) in released:
                     continue
+                released.add(id(obj))
                 try:
                     obj.destroy()
                 except Exception:  # noqa: BLE001
@@ -654,7 +855,7 @@ class AoStage:
         self._layouts = {}
         self.field_view = None
         for key in ("field_texture", "field_view", "field_write_view", "boxes",
-                    "owners"):
+                    "owners", "cells", "cells_ctl"):
             obj = self._shared.pop(key, None)
             if obj is not None:
                 try:
@@ -680,6 +881,11 @@ class AoStage:
         self._dfao_key = None
         self._dfao_volume = None
         self._dfao_inputs = None
+        # The listing indexes the table the field owns, so it retires with it, and the
+        # cell grid it reports describes the listing that is no longer resident.
+        self._cells_key = None
+        self._cell_grid = 0
+        self._cell_entries = 0
 
     # -- uniform helpers -------------------------------------------------------
 
@@ -758,6 +964,15 @@ class AoStage:
                 3: [(0, uint_tex), (1, depth_tex), (2, float_tex)],
                 4: [(0, out16)],
             }
+        elif entry == "cs_ao_upsample":
+            # The bilateral lift. It names no Hi-Z block and no pyramid: a march
+            # answer is being moved between resolutions, not extended, and binding
+            # the pyramid here would be a second opinion on where a surface is.
+            layouts = {
+                0: [(0, camera), (1, camera)],
+                3: [(0, uint_tex), (1, depth_tex), (7, float_tex)],
+                4: [(3, out16)],
+            }
         elif entry == "cs_dfao_build":
             layouts = {
                 0: [(0, camera), (1, camera), (5, camera)],
@@ -771,10 +986,15 @@ class AoStage:
             # the ownership rows. Group 3 binding 6 is that ownership table,
             # which only the sample entry reads, so the build pipeline's
             # interface never names it and needs no group 3 slot for it.
+            # Group 3 binding 8 is the ownership grid's geometry and binding 9 the
+            # box indices per cell. Both are written with the box table, and the
+            # sample pass is the only reader: the build fills the volume from every
+            # box, and only the walk asks which boxes are worth a distance test.
             layouts = {
                 0: [(0, camera), (1, camera), (5, camera)],
                 3: [(0, uint_tex), (1, depth_tex), (3, storage_ro),
-                    (4, field_tex), (5, sampler), (6, storage_ro)],
+                    (4, field_tex), (5, sampler), (6, storage_ro),
+                    (8, camera), (9, storage_ro)],
                 4: [(2, out16)],
             }
         else:
@@ -959,20 +1179,55 @@ class AoStage:
             pass_.end()
 
     def _encode_march(self, encoder, ctx, targets, name, entry) -> bool:
+        """One screen-space march, plus the lift back to frame resolution it needs.
+
+        The lane is atomic: either both passes are recorded or the caller sees a
+        failure and the composite substitutes the identity for the whole lane. A
+        march that wrote a half-resolution answer and an upsample that then raised
+        would otherwise leave the lane texture holding last frame's bytes under a
+        mask bit that says it was refreshed.
+        """
         pipeline = self._pipeline(entry)
         layouts = self._bind_layout(entry)
         g0 = self._g0_buffers(ctx)
         vis, depth, hiz = self._march_inputs(targets)
+        lane = self._targets[name]
         group0 = self._bind_group("march:%s:g0" % name, "arp_ao_%s_g0" % name,
                                   layouts[0], {0: g0[0], 1: g0[1], 3: g0[3]})
         group3 = self._bind_group("march:%s:g3" % name, "arp_ao_%s_g3" % name,
                                   layouts[3], {0: vis, 1: depth, 2: hiz})
         group4 = self._bind_group("march:%s:g4" % name, "arp_ao_%s_g4" % name,
-                                  layouts[4], {0: self._targets[name]["view"]})
-        width, height = self._size
+                                  layouts[4], {0: lane["march_view"]})
+        mwidth, mheight = self._march_size(name)
         self._compute_pass(encoder, "arp_ao_" + name, pipeline,
                            [(0, group0), (3, group3), (4, group4)],
+                           ((mwidth + 7) // 8, (mheight + 7) // 8, 1))
+        if lane["march_view"] is lane["view"]:
+            return True
+        return self._encode_upsample(encoder, name, lane["march_view"], g0, vis,
+                                     depth, slot="march:%s" % name)
+
+    def _encode_upsample(self, encoder, name, src_view, g0, vis, depth,
+                         slot="dfao") -> bool:
+        """Fill one lane's frame-resolution texture from a low-resolution march.
+
+        ``dst`` is always the view the composite binds, so this pass is what makes
+        a downscale invisible outside the stage.
+        """
+        layouts = self._bind_layout("cs_ao_upsample")
+        lane = self._targets[name]
+        group0 = self._bind_group("%s:up:g0" % slot, "arp_ao_up_%s_g0" % name,
+                                  layouts[0], {0: g0[0], 1: g0[1]})
+        group3 = self._bind_group("%s:up:g3" % slot, "arp_ao_up_%s_g3" % name,
+                                  layouts[3], {0: vis, 1: depth, 7: src_view})
+        group4 = self._bind_group("%s:up:g4" % slot, "arp_ao_up_%s_g4" % name,
+                                  layouts[4], {3: lane["view"]})
+        width, height = self._size
+        self._compute_pass(encoder, "arp_ao_%s_up" % name,
+                           self._pipeline("cs_ao_upsample"),
+                           [(0, group0), (3, group3), (4, group4)],
                            ((width + 7) // 8, (height + 7) // 8, 1))
+        self._upsamples += 1
         return True
 
     def _dfao_signature(self, ctx, boxes: List[tuple], res: int, rng: float):
@@ -1064,6 +1319,91 @@ class AoStage:
         self._dfao_rebuilds += 1
         return True
 
+    def _dfao_range_w(self, ctx) -> float:
+        """``dfao.range`` in world units: the fraction times the scene radius.
+
+        One reading for the two places that need it. :meth:`_ensure_field` inflates the
+        volume by it and :meth:`_ensure_cells` inflates every box by it before deciding
+        which cells a box may be seen from, and the shader expands the table rows by
+        ``arp_ao_scratch.y`` -- the same product through ``cam.eye.w``. A second
+        arithmetic path here would let one of the three drift.
+        """
+        state = getattr(ctx, "state", None) or {}
+        rng = float(_val(state, "dfao.range", _DFAO_RANGE_DEFAULT))
+        cam = _as_f32_array(getattr(ctx, "camera", None), 96)
+        radius = float(cam[83]) if cam is not None else 0.0
+        return rng * radius
+
+    def _ensure_cells(self, ctx, boxes: List[tuple], range_w: float) -> None:
+        """Upload the ownership grid the sample walk narrows the box table with.
+
+        The listing names indices into ``arp_dfao_boxes``, so it is only ever correct
+        beside the table it was cut from, and it is only wide enough for the range it was
+        cut with: every box is grown by ``range_w`` before it is stamped into cells, so a
+        probe finds all the boxes that could touch it within that reach. That makes the
+        scene radius part of the key and not just the table -- ``cs_dfao_sample`` reads
+        the live reach from ``cam.eye.w`` each frame, so a radius change with an
+        unchanged table asks for a wider listing over the same indices, exactly the split
+        :meth:`_build_inputs` names for the volume. Same key plus the same buffers means
+        the frame is told to reuse what is already uploaded. A grid the stage cannot
+        build (no camera block, an empty table) falls back to one cell holding every box
+        in table order -- the slower answer, never a wrong one.
+        """
+        key = (self._dfao_key, round(float(range_w), 6))
+        if (key == self._cells_key and self._shared.get("cells") is not None
+                and self._shared.get("cells_ctl") is not None):
+            return
+        lo, hi = _scene_bounds(ctx, boxes)
+        grid = 0
+        table = np.zeros(cell_header_len(1), dtype=np.uint32)
+        origin = np.zeros(3, _FLOAT32)
+        edge = np.ones(3, _FLOAT32)
+        if boxes and range_w > 0.0:
+            try:
+                table, grid, origin, edge = ownership_cells(boxes, lo, hi, range_w)
+            except Exception:  # noqa: BLE001 -- a grid is an optimisation
+                grid = 0
+        if grid <= 0:
+            # One cell, every box, in table order: the walk the shader falls back to.
+            n = min(len(boxes), MAX_BOXES)
+            table = np.asarray([0, n] + list(range(n)), np.uint32)
+            grid = 1
+            origin = np.asarray(lo, _FLOAT32) - _FLOAT32(max(range_w, 0.0))
+            edge = np.maximum(np.asarray(hi, _FLOAT32) - np.asarray(lo, _FLOAT32),
+                              _FLOAT32(1.0e-4)) + _FLOAT32(2.0 * max(range_w, 0.0))
+        payload = table.tobytes()
+        buf = self._shared.get("cells")
+        if buf is None or buf.size != len(payload):
+            if buf is not None:
+                try:
+                    buf.destroy()
+                except Exception:  # noqa: BLE001
+                    pass
+            buf = self.device.create_buffer(
+                label="arp_dfao_cells", size=len(payload),
+                usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST,
+            )
+            self._shared["cells"] = buf
+        self._queue.write_buffer(buf, 0, payload)
+        total = int(table[grid ** 3]) if len(table) > grid ** 3 else 0
+        ctl = pack_cells_ctl(grid, origin, edge, total)
+        cbuf = self._shared.get("cells_ctl")
+        if cbuf is None or cbuf.size != ctl.nbytes:
+            if cbuf is not None:
+                try:
+                    cbuf.destroy()
+                except Exception:  # noqa: BLE001
+                    pass
+            cbuf = self.device.create_buffer(
+                label="arp_dfao_cells_ctl", size=ctl.nbytes,
+                usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST,
+            )
+            self._shared["cells_ctl"] = cbuf
+        self._queue.write_buffer(cbuf, 0, ctl.tobytes())
+        self._cell_grid = grid
+        self._cell_entries = total
+        self._cells_key = key
+
     # -- the build gate --------------------------------------------------------
 
     def _build_inputs(self, ctx, boxes: List[tuple], res: int):
@@ -1149,6 +1489,10 @@ class AoStage:
         if not boxes:
             raise RuntimeError("no aabb records for dfao")
         refilled = self._ensure_field(ctx, boxes)
+        # The listing is keyed by the table *and* the reach, so a refill rebuilds it and
+        # a scene radius change over an unchanged table rebuilds it too. It has to be in
+        # place before ``g3_sample`` names it.
+        self._ensure_cells(ctx, boxes, self._dfao_range_w(ctx))
         vis = getattr(targets, "visibility_view", None)
         depth = getattr(targets, "depth_view", None)
         if vis is None or depth is None:
@@ -1204,17 +1548,28 @@ class AoStage:
                                      {0: vis, 1: depth, 3: self._shared["boxes"],
                                       4: self._shared["field_view"],
                                       5: self._shared["sampler"],
-                                      6: self._ensure_owners(owners)})
+                                      6: self._ensure_owners(owners),
+                                      8: self._shared.get("cells_ctl"),
+                                      9: self._shared.get("cells")})
+        # The sample pass writes the march target whenever the lane runs below frame
+        # resolution, and the lift below is what makes the lane texture the composite
+        # binds this frame's answer. Both halves or neither: a raise after the sample
+        # leaves ``_encode_dfao`` unsuccessful, and an unsuccessful lane is dropped
+        # from the mask rather than composited from a texture nobody refreshed.
+        lane = self._targets["dfao"]
         g4_sample = self._bind_group("dfao_sample:g4", "arp_dfao_sample_g4",
                                      sample_layouts[4],
-                                     {2: self._targets["dfao"]["view"]})
+                                     {2: lane["march_view"]})
         sample = self._pipeline("cs_dfao_sample")
-        width, height = self._size
+        mwidth, mheight = self._march_size("dfao")
         self._compute_pass(encoder, "arp_dfao_sample", sample,
                            [(0, g0_sample), (3, g3_sample), (4, g4_sample)],
-                           ((width + 7) // 8, (height + 7) // 8, 1))
+                           ((mwidth + 7) // 8, (mheight + 7) // 8, 1))
         self._dfao_frames += 1
-        return True
+        if lane["march_view"] is lane["view"]:
+            return True
+        return self._encode_upsample(encoder, "dfao", lane["march_view"], g0,
+                                     vis, depth)
 
     def _field_res(self, ctx) -> int:
         """The volume edge this frame asked for, at the table's default when it did not.
@@ -1313,6 +1668,23 @@ class AoStage:
             "dfao_frames": self._dfao_frames,
             "dfao_builds": self._dfao_builds,
             "dfao_build_skips": max(0, self._dfao_frames - self._dfao_builds),
+            # The resolution contract, in numbers: what the marches run on and how
+            # many frames paid for a lift. A lane that stopped upsampled mid-run
+            # would otherwise read as a free speed-up.
+            "march_scale": AO_MARCH_SCALE,
+            # The narrowing the ownership grid actually bought on the live table:
+            # cells per axis, the listing entries uploaded, and the walk length one
+            # probe reads -- entries over cells, against the box count it would
+            # otherwise walk. A ``dfao_cell_grid`` of 1 says the grid degenerated
+            # and the lane pays for the whole table again.
+            "dfao_cell_grid": int(self._cell_grid),
+            "dfao_cell_entries": int(self._cell_entries),
+            "dfao_cell_walk": (round(self._cell_entries
+                               / float(max(self._cell_grid, 1) ** 3), 2)
+                               if self._cell_grid else
+                               float(self._census.get("kept", 0))),
+            "dfao_boxes": int(self._census.get("kept", 0)),
+            "upsamples": self._upsamples,
             "lane_mask": self.lane_mask,
             "box_limit": MAX_BOXES,
             # The bind-group cache ledger. ``bind_group_builds`` is what this stage used to
@@ -1344,8 +1716,9 @@ class AoStage:
 
         What ``reset`` deliberately does not drop is ``_targets`` and ``_size``, and that is
         the part of the audit worth writing down. Those three textures are the AO lanes'
-        *outputs*: ``cs_gtao``, ``cs_contact`` and ``cs_dfao_sample`` overwrite them in full
-        on the frame that runs them, no lane is ever sampled before the pass that writes it
+        *outputs*: whichever of ``cs_gtao``, ``cs_contact``, ``cs_dfao_sample`` and the
+        ``cs_ao_upsample`` lift a lane runs through overwrites the texture in full on the
+        frame that runs it, no lane is ever sampled before the pass that writes it
         has encoded, and their only staleness axis is the extent, which ``ensure`` rechecks
         against ``_frame_size`` and answers with :meth:`_drop_size_resources`. So keeping
         them across a reset -- and across a camera-only frame, which is no longer a reset --
