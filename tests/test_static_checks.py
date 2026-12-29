@@ -272,6 +272,13 @@ class StaticCheckTest(unittest.TestCase):
         # the product or the self test reaches it, which is what the two assertions below check.
         "tools/window_frame_time.py": "dev3: prices one presented frame on a live window, so it drives the widget itself",
         "tests/test_advrender_viewport_pump.py": "dev3: hosts a real viewport tab to drive its convergence pump and paint route",
+        # dev6c's per-frame CPU probe.  Same shape as dev3's window instrument above: the
+        # quantity under test is the CPU the ARP frame spends per presented frame on a live
+        # orbit, which only exists once a real MainWindow is on screen receiving real
+        # QMouseEvents -- this tool synthesizes those events itself instead of borrowing
+        # them.  Standalone like the window instrument, and nothing in the product or the
+        # self test reaches it.
+        "tools/arp_cpu_probe.py": "dev6c: prices the ARP per-frame CPU encode on a live window it drives itself",
     }
     QT_FREE_LAYERS = ("atreeviewer/cli/", "atreeviewer/core/", "atreeviewer/render/")
     #: A Qt binding may not be reached through the tools directory from anywhere the
