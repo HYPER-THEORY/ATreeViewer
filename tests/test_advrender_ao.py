@@ -1103,8 +1103,8 @@ def shader_tap_weight(t, voxel, range_w, near):
 
 
 class TestGtaoMarchShape(unittest.TestCase):
-    """The GTAO slice starts outside the query surface's own relief, and stops on a
-    bound that is a bound.
+    """The GTAO slice rejects the query surface's own relief per sample by a margin
+    that widens with the march, and stops on a bound that is a bound.
 
     ``README.md`` and the panel both list ``gtao.enable`` as live; the audit's row 4e
     refused the claim on a whole-frame lever of ~2 LSB and a crop with no crevice in
@@ -1112,13 +1112,23 @@ class TestGtaoMarchShape(unittest.TestCase):
     switch moves 5.90 LSB of the picture and 20.6 LSB of the body, and the 2 LSB the
     row quoted is that number divided by a silhouette that covers 0.113 of the default
     field. What it moved was the wrong thing: 97.7 per cent of slices booked a hit and
-    the hit came from the far end of the march, because the first steps land inside the
-    query texel's own footprint, and this canopy is a swarm of alpha-clipped petal cards
-    whose depth wobbles several texels from one pixel to the next. Every petal was
-    occluding itself, which reads as grime over the bright faces rather than shadow in a
-    crevice. These cases pin the shape that fixed it, because the shape is cheap to lose
-    and expensive to re-diagnose: an edit that "restores the near field" puts the speckle
-    back and every picture number in this file with it.
+    the hit came from the surface it stood on, because this canopy is a swarm of
+    alpha-clipped petal cards whose depth wobbles by a fraction of a texel from one
+    pixel to the next. Every petal was occluding itself, which reads as grime over the
+    bright faces rather than shadow in a crevice.
+
+    The first fix skipped a quarter of the radius so the march left that relief behind,
+    but a hard skip also throws away the near-field crevice the lane exists to find --
+    the two separated boxes of the post fixture put all their structure inside it, and
+    a march that starts there cannot report them. The shipped shape keeps only the first
+    half-step out (its projection still lands inside the query texel's own footprint) and
+    rejects self-relief per sample instead: an occluder must clear a self-occlusion margin
+    that grows with its lateral distance, because the normal-error cone the depth read
+    carries widens the further the march strays, so a shallow apparent horizon at any real
+    distance is the surface's own noise while a crevice wall rising at a genuine angle
+    survives. These cases pin that shape, because it is cheap to lose and expensive to
+    re-diagnose: an edit that drops the slope term puts the speckle back and every picture
+    number in this file with it.
     """
 
     @staticmethod
@@ -1129,20 +1139,79 @@ class TestGtaoMarchShape(unittest.TestCase):
         return body[:body.index("\n}") + 2], text
 
     def test_the_slice_starts_a_fraction_of_the_radius_out(self):
-        """Step 0 is not at the query texel, and the fraction is named and bounded."""
+        """Step 0 is not at the query texel, and the fraction is named and bounded.
+
+        The start only has to clear the query texel's own footprint now that the slope
+        margin below carries the anti-speckle load, so it stays small -- a large skip here
+        is the near-field erasure that margin replaced, and the post fixture's boxes have
+        all their structure inside it.
+        """
         body, text = self._gtao_body()
         match = re.search(r"const ARP_GTAO_MARCH_START: f32 = ([0-9.]+);", text)
         self.assertIsNotNone(match, "cs_gtao no longer names its march start")
         start = float(match.group(1))
         self.assertGreater(start, 0.0,
-                           "a march that starts at the query texel books the surface's own "
-                           "relief as occlusion, which is the speckle this term replaced")
-        self.assertLessEqual(start, 0.5,
-                             "ARP_GTAO_MARCH_START %s skips half the hemisphere: the crevice "
-                             "the lane exists to find would go with it" % start)
+                           "a march that starts at the query texel reads its own footprint "
+                           "as the first occluder it meets")
+        self.assertLessEqual(start, 0.15,
+                             "ARP_GTAO_MARCH_START %s is a hard near-field skip again; the "
+                             "slope margin, not the start, is what drops the speckle" % start)
         self.assertEqual(1, body.count("let march_start = radius * ARP_GTAO_MARCH_START;"))
         self.assertEqual(1, body.count(
             "            let step_world = march_start + (f32(m) + 0.5) / f32(march_steps)"))
+
+    def test_the_self_occlusion_margin_grows_with_the_march_distance(self):
+        """A hit must clear a texel base plus a term proportional to its lateral offset.
+
+        The slope is the shipped anti-speckle term, so it is named, positive and bounded:
+        a slope so steep nothing but a vertical wall survives, or so flat it stops
+        rejecting, is both a regression and a re-diagnosis. The CPU mirror reads the two
+        shipped coefficients out of the shader and shows the property the hard skip used to
+        buy without buying the near-field erasure with it -- a sample sitting just above the
+        texel base, a petal's own depth wobble, is rejected once the march has strayed,
+        while a crevice wall rising at a real angle survives at that same distance.
+        """
+        body, text = self._gtao_body()
+        slope_match = re.search(r"const ARP_GTAO_SLOPE: f32 = ([0-9.]+);", text)
+        self.assertIsNotNone(slope_match, "cs_gtao no longer names its self-occlusion slope")
+        slope = float(slope_match.group(1))
+        self.assertGreater(slope, 0.0,
+                           "a zero slope drops the distance-scaled margin and the petal "
+                           "speckle returns; this term is what replaced the hard skip")
+        self.assertLessEqual(slope, 1.0,
+                             "ARP_GTAO_SLOPE %s demands a horizon steeper than forty-five "
+                             "degrees everywhere: the crevice the lane finds goes with the "
+                             "noise" % slope)
+        base_match = re.search(
+            r"let margin = ([0-9.]+) \* max\(arp_ao_texel_world\(cam, march_eye\)\.y, "
+            r"1\.0e-5\)\n\s*\+ ARP_GTAO_SLOPE \* lateral;", body)
+        self.assertIsNotNone(base_match,
+                             "the self-occlusion margin no longer combines a texel base with "
+                             "ARP_GTAO_SLOPE * lateral")
+        base = float(base_match.group(1))
+        self.assertEqual(1, body.count("if (h <= margin) { continue; }"),
+                         "the margin is computed but no longer gates the sample")
+
+        # CPU mirror of the shipped reject. ``texel`` is the world size of one texel at
+        # the march depth; a petal's own relief is a depth wobble of a fraction of it, so
+        # its height above the plane stays near base * texel, while a crevice wall rises
+        # at a genuine angle. The margin is what separates them, and only because it grows.
+        def clears(h, lateral, texel):
+            return h > base * max(texel, 1.0e-5) + slope * lateral
+
+        texel = 1.0e-3
+        stray = 6.0 * texel                       # the march has left the query texel
+        wobble = base * texel + 0.5 * slope * stray   # a hair over the texel base alone
+        self.assertFalse(clears(wobble, stray, texel),
+                         "a shallow near-flat sample at a real lateral distance still clears "
+                         "the margin: the slope term is not rejecting the widening noise cone")
+        self.assertTrue(clears(wobble, 0.0, texel),
+                        "sanity: the wobble is above the texel base, so a slope-free margin "
+                        "would have booked it -- that is exactly the speckle the slope removes")
+        wall = slope * stray + base * texel + 0.5 * stray   # rises well above the margin line
+        self.assertTrue(clears(wall, stray, texel),
+                        "a genuine crevice wall is being rejected too: the margin erases "
+                        "structure, not just noise")
 
     def test_the_slice_stops_on_saturation_and_not_on_a_distance_ceiling(self):
         """The early exit may only use a bound the term actually obeys.
