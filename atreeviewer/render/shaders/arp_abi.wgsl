@@ -43,6 +43,10 @@ const ARP_SHADOW_VSM: u32 = 2u;
 const ARP_TONE_REINHARD: u32 = 0u;
 const ARP_TONE_ACES: u32 = 1u;
 const ARP_TONE_FILMIC: u32 = 2u;
+// The identity: the post pass owes this code a branch that applies no curve. The
+// number is 3 rather than a reordering because 0, 1 and 2 are already written into
+// saved sessions; params.TONE_OPERATOR_CODE is the same table.
+const ARP_TONE_NONE: u32 = 3u;
 
 // ArpDraw.flags. Bit names, not lane numbers; the shading and AO passes test a
 // bit instead of re-deriving it from the representation.

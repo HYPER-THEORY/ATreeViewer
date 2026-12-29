@@ -215,7 +215,7 @@ GROUP_TITLES = {
 # ---------------------------------------------------------------------------
 
 SHADOW_MODE_CODE = {"pcf": 0, "pcss": 1, "vsm": 2}
-TONE_OPERATOR_CODE = {"reinhard": 0, "aces": 1, "filmic": 2}
+TONE_OPERATOR_CODE = {"reinhard": 0, "aces": 1, "filmic": 2, "none": 3}
 
 
 def _b(name, group, label, default, desc):
@@ -421,57 +421,87 @@ ARP_PARAMS = (
        "to an SMAA edge filter over the same frame AND freezes the sampling phase, "
        "so two renders of an unchanged scene are byte-identical (measured: 0 of 13 "
        "consecutive pairs moved a texel, tier D cherry at 700x700). On, the frame "
-       "is a running average and never is -- see taa.history."),
+       "is a running average, and past its window a still view goes byte-still with it "
+       "too -- see taa.history."),
     _f("taa.history", GROUP_TAA, "History Weight", 0.85, 0.0, 0.98, 0.01,
        "How much of the previous frame survives the blend. The weight is min(this, "
        "1 - 1/frames), so it stops growing once the history holds 1 / (1 - this) "
-       "samples and the fresh jittered frame keeps 1 - this of the picture for as "
-       "long as TAA runs: at 0.85 a still camera converges to a stable average, NOT "
-       "to a still image, and the convergence countdown reaching zero means the "
-       "schedule saturated, not that the frame stopped moving. Tier D cherry at "
-       "700x700, texels moved over 2 luma codes between consecutive frames: 17.0% "
-       "at 0.0, where nothing accumulates at all, 13.9% here, 7.7% at the 0.98 "
-       "ceiling -- which smears, and is why the ceiling is not the default."),
+       "samples; past that window cs_taa hands on a texel whose reprojection landed "
+       "back on its own slot untouched, so a still camera goes byte-still instead of "
+       "converging to an average that keeps moving. Tier D cherry at 700x700, texels "
+       "moved over 2 luma codes between consecutive frames once the window is full: "
+       "0.00% here, where the last pair of a twelve-frame walk is identical byte for "
+       "byte; 32.06% at 0.0, where nothing accumulates and every frame is one fresh "
+       "jittered sample; 1.45% at the 0.98 ceiling, which is not failing to freeze but "
+       "asking for a 51-frame window that twelve frames have not filled."),
     # The floor is the shader's, not a rounding choice: cs_taa packs the weight through
-    # max(par.taa_clamp, 0.05) (arp_post.wgsl:323), so a declared 0.0 would be a slider
-    # stop that silently paints 0.05's picture. Naming the reachable minimum instead is
+    # max(par.taa_clamp, 0.05), so a declared 0.0 would be a slider stop that silently
+    # paints 0.05's picture. Naming the reachable minimum instead is
     # what keeps the row honest; 0.05 is already the tightest behaviour the pass has.
     _f("taa.clamp", GROUP_TAA, "Neighbourhood Clamp", 0.35, 0.05, 2.0, 0.05,
        "Size of the colour box a history sample must land inside before it is kept, "
        "scaled by the 3x3 spread of the CURRENT image around the texel, so 1.0 is "
        "the plain box and 0.05 rejects history nearly everywhere -- the frame then "
-       "moves as if taa.history were 0 (16.4% of texels per frame against 13.9% "
-       "here; 2.0 reaches 10.4%, tier D cherry at 700x700). This box is also what a "
-       "camera move costs: it is the only disocclusion guard the pass has, so a "
-       "sample that reprojects further than the box is wide pulls the current "
-       "colour back instead of carrying the old one across."),
+       "fills its window as if taa.history were low, though it still ends still. What "
+       "the box guards is a surface that changed under a camera that did not: a relit "
+       "face, a voxel level that swapped. It is not what a camera move costs, because a "
+       "move never reaches the box -- any push clears the history outright, so nothing "
+       "survives into the next pose to be tested (post.py's scene-revision clear, and "
+       "the reason a 0.25 deg orbit is already free of trails). Measured on tier D "
+       "cherry at 700x700 over twelve still frames: 0.05, 0.35 and 2.0 all end with the "
+       "last pair byte-identical, because past the window the freeze outranks the box."),
     _f("taa.jitter", GROUP_TAA, "Jitter Amplitude", 1.0, 0.0, 2.0, 0.05,
        "Sub-pixel offset as a RADIUS in texels, so the sample spread is twice this: "
        "1.0 reaches a texel either side of the pixel centre, while 0.5 is the "
        "largest offset that cannot sample outside the target (ids.jitter_sequence). "
        "It is also the reprojection reach the neighbourhood clamp has to cover, so "
        "raising it costs history, not sharpness alone. Zero makes the sequence a "
-       "no-op and leaves the accumulation blurring a stationary image: 2.1% of "
-       "texels still move per frame at 0.0 against 13.9% here, the remainder the "
-       "two arp_r1 rotations the AO passes drive off the frame index."),
+       "no-op and leaves the picture on one fixed sample, which is the way to ask what "
+       "the jitter contributes: the schedule is not the answer -- both 0.0 and 1.0 end a "
+       "twelve-frame still walk byte-identical at tier D 700x700 -- it is the sample "
+       "position, since a +-0.5 texel walk is what turns one hard silhouette into the "
+       "several different edges the average can soften."),
     _f("smaa.threshold", GROUP_POST, "SMAA Edge Threshold", 0.08, 0.0, 1.0, 0.005,
-       "Colour difference that counts as an edge when TAA is off. Lower catches more "
-       "geometry and blurs more interior detail."),
+       "Contrast a neighbour pair must straddle before its corner is softened, as the "
+       "gap over the luma span of the same triple -- a ratio, not an absolute colour "
+       "difference, so it reads the same on a bright silhouette and a dark one. One "
+       "never blends anything, the default 0.08 takes real steps and leaves flat and "
+       "ramped interiors alone, and the blend itself is scaled by how far the centre "
+       "sits off the pair's midpoint, capped at half a texel. Lower catches more "
+       "geometry and blurs more interior detail. Only live with TAA off: the accumulate "
+       "is the anti-aliaser when the history is running."),
     _f("tone.exposure", GROUP_POST, "Exposure", 1.0, 0.0, 8.0, 0.05,
        "Multiplier applied to the linear HDR buffer before the operator, so it can push "
        "values past the operator's knee."),
     _m("tone.operator", GROUP_POST, "Tone Operator", "aces",
        tuple(sorted(TONE_OPERATOR_CODE)),
        "reinhard is a single limb curve, aces is the fitted filmic S curve, filmic is a "
-       "Hable style shoulder. All three run after exposure and before the display encode."),
+       "Hable style shoulder. All three run after exposure and before the display encode. "
+       "none is not a fourth curve: it is the identity, so the frame reaches the display "
+       "encode with the exposure multiplied in and nothing else -- no shoulder, no white "
+       "point, and anything over 1.0 lands on the ceiling. It exists to make a dim frame "
+       "distinguishable from a crushed one, because a curve maps a brightening back onto "
+       "itself: with any of the three selected, raising exposure past the knee cannot make "
+       "a highlight brighter, and the same knob flattens the mid tones. Ask for none and "
+       "the picture is the light rig's own."),
     _f("tone.white", GROUP_POST, "White Point", 1.0, 0.5, 8.0, 0.05,
-       "Linear radiance that maps to display white. Every operator is evaluated at "
+       "Linear radiance that maps to display white. The three curves are evaluated at "
        "value / white, so raising it DARKENS the frame and lowering it brightens it. One "
        "is the unit radiance the default light rig reaches head on; 2.2, the value this "
-       "table shipped with, put the whole frame in the toe of the curve."),
+       "table shipped with, put the whole frame in the toe of the curve. ``tone.operator "
+       "none`` never reads it -- the identity has no white point to normalise against, "
+       "which makes this row dead under none and is the honest way to ask whether a dim "
+       "frame is the curve or the light. At one, reinhard is also the identity: its "
+       "extended form x(1 + x/W^2)/(1 + x) cancels at W = 1, so those two arms agree "
+       "byte for byte until white moves off one."),
     _f("tone.contrast", GROUP_POST, "Contrast", 1.0, 0.0, 2.0, 0.01,
-       "Slope applied around 0.5 after the operator. One is the identity and zero "
-       "flattens the frame to mid grey."),
+       "Slope applied around the middle of the DISPLAY range, after the encode, so 0.5 "
+       "here is the grey a person is looking at rather than the linear value that produced "
+       "it. One is the identity and zero flattens the frame to mid grey. Pivoting the same "
+       "slope in linear instead spends it on the shadows: at 2.0 the tier D cherry frame's "
+       "mean channel fell to 63 where the display pivot gives 125, and the shaded canopy "
+       "went to solid black, because a linear 0.5 encodes to display 0.74 and everything "
+       "below that is pushed a long way down twice as fast."),
 )
 
 ARP_PARAM_NAMES = tuple(item.name for item in ARP_PARAMS)

@@ -632,15 +632,21 @@ fn fs_smaa_edge(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 // ---------------------------------------------------------------------------
 // fs_smaa_weights -- blend weights
 //
-// The corner gets its weight from the step the neighbour pair actually straddles:
-// the pair's luma gap normalised by the luma span of the same triple. A texel on
-// a smooth ramp has a gap that is half its own span (the middle of a linear
-// transition), a texel on a silhouette edge has the whole span between its two
-// neighbours, so smaa.threshold -- which params.py pins to [0, 1] -- reads as a
-// contrast gate: 1.0 (the top of the range) never blends anything, the default
-// 0.08 softens real steps and leaves flat and ramped interiors alone.
-// Weight capped at 0.5 per texel; the edge pass already picked the single axis.
+// arp_post_smaa_weight, shared by the two axes so one rule decides both.
 // ---------------------------------------------------------------------------
+fn arp_post_smaa_weight(strength: f32, centre: f32, a: f32, b: f32,
+                        threshold: f32) -> f32 {
+    let span = max(max(a, b), centre) - min(min(a, b), centre);
+    let step = abs(a - b);
+    let contrast = min(step / max(span, 1.0e-4), 1.0);
+    if (contrast <= threshold) {
+        return 0.0;
+    }
+    let dev = abs(centre - (a + b) * 0.5);
+    let corner = clamp(dev * 2.0 / max(step, 1.0e-4), 0.0, 1.0);
+    return clamp(strength, 0.0, 1.0) * 0.5 * corner;
+}
+
 @fragment
 fn fs_smaa_weights(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let par = arp_post_par;
@@ -656,20 +662,14 @@ fn fs_smaa_weights(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32>
     if (e.b > 0.5) {
         let l = arp_post_load_clamped(arp_post_color_in, coord + vec2i(-1, 0), hi);
         let r = arp_post_load_clamped(arp_post_color_in, coord + vec2i(1, 0), hi);
-        let ll = arp_post_luma(l.rgb);
-        let lr = arp_post_luma(r.rgb);
-        let span = max(max(ll, lr), lc) - min(min(ll, lr), lc);
-        let contrast = min(abs(ll - lr) / max(span, 1.0e-4), 1.0);
-        let w = e.r * select(0.0, 0.5, contrast > par.smaa_threshold);
+        let w = arp_post_smaa_weight(e.r, lc, arp_post_luma(l.rgb),
+                                     arp_post_luma(r.rgb), par.smaa_threshold);
         return vec4<f32>(w, 0.0, 0.0, 0.0);
     }
     let u = arp_post_load_clamped(arp_post_color_in, coord + vec2i(0, -1), hi);
     let d = arp_post_load_clamped(arp_post_color_in, coord + vec2i(0, 1), hi);
-    let lu = arp_post_luma(u.rgb);
-    let ld = arp_post_luma(d.rgb);
-    let span = max(max(lu, ld), lc) - min(min(lu, ld), lc);
-    let contrast = min(abs(lu - ld) / max(span, 1.0e-4), 1.0);
-    let w = e.g * select(0.0, 0.5, contrast > par.smaa_threshold);
+    let w = arp_post_smaa_weight(e.g, lc, arp_post_luma(u.rgb),
+                                 arp_post_luma(d.rgb), par.smaa_threshold);
     return vec4<f32>(0.0, w, 0.0, 0.0);
 }
 
@@ -680,16 +680,20 @@ fn fs_smaa_weights(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32>
 // otherwise (the Python side binds the right texture; the ctl flag only says
 // whether to apply the corner weights first). With ctl.smaa_active set the
 // blend is applied from four textureLoads of the same linear image -- hand
-// built, no gather. Then exposure, the operator picked by the tone_operator
-// flag lane and normalised to tone.white, the contrast pivot and the one and
-// only display encode. The attachment is the existing single-sample colour
-// target: ARP never adds an offscreen final copy and never touches an MSAA
-// attachment.
+// built, no gather. Then exposure, the operator picked by the tone_operator flag lane and
+// normalised to tone.white, the one and only display encode, and the contrast pivot last
+// of all -- last, because a pivot only means the middle of the domain it is written in and
+// the domain a person sees is the encoded one (see ARP_TONE_PIVOT). The attachment is
+// the existing single-sample colour target: ARP never adds an offscreen final copy and
+// never touches an MSAA attachment.
 //
-// Operators, all monotone, and all three map exactly tone.white to display 1.0 --
-// that agreement is the point of the normalisation below and of the arp_post_aces
+// Operators, the three curves monotone, and all three map exactly tone.white to display
+// 1.0 -- that agreement is the point of the normalisation below and of the arp_post_aces
 // divisor, because a white point only three of the four reachable settings honour
 // is not a white point:
+//   none     3: no curve at all. max(x, 0) back out, so the frame is the light rig's own
+//              and the only thing between it and the ceiling is tone.exposure. The three
+//              properties above are what a curve owes, and an identity is not a curve.
 //   reinhard 0: extended curve x(1 + x/W^2)/(1 + x). Strictly below 1 for
 //              every x < W, so nothing under the white point can clip to 255.
 //   aces     1: the Narkowicz fit on x/W, divided by the fit's own value at 1.
@@ -736,8 +740,18 @@ fn arp_post_filmic(x: f32, white: f32) -> f32 {
         0.0, 1.0);
 }
 
+// ``none`` is the escape, not a fourth curve, so it is tested first: a caller who asks
+// for the identity gets clamped linear radiance with the exposure already multiplied in
+// and NO shoulder and no white-point division, which is the only reading under which a
+// ``none`` frame can serve as the baseline for a curve. Falling through to the reinhard
+// tail -- what this function did -- hands that caller a curve anyway, and their baseline
+// is not a baseline. With white unused, tone.white is a dead row on this arm; the floor
+// in the ACES branch is untouched by it.
 fn arp_post_tone_scalar(x: f32, op: u32, white: f32) -> f32 {
     let v = max(x, 0.0);
+    if (op == ARP_TONE_NONE) {
+        return v;
+    }
     if (op == ARP_TONE_ACES) {
         return arp_post_aces(v / max(white, 0.05));
     }
@@ -798,6 +812,19 @@ fn fs_tone_bg(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 // display-referred colour in .rgb and the input's alpha in .a. fs_tone hands that
 // straight to finalize; fs_tone_bg uses .a as the coverage the ramp shows through.
 // Splitting here rather than there is what keeps the two entries one curve.
+
+// The contrast pivot, in the DISPLAY domain, and that placement is the whole defect D3.
+// This used to run on the tone value BEFORE linear_to_srgb, where 0.5 is not the middle of
+// anything a person sees: linear 0.5 encodes to display 0.735, byte 187, so a k of 2.0
+// pushed every texel under linear 0.25 -- most of a canopy and all of the shadowed ground
+// -- onto the black end of the ramp, and because the clamp bites the three channels at
+// different radii the survivors went red-leaning: texels whose red led blue by more than
+// ten codes were 0.38% of the frame and the worst lead was 60, against 0.09% and 18 once
+// the pivot moved. Encoded 0.5 IS the perceptual middle (linear 0.2140), which is where a
+// contrast control belongs. k = 1.0 is skipped rather than computed so the default frame
+// keeps the byte values it had before this moved.
+const ARP_TONE_PIVOT: f32 = 0.5;
+
 fn arp_post_tone_body(frag: vec4<f32>) -> vec4<f32> {
     let ctl = arp_post_ctl;
     let par = arp_post_par;
@@ -819,14 +846,18 @@ fn arp_post_tone_body(frag: vec4<f32>) -> vec4<f32> {
     let exposure = max(par.tone_exposure, 0.0);
     let white = max(par.tone_white, 0.05);
     let op = par.tone_operator;
-    var tone = vec3<f32>(
+    let tone = vec3<f32>(
         arp_post_tone_scalar(lin.r * exposure, op, white),
         arp_post_tone_scalar(lin.g * exposure, op, white),
         arp_post_tone_scalar(lin.b * exposure, op, white)
     );
-    let k = clamp(par.tone_contrast, 0.0, 2.0);
-    tone = clamp((tone - vec3<f32>(0.5)) * k + vec3<f32>(0.5),
-        vec3<f32>(0.0), vec3<f32>(1.0));
     let display = linear_to_srgb(tone);
-    return vec4<f32>(display, clamp(lin.a, 0.0, 1.0));
+    let k = clamp(par.tone_contrast, 0.0, 2.0);
+    var contrasted = display;
+    if (k != 1.0) {
+        contrasted = clamp((display - vec3<f32>(ARP_TONE_PIVOT)) * k
+                           + vec3<f32>(ARP_TONE_PIVOT),
+                           vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    return vec4<f32>(contrasted, clamp(lin.a, 0.0, 1.0));
 }

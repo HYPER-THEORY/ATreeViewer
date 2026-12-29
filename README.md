@@ -1100,7 +1100,7 @@ SM 时钟 2520 MHz）重取体素 LOD0 1280x720，得中位 3.983 ms、同轮最
 | `taa.jitter` | float | 1.0 | 0.0..2.0，步长 0.05 |
 | `smaa.threshold` | float | 0.08 | 0.0..1.0，步长 0.005 |
 | `tone.exposure` | float | 1.0 | 0.0..8.0，步长 0.05 |
-| `tone.operator` | mode | aces | aces / filmic / reinhard |
+| `tone.operator` | mode | aces | aces / filmic / none / reinhard |
 | `tone.white` | float | 1.0 | 0.5..8.0，步长 0.05 |
 | `tone.contrast` | float | 1.0 | 0.0..2.0，步长 0.01 |
 

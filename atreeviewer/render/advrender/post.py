@@ -75,15 +75,18 @@ re-injecting ``1 - taa.history`` of a sample that the jitter phase moves every f
 That residual was the defect: over 11 consecutive pairs of one static view at
 1280x720 it measured 1.54 LSB at ``taa.history`` 0.85 and 1.40 at 0.98, and widening
 ``taa.clamp`` to 2.0 took 0.01 of it, so no value of either knob settled the frame.
-A moving view is unaffected, because a camera push moves ``ctx.scene_revision`` and
-``advrender/pipeline.py`` answers any ``camera_revision`` change with a history reset:
-the window empties, the blend stays live, and the bounded fresh share keeps doing the
-job it exists for -- with no motion vector buffer anywhere, that share is what lets a
-moving edge or a relit surface escape the history at all. ``taa.history`` 0.0 asks for
-a frame that is always fresh and is exempt from the freeze. The published help for the
-parameter still reads the pre-freeze schedule ("a frame that goes byte-still needs the
-weight near 1.0"), and ``params.py`` is not this stage's file to edit, so the
-correction is written up in ``cache/handoff/dev6.md``.
+A moving view never asks for that release, and the reason is host-side rather than in the
+shader: a camera push moves ``ctx.scene_revision``, and this stage clears on any scene
+revision move before its own ``JUMP_*`` thresholds are reached. Measured on tier D cherry,
+a 0.25 deg yaw step between frames raises ``_clear("scene revision")`` every frame
+(``history_clears`` counts one per presented frame over a six-frame walk), while a zoom step
+raises that clear and then ``camera jump`` in the same frame -- the jump test is a second
+gate, not the first one. So the window empties on every camera move, the blend stays live,
+and the bounded fresh share keeps doing the job it exists for: with no motion vector buffer
+anywhere, that share is what lets a relit or newly exposed surface escape the history inside
+a still view. It also means the accumulation cannot span two camera poses here, which is what
+a reader of an orbit has to know before blaming a trail on it. ``taa.history`` 0.0 asks for a
+frame that is always fresh and is exempt from the freeze.
 
 Per-frame note: queue uniform writes are ordered by submission, so passes that
 read different ctl values (frames/smaa flags) each get their OWN control

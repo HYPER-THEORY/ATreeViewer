@@ -1603,14 +1603,21 @@ class TestArpFrame(unittest.TestCase):
     def test_every_tone_operator_recolours_the_frame_and_keeps_it_in_range(self):
         """The tone map is the last pass and the only display encode.
 
-        Three named curves (``TONE_OPERATOR_CODE``), and for each: the frame is
-        distinct from the other two, nothing saturates -- the readback is
+        Three named curves and one absence (``TONE_OPERATOR_CODE``), and for each: the
+        frame is distinct from every curve, nothing saturates -- the readback is
         ``rgba8unorm``, so "finite" is a property of the format and the meaningful
         half is that no channel reaches the top of it -- the alpha channel is opaque
         everywhere because the tonemap writes the whole window, the frame is neither
         black nor white so that "distinct" means a picture rather than an error, and
         the pass reports no failures. That loop is the ``background=True`` arm, because
         an opaque alpha everywhere is what asking for a background buys.
+
+        The absence is pinned separately because it is not a fourth curve, and the
+        reason it has to be pinned is a coincidence that reads like a dead switch: the
+        extended reinhard term is ``x(1 + x/W^2)/(1 + x)``, which at the shipped
+        ``tone.white`` of 1.0 cancels to ``x``. So ``none`` and ``reinhard`` must answer
+        the same frame there, and must part the moment white moves off it. A test that
+        only asked the four arms to be distinct would fail on a shader that works.
 
         The knobs then have orders to obey, and they are measured on the
         ``background=False`` arm: the curve owns the texels ARP shaded and nothing
@@ -1622,10 +1629,10 @@ class TestArpFrame(unittest.TestCase):
         different radiance values and one colour -- while the alpha byte goes on
         reporting coverage, which is the composite lane's job and not the curve's;
         ``tone.white`` raises the value that maps to full scale, so the mean falls as it
-        rises.
+        rises -- under ``none``, which reads no white point at all, it does not move.
         """
         arms = {}
-        for operator in ("aces", "filmic", "reinhard"):
+        for operator in ("aces", "filmic", "reinhard", "none"):
             renderer, pixels = self.arp_frame(**{"tone.operator": operator})
             rgb = pixels[:, :, :3]
             self.assertLess(int(rgb.max()), 255,
@@ -1636,11 +1643,29 @@ class TestArpFrame(unittest.TestCase):
                              operator + " left holes in the alpha channel")
             self.assertEqual(0, self.passes(renderer)["tonemap"]["failures"], operator)
             arms[operator] = pixels
-        names = sorted(arms)
-        for i in range(len(names)):
-            for j in range(i + 1, len(names)):
-                self.assertGreater(self.changed_texels(arms[names[i]], arms[names[j]]), 0,
-                                   "%s and %s returned the same frame" % (names[i], names[j]))
+        curves = ("aces", "filmic", "reinhard")
+        for i in range(len(curves)):
+            for j in range(i + 1, len(curves)):
+                self.assertGreater(self.changed_texels(arms[curves[i]], arms[curves[j]]), 0,
+                                   "%s and %s returned the same frame"
+                                   % (curves[i], curves[j]))
+            self.assertGreater(self.changed_texels(arms[curves[i]], arms["none"]), 0,
+                               "none and %s returned the same frame" % curves[i])
+        self.assertEqual(0, self.changed_texels(arms["none"], arms["reinhard"]),
+                         "at the shipped tone.white of 1.0 the extended reinhard term "
+                         "cancels to the identity, so none and reinhard are the same "
+                         "frame; a difference here means one of the two stopped being "
+                         "what its name says")
+        moved = {}
+        for operator in ("reinhard", "none"):
+            _r, pixels = self.arp_frame(**{"tone.operator": operator, "tone.white": 2.0})
+            moved[operator] = pixels
+        self.assertGreater(self.changed_texels(moved["reinhard"], moved["none"]), 0,
+                           "the two arms that agree at white 1.0 still agree at 2.0, so "
+                           "the curve is not being normalised by the white point")
+        _r, flat = self.arp_frame(**{"tone.operator": "none", "tone.white": 4.0})
+        self.assertEqual(0, self.changed_texels(arms["none"], flat),
+                         "none consulted a white point it is documented not to read")
         means = []
         for exposure in (0.0, 0.25, 1.0, 2.0):
             _e, px = self.arp_frame(background=False, **{"tone.exposure": exposure})
@@ -1665,13 +1690,15 @@ class TestArpFrame(unittest.TestCase):
         # The pivot is not assumed to be a byte value: the flat arm IS the pivot by the
         # assertion above, so its single colour is what the other two arms are measured
         # away from. ``arp_post.wgsl``:``arp_post_tone_body`` computes
-        # clamp((tone - 0.5) * k + 0.5) ahead of a monotone encode, which means a texel's
-        # distance from that colour can only grow as k climbs, and it says nothing at all
-        # about the frame mean -- the mean is the pivot's own mass fighting the object's,
-        # and which one wins depends on where the rig puts the fixture. Measured here on
-        # the cube the mean went 188.0, 43.9, 45.3: the third arm is the brightest lit
-        # frame the default rig gives, so a "darkens monotonically" claim would be a claim
-        # about the light, not about the knob.
+        # clamp((encoded - ARP_TONE_PIVOT) * k + ARP_TONE_PIVOT) on the DISPLAY value,
+        # after the encode, which means a texel's distance from that colour can only grow
+        # as k climbs -- the spread and the test live in the same domain now, which is the
+        # whole point of the order and the reason the same slope in linear was defect D3.
+        # It still says nothing at all about the frame mean -- the mean is the pivot's own
+        # mass fighting the object's, and which one wins depends on where the rig puts the
+        # fixture. Measured here on the cube the mean went 127.0, 54.4, 58.4: the third
+        # arm is the brightest lit frame the default rig gives, so a "darkens
+        # monotonically" claim would be a claim about the light, not about the knob.
         pivot = frames[0.0][0, 0, :3]
         dev = {key: np.abs(frame[:, :, :3] - pivot).max(axis=2)
                for key, frame in frames.items()}

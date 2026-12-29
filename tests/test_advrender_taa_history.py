@@ -2,7 +2,9 @@
 
 Why this file exists. With ``taa.enable`` on -- a shipped default -- two renders of an
 unchanged tier D cherry at 700x700 moved 17.0% of their texels by more than 2 luma codes,
-flat, with the post stage's own sample counter running 32 -> 45 underneath. The reading
+flat, with the post stage's own sample counter running 32 -> 45 underneath. The same arm
+after the fix moves 0.00% and ends byte-identical; ``test_a_still_sample_without_the_shear_settles_to_bytes``
+holds that line. The reading
 offered at the time was the blend schedule: ``w = min(taa.history, 1 - 1/frames)`` saturates
 at ``taa.history``, so the fresh jittered sample keeps 15% of the picture forever. That part
 is true and is not the bug -- an exponential average with no motion vectors has to keep a
