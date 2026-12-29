@@ -232,7 +232,7 @@ fixture 缓存在 `cache/selftest/synth` 下，不管缓存和写入器是否还
     raster.py     visibility、ground、shading 三个光栅遍（dev3）
     shadow.py     阴影图：光体积、自适应 bias、滤波、VSM 模糊（dev4）
     hiz.py        min-max Hi-Z 金字塔与它的 CPU 镜像（dev4）
-    ao.py         GTAO、接触阴影 march、DFAO 距离体积（dev5）
+    ao.py         GTAO、接触阴影 march、DFAO 距离体积（dev2）
     post.py       composite、TAA、SMAA 回落、色调映射（dev5）
     context.py    ARP 的靶池与每帧上下文（dev6）
     pipeline.py   遍序、开关路由、失败策略与上报（dev6）
@@ -434,7 +434,7 @@ ARP 的测试基本按模块边界一个文件（21 个文件里 10 个贴着模
 `test_advrender_panel.py` 之外的连 Qt 都不碰；需要真适配器的帧用例一律在 `setUp`
 里读 `ATREEVIEWER_FULL=1` 与设备探测
 （`tests/test_advrender_acceptance.py:TestArpFrame` `:398`、
-`tests/test_advrender_ao.py:AoGpuCase` `:2764`），条件不满足就整块跳过并报出探测
+`tests/test_advrender_ao.py:AoGpuCase` `:2890`），条件不满足就整块跳过并报出探测
 给的原因 -- 门放在 `setUp` 而不是用例体内，是因为体内跳过照样付了那次设备探测。
 设备级的最终判定不属任何套件，属两道门：`tools/visual_acceptance.py` 的像素与
 arp pair，以及 `tools/gpu_frame_time.py` 的逐单元格 GPU 时间。后者的判读规则由
