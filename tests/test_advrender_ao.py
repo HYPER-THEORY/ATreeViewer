@@ -175,7 +175,17 @@ def pack_camera(width, height, frame_index, jitter_amp=0.5):
     jy *= jitter_amp
     shift = np.eye(4)
     shift[0, 3] = 2.0 * jx / width
-    shift[1, 3] = 2.0 * jy / height
+    # The vertical offset is NEGATED, which is what ``advrender/abi.py:pack_camera``
+    # publishes (``offset_y = -2.0 * jitter[1] / height``) and what
+    # ``test_advrender_abi.py`` pins lane for lane: clip y runs opposite to texture v, so
+    # a jitter pair in texels means a base point lands on texel ``base + jitter`` on BOTH
+    # axes. This harness had ``+``, i.e. a shear that walked the image down while the lane
+    # said up. Nothing noticed while ``cs_taa`` reconstructed the ray straight from the
+    # sheared matrix, because that path never reads the ``jitter`` lanes; now the temporal
+    # pass un-jitters its display slot with them (``arp_post_base_world``), so a lane with
+    # the opposite sign to the matrix lands the history read two texels-worth of jitter off
+    # its own slot and the accumulated frame oscillates instead of settling.
+    shift[1, 3] = -2.0 * jy / height
     vpj = shift @ vp
     inv = np.linalg.inv(vpj)
     dist = float(np.linalg.norm(np.asarray(EYE) - np.asarray(TARGET)))

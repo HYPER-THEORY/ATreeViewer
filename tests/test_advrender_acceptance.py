@@ -1089,9 +1089,10 @@ class TestArpFrame(unittest.TestCase):
         the ambient default exists to hold up. Both are ratios of quantities measured in this
         case, both arms share one coverage mask so the comparison cannot be of two pictures,
         and both run on the ``background=False`` arm for the reason ``EMPTY_LUMA`` gives. The
-        case then asserts the same two bounds FAIL for the trio the calibration replaced: the
-        gate has to be about the rig rather than about the fixture, and an ARP change that
-        dimmed the picture again is exactly what this is here to catch.
+        case then asserts the dim trio the calibration replaced sits clearly below the shipped
+        table at the top percentile and below the reference at the median: the gate has to be
+        about the rig rather than about the fixture, and an ARP change that dimmed the picture
+        again is exactly what this is here to catch.
         """
         over = {"ground.enable": False}
         _r, lit = self.arp_frame(background=False, **over)
@@ -1127,10 +1128,19 @@ class TestArpFrame(unittest.TestCase):
                                 "the shading is crushed rather than modelled"
                                 % (lit_p50, ref_p50))
         dim_p99, dim_p50 = levels(dim)
-        self.assertLess(dim_p99, ref_p99,
+        # The dim control used to be read as a crossing: ``dim_p99 < ref_p99``, the trio
+        # failing to reach the unlit body's flat 169.7. That bound was about the curve as much
+        # as about the rig, and this branch's ACES normalisation moved the curve: dividing the
+        # fit by its own value at x = 1 lifts every aces frame by 1/0.8038 in linear, which is
+        # 145 to 177 at this arm's top percentile while the reference held. Reading the control
+        # between the two ARP arms instead keeps the gate -- the dim table has to sit clearly
+        # below the shipped one -- and takes the display encode out of it. The median bound
+        # against the reference below is the arm that still says "crushed", and it holds with
+        # the reference unmoved: 147.3 against nine tenths of 169.7.
+        self.assertLess(dim_p99, 0.8 * lit_p99,
                         "the trio the calibration replaced reaches %.1f at the top of the "
-                        "body against the unlit reference's %.1f, so this case is no longer "
-                        "measuring what it was written to measure" % (dim_p99, ref_p99))
+                        "body against the shipped table's %.1f, so this case is no longer "
+                        "measuring what it was written to measure" % (dim_p99, lit_p99))
         self.assertLess(dim_p50, 0.9 * ref_p50,
                         "the trio the calibration replaced sits at %.1f against the unlit "
                         "median %.1f, so a passing comparison above says nothing about a dim "

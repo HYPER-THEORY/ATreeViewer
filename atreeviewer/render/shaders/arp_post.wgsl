@@ -117,6 +117,63 @@ fn arp_post_load_clamped(tex: texture_2d<f32>, c: vec2i, hi: vec2i) -> vec4<f32>
     return textureLoad(tex, clamp(c, vec2i(0, 0), hi), 0);
 }
 
+// World position of the scene point the DISPLAY slot coord is meant to show, as
+// opposed to the point the jittered raster actually put there.
+//
+// arp_world_from_depth builds its NDC from coord + 0.5 and runs it through the
+// jittered inverse, which is right for every other pass in ARP: their texel holds
+// the ray that made it. cs_taa wants the other one. The history is indexed by
+// display slots, and a slot is supposed to accumulate one stretch of the picture
+// across frames, so the ray has to start from the unjittered centre.
+//
+// The shear in view_proj is a pure NDC translation, so the jittered matrix sends
+// the scene at base texel p to p + jitter.x: a texel r shows base r - jitter, and
+// the jittered inverse fed r returns the base at r - jitter. Getting back the
+// unjittered centre c + 0.5 therefore means asking for r = c + 0.5 + jitter, which
+// is the sign below. It reads as "add the shear you are about to remove" because
+// the inverse is doing the removing. Feeding the plain c + 0.5 instead -- what the
+// pass did -- returns the point the shear moved on purpose, and the reprojected
+// slot comes back a jitter behind, where +-0.5 texel is a whole texel once the
+// fetch truncates.
+fn arp_post_base_world(cam: ArpCamera, coord: vec2i, depth: f32) -> vec3<f32> {
+    let size = vec2<f32>(cam.screen.x, cam.screen.y);
+    let centre = vec2<f32>(f32(coord.x) + 0.5, f32(coord.y) + 0.5) + cam.jitter.xy;
+    let ndc = vec4<f32>(
+        2.0 * centre.x / size.x - 1.0,
+        1.0 - 2.0 * centre.y / size.y,
+        depth,
+        1.0
+    );
+    let back = cam.inv_view_proj * ndc;
+    return back.xyz / back.w;
+}
+
+// History colour at a texel CENTRE, resampled by hand.
+//
+// Four textureLoads and an arithmetic blend, deliberately not a sampled filter:
+// the result is bit-stable for one pair of coordinates whatever the device makes
+// of a linear sampler, which is what the determinism tier in
+// tests/test_advrender_determinism.py asks for. The -0.5 is the whole point of
+// taking a centre rather than an index: a reprojection that lands on the slot it
+// started from hands back centre = coord + 0.5, whose weights are exactly zero,
+// so a still camera gets the plain point sample it always got and only real
+// motion costs a tap.
+fn arp_post_history_at(tex: texture_2d<f32>, centre: vec2<f32>,
+                       size: vec2<f32>) -> vec4<f32> {
+    let hi = vec2<f32>(size.x - 1.0, size.y - 1.0);
+    let p = clamp(centre - vec2<f32>(0.5, 0.5), vec2<f32>(0.0, 0.0), hi);
+    let lo = vec2i(i32(floor(p.x)), i32(floor(p.y)));
+    let up = min(lo + vec2i(1, 1), vec2i(i32(hi.x), i32(hi.y)));
+    let f = p - vec2<f32>(f32(lo.x), f32(lo.y));
+    let a = textureLoad(tex, lo, 0);
+    let b = textureLoad(tex, vec2i(up.x, lo.y), 0);
+    let c = textureLoad(tex, vec2i(lo.x, up.y), 0);
+    let d = textureLoad(tex, up, 0);
+    let ab = mix(a, b, f.x);
+    let cd = mix(c, d, f.x);
+    return mix(ab, cd, f.y);
+}
+
 // ---------------------------------------------------------------------------
 // The shipped background ramp, for the entry point that has to carry it
 //
@@ -300,42 +357,55 @@ fn cs_composite_sky(@builtin(global_invocation_id) gid: vec3<u32>) {
 // ---------------------------------------------------------------------------
 // cs_taa -- temporal accumulation without a motion vector buffer
 //
-// The current resolved texel unprojects through the JITTERED inverse (that is
-// where its own ray went), and reprojects through prev_view_proj, which SPEC
-// section 3 pins as the PREVIOUS frame's UNJITTERED matrix: the history slots
-// are written at current-pixel coordinates, so they are addressed in the
-// unjittered grid and the projection lands on the same texel while the camera
-// stands still. Sub-pixel differences between frames are exactly the noise the
-// blend is here to average. There is no motion vector buffer in ARP, and none
-// is needed: geometry cannot move between frames except with the camera, and
-// the camera handler decides when a jump invalidates the history.
+// The history is indexed by DISPLAY slots, so it accumulates the picture the way
+// a slot sees it rather than the way a moving sample sees it. Texel c of frame t
+// carries the scene at base position c - jitter_t, and history slot q written by
+// frame t-1 carries the accumulation for base position q. The two describe the
+// same stretch of the image only when the read lands on q = c moved by real camera
+// motion and by nothing else -- the jitter is not motion, it is the sample offset
+// this pass exists to average away. Two consequences, and the pass was wrong on
+// both of them until this rewrite.
 //
-// The lane is filled for THIS pass by advrender/post.py's _taa_camera_bytes, from
-// the matrix the stage recorded when it wrote the read slot, so the temporal pass
-// no longer depends on a caller having kept the record straight. Two things follow
-// for whoever reads the block next:
+//   * The ray starts at the unjittered centre (arp_post_base_world), not at
+//     coord + 0.5. Feeding the jittered centre asks for the point the shear moved
+//     on purpose; the reprojected slot comes back a jitter behind, an integer
+//     +-1 texel error whose sign changes every frame. Measured on the 160x160
+//     stripe rig in cache/dev5/p5_tune.py, whose CPU twin reproduces this pass to
+//     0.0007 mean abs against the GPU history: shipped index 0.0641 error against
+//     the area-filtered truth and 0.0581 of that history moving per frame at
+//     frame 48, fixed index 0.0013 and 0.0012. Raw aliasing on the same subject is
+//     0.0243, so the shipped pass was not merely weak, it was worse than not
+//     running.
+//   * prev_view_proj stays the PREVIOUS frame's UNJITTERED matrix, which is what
+//     advrender/post.py records in _prev_base and what SPEC section 3 pins. With
+//     the ray un-jittered that product is the exact one, and for a still camera it
+//     returns c. The argument that used to be made here -- that a sheared previous
+//     matrix puts the sample outside the neighbourhood box, so the unjittered one
+//     is what "holds" -- was a description of the first bullet, not a reason.
 //
-//   * arp_abi.wgsl documents prev_view_proj as "the previous frame's view_proj,
-//     jitter included". For this pass that is the other reading, and it is the
-//     unjittered one measured here that holds: with the previous frame's shear in
-//     the lane the reprojected texel sits up to taa.jitter texels from the 3x3
-//     neighbourhood box that gates it, and the box pulls the sample back toward the
-//     current image. Unjittered, the reach is one texel and the box keeps it.
-//   * A lane that is not a previous projection at all is invisible from outside.
-//     The reprojection either lands inside the window or it does not, and both the
-//     reject branch and a successful blend of a history that equals the current
-//     image end at "the frame is the current image". Detected by arithmetic, not by
-//     looking: with the lane holding view * proj instead of proj * view, the frames
-//     at taa.history 0.0 and taa.history 0.98 moved 0.2% of their texels against
-//     each other on the tier D cherry, which is two blend weights that cannot agree
-//     unless neither blended with anything but the current image.
+// There is no motion vector buffer in ARP and none is needed: geometry cannot
+// move between frames except with the camera, and the camera handler decides when
+// a jump invalidates the history.
+//
+// The fetch is arp_post_history_at, so a slow orbit does not snap the whole
+// accumulation a texel at a time; on a still camera its weights are zero.
 //
 // Blend: w = min(taa.history, 1 - 1/frames), so frame 1 keeps only the current
 // image (the frames <= 1 branch never reads history, which is what makes the
-// first frame after a clear byte-equal to a cold-start first frame). The
-// history sample is pushed into the 3x3 neighbourhood box of the CURRENT image
-// -- scaled by taa.clamp around the box centre, so taa.clamp 1.0 is the plain
-// box -- which kills the ghost a moved edge would otherwise leave.
+// first frame after a clear byte-equal to a cold-start first frame).
+//
+// Guard: the history sample is cut by the 3x3 neighbourhood box of the CURRENT
+// image, and taa.clamp is the SLACK added to that box in units of its own half
+// width -- 0.0 is the bare box, larger trusts the history further past an edge.
+// It used to be the factor the box was shrunk BY, and that ordering is the reason
+// the picture read as flat. A converged history is the AREA filtered colour, and
+// for a hard edge that colour sits inside the plain box but outside any box taken
+// toward its centre, so a clamp below 1.0 does not reject ghosts: it overwrites
+// the accumulation with the local mean of the current frame, hardest in exactly
+// the flat and steep regions the pass was added for. Measured on the rig above,
+// the shrinking box at the shipped 0.35 leaves 0.0557 against the area truth and
+// the bare box at 1.0 leaves 0.0013. tests/test_advrender_taa_history.py keeps the
+// guard's ladder monotone in the slack direction.
 //
 // The min() is an exponential average with a deliberate ceiling, so the weight
 // stops growing at 1 - 1/frames == taa.history and the fresh sample keeps
@@ -361,14 +431,15 @@ fn cs_taa(@builtin(global_invocation_id) gid: vec3<u32>) {
     var hist = cur;
     let window = textureLoad(arp_post_depth, coord, 0);
     if (!arp_post_is_sky(window)) {
-        let world = arp_world_from_depth(cam, coord, window);
+        let world = arp_post_base_world(cam, coord, window);
         let prev = cam.prev_view_proj * vec4<f32>(world, 1.0);
         if (abs(prev.w) > 1.0e-5) {
             let u = prev.x / prev.w * 0.5 + 0.5;
             let v = 0.5 - prev.y / prev.w * 0.5;
             if (u >= 0.0 && u < 1.0 && v >= 0.0 && v < 1.0) {
-                let pc = vec2i(i32(u * cam.screen.x), i32(v * cam.screen.y));
-                let back = textureLoad(arp_post_history_tex, pc, 0);
+                let screen = vec2<f32>(cam.screen.x, cam.screen.y);
+                let back = arp_post_history_at(arp_post_history_tex,
+                    vec2<f32>(u * screen.x, v * screen.y), screen);
                 // 3x3 neighbourhood box of the current image (9 loads).
                 var bmin = cur.rgb;
                 var bmax = cur.rgb;
@@ -381,17 +452,21 @@ fn cs_taa(@builtin(global_invocation_id) gid: vec3<u32>) {
                         bmax = max(bmax, nrgb);
                     }
                 }
-                // taa.clamp grows or shrinks the box around its centre before
-                // the history sample is cut into it. The 0.05 is a guard on the
-                // width of that box, not a floor the parameter is allowed to
-                // disagree with: half would otherwise be the bare 1.0e-4 the line
-                // ends with, which is a box no history sample survives rather than
-                // an error. params.py publishes 0.05 as taa.clamp's minimum, so no
-                // value the CLI accepts reaches this max() at all, and the row's
-                // bottom stop is the tightest box this pass can be asked for.
+                // The box, plus taa.clamp of slack around it, plus a floor. The
+                // floor is what keeps a flat neighbourhood from being a box of zero
+                // width that not even a float16 round trip survives, and it is the
+                // only guard against a degenerate box now: half used to be the bare
+                // 1.0e-4 whenever the multiplier was small, which is a box no
+                // history sample escapes rather than an epsilon. The abs(mid) term
+                // is 1/100 of the local colour, so a bright surface gets the same
+                // tolerance a dark one does in relative steps and neither gets a
+                // licence to ghost. params.py publishes 0.05 as taa.clamp's minimum
+                // and the max() keeps that promise here; tests/
+                // test_advrender_params.py ties the two numbers together.
                 let mid = (bmin + bmax) * 0.5;
-                let half = (bmax - bmin) * 0.5 * max(par.taa_clamp, 0.05)
-                    + vec3<f32>(1.0e-4);
+                let extent = (bmax - bmin) * 0.5;
+                let half = extent + extent * max(par.taa_clamp, 0.05)
+                    + abs(mid) * 0.01 + vec3<f32>(1.0e-4);
                 hist = vec4<f32>(clamp(back.rgb, mid - half, mid + half), back.a);
             }
         }
@@ -422,10 +497,11 @@ fn vs_post(@builtin(vertex_index) vi: u32) -> ArpPostVsOut {
 //
 // Corner strength per axis, hand-built from five textureLoads (no gather): a
 // texel whose value sits sharply off the line drawn by its neighbours, measured
-// by the second derivative, is a corner ALONG that axis. Normalised by the
-// local luma range so the fixed smaa.threshold reads the same on a dark and on
-// a bright image; the dominant axis is flagged in .b/.a so the weight pass
-// never blurs along both axes at once.
+// by the second derivative, is a corner ALONG that axis. Normalised by the local
+// luma LEVEL -- not by the local range, which is what a contrast gate would be and
+// is what fs_smaa_weights below goes on to measure -- so the fixed
+// smaa.threshold reads the same on a dark and on a bright image; the dominant
+// axis is flagged in .b/.a so the weight pass never blurs along both at once.
 //
 // Output: r = corner strength along x, g = along y, b = 1 when x dominates,
 // a = 1 when y dominates. Written into the rgba8unorm smaa_edge attachment.
@@ -513,11 +589,13 @@ fn fs_smaa_weights(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32>
 // target: ARP never adds an offscreen final copy and never touches an MSAA
 // attachment.
 //
-// Operators, all monotone; reinhard and filmic map exactly tone.white to
-// display 1.0, the fitted ACES curve reaches 1 a little earlier (clamped):
+// Operators, all monotone, and all three map exactly tone.white to display 1.0 --
+// that agreement is the point of the normalisation below and of the arp_post_aces
+// divisor, because a white point only three of the four reachable settings honour
+// is not a white point:
 //   reinhard 0: extended curve x(1 + x/W^2)/(1 + x). Strictly below 1 for
 //              every x < W, so nothing under the white point can clip to 255.
-//   aces     1: the Narkowicz fit on x/W, clamped to [0,1].
+//   aces     1: the Narkowicz fit on x/W, divided by the fit's own value at 1.
 //   filmic   2: Hable shoulder normalised so white lands on 1.
 // ---------------------------------------------------------------------------
 fn arp_post_reinhard(x: f32, white: f32) -> f32 {
@@ -525,10 +603,21 @@ fn arp_post_reinhard(x: f32, white: f32) -> f32 {
     return clamp(x * (1.0 + x / w2) / (1.0 + max(x, 0.0)), 0.0, 1.0);
 }
 
-fn arp_post_aces(x: f32) -> f32 {
+fn arp_post_aces_raw(x: f32) -> f32 {
     let num = x * (2.51 * x + 0.03);
     let den = x * (2.43 * x + 0.59) + 0.14;
-    return clamp(num / max(den, 1.0e-4), 0.0, 1.0);
+    return num / max(den, 1.0e-4);
+}
+
+// The Narkowicz fit of the ACES output transform, divided by its own value at the
+// white point x = 1. The raw fit answers 0.80380 at x = 1 and does not reach 1.0
+// before x = 7.24, so un-normalised it capped every aces frame at display byte 205
+// whatever the image held and turned tone.white into a brightness dial instead of
+// the white point the other two operators implement. Dividing by the fit at 1
+// costs one constant and makes "tone.white is the radiance that shows as display
+// white" true for all three. tests/test_advrender_post.py pins the agreement.
+fn arp_post_aces(x: f32) -> f32 {
+    return clamp(arp_post_aces_raw(x) / arp_post_aces_raw(1.0), 0.0, 1.0);
 }
 
 fn arp_post_filmic_raw(x: f32) -> f32 {

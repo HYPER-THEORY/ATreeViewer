@@ -39,6 +39,16 @@ State the stage owns (all resettable, all disposable):
   the reprojection was failing at 99.8% of the frame and no history sample was
   being read at all.
 
+  Unjittered is the right product, and it is only half of the anchoring. The
+  history is indexed by DISPLAY slots, so ``cs_taa`` has to ask for the world point
+  behind the unjittered centre of the slot, which means adding ``ArpCamera.jitter``
+  back to the texel before the inverse (``arp_post_base_world``). Ray from
+  ``coord + 0.5``, unjittered matrix: the two errors are the same size and the
+  second one is what made the accumulated image walk a texel every frame at
+  ``taa.jitter`` 1.0, because the shear moves a sample +-0.5 texel and a truncating
+  fetch rounds that to +-1 texel. Both halves are needed; either one alone still
+  reads the wrong slot.
+
 History clearing (SPEC section 5.2), each of which makes the next frame exactly
 the current image:
 
@@ -115,8 +125,11 @@ def unjittered_view_proj(cam):
     ``abi.pack_camera`` stores ``view`` and ``proj`` unjittered and folds the
     frame's sub-texel offset into ``view_proj`` alone, so the product of the two
     stored matrices is the frame's unjittered projection -- the matrix that lands
-    a world point on the texel it would hold with no jitter, which is the grid the
-    history image is addressed in (``cs_taa``'s header in ``arp_post.wgsl``).
+    a world point on the texel it would hold with no jitter, which is the display
+    grid the history image is addressed in (``cs_taa``'s header in
+    ``arp_post.wgsl``). The other half of that anchoring is on the reading side:
+    the ray has to start from the unjittered centre too, or the shear this matrix
+    deliberately excludes comes back as a +-1 texel error.
 
     Host-side and exported for the same reason ``occlusion_value`` is: it is the
     CPU form of a rule the shader applies, and a test that wants to know which
