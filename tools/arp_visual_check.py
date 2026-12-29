@@ -65,9 +65,15 @@ computable from the pixels alone:
 ``lever``         Mean absolute colour difference of a state against the same state with its overrides
                   removed. A switch that moves no pixel at all is the failure
                   ``tools/gpu_frame_time_baseline.json`` recorded 120 times over, and this is the
-                  column that sees it in the picture rather than in the encoder labels: measured 17.29
-                  LSB for ``ground.enable``, 4.88 for a rotated ``light.dir``, 2.11 for
-                  ``taa.enable=false`` and 1.74 for ``gtao.enable=false``.
+                  column that sees it in the picture rather than in the encoder labels. The four
+                  numbers below are FRAME-FILLED -- the default grid, subject fitted to the frame --
+                  and a lever does not survive a change of framing, because a switch that darkens a
+                  surface has to move texels to register: measured 17.29 LSB for ``ground.enable``,
+                  4.88 for a rotated ``light.dir``, 2.11 for ``taa.enable=false`` and 1.74 for
+                  ``gtao.enable=false``. Quote those only beside the word frame-filled. The AO term
+                  in particular is several times weaker in the acceptance framing (``--no-fit``, the
+                  default 146 leaves at 0.12 coverage), so a lever measured there is a different
+                  number and has to be measured, not carried over from this sentence.
 ``temporal``      Mean absolute difference of consecutive frames of a STATIC state, one row per pair,
                   plus ``settled`` -- the first pair index from which three consecutive pairs all sit
                   under :data:`TEMPORAL_EPSILON`. This is where the build's second real defect lives:

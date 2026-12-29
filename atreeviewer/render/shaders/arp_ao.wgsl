@@ -1,4 +1,4 @@
-// arp_ao.wgsl -- ambient occlusion and contact shadow entries for ARP (owner dev5).
+// arp_ao.wgsl -- ambient occlusion and contact shadow entries for ARP (owner dev2).
 //
 // Entry points (all compute, and all single-sample: ARP never touches an MSAA
 // attachment, and the one msaa_sample_count probe in render/device.py stays the only
@@ -12,6 +12,13 @@
 //                   dfao_field (rgba8unorm 3D)
 //   cs_dfao_sample  sphere-trace the DFAO volume with the box the receiver's own
 //                   draw contributed excluded by identity, writes ao_dfao.r
+//
+// Resolution: every entry runs at frame resolution -- one texel in, one lane value
+// out. The crevice either march is paid for is two to eight texels wide, so a lane
+// that answers a block once and lifts the answer back loses the contact band it
+// exists to draw, which is measured rather than assumed (see the header of
+// cs_gtao). What the composite sees is one full-resolution texture per lane holding
+// one scalar in .r.
 //
 // Include chain (SPEC section 14): arp_abi.wgsl, arp_lib_hiz.wgsl, common.wgsl,
 // then this file, concatenated in that order by render/advrender/loader.py:
@@ -190,19 +197,17 @@ fn arp_ao_march_window(cam: ArpCamera, uv: vec2<f32>) -> f32 {
 }
 
 // The mip whose footprint is at least `texels` wide, clamped to the built chain.
+// The answer is ceil(log2(texels)) and nothing else, so it is read off the leading
+// zero count of the rounded-up span rather than walked: this sits inside both
+// marches, where the walk cost sixteen compares per body to reach a footprint that
+// a slice asks for again and again.
 fn arp_ao_level_for(texels: f32, hz: ArpHiZ) -> u32 {
     if (texels <= 1.0) {
         return 0u;
     }
-    var level: u32 = 0u;
-    var span = 1.0;
-    for (var i: u32 = 0u; i < 16u; i = i + 1u) {
-        if (span >= texels) { break; }
-        if (level + 1u >= u32(hz.size.z)) { break; }
-        span = span * 2.0;
-        level = level + 1u;
-    }
-    return level;
+    let span = max(ceil(texels), 2.0);
+    let levels = max(u32(hz.size.z), 1u);
+    return min(32u - countLeadingZeros(u32(span) - 1u), levels - 1u);
 }
 
 // World units per screen texel at a given eye depth.
@@ -215,6 +220,13 @@ fn arp_ao_texel_world(cam: ArpCamera, eye: f32) -> vec2<f32> {
         e / max(p11, 1.0e-4) / cam.screen.y
     );
 }
+
+// How far out along the tangent plane the first slice step lands, as a fraction
+// of gtao_radius. The relief inside it is the query surface's own: this canopy is
+// a swarm of alpha-clipped petal cards whose depth wobbles by several texels from
+// one pixel to the next, and a horizon booked there is speckle over every petal
+// instead of shadow in a crevice.
+const ARP_GTAO_MARCH_START: f32 = 0.25;
 
 // ---------------------------------------------------------------------------
 // cs_gtao -- GTAO
@@ -232,21 +244,28 @@ fn arp_ao_texel_world(cam: ArpCamera, eye: f32) -> vec2<f32> {
 // The slice mean is the hemisphere estimate; gtao_power is the final exponent,
 // so the value is monotone in both knobs: a bigger radius only ever admits more
 // (and nearer-weighted) occluders, and the exponent acts on a [0,1] base. The
-// march breaks a slice early once it reads fully occluded (stop on hit); an
-// empty footprint costs one compare because the pyramid answers with the far
-// plane (skip empty regions).
+// slice starts at ARP_GTAO_MARCH_START of the radius rather than at the query
+// texel: a depth-only estimator cannot tell an occluder from the surface it
+// stands on until it has left that surface's own relief behind, and booking the
+// first steps made every petal of this alpha-card canopy occlude itself. The
+// march terminates a slice once it is saturated -- scale_cap bounds every
+// remaining tap and the slice keeps a max, so a slice at the cap cannot move.
+// It used to stop on the next step's decay instead; that bound is not a bound
+// (see the note at the break). An empty footprint costs one compare because the
+// pyramid answers with the far plane (skip empty regions).
 // ---------------------------------------------------------------------------
 @compute @workgroup_size(8, 8, 1)
 fn cs_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cam = arp_ao_cam;
     let par = arp_ao_par;
-    let size = vec2u(u32(cam.screen.x), u32(cam.screen.y));
-    if (gid.x >= size.x || gid.y >= size.y) {
+    let out_size = vec2u(textureDimensions(arp_ao_out));
+    if (gid.x >= out_size.x || gid.y >= out_size.y) {
         return;
     }
     let coord = vec2i(i32(gid.x), i32(gid.y));
     let vis = textureLoad(arp_ao_vis, coord, 0);
     if (!arp_is_hit(vis)) {
+        // Sky: nothing to shade and nothing to march over.
         textureStore(arp_ao_out, coord, vec4<f32>(1.0, 1.0, 1.0, 1.0));
         return;
     }
@@ -260,40 +279,50 @@ fn cs_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
     let rot = arp_r1(u32(cam.jitter.z), arp_hash2(f32(coord.x), f32(coord.y)));
     let samples = min(max(par.gtao_samples, 1u), ARP_MAX_SAMPLES);
     let march_steps = 8u;
+    // Every march is a projection of a point on the tangent plane, and the two
+    // sides of a slice are the same point on the other side of it: the projected
+    // clip position is linear in the march offset, so one multiply per slice gives
+    // both sides as C0 +/- step * C1 instead of sixteen. The texel width at the
+    // query depth, the pyramid's depth and the units of the self-occlusion margin
+    // are per-texel constants too, so they leave the inner loop with it.
+    let c0 = cam.proj * vec4<f32>(s.view, 1.0);
+    let texel_x = max(arp_ao_texel_world(cam, s.eye).x, 1.0e-6);
+    // The most any single tap can ever be worth: horizon is at most 1, the scale
+    // clamp caps the product at min(gtao_scale, 1), and decay is at most 1. A slice
+    // that has already reached it cannot be raised by any later tap.
+    let scale_cap = min(max(par.gtao_scale, 0.0), 1.0);
+    let march_start = radius * ARP_GTAO_MARCH_START;
     var occ_sum = 0.0;
     var used = 0.0;
     for (var k: u32 = 0u; k < ARP_MAX_SAMPLES; k = k + 1u) {
         if (k >= samples) { break; }
         let ang = (rot + arp_r1(k, 0.37)) * 6.28318530718;
         let dir = arp_unit_angle(ang);
+        var dz = 0.0;
+        if (abs(s.normal_v.z) > 0.05) {
+            dz = -(s.normal_v.x * dir.x + s.normal_v.y * dir.y) / s.normal_v.z;
+        }
+        let v3 = vec3<f32>(dir.x, dir.y, dz);
+        let c1 = cam.proj * vec4<f32>(v3, 0.0);
         var dir_occ = 0.0;
         for (var m: u32 = 0u; m < ARP_MAX_STEPS; m = m + 1u) {
             if (m >= march_steps) { break; }
-            let frac = (f32(m) + 0.5) / f32(march_steps);
-            let step_world = frac * radius;
+            let step_world = march_start + (f32(m) + 0.5) / f32(march_steps)
+                * (radius - march_start);
+            let level = arp_ao_level_for(max(step_world / texel_x, 1.0),
+                arp_ao_hz);
             for (var side: u32 = 0u; side < 2u; side = side + 1u) {
                 let sign = select(-1.0, 1.0, side == 0u);
-                let d3 = vec2<f32>(dir.x * sign, dir.y * sign);
-                // The march point rides the surface's tangent plane, so a
-                // tilted neighbour reads at its own height.
-                var dz = 0.0;
-                if (abs(s.normal_v.z) > 0.05) {
-                    dz = -(s.normal_v.x * d3.x + s.normal_v.y * d3.y) / s.normal_v.z;
-                }
-                let march = s.view + vec3<f32>(d3.x * step_world, d3.y * step_world,
-                    dz * step_world);
-                let march_eye = -march.z;
+                let sw = sign * step_world;
+                let march_eye = s.eye - sw * dz;
                 if (march_eye <= cam.depth_range.x) { continue; }
-                let clip = cam.proj * vec4<f32>(march, 1.0);
+                let clip = c0 + sw * c1;
                 if (abs(clip.w) < 1.0e-5) { continue; }
                 let uv = vec2<f32>(
                     clip.x / clip.w * 0.5 + 0.5,
                     0.5 - clip.y / clip.w * 0.5
                 );
                 if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) { continue; }
-                let step_texels = max(step_world / max(arp_ao_texel_world(cam, s.eye).x,
-                    1.0e-6), 1.0);
-                let level = arp_ao_level_for(step_texels, arp_ao_hz);
                 // The pyramid answers with the NEAREST depth of the footprint the
                 // march covers, which is a skip test only: on a slanted surface
                 // the nearest texel of that footprint is the near edge of the very
@@ -303,9 +332,9 @@ fn cs_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let block_eye = arp_hiz_min_depth(arp_ao_hiz, arp_ao_hz, uv, level);
                 // Empty footprint, or nothing in it nearer than the plane: skip.
                 if (block_eye >= march_eye) { continue; }
-                let win = arp_ao_march_window(cam, uv);
-                if (win >= 1.0 - 1.0e-6) { continue; }   // sky: no occluder
                 let mc = arp_ao_march_coord(cam, uv);
+                let win = textureLoad(arp_ao_depth, mc, 0);
+                if (win >= 1.0 - 1.0e-6) { continue; }   // sky: no occluder
                 let sample_view = (cam.view
                     * vec4<f32>(arp_world_from_depth(cam, mc, win), 1.0)).xyz;
                 // The offset to the surface found at the march texel, split in the
@@ -324,9 +353,18 @@ fn cs_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let decay = clamp(1.0 - lateral / radius, 0.0, 1.0);
                 let w = clamp(horizon * max(par.gtao_scale, 0.0), 0.0, 1.0) * decay;
                 if (w > dir_occ) { dir_occ = w; }
-                if (dir_occ >= 1.0) { break; }
             }
-            if (dir_occ >= 1.0) { break; }
+            // Saturated, not merely hit: no later step can top scale_cap. The bound
+            // this break used to test -- the next step's decay, 1 - step / radius --
+            // is not a bound. lateral is the in-plane distance to the surface found
+            // at the march texel, and a wall leaning over the query point is found
+            // late along the march while standing close along the plane, so a later
+            // step books a decay larger than an earlier step's ceiling promised. The
+            // march distance bounds the screen offset, not the lateral offset, and
+            // the term is measured in the latter.
+            if (dir_occ >= scale_cap) {
+                break;
+            }
         }
         occ_sum = occ_sum + min(dir_occ, 1.0);
         used = used + 1.0;
@@ -440,9 +478,11 @@ fn cs_contact(@builtin(global_invocation_id) gid: vec3<u32>) {
 //   then two vec4 per draw: (min xyz, 0), (max xyz, 0).
 // The scratch uniform carries the box count in .x, the volume edge in .y and the
 // length of the ownership table in .z.
-// Writes: dfao_field, an rgba8unorm 3D volume over the scene AABB inflated by
-// dfao.range: 1.0 deep inside, 0.0 at dfao.range away (analytic box SDF, union
-// by minimum over the draws). The Python side rebuilds only when the asset /
+// Writes: dfao_field, an rgba8unorm 3D volume over the scene AABB itself -- the
+// range scales what a cell MEANS (1.0 deep inside, 0.0 at dfao.range away) and never
+// how wide a cell is, because a knob that lengthens the reach must not coarsen the
+// grid the reach is measured on (see arp_ao_field_lo). Analytic box SDF, union by
+// minimum over the draws. The Python side rebuilds only when the asset /
 // representation signature, dfao.resolution or dfao.range move (SPEC section
 // 5.3) and counts every rebuild in stats().
 //
@@ -465,6 +505,19 @@ fn cs_contact(@builtin(global_invocation_id) gid: vec3<u32>) {
 // the walk below reads.
 @group(3) @binding(6) var<storage, read> arp_ao_owners: array<u32>;
 @group(0) @binding(5) var<uniform> arp_ao_scratch: vec4<u32>;
+
+// The ownership grid: where the cells start, how big one is, and the box indices
+// each cell can be occluded by. advrender/ao.py writes it beside the box table, from
+// the same inflation the volume uses, and retires it with the table.
+struct ArpAoCells {
+    lo: vec3<f32>,      // near corner of the grid
+    size: vec3<f32>,    // one cell's edge
+    grid: u32,          // cells per axis
+    total: u32,         // listing length
+    pad: vec2<f32>,
+};
+@group(3) @binding(8) var<uniform> arp_ao_cells_ctl: ArpAoCells;
+@group(3) @binding(9) var<storage, read> arp_ao_cells: array<u32>;
 @group(4) @binding(1) var arp_ao_field: texture_storage_3d<rgba8unorm, write>;
 
 // Box ceiling, shared by spelling with MAX_BOXES in render/advrender/ao.py
@@ -546,27 +599,80 @@ fn arp_ao_own_box(draw_id: u32) -> u32 {
 // the union, and the box that wins the minimum is not the box that wins the walk -- the
 // receiver's own volume is usually the deeper of the two -- so a density read off the
 // volume would apply the receiver's own to somebody else's occluder.
+//
+// It scans the cells' listing rather than the whole table. A box is listed for a cell
+// when its AABB inflated by the range touches that cell, so every box that can be
+// within the range of a probe in the cell is in the list, and a box that is not in the
+// list cannot decide a hit: a hit is booked at ``stop_at``, a tenth of the range, and
+// the march ends at the range. The listing keeps table order, so the walk visits the
+// same boxes in the same sequence as the scan it replaces and stops at the same one.
+fn arp_ao_cell_listing(p: vec3<f32>) -> vec2<u32> {
+    // A grid edge below one is read as one cell, which is the whole table in table
+    // order -- the walk as it ran before the grid existed, and the answer the Python
+    // side falls back to when it cannot build one.
+    let grid = max(arp_ao_cells_ctl.grid, 1u);
+    let last = vec3i(i32(grid)) - vec3i(1, 1, 1);
+    let c = clamp(vec3i(floor((p - arp_ao_cells_ctl.lo)
+        / max(arp_ao_cells_ctl.size, vec3<f32>(1.0e-6)))), vec3i(0, 0, 0), last);
+    let cell = u32(c.x) + grid * (u32(c.y) + grid * u32(c.z));
+    let header = grid * grid * grid;
+    return vec2<u32>(arp_ao_cells[cell] + header + 1u,
+        arp_ao_cells[cell + 1u] + header + 1u);
+}
+
 fn arp_ao_open_distance(p: vec3<f32>, own_box: u32, stop_at: f32,
                         out_fill: ptr<function, f32>) -> f32 {
     var best = 1.0e6;
     var best_fill = 1.0;
     let count = min(arp_ao_scratch.x, ARP_AO_MAX_BOXES);
+    let span = arp_ao_cell_listing(p);
     for (var i: u32 = 0u; i < ARP_AO_MAX_BOXES; i = i + 1u) {
-        if (i >= count) { break; }
-        if (i == own_box) {
+        if (span.x + i >= span.y) { break; }
+        let index = arp_ao_cells[span.x + i];
+        if (index >= count) { continue; }
+        if (index == own_box) {
             continue;   // the volume the receiver's own draw contributed
         }
-        let b_lo = arp_ao_boxes[2u + i * 2u].xyz;
-        let b_hi = arp_ao_boxes[3u + i * 2u].xyz;
+        let b_lo = arp_ao_boxes[2u + index * 2u].xyz;
+        let b_hi = arp_ao_boxes[3u + index * 2u].xyz;
         let d = arp_ao_box_distance(p, b_lo, b_hi);
         if (d < best) {
             best = d;
-            best_fill = arp_ao_box_fill(i);
+            best_fill = arp_ao_box_fill(index);
         }
         if (best < stop_at) { break; }
     }
     *out_fill = best_fill;
     return best;
+}
+
+// The volume's extent: the scene's own axis-aligned box, and nothing else.
+//
+// This used to be the scene box inflated by dfao.range, which made the voxel a
+// function of the reach the caller was asking to LENGTHEN: at the shipped
+// dfao.resolution 64 a tier D frame went 209.6326, 209.4763, 209.4898, 209.3698,
+// 209.1514 over the range domain 0, 0.12, 0.25, 0.5, 1.0 -- brighter at 0.25 than at
+// 0.12, because a cell five times wider cannot see the brick that the narrow query
+// proved, and the trilinear read between two samples OVERSTATES the clearance, so the
+// sphere trace walks straight past a thin occluder it can never jump when the grid is
+// fine. Inflating the box also spent cells on air the march cannot reach from a surface
+// inside it, so the coupled extent was worse in both directions.
+//
+// Coverage is what the inflation was for, and it is still complete: every box lies
+// inside this volume by construction (the scene box is their union's bounds). A probe
+// outside it is not read from the field at all -- arp_ao_field_outside floors its
+// clearance at the distance to the volume face, which holds for any occluder inside
+// the box, so the march crawls out of the shell it is in, takes the ownership walk the
+// thin clearance asks for, and the walk is exact. A probe inside the box reads a cell
+// whose centre is within half a diagonal of it. Either way the field can cost the march
+// a tap but cannot book a hit that is not there or hide one that is, and that is the
+// property this lane has to keep while its knobs move.
+fn arp_ao_field_lo() -> vec3<f32> {
+    return arp_ao_boxes[0].xyz;
+}
+
+fn arp_ao_field_hi() -> vec3<f32> {
+    return arp_ao_boxes[1].xyz;
 }
 
 @compute @workgroup_size(4, 4, 4)
@@ -578,8 +684,8 @@ fn cs_dfao_build(@builtin(global_invocation_id) gid: vec3<u32>) {
     let par = arp_ao_par;
     let scene_r = max(arp_ao_cam.eye.w, 1.0e-4);
     let range_w = max(par.dfao_range * scene_r, 1.0e-4);
-    let lo = arp_ao_boxes[0].xyz - vec3<f32>(range_w);
-    let hi = arp_ao_boxes[1].xyz + vec3<f32>(range_w);
+    let lo = arp_ao_field_lo();
+    let hi = arp_ao_field_hi();
     let cell = (hi - lo) / vec3<f32>(f32(res));
     let p = lo + (vec3<f32>(f32(gid.x), f32(gid.y), f32(gid.z))
         + vec3<f32>(0.5, 0.5, 0.5)) * cell;
@@ -678,24 +784,33 @@ fn cs_dfao_build(@builtin(global_invocation_id) gid: vec3<u32>) {
 @group(4) @binding(2) var arp_ao_dfao_out: texture_storage_2d<rgba16float, write>;
 
 fn arp_ao_field_uv(par: ArpParams, world: vec3<f32>) -> vec3<f32> {
-    let scene_r = max(arp_ao_cam.eye.w, 1.0e-4);
-    let range_w = max(par.dfao_range * scene_r, 1.0e-4);
-    let lo = arp_ao_boxes[0].xyz - vec3<f32>(range_w);
-    let hi = arp_ao_boxes[1].xyz + vec3<f32>(range_w);
+    let lo = arp_ao_field_lo();
+    let hi = arp_ao_field_hi();
     return (world - lo) / max(hi - lo, vec3<f32>(1.0e-5));
 }
 
+// How far a probe sits OUTSIDE the field volume, in world units, 0.0 when it is
+// inside. The volume is the scene box and every box lies within it, so any path
+// from an outside probe to occluder geometry has to cross that box face first:
+// this length is a floor on the probe's real clearance that holds whatever the
+// sampler answers. It is what lets the field stop padding itself against range
+// while range keeps a monotone reach.
+fn arp_ao_field_outside(uvw: vec3<f32>) -> f32 {
+    let over = max(max(vec3<f32>(0.0), -uvw), uvw - vec3<f32>(1.0));
+    let span = arp_ao_field_hi() - arp_ao_field_lo();
+    return length(over * span);
+}
+
 // The edge of one voxel of the field, in world units. cs_dfao_build lays
-// arp_ao_scratch.y^3 cells over the scene AABB inflated by range_w, which is the
-// same lo/hi map arp_ao_field_uv reads, so the two cannot disagree about where a
-// cell is. The mean of the three cell edges is taken because the kernel is
-// isotropic and the volume is not: a flat wide scene has a coarse x and a fine
-// y, and what bounds localisation is the length the grid actually spends.
-fn arp_ao_voxel_edge(range_w: f32) -> f32 {
+// arp_ao_scratch.y^3 cells over the scene AABB, which is the same lo/hi map
+// arp_ao_field_uv reads, so the two cannot disagree about where a cell is. The mean
+// of the three cell edges is taken because the kernel is isotropic and the volume is
+// not: a flat wide scene has a coarse x and a fine y, and what bounds localisation is
+// the length the grid actually spends. range_w is deliberately NOT an argument: the
+// grid is the scene's, and a knob that widens the reach must not coarsen it.
+fn arp_ao_voxel_edge() -> f32 {
     let res = max(arp_ao_scratch.y, 1u);
-    let lo = arp_ao_boxes[0].xyz - vec3<f32>(range_w);
-    let hi = arp_ao_boxes[1].xyz + vec3<f32>(range_w);
-    let cell = (hi - lo) / vec3<f32>(f32(res));
+    let cell = (arp_ao_field_hi() - arp_ao_field_lo()) / vec3<f32>(f32(res));
     return max((cell.x + cell.y + cell.z) / 3.0, 1.0e-5);
 }
 
@@ -730,9 +845,10 @@ fn arp_ao_voxel_edge(range_w: f32) -> f32 {
 // two. The voxel stays in the denominator, so localisation still narrows the
 // kernel and a coarse cell still spreads its weight down the ray.
 //
-// The anchor tap now books 0.4832 / 0.6394 / 0.7853 at 32 / 64 / 128 voxels
-// (tier D bake: range_w 0.6470, lift 0.0970, voxel 0.1114 / 0.0557 / 0.0278),
-// rising toward the old 0.85 as the field sharpens. That ordering is the row's
+// The anchor tap now books 0.5539 / 0.7498 / 0.8225 at 32 / 64 / 128 voxels
+// (tier D bake: range_w 0.6470, lift 0.0970, voxel 0.0710 / 0.0355 / 0.0177 --
+// the scene box is res 23.4 at the lift, so every published arm sits fine side
+// of the dip), rising toward the old 0.85 as the field sharpens. That ordering is the row's
 // story rather than an accident: a coarse cell cannot prove a contact that
 // narrow, so it keeps its occlusion broad and soft, while a fine cell spends
 // its authority on the contact and takes it back from the far wall. Both
@@ -786,8 +902,8 @@ fn arp_ao_hemisphere_dir(n: vec3<f32>, t1: f32, t2: f32) -> vec3<f32> {
 fn cs_dfao_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cam = arp_ao_cam;
     let par = arp_ao_par;
-    let size = vec2u(u32(cam.screen.x), u32(cam.screen.y));
-    if (gid.x >= size.x || gid.y >= size.y) {
+    let out_size = vec2u(textureDimensions(arp_ao_dfao_out));
+    if (gid.x >= out_size.x || gid.y >= out_size.y) {
         return;
     }
     let coord = vec2i(i32(gid.x), i32(gid.y));
@@ -812,7 +928,7 @@ fn cs_dfao_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
     // the wider of the two, which is what lets dfao.resolution reach the contact.
     // Both are per-frame constants.
     let lift = step_floor * 1.5;
-    let voxel = arp_ao_voxel_edge(range_w);
+    let voxel = arp_ao_voxel_edge();
     var occ_sum = 0.0;
     var used = 0.0;
     for (var k: u32 = 0u; k < ARP_MAX_SAMPLES; k = k + 1u) {
@@ -831,12 +947,28 @@ fn cs_dfao_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (t >= range_w) { break; }
             let probe = s.world + dir * t;
             let uvw = arp_ao_field_uv(par, probe);
-            if (uvw.x < 0.0 || uvw.x > 1.0 || uvw.y < 0.0 || uvw.y > 1.0
-                || uvw.z < 0.0 || uvw.z > 1.0) {
-                break;
+            // No bounds rejection here on purpose: breaking would call every ray that
+            // left the scene box clean, which is exactly what a reach the box cannot
+            // contain must not do. What bounds those taps instead is the distance to
+            // the volume's own face -- and that bound is arithmetic, so it is worth
+            // asking BEFORE the field is read.
+            //
+            // Every box cs_dfao_build wrote lies inside the volume, so a probe outside
+            // it is at least arp_ao_field_outside away from every one of them. At or
+            // above the floor that settles the tap without a read: the trilinear sample
+            // of a clamped border cell can only understate the clearance out there (the
+            // min below exists precisely because it cannot be trusted there), and the
+            // ownership walk cannot contradict a bound that holds for its whole table.
+            // Below the floor the field is asked exactly as it was.
+            let outside = arp_ao_field_outside(uvw);
+            var clearance = outside;
+            if (outside < step_floor) {
+                let shade = textureSampleLevel(arp_ao_field_tex, arp_ao_samp, uvw, 0.0).r;
+                clearance = (1.0 - shade) * range_w;
+                if (outside > 0.0) {
+                    clearance = min(clearance, outside);
+                }
             }
-            let shade = textureSampleLevel(arp_ao_field_tex, arp_ao_samp, uvw, 0.0).r;
-            var clearance = (1.0 - shade) * range_w;
             if (span_at >= 0.0) {
                 // A box distance is 1-Lipschitz, so the span a walk cleared at
                 // span_at is still clear (shorter by the distance travelled) here.
