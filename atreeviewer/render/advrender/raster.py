@@ -1137,9 +1137,14 @@ class ArpVisibilityStage(_RasterStage):
                     _buffer_entry(3, _CS, None, storage),
                     _buffer_entry(4, _CS, None, storage),
                     # The instance list and its count: written, not read, so this one is not
-                    # a ``read_only_storage`` entry, and the minimum size is the argument
-                    # block alone because a set that offered no box never binds it.
-                    _buffer_entry(5, _CS, CELL_ARGS_BYTES, wgpu.BufferBindingType.storage),
+                    # a ``read_only_storage`` entry. The minimum is the argument block plus ONE
+                    # list element, not the block alone: the module's ``ArpCellStream`` ends in an
+                    # unbound array, so wgpu sizes the binding at 16 + 8 and a layout that names
+                    # 16 does not match the shader, which reads as binding 5 being absent.
+                    # A set that offered no box never binds it at all, and a set that did has
+                    # room for every box it offered.
+                    _buffer_entry(5, _CS, CELL_ARGS_BYTES + CELL_RECORD_BYTES,
+                                  wgpu.BufferBindingType.storage),
                 ]))
             self._cull_layout = cull_layout
             # Group 0 is the shipped renderer's and is read by nothing here, and a pipeline
@@ -1150,8 +1155,7 @@ class ArpVisibilityStage(_RasterStage):
             self._cull_pipeline = self._track(self._device.create_compute_pipeline(
                 label="arp-visibility-cull-dispatch",
                 layout=self._cull_pipeline_layout,
-                module=self._cull_module,
-                entry_point="cs_cell_cull"))
+                compute={"module": self._cull_module, "entry_point": "cs_cell_cull"}))
             layout0 = self._track(self._device.create_bind_group_layout(
                 label="arp-visibility-g0-cells",
                 entries=[
@@ -1289,7 +1293,7 @@ class ArpVisibilityStage(_RasterStage):
                 compute.set_pipeline(self._cull_pipeline)
                 compute.set_bind_group(0, self._empty_group())
                 compute.set_bind_group(1, self._cull_group)
-                compute.dispatch(self._cell_grid[0], self._cell_grid[1], 1)
+                compute.dispatch_workgroups(self._cell_grid[0], self._cell_grid[1], 1)
             finally:
                 compute.end()
         except Exception as exc:

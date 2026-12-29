@@ -9,7 +9,9 @@ measurements behind ``cache/handoff/dev1.md`` are all attributions. What this fi
 * every pass the ARP side opens names itself, so no ARP lane can fall back to a position;
 * the visibility pass submits every row it was handed, exactly once, with all its slots --
   the pass' cost is linear in the index slots it submits, so a dropped row would read as a
-  speed-up and a batched row would read as a cost;
+  speed-up and a batched row would read as a cost. With ``vis.cells`` on -- which is the
+  shipped default -- a VOXEL row is handed to the box cull instead and this bullet describes
+  the indexed form the cull leaves behind, so the cases here ask for it with the switch off;
 * one ``set_bind_group`` and one draw per GROUP, because rows that share an index range, a
   payload and a cull answer are one call carrying one instance per placement. The per-draw
   bracket (about 0.7 microseconds of GPU time for each of the reference asset's 292 rows) priced
@@ -86,29 +88,77 @@ class _Recorder(object):
         # type: (*object, **object) -> None
         self.ops.append(("draw_indexed", args))
 
+    def draw_indirect(self, *args, **kwargs):
+        # type: (*object, **object) -> None
+        self.ops.append(("draw_indirect", args))
+
     def end(self):
         # type: () -> None
         pass
 
 
+class _ComputeRecorder(object):
+    """The cull dispatch's ledger: the grid it was asked for, in the encoder's own order."""
+
+    def __init__(self, label, ops):
+        # type: (object, list) -> None
+        self.label = label
+        self.ops = ops
+
+    def set_pipeline(self, pipeline):
+        # type: (object) -> None
+        self.ops.append(("set_compute_pipeline", (pipeline,)))
+
+    def set_bind_group(self, *args, **kwargs):
+        # type: (*object, **object) -> None
+        self.ops.append(("set_compute_bind_group", args))
+
+    def dispatch_workgroups(self, *args, **kwargs):
+        # type: (*object, **object) -> None
+        self.ops.append(("dispatch_workgroups", args))
+
+    def end(self):
+        # type: () -> None
+        self.ops.append(("end_compute_pass", (self.label,)))
+
+
 class _RecordingEncoder(object):
-    """``_CpuEncoder`` that keeps the ``begin_render_pass`` keyword set."""
+    """``_CpuEncoder`` that keeps the ``begin_render_pass`` keyword set.
+
+    It also has to answer the three calls the box cull makes -- ``clear_buffer``,
+    ``begin_compute_pass`` and the compute pass' ``dispatch_workgroups`` -- because the
+    default parameter state offers every voxel row to that cull, and an encoder that cannot
+    follow the encode raises instead of recording. ``ops`` is the whole submission in order,
+    render passes and compute passes together, which is what the ordering cases read.
+    """
 
     def __init__(self, bound, binds):
         # type: (list, list) -> None
         self.bound = bound
         self.binds = binds
         self.passes = []
+        self.ops = []
 
     def begin_render_pass(self, **kwargs):
         # type: (**object) -> _Recorder
         record = _Recorder(self.bound, kwargs)
         self.passes.append(record)
+        self.ops.append(("begin_render_pass", (kwargs.get("label"),)))
+        return record
+
+    def clear_buffer(self, buffer, offset=0, size=None):
+        # type: (object, int, object) -> None
+        self.ops.append(("clear_buffer", (getattr(buffer, "label", ""), int(offset), size)))
+
+    def begin_compute_pass(self, **kwargs):
+        # type: (**object) -> _ComputeRecorder
+        record = _ComputeRecorder(kwargs.get("label"), self.ops)
+        self.ops.append(("begin_compute_pass", (kwargs.get("label"),)))
         return record
 
 
-def _encode(stage, records, indexed=True, answers=None):
-    # type: (object, tuple, bool, object) -> tuple
+def _encode(stage, records, indexed=True, answers=None, cells=False):
+    # type: (object, tuple, bool, object, bool) -> tuple
     """``(pass records, stats, notes)`` for one visibility encode of ``records``.
 
     ``indexed`` selects the device: with ``primitive-index`` the stage binds the merged
@@ -120,6 +170,14 @@ def _encode(stage, records, indexed=True, answers=None):
     ``_cull_context`` builds its own one-line-per-flag rows, so the row list is replaced on
     the draw set afterwards -- which is the only way to ask about offsets, counts and slots,
     the three things the submission accounting is made of.
+
+    ``cells`` defaults to off, and that is a statement about what this file measures. Every
+    case here prices the GROUPED INDEXED submission -- one bind group and one ``draw_indexed``
+    per payload group, every row handed over exactly once -- and the box cull takes the voxel
+    rows away from that form and puts them behind one indirect call whose surviving count only
+    the GPU knows. ``tools/gpu_frame_time.py`` is what measures the culled shape, and
+    ``tests/test_advrender_visibility.py`` pins the commands it encodes. The recorder can follow
+    the culled encode either way, which is what ``cells=True`` is for.
     """
     device = _recording_device(indexed)
     flags = tuple((bool(int(row.flags) & raster_module.ARP_FLAG_VOXEL),
@@ -127,6 +185,9 @@ def _encode(stage, records, indexed=True, answers=None):
                   for row in records)
     ctx = visibility_cases._cull_context(flags)
     ctx.draws.records = tuple(records)
+    state = dict(getattr(ctx, "state", None) or {})
+    state["vis.cells"] = bool(cells)
+    ctx.state = state
     if answers is not None:
         ctx.draws.screen_rect = lambda index, _ctx: answers[index]
     stage.ensure(ctx)
@@ -547,6 +608,14 @@ class ArpVisibilitySubmissionTest(unittest.TestCase):
             ctx = visibility_cases._cull_context(flags)
             ctx.draws.records = rows
             ctx.draws.screen_rect = lambda index, _ctx: answers[index]
+            # The box cull is off here because this case is about the FRUSTUM answer: a row whose
+            # rect misses the target must not be submitted at all. With the cull on, a voxel row
+            # is handed to the indirect cell draw before ``_off_screen`` is asked, so a row the
+            # frame cannot reach would still sit inside that one call and this would be pinning
+            # the wrong gate.
+            state = dict(getattr(ctx, "state", None) or {})
+            state["vis.cells"] = False
+            ctx.state = state
             stage.ensure(ctx)
             encoder = _RecordingEncoder(device.bound, device.binds)
             device.create_command_encoder = lambda **kwargs: encoder

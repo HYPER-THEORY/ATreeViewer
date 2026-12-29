@@ -1338,9 +1338,9 @@ class _CpuComputePass(object):
         # type: (*object, **object) -> None
         self.binds.append(args)
 
-    def dispatch(self, *args, **kwargs):
+    def dispatch_workgroups(self, *args, **kwargs):
         # type: (*object, **object) -> None
-        self.ops.append(("dispatch", args))
+        self.ops.append(("dispatch_workgroups", args))
 
     def end(self):
         # type: () -> None
@@ -1438,7 +1438,18 @@ class _CullDevice(object):
         the shipped table, and the cell form lives in ``_cell_pipelines``. Mixing the two in one
         list would make every "the shipped three, and nothing else" pin lie about the shape it
         is protecting.
+
+        The shape is checked rather than recorded blind. wgpu-py takes the entry point as a
+        ``compute`` mapping -- ``create_compute_pipeline(module=..., entry_point=...)`` is a
+        ``TypeError`` on a real device, and a recorder that accepted either spelling would let a
+        call that cannot compile through here while the card refuses it.
         """
+        if "module" in kwargs or "entry_point" in kwargs:
+            raise TypeError("GPUDevice.create_compute_pipeline() got an unexpected keyword "
+                            "argument 'module'")
+        stage = kwargs.get("compute")
+        if not isinstance(stage, dict) or "module" not in stage:
+            raise TypeError("create_compute_pipeline needs a compute stage mapping")
         pipeline = _CpuStub("compute_pipeline")
         pipeline.descriptor = kwargs
         self.compute_pipelines.append(pipeline)
@@ -2154,6 +2165,28 @@ class ArpVisibilityCellTest(unittest.TestCase):
         # binding width, and the draw template is one box of 36 vertex slots.
         self.assertIn("arp_cells: array<vec2<u32>>", _code("arp_vis_cells.wgsl"))
 
+    def test_the_two_new_files_use_builtins_the_compiler_has(self):
+        # type: () -> None
+        """Every ``@builtin`` in the cell pair is a name naga resolves.
+
+        This is the hole the first cut of the cull fell into and no test caught: WGSL has
+        ``workgroup_id`` and ``local_invocation_id``, and ``workgroup_index`` and ``local_index``
+        are both draft names that were struck from the spec. naga rejects them at
+        ``create_shader_module``, ``_ensure_cells`` latches the refusal off, and the feature
+        reports itself as a saving while it never ran -- which every host side ledger in this
+        class would happily have kept asserting against a form that was not being drawn.
+        """
+        known = {"position", "vertex_index", "instance_index", "builtin_vertex_index",
+                 "builtin_instance_index", "front_or_back", "sample_index", "sample_id",
+                 "frag_depth", "point_size", "primitive_index", "workgroup_id",
+                 "local_invocation_id", "local_invocation_index", "global_invocation_id",
+                 "num_workgroups"}
+        for name in ("arp_vis_cull.wgsl", "arp_vis_cells.wgsl"):
+            used = set(re.findall(r"@builtin\((\w+)\)", _code(name)))
+            self.assertTrue(used, "%s declares no builtin at all" % name)
+            self.assertEqual(used - known, set(),
+                             "%s asks the compiler for a builtin it does not have" % name)
+
     def test_the_shared_lines_are_still_verbatim_copies(self):
         # type: () -> None
         """The cell raster reads the merged streams through the shipped raster's own bindings.
@@ -2248,10 +2281,10 @@ class ArpVisibilityCellTest(unittest.TestCase):
         ops, _stats, notes, stage = self._stage(_FeatureDevice(), self._ROWS, times=1)
         self.assertEqual(notes, [], notes)
         names = [name for name, _ in ops]
-        self.assertLess(names.index("clear_buffer"), names.index("dispatch"), ops)
-        self.assertLess(names.index("dispatch"), names.index("end_compute_pass"), ops)
+        self.assertLess(names.index("clear_buffer"), names.index("dispatch_workgroups"), ops)
+        self.assertLess(names.index("dispatch_workgroups"), names.index("end_compute_pass"), ops)
         self.assertLess(names.index("end_compute_pass"), names.index("draw_indirect"), ops)
-        dispatch = [args for name, args in ops if name == "dispatch"]
+        dispatch = [args for name, args in ops if name == "dispatch_workgroups"]
         # Two rows, and the longest is three boxes: one workgroup per row per 64 box block.
         self.assertEqual(dispatch, [(2, 1, 1)], ops)
 
@@ -2339,7 +2372,9 @@ class ArpVisibilityCellTest(unittest.TestCase):
                          str(wgpu.CompareFunction.less))
         self.assertEqual(descriptor["multisample"]["count"], 1)
         compute = device.compute_pipelines[0].descriptor
-        self.assertEqual(compute["entry_point"], "cs_cell_cull")
+        # wgpu-py takes the stage as a mapping under ``compute``, not as two top level
+        # keywords; a descriptor built the other way is accepted by no real device.
+        self.assertEqual(compute["compute"]["entry_point"], "cs_cell_cull")
         self.assertEqual(compute["label"], "arp-visibility-cull-dispatch")
 
     def test_the_flag_off_leaves_the_frame_exactly_as_it_was(self):
@@ -2355,7 +2390,8 @@ class ArpVisibilityCellTest(unittest.TestCase):
         ops, stats, notes, stage = self._stage(device, self._ROWS, cells=False, times=2)
         self.assertEqual(notes, [], notes)
         names = [name for name, _ in ops]
-        for name in ("draw_indirect", "dispatch", "clear_buffer", "set_compute_pipeline"):
+        for name in ("draw_indirect", "dispatch_workgroups", "clear_buffer",
+                     "set_compute_pipeline"):
             self.assertNotIn(name, names, ops)
         self.assertEqual(device.compute_pipelines, [])
         self.assertIsNone(stage._cell_stream_buffer)

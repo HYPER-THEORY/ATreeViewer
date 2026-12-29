@@ -182,8 +182,8 @@ fn arp_box_reaches_texel(model: mat4x4<f32>, center: vec3<f32>,
 // largest row and the waste is bounded by one block per row.
 @compute
 @workgroup_size(ARP_CULL_BLOCK, 1, 1)
-fn cs_cell_cull(@builtin(workgroup_index) block: vec3<u32>,
-                @builtin(local_index) lane: vec3<u32>) {
+fn cs_cell_cull(@builtin(workgroup_id) block: vec3<u32>,
+                @builtin(local_invocation_id) lane: vec3<u32>) {
     let entry = arp_cull_rows[block.x];
     let cell = block.y * ARP_CULL_BLOCK + lane.x;
     var alive: u32 = 1u;
