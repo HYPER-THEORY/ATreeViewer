@@ -4963,7 +4963,7 @@ class ViewerRenderer:
         """
         self._read_cache = None
 
-    def read_pixels_pipelined(self, converge: bool = True) -> Optional[Tuple[np.ndarray, int]]:
+    def read_pixels_pipelined(self, converge: bool = False) -> Optional[Tuple[np.ndarray, int]]:
         """``(pixels, frame)`` copied one encode ago, or ``None``; this call never blocks.
 
         The window pays for a synchronous read twice over: ``map_sync`` sits on the GPU until the
@@ -4982,11 +4982,22 @@ class ViewerRenderer:
         into :attr:`_read_cache`: that memo promises "the frame now in the color target", and a
         pipelined array promises one frame less.
 
+        ``converge`` is refused here rather than honoured: pumping the accumulation from a second
+        door is exactly the second call site ``tests.test_advrender_seam`` audits
+        ``_arp_converge`` against -- a screenshot flowing through both would draw the same frames
+        twice. It also contradicts this method's own promise, since a pump blocks by definition.
+        A caller that needs the settled picture now names :meth:`read_pixels`, the audited single
+        site; a pipelined caller rides its pump and the door only discloses a short history
+        (:meth:`_arp_disclose_unconverged`), the same sentence the synchronous decline writes.
+
         ``None`` means the door has nothing to offer -- no frame drawn yet, the last frame went to
         an attached canvas rather than the readable target, or the first ticks before any copy
         completes. A caller that needs a picture now uses :meth:`read_pixels`; a caller that rides a
         pump keeps the bitmap it is holding and takes the next one.
         """
+        if converge:
+            raise ValueError("read_pixels_pipelined never pumps: a settled picture is "
+                             "read_pixels' job, not this door's")
         if self._color_texture is None or self._frame_target != "internal":
             # Repainting a frame that went to a canvas is read_pixels' job, not this one: the
             # pipelined door only copies the target it was told about when it issued the copy.
@@ -5038,10 +5049,10 @@ class ViewerRenderer:
         self._read_slots = live
         if not harvested and live:
             self._readback_waits += 1
-        if converge:
-            self._arp_converge()
-        else:
-            self._arp_disclose_unconverged()
+        # The catch-up disclosure runs on every pipelined read: the door never pumps, so a
+        # caller riding a pump still gets the sentence when the picture it just took is one
+        # the accumulation had not finished with.
+        self._arp_disclose_unconverged()
         self._issue_copy(stride, height, generation)
         return self._read_delivered
 
