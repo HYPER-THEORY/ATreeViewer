@@ -569,55 +569,6 @@ fn arp_ao_box_distance(p: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> f32 {
     return length(q) + min(max(inside.x, max(inside.y, inside.z)), 0.0);
 }
 
-// The same SDF taken to the box's CORE rather than its hull. The core is the box
-// shrunk -- symmetrically about its centre -- along its THINNEST axis to a
-// fraction ``fill`` of that axis's extent. One fixed rule, the same for every row:
-// a solid box (fill 1.0) keeps its whole extent and this is exactly
-// arp_ao_box_distance, and an airy box gives up hull thickness in proportion to
-// how much of it the geometry does not cover.
-//
-// Why the thinnest axis and not all three: the rows this volume is built from
-// name their geometry. A mesh leaf row's box bounds a flat sheet -- a petal quad
-// -- and a sheet's AABB is thin along the sheet's own normal, so the core slab is
-// a slab AROUND THE SHEET, and distance to the core is distance to the surface the
-// box exists to bound, up to the slab's own slack. Shrinking the wide axes too
-// would put air where the sheet actually is: a probe lateral to the sheet, inside
-// the box's wide extent, is next to the geometry and must read as near-solid.
-// A voxel row's exposed-cell fill and a solid fixture's 1.0 both degenerate to the
-// hull, which is what every box-shaped law in the tests was measured against.
-//
-// This is the construction fix the pedestal audit asked for. The hull SDF saturates
-// wherever two canopy boxes overlap -- which on the shipped asset is everywhere a
-// shaded point can be -- so every ray met a "solid" tap at its first step, booked
-// fill * weight(lift), and the lane read as one pedestal (mean 0.7582, std 0.0549,
-// face darker than crevice wall) in which the march distance carried no share at
-// all. The core SDF keeps that air as air: the march travels, later taps book at
-// their real distance under the inverse-square kernel, and occlusion tracks how
-// far the shaded point actually is from neighbouring geometry.
-fn arp_ao_box_core_distance(p: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>, fill: f32) -> f32 {
-    let ext = max(hi - lo, vec3<f32>(0.0));
-    let centre = (lo + hi) * 0.5;
-    let f = clamp(fill, 0.0, 1.0);
-    let x_thin = ext.x <= min(ext.y, ext.z);
-    let y_thin = !x_thin && ext.y <= ext.z;
-    var clo = lo;
-    var chi = hi;
-    if (x_thin) {
-        let half = ext.x * f * 0.5;
-        clo = vec3<f32>(centre.x - half, lo.y, lo.z);
-        chi = vec3<f32>(centre.x + half, hi.y, hi.z);
-    } else if (y_thin) {
-        let half = ext.y * f * 0.5;
-        clo = vec3<f32>(lo.x, centre.y - half, lo.z);
-        chi = vec3<f32>(hi.x, centre.y + half, hi.z);
-    } else {
-        let half = ext.z * f * 0.5;
-        clo = vec3<f32>(lo.x, lo.y, centre.z - half);
-        chi = vec3<f32>(hi.x, hi.y, centre.z + half);
-    }
-    return arp_ao_box_distance(p, clo, chi);
-}
-
 // How much of its own box one row's geometry actually covers, in [0, 1]. A box
 // says what a draw reaches, not what it fills: a diagonal branch inside a cube of
 // air, a flower cluster whose convex hull is mostly sky, a two-triangle sprite.
@@ -705,7 +656,7 @@ fn arp_ao_open_distance(p: vec3<f32>, own_box: u32, stop_at: f32,
         }
         let b_lo = arp_ao_boxes[2u + index * 2u].xyz;
         let b_hi = arp_ao_boxes[3u + index * 2u].xyz;
-        let d = arp_ao_box_core_distance(p, b_lo, b_hi, arp_ao_box_fill(index));
+        let d = arp_ao_box_distance(p, b_lo, b_hi);
         if (d < best) {
             best = d;
             best_fill = arp_ao_box_fill(index);
@@ -765,15 +716,12 @@ fn cs_dfao_build(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (i >= count) { break; }
         let b_lo = arp_ao_boxes[2u + i * 2u].xyz;
         let b_hi = arp_ao_boxes[3u + i * 2u].xyz;
-        let d = arp_ao_box_core_distance(p, b_lo, b_hi, arp_ao_box_fill(i));
+        let d = arp_ao_box_distance(p, b_lo, b_hi);
         if (d < best) { best = d; }
-        // Inside a SOLID box the field is already saturated, and a deeper box cannot
+        // Inside any box the field is already saturated, and a deeper box cannot
         // make shade exceed 1.0, so the walk stops at the first one that swallows
         // the texel. The stored value is a saturation level, not a distance, so
-        // this loses nothing the sample pass can use. An airy row's core stops
-        // short of its hull, so its interior keeps a positive clearance and the
-        // walk keeps scanning for a nearer core -- which is the behaviour the
-        // pedestal audit asked the field to have.
+        // this loses nothing the sample pass can use.
         if (best <= 0.0) { break; }
     }
     let shade = clamp(1.0 - best / range_w, 0.0, 1.0);
@@ -1057,10 +1005,9 @@ fn cs_dfao_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
                 continue;   // the field is empty here, and it bounds every box
             }
             // Something solid is here. Whose? The field cannot say, so the walk
-            // over the table says it: the nearest CORE that is not the one this
-            // texel's own draw contributed, and no hit if that core is still
-            // further than the floor. (The core is the hull shrunk along its
-            // thinnest axis by the row's hull fill; arp_ao_box_core_distance.)
+            // over the table says it: the nearest box that is not the one this
+            // texel's own draw contributed, and no hit if that box is still
+            // further than the floor.
             if (guards >= ARP_AO_SELF_GUARDS) {
                 break;   // spent: this ray is inside its own volume, stop paying
             }
