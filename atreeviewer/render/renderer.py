@@ -252,6 +252,13 @@ ARP_WIRE_DEPTH = 4
 #: holds no device, and a ``repr()`` of an address would be a field nobody can assert on.
 ARP_UNPLAIN = object()
 
+#: Marker for "no previous view projection was passed", not for "there is none". ``None``
+#: is a legitimate answer -- the first ARP frame of a session has no previous matrix --
+#: so ``_arp_camera_block`` needs its own absence value to decide between "call
+#: ``_arp_prev_view_proj`` yourself, as every caller before the sampling clock did" and
+#: "the caller ran it already; pack what it returned, even when that is ``None``".
+_ARP_PREV_UNSET = object()
+
 
 def arp_wire_field(value: Any, depth: int = ARP_WIRE_DEPTH) -> Any:
     """One field of a stage report as a reply can carry it, or :data:`ARP_UNPLAIN`.
@@ -3482,14 +3489,63 @@ class ViewerRenderer:
             except Exception:
                 pass
 
+    def _arp_sampling_phase(self, state: Dict[str, Any], width: int,
+                            height: int) -> int:
+        """The sequence position this frame's temporal sampling opens at.
+
+        The pipeline owns the accumulation, so it owns the clock the sampling phase rides:
+        ``AdvRenderPipeline.sampling_index`` answers where in the Halton jitter and AO
+        rotation sequences this frame must take its sample -- the clock's current value
+        when the frame continues an accumulation, and ``0`` when one of the pipeline's
+        invalidation reasons is about to fire, because the frame that clears the history is
+        also the first sample of the accumulation that replaces it. Feeding that phase to
+        ``ids.temporal_sampling`` is what makes a re-applied, reopened, resized or
+        camera-jumped entry open the sequences at their first term instead of at the term
+        the renderer's global frame counter has reached: ``_frames`` only ever counts up,
+        every entry after the first landed mid-sequence, and that entry was the defect
+        behind dev1's re-apply delta, dev7's reopen canary and dev2's run-position pair.
+        The global counter still answers ``ctx.frame_index`` -- the Hi-Z build key and the
+        reset bookkeeping read it -- and it stays the answer here for a pipeline without
+        the clock door, which keeps every seam stand-in meaning what it meant.
+
+        Called AFTER ``_arp_prev_view_proj`` has run for this frame, never before: a camera
+        move bumps ``_arp_camera_revision`` there, and the pipeline's reason computation
+        must see the bumped counter, or a camera-move frame would be answered the
+        continuing phase and the accumulation would restart one frame late.
+        """
+        frame = int(self._frames)
+        door = getattr(self._arp, "sampling_index", None)
+        if not callable(door):
+            return frame
+        try:
+            return max(0, int(door(
+                state=state,
+                scene_revision=int(self._scene_revision),
+                camera_revision=int(self._arp_camera_revision),
+                content_revision=int(getattr(self, "_content_revision",
+                                             self._scene_revision)),
+                width=int(width), height=int(height))))
+        except Exception:  # noqa: BLE001 - a clock that cannot answer must not fail the frame
+            return frame
+
     def _arp_camera_block(self, width: int, height: int, frame: int,
-                          jitter: Tuple[float, float]) -> Any:
+                          jitter: Tuple[float, float],
+                          prev_view_proj: Any = _ARP_PREV_UNSET) -> Any:
         """``abi.pack_camera`` for the frame being assembled, plus its revision.
 
         The jitter is applied to the matrices the ARP context carries and to nothing else:
         ``self._camera``, ``self._frame_block`` and the projection the shipped path packs
         are not written here, so an ARP frame cannot move the regular pipeline's pixels by
         half a texel (SPEC 7.1 iron rule).
+
+        ``prev_view_proj`` exists because the sampling clock needs the camera revision
+        settled BEFORE the block is packed -- ``_arp_prev_view_proj`` bumps it, and a frame
+        whose camera moved must be answered phase 0, not the continuing one -- while
+        calling it twice would hand the packer this frame's matrix as last frame's: the
+        first call stores the new product, so a second call would answer it as "previous".
+        The caller that hoisted the call passes what it got back; a caller that did not
+        (the direct seam probes) leaves the marker in place and the call happens here, as
+        it always did.
         """
         abi = self._arp_modules["abi"]
         from . import camera_util as camera_util_module
@@ -3501,10 +3557,12 @@ class ViewerRenderer:
         gap = float(np.linalg.norm(centre - eye)) if eye.size == 3 else 0.0
         near, far = camera_util_module.depth_range(gap, radius)
         texel_world = (2.0 * max(radius, 1e-6)) / max(1, int(width))
+        if prev_view_proj is _ARP_PREV_UNSET:
+            prev_view_proj = self._arp_prev_view_proj(camera)
         block = abi.pack_camera(
             camera["view"], camera["proj"], camera["eye"], radius,
             int(width), int(height), jitter, int(frame),
-            near, far, texel_world, prev_view_proj=self._arp_prev_view_proj(camera))
+            near, far, texel_world, prev_view_proj=prev_view_proj)
         return block, radius, aabb
 
     def _arp_prev_view_proj(self, camera: Dict[str, Any]) -> Optional[Any]:
@@ -3620,11 +3678,20 @@ class ViewerRenderer:
         # the only thing that makes two renders of one unchanged configuration differ, and
         # they earn their noise only while a temporal pass averages the samples they spread:
         # with ``taa.enable`` false the route holds the single-sample SMAA-lite pass, so
-        # ``temporal_sampling`` returns a frozen phase and the frame is a still. ``frame``
-        # itself stays the real counter for the context's cache and reset bookkeeping.
-        jitter, sample_frame = ids.temporal_sampling(state, frame)
+        # ``temporal_sampling`` returns a frozen phase and the frame is a still.
+        #
+        # The phase is the pipeline's per-accumulation clock, not this counter: a
+        # re-applied, reopened, resized or camera-jumped entry must open the sequences at
+        # their first term, and the global counter only ever counts up, so every entry
+        # after the process's first opened mid-sequence. ``frame`` itself stays the real
+        # counter for the context's cache and reset bookkeeping -- the Hi-Z build key
+        # reads it -- and as the phase for a pipeline that predates the clock door, which
+        # keeps every seam stand-in's answer what it was.
+        previous = self._arp_prev_view_proj(self._camera)
+        phase = self._arp_sampling_phase(state, width, height)
+        jitter, sample_frame = ids.temporal_sampling(state, phase)
         camera_block, radius, aabb = self._arp_camera_block(
-            width, height, sample_frame, jitter)
+            width, height, sample_frame, jitter, previous)
         draws = None
         builder = modules.get("sources_build")
         content_revision = int(getattr(self, "_content_revision",
