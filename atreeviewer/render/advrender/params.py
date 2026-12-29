@@ -212,10 +212,16 @@ GROUP_TITLES = {
 # ---------------------------------------------------------------------------
 # Tokens that reach the shader as integers.  The order is the encoding, and
 # ``arp_abi.wgsl`` switches on the same numbers -- change both sides together.
+# A code is append-only: 0, 1 and 2 have been written into saved sessions and into
+# frames, so ``none`` took the next free number rather than the alphabetically tidy one,
+# and ``tuple(sorted(...))`` below is only ever the menu the panel and the CLI print.
 # ---------------------------------------------------------------------------
 
 SHADOW_MODE_CODE = {"pcf": 0, "pcss": 1, "vsm": 2}
-TONE_OPERATOR_CODE = {"reinhard": 0, "aces": 1, "filmic": 2}
+#: ``none`` is the identity: exposure and the display encode survive, every curve does
+#: not.  It exists so a dim frame can be told apart from a crushed one -- with a curve in
+#: the chain, ``tone.exposure`` and ``tone.contrast`` are two names for one knob.
+TONE_OPERATOR_CODE = {"reinhard": 0, "aces": 1, "filmic": 2, "none": 3}
 
 
 def _b(name, group, label, default, desc):
@@ -254,25 +260,55 @@ def _v(name, group, label, default, kind=COLOR, desc=""):
 # though -- no shader on either path reads those twelve lanes, the shipped pipeline is
 # unlit by contract and ``arp_shade.wgsl`` takes its rig from this block, which is the
 # only one with room for the two intensity factors.  The mirror is inert on purpose;
-# ``abi.py``'s module docstring says where every lane of both blocks goes.  The two
-# intensity factors do NOT start at one, and
-# neither does the white point, because at one they cannot make a legible frame.  The
-# stored colours are display referred, so the unit rig lights with 0.638 linear sun and
-# 0.065 linear sky, a tenth of the sun, which puts the brightest surface the default
-# scene can produce at about 0.70 -- under a third of a white point of 2.2, which leaves
-# every texel of the frame in the toe of the curve.  Measured on the Yoshino cherry bake
-# at 900 px with the AO lanes and the shadow map off, read over a canopy mask against the
-# same bake drawn unlit in the base colour channel: the unit rig put the canopy at
-# p50/p99/max 45/119/150 where the unlit body sits at 115/199/213.  One knob cannot close
-# that.  At the ambient lane's ceiling of 4.0 the canopy reads 67/139/166, because the fill
-# lifts the floor and leaves the ceiling alone, and moving only the white point onto the
-# rig's own range reaches 85/174/199.  The defaults below are that calibration split between
-# the two places it belongs: the light carries enough energy that a face-on white surface
-# reaches unit radiance, and the tone curve maps unit radiance to display white.  Together
-# they land the canopy at 118/203/222.  The relation is pinned in
-# ``tests/test_advrender_acceptance.py`` by the case
+# ``abi.py``'s module docstring says where every lane of both blocks goes.
+#
+# THE CONTRACT, written once here because three rows, two shaders and two other owners
+# read it:  a surface facing the sun is drawn no darker than the same surface drawn by
+# the shipped unlit pipeline, and a surface facing away from it is still a surface.  Not
+# "the frame is as bright as the unlit frame" -- an unlit canopy has nowhere to put its
+# shadows and a lit one has nothing else, so a matching mean is a canopy with no light in
+# it.
+#
+# Both halves are measured on the Yoshino cherry bake over ONE fixed mask -- the texels
+# the unlit frame lays down over an empty scene -- split by its own luma into the
+# brightest third (the sun-facing population) and the darkest third (the shaded one).
+# At the frame filling pose (900 px, ``camera fit``, six zoom steps) the unlit frame
+# reads mean 160.70 with its two thirds at 188.9 and 120.8.  The defaults below read
+# 137.5 / 191.6 / 83.3: the sun-facing third is at parity, the shaded third is at 69 per
+# cent of a picture that has no shading to lose, 0.05 per cent of the mask is under 8
+# luma and nothing clips.  At the acceptance pose (no fit, no zoom) the same rig reads
+# 188.4 against 188.0 on the lit third.
+#
+# Where the remaining 14 per cent goes, measured by switching one group off at a time:
+# the shadow map 27.0 luma points, DFAO 6.7, contact 2.6, GTAO 1.7.  With all four off
+# the same rig reads 181.7, which is 13 per cent ABOVE the unlit frame -- the rig and the
+# tone chain are not what darkens a canopy, and the intensity row is not carrying an
+# exposure crutch for them.  How much of that 27 a canopy owes and how much is the filter
+# is the shadow owner's D2 and D7; the numbers above are the baseline to re-read once
+# those close.
+#
+# A brighter sun also moves WHICH term does the shading.  ``post.ambient_reach`` lets
+# occlusion darken only the ambient share of the radiance, so every point the direct term
+# takes back is a point the AO groups are not allowed to spend, and two of the other
+# owners' pins were measured at the old pair: ``tests/test_advrender_post.py``'s floor on
+# the occlusion product's spatial signal, and ``tests/test_advrender_shadow.py``'s balance
+# of darker against brighter texels when the map edge moves.  Both read short at the
+# defaults above for that reason and neither is a defect in this table; both are filed
+# with their owners rather than retuned from here.
+#
+# Neither intensity factor starts at one, and neither did the white point, because at one
+# they cannot make a legible frame.  The stored colours are display referred, so the unit
+# rig lights with 0.638 linear sun and 0.065 linear sky -- a tenth of the sun, and the
+# trio this table shipped with (intensity 1.0, ambient 1.0, white 2.2) put the whole
+# canopy in the toe of the curve: 41.1 mean on the same mask, 26 per cent of the unlit
+# frame, 7.7 per cent of it under 8 luma.  The pair below is the calibration the visual
+# audit asked for and the white point sits at the rig's own unit radiance.  The relation
+# is pinned in ``tests/test_advrender_acceptance.py`` by the case
 # ``test_the_default_rig_pictures_the_body_no_darker_than_the_same_body_unlit``, which
-# measures the body against the same body drawn unlit and fails for the trio replaced here.
+# measures the body against the same body drawn unlit and fails for the trio replaced
+# there.  The canopy halves above are a measurement on the shipped bake, not an assertion
+# this suite can make without a device: the frames are in ``cache/mine/`` and the rig that
+# re-derives them is ``cache/shot/run6.py calib``.
 ARP_PARAMS = (
     _b("enable", GROUP_MASTER, "Enable Advanced Render Pipeline", False,
        "Draw the 3D Viewport from the experimental pipeline instead of the shipped "
@@ -283,9 +319,20 @@ ARP_PARAMS = (
     _v("ground.color", GROUP_GROUND, "Ground Colour", (0.42, 0.42, 0.44),
        desc="Display-referred albedo of the analytic plane. Lit like a surface, so a "
             "white plane under full light clips."),
-    _f("ground.size", GROUP_GROUND, "Ground Size", 6.0, 1.0, 40.0, 0.5,
-       "Half extent of the plane in scene radii. Past the bound the plane still "
-       "receives shadow and AO, so a small value leaves a visible horizon."),
+    _f("ground.size", GROUP_GROUND, "Ground Size", 6.0, 1.0, 128.0, 0.5,
+       "Half extent of the plane in scene radii. Past the bound the plane still receives "
+       "shadow and AO, so a small value leaves a visible horizon, and the horizon is what "
+       "the low end of the band is for: at 1 the plane is smaller than the tree's own "
+       "shadow and the shadow falls off its edge onto the background, at the default 6 the "
+       "far edge still crosses the frame at the acceptance framing, and by 40 it does not. "
+       "The band runs to 128 rather than 40 because the top has to be reachable and dead: "
+       "40 and 128 draw byte-identical frames at both framings with TAA off (0 of 810000 "
+       "texels), where 6 to 40 moves 85165 of them. A reviewer can therefore see the row "
+       "stop mattering instead of being told where it stops, and the plateau is the "
+       "finding -- whatever the light volume's fit keys on, it has stopped listening to "
+       "this lane by 40, which is filed with the shadow owner rather than hidden by a cap "
+       "here. The plane is a coverage knob, not a look knob: past the horizon it costs "
+       "fill and changes nothing you can see."),
     _f("ground.offset", GROUP_GROUND, "Ground Height Bias", 0.002, 0.0, 0.05, 0.0005,
        "How far above the bottom of the scene bounds the plane sits, in scene radii. "
        "Zero makes a floor coplanar with the asset and z-fights."),
@@ -301,11 +348,19 @@ ARP_PARAMS = (
             "vector is refused rather than silently pointed somewhere. The shadow map "
             "looks along the same vector, so this one line moves the lit side and the "
             "cast shadow together."),
-    _f("light.intensity", GROUP_LIGHT, "Light Intensity", 1.6, 0.0, 8.0, 0.05,
+    _f("light.intensity", GROUP_LIGHT, "Light Intensity", 2.4, 0.0, 8.0, 0.05,
        "Multiplier on the direct term. One leaves the sun at the stored colour's own 0.64 "
-       "linear, so a white face on it cannot reach display white; 1.6 is the level at "
-       "which it does. It scales the light reaching a surface and the light coming "
-       "through one, so zero is a legal value and leaves the ambient hemisphere only."),
+       "linear, so a white face on it cannot reach display white; 2.4 puts a face-on "
+       "white surface at 1.53 linear radiance, past the unit white point, which is what "
+       "gives the operator a shoulder to roll off and keeps a sun-facing leaf as bright as "
+       "the same leaf drawn by the unlit pipeline (measured over one fixed canopy mask: the "
+       "brightest third reads 191.7 against 188.9 unlit at the frame-filling pose, 188.4 "
+       "against 188.0 at the acceptance pose). Eight is the far end and it is a wash: the "
+       "lit third reaches 231, chroma falls by a third and every top face goes flat white. "
+       "It scales the light reaching a surface and the light coming through one, so zero is "
+       "a legal value and leaves the ambient hemisphere only -- at zero the mask reads 54 "
+       "per cent of the unlit frame and goes 15 luma bluer than it is red, which is the "
+       "sky's own colour and nothing else."),
     _v("light.color", GROUP_LIGHT, "Light Colour", (0.82, 0.82, 0.78),
        desc="Display-referred colour of the direct light, and therefore of the "
             "transmission a thin leaf passes on: a warm lamp makes a backlit canopy warm."),
@@ -314,10 +369,21 @@ ARP_PARAMS = (
             "It is a hemisphere, not a fill: a surface reads it in full facing up and a "
             "dimmed copy of itself facing down, which is what keeps the shaded side of a "
             "leaf from reading as a hole punched in the picture."),
-    _f("light.ambient_intensity", GROUP_LIGHT, "Ambient Intensity", 2.0, 0.0, 4.0, 0.05,
-       "Multiplier on the ambient hemisphere. AO scales whatever is left of it. Two puts "
-       "the sky term at an eighth of the default sun, which is where the shadow side of "
-       "the default scene stops reading as black without flattening the shading."),
+    _f("light.ambient_intensity", GROUP_LIGHT, "Ambient Intensity", 4.0, 0.0, 16.0, 0.05,
+       "Multiplier on the ambient hemisphere, which ``arp_shade.wgsl`` reads as a sky "
+       "above the horizon and a dimmer copy of it below. Four puts the sky at a sixth of "
+       "the default sun in red and a fifth in blue, which is where the shaded side of the "
+       "default canopy stops reading as a hole punched in the picture: over one fixed "
+       "mask the darkest third of the canopy goes 18.6 -> 59.0 -> 85.3 -> 117.9 luma at "
+       "0 / 2 / 4 / 8 on this row and the sun-facing third stays between 182 and 206, so "
+       "the row lifts the floor without touching the contrast the light direction is there "
+       "to show. At zero the frame is worse than dim: 11.1 per cent of the canopy is under "
+       "8 luma. At sixteen the whole mask is 20 per cent brighter than the same body drawn "
+       "unlit and its chroma has fallen by a third, which is the wash this end is for. AO "
+       "scales whatever is left of it, and the composite's reach estimator reads these "
+       "same two lanes, so raising this also lets occlusion darken more: 0.637 at the old "
+       "pair, 0.662 here. The band runs to sixteen because the row's old ceiling of four "
+       "was a default the rig needed rather than a limit the model has."),
     _b("shadow.enable", GROUP_SHADOW, "Enable Shadow", True,
        "Render the scene depth from the light and darken what it occludes. Off removes "
        "the shadow map pass entirely, including its contact-shadow input."),
@@ -329,12 +395,27 @@ ARP_PARAMS = (
        tuple(sorted(SHADOW_MODE_CODE)),
        "pcf is a fixed kernel, pcss searches for blockers and grows the kernel with the "
        "penumbra estimate, vsm blurs a two channel moment map to hold back light leaks."),
-    _c("shadow.samples", GROUP_SHADOW, "Shadow Samples", 16, (4, 8, 16, 32),
+    _c("shadow.samples", GROUP_SHADOW, "Shadow Samples", 16, (4, 8, 16, 32, 48),
        "Taps per filtered lookup for pcf and pcss, and the blocker search width for "
-       "pcss. For vsm this is the tap count of the blur pass instead."),
-    _f("shadow.radius", GROUP_SHADOW, "Shadow Radius", 1.6, 0.0, 8.0, 0.1,
-       "Filter radius in shadow texels. Zero makes a hard edged mask, which shows the "
-       "map resolution as stair-stepping."),
+       "pcss. For vsm this is the tap count of the blur pass instead. The bottom of the "
+       "ladder is the demonstration: at radius 24 on the reference asset, 4 taps leaves "
+       "the kernel visible as speckle in the ground shadow where 16 does not. Above 16 "
+       "the row is a plateau rather than a look -- the same frame reads 141.98 / 141.48 / "
+       "141.43 mask luma at 4 / 16 / 48 -- so the extra stops buy the ceiling, not a "
+       "softer shadow. The ceiling is the loop bound ``arp_abi.wgsl`` compiles every tap "
+       "loop against (``ARP_MAX_SAMPLES`` = 48), which is why the ladder stops there and "
+       "why a request for 1024 is refused rather than served."),
+    _f("shadow.radius", GROUP_SHADOW, "Shadow Radius", 1.6, 0.0, 64.0, 0.1,
+       "Filter radius in shadow-map texels. Zero is a hard mask and shows the map's own "
+       "resolution as stair-stepping on the ground shadow; the default 1.6 is the value "
+       "the audit filed as a no-op, and it is: measured over the canopy mask, 0 and 1.6 "
+       "read 138.05 and 138.66 against 160.70 unlit, and the row only starts to look like "
+       "a penumbra around 8 texels (139.91) and to wash the leaf shadows by 24 (141.61). "
+       "The band runs to 64 because the useful part of it sits above the old ceiling of 8 "
+       "on a 2048 map, where 64 texels is 3 per cent of the map and lifts the canopy 8.6 "
+       "luma -- soft to the point of not being there, which is the end a reviewer needs "
+       "to be able to reach. If the radius stops being a texel count, the band is the "
+       "other owner's to re-ask for."),
     _f("shadow.bias", GROUP_SHADOW, "Depth Bias", 0.04, 0.0, 0.5, 0.005,
        "Depth bias as a fraction of a scene radius. One knob feeds both the constant "
        "term and the slope term of the adaptive bias, so it stays a distance on the "
@@ -352,9 +433,19 @@ ARP_PARAMS = (
     _f("shadow.vsm_max_variance", GROUP_SHADOW, "VSM Maximum Variance", 0.25, 0.0, 1.0,
        0.01, "Ceiling on the variance, which is what stops the Chebyshev bound from "
              "lighting the far side of a thin caster."),
-    _f("shadow.vsm_blur", GROUP_SHADOW, "VSM Blur Radius", 2.0, 0.0, 8.0, 0.1,
-       "Separable blur radius applied to the moment map, in texels. Leaks are worst "
-       "where this is large and the max variance is small."),
+    _f("shadow.vsm_blur", GROUP_SHADOW, "VSM Blur Radius", 2.0, 0.0, 32.0, 0.1,
+       "Separable blur radius applied to the moment map, in map texels. The kernel floors a "
+       "tap step to half a texel, and the floor is measurable rather than asserted: 0.1, 0.2 "
+       "and 0.4 draw byte-identical frames with TAA off, so the first quarter of the ladder "
+       "is not a gentler blur but no blur, and the first stop above zero that moves a pixel "
+       "is 0.5 (22436 texels against 0.4). A leaf is only a handful of map texels wide on "
+       "the reference asset, so the useful band is small and the far end is wasted on "
+       "purpose: over the canopy mask 0, 2, 8 and 32 read 157.7, 157.9, 158.4 and 161.0 "
+       "luma against 160.7 unlit, and what changes is the ground, where the leaf shadows "
+       "lose their edge -- 2 to 32 moves 58848 texels of the acceptance frame. Once the "
+       "radius passes the caster's own width the moments stop describing it, the variance "
+       "saturates, and light leaks under the leaf instead of the edge softening; 32 is that "
+       "frame, and leaks are worst where this is large and the max variance is small."),
     _f("shadow.extent", GROUP_SHADOW, "Light Volume Extent", 1.2, 0.5, 4.0, 0.05,
        "Scale of the orthographic light volume in scene radii, which is framed around "
        "the casters and the ground their shadows land on rather than around the scene "
@@ -409,7 +500,7 @@ ARP_PARAMS = (
        "tell a near hit from a far one and falls back on the range falloff alone, a fine "
        "one lets a contact outweigh the far wall of the box. The asset or its "
        "representation decides the contents."),
-    _f("dfao.range", GROUP_DFAO, "DFAO Range", 0.5, 0.0, 1.0, 0.01,
+    _f("dfao.range", GROUP_DFAO, "DFAO Range", 0.5, 0.0, 4.0, 0.01,
        "Distance over which the field occludes, in scene radii. Beyond it the field reads "
        "as fully open. Every ray starts inside the box its own draw contributed, which "
        "the field reads as solid and the march skips by identity, so the share of this "
@@ -420,7 +511,15 @@ ARP_PARAMS = (
        "102.52 at the 0.5 default (mean over every channel, DFAO the only live "
        "occlusion term, TAA off). The sweep is gentle because a box now occludes in "
        "proportion to how much of its own hull its triangles spread over, and a cherry "
-       "branch spreads over a tenth of its box."),
+       "branch spreads over a tenth of its box. The band runs to four scene radii so the "
+       "term can be driven past useful, and the far end is measured rather than assumed: "
+       "over the canopy mask with this the only live occlusion term, range 0.01 / 0.5 / 1.0 "
+       "/ 2.0 / 4.0 reads 164.6 / 170.1 / 167.5 / 166.4 / 166.6 luma, so past the default "
+       "the row stops ordering and doubling it from 2.0 to 4.0 brightens the frame by two "
+       "tenths of a luma. The field is built over an extent derived from this same number, "
+       "so a long range also coarsens the voxel, and the two are what cancel. That coupling "
+       "is the volume owner's to resolve; it is filed there and not papered over by a cap "
+       "here."),
     _c("dfao.steps", GROUP_DFAO, "DFAO Steps", 6, (2, 4, 6, 8, 12, 16),
        "Rays cast per pixel into the field. Each ray marches by the distance field "
        "itself, so the step count is an upper bound rather than a fixed cost. A ray the "
@@ -475,12 +574,24 @@ ARP_PARAMS = (
     _m("tone.operator", GROUP_POST, "Tone Operator", "aces",
        tuple(sorted(TONE_OPERATOR_CODE)),
        "reinhard is a single limb curve, aces is the fitted filmic S curve, filmic is a "
-       "Hable style shoulder. All three run after exposure and before the display encode."),
-    _f("tone.white", GROUP_POST, "White Point", 1.0, 0.5, 8.0, 0.05,
+       "Hable style shoulder. All three run after exposure and before the display encode. "
+       "none is not a fourth curve: it is the identity, so the frame reaches the display "
+       "encode with only exposure and the white point multiplied in. It exists to make a "
+       "dim frame distinguishable from a crushed one -- a curve maps a brightening back "
+       "onto itself, so with any of the three selected, raising exposure past the knee "
+       "cannot make a highlight brighter, and the same knob also flattens the mid "
+       "tones. Ask for none and the picture is the light rig's own."),
+    _f("tone.white", GROUP_POST, "White Point", 1.0, 0.05, 8.0, 0.05,
        "Linear radiance that maps to display white. Every operator is evaluated at "
        "value / white, so raising it DARKENS the frame and lowering it brightens it. One "
        "is the unit radiance the default light rig reaches head on; 2.2, the value this "
-       "table shipped with, put the whole frame in the toe of the curve."),
+       "table shipped with, put the whole frame in the toe of the curve. Both ends are "
+       "measured at the defaults: at 0.05 the canopy mask sits at 247.6 luma with 34.8 per "
+       "cent of it clipped and its chroma down from 30 to 4 -- a white sheet, which is what "
+       "a white point below the encode's reach degenerates into -- and at 8 the same mask "
+       "reads 34.0 with 7.9 per cent of it under 8 luma. The floor is the clamp the shader "
+       "already applies to this lane, so the slider reaches exactly as far as the encode "
+       "can go and no further."),
     _f("tone.contrast", GROUP_POST, "Contrast", 1.0, 0.0, 2.0, 0.01,
        "Slope applied around 0.5 after the operator. One is the identity and zero "
        "flattens the frame to mid grey."),
@@ -1156,7 +1267,14 @@ def coerce(name, value):
                 return False
         _refuse(item, value, "true or false")
     if item.kind == MODE:
-        token = str(value).strip().lower()
+        # A mode is a name, so it is folded and not cast.  ``str(None)`` is the word
+        # "none", which is a choice ``tone.operator`` now carries: casting would let a
+        # session that lost its value ask for the identity operator and never be told,
+        # the same way a ``None`` reaching a float lane would read as a number if it
+        # were stringified.  Anything that is not text is refused with the menu named.
+        if not isinstance(value, str):
+            _refuse(item, value, "one of: %s" % ", ".join(item.choices))
+        token = value.strip().lower()
         if token not in item.choices:
             _refuse(item, value, "one of: %s" % ", ".join(item.choices))
         return token

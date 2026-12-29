@@ -26,7 +26,7 @@ needs it.  What a text test can pin is the shape of the model: that the transmis
 not gated by the factor that vanishes when the sun is behind the leaf, that the ambient
 reads the hemisphere rather than a constant, and that the light lanes have readers.
 
-The six groups:
+The eight groups:
 
 ``LightLaneTest``
     Each ``light.*`` key: a lane in the derived ``abi.ARPPARAMS_LAYOUT``, a field of the
@@ -61,6 +61,16 @@ The six groups:
     SPEC D3's hygiene rules for the owned module: no Qt and no wgpu in ``params.py``, the
     enable defaults the spec names, one control per field, and no lighting key inert once
     ARP is actually on.
+
+``BandTableTest``
+    The widened rows are a contract, not a preference: each publishes the band the visual
+    audit asked for, still refuses one past each edge, and justifies the edge in its own
+    ``desc`` with the number the row actually carries.
+
+``ToneOperatorTest``
+    ``tone.operator none`` is declared in the table, the code map and ``arp_abi.wgsl`` at the
+    same value, and the encode's side of it -- which is dev5's file -- is checked to either
+    be missing (and named as the open request) or be an identity.
 
 Why some helpers live here
 --------------------------
@@ -780,6 +790,172 @@ class ParamModelTest(unittest.TestCase):
         self.assertEqual(0.0, struct.unpack_from("<f", blob, (base + 3) * 4)[0],
                          "the direction's w lane is not zero, so a shader that reads .w "
                          "would find a value no parameter owns")
+
+
+class BandTableTest(unittest.TestCase):
+    """The published bands are the contract item A asked for, so they are pinned as one.
+
+    A slider is only a control if a reviewer can drive a feature from "off-looking" to
+    "obviously too much" inside it, and the visual audit filed five rows whose whole useful
+    band sat above their own ceiling -- ``shadow.radius`` and ``shadow.vsm_blur`` capped at 8
+    on a 2048 map, ``dfao.range`` at 1, ``ground.size`` at 40, ``shadow.samples`` at 32, and
+    ``tone.white`` floored at 0.5 by a shader that clamps it at 0.05.  This case is the floor
+    under that fix: the row has to reach the value the audit typed, and the ``desc`` has to
+    cite the edge it now publishes rather than the one it used to.
+    """
+
+    #: ``name -> (minimum, maximum, step, choices)`` with the fields the row does not use left
+    #: ``None``.  Written out rather than derived, because a pin that reads the table back
+    #: cannot catch the table moving.
+    PUBLISHED = {
+        "ground.size": (1.0, 128.0, 0.5, None),
+        "light.ambient_intensity": (0.0, 16.0, 0.05, None),
+        "light.intensity": (0.0, 8.0, 0.05, None),
+        "shadow.radius": (0.0, 64.0, 0.1, None),
+        "shadow.vsm_blur": (0.0, 32.0, 0.1, None),
+        "shadow.samples": (None, None, None, (4, 8, 16, 32, 48)),
+        "dfao.range": (0.0, 4.0, 0.01, None),
+        "tone.white": (0.05, 8.0, 0.05, None),
+    }
+
+    #: ``name -> (token, edge, value)``: the word the description uses for the edge it is
+    #: justifying, which edge that is, and the number the row actually publishes.
+    BAND_CLAIMS = {
+        "ground.size": ("128", "maximum", 128.0),
+        "light.ambient_intensity": ("sixteen", "maximum", 16.0),
+        "shadow.radius": ("64", "maximum", 64.0),
+        "shadow.vsm_blur": ("32", "maximum", 32.0),
+        "shadow.samples": ("48", "maximum", 48),
+        "dfao.range": ("four", "maximum", 4.0),
+        "tone.white": ("0.05", "minimum", 0.05),
+    }
+
+    #: The values the audit typed and was refused.  Each is now inside its row, and a refusal
+    #: here means a band was narrowed without moving this list.
+    AUDIT_REQUESTS = {
+        "shadow.radius": 16.0,
+        "shadow.vsm_blur": 16.0,
+        "dfao.range": 2.0,
+        "ground.size": 100.0,
+        "shadow.samples": 48,
+        "tone.white": 0.4,
+        "light.ambient_intensity": 12.0,
+    }
+
+    def test_the_rows_publish_the_bands_this_lane_chose(self):
+        for name, (low, high, step, choices) in sorted(self.PUBLISHED.items()):
+            spec = params.spec(name)
+            with self.subTest(name=name):
+                if choices is not None:
+                    self.assertEqual(choices, tuple(spec.choices))
+                    self.assertIn(spec.default, spec.choices)
+                    continue
+                self.assertAlmostEqual(low, spec.minimum, places=9)
+                self.assertAlmostEqual(high, spec.maximum, places=9)
+                self.assertAlmostEqual(step, spec.step, places=9)
+                self.assertTrue(spec.minimum <= spec.default <= spec.maximum,
+                                "%s defaults outside its own band" % name)
+
+    def test_the_values_the_audit_asked_for_are_accepted(self):
+        for name, value in sorted(self.AUDIT_REQUESTS.items()):
+            spec = params.spec(name)
+            with self.subTest(name=name):
+                self.assertEqual(params.coerce(name, value), params.coerce(
+                    name, params.format_value(name, value)))
+                if spec.choices:
+                    self.assertIn(value, spec.choices,
+                                  "%s %s is still off the published ladder" % (name, value))
+                else:
+                    self.assertTrue(spec.minimum <= value <= spec.maximum,
+                                    "%s %s is still outside the published band" % (name, value))
+
+    def test_one_past_each_edge_is_still_refused_naming_the_band(self):
+        for name in sorted(self.PUBLISHED):
+            spec = params.spec(name)
+            if spec.choices:
+                for value in (2, 64):
+                    with self.assertRaises(ValueError) as caught:
+                        params.coerce(name, value)
+                    self.assertIn(", ".join(str(c) for c in spec.choices),
+                                  str(caught.exception))
+                continue
+            for value in (spec.minimum - spec.step, spec.maximum + spec.step):
+                with self.subTest(name=name, value=value):
+                    with self.assertRaises(ValueError) as caught:
+                        params.coerce(name, value)
+                    message = str(caught.exception)
+                    self.assertIn("arp " + name, message)
+                    self.assertIn("%g..%g" % (spec.minimum, spec.maximum), message)
+
+    def test_a_description_cites_the_edge_it_publishes(self):
+        """The reason a band is what it is has to name the band, or it is a remembered number.
+
+        ``desc`` is what the panel tooltip and ``arp help`` show, so a sentence that justifies
+        a ceiling by a measurement taken at a different ceiling is the same drift this wave
+        keeps finding in the calibration notes, one layer down.
+        """
+        for name, (token, edge, value) in sorted(self.BAND_CLAIMS.items()):
+            spec = params.spec(name)
+            with self.subTest(name=name):
+                self.assertIn(token, spec.description,
+                              "%s publishes %s=%s and its description never says so"
+                              % (name, edge, value))
+                if spec.choices:
+                    # A ladder has no numeric band of its own; its ends are its stops.
+                    got = (min(spec.choices) if edge == "minimum" else max(spec.choices))
+                else:
+                    got = getattr(spec, edge)
+                self.assertEqual(value, got,
+                                 "%s's description argues about %s=%s but the row says %s"
+                                 % (name, edge, token, got))
+
+
+class ToneOperatorTest(unittest.TestCase):
+    """``tone.operator none``: the parameter side is this lane's, the encode is dev5's."""
+
+    def test_the_identity_is_declared_everywhere_a_curve_is(self):
+        self.assertEqual(3, params.TONE_OPERATOR_CODE["none"],
+                         "the identity is not code 3; 0, 1 and 2 are already written into "
+                         "saved sessions, so a reordering would relabel them")
+        self.assertIn("none", params.spec("tone.operator").choices)
+        text = strip_comments(shader_text("arp_abi"))
+        self.assertRegex(text, r"const\s+ARP_TONE_NONE\s*:\s*u32\s*=\s*3u\s*;",
+                         "arp_abi.wgsl has no ARP_TONE_NONE, so the shader cannot decode "
+                         "the choice the table publishes")
+        self.assertEqual(sorted(params.TONE_OPERATOR_CODE),
+                         sorted(params.spec("tone.operator").choices),
+                         "the code map and the published menu differ")
+
+    def test_the_identity_operator_is_the_identity(self):
+        """What ``none`` owes the reviewer, stated so it survives dev5 landing the branch.
+
+        Today ``arp_post_tone_scalar`` knows three curves and falls through to reinhard, so
+        code 3 draws reinhard's frame byte for byte -- measured at the acceptance pose with
+        TAA off, 0 of 810000 texels differ (``cache/mine/M_op.png``).  That is the request in
+        ``cache/handoff/dev5.md``, not a bug here, and this case is written so it passes in
+        both states: once the branch exists it has to be an identity, and if it does not
+        exist yet the exemption that lets ``none`` through the distinctness loop in
+        ``test_advrender_acceptance`` has to be the reason it is allowed to.
+        """
+        body = shader_text("arp_post")
+        match = re.search(r"fn arp_post_tone_scalar\([^)]*\)\s*->\s*f32\s*\{(.*?)\n\}",
+                          body, re.S)
+        self.assertIsNotNone(match, "arp_post.wgsl no longer has arp_post_tone_scalar")
+        code = strip_comments(match.group(1))
+        if "ARP_TONE_NONE" not in code:
+            self.assertIn("arp_post_reinhard", code,
+                          "the tone scalar neither decodes ARP_TONE_NONE nor falls through "
+                          "to a curve, so code 3 draws something this lane cannot describe")
+            return
+        branch = code.split("ARP_TONE_NONE", 1)[1]
+        branch = branch.split("}", 1)[0]
+        for curve in ("arp_post_aces", "arp_post_filmic", "arp_post_reinhard"):
+            self.assertNotIn(curve, branch,
+                             "the ARP_TONE_NONE branch calls %s, so the identity the table "
+                             "publishes is still a curve" % curve)
+        self.assertIn("white", branch,
+                      "the ARP_TONE_NONE branch ignores tone.white, so the lane stops "
+                      "meaning anything under the identity")
 
 
 if __name__ == "__main__":

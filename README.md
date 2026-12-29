@@ -1043,26 +1043,26 @@ SM 时钟 2520 MHz）重取体素 LOD0 1280x720，得中位 3.983 ms、同轮最
 | `enable` | bool | false | true \| false |
 | `ground.enable` | bool | false | true \| false |
 | `ground.color` | color | 0.42, 0.42, 0.44 | 三个 0..1 分量 |
-| `ground.size` | float | 6.0 | 1.0..40.0，步长 0.5 |
+| `ground.size` | float | 6.0 | 1.0..128.0，步长 0.5 |
 | `ground.offset` | float | 0.002 | 0.0..0.05，步长 0.0005 |
 | `ground.shadow` | bool | true | true \| false |
 | `ground.ao` | bool | true | true \| false |
 | `light.dir` | direction | 0.466, 0.744, 0.478 | 非零三元组 |
-| `light.intensity` | float | 1.6 | 0.0..8.0，步长 0.05 |
+| `light.intensity` | float | 2.4 | 0.0..8.0，步长 0.05 |
 | `light.color` | color | 0.82, 0.82, 0.78 | 三个 0..1 分量 |
 | `light.ambient` | color | 0.28, 0.28, 0.3 | 三个 0..1 分量 |
-| `light.ambient_intensity` | float | 2.0 | 0.0..4.0，步长 0.05 |
+| `light.ambient_intensity` | float | 4.0 | 0.0..16.0，步长 0.05 |
 | `shadow.enable` | bool | true | true \| false |
 | `shadow.resolution` | count | 2048 | 512 / 1024 / 2048 / 4096 |
 | `shadow.mode` | mode | pcf | pcf / pcss / vsm |
-| `shadow.samples` | count | 16 | 4 / 8 / 16 / 32 |
-| `shadow.radius` | float | 1.6 | 0.0..8.0，步长 0.1 |
+| `shadow.samples` | count | 16 | 4 / 8 / 16 / 32 / 48 |
+| `shadow.radius` | float | 1.6 | 0.0..64.0，步长 0.1 |
 | `shadow.bias` | float | 0.04 | 0.0..0.5，步长 0.005 |
 | `shadow.normal_bias` | float | 0.02 | 0.0..0.2，步长 0.005 |
 | `shadow.blocker` | float | 1.0 | 0.5..4.0，步长 0.1 |
 | `shadow.vsm_min_variance` | float | 0.002 | 0.0..0.1，步长 0.0005 |
 | `shadow.vsm_max_variance` | float | 0.25 | 0.0..1.0，步长 0.01 |
-| `shadow.vsm_blur` | float | 2.0 | 0.0..8.0，步长 0.1 |
+| `shadow.vsm_blur` | float | 2.0 | 0.0..32.0，步长 0.1 |
 | `shadow.extent` | float | 1.2 | 0.5..4.0，步长 0.05 |
 | `contact.enable` | bool | true | true \| false |
 | `contact.steps` | count | 16 | 4 / 8 / 16 / 24 / 32 / 48 |
@@ -1077,7 +1077,7 @@ SM 时钟 2520 MHz）重取体素 LOD0 1280x720，得中位 3.983 ms、同轮最
 | `gtao.power` | float | 1.0 | 0.25..4.0，步长 0.05 |
 | `dfao.enable` | bool | true | true \| false |
 | `dfao.resolution` | count | 64 | 32 / 64 / 128 |
-| `dfao.range` | float | 0.5 | 0.0..1.0，步长 0.01 |
+| `dfao.range` | float | 0.5 | 0.0..4.0，步长 0.01 |
 | `dfao.steps` | count | 6 | 2 / 4 / 6 / 8 / 12 / 16 |
 | `dfao.power` | float | 1.0 | 0.25..4.0，步长 0.05 |
 | `taa.enable` | bool | true | true \| false |
@@ -1086,8 +1086,8 @@ SM 时钟 2520 MHz）重取体素 LOD0 1280x720，得中位 3.983 ms、同轮最
 | `taa.jitter` | float | 1.0 | 0.0..2.0，步长 0.05 |
 | `smaa.threshold` | float | 0.08 | 0.0..1.0，步长 0.005 |
 | `tone.exposure` | float | 1.0 | 0.0..8.0，步长 0.05 |
-| `tone.operator` | mode | aces | aces / filmic / reinhard |
-| `tone.white` | float | 1.0 | 0.5..8.0，步长 0.05 |
+| `tone.operator` | mode | aces | aces / filmic / none / reinhard |
+| `tone.white` | float | 1.0 | 0.05..8.0，步长 0.05 |
 | `tone.contrast` | float | 1.0 | 0.0..2.0，步长 0.01 |
 
 ## 自测
