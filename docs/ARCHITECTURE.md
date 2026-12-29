@@ -250,7 +250,7 @@ fixture 缓存在 `cache/selftest/synth` 下，不管缓存和写入器是否还
 `core.errors.single_line_ascii`，也就是第 6 节那套单行 ASCII 词汇。
 
 `params.py` 的纯 Python 是刻意选的，理由写在它的模块文档里：面板
-（`ui/advanced_render.py:arp_params` `:185`）、CLI 的 `arp` 动词
+（`ui/advanced_render.py:arp_params` `:222`）、CLI 的 `arp` 动词
 （`cli/controller.py:HeadlessController.arp_keys` `:2850`）和打包器 `abi.py` 读
 的是同一张表，这张表必须在没有 GPU 也没有 GUI 的机器上照样能回答。每个键名因此只
 在这里写一次，连同默认值、区间与含义：面板从表里派生控件，控制器从表里派生会话状

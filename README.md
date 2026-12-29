@@ -846,14 +846,31 @@ facade 命令进控制器；成功之后 `mark_dirty()`，失败时把控制器�
 面板自己不存值，也不写 `QSettings`（`tests/test_advrender_panel.py` 的
 `test_no_arp_parameter_is_written_to_the_store` 逐键检查存储）。
 
+面板的存活与它的值都只有一个权威。`advanced_render` 是 `TAB_KINDS` 的第四种，也是窗口自己不建的唯一一种：
+它只从 Tabs 菜单的 "New Advanced Render" 一项诞生（`MainWindow._ensure_advanced`），默认不显示；标题栏的
+关闭按钮走 `set_tab_visible(False)`，只是把它藏起来，真正卸掉控件的是 `close_tab` → `_release_closed_tab`
+→ `AdvancedRenderTab.dispose()`。藏与卸的分别落在持久层：`DockManager` 为它认识的每个面板写 `dock/visible`
+与 `dock/order`，所以"建一个再藏起来"不是保守做法，而是把面板留在了下次启动的档案里。重开是一个新面板，
+它按会话当时的值起步，不按表里的默认。别处的一次写——`arp` 动词的一行、`arp reset`、还是控制器成员调用——
+都由会话的 `arp` 广播送到面板，面板回读之后让行自己变回来，而自己发出去的那次写不会引起第二次回读
+（`tests/test_advrender_panel.py` 的 `TestThePanelFollowsTheSession` 逐条钉住，含 `close_tab` 之后订阅为空）。
+`snapshot()["advanced_render"]` 报 `created`、`visible`、`dirty`、`state` 四项，其中 `created` 是"从来没建过"
+与"建过又藏了"唯一的分别。
+
+`tests/test_advrender_cli.py` 与 `tests/test_advrender_panel.py` 把这句话变成机器检查：面板、控制器、CLI 动词、
+渲染器四条腿对 49 个键逐一取值再取值（`TestFourWayAgreement`），被拒绝的取值要让四条腿一起留在原处、让控件
+回到控制器报的那个数（`test_a_refused_value_rolls_the_row_back_and_moves_nothing` 与
+`test_a_refused_verb_line_leaves_all_four_legs_alone`），而 `stats()["arp"]["changed"]` 只许
+点名真正离开默认的那几行。
+
 面板上最常出现的"没生效"不是缺陷，而是行与行的从属：`params.ARP_GATES` 记下每一行等的是哪个开关
 （49 个键里 48 个有上游，只有 `enable` 自己不等别人），`params.gate_reason` 把这张图写成一句人话，
 `AdvancedRenderTab._refresh_gates` 在每次回读之后把当前状态下动不了的行标出来——名字列变暗、每个控件的
 tooltip 用那句话起头、点一下名字列就经 `focus_gate` 滚到并聚焦那个父键，行的下面再给一行整板汇总。
-按出货默认（`enable` 打开、地面关掉）标出来的有十行：`ground.color`、`ground.size`、`ground.offset`、
+只把 `enable` 拧开、其余留在表里声明的默认，标出来的有 10 行：`ground.color`、`ground.size`、`ground.offset`、
 `ground.shadow`、`ground.ao`、`shadow.blocker`、`shadow.vsm_min_variance`、`shadow.vsm_max_variance`、
-`shadow.vsm_blur`、`smaa.threshold`。最后一行是反向的——SMAA 只在 TAA 关掉时才被编码，所以它在默认状态
-里就是暗的。
+`shadow.vsm_blur`、`smaa.threshold`；按真正出货的默认（`enable` 自己关着）则是 48 行，除 `enable` 以外的
+每一行都在等它。最后那行是反向的——SMAA 只在 TAA 关掉时才被编码，所以 `enable` 一开它就暗着。
 
 标出来而不是禁掉，是那条规矩的另一半：一个灰到点不动、原因又藏在点不动的东西后面的控件，比一个还活着、
 说自己等什么开关的控件更糟。行保持可编辑，于是一整套状态可以在父开关打开之前先排好，会话两边都照收；
