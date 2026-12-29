@@ -1974,18 +1974,19 @@ class TestArpFrame(unittest.TestCase):
         progressively less occluded, so the frame mean has to travel toward the
         shadowless arm as the bias grows, and the extremes must not be the same picture.
         ``shadow.resolution`` is the second one with a stated mechanism rather than a
-        hope, and the mechanism is the taps and not the bias: ``shadow.bias`` is a world
-        distance whose conversion is ``window_per_world`` alone, so it is deliberately the
-        same number at 512 and at 4096, while every tap of ``arp_shadow_disk_tap`` is
-        counted in texels and ``arp_shadow_pcss`` converts its penumbra width by the texel
-        lane. Half the map therefore blurs the same kernel over twice the ground, which is
-        a picture difference with no bias drift in it. ``shadow.samples`` and
+        hope, and the mechanism is the taps and not the bias: the two depth lanes are packed
+        as a number of MAP TEXELS of the volume, so a coarser map buys the same compare with
+        a longer world push, while every tap of ``arp_shadow_disk_tap`` is counted in texels
+        and ``arp_shadow_pcss`` converts its penumbra width by the texel lane. Half the map
+        therefore blurs the same kernel over twice the ground and moves the boundary by the
+        texel the compare is counted in -- which is a picture difference with no bias drift in
+        it. ``shadow.samples`` and
         ``shadow.radius`` belong to the PCF kernel the default mode runs, ``shadow.mode``
         ``vsm`` is a different filter over the same map, and ``shadow.extent`` rescales the
         fitted volume, so a texel of map covers a different distance -- each a claim about
         the picture rather than about a branch.
 
-        FINDING, since resolved. This case was red at the shipped defaults for two
+        FINDING, since resolved twice. This case was red at the shipped defaults for two
         unrelated reasons, both in the stage rather than in the arm. The volume was framed
         as ``shadow.extent`` times the caster radius around the scene centre, so a 17
         degree sun moved a 1.4-unit cube's ground shadow about 4.4 world units away and
@@ -1994,11 +1995,20 @@ class TestArpFrame(unittest.TestCase):
         scene radii and by the plane's own extent. And the bias knob was packed as a raw
         world number while documented as a fraction of a scene radius, so the shipped 0.04
         read as 0.04 world units on a cube-sized scene -- enough to erase what little
-        shadow the framing had kept. It is now multiplied by the caster radius, measured
-        separately from the fitted volume so that a long shadow does not buy a long bias.
-        What the case measures at the arm above is 17898 texels for ``shadow.enable``, and
-        1227 / 5926 / 163 / 492 / 34 / 1244 texels for resolution, vsm, samples, radius,
-        normal_bias and extent respectively.
+        shadow the framing had kept. Sizing it by the caster feature next made one knob
+        value a different depth on every asset and framing -- 3.65 map texels on tier D,
+        68.3 at a 640x360 window, and pinned to the one-texel floor on tier A, where 0.0,
+        0.01 and 0.04 drew byte-identical frames -- so the two depth lanes are counted in
+        map texels now, which makes the shipped default the same 1.28-texel compare on
+        every tier, and only ``shadow.normal_bias`` keeps a scene unit: the caster feature,
+        measured separately from the fitted volume so that a long shadow does not buy a
+        long offset and a larger map does not move where a shadow falls.
+        What the arm above measures, re-run after that re-sizing: 1188 / 3290 / 660 / 1162
+        / 6683 / 2133 texels for resolution, vsm, samples, radius, normal_bias and extent,
+        and frame means 106.5587 / 106.5588 / 106.5838 for bias 0.0, 0.04 and 0.5 -- the
+        first two sit one ten-thousandth apart because 0.0 is floor-bound at one texel and
+        0.04 only buys 1.28, which is the pair the mean can barely separate; the sibling
+        case above moves 18160 texels with none brighter for ``shadow.enable``.
         """
         arms = {"ground.enable": True, "taa.enable": False,
                 "light.dir": (0.8, 0.3, -0.5)}

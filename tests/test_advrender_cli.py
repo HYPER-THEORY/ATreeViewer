@@ -828,11 +828,15 @@ class _LiveHandle(object):
 #: pinned a census count would break on the next asset.
 _CENSUS_KEYS = ("boxes_rows", "boxes_boxed", "boxes_duplicates", "boxes_distinct",
                 "boxes_kept", "boxes_dropped", "box_limit")
-_BIAS_KEYS = ("shadow_bias_texels", "shadow_bias_slope_texels", "shadow_bias_normal_texels",
-              "shadow_bias_unit", "shadow_bias_sized_by", "shadow_bias_floored",
-              "shadow_bias_texel_budget")
+_BIAS_KEYS = ("shadow_bias_texels", "shadow_bias_compare_texels", "shadow_bias_slope_texels",
+              "shadow_bias_normal_texels", "shadow_bias_unit", "shadow_bias_sized_by",
+              "shadow_bias_floored", "shadow_bias_texel_budget",
+              "shadow_bias_texels_per_unit", "shadow_bias_slope_cap")
+#: A note of the shape the stage writes, with a number no live default produces: the lane has to
+#: carry the sentence it is given, so only its arrival here is asserted, never its truth.
 _NOTE = ("shadow.bias is 34.1 map texels, past the 1 to 3 texel budget: the depth compare is "
-         "a wider distance than the caster's own feature, so a shadow detaches from what casts it")
+         "wider than the map's own quantisation error, so a receiver the light has not reached "
+         "yet answers lit and a shadow sits further down-sun than what casts it")
 #: A field no reply can name and no caller reads: a live buffer inside a tuple, plus a key that
 #: is not a string at all. Both have to be refused by the lane rather than reach a dump.
 _LIVE_FIELD = ("shadow_painted_for", ("buffer", 1))

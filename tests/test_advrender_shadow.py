@@ -32,6 +32,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import struct
 import sys
 import unittest
 
@@ -74,6 +75,12 @@ EXTENT = 2.0
 #: spends. The allocation cases ask for 2048 and 1024 because that is the property measured,
 #: and those never paint.
 MAP_RES = 128
+#: The map size the two texel-valued rows -- ``shadow.radius`` and ``shadow.vsm_blur`` -- are
+#: quoted against, so a published stop means the stop the pass runs. ``shadow.resolution`` scales
+#: both by ``res / SHADOW_RADIUS_REF``: at 128 a row of 2.0 is a 0.125 texel kernel, which is a
+#: different fact about the map than the same row at 2048, and the dead-band cases below are about
+#: the row. See :meth:`ShadowTexelRowsFollowTheMapTest`.
+REF_RES = shadow_mod.SHADOW_RADIUS_REF
 #: Tolerance on a window depth read off the map. A plane rasterises to its analytic value in
 #: float32, so this covers interpolation and format slop only: 0.01 of the window is 1.3 texels
 #: of depth at 128, against surfaces 0.33 apart.
@@ -672,12 +679,15 @@ class ShadowVolumeTest(unittest.TestCase):
             )
         self.assertAlmostEqual(float(np.linalg.norm(volume.matrix[2, :3])), scale, places=6)
 
-    def test_bias_is_a_world_distance_that_never_buys_texels_twice(self):
-        # ``arp_shadow_bias_window`` in ``arp_lib_shadow.wgsl`` mirrored: the constant and the
-        # slope term are WORLD units and the only conversion is by window_per_world. Monotone
-        # in both knobs is the property the GPU sweep measures on real texels; the reason one
-        # shadow.bias works at 512 and at 4096 is that the lanes carry no texel factor at all,
-        # which is the opposite of what this test used to assert.
+    def test_a_depth_bias_is_texels_of_the_map_and_a_normal_offset_is_a_world_push(self):
+        # ``arp_shadow_bias_window`` in ``arp_lib_shadow.wgsl`` mirrored: at read time the constant
+        # and the slope term are WORLD units and the only conversion is by window_per_world.
+        # Monotone in both knobs is the property the GPU sweep measures on real texels. What they
+        # are a fraction of is the map, not the scene: one texel of depth is the error the bias
+        # exists to beat, so the packer puts SHADOW_BIAS_TEXELS_PER_UNIT of them per knob unit at
+        # the volume's own texel size, and a coarser map therefore carries a wider world distance
+        # for the same texel count. The normal offset is the lane that keeps a world size of its
+        # own, because a map the user sharpened must not move a shadow.
         volume = shadow_mod.resolve_volume(
             STATE_BASE, light_dir=LIGHT_DIR, center=(0.0, 0.0, 0.0), scene_radius=1.0,
             resolution=MAP_RES,
@@ -685,6 +695,10 @@ class ShadowVolumeTest(unittest.TestCase):
         scale = shadow_mod.window_per_world(volume.matrix)
         slope = shadow_mod.depth_slope((0.0, 1.0, 0.0), LIGHT_DIR)
         self.assertGreater(slope, 0.0)
+        # The world distance the shipped knob packs at this map size: a count of map texels, times
+        # the volume's own texel. Every window-depth expectation below goes through this number
+        # rather than through the raw knob value, which is the substitution the law makes.
+        packed = BASE_BIAS * shadow_mod.SHADOW_BIAS_TEXELS_PER_UNIT * volume.texel_world
 
         def bias_depth(constant, slope_value):
             return (constant + constant * slope_value) * scale
@@ -706,15 +720,16 @@ class ShadowVolumeTest(unittest.TestCase):
                     * shadow_mod.window_per_world(vol.matrix))
 
         # The parameter table feeds the constant lane and the slope lane from one knob, the
-        # normal offset lane is the third term, and the fourth is a map property that no bias
-        # term multiplies. The claim this replaces read ``bias_of(vol, c, s)`` with a
+        # normal offset lane is the third term, and the fourth is the map property the first two
+        # were built from. The claim this replaces read ``bias_of(vol, c, s)`` with a
         # ``* vol.bias[3]`` factor, which mirrored a formula no shader in this build contains;
         # it stayed green only because the literal-based ``bias_depth`` above carried the same
         # stray factor, so the two wrong numbers agreed with each other.
-        self.assertEqual(volume.bias[0], BASE_BIAS)
-        self.assertEqual(volume.bias[1], BASE_BIAS)
+        wanted = packed
+        self.assertAlmostEqual(volume.bias[0], wanted, places=9)
+        self.assertAlmostEqual(volume.bias[1], wanted, places=9)
         self.assertEqual(volume.bias[3], volume.texel_world)
-        self.assertAlmostEqual(bias_of(volume, BASE_BIAS, slope), bias_depth(BASE_BIAS, slope), places=9)
+        self.assertAlmostEqual(bias_of(volume, BASE_BIAS, slope), bias_depth(packed, slope), places=9)
         # A surface facing the lamp has no slope to hide behind. A grazing one has all of it --
         # and grazing means perpendicular to the light, which (1, 0, 0) is not: LIGHT_DIR
         # normalises to (0.8, 0.6, 0), so an x facing surface sits 37 degrees off the beam and
@@ -726,26 +741,28 @@ class ShadowVolumeTest(unittest.TestCase):
         grazing = shadow_mod.depth_slope((0.6, -0.8, 0.0), LIGHT_DIR)
         self.assertGreater(grazing, 3.0)
         self.assertGreater(grazing, 1000.0 * oblique)
-        # Half the resolution doubles texel_world and changes NOTHING about the bias: same
-        # scene radius, so the same shadow.bias is the same distance on the surface, and the
-        # only thing that moves is how many map texels that distance spans. A knob whose world
-        # size followed the resolution would move the shadow when the user sharpened it.
+        # Half the resolution doubles texel_world and doubles the two depth lanes with it, because
+        # the pair is a count of those texels: the compare stays the same number of texels wide and
+        # the world distance it stands for grows with the error it beats. The normal offset is the
+        # lane that does not follow, and that is the whole difference between the two.
         coarse = shadow_mod.resolve_volume(
             STATE_BASE, light_dir=LIGHT_DIR, center=(0.0, 0.0, 0.0), scene_radius=1.0,
             resolution=MAP_RES // 2,
         )
         self.assertAlmostEqual(coarse.bias[3], 2.0 * volume.bias[3], places=8)
-        for lane in (0, 1, 2):
-            self.assertAlmostEqual(coarse.bias[lane], volume.bias[lane], places=9)
+        for lane in (0, 1):
+            self.assertAlmostEqual(coarse.bias[lane], 2.0 * volume.bias[lane], places=9)
+        self.assertAlmostEqual(coarse.bias[2], volume.bias[2], places=9)
         self.assertAlmostEqual(bias_of(coarse, BASE_BIAS, slope),
-                               bias_of(volume, BASE_BIAS, slope), places=9)
-        # Bias measured in texels is the quantity that does move, by exactly the ratio of the
-        # two texel sizes -- the statement the old "bias grows with resolution" comment made in
-        # the wrong direction.
+                               2.0 * bias_of(volume, BASE_BIAS, slope), places=9)
+        # The texel count is the quantity that does not move, which is what makes the row a depth
+        # control rather than a resolution control. It is the statement the old "the bias is a
+        # world distance" comment made about the wrong lane.
         def span(vol):
             return vol.bias[0] / vol.texel_world
-        self.assertAlmostEqual(span(coarse), 0.5 * span(volume), places=6)
-        self.assertGreater(span(volume), span(coarse))
+        self.assertAlmostEqual(span(coarse), span(volume), places=6)
+        self.assertAlmostEqual(span(volume),
+                               BASE_BIAS * shadow_mod.SHADOW_BIAS_TEXELS_PER_UNIT, places=6)
         # And the clamp never engages here, so the mirror above is the whole law rather than
         # the saturated branch of it. The cap is read from the shader text, so moving it in
         # WGSL moves this expectation on the same edit.
@@ -850,12 +867,15 @@ class ShadowVolumeTest(unittest.TestCase):
         self.assertEqual(tuple(wide.bias), tuple(wide.bias_effective))
         self.assertAlmostEqual(wide.bias_texels[0], wide.bias[0] / wide.texel_world, places=6)
 
-    def test_a_caster_box_is_the_unit_the_bias_knobs_are_fractions_of(self):
-        # A bias has to stay small against the thing it clears, so the knob is a fraction of the
-        # thinnest casting feature and not of the scene: 0.04 of a canopy is a distance several
+    def test_a_caster_box_sizes_the_normal_offset_and_not_the_depth_lanes(self):
+        # An offset has to stay small against the thing it clears, so the row is a fraction of the
+        # thinnest casting feature and not of the scene: 0.25 of a canopy is a distance several
         # leaf-card thicknesses wide, which is a shadow that leaves its leaf. Rows with no indices
         # and rows with no box -- the analytic ground plane, which receives and never casts --
         # answer nothing, and a set of nothing but those answers None so the caller falls back.
+        # What the two depth lanes get from here is nothing: they are a count of map texels, and
+        # letting a scene measurement size them is what made one knob value mean 3.65 texels on
+        # one framing, 2.008 on another and 68.3 at a third window size.
         class _Boxed(object):
             __slots__ = ("index_count", "analytic", "world_box")
 
@@ -885,33 +905,59 @@ class ShadowVolumeTest(unittest.TestCase):
         self.assertIsNone(shadow_mod.caster_feature_size(_Set([ground, unmeasured])))
         self.assertIsNone(shadow_mod.caster_feature_size(_Set([])))
         self.assertIsNone(shadow_mod.caster_feature_size(None))
-        # And the feature is what the two knobs multiply, in place of the radius the caller named,
-        # while a feature that is not a measurement (0.0, negative, NaN, a string) keeps the
-        # radius rather than packing a bias of zero.
+        # And the feature is what the normal offset multiplies, in place of the radius the caller
+        # named, while a feature that is not a measurement (0.0, negative, NaN, a string, an
+        # infinity) keeps the radius rather than packing an offset of zero. The depth lanes are the
+        # same volume for every one of those, which is the whole point of the split.
         volume = shadow_mod.resolve_volume(
             dict(STATE_BASE, **{"shadow.bias": 0.5, "shadow.normal_bias": 0.25}),
             light_dir=LIGHT_DIR, center=(0.0, 0.0, 0.0), scene_radius=1.0,
             resolution=MAP_RES, bias_radius=1.3, bias_feature=0.02,
         )
-        self.assertAlmostEqual(volume.bias[0], 0.5 * 0.02, places=9)
+        texel = shadow_mod.texel_world_size(volume.extent, 1.0, MAP_RES)
+        self.assertEqual(texel, volume.texel_world)
+        self.assertAlmostEqual(volume.bias[0],
+                               0.5 * shadow_mod.SHADOW_BIAS_TEXELS_PER_UNIT * texel, places=9)
+        self.assertAlmostEqual(volume.bias[1], volume.bias[0], places=9)
         self.assertAlmostEqual(volume.bias[2], 0.25 * 0.02, places=9)
         for not_a_size in (0.0, -1.0, float("nan"), "wide", float("inf")):
             kept = shadow_mod.resolve_volume(
-                dict(STATE_BASE, **{"shadow.bias": 0.5}),
+                dict(STATE_BASE, **{"shadow.bias": 0.5, "shadow.normal_bias": 0.25}),
                 light_dir=LIGHT_DIR, center=(0.0, 0.0, 0.0), scene_radius=1.0,
                 resolution=MAP_RES, bias_radius=1.3, bias_feature=not_a_size,
             )
-            self.assertAlmostEqual(kept.bias[0], 0.5 * 1.3, places=9, msg=repr(not_a_size))
-        # The sub-texel case is why the budget's low end is the floor: a feature the map cannot
-        # resolve is reported as floored, not packed as a distance that compares to nothing.
-        tiny = shadow_mod.resolve_volume(
-            dict(STATE_BASE, **{"shadow.bias": 0.02}),
-            light_dir=LIGHT_DIR, center=(0.0, 0.0, 0.0), scene_radius=1.0,
+            self.assertAlmostEqual(kept.bias[2], 0.25 * 1.3, places=9, msg=repr(not_a_size))
+            self.assertAlmostEqual(kept.bias[0], volume.bias[0], places=9,
+                                   msg="an unreadable caster size reached the depth lane")
+        # The floor is a knob value rather than a scene measurement: under
+        # SHADOW_BIAS_TEXEL_FLOOR / SHADOW_BIAS_TEXELS_PER_UNIT of shadow.bias the compare is one
+        # texel whatever the caster list says, so the budget's low end and the floor are one number
+        # and a feature the map cannot resolve is no longer a way to arrive at it.
+        self.assertAlmostEqual(
+            shadow_mod.SHADOW_BIAS_TEXEL_FLOOR / shadow_mod.SHADOW_BIAS_TEXELS_PER_UNIT,
+            0.03125, places=9)
+        for feature in (0.02, None, 4.0):
+            tiny = shadow_mod.resolve_volume(
+                dict(STATE_BASE, **{"shadow.bias": 0.02}),
+                light_dir=LIGHT_DIR, center=(0.0, 0.0, 0.0), scene_radius=1.0,
+                resolution=MAP_RES, bias_feature=feature,
+            )
+            self.assertLess(tiny.bias[0], tiny.texel_world, repr(feature))
+            self.assertTrue(tiny.bias_floored, repr(feature))
+            self.assertAlmostEqual(tiny.bias_texels[0], shadow_mod.SHADOW_BIAS_TEXEL_FLOOR,
+                                   places=6, msg=repr(feature))
+        # Above it the row is live, at the default and unbudgeted by any fit: the same number of
+        # texels the constant names, inside the band the stage quotes.
+        live = shadow_mod.resolve_volume(
+            STATE_BASE, light_dir=LIGHT_DIR, center=(0.0, 0.0, 0.0), scene_radius=1.0,
             resolution=MAP_RES, bias_feature=0.02,
         )
-        self.assertLess(tiny.bias[0], tiny.texel_world)
-        self.assertTrue(tiny.bias_floored)
-        self.assertAlmostEqual(tiny.bias_texels[0], shadow_mod.SHADOW_BIAS_TEXEL_FLOOR, places=6)
+        self.assertFalse(live.bias_floored)
+        low, high = shadow_mod.SHADOW_BIAS_TEXEL_BUDGET
+        self.assertAlmostEqual(live.bias_texels[0],
+                               BASE_BIAS * shadow_mod.SHADOW_BIAS_TEXELS_PER_UNIT, places=6)
+        self.assertGreaterEqual(live.bias_texels[0], low)
+        self.assertLessEqual(live.bias_texels[0], high)
 
 
 class HizTableTest(unittest.TestCase):
@@ -1093,6 +1139,7 @@ class ArpLibraryTest(unittest.TestCase):
             "arp_shadow_moment_load",
             "arp_shadow_blur_axis",
             "arp_shadow_chebyshev",
+            "arp_shadow_gaussian_tail",
             "arp_shadow_vsm_bounds",
             "arp_shadow_vsm_visibility",
             "arp_shadow_vsm",
@@ -1419,9 +1466,41 @@ class ShadowVariantTest(unittest.TestCase):
         self.assertIn("if (clip < 0.0) {", body, "a silent row must cut nothing")
         self.assertIn("return alpha < clip;", body, "the comparison runs the wrong way")
         self.assertIn("ShadowMaterial.standard.x", body, "alpha_clip is not lane 4")
-        self.assertIn("return false;", body.split("model == ARP_SHADOW_MODEL_LEAVES", 1)[-1][:80])
         self.assertIn("textureSampleLevel(ShadowBaseColorMap, ShadowMapSampler, in.uv, 0.0).a", body)
         self.assertIn("record.color_a_data == ARP_SHADOW_A_DATA_OPACITY", body)
+        # A Megaplant row is the class the single-rule version missed: the shading path forces
+        # its alpha to 1 and ignores alpha_clip, so "mirror the shading rule" answered "cut
+        # nothing" and every leaf card wrote its rectangle -- the canopy sheet. The map now
+        # follows the atlas alpha lane, which is the silhouette such a row actually has, and
+        # the branch has to read in the order the law states it: a row without a declared map
+        # keeps the old answer (its silhouette is its geometry and cutting it would be a guess),
+        # at or above the margin clip stands, zero is cut, and the partial band is dithered by
+        # the world position hash with expected kept coverage equal to the atlas alpha. The
+        # window runs from the model test to the standard row's alpha, so a rearranged branch
+        # still has to carry all five answers in the megaplant half.
+        megaplant = body.split("model == ARP_SHADOW_MODEL_LEAVES", 1)[-1].split(
+            "var alpha = ShadowMaterial.base_color.a;", 1)[0]
+        self.assertTrue(megaplant, "the standard row's alpha is read before the model test")
+        self.assertIn("if (!has_map) {", megaplant,
+                      "a megaplant row without a map has no atlas lane to follow")
+        self.assertIn("return false;", megaplant)
+        self.assertIn("if (a >= ARP_SHADOW_MARGIN_CLIP) {", megaplant,
+                      "the margin clip comparison is missing")
+        self.assertIn("if (a <= 0.0) {", megaplant, "the zero alpha fast path is missing")
+        self.assertIn("return arp_hash3(in.world.x, in.world.y, in.world.z) > a;", megaplant,
+                      "the partial band must be dithered, not hard-cut or kept")
+        # The margin threshold is not a second copy of the user knob -- the stage binds no
+        # frame block -- so it is a stage constant, and it mirrors materials_gpu's
+        # DEFAULT_ALPHA_CLIP: the number the same atlas would cut at through the standard
+        # path. A drift either way is a shadow whose leaf edge sits at a different alpha
+        # than the screen's.
+        clip_line = re.search(
+            r"(?m)^const[ \t]+ARP_SHADOW_MARGIN_CLIP[ \t]*:[ \t]*f32[ \t]*=[ \t]*([^;\n]+);",
+            source)
+        self.assertIsNotNone(clip_line, "ARP_SHADOW_MARGIN_CLIP is not declared")
+        from atreeviewer.render import materials_gpu
+        self.assertEqual(float(clip_line.group(1)), float(materials_gpu.DEFAULT_ALPHA_CLIP),
+                         "the margin clip no longer mirrors the standard path's default")
         # Both geometry entry points cut, or the depth map and the moment map disagree about which
         # fragments exist and switching shadow.filter changes the silhouette as well as the blur.
         self.assertEqual(len(re.findall(r"if \(arp_shadow_clipped\(in\)\) \{\s*discard;", source)), 2)
@@ -3227,6 +3306,459 @@ class ShadowFrameTest(_DeviceCase):
                         "turning the shadow on brightened %d texels by more than 8 luma" % brighter)
 
 
+class ShadowFeatureCacheTest(_DeviceCase):
+    """The caster-feature walk is memoised, and the memo answers exactly the walk.
+
+    :func:`caster_feature_size` is O(records) with an ``np.asarray`` and a ``np.min`` per
+    record, so ``ShadowStage.encode`` caches the answer behind change detection. The two
+    things this class owes the covenant: a steady session must stop re-deriving the value
+    (that is the milliseconds the cache exists for), and every change the routing names --
+    the light direction, then the scene's content -- must re-derive it, with the recomputed
+    value equal to what an uncached walk of the same casters answers. Every case renders
+    real frames through the shipped renderer, and the fresh derivation is the module
+    function itself called on the draw set the stage was last handed, captured by wrapping
+    the module seam the stage reaches the walk through.
+
+    The fixture is :class:`ShadowFrameTest`'s wall and cube, chosen for a second reason:
+    the wall is a flat plane, so its box has zero thickness and the walk skips it, while
+    the cube is a 0.35-half solid. With both casters the walk answers the cube's thickness;
+    with the cube removed the walk answers ``None`` -- a scene change that moves the answer,
+    not only the key.
+    """
+
+    def setUp(self):
+        super().setUp()
+        from atreeviewer.render import _fake, camera_util
+        from atreeviewer.render.advrender import params as params_mod
+        from atreeviewer.render.geometry import RenderItem
+
+        self._fake = _fake
+        self._RenderItem = RenderItem
+        self.device = _STATE["device"]
+        self._ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        self._materials = _fake.material_table(count=1)
+        self._wall = _fake.uv_plane_geometry(representation_index=10, half_x=FRAME_HALF_X,
+                                             half_y=FRAME_HALF_Y, z=FRAME_WALL_Z)
+        self._cube = _fake.cube_geometry(representation_index=11, half=FRAME_CUBE_HALF)
+        corners = [np.asarray(geometry.bounds, np.float32).reshape(2, 3)
+                   for geometry in (self._wall, self._cube)]
+        bounds = np.stack([np.minimum(corners[0][0], corners[1][0]),
+                           np.maximum(corners[0][1], corners[1][1])])
+        camera = camera_util.fit_view(bounds, float(FRAME_WIDTH) / float(FRAME_HEIGHT))
+        self._camera = camera
+        norm = math.sqrt(sum(component * component for component in FRAME_LIGHT))
+        self._light = tuple(component / norm for component in FRAME_LIGHT)
+        state = dict(params_mod.defaults())
+        state.update({
+            "light.dir": self._light,
+            "ground.enable": False,
+            "taa.enable": False,
+            "shadow.resolution": 512,
+        })
+        self._state = state
+        # The seam recorder. The stage reaches the walk through the module name, so this
+        # wrapper sees every walk the stage does and none of the frames it now skips, and
+        # it keeps the draw set each walk was handed -- what the fresh uncached derivation
+        # below runs on. Restored in the cleanup so no other case meets the wrapper.
+        self._walked_draws = []
+        self._original_cfs = shadow_mod.caster_feature_size
+
+        def _record(draws):
+            self._walked_draws.append(draws)
+            return self._original_cfs(draws)
+
+        shadow_mod.caster_feature_size = _record
+        self.addCleanup(self._restore_seam)
+
+    def _restore_seam(self):
+        shadow_mod.caster_feature_size = self._original_cfs
+
+    def _session(self, with_cube):
+        from atreeviewer.render.offscreen import make_renderer
+
+        renderer = make_renderer(FRAME_WIDTH, FRAME_HEIGHT, device=self.device)
+        self.addCleanup(renderer.dispose)
+        items = [self._RenderItem(
+            geo=renderer.geometry_cache.upload(self._wall, self._ident), node=20,
+            representation_index=10)]
+        if with_cube:
+            items.append(self._RenderItem(
+                geo=renderer.geometry_cache.upload(self._cube, self._ident), node=11,
+                representation_index=11))
+        renderer.set_materials(self._materials)
+        renderer.set_items(items)
+        renderer.set_camera(*self._camera[:3])
+        renderer.set_arp_params(dict(self._state))
+        renderer.set_arp_enabled(True)
+        return renderer
+
+    def _render(self, renderer):
+        from atreeviewer.render.offscreen import render_to_array
+
+        pixels = render_to_array(renderer)
+        self.assertEqual(pixels.shape, (FRAME_HEIGHT, FRAME_WIDTH, 4))
+        return pixels
+
+    def _stage(self, renderer):
+        stage = renderer._arp.stage("shadow")
+        self.assertIsNotNone(stage, "the frame carried no shadow stage to read")
+        return stage
+
+    def _published(self, stage):
+        value = stage.stats().get("shadow_feature")
+        self.assertIsNotNone(value,
+                             "the stage published no caster feature at all: %s"
+                             % stage.stats())
+        return value
+
+    def test_01_a_steady_session_walks_once_and_caches_the_rest(self):
+        renderer = self._session(True)
+        self._render(renderer)
+        stage = self._stage(renderer)
+        stats = stage.stats()
+        self.assertEqual(stats.get("shadow_feature_walks"), 1,
+                         "the first frame did not walk the casters: %s" % stats)
+        self.assertEqual(stats.get("shadow_feature_hits"), 0,
+                         "the first frame hit a cache nothing had filled: %s" % stats)
+        published = self._published(stage)
+        fresh = self._original_cfs(self._walked_draws[-1])
+        self.assertEqual(published, round(float(fresh), 6),
+                         "the published feature is not the walk's own answer")
+        # The second frame of an unchanged session must not pay the walk again.
+        self._render(renderer)
+        stats = stage.stats()
+        self.assertEqual(stats.get("shadow_feature_walks"), 1,
+                         "an unchanged frame re-derived the caster feature: %s" % stats)
+        self.assertEqual(stats.get("shadow_feature_hits"), 1,
+                         "the second frame did not take the cached answer: %s" % stats)
+        self.assertEqual(self._published(stage), published,
+                         "the cached value drifted without any input moving")
+
+    def test_02_a_light_change_invalidates_the_cache(self):
+        renderer = self._session(True)
+        self._render(renderer)
+        stage = self._stage(renderer)
+        self.assertEqual(stage.stats().get("shadow_feature_walks"), 1)
+        before = self._published(stage)
+        # Rotate the light well away from the fixture's own, through the same door a panel
+        # push uses. A caster box does not depend on the light, so the recomputed value
+        # must still equal the fresh derivation -- the point of the assert is that the
+        # cache answers for the *new* key rather than replaying the old value.
+        moved = (self._light[2], self._light[0], self._light[1])
+        norm = math.sqrt(sum(component * component for component in moved))
+        state = dict(self._state)
+        state["light.dir"] = tuple(component / norm for component in moved)
+        renderer.set_arp_params(state)
+        self._render(renderer)
+        stats = stage.stats()
+        self.assertEqual(stats.get("shadow_feature_walks"), 2,
+                         "a light change did not re-derive the caster feature: %s" % stats)
+        fresh = self._original_cfs(self._walked_draws[-1])
+        self.assertEqual(self._published(stage), round(float(fresh), 6),
+                         "the recomputed feature is not the uncached derivation")
+
+    def test_03_a_scene_change_invalidates_the_cache_and_moves_the_answer(self):
+        renderer = self._session(True)
+        self._render(renderer)
+        stage = self._stage(renderer)
+        with_cube = self._published(stage)
+        fresh = self._original_cfs(self._walked_draws[-1])
+        self.assertEqual(with_cube, round(float(fresh), 6))
+        self.assertAlmostEqual(with_cube, 2.0 * FRAME_CUBE_HALF, places=5,
+                               msg="the cube's own thickness is not what the walk answered")
+        # Drop the cube: a new draw set, a new content revision, and a walk whose answer
+        # genuinely changes -- the flat wall has no thickness, so the walk answers None and
+        # the caller falls back to the scene radius.
+        renderer.set_items([self._RenderItem(
+            geo=renderer.geometry_cache.upload(self._wall, self._ident), node=20,
+            representation_index=10)])
+        self._render(renderer)
+        stats = stage.stats()
+        self.assertEqual(stats.get("shadow_feature_walks"), 2,
+                         "a scene change did not re-derive the caster feature: %s" % stats)
+        fresh = self._original_cfs(self._walked_draws[-1])
+        self.assertIsNone(fresh,
+                          "the wall-only walk should skip a zero-thickness caster: %r" % fresh)
+        self.assertIsNone(stage.stats().get("shadow_feature"),
+                          "the scene change left the previous scene's feature published: %s"
+                          % stage.stats())
+
+    def test_04_reset_drops_the_cache_with_the_map_key(self):
+        renderer = self._session(True)
+        self._render(renderer)
+        stage = self._stage(renderer)
+        self.assertEqual(stage.stats().get("shadow_feature_walks"), 1)
+        # A cache-dropping action refuses to vouch for the map's contents; the feature
+        # cache rides the same covenant, so the next frame re-derives even though the
+        # steady key is unchanged.
+        stage.reset("the case asked")
+        self._render(renderer)
+        stats = stage.stats()
+        self.assertEqual(stats.get("shadow_feature_walks"), 2,
+                         "a reset did not drop the caster-feature cache: %s" % stats)
+        fresh = self._original_cfs(self._walked_draws[-1])
+        self.assertEqual(self._published(stage), round(float(fresh), 6))
+
+
+#: The margin cutout fixture. The card is a UV plane whose u sweeps with world x, so a
+#: texture split down its middle cuts the card down the middle too; the wall behind it is
+#: deliberately small, because the wall's own depth spread along the tilted light grows with
+#: its width and a spread wider than the card-to-wall separation would overlap the card's
+#: depth range in the map. With these sizes the card occupies depths [0.0, 0.18] of the map's
+#: range and the wall [0.60, 1.0], so one threshold separates them with room on both sides.
+CUT_WALL_Z = -1.5
+CUT_WALL_HALF_X = 1.2
+CUT_WALL_HALF_Y = 0.9
+CUT_CARD_HALF = 0.35
+CUT_CARD_Z = 0.0
+CUT_WIDTH, CUT_HEIGHT = 320, 240
+CUT_MAP_RES = 512
+
+
+class ShadowMarginCutoutTest(_DeviceCase):
+    """The megaplant margin law reaches the map, measured in the map and not on screen.
+
+    ``arp_shadow_clipped`` used to answer "cut nothing" for the whole Megaplant class,
+    which made the tier D canopy's shadow map a sheet of card rectangles. The map now
+    follows the atlas alpha lane -- at or above ``ARP_SHADOW_MARGIN_CLIP`` the texel
+    stands, zero is cut, the partial band is dithered by the world position hash. A screen
+    comparison cannot isolate this, because the shading path never clips a Megaplant row:
+    the frame looks the same whatever the map does. So every claim here is read straight
+    out of the painted map through the stage's own ``readback("copy")``, with one caster
+    card whose texture is the only thing that moves between frames.
+
+    Each frame runs in its own renderer, one frame per fresh session, the shape
+    ``ShadowFrameTest`` documents: the map itself is a plain raster of fixed geometry and
+    reproducible byte for byte, which is what the identity assertions below lean on.
+    """
+
+    def setUp(self):
+        super().setUp()
+        import shutil
+        import tempfile
+
+        from atreeviewer.render import _fake, camera_util
+        from atreeviewer.render.advrender import params as params_mod
+        from atreeviewer.render.geometry import RenderItem
+
+        self._RenderItem = RenderItem
+        self.device = _STATE["device"]
+        self._ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        self._wall = _fake.uv_plane_geometry(representation_index=10,
+                                             half_x=CUT_WALL_HALF_X, half_y=CUT_WALL_HALF_Y,
+                                             z=CUT_WALL_Z)
+        self._card = _fake.uv_plane_geometry(representation_index=11,
+                                             half_x=CUT_CARD_HALF, half_y=CUT_CARD_HALF,
+                                             z=CUT_CARD_Z)
+        # The card's two triangles both read material row 1; the wall stays on row 0, whose
+        # standard no-map silent-clip row the old and the new law answer identically.
+        self._card.element_material = np.array([1, 1], np.uint32)
+        corners = [np.asarray(geometry.bounds, np.float32).reshape(2, 3)
+                   for geometry in (self._wall, self._card)]
+        bounds = np.stack([np.minimum(corners[0][0], corners[1][0]),
+                           np.maximum(corners[0][1], corners[1][1])])
+        camera = camera_util.fit_view(bounds, float(CUT_WIDTH) / float(CUT_HEIGHT))
+        self._camera = camera
+        norm = math.sqrt(sum(component * component for component in FRAME_LIGHT))
+        self._light = tuple(component / norm for component in FRAME_LIGHT)
+        state = dict(params_mod.defaults())
+        state.update({
+            "light.dir": self._light,
+            "ground.enable": False,
+            "taa.enable": False,
+            "shadow.resolution": CUT_MAP_RES,
+        })
+        self._state = state
+        self._wall_row = {"name": "wall", "base_color": (1.0, 1.0, 1.0, 1.0)}
+        # Three 64x64 atlases: fully transparent, fully opaque, and a uniform partial band
+        # at 0.2 -- below the margin clip, above zero, so only the dither answers for it.
+        # The RGB is white everywhere so the alpha lane is the only thing that varies.
+        self._texdir = tempfile.mkdtemp(prefix="arp4-cutout-")
+        self.addCleanup(shutil.rmtree, self._texdir, ignore_errors=True)
+        from PIL import Image
+
+        def atlas(name, alpha_field):
+            image = np.empty((64, 64, 4), np.uint8)
+            image[:, :, :3] = 255
+            image[:, :, 3] = np.full((64, 64), int(alpha_field), np.uint8) \
+                if np.isscalar(alpha_field) else np.asarray(alpha_field, np.uint8)
+            path = os.path.join(self._texdir, name)
+            Image.fromarray(image, "RGBA").save(path)
+            return path
+
+        self._clear_png = atlas("clear.png", 0)
+        self._veil_png = atlas("veil.png", 51)
+        # Split down the middle in u: the card's u sweeps with world x, so the u<0.5 half
+        # of the card reads the transparent half and the u>0.5 half the opaque one. Two
+        # seam columns sample a blend of the two, which the half claim's tolerance covers.
+        split_field = np.zeros((64, 64), np.uint8)
+        split_field[:, 32:] = 255
+        self._split_png = atlas("split.png", split_field)
+        self._rows = {
+            # Megaplant, no map: the old answer, kept on purpose.
+            "nocut": {"name": "card", "model": "megaplant_leaves",
+                      "base_color": (1.0, 1.0, 1.0, 1.0)},
+            # Megaplant, fully transparent atlas: every fragment stands on margin.
+            "gone": {"name": "card", "model": "megaplant_leaves",
+                     "base_color": (1.0, 1.0, 1.0, 1.0),
+                     "base_color_map_path": self._clear_png},
+            # Megaplant, half the atlas transparent: the cut is half the card.
+            "split": {"name": "card", "model": "megaplant_leaves",
+                      "base_color": (1.0, 1.0, 1.0, 1.0),
+                      "base_color_map_path": self._split_png},
+            # Megaplant, uniform 0.2 atlas: the dithered partial band.
+            "veil": {"name": "card", "model": "megaplant_leaves",
+                     "base_color": (1.0, 1.0, 1.0, 1.0),
+                     "base_color_map_path": self._veil_png},
+            # Standard, silent clip, no map: the conservative answer, unchanged.
+            "silent": {"name": "card", "base_color": (1.0, 1.0, 1.0, 1.0)},
+            # Standard, silent clip, transparent map: silence beats the map.
+            "silent_map": {"name": "card", "base_color": (1.0, 1.0, 1.0, 1.0),
+                           "base_color_map_path": self._clear_png},
+            # Standard, own clip, transparent map: the row's own threshold governs.
+            "clip": {"name": "card", "alpha_clip": 0.333,
+                     "base_color": (1.0, 1.0, 1.0, 1.0),
+                     "base_color_map_path": self._clear_png},
+        }
+
+    def _map(self, card_row):
+        """One ARP frame; the painted depth map, read through the stage's own door."""
+        from atreeviewer.render.offscreen import make_renderer, render_to_array
+
+        renderer = make_renderer(CUT_WIDTH, CUT_HEIGHT, device=self.device)
+        self.addCleanup(renderer.dispose)
+        items = [
+            self._RenderItem(geo=renderer.geometry_cache.upload(self._wall, self._ident),
+                             node=20, representation_index=10),
+            self._RenderItem(geo=renderer.geometry_cache.upload(self._card, self._ident),
+                             node=21, representation_index=11),
+        ]
+        # A table before the items, always: ``_rebuild_draws`` drops every range whose
+        # material group is missing (the reason ``ShadowFrameTest`` orders it the same way).
+        renderer.set_materials([self._wall_row, card_row])
+        renderer.set_items(items)
+        renderer.set_camera(*self._camera[:3])
+        renderer.set_arp_params(self._state)
+        renderer.set_arp_enabled(True)
+        pixels = render_to_array(renderer)
+        self.assertEqual(pixels.shape, (CUT_HEIGHT, CUT_WIDTH, 4))
+        stage = renderer._arp.stage("shadow")
+        self.assertIsNotNone(stage, "the frame built no shadow stage")
+        field = stage.readback("copy")
+        self.assertEqual(field.shape, (CUT_MAP_RES, CUT_MAP_RES), field.shape)
+        return field
+
+    def _near(self, field, threshold):
+        """Texels the card's plane reached: depths shallower than the wall can answer."""
+        return field < threshold
+
+    def _threshold(self, control, wall_only):
+        """The midpoint of the depth gap between the card's range and the wall's range.
+
+        The card stands a full 1.5 world units in front of the wall along the light and the
+        wall is small enough that its own tilt spans less than that, so the card's deepest
+        texel is still far shallower than the wall's shallowest. The midpoint of the two
+        minima is inside that gap with room on both sides, and both premises are asserted
+        by the callers rather than assumed.
+        """
+        card_shallowest = float(control.min())
+        wall_shallowest = float(wall_only.min())
+        self.assertLess(card_shallowest, wall_shallowest,
+                        "the card's depth range does not sit in front of the wall's")
+        return 0.5 * (card_shallowest + wall_shallowest)
+
+    def test_01_the_transparent_half_of_the_atlas_stops_writing(self):
+        """A card whose atlas is opaque on one half and margin on the other writes half a card.
+
+        The u=0.5 line of the card maps to a line in light space -- the ortho light transform
+        is affine -- so the two texture halves cover equal areas of the map and the kept
+        fraction of the card's own footprint is one half, up to rasterisation edge effects.
+        """
+        control = self._map(self._rows["nocut"])
+        split = self._map(self._rows["split"])
+        wall_only = self._map(self._rows["gone"])
+        threshold = self._threshold(control, wall_only)
+        card_all = self._near(control, threshold)
+        card_kept = self._near(split, threshold)
+        # Premise: the wall alone never dips under the threshold, and the card's own
+        # footprint is a population worth halving.
+        self.assertEqual(int(self._near(wall_only, threshold).sum()), 0,
+                         "the wall's depths reached into the card's range")
+        self.assertGreaterEqual(int(card_all.sum()), 800,
+                                "the card wrote only %d texels: too few to halve" % int(card_all.sum()))
+        fraction = float(card_kept.sum()) / float(card_all.sum())
+        self.assertGreater(fraction, 0.35,
+                           "the opaque half did not survive: %.3f of the card kept" % fraction)
+        self.assertLess(fraction, 0.65,
+                        "the margin half did not stop writing: %.3f of the card kept" % fraction)
+        # And where the law kept the card it wrote the very depth the control wrote: the
+        # cutout changed which fragments exist, never the depth of a fragment that exists.
+        self.assertTrue(np.array_equal(split[card_kept], control[card_kept]),
+                        "the kept half's depths differ from the uncut card's")
+
+    def test_02_a_card_without_a_map_still_writes_its_whole_rectangle(self):
+        """The rows the new law does not answer for keep the old answer, byte for byte.
+
+        A Megaplant row with no declared map has no atlas lane to follow, so it cuts
+        nothing; a standard row that declares no threshold cuts nothing. Those two rows
+        answered identically before the margin law existed and must still: the map of the
+        one is the map of the other.
+        """
+        megaplant_bare = self._map(self._rows["nocut"])
+        standard_silent = self._map(self._rows["silent"])
+        self.assertTrue(np.array_equal(megaplant_bare, standard_silent),
+                        "a bare Megaplant row and a silent standard row disagree about "
+                        "which fragments exist: worst %.6f"
+                        % float(np.abs(megaplant_bare - standard_silent).max()))
+
+    def test_03_the_partial_band_is_dithered_not_cut_or_kept(self):
+        """A uniform 0.2 atlas keeps about a fifth of its footprint, not all and not none.
+
+        Hard answers are the two failure modes this law was written to avoid: a hard cut at
+        the margin clip would erase the band entirely, a pass-through would write it solid.
+        The dither keeps expected coverage equal to the atlas alpha, which the map's own
+        texel population measures directly.
+        """
+        control = self._map(self._rows["nocut"])
+        veil = self._map(self._rows["veil"])
+        wall_only = self._map(self._rows["gone"])
+        threshold = self._threshold(control, wall_only)
+        card_all = self._near(control, threshold)
+        self.assertEqual(int(self._near(wall_only, threshold).sum()), 0,
+                         "the wall's depths reached into the card's range")
+        self.assertGreaterEqual(int(card_all.sum()), 800,
+                                "the card wrote only %d texels: too few to sample a fifth"
+                                % int(card_all.sum()))
+        fraction = float(self._near(veil, threshold).sum()) / float(card_all.sum())
+        self.assertGreater(fraction, 0.08,
+                           "the 0.2 band was cut nearly solid: %.3f kept" % fraction)
+        self.assertLess(fraction, 0.35,
+                        "the 0.2 band was kept nearly whole: %.3f kept" % fraction)
+        # Where a dithered fragment survived, it wrote the control's own depth.
+        kept = self._near(veil, threshold)
+        self.assertTrue(np.array_equal(veil[kept], control[kept]),
+                        "the dithered survivors' depths differ from the uncut card's")
+
+    def test_04_the_standard_row_keeps_its_own_law(self):
+        """The restructure moved no byte for the rows the old rule already answered.
+
+        A standard row with its own threshold still cuts on it; a standard row that declares
+        nothing still cuts nothing even when it carries a map. Both claims are byte identity
+        against the frames the other tests measured, because the geometry and the transforms
+        are the same and only the card's material row moves.
+        """
+        control = self._map(self._rows["nocut"])
+        wall_only = self._map(self._rows["gone"])
+        silent_map = self._map(self._rows["silent_map"])
+        clipped = self._map(self._rows["clip"])
+        self.assertTrue(np.array_equal(silent_map, control),
+                        "a silent standard row with a map cut something: worst %.6f"
+                        % float(np.abs(silent_map - control).max()))
+        self.assertTrue(np.array_equal(clipped, wall_only),
+                        "a standard row with its own threshold kept fragments the row cuts: "
+                        "worst %.6f" % float(np.abs(clipped - wall_only).max()))
+
+
 class _EdgeTexture(object):
     """A foreign shadow attachment: only ``size`` and ``format`` are ever read off it."""
 
@@ -3414,9 +3946,16 @@ class ShadowResolutionSwitchTest(_DeviceCase):
     * unmodified code, 2048 -> 512: the stage's texture stayed 2048 while the pool's became 512,
       the two shared no object, 7364 texels moved with EVERY one of them darker, mean luma
       -12.47, and 512, 1024 and 4096 drew three byte identical frames.
-    * fixed: the stage holds the pool's texture at every edge, 512 moves 70 texels (32 darker,
-      38 brighter, mean +0.008), 1024 moves 36, 4096 moves 15, going back to 2048 restores the
-      original frame bit for bit.
+    * fixed, with ``shadow.bias`` still sized in world units: the stage holds the pool's texture
+      at every edge, 512 moves 70 texels (32 darker, 38 brighter, mean +0.008), 1024 moves 36,
+      4096 moves 15, going back to 2048 restores the original frame bit for bit.
+    * and again after the depth lanes were re-counted in map texels (the last three figures are
+      the ones a run reproduces today, and the 4096 row is the one that grew): 512 moves 55
+      texels, 24 darker against 31 brighter, mean +0.0037, 1024 moves 26, 10 against 16, mean
+      +0.0010, 4096 moves 284, 283 against 1, mean -0.0065. A finer map now buys a finer texel
+      and the packed compare is a number of texels, so its world push shrinks with the edge and
+      the near edge of the shadow advances -- which is the coupling
+      :data:`shadow_mod.SHADOW_BIAS_TEXELS_PER_UNIT` states out loud instead of hiding.
     """
 
     #: The non-default choices ``params.py`` offers, coarse first.
@@ -3558,18 +4097,41 @@ class ShadowResolutionSwitchTest(_DeviceCase):
         """A coarser edge has to change the picture, and change it like an edge does.
 
         Three things at once, because "different" is not "fixed". The frame must differ from the
-        2048 frame at all (the switch reached the picture); the difference must shrink as the
-        edge grows (it is quantisation, and finer maps quantise less); and it must be balanced
-        between darker and brighter, because the broken frame sampled an attachment nobody
-        painted, which moves the whole receiver one way only. Measured after the fix at 512:
-        70 texels, 32 darker against 38 brighter, mean +0.008 luma. Measured before it: 7364
-        texels, 7364 darker against 0 brighter, mean -12.47 luma, and three identical frames.
+        2048 frame at all (the switch reached the picture); the difference must be small where it
+        lands, because the broken frame sampled an attachment nobody painted; and the deviation at
+        a finer edge must be a shadow edge moving, not a receiver relighting. Measured at 512
+        when the resolution fix landed, with the bias still sized in world units: 70 texels, 32
+        darker against 38 brighter, mean +0.008 luma. Measured
+        before it: 7364 texels, 7364 darker against 0 brighter, mean -12.47 luma, and three
+        identical frames.
+
+        The sign split is conditional, and one condition is the resolution-normalised kernel of
+        :data:`shadow_mod.SHADOW_RADIUS_REF`: ``shadow.radius`` is quoted against a map of 2048
+        edges, so an edge BELOW the reference walks a narrower world disk than the 2048 frame and
+        can only uncover as much as it covers -- both signs, every time. Measured on that law in
+        one session here: 512 moves 55 texels, 24 darker against 31 brighter, and 1024 moves 26,
+        10 against 16, mean +0.001.
+
+        An edge ABOVE the reference is one-way for two reasons that point the same way. The kernel
+        widens, softening a penumbra the baseline had sharpened. And because ``shadow.bias`` is a
+        number of map texels (see :data:`shadow_mod.SHADOW_BIAS_TEXELS_PER_UNIT`), the world
+        distance the packed compare stands for halves with the texel, so the shadow's near edge
+        advances toward its caster. Measured at 4096: 284 texels, 283 darker against 1 brighter,
+        mean -0.0065 luma. The count is therefore not monotone in the edge, and the ordering claim
+        this case used to finish with is gone with the law that made it: 1.28 texels of depth is
+        0.0036 world units on a 2048 map and 0.0018 on a 4096 one, and it is the sharper map that
+        lets a boundary texel decide at all. What bounds the fine end is the magnitude -- a 0.1
+        mean over the frame, 5.0 luma on each darkened texel -- and one percent of the field, which
+        is an order of magnitude under the failure it stands in for (9.6% of it, at -12.47 mean).
         """
         base = self._frame()
         total = float(base.size)
         frames = {}
+        compares = {}
         for edge in self.EDGES:
             frames[edge] = self._frame(**{"shadow.resolution": edge})
+            # The volume that drew this frame, read before the next switch replaces it.
+            compares[edge] = self.renderer._arp.stage("shadow").volume.bias_texels[0]
         deviations = {}
         for edge in self.EDGES:
             with self.subTest(edge=edge):
@@ -3582,20 +4144,44 @@ class ShadowResolutionSwitchTest(_DeviceCase):
                                 "an edge that changed" % (moved, int(total)))
                 darker = int((delta[delta != 0.0] < 0.0).sum())
                 brighter = int((delta[delta != 0.0] > 0.0).sum())
-                self.assertGreater(brighter, 0,
-                                   "nothing brightened: the frame went uniformly darker, which "
-                                   "is what an unwritten depth map looks like (%d moved)" % moved)
-                self.assertLess(darker, 4 * max(brighter, 1),
-                                "%d darker against %d brighter is a shadow over the whole "
-                                "picture" % (darker, brighter))
-                self.assertLess(abs(float(delta.mean())), 1.0,
+                self.assertLess(abs(float(delta.mean())), 0.1,
                                 "the frame lifted by %.3f luma on average" % float(delta.mean()))
+                if edge <= shadow_mod.SHADOW_RADIUS_REF:
+                    self.assertGreater(brighter, 0,
+                                       "nothing brightened: the frame went uniformly darker, "
+                                       "which is what an unwritten depth map looks like (%d "
+                                       "moved at an edge narrower than the reference)" % moved)
+                    self.assertLess(darker, 4 * max(brighter, 1),
+                                    "%d darker against %d brighter is a shadow over the whole "
+                                    "picture" % (darker, brighter))
+                else:
+                    self.assertLessEqual(moved, 0.01 * total,
+                                         "%d texels moved one way at a wider-than-reference "
+                                         "edge: that is a receiver repaint, not an edge that "
+                                         "sharpened and a bias that followed it" % moved)
+                    self.assertLess(float(-delta[delta < 0.0].mean()), 5.0,
+                                    "the darkened texels moved %.2f luma each, which is a "
+                                    "relight rather than a wider penumbra"
+                                    % float(-delta[delta < 0.0].mean()))
                 deviations[edge] = moved
         self.assertGreater(deviations[512], deviations[1024],
                            "a 512 map moved %d texels and a 1024 map %d: the coarse edge is "
                            "not coarser" % (deviations[512], deviations[1024]))
-        self.assertGreater(deviations[1024], deviations[4096],
-                           "1024 moved %d and 4096 %d" % (deviations[1024], deviations[4096]))
+        # What the texel-sized bias makes invariant is not the moved count, it is the compare: the
+        # same knob has to pack the same number of map texels of depth at every edge, which is the
+        # whole point of sizing a depth bias by the error it exists to beat. A scene-sized bias
+        # packed the same WORLD distance at each of these edges, so the resolution row re-derived
+        # the compare on top of the silhouette -- sharpening the map moved the shadow, which is the
+        # coupling :data:`shadow_mod.SHADOW_RADIUS_REF` was introduced to break for the radius and
+        # :data:`shadow_mod.SHADOW_BIAS_TEXELS_PER_UNIT` breaks for the bias.
+        wanted = float(self._state["shadow.bias"]) * shadow_mod.SHADOW_BIAS_TEXELS_PER_UNIT
+        for edge in self.EDGES:
+            with self.subTest(compare=edge):
+                self.assertAlmostEqual(compares[edge], wanted, places=6,
+                                       msg="shadow.resolution %d packed %.4f texels of depth "
+                                           "compare beside the %.4f the row asked for: the edge is "
+                                           "still a bias control"
+                                       % (edge, compares[edge], wanted))
         for pair in ((512, 1024), (1024, 4096), (512, 4096)):
             with self.subTest(pair=pair):
                 self.assertGreater(int((frames[pair[0]] != frames[pair[1]]).sum()), 0,
@@ -3904,6 +4490,201 @@ class ShadowBlurReuseTest(unittest.TestCase):
         self.assertEqual(len([line for line in stage.notes() if "shadow.vsm_blur" in line]), 1,
                          stage.notes())
         self.assertEqual(stage.stats().get("shadow_blur"), 0.2, stage.stats())
+
+
+class ShadowTexelRowsFollowTheMapTest(unittest.TestCase):
+    """``shadow.radius`` is a penumbra and the map edge must not set it; ``shadow.vsm_blur`` is a
+    texel count and stays one.
+
+    The two texel-valued rows look alike and are not alike. ``shadow.radius`` widens a read-time
+    disk, and the world coverage of a texel moves with ``shadow.resolution``, with
+    ``shadow.extent`` and with how far :func:`shadow_fit` reached, so a published 1.6 is a
+    different physical penumbra in every one of those states. Measured on the reference bake -- a
+    low sun widening the volume to a half of 6.23, so one texel is 0.0061 world units -- the
+    mid-ramp share of the visible ground was 8.57% at 2048, 11.24% at 512 and 7.41% at 4096 with
+    the row never leaving 1.6, against 8.34% at radius 0. Scaling the kernel by
+    ``res / SHADOW_RADIUS_REF`` is the audit's "rescale it by the map size", and 2048 is the
+    shipped default, so the reference state is the one every existing picture of this lane shows.
+
+    ``shadow.vsm_blur`` is deliberately NOT scaled, and the reason is a measurement this file
+    already owns: :meth:`ShadowBlurSwitchTest.test_03_the_sub_texel_band_is_said_out_loud` pins
+    that at ``shadow.resolution`` 1024 a radius of 0.3 and one of 0.4 draw the identical frame
+    while 0.5 does not. That is only true while the published number IS the texel count the blur
+    kernel steps by; scaling it moves the band the note speaks about to 1.0 and makes a row the
+    panel quotes in one unit answer in another. The blur's world footprint therefore does track
+    the map, which is a documented asymmetry rather than a forgotten knob -- and it is the cheaper
+    of the two errors, because a blur radius is a paint-time cost the pass pays per texel.
+    """
+
+    def _stage(self, **over):
+        stage = shadow_mod.ShadowStage(_NoResourceDevice(), adapter=None)
+        self.addCleanup(stage.dispose)
+        stage.set_settings(dict(STATE_BASE, **over))
+        return stage
+
+    def test_the_reference_map_size_is_the_shipped_default(self):
+        """Otherwise the shipped look moves under the fix, and the fix is a relight."""
+        from atreeviewer.render.advrender import params as params_module
+        self.assertEqual(shadow_mod.SHADOW_RADIUS_REF, shadow_mod.DEFAULT_SHADOW_RESOLUTION)
+        self.assertEqual(int(params_module.default("shadow.resolution")),
+                         shadow_mod.SHADOW_RADIUS_REF)
+
+    def test_the_blur_radius_is_a_texel_count_at_every_map_size(self):
+        """What :meth:`ShadowBlurSwitchTest.test_03_the_sub_texel_band_is_said_out_loud` needs the
+        row to be, in the panel's units."""
+        for edge in (512, 1024, 2048, 4096):
+            stage = self._stage(**{"shadow.mode": "vsm", "shadow.vsm_blur": 2.0,
+                                   "shadow.resolution": edge})
+            self.assertAlmostEqual(stage.stats()["shadow_blur"], 2.0, places=6,
+                                   msg="blur at %d" % edge)
+
+    def test_the_blur_footprint_in_world_units_moves_with_the_map_and_says_so(self):
+        """The cost of the choice above, stated as a number rather than left implied.
+
+        A blur of 2.0 covers twice the world distance at 4096 as at 2048, because a texel is
+        twice as wide there. :meth:`ShadowStage.fidelity_notes` carries the dead band beneath
+        :data:`shadow_mod.SHADOW_BLUR_TEXEL_FLOOR`; it does not pretend the footprint is fixed.
+        """
+        widths = {}
+        for edge in (512, 1024, 2048, 4096):
+            stage = self._stage(**{"shadow.mode": "vsm", "shadow.vsm_blur": 2.0,
+                                   "shadow.resolution": edge})
+            volume = shadow_mod.resolve_volume(
+                {}, light_dir=(0.466, 0.744, 0.478), center=(0.0, 0.0, 0.0),
+                scene_radius=1.0, resolution=edge,
+            )
+            widths[edge] = stage.stats()["shadow_blur"] * volume.texel_world
+        self.assertAlmostEqual(widths[512] / widths[4096], 8.0, places=6)
+        self.assertAlmostEqual(widths[2048], 2.0 * widths[4096], places=6)
+
+    def test_a_radius_of_zero_stays_a_single_tap_at_every_map_size(self):
+        """The normalization scales a width; it must never invent one."""
+        for edge in (16, 512, 2048, 4096):
+            stage = self._stage(**{"shadow.radius": 0.0, "shadow.resolution": edge})
+            self.assertEqual(stage.radius_texels(), 0.0, edge)
+
+    def test_the_kernel_grows_with_the_receiver_slope_and_stops_growing(self):
+        """1/cos(theta) on a kernel radius is the same law the slope bias already caps at 4."""
+        for gradient, want in ((0.0, 1.0), (1.0, math.sqrt(2.0)), (2.0, math.sqrt(5.0)),
+                               (3.8, math.sqrt(1.0 + 3.8 * 3.8)), (3.9, 4.0), (4.0, 4.0),
+                               (9.0, 4.0), (-1.0, 1.0)):
+            self.assertAlmostEqual(shadow_mod.slope_spread(gradient), want, places=9,
+                                   msg="gradient %r" % gradient)
+        self.assertEqual(shadow_mod.RADIUS_SLOPE_MAX, 4.0)
+        # The cap is where it is because the shader caps the tangent at the same number: a
+        # grazing receiver gets at most four times the disk, and the crossover is inside the
+        # reachable band rather than above it.
+        self.assertEqual(shadow_mod.slope_spread(3.8), math.sqrt(1.0 + 3.8 * 3.8))
+        self.assertEqual(shadow_mod.slope_spread(3.9), shadow_mod.RADIUS_SLOPE_MAX)
+
+    def test_the_probe_walks_the_kernel_the_frame_shades_with(self):
+        """``cs_shadow_probe`` takes its radius from this stage, so the law has to reach it too.
+
+        An acne or filter sweep that walked a different disk than the picture would report a
+        softness no frame ever had, which is the shape of the instrument fault this lane started
+        with.
+        """
+        stage = self._stage(**{"shadow.radius": 1.6, "shadow.resolution": 512})
+        lane = struct.unpack("<f", struct.pack("<I", stage.probe_scratch(radius=None)[1]))[0]
+        self.assertAlmostEqual(lane, 0.4, places=6)
+        self.assertAlmostEqual(stage.radius_texels(10.0), 2.5, places=6)
+        stage2 = self._stage(**{"shadow.radius": 1.6, "shadow.resolution": 2048})
+        self.assertAlmostEqual(stage2.radius_texels(), 1.6, places=6)
+
+
+class ShadowRadiusDefaultTest(unittest.TestCase):
+    """``shadow.radius`` ships at 3.0 map texels, and the row that says so is one number.
+
+    The law is :data:`shadow_mod.SHADOW_RADIUS_REF`'s business -- a published texel count scaled
+    to the map it is read against -- and it is unchanged here. What changed is the VALUE, because
+    1.6 was measured to be a hard mask with a nudge applied rather than a penumbra. The ladder
+    below is the one the change was picked from, taken on the reference bake at the acceptance
+    framing (1280x720, mesh arm, 146 leaves, ``ground.enable=true``, ``taa.enable=false``,
+    ``shadow.resolution`` 2048) and written up in ``docs/CONTRACT.md`` 10.111: the ground
+    shadow's 25..75 per cent ramp measured 1.86 / 2.63 / 2.98 / 3.11 / 3.26 / 3.60 screen pixels
+    at radius 0 / 1.6 / 2.4 / 3.0 / 4.0 / 8.0, over a band that grew 12.45 / 15.04 / 15.95 /
+    16.24 / 16.87 / 18.26 per cent of the ground box, and the pictures in
+    ``cache/shots/rad/sheet_mid.png`` show 1.6 still stair-stepping its far clusters while 8.0
+    has dissolved the branch structure inside the mass. 3.0 is the knee: 1.6 to 3.0 buys 0.48 of
+    a pixel of ramp, and so does the whole of 3.0 to 8.0.
+
+    This class pins the three things that have to move together and would silently drift apart:
+    the ``params.py`` default, the stage's own fallback for a caller with no normalised state,
+    and the README row :class:`tests.test_static_rules` compares against the first of them.
+    """
+
+    def _stage(self, **over):
+        stage = shadow_mod.ShadowStage(_NoResourceDevice(), adapter=None)
+        self.addCleanup(stage.dispose)
+        stage.set_settings(dict(STATE_BASE, **over))
+        return stage
+
+    def test_the_published_default_is_the_stages_own_fallback(self):
+        """One number, or a frame with no state table draws a different penumbra than one with."""
+        from atreeviewer.render.advrender import params as params_mod
+        from atreeviewer.render.advrender import shadow as shadow_mod
+
+        published = float(params_mod.spec("shadow.radius").default)
+        self.assertEqual(published, shadow_mod.DEFAULT_SHADOW_RADIUS)
+        self.assertEqual(published, 3.0)
+        stage = self._stage()
+        stage.set_settings({})
+        self.assertAlmostEqual(stage.radius_texels(), 3.0, places=6)
+        # And the fallback is not merely equal, it is the value the row resolves to when the
+        # state carries the key: an absent key and a present default must not disagree.
+        stage2 = self._stage()
+        stage2.set_settings({"shadow.radius": 3.0})
+        self.assertAlmostEqual(stage2.radius_texels(), stage.radius_texels(), places=9)
+
+    def test_the_default_sits_inside_its_domain_with_room_both_ways(self):
+        """A default on a stop is a dead row; 3.0 has the whole hard end below it to walk."""
+        from atreeviewer.render.advrender import params as params_mod
+
+        spec = params_mod.spec("shadow.radius")
+        self.assertGreater(float(spec.default), float(spec.minimum))
+        self.assertLess(float(spec.default), float(spec.maximum))
+        # Two published steps of headroom below and fifty above, so the row is a control and not
+        # a corner. The step is 0.1, so 3.0 is a legal stop on the slider the panel draws.
+        self.assertEqual(spec.step, 0.1)
+        self.assertAlmostEqual((float(spec.default) - float(spec.minimum)) / spec.step, 30.0)
+        self.assertAlmostEqual((float(spec.maximum) - float(spec.default)) / spec.step, 50.0)
+
+    def test_the_ladder_is_monotone_in_map_texels_at_every_published_size(self):
+        """Every step up buys a wider kernel, at 512, 1024, 2048 and 4096, without exception.
+
+        Monotone in the KNOWN unit and monotone in the picture are different claims; the picture
+        half is the ``penumbra.json`` table above and the crops beside it. This is the half that
+        can be checked without an adapter: the stage must never hand the shader a disk that got
+        smaller because something else moved.
+        """
+        ladder = (0.0, 1.6, 2.4, 3.0, 4.0, 8.0)
+        for edge in (512, 1024, 2048, 4096):
+            stage = self._stage()
+            stage.set_settings({"shadow.radius": 3.0, "shadow.resolution": edge})
+            seen = [stage.radius_texels(value) for value in ladder]
+            self.assertEqual(seen, sorted(seen), "radius ladder not monotone at %d" % edge)
+            self.assertEqual(len(set(seen)), len(seen), "ladder has a dead step at %d" % edge)
+            # The published default is the texel count on the reference map and scales onto any
+            # other, which is the SHADOW_RADIUS_REF law and not a second opinion on it.
+            want = 3.0 * edge / float(shadow_mod.SHADOW_RADIUS_REF)
+            self.assertAlmostEqual(stage.radius_texels(), want, places=6)
+
+    def test_a_bigger_kernel_costs_the_picture_the_same_at_every_map_size(self):
+        """The world width a radius buys must not depend on the map, or the row is two rows.
+
+        ``texel_world`` halves when the map doubles, and the kernel doubles in texels to match,
+        so the product is fixed. This is the arithmetic behind the resolution-invariance reading
+        the coordinator photographed; the assertion here is that the two factors really do cancel.
+        """
+        widths = []
+        for edge in (512, 1024, 2048, 4096):
+            volume = shadow_mod.resolve_volume(
+                {"shadow.radius": 3.0, "shadow.resolution": edge, "shadow.extent": 1.2},
+                light_dir=(0.466, 0.744, 0.478), center=(0.0, 0.0, 0.0), scene_radius=2.0)
+            stage = self._stage()
+            stage.set_settings({"shadow.radius": 3.0, "shadow.resolution": edge})
+            widths.append(stage.radius_texels() * volume.texel_world)
+        self.assertAlmostEqual(max(widths) - min(widths), 0.0, places=9)
 
 
 class ShadowBlurSwitchTest(_DeviceCase):

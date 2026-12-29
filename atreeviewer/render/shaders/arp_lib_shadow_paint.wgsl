@@ -25,10 +25,10 @@
 //         buffer to reason about distances, which an orthographic light volume gives
 //         for free -- the stored window depth is proportional to the distance from
 //         the light plane -- so no near/far un-projection is needed anywhere here.
-//   vsm   stores (d, d*d), blurs it separably and reads it back with a two sided
-//         Chebyshev bound. The variance ceiling is what holds the light leak of a
-//         blurred thin caster down; the near side of the bound is deliberately
-//         discarded, see arp_shadow_vsm_bounds().
+//   vsm   stores (d, d*d), blurs it separably and reads it back as twice the one-sided Gaussian
+//         tail of that moment pair behind its mean. The variance ceiling bounds how wide a depth
+//         band one texel may smear the light across; a receiver in front of every tap answers fully
+//         lit, see arp_shadow_vsm_visibility().
 //
 // Machine constraints this file obeys, all from SPEC section 0, all re-verified:
 //   * no textureGather -- naga rejects it, so every tap is a textureLoad.
@@ -232,16 +232,14 @@ fn arp_shadow_shift_along_normal(
 }
 
 // The adaptive depth bias in WORLD units of light distance. Lanes 24 and 25 arrive in that
-// unit already -- ShadowVolume scales the two scene-radius knobs it is given by the scene
-// radius the volume was fitted to, and arp_lib_shadow.wgsl converts the same pair to window
-// depth with its own arp_shadow_window_per_world, so the two libraries read one law.
-// The reason a scene reference rather than a texel reference is what makes one bias number
-// work at 512 and at 4096 is on the other side of the compare: a bias only has to exceed the
-// depth error the map itself carries, which is about ``slope / resolution`` in window units,
-// and a distance measured against the scene sits above that error at every rung the panel
-// offers while staying small against the depth gap to a real caster. Multiplying a bias lane
-// by ArpShadow.bias.w would instead have made the offset track the map and change size the
-// moment shadow.resolution moved.
+// unit already -- resolve_volume in advrender/shadow.py builds them as a number of map texels
+// of depth at the volume's own texel size, and arp_lib_shadow.wgsl converts the same pair to
+// window depth with its own arp_shadow_window_per_world, so the two libraries read one law.
+// The texel enters that once, in the packer. Multiplying a bias lane by ArpShadow.bias.w here
+// would apply it twice, so the compare would grow as the square of the map's coarseness;
+// keeping the scene out of it is the point of the sizing, because a distance the fit and the
+// framing decide is how one knob value came to read 3.65 map texels on one framing and 68.3 on
+// another.
 fn arp_shadow_bias_world(bias: vec4<f32>, slope: f32) -> f32 {
     return bias.x + bias.y * slope;
 }
@@ -516,10 +514,14 @@ fn arp_shadow_chebyshev(sigma2: f32, delta: f32) -> vec2<f32> {
 // The band for one receiver depth against a moment pair, with the variance clamped
 // into [min_variance, max_variance]. The floor keeps a perfectly flat region from
 // dividing by nothing -- without it a flat lit plane would read as an infinitely
-// sharp edge. The ceiling is the leak control: a thin caster whose blurred kernel
-// spans a large depth range has a huge variance, and an unclamped one makes the
-// far side bound collapse to "almost certainly lit", which is the bright bleed this
-// whole branch exists to prevent.
+// sharp edge. The ceiling is the width limit: a thin caster whose blurred kernel
+// spans a large depth range has a huge variance, and an unclamped one lets one texel
+// smear light further than the caster is thick.
+//
+// The shipped visibility does not read this any more -- arp_shadow_vsm_visibility() answers the
+// Gaussian tail, which sits under the far edge of the band everywhere -- and it stays because the
+// band is what that claim is checked against, here and in tests/test_advrender_shadowlib.py, and
+// because a contact shadow march wants the pessimistic half.
 fn arp_shadow_vsm_bounds(
     moments: vec2<f32>,
     receiver: f32,
@@ -534,27 +536,68 @@ fn arp_shadow_vsm_bounds(
     return arp_shadow_chebyshev(sigma2, receiver - mean);
 }
 
+// The lit fraction a moment pair implies at a receiver depth, as the tail of the Gaussian the pair
+// pins down: Phi(-delta/sigma) for a receiver delta behind the mean, sigma the clamped standard
+// deviation. Abramowitz & Stegun 7.1.26, the same polynomial and the same divide guard as
+// arp_lib_shadow.wgsl's helper of the same name -- the two libraries are never concatenated into
+// one module, and a probe that priced a different law than the frame shades with is exactly the
+// instrument fault this lane opened with.
+fn arp_shadow_gaussian_tail(value: f32, sigma: f32) -> f32 {
+    let z = value / max(sigma, 1.0e-6);
+    let x = abs(z) * 0.7071067811865476;
+    let t = 1.0 / (1.0 + 0.3275911 * x);
+    let poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741
+        + t * (-1.453152027 + t * 1.061405429))));
+    let near = 0.5 * poly * exp(-x * x);
+    return select(near, 1.0 - near, z < 0.0);
+}
+
 // The visibility a shading pass multiplies the direct term by.
 //
-// On the far side the estimate is the upper bound on the lit mass, which is the
-// conservative choice: it can only be too dark, never brighter than Chebyshev allows.
-// On the near side the upper bound is exactly 1.0 and ARP takes it. The lower bound
-// there, 1 - s2/(s2+delta^2), is useless as a picture: on a flat lit plane the mean
-// depth equals the receiver depth, delta is 0, the bound says "visibility is at least
-// 0", and the whole surface would repaint grey at min_variance. That is the acne the
-// adaptive bias removes before this function is ever reached, which is why the bias
-// is folded into ``receiver`` by the caller and not applied here.
+// On the far side the answer is twice the one-sided Gaussian tail of the moment pair, not
+// Chebyshev's bound on it. The bound is an upper bound on the LIT mass, so taking it as the estimate
+// is the brightest answer the two moments allow, and on a bimodal window (part caster, part the
+// cleared far plane) it is loose in the direction that shows: measured against the depth map of the
+// frame itself, it left 554 of 2563 fully shadowed ground texels at half light or brighter, where
+// the doubled tail leaves 386 (mean leak 0.264 down to 0.168). The factor of two is what makes the
+// doubled form rather than the plain Phi(-delta/sigma) the law here, and it is the near side below.
+// The tail is never brighter than the bound either -- 2 * Phi(-x) < 1/(1+x^2) for x > 0 -- so this
+// is a tightening, not a licence.
+//
+// Two things about that tail are load-bearing, and each is a picture the mode was reported for.
+//
+// The leak it closes is the bound's own looseness, not a wrong reference: swapping the bound for a
+// tighter estimate while keeping the nearest-caster reference moves the measured leak not at all
+// (0.2644 against 0.2649), which is what the instrument first said about this mode.
+//
+// It is doubled. The plain Phi(-delta/sigma) is the tighter estimate and scores better on the
+// photographed ground (0.084 against 0.168), and it is not shipped, because it answers 0.5 wherever
+// the receiver sits exactly at ``nearest`` -- and that is a surface the map holds as a caster, which
+// is every leaf card, and the ground plane of tests/test_advrender_shadow.py's vsm case. Such a
+// surface loses half its light for being itself in the map, which is the wash this mode was reported
+// for in a new uniform. Twice the one-sided tail reaches 1.0 at that point continuously, so no tie
+// has to be broken and no tolerance has to be tuned. The guard below states the same fact for a
+// receiver in front of every tap; the rest of the acne is what the adaptive bias removes before this
+// function is reached, which is why the bias is folded into ``receiver`` by the caller and not
+// applied here. Measuring the tail from ``nearest`` rather than from the mean holds the tie too and
+// is not the law, for the reason in arp_lib_shadow.wgsl: the min lane does not move under the blur.
+// ``arp_shadow_vsm_bounds`` stays exposed as the band the tail is checked against, which is what
+// tests/test_advrender_shadowlib.py does with it.
 fn arp_shadow_vsm_visibility(
     moments: vec2<f32>,
+    nearest: f32,
     receiver: f32,
     min_variance: f32,
     max_variance: f32
 ) -> f32 {
-    let band = arp_shadow_vsm_bounds(moments, receiver, min_variance, max_variance);
-    if (receiver <= moments.x) {
-        return band.y;
+    let mean = moments.x;
+    if (receiver <= nearest) {
+        return 1.0;
     }
-    return clamp(band.y, 0.0, 1.0);
+    let floor_v = max(min_variance, 0.0);
+    let ceil_v = max(max_variance, floor_v);
+    let sigma2 = clamp(moments.y - mean * mean, floor_v, ceil_v);
+    return clamp(2.0 * arp_shadow_gaussian_tail(receiver - mean, sqrt(sigma2)), 0.0, 1.0);
 }
 
 // The full vsm lookup: load the (possibly blurred) moments around uv and bound the
@@ -573,14 +616,21 @@ fn arp_shadow_vsm(
     // Bilinear over the mean channel only would desynchronise the two moments, so
     // the pair is interpolated together: both channels come from the same four taps.
     var m = vec2<f32>(0.0, 0.0);
+    var nearest = 1.0;
     for (var j: u32 = 0u; j < 2u; j = j + 1u) {
         for (var i: u32 = 0u; i < 2u; i = i + 1u) {
             let wx = select(1.0 - frac.x, frac.x, i == 1u);
             let wy = select(1.0 - frac.y, frac.y, j == 1u);
-            m = m + (wx * wy) * arp_shadow_moment_load(tex, base + vec2i(i32(i), i32(j)));
+            let tap = arp_shadow_moment_load(tex, base + vec2i(i32(i), i32(j)));
+            m = m + (wx * wy) * tap;
+            // The same four taps give the nearest caster depth, which is what
+            // arp_lib_shadow.wgsl's arp_shadow_moment_filter() returns as its third lane and what
+            // the guard below reads. The tail itself stays measured from the interpolated mean, so
+            // the blur pass and the variance lanes are what set the penumbra.
+            nearest = min(nearest, tap.x);
         }
     }
-    return arp_shadow_vsm_visibility(m, receiver, min_variance, max_variance);
+    return arp_shadow_vsm_visibility(m, nearest, receiver, min_variance, max_variance);
 }
 
 // ---------------------------------------------------------------------------
@@ -607,8 +657,9 @@ fn arp_shadow_map_slope(tex: texture_depth_2d, coord: vec2i) -> f32 {
 // gradient. This is the identity that makes it agree with arp_shadow_bias_depth():
 // a slope measured as window depth per texel is (world slope * scale), which is exactly
 // the quantity bias.y is a world amount per, so the slope term needs no conversion here
-// and only the constant term does -- and neither of them needs a texel factor, because
-// both lanes arrive in world units (see arp_shadow_bias_world).
+// and only the constant term does -- and neither of them needs a texel factor here, because
+// both lanes arrive in world units with the map's texel already applied once, in
+// advrender/shadow.py (see arp_shadow_bias_world).
 fn arp_shadow_texel_bias(tex: texture_depth_2d, shadow: ArpShadow, coord: vec2i) -> f32 {
     let scale = arp_shadow_window_per_world(shadow.light_view_proj);
     let constant = shadow.bias.x * scale;

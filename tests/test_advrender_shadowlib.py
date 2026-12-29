@@ -80,6 +80,7 @@ import struct
 import unittest
 
 from atreeviewer.render.advrender import abi, context, ids, loader, params
+from atreeviewer.render.advrender import shadow as shadow_mod
 
 #: The ``--full`` switch, spelled the way every other demoted suite spells it.
 FULL = os.environ.get("ATREEVIEWER_FULL", "") == "1"
@@ -276,6 +277,12 @@ SHADOW_CONSTS = dict(
     slope_floor=shader_const(SHADOW_TEXT, "ARP_SHADOW_SLOPE_FLOOR"),
     vsm_span=shader_const(SHADOW_TEXT, "ARP_SHADOW_VSM_SPAN"),
     edge_fade=shader_const(SHADOW_TEXT, "ARP_SHADOW_EDGE_FADE"),
+    radius_ref=shader_const(SHADOW_TEXT, "ARP_SHADOW_RADIUS_REF"),
+    radius_slope_max=shader_const(SHADOW_TEXT, "ARP_SHADOW_RADIUS_SLOPE_MAX"),
+    vis_floor=shader_const(SHADOW_TEXT, "ARP_SHADOW_FLOOR"),
+    pcss_kernel_max=shader_const(SHADOW_TEXT, "ARP_SHADOW_PCSS_KERNEL_MAX"),
+    pcss_sun=shader_const(SHADOW_TEXT, "ARP_SHADOW_PCSS_SUN"),
+    pcss_search_min=shader_const(SHADOW_TEXT, "ARP_SHADOW_PCSS_SEARCH_MIN"),
 )
 
 HIZ_NONE = shader_const(HIZ_TEXT, "ARP_HIZ_NONE")
@@ -319,19 +326,46 @@ def visibility_term(vis, weight):
     return f32(clamp(value, 0.0, 1.0))
 
 
+def gaussian_tail(value, sigma):
+    # type: (float, float) -> float
+    """``arp_shadow_gaussian_tail``: Phi(-value/sigma) by Abramowitz & Stegun 7.1.26.
+
+    Mirrored term for term rather than by calling ``math.erf``, because the point of this file is
+    that the GPU's arithmetic has a CPU twin; the polynomial is what the shader rounds through.
+    """
+    z = f32(value / f32(max(sigma, SHADOW_CONSTS["vsm_span"])))
+    x = f32(f32(abs(z)) * f32(0.7071067811865476))
+    t = f32(1.0 / f32(1.0 + f32(0.3275911) * x))
+    poly = f32(f32(t) * f32(f32(0.254829592) + f32(f32(t) * f32(
+        f32(-0.284496736) + f32(f32(t) * f32(f32(1.421413741) + f32(f32(t) * f32(
+            f32(-1.453152027) + f32(f32(t) * f32(1.061405429))))))))))
+    near = f32(f32(0.5) * f32(poly) * f32(math.exp(f32(-1.0) * f32(x * x))))
+    return f32(near if z >= 0.0 else f32(1.0 - near))
+
+
+def chebyshev_bound(sigma2, delta):
+    # type: (float, float) -> float
+    """The upper bound on lit mass the vsm read used to answer with, kept as the yardstick."""
+    s2 = f32(max(sigma2, 1.0e-9))
+    return f32(f32(s2) / f32(s2 + f32(delta * delta)))
+
+
 def vsm_visibility(mean, mean_square, receiver, min_variance, max_variance):
     # type: (float, float, float, float, float) -> float
-    """``arp_shadow_vsm``'s two-moment test, Chebyshev plus the past-one-sigma ramp."""
+    """``arp_shadow_vsm``'s two-moment test: twice the one-sided tail of the pair behind the caster.
+
+    The mirror sees one moment pair, not the four taps the shader blends, so its caster depth is
+    ``mean`` where the shader's is ``nearest``; on a map that is uniform over the kernel -- the
+    device case below, and a flat region of any real one -- the two are the same statement, and the
+    probe of ``arp_shadow.wgsl`` reads one texel for the same reason.
+    """
     floor = f32(max(min_variance, 0.0))
     ceiling = f32(max(max_variance, floor))
     sigma2 = f32(clamp(f32(mean_square - f32(mean * mean)), floor, ceiling))
     delta = f32(receiver - mean)
     if delta <= 0.0:
         return 1.0
-    bound = f32(sigma2 / f32(sigma2 + f32(delta * delta)))
-    sigmas = f32(delta / f32(math.sqrt(f32(max(ceiling, SHADOW_CONSTS["vsm_span"])))))
-    beyond = f32(clamp(f32(sigmas - 1.0), 0.0, 1.0))
-    return f32(clamp(f32(bound * f32(1.0 - beyond)), 0.0, 1.0))
+    return f32(clamp(f32(2.0) * gaussian_tail(delta, f32(math.sqrt(f32(sigma2)))), 0.0, 1.0))
 
 
 def depth_gradient(normal, light_dir):
@@ -594,6 +628,46 @@ class ShadowBranchTest(unittest.TestCase):
         self.assertIn("arp_shadow_pcf(", function_region(SHADOW_TEXT, "arp_shadow_pcss"))
         self.assertIn("arp_shadow_blockers(", function_region(SHADOW_TEXT, "arp_shadow_pcss"))
 
+    def test_the_pcss_kernel_grows_with_the_gap_and_not_only_with_the_spread(self):
+        """``pcss`` must be a law of the receiver's distance behind the occluders.
+
+        Measured on the reference bake at 1280x720 before this was fixed, mode pcss answered
+        mean RGB [105.7, 107.7, 114.3] against pcf's [105.6, 107.7, 114.3] and an edge energy
+        of 3.1893 against 3.1903 -- the same picture, because the old law grew the kernel only
+        by the DEPTH SPREAD of the blockers inside a ``radius * shadow_blocker`` search, and
+        over a locally flat sheet that spread is the map's own quantisation. Three things have
+        to be true in the code for the law to reach the frame, and all three are pinned here
+        because each one failing on its own puts pcss back onto pcf silently:
+
+        1. the search has a floor in texels, so it can see a stack and not one leaf;
+        2. the gap -- receiver minus the blockers' mean depth, in world units -- enters the
+           penumbra directly, against the named virtual sun angle;
+        3. the spread term is still bounded by how deep into the volume the receiver sits.
+        """
+        body = flat(function_region(SHADOW_TEXT, "arp_shadow_pcss"))
+        self.assertIn("ARP_SHADOW_PCSS_SUN", body)
+        self.assertIn("ARP_SHADOW_PCSS_SEARCH_MIN", body)
+        self.assertRegex(body, r"let\s+search\s*=\s*clamp\(")
+        self.assertRegex(
+            body,
+            r"let\s+gap_world\s*=\s*max\(\s*receiver\s*-\s*block\.x\s*,\s*0\.0\s*\)")
+        self.assertRegex(
+            body,
+            r"let\s+penumbra_world\s*=\s*\(gap_world\s*\*\s*ARP_SHADOW_PCSS_SUN"
+            r"\s*\+\s*spread_world\s*\*\s*reach\s*\)\s*\*\s*knob\s*;")
+        # The kernel still converts a world penumbra with the map's own texel, and it is still
+        # capped, so a deep stack cannot turn one lookup into a kernel the size of the map.
+        self.assertRegex(
+            body,
+            r"let\s+kernel\s*=\s*min\(\s*radius\s*\+\s*penumbra_world\s*/\s*texel_world\s*,")
+        # And the two constants are real numbers in the published domain: a virtual sun at or
+        # above a quarter of a circle is not a sun, and a search floor at or above the kernel
+        # cap would make the search wider than anything the kernel could use.
+        self.assertGreater(SHADOW_CONSTS["pcss_sun"], 0.0)
+        self.assertLess(SHADOW_CONSTS["pcss_sun"], 0.5)
+        self.assertGreaterEqual(SHADOW_CONSTS["pcss_search_min"], 2.0)
+        self.assertLess(SHADOW_CONSTS["pcss_search_min"], SHADOW_CONSTS["pcss_kernel_max"])
+
     def test_the_public_function_dispatches_on_the_mode_lane(self):
         body = flat(function_region(SHADOW_TEXT, "arp_shadow_visibility"))
         self.assertIn("params.shadow_mode == ARP_SHADOW_VSM", body)
@@ -706,6 +780,33 @@ class ShadowBranchTest(unittest.TestCase):
                            public.index("if (!(vis >= 0.0) && !(vis <= 1.0))"),
                            "the edge mix runs after the band guard, so it cannot rescale a NaN")
 
+    def test_the_visibility_floor_lifts_a_hard_shadow_off_black(self):
+        # ARP_SHADOW_FLOOR is the fraction of the direct term a shadow keeps. It has to be a
+        # floor and not a softening: a texel the filter answers 0.0 comes back at exactly the
+        # constant, a texel the filter answers 0.4 is left alone, and a receiver the volume lets
+        # go of still reaches 1.0 exactly -- otherwise "shadow off" and "shadow on over empty sky"
+        # stop agreeing, which SPEC 5.4 forbids.
+        floor = SHADOW_CONSTS["vis_floor"]
+        self.assertGreater(floor, 0.0)
+        self.assertLess(floor, 0.25)
+        self.assertAlmostEqual(shadow_mod.SHADOW_VISIBILITY_FLOOR, floor, places=6)
+        public = flat(function_region(SHADOW_TEXT, "arp_shadow_visibility"))
+        self.assertIn("vis = max(vis, ARP_SHADOW_FLOOR);", public)
+        # After the band guard, before the edge release: the guard still sees the filter's own
+        # zero, and a receiver outside the faded band or on the volume border still mixes to 1.0.
+        self.assertGreater(public.index("vis = max(vis, ARP_SHADOW_FLOOR)"),
+                           public.index("if (!(vis >= 0.0) && !(vis <= 1.0))"))
+        self.assertLess(public.index("vis = max(vis, ARP_SHADOW_FLOOR)"),
+                        public.index("arp_shadow_edge_weight(p.xy)"))
+        for raw in (0.0, -0.0):
+            self.assertEqual(max(raw, floor), floor)
+        for raw in (floor, f32(0.4), 1.0):
+            self.assertEqual(max(raw, floor), raw)
+        # A fully shadowed receiver keeps the floor through both mixes, and a released one does
+        # not keep anything: visibility_term is the fade half of the chain.
+        self.assertAlmostEqual(visibility_term(floor, 1.0), floor, places=6)
+        self.assertEqual(visibility_term(floor, 0.0), 1.0)
+
     def test_the_band_guard_keeps_a_hard_shadow_hard(self):
         # The obvious NaN escape -- `if (!(vis > 0.0)) return 1.0;` -- is also true for the
         # exactly zero that a fully shadowed texel produces, and it erases every shadow in the
@@ -785,30 +886,55 @@ class VsmFadeMirrorTest(unittest.TestCase):
             self.assertEqual(vsm_visibility(mean, mean * mean + 0.01, receiver, 0.002, 0.25),
                              1.0, (mean, receiver))
 
-    def test_one_sigma_is_exactly_one_half(self):
-        # Chebyshev at delta == sigma: variance/(variance+delta^2) = 1/2, and the blend has not
-        # started yet, so the answer is the raw bound. Written out by hand, not computed here.
-        self.assertAlmostEqual(vsm_visibility(0.25, 1.0625, 1.25, 0.0, 1.0), 0.5, places=9)
+    def test_one_sigma_is_the_one_sided_gaussian_tail_doubled(self):
+        # 2 * Phi(-1) = 0.31731054..., written out by hand rather than computed here. The pair is
+        # the widest one a moment texel can actually hold -- an even split of the two window ends,
+        # variance a quarter of the window -- with both knobs pinned to it, so sigma is exactly 0.5
+        # and the receiver sits one sigma behind the caster. The bound this law replaced answered
+        # 1/(1+1) = 0.5 at the same point, which is the whole leak: half the maximum light admitted
+        # one sigma into a shadow. The factor of two is the half-normal: the depth field is only one
+        # sided about its mean, so the tail that matters is counted from that side alone.
+        pair = (0.25, 0.25 * 0.25 + 0.25)
+        self.assertAlmostEqual(vsm_visibility(pair[0], pair[1], 0.75, 0.25, 0.25),
+                               0.3173105, places=6)
 
-    def test_two_sigma_is_zero(self):
-        # bound 1/(1+4) would be 0.2, and the ramp past one sigma of the ceiling multiplies it
-        # by (1 - 1) = 0: this is where the halo of the loose upper bound gets pulled down.
-        self.assertEqual(vsm_visibility(0.25, 1.0625, 2.25, 0.0, 1.0), 0.0)
+    def test_two_sigma_is_the_next_table_value(self):
+        # Same pair, receiver two sigma behind the mean: 2 * Phi(-2) = 0.04550013. Chebyshev's
+        # 1/(1+4) = 0.2 is the second point of the same story, and the past-one-sigma ramp the old
+        # law carried could not close it: that ramp only started at delta = sqrt(ceiling), and the
+        # shipped ceiling is 0.25, so a receiver 0.5 behind the mean was the first texel the blend
+        # could reach at all.
+        pair = (0.25, 0.25 * 0.25 + 0.25)
+        self.assertAlmostEqual(vsm_visibility(pair[0], pair[1], 1.25, 0.25, 0.25),
+                               0.0455001, places=6)
 
-    def test_the_blend_boundary_is_the_half_sigma_point_of_the_second_sigma(self):
-        # ceiling 0.01, so sigma 0.1: delta 0.15 is half way through the ramp. bound =
-        # 0.01/(0.01+0.0225) = 0.307692..., times (1 - 0.5).
-        value = vsm_visibility(0.25, 0.26, 0.40, 0.0, 0.01)
-        self.assertAlmostEqual(value, (0.01 / 0.0325) * 0.5, places=6)
+    def test_the_tail_never_asserts_more_light_than_the_bound_did(self):
+        """The claim the repair rests on, checked against the bound's own mirror.
+
+        2 * Phi(-x) < 1/(1+x^2) for every x > 0 -- true because the half-normal tail falls faster
+        than a rational one and both start at 1.0 at x = 0 -- so a texel is never handed light the
+        two moments did not already allow. Without this the change is "a different guess", with it
+        the new law is strictly inside the old one's admissible band, which is what lets the mode
+        keep its name.
+        """
+        for sigma2 in (0.0004, 0.002, 0.01, 0.0625, 0.25):
+            sigma = math.sqrt(sigma2)
+            for step in (0.01, 0.05, 0.1, 0.25, 1.0, 2.0, 3.0, 10.0):
+                delta = f32(sigma * step)
+                est = f32(f32(2.0) * gaussian_tail(delta, f32(sigma)))
+                bound = chebyshev_bound(f32(sigma2), delta)
+                self.assertLess(est, bound, (sigma2, step))
+                self.assertTrue(0.0 < est < 1.0, (sigma2, step, est))
 
     def test_the_variance_floor_is_a_live_knob(self):
-        # A flat region has zero variance to f32. With no floor the bound answers 0 for every
-        # receiver behind the mean, i.e. a hard shadow on a surface nothing is in front of; the
-        # default floor moves that into the soft range the mode exists for.
+        # A flat region has zero variance to f32. With no floor the tail has no width, so it is a
+        # step: a hard shadow on a surface nothing is in front of. The default floor moves that
+        # into the soft range the mode exists for -- delta 0.01 at sigma sqrt(0.002) = 0.0447 is
+        # z 0.2236, i.e. 2 * Phi(-0.2236) = 0.8231, a fifth of the maximum darkening.
         flat_pair = (0.5, 0.25)
         floored = vsm_visibility(flat_pair[0], flat_pair[1], 0.51, 0.002, 0.25)
         raw = vsm_visibility(flat_pair[0], flat_pair[1], 0.51, 0.0, 0.25)
-        self.assertAlmostEqual(floored, 0.002 / 0.0021, places=6)
+        self.assertAlmostEqual(floored, 0.8230635, delta=1.0e-5)
         self.assertEqual(raw, 0.0)
 
     def test_the_ceiling_is_a_live_knob(self):
@@ -817,7 +943,7 @@ class VsmFadeMirrorTest(unittest.TestCase):
         self.assertEqual(series, sorted(series),
                          "raising shadow_vsm_max_variance must not darken a texel")
 
-    def test_the_bound_is_monotone_in_delta(self):
+    def test_the_tail_is_monotone_in_delta(self):
         series = [vsm_visibility(0.25, 0.3025, 0.25 + step, 0.002, 0.25)
                   for step in (0.0, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 4.0)]
         self.assertEqual(series, sorted(series, reverse=True), series)
@@ -939,8 +1065,9 @@ class VsmFadeMirrorTest(unittest.TestCase):
         # Cheap and load-bearing: if a constant is renamed the parse above raises, and if it is
         # renamed to something the mirror does not read the case list below goes quiet.
         self.assertEqual(sorted(SHADOW_CONSTS), sorted(
-            ["bias_max", "edge_fade", "fade_guard", "slope_cap", "slope_floor", "vsm_span",
-             "w_guard"]))
+            ["bias_max", "edge_fade", "fade_guard", "radius_ref", "radius_slope_max",
+             "slope_cap", "slope_floor", "vsm_span", "vis_floor", "w_guard",
+             "pcss_kernel_max", "pcss_sun", "pcss_search_min"]))
         self.assertLess(SHADOW_CONSTS["w_guard"], 1.0)
         self.assertGreater(SHADOW_CONSTS["slope_cap"], 1.0)
         # The side wall band is a fraction of the window's own uv range: a value at or above 1.0
@@ -948,6 +1075,65 @@ class VsmFadeMirrorTest(unittest.TestCase):
         # with extra arithmetic on it.
         self.assertGreater(SHADOW_CONSTS["edge_fade"], 0.0)
         self.assertLess(SHADOW_CONSTS["edge_fade"], 0.5)
+
+    def test_the_radius_is_a_world_width_and_not_a_texel_count(self):
+        """``shadow.radius`` is a penumbra, so it cannot be allowed to track the texel.
+
+        A texel is a distance that moves -- with ``shadow.resolution``, with ``shadow.extent``
+        and with how far the fit had to reach -- while the softness a caller asked for does not.
+        Measured on the reference bake at the shipped 1.6 (low sun, so the volume widened to a
+        half of 6.23 and one texel is 0.0061 world units), the mid-ramp share of the visible
+        ground came to 8.57% at 2048, 11.24% at 512 and 7.41% at 4096, against 8.34% at radius
+        0: the resolution row was setting the softness, and the softness row was worth about
+        three screen pixels of the eleven a quarter of the same map covers. Scaling the kernel by
+        ``res / ARP_SHADOW_RADIUS_REF`` is the audit's "rescale it by the map size", and these
+        are the three ways it can silently stop happening.
+        """
+        ref = SHADOW_CONSTS["radius_ref"]
+        self.assertGreater(ref, 0.0)
+        # The reference map size IS the shipped default, so the shipped picture is the picture
+        # this law describes: the factor is 1.0 there and no existing frame changes.
+        self.assertEqual(ref, float(params.default("shadow.resolution")))
+        # The scaling sits on the radius itself, ahead of every branch, because pcf, the pcss
+        # blocker search and its kernel cap all read this one value. A per-branch factor would
+        # make the modes disagree about what the same row means.
+        self.assertRegex(
+            clean(SHADOW_TEXT),
+            r"let\s+radius\s*=\s*max\(\s*params\.shadow_radius\s*,\s*0\.0\s*\)\s*"
+            r"\*\s*\(\s*res\.x\s*/\s*ARP_SHADOW_RADIUS_REF\s*\)\s*"
+            r"\*\s*arp_shadow_slope_spread\(\s*gradient\s*\)\s*;")
+        # And the law as a number: half the map edges is half the texels for the same world
+        # width, so a coarser map must not arrive with a wider penumbra attached.
+        spread = SHADOW_CONSTS["radius_slope_max"]
+
+        def slope_spread(gradient):
+            g = max(float(gradient), 0.0)
+            return min(math.sqrt(1.0 + g * g), spread)
+
+        def texels(param, res, gradient=0.0):
+            return f32(max(float(param), 0.0) * (f32(float(res)) / f32(ref))
+                       * slope_spread(gradient))
+        self.assertAlmostEqual(texels(1.6, 2048), 1.6, places=6)
+        self.assertAlmostEqual(texels(1.6, 1024), 0.8, places=6)
+        self.assertAlmostEqual(texels(1.6, 4096), 3.2, places=6)
+        self.assertAlmostEqual(texels(1.6, 512) * 4.0, texels(1.6, 2048), places=6)
+        # A row parked on zero stays a single tap at every map size: the normalization scales a
+        # radius, it does not invent one.
+        for edge in (16, 512, 2048, 4096):
+            self.assertEqual(texels(0.0, edge), 0.0)
+        # The slope factor is the same 1/cos(theta) law the bias cap states, and it is bounded:
+        # a grazing receiver gets ARP_SHADOW_RADIUS_SLOPE_MAX times the disk, never an infinite one.
+        self.assertGreater(SHADOW_CONSTS["radius_slope_max"], 1.0)
+        self.assertEqual(slope_spread(0.0), 1.0)
+        self.assertAlmostEqual(slope_spread(1.0), math.sqrt(2.0), places=9)
+        self.assertEqual(slope_spread(9.0), SHADOW_CONSTS["radius_slope_max"])
+        self.assertEqual(slope_spread(-2.0), 1.0)
+        self.assertAlmostEqual(texels(1.6, 2048, 1.0), f32(1.6 * math.sqrt(2.0)), places=6)
+        self.assertAlmostEqual(texels(1.6, 2048, 4.0),
+                               f32(1.6 * SHADOW_CONSTS["radius_slope_max"]), places=6)
+        # A face-on surface is unaffected by the second factor at all, which is the half that
+        # keeps this a softness fix rather than a relight of every shadow in the frame.
+        self.assertEqual(texels(1.6, 2048, 0.0), texels(1.6, 2048))
 
 
 # ---------------------------------------------------------------------------
@@ -1292,7 +1478,14 @@ class LibraryGpuTest(unittest.TestCase):
             found = self._run("cs_arp_test_shadow", self._state(**{
                 "shadow.enable": True, "shadow.mode": mode, "shadow.samples": 16,
                 "shadow.radius": 1.6}), block, self.CASES, self.CASES)
-            self.assertEqual(found[0], 0.0, mode)
+            # The filter's own answer for case 0 is 0.0 -- every tap is a caster -- and step (4b)
+            # lifts it to ARP_SHADOW_FLOOR. What this line is guarding is that the lift is a
+            # constant and not an escape: the regression it catches is the band guard reading a
+            # legitimate near-zero as unordered and answering 1.0, which fails here as loudly as
+            # it failed when the floor was zero.
+            self.assertAlmostEqual(found[0], f32(SHADOW_CONSTS["vis_floor"]), places=6,
+                                   msg=mode)
+            self.assertLess(found[0], 0.5, mode)
             self.assertEqual(list(found[1:]), [1.0] * self.MAP_EDGE, mode)
         # Off, at the same surfaces the two modes above just shadowed: the whole lane answers
         # 1.0, which is the "off" half of the identity SPEC 5.4 asks for. The other half -- that
@@ -1310,15 +1503,27 @@ class LibraryGpuTest(unittest.TestCase):
             "shadow.vsm_max_variance": 0.25}), block, self.CASES, self.CASES)
         mean = half(0.25)
         square = half(0.0725)
-        # delta 0.25 is half a sigma of the 0.25 ceiling, so the ramp has not begun and the
-        # answer is Chebyshev itself. The stored moments are binary16, which is why this is
-        # 0.0100098 rather than 0.01: the same rounding the moment map applies on a real frame.
+        # delta 0.25 is 2.4988 sigma of the variance this pair stores, so the filter's own answer is
+        # 2 * Phi(-2.4988) = 0.0124622, taken from the table rather than from the mirror: that is the
+        # sentence the assertion below is here to check. The stored moments are binary16, which is
+        # why sigma is 0.100049 rather than 0.1 -- the same rounding the moment map applies on a
+        # real frame.
         variance = square - mean * mean
-        hand = variance / (variance + f32(0.5 - mean) ** 2)
-        self.assertAlmostEqual(found[0], hand, delta=1.0e-6)
-        self.assertAlmostEqual(found[0],
-                               vsm_visibility(mean, square, 0.5, 0.002, 0.25), delta=1.0e-6)
-        self.assertAlmostEqual(found[0], 0.01 / 0.0725, delta=1.0e-3)
+        self.assertAlmostEqual(f32(math.sqrt(f32(variance))), 0.10004882, delta=1.0e-6)
+        self.assertAlmostEqual(vsm_visibility(mean, square, 0.5, 0.002, 0.25), 0.0124622,
+                               delta=1.0e-5)
+        # The public function lifts a filter answer under ARP_SHADOW_FLOOR up to the floor, so the
+        # floor is what the frame shows here. Asserted as the composition rather than as a number so
+        # the test says which half of the law produced it.
+        self.assertAlmostEqual(found[0], max(vsm_visibility(mean, square, 0.5, 0.002, 0.25),
+                                             f32(SHADOW_CONSTS["vis_floor"])), delta=1.0e-6)
+        self.assertAlmostEqual(f32(found[0]), f32(SHADOW_CONSTS["vis_floor"]), places=6)
+        # The regression the mode was filed for, on the simplest map that can show it: every texel of
+        # this one is the same caster 0.25 in front of the receiver, and the Chebyshev bound the old
+        # law answered with put sigma2/(sigma2+delta^2) = 0.01/0.0725 = 0.1379 of the maximum light
+        # there -- eleven times the tail, and above the floor rather than under it, which is why
+        # it reached the frame as light instead of as ambient.
+        self.assertLess(f32(found[0]), f32(0.01 / 0.0725), found[0])
         self.assertEqual(list(found[1:]), [1.0] * self.MAP_EDGE)
         # Case 4 is the direction a real frame cares about: a receiver in FRONT of the mean is
         # never shadowed, no matter what the moments say.
@@ -1379,8 +1584,8 @@ class VsmCeilingReachabilityTest(unittest.TestCase):
 
     The row is published 0.0..1.0 as the ceiling of the moment variance, and the audit that filed
     the defect blamed ``ARP_SHADOW_VSM_SPAN`` for the inert top of that range. The span is not it:
-    it is ``1.0e-6``, the divide guard of the one sigma ramp, and it sits below every stop the row
-    offers. What really bounds the ceiling is the moment map. ``arp_shadow_moments_of`` clamps a
+    it is ``1.0e-6``, the divide guard of the tail's sigma divide, and it sits below every stop the
+    row offers. What really bounds the ceiling is the moment map. ``arp_shadow_moments_of`` clamps a
     depth into the 0..1 window before packing ``(d, d*d)`` and both axes of ``arp_shadow_blur_axis``
     mix those pairs with positive weights over a summed total, so ``m.g - m.r*m.r`` is a variance
     over values confined to an interval of length one, which cannot exceed a quarter of it. A
@@ -1446,10 +1651,10 @@ class VsmCeilingReachabilityTest(unittest.TestCase):
     def test_the_span_is_a_divide_guard_and_not_the_dead_band(self):
         """The audit's mechanism, measured: 1.0e-6 cannot floor any stop the row publishes.
 
-        ``ARP_SHADOW_VSM_SPAN`` is what keeps ``sqrt(max_variance)`` from dividing by zero when the
-        row is set to 0.0. It is five orders of magnitude below the row's own step, so a stop of
-        0.01 is nowhere near it -- and the mirror shows such a stop is effective, which is what the
-        band claim has to be tested against rather than assumed.
+        ``ARP_SHADOW_VSM_SPAN`` is what keeps ``value / sigma`` from dividing by nothing when both
+        variance rows are set to 0.0. It is five orders of magnitude below the row's own step, so a
+        stop of 0.01 is nowhere near it -- and the mirror shows such a stop is effective, which is
+        what the band claim has to be tested against rather than assumed.
         """
         # binary32 of 1.0e-6, which is what shader_const hands back: the point is the
         # five orders of magnitude, not the last bit.
@@ -1463,10 +1668,11 @@ class VsmCeilingReachabilityTest(unittest.TestCase):
     def test_a_ceiling_at_or_over_the_cap_is_one_answer(self):
         """0.25, 0.5, 0.75 and 1.0 -- the shipped default and the whole band above it -- are one.
 
-        Held to receivers inside one sigma of the cap, which is the condition the measured frame
-        satisfies: the ramp has not started there either, so the row does nothing at all up there.
-        A ceiling the map can outgrow is shown to differ in the same case, so the equality below is
-        a statement about the band and not about a mirror that ignores its arguments.
+        Held to receivers within one sigma of the cap, which is the condition the measured frame
+        satisfies, and which is now the whole story: the tail reads sigma and nothing else, so a
+        ceiling the map cannot reach cannot move a texel either. A ceiling the map can outgrow is
+        shown to differ in the same case, so the equality below is a statement about the band and
+        not about a mirror that ignores its arguments.
         """
         for mean, square, receiver in ((0.5, 0.3, 0.6), (0.25, 0.1, 0.55), (0.8, 0.68, 0.9)):
             delta = receiver - mean

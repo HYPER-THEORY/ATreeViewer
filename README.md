@@ -883,7 +883,7 @@ tooltip 用那句话起头、点一下名字列就经 `focus_gate` 滚到并聚�
 | 位置 | 回答 | 关键字段 |
 | --- | --- | --- |
 | `stats()["arp"]` | 这台渲染器有没有在跑旁路、跑了多久 | `enabled`、`asked`、`active`、`reason`、`samples`、`frames`、`changed`、`convergence_frames`、`convergence_target`、`accumulating`、`accumulated_frames`、`last_frame_ms`、`last_encode_ms`、`last_gpu_wait_ms`、`timing`、`stages`、`notes`，另有一帧报过之后才挂上的 `pipeline` |
-| `stats()["arp"]["stages"]` | 每一遍自己量到了什么，没跑的那遍为什么没跑 | `reported`，加按 pass 槽取名的每遍块：`dfao.boxes_*` 是盒表普查（`rows`、`boxed`、`duplicates`、`distinct`、`kept`、`dropped`），`shadow.shadow_bias_*` 是把 `shadow.bias` 换算成纹素的读数，`shadow.shadow_blur*` 是把
+| `stats()["arp"]["stages"]` | 每一遍自己量到了什么，没跑的那遍为什么没跑 | `reported`，加按 pass 槽取名的每遍块：`dfao.boxes_*` 是盒表普查（`rows`、`boxed`、`duplicates`、`distinct`、`kept`、`dropped`），`shadow.shadow_bias_*` 是把 `shadow.bias` 换算成贴图纹素的读数（`shadow_bias_texels` 是打包的深度项，`shadow_bias_compare_texels` 是同一份深度项在正对光与掠射两端的比较宽度，`shadow_bias_texel_budget` 是本阶段认为合适的 1..3 区间，`shadow_bias_unit` 与 `shadow_bias_sized_by` 说的是法线偏移量的参照物），`shadow.shadow_blur*` 是把
 `shadow.vsm_blur` 对照模糊核 0.5 纹素下限的读数；共用一个阶段对象的几个槽各自报同一份读数（AO 一遍占 `dfao`/`gtao`/`contact`，post 一遍占 `composite`/`taa`/`smaa`/`tonemap`）；`visibility` 那个槽由一个 `StagePair` 占着，它把两个阶段对象各自摊进 `members`，索引化的计数器与 `primitive_index` 就在 `members["arp-visibility"]` 里，读法见下文 |
 | `stats()["arp"]["pipeline"]` | 这一帧真的走了哪几遍，没走的那遍为什么 | `enabled`、`timing`、`frames`、`route`、`produced`、`passes[name].{registered,in_route,encoded,contributed,cpu_ms,cpu_ms_total,encodes,skips,failures,last_reason}`、`displayable`、`defect`、`core`、`cpu_ms`、`cpu_ms_total`、`convergence_frames`、`convergence_frames_needed`、`accumulating`、`history_frames`、`history_valid`、`extent`、`resets`、`history_clears`、`cache_drops`、`last_reset.{reasons,caches}`、`notes`、`targets`、`stages` |
 | `fidelity_notes()["arp"]`，同一条 Lane 也在 `stats()["arp"]["notes"]` | 哪些出货开关这一帧失了效，以及为什么 | 单行 ASCII 句子列表；ARP 从未跑过一帧时整条 Lane 是 `null` |
@@ -1149,7 +1149,7 @@ SM 时钟 2520 MHz）重取体素 LOD0 1280x720，得中位 3.983 ms、同轮最
 | `shadow.resolution` | count | 2048 | 512 / 1024 / 2048 / 4096 |
 | `shadow.mode` | mode | pcf | pcf / pcss / vsm |
 | `shadow.samples` | count | 16 | 4 / 8 / 16 / 32 |
-| `shadow.radius` | float | 1.6 | 0.0..8.0，步长 0.1 |
+| `shadow.radius` | float | 3.0 | 0.0..8.0，步长 0.1 |
 | `shadow.bias` | float | 0.04 | 0.0..0.5，步长 0.005 |
 | `shadow.normal_bias` | float | 0.02 | 0.0..0.2，步长 0.005 |
 | `shadow.blocker` | float | 1.0 | 0.5..4.0，步长 0.1 |

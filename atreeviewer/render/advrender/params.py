@@ -320,9 +320,12 @@ ARP_PARAMS = (
     _c("shadow.samples", GROUP_SHADOW, "Shadow Samples", 16, (4, 8, 16, 32),
        "Taps per filtered lookup for pcf and pcss, and the blocker search width for "
        "pcss. For vsm this is the tap count of the blur pass instead."),
-    _f("shadow.radius", GROUP_SHADOW, "Shadow Radius", 1.6, 0.0, 8.0, 0.1,
-       "Filter radius in shadow texels. Zero makes a hard edged mask, which shows the "
-       "map resolution as stair-stepping."),
+    _f("shadow.radius", GROUP_SHADOW, "Shadow Radius", 3.0, 0.0, 8.0, 0.1,
+       "Filter radius in shadow texels on a map of 2048 edges, so a coarser or finer map "
+       "keeps the same physical penumbra and buys silhouette instead. Zero makes a hard "
+       "edged mask, which shows the map resolution as stair-stepping; the default sits "
+       "above the point where the far clusters still stair-step and below the point "
+       "where they merge into one wash."),
     _f("shadow.bias", GROUP_SHADOW, "Depth Bias", 0.04, 0.0, 0.5, 0.005,
        "Depth bias as a fraction of a scene radius. One knob feeds both the constant "
        "term and the slope term of the adaptive bias, so it stays a distance on the "
