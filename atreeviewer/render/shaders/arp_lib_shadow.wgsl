@@ -137,10 +137,11 @@
 //   ARP_SHADOW_PCSS  the same tap loop with a radius grown by a penumbra estimate that a
 //                    blocker search over radius * shadow_blocker texels produces, and an
 //                    early 1.0 when that search finds nothing in front of the receiver.
-//   ARP_SHADOW_VSM   the two-moment (Chebyshev, blended toward a hard edge past one
-//                    sigma of shadow_vsm_max_variance) test against the blurred moment
-//                    map the caller supplies, read as ONE bilinear sample of the pair
-//                    whose bound is taken against the nearest caster in those four taps.
+//   ARP_SHADOW_VSM   the two-moment test against the blurred moment map the caller supplies, read
+//                    as ONE bilinear sample of the pair and answered as twice the one-sided Gaussian
+//                    tail of that pair behind its mean -- doubled so a receiver at the caster's own
+//                    depth stays lit -- with a fully lit answer whenever no tap of the window is in
+//                    front of the receiver at all.
 // Anything else runs the PCF branch, so an unpacked or unknown code shades rather than
 // doing something undefined.
 //
@@ -423,7 +424,7 @@ fn arp_shadow_pcss(
 // VSM
 // ---------------------------------------------------------------------------
 
-// The moment pair as ONE bilinear sample, and the nearest caster that sample can see.
+// The moment pair as ONE bilinear sample, plus the nearest caster that sample can see.
 //
 // shadow_moments is rg16float, which is not float-filterable, so the hardware cannot do this and
 // the library does it by hand: four loads, both channels from the same four taps with the same
@@ -433,16 +434,22 @@ fn arp_shadow_pcss(
 // the shading pass as a staircase one texel wide, which is why vsm and a hard pcf came back the
 // same picture. The bilinear pair is what makes shadow.vsm_blur reach the frame.
 //
-// The third value is the leak control. Chebyshev bounds the LIT MASS of a depth distribution, and
-// near a silhouette the distribution it is given is bimodal -- part caster, part the cleared
-// window 1.0 -- so the bound is loose in exactly the direction that shows: a texel one step
-// outside a thin caster is told "mostly lit", and a texel the kernel only just touches a caster
-// on is told the same. The mean the bound is taken against is therefore the NEAREST caster depth
-// anywhere in the four taps rather than the interpolated mean. Inside a shadow nothing changes (all
-// four taps are the same caster), the penumbra still comes from the interpolated variance, and a
-// kernel that can see a caster cannot answer fully lit. The cost is stated where it belongs: this
-// makes a vsm shadow one kernel wider than the geometry, and it is the reason vsm reads as the
-// softest and darkest of the three modes rather than the same edge three ways.
+// The third value is the nearest caster the window can see, which is what arp_shadow_vsm()'s
+// "is anything here in front of me at all" answer reads. It is not a moment -- a min over four
+// samples of a mean is not the mean of anything -- so it stays out of the depth the tail is measured
+// from. Measuring the tail from it instead (the shape this file held for one revision) does stop the
+// leak and does keep the tie lit, and it takes the mode's softness with it:
+// tests/test_advrender_shadow.py's blur case then draws the identical frame at shadow.vsm_blur 0.5
+// and 0.3, because inside a shadow the nearest tap is the caster's own depth, which blurring does not
+// move, so the whole interior sits far enough behind the tail to read as the floor. The penumbra of
+// this mode is the mean and the spread, and those are what the blur pass and the two variance lanes
+// act on.
+//
+// Reading ONE texel instead of these four -- the shape this function had before the bilinear pair --
+// quantises a blurred field back onto the texel grid: the smooth gradient the blur pass spent two
+// render passes building arrives at the shading pass as a staircase one texel wide, which is why vsm
+// and a hard pcf came back the same picture. The bilinear pair is what makes shadow.vsm_blur reach
+// the frame.
 fn arp_shadow_moment_filter(
     moments: texture_2d<f32>,
     grid: vec2<f32>,
@@ -469,35 +476,86 @@ fn arp_shadow_moment_filter(
     return vec3<f32>(pair.x, pair.y, min(nearest, pair.x));
 }
 
-// The two-moment test on the blurred moment map the caller hands over: x is the mean
-// window depth of the casters, y the mean of its square, so the variance is
-// y - x*x and Chebyshev bounds the occluded fraction of a texel by
-// variance / (variance + delta^2) for a receiver delta behind the mean.
+// The lit fraction a moment pair implies at a receiver depth, as the tail of the one distribution
+// the pair pins down exactly: the Gaussian with that mean and that variance. For a receiver z
+// sigma behind the mean that is Phi(-z) = 0.5 * erfc(z / sqrt(2)) = 0.5 * (1 - erf(z / sqrt(2))),
+// and Abramowitz & Stegun 7.1.26 gives erf to 1.5e-7, which is a tenth of the binary32 the
+// arithmetic lands in. The scale shows up twice and both places need it: as the argument of the
+// polynomial, and inside the exponential as x * x. Scaling only the exponential -- the shape this
+// helper first had -- answers 0.1297 where Phi(-1) is 0.1587, so the mirror in
+// tests/test_advrender_shadowlib.py carries the same literals term for term rather than calling
+// math.erf. The negative side is folded back with one select so the helper says what a CDF says;
+// the caller below only ever asks the positive side.
+fn arp_shadow_gaussian_tail(value: f32, sigma: f32) -> f32 {
+    let z = value / max(sigma, ARP_SHADOW_VSM_SPAN);
+    let x = abs(z) * 0.7071067811865476;
+    let t = 1.0 / (1.0 + 0.3275911 * x);
+    let poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741
+        + t * (-1.453152027 + t * 1.061405429))));
+    let near = 0.5 * poly * exp(-x * x);
+    return select(near, 1.0 - near, z < 0.0);
+}
+
+// The two-moment test on the blurred moment map the caller hands over: x is the mean window depth
+// of the casters, y the mean of its square, so the variance is y - x*x, and the answer is how much
+// light a receiver keeps behind that mean, with a fully lit answer for a receiver in front of the
+// nearest sample m.z.
 //
-// Both variance knobs do real work here. shadow_vsm_min_variance floors the variance: in
-// a flat region the two moments agree to f32 precision, sigma2 comes out 0, and the bound
-// then answers 0 for every receiver behind the mean -- a hard fully shadowed edge across a
-// surface nothing is in front of. The floor keeps that region in the soft range the mode
-// exists for. shadow_vsm_max_variance ceilings it, which is what stops a heavily blurred
-// map from lighting the far side of a thin caster, and it is also the unit the blend below
-// measures in.
+// This is where the mode's leak used to live, and the numbers say so. Chebyshev's one-sided
+// inequality bounds the LIT MASS of a depth distribution by sigma2 / (sigma2 + delta^2), which is
+// an UPPER bound -- the brightest answer the moments allow -- and the shipped filter took it as the
+// answer. Near a canopy silhouette the distribution it is handed is bimodal (part caster, part the
+// cleared window 1.0), so the bound is loose exactly where looseness shows. Scored against the
+// depth map of the same frame as the truth -- cache/shadow/vsm_law.py, the photographed ground
+// plane at the shipped defaults, 23716 ground samples of which 2563 have an empty window -- the
+// bound admitted 0.264 of the maximum light on average inside that umbra, 0.956 at its 95th
+// percentile, and left 554 umbra texels at half light or brighter. That last count is the shape
+// reported as a complaint: thin bright threads crossing a shadow nothing is casting into.
 //
-// How far that ceiling reaches is set by the moments rather than by the parameter. Both
-// lanes come from depths clamped into the 0..1 window (arp_shadow_moments_of), and both
-// blur axes mix them with positive, renormalised weights, so m.g - m.r*m.r is a variance
-// over a unit interval and cannot pass a quarter of it: a shadow_vsm_max_variance at or
-// over 0.25 never cuts sigma2, because sigma2 is already at or below that number. Only
-// the ramp below still reads the ceiling there, and it needs a receiver further than
-// sqrt(ceiling) of window depth behind the mean to move a texel at all.
-// ARP_SHADOW_VSM_SPAN is that sqrt's divide guard, not the edge of the reachable band:
-// at 1.0e-6 it sits under every published stop, so no part of the row's range dies there.
+// The replacement is the half-normal tail of that pair: twice the Gaussian tail past the mean,
+// which is the maximum-entropy answer for a depth distribution known to be one-sided around a mean
+// and a spread (no window depth exists before the caster plane, so the mirrored half of a symmetric
+// Gaussian is folded back rather than discarded). Same umbra: 0.168 mean, 0.831 at p95, 386 threads.
+// The whole-map flat-receiver sweep agrees (mean leak 0.135 down to 0.037, 5582 bright threads down
+// to 2288 at receiver 0.45). It is still not tight where the plain Gaussian form would be --
+// 2 * Phi(-x) is a loose function for x under one, and Phi(-x) scores 0.084 / 0.415 / 0 threads on
+// the same ground -- and the doubling is not decoration: see the next paragraph.
+//
+// The factor of two is the whole point. A plain Phi(-(receiver - m.x) / sigma) of the same pair,
+// which is the tighter estimate and scores 0.084 / 0.415 / 0 threads on the same ground, answers
+// 0.5 wherever the receiver sits exactly at the mean -- and that is a surface the map holds as a
+// caster, which is most of a canopy: tests/test_advrender_shadow.py's vsm case paints the ground
+// into the map it then samples, m.x lands on the ground's own depth to the last stored bit, and a
+// symmetric CDF turns open ground half grey (mean visibility 0.495 where the bound gave 1.000).
+// Twice the one-sided tail is 1.0 at that tie by construction, continuously, with no threshold to
+// tune and nothing binary16 about it; the guard below covers the stronger case of a receiver in
+// front of every tap. Reading the min lane m.z instead of the mean is NOT the fix: it holds the tie
+// and kills the penumbra, as that lane's own comment says.
+//
+// The tail is not a tighter bound; it is a different claim, and the honest wording of it is the
+// maximum-entropy estimate for a one-sided distribution whose first two moments are known. It is
+// still never brighter than the old one: 2 * Phi(-x) < 1 / (1 + x^2) for every x > 0, at the same
+// x this file's retired bound used, so no texel is handed light the moments did not already allow.
+// Where the two disagree the new answer is the darker one, which
+// is the direction a shadow filter is permitted to guess in and the direction the old one refused.
+//
+// Both variance knobs do real work here, as the two ends of one thing: how wide a band of window
+// depths this texel may smear the light across. shadow_vsm_min_variance floors sigma. In a flat
+// region the two moments agree to f32 precision, sigma2 comes out 0, and a tail of no width is a
+// step: a hard fully shadowed edge across a surface nothing is in front of. The floor keeps that
+// region in the soft range the mode exists for. shadow_vsm_max_variance ceilings sigma, which is
+// what stops a heavily blurred map from lighting the far side of a thin caster.
+//
+// How far that ceiling reaches is set by the moments rather than by the parameter. Both lanes come
+// from depths clamped into the 0..1 window (arp_shadow_moments_of), and both blur axes mix them
+// with positive, renormalised weights, so m.g - m.r*m.r is a variance over a unit interval and
+// cannot pass a quarter of it: a shadow_vsm_max_variance at or over 0.25 never cuts sigma, because
+// sigma is already at or below that number. Below the cap the ceiling is a live control on the
+// tail, and it moves it hard: a receiver 0.15 behind a mean whose raw variance is 0.05 reads
+// 2 * Phi(-0.67) = 0.50 with the ceiling out of the way and 2 * Phi(-1.5) = 0.13 at a ceiling of
+// 0.01. ARP_SHADOW_VSM_SPAN is the guard on that divide, not the edge of the reachable band: at
+// 1.0e-6 it sits under every published stop, so no part of either row's range dies there.
 // ShadowStage._report_variance states the same two facts on the frame lane.
-//
-// The bound is an upper bound rather than an estimate, and near an edge it is loose: a
-// small delta pushes it toward 1, which is the halo VSM is known for and which makes a thin
-// caster glow at its own silhouette. Past one sigma of the ceiling variance the answer is
-// therefore ramped to 0 over the next sigma, which puts the core of the shadow back down;
-// inside one sigma the bound is untouched.
 fn arp_shadow_vsm(
     moments: texture_2d<f32>,
     grid: vec2<f32>,
@@ -506,18 +564,13 @@ fn arp_shadow_vsm(
     receiver: f32
 ) -> f32 {
     let m = arp_shadow_moment_filter(moments, grid, dims);
-    let mean = m.z;
     let min_variance = max(params.shadow_vsm_min_variance, 0.0);
     let max_variance = max(params.shadow_vsm_max_variance, min_variance);
     let sigma2 = clamp(m.y - m.x * m.x, min_variance, max_variance);
-    let delta = receiver - mean;
-    if (delta <= 0.0) {
+    if (receiver <= m.z) {
         return 1.0;
     }
-    let bound = sigma2 / (sigma2 + delta * delta);
-    let sigmas = delta / sqrt(max(max_variance, ARP_SHADOW_VSM_SPAN));
-    let beyond = clamp(sigmas - 1.0, 0.0, 1.0);
-    return clamp(bound * (1.0 - beyond), 0.0, 1.0);
+    return clamp(2.0 * arp_shadow_gaussian_tail(receiver - m.x, sqrt(sigma2)), 0.0, 1.0);
 }
 
 // ---------------------------------------------------------------------------

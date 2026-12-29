@@ -1139,6 +1139,7 @@ class ArpLibraryTest(unittest.TestCase):
             "arp_shadow_moment_load",
             "arp_shadow_blur_axis",
             "arp_shadow_chebyshev",
+            "arp_shadow_gaussian_tail",
             "arp_shadow_vsm_bounds",
             "arp_shadow_vsm_visibility",
             "arp_shadow_vsm",

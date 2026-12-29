@@ -378,7 +378,10 @@ fn cs_shadow_probe(@builtin(global_invocation_id) gid: vec3<u32>) {
     var visibility = 1.0;
     if (ARP_SHADOW_FILTER == ARP_SHADOW_VSM) {
         let moments = arp_shadow_moment_load(ShadowMomentMap, vec2i(gid.xy));
-        visibility = arp_shadow_vsm_visibility(moments, receiver, min_variance, max_variance);
+        // One texel is one sample, so the nearest caster depth of this window is the stored mean
+        // and the probe prices the same law the shading pass shades with, over a smaller window.
+        visibility = arp_shadow_vsm_visibility(moments, moments.x, receiver, min_variance,
+                                               max_variance);
     } else if (ARP_SHADOW_FILTER == ARP_SHADOW_PCSS) {
         visibility = arp_shadow_pcss(
             ShadowDepthMap,
