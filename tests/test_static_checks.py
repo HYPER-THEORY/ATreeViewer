@@ -265,6 +265,13 @@ class StaticCheckTest(unittest.TestCase):
         # dev3's real desktop acceptance capture.  A tool, not a test: see the two
         # assertions that follow, which are what make this entry safe to keep.
         "tools/visual_acceptance.py": "dev3: one-shot visible-window capture, ruled into section 7 by PM",
+        # dev3's window-cost instrument and the suite that keeps it honest.  Both need the binding
+        # for the same reason and neither is a convenience import: the quantity under test is the
+        # interval between frames the widget actually presented, which only exists once a real
+        # MainWindow is on screen taking real QMouseEvents.  The tool is standalone and nothing in
+        # the product or the self test reaches it, which is what the two assertions below check.
+        "tools/window_frame_time.py": "dev3: prices one presented frame on a live window, so it drives the widget itself",
+        "tests/test_advrender_viewport_pump.py": "dev3: hosts a real viewport tab to drive its convergence pump and paint route",
     }
     QT_FREE_LAYERS = ("atreeviewer/cli/", "atreeviewer/core/", "atreeviewer/render/")
     #: A Qt binding may not be reached through the tools directory from anywhere the
