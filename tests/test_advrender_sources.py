@@ -1250,6 +1250,106 @@ class ScreenRectTest(unittest.TestCase):
         self.assertEqual(len(rects), 2)
         self.assertIsNone(rects[0])
 
+    def test_the_scissor_follows_the_solid_and_not_the_wrap_around_it(self):
+        """A rotated row scissors to the eight corners of its own box, not to their AABB.
+
+        ``world_box`` is a wrap: axis aligned in a world the model has turned away from the
+        geometry, which is what an occlusion anchor wants and not what a scissor does. The
+        rect still has to hold every texel the row paints, and that is the claim checked here
+        with ``arp_texel``'s own arithmetic rather than with the module's.
+        """
+        # A rod tipped into the depth axis: its world AABB can then combine the far end of
+        # one axis with the near end of another, which is a corner the rod does not have.
+        slab = np.array([[-1.2, -0.06, -0.06], [1.2, 0.06, 0.06]], np.float32)
+        cube = np.asarray(_cube_faces(), np.float32)
+        verts = (cube - 0.5) * (slab[1] - slab[0]) + (slab[0] + slab[1]) * 0.5
+        draw, _geo = _mesh_draw(verts, slab)
+        yaw = camera_util.rotate_z(20.0)
+        pitch = np.eye(4, dtype=np.float32)
+        cosine, sine = float(np.cos(np.deg2rad(55.0))), float(np.sin(np.deg2rad(55.0)))
+        pitch[0, 0] = cosine
+        pitch[0, 2] = -sine
+        pitch[2, 0] = sine
+        pitch[2, 2] = cosine
+        draw.model = np.asarray(yaw @ pitch, np.float32)
+        record = sources.plan([draw]).records[0]
+
+        self.assertIsNotNone(record.shade_corners,
+                             "plan stopped handing the scissor its corners")
+        self.assertEqual(tuple(record.shade_corners.shape), (8, 4),
+                         "the corners are not the eight homogeneous points the batch projects")
+        corners = np.asarray(record.shade_corners, np.float64)
+        self.assertTrue(bool(np.all(np.isfinite(corners))))
+        self.assertTrue(np.allclose(np.stack([corners[:, :3].min(0), corners[:, :3].max(0)]),
+                                     record.world_box, atol=1e-5),
+                        "world_box stopped being the wrap of the points the scissor uses, so "
+                        "the corners and the box describe different draws")
+        words = record.as_words()
+        record.shade_corners = np.zeros((8, 4), np.float64)
+        self.assertEqual(record.as_words(), words,
+                         "a cpu side fact reached the table buffer")
+        record.shade_corners = corners
+
+        camera = _camera(eye=(0.0, 0.0, 4.0))
+        matrix = _view_proj(camera)
+        rect = sources.ArpDrawSet(None, [record]).screen_rect(0, _Ctx(camera, 640, 480))
+        self.assertIsNotNone(rect)
+        model = np.asarray(draw.model, np.float64).reshape(4, 4)
+        placed = [tuple(np.asarray(model @ np.array([p[0], p[1], p[2], 1.0], np.float64))[:3])
+                  for p in verts]
+        painted = [_wgsl_texel(matrix, point, 640, 480) for point in placed]
+        xs = [point[0] for point in painted]
+        ys = [point[1] for point in painted]
+        self.assertLessEqual(rect[0], min(xs), "the scissor cut the row's own geometry off")
+        self.assertGreaterEqual(rect[0] + rect[2], max(xs))
+        self.assertLessEqual(rect[1], min(ys), "the scissor cut the row's own geometry off")
+        self.assertGreaterEqual(rect[1] + rect[3], max(ys))
+
+        wrap = [_wgsl_texel(matrix, point, 640, 480)
+                for point in _corner_points(record.world_box)]
+        wxs = [point[0] for point in wrap]
+        wys = [point[1] for point in wrap]
+        wrap_rect = (max(0, int(np.floor(min(wxs)))), max(0, int(np.floor(min(wys)))),
+                     min(640, int(np.ceil(max(wxs)))) - max(0, int(np.floor(min(wxs)))),
+                     min(480, int(np.ceil(max(wys)))) - max(0, int(np.floor(min(wys)))))
+        self.assertGreater(wrap_rect[2] * wrap_rect[3], rect[2] * rect[3],
+                           "a rod tipped 55 degrees into the depth axis and its world AABB "
+                           "still cost the same texels, so nothing was tightened")
+        self.assertTrue(wrap_rect[0] <= rect[0] and wrap_rect[1] <= rect[1]
+                        and wrap_rect[0] + wrap_rect[2] >= rect[0] + rect[2]
+                        and wrap_rect[1] + wrap_rect[3] >= rect[1] + rect[3],
+                        "the corners gave a rect outside the wrap, which is the case the "
+                        "containment argument says cannot happen")
+
+    def test_a_record_with_only_a_box_still_scissors_to_the_box(self):
+        """The corners are an extra, never a requirement.
+
+        A record built by hand, by a caller that knows a box and not a transform, and by every
+        test in this file keeps the rect it always had: :func:`sources._scissor_points` falls
+        back to the wrap, and the wrap is a superset of the corners.
+        """
+        camera = _camera()
+        ctx = _Ctx(camera, 640, 480)
+        box = _box(0.6, (0.3, -0.2, 0.0))
+        plain = sources.ArpDrawSet(None, [sources.ArpDrawRecord(world_box=box)])
+        rect = plain.screen_rect(0, ctx)
+        matrix = _view_proj(camera)
+        points = [_wgsl_texel(matrix, corner, 640, 480) for corner in _corner_points(box)]
+        xs = [point[0] for point in points]
+        ys = [point[1] for point in points]
+        self.assertLessEqual(rect[0], min(xs))
+        self.assertGreaterEqual(rect[0] + rect[2], max(xs))
+        self.assertLessEqual(rect[1], min(ys))
+        self.assertGreaterEqual(rect[1] + rect[3], max(ys))
+
+        widened = sources.ArpDrawSet(None, [sources.ArpDrawRecord(
+            world_box=box, shade_corners=sources._box_corners(_box(0.2, (0.3, -0.2, 0.0))))])
+        tight = widened.screen_rect(0, ctx)
+        self.assertTrue(tight[0] >= rect[0] and tight[1] >= rect[1]
+                        and tight[0] + tight[2] <= rect[0] + rect[2]
+                        and tight[1] + tight[3] <= rect[1] + rect[3],
+                        "handing a record corners inside its own wrap widened the scissor")
+
     def test_results_are_memoised_until_the_camera_moves(self):
         draw_set = self._set([sources.ArpDrawRecord(world_box=_box()) for _ in range(4)])
         original = sources._corner_texels

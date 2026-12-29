@@ -401,12 +401,12 @@ def _binding_refusal(sizes: Dict[str, int], device: Any) -> Optional[ArpSourceEr
 
 @dataclass
 class ArpDrawRecord:
-    """One ``ArpDraw`` entry, plus the two cpu side facts ``screen_rect`` needs.
+    """One ``ArpDraw`` entry, plus the cpu side facts the shading pass reads for itself.
 
     The first sixteen fields are the ABI, in ABI order, and :meth:`as_words` writes exactly
-    those. ``world_box`` and ``source_position`` are deliberately outside the record: where a
-    draw lands on screen is a property of this frame's camera, not of the geometry stream,
-    and the struct has no lane for either.
+    those. ``world_box``, ``shade_corners`` and ``source_position`` are deliberately outside
+    the record: where a draw lands on screen is a property of this frame's camera, not of the
+    geometry stream, and the struct has no lane for either.
     """
 
     vertex_base: int = 0
@@ -427,8 +427,16 @@ class ArpDrawRecord:
     spare_3: int = 0
     #: ``(2, 3)`` world space box of the geometry this record draws, or ``None`` when there is
     #: no usable box: the analytic ground plane, or a representation whose stored box is
-    #: absent. Only :meth:`ArpDrawSet.screen_rect` reads it.
+    #: absent. ``advrender.ao`` and ``advrender.shadow`` read this one; the scissor prefers
+    #: :attr:`ArpDrawRecord.shade_corners`, which is what this box was wrapped from.
     world_box: Any = field(default=None, repr=False, compare=False)
+    #: The ``(8, 4)`` float64 homogeneous world corners of the box above *before* it was
+    #: wrapped: the local box's own eight corners taken through the draw's model. The scissor
+    #: is projected off these, because they bound the geometry the row paints while
+    #: ``world_box`` bounds them. ``None`` exactly where ``world_box`` is ``None``, and for
+    #: every record a caller built by hand, which is the case that keeps such a record
+    #: answering with the rect it always answered with.
+    shade_corners: Any = field(default=None, repr=False, compare=False)
     #: Index of the source record in the list :func:`build` was handed, so a note points at
     #: the row ARP produced rather than at the draw the renderer made.
     source_position: int = -1
@@ -780,31 +788,51 @@ def _hull_fill(draw: Any, geo: Any) -> float:
 def _world_box(draw: Any) -> Optional[np.ndarray]:
     """The world space ``(2, 3)`` box of one draw, or ``None``.
 
+    The axis aligned wrap of :func:`_world_box_and_corners`, kept under its own name because
+    the fill measurement and the table notes want a box and nothing beside it.
+    """
+    return _world_box_and_corners(draw)[0]
+
+
+def _world_box_and_corners(draw: Any) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    """One draw's world ``(2, 3)`` box, and the eight corners that box was wrapped from.
+
     The same corner transform as ``renderer.world_aabb`` (``renderer.py:339-370``) with one
-    deliberate difference: a malformed model answers ``None`` here rather than raising,
-    because this value only ever feeds a scissor box and SPEC section 6.5 requires
-    ``screen_rect`` to be unable to raise.
+    deliberate difference: a malformed model answers ``(None, None)`` here rather than raising,
+    because these values only ever feed a scissor box and a light anchor box, and SPEC section
+    6.5 requires ``screen_rect`` to be unable to raise.
+
+    One set of eight points answers both halves because the two halves are asked different
+    questions. The box is a wrap, and an occlusion anchor or a shadow cull wants the world axis
+    aligned bounds of a draw -- that is what ``advrender.ao`` and ``advrender.shadow`` read, and
+    neither of them asked for anything else. The corners are the solid itself, and a scissor
+    wants the projection of the solid: a twig whose model turns a quarter turn fits its local
+    box snugly, does not fit the world AABB of that box, and a rect built by projecting the
+    AABB's corners -- the box's own corners, projected a second time -- is the rect of the wrap
+    of the wrap. Projecting the eight corners once is the same arithmetic, the same batched
+    matmul, and a rect that contains every texel the row paints and fewer of the ones it does
+    not: containment holds because a linear fractional function of ``x``, ``y`` and ``w``
+    reaches its extremes over a convex polytope at its vertices, and the eight corners are
+    those vertices.
     """
     local = _local_box(draw)
     if local is None:
-        return None
+        return None, None
+    corners = _box_corners(local).astype(np.float32)
     model = getattr(draw, "model", None)
     if model is None:
-        return local.astype(np.float32, copy=True)
+        return local.astype(np.float32, copy=True), corners.astype(np.float64)
     try:
         matrix = np.asarray(model, np.float32).reshape(4, 4)
     except (TypeError, ValueError):
-        return None
+        return None, None
     if not bool(np.all(np.isfinite(matrix))):
-        return None
-    xs = (local[0][0], local[1][0])
-    ys = (local[0][1], local[1][1])
-    zs = (local[0][2], local[1][2])
-    corners = np.array([(x, y, z, 1.0) for x in xs for y in ys for z in zs], np.float32)
+        return None, None
     world = corners @ matrix.T
     if not bool(np.all(np.isfinite(world))):
-        return None
-    return np.stack([world[:, :3].min(0), world[:, :3].max(0)]).astype(np.float32)
+        return None, None
+    box = np.stack([world[:, :3].min(0), world[:, :3].max(0)]).astype(np.float32)
+    return box, world.astype(np.float64)
 
 
 def _ground_enabled(state: Any) -> bool:
@@ -1263,6 +1291,7 @@ def plan(draws: Optional[Sequence[Any]], state: Any = None, geometry: bool = Tru
         else:
             index_base = run.dst_offset // 4
             counts["index_reuses"] += 1
+        world_box, shade_corners = _world_box_and_corners(draw)
         result.records.append(ArpDrawRecord(
             vertex_base=stage.vertex_base,
             index_base=index_base,
@@ -1276,7 +1305,8 @@ def plan(draws: Optional[Sequence[Any]], state: Any = None, geometry: bool = Tru
             first_index=first_index,
             params_row=params_row,
             color_a_data=_u32(_lane(words, "color_a_data")),
-            world_box=_world_box(draw),
+            world_box=world_box,
+            shade_corners=shade_corners,
             box_fill=stage.box_fill,
             source_position=position,
             material_group=getattr(draw, "material_group", None),
@@ -1462,10 +1492,11 @@ class ArpDrawSet:
     def screen_rect(self, index: Any, ctx: Any) -> Optional[Tuple[int, int, int, int]]:
         """The scissor box one draw's projected box covers, as ``(x, y, width, height)``.
 
-        The eight world corners of the record's world box go through the frame's ``view_proj``
-        and land in texels with the same arithmetic ``arp_texel`` in ``arp_abi.wgsl`` uses, so
-        the cpu rect and the shader's texel agree on one pixel. The result is clamped to the
-        viewport.
+        The record's eight world corners go through the frame's ``view_proj`` and land in
+        texels with the same arithmetic ``arp_texel`` in ``arp_abi.wgsl`` uses, so the cpu rect
+        and the shader's texel agree on one pixel. Those eight are the corners of the draw's
+        local box under its model, not the corners of a world AABB wrapped around them: see
+        :func:`_world_box_and_corners`. The result is clamped to the viewport.
 
         Three answers, and none of them raises:
 
@@ -1539,11 +1570,12 @@ class ArpDrawSet:
             return (None, False)
         if width <= 0 or height <= 0:
             return ((0, 0, 0, 0), False)
-        if record.world_box is None:
+        points = _scissor_points(record)
+        if points is None:
             self.note("screen_rect: draw %d has no usable world box, so it is not shaded this "
                       "frame" % position)
             return (None, False)
-        corners = _corner_texels(record.world_box, matrix, width, height)
+        corners = _corner_texels(points, matrix, width, height)
         if corners is None:
             return (None, False)
         if corners is True:
@@ -1565,16 +1597,16 @@ class ArpDrawSet:
             return
         if width <= 0 or height <= 0:
             for position in range(len(self.records)):
-                if self.records[position].world_box is not None:
+                if _scissor_points(self.records[position]) is not None:
                     self._rects[position] = ((0, 0, 0, 0), False)
             return
-        positions = [i for i, record in enumerate(self.records)
-                     if record.world_box is not None]
-        if not positions:
+        placed = [(i, _scissor_points(record)) for i, record in enumerate(self.records)]
+        usable = [(i, points) for i, points in placed if points is not None]
+        if not usable:
             return
         outcomes = _corner_texels_batch(
-            [self.records[i].world_box for i in positions], matrix, width, height)
-        for position, corners in zip(positions, outcomes):
+            [points for _, points in usable], matrix, width, height)
+        for position, corners in zip([i for i, _ in usable], outcomes):
             if corners is None:
                 self._rects[position] = (None, False)
             elif corners is True:
@@ -1988,11 +2020,45 @@ def _viewport_size(ctx: Any, camera: Any) -> Tuple[Optional[int], Optional[int]]
 
 
 def _box_corners(box: Any) -> np.ndarray:
-    """One world box as the ``(8, 4)`` homogeneous corners ``_corner_texels`` projects."""
+    """One axis aligned box as the ``(8, 4)`` homogeneous corners ``_corner_texels`` projects.
+
+    The corner order is the one :func:`_world_box_and_corners` transforms a local box with, so
+    a record's stored corners and a box expanded here list the same eight points in the same
+    order and a comparison between the two is a comparison of the boxes and not of a shuffle.
+    """
     xs = (float(box[0][0]), float(box[1][0]))
     ys = (float(box[0][1]), float(box[1][1]))
     zs = (float(box[0][2]), float(box[1][2]))
     return np.array([(x, y, z, 1.0) for x in xs for y in ys for z in zs], np.float64)
+
+
+def _scissor_points(record: Any) -> Optional[np.ndarray]:
+    """The eight points a record's scissor is the projection of, or ``None``.
+
+    ``shade_corners`` first, which bound the geometry itself. ``world_box`` next, which bounds
+    those corners and so bounds the geometry too -- the wider answer that every hand built
+    record, and every record from before the corners existed, still scissors with. Read through
+    ``getattr`` because a stand-in record from a test need not declare the field.
+    """
+    corners = getattr(record, "shade_corners", None)
+    if corners is not None:
+        return corners
+    box = getattr(record, "world_box", None)
+    return None if box is None else _box_corners(box)
+
+
+def _as_corner_points(value: Any) -> Optional[np.ndarray]:
+    """A scissor input as the ``(8, 4)`` float64 points to project.
+
+    A corner array built by :func:`_scissor_points` is handed back untouched, and a
+    ``(2, 3)`` box is expanded the way :func:`_box_corners` always expanded it, so the two
+    shapes a caller may have answer the same rect they always answered.
+    """
+    if value is None:
+        return None
+    if isinstance(value, np.ndarray) and value.shape == (8, 4):
+        return value if value.dtype == np.float64 else value.astype(np.float64)
+    return _box_corners(value)
 
 
 def _clamp_rect(x0: float, y0: float, x1: float, y1: float,
@@ -2009,8 +2075,9 @@ def _corner_texels_batch(boxes: Sequence[Any], matrix: np.ndarray,
                          width: int, height: int) -> List[Any]:
     """``_corner_texels`` for a whole table in one matmul.
 
-    Every box is stacked into a single ``(M * 8, 4)`` array, projected once, and reduced with
-    a masked ``min``/``max``, so a frame pays one numpy call per stage instead of fifteen per
+    Every box or corner set is stacked into a single ``(M * 8, 4)`` array, projected once,
+    and reduced with a masked ``min``/``max``, so a frame pays one numpy call per stage instead
+    of fifteen per
     draw. The arithmetic is the function above's, in the same order: the same float64 corner
     construction, the same ``clip @ M.T``, the same ``weight > 1e-6`` front test, the same
     ``arp_texel`` mapping. Per box the answer is one of ``None`` (nothing in front of the eye,
@@ -2022,7 +2089,7 @@ def _corner_texels_batch(boxes: Sequence[Any], matrix: np.ndarray,
     count = len(boxes)
     if not count:
         return []
-    corners = np.stack([_box_corners(box) for box in boxes]).reshape(count * 8, 4)
+    corners = np.stack([_as_corner_points(box) for box in boxes]).reshape(count * 8, 4)
     clip = corners @ matrix.astype(np.float64).T
     shape = (count, 8)
     finite = np.isfinite(clip).all(axis=1).reshape(shape).all(axis=1)
@@ -2067,7 +2134,9 @@ def _corner_texels(box: Any, matrix: np.ndarray, width: int, height: int) -> Any
     mirrors ``arp_texel`` in ``arp_abi.wgsl`` -- x from ``ndc.x * 0.5 + 0.5``, y from ``0.5 -
     ndc.y * 0.5`` -- so the cpu rect and the shader's texel land on the same pixel.
     """
-    corners = _box_corners(box)
+    corners = _as_corner_points(box)
+    if corners is None:
+        return None
     clip = corners @ matrix.astype(np.float64).T
     if not bool(np.all(np.isfinite(clip))):
         return None
