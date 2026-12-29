@@ -608,23 +608,36 @@ def _box_records(draws) -> tuple[List[tuple], Dict[str, int], List[int]]:
 
 
 def _scene_bounds(ctx, boxes: List[tuple]):
-    """Scene AABB as two float32 triples, from ctx or the box list."""
+    """The DFAO volume as two float32 triples: the scene AABB, widened over the table.
+
+    ``ctx.scene_aabb`` is the preferred answer and the box list is folded in on top of
+    it, because ``cs_dfao_sample`` bounds a probe that left the volume by its distance to
+    the volume's own face -- a bound that only holds if every box the build wrote sits
+    inside it. A context whose AABB already contains its table pays nothing for that
+    (the two min/max are no-ops, and the shipped bake's corners are unchanged by this
+    line); one that reports a tighter box than it hands over gets a volume that contains
+    its own table rather than a march that trusts a bound the table breaks.
+    """
+    lo = hi = None
     aabb = getattr(ctx, "scene_aabb", None)
     try:
         if aabb is not None:
             arr = np.asarray(aabb, dtype=_FLOAT32)
             if arr.shape == (2, 3):
-                return arr[0].copy(), arr[1].copy()
-            if arr.size == 6:
+                lo, hi = arr[0].copy(), arr[1].copy()
+            elif arr.size == 6:
                 flat = arr.reshape(-1)
-                return flat[:3].copy(), flat[3:].copy()
+                lo, hi = flat[:3].copy(), flat[3:].copy()
     except Exception:  # noqa: BLE001
-        pass
+        lo = hi = None
     if boxes:
-        lo = np.min([b[0] for b in boxes], axis=0)
-        hi = np.max([b[1] for b in boxes], axis=0)
-        return lo, hi
-    return np.zeros(3, dtype=_FLOAT32), np.ones(3, dtype=_FLOAT32)
+        blo = np.min([b[0] for b in boxes], axis=0)
+        bhi = np.max([b[1] for b in boxes], axis=0)
+        lo = blo if lo is None else np.minimum(lo, blo)
+        hi = bhi if hi is None else np.maximum(hi, bhi)
+    if lo is None:
+        return np.zeros(3, dtype=_FLOAT32), np.ones(3, dtype=_FLOAT32)
+    return lo, hi
 
 
 class AoStage:
@@ -1167,8 +1180,10 @@ class AoStage:
         if self._dfao_key == key and self._shared.get("field_texture") is not None:
             return False
         lo, hi = _scene_bounds(ctx, boxes)
-        # The volume is the scene AABB inflated by the range (the shader expands
-        # by range_w again from the same lane, so pack the bare scene box).
+        # The bare scene box, with no range term anywhere near it: arp_ao_field_lo and
+        # arp_ao_field_hi hand these two rows to the build, to the sample's uv map and to
+        # the tap kernel's voxel, so this is the one place the volume is defined and the
+        # reach knob cannot widen the cell it is measured against.
         span = 2 + 4 * len(boxes)
         table = np.zeros((span, 4), dtype=_FLOAT32)
         table[0, :3] = lo
@@ -1216,11 +1231,12 @@ class AoStage:
     def _dfao_range_w(self, ctx) -> float:
         """``dfao.range`` in world units: the fraction times the scene radius.
 
-        One reading for the two places that need it. :meth:`_ensure_field` inflates the
-        volume by it and :meth:`_ensure_cells` inflates every box by it before deciding
-        which cells a box may be seen from, and the shader expands the table rows by
-        ``arp_ao_scratch.y`` -- the same product through ``cam.eye.w``. A second
-        arithmetic path here would let one of the three drift.
+        One reading for the places that need it. :meth:`_ensure_field` scales what a
+        cell's stored depth MEANS by it (and only that -- the volume's extent is the scene
+        box, deliberately not this product), :meth:`_ensure_cells` inflates every box by it
+        before deciding which cells that box can be seen from, and ``cs_dfao_sample``
+        rebuilds it from ``par.dfao_range * cam.eye.w``. A second arithmetic path here would
+        let one of the three drift.
         """
         state = getattr(ctx, "state", None) or {}
         rng = float(_val(state, "dfao.range", _DFAO_RANGE_DEFAULT))

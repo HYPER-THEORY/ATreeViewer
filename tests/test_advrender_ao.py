@@ -1368,7 +1368,16 @@ class TestDfaoTapKernelCPU(unittest.TestCase):
         contact: 0.553885 at 32 voxels, 0.749788 at 64 (the default), 0.822517 at 128. Under the
         anchored numerator these were one number -- 0.850000 -- and that single equality is what
         made the row inert: 0 texels of 313,600 moved between 32, 64 and 128 at the shipped
-        defaults, and 3 moved by one LSB with GTAO off (``docs/CONTRACT.md`` 10.107).
+        defaults, and 3 moved by one LSB with GTAO off (``docs/CONTRACT.md`` 10.107). Measured
+        again on the card at this head the same three arms are three different pictures: on the
+        tier D bake at 560x560, res 64 against res 32 moves 16,349 texels of 313,600 by more than
+        one LSB inside the shipped stack (7.79%) and 16,748 with GTAO off (7.97%), res 128 moves
+        16,862 (8.03%) and 17,351 (8.26%). The comparison is against the mean of the last sixteen
+        frames of each arm rather than the single accumulated frame 10.107 compared, because an
+        ARP frame never settles -- two consecutive frames of ONE state here differ by 4.6 LSB,
+        which is more than this row is worth -- and a one-frame ruler cannot tell the two apart.
+        On the DFAO term alone at 900x900 frame-filling the ladder reads -0.717 LSB mean against
+        res 32 and -0.991 against res 128, 3.90 and 4.77 LSB inside the hottest crop.
 
         The direction is the one the row's own tooltip sells: a finer field is allowed a harder
         contact. It is also the ordering the shipped triple is allowed to have -- the anchor dips

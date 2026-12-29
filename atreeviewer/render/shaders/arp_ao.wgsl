@@ -237,9 +237,14 @@ fn arp_ao_texel_world(cam: ArpCamera, eye: f32) -> vec2<f32> {
 // The slice mean is the hemisphere estimate; gtao_power is the final exponent,
 // so the value is monotone in both knobs: a bigger radius only ever admits more
 // (and nearer-weighted) occluders, and the exponent acts on a [0,1] base. The
-// march breaks a slice early once it reads fully occluded (stop on hit); an
-// empty footprint costs one compare because the pyramid answers with the far
-// plane (skip empty regions).
+// march terminates a slice on a bound rather than on a hit: a tap at march
+// distance sw cannot be worth more than scale_cap * (1 - sw / radius), that
+// ceiling falls with sw, and the slice keeps a max -- so once the running max
+// reaches the next step's ceiling the rest of the slice cannot move it and the
+// loop stops. The "stop on hit" test this note used to describe was unreachable:
+// decay is strictly under 1 at every step the loop can take, so dir_occ never
+// reached 1. An empty footprint costs one compare because the pyramid answers
+// with the far plane (skip empty regions).
 // ---------------------------------------------------------------------------
 @compute @workgroup_size(8, 8, 1)
 fn cs_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -274,6 +279,11 @@ fn cs_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
     // are per-texel constants too, so they leave the inner loop with it.
     let c0 = cam.proj * vec4<f32>(s.view, 1.0);
     let texel_x = max(arp_ao_texel_world(cam, s.eye).x, 1.0e-6);
+    // The most any single tap can ever be worth: horizon is at most 1, the scale
+    // clamp caps the product at min(gtao_scale, 1), and decay is at most 1. A slice
+    // that has already reached scale_cap * decay cannot be raised by a later step,
+    // because decay falls with the march distance and nothing else in the term does.
+    let scale_cap = min(max(par.gtao_scale, 0.0), 1.0);
     var occ_sum = 0.0;
     var used = 0.0;
     for (var k: u32 = 0u; k < ARP_MAX_SAMPLES; k = k + 1u) {
@@ -334,9 +344,16 @@ fn cs_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let decay = clamp(1.0 - lateral / radius, 0.0, 1.0);
                 let w = clamp(horizon * max(par.gtao_scale, 0.0), 0.0, 1.0) * decay;
                 if (w > dir_occ) { dir_occ = w; }
-                if (dir_occ >= 1.0) { break; }
             }
-            if (dir_occ >= 1.0) { break; }
+            // Terminate the slice on the bound, not on a hit: the next step sits at
+            // (m + 1.5) / 8 of the radius, so its decay -- the ceiling on everything
+            // it can book -- is 1 - (m + 1.5) / 8. Once dir_occ is at or above that,
+            // every remaining step is capped below the answer already in hand and the
+            // max cannot move. This is the same arithmetic the loop would run, so the
+            // lane it writes is bit for bit the lane the unbroken march writes.
+            if (dir_occ >= scale_cap * (1.0 - (f32(m) + 1.5) / f32(march_steps))) {
+                break;
+            }
         }
         occ_sum = occ_sum + min(dir_occ, 1.0);
         used = used + 1.0;
@@ -450,9 +467,11 @@ fn cs_contact(@builtin(global_invocation_id) gid: vec3<u32>) {
 //   then two vec4 per draw: (min xyz, 0), (max xyz, 0).
 // The scratch uniform carries the box count in .x, the volume edge in .y and the
 // length of the ownership table in .z.
-// Writes: dfao_field, an rgba8unorm 3D volume over the scene AABB inflated by
-// dfao.range: 1.0 deep inside, 0.0 at dfao.range away (analytic box SDF, union
-// by minimum over the draws). The Python side rebuilds only when the asset /
+// Writes: dfao_field, an rgba8unorm 3D volume over the scene AABB itself -- the
+// range scales what a cell MEANS (1.0 deep inside, 0.0 at dfao.range away) and never
+// how wide a cell is, because a knob that lengthens the reach must not coarsen the
+// grid the reach is measured on (see arp_ao_field_lo). Analytic box SDF, union by
+// minimum over the draws. The Python side rebuilds only when the asset /
 // representation signature, dfao.resolution or dfao.range move (SPEC section
 // 5.3) and counts every rebuild in stats().
 //
@@ -815,9 +834,10 @@ fn arp_ao_voxel_edge() -> f32 {
 // two. The voxel stays in the denominator, so localisation still narrows the
 // kernel and a coarse cell still spreads its weight down the ray.
 //
-// The anchor tap now books 0.4832 / 0.6394 / 0.7853 at 32 / 64 / 128 voxels
-// (tier D bake: range_w 0.6470, lift 0.0970, voxel 0.1114 / 0.0557 / 0.0278),
-// rising toward the old 0.85 as the field sharpens. That ordering is the row's
+// The anchor tap now books 0.5539 / 0.7498 / 0.8225 at 32 / 64 / 128 voxels
+// (tier D bake: range_w 0.6470, lift 0.0970, voxel 0.0710 / 0.0355 / 0.0177 --
+// the scene box is res 23.4 at the lift, so every published arm sits fine side
+// of the dip), rising toward the old 0.85 as the field sharpens. That ordering is the row's
 // story rather than an accident: a coarse cell cannot prove a contact that
 // narrow, so it keeps its occlusion broad and soft, while a fine cell spends
 // its authority on the contact and takes it back from the far wall. Both
@@ -918,18 +938,25 @@ fn cs_dfao_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
             let uvw = arp_ao_field_uv(par, probe);
             // No bounds rejection here on purpose: breaking would call every ray that
             // left the scene box clean, which is exactly what a reach the box cannot
-            // contain must not do. The clamp is not trusted for those taps -- the face
-            // distance below is what bounds them, and it costs a walk instead.
-            let shade = textureSampleLevel(arp_ao_field_tex, arp_ao_samp, uvw, 0.0).r;
-            var clearance = (1.0 - shade) * range_w;
-            // A trilinear read of a clamped border cell can be wider than the
-            // truth by up to half a cell, and for a probe outside the volume the
-            // clamp is what it reads, so the field alone cannot be trusted there.
-            // The distance to the volume face can, and it costs nothing when the
-            // probe is inside -- over is zero, outside is zero, the min is a no-op.
+            // contain must not do. What bounds those taps instead is the distance to
+            // the volume's own face -- and that bound is arithmetic, so it is worth
+            // asking BEFORE the field is read.
+            //
+            // Every box cs_dfao_build wrote lies inside the volume, so a probe outside
+            // it is at least arp_ao_field_outside away from every one of them. At or
+            // above the floor that settles the tap without a read: the trilinear sample
+            // of a clamped border cell can only understate the clearance out there (the
+            // min below exists precisely because it cannot be trusted there), and the
+            // ownership walk cannot contradict a bound that holds for its whole table.
+            // Below the floor the field is asked exactly as it was.
             let outside = arp_ao_field_outside(uvw);
-            if (outside > 0.0) {
-                clearance = min(clearance, outside);
+            var clearance = outside;
+            if (outside < step_floor) {
+                let shade = textureSampleLevel(arp_ao_field_tex, arp_ao_samp, uvw, 0.0).r;
+                clearance = (1.0 - shade) * range_w;
+                if (outside > 0.0) {
+                    clearance = min(clearance, outside);
+                }
             }
             if (span_at >= 0.0) {
                 // A box distance is 1-Lipschitz, so the span a walk cleared at

@@ -949,15 +949,21 @@ start at half the march distance` 会出现在 notes 里，而 0.01 与 0.07 保
 现在它进了复用键（只有 vsm 进，pcf/pcss 一个像素都不多花），并且 0.1..0.4 这一段会被核的下限抹平，
 于是那一行会说"At shadow.resolution 1024 the row cannot soften an edge until it reaches 0.5"。
 `dfao.resolution` 与它们不同，是另一类要诚实相待的情况：体积确实按它重建、也确实被采样，但遮挡的答案
-不从它来——第一次触碰落在 `0.15 * range_w`，余量取 `max(field, span_open - Δt)`，命中权重全部出自
-解析的 `arp_ao_open_distance`——所以在一片盒加网格的树冠上，32/64/128 逐字节相同（0 个纹素），它买到的是
-重建的开销而不是画面的差别；这条通道只在盒刚好贴着并集边界的一格壳里说得上话。`ground.size` 同理有个
+过去不从它来——第一次触碰落在 `0.15 * range_w`，余量取 `max(field, span_open - Δt)`，命中权重全部出自
+解析的 `arp_ao_open_distance`——所以在一片盒加网格的树冠上，32/64/128 一度逐字节相同（0 个纹素），买到的
+是重建的开销而不是画面的差别。这句话在本头不再成立，改的是权重不是行军：体积以前随 `dfao.range` 胀缩，
+`arp_ao_tap_weight` 的体素于是和可达距离同源，锚点自己把自己抵消掉；现在体积就是场景盒本身，体素只随
+`dfao.resolution` 动，三档锚点分成 0.553885 / 0.749788 / 0.822517。实测（tier D、560x560、每臂十六帧的
+时间均值）出货栈里 res 64 对 res 32 动 16,349 个纹素、关掉 GTAO 动 16,748 个，res 128 分别动 16,862 与
+17,351 个；`tests/test_advrender_ao.py` 的
+`test_the_contact_tap_itself_is_worth_different_at_different_resolutions` 按小数钉住这三档。`ground.size` 同理有个
 随相机走的天花板：`arp_ground.wgsl` 先丢掉超出 `depth_range.y` 的命中再做落影测试，拟合视角下 16→24 与
 24→40 都动不了一个纹素。
 
 盒表里的一个框说的是几何住在哪，不是说框里的空间是实的。`sources._hull_fill` 量一个 draw 的三角形铺开
 的面积（体素行量的是格子的外露面）占它自己 AABB 外壳的多少，DFAO 按这个比例给命中加权，于是 `arp_ao.wgsl` 里一次触碰的答案是
-`hit = open_fill * clamp(1 - t/range_w)`，一棵稀疏的花树不再把自己的包围盒当成一整块挡板印在地上。
+`hit = open_fill * arp_ao_tap_weight(t, voxel, range_w, lift)`，展开即
+`open_fill * max(1 - t/range_w, 0) * max(voxel, lift)² / (voxel² + t²)`，一棵稀疏的花树不再把自己的包围盒当成一整块挡板印在地上。
 两条臂都量，且都按面积量：网格行累加它真的画出的三角形面积，体素行累加它画出的格子的**外露面**
 （`sources._voxel_hull_fill`，六格面减去相邻格共享的面）除以同一层外壳——体素表示的解码记录没有索引缓冲
 可走，而外露面正是同一个形体被三角化之后的表面积。体素行从前按构造答 1.0，理由是"盒就是被画出来的那些
