@@ -603,5 +603,142 @@ class TestInstrumentFramesWhatItLabels(unittest.TestCase):
             self.assertTrue(callable(name), name)
 
 
+class _StubWindow(object):
+    """``QWidget`` enough for :func:`window_frame_time.extent_block`: a box and a ratio."""
+
+    def __init__(self, width, height, ratio):
+        self._w, self._h, self._r = width, height, ratio
+
+    def width(self):
+        return self._w
+
+    def height(self):
+        return self._h
+
+    def devicePixelRatioF(self):
+        return self._r
+
+
+class _StubTab(object):
+    def __init__(self, size, canvas=None):
+        self._size = size
+        self._canvas = canvas
+
+    def physical_size(self):
+        return self._size
+
+
+class TestInstrumentNamesItsOwnNumbers(unittest.TestCase):
+    """The record says what it drew, what limited it, and what it created -- or it is not evidence.
+
+    Three claims the window instrument used to leave to the reader, each of which a lane repeated
+    back wrongly: that the window renders "1280x720" (it renders the device extent, which on a 1.75x
+    display is 2.73 that surface), that an ARP-off 16.6 ms frame costs 16.6 ms (it is a timer
+    interval with 10 ms of work inside), and that the ARP frame rebuilds its bind groups per tick
+    (the renderer's own counters say it does not). Every one of them is a sentence a number can prove
+    or refute, so all three are computed inside the record and pinned here without a GPU, a window,
+    or a frame.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.wft = _instrument()
+
+    def setUp(self):
+        for table in (self.wft.REC, self.wft.CNT, self.wft.OPT):
+            table.clear()
+        self.addCleanup(lambda: [table.clear() for table in
+                                 (self.wft.REC, self.wft.CNT, self.wft.OPT)])
+
+    def test_the_record_names_the_device_extent_the_frame_drew(self):
+        tab = _StubTab((2240, 1124))
+        block = self.wft.extent_block(tab, _StubWindow(1280, 720, 1.75))
+        self.assertEqual((block["width"], block["height"]), (2240, 1124), block)
+        self.assertEqual(block["mode"], "dpr-native", block)
+        self.assertEqual(block["texels"], 2240 * 1124, block)
+        self.assertEqual(block["certified_extent"], "1280x720", block)
+        self.assertEqual(block["certified_texels"], 1280 * 720, block)
+        self.assertAlmostEqual(block["texel_ratio_vs_certified"], 2.732, places=3)
+        self.assertIn("2240x1124", block["claim"])
+        self.assertIn("certified", block["claim"])
+        self.assertNotIn("\n", block["claim"])
+        self.assertEqual(block["claim"], block["claim"].encode("ascii").decode("ascii"))
+
+    def test_a_forced_extent_announces_that_it_is_not_the_product_number(self):
+        """``--target`` is an experiment: the record has to refuse to be read as the window."""
+        tab = _StubTab((1280, 720))
+        block = self.wft.extent_block(tab, _StubWindow(1280, 720, 1.0), forced=(1280, 720))
+        self.assertEqual(block["mode"], "forced", block)
+        self.assertIn("NOT the window's cost", block["claim"], block["claim"])
+
+    def test_the_certified_extents_are_read_from_the_ceiling_instrument(self):
+        """An extent written twice is an extent that drifts, so the window asks the other tool."""
+        named, source = self.wft.certified_extents()
+        try:
+            from tools import gpu_frame_time as gft
+        except Exception:  # noqa: BLE001 - the fallback is the point of the other branch
+            self.assertEqual(source, "local copy", named)
+            return
+        self.assertEqual(source, "gpu_frame_time.ACCEPTANCE_SIZES", named)
+        self.assertEqual(named, [str(s) for s in gft.ACCEPTANCE_SIZES], named)
+
+    def test_an_idle_paced_baseline_is_not_reported_as_a_cost(self):
+        """The 16.6 ms ARP-off figure is a timer, and the record is now the thing that says so."""
+        for _ in range(10):
+            self.wft.add("T._tick_body", 10.0)
+            self.wft.add("R.read_pixels", 5.0)
+            self.wft.add("B.map_sync", 4.0)
+        out = self.wft.attribution(10, 16.0, 16.0, 16.0, 0)
+        self.assertEqual(out["work_ms_per_tick"], 10.0, out)
+        self.assertTrue(out["limiter"].startswith("pump-paced"), out["limiter"])
+        self.assertIn("timer", out["limiter"], out["limiter"])
+
+    def test_a_frame_that_outruns_the_interval_is_named_cost_bound(self):
+        for _ in range(10):
+            self.wft.add("T._tick_body", 26.0)
+            self.wft.add("R._render_arp", 11.0)
+            self.wft.add("Q.submit.arp_frame", 0.2)
+        out = self.wft.attribution(10, 26.0, 16.0, 19.0, 10)
+        self.assertTrue(out["limiter"].startswith("cost-bound"), out["limiter"])
+        self.assertIn("16 ms pump interval", out["limiter"], out["limiter"])
+        self.assertEqual(out["arp_encodes_per_presented"], 1.0, out)
+
+    def test_a_bucket_never_counts_a_stage_and_the_frame_that_called_it(self):
+        """``R._render_arp`` is nested inside ``R._render_shipped``; the sum has to say 12, not 23."""
+        self.wft.add("R._render_shipped", 12.0)
+        self.wft.add("R._render_arp", 11.0)
+        self.wft.add("Q.submit.arp_frame", 2.0)
+        out = self.wft.attribution(1, 12.0, 0.0, 0.0, 1)
+        doors = out["per_door_self_ms"]
+        self.assertEqual(doors["R._render_shipped"], 1.0, doors)
+        self.assertEqual(doors["R._render_arp"], 9.0, doors)
+        self.assertEqual(doors["Q.submit.arp_frame"], 2.0, doors)
+        self.assertEqual(out["arp_encode_cpu_ms"], 11.0, out)
+        self.assertEqual(out["renderer_other_cpu_ms"], 1.0, out)
+
+    def test_the_churn_lane_answers_the_bind_group_claim_with_published_counters(self):
+        """Zero is the finding, so the arithmetic that produces it is pinned, not trusted."""
+        start = {"gates": {"params_groups": 3, "readbacks": 1},
+                 "arp": {"frames": 1, "stages": {"shading": {"draw_set_switches": 1}}}}
+        end = {"gates": {"params_groups": 3, "readbacks": 6},
+               "arp": {"frames": 6, "stages": {"shading": {"draw_set_switches": 1,
+                                                           "uniform_buffers": 0}}}}
+        out = self.wft.churn((start, end, 5), 5)
+        self.assertEqual(out["gates_delta"], {"params_groups": 0, "readbacks": 5}, out)
+        self.assertEqual(out["gates_per_arp_frame"]["params_groups"], 0.0, out)
+        self.assertEqual(out["gates_per_arp_frame"]["readbacks"], 1.0, out)
+        self.assertEqual(out["stages_delta"]["shading"]["draw_set_switches"], 0, out)
+        self.assertEqual(out["stage_counters_per_arp_frame"]["shading"]["draw_set_switches"],
+                         0.0, out)
+        self.assertIn("draw-set switch", out["claim"], out["claim"])
+
+    def test_the_churn_lane_survives_a_renderer_that_publishes_nothing(self):
+        out = self.wft.churn(({}, {}, 0), 0)
+        self.assertEqual(out["gates_delta"], {}, out)
+        self.assertEqual(out["stages_delta"], {}, out)
+        self.assertEqual(out["arp_frames"], 0, out)
+
+
+
 if __name__ == "__main__":
     unittest.main()

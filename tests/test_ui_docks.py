@@ -1236,6 +1236,57 @@ class TestMainWindow(unittest.TestCase):
         self.assertFalse(state.get("pending"), state)
         self.assertGreaterEqual(float(state.get("elapsed_ms") or 0.0), 0.0, state)
 
+    def test_the_status_line_names_an_asset_the_window_never_loaded(self):
+        """A loaded session whose load did not come from this window is still loaded.
+
+        ``_update_status`` read ``self._loaded_path``, which only the window's own load route
+        writes, so a session the controller or a script or the ``tools/`` timing instruments
+        loaded showed the file offer over a drawn canopy: the bar said "no asset loaded" while the
+        viewport was full of tree.  The controller already publishes the fact on the door the same
+        call reads -- ``stats()["loaded"]`` on the shipped session, ``stats()["path"]`` on the
+        stand-in and on ``summary()`` -- so the bar falls back to it, exactly as
+        ``ControllerBridge.loaded_path`` does.  A session that published nothing keeps saying the
+        empty sentence: the fallback reads an answer, it does not invent one.
+        """
+        def name_of(message):
+            return message.split(" | ")[0]
+
+        controller = controller_target(self.window.controller)
+        controller.load("C:/data/restored/session_restored.atree")
+        self.window._loaded_path = ""
+        self.window._update_status()
+        message = self.window.statusBar().currentMessage()
+        self.assertEqual(name_of(message), "session_restored.atree", message)
+        self.assertNotIn(status_text.NO_ASSET, message, message)
+        self.assertTrue(message.isascii(), message)
+
+        # Both spellings are read, and the window's own value still wins when it has one.
+        self.assertEqual(ui_main._published_asset_name({"loaded": "F:/a/b/one.atree"}),
+                         "one.atree")
+        self.assertEqual(ui_main._published_asset_name({"path": "F:/a/b/two.atree"}),
+                         "two.atree")
+        self.assertEqual(ui_main._published_asset_name(
+            {"loaded": "F:\\a\\b\\three.atree"}), "three.atree")
+        self.assertEqual(
+            ui_main._published_asset_name({"loaded": "", "path": "F:/c/d.atree"}),
+            "d.atree", "an empty first door falls through to the second")
+        # A published path is a file path, and the helper does not second-guess it: what it
+        # strips is the last component of whatever the session named.
+        self.assertEqual(ui_main._published_asset_name({"loaded": "F:/a/b/"}), "b")
+        # Nothing usable is no answer, and a report must not raise on a strange reply.
+        for reply in ({"loaded": ""}, {"loaded": None}, {"path": 7}, {}, None, [], "text"):
+            self.assertEqual(ui_main._published_asset_name(reply), "", reply)
+        self.window._loaded_path = "C:/data/own/window_own.atree"
+        self.window._update_status()
+        self.assertEqual(name_of(self.window.statusBar().currentMessage()),
+                         "window_own.atree")
+        controller._path = ""
+        self.window._loaded_path = ""
+        self.window._update_status()
+        self.assertEqual(name_of(self.window.statusBar().currentMessage()),
+                         status_text.NO_ASSET,
+                         "an empty session stopped offering a way to load one")
+
     def test_three_tabs_do_not_inflate_the_window(self):
         # Regression: the viewport placeholder label's size hint once pushed the
         # minimum width past 1280, so a split layout grew the window on load.

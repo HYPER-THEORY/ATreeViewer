@@ -69,6 +69,14 @@ from .status_overlay import StatusOverlay, MARGIN
 #: Milliseconds without a needed frame before the pump stops.
 DEFAULT_IDLE_MS = 400.0
 #: Pump interval in milliseconds (~60 fps ceiling).
+#:
+#: This is the ceiling a 60 Hz owner expects, and it is also what an ARP-off frame is measured
+#: against: with ARP off the tick does about 10 ms of work inside this 16 ms wait, so the presented
+#: rate is the timer's (62 a second) and not the frame's.  ARP on, one tick needs roughly 24 ms at
+#: this box's device extent, so the interval stops being the limiter and the frame is.  Both of
+#: those readings came from ``tools/window_frame_time.py --pump-ms``, which is the door that tells a
+#: paced cadence from a cost-bound one; halving this constant would move the first number and none
+#: of the second.
 DEFAULT_PUMP_MS = 16.0
 #: Frame requests the ui makes for the frame it owes a target (CONTRACT.md 10.20).
 #: Eight asks is one pump burst at 16 ms: enough for a source that needs a tick to
@@ -1455,9 +1463,11 @@ class ViewportTab(QWidget):
         frames per frame on screen.  Measured on the shipped window with
         ``tools/window_frame_time.py --arp on --arm mesh --seconds 6``, on the acceptance framing
         (the 146 leaf nodes of the tier D cherry tree, mesh rows only) at 1280x720 logical, which is
-        2240x1124 physical on a 1.75x display: that is the whole of "the window is laggy and the HUD
-        says otherwise", 307 ms between presented frames with the inline catch-up against 26 to
-        28 ms with the pump, on a card other lanes were sharing at the time.  A picture read short
+        2240x1124 device pixels on this box's 1.75 ratio (and 1280x642 at ratio 1.0 -- see
+        :meth:`physical_size` for why the window is bigger than the target the GPU ceiling is
+        certified on): that is the whole of "the window is laggy and the HUD says otherwise", 307 ms
+        between presented frames with the inline catch-up against 26 to 28 ms with the pump, on a
+        card other lanes were sharing at the time.  A picture read short
         of its history is not silently half-accumulated either:
         the renderer counts the decline in ``stats()["arp"]["readback_unconverged"]`` and writes a
         line to the ``arp`` note lane, and this tab reports its own side in
@@ -2616,6 +2626,18 @@ class ViewportTab(QWidget):
         nothing, and the bitmap route would stretch one dot over the viewport.  The
         widget's own box is used instead, and a canvas fed through
         :meth:`_blit_bitmap` stretches whatever it is given to fit.
+
+        The ratio in the fallback is the reason the window and the GPU ceiling are not speaking the
+        same size.  ``tools/gpu_frame_time.py`` certifies its 2.5 ms ceiling on a 1280x720 or
+        1920x1080 DEVICE extent, while this method returns the logical box times
+        ``devicePixelRatioF`` -- 2240x1124 on a 1.75x display, which is 2.73 the texels of the
+        smaller target.  The renderer itself is ratio-blind, so this is the one door that decides
+        how many pixels an ARP frame paints.  Keeping the crisp DPR-scaled surface is a deliberate
+        presentation choice and is stated here rather than quietly traded away: rendering at
+        logical size and letting Qt upscale is a visible quality change the owner has to approve.
+        ``tools/window_frame_time.py --target 1280x720`` measures that alternative without choosing
+        it (about a quarter less per-tick work at that extent, and it prices the readback lane the
+        wait lands in), and every record it writes names the extent it drew.
         """
         canvas = self._canvas
         width = height = 0

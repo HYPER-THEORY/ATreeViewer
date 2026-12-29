@@ -4788,26 +4788,44 @@ class ViewerRenderer:
         its own ticks (``_pump_arp_convergence``), so a blit that also caught up inline paid
         for the frames twice. Paying twice is not a small tax. The figures below were read off a
         live window with ``tools/window_frame_time.py --arp on --arm mesh --seconds 6 --settle 4``
-        -- the shipped ``MainWindow`` on the native Qt platform, 1280x720 logical which this box
-        turns into 2240x1124 physical at its 1.75 device pixel ratio -- and on the framing the
-        acceptance run is shot at: the 146 leaf nodes of the tier D cherry tree and only those,
-        each on the arm it asks for, so every row the mesh arm puts on the frame is a mesh row.
-        ``tools/gpu_frame_time.py`` certifies the GPU ceiling on that same node set and the window
-        instrument refuses a draw set that contradicts its own arm label, which is what makes the
-        two sets of figures comparable. Six seconds of continuous orbit, the card warm, and stated
-        rather than hidden: other lanes were live on this GPU throughout, with utilisation samples
-        of 25 to 51 percent and clock samples of 1830 to 2730 MHz across these runs, so the numbers
-        below carry the ratio between the arms, not a certified rate.
+        -- the shipped ``MainWindow`` on the native Qt platform, 1280x720 LOGICAL. Its device
+        extent is whatever the platform ratio makes of that: 2240x1124 on this box at its 1.75
+        device pixel ratio, and 1280x642 at ratio 1.0. This renderer never sees a pixel ratio --
+        the one door that applies it is ``ui/viewport_tab.py:physical_size``, which is the whole
+        reason the window can be bigger than the surface the ceiling was certified on.
+        ``tools/gpu_frame_time.py`` certifies the ceiling on DEVICE pixels (its ``ACCEPTANCE_SIZES``
+        are 1280x720 and 1920x1080), so at ratio 1.75 the window paints 2.73 the texels of the
+        smaller target and 1.21 of the larger; the same arm's GPU span measured 2.1 ms at
+        1280x720 against 6.2 ms at 2240x1124 while its host encode barely moved. That is said out
+        loud rather than fixed: rendering at logical size and letting Qt upscale is a visible
+        quality change and the owner's call, not a merge's. Both instruments now name the extent
+        they measured and the window record carries the texel ratio beside it. The node set is the
+        one the acceptance run is shot at: the 146 leaf nodes of the tier D cherry tree and only
+        those, each on the arm it asks for, so every row the mesh arm puts on the frame is a mesh
+        row. ``tools/gpu_frame_time.py`` certifies the GPU ceiling on that same node set and the
+        window instrument refuses a draw set that contradicts its own arm label, which is what makes
+        the two sets of figures comparable. Six seconds of continuous orbit, the card warm, and
+        stated rather than hidden: other lanes were live on this GPU throughout, with utilisation
+        samples of 25 to 51 percent and clock samples of 1830 to 2730 MHz across these runs, so the
+        numbers below carry the ratio between the arms, not a certified rate.
 
         * presentation read taking the inline catch-up: 21 frames on screen in 6 s, 3.5 a second,
           307 ms median between presented frames, ``stats()["arp"]["frames"]`` advancing 32 per
           presented frame (31 of them inside the one readback).
         * presentation read declining it, which is what this branch does: 216 to 226 frames,
           36 to 38 a second, 26 to 28 ms between presented frames, and exactly 1 accumulation
-          frame per presented one.
-        * ARP off on the same route: 359 frames, 60 a second, 16.6 ms each, so the pump still
-          costs roughly the frame the pipeline renders plus its readback; what it no longer costs
-          is the history of the previous one.
+          frame per presented one. Of that span about 11 ms is the ARP encode, and about 10 ms is
+          this read -- ``map_sync`` and ``read_mapped`` below, the lane the GPU wait lands in
+          because a bitmap presentation has no swapchain to pace it, and the lane that grows with
+          the device extent (4.8 to 9.2 ms at a million texels against 9.8 to 12.6 ms at 2.5
+          million).
+        * ARP off on the same route: 359 frames, 60 a second, 16.6 ms each -- and 16.6 ms is the
+          16 ms pump interval, not the price of the frame. Per tick of work an ARP-off frame needs
+          about 10 ms at that extent, and the same arm handed a 6 ms interval presents 88 frames a
+          second on 8.3 ms of work, so the idle baseline is timer-paced with room inside it. The
+          sentence that follows is therefore not "ARP costs 11 ms more than a 16.6 ms baseline"; it
+          is "ARP needs about 24 ms of the 16 ms interval, the pump stopped being what sets the
+          cadence, and 16.6 ms is the best rate the timer can still hand a 10 ms frame."
 
         The card's ``RENDER`` row tracks that wall clock rather than the encode: 20 to 27 ms on the
         declining arm against 325 ms on the inline one, while ``last_frame_ms`` -- the bracket round
