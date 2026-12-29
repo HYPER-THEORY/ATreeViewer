@@ -222,11 +222,23 @@ fn arp_ao_texel_world(cam: ArpCamera, eye: f32) -> vec2<f32> {
 }
 
 // How far out along the tangent plane the first slice step lands, as a fraction
-// of gtao_radius. The relief inside it is the query surface's own: this canopy is
-// a swarm of alpha-clipped petal cards whose depth wobbles by several texels from
-// one pixel to the next, and a horizon booked there is speckle over every petal
-// instead of shadow in a crevice.
-const ARP_GTAO_MARCH_START: f32 = 0.25;
+// of gtao_radius. This only drops the first half-step, whose projection is still
+// inside the query texel's own footprint and so reads the surface it stands on.
+// The self-occlusion that used to be held off by skipping a quarter of the radius
+// is now rejected per sample by ARP_GTAO_SLOPE below, which keeps the near-field
+// crevice structure that a hard skip threw away together with the speckle.
+const ARP_GTAO_MARCH_START: f32 = 0.05;
+
+// Slope of the distance-scaled self-occlusion margin: an occluder found a
+// `lateral` distance along the tangent plane must rise above it by at least
+// ARP_GTAO_SLOPE * lateral on top of the texel-scale base. A depth-only estimator
+// reads this canopy's alpha-clipped petal cards as relief that wobbles by a
+// fraction of a texel, and that normal error grows the further the march strays,
+// so a shallow apparent horizon at any real distance is the surface's own noise,
+// not a neighbour. Demanding a minimum elevation angle (the atan of this slope)
+// rejects that widening noise cone while a genuine crevice wall, which rises
+// steeply, survives at every distance. Mirrors the slope term of the shadow bias.
+const ARP_GTAO_SLOPE: f32 = 0.5;
 
 // ---------------------------------------------------------------------------
 // cs_gtao -- GTAO
@@ -244,10 +256,13 @@ const ARP_GTAO_MARCH_START: f32 = 0.25;
 // The slice mean is the hemisphere estimate; gtao_power is the final exponent,
 // so the value is monotone in both knobs: a bigger radius only ever admits more
 // (and nearer-weighted) occluders, and the exponent acts on a [0,1] base. The
-// slice starts at ARP_GTAO_MARCH_START of the radius rather than at the query
-// texel: a depth-only estimator cannot tell an occluder from the surface it
-// stands on until it has left that surface's own relief behind, and booking the
-// first steps made every petal of this alpha-card canopy occlude itself. The
+// slice starts just past the query texel (ARP_GTAO_MARCH_START) and rejects a
+// sample whose apparent horizon is shallower than ARP_GTAO_SLOPE * lateral: a
+// depth-only estimator cannot tell an occluder from the surface it stands on, and
+// this alpha-card canopy's own relief wobbles enough to book itself as shadow. The
+// slope margin scales with how far the march has strayed because that normal error
+// grows with distance, so it drops the petal speckle without the hard near-field
+// skip that used to erase the crevice structure the product needs to carry. The
 // march terminates a slice once it is saturated -- scale_cap bounds every
 // remaining tap and the slice keeps a max, so a slice at the cap cannot move.
 // It used to stop on the next step's decay instead; that bound is not a bound
@@ -347,7 +362,13 @@ fn cs_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let dv = sample_view - s.view;
                 let h = dot(dv, s.normal_v);
                 let lateral = length(dv - h * s.normal_v);
-                let margin = 0.1 * max(arp_ao_texel_world(cam, march_eye).y, 1.0e-5);
+                // Self-occlusion margin: an occluder must clear the plane by a
+                // texel-scale base (the depth/normal read error at the query texel)
+                // plus ARP_GTAO_SLOPE * lateral (the same error cone as it widens
+                // with the march distance). A petal card's own relief stays under
+                // this line and is rejected; a crevice wall rises above it.
+                let margin = 0.1 * max(arp_ao_texel_world(cam, march_eye).y, 1.0e-5)
+                    + ARP_GTAO_SLOPE * lateral;
                 if (h <= margin) { continue; }
                 let horizon = atan2(h, max(lateral, 1.0e-4)) * (2.0 / 3.14159265);
                 let decay = clamp(1.0 - lateral / radius, 0.0, 1.0);
