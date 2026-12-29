@@ -2175,6 +2175,13 @@ class ArpVisibilityCellTest(unittest.TestCase):
         self.assertEqual(
             int(re.search(r"const\s+ARP_CORNERS_PER_BOX\s*:\s*u32\s*=\s*(\d+)u;",
                           cull).group(1)), raster_module.CELL_CORNERS)
+        # dev5d: the scan dispatch's width is one number in the host and the shader too --
+        # 256, the device's maxComputeInvocationsPerWorkgroup, and not the 64 the first cut
+        # inherited from CULL_BLOCK.
+        self.assertEqual(
+            int(re.search(r"const\s+ARP_SCAN_BLOCK\s*:\s*u32\s*=\s*(\d+)u;",
+                          cull).group(1)), raster_module.SCAN_BLOCK)
+        self.assertEqual(raster_module.SCAN_BLOCK, 256)
         self.assertEqual(raster_module.CELL_INDICES, voxel_module.INDICES_PER_VOXEL)
         self.assertEqual(raster_module.CELL_TRIANGLES * 3, voxel_module.INDICES_PER_VOXEL)
         self.assertEqual(raster_module.CELL_CORNERS, voxel_module.VERTS_PER_VOXEL)
@@ -2182,7 +2189,7 @@ class ArpVisibilityCellTest(unittest.TestCase):
         cull_code = _code("arp_vis_cull.wgsl")
         self.assertEqual(_struct_fields(cull_code, "ArpCellRow"),
                          [("row", "u32"), ("cells", "u32"), ("first_cell", "u32"),
-                          ("blocks", "u32")])
+                          ("block", "u32")])
         self.assertEqual(raster_module.CELL_ROW_BYTES, 4 * 4)
         self.assertEqual(raster_module.CELL_RECORD_BYTES, 2 * 4)
         self.assertEqual(raster_module.CELL_ARGS_BYTES, 4 * 4)
@@ -2390,12 +2397,14 @@ class ArpVisibilityCellTest(unittest.TestCase):
         self.assertEqual(writes[0][2], struct.pack("<4I", raster_module.CELL_INDICES, 0, 0, 0))
         table = [entry for entry in device.writes if entry[0] is rows]
         self.assertEqual(len(table), 1, table)
-        # (row, cells, first_cell, blocks): the fourth lane is the dispatch grid's y size, the
-        # same 1 for both rows here, so the shader's flat block slot row * blocks + block.y is
-        # one function the host and the two gather dispatches agree on.
+        # (row, cells, first_cell, block): dev5d's per block table -- one record per block of
+        # 64 boxes a row owns, and the fourth lane is WHICH block of its row this record is,
+        # 0 for both records here (one block each). The dispatch's ``cell`` is
+        # ``block * CULL_BLOCK + lane`` and the 1D grid is the table itself, so the host's
+        # record count and the shader's arithmetic are one function again.
         self.assertEqual(table[0][2], struct.pack(
-            "<8I", 0, 3, 0, 1, 1, 1, 0, 1), "the ArpCellRow table is not (row, cells, first, "
-            "blocks)")
+            "<8I", 0, 3, 0, 0, 1, 1, 0, 0), "the ArpCellRow table is not (row, cells, first, "
+            "block)")
 
     def test_the_buffers_are_sized_for_every_box_surviving(self):
         # type: () -> None
