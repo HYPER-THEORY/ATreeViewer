@@ -1899,6 +1899,13 @@ class ArpShadeStage(_RasterStage):
             render_pass.set_bind_group(3, self._g3)
             drawn = 0
             unrected = 0
+            # What the last call actually left on the state, so a repeat costs a comparison.
+            # Group 2 is the material and groups of records share one material; the scissor
+            # follows the projected box, which several neighbours often agree on. Group 0 is
+            # the frame's own table plus a dynamic scratch lane per record, so its offset
+            # changes every call and no amount of hoisting can take it out of the loop.
+            bound: Dict[int, Any] = {2: None}
+            last_rect: Optional[Tuple[int, int, int, int]] = None
             for index, record in enumerate(records):
                 rect = self._rect(draws, index, ctx, width, height)
                 if rect is None:
@@ -1909,9 +1916,17 @@ class ArpShadeStage(_RasterStage):
                     self._counters["draws_skipped"] += 1
                     self._note("draw %d carries no material_group (SPEC 6.5)" % index)
                     continue
-                render_pass.set_scissor_rect(*rect)
+                if rect != last_rect:
+                    render_pass.set_scissor_rect(*rect)
+                    last_rect = rect
+                    self._counters["scissor_sets"] = self._counters.get("scissor_sets", 0) + 1
                 render_pass.set_bind_group(0, self._g0, [index * SCRATCH_STRIDE])
-                render_pass.set_bind_group(2, group)
+                if bound[2] is not group:
+                    render_pass.set_bind_group(2, group)
+                    bound[2] = group
+                    self._counters["bind_sets"] = self._counters.get("bind_sets", 0) + 1
+                else:
+                    self._counters["bind_reuses"] = self._counters.get("bind_reuses", 0) + 1
                 render_pass.draw(3, 1, 0, 0)
                 drawn += 1
             if unrected:
@@ -1930,8 +1945,12 @@ class ArpShadeStage(_RasterStage):
                         "scratch buffer holds %d lanes, the ground call wants lane %d"
                         % (self._scratch_buffer.size // SCRATCH_STRIDE, count))
                 render_pass.set_scissor_rect(0, 0, width, height)
+                self._counters["scissor_sets"] = self._counters.get("scissor_sets", 0) + 1
                 render_pass.set_bind_group(0, self._g0, [count * SCRATCH_STRIDE])
-                render_pass.set_bind_group(2, self._neutral_group())
+                neutral = self._neutral_group()
+                if bound[2] is not neutral:
+                    render_pass.set_bind_group(2, neutral)
+                    self._counters["bind_sets"] = self._counters.get("bind_sets", 0) + 1
                 render_pass.draw(3, 1, 0, 0)
                 drawn += 1
         finally:

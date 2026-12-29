@@ -1889,6 +1889,34 @@ class ArpVisibilityGpuTest(unittest.TestCase):
                         "rgba32uint, depth32float and rgba16float have to coexist")
 
     @gpu
+    def test_shade_loop_binds_a_material_once_per_change(self):
+        # type: () -> None
+        """Rows that share a material do not share a bind call either.
+
+        ``ArpShadeStage._encode`` walks the whole table once per encode, and group 2 is the
+        material, which a run of rows repeats. The loop remembers the last group it pushed and
+        the last box it scoped, so three rows of one material and one projected box cost one
+        bind and one scissor. Group 0 is the table plus a dynamic scratch lane per row, so it
+        is pushed every row and is not part of this claim.
+
+        The counters are the point of the test. A bind call is host work on a frame the card
+        is too busy to time honestly, so the only checkable version of "this loop stopped
+        pushing" is the number of pushes the encode says it made.
+        """
+        draws = _make_draw_set(_STATE["device"])
+        draws.records = tuple(list(draws.records) * 3)
+        draws.counts["draws"] = len(draws.records)
+        ctx = _context(draws=draws, state=_state(**{"ground.enable": False}))
+        _render_frame(self.stages, ctx, _STATE["targets"])
+        stats = self.stages[2].stats()
+        self.assertEqual(int(stats["draws"]), 3, stats)
+        self.assertEqual(int(stats["bind_sets"]), 1,
+                         "three rows of one material cost three material binds")
+        self.assertEqual(int(stats["bind_reuses"]), 2, stats)
+        self.assertEqual(int(stats["scissor_sets"]), 1,
+                         "three rows with the same projected box cost three scissors")
+
+    @gpu
     def test_centre_pixel_resolves_to_the_predicted_primitive(self):
         # type: () -> None
         ids = self._render()
