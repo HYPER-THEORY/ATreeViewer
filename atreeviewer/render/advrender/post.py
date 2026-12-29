@@ -312,6 +312,12 @@ class PostStage:
         self._notes: List[str] = []
         self._timings: Dict[str, float] = {}
         self._dead = False
+        # Refused ``arp_post`` compiles, counted in ``_module`` before the raise. The
+        # refusal is swallowed inside ``ensure`` (it latches ``_dead`` instead of
+        # raising), so no pipeline lane counter ever sees it -- the raster stage's
+        # ``compile_refusals`` lesson again: a note is not an assertion. The latch
+        # means the door opens once; the count stays at one for the stage's life.
+        self._compile_refusals = 0
         self._convergence_target = 8
         #: Optional pin from the controller; None lets the stage derive the
         #: target from taa.history (and dev6's pipeline default, when merged,
@@ -336,7 +342,13 @@ class PostStage:
     def _module(self):
         cached = self._modules.get(POST_SHADER)
         if cached is None:
-            cached = self._module_for(self.device, POST_SHADER, POST_INCLUDES)
+            try:
+                cached = self._module_for(self.device, POST_SHADER, POST_INCLUDES)
+            except Exception:  # noqa: BLE001 - counted, then ensure latches the stage down
+                # Counted before the raise, the ``_RasterStage._module`` shape. Nothing
+                # re-opens this door: a latched stage never calls ``_module`` again.
+                self._compile_refusals += 1
+                raise
             self._modules[POST_SHADER] = cached
         return cached
 
@@ -1032,6 +1044,10 @@ class PostStage:
         out: Dict[str, Any] = {
             "timing": "cpu",
             "frames": self._frames_total,
+            # Refused ``arp_post`` compiles since the stage was built. The stage
+            # latches itself dead on the first one, so the count is zero or one:
+            # it is the latch evidence, not a per-frame tally.
+            "compile_refusals": int(self._compile_refusals),
             "history_frames": self._accum,
             "history_clears": self._clears,
             "frames_to_convergence": self.frames_to_convergence(),

@@ -428,5 +428,736 @@ class ArpShaderLivenessDeviceTest(unittest.TestCase):
                          "the refusal note repeated on a healthy frame: %r" % (section["notes"],))
 
 
+# ---------------------------------------------------------------------------
+# rev5: the remaining doors
+#
+# ``_module()`` is the compile door of the three latch-down raster passes; every
+# other ARP pass compiles through its own door, and each door's refusal has a
+# different REAL behavior. This section guards each of them against what it
+# actually does, not against the raster pattern:
+#
+# * ``hiz`` (``HizStage._shader_module``, ``arp_hiz``) and ``shadow``
+#   (``ShadowStage._module``, one variant of ``arp_shadow``) let the refusal
+#   raise out of ``encode``; the pipeline lane catches it, so the refusal already
+#   feeds a cumulative counter (``passes.<slot>.failures``) and the pipeline's
+#   "skipped after a failure" note. Neither stage latches, so the guard pins the
+#   retry: the note names the door, the lane counts the frame that failed, and
+#   the frame after the source came back compiles again without a reset.
+# * ``ao`` (``AoStage._module``, ``arp_ao``) and ``post`` (``PostStage._module``,
+#   ``arp_post``) swallow their refusal inside the stage, so no pipeline lane
+#   counter ever moves. Each got a ``compile_refusals`` counter of its own,
+#   counted in ``_module`` before the raise -- the raster shape. Their real
+#   behaviors differ: ao retries the compile every frame the switch asks for it
+#   (the count climbs), post latches ``_dead`` for the stage's life (the count
+#   stays at one, and a pipeline reset does not revive it).
+# * the visibility stage's indexed downgrade (``_ensure_indexed`` ->
+#   ``_disable_indexed``) never latches the stage, only the capability: the note
+#   exists (pinned by ``tests.test_advrender_visibility``), the shipped draw
+#   keeps running, and the latch is ``_primitive_index = False``. A counter here
+#   could only ever duplicate that boolean, so the guard pins the latch's
+#   persistence through the device's build log instead: one refused attempt, then
+#   the door is never knocked on again.
+# ---------------------------------------------------------------------------
+
+
+class _RefusingQueueDevice(_RefusingDevice):
+    """The refusing device plus the ``queue`` attribute the ao and post stages store."""
+
+    def __init__(self, message=REFUSAL_TEXT):
+        # type: (str) -> None
+        _RefusingDevice.__init__(self, message)
+        self.queue = None
+
+
+class AoCompileRefusalCounterTest(unittest.TestCase):
+    """The ao counter's whole life, pinned against a refusing stand-in.
+
+    The CPU tier runs the counter through the exact statement it was added to --
+    ``AoStage._module`` -- rather than through a full stub encode: the note and the
+    frame are the device tier's half (``AoDoorDeviceTest``), and the counter's own
+    contract is that it moves on every refused resolve and never resets, because
+    the lane retries the compile every frame.
+    """
+
+    def _stage(self):
+        # type: () -> object
+        from atreeviewer.render.advrender import ao as ao_module
+        return ao_module.AoStage(_RefusingQueueDevice())
+
+    def test_the_counter_is_born_zero_in_the_stats(self):
+        # type: () -> None
+        """compile_refusals starts at zero beside frames, and survives in stats()."""
+        stats = self._stage().stats()
+        self.assertEqual(stats["compile_refusals"], 0)
+        self.assertEqual(stats["frames"], 0)
+
+    def test_a_refused_compile_counts_and_the_lane_retries(self):
+        # type: () -> None
+        """Every refused resolve counts, cumulatively: the lane does not latch.
+
+        The loader wraps the driver's refusal into ``ShaderCompileError``, the same
+        refusal the raster stage's counter sees; ao differs from the raster stage in
+        that nothing latches, so a second resolve of the same broken tree is a second
+        count, not a quiet short-circuit.
+        """
+        from atreeviewer.render.advrender import ao as ao_module
+        stage = self._stage()
+        with self.assertRaises(loader_module.ShaderCompileError):
+            stage._module(ao_module.AO_SHADER)
+        self.assertEqual(stage.stats()["compile_refusals"], 1,
+                         "the refused arp_ao compile did not reach the counter")
+        with self.assertRaises(loader_module.ShaderCompileError):
+            stage._module(ao_module.AO_SHADER)
+        stats = stage.stats()
+        self.assertEqual(stats["compile_refusals"], 2,
+                         "the lane's retry was not counted: the door does not latch")
+        self.assertEqual(stats["frames"], 0, "a refused compile must not count a frame")
+
+
+class PostCompileRefusalCounterTest(unittest.TestCase):
+    """The post counter's whole life, pinned against a refusing stand-in.
+
+    ``ensure`` swallows the refusal and latches ``_dead``, so the counter is the
+    latch evidence: zero or one for the stage's whole life. The CPU tier also pins
+    the note shape and the one behavior a device test cannot see cheaply -- that
+    the next ``ensure`` rebuilds the note list, so the refusal note itself is a
+    per-frame report while the latch is what persists.
+    """
+
+    def _stage(self):
+        # type: () -> object
+        from atreeviewer.render.advrender import post as post_module
+        return post_module.PostStage(_RefusingQueueDevice())
+
+    def test_the_counter_is_born_zero_in_the_stats(self):
+        # type: () -> None
+        """compile_refusals starts at zero beside frames."""
+        stats = self._stage().stats()
+        self.assertEqual(stats["compile_refusals"], 0)
+        self.assertEqual(stats["frames"], 0)
+
+    def test_a_refused_compile_latches_once_and_reset_does_not_revive(self):
+        # type: () -> None
+        """One refusal, one count, one dead stage; nothing re-opens the door.
+
+        ``ensure`` never raises -- it notes, latches, and returns -- and every later
+        ``ensure`` returns before reaching ``_module``, so the count cannot grow. The
+        note a refusal writes is cleared by the next ``ensure`` (the per-frame note
+        lane by design); what persists is ``_dead``, and the dead stage's ``encode``
+        answers every frame with its own skip note instead of drawing.
+        """
+        stage = self._stage()
+        stage.ensure(types.SimpleNamespace())  # must not raise: the latch is inside
+        stats = stage.stats()
+        self.assertEqual(stats["compile_refusals"], 1,
+                         "the refused arp_post compile did not reach the counter")
+        self.assertEqual(stats["frames"], 0, "a refused compile must not count a frame")
+        notes = stage.notes()
+        self.assertEqual(len(notes), 1, notes)
+        self.assertTrue(notes[0].startswith("arp post unavailable: "), notes)
+        self.assertEqual(len(notes[0].splitlines()), 1)
+        self.assertTrue(notes[0].isascii())
+        stage.ensure(types.SimpleNamespace())
+        self.assertEqual(stage.stats()["compile_refusals"], 1,
+                         "a latched stage re-opened the compile door")
+        self.assertEqual(stage.notes(), [],
+                         "the refusal note is a per-frame report; the latch persists")
+        stage.encode(None, None, None)
+        notes = stage.notes()
+        self.assertEqual(notes, ["arp post skipped: stage unavailable"], notes)
+        self.assertEqual(len(notes[0].splitlines()), 1)
+        self.assertTrue(notes[0].isascii())
+        stage.reset("manual")
+        self.assertEqual(stage.stats()["compile_refusals"], 1,
+                         "a reset revived a stage the driver refused to compile")
+
+
+class IndexedDowngradeLatchTest(unittest.TestCase):
+    """The indexed downgrade latch, pinned across frames on the recorder stubs.
+
+    ``tests.test_advrender_visibility.test_a_refused_indexed_descriptor_keeps_the_shipped_draw``
+    pins the downgrade's first frame: one note, the shipped draw, no indexed
+    pipelines in stats. What it cannot see is the latch's persistence -- that the
+    downgraded stage stops asking, so the note does not repeat and no driver that
+    changed its mind is asked twice per frame. The device tier cannot reach this
+    door at all (the shared adapter grants ``primitive-index``, and building a
+    second, feature-stripped device just to refuse one descriptor is scaffolding
+    the contract does not need), so this is the CPU-tier pin the task's option (c)
+    names: the stub's build log is the evidence.
+    """
+
+    def _refusing_device(self):
+        # type: () -> object
+        """The feature stub whose indexed pipelines are refused, and which counts
+        every indexed pipeline descriptor it was handed."""
+        from tests.test_advrender_visibility import _FeatureDevice
+
+        class _Counting(_FeatureDevice):
+            # type: (...) -> None
+            def __init__(self, *args, **kwargs):
+                _FeatureDevice.__init__(self, *args, **kwargs)
+                self.indexed_attempts = 0
+
+            def create_render_pipeline(self, **kwargs):
+                if "indexed" in str(kwargs.get("label") or ""):
+                    self.indexed_attempts += 1
+                return _FeatureDevice.create_render_pipeline(self, **kwargs)
+
+        return _Counting(indexed_refusal=RuntimeError)
+
+    def _context(self):
+        # type: () -> object
+        """A one-draw-set context on the visibility suite's recorder stubs.
+
+        The rows mirror the visibility suite's ``_ROWS``: two voxel ranges and one
+        mesh range, so a downgraded stage draws all three the shipped way.
+        """
+        from tests.test_advrender_visibility import (_CpuBuffer, _CpuStub,
+                                                     _CullDrawSet, _CullTargets,
+                                                     _Context, _Record,
+                                                     _camera_block, _params_block,
+                                                     _shadow_block, _state)
+        rows = (
+            _Record(index_count=36, voxel=True, index_base=0, vertex_base=0),
+            _Record(index_count=36, voxel=True, two_sided=True, index_base=36,
+                    vertex_base=8),
+            _Record(index_count=108, voxel=False, index_base=72, vertex_base=16),
+        )
+        draws = _CullDrawSet(())
+        draws.records = rows
+        draws.vertex_buffer = _CpuBuffer(1 << 16, 0)
+        draws.index_buffer = _CpuBuffer(1 << 16, 0)
+        state = _state()
+        return _Context(
+            camera=_camera_block(), params=_params_block(state),
+            shadow=_shadow_block(), state=state, draws=draws,
+            scene_aabb=((-1.0, -1.0, 0.0), (1.0, 1.0, 0.0)),
+            scene_radius=1.4142135, frame_group=_CpuStub("frame_group"),
+            targets=_CullTargets())
+
+    def _draw_ops(self, encoder):
+        # type: (object) -> list
+        """The names of the draw commands one encode produced."""
+        return [name for name, _ in encoder.ops if name in ("draw", "draw_indexed")]
+
+    def test_the_downgrade_holds_and_never_knocks_on_the_door_again(self):
+        # type: () -> None
+        """One refused attempt, one note, and the shipped draw keeps running."""
+        device = self._refusing_device()
+        ctx = self._context()
+        stage = raster_module.ArpVisibilityStage(device)
+        self.addCleanup(stage.dispose)
+        # Frame 1: the module compiles (the stub compiles anything), the first
+        # indexed pipeline descriptor is refused, and the stage downgrades instead
+        # of dying. One attempt, one single-line note, the shipped draw.
+        stage.ensure(ctx)
+        encoder = device.create_command_encoder(label="arp-liveness-f1")
+        stage.encode(encoder, ctx, ctx.targets)
+        self.assertEqual(device.indexed_attempts, 1,
+                         "the refusal was not the first indexed attempt")
+        self.assertEqual([line for line in stage.notes()
+                          if "indexed visibility disabled" in line],
+                         stage.notes(), "the downgrade must be the only note")
+        note = stage.notes()[0]
+        self.assertIn("indexed visibility disabled, non indexed draw kept", note)
+        self.assertEqual(len(note.splitlines()), 1)
+        self.assertTrue(note.isascii())
+        stats = stage.stats()
+        self.assertTrue(stats["active"], stats)
+        self.assertNotIn("indexed_pipelines", stats)
+        self.assertNotIn("primitive_index", stats)
+        self.assertEqual(self._draw_ops(encoder), ["draw", "draw", "draw"],
+                         "the shipped draw did not replace the indexed one")
+        self.assertEqual(stats["vertex_slots"], 180, stats)
+        # Frame 2, same stage: the latch holds. No second knock (the stub counts
+        # every attempt), no second note (the stage's notes accumulate, so a
+        # repeated downgrade would grow this list), and the shipped draw again.
+        stage.ensure(ctx)
+        encoder = device.create_command_encoder(label="arp-liveness-f2")
+        stage.encode(encoder, ctx, ctx.targets)
+        self.assertEqual(device.indexed_attempts, 1,
+                         "the downgraded stage asked the driver again")
+        self.assertEqual(len(stage.notes()), 1,
+                         "the downgrade note repeated: %r" % (stage.notes(),))
+        stats = stage.stats()
+        self.assertTrue(stats["active"], stats)
+        self.assertNotIn("indexed_pipelines", stats)
+        self.assertNotIn("primitive_index", stats)
+        self.assertEqual(self._draw_ops(encoder), ["draw", "draw", "draw"],
+                         "the shipped draw stopped on the latch frame")
+
+
+def _broken_tree(saved_dir, stem):
+    # type: (str, str) -> str
+    """A full copy of the shipped shader tree with one file broken, in a temp dir.
+
+    The caller owns the temp dir's lifetime (``shutil.rmtree`` in a cleanup) and the
+    loader re-aim (``_restore_loader``).
+    """
+    tmp = tempfile.mkdtemp(prefix="arp_shader_liveness_")
+    tree = os.path.join(tmp, "shaders")
+    shutil.copytree(saved_dir, tree)
+    with open(os.path.join(tree, stem + loader_module.SHADER_SUFFIX),
+              "a", encoding="ascii") as handle:
+        handle.write(BROKEN_WGSL)
+    return tree
+
+
+def _notes_with(section, needle):
+    # type: (dict, str) -> list
+    """The frame's note lines that carry ``needle``."""
+    return [line for line in (section.get("notes") or []) if needle in line]
+
+
+class ArpDoorFixtureTest(unittest.TestCase):
+    """The device fixture the door tests share, in the rev4 class's shape.
+
+    A fresh base rather than a subclass of ``ArpShaderLivenessDeviceTest`` on
+    purpose: that class carries the ground door's own test, and a subclass would
+    run it under the doors' params -- where the ground pass is switched off and
+    the test's first assertion is false by construction.
+    """
+
+    WIDTH = ArpShaderLivenessDeviceTest.WIDTH
+    HEIGHT = ArpShaderLivenessDeviceTest.HEIGHT
+
+    def setUp(self):
+        from atreeviewer.render import _fake, camera_util, device as device_util
+        from atreeviewer.render.geometry import RenderItem
+        from atreeviewer.render.renderer import ViewerRenderer
+        self._fake = _fake
+        self._camera_util = camera_util
+        self._RenderItem = RenderItem
+        self._ViewerRenderer = ViewerRenderer
+        try:
+            _adapter, device, _queue = device_util.get_device()
+        except Exception as exc:  # pragma: no cover - environment dependent
+            self.skipTest("no wgpu device: %s" % exc)
+        self.device = device
+
+    def _renderer(self):
+        # type: () -> object
+        """A renderer with the one-draw cube scene the assembly tests use."""
+        renderer = self._ViewerRenderer(self.device, "rgba8unorm", self.WIDTH,
+                                        self.HEIGHT)
+        self.addCleanup(renderer.dispose)
+        self.geometry = self._fake.cube_geometry(representation_index=11, half=0.7)
+        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        camera = self._camera_util.fit_view(self.geometry.bounds,
+                                            float(self.WIDTH) / float(self.HEIGHT))
+        renderer.set_camera(*camera[:3])
+        # A table before the items: a scene without one reaches the frame as an
+        # empty draw list (contract 9.5), and an empty draw list is a frame of sky.
+        renderer.set_materials(self._fake.material_table(count=1))
+        entry = renderer.geometry_cache.upload(self.geometry, ident)
+        renderer.set_items([self._RenderItem(geo=entry, node=1,
+                                             representation_index=11)])
+        self.assertEqual(len(renderer._draws), 1, "the test scene reached no draw")
+        return renderer
+
+    def _arm(self, renderer):
+        # type: (object) -> None
+        """Publish the door's own params and switch ARP on, in the caller's order."""
+        renderer.set_arp_params(dict(self.DEVICE_PARAMS))
+        renderer.set_arp_enabled(True)
+
+    @staticmethod
+    def _restore_loader(saved_dir):
+        # type: (str) -> None
+        loader_module.ARP_SHADER_DIR = saved_dir
+        loader_module.clear_cache()
+
+
+class HizDoorDeviceTest(ArpDoorFixtureTest):
+    """The hi-z compile door: a refusal rides the pipeline lane, so the lane's
+    existing counters and note are the guard, and the pin is the retry.
+
+    ``HizStage._shader_module`` raises ``HizStageError("hi-z shader failed to
+    compile: ...")`` out of ``encode``, so no new counter is needed -- the task's
+    option (a): the door already feeds ``passes.hiz.failures`` and the pipeline's
+    "skipped after a failure" note. What nothing asserted is that a hi-z that
+    stopped compiling costs the gtao frame nothing, and that the stage retries --
+    it has no latch, so the recovery needs no reset: the frame after the source
+    came back compiles, and ``hiz_builds`` moves for the first time.
+    """
+
+    DEVICE_PARAMS = {
+        "enable": True,
+        "gtao.enable": True,
+        "ground.enable": False,
+        "taa.enable": False,
+        "shadow.enable": False,
+        "dfao.enable": False,
+        "contact.enable": False,
+    }
+
+    @unittest.skipUnless(FULL, "needs ATREEVIEWER_FULL=1: a real adapter, three frames")
+    def test_a_refused_hiz_costs_the_lane_a_note_and_retries_without_a_reset(self):
+        # type: () -> None
+        saved_dir = loader_module.ARP_SHADER_DIR
+        self.addCleanup(self._restore_loader, saved_dir)
+
+        # -- the positive control: the march route carries hiz, it builds, and
+        # -- the lane is clean. Without this the negative would not know the
+        # -- pass it breaks is the pass that runs.
+        healthy = self._renderer()
+        self._arm(healthy)
+        healthy.render()
+        pipeline = healthy.stats()["arp"]["pipeline"]
+        self.assertTrue(pipeline["displayable"], pipeline["defect"])
+        self.assertEqual(pipeline["stages"]["hiz"]["hiz_builds"], 1, pipeline["stages"]["hiz"])
+        self.assertEqual(pipeline["passes"]["hiz"]["failures"], 0, pipeline["passes"]["hiz"])
+        self.assertFalse(_notes_with(healthy.stats()["arp"], "hi-z"),
+                         "the healthy frame claimed a hiz failure: %r"
+                         % (healthy.stats()["arp"]["notes"],))
+        healthy.dispose()
+
+        # -- the negative: arp_hiz refuses, the lane catches it, and the frame
+        # -- still presents with gtao encoded.
+        loader_module.ARP_SHADER_DIR = _broken_tree(saved_dir, "arp_hiz")
+        loader_module.clear_cache()
+        broken = self._renderer()
+        self._arm(broken)
+        broken.render()
+        section = broken.stats()["arp"]
+        pipeline = section["pipeline"]
+        self.assertTrue(section["active"], section.get("reason"))
+        self.assertEqual(section["frames"], 1, "the refusal voided the ARP frame")
+        lane = pipeline["passes"]["hiz"]
+        self.assertEqual(lane["failures"], 1, lane)
+        self.assertEqual(lane["encodes"], 0, "a stage that never encoded counted an encode")
+        self.assertEqual(pipeline["stages"]["hiz"]["hiz_builds"], 0, pipeline["stages"]["hiz"])
+        self.assertTrue(pipeline["passes"]["gtao"]["encoded"], pipeline["passes"]["gtao"])
+        notes = _notes_with(section, "arp: pass hiz skipped after a failure:")
+        self.assertEqual(len(notes), 1, section["notes"])
+        self.assertIn("hi-z shader failed to compile", notes[0], notes[0])
+        self.assertEqual(len(notes[0].splitlines()), 1, notes[0])
+        self.assertTrue(notes[0].isascii(), notes[0])
+        bitmap = broken.read_pixels().copy()
+        self.assertTrue(bitmap.any(), "the frame with the broken hiz delivered a flat picture")
+
+        # -- the recovery: no latch in this stage, so no reset. The source back,
+        # -- caches dropped, and the NEXT frame compiles: hiz_builds moves for
+        # -- the first time while the lane's failure history stays.
+        self._restore_loader(saved_dir)
+        broken.render()
+        section = broken.stats()["arp"]
+        pipeline = section["pipeline"]
+        self.assertEqual(section["frames"], 2, "the recovery frame did not submit")
+        self.assertEqual(pipeline["stages"]["hiz"]["hiz_builds"], 1,
+                         "the recovery frame did not compile: the door latched down")
+        self.assertEqual(pipeline["passes"]["hiz"]["failures"], 1,
+                         "the lane's failure history was lost")
+        self.assertFalse(_notes_with(section, "hi-z"),
+                         "the recovery frame repeated the refusal: %r" % (section["notes"],))
+        broken.dispose()
+
+
+class AoDoorDeviceTest(ArpDoorFixtureTest):
+    """The ao compile door: the stage swallows its refusal, so the new
+    ``compile_refusals`` counter is the only thing that moves, and it climbs.
+
+    ``AoStage._module`` counts the refused ``arp_ao`` compile and re-raises
+    inside ``_encode_march``, where the lane's own catch notes
+    ``"arp ao gtao skipped: ..."`` -- so ``passes.gtao.failures`` never moves.
+    That blind spot is why the counter exists (task option (b)), and because the
+    lane does not latch, the pin is the count CLIMBING across two broken frames
+    and holding after the recovery.
+    """
+
+    DEVICE_PARAMS = HizDoorDeviceTest.DEVICE_PARAMS
+
+    @unittest.skipUnless(FULL, "needs ATREEVIEWER_FULL=1: a real adapter, four frames")
+    def test_a_refused_ao_counts_per_retry_and_the_lane_never_sees_it(self):
+        # type: () -> None
+        from atreeviewer.render.advrender import ao as ao_module
+        saved_dir = loader_module.ARP_SHADER_DIR
+        self.addCleanup(self._restore_loader, saved_dir)
+
+        # -- the positive control: gtao runs, its lane bit is set, hiz builds
+        # -- (the march route carries it), and the counter is at zero.
+        healthy = self._renderer()
+        self._arm(healthy)
+        healthy.render()
+        pipeline = healthy.stats()["arp"]["pipeline"]
+        self.assertTrue(pipeline["displayable"], pipeline["defect"])
+        gtao = pipeline["stages"]["gtao"]
+        self.assertEqual(gtao["compile_refusals"], 0, gtao)
+        self.assertNotEqual(gtao["lane_mask"] & ao_module.LANE_GTAO, 0,
+                            "the healthy frame did not set the gtao lane bit: %s" % gtao)
+        self.assertEqual(pipeline["stages"]["hiz"]["hiz_builds"], 1, pipeline["stages"]["hiz"])
+        healthy.dispose()
+
+        # -- the negative, two broken frames: the counter climbs with the lane's
+        # -- retry, the note repeats, and the pipeline's own lane stays clean.
+        loader_module.ARP_SHADER_DIR = _broken_tree(saved_dir, "arp_ao")
+        loader_module.clear_cache()
+        broken = self._renderer()
+        self._arm(broken)
+        broken.render()
+        section = broken.stats()["arp"]
+        pipeline = section["pipeline"]
+        self.assertTrue(section["active"], section.get("reason"))
+        self.assertEqual(section["frames"], 1, "the refusal voided the ARP frame")
+        gtao = pipeline["stages"]["gtao"]
+        self.assertEqual(gtao["compile_refusals"], 1, gtao)
+        self.assertEqual(gtao["lane_mask"] & ao_module.LANE_GTAO, 0,
+                         "a lane whose compile refused claims it ran: %s" % gtao)
+        self.assertEqual(pipeline["passes"]["gtao"]["failures"], 0,
+                         "the pipeline counted a refusal its stage swallowed -- the "
+                         "blind spot the counter exists for")
+        self.assertEqual(pipeline["stages"]["hiz"]["hiz_builds"], 1,
+                         "the break leaked into the hiz door")
+        notes = _notes_with(section, "arp ao gtao skipped")
+        self.assertEqual(len(notes), 1, section["notes"])
+        self.assertIn("arp shader module arp_ao failed", notes[0], notes[0])
+        self.assertEqual(len(notes[0].splitlines()), 1, notes[0])
+        self.assertTrue(notes[0].isascii(), notes[0])
+        self.assertTrue(broken.read_pixels().copy().any(),
+                        "the frame with the broken gtao delivered a flat picture")
+
+        broken.render()
+        section = broken.stats()["arp"]
+        gtao = section["pipeline"]["stages"]["gtao"]
+        self.assertEqual(gtao["compile_refusals"], 2,
+                         "the lane's second try was not counted: the door latched")
+        self.assertEqual(gtao["lane_mask"] & ao_module.LANE_GTAO, 0,
+                         "the broken frame's lane bit claims the lane ran")
+        self.assertEqual(len(_notes_with(section, "arp ao gtao skipped")), 1,
+                         "the per-frame note stopped repeating: %r" % (section["notes"],))
+
+        # -- the recovery: no latch, so no reset. The count holds at two, the
+        # -- lane bit comes back, and hiz (unaffected) built every frame.
+        self._restore_loader(saved_dir)
+        broken.render()
+        section = broken.stats()["arp"]
+        pipeline = section["pipeline"]
+        self.assertEqual(section["frames"], 3, "the recovery frame did not submit")
+        gtao = pipeline["stages"]["gtao"]
+        self.assertEqual(gtao["compile_refusals"], 2, "the refusal history was lost")
+        self.assertNotEqual(gtao["lane_mask"] & ao_module.LANE_GTAO, 0,
+                            "the recovery frame did not set the gtao lane bit: %s" % gtao)
+        self.assertEqual(pipeline["stages"]["hiz"]["hiz_builds"], 3,
+                         "hiz is its own door: it built on every frame of this "
+                         "session, broken gtao or not: %s" % pipeline["stages"]["hiz"])
+        self.assertEqual(pipeline["stages"]["hiz"]["hiz_skipped"], 0,
+                         "the hiz lane skipped while gtao was broken: %s"
+                         % pipeline["stages"]["hiz"])
+        self.assertFalse(_notes_with(section, "arp ao"),
+                         "the recovery frame repeated the refusal: %r" % (section["notes"],))
+        broken.dispose()
+
+
+class PostDoorDeviceTest(ArpDoorFixtureTest):
+    """The post compile door: the stage swallows the refusal and latches dead,
+    and makes NO liveness claim -- so the frame submits on an untouched target.
+
+    ``PostStage._module`` counts the refused ``arp_post`` compile; ``ensure``
+    catches it and latches ``_dead`` (``"arp post unavailable: ..."``), and every
+    later encode reports ``"arp post skipped: stage unavailable"``. Since post
+    stats carry no ``"active"`` key, the pipeline takes the stage at its word --
+    ``displayable`` stays true, ``defect`` stays empty, and the frame presents a
+    picture that was never tone mapped. The counter is the latch evidence: it
+    stays at one through the repeats and through a pipeline reset, because
+    ``PostStage.reset`` drops the history but not ``_dead`` -- unlike the raster
+    reset, whose docstring says it drops "including the failure latch". A fresh
+    stage is the only revival, and the fresh session's zero count proves it.
+    """
+
+    DEVICE_PARAMS = {
+        "enable": True,
+        "ground.enable": False,
+        "taa.enable": False,
+        "shadow.enable": False,
+        "dfao.enable": False,
+        "gtao.enable": False,
+        "contact.enable": False,
+    }
+
+    @unittest.skipUnless(FULL, "needs ATREEVIEWER_FULL=1: a real adapter, four frames")
+    def test_a_refused_post_latches_and_the_frame_still_submits_untouched(self):
+        # type: () -> None
+        saved_dir = loader_module.ARP_SHADER_DIR
+        self.addCleanup(self._restore_loader, saved_dir)
+
+        # -- the positive control: the core post chain runs and writes the
+        # -- target, and the counter is at zero.
+        healthy = self._renderer()
+        self._arm(healthy)
+        healthy.render()
+        section = healthy.stats()["arp"]
+        pipeline = section["pipeline"]
+        self.assertTrue(pipeline["displayable"], pipeline["defect"])
+        self.assertEqual(pipeline["stages"]["composite"]["compile_refusals"], 0,
+                         pipeline["stages"]["composite"])
+        # The healthy post chain still writes informational notes ("arp post: smaa-lite
+        # active ..."); the refusal shapes are what must be absent.
+        self.assertFalse(_notes_with(section, "arp post unavailable")
+                         + _notes_with(section, "arp post skipped"), section["notes"])
+        self.assertTrue(healthy.read_pixels().copy().any(),
+                        "the healthy frame delivered a flat picture")
+        healthy.dispose()
+
+        # -- the negative: arp_post refuses, the stage latches, and the pipeline
+        # -- still calls the frame displayable -- post makes no liveness claim.
+        # -- The frame submits on a target the dead chain never wrote.
+        loader_module.ARP_SHADER_DIR = _broken_tree(saved_dir, "arp_post")
+        loader_module.clear_cache()
+        broken = self._renderer()
+        self._arm(broken)
+        broken.render()
+        section = broken.stats()["arp"]
+        pipeline = section["pipeline"]
+        self.assertTrue(section["active"], section.get("reason"))
+        self.assertEqual(section["frames"], 1, "the dead post chain voided the ARP frame")
+        self.assertEqual(pipeline["stages"]["composite"]["compile_refusals"], 1,
+                         pipeline["stages"]["composite"])
+        self.assertEqual(pipeline["passes"]["composite"]["failures"], 0,
+                         "the pipeline counted a refusal its stage swallowed -- the "
+                         "blind spot the counter exists for")
+        self.assertTrue(pipeline["displayable"],
+                        "the pipeline condemned a frame whose post made no claim")
+        self.assertEqual(pipeline["defect"], "")
+        notes = _notes_with(section, "arp post skipped: stage unavailable")
+        self.assertEqual(len(notes), 1, section["notes"])
+        self.assertEqual(len(notes[0].splitlines()), 1, notes[0])
+        self.assertTrue(notes[0].isascii(), notes[0])
+        bitmap = broken.read_pixels().copy()
+        self.assertFalse(bitmap.any(),
+                         "the frame the post chain never wrote carried picture data")
+
+        # -- the second broken frame: the latch holds (no second count), and the
+        # -- per-frame note reports again.
+        broken.render()
+        section = broken.stats()["arp"]
+        self.assertEqual(section["frames"], 2, "the second broken frame did not submit")
+        self.assertEqual(section["pipeline"]["stages"]["composite"]["compile_refusals"], 1,
+                         "a latched stage counted again: %s"
+                         % section["pipeline"]["stages"]["composite"])
+        self.assertEqual(len(_notes_with(section, "arp post skipped: stage unavailable")), 1,
+                         "the per-frame note stopped reporting: %r" % (section["notes"],))
+        self.assertFalse(broken.read_pixels().copy().any(),
+                         "the second untouched frame carried picture data")
+
+        # -- the reset does NOT revive this door: ``PostStage.reset`` drops the
+        # -- accumulation but not ``_dead`` (unlike ``_RasterStage.reset``, whose
+        # -- docstring says it drops "including the failure latch" -- that is why
+        # -- rev4's ground came back). The latch is terminal for the stage, so a
+        # -- reset over a fixed source keeps reporting and keeps submitting an
+        # -- untouched frame. The recovery is a NEW stage, which the next
+        # -- renderer session proves.
+        self._restore_loader(saved_dir)
+        broken._arp.reset("manual")
+        broken.render()
+        section = broken.stats()["arp"]
+        pipeline = section["pipeline"]
+        self.assertEqual(section["frames"], 3, "the reset frame did not submit")
+        self.assertEqual(pipeline["stages"]["composite"]["compile_refusals"], 1,
+                         "the pipeline reset revived a latched post stage")
+        self.assertEqual(len(_notes_with(section, "arp post skipped: stage unavailable")), 1,
+                         "the reset frame stopped reporting: %r" % (section["notes"],))
+        self.assertFalse(broken.read_pixels().copy().any(),
+                         "the frame after the reset carried picture data")
+        broken.dispose()
+
+        recovered = self._renderer()
+        self._arm(recovered)
+        recovered.render()
+        section = recovered.stats()["arp"]
+        self.assertTrue(section["active"], section.get("reason"))
+        self.assertEqual(section["frames"], 1, "the fresh session's frame did not submit")
+        self.assertEqual(section["pipeline"]["stages"]["composite"]["compile_refusals"], 0,
+                         "a fresh stage did not start from a zero count")
+        self.assertFalse(_notes_with(section, "arp post unavailable")
+                         + _notes_with(section, "arp post skipped"), section["notes"])
+        self.assertTrue(recovered.read_pixels().copy().any(),
+                        "the recovered frame delivered a flat picture")
+
+
+class ShadowDoorDeviceTest(ArpDoorFixtureTest):
+    """The shadow compile door: a refusal rides the pipeline lane like hiz, and
+    the pin is the retry and the first successful paint.
+
+    ``ShadowStage._module`` raises ``ShadowStageError("shadow variant %s/%d
+    failed to compile: ...")`` out of ``encode`` (one variant per filter/taps
+    pair, all of them through the same broken file), so the guard is the task's
+    option (a): ``passes.shadow.failures`` and the pipeline's note already carry
+    it. The stage has no latch, so the recovery needs no reset and
+    ``shadow_paints`` moves for the first time on the frame after the source
+    came back.
+    """
+
+    DEVICE_PARAMS = {
+        "enable": True,
+        "shadow.enable": True,
+        "shadow.resolution": 512,
+        "ground.enable": False,
+        "taa.enable": False,
+        "dfao.enable": False,
+        "gtao.enable": False,
+        "contact.enable": False,
+    }
+
+    @unittest.skipUnless(FULL, "needs ATREEVIEWER_FULL=1: a real adapter, three frames")
+    def test_a_refused_shadow_costs_the_lane_a_note_and_retries_without_a_reset(self):
+        # type: () -> None
+        saved_dir = loader_module.ARP_SHADER_DIR
+        self.addCleanup(self._restore_loader, saved_dir)
+
+        # -- the positive control: the shadow paints, the lane is clean.
+        healthy = self._renderer()
+        self._arm(healthy)
+        healthy.render()
+        pipeline = healthy.stats()["arp"]["pipeline"]
+        self.assertTrue(pipeline["displayable"], pipeline["defect"])
+        self.assertEqual(pipeline["stages"]["shadow"]["shadow_paints"], 1,
+                         pipeline["stages"]["shadow"])
+        self.assertEqual(pipeline["passes"]["shadow"]["failures"], 0,
+                         pipeline["passes"]["shadow"])
+        healthy.dispose()
+
+        # -- the negative: every arp_shadow variant refuses, the lane catches
+        # -- it, and the shaded frame still presents.
+        loader_module.ARP_SHADER_DIR = _broken_tree(saved_dir, "arp_shadow")
+        loader_module.clear_cache()
+        broken = self._renderer()
+        self._arm(broken)
+        broken.render()
+        section = broken.stats()["arp"]
+        pipeline = section["pipeline"]
+        self.assertTrue(section["active"], section.get("reason"))
+        self.assertEqual(section["frames"], 1, "the refusal voided the ARP frame")
+        lane = pipeline["passes"]["shadow"]
+        self.assertEqual(lane["failures"], 1, lane)
+        self.assertEqual(lane["encodes"], 0, "a stage that never encoded counted an encode")
+        self.assertEqual(pipeline["stages"]["shadow"]["shadow_paints"], 0,
+                         pipeline["stages"]["shadow"])
+        self.assertTrue(pipeline["passes"]["shading"]["encoded"], pipeline["passes"]["shading"])
+        notes = _notes_with(section, "arp: pass shadow skipped after a failure:")
+        self.assertEqual(len(notes), 1, section["notes"])
+        self.assertIn("failed to compile", notes[0], notes[0])
+        self.assertIn("shadow variant", notes[0], notes[0])
+        self.assertEqual(len(notes[0].splitlines()), 1, notes[0])
+        self.assertTrue(notes[0].isascii(), notes[0])
+        bitmap = broken.read_pixels().copy()
+        self.assertTrue(bitmap.any(),
+                        "the frame with the broken shadow delivered a flat picture")
+
+        # -- the recovery: no latch, so no reset. The variant compiles, the
+        # -- first paint lands, and the lane's failure history stays.
+        self._restore_loader(saved_dir)
+        broken.render()
+        section = broken.stats()["arp"]
+        pipeline = section["pipeline"]
+        self.assertEqual(section["frames"], 2, "the recovery frame did not submit")
+        self.assertEqual(pipeline["stages"]["shadow"]["shadow_paints"], 1,
+                         "the recovery frame did not paint: the door latched down")
+        self.assertEqual(pipeline["passes"]["shadow"]["failures"], 1,
+                         "the lane's failure history was lost")
+        self.assertFalse(_notes_with(section, "arp: pass shadow skipped"),
+                         "the recovery frame repeated the refusal: %r" % (section["notes"],))
+        broken.dispose()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -704,6 +704,13 @@ class AoStage:
         self._resets = 0
         self._last_reset = ""
         self._failed_once: set = set()
+        # Refused ``arp_ao`` compiles, counted in ``_module`` before the raise. This
+        # stage swallows a compile refusal inside ``encode`` (the lane's own note),
+        # so no pipeline lane counter ever sees it -- the same lesson the cull
+        # counters and the raster stage's ``compile_refusals`` were added for: a
+        # note is not an assertion. The lane does not latch, so the count is
+        # cumulative across the retries.
+        self._compile_refusals = 0
 
     # -- state reads ---------------------------------------------------------
 
@@ -871,7 +878,14 @@ class AoStage:
     def _module(self, name: str):
         cached = self._shared.get("module_" + name)
         if cached is None:
-            cached = self._module_for(self.device, name, AO_INCLUDES)
+            try:
+                cached = self._module_for(self.device, name, AO_INCLUDES)
+            except Exception:  # noqa: BLE001 - counted, then the lane's own handler notes it
+                # Counted before the raise, exactly the ``_RasterStage._module`` shape:
+                # the refusal reaches ``encode``'s per-lane note, and this counter is
+                # what a liveness test can require to move.
+                self._compile_refusals += 1
+                raise
             self._shared["module_" + name] = cached
         return cached
 
@@ -1558,6 +1572,10 @@ class AoStage:
         out: Dict[str, Any] = {
             "timing": "cpu",
             "frames": self._frames,
+            # Refused ``arp_ao`` compiles since the stage was built. Cumulative, no
+            # latch: the lane retries the compile every frame the switch asks for
+            # it, so the count climbs with the retries until the source is fixed.
+            "compile_refusals": int(self._compile_refusals),
             # The reset ledger, and the reason the last one was asked for. A stage that
             # served a camera-only frame with no reset has to be able to prove it.
             "resets": int(self._resets),
