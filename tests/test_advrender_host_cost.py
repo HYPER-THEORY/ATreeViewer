@@ -50,7 +50,9 @@ No pytest (contract 7), ASCII only.
 
 from __future__ import annotations
 
+import math
 import os
+import time
 import unittest
 
 import numpy
@@ -620,6 +622,269 @@ class TestSteadyFrameCreatesNothing(unittest.TestCase):
         self.assertEqual(ctx.hiz, real_abi.pack_hiz(
             self.WIDTH, self.HEIGHT,
             max(1, int(real_ids.mip_chain_size(self.WIDTH, self.HEIGHT)))))
+
+
+class TestPipelinedReadback(unittest.TestCase):
+    """The pipelined presentation door against a real device: bytes, drain, generations.
+
+    The three hazards the wiring has to answer for, pinned at the only level that can
+    answer them -- the map itself:
+
+    * a still camera delivers the same bytes one encode later as the synchronous read
+      returns now, both through a live harvest and through the drain;
+    * the drain waits on the promise of a copy that is still ``pending`` -- a second
+      ``map_sync`` on a pending buffer raises in this binding, so a drain that took that
+      route would drop exactly the settled frame it exists to deliver;
+    * a resize between issue and harvest retires the copy by generation: no array of a
+      dead target is ever handed to a caller, and the drop counter moves;
+    * ``converge=True`` on this door is refused before anything moves -- pumping from a
+      second door is exactly the second ``_arp_converge`` call site the seam audit pins,
+      and a pump blocks, which contradicts the door's own never-blocks promise;
+    * a recycled staging buffer delivers the frame it names, not the one still sitting
+      in it: a live pump reuses the buffer it just harvested, so a promise that resolved
+      before its copy landed would hand back the frame before last under the new frame's
+      number. The still-target case cannot see this -- a recycled buffer holding the
+      identical still picture is indistinguishable from the fresh copy.
+    """
+
+    WIDTH = 320
+    HEIGHT = 240
+
+    def setUp(self):
+        if not FULL:
+            self.skipTest("pipelined readback case: ATREEVIEWER_FULL=1 required")
+        import tests.test_render_channels as trc
+        self.trc = trc
+        if trc._STATE.get("device") is None and trc._STATE.get("skip") is None:
+            trc.setUpModule()
+        self.device = trc._STATE.get("device")
+        if self.device is None:
+            self.skipTest("no wgpu device for the pipelined readback: %s"
+                          % (trc._STATE.get("skip") or "the probe returned none"))
+
+    def _renderer(self, arp: bool = True):
+        from atreeviewer.render import offscreen
+        from atreeviewer.render.geometry import RenderItem
+
+        renderer = offscreen.make_renderer(self.WIDTH, self.HEIGHT, device=self.device)
+        self.addCleanup(renderer.dispose)
+        renderer.set_materials(self.trc._STATE["scene_materials"])
+        cube = self.trc._STATE["cube"]
+        items = []
+        for index, offset in enumerate((-0.45, 0.0, 0.45)):
+            transform = numpy.diag([1.0, 1.0, 1.0, 1.0]).astype(numpy.float32)
+            transform[0][3] = offset
+            items.append(RenderItem(
+                geo=renderer.geometry_cache.upload(cube, transform),
+                node=200 + index, representation_index=11))
+        renderer.set_items(items)
+        renderer.set_camera(*self.trc._STATE["cube_camera"])
+        state = dict(arp_params.defaults())
+        state["enable"] = bool(arp)
+        renderer.set_arp_params(state)
+        renderer.set_arp_enabled(bool(arp))
+        return renderer
+
+    @staticmethod
+    def _gates(renderer):
+        return renderer.stats().get("gates") or {}
+
+    def _harvest_with_door(self, renderer, frame):
+        """Poll the door (never the drain) until the copy of ``frame`` lands, or give up."""
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            pair = renderer.read_pixels_pipelined(converge=False)
+            if pair is not None and int(pair[1]) == int(frame):
+                return pair
+            time.sleep(0.02)
+        return None
+
+    def test_the_gates_publish_the_four_door_counters(self):
+        renderer = self._renderer()
+        renderer.render()
+        gates = self._gates(renderer)
+        for key in ("readback_harvests", "readback_waits", "readback_stalls",
+                    "readback_drops"):
+            self.assertIn(key, gates, "stats() lost the pipelined door counter %s" % key)
+            self.assertIsInstance(gates[key], int)
+
+    def test_a_still_target_harvests_the_sync_bytes_one_encode_later(self):
+        """Hazard (a): nothing re-drew, so the pipelined array is the synchronous read."""
+        renderer = self._renderer()
+        renderer.render()
+        frame = int(renderer._frames)
+        sync = numpy.asarray(renderer.read_pixels(refresh=False, converge=False))
+        self.assertEqual(sync.shape[:2], (self.HEIGHT, self.WIDTH))
+        before = self._gates(renderer)
+        first = renderer.read_pixels_pipelined(converge=False)   # issues the copy
+        self.assertIsNone(first, "the first door call handed out pixels it never copied")
+        pair = self._harvest_with_door(renderer, frame)
+        self.assertIsNotNone(pair, "the copy of frame %d never harvested through the door"
+                             % frame)
+        array, delivered = pair
+        self.assertEqual(int(delivered), frame)
+        self.assertEqual(array.shape, sync.shape)
+        self.assertTrue(numpy.array_equal(array, sync),
+                        "the pipelined harvest is not the byte-identical picture the "
+                        "synchronous read returns for a target nothing re-drew")
+        after = self._gates(renderer)
+        self.assertGreater(after["readback_harvests"], before["readback_harvests"],
+                           "a delivered copy did not move readback_harvests")
+        self.assertEqual(after["readback_drops"], before["readback_drops"],
+                         "a still target lost its copy: drops moved without any target change")
+
+    def test_the_drain_waits_on_the_pending_promise_not_a_second_map(self):
+        """Hazard (b): draining a still-pending copy delivers it instead of raising.
+
+        Called straight after the issue tick, the slot is ``pending``; the binding
+        refuses any fresh map on a buffer that is not unmapped, so this is the path the
+        idle-stop pays and the one the original door got wrong.
+        """
+        renderer = self._renderer()
+        renderer.render()
+        frame = int(renderer._frames)
+        before = self._gates(renderer)
+        self.assertIsNone(renderer.read_pixels_pipelined(converge=False))
+        pair = renderer.drain_readback()
+        self.assertIsNotNone(pair, "the drain lost the copy the live tick left in flight")
+        array, delivered = pair
+        self.assertEqual(int(delivered), frame,
+                         "the drain delivered frame %r, not the frame %d the tick issued"
+                         % (delivered, frame))
+        self.assertEqual(array.shape, (self.HEIGHT, self.WIDTH, 4))
+        after = self._gates(renderer)
+        self.assertGreater(after["readback_harvests"], before["readback_harvests"])
+        self.assertEqual(after["readback_drops"], before["readback_drops"],
+                         "a drain that could not wait took the settled frame as a drop")
+        self.assertIsNone(renderer.drain_readback(), "the drain delivered the same copy twice")
+
+    def test_a_resize_mid_flight_drops_the_dead_target_and_delivers_the_new_one(self):
+        """Hazard (c): the generation check must never hand back an array of a dead target."""
+        renderer = self._renderer()
+        renderer.render()
+        before = self._gates(renderer)
+        self.assertIsNone(renderer.read_pixels_pipelined(converge=False))   # copy of gen N
+        renderer.resize(self.WIDTH + 64, self.HEIGHT + 32)                  # bumps the generation
+        mid = renderer.read_pixels_pipelined(converge=False)                # retires it, issues new
+        self.assertIsNone(mid, "a copy of the retired target reached the caller")
+        renderer.render()
+        pair = renderer.drain_readback()
+        after = self._gates(renderer)
+        self.assertGreater(after["readback_drops"], before["readback_drops"],
+                           "the stale-generation copy was retired without being counted")
+        if pair is not None:
+            array, _frame = pair
+            self.assertEqual(array.shape, (self.HEIGHT + 32, self.WIDTH + 64, 4),
+                             "the drain delivered an array of the dead extent")
+
+    def test_an_arp_toggle_mid_flight_keeps_the_issued_copy(self):
+        """The toggle re-arms passes but does not rebuild the color target: no stale drop."""
+        renderer = self._renderer()
+        renderer.render()
+        frame = int(renderer._frames)
+        before = self._gates(renderer)
+        self.assertIsNone(renderer.read_pixels_pipelined(converge=False))
+        renderer.set_arp_enabled(False)
+        renderer.render()
+        pair = renderer.drain_readback()
+        after = self._gates(renderer)
+        self.assertEqual(after["readback_drops"], before["readback_drops"],
+                         "an ARP toggle retired a copy whose target is still alive")
+        self.assertIsNotNone(pair, "the copy issued before the toggle never arrived")
+        self.assertEqual(int(pair[1]), frame)
+        self.assertEqual(pair[0].shape, (self.HEIGHT, self.WIDTH, 4))
+
+    def test_the_door_refuses_to_pump(self):
+        """Hazard (d): ``converge=True`` on this door must raise, not pump.
+
+        Pumping from a second door is the second ``_arp_converge`` call site
+        ``tests.test_advrender_seam`` audits ``read_pixels`` against, and a pump blocks
+        by definition, which contradicts this door's own never-blocks promise. The
+        refusal must also happen before anything moves: no frame drawn, no copy issued.
+        """
+        renderer = self._renderer()
+        renderer.render()
+        frames = int(renderer._frames)
+        before = self._gates(renderer)
+        with self.assertRaises(ValueError) as caught:
+            renderer.read_pixels_pipelined(converge=True)
+        message = str(caught.exception)
+        self.assertEqual(len(message.splitlines()), 1,
+                         "the door's refusal must stay one line, got %r" % message)
+        self.assertTrue(message.isascii(),
+                        "the door's refusal must stay ASCII: %r" % message)
+        self.assertIn("read_pixels", message,
+                      "the refusal must name the door that does pump")
+        self.assertEqual(int(renderer._frames), frames,
+                         "the refused call drew anyway: the pump is refused, not deferred")
+        after = self._gates(renderer)
+        for key in ("readbacks", "readback_harvests", "readback_waits",
+                    "readback_stalls", "readback_drops"):
+            self.assertEqual(after.get(key, 0), before.get(key, 0),
+                             "the refused call moved %s" % key)
+
+    def _orbit_step(self, renderer, step):
+        """Draw one live tick of a slow orbit: a new camera, then a render."""
+        from atreeviewer.render import camera_util
+        view, proj, eye = self.trc._STATE["cube_camera"]
+        center, _radius = camera_util.bounds_center_radius(
+            self.trc._STATE["cube"].bounds)
+        angle = 0.08 * float(step)
+        center = numpy.asarray(center, numpy.float32)
+        rel = numpy.asarray(eye, numpy.float32).reshape(3) - center
+        rot = numpy.array([[math.cos(angle), 0.0, math.sin(angle)],
+                           [0.0, 1.0, 0.0],
+                           [-math.sin(angle), 0.0, math.cos(angle)]], numpy.float32)
+        eye_k = center + rot @ rel
+        view_k = camera_util.look_at(eye_k, center)
+        renderer.set_camera(view_k, proj, eye_k)
+        renderer.render()
+
+    def test_a_recycled_buffer_delivers_the_frame_it_names(self):
+        """Hazard (e): a reused staging buffer must carry its new frame, not its old one.
+
+        The pool holds two buffers and a live pump reuses the one it just harvested, so
+        every harvest after the first reads a buffer whose previous physical content is
+        the frame before last. A promise that resolved before its copy landed would hand
+        back exactly those stale bytes under the new frame's number. The still-target
+        case cannot see this, so the sequence gives every frame a different picture and
+        checks each harvest against the synchronous read of the frame it names, taken
+        before anything re-drew.
+        """
+        renderer = self._renderer()
+        syncs = {}
+        self._orbit_step(renderer, 1)
+        frame1 = int(renderer._frames)
+        syncs[frame1] = numpy.asarray(renderer.read_pixels(refresh=False, converge=False))
+        self.assertIsNone(renderer.read_pixels_pipelined(converge=False),
+                          "the first door call handed out pixels it never copied")
+        previous = frame1
+        for step in (2, 3, 4):
+            self._orbit_step(renderer, step)
+            frame = int(renderer._frames)
+            pair = self._harvest_with_door(renderer, previous)
+            self.assertIsNotNone(pair,
+                                 "the copy of frame %d never harvested through the door"
+                                 % previous)
+            array, delivered = pair
+            self.assertEqual(int(delivered), previous,
+                             "the door delivered frame %r, not the copy it was asked for"
+                             % (delivered,))
+            self.assertTrue(numpy.array_equal(array, syncs[previous]),
+                            "the harvest labeled frame %d is not the picture the "
+                            "synchronous read of that frame returned: a recycled "
+                            "staging buffer delivered the frame before last" % previous)
+            syncs[frame] = numpy.asarray(renderer.read_pixels(refresh=False, converge=False))
+            self.assertFalse(numpy.array_equal(syncs[previous], syncs[frame]),
+                             "orbit step %d drew the same picture twice, so this "
+                             "sequence can no longer tell a stale buffer from a fresh "
+                             "one" % step)
+            previous = frame
+        after = self._gates(renderer)
+        self.assertEqual(after.get("readback_drops", 0), 0,
+                         "a live orbit retired a copy of a target that never died")
+        self.assertEqual(after.get("readback_stalls", 0), 0,
+                         "a two-buffer pool stalled on a pump that frees as it harvests")
 
 
 if __name__ == "__main__":

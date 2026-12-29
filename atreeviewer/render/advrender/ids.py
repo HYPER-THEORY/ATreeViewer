@@ -236,14 +236,15 @@ def jitter_sequence(index, amplitude=1.0):
     """The ``(dx, dy)`` sub-texel jitter of frame ``index``, centred on zero.
 
     ``index`` is the frame index the camera block carries in ``jitter.z``; the renderer
-    hands over its monotonic ``_frames`` counter.  It is mapped to the 1 based Halton term
-    so frame 0 is the first sample of the sequence rather than its origin.  The two lanes
-    come from ``HALTON_BASES`` -- ``x`` from base 2, ``y`` from base 3 -- and the
+    hands over the pipeline's per-accumulation sampling clock.  It is mapped to the 1 based
+    Halton term so frame 0 is the first sample of the sequence rather than its origin.  The
+    two lanes come from ``HALTON_BASES`` -- ``x`` from base 2, ``y`` from base 3 -- and the
     sequence has no
     fixed period: it is not a kernel of N phases that cycles, it keeps refining, so a
-    longer accumulation does not repeat an offset it already spent.  Nothing rewinds this
-    counter and no history clear does, so the first frame of a restarted accumulation
-    resumes mid sequence at the global index instead of returning to the first sample.
+    longer accumulation does not repeat an offset it already spent.  The clock restarts
+    wherever the pipeline restarts the accumulation, so every accumulation opens on the
+    sequence's first term; it used to ride the renderer's global frame counter, which only
+    ever counts up, and an entry that was not the process's first opened mid sequence.
     ``amplitude`` is the radius in texels the offset may reach -- ``0.5`` covers one
     texel, which is the largest jitter that cannot sample outside the render target.
     ``abi.pack_camera`` turns the pair into a clip space row shear, so the offset stays
@@ -280,15 +281,25 @@ def temporal_sampling(state, frame_index):
     any switch changes the picture exactly as it did before.  ``taa.enable`` true keeps the
     sequence untouched.
 
-    While TAA is on the phase rides that same global counter and no history rule touches it.
-    ``pipeline._sync_state`` clears the accumulation on every invalidation reason it names --
-    a content, scene or camera revision, a parameter change, a resize or a caller request --
-    and zeroes ``_history_frames``; ``RESET_ACTIONS`` decides only which of those also drop a
-    stage cache.  ``_advance_history`` counts the samples back up against the convergence
-    budget.  ``renderer._frames`` only ever counts up, so the first frame of a restarted
-    accumulation opens mid sequence on the term the global index selects, not at the first
-    sample of the pattern.  The convergence countdown and the sampling phase are two clocks
-    that separate on every invalidation, including the camera move that keeps every cache.
+    While TAA is on the phase is the caller's sampling clock, and the pipeline owns that:
+    ``pipeline.sampling_index`` answers the position in the sequences the frame about to be
+    built must take -- the clock's current value when the frame continues an accumulation,
+    and ``0`` when one of the pipeline's invalidation reasons is about to fire, because the
+    frame that clears the history is also the first sample of the accumulation that
+    replaces it.  ``pipeline._sync_state`` clears the accumulation on every invalidation
+    reason it names -- a content, scene or camera revision, a parameter change, a resize or
+    a caller request -- and zeroes ``_history_frames``; ``RESET_ACTIONS`` decides only which
+    of those also drop a stage cache; ``_advance_history`` counts the samples back up
+    against the convergence budget and zeroes the clock with them on a restart; ``reset``
+    and ``set_extent`` zero both directly.  Every accumulation therefore opens on the first
+    term, which is what makes a reopened, re-applied, resized or camera-jumped entry the
+    same picture as a fresh one at the same point in its accumulation.  The seam asks for
+    the phase before it packs the camera block -- the shear is inside ``view_proj`` and the
+    index inside ``jitter.z`` by then -- and it passes the global counter only for a
+    pipeline that predates the clock door, which keeps the seam stand-ins' answers.  The
+    convergence countdown and the sampling phase used to be two clocks that separated on
+    every invalidation, including the camera move that keeps every cache; they are one
+    clock now, read at two moments of the same frame.
 
     ``state`` is a normalized ARP state dict.  A missing key falls back to the table default
     so a caller that hands over a partial dict gets the answer the panel would draw.

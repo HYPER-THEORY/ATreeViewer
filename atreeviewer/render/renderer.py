@@ -252,6 +252,13 @@ ARP_WIRE_DEPTH = 4
 #: holds no device, and a ``repr()`` of an address would be a field nobody can assert on.
 ARP_UNPLAIN = object()
 
+#: Marker for "no previous view projection was passed", not for "there is none". ``None``
+#: is a legitimate answer -- the first ARP frame of a session has no previous matrix --
+#: so ``_arp_camera_block`` needs its own absence value to decide between "call
+#: ``_arp_prev_view_proj`` yourself, as every caller before the sampling clock did" and
+#: "the caller ran it already; pack what it returned, even when that is ``None``".
+_ARP_PREV_UNSET = object()
+
 
 def arp_wire_field(value: Any, depth: int = ARP_WIRE_DEPTH) -> Any:
     """One field of a stage report as a reply can carry it, or :data:`ARP_UNPLAIN`.
@@ -415,6 +422,26 @@ def _same_object(reference: Any, value: Any) -> bool:
     if reference is None or value is None:
         return False
     return reference() is value
+
+
+def _map_promise_done(promise: Any) -> bool:
+    """Whether a ``map_async`` promise has received its result, checked without waiting.
+
+    wgpu-py completes a buffer map on the device's poll thread, but the callback that
+    flips ``buffer.map_state`` runs on the thread that resolves the promise, and it is
+    scheduled through an event loop only when one is running. This process pumps Qt, not
+    asyncio, so a pipelined harvest must notice the arrival itself: the binding marks an
+    arrived promise by setting its thread event (and moving its state off ``"pending"``),
+    after which ``sync_wait`` is a flag check rather than a wait. A promise from a binding
+    that shapes this differently is answered ``False``, which keeps the copy in flight for
+    the drain instead of guessing at it.
+    """
+    if promise is None:
+        return False
+    event = getattr(promise, "_thread_event", None)
+    if event is not None:
+        return bool(event.is_set())
+    return str(getattr(promise, "_state", "pending")) != "pending"
 
 
 def read_source_file(name: str) -> str:
@@ -1159,6 +1186,14 @@ class ViewerRenderer:
         #: ``read_pixels`` memo: ``{"key": tuple, "array": np.ndarray}`` for the one
         #: frame that is currently in the color target.
         self._read_cache: Optional[Dict[str, Any]] = None
+        #: Pipelined presentation readback (``read_pixels_pipelined``).  ``_read_pool`` holds the
+        #: two staging buffers the copies land in, ``_read_slots`` the copies still in flight, and
+        #: ``_read_delivered`` the newest completed ``(array, frame)``.  The memo above is *not*
+        #: written from here: a one-frame-old array must never be handed to a caller as the frame
+        #: now in the color target, which is what that key says.
+        self._read_pool: List[Dict[str, Any]] = []
+        self._read_slots: List[Dict[str, Any]] = []
+        self._read_delivered: Optional[Tuple[np.ndarray, int]] = None
         #: Structural counters (contract 10.32). ``readback_submits`` is the number
         #: of GPU readbacks really issued and ``readback_hits`` the memo serves that
         #: would otherwise have issued, ``readback_buffer_creates`` counts staging
@@ -1166,6 +1201,13 @@ class ViewerRenderer:
         #: and ``params_group_creates`` the bind group cache.
         self._readback_submits = 0
         self._readback_hits = 0
+        #: Pipelined-readback counters: copies handed back (``harvests``), ticks that found the
+        #: outstanding copy not mapped yet (``waits``), ticks that wanted to issue a copy and had no
+        #: free staging buffer (``stalls``) and copies retired with the target (``drops``).
+        self._readback_harvests = 0
+        self._readback_waits = 0
+        self._readback_stalls = 0
+        self._readback_drops = 0
         #: Readbacks that had to redraw because the last frame went elsewhere.
         self._readback_repaints = 0
         #: Whether the last frame landed in the target ``read_pixels`` can download.
@@ -1676,6 +1718,10 @@ class ViewerRenderer:
         #: memo goes with it. The readback itself is synchronous (``map_sync``), so
         #: by the time a frame could be re-attached there is never an in flight
         #: command naming the buffer being retired here.
+        #: The pipelined door's buffers are deliberately *not* retired below with it:
+        #: those carry submissions that may still be walking the queue, so
+        #: :meth:`read_pixels_pipelined` drops them by generation and :meth:`_pool_buffer`
+        #: hands the size-mismatched ones back once nothing is writing to them.
         self._target_generation += 1
         self._read_cache = None
         if self._read_buffer is not None:
@@ -3443,14 +3489,63 @@ class ViewerRenderer:
             except Exception:
                 pass
 
+    def _arp_sampling_phase(self, state: Dict[str, Any], width: int,
+                            height: int) -> int:
+        """The sequence position this frame's temporal sampling opens at.
+
+        The pipeline owns the accumulation, so it owns the clock the sampling phase rides:
+        ``AdvRenderPipeline.sampling_index`` answers where in the Halton jitter and AO
+        rotation sequences this frame must take its sample -- the clock's current value
+        when the frame continues an accumulation, and ``0`` when one of the pipeline's
+        invalidation reasons is about to fire, because the frame that clears the history is
+        also the first sample of the accumulation that replaces it. Feeding that phase to
+        ``ids.temporal_sampling`` is what makes a re-applied, reopened, resized or
+        camera-jumped entry open the sequences at their first term instead of at the term
+        the renderer's global frame counter has reached: ``_frames`` only ever counts up,
+        every entry after the first landed mid-sequence, and that entry was the defect
+        behind dev1's re-apply delta, dev7's reopen canary and dev2's run-position pair.
+        The global counter still answers ``ctx.frame_index`` -- the Hi-Z build key and the
+        reset bookkeeping read it -- and it stays the answer here for a pipeline without
+        the clock door, which keeps every seam stand-in meaning what it meant.
+
+        Called AFTER ``_arp_prev_view_proj`` has run for this frame, never before: a camera
+        move bumps ``_arp_camera_revision`` there, and the pipeline's reason computation
+        must see the bumped counter, or a camera-move frame would be answered the
+        continuing phase and the accumulation would restart one frame late.
+        """
+        frame = int(self._frames)
+        door = getattr(self._arp, "sampling_index", None)
+        if not callable(door):
+            return frame
+        try:
+            return max(0, int(door(
+                state=state,
+                scene_revision=int(self._scene_revision),
+                camera_revision=int(self._arp_camera_revision),
+                content_revision=int(getattr(self, "_content_revision",
+                                             self._scene_revision)),
+                width=int(width), height=int(height))))
+        except Exception:  # noqa: BLE001 - a clock that cannot answer must not fail the frame
+            return frame
+
     def _arp_camera_block(self, width: int, height: int, frame: int,
-                          jitter: Tuple[float, float]) -> Any:
+                          jitter: Tuple[float, float],
+                          prev_view_proj: Any = _ARP_PREV_UNSET) -> Any:
         """``abi.pack_camera`` for the frame being assembled, plus its revision.
 
         The jitter is applied to the matrices the ARP context carries and to nothing else:
         ``self._camera``, ``self._frame_block`` and the projection the shipped path packs
         are not written here, so an ARP frame cannot move the regular pipeline's pixels by
         half a texel (SPEC 7.1 iron rule).
+
+        ``prev_view_proj`` exists because the sampling clock needs the camera revision
+        settled BEFORE the block is packed -- ``_arp_prev_view_proj`` bumps it, and a frame
+        whose camera moved must be answered phase 0, not the continuing one -- while
+        calling it twice would hand the packer this frame's matrix as last frame's: the
+        first call stores the new product, so a second call would answer it as "previous".
+        The caller that hoisted the call passes what it got back; a caller that did not
+        (the direct seam probes) leaves the marker in place and the call happens here, as
+        it always did.
         """
         abi = self._arp_modules["abi"]
         from . import camera_util as camera_util_module
@@ -3462,10 +3557,12 @@ class ViewerRenderer:
         gap = float(np.linalg.norm(centre - eye)) if eye.size == 3 else 0.0
         near, far = camera_util_module.depth_range(gap, radius)
         texel_world = (2.0 * max(radius, 1e-6)) / max(1, int(width))
+        if prev_view_proj is _ARP_PREV_UNSET:
+            prev_view_proj = self._arp_prev_view_proj(camera)
         block = abi.pack_camera(
             camera["view"], camera["proj"], camera["eye"], radius,
             int(width), int(height), jitter, int(frame),
-            near, far, texel_world, prev_view_proj=self._arp_prev_view_proj(camera))
+            near, far, texel_world, prev_view_proj=prev_view_proj)
         return block, radius, aabb
 
     def _arp_prev_view_proj(self, camera: Dict[str, Any]) -> Optional[Any]:
@@ -3581,11 +3678,26 @@ class ViewerRenderer:
         # the only thing that makes two renders of one unchanged configuration differ, and
         # they earn their noise only while a temporal pass averages the samples they spread:
         # with ``taa.enable`` false the route holds the single-sample SMAA-lite pass, so
-        # ``temporal_sampling`` returns a frozen phase and the frame is a still. ``frame``
-        # itself stays the real counter for the context's cache and reset bookkeeping.
-        jitter, sample_frame = ids.temporal_sampling(state, frame)
+        # ``temporal_sampling`` returns a frozen phase and the frame is a still.
+        #
+        # The phase is the pipeline's per-accumulation clock, not this counter: a
+        # re-applied, reopened, resized or camera-jumped entry must open the sequences at
+        # their first term, and the global counter only ever counts up, so every entry
+        # after the process's first opened mid-sequence. ``frame`` itself stays the real
+        # counter for the context's cache and reset bookkeeping -- the Hi-Z build key
+        # reads it -- and as the phase for a pipeline that predates the clock door, which
+        # keeps every seam stand-in's answer what it was.
+        previous = self._arp_prev_view_proj(self._camera)
+        # Asked through the stand-in pattern, not by name: the seam doubles the tests
+        # build seed exactly the methods they know, and a phase reader they predate must
+        # fall back to the counter -- the same answer _arp_sampling_phase itself gives a
+        # pipeline without the door -- rather than be the one attribute that explodes.
+        phase_reader = getattr(self, "_arp_sampling_phase", None)
+        phase = (phase_reader(state, width, height) if callable(phase_reader)
+                 else int(self._frames))
+        jitter, sample_frame = ids.temporal_sampling(state, phase)
         camera_block, radius, aabb = self._arp_camera_block(
-            width, height, sample_frame, jitter)
+            width, height, sample_frame, jitter, previous)
         draws = None
         builder = modules.get("sources_build")
         content_revision = int(getattr(self, "_content_revision",
@@ -4040,6 +4152,14 @@ class ViewerRenderer:
             "accumulated_frames": int(
                 ((self._arp_report or {}).get("pipeline") or {})
                 .get("history_frames", 0) or 0),
+            # The sampling phase the NEXT frame of the current accumulation samples at: the
+            # position in the jitter and AO-rotation sequences, restarted wherever the
+            # history above restarts. It is the pipeline's own clock, surfaced here for the
+            # same reason the sample count is -- a caller that can read how many samples
+            # the picture holds can also read which terms of the sequences they spent.
+            "sampling_index": int(
+                ((self._arp_report or {}).get("pipeline") or {})
+                .get("sampling_index", 0) or 0),
             "last_frame_ms": round(float(self._arp_frame_ms), 3),
             "last_encode_ms": round(float(self._arp_encode_ms), 3),
             "last_gpu_wait_ms": (None if self._last_gpu_wait_ms is None
@@ -4788,26 +4908,44 @@ class ViewerRenderer:
         its own ticks (``_pump_arp_convergence``), so a blit that also caught up inline paid
         for the frames twice. Paying twice is not a small tax. The figures below were read off a
         live window with ``tools/window_frame_time.py --arp on --arm mesh --seconds 6 --settle 4``
-        -- the shipped ``MainWindow`` on the native Qt platform, 1280x720 logical which this box
-        turns into 2240x1124 physical at its 1.75 device pixel ratio -- and on the framing the
-        acceptance run is shot at: the 146 leaf nodes of the tier D cherry tree and only those,
-        each on the arm it asks for, so every row the mesh arm puts on the frame is a mesh row.
-        ``tools/gpu_frame_time.py`` certifies the GPU ceiling on that same node set and the window
-        instrument refuses a draw set that contradicts its own arm label, which is what makes the
-        two sets of figures comparable. Six seconds of continuous orbit, the card warm, and stated
-        rather than hidden: other lanes were live on this GPU throughout, with utilisation samples
-        of 25 to 51 percent and clock samples of 1830 to 2730 MHz across these runs, so the numbers
-        below carry the ratio between the arms, not a certified rate.
+        -- the shipped ``MainWindow`` on the native Qt platform, 1280x720 LOGICAL. Its device
+        extent is whatever the platform ratio makes of that: 2240x1124 on this box at its 1.75
+        device pixel ratio, and 1280x642 at ratio 1.0. This renderer never sees a pixel ratio --
+        the one door that applies it is ``ui/viewport_tab.py:physical_size``, which is the whole
+        reason the window can be bigger than the surface the ceiling was certified on.
+        ``tools/gpu_frame_time.py`` certifies the ceiling on DEVICE pixels (its ``ACCEPTANCE_SIZES``
+        are 1280x720 and 1920x1080), so at ratio 1.75 the window paints 2.73 the texels of the
+        smaller target and 1.21 of the larger; the same arm's GPU span measured 2.1 ms at
+        1280x720 against 6.2 ms at 2240x1124 while its host encode barely moved. That is said out
+        loud rather than fixed: rendering at logical size and letting Qt upscale is a visible
+        quality change and the owner's call, not a merge's. Both instruments now name the extent
+        they measured and the window record carries the texel ratio beside it. The node set is the
+        one the acceptance run is shot at: the 146 leaf nodes of the tier D cherry tree and only
+        those, each on the arm it asks for, so every row the mesh arm puts on the frame is a mesh
+        row. ``tools/gpu_frame_time.py`` certifies the GPU ceiling on that same node set and the
+        window instrument refuses a draw set that contradicts its own arm label, which is what makes
+        the two sets of figures comparable. Six seconds of continuous orbit, the card warm, and
+        stated rather than hidden: other lanes were live on this GPU throughout, with utilisation
+        samples of 25 to 51 percent and clock samples of 1830 to 2730 MHz across these runs, so the
+        numbers below carry the ratio between the arms, not a certified rate.
 
         * presentation read taking the inline catch-up: 21 frames on screen in 6 s, 3.5 a second,
           307 ms median between presented frames, ``stats()["arp"]["frames"]`` advancing 32 per
           presented frame (31 of them inside the one readback).
         * presentation read declining it, which is what this branch does: 216 to 226 frames,
           36 to 38 a second, 26 to 28 ms between presented frames, and exactly 1 accumulation
-          frame per presented one.
-        * ARP off on the same route: 359 frames, 60 a second, 16.6 ms each, so the pump still
-          costs roughly the frame the pipeline renders plus its readback; what it no longer costs
-          is the history of the previous one.
+          frame per presented one. Of that span about 11 ms is the ARP encode, and about 10 ms is
+          this read -- ``map_sync`` and ``read_mapped`` below, the lane the GPU wait lands in
+          because a bitmap presentation has no swapchain to pace it, and the lane that grows with
+          the device extent (4.8 to 9.2 ms at a million texels against 9.8 to 12.6 ms at 2.5
+          million).
+        * ARP off on the same route: 359 frames, 60 a second, 16.6 ms each -- and 16.6 ms is the
+          16 ms pump interval, not the price of the frame. Per tick of work an ARP-off frame needs
+          about 10 ms at that extent, and the same arm handed a 6 ms interval presents 88 frames a
+          second on 8.3 ms of work, so the idle baseline is timer-paced with room inside it. The
+          sentence that follows is therefore not "ARP costs 11 ms more than a 16.6 ms baseline"; it
+          is "ARP needs about 24 ms of the 16 ms interval, the pump stopped being what sets the
+          cadence, and 16.6 ms is the best rate the timer can still hand a 10 ms frame."
 
         The card's ``RENDER`` row tracks that wall clock rather than the encode: 20 to 27 ms on the
         declining arm against 325 ms on the inline one, while ``last_frame_ms`` -- the bracket round
@@ -4905,6 +5043,250 @@ class ViewerRenderer:
         come from the device.
         """
         self._read_cache = None
+
+    def read_pixels_pipelined(self, converge: bool = False) -> Optional[Tuple[np.ndarray, int]]:
+        """``(pixels, frame)`` copied one encode ago, or ``None``; this call never blocks.
+
+        The window pays for a synchronous read twice over: ``map_sync`` sits on the GPU until the
+        copy lands (2.109 ms median, 4.095 ms worst over a 3 s orbit at the window's own
+        1280x642 extent, inside a 19.58 ms tick), and the binding adds a defensive empty submission
+        before a ``READ`` map because wgpu-native can otherwise hand back zeros. Neither wait buys
+        the presentation anything it uses on that tick -- the pixels go to a bitmap the widget
+        paints some milliseconds later anyway. So the copy is issued on this encode and harvested
+        on the next: the wait moves off the interaction path and into the gap between ticks, where
+        the device is already done with it, and the price is one frame of latency -- the frame of
+        latency a swapchain gives for free, which is the route the platform ruling closed.
+
+        The returned array carries the frame number it was copied from, because "which frame is
+        this" stops being answerable from the counter the caller last drew. A frame number is the
+        only thing that can invalidate it, and it is the same reason the picture is *not* written
+        into :attr:`_read_cache`: that memo promises "the frame now in the color target", and a
+        pipelined array promises one frame less.
+
+        ``converge`` is refused here rather than honoured: pumping the accumulation from a second
+        door is exactly the second call site ``tests.test_advrender_seam`` audits
+        ``_arp_converge`` against -- a screenshot flowing through both would draw the same frames
+        twice. It also contradicts this method's own promise, since a pump blocks by definition.
+        A caller that needs the settled picture now names :meth:`read_pixels`, the audited single
+        site; a pipelined caller rides its pump and the door only discloses a short history
+        (:meth:`_arp_disclose_unconverged`), the same sentence the synchronous decline writes.
+
+        ``None`` means the door has nothing to offer -- no frame drawn yet, the last frame went to
+        an attached canvas rather than the readable target, or the first ticks before any copy
+        completes. A caller that needs a picture now uses :meth:`read_pixels`; a caller that rides a
+        pump keeps the bitmap it is holding and takes the next one.
+        """
+        if converge:
+            raise ValueError("read_pixels_pipelined never pumps: a settled picture is "
+                             "read_pixels' job, not this door's")
+        if self._color_texture is None or self._frame_target != "internal":
+            # Repainting a frame that went to a canvas is read_pixels' job, not this one: the
+            # pipelined door only copies the target it was told about when it issued the copy.
+            return None
+        width, height = self._width, self._height
+        stride = ((width * 4 + 255) // 256) * 256
+        generation = int(self._target_generation)
+        harvested = False
+        live: List[Dict[str, Any]] = []
+        for slot in self._read_slots:
+            if int(slot["generation"]) != generation:
+                # The texture that buffer was copied from is gone; the bytes would describe a frame
+                # no caller can name, so the copy is retired with it rather than delivered stale.
+                self._retire_slot(slot)
+                self._readback_drops += 1
+                continue
+            state = str(getattr(slot["buffer"], "map_state", ""))
+            if state != "mapped":
+                promise = slot.get("promise")
+                if not _map_promise_done(promise):
+                    # Still walking the queue: the copy lives on the tick's other side.
+                    live.append(slot)
+                    continue
+                # The promise input has arrived on the device's poll thread, but the
+                # handler that flips ``map_state`` runs on this thread and only when the
+                # promise is resolved -- and with no asyncio loop in this process nothing
+                # resolves it by itself. The door does, and it does not block: waiting on
+                # an arrived promise is a flag check (measured 0.047 ms).
+                try:
+                    promise.sync_wait()
+                except Exception:
+                    self._retire_slot(slot)
+                    self._readback_drops += 1
+                    continue
+                state = str(getattr(slot["buffer"], "map_state", ""))
+            if state == "mapped":
+                array = self._harvest_slot(slot)
+                self._retire_slot(slot)
+                if array is not None:
+                    self._read_delivered = (array, int(slot["frames"]))
+                    self._readback_harvests += 1
+                    harvested = True
+                continue
+            if state in ("pending", "unmapped"):
+                live.append(slot)
+                continue
+            self._retire_slot(slot)
+            self._readback_drops += 1
+        self._read_slots = live
+        if not harvested and live:
+            self._readback_waits += 1
+        # The catch-up disclosure runs on every pipelined read: the door never pumps, so a
+        # caller riding a pump still gets the sentence when the picture it just took is one
+        # the accumulation had not finished with.
+        self._arp_disclose_unconverged()
+        self._issue_copy(stride, height, generation)
+        return self._read_delivered
+
+    def drain_readback(self) -> Optional[Tuple[np.ndarray, int]]:
+        """Wait once for the copy still in flight and hand back its pixels, or ``None``.
+
+        This is the pipelined door's other half. One frame of latency is only honest while ticks
+        keep coming: the tick that stops an idle pump would otherwise leave the newest frame sitting
+        in a staging buffer nobody harvests, and a window that has stopped moving would go on showing
+        a picture one accumulation frame short of the one it drew -- which is exactly the settled
+        frame a still camera or an export needs. Blocking is cheap here and expensive on a live tick,
+        so it is paid here, once, on the tick that has no successor.
+        """
+        if not self._read_slots:
+            return None
+        generation = int(self._target_generation)
+        for slot in list(self._read_slots):
+            self._read_slots.remove(slot)
+            if int(slot["generation"]) != generation:
+                self._retire_slot(slot)
+                self._readback_drops += 1
+                continue
+            try:
+                state = str(getattr(slot["buffer"], "map_state", ""))
+                if state == "pending":
+                    # Wait on the promise this door made. The binding completes the map on the
+                    # device's poll thread, and a pending buffer cannot take a fresh ``map_sync``
+                    # (the binding rejects a map on anything not unmapped), so the promise is the
+                    # only honest wait for a copy a live tick left in flight -- which is precisely
+                    # the frame this method exists to deliver.
+                    promise = slot.get("promise")
+                    if promise is not None:
+                        promise.sync_wait()
+                    state = str(getattr(slot["buffer"], "map_state", ""))
+                if state != "mapped":
+                    slot["buffer"].map_sync(wgpu.MapMode.READ)
+            except Exception:
+                # A map that will not complete leaves the previous picture in place; the caller has
+                # a bitmap on screen and losing it is not what a failed wait is for.
+                self._retire_slot(slot)
+                self._readback_drops += 1
+                continue
+            array = self._harvest_slot(slot)
+            self._retire_slot(slot)
+            if array is not None:
+                self._read_delivered = (array, int(slot["frames"]))
+                self._readback_harvests += 1
+        return self._read_delivered
+
+    def _issue_copy(self, stride: int, height: int, generation: int) -> None:
+        """Submit this frame's ``color -> buffer`` copy and start its map without waiting on it."""
+        buffer = self._pool_buffer(stride, height)
+        if buffer is None:
+            self._readback_stalls += 1
+            return
+        try:
+            encoder = self._device.create_command_encoder(label="atree-readback-pipe")
+            encoder.copy_texture_to_buffer(
+                {"texture": self._color_texture, "mip_level": 0, "origin": (0, 0, 0)},
+                {"buffer": buffer, "offset": 0, "bytes_per_row": int(stride),
+                 "rows_per_image": int(height)},
+                (self._width, self._height, 1),
+            )
+            self._queue.submit([encoder.finish()])
+        except Exception:
+            # A refused submission leaves the buffer free for the next tick; the caller keeps the
+            # pixels it already has instead of being handed a buffer nothing wrote.
+            return
+        self._readback_submits += 1
+        try:
+            # ``READ_NOSYNC`` is the mode that skips the binding's defensive empty submit; the
+            # submission above is the sync this copy needs and it is already in the queue.
+            # The binding completes the map from the device's poll thread, so the promise is
+            # kept with the slot: a buffer already ``pending`` cannot take a second map (the
+            # binding answers "Can only map a buffer if its currently unmapped"), which makes
+            # this promise the only honest way :meth:`drain_readback` can wait for a copy a
+            # live tick left pending.
+            promise = buffer.map_async("READ_NOSYNC")
+        except Exception:
+            return
+        self._read_slots.append({"buffer": buffer, "frames": int(self._frames),
+                                 "stride": int(stride), "height": int(height),
+                                 "generation": int(generation), "promise": promise})
+
+    def _pool_buffer(self, stride: int, height: int) -> Optional[Any]:
+        """A free staging buffer for a ``stride * height`` copy, two of them at most."""
+        needed = int(stride) * int(height)
+        busy = {id(entry["buffer"]) for entry in self._read_slots}
+        keep: List[Dict[str, Any]] = []
+        for entry in self._read_pool:
+            if id(entry["buffer"]) in busy or (int(entry["stride"]), int(entry["height"])) == (
+                    int(stride), int(height)):
+                keep.append(entry)
+                continue
+            # A buffer sized for a target that is gone cannot carry this copy's row stride, so it
+            # goes back to the device instead of squatting in the pool and blocking the door.
+            try:
+                entry["buffer"].destroy()
+            except Exception:
+                pass
+        self._read_pool = keep
+        for entry in self._read_pool:
+            if int(entry["stride"]) == int(stride) and id(entry["buffer"]) not in busy:
+                return entry["buffer"]
+        if len(self._read_pool) >= 2:
+            return None
+        buffer = self._device.create_buffer(
+            label="atree-readback-pipe", size=needed,
+            usage=int(wgpu.BufferUsage.COPY_DST) | int(wgpu.BufferUsage.MAP_READ),
+        )
+        self._readback_buffer_creates += 1
+        self._read_pool.append({"stride": int(stride), "height": int(height), "buffer": buffer})
+        return buffer
+
+    def _harvest_slot(self, slot: Dict[str, Any]) -> Optional[np.ndarray]:
+        """Copy a mapped slot out as ``(H, W, 4)`` uint8; ``None`` when the map says nothing."""
+        stride = int(slot["stride"])
+        height = int(slot["height"])
+        if stride <= 0 or height <= 0:
+            return None
+        try:
+            raw = slot["buffer"].read_mapped()
+        except Exception:
+            return None
+        try:
+            array = np.frombuffer(raw, np.uint8).reshape(height, stride // 4, 4)
+            return np.ascontiguousarray(array[:, : self._width, :])
+        except Exception:
+            return None
+
+    def _retire_slot(self, slot: Dict[str, Any]) -> None:
+        """Unmap a slot so its buffer is free for the next copy."""
+        try:
+            slot["buffer"].unmap()
+        except Exception:
+            pass
+
+    def reset_read_pipeline(self) -> None:
+        """Drop every in-flight copy and the buffers that held them.
+
+        Called when the color target is rebuilt or the device goes away: the textures those copies
+        name are gone, so their bytes would describe a frame nobody can point at.
+        """
+        for slot in list(self._read_slots):
+            self._retire_slot(slot)
+        self._read_slots = []
+        for entry in self._read_pool:
+            try:
+                entry["buffer"].destroy()
+            except Exception:
+                pass
+        self._read_pool = []
+        self._read_delivered = None
 
     def _readback_buffer(self, stride: int, height: int) -> Tuple[Any, bool]:
         """Return ``(buffer, allocated_here)`` for one ``stride * height`` readback.
@@ -5064,6 +5446,15 @@ class ViewerRenderer:
                     "readback_hits": int(self._readback_hits),
                     "readback_repaints": int(self._readback_repaints),
                     "readback_buffers": int(self._readback_buffer_creates),
+                    # The pipelined presentation door's four counters
+                    # (``read_pixels_pipelined``): copies handed back to a caller, ticks that
+                    # found the outstanding copy not mapped yet, ticks that wanted to issue a
+                    # copy with no free staging buffer, and copies retired with a target that
+                    # no longer exists. An instrument nobody can read is not an instrument.
+                    "readback_harvests": int(self._readback_harvests),
+                    "readback_waits": int(self._readback_waits),
+                    "readback_stalls": int(self._readback_stalls),
+                    "readback_drops": int(self._readback_drops),
                     "draw_rebuilds": int(self._draw_rebuilds),
                     "draw_rebuild_skips": int(self._draw_rebuild_skips),
                     "params_groups": int(self._params_group_creates),
@@ -5149,6 +5540,10 @@ class ViewerRenderer:
                 except Exception:
                     pass
         self._read_buffer = None
+        # The pipelined staging buffers leave with the rest of the device objects. Their copies
+        # were issued before the target they name, so they are unmapped and destroyed here rather
+        # than left for the garbage collector to release after the device is gone.
+        self.reset_read_pipeline()
         # The completion probe's two buffers go with the rest of the device objects; the
         # handle is dropped rather than left holding a released device's buffers.
         if self._gpu_sentinel is not None:

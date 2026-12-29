@@ -111,6 +111,7 @@ class _Source(object):
         self.bare_calls = 0
         self.frames = 0
         self.reads = 0
+        self.sync_reads = 0
 
     # -- frame door -------------------------------------------------------
     def render(self, *args, **kwargs) -> dict:
@@ -131,6 +132,7 @@ class _Source(object):
         return int(self.wanted)
 
     def read_pixels(self, refresh: bool = False, converge: bool = True) -> "object":
+        self.sync_reads += 1
         if self.keyword:
             self.converge_calls.append(bool(converge))
         return self.pixels
@@ -492,6 +494,130 @@ class TestShortReadDisclosure(_TabCase):
         self.assertFalse(any("short:" in line for line in tab.frame_notes()), tab.frame_notes())
 
 
+class _PipeSource(_Source):
+    """A frame source carrying the pipelined presentation door, in the ``ViewerRenderer`` shape.
+
+    Each ``read_pixels_pipelined`` call harvests the copy the previous call issued and issues a
+    new one for the frame it now holds -- the same one-encode lag the real door has.
+    ``repeat_harvest`` models the real door's other answer: when nothing new completed, the call
+    hands back the *same* delivered pair again, and the tab must not push a frame twice because
+    of it.  Every array is painted with the frame number it belongs to, so "which bytes are on
+    the widget" is readable from the pixels.
+    """
+
+    def __init__(self, wanted: int = 0, rows: int = 4, repeat_harvest: bool = False) -> None:
+        import numpy
+        _Source.__init__(self, wanted=wanted, keyword=True, rows=rows)
+        self.rows = int(rows)
+        self.numpy = numpy
+        self.pending: "tuple" = None
+        self.delivered: "tuple" = None
+        self.repeat_harvest = bool(repeat_harvest)
+        self.pipeline_calls = []
+        self.drain_calls = 0
+
+    def render(self, *args, **kwargs) -> dict:
+        out = _Source.render(self, *args, **kwargs)
+        self.pixels = self.numpy.full((self.rows, self.rows, 4),
+                                      self.frames % 251, self.numpy.uint8)
+        return out
+
+    def read_pixels_pipelined(self, converge: bool = True):
+        self.pipeline_calls.append(bool(converge))
+        current = (self.pixels, self.frames)
+        if self.repeat_harvest:
+            # Completes the very first copy and then stands still: every later call finds the
+            # outstanding copy unmapped and hands back the same delivered pair, which is the
+            # real door's shape on a tick that harvested nothing.
+            if self.delivered is None and self.pending is not None:
+                self.delivered = self.pending
+            self.pending = current
+            return self.delivered
+        if self.pending is None:
+            self.pending = current
+            return None
+        self.delivered, self.pending = self.pending, current
+        return self.delivered
+
+    def drain_readback(self):
+        self.drain_calls += 1
+        if self.pending is not None:
+            self.delivered = self.pending
+            self.pending = None
+        return self.delivered
+
+
+class TestPipelinedPresentation(_TabCase):
+    """The blit rides the pipelined door when the source has one, and drains it when it stops."""
+
+    def test_the_door_replaces_the_sync_read_on_every_blit(self):
+        source = _PipeSource(wanted=2)
+        tab = self._tab(source)
+        self.assertEqual(source.sync_reads, 0,
+                         "a source with the pipelined door was still read synchronously")
+        self.assertGreaterEqual(len(source.pipeline_calls), 1)
+        self.assertTrue(all(call is False for call in source.pipeline_calls),
+                        "the presentation read must decline the inline catch-up: %r"
+                        % (source.pipeline_calls,))
+
+    def test_presentation_lags_the_draw_by_one_frame_not_zero(self):
+        source = _PipeSource(wanted=0)
+        tab = self._tab(source)          # tick 1: draws frame 1, door holds (nothing harvested)
+        canvas = tab._canvas
+        self.assertEqual(len(canvas.context.pushes), 0,
+                         "the first tick pushed a bitmap the door had not harvested yet")
+        self.assertEqual(tab.presented_frames(), 0, tab.snapshot())
+        # mark_dirty per tick: once the presentation debt settles an undirty tab draws
+        # nothing, and these cases are about the door, not about the idle stop.
+        tab.mark_dirty()
+        tab.step(1)                      # tick 2: draws 2, delivers 1
+        self.assertEqual(len(canvas.context.pushes), 1, canvas.context.pushes)
+        self.assertEqual(int(canvas.context.pushes[-1][0][0][0]), 1,
+                         "the widget is showing a frame that is not the harvest of tick 1")
+        self.assertEqual(tab.presented_frames(), 1, tab.snapshot())
+        tab.mark_dirty()
+        tab.step(1)                      # tick 3: draws 3, delivers 2
+        self.assertEqual(int(canvas.context.pushes[-1][0][0][0]), 2, canvas.context.pushes)
+
+    def test_a_repeated_pair_is_never_pushed_twice(self):
+        source = _PipeSource(wanted=0, repeat_harvest=True)
+        tab = self._tab(source)
+        tab.mark_dirty()
+        tab.step(1)
+        pushes = len(tab._canvas.context.pushes)
+        self.assertGreaterEqual(pushes, 1)
+        for _ in range(4):
+            tab.mark_dirty()
+            tab.step(1)
+        self.assertEqual(len(tab._canvas.context.pushes), pushes,
+                         "the door handed back its old delivered pair and the tab pushed it again")
+
+    def test_stopping_the_pump_drains_the_stranded_copy(self):
+        source = _PipeSource(wanted=0)
+        tab = self._tab(source)
+        tab.mark_dirty()
+        tab.step(1)                      # tick 2 delivers frame 1, issues frame 2
+        self.assertIsNotNone(source.pending, "the newest frame should still be in flight")
+        self.assertEqual(tab.presented_frames(), 1, tab.snapshot())
+        tab._pump.stop_pump()            # the tick with no successor
+        self.assertEqual(source.drain_calls, 1, "the stop never paid the drain")
+        self.assertEqual(tab.presented_frames(), 2,
+                         "the drained frame did not reach the widget: %r" % (tab.snapshot(),))
+        last = tab._canvas.context.pushes[-1]
+        self.assertEqual(int(last[0][0][0]), 2,
+                         "the drained frame is not the copy the last tick issued")
+
+    def test_a_source_without_both_doors_keeps_the_sync_route(self):
+        source = _Source(wanted=0)       # has read_pixels(converge=...), no pipelined door
+        tab = self._tab(source)
+        tab.step(1)
+        self.assertGreaterEqual(source.sync_reads, 1,
+                                "a doorless source lost its synchronous presentation read")
+        self.assertGreaterEqual(tab.presented_frames(), 1, tab.snapshot())
+        self.assertEqual(tab._canvas.context.pushes, [source.pixels] * len(
+            tab._canvas.context.pushes), "the sync route pushed something the source did not hand")
+
+
 class _RowRecords(object):
     """``resource.representation(i)``: what a row IS, which is the only evidence a label has."""
 
@@ -540,6 +666,37 @@ def _instrument():
     sys.modules["window_frame_time"] = module
     spec.loader.exec_module(module)
     return module
+
+
+def _ceiling_instrument():
+    """``tools/gpu_frame_time.py`` read for its constants, with no device and no frame.
+
+    Loaded by path like its sibling rather than by name: ``tests/test_static_checks.py`` keeps
+    ``tests/`` out of ``tools/`` by reading ``import`` statements, and a test that typed
+    ``from tools import gpu_frame_time`` to check one constant was a test that broke the boundary
+    it was there to demonstrate.  It did -- ``test_the_selftest_does_not_launch_the_visual_acceptance_tool``
+    failed on ``task-arp3`` over exactly that line.
+    """
+    path = os.path.join(_PKG_ROOT, "tools", "gpu_frame_time.py")
+    spec = importlib.util.spec_from_file_location("gpu_frame_time", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["gpu_frame_time"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _restore_environ(saved):
+    # type: (dict) -> None
+    """Put the process environment back the way a snapshot found it.
+
+    Diffed rather than cleared, because ``os.environ`` is the object the rest of the process holds,
+    and a probe that pins a leak must not become one itself.
+    """
+    for name in [n for n in list(os.environ) if n not in saved]:
+        os.environ.pop(name, None)
+    for name, value in saved.items():
+        if os.environ.get(name) != value:
+            os.environ[name] = value
 
 
 class TestInstrumentFramesWhatItLabels(unittest.TestCase):
@@ -601,6 +758,203 @@ class TestInstrumentFramesWhatItLabels(unittest.TestCase):
                          "the window fell back to its local copy of the arm rules")
         for name in (leaf_nodes, storing_nodes, arm_rows):
             self.assertTrue(callable(name), name)
+
+
+class _StubWindow(object):
+    """``QWidget`` enough for :func:`window_frame_time.extent_block`: a box and a ratio."""
+
+    def __init__(self, width, height, ratio):
+        self._w, self._h, self._r = width, height, ratio
+
+    def width(self):
+        return self._w
+
+    def height(self):
+        return self._h
+
+    def devicePixelRatioF(self):
+        return self._r
+
+
+class _StubTab(object):
+    def __init__(self, size, canvas=None):
+        self._size = size
+        self._canvas = canvas
+
+    def physical_size(self):
+        return self._size
+
+
+class TestInstrumentNamesItsOwnNumbers(unittest.TestCase):
+    """The record says what it drew, what limited it, and what it created -- or it is not evidence.
+
+    Three claims the window instrument used to leave to the reader, each of which a lane repeated
+    back wrongly: that the window renders "1280x720" (it renders the device extent, which on a 1.75x
+    display is 2.73 that surface), that an ARP-off 16.6 ms frame costs 16.6 ms (it is a timer
+    interval with 10 ms of work inside), and that the ARP frame rebuilds its bind groups per tick
+    (the renderer's own counters say it does not). Every one of them is a sentence a number can prove
+    or refute, so all three are computed inside the record and pinned here without a GPU, a window,
+    or a frame.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.wft = _instrument()
+
+    def setUp(self):
+        for table in (self.wft.REC, self.wft.CNT, self.wft.OPT):
+            table.clear()
+        self.addCleanup(lambda: [table.clear() for table in
+                                 (self.wft.REC, self.wft.CNT, self.wft.OPT)])
+
+    def test_the_record_names_the_device_extent_the_frame_drew(self):
+        tab = _StubTab((2240, 1124))
+        block = self.wft.extent_block(tab, _StubWindow(1280, 720, 1.75))
+        self.assertEqual((block["width"], block["height"]), (2240, 1124), block)
+        self.assertEqual(block["mode"], "dpr-native", block)
+        self.assertEqual(block["texels"], 2240 * 1124, block)
+        self.assertEqual(block["certified_extent"], "1280x720", block)
+        self.assertEqual(block["certified_texels"], 1280 * 720, block)
+        self.assertAlmostEqual(block["texel_ratio_vs_certified"], 2.732, places=3)
+        self.assertIn("2240x1124", block["claim"])
+        self.assertIn("certified", block["claim"])
+        self.assertNotIn("\n", block["claim"])
+        self.assertEqual(block["claim"], block["claim"].encode("ascii").decode("ascii"))
+
+    def test_a_forced_extent_announces_that_it_is_not_the_product_number(self):
+        """``--target`` is an experiment: the record has to refuse to be read as the window."""
+        tab = _StubTab((1280, 720))
+        block = self.wft.extent_block(tab, _StubWindow(1280, 720, 1.0), forced=(1280, 720))
+        self.assertEqual(block["mode"], "forced", block)
+        self.assertIn("NOT the window's cost", block["claim"], block["claim"])
+
+    def test_the_certified_extents_are_read_from_the_ceiling_instrument(self):
+        """An extent written twice is an extent that drifts, so the window asks the other tool."""
+        named, source = self.wft.certified_extents()
+        gft = _ceiling_instrument()
+        self.assertEqual(source, "gpu_frame_time.ACCEPTANCE_SIZES", named)
+        self.assertEqual(named, [str(s) for s in gft.ACCEPTANCE_SIZES], named)
+        self.assertEqual(len(named), len(gft.ACCEPTANCE_SIZES), "an extent was dropped by the x filter")
+
+    def test_an_idle_paced_baseline_is_not_reported_as_a_cost(self):
+        """The 16.6 ms ARP-off figure is a timer, and the record is now the thing that says so."""
+        for _ in range(10):
+            self.wft.add("T._tick_body", 10.0)
+            self.wft.add("R.read_pixels", 5.0)
+            self.wft.add("B.map_sync", 4.0)
+        out = self.wft.attribution(10, 16.0, 16.0, 16.0, 0)
+        self.assertEqual(out["work_ms_per_tick"], 10.0, out)
+        self.assertTrue(out["limiter"].startswith("pump-paced"), out["limiter"])
+        self.assertIn("timer", out["limiter"], out["limiter"])
+
+    def test_a_frame_that_outruns_the_interval_is_named_cost_bound(self):
+        for _ in range(10):
+            self.wft.add("T._tick_body", 26.0)
+            self.wft.add("R._render_arp", 11.0)
+            self.wft.add("Q.submit.arp_frame", 0.2)
+        out = self.wft.attribution(10, 26.0, 16.0, 19.0, 10)
+        self.assertTrue(out["limiter"].startswith("cost-bound"), out["limiter"])
+        self.assertIn("16 ms pump interval", out["limiter"], out["limiter"])
+        self.assertEqual(out["arp_encodes_per_presented"], 1.0, out)
+
+    def test_a_bucket_never_counts_a_stage_and_the_frame_that_called_it(self):
+        """``R._render_arp`` is nested inside ``R._render_shipped``; the sum has to say 12, not 23."""
+        self.wft.add("R._render_shipped", 12.0)
+        self.wft.add("R._render_arp", 11.0)
+        self.wft.add("Q.submit.arp_frame", 2.0)
+        out = self.wft.attribution(1, 12.0, 0.0, 0.0, 1)
+        doors = out["per_door_self_ms"]
+        self.assertEqual(doors["R._render_shipped"], 1.0, doors)
+        self.assertEqual(doors["R._render_arp"], 9.0, doors)
+        self.assertEqual(doors["Q.submit.arp_frame"], 2.0, doors)
+        self.assertEqual(out["arp_encode_cpu_ms"], 11.0, out)
+        self.assertEqual(out["renderer_other_cpu_ms"], 1.0, out)
+
+    def test_the_churn_lane_answers_the_bind_group_claim_with_published_counters(self):
+        """Zero is the finding, so the arithmetic that produces it is pinned, not trusted."""
+        start = {"gates": {"params_groups": 3, "readbacks": 1},
+                 "arp": {"frames": 1, "stages": {"shading": {"draw_set_switches": 1}}}}
+        end = {"gates": {"params_groups": 3, "readbacks": 6},
+               "arp": {"frames": 6, "stages": {"shading": {"draw_set_switches": 1,
+                                                           "uniform_buffers": 0}}}}
+        out = self.wft.churn((start, end, 5), 5)
+        self.assertEqual(out["gates_delta"], {"params_groups": 0, "readbacks": 5}, out)
+        self.assertEqual(out["gates_per_arp_frame"]["params_groups"], 0.0, out)
+        self.assertEqual(out["gates_per_arp_frame"]["readbacks"], 1.0, out)
+        self.assertEqual(out["stages_delta"]["shading"]["draw_set_switches"], 0, out)
+        self.assertEqual(out["stage_counters_per_arp_frame"]["shading"]["draw_set_switches"],
+                         0.0, out)
+        self.assertIn("draw-set switch", out["claim"], out["claim"])
+
+    def test_the_churn_lane_survives_a_renderer_that_publishes_nothing(self):
+        out = self.wft.churn(({}, {}, 0), 0)
+        self.assertEqual(out["gates_delta"], {}, out)
+        self.assertEqual(out["stages_delta"], {}, out)
+        self.assertEqual(out["arp_frames"], 0, out)
+
+
+class TestInstrumentKeepsTheProcessItMeasures(unittest.TestCase):
+    """Loading the window instrument reads a process; it does not edit one.
+
+    The delivered self test runs every suite inside a single interpreter, and this file loads the
+    tool from a ``setUpClass``.  The tool used to end that import by removing ``QT_QPA_PLATFORM``
+    and by advertising ``<worktree>/assets/yoshino_cherry_01`` as ``ATREEVIEWER_ASSETS`` -- a
+    directory that cannot exist, because ``assets/`` is gitignored and lives only in the main
+    checkout.  :func:`atreeviewer._deps.assets_dir` trusts an override without asking whether it is
+    there, so every later suite in that process was pointed at a dead path: the two
+    ``tests.test_core_format.DepsTest`` asset cases passed alone (``Ran 186 tests ... OK`` with the
+    variable unset, because discovery walks up to the real checkout) and failed inside the run, as
+    ``False is not true`` for the directory and ``0 != 4`` for the asset count.  Both edits belong
+    to :func:`window_frame_time.claim_environment` now, which :func:`main` calls and an import does
+    not, and ``tests/harness.py`` restores the environment between suites so the next offender
+    costs a printed line instead of a red tier.
+    """
+
+    def test_loading_the_instrument_writes_nothing_to_the_environment(self):
+        saved = dict(os.environ)
+        module = _instrument()
+        self.addCleanup(_restore_environ, saved)
+        self.assertEqual(sorted(saved), sorted(os.environ), "an import added or removed a variable")
+        for name in ("ATREEVIEWER_ASSETS", "QT_QPA_PLATFORM", "QT_QPA_PLATFORM_OFFSCREEN"):
+            self.assertEqual(saved.get(name), os.environ.get(name), name)
+        self.assertTrue(callable(module.claim_environment), "the run still has a door to edit it")
+
+    def test_the_asset_root_survives_the_import_for_the_next_suite(self):
+        """The consequence that mattered: an asset case may not depend on which suite ran first."""
+        from atreeviewer import _deps
+
+        saved = dict(os.environ)
+        try:
+            os.environ.pop("ATREEVIEWER_ASSETS", None)
+            before = _deps.assets_dir()
+            if not before.is_dir():
+                self.skipTest("shipped assets are not checked out beside this tree")
+            _instrument()
+            after = _deps.assets_dir()
+            self.assertEqual(before, after, "importing an instrument moved the asset root")
+            self.assertTrue(after.is_dir(), after)
+            self.assertTrue(str(after).endswith(os.path.join("assets", "yoshino_cherry_01")), after)
+            self.assertEqual(len([p for p in after.glob("*.atree") if p.is_file()]), 4, after)
+        finally:
+            _restore_environ(saved)
+
+    def test_a_window_run_still_claims_the_environment_it_needs(self):
+        """Refusing to edit the environment at import must not cost the tool its own settings."""
+        saved = dict(os.environ)
+        try:
+            for name in ("ATREEVIEWER_ASSETS", "QT_QPA_PLATFORM", "QT_QPA_PLATFORM_OFFSCREEN"):
+                os.environ.pop(name, None)
+            # Executed with the variables already gone, so what the module resolves is its own
+            # fallback rather than whatever the caller of this suite happened to export.
+            module = _instrument()
+            module.claim_environment()
+            self.assertEqual(os.environ.get("ATREEVIEWER_ASSETS"), module.ASSETS)
+            self.assertTrue(module.ASSETS.endswith(os.path.join("assets", "yoshino_cherry_01")),
+                            module.ASSETS)
+            self.assertNotIn("QT_QPA_PLATFORM", os.environ, "a native window needs the pop")
+            self.assertNotIn("QT_QPA_PLATFORM_OFFSCREEN", os.environ)
+        finally:
+            _restore_environ(saved)
 
 
 if __name__ == "__main__":

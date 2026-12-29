@@ -79,6 +79,26 @@ def _node_count_or_unreported(value: Any) -> Optional[int]:
         return None
 
 
+def _published_asset_name(stats: Any) -> str:
+    """The asset the controller says it holds, as a bare file name, or ``""``.
+
+    ``MainWindow._loaded_path`` is written only by the window's own load route, so every other
+    way into a loaded session -- a controller the CLI or a script loaded, a restored session, the
+    timing instruments under ``tools/`` -- left the status line printing "no asset loaded" above a
+    drawn canopy.  The controller publishes the same fact on two doors with two spellings,
+    ``stats()["loaded"]`` and ``summary()["path"]``, so both are read, in that order.  A reply that
+    is not a usable string is no answer: a report has nobody to hand an error back to, and the line
+    must not invent a path it was not handed (CONTRACT 10.71, the same rule the node count reads).
+    """
+    if not isinstance(stats, dict):
+        return ""
+    for key in ("loaded", "path"):
+        value = stats.get(key)
+        if isinstance(value, str) and value.strip():
+            return os.path.basename(value.replace("\\", "/").rstrip("/"))
+    return ""
+
+
 #: File extensions accepted by the drop target and the load dialog.
 SUPPORTED_SUFFIXES = (".atree",)
 DEFAULT_WIDTH = 1280
@@ -1425,6 +1445,8 @@ class MainWindow(QMainWindow):
         if nodes is None:
             nodes = self._status_node_count()
         name = os.path.basename(self._loaded_path) if self._loaded_path else ""
+        if not name:
+            name = _published_asset_name(stats)
         idle = self._viewport.idle_note() if self._viewport is not None else ""
         fidelity = self._frame_note_summary()
         if idle and fidelity:
@@ -1708,8 +1730,14 @@ class MainWindow(QMainWindow):
             return
         self._saved_image_path = saved
         info = self._viewport.last_capture()
-        self.report_status(status_text.image_saved(
-            saved, info.get("width"), info.get("height"), info.get("bytes")), 8000)
+        line = status_text.image_saved(
+            saved, info.get("width"), info.get("height"), info.get("bytes"))
+        note = str(info.get("note") or "")
+        if note:
+            # The file exists, so this is not a refusal; it is the delivery rule's other half --
+            # the export says which door gave the pixels instead of reporting a clean save.
+            line = "%s; %s" % (line, note)
+        self.report_status(line, 8000)
 
     def suggested_image_path(self) -> str:
         """The name the save dialog starts with, next to the file being viewed.

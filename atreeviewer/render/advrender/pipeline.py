@@ -311,6 +311,15 @@ class AdvRenderPipeline:
         self._last_cache_reset = ""
         self._frames = 0
         self._history_frames = 0
+        #: The sampling phase: the position in the jitter and AO rotation sequences the
+        #: NEXT frame of the current accumulation samples at. It counts accepted
+        #: accumulation samples and restarts wherever ``_history_frames`` does, so every
+        #: accumulation opens on the sequences' first term instead of on the term the
+        #: renderer's global frame counter happens to have reached. The seam reads it
+        #: through :meth:`sampling_index` before the frame's camera block is packed,
+        #: because the jitter is sheared into ``view_proj`` and the rotation index rides
+        #: ``jitter.z`` inside that block and neither can be corrected after the fact.
+        self._sampling_index = 0
         self._history_valid = False
         self._accumulating = False
         self._disposed = False
@@ -615,21 +624,86 @@ class AdvRenderPipeline:
         frame that orbited leaves no such note, which is the honest record of a cache that
         survived. ``stats()["arp"]`` counts the two actions apart
         (``history_clears``/``cache_drops``) and reports the last frame's strings.
+
+        A cleared history is also a restarted sampling phase: the frame that fires the
+        reasons is the first sample of the accumulation that replaces the cleared one, so
+        ``_sampling_index`` goes to zero with ``_history_frames`` and the sequences the
+        camera block carries open at their first term. The reasons themselves are
+        :meth:`_invalidation_reasons`' answer, computed against the same stored memory the
+        seam's pre-flight read -- nothing between the two calls moves a counter, so the
+        phase the seam packed is the phase this frame actually keeps.
+        """
+        width, height = self._extent(ctx)
+        reasons = self._invalidation_reasons(
+            state=ctx.state, scene_revision=int(ctx.scene_revision),
+            camera_revision=int(ctx.camera_revision),
+            content_revision=int(getattr(ctx, "content_revision", -1)),
+            width=width, height=height,
+            reset_history=bool(ctx.reset_history))
+        if ctx.reset_history:
+            # Consumed, not remembered: the flag means "the next frame starts alone", and a
+            # caller that left it set would keep the accumulation from ever converging.
+            ctx.reset_history = False
+        key = _state_key(ctx.state or {})
+        content = cache_revision_of(ctx)
+        for reason in reasons:
+            self._resets[reason] = self._resets.get(reason, 0) + 1
+        # ``"+".join`` of each half, and the halves are what make the two strings tell a
+        # history-only frame from a full drop apart: "camera revision" alone can only mean
+        # the first, and any cache-dropping name in a string means the second ran.
+        caches = [name for name in reasons if reset_drops_caches(name)]
+        self._last_reset = "+".join(reasons)
+        self._last_cache_reset = "+".join(caches)
+        if reasons:
+            self._history_clears += 1
+            self._history_frames = 0
+            self._sampling_index = 0
+            self._history_valid = False
+            if self._pool is not None:
+                self._pool.invalidate_history("+".join(reasons))
+        if caches:
+            self._cache_drops += 1
+            self._call_all("reset", "+".join(caches))
+        self._state_key = key
+        self._last_state = dict(ctx.state or {})
+        self._last_scene_revision = int(ctx.scene_revision)
+        self._last_camera_revision = int(ctx.camera_revision)
+        self._last_cache_revision = content
+        self._last_frame_index = int(ctx.frame_index)
+
+    def _invalidation_reasons(self, *, state, scene_revision, camera_revision,
+                              content_revision, width, height,
+                              reset_history=False) -> List[str]:
+        """Every reason the frame these inputs describe must restart the accumulation.
+
+        The one decision ``_sync_state`` makes, stated against raw frame inputs instead of
+        a built context, and read-only against the stored per-frame memory (``_state_key``,
+        the ``_last_*`` revisions, the pool's resident extent): it writes nothing, which is
+        what lets two callers ask the same question about the same frame. ``_sync_state``
+        asks it inside ``render`` and applies the answer; :meth:`sampling_index` asks it
+        from the seam, before the frame's camera block is packed, because the sampling
+        phase has to be settled while the block can still be built with it.
+
+        The reasons and their order are SPEC 5.2's, verbatim from the body this method was
+        cut from: parameter change, content revision, scene revision, camera revision,
+        resize, caller request. The first frame of a live pipeline names none of them --
+        there is nothing accumulated to invalidate -- which is also why the phase answers
+        the clock's own value for it: the clock starts at zero with the pipeline itself.
         """
         reasons: List[str] = []
         first = self._frames == 0
-        key = _state_key(ctx.state or {})
-        content = cache_revision_of(ctx)
+        key = _state_key(state or {})
+        content_value = int(content_revision)
         # Whether the caller reports a content counter at all. ``-1`` is the pre-split shape:
-        # ``content`` resolved to ``scene_revision`` above, so a scene move cannot be
+        # ``content`` resolved to ``scene_revision`` below, so a scene move cannot be
         # attributed to the camera and every revision reason keeps dropping caches.
-        reported = int(getattr(ctx, "content_revision", -1)) >= 0
-        camera_moved = False
+        reported = content_value >= 0
+        content = content_value if reported else (int(scene_revision) or 0)
         if not first:
             if key != self._state_key:
                 reasons.append("parameter change")
-            scene_moved = ctx.scene_revision != self._last_scene_revision
-            camera_moved = ctx.camera_revision != self._last_camera_revision
+            scene_moved = int(scene_revision) != self._last_scene_revision
+            camera_moved = int(camera_revision) != self._last_camera_revision
             content_moved = content != self._last_cache_revision
             if reported and content_moved:
                 reasons.append("content revision")
@@ -644,38 +718,50 @@ class AdvRenderPipeline:
                 reasons.append("camera revision")
             if self._pool is not None:
                 targets = self._pool.live_targets()
-                width, height = self._extent(ctx)
                 if targets is not None and targets.width and width and height:
-                    if (int(targets.width), int(targets.height)) != (width, height):
+                    if (int(targets.width), int(targets.height)) != (int(width),
+                                                                     int(height)):
                         reasons.append("resize")
-        if ctx.reset_history:
-            # Consumed, not remembered: the flag means "the next frame starts alone", and a
-            # caller that left it set would keep the accumulation from ever converging.
-            ctx.reset_history = False
+        if reset_history:
             reasons.append("caller request")
-        for reason in reasons:
-            self._resets[reason] = self._resets.get(reason, 0) + 1
-        # ``"+".join`` of each half, and the halves are what make the two strings tell a
-        # history-only frame from a full drop apart: "camera revision" alone can only mean
-        # the first, and any cache-dropping name in a string means the second ran.
-        caches = [name for name in reasons if reset_drops_caches(name)]
-        self._last_reset = "+".join(reasons)
-        self._last_cache_reset = "+".join(caches)
+        return reasons
+
+    def sampling_index(self, *, state, scene_revision, camera_revision,
+                       content_revision, width, height,
+                       reset_history=False) -> int:
+        # type: (...) -> int
+        """The sequence position the frame these inputs describe must sample at.
+
+        The seam asks this BEFORE it packs the frame's camera block: ``abi.pack_camera``
+        shears the jitter pair into ``view_proj`` and packs the rotation index into
+        ``jitter.z``, and both travel to the passes inside those bytes, so a phase that is
+        wrong at pack time is wrong for the whole frame. The answer is the per-accumulation
+        clock (``_sampling_index``) when the frame continues an accumulation, and ``0``
+        when one of :meth:`_invalidation_reasons`' reasons will fire -- the frame that
+        clears the history is also the first sample of the accumulation that replaces it,
+        and that sample opens the sequences at their first term. ``_sync_state`` recomputes
+        the same reasons inside ``render`` against the same stored memory and nothing the
+        seam does between the two calls moves a counter, so the two answers agree by
+        construction.
+
+        ``taa.enable`` false never reads the answer for its picture: the seam's
+        ``ids.temporal_sampling`` freezes the phase on that switch alone, before the index
+        is looked at. The clock only shapes frames a temporal pass actually consumes.
+
+        A disposed pipeline answers ``0``: the caller is on its way out either way, and a
+        refusal here would be a second error where ``render`` already has the first.
+        """
+        if self._disposed:
+            return 0
+        reasons = self._invalidation_reasons(
+            state=state, scene_revision=int(scene_revision),
+            camera_revision=int(camera_revision),
+            content_revision=int(content_revision),
+            width=int(width), height=int(height),
+            reset_history=bool(reset_history))
         if reasons:
-            self._history_clears += 1
-            self._history_frames = 0
-            self._history_valid = False
-            if self._pool is not None:
-                self._pool.invalidate_history("+".join(reasons))
-        if caches:
-            self._cache_drops += 1
-            self._call_all("reset", "+".join(caches))
-        self._state_key = key
-        self._last_state = dict(ctx.state or {})
-        self._last_scene_revision = int(ctx.scene_revision)
-        self._last_camera_revision = int(ctx.camera_revision)
-        self._last_cache_revision = content
-        self._last_frame_index = int(ctx.frame_index)
+            return 0
+        return int(self._sampling_index)
 
     def _advance_history(self, ctx: ArpFrameContext, encoded: Sequence[str]) -> None:
         """Accept the frame as a history sample, or restart the sequence.
@@ -692,10 +778,16 @@ class AdvRenderPipeline:
                 targets.invalidate_history("accumulation restarted")
             self._history_frames = min(self._history_frames + 1,
                                        self._convergence_frames)
+            # An accepted sample is one more term the sequences have spent: the next
+            # frame of this accumulation takes the following one. The zero half below is
+            # the restart the docstring names, and it moves the sampling clock with the
+            # history so the accumulation that follows opens at the first term.
+            self._sampling_index += 1
             targets.swap_history()
             self._history_valid = True
             return
         self._history_frames = 0
+        self._sampling_index = 0
         self._history_valid = False
         if targets is not None and not self._accumulating:
             targets.invalidate_history("no temporal pass in the frame")
@@ -763,6 +855,7 @@ class AdvRenderPipeline:
         self._last_reset = "resize"
         self._last_cache_reset = "resize"
         self._history_frames = 0
+        self._sampling_index = 0
         self._history_valid = False
         if self._pool is not None:
             self._pool.invalidate_history("resize")
@@ -902,6 +995,11 @@ class AdvRenderPipeline:
             # the two look identical in the two keys above.
             "accumulating": bool(self._accumulating),
             "history_frames": int(self._history_frames),
+            # The sampling phase the NEXT frame of the current accumulation takes: zero
+            # beside a zero ``history_frames`` (or beside a restart reason), counting up
+            # by one per accepted sample otherwise. The seam packs this into the camera
+            # block's jitter lanes; see ``sampling_index``.
+            "sampling_index": int(self._sampling_index),
             "history_valid": bool(self._history_valid),
             "extent": [int(self._width), int(self._height)],
             "resets": dict(self._resets),
@@ -994,6 +1092,7 @@ class AdvRenderPipeline:
         self._last_reset = reason
         self._last_cache_reset = reason
         self._history_frames = 0
+        self._sampling_index = 0
         self._history_valid = False
         if self._pool is not None:
             self._pool.invalidate_history(reason)

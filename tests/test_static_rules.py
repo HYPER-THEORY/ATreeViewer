@@ -3153,5 +3153,70 @@ class ReadmeArpTableTest(unittest.TestCase):
                 "README.md's `arp` row stopped publishing the `%s` form the verb answers" % spelling)
 
 
+class SuiteIsolationTest(unittest.TestCase):
+    """One suite may not hand the next suite a different process.
+
+    The delivered self test collects every suite into one interpreter, so a suite that edits
+    ``os.environ`` -- or the working directory -- rewrites assertions in files it has never seen.
+    That is not hypothetical: ``tools/window_frame_time.py`` advertised the gitignored
+    ``<worktree>/assets/yoshino_cherry_01`` as ``ATREEVIEWER_ASSETS`` while
+    ``tests/test_advrender_viewport_pump.py`` was loading it, and two asset cases in
+    ``tests/test_core_format.py`` failed inside the run (``False is not true``, ``0 != 4``) while
+    the same 186 cases passed alone.  ``tests/harness.py:run_suite`` now snapshots the environment
+    and the directory around every suite and restores them, so the tool's own fix is belt and the
+    harness is braces.  A guard nobody feeds is not evidence (10.23), so this leaks on purpose and
+    reads the repair back.
+    """
+
+    PROBE = "ATREEVIEWER_SUITE_ISOLATION_PROBE"
+
+    def _leaking_suite(self):
+        probe = self.PROBE
+
+        class Leaks(unittest.TestCase):
+            def test_it_edits_the_shared_process(self):
+                os.environ[probe] = "added"
+                os.environ["QT_QPA_PLATFORM"] = "not-what-this-run-started-with"
+                os.chdir(HERE)
+
+        return unittest.defaultTestLoader.loadTestsFromTestCase(Leaks)
+
+    def test_a_suite_that_edits_the_process_leaves_nothing_behind(self):
+        self.assertNotIn(self.PROBE, os.environ, "the probe name must be free to poison with")
+        started = dict(os.environ)
+        started_cwd = os.getcwd()
+        outcome = harness.run_suite("suite-isolation-probe", self._leaking_suite())
+        self.assertTrue(outcome.ok, "the probe itself has to pass for its leak to be the subject: %s"
+                        % outcome.notes)
+        self.assertNotIn(self.PROBE, os.environ, "the probe variable survived the suite")
+        self.assertEqual(os.environ.get("QT_QPA_PLATFORM"), started.get("QT_QPA_PLATFORM"),
+                         "a suite overwrote a Qt platform this process did not choose")
+        self.assertEqual(os.getcwd(), started_cwd, "a suite moved the working directory for the rest")
+        self.assertIn(self.PROBE, outcome.leaks, "the repair is silent, so the leak goes unfixed")
+        self.assertIn("<cwd>", outcome.leaks, outcome.leaks)
+
+    def test_a_suite_that_edits_nothing_reports_no_leak(self):
+        """The guard must not invent a sentence for an honest suite, or the line means nothing."""
+        class Honest(unittest.TestCase):
+            def test_it_only_reads(self):
+                self.assertTrue(True)
+
+        clean = harness.run_suite("suite-isolation-clean", unittest.defaultTestLoader.loadTestsFromTestCase(Honest))
+        self.assertTrue(clean.ok, clean.notes)
+        self.assertEqual([], clean.leaks, clean.leaks)
+
+    def test_the_helpers_round_trip_a_single_name(self):
+        state = harness.process_state()
+        try:
+            os.environ[self.PROBE] = "one"
+            leaked = harness.restore_process_state(state)
+            self.assertEqual([self.PROBE], leaked, leaked)
+            self.assertNotIn(self.PROBE, os.environ)
+            os.environ[self.PROBE] = "two"
+            self.assertEqual([self.PROBE], harness.restore_process_state(state), "a re-add is a leak too")
+        finally:
+            harness.restore_process_state(state)
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main(verbosity=2)
