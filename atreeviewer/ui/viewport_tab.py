@@ -1321,6 +1321,20 @@ class ViewportTab(QWidget):
         bitmap route and leave a black widget for the rest of the session.  A route a
         canvas refused earlier (:data:`_canvas_wgpu_dead`,
         :data:`_canvas_bitmap_dead`) is skipped rather than retried every frame.
+
+        On Windows the third route is the only reachable one, and it is worth recording
+        why so the first two are not re-probed from scratch: :meth:`ensure_render_canvas`
+        builds the widget with ``present_method="bitmap"``, so a ``BitmapContext`` exists
+        before this method ever runs, and ``get_wgpu_context`` then refuses with
+        ``Cannot get context for 'WgpuContext': a context of type 'BitmapContext' is
+        already set``.  Publishing a device on the frame source does not change the
+        outcome -- measured 2026-12-29 by adding a read-only ``device`` accessor to
+        ``ViewerRenderer``: ``_canvas_device`` answered with the device, the wgpu branch
+        ran, the context request raised, ``_canvas_wgpu_dead`` latched, and the route
+        stayed ``bitmap``.  The accessor was reverted for not earning its place.  So the
+        synchronous ``read_pixels`` on the bitmap route is the price of the platform
+        ruling in :meth:`ensure_render_canvas`, not of a missing seam, and any attempt to
+        buy it back has to start by changing that ruling.
         """
         if self._canvas is None or self._canvas_present:
             return self._canvas_present
