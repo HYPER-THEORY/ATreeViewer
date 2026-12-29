@@ -10,9 +10,13 @@ measurements behind ``cache/handoff/dev1.md`` are all attributions. What this fi
 * the visibility pass submits every row it was handed, exactly once, with all its slots --
   the pass' cost is linear in the index slots it submits, so a dropped row would read as a
   speed-up and a batched row would read as a cost;
-* one ``set_bind_group`` and one draw per row, which is the host-side floor the per-draw
-  measurement (about 0.7 microseconds of GPU time for each of the reference asset's 292 rows)
-  was taken against.
+* one ``set_bind_group`` and one draw per GROUP, because rows that share an index range, a
+  payload and a cull answer are one call carrying one instance per placement. The per-draw
+  bracket (about 0.7 microseconds of GPU time for each of the reference asset's 292 rows) priced
+  those calls near 0.15 ms; measured across the change, 292 calls becoming 6 moved the lane from
+  0.9359 ms to 0.9185 ms -- p10 over 245 timed frames per side, tier D leaves at 1280x720, a card
+  sampled at 2520 MHz. The host cost is real and the GPU span does not wait for it, so this file
+  pins the commands and only ``tools/gpu_frame_time.py`` may say the milliseconds.
 
 The CPU-level cases run against the recorder ``tests/test_advrender_visibility.py`` already
 uses, so no device is needed and no GPU frame is timed here.
@@ -307,10 +311,13 @@ class ArpVisibilitySubmissionTest(unittest.TestCase):
 
         These four rows are four groups, because four different ``index_base`` values are four
         different index ranges and one call carries one range. That is the reference asset in
-        miniature: 292 rows of it are 6 groups, and the 286 calls that disappeared were worth
-        about 0.15 ms of a pass whose own measurement says it costs about 0.7 microseconds per
-        call. A loop that bound per node, or rebound the merged streams per row, would put
-        those commands back.
+        miniature: 292 rows of it are 6 groups. The per-draw bracket said each of the 286 calls
+        that disappeared cost about 0.7 microseconds, which is a tenth to a fifth of a
+        millisecond of a one-millisecond pass; the lane moved by 0.017 ms instead (0.9359 to
+        0.9185 at p10), because that host cost hides behind a queue this deep rather than landing
+        in the GPU span. What this case guards is therefore the COMMANDS, not their price: a loop
+        that bound per node, or rebound the merged streams per row, would put them back and the
+        counters would say so.
         """
         rows = self._rows()
         stage = raster_module.ArpVisibilityStage(_recording_device())

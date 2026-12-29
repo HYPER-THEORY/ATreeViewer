@@ -595,7 +595,12 @@ class ArpVisibilityStage(_RasterStage):
     A frame that drew grouped adds two more: ``draw_calls`` is the number of ``draw_indexed``
     calls the pass submitted and ``draws`` stays the number of TABLE ROWS inside them, so the
     two can never be mistaken for each other and ``instances`` is what they meet at. The pass
-    costs milliseconds per index slot and per call, and only the second number fell.
+    costs milliseconds per index slot and per call. Only the second number moved here, and far
+    less than its price on the host suggests: 292 calls becoming 6 took the lane from 0.9359 ms
+    to 0.9185 ms (p10 over 245 timed frames per side, tier D leaves at 1280x720, a card sampled
+    at 2520 MHz), because a queue this deep absorbs the per-draw bracket instead of waiting for
+    it. The slots are what the millisecond is, and a grouped frame hands over exactly as many as
+    a per-row one -- which is why the voxel arm, at 84 million of them, is still over budget.
     """
 
     LABEL = "arp-visibility"
