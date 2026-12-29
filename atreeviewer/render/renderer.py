@@ -3688,7 +3688,13 @@ class ViewerRenderer:
         # reads it -- and as the phase for a pipeline that predates the clock door, which
         # keeps every seam stand-in's answer what it was.
         previous = self._arp_prev_view_proj(self._camera)
-        phase = self._arp_sampling_phase(state, width, height)
+        # Asked through the stand-in pattern, not by name: the seam doubles the tests
+        # build seed exactly the methods they know, and a phase reader they predate must
+        # fall back to the counter -- the same answer _arp_sampling_phase itself gives a
+        # pipeline without the door -- rather than be the one attribute that explodes.
+        phase_reader = getattr(self, "_arp_sampling_phase", None)
+        phase = (phase_reader(state, width, height) if callable(phase_reader)
+                 else int(self._frames))
         jitter, sample_frame = ids.temporal_sampling(state, phase)
         camera_block, radius, aabb = self._arp_camera_block(
             width, height, sample_frame, jitter, previous)
