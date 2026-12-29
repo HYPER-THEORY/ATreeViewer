@@ -222,6 +222,8 @@ class _StandInLoader(types.ModuleType):
 
 
 _STAND_IN_LOADER = None
+#: The module the stand-in displaced, captured before the clobber so it can be handed back.
+_LOADER_UNDERNEATH = None
 
 
 def _install_loader_stand_in():
@@ -232,15 +234,59 @@ def _install_loader_stand_in():
     ``raster._loader`` reaches for the name with ``from . import loader``, and an entry that
     only exists in ``sys.modules`` leaves the attribute unset, which turns the import into
     an ImportError rather than a reuse.
+
+    The publication is process wide, so it has to be temporary: see ``_restore_loader_stand_in``.
     """
-    global _STAND_IN_LOADER
+    global _STAND_IN_LOADER, _LOADER_UNDERNEATH
     if _STAND_IN_LOADER is not None:
         return _STAND_IN_LOADER
     package = __import__("atreeviewer.render.advrender", fromlist=["params"])
+    # Read the real module first. Once ``sys.modules`` names the stand-in, an import of that
+    # name returns the stand-in and the true module is unrecoverable in this process.
+    _LOADER_UNDERNEATH = sys.modules.get("atreeviewer.render.advrender.loader")
+    if _LOADER_UNDERNEATH is None:
+        import importlib  # noqa: WPS433 - lazy for the same reason as the clobber
+
+        _LOADER_UNDERNEATH = importlib.import_module(
+            "atreeviewer.render.advrender.loader")
+    elif isinstance(_LOADER_UNDERNEATH, _StandInLoader):
+        # A previous run was interrupted before its teardown, so the true module is not
+        # reachable under that name any more. Nothing to hand back; the pop is the best offer.
+        _LOADER_UNDERNEATH = None
     _STAND_IN_LOADER = _StandInLoader()
     sys.modules[_StandInLoader.__name__] = _STAND_IN_LOADER
     setattr(package, "loader", _STAND_IN_LOADER)
     return _STAND_IN_LOADER
+
+
+def _restore_loader_stand_in():
+    # type: () -> None
+    """Hand ``render.advrender.loader`` back to its real module.
+
+    This module substitutes a stand-in shadow library so its pipelines link without dev4's
+    file. That substitution is global and the tests that read ``arp_lib_shadow.wgsl`` as text
+    -- ``tests/test_advrender_shadow.py`` pins the bias clamp in it, and its picture cases
+    need the real depth compare to make a shadow switch move a texel -- cannot tell a stand-in
+    from the file they asked for. Before the hand-back, a run that loaded this module before
+    that one reported two errors and six failures that no code change caused; module order was
+    the only variable.
+    """
+    global _STAND_IN_LOADER, _LOADER_UNDERNEATH
+    if _STAND_IN_LOADER is None:
+        return
+    package = sys.modules.get("atreeviewer.render.advrender")
+    name = _StandInLoader.__name__
+    if _LOADER_UNDERNEATH is not None:
+        sys.modules[name] = _LOADER_UNDERNEATH
+        if package is not None:
+            setattr(package, "loader", _LOADER_UNDERNEATH)
+    else:
+        sys.modules.pop(name, None)
+        if package is not None and getattr(package, "loader", None) is _STAND_IN_LOADER:
+            del package.loader
+    _STAND_IN_LOADER.clear_cache()
+    _STAND_IN_LOADER = None
+    _LOADER_UNDERNEATH = None
 
 
 # ---------------------------------------------------------------------------
@@ -663,7 +709,7 @@ def tearDownModule():
     if materials is not None:
         materials.dispose()
     if _STAND_IN_LOADER is not None:
-        _STAND_IN_LOADER.clear_cache()
+        _restore_loader_stand_in()
     _STATE.clear()
 
 
@@ -1009,10 +1055,11 @@ class ArpRasterSourceTest(unittest.TestCase):
         self.assertEqual(blocks, text.count("multisample="),
                          "a descriptor in raster.py carries a multisample block that does "
                          "not pin count 1")
-        self.assertEqual(blocks, 4,
+        self.assertEqual(blocks, 5,
                          "three stages, and the visibility stage builds each descriptor "
                          "twice: the non indexed one every device gets and the indexed one "
-                         "a primitive-index device asks for")
+                         "a primitive-index device asks for, plus the one indirect cell "
+                         "draw the sub texel cull feeds")
 
     def test_stand_in_loader_refuses_a_duplicate_include(self):
         # type: () -> None
@@ -1024,6 +1071,31 @@ class ArpRasterSourceTest(unittest.TestCase):
         source = loader.read_arp_source("arp_mesh", ())
         self.assertTrue(source.index("struct ArpCamera") < source.index("fn arp_clip"),
                         "arp_abi is not the prefix of the assembled source")
+
+    def test_the_loader_stand_in_is_handed_back(self):
+        # type: () -> None
+        """A substitute that outlives this module reads as the file it replaced.
+
+        ``tests/test_advrender_shadow.py`` greps ``arp_lib_shadow.wgsl`` for the bias clamp, and
+        its picture cases need the real depth compare before a shadow switch can move a texel.
+        Both read whatever is published under ``render.advrender.loader``, so a stand-in left in
+        place makes that module report two errors and six failures with no code behind them.
+        """
+        package = sys.modules["atreeviewer.render.advrender"]
+        _install_loader_stand_in()
+        self.assertIsInstance(getattr(package, "loader", None), _StandInLoader)
+        _restore_loader_stand_in()
+        handed_back = sys.modules["atreeviewer.render.advrender.loader"]
+        self.assertNotIsInstance(handed_back, _StandInLoader)
+        self.assertIs(package.loader, handed_back)
+        self.assertTrue(hasattr(handed_back, "module_for"))
+        lib = handed_back.read_arp_source("arp_lib_shadow").replace("\r\n", "\n")
+        cap = re.search(
+            r"const\s+ARP_SHADOW_BIAS_MAX\s*:\s*f32\s*=\s*([-0-9.eE+]+)\s*;", lib)
+        self.assertIsNotNone(
+            cap, "the handed-back loader cannot read the real shadow library")
+        self.assertGreater(float(cap.group(1)), 0.0)
+        _install_loader_stand_in()  # the rest of the module still wants the substitute
 
     def test_scratch_stride_satisfies_the_uniform_alignment(self):
         # type: () -> None
@@ -1176,7 +1248,8 @@ class _CpuRenderPass(object):
     calls that are not a pipeline bind: which draw method a row turned into, and what
     buffers went under the vertex and index slots. ``draw`` and ``draw_indexed`` take the
     same ``index_count`` as their first argument and mean completely different things by it,
-    so the cull cases alone can ignore it.
+    so the cull cases alone can ignore it, and ``draw_indirect`` takes neither -- its count is
+    a lane of a buffer these stubs never hold.
     """
 
     def __init__(self, bound, binds=None, ops=None):
@@ -1221,9 +1294,57 @@ class _CpuRenderPass(object):
         # type: (*object, **object) -> None
         self.ops.append(("draw_indexed", args))
 
+    def draw_indirect(self, *args, **kwargs):
+        # type: (*object, **object) -> None
+        """One call whose instance count the cull wrote on the GPU, so the count is not here.
+
+        ``bound`` still gets the pipeline: the cell form draws several table rows with it, and
+        a list that skipped the call could not say what those rows drew with. The arguments are
+        ``(buffer, offset)`` -- the argument block itself, not a count -- which is the whole
+        difference from the two draws above, and why the cell cases read the buffer rather than
+        the call.
+        """
+        self.bound.append(self.current)
+        self.ops.append(("draw_indirect", args))
+
     def end(self):
         # type: () -> None
         pass
+
+
+class _CpuComputePass(object):
+    """The cull dispatch: the pipeline it was told, and the grid it was asked for.
+
+    The three render-pass ledgers are row aligned and mean nothing to a compute pass, so this
+    one keeps its own two facts and shares the encoder's ``ops`` list. ``set_bind_group`` is
+    where the cell cases look: which buffers a dispatch was handed is the question the row
+    table and the instance list raise, and a bind group stub cannot answer it -- hence the
+    entries recorded against the pipeline.
+    """
+
+    def __init__(self, label, ops, binds):
+        # type: (object, list, list) -> None
+        self.label = label
+        self.ops = ops
+        self.binds = binds
+        self.pipeline = None
+
+    def set_pipeline(self, pipeline):
+        # type: (object) -> None
+        self.pipeline = pipeline
+        self.ops.append(("set_compute_pipeline", (pipeline,)))
+
+    def set_bind_group(self, *args, **kwargs):
+        # type: (*object, **object) -> None
+        self.binds.append(args)
+
+    def dispatch_workgroups(self, *args, **kwargs):
+        # type: (*object, **object) -> None
+        self.ops.append(("dispatch_workgroups", args))
+
+    def end(self):
+        # type: () -> None
+        self.ops.append(("end_compute_pass", (self.label,)))
 
 
 class _CpuEncoder(object):
@@ -1237,6 +1358,17 @@ class _CpuEncoder(object):
         # type: (**object) -> _CpuRenderPass
         return _CpuRenderPass(self.bound, self.binds, self.ops)
 
+    def begin_compute_pass(self, **kwargs):
+        # type: (**object) -> _CpuComputePass
+        self.compute = getattr(self, "compute", None) or []
+        passed = _CpuComputePass(kwargs.get("label"), self.ops, [])
+        self.compute.append(passed)
+        return passed
+
+    def clear_buffer(self, *args, **kwargs):
+        # type: (*object, **object) -> None
+        self.ops.append(("clear_buffer", args))
+
 
 class _CullDevice(object):
     """A device that creates nothing and keeps every pipeline descriptor it was handed.
@@ -1248,14 +1380,18 @@ class _CullDevice(object):
     machine where wgpu cannot create anything.
 
     The stage never learns the difference: it validates nothing it does not hand to
-    ``create_render_pipeline``, which is the call this object is here to read.
+    ``create_render_pipeline`` or ``create_compute_pipeline``, which are the calls this object
+    is here to read.
     """
 
     def __init__(self):
         # type: () -> None
         self.pipelines = []
+        self.compute_pipelines = []
+        self.bind_groups = []
         self.bound = []
         self.binds = []
+        self.writes = []
         self.queue = self
 
     def create_shader_module(self, **kwargs):
@@ -1268,7 +1404,12 @@ class _CullDevice(object):
 
     def write_buffer(self, *args, **kwargs):
         # type: (*object, **object) -> None
-        pass
+        """Recorded, because "how many times did the host write that block" is a question.
+
+        The cell form's per frame race argument is a claim about write COUNT, not about bytes, so
+        the stub has to be able to say how often a buffer was handed a payload.
+        """
+        self.writes.append((args[0], args[1], bytes(args[2])))
 
     def create_bind_group_layout(self, **kwargs):
         # type: (**object) -> _CpuStub
@@ -1280,13 +1421,52 @@ class _CullDevice(object):
 
     def create_bind_group(self, **kwargs):
         # type: (**object) -> _CpuStub
-        return _CpuStub("bind_group")
+        """The entries ledger, because an offset is a data-flow fact a stub can hold.
+
+        This recorder used to hand back an anonymous stub and keep nothing, which is how the
+        first cut of the cell form could bind its instance list at byte 0 of a buffer whose
+        byte 0 is the ``draw_indirect`` argument block -- ``arp_cells[0]`` aliasing the args,
+        every counter saying the boxes were submitted, 1,297 texels of the reference frame
+        gone -- and no test here could see it. A bind group is the one place the whole
+        buffer-or-slice answer is written down, so it is recorded whole: the entries list is
+        on the stub as ``descriptor``, and the cell cases pin the list offset against it.
+        """
+        group = _CpuStub("bind_group")
+        group.descriptor = kwargs
+        self.bind_groups.append(group)
+        return group
 
     def create_render_pipeline(self, **kwargs):
         # type: (**object) -> _CpuStub
         pipeline = _CpuStub("render_pipeline")
         pipeline.descriptor = kwargs
         self.pipelines.append(pipeline)
+        return pipeline
+
+    def create_compute_pipeline(self, **kwargs):
+        # type: (**object) -> _CpuStub
+        """The cull dispatch's descriptor, in a ledger of its own.
+
+        ``pipelines`` is the render list the shipped and indexed cases count, and a compute
+        pipeline is not in it: ``stats()["pipelines"]`` is ``len(self._pipelines)``, which is
+        the shipped table, and the cell form lives in ``_cell_pipelines``. Mixing the two in one
+        list would make every "the shipped three, and nothing else" pin lie about the shape it
+        is protecting.
+
+        The shape is checked rather than recorded blind. wgpu-py takes the entry point as a
+        ``compute`` mapping -- ``create_compute_pipeline(module=..., entry_point=...)`` is a
+        ``TypeError`` on a real device, and a recorder that accepted either spelling would let a
+        call that cannot compile through here while the card refuses it.
+        """
+        if "module" in kwargs or "entry_point" in kwargs:
+            raise TypeError("GPUDevice.create_compute_pipeline() got an unexpected keyword "
+                            "argument 'module'")
+        stage = kwargs.get("compute")
+        if not isinstance(stage, dict) or "module" not in stage:
+            raise TypeError("create_compute_pipeline needs a compute stage mapping")
+        pipeline = _CpuStub("compute_pipeline")
+        pipeline.descriptor = kwargs
+        self.compute_pipelines.append(pipeline)
         return pipeline
 
     def create_command_encoder(self, **kwargs):
@@ -1589,14 +1769,20 @@ class ArpVisibilityIndexedTest(unittest.TestCase):
         _install_loader_stand_in().clear_cache()
 
     @staticmethod
-    def _stage(device, records):
-        # type: (object, tuple) -> tuple
-        """(pipelines bound, ops, stats, notes) for ``records`` on ``device``."""
+    def _stage(device, records, cells=False):
+        # type: (object, tuple, bool) -> tuple
+        """(pipelines bound, ops, stats, notes) for ``records`` on ``device``.
+
+        ``cells`` is ``vis.cells``: these cases are about the two rasters that reach a box
+        through a whole row, and the cell form takes exactly those rows away from them. The
+        form's own cases are in ``ArpVisibilityCellTest``, and they run the same scaffold with
+        the switch on.
+        """
         draws = _CullDrawSet(())
         draws.records = tuple(records)
         draws.vertex_buffer = _CpuBuffer(1 << 16, 0)
         draws.index_buffer = _CpuBuffer(1 << 16, 0)
-        state = _state()
+        state = _state(**{"vis.cells": cells})
         ctx = _Context(
             camera=_camera_block(), params=_params_block(state), shadow=_shadow_block(),
             state=state, draws=draws,
@@ -1844,6 +2030,625 @@ class ArpVisibilityIndexedTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# The sub texel cell cull: the rows it takes over, and what it encodes for them
+# ---------------------------------------------------------------------------
+
+class ArpVisibilityCellTest(unittest.TestCase):
+    """``vis.cells``: the box cull, the one indirect draw, and what the other two give up.
+
+    The span is linear in the index slots SUBMITTED and barely moves with resolution, so the only
+    lever on that millisecond is submitting fewer primitives. The primitives worth not submitting
+    are the boxes that cannot reach a sample: project a box's eight corners, take their screen
+    bounds, and ask whether an integer sample centre of the single sample ``rgba32uint`` target
+    lies inside. Measured on the live asset, 1280x720, tier D leaves, the shipped camera fit
+    pose, certified 9 sample runs on the build that carries this file: with the switch off the
+    voxel arm's visibility pass costs 2.111 ms and the whole frame 3.213 ms; with it on, 1.102 ms
+    of cull plus 0.369 ms of raster and 2.597 ms of frame -- OVER the owner's 2.5 ms ARP-on bar.
+    The pinned acceptance grid (``tools/gpu_frame_time.py --acceptance --arp on``, 15 frames per
+    cell) reads the same cell at 2.429 ms, so the switch-on voxel cell straddles the bar within
+    run variance instead of clearing it. The cull keeps 793,806 of the 2,336,559 boxes offered
+    across 292 rows -- the GPU's own instance count, read back from the draw arguments by
+    ``tools/cell_survivors.py``. The 91.6% survivor share an earlier cut of this docstring quoted
+    was never reproduced and did not divide by the slot counts it was quoted beside, so it is
+    gone; the 2.0654 ms switch-on frame an intermediate read quoted is not reproducible on this
+    build either, and ``cell_boxes`` is what the stage reports.
+
+    What this class does NOT hold is the byte claim. The reference frame with the cull on differs
+    from itself at the same camera by 7 to 23 texels, and from the cull off by 16 to 29, while the
+    cull off differs from itself by none -- see the ``vis.cells`` description in ``params.py``.
+    ``test_frame_is_byte_identical_when_rendered_twice`` below is a three box analytic scene, which
+    has no coplanar pair dense enough to show the ordering effect, so passing it is not evidence
+    that the form is result preserving on a bake.
+
+    These cases hold the shape of the lever on a machine that compiles nothing: which rows are
+    eligible, that an eligible row leaves the other two rasters instead of being drawn twice,
+    that the dispatch is ordered ahead of the draw that reads its list, that the only per frame
+    write is the one the GPU does, and that a device refusing any part of it goes back to the
+    frame that used to render. Whether a dropped box really wrote nothing is a bytes question, and
+    it is the two device cases at the end of ``ArpVisibilityGpuTest``.
+    """
+
+    #: Three rows: a three box run, a single box, and one mesh range the cull must not touch.
+    #: ``first_index`` is 0 on both box rows because that is what a payload copied whole reports.
+    _ROWS = (
+        _Record(index_count=108, voxel=True, index_base=0, vertex_base=0, first_index=0),
+        _Record(index_count=36, voxel=True, two_sided=True, index_base=108,
+                vertex_base=24, first_index=0),
+        _Record(index_count=108, voxel=False, index_base=36, vertex_base=32),
+    )
+
+    def setUp(self):
+        # type: () -> None
+        _install_loader_stand_in().clear_cache()
+
+    def tearDown(self):
+        # type: () -> None
+        _install_loader_stand_in().clear_cache()
+
+    def _stage(self, device, records, cells=True, times=1):
+        # type: (object, tuple, bool, int) -> tuple
+        """(ops, stats, notes, stage) for ``records`` drawn on ``device``, ``times`` frames.
+
+        The stage is handed back alive and disposed by ``addCleanup``, because half of these
+        cases are about the buffers it is holding: their sizes, their usage masks and what was
+        written into them, which is the part of an indirect draw a host can still vouch for.
+
+        ``times`` is why the per frame write question can be asked at all. Two frames of one
+        unchanged draw set must not re-name the argument block from the host -- a CPU write to
+        the lane a still in flight frame is incrementing is a race the queue cannot see -- so the
+        second frame has to leave the buffers alone.
+        """
+        draws = _CullDrawSet(())
+        draws.records = tuple(records)
+        draws.vertex_buffer = _CpuBuffer(1 << 16, 0)
+        draws.index_buffer = _CpuBuffer(1 << 16, 0)
+        state = _state(**{"vis.cells": cells})
+        ctx = _Context(
+            camera=_camera_block(), params=_params_block(state), shadow=_shadow_block(),
+            state=state, draws=draws,
+            scene_aabb=((-HALF, -HALF, 0.0), (HALF, HALF, 0.0)),
+            scene_radius=1.4142135, frame_group=_CpuStub("frame_group"),
+            targets=_CullTargets())
+        stage = raster_module.ArpVisibilityStage(device)
+        self.addCleanup(stage.dispose)
+        stage.ensure(ctx)
+        encoder = device.create_command_encoder(label="arp-cpu")
+        for _ in range(times):
+            stage.encode(encoder, ctx, ctx.targets)
+        return list(encoder.ops), stage.stats(), stage.notes(), stage
+
+    # ------------------------------------------------------------------ eligibility
+    def test_only_a_run_of_whole_boxes_is_offered(self):
+        # type: () -> None
+        """The three structural answers, each one a shape the cull would walk wrong.
+
+        A mesh payload's corner records are shared between its triangles however its builder
+        chose, so ``cell * 8`` names nothing for a mesh row and the cull would be deciding
+        visibility from geometry it cannot see. A range that does not divide by 36 has a tail
+        whose remaining slots belong to the next box's records, and a range that does not START
+        on a box would read a neighbour's corners through
+        ``vertex_base + (first_box + cell) * 8`` and be culled on a lie about where it is.
+        """
+        cell_range = raster_module.ArpVisibilityStage._cell_range
+        self.assertEqual(cell_range(_Record(index_count=108, voxel=True)), (3, 0))
+        self.assertEqual(cell_range(_Record(index_count=36, voxel=True, two_sided=True,
+                                           first_index=36)), (1, 1))
+        self.assertEqual(cell_range(_Record(index_count=36, voxel=False)), (0, 0),
+                         "a mesh row was offered to a cull that reads boxes")
+        self.assertEqual(cell_range(_Record(index_count=54, voxel=True)), (0, 0),
+                         "a range of 1.5 boxes was offered")
+        self.assertEqual(cell_range(_Record(index_count=36, voxel=True, first_index=12)),
+                         (0, 0), "a range starting mid box was offered")
+        self.assertEqual(cell_range(_Record(index_count=0, voxel=True)), (0, 0))
+
+    def test_the_numbers_the_two_new_files_index_with_are_one_number(self):
+        # type: () -> None
+        """``raster.py``, both new WGSL files and the box builder agree, or the ids are wrong.
+
+        The raster half computes a primitive id as ``prim_base + cell * ARP_TRIS_PER_BOX +
+        slot / 3u`` and reads a corner record at ``vertex_base + (first_cell + cell) *
+        ARP_CORNERS_PER_BOX``; the dispatch half walks the same box by the same numbers. If any of
+        them drifts from ``voxel.voxel_boxes`` -- the builder this lane may not change -- the
+        shading pass rebuilds a triangle the rasteriser never covered.
+        """
+        from atreeviewer.render import voxel as voxel_module
+        cells = _source("arp_vis_cells.wgsl")
+        cull = _source("arp_vis_cull.wgsl")
+        # The three constants both files declare, and the value each has to carry.
+        for name, value in (("ARP_INDICES_PER_BOX", raster_module.CELL_INDICES),
+                            ("ARP_PARAM_VEC4S", 8),
+                            ("ARP_VERTEX_VEC4S", 8)):
+            for text, where in ((cells, "arp_vis_cells.wgsl"), (cull, "arp_vis_cull.wgsl")):
+                found = re.search(r"const\s+%s\s*:\s*u32\s*=\s*(\d+)u;" % name, text)
+                self.assertIsNotNone(found, "%s declares no %s" % (where, name))
+                self.assertEqual(int(found.group(1)), value,
+                                 "%s in %s is %s, raster.py says %d"
+                                 % (name, where, found.group(1), value))
+        # The two that belong to one side of the pair only: the face arithmetic is the raster's,
+        # the block width is the dispatch's.
+        self.assertEqual(
+            int(re.search(r"const\s+ARP_TRIS_PER_BOX\s*:\s*u32\s*=\s*(\d+)u;",
+                          cells).group(1)), raster_module.CELL_TRIANGLES)
+        self.assertEqual(
+            int(re.search(r"const\s+ARP_CULL_BLOCK\s*:\s*u32\s*=\s*(\d+)u;",
+                          cull).group(1)), raster_module.CULL_BLOCK)
+        self.assertEqual(
+            int(re.search(r"const\s+ARP_CORNERS_PER_BOX\s*:\s*u32\s*=\s*(\d+)u;",
+                          cull).group(1)), raster_module.CELL_CORNERS)
+        self.assertEqual(raster_module.CELL_INDICES, voxel_module.INDICES_PER_VOXEL)
+        self.assertEqual(raster_module.CELL_TRIANGLES * 3, voxel_module.INDICES_PER_VOXEL)
+        self.assertEqual(raster_module.CELL_CORNERS, voxel_module.VERTS_PER_VOXEL)
+        # The struct lanes, because the host side packing is positional.
+        cull_code = _code("arp_vis_cull.wgsl")
+        self.assertEqual(_struct_fields(cull_code, "ArpCellRow"),
+                         [("row", "u32"), ("cells", "u32"), ("first_cell", "u32"),
+                          ("blocks", "u32")])
+        self.assertEqual(raster_module.CELL_ROW_BYTES, 4 * 4)
+        self.assertEqual(raster_module.CELL_RECORD_BYTES, 2 * 4)
+        self.assertEqual(raster_module.CELL_ARGS_BYTES, 4 * 4)
+        # The draw arguments are plain u32 and the count lane is the bases dispatch's output
+        # rather than an atomic the scheduler races on: the packed list is a function of the
+        # table order alone, which is what makes the form reproducible.
+        self.assertIn("args: array<u32, 4>", cull_code)
+        self.assertNotIn("atomic", cull_code,
+                         "the cull module still holds an atomic, so its output order is not "
+                         "a function of the table")
+        # The draw arguments and the survivor list are TWO buffers, bound whole: a storage
+        # binding with an offset has to respect min_storage_buffer_offset_alignment (measured,
+        # 32 bytes on the reference card) and the list would start 16 bytes into a shared one.
+        self.assertNotIn("cells: array<vec2<u32>>", cull_code)
+        self.assertIn("arp_list: array<vec2<u32>>", cull_code)
+        self.assertIn("arp_args: array<u32, 4>", cull_code)
+        # The three dispatches are all present and in one module: the corner test, the
+        # exclusive prefix that turns its per block counts into bases, and the gather.
+        for entry in ("cs_cell_cull", "cs_cell_bases", "cs_cell_compact"):
+            self.assertIn("fn %s(" % entry, cull_code,
+                          "%s is missing, so the compaction cannot be table ordered" % entry)
+        # The instance list the raster reads is the same vec2 the dispatch wrote, at the same
+        # binding width, and the draw template is one box of 36 vertex slots.
+        self.assertIn("arp_cells: array<vec2<u32>>", _code("arp_vis_cells.wgsl"))
+
+    def test_the_two_new_files_use_builtins_the_compiler_has(self):
+        # type: () -> None
+        """Every ``@builtin`` in the cell pair is a name naga resolves.
+
+        This is the hole the first cut of the cull fell into and no test caught: WGSL has
+        ``workgroup_id`` and ``local_invocation_id``, and ``workgroup_index`` and ``local_index``
+        are both draft names that were struck from the spec. naga rejects them at
+        ``create_shader_module``, ``_ensure_cells`` latches the refusal off, and the feature
+        reports itself as a saving while it never ran -- which every host side ledger in this
+        class would happily have kept asserting against a form that was not being drawn.
+        """
+        known = {"position", "vertex_index", "instance_index", "builtin_vertex_index",
+                 "builtin_instance_index", "front_or_back", "sample_index", "sample_id",
+                 "frag_depth", "point_size", "primitive_index", "workgroup_id",
+                 "local_invocation_id", "local_invocation_index", "global_invocation_id",
+                 "num_workgroups"}
+        for name in ("arp_vis_cull.wgsl", "arp_vis_cells.wgsl"):
+            used = set(re.findall(r"@builtin\((\w+)\)", _code(name)))
+            self.assertTrue(used, "%s declares no builtin at all" % name)
+            self.assertEqual(used - known, set(),
+                             "%s asks the compiler for a builtin it does not have" % name)
+
+    def test_the_shared_lines_are_still_verbatim_copies(self):
+        # type: () -> None
+        """The cell raster reads the merged streams through the shipped raster's own bindings.
+
+        SPEC 14 makes a file that declares bindings an entry file and the loader refuses to
+        include one, so ``arp_vis_cells.wgsl`` copies ``arp_mesh.wgsl``'s group 0 and group 3
+        declarations, the two stride constants and ``arp_row_transform``. This is the same pin the
+        indexed file is held to, and for the same reason: a drifted transform is a tree drawn in
+        two places.
+        """
+        shipped = _source("arp_mesh.wgsl")
+        cells = _source("arp_vis_cells.wgsl")
+        for line in ("@group(0) @binding(0) var<uniform> arp_camera: ArpCamera;",
+                     "@group(0) @binding(4) var<storage, read> arp_draws: array<ArpDraw>;",
+                     "@group(3) @binding(0) var<storage, read> arp_draw_params: "
+                     "array<vec4<f32>>;",
+                     "@group(3) @binding(1) var<storage, read> arp_indices: array<u32>;",
+                     "@group(3) @binding(2) var<storage, read> arp_vertices: array<vec4<f32>>;",
+                     "const ARP_PARAM_VEC4S: u32 = 8u;",
+                     "const ARP_VERTEX_VEC4S: u32 = 8u;"):
+            self.assertIn(line, shipped, "%s is not in arp_mesh.wgsl any more" % line)
+            self.assertIn(line, cells, "%s is not copied into arp_vis_cells.wgsl" % line)
+        pattern = re.compile(r"fn arp_row_transform\(params_row: u32\)[\s\S]*?\n\}")
+        head = pattern.search(shipped)
+        tail = pattern.search(cells)
+        self.assertIsNotNone(head)
+        self.assertIsNotNone(tail, "arp_vis_cells.wgsl has no arp_row_transform to pin")
+        self.assertEqual(head.group(0), tail.group(0),
+                         "the cell raster's arp_row_transform has drifted from arp_mesh's")
+        # The dispatch half projects with its own copy of the same matrix assembly, and the two
+        # must still name the same stride.
+        cull = _source("arp_vis_cull.wgsl")
+        self.assertIn("const ARP_PARAM_VEC4S: u32 = 8u;", cull)
+        self.assertIn("arp_cull_params[base + 3u]", cull)
+
+    def test_the_cull_keeps_every_box_it_cannot_reason_about(self):
+        # type: () -> None
+        """The predicate may only drop what provably writes nothing, so doubt means drawing.
+
+        Four doubts, all resolved towards the raster: a corner on the far side of the eye plane
+        (``clip.w`` not above the guard), a box whose projected depth leaves the ``[0, 1]``
+        window, a corner that came out non finite, and a corner pair that does not differ
+        positively on all three axes -- which is how a payload that laid its eight records out in
+        some other order shows up. The last one is the guard against the only geometric assumption
+        this form makes, that record ``i * 8 + 0`` and record ``i * 8 + 6`` are the diagonally
+        opposite corners of the cube (``voxel._CORNER_SIGNS``).
+        """
+        cull = _code("arp_vis_cull.wgsl")
+        self.assertIn("if (!(clip.w > 1.0e-6)) {", cull)
+        self.assertIn("if (ndc.z < -1.0 || ndc.z > 1.0) {", cull)
+        self.assertIn("if (!(tx > -1.0e30 && tx < 1.0e30 && ty > -1.0e30 && ty < 1.0e30)) {",
+                      cull)
+        self.assertIn("if (span.x > 0.0 && span.y > 0.0 && span.z > 0.0) {", cull)
+        self.assertIn("var alive: u32 = 1u;", cull)
+        # Each of the three keeps returns true, the keep answer, and not false.
+        for guard in ("if (!(clip.w > 1.0e-6)) {", "if (ndc.z < -1.0 || ndc.z > 1.0) {",
+                      "if (!(tx > -1.0e30 && tx < 1.0e30 && ty > -1.0e30 && ty < 1.0e30)) {"):
+            body = cull[cull.index(guard) + len(guard):].splitlines()[1]
+            self.assertIn("return true;", body, "%s does not keep the box: %s" % (guard, body))
+        # The sample lattice is what makes the test conservative in the right direction: bounds
+        # [x0, x1] hold a centre i + 0.5 exactly when ceil(x0 - 0.5) <= floor(x1 - 0.5).
+        self.assertIn("ceil(x0 - 0.5)", cull)
+        self.assertIn("floor(x1 - 0.5)", cull)
+
+    # ---------------------------------------------------------------- the encoded frame
+    def test_the_box_rows_leave_the_other_rasters_and_the_mesh_row_stays(self):
+        # type: () -> None
+        """One indirect call for both box rows, and the mesh row still drawn by its group.
+
+        A row that is drawn twice is not wrong in the bytes -- the same box, the same depth -- but
+        it makes ``draws`` a lie and doubles the cost the form exists to avoid, so the skip is
+        asserted against what the pass was actually told. The mesh row has to survive the deal:
+        ``vis.cells`` is a box cull, and a frame that lost its mesh rows to it would be the
+        picture change the bar forbids.
+        """
+        device = _FeatureDevice()
+        ops, stats, notes, _stage = self._stage(device, self._ROWS, times=1)
+        self.assertEqual(notes, [], notes)
+        names = [name for name, _ in ops]
+        self.assertEqual(names.count("draw_indirect"), 1, ops)
+        self.assertEqual(names.count("draw_indexed"), 1, ops)
+        self.assertEqual(names.count("draw"), 0, ops)
+        self.assertEqual(stats["draws"], 3, stats)
+        self.assertEqual(stats["draw_calls"], 2, stats)
+        self.assertEqual(stats["cell_rows"], 2, stats)
+        self.assertEqual(stats["cell_boxes"], 4, stats)
+        self.assertEqual(stats["instances"], 1, stats)
+        # The liveness counter the clear-before-encode guard added: three dispatch calls for
+        # one cull frame -- cull, bases, gather. A counter that exists so a liveness check can
+        # require it to move has to be REQUIRED to move somewhere, or it is a note again, and
+        # a note is how the first cut's dead cull stayed green.
+        self.assertEqual(stats["cell_dispatches"], 3, stats)
+
+    def test_the_dispatch_counter_moves_with_the_frames_the_cull_ran_in(self):
+        # type: () -> None
+        """Two cull frames, six dispatch calls -- and the off state pins the counter at absent.
+
+        The dead code this stage shipped once latched itself off and appended a note, which is
+        not an assertion, so every ledger stayed green about a raster no device ever drew. The
+        counter ``_encode_cull`` adds three to per run exists precisely so a check like this can
+        ask whether the cull executed for the state under test; a drop between encode and submit
+        still cannot be seen from the host, but a latch-off can: it shows up as the counter not
+        moving at all.
+        """
+        device = _FeatureDevice()
+        _ops, stats, notes, _stage = self._stage(device, self._ROWS, times=2)
+        self.assertEqual(notes, [], notes)
+        self.assertEqual(stats["cell_dispatches"], 6, stats)
+        self.assertEqual(stats["cell_calls"], 2, stats)
+
+    def test_the_dispatch_is_ordered_ahead_of_the_draw_that_reads_its_list(self):
+        # type: () -> None
+        """Pass order in one encoder is the only synchronisation the instance list needs."""
+        ops, _stats, notes, stage = self._stage(_FeatureDevice(), self._ROWS, times=1)
+        self.assertEqual(notes, [], notes)
+        names = [name for name, _ in ops]
+        self.assertLess(names.index("clear_buffer"), names.index("dispatch_workgroups"), ops)
+        self.assertLess(names.index("dispatch_workgroups"), names.index("end_compute_pass"), ops)
+        self.assertLess(names.index("end_compute_pass"), names.index("draw_indirect"), ops)
+        dispatch = [args for name, args in ops if name == "dispatch_workgroups"]
+        # Three dispatches, the deterministic compaction: the corner test over one workgroup
+        # per row per 64 box block (two rows, the longest three boxes), then the single
+        # workgroup exclusive prefix over the per block counts, then the same gather grid as
+        # the cull packing the staging into the list. All inside ONE pass, before the draw.
+        self.assertEqual(dispatch, [(2, 1, 1), (1, 1, 1), (2, 1, 1)], ops)
+        # The indirect draw reads the 16 byte argument buffer, byte 0 -- the buffer whose
+        # lane 1 the scan dispatch wrote, and not the list buffer the raster binds.
+        indirect = [args for name, args in ops if name == "draw_indirect"]
+        self.assertEqual(len(indirect), 1, ops)
+        self.assertIs(indirect[0][0], stage._cell_args_buffer, ops)
+        self.assertEqual(indirect[0][1], 0, ops)
+
+    def test_the_host_touches_the_instance_count_lane_on_the_gpu_and_once(self):
+        # type: () -> None
+        """Lanes 0, 2 and 3 belong to the draw set; lane 1 belongs to the frame and to the GPU.
+
+        The reset has to be a ``clear_buffer`` inside the encoder and not a host write. A per
+        frame 16 byte write would land on the lane a frame still in flight is incrementing, and
+        the failure mode is silent: a lost reset leaves the count from last frame in place, the
+        draw submits stale boxes, and the picture is wrong rather than slow.
+        """
+        device = _FeatureDevice()
+        ops, _stats, notes, stage = self._stage(device, self._ROWS, times=2)
+        self.assertEqual(notes, [], notes)
+        args_buf = stage._cell_args_buffer
+        rows = stage._cell_rows_buffer
+        self.assertIsNotNone(args_buf)
+        self.assertIsNotNone(rows)
+        clears = [args for name, args in ops if name == "clear_buffer"]
+        self.assertEqual(len(clears), 2, "one reset per frame: %s" % (clears,))
+        for args in clears:
+            self.assertIs(args[0], args_buf)
+            # Bytes [4, 8): lane 1 of the argument block, and no other lane.
+            self.assertEqual(args[1:], (4, 4), args)
+        writes = [entry for entry in device.writes if entry[0] is args_buf]
+        self.assertEqual(len(writes), 1, "the argument block was rewritten per frame: %s"
+                         % (writes,))
+        self.assertEqual(writes[0][2], struct.pack("<4I", raster_module.CELL_INDICES, 0, 0, 0))
+        table = [entry for entry in device.writes if entry[0] is rows]
+        self.assertEqual(len(table), 1, table)
+        # (row, cells, first_cell, blocks): the fourth lane is the dispatch grid's y size, the
+        # same 1 for both rows here, so the shader's flat block slot row * blocks + block.y is
+        # one function the host and the two gather dispatches agree on.
+        self.assertEqual(table[0][2], struct.pack(
+            "<8I", 0, 3, 0, 1, 1, 1, 0, 1), "the ArpCellRow table is not (row, cells, first, "
+            "blocks)")
+
+    def test_the_buffers_are_sized_for_every_box_surviving(self):
+        # type: () -> None
+        """Worst case capacity, so no dispatch can overrun a list the host cannot count.
+
+        The instance count lives on the GPU and is never read back, so the list has to be long
+        enough whatever it decides. ``INDIRECT`` on the arguments buffer is what lets the draw
+        read its arguments out of the block the scan dispatch computed, and the arguments and
+        the list are two buffers because a storage binding with an offset answers to the
+        device's ``min_storage_buffer_offset_alignment`` -- measured, 32 -- and the list would
+        start 16 bytes into a shared one. Whole buffers, whole bindings, no alignment trap.
+        """
+        device = _FeatureDevice()
+        _ops, _stats, notes, stage = self._stage(device, self._ROWS)
+        self.assertEqual(notes, [], notes)
+        args_buf = stage._cell_args_buffer
+        list_buf = stage._cell_list_buffer
+        rows = stage._cell_rows_buffer
+        self.assertEqual(args_buf.size, raster_module.CELL_ARGS_BYTES)
+        self.assertEqual(list_buf.size, raster_module.CELL_RECORD_BYTES * 4)
+        self.assertEqual(rows.size, raster_module.CELL_ROW_BYTES * 2)
+        indirect = int(wgpu.BufferUsage.INDIRECT)
+        self.assertEqual(args_buf.usage & indirect, indirect, args_buf.usage)
+        self.assertEqual(args_buf.usage & int(wgpu.BufferUsage.STORAGE),
+                         int(wgpu.BufferUsage.STORAGE))
+        self.assertFalse(list_buf.usage & indirect, "the list is read, never drawn from")
+        self.assertFalse(rows.usage & indirect, "the row table is read, never drawn from")
+        # The two per block arrays the deterministic compaction needs, sized for the same
+        # worst case: one u32 count and one u32 base per block (two rows, one block each,
+        # four blocks here), and one staged vec2 per lane of every block.
+        blocks = stage._cell_grid[0] * stage._cell_grid[1]
+        self.assertEqual(blocks, 2, stage._cell_grid)
+        self.assertEqual(stage._cell_counts_buffer.size, 4 * blocks)
+        self.assertEqual(stage._cell_bases_buffer.size, 4 * blocks)
+        self.assertEqual(stage._cell_scratch_buffer.size,
+                         raster_module.CULL_BLOCK * raster_module.CELL_RECORD_BYTES * blocks)
+
+    def test_the_cell_raster_binds_the_list_whole_and_the_args_never_reach_it(self):
+        # type: () -> None
+        """Binding 7 of the cell raster is the LIST buffer, and the args are another buffer.
+
+        The first cut of this form bound ONE stream buffer with the list at byte 16 behind the
+        ``draw_indirect`` argument block -- a bind group the reference card refused outright,
+        a storage offset having to respect ``min_storage_buffer_offset_alignment`` (measured,
+        32). The cut before that bound the shared buffer WHOLE, which handed the shader the
+        argument block as ``arp_cells[0]`` -- row 36 of the table, read as corner records at
+        the head of the merged stream -- while the real last survivor fell off the end of what
+        is drawn: every index the raster computes is one list slot off. That is the over-cull,
+        whole and entire: the reference frame lost 1,297 texels of its leaf material range
+        while every counter said all five staged boxes were submitted, and the recorder that
+        could not see a bind group entry asserted none of it. The arguments and the list are
+        two buffers now and every binding is whole, so neither failure is expressible; the
+        recorder now keeps the entries, and this pin is what holds the shape. The cull group
+        and the scan group are pinned in the same breath: the cull dispatch takes the per
+        block counts and the staging, and the scan and gather dispatches take both plus the
+        bases the scan writes, the args block it computes, and the list it fills.
+        """
+        device = _FeatureDevice()
+        _ops, _stats, notes, stage = self._stage(device, self._ROWS)
+        self.assertEqual(notes, [], notes)
+        by_label = dict((g.descriptor["label"], g) for g in device.bind_groups)
+        cells_group = by_label["arp-visibility-g0-cells-group"].descriptor
+        entry = [e for e in cells_group["entries"] if e["binding"] == 7][0]
+        # A plain buffer object, not a buffer/offset/size mapping: the binding is WHOLE.
+        self.assertIs(entry["resource"], stage._cell_list_buffer,
+                      "binding 7 is not the whole list buffer: an offset here is the "
+                      "alignment trap, byte 0 of a shared buffer is the aliasing trap")
+        cull_group = by_label["arp-visibility-cull-group"].descriptor
+        bound = dict((e["binding"], e["resource"]) for e in cull_group["entries"])
+        self.assertIs(bound[5], stage._cell_counts_buffer)
+        self.assertIs(bound[6], stage._cell_scratch_buffer)
+        scan_group = by_label["arp-visibility-cell-scan-group"].descriptor
+        bound = dict((e["binding"], e["resource"]) for e in scan_group["entries"])
+        self.assertIs(bound[0], stage._cell_counts_buffer)
+        self.assertIs(bound[1], stage._cell_bases_buffer)
+        self.assertIs(bound[2], stage._cell_scratch_buffer)
+        self.assertIs(bound[3], stage._cell_args_buffer)
+        self.assertIs(bound[4], stage._cell_rows_buffer)
+        self.assertIs(bound[5], stage._cell_list_buffer)
+        # And the draw reads the arguments buffer, the one whose lane 1 the scan wrote.
+        _ops, _stats, notes, stage = self._stage(_FeatureDevice(), self._ROWS)
+        self.assertEqual(notes, [], notes)
+        self.assertIsNotNone(stage._cell_args_buffer)
+
+    def test_the_cell_pipeline_is_the_id_store_the_other_two_are(self):
+        # type: () -> None
+        """Same attachment, same depth state, same single sample, one box of 36 vertices.
+
+        The descriptor is the whole argument that this form writes the same bytes as the two it
+        replaces: ``vs_cell_box`` + ``fs_cell``, no vertex buffer (the box template is walked by
+        ``vertex_index``), back face culling for a closed box, ``less`` with a depth write, and
+        ``multisample count 1`` -- which is what makes the cull's one sample centre per texel
+        question true of the attachment it culls against.
+        """
+        device = _FeatureDevice()
+        _ops, _stats, notes, _stage = self._stage(device, self._ROWS)
+        self.assertEqual(notes, [], notes)
+        cell = [p for p in device.pipelines
+                if p.descriptor["label"] == "arp-visibility-cells"]
+        self.assertEqual(len(cell), 1, [p.descriptor["label"] for p in device.pipelines])
+        descriptor = cell[0].descriptor
+        self.assertEqual(descriptor["vertex"]["entry_point"], "vs_cell_box")
+        self.assertEqual(descriptor["vertex"]["buffers"], [],
+                         "the cell form must not need a vertex buffer; the box is a template")
+        self.assertEqual(descriptor["fragment"]["entry_point"], "fs_cell")
+        self.assertEqual(descriptor["fragment"]["targets"],
+                         [{"format": raster_module.VISIBILITY_FORMAT}])
+        self.assertEqual(str(descriptor["primitive"]["cull_mode"]),
+                         str(wgpu.CullMode.back))
+        self.assertEqual(str(descriptor["primitive"]["front_face"]), str(wgpu.FrontFace.ccw))
+        self.assertTrue(descriptor["depth_stencil"]["depth_write_enabled"])
+        self.assertEqual(str(descriptor["depth_stencil"]["depth_compare"]),
+                         str(wgpu.CompareFunction.less))
+        self.assertEqual(descriptor["multisample"]["count"], 1)
+        compute = device.compute_pipelines[0].descriptor
+        # wgpu-py takes the stage as a mapping under ``compute``, not as two top level
+        # keywords; a descriptor built the other way is accepted by no real device.
+        self.assertEqual(compute["compute"]["entry_point"], "cs_cell_cull")
+        self.assertEqual(compute["label"], "arp-visibility-cull-dispatch")
+        # The other two dispatches of the deterministic compaction, in creation order: the
+        # exclusive prefix and the gather. Three, and no fourth: a stray entry point here is
+        # a pass nobody encoded or a pipeline nobody bound.
+        self.assertEqual([p.descriptor["label"] for p in device.compute_pipelines],
+                         ["arp-visibility-cull-dispatch", "arp-visibility-cull-bases",
+                          "arp-visibility-cull-compact"])
+        self.assertEqual(device.compute_pipelines[1].descriptor["compute"]["entry_point"],
+                         "cs_cell_bases")
+        self.assertEqual(device.compute_pipelines[2].descriptor["compute"]["entry_point"],
+                         "cs_cell_compact")
+
+    def test_the_flag_off_leaves_the_frame_exactly_as_it_was(self):
+        # type: () -> None
+        """``vis.cells`` off is the old frame, byte for byte, not a frame that draws less.
+
+        With the switch off nothing is compiled, nothing is encoded, and all three rows go back to
+        the indexed loop -- the same six calls in, the same three out. This is the inertness the
+        A/B in ``tools/arp_visual_check.py`` depends on: the comparison has to be between the
+        picture and the picture, not between the picture and a half built pass.
+        """
+        device = _FeatureDevice()
+        ops, stats, notes, stage = self._stage(device, self._ROWS, cells=False, times=2)
+        self.assertEqual(notes, [], notes)
+        names = [name for name, _ in ops]
+        for name in ("draw_indirect", "dispatch_workgroups", "clear_buffer",
+                     "set_compute_pipeline"):
+            self.assertNotIn(name, names, ops)
+        self.assertEqual(device.compute_pipelines, [])
+        self.assertIsNone(stage._cell_list_buffer)
+        self.assertEqual(names.count("draw_indexed"), 6, ops)
+        for key in ("cell_rows", "cell_boxes", "cell_dispatches", "cell_calls"):
+            self.assertNotIn(key, stats, stats)
+        self.assertEqual(stats["draws"], 3, stats)
+        self.assertEqual(stats["draw_calls"], 3, stats)
+
+    def test_a_refused_cell_descriptor_keeps_the_indexed_draw(self):
+        # type: () -> None
+        """A driver that says no to the cull gets the frame that used to render, and a note.
+
+        The box cull is a saving and not a requirement: a refusal must not cost a row. The stage
+        stays active, the box rows go back to the loop that draws a whole row per call, and what
+        is left is one line in the notes.
+        """
+        device = _FeatureDevice()
+        device.create_compute_pipeline = lambda **kwargs: (_ for _ in ()).throw(
+            RuntimeError("refusing the cull descriptor in a test"))
+        ops, stats, notes, _stage = self._stage(device, self._ROWS)
+        self.assertEqual(len(notes), 1, notes)
+        self.assertIn("sub texel cell cull disabled", notes[0])
+        names = [name for name, _ in ops]
+        self.assertNotIn("draw_indirect", names, ops)
+        self.assertIn("draw_indexed", names, ops)
+        self.assertEqual(names.count("draw_indexed"), 3, ops)
+        self.assertTrue(stats["active"], stats)
+        self.assertNotIn("cell_rows", stats, stats)
+
+    def test_a_table_of_no_boxes_builds_no_cull(self):
+        # type: () -> None
+        """A mesh only arm asks for nothing: no module, no pipeline, no note.
+
+        ``vis.cells`` is on by default, so the mesh arm of the reference asset runs with it on and
+        must be untouched by it. That is not a claim about a shader branch -- it is the eligibility
+        rule meaning there is never a row to build the form for, which is why a device that cannot
+        compile a compute pipeline still draws a mesh arm.
+        """
+        device = _FeatureDevice()
+        rows = (_Record(index_count=108, voxel=False, index_base=0, vertex_base=0),)
+        ops, stats, notes, stage = self._stage(device, rows)
+        self.assertEqual(notes, [], notes)
+        self.assertEqual(device.compute_pipelines, [],
+                         "a table with no box row compiled the cull")
+        self.assertIsNone(stage._cull_pipeline)
+        self.assertEqual([name for name, _ in ops].count("draw_indexed"), 1, ops)
+        self.assertNotIn("cell_rows", stats, stats)
+
+    def test_a_box_list_too_large_to_stage_is_refused_out_loud(self):
+        # type: () -> None
+        """Over the capacity ceiling the rows stay where they are and the notes say so.
+
+        Sizing for the worst case is what makes an overrun impossible, so the ceiling has to have
+        an answer rather than an assert: 96 MB of instance list is 12.6 million boxes, and a pile
+        past that keeps the grouped indexed raster and one line of explanation.
+        """
+        device = _FeatureDevice()
+        boxes = (raster_module.CELL_CAPACITY_BYTES // raster_module.CELL_RECORD_BYTES) + 1
+        rows = (_Record(index_count=raster_module.CELL_INDICES * boxes, voxel=True,
+                        index_base=0, vertex_base=0),)
+        ops, stats, notes, stage = self._stage(device, rows)
+        self.assertEqual(stats["cell_capacity_refused"], boxes, stats)
+        self.assertIn("over the", " ".join(notes), notes)
+        self.assertIsNone(stage._cell_list_buffer)
+        self.assertEqual([name for name, _ in ops].count("draw_indirect"), 0, ops)
+        self.assertEqual([name for name, _ in ops].count("draw_indexed"), 1, ops)
+
+    def test_the_abi_lane_follows_the_key(self):
+        # type: () -> None
+        """``vis.cells`` owns lane 17, which was ``reserved_17``.
+
+        The flag lanes are a table both ``params.py`` and ``arp_abi.wgsl`` state, and the lane is
+        read by no shader -- the switch is host side, so an off frame encodes no dispatch rather
+        than compiling one that branches. What is pinned here is that the lane is not claimed
+        twice and that the struct field name is what the key spells.
+        """
+        self.assertEqual(dict(arp_params.ARPPARAMS_FLAG_LANES)["vis.cells"], 17)
+        reserved = [name for name, _lane in arp_params.ARPPARAMS_FLAG_LANES
+                    if name.startswith("reserved_")]
+        self.assertEqual(len(reserved), 2, reserved)
+        lanes = dict((lane, name) for name, lane in arp_params.ARPPARAMS_FLAG_LANES)
+        self.assertEqual(lanes[17], "vis.cells", lanes)
+        self.assertTrue(all(name.startswith("reserved_")
+                            for lane, name in lanes.items() if lane > 17), lanes)
+        # The lane numbers live in the prose, which ``_code`` strips, so the ABI side is
+        # read raw and parsed: the whole flag block against the table, not one line of it.
+        abi_raw = _source("arp_abi.wgsl")
+        abi_lanes = dict((field, int(lane)) for field, lane in re.findall(
+            r"^    (\w+): u32, +// (\d+)\s*$", abi_raw, re.M))
+        self.assertEqual(abi_lanes, dict(
+            (arp_params.wgsl_field(name), lane)
+            for name, lane in arp_params.ARPPARAMS_FLAG_LANES)), abi_lanes
+        self.assertEqual(abi_lanes["vis_cells"], 17)
+        self.assertNotIn("reserved_17", abi_raw)
+        self.assertEqual(arp_params.wgsl_field("vis.cells"), "vis_cells")
+        self.assertIn("vis.cells", arp_params.ARP_PARAM_NAMES)
+        self.assertTrue(arp_params.ARP_GATES["vis.cells"],
+                        "a switch nothing gates cannot turn the frame off")
+        for gate in arp_params.ARP_GATES["vis.cells"]:
+            self.assertTrue(gate.holds(_state(**{"vis.cells": True})),
+                            "vis.cells is gated off inside an ARP frame that is on")
+            self.assertIn(arp_params.MASTER_KEY,
+                          gate.unmet(_state(**{"vis.cells": True, "enable": False})),
+                          "vis.cells survives an ARP frame that is off")
+
+
+# ---------------------------------------------------------------------------
 # Device cases
 # ---------------------------------------------------------------------------
 
@@ -1887,6 +2692,34 @@ class ArpVisibilityGpuTest(unittest.TestCase):
         self.assertEqual(self.stages[2].stats()["pipelines"], 1)
         self.assertTrue(self.stages[2].stats()["active"],
                         "rgba32uint, depth32float and rgba16float have to coexist")
+
+    @gpu
+    def test_shade_loop_binds_a_material_once_per_change(self):
+        # type: () -> None
+        """Rows that share a material do not share a bind call either.
+
+        ``ArpShadeStage._encode`` walks the whole table once per encode, and group 2 is the
+        material, which a run of rows repeats. The loop remembers the last group it pushed and
+        the last box it scoped, so three rows of one material and one projected box cost one
+        bind and one scissor. Group 0 is the table plus a dynamic scratch lane per row, so it
+        is pushed every row and is not part of this claim.
+
+        The counters are the point of the test. A bind call is host work on a frame the card
+        is too busy to time honestly, so the only checkable version of "this loop stopped
+        pushing" is the number of pushes the encode says it made.
+        """
+        draws = _make_draw_set(_STATE["device"])
+        draws.records = tuple(list(draws.records) * 3)
+        draws.counts["draws"] = len(draws.records)
+        ctx = _context(draws=draws, state=_state(**{"ground.enable": False}))
+        _render_frame(self.stages, ctx, _STATE["targets"])
+        stats = self.stages[2].stats()
+        self.assertEqual(int(stats["draws"]), 3, stats)
+        self.assertEqual(int(stats["bind_sets"]), 1,
+                         "three rows of one material cost three material binds")
+        self.assertEqual(int(stats["bind_reuses"]), 2, stats)
+        self.assertEqual(int(stats["scissor_sets"]), 1,
+                         "three rows with the same projected box cost three scissors")
 
     @gpu
     def test_centre_pixel_resolves_to_the_predicted_primitive(self):

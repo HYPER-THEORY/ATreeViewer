@@ -1391,6 +1391,13 @@ class ScreenRectTest(unittest.TestCase):
             self.assertEqual(len(calls), before + 4,
                              "a context that names no revision was memoised anyway")
             self.assertEqual(draw_set.rect_stats["asked"], 24)
+            # One ``view_proj`` build per camera token, not per ask: three memoised passes of
+            # four rows each built the matrix once apiece, and the context that names no
+            # revision still cannot trust a memo, so it builds on all four of its asks. The
+            # shading pass walks the whole table once per encode, so the asks outnumber the
+            # tokens by design and a per ask build is the cost this memo exists to remove.
+            self.assertEqual(draw_set.rect_stats["matrix_builds"], 7,
+                             "a memoised scissor ask still rebuilt the camera matrix")
         finally:
             sources._corner_texels = original
 

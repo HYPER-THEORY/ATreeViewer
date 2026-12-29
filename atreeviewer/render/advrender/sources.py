@@ -1389,9 +1389,14 @@ class ArpDrawSet:
         #: Scissor counters. A scissor verdict belongs to a camera, not to a build, so it is
         #: reported apart from ``counts``, which is a build claim.
         self.rect_stats: Dict[str, int] = {
-            "asked": 0, "none": 0, "empty": 0, "expanded": 0}
+            "asked": 0, "none": 0, "empty": 0, "expanded": 0, "matrix_builds": 0}
         self._rects: Dict[int, Tuple[Optional[Tuple[int, int, int, int]], bool]] = {}
         self._rect_token: Optional[Tuple[Any, int, int]] = None
+        #: The ``view_proj`` the memoised rects were projected with. The matrix rides with the
+        #: token because building it costs ten numpy calls and a product, which a table of
+        #: several hundred rows per encode cannot pay per row.
+        self._rect_matrix: Any = None
+        self._rect_problem: Optional[str] = None
 
     # -- the buffers ------------------------------------------------------
 
@@ -1516,6 +1521,10 @@ class ArpDrawSet:
         Results are memoised while the frame context reports the same ``camera_revision`` and
         the same extent, which is what makes a per pass loop over a few hundred draws cheap.
         A context that names no revision is not memoised, because nothing says it did not move.
+        The ``view_proj`` build rides with the memo instead of running per ask: the shading pass
+        walks the whole table once per encode, so a per ask build is per ask cost and a hit has
+        to cost a dict lookup and nothing else. :attr:`rect_stats` counts the builds under
+        ``matrix_builds`` next to the asks, which is how the ratio stays checkable.
         """
         self._live("screen_rect")
         position = self.position_of(index)
@@ -1525,14 +1534,20 @@ class ArpDrawSet:
             # as refusing, and dev6's frame context may hand us either shape.
             camera = ctx
         width, height = _viewport_size(ctx, camera)
-        matrix, camera_problem = _camera_view_proj(camera)
         token = (getattr(ctx, "camera_revision", None), width, height)
         memoised = token[0] is not None
+        if not memoised:
+            matrix, camera_problem = self._build_rect_matrix(camera)
+        elif self._rect_token != token:
+            self._rects = {}
+            self._rect_token = token
+            matrix, camera_problem = self._build_rect_matrix(camera)
+            self._rect_matrix = matrix
+            self._rect_problem = camera_problem
+            self._fill_rects(matrix, camera_problem, width, height)
+        else:
+            matrix, camera_problem = self._rect_matrix, self._rect_problem
         if memoised:
-            if self._rect_token != token:
-                self._rects = {}
-                self._rect_token = token
-                self._fill_rects(matrix, camera_problem, width, height)
             found = self._rects.get(position)
             if found is not None:
                 self._count_rect(found[0], found[1])
@@ -1543,6 +1558,11 @@ class ArpDrawSet:
             self._rects[position] = (rect, expanded)
         self._count_rect(rect, expanded)
         return rect
+
+    def _build_rect_matrix(self, camera: Any) -> Tuple[Any, Optional[str]]:
+        """``_camera_view_proj`` plus the counter that shows whether the memo earns its keep."""
+        self.rect_stats["matrix_builds"] += 1
+        return _camera_view_proj(camera)
 
     def _count_rect(self, rect: Optional[Tuple[int, int, int, int]],
                     expanded: bool = False) -> None:

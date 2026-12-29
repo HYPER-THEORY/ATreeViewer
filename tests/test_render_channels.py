@@ -2648,6 +2648,14 @@ class RenderChannelTest(unittest.TestCase):
                 "arp_post.wgsl",
                 "arp_shade.wgsl",
                 "arp_shadow.wgsl",
+                # The two halves of the ``vis.cells`` box cull (SPEC 14). ``arp_vis_cull.wgsl`` is the
+                # compute dispatch that decides which boxes reach a sample and
+                # ``arp_vis_cells.wgsl`` is the raster that draws the survivors through one
+                # ``draw_indirect``. They are separate modules because a pipeline layout has to
+                # name every binding its module declares, and a compute entry sharing a module
+                # with the raster's would drag its group 0 and group 3 into the compute layout.
+                "arp_vis_cells.wgsl",
+                "arp_vis_cull.wgsl",
                 "background.wgsl",
                 "common.wgsl",
                 "debug.wgsl",

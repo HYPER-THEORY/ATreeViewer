@@ -120,7 +120,7 @@ struct ArpParams {
     tone_operator: u32,           // 14
     shadow_mode: u32,             // 15
     shadow_resolution: u32,       // 16
-    reserved_17: u32,             // 17
+    vis_cells: u32,               // 17
     reserved_18: u32,             // 18
     reserved_19: u32,             // 19
     ground_color: vec4<f32>,      // 20..23 rgb display referred, w unused

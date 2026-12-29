@@ -201,7 +201,7 @@ AXIS_LIMIT = 16.0
 #: widen a row past the panel's own measure.
 SPIN_PLACES = 6
 #: The int resolution of a float slider.  A row with a coarse ``step`` gets fewer stops;
-#: the ceiling keeps 49 rows' worth of sliders cheap to lay out and cheap to pump.
+#: the ceiling keeps 50 rows' worth of sliders cheap to lay out and cheap to pump.
 SLIDER_STOPS = 1000
 
 #: The two shipped-viewport routes that do not survive an ARP frame, in the panel's own
@@ -266,7 +266,7 @@ def row_object_name(name: str) -> str:
 #: under it are the panel's, because they describe the panel and not the table.
 INERT_SUMMARY_TITLE = "Inert now: "
 
-#: Shown instead of the per-gate summary while the master switch is off.  Forty eight rows
+#: Shown instead of the per-gate summary while the master switch is off.  Forty nine rows
 #: then have one cause each, and grouping them by their nearest gate would hide the fact a
 #: person actually needs: the pipeline itself is not running.  The sentence also states the
 #: one thing a dim row cannot say for itself -- that it is still editable on purpose.
@@ -291,7 +291,7 @@ def gate_summary(state: Dict[str, Any]) -> str:
     A row's tooltip explains that row.  When the panel dims all at once the question is
     different -- "what did I just turn off" -- and one line per blocking switch answers it.
     Keys are printed as keys rather than as labels: they are the words the ``arp`` verb takes,
-    and forty eight labels would be a paragraph nobody reads.
+    and forty nine labels would be a paragraph nobody reads.
     """
     module = arp_params()
     blocked = list(module.inert_names(state))
@@ -524,7 +524,7 @@ def settling_note(state: Dict[str, Any]) -> str:
 def quiet_summary(clauses: List[Tuple[str, str]], state: Dict[str, Any]) -> str:
     """The line naming every quiet row, then the accumulation line, as one label's text.
 
-    The gate summary groups by switch because forty eight rows have five causes; this one has no
+    The gate summary groups by switch because forty nine rows have five causes; this one has no
     family to fold, so each clause carries its own reason and the whole line stays short.  Both
     halves share :func:`_single_line` with the label that prints them, so what a test reads and what
     a person reads are the same sentence.
@@ -1136,7 +1136,7 @@ class AdvancedRenderTab(QWidget):
         this panel has already committed to: a value could no longer be arranged before the
         switch that reads it is turned on, which is how anyone reaches a state that takes four
         flips to see; the reason would sit inside a widget that cannot be clicked, so the
-        sentence would be unreachable exactly when it is needed; and forty eight greyed rows on
+        sentence would be unreachable exactly when it is needed; and forty nine greyed rows on
         a panel opened for the first time would read as a broken panel rather than an
         unstarted pipeline.  ``INERT_NOTES`` set the convention this follows -- the panel states
         an inertness in words and keeps every control usable -- and :meth:`focus_gate` closes
@@ -1839,7 +1839,7 @@ class AdvancedRenderTab(QWidget):
           disconnected, so a write made while tearing down cannot arrive as a user edit and a
           deleted window cannot be called back through a stale slot;
         * the row widgets are deleted rather than merely unparented -- the rows are children of
-          the scroll body, so releasing that one widget releases all forty nine of them, and a
+          the scroll body, so releasing that one widget releases all fifty of them, and a
           panel reopened after a close is built from the table again rather than stacked on the
           old set;
         * the session reference is dropped last, because a panel that no longer has a facade

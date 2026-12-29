@@ -273,11 +273,11 @@ class ShaderLayoutTest(unittest.TestCase):
         self.assertEqual(params.ARPPARAMS_LANES, 64)
         self.assertEqual(abi.PARAMS_BYTES, 256)
         self.assertEqual(len(params.ARPPARAMS_FLAG_LANES), 20,
-                         "17 flag lanes plus 3 reserved are the u32 half")
+                         "18 flag lanes plus 2 reserved are the u32 half")
         self.assertEqual(len(params.ARPPARAMS_VECTOR_LANES), 4)
         self.assertEqual(len(params.ARPPARAMS_FLOAT_LANES), 28)
-        self.assertEqual(len(params.ARP_PARAM_NAMES), 49)
-        self.assertEqual(len(params.ARP_GROUPS), 9)
+        self.assertEqual(len(params.ARP_PARAM_NAMES), 50)
+        self.assertEqual(len(params.ARP_GROUPS), 10)
         self.assertEqual(sum(1 for name in params.ARP_PARAM_NAMES
                              if name.endswith(".enable") and params.defaults()[name]), 5,
                          "the number of effects switched on by default changed")

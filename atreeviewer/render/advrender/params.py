@@ -184,6 +184,7 @@ GROUP_GTAO = "gtao"
 GROUP_DFAO = "dfao"
 GROUP_TAA = "taa"
 GROUP_POST = "post"
+GROUP_VIS = "vis"
 
 ARP_GROUPS = (
     GROUP_MASTER,
@@ -195,6 +196,7 @@ ARP_GROUPS = (
     GROUP_DFAO,
     GROUP_TAA,
     GROUP_POST,
+    GROUP_VIS,
 )
 
 GROUP_TITLES = {
@@ -207,6 +209,7 @@ GROUP_TITLES = {
     GROUP_DFAO: "DFAO",
     GROUP_TAA: "TAA",
     GROUP_POST: "Anti-Aliasing and Tone Mapping",
+    GROUP_VIS: "Visibility Raster",
 }
 
 # ---------------------------------------------------------------------------
@@ -495,6 +498,42 @@ ARP_PARAMS = (
     _f("tone.contrast", GROUP_POST, "Contrast", 1.0, 0.0, 2.0, 0.01,
        "Slope applied around 0.5 after the operator. One is the identity and zero "
        "flattens the frame to mid grey."),
+    _b("vis.cells", GROUP_VIS, "Cull Sub Texel Boxes", True,
+       "Do not draw a voxel box whose eight projected corners bound no sample centre of the "
+       "visibility target. Mesh rows are not boxes, are never offered to it, and are byte "
+       "identical either way -- measured 0 differing bytes of 3,686,400 at both the acceptance "
+       "framing and a frame filling one, tier D leaves at 1280x720. On the voxel arm it offers "
+       "2,336,559 boxes over 292 rows, the GPU cull keeps 793,806 of them (33.97%, read back "
+       "from the draw arguments' own instance count lane by tools/cell_survivors.py), and it "
+       "buys the voxel arm back its ceiling miss: OFF was measured at 3.4519 ms by the "
+       "predecessor on this instrument, ON reads 2.599 and 2.596 ms in two certified 9 sample "
+       "runs on the final build (card 5-18% utilization, clock 2520 MHz, the fit pose whose "
+       "coverage the tool's own record states: the subject spans 0.372 of the frame and covers "
+       "2.7% of it) -- still OVER the owner's 2.5 ms ARP-on bar by about 4%, and the cull's own "
+       "compute pass is 1.089/1.098 ms of that with the visibility raster it feeds at "
+       "0.368/0.370 ms (arp_vis_cull and arp_vis_visibility in the tool's per pass list). An "
+       "earlier read on this branch quoted 2.0654 ms ON with a 0.5383 ms cull pass and both "
+       "cells under the bar; that split is not reproducible here and the two certified reads "
+       "above stand for this build. The certified sweep is the coordinator's; these are shape, "
+       "not certificate. The two "
+       "defects that held the default at OFF are fixed and re measured on this build: the "
+       "first cut bound the packed list at byte 0 of the argument stream, so the cull's table "
+       "aliased the draw arguments and the real last survivor fell off the end -- that over "
+       "cull failed test_every_material_range_of_a_body_reaches_the_picture at 0.812 "
+       "intersection and now reads 0.95865 both ways (tools/matrange_ab.py, painted texels "
+       "identical at 7883 with the switch on and off); and the per block atomicAdd compaction "
+       "listed survivors in scheduler arrival order, so a re shot frame moved 7 to 23 texels "
+       "-- the compaction is three ordered dispatches with no atomic anywhere now, and three "
+       "identical shots differ in 0 bytes of 3,686,400 (tools/ab_cells.py --repeat 3, AA "
+       "inert). What remains measured is 19 differing texels of 921,600 against the switch "
+       "off at the acceptance framing and 9 at a frame filling one: a box whose interior face "
+       "was the nearest surface only within depth32float's tie window resolves to a different "
+       "triangle, the shade pass rebuilds a near tangent plane instead, and the id lane names "
+       "a face the indexed form also contains. Off submits every box of every row the row "
+       "level test of raster._off_screen leaves standing and cost the predecessor's certified "
+       "read 3.4519 ms on the voxel arm, far past the 2.5 ms bar the cull was written to "
+       "meet -- which is why the default stays ON with the cell 4% over it rather than OFF "
+       "with it 38% over.")
 )
 
 ARP_PARAM_NAMES = tuple(item.name for item in ARP_PARAMS)
@@ -528,7 +567,7 @@ ARPPARAMS_FLAG_LANES = (
     ("tone.operator", 14),
     ("shadow.mode", 15),
     ("shadow.resolution", 16),
-    ("reserved_17", 17),
+    ("vis.cells", 17),
     ("reserved_18", 18),
     ("reserved_19", 19),
 )
@@ -593,7 +632,7 @@ del _pair
 # question before it reads most lanes -- is the ground plane up, is the shadow map being
 # rendered, which filter did the user pick -- and while that question answers the other
 # way the key never reaches a shader.  The shipped state is the plain case: ``enable`` is
-# off, so the other forty eight keys describe a pipeline that never runs, and
+# off, so the other forty nine keys describe a pipeline that never runs, and
 # ``ground.enable`` is off on top of that.
 #
 # This belongs to the model and not to the panel.  What reads a key is decided by
@@ -704,7 +743,7 @@ def _gate_value(state, name):
 
 
 #: ``{key: (ArpGate, ...)}`` -- the conjunction of the questions that have to answer a
-#: parameter's way before a pass reads it.  Every one of the forty nine keys is a key here,
+#: parameter's way before a pass reads it.  Every one of the fifty keys is a key here,
 #: including the ones with nothing in front of them, on purpose: a complete map is what
 #: lets :func:`gates` tell "this row has no gate" apart from "nobody looked at this row",
 #: and ``_check_gates`` refuses an import that leaves one out.
@@ -810,6 +849,11 @@ ARP_GATES = {
     "tone.operator": (_on(MASTER_KEY),),
     "tone.white": (_on(MASTER_KEY),),
     "tone.contrast": (_on(MASTER_KEY),),
+    # The switch is a host one: ``ArpVisibilityStage`` picks the entry point pair and the draw
+    # call from it, and no shader reads lane 17. It is a parameter and not an environment
+    # variable because the picture and the milliseconds both have to be A/B ed with the tools
+    # that already exist, and both of them refuse a key the table does not carry.
+    "vis.cells": (_on(MASTER_KEY),),
 }
 
 

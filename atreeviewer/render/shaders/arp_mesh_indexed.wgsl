@@ -1,11 +1,20 @@
 // arp_mesh_indexed.wgsl -- the ARP visibility raster, indexed form (raster.py).
 //
-// Reads   the same g0 b0/b4/b5 and g3 b0 bindings as arp_mesh.wgsl. The merged streams
-//         arrive as a VERTEX buffer (slot 0, stride 128) and an INDEX buffer instead of
-//         as g3 b1/b2 storage, which is the whole point of this file: a box costs its 8
-//         corner records rather than its 36 expanded ones.
+// Reads   g0 b0/b4/b5/b6 and g3 b0, plus the merged streams as a VERTEX buffer (slot 0,
+//         stride 128) and an INDEX buffer instead of g3 b1/b2 storage, which is the whole
+//         point of this file: a box costs its 8 corner records rather than its 36 expanded
+//         ones. ``fs_indexed`` takes its draw row from the placement table at g0 b6, which is
+//         what lets one draw call cover every placement of one payload.
 // Writes  the same visibility attachment (rgba32uint) with vec4u(draw id, global
 //         primitive id, node id, 1u), and the same depth plane.
+//
+// One entry point trio, and it draws GROUPS
+// ----------------------------------------
+// ``vs_mesh_indexed`` / ``vs_voxel_indexed`` / ``fs_indexed`` rasterise one run of table rows
+// that share an index range, a vertex base and a pipeline variant, one instance per row. The
+// reference asset's 292 rows are 6 such runs. A row that stands alone is a group of one and
+// draws with instanceCount 1, which is exactly the one call per row this file issued before,
+// so nothing about a singleton changes: same pipeline, same index range, same id.
 //
 // Why this is a separate module and not the bottom of arp_mesh.wgsl
 // ---------------------------------------------------------------
@@ -25,10 +34,10 @@
 // The refusal is a PARSE-time one: it does not matter which entry point a pipeline asks
 // for. Appending the builtin to arp_mesh.wgsl therefore takes the SHIPPED module down on
 // every device that has not asked for the feature, and with it the whole ARP frame. The
-// shared device the product runs on does ask now -- device.PREFERRED_FEATURES carries
-// primitive-index and this machine grants it -- but the ask is a wish, so a session that
-// forced its own door (a named backend, a power preference, its own required_features) and
-// any adapter without the feature still build a device that has not. A separate module can
+// shared device does ask now -- device.PREFERRED_FEATURES carries primitive-index and this
+// machine grants it -- but the ask is a wish, so a session that forced its own door (a
+// named backend, a power preference, its own required_features) and any adapter without the
+// feature still build a device that has not. A separate module can
 // only cost the pass that asks for it.
 //
 // Why the declarations below are copied and not included
@@ -102,15 +111,56 @@ fn arp_row_transform(params_row: u32) -> mat4x4<f32> {
 // 1.0)`` and then ``Frame.proj * Frame.view * world``; the first half is the copy above
 // and the second is arp_clip, so this pass and every ARP reprojection agree on the one
 // jittered matrix (arp_abi.wgsl, arp_clip).
-fn arp_visibility_vertex_record(record: vec4<f32>) -> ArpIndexedVarying {
+//
+// The placement table, and why the draw table still answers every question
+// ----------------------------------------------------------------------
+// ``ArpDrawSet`` is a table of PLACEMENTS. Three payloads in the reference asset carry 146
+// of its nodes between them, and two placements of one payload differ by exactly one thing:
+// which ``DrawParams`` row transforms them. Without grouping the pass is asked for one draw
+// call per placement, and each call re-reads the same 64 byte ``ArpDraw`` lane to find the
+// same ``index_base``, ``vertex_base``, ``prim_base`` and material it read for the previous
+// placement, and pays a bind group, a pipeline state write and a driver command for what is
+// one matrix apart. Grouping means one ``draw_indexed`` per (index range, variant) whose
+// instances differ only by their row of the table, and the only per instance value the raster
+// needs is WHICH ROW. So ``arp_instances`` is a list of row numbers, packed by
+// ``ArpVisibilityStage._draw_groups`` from the same ``records`` list ``pack_draw_table``
+// packed into ``arp_draws``, and everything else -- the transform, ``prim_base``, ``node`` --
+// is still read out of ``arp_draws`` by the row number itself.
+//
+// That is the contract this must not break, stated as the rule it follows: a texel stores
+// vec4u(draw id, primitive id, node id, 1) and ``arp_shade.wgsl`` rebuilds the triangle from
+// the PAIR. Grouping therefore renumbers nothing. The id a texel carries is the row it named
+// when that row owned its own draw call, ``node`` and ``params_row`` come from that row's own
+// lane, and the primitive id is that row's own ``prim_base`` plus the triangle's position in
+// the range. A second reason to read the row back out of ``arp_draws`` rather than to widen
+// the instance record: ``prim_base`` and ``node`` then cannot disagree with the table the
+// shading pass resolves, because they ARE the table.
+//
+// g0 b5 keeps its dynamic offset and carries one lane per DRAW CALL: x is where this call's
+// instances start in ``arp_instances``. Lanes y and z carry the group's row count and its
+// ``prim_base`` so a frame trace can name a group from its lane, and nothing reads them.
+//
+// @builtin(primitive_index) and instances -- measured, not assumed
+// ---------------------------------------------------------------
+// ``prim_base + prim`` only survives grouping if ``prim`` restarts at 0 for every instance.
+// Measured on wgpu-py 0.33 / wgpu-native, Vulkan, NVIDIA GeForce RTX 4070 SUPER
+// (``cache/mine2/prim_inst.py``): a 6 index / 2 triangle draw with instanceCount 3 writes
+// prim {0, 1} in every instance, so the builtin counts the primitives of ONE instance and is
+// not a running counter over the call. It is the same value the ungrouped form produced,
+// because the ungrouped form issued one call per instance -- which is the assumption the
+// whole file rests on, and it is the one thing here that a timing run would never show wrong.
+@group(0) @binding(6) var<storage, read> arp_instances: array<u32>;
+
+fn arp_visibility_vertex_record(record: vec4<f32>, slot: u32) -> ArpIndexedVarying {
     var out: ArpIndexedVarying;
-    let draw = arp_draws[arp_scratch.x];
+    let row = arp_instances[arp_scratch.x + slot];
+    let draw = arp_draws[row];
     let world = arp_row_transform(draw.params_row) * vec4<f32>(record.xyz, 1.0);
     out.clip = arp_clip(arp_camera, world.xyz);
-    out.draw_id = arp_scratch.x;
+    out.draw_id = row;
     // ArpDraw.node is an i32 and the attachment is unsigned: the bit pattern is stored so
-    // ids.unpack_visibility can hand -1 back for a record with no node. The same word the
-    // non-indexed entry points write, from the same record.
+    // that ids.unpack_visibility can hand -1 back for a record with no node. The same word
+    // the non-indexed entry points write, from the same record.
     out.node_id = bitcast<u32>(draw.node);
     return out;
 }
@@ -118,25 +168,29 @@ fn arp_visibility_vertex_record(record: vec4<f32>) -> ArpIndexedVarying {
 // The merged vertex buffer is a storage array of vec4 in arp_mesh.wgsl and a vertex stream
 // here; both name a record, so one entry point pair covers both representations exactly as
 // vs_mesh and vs_voxel do -- a voxel's box corners are records like a mesh's are, and the
-// difference between them is the cull mode the pipeline carries, not the shader.
+// difference between them is the cull mode the pipeline carries, not the shader. The
+// instance slot is what makes one call cover a run of placements: ``@builtin(instance_index)``
+// is the position in the group's own list, and it restarts at 0 for every call.
 @vertex
-fn vs_mesh_indexed(@location(0) record: vec4<f32>) -> ArpIndexedVarying {
-    return arp_visibility_vertex_record(record);
+fn vs_mesh_indexed(@location(0) record: vec4<f32>,
+                   @builtin(instance_index) slot: u32) -> ArpIndexedVarying {
+    return arp_visibility_vertex_record(record, slot);
 }
 
 @vertex
-fn vs_voxel_indexed(@location(0) record: vec4<f32>) -> ArpIndexedVarying {
-    return arp_visibility_vertex_record(record);
+fn vs_voxel_indexed(@location(0) record: vec4<f32>,
+                    @builtin(instance_index) slot: u32) -> ArpIndexedVarying {
+    return arp_visibility_vertex_record(record, slot);
 }
 
 @fragment
 fn fs_indexed(in: ArpIndexedVarying,
               @builtin(primitive_index) prim: u32) -> @location(0) vec4<u32> {
-    // prim counts the triangles of THIS draw call in index order, which is the order the
+    // prim counts the triangles of one instance in index order, which is the order the
     // merged list holds them, so draw.prim_base + prim is the same global primitive id
     // arp_mesh.wgsl derives from slot / 3u. arp_shade.wgsl multiplies it back by three to
     // find its three index slots and reads nothing else.
-    let draw = arp_draws[arp_scratch.x];
+    let draw = arp_draws[in.draw_id];
     // w = 1 marks "a surface owns this texel"; a cleared texel stays vec4u(0,0,0,0), so a
     // miss remains distinguishable from draw 0 (SPEC 5.1). Same store as fs_main.
     return vec4<u32>(in.draw_id, draw.prim_base + prim, in.node_id, 1u);

@@ -380,6 +380,16 @@ import wgpu  # noqa: E402
 
 from tests import harness  # noqa: E402
 
+#: The subject-measure helpers of the acceptance picture tool, shared rather than copied: the
+#: fill loop below has to count zoom steps against the SAME extent arithmetic that
+#: ``tools/arp_visual_check.py --fill`` targets, or the two instruments would disagree about
+#: what "the subject spans 0.8 of the frame" means. Module-level because both tools ship in
+#: tools/ and neither imports Qt or the render layer at import time.
+from arp_visual_check import crop_box as _avc_crop_box  # noqa: E402
+from arp_visual_check import zoom_steps as _avc_zoom_steps  # noqa: E402
+from arp_visual_check import MAX_ZOOM_STEPS as _AVC_MAX_ZOOM_STEPS  # noqa: E402
+from arp_visual_check import FIT_PASSES as _AVC_FIT_PASSES  # noqa: E402
+
 #: Features this tool asks the device for. The first is what makes pass timestamps
 #: legal; the second is what makes the encoder level ``_write_timestamp`` door legal,
 #: and it is the one that yields the whole-frame GPU span.
@@ -567,6 +577,14 @@ ACCEPTANCE_ASSET = "D"
 ACCEPTANCE_NODE_SET = "leaves"
 ACCEPTANCE_LEAF_NODES = 146
 ACCEPTANCE_ARP = "off"
+#: The ARP-on bar, which is a separate owner ruling and not a loosening of the one above: the
+#: 2.5 ms ceiling applies to ARP-on frames ONLY, while the grid as written pins the state the
+#: byte-identity requirement is written against at 5.0 ms. The ceiling therefore travels with
+#: the grid's ARP state -- ``--acceptance`` alone is the ARP-off grid, ``--acceptance`` beside
+#: an explicit ``--arp on`` is the ARP-on grid at this ceiling -- and a caller who types a
+#: ceiling still gets refused, because a PASS detached from the ceiling it was measured under
+#: is exactly the answer a reader repeats without opening the flags.
+ACCEPTANCE_ARP_ON_CEILING_MS = 2.5
 ACCEPTANCE_BACKEND = "hardware"
 ACCEPTANCE_GRANULARITY = "voxel"
 ACCEPTANCE_SIZES = ("1280x720", "1920x1080")
@@ -2909,6 +2927,14 @@ def picture_evidence(controller: Any, renderer: Any, width: int, height: int,
             pixels = renderer.read_pixels()
         view, proj, _eye = controller.camera_matrices(width, height)
         mask = harness._foreground_mask(pixels, view, proj)
+        # What share of the frame the SUBJECT spans, on the same box arithmetic the fill loop
+        # and the acceptance picture tool measure with. Coverage alone cannot say it: a small
+        # tree on a big gradient and a thin branch across the frame can share one coverage
+        # number while pricing completely different fragment loads, and "the timed frame covers
+        # 2.7% of the target" was exactly the lane this tool used to leave unstated.
+        frame_box = _avc_crop_box(mask, max_area_fraction=1.0)
+        subject_extent = round(float(max(frame_box["width"] / float(pixels.shape[1]),
+                                         frame_box["height"] / float(pixels.shape[0]))), 4)
         rgb = np.asarray(pixels)[:, :, :3].astype(np.int32)
         packed = (rgb[:, :, 0] * 1024 + rgb[:, :, 1]) * 1024 + rgb[:, :, 2]
         black_fraction = float((rgb.max(axis=2) < 8).mean())
@@ -2928,6 +2954,7 @@ def picture_evidence(controller: Any, renderer: Any, width: int, height: int,
             "width": int(pixels.shape[1]),
             "height": int(pixels.shape[0]),
             "coverage": round(float(np.mean(mask)), 5),
+            "subject_extent": subject_extent,
             "covered_pixels": int(np.count_nonzero(mask)),
             "distinct_rgb_levels": int(len(np.unique(packed))),
             "mean_rgb": [round(float(rgb[:, :, c].mean()), 1) for c in range(3)],
@@ -3516,11 +3543,36 @@ def acceptance_required_cells(arms: Sequence[str],
     return ["%s %dx%d" % (arm, int(w), int(h)) for arm in arms for (w, h) in sizes]
 
 
+def acceptance_grid_target(arp_value: Optional[str], arp_typed: bool) -> Tuple[str, float, Optional[str]]:
+    """The acceptance grid's ARP state and ceiling, decided BEFORE any pin is compared.
+
+    The criteria as written measure the shipped frame -- ARP off, the state the byte-identity
+    requirement is written against -- and the owner's 2.5 ms ruling is about ARP-on frames ONLY.
+    So an explicit ``--arp on`` beside ``--acceptance`` aims the SAME pinned discipline at the
+    ARP-on bar instead of refusing the one combination a reader of this tool actually needs: an
+    acceptance mode that cannot measure the feature under acceptance cannot answer the ruling at
+    all. The ceiling travels with the state; every other pin is unchanged. Returns
+    ``(arp_state, ceiling, None)`` for a legal pairing, or ``(ACCEPTANCE_ARP, ACCEPTANCE_CEILING_MS,
+    refusal)`` where ``refusal`` is the reason string to print before leaving by EXIT_USAGE --
+    'auto'/'both' would draw every cell twice, which is not one state's answer.
+    """
+    if not arp_typed:
+        return ACCEPTANCE_ARP, ACCEPTANCE_CEILING_MS, None
+    if arp_value in ("on", "off"):
+        return arp_value, (ACCEPTANCE_CEILING_MS if arp_value == ACCEPTANCE_ARP
+                           else ACCEPTANCE_ARP_ON_CEILING_MS), None
+    return (ACCEPTANCE_ARP, ACCEPTANCE_CEILING_MS,
+            "--acceptance cannot run with --arp %r: the grid pins ONE ARP state per run "
+            "('on' or 'off'; 'auto'/'both' would draw every cell twice). Drop the flag for "
+            "the default ARP-off grid." % arp_value)
+
+
 def acceptance_key(record: Dict[str, Any], timing: Dict[str, Any]) -> str:
     return "%s %dx%d" % (record.get("arm"), int(timing["width"]), int(timing["height"]))
 
 
-def acceptance_strict_defects(record: Dict[str, Any], timing: Dict[str, Any]) -> List[str]:
+def acceptance_strict_defects(record: Dict[str, Any], timing: Dict[str, Any],
+                              arp_state: str = ACCEPTANCE_ARP) -> List[str]:
     """The extra bar an ACCEPTANCE cell has to clear, including refusing an unrecorded lane.
 
     :func:`cell_defects` is deliberately silent about a lane this build never recorded, because a
@@ -3533,7 +3585,10 @@ def acceptance_strict_defects(record: Dict[str, Any], timing: Dict[str, Any]) ->
     * the arm's levers are the shipped ones: ``hardware`` backend and ``voxel`` granularity for the
       voxel arm -- an owner ruling retired ``voxel_brick`` and the compute path as answers to the
       budget -- and no voxel lever at all for the mesh arm;
-    * the ARP mode is ``off``, which is the state the byte-identity requirement is written against;
+    * the ARP mode is the grid's own state: ``off`` for the criteria as written (the state the
+      byte-identity requirement is written against) or ``on`` for the ARP-on bar -- a grid that
+      could not name the feature under acceptance would not be able to measure the thing the 2.5 ms
+      ruling is about at all;
     * the number is a device timestamp from the frame encoder, and the picture is an acceptance
       picture: materials bound and drawn under the colour channel.
     """
@@ -3548,9 +3603,9 @@ def acceptance_strict_defects(record: Dict[str, Any], timing: Dict[str, Any]) ->
     if int(record.get("items") or 0) != ACCEPTANCE_LEAF_NODES:
         defects.append("acceptance needs the whole %d node set on the frame, this cell drew %d"
                        % (ACCEPTANCE_LEAF_NODES, int(record.get("items") or 0)))
-    if str(record.get("arp")) != ACCEPTANCE_ARP:
-        defects.append("acceptance is owed with ARP off, this cell ran arp=%s"
-                       % record.get("arp"))
+    if str(record.get("arp")) != str(arp_state):
+        defects.append("acceptance is owed with ARP %s, this cell ran arp=%s"
+                       % (arp_state, record.get("arp")))
     if int(timing.get("repeat") or 1) != 1:
         defects.append("acceptance is one pass of the draw set, this frame drew it %d times"
                        % int(timing.get("repeat") or 1))
@@ -3588,17 +3643,19 @@ def acceptance_strict_defects(record: Dict[str, Any], timing: Dict[str, Any]) ->
 
 def acceptance_cell_state(record: Optional[Dict[str, Any]],
                           timing: Optional[Dict[str, Any]],
-                          ceiling: float) -> Tuple[str, List[str]]:
+                          ceiling: float,
+                          arp_state: str = ACCEPTANCE_ARP) -> Tuple[str, List[str]]:
     """PASS / FAIL / INVALID for one acceptance cell, or MISSING when the sweep never filled it.
 
-    A PASS is the only state that may be repeated as "under 5 ms": it means the cell cleared every
-    :func:`cell_defects` rule, every :func:`acceptance_strict_defects` rule, and a device frame span
-    strictly under ``ceiling``. FAIL is a measured breach. INVALID and MISSING are not answers.
+    A PASS is the only state that may be repeated as "under the ceiling": it means the cell cleared
+    every :func:`cell_defects` rule, every :func:`acceptance_strict_defects` rule, and a device
+    frame span strictly under ``ceiling``. FAIL is a measured breach. INVALID and MISSING are not
+    answers.
     """
     if record is None or timing is None:
         return "MISSING", ["the sweep never produced this cell"]
     defects = list(cell_defects(record, timing))
-    defects.extend(acceptance_strict_defects(record, timing))
+    defects.extend(acceptance_strict_defects(record, timing, arp_state))
     # A PASS is the one state this harness lets a reader repeat as "under 5 ms", so it is held to the
     # evidence gates as well: three frames on a card someone else is using does not answer the criteria,
     # however clean the single frame that got timed was.
@@ -3614,7 +3671,7 @@ def acceptance_report(
         records: Sequence[Dict[str, Any]],
         verdicts: Sequence[Tuple[Dict[str, Any], Dict[str, Any], List[str]]],
         arms: Sequence[str], sizes: Sequence[Tuple[int, int]],
-        ceiling: float) -> Tuple[List[str], List[str], Dict[str, Any]]:
+        ceiling: float, arp_state: str = ACCEPTANCE_ARP) -> Tuple[List[str], List[str], Dict[str, Any]]:
     """The four-cell answer, its gap lines, and the JSON lane.
 
     One row per required cell, each naming what it drew and which instrument produced its number, so
@@ -3640,7 +3697,7 @@ def acceptance_report(
                    "size" % len(hits)]
         else:
             rec, timing = hits[0]
-            state, why = acceptance_cell_state(rec, timing, ceiling)
+            state, why = acceptance_cell_state(rec, timing, ceiling, arp_state)
         row = {"state": state, "defects": why}
         if rec is not None and timing is not None:
             audit = rec.get("draw_audit") or {}
@@ -3705,13 +3762,14 @@ def acceptance_exit(payload: Dict[str, Any]) -> Optional[int]:
 
 def acceptance_budget_lines(
         records: Sequence[Dict[str, Any]],
-        sizes: Sequence[Tuple[int, int]]) -> List[str]:
+        sizes: Sequence[Tuple[int, int]],
+        ceiling: float = ACCEPTANCE_CEILING_MS) -> List[str]:
     """The arithmetic of the ceiling, worked from what the cells drew and containing no new timing.
 
-    ``--acceptance`` prints this so a reader can see what 5 ms buys before the milliseconds matter:
-    the throughput each arm has to reach to fit. The workload numbers come from the cell's own audit
-    of the draw set, so the arithmetic describes the frame that will be timed rather than a quoted
-    asset summary. No millisecond figure measured on this machine appears in these lines.
+    ``--acceptance`` prints this so a reader can see what the ceiling buys before the milliseconds
+    matter: the throughput each arm has to reach to fit. The workload numbers come from the cell's
+    own audit of the draw set, so the arithmetic describes the frame that will be timed rather than
+    a quoted asset summary. No millisecond figure measured on this machine appears in these lines.
     """
     lines: List[str] = ["", "acceptance budget arithmetic (workload only, no timing taken here):"]
     seen = set()
@@ -3728,19 +3786,19 @@ def acceptance_budget_lines(
         seen.add(key)
         unit = "triangle" if arm == "mesh" else "voxel"
         plural = "triangles" if arm == "mesh" else "voxels"
-        rate = float(ACCEPTANCE_CEILING_MS) * 1000.0 * 1000.0 / float(work)
+        rate = float(ceiling) * 1000.0 * 1000.0 / float(work)
         lines.append("  %-7s %d instances from %d shared rows, %s %s" % (
             arm, int(audit.get("items") or rec.get("items") or 0),
             int(audit.get("rows") or rec.get("rows") or 0), format(work, ","), unit + "s"))
         lines.append("          %.3f ms / %s = %.3f ns per %s, i.e. %.0f M%s/s sustained "
                      "to fit the ceiling" % (
-                         ACCEPTANCE_CEILING_MS, format(work, ","), rate, unit,
-                         work / (ACCEPTANCE_CEILING_MS * 1000.0), plural))
+                         ceiling, format(work, ","), rate, unit,
+                         work / (ceiling * 1000.0), plural))
     for width, height in sizes:
         pixels = int(width) * int(height)
         lines.append("  %dx%d: %s texels, so the ceiling is %.3f ns per texel of frame" % (
             width, height, format(pixels, ","),
-            float(ACCEPTANCE_CEILING_MS) * 1000.0 * 1000.0 / float(max(1, pixels))))
+            float(ceiling) * 1000.0 * 1000.0 / float(max(1, pixels))))
     lines.append("  the recorded grid put the clears, resolves, copies and query readback under "
                  "0.01 ms of the frame")
     lines.append("  (tools/gpu_frame_time_baseline.json, verdict.biggest_single_attributable_cost), "
@@ -4013,6 +4071,93 @@ def stalled_timing(width: int, height: int, repeat: int, reason: str,
         "frames": done,
         "pngs": [str(row["png"]) for row in done if row.get("png")],
     }
+
+
+def measure_framing(controller: Any, renderer: Any, width: int, height: int,
+                    pixels: Optional[np.ndarray] = None) -> Dict[str, Any]:
+    """Render one frame and report the subject's span and coverage at the pose it was drawn at.
+
+    The SAME arithmetic ``tools/arp_visual_check.py`` grades a framing with: the mask is the
+    background model's, the box is that mask's crop box at cap 1.0, and the extent is the box's
+    larger side over its own frame side. Reused rather than copied so the two instruments cannot
+    disagree about what "the subject spans X of the frame" means -- a fill loop that counted zoom
+    steps against a different extent definition than the tool the targets were calibrated with
+    would converge on a different pose while claiming the same number.
+    """
+    if pixels is None:
+        # The controller owns the scene state: the draw set, the ARP flag and the camera reach
+        # the renderer ONLY through its push, and a frame rendered without one is whatever the
+        # renderer last held -- measured here as an EMPTY frame at the default ramp, which the
+        # background model then reads as 90% foreground (coverage 0.90173, box the whole frame)
+        # and a fill loop that walked the camera the wrong way off it. time_frames pushes the
+        # same items before its timed frames (line ~4187) for exactly this reason; the loop's
+        # probe frames need the same courtesy. The push is outside the timed bracket by
+        # construction: every frame this function draws belongs to the framing lane.
+        items = list(controller.render_items())
+        controller._push_to_renderer(renderer, items, width, height)
+        renderer.render()
+        pixels = renderer.read_pixels()
+    view, proj, _eye = controller.camera_matrices(width, height)
+    mask = harness._foreground_mask(np.asarray(pixels), view, proj)
+    box = _avc_crop_box(mask, max_area_fraction=1.0)
+    return {"extent": round(float(max(box["width"] / float(width),
+                                      box["height"] / float(height))), 4),
+            "coverage": round(float(mask.mean()), 5),
+            "box": list(box["box"])}
+
+
+def fill_framing(controller: Any, renderer: Any, width: int, height: int,
+                 target: float) -> Dict[str, Any]:
+    """Walk the camera in with ``camera zoom`` until the subject spans about ``target``.
+
+    The fill loop the acceptance picture tool drives, through this tool's own CLI verbs: it
+    measures the subject's own projected box out of the pixels it just rendered, turns the
+    shortfall into a step count with the shared :func:`zoom_steps`, drives ``camera zoom`` that
+    many times, and re-measures. It is a measurement and not an arithmetic fit because the
+    quantity that matters -- how much of the frame the subject occupies -- is not what
+    ``camera fit`` frames: that verb fits the ASSET's bounds, and a canopy 1.7 units tall inside
+    a 4 unit diagonal box lands at three per cent of a photograph. One zoom step is a 1/0.9
+    factor, so the loop closes on the target within its 2% band and then reports the pose it
+    actually captured at, because a report of the framing BEFORE the last correction would
+    describe a picture no state was ever drawn in.
+
+    Every frame this function renders is OUTSIDE the timed bracket: the caller runs it before
+    :func:`time_frames`, so the timed samples see a warm pipeline at the pose the loop chose and
+    the milliseconds are not moved by the loop's own frames.
+    """
+    try:
+        controller.run_line("camera fit")
+    except Exception as exc:
+        raise ProbeError("the fill loop could not reset the camera to the fit pose: %s"
+                         % _one_line(exc))
+    history: List[Dict[str, Any]] = []
+    steps_taken = 0
+    for _pass in range(max(1, int(_AVC_FIT_PASSES))):
+        record = measure_framing(controller, renderer, width, height)
+        steps = _avc_zoom_steps(record["extent"], target)
+        record["steps"] = int(max(-_AVC_MAX_ZOOM_STEPS, min(_AVC_MAX_ZOOM_STEPS, steps)))
+        history.append(record)
+        if record["steps"] == 0:
+            break
+        token = "1" if record["steps"] > 0 else "-1"
+        for _step in range(abs(record["steps"])):
+            try:
+                controller.run_line("camera zoom %s" % token)
+            except Exception as exc:
+                raise ProbeError("camera zoom refused mid fill: %s" % _one_line(exc))
+            steps_taken += 1
+    else:
+        if history and history[-1]["steps"]:
+            closing = measure_framing(controller, renderer, width, height)
+            closing["steps"] = 0
+            history.append(closing)
+    last = history[-1]
+    return {"mode": "fill", "target": round(float(target), 4),
+            "extent": last["extent"], "coverage": last["coverage"],
+            "zoom_steps": int(steps_taken), "passes": len(history),
+            "status": "camera walked in until the subject spanned about %.2f of the frame"
+                      % float(target),
+            "history": history}
 
 
 def time_frames(controller: Any, renderer: Any, width: int, height: int,
@@ -4818,7 +4963,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                              "size, tier D's 146 leaf placements, ARP off, materials bound, drawn "
                              "under base_color, one pass of the set, ceiling 5.000 ms, and the voxel "
                              "arm on the shipped 'hardware' backend at 'voxel' granularity. 'mesh' or "
-                             "'voxel0' asks for one arm's two cells instead of four. Every axis it "
+                             "'voxel0' asks for one arm's two cells instead of four. An explicit "
+                             "--arp on beside it aims the SAME pinned grid at the owner's ARP-on "
+                             "ruling instead (ceiling 2.500 ms, ARP-on frames only), which is the "
+                             "combination that answers the 2.5 ms bar; --arp auto/both is refused "
+                             "because the grid pins ONE state per run. Every axis it "
                              "pins is refused on the command line rather than overridden, so the "
                              "printed PASS cannot be detached from the workload that earned it. It "
                              "also implies --no-control: the textured voxel cells do not fit in one "
@@ -4830,6 +4979,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                              "weaker claim: it cannot show that the grammar accepted the picks.")
     parser.add_argument("--node-set", dest="node_set", default="leaves",
                         choices=("leaves", "all"))
+    parser.add_argument("--fill", type=float, default=0.0, metavar="TARGET",
+                        help="walk the camera in with 'camera zoom' until the subject spans about "
+                             "TARGET of the frame -- 0.8 is the filling framing the second "
+                             "measurement set of this wave is quoted at, and 0 (the default) keeps "
+                             "the shipped 'camera fit' pose, which on tier D spans about a third "
+                             "of the frame and COVERS about 3%% of it: a millisecond figure from "
+                             "that pose prices a frame that is mostly sky, and the tools that "
+                             "judge picture content quote a filling one. The loop renders, "
+                             "measures the subject's own projected box, converts the shortfall "
+                             "into 'camera zoom' steps and re-measures the pose it actually "
+                             "captured at; the record and the printed rows carry the achieved "
+                             "extent and coverage beside the milliseconds, so a quoted span says "
+                             "what picture it timed. Refused under --acceptance: the grid is a "
+                             "pinned pose too.")
     parser.add_argument("--arp", default="auto", choices=("auto", "off", "on", "both"),
                         help="ARP modes to run; 'auto' runs both when this tree has "
                              "set_arp_enabled and says so when it does not")
@@ -4910,18 +5073,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     named_flags = _explicit_flags(args.argv_seen)
     if args.acceptance:
+        # The grid's ARP state, decided BEFORE the pins: see acceptance_grid_target -- an
+        # explicit ``--arp on`` aims the pinned discipline at the owner's ARP-on ceiling
+        # instead of being refused, and the ceiling travels with the state.
+        grid_arp, grid_ceiling, arp_refusal = acceptance_grid_target(
+            args.arp, "--arp" in named_flags)
+        if arp_refusal:
+            print("gpu_frame_time: %s" % arp_refusal, file=sys.stderr)
+            return EXIT_USAGE
         # Pin, and refuse a contradiction instead of quietly winning it. An acceptance PASS that came
-        # from --ceiling 20 or --granularity voxel_brick is not the answer the criteria asked for, and
+        # from --granularity voxel_brick is not the answer the criteria asked for, and
         # a caller who is told "pinned" rather than "refused" has no signal that they asked twice.
         arm_want = list(ACCEPTANCE_ARMS) if args.acceptance == "both" else [args.acceptance]
         pins = (
             ("--arm", list(args.arm or []), arm_want if args.arm else None),
             ("--node-set", args.node_set, ACCEPTANCE_NODE_SET),
-            ("--arp", args.arp, ACCEPTANCE_ARP),
             ("--backend", args.backend, ACCEPTANCE_BACKEND),
             ("--granularity", args.granularity, ACCEPTANCE_GRANULARITY),
             ("--sizes", args.sizes, ",".join(ACCEPTANCE_SIZES)),
-            ("--ceiling", args.ceiling, ACCEPTANCE_CEILING_MS),
+            ("--ceiling", args.ceiling, grid_ceiling),
             ("--repeat", args.repeat, 1),
             ("--asset", args.asset, ACCEPTANCE_ASSET),
             ("--channel", args.channel, PICTURE_CHANNEL),
@@ -4939,7 +5109,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                            ("--allow-replica",
                             "the shape replica is not the shipped bake"),
                            ("--direct-draw",
-                            "the acceptance cells are driven through the CLI grammar")):
+                            "the acceptance cells are driven through the CLI grammar"),
+                           ("--fill",
+                            "the acceptance grid's pose is pinned too; the criteria are measured "
+                            "at the shipped camera-fit framing, and a filling pose is what "
+                            "--fill WITHOUT --acceptance is for")):
             if flag in named_flags:
                 print("gpu_frame_time: --acceptance cannot run with %s: %s." % (flag, note),
                       file=sys.stderr)
@@ -4949,10 +5123,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not named_flags.intersection({"--sizes"}):
             args.sizes = ",".join(ACCEPTANCE_SIZES)
         args.node_set = ACCEPTANCE_NODE_SET
-        args.arp = ACCEPTANCE_ARP
+        args.arp = grid_arp
         args.backend = ACCEPTANCE_BACKEND
         args.granularity = ACCEPTANCE_GRANULARITY
-        args.ceiling = ACCEPTANCE_CEILING_MS
+        args.ceiling = grid_ceiling
         args.repeat = 1
         args.asset = ACCEPTANCE_ASSET
         args.channel = PICTURE_CHANNEL
@@ -4973,6 +5147,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return EXIT_USAGE
     if not sizes:
         print("no sizes given", file=sys.stderr)
+        return EXIT_USAGE
+    if args.fill < 0.0 or args.fill > 1.0:
+        print("--fill must be 0 (keep the camera-fit pose) or a target in (0, 1] for the share "
+              "of the frame the subject should span, not %r" % args.fill, file=sys.stderr)
         return EXIT_USAGE
     arms = args.arm or ["mesh", "voxel0"]
     # The three swept name lists are validated here, against the render layer that owns them and
@@ -5171,6 +5349,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     }
                     for width, height in sizes:
                         renderer.resize(width, height)
+                        # The camera knob, applied per size: the extent the subject spans moves
+                        # with the aspect, so each size is walked in from the fit pose afresh.
+                        # The loop's frames sit OUTSIDE the timed bracket.
+                        framing: Optional[Dict[str, Any]] = None
+                        if args.fill > 0:
+                            framing = fill_framing(controller, renderer, width, height,
+                                                   args.fill)
                         # The switch tokens go into the PNG name: four voxel arms share one arm
                         # name here, and a photographed frame whose settings are unknown is no
                         # evidence of anything.
@@ -5187,6 +5372,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                              repeat=max(1, int(args.repeat)), control=control,
                                              materials=materials, channel=wanted_channel,
                                              map_timeout=args.map_timeout)
+                        # What the timed frames actually covered, stated per cell rather than
+                        # left to be inferred from a coverage column: at the default pose the
+                        # subject spans about a third of the frame and covers about 3% of it,
+                        # and a millisecond figure quoted from that pose prices a frame that is
+                        # mostly sky. A --fill run records the loop's own closing measure.
+                        timing["framing"] = framing or {
+                            "mode": "camera fit", "target": None,
+                            "extent": (timing.get("picture") or {}).get("subject_extent"),
+                            "coverage": (timing.get("picture") or {}).get("coverage"),
+                            "zoom_steps": 0, "passes": 0,
+                            "status": "framing left on the shipped camera fit (the acceptance "
+                                      "baseline pose); the timed frames cover what this extent "
+                                      "says"}
                         if timing.get("map_stall"):
                             # Loud where a silent process was before: the size that stalled, and
                             # the ledger that says why, as soon as the cell is over.
@@ -5254,7 +5452,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     acceptance_gaps: List[str] = []
     if args.acceptance:
         acceptance_lines, acceptance_gaps, acceptance_payload = acceptance_report(
-            records, verdicts, arms, sizes, args.ceiling)
+            records, verdicts, arms, sizes, args.ceiling,
+            args.arp if args.arp in ("on", "off") else ACCEPTANCE_ARP)
     provenance = build_provenance(args, records, args.ceiling)
     payload = {"machine": info, "ceiling_ms": args.ceiling,
                "materials_bound": int(info["materials_bound"]),
@@ -5317,22 +5516,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                   _cell_head(record), record["node_set"], record["items"], record["rows"],
                   record["triangles"], record["voxels"], _setting_cell(record),
                   " / ".join(used) or "unreported"))
+        for timing in cell_sizes:
+            framing = timing.get("framing") or {}
+            print("%s %dx%d timed pose: %s -- subject spans %s of the frame, coverage %s%s" % (
+                _cell_head(record), timing.get("width"), timing.get("height"),
+                framing.get("mode") or "unrecorded", framing.get("extent"),
+                framing.get("coverage"),
+                "" if framing.get("target") is None
+                else " (target %.2f)" % float(framing["target"])))
     print("")
     print(format_table(records, args.ceiling))
     if args.acceptance:
         required = len(acceptance_required_cells(arms, sizes))
+        grid_arp = args.arp if args.arp in ("on", "off") else ACCEPTANCE_ARP
+        grid_ruling = ("the state the byte-identity requirement is written against"
+                       if grid_arp == ACCEPTANCE_ARP else
+                       "the owner's ARP-on ceiling ruling (2.5 ms, ARP-on frames only)")
         print("")
         print("ACCEPTANCE GRID -- %d cells, ceiling %.3f ms on gpu_ms (the device timestamp bracket "
-              "of the '%s' encoder), tier D's %d leaf placements, arp %s, backend %s, granularity %s, "
-              "channel %s, materials bound, one pass of the set" % (
-                  required, args.ceiling, frame_encoder_for(ACCEPTANCE_ARP),
-                  ACCEPTANCE_LEAF_NODES, ACCEPTANCE_ARP,
+              "of the '%s' encoder), tier D's %d leaf placements, arp %s (%s), backend %s, "
+              "granularity %s, channel %s, materials bound, one pass of the set" % (
+                  required, args.ceiling, frame_encoder_for(grid_arp),
+                  ACCEPTANCE_LEAF_NODES, grid_arp, grid_ruling,
                   ACCEPTANCE_BACKEND, ACCEPTANCE_GRANULARITY, PICTURE_CHANNEL))
         print("  a PASS is the only state that answers the criteria. FAIL is a measured breach; "
               "INVALID means the cell proves nothing and MISSING means the sweep never ran it.")
         for line in acceptance_lines:
             print(line)
-        for line in acceptance_budget_lines(records, sizes):
+        for line in acceptance_budget_lines(records, sizes, args.ceiling):
             print(line)
     print(defect_lines(records))
     print(certification_lines(records, args.ceiling, verdict_contradictions(payload)))
