@@ -41,16 +41,33 @@ stage. ``PostStage`` now records the unjittered ``proj * view`` of the frame tha
 read slot and binds its own copy of the camera block for the TAA pass, so no caller can
 silently turn the temporal pass into a copy of the current frame.
 
+The third thing this file pins is what the audit that opened the lane could not: a still
+camera's frame now STOPS. ``cs_taa`` keeps the schedule while the accumulation window is
+filling and then hands a texel whose reprojection landed back on its own slot on untouched,
+which is the only way a still view can produce a still image without a motion vector -- the
+ceiling ``w = min(taa.history, 1 - 1/frames)`` left 1 - taa.history of every fresh jittered
+sample in the frame forever, measured at 1.54 luma codes of residual at the shipped 0.85 and
+1.40 at 0.98, unmoved by ``taa.clamp`` from 0.35 to 2.0. Getting there also needed the alpha
+lane to mean coverage rather than the composite's alpha, which the shading pass leaves at 1.0
+even where nothing was hit: a still camera at 1280x720 alternated 1.3% of its texels between
+the shipped background and pure black with a period of exactly two frames, all of it on
+alpha-tested leaf silhouettes, and that is the residue
+``test_the_coverage_lane_counts_geometry_and_not_the_empty`` and
+``test_the_settled_frame_is_still_a_picture_of_the_scene`` hold down in both directions. A
+still frame is worthless as evidence if the picture is gone, and an earlier draft of the
+coverage lane inverted exactly that.
+
 Two tiers, split the way ``tests/test_advrender_determinism.py`` splits:
 
-* host tier, no device, always runs -- the lane arithmetic and the wiring.
+* host tier, no device, always runs -- the lane arithmetic, the wiring, and the reprojection
+  round trip that decides whether a texel counts as still.
 * ``ATREEVIEWER_FULL=1`` tier, gated in ``setUp`` -- pictures.
 
 The picture cases measure relations between arms of one rig -- a byte comparison against an arm
 that should agree, a ratio between a blending weight and a non-blending one, a distance to an
 average -- and the levels those relations have to land on are pinned in bands, each band with the
 failure mode named on both sides of it: the ceiling is a blend that reaches nothing and the floor
-is an accumulator that never admits a fresh sample. The floors and ceilings were read off the same
+is a window that closed before it was full. The floors and ceilings were read off the same
 rig at 480x300 with 14 frames per arm, on the fixed build, and are quoted with the margin the
 broken build sat outside.
 """
@@ -128,14 +145,12 @@ def _luma(px):
     return (0.2126 * a[..., 0] + 0.7152 * a[..., 1] + 0.0722 * a[..., 2]) * 255.0
 
 
-def _view_proj(degrees):
-    """The rig camera turned ``degrees`` about world z: a move, not a jump.
+def _orbit_view(eye, degrees):
+    """The look-at-the-origin view from ``eye``, turned ``degrees`` about world z.
 
-    Built here rather than through ``OrbitCamera`` because the case needs a delta it can
-    state: this is 0.003 of a view matrix element, which post.py's own ``JUMP_VIEW_MAX``
-    (0.05) calls a dolly.
+    Shared by the picture rig's ``_view_proj`` and the host tier's reprojection round
+    trip, so the move the freeze has to survive is one spelling and not two.
     """
-    view, proj, eye = _channels()._STATE["cube_camera"]
     eye = np.asarray(eye, np.float64)
     angle = np.radians(float(degrees))
     rot = np.array([[np.cos(angle), -np.sin(angle), 0.0],
@@ -151,6 +166,30 @@ def _view_proj(degrees):
     out[1, :3] = up
     out[2, :3] = -forward
     out[:3, 3] = -out[:3, :3] @ new_eye
+    return out, new_eye
+
+
+def _window_span(history):
+    """How many samples ``cs_taa`` waits for before it freezes a still texel.
+
+    The host spelling of the shader's ``span`` -- the same expression
+    ``PostStage.encode`` counts down, so a test can say "the window this weight wants"
+    without reading it off a counter that a pin may have moved.
+    """
+    capped = min(float(history), 0.999)
+    return max(arp_post.CONVERGENCE_FLOOR,
+               int(np.floor(1.0 / max(1.0e-3, 1.0 - capped))) + 1)
+
+
+def _view_proj(degrees):
+    """The rig camera turned ``degrees`` about world z: a move, not a jump.
+
+    Built here rather than through ``OrbitCamera`` because the case needs a delta it can
+    state: this is 0.003 of a view matrix element, which post.py's own ``JUMP_VIEW_MAX``
+    (0.05) calls a dolly.
+    """
+    _view, proj, eye = _channels()._STATE["cube_camera"]
+    out, new_eye = _orbit_view(eye, degrees)
     return out.astype(np.float32), np.asarray(proj, np.float32), new_eye
 
 
@@ -369,6 +408,165 @@ class TestTaaReprojectionHost(unittest.TestCase):
                       "the guard no longer clamps the reprojection into the box this case "
                       "measures it against")
 
+    # -- the freeze ---------------------------------------------------------
+
+    def _still_band(self):
+        """``ARP_TAA_STILL_TEXELS`` read off the shader, and the constants tied to it."""
+        source = _text(POST_SHADER)
+        match = re.search(r"const ARP_TAA_STILL_TEXELS: f32 = ([0-9.eE+-]+);", source)
+        self.assertIsNotNone(match, "cs_taa's still-band constant is gone, so the freeze "
+                                    "that lets a static view settle has no number")
+        cap = re.search(r"const ARP_TAA_FRAMES_CAP: f32 = ([0-9.eE+-]+);", source)
+        self.assertIsNotNone(cap, "the shader no longer spells post.py's frame cap, so the "
+                                  "window the freeze waits for is two numbers")
+        self.assertEqual(float(arp_post.FRAMES_CAP), float(cap.group(1)),
+                         "post.py caps the countdown at %s while cs_taa caps its window at "
+                         "%s: past the host cap the sample count stops and the freeze can "
+                         "never arrive on schedule"
+                         % (arp_post.FRAMES_CAP, cap.group(1)))
+        body = _body(source, "fn cs_taa")
+        flat = re.sub(r"\s+", " ", body)
+        self.assertIn("max(%d.0, floor(1.0 / max(1.0e-3, 1.0 - min(par.taa_history, 0.999)))"
+                      " + 1.0)" % arp_post.CONVERGENCE_FLOOR, flat,
+                      "cs_taa's window is no longer the expression post.py counts down "
+                      "(CONVERGENCE_FLOOR %d), so the frame that empties the countdown is "
+                      "not the frame that freezes" % arp_post.CONVERGENCE_FLOOR)
+        return float(match.group(1))
+
+    def _travel(self, degrees, width=700, height=700, jitter=(0.37, -0.21)):
+        """The texel distance ``cs_taa``'s round trip lands off its own slot, per texel.
+
+        The host form of the arithmetic in ``arp_post_base_world`` plus the
+        ``prev_view_proj`` multiply: this frame's SHEARED inverse against the previous
+        frame's UNJITTERED product, both read back out of packed blocks so the float32
+        rounding is the one the GPU sees. Both frames of a zero-degree move are the same
+        camera, which is what makes the still reading a round trip and not a comparison.
+        """
+        _lanes, _view, proj = self._block(jitter=jitter)
+        eye = (0.3, -1.2, 2.5)
+        view, _eye = _orbit_view(eye, 0.0)
+        prev_view, prev_eye = _orbit_view(eye, degrees)
+        here = np.frombuffer(arp_abi.pack_camera(
+            view, proj, eye, 3.0, width, height, jitter, 4, 0.1, 60.0, 0.02),
+            np.float32)
+        there = np.frombuffer(arp_abi.pack_camera(
+            prev_view, proj, tuple(prev_eye), 3.0, width, height, (0.0, 0.0), 4,
+            0.1, 60.0, 0.02), np.float32)
+        inv = here[48:64].reshape(4, 4).T.astype(np.float32)
+        prev = arp_post.unjittered_view_proj(there).reshape(4, 4).T
+        jx, jy = np.float32(here[88]), np.float32(here[89])
+        out = []
+        for cx in range(3, width - 3, 53):
+            for cy in range(3, height - 3, 47):
+                for depth in (0.13, 0.5, 0.97):
+                    centre = np.array([np.float32(cx) + np.float32(0.5) + jx,
+                                       np.float32(cy) + np.float32(0.5) + jy,
+                                       np.float32(depth), np.float32(1.0)], np.float32)
+                    ndc = np.array([np.float32(2.0) * centre[0] / np.float32(width)
+                                    - np.float32(1.0),
+                                    np.float32(1.0) - np.float32(2.0) * centre[1]
+                                    / np.float32(height),
+                                    np.float32(depth), np.float32(1.0)], np.float32)
+                    back = inv @ ndc
+                    world = (back[:3] / back[3]).astype(np.float32)
+                    home = (prev @ np.append(world, np.float32(1.0))).astype(np.float32)
+                    u = home[0] / home[3] * np.float32(0.5) + np.float32(0.5)
+                    v = np.float32(0.5) - home[1] / home[3] * np.float32(0.5)
+                    land = np.array([u * np.float32(width), v * np.float32(height)],
+                                    np.float32)
+                    out.append(float(np.hypot(
+                        land[0] - (cx + 0.5), land[1] - (cy + 0.5))))
+        return np.asarray(out, np.float64)
+
+    def test_a_still_camera_reprojects_onto_its_own_texel(self):
+        """The freeze's condition, measured from the host side of the shader's maths.
+
+        ``cs_taa`` hands a texel's history on untouched only when the reprojection lands
+        back inside ``ARP_TAA_STILL_TEXELS`` of the slot it started in, so the number has
+        to be (a) reachable by a still camera and (b) unreachable by an orbit. Both come
+        out of the same round trip here, and the still half is the stronger claim: the
+        frame's own shear is folded into ``inv_view_proj`` and added back by
+        ``arp_post_base_world``, so it cancels, and what is left of a still camera's
+        travel is float32 rounding in one matrix product and its inverse.
+
+        Measured on this helper at 700x700 over 630 texels (every 53rd by every 47th, at
+        window depths 0.13, 0.5 and 0.97) with the shear of the rig's own fixture,
+        (0.37, -0.21) texels: the still camera round trips 0 to 0.000148 texels, median
+        0.000042 -- rounding in one float32 matrix and its inverse, three hundred times
+        inside the band. The 0.25 degree orbit that ``MOVE_AT`` performs medians 0.624
+        texels with 1.75% of texels (those facing the rotation axis) still inside the band,
+        and a two degree orbit medians 4.99 with none inside it.
+        """
+        band = self._still_band()
+        self.assertLess(band, 0.25,
+                        "the still band is wide enough that a sub-texel dolly counts as "
+                        "settled, which is where a frozen history would start holding an "
+                        "old view")
+        still = self._travel(0.0)
+        self.assertLess(float(still.max()), band,
+                        "a still camera's reprojection travels %.6f texels at its worst, "
+                        "outside the %.3f the freeze waits for, so no view ever settles"
+                        % (float(still.max()), band))
+        self.assertLess(float(np.median(still)), 1.0e-3,
+                        "the still round trip is no longer rounding only (%.6f texels "
+                        "median, %.6f worst): the shear is being cancelled twice, or not "
+                        "at all" % (float(np.median(still)), float(still.max())))
+        dolly = self._travel(0.25)
+        self.assertGreater(float(np.median(dolly)), band,
+                           "the median texel of a 0.25 degree orbit round trips inside the "
+                           "still band (%.6f of %.3f), so the freeze would settle a moving "
+                           "view onto the frame it started from"
+                           % (float(np.median(dolly)), band))
+        self.assertLess(float(np.mean(dolly < band)), 0.05,
+                        "a 0.25 degree orbit leaves %.4f of the frame inside the still band, "
+                        "so most of a moving picture is being frozen where it should be "
+                        "blending" % float(np.mean(dolly < band)))
+        orbit = self._travel(2.0)
+        self.assertGreater(float(np.median(orbit)), 1.0,
+                           "a two degree orbit round trips %.4f texels from its own slot, "
+                           "which is not a move the temporal pass can be blamed for "
+                           "holding" % float(np.median(orbit)))
+
+    def test_the_coverage_lane_counts_geometry_and_not_the_empty(self):
+        """The one line whose inversion turns the picture into its own background.
+
+        ``cs_taa``'s alpha lane is the share of the window this slot was covered in, and
+        ``fs_tone_bg`` mixes the shipped ramp UNDER the accumulated colour by that share.
+        Both directions have to be spelled: ``arp_post_is_sky`` is the FAR plane, so a
+        ``select`` that puts 1.0 on the sky arm hands the ramp to every leaf and the
+        accumulation to every empty, and the frame goes quietly wrong -- byte-stable, which
+        is the symptom the settle measurement is supposed to reward. An earlier draft of
+        this lane had exactly that inversion, and the only reason it was caught is that the
+        ``taa.history`` 0.0 arm stopped moving by a factor of nine, which no assertion in
+        this file was written to notice. Hence the picture pins in
+        ``test_a_still_view_freezes_only_when_its_window_is_full``.
+        """
+        source = _text(POST_SHADER)
+        taa = _body(source, "fn cs_taa")
+        self.assertIn("select(1.0, 0.0, arp_post_is_sky(window))", taa,
+                      "the coverage lane is 1.0 on the sky: the history would accumulate "
+                      "empties and the tone pass would paint the ramp over geometry")
+        self.assertIn("let aw = covered * fresh;", taa,
+                      "the fresh sample is no longer admitted in proportion to this "
+                      "frame's coverage, so an empty sample averages its colour in")
+        bg = _body(source, "fn fs_tone_bg")
+        self.assertIn("mix(ramp, shown.rgb, clamp(shown.a, 0.0, 1.0))", bg,
+                      "the ramp is back on top of the accumulated colour instead of under "
+                      "it, which is the display slot arguing with the history slot")
+        self.assertEqual(bg.count("return finalize("), bg.count("return "),
+                         "the background entry point has a return that does not encode to "
+                         "the display, so one of its branches bypasses srgb_target")
+        for name in ("fn fs_tone", "fn fs_tone_bg"):
+            entry = re.sub(r"//[^\n]*", "", _body(source, name))
+            self.assertIn("arp_post_tone_body(frag)", entry,
+                          "%s no longer shares the tone arithmetic with the other entry "
+                          "point, so the two routes have become two curves" % name)
+            self.assertIn("arp_post_ctl.srgb_target", entry,
+                          "%s stopped passing the display rule to finalize" % name)
+            self.assertNotIn("linear_to_srgb", entry,
+                             "%s encodes the display itself, so the curve is applied twice "
+                             "or the srgb_target rule is bypassed" % name)
+
 
 class TestTaaHistoryFrame(unittest.TestCase):
     """Actual pictures from the determinism rig: skipped without FULL or a device."""
@@ -393,12 +591,15 @@ class TestTaaHistoryFrame(unittest.TestCase):
         base.update(over)
         return base
 
-    def arm(self, name, prev=None, move=False, **over):
+    def arm(self, name, prev=None, move=False, spin=0.0, **over):
         """One rendered stack, cached for the whole module: ``name`` keys the cache.
 
-        An arm is ``RUN_FRAMES`` reads of one camera, optionally with the caller's
-        ``prev_view_proj`` forced to a chosen spelling and optionally with a single small
-        camera move at ``MOVE_AT``.
+        An arm is ``RUN_FRAMES`` reads, optionally with the caller's ``prev_view_proj``
+        forced to a chosen spelling, with a single small camera move at ``MOVE_AT``, or
+        with ``spin`` degrees of orbit added at EVERY read from the second one -- which is
+        the only way this rig can ask for a view whose accumulation window never closes,
+        since ``advrender/pipeline.py`` treats any ``camera_revision`` change as a history
+        reset and a one-frame move therefore restarts from a single sample.
         """
         cache = _ARMS
         if name in cache:
@@ -412,9 +613,13 @@ class TestTaaHistoryFrame(unittest.TestCase):
                 np.asarray(camera["proj"]) @ np.asarray(camera["view"]))
         frames = []
         holds = []
+        needed = []
         for index in range(RUN_FRAMES):
             if move and index == MOVE_AT:
                 view, proj, eye = _view_proj(0.25)
+                renderer.set_camera(view, proj, eye)
+            if spin and index:
+                view, proj, eye = _view_proj(spin * index)
                 renderer.set_camera(view, proj, eye)
             renderer.render()
             frames.append(np.array(renderer.read_pixels(refresh=True), np.uint8))
@@ -423,8 +628,9 @@ class TestTaaHistoryFrame(unittest.TestCase):
                        for value in (block.get("stages") or {}).values()
                        if isinstance(value, dict) and "history_frames" in value)
             holds.append(int(held.pop()) if len(held) == 1 else -1)
+            needed.append(int(block.get("convergence_frames", -1)))
         renderer.dispose()
-        out = {"pixels": np.stack(frames), "holds": holds,
+        out = {"pixels": np.stack(frames), "holds": holds, "needed": needed,
                "luma": np.stack([_luma(f) for f in frames])}
         cache[name] = out
         return out
@@ -459,6 +665,19 @@ class TestTaaHistoryFrame(unittest.TestCase):
     # -- measures ---------------------------------------------------------
 
     @staticmethod
+    def byte_pairs(arm):
+        """Per-pair count of texels whose RGBA changed at all -- the settle floor.
+
+        ``pair_changes`` measures luma by more than two codes, which is the right unit for
+        "is the picture flickering" and the wrong one for "did anything move": a coverage
+        lane still filling changes a stored alpha every frame long after the colour has
+        stopped, and a still view that is not settling has to be visible in both.
+        """
+        px = arm["pixels"]
+        return [int(np.count_nonzero(np.any(px[i] != px[i - 1], axis=-1)))
+                for i in range(1, len(px))]
+
+    @staticmethod
     def pair_changes(arm, first=1):
         """Per-pair share of texels that moved by more than 2 luma codes."""
         luma = arm["luma"]
@@ -486,26 +705,37 @@ class TestTaaHistoryFrame(unittest.TestCase):
         (85113 texels of 490000 on the cherry, mean 4.17 luma) and the reversed one was the
         default. Now the TAA pass never reads the caller's lane, so they must be the same
         bytes.
+
+        The comparison runs at ``taa.history`` 0.98 and not at the shipped 0.85, because a
+        frozen texel is copied from its own slot and never multiplies anything: on a settled
+        arm the three spellings agree for the wrong reason. At 0.98 the window (51 samples)
+        outlasts the arm (45), so every read reprojects, and the case below checks that it
+        actually did -- the arm has to move on at least 3000 texels per pair, which is what a
+        live reprojection of a jittered raster looks like.
         """
-        plain = self.arm("plain")["pixels"]
-        reversed_lane = self.arm("reversed", prev=REVERSED)["pixels"]
-        correct_lane = self.arm("correct", prev=CORRECT)["pixels"]
-        self.assertTrue(np.array_equal(plain, reversed_lane),
-                        "a caller that hands view @ proj still decides the picture: the "
-                        "stage's record is not reaching the pass (%d texels differ)"
-                        % int(np.count_nonzero(np.any(plain != reversed_lane, axis=3))))
-        self.assertTrue(np.array_equal(plain, correct_lane),
-                        "a caller that hands the correct matrix still decides the picture "
-                        "(%d texels differ)"
-                        % int(np.count_nonzero(np.any(plain != correct_lane, axis=3))))
+        over = {"taa.history": 0.98}
+        plain = self.arm("lane_plain98", **over)["pixels"]
+        reversed_lane = self.arm("lane_reversed98", prev=REVERSED, **over)["pixels"]
+        correct_lane = self.arm("lane_correct98", prev=CORRECT, **over)["pixels"]
+        self.assertGreater(min(self.byte_pairs(self.arm("lane_plain98", **over))), 3000,
+                           "the arm these three are compared on is nearly motionless, so "
+                           "the byte equality below is the freeze and not the reprojection")
+        for name, other in (("view @ proj", reversed_lane), ("proj @ view", correct_lane)):
+            self.assertTrue(np.array_equal(plain, other),
+                            "a caller that hands %s still decides the picture: the stage's "
+                            "record is not reaching the pass (%d texels differ)"
+                            % (name, int(np.count_nonzero(
+                                np.any(plain != other, axis=3)))))
 
     def test_the_history_weight_is_a_live_switch(self):
         """The inert-switch fingerprint that says whether history is being read at all.
 
         ``taa.history`` 0.0 makes the blend a straight copy of the current frame, so the two
-        arms can only agree if nothing is blending. Measured on this rig after the fix: 9.0%
-        of texels and 1.09 luma mean apart. Measured on the shipped renderer with the broken
-        lane: 0.21% and 0.06 luma, which is the same picture twice.
+        arms can only agree if nothing is blending. Measured on this rig: 4.17% of texels and
+        0.51 luma mean apart at the last read. Measured on the shipped renderer with the
+        broken lane: 0.21% and 0.06 luma, which is the same picture twice. The gap between the
+        two arms is wider than the frozen arm's distance to either, which is the point -- the
+        switch changes the frame, and the change is the accumulation, not the schedule.
         """
         off = self.arm("history0", **{"taa.history": 0.0})["pixels"]
         high = self.arm("history098", **{"taa.history": 0.98})["pixels"]
@@ -577,23 +807,24 @@ class TestTaaHistoryFrame(unittest.TestCase):
         away, which is the flat picture the owner reported. The parameter is now slack ADDED to
         the plain box (``extent + extent * max(taa.clamp, 0.05)`` in ``cs_taa``), and a
         converged history sits inside the plain box already, so nothing is cut away. Measured
-        after the fix, every arm at ``taa.history`` 0.98 over the same ``pairs[2:]`` window,
-        against the ``taa.history`` 0.0 arm of 0.044662:
+        now, every arm at ``taa.history`` 0.98 over the same ``pairs[2:]`` window, against the
+        ``taa.history`` 0.0 arm of 0.044662 -- the same arms, after cs_taa stopped injecting
+        the black of an empty sample into every edge:
 
-            ``taa.clamp`` 0.05 (published floor) -> ratio 0.1675
-            ``taa.clamp`` 0.35 (shipped)         -> ratio 0.1689
-            ``taa.clamp`` 0.5                    -> ratio 0.1709
-            ``taa.clamp`` 1.0                    -> ratio 0.1796
-            ``taa.clamp`` 2.0 (top of the range)  -> ratio 0.1887
+            ``taa.clamp`` 0.05 (published floor) -> ratio 0.0096
+            ``taa.clamp`` 0.35 (shipped)         -> ratio 0.0069
+            ``taa.clamp`` 2.0 (top of the range)  -> ratio 0.0052
 
-        Flat, and rising very slightly: the wider box keeps a little more of the history's own
-        residual drift, which is what a guard that rejects almost nothing on a still camera
-        looks like. The published range spans 0.021 of ratio where the shrink form spanned
-        0.320, and the shipped rung is 0.169 where it read 0.795. The last two assertions keep
-        the flatness from being an ignored parameter: the end rungs are different pictures
-        (0.38% of texels by more than 2 luma codes, mean 0.21), so ``taa.clamp`` does reach the
-        pass, and an arm that mixes no history is still byte-identical across box widths, which
-        is the identity the denominator above depends on.
+        Flat, and falling very slightly, which is the direction a guard that binds less should
+        move: what the residual is made of is the few texels where the reprojection lands off
+        its own slot, and every clamp pulls the stored colour onto a box face that changes with
+        the frame's phase, so a wider box is a box that moves the value less. The published
+        range spans 0.0045 of ratio where the shrink form spanned 0.320, and the shipped rung
+        is 0.0069 where it read 0.795. Two assertions keep the flatness from being an ignored
+        parameter: the end rungs are different pictures (0.14% of texels by more than 2 luma
+        codes, 2187 texels at any byte), so ``taa.clamp`` does reach the pass, and an arm that
+        mixes no history is still byte-identical across box widths, which is the identity the
+        denominator above depends on.
         """
         raw = float(np.mean(self.pair_changes(
             self.arm("history0", **{"taa.history": 0.0}))[2:]))
@@ -623,15 +854,16 @@ class TestTaaHistoryFrame(unittest.TestCase):
                         "reads as convergence is a blur of the current frame"
                         % ratio["shipped"])
         spread = ratio["top"] - ratio["floor"]
-        self.assertLess(spread, 0.15,
+        self.assertLess(abs(spread), 0.05,
                         "widening the slack from the published floor to the top of the range "
-                        "moved the quieting ratio by %.4f, which is the shrink form's 0.320 "
-                        "coming back: taa.clamp is scaling the box toward its centre instead "
-                        "of adding to it" % spread)
-        self.assertGreater(spread, 0.0,
-                           "the widest box the parameter accepts quiets no less than the "
-                           "narrowest (%.4f against %.4f), so a slack this large cannot be "
-                           "reaching the guard at all" % (ratio["top"], ratio["floor"]))
+                        "moved the quieting ratio by %.4f, which is more than the whole "
+                        "residual: taa.clamp is deciding the blend rather than trimming a "
+                        "guard (the shrink form spanned 0.320)" % spread)
+        self.assertLess(ratio["top"], ratio["shipped"],
+                        "the widest box the parameter accepts quiets no MORE than the shipped "
+                        "one (%.4f against %.4f), so the box is being scaled toward its centre "
+                        "again and a wide slack is cutting the history back to the local mean"
+                        % (ratio["top"], ratio["shipped"]))
         tight_px = self.arm("clamp005h098", **{
             "taa.history": 0.98, "taa.clamp": 0.05})["pixels"][-1]
         top_px = self.arm("clamp2h098", **{"taa.history": 0.98, "taa.clamp": 2.0})["pixels"][-1]
@@ -640,91 +872,289 @@ class TestTaaHistoryFrame(unittest.TestCase):
                            "the two end rungs of taa.clamp are the same picture, so the "
                            "flatness above is an ignored parameter and not a guard that "
                            "barely binds")
+        self.assertGreater(int(np.count_nonzero(np.any(tight_px != top_px, axis=-1))), 500,
+                           "the end rungs differ on so few bytes that the ratio band above "
+                           "is measuring one texel rather than a guard")
         self.assertTrue(np.array_equal(
             self.arm("clamp005h0", **{"taa.history": 0.0, "taa.clamp": 0.05})["pixels"],
             self.arm("clamp2h0", **{"taa.history": 0.0, "taa.clamp": 2.0})["pixels"]),
             "the box width moved a frame that mixes no history, so taa.clamp reaches past "
             "the reprojection and the ratios above measure nothing")
 
+    # -- the freeze ---------------------------------------------------------
+
+    def test_a_still_view_freezes_only_when_its_window_is_full(self):
+        """The new half of the blend rule: the window closes, and then the texel stops.
+
+        ``cs_taa`` hands a texel's history on untouched once ``frames`` reaches the same
+        ``max(CONVERGENCE_FLOOR, floor(1 / (1 - taa.history)) + 1)`` the host counts down,
+        provided its reprojection landed back on its own slot. Three arms of one rig say
+        the gate is the window and not the weight and not the freeze on sight:
+
+        * ``taa.history`` 0.96 wants 26 samples and the arm runs 32 to 45: every pair is
+          byte-identical (0 of 12 pairs move, against 7524 to 8456 texels per pair on the
+          build this case was written against).
+        * ``taa.history`` 0.97 wants 34: the pair from the read that reaches 34 is the
+          last one that moves, and nothing after it moves at all.
+        * ``taa.history`` 0.98 wants 51, which a 14 read arm never reaches: all 12 pairs
+          move, by 3214 to 4217 texels -- the schedule, undisturbed.
+
+        The counter is the same in all three arms, so this is not "the countdown hit zero
+        so the stage stopped": it is the window. ``taa.history`` 0.0 is the fourth arm and
+        it is exempt by construction, and it moves more than any of them (0.0412 to 0.0511
+        of texels per pair by more than 2 luma codes).
+        """
+        for name, over in (("freeze096", {"taa.history": 0.96}),
+                           ("freeze05", {"taa.history": 0.5})):
+            arm = self.arm(name, **over)
+            span = _window_span(over["taa.history"])
+            self.assertLess(span, arm["holds"][0],
+                            "arm %s wants %d samples and the arm starts at %d, so it "
+                            "should have frozen before its first read" % (name, span,
+                                                                          arm["holds"][0]))
+            moved = self.byte_pairs(arm)
+            self.assertEqual(0, max(moved),
+                             "a still view at taa.history %s moved %d texels between two "
+                             "reads with %d samples in the window: the settled frame is "
+                             "still being rewritten by a fresh jittered sample"
+                             % (over["taa.history"], max(moved), arm["holds"][-1]))
+            self.assertEqual(0, arm["needed"][-1],
+                             "the countdown never reached zero in a frozen arm")
+        edge = self.arm("freeze097", **{"taa.history": 0.97})
+        span = _window_span(0.97)
+        frozen_from = None
+        for index, held in enumerate(edge["holds"]):
+            if held >= span:
+                frozen_from = index
+                break
+        self.assertIsNotNone(frozen_from,
+                             "the 0.97 arm never reached its %d-sample window, so the "
+                             "arms above froze on something else" % span)
+        self.assertGreaterEqual(frozen_from, 2,
+                                "the 0.97 arm reached its window by its second read, so "
+                                "there is no open-window pair left to compare against and "
+                                "the gate above is not being measured")
+        moved = self.byte_pairs(edge)
+        # ``moved[i]`` is the pair that ENDS at read i + 1, so the first read the window
+        # closes on is the pair one index earlier that stops moving.
+        last_live = frozen_from - 1
+        self.assertTrue(all(moved[index] == 0 for index in range(last_live, len(moved))),
+                        "the 0.97 arm kept moving after %d samples, past its window of %d"
+                        % (edge["holds"][frozen_from], span))
+        self.assertTrue(all(moved[index] > 0 for index in range(last_live)),
+                        "the 0.97 arm was motionless while its window (%d) was still "
+                        "filling, so the freeze is not what stopped it and the ordering "
+                        "above means nothing" % span)
+        wide = self.arm("history098", **{"taa.history": 0.98})
+        self.assertGreater(_window_span(0.98), wide["holds"][-1],
+                           "the 0.98 arm now reaches its window, so this comparison is "
+                           "no longer an open-window arm")
+        self.assertGreater(max(self.byte_pairs(wide)), 0,
+                           "an arm whose window is still open froze anyway, so the fresh "
+                           "sample has stopped reaching the history at any weight")
+        raw = self.pair_changes(self.arm("history0", **{"taa.history": 0.0}))[1:]
+        self.assertGreater(float(np.mean(raw)), 0.02,
+                           "the exempt arm (taa.history 0.0) no longer moves (%.5f of "
+                           "texels per pair), so the freeze is swallowing the arm that "
+                           "asks for a frame that is always fresh" % float(np.mean(raw)))
+
+    def test_a_moving_view_never_freezes_onto_the_old_pose(self):
+        """The risk the freeze adds, pinned: a settled texel holding a stale view.
+
+        Two arms that move. The first is the rig's one 0.25 degree orbit at ``MOVE_AT``:
+        exactly one pair of reads differs at all (51388 texels, 0.0244 of the frame by more
+        than 2 luma codes) and the arm is byte-still again from the next read, because the
+        camera revision clears the history and the readback then refills the whole window
+        before the picture is asked for. So the new pose reaches the frame and the freeze
+        re-arms on it -- which is the only way both halves of "it settled" can be true.
+
+        The second moves at every read, half a degree at a time, and keeps answering: all
+        twelve pairs differ (0.0240 to 0.0314 of texels per pair), its own counter is pinned
+        at 32 by the per-read clear, and the settled still frame of the same rig is not the
+        moving frame on 76% of its texels. A freeze keyed on anything weaker than the
+        reprojection landing on its own slot -- on the countdown, say -- turns this arm into
+        the still one.
+        """
+        arm = self.arm("move", move=True)
+        moved = self.byte_pairs(arm)
+        self.assertEqual([index for index, count in enumerate(moved) if count > 0],
+                         [MOVE_AT - 1],
+                         "a single camera move produced %s of moving read pairs instead of "
+                         "the one pair the move itself is"
+                         % [index for index, count in enumerate(moved) if count > 0])
+        pixels = arm["pixels"]
+        self.assertFalse(np.array_equal(pixels[-1], pixels[MOVE_AT - 1]),
+                         "the frame after a 0.25 degree orbit is the frame before it: the "
+                         "history froze the old pose over the new one")
+        gap = np.abs(arm["luma"][MOVE_AT] - arm["luma"][MOVE_AT - 1])
+        self.assertGreater(float(np.count_nonzero(gap > 2.0)) / gap.size, 1.0e-3,
+                           "the orbit reached the renderer but not the picture (%.4f of "
+                           "texels moved by more than 2 luma codes)"
+                           % float(np.count_nonzero(gap > 2.0) / gap.size))
+        spin = self.arm("spin05", spin=0.5)
+        pairs = self.pair_changes(spin)[1:]
+        self.assertGreater(min(pairs), 0.005,
+                           "a view that orbits every read quieted to %.5f of its texels per "
+                           "pair, which is a still frame" % min(pairs))
+        self.assertGreater(min(self.byte_pairs(spin)), 1000,
+                           "an orbiting arm has a pair where only %d texels moved, which is "
+                           "a frame that mostly held still while the camera did not"
+                           % min(self.byte_pairs(spin)))
+        self.assertEqual(1, len(set(spin["holds"])),
+                         "the orbiting arm's sample counter moved, so the history is not "
+                         "being cleared per read and the comparison above is not a moving "
+                         "view")
+        still = self.arm("plain")["pixels"][-1]
+        d = np.abs(_luma(still) - _luma(spin["pixels"][-1]))
+        self.assertGreater(float(np.count_nonzero(d > 2.0)) / d.size, 0.3,
+                           "the settled still frame and the last frame of an orbiting arm "
+                           "agree on %.4f of texels, so one of them is not showing its own "
+                           "camera" % (1.0 - float(np.count_nonzero(d > 2.0)) / d.size))
+
+    def test_the_settled_frame_is_still_a_picture_of_the_scene(self):
+        """The failure mode a byte-still frame hides: settling onto the background.
+
+        The coverage lane the freeze trusts is one ``select`` with two arms, and the wrong
+        order makes a still camera perfectly, quietly wrong -- every slot reads as empty, the
+        ramp paints over the geometry, and the settle measurement this file exists for comes
+        out at zero. So the frozen frame is compared against the frame the same rig draws
+        with the temporal pass off: 0.275 luma mean apart, 3.2% of texels by more than 2
+        codes, and the same share of the frame within 2 codes of its own corner colour
+        (0.039 both arms). The ceiling is the picture being thrown away, the floor is the
+        temporal pass not having reached it at all, and both are byte claims on the last
+        frame of two arms, not on a counter.
+        """
+        settled = self.arm("plain")["pixels"][-1]
+        spatial = self.arm("taa_off", **{"taa.enable": False})["pixels"][-1]
+        self.assertTrue(np.array_equal(settled[0, 0], spatial[0, 0])
+                        and np.array_equal(settled[-1, -1], spatial[-1, -1]),
+                        "the empty corners of the settled frame disagree with the spatial "
+                        "arm, so the coverage lane and the background disagree about which "
+                        "texels the ramp owns")
+
+        def sky_share(px):
+            corner = px[0, 0][:3].astype(np.int32)
+            return float(np.mean(np.all(np.abs(px[..., :3].astype(np.int32) - corner) <= 2,
+                                        axis=-1)))
+
+        self.assertLess(abs(sky_share(settled) - sky_share(spatial)), 0.02,
+                        "the settled frame is %.4f background and the spatial frame is "
+                        "%.4f, so the accumulation lost the geometry along with the motion"
+                        % (sky_share(settled), sky_share(spatial)))
+        self.assertLess(sky_share(settled), 0.9,
+                        "almost the whole settled frame is the corner colour: nothing is "
+                        "being drawn on top of the background")
+        d = np.abs(_luma(settled) - _luma(spatial))
+        self.assertLess(float(d.mean()), 2.0,
+                        "the settled frame is %.3f luma from the spatial frame of the same "
+                        "camera, which is a different picture and not a still one"
+                        % float(d.mean()))
+        self.assertGreater(float(np.count_nonzero(d > 2.0)) / d.size, 1.0e-3,
+                           "the settled frame is the spatial frame everywhere, so the "
+                           "temporal pass is not reaching the display at all")
+        self.assertGreater(len(np.unique(np.round(_luma(settled)))), 64,
+                           "the settled frame has %d distinct luma codes, which is a flat "
+                           "fill" % len(np.unique(np.round(_luma(settled)))))
+
+    def test_the_countdown_zero_agrees_with_the_frame_at_shipped_history(self):
+        """What ``convergence_frames`` reaching zero is allowed to be read as.
+
+        Two claims, and the rig can say whether they agree. The countdown is a schedule:
+        ``PostStage.frames_to_convergence`` counts samples against a target, and the target
+        ``renderer.ARP_CONVERGENCE_FRAMES`` pins here is 32. The freeze runs on the
+        ``taa.history`` window, which is 8 at the shipped 0.85 and 51 at 0.98. So at the
+        shipped weight the two agree and this case asserts the agreement -- the counter reads
+        0 and every pair of reads is byte-identical, which is exactly what the pre-fix audit
+        could not say (it read 0 with 1.37 to 3.32 LSB moving under it).
+
+        At 0.98 they do NOT agree, and the case pins that too: the countdown reads 0 from the
+        first read while all twelve pairs still move. A controller that screenshots on
+        ``convergence_frames == 0`` believes it is looking at a settled frame; at 0.98 it is
+        looking at 45 samples of a 51 sample window. That gap belongs to the pin, and it is
+        what the ``accumulating`` lane next to the countdown is for.
+        """
+        plain = self.arm("plain")
+        self.assertEqual(0, plain["needed"][-1],
+                         "the countdown never reached zero at the shipped weight, so the "
+                         "agreement below is not an agreement about anything")
+        self.assertEqual(0, max(self.byte_pairs(plain)),
+                         "the countdown reads 0 while the still frame still moves (%d "
+                         "texels in the worst pair): reaching zero is being reported as "
+                         "having settled, which is the claim the audit could not make"
+                         % max(self.byte_pairs(plain)))
+        wide = self.arm("history098", **{"taa.history": 0.98})
+        self.assertEqual(0, wide["needed"][-1],
+                         "the pinned target no longer empties inside a 14 read arm, so the "
+                         "disagreement below has moved")
+        self.assertGreater(max(self.byte_pairs(wide)), 0,
+                           "the 0.98 arm is now motionless, so the countdown and the frame "
+                           "agree everywhere and this case has nothing left to warn about")
+
+    # -- the schedule -------------------------------------------------------
+
     def test_a_weight_that_blends_quiets_the_frame_to_its_schedule_band(self):
-        """Pinned at the corrected levels: 0.169 at 0.98, 0.282 at the shipped 0.85.
+        """The schedule on the one arm the freeze has not taken: ratio 0.0069, and falling.
 
-        Both bands moved by about a factor of five once the reprojection was anchored to the
-        display slot, the other half of this file's fix
-        (``test_the_reprojection_is_anchored_to_the_display_slot``). Before, against a
-        ``taa.history`` 0.0 arm of 0.046711:
+        Before the freeze this case read a ladder of three weights against a
+        ``taa.history`` 0.0 arm of 0.044662 -- 0.6919 at 0.5, 0.2819 at the shipped 0.85,
+        0.1689 at 0.98 -- and it refused any reading under 0.05, because quieter than that
+        meant a history that never admitted a fresh sample. That floor was measuring the
+        defect this file now fixes: most of the 0.0075 at 0.98 was the edge flicker
+        ``cs_taa``'s coverage lane exists to stop, and the shipped arm reads exactly 0.0 now
+        (``test_a_still_view_freezes_only_when_its_window_is_full``).
 
-            ``taa.history`` 0.98            -> 0.037122 -> ratio 0.7947
-            shipped defaults, 0.85          -> 0.041811 -> ratio 0.8951
+        What is left to pin is the arm the freeze has not taken, where the schedule is the
+        only thing running: ``taa.history`` 0.98 wants 51 samples and this arm counts 32 to
+        45, so every read admits a fresh jittered sample. Against the same 0.0 arm of 0.044662
+        it reads 0.000310 of texels per pair by more than 2 luma codes -- ratio 0.0069, where
+        the build with the reversed matrix read 0.7947 and the anchored-but-unfrozen build
+        read 0.1689. The two bars are that number's two failure modes: 0.45 above is a blend
+        that reaches nothing, and zero is a window that closed on an arm that is still
+        filling -- which on a still view is now the CORRECT answer, so it has to be caught on
+        the one arm where it is not.
 
-        and no bar in this file could tell either from a frame with no history at all, because
-        on the cherry the 0.0 and 0.98 arms differed on 0.21% of texels -- the inert-switch
-        fingerprint the module docstring opens with. Now, against this build's 0.0 arm of
-        0.044662:
-
-            ``taa.history`` 0.5             -> 0.030900 -> ratio 0.6919
-            ``taa.history`` 0.85 (shipped)  -> 0.012589 -> ratio 0.2819
-            ``taa.history`` 0.98            -> 0.007544 -> ratio 0.1689
-
-        The ceiling of each band is the inert blend: a weight forced to zero, a weight capped at
-        ``1 / frames``, a lane that reprojects nowhere, a history cleared on every frame -- each
-        lands back at 1.0, which is where the shipped arm read before the fix. The floor is the
-        opposite failure, a history that never admits a fresh sample, and that measures 0.0001
-        with the shear off (``test_a_still_sample_without_the_shear_settles_to_bytes``). At the
-        shipped shear no correct accumulator can reach that floor, because the fresh sample is
-        taken at a different point of the footprint every frame, so 0.05 is the floor for both
-        bands here. Between them sits the schedule, ``w = min(taa.history, 1 - 1/frames)``,
-        which keeps ``1 - taa.history`` of the resolved frame for good -- the reason the 0.85
-        default reads 1.7 times the 0.98 arm rather than zero.
-
-        The last assertion is the one no remembered level can fake, and it is what this case
-        gained over the band it replaces: the ratio has to FALL as the weight RISES. The old
-        build failed it -- 0.7947 against 0.55 times the 0.5-weight reading of 1.0739 -- because
-        the shrink box was averaging space rather than time, so the weight could not reach the
-        result.
+        The last two assertions are what an averaging pass owes that a frozen frame cannot
+        fake. Distance to the frame's own running mean keeps falling while the window fills
+        (0.0309, 0.0295, 0.0282, 0.0267, 0.0248 luma over the last five reads, against 0.52
+        for the arm that never blends and does not fall). It is the one measure here that a
+        still camera cannot pass by standing still.
         """
         raw = self.pair_changes(self.arm("history0", **{"taa.history": 0.0}))[2:]
         raw_mean = float(np.mean(raw))
-        self.assertGreater(raw_mean, 0.0,
-                           "the 0.0 weight arm is motionless, so the ratio below is a "
-                           "division by nothing")
-
-        def ratio(name, **over):
-            mean = float(np.mean(self.pair_changes(self.arm(name, **over))[2:]))
-            return mean, mean / raw_mean
-
-        half_mean, half = ratio("history05", **{"taa.history": 0.5})
-        shipped_mean, shipped = ratio("history098", **{"taa.history": 0.98})
-        plain_mean, plain = ratio("plain")
-        self.assertLess(shipped, 0.45,
-                        "at shipped defaults a 0.98 history weight leaves %.4f of the texels "
-                        "moving per frame against %.4f at a weight of 0.0 (ratio %.4f), so the "
-                        "shipped arm moves as much as a frame with no history at all"
-                        % (shipped_mean, raw_mean, shipped))
-        self.assertGreater(shipped, 0.05,
-                           "the 0.98 arm quieted to ratio %.4f (%.4f of texels per frame), "
-                           "which is the shear-free settle level: the fresh sample has stopped "
-                           "reaching the frame and a moving edge can never leave the history"
-                           % (shipped, shipped_mean))
-        self.assertLess(plain, 0.60,
-                        "with no override at all the shipped frame moves %.4f of its texels "
-                        "per frame against a weight of 0.0 at %.4f (ratio %.4f), which is what "
-                        "a frame that keeps no history moves"
-                        % (plain_mean, raw_mean, plain))
-        self.assertGreater(plain, 0.05,
-                           "the shipped default quieted to ratio %.4f (%.4f of texels per "
-                           "frame), which is the never-admitting-a-fresh-sample level rather "
-                           "than a blend at taa.history %s"
-                           % (plain, plain_mean, self.state()["taa.history"]))
-        self.assertLess(shipped, 0.55 * half,
-                        "raising taa.history from 0.5 to 0.98 changed the frame's motion from "
-                        "%.4f of texels per frame to %.4f (ratios %.4f and %.4f), so the "
-                        "weight is not what reaches the picture"
-                        % (half_mean, shipped_mean, half, shipped))
-        self.assertLess(plain, half,
-                        "the shipped 0.85 weight moves %.4f of its texels per frame, no quieter "
-                        "than 0.5 at %.4f, so taa.history has stopped scaling the blend"
-                        % (plain_mean, half_mean))
+        self.assertGreater(raw_mean, 0.02,
+                           "the 0.0 weight arm moves %.5f of its texels per frame, which is "
+                           "no control for anything: the shear is not reaching the picture"
+                           % raw_mean)
+        self.assertLess(raw_mean, 0.08,
+                        "the arm that mixes no history moves %.5f of its texels per frame, "
+                        "which is past the band the shipped shear was measured at (0.0447) "
+                        "and makes every ratio below a fraction of a changing scene"
+                        % raw_mean)
+        arm = self.arm("history098", **{"taa.history": 0.98})
+        blended = float(np.mean(self.pair_changes(arm)[2:]))
+        ratio = blended / raw_mean
+        self.assertGreater(ratio, 0.0,
+                           "an arm that wants %d samples and only gets %d quieted to exactly "
+                           "nothing: the freeze is not waiting for the window, it is refusing "
+                           "the fresh sample at any weight"
+                           % (_window_span(0.98), arm["holds"][-1]))
+        self.assertLess(ratio, 0.45,
+                        "at a 0.98 history weight an open window still leaves %.5f of the "
+                        "texels moving per frame against %.5f at a weight of 0.0 (ratio %.4f): "
+                        "the accumulator is not averaging, and this is where the reversed "
+                        "matrix sat (0.7947)" % (blended, raw_mean, ratio))
+        dist = self.distance_to_own_average(arm)
+        raw_dist = self.distance_to_own_average(
+            self.arm("history0", **{"taa.history": 0.0}))
+        self.assertLess(dist[-1], 0.25 * raw_dist[-1],
+                        "the 0.98 frame sits %.4f luma from its own running mean against "
+                        "%.4f for a frame that never blends, so the history is not reaching "
+                        "the picture" % (dist[-1], raw_dist[-1]))
+        self.assertLess(dist[-1], dist[-5],
+                        "the open-window arm is no closer to its own average at read %d "
+                        "(%.4f) than at read %d (%.4f), so the window is filling without "
+                        "the picture converging"
+                        % (len(dist) - 1, dist[-1], len(dist) - 5, dist[-5]))
 
     def test_the_history_weight_quiets_the_frame_at_a_still_sample(self):
         """The same ratio at the same factor, with the shear out of the measurement.
@@ -836,24 +1266,6 @@ class TestTaaHistoryFrame(unittest.TestCase):
                              "arm %s wrote an alpha above 255, which the rgba8 target cannot "
                              "hold and the readback guard would read as a rounding artifact"
                              % name)
-
-    def test_the_countdown_saturates_while_the_frame_still_moves(self):
-        """What ``convergence_frames`` reaching zero is allowed to be read as.
-
-        The blend weight is a ceiling, so past saturation the fresh sample keeps
-        ``1 - taa.history`` of the resolved frame for good and consecutive frames stay
-        different by construction. The counter and the picture are two claims and a caller
-        that conflates them will screenshot a moving frame believing it is a still: the
-        countdown reads 0 here and the frame still moves.
-        """
-        arm = self.arm("plain")
-        self.assertGreater(min(arm["holds"]), 1,
-                           "the post stage never filled its history, so this arm says "
-                           "nothing about saturation")
-        moving = self.pair_changes(arm)[4:]
-        self.assertGreater(max(moving), 0.0,
-                           "a saturated TAA accumulator produced byte-identical frames, "
-                           "which means the jitter stopped reaching the picture")
 
     def test_a_small_camera_move_leaves_no_ghost(self):
         """The risk this fix adds: a history that is finally read can drag the old view in.

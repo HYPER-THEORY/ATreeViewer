@@ -60,21 +60,30 @@ the current image:
 * scene revision move (asset or representation change),
 * an explicit ``reset(reason)``.
 
-Convergence: the blend weight is ``min(taa.history, 1 - 1/frames)``, so it
-saturates at ``frames >= 1 / (1 - taa.history)``. The stage publishes the
-remaining frame count through ``frames_to_convergence()``; a controller driving
-continuous redraws stops when it reads 0. The countdown is CPU-side bookkeeping
-of the weight schedule, not a pixel test (the GPU side converges smoothly; the
-test measures the real per-frame difference decay).
+Convergence: the blend weight is ``min(taa.history, 1 - 1/frames)`` while the
+window fills, and the window is the ``max(8, 1 / (1 - taa.history) + 1)`` frames this
+stage counts down to -- the same expression, written the same way, inside ``cs_taa``.
+The stage publishes the remaining frame count through ``frames_to_convergence()``; a
+controller driving continuous redraws stops when it reads 0. The countdown is
+CPU-side bookkeeping of the weight schedule, not a pixel test (the GPU side
+converges smoothly; the test measures the real per-frame difference decay).
 
-Reaching 0 means the weight has saturated, not that the frame has stopped
-moving. Past that point the schedule is a fixed exponential average and the fresh
-jittered sample keeps ``1 - taa.history`` of every resolved frame for as long as
-TAA runs -- 15% at the shipped 0.85. That is the design of an exponential TAA
-rather than a bug in it: ARP has no motion vector buffer anywhere, so a bounded
-fresh share is what lets a moving edge or a relit surface escape the history at
-all. A frame that goes byte-still needs ``taa.history`` near 1.0, and the
-parameter's help says what that costs.
+Reaching 0 now does mean the frame stopped moving, for a still view. Past a full
+window ``cs_taa`` hands the history on untouched for any texel whose reprojection
+landed back on its own slot, so a still camera gives byte-identical frames instead of
+re-injecting ``1 - taa.history`` of a sample that the jitter phase moves every frame.
+That residual was the defect: over 11 consecutive pairs of one static view at
+1280x720 it measured 1.54 LSB at ``taa.history`` 0.85 and 1.40 at 0.98, and widening
+``taa.clamp`` to 2.0 took 0.01 of it, so no value of either knob settled the frame.
+A moving view is unaffected, because a camera push moves ``ctx.scene_revision`` and
+``advrender/pipeline.py`` answers any ``camera_revision`` change with a history reset:
+the window empties, the blend stays live, and the bounded fresh share keeps doing the
+job it exists for -- with no motion vector buffer anywhere, that share is what lets a
+moving edge or a relit surface escape the history at all. ``taa.history`` 0.0 asks for
+a frame that is always fresh and is exempt from the freeze. The published help for the
+parameter still reads the pre-freeze schedule ("a frame that goes byte-still needs the
+weight near 1.0"), and ``params.py`` is not this stage's file to edit, so the
+correction is written up in ``cache/handoff/dev6.md``.
 
 Per-frame note: queue uniform writes are ordered by submission, so passes that
 read different ctl values (frames/smaa flags) each get their OWN control
@@ -108,8 +117,34 @@ JUMP_VIEW_MAX = 0.05
 JUMP_FOV_RATIO = 1.06
 
 #: History accumulation cap: past this the 1 - 1/frames weight is exactly 1.0
-#: in float32 anyway, and an unbounded counter would drift the schedule.
+#: in float32 anyway, and an unbounded counter would drift the schedule. The
+#: shader mirrors it as ``ARP_TAA_FRAMES_CAP`` for the one caller that asks for a
+#: history which never saturates.
 FRAMES_CAP = 4096
+
+#: The shortest window ``cs_taa`` will freeze on, in samples. A window is
+#: ``1 / (1 - taa.history)`` frames, and below this the average is too short to be
+#: the picture: ``taa.history`` 0.5 alone claims a two-sample box. ``encode`` floors
+#: the countdown target on this number and the shader spells the same expression, so
+#: the frame that empties ``frames_to_convergence`` is the frame that freezes.
+CONVERGENCE_FLOOR = 8
+
+
+def convergence_window(history: float) -> int:
+    """How many samples ``taa.history`` asks a texel to average before it is done.
+
+    One host spelling of the window, used by ``encode`` for the countdown and mirrored by
+    ``arp_post.wgsl``:``cs_taa`` as ``span``, so the frame that empties
+    ``frames_to_convergence`` is the frame that freezes. Below 0.999 it is
+    ``1 / (1 - history)`` samples, plus one so the window is provably reached rather than
+    just full, floored at ``CONVERGENCE_FLOOR`` because a two-sample box is not an average.
+    At 0.999 and above the caller asked for a history that never saturates, and the window
+    is the counter's own ceiling: such an arm accumulates for ``FRAMES_CAP`` frames and is
+    never frozen.
+    """
+    if history >= 0.999:
+        return FRAMES_CAP
+    return max(CONVERGENCE_FLOOR, int(1.0 / max(1.0 - history, 1.0e-3)) + 1)
 
 #: ``ArpCamera`` matrix lanes as ``cs_taa`` reads them. Every matrix is uploaded
 #: column major (``abi.mat4_column_major``), so one matrix is 16 consecutive
@@ -248,6 +283,7 @@ def occlusion_apply(occ, reach=None):
 
 
 __all__ = ["PostStage", "POST_SHADER", "POST_INCLUDES", "FRAMES_CAP",
+           "CONVERGENCE_FLOOR",
            "JUMP_EYE_FRAC", "JUMP_VIEW_MAX", "JUMP_FOV_RATIO",
            "CAMERA_VIEW_LANES", "CAMERA_PROJ_LANES", "CAMERA_PREV_LANES",
            "light_defaults", "ambient_reach", "occlusion_value",
@@ -762,7 +798,8 @@ class PostStage:
         if history >= 0.999:
             target = FRAMES_CAP
         else:
-            target = max(8, int(1.0 / max(1.0 - history, 1.0e-3)) + 1)
+            target = max(CONVERGENCE_FLOOR,
+                         int(1.0 / max(1.0 - history, 1.0e-3)) + 1)
         self._convergence_target = target
         started = time.perf_counter()
         try:

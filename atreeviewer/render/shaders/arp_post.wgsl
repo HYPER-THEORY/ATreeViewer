@@ -390,9 +390,16 @@ fn cs_composite_sky(@builtin(global_invocation_id) gid: vec3<u32>) {
 // The fetch is arp_post_history_at, so a slow orbit does not snap the whole
 // accumulation a texel at a time; on a still camera its weights are zero.
 //
-// Blend: w = min(taa.history, 1 - 1/frames), so frame 1 keeps only the current
-// image (the frames <= 1 branch never reads history, which is what makes the
-// first frame after a clear byte-equal to a cold-start first frame).
+// Blend while the window fills: w = min(taa.history, 1 - 1/frames), so frame 1
+// keeps only the current image (the frames <= 1 branch never reads history, which
+// is what makes the first frame after a clear byte-equal to a cold-start first
+// frame). The window is the host's own convergence target, spelled below.
+//
+// Once the window is full on a texel whose reprojection landed back on its own
+// slot, the history is handed on UNTOUCHED -- unclamped, because the guard below is
+// built from the current jittered sample and would drag the stored value a little
+// further every frame. That is what lets a still camera produce a still image; the
+// paragraph on the ceiling after the guard says what it was measured against.
 //
 // Guard: the history sample is cut by the 3x3 neighbourhood box of the CURRENT
 // image, and taa.clamp is the SLACK added to that box in units of its own half
@@ -407,13 +414,41 @@ fn cs_composite_sky(@builtin(global_invocation_id) gid: vec3<u32>) {
 // the bare box at 1.0 leaves 0.0013. tests/test_advrender_taa_history.py keeps the
 // guard's ladder monotone in the slack direction.
 //
-// The min() is an exponential average with a deliberate ceiling, so the weight
-// stops growing at 1 - 1/frames == taa.history and the fresh sample keeps
-// 1 - taa.history of the resolved image forever after. convergence_frames
-// reaching zero on the host means that schedule has saturated, not that the frame
-// has stopped moving; with no motion vectors, a bounded fresh share is what lets a
-// moving edge leave the history at all.
+// The min() used to be the whole story: an exponential average with a deliberate
+// ceiling, so the weight stopped growing at 1 - 1/frames == taa.history and the
+// fresh sample kept 1 - taa.history of the resolved image for as long as TAA ran.
+// That ceiling is still what lets a moving edge leave the history, and it is kept
+// for every frame of a moving view -- but it also meant a STILL camera never
+// settled. Measured over 11 consecutive pairs of one static view at 1280x720 with
+// the shipped shear, the tail was 1.54 LSB at taa.history 0.85 and 1.40 at 0.98:
+// widening taa.clamp from 0.35 to 2.0 moved it by 0.01, so the residual is not the
+// neighbourhood guard rejecting a good sample, it is a schedule that re-injects a
+// fresh jittered sample forever, into a box that itself changes with every phase.
+// A frozen texel is the honest answer to "how many samples are in the history":
+// after the window there are `span` of them and no more, and re-drawing the same
+// camera cannot add information the jitter did not sample.
+//
+// Two locks hold the freeze to a still view. A camera push moves ctx.scene_revision
+// and advrender/pipeline.py treats any camera_revision change as a history reset, so
+// a moving view restarts at one sample and never reaches the window; and the
+// reprojection round trip below has to land inside ARP_TAA_STILL_TEXELS, which
+// catches any motion the revision counters missed. taa.history 0.0 asks for a frame
+// that is always fresh, so it is exempt from the freeze.
 // ---------------------------------------------------------------------------
+// How far the reprojection round trip has to be short of a texel to count as "the
+// same world point". A still camera sends coord + 0.5 + jitter through the frame's
+// sheared inverse -- which cancels that shear and returns the ray behind
+// coord + 0.5 -- and sends the ray back through the unjittered previous matrix, so
+// it comes out at coord + 0.5 again: one float32 matrix applied and undone, and what
+// is left is rounding. tests/test_advrender_taa_history.py pins the travel inside
+// this number for a still camera and outside it for an orbit.
+const ARP_TAA_STILL_TEXELS: f32 = 0.05;
+// post.py's FRAMES_CAP: past this the host stops counting samples at all, so a
+// caller who asks for a history that never saturates never gets a frozen frame.
+const ARP_TAA_FRAMES_CAP: f32 = 4096.0;
+// The reprojection never landed (sky, clipped, outside the window), so the freeze
+// has no business trusting this texel's history.
+const ARP_TAA_UNREACHED: f32 = 1.0e9;
 @compute @workgroup_size(8, 8, 1)
 fn cs_taa(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cam = arp_post_cam;
@@ -424,13 +459,35 @@ fn cs_taa(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let coord = vec2i(i32(gid.x), i32(gid.y));
     let cur = textureLoad(arp_post_resolved_tex, coord, 0);
+    let window = textureLoad(arp_post_depth, coord, 0);
+    // This frame's coverage of the slot. The composite's own alpha is not it: the
+    // shading pass clears the HDR attachment to (0, 0, 0, 1), so an empty texel is
+    // OPAQUE black there, and only cs_composite_sky -- the background-off variant
+    // -- rewrites the empties to zero. Depth is the one signal both paths agree on,
+    // and the alpha lane below is this stage's coverage history, not a colour.
+    // ``arp_post_is_sky`` is true for the FAR plane, so the covered share is the
+    // select's FALSE arm; read the other way round this hands the ramp to every
+    // silhouette and the accumulation to every empty.
+    let covered = select(1.0, 0.0, arp_post_is_sky(window));
     if (arp_post_ctl.frames <= 1u) {
-        textureStore(arp_post_history_out, coord, cur);   // cold start: current only
+        // Cold start: the current image, with the coverage lane spelled right.
+        textureStore(arp_post_history_out, coord, vec4<f32>(cur.rgb, covered));
         return;
     }
-    var hist = cur;
-    let window = textureLoad(arp_post_depth, coord, 0);
+    // The history is indexed by display slots, so a texel this frame's raster left
+    // empty has no world point to reproject and its own slot IS the anchor: read the
+    // accumulation where it lives. It used to fall back to the current sample, which
+    // at such a texel is opaque black -- the tone pass owns the ramp, not the
+    // composite -- so one empty frame wiped the whole window, and the mix below then
+    // averaged BLACK into every alpha-tested leaf edge instead of averaging the
+    // coverage. Measured on the tier D cherry at 1280x720 (cache/mine/frame_probe.py):
+    // 1.3% of the frame alternated between the ramp and pure black with a period of
+    // exactly two frames, all of it on leaf silhouettes, and no value of taa.history
+    // or taa.clamp removed it, because it is not the schedule -- it is the colour.
+    var hist = textureLoad(arp_post_history_tex, coord, 0);
+    var travel = 0.0;   // a texel with nothing to reproject has not travelled
     if (!arp_post_is_sky(window)) {
+        travel = ARP_TAA_UNREACHED;   // until the reprojection lands somewhere
         let world = arp_post_base_world(cam, coord, window);
         let prev = cam.prev_view_proj * vec4<f32>(world, 1.0);
         if (abs(prev.w) > 1.0e-5) {
@@ -438,8 +495,17 @@ fn cs_taa(@builtin(global_invocation_id) gid: vec3<u32>) {
             let v = 0.5 - prev.y / prev.w * 0.5;
             if (u >= 0.0 && u < 1.0 && v >= 0.0 && v < 1.0) {
                 let screen = vec2<f32>(cam.screen.x, cam.screen.y);
-                let back = arp_post_history_at(arp_post_history_tex,
-                    vec2<f32>(u * screen.x, v * screen.y), screen);
+                // The shear arp_post_base_world adds back to the texel cancels the one
+                // folded into inv_view_proj, so the world point it returns is the one
+                // behind the UNJITTERED centre -- and prev_view_proj is unjittered too,
+                // so for a still camera the round trip lands on coord + 0.5. That is the
+                // coordinate which gives the bilinear fetch zero weights, which is what
+                // makes the history an exact read; the travel below measures the same
+                // landing point, so it is rounding and nothing else for a still view.
+                let back_at = vec2<f32>(u * screen.x, v * screen.y);
+                travel = length(back_at
+                    - vec2<f32>(f32(coord.x) + 0.5, f32(coord.y) + 0.5));
+                let back = arp_post_history_at(arp_post_history_tex, back_at, screen);
                 // 3x3 neighbourhood box of the current image (9 loads).
                 var bmin = cur.rgb;
                 var bmax = cur.rgb;
@@ -471,9 +537,40 @@ fn cs_taa(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
     }
-    let w = min(par.taa_history, 1.0 - 1.0 / f32(arp_post_ctl.frames));
-    let mixed = mix(cur, hist, clamp(w, 0.0, 1.0));
-    textureStore(arp_post_history_out, coord, mixed);
+    // The accumulation window in frames, spelled the way post.py counts it down in
+    // encode(): 1 / (1 - taa.history) samples, floored at 8, uncapped once the
+    // caller asks for a history that never saturates.
+    var span = max(8.0, floor(1.0 / max(1.0e-3, 1.0 - min(par.taa_history, 0.999)))
+                   + 1.0);
+    if (par.taa_history >= 0.999) {
+        span = ARP_TAA_FRAMES_CAP;
+    }
+    let frames = f32(arp_post_ctl.frames);
+    if (par.taa_history > 0.0 && frames >= span && travel <= ARP_TAA_STILL_TEXELS) {
+        textureStore(arp_post_history_out, coord,
+                     textureLoad(arp_post_history_tex, coord, 0));
+        return;
+    }
+    // min(taa.history, 1 - 1/min(frames, span)) is the old schedule wherever the
+    // freeze above did not take: 1 - 1/frames while the window fills and
+    // taa.history from the frame that fills it. Spelled here as the share the fresh
+    // sample gets, because the coverage weighting below wants it that way round.
+    let fresh = 1.0 - min(par.taa_history, 1.0 - 1.0 / min(frames, span));
+    // Coverage weighting: the alpha lane of the history is the share of the window
+    // this slot was covered at all (see ``covered`` above), and the colour is the
+    // mean of the covered samples. Where the slot is covered on both frames -- every
+    // interior texel of every material -- the two weights sum to one and this reduces
+    // to the plain mix(cur.rgb, hist.rgb, 1 - fresh) term for term; only a partially
+    // covered slot, which in this scene means an alpha-tested edge, takes the other
+    // branch, and what it stops doing is averaging in the black of an empty sample.
+    let aw = covered * fresh;
+    let ah = clamp(hist.a, 0.0, 1.0) * (1.0 - fresh);
+    let cover = aw + ah;
+    var rgb = cur.rgb;
+    if (cover > 0.0) {
+        rgb = (cur.rgb * aw + hist.rgb * ah) / cover;
+    }
+    textureStore(arp_post_history_out, coord, vec4<f32>(rgb, cover));
 }
 
 // ---------------------------------------------------------------------------
@@ -652,7 +749,7 @@ fn arp_post_tone_scalar(x: f32, op: u32, white: f32) -> f32 {
 
 @fragment
 fn fs_tone(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    return arp_post_tone_body(frag);
+    return finalize(arp_post_tone_body(frag), arp_post_ctl.srgb_target);
 }
 
 // The tone pass for a frame that has to show the shipped background. An ARP frame has one
@@ -664,20 +761,43 @@ fn fs_tone(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 // and cs_composite_sky's write of (0, 0, 0, 0) survives to the attachment, which is the
 // whole meaning of that switch behind this branch.
 //
-// The sky test is the depth window, the same one cs_composite_sky uses, and not the alpha
-// of the input: the history slots average alpha across frames, so a texel the camera just
-// uncovered carries its neighbour's coverage and would be read as geometry for a frame.
+// Two coverage sources, chosen by whether a history exists, and the comment that used to
+// be here ("the sky test is the depth window ... the history slots average alpha across
+// frames, so a texel the camera just uncovered would be read as geometry for a frame")
+// argued for the depth on the one case where the depth is the moving part. With the
+// temporal pass running, the depth IS this frame's jittered sample while the colour comes
+// from the window, and pairing them made every alpha-tested leaf edge alternate between
+// the ramp and the tone-mapped history -- the period-two black flicker cs_taa's coverage
+// lane exists to stop. A frame with no history (``frames <= 1``, which is the whole
+// spatial path and the frame right after any clear) has no accumulated coverage to ask,
+// so the depth decides there exactly as it did, and an uncovered texel's colour in the
+// input is the HDR clear rather than a picture, so it is not blended.
 @fragment
 fn fs_tone_bg(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let size = vec2i(i32(arp_post_cam.screen.x), i32(arp_post_cam.screen.y));
     let coord = clamp(vec2i(i32(frag.x), i32(frag.y)), vec2i(0, 0), size - vec2i(1, 1));
-    if (arp_post_is_sky(textureLoad(arp_post_bg_depth, coord, 0))) {
-        return finalize(vec4<f32>(arp_post_background(frag.xy), 1.0),
-                        arp_post_ctl.srgb_target);
+    let shown = arp_post_tone_body(frag);
+    if (arp_post_ctl.frames <= 1u) {
+        if (arp_post_is_sky(textureLoad(arp_post_bg_depth, coord, 0))) {
+            return finalize(vec4<f32>(arp_post_background(frag.xy), 1.0),
+                            arp_post_ctl.srgb_target);
+        }
+        return finalize(shown, arp_post_ctl.srgb_target);
     }
-    return arp_post_tone_body(frag);
+    // An opaque clear means the window is opaque: whatever the accumulation did not
+    // cover, the ramp shows through, and the blend is in display-referred space because
+    // arp_post_background returns display-referred values and shown came out of
+    // linear_to_srgb. Both terms bypass the tone curve by the same rule, which is the
+    // only way the ramp keeps the byte values tests/test_advrender_acceptance.py pins.
+    let ramp = arp_post_background(frag.xy);
+    return finalize(vec4<f32>(mix(ramp, shown.rgb, clamp(shown.a, 0.0, 1.0)), 1.0),
+                    arp_post_ctl.srgb_target);
 }
 
+// The tone arithmetic up to but not including the display encode: returns the
+// display-referred colour in .rgb and the input's alpha in .a. fs_tone hands that
+// straight to finalize; fs_tone_bg uses .a as the coverage the ramp shows through.
+// Splitting here rather than there is what keeps the two entries one curve.
 fn arp_post_tone_body(frag: vec4<f32>) -> vec4<f32> {
     let ctl = arp_post_ctl;
     let par = arp_post_par;
@@ -708,5 +828,5 @@ fn arp_post_tone_body(frag: vec4<f32>) -> vec4<f32> {
     tone = clamp((tone - vec3<f32>(0.5)) * k + vec3<f32>(0.5),
         vec3<f32>(0.0), vec3<f32>(1.0));
     let display = linear_to_srgb(tone);
-    return finalize(vec4<f32>(display, clamp(lin.a, 0.0, 1.0)), ctl.srgb_target);
+    return vec4<f32>(display, clamp(lin.a, 0.0, 1.0));
 }
