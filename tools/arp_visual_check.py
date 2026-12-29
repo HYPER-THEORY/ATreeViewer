@@ -219,7 +219,60 @@ MAX_BLACK_FRACTION = 0.95
 #: every one of those readings and the run that recorded them left by
 #: :data:`EXIT_CHECK_FAILED` with five violations. The TAA-off row is the useful half of the
 #: evidence: the base path loses about 36% of the sharpness and the accumulation loses a further 12%.
+#:
+#: READ THIS FLOOR WITH THE FORMATION RULE BELOW, which the first version of this note did not
+#: know about and which changes what every one of those five numbers means. ``mesh_off`` is drawn at
+#: :data:`PICTURE_CHANNEL` = ``base_color``, and an ARP-off frame honours that: pass A answers
+#: ``linear_to_srgb(surf.base_color)`` -- the raw unlit albedo, no light, no shadow, no AO, no tone
+#: map. An ARP-on frame CANNOT answer it: ``advrender/pipeline.py`` states the channel selection has
+#: no effect because ARP binds the frame block with the channel forced and replaces pass A with its
+#: own lit -> AO-composited -> tone-mapped -> TAA/SMAA chain. So a ratio across the two is a ratio
+#: between two image FORMATIONS, and it moves with the subject's content rather than with its
+#: sharpness: a textured leaf card loses albedo steps to shading (0.5087 measured) while a
+#: flat-coloured voxel box GAINS per-face shading steps the albedo view does not have (1.1176
+#: measured). Both readings are on the same pipeline with the same AA, so neither one is a blur.
+#: The sharpness baseline is an ARP-on state, not ``mesh_off``. Measured on tier D at 1280x720 with
+#: the fitted pose, against the reference, and re-measured against ARP's own bare frame:
+#:
+#:   mesh_on                                  2.5751  0.5087
+#:   --define mesh_on=taa.enable=false        3.2282  0.6378   the accumulation costs 20%
+#:   + --define mesh_on=smaa.threshold=1.0    4.4783  0.8847   SMAA-lite costs a further 28%
+#:   + gtao/dfao/contact/shadow enable=false  5.5413  1.0948   the AO and shadow terms 19% more
+#:
+#: That last row is ARP ON and ABOVE the shipped unlit albedo, so nothing in the mesh visibility
+#: raster or the shade pass is losing detail: the whole 0.51 is the post and AO chain plus the
+#: formation difference. Use ``--reference <an arp-on state>`` for a sharpness claim, and treat a
+#: cross-formation ratio as a formation statement.
 MIN_EDGE_RATIO = 0.75
+
+#: What a frame's luminance is made of, which is what decides whether two frames' edge energies are
+#: comparable at all. See the note on :data:`MIN_EDGE_RATIO`.
+FORMATION_UNLIT = "unlit-channel"
+FORMATION_LIT = "arp-lit"
+
+
+def formation_of(arp: Any) -> str:
+    """``unlit-channel`` for a shipped frame at a material channel, ``arp-lit`` for an ARP frame."""
+    return FORMATION_LIT if bool(arp) else FORMATION_UNLIT
+
+
+def cross_formation_note(row: Dict[str, Any],
+                         reference: Optional[Dict[str, Any]]) -> str:
+    """Why this pair's edge ratio is not a blur measurement, or ``""`` when it is a fair pair.
+
+    Two frames of the same formation differ only in what the pipeline did to the same picture, so
+    their edge-energy ratio measures detail. Two frames of different formations differ in whether
+    the light, the AO terms, the tone operator and the AA stages ran AT ALL, and the ratio measures
+    that instead. The sentence names the state that would be a fair baseline.
+    """
+    left = str((reference or {}).get("formation") or "")
+    right = str(row.get("formation") or "")
+    if not left or not right or left == right:
+        return ""
+    return ("%s is %s and the reference %s is %s, so this ratio compares two image formations "
+            "rather than two levels of detail: use an %s state as --reference for a sharpness claim"
+            % (row.get("name"), right, (reference or {}).get("name"), left, right))
+
 
 #: Fraction of the frame two states' foreground masks may disagree on. ``harness.
 #: assert_silhouette_close`` uses a 0.05 coverage delta for the same class of claim, so this tool
@@ -891,8 +944,10 @@ def threshold_violations(row: Dict[str, Any], reference: Optional[Dict[str, Any]
         if ref_edge and edge is not None and float(ref_edge) > 0.0:
             ratio = float(edge) / float(ref_edge)
             if ratio < float(floor):
-                out.append("%s edge energy %s is %.4f of the reference %s, floor %.4f" % (
-                    row.get("name"), edge, ratio, ref_edge, float(floor)))
+                out.append("%s edge energy %s is %.4f of the reference %s, floor %.4f%s" % (
+                    row.get("name"), edge, ratio, ref_edge, float(floor),
+                    ("; " + cross_formation_note(row, reference))
+                    if cross_formation_note(row, reference) else ""))
     within = thresholds.get("converge_within")
     temporal = row.get("temporal") or {}
     if within is not None and temporal.get("rows"):
@@ -1296,6 +1351,7 @@ class PictureHarness(object):
         row: Dict[str, Any] = {
             "name": name, "arp": bool(state["arp"]), "arm": state["arm"],
             "node_set": state["node_set"], "channel": self.channel,
+            "formation": formation_of(state["arp"]),
             "requests": [{"key": str(k), "value": str(v)} for k, v in state["sets"]],
             "expects_change": bool(state.get("expects_change")),
             "paths": {}, "defects": [], "ignored": [],
@@ -1912,6 +1968,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except UsageError as exc:
             row = {"name": state["name"], "arp": state["arp"], "arm": state["arm"],
                    "node_set": state["node_set"], "capture_error": one_line(exc),
+                   "formation": formation_of(state["arp"]),
                    "requests": [{"key": k, "value": v} for k, v in state["sets"]],
                    "paths": {}, "defects": [], "ignored": []}
             row["defects"] = pixel_defects(row)
@@ -1984,8 +2041,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         row["violations"] = threshold_violations(row, by_name.get(reference), thresholds)
         violations.extend(row["violations"])
 
+    # One sentence, said once, about the ratios in the table below. An ARP-on row measured against an
+    # ARP-off reference is measured across two IMAGE FORMATIONS: the shipped frame at
+    # ``channel base_color`` is the unlit albedo, and an ARP frame cannot answer a channel at all, so
+    # it is the light, the AO composite, the tone operator and an AA stage on top of the same
+    # surface. The ratio then reports that chain rather than a loss of detail, and it changes sign
+    # with the subject -- see the note on MIN_EDGE_RATIO.
+    _reference_row = by_name.get(reference) or {}
+    _mixed = sorted(str(row.get("name")) for row in rows if row.get("name") != reference
+                    and cross_formation_note(row, _reference_row))
+    formation_warning = ""
+    if _mixed:
+        _other = FORMATION_LIT if any(str(row.get("formation")) == FORMATION_LIT for row in rows
+                                      if str(row.get("name")) in _mixed) else FORMATION_UNLIT
+        formation_warning = one_line(
+            "edge ratios are measured against %s (%s), a different image formation from %s (%s): "
+            "the ratio scores the light, AO, tone and AA chain, not a loss of detail, so pass "
+            "--reference an %s state to make a sharpness claim"
+            % (reference, _reference_row.get("formation"), ", ".join(_mixed), _other, _other))
+
     payload: Dict[str, Any] = {
         "schema": "arp-visual-check/1",
+        "formation_warning": formation_warning,
         # ``ok`` is "every state was photographed and nothing about its pixels is disqualifying"; the
         # threshold claims are a SEPARATE answer, because a run that captured everything and then said
         # "the blur is still there" is a successful run with a bad picture, and a reader of this
@@ -2043,6 +2120,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
               % (scene.fit.get("coverage"), scene.fit.get("extent")))
     for note in scene.notes:
         print("note: %s" % note)
+    if formation_warning:
+        print("note: %s" % formation_warning)
     print(format_table(metric_rows(rows, by_name.get(reference)), TABLE_HEADERS))
     for row in rows:
         print("%s: %s" % (row.get("name"), row.get("temporal_line") or "no temporal lane"))
