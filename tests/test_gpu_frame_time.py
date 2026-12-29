@@ -2011,6 +2011,7 @@ class AcceptanceGridTest(unittest.TestCase):
         self.assertEqual(self.tool.ACCEPTANCE_GRANULARITY, "voxel")
         self.assertEqual(self.tool.ACCEPTANCE_BACKEND, "hardware")
         self.assertEqual(self.tool.ACCEPTANCE_ARMS, ("mesh", "voxel0"))
+        self.assertEqual(self.tool.ACCEPTANCE_ARP_ON_CEILING_MS, 2.5)
         self.assertNotIn("mesh", self.tool.GRANULARITY_TOKENS)
 
     def test_a_missing_cell_leaves_by_the_invalid_door(self) -> None:
@@ -2076,11 +2077,19 @@ class AcceptanceGridTest(unittest.TestCase):
         self.assertTrue(any("one acceptance key" in gap for gap in gaps), gaps)
 
     def test_the_acceptance_flag_refuses_a_contradiction_before_touching_the_device(self) -> None:
-        """A pinned axis the caller typed is a refusal, never a silent override."""
+        """A pinned axis the caller typed is a refusal, never a silent override.
+
+        An explicit ``--arp on`` is NOT on this list any more: it aims the same pinned grid at
+        the owner's ARP-on ceiling (see acceptance_grid_target), which is the combination the
+        2.5 ms ruling needs answered. What stays refused is anything that would leave the grid
+        measuring two states at once, a second pose, or an axis the criteria name explicitly.
+        """
         bad = (["--acceptance", "--ceiling", "20"],
                ["--acceptance", "--granularity", "voxel_brick"],
                ["--acceptance", "--backend", "compute"],
-               ["--acceptance", "--arp", "on"],
+               ["--acceptance", "--arp", "auto"],
+               ["--acceptance", "--arp", "both"],
+               ["--acceptance", "--fill", "0.8"],
                ["--acceptance", "--node-set", "all"],
                ["--acceptance", "--repeat", "8"],
                ["--acceptance", "--sizes", "320x180"],
@@ -2096,6 +2105,19 @@ class AcceptanceGridTest(unittest.TestCase):
                 code, out = _quiet_main(self.tool, argv)
                 self.assertEqual(code, self.tool.EXIT_USAGE, out)
                 self.assertIn("--acceptance cannot run with", out)
+
+    def test_the_grid_target_travels_with_the_arp_state_it_pins(self) -> None:
+        """--acceptance --arp on is the ARP-on grid at 2.5 ms, not a refusal and not 5.0."""
+        arp, ceiling, refusal = self.tool.acceptance_grid_target(None, False)
+        self.assertEqual((arp, ceiling, refusal), ("off", 5.0, None))
+        arp, ceiling, refusal = self.tool.acceptance_grid_target("off", True)
+        self.assertEqual((arp, ceiling, refusal), ("off", 5.0, None))
+        arp, ceiling, refusal = self.tool.acceptance_grid_target("on", True)
+        self.assertEqual((arp, ceiling, refusal), ("on", 2.5, None))
+        for auto in ("auto", "both"):
+            arp, _ceiling, refusal = self.tool.acceptance_grid_target(auto, True)
+            self.assertEqual(arp, "off")
+            self.assertIn("pins ONE ARP state per run", refusal)
 
     def test_the_budget_arithmetic_names_the_workload_not_a_timing(self) -> None:
         record, _timing = _mesh_cell(self.tool)
