@@ -847,6 +847,13 @@ class TestArpConvergencePump(unittest.TestCase):
             tab._pump_arp_convergence()
         state = tab.arp_convergence_state()
         self.assertEqual({"pending", "frames", "stops", "limit", "note"}, set(state))
+        pump = tab.arp_pump_state()
+        self.assertEqual({"needed", "settled_at", "declined", "inline", "asked",
+                          "last_wanted", "short_wanted", "read_note"}, set(pump))
+        json.dumps(pump)
+        # No paint asked for a read here, so nothing was read short: the disclosure sentence is
+        # gated on a declined readback, not on the countdown standing above zero.
+        self.assertEqual("", pump["read_note"], pump)
         json.dumps(state)
         self.assertTrue(state["note"].isascii(), state["note"])
         self.assertNotIn("\n", state["note"], state["note"])
