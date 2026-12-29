@@ -38,6 +38,25 @@ What the controls own, and what they only display
     to an illegal value must not stay where the mouse left it, because the picture on
     screen is the session's and the control has to describe that picture.
 
+A write made elsewhere moves the row
+    The panel is a view, so it cannot be the only writer.  :meth:`AdvancedRenderTab._follow_session`
+    subscribes to the session's ``arp`` broadcast through ``add_listener`` -- a door the session
+    always has, since :func:`.facade.wrap_controller` hands a real controller back untouched -- and
+    one arriving event re-reads every row from ``arp_state()``.  Three brakes keep that from becoming
+    a loop or a leak: :attr:`_applying` counts the panel's own command in flight, so the echo of a
+    write this widget made costs no second read; :attr:`_syncing` covers the read itself; and
+    :attr:`_disposed` stops a panel that was released but is still alive in Qt.  The callback is held
+    over a :class:`weakref.ref`, which is what leaves the panel free of the reference cycle a plain
+    closure would create, and :meth:`dispose` takes it back off -- as does :meth:`set_controller`
+    when the reference moves.  A session without the door is used as before: the row is refreshed on
+    show, on attach and after every command this panel sends.
+
+    The same reason puts :meth:`sync_from_session` in :meth:`__init__` rather than only in
+    :meth:`~PySide6.QtWidgets.QWidget.showEvent`: a panel mounted over a session that has already been
+    driven displays that session from its first paint, and a window that is never shown -- a test, a
+    scripted launch, a snapshot taken before the first event loop -- would otherwise report the table's
+    defaults while the verb, the controller and the renderer all agree on something else.
+
 Sections come from the table, not from a list here
     ``params.ARP_GROUPS`` is walked in declaration order and folded into the four headings
     the product asks for: the master switch, the ground plane, the lighting, and one
@@ -111,11 +130,15 @@ What is inert under ARP, and said out loud
     a wrong per row claim is the misrepresentation this lane exists to remove.
 
 
-Material for README.md (owned by dev8, listed here so the integration pass has it)
+Material for README.md (the ARP half of README is dev7's, and these facts are published under
+its "ARP" heading; the list stays here because it is what the panel itself promises)
     * Tabs menu: a fourth item, "New Advanced Render", which opens the panel; the panel is
       not open at startup and its parameters are never saved between runs.
-    * Closing the panel's title bar button hides it and keeps its values; closing the tab
-      (Ctrl+W, or the CLI's ``tab close``) releases the panel.
+    * Closing the panel's title bar button hides it and keeps its values.  The release is
+      :meth:`MainWindow.close_tab` -- the menu's "Close Active Tab" (Ctrl+W) reaches it through
+      the focused panel -- and no CLI verb does: the ``tab`` grammar stops at ``hide``/``show``.
+    * A row follows a write made by the ``arp`` verb or by a controller member, not only a write
+      this panel made, and a panel built over a driven session comes up on that session's values.
     * Channel selection and debug layers do not apply while Advanced Render is on.
     * The analytic ground plane exists only inside Advanced Render.
     * A control whose effect is switched off elsewhere is dimmed, says which switch gates it in its tooltip, and its name can be clicked to jump to that switch.  No control on the panel is disabled.
@@ -124,6 +147,7 @@ Material for README.md (owned by dev8, listed here so the integration pass has i
 
 from __future__ import annotations
 
+import weakref
 from typing import Any, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QSize, Qt, Signal
@@ -146,6 +170,15 @@ DOOR_SET = "set_arp_param"
 DOOR_STATE = "arp_state"
 DOOR_RESET = "reset_arp"
 
+#: The session's own change door, and the event the ARP lanes travel on.  The panel reads
+#: through :data:`DOOR_STATE` whenever it is shown, but a panel that is already on screen has
+#: to follow a write made from the CLI or from any other route without waiting for a show, so
+#: it subscribes here.  Both names are probed with ``getattr`` for the same reason as the
+#: three above: a session without them is a session with one less door, not an error.
+DOOR_LISTEN = "add_listener"
+DOOR_UNLISTEN = "remove_listener"
+ARP_EVENT = "arp"
+
 #: Heading for the folded algorithm sections.  The per group headings come from
 #: ``params.GROUP_TITLES``; this one is the panel's own, because it names a section of the
 #: panel and not a group of the table.
@@ -161,6 +194,10 @@ SWATCH_PX = 16
 #: Direction components are edited as plain numbers.  ``params`` refuses a zero vector and
 #: ``abi`` normalises, so the widget needs no bound tighter than "finite and typeable".
 AXIS_LIMIT = 16.0
+#: The widest a number field on this panel ever gets, in decimal places.  A row's places come
+#: from :func:`_spin_places`, which is bounded here so a table entry with a long tail cannot
+#: widen a row past the panel's own measure.
+SPIN_PLACES = 6
 #: The int resolution of a float slider.  A row with a coarse ``step`` gets fewer stops;
 #: the ceiling keeps 49 rows' worth of sliders cheap to lay out and cheap to pump.
 SLIDER_STOPS = 1000
@@ -531,10 +568,38 @@ def _decimals(step: float, fallback: int = 3) -> int:
     """Decimal places a spin box needs to show ``step`` without rounding it away."""
     if step <= 0.0:
         return fallback
-    for places in range(0, 6):
+    for places in range(0, SPIN_PLACES):
         if abs(step * (10 ** places) - round(step * (10 ** places))) < 1e-9:
             return max(places, 0)
-    return 6
+    return SPIN_PLACES
+
+
+def _places_for(value: Any) -> int:
+    """Decimal places that show ``value`` back exactly, or the widest a field ever gets."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0
+    if number != number or number in (float("inf"), float("-inf")):
+        return 0
+    for places in range(0, SPIN_PLACES + 1):
+        if abs(round(number, places) - number) < 1e-9:
+            return places
+    return SPIN_PLACES
+
+
+def _spin_places(spec: Any) -> int:
+    """Places a float row needs so every value its own table entry declares survives.
+
+    The step alone is not enough.  ``contact.power`` steps by ``0.1`` but declares the minimum
+    ``0.25``, and a field with one decimal shows that ``0.25`` as ``0.3`` -- which is both the
+    wrong number on the row and the wrong number a refused edit is rolled back to.  So the step,
+    the minimum, the maximum and the default each get a say and the widest one wins.
+    """
+    want = _decimals(spec.step)
+    for value in (spec.minimum, spec.maximum, spec.default):
+        want = max(want, _places_for(value))
+    return int(max(0, min(SPIN_PLACES, want)))
 
 
 def _steps_for(low: float, high: float, step: float) -> int:
@@ -669,6 +734,13 @@ class AdvancedRenderTab(QWidget):
         self._missing_door = ""
         self._disposed = False
         self._syncing = False
+        #: Counts the commands of this panel's own that are in flight, so the session's echo of
+        #: one does not read back as somebody else's write.  See :meth:`_on_session_event`.
+        self._applying = 0
+        #: The callback handed to the session's listener door, kept so the same object can be
+        #: taken back off.  It holds this panel by :class:`weakref.ref` only, which is what
+        #: leaves :attr:`_facade` the single reference cycle a live panel takes part in.
+        self._listener: Optional[Any] = None
         self._note_labels: List[QLabel] = []
         #: The line under the rows that names what is holding them back; None before build and
         #: after dispose, which is why :meth:`inert_note` reads the copy below rather than Qt.
@@ -704,10 +776,16 @@ class AdvancedRenderTab(QWidget):
         self._build_rows()
         root.addWidget(self.scroll, 1)
 
-        # The table's defaults are the starting display; a session that answers for its own
-        # state is followed on the next sync (and on the next show).
+        # The table's defaults are the starting display only for a panel with nothing to ask.  A
+        # session that answers for its own state is read at once, because a panel mounted over a
+        # session that has been driven is showing that session's values from its first paint, not
+        # the table's -- and a ``snapshot()`` taken before any paint would otherwise report the
+        # defaults while the session, the verb and the renderer all agree on something else.
         self._write_all(arp_params().defaults())
         self._syncing = False
+        if controller is not None:
+            self._follow_session()
+            self.sync_from_session()
 
     # ------------------------------------------------------------------ build
     def _build_rows(self) -> None:
@@ -773,7 +851,7 @@ class AdvancedRenderTab(QWidget):
             layout.addWidget(check, 0, Qt.AlignVCenter)
         elif spec.kind == module.FLOAT:
             spin = self._make_double_spin(spec.minimum, spec.maximum,
-                                          _decimals(spec.step), host)
+                                          _spin_places(spec), host)
             slider = QSlider(Qt.Horizontal, host)
             slider.setRange(0, _steps_for(spec.minimum, spec.maximum, spec.step))
             slider.setAccessibleName(spec.label)
@@ -1348,9 +1426,15 @@ class AdvancedRenderTab(QWidget):
         and :meth:`MainWindow.set_controller` walks it, so the panel answers to the same verb
         rather than making the window know a fourth spelling.  The reference is plain Python:
         nothing here is parented to, or deleted with, the session.
+
+        The subscription moves with the reference: a panel left watching the session it stopped
+        using would re-read rows from a state it no longer reports.
         """
+        if controller is not self._facade:
+            self._stop_following()
         self._facade = controller
         if controller is not None:
+            self._follow_session()
             self.sync_from_session()
         return controller
 
@@ -1358,6 +1442,69 @@ class AdvancedRenderTab(QWidget):
         """Whether the session answers the named SPEC 7.4 door at all."""
         member = getattr(self._facade, name, None)
         return callable(member)
+
+    def _follow_session(self) -> None:
+        """Ask the session to tell this panel when an ARP lane moves.
+
+        The rows are the panel's only copy of the state and the session is the only authority
+        for it, so a write made anywhere else -- the ``arp`` verb, a controller member, another
+        panel -- has to arrive here as a re-read.  :meth:`showEvent` catches the case where the
+        panel was away when it happened; this catches the case where it was on screen, which is
+        the one a person watching the picture would call a stale panel.
+
+        Both doors are probed the way the three write doors are, so a session that has no
+        listener door simply stays a session the panel re-reads when it is shown.  The callback
+        is made once per subscription and kept on :attr:`_listener` because that is the object
+        the unsubscription has to hand back, and it closes over a weak reference rather than
+        over ``self`` so the subscription cannot be the thing that keeps a released panel alive.
+        """
+        if self._disposed or self._listener is not None:
+            return
+        add = getattr(self._facade, DOOR_LISTEN, None)
+        if not callable(add):
+            return
+        hold = weakref.ref(self)
+
+        def on_event(event: Any, payload: Any = None) -> None:
+            tab = hold()
+            if tab is None:  # pragma: no cover - the panel outlived its session reference
+                return
+            tab._on_session_event(event, payload)
+
+        try:
+            add(on_event)
+        except Exception:  # a session that will not be watched is still a session to read
+            return
+        self._listener = on_event
+
+    def _stop_following(self) -> None:
+        """Take the subscription back off, for a re-point or a release."""
+        callback = self._listener
+        self._listener = None
+        if callback is None:
+            return
+        remove = getattr(self._facade, DOOR_UNLISTEN, None)
+        if not callable(remove):
+            return
+        try:
+            remove(callback)
+        except Exception:  # pragma: no cover - a door that raises is not a door to depend on
+            pass
+
+    def _on_session_event(self, event: Any, payload: Any = None) -> None:
+        """One broadcast from the session: re-read the rows when an ARP lane moved elsewhere.
+
+        The echo of this panel's own command is skipped -- :meth:`apply` adopts the reply, which
+        carries the same values, and re-reading mid-command would write the rows twice.  Nothing
+        here emits :attr:`frames_requested`: a change the panel did not make is not a change the
+        panel should ask a frame for, and the count behind :meth:`frames_taken` stays the count
+        of this panel's own edits.
+        """
+        if self._disposed or self._applying or self._syncing:
+            return
+        if str(event) != ARP_EVENT:
+            return
+        self.sync_from_session()
 
     def sync_from_session(self) -> bool:
         """Read the session's ARP state onto the rows, and remember it as confirmed.
@@ -1416,11 +1563,14 @@ class AdvancedRenderTab(QWidget):
             self._missing_door = note
             return None, note
         member = getattr(self._facade, DOOR_SET)
+        self._applying += 1
         try:
             reply = member(name, value)
         except Exception as exc:
             return None, _single_line("{0}: {1}: {2}".format(
                 "arp " + str(name), type(exc).__name__, exc))
+        finally:
+            self._applying -= 1
         self._missing_door = ""
         if not isinstance(reply, dict):
             return None, "arp {0}: the session answered {1}".format(
@@ -1435,11 +1585,14 @@ class AdvancedRenderTab(QWidget):
         """Reset through the session's own door when it has one, else send the default."""
         if self.has_door(DOOR_RESET):
             member = getattr(self._facade, DOOR_RESET)
+            self._applying += 1
             try:
                 reply = member(name)
             except Exception as exc:
                 return None, _single_line("arp reset {0}: {1}: {2}".format(
                     name, type(exc).__name__, exc))
+            finally:
+                self._applying -= 1
             if isinstance(reply, dict) and (reply.get("applied")
                                             or reply.get("pending")):
                 return reply, ""
@@ -1668,8 +1821,11 @@ class AdvancedRenderTab(QWidget):
 
         Reached from :meth:`MainWindow.close_tab` through the shell's release hook, which is
         the only unmount path now that the title bar button hides (ruling 10.42), and from the
-        window's own teardown.  Three things go, in this order:
+        window's own teardown.  Four things go, in this order:
 
+        * the session's ARP subscription is taken back off first, while the facade reference is
+          still here to hand the callback to, because a released panel left on a live session's
+          listener list would be re-read into rows it no longer owns;
         * every editor's signals are blocked and every outgoing signal of the panel is
           disconnected, so a write made while tearing down cannot arrive as a user edit and a
           deleted window cannot be called back through a stale slot;
@@ -1687,6 +1843,7 @@ class AdvancedRenderTab(QWidget):
             return
         self._disposed = True
         self._syncing = True
+        self._stop_following()
         for row in list(self._rows.values()):
             for widget in row.widgets():
                 try:

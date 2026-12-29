@@ -241,8 +241,13 @@ fixture 缓存在 `cache/selftest/synth` 下，不管缓存和写入器是否还
 依赖方向是硬性的。`render/advrender/params.py` 运行时只导入 `__future__`
 （`:30`），`advrender/abi.py` 只加 `struct`（`:43-45`），`advrender/ids.py` 再加
 `math`，`advrender/stages.py` 只有 `importlib`、`inspect` 与 `typing`
-（`:71-73`）。设备对象只出现在 `sources`、`raster`、`shadow`、`hiz`、`ao`、
-`post`、`context` 与 `pipeline` 里，而整个包没有一处 Qt。`advrender/pipeline.py`
+（`:71-73`）。设备对象出现在 `sources`、`raster`、`shadow`、`hiz`、`ao`、
+`post`、`context`、`pipeline`，以及两个不属任何一遍的模块里：`advrender/loader.py:371`
+的 `module_for` 按设备缓存编译出来的 shader module（`device.create_shader_module`，
+`:389`），`advrender/stages.py:731` 的 `build_stages` 没有设备就直接抛（`:742`）。剩下
+三个不碰设备的正是那条划分标准本身：`params.py`、`abi.py`、`ids.py`；`stages.py` 虽然接
+设备，也不因此需要一块 GPU——它要的是一个能把阶段类构造起来的对象，装配表本身照样能在
+无设备的树上读。整个包没有一处 Qt。`advrender/pipeline.py`
 的模块文档末尾逐条列出它刻意不导入的东西：`ui`（分层）、`core`（包契约）、
 `channels` 与 `debug_overlay`（ARP 没有的两个特性）、以及 `device` -- ARP 是单采
 样，不该成为第二个探测 MSAA、并可能跟那一份缓存答案不一致的人。整个包伸手进
@@ -250,7 +255,7 @@ fixture 缓存在 `cache/selftest/synth` 下，不管缓存和写入器是否还
 `core.errors.single_line_ascii`，也就是第 6 节那套单行 ASCII 词汇。
 
 `params.py` 的纯 Python 是刻意选的，理由写在它的模块文档里：面板
-（`ui/advanced_render.py:arp_params` `:185`）、CLI 的 `arp` 动词
+（`ui/advanced_render.py:arp_params` `:222`）、CLI 的 `arp` 动词
 （`cli/controller.py:HeadlessController.arp_keys` `:2850`）和打包器 `abi.py` 读
 的是同一张表，这张表必须在没有 GPU 也没有 GUI 的机器上照样能回答。每个键名因此只
 在这里写一次，连同默认值、区间与含义：面板从表里派生控件，控制器从表里派生会话状
@@ -277,10 +282,12 @@ ARP 需要 `arp_abi.wgsl` 排在最前，所以它有自己的 `advrender/loader
 `loader.check_library_text`（`:280`）框死：被包含的文件只要有一行声明以
 `@group(`/`@binding(`（`loader.py:BINDING_DIRECTIVES` `:92`）开头，或以
 `@compute`/`@fragment`/`@vertex`（`ENTRY_DIRECTIVES` `:85`）开头，就直接拒绝，所
-以 ARP 能共享的只有不占绑定槽、也不设入口点的东西。判据看的是声明行的开头
-（`binding_lines` `:273`），所以 `common.wgsl` 那 868 行里唯一的九条 `@` 照样合
-法：它们全在 vertex 输出的 struct 里标注成员，而 `BINDING_DIRECTIVES` 上方那段注
-释写的就是这个例外。三处调用点分别是 `advrender/ao.py:AO_INCLUDES` `:93`、
+以 ARP 能共享的只有不占绑定槽、也不设入口点的东西。判据看的是声明行的开头，而且声明之前先剥注释：`declaration_lines`（`:255`）走
+`_without_comments`（`:220`），`binding_lines`（`:273`）再按那两张名单的前缀筛。所以
+`common.wgsl` 那 868 行里 16 条含 `@` 的行照样合法：其中七条（`:5`、`:12-17`）是文档
+注释，剥掉就不参与判定，剩下九条（`:205-213`）是 vertex 输出 struct 里的成员标注，而
+`@location`/`@builtin` 两个前缀本就不在 `BINDING_DIRECTIVES` 与 `ENTRY_DIRECTIVES`
+上——`BINDING_DIRECTIVES` 上方那段注释数的也是这九条标注，不是含 `@` 的行数。三处调用点分别是 `advrender/ao.py:AO_INCLUDES` `:93`、
 `advrender/post.py:POST_INCLUDES` `:90` 与
 `advrender/raster.py:ArpShadeStage.INCLUDES` `:1326`。
 

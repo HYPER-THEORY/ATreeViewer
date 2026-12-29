@@ -846,14 +846,31 @@ facade 命令进控制器；成功之后 `mark_dirty()`，失败时把控制器�
 面板自己不存值，也不写 `QSettings`（`tests/test_advrender_panel.py` 的
 `test_no_arp_parameter_is_written_to_the_store` 逐键检查存储）。
 
+面板的存活与它的值都只有一个权威。`advanced_render` 是 `TAB_KINDS` 的第四种，也是窗口自己不建的唯一一种：
+它只从 Tabs 菜单的 "New Advanced Render" 一项诞生（`MainWindow._ensure_advanced`），默认不显示；标题栏的
+关闭按钮走 `set_tab_visible(False)`，只是把它藏起来，真正卸掉控件的是 `close_tab` → `_release_closed_tab`
+→ `AdvancedRenderTab.dispose()`。藏与卸的分别落在持久层：`DockManager` 为它认识的每个面板写 `dock/visible`
+与 `dock/order`，所以"建一个再藏起来"不是保守做法，而是把面板留在了下次启动的档案里。重开是一个新面板，
+它按会话当时的值起步，不按表里的默认。别处的一次写——`arp` 动词的一行、`arp reset`、还是控制器成员调用——
+都由会话的 `arp` 广播送到面板，面板回读之后让行自己变回来，而自己发出去的那次写不会引起第二次回读
+（`tests/test_advrender_panel.py` 的 `TestThePanelFollowsTheSession` 逐条钉住，含 `close_tab` 之后订阅为空）。
+`snapshot()["advanced_render"]` 报 `created`、`visible`、`dirty`、`state` 四项，其中 `created` 是"从来没建过"
+与"建过又藏了"唯一的分别。
+
+`tests/test_advrender_cli.py` 与 `tests/test_advrender_panel.py` 把这句话变成机器检查：面板、控制器、CLI 动词、
+渲染器四条腿对 49 个键逐一取值再取值（`TestFourWayAgreement`），被拒绝的取值要让四条腿一起留在原处、让控件
+回到控制器报的那个数（`test_a_refused_value_rolls_the_row_back_and_moves_nothing` 与
+`test_a_refused_verb_line_leaves_all_four_legs_alone`），而 `stats()["arp"]["changed"]` 只许
+点名真正离开默认的那几行。
+
 面板上最常出现的"没生效"不是缺陷，而是行与行的从属：`params.ARP_GATES` 记下每一行等的是哪个开关
 （49 个键里 48 个有上游，只有 `enable` 自己不等别人），`params.gate_reason` 把这张图写成一句人话，
 `AdvancedRenderTab._refresh_gates` 在每次回读之后把当前状态下动不了的行标出来——名字列变暗、每个控件的
 tooltip 用那句话起头、点一下名字列就经 `focus_gate` 滚到并聚焦那个父键，行的下面再给一行整板汇总。
-按出货默认（`enable` 打开、地面关掉）标出来的有十行：`ground.color`、`ground.size`、`ground.offset`、
+只把 `enable` 拧开、其余留在表里声明的默认，标出来的有 10 行：`ground.color`、`ground.size`、`ground.offset`、
 `ground.shadow`、`ground.ao`、`shadow.blocker`、`shadow.vsm_min_variance`、`shadow.vsm_max_variance`、
-`shadow.vsm_blur`、`smaa.threshold`。最后一行是反向的——SMAA 只在 TAA 关掉时才被编码，所以它在默认状态
-里就是暗的。
+`shadow.vsm_blur`、`smaa.threshold`；按真正出货的默认（`enable` 自己关着）则是 48 行，除 `enable` 以外的
+每一行都在等它。最后那行是反向的——SMAA 只在 TAA 关掉时才被编码，所以 `enable` 一开它就暗着。
 
 标出来而不是禁掉，是那条规矩的另一半：一个灰到点不动、原因又藏在点不动的东西后面的控件，比一个还活着、
 说自己等什么开关的控件更糟。行保持可编辑，于是一整套状态可以在父开关打开之前先排好，会话两边都照收；
@@ -868,7 +885,7 @@ tooltip 用那句话起头、点一下名字列就经 `focus_gate` 滚到并聚�
 | `stats()["arp"]` | 这台渲染器有没有在跑旁路、跑了多久 | `enabled`、`asked`、`active`、`reason`、`samples`、`frames`、`changed`、`convergence_frames`、`convergence_target`、`accumulating`、`accumulated_frames`、`last_frame_ms`、`last_encode_ms`、`last_gpu_wait_ms`、`timing`、`stages`、`notes`，另有一帧报过之后才挂上的 `pipeline` |
 | `stats()["arp"]["stages"]` | 每一遍自己量到了什么，没跑的那遍为什么没跑 | `reported`，加按 pass 槽取名的每遍块：`dfao.boxes_*` 是盒表普查（`rows`、`boxed`、`duplicates`、`distinct`、`kept`、`dropped`），`shadow.shadow_bias_*` 是把 `shadow.bias` 换算成纹素的读数，`shadow.shadow_blur*` 是把
 `shadow.vsm_blur` 对照模糊核 0.5 纹素下限的读数；共用一个阶段对象的几个槽各自报同一份读数（AO 一遍占 `dfao`/`gtao`/`contact`，post 一遍占 `composite`/`taa`/`smaa`/`tonemap`）；`visibility` 那个槽由一个 `StagePair` 占着，它把两个阶段对象各自摊进 `members`，索引化的计数器与 `primitive_index` 就在 `members["arp-visibility"]` 里，读法见下文 |
-| `stats()["arp"]["pipeline"]` | 这一帧真的走了哪几遍，没走的那遍为什么 | `route`、`produced`、`passes[name].{registered,in_route,encoded,encodes,skips,failures,cpu_ms,last_reason}`、`targets`、`accumulating`、`history_frames`、`history_valid`、`resets` |
+| `stats()["arp"]["pipeline"]` | 这一帧真的走了哪几遍，没走的那遍为什么 | `enabled`、`timing`、`frames`、`route`、`produced`、`passes[name].{registered,in_route,encoded,contributed,cpu_ms,cpu_ms_total,encodes,skips,failures,last_reason}`、`displayable`、`defect`、`core`、`cpu_ms`、`cpu_ms_total`、`convergence_frames`、`convergence_frames_needed`、`accumulating`、`history_frames`、`history_valid`、`extent`、`resets`、`history_clears`、`cache_drops`、`last_reset.{reasons,caches}`、`notes`、`targets`、`stages` |
 | `fidelity_notes()["arp"]`，同一条 Lane 也在 `stats()["arp"]["notes"]` | 哪些出货开关这一帧失了效，以及为什么 | 单行 ASCII 句子列表；ARP 从未跑过一帧时整条 Lane 是 `null` |
 
 `stages` 与 `notes` 都挂在 `stats()["arp"]` 下面，是因为"我改了开关，画面为什么没动"只有一个入口：
@@ -877,7 +894,9 @@ tooltip 用那句话起头、点一下名字列就经 `focus_gate` 滚到并聚�
 动词的回答因此也带 `data.arp` 这块，`pipeline` 仍只在渲染器给出之后出现。通道按帧报表的对象身份缓存，
 只在下一帧换掉报表时重建，ARP 关掉的那条路一次都不建它，所以取数变富不等于帧变慢。
 `pipeline["stages"]` 是原始报表，里面可能挂着渲染器持有的实时句柄，所以不上线；上线的是洗过的浅通道，
-只留严格 JSON 装得下的字段，装不下的按 key 整条丢掉而不是留一个没人能断言的 repr。
+只留严格 JSON 装得下的字段，装不下的按 key 整条丢掉而不是留一个没人能断言的 repr。`encoded` 与 `contributed` 是两个数，是因为
+"这一遍被编进帧里"和"这一遍真的放了纹素"不是一件事：一个自己把自己摁住的阶段同时是已编码和空，
+只看前者读不出区别（`pipeline.py:852`，计数来自 `_tally_contribution` `:494`）。
 
 可见性那一遍还多答一个问题：这一帧它是用哪条臂画的。出货形态在 `arp_mesh.wgsl` 里把每个
 盒子摊成 36 个顶点、每行发一次 `draw`，着色器要的 `primitive id` 只能从 `vertex_index / 3u`
@@ -931,16 +950,23 @@ start at half the march distance` 会出现在 notes 里，而 0.01 与 0.07 保
 从前在静止场景里根本到不了画面——半径只在 `paint()` 里被记下，而命中复用键的 `encode()` 不会走到那儿——
 现在它进了复用键（只有 vsm 进，pcf/pcss 一个像素都不多花），并且 0.1..0.4 这一段会被核的下限抹平，
 于是那一行会说"At shadow.resolution 1024 the row cannot soften an edge until it reaches 0.5"。
-`dfao.resolution` 与它们不同，是另一类要诚实相待的情况：体积确实按它重建、也确实被采样，但遮挡的答案
-不从它来——第一次触碰落在 `0.15 * range_w`，余量取 `max(field, span_open - Δt)`，命中权重全部出自
-解析的 `arp_ao_open_distance`——所以在一片盒加网格的树冠上，32/64/128 逐字节相同（0 个纹素），它买到的是
-重建的开销而不是画面的差别；这条通道只在盒刚好贴着并集边界的一格壳里说得上话。`ground.size` 同理有个
+`dfao.resolution` 与它们不同，是一条曾经真死了、后来被修活的行：体积一直按它重建、也确实被采样，第一次触碰
+落在 `0.15 * range_w`，余量取 `max(field, span_open - Δt)`，但命中权重从前取 `reach * (k² + n²) / (k² + t²)`，
+而这条链最早的一跳就停在 `t == near`，分子分母相等，体素恰好在树冠定遮挡的地方被自己约掉了——所以旧读数是
+32/64/128 逐字节相同。现在分子取 `max(voxel, near)²`、体素留在分母（`arp_ao.wgsl:763-771`，三档的触碰锚点
+`0.483231 / 0.639394 / 0.785331`，`tests/test_advrender_ao.py:1378-1380` 钉住），而 `max(k, n)² <= k² + n²`
+保证同一 `dfao.range` 下不会有任何一跳比以前更黑。干净前导上重测：tier D 三个档位差 4.6719% 的纹素
+（`tests/test_advrender_panel.py:1011`、`:1319`），所以这行是活的，面板的 `SWALLOWED_ROWS` 因此空着
+（`advanced_render.py:376`）；旧正文那组 32/64/128 的像素差是在累积帧上读的，不能当现值引用。它买到的一直是
+重建的开销，但现在这份开销买得到画面。`ground.size` 同理有个
 随相机走的天花板：`arp_ground.wgsl` 先丢掉超出 `depth_range.y` 的命中再做落影测试，拟合视角下 16→24 与
 24→40 都动不了一个纹素。
 
 盒表里的一个框说的是几何住在哪，不是说框里的空间是实的。`sources._hull_fill` 量一个 draw 的三角形铺开
 的面积（体素行量的是格子的外露面）占它自己 AABB 外壳的多少，DFAO 按这个比例给命中加权，于是 `arp_ao.wgsl` 里一次触碰的答案是
-`hit = open_fill * clamp(1 - t/range_w)`，一棵稀疏的花树不再把自己的包围盒当成一整块挡板印在地上。
+`hit = open_fill * arp_ao_tap_weight(t, voxel, range_w, lift)`（`:872`）：`open_fill` 管"这个盒到底填了多少"，
+`arp_ao_tap_weight` 管"这一跳离得有多近、场能分辨多细"，等于 `reach * max(voxel, near)² / (voxel² + t²)`
+（`:763-771`）。填充率只减命中的分量，射程照旧——下一段说的就是这件事。一棵稀疏的花树不再把自己的包围盒当成一整块挡板印在地上。
 两条臂都量，且都按面积量：网格行累加它真的画出的三角形面积，体素行累加它画出的格子的**外露面**
 （`sources._voxel_hull_fill`，六格面减去相邻格共享的面）除以同一层外壳——体素表示的解码记录没有索引缓冲
 可走，而外露面正是同一个形体被三角化之后的表面积。体素行从前按构造答 1.0，理由是"盒就是被画出来的那些
@@ -993,10 +1019,15 @@ tier D 樱桃在 700x700 上动 17.6% 的纹素，只把剪切归零仍剩 4.9%�
 与 2.071 ms（1280x720）、体素 LOD0 3.562 与 3.900 ms，`cac079f` 之后在一张空闲的卡上（利用率 11%、
 SM 时钟 2520 MHz）重取体素 LOD0 1280x720，得中位 3.983 ms、同轮最小 3.872、最大 4.737 ms。轨道那一
 帧仍然在这条线之上，这里有意不给它写数字：那个中位数要等一次串行的复测重新认定之后才落到本页。
-多出来的是重置的代价——一次推挤仍走 `_sync_state` 的 reset 分支，阴影图整遍重画（约占这一帧的
-2.8 ms），bind group 跟着重建。负责人已裁定把"清历史"与"丢缓存"在 `_sync_state` 里拆成两件事，
-让改视角只作废时域历史、不丢掉与相机无关的缓存；那是时域策略的改动而不是缓存的改动，工作在途，
-最后这一句记的是意图，不是结果。
+多出来的是重置的代价，而这个代价现在算两件事：`_sync_state` 按"那张缓存到底读了什么"给每个作废原因定性
+（`pipeline.py:137` 的 `RESET_ACTIONS`），六个名字里只有 `camera revision` 买不到丢缓存。一次推挤照样清时域历史
+——累积图的纹素是跟着视图走的——但没有任何阶段被叫去 `reset`：阴影图、bind group、DFAO 体积都留在原处，
+`ShadowStage.encode` 的复用键第一项就是 `cache_revision_of(ctx)`（`shadow.py:1477`，取内容计数而不是场景计数），
+轨道帧走的是命中分支——`_draw_calls_last` 归零、`shadow_reused` 加一（`:1490-1491`、`:1753`）——只重算那个本来
+不进键的 `shadow.bias` 块。报表把两个动作分开计数（`history_clears` 与 `cache_drops`，`pipeline.py:889-890`），
+并留下最后一帧看到的两串原因（`last_reset`，`:894-895`）：一帧在 `cache_drops` 里就必然也在 `history_clears`
+里，反之不成立——这正是这一拆要能被看见的形状。轨道那一帧省下多少毫秒仍然欠着：拆分进树之后没有一次在空闲卡上
+的复测落到本页，所以这里有意不给轨道帧写数字。
 
 视口长大曾经让画面的一整圈根本没被画过，这条留在这里是因为它的一般规律比缺陷本身值钱。ARP 开着，
 把视口从 640x360 拉到 1280x720，tier D 第二格约 1.6% 的纹素是 `RGBA(0,0,0,0)`，形状正是树自己的
