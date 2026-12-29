@@ -809,8 +809,10 @@ fn fs_tone_bg(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 }
 
 // The tone arithmetic up to but not including the display encode: returns the
-// display-referred colour in .rgb and the input's alpha in .a. fs_tone hands that
-// straight to finalize; fs_tone_bg uses .a as the coverage the ramp shows through.
+// display-referred colour in .rgb and the frame's coverage in .a -- the geometry's own
+// alpha, averaged across the same SMAA neighbourhood as the colour when that pass is
+// active. fs_tone hands both straight to finalize, so the byte a widget composites against
+// is the coverage; fs_tone_bg spends .a on the ramp blend and publishes an opaque window.
 // Splitting here rather than there is what keeps the two entries one curve.
 
 // The contrast pivot, in the DISPLAY domain, and that placement is the whole defect D3.
@@ -835,12 +837,24 @@ fn arp_post_tone_body(frag: vec4<f32>) -> vec4<f32> {
     if (ctl.smaa_active == 1u) {
         let w = textureLoad(arp_post_weight_in, clamp(coord, vec2i(0, 0), hi), 0);
         if (w.r + w.g > 0.0) {
-            let hl = arp_post_load_clamped(arp_post_tone_in, coord + vec2i(-1, 0), hi).rgb;
-            let hr = arp_post_load_clamped(arp_post_tone_in, coord + vec2i(1, 0), hi).rgb;
-            let hu = arp_post_load_clamped(arp_post_tone_in, coord + vec2i(0, -1), hi).rgb;
-            let hd = arp_post_load_clamped(arp_post_tone_in, coord + vec2i(0, 1), hi).rgb;
-            let mixed = mix(lin.rgb, (hl + hr) * 0.5, clamp(w.r, 0.0, 1.0));
-            lin = vec4<f32>(mix(mixed, (hu + hd) * 0.5, clamp(w.g, 0.0, 1.0)), lin.a);
+            // Four lanes, not three. The ARP targets are single-sample by declaration
+            // (``renderer.ARP_TARGET_SAMPLES``), so the alpha this texel holds is the coverage
+            // the geometry wrote -- 0 or 1, with nothing between -- and the pass that turns a
+            // staircase into an edge is this one. Smoothing ``.rgb`` and carrying ``lin.a``
+            // across antialiased colour into a hard mask: the tone entry hands that byte to
+            // ``finalize`` on a transparent window, ``rendercanvas`` builds a
+            // ``Format_RGBA8888`` image from the readback, and the widget behind the canvas
+            // shows through a boundary that is sharper than the picture in front of it. The
+            // temporal arm does not have this shape because ``cs_taa`` averages the coverage
+            // lane along with the colour. Mixing the whole ``vec4`` leaves the three colour
+            // lanes byte for byte what the pair-wise arithmetic above produced, and puts the
+            // coverage through the same two weights.
+            let hl = arp_post_load_clamped(arp_post_tone_in, coord + vec2i(-1, 0), hi);
+            let hr = arp_post_load_clamped(arp_post_tone_in, coord + vec2i(1, 0), hi);
+            let hu = arp_post_load_clamped(arp_post_tone_in, coord + vec2i(0, -1), hi);
+            let hd = arp_post_load_clamped(arp_post_tone_in, coord + vec2i(0, 1), hi);
+            lin = mix(mix(lin, (hl + hr) * 0.5, clamp(w.r, 0.0, 1.0)),
+                      (hu + hd) * 0.5, clamp(w.g, 0.0, 1.0));
         }
     }
     let exposure = max(par.tone_exposure, 0.0);

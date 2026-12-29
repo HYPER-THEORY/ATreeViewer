@@ -1757,6 +1757,86 @@ class TestArpFrame(unittest.TestCase):
         self.assertGreater(self.changed_texels(taa_off, saturated), 0,
                            "smaa.threshold 1.0 changed nothing on the route that runs SMAA")
 
+    def test_the_spatial_arm_carries_coverage_alpha_across_its_own_edge(self):
+        """The alpha byte on the arm that has no temporal pass, on a transparent window.
+
+        ``renderer.ARP_TARGET_SAMPLES`` is 1, so nothing in an ARP frame writes a coverage
+        between 0 and 1: the tone input's fourth lane is a mask, and the only graded edge a
+        transparent window can carry is the one the antialiasing pass makes. ``cs_taa`` averages
+        the coverage lane along with the colour, so the temporal arm has always published a
+        graded boundary. ``arp_post_tone_body`` smoothed three lanes and carried ``lin.a`` across
+        the SMAA neighbourhood, which put a hard mask under antialiased colour on the spatial
+        arm -- and ``rendercanvas`` builds a ``Format_RGBA8888`` image out of the readback, so the
+        widget behind the canvas showed through an edge one step sharper than the picture in
+        front of it. The two arms disagreed about the same silhouette.
+
+        Measured here on the cube at 480x300 with the AO group off and ``background=False``, as
+        ``(partial texels, 0-to-255 horizontal steps, distinct bytes, texels at or above 128)``:
+
+          taa arm                     1112, 0, 27, 32438      unchanged by the fix
+          smaa arm, before the fix       0, 430,  2, 32475    byte for byte the mask below
+          smaa arm, after the fix      1269,   0,  5, 32475
+          smaa.threshold 1.0             0, 430,  2, 32475    the control: no smoothing ran
+
+        The last row is the rig's own unsmoothed shape, so the case shows the boundary really is
+        binary at the source and that the graded band above comes from the AA weights rather than
+        from the geometry. The covered count is identical before and after: grading the edge moved
+        no texel across it. ``test_the_final_frame_fills_alpha_on_every_post_path`` in
+        ``tests/test_advrender_taa_history.py`` keeps the other half of the contract -- an opaque
+        clear still publishes 255 everywhere on every arm, because there the input's coverage is
+        already 1.0 and ``fs_tone_bg`` spends the lane on the ramp blend.
+        """
+        base = {"gtao.enable": False, "dfao.enable": False, "contact.enable": False}
+        _r0, taa = self.arp_frame(background=False, **dict(base, **{"taa.enable": True}))
+        _r1, smaa = self.arp_frame(background=False, **dict(base, **{
+            "taa.enable": False, "smaa.threshold": 0.08}))
+        _r2, mask = self.arp_frame(background=False, **dict(base, **{
+            "taa.enable": False, "smaa.threshold": 1.0}))
+
+        def shape(pixels):
+            a = pixels[:, :, 3].astype(np.int32)
+            return (int(np.count_nonzero((a > 0) & (a < 255))),
+                    int(np.count_nonzero(np.abs(a[:, 1:] - a[:, :-1]) >= 250)),
+                    int(len(np.unique(a))),
+                    int(np.count_nonzero(a >= 128)))
+
+        p_taa, _hard_taa, _distinct_taa, c_taa = shape(taa)
+        p_smaa, hard_smaa, d_smaa, c_smaa = shape(smaa)
+        p_mask, hard_mask, d_mask, c_mask = shape(mask)
+        self.assertEqual(0, p_mask,
+                         "the control arm is not a mask: %d partial texels with smaa.threshold "
+                         "at 1.0, so this rig has no unsmoothed shape to compare against" % p_mask)
+        self.assertEqual(2, d_mask,
+                         "the control arm's alpha holds %d distinct bytes rather than the two a "
+                         "single-sample target writes" % d_mask)
+        self.assertGreater(hard_mask, 0,
+                           "no texel pair jumps from empty to covered anywhere, so the frame has "
+                           "no silhouette for the smoothing to grade")
+        self.assertGreater(p_smaa, 0,
+                           "the SMAA arm publishes %d partial-alpha texels against the control's "
+                           "%d: the coverage lane is still crossing the smoothed colour "
+                           "unchanged" % (p_smaa, p_mask))
+        self.assertGreater(d_smaa, 2,
+                           "the SMAA arm's alpha holds %d distinct bytes, so it is still the "
+                           "binary mask and not a graded boundary" % d_smaa)
+        self.assertLess(4 * hard_smaa, hard_mask,
+                        "the SMAA arm keeps %d zero-to-255 steps against the control's %d, so the "
+                        "boundary is as hard as the unsmoothed one" % (hard_smaa, hard_mask))
+        self.assertEqual(c_smaa, c_mask,
+                         "grading the coverage moved the boundary: %d texels at or above half "
+                         "coverage against the control's %d" % (c_smaa, c_mask))
+        self.assertLess(abs(c_smaa - c_taa), 0.01 * c_smaa,
+                        "the two antialiased arms disagree about how much of the window is "
+                        "foreground: %d against %d" % (c_smaa, c_taa))
+        self.assertGreater(p_smaa * 2, p_taa,
+                           "the spatial arm's graded band is less than half the temporal arm's "
+                           "(%d against %d), so the arms still disagree in kind"
+                           % (p_smaa, p_taa))
+        self.assertGreater(p_taa * 2, p_smaa,
+                           "the spatial arm's graded band is more than double the temporal arm's "
+                           "(%d against %d), so the smoothing is inventing coverage"
+                           % (p_smaa, p_taa))
+
     def test_every_tone_operator_recolours_the_frame_and_keeps_it_in_range(self):
         """The tone map is the last pass and the only display encode.
 
