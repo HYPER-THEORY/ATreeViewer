@@ -36,6 +36,84 @@ Contracts this module keeps
 Boundaries: this module names bytes and lane order.  It does not create buffers,
 does not know about bind groups, and does not read a file -- the shader text it
 mirrors is owned by ``loader.py`` and checked by the test.
+
+The blocks, and where the light lives
+------------------------------------
+
+Five blocks, none of which is the frozen one, plus the frozen one itself.  The
+lane counts are ``arp_abi.wgsl``'s and the constants below restate them so a
+reader has one place to look; ``tests/test_advrender_abi.py`` compares both to
+the shader text.
+
+``FrameUniform``  56 lanes / 224 bytes, ``common.wgsl`` and
+    ``geometry.pack_frame_uniform``, ``ABI_VERSION`` guarded.  NOT an ARP block.
+    ARP binds it read only at ``g1 b0`` of the shade pass, reusing the renderer's
+    own ``_frame_group``.  What the pass touches of it is ``mip`` -- the explicit
+    level every ``textureSampleLevel`` here asks for -- plus a local copy whose
+    ``channel`` is forced to ``CH_WORLD_NORMAL`` and whose ``srgb_target`` is
+    forced to zero, which is what ``common.wgsl``'s ``shade_fragment`` then reads
+    along with ``alpha_clip`` and ``color_mode``.  Lanes 36..47 are the light trio
+    the layout reserves -- 36..39 the direction with ``w`` zero, 40..43 the light
+    colour, 44..47 the ambient -- and ``renderer.ARP_LIGHT_KWARGS`` does fill them
+    from ``light.dir``, ``light.color`` and ``light.ambient``.  No shader on either
+    path reads them: the shipped pipeline is unlit by contract and the ARP shade
+    pass takes its rig from ``ArpParams`` instead, because the two intensity
+    sliders a usable rig needs have no lane in a 56 slot block that was frozen
+    before ARP existed.  That mirror is therefore inert by construction, it is
+    pinned as inert by ``tests/test_advrender_seam.py``, and it is why the layout
+    did not move.  Adding a light lane here would be the one change this file must
+    never see.
+
+``ArpCamera``  96 lanes / 1536 bytes.  View, projection, eye, screen, jitter.
+
+``ArpParams``  64 lanes / 256 bytes, and this is the block every ARP parameter
+    that is not a camera lives in.  ``params.py`` owns the three lane tables; the
+    map is written out here because SPEC's "every other ARP parameter is in a
+    separate uniform block" is only checkable if the boundary is legible:
+
+    ======  ==========================================  ==========
+    lanes   field                                       kind
+    ======  ==========================================  ==========
+    0..19   arp_enable, ground_enable, ground_shadow,   u32
+            ground_ao, shadow_enable, shadow_samples,
+            contact_enable, contact_steps, gtao_enable,
+            gtao_samples, dfao_enable, dfao_resolution,
+            dfao_steps, taa_enable, tone_operator,
+            shadow_mode, shadow_resolution,
+            reserved_17, reserved_18, reserved_19
+    20..23  ground_color                              vec4 f32
+    24..27  light_dir                                 vec4 f32, w = 0
+    28..31  light_color                               vec4 f32, w = 0
+    32..35  light_ambient                             vec4 f32, w = 0
+    36..37  ground_size, ground_offset                f32
+    38..39  light_intensity, light_ambient_intensity  f32
+    40..47  shadow_radius, shadow_bias,               f32
+            shadow_normal_bias, shadow_blocker,
+            shadow_vsm_min_variance,
+            shadow_vsm_max_variance,
+            shadow_vsm_blur, shadow_extent
+    48..51  contact_length, contact_thickness,        f32
+            contact_power, contact_min_distance
+    52..54  gtao_radius, gtao_scale, gtao_power       f32
+    55..56  dfao_range, dfao_power                    f32
+    57..59  taa_history, taa_clamp, taa_jitter        f32
+    60      smaa_threshold                            f32
+    61..63  tone_exposure, tone_white, tone_contrast  f32
+    ======  ==========================================  ==========
+
+    The five lighting fields are lanes 24, 28, 32, 38 and 39, and all five are
+    read: ``arp_shade.wgsl``'s ``arp_shade_light`` and
+    ``arp_shade_ambient_irradiance`` take the direction, both colours and both
+    intensities, and ``arp_lib_shadow.wgsl`` takes the direction again so the
+    shadow map looks along the same vector the surface is lit by.  The trio that
+    ``FrameUniform`` also carries is the redundant copy, not the other way round.
+
+``ArpShadow``  32 lanes / 128 bytes.  The light's own view projection and the
+    map's placement; ``pack_shadow`` refuses an unset block rather than writing
+    zeros, which is the "empty is not zero" rule SPEC 5 records.
+
+``ArpHiZ``  8 lanes / 32 bytes, and ``ArpDraw`` 16 lanes / 64 bytes per row,
+    which is a storage record rather than a uniform.
 """
 
 from __future__ import annotations

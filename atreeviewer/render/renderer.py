@@ -3563,7 +3563,50 @@ class ViewerRenderer:
             camera["view"], camera["proj"], camera["eye"], radius,
             int(width), int(height), jitter, int(frame),
             near, far, texel_world, prev_view_proj=prev_view_proj)
+        # Read through ``getattr`` too: the seam tests drive this method on a plain
+        # stand-in via an unbound call, and a stand-in that never renders has nothing
+        # to disclose even when it does pack a block.
+        sentencer = getattr(self, "_arp_camera_window_sentence", None)
+        self._arp_camera_window_note = (
+            sentencer(camera, near, far) if sentencer else None)
         return block, radius, aabb
+
+    def _arp_camera_window_sentence(self, camera: Dict[str, Any],
+                                    near: float, far: float) -> Optional[str]:
+        """The sentence that says the block's window is not the projection's, or ``None``.
+
+        ``near``/``far`` here come from ``camera_util.depth_range`` on ``_arp_scene_bounds``'s
+        radius -- the draw box's half longest edge -- while the projection the shipped path
+        and this block both carry was built by the controller from its own radius. The two
+        radii are different numbers, so the two far planes are: measured at the tier D
+        acceptance pose the block says 19.06 and the matrix clips at 27.47, a 30.6 per cent
+        disagreement that every reader of ``cam.depth_range`` inherits. Nothing downstream is
+        wrong as a result -- the rasteriser projects with the matrix, not with these lanes --
+        but an accuracy claim made against ``cam.depth_range`` is made against this
+        disagreement, so it is disclosed rather than carried silently. Measured inert on the
+        ARP-off path: the block is built zero times there, and poisoning its bytes moves no
+        shipped texel (``cache/successor/abimut.py``).
+        """
+        try:
+            proj = np.asarray(camera["proj"], np.float64)
+            m22, m23 = float(proj[2, 2]), float(proj[2, 3])
+            if abs(m22) < 1.0e-9 or abs(1.0 + m22) < 1.0e-9:
+                return None
+            matrix_near = m23 / m22
+            matrix_far = m22 * matrix_near / (1.0 + m22)
+        except Exception:
+            return None
+        if matrix_near <= 0.0 or matrix_far <= matrix_near:
+            return None
+        if abs(matrix_far - far) <= 0.01 * matrix_far:
+            return None
+        return (
+            "the ARP camera block's depth_range.y is %.4f while the projection it ships "
+            "with clips at %.4f (%.1f per cent apart, two different scene radii feed the "
+            "two), so a window depth inverted through cam.depth_range is not an eye "
+            "distance to the matrix's own far plane; the rasteriser and every matrix reader "
+            "are unaffected, and the shipped path never builds this block"
+            % (far, matrix_far, abs(matrix_far - far) / matrix_far * 100.0))
 
     def _arp_prev_view_proj(self, camera: Dict[str, Any]) -> Optional[Any]:
         """Last frame's combined matrix, or ``None`` the first time round.
@@ -3869,6 +3912,14 @@ class ViewerRenderer:
                 "arp has no background pass of its own and draws the gradient from its tone "
                 "pass, so with the background off an empty texel keeps this frame's clear "
                 "value -- the transparent black set_background_enabled(False) asks for")
+        # A disclosure of this assembly's own, recorded when the camera block was packed and
+        # cleared with the frame's other notes. Read through ``getattr`` so a seam stand-in
+        # that never packed a block has nothing to disclose, which keeps the inert-switch
+        # sentence counts of the seam contract byte identical. It sits with the other
+        # renderer disclosures, before the stages', which is the order the docstring promises.
+        sentence = getattr(self, "_arp_camera_window_note", None)
+        if sentence:
+            notes.append(sentence)
         door = getattr(self._arp, "notes", None)
         if callable(door):
             try:

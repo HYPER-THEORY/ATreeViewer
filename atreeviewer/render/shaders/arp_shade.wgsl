@@ -72,10 +72,12 @@
 // re-derivation of it, and the subtraction of prim_base at the read-back is what turns
 // that shared name back into the draw-local slot both helpers index by.
 //
-// The weights come from the unprojected point rather than from the rasterizer, so they
-// are only as good as the depth buffer's precision: a texel on a steep surface lands a
-// float32 epsilon off the plane and the weights inherit it. That is the cost of not
-// storing attributes, and it buys the one raster that serves every material.
+// The weights are the rasterizer's own: the three corners go back through the camera
+// matrix the visibility raster drew with, the fragment centre is taken as exact, and the
+// area ratios are formed in the projected plane and divided by each corner's clip.w. That
+// is what mesh.wgsl's hardware interpolation does, and it is the only form that survives a
+// card seen near edge-on -- see arp_shade_barycentric for the measurement that moved this
+// pass off the depth buffer. The cost is three matrix multiplies per shaded texel.
 //
 // A full-screen triangle has no implicit gradients, so EVERY texture read here is
 // either a textureLoad with an integer coordinate or a textureSampleLevel with an
@@ -112,7 +114,39 @@
 // * An alpha clipped quad occludes the surface behind it in the visibility raster,
 //   which binds no material and so cannot run the clip test. The quad's texels survive
 //   the raster, get clipped here, and go back to the clear value: a hole instead of the
-//   background surface. The fix is an alpha-aware visibility pass, not a change here.
+//   background surface. The fix is an alpha-aware visibility pass, in arp_mesh.wgsl and the
+//   raster's visibility stage; requested of dev1 in cache/handoff/dev1.md, and nothing this
+//   pass does can reach it, because by the time this shader runs the depth behind the hole
+//   is already gone.
+//   What this bullet used to claim about it, and what a re-measurement after the weight fix
+//   says: the black pinpricks on the tier D cherry at 1280x720 with the AA chain inert (258
+//   such texels in the shipped frame, 422 there, 419 of them not dark in shipped) are NOT
+//   this hole, and the sentence "a texel clips here exactly when mesh.wgsl clips it" does not
+//   hold for this asset. Both tier D materials are Megaplant rows (MODEL_LEAVES over 99129 of
+//   the 104197 hit texels, MODEL_TRUNK over the rest), and common.wgsl forces alpha to 1 for a
+//   Megaplant material and refuses the clip test for it -- so shaded.clipped is never true
+//   here, in this pass or in mesh.wgsl, and the discard below cannot have been reached:
+//   marking that branch magenta paints one texel.
+//   Some of the 422 WERE the weights, and the weights are fixed above: the inert frame goes to
+//   289 dark texels, and the shipped frame stays byte for byte the picture it was. The 264 of
+//   them that are still dark here and bright in shipped are not this pass's failure either,
+//   measured four ways on the fixed build. All 264 are hits, and all 264 reach material_eval
+//   and write a value, so none is a discard and none is a hole left open here. Their weights
+//   are in range (marking an out of range weight paints three of them), so the primitive the
+//   raster named is the primitive covering the texel. 109 of them sample a map alpha under 0.5
+//   and 104 of them come out of material_eval with a base colour under 0.02 although the raw
+//   map texel is bright: the uv sits inside its own card's transparent margin. 209 of them are
+//   further in uv from every neighbouring hit than an atlas cell, on a primitive that owns no
+//   other texel (19 of their 874 hit neighbours share the primitive). One texture, one sampler,
+//   and both paths sample textureSampleLevel at Frame.mip -- which nothing writes, so both read
+//   mip 0 -- so a margin cannot be the winner here and bright in mesh.wgsl at the same place.
+//   The two rasters disagree about which primitive wins these texels. That is a visibility
+//   question, and the answer is the alpha-aware pass this bullet already asks for: a margin
+//   that could not take the texel in the first place leaves the card behind it, which is what
+//   shipped shows. It belongs to arp_mesh.wgsl and the visibility stage, and nothing in this
+//   file can recover a surface the raster never wrote.
+//   The hole this bullet describes is also still real for an asset whose material is a standard
+//   row with a threshold -- tier D simply has none, which is why the discard branch stays.
 // * No motion vectors: SPEC 5 gives TAA the previous frame's view_proj, so a moving
 //   camera reprojects the whole buffer, which is dev5's problem, not this one.
 // * The ground has no material row, so it is lit with two constants instead of a table
@@ -156,6 +190,35 @@ const ARP_SHADE_VERTEX_VEC4S: u32 = 8u;
 const ARP_GROUND_ROUGHNESS: f32 = 0.65;
 const ARP_GROUND_SPECULAR: f32 = 1.0;
 
+// The two halves of the ambient hemisphere, as gains around the one value the parameter
+// carries. light.ambient is the sky -- params.py says so in its own words -- and a
+// surface that tilts away from the sky sees the ground instead, which returns less light.
+// The pair is centred so that a surface exactly on the horizon (n.y == 0) keeps the flat
+// value: the split moves the ambient between the two halves of the normal population and
+// does not add any of its own. That is deliberate and it is load bearing twice over. The
+// default rig's levels were calibrated against a flat ambient (see the block above
+// ARP_PARAMS in params.py), and arp_post.wgsl's ambient share estimator is derived from
+// this pass writing "albedo * (ndl * radiance + ambient)"; a centred pair leaves both
+// readings true at the horizon, which is where most of a canopy's texels sit.
+const ARP_AMBIENT_SKY_GAIN: f32 = 1.4;
+const ARP_AMBIENT_GROUND_GAIN: f32 = 0.6;
+
+// Megaplant's back scattering lobe: the power and the shape are the reference's own
+// translucency defaults, and the material's strength and colour are already inside
+// surf.subsurface_color, which eval_megaplant_trunk and eval_standard both leave at
+// zero. So the term is self gating and costs nothing on a surface that has no
+// translucency to show, which is what lets the shipped cube and bark arms stay put.
+const ARP_TRANSMIT_POWER: f32 = 2.8;
+// How much of the shadow term a transmitted ray obeys. Light that reaches the eye
+// through a leaf has crossed the leaf's own interior, so the occlusion of the entry side
+// softens it rather than switching it off: at a half leak a fully shaded leaf keeps half
+// its glow, which is the difference between a canopy that reads as dense foliage and one
+// that reads as a silhouette cut out of the sky.
+const ARP_TRANSMIT_SHADOW_LEAK: f32 = 0.5;
+// The sky reaching the eye through a leaf too, at the same half the first version used
+// inline. Weaker than the direct lobe because it arrives from every direction at once.
+const ARP_TRANSMIT_AMBIENT: f32 = 0.5;
+
 // One vertex of the triangle the visibility texel named, in world space, after the
 // same per vertex transform mesh.wgsl's vs_main applies.
 struct ArpSurfaceVertex {
@@ -196,30 +259,54 @@ fn arp_shade_load_vertex(draw: ArpDraw, params: DrawParams, slot: u32) -> ArpSur
     return v;
 }
 
-// Weights of a point on (or a rounding step off) the triangle p0 p1 p2, by the
-// projected dot product form: it needs no cross product, no dominant axis choice and
-// no area sign, and it degrades to a clamp rather than to a NaN on a sliver.
-fn arp_shade_barycentric(p0: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
-    let e0 = p1 - p0;
-    let e1 = p2 - p0;
-    let e2 = p - p0;
-    let d00 = dot(e0, e0);
-    let d01 = dot(e0, e1);
-    let d11 = dot(e1, e1);
-    let d20 = dot(e2, e0);
-    let d21 = dot(e2, e1);
-    let denom = d00 * d11 - d01 * d01;
-    // A degenerate triangle has no weights. Falling back to the first vertex keeps the
-    // attributes finite, which is what the shipped channels would rather show than a
-    // NaN, and the visibility raster cannot leave a degenerate triangle covering a
-    // texel in the first place: it has no area to cover.
-    if (abs(denom) < 1.0e-12) {
+// The texel's own centre in the projected plane, in the convention
+// arp_abi.wgsl's arp_world_from_depth uses for the same point: x right, y UP (the
+// framebuffer's y runs down, the ndc's up), both across [-1, 1], and the +0.5 that is
+// the raster's coverage sample rather than the texel's corner.
+fn arp_shade_frag_ndc(cam: ArpCamera, coord: vec2i) -> vec2<f32> {
+    let size = vec2<f32>(cam.screen.x, cam.screen.y);
+    return vec2<f32>(
+        2.0 * (f32(coord.x) + 0.5) / size.x - 1.0,
+        1.0 - 2.0 * (f32(coord.y) + 0.5) / size.y
+    );
+}
+
+// Weights of a fragment inside the triangle n0 n1 n2, measured where the raster measured
+// it: in the PROJECTED plane, from the fragment centre and the corners' ndc positions, by
+// the 2D area form.
+//
+// Not from the world-space triangle, which is what this function used to do. The two are
+// the same point in exact arithmetic -- a world-space barycentric of a point on a plane is
+// the perspective-correct screen-space one -- and they diverge on the one triangle that
+// matters. A card seen near edge-on has a sliver whose world-space extent along one axis
+// is a few thousandths of a unit while its depth is read from a buffer whose whole scene
+// window is 0.993 to 0.996, so the rebuilt point misses the plane by more than the sliver
+// is long: the projected-dot form divides by |e0 x e1|^2 of that thin parallelogram and
+// returns weights of +-30, and the uv interpolated with them lands somewhere else in the
+// atlas entirely. Measured on the tier D cherry at 1280x720 (cache/hole/diag5.py): the
+// triangles under the dark texels carry a fifth of the area of an average hit texel's, and
+// 299 of the 422 dark texels sat on a uv more than 0.01 away from every hit neighbour.
+//
+// The screen-space form has no such sensitivity, because its numerator is the fragment
+// centre -- an exact value this pass is handed -- and not a point recovered from the depth
+// buffer. A sliver's projected area is small, but the ratio the coverage rule already
+// chose is representable: the fragment is inside the projected triangle by construction,
+// which is what the raster's own edge functions test.
+fn arp_shade_barycentric(n0: vec2<f32>, n1: vec2<f32>, n2: vec2<f32>,
+                         p: vec2<f32>) -> vec3<f32> {
+    let e0 = n1 - n0;
+    let e1 = n2 - n0;
+    let e2 = p - n0;
+    let den = e0.x * e1.y - e0.y * e1.x;
+    // A triangle with no projected area covers no texel, so reaching this branch means the
+    // record is degenerate rather than thin. Falling back to the first vertex keeps the
+    // attributes finite, which is what the shipped channels would rather show than a NaN.
+    if (abs(den) < 1.0e-12) {
         return vec3<f32>(1.0, 0.0, 0.0);
     }
-    let inv = 1.0 / denom;
-    let w1 = (d11 * d20 - d01 * d21) * inv;
-    let w2 = (d00 * d21 - d01 * d20) * inv;
-    return vec3<f32>(1.0 - w1 - w2, w1, w2);
+    let v = (e2.x * e1.y - e2.y * e1.x) / den;
+    let u = (e0.x * e2.y - e0.y * e2.x) / den;
+    return vec3<f32>(1.0 - u - v, u, v);
 }
 
 fn arp_shade_mix3(a: f32, b: f32, c: f32, w: vec3<f32>) -> f32 {
@@ -234,6 +321,17 @@ fn arp_shade_mix2(a: vec2<f32>, b: vec2<f32>, c: vec2<f32>, w: vec3<f32>) -> vec
     return a * w.x + b * w.y + c * w.z;
 }
 
+// The indirect half of the rig: the sky above the horizon and the ground below it, as
+// the two centred gains documented beside their constants. Its own function because the
+// ground branch and the asset branch differ in their normal and nowhere else, and a second
+// copy of the mix is how the two would drift.
+fn arp_shade_ambient_irradiance(n: vec3<f32>) -> vec3<f32> {
+    let sky = srgb_to_linear(arp_params.light_ambient.rgb)
+        * max(arp_params.light_ambient_intensity, 0.0);
+    let up = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
+    return sky * mix(ARP_AMBIENT_GROUND_GAIN, ARP_AMBIENT_SKY_GAIN, up);
+}
+
 // ARP's own light. common.wgsl has no BRDF at all -- shade_fragment is a channel
 // dispatcher, and the shipped pipeline is unlit by contract -- so the direct and
 // ambient terms ARP stores in the HDR buffer live here, and only here. The surface
@@ -244,13 +342,37 @@ fn arp_shade_mix2(a: vec2<f32>, b: vec2<f32>, c: vec2<f32>, w: vec3<f32>) -> vec
 //   normal   the world normal shade_fragment resolved, unit length
 //   view_dir normalize(world - eye), the same direction mesh.wgsl hands shade_fragment
 //   shadow   arp_shadow_visibility's term, applied to the direct light only
+//
+// Which normal arrives here is the double sided question, and the answer is deliberate.
+// shade_fragment turns a two sided material to face the camera -- row 0 of the shipped
+// tier D asset is double_sided, and every leaf card is drawn from both sides -- so the
+// vector this function gets is the outward normal of the SIDE THE EYE SEES, not of the
+// side the bake happened to write. For a two sided surface that is the correct shading
+// normal rather than a headlight: the visible side is a real face with a real outward
+// normal, and turning it is what stops a leaf whose back faces the sun from being lit as
+// though its front did. What the turn does lose is the far side, and the far side is
+// where a thin leaf gets most of its light, so the transmission term below rebuilds it as
+// -n instead of trusting n to carry a sign the dispatcher already spent.
+//
+// Three consequences, each one a defect this function used to have:
+//
+// * The back scattering lobe is its own geometry. The first version summed the subsurface
+//   colour into the same bracket the Lambert factor multiplied, so it gated a term that
+//   peaks at ndl == 0 by ndl itself: a backlit canopy went dark exactly when transmission
+//   is the whole story, and the dark side of a two sided leaf fell back to the ambient
+//   alone. The lobe now owns its own direction test.
+// * Ambient is a hemisphere, not a fill. A flat ambient is base colour times a constant,
+//   which is the one term in the model that cannot show a direction, and at the shipped
+//   ambient default it carried a third of the frame. That is what made the canopy read as
+//   the unlit base_colour channel with extra steps.
+// * The direct term stays a hard Lambert. The softening a real canopy needs comes from the
+//   two terms beside it, not from a wrapped diffuse, which would spend the very contrast
+//   the light direction is being asked to demonstrate.
 fn arp_shade_light(surf: MegaplantSurface, normal: vec3<f32>, view_dir: vec3<f32>,
                    shadow: f32) -> vec3<f32> {
     let ldir = normalize(arp_params.light_dir.xyz);
     let radiance = srgb_to_linear(arp_params.light_color.rgb)
         * max(arp_params.light_intensity, 0.0);
-    let ambient = srgb_to_linear(arp_params.light_ambient.rgb)
-        * max(arp_params.light_ambient_intensity, 0.0);
 
     let n = normalize(normal);
     let v = -normalize(view_dir);
@@ -279,18 +401,32 @@ fn arp_shade_light(surf: MegaplantSurface, normal: vec3<f32>, view_dir: vec3<f32
     let spec = fresnel * d * g;
 
     let diffuse = surf.base_color * (vec3<f32>(1.0) - fresnel) * (1.0 - metallic);
+    let sh = clamp(shadow, 0.0, 1.0);
 
-    // Megaplant's back-scattering: light arriving through a thin leaf. subsurface_color
-    // is the linear translucency colour the leaves model already tinted, scaled and
-    // powered, and it is zero for a trunk and for the standard model, so the term is
-    // self-gating and costs nothing where there is no translucency to show.
-    let back = max(dot(v, -ldir), 0.0);
-    let wrap = pow(back, 3.0) * 1.5 + back * 0.5;
-    let subsurf = surf.subsurface_color * wrap;
+    // Megaplant's back scattering, in the reference's own half vector form: the light
+    // enters through the far side, so the lobe axis is that side's normal added to the
+    // direction the light travels, which is (n - ldir) once n is the visible side's. It
+    // peaks with the sun behind the leaf and the eye in front of it, and it falls to zero
+    // on the lit side, where the Lambert term already answers. The length test comes
+    // before the normalize because n == ldir is the coincident case, and normalize of a
+    // zero vector is the NaN this pass would otherwise store into the HDR buffer.
+    let axis = n - ldir;
+    let axis_len2 = dot(axis, axis);
+    var back = 0.0;
+    if (axis_len2 > 1.0e-6) {
+        // 1.0 / sqrt rather than inversesqrt: this naga build has no inversesqrt, the
+        // same short list that already rules out textureGather (SPEC 0).
+        let facing = dot(v, axis) / sqrt(axis_len2);
+        back = pow(max(facing, 0.0), ARP_TRANSMIT_POWER);
+    }
 
-    let direct = (diffuse + subsurf + spec) * radiance * ndl * clamp(shadow, 0.0, 1.0);
-    let indirect = (diffuse + subsurf * 0.5) * ambient * clamp(surf.ao, 0.0, 1.0);
-    return direct + indirect;
+    let irradiance = arp_shade_ambient_irradiance(n);
+    let direct = (diffuse + spec) * radiance * ndl * sh;
+    let transmit = surf.subsurface_color * radiance * back
+        * mix(vec3<f32>(sh), vec3<f32>(1.0), vec3<f32>(ARP_TRANSMIT_SHADOW_LEAK));
+    let indirect = (diffuse + surf.subsurface_color * ARP_TRANSMIT_AMBIENT)
+        * irradiance * clamp(surf.ao, 0.0, 1.0);
+    return direct + transmit + indirect;
 }
 
 // A texel the visibility raster wrote for the draw this call is shading.
@@ -298,11 +434,6 @@ fn arp_shade_asset(coord: vec2i, position: vec4<f32>) -> vec4<f32> {
     let vis = arp_visible(arp_visibility, coord);
     let draw = arp_draws[vis.x];
     let params = arp_draw_params[draw.params_row];
-
-    let depth = textureLoad(arp_depth, coord, 0);
-    // The same unprojection arp_mesh.wgsl's raster was jittered by, so the rebuilt
-    // point lies on the triangle the raster covered rather than on an unjittered copy.
-    let world = arp_world_from_depth(arp_camera, coord, depth);
 
     // ``vis.y`` is the primitive's index in the MERGED list, while
     // arp_shade_load_vertex takes the slot the way arp_mesh.wgsl's draw did: relative to
@@ -313,7 +444,36 @@ fn arp_shade_asset(coord: vec2i, position: vec4<f32>) -> vec4<f32> {
     let p0 = arp_shade_load_vertex(draw, params, prim_local * 3u);
     let p1 = arp_shade_load_vertex(draw, params, prim_local * 3u + 1u);
     let p2 = arp_shade_load_vertex(draw, params, prim_local * 3u + 2u);
-    let w = arp_shade_barycentric(p0.world, p1.world, p2.world, world);
+
+    // The three corners through the raster's own matrix -- ``arp_camera.view_proj`` carries
+    // the same jitter arp_mesh.wgsl drew with, so the projected triangle is the one that
+    // covered this texel and not an unjittered copy of it. One reciprocal per corner serves
+    // both the ndc position and the perspective weight, and the guard is arp_texel's: a
+    // corner on the eye plane keeps the weights finite instead of handing back a NaN.
+    let c0 = arp_clip(arp_camera, p0.world);
+    let c1 = arp_clip(arp_camera, p1.world);
+    let c2 = arp_clip(arp_camera, p2.world);
+    let i0 = select(1.0, 1.0 / c0.w, abs(c0.w) > 1.0e-6);
+    let i1 = select(1.0, 1.0 / c1.w, abs(c1.w) > 1.0e-6);
+    let i2 = select(1.0, 1.0 / c2.w, abs(c2.w) > 1.0e-6);
+    let lw = arp_shade_barycentric(c0.xy * i0, c1.xy * i1, c2.xy * i2,
+                                   arp_shade_frag_ndc(arp_camera, coord));
+    // A varying is constant along a ray, not across the screen: each corner's weight has to
+    // be divided by its own clip.w before the sum is normalised, which is the difference
+    // between the uv the hardware interpolates and one that is merely linear in the
+    // projected triangle. ``tot`` is that interpolated 1/w, so it is positive for any
+    // corner in front of the eye; the guard leaves the fallback for the degenerate case.
+    let pw = vec3<f32>(lw.x * i0, lw.y * i1, lw.z * i2);
+    var w = vec3<f32>(1.0, 0.0, 0.0);
+    let tot = pw.x + pw.y + pw.z;
+    if (abs(tot) > 1.0e-9) {
+        w = pw / tot;
+    }
+    // The surface point comes off the same weights as every other attribute, so it lies on
+    // the triangle by construction. That is why this branch stopped reading arp_depth: the
+    // texel's window value and this point are the same place, and the point is the one that
+    // stays on the surface when the triangle is a sliver.
+    let world = arp_shade_mix3v3(p0.world, p1.world, p2.world, w);
 
     // Interpolate, then hand the shipped dispatch the varyings it expects.
     var vary: Varyings;

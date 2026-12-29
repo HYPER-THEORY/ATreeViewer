@@ -552,6 +552,9 @@ fn arp_post_filmic(x: f32, white: f32) -> f32 {
 
 fn arp_post_tone_scalar(x: f32, op: u32, white: f32) -> f32 {
     let v = max(x, 0.0);
+    if (op == ARP_TONE_NONE) {
+        return v * white;
+    }
     if (op == ARP_TONE_ACES) {
         return arp_post_aces(v / max(white, 0.05));
     }
