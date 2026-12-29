@@ -1730,8 +1730,14 @@ class MainWindow(QMainWindow):
             return
         self._saved_image_path = saved
         info = self._viewport.last_capture()
-        self.report_status(status_text.image_saved(
-            saved, info.get("width"), info.get("height"), info.get("bytes")), 8000)
+        line = status_text.image_saved(
+            saved, info.get("width"), info.get("height"), info.get("bytes"))
+        note = str(info.get("note") or "")
+        if note:
+            # The file exists, so this is not a refusal; it is the delivery rule's other half --
+            # the export says which door gave the pixels instead of reporting a clean save.
+            line = "%s; %s" % (line, note)
+        self.report_status(line, 8000)
 
     def suggested_image_path(self) -> str:
         """The name the save dialog starts with, next to the file being viewed.

@@ -41,7 +41,9 @@ wgpu surface -- the same reason :mod:`tools.visual_acceptance` composes popup
 windows instead of trusting a screen grab -- so a grab here would export the
 overlay with no model in it and look like a success.  The bytes come from the
 frame source's own doors, and a refusal is reported as a reason line instead of
-as an empty file.
+as an empty file.  A door that failed on the way to a file that did get written
+is reported too, as ``note`` in :meth:`ViewportTab.last_capture`: keeping the
+picture and hiding which door gave it are both half a report.
 """
 
 from __future__ import annotations
@@ -194,6 +196,17 @@ class ViewportTab(QWidget):
         # Shape of the last image pushed to the widget, so a test can tell a real
         # frame apart from a 1x1 stub.
         self._presented_shape: List[int] = []
+        #: The array the bitmap route last handed the widget, held by reference (the readback
+        #: owns the bytes; no copy is made).  It is the export door of last resort: a source
+        #: that cannot read a frame back now still drew the picture the person is looking at,
+        #: and losing that to a refusal is what "capture_png costs the frame instead of a note"
+        #: recorded.  Only a bitmap push sets it and only a widget going away drops it
+        #: (:meth:`attach_canvas`, :meth:`dispose`) -- a frame source being swapped leaves the
+        #: picture on screen -- and a
+        #: capture that uses it says so in :meth:`last_capture` -- the frame counter in the note
+        #: is how a reader tells "the widget's frame" from "a frame drawn for the export".
+        self._presented_array: Any = None
+        self._presented_frame: int = -1
         # Draw attempts this tab made of its frame source, accepted or refused, so
         # "the viewport requested a frame" (CONTRACT.md 10.20) is a number and not an
         # inference.
@@ -302,6 +315,8 @@ class ViewportTab(QWidget):
         # What the last capture_png call did: the file, its size and which door wrote
         # it, so a report can say the image came from the GPU rather than from a widget.
         self._captured: Dict[str, Any] = {}
+        #: What each door of the last :meth:`_capture_array` call answered; see :meth:`capture_probe`.
+        self._capture_probe: List[Dict[str, Any]] = []
         self._frame_source = ""
         self._frame_error = ""
         # Neutral "nothing to draw yet" line, kept out of ``_frame_error`` so an empty
@@ -1128,6 +1143,10 @@ class ViewportTab(QWidget):
         # A new widget has no context taken from it yet, so the presentation
         # route has to be decided again (and the old bitmap context dropped).
         self._reset_present_route()
+        # Whatever the retired widget was showing dies with it, so the export door of last
+        # resort has nothing honest to write from this frame on; :meth:`_blit_bitmap` refills
+        # it on the next bitmap push.
+        self._drop_held_picture()
         self._presented = 0
         self._presented_canvas = 0
         self._presented_shape = []
@@ -1171,6 +1190,18 @@ class ViewportTab(QWidget):
         self._canvas_bitmap_dead = False
         self._blit_frame = -1
         self._readback_memo = None
+        # The image the widget is showing is deliberately *not* dropped here.  Swapping a frame
+        # source (``set_renderer``, ``set_controller``, a re-bind) retires the route that made
+        # these bytes, but the canvas goes on painting them until a newer frame replaces them, so
+        # an export asked in that window still has the picture on screen to hand back.  Clearing
+        # it here is what made ``capture_png`` cost the frame over a source change -- against the
+        # delivery rule -- so it happens only where the widget itself goes away
+        # (:meth:`attach_canvas`, :meth:`dispose`).
+
+    def _drop_held_picture(self) -> None:
+        """Forget the image this tab last pushed, because the widget holding it is going away."""
+        self._presented_array = None
+        self._presented_frame = -1
 
     def _bind_canvas(self) -> None:
         """Hand the canvas to whichever frame source can present to it.
@@ -1523,6 +1554,11 @@ class ViewportTab(QWidget):
         self._blit_frame = self._frame_count
         self._presented += 1
         self._presented_shape = [int(dim) for dim in tuple(getattr(array, "shape", ()))]
+        # The bytes the widget is showing, remembered by reference for :meth:`capture_png`.
+        # No copy: ``read_pixels`` hands back its memo, so this alias costs the size of one
+        # pointer and cannot go stale ahead of the frame counter that names it.
+        self._presented_array = array
+        self._presented_frame = self._frame_count
         # A bitmap push is a frame that reached the widget, so it discharges the
         # CONTRACT.md 10.20 obligation just as a canvas presented frame does.
         self._settle_debt("presented", "")
@@ -2701,10 +2737,16 @@ class ViewportTab(QWidget):
           older frame.
         * the readback the tab already holds (:meth:`_readback_array`), which is
           literally the last image the bitmap route pushed to the widget.
+        * that pushed image itself (:attr:`_presented_array`), when every door above answered
+          nothing.  The bytes came from the frame source; what is older is the frame, and the
+          note says so along with the frame number it was.
 
-        A frame source that has never drawn is asked once, and the refusal reason it
-        gave is what comes back, so ``capture_png`` never writes a black rectangle
-        while reporting success.
+        A frame source that has never drawn is asked once, and the refusal reason it gave is
+        what comes back, so ``capture_png`` never writes a black rectangle while reporting
+        success.  A frame source that drew but cannot answer *now* is not a reason to lose the
+        picture: the export keeps the image the widget is showing and reports the degradation in
+        :meth:`last_capture` under ``note``, which is the delivery rule -- a failing pass costs a
+        note, never the frame.
         """
         target = str(path or "").strip()
         if not target:
@@ -2725,14 +2767,23 @@ class ViewportTab(QWidget):
         array, note = self._capture_array()
         if array is None:
             reason = refused or note
-            self._captured = {"path": "", "error": reason}
+            self._captured = {"path": "", "error": reason, "note": "",
+                              "doors": len(self._capture_probe)}
             return "", status_text.image_refused(reason)
+        if refused and not note:
+            # A writer door that exists, was asked and failed is a fact about the picture this
+            # call ends up writing from a route below it.  It used to be dropped with the local,
+            # which is the "costs the frame instead of a note" half of the export report: the
+            # file was fine and nobody said the direct door was not.
+            note = refused
         image = _image_from_pixels(array)
         if image is None or image.isNull():
             reason = "pixel readback is not an 8 bit RGB(A) image"
-            self._captured = {"path": "", "error": reason}
+            self._captured = {"path": "", "error": reason, "note": status_text.one_line(note),
+                              "doors": len(self._capture_probe)}
             return "", status_text.image_refused(reason)
         width, height = image.width(), image.height()
+        writer_error = ""
         try:
             directory = os.path.dirname(os.path.abspath(target))
             if directory and not os.path.isdir(directory):
@@ -2740,15 +2791,28 @@ class ViewportTab(QWidget):
             saved = bool(image.save(target, "PNG"))
         except Exception as exc:
             saved = False
-            note = "{0}: {1}".format(type(exc).__name__, exc)
+            writer_error = "{0}: {1}".format(type(exc).__name__, exc)
         if not saved or not os.path.isfile(target) or not os.path.getsize(target):
-            reason = note if not saved and note else "the PNG writer produced nothing"
-            self._captured = {"path": "", "error": reason}
+            reason = writer_error or "the PNG writer produced nothing"
+            self._captured = {"path": "", "error": reason, "note": status_text.one_line(note),
+                              "doors": len(self._capture_probe)}
             return "", status_text.image_refused(reason)
         self._captured = {"path": os.path.abspath(target), "width": int(width),
                           "height": int(height), "bytes": int(os.path.getsize(target)),
-                          "frames": int(self._frame_count), "error": ""}
+                          "frames": int(self._frame_count), "error": "",
+                          # The picture was kept, and the way it was kept is said out loud:
+                          # "" when a frame source drew it on demand, otherwise the door that
+                          # was refused or the frame the widget was already showing.
+                          "note": status_text.one_line(note), "degraded": bool(note),
+                          "door": self._capture_door()}
         return target, ""
+
+    def _capture_door(self) -> str:
+        """Which route the last :meth:`_capture_array` actually served the pixels from."""
+        for row in reversed(self._capture_probe):
+            if str(row.get("pixels", "")).count("x") >= 2:
+                return str(row.get("holder", ""))
+        return ""
 
     def last_capture(self) -> Dict[str, Any]:
         """What the last :meth:`capture_png` call produced (``{}`` before one)."""
@@ -2802,7 +2866,7 @@ class ViewportTab(QWidget):
         return None, ""
 
     def _capture_array(self) -> Tuple[Any, str]:
-        """``(pixels, refusal)``: a fresh offscreen frame, else the presented one.
+        """``(pixels, note)``: a fresh offscreen frame, else the one the widget is showing.
 
         Only a source that publishes a pixel door is asked to draw: calling ``render()`` on a
         source that can hand nothing back would spend a frame to produce a refusal the user
@@ -2811,24 +2875,71 @@ class ViewportTab(QWidget):
         "no asset loaded", a driver error -- comes back as the one line this method reports.
         :meth:`_record_frame` is deliberately not called: an export is not a frame the view
         needed, so it must not move the counters or the idle rule.
+
+        Two things the first version got wrong, both read off the same export session.  A route
+        that produced pixels *after* one holder's draw refused returned them with an empty note,
+        so a degraded picture was reported as a clean one -- and the delivery rule is that a
+        failing pass costs a note, which means the note has to survive into
+        :meth:`last_capture`.  Second, when no holder answered at all the export refused and the
+        person lost the image they were looking at over a frame drawn on demand.  The last-resort
+        door is the array the bitmap route pushed to the widget: still the frame source's own
+        bytes, one frame older, and not a ``QWidget.grab()``, which cannot see the wgpu surface
+        (the export rule at the top of this file stands).  Every door asked here is left in
+        :attr:`_capture_probe` so a refusal says what was tried instead of what was missing.
         """
         notes: List[str] = []
+        probe: List[Dict[str, Any]] = []
+        self._capture_probe = probe
         for holder in self._target_holders():
-            if not any(callable(getattr(holder, name, None))
-                       for name in ("read_pixels", "readback", "get_pixels")):
+            doors = [name for name in ("read_pixels", "readback", "get_pixels")
+                     if callable(getattr(holder, name, None))]
+            row = {"holder": type(holder).__name__, "pixel_doors": doors,
+                   "render": "not asked", "pixels": "not asked"}
+            probe.append(row)
+            if not doors:
                 continue
             _, refusal = facade_attempt(holder, ("render",))
+            row["render"] = status_text.one_line(refusal) if refusal else "ok"
             if refusal:
                 notes.append(refusal)
             array = facade_value(holder, ("read_pixels", "readback", "get_pixels"))
-            if array is not None and len(getattr(array, "shape", ()) or ()) >= 2:
-                return array, ""
+            shape = tuple(getattr(array, "shape", ()) or ())
+            row["pixels"] = "x".join(str(int(dim)) for dim in shape) if len(shape) >= 2 else "nothing"
+            if len(shape) >= 2:
+                return array, (status_text.one_line(notes[0]) if notes else "")
         held = self._readback_array(reuse=False)
         if held is not None:
-            return held, ""
+            probe.append({"holder": "tab readback door", "pixel_doors": ["read_pixels"],
+                          "render": "not asked",
+                          "pixels": "x".join(str(int(dim)) for dim in tuple(getattr(held, "shape", ())))})
+            return held, (status_text.one_line(notes[0]) if notes else "")
+        shown = self._presented_array
+        if shown is not None and len(getattr(shown, "shape", ()) or ()) >= 2:
+            shape = tuple(getattr(shown, "shape", ()))
+            probe.append({"holder": "presented bitmap", "pixel_doors": [], "render": "not asked",
+                          "pixels": "x".join(str(int(dim)) for dim in shape)})
+            note = ("the frame source published no pixels for this export; the file holds frame "
+                    "%d, the image this tab last pushed to the widget" % int(self._presented_frame))
+            if notes:
+                note = "%s; %s" % (status_text.one_line(notes[0]), note)
+            return shown, note
         if notes:
-            return None, notes[0]
-        return None, "no frame source publishes a pixel readback"
+            return None, status_text.one_line(notes[0])
+        tried = ", ".join("%s:%s" % (row["holder"], row["pixels"]) for row in probe)[:160]
+        reason = "no frame source publishes a pixel readback"
+        if tried:
+            reason = "%s (doors asked: %s)" % (reason, tried)
+        return None, reason
+
+    def capture_probe(self) -> List[Dict[str, Any]]:
+        """Which doors the last :meth:`capture_png` asked, and what each one answered.
+
+        Empty before the first export.  This exists because the reported failure was a bare
+        ``no frame source publishes a pixel readback`` over a window that plainly had a renderer:
+        a refusal a caller cannot check against the doors is a refusal it has to go and
+        re-produce with a debugger.
+        """
+        return [dict(row) for row in self._capture_probe]
 
     # ------------------------------------------------------------- channels
     def set_available_channels(self, names: Sequence[str]) -> None:
@@ -3382,6 +3493,9 @@ class ViewportTab(QWidget):
         if self._canvas is not None:
             canvas = self._canvas
             self._canvas = None
+            # The widget that was painting the held image is coming down, so the export door of
+            # last resort loses its subject with it (:meth:`attach_canvas` does the same swap).
+            self._drop_held_picture()
             canvas.removeEventFilter(self)
             self.host_layout.removeWidget(canvas)
             # CONTRACT.md section 9.2, as dev2 restated it after the phase 2 merge:

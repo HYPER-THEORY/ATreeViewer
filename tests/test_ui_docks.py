@@ -5649,6 +5649,59 @@ class TestRenderImageExport(unittest.TestCase):
             self.assertEqual(handle.read(), payload,
                              "the source's own encoding is written as it came")
 
+    def test_a_dead_readback_still_exports_the_frame_on_screen(self):
+        """A door that stopped answering costs a note, not the picture (the delivery rule).
+
+        ``b_off.png`` in the window session is the reason this exists: with the frame source
+        unable to read a frame back, the export refused and the person was left holding neither a
+        file nor an explanation, while the widget was showing an image a frame earlier.  The
+        refused route is now the note, the kept picture is the file, and neither is quiet:
+        ``note``, ``degraded`` and ``door`` all say what happened, and
+        :meth:`MainWindow._on_save_image` puts the sentence in the status bar.
+        """
+        canvas = self.tab.ensure_render_canvas()
+        self.assertIsNotNone(canvas, self.tab.canvas_error())
+        _pump(2)
+        self.tab.set_renderer(_ArrayPixelRenderer(9, 7))
+        _pump(2)
+        self.tab.step(2)
+        _pump(2)
+        snap = self.tab.snapshot()
+        self.assertGreater(snap["presented"], 0, snap["canvas_note"])
+        self.tab.set_renderer(FakeRenderer())
+        _pump(2)
+        path = self._out("export_held.png")
+        saved, line = self.tab.capture_png(path)
+        self.assertEqual(saved, path, line)
+        self.assertTrue(os.path.isfile(path) and os.path.getsize(path) > 0, path)
+        self.assertEqual((QImage(path).width(), QImage(path).height()), (9, 7),
+                         "the file is the frame the widget was shown, at its size")
+        report = self.tab.last_capture()
+        self.assertEqual(report["error"], "", report)
+        self.assertTrue(report["degraded"], report)
+        self.assertEqual(report["door"], "presented bitmap", report)
+        self.assertIn("last pushed to the widget", report["note"], report["note"])
+        self.assertTrue(report["note"].isascii(), report["note"])
+        self.assertNotIn("\n", report["note"], report["note"])
+        self.assertIn("frame ", report["note"], report["note"])
+
+    def test_a_refusal_names_the_doors_that_were_asked(self):
+        """``no frame source publishes a pixel readback`` has to be checkable, not mysterious."""
+        self.tab.set_renderer(FakeRenderer())
+        path = self._out("export_probe.png")
+        saved, line = self.tab.capture_png(path)
+        self.assertEqual(saved, "")
+        self.assertFalse(os.path.exists(path), path)
+        self.assertIn("doors asked", line, line)
+        self.assertTrue(line.isascii(), line)
+        self.assertNotIn("\n", line, line)
+        probe = self.tab.capture_probe()
+        self.assertTrue(probe, "a refusal that asked no door recorded nothing")
+        self.assertIn("FakeRenderer", [row["holder"] for row in probe], probe)
+        for row in probe:
+            self.assertIn("pixels", row, row)
+            self.assertIn("render", row, row)
+
 
 class TestImageExportMenu(unittest.TestCase):
     """Requirement 6: the export is a menu bar function, and it reports what it did.
@@ -5736,6 +5789,40 @@ class TestImageExportMenu(unittest.TestCase):
         self.assertEqual(self.window.suggested_image_path(),
                          os.path.join(_TMP_DIR, "render.png"),
                          "the dialog reopens where the last export went")
+
+    def test_a_degraded_export_reports_its_note_next_to_the_file(self):
+        """The delivery rule reaches the status bar: a kept picture says how it was kept.
+
+        ``MainWindow`` never touches pixels, so the only thing the window can do with a
+        degraded export is say it.  The tab is handed a written file and a note -- the shape
+        :meth:`ViewportTab.capture_png` produces when the last-resort door served the frame the
+        widget was already showing -- and the status line has to carry both.
+        """
+        tab = self.window.viewport_tab()
+        self.assertIsNotNone(tab, "the window has no viewport to export from")
+        target = self._out("menu_note.png")
+        ui_main._prompt_save_path = lambda window, suggested="": target
+        note = "the frame source published no pixels for this export"
+
+        def fake_capture(path):
+            with open(str(path), "wb") as handle:
+                handle.write(b"\x89PNG\r\n\x1a\n\x00\x00")
+            tab._captured = {"path": str(path), "width": 3, "height": 2, "bytes": 10,
+                             "error": "", "note": note, "degraded": True,
+                             "door": "presented bitmap"}
+            return str(path), ""
+
+        tab.capture_png = fake_capture
+        before = len(self.window.status_messages())
+        self.window.action_save_image.trigger()
+        _pump()
+        lines = self.window.status_messages()
+        self.assertGreater(len(lines), before, "the export reported nothing at all")
+        line = lines[-1]
+        self.assertTrue(line.startswith(status_text.IMAGE_SAVED), line)
+        self.assertIn(note, line, line)
+        self.assertTrue(line.isascii(), line)
+        self.assertNotIn("\n", line, line)
 
     def test_an_export_starts_from_a_plain_name(self):
         # No asset, no previous export: the suggestion still has to be a name a person can
