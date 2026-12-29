@@ -616,6 +616,35 @@ fn arp_ao_open_distance(p: vec3<f32>, own_box: u32, stop_at: f32,
     return best;
 }
 
+// The volume's extent: the scene's own axis-aligned box, and nothing else.
+//
+// This used to be the scene box inflated by dfao.range, which made the voxel a
+// function of the reach the caller was asking to LENGTHEN: at the shipped
+// dfao.resolution 64 a tier D frame went 209.6326, 209.4763, 209.4898, 209.3698,
+// 209.1514 over the range domain 0, 0.12, 0.25, 0.5, 1.0 -- brighter at 0.25 than at
+// 0.12, because a cell five times wider cannot see the brick that the narrow query
+// proved, and the trilinear read between two samples OVERSTATES the clearance, so the
+// sphere trace walks straight past a thin occluder it can never jump when the grid is
+// fine. Inflating the box also spent cells on air the march cannot reach from a surface
+// inside it, so the coupled extent was worse in both directions.
+//
+// Coverage is what the inflation was for, and it is still complete: every box lies
+// inside this volume by construction (the scene box is their union's bounds). A probe
+// outside it is not read from the field at all -- arp_ao_field_outside floors its
+// clearance at the distance to the volume face, which holds for any occluder inside
+// the box, so the march crawls out of the shell it is in, takes the ownership walk the
+// thin clearance asks for, and the walk is exact. A probe inside the box reads a cell
+// whose centre is within half a diagonal of it. Either way the field can cost the march
+// a tap but cannot book a hit that is not there or hide one that is, and that is the
+// property this lane has to keep while its knobs move.
+fn arp_ao_field_lo() -> vec3<f32> {
+    return arp_ao_boxes[0].xyz;
+}
+
+fn arp_ao_field_hi() -> vec3<f32> {
+    return arp_ao_boxes[1].xyz;
+}
+
 @compute @workgroup_size(4, 4, 4)
 fn cs_dfao_build(@builtin(global_invocation_id) gid: vec3<u32>) {
     let res = arp_ao_scratch.y;
@@ -625,8 +654,8 @@ fn cs_dfao_build(@builtin(global_invocation_id) gid: vec3<u32>) {
     let par = arp_ao_par;
     let scene_r = max(arp_ao_cam.eye.w, 1.0e-4);
     let range_w = max(par.dfao_range * scene_r, 1.0e-4);
-    let lo = arp_ao_boxes[0].xyz - vec3<f32>(range_w);
-    let hi = arp_ao_boxes[1].xyz + vec3<f32>(range_w);
+    let lo = arp_ao_field_lo();
+    let hi = arp_ao_field_hi();
     let cell = (hi - lo) / vec3<f32>(f32(res));
     let p = lo + (vec3<f32>(f32(gid.x), f32(gid.y), f32(gid.z))
         + vec3<f32>(0.5, 0.5, 0.5)) * cell;
@@ -725,24 +754,33 @@ fn cs_dfao_build(@builtin(global_invocation_id) gid: vec3<u32>) {
 @group(4) @binding(2) var arp_ao_dfao_out: texture_storage_2d<rgba16float, write>;
 
 fn arp_ao_field_uv(par: ArpParams, world: vec3<f32>) -> vec3<f32> {
-    let scene_r = max(arp_ao_cam.eye.w, 1.0e-4);
-    let range_w = max(par.dfao_range * scene_r, 1.0e-4);
-    let lo = arp_ao_boxes[0].xyz - vec3<f32>(range_w);
-    let hi = arp_ao_boxes[1].xyz + vec3<f32>(range_w);
+    let lo = arp_ao_field_lo();
+    let hi = arp_ao_field_hi();
     return (world - lo) / max(hi - lo, vec3<f32>(1.0e-5));
 }
 
+// How far a probe sits OUTSIDE the field volume, in world units, 0.0 when it is
+// inside. The volume is the scene box and every box lies within it, so any path
+// from an outside probe to occluder geometry has to cross that box face first:
+// this length is a floor on the probe's real clearance that holds whatever the
+// sampler answers. It is what lets the field stop padding itself against range
+// while range keeps a monotone reach.
+fn arp_ao_field_outside(uvw: vec3<f32>) -> f32 {
+    let over = max(max(vec3<f32>(0.0), -uvw), uvw - vec3<f32>(1.0));
+    let span = arp_ao_field_hi() - arp_ao_field_lo();
+    return length(over * span);
+}
+
 // The edge of one voxel of the field, in world units. cs_dfao_build lays
-// arp_ao_scratch.y^3 cells over the scene AABB inflated by range_w, which is the
-// same lo/hi map arp_ao_field_uv reads, so the two cannot disagree about where a
-// cell is. The mean of the three cell edges is taken because the kernel is
-// isotropic and the volume is not: a flat wide scene has a coarse x and a fine
-// y, and what bounds localisation is the length the grid actually spends.
-fn arp_ao_voxel_edge(range_w: f32) -> f32 {
+// arp_ao_scratch.y^3 cells over the scene AABB, which is the same lo/hi map
+// arp_ao_field_uv reads, so the two cannot disagree about where a cell is. The mean
+// of the three cell edges is taken because the kernel is isotropic and the volume is
+// not: a flat wide scene has a coarse x and a fine y, and what bounds localisation is
+// the length the grid actually spends. range_w is deliberately NOT an argument: the
+// grid is the scene's, and a knob that widens the reach must not coarsen it.
+fn arp_ao_voxel_edge() -> f32 {
     let res = max(arp_ao_scratch.y, 1u);
-    let lo = arp_ao_boxes[0].xyz - vec3<f32>(range_w);
-    let hi = arp_ao_boxes[1].xyz + vec3<f32>(range_w);
-    let cell = (hi - lo) / vec3<f32>(f32(res));
+    let cell = (arp_ao_field_hi() - arp_ao_field_lo()) / vec3<f32>(f32(res));
     return max((cell.x + cell.y + cell.z) / 3.0, 1.0e-5);
 }
 
@@ -859,7 +897,7 @@ fn cs_dfao_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
     // the wider of the two, which is what lets dfao.resolution reach the contact.
     // Both are per-frame constants.
     let lift = step_floor * 1.5;
-    let voxel = arp_ao_voxel_edge(range_w);
+    let voxel = arp_ao_voxel_edge();
     var occ_sum = 0.0;
     var used = 0.0;
     for (var k: u32 = 0u; k < ARP_MAX_SAMPLES; k = k + 1u) {
@@ -878,12 +916,21 @@ fn cs_dfao_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (t >= range_w) { break; }
             let probe = s.world + dir * t;
             let uvw = arp_ao_field_uv(par, probe);
-            if (uvw.x < 0.0 || uvw.x > 1.0 || uvw.y < 0.0 || uvw.y > 1.0
-                || uvw.z < 0.0 || uvw.z > 1.0) {
-                break;
-            }
+            // No bounds rejection here on purpose: breaking would call every ray that
+            // left the scene box clean, which is exactly what a reach the box cannot
+            // contain must not do. The clamp is not trusted for those taps -- the face
+            // distance below is what bounds them, and it costs a walk instead.
             let shade = textureSampleLevel(arp_ao_field_tex, arp_ao_samp, uvw, 0.0).r;
             var clearance = (1.0 - shade) * range_w;
+            // A trilinear read of a clamped border cell can be wider than the
+            // truth by up to half a cell, and for a probe outside the volume the
+            // clamp is what it reads, so the field alone cannot be trusted there.
+            // The distance to the volume face can, and it costs nothing when the
+            // probe is inside -- over is zero, outside is zero, the min is a no-op.
+            let outside = arp_ao_field_outside(uvw);
+            if (outside > 0.0) {
+                clearance = min(clearance, outside);
+            }
             if (span_at >= 0.0) {
                 // A box distance is 1-Lipschitz, so the span a walk cleared at
                 // span_at is still clear (shorter by the distance travelled) here.

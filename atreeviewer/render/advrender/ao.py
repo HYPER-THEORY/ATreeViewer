@@ -244,14 +244,16 @@ def dfao_voxel_edge(scene_lo, scene_hi, range_w, res):
     The host mirror of the entry's own lines::
 
         let res = max(arp_ao_scratch.y, 1u);
-        let lo = arp_ao_boxes[0].xyz - vec3<f32>(range_w);
-        let hi = arp_ao_boxes[1].xyz + vec3<f32>(range_w);
-        let cell = (hi - lo) / vec3<f32>(f32(res));
+        let cell = (arp_ao_field_hi() - arp_ao_field_lo()) / vec3<f32>(f32(res));
         return max((cell.x + cell.y + cell.z) / 3.0, 1.0e-5);
 
-    The volume is the scene AABB inflated by ``dfao.range`` in world units, swept on a
-    ``dfao.resolution`` cubed grid, so this is the length under which the field cannot
-    localise a hit at all -- two taps one cell apart are the same trilinear read -- and
+    ``range_w`` is accepted and ignored, and it has to stay in the signature for the
+    callers that still hand it: the volume is the scene AABB and nothing else, precisely
+    so that the knob which lengthens the reach cannot coarsen the grid the reach is measured
+    on. A mirror that quietly kept inflating would describe a field the GPU does not build.
+
+    The volume is swept on a ``dfao.resolution`` cubed grid, so this is the length under
+    which the field cannot localise a hit at all -- two taps one cell apart are the same trilinear read -- and
     therefore the width of the kernel :func:`dfao_tap_weight` scores a hit with. That is
     the one place ``dfao.resolution`` reaches into the shading instead of stopping at the
     allocation: halving it doubles this edge and flattens the weighting onto the reach
@@ -260,7 +262,6 @@ def dfao_voxel_edge(scene_lo, scene_hi, range_w, res):
     the entry could not build a volume from either.
     """
     try:
-        rng = _f32(range_w)
         edge = int(res)
         lo = np.asarray(scene_lo, dtype=_FLOAT32).reshape(-1)
         hi = np.asarray(scene_hi, dtype=_FLOAT32).reshape(-1)
@@ -268,11 +269,11 @@ def dfao_voxel_edge(scene_lo, scene_hi, range_w, res):
         return None
     if lo.size != 3 or hi.size != 3:
         return None
-    values = [rng, edge] + lo.tolist() + hi.tolist()
+    values = [float(range_w), edge] + lo.tolist() + hi.tolist()
     if not all(math.isfinite(float(v)) for v in values):
         return None
     res_f = _f32(max(edge, 1))
-    cell = ((hi + _f32(rng)) - (lo - _f32(rng))) / res_f
+    cell = (hi - lo) / res_f
     mean = _f32((cell[0] + cell[1] + cell[2]) / _f32(3.0))
     return max(float(mean), _DFAO_VOXEL_FLOOR)
 

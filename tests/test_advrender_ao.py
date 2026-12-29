@@ -1241,7 +1241,7 @@ class TestDfaoTapKernelCPU(unittest.TestCase):
         edge = edge[:edge.index("\n}") + 2]
         for line in (
             "    let res = max(arp_ao_scratch.y, 1u);",
-            "    let cell = (hi - lo) / vec3<f32>(f32(res));",
+            "    let cell = (arp_ao_field_hi() - arp_ao_field_lo()) / vec3<f32>(f32(res));",
             "    return max((cell.x + cell.y + cell.z) / 3.0, 1.0e-5);",
         ):
             self.assertEqual(1, edge.count(line),
@@ -1250,7 +1250,7 @@ class TestDfaoTapKernelCPU(unittest.TestCase):
         entry = entry[:entry.index("\n}") + 2]
         self.assertEqual(1, entry.count("    let lift = step_floor * 1.5;"))
         self.assertEqual(1, entry.count(
-            "    let voxel = arp_ao_voxel_edge(range_w);"))
+            "    let voxel = arp_ao_voxel_edge();"))
         self.assertEqual(1, entry.count("        var t = lift;"))
         self.assertEqual(1, entry.count(
             "                hit = open_fill * arp_ao_tap_weight(t, voxel, range_w,"
@@ -1262,13 +1262,25 @@ class TestDfaoTapKernelCPU(unittest.TestCase):
         """The kernel's voxel is the build's grid, or resolution means two things."""
         with open(os.path.join(SHADER_DIR, "arp_ao.wgsl"), encoding="utf-8") as handle:
             text = handle.read()
-        # cs_dfao_build, arp_ao_field_uv and arp_ao_voxel_edge all inflate the scene
-        # AABB by range_w; a fourth spelling would be a fourth opinion on the map, and
-        # a kernel measured against a different grid than the field it reads is wrong in
-        # a way no picture localises.
-        self.assertEqual(3, text.count("arp_ao_boxes[0].xyz - vec3<f32>(range_w);"),
-                         "the volume's near corner is derived more than three times")
-        self.assertEqual(3, text.count("arp_ao_boxes[1].xyz + vec3<f32>(range_w);"))
+        # The volume is mapped in exactly one place per corner -- arp_ao_field_lo and
+        # arp_ao_field_hi -- and cs_dfao_build, arp_ao_field_uv and arp_ao_voxel_edge all
+        # read through those two. A third corner expression would be a third opinion on the
+        # map, and a kernel measured against a different grid than the field it reads is
+        # wrong in a way no picture localises. This is a tighter pin than the count of an
+        # inflated-corner spelling it replaces: it holds for whatever the corners are, and
+        # it forbids the range back out of them outright, because a corner that mentions
+        # range_w is not one of these two lines.
+        self.assertEqual(1, text.count("arp_ao_boxes[0].xyz"),
+                         "the volume's near corner is derived more than once")
+        self.assertEqual(1, text.count("arp_ao_boxes[1].xyz"),
+                         "the volume's far corner is derived more than once")
+        self.assertEqual(2, text.count("return arp_ao_boxes[0].xyz;")
+                         + text.count("return arp_ao_boxes[1].xyz;"),
+                         "the corners are not behind the two helpers the readers share")
+        for spelling in ("arp_ao_boxes[0].xyz - vec3<f32>(range_w)",
+                         "arp_ao_boxes[1].xyz + vec3<f32>(range_w)"):
+            self.assertNotIn(spelling, text,
+                             "the volume grew a range term again: %r" % spelling)
 
     def test_the_cpu_mirror_now_scores_the_same_weight_as_the_shader(self):
         """The mirror and the transcription are two readings of one entry, so they must agree.
@@ -1289,7 +1301,7 @@ class TestDfaoTapKernelCPU(unittest.TestCase):
                     ao_mod.dfao_tap_weight(t, voxel, self.RANGE, near),
                     places=6, msg="mirror drift at voxel %s, t %s" % (voxel, t))
         # The anchor is what the fix was for, so it is named in decimals as well as compared.
-        for res, booked in ((32, 0.483231), (64, 0.639394), (128, 0.785331)):
+        for res, booked in ((32, 0.553885), (64, 0.749788), (128, 0.822517)):
             voxel = ao_mod.dfao_voxel_edge(self.CANOPY_LO, self.CANOPY_HI,
                                            self.CANOPY_RANGE_W, res)
             lift = self.lift(self.CANOPY_RANGE_W)
@@ -1353,21 +1365,25 @@ class TestDfaoTapKernelCPU(unittest.TestCase):
         """The regression this edit exists for, pinned so the old law cannot return.
 
         Every published value of ``dfao.resolution`` on the shipped canopy books a different
-        contact: 0.483231 at 32 voxels, 0.639394 at 64 (the default), 0.785331 at 128. Under the
+        contact: 0.553885 at 32 voxels, 0.749788 at 64 (the default), 0.822517 at 128. Under the
         anchored numerator these were one number -- 0.850000 -- and that single equality is what
         made the row inert: 0 texels of 313,600 moved between 32, 64 and 128 at the shipped
-        defaults, and 3 moved by one LSB with GTAO off (``docs/CONTRACT.md`` 10.107). Measured
-        again on the card with this law in the file, the same three arms are three different
-        frames, 19,028 to 19,619 texels apart at the defaults (6.068% to 6.256%) and 19,891 to
-        19,914 with GTAO off (6.343% to 6.350%), and the DFAO lane itself reads 0.984618 /
-        0.979636 / 0.975001 instead of one flat 0.972963.
+        defaults, and 3 moved by one LSB with GTAO off (``docs/CONTRACT.md`` 10.107).
 
         The direction is the one the row's own tooltip sells: a finer field is allowed a harder
         contact. It is also the ordering the shipped triple is allowed to have -- the anchor dips
-        to 0.425000 where the voxel matches the lift, res 36.7 here, so a value coarser than
-        that would come back up toward the reach instead of down. 32 sits just past the dip and
-        still below both finer arms, which is the whole of the claim: these three, in this
-        order.
+        to 0.425000 where the voxel matches the lift, res 23.4 with the scene box as the volume,
+        so a coarser pick than that comes back up toward the reach instead of down. All three
+        published arms are finer than the dip now, which is why the bounds are spelled against
+        the contact rather than only against the anchor: an anchor below the dip is running at
+        the reach's own ceiling of 0.85, and a fixed absolute gap between two arms near a common
+        asymptote measures the asymptote rather than the row's bite. ``contact`` -- what a walled
+        texel actually loses -- has no ceiling to crowd against, so a fifth of it per doubling is
+        a demand the row cannot meet by sitting still. The triple this file pinned before the
+        volume was decoupled from the range (0.483231 / 0.639394 / 0.785331, contacts 0.516769 /
+        0.360606 / 0.214669) passes every bound below as well: gaps 0.156 and 0.146, contact
+        removed 30.2% then 40.5%, span 71.1% of the reachable window. Nothing here is a bound the
+        old kernel met and the new one does not; the decimals are what the new grid books.
         """
         lift = self.lift(self.CANOPY_RANGE_W)
         anchors = {}
@@ -1375,21 +1391,28 @@ class TestDfaoTapKernelCPU(unittest.TestCase):
             voxel = ao_mod.dfao_voxel_edge(self.CANOPY_LO, self.CANOPY_HI,
                                            self.CANOPY_RANGE_W, res)
             anchors[res] = shader_tap_weight(lift, voxel, self.CANOPY_RANGE_W, lift)
-        self.assertAlmostEqual(0.483231, anchors[32], places=6)
-        self.assertAlmostEqual(0.639394, anchors[64], places=6)
-        self.assertAlmostEqual(0.785331, anchors[128], places=6)
+        contact = {res: max(1.0 - anchors[res], 0.0) for res in anchors}
+        self.assertAlmostEqual(0.553885, anchors[32], places=6)
+        self.assertAlmostEqual(0.749788, anchors[64], places=6)
+        self.assertAlmostEqual(0.822517, anchors[128], places=6)
         self.assertGreater(anchors[64], anchors[32] + 0.10,
                            "res 64 booked the same contact as res 32: %.6f" % anchors[64])
-        self.assertGreater(anchors[128], anchors[64] + 0.10,
-                           "res 128 booked the same contact as res 64: %.6f" % anchors[128])
-        self.assertGreater(anchors[128] - anchors[32], 0.30,
-                           "the row spans only the rounding of an anchored kernel")
+        for coarse, fine in ((32, 64), (64, 128)):
+            self.assertGreater(anchors[fine], anchors[coarse] + 0.05,
+                               "res %d booked the same contact as res %d: %.6f"
+                               % (fine, coarse, anchors[fine]))
+            self.assertLess(contact[fine], contact[coarse] * 0.8,
+                            "doubling the grid took less than a fifth of the contact: "
+                            "%d -> %d books %.6f against %.6f"
+                            % (coarse, fine, contact[coarse], contact[fine]))
+        self.assertGreater(anchors[128] - anchors[32], 0.6 * (0.85 - 0.425),
+                           "the published triple spans less than three fifths of the window "
+                           "the kernel can reach: %.6f" % (anchors[128] - anchors[32]))
         # The consequence the card sees: a texel whose rays all stop on the first tap is no
         # longer one constant dimmer, it is a function of the grid.
-        contact = {res: max(1.0 - anchors[res], 0.0) for res in anchors}
-        self.assertAlmostEqual(0.516769, contact[32], places=6)
-        self.assertAlmostEqual(0.360606, contact[64], places=6)
-        self.assertAlmostEqual(0.214669, contact[128], places=6)
+        self.assertAlmostEqual(0.4461150, contact[32], places=6)
+        self.assertAlmostEqual(0.2502120, contact[64], places=6)
+        self.assertAlmostEqual(0.1774832, contact[128], places=6)
         for coarse, fine in ((32, 64), (64, 128), (32, 128)):
             self.assertGreater(contact[coarse], contact[fine],
                                "a finer field did not darken the walled texel")
@@ -1554,13 +1577,25 @@ class TestDfaoTapKernelCPU(unittest.TestCase):
                 % (t, sharp))
 
     def test_the_voxel_edge_is_the_build_grid_and_halves_with_resolution(self):
-        """``dfao_voxel_edge`` is ``(scene + 2 * range) / res``, averaged over axes."""
+        """``dfao_voxel_edge`` is ``scene / res``, averaged over axes, and not of the range.
+
+        The third row used to be ``(2 + 2 * 1) / 4`` = 1.0 and its message was the law: the
+        volume was the scene AABB inflated by ``range_w``, so the reach knob set the width of
+        the grid it queries. That is what broke the monotone darkening -- at the shipped
+        resolution 64 the domain's own five values came out 42.1434, 42.1120, 42.1147, 42.0906,
+        42.0467 mean luma, brighter at 0.25 than at 0.12, because a cell five times wider
+        cannot see the occluder the narrow query proved. The voxel is now the scene box over
+        ``dfao.resolution`` and nothing else, which is the pin the last four lines add.
+        """
         lo = [-1.0, -1.0, -1.0]
         hi = [1.0, 1.0, 1.0]
         self.assertAlmostEqual(0.5, ao_mod.dfao_voxel_edge(lo, hi, 0.0, 4), places=6)
         self.assertAlmostEqual(0.25, ao_mod.dfao_voxel_edge(lo, hi, 0.0, 8), places=6)
-        self.assertAlmostEqual(1.0, ao_mod.dfao_voxel_edge(lo, hi, 1.0, 4), places=6,
-                               msg="the volume is the scene AABB inflated by the range")
+        self.assertAlmostEqual(0.5, ao_mod.dfao_voxel_edge(lo, hi, 1.0, 4), places=6,
+                               msg="the range must not widen the volume it queries")
+        for range_w in (0.0, 0.1, 0.5, 1.0, 10.0):
+            self.assertAlmostEqual(0.5, ao_mod.dfao_voxel_edge(lo, hi, range_w, 4), places=9,
+                                   msg="a reach of %s changed the grid" % range_w)
         self.assertAlmostEqual(2.0, ao_mod.dfao_voxel_edge([0.0, 0.0, 0.0],
                                                           [2.0, 4.0, 6.0], 0.0, 2),
                                places=6, msg="the mean of the three cell edges")
@@ -1577,16 +1612,23 @@ class TestDfaoTapKernelCPU(unittest.TestCase):
 
         Measured off the live draw set (scene radius 1.2939 against ``dfao.range`` 0.5, so
         ``range_w`` 0.646959, scene AABB 2.499 x 1.725 x 2.588). At the default 64 voxels the
-        kernel is 0.055695 wide, the lift sits at 0.097044 -- 1.75 voxels -- and the reachable
-        window is eleven voxels across, so the weighting has somewhere to fall and a value of
-        its own to fall from. The contact tap is 0.483231 / 0.639394 / 0.785331 across the three
-        published resolutions (see the case above), and a tap half the box out, which is where
-        the field still has an opinion, is 0.053004 / 0.043704 / 0.044669: not monotone, because
-        the mid-box tap is set by the inverse square and the reach far more than by the anchor.
-        The far wall barely answers at any of them -- 0.003531 / 0.002753 / 0.002771, a third of
-        one per cent of ambient -- and the share of a contact that wall keeps falls with the row,
-        0.007306 at 32 voxels against 0.003529 at 128, which is the tooltip's "a fine one lets a
-        contact outweigh the far wall of the box" said in the one number that carries it.
+        kernel is 0.035478 wide -- the scene box over 64, which no value of ``dfao.range``
+        changes, the last six lines being the point of the whole edit -- the lift sits at
+        0.097044, 2.74 voxels, and the reachable window is 18.2 voxels across, so the weighting
+        has somewhere to fall and a value of its own to fall from. The contact tap is 0.553885 /
+        0.749788 / 0.822517 across the three published resolutions (see the case above), and a
+        tap half the box out is 0.042934 / 0.044465 / 0.044865: monotone now, and monotone the
+        other way from the straddled triple this case pinned before, because with every arm
+        finer than the dip the tap's credited extent is the lift for all three and the voxel
+        reaches the answer only through ``k^2`` in the denominator -- a finer cell localises the
+        same blocker better, so it is worth slightly more rather than the coarse cell's inflated
+        claim of being a wider blocker. Four per cent across the whole row: the mid-box tap is
+        set by the inverse square and the reach, and the row's authority lives at the contact,
+        which is where the picture is dark. The far wall barely answers at any of them --
+        0.002737 / 0.002768 / 0.002775, a third of one per cent of ambient -- and the share of a
+        contact that wall keeps falls with the row, 0.004942 at 32 voxels against 0.003374 at
+        128, which is the tooltip's "a fine one lets a contact outweigh the far wall of the box"
+        said in the one number that carries it.
         """
         range_w = self.CANOPY_RANGE_W
         lift = self.lift(range_w)
@@ -1597,25 +1639,40 @@ class TestDfaoTapKernelCPU(unittest.TestCase):
             seen[res] = voxel
             self.assertLess(shader_tap_weight(0.9 * range_w, voxel, range_w, lift),
                             0.01, "the far wall must barely answer")
-        self.assertAlmostEqual(0.111391, seen[32], places=5)
-        self.assertAlmostEqual(0.055695, seen[64], places=5)
-        self.assertAlmostEqual(0.027848, seen[128], places=5)
+        self.assertAlmostEqual(0.070956, seen[32], places=5)
+        self.assertAlmostEqual(0.035478, seen[64], places=5)
+        self.assertAlmostEqual(0.017739, seen[128], places=5)
+        # The grid is the scene's: the reach knob walks the whole published domain and the
+        # cell it queries in does not move. This is the regression the decoupled volume exists
+        # for, stated as arithmetic next to the acceptance case that states it as a picture.
+        for res, edge in seen.items():
+            for rng in (0.0, 0.12, 0.25, 0.5, 1.0):
+                self.assertAlmostEqual(
+                    edge, ao_mod.dfao_voxel_edge(self.CANOPY_LO, self.CANOPY_HI,
+                                                 rng * 1.2939175367355347, res),
+                    places=9, msg="resolution %d at dfao.range %s found a different cell"
+                                  % (res, rng))
         half = {res: shader_tap_weight(0.5 * range_w, voxel, range_w, lift)
                 for res, voxel in seen.items()}
-        self.assertAlmostEqual(0.053004, half[32], places=5)
-        self.assertAlmostEqual(0.043704, half[64], places=5)
-        self.assertAlmostEqual(0.044669, half[128], places=5)
-        self.assertGreater(half[32], half[64], "32 voxels did not out-occlude the default")
+        self.assertAlmostEqual(0.042934, half[32], places=5)
+        self.assertAlmostEqual(0.044465, half[64], places=5)
+        self.assertAlmostEqual(0.044865, half[128], places=5)
+        self.assertLess(half[32], half[64],
+                        "the mid-box tap is not monotone in the row: 32 books %.6f "
+                        "against 64's %.6f" % (half[32], half[64]))
+        self.assertLess(half[64], half[128],
+                        "the mid-box tap is not monotone in the row: 64 books %.6f "
+                        "against 128's %.6f" % (half[64], half[128]))
         wall = {res: shader_tap_weight(0.9 * range_w, voxel, range_w, lift)
                 for res, voxel in seen.items()}
-        self.assertAlmostEqual(0.003531, wall[32], places=5)
-        self.assertAlmostEqual(0.002753, wall[64], places=5)
-        self.assertAlmostEqual(0.002771, wall[128], places=5)
+        self.assertAlmostEqual(0.002737, wall[32], places=5)
+        self.assertAlmostEqual(0.002768, wall[64], places=5)
+        self.assertAlmostEqual(0.002775, wall[128], places=5)
         keep = {res: wall[res] / shader_tap_weight(lift, seen[res], range_w, lift)
                 for res in seen}
-        self.assertAlmostEqual(0.007306, keep[32], places=5)
-        self.assertAlmostEqual(0.004305, keep[64], places=5)
-        self.assertAlmostEqual(0.003529, keep[128], places=5)
+        self.assertAlmostEqual(0.004942, keep[32], places=5)
+        self.assertAlmostEqual(0.003691, keep[64], places=5)
+        self.assertAlmostEqual(0.003374, keep[128], places=5)
         self.assertGreater(keep[64], keep[128],
                            "a finer field did not sharpen the contact against the wall")
         self.assertGreater(keep[32], keep[64], "res 32 was already sharper than the default")
