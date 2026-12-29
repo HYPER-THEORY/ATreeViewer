@@ -12,6 +12,8 @@ drives the same fixture with the switch both ways and prints the ratios.
       PY tools/matrange_ab.py
 """
 
+from __future__ import annotations
+
 import json
 import os
 import sys

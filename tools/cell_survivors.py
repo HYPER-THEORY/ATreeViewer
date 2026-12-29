@@ -13,6 +13,8 @@ ONCE after the frame settles, the way a debug tool may, without changing the shi
       PY tools/cell_survivors.py
 """
 
+from __future__ import annotations
+
 import json
 import os
 import struct
