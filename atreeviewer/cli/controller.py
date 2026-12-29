@@ -1944,11 +1944,11 @@ class HeadlessController(object):
         return self._draw_reply("toggle", turned_on + turned_off, subtree=bool(subtree))
 
     def _row_stores_geometry(self, node: int) -> bool:
-        """Whether the row this node would draw holds any vertices at all.
+        """Whether the row this node would draw holds any vertices or voxels at all.
 
-        "Has a chosen row" and "puts something on the frame" are different questions under
-        format 5: a coarse proxy row is a legal representation that stores zero voxels and
-        zero vertices, and it is what sits on top of every shipped tree.
+        "Has a chosen row" and "puts something on the frame" would differ only on a row
+        that stores neither, which the format permits and no shipped tier does: across A, B, C
+        and D every tree closes on a voxel proxy, so on them this gate skips nothing at all.
         """
         chosen = self.chosen_representation(node)
         if chosen is None:
@@ -1960,18 +1960,18 @@ class HeadlessController(object):
         """Put the whole asset on the frame: every node whose row stores something.
 
         Format 4 closed a tree with the representation the root itself carried, so naming the
-        roots named the asset.  Format 5 closes each tree with a coarse proxy row that stores
-        zero vertices and zero voxels, and it gives every other node a row of its own: measured
-        on the shipped bake, 1238 of tier C's 1240 nodes and 294 of tier D's 296 store geometry,
-        and the ones that do not are the proxies.  Descending from the roots and stopping at the
-        first row that stores anything therefore names 4 of D's 296 nodes and leaves the asset
-        two thirds unpainted, so the nodes are named one by one.  A row that stores nothing is
-        skipped because it uploads an empty geometry and answers no question about the asset.
+        roots named the asset.  Format 5 closes each tree with a coarse voxel proxy that stores
+        no vertices, and it gives every other node a row of its own: measured on the shipped
+        bakes, all 296 of tier D's 296 nodes and all 1240 of tier C's store geometry, and the
+        root's proxy is among them -- it holds voxels rather than vertices, so it passes.
+        Descending from the roots and stopping at the first row that stores anything therefore
+        names the 1 root of D's 296 nodes and leaves the rest unpainted, so the nodes are named
+        one by one.  A row that stores nothing is skipped because it uploads an empty geometry.
 
         What the frame can then hold is the device's question, not this verb's: the draw set is
         uncapped on purpose (ruling 10.42), and an upload that does not fit refuses with the
         representation it reached.  Measured on this machine at the shipped 1 GiB cache, tier D's
-        naming renders (its 294 nodes share 151 rows, and tests/test_cli_draw_cover.py paints them),
+        naming renders (its 296 nodes share 153 rows, and tests/test_cli_draw_cover.py paints them),
         while tier C's 623 distinct rows refuse after the cache has evicted 894 records and sits at
         1 072 110 336 of its 1 073 741 824 bytes, and tier A's 1187 refuse after 157 evictions at
         1 026 487 440.  The representation a refusal names is not stable across runs -- 0, 15 and 22

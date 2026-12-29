@@ -994,7 +994,7 @@ def apply_arm(
     """Name the leaf nodes and the representation this arm draws, verb by verb.
 
     The draw set is stated as the 146 leaf ids rather than ``node draw all`` because
-    ``draw_all`` also names the branch rows (294 of them on tier D), which is a
+    ``draw_all`` also names the 150 branch rows of tier D's 296 nodes, which is a
     different workload from the one the ceiling is written against.
     """
     if arm not in ARMS:
