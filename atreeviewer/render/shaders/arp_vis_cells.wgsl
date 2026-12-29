@@ -10,11 +10,12 @@
 // ``arp_mesh.wgsl`` draws one non indexed call per table row and ``arp_mesh_indexed.wgsl``
 // draws one indexed call per run of placements on one payload. Both submit every box of every
 // row that is not wholly off screen, and the voxel arm's span is linear in what they submit:
-// measured on the certified instrument (``tools/gpu_frame_time.py``, commit e8898b4, quiet
-// card, tier D leaves at 1280x720, all three cells certifying), 84,116,124 index slots cost
-// 2.2641 ms, 48,467,088 cost 1.3199 ms and 23,013,612 cost 0.6318 ms -- 0.0269, 0.0272 and
-// 0.0275 ms per million slots. Nothing in that is per texel; the frame covers 2.7% of the
-// target and the span barely moves with resolution.
+// measured on the certified instrument (``tools/gpu_frame_time.py --arp on``, tier D leaves at
+// 1280x720, the shipped camera fit pose, quiet card, 9 sample runs per cell), the
+// hardware+voxel payload submits 84,116,124 index slots and its raster pass prices 2.111 ms,
+// the hardware+voxel_brick payload submits 13,799,808 and prices 0.374 ms -- 0.0251 and 0.0271
+// ms per million slots, a 0.0247 ms per million slope between the points. Nothing in that is
+// per texel; the frame covers 2.7% of the target.
 //
 // So this form submits less. ``arp_vis_cull.wgsl`` keeps only the boxes whose projected screen
 // bounds contain at least one sample centre of the single sample target, which is the set of

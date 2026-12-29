@@ -23,13 +23,13 @@
 // Why this pass exists
 // --------------------
 // The voxel arm's visibility span is linear in the index slots it submits, measured on the
-// certified instrument (``tools/gpu_frame_time.py``, quiet card, tier D leaves at 1280x720):
-// 84,116,124 slots cost 2.2641 ms, 48,467,088 cost 1.3199 ms and 23,013,612 cost 0.6318 ms,
-// which is 0.0269, 0.0272 and 0.0275 ms per million slots. Nothing about that slope is per
-// texel: the fitted acceptance frame covers about a ninth of the target, and the earlier size
-// sweep found 2.2508 ms at 320x180 against 2.1094 ms at 1280x720. So the only lever is
-// submitting fewer primitives, and the primitives worth not submitting are the ones that
-// cannot reach a sample.
+// certified instrument (``tools/gpu_frame_time.py --arp on``, tier D leaves, the shipped
+// camera fit pose, 1280x720, quiet card, 9 sample runs per cell): the hardware+voxel payload
+// submits 84,116,124 slots (2,336,559 boxes) and its raster pass prices 2.111 ms, the
+// hardware+voxel_brick payload submits 13,799,808 slots (383,328 boxes) and prices 0.374 ms --
+// 0.0251 and 0.0271 ms per million slots, a 0.0247 ms per million slope between the points with
+// an intercept near zero. So the only lever is submitting fewer primitives, and the primitives
+// worth not submitting are the ones that cannot reach a sample.
 //
 // A voxel box is an axis aligned cube. Project its eight corners through the frame's own
 // jittered ``view_proj``, take the screen bounds, and ask whether a sample centre of the

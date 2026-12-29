@@ -2040,12 +2040,18 @@ class ArpVisibilityCellTest(unittest.TestCase):
     lever on that millisecond is submitting fewer primitives. The primitives worth not submitting
     are the boxes that cannot reach a sample: project a box's eight corners, take their screen
     bounds, and ask whether an integer sample centre of the single sample ``rgba32uint`` target
-    lies inside. Measured on the live asset with the switch off, the voxel arm's visibility pass
-    costs 2.2825 ms and the whole frame 3.4519 ms; with it on, 0.3676 ms of raster plus 0.5383 ms
-    of cull and 2.0654 ms of frame, over 2,336,559 boxes offered across 292 rows (the same
-    instrument, 1280x720, tier D leaves, nine samples, both cells certified). The 91.6% survivor
-    share an earlier cut of this docstring quoted was never reproduced and did not divide by the
-    slot counts it was quoted beside, so it is gone; ``cell_boxes`` is what the stage reports.
+    lies inside. Measured on the live asset, 1280x720, tier D leaves, the shipped camera fit
+    pose, certified 9 sample runs on the build that carries this file: with the switch off the
+    voxel arm's visibility pass costs 2.111 ms and the whole frame 3.213 ms; with it on, 1.102 ms
+    of cull plus 0.369 ms of raster and 2.597 ms of frame -- OVER the owner's 2.5 ms ARP-on bar.
+    The pinned acceptance grid (``tools/gpu_frame_time.py --acceptance --arp on``, 15 frames per
+    cell) reads the same cell at 2.429 ms, so the switch-on voxel cell straddles the bar within
+    run variance instead of clearing it. The cull keeps 793,806 of the 2,336,559 boxes offered
+    across 292 rows -- the GPU's own instance count, read back from the draw arguments by
+    ``tools/cell_survivors.py``. The 91.6% survivor share an earlier cut of this docstring quoted
+    was never reproduced and did not divide by the slot counts it was quoted beside, so it is
+    gone; the 2.0654 ms switch-on frame an intermediate read quoted is not reproducible on this
+    build either, and ``cell_boxes`` is what the stage reports.
 
     What this class does NOT hold is the byte claim. The reference frame with the cull on differs
     from itself at the same camera by 7 to 23 texels, and from the cull off by 16 to 29, while the
