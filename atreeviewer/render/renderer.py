@@ -417,6 +417,26 @@ def _same_object(reference: Any, value: Any) -> bool:
     return reference() is value
 
 
+def _map_promise_done(promise: Any) -> bool:
+    """Whether a ``map_async`` promise has received its result, checked without waiting.
+
+    wgpu-py completes a buffer map on the device's poll thread, but the callback that
+    flips ``buffer.map_state`` runs on the thread that resolves the promise, and it is
+    scheduled through an event loop only when one is running. This process pumps Qt, not
+    asyncio, so a pipelined harvest must notice the arrival itself: the binding marks an
+    arrived promise by setting its thread event (and moving its state off ``"pending"``),
+    after which ``sync_wait`` is a flag check rather than a wait. A promise from a binding
+    that shapes this differently is answered ``False``, which keeps the copy in flight for
+    the drain instead of guessing at it.
+    """
+    if promise is None:
+        return False
+    event = getattr(promise, "_thread_event", None)
+    if event is not None:
+        return bool(event.is_set())
+    return str(getattr(promise, "_state", "pending")) != "pending"
+
+
 def read_source_file(name: str) -> str:
     """Read ``<name>.wgsl`` from disk and require pure ASCII bytes."""
     path = os.path.join(SHADER_DIR, "%s.wgsl" % name)
@@ -4984,6 +5004,24 @@ class ViewerRenderer:
                 self._readback_drops += 1
                 continue
             state = str(getattr(slot["buffer"], "map_state", ""))
+            if state != "mapped":
+                promise = slot.get("promise")
+                if not _map_promise_done(promise):
+                    # Still walking the queue: the copy lives on the tick's other side.
+                    live.append(slot)
+                    continue
+                # The promise input has arrived on the device's poll thread, but the
+                # handler that flips ``map_state`` runs on this thread and only when the
+                # promise is resolved -- and with no asyncio loop in this process nothing
+                # resolves it by itself. The door does, and it does not block: waiting on
+                # an arrived promise is a flag check (measured 0.047 ms).
+                try:
+                    promise.sync_wait()
+                except Exception:
+                    self._retire_slot(slot)
+                    self._readback_drops += 1
+                    continue
+                state = str(getattr(slot["buffer"], "map_state", ""))
             if state == "mapped":
                 array = self._harvest_slot(slot)
                 self._retire_slot(slot)
@@ -5027,7 +5065,18 @@ class ViewerRenderer:
                 self._readback_drops += 1
                 continue
             try:
-                if str(getattr(slot["buffer"], "map_state", "")) != "mapped":
+                state = str(getattr(slot["buffer"], "map_state", ""))
+                if state == "pending":
+                    # Wait on the promise this door made. The binding completes the map on the
+                    # device's poll thread, and a pending buffer cannot take a fresh ``map_sync``
+                    # (the binding rejects a map on anything not unmapped), so the promise is the
+                    # only honest wait for a copy a live tick left in flight -- which is precisely
+                    # the frame this method exists to deliver.
+                    promise = slot.get("promise")
+                    if promise is not None:
+                        promise.sync_wait()
+                    state = str(getattr(slot["buffer"], "map_state", ""))
+                if state != "mapped":
                     slot["buffer"].map_sync(wgpu.MapMode.READ)
             except Exception:
                 # A map that will not complete leaves the previous picture in place; the caller has
@@ -5065,12 +5114,17 @@ class ViewerRenderer:
         try:
             # ``READ_NOSYNC`` is the mode that skips the binding's defensive empty submit; the
             # submission above is the sync this copy needs and it is already in the queue.
-            buffer.map_async("READ_NOSYNC")
+            # The binding completes the map from the device's poll thread, so the promise is
+            # kept with the slot: a buffer already ``pending`` cannot take a second map (the
+            # binding answers "Can only map a buffer if its currently unmapped"), which makes
+            # this promise the only honest way :meth:`drain_readback` can wait for a copy a
+            # live tick left pending.
+            promise = buffer.map_async("READ_NOSYNC")
         except Exception:
             return
         self._read_slots.append({"buffer": buffer, "frames": int(self._frames),
                                  "stride": int(stride), "height": int(height),
-                                 "generation": int(generation)})
+                                 "generation": int(generation), "promise": promise})
 
     def _pool_buffer(self, stride: int, height: int) -> Optional[Any]:
         """A free staging buffer for a ``stride * height`` copy, two of them at most."""
@@ -5300,6 +5354,15 @@ class ViewerRenderer:
                     "readback_hits": int(self._readback_hits),
                     "readback_repaints": int(self._readback_repaints),
                     "readback_buffers": int(self._readback_buffer_creates),
+                    # The pipelined presentation door's four counters
+                    # (``read_pixels_pipelined``): copies handed back to a caller, ticks that
+                    # found the outstanding copy not mapped yet, ticks that wanted to issue a
+                    # copy with no free staging buffer, and copies retired with a target that
+                    # no longer exists. An instrument nobody can read is not an instrument.
+                    "readback_harvests": int(self._readback_harvests),
+                    "readback_waits": int(self._readback_waits),
+                    "readback_stalls": int(self._readback_stalls),
+                    "readback_drops": int(self._readback_drops),
                     "draw_rebuilds": int(self._draw_rebuilds),
                     "draw_rebuild_skips": int(self._draw_rebuild_skips),
                     "params_groups": int(self._params_group_creates),

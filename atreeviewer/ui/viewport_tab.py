@@ -284,6 +284,22 @@ class ViewportTab(QWidget):
         # ``(holder, honored)`` for the ``converge`` keyword of the pixel readback, so the
         # signature is inspected once per frame source and not once per presented frame.
         self._converge_capability: Tuple[Any, bool] = (None, False)
+        # ``(probed_holders, door)`` for the non-blocking presentation read, so the signature is
+        # inspected once per frame-source list and not once per presented frame.  The door needs
+        # BOTH halves of the pipelined contract -- ``read_pixels_pipelined`` and ``drain_readback``
+        # -- because a pipelined read with no drain strands the newest frame of a stopping pump in
+        # a staging buffer; a source missing either half keeps the synchronous path unchanged.
+        self._pipe_capability: Tuple[Tuple[Any, ...], Any] = ((), None)
+        self._pipe_drain: Any = None
+        #: Latched when a door that passed the signature probe still rejected the keyword at
+        #: call time: the pipelined route is abandoned for the session's remaining presentation
+        #: reads instead of holding a bitmap every tick on a door that cannot be called.
+        self._pipe_refused = False
+        #: The renderer frame number of the last frame the pipelined door delivered to the widget.
+        #: The drain compares against this: the copy issued on the final tick names a frame newer
+        #: than anything pushed, and "never push one frame twice" is enforced on the frame the
+        #: bytes belong to, which is one tick behind :attr:`_blit_frame` on this route.
+        self._shown_src_frame: int = -1
         # True once the controller itself handed over a channel list, so the asset
         # capability fallback below stops overriding it.
         self._channels_from_controller = False
@@ -439,9 +455,18 @@ class ViewportTab(QWidget):
             self.mark_dirty()
 
     def _on_pump_state(self, active: bool) -> None:
-        """Reflect the pump in the overlay: stopped means the view is still."""
+        """Reflect the pump in the overlay: stopped means the view is still.
+
+        The stop is also the pipelined readback's settlement point. One frame of latency is
+        only honest while ticks keep coming to harvest the copy; the tick that stops the pump
+        has no successor, so this is where the single blocking wait is paid
+        (:meth:`ViewerRenderer.drain_readback`) and the newest frame reaches the widget. An
+        idle window that "settled" one accumulation frame short is the failure this half of
+        the door exists to prevent, and the harvest counters say when it fired.
+        """
         if not active:
             self.overlay.set_idle(True)
+            self._drain_pipelined_readback()
 
     # ------------------------------------------------------------------ state
     @property
@@ -909,6 +934,14 @@ class ViewportTab(QWidget):
 
     def set_renderer(self, renderer: Any) -> None:
         self._renderer = renderer
+        # The pipelined door belongs to the source, not to the canvas: a replacement renderer
+        # restarts the frame counter the drain's freshness comparison reads, so the probe, the
+        # held drain and the high-water mark are all dropped here (the route itself stands -- the
+        # widget and its bitmap context did not change).
+        self._pipe_capability = ((), None)
+        self._pipe_drain = None
+        self._pipe_refused = False
+        self._shown_src_frame = -1
         # A source arriving is the moment the held flag gets the home it was waiting for, and a
         # source leaving is the moment it loses one: either way the tab re-states what it holds
         # instead of waiting for the next menu interaction.  The tick that came before an
@@ -1190,6 +1223,13 @@ class ViewportTab(QWidget):
         self._canvas_bitmap_dead = False
         self._blit_frame = -1
         self._readback_memo = None
+        # The pipelined door's records go with the route that produced them: a replacement frame
+        # source restarts the renderer frame counter, and a held high-water mark from the old one
+        # would make the new door's frames look stale to the drain comparison.
+        self._pipe_capability = ((), None)
+        self._pipe_drain = None
+        self._pipe_refused = False
+        self._shown_src_frame = -1
         # The image the widget is showing is deliberately *not* dropped here.  Swapping a frame
         # source (``set_renderer``, ``set_controller``, a re-bind) retires the route that made
         # these bytes, but the canvas goes on painting them until a newer frame replaces them, so
@@ -1493,6 +1533,170 @@ class ViewportTab(QWidget):
         self._converge_capability = (holder, supported)
         return supported
 
+    def _pipeline_door(self) -> Any:
+        """The frame source's non-blocking presentation read, or ``None`` if it has no such door.
+
+        Asked once per frame-source list, by the same signature rule as
+        :meth:`_converge_honored`: a source must offer *both* ``read_pixels_pipelined`` (taking
+        the ``converge`` keyword) and its settlement half ``drain_readback``, because taking the
+        one-frame latency without the drain would strand the newest frame of a stopping pump in a
+        staging buffer.  A stand-in renderer, an offscreen facade and a controller that forwards
+        neither name all fall through to ``None``, which is the claim that this tab presents
+        synchronously exactly as it always did.
+        """
+        holders = tuple(self._target_holders())
+        if self._pipe_refused:
+            return None
+        cached_holders, cached_door = self._pipe_capability
+        if cached_holders == holders and all(a is b for a, b in zip(cached_holders, holders)):
+            return cached_door
+        door: Any = None
+        for holder in holders:
+            candidate = getattr(holder, "read_pixels_pipelined", None)
+            drain = getattr(holder, "drain_readback", None)
+            if not callable(candidate) or not callable(drain):
+                continue
+            try:
+                supported = CONVERGE_KWARG in inspect.signature(candidate).parameters
+            except (TypeError, ValueError):
+                continue
+            if supported:
+                door = candidate
+                self._pipe_drain = drain
+                break
+        self._pipe_capability = (holders, door)
+        return door
+
+    def _presentation_array(self) -> Any:
+        """Bytes to hand the widget this tick, preferring the pipelined door.
+
+        The pipelined route is the live presentation's only read: it harvests the copy the last
+        tick issued (one frame behind the draw, the price the platform ruling accepts in place of
+        a swapchain), discloses the declined catch-up exactly as the synchronous decline did, and
+        immediately re-issues the copy for this tick's frame.  ``None`` from this method means
+        "nothing to deliver yet, keep the bitmap the widget is holding" on that route -- which is
+        normal on the first ticks and must not be mistaken for a refused readback; the synchronous
+        route's ``None`` still means the source publishes no pixels at all, and :meth:`_blit_bitmap`
+        retires the route on that one, the ruling ``ee7a730`` put back.
+        """
+        if self._pipeline_door() is not None:
+            try:
+                pair = self._pipe_capability[1](**{CONVERGE_KWARG: False})
+            except TypeError:
+                self._pipe_refused = True
+                self._pipe_capability = ((), None)
+                self._pipe_drain = None
+            except Exception:
+                return None
+            else:
+                array = self._checked_pair(pair)
+                if array is not None:
+                    self._arp_readbacks_declined += 1
+                    self._arp_blit_declined = True
+                return array
+            return None
+        return self._readback_array(converge=False)
+
+    def _checked_pair(self, pair: Any) -> Any:
+        """The array of a ``read_pixels_pipelined`` reply, or ``None`` if it is not one to push.
+
+        A pair is ``(uint8 array of at least two dims, renderer frame number)``; the frame travels
+        with the bytes because "which frame is this" stops being answerable from the tab's own
+        counter once the presentation runs one encode behind the draw.  Anything else (``None``,
+        a wrong dtype, a non-integer frame) is treated as nothing-to-deliver, never as a dead
+        route: the door is allowed to be empty, and the widget keeps its held bitmap.
+
+        A frame number not newer than the last pushed one also answers ``None``: the door hands
+        back its newest delivered pair on every call, including the ticks that harvested nothing,
+        and pushing the identical picture twice is the one presentation rule this route must keep
+        with the *source's* counter, since the tab's own moves on every drawn frame.
+        """
+        if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+            return None
+        array, src_frame = pair
+        shape = getattr(array, "shape", None)
+        if array is None or shape is None or len(shape) < 2:
+            return None
+        if str(getattr(array, "dtype", "")) not in ("uint8", "ubyte"):
+            return None
+        try:
+            frame = int(src_frame)
+        except (TypeError, ValueError):
+            return None
+        if frame <= self._shown_src_frame:
+            return None
+        self._shown_src_frame = frame
+        return array
+
+    def _drain_pipelined_readback(self) -> None:
+        """Pay the one blocking wait on the tick that has no successor, and push what it lands.
+
+        Called from :meth:`_on_pump_state` when the pump stops, by whichever route stopped it
+        (idle halt, error, renderer swap, a hidden tab).  If the last harvest the door delivered
+        is already the newest completed copy the drain returns nothing newer and no second push
+        happens; if the final tick's copy was still in flight, the drain waits for it once and
+        the settled frame -- the one an idle camera or an export needs -- reaches the widget
+        instead of staying in a staging buffer.  A raise here is swallowed by design: a failed
+        wait leaves the previous picture on screen, which is what the renderer's own contract for
+        the door says a drain failure is for.
+        """
+        if self._disposed or self._canvas is None:
+            return
+        if self._canvas_present != "bitmap" or self._bitmap_context is None:
+            return
+        if self._pipeline_door() is None or self._frame_count == 0:
+            return
+        try:
+            pair = self._pipe_drain()
+        except Exception:
+            return
+        array = self._checked_pair(pair)
+        if array is None:
+            # Nothing newer completed -- the last blit had already harvested the newest copy,
+            # or the source never got one out.  The held picture stands.
+            return
+        self._push_bitmap(array)
+
+    def _push_bitmap(self, array: Any) -> bool:
+        """Hand ``array`` to the bitmap context and book the presentation.  True if it landed.
+
+        The bookkeeping tail of :meth:`_blit_bitmap`, lifted out so the pump-stop drain makes the
+        same records as a live blit: the held picture for :meth:`capture_png`, the shape a test
+        reads apart from a stub, the CONTRACT.md 10.20 settlement.  A refused push kills the
+        bitmap route exactly as during a live blit would -- if ``set_bitmap`` cannot take the
+        bytes now it cannot take them next frame either.
+        """
+        canvas = self._canvas
+        context = self._bitmap_context
+        try:
+            context.set_bitmap(array)
+        except Exception as exc:
+            if not self._canvas_note:
+                self._canvas_note = ("canvas bitmap presentation refused: {0}: {1}"
+                                     .format(type(exc).__name__, exc))
+            self._bitmap_context = None
+            self._canvas_bitmap_dead = True
+            self._canvas_present = "none"
+            return False
+        self._blit_frame = self._frame_count
+        self._presented += 1
+        self._presented_shape = [int(dim) for dim in tuple(getattr(array, "shape", ()))]
+        # The bytes the widget is showing, remembered by reference for :meth:`capture_png`.
+        # No copy: the readback owns them, and the frame number the pipelined door carried is
+        # what names them -- on that route the tab's counter is one frame ahead of the picture.
+        self._presented_array = array
+        self._presented_frame = self._frame_count
+        # A bitmap push is a frame that reached the widget, so it discharges the
+        # CONTRACT.md 10.20 obligation just as a canvas presented frame does.
+        self._settle_debt("presented", "")
+        repaint = getattr(canvas, "update", None)
+        if callable(repaint):
+            try:
+                repaint()
+            except Exception:  # pragma: no cover - Qt detail
+                pass
+        return True
+
     def _blit_bitmap(self) -> None:
         """Feed the last drawn frame to the canvas' bitmap context.
 
@@ -1517,6 +1721,18 @@ class ViewportTab(QWidget):
         the renderer counts the decline in ``stats()["arp"]["readback_unconverged"]`` and writes a
         line to the ``arp`` note lane, and this tab reports its own side in
         :meth:`arp_convergence_state`.
+
+        On a frame source that offers it, the read is the *pipelined* door
+        (:meth:`~atreeviewer.render.renderer.ViewerRenderer.read_pixels_pipelined`): the copy is
+        issued on this tick and harvested on the next, so ``map_sync``'s wait (2.109 ms median,
+        4.095 ms worst at the window's own 1280x642 extent, inside the 19.58 ms tick the same run
+        measured) moves into the gap between ticks instead of sitting on the presentation path, and
+        what lands on the widget is one frame behind the draw -- the latency a swapchain would have
+        bought for free and the platform ruling closed.  The pair carries the renderer frame number
+        it was copied from, the route's emptiness is a hold rather than a death (:meth:`_presentation_array`),
+        and :meth:`_drain_pipelined_readback` pays the one blocking wait when the pump stops so an
+        idle camera never settles one accumulation short.  Sources without both doors keep the
+        synchronous path above untouched.
         """
         canvas = self._canvas
         if canvas is None or self._disposed:
@@ -1532,7 +1748,19 @@ class ViewportTab(QWidget):
         context = self._bitmap_context
         if self._blit_frame == self._frame_count:
             return
-        array = self._readback_array(converge=False) if context is not None else None
+        pipelined = self._pipeline_door() is not None
+        array = self._presentation_array() if context is not None else None
+        if pipelined and array is None:
+            # The pipelined door had nothing harvested this tick -- the first ticks before any
+            # copy completes, a copy still walking the queue, or the newest pair already on
+            # screen.  That is the route working as designed, not a refused readback: the widget
+            # keeps the bitmap it holds, the copy for this frame is now issued, and the stop
+            # drain covers the last one.  The tick counts as asked either way -- the guard moves
+            # so the tail of :meth:`_draw` cannot issue a second copy of this frame -- and only
+            # the *synchronous* route's ``None`` means "this source publishes no pixels", which
+            # is the one that retires the route.
+            self._blit_frame = self._frame_count
+            return
         if context is None or array is None:
             if not self._canvas_note:
                 self._canvas_note = ("bitmap presentation stopped: the frame source "
@@ -1541,33 +1769,7 @@ class ViewportTab(QWidget):
             self._canvas_bitmap_dead = True
             self._canvas_present = "none"
             return
-        try:
-            context.set_bitmap(array)
-        except Exception as exc:
-            if not self._canvas_note:
-                self._canvas_note = ("canvas bitmap presentation refused: {0}: {1}"
-                                     .format(type(exc).__name__, exc))
-            self._bitmap_context = None
-            self._canvas_bitmap_dead = True
-            self._canvas_present = "none"
-            return
-        self._blit_frame = self._frame_count
-        self._presented += 1
-        self._presented_shape = [int(dim) for dim in tuple(getattr(array, "shape", ()))]
-        # The bytes the widget is showing, remembered by reference for :meth:`capture_png`.
-        # No copy: ``read_pixels`` hands back its memo, so this alias costs the size of one
-        # pointer and cannot go stale ahead of the frame counter that names it.
-        self._presented_array = array
-        self._presented_frame = self._frame_count
-        # A bitmap push is a frame that reached the widget, so it discharges the
-        # CONTRACT.md 10.20 obligation just as a canvas presented frame does.
-        self._settle_debt("presented", "")
-        repaint = getattr(canvas, "update", None)
-        if callable(repaint):
-            try:
-                repaint()
-            except Exception:  # pragma: no cover - Qt detail
-                pass
+        self._push_bitmap(array)
 
     def _draw_target(self) -> Any:
         """The object that can draw into this canvas, renderer before controller.

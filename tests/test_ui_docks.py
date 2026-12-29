@@ -2109,6 +2109,12 @@ class TestFirstFrameAfterClose(unittest.TestCase):
         self.assertEqual(self.window.dispose_errors(), [], state)
 
         rebuilt = self.window.add_tab("viewport", "3D Viewport")
+        # Pin the wall-clock pump before the canvas mounts: ``_pump`` only runs
+        # ``processEvents``, so on a contended machine the real 16 ms timer can fire a
+        # tick inside this window and the rebuilt tab presents before the read below.
+        # The case is about the fresh ask before the tab's first frame; the manual
+        # ``step`` still drives ticks. (Pre-existing race, counted twice across trees.)
+        rebuilt.set_pump_interval_ms(60000.0)
         _pump(2)
         self.assertIsNot(rebuilt, tab)
         rebuilt.ensure_render_canvas()

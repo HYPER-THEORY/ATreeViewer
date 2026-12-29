@@ -51,6 +51,7 @@ No pytest (contract 7), ASCII only.
 from __future__ import annotations
 
 import os
+import time
 import unittest
 
 import numpy
@@ -620,6 +621,169 @@ class TestSteadyFrameCreatesNothing(unittest.TestCase):
         self.assertEqual(ctx.hiz, real_abi.pack_hiz(
             self.WIDTH, self.HEIGHT,
             max(1, int(real_ids.mip_chain_size(self.WIDTH, self.HEIGHT)))))
+
+
+class TestPipelinedReadback(unittest.TestCase):
+    """The pipelined presentation door against a real device: bytes, drain, generations.
+
+    The three hazards the wiring has to answer for, pinned at the only level that can
+    answer them -- the map itself:
+
+    * a still camera delivers the same bytes one encode later as the synchronous read
+      returns now, both through a live harvest and through the drain;
+    * the drain waits on the promise of a copy that is still ``pending`` -- a second
+      ``map_sync`` on a pending buffer raises in this binding, so a drain that took that
+      route would drop exactly the settled frame it exists to deliver;
+    * a resize between issue and harvest retires the copy by generation: no array of a
+      dead target is ever handed to a caller, and the drop counter moves.
+    """
+
+    WIDTH = 320
+    HEIGHT = 240
+
+    def setUp(self):
+        if not FULL:
+            self.skipTest("pipelined readback case: ATREEVIEWER_FULL=1 required")
+        import tests.test_render_channels as trc
+        self.trc = trc
+        if trc._STATE.get("device") is None and trc._STATE.get("skip") is None:
+            trc.setUpModule()
+        self.device = trc._STATE.get("device")
+        if self.device is None:
+            self.skipTest("no wgpu device for the pipelined readback: %s"
+                          % (trc._STATE.get("skip") or "the probe returned none"))
+
+    def _renderer(self, arp: bool = True):
+        from atreeviewer.render import offscreen
+        from atreeviewer.render.geometry import RenderItem
+
+        renderer = offscreen.make_renderer(self.WIDTH, self.HEIGHT, device=self.device)
+        self.addCleanup(renderer.dispose)
+        renderer.set_materials(self.trc._STATE["scene_materials"])
+        cube = self.trc._STATE["cube"]
+        items = []
+        for index, offset in enumerate((-0.45, 0.0, 0.45)):
+            transform = numpy.diag([1.0, 1.0, 1.0, 1.0]).astype(numpy.float32)
+            transform[0][3] = offset
+            items.append(RenderItem(
+                geo=renderer.geometry_cache.upload(cube, transform),
+                node=200 + index, representation_index=11))
+        renderer.set_items(items)
+        renderer.set_camera(*self.trc._STATE["cube_camera"])
+        state = dict(arp_params.defaults())
+        state["enable"] = bool(arp)
+        renderer.set_arp_params(state)
+        renderer.set_arp_enabled(bool(arp))
+        return renderer
+
+    @staticmethod
+    def _gates(renderer):
+        return renderer.stats().get("gates") or {}
+
+    def _harvest_with_door(self, renderer, frame):
+        """Poll the door (never the drain) until the copy of ``frame`` lands, or give up."""
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            pair = renderer.read_pixels_pipelined(converge=False)
+            if pair is not None and int(pair[1]) == int(frame):
+                return pair
+            time.sleep(0.02)
+        return None
+
+    def test_the_gates_publish_the_four_door_counters(self):
+        renderer = self._renderer()
+        renderer.render()
+        gates = self._gates(renderer)
+        for key in ("readback_harvests", "readback_waits", "readback_stalls",
+                    "readback_drops"):
+            self.assertIn(key, gates, "stats() lost the pipelined door counter %s" % key)
+            self.assertIsInstance(gates[key], int)
+
+    def test_a_still_target_harvests_the_sync_bytes_one_encode_later(self):
+        """Hazard (a): nothing re-drew, so the pipelined array is the synchronous read."""
+        renderer = self._renderer()
+        renderer.render()
+        frame = int(renderer._frames)
+        sync = numpy.asarray(renderer.read_pixels(refresh=False, converge=False))
+        self.assertEqual(sync.shape[:2], (self.HEIGHT, self.WIDTH))
+        before = self._gates(renderer)
+        first = renderer.read_pixels_pipelined(converge=False)   # issues the copy
+        self.assertIsNone(first, "the first door call handed out pixels it never copied")
+        pair = self._harvest_with_door(renderer, frame)
+        self.assertIsNotNone(pair, "the copy of frame %d never harvested through the door"
+                             % frame)
+        array, delivered = pair
+        self.assertEqual(int(delivered), frame)
+        self.assertEqual(array.shape, sync.shape)
+        self.assertTrue(numpy.array_equal(array, sync),
+                        "the pipelined harvest is not the byte-identical picture the "
+                        "synchronous read returns for a target nothing re-drew")
+        after = self._gates(renderer)
+        self.assertGreater(after["readback_harvests"], before["readback_harvests"],
+                           "a delivered copy did not move readback_harvests")
+        self.assertEqual(after["readback_drops"], before["readback_drops"],
+                         "a still target lost its copy: drops moved without any target change")
+
+    def test_the_drain_waits_on_the_pending_promise_not_a_second_map(self):
+        """Hazard (b): draining a still-pending copy delivers it instead of raising.
+
+        Called straight after the issue tick, the slot is ``pending``; the binding
+        refuses any fresh map on a buffer that is not unmapped, so this is the path the
+        idle-stop pays and the one the original door got wrong.
+        """
+        renderer = self._renderer()
+        renderer.render()
+        frame = int(renderer._frames)
+        before = self._gates(renderer)
+        self.assertIsNone(renderer.read_pixels_pipelined(converge=False))
+        pair = renderer.drain_readback()
+        self.assertIsNotNone(pair, "the drain lost the copy the live tick left in flight")
+        array, delivered = pair
+        self.assertEqual(int(delivered), frame,
+                         "the drain delivered frame %r, not the frame %d the tick issued"
+                         % (delivered, frame))
+        self.assertEqual(array.shape, (self.HEIGHT, self.WIDTH, 4))
+        after = self._gates(renderer)
+        self.assertGreater(after["readback_harvests"], before["readback_harvests"])
+        self.assertEqual(after["readback_drops"], before["readback_drops"],
+                         "a drain that could not wait took the settled frame as a drop")
+        self.assertIsNone(renderer.drain_readback(), "the drain delivered the same copy twice")
+
+    def test_a_resize_mid_flight_drops_the_dead_target_and_delivers_the_new_one(self):
+        """Hazard (c): the generation check must never hand back an array of a dead target."""
+        renderer = self._renderer()
+        renderer.render()
+        before = self._gates(renderer)
+        self.assertIsNone(renderer.read_pixels_pipelined(converge=False))   # copy of gen N
+        renderer.resize(self.WIDTH + 64, self.HEIGHT + 32)                  # bumps the generation
+        mid = renderer.read_pixels_pipelined(converge=False)                # retires it, issues new
+        self.assertIsNone(mid, "a copy of the retired target reached the caller")
+        renderer.render()
+        pair = renderer.drain_readback()
+        after = self._gates(renderer)
+        self.assertGreater(after["readback_drops"], before["readback_drops"],
+                           "the stale-generation copy was retired without being counted")
+        if pair is not None:
+            array, _frame = pair
+            self.assertEqual(array.shape, (self.HEIGHT + 32, self.WIDTH + 64, 4),
+                             "the drain delivered an array of the dead extent")
+
+    def test_an_arp_toggle_mid_flight_keeps_the_issued_copy(self):
+        """The toggle re-arms passes but does not rebuild the color target: no stale drop."""
+        renderer = self._renderer()
+        renderer.render()
+        frame = int(renderer._frames)
+        before = self._gates(renderer)
+        self.assertIsNone(renderer.read_pixels_pipelined(converge=False))
+        renderer.set_arp_enabled(False)
+        renderer.render()
+        pair = renderer.drain_readback()
+        after = self._gates(renderer)
+        self.assertEqual(after["readback_drops"], before["readback_drops"],
+                         "an ARP toggle retired a copy whose target is still alive")
+        self.assertIsNotNone(pair, "the copy issued before the toggle never arrived")
+        self.assertEqual(int(pair[1]), frame)
+        self.assertEqual(pair[0].shape, (self.HEIGHT, self.WIDTH, 4))
 
 
 if __name__ == "__main__":

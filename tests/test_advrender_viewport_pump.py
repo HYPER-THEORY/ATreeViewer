@@ -111,6 +111,7 @@ class _Source(object):
         self.bare_calls = 0
         self.frames = 0
         self.reads = 0
+        self.sync_reads = 0
 
     # -- frame door -------------------------------------------------------
     def render(self, *args, **kwargs) -> dict:
@@ -131,6 +132,7 @@ class _Source(object):
         return int(self.wanted)
 
     def read_pixels(self, refresh: bool = False, converge: bool = True) -> "object":
+        self.sync_reads += 1
         if self.keyword:
             self.converge_calls.append(bool(converge))
         return self.pixels
@@ -490,6 +492,130 @@ class TestShortReadDisclosure(_TabCase):
         self.assertEqual(0, state["declined"], state)
         self.assertEqual("", state["read_note"], state)
         self.assertFalse(any("short:" in line for line in tab.frame_notes()), tab.frame_notes())
+
+
+class _PipeSource(_Source):
+    """A frame source carrying the pipelined presentation door, in the ``ViewerRenderer`` shape.
+
+    Each ``read_pixels_pipelined`` call harvests the copy the previous call issued and issues a
+    new one for the frame it now holds -- the same one-encode lag the real door has.
+    ``repeat_harvest`` models the real door's other answer: when nothing new completed, the call
+    hands back the *same* delivered pair again, and the tab must not push a frame twice because
+    of it.  Every array is painted with the frame number it belongs to, so "which bytes are on
+    the widget" is readable from the pixels.
+    """
+
+    def __init__(self, wanted: int = 0, rows: int = 4, repeat_harvest: bool = False) -> None:
+        import numpy
+        _Source.__init__(self, wanted=wanted, keyword=True, rows=rows)
+        self.rows = int(rows)
+        self.numpy = numpy
+        self.pending: "tuple" = None
+        self.delivered: "tuple" = None
+        self.repeat_harvest = bool(repeat_harvest)
+        self.pipeline_calls = []
+        self.drain_calls = 0
+
+    def render(self, *args, **kwargs) -> dict:
+        out = _Source.render(self, *args, **kwargs)
+        self.pixels = self.numpy.full((self.rows, self.rows, 4),
+                                      self.frames % 251, self.numpy.uint8)
+        return out
+
+    def read_pixels_pipelined(self, converge: bool = True):
+        self.pipeline_calls.append(bool(converge))
+        current = (self.pixels, self.frames)
+        if self.repeat_harvest:
+            # Completes the very first copy and then stands still: every later call finds the
+            # outstanding copy unmapped and hands back the same delivered pair, which is the
+            # real door's shape on a tick that harvested nothing.
+            if self.delivered is None and self.pending is not None:
+                self.delivered = self.pending
+            self.pending = current
+            return self.delivered
+        if self.pending is None:
+            self.pending = current
+            return None
+        self.delivered, self.pending = self.pending, current
+        return self.delivered
+
+    def drain_readback(self):
+        self.drain_calls += 1
+        if self.pending is not None:
+            self.delivered = self.pending
+            self.pending = None
+        return self.delivered
+
+
+class TestPipelinedPresentation(_TabCase):
+    """The blit rides the pipelined door when the source has one, and drains it when it stops."""
+
+    def test_the_door_replaces_the_sync_read_on_every_blit(self):
+        source = _PipeSource(wanted=2)
+        tab = self._tab(source)
+        self.assertEqual(source.sync_reads, 0,
+                         "a source with the pipelined door was still read synchronously")
+        self.assertGreaterEqual(len(source.pipeline_calls), 1)
+        self.assertTrue(all(call is False for call in source.pipeline_calls),
+                        "the presentation read must decline the inline catch-up: %r"
+                        % (source.pipeline_calls,))
+
+    def test_presentation_lags_the_draw_by_one_frame_not_zero(self):
+        source = _PipeSource(wanted=0)
+        tab = self._tab(source)          # tick 1: draws frame 1, door holds (nothing harvested)
+        canvas = tab._canvas
+        self.assertEqual(len(canvas.context.pushes), 0,
+                         "the first tick pushed a bitmap the door had not harvested yet")
+        self.assertEqual(tab.presented_frames(), 0, tab.snapshot())
+        # mark_dirty per tick: once the presentation debt settles an undirty tab draws
+        # nothing, and these cases are about the door, not about the idle stop.
+        tab.mark_dirty()
+        tab.step(1)                      # tick 2: draws 2, delivers 1
+        self.assertEqual(len(canvas.context.pushes), 1, canvas.context.pushes)
+        self.assertEqual(int(canvas.context.pushes[-1][0][0][0]), 1,
+                         "the widget is showing a frame that is not the harvest of tick 1")
+        self.assertEqual(tab.presented_frames(), 1, tab.snapshot())
+        tab.mark_dirty()
+        tab.step(1)                      # tick 3: draws 3, delivers 2
+        self.assertEqual(int(canvas.context.pushes[-1][0][0][0]), 2, canvas.context.pushes)
+
+    def test_a_repeated_pair_is_never_pushed_twice(self):
+        source = _PipeSource(wanted=0, repeat_harvest=True)
+        tab = self._tab(source)
+        tab.mark_dirty()
+        tab.step(1)
+        pushes = len(tab._canvas.context.pushes)
+        self.assertGreaterEqual(pushes, 1)
+        for _ in range(4):
+            tab.mark_dirty()
+            tab.step(1)
+        self.assertEqual(len(tab._canvas.context.pushes), pushes,
+                         "the door handed back its old delivered pair and the tab pushed it again")
+
+    def test_stopping_the_pump_drains_the_stranded_copy(self):
+        source = _PipeSource(wanted=0)
+        tab = self._tab(source)
+        tab.mark_dirty()
+        tab.step(1)                      # tick 2 delivers frame 1, issues frame 2
+        self.assertIsNotNone(source.pending, "the newest frame should still be in flight")
+        self.assertEqual(tab.presented_frames(), 1, tab.snapshot())
+        tab._pump.stop_pump()            # the tick with no successor
+        self.assertEqual(source.drain_calls, 1, "the stop never paid the drain")
+        self.assertEqual(tab.presented_frames(), 2,
+                         "the drained frame did not reach the widget: %r" % (tab.snapshot(),))
+        last = tab._canvas.context.pushes[-1]
+        self.assertEqual(int(last[0][0][0]), 2,
+                         "the drained frame is not the copy the last tick issued")
+
+    def test_a_source_without_both_doors_keeps_the_sync_route(self):
+        source = _Source(wanted=0)       # has read_pixels(converge=...), no pipelined door
+        tab = self._tab(source)
+        tab.step(1)
+        self.assertGreaterEqual(source.sync_reads, 1,
+                                "a doorless source lost its synchronous presentation read")
+        self.assertGreaterEqual(tab.presented_frames(), 1, tab.snapshot())
+        self.assertEqual(tab._canvas.context.pushes, [source.pixels] * len(
+            tab._canvas.context.pushes), "the sync route pushed something the source did not hand")
 
 
 class _RowRecords(object):
