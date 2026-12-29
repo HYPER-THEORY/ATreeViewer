@@ -19,9 +19,13 @@
 // So this form submits less. ``arp_vis_cull.wgsl`` keeps only the boxes whose projected screen
 // bounds contain at least one sample centre of the single sample target, which is the set of
 // boxes that can store an id or write a depth at all, and the boxes it keeps arrive here as one
-// list, drawn by one ``draw_indirect`` whose instance count is that list's length. 196,479 of
-// the reference frame's 2,336,559 boxes survive (``cache/mine4/subtexel.py``, the same
-// arithmetic in numpy against the live draw set), which is 91.6% of the slots not submitted.
+// list, drawn by one ``draw_indirect`` whose instance count is that list's length. On the
+// reference frame -- tier D leaves, acceptance fit 0.80, 1280x720 -- that count is 793,806 of
+// the row table's 2,336,559 boxes (33.97% surviving, 66.03% of the boxes and of the index slots
+// not submitted), and it is the GPU's own number, not a numpy re-implementation of the test:
+// the argument block carries COPY_SRC, so ``tools/cell_survivors.py`` reads lane 1 back after a
+// settled frame. The first cut of this header quoted 196,479 and 91.6% -- the pre build numpy
+// pricing instrument's answer, which the real cull never reproduced.
 //
 // This is a cull, not a reduction. No node is dropped, no LOD is switched, no proxy is
 // substituted, no resolution moves, and nothing gets coarser: it is the rule

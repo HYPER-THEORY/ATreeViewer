@@ -1127,8 +1127,8 @@ SM 时钟 2520 MHz）重取体素 LOD0 1280x720，得中位 3.983 ms、同轮最
 `params.ARP_GROUPS` 那 10 个分组的次序；逐键的一句话在 `arp <key>` 回答的 `param.description`
 里，这里只钉类型、默认与合法取值。越界是拒绝而不是夹紧，`count` 与 `mode` 只接受候选之一，
 `color` 要三个 0..1 的分量，`direction` 要三个非全零的有限数（归一化发生在打包那一步），
-布尔认 `true/1/on/yes` 与 `false/0/off/no`。十个布尔里 7 个默认为真，其中 5 个是 `*.enable`
-（`shadow`、`contact`、`gtao`、`dfao`、`taa`），默认关着的三个是 `enable`、`ground.enable` 与 `vis.cells`。
+布尔认 `true/1/on/yes` 与 `false/0/off/no`。十个布尔里 8 个默认为真，其中 5 个是 `*.enable`
+（`shadow`、`contact`、`gtao`、`dfao`、`taa`），`vis.cells` 也默认开（盒子剔除，见上），默认关着的是 `enable` 与 `ground.enable`。
 `arp reset <键>` 回到这一列的默认，空着的 `arp reset`、`all`、`*` 回到整张表；把 `enable` 那列复位会把会话开关一起放掉。
 
 | 键 | 类型 | 默认 | 取值 |
@@ -1182,7 +1182,7 @@ SM 时钟 2520 MHz）重取体素 LOD0 1280x720，得中位 3.983 ms、同轮最
 | `tone.operator` | mode | aces | aces / filmic / reinhard |
 | `tone.white` | float | 1.0 | 0.5..8.0，步长 0.05 |
 | `tone.contrast` | float | 1.0 | 0.0..2.0，步长 0.01 |
-| `vis.cells` | bool | false | true \| false |
+| `vis.cells` | bool | true | true \| false |
 
 ## 自测
 

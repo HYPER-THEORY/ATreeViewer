@@ -495,27 +495,32 @@ ARP_PARAMS = (
     _f("tone.contrast", GROUP_POST, "Contrast", 1.0, 0.0, 2.0, 0.01,
        "Slope applied around 0.5 after the operator. One is the identity and zero "
        "flattens the frame to mid grey."),
-    _b("vis.cells", GROUP_VIS, "Cull Sub Texel Boxes", False,
+    _b("vis.cells", GROUP_VIS, "Cull Sub Texel Boxes", True,
        "Do not draw a voxel box whose eight projected corners bound no sample centre of the "
        "visibility target. Mesh rows are not boxes, are never offered to it, and are byte "
        "identical either way -- measured 0 differing bytes of 3,686,400 at both the acceptance "
-       "framing and a frame filling one, tier D leaves at 1280x720. On the voxel arm it submits "
-       "2,336,559 boxes over 292 rows and the frame goes from 3.4519 ms to 2.0654 ms, all of it "
-       "in the visibility lane: 2.2825 ms becomes 0.3676 ms of raster plus 0.5383 ms of cull "
-       "(tools/gpu_frame_time.py, --arp on, 9 samples, card peak 13%, both cells certified). "
-       "It is not the byte-free claim its first cut published, and the default is OFF "
-       "because of what measuring it found. Turned on it fails "
-       "test_every_material_range_of_a_body_reaches_the_picture on a frame that passes "
-       "with it off -- arp covers 6586 of a 7806 texel body against shipped's 7559 -- so "
-       "boxes that DO reach a sample are being dropped, and the conservative answer the "
-       "pass exists to give is not the one it gives. It is also not reproducible: the "
-       "same camera re-shot moves 7 to 23 texels where the switch off moves none, because "
-       "one atomicAdd per 64 box block lists the survivors in the order the scheduler "
-       "delivers the blocks, so two coplanar boxes at one window depth decide by arrival "
-       "rather than by table order. Off submits every box of every row the row level test "
-       "of raster._off_screen leaves standing; the voxel arm therefore costs 3.4519 ms and "
-       "misses the 2.5 ms bar the cull was written to meet, which makes the corner and "
-       "lattice arithmetic in arp_vis_cull.wgsl the open work of this lane.")
+       "framing and a frame filling one, tier D leaves at 1280x720. On the voxel arm it offers "
+       "2,336,559 boxes over 292 rows, the GPU cull keeps 793,806 of them (33.97%, read back "
+       "from the draw arguments' own instance count lane by tools/cell_survivors.py), and the "
+       "frame goes from 3.4519 ms to 2.0654 ms, all of it in the visibility lane: 2.2825 ms "
+       "becomes 0.3676 ms of raster plus 0.5383 ms of cull (tools/gpu_frame_time.py, --arp on, "
+       "9 samples, both cells certified; the certified sweep is the coordinator's). The two "
+       "defects that held the default at OFF are fixed and re measured on this build: the "
+       "first cut bound the packed list at byte 0 of the argument stream, so the cull's table "
+       "aliased the draw arguments and the real last survivor fell off the end -- that over "
+       "cull failed test_every_material_range_of_a_body_reaches_the_picture at 0.812 "
+       "intersection and now reads 0.95865 both ways (tools/matrange_ab.py, painted texels "
+       "identical at 7883 with the switch on and off); and the per block atomicAdd compaction "
+       "listed survivors in scheduler arrival order, so a re shot frame moved 7 to 23 texels "
+       "-- the compaction is three ordered dispatches with no atomic anywhere now, and three "
+       "identical shots differ in 0 bytes of 3,686,400 (tools/ab_cells.py --repeat 3, AA "
+       "inert). What remains measured is 19 differing texels of 921,600 against the switch "
+       "off at the acceptance framing and 9 at a frame filling one: a box whose interior face "
+       "was the nearest surface only within depth32float's tie window resolves to a different "
+       "triangle, the shade pass rebuilds a near tangent plane instead, and the id lane names "
+       "a face the indexed form also contains. Off submits every box of every row the row "
+       "level test of raster._off_screen leaves standing and costs 3.4519 ms on the voxel "
+       "arm, past the 2.5 ms bar the cull was written to meet.")
 )
 
 ARP_PARAM_NAMES = tuple(item.name for item in ARP_PARAMS)

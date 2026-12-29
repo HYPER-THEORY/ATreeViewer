@@ -1320,7 +1320,13 @@ class ArpVisibilityStage(_RasterStage):
         if not entries:
             return
         boxes = sum(int(entry[1]) for entry in entries)
-        usages = int(wgpu.BufferUsage.STORAGE) | int(wgpu.BufferUsage.INDIRECT)
+        # COPY_SRC is on this buffer so the survivor count is READABLE, not because the frame
+        # reads it: lane 1 is the number the draw submits, and a header or a report that quotes
+        # it without being able to copy it out is a quote nobody can check -- which is exactly
+        # how the first cut's 196,479 stayed unverified for two rounds. The frame loop itself
+        # still never maps it; the readback is a debug/probe move.
+        usages = (int(wgpu.BufferUsage.STORAGE) | int(wgpu.BufferUsage.INDIRECT)
+                  | int(wgpu.BufferUsage.COPY_SRC))
         args = self._block_buffer("_cell_args_buffer", "arp-visibility-cell-args",
                                   CELL_ARGS_BYTES, usages)
         boxes_buf = self._block_buffer("_cell_list_buffer", "arp-visibility-cell-list",
