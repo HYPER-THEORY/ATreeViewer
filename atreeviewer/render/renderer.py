@@ -964,6 +964,10 @@ class ViewerRenderer:
         self._arp_stage_notes: List[str] = []
         #: Notes about the ARP frame now in the target, the ``arp`` note lane.
         self._arp_frame_notes: List[str] = []
+        #: Reads that downloaded an ARP picture without drawing the frames its history
+        #: still wanted (``read_pixels(converge=False)``). A pump counts, so a caller that
+        #: skipped the catch-up can tell a short history from a settled one.
+        self._arp_readback_unconverged = 0
         #: Frames drawn by the ARP path, and the CPU milliseconds of the last one.
         self._arp_frames = 0
         self._arp_frame_ms = 0.0
@@ -980,6 +984,15 @@ class ViewerRenderer:
         self._arp_bounds_key: Optional[Tuple[Any, int]] = None
         self._arp_bounds_value: Tuple[Any, float] = (
             ((-1.0, -1.0, -1.0), (1.0, 1.0, 1.0)), 1.0)
+        #: Memos for the parts of ``_arp_context`` that a frame does not change: the normalised
+        #: state and its packed block against the state object, the packed Hi-Z block against
+        #: the extent, and the merged draw set against the objects ``_rebuild_draws`` replaces
+        #: when the scene moves. The state and the extent are keyed apart because a resize moves
+        #: one and not the other. Each holds its key objects alive, which is what makes an
+        #: identity test a rule instead of a race.
+        self._arp_state_memo: Optional[Tuple[Any, ...]] = None
+        self._arp_hiz_memo: Optional[Tuple[Any, ...]] = None
+        self._arp_draws_memo: Optional[Tuple[Any, ...]] = None
 
         #: Frames a TAA history wants before the picture is called settled. The owner
         #: is ``advrender/pipeline.py`` (SPEC 7.1); this is the fallback it is held to.
@@ -3269,6 +3282,31 @@ class ViewerRenderer:
                 break
         return drawn
 
+    def _arp_disclose_unconverged(self) -> int:
+        """Say, where a caller can read it, that this readback took a short history.
+
+        The counterpart of ``read_pixels(converge=False)``. Skipping the catch-up is the
+        right call for a paint that has a pump and will fill the history on the following
+        ticks, and the wrong call to leave unreported for anything that reads the number:
+        a one sample frame and a thirty-two sample frame are the same bytes only to a
+        caller that never looks at the accumulation. So the read counts up, and the ``arp``
+        note lane gains one line naming how many frames are still wanted. The line is
+        written once per frame rather than once per read because the lane is the frame's,
+        and with ARP off neither the counter nor the lane moves at all.
+        """
+        if not self._arp_enabled or self._disposed:
+            return 0
+        wanted = int(self.convergence_frames_needed())
+        if wanted <= 0:
+            return 0
+        self._arp_readback_unconverged = int(getattr(self, "_arp_readback_unconverged", 0)) + 1
+        line = "arp readback took an unconverged picture: %d frame(s) still wanted" % wanted
+        notes = getattr(self, "_arp_frame_notes", None)
+        if isinstance(notes, list) and not any(
+                str(n).startswith("arp readback took an unconverged") for n in notes):
+            notes.append(line)
+        return wanted
+
     def _ensure_arp(self) -> Any:
         """Build the ARP pipeline once, or say for good why it cannot be built.
 
@@ -3389,8 +3427,13 @@ class ViewerRenderer:
         self._arp_modules = {}
         self._arp_source_cache = None
         # The stage lane memo quotes the disposed objects' own reports, so it goes with them.
+        # The context memos quote the disposed cache's own draw set, and a memo that holds a
+        # retired buffer is a leak that outlives the thing it was cached from.
         self._arp_stage_view = None
         self._arp_stage_notes = []
+        self._arp_state_memo = None
+        self._arp_hiz_memo = None
+        self._arp_draws_memo = None
         for owner in (pipeline, cache):
             door = getattr(owner, "dispose", None)
             if not callable(door):
@@ -3503,7 +3546,36 @@ class ViewerRenderer:
         # The table is the only owner of a default. ``normalize`` fills the whole state, so a
         # renderer driven without a controller -- an offscreen probe, a test seam -- draws the
         # picture the panel claims as its defaults instead of a second set of literals.
-        state = modules["params"].normalize(self._arp_state or {})
+        #
+        # Three of the context's fields do not depend on the frame at all: the normalised
+        # state, the packed ``ArpParams`` block and the packed ``ArpHiZ`` block move only when
+        # a parameter moves or the extent changes, so they are memoed on the two inputs that
+        # decide them -- separately, because a resize must not re-pack 256 parameter bytes and
+        # a parameter edit must not re-pack the extent block. The state half is safe because
+        # ``set_arp_params`` replaces ``_arp_state`` with a NEW dict exactly when the values
+        # differ and never edits it in place, so identity is the whole invalidation rule, the
+        # same rule the ``stages`` lane uses against the report object; the memo holds that
+        # dict alive, so a recycled address cannot pass for it. ``pack_params`` re-normalises
+        # the dict it is handed, which is the second reason to keep one block per state rather
+        # than one per frame: the seam was packing the same bytes twice a frame, for 0.09 ms
+        # of a path a drag runs.
+        owner = self._arp_state
+        memo = getattr(self, "_arp_state_memo", None)
+        if memo is not None and memo[0] is owner:
+            state, params_block = memo[1]
+        else:
+            state = modules["params"].normalize(owner or {})
+            params_block = abi.pack_params(state)
+            self._arp_state_memo = (owner, (state, params_block))
+        extent = (int(width), int(height))
+        hmemo = getattr(self, "_arp_hiz_memo", None)
+        if hmemo is not None and hmemo[0] == extent:
+            hiz_block = hmemo[1]
+        else:
+            hiz_block = abi.pack_hiz(
+                extent[0], extent[1],
+                max(1, int(ids.mip_chain_size(extent[0], extent[1]))))
+            self._arp_hiz_memo = (extent, hiz_block)
         frame = int(self._frames)
         # The jitter shear and the AO rotation index are temporal sampling inputs. They are
         # the only thing that makes two renders of one unchanged configuration differ, and
@@ -3516,6 +3588,8 @@ class ViewerRenderer:
             width, height, sample_frame, jitter)
         draws = None
         builder = modules.get("sources_build")
+        content_revision = int(getattr(self, "_content_revision",
+                                       self._scene_revision))
         if builder is not None:
             # ``state`` travels with the call because ``ground.enable`` and the voxel
             # representation live in the parameter table, not in ``_draws``, and the cache is
@@ -3528,10 +3602,32 @@ class ViewerRenderer:
             # the parameter table only, so that push made every orbit frame re-plan a draw
             # set whose bytes were identical. A real scene edit still moves this counter --
             # through the non-camera lanes of the block and through every explicit bump.
-            draws = builder(self._device, self._draws, self._arp_source_cache,
-                            int(getattr(self, "_content_revision",
-                                        self._scene_revision)), state)
-        mip_count = max(1, int(ids.mip_chain_size(width, height)))
+            #
+            # The cache's own hit test is a per record walk (``sources.draw_signature`` reads
+            # every geometry, params row and index count in the list), which for the 146 leaf
+            # cherry tree costs 0.16 ms per frame to answer "nothing changed". The renderer
+            # knows that answer without the walk: ``_rebuild_draws`` is the only code that
+            # replaces ``_draws``, it bumps ``_draw_rebuilds`` when it does, and it recomputes
+            # ``_draw_signature_value`` in the same breath, so the list's identity plus that
+            # counter plus the content revision is the same statement the walk makes -- the
+            # statement ``_arp_scene_bounds`` has been keyed on all along. The objects named by
+            # the key are held by the memo, so none of them can die and be reborn at the same
+            # address behind a stale answer, and a draw set released outside a rebuild
+            # (``_release_draw_groups``) is a NEW list, which misses here and re-asks.
+            rebuilds = getattr(self, "_draw_rebuilds", 0)
+            dmemo = getattr(self, "_arp_draws_memo", None)
+            if (dmemo is not None and dmemo[0] is builder and dmemo[1] is self._device
+                    and dmemo[2] is self._arp_source_cache and dmemo[3] is state
+                    and dmemo[4] == content_revision
+                    and dmemo[5] is self._draws
+                    and dmemo[6] == rebuilds):
+                draws = dmemo[7]
+            else:
+                draws = builder(self._device, self._draws, self._arp_source_cache,
+                                content_revision, state)
+                self._arp_draws_memo = (builder, self._device, self._arp_source_cache,
+                                        state, content_revision, self._draws,
+                                        rebuilds, draws)
         # ``ArpShadow`` is a claim about a map: it says where the light's depth lives, and it
         # says it in the light basis the map was painted with. Two Python builders of that
         # transform were measured against each other (``cache/arp_probe/light_parity.py``) and
@@ -3567,9 +3663,9 @@ class ViewerRenderer:
                     shadow_block = None
         fields = {
             "camera": camera_block,
-            "params": abi.pack_params(state),
+            "params": params_block,
             "shadow": shadow_block,
-            "hiz": abi.pack_hiz(int(width), int(height), mip_count),
+            "hiz": hiz_block,
             "state": state,
             "draws": draws,
             "scene_revision": int(self._scene_revision),
@@ -3580,8 +3676,7 @@ class ViewerRenderer:
             # owns lanes 0..35 of the block, and this one does not. A stand-in that never
             # seeded it reports the scene counter, which is the pre-split shape and keeps
             # every cache dropping exactly as it did before (``context.cache_revision_of``).
-            "content_revision": int(getattr(self, "_content_revision",
-                                            self._scene_revision)),
+            "content_revision": content_revision,
             "frame_index": frame,
             "jitter": jitter,
             "scene_aabb": aabb,
@@ -3849,8 +3944,17 @@ class ViewerRenderer:
         than being it. ``render/gpu_time.py`` does put a device counter on an ARP frame -- the
         ARP path arms a ``CompletionSentinel`` on the encoder -- but that is one span for the
         whole submission, not one per lane, so this table cannot read it.
+
+        ``arp_frame_report`` is tried first and is not a second measurement: ``render`` built
+        this very table as the last act of the frame the caller is about to submit, so asking
+        ``arp_stats`` again rebuilds eleven pass rows and the stage census for the same
+        contents -- a measured 0.18 ms of thread time inside a path a drag runs every frame.
+        The door answers ``None`` before the first frame and after a dispose, and a ``None``
+        falls through to the names below exactly as an absent door does, so a pipeline that
+        reports only per stage, or a stand-in in a test, is served as it always was. The copy
+        this method makes is what keeps the caller holding a dict of its own either way.
         """
-        for name in ("arp_stats", "stage_stats", "stats"):
+        for name in ("arp_frame_report", "arp_stats", "stage_stats", "stats"):
             door = getattr(self._arp, name, None)
             if not callable(door):
                 continue
@@ -3914,6 +4018,10 @@ class ViewerRenderer:
             "reason": reason,
             "samples": ARP_TARGET_SAMPLES,
             "frames": int(self._arp_frames),
+            # Reads that took the picture as it stood instead of drawing the rest of the
+            # history first: the count behind the note lane, and the number a caller checks
+            # to learn that a 2.7 frame rate came from a paint, not from the renderer.
+            "readback_unconverged": int(getattr(self, "_arp_readback_unconverged", 0)),
             # The keys the caller moved away from the table's defaults, never all 49: the
             # full state is the ``arp`` verb's answer, and a stats block that carried it
             # per frame would bury the frame evidence in a table nobody changed.
@@ -4643,7 +4751,7 @@ class ViewerRenderer:
 
     # -- readback -----------------------------------------------------------
 
-    def read_pixels(self, refresh: bool = False) -> np.ndarray:
+    def read_pixels(self, refresh: bool = False, converge: bool = True) -> np.ndarray:
         """Copy the internal color target back as a contiguous ``(H, W, 4)`` uint8.
 
         ``bytes_per_row`` must be a multiple of 256, so the download buffer is
@@ -4671,6 +4779,23 @@ class ViewerRenderer:
         the mapped range, which is what makes it safe to reuse the one persistent
         staging buffer for the next frame instead of allocating ten megabytes per
         read.
+
+        ``converge`` is the ARP catch-up switch, and it exists because the sentence above
+        about a caller having no pump is only true of some callers. ``True`` -- the default,
+        so a caller that does not name it keeps the picture it always got -- draws the frames
+        the accumulation still wants before the copy. ``False`` is for a caller that has a
+        pump and is using it: ``ui/viewport_tab.py`` rides the same accumulation out across
+        its own ticks (``_pump_arp_convergence``), so a blit that also caught up inline paid
+        for the frames twice. Paying twice is not a small tax: measured on the 146 leaf cherry
+        tree at 1280x720 with the tab presenting through the bitmap route, one presented frame
+        costs 390 ms of wall clock and delivers 2.7 frames a second with the catch-up, and 21 ms
+        and 51 frames a second without it, while ``stats()["arp"]["frames"]`` advances 32 per
+        presented frame against 1. The HUD cannot see the difference because ``last_frame_ms``
+        brackets one encode, which is the shape of the complaint that a laggy window keeps
+        reporting 11 ms. A readback that declines the catch-up says so where a caller can
+        read it: the ``arp`` note lane gains the line and
+        ``stats()["arp"]["readback_unconverged"]`` counts them, so an unsettled picture is
+        never mistaken for a settled one.
         """
         if self._color_texture is None:
             raise RuntimeError("renderer has no color target, call render() first")
@@ -4686,7 +4811,10 @@ class ViewerRenderer:
         # An ARP picture is accumulated over frames, and a caller that downloads it has no
         # pump to wait on, so the frames it still wants are drawn here first. Returns
         # without touching a counter when ARP is off (SPEC 7.1).
-        self._arp_converge()
+        if converge:
+            self._arp_converge()
+        else:
+            self._arp_disclose_unconverged()
         key = (
             int(self._target_generation),
             int(width),
