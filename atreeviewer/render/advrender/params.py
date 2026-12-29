@@ -1174,7 +1174,15 @@ def coerce(name, value):
                 return False
         _refuse(item, value, "true or false")
     if item.kind == MODE:
-        token = str(value).strip().lower()
+        # Text only, and not ``str(value)``.  ``tone.operator`` acquired the choice
+        # ``none``, and ``str(None)`` spells exactly that word, so a ``None`` leaking out
+        # of a half-filled state used to be refused and would now silently select a mode
+        # -- the same trap with ``False`` against a choice named ``false``.  A missing
+        # value is a refusal because a mode has no sensible reading of one, whereas a
+        # COUNT and a FLOAT already refuse non-numerics on their own parse.
+        if not isinstance(value, str):
+            _refuse(item, value, "one of: %s" % ", ".join(item.choices))
+        token = value.strip().lower()
         if token not in item.choices:
             _refuse(item, value, "one of: %s" % ", ".join(item.choices))
         return token

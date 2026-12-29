@@ -177,7 +177,7 @@ class TestArpParameterModel(unittest.TestCase):
             ("ground.offset", 0.5, "0..0.05"),
             ("dfao.range", 2.0, "0..1"),
             ("tone.exposure", -1.0, "0..8"),
-            ("tone.operator", "none", "aces, filmic, reinhard"),
+            ("tone.operator", "hable", "aces, filmic, none, reinhard"),
             ("shadow.mode", "cascade", "pcf, pcss, vsm"),
             ("dfao.steps", 3, "2, 4, 6, 8, 12, 16"),
             ("gtao.samples", 7, "4, 8, 16, 32"),
@@ -209,7 +209,7 @@ class TestArpParameterModel(unittest.TestCase):
         pack as 0, which is a legal code for a different entry, so the two tables
         have to agree exactly and the default has to be a name the shader decodes.
         """
-        self.assertEqual(("aces", "filmic", "reinhard"),
+        self.assertEqual(("aces", "filmic", "none", "reinhard"),
                          tuple(arp_params.spec("tone.operator").choices))
         self.assertEqual(set(arp_params.spec("tone.operator").choices),
                          set(arp_params.TONE_OPERATOR_CODE))
@@ -1604,7 +1604,8 @@ class TestArpFrame(unittest.TestCase):
         """The tone map is the last pass and the only display encode.
 
         Three named curves and one absence (``TONE_OPERATOR_CODE``), and for each: the
-        frame is distinct from every curve, nothing saturates -- the readback is
+        frame is distinct from every other arm but the one agreement written out below,
+        nothing saturates -- the readback is
         ``rgba8unorm``, so "finite" is a property of the format and the meaningful
         half is that no channel reaches the top of it -- the alpha channel is opaque
         everywhere because the tonemap writes the whole window, the frame is neither
@@ -1649,8 +1650,17 @@ class TestArpFrame(unittest.TestCase):
                 self.assertGreater(self.changed_texels(arms[curves[i]], arms[curves[j]]), 0,
                                    "%s and %s returned the same frame"
                                    % (curves[i], curves[j]))
-            self.assertGreater(self.changed_texels(arms[curves[i]], arms["none"]), 0,
-                               "none and %s returned the same frame" % curves[i])
+        # The identity has to part from every arm that is a curve, and there are exactly
+        # two that must: ``aces`` and ``filmic`` both fold highlights, so they cannot answer
+        # what ``none`` answers.  ``reinhard`` is excluded, and not because the claim is
+        # weak -- its extended form ``x(1 + x/W^2)/(1 + x)`` cancels to ``x`` at the shipped
+        # ``tone.white`` of 1.0, so that pair IS the same picture and asking them to differ
+        # would fail on a shader that works.  The agreement is a documented property, so it
+        # is pinned as an equality right below and the white-2.0 pair after that is what
+        # proves it belongs to the white point rather than to a dead arm.
+        for curve in ("aces", "filmic"):
+            self.assertGreater(self.changed_texels(arms[curve], arms["none"]), 0,
+                               "none and %s returned the same frame" % curve)
         self.assertEqual(0, self.changed_texels(arms["none"], arms["reinhard"]),
                          "at the shipped tone.white of 1.0 the extended reinhard term "
                          "cancels to the identity, so none and reinhard are the same "
