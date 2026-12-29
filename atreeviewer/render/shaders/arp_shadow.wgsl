@@ -204,10 +204,10 @@ const ARP_SHADOW_TAPS: u32 = 16u;
 // The one place the two cannot agree is that last case: this pass binds no frame block, so a
 // silent row is answered here as "cut nothing" rather than as the frame threshold. That is the
 // conservative direction -- a shadow can end up a shade denser than the holes on screen, never
-// a shade lighter, which is the failure a too large bias also produces and the one
-// shadow.bias exists to move. The stage cannot see that row -- the frame context carries no
-// material table, so nothing on the Python side reads a threshold this pass binds blind -- and it
-// does not claim to. What advrender/shadow.py does report is the case it can see: a caster row
+// a shade lighter, which is the failure a bias too small to bridge one texel also produces and
+// the one shadow.bias exists to move. The stage cannot see that row -- the frame context carries
+// no material table, so nothing on the Python side reads a threshold this pass binds blind -- and
+// it does not claim to. What advrender/shadow.py does report is the case it can see: a caster row
 // that carries no material group at all, which arrives here as the stand-in row and is named in
 // notes().
 //

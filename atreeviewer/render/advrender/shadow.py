@@ -422,12 +422,80 @@ def pack_shadow(
 SHADOW_BIAS_TEXEL_FLOOR = 1.0
 
 #: The bias range a shadow is expected to live in, in map texels, quoted by ``stats()`` and by
-#: the note that fires when the packed bias leaves it. Below the low end the floor bound and the
-#: filter is acne-prone; above the high end the bias is a distance larger than the feature it
-#: shadows, which is what detaches a leaf's shadow from the leaf. Both ends are reported rather
-#: than enforced: the ceiling is the user's, not the stage's, and a scene the stage cannot
-#: measure a feature from (no caster boxes) can legitimately land outside.
+#: the note that fires when the packed bias leaves it. Below the low end the floor of
+#: :data:`SHADOW_BIAS_TEXEL_FLOOR` bounds, so the compare is one texel of map error and nothing
+#: the knob asked for; above the high end the compare is a slab of depth wider than the map's own
+#: quantisation error, which is what lets a receiver the light has not reached answer "lit" behind
+#: a caster -- and on a floor plane that reads as the shadow's near edge retreating, so the patch
+#: sits further down-sun than the leaf that casts it.
+#:
+#: The shipped default is inside it by construction, not by luck: :func:`resolve_volume` builds
+#: the two depth lanes from :data:`SHADOW_BIAS_TEXELS_PER_UNIT` times the map's own texel, so the
+#: row at its published default of 0.04 packs 1.28 texels of depth whatever the asset, the fit or
+#: the framing. That is what makes this a budget rather than a wish -- a default that left it was
+#: a bug in the law, and the law is this module's, not the caller's.
+#:
+#: The ceiling still belongs to the user, so the ends stay reported rather than clamped: pushing
+#: ``shadow.bias`` past 0.09375 leaves the band upward and the note says so, and a scene the stage
+#: cannot measure a feature from is no longer a way to leave it, because the depth lanes read no
+#: feature at all. What the band gates is the face-on compare -- the least any receiver in the
+#: frame is compared by, because the slope term only ever adds to it. The grazing end of the same
+#: law is ``shadow_bias_compare_texels``, the widest compare this stage can pack for any receiver.
 SHADOW_BIAS_TEXEL_BUDGET = (1.0, 3.0)
+
+#: Map texels of depth that one unit of ``shadow.bias`` buys, in each of the two depth lanes.
+#:
+#: This is the unit of the adaptive bias. A depth bias exists to beat one thing: the error a
+#: receiver makes when it compares itself against a caster through a map that stores a single
+#: depth per texel. That error is measured in texels of the map, so the distance that bridges it
+#: has to be too. Sizing it from anything in the scene gets this wrong twice over, and both ways
+#: were measured on this bake:
+#:
+#: * sized from the scene radius, the shipped 0.04 read 18.8 texels on tier D -- a compare wider
+#:   than a leaf card, so the leaf's shadow left the leaf;
+#: * sized from the caster's thinnest feature (the fix that followed, 0.04 of 0.13833 world
+#:   units), the same default read 3.65 texels at the acceptance framing, 2.008 with
+#:   ``ground.enable`` on because :func:`shadow_fit` had widened ``half`` and therefore
+#:   ``texel_world``, 68.3 at 640x360, and exactly 1.0 on tier A -- where the one texel floor
+#:   bound, so ``shadow.bias`` 0.0, 0.01 and 0.04 drew byte-identical frames. A knob whose value
+#:   moves with the fit is not a depth control, and a default that lands on a floor is a dead row.
+#:
+#: Stated in texels, the number is the same at every framing and on every asset, and it is the
+#: number the filter compares: halving ``shadow.resolution`` halves the world distance the bias
+#: pushes a receiver by, which is correct, because a texel of a coarser map is exactly that much
+#: wider and its own quantisation error grew by the same factor. That is the same law this lane
+#: already applied to ``shadow.radius`` (see :data:`SHADOW_RADIUS_REF`), and the reason the two
+#: rows now agree about what a texel is.
+#:
+#: 32.0 is chosen from the published row, not fitted to one picture. ``params.py`` publishes
+#: ``shadow.bias`` over 0.0..0.5 at step 0.005 with a default of 0.04, so:
+#:
+#: * the default buys 1.28 texels -- inside :data:`SHADOW_BIAS_TEXEL_BUDGET`, 28 per cent clear of
+#:   :data:`SHADOW_BIAS_TEXEL_FLOOR` so the floor does not bind at the default and the row is live
+#:   in both directions from it, and the compare the acceptance ground receives at its own slope
+#:   of 0.897 is 1.28 * 1.897 = 2.43 texels, still inside the band;
+#: * the band itself spans knob 0.03125..0.09375, which is twelve of the published 0.005 steps
+#:   (0.035 through 0.090), so a user can walk the whole useful range without falling off either
+#:   end of it;
+#: * the ceiling of the published domain buys 16 texels, five times the budget, which is the
+#:   regime the detach note exists to name -- the shadow does lift off the caster there, and the
+#:   row stays monotone all the way to it.
+#:
+#: Both depth lanes take the same gain because one knob feeds both, which
+#: ``tests/test_advrender_acceptance.py`` measures as a monotone frame mean and
+#: ``docs/CONTRACT.md`` 10.101 records as a decision: one knob, one distance, no separate dials for
+#: "stop self-shadowing" and "lift the projection". The normal offset is NOT scaled by this number:
+#: it is a world push along a surface normal, its unit is the caster's own thickness, and a map
+#: change must not move where a shadow falls. See :meth:`ShadowVolume.bias_normal_texels`.
+SHADOW_BIAS_TEXELS_PER_UNIT = 32.0
+
+#: The receiver slope the depth compare stops growing at, mirroring ``ARP_SHADOW_SLOPE_CAP`` in
+#: ``arp_lib_shadow.wgsl``. :func:`depth_slope` is the uncapped tangent, so a surface exactly
+#: edge-on to the light would ask for an infinite bias and get this multiple of the slope lane
+#: instead. It is the same number :data:`RADIUS_SLOPE_MAX` carries for the kernel, for the same
+#: reason, and it is the far end of ``shadow_bias_compare_texels`` -- the widest compare this
+#: stage can pack for any receiver in a frame.
+SHADOW_SLOPE_CAP = 4.0
 
 #: The smallest moment blur radius that can move a tap, in map texels.
 #: ``arp_shadow_blur_axis`` offsets each tap by ``t * radius`` texels and floors the result onto
@@ -517,6 +585,18 @@ def slope_spread(gradient: float) -> float:
 SHADOW_VSM_VARIANCE_CAP = 0.25
 
 
+def texel_world_size(extent: float, scene_radius: float, resolution: int) -> float:
+    """One map texel, in world units, for the volume these three numbers describe.
+
+    This is :attr:`ShadowVolume.texel_world` as a function, so a caller that has to size a bias
+    before it can build a volume -- :func:`resolve_volume`, which turns ``shadow.bias`` into texels
+    of depth -- uses the same arithmetic the volume will. Two copies of ``(2 * half) / resolution``
+    is how a knob and a map start disagreeing about what a texel is.
+    """
+    half = max(float(extent) * max(float(scene_radius), 1.0e-6), 1.0e-6)
+    return (2.0 * half) / max(int(resolution), 1)
+
+
 class ShadowVolume:
     """The resolved light volume for one frame: everything ArpShadow carries.
 
@@ -526,32 +606,33 @@ class ShadowVolume:
     without reimplementing the projection a third time.
 
     ``bias = (constant, slope scale, normal offset, texel world size)``. The bias lanes are
-    given their unit here, once: the first three leave this class as **world units measured
-    against the feature size the stage named** -- the smallest thing in frame that casts, which
-    is what a bias must not outgrow, and the scene radius when no caster carries a box -- and a
+    given their unit here, once: the first two leave this class as **world units that are a
+    number of map texels of depth** -- :data:`SHADOW_BIAS_TEXELS_PER_UNIT` times the knob times
+    :attr:`texel_world`, so the distance and the texel it is counted in arrive together and a
     reader that wants the compare amount is the product ``arp_shadow_bias_window`` makes in
     ``arp_lib_shadow.wgsl`` --
     ``(constant + slope_scale * gradient) * window_per_world`` -- and the prepass library
     reaches the window amount from the same world pair, which is what keeps the shading pass
     and the probes answering for one surface. A caller that wants the compare amount for a
     face-on surface takes :attr:`window_scale` rather than scaling these lanes a second
-    time. The fourth lane is a map property rather than a bias amount: world units per
-    shadow texel, which the PCSS penumbra converts with and no
-    bias term multiplies, so ``shadow.bias`` and ``shadow.normal_bias`` mean the same
-    distance at 512 and at 4096.
+    time, and one that wants it at the graze it can reach takes :attr:`bias_compare_texels`.
+    Lane 2 is a world distance of a different kind: the normal offset is measured against the
+    feature the stage named -- the smallest thing in frame that casts, which is what an offset
+    must not outgrow -- and it is deliberately *not* a multiple of the texel, because a map
+    change must not move where a shadow falls. See
+    :attr:`bias_normal_texels`. The fourth lane is a map property rather than a bias amount:
+    world units per shadow texel, which the PCSS penumbra converts with.
 
     :attr:`bias_effective` is :attr:`bias` with :data:`SHADOW_BIAS_TEXEL_FLOOR` applied, and it
     is the tuple :attr:`block` carries, so it is what both filter libraries compare with. That is
-    the one place a texel enters a bias lane, and only as a floor on the two depth lanes: the
+    the one place a texel enters a bias lane as a *bound* rather than as a unit: the
     compare is made per map texel, so a bias smaller than one texel cannot bridge the
     quantisation error it exists to cover, and the knob would read as a switch that does nothing.
-    :attr:`bias` itself keeps the distances the parameters asked for, because the resolution is
-    not allowed to resize a knob: halving ``shadow.resolution`` doubles
-    :attr:`texel_world` and must leave the world distance the surface is pushed by alone, which is
-    the law ``tests/test_advrender_shadow.py`` pins on both tuples. What the floor can do is raise
-    the packed value, so :attr:`bias_floored` records that the two answers differ -- which is what
-    lets the stage name the condition instead of quietly packing a number the user did not ask
-    for. The floor is a lower bound rather than a band, so the parameter stays monotone all the way
+    Under :func:`resolve_volume` the shipped default sits clear of that floor by construction, so
+    binding is the narrow end of the published domain rather than the default. :attr:`bias`
+    itself keeps the distance the parameter asked for in the unit the parameter is stated in,
+    which is what :attr:`bias_floored` compares: at the floor the two answers differ and the stage
+    says so. The floor is a lower bound rather than a band, so the parameter stays monotone all the way
     to ``params.py``'s own ceiling, which is what ``tests/test_advrender_acceptance.py`` measures.
     The normal offset keeps no floor: 0.0 is the documented meaning of "do not move the receiver".
     """
@@ -601,9 +682,11 @@ class ShadowVolume:
         self.matrix = light_view_proj(
             self.light_dir, self.center, self.half, self.near, self.far
         )
-        # One map texel, in world units. The PCSS penumbra converts with this and no bias
-        # lane does, which is the reason one bias number stays one distance at 512 and 4096.
-        self.texel_world = (2.0 * self.half) / float(self.resolution)
+        # One map texel, in world units, through the same function :func:`resolve_volume` sized
+        # the depth lanes with. The PCSS penumbra converts with this directly, and a depth lane is
+        # a whole number of these, which is why a texel of bias stays a texel of bias at 512 and
+        # at 4096 while the world distance it stands for changes with the map.
+        self.texel_world = texel_world_size(self.extent, self.scene_radius, self.resolution)
         self.window_scale = window_per_world(self.matrix)
         terms = [float(v) for v in list(bias)[:4]]
         while len(terms) < 4:
@@ -634,14 +717,32 @@ class ShadowVolume:
 
         The quantity the floor and the budget are both stated in, which is why it reads
         :attr:`bias_effective` rather than :attr:`bias`: the number a knob asked for is not the
-        number the map compares. It is still a *report*, not a law -- the lanes stay world units,
-        this divides by the map's own texel size after the fact, and no bias term is allowed to be
-        built from it.
+        number the map compares once the floor has had its say. Under :func:`resolve_volume` the
+        two agree, because the lane was built from this unit in the first place, and the division
+        here is the check rather than the law. A caller that builds a volume by hand -- a
+        validation entry, a test, a probe -- still packs a world distance, so this is the only way
+        to read back how many texels of depth that distance buys.
         """
         return (
             self.bias_effective[0] / self.texel_world,
             self.bias_effective[1] / self.texel_world,
         )
+
+    @property
+    def bias_compare_texels(self) -> Tuple[float, float]:
+        """The compare depth in map texels, at the two ends a receiver's slope can put it.
+
+        ``(face-on, grazing)``. ``arp_shadow_bias_window`` scales lane 1 by the receiver's own
+        gradient and caps that gradient at :data:`SHADOW_SLOPE_CAP`, so the same packed pair buys
+        :attr:`bias_texels` on a surface square to the light and
+        ``constant + slope * SHADOW_SLOPE_CAP`` at exact grazing -- this much wider,
+        with no further term. :data:`SHADOW_BIAS_TEXEL_BUDGET` gates the first of the two, which is
+        the least any receiver in the frame is compared by; this is the property the budget note
+        points at, and it is reported so a bias that reads in band face-on cannot hide how much it
+        grows where the light rakes.
+        """
+        constant, slope = self.bias_texels
+        return (float(constant), float(constant) + float(slope) * SHADOW_SLOPE_CAP)
 
     @property
     def bias_normal_texels(self) -> float:
@@ -702,19 +803,24 @@ def _positive_or_none(value: Any) -> Optional[float]:
 def caster_feature_size(draws: Any) -> Optional[float]:
     """The smallest thing this frame's caster list paints, in world units, or ``None``.
 
-    This is the size a depth bias has to be measured against. A bias exists to cover the error
-    one surface makes on another through the same map texel, and the error it has to beat is a
-    fraction of the *caster*, not of the scene: a 0.14 unit leaf card and a 1.3 unit canopy ball
-    need the same relative bias and wildly different absolute ones. Sized from the scene radius
-    the whole canopy is 9x the leaf, which is how the shipped default ended up 18.8 map texels
-    wide -- a distance bigger than the leaf itself, so the leaf's shadow leaves the leaf and
-    lands on the branch behind it.
+    This is the size ``shadow.normal_bias`` is a fraction of. An offset exists to move a receiver
+    off the surface it is fighting with, and how far is safe is a fraction of the *caster*, not of
+    the scene: a 0.14 unit leaf card and a 1.3 unit canopy ball need the same relative offset and
+    wildly different absolute ones. Sized from the scene radius the whole canopy is 9x the leaf,
+    which is how a scene-radius-sized depth bias ended up 18.8 map texels wide -- a distance
+    bigger than the leaf itself, so the leaf's shadow leaves the leaf and lands on the branch
+    behind it.
 
     The minimum over the caster boxes is the honest statistic because it is the smallest thing
     that must stay attached to its own shadow: one 20 mm scale card in a 40 m tree decides how
-    far a bias may reach before the picture starts to float. Rows with no geometry (the analytic
+    far an offset may reach before the picture starts to float. Rows with no geometry (the analytic
     ground plane, which receives and never casts) and rows whose box is absent are skipped, so a
     set of nothing but ground answers ``None`` and the caller falls back to the scene radius.
+
+    The two depth lanes read no number from here. :func:`resolve_volume` sizes them from the map,
+    and :data:`SHADOW_BIAS_TEXELS_PER_UNIT` keeps the history of why: this measurement, which is
+    what the fit and the framing decide, was the reason one knob value meant 3.65 texels on one
+    framing, 2.008 on another and 68.3 at a third size.
     """
     records = getattr(draws, "records", None) or ()
     smallest: Optional[float] = None
@@ -756,11 +862,13 @@ def resolve_volume(
     do with an asset. Anything missing comes from ``params.py``, so the defaults here are
     the shipped defaults rather than a second opinion on them.
 
-    ``bias_feature`` is :func:`caster_feature_size` for the list this frame paints. When it is
-    a number the two bias knobs are fractions of it, which is the size the shadow has to stay
-    attached to; when it is ``None`` they are fractions of ``bias_radius`` (the asset's own
-    radius) as they have always been, which is all a caller without a measured caster list can
-    ask for. Either way the lanes leave here in world units.
+    ``bias_feature`` is :func:`caster_feature_size` for the list this frame paints, and it is the
+    unit of ``shadow.normal_bias`` only: a receiver slid along its own normal is pushed a distance
+    measured against the thing that casts, and a map change must not move where that shadow falls.
+    When it is ``None`` the normal offset is a fraction of ``bias_radius`` (the asset's own radius)
+    as it has always been, which is all a caller without a measured caster list can ask for. The two
+    depth lanes read neither number -- see :data:`SHADOW_BIAS_TEXELS_PER_UNIT` -- so a bias is the
+    compare the filter makes, in map texels, whatever the asset and whatever the framing.
     """
     values = dict(state or {})
     direction = light_dir
@@ -773,11 +881,10 @@ def resolve_volume(
     radius = float(scene_radius) if scene_radius is not None else 1.0
     # Two sizes, because :func:`shadow_fit` widens the first one and must not widen the
     # second. ``radius`` is how far the window reaches, which includes the floor a caster's
-    # shadow lands on; ``unit`` is what a bias knob is a fraction *of*, and it is the measured
-    # feature the frame cast with when there is one and the asset itself when there is not. A
-    # long shadow therefore does not buy a long bias, and neither does a wide canopy: a bias
-    # that reaches past the smallest caster detaches that caster's shadow from it, which is the
-    # failure the feature size exists to prevent.
+    # shadow lands on; ``unit`` is what the normal offset is a fraction *of*, and it is the
+    # measured feature the frame cast with when there is one and the asset itself when there is
+    # not. A long shadow therefore does not buy a long offset. The two depth lanes are sized by
+    # the map instead of by either number, which is what the next comment is about.
     unit = float(bias_radius) if bias_radius is not None else radius
     feature = _positive_or_none(bias_feature)
     if feature is not None:
@@ -786,13 +893,16 @@ def resolve_volume(
     # One depth bias control feeds both lanes: the constant term, which keeps a face-on
     # surface from shadowing itself, and the slope coefficient, which is the term that has
     # to grow where the light rakes across. A user gets one knob and the acne metric moves
-    # monotonically with it. Like shadow.normal_bias and every other ARP distance it is
-    # entered as a fraction of the size ``unit`` names -- the caster's own thinnest feature
-    # where the stage measured one, a scene radius where it did not -- because a millimetre
-    # leaf and a forty metre tree need the same fraction of themselves, and it leaves here in
-    # world units, which is the unit arp_shadow_bias_window converts by window_per_world.
-    constant = float(_param_value(values, "shadow.bias", 0.04)) * max(unit, 1.0e-6)
-    # The normal offset is in the same unit, and it becomes world units for
+    # monotonically with it. What it is a fraction *of* is the map: the compare this stage
+    # buys is expressed in map texels of depth, at the volume's own texel size, so the row
+    # value says the number the filter applies and no scene measurement stands between the two.
+    # Sizing it from ``unit`` made the same default read 3.65 texels on one framing and 68.3 on
+    # another, which is the history :data:`SHADOW_BIAS_TEXELS_PER_UNIT` carries.
+    texel = texel_world_size(extent, radius, int(res))
+    constant = (
+        float(_param_value(values, "shadow.bias", 0.04)) * SHADOW_BIAS_TEXELS_PER_UNIT * texel
+    )
+    # The normal offset is in the scene unit ``unit`` names, and it becomes world units for
     # arp_shadow_shift_along_normal().
     normal_bias = float(_param_value(values, "shadow.normal_bias", 0.02)) * max(unit, 1.0e-6)
     # The fade window is not a parameter: there is nothing for a user to set it to, and the
@@ -1242,9 +1352,11 @@ class ShadowStage:
         self._released = 0
         self._truncations = 0
         self._texture_creations = 0
-        # The bias report: how big the packed depth bias actually is on this map, and what the
-        # knob was a fraction of. ``shadow_bias_unit`` is None until a frame resolves one.
+        # The bias report: how big the packed depth compare actually is on this map, in texels at
+        # both ends of the slope law, and what the normal offset was a fraction of.
+        # ``shadow_bias_unit`` is None until a frame resolves one.
         self._bias_texels: Tuple[float, float] = (0.0, 0.0)
+        self._bias_compare_texels: Tuple[float, float] = (0.0, 0.0)
         self._bias_normal_texels: float = 0.0
         self._bias_unit: Optional[float] = None
         self._bias_sized_by: Optional[str] = None
@@ -1647,8 +1759,8 @@ class ShadowStage:
         take ``ArpShadowBlock``, so they measured a number the panel had not asked for and every
         bias sweep run through them came back flat. Measured on the reference bake at 2048,
         ``shadow.bias`` 0.0, 0.02, 0.04, 0.12 and 0.30 -- 1.0 to 15.1 map texels of packed
-        constant lane -- returned the identical acne field to six figures, which is the shape of
-        an instrument that is not reading its input.
+        constant lane at the sizing this file had then -- returned the identical acne field to six
+        figures, which is the shape of an instrument that is not reading its input.
 
         The write is skipped when the 128 bytes are unchanged, so a steady frame costs a
         comparison and no submission. Returns whether anything was written.
@@ -1736,15 +1848,18 @@ class ShadowStage:
 
         Three conditions are worth a sentence, and none of them is an error:
 
-        * no caster size, so the knob is a fraction of a scene radius and a canopy-sized bias
-          can be an order of magnitude wider than the leaf it is supposed to hug;
+        * no caster size, so the normal offset is a fraction of a scene radius and a canopy-sized
+          offset can be an order of magnitude wider than the leaf it is supposed to hug;
         * the one texel floor bound a depth lane, so the knob cannot lower the compare any further
-          at this ``shadow.resolution`` and the map compares a number the panel did not ask for;
+          and the map compares a number the panel did not ask for. At the shipped default this does
+          not bind, and the note existing at all is the reason: a row whose stops below 0.03125 all
+          pack the same texel count has to say which end of the domain is live;
         * a packed depth lane left :data:`SHADOW_BIAS_TEXEL_BUDGET`, which is the arithmetic form
-          of "this bias is bigger than the thing casting the shadow".
+          of "this bias is wider than the map's own error it exists to bridge".
         """
         constant, slope = volume.bias_texels
         self._bias_texels = (float(constant), float(slope))
+        self._bias_compare_texels = tuple(volume.bias_compare_texels)
         self._bias_normal_texels = float(volume.bias_normal_texels)
         self._bias_unit = float(feature) if feature else float(volume.scene_radius)
         self._bias_sized_by = "caster feature" if feature else "scene radius"
@@ -1752,22 +1867,24 @@ class ShadowStage:
         low, high = SHADOW_BIAS_TEXEL_BUDGET
         if not feature:
             self._note_once(
-                "no caster carries a world box, so shadow.bias is a fraction of the scene radius "
-                "(%.4f) rather than of the caster's own feature" % volume.scene_radius
+                "no caster carries a world box, so shadow.normal_bias is a fraction of the scene "
+                "radius (%.4f) rather than of the caster's own feature" % volume.scene_radius
             )
         if volume.bias_floored:
             self._note_once(
                 "shadow.bias is under one map texel, so the floor of %.6f world units was packed "
-                "in its place: at shadow.resolution %d the knob cannot lower the depth compare any "
-                "further, and a larger map or a larger shadow.bias is what moves it"
+                "in its place: the knob cannot lower the depth compare any further, and only a "
+                "larger shadow.bias moves it, because at shadow.resolution %d a larger map makes "
+                "the texel the compare is counted in finer by the same factor"
                 % (SHADOW_BIAS_TEXEL_FLOOR * volume.texel_world, volume.resolution)
             )
         worst = max(constant, slope)
         if worst > high:
             self._note_once(
                 "shadow.bias is %.1f map texels, past the %g to %g texel budget: the depth "
-                "compare is a wider distance than the caster's own feature, so a shadow detaches "
-                "from what casts it" % (worst, low, high)
+                "compare is wider than the map's own quantisation error, so a receiver the light "
+                "has not reached yet answers lit and a shadow sits further down-sun than what "
+                "casts it" % (worst, low, high)
             )
 
     def _report_blur(self, resolution: int) -> None:
@@ -1970,12 +2087,16 @@ class ShadowStage:
             "shadow_scratch_slots": self._scratch_slots,
             "shadow_variants": len(self._modules),
             # The bias, as the size it actually is: the packed depth lanes and the normal offset,
-            # each in map texels, the world distance a knob is a fraction of, and which of the two
-            # answers that number. ``shadow_bias_floored`` is the one case where the packed value
-            # is not the value the parameter asked for, and ``shadow_bias_texel_budget`` is the
+            # each in map texels, the world distance the normal offset is a fraction of, and which
+            # of the two answers that number. ``shadow_bias_compare_texels`` is the face-on and the
+            # grazing end of the same packed pair, so a bias in band face-on cannot hide how far it
+            # grows where the light rakes. ``shadow_bias_floored`` is the one case where the packed
+            # value is not the value the parameter asked for, and ``shadow_bias_texel_budget`` is the
             # range this stage expects a bias to live in -- quoted, never enforced.
             "shadow_bias_texels": round(float(self._bias_texels[0]), 3),
             "shadow_bias_slope_texels": round(float(self._bias_texels[1]), 3),
+            "shadow_bias_compare_texels": [round(float(v), 3)
+                                           for v in self._bias_compare_texels],
             "shadow_bias_normal_texels": round(float(self._bias_normal_texels), 3),
             "shadow_bias_unit": (
                 None if self._bias_unit is None else round(float(self._bias_unit), 6)
@@ -1984,6 +2105,11 @@ class ShadowStage:
             "shadow_bias_floored": bool(self._bias_floored),
             "shadow_bias_texel_budget": [float(SHADOW_BIAS_TEXEL_BUDGET[0]),
                                          float(SHADOW_BIAS_TEXEL_BUDGET[1])],
+            # The two constants the bias law is made of, so a reader can go from a knob value to the
+            # compare without the source open: the gain per unit, and the slope the grazing end of
+            # ``shadow_bias_compare_texels`` used.
+            "shadow_bias_texels_per_unit": float(SHADOW_BIAS_TEXELS_PER_UNIT),
+            "shadow_bias_slope_cap": float(SHADOW_SLOPE_CAP),
             "shadow_ensure_ms": round(self._ensure_ms, 4),
             "shadow_encode_ms": round(self._encode_ms, 4),
             "shadow_paint_ms": round(self._paint_ms, 4),
@@ -2937,9 +3063,9 @@ class ShadowStage:
 
         Always paints; :meth:`encode` is what consults the reuse cache first. Returns True
         when a pass was opened. ``draws`` is dev2's ``ArpDrawSet`` or any object with the
-        same five attributes. ``bias_feature`` is the caster size the bias knobs are fractions
-        of -- :func:`caster_feature_size` of the same list, normally -- and ``None`` keeps the
-        scene radius as the unit.
+        same five attributes. ``bias_feature`` is the caster size ``shadow.normal_bias`` is a
+        fraction of -- :func:`caster_feature_size` of the same list, normally -- and ``None`` keeps
+        the scene radius as that unit. The depth lanes take no size from here.
 
         ``resolution`` is a request and not a verdict: :meth:`map_edge` honours the frame's own
         attachment when there is one, so the volume, the attachments and the texture the shading

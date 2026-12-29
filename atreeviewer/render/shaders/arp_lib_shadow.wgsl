@@ -79,18 +79,21 @@
 // lanes are WORLD units and nothing else, which is the unit ShadowVolume packs them in and
 // the unit arp_lib_shadow_paint.wgsl reads them in; one law, three places that state it:
 //   * lanes 24, 25 and 26 are light axis world, light axis world per unit of surface
-//     gradient, and world along the receiver normal. params.py enters shadow.bias and
-//     shadow.normal_bias as fractions of a LENGTH, and resolve_volume in
-//     advrender/shadow.py picks that length: the caster's own smallest feature when the draw
-//     set carries world boxes (the thinnest thing that casts, because that is the feature a
-//     bias can hide) and the scene radius when it does not. A bias is a distance measured
-//     against the surface that has to stay out of the way of the map's quantisation, so
-//     scaling it by the whole scene made it enormous on a tree whose leaves are two hundredths
-//     of a radius thick. The two depth lanes are then packed at no less than one map texel, so
+//     gradient, and world along the receiver normal. params.py enters shadow.bias as a
+//     number of MAP TEXELS of depth and resolve_volume in advrender/shadow.py turns that into
+//     world by the volume's own texel size, so what this file receives is already the compare
+//     it makes: a bias exists to beat the error one texel of a single-depth map carries, and
+//     an error measured in texels is bridged by a distance measured in texels. Sizing it from
+//     anything in the scene instead made the shipped default 3.65 texels wide on one framing,
+//     2.008 on another and 68.3 on a third, which is a knob that is not a depth control.
+//     shadow.normal_bias is the opposite case: a world push along a surface normal, entered as
+//     a fraction of the caster's own smallest feature (the thinnest thing that casts, because
+//     that is the feature an offset can hide) and the scene radius when the draw set carries no
+//     world boxes. Sharpening a map must move where a shadow falls no further than it moves the
+//     shadow itself. The two depth lanes are then packed at no less than one map texel, so
 //     below a texel it is the quantisation and not the knob that decides the answer; the floor is
-//     on the packed value only, which is what leaves the same numbers describing the same feature
-//     whatever the asset's size, whatever the map's resolution and whatever the volume's extent --
-//     a sharper map can only ever lower a floor, never resize the distance the knob names.
+//     on the packed value only, which is what leaves the same knob value describing the same
+//     compare whatever the asset's size and whatever the volume's extent.
 //   * what this file compares is window depth, so the constant and slope lanes are
 //     converted here and only here: the window bias is
 //     clamp((constant + slope_scale * gradient) * window_per_world, 0, 0.5), where gradient
@@ -98,10 +101,10 @@
 //     surface and the plane perpendicular to the light, capped, because a tan at exact
 //     grazing is unbounded and an unbounded bias erases the shadow.
 //   * texel world size (lane 27) is world units per shadow texel and belongs to the tap
-//     geometry alone: arp_shadow_pcss converts a penumbra width with it. It is not a bias
-//     unit, so no bias lane is ever multiplied by it -- doing so made one knob mean a
-//     distance four times as large at shadow.resolution 512 as at 4096, and made
-//     shadow.normal_bias stop being the scene radii its description in params.py names.
+//     geometry alone: arp_shadow_pcss converts a penumbra width with it. The texel the depth
+//     lanes were built from is the same number, but it is applied once, in the packer, so this
+//     file must not multiply a bias lane by it again -- a second application would make the
+//     compare grow as the square of the map's coarseness.
 //   * a block nobody packed carries zeros, so it offsets nothing in either direction, and
 //     the guards below answer "off" for it before a compare can run on it.
 //
@@ -275,9 +278,10 @@ fn arp_shadow_bias_window(shadow: ArpShadow, gradient: f32) -> f32 {
 }
 
 // The normal offset in world units, which is the unit the packer put it in: shadow.bias.z
-// is shadow.normal_bias scene radii times the scene radius the volume was fitted to. No
-// texel factor here -- lane 27 is the tap geometry's unit, and a normal offset that changed
-// size when shadow.resolution moved would move the shadow instead of sharpening it.
+// is shadow.normal_bias times the caster's own smallest feature, or times the scene radius
+// when no caster row carries a world box. No texel factor here -- lane 27 is the tap
+// geometry's unit, and a normal offset that changed size when shadow.resolution moved would
+// move the shadow instead of sharpening it.
 fn arp_shadow_normal_offset(shadow: ArpShadow) -> f32 {
     return max(shadow.bias.z, 0.0);
 }

@@ -679,12 +679,15 @@ class ShadowVolumeTest(unittest.TestCase):
             )
         self.assertAlmostEqual(float(np.linalg.norm(volume.matrix[2, :3])), scale, places=6)
 
-    def test_bias_is_a_world_distance_that_never_buys_texels_twice(self):
-        # ``arp_shadow_bias_window`` in ``arp_lib_shadow.wgsl`` mirrored: the constant and the
-        # slope term are WORLD units and the only conversion is by window_per_world. Monotone
-        # in both knobs is the property the GPU sweep measures on real texels; the reason one
-        # shadow.bias works at 512 and at 4096 is that the lanes carry no texel factor at all,
-        # which is the opposite of what this test used to assert.
+    def test_a_depth_bias_is_texels_of_the_map_and_a_normal_offset_is_a_world_push(self):
+        # ``arp_shadow_bias_window`` in ``arp_lib_shadow.wgsl`` mirrored: at read time the constant
+        # and the slope term are WORLD units and the only conversion is by window_per_world.
+        # Monotone in both knobs is the property the GPU sweep measures on real texels. What they
+        # are a fraction of is the map, not the scene: one texel of depth is the error the bias
+        # exists to beat, so the packer puts SHADOW_BIAS_TEXELS_PER_UNIT of them per knob unit at
+        # the volume's own texel size, and a coarser map therefore carries a wider world distance
+        # for the same texel count. The normal offset is the lane that keeps a world size of its
+        # own, because a map the user sharpened must not move a shadow.
         volume = shadow_mod.resolve_volume(
             STATE_BASE, light_dir=LIGHT_DIR, center=(0.0, 0.0, 0.0), scene_radius=1.0,
             resolution=MAP_RES,
@@ -692,6 +695,10 @@ class ShadowVolumeTest(unittest.TestCase):
         scale = shadow_mod.window_per_world(volume.matrix)
         slope = shadow_mod.depth_slope((0.0, 1.0, 0.0), LIGHT_DIR)
         self.assertGreater(slope, 0.0)
+        # The world distance the shipped knob packs at this map size: a count of map texels, times
+        # the volume's own texel. Every window-depth expectation below goes through this number
+        # rather than through the raw knob value, which is the substitution the law makes.
+        packed = BASE_BIAS * shadow_mod.SHADOW_BIAS_TEXELS_PER_UNIT * volume.texel_world
 
         def bias_depth(constant, slope_value):
             return (constant + constant * slope_value) * scale
@@ -713,15 +720,16 @@ class ShadowVolumeTest(unittest.TestCase):
                     * shadow_mod.window_per_world(vol.matrix))
 
         # The parameter table feeds the constant lane and the slope lane from one knob, the
-        # normal offset lane is the third term, and the fourth is a map property that no bias
-        # term multiplies. The claim this replaces read ``bias_of(vol, c, s)`` with a
+        # normal offset lane is the third term, and the fourth is the map property the first two
+        # were built from. The claim this replaces read ``bias_of(vol, c, s)`` with a
         # ``* vol.bias[3]`` factor, which mirrored a formula no shader in this build contains;
         # it stayed green only because the literal-based ``bias_depth`` above carried the same
         # stray factor, so the two wrong numbers agreed with each other.
-        self.assertEqual(volume.bias[0], BASE_BIAS)
-        self.assertEqual(volume.bias[1], BASE_BIAS)
+        wanted = packed
+        self.assertAlmostEqual(volume.bias[0], wanted, places=9)
+        self.assertAlmostEqual(volume.bias[1], wanted, places=9)
         self.assertEqual(volume.bias[3], volume.texel_world)
-        self.assertAlmostEqual(bias_of(volume, BASE_BIAS, slope), bias_depth(BASE_BIAS, slope), places=9)
+        self.assertAlmostEqual(bias_of(volume, BASE_BIAS, slope), bias_depth(packed, slope), places=9)
         # A surface facing the lamp has no slope to hide behind. A grazing one has all of it --
         # and grazing means perpendicular to the light, which (1, 0, 0) is not: LIGHT_DIR
         # normalises to (0.8, 0.6, 0), so an x facing surface sits 37 degrees off the beam and
@@ -733,26 +741,28 @@ class ShadowVolumeTest(unittest.TestCase):
         grazing = shadow_mod.depth_slope((0.6, -0.8, 0.0), LIGHT_DIR)
         self.assertGreater(grazing, 3.0)
         self.assertGreater(grazing, 1000.0 * oblique)
-        # Half the resolution doubles texel_world and changes NOTHING about the bias: same
-        # scene radius, so the same shadow.bias is the same distance on the surface, and the
-        # only thing that moves is how many map texels that distance spans. A knob whose world
-        # size followed the resolution would move the shadow when the user sharpened it.
+        # Half the resolution doubles texel_world and doubles the two depth lanes with it, because
+        # the pair is a count of those texels: the compare stays the same number of texels wide and
+        # the world distance it stands for grows with the error it beats. The normal offset is the
+        # lane that does not follow, and that is the whole difference between the two.
         coarse = shadow_mod.resolve_volume(
             STATE_BASE, light_dir=LIGHT_DIR, center=(0.0, 0.0, 0.0), scene_radius=1.0,
             resolution=MAP_RES // 2,
         )
         self.assertAlmostEqual(coarse.bias[3], 2.0 * volume.bias[3], places=8)
-        for lane in (0, 1, 2):
-            self.assertAlmostEqual(coarse.bias[lane], volume.bias[lane], places=9)
+        for lane in (0, 1):
+            self.assertAlmostEqual(coarse.bias[lane], 2.0 * volume.bias[lane], places=9)
+        self.assertAlmostEqual(coarse.bias[2], volume.bias[2], places=9)
         self.assertAlmostEqual(bias_of(coarse, BASE_BIAS, slope),
-                               bias_of(volume, BASE_BIAS, slope), places=9)
-        # Bias measured in texels is the quantity that does move, by exactly the ratio of the
-        # two texel sizes -- the statement the old "bias grows with resolution" comment made in
-        # the wrong direction.
+                               2.0 * bias_of(volume, BASE_BIAS, slope), places=9)
+        # The texel count is the quantity that does not move, which is what makes the row a depth
+        # control rather than a resolution control. It is the statement the old "the bias is a
+        # world distance" comment made about the wrong lane.
         def span(vol):
             return vol.bias[0] / vol.texel_world
-        self.assertAlmostEqual(span(coarse), 0.5 * span(volume), places=6)
-        self.assertGreater(span(volume), span(coarse))
+        self.assertAlmostEqual(span(coarse), span(volume), places=6)
+        self.assertAlmostEqual(span(volume),
+                               BASE_BIAS * shadow_mod.SHADOW_BIAS_TEXELS_PER_UNIT, places=6)
         # And the clamp never engages here, so the mirror above is the whole law rather than
         # the saturated branch of it. The cap is read from the shader text, so moving it in
         # WGSL moves this expectation on the same edit.
@@ -857,12 +867,15 @@ class ShadowVolumeTest(unittest.TestCase):
         self.assertEqual(tuple(wide.bias), tuple(wide.bias_effective))
         self.assertAlmostEqual(wide.bias_texels[0], wide.bias[0] / wide.texel_world, places=6)
 
-    def test_a_caster_box_is_the_unit_the_bias_knobs_are_fractions_of(self):
-        # A bias has to stay small against the thing it clears, so the knob is a fraction of the
-        # thinnest casting feature and not of the scene: 0.04 of a canopy is a distance several
+    def test_a_caster_box_sizes_the_normal_offset_and_not_the_depth_lanes(self):
+        # An offset has to stay small against the thing it clears, so the row is a fraction of the
+        # thinnest casting feature and not of the scene: 0.25 of a canopy is a distance several
         # leaf-card thicknesses wide, which is a shadow that leaves its leaf. Rows with no indices
         # and rows with no box -- the analytic ground plane, which receives and never casts --
         # answer nothing, and a set of nothing but those answers None so the caller falls back.
+        # What the two depth lanes get from here is nothing: they are a count of map texels, and
+        # letting a scene measurement size them is what made one knob value mean 3.65 texels on
+        # one framing, 2.008 on another and 68.3 at a third window size.
         class _Boxed(object):
             __slots__ = ("index_count", "analytic", "world_box")
 
@@ -892,33 +905,59 @@ class ShadowVolumeTest(unittest.TestCase):
         self.assertIsNone(shadow_mod.caster_feature_size(_Set([ground, unmeasured])))
         self.assertIsNone(shadow_mod.caster_feature_size(_Set([])))
         self.assertIsNone(shadow_mod.caster_feature_size(None))
-        # And the feature is what the two knobs multiply, in place of the radius the caller named,
-        # while a feature that is not a measurement (0.0, negative, NaN, a string) keeps the
-        # radius rather than packing a bias of zero.
+        # And the feature is what the normal offset multiplies, in place of the radius the caller
+        # named, while a feature that is not a measurement (0.0, negative, NaN, a string, an
+        # infinity) keeps the radius rather than packing an offset of zero. The depth lanes are the
+        # same volume for every one of those, which is the whole point of the split.
         volume = shadow_mod.resolve_volume(
             dict(STATE_BASE, **{"shadow.bias": 0.5, "shadow.normal_bias": 0.25}),
             light_dir=LIGHT_DIR, center=(0.0, 0.0, 0.0), scene_radius=1.0,
             resolution=MAP_RES, bias_radius=1.3, bias_feature=0.02,
         )
-        self.assertAlmostEqual(volume.bias[0], 0.5 * 0.02, places=9)
+        texel = shadow_mod.texel_world_size(volume.extent, 1.0, MAP_RES)
+        self.assertEqual(texel, volume.texel_world)
+        self.assertAlmostEqual(volume.bias[0],
+                               0.5 * shadow_mod.SHADOW_BIAS_TEXELS_PER_UNIT * texel, places=9)
+        self.assertAlmostEqual(volume.bias[1], volume.bias[0], places=9)
         self.assertAlmostEqual(volume.bias[2], 0.25 * 0.02, places=9)
         for not_a_size in (0.0, -1.0, float("nan"), "wide", float("inf")):
             kept = shadow_mod.resolve_volume(
-                dict(STATE_BASE, **{"shadow.bias": 0.5}),
+                dict(STATE_BASE, **{"shadow.bias": 0.5, "shadow.normal_bias": 0.25}),
                 light_dir=LIGHT_DIR, center=(0.0, 0.0, 0.0), scene_radius=1.0,
                 resolution=MAP_RES, bias_radius=1.3, bias_feature=not_a_size,
             )
-            self.assertAlmostEqual(kept.bias[0], 0.5 * 1.3, places=9, msg=repr(not_a_size))
-        # The sub-texel case is why the budget's low end is the floor: a feature the map cannot
-        # resolve is reported as floored, not packed as a distance that compares to nothing.
-        tiny = shadow_mod.resolve_volume(
-            dict(STATE_BASE, **{"shadow.bias": 0.02}),
-            light_dir=LIGHT_DIR, center=(0.0, 0.0, 0.0), scene_radius=1.0,
+            self.assertAlmostEqual(kept.bias[2], 0.25 * 1.3, places=9, msg=repr(not_a_size))
+            self.assertAlmostEqual(kept.bias[0], volume.bias[0], places=9,
+                                   msg="an unreadable caster size reached the depth lane")
+        # The floor is a knob value rather than a scene measurement: under
+        # SHADOW_BIAS_TEXEL_FLOOR / SHADOW_BIAS_TEXELS_PER_UNIT of shadow.bias the compare is one
+        # texel whatever the caster list says, so the budget's low end and the floor are one number
+        # and a feature the map cannot resolve is no longer a way to arrive at it.
+        self.assertAlmostEqual(
+            shadow_mod.SHADOW_BIAS_TEXEL_FLOOR / shadow_mod.SHADOW_BIAS_TEXELS_PER_UNIT,
+            0.03125, places=9)
+        for feature in (0.02, None, 4.0):
+            tiny = shadow_mod.resolve_volume(
+                dict(STATE_BASE, **{"shadow.bias": 0.02}),
+                light_dir=LIGHT_DIR, center=(0.0, 0.0, 0.0), scene_radius=1.0,
+                resolution=MAP_RES, bias_feature=feature,
+            )
+            self.assertLess(tiny.bias[0], tiny.texel_world, repr(feature))
+            self.assertTrue(tiny.bias_floored, repr(feature))
+            self.assertAlmostEqual(tiny.bias_texels[0], shadow_mod.SHADOW_BIAS_TEXEL_FLOOR,
+                                   places=6, msg=repr(feature))
+        # Above it the row is live, at the default and unbudgeted by any fit: the same number of
+        # texels the constant names, inside the band the stage quotes.
+        live = shadow_mod.resolve_volume(
+            STATE_BASE, light_dir=LIGHT_DIR, center=(0.0, 0.0, 0.0), scene_radius=1.0,
             resolution=MAP_RES, bias_feature=0.02,
         )
-        self.assertLess(tiny.bias[0], tiny.texel_world)
-        self.assertTrue(tiny.bias_floored)
-        self.assertAlmostEqual(tiny.bias_texels[0], shadow_mod.SHADOW_BIAS_TEXEL_FLOOR, places=6)
+        self.assertFalse(live.bias_floored)
+        low, high = shadow_mod.SHADOW_BIAS_TEXEL_BUDGET
+        self.assertAlmostEqual(live.bias_texels[0],
+                               BASE_BIAS * shadow_mod.SHADOW_BIAS_TEXELS_PER_UNIT, places=6)
+        self.assertGreaterEqual(live.bias_texels[0], low)
+        self.assertLessEqual(live.bias_texels[0], high)
 
 
 class HizTableTest(unittest.TestCase):
@@ -3421,9 +3460,16 @@ class ShadowResolutionSwitchTest(_DeviceCase):
     * unmodified code, 2048 -> 512: the stage's texture stayed 2048 while the pool's became 512,
       the two shared no object, 7364 texels moved with EVERY one of them darker, mean luma
       -12.47, and 512, 1024 and 4096 drew three byte identical frames.
-    * fixed: the stage holds the pool's texture at every edge, 512 moves 70 texels (32 darker,
-      38 brighter, mean +0.008), 1024 moves 36, 4096 moves 15, going back to 2048 restores the
-      original frame bit for bit.
+    * fixed, with ``shadow.bias`` still sized in world units: the stage holds the pool's texture
+      at every edge, 512 moves 70 texels (32 darker, 38 brighter, mean +0.008), 1024 moves 36,
+      4096 moves 15, going back to 2048 restores the original frame bit for bit.
+    * and again after the depth lanes were re-counted in map texels (the last three figures are
+      the ones a run reproduces today, and the 4096 row is the one that grew): 512 moves 55
+      texels, 24 darker against 31 brighter, mean +0.0037, 1024 moves 26, 10 against 16, mean
+      +0.0010, 4096 moves 284, 283 against 1, mean -0.0065. A finer map now buys a finer texel
+      and the packed compare is a number of texels, so its world push shrinks with the edge and
+      the near edge of the shadow advances -- which is the coupling
+      :data:`shadow_mod.SHADOW_BIAS_TEXELS_PER_UNIT` states out loud instead of hiding.
     """
 
     #: The non-default choices ``params.py`` offers, coarse first.
@@ -3565,28 +3611,41 @@ class ShadowResolutionSwitchTest(_DeviceCase):
         """A coarser edge has to change the picture, and change it like an edge does.
 
         Three things at once, because "different" is not "fixed". The frame must differ from the
-        2048 frame at all (the switch reached the picture); the difference must shrink as the
-        edge grows (it is quantisation, and finer maps quantise less); and it must be small where
-        it lands, because the broken frame sampled an attachment nobody painted. Measured after
-        the fix at 512: 70 texels, 32 darker against 38 brighter, mean +0.008 luma. Measured
+        2048 frame at all (the switch reached the picture); the difference must be small where it
+        lands, because the broken frame sampled an attachment nobody painted; and the deviation at
+        a finer edge must be a shadow edge moving, not a receiver relighting. Measured at 512
+        when the resolution fix landed, with the bias still sized in world units: 70 texels, 32
+        darker against 38 brighter, mean +0.008 luma. Measured
         before it: 7364 texels, 7364 darker against 0 brighter, mean -12.47 luma, and three
         identical frames.
 
-        The sign split is conditional, and the condition is the resolution-normalised kernel of
-        :data:`shadow_mod.SHADOW_RADIUS_REF`: ``shadow.radius`` is now quoted against a map of
-        2048 edges, so an edge BELOW the reference walks a narrower world disk than the 2048
-        frame and can only uncover as much as it covers -- both signs, every time. An edge ABOVE
-        it walks a wider one, which is one-way by construction: 4096 softens a penumbra the
-        baseline had sharpened, and no texel has a reason to brighten. What bounds the fine end
-        is the size of the one-way shift rather than its direction, and the bound is two orders
-        of magnitude tighter than the failure it is standing in for -- the 7364-texel, -12.47-mean
-        repaint of the whole receiver cannot pass a 64-texel budget and a 0.1 mean.
+        The sign split is conditional, and one condition is the resolution-normalised kernel of
+        :data:`shadow_mod.SHADOW_RADIUS_REF`: ``shadow.radius`` is quoted against a map of 2048
+        edges, so an edge BELOW the reference walks a narrower world disk than the 2048 frame and
+        can only uncover as much as it covers -- both signs, every time. Measured on that law in
+        one session here: 512 moves 55 texels, 24 darker against 31 brighter, and 1024 moves 26,
+        10 against 16, mean +0.001.
+
+        An edge ABOVE the reference is one-way for two reasons that point the same way. The kernel
+        widens, softening a penumbra the baseline had sharpened. And because ``shadow.bias`` is a
+        number of map texels (see :data:`shadow_mod.SHADOW_BIAS_TEXELS_PER_UNIT`), the world
+        distance the packed compare stands for halves with the texel, so the shadow's near edge
+        advances toward its caster. Measured at 4096: 284 texels, 283 darker against 1 brighter,
+        mean -0.0065 luma. The count is therefore not monotone in the edge, and the ordering claim
+        this case used to finish with is gone with the law that made it: 1.28 texels of depth is
+        0.0036 world units on a 2048 map and 0.0018 on a 4096 one, and it is the sharper map that
+        lets a boundary texel decide at all. What bounds the fine end is the magnitude -- a 0.1
+        mean over the frame, 5.0 luma on each darkened texel -- and one percent of the field, which
+        is an order of magnitude under the failure it stands in for (9.6% of it, at -12.47 mean).
         """
         base = self._frame()
         total = float(base.size)
         frames = {}
+        compares = {}
         for edge in self.EDGES:
             frames[edge] = self._frame(**{"shadow.resolution": edge})
+            # The volume that drew this frame, read before the next switch replaces it.
+            compares[edge] = self.renderer._arp.stage("shadow").volume.bias_texels[0]
         deviations = {}
         for edge in self.EDGES:
             with self.subTest(edge=edge):
@@ -3610,10 +3669,10 @@ class ShadowResolutionSwitchTest(_DeviceCase):
                                     "%d darker against %d brighter is a shadow over the whole "
                                     "picture" % (darker, brighter))
                 else:
-                    self.assertLessEqual(moved, 64,
+                    self.assertLessEqual(moved, 0.01 * total,
                                          "%d texels moved one way at a wider-than-reference "
-                                         "edge: that is a receiver repaint, not a kernel that "
-                                         "grew" % moved)
+                                         "edge: that is a receiver repaint, not an edge that "
+                                         "sharpened and a bias that followed it" % moved)
                     self.assertLess(float(-delta[delta < 0.0].mean()), 5.0,
                                     "the darkened texels moved %.2f luma each, which is a "
                                     "relight rather than a wider penumbra"
@@ -3622,8 +3681,21 @@ class ShadowResolutionSwitchTest(_DeviceCase):
         self.assertGreater(deviations[512], deviations[1024],
                            "a 512 map moved %d texels and a 1024 map %d: the coarse edge is "
                            "not coarser" % (deviations[512], deviations[1024]))
-        self.assertGreater(deviations[1024], deviations[4096],
-                           "1024 moved %d and 4096 %d" % (deviations[1024], deviations[4096]))
+        # What the texel-sized bias makes invariant is not the moved count, it is the compare: the
+        # same knob has to pack the same number of map texels of depth at every edge, which is the
+        # whole point of sizing a depth bias by the error it exists to beat. A scene-sized bias
+        # packed the same WORLD distance at each of these edges, so the resolution row re-derived
+        # the compare on top of the silhouette -- sharpening the map moved the shadow, which is the
+        # coupling :data:`shadow_mod.SHADOW_RADIUS_REF` was introduced to break for the radius and
+        # :data:`shadow_mod.SHADOW_BIAS_TEXELS_PER_UNIT` breaks for the bias.
+        wanted = float(self._state["shadow.bias"]) * shadow_mod.SHADOW_BIAS_TEXELS_PER_UNIT
+        for edge in self.EDGES:
+            with self.subTest(compare=edge):
+                self.assertAlmostEqual(compares[edge], wanted, places=6,
+                                       msg="shadow.resolution %d packed %.4f texels of depth "
+                                           "compare beside the %.4f the row asked for: the edge is "
+                                           "still a bias control"
+                                       % (edge, compares[edge], wanted))
         for pair in ((512, 1024), (1024, 4096), (512, 4096)):
             with self.subTest(pair=pair):
                 self.assertGreater(int((frames[pair[0]] != frames[pair[1]]).sum()), 0,

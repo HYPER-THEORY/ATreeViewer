@@ -232,16 +232,14 @@ fn arp_shadow_shift_along_normal(
 }
 
 // The adaptive depth bias in WORLD units of light distance. Lanes 24 and 25 arrive in that
-// unit already -- ShadowVolume scales the two scene-radius knobs it is given by the scene
-// radius the volume was fitted to, and arp_lib_shadow.wgsl converts the same pair to window
-// depth with its own arp_shadow_window_per_world, so the two libraries read one law.
-// The reason a scene reference rather than a texel reference is what makes one bias number
-// work at 512 and at 4096 is on the other side of the compare: a bias only has to exceed the
-// depth error the map itself carries, which is about ``slope / resolution`` in window units,
-// and a distance measured against the scene sits above that error at every rung the panel
-// offers while staying small against the depth gap to a real caster. Multiplying a bias lane
-// by ArpShadow.bias.w would instead have made the offset track the map and change size the
-// moment shadow.resolution moved.
+// unit already -- resolve_volume in advrender/shadow.py builds them as a number of map texels
+// of depth at the volume's own texel size, and arp_lib_shadow.wgsl converts the same pair to
+// window depth with its own arp_shadow_window_per_world, so the two libraries read one law.
+// The texel enters that once, in the packer. Multiplying a bias lane by ArpShadow.bias.w here
+// would apply it twice, so the compare would grow as the square of the map's coarseness;
+// keeping the scene out of it is the point of the sizing, because a distance the fit and the
+// framing decide is how one knob value came to read 3.65 map texels on one framing and 68.3 on
+// another.
 fn arp_shadow_bias_world(bias: vec4<f32>, slope: f32) -> f32 {
     return bias.x + bias.y * slope;
 }
@@ -607,8 +605,9 @@ fn arp_shadow_map_slope(tex: texture_depth_2d, coord: vec2i) -> f32 {
 // gradient. This is the identity that makes it agree with arp_shadow_bias_depth():
 // a slope measured as window depth per texel is (world slope * scale), which is exactly
 // the quantity bias.y is a world amount per, so the slope term needs no conversion here
-// and only the constant term does -- and neither of them needs a texel factor, because
-// both lanes arrive in world units (see arp_shadow_bias_world).
+// and only the constant term does -- and neither of them needs a texel factor here, because
+// both lanes arrive in world units with the map's texel already applied once, in
+// advrender/shadow.py (see arp_shadow_bias_world).
 fn arp_shadow_texel_bias(tex: texture_depth_2d, shadow: ArpShadow, coord: vec2i) -> f32 {
     let scale = arp_shadow_window_per_world(shadow.light_view_proj);
     let constant = shadow.bias.x * scale;

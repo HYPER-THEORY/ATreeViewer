@@ -230,7 +230,7 @@ fixture 缓存在 `cache/selftest/synth` 下，不管缓存和写入器是否还
     loader.py     ARP 自己的 WGSL 读取、拼装与模块缓存（dev1）
     sources.py    渲染器已解析的绘制记录 -> 一套合并绘制集（dev2）
     raster.py     visibility、ground、shading 三个光栅遍（dev3）
-    shadow.py     阴影图：光体积、自适应 bias、滤波、VSM 模糊（dev4）
+    shadow.py     阴影图：光体积、按贴图纹素计的深度 bias、滤波、VSM 模糊（dev4）
     hiz.py        min-max Hi-Z 金字塔与它的 CPU 镜像（dev4）
     ao.py         GTAO、接触阴影 march、DFAO 距离体积（dev5）
     post.py       composite、TAA、SMAA 回落、色调映射（dev5）
