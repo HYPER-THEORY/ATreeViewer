@@ -1196,9 +1196,13 @@ class TestDfaoTapKernelCPU(unittest.TestCase):
 
     Four properties carry the ruling, and each is a case below:
 
-    * the contact tap moves with the row -- 0.483231, 0.639394 and 0.785331 for 32, 64 and 128
+    * the contact tap moves with the row -- 0.553885, 0.749788 and 0.822517 for 32, 64 and 128
       on the shipped canopy, where the anchored law said 0.850000 in all three -- and those are
-      the three values the row publishes, ordered so a finer field occludes a contact harder;
+      the three values the row publishes, ordered so a finer field occludes a contact harder.
+      :meth:`TestDfaoTapKernelCPU.test_the_contact_tap_itself_is_worth_different_at_different_resolutions`
+      pins them by decimal; the group before the volume was decoupled from ``dfao.range`` read
+      0.483231 / 0.639394 / 0.785331 for the same three arms, and that set is a historical
+      reading only.
     * ``max(k, n)^2 <= k^2 + n^2``, so the conservatism the anchor bought survives intact: no
       tap is ever worth more than the shipped ramp paid the same tap;
     * both degenerate voxels return to the anchored law exactly -- a collapsed or absurdly
@@ -1492,6 +1496,95 @@ class TestDfaoTapKernelCPU(unittest.TestCase):
                               range_w=self.CANOPY_RANGE_W)
             self.assertAlmostEqual(contact[res], lane, places=6,
                                    msg="the replay disagrees with the anchor at res %d" % res)
+
+    def test_one_first_tap_outranks_every_tap_the_march_could_still_take(self):
+        """Why DFAO is a pedestal on a card canopy, as arithmetic and not as a mood.
+
+        The march takes its first trusted tap at ``step_floor * 1.5`` and every later tap one
+        ``step_floor`` further, so over the reach window a ray has exactly EIGHT chances after
+        the first at every published resolution -- ``range_w / step_floor`` is 10 by construction,
+        because ``step_floor`` is a tenth of ``dfao.range``. What this case pins is how the kernel
+        spends its authority across those nine chances at the tier D cherry's own box (scene radius
+        1.2939175, ``dfao.range`` 0.5, so ``range_w`` 0.6469588, ``step_floor`` 0.0646959, lift
+        0.0970438):
+
+        * res 32: the first tap books 0.5538851 and the eight that could follow sum to 0.4587494,
+          which is 82.8 per cent of the one tap;
+        * res 64 (the default): 0.7497881 against 0.5018393, 66.9 per cent;
+        * res 128: 0.8225169 against 0.5142280, 62.5 per cent.
+
+        One hit at the lift therefore outweighs everything the same ray could book for the rest of
+        its life, and the second tap alone is worth a third of it (0.3435707 at the default). A ray
+        that stops on its first tap contributes a constant times the hull fill of whatever it
+        stopped on and nothing else: distance -- the only quantity a distance field is supposed to
+        carry -- has no share in the answer, and the finer the grid the less share it has.
+
+        That is the arithmetic half. The other half is the instrumented march on the frame, at the
+        acceptance framing (1280x720, fill 0.80, ``taa.jitter 0``, 40 warm frames, HEAD
+        ``f4b2a8f``, ``cache/probe/dev2/pic3.py`` and ``pic4.py``, PNGs beside the numbers): every
+        DFAO hit the lane booked sat at ``t == lift`` -- the tap's own ``t / range_w`` read 0.1499
+        from its 25th to its 99th percentile -- a third of the rays booked from a probe that was
+        already inside a foreign draw box, and the rest from a foreign shell within one
+        ``step_floor`` of the first probe. Over the canopy body the lane read 0.7582 mean with
+        0.0549 spread against GTAO's 0.8296 and 0.1496, and its crevice differential had the
+        opposite sign to GTAO's (+0.0136 where GTAO reads -0.0295).
+
+        Put the halves together and the lane is a hit-count field: a texel whose rays each book one
+        lift hit of hull fill ``f`` reads ``1 - f * w(lift)``, so the measured 0.7582 implies an
+        effective fill of 0.3225, which is inside the 0.27..0.38 band this asset's mesh leaf
+        representations publish in ``README.md``. The check below is that consistency. A card
+        canopy hands the volume nothing but bounding boxes -- a petal sheet is a slab -- so the
+        term can only darken the picture by a floor, and the floor's one knob is how full the
+        boxes are, which is the same everywhere in a canopy.
+        """
+        rng = self.CANOPY_RANGE_W
+        step = max(rng * 0.1, 1.0e-4)
+        lift = self.lift(rng)
+        self.assertAlmostEqual(10.0, rng / step, places=6,
+                               msg="the reach window no longer holds ten taps, so the count "
+                                   "this case is built on has moved")
+        ratios = {}
+        for res in (32, 64, 128):
+            voxel = ao_mod.dfao_voxel_edge(self.CANOPY_LO, self.CANOPY_HI, rng, res)
+            first = self.weight(lift, voxel=voxel, range_w=rng, near=lift)
+            later = []
+            t = lift + step
+            while t < rng:
+                later.append(self.weight(t, voxel=voxel, range_w=rng, near=lift))
+                t += step
+            self.assertEqual(8, len(later),
+                             "res %d: the march has %d taps after the lift, not eight"
+                             % (res, len(later)))
+            self.assertLess(sum(later), first,
+                            "res %d: the eight taps a ray could still take after its first sum "
+                            "to %.6f against the first tap's %.6f, so a stopped ray is no longer "
+                            "a constant and this file's pedestal reading is wrong"
+                            % (res, sum(later), first))
+            ratios[res] = sum(later) / first
+        self.assertAlmostEqual(0.8282393, ratios[32], places=6)
+        self.assertAlmostEqual(0.6693082, ratios[64], places=6)
+        self.assertAlmostEqual(0.6251884, ratios[128], places=6)
+        self.assertLess(ratios[128], ratios[64])
+        self.assertLess(ratios[64], ratios[32])
+        # The default's own decimals, so a re-tuned kernel shows up here and not only in the
+        # contact ladder the case above pins.
+        voxel = ao_mod.dfao_voxel_edge(self.CANOPY_LO, self.CANOPY_HI, rng, 64)
+        first = self.weight(lift, voxel=voxel, range_w=rng, near=lift)
+        second = self.weight(lift + step, voxel=voxel, range_w=rng, near=lift)
+        self.assertAlmostEqual(0.7497881, first, places=6)
+        self.assertAlmostEqual(0.2576052, second, places=6)
+        self.assertAlmostEqual(0.3435707, second / first, places=6)
+        self.assertAlmostEqual(2.735330, lift / voxel, places=6)
+        # The consistency check the docstring promises: the measured lane mean is what a
+        # hit-count field over the published fill band of this asset's leaf rows implies.
+        implied = (1.0 - 0.7582) / first
+        self.assertGreater(implied, 0.27)
+        self.assertLess(implied, 0.38)
+        # And the same arithmetic says a field that DID travel would order the two texels the
+        # frame cannot tell apart: a ray stopped one step past the lift keeps a third of the
+        # contact, so the lane's flatness on this asset is the march's, not the kernel's.
+        self.assertGreater(second, 0.3 * first)
+        self.assertLess(second, 0.4 * first)
 
     def test_a_near_hit_outranks_the_far_wall_by_the_inverse_square_law(self):
         """The owner's sentence, as arithmetic: close counts for more than far.
