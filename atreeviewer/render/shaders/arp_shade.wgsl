@@ -112,7 +112,22 @@
 // * An alpha clipped quad occludes the surface behind it in the visibility raster,
 //   which binds no material and so cannot run the clip test. The quad's texels survive
 //   the raster, get clipped here, and go back to the clear value: a hole instead of the
-//   background surface. The fix is an alpha-aware visibility pass, not a change here.
+//   background surface. Measured on the tier D cherry at 1280x720 with the AA chain inert
+//   (tools/arp_visual_check.py rows mesh_off and aa_inert, a texel called black when
+//   max(r,g,b) <= 8): the shipped frame has 258 such texels, this frame has 422, and 419
+//   of those are not dark in the shipped frame at all -- 370 of them are single texels
+//   with no dark neighbour, lying inside the canopy on the petals, not on the silhouette
+//   and not in a ground shadow, because the preset has no ground. The clipped SET is not
+//   larger than the shipped one: same FrameUniform alpha_clip, the shipped record's own
+//   material group, same mip, so a texel clips here exactly when mesh.wgsl clips it. The
+//   difference is the consequence. The forward pass discards and whatever already stands
+//   behind the fragment -- another card, or the sky -- is what the pixel shows; here the
+//   visibility raster committed this card's depth, so the discard falls to the opaque
+//   black HDR clear and the composite still reads the texel as covered geometry. The fix
+//   is an alpha-aware visibility pass, in arp_mesh.wgsl and the raster's visibility stage:
+//   a texel the material would clip must not be committed to visibility at all. Requested
+//   of dev1 in cache/handoff/dev1.md; nothing this pass does can reach it, because by the
+//   time this shader runs the depth behind the hole is already gone.
 // * No motion vectors: SPEC 5 gives TAA the previous frame's view_proj, so a moving
 //   camera reprojects the whole buffer, which is dev5's problem, not this one.
 // * The ground has no material row, so it is lit with two constants instead of a table
