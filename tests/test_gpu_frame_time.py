@@ -3535,16 +3535,29 @@ class RecordProvenanceTest(unittest.TestCase):
         """The file the next sweep leaves behind, when this checkout happens to hold one.
 
         It is untracked, so this is opportunistic by construction: in a fresh worktree there is nothing
-        to read and the case says so. Where it exists it is the record a reader is most likely to
-        quote tomorrow, and today it certifies four cells that timed three frames each.
+        to read and the case says so. Where it exists it is the record a reader is most likely to quote
+        tomorrow, and which questions the reader may ask of it depends on the file itself: a record
+        written before this tool kept account of itself is ``legacy`` and unattributable, and one
+        written after is attributed and must be audited on its own numbers instead. The shape of the
+        file is not a property the tool controls, so the case follows it rather than failing when a
+        sweep improves it. ``test_a_record_of_three_frames_says_so_on_load`` pins the legacy reading
+        on a file this test can trust to stay legacy.
         """
         tool = self.tool
         path = os.path.join(ROOT, "tools", "gpu_frame_time_last.json")
         if not os.path.exists(path):
-            raise unittest.SkipTest("no previous sweep record in this checkout")
+            raise unittest.SkipTest("the gitignored last-run record was not written by any sweep here")
         before = _read_bytes(path)
         _payload, audit = tool.load_record(path, current={"commit": "ffff000", "dirty": False})
         self.assertEqual(before, _read_bytes(path), "the reader wrote to the last run's record")
+        if not audit["legacy"]:
+            self.assertTrue(audit["attributed"],
+                            "a record with a provenance block still read as unattributable")
+            self.assertGreaterEqual(len(audit["cells"]), 1)
+            self.assertEqual(audit["cells_uncertified"] + audit["cells_certified"],
+                             len(audit["cells"]),
+                             "the reader lost a cell between counting and reporting")
+            return
         self.assertTrue(audit["legacy"])
         self.assertFalse(audit["attributed"])
         self.assertFalse(audit["quotable"])
