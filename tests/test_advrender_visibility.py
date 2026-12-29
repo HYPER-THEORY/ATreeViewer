@@ -222,6 +222,8 @@ class _StandInLoader(types.ModuleType):
 
 
 _STAND_IN_LOADER = None
+#: The module the stand-in displaced, captured before the clobber so it can be handed back.
+_LOADER_UNDERNEATH = None
 
 
 def _install_loader_stand_in():
@@ -232,15 +234,59 @@ def _install_loader_stand_in():
     ``raster._loader`` reaches for the name with ``from . import loader``, and an entry that
     only exists in ``sys.modules`` leaves the attribute unset, which turns the import into
     an ImportError rather than a reuse.
+
+    The publication is process wide, so it has to be temporary: see ``_restore_loader_stand_in``.
     """
-    global _STAND_IN_LOADER
+    global _STAND_IN_LOADER, _LOADER_UNDERNEATH
     if _STAND_IN_LOADER is not None:
         return _STAND_IN_LOADER
     package = __import__("atreeviewer.render.advrender", fromlist=["params"])
+    # Read the real module first. Once ``sys.modules`` names the stand-in, an import of that
+    # name returns the stand-in and the true module is unrecoverable in this process.
+    _LOADER_UNDERNEATH = sys.modules.get("atreeviewer.render.advrender.loader")
+    if _LOADER_UNDERNEATH is None:
+        import importlib  # noqa: WPS433 - lazy for the same reason as the clobber
+
+        _LOADER_UNDERNEATH = importlib.import_module(
+            "atreeviewer.render.advrender.loader")
+    elif isinstance(_LOADER_UNDERNEATH, _StandInLoader):
+        # A previous run was interrupted before its teardown, so the true module is not
+        # reachable under that name any more. Nothing to hand back; the pop is the best offer.
+        _LOADER_UNDERNEATH = None
     _STAND_IN_LOADER = _StandInLoader()
     sys.modules[_StandInLoader.__name__] = _STAND_IN_LOADER
     setattr(package, "loader", _STAND_IN_LOADER)
     return _STAND_IN_LOADER
+
+
+def _restore_loader_stand_in():
+    # type: () -> None
+    """Hand ``render.advrender.loader`` back to its real module.
+
+    This module substitutes a stand-in shadow library so its pipelines link without dev4's
+    file. That substitution is global and the tests that read ``arp_lib_shadow.wgsl`` as text
+    -- ``tests/test_advrender_shadow.py`` pins the bias clamp in it, and its picture cases
+    need the real depth compare to make a shadow switch move a texel -- cannot tell a stand-in
+    from the file they asked for. Before the hand-back, a run that loaded this module before
+    that one reported two errors and six failures that no code change caused; module order was
+    the only variable.
+    """
+    global _STAND_IN_LOADER, _LOADER_UNDERNEATH
+    if _STAND_IN_LOADER is None:
+        return
+    package = sys.modules.get("atreeviewer.render.advrender")
+    name = _StandInLoader.__name__
+    if _LOADER_UNDERNEATH is not None:
+        sys.modules[name] = _LOADER_UNDERNEATH
+        if package is not None:
+            setattr(package, "loader", _LOADER_UNDERNEATH)
+    else:
+        sys.modules.pop(name, None)
+        if package is not None and getattr(package, "loader", None) is _STAND_IN_LOADER:
+            del package.loader
+    _STAND_IN_LOADER.clear_cache()
+    _STAND_IN_LOADER = None
+    _LOADER_UNDERNEATH = None
 
 
 # ---------------------------------------------------------------------------
@@ -663,7 +709,7 @@ def tearDownModule():
     if materials is not None:
         materials.dispose()
     if _STAND_IN_LOADER is not None:
-        _STAND_IN_LOADER.clear_cache()
+        _restore_loader_stand_in()
     _STATE.clear()
 
 
@@ -1024,6 +1070,31 @@ class ArpRasterSourceTest(unittest.TestCase):
         source = loader.read_arp_source("arp_mesh", ())
         self.assertTrue(source.index("struct ArpCamera") < source.index("fn arp_clip"),
                         "arp_abi is not the prefix of the assembled source")
+
+    def test_the_loader_stand_in_is_handed_back(self):
+        # type: () -> None
+        """A substitute that outlives this module reads as the file it replaced.
+
+        ``tests/test_advrender_shadow.py`` greps ``arp_lib_shadow.wgsl`` for the bias clamp, and
+        its picture cases need the real depth compare before a shadow switch can move a texel.
+        Both read whatever is published under ``render.advrender.loader``, so a stand-in left in
+        place makes that module report two errors and six failures with no code behind them.
+        """
+        package = sys.modules["atreeviewer.render.advrender"]
+        _install_loader_stand_in()
+        self.assertIsInstance(getattr(package, "loader", None), _StandInLoader)
+        _restore_loader_stand_in()
+        handed_back = sys.modules["atreeviewer.render.advrender.loader"]
+        self.assertNotIsInstance(handed_back, _StandInLoader)
+        self.assertIs(package.loader, handed_back)
+        self.assertTrue(hasattr(handed_back, "module_for"))
+        lib = handed_back.read_arp_source("arp_lib_shadow").replace("\r\n", "\n")
+        cap = re.search(
+            r"const\s+ARP_SHADOW_BIAS_MAX\s*:\s*f32\s*=\s*([-0-9.eE+]+)\s*;", lib)
+        self.assertIsNotNone(
+            cap, "the handed-back loader cannot read the real shadow library")
+        self.assertGreater(float(cap.group(1)), 0.0)
+        _install_loader_stand_in()  # the rest of the module still wants the substitute
 
     def test_scratch_stride_satisfies_the_uniform_alignment(self):
         # type: () -> None
