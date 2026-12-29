@@ -83,8 +83,8 @@ COMMAND_NAMES = tuple(name for name, _usage, _doc in COMMANDS)
 
 #: The tab kinds the shell can open.  ``advanced_render`` is last because ``test_static_rules.py``
 #: pins this tuple against ``ui/main_window.py``'s ``TAB_KINDS`` order, and the window lists the
-#: three panels it mounts at startup before the one it builds on demand.  The ``tab`` verb's usage
-#: string above still names the startup three; widening it is the README/CONTRACT pass's job.
+#: three panels it mounts at startup before the one it builds on demand.  The verb's usage string
+#: above and ``README.md``'s commands table both name all four, in this order, and are pinned here.
 TABS = ("hierarchy", "viewport", "material", "advanced_render")
 LAYOUTS = ("tabs", "split_h", "split_v", "grid")
 

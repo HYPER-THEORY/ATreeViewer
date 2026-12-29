@@ -13,6 +13,13 @@ published table out of ``README.md``. Every row of every one of those three view
 with the data, a row that cannot cite a frame carries a human reason instead of silence, which is
 exactly what 10.21 asks for. ``ManualVerbTableTest`` keeps the README commands table on the mirror.
 
+``ReadmeArpTableTest`` is the same posture pointed at one page's ARP half: every parameter row the
+manual publishes is checked against ``render/advrender/params.py`` -- key, order, kind, default and
+value set -- and the counts the surrounding prose states in words are read back and compared, so a
+parameter that lands in the table without a row, or a row whose default the table has left behind,
+fails here by name. The two command rows this wave owns (``arp``, ``tab``) are pinned to
+``cli/protocol.py``'s own usage strings.
+
 ``OwnershipBoundaryTest`` is the second half of 10.21: it pins every universe the CLI
 grammar repeats to the module that owns it, pins the material constants the CLI still
 holds as a degraded fallback, freezes how many owner member names each CLI module may
@@ -2773,19 +2780,38 @@ class TestDockStoreIsolation(unittest.TestCase):
 _COMMANDS_HEADING = "### Commands"
 
 
-def _readme_verbs() -> list:
-    """The verbs the README commands table publishes, in the order it publishes them."""
+def _readme_commands_section() -> str:
+    """The text under README's ``### Commands`` heading -- the manual's own verb table."""
     text = _source(README)
     if _COMMANDS_HEADING not in text:
         raise AssertionError("README.md no longer has a '%s' section" % _COMMANDS_HEADING)
     rest = text.split(_COMMANDS_HEADING, 1)[1]
     end = rest.find("\n### ")
-    section = rest[:end] if end != -1 else rest
+    return rest[:end] if end != -1 else rest
+
+
+def _readme_verbs() -> list:
+    """The verbs the README commands table publishes, in the order it publishes them."""
     return [
         match
-        for line in section.splitlines()
+        for line in _readme_commands_section().splitlines()
         for match in re.findall(r"^\| `([A-Za-z_][A-Za-z0-9_]*)`", line)
     ]
+
+
+#: A stand-in for an escaped table pipe while a row is split, so ``true \\| false`` inside a cell
+#: stays inside that cell.
+_PIPE_MARK = "<<pipe>>"
+
+
+def _readme_cell(verb: str) -> str:
+    """One verb row's usage cell, with its backticks and pipe escapes undone."""
+    for line in _readme_commands_section().splitlines():
+        if line.startswith("| `%s` |" % verb):
+            cells = line.replace("\\|", _PIPE_MARK).strip().strip("|").split("|")
+            if len(cells) > 1:
+                return cells[1].replace(_PIPE_MARK, "|").strip().strip("`")
+    raise AssertionError("README.md's commands table has no '%s' row" % verb)
 
 
 class ManualVerbTableTest(unittest.TestCase):
@@ -2830,6 +2856,301 @@ class ManualVerbTableTest(unittest.TestCase):
             % (", ".join(published), ", ".join(grammar)),
         )
         print("manual verb table: %d rows mirror %d grammar verbs" % (len(published), len(grammar)))
+
+
+# ---------------------------------------------------------------------------
+# README's ARP half: the published parameter table, and the counts the prose claims
+# ---------------------------------------------------------------------------
+
+#: One row of the manual's ARP parameter table: a key, one of ``params.KINDS``, its default and its
+#: legal values.  The table is located by row shape instead of by heading because its heading is
+#: Chinese -- ``README.md`` is one of ``tools/check_ascii.py``'s translated paths, this file is not --
+#: and because a table row whose second cell is one of the six kind words is this table and nothing
+#: else.  The same scan found 49 rows and no other on the page when the rule was written, which is
+#: what lets a new parameter be reported as an absent row rather than as a parsing surprise.
+_ARP_ROW = re.compile(
+    r"^\| `([A-Za-z0-9_.]+)` \| (bool|float|count|mode|color|direction) \| (.*?) \| (.*?) \|$")
+
+#: The separator a float row puts between its range and its step: the full-width comma plus the two
+#: characters for "step length", spelled out because this file may not hold non-ASCII bytes.
+_ARP_STEP_WORD = "\uff0c\u6b65\u957f"
+
+#: The manual's claims, each pattern a sentence's own punctuation plus its digits and names, so the
+#: rule reads the page the way a person does.  A Chinese sentence is quoted here as the escapes it
+#: is written with; ``tools/check_ascii.py`` keeps this file ASCII and ``README.md`` translated.
+#:
+#: "the parameter table is N keys"
+_ARP_KEYS_CLAIM = re.compile(r"\u53c2\u6570\u8868\u662f (\d+) \u4e2a\u952e")
+#: "those N groups of ``params.ARP_GROUPS``"
+_ARP_GROUPS_CLAIM = re.compile(r"`params\.ARP_GROUPS` \u90a3 (\d+) \u4e2a\u5206\u7ec4")
+#: "of N keys, M have an upstream, and only `x` waits for nobody"
+_ARP_GATE_CLAIM = re.compile(
+    r"(\d+) \u4e2a\u952e\u91cc (\d+) \u4e2a\u6709\u4e0a\u6e38\uff0c\u53ea\u6709 "
+    r"`([A-Za-z0-9_.]+)`")
+#: "of the <nine> bools, N default to true" -- the first count is a Chinese numeral, read below
+_ARP_TRUE_CLAIM = re.compile(
+    r"([\u4e00-\u5341])\u4e2a\u5e03\u5c14\u91cc (\d+) \u4e2a\u9ed8\u8ba4\u4e3a\u771f")
+#: "N of them are `*.enable` (named, named, ...)" -- the manual's own line length may wrap the
+#: parenthesised list onto the next line, hence the ``\s*``
+_ARP_ENABLE_CLAIM = re.compile(
+    r"\u5176\u4e2d (\d+) \u4e2a\u662f `\*\.enable`\s*\uff08([^\uff09]+)\uff09")
+#: "the <N> that ship off are `x` and `y`" -- the numeral and the names are both read, so the count
+#: is checked against the list the same sentence gives rather than against a digit of its own
+_ARP_OFF_CLAIM = re.compile(
+    r"\u9ed8\u8ba4\u5173\u7740\u7684([\u4e00-\u5341])\u4e2a\u662f([^\u3002]+)\u3002")
+#: "N rows are marked: a, b, c", up to the full-width semicolon that ends the sentence
+_ARP_INERT_CLAIM = re.compile(r"\u6807\u51fa\u6765\u7684\u6709 (\d+) \u884c\uff1a([^\uff1b]+)")
+#: "then it is N rows" -- the count claimed for the state the master switch is off in
+_ARP_INERT_OFF_CLAIM = re.compile(r"\u5219\u662f (\d+) \u884c")
+
+#: Chinese numerals to ten, for the two counts the manual writes as words, plus the colloquial "two"
+#: the ship-off sentence uses.  A rule that could not read "nine" would have to forbid the word, and
+#: the page reads better with it than with a digit.
+_CN_NUMERALS = {
+    "\u4e00": 1, "\u4e8c": 2, "\u4e24": 2, "\u4e09": 3, "\u56db": 4, "\u4e94": 5,
+    "\u516d": 6, "\u4e03": 7, "\u516b": 8, "\u4e5d": 9, "\u5341": 10,
+}
+
+
+def _readme_arp_rows() -> list:
+    """Every ARP parameter row ``README.md`` publishes, as ``(name, kind, default, values)``."""
+    return [
+        match.groups()
+        for line in _source(README).splitlines()
+        for match in [_ARP_ROW.match(line)] if match
+    ]
+
+
+def _arp_cell_numbers(text: str) -> list:
+    """The plain decimal numbers a cell holds, in order."""
+    return [float(t) for t in re.findall(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", text)]
+
+
+def _arp_prose_names(text: str) -> list:
+    """The backticked ARP-style names inside a run of prose, in order."""
+    return re.findall(r"`([A-Za-z0-9_.]+)`", text)
+
+
+class ReadmeArpTableTest(unittest.TestCase):
+    """The manual's ARP half is the parameter table, row for row, count for count.
+
+    SPEC 8 makes ``render/advrender/params.py`` the single authority, and
+    ``test_the_protocol_arp_keys_equal_the_parameter_table`` already holds ``cli/protocol.py``'s
+    spelled-out key list to it.  The page a person actually reads was outside both pins: a key could
+    join the table, gain a panel row, gain a verb, and be missing from the manual, or be in the
+    manual with a default the table no longer ships.  Both directions are failures here, and each
+    names the key and the cell, because "the docs drifted" is not a message that says what to edit.
+
+    The prose claims are pinned with the rows rather than apart from them.  The manual counts keys,
+    groups, switches and gated rows in sentences, and a number in a sentence is the kind of claim
+    that stays true for months and then does not.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        from atreeviewer.render.advrender import params as arp_params
+        cls.params = arp_params
+        cls.rows = _readme_arp_rows()
+        cls.prose = _source(README)
+
+    def test_the_published_rows_are_the_parameter_table(self):
+        params = self.params
+        published = [row[0] for row in self.rows]
+        declared = list(params.ARP_PARAM_NAMES)
+        missing = [name for name in declared if name not in published]
+        self.assertEqual(
+            missing, [],
+            "render/advrender/params.py declares %s and README.md's ARP table has no row for it -- "
+            "a key the panel shows and `arp` accepts must be in the manual" % ", ".join(missing))
+        extra = [name for name in published if name not in declared]
+        self.assertEqual(
+            extra, [],
+            "README.md's ARP table publishes %s, which the parameter table does not answer"
+            % ", ".join(extra))
+        self.assertEqual(
+            published, declared,
+            "README.md lists the ARP keys in an order the table does not: have %s, want %s -- the "
+            "manual says its order is the declaration order, which is the panel's group order"
+            % (", ".join(published), ", ".join(declared)))
+
+        problems = []
+        for name, kind, default, values in self.rows:
+            spec = params.spec(name)
+            if kind != spec.kind:
+                problems.append("%s: published kind %s, table kind %s" % (name, kind, spec.kind))
+                continue
+            if spec.kind == params.BOOL:
+                want = "true" if spec.default else "false"
+                if default != want:
+                    problems.append("%s: published default %s, table default %s"
+                                    % (name, default, want))
+                if values != "true \\| false":
+                    problems.append("%s: a bool row publishes its two spellings, got %s"
+                                    % (name, values))
+            elif spec.kind == params.FLOAT:
+                shown = _arp_cell_numbers(default)
+                if len(shown) != 1 or abs(shown[0] - float(spec.default)) > 1e-9:
+                    problems.append("%s: published default %s, table default %s"
+                                    % (name, default, params.format_value(name, spec.default)))
+                parts = values.split(_ARP_STEP_WORD)
+                if len(parts) != 2:
+                    problems.append("%s: a float row reads a range, the step separator and a step, "
+                                    "got %s" % (name, values))
+                    continue
+                bounds, step = _arp_cell_numbers(parts[0]), _arp_cell_numbers(parts[1])
+                if len(step) != 1 or abs(step[0] - float(spec.step)) > 1e-9:
+                    problems.append("%s: published step %s, table step %s"
+                                    % (name, parts[1], params.format_value(name, spec.step)))
+                want = [float(spec.minimum), float(spec.maximum)]
+                if len(bounds) != 2 or any(abs(a - b) > 1e-9 for a, b in zip(bounds, want)):
+                    problems.append("%s: published range %s, table range %s..%s"
+                                    % (name, parts[0],
+                                       params.format_value(name, spec.minimum),
+                                       params.format_value(name, spec.maximum)))
+                if ".." not in parts[0]:
+                    problems.append("%s: the range cell lost its '..': %s" % (name, parts[0]))
+            elif spec.kind in (params.COUNT, params.MODE):
+                spelled = [t.strip() for t in values.split("/")]
+                want = [params.format_value(name, choice) for choice in spec.choices]
+                if spelled != want:
+                    problems.append("%s: published choices %s, table choices %s"
+                                    % (name, "/".join(spelled), "/".join(want)))
+                if default not in want:
+                    problems.append("%s: published default %s is not one of the table's choices"
+                                    % (name, default))
+            else:  # color, direction: three components, compared as numbers.
+                shown = _arp_cell_numbers(default)
+                want = [float(c) for c in spec.default]
+                if len(want) != 3 or len(shown) != 3 or any(
+                        abs(a - b) > params.VECTOR_EPSILON for a, b in zip(shown, want)):
+                    problems.append("%s: published default %s, table default %s"
+                                    % (name, default, params.format_value(name, spec.default)))
+                if spec.kind == params.COLOR and "0..1" not in values:
+                    problems.append("%s: a colour row states its 0..1 bound, got %s" % (name, values))
+                if spec.kind == params.DIRECTION and _arp_cell_numbers(values):
+                    problems.append("%s: a direction row states no bound, got %s" % (name, values))
+        self.assertEqual(
+            problems, [],
+            "README.md's ARP table no longer matches render/advrender/params.py:\n  "
+            + "\n  ".join(problems))
+
+    def test_the_prose_counts_match_the_table(self):
+        params = self.params
+        bools = [name for name in params.ARP_PARAM_NAMES
+                 if params.spec(name).kind == params.BOOL]
+        gated = list(params.gated_names())
+        on = [name for name in bools if params.spec(name).default]
+        enable_switches = [name for name in on if name.endswith(".enable")]
+        off = [name for name in bools if not params.spec(name).default]
+
+        claim = _ARP_KEYS_CLAIM.search(self.prose)
+        self.assertIsNotNone(
+            claim, "README.md no longer states how many keys the ARP parameter table holds")
+        self.assertEqual(
+            int(claim.group(1)), len(params.ARP_PARAM_NAMES),
+            "README.md's key count is %s and the table declares %d"
+            % (claim.group(1), len(params.ARP_PARAM_NAMES)))
+
+        claim = _ARP_GROUPS_CLAIM.search(self.prose)
+        self.assertIsNotNone(
+            claim, "README.md no longer states how many groups ``params.ARP_GROUPS`` has")
+        self.assertEqual(
+            int(claim.group(1)), len(tuple(params.ARP_GROUPS)),
+            "README.md's group count is %s and the table declares %d"
+            % (claim.group(1), len(tuple(params.ARP_GROUPS))))
+
+        claim = _ARP_GATE_CLAIM.search(self.prose)
+        self.assertIsNotNone(
+            claim, "README.md no longer states which rows have an upstream switch")
+        self.assertEqual(
+            (int(claim.group(1)), int(claim.group(2)), claim.group(3)),
+            (len(params.ARP_PARAM_NAMES), len(gated), params.MASTER_KEY),
+            "README.md's gate sentence is out of date: it claims %s keys and %s with an upstream "
+            "besides `%s`, and params.ARP_GATES has %d keys of %d with upstreams"
+            % (claim.group(1), claim.group(2), claim.group(3), len(gated),
+               len(params.ARP_PARAM_NAMES)))
+
+        claim = _ARP_TRUE_CLAIM.search(self.prose)
+        self.assertIsNotNone(claim, "README.md no longer counts the switches that ship on")
+        self.assertEqual(
+            (_CN_NUMERALS.get(claim.group(1)), int(claim.group(2))), (len(bools), len(on)),
+            "README.md's bool sentence counts its switches and its true defaults as %s and %s "
+            "while the table has %d bool keys of which %d default to true"
+            % (claim.group(1), claim.group(2), len(bools), len(on)))
+
+        claim = _ARP_ENABLE_CLAIM.search(self.prose)
+        self.assertIsNotNone(claim, "README.md no longer names the `*.enable` rows that ship on")
+        self.assertEqual(
+            (int(claim.group(1)), _arp_prose_names(claim.group(2))),
+            (len(enable_switches), [name.split(".")[0] for name in enable_switches]),
+            "README.md's `*.enable` list is %s and the table ships on %s"
+            % (", ".join(_arp_prose_names(claim.group(2))),
+               ", ".join(name.split(".")[0] for name in enable_switches)))
+
+        claim = _ARP_OFF_CLAIM.search(self.prose)
+        self.assertIsNotNone(claim, "README.md no longer names the switches that ship off")
+        self.assertEqual(
+            (_CN_NUMERALS.get(claim.group(1)), _arp_prose_names(claim.group(2))), (len(off), off),
+            "README.md's ship-off sentence lists %s and the table's false bool defaults are %s"
+            % (", ".join(_arp_prose_names(claim.group(2))), ", ".join(off)))
+
+    def test_the_claimed_inert_rows_are_the_marked_rows(self):
+        """The gated rows the manual enumerates, in the state it says it enumerated them in.
+
+        The sentence used to claim the list was what the shipped state marks, and the shipped state
+        is ``enable`` off -- where 48 of 49 rows are dim and the ten named rows are not among them as
+        a distinct set.  Both counts are pinned now, so the sentence has to say which state it means.
+        """
+        params = self.params
+        claim = _ARP_INERT_CLAIM.search(self.prose)
+        self.assertIsNotNone(
+            claim, "README.md no longer enumerates the rows ``arp enable`` alone leaves inert")
+        named = _arp_prose_names(claim.group(2))
+        want = list(params.inert_names({**params.defaults(), params.MASTER_KEY: True}))
+        self.assertEqual(
+            (int(claim.group(1)), named), (len(want), want),
+            "README.md marks %d rows (%s) with `enable` up and the table holds back %d (%s)"
+            % (int(claim.group(1)), ", ".join(named), len(want), ", ".join(want)))
+
+        claim = _ARP_INERT_OFF_CLAIM.search(self.prose)
+        self.assertIsNotNone(
+            claim, "README.md no longer states how many rows the shipping default holds back")
+        want = list(params.inert_names(params.defaults()))
+        self.assertEqual(
+            int(claim.group(1)), len(want),
+            "README.md claims %s rows are inert at the shipped default and the table holds back %d"
+            % (claim.group(1), len(want)))
+        self.assertNotIn(
+            params.MASTER_KEY, want,
+            "the master switch is counted as inert, so the manual's exception sentence is wrong")
+
+    def test_the_command_rows_publish_the_grammar_they_answer(self):
+        """The two rows this wave owns say what ``protocol.py`` says, and list the same universe.
+
+        ``ManualVerbTableTest`` pins the verb names; the usage cells were left to prose because the
+        manual condenses ``pick``.  ``arp`` and ``tab`` are not condensed -- their cells are the
+        grammar string -- so the keys and the tab kinds a person reads are the ones the parser
+        answers, with no fourth list to keep in step.
+        """
+        for verb in ("arp", "tab"):
+            usage = dict((name, u) for name, u, _doc in protocol.COMMANDS)[verb]
+            self.assertEqual(
+                _readme_cell(verb), usage,
+                "README.md's `%s` row and atreeviewer/cli/protocol.py's usage string drifted:\n"
+                "  have: %s\n  want: %s" % (verb, _readme_cell(verb), usage))
+        window = _constants(os.path.join(ROOT, "atreeviewer", "ui", "main_window.py"))
+        kinds = re.search(r"new <([a-z_|]+)>", _readme_cell("tab"))
+        self.assertIsNotNone(
+            kinds, "README.md's `tab` row no longer lists the kinds inside new <...>")
+        self.assertEqual(
+            kinds.group(1).split("|"), list(window["TAB_KINDS"]),
+            "README.md offers the tab kinds %s and ui/main_window.py registers %s"
+            % (kinds.group(1), ", ".join(window["TAB_KINDS"])))
+        arp_cell = _readme_cell("arp")
+        for spelling in ("reset", "[key]", "[value]"):
+            self.assertIn(
+                spelling, arp_cell,
+                "README.md's `arp` row stopped publishing the `%s` form the verb answers" % spelling)
 
 
 if __name__ == "__main__":  # pragma: no cover
