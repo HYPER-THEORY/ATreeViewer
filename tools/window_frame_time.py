@@ -1,6 +1,7 @@
 """Real-window frame cost: where the wall clock of one on-screen frame goes.
 
-Opens a genuine MainWindow on the native Qt platform (QT_QPA_PLATFORM removed),
+Opens a genuine MainWindow on the native Qt platform (:func:`claim_environment` removes
+QT_QPA_PLATFORM for the run, and nothing else in this file touches the process environment),
 loads tier D, names one representation for every node of the framing, enables ARP, drives a
 continuous orbit with real QMouseEvents through the widget's own event route, and times every door
 between "pump timer fired" and "the widget repainted".  Everything is a runtime
@@ -82,16 +83,33 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
-os.environ.pop("QT_QPA_PLATFORM", None)
-os.environ.pop("QT_QPA_PLATFORM_OFFSCREEN", None)
 # The asset tree lives in the main checkout while a worktree only holds code, so the
 # exported ATREEVIEWER_ASSETS wins and ROOT/assets is the fallback for a run from the
-# checkout itself.  Resolved before the setdefault, otherwise the fallback is advertised
-# to the package as if it were the caller's choice.
+# checkout itself.  Both the Qt pops and the asset default are an act of the run, not of
+# the import: see :func:`claim_environment`.
 ASSETS = os.environ.get("ATREEVIEWER_ASSETS") or os.path.join(ROOT, "assets", "yoshino_cherry_01")
-os.environ.setdefault("ATREEVIEWER_ASSETS", ASSETS)
 ASSET = os.path.join(ASSETS, "Tree_Yoshino_Cherry_01_D.atree")
 OUT = os.path.join(ROOT, "cache", "lag")
+
+
+def claim_environment():
+    # type: () -> None
+    """Set the process environment this instrument needs -- for a CLI run only.
+
+    Called from :func:`main`, never at import, because both of its edits poison a process that
+    merely wanted to read a helper out of this file.  The Qt pops exist because the instrument
+    opens a *native* window, so an exported ``QT_QPA_PLATFORM=offscreen`` has to go for the run;
+    done at import, they hand every later test of the same process a real platform.  The asset
+    default exists because ``assets/`` is gitignored, and advertising ``<worktree>/assets`` to the
+    package makes :func:`atreeviewer._deps.assets_dir` answer with a directory that does not
+    exist, which is a choice the caller never made.  Measured on ``task-arp3``: the instrument is
+    loaded in ``setUpClass`` of ``tests.test_advrender_viewport_pump``, that suite runs before
+    ``tests.test_core_format`` inside one selftest process, and two asset cases that pass alone
+    turned into ``False is not true`` and ``0 != 4`` for the whole run.
+    """
+    os.environ.pop("QT_QPA_PLATFORM", None)
+    os.environ.pop("QT_QPA_PLATFORM_OFFSCREEN", None)
+    os.environ.setdefault("ATREEVIEWER_ASSETS", ASSETS)
 
 REC = {}       # label -> [total_ms, calls, max_ms, [per-call ms]]
 EV = {}        # event lists (paint times, tick starts, present latency)
@@ -935,6 +953,7 @@ def main():
     ap.add_argument("--shot", default="")
     ap.add_argument("--tag", default="run")
     args = ap.parse_args()
+    claim_environment()
     arp = args.arp == "on"
 
     from PySide6.QtCore import Qt, QTimer

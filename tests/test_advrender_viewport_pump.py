@@ -542,6 +542,37 @@ def _instrument():
     return module
 
 
+def _ceiling_instrument():
+    """``tools/gpu_frame_time.py`` read for its constants, with no device and no frame.
+
+    Loaded by path like its sibling rather than by name: ``tests/test_static_checks.py`` keeps
+    ``tests/`` out of ``tools/`` by reading ``import`` statements, and a test that typed
+    ``from tools import gpu_frame_time`` to check one constant was a test that broke the boundary
+    it was there to demonstrate.  It did -- ``test_the_selftest_does_not_launch_the_visual_acceptance_tool``
+    failed on ``task-arp3`` over exactly that line.
+    """
+    path = os.path.join(_PKG_ROOT, "tools", "gpu_frame_time.py")
+    spec = importlib.util.spec_from_file_location("gpu_frame_time", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["gpu_frame_time"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _restore_environ(saved):
+    # type: (dict) -> None
+    """Put the process environment back the way a snapshot found it.
+
+    Diffed rather than cleared, because ``os.environ`` is the object the rest of the process holds,
+    and a probe that pins a leak must not become one itself.
+    """
+    for name in [n for n in list(os.environ) if n not in saved]:
+        os.environ.pop(name, None)
+    for name, value in saved.items():
+        if os.environ.get(name) != value:
+            os.environ[name] = value
+
+
 class TestInstrumentFramesWhatItLabels(unittest.TestCase):
     """A window run that arms fewer nodes than it draws is refused, not published.
 
@@ -674,13 +705,10 @@ class TestInstrumentNamesItsOwnNumbers(unittest.TestCase):
     def test_the_certified_extents_are_read_from_the_ceiling_instrument(self):
         """An extent written twice is an extent that drifts, so the window asks the other tool."""
         named, source = self.wft.certified_extents()
-        try:
-            from tools import gpu_frame_time as gft
-        except Exception:  # noqa: BLE001 - the fallback is the point of the other branch
-            self.assertEqual(source, "local copy", named)
-            return
+        gft = _ceiling_instrument()
         self.assertEqual(source, "gpu_frame_time.ACCEPTANCE_SIZES", named)
         self.assertEqual(named, [str(s) for s in gft.ACCEPTANCE_SIZES], named)
+        self.assertEqual(len(named), len(gft.ACCEPTANCE_SIZES), "an extent was dropped by the x filter")
 
     def test_an_idle_paced_baseline_is_not_reported_as_a_cost(self):
         """The 16.6 ms ARP-off figure is a timer, and the record is now the thing that says so."""
@@ -738,6 +766,64 @@ class TestInstrumentNamesItsOwnNumbers(unittest.TestCase):
         self.assertEqual(out["stages_delta"], {}, out)
         self.assertEqual(out["arp_frames"], 0, out)
 
+
+class TestInstrumentKeepsTheProcessItMeasures(unittest.TestCase):
+    """Loading the window instrument reads a process; it does not edit one.
+
+    The delivered self test runs every suite inside a single interpreter, and this file loads the
+    tool from a ``setUpClass``.  The tool used to end that import by removing ``QT_QPA_PLATFORM``
+    and by advertising ``<worktree>/assets/yoshino_cherry_01`` as ``ATREEVIEWER_ASSETS`` -- a
+    directory that cannot exist, because ``assets/`` is gitignored and lives only in the main
+    checkout.  :func:`atreeviewer._deps.assets_dir` trusts an override without asking whether it is
+    there, so every later suite in that process was pointed at a dead path: the two
+    ``tests.test_core_format.DepsTest`` asset cases passed alone (``Ran 186 tests ... OK`` with the
+    variable unset, because discovery walks up to the real checkout) and failed inside the run, as
+    ``False is not true`` for the directory and ``0 != 4`` for the asset count.  Both edits belong
+    to :func:`window_frame_time.claim_environment` now, which :func:`main` calls and an import does
+    not, and ``tests/harness.py`` restores the environment between suites so the next offender
+    costs a printed line instead of a red tier.
+    """
+
+    def test_loading_the_instrument_writes_nothing_to_the_environment(self):
+        saved = dict(os.environ)
+        module = _instrument()
+        self.addCleanup(_restore_environ, saved)
+        self.assertEqual(sorted(saved), sorted(os.environ), "an import added or removed a variable")
+        for name in ("ATREEVIEWER_ASSETS", "QT_QPA_PLATFORM", "QT_QPA_PLATFORM_OFFSCREEN"):
+            self.assertEqual(saved.get(name), os.environ.get(name), name)
+        self.assertTrue(callable(module.claim_environment), "the run still has a door to edit it")
+
+    def test_the_asset_root_survives_the_import_for_the_next_suite(self):
+        """The consequence that mattered: an asset case may not depend on which suite ran first."""
+        from atreeviewer import _deps
+
+        saved = dict(os.environ)
+        try:
+            os.environ.pop("ATREEVIEWER_ASSETS", None)
+            before = _deps.assets_dir()
+            self.assertTrue(before.is_dir(), before)
+            _instrument()
+            after = _deps.assets_dir()
+            self.assertEqual(before, after, "importing an instrument moved the asset root")
+            self.assertTrue(after.is_dir(), after)
+            self.assertTrue(str(after).endswith(os.path.join("assets", "yoshino_cherry_01")), after)
+            self.assertEqual(len([p for p in after.glob("*.atree") if p.is_file()]), 4, after)
+        finally:
+            _restore_environ(saved)
+
+    def test_a_window_run_still_claims_the_environment_it_needs(self):
+        """Refusing to edit the environment at import must not cost the tool its own settings."""
+        module = _instrument()
+        saved = dict(os.environ)
+        try:
+            for name in ("ATREEVIEWER_ASSETS", "QT_QPA_PLATFORM", "QT_QPA_PLATFORM_OFFSCREEN"):
+                os.environ.pop(name, None)
+            module.claim_environment()
+            self.assertEqual(os.environ.get("ATREEVIEWER_ASSETS"), module.ASSETS)
+            self.assertNotIn("QT_QPA_PLATFORM", os.environ, "a native window needs the pop")
+            self.assertNotIn("QT_QPA_PLATFORM_OFFSCREEN", os.environ)
+        finally:
+            _restore_environ(saved)
 
 
 if __name__ == "__main__":

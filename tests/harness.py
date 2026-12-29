@@ -1365,10 +1365,60 @@ class SuiteResult(object):
         self.skipped = 0
         self.elapsed = 0.0
         self.notes: List[str] = []
+        #: Names of the process settings this suite had changed when it finished.  The harness
+        #: puts them back (see :func:`run_suite`), so a leak cannot turn a later suite red, but
+        #: it is printed rather than swallowed: a suite that edits the environment of a process it
+        #: shares with forty other suites is a suite that will be debugged at 3 a.m. by someone
+        #: else, and the only trace should not be a failing assertion in an unrelated file.
+        self.leaks: List[str] = []
 
     @property
     def ok(self) -> bool:
         return self.failed == 0 and self.errored == 0
+
+
+def process_state():
+    # type: () -> Tuple[Dict[str, str], str]
+    """What one suite is allowed to leave changed: nothing it can reach from inside a test."""
+    return dict(os.environ), _safe_cwd()
+
+
+def restore_process_state(state):
+    # type: (Tuple[Dict[str, str], str]) -> List[str]
+    """Undo a suite's process-wide edits and name them.
+
+    Diffed rather than wholesale reassigned, because ``os.environ`` is a live object the rest of
+    the process holds a reference to: clearing and refilling it runs an unsetenv for every
+    variable that a *child* helper had legitimately added, and it is slower than the few names
+    that ever differ.  A suite that genuinely wants the next suite to see a setting is a suite
+    that must say so out loud, and no suite in this tree does.
+    """
+    env, cwd = state
+    leaked = sorted(
+        [name for name in os.environ if name not in env]
+        + [name for name, value in env.items() if os.environ.get(name) != value]
+    )
+    for name in [str(n) for n in list(os.environ) if n not in env]:
+        os.environ.pop(name, None)
+    for name, value in env.items():
+        if os.environ.get(name) != value:
+            os.environ[name] = value
+    if _safe_cwd() != cwd:
+        leaked.append("<cwd>")
+        try:
+            os.chdir(cwd)
+        except OSError:
+            pass
+    return leaked
+
+
+def _safe_cwd():
+    # type: () -> str
+    """The working directory, or "" when it has been deleted under us."""
+    try:
+        return os.getcwd()
+    except OSError:
+        return ""
 
 
 class _TimedResult(unittest.TextTestResult):
@@ -1466,7 +1516,17 @@ class _NullStream(object):
 def run_suite(name: str, suite, budget: Optional[Budget] = None) -> SuiteResult:
     outcome = SuiteResult(name)
     started = time.perf_counter()
-    result = _Collector().run(suite)
+    #: Suites share one process, so a suite's environment is every later suite's environment.
+    #: ``tools/window_frame_time.py`` advertised ``<worktree>/assets`` on import (``assets/`` is
+    #: gitignored, so that path is a dead directory); loaded by
+    #: ``tests.test_advrender_viewport_pump``, it made two ``tests.test_core_format`` asset cases
+    #: fail in the delivered run and pass alone.  Restoring here is the harness's own guarantee --
+    #: the tool was fixed too, but the next offender must cost one printed line, not a red tier.
+    state = process_state()
+    try:
+        result = _Collector().run(suite)
+    finally:
+        outcome.leaks = restore_process_state(state)
     outcome.elapsed = (time.perf_counter() - started) * 1000.0
     outcome.rows = list(result.rows)
     outcome.failed = len(result.failures)

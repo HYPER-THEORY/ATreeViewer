@@ -1168,6 +1168,15 @@ def run_suites(
         )
         for note in outcome.notes:
             stream.write("      %s\n" % note)
+        #: A suite that edited the shared process is named here and then edited back by
+        #: :func:`harness.run_suite`.  Nothing reads this line to decide a tier: it exists so the
+        #: next instrument that advertises a gitignored ``assets/`` directory on import costs one
+        #: printed sentence instead of two failing cases in an unrelated file.
+        if getattr(outcome, "leaks", None):
+            stream.write(
+                "      suite %s changed the process (%s) and the harness restored it\n"
+                % (name, ", ".join(outcome.leaks))
+            )
         if budget.exceeded():
             strand(results, names[index + 1:])
             raise harness.BudgetExceeded(
