@@ -2022,16 +2022,23 @@ class ArpVisibilityIndexedTest(unittest.TestCase):
 class ArpVisibilityCellTest(unittest.TestCase):
     """``vis.cells``: the box cull, the one indirect draw, and what the other two give up.
 
-    ``tools/gpu_frame_time.py`` prices the voxel arm's visibility span at 0.027 ms per million
-    index slots SUBMITTED -- flat across 84,116,124, 48,467,088 and 23,013,612 slots on three
-    certifying cells, which is 0.0269, 0.0272 and 0.0275 -- and barely moves with resolution, so
-    the only lever on that millisecond is submitting fewer primitives. The primitives worth not
-    submitting are the boxes that cannot reach a sample: project a box's eight corners, take their
-    screen bounds, and ask whether an integer sample centre of the single sample ``rgba32uint``
-    target lies inside. If none does, no triangle of the box can store an id or write a depth, so
-    whether it is drawn leaves the same bytes. ``cache/mine4/subtexel.py`` runs that arithmetic in
-    numpy against the live draw set and keeps 196,479 of the reference frame's 2,336,559 boxes:
-    91.6% of what this pass submits today cannot write a texel.
+    The span is linear in the index slots SUBMITTED and barely moves with resolution, so the only
+    lever on that millisecond is submitting fewer primitives. The primitives worth not submitting
+    are the boxes that cannot reach a sample: project a box's eight corners, take their screen
+    bounds, and ask whether an integer sample centre of the single sample ``rgba32uint`` target
+    lies inside. Measured on the live asset with the switch off, the voxel arm's visibility pass
+    costs 2.2825 ms and the whole frame 3.4519 ms; with it on, 0.3676 ms of raster plus 0.5383 ms
+    of cull and 2.0654 ms of frame, over 2,336,559 boxes offered across 292 rows (the same
+    instrument, 1280x720, tier D leaves, nine samples, both cells certified). The 91.6% survivor
+    share an earlier cut of this docstring quoted was never reproduced and did not divide by the
+    slot counts it was quoted beside, so it is gone; ``cell_boxes`` is what the stage reports.
+
+    What this class does NOT hold is the byte claim. The reference frame with the cull on differs
+    from itself at the same camera by 7 to 23 texels, and from the cull off by 16 to 29, while the
+    cull off differs from itself by none -- see the ``vis.cells`` description in ``params.py``.
+    ``test_frame_is_byte_identical_when_rendered_twice`` below is a three box analytic scene, which
+    has no coplanar pair dense enough to show the ordering effect, so passing it is not evidence
+    that the form is result preserving on a bake.
 
     These cases hold the shape of the lever on a machine that compiles nothing: which rows are
     eligible, that an eligible row leaves the other two rasters instead of being drawn twice,
