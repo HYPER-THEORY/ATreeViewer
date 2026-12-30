@@ -9385,3 +9385,83 @@ gpu-evidence、烘焙清单与真值表的生成器，还有运行日志的记�
 的处置记录表，那些计数就出自这里；`tests/**` 和 `tools/**` 则在注释里引用已退役
 的探针路径，还有一处运行期的拒绝字符串也点名了它们。两者都不在本轮范围之内，所以
 只报给负责人去核对处理，不在这里动手改。
+
+## 10.114 九条形制律落成一道可跑的仪器：`tests/test_arp_ui_rules.py`（38 例），阈值取实测，欠账登记在 KNOWN_PENDING
+
+**本节只登记仪器，不改写任何产品事实。** 10.113 立了律，本节立的是"律回不去"那一半：
+owner dev7 把评审提出的九条 UI 形制律逐条写成断言，落在新文件
+`tests/test_arp_ui_rules.py`（38 例，本机 3.4 s 跑完）。九条律的正文与归属仍在 10.113 与
+本轮评审里，本节不重述，只记三件仪器事实：量出来的阈值、为什么必须起一个 Qt 子进程、
+以及今天仍然欠着的 14 条。
+
+**一、阈值是量出来的，不是挑出来的**（2026-12-30，`QT_QPA_PLATFORM=windows`，PySide6
+6.11.2，style `QStyleSheetStyle`，DPR 1.75，四块面板按出厂排法挂进 `MainWindow`，
+`FakeController(0)`，把窗口压到它自己接受的最小值）：
+
+- `MIN_VIEWPORT_W = 614`：窗口最小 743 px → ARP dock 650 px → `scroll.minimumWidth()`
+  626 px → viewport 614 px，而最宽的一行 `light.dir` 的 `minimumSizeHint().width()` 恰好
+  也是 614 px。这块板今天是"刚好放得下"，所以这道门禁是天花板，不是对现状的赞美。
+- `MIN_WINDOW_W = 743`：面板开始要更多宽度时，最先动的不是行而是窗口边框，所以这一条单独
+  钉住，红的时候说的是"面板开始花帧的宽度了"。
+- `LABEL_LIMIT = 17`：50 行 label 实测 8 到 17 字符，最长三条是 `GTAO Height Scale`、
+  `Contact Thickness`、`Ambient Intensity`。钉在测量值而不是留余量：留了余量的天花板，
+  第一次挡路时就会被抬上去。
+- `RADIUS_DECLARATIONS = 52`：`theme.build_qss()` 里 `border-radius` 的声明条数，实测 52 条
+  全为 0。断言写成"不少于 52 且无一条非零"，因为一张空表也能让"没有非零值"通过。
+- `SPIN_MIN_W = 96`：40 个数字框今天 `minimumWidth()` 全是 0，画出来是 110/116/123/129/135/
+  136/144 七种宽度。96 在"今天画出来的最窄"之下、在 `-16.000` 放不下之上，所以它拦得住一个
+  真写下的下限，也不会被"把框缩到一起"糊过去。
+- `PROSE_LABEL_LIMIT = 0`：建好的面板上可见的散文 label 实测 3 条，137、120 与 246 字符。
+
+**二、几何断言得起子进程，而且得起在 `windows` 插件上。** 本文件自己不 import PySide6：
+contract 7 把 Qt 关在 ui 层与白名单测试里，`tests/test_static_checks.py` 的
+`QT_ALLOWED_FILES` 逐条枚举，本文件不在其上也不得自行加列；同一条门禁还禁止 `tests/**`
+触达 `tools/**`，所以 10.113 给人看的那台截图仪器 `tools/arp_ui_shot.py` 不能被测试复用。
+办法是起一个子进程，只 import 产品模块，量一次 `MainWindow` 加三块窄板，打一份 JSON：
+一次约 2.7 s，38 例共享同一份。offscreen 插件上同一块板量到 707 px 而不是 614 px，所以凡是
+拿宽度说事的例子在非 `windows` 平台上 `skipTest` 而不是改口——10.23 说得很清楚，跳过的
+门禁不是通过的门禁。
+
+**三、`KNOWN_PENDING` 是工单，不是豁免表。** 面板此刻正被别的 owner 重写，一道在今天的
+main 上直接发红的门禁报的是噪声而不是缺陷，于是每条欠账登记为 `(gate, key, owner, why)`，
+`why` 必须带一个数或一个文件名：
+
+| gate | 条数 | owner 槽位 | 实测到的欠账 |
+|-----|-----|-----------|------------|
+| `numeric-size` | 1 | dev7 / arp-ui-widgets | 40 个数字框 `minimumWidth()` 全为 0，画出七种宽度 |
+| `spin-arrow` | 1 | dev3 / arp-ui-theme | 表里摆了 7x4 的箭头格而无人画，`row_float.png` 是一段灰条 |
+| `prose` | 3 | dev6 / arp-ui-prose | 137 / 120 / 246 字符三段，用户点名要逐字删掉的那三段 |
+| `tooltip` | 1 | dev6 / arp-ui-prose | 活的 docked 面板上 189 条 tooltip 有 117 条超 80，最长 302 |
+| `hint-jargon` | 3 | dev6 / arp-ui-params | `shadow.mode`、`shadow.blocker`、`tone.operator` 的 hint 把 token 写成存储小写 |
+| `display-token` | 2 | dev7 / arp-ui-widgets | 两个 mode 下拉显示 3 条与 4 条小写 token，而同板 AO 组打印 GTAO/DFAO/TAA |
+| `wheel` | 3 | dev7 / arp-ui-widgets、dev3 | `advanced_render.py:864` 裸 `QSlider`、`:855` 裸 `QCheckBox`、`material_editor.py:701` 裸 `QCheckBox` |
+
+名单的形状本身也是被断言的：
+
+- key 里不带行号。一次修好把调用挪六行，不该同时既解锁又变陈旧。
+- `PendingAllowListTest.test_every_parked_case_is_still_something_the_product_owes` 反向核查
+  每一条：欠账修好了而名单还留着，这条例子就红。抄的是
+  `tests/test_static_checks.py` 对 `QT_ALLOWED_FILES` 那条 stale 断言的形状。
+- 部分修好不算修好。数字框若统一到一个正的但小于 96 的下限，产生的是
+  `panel:spin-floor-too-small:<n>` 这个不在名单里的 key，门禁照红，逼一次讨论而不是放行。
+- gate 名不许打错。`_asserted_gates()` 扫本文件里真正调过 `self.check("...")` 的名字，名单里
+  出现一个没人断言的 gate，就是给一条没在跑的规则开了豁免。
+- 没有条目的 gate——行宽、对齐、标题层级、圆角、调色板、箭头资产禁令、README 语法——今天
+  就是绿的，一条豁免都不带。
+
+**本节登记的未落地产品改动**（只描述，动手的是各自 owner，本文件一行产品代码都没改）：
+`advanced_render.py` 的裸 `QSlider` 与裸 `QCheckBox` 换成 10.53 那个形状的 wheel-safe 子类
+（override `wheelEvent` 调 `ignore()`，再落一个 `Qt.StrongFocus` 摘掉 `Qt.WheelFocus`）；
+spin 箭头要么由一个 spin 子类自己画，要么把 `QSpinBox::up-arrow`/`::down-arrow` 两个块从
+表里撤掉让基础样式继续画；三段散文删掉，惰性改走状态栏与 tooltip；两个 mode 下拉的
+`itemText` 走 `arp_strings.display_token` 而 `itemData` 一字不动；tooltip 改喂
+`params.hint()` 而不是 `spec.description`；`material_editor.py:701` 是同一形制在 ARP 之外的
+最后一处。
+
+**门禁自查。** 本节改的是 `docs/CONTRACT.md`，按 10.93 跑 `py tools/_rename.py --gate`。
+对外文案冻结未被触发：本轮只加了一个测试模块与本节文字，`tests/test_model_strings.py` 的
+`FROZEN_FINGERPRINT` 仍是 `fe5c0f5795d7c22d`，该套件 55 例全过，所以 10.98 的再冻结不需要
+随本节落地。全量 61 套件 3072 pass / 5 fail：4 条在 `test_advrender_panel`（10.113 的活还没
+收完），1 条是 `test_ui_docks` 的
+`TestMainWindow.test_the_status_line_names_an_asset_the_window_never_loaded`——把本文件整个
+移出 `tests/` 再跑同一条仍然红，是这台机器上的既有抖动，报给 UI owner，不在本节范围内。
