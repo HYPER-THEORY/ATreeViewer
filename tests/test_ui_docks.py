@@ -1123,6 +1123,122 @@ class TestDockManager(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# the width floor a scrolling panel hides (ruling 10.116)
+# ---------------------------------------------------------------------------
+
+class TestPanelWidthFloor(unittest.TestCase):
+    """The Advanced Render panel cannot be stood in a width where its own rows are cut off.
+
+    The defect this guards is not a ratio: the panel is a ``QScrollArea`` with the horizontal bar
+    switched off, so a row that demands more than the viewport paints into loses its right-hand
+    controls silently.  A scroll area answers ``minimumSizeHint`` with its own chrome, so nothing
+    that asked the panel how wide it must be could see the demand -- a dock, a splitter, a grab.
+    Every assertion here is a *relation* between the panel's rows and the room it was given, so the
+    guard survives a row being restyled narrower or wider; it never names a pixel count.
+    """
+
+    def setUp(self):
+        self.app = _app()
+        self.settings = _fresh_settings()
+        self.addCleanup(self.settings.clear)
+
+    def tearDown(self):
+        _pump()
+        _destroy(getattr(self, "window", None))
+        self.window = None
+        _pump()
+
+    def _arp(self):
+        from atreeviewer.ui.advanced_render import AdvancedRenderTab
+        return AdvancedRenderTab(controller=None)
+
+    def _over_viewport(self, tab):
+        """Row keys whose own demand is wider than the viewport they were handed."""
+        viewport = int(tab.scroll.viewport().width())
+        out = []
+        for key in tab._order:
+            row = tab._rows.get(key)
+            if row is None:
+                continue
+            if int(row.host.minimumSizeHint().width()) > viewport:
+                out.append(key)
+        return out, viewport
+
+    def _demand(self, tab):
+        """What the panel's rows ask for, which is what the viewport has to hand them.
+
+        The floor written on the scroll area is this figure *plus* the frame and the vertical bar, so
+        the room a row actually paints into is the demand, not the floor -- asserting the viewport
+        reaches the floor would demand the same pixels twice and fail on the honest bar's width.
+        """
+        return int(tab.host.minimumSizeHint().width())
+
+    def test_the_panel_writes_its_own_row_floor(self):
+        """The floor is the measured demand plus what the frame and the bar take, not a literal."""
+        tab = self._arp()
+        try:
+            demand = self._demand(tab)
+            chrome = 2 * int(tab.scroll.frameWidth())
+            if tab.scroll.verticalScrollBarPolicy() != Qt.ScrollBarAlwaysOff:
+                chrome += int(tab.scroll.verticalScrollBar().sizeHint().width())
+            self.assertGreater(demand, 0, "the body asked for nothing at all")
+            self.assertEqual(tab.row_floor_width(), demand + chrome)
+            self.assertEqual(tab.scroll.minimumWidth(), tab.row_floor_width())
+            # The tab's own minimum carries the floor plus its margins, which is what lets any
+            # container -- not only DockManager -- refuse to stand it narrower.
+            self.assertGreaterEqual(tab.minimumSizeHint().width(), tab.row_floor_width())
+        finally:
+            _destroy(tab)
+
+    def test_a_narrower_show_is_refused_rather_than_painted_past(self):
+        """Asking the panel for a width below its floor does not buy a clipped panel."""
+        tab = self._arp()
+        try:
+            demand = self._demand(tab)
+            tab.resize(max(1, demand // 3), 780)
+            tab.show()
+            _pump(10)
+            over, viewport = self._over_viewport(tab)
+            self.assertGreaterEqual(tab.width(), tab.minimumSizeHint().width(),
+                                    "the panel was stood narrower than its own floor")
+            self.assertGreaterEqual(viewport, demand,
+                                    "the viewport kept the narrow width instead of the floor")
+            self.assertEqual(over, [], "rows lose their right-hand controls at viewport %d"
+                             % viewport)
+        finally:
+            tab.hide()
+            _destroy(tab)
+
+    def test_the_dock_cannot_be_asked_below_the_floor(self):
+        """``resizeDocks`` cannot drive the ARP column under what its rows need, and the note says so."""
+        self.window = QMainWindow()
+        self.window.resize(1280, 800)
+        self.docks = DockManager(self.window, settings=self.settings)
+        self.window.show()
+        _pump()
+        placeholder = QWidget()
+        self.docks.add_tab("viewport", "Viewport", placeholder, tab_id="viewport:1")
+        tab = self._arp()
+        self.docks.add_tab("advanced_render", "Advanced Render", tab,
+                           tab_id="advanced_render:1")
+        self.docks.apply_layout_mode("tabs", persist=False)
+        _pump(12)
+        panel = self.docks.panel("advanced_render:1")
+        demand = self._demand(tab)
+        self.window.resizeDocks([panel], [max(1, demand // 3)], Qt.Horizontal)
+        _pump(12)
+        over, viewport = self._over_viewport(tab)
+        self.assertGreaterEqual(viewport, demand,
+                                "the dock took a width that clips its rows")
+        self.assertEqual(over, [])
+        landed = abs(int(panel.width()) - max(1, demand // 3)) <= BALANCE_SLACK_PX
+        if not landed:
+            self.assertTrue(self.docks.balance_note(),
+                            "a split the floors outranked was delivered without a note")
+            self.assertIn("advanced_render:1", self.docks.balance_note())
+
+
+# ---------------------------------------------------------------------------
 # main window
 # ---------------------------------------------------------------------------
 
