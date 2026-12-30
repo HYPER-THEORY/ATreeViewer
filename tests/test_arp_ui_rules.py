@@ -1,4 +1,4 @@
-"""The nine Advanced Render UI rules, written down as machine guards (owner: dev7).
+"""The nine Advanced Render UI rules, written down as machine guards (owner: dev1 / arp-ui-guards).
 
 Run it directly, no pytest::
 
@@ -10,17 +10,20 @@ them).  This file is the part of that order a machine can hold: every rule becom
 assertion, so a fix cannot quietly walk back, and the agents rewriting the panel get a
 checklist they can run against their own branch.
 
-Ten groups: the nine rules, one class each, plus the capture-parking premise underneath them
+Fourteen classes: the nine rules across twelve of them, the capture-parking premise, and the
+audit that keeps the debt list from outliving the debt
 
 ``RowWidthDemandTest`` -- rule 1
     A row may not demand more width than the panel is ever going to hand it.  The threshold
     is :data:`MIN_VIEWPORT_W`, measured off a live window rather than typed in, and the
     sharper half of the claim is that the panel must not *hide* that demand: the scroll area
-    has to carry it up into the layout, which is what the dock floor ruling 10.113 records
-    exists for.
+    has to carry it up into the layout, which is the dock floor ``dev5 / arp-ui-floor`` is
+    writing under ruling 10.116 (unclaimed here, and :data:`MIN_VIEWPORT_W` is the number it
+    has to keep).
 ``RowLabelLengthTest`` -- rule 2
     ``params.py`` is the one source of row labels, so a length ceiling is a rule and not a
-    wish.  :data:`LABEL_LIMIT` is pinned at the longest label the shortened table ships.
+    wish.  The ceiling it enforces is the table's own ``params.LABEL_LIMIT`` -- read from the
+    table, never restated here -- plus the pixel half a character count cannot express.
 ``StructuralAlignmentTest`` -- rule 3
     The name column is one constant wide, or it is not a column.  Checked twice: as source
     text (no per-row literal may set a width) and on live widgets (every row's label starts
@@ -45,8 +48,10 @@ Ten groups: the nine rules, one class each, plus the capture-parking premise und
     Kept as a source sweep so it stays independent of the behavioural cases the same ruling
     asked another owner for.
 ``NumericColumnTest`` -- rule 7
-    One field size, one column: every numeric field carries the same floor, and a float
-    row's box ends above the same pixel as a colour row's third box.
+    One field size, one column.  The numeric widgets are two roles -- a row's single value
+    field and a colour row's three axis cells -- so the column is pinned to one shared floor and
+    the group to one shared value, and a float row's box must end above the same pixel as a
+    colour row's third box.
 ``PaintedArrowTest`` -- rule 8
     ``QStyleSheetStyle`` stops delegating an arrow the moment a sheet names it, so an arrow
     is either painted by the widget or it is an empty box.  The sheet may not buy one from a
@@ -58,31 +63,47 @@ Ten groups: the nine rules, one class each, plus the capture-parking premise und
     a value.
 
 ``CaptureParkingTest`` -- the premise under rules 1, 2, 7 and 8
-    Not a review rule but the condition that lets their numbers be quoted at all: CONTRACT.md
-    10.114 forbids a measuring window over the owner's working screen, and this box's two
-    screens differ in density (primary 1.75, secondary 1.0).  The probe parks every top-level it
-    shows, records the screen *and* that screen's DPR, and the gate checks the record instead of
-    trusting the call that asked for the move.
+    Not a review rule but the condition that lets their numbers be quoted at all.  CONTRACT.md
+    10.114 forbids a measuring window from mapping on any screen -- the primary is the owner's
+    working surface, and this box's two screens differ in density (primary 1.75, secondary 1.0),
+    so a gate that measures on one and asserts against a grab from the other is comparing two
+    different renders.  The probe arms ``Qt.WA_DontShowOnScreen`` before every ``show()``, carries
+    the same application-wide net ``install_never_map`` puts on, records for each window the screen
+    it was pointed at, that screen's DPR and whether the platform window came back *mapped*, and
+    the gate reads the record instead of trusting the call that asked for the move.  A measurement
+    taken from a mapped window is worth 8 px more width than the panel has in the product, so
+    finding one reddens the suite rather than feeding a threshold.
 
 Why the live half runs in a child process
     Most of these rules are claims about laid-out pixels, so they need a real
     ``QApplication``, the real ``windows`` platform plugin (``offscreen`` answers different
-    sizes and would make the assertions lie) and the real ``QStyleSheetStyle``.  This module
-    deliberately never imports the binding itself: contract 7 keeps Qt inside the ui layer,
+    sizes and would make the assertions lie -- measured 2026-12-30 on this box: the same docked
+    panel reports a 704 px viewport and a 704 px widest row there against 614 px for both here,
+    because the plugin loads an empty font database) and the real ``QStyleSheetStyle``.  This
+    module deliberately never imports the binding itself: contract 7 keeps Qt inside the ui layer,
     ``tests/test_static_checks.py`` enforces that with an enumerated whitelist this file is
     not on and may not add itself to, and the same ruling keeps ``tools/**`` out of the self
     test path.  So one child boots Qt once, walks the panel twice and prints one JSON
     document -- which is also what makes this suite far cheaper than the screenshot
-    instrument whose numbers it mirrors.
+    instrument whose numbers it mirrors.  The child sets the platform variable inside its own
+    process and nowhere else: an ambient ``QT_QPA_PLATFORM=windows`` in the shell would override
+    every suite's ``setdefault("offscreen")`` and map a real window per test, and that is what
+    ended the two previous runs of this fleet.  Nothing it shows maps either -- see
+    ``CaptureParkingTest``.
 
 ``KNOWN_PENDING``
     The panel is being rewritten right now by other owners, so a guard that went red on
     today's main would be noise rather than a report.  Every case this tree still owes is
-    parked in one allow-list below, each entry naming its gate, its owner slot and the
-    measurement it came from, and ``PendingAllowListTest`` turns any entry that has already
-    been fixed back into a failure.  A parked entry is a gate that is not yet holding, and
-    10.23 is explicit that a skipped gate is not a passed one: the list is the work order,
-    and this suite is green only for as long as the list is exactly the debt.
+    parked in one allow-list below, each entry naming its gate, the offender key the gate
+    prints, the owner slot whose change closes it, the contract number that makes it a
+    requirement, and the measurement it came from.  A parked finding does not read as a pass:
+    :meth:`_Guard.check` keeps the full assertion, fails on any *unparked* offender, and hands a
+    parked one to ``harness.skip_blocked``, so the run's own blocked-tests table lists the case
+    with its owner and ruling (CONTRACT.md 10.23: a gate that is not being fed is not a gate
+    that passed).  ``PendingAllowListTest`` closes the other end: an entry whose defect has been
+    fixed stays in the list only long enough to fail, because a stale row would turn a gate that
+    now runs into one that skips.  The list is the work order, and this suite is honest only for
+    as long as the list is exactly the debt.
 """
 
 from __future__ import annotations
@@ -102,6 +123,7 @@ for _entry in (ROOT, HERE):
     if _entry not in sys.path:
         sys.path.insert(0, _entry)
 
+import harness  # noqa: E402  (skip_blocked: the run's own blocked-tests ledger, contract 9.4)
 from atreeviewer.ui import theme  # noqa: E402  (Qt-free at module scope: build_qss is text)
 
 UI_DIR = os.path.join(ROOT, "atreeviewer", "ui")
@@ -110,46 +132,66 @@ ICONS_PATH = os.path.join(UI_DIR, "icons.py")
 README_PATH = os.path.join(ROOT, "README.md")
 
 #: The width the Advanced Render viewport is handed at the app's real usable minimum,
-#: measured 2026-12-30 on this desktop (Windows 10.0.22631, PySide6 6.11.2, Qt 6.11.2,
-#: QT_QPA_PLATFORM=windows, style QStyleSheetStyle, Segoe UI 12 px from the sheet) with the
-#: window parked per CONTRACT.md 10.114 on the secondary ``DELL U2412M`` at DPR 1.0:
-#: a ``MainWindow`` with all four tabs mounted in the shipped arrangement squeezes down to a
-#: 743 px window, the Advanced Render dock holds 650 px of it, ``dock_manager`` writes the
-#: scroll area a 626 px floor (the body's own 614 plus the 12 px vertical bar it promises),
-#: and the viewport that survives that chrome is 614 px -- which is also the demand of the
-#: widest row, ``light.dir``.  That number is this constant.  It is a ceiling, not an
-#: aspiration: a row asking for more than 614 either clips or widens the whole window, and
-#: those are the same defect with the complaint moved to the frame.
+#: measured 2026-12-30 on this desktop (Windows 10.0.22631, PySide6 6.11.2, Qt 6.11.2, the
+#: ``windows`` plugin inside the probe child, style QStyleSheetStyle, Segoe UI 12 px from the
+#: sheet) with the window shown per CONTRACT.md 10.114 -- armed ``WA_DontShowOnScreen`` first, so
+#: the platform window reports ``mapped False`` and carries no frame at all -- then pointed at the
+#: secondary ``DELL U2412M`` (DPR 1.0): a ``MainWindow`` with all four tabs mounted in the shipped
+#: arrangement squeezes down to a 743 px window, the Advanced Render dock holds 650 px of it,
+#: ``dock_manager`` writes the scroll area a 626 px floor (the body's own 614 plus the 12 px
+#: vertical bar it promises), and the viewport that survives that chrome is 614 px -- which is
+#: also the demand of the widest row, ``light.dir``.  That number is this constant.  It is a
+#: ceiling, not an aspiration: a row asking for more than 614 either clips or widens the whole
+#: window, and those are the same defect with the complaint moved to the frame.
 #:
-#: Screen-invariance, checked 2026-12-30 because 10.114 makes a moved measurement and a changed
-#: panel look alike: the same ``MainWindow`` squeezed to its own minimum was measured on the
-#: primary ``DELL P2725QE`` (DPR 1.75) and then parked on the secondary ``DELL U2412M``
-#: (DPR 1.0).  All eleven logical numbers came back identical -- window 743, window minimum hint
-#: 743, dock 650, dock minimum hint 650, scroll floor 626, scroll minimum hint 24, viewport 614,
-#: body minimum hint 614, ``ROW_LABEL_W`` 148, 50 rows, 40 numeric fields -- as did the painted
-#: spin widths (110/116/123/129, axes 135/136/144), the widest label advance (``enable`` at
-#: 131 px) and the tooltip census (189 tooltips, 116 over the ceiling, longest 302, median 171).
-#: So no threshold below moved when the parking landed; what moved is only the record's honesty.
-#: The one place the screen does reach the arithmetic is a top-level moved *after* it was shown,
-#: which gains 8 px of client width -- see ``CaptureParkingTest``.
+#: Re-anchored the same day against the corrected instrument, and the docked half did not move.
+#: The earlier reading of this number came from a window that had been shown and then moved, so it
+#: was taken through an 8 px Windows frame; the parked-and-unmapped re-run gives the same 743 px
+#: window minimum, the same 650 px dock, the same 626 px floor and the same 614 px viewport, which
+#: is why nothing below had to be re-thresholded.  What did move are the *bare tab* readings: a
+#: panel handed W px now gets ``W - 36`` of viewport (24 px of panel margins plus the theme's 12 px
+#: scrollbar) instead of the ``W - 28`` the framed run reported, so the honest triple for the
+#: review's widths is 264/324/384 where the framed capture said 272/332/392.
+#: :data:`VIEWPORT_CHROME_W` pins the arithmetic and ``CaptureParkingTest`` refuses a measurement
+#: taken from a mapped window.
+#:
+#: Screen-invariance, checked because 10.114 makes a moved measurement and a changed panel look
+#: alike: the same ``MainWindow`` squeezed to its own minimum was measured on the primary
+#: ``DELL P2725QE`` (DPR 1.75) and then parked on the secondary ``DELL U2412M`` (DPR 1.0).  All
+#: eleven logical numbers came back identical -- window 743, window minimum hint 743, dock 650,
+#: dock minimum hint 650, scroll floor 626, scroll minimum hint 24, viewport 614, body minimum hint
+#: 614, ``ROW_LABEL_W`` 148, 50 rows, 40 numeric fields -- as did the painted spin widths
+#: (110/116/123/129, axes 135/136/144), the widest label advance (``enable`` at 131 px) and the
+#: tooltip census (189 tooltips, 116 over the ceiling, longest 302, median 171).  Logical numbers
+#: are density-free here; what the screen changed was only the record's honesty.
 MIN_VIEWPORT_W = 614
+#: Chrome a bare ``AdvancedRenderTab`` spends per panel width: 24 px of layout margins plus the
+#: 12 px vertical scrollbar the theme reserves.  Measured 2026-12-30 on the unmapped instrument at
+#: three widths -- 300 -> 264, 360 -> 324, 420 -> 384 -- and the same 36 came back under the
+#: ``offscreen`` plugin at all three, so it is a property of the panel rather than of the monitor
+#: or of the platform.  The framed capture this replaced reported 28, which was the window frame
+#: leaking into the client area -- an artifact, and the reason this constant is asserted rather
+#: than assumed.
+VIEWPORT_CHROME_W = 36
 #: The window's measured minimum at the same moment, kept so a failure can say what the
 #: panel costs the frame instead of leaving the reader to rebuild the arithmetic.
 MIN_WINDOW_W = 743
-#: The longest label the shortened parameter table shipped: measured 2026-12-30 over the 50
-#: rows of ``params.ARP_PARAMS``, in-table labels ran 4 to 17 characters -- ``Size`` the
-#: shortest and ``Ambient Intensity`` the only one at the top, because the copy pass that
-#: landed the same day rewrote ``GTAO Height Scale`` to ``Height Scale`` and ``Contact
-#: Thickness`` to ``Thickness``.  Pinned at the
-#: measurement rather than above it -- a ceiling nobody is near is the ceiling that gets
-#: raised the first time it is in the way, and 18 is meant to be a reworded row rather than a
-#: widened column, because widening the column is rule 1's defect arriving from the other side.
-#: The same copy pass put one row over it: ``enable`` reads
-#: "Enable Advanced Render" at 22 characters.  It is parked, not accepted -- measured at
-#: 131 px against the 148 px name column it does not clip, so the debt is the ceiling and not
-#: the layout, and the owner either rewords the master row or raises this constant with a
-#: ruling that says 22 is short.
-LABEL_LIMIT = 17
+#: The character ceiling a row's name may spend.  The ceiling has ONE home, and it is not here:
+#: ``params.LABEL_LIMIT`` is what the table declares and what
+#: ``tests/test_advrender_params.py`` pins to the master row's own length, so this file reads it
+#: rather than restating it.  An earlier revision of this guard carried its own number (17, the
+#: longest label the copy pass left behind) and parked the master row as debt for it -- which put
+#: the guard in front of a decision the product had already made and measured: ``enable`` reads
+#: "Enable Advanced Render" at 22 characters, the row that sets ``params.LABEL_LIMIT``, and its
+#: advance is 131 px inside a 148 px name column, so nothing clips.  A second ceiling in a test
+#: file is the same fault rule 3 bans for a width: two authorities, one column.  What this file
+#: guards instead is the consequence that a ceiling cannot express -- that every label the panel
+#: prints still fits the column in pixels, and that the table's own ceiling is still being obeyed.
+#: Measured 2026-12-30 over the 50 rows: 4 to 22 characters (``Size`` shortest,
+#: ``Ambient Intensity`` the longest that is not the master switch), widest advance 131 px.
+def _label_limit():
+    return _arp_params().LABEL_LIMIT
+
 #: A panel body is controls and headings (10.113 clause one), so the number of prose
 #: paragraphs it may stack under the rows is zero.  The two computed summary lines are not
 #: exempted either: they are the same failure with a generator behind them, and an
@@ -174,14 +216,20 @@ CRAMPED_WIDTHS = (300, 360, 420)
 #: Offset from the parked screen's own origin, mirrored from ``tools/arp_ui_shot.py`` so this
 #: suite and the screenshot instrument drop their windows in the same place.  CONTRACT.md
 #: 10.114 rule 2: a left-hand secondary has a negative ``x`` and that is the correct value, so
-#: the origin is never clamped to zero; the margin keeps the title bar on the screen.
-#: ``ScreenParkingTest`` pins this against the shipped tool rather than trusting the copy.
+#: the origin is never clamped to zero; the margin keeps the title bar on the screen for the
+#: ``--allow-map`` session.  ``CaptureParkingTest`` pins this against the shipped tool rather
+#: than trusting the copy.
 PARK_MARGIN = 24
 #: Seconds one Qt child is allowed before the suite calls it dead.  A full probe costs about
 #: 2 s on this box, so this is a wall rather than a budget.
 PROBE_TIMEOUT_S = 180
 
-Pending = collections.namedtuple("Pending", "gate key owner why")
+#: One owed case, in the shape CONTRACT.md 10.23 asks for: the gate that finds it, the key it
+#: prints, the slot whose change closes it, the ruling that makes it owed, and the measurement it
+#: came from.  ``owner`` and ``contract`` reach the run's blocked-tests table through
+#: ``harness.skip_blocked``, so a parked case is listed as a debt in the summary instead of
+#: reading as a pass.
+Pending = collections.namedtuple("Pending", "gate key owner contract why")
 
 #: Everything today's main still owes, one row per owed thing, keyed by the string the gate
 #: that finds it prints.  Keys deliberately carry no line number: a fix that shifts a call by
@@ -191,76 +239,100 @@ Pending = collections.namedtuple("Pending", "gate key owner why")
 #: owner.
 KNOWN_PENDING = (
     Pending(
-        gate="numeric-size", key="panel:spin-minimum-width", owner="dev7 / arp-ui-widgets",
-        why="no numeric field carries a minimum width at all (measured minimumWidth() == 0 on "
-            "all 40 fields), so the boxes in the same column are painted 110, 116, 123, 129, "
-            "135, 136 and 144 px wide depending on the row's decimals"),
+        gate="numeric-size", key="panel:spin-minimum-width",
+        owner="dev7 / arp-ui-integrate", contract="10.115",
+        why="the 28 value fields carry no minimum width at all (measured minimumWidth() == 0 on "
+            "every one, unmapped window, 2026-12-30), so the numeric column is painted 110, 116, "
+            "123 and 129 px wide according to the row's decimals rather than according to the "
+            "column; the floor asked for is SPIN_MIN_W = 96 px, under every width today's panel "
+            "already draws"),
     Pending(
-        gate="spin-arrow", key="panel:spin-widget-not-routed", owner="dev7 / arp-ui-widgets",
-        why="icons.py now paints the pair (ThemedDoubleSpinBox, 1 paintEvent) but no product "
-            "file constructs it: all 40 live numeric boxes on the docked ARP panel report "
-            "_ARPSpinBox, which overrides wheelEvent only, so the arrow column on this panel is "
-            "still the empty 14 px strip the close-ups show -- route _make_double_spin to it"),
+        gate="numeric-size", key="panel:axis-minimum-width",
+        owner="dev7 / arp-ui-integrate", contract="10.115",
+        why="the 12 axis cells of the colour and direction rows are equally unbounded (0 px "
+            "minimum, painted 135, 136 and 144 px), which is why a colour row's group is the "
+            "widest thing on its line: an axis cell is currently wider than the value field it "
+            "belongs to.  This row asks only that the three cells of a group share one declared "
+            "value -- no number is claimed here, because dev7 / arp-ui-integrate is arguing that "
+            "number on their side of the boundary"),
+    Pending(
+        gate="spin-arrow", key="panel:spin-widget-not-routed",
+        owner="dev7 / arp-ui-integrate", contract="10.115",
+        why="icons.py paints the pair (ThemedDoubleSpinBox, one paintEvent) and this panel "
+            "constructs none of it: all 40 live numeric boxes on the docked panel report "
+            "_ARPSpinBox, which overrides wheelEvent only, so the arrow column stays the empty "
+            "14 px strip the close-ups show -- the in-flight arp-ui-integrate rewrite routes its "
+            "value field through the painted class and leaves its axis cell on a bare "
+            "QDoubleSpinBox, which is the half still owed"),
     Pending(
         gate="prose", key="prose:Channel selection does not apply here",
-        owner="dev6 / arp-ui-prose",
-        why="137 chars of prose printed as a QLabel under the rows (INERT_NOTES); the user "
-            "ordered this paragraph deleted verbatim (10.113 clause one)"),
+        owner="dev6 / arp-ui-sentences", contract="10.113",
+        why="137 chars of prose printed as a QLabel under the rows (INERT_NOTES at "
+            "advanced_render.py:210, printed at :1005); 10.113 clause one moves it to the tooltip "
+            "and the README, and the user named this paragraph for deletion"),
     Pending(
         gate="prose", key="prose:Debug layers do not apply here",
-        owner="dev6 / arp-ui-prose",
+        owner="dev6 / arp-ui-sentences", contract="10.113",
         why="120 chars of prose printed as a QLabel under the rows, the second of the three "
             "paragraphs the user ordered deleted"),
     Pending(
         gate="prose", key="prose:Nothing on this panel has an effect yet",
-        owner="dev6 / arp-ui-prose",
-        why="246 chars (MASTER_OFF_NOTE) printed as arpGateNote; the third paragraph the user "
-            "ordered deleted, and the reason the panel's inertness has to reach the status bar "
-            "and the tooltip instead of the layout"),
+        owner="dev6 / arp-ui-sentences", contract="10.113",
+        why="246 chars (MASTER_OFF_NOTE at advanced_render.py:273) printed as arpGateNote, the "
+            "third paragraph, and the reason the panel's inertness has to reach the status bar and "
+            "the tooltip instead of the layout.  Registered against dev6 because the round-3 fleet "
+            "table gives them the deletion; the file that prints the three paragraphs is "
+            "advanced_render.py, which dev7 / arp-ui-integrate is rewriting and which still "
+            "builds all three -- the slot that closes this row is whichever of the two touches "
+            "_note_labels"),
     Pending(
-        gate="tooltip", key="panel:tooltip-ceiling", owner="dev6 / arp-ui-prose",
+        gate="tooltip", key="panel:tooltip-ceiling",
+        owner="dev7 / arp-ui-integrate", contract="10.113",
         why="the panel hands a control the parameter's description rather than its hint: on a "
-            "live docked panel 116 of 189 tooltips run past params.HINT_LIMIT of 80, longest "
-            "302 chars and median 171, because _single_line defaults to a 200 char cut and "
-            "_marked_tip then prepends a gate sentence"),
+            "live docked panel 116 of 189 tooltips run past params.HINT_LIMIT of 80, longest 302 "
+            "chars and median 171, because _single_line defaults to a 200 char cut and _marked_tip "
+            "then prepends a gate sentence.  dev3 / arp-ui-tooltip-gate holds the same ceiling on "
+            "the strings lane, so this row closes with the panel edit, not with the helper"),
     Pending(
-        gate="display-token", key="combo:arpMode_shadow_mode", owner="dev7 / arp-ui-widgets",
-        why="the drop-down lists all 3 items as pcf / pcss / vsm while the AO group two rows "
-            "above prints GTAO, DFAO and TAA; itemData must stay the stored token, only "
-            "itemText moves"),
+        gate="display-token", key="combo:arpMode_shadow_mode",
+        owner="dev7 / arp-ui-integrate", contract="10.113",
+        why="the drop-down lists all 3 items as pcf / pcss / vsm while the AO group two rows above "
+            "prints GTAO, DFAO and TAA; itemData must stay the stored token and only itemText "
+            "moves through arp_strings.display_token"),
     Pending(
-        gate="display-token", key="combo:arpMode_tone_operator", owner="dev7 / arp-ui-widgets",
+        gate="display-token", key="combo:arpMode_tone_operator",
+        owner="dev7 / arp-ui-integrate", contract="10.113",
         why="the drop-down lists all 4 items as aces / filmic / none / reinhard, the same defect "
             "on the other mode row of advanced_render.py; itemData must stay the stored token"),
     Pending(
         gate="wheel", key="atreeviewer/ui/advanced_render.py:QSlider",
-        owner="dev7 / arp-ui-widgets",
-        why="advanced_render.py builds a bare QSlider for every float row, and a slider is the "
-            "worst control to meet a stray notch with: one scroll steps it and the row writes "
-            "the result to the session (10.113 clause four names this line)"),
+        owner="dev7 / arp-ui-integrate", contract="10.113",
+        why="advanced_render.py:864 builds a bare QSlider for every float row, and a slider is the "
+            "worst control to meet a stray notch with: one scroll steps it and the row writes the "
+            "result to the session (10.113 clause four names this line)"),
     Pending(
         gate="wheel", key="atreeviewer/ui/advanced_render.py:QCheckBox",
-        owner="dev7 / arp-ui-widgets",
-        why="advanced_render.py line 855 builds a bare QCheckBox, which is born Qt.WheelFocus, "
-            "so the hover moves the focus cursor even though the button itself ignores the "
-            "notch; the fix is the same StrongFocus line icons.py ThemedComboBox already "
-            "carries, not a behaviour change"),
+        owner="dev7 / arp-ui-integrate", contract="10.113",
+        why="advanced_render.py:855 builds a bare QCheckBox, which is born Qt.WheelFocus, so the "
+            "hover moves the focus cursor even though the button itself ignores the notch; the fix "
+            "is the same StrongFocus line icons.py ThemedComboBox already carries, not a "
+            "behaviour change -- the in-flight rewrite wraps the slider and leaves this one bare"),
     Pending(
-        gate="label-length", key="label:enable", owner="dev6 / arp-ui-copy",
-        why="the renamed master row is 22 characters against the 17 the shortened table shipped; "
-            "at 131 px inside the 148 px name column it does not clip, so this is the ceiling and "
-            "not the layout -- reword it, or raise LABEL_LIMIT with a ruling that says 22 is short"),
-    Pending(
-        gate="wheel", key="atreeviewer/ui/material_editor.py:QCheckBox", owner="dev3",
-        why="material_editor.py line 730 builds the same bare QCheckBox outside the ARP panel; "
-            "the rule is app-wide, so this is recorded to say where the remaining site is"),
+        gate="wheel", key="atreeviewer/ui/material_editor.py:QCheckBox",
+        owner="dev3 / arp-ui-tooltip-gate", contract="10.113",
+        why="material_editor.py:730 builds the same bare QCheckBox outside the ARP panel; the rule "
+            "is app-wide, so this is recorded to say where the remaining site is.  No slot of the "
+            "round-3 fleet carries material_editor.py, which is why the row is named to the slot "
+            "whose sweep reaches it rather than closed with the panel rewrite -- it stays listed "
+            "until someone claims the file"),
 )
 
-# A gate with no parked entry -- row width, alignment, headings, the radius and palette
-# sweeps, the arrow asset ban, the README grammar -- is green today and asserted with no
-# exemption at all.  There is deliberately no second list of gate names here: the only
+# A gate with no parked entry -- row width, the label ceiling, alignment, headings, the radius
+# and palette sweeps, the arrow asset ban, the README grammar -- is green today and asserted with
+# no exemption at all.  There is deliberately no second list of gate names here: the only
 # registry is KNOWN_PENDING above, and ``PendingAllowListTest`` cross-checks its gate names
-# against the assertions that actually call them.
+# against the assertions that actually call them, its owners against the round-3 fleet table and
+# its contract numbers against the rulings that exist in ``docs/CONTRACT.md``.
 
 
 def _arp_params():
@@ -296,7 +368,7 @@ END = "@@ATREEVIEWER_ARP_UI_PROBE_END@@"
 #: record without the density half cannot tell a panel that changed from a panel that moved.
 #: ``tools/arp_ui_shot.py`` already owns ``park_on_secondary``, but the boundary above is what
 #: keeps this suite from importing it, so the child carries its own copy of the rule's two
-#: parts and ``ScreenParkingTest`` pins that copy against the shipped instrument -- a drift
+#: parts and ``CaptureParkingTest`` pins that copy against the shipped instrument -- a drift
 #: there must turn this suite red rather than quietly move the window back over the desk.
 _PROBE_SOURCE = '''
 from __future__ import annotations
@@ -314,7 +386,7 @@ def note(what, exc):
     out["errors"].append("%s: %s: %s" % (what, type(exc).__name__, exc))
 
 try:
-    from PySide6 import QtGui
+    from PySide6 import QtCore, QtGui
     from PySide6.QtCore import QSettings
     from PySide6.QtWidgets import QApplication, QComboBox, QFrame, QLabel, QWidget
     from atreeviewer.ui import advanced_render as ar
@@ -329,6 +401,38 @@ else:
 
 if not out["unavailable"]:
     app = QApplication.instance() or QApplication([])
+    # ---- the never-map net, first thing after the application exists (10.114) ----
+    class _NeverMap(QtCore.QObject):
+        """Application filter that arms WA_DontShowOnScreen on any top-level caught showing.
+
+        The child measures on the ``windows`` plugin, so a bare ``show()`` here maps a real
+        window over the owner's desk for one frame.  ``show_parked`` below arms every window it
+        is given, but a probe is judged by what it cannot forget: this catches the show the next
+        edit adds and counts it, and ``out["never_map_caught"]`` reports the count so a run that
+        needed the backstop says so instead of flashing quietly.
+        """
+        def __init__(self):
+            super().__init__()
+            self.caught = 0
+
+        def eventFilter(self, obj, event):
+            if event.type() != QtCore.QEvent.Show:
+                return False
+            widget = obj if isinstance(obj, QWidget) else None
+            if widget is None or widget.isWindow():
+                window = widget
+            else:
+                window = widget.window()
+            if window is None or window.testAttribute(QtCore.Qt.WA_DontShowOnScreen):
+                return False
+            window.setAttribute(QtCore.Qt.WA_DontShowOnScreen, True)
+            self.caught += 1
+            return False
+
+    never_map = _NeverMap()
+    app.installEventFilter(never_map)
+    # Without a Python owner the filter is collected and Qt keeps a dangling receiver.
+    app._arp_never_map_guard = never_map
     out["qss_bytes"] = len(theme.apply_theme(app) or "")
     out["platform"] = str(app.platformName())
     out["style"] = str(app.style().metaObject().className())
@@ -337,39 +441,65 @@ if not out["unavailable"]:
     out["primary_dpr"] = float(app.primaryScreen().devicePixelRatio())
     out["primary_screen"] = str(app.primaryScreen().name() or "?")
 
-    # ---- the 10.114 parking, carried in the child because tests/ may not import tools/ ----
+    # ---- the 10.114 showing, carried here because tests/ may not import tools/ ----
+    def capture_screen():
+        """The screen a measurement belongs on: any secondary beats the primary."""
+        screens = list(QtGui.QGuiApplication.screens())
+        primary = QtGui.QGuiApplication.primaryScreen()
+        others = [s for s in screens if s is not primary]
+        chosen = others[0] if others else primary
+        if chosen is None:
+            return None, "none", False
+        name = str(chosen.name() or "?")
+        if others:
+            return chosen, "secondary " + name, True
+        return chosen, "primary " + name + " (no secondary screen)", False
+
     def park(widget):
-        """Move a top-level onto a non-primary screen; never let it fail the run.
+        """Show a top-level so that it maps on NO screen, and record where it was pointed.
 
-        Called on the widget *before* ``show()`` and that ordering is the point, not style:
-        moving an already-shown window across the 1.75/1.0 boundary makes the platform plugin
-        re-apply the frame and the client area grows 8 px, so a bare tab handed 360 px comes
-        back 368 px wide and the experiment has measured a panel of a different width than the
-        one it asked for.  Parked first, the requested size survives the move intact.
+        Three steps in this order, and the order is the whole rule: arm
+        ``Qt.WA_DontShowOnScreen`` *before* ``show()`` -- a window moved after it was shown has
+        already stamped one frame on the primary screen, which is the bug that ended two runs of
+        this fleet -- then place it at the chosen screen's own origin (a left-hand secondary has a
+        negative ``x`` and Qt honours it, so the origin is never clamped to zero), then after the
+        show point the platform window at that screen, because that is where its device pixel
+        ratio comes from.
 
-        A single-screen box -- which is what the ``offscreen`` fallback is -- has nowhere to
-        put the window, so the note says so and the gate skips instead of reddening the tree.
+        The record is read back off the handle, not from the calls that asked for it, and it
+        carries ``mapped``: an unmapped top-level has no window frame, which is what the width
+        thresholds below are stated in.  ``CaptureParkingTest`` fails a run whose window came back
+        mapped instead of quoting its numbers.
         """
+        record = {"note": "none", "screen": "", "dpr": 0.0, "secondary": False,
+                  "armed": False, "mapped": None, "handle": False}
         try:
-            screens = list(QtGui.QGuiApplication.screens())
-            primary = QtGui.QGuiApplication.primaryScreen()
-            others = [s for s in screens if s is not primary]
-            chosen = others[0] if others else primary
+            chosen, record["note"], record["secondary"] = capture_screen()
             if chosen is None:
-                return {"note": "none", "screen": "", "dpr": 0.0, "secondary": False}
+                return record
+            record["screen"] = str(chosen.name() or "?")
+            record["dpr"] = float(chosen.devicePixelRatio())
+            widget.setAttribute(QtCore.Qt.WA_DontShowOnScreen, True)
+            record["armed"] = bool(widget.testAttribute(QtCore.Qt.WA_DontShowOnScreen))
             geo = chosen.geometry()
-            # The screen's own origin plus the margin.  A left-hand secondary has a negative x
-            # and Qt honours it, so the origin is not clamped to zero.
             widget.move(int(geo.x()) + __PARK_MARGIN__, int(geo.y()) + __PARK_MARGIN__)
-            name = str(chosen.name() or "?")
-            return {"note": ("secondary " + name) if others
-                    else ("primary " + name + " (no secondary screen)"),
-                    "screen": name,
-                    "dpr": float(chosen.devicePixelRatio()),
-                    "secondary": bool(others)}
+            widget.show()
+            for _ in range(12):
+                app.processEvents()
+            handle = widget.windowHandle()
+            if handle is not None:
+                handle.setScreen(chosen)
+                for _ in range(4):
+                    app.processEvents()
+                record["handle"] = True
+                record["mapped"] = bool(handle.isVisible())
+                landed = handle.screen()
+                if landed is not None:
+                    record["actual_screen"] = str(landed.name() or "?")
+                    record["actual_dpr"] = float(landed.devicePixelRatio())
         except Exception as exc:
             note("park", exc)
-            return {"note": "unknown", "screen": "", "dpr": 0.0, "secondary": False}
+        return record
 
     out["screens"] = [{"name": str(s.name() or "?"),
                        "dpr": float(s.devicePixelRatio()),
@@ -469,10 +599,8 @@ if not out["unavailable"]:
             window.add_tab(kind)
         pump(12)
         window.resize(1280, 800)
-        parked = park(window)
+        parked = park(window)          # armed, moved and shown inside: never mapped
         parked["what"] = "window"
-        window.show()
-        pump(12)
         parked["pos"] = [int(window.x()), int(window.y())]
         out["parks"].append(parked)
         window.resize(1, 1)
@@ -499,6 +627,11 @@ if not out["unavailable"]:
                               else ""),
             "actual_dpr": (float(window.windowHandle().screen().devicePixelRatio())
                            if window.windowHandle() and window.windowHandle().screen() else 0.0),
+            # Read at the same instant as every width above, not at the show: 10.114 says a
+            # capture from a mapped window is invalid, and the frame it adds is 8 px of width
+            # that no docked panel has.
+            "mapped": (bool(window.windowHandle().isVisible())
+                       if window.windowHandle() is not None else None),
             "pos": [int(window.x()), int(window.y())],
             "fits_panel_only": sorted(
                 k for k, r in rows.items()
@@ -525,10 +658,8 @@ if not out["unavailable"]:
         for width in __CRAMPED_WIDTHS__:
             tab = ar.AdvancedRenderTab(controller=None)
             tab.resize(width, 780)
-            parked = park(tab)
+            parked = park(tab)         # armed, moved and shown inside: never mapped
             parked["what"] = "cramped-%d" % width
-            tab.show()
-            pump(12)
             parked["pos"] = [int(tab.x()), int(tab.y())]
             parked["asked_width"] = int(width)
             parked["actual_width"] = int(tab.width())
@@ -540,6 +671,9 @@ if not out["unavailable"]:
                 "asked_width": int(width),
                 "actual_width": int(tab.width()),
                 "screen": parked["screen"],
+                "mapped": parked["mapped"],
+                "armed": parked["armed"],
+                "chrome": int(width) - viewport,
                 "tab_minimum_hint": int(tab.minimumSizeHint().width()),
                 "max_demand": max([r["demand"] for r in rows.values()] or [0]),
                 "over_viewport": sorted(k for k, r in rows.items()
@@ -555,6 +689,11 @@ if not out["unavailable"]:
         out["cramped"] = cramped
     except Exception as exc:
         note("cramped", exc)
+
+if not out["unavailable"]:
+    # How many windows tried to map before the net caught them.  The honest reading of a clean
+    # probe is 0: every top-level here is armed by park() before its show.
+    out["never_map_caught"] = int(never_map.caught)
 
 print("@@ATREEVIEWER_ARP_UI_PROBE_BEGIN@@")
 print(json.dumps(out))
@@ -693,7 +832,7 @@ def _width_literals():
 
 
 def _spin_arrow_painting():
-    """Which spin classes exist under ``atreeviewer/ui``, and which of them paint.
+    """Which spin classes exist under ``atreeviewer/ui``, and which of them paint -- by descent.
 
     Two different questions, because the tree answered them differently twice in one day:
     ``icons.ThemedDoubleSpinBox`` was added with a ``paintEvent`` for exactly this defect, and
@@ -701,26 +840,52 @@ def _spin_arrow_painting():
     the live Advanced Render panel is still an ``_ARPSpinBox``, which overrides ``wheelEvent``
     and nothing else.  A guard that only asked the first question would have gone green on the
     commit that did not fix the panel.
+
+    The second question has to be answered over the class *graph* rather than over each class body:
+    the fix in flight is a panel-local field that derives from the painted class without adding a
+    ``paintEvent`` of its own, and a name-level test would call that routed-by-inheritance widget
+    unpainted and stay red after the work landed.  Bases are read from both ``Name`` and
+    ``Attribute`` forms, because ``class _ARPField(icons.ThemedDoubleSpinBox)`` is how that call
+    is written.
     """
-    painters = set()
-    subclasses = set()
+    classes = {}  # name -> [bases, paints_here]
     for path in _ui_files():
         try:
             tree = _tree(path)
         except (SyntaxError, ValueError):
             continue
-        relative = os.path.basename(path)
         for node in ast.walk(tree):
             if not isinstance(node, ast.ClassDef):
                 continue
             bases = {base.id for base in node.bases if isinstance(base, ast.Name)}
-            if not (bases & {"QSpinBox", "QDoubleSpinBox", "QAbstractSpinBox"}):
-                continue
-            subclasses.add(node.name)
-            if any(isinstance(child, ast.FunctionDef) and child.name == "paintEvent"
-                   for child in node.body):
-                painters.add(node.name)
-    return {"spin_subclasses": sorted(subclasses), "spin_painters": sorted(painters)}
+            bases |= {base.attr for base in node.bases if isinstance(base, ast.Attribute)}
+            paints = any(isinstance(child, ast.FunctionDef) and child.name == "paintEvent"
+                         for child in node.body)
+            seen = classes.setdefault(node.name, [set(), False])
+            seen[0] |= bases
+            seen[1] = seen[1] or paints
+    spin_roots = {"QSpinBox", "QDoubleSpinBox", "QAbstractSpinBox"}
+
+    def is_spin(name, guard=frozenset()):
+        if name in guard:
+            return False
+        if name in spin_roots:
+            return True
+        return any(is_spin(base, guard | {name}) for base in classes.get(name, [set()])[0])
+
+    def paints(name, guard=frozenset()):
+        if name in guard:
+            return False
+        entry = classes.get(name)
+        if entry is None:
+            return False
+        if entry[1]:
+            return True
+        return any(paints(base, guard | {name}) for base in entry[0])
+
+    subclasses = sorted(name for name in classes if is_spin(name))
+    return {"spin_subclasses": subclasses,
+            "spin_painters": sorted(name for name in subclasses if paints(name))}
 
 
 def _numeric_classes(payload):
@@ -815,32 +980,54 @@ def _prose_key(text: str) -> str:
     return "prose:" + str(text).split(":", 1)[0].strip()[:60]
 
 
-def _numeric_floors(payload):
-    """The ``minimumWidth`` of every numeric field the panel built."""
-    floors = {}
+def _numeric_floor_groups(payload):
+    """``{role: {field: minimumWidth}}`` for the two jobs a numeric box does on this panel.
+
+    A row's single value field and a colour row's three axis cells are both ``_ARPSpinBox``
+    widgets, but they cannot share one width: the value column is one box per row against a
+    148 px label, and an axis cell is one third of a group that has to fit the same room.
+    Measured 2026-12-30 on an unmapped window -- 28 value fields painted 110, 116, 123 and 129 px
+    and 12 axis cells painted 135, 136 and 144 px, every one of them at ``minimumWidth() == 0`` --
+    so today the two roles are not even distinguishable in the layout, and an axis cell is
+    *wider* than the field it belongs to.  Splitting them here is what lets one guard demand a
+    floor for the column and a shared value for the group without inventing a number the widget
+    owner has not argued.
+    """
+    groups = {"spin": {}, "axis": {}}
     for key, entry in payload["rows"].items():
         for slot, box in entry["controls"].items():
-            if slot == "spin" or slot.startswith("axis"):
-                floors["%s.%s" % (key, slot)] = box["minw"]
-    return floors
+            if slot == "spin":
+                groups["spin"]["%s.spin" % key] = box["minw"]
+            elif slot.startswith("axis"):
+                groups["axis"]["%s.%s" % (key, slot)] = box["minw"]
+    return groups
 
 
 def _numeric_size_offenders(payload):
-    """Which half of rule 7 a panel is failing, because the two need different follow-ups.
+    """Which half of rule 7 a panel is failing, because the two roles need different follow-ups.
 
-    No shared floor at all -- today's state, with every field at 0 -- is the parked debt.  A
-    single shared floor that is merely *small* is a different thing: someone wrote the fix and
-    argued a number, so it comes back unparked and forces the number to be discussed rather
-    than letting a 48 px column pass as done.
+    No shared floor at all -- today's state, every field at 0 -- is the parked debt.  A single
+    shared floor that is merely *small* is a different thing: someone wrote the fix and argued a
+    number, so it comes back unparked and forces the number to be discussed rather than letting a
+    48 px column pass as done.  The axis role has no such clause on purpose; the only claim this
+    file makes about it is that its cells agree with each other, and rule 1 is what keeps the
+    group inside the viewport.
     """
-    floors = sorted(set(_numeric_floors(payload).values()))
-    if len(floors) == 1 and floors[0] >= SPIN_MIN_W:
-        return set()
-    if len(floors) == 1 and floors[0] == 0:
-        return {"panel:spin-minimum-width"}
-    if floors and min(floors) > 0:
-        return {"panel:spin-floor-too-small:%d" % floors[0]}
-    return {"panel:spin-minimum-width"}
+    out = set()
+    groups = _numeric_floor_groups(payload)
+    for role in sorted(groups):
+        floors = sorted(set(groups[role].values()))
+        if not floors:
+            continue
+        if len(floors) == 1 and floors[0] >= SPIN_MIN_W:
+            continue
+        if min(floors) == 0:
+            out.add("panel:%s-minimum-width" % role)
+        elif len(floors) > 1:
+            out.add("panel:%s-floors-not-one:%s" % (role, "-".join(str(f) for f in floors)))
+        elif role == "spin":
+            out.add("panel:spin-floor-too-small:%d" % floors[0])
+    return out
 
 
 def _display_token_sites(payload):
@@ -874,13 +1061,13 @@ class _Guard(unittest.TestCase):
                 "the live panel was measured under the %r plugin, and offscreen answers "
                 "different sizes than the shipped style -- the same docked viewport reads "
                 "704 px there against 614 px here, and the window minimum reads 817 against "
-                "743 -- so a width claim read off it would be a claim about the "
-                "plugin (the brief's standing instruction: QT_QPA_PLATFORM=windows)"
+                "743 -- so a width claim read off it would be a claim about the plugin.  The "
+                "probe child picks its own plugin inside its own process (10.114 rule 1: no "
+                "shell exports QT_QPA_PLATFORM, and the parent drops any ambient value before "
+                "spawning), so this branch only opens when ATREEVIEWER_ARP_PROBE_PLATFORM was "
+                "pointed at a plugin that cannot measure the shipped look"
                 % payload.get("platform"))
         return payload
-
-    def parked(self, gate: str) -> set:
-        return set(entry.key for entry in KNOWN_PENDING if entry.gate == gate)
 
     def note(self, gate: str, keys) -> str:
         """Name the owner slot behind each parked key, so a failure reads as a work order."""
@@ -890,15 +1077,37 @@ class _Guard(unittest.TestCase):
         return " | parked for: " + "; ".join(sorted(rows)) if rows else ""
 
     def check(self, gate: str, offenders, subject: str):
-        """Assert the gate, allowing only what :data:`KNOWN_PENDING` parks for it."""
+        """Assert the gate; a parked finding lands in the blocked ledger, never in the pass count.
+
+        Rule 10.23 is the reason this method does not simply subtract the allow-list and call the
+        remainder a pass.  A guard that finds a violation, excuses it internally, and reports green
+        is indistinguishable from a guard that found nothing -- the reader of the run cannot tell
+        the debt from the clean columns, which is exactly the failure mode the ruling names as
+        worse than a red test.  So the assertion here stays *complete*: it measures the whole panel
+        against the merged end state the rule demands.  An offender no owner has claimed fails the
+        test.  An offender that :data:`KNOWN_PENDING` does claim stops it with
+        ``harness.skip_blocked(owner, contract, detail)``, which is the repo's existing ledger form
+        (``tests/selftest.py`` prints one row per such skip under "blocked tests"), and whose
+        ``detail`` carries the measured numbers, so the entry states the state the fix has to
+        reach instead of restating the complaint.
+        """
         found = set(str(key) for key in offenders)
         _Guard.OBSERVED[gate] = found
-        unparked = sorted(found - self.parked(gate))
+        rows = {entry.key: entry for entry in KNOWN_PENDING if entry.gate == gate}
+        unparked = sorted(found - set(rows))
         self.assertFalse(
             unparked,
             "%s: %d unparked violation(s) %s%s"
-            % (subject, len(unparked), unparked,
-               self.note(gate, found & self.parked(gate))))
+            % (subject, len(unparked), unparked, self.note(gate, found & set(rows))))
+        parked = sorted(found & set(rows))
+        if not parked:
+            return
+        debt = ", ".join("%s [%s / %s]" % (key, rows[key].owner, rows[key].contract)
+                         for key in parked)
+        first = rows[parked[0]]
+        harness.skip_blocked(
+            first.owner, first.contract,
+            "%d parked violation(s): %s -- %s" % (len(parked), debt, subject))
 
 
 # ---------------------------------------------------------------------------
@@ -992,13 +1201,13 @@ class RowWidthDemandTest(_Guard):
     def test_the_window_cannot_be_narrowed_to_a_width_where_a_row_would_be_cut(self):
         """The reachability half: the cramped widths must be widths the app cannot show.
 
-        A bare tab resized to 300 px does clip -- measured 2026-12-30, every one of the 50 rows
-        demands more than a 300 px viewport and the tab's own minimum hint is far below what it
-        holds, because that is exactly what a scroll area does to a demand.  Nothing in the
-        shipped application ever shows a tab that way: the dock floor and the window minimum
-        stand between the user and that state.  This asserts the promise that stands, and
-        reports the rows that only fit the panel and not the viewport while it is at it, since
-        that set is the one the review was about.
+        A bare tab resized to 300 px does clip -- measured 2026-12-30 on an unmapped window, 32 of
+        the 50 rows demand more than the 264 px such a window leaves inside the scroll bar, and the
+        tab's own minimum hint is 48 px, far below what it holds, because that is exactly what a
+        scroll area does to a demand.  Nothing in the shipped application ever shows a tab that
+        way: the dock floor and the window minimum stand between the user and that state.  This
+        asserts the promise that stands, and reports the rows that only fit the panel and not the
+        viewport while it is at it, since that set is the one the review was about.
         """
         payload = self.live()
         live = payload["live"]
@@ -1006,8 +1215,11 @@ class RowWidthDemandTest(_Guard):
             live["window_minimum_hint"], MIN_WINDOW_W,
             "the window now refuses to shrink below %d px against the %d px measured on "
             "2026-12-30: the ARP panel started costing the frame room, which is rule 1's "
-            "defect with the complaint moved from the row to the window.  Either narrow the "
-            "rows or raise MIN_WINDOW_W together with a ruling that says the frame may pay it"
+            "defect with the complaint moved from the row to the window.  Narrowing the rows is "
+            "the fix; raising MIN_WINDOW_W is not this file's call to make, because the width "
+            "floor belongs to dev5 / arp-ui-floor under the ruling they have not written yet "
+            "(10.116, unclaimed at the time of writing) and no number goes into that constant "
+            "ahead of it"
             % (live["window_minimum_hint"], MIN_WINDOW_W))
         cramped = payload.get("cramped") or {}
         self.assertEqual(sorted(cramped), sorted(str(w) for w in CRAMPED_WIDTHS),
@@ -1050,22 +1262,63 @@ class RowLabelLengthTest(_Guard):
     """The name column is finite, and the table is the only place its words come from."""
 
     def test_no_row_label_needs_more_room_than_the_column_the_table_got_shortened_for(self):
-        """No label is longer than the longest one the shortened table ships.
+        """No label is longer than the ceiling the parameter table itself declares.
 
-        Measured 2026-12-30 over all 50 rows: labels run 8 to 17 characters with three at the
-        ceiling, which is what the shortening pass left behind.  :data:`LABEL_LIMIT` is pinned
-        at that measurement, so the guard fails on the row that has to be reworded instead of
-        on the column that has to be widened.
+        The number comes from ``params.LABEL_LIMIT``, which is where the table states it, and not
+        from a copy in this file: a second ceiling is a second authority, and the last revision of
+        this guard kept one (17) that the shipped table had already overruled with a measured
+        reason.  Measured 2026-12-30 over all 50 rows: labels run 4 to 22 characters, and the one
+        at the ceiling is the master switch, ``enable``, at 22.  What a character count cannot say
+        is whether the words fit the column, so the pixel half is
+        :meth:`test_no_label_is_wider_than_the_fixed_name_column_that_has_to_hold_it`.
         """
         module = _arp_params()
+        limit = module.LABEL_LIMIT
+        self.assertIsInstance(limit, int, "params.LABEL_LIMIT is a %s, not a countable ceiling"
+                              % type(limit).__name__)
+        self.assertGreater(limit, 0, "params.LABEL_LIMIT reads %r, so this gate has no subject"
+                           % (limit,))
         long = sorted((len(item.label), item.name, item.label) for item in module.ARP_PARAMS
-                      if len(item.label) > LABEL_LIMIT)
+                      if len(item.label) > limit)
         keys = sorted("label:" + name for _n, name, _t in long)
         self.check(
             "label-length", keys,
-            "labels over LABEL_LIMIT = %d characters: %s (longest in the table: %d)"
-            % (LABEL_LIMIT, ", ".join("%d (%s) %r" % row for row in long),
-               max(len(item.label) for item in module.ARP_PARAMS)))
+            "labels over the table's own params.LABEL_LIMIT = %d characters: %s (longest in the "
+            "table: %d, at the ceiling: %s)"
+            % (limit, ", ".join("%d (%s) %r" % row for row in long),
+               max(len(item.label) for item in module.ARP_PARAMS),
+               sorted(name for n, name, _t in
+                      ((len(i.label), i.name, i.label) for i in module.ARP_PARAMS)
+                      if n == limit)))
+
+    def test_the_label_ceiling_is_declared_once_and_this_file_does_not_keep_a_second_one(self):
+        """Rule 3's argument applied to rule 2: one number, in one file.
+
+        An earlier revision of this guard pinned its own ceiling at 17 characters and parked the
+        master row against it, while ``params.py`` was shipping ``LABEL_LIMIT = 22`` with a comment
+        naming that row as the reason for the number and ``test_advrender_params.py`` asserting the
+        two are equal.  The guard was not wrong about the pixels -- 131 px inside a 148 px column
+        does not clip -- it was wrong about who owns the decision, and a suite that quietly keeps
+        its own stricter copy of a product constant is how a ruling ends up argued in two places at
+        once.  So this asserts that the ceiling this file reads is the table's, and that no name in
+        this module binds a second one.
+        """
+        module = _arp_params()
+        self.assertNotIn("LABEL_LIMIT", globals(),
+                         "this file binds its own LABEL_LIMIT, which makes it a second ceiling "
+                         "beside params.LABEL_LIMIT = %d" % module.LABEL_LIMIT)
+        self.assertIs(_label_limit(), module.LABEL_LIMIT,
+                      "_label_limit() no longer reads the table's ceiling")
+        tree = ast.parse(_read(os.path.abspath(__file__)))
+        bound = sorted({target.id for node in ast.walk(tree) if isinstance(node, ast.Assign)
+                        for target in node.targets
+                        if isinstance(target, ast.Name)
+                        and target.id.endswith("LABEL_LIMIT")
+                        and not target.id.startswith("PROSE_")})
+        self.assertFalse(
+            bound,
+            "module-level constants here that look like a second label ceiling: %s -- the one "
+            "ceiling is params.LABEL_LIMIT" % bound)
 
     def test_the_labels_the_panel_prints_are_the_labels_the_table_declares(self):
         """``params.py`` is the single source, so a row may not be reworded panel-side."""
@@ -1496,25 +1749,32 @@ class NumericColumnTest(_Guard):
     def test_every_numeric_field_on_the_panel_carries_one_shared_floor(self):
         """One size, asserted as a shared minimum rather than as an accidental equality.
 
-        Measured 2026-12-30: all 40 fields report ``minimumWidth() == 0`` and are painted 110
-        to 144 px wide depending on the row's decimals, so the boxes in one column are visibly
-        different widths and nothing prevents a layout making them worse.  A shared zero would
-        satisfy "they are all the same" and deliver nothing, which is why the floor is part of
-        the assertion; the offender is parked because writing that floor is the widget owner's
-        change, not this file's.
+        Measured 2026-12-30 on an unmapped window: all 40 fields report ``minimumWidth() == 0`` --
+        28 value fields painted 110, 116, 123 and 129 px, 12 axis cells painted 135, 136 and 144 px
+        -- so the boxes in one column are visibly different widths, an axis cell is wider than the
+        value field it sits beside, and nothing prevents a layout making either worse.  A shared
+        zero would satisfy "they are all the same" and deliver nothing, which is why a floor is
+        part of the assertion; the offender is parked because writing that floor is the widget
+        owner's change, not this file's.  The two roles are guarded separately for the reason given
+        in :func:`_numeric_floor_groups`: the column can be pinned to a number, and the group can
+        only be pinned to agreeing with itself.
         """
         payload = self.live()
-        floors = _numeric_floors(payload)
+        groups = _numeric_floor_groups(payload)
+        floors = dict((k, v) for g in groups.values() for k, v in g.items())
         self.assertTrue(floors, "the panel built no numeric fields, so this gate is empty")
         values = sorted(set(floors.values()))
-        painted = sorted({box["w"] for entry in payload["rows"].values()
-                          for slot, box in entry["controls"].items()
-                          if slot == "spin" or slot.startswith("axis")})
+        painted = {}
+        for role, slots in (("spin", ("spin",)), ("axis", ("axis0", "axis1", "axis2"))):
+            painted[role] = sorted({
+                box["w"] for entry in payload["rows"].values()
+                for slot, box in entry["controls"].items() if slot in slots})
         self.check(
             "numeric-size", _numeric_size_offenders(payload),
-            "the %d numeric fields carry minimum widths %s; one column wants a single value at "
-            "or above %d px (painted widths today: %s)"
-            % (len(floors), values, SPIN_MIN_W, painted))
+            "the %d value fields and %d axis cells carry minimum widths %s; the column wants one "
+            "floor at or above %d px and the group wants one value it shares (painted today: %s)"
+            % (len(groups["spin"]), len(groups["axis"]), values, SPIN_MIN_W,
+               "; ".join("%s %s" % (role, painted[role]) for role in sorted(painted))))
 
     def test_a_float_rows_field_and_a_colour_rows_third_field_end_above_the_same_pixel(self):
         """One column, measured on the laid-out panel rather than from the constants.
@@ -1531,7 +1791,8 @@ class NumericColumnTest(_Guard):
         self.assertEqual(
             len(edges), 1,
             "the last numeric field of a row ends at %s rather than one shared edge (per kind: "
-            "%s)" % (edges, {kind: sorted(set(e for k, e in self._last_fields(payload) if k == kind))
+            "%s)" % (edges, {kind: sorted(set(e for k, e in self._last_fields(payload)
+                                              if k == kind))
                             for kind in ("float", "count", "color", "direction")}))
 
     def test_the_reset_mark_of_every_row_sits_the_same_distance_from_the_edge(self):
@@ -1762,27 +2023,98 @@ class TokenDisplayTest(_Guard):
 SHOT_TOOL_PATH = os.path.join(ROOT, "tools", "arp_ui_shot.py")
 
 
+def _calls(tree, name: str):
+    """Every call of ``name`` in a tree, as ``(innermost_function_or_None, lineno)`` pairs.
+
+    Nested functions win over their outer scope, which is what makes the ordering assertions in
+    :class:`CaptureParkingTest` about the function that actually shows something.
+    """
+    found = []
+
+    def walk(node, owner):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            owner = node.name
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.Call):
+                func = child.func
+                if ((isinstance(func, ast.Attribute) and func.attr == name)
+                        or (isinstance(func, ast.Name) and func.id == name)):
+                    found.append((owner, int(child.lineno)))
+            walk(child, owner)
+
+    walk(tree, None)
+    return sorted(found, key=lambda pair: pair[1])
+
+
+def _first_attr_line(node, name: str):
+    """The first line inside ``node`` that mentions an attribute called ``name``."""
+    lines = [int(child.lineno) for child in ast.walk(node)
+             if isinstance(child, ast.Attribute) and child.attr == name]
+    return min(lines) if lines else None
+
+
 def _shipped_park_rule():
-    """What ``tools/arp_ui_shot.py`` says the parking rule is, without importing it."""
+    """What ``tools/arp_ui_shot.py`` says the capture rule is, without importing it.
+
+    Three functions matter and only their shapes are read here: ``park_on_secondary`` (the
+    after-the-fact move), ``show_on_secondary`` (the arming show) and ``install_never_map`` (the
+    application net).  A test may not import the tool, so the probe carries its own copy, and this
+    is what keeps the two copies from drifting apart.
+    """
     tree = _tree(SHOT_TOOL_PATH)
     margin = None
-    parker = None
+    widths = None
+    height = None
+    funcs = {}
     for node in tree.body:
         if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
             for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == "PARK_MARGIN":
-                    margin = node.value.value
-        if isinstance(node, ast.FunctionDef) and node.name == "park_on_secondary":
-            parker = node
+                if isinstance(target, ast.Name):
+                    if target.id == "PARK_MARGIN":
+                        margin = node.value.value
+                    elif target.id == "DEFAULT_WIDTHS":
+                        widths = node.value.value
+                    elif target.id == "DEFAULT_HEIGHT":
+                        height = node.value.value
+        if isinstance(node, ast.FunctionDef):
+            funcs[node.name] = node
+    parker = funcs.get("park_on_secondary")
+    show = funcs.get("show_on_secondary")
+    net = funcs.get("install_never_map")
     moves = []
     if parker is not None:
         for node in ast.walk(parker):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
                     and node.func.attr == "move":
                 moves.append(ast.unparse(node))
+    arm = show_line = None
+    if show is not None:
+        arm = _first_attr_line(show, "WA_DontShowOnScreen")
+        shown = [line for _owner, line in _calls(show, "show") if line is not None]
+        show_line = min(shown) if shown else None
     return {"margin": margin, "has_parker": parker is not None, "moves": moves,
             "uses_geometry_origin": any("geo.x()" in m or "geometry().x()" in m for m in moves),
-            "clamps_to_zero": any("max(0" in m for m in moves)}
+            "clamps_to_zero": any("max(0" in m for m in moves),
+            "has_show_parked": show is not None,
+            "arm_before_show": (arm is not None and show_line is not None
+                                and arm < show_line),
+            "arms_after_show": (arm is not None and show_line is not None
+                                and arm > show_line),
+            "sets_screen": (show is not None
+                            and any(isinstance(n, ast.Attribute) and n.attr == "setScreen"
+                                    for n in ast.walk(show))),
+            "has_never_map": net is not None,
+            "net_arms": (net is not None
+                         and any(isinstance(n, ast.Attribute)
+                                 and n.attr == "WA_DontShowOnScreen" for n in ast.walk(net))),
+            "net_counts": (net is not None
+                           and any(isinstance(n, ast.AugAssign)
+                                   and isinstance(n.target, ast.Attribute)
+                                   and n.target.attr == "caught" for n in ast.walk(net))),
+            "net_on_app": (net is not None and any(
+                owner == "install_never_map"
+                for owner, _l in _calls(net, "installEventFilter"))),
+            "default_widths": widths, "default_height": height}
 
 
 class CaptureParkingTest(_Guard):
@@ -1793,9 +2125,10 @@ class CaptureParkingTest(_Guard):
     ``DELL P2725QE`` at ``devicePixelRatio 1.75`` and the secondary is a ``DELL U2412M`` at
     ``1.0``, so a gate that measures on one and asserts against a grab from the other is
     comparing two different renders, and a window that flashes over the desk costs a real
-    measurement from the owner's side.  Four things are asserted: that every top-level the
-    probe shows was moved, that the move landed where it claimed, that the record carries the
-    density of the screen it landed on, and that the move did not silently resize the panel.
+    measurement from the owner's side.  Five things are asserted: that every top-level the probe
+    shows was moved, that none of them was ever mapped, that the move landed where it claimed,
+    that the record carries the density of the screen it landed on, and that the move did not
+    silently resize the panel.  The second of those is the one the other four depend on.
     """
 
     def payload(self):
@@ -1804,12 +2137,30 @@ class CaptureParkingTest(_Guard):
             self.skipTest("no live panel, so no capture was ever parked: " + str(error))
         return payload
 
+    def second_screen_or_skip(self, payload):
+        """10.114 rule 4: one screen is the honest exception, and it reads as a skip, not a pass.
+
+        Factored out because two clauses on this subject must not drift into asking different
+        questions of a single-monitor box -- and because the child measures on the plugin it picks
+        for itself, so the case this covers is a machine with one monitor, not the ``offscreen``
+        fallback a previous revision of the probe could land in.
+        """
+        screens = payload.get("screens") or []
+        secondaries = [s for s in screens if not s["primary"]]
+        if not secondaries:
+            self.skipTest("this box offers %d screen(s) (%s) and no secondary, so 10.114 rule 4 "
+                          "lets the run park on the one it has -- and none of the screen claims "
+                          "below were verified at all; screens: %s"
+                          % (len(screens),
+                             ", ".join(str(s["name"] or "?") for s in screens) or "none", screens))
+        return secondaries
+
     def test_every_top_level_the_probe_shows_landed_off_the_primary_screen(self):
         """Rule 1 and rule 3 of 10.114: pick a non-primary screen and say which one.
 
-        A single-screen box is the one honest exception (rule 4), and on this tree that case
-        belongs to the ``offscreen`` fallback, whose synthetic screen is primary and nameless.
-        There the gate skips rather than reddening a machine that has nowhere to put the window.
+        A single-screen box is the one honest exception (rule 4), handled by
+        :meth:`second_screen_or_skip`, so a machine with nowhere to put the window is listed as
+        unverified instead of being reddened or passed over.
         """
         payload = self.payload()
         parks = payload.get("parks") or []
@@ -1817,18 +2168,75 @@ class CaptureParkingTest(_Guard):
             parks,
             "the probe recorded no parking at all, so its geometry numbers were taken wherever "
             "the window manager happened to put the panel -- which on this box is over the desk")
-        screens = payload.get("screens") or []
-        secondaries = [s for s in screens if not s["primary"]]
-        if not secondaries:
-            self.skipTest("this box offers one screen (%s), so 10.114 rule 4 lets the run "
-                          "proceed on it; recorded screens: %s"
-                          % (", ".join(str(s["name"]) for s in screens) or "none", screens))
+        self.second_screen_or_skip(payload)
         stray = sorted("%s -> %s" % (p["what"], p["note"]) for p in parks
                        if not p.get("secondary"))
         self.assertFalse(
             stray,
             "%d of %d measuring windows stayed on the primary screen: %s"
             % (len(stray), len(parks), "; ".join(stray)))
+
+    def test_not_one_capture_in_the_record_was_mapped(self):
+        """The premise under every number in this file: an unmapped top-level has no window frame.
+
+        10.114 was rewritten after the owner reported windows still flashing, because parking an
+        already-shown window moves the flash instead of removing it, and a frame is not a constant:
+        the same requested width leaves a viewport 8 px wider when the window is mapped --
+        332/392/445 where the honest readings are 324/384/437 -- which is why
+        :data:`VIEWPORT_CHROME_W` reads 36 and not the 28 the framed instrument measured.  So the
+        record has to prove the absence window by window: ``armed`` says the attribute went on
+        before ``show()``, ``mapped`` says no platform window was ever created on a screen, and
+        ``never_map_caught`` says the application-level net had nothing to repair.  The arithmetic
+        clause is the same claim from the other side -- whatever chrome the instrument adds, it has
+        to be the one constant the thresholds were re-anchored to, or the widths in this file are
+        quotable from no run at all.
+        """
+        payload = self.payload()
+        parks = payload.get("parks") or []
+        self.assertTrue(parks, "the probe recorded no parks, so nothing can show it never mapped")
+        bad = []
+        for park in parks:
+            if park.get("armed") is not True:
+                bad.append("%s armed=%r (WA_DontShowOnScreen was not set before show)"
+                           % (park.get("what"), park.get("armed")))
+            if park.get("mapped") is not False:
+                bad.append("%s mapped=%r (10.114: a capture from a mapped window is invalid)"
+                           % (park.get("what"), park.get("mapped")))
+        live = payload.get("live") or {}
+        self.assertIn("mapped", live,
+                      "the docked record carries no mapped flag, so its 614 px viewport cannot be "
+                      "shown to be frame-free")
+        if live.get("mapped") is not False:
+            bad.append("live dock mapped=%r" % (live.get("mapped"),))
+        cramped = payload.get("cramped") or {}
+        self.assertTrue(cramped, "no cramped widths were measured, so the chrome has no evidence")
+        for width in sorted(cramped):
+            block = cramped[width]
+            if block.get("armed") is not True or block.get("mapped") is not False:
+                bad.append("cramped-%s armed=%r mapped=%r"
+                           % (width, block.get("armed"), block.get("mapped")))
+            chrome = int(block["asked_width"]) - int(block["viewport"])
+            if chrome != VIEWPORT_CHROME_W:
+                bad.append("cramped-%s leaves %d px of chrome against the %d px this file is "
+                           "anchored to (viewport %d px)"
+                           % (width, chrome, VIEWPORT_CHROME_W, block["viewport"]))
+            if block.get("chrome") != chrome:
+                bad.append("cramped-%s recorded chrome %r but the record says %d"
+                           % (width, block.get("chrome"), chrome))
+        self.assertFalse(
+            bad,
+            "%d of %d measuring windows in this record are not provably unmapped, so the widths "
+            "they produced include a frame: %s" % (len(bad), len(parks), "; ".join(bad)))
+        caught = payload.get("never_map_caught")
+        self.assertIsNotNone(
+            caught,
+            "the probe recorded no never_map_caught, so a run that needed the backstop could not "
+            "say so -- 10.23: an unfed gate is not a passing gate")
+        self.assertEqual(
+            caught, 0,
+            "the never-map net armed %d window(s) that park() had left bare: the probe now "
+            "depends on a backstop instead of showing nothing on purpose, and every width in this "
+            "record came from a window whose arming was decided at the last moment" % caught)
 
     def test_the_record_names_the_screen_it_landed_on_and_that_screens_density(self):
         """Rule 3's second half: a screen name without its DPR is not a record.
@@ -1839,6 +2247,7 @@ class CaptureParkingTest(_Guard):
         can be quoted.
         """
         payload = self.payload()
+        self.second_screen_or_skip(payload)
         live = payload["live"]
         parks = {p["what"]: p for p in payload.get("parks") or []}
         window = parks.get("window")
@@ -1887,11 +2296,14 @@ class CaptureParkingTest(_Guard):
     def test_the_probe_and_the_screenshot_instrument_apply_one_rule(self):
         """Two copies of a rule are two chances to disagree, so the copy is pinned.
 
-        ``tools/arp_ui_shot.py`` owns ``park_on_secondary`` and the probe carries its own
-        because a test may not import the tool.  This reads the tool's tree and requires the
-        margin, the non-primary choice and the unclamped negative origin to still match; a
-        change to either half that the other does not follow turns red here instead of
-        producing two families of numbers.
+        ``tools/arp_ui_shot.py`` owns the capture rule and the probe carries its own because a test
+        may not import the tool.  This reads the tool's tree and requires the margin, the
+        non-primary choice, the unclamped negative origin, the *arming before the show* and the
+        application net to still be what they were when the thresholds in this file were
+        re-anchored; a change to either half that the other does not follow turns red here instead
+        of producing two families of numbers.  The width clause is the cheapest one to lose and the
+        one that silently invalidates the cramped table: if the shipped default widths stop being
+        the widths this suite measures, nobody is comparing the same three windows any more.
         """
         self.assertTrue(os.path.isfile(SHOT_TOOL_PATH),
                         "the capture instrument moved, so this pin is pointing at nothing: %s"
@@ -1912,6 +2324,92 @@ class CaptureParkingTest(_Guard):
         self.assertFalse(rule["clamps_to_zero"],
                          "park_on_secondary clamps the screen origin to zero again, and a "
                          "left-hand secondary at x = -1920 becomes an off-screen window")
+        self.assertTrue(
+            rule["has_show_parked"],
+            "show_on_secondary is gone from the shipped instrument, and it is the half the rule "
+            "actually depends on -- park_on_secondary alone runs after the window has mapped")
+        self.assertTrue(
+            rule["arm_before_show"],
+            "show_on_secondary no longer sets WA_DontShowOnScreen before it calls show(), which is "
+            "the exact regression 10.114 was written against: the window maps on the primary "
+            "screen for one frame and every viewport in this file is 8 px wrong")
+        self.assertFalse(
+            rule["arms_after_show"],
+            "the arming in show_on_secondary moved behind the show() again")
+        self.assertTrue(rule["sets_screen"],
+                        "show_on_secondary stopped calling windowHandle().setScreen(), so a "
+                        "capture comes back at the primary's DPR 1.75 instead of the parked "
+                        "screen's 1.0")
+        self.assertTrue(rule["has_never_map"],
+                        "install_never_map was removed from the instrument; without it a probe "
+                        "that forgets one park has no backstop, which is the hole 10.114 closed")
+        self.assertTrue(rule["net_arms"] and rule["net_on_app"],
+                        "install_never_map no longer arms an unshown top-level from an "
+                        "application-level filter (arms=%s on_app=%s), so it protects nothing"
+                        % (rule["net_arms"], rule["net_on_app"]))
+        self.assertTrue(rule["net_counts"],
+                        "install_never_map stopped counting guard.caught, so a run can no longer "
+                        "say whether the net was needed -- and this suite asserts that count is 0")
+        self.assertEqual(
+            rule["default_widths"], ",".join(str(w) for w in CRAMPED_WIDTHS),
+            "the instrument grabs at DEFAULT_WIDTHS = %r while this suite measures %s, so the "
+            "screenshots and the thresholds are not the same three windows"
+            % (rule["default_widths"], ", ".join(str(w) for w in CRAMPED_WIDTHS)))
+        self.assertEqual(
+            rule["default_height"], 780,
+            "DEFAULT_HEIGHT moved to %r while every demand in this file was read at 780 px tall, "
+            "so the vertical half of the layout is no longer the one that was measured"
+            % (rule["default_height"],))
+
+    def test_the_probe_child_is_the_rule_it_claims_to_apply(self):
+        """The copy inside the child is what this suite actually measures with, so it is read too.
+
+        Pinning ``tools/arp_ui_shot.py`` proves nothing about a child that re-implements the rule
+        in a string, and contract 7 is exactly why it re-implements it.  Three clauses, in the order
+        they can fail: the child's ``park()`` arms before it shows, the net is installed on the
+        application before any window is built, and no other place in the child shows a top-level
+        at all -- the last one is what stops the next edit from adding a bare ``show()`` that the
+        pinned half would never notice.
+        """
+        tree = ast.parse(_PROBE_SOURCE, filename="<arp ui probe child>")
+        park = next((n for n in ast.walk(tree)
+                     if isinstance(n, ast.FunctionDef) and n.name == "park"), None)
+        self.assertIsNotNone(park, "the probe child no longer has a park() function")
+        arm = _first_attr_line(park, "WA_DontShowOnScreen")
+        shown = [line for _owner, line in _calls(park, "show") if line]
+        self.assertIsNotNone(arm, "park() never touches WA_DontShowOnScreen")
+        self.assertTrue(shown, "park() never calls show(), so nothing was measured on a layout")
+        self.assertLess(
+            arm, min(shown),
+            "the child arms WA_DontShowOnScreen on line %s, after the show() on line %s: the "
+            "window maps first and the parked screen only arrives afterwards"
+            % (arm, min(shown)))
+        self.assertTrue(any(isinstance(n, ast.Attribute) and n.attr == "setScreen"
+                           for n in ast.walk(park)),
+                        "park() stopped pointing the platform window at the capture screen, so "
+                        "the DPR recorded next to every width is the primary's")
+        made = [line for owner, line in _calls(tree, "QApplication") if owner is None]
+        installed = [line for owner, line in _calls(tree, "installEventFilter")
+                     if owner in (None, "<module>")]
+        self.assertTrue(installed,
+                        "the child installs no application-level event filter, so 10.114's net is "
+                        "documented here and not applied")
+        self.assertTrue(made,
+                        "the child never creates the QApplication this pin is ordered against")
+        self.assertLess(
+            min(made), min(installed),
+            "the net is installed before the QApplication exists (line %s against %s), which "
+            "cannot filter anything" % (min(installed), min(made)))
+        owners = sorted({owner for owner, _line in _calls(tree, "show") if owner != "park"})
+        self.assertEqual(
+            owners, [],
+            "the child shows a top-level outside park() in %s, which is a window nobody parked and "
+            "no record of mapped False" % owners)
+        held = [n.attr for n in ast.walk(tree)
+                if isinstance(n, ast.Attribute) and n.attr == "_arp_never_map_guard"]
+        self.assertTrue(held,
+                        "the child keeps no Python reference to its event filter, so the garbage "
+                        "collector can free it mid-run and leave Qt with a dangling receiver")
 
 
 # ---------------------------------------------------------------------------
@@ -1935,9 +2433,36 @@ _EVALUATORS = {
     "hint-jargon": lambda payload: set(_hint_jargon_sites()),
     "label-length": lambda payload: set(
         "label:" + item.name for item in _arp_params().ARP_PARAMS
-        if len(item.label) > LABEL_LIMIT),
+        if len(item.label) > _label_limit()),
     "wheel": lambda payload: _wheel_offenders(),
 }
+
+
+#: The ruling document, read as text the way ``tests/test_cli_end_to_end.py`` reads it.  Never
+#: imported, never written: this is the only place the fleet's owner names are checked against the
+#: thing that assigned them.
+CONTRACT_PATH = os.path.join(ROOT, "docs", "CONTRACT.md")
+#: The ruling this suite is.  Its section is where the round-3 slots are enumerated, so the
+#: allow-list can name an owner without this file keeping a second copy of the fleet table.
+OWN_RULING = "10.115"
+
+
+def _contract_ledger():
+    """What ``docs/CONTRACT.md`` heads, and the slots ruling 10.115 lists, without parsing prose."""
+    text = _read(CONTRACT_PATH)
+    heads = re.findall(r"(?m)^## +([0-9]+(?:\.[0-9]+)+)", text)
+    slots = []
+    guard = ""
+    marker = "## %s " % OWN_RULING
+    if marker in text:
+        start = text.index(marker)
+        rest = text[start + len(marker):]
+        cut = re.search(r"(?m)^## ", rest)
+        guard = text[start:start + len(marker) + (cut.start() if cut else len(rest))]
+        slots = re.findall(r"dev[1-9] / [A-Za-z0-9][A-Za-z0-9._-]*", guard)
+    return {"headings": heads, "duplicates": sorted(
+                n for n, count in collections.Counter(heads).items() if count > 1),
+            "guard": guard, "slots": sorted(set(slots))}
 
 
 class PendingAllowListTest(_Guard):
@@ -2019,6 +2544,66 @@ class PendingAllowListTest(_Guard):
             "never be shown stale: %s" % sorted(checked - evaluated))
         for gate in sorted(parked):
             self.assertTrue(callable(_EVALUATORS[gate]), "gate %r is not callable" % gate)
+
+    def test_every_parked_case_names_a_ruling_that_exists_and_a_slot_the_ruling_lists(self):
+        """Two ways a ledger entry decays: a number nobody wrote, and an owner nobody assigned.
+
+        ``BLOCKED(owner X, contract N)`` is only actionable while both halves resolve.  The
+        contract is checked against the headings of ``docs/CONTRACT.md``, and the owner against the
+        slots enumerated by this suite's own ruling -- which is why 10.115 carries the fleet table
+        instead of this file doing it: a second copy of the assignment is a second authority, the
+        same fault rule 3 bans for a width and rule 2 for a label ceiling.  A parked row that
+        points at a ruling nobody wrote would read as blocked forever and be closed by nobody.
+        """
+        self.assertTrue(os.path.isfile(CONTRACT_PATH),
+                        "the contract document moved, so this audit points at nothing: %s"
+                        % CONTRACT_PATH)
+        ledger = _contract_ledger()
+        self.assertTrue(ledger["headings"],
+                        "docs/CONTRACT.md heads no numbered section at all, so no parked row "
+                        "could be checked against it")
+        self.assertTrue(
+            ledger["slots"],
+            "ruling %s lists no fleet slot, so this audit has nothing to check owners against and "
+            "the blocked ledger would name owners nobody assigned" % OWN_RULING)
+        bad = []
+        for entry in KNOWN_PENDING:
+            if entry.contract not in ledger["headings"]:
+                bad.append("%s -> contract %s, which docs/CONTRACT.md does not head"
+                           % (entry.key, entry.contract))
+            if entry.owner not in ledger["slots"]:
+                bad.append("%s -> owner %r, which ruling %s does not list as a slot"
+                           % (entry.key, entry.owner, OWN_RULING))
+        self.assertFalse(
+            bad,
+            "%d allow-list rows cannot be acted on: %s" % (len(bad), "; ".join(sorted(bad))))
+
+    def test_the_contract_heads_each_ruling_number_once(self):
+        """A ruling that is numbered twice cannot be quoted.
+
+        This suite was inherited with ``## 10.114`` in the document twice -- once the capture rule,
+        once the guard instrument -- and every sentence since that said "10.114" had to be read
+        twice to know which one it meant, including the ones inside this file.  The collision is
+        what 10.115 is for, and this is the cheap structural check that stops it coming back: the
+        section numbers in ``docs/CONTRACT.md`` are the citation keys the blocked ledger, the
+        commit messages and the debt rows all use, so a duplicate is a broken reference, not a
+        formatting preference.
+        """
+        self.assertTrue(os.path.isfile(CONTRACT_PATH), "no contract document at %s" % CONTRACT_PATH)
+        ledger = _contract_ledger()
+        self.assertGreater(
+            len(ledger["headings"]), 50,
+            "only %d numbered sections were read from docs/CONTRACT.md, which is far short of the "
+            "10.115 the file is expected to reach -- the heading pattern this audit uses has "
+            "probably stopped matching how sections are written" % len(ledger["headings"]))
+        self.assertEqual(
+            ledger["duplicates"], [],
+            "docs/CONTRACT.md heads these section numbers more than once, so a citation to them is "
+            "ambiguous: %s" % ", ".join(ledger["duplicates"]))
+        self.assertIn(
+            OWN_RULING, ledger["headings"],
+            "this suite cites ruling %s as its owner and the document has no such heading"
+            % OWN_RULING)
 
 
 if __name__ == "__main__":
