@@ -9477,7 +9477,7 @@ Windows 上带边框与标题栏，于是截图比请求的 360x780 宽 8 px，�
 
 ---
 
-## 10.115 九条形制律落成一道可跑的仪器：`tests/test_arp_ui_rules.py`（47 例），阈值取 unmapped 实测，欠账以 BLOCKED 上账
+## 10.115 九条形制律落成一道可跑的仪器：`tests/test_arp_ui_rules.py`（51 例），阈值取 unmapped 实测，欠账以 BLOCKED 上账
 
 **本节只登记仪器，不改写任何产品事实。** 10.113 立了律，本节立的是"律回不去"那一半。
 换号本身就是本轮第一件事，而它的理由就是它自己：上一轮 dev7 把九条律写成 38 例时，这一节
@@ -9555,7 +9555,7 @@ contract 7 把 Qt 关在 ui 层与白名单测试里，`tests/test_static_checks
 逐条枚举，本文件不在其上也不得自行加列；同一条门禁还禁止 `tests/**` 触达 `tools/**`，所以
 10.113 给人看的那台截图仪器 `tools/arp_ui_shot.py` 不能被测试复用——探针只好自带一份 10.114
 的形状，而"自带"这件事本身也被断言（见第三段）。办法是起一个子进程，只 import 产品模块，
-量一次 `MainWindow` 加三块窄板，打一份 JSON：一次约 2.7 s，47 例共享同一份。
+量一次 `MainWindow` 加三块窄板，打一份 JSON：一次约 2.7 s，51 例共享同一份。
 
 插件必须由子进程在自己的进程里写：`tests/selftest.py` 会给档位跑强制
 `QT_QPA_PLATFORM=offscreen`，而 offscreen 的量测与出厂样式不一致——本树实测（同一份探针换
@@ -9592,7 +9592,7 @@ main 上直接发红的门禁报的是噪声而不是缺陷，于是每条欠账
 
 | 槽位 / 分支 | 这一轮做的事 |
 |---|---|
-| `dev1 / arp-ui-guards` | 本仪器的 47 例与 10.115 本节 |
+| `dev1 / arp-ui-guards` | 本仪器的 51 例与 10.115 本节 |
 | `dev2 / arp-ui-labels` | 行 label 措辞与名列（`ROW_LABEL_W` 148 → 150） |
 | `dev3 / arp-ui-tooltip-gate` | tooltip 走 `arp_strings.tip`，gate 句走 `display_token` |
 | `dev5 / arp-ui-floor` | 面板/dock 宽度下限，让行不再被剪；10.116 为它留空 |
