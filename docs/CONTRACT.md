@@ -9726,17 +9726,18 @@ holds, 177 px more than the arrangement offered it; 177 px of width was taken fr
 `DockManager.balance_note_changed` 在空→非空的边上送到状态栏（`main_window._on_balance_note`），
 所以它是给用窗口的人看的，不只是给 `snapshot()` 看的。
 
-**地板是推导出来的，不是缓存出来的。** 与可折叠分区合并之后暴露出两半同一个毛病：`_floor_base`
-把面板展开时的数字当成作者钉的值留住，`max(need, base)` 于是永远取展开的那个数——折起来 dock 仍占
-468 px（`row_floor_width()` 已经报 132），而浮窗那条路反过来会在一次真正的 hide/show 之后回到 92 px，
-把展开的面板留在自己的 demand 之下（视口 324 里 32 行越界，最差 432）。修法是一个机制管两头：面板
+**地板是推导出来的，不是缓存出来的。** 与可折叠分区合并之后暴露出两半同一个毛病（合并前的本树实测）：
+`_floor_base` 把面板展开时的数字当成作者钉的值留住，`max(need, base)` 于是永远取展开的那个数——
+全部折起后 `row_floor_width()` 已经报 92，`scroll.minimumWidth()` 仍停在 444，dock 的
+`minimumSizeHint` 仍是 468；反过来一次真正的 hide/show 会把折起来的 92 写回去，展开之后 demand 回到
+432 而地板留在 92，容器一窄过 432 行就被剪。修法是一个机制管两头：面板
 在自己的滚动区上盖一个 `dock_manager.FLOOR_CLAIM`（动态属性 `atvFloorClaim`），意思是"这个下限是我
 从行里推导的，我会重新推导它"；`_apply_content_floor` 见到盖了章的区域就照面板当前的推导值走，
 `max` 只留给没盖章的作者钉值。推导的时机是需求变化的时机——`showEvent`、重建、以及 `host` 自己的
 `LayoutRequest`（`AdvancedRenderTab.eventFilter` 里 `layout().activate()` 之后重算），不是只有开窗那一次。
-实测（1280x800 tabs，viewport 与 ARP 同开）：展开 floor 444 / dock 468 / 窗口 828，全部折起 floor 132 /
-dock 156 / 窗口 516，折过再展开回到 444 / 468 / 828，`atvFloorBase` 全程 `None`，七个相位的 viewport
-都不小于 `host.minimumSizeHint().width()`。
+实测（1280x800 tabs，viewport 与 ARP 同开，本树）：展开 floor 444 / 面板 468 / dock 468，全部折起
+floor 92 / 面板 116 / dock 116，折过再展开回到 444 / 468 / 468；`atvFloorClaim` 一路跟着推导值走
+444 → 92 → 444，`atvFloorBase` 全程 `None`，每一相位的 viewport 都不小于 `host.minimumSizeHint().width()`。
 
 **被框架自己吞掉的 ask 也要说话。** 原来只有"地板压过排布的报价"才写 note；integrate 把行收窄之后
 dock 下限（468）落到 tabs 报价（473）之下，于是 `resizeDocks(144)` 被 Qt 就地夹回原样——没有 resize
@@ -9746,6 +9747,9 @@ dock 下限（468）落到 tabs 报价（473）之下，于是 `resizeDocks(144)
 144 px of width and stands at 473 px ... 468 px of that is the minimum 'advanced_render:1' refuses to give
 up`）。note 另有一条存续规则：写下它的那一相位把 `(side, floors, asks)` 记进 `_note_anchors`，随后那次
 只用来确认"排布已经回来了"的 replay 若三样都没变就保留这句话，而不是把唯一的报告清掉。
+地板跟着折起之后，同一个 `resizeDocks(144)` 仍然落不到屏上，但拒它的换成了排布自己的记录而不是
+行宽下限，note 里那句"the minimum ... refuses to give up"随之不再出现（本树实测折起后只剩
+"the ask never reached the screen"那一支）——话说的是当下的账，不是记下时的账。
 
 **没有覆盖到什么。**
 
