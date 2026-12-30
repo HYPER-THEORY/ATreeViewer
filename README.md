@@ -866,7 +866,15 @@ facade 命令进控制器；成功之后 `mark_dirty()`，失败时把控制器�
 面板上最常出现的"没生效"不是缺陷，而是行与行的从属：`params.ARP_GATES` 记下每一行等的是哪个开关
 （50 个键里 49 个有上游，只有 `enable` 自己不等别人），`params.gate_reason` 把这张图写成一句人话，
 `AdvancedRenderTab._refresh_gates` 在每次回读之后把当前状态下动不了的行标出来——名字列变暗、每个控件的
-tooltip 用那句话起头、点一下名字列就经 `focus_gate` 滚到并聚焦那个父键。这三处就是一句门禁说明的全部落点：面板不把成段的说明排在控件之间，也不在行的下面写整板汇总，一个原因只写在它所解释的那一行上。<!-- TODO(arp-ui): tooltip 后半句改取 `ArpParam.hint`（不再取 `spec.description`）；上限与实际短句字串待 arp-ui-params / arp-ui-widgets 落地后回填 -->
+tooltip 用那句话起头、同一句还写进无障碍描述和那一行的 `arpInert` 属性、点一下名字列就经
+`focus_gate` 滚到并聚焦那个父键。一个原因只写在它所解释的那一行上；"面板不打印成段说明"在
+这一版还不成立——行的下面照旧排着 `INERT_NOTES` 的两段与一条 `arpGateNote`，出货默认下三段
+都看得见（`tools/arp_ui_shot.py --full` 拍得到），`enable` 拧开后再多一条 `arpQuietNote`。
+tooltip 的后半句取的也是 `ArpParam.description` 而不是 `ArpParam.hint`：`hint` 连同它的上限
+`params.HINT_LIMIT`（80 字符）已经住在表里、由 `tests/test_advrender_params.py` 的
+`TableModelTest` 逐键量着，面板却一个字都不印它。把散文从布局里删净是 `arp-ui-sentences`
+那条分支做的事，把后半句换成 `hint` 是 `arp-ui-tooltip-gate` 那条分支做的事，本树的代码里
+两条都没有。
 只把 `enable` 拧开、其余留在表里声明的默认，标出来的有 10 行：`ground.color`、`ground.size`、`ground.offset`、
 `ground.shadow`、`ground.ao`、`shadow.blocker`、`shadow.vsm_min_variance`、`shadow.vsm_max_variance`、
 `shadow.vsm_blur`、`smaa.threshold`；按真正出货的默认（`enable` 自己关着）则是 49 行，除 `enable` 以外的
