@@ -925,10 +925,31 @@ class DockManager(QObject):
 
     def _extents(self, panels: Sequence[TabPanel],
                  orientation: Qt.Orientation) -> List[int]:
-        """The width (or height) of each dock, in the order asked; empty when unreadable."""
+        """The width (or height) of each dock, in the order asked; empty when unreadable.
+
+        A dock in the back of a tab group holds no pixels of its own: Qt parks it at negative
+        coordinates and freezes its geometry (:meth:`_raised_dock` measured a parked dock
+        reporting 1288 px in a 1280 px window), so the number read here for a group's head was
+        the width of a resize long gone.  Measured on the shell at 1280 with the Advanced Render
+        tab raised, the head ``hierarchy:2`` kept answering 473 px through a 1280 -> 828 -> 1280
+        cycle while the column it stands in moved 473 -> 468 -> 619: :meth:`_group_side` then
+        divided a span 146 px short of the window and the window drifted to a 1.066 viewport
+        ratio -- and at 1600 the stale readback agreed with an equal split inside
+        :data:`BALANCE_SLACK_PX`, so a 1.001 ratio went out with an empty note.  The group's
+        rectangle is what the raised member holds, so a parked member is read through
+        :meth:`_raised_dock`, the same substitution :meth:`_shown_width` already reports with.
+        A member standing on the frame -- every dock of a chain or grid arrangement, and the
+        raised tab itself -- reads its own geometry exactly as before.
+        """
         try:
-            return [int(panel.width() if orientation == Qt.Horizontal else panel.height())
-                    for panel in panels]
+            out: List[int] = []
+            for panel in panels:
+                head = self._raised_dock(panel)
+                if head is not None and head is not panel:
+                    panel = head
+                out.append(int(panel.width() if orientation == Qt.Horizontal
+                               else panel.height()))
+            return out
         except Exception:  # pragma: no cover - deleted dock
             return []
 
