@@ -104,6 +104,19 @@ RUN_FRAMES = 14
 #: The frame index the move arms change the camera at.
 MOVE_AT = 6
 
+#: The share of the frame a settled arm's one-time sky-coverage retirement may occupy in
+#: any single pair. F1 (the dev7d ruling) hands the history on with ``a = 0`` wherever a
+#: frozen frame's depth word says sky, so a settled still view is not byte-dead: each
+#: silhouette-band texel the depth word retires changes once, on the read whose jitter
+#: phase first puts its window in sky, and never again (the hand-on keeps the zero). The
+#: pre-fix build this file was written against rewrote 7524-8456 texels -- 5.2-5.9% of
+#: this rig's frame -- in EVERY settled pair; the rig's retirement burst measures 35-94
+#: texels (0.02-0.07%) in one pair and 0 in the rest, and the 0.97 arm's trailing
+#: retirement peaks at 339 (0.24%). One percent sits between the measured band and the
+#: per-pair churn the contracts exist to forbid, and the per-texel count of one is the
+#: hard half of the contract: nothing is rewritten at all.
+COMMIT_BAND_SHARE = 0.01
+
 POST_SOURCE = os.path.join(_ROOT, "atreeviewer", "render", "advrender", "post.py")
 POST_SHADER = os.path.join(_ROOT, "atreeviewer", "render", "shaders", "arp_post.wgsl")
 
@@ -680,6 +693,26 @@ class TestTaaHistoryFrame(unittest.TestCase):
                 for i in range(1, len(px))]
 
     @staticmethod
+    def rewrite_counts(arm, first=1, last=None):
+        """Per-texel count of how many of the arm's read pairs changed that texel.
+
+        The dev7d ruling's F1 retires the frozen coverage of every texel the depth
+        plane calls sky at some frozen frame, one time per texel: the hand-on keeps
+        the zero, so a retired texel's picture never changes again. What that leaves
+        in a settled arm is not a rewrite (the pre-fix defect this file exists for
+        was the whole frame being re-blended every pair) but a bounded population of
+        one-time retirements. This measure counts each texel's changes separately so
+        the contracts can demand exactly that shape: nothing rewritten, and what
+        does change confined to the band the depth word retires.
+        """
+        px = arm["pixels"]
+        end = len(px) if last is None else last
+        counts = np.zeros(px.shape[1:3], np.int32)
+        for index in range(first, end):
+            counts += np.any(px[index] != px[index - 1], axis=-1)
+        return counts
+
+    @staticmethod
     def pair_changes(arm, first=1):
         """Per-pair share of texels that moved by more than 2 luma codes."""
         luma = arm["luma"]
@@ -893,11 +926,20 @@ class TestTaaHistoryFrame(unittest.TestCase):
         provided its reprojection landed back on its own slot. Three arms of one rig say
         the gate is the window and not the weight and not the freeze on sight:
 
-        * ``taa.history`` 0.96 wants 26 samples and the arm runs 32 to 45: every pair is
-          byte-identical (0 of 12 pairs move, against 7524 to 8456 texels per pair on the
-          build this case was written against).
-        * ``taa.history`` 0.97 wants 34: the pair from the read that reaches 34 is the
-          last one that moves, and nothing after it moves at all.
+        * ``taa.history`` 0.96 wants 26 samples and the arm runs 32 to 45: no texel is
+          rewritten in any of the 13 pairs, and the only changes at all are the dev7e
+          sky-coverage retirement (F1: a frozen frame whose depth word says sky hands
+          the history on with ``a = 0``, so each silhouette-band texel the depth
+          retires changes once, here a 94-texel burst in one pair and 2 stragglers in
+          another, against 7524 to 8456 texels -- 5.2-5.9% of the frame -- rewritten in
+          EVERY pair on the build this case was written against).
+        * ``taa.history`` 0.97 wants 34: the pair ending at the read that reaches 34 is
+          the last one that moves at full weight, and everything after it carries only
+          the retirement -- no texel twice, no pair above the band budget. The closing
+          pair moves because the window-closing read is the freeze's first frame, and
+          the freeze retires the coverage of every texel its depth word calls sky on
+          it; the pairs after it hand the same (rgb, 0) on and only the band texels
+          whose phase first turns sky there still move, one time each.
         * ``taa.history`` 0.98 wants 51, which a 14 read arm never reaches: all 12 pairs
           move, by 3214 to 4217 texels -- the schedule, undisturbed.
 
@@ -915,11 +957,20 @@ class TestTaaHistoryFrame(unittest.TestCase):
                             "should have frozen before its first read" % (name, span,
                                                                           arm["holds"][0]))
             moved = self.byte_pairs(arm)
-            self.assertEqual(0, max(moved),
-                             "a still view at taa.history %s moved %d texels between two "
-                             "reads with %d samples in the window: the settled frame is "
-                             "still being rewritten by a fresh jittered sample"
-                             % (over["taa.history"], max(moved), arm["holds"][-1]))
+            counts = self.rewrite_counts(arm)
+            self.assertLessEqual(int(counts.max()), 1,
+                                 "a still view at taa.history %s had a texel rewritten "
+                                 "%d times across reads %d-%d: the settled frame is "
+                                 "still being edited, not handed on"
+                                 % (over["taa.history"], int(counts.max()),
+                                    arm["holds"][0], arm["holds"][-1]))
+            self.assertLess(max(moved), COMMIT_BAND_SHARE * counts.size,
+                            "a still view at taa.history %s moved %d texels between two "
+                            "reads (%d samples in the window): past the one-time "
+                            "sky-coverage retirement (%.2f of the frame budgeted) that "
+                            "is the fresh sample still reaching a frozen frame"
+                            % (over["taa.history"], max(moved), arm["holds"][-1],
+                               COMMIT_BAND_SHARE))
             self.assertEqual(0, arm["needed"][-1],
                              "the countdown never reached zero in a frozen arm")
         edge = self.arm("freeze097", **{"taa.history": 0.97})
@@ -937,12 +988,23 @@ class TestTaaHistoryFrame(unittest.TestCase):
                                 "there is no open-window pair left to compare against and "
                                 "the gate above is not being measured")
         moved = self.byte_pairs(edge)
-        # ``moved[i]`` is the pair that ENDS at read i + 1, so the first read the window
-        # closes on is the pair one index earlier that stops moving.
-        last_live = frozen_from - 1
-        self.assertTrue(all(moved[index] == 0 for index in range(last_live, len(moved))),
-                        "the 0.97 arm kept moving after %d samples, past its window of %d"
-                        % (edge["holds"][frozen_from], span))
+        # ``moved[i]`` is the pair that ENDS at read i + 1, and the read the window
+        # closes on is the freeze's first frame -- the read where the dev7e sky-coverage
+        # retirement lands -- so the pair ending at ``frozen_from`` is the last one that
+        # moves at full weight; the pairs after it carry only the retirement, which is
+        # one change per texel and bounded by the band.
+        last_live = frozen_from
+        counts = self.rewrite_counts(edge, first=last_live + 1)
+        self.assertLessEqual(int(counts.max()), 1,
+                             "the 0.97 arm had a texel rewritten %d times after its "
+                             "window closed at %d samples: the freeze is re-editing "
+                             "the frame"
+                             % (int(counts.max()), edge["holds"][frozen_from]))
+        self.assertTrue(all(moved[index] < COMMIT_BAND_SHARE * counts.size
+                            for index in range(last_live + 1, len(moved))),
+                        "the 0.97 arm moved more than the sky-coverage retirement band "
+                        "(%.2f of the frame) in a pair past its window of %d"
+                        % (COMMIT_BAND_SHARE, span))
         self.assertTrue(all(moved[index] > 0 for index in range(last_live)),
                         "the 0.97 arm was motionless while its window (%d) was still "
                         "filling, so the freeze is not what stopped it and the ordering "
@@ -964,11 +1026,15 @@ class TestTaaHistoryFrame(unittest.TestCase):
         """The risk the freeze adds, pinned: a settled texel holding a stale view.
 
         Two arms that move. The first is the rig's one 0.25 degree orbit at ``MOVE_AT``:
-        exactly one pair of reads differs at all (51388 texels, 0.0244 of the frame by more
-        than 2 luma codes) and the arm is byte-still again from the next read, because the
-        camera revision clears the history and the readback then refills the whole window
-        before the picture is asked for. So the new pose reaches the frame and the freeze
-        re-arms on it -- which is the only way both halves of "it settled" can be true.
+        the pair the move itself is differs at full weight (51388 texels, 0.0244 of the
+        frame by more than 2 luma codes), and no other pair carries anything but the
+        dev7e sky-coverage retirement (F1) -- a 35-texel burst and its stragglers before
+        the move, 4 to 16 texels after it, each texel changed at most once per segment,
+        against 7524 to 8456 texels per pair of rewrite on the build this case was
+        written against. The camera revision clears the history and the readback then
+        refills the whole window before the picture is asked for, so the new pose
+        reaches the frame and the freeze re-arms on it -- which is the only way both
+        halves of "it settled" can be true.
 
         The second moves at every read, half a degree at a time, and keeps answering: all
         twelve pairs differ (0.0240 to 0.0314 of texels per pair), its own counter is pinned
@@ -979,11 +1045,39 @@ class TestTaaHistoryFrame(unittest.TestCase):
         """
         arm = self.arm("move", move=True)
         moved = self.byte_pairs(arm)
-        self.assertEqual([index for index, count in enumerate(moved) if count > 0],
+        moving = [index for index, count in enumerate(moved) if count > 0]
+        self.assertIn(MOVE_AT - 1, moving,
+                      "a single camera move produced %s of moving read pairs and the "
+                      "move itself (%d) is not one of them"
+                      % (moving, MOVE_AT - 1))
+        counts = self.rewrite_counts(arm, first=1, last=MOVE_AT - 1)
+        self.assertLessEqual(int(counts.max()), 1,
+                             "a moving view's pre-move segment had a texel rewritten %d "
+                             "times across reads 1-%d: the freeze is re-editing the "
+                             "frame around the move, not handing it on"
+                             % (int(counts.max()), MOVE_AT - 1))
+        # Post-move the orbit itself arrives (the full-weight pair, plus the edge
+        # texels the new pose recolours on the pair after it), and on top of that the
+        # retirement runs: the settled tail after the arrival carries it, and there a
+        # texel changes at most once -- the hand-on keeps the zero.
+        counts = self.rewrite_counts(arm, first=len(arm["pixels"]) - 6)
+        self.assertLessEqual(int(counts.max()), 1,
+                             "a moving view's settled tail had a texel rewritten %d "
+                             "times across its last 6 reads: the freeze is re-editing "
+                             "the frame, not handing it on" % int(counts.max()))
+        self.assertTrue(all(moved[index] < COMMIT_BAND_SHARE * counts.size
+                            for index in range(1, len(moved))
+                            if index != MOVE_AT - 1),
+                        "a moving view's non-move pair moved more than the "
+                        "sky-coverage retirement band (%.2f of the frame budget): "
+                        "pairs %s" % (COMMIT_BAND_SHARE, moving))
+        self.assertEqual([index for index, count in enumerate(moved)
+                          if count >= COMMIT_BAND_SHARE * counts.size],
                          [MOVE_AT - 1],
-                         "a single camera move produced %s of moving read pairs instead of "
-                         "the one pair the move itself is"
-                         % [index for index, count in enumerate(moved) if count > 0])
+                         "a single camera move produced %s of full-weight moving read "
+                         "pairs instead of the one pair the move itself is"
+                         % [index for index, count in enumerate(moved)
+                            if count >= COMMIT_BAND_SHARE * counts.size])
         pixels = arm["pixels"]
         self.assertFalse(np.array_equal(pixels[-1], pixels[MOVE_AT - 1]),
                          "the frame after a 0.25 degree orbit is the frame before it: the "
@@ -1065,9 +1159,11 @@ class TestTaaHistoryFrame(unittest.TestCase):
         ``PostStage.frames_to_convergence`` counts samples against a target, and the target
         ``renderer.ARP_CONVERGENCE_FRAMES`` pins here is 32. The freeze runs on the
         ``taa.history`` window, which is 8 at the shipped 0.85 and 51 at 0.98. So at the
-        shipped weight the two agree and this case asserts the agreement -- the counter reads
-        0 and every pair of reads is byte-identical, which is exactly what the pre-fix audit
-        could not say (it read 0 with 1.37 to 3.32 LSB moving under it).
+        shipped weight the two agree and this case asserts the agreement -- the counter
+        reads 0 and no texel is rewritten in any pair, with the dev7e sky-coverage
+        retirement (F1) the only changes left: a 35-texel burst in one pair, 0.02% of the
+        frame, one change per texel, against the 1.37 to 3.32 LSB moving under the counter
+        that the pre-fix audit read.
 
         At 0.98 they do NOT agree, and the case pins that too: the countdown reads 0 from the
         first read while all twelve pairs still move. A controller that screenshots on
@@ -1079,11 +1175,18 @@ class TestTaaHistoryFrame(unittest.TestCase):
         self.assertEqual(0, plain["needed"][-1],
                          "the countdown never reached zero at the shipped weight, so the "
                          "agreement below is not an agreement about anything")
-        self.assertEqual(0, max(self.byte_pairs(plain)),
-                         "the countdown reads 0 while the still frame still moves (%d "
-                         "texels in the worst pair): reaching zero is being reported as "
-                         "having settled, which is the claim the audit could not make"
-                         % max(self.byte_pairs(plain)))
+        moved = self.byte_pairs(plain)
+        counts = self.rewrite_counts(plain)
+        self.assertLessEqual(int(counts.max()), 1,
+                             "the countdown reads 0 while a texel is rewritten %d "
+                             "times: reaching zero is being reported as having "
+                             "settled, which is the claim the audit could not make"
+                             % int(counts.max()))
+        self.assertLess(max(moved), COMMIT_BAND_SHARE * counts.size,
+                        "the countdown reads 0 while %d texels move in a pair (budget "
+                        "%.2f of the frame): past the one-time sky-coverage retirement "
+                        "that is the fresh sample still reaching a frozen frame"
+                        % (max(moved), COMMIT_BAND_SHARE))
         wide = self.arm("history098", **{"taa.history": 0.98})
         self.assertEqual(0, wide["needed"][-1],
                          "the pinned target no longer empties inside a 14 read arm, so the "
