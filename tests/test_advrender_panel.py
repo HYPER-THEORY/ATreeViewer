@@ -594,11 +594,15 @@ class TestRowsComeFromTheTable(_PanelCase):
                 self.assertEqual(1, len(combos), name)
                 spec = params.spec(name)
                 self.assertEqual(len(spec.choices), combos[0].count(), name)
-                # The cell shows the caps an abbreviation should have had (10.113) and stores the
-                # token the CLI grammar and ``abi`` use, so the two halves are read apart.
+                # Two lanes, kept apart by 10.113's fifth clause: ``itemText`` is what the row
+                # shows and goes through the display door (a mode token capitalised, a count's
+                # digits untouched); ``itemData`` is the value and stays the table's own token,
+                # because that string is the ``arp`` grammar, the ``abi`` encoding and the
+                # spelling a stored session carries.
                 for index, choice in enumerate(spec.choices):
-                    self.assertEqual(arp_strings.display_value(name, choice),
-                                     combos[0].itemText(index), name)
+                    shown = (arp_strings.display_token(str(choice)) if kind == params.MODE
+                             else arp_strings.display_value(name, choice))
+                    self.assertEqual(shown, combos[0].itemText(index), name)
                     self.assertEqual(params.format_value(name, combos[0].itemData(index)),
                                      params.format_value(name, choice), name)
             else:
@@ -639,6 +643,70 @@ class TestRowsComeFromTheTable(_PanelCase):
         self.assertIsNotNone(spin)
         self.assertEqual(ref.geometry().right(), spin.geometry().right(),
                          "the number box must end on the vector columns' right edge")
+        self.assertQuietQt()
+
+    def test_a_token_row_shows_an_abbreviation_and_stores_the_token(self):
+        """10.113's fifth clause, on the two rows it was written for.
+
+        ``shadow.mode`` and ``tone.operator`` are the MODE rows the shipped table has, and their
+        choices are abbreviations the panel already prints in caps one heading above them.  The
+        complaint was a cell reading ``pcf`` while the same panel's headings read ``GTAO``, ``DFAO``
+        and ``TAA`` -- so this asserts the caps on the display half and, in the same breath, that
+        the value half did not move: the token is the ``arp`` grammar, ``abi.SHADOW_MODE_CODE``'s
+        ordering, and the spelling a stored session carries.
+
+        Selecting a cell is the load-bearing step.  A combo that displayed ``PCF`` and stored
+        ``PCF`` would pass every assertion above and break the CLI, so the case picks a row and
+        reads the panel's own answer back.
+        """
+        tab = self.open_panel_on()
+        cells = {"shadow.mode": ["PCF", "PCSS", "VSM"],
+                 "tone.operator": ["ACES", "Filmic", "None", "Reinhard"]}
+        for name, shown in cells.items():
+            combo = tab.row_widget(name).findChild(QComboBox)
+            self.assertIsNotNone(combo, name)
+            self.assertEqual(shown, [combo.itemText(i) for i in range(combo.count())], name)
+            stored = [str(params.spec(name).choices[i]) for i in range(combo.count())]
+            self.assertEqual(stored, [str(combo.itemData(i)) for i in range(combo.count())],
+                             "{0} item data moved off the token".format(name))
+            self.assertEqual([str(c) for c in params.spec(name).choices],
+                             [t.lower() for t in shown], name)
+        # The value lane is untouched by any of it: what the panel displays is still the table's
+        # own spelling, which is what README's choice cells and the ``arp`` verb both answer with.
+        self.assertEqual("pcf", tab.value_of("shadow.mode"))
+        self.assertEqual("pcf", tab.displayed()["shadow.mode"])
+        self.assertEqual("aces", tab.value_of("tone.operator"))
+        # And selecting the cell that reads ``PCSS`` is the load-bearing step: the write carries the
+        # row's ``itemData``, so a display lane that leaked into the value lane would arrive at the
+        # session as ``PCSS`` and come back as ``PCSS``.  ``apply`` is not called a second time
+        # here -- the row already moved, and an identical command is refused as a no-op by design.
+        combo = tab.row_widget("shadow.mode").findChild(QComboBox)
+        combo.setCurrentIndex(1)
+        self.assertEqual("pcss", tab.value_of("shadow.mode"))
+        self.assertEqual("pcss", tab.displayed()["shadow.mode"])
+        self.assertEqual("pcss", tab.values()["shadow.mode"])
+        self.assertEqual(1, combo.currentIndex())
+        self.assertEqual("PCSS", combo.itemText(combo.currentIndex()))
+        self.assertQuietQt()
+
+    def test_the_table_hands_out_nothing_the_display_could_not_pass_through(self):
+        """The ceiling is on what the panel prints, not on what the table wrote.
+
+        ``params`` owns its own measure -- ``HINT_LIMIT`` -- and every shipped hint already sits
+        inside ``arp_strings.TIP_LIMIT``, which is why routing a row's tooltip through
+        :func:`arp_strings.tip` costs no words today.  Pinned here because the day a hint grows
+        past the ceiling the panel cuts it at a word boundary rather than printing what it was
+        given, and that has to be a decision the ceiling makes rather than an accident of one row.
+        """
+        self.assertEqual(80, arp_strings.TIP_LIMIT, "10.113 fixes the number")
+        self.assertEqual(params.HINT_LIMIT, arp_strings.TIP_LIMIT,
+                         "the table and the panel agree on the ceiling for different reasons")
+        for name in params.names():
+            hint = params.hint(name)
+            self.assertTrue(hint, "{0} ships no UI string".format(name))
+            self.assertEqual(hint, arp_strings.tip(hint),
+                             "{0}'s hint is cut by the ceiling: {1}".format(name, hint))
+            self.assertLessEqual(len(arp_strings.tip(hint)), arp_strings.TIP_LIMIT, name)
         self.assertQuietQt()
 
     def test_the_defaults_on_screen_are_the_tables_defaults(self):
@@ -1052,10 +1120,13 @@ class TestInertRowsSayWhy(_PanelCase):
     def test_the_sentence_reaches_the_tooltip_the_reader_and_the_property(self):
         """A panel is read four ways, so the reason is written in all four at once.
 
-        The tooltip is the one of the four that has a ceiling: :func:`arp_strings.tip` cuts a
-        sentence no whole words of which fit in 80 characters, so the claim here is that the reason
-        arrives at the front of the hover and that the *whole* sentence still reaches the reader and
-        the property untouched.
+        The tooltip lane carries the reason ahead of the row's own words and nothing else: 10.113's
+        ceiling is on the whole line, and its drop order keeps the reason -- which is the answer to
+        "why did dragging this do nothing" -- and spends the blurb first.  So the tooltip opens with
+        the reason *as far as 80 characters allow*, and the sentence in full goes to the two lanes a
+        ceiling never reached: the accessible description a screen reader speaks and the ``arpInert``
+        property ``tools/`` reads.  ``ground.size`` and friends are all gated twice over at the
+        shipped state, which is exactly the case where a reason alone passes the ceiling.
         """
         tab = self.open_panel_on()
         for name in ("ground.size", "shadow.vsm_blur", "gtao.radius", "taa.jitter",
@@ -1063,6 +1134,7 @@ class TestInertRowsSayWhy(_PanelCase):
             reason = tab.inert_reason(name)
             spoken = arp_strings.tip(reason)
             self.assertTrue(reason, name)
+            head = arp_strings.tip(reason)
             for widget in self._controls(tab, name):
                 self.assertTrue(widget.toolTip().startswith(spoken),
                                 "{0} tooltip does not open with the reason: {1}".format(
