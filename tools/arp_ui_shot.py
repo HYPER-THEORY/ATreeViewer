@@ -131,6 +131,33 @@ def pyside_version():
         return ""
 
 
+def park_on_secondary(QtGui, widget):
+    """Move a shown top-level onto a secondary monitor; return ``"secondary NAME"``.
+
+    The standalone half of the rule in ``docs/CONTRACT.md`` 10.114: a test window never goes
+    over the primary screen.  Throwaway scripts import this rather than re-implementing the
+    search, so a hand-written repro parks the same way the harness does.  ``QtGui`` is passed
+    in because a script already holding PySide6 has it, and this tool keeps Qt out of module
+    scope so ``--help`` and the parser never import it.  With no secondary there is nowhere
+    to put the window, so it returns ``"primary NAME (no secondary screen)"`` and lets the
+    run proceed -- the caller records the string in its manifest.
+    """
+    screens = list(QtGui.QGuiApplication.screens())
+    primary = QtGui.QGuiApplication.primaryScreen()
+    others = [s for s in screens if s is not primary]
+    chosen = others[0] if others else primary
+    if chosen is None:
+        return "none"
+    geo = chosen.geometry()
+    # Parked at the screen's own origin plus a margin.  A left-hand secondary has a negative
+    # x and Qt honours that, so the origin is not clamped to zero; the margin keeps the title
+    # bar inside the screen, which a flush corner does not on every driver.
+    widget.move(int(geo.x()) + PARK_MARGIN, int(geo.y()) + PARK_MARGIN)
+    if others:
+        return "secondary %s" % (chosen.name() or "?")
+    return "primary %s (no secondary screen)" % (chosen.name() or "?")
+
+
 class Harness(object):
     """One process, one QApplication, the same panel at several widths."""
 
@@ -197,30 +224,20 @@ class Harness(object):
         """Move a shown top-level onto a secondary monitor, so the capture never covers the desk.
 
         A panel measured on top of the person's own editor is a panel nobody can trust: the
-        grab is fine either way, but the flash of a window over live work is not.  With one
-        screen there is nowhere to put it, so the run says ``primary`` and carries on rather
-        than refusing -- the geometry is screen-independent at this DPR, and the manifest
-        records which screen was chosen so a differing secondary DPR is not read as a change
-        in the panel.
+        grab is fine either way, but the flash of a window over live work is not.  The search
+        lives in module-level ``park_on_secondary`` so a throwaway script parks identically;
+        this wrapper only adds the event pump the harness needs and the manifest note.  With
+        one screen there is nowhere to put it, so the run says ``primary`` and carries on
+        rather than refusing -- the geometry is screen-independent at this DPR, and the
+        manifest records which screen was chosen so a differing secondary DPR is not read as
+        a change in the panel.
         """
         try:
-            screens = list(self.QtGui.QGuiApplication.screens())
-            primary = self.QtGui.QGuiApplication.primaryScreen()
-            others = [s for s in screens if s is not primary]
-            chosen = others[0] if others else primary
-            if chosen is None:
-                return "none"
-            geo = chosen.geometry()
-            # The window is parked at the screen's own origin plus a margin, never at a
-            # negative global coordinate: a left-hand secondary has negative x and Qt
-            # happily honours that, but a margin keeps the title bar inside the screen.
-            widget.move(int(geo.x()) + PARK_MARGIN, int(geo.y()) + PARK_MARGIN)
-            self.pump(PUMP_SHOW)
-            if others:
-                self.screen_note = "secondary %s" % (chosen.name() or "?")
-                return self.screen_note
-            self.screen_note = "primary %s (no secondary screen)" % (chosen.name() or "?")
-            return self.screen_note
+            note = park_on_secondary(self.QtGui, widget)
+            if note != "none":
+                self.pump(PUMP_SHOW)
+            self.screen_note = note
+            return note
         except Exception as exc:
             self.skip("park on secondary", exc)
             return "unknown"
