@@ -3597,7 +3597,8 @@ be sent to the parent widget" -- 输入框拒收的那一格因此会到达所�
 例里三个报失败 -- `0.343 != 0.333`、
 `True is not false : the dropdown swallowed the notch` 和
 `15 != 11 : number field answers focus policy 15` -- 而对照用例保持通过。这才是
-一个门禁该有的样子。`tests.test_ui_docks` 跑 247 个用例，0 failures、0 errors、0
+一个门禁该有的样子。`tests.test_ui_docks` 跑 247 个用例（当年读数；b8a5268 上重跑
+是 310 例），0 failures、0 errors、0
 个泄漏部件，用时 5.8 s；完整门禁 `tests/selftest.py --quiet` 跑 990 个用例，0
 failures、0 errors、7 skips，跑了两遍，分别为 41.3 s 和 42.4 s -- 四个 load
 witness 采样里有三个越过安静区间的 1.60 上限，所以这些秒数描述的是一台繁忙的机
@@ -9214,7 +9215,8 @@ preferred_features=...)`；`_record_preferred_grant` 把结果读回设备对象
 **本节立五条形制律**，适用于本应用里每一个参数面板（不只 Advanced Render），并把
 `atreeviewer/ui/advanced_render.py` 的三处字符串级缺陷从"改一次"变成"改完且改不回去"。
 文本层的实现集中在新文件 `atreeviewer/ui/arp_strings.py`（owner dev6），门禁落在
-`tests/test_arp_strings.py`（41 例，全部跑在源码与参数表上，不建控件）与
+`tests/test_arp_strings.py`（45 例，全部跑在源码与参数表上，不建控件；与下文门禁段是同一套，
+单跑命令见彼处）与
 `tests/test_static_rules.py` 新增的 `ArpPanelHygieneTest`（7 例）。
 
 **三条律都不是措辞偏好，而是量出来的三件坏事**（全部在 `966f441` 上实测）：
@@ -9434,7 +9436,7 @@ Windows 上带边框与标题栏，于是截图比请求的 360x780 宽 8 px，�
   （默认 `windows`）写死，`_import_qt` 在 `import PySide6` 之前完成，所以 shell 里设不设都一样。
 * 测试侧 export 则是灾难。每个 UI 套件用的都是 `os.environ.setdefault("QT_QPA_PLATFORM",
   "offscreen")`——`setdefault` 让位于环境，于是那一句 export 把整套 `tests/test_ui_docks.py`
-  （49 处 `.show()`）连同另外五个套件全都推到原生插件上跑，测试一跑就是几十扇真窗口按默认位置
+  （56 处 `.show()`，b8a5268 上点数）连同另外五个套件全都推到原生插件上跑，测试一跑就是几十扇真窗口按默认位置
   砸在主屏上。投诉里的"不断弹出"到这个阶段已经不是探针的锅，是**跑测试**的锅。
 
 修法落在唯一所有人都路过的地方：`tests/selftest.py` 在 `import harness` 之后**硬写**
@@ -9542,13 +9544,16 @@ unmapped 顶层停在副屏 `DELL U2412M`（DPR 1.0），四块面板按出厂�
   全为 0。断言写成"不少于 52 且无一条非零"，因为一张空表也能让"没有非零值"通过。
 - `SPIN_MIN_W = 96`，并且数字框拆成两种角色分别断言（`_numeric_floor_groups`）。本树实测：
   28 个值框已经收敛到一个 `minimumWidth()` 124、画出来也是 124（`icons.ThemedDoubleSpinBox`
-  那一路，dev7 落的），12 个 axis 单元则仍带着两套下限——`AXIS_FIELD_W` 56 与 `arp_vector`
-  的 52，画出来 56/57（docked 432 视口上门禁读到的是 54/55/56）。值列要一个 ≥ 96 的共享下限，
-  axis 组只要"三格自定一致"：96 对值列是拦得住敷衍的下限，对一格只装 `255` 的第三通道
+  那一路，dev7 落的），12 个 axis 单元在 `91b78ad` 之后也只有一个尺寸——方向行的格子并进了
+  colour 行的列与带，门禁 `test_every_number_box_of_a_role_is_one_size_across_the_panel`
+  把十二格钉成一个尺寸（不低于 `AXIS_FIELD_W` 的 56）、高度钉在 `ROW_BAND_H - 2`。
+  值列要一个 ≥ 96 的共享下限，axis 组只要十二格自定一致：96 对值列是拦得住敷衍的下限，
+  对一格只装 `255` 的第三通道
   则是发明一个 dev7 没有论证过的数字。旧版本节写的"28 个值框 `minimumWidth()` 全为 0、画出来
-  110/116/123/129 四种宽度，12 个 axis 单元同样全 0、画出来 135/136/144"两头都过期了：值框
-  那半被 dev7 的下限收掉（正因如此它已经离开欠账名单，见第四段），axis 那半仍挂在
-  `panel:axis-floors-not-one:52-56`。
+  110/116/123/129 四种宽度，12 个 axis 单元同样全 0、画出来 135/136/144"，连同本节上一版的
+  "两套下限 56 对 52、画出来 56/57"，都过期了：值框那半被 dev7 的下限收掉，axis 那半曾挂在
+  `panel:axis-floors-not-one:52-56`，该行已随 `91b78ad` 退役——方向行的格子并进了 colour 行的
+  列与带，`arp_vector` 那半 52 px 的第二下限已不存在，欠账名单今日为空（见第四段的离场记录）。
 - `PROSE_LABEL_LIMIT = 0`：建好的面板上可见的散文 label 实测 **0** 条——三段散文已经随
   `arp-ui-tipcomposite` 删净（`_note_labels` / `INERT_NOTES` / `MASTER_OFF_NOTE` 都不在
   `advanced_render.py` 里了），`arpRule_` 框同样实测 0。旧版本节写的"实测 3 条，137、120 与
@@ -9570,7 +9575,7 @@ demand 704、窗口最小 817，三个数都随 dev8 的矢量行与本节的地
 在非 `windows` 平台上 `skipTest` 而不是改口——10.23 说得很清楚，跳过的门禁不是通过的门禁。
 父进程在 spawn 之前把 ambient 的 `QT_QPA_PLATFORM` 从子进程环境里删掉，这正是 10.114 第一条
 "谁都不许 export 它"的形状：一次 shell 里的 `windows` 曾经让 `tests/test_ui_docks.py` 的
-55 处 `.show()` 全开成真窗口砸在副屏之外的桌面上。
+56 处 `.show()`（b8a5268 上点数）全开成真窗口砸在副屏之外的桌面上。
 
 **三、映射是断言出来的，不是记得住的。** `CaptureParkingTest` 六例：每一块 top-level 都落到了
 非主屏；**每一块都 `armed True` 且 `mapped False`**，`never_map_caught == 0`（网接住过哪怕一次，
@@ -9634,8 +9639,9 @@ QLabel、0 个 `arpRule_` 框。同一次合并付掉的还有 `tooltip`（本�
   权威。
 - 部分修好不算修好。数字框若统一到一个正的但小于 96 的下限，产生的是
   `panel:spin-floor-too-small:<n>` 这个不在名单里的 key，门禁照红；两种角色各留一套宽度也会
-  产生 `panel:<role>-floors-not-one:<...>`；今天 axis 角色就是这一形，已登记为
-  `panel:axis-floors-not-one:52-56`，而 spin 角色收敛到一个 124 px 下限，已经离开名单。
+  产生 `panel:<role>-floors-not-one:<...>`；axis 角色曾是这一形，登记于
+  `panel:axis-floors-not-one:52-56`，该行已随 `91b78ad` 退役；spin 角色收敛到一个 124 px
+  下限，也已经离开名单。
 - gate 名不许打错。`_asserted_gates()` 扫本文件里真正调过 `self.check("...")` 的名字，名单里
   出现一个没人断言的 gate，就是给一条没在跑的规则开了豁免。
 - 没有条目的 gate——行宽、对齐、标题层级、散文段落、tooltip 上限、显示名 token、spin 箭头
@@ -9656,17 +9662,20 @@ QLabel、0 个 `arpRule_` 框。同一次合并付掉的还有 `tooltip`（本�
 因为 ARP dock 只占其中 468 px，帧的宽度改由另外三块面板说话。抬号的依据是那条裁定本身，
 不是"今天的数就是对的"：一旦面板重新成为帧的约束，828 就要往回走，而那条门禁会先红。
 
-**本节登记的未落地产品改动**（只描述，动手的是各自 owner，本文件一行产品代码都没改）：
-`advanced_render.py` 的裸 `QSlider`（:864）与裸 `QCheckBox`（:855）换成 10.53 那个形状的
+**本节登记的产品改动已全部落地**（登记时只描述、动手的是各自 owner，本文件一行产品代码都没改；
+下面的现状在 b8a5268 上逐条对过树）：`advanced_render.py` 的裸 `QSlider` 已换成 10.53 那个形状的
 wheel-safe 子类（override `wheelEvent` 调 `ignore()`，再落一个 `Qt.StrongFocus` 摘掉
-`Qt.WheelFocus`）；spin 箭头要么由面板真正构造的那个 spin 子类自己画（继承链上任何一级画了
-都算——本轮把 `_spin_arrow_painting` 从"逐类查 `paintEvent`"改成走类图，否则
-`class _ARPField(icons.ThemedDoubleSpinBox)` 这种正经修法会被判成没画），要么把
-`QSpinBox::up-arrow`/`::down-arrow` 两个块从表里撤掉让基础样式继续画；三段散文删掉，惰性改走
-状态栏与 tooltip；两个 mode 下拉的 `itemText` 走 `arp_strings.display_token` 而 `itemData`
-一字不动；tooltip 改喂 `params.hint()` 而不是 `spec.description`；值列与 axis 组各写各的
-`minimumWidth`；`material_editor.py:730` 曾被记作同一形制在 ARP 之外的最后一处——那条记录
-随 10.113 账表的 `wheel` 行一并离场（见上表离场记录）：实测证明 checkbox 无门可漏，两处
+`Qt.WheelFocus`）——`_ARPSlider`（:827，`wheelEvent` 在 :848）与 `_ARPField`（:852，
+`wheelEvent` 在 :877）在树上了，数字格走 `_ARPCell`（:881，`wheelEvent` 在 :926），方向条走
+`_ARPStepStrip`（:930）；spin 箭头由面板真正构造的那个 spin 子类自己画（继承链上任何一级画了
+都算——`_spin_arrow_painting` 已从"逐类查 `paintEvent`"改成走类图，否则
+`class _ARPField(icons.ThemedDoubleSpinBox)` 这种正经修法会被判成没画）；三段散文已删净，惰性改走
+状态栏与 tooltip（10.113 普查：散文 label 0 条）；两个 mode 下拉的 `itemText` 已走
+`arp_strings.display_token`（:1508）而 `itemData` 一字不动；tooltip 已改喂 `spec.hint`
+（`params.ArpParam.hint`）而不是 `spec.description`；值列与 axis 组各写各的
+`minimumWidth`（值列的下限是第一段里的 124，axis 组随 `91b78ad` 收成一个尺寸）；
+`material_editor.py:730` 曾被记作同一形制在 ARP 之外的最后一处——那条记录
+随 10.113 账表的 `wheel` 行一并离场（见上表离场记录）：实测证明 checkbox 无门可漏，
 裸 `QCheckBox` 不再欠"换成 wheel-safe 子类"这半件活，滚轮门对其余四类构造点的清扫与
 `test_ui_docks.py` 的活树巡走都原样在跑。
 
@@ -9802,7 +9811,8 @@ holds, 108 px more than the arrangement offered it; 108 px of width was taken fr
 `LayoutRequest`（`AdvancedRenderTab.eventFilter` 里 `layout().activate()` 之后重算），不是只有开窗那一次。
 实测（1280x800 tabs，viewport 与 ARP 同开，本树）：展开 floor 444 / 面板 468 / dock 473（468 是面板
 自己的最小值，473 是 tabs 组分给它的宽），全部折起 floor 92 / 面板 116 / dock 仍 473，折过再展开
-回到 444 / 468 / 468（dock 仍 473）；`atvFloorClaim` 一路跟着推导值走
+回到 444 / 468 / 473——第三格与展开相位同义，是 tabs 分给 dock 的宽；dock 自己的
+`minimumSizeHint` 此时读 468；`atvFloorClaim` 一路跟着推导值走
 444 → 92 → 444，`atvFloorBase` 全程 `None`，每一相位的 viewport 都不小于 `host.minimumSizeHint().width()`。
 
 **被框架自己吞掉的 ask 也要说话。** 原来只有"地板压过排布的报价"才写 note；integrate 把行收窄之后
@@ -9846,6 +9856,36 @@ is the arrangement's own split`——话说的是当下的账，不是记下时�
    和"全部折起→hide/show→展开"的折叠跟随；后者在没有分区的分支上按 import 探针跳过），断言的全是关系（地板 == demand + 边框、被拒的 resize 交付的是
    `minimumSizeHint`、没有一行的 demand 超过它拿到的视口），所以改一行宽度不会误伤门禁。九缺陷的
    总守卫套件与它的路由是 10.115 的事，量测窗口不许映射是 10.114 的事。
+
+## 10.117 读屏拿到的名字自带它所在的块：名字列仍逐字打印 `params` 的词，块名从句只进 accessible name，139 名普查由门禁背书
+
+**规则。** 名字列照旧逐字打印 `params` 的词（`ROW_LABEL_W` 150 px 不动）——`b834f5e` 已裁定分区标题可以借词给
+多行，因为标题画在行上方、看得见的人自己消歧；但标题进不了读屏那一份平面名单，所以每个可持有的控件由所在行把
+块的从句拼进 `accessibleName`：从句是面板印在块上的那道标题（`row_section` 取分区标题与组标题的最内一层），行
+自己的词已经拼出这道标题的不再重复（`names_section` 与 `section_anchor` 同一个词干读法），拼接记号是
+`advanced_render.A11Y_JOIN`。从句不进任何画出来的东西——label 仍是裸的 `params.label`，tooltip/whatsThis
+里也没有它；无障碍描述读行的那句话经 `arp_strings.display_sentence` 的形状，门禁记号留给 `arpInert` 属性给
+`tools/` 读。**门禁**在 `tests/test_advrender_panel.py` 的 `TestAccessibleNamesCarryTheirBlock` 五例：全板零
+重名、撞名检测器有正例（故意改一行滑杆的名字必须被抓到）、逐行核对名字与块从句、可见列仍打印裸 label，以及无
+一处空白名且普查恰 **139** 个行控件带着名字（b8a5268 上实数 139）——
+`test_no_two_row_controls_share_an_accessible_name`、`test_a_colliding_name_is_reported`、
+`test_every_row_control_that_can_be_held_is_named`、`test_each_row_carries_its_labels_names_and_the_block_it_sits_in`、
+`test_the_visible_column_still_prints_the_bare_label`。
+
+## 10.118 方向行与 colour 行共用一条算术：两个箭头列都是 17 px（15+2 == 1+16），中间那条 1 px 规缝是裁定的形状，按压时钟只有一份
+
+**规则。** `atreeviewer/ui/arp_vector.py` 的 `STRIP_W = 16`（:108）加 `FIELD_INSET = 1`（:88）按 colour 行箭头列
+记账，面板一侧 `advanced_render.SPIN_STRIP_W`（15 px，:353）加两侧 `_FRAME_W`（:404）按方向行箭头列记账——两个
+复合式拿同一行宽切三份，`15 + 2 == 1 + 16 == 17`，两和相等方向行的 Z 格才落得进 colour 行的 Z 列。两条刻意差的
+1 px（面板的条坐在框里、三联格只付一道 inset）是那条规缝，`tests/test_advrender_panel.py` 的
+`test_every_number_box_of_a_role_is_one_size_across_the_panel` 报告它而不是花掉它（抹平这一像素要动方向行已
+定案的 425 px demand）。高度同一算术：`ROW_BAND_H - 2 * _FRAME_W == CELL_H`（两边都从 `theme.CONTROL_H` 推）。
+按压-保持时钟 400/60 ms 只有一份：常数住在 `arp_vector.STRIP_HOLD_MS`/`STRIP_REPEAT_MS`（:126-127），
+`advanced_render._ARPStepStrip` 的 `HOLD_MS`/`REPEAT_MS` 是它的别名，模块内不许出现这两个名字的字面赋值。
+**门禁**是 `tests/test_arp_ui_rules.py` 的 `StripClockSeamTest` 四例（全静态、不建窗口）：
+`test_the_panel_strip_binds_its_clock_to_arp_vector_not_to_a_second_copy`（别名绑到赋值本身，无第二份字面量）、
+`test_the_two_files_run_one_strip_clock`、`test_the_two_arrow_columns_add_up_to_one_composite_width`
+（两和相等且钉在 17）、`test_one_row_band_minus_two_frames_is_one_vector_cell`。
 
 ---
 

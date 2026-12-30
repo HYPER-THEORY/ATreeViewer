@@ -25,7 +25,7 @@ One honest limit, stated rather than hidden.  The ``offscreen`` platform the sel
 loads an *empty* font database -- ``QFontDatabase.families()`` answers 0 there and 214 on the
 native platform -- so ``horizontalAdvance`` is a stand-in and every absolute pixel figure below
 would be a number about the wrong font.  Cases that assert a width *budget* report that as a
-blocked case naming this slot and CONTRACT.md 10.116 when there are no families, and the rest --
+blocked case naming this slot and CONTRACT.md 10.115 when there are no families, and the rest --
 equality, identity, pixels, events, semantics, teardown, source -- hold on either platform.  The
 platform a tier runs on is ``tests/selftest.py's`` decision and not this file's, so the native
 reading is taken by the capture instrument, ``tools/arp_ui_shot.py``, which sets it inside its own
@@ -120,7 +120,7 @@ def _require_metrics(case: unittest.TestCase) -> None:
     if _has_font_metrics():
         return
     case.skipTest(
-        "BLOCKED(owner dev8 / arp-ui-vector, contract 10.116): the offscreen platform loads an "
+        "BLOCKED(owner dev8 / arp-ui-vector, contract 10.115): the offscreen platform loads an "
         "empty font database (0 families), so horizontalAdvance answers from a stand-in face and an "
         "absolute pixel budget read here is a number about a typeface the product never ships.  The "
         "logical half of the same claim -- the group's right edge and the row's demand against the "
