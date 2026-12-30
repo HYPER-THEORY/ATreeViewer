@@ -1396,8 +1396,12 @@ def gate_clause(gate, state):
     if not gate.is_switch():
         return "%s is set to %s" % (named[0], _gate_words(gate.values))
     if len(named) > 1:
-        return "%s is turned %s" % (", ".join(named[:-1]) + " or " + named[-1],
-                                    _switch_word(gate.values[0]))
+        # Several keys are a disjunction (the gate holds when any one of them does), so the
+        # subject stays singular: "one of A, B or C is turned on".  A bare "A, B or C is
+        # turned on" hangs a singular verb off a plural list, and "are" would lie about the
+        # gate, which needs only one of them.
+        return "one of %s is turned %s" % (", ".join(named[:-1]) + " or " + named[-1],
+                                           _switch_word(gate.values[0]))
     return "%s is turned %s" % (named[0], _switch_word(gate.values[0]))
 
 

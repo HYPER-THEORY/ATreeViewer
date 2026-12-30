@@ -1323,8 +1323,9 @@ class GateTableTest(unittest.TestCase):
     def _needs_on(self, *keys):
         # type: (str) -> str
         """The full reason for a row the switch ``keys`` has to see up."""
-        return (params.GATE_PREFIX + self._list([params.label(key) for key in keys])
-                + " is turned on")
+        listed = self._list([params.label(key) for key in keys])
+        joined = listed if len(keys) == 1 else "one of " + listed
+        return params.GATE_PREFIX + joined + " is turned on"
 
     def _needs_off(self, key):
         # type: (str) -> str
@@ -1787,7 +1788,7 @@ class GateSentenceTest(unittest.TestCase):
         (43, "Works only when Enable Contact is turned on"),
         (44, "Works only when Filter is set to pcf or pcss"),
         (51, "Works only when Enable Advanced Render is turned on"),
-        (71, "Works only when Enable GTAO, Enable DFAO or Enable Contact is turned on"),
+        (78, "Works only when one of Enable GTAO, Enable DFAO or Enable Contact is turned on"),
     )
 
     @classmethod
