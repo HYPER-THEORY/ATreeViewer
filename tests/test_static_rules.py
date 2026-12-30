@@ -1305,8 +1305,7 @@ class OwnershipBoundaryTest(unittest.TestCase):
         subscripts below are the contract's own shape.  Contract 9.1.1's "read by attribute"
         rule is about dev1's ``RepresentationId``, which never crosses this boundary.
 
-        The degraded half used to be red here for a product reason, and it is green since the
-        fix landed.  ``_fallback.py`` hands plain dicts, and the endpoints the degraded path
+        ``_fallback.py`` hands plain dicts, and the endpoints the degraded path
         takes -- ``_coarsest_voxel`` and ``_finest_voxel`` at ``controller.py:441`` and
         ``:451``, called from ``:1467`` and ``:1471`` -- hand every row to
         ``_representation_endpoint`` (``controller.py:337``), which normalizes it with
@@ -1848,7 +1847,7 @@ class LoadWitnessWiringTest(unittest.TestCase):
         self.assertIn("budget.exceeded()", selftest_source.replace("exceeded()", "exceeded()"),
                       "the budget stop has to keep refusing the tier exactly as before")
 
-    #: ---- contract 10.31: one sample is no longer a record, the pair is ----
+    #: ---- contract 10.31: one sample is not a record, the pair is ----
     def test_the_run_samples_the_machine_at_both_ends(self):
         """Three sampling sites, and the guard-trip one has to stay reachable.
 
@@ -3448,7 +3447,7 @@ class ArpPanelHygieneTest(unittest.TestCase):
     def _restyle_landed(self):
         """Whether the panel imports :mod:`.arp_strings` for real, as an import statement.
 
-        This used to be ``"arp_strings" in _source(self.PANEL)``.  A substring test on a file
+        A substring test on a file
         whose comments name the modules it is waiting for is not a readiness probe: measured on
         ``arp-ui-sentences``, one docstring that merely mentioned the module flipped four skipped
         gates into live failures, because the sentence and tooltip ceilings then ran against a
