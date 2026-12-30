@@ -246,17 +246,6 @@ Pending = collections.namedtuple("Pending", "gate key owner contract why")
 #: owner.
 KNOWN_PENDING = (
     Pending(
-        gate="numeric-size", key="panel:axis-floors-not-one:52-56",
-        owner="dev7 / arp-ui-integrate", contract="10.115",
-        why="the 12 axis cells now carry declared floors, but two different ones: the colour row's "
-            "_ARPCell is AXIS_FIELD_W = 56 px while the direction row's VectorField cell is the "
-            "52 px arp_vector.CELL_MIN_W, so one column of components answers 56 on four rows and 52 "
-            "on one, and a group that has to read as three equal boxes disagrees about what equal is "
-            "(measured 2026-12-30 on the parked panel: value field floor 124, colour cells 56, "
-            "direction cells 52, painted 56/54/55).  This row asks only that the two composites "
-            "declare one cell floor; no number is claimed here, because which of 52 and 56 is right "
-            "is the widget owner's argument on their side of the boundary"),
-    Pending(
         gate="wheel", key="atreeviewer/ui/advanced_render.py:QCheckBox",
         owner="dev7 / arp-ui-integrate", contract="10.113",
         why="advanced_render.py:1306 builds a bare QCheckBox, which is born Qt.WheelFocus, so the "

@@ -64,11 +64,27 @@ ORDINALS = ("1", "2", "3")
 #: the triple is the height the rest of its own row already is.
 FIELD_H = theme.CONTROL_H
 
-#: Air between two component fields.  Deliberately smaller than :data:`theme.SPACING`: the three
-#: fields are one control, and a full ``SPACING`` gap would read as three unrelated rows of the
-#: panel's grid.  Three pixels is the width of the focus border below, so a field under the caret
-#: keeps a visible seam between it and its neighbour rather than having its ring fuse into theirs.
+#: Air a component field is allowed to keep.  It is a *sizing* allowance and not painted air: the
+#: triple places its three fields side by side, so the only blank it spends is the remainder the
+#: third field's width cannot absorb, and that remainder sits between the last field and the
+#: strip.  Three is the figure the panel's certified row demand is built from -- an axis floor of
+#: 52 plus two of these makes the direction row's 178 px triple and therefore its 425 px line --
+#: and it is kept in the arithmetic unchanged so the direction row stays narrower than the colour
+#: row's 432.  What used to make it a drawn seam is now made by the two borders a neighbour pair
+#: brings with it, which is also what a colour row's hand-placed cells do.
 FIELD_GAP = 3
+
+#: Air the composite keeps inside itself, per side, so a field's border is not the row's edge.
+#: This is :data:`advanced_render._FRAME_W` seen from this side: the colour row's cells are inset
+#: by one pixel of frame, and a triple whose fields start at column 0 would paint its first box
+#: one pixel to the left of the box above it.
+FIELD_INSET = 1
+
+#: Height of one component field.  ``FIELD_H`` minus the inset above top and bottom, which is the
+#: height :class:`atreeviewer.ui.advanced_render._ARPCell` paints at
+#: (``ROW_BAND_H - 2 * _FRAME_W``): 20 inside a 22 row.  A field left at 22 while its neighbour
+#: column is 20 is the second half of the same visible split as an x offset.
+CELL_H = FIELD_H - 2 * FIELD_INSET
 
 #: Width of the shared stepper.  The committed sheet already spends exactly this much on a
 #: combo box's drop-down (``QComboBox::drop-down { width: 16px }``) and 14 px on a spin box's own
@@ -127,7 +143,7 @@ FIELD_CHROME = 2 * (FIELD_PAD_X + FIELD_FRAME_W) + FIELD_SLACK
 #: ``min-height: 0px`` rather than :data:`FIELD_H`, because a QSS ``min-height`` is a *content*
 #: height and the box grows by its own padding and border on top of it: asked for 22, the field
 #: came back 24 and hung two pixels below the row it was built to sit in.  The height is
-#: ``setFixedHeight(FIELD_H)``'s to give, which is the same number and the right one.
+#: ``setFixedHeight(CELL_H)``'s to give, which is the band the row leaves inside its own inset.
 #:
 #: ``QLineEdit`` is deliberately absent from this rule even though the field contains one.  A
 #: ``QAbstractSpinBox`` holds a child ``QLineEdit``, and the committed sheet's
@@ -179,6 +195,13 @@ class VectorField(icons.ThemedDoubleSpinBox):
     range can actually produce are the honest requirement.
     """
 
+    #: Both numbers :meth:`remeasure` reads have to exist before it runs, and they cannot be bought
+    #: in the constructor: ``setStyleSheet`` on a field or on its line edit raises a style change
+    #: while the object is still being built, and that arrives as :meth:`changeEvent` -- which asks
+    #: for the measurement it is about to take.  Class attributes are the answer that is there first.
+    _content_w = 0
+    _pin_w = 0
+
     def __init__(self, parent: Optional[QWidget] = None, low: float = 0.0,
                  high: float = 1.0, places: int = 3, step: float = 0.1,
                  value: float = 0.0) -> None:
@@ -188,17 +211,18 @@ class VectorField(icons.ThemedDoubleSpinBox):
         self.setDecimals(max(0, int(places)))
         self.setSingleStep(float(step))
         self.setValue(float(value))
-        # ``Expanding`` with the triple giving every field the same stretch factor is what keeps
-        # the three equal when the row is wider than they need: the surplus goes to all three in
-        # the same amount instead of to the last one as trailing space.
+        # ``Expanding`` is kept for the band, not for the width: the triple pins every field to
+        # one number (see :meth:`VectorTriple._pin_components`), so the equality of the three is a
+        # construction of the parent and not a race the children win with a stretch factor.
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.setFixedHeight(FIELD_H)
+        self.setFixedHeight(CELL_H)
         self.setStyleSheet(FIELD_SHEET)
         # ``lineEdit()`` exists from the constructor on (``QAbstractSpinBox`` builds it before
         # ``initStyleOption`` can be asked anything), and the sheet goes on it rather than on a
         # descendant selector in the field's own sheet, which does not reach it.
         self.lineEdit().setStyleSheet(FIELD_EDIT_SHEET)
         self._content_w = 0
+        self._pin_w = 0
         self.remeasure()
 
     def content_width(self) -> int:
@@ -212,10 +236,31 @@ class VectorField(icons.ThemedDoubleSpinBox):
                 widest = width
         return widest
 
+    def floor_width(self) -> int:
+        """The least this one field can be given without cutting a digit off its range."""
+        return int(self._content_w) + FIELD_CHROME
+
+    def set_pinned(self, width: int) -> None:
+        """Fix the field to ``width`` -- or to its own floor, whichever is wider.
+
+        This is how a triple makes its three boxes the same size at every panel width instead of
+        leaving it to the remainder a :class:`QHBoxLayout` hands out, and it is the reason the
+        field's ``minimumWidth()`` now reads as the painted width: a box that is pinned has one
+        answer for both questions.  A ``width`` under the floor is raised to it rather than
+        obeyed, because a clipped digit is worse than a row that overruns by a pixel, and the
+        three fields share the triple's widest floor, so the raise keeps them equal too.
+        """
+        size = max(int(width), self.floor_width())
+        self._pin_w = size
+        self.setFixedWidth(size)
+
     def remeasure(self) -> int:
         """Recompute and re-assert the field's own minimum width; returns it."""
         self._content_w = self.content_width()
-        self.setMinimumWidth(self._content_w + FIELD_CHROME)
+        if self._pin_w > 0:
+            self.setFixedWidth(self._pin_w)
+        else:
+            self.setMinimumWidth(self._content_w + FIELD_CHROME)
         return self._content_w
 
     def changeEvent(self, event) -> None:  # noqa: N802 - Qt naming
@@ -235,10 +280,10 @@ class VectorField(icons.ThemedDoubleSpinBox):
         super(icons.ThemedDoubleSpinBox, self).paintEvent(event)
 
     def minimumSizeHint(self) -> QSize:  # noqa: N802 - Qt naming
-        return QSize(self._content_w + FIELD_CHROME, FIELD_H)
+        return QSize(self._content_w + FIELD_CHROME, CELL_H)
 
     def sizeHint(self) -> QSize:  # noqa: N802 - Qt naming
-        return QSize(self._content_w + FIELD_CHROME, FIELD_H)
+        return QSize(self._content_w + FIELD_CHROME, CELL_H)
 
 
 class StepperStrip(QWidget):
@@ -269,7 +314,10 @@ class StepperStrip(QWidget):
         self._repeat = QTimer(self)
         self._repeat.setTimerType(Qt.PreciseTimer)
         self._repeat.timeout.connect(self._on_repeat)
-        self.setFixedSize(STRIP_W, FIELD_H)
+        # ``CELL_H`` and not ``FIELD_H``: the strip is the fourth column of the same band, and the
+        # colour row's arrow column is inset by its frame exactly this much.  A 22 px strip beside
+        # 20 px cells hangs one pixel above and below the box it belongs to.
+        self.setFixedSize(STRIP_W, CELL_H)
         self.setFocusPolicy(Qt.NoFocus)
         self.setCursor(Qt.ArrowCursor)
         self.setAccessibleName("Step the focused component")
@@ -475,16 +523,20 @@ class VectorTriple(QWidget):
         self._label = str(label or "")
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        # Spacing is carried by explicit spacers so the strip can sit flush against the last
-        # field (its left edge *is* that field's border) while the fields stay apart from each
-        # other.  One uniform ``setSpacing`` cannot say both.
+        # One pixel of the composite's own air on the left and on both bands, none on the right.
+        # This is the colour composite's inset seen from this side: its cells are placed one pixel
+        # inside its frame and its strip stops one pixel inside, so a field that started at column
+        # 0 here would sit a pixel left of the box above it however wide the row was made.  The
+        # band that is left is :data:`CELL_H`, which is what the fields and the strip are fixed to.
+        layout.setContentsMargins(FIELD_INSET, FIELD_INSET, 0, FIELD_INSET)
+        # No layout spacing and no per-field spacer: three boxes that have to open on the same
+        # three columns as a colour row's cells are placed side by side, and the air the row keeps
+        # is collected in the one expanding item before the strip, where a leftover pixel cannot
+        # move a column.  The neighbours still read apart, because each box carries its own border.
         layout.setSpacing(0)
         self._fields: List[VectorField] = []
+        self._cell_w = 0
         for index in range(self.FIELDS):
-            if index:
-                layout.addItem(QSpacerItem(FIELD_GAP, 0, QSizePolicy.Fixed,
-                                           QSizePolicy.Minimum))
             value = 0.0
             if values is not None and index < len(values):
                 value = float(values[index])
@@ -497,6 +549,10 @@ class VectorTriple(QWidget):
             layout.addWidget(field, 1)
             self._fields.append(field)
 
+        # Minimum zero, so at the triple's own width this item simply is not there.  Giving it
+        # ``FIELD_GAP`` as a *minimum* would make the layout's total demand larger than the
+        # composite it is handed, and the strip would answer by hanging off the right edge.
+        layout.addItem(QSpacerItem(0, 0, QSizePolicy.Expanding, QSizePolicy.Minimum))
         self._strip = StepperStrip(self)
         layout.addWidget(self._strip, 0)
 
@@ -596,9 +652,62 @@ class VectorTriple(QWidget):
         total += FIELD_GAP * max(0, len(self._fields) - 1) + STRIP_W
         self._width = total
         self.setMinimumWidth(total)
+        self._pin_components(self.width())
         return total
 
+    def cell_width(self) -> int:
+        """The width every component field was last pinned to; 0 before the first placement."""
+        return int(getattr(self, "_cell_w", 0))
+
+    def _pin_components(self, width: int) -> int:
+        """Split ``width`` into three equal boxes and the strip, and pin every field to one size.
+
+        The arithmetic is the colour composite's, to the pixel: it places its cells at
+        ``(w - 15 - 2) // 3`` starting one pixel in, and this leaves ``(w - 1 - 16) // 3`` starting
+        one pixel in -- the same thirds of the same 168 columns, because the strip costs one pixel
+        more here and the frame costs one there.  Whatever the row's total width, the two composites
+        are handed the same one (both rows pay 247 px of fixed parts, and the panel's widest row is
+        the colour row), so one shared floor answers both and the Z box of a direction sits in the Z
+        column of a colour.
+
+        The leftover of the division is deliberately *not* spread over the fields: it is the price of
+        dividing by three, and spending it on the air before the strip is what keeps every column
+        where the colour row puts it.  A field is never pinned below its own floor either; the
+        widest of the three floors wins, so an unusual range cannot clip one box while its
+        neighbours stay wide.
+        """
+        cell = (int(width) - FIELD_INSET - STRIP_W) // 3
+        fields = getattr(self, "_fields", None) or []
+        for field in fields:
+            cell = max(cell, field.floor_width())
+        cell = max(0, cell)
+        self._cell_w = cell
+        for field in fields:
+            field.set_pinned(cell)
+        return cell
+
     # ------------------------------------------------------------------ sizing
+    def setGeometry(self, rect) -> None:  # noqa: N802 - Qt naming
+        """Pin the boxes for this width, then let the placement go through.
+
+        ``resize`` arrives here -- Qt implements it as a ``setGeometry`` call -- which is the door
+        the geometry cases in ``tests/test_arp_vector.py`` open on a widget that is not shown.
+        """
+        self._pin_components(int(rect.width()))
+        super().setGeometry(rect)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        """Pin the boxes for the width the row's layout just handed this widget.
+
+        The pair :meth:`setGeometry` cannot be without: ``QLayout`` places a child through Qt's own
+        internal route, which is not the virtual call, so a panel that is showing and never mapped
+        (CONTRACT.md 10.114) can widen its triple from 178 to 185 pixels without that override ever
+        running.  A resize event is the notification that *did* arrive, and the width it reports is
+        the width the cells are about to be seen at.
+        """
+        self._pin_components(self.width())
+        super().resizeEvent(event)
+
     def minimumSizeHint(self) -> QSize:  # noqa: N802 - Qt naming
         """One line, at the width the three fields' own digits need -- and never more."""
         return QSize(int(getattr(self, "_width", STRIP_W)), FIELD_H)
