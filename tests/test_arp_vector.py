@@ -50,8 +50,8 @@ from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt  # noqa: E402
 from PySide6.QtGui import QFontDatabase, QWheelEvent  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
-    QAbstractSpinBox, QApplication, QDoubleSpinBox, QLabel, QScrollArea, QSizePolicy,
-    QVBoxLayout, QWidget,
+    QAbstractSpinBox, QApplication, QDoubleSpinBox, QHBoxLayout, QLabel, QScrollArea,
+    QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from atreeviewer.ui import arp_vector, icons, theme as theme_module  # noqa: E402
@@ -1219,6 +1219,90 @@ class TestPanelDirectionRow(unittest.TestCase):
         self.assertLessEqual(demand, self.ROW_BUDGET_W,
                              "the direction row asks %d px, over the %d px it was fitted to"
                              % (demand, self.ROW_BUDGET_W))
+
+    def test_the_widest_line_gap_is_the_composites_own_gap(self):
+        """The un-gated half of the ruling above, stated as the decomposition that always holds.
+
+        The case above needs a real typeface because on this tree the triple's ask is its
+        fields' own figure -- 52 px a field beside the shipped face, 96 px under the
+        ``offscreen`` plugin's empty font database -- so ``demand < colour`` reads backwards
+        offscreen about a face the product never ships.  What holds on either platform is the
+        decomposition: the direction row pays the colour row's own fixed parts (defect 7 spent
+        its spacer on the chip's column for exactly this), so the whole difference between the
+        two rows' asks is the difference between the two composites' asks, and the row itself
+        adds nothing.  Measured 557 - 432 == 310 - 185 offscreen and 425 - 432 == 178 - 185
+        beside a real typeface.  The colour row's 432 is pinned outright because it is the
+        panel's own row floor -- the figure 10.116's dock floor was argued from and the one
+        number here that cannot move with the font, its cells being pinned to
+        :data:`atreeviewer.ui.advanced_render.AXIS_FIELD_W`.
+        """
+        demand = int(self.row.host.minimumSizeHint().width())
+        colour_row = self.tab._rows["light.color"]
+        colour = int(colour_row.host.minimumSizeHint().width())
+        self.assertEqual(432, colour,
+                         "the colour row stopped asking the 432 px the dock floor was argued "
+                         "from (%d)" % colour)
+        composite = int(colour_row.field.minimumSizeHint().width())
+        triple = int(self.row.field.minimumSizeHint().width())
+        self.assertEqual(demand - colour, triple - composite,
+                         "the direction row's ask over the colour row's (%d) is not what its "
+                         "composite asks over theirs (%d): the row grew chrome of its own"
+                         % (demand - colour, triple - composite))
+
+    def test_the_shipped_direction_ask_is_the_sum_of_its_declared_parts(self):
+        """What makes the comparison above a one-number question: the ask is the fields' own sum.
+
+        On this tree the panel caps nothing, so the ask is not a declared constant -- it is the
+        digits' own figure, which is exactly why the case above is gated.  What the ask must
+        still be is the sum of the parts the file names: the three fields' own minimums, the two
+        seams and the strip, and nothing else, so a fourth spacer, a margin or a hidden
+        allowance shows up here as an inequality instead of as a row that quietly stopped
+        fitting.  Each field's ask is also its own :meth:`arp_vector.VectorField.floor_width` --
+        the ask is the field's own figure and not something the panel handed it -- and the three
+        agree, so the pin's widest-floor rule has nothing to reconcile.  The sum reads 310
+        offscreen and 178 beside a real typeface; only the digits' width moves, and the
+        decomposition is what stays.
+        """
+        triple = self.row.field
+        asks = [f.minimumSizeHint().width() for f in triple.fields()]
+        self.assertEqual(asks, [f.floor_width() for f in triple.fields()],
+                         "a field's ask is not its own floor: %r" % asks)
+        self.assertEqual(1, len(set(asks)),
+                         "the three axis fields do not ask the same width: %r" % asks)
+        self.assertEqual(
+            arp_vector.VectorTriple.FIELDS * asks[0] + arp_vector.FIELD_GAP * 2
+            + arp_vector.STRIP_W, triple.minimumSizeHint().width(),
+            "the shipped direction row asks %d px, not the sum of its declared parts"
+            % triple.minimumSizeHint().width())
+
+    def test_the_direction_row_beats_the_three_prefixed_boxes_it_replaced(self):
+        """The relative half of the fit, held where the font cannot be trusted.
+
+        The old shape is rebuilt here rather than read off the panel: three buttoned boxes of
+        the committed route, prefixes and all -- the row they made demanded 614 px before the
+        fit (the class note above), and the boxes alone answer 444 px beside the shipped face
+        and 534 under the ``offscreen`` plugin's empty font database.  The seven-m content
+        floor moves with whatever face the process found, so the figures are not the point; the
+        inequality is.  The triple answers 178 and 310 under the same two fonts, and the
+        composite-level comparison is the one that can run here: the row-level pair is the
+        gated case above, because offscreen the triple's own floors inflate past the colour
+        row's fixed cells.
+        """
+        old = QWidget()
+        lay = QHBoxLayout(old)
+        lay.setContentsMargins(0, 0, 0, 0)
+        for axis in ("X", "Y", "Z"):
+            spin = QDoubleSpinBox(old)
+            spin.setRange(-self.advanced_render.AXIS_LIMIT, self.advanced_render.AXIS_LIMIT)
+            spin.setDecimals(3)
+            spin.setPrefix(axis + " ")
+            lay.addWidget(spin)
+        before = int(old.minimumSizeHint().width())
+        after = int(self.row.field.minimumSizeHint().width())
+        self.assertLess(after, before,
+                        "the triple (%d px) does not beat the three boxes it replaced (%d px)"
+                        % (after, before))
+        _destroy(old)
 
     def test_the_fit_moved_the_control_and_not_the_row_it_sits_in(self):
         """Same line height, same name column, same way back: only the middle changed."""
