@@ -98,7 +98,8 @@ What it refuses
   pictures somebody will read as THE TREE.
 * No device. :data:`EXIT_NO_DEVICE`, one line, and nothing is written.
 * A state the renderer says it ignored. A key the parameter table gates behind a switch that is
-  off is refused with the table's own sentence (:func:`advrender.params.gate_reason`) and
+  off is refused with the table's own sentence (:func:`advrender.params.gate_reason`) followed by
+  the keys to type (:func:`gate_keys`), and
   :data:`EXIT_STATE_IGNORED`; a ``--set`` under ``--arp off`` is refused at parse time, before a
   device is asked for, because a PNG of a state that never reached a frame is the most convincing
   kind of wrong evidence. A non-colour ``--channel`` named by the caller under ARP on is refused the
@@ -855,15 +856,42 @@ def state_of(arp: bool, overrides: Sequence[Tuple[str, Any]]) -> Dict[str, Any]:
     return state
 
 
+def gate_keys(name: str, state: Dict[str, Any]) -> str:
+    """Every key holding ``name`` back, as a parenthetical -- ``""`` when nothing does.
+
+    The sentence :func:`advrender.params.gate_reason` writes is for the person reading a report:
+    one clause, the nearest switch, and no key in it.  This is the other half of the same answer,
+    appended after that sentence and meant to be typed: the keys are what ``arp`` takes, and a
+    report line nobody can act from the command line would be a screenshot with extra steps.
+
+    Nearest first, deduplicated, which is the order a caller has to move them in.  All of them and
+    not just the named one because a report has room the tooltip does not: the sentence a person
+    reads answers "what did I just turn off" for the switch in front of them, while the line here
+    has to survive being read once, out of order, three states deep in a sweep.  A caller told
+    ``(shadow.enable, enable)`` fixes the frame in two verbs instead of running the sweep again to
+    find the second gate.
+    """
+    module, _reason = params_module()
+    if module is None:
+        return ""
+    keys: List[str] = []
+    for gate in module.blocking_gates(str(name), state):
+        for key in gate.keys:
+            if str(key) not in keys:
+                keys.append(str(key))
+    return "(%s)" % ", ".join(keys) if keys else ""
+
+
 def inert_requests(arp: bool, overrides: Sequence[Tuple[str, Any]]) -> List[Dict[str, Any]]:
     """Each requested key the pipeline has already declared it will not read.
 
     Two shapes, both answered by the table rather than by this file: with ARP off the whole side
     path is out of the frame, and with it on a key can still sit behind a switch that is off --
-    the 49-entry gate map in ``advrender/params.py`` answers that and :func:`params.gate_reason`
-    writes the sentence. A caller told "``shadow.samples`` has no effect while ``shadow.mode`` is
-    pcf" can fix the request; a caller handed a PNG of the frame that ran anyway cannot tell the
-    difference at all.
+    the 49-entry gate map in ``advrender/params.py`` answers that, :func:`params.gate_reason`
+    writes the sentence and :func:`gate_keys` appends the keys to type. A caller told
+    "``shadow.blocker``: Works only when Filter is set to pcss (shadow.mode, shadow.enable)" can
+    fix the request; a caller handed a PNG of the frame that ran anyway cannot tell the difference
+    at all.
     """
     module, _reason = params_module()
     if not overrides or module is None:
@@ -884,10 +912,17 @@ def inert_requests(arp: bool, overrides: Sequence[Tuple[str, Any]]) -> List[Dict
         if not inert:
             continue
         try:
-            reason = one_line(module.gate_reason(str(key), merged))
+            sentence = one_line(module.gate_reason(str(key), merged))
         except Exception:
-            reason = "the parameter table says this key is gated off"
-        out.append({"key": str(key), "reason": reason or "the pipeline does not read this key"})
+            sentence = ""
+        try:
+            keys = one_line(gate_keys(str(key), merged))
+        except Exception:
+            keys = ""
+        if not sentence:
+            sentence = "the pipeline does not read this key"
+        out.append({"key": str(key),
+                    "reason": (sentence + " " + keys).strip() if keys else sentence})
     return out
 
 

@@ -19,8 +19,9 @@ preference.  Five classes, one per promise the module makes:
     has already made the line longer.
 ``ComposeTipTest``
     The discard order.  A gate reason is the answer to the question being asked, so the blurb is
-    what shrinks and then what goes, and the reason is only touched when nothing else is left to
-    drop.  Asserted on the pair that overflows, not on a pair that fits.
+    what pays for the ceiling, and it pays whole: a blurb is either carried complete or dropped
+    outright, and the reason is only cut when nothing else is left to drop.  Asserted on the pair
+    that overflows, and on every pair the shipped table can reach.
 ``DisplayTokenTest``
     The display/value split.  The table's caps, the pass-through for a token nobody declared, the
     untouched ``int`` from a count row, and the two directions of the claim that this is display
@@ -233,17 +234,23 @@ class ComposeTipTest(unittest.TestCase):
         self.assertLessEqual(len("b" * 40), arp_strings.TIP_LIMIT)
 
     def test_the_reason_stays_intact_when_the_blurb_is_what_overflows(self):
-        # The rule, in the shape the panel hits it: a gate sentence is the answer, a description
-        # is the gloss, and the gloss is what pays for the ceiling.
+        # The discard order, in the shape the panel hits it: a gate sentence is the answer, a
+        # description is the gloss, and the gloss is what pays for the ceiling.  It pays with the
+        # whole of itself rather than a part, because a cut tail is a sentence the table never
+        # wrote -- the clipping the row description lane exists to remove.  The table-driven case
+        # below is the one where both halves individually fit and only the join is too long.
         reason = "this row waits on shadow.enable"
         blurb = ("pcf is a fixed kernel, pcss searches for blockers and grows the kernel with "
                  "the distance between receiver and blocker, and vsm blurs a depth histogram "
                  "so a wide light can stay soft")
+        self.assertLessEqual(len(reason), arp_strings.TIP_LIMIT)
+        self.assertGreater(len(reason + arp_strings.TIP_JOIN + blurb), arp_strings.TIP_LIMIT)
         out = arp_strings.compose_tip(reason, blurb)
-        self.assertTrue(out.startswith(reason + arp_strings.TIP_JOIN), out)
+        self.assertEqual(out, reason)
         self.assertIn("shadow.enable", out)
         self.assertLessEqual(len(out), arp_strings.TIP_LIMIT)
-        self.assertTrue(out.endswith("..."), out)
+        self.assertNotIn(arp_strings.TIP_JOIN, out, out)
+        self.assertNotIn(arp_strings.ELLIPSIS, out, out)
 
     def test_the_blurb_is_dropped_before_the_reason_loses_a_word(self):
         # A reason with only a hair of room left cannot carry a whole word of blurb, and the
@@ -272,6 +279,57 @@ class ComposeTipTest(unittest.TestCase):
     def test_the_separator_is_the_one_the_panel_has_always_used(self):
         self.assertEqual(arp_strings.TIP_JOIN, " -- ")
         self.assertTrue(arp_strings.TIP_JOIN.isascii())
+
+    def test_no_reachable_composite_breaches_the_ceiling(self):
+        """The composite that overflows even though both of its halves fit.
+
+        Every gate sentence the shipped table can produce -- taken at the widest it ever gets
+        across the switch and mode combinations the panel can actually be in -- joined to the hint
+        the same row shows once it is live.  Both halves individually sit inside the ceiling and
+        the join does not: the built panel handed its widgets 94 tooltips over 80, the longest 126
+        and 137 somewhere across the reachable states, and not one of them was a long hint or a
+        long sentence.  Asserted against the table rather than a typed-in pair, because the pair
+        that broke the ceiling was the ordinary case and not an edge.
+        """
+        module = _arp_params()
+        keys = list(module.ARP_PARAM_NAMES)
+        bools = [n for n in keys if module.spec(n).kind == module.BOOL]
+        modes = [n for n in keys if module.spec(n).kind in (module.MODE, module.COUNT)]
+        widest = {}  # type: dict
+        for index in range(2 ** len(bools)):
+            state = dict((n, module.default(n)) for n in keys)
+            for bit, key in enumerate(bools):
+                state[key] = bool(index >> bit & 1)
+            for shift, key in enumerate(modes):
+                choices = module.spec(key).choices
+                state[key] = choices[(index >> shift) % len(choices)]
+            for name in keys:
+                text = arp_strings.one_line(module.gate_reason(name, state) or "")
+                if len(text) > len(widest.get(name, "")):
+                    widest[name] = text
+        checked = 0
+        for name in sorted(widest):
+            reason = widest[name]
+            if not reason:
+                continue
+            blurb = arp_strings.one_line(module.hint(name))
+            # Both halves are legal on their own.  That is the whole point of the case.
+            self.assertLessEqual(len(reason), arp_strings.TIP_LIMIT, name)
+            self.assertLessEqual(len(blurb), arp_strings.TIP_LIMIT, name)
+            out = arp_strings.compose_tip(reason, blurb)
+            checked += 1
+            self.assertLessEqual(len(out), arp_strings.TIP_LIMIT,
+                                 "%s composes to %d: %s" % (name, len(out), out))
+            self.assertEqual(arp_strings.tip(out), out, "%s is not its own fixed point" % name)
+            # The blurb is present complete or not present: nothing that reads as a cut sentence.
+            if arp_strings.TIP_JOIN in out:
+                self.assertEqual(out.split(arp_strings.TIP_JOIN, 1)[1], blurb,
+                                 "%s prints a truncated blurb: %r" % (name, out))
+            else:
+                self.assertEqual(out, arp_strings.tip(reason), name)
+        self.assertGreaterEqual(checked, 40,
+                                "only %d rows ever take a gate sentence, so this walk proved "
+                                "almost nothing" % checked)
 
 
 class DisplayTokenTest(unittest.TestCase):

@@ -84,6 +84,7 @@ __all__ = [
     "ARPPARAMS_SIZE",
     "VECTOR_EPSILON",
     "HINT_LIMIT",
+    "SENTENCE_LIMIT",
     "LABEL_LIMIT",
 ]
 
@@ -113,6 +114,18 @@ VECTOR_EPSILON = 1e-6
 #: tooltip, and a tooltip this long is what a person can read while the pointer stays put;
 #: the measurement rationale lives in ``description``, which no widget prints.
 HINT_LIMIT = 80
+
+#: Characters a gate sentence may spend.  Same width as :data:`HINT_LIMIT` for the same
+#: reason -- both land in one tooltip -- but a different rule, because a hint describes a
+#: control and a gate sentence tells a person what to move.  A hint is a sentence and so ends
+#: in a full stop; a gate clause is not, it is the tail of
+#: ``"Works only when <something> is turned on"``, and the panel joins it to the row's own
+#: words with ``arp_strings.TIP_JOIN``, where a full stop in the middle reads as two endings
+#: for one line.  The shape rules in :func:`_check_gate_sentences` -- one line, no key, no
+#: backtick, no code word, no full stop -- are therefore written against this ceiling and
+#: against gate sentences only.  They must never be pointed at a ``hint``, whose 50 shipped
+#: entries all end in a period by the convention :mod:`tests.test_advrender_params` pins.
+SENTENCE_LIMIT = 80
 
 #: Characters a parameter's ``label`` may spend.  The label is the row's name in a column
 #: about 118 pixels wide, so it is a phrase rather than a sentence: what a row moves is the
@@ -1078,7 +1091,9 @@ def _check_gates():
     lane is pinned where it lives -- ``tests/test_advrender_visibility.py``,
     ``tests/test_advrender_shadow.py``, ``tests/test_advrender_post.py`` -- and this is the
     weaker claim those files cannot make from ``params.py``'s side: that the table is
-    complete, and that its sentences come out fit for a tooltip.
+    complete.  That its sentences come out fit for a tooltip is the separate claim
+    :func:`_check_gate_sentences` answers, because a sentence is a property of a gate rather
+    than of a row, and one loop over the distinct gates is the honest scope for it.
 
     Deliberately not modelled: inertness that a *value* at an endpoint causes.  An exposure
     of 0.0 or an intensity of 0.0 silences the term downstream of it, and a person can
@@ -1120,17 +1135,12 @@ def _check_gates():
                     raise ValueError("arp gate for " + name + " asks a range row of " + key)
     for name in ARP_PARAM_NAMES:
         reason = gate_reason(name, defaults())
-        if reason and (not reason.isascii() or "\n" in reason or "\r" in reason):
-            raise ValueError("arp gate reason for " + name + " is not one ASCII line")
         blocking = blocking_gates(name, defaults())
         if bool(blocking) != bool(reason):
             raise ValueError("arp gate reason for " + name
                              + " disagrees with its blocking gates")
-        for gate in blocking:
-            for key in gate.keys:
-                if key not in reason:
-                    raise ValueError("arp gate reason for " + name
-                                     + " does not name the switch " + key)
+        if reason and not reason.startswith(GATE_PREFIX):
+            raise ValueError("arp gate reason for " + name + " does not open with the prefix")
 
 
 # ---------------------------------------------------------------------------
@@ -1240,8 +1250,9 @@ def lane_map():
 
 #: Every sentence :func:`gate_reason` produces opens with these words, so a caller that
 #: wants to know whether a string is a gate reason has one test, and the panel can print the
-#: clause without the prefix inside a summary line.
-GATE_PREFIX = "no effect while "
+#: clause without the prefix inside a summary line.  The capital is deliberate: the sentence is
+#: what a person reads in a tooltip, so it starts a line rather than continuing one.
+GATE_PREFIX = "Works only when "
 
 
 def gates(name):
@@ -1296,19 +1307,31 @@ def primary_gate(name, state):
 
 def gate_reason(name, state):
     # type: (str, object) -> str
-    """One ASCII line naming the switches that hold ``name`` back, or ``""``.
+    """One plain ASCII sentence naming the nearest switch that holds ``name`` back, or ``""``.
 
     Contract 10.3's rule is that an ineffective switch has to say why, and the sentence is
-    built only out of the table: the labels and the keys on both sides of the gate, plus
-    the values the rows display today.  That is why the wording lives here rather than in
-    the panel -- the CLI's ``arp`` note, the tooltip and a test have to be able to say the
-    same thing about the same state, and a second copy of a sentence is a second copy that
-    can drift.
+    built only out of the table: the label of the control a person has to move, plus what to
+    do with it.  The wording lives here rather than in the panel because the CLI's ``arp``
+    note, the tooltip and a test have to be able to say the same thing about the same state,
+    and a second copy of a sentence is a second copy that can drift.
+
+    One clause, for the nearest gate, and not one per failing gate.  A row can sit behind two
+    switches at once, and the conjunction of both in plain words runs past what a tooltip line
+    holds (:data:`SENTENCE_LIMIT`); the alternative -- naming both and dropping to the keys to
+    make them fit -- is the thing this sentence exists to stop.  The row is marked either way,
+    the click lands on the switch the sentence names, and the next sentence appears once that
+    one moves, so the panel walks a person down the chain one switch at a time.  A caller that
+    wants the whole conjunction has :func:`blocking_gates`.
+
+    The key never appears.  ``ground.enable`` is what the ``arp`` verb takes; "Enable Ground"
+    is what the row is called, and the reader of a tooltip is looking at the row, not at a
+    terminal.  What a caller needs the key for -- a click, a report line, a test -- is on the
+    gate object, and :func:`primary_gate` hands that out unchanged.
     """
     blocking = blocking_gates(name, state)
     if not blocking:
         return ""
-    return GATE_PREFIX + " and ".join(gate_clause(gate, state) for gate in blocking)
+    return GATE_PREFIX + gate_clause(blocking[0], state)
 
 
 def gate_value(name, state):
@@ -1324,26 +1347,36 @@ def gate_value(name, state):
 
 def gate_clause(gate, state):
     # type: (ArpGate, object) -> str
-    """One gate, in one clause: what the caller has to change and what it says today.
+    """One gate, in one clause, in the words a person who does not program can read.
 
-    Without :data:`GATE_PREFIX`, so a caller composing several rows into one sentence -- the
-    panel's summary line -- can state the fact once instead of trimming a prefix off it.
+    Without :data:`GATE_PREFIX`, so a caller can stand the clause on its own or lead it with a
+    subject of its own choosing.
 
-    A switch reads as the answer it gives today ("``ground.enable`` is off"); a mode reads as
-    that answer plus the one it needs ("``shadow.mode`` is pcf, not vsm"); a disjunction names
-    every alternative, because "turn the AO on" has no single row to point at.
+    Three shapes, one verb each.  A switch reads as what to do with it ("Enable Ground is
+    turned on", and "Enable TAA is turned off" for the one gate that runs the other way); a
+    mode reads as the setting it has to reach ("Filter is set to vsm"); and a disjunction names
+    every control that would answer, because "turn the ambient occlusion on" has no single row
+    to point at.
+
+    What the row holds *today* is left out on purpose.  Saying "is pcf, not vsm" needs the
+    reader to know which of the two is the wish, it doubles the text a person has to parse to
+    find one instruction, and it is the reason the conjunction of two gates overflowed a
+    tooltip.  The control already displays its own value; the sentence's whole job is the
+    answer the gate wants.  That also makes a clause a function of the gate alone, which is
+    what keeps the reachable set at one sentence per distinct gate -- pinned by
+    :func:`_check_gate_sentences` and by the table in :mod:`tests.test_advrender_params`.
+
+    No key, no parentheses, no code word: the row label is the only name a person looking at
+    this panel owns, and the key a caller needs is on the gate itself.
     """
     keys = gate.unmet(state) or gate.keys
-    named = ["%s (%s)" % (label(key), key) for key in keys]
+    named = [label(key) for key in keys]
     if not gate.is_switch():
-        key = keys[0]
-        return "%s is %s, not %s" % (named[0],
-                                     format_value(key, _gate_value(state, key)),
-                                     _gate_words(gate.values))
+        return "%s is set to %s" % (named[0], _gate_words(gate.values))
     if len(named) > 1:
-        return "none of %s and %s is %s" % (", ".join(named[:-1]), named[-1],
-                                            _gate_words(gate.values))
-    return "%s is %s" % (named[0], _switch_word(_gate_value(state, keys[0])))
+        return "%s is turned %s" % (", ".join(named[:-1]) + " or " + named[-1],
+                                    _switch_word(gate.values[0]))
+    return "%s is turned %s" % (named[0], _switch_word(gate.values[0]))
 
 
 def _gate_words(values):
@@ -1358,6 +1391,128 @@ def _switch_word(value):
     # type: (object) -> str
     """How this table says a switch's state: on and off, the panel's own words."""
     return "on" if value else "off"
+
+
+def _gate_shapes():
+    # type: () -> tuple
+    """The distinct gates the table declares, first-declaration order.
+
+    Two rows that wait on the same question share a :class:`ArpGate` shape, and a sentence is a
+    property of that shape rather than of the row, so this is the whole reachable sentence set
+    in twelve entries.  Written over the table instead of being a list because a hand-copied
+    sentence table is the second copy this module keeps refusing to have.
+    """
+    shapes = []
+    seen = set()
+    for name in ARP_PARAM_NAMES:
+        for gate in ARP_GATES[name]:
+            shape = (gate.keys, gate.values)
+            if shape not in seen:
+                seen.add(shape)
+                shapes.append(gate)
+    return tuple(shapes)
+
+
+def _gate_probe_states():
+    # type: () -> tuple
+    """Two complete states that together flip every gate key to each of its answers.
+
+    The all-down half is the shipped state and the all-up half is what a person reaches after
+    following every sentence on the panel; the mode rides at its last choice and its first.
+    Between them every gate is met both when it holds and when it fails, which is what lets
+    :func:`_check_gate_sentences` ask whether a clause reads the same in both -- the claim that
+    makes the reachable set finite rather than open-ended.
+
+    Only two states and only the keys a gate names, because ``params.py`` is imported by the CLI
+    on every ``arp`` call: the exhaustive product belongs in
+    :mod:`tests.test_advrender_params`, which can afford it.
+    """
+    keys = []
+    for name in ARP_PARAM_NAMES:
+        for gate in ARP_GATES[name]:
+            for key in gate.keys:
+                if key not in keys:
+                    keys.append(key)
+    down = dict([(name, default(name)) for name in ARP_PARAM_NAMES])
+    up = dict(down)
+    for key in keys:
+        item = _BY_NAME[key]
+        if item.kind in (MODE, COUNT):
+            choices = [str(choice) for choice in item.choices]
+            down[key] = choices[-1]
+            up[key] = choices[0]
+        else:
+            down[key] = False
+            up[key] = True
+    return (down, up)
+
+
+def _check_gate_sentence(where, text):
+    # type: (str, str) -> None
+    """Refuse a gate sentence that is written for a programmer rather than for a person.
+
+    Five things, all cheap enough to check on every import: it fits one tooltip line
+    (:data:`SENTENCE_LIMIT`), it is one ASCII line, and it carries no full stop, no backtick and
+    no code word.  The last three are how a key, a shader name or a ``docs`` quotation reaches
+    somebody who was never going to type it anywhere -- a dotted key is the common case, and
+    banning the dot bans every key this table can write at once.
+
+    This runs over :func:`gate_reason` and :func:`gate_clause` output and over nothing else.  It
+    must never be pointed at a parameter's ``hint`` or ``description``, which are prose and end
+    in a full stop on purpose: every one of the 50 shipped hints does, and ``_check_hints``'
+    convention is pinned by :mod:`tests.test_advrender_params`.  Feeding a hint through this
+    would refuse the import for a rule the hint never owed anybody.
+    """
+    if not text:
+        return
+    if len(text) > SENTENCE_LIMIT:
+        raise ValueError("arp sentence for " + where + " runs " + str(len(text))
+                         + " characters, past the " + str(SENTENCE_LIMIT) + " a tooltip holds")
+    for banned in (".", "`"):
+        if banned in text:
+            raise ValueError("arp sentence for " + where + " carries " + repr(banned)
+                             + ", which is a key or a code span, not a word")
+    if "params" in text.lower():
+        raise ValueError("arp sentence for " + where + " names the uniform block")
+    if not text.isascii() or "\n" in text or "\r" in text:
+        raise ValueError("arp sentence for " + where + " is not one ASCII line")
+
+
+def _check_gate_sentences():
+    # type: () -> None
+    """Refuse an import whose reachable gate sentences are not fit for a tooltip.
+
+    Three claims, one loop.  Every distinct gate writes a sentence that passes
+    :func:`_check_gate_sentence`; every gate writes the *same* sentence whatever the state, which
+    is what makes the set reachable rather than open-ended; and every row's reason at the shipped
+    state is one of those sentences with the prefix on the front.  The exhaustive cross product of
+    states is checked in :mod:`tests.test_advrender_params` instead -- a test can afford 384
+    states, and an import that re-derived the table on every ``arp`` call could not.
+    """
+    shapes = _gate_shapes()
+    if not shapes:
+        raise ValueError("arp gate table declares no gate at all")
+    probes = _gate_probe_states()
+    if len(probes) < 2:
+        raise ValueError("arp gate probes do not cover a gate holding and failing")
+    for gate in shapes:
+        first = gate_clause(gate, probes[0])
+        _check_gate_sentence(" / ".join(gate.keys), first)
+        for state in probes[1:]:
+            if gate_clause(gate, state) != first:
+                raise ValueError("arp sentence for " + " / ".join(gate.keys)
+                                 + " changes with the state, so the set is not enumerable")
+        if not first or first.startswith(GATE_PREFIX):
+            raise ValueError("arp gate clause for " + " / ".join(gate.keys)
+                             + " does not read as a bare clause")
+    for name in ARP_PARAM_NAMES:
+        reason = gate_reason(name, defaults())
+        _check_gate_sentence(name, reason)
+        blocking = blocking_gates(name, defaults())
+        if reason and not reason.startswith(GATE_PREFIX):
+            raise ValueError("arp gate reason for " + name + " does not open with the prefix")
+        if reason and not reason.endswith(gate_clause(blocking[0], defaults())):
+            raise ValueError("arp gate reason for " + name + " is not its nearest gate alone")
 
 
 # ---------------------------------------------------------------------------
@@ -1678,3 +1833,6 @@ _check_lane_tables()
 
 
 _check_gates()
+
+
+_check_gate_sentences()

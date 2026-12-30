@@ -216,16 +216,28 @@ def compose_tip(reason: str, blurb: str, limit: int = TIP_LIMIT) -> str:
 
     The reason comes first and keeps every character it can, because it is the answer to
     the question the person is actually asking -- "why did dragging this do nothing" --
-    while the blurb is the description of a control that is already visible.  So when the
-    pair is too long, the blurb is what shrinks, and when no whole word of the blurb fits
-    what the reason left, the blurb goes entirely rather than the reason losing a word.
-    The reason is only cut when it cannot meet the ceiling by itself, which is the one case
-    where nothing else could be dropped to save it.
+    while the blurb is the description of a control that is already visible.
 
-    Empty halves are handled rather than joined: an empty reason yields the blurb, an empty
-    blurb yields the reason, and no trailing :data:`TIP_JOIN` is ever left behind, because
-    :meth:`atreeviewer.ui.advanced_render._Row` shares one tooltip between a slider and its
-    field and only one of the two lanes always has something to say.
+    When the pair does not fit, **the blurb goes whole rather than in pieces**: the result is
+    the reason alone, not the reason with a truncated blurb after it.  That is a measured
+    choice and not a taste.  A gate sentence is 36 to 71 characters and a hint is 45 to 71, so
+    the shortest pair the shipped table can form is 85 characters against an 80 ceiling, and
+    across all 1024 reachable switch states **none of the 49 gated rows** has a pair that fits.
+    A budgeted cut therefore never trims a tail -- it amputates one: the blurb gets 5 to 40
+    characters (mean 25.8) and 48 of the 49 come back as a fragment that stops mid sentence.
+    Truncating is the failure :func:`atreeviewer.ui.advanced_render.row_sentence` was written to
+    remove ("a sentence the panel truncated is a sentence the table never said"), and applying it
+    to the blurb while forbidding it on the row description would be inconsistent twice over --
+    it is also the half that costs the reader less, because a blurb describes a control the row
+    cannot currently use and the same sentence returns the moment the row is live.
+
+    The reason is only cut when it cannot meet the ceiling by itself, which is the one case where
+    nothing else could be dropped to save it; :func:`tip` guarantees the result still fits.
+
+    Empty halves are handled rather than joined: an empty reason yields the blurb, an empty blurb
+    yields the reason, and no trailing :data:`TIP_JOIN` is ever left behind, because
+    :meth:`atreeviewer.ui.advanced_render._Row` shares one tooltip between a slider and its field
+    and only one of the two lanes always has something to say.
     """
     head = _escape(_fold(reason))
     tail = _escape(_fold(blurb))
@@ -236,11 +248,5 @@ def compose_tip(reason: str, blurb: str, limit: int = TIP_LIMIT) -> str:
     joined = head + TIP_JOIN + tail
     if len(joined) <= limit:
         return joined
-    # The blurb is the discardable half, and it is cut before the reason is touched at all.
-    if len(head) + len(TIP_JOIN) < limit:
-        room = limit - len(head) - len(TIP_JOIN)
-        piece = _word_cut(tail, room)
-        if piece:
-            return head + TIP_JOIN + piece + ELLIPSIS
-        return tip(head, limit)
+    # The blurb is the discardable half, and it is dropped whole: no fragment is printed.
     return tip(head, limit)

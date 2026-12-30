@@ -48,7 +48,7 @@ if _PKG_ROOT not in sys.path:
     sys.path.insert(0, _PKG_ROOT)
 
 from PySide6.QtCore import (  # noqa: E402
-    QEvent, QPointF, QSettings, Qt, qInstallMessageHandler,
+    QEvent, QPoint, QPointF, QSettings, Qt, qInstallMessageHandler,
 )
 from PySide6.QtGui import QMouseEvent  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
@@ -59,15 +59,13 @@ from PySide6.QtWidgets import (  # noqa: E402
 from atreeviewer.cli import controller as controller_module  # noqa: E402
 from atreeviewer.cli._stub_renderer import StubRenderer  # noqa: E402
 from atreeviewer.render.advrender import params  # noqa: E402
-from atreeviewer.ui import advanced_render  # noqa: E402
+from atreeviewer.ui import advanced_render, arp_strings  # noqa: E402
 from atreeviewer.ui.advanced_render import (  # noqa: E402
-    ACCUMULATION_KEY, ARP_EVENT, DOOR_LISTEN, DOOR_RESET, DOOR_SET, DOOR_STATE, DOOR_UNLISTEN,
-    GATE_NOTE_LIMIT, INERT_NOTES,
-    INERT_SUMMARY_TITLE, NO_LANE_CLAUSE, NO_LANE_NOTE, QUIET_KEYS, QUIET_NOTE_LIMIT,
-    QUIET_REASON_LIMIT,
-    QUIET_SUMMARY_TITLE, RENDER_SETTINGS_TITLE, SETTLING_SUMMARY_TITLE, SWALLOWED_ROWS, TAB_KIND,
-    AdvancedRenderTab, _single_line, bound_mark, quiet_mark, quiet_summary, row_object_name,
-    sections, settling_note,
+    ARP_EVENT, DOOR_LISTEN, DOOR_RESET, DOOR_SET, DOOR_STATE, DOOR_UNLISTEN,
+    LEFT_EDGE, NO_LANE_CLAUSE, NO_LANE_NOTE, QUIET_REASON_LIMIT,
+    RENDER_SETTINGS_TITLE, ROW_H, ROW_LABEL_W, SWALLOWED_ROWS, TAB_KIND,
+    AdvancedRenderTab, _single_line, bound_mark, quiet_mark, row_object_name,
+    row_sentence, sections,
 )
 from atreeviewer.ui.facade import FakeController  # noqa: E402
 from atreeviewer.ui.main_window import MainWindow, TAB_KINDS  # noqa: E402
@@ -245,6 +243,34 @@ class _PanelCase(unittest.TestCase):
 
     def assertQuietQt(self) -> None:
         self.assertEqual([], self.qt_messages, "Qt complained while the panel was driven")
+
+    # -------------------------------------------------------------------
+    # Gate sentences, composed from the table
+    # -------------------------------------------------------------------
+    # The panel's sentence is ``params``' sentence, so the expectation is built from
+    # ``params.label`` and ``params.GATE_PREFIX`` rather than retyped.  A row rename then moves
+    # the table and these cases with it, which is the failure this file has already had once.
+    # Literal sentences survive on purpose in a few places -- see
+    # :meth:`TestInertRowsSayWhy.test_the_shipped_state_marks_every_row_but_the_one_that_matters`
+    # -- so that a template change cannot pass every case by being composed everywhere.
+
+    def needs_on(self, *keys: str) -> str:
+        """The reason the table writes for a row that waits on switches coming up."""
+        named = [params.label(key) for key in keys]
+        joined = named[0] if len(named) == 1 else ", ".join(named[:-1]) + " or " + named[-1]
+        return params.GATE_PREFIX + joined + " is turned on"
+
+    def needs_off(self, key: str) -> str:
+        """The reason for the one row that only runs while a switch stays down."""
+        return params.GATE_PREFIX + params.label(key) + " is turned off"
+
+    def needs_set(self, key: str, *tokens: str) -> str:
+        """The reason for a row that waits on a mode row holding one of ``tokens``."""
+        return params.GATE_PREFIX + params.label(key) + " is set to " + " or ".join(tokens)
+
+    def labels(self, *keys: str) -> str:
+        """The same list of switches, spelled as the row names the sentence has to carry."""
+        return self.needs_on(*keys)[len(params.GATE_PREFIX):].rsplit(" is turned on", 1)[0]
 
     def open_window(self, session=None, settings=None, restore: bool = False) -> MainWindow:
         """A scratch window on a store of its own.
@@ -543,21 +569,26 @@ class TestRowsComeFromTheTable(_PanelCase):
             self.assertTrue(tab.value_of(name), name)
         self.assertQuietQt()
 
-    def test_the_inert_routes_are_written_on_the_panel(self):
-        """Channel selection and debug layers are inert under ARP, and the panel says why.
+    def test_the_inert_routes_leave_no_paragraph_on_the_panel(self):
+        """Channel selection and debug layers are inert under ARP, and the panel says so in no label.
 
-        The renderer reports the same two facts as ``arp`` notes in ``fidelity_notes()``; a person
-        reading only the dock has to be able to tell "disabled for no reason" from "this route does
-        not exist while Advanced Render is on".
+        Both routes were stated as prose stacked under the rows, which is the shape contract 10.113
+        deletes: an explanation of the pipeline belongs in the documentation and in the renderer's
+        ``fidelity_notes()["arp"]`` lane, not in a label a person scrolling to a slider has to walk
+        past.  The two sentences are still on the page -- in the module docstring -- and the panel
+        body now holds headings and row names and nothing else.
         """
         window = self.open_window()
         tab = self.open_panel(window)
         texts = [label.text() for label in tab.findChildren(QLabel)]
         self.assertTrue(tab.findChild(QWidget, "advancedRenderBody"))
-        for note in INERT_NOTES:
-            self.assertIn(note, texts, note)
-            self.assertTrue(note.isascii(), note)
-            self.assertNotIn("\n", note, note)
+        for phrase in ("Channel selection does not apply", "Debug layers do not apply",
+                       "does not apply here"):
+            for text in texts:
+                self.assertNotIn(phrase, text, text)
+        doc = advanced_render.__doc__ or ""
+        self.assertIn("channel selection", doc)
+        self.assertIn("debug layers", doc)
         self.assertQuietQt()
 
 
@@ -570,9 +601,10 @@ class TestInertRowsSayWhy(_PanelCase):
 
     ``params.ARP_GATES`` owns the graph and ``tests/test_advrender_params.py`` pins its shape;
     these cases are about the *mark* -- that it reaches the control the user is holding, that it
-    names the gating key rather than gesturing, that it disappears when the parent flips, and that
-    it never arrives as a disabled widget.  Everything here runs offscreen: the assertions read
-    widget state, tooltips and properties, not pixels, and no case claims to have seen the panel.
+    names the row the user has to move rather than gesturing, that it disappears when the parent
+    flips, and that it never arrives as a disabled widget.  Everything here runs offscreen: the
+    assertions read widget state, tooltips and properties, not pixels, and no case claims to have
+    seen the panel.
     """
 
     def test_the_shipped_state_marks_every_row_but_the_one_that_matters(self):
@@ -584,28 +616,37 @@ class TestInertRowsSayWhy(_PanelCase):
         self.assertNotIn("enable", inert)
         self.assertEqual("", tab.inert_reason("enable"))
         self.assertFalse(tab.is_inert("enable"))
-        for name in ("ground.color", "shadow.vsm_blur", "smaa.threshold", "light.intensity"):
+        # Composed, so a rename moves this with the table.
+        for name in ("shadow.vsm_blur", "smaa.threshold"):
             reason = tab.inert_reason(name)
             self.assertTrue(reason, name)
-            self.assertIn(" (enable) is off", reason, name)
             self.assertEqual(params.gate_reason(name, tab.values()), reason, name)
+            self.assertNotIn(params.MASTER_KEY, reason, name + " printed a key in a tooltip")
+        # And literal, so a template change has somewhere that notices.
+        self.assertEqual("Works only when Enable Ground is turned on",
+                         tab.inert_reason("ground.color"), "ground.color")
+        self.assertEqual("Works only when Enable Advanced Render is turned on",
+                         tab.inert_reason("light.intensity"), "light.intensity")
         self.assertEqual(inert, tab.panel_state()["inert"])
         self.assertQuietQt()
 
     def test_the_reason_names_the_switch_and_not_merely_a_group(self):
-        """A sentence has to be checkable, so the key is printed next to the label it belongs to.
+        """A sentence has to be checkable, so it names the row the user has to move.
 
         Asserting on the text rather than on a boolean is the whole point of the rule: "the ground
-        rows are dim" is not an answer a person can act on, "ground.enable is off" is.
+        rows are dim" is not an answer a person can act on, "Enable Ground is turned on" is.  The
+        key is what makes it checkable from here -- ``tab.gate_of`` reports it beside the sentence,
+        because the row label the tooltip carries is not something a test can type into the CLI.
         """
         tab = self.open_panel_on(enable=True)
         for name in ("ground.color", "ground.size", "ground.offset", "ground.shadow",
                      "ground.ao"):
-            self.assertEqual("no effect while Enable Ground (ground.enable) is off",
-                             tab.inert_reason(name), name)
-        self.assertIn("Filter (shadow.mode) is pcf, not vsm",
-                      tab.inert_reason("shadow.vsm_blur"))
-        self.assertIn("Enable TAA (taa.enable) is on", tab.inert_reason("smaa.threshold"))
+            self.assertEqual(self.needs_on("ground.enable"), tab.inert_reason(name), name)
+            self.assertEqual("ground.enable", tab.gate_of(name), name)
+        self.assertEqual(self.needs_set("shadow.mode", "vsm"),
+                         tab.inert_reason("shadow.vsm_blur"))
+        self.assertEqual("shadow.mode", tab.gate_of("shadow.vsm_blur"))
+        self.assertEqual(self.needs_off("taa.enable"), tab.inert_reason("smaa.threshold"))
         self.assertEqual("", tab.inert_reason("shadow.resolution"))
         self.assertQuietQt()
 
@@ -659,8 +700,8 @@ class TestInertRowsSayWhy(_PanelCase):
         # and switching it back off puts the sentence on again, unchanged
         self.assertTrue(tab.apply("ground.enable", False))
         for name in rows:
-            self.assertEqual("no effect while Enable Ground (ground.enable) is off",
-                             tab.inert_reason(name), name)
+            self.assertEqual(self.needs_on("ground.enable"), tab.inert_reason(name), name)
+            self.assertEqual("ground.enable", tab.gate_of(name), name)
         self.assertQuietQt()
 
     def test_the_filter_mode_moves_the_shadow_rows_from_one_set_to_the_other(self):
@@ -681,9 +722,9 @@ class TestInertRowsSayWhy(_PanelCase):
         self.assertEqual("shadow.mode", tab.gate_of("shadow.vsm_blur"))
         self.assertTrue(tab.apply("shadow.mode", "vsm"))
         self.assertEqual({"shadow.radius", "shadow.bias", "shadow.blocker"}, shadow_rows())
-        self.assertEqual("no effect while Filter (shadow.mode) is vsm, not pcf or pcss",
+        self.assertEqual(self.needs_set("shadow.mode", "pcf", "pcss"),
                          tab.inert_reason("shadow.bias"))
-        self.assertEqual("no effect while Filter (shadow.mode) is vsm, not pcss",
+        self.assertEqual(self.needs_set("shadow.mode", "pcss"),
                          tab.inert_reason("shadow.blocker"))
         self.assertEqual("", tab.inert_reason("shadow.vsm_blur"))
         for name in ("shadow.samples", "shadow.normal_bias", "shadow.resolution", "shadow.extent"):
@@ -697,23 +738,20 @@ class TestInertRowsSayWhy(_PanelCase):
         """One gate runs the other way, and the shipped default sits on the inert side of it."""
         tab = self.open_panel_on(enable=True)
         self.assertTrue(tab.value_of("taa.enable"))
-        self.assertEqual("no effect while Enable TAA (taa.enable) is on",
-                         tab.inert_reason("smaa.threshold"))
+        self.assertEqual(self.needs_off("taa.enable"), tab.inert_reason("smaa.threshold"))
         self.assertEqual("taa.enable", tab.gate_of("smaa.threshold"))
         for name in ("taa.history", "taa.clamp", "taa.jitter"):
             self.assertFalse(tab.is_inert(name), name)
         self.assertTrue(tab.apply("taa.enable", False))
         self.assertEqual("", tab.inert_reason("smaa.threshold"))
         for name in ("taa.history", "taa.clamp", "taa.jitter"):
-            self.assertEqual("no effect while Enable TAA (taa.enable) is off",
-                             tab.inert_reason(name), name)
+            self.assertEqual(self.needs_on("taa.enable"), tab.inert_reason(name), name)
         self.assertQuietQt()
 
     def test_a_row_behind_two_switches_names_the_map_it_also_needs(self):
         """``ground.shadow`` is an AND: the plane has to exist and the shadow has to be rendered."""
         tab = self.open_panel_on(enable=True, **{"ground.enable": True, "shadow.enable": False})
-        self.assertEqual("no effect while Enable Shadow (shadow.enable) is off",
-                         tab.inert_reason("ground.shadow"))
+        self.assertEqual(self.needs_on("shadow.enable"), tab.inert_reason("ground.shadow"))
         self.assertEqual("shadow.enable", tab.gate_of("ground.shadow"))
         # The plane's colour and size never needed the map, and a mark that claimed so would be a
         # lie about the pipeline rather than a hint.
@@ -727,18 +765,22 @@ class TestInertRowsSayWhy(_PanelCase):
         """``ground.ao`` needs any AO term, so the reason lists all three and points at the first.
 
         Naming the alternatives is what keeps the disjunction usable: the sentence has no single
-        switch to name, and the click still lands somewhere the user can act on.
+        switch to name, and the click still lands somewhere the user can act on.  It is also the
+        widest sentence the table writes, so the length is asserted against the same ceiling the
+        tooltip helper uses -- this is the row a label rename pushes over.
         """
         tab = self.open_panel_on(enable=True, **{"ground.enable": True, "gtao.enable": False,
                                                 "dfao.enable": False, "contact.enable": False})
         reason = tab.inert_reason("ground.ao")
         self.assertEqual(
-            "no effect while none of Enable GTAO (gtao.enable), Enable DFAO (dfao.enable) and"
-            " Enable Contact (contact.enable) is on", reason)
+            "Works only when Enable GTAO, Enable DFAO or Enable Contact is turned on", reason)
+        self.assertEqual(self.needs_on(*params.GROUND_AO_TERMS), reason)
         self.assertEqual("gtao.enable", tab.gate_of("ground.ao"))
         for key in params.GROUND_AO_TERMS:
             self.assertIn(params.label(key), reason, key)
-            self.assertIn(key, reason, key)
+            self.assertNotIn(key, reason, key + " reached the sentence as a key")
+        self.assertLessEqual(len(reason), params.SENTENCE_LIMIT, reason)
+        self.assertTrue(reason.isascii(), reason)
         self.assertTrue(tab.apply("dfao.enable", True))
         self.assertEqual("", tab.inert_reason("ground.ao"))
         self.assertQuietQt()
@@ -757,10 +799,18 @@ class TestInertRowsSayWhy(_PanelCase):
                 self.assertFalse(widget.toolTip().endswith(" -- "),
                                  "{0} tooltip keeps a dangling separator".format(name))
                 self.assertEqual(reason, widget.accessibleDescription(), name)
-            # The name column always has a sentence of its own, so both halves are in order, and
-            # the second half is the folded one the row was built with, not a re-derivation.
-            self.assertEqual(reason + " -- " + _single_line(params.description(name)),
-                             self._row_text(tab, name).toolTip(), name)
+            # The name column always has a sentence of its own, so the tooltip opens with the
+            # reason and, when the pair fits, carries the row's own one-line sentence after the
+            # separator -- the row's sentence, never the model's documentation.  When the pair
+            # cannot fit the row sentence goes whole: a gate sentence runs 36 to 71 characters and
+            # a row sentence 45 to 71, so no gated row in the shipped table can hold both under the
+            # ceiling, and the alternative is a fragment welded to a finished instruction.
+            shown = self._row_text(tab, name).toolTip()
+            both = reason + arp_strings.TIP_JOIN + row_sentence(name)
+            self.assertEqual(both if len(both) <= arp_strings.TIP_LIMIT else reason,
+                             shown, name)
+            self.assertLessEqual(len(shown), arp_strings.TIP_LIMIT, name)
+            self.assertLessEqual(len(row_sentence(name)), 80, name)
             self.assertEqual(reason, tab.row_widget(name).property("arpInert"), name)
             self.assertEqual(tab.gate_of(name), tab.row_widget(name).property("arpGate"), name)
         self.assertQuietQt()
@@ -785,13 +835,14 @@ class TestInertRowsSayWhy(_PanelCase):
         self.assertEqual("", tab.inert_reason("gtao.radius"))
         self.assertEqual("", label.accessibleDescription())
         for control in self._controls(tab, "gtao.radius"):
-            self.assertNotIn("no effect while", control.toolTip(), control.objectName())
-        self.assertEqual(_single_line(params.description("gtao.radius")), label.toolTip())
-        self.assertIn(_single_line(params.description("gtao.radius")), slider.toolTip())
+            self.assertNotIn(params.GATE_PREFIX, control.toolTip(), control.objectName())
+        self.assertEqual(row_sentence("gtao.radius"), label.toolTip())
+        self.assertIn(row_sentence("gtao.radius"), slider.toolTip())
         self.assertEqual("", spin.toolTip(), "the mark left text where the row had no base tip")
         # ground.size was gated twice over, so it keeps a mark and only changes the sentence.
         still = tab.inert_reason("ground.size")
-        self.assertIn("(ground.enable)", still, still)
+        self.assertEqual(self.needs_on("ground.enable"), still, still)
+        self.assertNotIn("ground.enable", still, "the nearer switch came out as a key")
         self.assertNotIn(" (enable)", still, still)
         self.assertEqual(still, self._row_text(tab, "ground.size").accessibleDescription())
         self.assertQuietQt()
@@ -838,46 +889,55 @@ class TestInertRowsSayWhy(_PanelCase):
         self.assertEqual(0, tab.row_widget("ground.enable").property("arpGateOwner"))
         self.assertQuietQt()
 
-    def test_the_summary_line_wears_the_same_clothes_as_the_inert_notes(self):
-        """One line under the rows answers "why is all of this dim", in the shipped shape."""
+    def test_the_gate_answer_lives_on_the_rows_and_not_under_them(self):
+        """Contract 10.113 deletes the summary line: one row's reason is read at that row.
+
+        The paragraph under the rows answered "why is all of this dim" by naming five gates and
+        counting the rest, which meant a person holding one slider read four sentences about other
+        rows to find theirs.  The same answer reaches the row three ways -- the dim name column, the
+        tooltip every control opens with, :meth:`AdvancedRenderTab.inert_reason` -- and the panel
+        writes no loose label for it.  :meth:`inert_note` stays as a door returning the empty string
+        so :meth:`panel_state` keeps the key the CLI and the snapshot already publish.
+        """
         tab = self.open_panel_on()
-        note = tab.findChild(QLabel, "arpGateNote")
-        self.assertIsInstance(note, QLabel)
-        self.assertEqual("dim", note.property("role"))
-        self.assertTrue(note.wordWrap())
-        self.assertEqual(tab.inert_note(), note.text())
-        self.assertLess(len(note.text()), GATE_NOTE_LIMIT)
-        self.assertIn("Nothing on this panel has an effect yet", tab.inert_note())
-        self.assertIn(" (enable), the first row here", tab.inert_note())
-        self.assertTrue(note.isVisibleTo(tab.host))
-        for note_text in INERT_NOTES:
-            self.assertIn(note_text, [label.text() for label in tab.findChildren(QLabel)])
+        self.assertIsNone(tab.findChild(QLabel, "arpGateNote"))
+        self.assertEqual("", tab.inert_note())
+        self.assertEqual(49, len(tab.inert_rows()))
+        for name in tab.inert_rows():
+            line = tab.inert_reason(name)
+            self.assertTrue(line, name)
+            self.assertNotIn("\n", line, name)
+            self.assertLessEqual(len(line), 80, name)
+            self.assertFalse(line.endswith("."), "one clause, not a sentence with a full stop: " + line)
+        # The rows a gate covers keep their sentence in the tooltip of the control being held.
+        reason = tab.inert_reason("ground.color")
+        tips = [w.toolTip() for w in self._controls(tab, "ground.color") if w.toolTip()]
+        self.assertTrue(tips, "a gated row has controls and none of them speaks")
+        for tip in tips:
+            self.assertTrue(tip.startswith(reason), tip)
         tab.apply("enable", True)
-        self.assertIn("Enable Ground (ground.enable) blocks ground.color",
-                      tab.inert_note())
-        self.assertIn("Filter (shadow.mode) blocks", tab.inert_note())
-        self.assertNotIn("Nothing on this panel", tab.inert_note())
+        self.assertEqual("", tab.inert_note(), "an on master earns a summary no more than an off one")
+        self.assertTrue(tab.inert_rows(), "the children of the other switches stay marked")
         self.assertQuietQt()
 
-    def test_the_summary_lists_a_gate_rows_and_counts_the_rest(self):
-        """One clause names its rows, and a family too long to read is counted rather than spelt."""
+    def test_no_gate_sentence_is_assembled_into_a_panel_wide_note(self):
+        """A panel with no prose cannot re-grow one, so the parts are pinned as parts.
+
+        The deleted summary had three habits a later edit can restore by accident: prefixing the
+        whole panel's answer with a title, joining several rows into one string, and counting a long
+        family with "+N more".  None of them survives into a per-row sentence, and the row route is
+        the only route the panel has left.
+        """
         tab = self.open_panel_on(enable=True, **{"shadow.enable": True, "shadow.mode": "vsm"})
-        note = tab.inert_note()
-        self.assertTrue(note.startswith("Inert now: "), note)
-        self.assertIn("Filter (shadow.mode) blocks shadow.radius, shadow.bias,"
-                      " shadow.blocker", note)
-        self.assertNotIn(" (enable)", note, "the master is on, so it has no business here")
-        # Every other switch off: fifteen keys wait on the master row alone, and five are enough.
-        off = self.open_panel_on(enable=True, **{"ground.enable": False, "shadow.enable": False,
-                                                 "contact.enable": False, "gtao.enable": False,
-                                                 "dfao.enable": False, "taa.enable": False})
-        counted = off.inert_note()
-        for key in ("ground.enable", "shadow.enable", "contact.enable", "gtao.enable",
-                    "dfao.enable", "taa.enable"):
-            self.assertIn("({0}) blocks".format(key), counted, key)
-        self.assertIn("+2 more", counted, "the map's last two rows are counted, not spelt")
-        self.assertLess(len(counted), GATE_NOTE_LIMIT, counted)
-        self.assertEqual(counted, off.findChild(QLabel, "arpGateNote").text())
+        for name in tab.inert_rows():
+            line = tab.inert_reason(name)
+            self.assertNotIn("Inert now", line, line)
+            self.assertNotIn("+", line, line)
+            self.assertNotIn("more", line, line)
+            self.assertNotIn(" -- ", line, "two clauses joined is a paragraph in disguise")
+            self.assertFalse(line.endswith("."), "a gate mark is one clause: " + line)
+        self.assertEqual("", tab.inert_note())
+        self.assertQuietQt()
 
     def test_a_refused_edit_leaves_the_marks_describing_the_sessions_state(self):
         """A row that rolls back rolls its gate sentence back with it, on the same route."""
@@ -949,11 +1009,14 @@ class _ParamsWithoutLane(object):
 #: both through ``params``: a stand-in naming an invented key would only prove that nothing matched.
 #: The wording is deliberately ours rather than the retired entry's, so no case can pass by remembering
 #: a product string instead of reading the table it installed.
+#: A stand-in quiet entry, because the shipped table is empty.  Its sentence is written to the
+#: shape the panel now keeps: one line, at most ``QUIET_REASON_LIMIT`` characters, naming the switch
+#: it blames and the picture's outcome rather than the shader that produced it -- a longer entry
+#: would be cut by :meth:`AdvancedRenderTab.quiet_reason` and every case below reads it whole.
 STAND_IN_SWALLOW = (
     ("dfao.resolution", "gtao.enable",
-     "no pixel yet: the sample harness keeps the darker of the two hemisphere lanes here, so while"
-     " Enable GTAO (gtao.enable) is on this row reaches the frame only where the field is darker.",
-     "loses the sample harness comparison while Enable GTAO (gtao.enable) is on"),
+     "Enable GTAO (gtao.enable) paints the darker of the two here, so no pixel yet",
+     "loses the comparison while Enable GTAO (gtao.enable) is on"),
 )
 
 
@@ -1029,7 +1092,7 @@ class TestQuietRowsSayWhy(_PanelCase):
         self.assertEqual("", tab.quiet_reason("dfao.resolution"))
         self.assertEqual("", tab.witness_of("dfao.resolution"))
         self.assertEqual("", tab.jump_key("dfao.resolution"))
-        self.assertNotIn(QUIET_SUMMARY_TITLE, tab.quiet_note(), tab.quiet_note())
+        self.assertEqual("", tab.quiet_note())
         self.assertQuietQt()
 
     def test_the_sentence_reaches_every_way_a_row_is_read(self):
@@ -1044,9 +1107,20 @@ class TestQuietRowsSayWhy(_PanelCase):
                                                   control.toolTip()[:60]))
             self.assertEqual(reason, control.accessibleDescription())
         label = self._row_text(tab, "dfao.resolution")
-        self.assertTrue(label.toolTip().startswith(reason + " -- "), label.toolTip())
-        self.assertIn(_single_line(params.description("dfao.resolution")), label.toolTip(),
-                      "the mark is added to the row's own words, not swapped for them")
+        own = row_sentence("dfao.resolution")
+        both = reason + arp_strings.TIP_JOIN + own
+        self.assertTrue(label.toolTip().startswith(reason), label.toolTip())
+        # The mark leads the row's own words, and the words follow only while the pair fits the
+        # ceiling.  This pair is 76 plus a 45-to-71 character sentence against 80, so the shipped
+        # row reads as the verdict alone; pinning the joined form here would pin the overflow.
+        self.assertEqual(both if len(both) <= arp_strings.TIP_LIMIT else reason,
+                         label.toolTip(),
+                         "the mark is added to the row's own words, not swapped for them")
+        self.assertLessEqual(len(label.toolTip()), arp_strings.TIP_LIMIT, label.toolTip())
+        self.assertNotIn(_single_line(params.description("dfao.resolution")), label.toolTip(),
+                         "the model's documentation paragraph is back in the tooltip's seat")
+        self.assertTrue(_single_line(params.hint("dfao.resolution")).isascii())
+        self.assertLessEqual(len(params.hint("dfao.resolution")), 80)
         self.assertQuietQt()
 
     def test_a_quiet_row_keeps_its_colour_and_every_editor(self):
@@ -1101,11 +1175,11 @@ class TestQuietRowsSayWhy(_PanelCase):
         self.assertEqual("", tab.quiet_reason("dfao.resolution"))
         self.assertEqual("", tab.witness_of("dfao.resolution"))
         self.assertEqual("", tab.row_widget("dfao.resolution").property("arpQuiet"))
-        self.assertEqual(_single_line(params.description("dfao.resolution")),
+        self.assertEqual(row_sentence("dfao.resolution"),
                          self._row_text(tab, "dfao.resolution").toolTip())
         for control in self._controls(tab, "dfao.resolution"):
             self.assertNotIn("no pixel yet", control.toolTip(), control.objectName())
-        self.assertNotIn(QUIET_SUMMARY_TITLE, tab.quiet_note())
+        self.assertEqual("", tab.quiet_note())
         self.assertQuietQt()
 
     def test_a_gated_row_never_carries_a_second_sentence(self):
@@ -1126,7 +1200,9 @@ class TestQuietRowsSayWhy(_PanelCase):
         # precedence: a gated row must not grow a second sentence on top of the gate's
         self.assertIn("dfao.resolution", [entry[0] for entry in STAND_IN_SWALLOW])
         self.assertTrue(params.gate_value("gtao.enable", tab.values()))
-        self.assertIn(" (enable) is off", tab.inert_reason("dfao.resolution"))
+        self.assertEqual(self.needs_on(params.MASTER_KEY), tab.inert_reason("dfao.resolution"))
+        self.assertNotIn(params.MASTER_KEY, tab.inert_reason("dfao.resolution"),
+                         "the gate sentence reached the tooltip with a key on its tail")
         self.assertEqual("enable", tab.focus_gate("dfao.resolution"))
         self.assertQuietQt()
 
@@ -1135,17 +1211,18 @@ class TestQuietRowsSayWhy(_PanelCase):
         tab = self.open_panel_on(enable=True, **{"tone.contrast": 2.0})
         self.assertTrue(tab.is_quiet("tone.contrast"))
         reason = tab.quiet_reason("tone.contrast")
-        self.assertIn("ceiling the table declares (2)", reason, reason)
+        self.assertIn("highest value allowed (2)", reason, reason)
+        self.assertIn("can only go down", reason, reason)
+        self.assertNotIn("lowest", reason)
         self.assertNotIn("floor", reason)
         self.assertEqual("", tab.witness_of("tone.contrast"), "this sentence blames no switch")
         self.assertEqual("", tab.jump_key("tone.contrast"))
         self.assertIsNone(tab.gate_control("tone.contrast"))
-        self.assertIn("Contrast (tone.contrast) sits on its declared ceiling (2)",
-                      tab.quiet_note(), tab.quiet_note())
+        self.assertEqual("", tab.quiet_note(), "the bound is said on its row and nowhere else")
         self.assertTrue(tab.apply("tone.contrast", 1.0))
         self.assertFalse(tab.is_quiet("tone.contrast"))
         self.assertEqual("", tab.quiet_reason("tone.contrast"))
-        self.assertEqual(_single_line(params.description("tone.contrast")),
+        self.assertEqual(row_sentence("tone.contrast"),
                          self._row_text(tab, "tone.contrast").toolTip())
         self.assertQuietQt()
 
@@ -1162,55 +1239,72 @@ class TestQuietRowsSayWhy(_PanelCase):
         self.assertEqual("", tab.gate_of("tone.exposure"))
         self.assertEqual(_single_line(NO_LANE_NOTE), tab.quiet_reason("tone.exposure"))
         self.assertEqual("", tab.witness_of("tone.exposure"))
-        self.assertIn("{0} (tone.exposure) {1}".format(params.label("tone.exposure"), NO_LANE_CLAUSE),
-                      tab.quiet_note(), tab.quiet_note())
+        self.assertEqual("", tab.quiet_note())
         # and the rows whose lanes are intact keep the verdicts the real table gives them
         self.assertIn("dfao.resolution", tab.quiet_rows())
         self.assertFalse(tab.is_quiet("tone.contrast"))
         self.assertQuietQt()
 
-    def test_the_quiet_line_is_a_second_lane_and_not_a_rewrite_of_the_first(self):
-        """Two labels, one per lane: the gate summary keeps its text and its object name."""
+    def test_the_two_verdict_lanes_stay_two_reads_of_the_same_row(self):
+        """Lanes are separate because their answers are separate -- and both are per row now.
+
+        The lane distinction used to be visible as two labels under the rows, which is the shape
+        contract 10.113 deletes.  It is still a real distinction, and it lives in the row's own
+        properties: a gated row and a quiet row write different keys, one row never carries both
+        sentences, and neither lane leaves a panel-wide string behind.
+        """
         _install_swallow(self)
         tab = self.open_panel_on(enable=True)
-        gate = tab.findChild(QLabel, "arpGateNote")
-        quiet = tab.findChild(QLabel, "arpQuietNote")
-        self.assertIsInstance(quiet, QLabel)
-        self.assertEqual("dim", quiet.property("role"))
-        self.assertTrue(quiet.wordWrap())
-        self.assertEqual(tab.quiet_note(), quiet.text())
-        self.assertLess(len(quiet.text()), QUIET_NOTE_LIMIT)
-        self.assertTrue(quiet.isVisibleTo(tab.host))
-        self.assertTrue(gate.text().startswith(INERT_SUMMARY_TITLE), gate.text())
-        self.assertTrue(quiet.text().startswith(QUIET_SUMMARY_TITLE), quiet.text())
-        self.assertNotIn(QUIET_SUMMARY_TITLE, gate.text())
-        self.assertNotIn(INERT_SUMMARY_TITLE, quiet.text())
+        host = tab.row_widget("dfao.resolution")
+        self.assertEqual("", host.property("arpInert"), "the quiet lane does not claim a switch is off")
+        self.assertEqual(tab.quiet_reason("dfao.resolution"), host.property("arpQuiet"))
+        self.assertEqual("gtao.enable", host.property("arpWitness"))
+        gated = tab.row_widget("ground.size")
+        self.assertEqual(tab.inert_reason("ground.size"), gated.property("arpInert"))
+        self.assertEqual("", gated.property("arpQuiet"))
+        self.assertEqual("", tab.inert_note())
+        self.assertEqual("", tab.quiet_note())
+        for name in params.names():
+            self.assertFalse(tab.inert_reason(name) and tab.quiet_reason(name), name)
         self.assertQuietQt()
 
-    def test_the_accumulation_line_follows_the_resolve_and_quotes_the_pump(self):
-        """Case (e): a frame that is still averaging says so, with the pump's own frame count."""
-        from atreeviewer.ui import viewport_tab
+    def test_neither_lane_leaves_a_label_under_the_rows(self):
+        """The decisive shape probe: no note label, no wrapping label, no panel-wide sentence.
+
+        A paragraph reaches a layout as a ``QLabel`` built with ``setWordWrap(True)`` -- that is how
+        both deleted summaries were built and how ``test_static_rules.py``'s hygiene test looks for a
+        recurrence.  With the two summaries gone the panel has no wrapping label of any kind, and the
+        only strings :meth:`inert_note` and :meth:`quiet_note` can return are the empty strings that
+        keep :meth:`panel_state`'s published shape.
+        """
         _install_swallow(self)
-        self.assertEqual(viewport_tab.ARP_CONVERGENCE_ASKS, advanced_render._pump_frames(),
-                         "the panel quotes a number it copied rather than read")
         tab = self.open_panel_on(enable=True)
-        note = tab.quiet_note()
-        self.assertIn(SETTLING_SUMMARY_TITLE, note)
-        self.assertIn("(" + ACCUMULATION_KEY + ")", note)
-        self.assertIn(str(viewport_tab.ARP_CONVERGENCE_ASKS), note)
-        self.assertFalse(tab.is_quiet("taa.history"),
-                         "the line is panel-wide; which rows are temporal is not in the table")
-        tab.apply("taa.enable", False)
-        self.assertNotIn(SETTLING_SUMMARY_TITLE, tab.quiet_note(), tab.quiet_note())
-        self.assertIn(QUIET_SUMMARY_TITLE, tab.quiet_note(),
-                      "the resolve stopped, the swallowed row did not")
-        # the count is read from the pump rather than remembered, so a different ceiling moves it
-        previous = viewport_tab.ARP_CONVERGENCE_ASKS
-        viewport_tab.ARP_CONVERGENCE_ASKS = previous + 7
-        self.addCleanup(setattr, viewport_tab, "ARP_CONVERGENCE_ASKS", previous)
-        moved = self.open_panel_on(enable=True)
-        self.assertIn(str(previous + 7) + " of them", moved.quiet_note(), moved.quiet_note())
-        self.assertNotIn(str(previous) + " of them", moved.quiet_note())
+        self.assertIsNone(tab.findChild(QLabel, "arpGateNote"))
+        self.assertIsNone(tab.findChild(QLabel, "arpQuietNote"))
+        wrapping = [label.objectName() or label.text()[:40]
+                    for label in tab.findChildren(QLabel) if label.wordWrap()]
+        self.assertEqual([], wrapping, "a wrapping label is a paragraph in a panel")
+        self.assertEqual("", tab.inert_note())
+        self.assertEqual("", tab.quiet_note())
+        self.assertQuietQt()
+
+    def test_the_panel_prints_one_line_per_label_and_no_sentence_about_the_frame(self):
+        """Every label is one row's or one heading's words, and no row claims a frame's state.
+
+        The settle count the deleted accumulation line quoted was a panel-wide claim built from the
+        viewport's pump ceiling; the table says which keys are temporal and the shader decides what a
+        frame averages, so the panel now says neither.  What is left must be short: one sentence per
+        label, no label holding two.
+        """
+        tab = self.open_panel_on(enable=True)
+        for label in tab.findChildren(QLabel):
+            text = " ".join((label.text() or "").split())
+            self.assertNotIn("\n", label.text(), label.objectName())
+            self.assertLessEqual(len(text), 80, "{0}: {1}".format(label.objectName(), text))
+        self.assertFalse(any("not settled" in (label.text() or "").lower()
+                             for label in tab.findChildren(QLabel)))
+        self.assertFalse(any("Switched on, not seen" in (label.text() or "")
+                             for label in tab.findChildren(QLabel)))
         self.assertQuietQt()
 
     def test_the_lane_is_json_before_the_release_and_empty_after_it(self):
@@ -1223,8 +1317,9 @@ class TestQuietRowsSayWhy(_PanelCase):
         self.assertTrue(tab.sync_from_session())
         block = tab.panel_state()
         self.assertEqual(["dfao.resolution"], block["quiet"])
-        self.assertEqual(tab.quiet_note(), block["quiet_note"])
-        self.assertIsInstance(tab.findChild(QLabel, "arpQuietNote"), QLabel)
+        self.assertEqual("", block["quiet_note"],
+                         "the key is the published shape; the prose behind it is gone")
+        self.assertIsNone(tab.findChild(QLabel, "arpQuietNote"))
         self.assertEqual(block, json.loads(json.dumps(block)))
         window.close_tab(self.arp_tab_id(window))
         _drain()
@@ -1358,14 +1453,26 @@ class TestQuietLaneClaimsMatchTheirSources(unittest.TestCase):
             self.assertEqual("", params.gate_reason(key, state), key)
 
     def test_a_row_on_either_end_of_its_range_is_marked_and_a_long_list_is_not(self):
+        """The bound is said as the travel the control has left, which is what a hand can use."""
         spec = params.spec("tone.contrast")
         ceiling, ceiling_clause = bound_mark("tone.contrast", spec, spec.maximum)
-        self.assertIn("ceiling", ceiling)
-        self.assertIn("only move down", ceiling_clause)
+        self.assertIn("highest value allowed (2)", ceiling, ceiling)
+        self.assertIn("can only go down", ceiling, ceiling)
+        self.assertIn("highest value allowed (2)", ceiling_clause, ceiling_clause)
+        self.assertNotIn("ceiling", ceiling, "a ceiling is a developer word for a wall a user can see")
+        self.assertNotIn("clamp", ceiling.lower(), ceiling)
         floor, floor_clause = bound_mark("tone.contrast", spec, spec.minimum)
-        self.assertIn("floor", floor)
-        self.assertIn("only move up", floor_clause)
+        self.assertIn("lowest value allowed", floor, floor)
+        self.assertIn("can only go up", floor, floor)
+        self.assertIn("lowest value allowed", floor_clause, floor_clause)
         self.assertEqual(("", ""), bound_mark("tone.contrast", spec, 1.0))
+        # the two ends are the same sentence mirrored, so neither can drift from the other
+        self.assertEqual(len(ceiling), len("Already at the highest value allowed (2), so it can"
+                                          " only go down"))
+        for text in (ceiling, floor, ceiling_clause, floor_clause):
+            self.assertLess(len(text), QUIET_REASON_LIMIT, text)
+            self.assertTrue(text.isascii(), text)
+            self.assertNotIn("\n", text, text)
         mode = params.spec("shadow.mode")
         self.assertEqual(3, len(mode.choices))
         for token in mode.choices:
@@ -1381,9 +1488,11 @@ class TestQuietLaneClaimsMatchTheirSources(unittest.TestCase):
             maximum = 4096.0
 
         sentence, clause = bound_mark("shadow.resolution", _One(), 512)
-        self.assertIn("declares 512 as this row's only value", sentence, sentence)
-        self.assertIn("no frame can differ", sentence, sentence)
-        self.assertIn("declares one value (512)", clause, clause)
+        self.assertIn("only value this row can hold is 512", sentence, sentence)
+        self.assertIn("holds the one value 512", clause, clause)
+        self.assertNotIn("uniform", sentence.lower(), sentence)
+        self.assertNotIn("frame", sentence.lower(),
+                         "the row's travel is the fact: " + sentence)
         self.assertEqual(("", ""), bound_mark("shadow.resolution",
                                               params.spec("shadow.resolution"), 512),
                          "four tokens is travel; one token is a readout wearing a control's shape")
@@ -1410,36 +1519,129 @@ class TestQuietLaneClaimsMatchTheirSources(unittest.TestCase):
         self.assertEqual(NO_LANE_CLAUSE, on_bound[1])
         self.assertEqual("", on_bound[2])
 
-    def test_the_summary_names_four_rows_counts_the_rest_and_holds_both_halves(self):
-        floats = [name for name in params.names() if params.spec(name).kind == params.FLOAT]
-        keys = floats[:QUIET_KEYS + 2]
-        clauses = [(name, "is not seen in this state.") for name in keys]
-        dark = dict(params.defaults())
-        text = quiet_summary(clauses, dark)
-        self.assertTrue(text.startswith(QUIET_SUMMARY_TITLE), text)
-        self.assertIn("+2 more.", text, text)
-        for name in keys[:QUIET_KEYS]:
-            self.assertIn(name, text, name)
-        self.assertNotIn(keys[QUIET_KEYS], text, "the tail is counted, not spelt")
-        self.assertLess(len(text), QUIET_NOTE_LIMIT, text)
-        self.assertEqual("", quiet_summary([], dark), "master down: no row, no accumulation")
-        live = params.normalize({"enable": True})
-        self.assertEqual(settling_note(live), quiet_summary([], live))
-        both = quiet_summary(clauses, live)
-        self.assertLess(both.index(QUIET_SUMMARY_TITLE), both.index(SETTLING_SUMMARY_TITLE), both)
+# ---------------------------------------------------------------------------
+# two e: no prose machine, one left edge, one sentence per row
+# ---------------------------------------------------------------------------
 
-    def test_the_accumulation_line_needs_the_master_and_the_resolve_together(self):
-        self.assertEqual("", settling_note(dict(params.defaults())))
-        jitter_only = params.normalize({"enable": True, ACCUMULATION_KEY: False})
-        self.assertEqual("", settling_note(jitter_only))
-        both = params.normalize({"enable": True, ACCUMULATION_KEY: True})
-        text = settling_note(both)
-        self.assertTrue(text.startswith(SETTLING_SUMMARY_TITLE), text)
-        self.assertIn("(" + ACCUMULATION_KEY + ")", text)
-        self.assertEqual(text, _single_line(text, QUIET_REASON_LIMIT))
-        if advanced_render._pump_frames():
-            self.assertIn(str(advanced_render._pump_frames()), text)
 
+class TestThePanelWritesNoProseAndOneEdge(_PanelCase):
+    """Defects 2, 3 and 4bis as the panel's own guards: short, aligned, and no paragraph.
+
+    The three bottom prose paragraphs were the only visibly cut text on the left of this panel,
+    and the only alignment the rows had was the margin a layout happened to give them.  These
+    cases read the built panel: what is in the layout, where its left edge is, and how tall its
+    bands are.  They do not quote a screenshot -- ``tools/arp_ui_shot.py`` is what a person
+    looks at -- but they fail the day a paragraph or a second edge comes back.
+    """
+
+    def test_the_panel_keeps_no_summary_machine_at_all(self):
+        """The deleted lane is deleted, not silenced: no builder, no limit, no title constant.
+
+        A ``quiet_note`` returning ``""`` from a live summary function would be a half change -- the
+        strings would still be built every refresh and could reappear with one call site.  So the
+        guard is against the machinery, read off the module, and against the numbers that existed only
+        to bound a paragraph.
+        """
+        for gone in ("gate_summary", "quiet_summary", "settling_note", "_pump_frames",
+                     "INERT_NOTES", "MASTER_OFF_NOTE", "INERT_SUMMARY_TITLE", "SUMMARY_KEYS",
+                     "GATE_NOTE_LIMIT", "QUIET_SUMMARY_TITLE", "SETTLING_SUMMARY_TITLE",
+                     "QUIET_NOTE_LIMIT", "QUIET_KEYS", "ACCUMULATION_KEY"):
+            self.assertFalse(hasattr(advanced_render, gone), gone + " is back")
+            self.assertNotIn(gone, vars(advanced_render), gone + " is back")
+        self.assertLessEqual(QUIET_REASON_LIMIT, 80,
+                             "a per-row reason has to fit the ceiling a tooltip has")
+        with open(os.path.join(_PKG_ROOT, "atreeviewer", "ui", "advanced_render.py"),
+                  "r", encoding="utf-8") as handle:
+            source = handle.read()
+        self.assertNotIn("_note_labels", source)
+        self.assertNotIn("setWordWrap(", source,
+                         "a wrapping label is how a paragraph gets into a layout")
+
+    def test_every_row_says_one_plain_sentence_and_not_its_documentation(self):
+        """Defect 2 pinned at its source: the row's line is ``params.hint``, never the prose field.
+
+        Forty seven of the fifty shipped ``description`` strings are longer than 80 characters and the
+        longest runs past 2800 -- that is the text the panel used to fold to 200 and cut mid-word, and
+        it is model documentation quoted by the ``arp`` verb and the README, so it stays in the model.
+        A row's sentence has to survive the panel's own ceiling whole.
+        """
+        for name in params.names():
+            line = row_sentence(name)
+            self.assertTrue(line, name)
+            self.assertNotIn("\n", line, name)
+            self.assertTrue(line.isascii(), name)
+            self.assertLessEqual(len(line), 80, "{0}: {1}".format(name, line))
+            self.assertEqual(_single_line(params.hint(name)) or _single_line(params.label(name)),
+                             line, name)
+        prose = [n for n in params.names() if len(_single_line(params.description(n))) > 80]
+        self.assertTrue(prose, "this guard has nothing to keep out on a table with no prose")
+        for name in prose:
+            self.assertNotIn(_single_line(params.description(name)), row_sentence(name), name)
+
+    def test_an_unknown_row_falls_back_to_its_label_rather_than_to_nothing(self):
+        """A row printed beside a blank column is worse than a row printed beside its own name."""
+        class _Spec(object):
+            def __init__(self, hint, label):
+                self.name = "ground.size"
+                self.hint = hint
+                self.label = label
+
+        self.assertEqual("Folds the plane's own shadow into its albedo",
+                         row_sentence("ground.size", _Spec(
+                             "Folds the plane's own shadow into its albedo", "Ground shadow")))
+        self.assertEqual("Ground shadow", row_sentence("ground.size", _Spec("", "Ground shadow")))
+        self.assertEqual("odd.key", row_sentence("odd.key", _Spec("", "")))
+        self.assertEqual("ground.size", row_sentence("ground.size", _Spec("\n  \n", "")),
+                         "a folded-away hint still lands on the row's key, never on a blank")
+
+    # ---------------------------------------------------------------- alignment
+    def test_every_description_starts_at_the_same_left_edge(self):
+        """Defect 3: one left edge, and it is declared rather than a coincidence of margins.
+
+        The panel sits in a scroll area whose horizontal scrollbar is off, so an edge that drifts by a
+        pixel per section is a column that visibly does not line up.  :data:`LEFT_EDGE` is the single
+        number the rows write their leading margin from, and this reads the answer back in the host's
+        coordinates for all fifty rows and every heading, which is the only form a person sees.
+        """
+        tab = self.open_panel_on(enable=True)
+        edges = set()
+        for name in params.names():
+            label = self._row_text(tab, name)
+            self.assertEqual(LEFT_EDGE, label.parent().layout().contentsMargins().left(), name)
+            self.assertEqual(ROW_H, label.height(), name)
+            edges.add(label.mapTo(tab.host, QPoint(0, 0)).x())
+        self.assertEqual(1, len(edges),
+                         "description columns do not share a left edge: {0}".format(sorted(edges)))
+        self.assertQuietQt()
+
+    def test_every_description_is_left_aligned_on_one_baseline_band(self):
+        """One alignment, one row height: the rhythm is a property of the rows, not of the text.
+
+        A label that centres its text, or a row that grows to fit a two line description, moves the
+        next row's words by a few pixels and the column reads as ragged even with a shared edge.
+        Every name column is pinned ``Qt.AlignLeft | Qt.AlignVCenter`` inside a band exactly
+        :data:`ROW_H` tall, so fifty rows stack with one vertical stride.
+        """
+        tab = self.open_panel_on(enable=True)
+        for name in params.names():
+            label = self._row_text(tab, name)
+            self.assertEqual(Qt.AlignLeft | Qt.AlignVCenter, int(label.alignment()), name)
+            self.assertEqual(ROW_H, label.height(), name)
+            self.assertLessEqual(label.sizeHint().height(), ROW_H, name)
+        rises = set()
+        heights = set()
+        for name in params.names():
+            label = self._row_text(tab, name)
+            row = tab.row_widget(name)
+            rises.add(label.mapTo(row, QPoint(0, 0)).y())
+            heights.add(row.height())
+        self.assertEqual(1, len(rises),
+                         "the name column sits at different heights in its row: {0}".format(
+                             sorted(rises)))
+        self.assertEqual(1, len(heights),
+                         "rows are not one band tall, so the next row's baseline moves: {0}".format(
+                             sorted(heights)))
+        self.assertQuietQt()
 
 # ---------------------------------------------------------------------------
 # three: display, read back, roll back
