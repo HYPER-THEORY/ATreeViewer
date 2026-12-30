@@ -9227,8 +9227,8 @@ preferred_features=...)`；`_record_preferred_grant` 把结果读回设备对象
 - `shadow.mode` 那一行的下拉显示 `pcf` / `pcss` / `vsm`（同一块面板上读到的 itemText），
   而它头顶 AO 组的标题走 `params.GROUP_TITLES`，打印的是 `GTAO` / `DFAO` / `TAA`。一块面板
   对同一类缩写给两种大小写，且小写那一侧正是 CLI 语法与 ABI 编码本身。
-- 面板尾部堆着三段散文加两条算出来的汇总行：`INERT_NOTES` 两条（`advanced_render.py:210`，
-  实测 137 与 120 字符），`MASTER_OFF_NOTE`（`:273`，246 字符、两句），再叠
+- 面板尾部堆着三段散文加两条算出来的汇总行：`INERT_NOTES` 两条（实测 137 与 120 字符），
+  `MASTER_OFF_NOTE`（246 字符、两句），再叠
   `gate_summary` 与 `quiet_summary` 两条各自被 `GATE_NOTE_LIMIT`/`QUIET_NOTE_LIMIT` 放行到
   1000 字符的汇总行。建好的面板上 `_note_labels` 实测长度 4，装的就是这些。
 
@@ -9296,7 +9296,7 @@ corners anywhere"。一条没人喂的规则不是证据（10.23），所以本�
 （`params.py:1469`），`tests/test_advrender_panel.py:1495` 断言下拉选回来的值必须等于表里的
 token——两者都只在 `format_value` 继续回答小写时成立，而本节的清扫会同时检查这两件事没被
 "顺手修好"。**显示文本永远不许变成值**：`arp_strings.DISPLAY_TOKENS` 只做 token → 文本的单向
-映射。今天那一行是 `advanced_render.py:892` 的 `combo.addItem(str(choice), str(choice))`——第
+映射。今天那一行是 `advanced_render.py` 的 `combo.addItem(arp_strings.display_token(str(choice)), str(choice))`——第
 一个参数是显示文本，第二个是 `itemData`，本律只许第一个动，第二个必须继续是原 token。映射表不认识的一律原样返回，这是本律的另一半——一张会
 重命名它不认识的东西的表，会让将来新加的滤波器在被写进表之前先被显示层吃掉；计数行传来的
 `int` 也原样穿过，把 512 渲染成文本是调用方的决定而不是这里的。附带钉一条本节新发现的性质，

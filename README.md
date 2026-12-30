@@ -991,11 +991,11 @@ start at half the march distance` 会出现在 notes 里，而 0.01 与 0.07 保
 `test_the_contact_tap_itself_is_worth_different_at_different_resolutions` 按小数钉住这三档（上一组
 `0.483231 / 0.639394 / 0.785331` 是体积还跟着 range 胀缩时的读数，只能当历史值引用）。干净前导上重测：tier D
 三个档位差 4.6719% 的纹素（`tests/test_advrender_panel.py:1011`、`:1319`），所以这行是活的，面板的
-`SWALLOWED_ROWS` 因此空着（`advanced_render.py:488`）；另一组读法（tier D、560x560、每臂十六帧的时间均值）是
+`SWALLOWED_ROWS` 因此空着（`advanced_render.py`）；另一组读法（tier D、560x560、每臂十六帧的时间均值）是
 出货栈里 res 64 对 res 32 动 16,349 个纹素、关掉 GTAO 动 16,748 个，res 128 分别动 16,862 与 17,351 个。旧正文
 那组 32/64/128 的像素差是在累积帧上读的，不能当现值引用。它买到的一直是重建的开销，但现在这份开销买得到画面。
 `ground.size` 同理有个随相机走的天花板：`arp_ground.wgsl` 先丢掉超出 `depth_range.y` 的命中再做落影测试，拟合视角下 16→24 与
-24→40 都动不了一个纹素。<!-- TODO(arp-ui): 面板重排已把上文的 `SWALLOWED_ROWS` 行号引用校正到 `advanced_render.py:488`，再重排还会挪位；本段同时假定"每行的活/静"这一层随重排保留、只是不再写成行下方的整板汇总，若 arp-ui-rules 整个撤掉静默车道则这半句要跟着改 -->
+24→40 都动不了一个纹素。<!-- TODO(arp-ui): 上文的 `SWALLOWED_ROWS` 引用已去行号，重排不再挪位；本段同时假定"每行的活/静"这一层随重排保留、只是不再写成行下方的整板汇总，若 arp-ui-rules 整个撤掉静默车道则这半句要跟着改 -->
 
 盒表里的一个框说的是几何住在哪，不是说框里的空间是实的。`sources._hull_fill` 量一个 draw 的三角形铺开
 的面积（体素行量的是格子的外露面）占它自己 AABB 外壳的多少，DFAO 按这个比例给命中加权，于是 `arp_ao.wgsl` 里一次触碰的答案是
