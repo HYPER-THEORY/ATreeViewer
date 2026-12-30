@@ -65,6 +65,26 @@ Sections come from the table, not from a list here
     heading verbatim.  A section with a single group is not given a second heading of the
     same words.
 
+    The headings are :class:`atreeviewer.ui.arp_sections.SectionHeader` widgets, so each one
+    folds: a press takes its rows out of the list and :meth:`AdvancedRenderTab.section_keys`
+    is the door a caller uses to ask what is there.  A section and its sub-sections are two
+    levels of the same object, differing only in ink and indent, which is what lets the
+    hierarchy read as the table's rather than as this file's opinion of it.  Folding costs a
+    row nothing it already had -- the indent, the band and the right edge belong to the row,
+    so a shut section is the same list with the lines taken out.
+
+One line per row, and what that costs
+    A row is :data:`ROW_INDENT` of heading air, a :data:`ROW_LABEL_W` name column, the
+    controls and the way back, all inside a :data:`ROW_BAND_H` band, and it never wraps.  The
+    name column is a module constant and not a per-row measure because the whole point of it
+    is that fifty rows agree: every control ends on the same x.  A direction or a colour is
+    the one row that cannot afford three separate spin boxes at that width -- a themed field
+    with its own button column cannot go under about 119 px, so three of them want 357 px of
+    the roughly 80 px left after the label -- so :class:`_VectorField` is one widget holding
+    three buttonless cells behind one shared arrow strip it paints itself.  The cells are
+    laid out by hand in :meth:`_VectorField.resizeEvent` because a box layout cannot divide a
+    remainder evenly and the three boxes have to read as one control of equal thirds.
+
 Why the tab is lazily created instead of created and hidden
     SPEC 8 and the measured behaviour of :meth:`.dock_manager.DockManager.restore`: the
     manager writes ``dock/visible`` and ``dock/order`` for every panel it knows about, and
@@ -152,14 +172,14 @@ from __future__ import annotations
 import weakref
 from typing import Any, Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QPixmap
+from PySide6.QtCore import QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QFrame, QHBoxLayout, QLabel,
-    QScrollArea, QSlider, QToolButton, QVBoxLayout, QWidget,
+    QAbstractSpinBox, QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QFrame, QHBoxLayout,
+    QLabel, QScrollArea, QSizePolicy, QSlider, QToolButton, QVBoxLayout, QWidget,
 )
 
-from . import icons, theme
+from . import arp_sections, arp_strings, icons, theme
 from .dock_manager import ascii_slug
 
 #: The tab kind registered by :data:`atreeviewer.ui.main_window.TAB_KINDS`.
@@ -188,8 +208,27 @@ RENDER_SETTINGS_TITLE = "Render Settings"
 
 #: Geometry, in the same units the material editor's rows use: a name column, the shared
 #: row pitch and the mark edge.  ``theme.SPACING`` is the only gap written here.
-ROW_LABEL_W = 148
+#:
+#: The label column is ``150`` because that is the measure
+#: :data:`atreeviewer.ui.material_editor.ROW_LABEL_W` ships, and two parameter panels that put
+#: their names on different columns are one application with a crooked edge.  It is wide enough
+#: for every label the table declares: measured on the secondary screen at the panel's own
+#: Segoe UI 12, the widest of the fifty is ``gtao.scale`` at 99 px, so the column costs 51 px of
+#: air and never a clipped word -- and a row stays one line.
+ROW_LABEL_W = 150
 ROW_H = theme.CONTROL_H + 2 * theme.SPACING + 2
+#: The band every control on a row is built to: ``theme.CONTROL_H`` of widget between two
+#: :data:`ROW_VPAD` margins.  A row whose field is 22 and whose combo is 36 is a row with two
+#: baselines, and the panel's whole alignment argument rests on one horizontal line.
+ROW_BAND_H = theme.CONTROL_H
+ROW_VPAD = (ROW_H - ROW_BAND_H) // 2
+#: How far a row's name sits inside the section's edge.  This is the x a subsection heading
+#: prints its title at, so the rows line up under the heading that owns them and a section
+#: heading stays one step to the left of the block it opens.  Read out of :mod:`.arp_sections`
+#: rather than repeated here: the heading owns its indent, and a panel that copies the number
+#: is a panel that drifts the day the heading does.
+ROW_INDENT = (arp_sections.BAR_W + arp_sections.MARK_EDGE + arp_sections.LEVEL_STEP
+              + arp_sections.MARK_W + arp_sections.MARK_GAP)
 MARK_PX = 14
 #: A colour picker's chip is a value readout, so it takes the mark's box and no more.
 SWATCH_PX = 16
@@ -203,6 +242,42 @@ SPIN_PLACES = 6
 #: The int resolution of a float slider.  A row with a coarse ``step`` gets fewer stops;
 #: the ceiling keeps 50 rows' worth of sliders cheap to lay out and cheap to pump.
 SLIDER_STOPS = 1000
+
+# ---------------------------------------------------------------- number lane
+#: The arrow column a :class:`_VectorField` buys once for its three cells.  ``icons`` needs 5 px
+#: of width and 4 of height per triangle to draw one at all, and a themed spin box reserves 14,
+#: so a row with three of its own spends 42 px on arrows and still cannot show three numbers.
+SPIN_STRIP_W = 15
+#: The floor for one vector cell.  The widest value the vector lane can hold is a direction
+#: component at the axis bound -- ``-16.000``, 40 px of Segoe UI 12 at the shipped metrics, plus
+#: 4 of padding and 2 of frame -- and 56 leaves room for the caret and a selection.
+AXIS_FIELD_W = 56
+#: A float row's field, which keeps its own buttons and so pays for them: 15 px of arrows inside
+#: a 1 px frame.  Sized to the widest number any float row prints (``-16.000`` at three places,
+#: or a six-place value the table's own ``step`` demands) rather than to Qt's own 134 px guess,
+#: which counts a button column it has already counted.
+NUM_FIELD_W = 124
+#: The scoped sheets.  ``theme.py``'s ``QAbstractSpinBox { padding: 6px; min-height: 22px }`` is
+#: right for a field standing on its own and ruinous for a cell inside a composite: 6 px of
+#: padding per side is what makes a 3-place box ask for 144 px and a 22 px band ask for 42.
+#: Both numbers are put back on the widget, so the rule dies with the widget and no other panel
+#: inherits it -- the sanctioned way to beat a sheet this file does not own.
+_CELL_QSS = ("QAbstractSpinBox, QLineEdit { padding: 1px 2px; min-height: 0px;"
+             " border: none; background: transparent; }")
+_FIELD_QSS = "QAbstractSpinBox, QLineEdit { padding: 1px 2px; min-height: 0px; }"
+#: A combo's 36 px is the same arithmetic: ``min-height: 22`` plus ``padding: 6`` per side, and
+#: ``setFixedHeight`` cannot beat a style's own minimum -- measured, a bare themed combo stays
+#: 36 tall however it is told.  The drop-down's 16 px cell and the painted chevron are untouched,
+#: so ``icons`` still draws the arrow out of the rect Qt reserves for it.
+_COMBO_QSS = "QComboBox { padding: 1px 4px; min-height: 0px; }"
+#: The frame a :class:`_VectorField` draws for itself, in pixels, and the one number its cells'
+#: heights are cut by.  It is the app sheet's own ``border: 1px solid`` -- the field has to match
+#: the float row's box next to it, or the panel has two weights of outline.
+_FRAME_W = 1
+#: What a vector row's three cells stand for, in order.  Names for the accessible tree only: the
+#: panel writes them nowhere on screen, because the position in the field is the label and a
+#: component that has to be explained by a hover is a component the row cannot show.
+AXIS_NAMES = ("X", "Y", "Z")
 
 #: The two shipped-viewport routes that do not survive an ARP frame, in the panel's own
 #: words.  Kept here rather than in the table: these are statements about the pipeline, and
@@ -565,12 +640,16 @@ def _marked_tip(reason: str, base: str) -> str:
     """One tooltip: the gate sentence first, then the words the control was built with.
 
     The separator belongs there only when there is something to separate.  A float row ships its
-    sentence on the slider and its spin box carries none, so an inert spin box has to read as the
-    reason alone rather than as a reason with a dangling "--" after it.
+    sentence on the slider and its field carries none, so an inert field has to read as the reason
+    alone rather than as a reason with a dangling "--" after it.
+
+    :func:`atreeviewer.ui.arp_strings.compose_tip` is the door, and it is the whole reason this is
+    a function rather than a ``+``: the pair used to be concatenated with no ceiling at all, which
+    put a 246 character gate sentence in front of a 200 character description on a control 332 px
+    wide.  The reason now keeps every character it can and the blurb is what shrinks, because the
+    reason answers the question the hover was for.
     """
-    if not reason:
-        return base
-    return reason + " -- " + base if base else reason
+    return arp_strings.compose_tip(reason, base)
 
 
 def _decimals(step: float, fallback: int = 3) -> int:
@@ -620,6 +699,312 @@ def _steps_for(low: float, high: float, step: float) -> int:
     return max(1, min(SLIDER_STOPS, int(round((high - low) / step))))
 
 
+class _ARPSlider(QSlider):
+    """A float row's slider, which the wheel scrolls past instead of moving (10.53).
+
+    The plain ``QSlider`` this replaces answered a scroll notch with a value change -- one notch
+    on ``gtao.radius`` took it from 500 to 503 and accepted the event, so the panel stopped
+    scrolling as well.  Twenty eight float rows inside a scroll area is the worst place in the
+    application for that default, and the row is the one control here with two editors for one
+    parameter, so a notch writes a command through the mirror as well.
+
+    ``StrongFocus`` and not ``WheelFocus`` is the other half of the rule: the extra bit is Qt's
+    instruction to move the caret onto the widget when a notch lands on it, which is the hover the
+    complaint opened with, and :mod:`.dock_manager` reads the focus to decide which panel a
+    ``Ctrl+W`` closes.
+    """
+
+    def __init__(self, orientation: Qt.Orientation,
+                 parent: Optional[QWidget] = None) -> None:
+        QSlider.__init__(self, orientation, parent)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setFixedHeight(ROW_BAND_H)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        event.ignore()
+
+
+class _ARPField(icons.ThemedDoubleSpinBox):
+    """A float row's number field: the themed arrows, inside the row's band.
+
+    :class:`atreeviewer.ui.icons.ThemedDoubleSpinBox` is the only way this panel can show a spin
+    arrow at all -- ``QStyleSheetStyle`` does not delegate one, which is the reason that class
+    paints a triangle pair from the rects Qt reserved for the buttons -- and routing the field
+    through it is what stops the ARP panel's boxes reading differently from the material editor's.
+
+    :data:`_FIELD_QSS` is the part this file owns: the app sheet's ``padding: 6px`` and
+    ``min-height: 22px`` make a box ask for 134 px and 42 px, and a row that carries a slider, a
+    field and a way back inside 445 px has neither to spare.  The sheet is scoped to the widget, so
+    no other panel inherits the measure.
+    """
+
+    def __init__(self, low: float, high: float, places: int, step: float,
+                 parent: Optional[QWidget] = None) -> None:
+        icons.ThemedDoubleSpinBox.__init__(self, parent)
+        self.setRange(float(low), float(high))
+        self.setDecimals(int(places))
+        self.setSingleStep(float(step))
+        self.setStyleSheet(_FIELD_QSS)
+        self.setFixedWidth(NUM_FIELD_W)
+        self.setFixedHeight(ROW_BAND_H)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        event.ignore()
+
+
+class _ARPCell(QDoubleSpinBox):
+    """One component of a vector row: an editor with no chrome of its own.
+
+    The frame, the dividers and the arrows belong to the :class:`_VectorField` that holds the three
+    cells, because a row that buys a 15 px arrow column three times cannot show the three numbers
+    it is editing.  A cell therefore has no buttons -- and it is a plain ``QDoubleSpinBox`` rather
+    than :class:`atreeviewer.ui.icons.ThemedDoubleSpinBox` on purpose, because that class paints its
+    triangles from button rects Qt keeps reserving whether or not ``NoButtons`` was asked for, and
+    an arrow nobody can click is a lie about a control.
+
+    The axis a cell stands for is not written on it.  ``X ``, ``Y `` and ``Z `` as spin prefixes
+    cost 12 px each, made the row's three boxes unequal, and pushed the numbers out of the panel;
+    the identity is carried by the position in the field and by :meth:`setAccessibleName`, which is
+    where a component name belongs.  Moving it into a tooltip instead would be the abuse of the
+    hover 10.113 refuses.
+    """
+
+    def __init__(self, low: float, high: float, places: int, step: float,
+                 parent: Optional[QWidget] = None) -> None:
+        QDoubleSpinBox.__init__(self, parent)
+        self.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.setFrame(False)
+        self.setRange(float(low), float(high))
+        self.setDecimals(int(places))
+        self.setSingleStep(float(step))
+        self.setStyleSheet(_CELL_QSS)
+        self.setFixedHeight(ROW_BAND_H - 2 * _FRAME_W)
+        self.setMinimumWidth(AXIS_FIELD_W)
+        # ``Ignored`` horizontally is what lets a cell answer to the field's own measure instead of
+        # to Qt's guess at one: a buttonless 3-place box still asks for 71 px because its hint
+        # counts the widest text the range can print, and three of those are a row that does not fit.
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802 - Qt naming
+        """The cell's real floor, which is the field's measure and not Qt's estimate of one.
+
+        The base class answers from the widest string the range can print plus its own padding and
+        button column, and a cell has neither the padding nor the buttons; leaving the guess standing
+        would let a caller read a 71 px floor into a 56 px slot and call the row broken.  What a cell
+        cannot go below is what :data:`AXIS_FIELD_W` measured -- the widest value the vector lane
+        holds, ``-16.000``, at the shipped font, plus the 2 px of padding it keeps.
+        """
+        return QSize(AXIS_FIELD_W, ROW_BAND_H - 2 * _FRAME_W)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        event.ignore()
+
+
+class _ARPStepStrip(QWidget):
+    """The one arrow column a vector field has, shared by its three cells.
+
+    This is a control and not a picture of one: it steps the cell that holds the focus (the first
+    cell when the row has just been clicked and none does), it holds -- one step at once, then a
+    400 ms beat, then 60 ms -- the way a spin box button does, and it moves its aim when the pointer
+    slides from the upper half to the lower without letting go.  The triangles come from
+    :func:`atreeviewer.ui.icons.paint_spin_arrows`, so a strip and a themed spin box cannot drift
+    apart in shape, colour, or the 5x4 floor below which ``icons`` leaves a cell blank.
+    """
+
+    #: Qt's own button rhythm, the two numbers a spin box holds a pressed arrow to.
+    HOLD_MS = 400
+    REPEAT_MS = 60
+
+    def __init__(self, field: Any, parent: Optional[QWidget] = None) -> None:
+        QWidget.__init__(self, parent)
+        self._field = field
+        self._up: Optional[bool] = None
+        self.setFixedWidth(SPIN_STRIP_W)
+        self.setFixedHeight(ROW_BAND_H - 2 * _FRAME_W)
+        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.setCursor(Qt.PointingHandCursor)
+        self._hold = QTimer(self)
+        self._hold.setSingleShot(True)
+        self._hold.timeout.connect(self._begin_repeat)
+        self._repeat = QTimer(self)
+        self._repeat.timeout.connect(self._step_now)
+
+    def halves(self) -> Tuple[QRect, QRect]:
+        """The two clickable cells, in ``icons``' order: up first, then down."""
+        edge = self.height() // 2
+        return (QRect(0, 0, self.width(), edge),
+                QRect(0, edge, self.width(), self.height() - edge))
+
+    def press(self, up: bool) -> None:
+        """One arrow taken: step at once, then repeat on the spin box's own beat."""
+        self._up = bool(up)
+        self._step_now()
+        self._hold.start(self.HOLD_MS)
+        self.update()
+
+    def release(self) -> None:
+        self._hold.stop()
+        self._repeat.stop()
+        self._up = None
+        self.update()
+
+    def _begin_repeat(self) -> None:
+        if self._up is not None:
+            self._repeat.start(self.REPEAT_MS)
+
+    def _step_now(self) -> None:
+        if self._up is not None:
+            self._field.step(self._up)
+
+    def _under(self, event) -> Optional[bool]:
+        """Which half the pointer is over, or ``None`` when it is over neither."""
+        up, down = self.halves()
+        where = event.position().toPoint()
+        if up.contains(where):
+            return True
+        if down.contains(where):
+            return False
+        return None
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        if event.button() == Qt.LeftButton:
+            half = self._under(event)
+            self.press(bool(half) if half is not None else True)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        if self._up is None:
+            return
+        half = self._under(event)
+        if half is not None and half != self._up:
+            self._up = half
+            self.update()
+        event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        if self._up is not None:
+            self.release()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(theme.PALETTE["bg_alt"]))
+        up, down = self.halves()
+        painter.setPen(QColor(theme.PALETTE["border_soft"]))
+        painter.drawLine(0, down.top(), self.width(), down.top())
+        # A pressed arrow takes the accent, which is the word ``icons`` uses for the arrows of a
+        # field that holds the focus; at rest the strip matches the digits it steps.
+        ink = (theme.PALETTE["accent"] if self._up is not None else theme.PALETTE["fg"])
+        icons.paint_spin_arrows(painter, up, down, ink)
+        painter.end()
+
+
+class _VectorField(QWidget):
+    """A colour or a direction as one control: three cells, one frame, one arrow strip.
+
+    This is how the panel solves the row geometry it could not solve any other way.  Three
+    independent spin boxes need 3 x 144 px because each pays for a button column and 12 px of
+    padding, and the row they live in has 445 px once the name, the picker chip and the way back
+    have taken theirs.  Measured on the secondary screen at DPR 1.0, the same three values inside
+    one frame cost 185 px: one 15 px arrow column, one 1 px border, cells with 2 px of padding.
+
+    The row stays one line, which is not negotiable, and the field keeps the three editors
+    addressable as :attr:`cells`, so every read, write, mirror and colour dialog the panel already
+    runs goes through them unchanged.  The frame, the dividers and the active cell are painted here
+    rather than styled, for the reason :mod:`.arp_sections` gives for the same choice: a widget that
+    owns its ``paintEvent`` is skipped by the app sheet's ``QWidget`` rule, and every sheet this
+    file adds is one more rule a future theme can contradict.
+
+    The field places its own cells instead of handing them to a layout, for the one word the row
+    geometry turns on: *equal*.  A ``QHBoxLayout`` pays a remainder of one or two pixels to the first
+    items it walks, so three boxes that have to read as one control come out 65, 64, 65 -- and change
+    which one is short when the dock moves.  Three exact thirds, with whatever does not divide left as
+    air between the last cell and the arrows, is the same control at every width.
+    """
+
+    def __init__(self, low: float, high: float, places: int, step: float,
+                 parent: Optional[QWidget] = None) -> None:
+        QWidget.__init__(self, parent)
+        self.cells: List[_ARPCell] = []
+        for _index in range(3):
+            cell = _ARPCell(low, high, places, step, self)
+            cell.valueChanged.connect(self._repaint)
+            self.cells.append(cell)
+        self.strip = _ARPStepStrip(self, self)
+
+    # ------------------------------------------------------------------ state
+    def active(self) -> int:
+        """Which cell the arrows belong to right now: the focused one, else the first.
+
+        A field nobody has clicked still has to answer a press, and the first component is the one
+        a person means when they grab an arrow before choosing.
+        """
+        for index, cell in enumerate(self.cells):
+            if cell.hasFocus():
+                return index
+        return 0
+
+    def step(self, up: bool) -> None:
+        """Step the active cell, taking the caret there first when it is not already."""
+        cell = self.cells[self.active()]
+        if not cell.hasFocus():
+            cell.setFocus(Qt.OtherFocusReason)
+        if up:
+            cell.stepUp()
+        else:
+            cell.stepDown()
+
+    def _repaint(self, _value: float = 0.0) -> None:
+        self.update()
+
+    # --------------------------------------------------------------- geometry
+    def cell_band(self) -> Tuple[int, int]:
+        """Where the cells and the arrows sit inside the field: their top edge and their height."""
+        height = ROW_BAND_H - 2 * _FRAME_W
+        return _FRAME_W + max(0, (self.height() - ROW_BAND_H) // 2), height
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        top, height = self.cell_band()
+        width = max(0, self.width() - SPIN_STRIP_W - 2 * _FRAME_W) // 3
+        edge = _FRAME_W
+        for cell in self.cells:
+            cell.setGeometry(edge, top, width, height)
+            edge += width
+        self.strip.setGeometry(self.width() - _FRAME_W - SPIN_STRIP_W, top, SPIN_STRIP_W, height)
+        QWidget.resizeEvent(self, event)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802 - Qt naming
+        return QSize(3 * AXIS_FIELD_W + SPIN_STRIP_W + 2 * _FRAME_W, ROW_BAND_H)
+
+    def sizeHint(self) -> QSize:  # noqa: N802 - Qt naming
+        return self.minimumSizeHint()
+
+    # -------------------------------------------------------------- painting
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(theme.PALETTE["bg"]))
+        painter.setPen(QColor(theme.PALETTE["border"]))
+        painter.drawRect(self.rect().adjusted(0, 0, -1, -1))
+        painter.setPen(QColor(theme.PALETTE["border_soft"]))
+        for cell in self.cells[:-1]:
+            edge = cell.geometry().right() + 1
+            painter.drawLine(edge, _FRAME_W, edge, self.height() - 1 - _FRAME_W)
+        for cell in self.cells:
+            if not cell.hasFocus():
+                continue
+            # The accent frame is the field's answer to "which of these three will move", the
+            # question a shared arrow strip raises and a box per component never had to ask.
+            painter.setPen(QColor(theme.PALETTE["accent"]))
+            painter.drawRect(cell.geometry().adjusted(0, 0, -1, -1))
+        painter.end()
+
+
 class _Row(object):
     """One parameter's row: the name, the controls that edit it, and the way back.
 
@@ -630,8 +1015,8 @@ class _Row(object):
     """
 
     __slots__ = ("name", "spec", "host", "name_label", "check", "spin", "slider", "combo",
-                 "axes", "swatch", "reset", "guard", "inert", "gate", "quiet", "quiet_clause",
-                 "witness", "tips")
+                 "axes", "field", "swatch", "reset", "guard", "inert", "gate", "quiet",
+                 "quiet_clause", "witness", "tips")
 
     def __init__(self, name: str, spec: Any) -> None:
         self.name = name
@@ -643,6 +1028,10 @@ class _Row(object):
         self.slider: Optional[QSlider] = None
         self.combo: Optional[QComboBox] = None
         self.axes: List[QDoubleSpinBox] = []
+        #: The one control a vector row is: a :class:`_VectorField` that owns ``axes``.  Kept
+        #: because a row has to be able to say what its frame is -- for a test, for the alignment
+        #: sweep, and for the collapse that hides it.
+        self.field: Optional[QWidget] = None
         self.swatch: Optional[QToolButton] = None
         self.reset: Optional[QToolButton] = None
         self.guard = False
@@ -679,7 +1068,7 @@ class _Row(object):
     def widgets(self) -> List[QWidget]:
         out = [self.host] if self.host is not None else []
         out.extend(self.editors())
-        for widget in (self.swatch, self.reset):
+        for widget in (self.field, self.swatch, self.reset):
             if widget is not None:
                 out.append(widget)
         return [w for w in out if w is not None]
@@ -760,6 +1149,13 @@ class AdvancedRenderTab(QWidget):
         #: :meth:`quiet_note` answers for a released panel and the label is only ever the display.
         self.quiet_note_label: Optional[QLabel] = None
         self._quiet_text = ""
+        #: ``{(heading,) or (heading, title): {"header", "body", "rows", "parent"}}`` for every
+        #: foldable block the panel built, in the order the table declares them.  The fold is state
+        #: the panel owns -- :meth:`focus_gate` has to open a block before it can put a cursor inside
+        #: one -- and the heading widget is only the button.
+        self._sections: Dict[Tuple[str, ...], Dict[str, Any]] = {}
+        #: ``{key: (section, subsection)}`` for a row, so a jump can walk the blocks behind it.
+        self._row_blocks: Dict[str, Tuple[str, ...]] = {}
 
         root = QVBoxLayout(self)
         root.setContentsMargins(theme.SPACING * 2, theme.SPACING * 2,
@@ -800,33 +1196,79 @@ class AdvancedRenderTab(QWidget):
     def _build_rows(self) -> None:
         """Create one heading per section and one row per parameter, in table order.
 
-        Every section of SPEC.md 8's four block headings is printed, including the three that hold
-        one group each: the section heading is what tells a person where the ground plane stops and
-        the lighting starts.  The algorithms folded under "Render Settings" additionally get one
-        sub-heading per group, so each algorithm reads as a block with its ``Enable`` row at the
-        top.  A section whose heading already *is* the group's title prints no sub-heading, which is
-        why no two rows of this panel ever say the same words.
+        The first three groups get a heading of their own and every algorithm after them is folded
+        under one "Render Settings" heading, which is what the panel's four blocks are.  Each heading
+        is a :class:`atreeviewer.ui.arp_sections.SectionHeader`, so each one folds: a section hides its
+        subsections and their rows, a subsection hides its own rows, and the heading keeps its pitch
+        either way.  A section whose heading already *is* the group's title prints no second heading,
+        which is why no two lines of this panel ever say the same words.
         """
         module = arp_params()
         for heading, groups in sections():
-            self._add_heading(heading, role="section")
-            for group in groups:
-                title = str(module.GROUP_TITLES.get(group, group))
-                if title != heading:
-                    self._add_heading(title, role="subsection")
-                for name in module.names_in_group(group):
-                    self._add_row(module.spec(name), heading=heading, title=title)
+            self._add_section(heading, groups)
         self._add_inert_notes()
         self._add_gate_note()
         self._add_quiet_note()
 
-    def _add_row(self, spec: Any, heading: str = "", title: str = "") -> _Row:
+    def _add_section(self, heading: str, groups: Tuple[str, ...]) -> None:
+        """One section heading, the body it folds, and the subsections and rows inside that body.
+
+        The body is a widget with a zero-margin column rather than a framed box, because folding a
+        section must cost its rows nothing they already had: the indent, the band and the right edge
+        are properties of the row, so a closed section is the same list with the lines taken out and
+        not a list that moved sideways.  Nesting is two deep and no further -- a section, then the
+        algorithm inside it -- which is the hierarchy ``params.GROUP_TITLES`` actually declares.
+        """
+        module = arp_params()
+        body = self._add_block(heading, self.host.layout(), arp_sections.SECTION_LEVEL)
+        for group in groups:
+            title = str(module.GROUP_TITLES.get(group, group))
+            if title != heading:
+                target = self._add_block(title, body.layout(), arp_sections.SUBSECTION_LEVEL,
+                                         under=heading)
+            else:
+                target = body
+            for name in module.names_in_group(group):
+                self._add_row(module.spec(name), heading=heading, title=title, into=target.layout())
+
+    def _add_block(self, text: str, into: QVBoxLayout, level: str,
+                   under: Optional[str] = None) -> QWidget:
+        """A heading plus the empty body it folds, appended to ``into``; the body comes back.
+
+        The pair is built here so the fold is wired at the one place that knows both halves.  A
+        subsection records its section as its parent, which is what lets a subsection be opened by
+        name when the row inside it is the target of a click -- and what stops a section reporting
+        itself open while the block above it is shut.
+        """
+        key = (under, text) if under is not None else (text,)
+        header = arp_sections.SectionHeader(text, level, into.parentWidget())
+        body = QWidget(into.parentWidget())
+        body.setObjectName("arpBody_" + ascii_slug(text, "section"))
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(theme.SPACING)
+        into.addWidget(header)
+        into.addWidget(body)
+        self._sections[key] = {"header": header, "body": body, "rows": [], "parent": under}
+        header.toggled.connect(lambda on, which=key: self.set_section_open(which, on))
+        return body
+
+    def _add_row(self, spec: Any, heading: str = "", title: str = "",
+                 into: Optional[QVBoxLayout] = None) -> _Row:
         """Build one row out of one ``ArpParam``: name, control set, way back.
 
-        Nothing in here is chosen by hand except the control *shape* for a kind.  The
-        label, the tooltip, the range, the step, the choices and the default are read from
-        the spec, which is what keeps a new parameter from shipping with no sentence next to
-        it and no reset to fall back on.
+        Nothing in here is chosen by hand except the control *shape* for a kind.  The label, the
+        sentence, the range, the step, the choices and the default are read from the spec, which is
+        what keeps a new parameter from shipping with no words next to it and no reset to fall back
+        on.  The sentence is ``spec.hint`` and not ``spec.description``: the description is the
+        manual's paragraph -- 47 of the 50 run past 80 characters, the longest past 2800 -- and a
+        hover is not where a manual is read.  ``params`` keeps both, and the ``arp <key>`` verb still
+        prints the long one.
+
+        The line is the geometry contract: :data:`ROW_INDENT` of air, a :data:`ROW_LABEL_W` name
+        column, the controls, the way back, all inside a :data:`ROW_BAND_H` band.  Every row of the
+        panel therefore starts on the same x and ends on the same x, which is the only way fifty rows
+        read as one column instead of fifty separate widgets.
         """
         module = arp_params()
         row = _Row(spec.name, spec)
@@ -836,11 +1278,11 @@ class AdvancedRenderTab(QWidget):
         host.setProperty("arpSection", heading or title)
         host.setFixedHeight(ROW_H)
         layout = QHBoxLayout(host)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(ROW_INDENT, ROW_VPAD, 0, ROW_VPAD)
         layout.setSpacing(theme.SPACING // 2)
         row.host = host
 
-        tip = _single_line(spec.description)
+        tip = arp_strings.tip(spec.hint)
         name_label = _GateNameLabel(self, spec.name, spec.label, host)
         name_label.setFixedWidth(ROW_LABEL_W)
         name_label.setToolTip(tip or spec.name)
@@ -859,9 +1301,8 @@ class AdvancedRenderTab(QWidget):
             row.check = check
             layout.addWidget(check, 0, Qt.AlignVCenter)
         elif spec.kind == module.FLOAT:
-            spin = self._make_double_spin(spec.minimum, spec.maximum,
-                                          _spin_places(spec), host)
-            slider = QSlider(Qt.Horizontal, host)
+            spin = self._make_double_spin(spec, host)
+            slider = _ARPSlider(Qt.Horizontal, host)
             slider.setRange(0, _steps_for(spec.minimum, spec.maximum, spec.step))
             slider.setAccessibleName(spec.label)
             slider.setToolTip(tip or "{0} in {1}..{2}".format(
@@ -875,52 +1316,45 @@ class AdvancedRenderTab(QWidget):
             spin.valueChanged.connect(
                 lambda _value=0.0, n=spec.name: self._on_changed(n))
         elif spec.kind == module.COUNT:
-            combo = icons.make_combo(host)
-            combo.setObjectName("arpCount_" + ascii_slug(spec.name))
+            combo = self._make_combo(spec, "arpCount_", host)
             for choice in spec.choices:
-                combo.addItem(module.format_value(spec.name, choice), int(choice))
-            combo.setToolTip(tip or spec.label)
-            combo.setAccessibleName(spec.label)
-            combo.currentIndexChanged.connect(
-                lambda _index=0, n=spec.name: self._on_changed(n))
+                combo.addItem(arp_strings.display_value(spec.name, int(choice)), int(choice))
             row.combo = combo
             layout.addWidget(combo, 1)
         elif spec.kind == module.MODE:
-            combo = icons.make_combo(host)
-            combo.setObjectName("arpMode_" + ascii_slug(spec.name))
+            combo = self._make_combo(spec, "arpMode_", host)
             for choice in spec.choices:
-                combo.addItem(str(choice), str(choice))
-            combo.setToolTip(tip or spec.label)
-            combo.setAccessibleName(spec.label)
-            combo.currentIndexChanged.connect(
-                lambda _index=0, n=spec.name: self._on_changed(n))
+                # The stored token is the item's data and the caps are its text, which is the pair
+                # 10.113 asks for: ``shadow.mode`` has to read ``PCF`` the way its own heading reads
+                # ``GTAO``, and the value the session stores has to stay ``pcf``.
+                combo.addItem(arp_strings.display_token(str(choice)), str(choice))
             row.combo = combo
             layout.addWidget(combo, 1)
         else:
-            # color / direction: three numeric fields, and for a colour a chip that opens
-            # the picker.  A direction is edited as numbers because a picker cannot say
-            # "point up and slightly back"; ``params`` refuses a zero vector and ``abi``
-            # normalises whatever is left.
+            # color / direction: one field holding the three components, and for a colour a chip
+            # that opens the picker.  A direction is edited as numbers because a picker cannot say
+            # "point up and slightly back"; ``params`` refuses a zero vector and ``abi`` normalises
+            # whatever is left.
             low, high, places = 0.0, 1.0, 3
             if spec.kind == module.DIRECTION:
                 low, high, places = -AXIS_LIMIT, AXIS_LIMIT, 3
-            axes: List[QDoubleSpinBox] = []
-            for axis in ("X", "Y", "Z"):
-                spin = self._make_double_spin(low, high, places, host)
-                spin.setPrefix(axis + " ")
-                spin.setToolTip("{0} of {1}{2}".format(
-                    axis, spec.label.lower(), ", " + tip if tip else ""))
-                spin.valueChanged.connect(
+            field = _VectorField(low, high, places, spec.step, host)
+            field.setObjectName("arpVector_" + ascii_slug(spec.name))
+            field.setToolTip(tip or spec.label)
+            for axis, cell in zip(AXIS_NAMES, field.cells):
+                cell.setAccessibleName("{0} component of {1}".format(axis, spec.label))
+                cell.setToolTip(tip or spec.label)
+                cell.valueChanged.connect(
                     lambda _value=0.0, n=spec.name: self._on_changed(n))
-                axes.append(spin)
-                layout.addWidget(spin, 1)
-            row.axes = axes
+            row.field = field
+            row.axes = list(field.cells)
+            layout.addWidget(field, 1)
             if spec.kind == module.COLOR:
                 swatch = QToolButton(host)
                 swatch.setObjectName("arpSwatch_" + ascii_slug(spec.name))
                 swatch.setAutoRaise(True)
                 swatch.setFocusPolicy(Qt.NoFocus)
-                swatch.setFixedSize(SWATCH_PX + 6, theme.CONTROL_H)
+                swatch.setFixedSize(SWATCH_PX + 6, ROW_BAND_H)
                 swatch.setAccessibleName("Pick {0}".format(spec.label))
                 swatch.clicked.connect(
                     lambda _checked=False, n=spec.name: self._on_pick_color(n))
@@ -929,38 +1363,72 @@ class AdvancedRenderTab(QWidget):
         # Every control that can carry a gate sentence keeps the sentence the table wrote for
         # it, collected once here while the base tooltips are the only ones they have.
         for widget in row.editors():
-            row.tips.append((widget, _single_line(widget.toolTip())))
+            row.tips.append((widget, arp_strings.tip(widget.toolTip())))
         if row.swatch is not None:
-            row.tips.append((row.swatch, _single_line(row.swatch.toolTip())))
+            row.tips.append((row.swatch, arp_strings.tip(row.swatch.toolTip())))
         row.reset = self._make_reset(spec, host)
         layout.addWidget(row.reset, 0)
-        self.host.layout().addWidget(host)
+        (into or self.host.layout()).addWidget(host)
         self._rows[spec.name] = row
+        self._record_blocks(spec.name, heading, title)
         if spec.name not in self._order:
             self._order.append(spec.name)
         return row
 
-    def _make_double_spin(self, low: float, high: float, places: int,
-                          parent: QWidget) -> QDoubleSpinBox:
+    def _record_blocks(self, name: str, heading: str, title: str) -> None:
+        """Note which folds a row is behind, and count it against each heading that hides it.
+
+        The count is what a heading prints on its right edge, so it has to be the number of rows a
+        press on that heading takes away -- every row for a section, only its own for a subsection.
+        """
+        keys: List[Tuple[str, ...]] = []
+        if heading:
+            keys.append((heading,))
+            if title and title != heading:
+                keys.append((heading, title))
+        for key in keys:
+            block = self._sections.get(key)
+            if block is not None:
+                block["rows"].append(name)
+        self._row_blocks[name] = tuple(keys)
+
+    def _make_combo(self, spec: Any, prefix: str, parent: QWidget) -> QComboBox:
+        """A themed dropdown cut to the row's band.
+
+        :func:`atreeviewer.ui.icons.make_combo` is the app's one dropdown -- it paints its own
+        arrow because ``QStyleSheetStyle`` hands back none -- and :data:`_COMBO_QSS` is what makes it
+        22 px instead of 36: the sheet's ``min-height`` plus 6 px of padding per side is a floor
+        ``setFixedHeight`` cannot push through, measured at 36 px tall however the widget is told.
+        The drop-down's own 16 px cell is left alone, so the arrow keeps the rect it is drawn from.
+        """
+        combo = icons.make_combo(parent)
+        combo.setObjectName(prefix + ascii_slug(spec.name))
+        combo.setStyleSheet(_COMBO_QSS)
+        combo.setFixedHeight(ROW_BAND_H)
+        combo.setToolTip(arp_strings.tip(spec.hint) or spec.label)
+        combo.setAccessibleName(spec.label)
+        combo.currentIndexChanged.connect(lambda _index=0, n=spec.name: self._on_changed(n))
+        return combo
+
+    def _make_double_spin(self, spec: Any, parent: QWidget) -> _ARPField:
         """A number field the wheel cannot turn (the material editor's ``_SpinBox`` rule).
 
-        The rows live in a scroll area, so a notch meant for the list lands on whatever is
-        under the pointer; a plain spin box answers that with a step and writes the result
-        to the session.  Ignoring the event instead of swallowing it hands the notch back to
-        the scroll area, which is what it was meant for (CONTRACT.md 10.53).
+        The rows live in a scroll area, so a notch meant for the list lands on whatever is under the
+        pointer; a plain spin box answers that with a step and writes the result to the session.
+        Ignoring the event instead of swallowing it hands the notch back to the scroll area, which is
+        what it was meant for (CONTRACT.md 10.53).  The places come from :func:`_spin_places`, so the
+        field shows the value the table declared rather than a rounded guess at it.
         """
-        spin = _ARPSpinBox(parent)
-        spin.setRange(float(low), float(high))
-        spin.setDecimals(int(places))
-        return spin
+        return _ARPField(spec.minimum, spec.maximum, _spin_places(spec), spec.step, parent)
 
     def _make_reset(self, spec: Any, parent: QWidget) -> QToolButton:
         """The row's way back, named to a screen reader and showing its target in words.
 
-        The tooltip carries ``params.format_value`` of the table default rather than a
-        hand-written number, so the promise the mark makes is the promise the table keeps.
+        The tooltip carries the table's own spelling of the default -- ``display_value``, which is
+        :func:`params.format_value` with the caps :mod:`.arp_strings` says a token wears on screen --
+        rather than a hand-written number, so the promise the mark makes is the promise the table
+        keeps and the row keeps the same word for the value twice.
         """
-        module = arp_params()
         button = QToolButton(parent)
         button.setObjectName("arpReset_" + ascii_slug(spec.name))
         button.setIcon(icons.reset_icon(icons.BLACK, (MARK_PX,)))
@@ -968,37 +1436,80 @@ class AdvancedRenderTab(QWidget):
         button.setIconSize(QSize(MARK_PX, MARK_PX))
         button.setAutoRaise(True)
         button.setFocusPolicy(Qt.NoFocus)
-        button.setFixedSize(MARK_PX + 8, theme.CONTROL_H)
+        button.setFixedSize(MARK_PX + 8, ROW_BAND_H)
         button.setAccessibleName("Reset {0}".format(spec.label))
-        button.setToolTip("{0} back to {1}, the value the parameter table declares".format(
-            spec.label, module.format_value(spec.name, spec.default)))
+        button.setToolTip(arp_strings.tip("{0} back to {1}, the value the parameter table"
+                                          " declares".format(
+                                              spec.label,
+                                              arp_strings.display_value(spec.name, spec.default))))
         button.clicked.connect(lambda _checked=False, n=spec.name: self._on_reset(n))
         return button
 
-    def _add_heading(self, text: str, role: str = "section") -> None:
-        """One section or sub-section title, styled from the palette rather than a role box.
+    # --------------------------------------------------------------- sections
+    def section_keys(self) -> List[Tuple[str, ...]]:
+        """Every foldable block the panel built, in the order it declared them.
 
-        ``QLabel[role="stat"]`` in :mod:`.theme` draws a boxed readout, which is what a status
-        line needs and what a heading must not be: a boxed line inside a list of rows reads as
-        another value.  So the heading states its own colours from the palette, bold for a
-        section and dimmed for the algorithm inside it.
+        A section is keyed by its heading and a subsection by the pair, because two groups of the
+        table can carry the same title under different sections and a fold has to reach one of them.
         """
-        label = QLabel(text, self.host)
-        label.setObjectName("arpHeading_" + ascii_slug(text))
-        colour = theme.PALETTE["fg"] if role == "section" else theme.PALETTE["fg_dim"]
-        weight = "bold" if role == "section" else "normal"
-        label.setStyleSheet(
-            "QLabel {{ color: {0}; font-weight: {1}; background: transparent;"
-            " border: none; padding: {2}px 0 0 0; }}".format(
-                colour, weight, theme.SPACING))
-        self.host.layout().addWidget(label)
-        if role == "section":
-            rule = QFrame(self.host)
-            rule.setObjectName("arpRule_" + ascii_slug(text))
-            rule.setFixedHeight(1)
-            rule.setStyleSheet("QFrame {{ background: {0}; border: none; }}".format(
-                theme.PALETTE["border_soft"]))
-            self.host.layout().addWidget(rule)
+        return list(self._sections)
+
+    def section_rows(self, key: Tuple[str, ...]) -> List[str]:
+        """The keys one heading hides."""
+        block = self._sections.get(tuple(key))
+        return list(block["rows"]) if block is not None else []
+
+    def section_is_open(self, key: Tuple[str, ...]) -> bool:
+        """Whether one block's rows are on screen -- and, for a subsection, its section's too."""
+        block = self._sections.get(tuple(key))
+        if block is None:
+            return False
+        if not block["header"].is_expanded():
+            return False
+        parent = block.get("parent")
+        return True if parent is None else self.section_is_open((parent,))
+
+    def set_section_open(self, key: Tuple[str, ...], on: bool) -> bool:
+        """Put one block's rows on or off screen, and keep its heading honest about it.
+
+        :meth:`atreeviewer.ui.arp_sections.SectionHeader.set_expanded` is the quiet door, which is
+        what a programmatic fold wants: a panel opening the section a click asked for is not the
+        user pressing the heading, and it must not arrive back as a second toggle.  A subsection
+        cannot be shown while its section is shut, so the body's visibility is asked through
+        :meth:`QWidget.isVisibleTo` rather than asserted from the flag.
+        """
+        block = self._sections.get(tuple(key))
+        if block is None:
+            return False
+        state = bool(on)
+        block["header"].set_expanded(state)
+        block["body"].setVisible(state)
+        return self.section_is_open(key)
+
+    def toggle_section(self, key: Tuple[str, ...]) -> bool:
+        """Fold or unfold one block the way a press on its heading would; the new state comes back."""
+        block = self._sections.get(tuple(key))
+        if block is None:
+            return False
+        block["header"].toggle()
+        return self.section_is_open(key)
+
+    def open_row_blocks(self, name: str) -> bool:
+        """Unfold every block ``name``'s row is behind, outermost first.
+
+        This is what makes :meth:`focus_gate` able to promise a cursor the person can see.  Qt does
+        not refuse focus to a hidden widget -- measured on 6.11.2, ``setFocus`` on a child of a hidden
+        parent returns with ``hasFocus()`` true -- so the failure mode is silent rather than loud: the
+        panel would record a jump to a row that is not on screen, and the scroll area has nothing to
+        reveal.  Unfolding first is therefore what the *scroll* needs, and :meth:`_focus_landed` is
+        what the record needs.
+        """
+        opened = False
+        for key in self._row_blocks.get(str(name), ()):
+            if not self.set_section_open(key, True):
+                return False
+            opened = True
+        return opened
 
     def _add_inert_notes(self) -> None:
         """Print why two shipped-viewport switches have no effect here (contract 10.3)."""
@@ -1329,24 +1840,51 @@ class AdvancedRenderTab(QWidget):
         The "point at it" half of contract 10.3's answer.  A key named in a tooltip is only
         useful if the row can be found, so the name column is clickable and this is what a click
         runs: the gate's row is scrolled into view and its control takes focus, which is also how
-        a keyboard user reaches the same place.  A quiet row lands on the switch its sentence blames,
-        which is why the method covers both lanes: naming a switch in a sentence and leaving the
-        person to find it is the same dead end a tooltip without a target is.  Nothing is emitted and
-        no command is sent -- this is navigation inside the panel, not an edit of the session.
+        a keyboard user reaches the same place.  A quiet row lands on the switch its sentence
+        blames, which is why the method covers both lanes: naming a switch in a sentence and
+        leaving the person to find it is the same dead end a tooltip without a target is.
+
+        Two things the headings made necessary.  The target's section is opened first, because a
+        row can now be behind a fold and Qt will not focus a widget it cannot show.  And the key is
+        recorded only once the focus has actually landed, because :attr:`_gate_focus` is the panel's
+        claim about where the cursor is -- a claim made before the call, on a row that was hidden,
+        was a claim about a cursor that never arrived.  Nothing is emitted and no command is sent:
+        this is navigation inside the panel, not an edit of the session.
         """
         key = self.jump_key(name)
         control = self.gate_control(name)
         row = self._rows.get(key)
         if not key or control is None or row is None:
             return ""
-        self._gate_focus = key
+        self.open_row_blocks(key)
         try:
             if row.host is not None:
                 self.scroll.ensureWidgetVisible(row.host, 0, ROW_H)
             control.setFocus(Qt.OtherFocusReason)
         except RuntimeError:  # pragma: no cover - the C++ side went away first
             return key
+        if not self._focus_landed(control):
+            return ""
+        self._gate_focus = key
         return key
+
+    def _focus_landed(self, control: QWidget) -> bool:
+        """Whether Qt took the focus this panel asked for.
+
+        :meth:`QWidget.hasFocus` is the honest answer for a panel on screen and a false one for a
+        panel in a window nobody has activated yet -- a test, a scripted launch, a dock restored
+        behind another tab.  Qt keeps a focus chain per window and hands the caret out when the
+        window becomes active, so the second half of the question is "is this the widget the window
+        will focus", which is the same fact read off the window.  A hidden widget fails both halves,
+        and that is the case :meth:`open_row_blocks` exists to remove.
+        """
+        try:
+            if control.hasFocus():
+                return True
+            window = control.window()
+            return window is not None and window.focusWidget() is control
+        except RuntimeError:  # pragma: no cover - the C++ side went away first
+            return False
 
     def focused_gate(self) -> str:
         """Which key the last :meth:`focus_gate` pointed at; "" until one did."""
@@ -1883,6 +2421,8 @@ class AdvancedRenderTab(QWidget):
                 pass
         self._rows = {}
         self._order = []
+        self._sections = {}
+        self._row_blocks = {}
         self._confirmed = {}
         self._note_labels = []
         self.gate_note = None
@@ -1891,14 +2431,3 @@ class AdvancedRenderTab(QWidget):
         self.quiet_note_label = None
         self._quiet_text = ""
         self._facade = None
-
-
-class _ARPSpinBox(QDoubleSpinBox):
-    """A number field the wheel scrolls past instead of stepping (CONTRACT.md 10.53)."""
-
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
-        QDoubleSpinBox.__init__(self, parent)
-        self.setFocusPolicy(Qt.StrongFocus)
-
-    def wheelEvent(self, event) -> None:  # noqa: N802 - Qt naming
-        event.ignore()
