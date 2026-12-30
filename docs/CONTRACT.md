@@ -9329,7 +9329,8 @@ display_value(name: str, value: Any) -> str
 description 原文继续存在、继续被 CLI 与 README 引用，被限制的是面板打印它的方式。上限落在
 presentation 层，落在这个新文件与它的测试里。
 
-**门禁。** `tests/test_arp_strings.py`（41 例，离其他 suite 单跑 6 ms）：上限与形状（折叠空白、词界、三个点、
+**门禁。** `tests/test_arp_strings.py`（45 例，单跑见
+`py -3.11 tests/selftest.py --suite test_arp_strings --budget 300`）：上限与形状（折叠空白、词界、三个点、
 悬挂逗号、幂等）、`one_line` 对 `None`/`int`/列表/非 ASCII 串的形态、`compose_tip` 的丢弃顺序
 与整串上限、`display_token` 的表/透传/非字符串、`display_value` 与 `format_value` 只在已声明
 token 的大小写上不同（并把"哪些行被改动过"整列钉成 7 条的清单），以及节末那张表驱动例——
@@ -9343,8 +9344,11 @@ wheel 覆写的数字控件）判定依赖是否到位，未到位时 `skipTest`
 **没有覆盖到什么。** 这五条写的是参数面板，本节没有把它们推广到视口、叠加层或大纲——
 `status_overlay.py` 的 HUD 卡与 `hierarchy_outline.py` 的行内徽章不是参数面板，它们的形状与文案
 仍由 10.32 与 10.36 那几节管。样式串清扫读源码字面量而不是最终 QSS，所以一条完全由
-`"".join(...)` 或 `+` 运行时拼出的 sheet 在它之外——今天 `ui/` 的 27 条都是带花括号字面量的
-`.format` 模板，因此这个盲区是空的，但新增一个真动态的拼法需要新写一个检查而不是指望这条。
+`"".join(...)` 或 `+` 运行时拼出的 sheet 在它之外——本树普查（`cache/truth6b/census.py`，与
+`tests/test_static_rules.py` 的 `_stylesheet_strings` 同一形状）读到 31 条，其中 11 条是带
+花括号字面量的 `.format` 模板、其余 20 条是 `build_qss()` 拼接或面板自己追加的整块字面量，
+没有一条是"运行时才算得出内容"的动态拼法，因此这个盲区今天仍是空的；但新增一个真动态的
+拼法需要新写一个检查而不是指望这条。
 圆形几何那条只落在 `border-radius` 与等价属性上，`icons.py` 的图元曲线在律外并已写明。滚轮那条
 断的是"构造点落在覆写了 `wheelEvent` 的类上"，与 10.53 一样，逐级上传与焦点迁移在测试框架里
 测不到（10.53 已经把为什么测不到写清楚了），所以事件真正滚到列表那半仍然依据 Qt 的文档化行为。
@@ -9370,22 +9374,32 @@ Python 窗口"就是这条路径的产物——它不是哪个 agent 没守规�
 `widget.isVisible()` 为真而 `widget.windowHandle().isVisible()` 为假——窗口在任何一块屏上都不
 出现。本机实测（`tools/arp_ui_shot.py` 同一份参数跑两遍）：
 
-| | 映射版（旧） | 不映射版（新） |
+下表左列是那一次对照留下的读数，本节不重跑：跑它要把 top-level 真映射到屏上，正是本节拦的
+事，所以左列只能作为记录留着。右列是本树（10.116 的地板已落地）用 `py -3.11 tools/arp_ui_shot.py
+--widths 300,360,420,473 --height 780 --full --rows --popups` 重测的，`mapped False`、副屏
+`DELL U2412M`、DPR 1.0。
+
+| | 映射版（旧，本节推翻的做法） | **不映射版（本树重测）** |
 |---|---|---|
-| `view_w360.png` 尺寸 | **368x805** | **360x780** |
-| 面板 viewport @360 | 332 | **324** |
-| 面板 viewport @420 / @473 | 392 / 445 | **384 / 437** |
-| `body_w360.png` 内容 | sha256 `d728381b15aa70ed` | **同一串** |
-| `full_w360.png` 内容 | sha256 `a2f20a552086ea75` | **同一串** |
-| demand 侧读数 | `max demand 614 (light.dir)` | **同一句** |
+| `view_w360.png` 尺寸 | **368x805** | **468x780** |
+| 面板 viewport @360 | 332 | **432** |
+| 面板 viewport @420 / @473 | 392 / 445 | **432 / 437** |
+| `body_w360.png` 内容 | sha256 前缀未留 | **`ba43be3205b01020`，与 `body_w300.png`、`body_w420.png` 逐字节相同** |
+| `full_w360.png` 内容 | sha256 前缀未留 | **`ef3f8887394216ea`，与 `full_w300.png`、`full_w420.png` 逐字节相同** |
+| demand 侧读数 | `max demand 614 (light.dir)` | **`max demand 432 (ground.color / color)`；`light.dir` 425** |
 
 **这张表里最要紧的不是"少了一次闪现"，而是那 8 个像素是量测伪影。** 被映射的 top-level 在
-Windows 上带边框与标题栏，于是截图是 368x805 而不是请求的 360x780，视口宽度被窗口框吃掉一截，
+Windows 上带边框与标题栏，于是截图比请求的 360x780 宽 8 px，视口宽度被窗口框吃掉一截，
 读出来是 `W-28`；产品里这块面板是**嵌在 dock 里的，没有窗口框**，真实关系是 `W-36`（面板自身
-留白 24 + 主题滚动条 12，实测 `QScrollArea` 336、viewport 324、`verticalScrollBar().width()`
-12）。也就是说 10.113 之后被反复引用的 `332 / 392 / 445` 三个数从今以后作废，替换成
-`324 / 384 / 437`；`demand` 那一侧不受影响，因为 `host` 一直是 614。像素哈希相同则证明
-"不映射"没有拿保真度去换安静。
+留白 24 + 主题滚动条 12，实测 `QScrollArea` 444、viewport 432、`verticalScrollBar().width()`
+12）。10.113 之后被反复引用的 `332 / 392 / 445` 三个数作废；本节上一版给出的替换值
+`324 / 384 / 437` 也作废了两个，因为地板是这一节之后才落的：360 与 420 两个请求已经到不了
+布局，面板答复 468x780、视口答复 432，只有 473 被接受，于是 437 = 473-36 成了这张表里唯一
+还能演示 `W-36` 的一格（同一条关系在 700 档复现：viewport 664 = 700-36）。`demand` 那一侧
+也不再是 614：本树最宽的一行是三条 colour 行的 432，`light.dir` 被 dev8 的矢量控件收到 425。
+被拒的三档 `body`/`full` 逐字节相同，说明地板动的是"这块面板被允许站多窄"而不是画面本身；
+"不映射没有拿保真度换安静"如今由 `mapped False` 与同一份 `tab.viewport_size` 说话，哈希在这里
+只是那件事的另一种写法，`sha256sum cache/truth6b/shots4/*.png` 随时可以把上面两串算回去。
 
 **四条规则：**
 
@@ -9448,11 +9462,17 @@ Windows 上带边框与标题栏，于是截图是 368x805 而不是请求的 36
 **没有覆盖到什么。** 本节管的是量测用的临时 top-level，不管产品窗口开在哪——那是用户的屏。
 `mapped` 只断言"没映射"，不断言"没创建"：原生窗口照样存在，所以任何依赖真实屏幕合成的行为
 （例如某些驱动下的 DWM 缩略图）不在本节的保证范围之内。弹窗那一道（`--popups`）走的是
-`QComboBox.showPopup()` 后抓 `combo.view()`，父窗未映射时视图仍能 `grab()`（实测 480x105），
-但这条道比面板本体少一层证据，凡是拿弹窗截图下结论的，仍要把 `view.grab()` 的尺寸与预期列出来。
-网装好之后这一道也被顺带按住：`showPopup()` 的容器是它自己的 top-level，两次弹就两次被
-`install_never_map` 接住（实测 `never_map_caught 2`），而 `popup_count.png` 里
-`512/1024/2048/4096` 四格与选中行的高亮、`popup_mode.png` 里 `pcf/pcss/vsm` 三格都照旧可读——
+`QComboBox.showPopup()` 后抓 `combo.view()`，父窗未映射时视图仍能 `grab()`（本树实测
+`popup_count.png` 抓回 368x298、`popup_mode.png` 368x224，归一到逻辑像素是 210x170 与
+210x128），但这条道比面板本体少一层证据，凡是拿弹窗截图下结论的，仍要把 `view.grab()` 的尺寸
+与预期列出来。**而且这一道的 DPR 不属于父窗**：清单里这两张记的是 `device_pixel_ratio 1.75`
+而不是面板本体的 1.0——弹窗容器是它自己的 top-level，`grab()` 按主屏 `DELL P2725QE` 的比例
+出图，于是一句 124 逻辑像素的请求回来 217 设备像素。手写探针若把这样的 grab 直接当逻辑像素读，
+量到的每个宽度都会大 75%；要么按 `devicePixelRatioF()` 除掉，要么直接用 `arp_ui_shot.py`
+归一化过的输出。网装好之后这一道也被顺带按住：`showPopup()` 的容器是它自己的 top-level，两次弹
+就两次被 `install_never_map` 接住（实测 `never_map_caught 2`），而 `popup_count.png` 里
+`512/1024/2048/4096` 四格与选中行的高亮、`popup_mode.png` 里 `PCF/PCSS/VSM` 三格都照旧可读
+（`itemData` 仍是小写 `pcf/pcss/vsm`，大写是 `arp_strings.display_token` 在显示层做的）——
 "不映射"同样没有拿弹窗的可读性去换安静。
 
 ---
@@ -9470,36 +9490,42 @@ dev1 / arp-ui-guards 本轮把它升到 10.115，并把"一节一号"写成断�
 
 **零、本节每个数字都以 `mapped False` 为前提。** 10.114 重写之后，量测窗口在 `show()` 之前
 就被 arms 上 `Qt.WA_DontShowOnScreen`，它哪一块屏都不映射；映射过的窗口带一层 Windows 边框与
-标题栏，而那层框会被算进客户区。代价正好落在宽度上（同一台仪器，同一个 commit）：
+标题栏，而那层框会被算进客户区。代价正好落在宽度上——但本树只有面板**接受**那个请求时看得
+见，因为 10.116 的地板把更窄的_ask_ 整个拒掉了：
 
-| 面板宽 | 旧读数（带框） | **现读数（unmapped）** |
-|---|---|---|
-| 360 | 332 | **324** |
-| 420 | 392 | **384** |
-| 473 | 445 | **437** |
+| 面板宽 | 旧读数（带框） | 本节上一版的读数 | **本树实测（地板已落地）** |
+|---|---|---|---|
+| 360 | 332 | 324 | **432（请求被拒，面板答复 468x780）** |
+| 420 | 392 | 384 | **432（请求被拒，面板答复 468x780）** |
+| 473 | 445 | 437 | **437（唯一被接受的一档）** |
 
-也就是 `viewport = panel_width - VIEWPORT_CHROME_W`，`VIEWPORT_CHROME_W = 36`：实测 300→264、
-360→324、420→384 三点同值，在 `offscreen` 插件上重测同样三点仍是 36，所以它是这块面板的属性，
-不是显示器或平台的属性。旧值 28 是窗口框漏进客户区的产物，于是 10.113 之后被反复引用的
-`332 / 392 / 445` 三个数自本节起作废，替换成 `324 / 384 / 437`。dock 那一半没有动——映射与否
-改的是裸窗口的客户区，dock 里根本没有窗口框：同一轮重测复现 743 px 窗口最小 → ARP dock
-650 px → `scroll.minimumWidth()` 626 px → viewport 614 px，`MIN_VIEWPORT_W` 与 `MIN_WINDOW_W`
-两个阈值原样保留，这本身就是要区分"框变了"和"面板变了"的两块地方。
+也就是 `viewport = panel_width - VIEWPORT_CHROME_W`，`VIEWPORT_CHROME_W = 36`：本树在面板肯收
+的两个宽度上各验一次——473→437、700→664，差都是 36；被拒的 300 / 360 / 420 三档不再演示这条
+关系，它们演示的是地板。同一份 sheet 在 `offscreen` 插件上重测同样成立（那里地板本身抬到
+593，视口答 557，差仍是 36），所以它是这块面板的属性，不是显示器或平台的属性。旧值 28 是窗口框漏进客户区的产物，
+于是 10.113 之后被反复引用的 `332 / 392 / 445` 三个数作废，而本节上一版给的替换值
+`324 / 384` 也随之作废，只剩 `437` 还活着。dock 那一半同样动了——不是因为映射，而是因为地板：
+本树实测 `window.minimumSizeHint()` 828 px → ARP dock 468 px → `scroll.minimumWidth()`
+444 px → viewport 432 px（`py -3.11 -I cache/truth6b/probe.py`，同一刻读的四格），
+`MIN_VIEWPORT_W` 与 `MIN_WINDOW_W` 两个阈值都跟着 10.116 改了号，见第一段与第五段。
 
 **一、阈值是量出来的，不是挑出来的**（2026-12-30，PySide6 6.11.2，style `QStyleSheetStyle`，
 unmapped 顶层停在副屏 `DELL U2412M`（DPR 1.0），四块面板按出厂排法挂进 `MainWindow`，
 `FakeController(0)`，窗口压到它自己接受的最小值）：
 
-- `MIN_VIEWPORT_W = 614`：最宽的一行 `light.dir` 的 `minimumSizeHint().width()` 恰好也是
-  614 px。这块板今天是"刚好放得下"，所以这道门禁是天花板，不是对现状的赞美。
-- `MIN_WINDOW_W = 743`：面板要更多宽度时最先动的不是行而是窗口边框，所以这一条单独钉住。
-  本轮把它失败时的话改成指名道姓：能抬这个数的只有 dev5 / arp-ui-floor 尚未写下的
-  10.116（见第五段），本文件没有资格替它抬。
+- `MIN_VIEWPORT_W = 432`（10.116 之前这一格写的是 614）：本树最宽的一行是三条 colour 行，
+  `ground.color` / `light.color` / `light.ambient` 的 `minimumSizeHint().width()` 都是 432，
+  地板就从这一格推出来，所以阈值与 demand 恰好同值仍然是"刚好放得下"。旧版本节说"最宽的一行
+  是 `light.dir`，614 px"，两头都随 dev8 的矢量改造与地板一起作废：`light.dir` 今天答 425。
+- `MIN_WINDOW_W = 828`（10.116 之前是 743）：面板要更多宽度时最先动的不是行而是窗口边框，
+  所以这一条单独钉住。本树四块面板同开、窗口压到它自己肯受的最小值，读到的就是
+  `window.minimumSizeHint()` 828x302，其中 ARP dock 占 468。抬号的授权来自 10.116（见第五段），
+  本文件没有资格替它抬。
 - `VIEWPORT_CHROME_W = 36`：见上表。它被断言而不是被假设，`CaptureParkingTest` 里
   `viewport == asked_width - 36` 与 `mapped is False` 是同一条例子的两半。
 - 行 label 的字数上限**不在本文件里**，读的是 `params.LABEL_LIMIT`（实测 = 22）。上一轮这里
   自己钉了个 17，并把 `enable` 挂成欠账；而 `params.py` 表头写明 22 就是为了容纳
-  "Enable Advanced Render"（22 字符，advance 131 px，名列 148 px，剪不掉），
+  "Enable Advanced Render"（22 字符，advance 131 px，名列 150 px，剪不掉），
   `tests/test_advrender_params.py` 又把上限钉在这一行上——17 不是量错，是抢了一个产品已经决定
   并量过的决定，而一个测试文件悄悄留着更严的第二份常量正是"同一条律在两处被争论"的形状。
   本轮删掉这个第二上限，另加一例
@@ -9510,13 +9536,19 @@ unmapped 顶层停在副屏 `DELL U2412M`（DPR 1.0），四块面板按出厂�
   作废。
 - `RADIUS_DECLARATIONS = 52`：`theme.build_qss()` 里 `border-radius` 的声明条数，实测 52 条
   全为 0。断言写成"不少于 52 且无一条非零"，因为一张空表也能让"没有非零值"通过。
-- `SPIN_MIN_W = 96`，并且数字框拆成两种角色分别断言（`_numeric_floor_groups`）：28 个值框
-  今天 `minimumWidth()` 全为 0、画出来 110/116/123/129 四种宽度，12 个 axis 单元同样全 0、
-  画出来 135/136/144——即一个 axis 单元比它旁边的值框还宽。值列要一个 ≥ 96 的共享下限，
+- `SPIN_MIN_W = 96`，并且数字框拆成两种角色分别断言（`_numeric_floor_groups`）。本树实测：
+  28 个值框已经收敛到一个 `minimumWidth()` 124、画出来也是 124（`icons.ThemedDoubleSpinBox`
+  那一路，dev7 落的），12 个 axis 单元则仍带着两套下限——`AXIS_FIELD_W` 56 与 `arp_vector`
+  的 52，画出来 56/57（docked 432 视口上门禁读到的是 54/55/56）。值列要一个 ≥ 96 的共享下限，
   axis 组只要"三格自定一致"：96 对值列是拦得住敷衍的下限，对一格只装 `255` 的第三通道
-  则是发明一个 dev7 没有论证过的数字。旧版本节把 40 个框当一个列、写"110 到 144 七种宽度"，
-  那是把两种角色混成一种。
-- `PROSE_LABEL_LIMIT = 0`：建好的面板上可见的散文 label 实测 3 条，137、120 与 246 字符。
+  则是发明一个 dev7 没有论证过的数字。旧版本节写的"28 个值框 `minimumWidth()` 全为 0、画出来
+  110/116/123/129 四种宽度，12 个 axis 单元同样全 0、画出来 135/136/144"两头都过期了：值框
+  那半被 dev7 的下限收掉（正因如此它已经离开欠账名单，见第四段），axis 那半仍挂在
+  `panel:axis-floors-not-one:52-56`。
+- `PROSE_LABEL_LIMIT = 0`：建好的面板上可见的散文 label 实测 **0** 条——三段散文已经随
+  `arp-ui-tipcomposite` 删净（`_note_labels` / `INERT_NOTES` / `MASTER_OFF_NOTE` 都不在
+  `advanced_render.py` 里了），`arpRule_` 框同样实测 0。旧版本节写的"实测 3 条，137、120 与
+  246 字符"是本节立起来之前的画面，作废。
 
 **二、几何断言得起子进程，而且这个子进程自己选插件。** 本文件自己不 import PySide6：
 contract 7 把 Qt 关在 ui 层与白名单测试里，`tests/test_static_checks.py` 的 `QT_ALLOWED_FILES`
@@ -9526,16 +9558,20 @@ contract 7 把 Qt 关在 ui 层与白名单测试里，`tests/test_static_checks
 量一次 `MainWindow` 加三块窄板，打一份 JSON：一次约 2.7 s，47 例共享同一份。
 
 插件必须由子进程在自己的进程里写：`tests/selftest.py` 会给档位跑强制
-`QT_QPA_PLATFORM=offscreen`，而 offscreen 的量测与出厂样式不一致——同一块板 unmap 之后在
-offscreen 上量到 viewport **704** px 而不是 614、窗口最小 **817** 而不是 743、最宽 demand 704
-而不是 614（旧版本节写的 "707" 是从带框的一次读数里抄的，作废）。所以凡是拿宽度说事的例子
+`QT_QPA_PLATFORM=offscreen`，而 offscreen 的量测与出厂样式不一致——本树实测（同一份探针换
+`--platform offscreen` 跑一遍）：裸板答 593 px（refuse 473 的请求）、视口 557、最宽 demand
+557，docked 窗口最小 **953** 而不是 828（本树带 4 块面板）——旧版本节写的是 viewport 704、
+demand 704、窗口最小 817，三个数都随 dev8 的矢量行与本节的地板一起作废。方向没变：offscreen
+的字体库让宽度读数偏离出厂 sheet，所以凡是拿宽度说事的例子
 在非 `windows` 平台上 `skipTest` 而不是改口——10.23 说得很清楚，跳过的门禁不是通过的门禁。
 父进程在 spawn 之前把 ambient 的 `QT_QPA_PLATFORM` 从子进程环境里删掉，这正是 10.114 第一条
-"谁都不许 export 它"的形状：一次 shell 里的 `windows` 曾经让 49 个真窗口开在副屏之外的桌面上。
+"谁都不许 export 它"的形状：一次 shell 里的 `windows` 曾经让 `tests/test_ui_docks.py` 的
+55 处 `.show()` 全开成真窗口砸在副屏之外的桌面上。
 
 **三、映射是断言出来的，不是记得住的。** `CaptureParkingTest` 六例：每一块 top-level 都落到了
 非主屏；**每一块都 `armed True` 且 `mapped False`**，`never_map_caught == 0`（网接住过哪怕一次，
-就说明这一轮的窗口是靠补救而不是靠先 arm），`viewport == width - 36` 三点成立；屏名与 DPR 同录
+就说明这一轮的窗口是靠补救而不是靠先 arm），`actual_width - viewport == 36` 在每一块裸板上
+成立——量的是面板**最后站上的**宽度，不是请求的宽度，因为地板会拒窄的 ask；屏名与 DPR 同录
 且回读自 `windowHandle()`；停车没有把请求的宽度改成别的宽度。另外两处是源码级钉：
 `tools/arp_ui_shot.py` 里 `park_on_secondary` / `show_on_secondary` / `install_never_map` 三件
 仍在、arm 仍在 `show()` 之前、`setScreen` 仍在、`guard.caught` 仍在计数、`DEFAULT_WIDTHS` 仍是
@@ -9562,17 +9598,17 @@ main 上直接发红的门禁报的是噪声而不是缺陷，于是每条欠账
 | `dev5 / arp-ui-floor` | 面板/dock 宽度下限，让行不再被剪；10.116 为它留空 |
 | `dev6 / arp-ui-sentences` | 左侧说明文字简化对齐，底部三段散文删除 |
 | `dev7 / arp-ui-integrate` | `arp_sections.SectionHeader` 接进面板、数字框宽度、spin 箭头字形 |
-| `dev8 / arp-ui-vector` | `light.dir` 方向行（demand 614）的矢量适配 |
+| `dev8 / arp-ui-vector` | `light.dir` 方向行的矢量适配（demand 614 → 425，地板随之落到 432） |
 
 | gate | 条数 | owner 槽位 | contract | 实测到的欠账 |
 |-----|-----|-----------|---------|------------|
 | `numeric-size` | 1 | dev7 / arp-ui-integrate | 10.115 | 一套 axis 列两种下限：color 行的 `_ARPCell` 声明 `AXIS_FIELD_W` 56 px，direction 行的 `VectorField` 声明 `arp_vector` 的 52 px |
-| `wheel` | 2 | dev7 / arp-ui-integrate、dev3 / arp-ui-tooltip-gate | 10.113 | `advanced_render.py:1306` 裸 `QCheckBox`、`material_editor.py:730` 裸 `QCheckBox` |
+| `wheel` | 2 | dev7 / arp-ui-integrate、dev3 / arp-ui-tooltip-gate | 10.113 | `advanced_render.py:1334` 裸 `QCheckBox`、`material_editor.py:730` 裸 `QCheckBox` |
 
 合并顺序那道真问题已经由代码回答，所以它从账上消失了：`arp-ui-tipcomposite` 把删除三段散文与
 引入 `arp_strings` 放在同一个提交里落地，`arp-ui-integrate` 那份 `advanced_render.py` 里
 `self._note_labels`、`INERT_NOTES` 与 `MASTER_OFF_NOTE` 全部不再存在，探针实测 0 个可见散文
-QLabel、0 个 `arpRule_` 框。同一次合并付掉的还有 `tooltip`（189 条提示全部回到 80 以内）、
+QLabel、0 个 `arpRule_` 框。同一次合并付掉的还有 `tooltip`（本树实测 192 条提示全部回到 80 以内，最长 69 字符）、
 `display-token`（两个下拉打印 PCF/PCSS/VSM 而 `itemData` 仍存小写）与 `spin-arrow`
 （值框改走 `icons.ThemedDoubleSpinBox`，矢量单元由同框的 `_ARPStepStrip` 代画一对箭头）——
 `PendingAllowListTest` 正是为了这一刻才反向核查每一条：账还在而缺陷已修，那行就红。
@@ -9623,44 +9659,50 @@ wheel-safe 子类（override `wheelEvent` 调 `ignore()`，再落一个 `Qt.Stro
 认领这个文件，所以它继续挂在 dev3 名下而不是随面板重写一起关掉。
 
 **门禁自查。** 本节改的是 `docs/CONTRACT.md` 与 `tests/test_arp_ui_rules.py`，一行产品代码都没
-动。仪器自己跑一遍：`py -3.11 tests/selftest.py --suite test_arp_ui_rules --budget 300` 是
-47 例 / 41 pass / 6 blocked-skip / 0 fail，本机 3.3 s；相邻三套同过（`test_static_checks`、
-`test_advrender_panel`、`test_static_rules` 合跑 183 pass / 0 fail / 4 skip，那 4 条 skip 是
-`test_static_rules` 里既有的、不带 owner 的跳，不进账表，已按形状报给本轮 owner 而不是本节
-新造的）。按 10.93 跑 `py tools/_rename.py --gate`：判决与 main checkout 上跑出来的是同一条
-（86 句离开、620 句到达、23 个文件），漂移在 `theme.py` 与 `viewport_tab.py` 的字句里，是本轮
-别人落的，既不由本节引起也不由本节修；`tests/test_model_strings.py` 60 例全过，
+动。仪器自己跑一遍：`py -3.11 tests/selftest.py --suite test_arp_ui_rules --budget 300` 仍是
+47 例，本树报 `TOTAL 50 pass, 0 fail, 0 error, 2 skip (2 blocked)`——那 2 条 blocked 就是第四段
+账表里的 `numeric-size` 与 `wheel`（旧版本节的"41 pass / 6 blocked-skip"是账还没清时的读数）；
+相邻三套同过（`test_static_checks`、`test_advrender_panel`、`test_static_rules` 合跑
+201 pass / 0 fail / 0 skip，旧版本节的"183 pass / 4 skip"里那 4 条既有跳已经随上游落地清空）。
+按 10.93 跑 `py tools/_rename.py --gate`：这道门禁随对外文案实时漂移，本文件不替它抄快照——
+10.100 已经写明要哪一头的数就自己读判决行，本树这一遍报"93 句离开 / 655 句到达 / 24 个文件"，
+红的是未签的漂移而不是档案过期；`tests/test_model_strings.py` 60 例全过，
 `FROZEN_FINGERPRINT` 仍是 `fe5c0f5795d7c22d`，所以 10.98 的再冻结不需要随本节落地。
 
 **验收是看图，不是数数。** `py -3.11 tools/arp_ui_shot.py --out cache/arp_ui_fix/shots_dev1
 --widths 360,420,473 --height 780 --full --rows --popups` 三段都报
-`screen secondary DELL U2412M | mapped False`，viewport 324 / 384 / 437、over viewport 4/50、
-hidden 0、body 614x2560，与第一段那张表逐字对得上。图上看：`full_w360.png` 里四条 colour
-行的 Y/Z 格确实被剪在视口之外，底部三段散文照旧印着（这就是 `prose` 那三条欠账），
-`Filter` 一格显示小写 `pcf`、`popup_mode.png` 三格 `pcf / pcss / vsm`（`display-token` 两条），
-`row_float.png` 的箭头格是一段带中缝的空白而框已经摆好（`spin-arrow` 一条）。另跑一张
+`screen secondary DELL U2412M | mapped False`，本树实测是 viewport 432 / 432 / 437、
+over viewport 0/50、hidden 0、body 432x2534（473 档 437x2534）——360 与 420 两档的画面是
+468x780 的同一张图，旧版本节的"viewport 324 / 384 / 437、over viewport 4/50、body 614x2560"
+是地板落地前的读数，作废。图上看：`full_w360.png` 里没有一条行被剪（`clipped_right` 空、
+`rows_hidden 0`），底部三段散文不在图上（`prose` 那三条欠账已清），`Filter` 一格显示大写
+`PCF`、`popup_mode.png` 三格 `PCF / PCSS / VSM` 而 `itemData` 仍是小写（`display-token` 两条），
+`row_float.png` 的箭头由 `_ARPStepStrip` 画出一对箭头（`spin-arrow` 那条已清）。另跑一张
 `--widths 700`（viewport 664）作对照：`over viewport 0/50, fits_all True`，规则 1 的"放得下"
-那一半也在图上成立。一处必须写下来的不一致：值框 110/116/123/129 的四种宽度是 docked 614 视口
-上的形状，在 664 视口下 float 值框看着几乎同宽，真正刺眼的是 count 与 combo 框铺满整行而 float
-框只占右侧一格——所以 rule 7 的可见形状随视口变，本节断言抓的是 `minimumWidth() == 0` 这个
-不随视口变的事实，而不是某一张图里的观感。
+那一半也在图上成立。一处必须写下来的不一致：值框如今收敛到一个 124 px 的下限，但 count 与
+combo 框仍铺满整行而 float 框只占右侧一格——所以 rule 7 的可见形状随视口变，本节断言抓的是
+每个角色的 `minimumWidth()` 这个不随视口变的事实，而不是某一张图里的观感。
 
 ## 10.116 面板的行宽是它的下限而不是愿望：地板按实测 demand 推导，被它挤掉的一边由 balance_note 点名
 
 **本节立的是一条下限的算法，不是一个数字。** 投诉是"控件一直延伸到窗口可见区域之外，右边被切掉
 了"。原因不是比例：`AdvancedRenderTab` 把 50 行参数装在一个**关掉了横向滚动条**的 `QScrollArea`
 里，所以一行要得比视口宽时不会滚出那条控件，而是当场被截断；而 `QScrollArea.minimumSizeHint()`
-报的是它自己的边框，从不报它装着什么。本机实测（`windows` 平台、副屏 DPR 1.0、`mapped False`）：
-面板整体答 `minimumSizeHint` **48 px**，同一时刻它最宽的一行要 **614 px**（`light.dir`）。于是任何
-问"这块面板至少要多宽"的东西——dock、splitter、截图工具——拿到的都是 48，缺陷对读者是隐形的。
+报的是它自己的边框，从不报它装着什么。缺陷成形时的实测（`windows` 平台、副屏 DPR 1.0、
+`mapped False`）是面板整体答 `minimumSizeHint` 48 px、同一时刻它最宽的一行要 614 px（`light.dir`）；
+这对数在本树上已经读不到了，因为本节自己把它修掉了：地板落地之后裸面板答 468 px（写出来的
+444 地板加面板自己的 24 px 边距），`row_floor_width()` 444、`scroll.minimumSizeHint()` 仍是
+24 px——机制没变，滚动区照旧只报自己的 chrome，只是它装着的东西现在被写进了 `minimumWidth`。
+问"这块面板至少要多宽"的东西如今拿到的是 468，而不是 48。
 
 **地板从量出来的 demand 推出来，代码里不许出现 432 这个字面量。**
 `AdvancedRenderTab.row_floor_width()`（`atreeviewer/ui/advanced_render.py`）读的是
 `host.minimumSizeHint().width()`——面板此刻真正装着的行的宽度，含正在显示的那条 note——再加上
 滚动区自己吃掉的部分：`2 * frameWidth()`（本面板 `NoFrame` + `border: none`，实测 0）与
 `verticalScrollBar().sizeHint().width()`（主题给的是 12，实测 12）。写死的数字会在下一次改动里
-变成谎话：dev8 正在把 `light.dir` 那一行改成矢量控件，本节的地板必须跟着 demand 一起降下来，
-而不是把 432 留在原地继续占地方。方向也是单边安全的：宁可多留 12 px，少留 12 px 就又是裁剪。
+变成谎话：dev8 把 `light.dir` 那一行改成矢量控件之后 demand 从 614 落到 425，地板跟着降到
+432（被三条 colour 行接住），而不是把 432 留在原地继续占地方。方向也是单边安全的：宁可多留
+12 px，少留 12 px 就又是裁剪。
 
 **地板写在滚动区上，不是写在 dock 上。** 这样帧、竖向滚动条、tab 自己的 24 px 留白都由 Qt 的布局
 加总，而不是在这里猜。实测链条：demand 432 → `scroll.minimumWidth()` 444 → 面板
@@ -9671,21 +9713,27 @@ hidden 0、body 614x2560，与第一段那张表逐字对得上。图上看：`f
 `max` 之后这一遍什么都不改。
 
 **裸面板的实测（`py -3.11 tools/arp_ui_shot.py --widths 300,360,420,473 --height 780 --full
---rows`，同一份参数跑两遍，差别只有本节的地板）：**
+--rows`，本树跑一遍；"地板前"一列不是另跑一遍无地板的树读出来的，那需要把本节的地板拆掉，
+它是把同一份清单里 50 行的 demand 对 `W - 36` 逐行数的，10.114 的 chrome 关系）：**
 
 | 请求宽度 | 地板前 viewport | 地板前 over viewport | 地板后 viewport | 地板后 over viewport | 地板后交付尺寸 |
 |---|---|---|---|---|---|
-| 300 | 264 | **32/50** | 432 | **0/50** | 468x780（拒绝） |
-| 360 | 324 | **4/50** | 432 | **0/50** | 468x780（拒绝） |
+| 300 | 264 | **36/50** | 432 | **0/50** | 468x780（拒绝） |
+| 360 | 324 | **32/50** | 432 | **0/50** | 468x780（拒绝） |
 | 420 | 384 | **4/50** | 432 | **0/50** | 468x780（拒绝） |
-| 473 | 437 | **4/50** | 437 | **0/50** | 473x780（接受） |
+| 473 | 437 | **0/50** | 437 | **0/50** | 473x780（接受） |
 
-`viewport = W - 36` 那条关系（10.114）仍然成立，只是它现在作用在被拒绝之后的 W 上。四张
-`view_w*.png` 字节相同（sha256 `19762fc71c3e702c...`），因为四个请求都被拒成了同一个尺寸；
-`body_w*.png` 的 sha256 仍是 `d728381b15aa70ed...`，与 10.114 表里那一串相同——地板没有重画 body
-一个像素，它改的是"这块面板被允许被站成多窄"。清单里 `over panel` 仍报 32 与 4，那是拿**请求宽度**
-比 demand 的旧口径，它现在读作"这个请求被拒了"，而不是"这些行被切了"；判裁剪的是
-`over viewport` 与 `clipped_right`，两者归零。
+"地板前 over viewport"逐格核对：demand > 264 的行有 36 条、demand > 324 的有 32 条、demand >
+384 的有 4 条（三条 colour 432 + `light.dir` 425）、demand > 437 的为 0。上一版那列写的
+32/4/4/4 是地板落地前旧 demand 分布下的读数，行序已经错位，作废。
+`viewport = W - 36` 那条关系（10.114）仍然成立，只是它现在作用在被拒绝之后的 W 上。三张被拒的
+`view_w300/w360/w420.png` 字节相同（sha256 `1b245db80235204a...`），因为三个请求都被拒成了
+同一个 468x780；被接受的 `view_w473.png` 是 473x780，不可能与它们同串。`body_w*.png` 同理：
+300/360/420 三张同为 `ba43be3205b01020...`，473 一张是 `b292064e969974fe...`（437 px 宽）——
+`sha256sum cache/truth6b/shots4/*.png` 随时可以算回。地板没有重画被拒三档的 body 一个像素，
+它改的是"这块面板被允许被站成多窄"。清单里 `over panel` 在四档上分别报 **32 / 32 / 4 / 0**，
+那是拿**请求宽度**比 demand 的旧口径，它现在读作"这个请求被拒了"，而不是"这些行被切了"；
+判裁剪的是 `over viewport` 与 `clipped_right`，两者在四档上全部归零。
 
 **装进 dock 的四种布局（4 块面板真实挂载，逐模式走 `set_layout_mode` 的一次性探针——草稿且未跟踪，
 同本节其余探针一样；`mapped False`，副屏 DPR 1.0。tabs 档里那组 828 / 468 / 444 / 432 由
@@ -9736,35 +9784,46 @@ holds, 108 px more than the arrangement offered it; 108 px of width was taken fr
 从行里推导的，我会重新推导它"；`_apply_content_floor` 见到盖了章的区域就照面板当前的推导值走，
 `max` 只留给没盖章的作者钉值。推导的时机是需求变化的时机——`showEvent`、重建、以及 `host` 自己的
 `LayoutRequest`（`AdvancedRenderTab.eventFilter` 里 `layout().activate()` 之后重算），不是只有开窗那一次。
-实测（1280x800 tabs，viewport 与 ARP 同开，本树）：展开 floor 444 / 面板 468 / dock 468，全部折起
-floor 92 / 面板 116 / dock 116，折过再展开回到 444 / 468 / 468；`atvFloorClaim` 一路跟着推导值走
+实测（1280x800 tabs，viewport 与 ARP 同开，本树）：展开 floor 444 / 面板 468 / dock 473（468 是面板
+自己的最小值，473 是 tabs 组分给它的宽），全部折起 floor 92 / 面板 116 / dock 仍 473，折过再展开
+回到 444 / 468 / 468（dock 仍 473）；`atvFloorClaim` 一路跟着推导值走
 444 → 92 → 444，`atvFloorBase` 全程 `None`，每一相位的 viewport 都不小于 `host.minimumSizeHint().width()`。
 
 **被框架自己吞掉的 ask 也要说话。** 原来只有"地板压过排布的报价"才写 note；integrate 把行收窄之后
 dock 下限（468）落到 tabs 报价（473）之下，于是 `resizeDocks(144)` 被 Qt 就地夹回原样——没有 resize
 事件、没有 replay、什么也没说。现在 `DockManager` 在自己拥有的窗口上包一层 `resizeDocks`
 （`_watch_caller_asks`），把调用方要的数记进 `_caller_asks`，`_refusal_note` 拿落地的宽度同它比：只要
-那个 ask 还没被满足，note 就在，并且点名被拒的数（实测 `'advanced_render:1' was asked by a caller to be
-144 px of width and stands at 473 px ... 468 px of that is the minimum 'advanced_render:1' refuses to give
-up`）。note 另有一条存续规则：写下它的那一相位把 `(side, floors, asks)` 记进 `_note_anchors`，随后那次
+那个 ask 还没被满足，note 就在，并且点名被拒的数。实测（1280x800 `split_h`，`resizeDocks([arp],[144],
+width)` 落进下一次结算，逐字）：`'advanced_render:4' was asked by a caller to be 144 px of width and
+stands at 468 px: the ask never reached the screen, and what is on it is the arrangement's own split;
+468 px of that is the minimum 'advanced_render:4' refuses to give up, so an ask under it is answered
+with the floor and not with the ask`。id 是 `advanced_render:4`，不是旧引里的 `advanced_render:1`——出厂
+顺序把 ARP 排在第 4 个 dock；"stands at 468 px" 量在 `split_h`。`tabs` 档——旧引 "stands at 473 px"
+暗示的那一档——量不到这句话：ask 照记进 `_caller_asks`，第一次结算之后被丢掉，`balance_note()` 全程
+空串（本树实测 1.2 s 不变）。点名只在结算真的动过这组 dock 的档位里说得出话，这是这套机制在 `tabs`
+上还做不到的部分。note 另有一条存续规则：写下它的那一相位把 `(side, floors, asks)` 记进 `_note_anchors`，随后那次
 只用来确认"排布已经回来了"的 replay 若三样都没变就保留这句话，而不是把唯一的报告清掉。
-地板跟着折起之后，同一个 `resizeDocks(144)` 仍然落不到屏上，但拒它的换成了排布自己的记录而不是
-行宽下限，note 里那句"the minimum ... refuses to give up"随之不再出现（本树实测折起后只剩
-"the ask never reached the screen"那一支）——话说的是当下的账，不是记下时的账。
+地板跟着折起之后（`split_h` 同景），`resizeDocks(144)` 这一回真的落上去了——floor 92 < 144，本树实测
+第一拍 dock 就站上 144——但下一次结算又把它拿回去，排布按自己的份额把 ARP 放回 238。拒它的换成
+排布自己的记录而不是行宽下限，note 里那句"the minimum ... refuses to give up"随之不再出现，只剩
+"the ask never reached the screen"那一支，并且换成指着当下的账说：`'advanced_render:4' was asked by a
+caller to be 144 px of width and stands at 238 px: the ask never reached the screen, and what is on it
+is the arrangement's own split`——话说的是当下的账，不是记下时的账。
 
 **没有覆盖到什么。**
 
 1. 只管**宽度**。竖向仍然是滚动面板：地板不保证一行在 158 px 高的 dock 里全部可见（`split_v` 实测
    就是这个高度），那是高度轴的账，本节不动它，也不动"保留竖向滚动、横向条继续关着"这条既有约束。
-2. 不替任何一行**减宽**。614 是今天的测量值，不是本节批准的额度；dev8 把 `light.dir` 改小之后，
-   地板自动跟着降，`over viewport` 的判据不变。反过来，谁把某一行改宽，地板就替他涨，代价按上面
-   那张表落在窗口最小值上。
+2. 不替任何一行**减宽**。432 是今天的测量值（三条 colour 行），不是本节批准的额度；dev8 把
+   `light.dir` 从 614 改到 425 之后地板自动跟着降，`over viewport` 的判据不变。反过来，谁把
+   某一行改宽，地板就替他涨，代价按上面那张表落在窗口最小值上。
 3. 不解决**窗口装不下**的情况。四块面板在 1366x768 的笔记本上排不进一条 `split_h` 链，本节的答
-   案是"窗口长到 1623 / 状态栏说明谁要这 650"，不是"把控件裁掉"。要回到小窗口就收起 tab。
+   案是"窗口长到 1441 / 状态栏说明谁要这 468"，不是"把控件裁掉"。要回到小窗口就收起 tab。
 4. 不覆盖**别人家的面板**。地板认的是"关掉横向条 + widgetResizable 的滚动区"这一组合；一块允许横向
    条的面板已经自己报错了（那条条就是报告），本节不替它写地板，`_release_floor` 还会把它先前被
-   写进去的下限**退回**作者原来的值，而不是留在 626。
-5. 数字是**逻辑像素、副屏 DPR 1.0**（10.114）。同一块面板在主屏 DPR 1.75 上占 1138 设备像素，别把
+   写进去的下限**退回**作者原来的值，而不是留在 444。
+5. 数字是**逻辑像素、副屏 DPR 1.0**（10.114）。同一块面板在主屏 DPR 1.75 上占 819 设备像素
+   （468 x 1.75），别把
    两屏的数混着用。
 6. 本节不新增门禁文件；守住这条下限的五例在 `tests/test_ui_docks.py`
    （`TestPanelWidthFloor`：原有三例，另加"最宽的那几块离屏→一次真正的 hide/show→回到屏上"的推导跟随，
