@@ -245,6 +245,11 @@ class StaticCheckTest(unittest.TestCase):
         # chevron and the row count are painted marks a sheet has no property to ask for, and it is
         # the ui half of the ARP panel's row list rather than a general container.
         "atreeviewer/ui/arp_sections.py": "dev5: the ARP section headers, their bars, chevrons and counts",
+        # dev11's three-component row for that panel.  The width argument only closes if one
+        # stepper serves all three fields, and a stepper has to be painted -- QStyleSheetStyle
+        # delegates the arrow to metrics this theme does not reach -- so the file owns a paintEvent
+        # and a grab is the only evidence that the mark landed (CONTRACT.md 10.32).
+        "atreeviewer/ui/arp_vector.py": "dev11: the ARP triple field and its shared painted stepper",
         "atreeviewer/ui/hierarchy_outline.py": "dev3: the outliner model, delegate, tree and tab",
         # CONTRACT.md 10.32: the icons QSS cannot produce.  Painting a QPixmap and re-putting it on
         # the widgets that lose it (a dock title button, a combo arrow, a spin box arrow) is the
@@ -267,6 +272,10 @@ class StaticCheckTest(unittest.TestCase):
         # marks, so the only evidence that one landed is a grab of the widget that draws it
         # (CONTRACT.md 10.44), and a grab needs the binding.
         "tests/test_arp_sections.py": "dev5: grabs the ARP section headers and spin arrows offscreen",
+        # dev11's suite for that row.  Same reason as the heading suite: the claims are a painted
+        # mark and a laid-out width, so the evidence is a grab and a live widget rather than a
+        # string comparison.
+        "tests/test_arp_vector.py": "dev11: grabs the ARP triple field and its stepper offscreen",
         # dev6's launch warm-up.  The gate being tested lives in the pump of a widget, so the
         # case has to host a real tab offscreen: the binding is how it reaches that tab's
         # show/step doors, and nothing in the suite imports Qt for convenience.

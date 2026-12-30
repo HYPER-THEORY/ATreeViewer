@@ -194,9 +194,22 @@ HINT_JARGON = (
 #: echo is the first width to reclaim -- but a bare ``Enable`` on six different rows, or a bare
 #: ``Shadow`` where cast and receive are two different switches, is a shorter label that stopped
 #: being true.  Anything outside this table has to be an echo the panel can genuinely afford.
+#:
+#: The three colour/curve rows below were echoed away by the shortening pass and came back,
+#: with the spacing measured on the real panel (``tools/arp_ui_shot.py``, secondary screen
+#: DELL U2412M at DPR 1.0, tab 420x780, unmapped, row pitch 42 px, scroll viewport 384x756 px
+#: over a 614x2560 px body).  Each entry says which row it would collide with and how far away
+#: that row actually is, because "far enough to be off screen" is exactly the claim a reviewer
+#: has to be able to falsify.
 LABEL_ECHOES = {
     "enable": ("advanced", "render"),
     "ground.enable": ("ground",),
+    # "Colour" alone repeats light.color, 329 px of body below (this row's label sits at body
+    # y 154, that one at 483) -- inside the 756 px one screenful shows -- so the two rows read
+    # as one control twice.  The section word costs 7 characters and 39 of the column's 150
+    # pixels -- "Ground Colour" measures 79 px, "Light Colour" 65 px -- and it is the only thing
+    # that tells the rows apart.
+    "ground.color": ("ground",),
     "ground.offset": ("ground",),
     "ground.shadow": ("ground",),
     "ground.ao": ("ground",),
@@ -205,6 +218,13 @@ LABEL_ECHOES = {
     "gtao.enable": ("gtao",),
     "dfao.enable": ("dfao",),
     "taa.enable": ("taa",),
+    # The other half of that pair: 329 px and one heading above it, co-visible at every dock
+    # height the panel ships at.  "Light Colour" is 12 characters, under the 150 px column.
+    "light.color": ("light",),
+    # The section here is "Anti-Aliasing and Tone Mapping", and the row that has to say which
+    # curve it picks is the one under a heading that also names an anti-aliaser.  "Curve"
+    # alone is a shape, not a control; "Tone Curve" is 10 characters.
+    "tone.operator": ("tone",),
 }
 
 
@@ -226,6 +246,185 @@ def _echoing_words(label, title):
             if len(top) >= 3 and (word == top or word.startswith(top) or top.startswith(word)):
                 out.add(word)
     return tuple(sorted(out))
+
+
+#: Where the panel keeps its geometry.  ``tests/test_static_checks.py`` keeps Qt out of the
+#: self test path and this suite runs headless inside contract 10.8's budget, so the two modules
+#: below are read as source rather than imported.  The pixel distance a repeated label has to
+#: clear is a property of the file that lays the rows out; writing it here is how a guard ends up
+#: measuring a panel that no longer exists.
+REPO_DIR = os.path.dirname(os.path.dirname(os.path.dirname(PACKAGE_DIR)))
+PANEL_SOURCE = os.path.join(REPO_DIR, "atreeviewer", "ui", "advanced_render.py")
+MATERIAL_SOURCE = os.path.join(REPO_DIR, "atreeviewer", "ui", "material_editor.py")
+THEME_SOURCE = os.path.join(REPO_DIR, "atreeviewer", "ui", "theme.py")
+
+#: The name column the owner pinned ``params.LABEL_LIMIT`` against, and the width
+#: ``advanced_render.ROW_LABEL_W`` now ships.  It is pinned to the material editor's own
+#: ``ROW_LABEL_W`` rather than to a number this file likes: two parameter panels that put a row's
+#: name in columns of different widths are one design with two measures, and the guard below
+#: reads both files so a drift in either one is caught here rather than in a screenshot.
+LABEL_COLUMN_DESIGN_PX = 150
+
+
+def _source_assignments(path, names):
+    # type: (str, tuple) -> dict
+    """Module-level ``name = value`` nodes from ``path``, for the ``names`` asked for."""
+    with open(path, "rb") as handle:
+        tree = ast.parse(handle.read().decode("ascii"), filename=path)
+    found = {}
+    for node in tree.body:
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+            continue
+        target = node.targets[0]
+        if isinstance(target, ast.Name) and target.id in names:
+            found[target.id] = node.value
+    missing = sorted(set(names) - set(found))
+    if missing:
+        raise AssertionError("%s assigns none of %s" % (
+            os.path.basename(path).replace("\\", "/"), ", ".join(missing)))
+    return found
+
+
+def _string_literals(path):
+    # type: (str) -> set
+    """Every ``str`` literal ``path`` carries, as the parser saw it.
+
+    The AST, not the file text: a comment that quotes a label to explain why the label is not
+    copied there must not fail a guard whose whole subject is copied labels.
+    """
+    with open(path, "rb") as handle:
+        tree = ast.parse(handle.read().decode("ascii"), filename=path)
+    return set(node.value for node in ast.walk(tree)
+               if isinstance(node, ast.Constant) and isinstance(node.value, str))
+
+
+def _source_int(node, constants):
+    # type: (object, dict) -> int
+    """An integer literal, a name in ``constants``, or arithmetic over those.
+
+    Deliberately narrow.  ``ROW_H`` is ``theme.CONTROL_H + 2 * theme.SPACING + 2`` and
+    ``ROW_LABEL_W`` is a literal, and anything richer means the number this guard divides by
+    has stopped being a layout constant.  ``eval`` is not used: a source file is data here.
+    """
+    if isinstance(node, ast.Constant) and isinstance(node.value, int):
+        return int(node.value)
+    if isinstance(node, ast.Name) and node.id in constants:
+        return int(constants[node.id])
+    if isinstance(node, ast.Attribute) and node.attr in constants:
+        return int(constants[node.attr])
+    if isinstance(node, ast.BinOp):
+        left = _source_int(node.left, constants)
+        right = _source_int(node.right, constants)
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.Mult):
+            return left * right
+    raise AssertionError("UI geometry is not arithmetic on constants (%s)"
+                         % type(node).__name__)
+
+
+def _first_call_args(path, callee):
+    # type: (str, str) -> set
+    """What ``path`` hands the first argument of every ``.<callee>(...)`` call."""
+    with open(path, "rb") as handle:
+        tree = ast.parse(handle.read().decode("ascii"), filename=path)
+    out = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if node.func.attr != callee or not node.args:
+            continue
+        arg = node.args[0]
+        if isinstance(arg, ast.Name):
+            out.add(arg.id)
+        elif isinstance(arg, ast.Attribute):
+            owner = arg.value.id if isinstance(arg.value, ast.Name) else "?"
+            out.add("%s.%s" % (owner, arg.attr))
+        elif isinstance(arg, ast.Constant):
+            out.add(repr(arg.value))
+        else:
+            out.add(type(arg).__name__)
+    return out
+
+
+def _panel_geometry():
+    # type: () -> tuple
+    """``(row pitch px, name column px)`` as the shipped panel lays its rows out.
+
+    Three facts read out of ``atreeviewer/ui/advanced_render.py``: a row host is
+    ``setFixedHeight(ROW_H)``, the scroll body is ``setSpacing(theme.SPACING)`` and the name
+    label is ``setFixedWidth(ROW_LABEL_W)``.  Built live on the secondary screen those give
+    36 + 6 = 42 px of pitch, which is what consecutive row tops measured (shadow.samples at
+    body y 798, shadow.radius at 840), plus 28 px for every section heading a pair straddles
+    and 7 px for every rule under a heading.  Ignoring the heading is deliberate: it makes the
+    number the guard divides by the conservative half of the real distance.
+    """
+    theme_values = {name: _source_int(node, {}) for name, node in
+                    _source_assignments(THEME_SOURCE, ("CONTROL_H", "SPACING")).items()}
+    panel = _source_assignments(PANEL_SOURCE, ("ROW_H", "ROW_LABEL_W"))
+    heights = _first_call_args(PANEL_SOURCE, "setFixedHeight")
+    widths = _first_call_args(PANEL_SOURCE, "setFixedWidth")
+    spacings = _first_call_args(PANEL_SOURCE, "setSpacing")
+    if "ROW_H" not in heights:
+        raise AssertionError("the panel no longer fixes a row to ROW_H (it passes %s), so the "
+                             "pitch below is a guess" % sorted(heights))
+    if "ROW_LABEL_W" not in widths:
+        raise AssertionError("the panel no longer fixes the name column to ROW_LABEL_W "
+                             "(it passes %s), so the label budget has no column" % sorted(widths))
+    if "theme.SPACING" not in spacings:
+        raise AssertionError("the panel no longer spaces its body by theme.SPACING (it passes "
+                             "%s), so rows are not ROW_H + SPACING apart" % sorted(spacings))
+    row_h = _source_int(panel["ROW_H"], theme_values)
+    column = _source_int(panel["ROW_LABEL_W"], theme_values)
+    return row_h + int(theme_values["SPACING"]), column
+
+
+#: One screenful of the panel's body, measured live: the capture harness's default tab
+#: (``tools/arp_ui_shot.py`` DEFAULT_HEIGHT 780, secondary DELL U2412M at DPR 1.0, the window
+#: armed ``WA_DontShowOnScreen`` so it maps on no screen) hands the scroll area a 384x756 px
+#: viewport over a 614x2560 px body.  About a third of the panel is on screen at once, which is
+#: what a row pair has to beat to be safely identical.  The height is 756 and not the 781 a
+#: run before CONTRACT.md 10.114's rewrite reported: a mapped top-level carries a Windows frame
+#: and a title bar, so the old capture measured a viewport the product never has.
+PANEL_SCREEN_PX = 756
+
+#: The whole box of a colour row, in logical pixels: :class:`_VectorField`'s own
+#: ``minimumSizeHint`` on the merged tree -- three :data:`AXIS_FIELD_W` cells, one
+#: :data:`SPIN_STRIP_W` arrow column and two :data:`_FRAME_W` borders, measured 185 px on the
+#: secondary screen at DPR 1.0.  A float field pinned wider than this stops sharing the row's
+#: middle with its slider.  This is the ceiling, not the pin.
+#:
+#: It used to read ``COLOUR_FIELD_PX = 133`` and to be called the colour row's *component* box,
+#: which is what ``arp-ui-labels`` pinned its float field to.  Measured on that branch's own
+#: panel the component box of ``ground.color`` was 120 px, not 133, and the colour row has since
+#: become a :class:`_VectorField` whose component box is 56 px, so the 133 was never a copy of
+#: anything and its referent no longer exists.
+VECTOR_FIELD_PX = 185
+
+#: The widest a float row's own field ever wants to be, measured across all 28 float rows on the
+#: merged tree: 106 px at one decimal place, 112 at two, 118 at three and 124 at four
+#: (``ground.offset`` and ``shadow.vsm_min_variance``).  Pin a row's field narrower than this and
+#: the panel is pinning it below what the table asks for.
+FLOAT_FIELD_FLOOR_PX = 124
+
+#: Labels the table ships more than once that the screen rule does NOT clear, carrying the
+#: pitch-derived distance recorded when the pair was argued.  The reviewer's pass accepted
+#: these five bare nouns on the strength of the heading each row sits under; measured, they are
+#: all inside one screenful and the screen rule alone would not have saved them -- the live
+#: body gaps were Power 238 and 280 px, Radius 686, Samples 770, Steps 602, against the 329 px
+#: that sank the two "Colour" rows.  They are not the same case: ``Colour`` is the heading's own
+#: noun read twice (a colour of ground, a colour of light), so the pair names one control twice,
+#: while ``Power`` is a strength scalar three algorithms each legitimately own and no section
+#: carries two of them.  The recorded distance is a floor, not a note: bring two of these rows
+#: closer together and the guard fails instead of quietly agreeing.
+LABEL_REPEATS = {
+    "Power": 210,
+    "Steps": 546,
+    "Radius": 630,
+    "Samples": 714,
+}
 
 
 class TableModelTest(unittest.TestCase):
@@ -302,9 +501,10 @@ class TableModelTest(unittest.TestCase):
     def test_labels_and_descriptions_are_real_sentences(self):
         """Each row carries a name the column fits, a blurb the tooltip fits, and a record.
 
-        Three sentences per row, three different jobs: ``label`` is the control's name in a
-        column about 118 pixels wide, ``hint`` is what the tooltip says while a person drags,
-        and ``description`` is the measurement record the CLI answers with and no widget prints.
+        Three sentences per row, three different jobs: ``label`` is the control's name in the
+        column the owner pinned at 150 pixels wide, ``hint`` is what the tooltip says while a
+        person drags, and ``description`` is the measurement record the CLI answers with and no
+        widget prints.
         """
         by_group = {}
         for item in params.ARP_PARAMS:
@@ -319,6 +519,9 @@ class TableModelTest(unittest.TestCase):
             self.assertLessEqual(len(item.label), params.LABEL_LIMIT,
                                  item.name + " label is too wide for the name column: "
                                  + item.label)
+            # Uniqueness inside one section, which is the half a heading can settle.  Two rows
+            # in different sections can still carry one word -- that half is the panel-wide
+            # guard below, and it is the half that let "Colour" land twice.
             seen = by_group.setdefault(item.group, {})
             self.assertNotIn(item.label, seen,
                              "%s and %s share the label %r inside the %s section"
@@ -403,11 +606,15 @@ class TableModelTest(unittest.TestCase):
     def test_a_label_does_not_repeat_the_heading_printed_above_it(self):
         """The section title sits on the row's top edge, so a label that restates it buys nothing.
 
-        Twenty-six of the fifty did -- "Ground Colour" under Ground Plane, "GTAO Radius" under
-        GTAO, "Contact Length" under Contact Shadow -- and the name column is about 118 pixels
-        wide, which is the whole cost of the repetition.  An echo has to be argued for in
+        Twenty-six of the fifty did -- "Lighting Intensity" under Lighting, "GTAO Radius" under
+        GTAO, "Contact Length" under Contact Shadow -- and the name column is the 150 pixels the
+        owner pinned (``advanced_render.ROW_LABEL_W``, the same width the material editor ships),
+        which is the whole cost of the repetition.  An echo has to be argued for in
         ``LABEL_ECHOES`` rather than shipped, and the argument is checked to still be true, so a
-        label that stops echoing cannot leave a dead allowance behind.
+        label that stops echoing cannot leave a dead allowance behind.  Two of the cut rows came
+        straight back: shortened to a bare "Colour" they read as one control twice on a single
+        screen, which is what the table's measured spacing entry for ``ground.color`` is there to
+        keep from happening again.
         """
         dead = sorted(set(LABEL_ECHOES) - set(params.ARP_PARAM_NAMES))
         self.assertEqual([], dead, "an echo allowance names a row the table no longer has")
@@ -422,8 +629,151 @@ class TableModelTest(unittest.TestCase):
             if allowed:
                 self.assertTrue(echo, "the allowance for %s hides no echo any more" % item.name)
 
+    def test_a_repeated_label_sits_out_of_sight_of_its_twin(self):
+        """The name column reads as one control, so a repeated label has to be unreachable.
+
+        Labels were only compared inside a section, which is exactly how the shortening pass
+        put "Colour" on ``ground.color`` and ``light.color``: two headings, one word, 329 px of
+        body apart inside the 756 px one screenful shows.  This guard walks the whole panel.
+
+        The pitch comes from :func:`_panel_geometry` -- ``ROW_H`` 36 plus ``theme.SPACING`` 6,
+        which is 42 px and is what consecutive row tops measured on the built panel -- and a
+        pair counts as unreachable when the rows that carry it sit more than ``PANEL_SCREEN_PX``
+        apart.  Anything nearer needs its label listed in ``LABEL_REPEATS`` at the distance it
+        was argued at, and that listing is a floor rather than a note.  The nearest pairs today,
+        measured in body pixels between the rows themselves: Power 238 and 280, Steps 602,
+        Radius 686, Samples 770, Resolution 1050.  Only ``Resolution`` clears the screen rule on
+        its own, so the other four are the tolerances this test carries, and each of them is
+        saved by its heading rather than by distance -- an argument about the copy, which is why
+        it is written down instead of being derived.
+        """
+        pitch, column = _panel_geometry()
+        self.assertEqual(LABEL_COLUMN_DESIGN_PX, column,
+                         "the name column is %d px, not the %d px the label budget and "
+                         "params.LABEL_LIMIT were written against"
+                         % (column, LABEL_COLUMN_DESIGN_PX))
+        carriers = {}
+        for index, item in enumerate(params.ARP_PARAMS):
+            carriers.setdefault(item.label, []).append((index, item.name, item.group))
+        repeated = dict((label, rows) for label, rows in carriers.items() if len(rows) > 1)
+        stale = sorted(set(LABEL_REPEATS) - set(repeated))
+        self.assertEqual([], stale,
+                         "LABEL_REPEATS argues for %s, which no two rows share any more"
+                         % ", ".join(stale))
+        for label, rows in sorted(repeated.items()):
+            names = ", ".join(name for _, name, _ in rows)
+            nearest = min(pitch * (rows[i + 1][0] - rows[i][0])
+                          for i in range(len(rows) - 1))
+            groups = [group for _, _, group in rows]
+            self.assertEqual(len(set(groups)), len(groups),
+                             "%r is carried by %s inside one section, where the heading cannot "
+                             "tell the rows apart" % (label, names))
+            self.assertTrue(nearest > PANEL_SCREEN_PX or label in LABEL_REPEATS,
+                            "%r is carried by %s, whose nearest two rows are %d px apart -- "
+                            "inside one %d px screenful of body. Give one of them its section "
+                            "word, or say in LABEL_REPEATS what keeps the pair readable"
+                            % (label, names, nearest, PANEL_SCREEN_PX))
+            if label not in LABEL_REPEATS:
+                continue
+            self.assertLessEqual(
+                nearest, PANEL_SCREEN_PX,
+                "%r is %d px apart, past one screenful of body: the screen rule clears the pair, "
+                "so LABEL_REPEATS is an allowance nobody is using" % (label, nearest))
+            self.assertGreaterEqual(
+                nearest, LABEL_REPEATS[label],
+                "%r was argued %d px apart between %s; the table now puts the nearest two of "
+                "them %d px apart" % (label, LABEL_REPEATS[label], names, nearest))
+
+    def test_the_name_column_and_the_number_field_are_one_pinned_measure(self):
+        """The two widths every label was written against, read out of the files that ship them.
+
+        The name column is 150 px, and the number is not this suite's taste: it is what
+        ``atreeviewer/ui/material_editor.py`` already ships as its own ``ROW_LABEL_W``, and the
+        owner pinned the two parameter panels to one measure so a row's name lands at the same x
+        whichever panel a person is in.  A panel that quietly narrows its column to 148 leaves
+        every label written for 150 in place and starts clipping the longest one -- measured,
+        ``enable`` at "Enable Advanced Render" is 131 px of Segoe UI 12 px, so 2 px of column is
+        19 px of slack and the third wheel notch of a resize is where it goes.
+
+        The number field is the other half of the same complaint.  A float row used to take its
+        field's width from that field's own ``sizeHint``, which is a function of the decimals
+        ``_spin_places`` gives it: measured on the built panel the 28 float rows shipped boxes of
+        110, 116, 123 and 129 px, all right-aligned on the same edge but opening at four
+        different left edges.  The panel fixes them to ``NUM_FIELD_W`` instead.  The band asserted
+        here is what that pin has to stay inside: at least ``FLOAT_FIELD_FLOOR_PX`` or a row is
+        pinned below the width the table's own decimal counts ask for, and at most
+        ``VECTOR_FIELD_PX`` -- the whole colour row's box -- or the field eats its slider.  The
+        pin is NOT copied from the colour row's component box any more; see that constant's note
+        for the measurement that killed the claim.  What defect 7 asks for is one width and one
+        right edge, and the right edge is a property of the row, not of this number: the field is
+        right aligned against the reset mark, so it ends where the colour and direction frames
+        end however wide it is.
+        """
+        pitch, column = _panel_geometry()
+        self.assertEqual(pitch, 42,
+                         "the row pitch is %d px, which is what every spacing claim in "
+                         "LABEL_REPEATS and PANEL_SCREEN_PX divides by" % pitch)
+        material = _source_assignments(MATERIAL_SOURCE, ("ROW_LABEL_W",))
+        sibling = _source_int(material["ROW_LABEL_W"], {})
+        self.assertEqual(sibling, column,
+                         "the ARP panel names a row in %d px and the material editor names one "
+                         "in %d px; two parameter panels with two name columns is one design "
+                         "measured twice" % (column, sibling))
+        self.assertEqual(LABEL_COLUMN_DESIGN_PX, column,
+                         "the name column drifted off the pinned %d px" % LABEL_COLUMN_DESIGN_PX)
+        widths = _first_call_args(PANEL_SOURCE, "setFixedWidth")
+        self.assertIn("NUM_FIELD_W", widths,
+                      "the panel no longer fixes a number field to NUM_FIELD_W (it passes "
+                      "%s), so the boxes are back to taking their width from each field's own "
+                      "sizeHint" % sorted(widths))
+        number = _source_int(_source_assignments(PANEL_SOURCE, ("NUM_FIELD_W",))
+                             ["NUM_FIELD_W"], {})
+        self.assertTrue(FLOAT_FIELD_FLOOR_PX <= number <= VECTOR_FIELD_PX,
+                        "the shared number field is %d px, outside the %d..%d px band: below the "
+                        "floor a row is pinned under the width its own decimal count wants, "
+                        "above the colour row's whole box it stops leaving its slider any room"
+                        % (number, FLOAT_FIELD_FLOOR_PX, VECTOR_FIELD_PX))
+        self.assertEqual(FLOAT_FIELD_FLOOR_PX, number,
+                         "the shared number field is %d px but the widest float row on the "
+                         "merged table wants %d px; the pin is supposed to BE that measure, so "
+                         "either a row gained decimals or the pin drifted" % (number,
+                                                                              FLOAT_FIELD_FLOOR_PX))
+
+    def test_the_panel_names_the_master_switch_by_the_label_the_row_wears(self):
+        """A sentence that sends a person to a row has to use the name that row carries.
+
+        ``MASTER_OFF_NOTE`` -- the line the panel prints under its rows while the pipeline is
+        off -- read "Enable Advanced Render Pipeline (enable), the first row here".  No row is
+        called that: "Advanced Render Pipeline" is the heading of the section the row sits under
+        (``params.GROUP_TITLES``), and the row itself says "Enable Advanced Render".  That is the
+        same failure the label pass was convened for, in the one sentence long enough that nobody
+        reads it next to the control it describes.
+
+        The note now takes the name through a slot filled from ``params`` at call time, which is
+        what makes this assertable without a Qt: the panel is a view of the table, so a label it
+        quotes has to be the table's, and a literal copy of one is exactly what goes stale.
+        """
+        master = params.label(params.MASTER_KEY)
+        heading = params.GROUP_TITLES[params.GROUP_MASTER]
+        literals = _string_literals(PANEL_SOURCE)
+        copies = sorted(text for text in literals
+                        if master in text or heading in text)
+        self.assertEqual([], copies,
+                         "advanced_render.py copies the master's label %r or its section heading "
+                         "%r into a string literal; the panel is a view of params.ARP_PARAMS and "
+                         "a second copy of a name is the copy that goes stale -- the master-off "
+                         "note did exactly that, pointing at a row called \"Enable Advanced Render "
+                         "Pipeline\" that the table never shipped" % (master, heading))
+        note = _source_assignments(PANEL_SOURCE, ("MASTER_OFF_NOTE",))["MASTER_OFF_NOTE"]
+        text = note.value if isinstance(note, ast.Constant) else ""
+        self.assertIn("{0} ({1})", text,
+                      "the master-off note no longer fills the switch's name and key from "
+                      "params at call time, so it can drift off the table again")
+        self.assertIn("Nothing on this panel has an effect yet", text,
+                      "the note's own opening moved; tests/test_advrender_panel.py pins it")
+
     def test_a_renamed_label_still_names_the_thing_the_row_moves(self):
-        """Three labels were cut to width and lost the fact that made the row findable.
+        """Four labels are pinned to the fact that makes their row findable.
 
         ``History Clamp`` sat beside ``History Weight`` in the same section and described the
         wrong half of its own row -- the control clamps the candidate colour, not the history --
@@ -431,8 +781,21 @@ class TableModelTest(unittest.TestCase):
         asked twice.  ``Ground Offset`` read as a shift when it is a height.  The master switch is
         pinned here too because it is the row that sets ``LABEL_LIMIT``: a label narrowed to the
         word "Pipeline" says nothing a person who has not read the contract can use.
+
+        ``Colour Clamp`` was that pass's fix and got fixed again: cs_taa builds its acceptance
+        box as ``extent + extent * max(par.taa_clamp, 0.05)``, so turning the row up *widens*
+        the box and keeps more history.  A reader who takes "clamp" as the verb reaches for it
+        to stop ghosting and gets the looser setting instead.  ``Tone Curve`` is pinned over the
+        word "Operator" for the same reason in the other direction: the row picks a curve
+        (Reinhard, ACES, Filmic, none) and "Operator" is a job title to anyone who has not read
+        ``TONE_OPERATOR_CODE``.
         """
-        self.assertEqual("Colour Clamp", params.label("taa.clamp"))
+        self.assertEqual("Colour Tolerance", params.label("taa.clamp"))
+        self.assertEqual("Tone Curve", params.label("tone.operator"))
+        # The two colour rows keep the word their heading already prints, because the bare
+        # version of it is the one word the whole panel cannot carry twice.
+        self.assertEqual("Ground Colour", params.label("ground.color"))
+        self.assertEqual("Light Colour", params.label("light.color"))
         self.assertEqual("Ground Height", params.label("ground.offset"))
         self.assertEqual("Start Distance", params.label("contact.min_distance"))
         self.assertEqual("Enable Advanced Render", params.label(params.MASTER_KEY))

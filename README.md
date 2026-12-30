@@ -878,9 +878,14 @@ tooltip 用那句话起头、点一下名字列就经 `focus_gate` 滚到并聚�
 钉住它一次 `setEnabled` 都没有调用；`tests/test_advrender_params.py` 的 `GateTableTest` 钉住这张图本身，
 包括每个被引用的键都真实存在、每个 mode 门写的取值都在该键的候选里。
 
-这一轮重排只动面板的形制，不动上面那套读法：分组标题是一排可折叠的组头，字取自 `params.GROUP_TITLES`，
-前三组各成一节、其余各节折在 "Render Settings" 之下，构成节与子节的层级；名字列排的是短标签，滑杆是方块
-状的主题色控件，滚轮经过它时不动它。折叠只是不显示，不是不生效——收起的节里的行照样跟随会话的回读。<!-- TODO(arp-ui): 短标签的实际字串（`Enable Advanced Render Pipeline`、`Ground Receives Shadow`、`Shadow Map Resolution` 各缩成什么）、折叠的默认展开态、以及"方块状主题色滑杆"的措辞，待 arp-ui-params / arp-ui-widgets / arp-ui-theme 落地后按真实控件回填 -->
+这一轮重排只动面板的形制，不动上面那套读法：分组标题是一排可折叠的组头（`arp_sections.SectionHeader`），
+右侧标着这一折会拿走几行，字取自 `params.GROUP_TITLES`，前三组各成一节、其余各节折在 "Render Settings"
+之下，构成节与子节的层级；建板时全部展开，折叠态记在进程级的 `advanced_render._FOLD_MEMORY` 里，关掉
+标签页再打开会按关掉时的样子重建，但它不进 `QSettings`——会话才是取值的权威，折叠只是视图。名字列排的
+是短标签（`params.LABEL_LIMIT` 22 字符封顶：`Enable Advanced Render Pipeline` 排成 `Enable Advanced Render`、
+`Ground Receives Shadow` 排成 `Ground Shadow`、`Shadow Map Resolution` 排成 `Resolution`）；滑杆是方块状的
+主题色控件——8×14 的 `accent` 把手立在 2px 的槽线上，四角半径为零，滚轮经过它时不动它。折叠只是不显示，
+不是不生效——收起的节里的行照样跟随会话的回读。
 
 四处报告回答四个不同的问题：
 
@@ -977,11 +982,11 @@ start at half the march distance` 会出现在 notes 里，而 0.01 与 0.07 保
 `test_the_contact_tap_itself_is_worth_different_at_different_resolutions` 按小数钉住这三档（上一组
 `0.483231 / 0.639394 / 0.785331` 是体积还跟着 range 胀缩时的读数，只能当历史值引用）。干净前导上重测：tier D
 三个档位差 4.6719% 的纹素（`tests/test_advrender_panel.py:1011`、`:1319`），所以这行是活的，面板的
-`SWALLOWED_ROWS` 因此空着（`advanced_render.py:376`）；另一组读法（tier D、560x560、每臂十六帧的时间均值）是
+`SWALLOWED_ROWS` 因此空着（`advanced_render.py:488`）；另一组读法（tier D、560x560、每臂十六帧的时间均值）是
 出货栈里 res 64 对 res 32 动 16,349 个纹素、关掉 GTAO 动 16,748 个，res 128 分别动 16,862 与 17,351 个。旧正文
 那组 32/64/128 的像素差是在累积帧上读的，不能当现值引用。它买到的一直是重建的开销，但现在这份开销买得到画面。
 `ground.size` 同理有个随相机走的天花板：`arp_ground.wgsl` 先丢掉超出 `depth_range.y` 的命中再做落影测试，拟合视角下 16→24 与
-24→40 都动不了一个纹素。<!-- TODO(arp-ui): 上两行的 `advanced_render.py:376`（`SWALLOWED_ROWS`）是行号引用，面板重排会把它挪位；本段同时假定"每行的活/静"这一层随重排保留、只是不再写成行下方的整板汇总，若 arp-ui-rules 整个撤掉静默车道则这半句要跟着改 -->
+24→40 都动不了一个纹素。<!-- TODO(arp-ui): 面板重排已把上文的 `SWALLOWED_ROWS` 行号引用校正到 `advanced_render.py:488`，再重排还会挪位；本段同时假定"每行的活/静"这一层随重排保留、只是不再写成行下方的整板汇总，若 arp-ui-rules 整个撤掉静默车道则这半句要跟着改 -->
 
 盒表里的一个框说的是几何住在哪，不是说框里的空间是实的。`sources._hull_fill` 量一个 draw 的三角形铺开
 的面积（体素行量的是格子的外露面）占它自己 AABB 外壳的多少，DFAO 按这个比例给命中加权，于是 `arp_ao.wgsl` 里一次触碰的答案是
@@ -1163,7 +1168,9 @@ DFAO-on 让 97-99.5% 的体内纹素动了 4.3-10.3 LSB——旧相册"DFAO 眼�
 （逐字发出，最长的一条是 `vis.cells` 的 2817 字符），面板每行 tooltip 的后半句取的是同一个 `ArpParam`
 上的短句 `hint`（上限 80 字符），两份文字都只在 `params.py` 写一次，面板不自己造句子。这张表只钉类型、
 默认与合法取值，写的是 `params.format_value` 的形式，也就是存储里的那个小写 token：面板的 mode 组合框把
-候选显示成大写缩写（`pcf` → `PCF`、`vsm` → `VSM`、`aces` → `ACES`），存的与答的仍是下面那一列的小写。
+候选显示成大写缩写（`pcf` → `PCF`、`pcss` → `PCSS`、`vsm` → `VSM`、`aces` → `ACES`、`filmic` → `Filmic`、
+`none` → `None`、`reinhard` → `Reinhard`），count 的候选原样显示成十进制数字（`512`、`1024`、`2048`、`4096`），
+存的与答的仍是下面那一列的小写。
 `dfao.range` 的读数响应不是单调的：0.03 / 0.25 / 0.5 / 1.0
 四档上道均值 0.784 / 0.843 / 0.788 / 0.775、冠层最暗纹素 0.710 / 0.786 / 0.735 / 0.714（tier D
 樱桃、480x480、DFAO 单道、样本钉死），中段偏低是因为加宽的地板从近处的触碰那里拿走权威，快过
@@ -1172,7 +1179,7 @@ DFAO-on 让 97-99.5% 的体内纹素动了 4.3-10.3 LSB——旧相册"DFAO 眼�
 `color` 要三个 0..1 的分量，`direction` 要三个非全零的有限数（归一化发生在打包那一步），
 布尔认 `true/1/on/yes` 与 `false/0/off/no`。十个布尔里 8 个默认为真，其中 5 个是 `*.enable`
 （`shadow`、`contact`、`gtao`、`dfao`、`taa`），`vis.cells` 也默认开（盒子剔除，见上），默认关着的两个是 `enable` 与 `ground.enable`。
-`arp reset <键>` 回到这一列的默认，空着的 `arp reset`、`all`、`*` 回到整张表；把 `enable` 那列复位会把会话开关一起放掉。<!-- TODO(arp-ui): `hint` 的字段名、80 这个上限、以及没点名的候选（`reinhard`、`none`、`pcss`、各 count 取值）在组合框里显示成什么，以 arp-ui-params 落地的 `ArpParam.hint` 与 arp-ui-widgets 落地的组合框委托为准，落地后改成实测字串。取值那一列是机器比对项（`tests/test_static_rules.py:3010-3017` 与 `tests/test_advrender_params.py:ReadmeTableTest` 都拿它比 `params.format_value` / `row.choices`），在 `format_value` 仍答小写之前不要把这里的大写缩写搬进表里 -->
+`arp reset <键>` 回到这一列的默认，空着的 `arp reset`、`all`、`*` 回到整张表；把 `enable` 那列复位会把会话开关一起放掉。取值那一列是机器比对项（`tests/test_static_rules.py:3010-3017` 与 `tests/test_advrender_params.py:ReadmeTableTest` 都拿它比 `params.format_value` / `row.choices`），在 `format_value` 仍答小写之前不要把这里的大写缩写搬进表里。
 
 | 键 | 类型 | 默认 | 取值 |
 | --- | --- | --- | --- |
