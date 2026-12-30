@@ -159,7 +159,7 @@ from PySide6.QtWidgets import (
     QScrollArea, QSlider, QToolButton, QVBoxLayout, QWidget,
 )
 
-from . import icons, theme
+from . import arp_vector, icons, theme
 from .dock_manager import ascii_slug
 
 #: The tab kind registered by :data:`atreeviewer.ui.main_window.TAB_KINDS`.
@@ -630,8 +630,8 @@ class _Row(object):
     """
 
     __slots__ = ("name", "spec", "host", "name_label", "check", "spin", "slider", "combo",
-                 "axes", "swatch", "reset", "guard", "inert", "gate", "quiet", "quiet_clause",
-                 "witness", "tips")
+                 "axes", "vector", "swatch", "reset", "guard", "inert", "gate", "quiet",
+                 "quiet_clause", "witness", "tips")
 
     def __init__(self, name: str, spec: Any) -> None:
         self.name = name
@@ -643,6 +643,10 @@ class _Row(object):
         self.slider: Optional[QSlider] = None
         self.combo: Optional[QComboBox] = None
         self.axes: List[QDoubleSpinBox] = []
+        #: The one control that owns :attr:`axes` when a row has it: a direction's triple with
+        #: its shared stepper.  ``None`` on every other kind.  Kept because the fields are its
+        #: children, so a row that throws its triple away throws the three boxes with it.
+        self.vector: Optional[arp_vector.VectorTriple] = None
         self.swatch: Optional[QToolButton] = None
         self.reset: Optional[QToolButton] = None
         self.guard = False
@@ -679,7 +683,7 @@ class _Row(object):
     def widgets(self) -> List[QWidget]:
         out = [self.host] if self.host is not None else []
         out.extend(self.editors())
-        for widget in (self.swatch, self.reset):
+        for widget in (self.vector, self.swatch, self.reset):
             if widget is not None:
                 out.append(widget)
         return [w for w in out if w is not None]
@@ -896,14 +900,24 @@ class AdvancedRenderTab(QWidget):
                 lambda _index=0, n=spec.name: self._on_changed(n))
             row.combo = combo
             layout.addWidget(combo, 1)
+        elif spec.kind == module.DIRECTION:
+            # A direction is edited as numbers because a picker cannot say "point up and
+            # slightly back"; ``params`` refuses a zero vector and ``abi`` normalises whatever
+            # is left.  The three fields are one :class:`arp_vector.VectorTriple` and not three
+            # spin boxes because a row of three components needs one stepper, not three: a
+            # buttoned ``QAbstractSpinBox`` cannot be pushed under ~119 px however its sheet is
+            # squeezed -- the floor is the style's "seven m's" content assumption, not the
+            # digits -- so three of them plus their ``X ``/``Y ``/``Z `` prefixes asked this row
+            # for 614 px against a 324 px viewport, the widest demand on the panel.  One shared
+            # painted strip over three prefix-less fields is the same control at a fraction of
+            # the chrome: still one line, still editable in place, still the table's own range.
+            triple = self._make_vector_triple(spec, host)
+            row.vector = triple
+            row.axes = triple.fields()
+            layout.addWidget(triple, 1)
         else:
-            # color / direction: three numeric fields, and for a colour a chip that opens
-            # the picker.  A direction is edited as numbers because a picker cannot say
-            # "point up and slightly back"; ``params`` refuses a zero vector and ``abi``
-            # normalises whatever is left.
+            # colour: three numeric fields and the chip that opens the picker.
             low, high, places = 0.0, 1.0, 3
-            if spec.kind == module.DIRECTION:
-                low, high, places = -AXIS_LIMIT, AXIS_LIMIT, 3
             axes: List[QDoubleSpinBox] = []
             for axis in ("X", "Y", "Z"):
                 spin = self._make_double_spin(low, high, places, host)
@@ -953,6 +967,27 @@ class AdvancedRenderTab(QWidget):
         spin.setRange(float(low), float(high))
         spin.setDecimals(int(places))
         return spin
+
+    def _make_vector_triple(self, spec: Any, parent: QWidget) -> arp_vector.VectorTriple:
+        """A direction row's three components as one control with one shared stepper.
+
+        The bound and the decimals are the ones this row has always had: ``params`` gives a
+        direction nothing tighter than "finite and typeable", so the panel supplies
+        :data:`AXIS_LIMIT` on both sides and three places, which is all a vector ``abi`` is
+        going to normalise anyway.  The step stays at ``QDoubleSpinBox``'s own 1.0 rather than
+        the table's 0.01, because the shipped row stepped by 1.0 too -- :meth:`_make_double_spin`
+        never set one -- and this change is a fit, not a re-tuning of what one press means.
+
+        Each field keeps the row's own write route: ``valueChanged`` runs :meth:`_on_changed`,
+        which reads all three back through :attr:`_Row.axes`.  The triple's ``values_changed`` is
+        left unconnected on purpose, or every edit would submit twice.
+        """
+        triple = arp_vector.VectorTriple(parent, low=-AXIS_LIMIT, high=AXIS_LIMIT,
+                                         places=3, step=1.0, label=spec.label)
+        for field in triple.fields():
+            field.valueChanged.connect(
+                lambda _value=0.0, n=spec.name: self._on_changed(n))
+        return triple
 
     def _make_reset(self, spec: Any, parent: QWidget) -> QToolButton:
         """The row's way back, named to a screen reader and showing its target in words.

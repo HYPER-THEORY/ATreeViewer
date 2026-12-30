@@ -1131,5 +1131,132 @@ class TestVectorSourceRules(unittest.TestCase):
         _destroy(triple)
 
 
+# ----------------------------------------------------------- the panel's row
+class TestPanelDirectionRow(unittest.TestCase):
+    """``light.dir`` in the panel it ships in, rather than the triple on its own.
+
+    The commission was a number about a row: on the shipped panel the direction line demanded
+    614 px -- the widest line on the panel, ahead of the three colour rows at 606 -- against a
+    324 px viewport, and it is that row which decides how wide the dock has to be.  So these
+    cases read the row the panel builds, not a widget built here.  Nothing is shown: a row's
+    ``minimumSizeHint`` is a layout answer and does not need a window, and a test that never
+    maps one cannot cover the user's screen (CONTRACT.md 10.114).
+
+    The relative claim is the one that holds on every platform.  The absolute one -- that the row
+    lands under 380 px -- is a native-font figure and skips under ``offscreen`` for the reason
+    :func:`_require_metrics` gives.
+    """
+
+    #: The row's own budget.  Measured natively at 354 px, this is the 148 px label column, two
+    #: 3 px gaps, the row's 3 px layout spacing, a 178 px triple and the 22 px reset mark, with
+    #: the slack a one-pixel label ruling (dev2's 150) or a font change would spend.
+    ROW_BUDGET_W = 380
+
+    def setUp(self):
+        self.app = _app()
+        from atreeviewer.ui import advanced_render
+        self.advanced_render = advanced_render
+        self.tab = advanced_render.AdvancedRenderTab(controller=None)
+        self.row = self.tab._rows["light.dir"]
+
+    def tearDown(self):
+        self.tab.dispose()
+        _destroy(self.tab)
+
+    def test_the_panel_builds_its_direction_row_as_one_triple(self):
+        """One control, three fields, one stepper -- and the row still holds the fields."""
+        triple = self.row.vector
+        self.assertIsInstance(triple, arp_vector.VectorTriple)
+        self.assertEqual(list(self.row.axes), list(triple.fields()))
+        self.assertEqual(3, len(self.row.host.findChildren(QDoubleSpinBox)))
+        self.assertEqual(1, len(self.row.host.findChildren(arp_vector.StepperStrip)))
+        self.assertIs(triple.parentWidget(), self.row.host)
+
+    def test_the_direction_row_is_no_longer_the_panels_widest_line(self):
+        """The fit's whole point, stated against the row it used to beat.
+
+        Compared to a colour row rather than only to a number, because the comparison is what
+        dev5's dock floor is derived from: the panel is as wide as its widest row, and a
+        direction row that stops being that row is the change.
+        """
+        demand = int(self.row.host.minimumSizeHint().width())
+        colour = int(self.tab._rows["light.color"].host.minimumSizeHint().width())
+        self.assertLess(demand, colour,
+                        "the direction row still decides the panel's width (%s vs %s)"
+                        % (demand, colour))
+        _require_metrics(self)
+        self.assertLessEqual(demand, self.ROW_BUDGET_W,
+                             "the direction row asks %d px, over the %d px it was fitted to"
+                             % (demand, self.ROW_BUDGET_W))
+
+    def test_the_fit_moved_the_control_and_not_the_row_it_sits_in(self):
+        """Same line height, same name column, same way back: only the middle changed."""
+        triple = self.row.vector
+        self.assertEqual(arp_vector.FIELD_H, triple.minimumSizeHint().height())
+        self.assertEqual(self.advanced_render.ROW_H, self.row.host.minimumHeight())
+        self.assertEqual(self.advanced_render.ROW_LABEL_W, self.row.name_label.minimumWidth())
+        self.assertIsNotNone(self.row.reset)
+        self.assertEqual([], self.row.host.findChildren(self.advanced_render._ARPSpinBox),
+                           "the row kept a buttoned field of the old shape somewhere on it")
+
+    def test_the_direction_row_says_no_axis_letter_anywhere(self):
+        """The prefixes are deleted, and the ruling refuses them back in a tooltip.
+
+        Checked as text rather than as a call list: what a person can read is the widget's
+        painted text, its tooltip and its whatsThis, and an identity that survives in any one of
+        the three is the identity the ruling removed.  A word boundary is the whole test -- the
+        gate sentence a row carries has these letters inside ordinary words.
+        """
+        for field in self.row.axes:
+            self.assertEqual("", field.prefix(), field.accessibleName())
+            self.assertEqual("", field.suffix(), field.accessibleName())
+            for text in (field.cleanText(), field.toolTip(), field.whatsThis()):
+                found = re.search(r"(?<![A-Za-z])[XYZ](?![A-Za-z])", text or "")
+                self.assertIsNone(found,
+                                  "a direction field still reads %r in %r"
+                                  % (found and found.group(0), text))
+
+    def test_the_direction_row_keeps_the_bound_and_the_places_it_shipped_with(self):
+        """The fit is geometry: the range, the decimals and the step are the row's own."""
+        limit = self.advanced_render.AXIS_LIMIT
+        for field in self.row.axes:
+            self.assertAlmostEqual(-limit, field.minimum(), places=6, msg=field.objectName())
+            self.assertAlmostEqual(limit, field.maximum(), places=6, msg=field.objectName())
+            self.assertEqual(3, field.decimals())
+            self.assertEqual(1.0, field.singleStep(),
+                             "one press of the shared strip means something other than what it "
+                             "meant on the row it replaced")
+
+    def test_the_direction_row_still_reads_and_writes_as_a_vector(self):
+        """``_Row.axes`` is still the row's value: the panel's own routes were not rewired."""
+        self.assertTrue(self.tab._write("light.dir", (1.5, -2.25, 3.0)))
+        self.assertEqual((1.5, -2.25, 3.0), tuple(self.row.vector.values()))
+        self.assertEqual((1.5, -2.25, 3.0), self.tab.raw_value("light.dir"))
+        self.assertEqual("1.5, -2.25, 3", self.tab.displayed()["light.dir"])
+
+    def test_an_edit_in_one_field_reaches_the_panels_own_write_route(self):
+        """The caret is still how a direction gets to the session, one field at a time.
+
+        With no controller the panel refuses and rolls back, which is the shipped behaviour and
+        the proof wanted here: the refusal is only reachable through :meth:`apply`, so hearing it
+        means the field's ``valueChanged`` is wired to the row and not to a copy of it.
+        """
+        heard = []
+        self.tab.error.connect(lambda text: heard.append(text))
+        self.row.axes[1].setValue(2.5)
+        _pump(3)
+        self.assertTrue(heard, "the panel never saw the edit")
+        default = self.advanced_render.arp_params().default("light.dir")
+        self.assertAlmostEqual(default[1], self.row.axes[1].value(), places=4,
+                               msg="a refused edit left a number the session never took")
+
+    def test_the_direction_row_hands_a_notch_to_the_list(self):
+        """10.53 on the shipped row: a field under the pointer is not a stepper under it."""
+        for widget in list(self.row.axes) + [self.row.vector.strip()]:
+            event = _wheel(widget, _centre(widget), 1)
+            self.assertFalse(event.isAccepted(),
+                             "%s took the notch" % widget.metaObject().className())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
