@@ -262,7 +262,9 @@ THEME_SOURCE = os.path.join(REPO_DIR, "atreeviewer", "ui", "theme.py")
 #: ``advanced_render.ROW_LABEL_W`` now ships.  It is pinned to the material editor's own
 #: ``ROW_LABEL_W`` rather than to a number this file likes: two parameter panels that put a row's
 #: name in columns of different widths are one design with two measures, and the guard below
-#: reads both files so a drift in either one is caught here rather than in a screenshot.
+#: reads both files so a drift in either one is caught here rather than in a screenshot.  The
+#: literal stays a literal on purpose: the asserts below compare the files' live ``ROW_LABEL_W``
+#: against this owner's pin, and reading the pin out of either file would make them read themselves.
 LABEL_COLUMN_DESIGN_PX = 150
 
 
@@ -387,27 +389,19 @@ def _panel_geometry():
 #: viewport over a 614x2560 px body.  About a third of the panel is on screen at once, which is
 #: what a row pair has to beat to be safely identical.  The height is 756 and not the 781 a
 #: run before CONTRACT.md 10.114's rewrite reported: a mapped top-level carries a Windows frame
-#: and a title bar, so the old capture measured a viewport the product never has.
+#: and a title bar, so the old capture measured a viewport the product never has.  No product
+#: constant stands behind this number to import or derive: it is the capture harness's own
+#: viewport, kept as a measurement because deriving it would need the mapped window the rewrite
+#: above removed.
 PANEL_SCREEN_PX = 756
-
-#: The whole box of a colour row, in logical pixels: :class:`_VectorField`'s own
-#: ``minimumSizeHint`` on the merged tree -- three :data:`AXIS_FIELD_W` cells, one
-#: :data:`SPIN_STRIP_W` arrow column and two :data:`_FRAME_W` borders, measured 185 px on the
-#: secondary screen at DPR 1.0.  A float field pinned wider than this stops sharing the row's
-#: middle with its slider.  This is the ceiling, not the pin.
-#:
-#: It used to read ``COLOUR_FIELD_PX = 133`` and to be called the colour row's *component* box,
-#: which is what ``arp-ui-labels`` pinned its float field to.  Measured on that branch's own
-#: panel the component box of ``ground.color`` was 120 px, not 133, and the colour row has since
-#: become a :class:`_VectorField` whose component box is 56 px, so the 133 was never a copy of
-#: anything and its referent no longer exists.
-VECTOR_FIELD_PX = 185
 
 #: The widest a float row's own field ever wants to be, measured across all 28 float rows on the
 #: merged tree with the pin lifted and the row laid out in a shown tab: the natural ``sizeHint``
 #: histogram is 105 px (2 rows), 111 (15), 118 (9) and 124 (2 -- ``ground.offset`` and
 #: ``shadow.vsm_min_variance``, both four places).  Pin a row's field narrower than this and the
-#: panel is pinning it below what the table asks for.
+#: panel is pinning it below what the table asks for.  The literal is the measurement, not a copy
+#: of the product: no source constant answers for a Qt ``sizeHint``, so the number is kept here
+#: for the assert below to catch ``NUM_FIELD_W`` drifting off it.
 FLOAT_FIELD_FLOOR_PX = 124
 
 #: Labels the table ships more than once that the screen rule does NOT clear, carrying the
@@ -702,8 +696,9 @@ class TableModelTest(unittest.TestCase):
         110, 116, 123 and 129 px, all right-aligned on the same edge but opening at four
         different left edges.  The panel fixes them to ``NUM_FIELD_W`` instead.  The band asserted
         here is what that pin has to stay inside: at least ``FLOAT_FIELD_FLOOR_PX`` or a row is
-        pinned below the width the table's own decimal counts ask for, and at most
-        ``VECTOR_FIELD_PX`` -- the whole colour row's box -- or the field eats its slider.  The
+        pinned below the width the table's own decimal counts ask for, and at most the whole
+        colour row's box -- :class:`_VectorField`'s ``minimumSizeHint``, derived below from the
+        panel's own cell constants -- or the field eats its slider.  The
         pin is NOT copied from the colour row's component box any more; see that constant's note
         for the measurement that killed the claim.  What defect 7 asks for is one width and one
         right edge, and the right edge is a property of the row, not of this number: the field is
@@ -733,11 +728,20 @@ class TableModelTest(unittest.TestCase):
                       "sizeHint" % sorted(widths))
         number = _source_int(_source_assignments(PANEL_SOURCE, ("NUM_FIELD_W",))
                              ["NUM_FIELD_W"], {})
-        self.assertTrue(FLOAT_FIELD_FLOOR_PX <= number <= VECTOR_FIELD_PX,
+        # The ceiling is the colour row's whole box, derived from the panel source rather than
+        # copied: three AXIS_FIELD_W cells, one SPIN_STRIP_W arrow column and two _FRAME_W
+        # borders -- the arithmetic _VectorField.minimumSizeHint itself performs.  A panel that
+        # widens a cell widens this ceiling with it instead of leaving the band stale.
+        boxes = _source_assignments(PANEL_SOURCE,
+                                    ("AXIS_FIELD_W", "SPIN_STRIP_W", "_FRAME_W"))
+        vector_box_px = (3 * _source_int(boxes["AXIS_FIELD_W"], {})
+                         + _source_int(boxes["SPIN_STRIP_W"], {})
+                         + 2 * _source_int(boxes["_FRAME_W"], {}))
+        self.assertTrue(FLOAT_FIELD_FLOOR_PX <= number <= vector_box_px,
                         "the shared number field is %d px, outside the %d..%d px band: below the "
                         "floor a row is pinned under the width its own decimal count wants, "
                         "above the colour row's whole box it stops leaving its slider any room"
-                        % (number, FLOAT_FIELD_FLOOR_PX, VECTOR_FIELD_PX))
+                        % (number, FLOAT_FIELD_FLOOR_PX, vector_box_px))
         self.assertEqual(FLOAT_FIELD_FLOOR_PX, number,
                          "the shared number field is %d px but the widest float row on the "
                          "merged table wants %d px; the pin is supposed to BE that measure, so "
