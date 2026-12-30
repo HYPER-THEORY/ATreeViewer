@@ -114,10 +114,12 @@ VECTOR_EPSILON = 1e-6
 #: the measurement rationale lives in ``description``, which no widget prints.
 HINT_LIMIT = 80
 
-#: Characters a parameter's ``label`` may spend.  The label is the row's name in a column
-#: about 118 pixels wide, so it is a phrase rather than a sentence: what a row moves is the
-#: label's job, and why or by how much is the hint's.  ``enable`` at 22 is the row that sets
-#: the ceiling -- the master switch names the pipeline it switches because the panel's own
+#: Characters a parameter's ``label`` may spend.  The label is the row's name in the panel's
+#: name column, a column the owner has pinned to 150 pixels (``ROW_LABEL_W`` in
+#: :mod:`atreeviewer.ui.advanced_render` ships 148 of them today).  That is a phrase rather
+#: than a sentence: what a row moves is the label's job, and why or by how much is the
+#: hint's.  ``enable`` at 22 is the row that sets the ceiling -- the master switch names the
+#: pipeline it switches because the panel's own
 #: heading is the only other place the phrase appears -- and :mod:`atreeviewer.ui.arp_strings`
 #: is what keeps a longer name off the screen rather than ``params`` shortening it to jargon.
 LABEL_LIMIT = 22
@@ -344,7 +346,10 @@ ARP_PARAMS = (
        "Add an analytic plane at the bottom of the scene bounds. It only exists "
        "inside ARP: it is not picked, not boxed, and not in any debug overlay.",
        hint="Adds a flat floor plane at the bottom of the scene."),
-    _v("ground.color", GROUP_GROUND, "Colour", (0.42, 0.42, 0.44),
+    # The section word stays because the panel has a second colour row: ``light.color`` sits
+    # 329 px of body below this one, inside the 781 px the viewport shows, so a bare
+    # ``Colour`` on both rows is one control read twice.  Measured on the secondary screen.
+    _v("ground.color", GROUP_GROUND, "Ground Colour", (0.42, 0.42, 0.44),
        desc="Display-referred albedo of the analytic plane. Lit like a surface, so a "
             "white plane under full light clips.",
        hint="Colour of the ground plane; it is lit, so white clips."),
@@ -396,7 +401,9 @@ ARP_PARAMS = (
        "per cent of the unlit frame and goes 15 luma bluer than it is red, which is the "
        "sky's own colour and nothing else.",
        hint="How strong the light is; one leaves a white face short of white."),
-    _v("light.color", GROUP_LIGHT, "Colour", (0.82, 0.82, 0.78),
+    # The other half of the pair above: 329 px of body away, which one screenful of the
+    # viewport shows, so the section word is what keeps the two rows from reading as one.
+    _v("light.color", GROUP_LIGHT, "Light Colour", (0.82, 0.82, 0.78),
        desc="Display-referred colour of the direct light, and therefore of the "
             "transmission a thin leaf passes on: a warm lamp makes a backlit canopy warm.",
        hint="Colour of the direct light, and of light through a thin leaf."),
@@ -637,7 +644,12 @@ ARP_PARAMS = (
     # max(par.taa_clamp, 0.05), so a declared 0.0 would be a slider stop that silently
     # paints 0.05's picture. Naming the reachable minimum instead is
     # what keeps the row honest; 0.05 is already the tightest behaviour the pass has.
-    _f("taa.clamp", GROUP_TAA, "Colour Clamp", 0.35, 0.05, 2.0, 0.05,
+    #
+    # "Clamp" is the wrong verb for this slider: cs_taa builds the acceptance box as
+    # ``extent + extent * max(par.taa_clamp, 0.05)`` (shaders/arp_post.wgsl), so turning the
+    # row UP widens the box and keeps MORE history, and turning it down is what cuts the
+    # history.  The row is a tolerance, and the shader's own comment calls it that.
+    _f("taa.clamp", GROUP_TAA, "Colour Tolerance", 0.35, 0.05, 2.0, 0.05,
        "Size of the colour box a history sample must land inside before it is kept, "
        "scaled by the 3x3 spread of the CURRENT image around the texel, so 1.0 is "
        "the plain box and 0.05 rejects history nearly everywhere -- the frame then "
@@ -676,7 +688,10 @@ ARP_PARAMS = (
        "Multiplier applied to the linear HDR buffer before the operator, so it can push "
        "values past the operator's knee.",
        hint="How bright the whole picture is before the tone curve; high clips."),
-    _m("tone.operator", GROUP_POST, "Operator", "aces",
+    # "Operator" is what the code calls the curve (TONE_OPERATOR_CODE, and the description
+    # below keeps the word for the three limbs).  In a name column a person reads it as a job
+    # title; the row picks which tone curve the frame is pushed through, so that is the label.
+    _m("tone.operator", GROUP_POST, "Tone Curve", "aces",
        tuple(sorted(TONE_OPERATOR_CODE)),
        "reinhard is a single limb curve, aces is the fitted filmic S curve, filmic is a "
        "Hable style shoulder. All three run after exposure and before the display encode. "
