@@ -9564,10 +9564,12 @@ main 上直接发红的门禁报的是噪声而不是缺陷，于是每条欠账
 | `dev7 / arp-ui-integrate` | `arp_sections.SectionHeader` 接进面板、数字框宽度、spin 箭头字形 |
 | `dev8 / arp-ui-vector` | `light.dir` 方向行（demand 614）的矢量适配 |
 
-| gate | 条数 | owner 槽位 | contract | 实测到的欠账 |
+合并落地时上账 2 条，覆盖 3 个 key；账表现已清空，两行的离场各有记录：
+
+| gate | 条数 | owner 槽位 | contract | 离场记录 |
 |-----|-----|-----------|---------|------------|
-| `numeric-size` | 1 | dev7 / arp-ui-integrate | 10.115 | 一套 axis 列两种下限：color 行的 `_ARPCell` 声明 `AXIS_FIELD_W` 56 px，direction 行的 `VectorField` 声明 `arp_vector` 的 52 px |
-| `wheel` | 2 | dev7 / arp-ui-integrate、dev3 / arp-ui-tooltip-gate | 10.113 | `advanced_render.py:1306` 裸 `QCheckBox`、`material_editor.py:730` 裸 `QCheckBox` |
+| `numeric-size` | 0 | dev7 / arp-ui-integrate | 10.115 | axis 列两种下限（56 px 对 52 px）由 arp-ui-grid 的折叠地板收成一例（10.116），登记行随 91b78ad 从名单上删去，本表行迟删至此补记 |
+| `wheel` | 0 | dev7 / arp-ui-integrate、dev3 / arp-ui-tooltip-gate | 10.113 | 两个 checkbox key 由实测离场：一格滚轮落在裸 `QCheckBox` 上回的是未接收（`type(QCheckBox).wheelEvent` 解析到 Qt 自己的默认滚轮处理器，其行为即 `ignore()`，未接收正是把事件交给外层滚动链的条件），三格打在中心 `isChecked()` 不动、无变更信号、焦点不落（2026-12-30，PySide6 6.11.2，windows，ARP 九格与材质面板一格共十格全测）；焦点半边也无欠——该类出厂 `Qt.StrongFocus`（focusPolicy 11，下拉与数字框才是 15 的 `Qt.WheelFocus`），悬停没有 wheel bit 可偷。滚轮门的构造律是给"Qt 默认会答"的类补门的，checkbox 无门可漏，测试的 `EDITABLE` 名单写明机制后把两行删去，blocked 计数 3 → 2；行为半边仍由 `test_ui_docks.py` 的活树巡走守着（任一可编辑控件滚轮解析到 Qt 的步进处理器即红，checkbox 在列） |
 
 合并顺序那道真问题已经由代码回答，所以它从账上消失了：`arp-ui-tipcomposite` 把删除三段散文与
 引入 `arp_strings` 放在同一个提交里落地，`arp-ui-integrate` 那份 `advanced_render.py` 里
@@ -9597,8 +9599,12 @@ QLabel、0 个 `arpRule_` 框。同一次合并付掉的还有 `tooltip`（189 �
 - gate 名不许打错。`_asserted_gates()` 扫本文件里真正调过 `self.check("...")` 的名字，名单里
   出现一个没人断言的 gate，就是给一条没在跑的规则开了豁免。
 - 没有条目的 gate——行宽、对齐、标题层级、散文段落、tooltip 上限、显示名 token、spin 箭头
-  路由、滑块滚轮、圆角、调色板、缩写大写、箭头资产禁令、README 语法——今天就是绿的，一条
-  豁免都不带。标题层级那一条换了读法：`SectionHeader` 是画出来的部件，`arpRule_` 框恒为 0，
+  路由、滚轮（含 checkbox 两行离场后全 gate 无欠）、圆角、调色板、缩写大写、箭头资产禁令、
+  README 语法——今天就是绿的，一条豁免都不带。名单清空后
+  `test_the_gates_the_allow_list_uses_are_all_gates_this_file_actually_runs` 把"零欠账"从
+  前提改成了被测事实：每个 gate 在活树上重算 offender，名单空而 gate 仍量出欠账的那条
+  断言当场红，空表必须是被量出来的而不是被删出来的。标题层级那一条换了读法：
+  `SectionHeader` 是画出来的部件，`arpRule_` 框恒为 0，
   所以accent 竖条改由一次 `grab()` 的左沿像素证明它落地，两个层级各判一次，避免这道门禁在
   数一个已经不存在的框时空跑。
 
@@ -9619,8 +9625,10 @@ wheel-safe 子类（override `wheelEvent` 调 `ignore()`，再落一个 `Qt.Stro
 `QSpinBox::up-arrow`/`::down-arrow` 两个块从表里撤掉让基础样式继续画；三段散文删掉，惰性改走
 状态栏与 tooltip；两个 mode 下拉的 `itemText` 走 `arp_strings.display_token` 而 `itemData`
 一字不动；tooltip 改喂 `params.hint()` 而不是 `spec.description`；值列与 axis 组各写各的
-`minimumWidth`；`material_editor.py:730` 是同一形制在 ARP 之外的最后一处，本轮没有任何槽位
-认领这个文件，所以它继续挂在 dev3 名下而不是随面板重写一起关掉。
+`minimumWidth`；`material_editor.py:730` 曾被记作同一形制在 ARP 之外的最后一处——那条记录
+随 10.113 账表的 `wheel` 行一并离场（见上表离场记录）：实测证明 checkbox 无门可漏，两处
+裸 `QCheckBox` 不再欠"换成 wheel-safe 子类"这半件活，滚轮门对其余四类构造点的清扫与
+`test_ui_docks.py` 的活树巡走都原样在跑。
 
 **门禁自查。** 本节改的是 `docs/CONTRACT.md` 与 `tests/test_arp_ui_rules.py`，一行产品代码都没
 动。仪器自己跑一遍：`py -3.11 tests/selftest.py --suite test_arp_ui_rules --budget 300` 是

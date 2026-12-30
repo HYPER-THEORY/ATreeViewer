@@ -46,7 +46,10 @@ audit that keeps the debt list from outliving the debt
 ``WheelIgnoringControlTest`` -- rule 6bis
     A control the wheel can step must be built on a class that hands the notch back (10.53).
     Kept as a source sweep so it stays independent of the behavioural cases the same ruling
-    asked another owner for.
+    asked another owner for.  The subject list is measured: a checkbox is not a control a
+    notch can step -- Qt's own default wheel handler ignores it and the class carries no
+    wheel-focus bit -- so it is out of the sweep with the evidence on ``EDITABLE``, and
+    ``tests/test_ui_docks.py`` walks the live checkbox sites by behaviour.
 ``NumericColumnTest`` -- rule 7
     One field size, one column.  The numeric widgets are two roles -- a row's single value
     field and a colour row's three axis cells -- so the column is pinned to one shared floor and
@@ -244,35 +247,19 @@ Pending = collections.namedtuple("Pending", "gate key owner contract why")
 #: ``PendingAllowListTest`` fails on an entry that no longer has a defect behind it, so this
 #: list cannot quietly become a permanent exemption, and it cannot grow without naming an
 #: owner.
-KNOWN_PENDING = (
-    Pending(
-        gate="wheel", key="atreeviewer/ui/advanced_render.py:QCheckBox",
-        owner="dev7 / arp-ui-integrate", contract="10.113",
-        why="advanced_render.py:1306 builds a bare QCheckBox, which is born Qt.WheelFocus, so the "
-            "hover moves the focus cursor even though the button itself ignores the notch; the fix "
-            "is the same StrongFocus line icons.py ThemedComboBox already carries, not a behaviour "
-            "change.  The slider half of this gate is paid -- the panel builds no bare QSlider any "
-            "more, so only the checkbox site is left on the panel's side of the boundary"),
-    Pending(
-        gate="wheel", key="atreeviewer/ui/material_editor.py:QCheckBox",
-        owner="dev3 / arp-ui-tooltip-gate", contract="10.113",
-        why="material_editor.py:730 builds the same bare QCheckBox outside the ARP panel; the rule "
-            "is app-wide, so this is recorded to say where the remaining site is.  No slot of the "
-            "round-3 fleet carries material_editor.py, which is why the row is named to the slot "
-            "whose sweep reaches it rather than closed with the panel rewrite -- it stays listed "
-            "until someone claims the file"),
-)
+KNOWN_PENDING = ()
 
-# A gate with no parked entry -- row width, the label ceiling, alignment, headings, the prose
-# paragraphs, the tooltip ceiling, the two mode drop-downs, the spin-arrow routing, the slider's
-# wheel, the radius and palette sweeps, the arrow asset ban, the README grammar -- is green today and
-# asserted with no exemption at all.  Eight of those gates were parked on 2026-12-30 morning and their
-# rows are gone from the list below, which is the point of the list: it is the debt, and it shrinks by
-# itself because ``PendingAllowListTest`` fails on an entry nothing is failing any more.  There is
-# deliberately no second list of gate names here: the only registry is KNOWN_PENDING above, and that
-# same test cross-checks its gate names against the assertions that actually call them, its owners
-# against the round-3 fleet table and its contract numbers against the rulings that exist in
-# ``docs/CONTRACT.md``.
+# The ledger is empty as of 2026-12-30, and the emptiness is earned rather than assumed:
+# the last two rows parked this gate's checkbox keys, and both were retired by measurement
+# in the same change that deleted them -- a notch over a bare QCheckBox resolves to Qt's
+# own default wheel handler, comes back unaccepted and moves neither the state nor the
+# caret (the evidence sits on :data:`EDITABLE`), so the rule has no checkbox subject to
+# park.  ``PendingAllowListTest`` guards the empty state too: an empty ledger must measure
+# zero offenders on the live tree, and a row nothing is failing any more still turns the
+# stale check red.  There is deliberately no second list of gate names here: the only
+# registry is KNOWN_PENDING above, and that same test cross-checks its gate names against
+# the assertions that actually call them, its owners against the round-3 fleet table and
+# its contract numbers against the rulings that exist in ``docs/CONTRACT.md``.
 
 
 def _arp_params():
@@ -775,7 +762,25 @@ def _live():
 
 #: Controls a wheel notch can actually change.  A slider is the worst of them: one notch
 #: moves the value, and the ARP row writes it to the session straight away.
-EDITABLE = ("QSlider", "QComboBox", "QSpinBox", "QDoubleSpinBox", "QCheckBox")
+#:
+#: ``QCheckBox`` was measured out of this list, not dropped from it.  A notch over a bare
+#: checkbox resolves to Qt's own default wheel handler -- ``type(QCheckBox).wheelEvent``
+#: qualnames ``QWidget.wheelEvent``, whose behaviour is ``ignore()`` -- and comes back
+#: unaccepted, which is Qt's condition for handing the notch to the parent scroll chain,
+#: so the state never moves: measured 2026-12-30 (PySide6 6.11.2, ``windows`` platform),
+#: three notches at the centre of each of the ten live checkboxes (nine ARP bool rows and
+#: the material editor's two-sided switch) left every ``isChecked()`` where it was, emitted
+#: no change signal and took no focus, and the same delivery stepped a bare
+#: ``QDoubleSpinBox`` 0.5 -> 3.5, so the delivery itself is not the reason.  The focus half
+#: of the wheel door is absent here too: the class is born ``Qt.StrongFocus`` (focusPolicy
+#: 11; the combo box and the spin box are born 15, ``Qt.WheelFocus``, wheel bit 4), so a
+#: hover cannot move the caret onto it either.  The wheel-door construction exists to add
+#: to classes whose Qt default answers the notch; a checkbox has nothing to answer with.
+#: The behavioural half stays guarded where it already ran: ``tests/test_ui_docks.py``
+#: walks the live tree of three panels and refuses any editable widget whose wheel resolves
+#: to one of Qt's stepping handlers, checkboxes included, so a Qt upgrade that ever teaches
+#: the checkbox to answer goes red there.
+EDITABLE = ("QSlider", "QComboBox", "QSpinBox", "QDoubleSpinBox")
 
 
 def _ui_files():
@@ -797,8 +802,12 @@ def _wheel_sites():
 
     ``QComboBox.__init__(self, parent)`` inside a subclass is deliberately not a site: its
     call name is ``__init__``, and the class that owns it already handles the notch, which is
-    exactly how the three shipped wheel-safe wrappers (``_ARPSpinBox``, the material editor's
-    ``_SpinBox``, ``icons.ThemedComboBox``) are written.
+    exactly how the shipped wheel-safe wrappers (``_ARPSlider``, ``_ARPField`` and
+    ``_ARPCell``, the material editor's ``_SpinBox`` and ``_ComboBox``, and the shared
+    ``icons.ThemedComboBox`` / ``icons.ThemedDoubleSpinBox``) are written.  ``QCheckBox`` is
+    not a subject of this sweep at all: a notch over one resolves to Qt's own default wheel
+    handler and comes back unaccepted, so the class carries no door to omit -- the evidence
+    sits on :data:`EDITABLE`, and the behavioural half is walked by ``tests/test_ui_docks.py``.
     """
     sites = []
     for path in _ui_files():
@@ -1797,10 +1806,16 @@ class WheelIgnoringControlTest(_Guard):
         The behavioural half -- does the notch really reach the list -- belongs to the live
         cases the same ruling asked the widget owner for, and 10.53 itself warns that a
         synthetic wheel event proves little.  What this file can prove cheaply and forever is
-        that no bare Qt control is constructed in ``atreeviewer/ui`` outside a class that
-        overrides ``wheelEvent``, which is the shape all three shipped wheel-safe wrappers have:
-        an override calling ``event.ignore()``, never ``accept()``, plus ``Qt.StrongFocus`` to
-        drop the ``Qt.WheelFocus`` bit that would keep stealing the hover.
+        that no bare Qt control in :data:`EDITABLE` is constructed in ``atreeviewer/ui``
+        outside a class that overrides ``wheelEvent``, which is the shape the shipped
+        wheel-safe wrappers have: an override calling ``event.ignore()``, never ``accept()``,
+        plus ``Qt.StrongFocus`` to drop the ``Qt.WheelFocus`` bit that would keep stealing the
+        hover.  The subject list is measured, and its one exclusion is stated there:
+        ``QCheckBox`` is not a control a wheel notch can change -- the notch comes back
+        unaccepted from Qt's own default wheel handler and the class is born without the
+        wheel-focus bit -- so a door cannot be omitted from a construction that has nothing
+        to answer with, and the sweep that kept it would be asserting the presence of a
+        no-op method rather than a behaviour.
         """
         sites = _wheel_sites()
         keys = sorted(site["key"] for site in sites)
@@ -2655,7 +2670,28 @@ class PendingAllowListTest(_Guard):
         evaluated = set(_EVALUATORS)
         parked = set(entry.gate for entry in KNOWN_PENDING)
         checked = _asserted_gates()
-        self.assertTrue(parked, "the allow-list holds nothing, so this audit has no subject")
+        if not parked:
+            # The ledger reached zero, and the zero has to be measured rather than taken on
+            # trust: every gate recomputes its offenders on the live tree, so an empty list
+            # with a live defect behind it fails here as "empty but unearned" and the same
+            # defect fails its own gate as an unparked violation.  Without the live panel
+            # this audit cannot tell an earned zero from an unaudited one, so it skips the
+            # way the stale check below does.
+            payload, error = _live()
+            if payload is None:
+                self.skipTest("no live panel, so an empty allow-list could not be measured "
+                              "as earned rather than assumed: %s" % error)
+            owed = set()
+            for gate, evaluator in sorted(_EVALUATORS.items()):
+                found = set(evaluator(payload))
+                _Guard.OBSERVED[gate] = found
+                owed |= found
+            self.assertEqual(
+                owed, set(),
+                "KNOWN_PENDING holds nothing but the gates still measure %d offender(s): %s -- "
+                "an empty ledger must be earned on the live tree, and a defect this audit "
+                "cannot see is a rule gone quiet"
+                % (len(owed), sorted(owed)))
         self.assertEqual(
             parked - checked, set(),
             "KNOWN_PENDING parks entries under a gate no test in this file asserts, which means "
