@@ -5833,13 +5833,15 @@ class Capture:
         # on a node that has representations is greyed out.  The first of them has two states since
         # ruling 10.77, and the run has to name which one it is in.  ``choose`` with no reference
         # restores the node's own default and deliberately does not consult the stored pick
-        # (controller.py:1306), so a row nobody has clicked yet has no representation reference:
-        # ``representation_ref`` answers None (hierarchy_outline.py:863), the tick test
-        # ``representation_index == current`` is false for every entry (hierarchy_outline.py:2145)
-        # and the menu is *correctly* blank of ticks, with its "controller default" line offered
-        # (hierarchy_outline.py:2149).  Demanding a tick there asked for a pick the ruling forbids;
-        # the requirement is that the menu states which of the two states holds, and that a row
-        # which does hold a choice ticks exactly what the frame draws.
+        # (controller.py's ``choose``, via ``_match_representation``), so a row nobody has
+        # clicked yet has no representation reference: ``representation_ref`` answers None
+        # (``HierarchyOutlineModel.representation_ref``), the tick test
+        # ``representation_index == current`` is false for every entry (the menu builder's
+        # ``setChecked`` branch) and the menu is *correctly* blank of ticks, with its
+        # "controller default" line offered by the same builder.  Demanding a tick there asked
+        # for a pick the ruling forbids; the requirement is that the menu states which of the
+        # two states holds, and that a row which does hold a choice ticks exactly what the
+        # frame draws.
         default_line = any(item is None for item in inline["entry_data"])
         if inline["rep_ref"] is None:
             self.check("04 an unchosen row offers the default and ticks nothing",

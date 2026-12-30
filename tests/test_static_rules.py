@@ -3647,10 +3647,11 @@ class ArpPanelHygieneTest(unittest.TestCase):
             self.skipTest(
                 "10.113's wheel clause waits on the panel's themed controls: no in-file class "
                 "descending from the exposed Qt controls hands the wheel back. Measured on "
-                "966f441: _ARPSpinBox at advanced_render.py:1896 already overrides wheelEvent "
-                "with ignore() and every float row builds its field through _make_double_spin "
-                "at :952, so the spin lane is settled; the plain QSlider at :864 is the site "
-                "still exposed (%s)." % ", ".join(unlanded))
+                "966f441: the spin class already overrode wheelEvent with ignore() and every "
+                "float row built its field through _make_double_spin, so the spin lane was "
+                "settled and a plain QSlider was the site still exposed; the merged tree keeps "
+                "that spin lane on _ARPField and _ARPCell, so the sites still exposed (%s) are "
+                "not spins." % ", ".join(unlanded))
         self.assertEqual(
             missed, [],
             "editable controls on the ARP panel that still take the wheel: " + ", ".join(missed)

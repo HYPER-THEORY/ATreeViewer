@@ -9279,8 +9279,8 @@ corners anywhere"。一条没人喂的规则不是证据（10.23），所以本�
 摘掉，光标才不会随悬停落进一个没人打算编辑的数字。**本节把它的适用范围从"材质面板"扩到
 "参数面板"，并把措辞改成一般性的**，因为参数面板是同一条 complaints 里更长的那一路——它要滚过
 50 行。而 `QSlider` 比输入框更危险：一格就把值搬走，并且立刻写进 session。现状是这块面板
-已经把输入框那一半做对了（`advanced_render.py:1896` 的 `_ARPSpinBox` 覆写了 `wheelEvent`，
-每个 float 行的字段都经 `:952` 的 `_make_double_spin` 走它），却仍在 `:864` 建裸
+已经把输入框那一半做对了（`advanced_render.py` 的 `_ARPField` 覆写了 `wheelEvent`，
+每个 float 行的字段都经 `_make_double_spin` 走它），滑杆那一半在本节立案时却仍建裸
 `QSlider(Qt.Horizontal, host)`——同一个参数既有滑杆又有字段的那一行，恰好是滚轮最容易改错的
 一行。门禁因此不是一句"请用主题控件"，而是一次对 `advanced_render.py` 全部构造点的 AST 清扫：
 每个 `QSlider`/`QDoubleSpinBox`（含本文件里从它们派生的类）都必须落在一个覆写 `wheelEvent` 并
