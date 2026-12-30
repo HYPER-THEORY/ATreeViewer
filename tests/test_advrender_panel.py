@@ -66,8 +66,8 @@ from atreeviewer.ui.advanced_render import (  # noqa: E402
     ARP_EVENT, DOOR_LISTEN, DOOR_RESET, DOOR_SET, DOOR_STATE, DOOR_UNLISTEN,
     NO_LANE_CLAUSE, NO_LANE_NOTE, QUIET_REASON_LIMIT, RENDER_SETTINGS_TITLE,
     ROW_H, ROW_INDENT, ROW_LABEL_W, SWALLOWED_ROWS, TAB_KIND, AdvancedRenderTab,
-    _single_line, bound_mark, fold_memory, quiet_mark, reset_fold_memory,
-    row_object_name, row_sentence, sections,
+    _single_line, accessible_row_name, bound_mark, fold_memory, quiet_mark,
+    reset_fold_memory, row_object_name, row_section, row_sentence, sections,
 )
 from atreeviewer.ui.dock_manager import ascii_slug  # noqa: E402
 from atreeviewer.ui.facade import FakeController  # noqa: E402
@@ -122,6 +122,27 @@ def _drain() -> None:
 def _reset_marks(widget: QWidget) -> list:
     return [button for button in widget.findChildren(QToolButton)
             if button.objectName().startswith("arpReset")]
+
+
+def _row_section(name: str) -> str:
+    """The block name one row's accessible names are expected to carry.
+
+    :meth:`atreeviewer.ui.advanced_render.AdvancedRenderTab._build_rows` hands every row the
+    section heading it walks and the group title it prints, and :func:`row_section` picks the
+    innermost of the two.  Reading the same pair from :func:`sections` rather than from the
+    finished widget means this file states the rule once and still fails if the panel's own
+    layout starts putting a row somewhere else.
+    """
+    group = params.group_of(name)
+    for heading, groups in sections():
+        if group in groups:
+            return row_section(heading, params.GROUP_TITLES.get(group, group))
+    return ""
+
+
+def _name_of(name: str, **parts) -> str:
+    """The accessible name one row's control is expected to carry."""
+    return accessible_row_name(params.label(name), _row_section(name), **parts)
 
 
 def _kind_of(name: str) -> str:
@@ -583,7 +604,10 @@ class TestRowsComeFromTheTable(_PanelCase):
                 self.assertEqual("", boxes[0].text(),
                                  "a box that repeats its row's label is the shape the ui hygiene "
                                  "sweep in tests/test_ui_docks.py refuses")
-                self.assertEqual(params.label(name), boxes[0].accessibleName(), name)
+                self.assertEqual(_name_of(name), boxes[0].accessibleName(), name)
+                self.assertEqual(params.label(name), boxes[0].parentWidget()
+                                 .findChildren(QLabel)[0].text(),
+                                 "the name column is the visible copy and stays bare")
             elif kind == params.FLOAT:
                 self.assertEqual(1, len(spins), name)
                 self.assertEqual(1, len(row.findChildren(QSlider)), name)
@@ -1004,6 +1028,214 @@ class TestFoldsHideRowsAndRemember(_PanelCase):
         self.assertFalse(tab.section_is_open(key))
         header.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Return, Qt.NoModifier))
         self.assertTrue(tab.section_is_open(key))
+        self.assertQuietQt()
+
+
+# ---------------------------------------------------------------------------
+# two a2: the accessibility tree names the block, because the heading is pixels
+# ---------------------------------------------------------------------------
+
+#: The classes a row hands a screen reader as something to hold.  ``QAbstractButton`` is absent
+#: because ``findChildren`` answers once per class asked for and would count every box and every
+#: mark twice, and ``QLineEdit`` is absent for a measured reason: a spin box reports *zero*
+#: accessible children and its internal edit reports a ``Client`` carrying neither a name nor a
+#: value, so that edit is not a stop a reader lands on and naming it would name a widget nobody
+#: navigates to.
+_A11Y_CONTROLS = (QCheckBox, QComboBox, QDoubleSpinBox, QSlider, QToolButton)
+
+
+def _row_owner(widget):
+    """The row host a control sits in, or ``None`` for the panel's own labels and notes."""
+    node = widget
+    while node is not None:
+        if str(node.objectName()).startswith("arpRow"):
+            return node
+        node = node.parentWidget()
+    return None
+
+
+def _row_controls(tab):
+    """``[(row objectName, widget)]`` for every control inside a row, deduplicated by identity.
+
+    Keyed on ``id`` rather than on the name because two rows can hand out the same words, which is
+    exactly what this suite is looking for; a dict keyed on the name would merge the pair and hide
+    the defect.
+    """
+    out = []
+    seen = set()
+    for kind in _A11Y_CONTROLS:
+        for widget in tab.findChildren(kind):
+            if id(widget) in seen:
+                continue
+            seen.add(id(widget))
+            host = _row_owner(widget)
+            if host is not None:
+                out.append((str(host.objectName()), widget))
+    out.sort(key=lambda item: (item[0], type(item[1]).__name__))
+    return out
+
+
+def _colliding_accessible_names(tab):
+    """Every accessible name a row hands out twice, with the controls that carry it.
+
+    A function rather than an inline assertion so the positive control below can prove it reports
+    a collision it did not author.  This is the tree-level reading of the same defect
+    ``tests/test_advrender_shading.py`` pins at the table.  That guard is right and stays as it is:
+    two rows of *one* section may not share a label, and a shared noun across sections is legal
+    because the heading is drawn above the rows.  None of that reaches the accessible name, which
+    is printed nowhere, so before :func:`accessible_row_name` the tree carried three sliders called
+    Power, three marks called Reset Power, two each of Radius, Resolution, Samples and Steps, and
+    forty number fields called nothing at all.
+    """
+    buckets = {}
+    for row, widget in _row_controls(tab):
+        name = str(widget.accessibleName()).strip()
+        if name:
+            buckets.setdefault(name, []).append((row, type(widget).__name__))
+    return ["%r is carried by %s" % (name, ", ".join("%s %s" % carriers for carriers in pair))
+            for name, pair in sorted(buckets.items()) if len(pair) > 1]
+
+
+def _nameless_row_controls(tab):
+    """Controls inside a row that reach the tree with no accessible name at all."""
+    return ["%s of %s" % (type(widget).__name__, row)
+            for row, widget in _row_controls(tab) if not str(widget.accessibleName()).strip()]
+
+
+def _expected_row_names(name):
+    """The accessible names the row for ``name`` has to carry, composed from the table.
+
+    Built through the panel's own :func:`~atreeviewer.ui.advanced_render.accessible_row_name`, so
+    this file pins *which words go on which control* without re-deriving a format the panel owns.
+    """
+    kind = _kind_of(name)
+    if kind == params.FLOAT:
+        return [_name_of(name), _name_of(name, qualifier=" value"),
+                _name_of(name, prefix="Reset ")]
+    if kind in (params.COLOR, params.DIRECTION):
+        # A vector has no single control to name: the row is three fields, and each one needs the
+        # axis in its name or the tree holds three identical stops on one line.
+        out = [_name_of(name, qualifier=" " + axis) for axis in ("X", "Y", "Z")]
+        if kind == params.COLOR:
+            out.append(_name_of(name, prefix="Pick "))
+        out.append(_name_of(name, prefix="Reset "))
+        return out
+    return [_name_of(name), _name_of(name, prefix="Reset ")]
+
+
+class TestAccessibleNamesCarryTheirBlock(_PanelCase):
+    """The name column is for eyes; the accessible names have to say where they are.
+
+    ``b834f5e`` settled that a section heading may lend a noun to more than one row, because the
+    heading is drawn above the rows and a sighted reader resolves "Power" from it.  That ruling
+    holds here untouched: :data:`ROW_LABEL_W` stays 150 and every name column prints exactly the
+    word ``params`` declares.  What a heading cannot do is put a word into an accessible name,
+    because it never reaches one.  A screen reader is handed a flat list of names with nothing
+    around them, which is the owner's defect 9 -- labels that cannot be told apart -- in the one
+    place a screenshot cannot show it.
+    """
+
+    def test_no_two_row_controls_share_an_accessible_name(self):
+        """The panel-wide claim: one name, one control, across all fifty rows."""
+        window = self.open_window()
+        tab = self.open_panel(window)
+        self.assertEqual([], _colliding_accessible_names(tab),
+                         "two controls reach the accessibility tree under one name, and there is "
+                         "no heading inside a name to tell them apart")
+        self.assertQuietQt()
+
+    def test_a_colliding_name_is_reported(self):
+        """A positive control: the detector above is not vacuous.
+
+        Naming one row's slider after another row's is the regression this suite exists to catch, so
+        the case performs that edit on a live panel and requires the finding, then blanks the name
+        and requires that too.  Without it, "zero collisions" would also be the reading of a panel
+        whose names had gone blank -- the failure mode that hid this defect while every screenshot
+        looked right.
+        """
+        window = self.open_window()
+        tab = self.open_panel(window)
+        # The panel's slider is a subclass (``_ARPSlider``: painted rectilinear and in the
+        # theme's own ink), so the probe asks Qt for a slider rather than matching a class name.
+        sliders = dict((row, widget) for row, widget in _row_controls(tab)
+                       if isinstance(widget, QSlider))
+        for row in ("arpRow_gtao_power", "arpRow_dfao_power", "arpRow_contact_power"):
+            self.assertIn(row, sliders, sorted(sliders))
+        gtao = sliders["arpRow_gtao_power"]
+        keep = str(gtao.accessibleName())
+        self.addCleanup(gtao.setAccessibleName, keep)
+        gtao.setAccessibleName(sliders["arpRow_dfao_power"].accessibleName())
+        findings = _colliding_accessible_names(tab)
+        self.assertEqual(1, len(findings), findings)
+        self.assertIn("Power", findings[0])
+        gtao.setAccessibleName("")
+        self.assertEqual(["%s of arpRow_gtao_power" % type(gtao).__name__],
+                         _nameless_row_controls(tab))
+        self.assertQuietQt()
+
+    def test_every_row_control_that_can_be_held_is_named(self):
+        """No stop a reader can land on arrives blank.
+
+        The forty number fields were the whole of this gap: a float row's box and a vector row's
+        three components all read out a value and none of them said what it belonged to, so
+        "which field moves the shadow blur?" had no answer short of looking at the screen.
+        """
+        window = self.open_window()
+        tab = self.open_panel(window)
+        self.assertEqual([], _nameless_row_controls(tab))
+        self.assertEqual(139, len([row for row, widget in _row_controls(tab)
+                                  if str(widget.accessibleName()).strip()]),
+                         "the panel named a different number of controls than it has")
+        self.assertQuietQt()
+
+    def test_each_row_carries_its_labels_names_and_the_block_it_sits_in(self):
+        """The exact name set of every row, and the section clause inside each name.
+
+        The clause is the heading the panel prints over the block -- :func:`row_section`'s
+        innermost of the section heading and the group title -- except where the row's own words
+        already spell that heading out, which is what :func:`names_section` decides by the same
+        stem reading ``section_anchor`` uses.  "Enable GTAO" needs no ", GTAO" after it; "Radius"
+        needs nothing else.
+        """
+        window = self.open_window()
+        tab = self.open_panel(window)
+        by_row = {}
+        for row, widget in _row_controls(tab):
+            by_row.setdefault(row, []).append(str(widget.accessibleName()))
+        self.assertEqual(len(params.ARP_PARAMS), len(by_row))
+        for name in params.names():
+            row = row_object_name(name)
+            self.assertIn(row, by_row, name)
+            expected = _expected_row_names(name)
+            self.assertEqual(len(expected), len(set(expected)), name)
+            self.assertEqual(sorted(expected), sorted(by_row[row]),
+                             "%s: %r is not %r" % (name, sorted(by_row[row]), sorted(expected)))
+        self.assertQuietQt()
+
+    def test_the_visible_column_still_prints_the_bare_label(self):
+        """The fix is in the name and nowhere else: what a person sees is what they saw before.
+
+        A change that moved the clause into the *label* would buy the tree words the 150 px column
+        cannot hold, and would contradict the ruling in ``tests/test_advrender_shading.py``.  So the
+        name column prints ``params.label`` verbatim, carries no accessible name of its own, and no
+        widget in a row paints the clause.
+        """
+        window = self.open_window()
+        tab = self.open_panel(window)
+        clause = advanced_render.A11Y_JOIN
+        for name in params.names():
+            row = tab.row_widget(name)
+            labels = row.findChildren(QLabel)
+            self.assertEqual(1, len(labels), name)
+            self.assertEqual(params.label(name), labels[0].text(), name)
+            self.assertEqual("", labels[0].accessibleName(), name)
+            for label in labels:
+                self.assertNotIn(clause, label.text(), name)
+            for box in row.findChildren(QCheckBox):
+                self.assertEqual("", box.text(), name)
+            for button in row.findChildren(QToolButton):
+                self.assertEqual("", button.text(), name)
+            self.assertNotIn(clause, row.toolTip(), name)
         self.assertQuietQt()
 
 
