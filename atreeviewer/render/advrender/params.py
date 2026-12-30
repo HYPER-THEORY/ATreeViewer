@@ -1481,9 +1481,10 @@ def _check_gate_sentence(where, text):
 
     This runs over :func:`gate_reason` and :func:`gate_clause` output and over nothing else.  It
     must never be pointed at a parameter's ``hint`` or ``description``, which are prose and end
-    in a full stop on purpose: every one of the 50 shipped hints does, and ``_check_hints``'
-    convention is pinned by :mod:`tests.test_advrender_params`.  Feeding a hint through this
-    would refuse the import for a rule the hint never owed anybody.
+    in a full stop on purpose: every one of the 50 shipped hints does, and that convention is
+    pinned in ``tests/test_advrender_params.py`` by the case
+    ``test_labels_and_descriptions_are_real_sentences``.  Feeding a hint through this would
+    refuse the import for a rule the hint never owed anybody.
     """
     if not text:
         return
