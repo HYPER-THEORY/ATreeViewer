@@ -186,7 +186,7 @@ from PySide6.QtWidgets import (
     QLabel, QScrollArea, QSizePolicy, QSlider, QToolButton, QVBoxLayout, QWidget,
 )
 
-from . import arp_sections, arp_strings, icons, theme
+from . import arp_sections, arp_strings, arp_vector, icons, theme
 from .dock_manager import ascii_slug
 
 #: The tab kind registered by :data:`atreeviewer.ui.main_window.TAB_KINDS`.
@@ -1056,9 +1056,12 @@ class _Row(object):
         self.slider: Optional[QSlider] = None
         self.combo: Optional[QComboBox] = None
         self.axes: List[QDoubleSpinBox] = []
-        #: The one control a vector row is: a :class:`_VectorField` that owns ``axes``.  Kept
-        #: because a row has to be able to say what its frame is -- for a test, for the alignment
-        #: sweep, and for the collapse that hides it.
+        #: The one control a vector row is.  A colour row's is a :class:`_VectorField`; a
+        #: direction row's is an :class:`atreeviewer.ui.arp_vector.VectorTriple`, which dev8
+        #: fitted the same line with.  Kept because a row has to be able to say what its frame
+        #: is -- for a test, for the alignment sweep, and for the collapse that hides it -- and
+        #: because the fields are its children: a row that throws this away throws the three
+        #: boxes with it.
         self.field: Optional[QWidget] = None
         self.swatch: Optional[QToolButton] = None
         self.reset: Optional[QToolButton] = None
@@ -1368,14 +1371,36 @@ class AdvancedRenderTab(QWidget):
                 combo.addItem(arp_strings.display_token(str(choice)), str(choice))
             row.combo = combo
             layout.addWidget(combo, 1)
+        elif spec.kind == module.DIRECTION:
+            # A direction is edited as numbers because a picker cannot say "point up and
+            # slightly back"; ``params`` refuses a zero vector and ``abi`` normalises whatever
+            # is left.  The three fields are one :class:`arp_vector.VectorTriple` and not three
+            # spin boxes because a row of three components needs one stepper, not three: a
+            # buttoned ``QAbstractSpinBox`` cannot be pushed under ~119 px however its sheet is
+            # squeezed -- the floor is the style's "seven m's" content assumption, not the
+            # digits -- so three of them plus their ``X ``/``Y ``/``Z `` prefixes asked this row
+            # for 614 px against a 324 px viewport, the widest demand on the panel.  One shared
+            # painted strip over three prefix-less fields is the same control at a fraction of
+            # the chrome: still one line, still editable in place, still the table's own range.
+            triple = self._make_vector_triple(spec, host)
+            triple.setObjectName("arpVector_" + ascii_slug(spec.name))
+            row.field = triple
+            row.axes = triple.fields()
+            layout.addWidget(triple, 1)
+            # Defect 7's column claim, kept on the triple route: a direction row wears a
+            # swatch-width spacer where a colour row's picker chip sits, so every vector field
+            # on the panel spans the same x range.
+            spacer = QWidget(host)
+            spacer.setObjectName("arpSwatchSpacer_" + ascii_slug(spec.name))
+            spacer.setFixedSize(SWATCH_PX + 6, ROW_BAND_H)
+            layout.insertWidget(1, spacer)
         else:
-            # color / direction: one field holding the three components, and for a colour a chip
-            # that opens the picker.  A direction is edited as numbers because a picker cannot say
-            # "point up and slightly back"; ``params`` refuses a zero vector and ``abi`` normalises
-            # whatever is left.
+            # colour: one field holding the three components and the chip that opens the picker.
+            # The field is dev7's :class:`_VectorField`, not three prefixed spin boxes, because a
+            # buttoned box cannot go under ~119 px and three of them asked every colour row for
+            # 606 px against a 324 px viewport -- which is what made a colour row, not the
+            # direction, the widest line on the panel.
             low, high, places = 0.0, 1.0, 3
-            if spec.kind == module.DIRECTION:
-                low, high, places = -AXIS_LIMIT, AXIS_LIMIT, 3
             field = _VectorField(low, high, places, spec.step, host)
             field.setObjectName("arpVector_" + ascii_slug(spec.name))
             field.setToolTip(tip or spec.label)
@@ -1387,27 +1412,16 @@ class AdvancedRenderTab(QWidget):
             row.field = field
             row.axes = list(field.cells)
             layout.addWidget(field, 1)
-            if spec.kind == module.COLOR:
-                swatch = QToolButton(host)
-                swatch.setObjectName("arpSwatch_" + ascii_slug(spec.name))
-                swatch.setAutoRaise(True)
-                swatch.setFocusPolicy(Qt.NoFocus)
-                swatch.setFixedSize(SWATCH_PX + 6, ROW_BAND_H)
-                swatch.setAccessibleName("Pick {0}".format(spec.label))
-                swatch.clicked.connect(
-                    lambda _checked=False, n=spec.name: self._on_pick_color(n))
-                row.swatch = swatch
-                layout.insertWidget(1, swatch)
-            else:
-                # The column claim of defect 7: a direction row wears a swatch-width spacer where
-                # a colour row's picker chip sits, so every vector field on the panel spans the
-                # same x range.  Without it the direction's field starts 22 px earlier, its three
-                # cells come out wider than the colour rows', and the X and Y columns of the two
-                # kinds of row sit beside each other instead of under each other.
-                spacer = QWidget(host)
-                spacer.setObjectName("arpSwatchSpacer_" + ascii_slug(spec.name))
-                spacer.setFixedSize(SWATCH_PX + 6, ROW_BAND_H)
-                layout.insertWidget(1, spacer)
+            swatch = QToolButton(host)
+            swatch.setObjectName("arpSwatch_" + ascii_slug(spec.name))
+            swatch.setAutoRaise(True)
+            swatch.setFocusPolicy(Qt.NoFocus)
+            swatch.setFixedSize(SWATCH_PX + 6, ROW_BAND_H)
+            swatch.setAccessibleName("Pick {0}".format(spec.label))
+            swatch.clicked.connect(
+                lambda _checked=False, n=spec.name: self._on_pick_color(n))
+            row.swatch = swatch
+            layout.insertWidget(1, swatch)
         # Every control that can carry a gate sentence keeps the sentence the table wrote for
         # it, collected once here while the base tooltips are the only ones they have.
         for widget in row.editors():
@@ -1468,6 +1482,27 @@ class AdvancedRenderTab(QWidget):
         field shows the value the table declared rather than a rounded guess at it.
         """
         return _ARPField(spec.minimum, spec.maximum, _spin_places(spec), spec.step, parent)
+
+    def _make_vector_triple(self, spec: Any, parent: QWidget) -> arp_vector.VectorTriple:
+        """A direction row's three components as one control with one shared stepper.
+
+        The bound and the decimals are the ones this row has always had: ``params`` gives a
+        direction nothing tighter than "finite and typeable", so the panel supplies
+        :data:`AXIS_LIMIT` on both sides and three places, which is all a vector ``abi`` is
+        going to normalise anyway.  The step stays at ``QDoubleSpinBox``'s own 1.0 rather than
+        the table's 0.01, because the shipped row stepped by 1.0 too -- :meth:`_make_double_spin`
+        never set one -- and this change is a fit, not a re-tuning of what one press means.
+
+        Each field keeps the row's own write route: ``valueChanged`` runs :meth:`_on_changed`,
+        which reads all three back through :attr:`_Row.axes`.  The triple's ``values_changed`` is
+        left unconnected on purpose, or every edit would submit twice.
+        """
+        triple = arp_vector.VectorTriple(parent, low=-AXIS_LIMIT, high=AXIS_LIMIT,
+                                         places=3, step=1.0, label=spec.label)
+        for field in triple.fields():
+            field.valueChanged.connect(
+                lambda _value=0.0, n=spec.name: self._on_changed(n))
+        return triple
 
     def _make_reset(self, spec: Any, parent: QWidget) -> QToolButton:
         """The row's way back, named to a screen reader and showing its target in words.
