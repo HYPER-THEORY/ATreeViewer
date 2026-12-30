@@ -47,6 +47,16 @@ three times its logical size and tagged with that device pixel ratio, so nothing
 resampled on the way to the screen.  What survived the change is the part of 10.32 that was
 never about pixels: no image file, no font glyph, one color per mark, and the rectangle-only
 rule for the two dock title buttons, which are still drawn block for block above.
+
+The spin box is the third control the sheet cannot finish.  ``QDoubleSpinBox::up-button`` is
+sized and filled by the committed rule -- 14 px wide, ``bg_alt``, one black border -- and the
+native arrow inside it is drawn by ``QStyleSheetStyle``'s delegate at a size this theme's
+metrics do not reach, so what arrives on screen is an empty box with a border.  Same two
+answers as the combo, same two reasons: a ``::up-arrow`` built from borders is the black
+square measured above, an ``image:`` is 10.32's forbidden asset, and dropping the rule only
+takes the box away.  So :class:`ThemedDoubleSpinBox` draws its own pair, and
+:func:`paint_chevron` is the heading mark the panel restyle asks for -- the outline's one
+fold triangle, turned, with a name that says what it opens.
 """
 
 from __future__ import annotations
@@ -57,7 +67,8 @@ from typing import Dict, Optional, Sequence, Tuple
 from PySide6.QtCore import QObject, QEvent, QPointF, QRect, QRectF, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QAbstractButton, QComboBox, QStyle, QStyleOptionComboBox, QWidget,
+    QAbstractButton, QComboBox, QDoubleSpinBox, QStyle, QStyleOptionComboBox,
+    QStyleOptionSpinBox, QWidget,
 )
 
 from . import theme
@@ -773,3 +784,201 @@ class ThemedComboBox(QComboBox):
 def make_combo(parent: Optional[QWidget] = None) -> ThemedComboBox:
     """Build the app's combo box: a :class:`ThemedComboBox`, with the theme's own arrow."""
     return ThemedComboBox(parent)
+
+
+# -------------------------------------------------------------------- spin arrows
+#
+# Two marks the panel restyle asks for: the pair a number field is missing, and the one fold
+# glyph a collapsible heading turns.  Both are drawn here for the combo's reason, which the
+# module docstring records, and both are the file's own triangle rather than a new shape.
+
+#: The smallest button cell this module will paint into.  ``QAbstractSpinBox`` answers
+#: 14x8 for these two subcontrols in a 22 px field, and ``QStyleSheetStyle`` answers 16x16 in
+#: the 36 px field the committed sheet's ``padding: 6px`` grows that same field to; both are
+#: well above these floors.  Anything under them is a style that is not reserving the strip,
+#: and a triangle painted on a rectangle the widget does not have is worse than the empty box.
+SPIN_MIN_W = 5
+SPIN_MIN_H = 4
+
+#: Half the base and the rise of one spin arrow, in logical pixels, so the drawn mark is
+#: ``2 * SPIN_HALF`` across by ``2 * SPIN_RISE`` tall -- the roughly 7 x 5 of ink the panel's
+#: 14 px button strip asks for.  :func:`_spin_mark` only ever shrinks them, never grows them, so
+#: a narrow cell loses air rather than losing its border.
+#:
+#: Squat on purpose, unlike the outline's equilateral fold triangle (10.47): the two cells are
+#: stacked inside one field, so a mark as tall as it is wide would land the up arrow's point on
+#: the down arrow's base and read as one hourglass.  Hairlines are out for the reason the fold
+#: triangle is a filled path (10.44): the defect being replaced is an empty box, and the outline
+#: of an arrow is barely more legible than no arrow at all.
+SPIN_HALF = 3.6
+SPIN_RISE = 2.4
+
+
+def spin_arrow_rects(spin) -> Tuple[QRect, QRect]:
+    """``(up, down)``: the two button rectangles ``spin``'s own style reserves for its arrows.
+
+    Read from ``SC_SpinBoxUp`` and ``SC_SpinBoxDown`` -- the two subcontrols
+    ``CC_SpinBox`` answers for, and what ``QAbstractSpinBox`` hit-tests its buttons against --
+    for the reason :func:`combo_arrow_rect` reads ``SC_ComboBoxArrow``: the painted glyph and
+    the area Qt tests have to come out of one query, or a sheet change moves the button and
+    leaves the triangle where the old one was.  An unusable answer comes back as a null
+    rectangle rather than a guessed one, which is what :func:`paint_spin_arrows` skips on.
+    """
+    option = QStyleOptionSpinBox()
+    spin.initStyleOption(option)
+    style = spin.style()
+    complex_control = QStyle.ComplexControl.CC_SpinBox
+    out = []
+    for sub in (QStyle.SubControl.SC_SpinBoxUp, QStyle.SubControl.SC_SpinBoxDown):
+        rect = style.subControlRect(complex_control, option, sub, spin)
+        out.append(rect if rect.isValid() else QRect())
+    return out[0], out[1]
+
+
+def _spin_cell(rect: QRect) -> bool:
+    """Whether ``rect`` is a button cell big enough to hold a mark worth drawing."""
+    return (rect.isValid() and rect.width() >= SPIN_MIN_W
+            and rect.height() >= SPIN_MIN_H)
+
+
+def _spin_path(half: float, rise: float) -> QPainterPath:
+    """One triangle: a flat base across the top edge, the point ``rise`` below it.
+
+    Three straight edges, no curve and no rounded corner (10.32), built about the same
+    centred origin as :func:`_fold_path` so a half turn is the other arrow rather than a
+    second hand written vertex list that can drift from the first.
+    """
+    path = QPainterPath()
+    path.moveTo(-half, -rise)
+    path.lineTo(half, -rise)
+    path.lineTo(0.0, rise)
+    path.closeSubpath()
+    return path
+
+
+def _spin_mark(rect: QRect) -> Tuple[float, float]:
+    """``(half_base, rise)`` a spin arrow gets inside ``rect``, capped by :data:`SPIN_HALF`.
+
+    Clamped to the cell instead of fixed to it: a spin box the user made taller gets an arrow
+    that grows with the cell up to the size this module stands behind, and a cell narrower
+    than that gets a smaller mark rather than one clipped by its own button's border.
+    """
+    half = max(2.0, min((float(rect.width()) - 2.0) / 2.0, SPIN_HALF))
+    rise = max(1.4, min((float(rect.height()) - 2.0) / 2.0, SPIN_RISE))
+    return half, rise
+
+
+def paint_spin_arrows(target, up: QRect, down: QRect, color: str = BLACK) -> None:
+    """Fill the up triangle into ``up`` and the down triangle into ``down``.
+
+    ``target`` is a widget or an already open ``QPainter``, which is what lets one routine
+    land in a ``paintEvent``, in a delegate and on a pixmap (see :func:`_painter_for`).  A
+    cell that is missing, null or smaller than :data:`SPIN_MIN_W` by :data:`SPIN_MIN_H` is
+    skipped rather than guessed at, so a style that stops reserving the strip costs an empty
+    button and never a triangle painted over the digits.
+    """
+    painter, owns = _vector_painter_for(target)
+    painter.save()
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor(color))
+    for rect, turn in ((up, 180.0), (down, 0.0)):
+        if not _spin_cell(rect):
+            continue
+        half, rise = _spin_mark(rect)
+        center = rect.center()
+        painter.save()
+        # The origin goes on the centre of the centre pixel, as in ``_paint_fold``, so the
+        # half turn that produces the up arrow lands the mark on the same rows the down arrow
+        # covers and the pair stays symmetric inside the cell.
+        painter.translate(float(center.x()) + 0.5, float(center.y()) + 0.5)
+        if turn:
+            painter.rotate(turn)
+        painter.drawPath(_spin_path(half, rise))
+        painter.restore()
+    painter.restore()
+    if owns:
+        painter.end()
+
+
+class ThemedDoubleSpinBox(QDoubleSpinBox):
+    """A spin box that paints the theme's own square arrows and hands the wheel past itself.
+
+    The arrows are the defect: the sheet gives each button 14 px of ``bg_alt`` and a black
+    border, and the glyph ``QStyleSheetStyle`` delegates into that box is invisible at this
+    theme's metrics, so a row of number fields reads as a column of empty white boxes.  They
+    are painted after ``super()`` for the combo's reason -- the widget is the last word on
+    what its own affordance looks like -- and at the rectangles the style itself reports, so
+    the mark and the hit area move together (CONTRACT.md 10.32, 10.46).
+
+    The wheel is the other half, and it is 10.53's, not a style choice: these fields sit in a
+    scroll list, and a notch meant for the list arrived at whatever row the pointer happened
+    to cross.  A plain ``QDoubleSpinBox`` answers that notch by stepping -- one notch moved a
+    shipped field from 1.000 to 1.010 and wrote it through to the asset.  ``ignore`` rather
+    than ``accept`` is what keeps the notch useful, because Qt's rule for this event is that an
+    ignored wheel goes on to the parent widget, and the parent here is the list being scrolled.
+
+    ``Qt.StrongFocus`` is the same bit-for-bit argument :meth:`ThemedComboBox.__init__` makes:
+    a spin box is born ``Qt.WheelFocus`` -- ``StrongFocus`` plus the bit that tells Qt to put
+    the caret in the field when the wheel rolls over it -- so the value was safe while the
+    cursor still arrived in a number nobody meant to edit, and ``dock_manager`` reads that
+    focus to decide which panel ``Ctrl+W`` closes.
+    """
+
+    #: Ink of the arrows, the theme's own foreground.  Overridable per instance for a field
+    #: that sits on a surface the accent belongs to.
+    arrow_color = theme.PALETTE["fg"]
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        QDoubleSpinBox.__init__(self, parent)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def paintEvent(self, event):  # noqa: N802 - Qt naming
+        super().paintEvent(event)
+        up, down = spin_arrow_rects(self)
+        paint_spin_arrows(self, up, down, self.arrow_color)
+
+    def wheelEvent(self, event):  # noqa: N802 - Qt naming
+        """Hand the wheel to the list instead of turning the number (CONTRACT.md 10.53)."""
+        event.ignore()
+
+
+# ----------------------------------------------------------------------- chevron
+#
+# The heading mark is the outline's fold triangle with a different job, so it inherits the
+# fold's geometry rather than getting its own: ``_fold_span`` decides the size from the box,
+# the mark is square cornered on three straight edges, and the two states are one path turned
+# through a quarter rather than two shapes that happen to point differently.
+
+
+def paint_chevron(target, box: QRect, color: str = BLACK,
+                  collapsed: bool = True) -> None:
+    """Fill a heading's fold mark inside ``box``: right when collapsed, down when open.
+
+    One call to :func:`_paint_fold`, with the quarter turn :func:`paint_right_arrow` uses for a
+    collapsed branch and the plain down form :func:`paint_arrow` uses for an open one, so the
+    two states of a section heading are congruent by construction -- one triangle, two
+    orientations, no second vertex list to keep in step.  That is also what keeps the mark free
+    of circular geometry: three straight edges, no arc and no rounded corner, in whatever
+    single theme color the caller names.
+
+    ``target`` takes a widget, an open painter or a canvas, exactly as :func:`paint_arrow`
+    does, because a heading has to draw itself inside a ``paintEvent`` that already holds one
+    painter on the widget.
+    """
+    _paint_fold(target, box, color, -90.0 if collapsed else 0.0)
+
+
+def chevron_pixmap(size: int = 12, color: str = BLACK, collapsed: bool = True,
+                   scale: float = PIXEL_SUPERSAMPLE) -> QPixmap:
+    """The heading mark on its own transparent square, at ``scale`` x its logical size."""
+    side = _square(size)
+    canvas = _high_res_canvas(side, scale)
+    paint_chevron(canvas, QRect(0, 0, side, side), color, collapsed)
+    return canvas
+
+
+def chevron_icon(color: str = BLACK, collapsed: bool = True,
+                 sizes: Sequence[int] = ICON_SIZES) -> QIcon:
+    """One ``QIcon`` carrying the heading mark at every size Qt may ask for."""
+    return _icon_for(lambda size, ink: chevron_pixmap(size, ink, collapsed), color, sizes)
