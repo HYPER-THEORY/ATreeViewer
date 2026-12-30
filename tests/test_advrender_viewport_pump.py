@@ -1002,7 +1002,8 @@ def _face_reading():
     The two numbers that settle whether a pixel figure means anything here.  ``families`` is the
     size of the font database the platform loaded, and ``advance`` is what
     ``QFontMetricsF.horizontalAdvance`` answers for :data:`FACE_PROBE` in the panel's own face.  On
-    this desktop the native platform answers 214 families and about 126 px; ``offscreen`` -- which
+    this desktop the native platform answers 214 families and 160 px for the probe in the
+    application face; ``offscreen`` -- which
     is what ``tests/selftest.py`` runs the tier on, and which this file may not second-guess --
     loads an empty database and answers from a stand-in face, so the same string measures in the
     300s.  A gate that asserts a byte count or an ink fraction against the second reading is a gate
