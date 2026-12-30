@@ -206,6 +206,11 @@ class MainWindow(QMainWindow):
         if not self._restore_layout:
             self.docks.set_persist_enabled(True)
         self.docks.layout_mode_changed.connect(self._on_layout_mode)
+        # A dock that keeps its rows instead of the share it was offered is a fact the person in
+        # front of the window should hear, not only a field in a snapshot: the manager emits on the
+        # empty-to-non-empty edge, so one change is announced once rather than on every replayed
+        # split (ruling 10.116).
+        self.docks.balance_note_changed.connect(self._on_balance_note)
         # The manager unmounts panels; the shell releases what a panel holds.
         self.docks.set_close_handler(self._release_closed_tab)
 
@@ -1689,6 +1694,21 @@ class MainWindow(QMainWindow):
             action.setChecked(name == mode)
         self.docks.record_arrangement()
         self._update_status()
+
+    def _on_balance_note(self, note: str) -> None:
+        """Read the dock manager's balance note out to the person using the window.
+
+        The note is already in :meth:`MainWindow.snapshot`, which is where a test or a
+        post-mortem looks; someone watching the screen only sees a panel whose rows were cut.  The
+        line is the note verbatim under a source prefix -- the note names the dock whose rows took
+        the room, the pixels and the dock that paid them (ruling 10.116), so every number in the
+        status bar here carries its own provenance and none of it is the window's minimum or a
+        controller value in disguise.
+        """
+        text = str(note or "").strip()
+        if not text:
+            return
+        self.report_status("layout note: " + text, 8000)
 
     def _on_reset_layout(self) -> None:
         self.docks.clear_persisted()
