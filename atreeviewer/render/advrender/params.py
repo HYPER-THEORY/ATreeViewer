@@ -979,10 +979,13 @@ def _gate_value(state, name):
     lane out of range says nothing about which switch is holding a row back, and the
     default is the answer the pipeline would have used for it.
     """
-    try:
-        return coerce(name, state.get(name, default(name)))
-    except (ValueError, KeyError):
-        return default(name)
+    getter = getattr(state, "get", None)
+    if callable(getter):
+        try:
+            return coerce(name, getter(name, default(name)))
+        except (ValueError, KeyError):
+            return default(name)
+    return default(name)
 
 
 #: ``{key: (ArpGate, ...)}`` -- the conjunction of the questions that have to answer a
