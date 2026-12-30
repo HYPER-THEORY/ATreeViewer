@@ -59,7 +59,7 @@ from PySide6.QtWidgets import (  # noqa: E402
 from atreeviewer.cli import controller as controller_module  # noqa: E402
 from atreeviewer.cli._stub_renderer import StubRenderer  # noqa: E402
 from atreeviewer.render.advrender import params  # noqa: E402
-from atreeviewer.ui import advanced_render  # noqa: E402
+from atreeviewer.ui import advanced_render, arp_strings  # noqa: E402
 from atreeviewer.ui.advanced_render import (  # noqa: E402
     ARP_EVENT, DOOR_LISTEN, DOOR_RESET, DOOR_SET, DOOR_STATE, DOOR_UNLISTEN,
     LEFT_EDGE, NO_LANE_CLAUSE, NO_LANE_NOTE, QUIET_REASON_LIMIT,
@@ -799,10 +799,17 @@ class TestInertRowsSayWhy(_PanelCase):
                 self.assertFalse(widget.toolTip().endswith(" -- "),
                                  "{0} tooltip keeps a dangling separator".format(name))
                 self.assertEqual(reason, widget.accessibleDescription(), name)
-            # The name column always has a sentence of its own, so both halves are in order, and
-            # the second half is the row's own one-line sentence, not the model's documentation.
-            self.assertEqual(reason + " -- " + row_sentence(name),
-                             self._row_text(tab, name).toolTip(), name)
+            # The name column always has a sentence of its own, so the tooltip opens with the
+            # reason and, when the pair fits, carries the row's own one-line sentence after the
+            # separator -- the row's sentence, never the model's documentation.  When the pair
+            # cannot fit the row sentence goes whole: a gate sentence runs 36 to 71 characters and
+            # a row sentence 45 to 71, so no gated row in the shipped table can hold both under the
+            # ceiling, and the alternative is a fragment welded to a finished instruction.
+            shown = self._row_text(tab, name).toolTip()
+            both = reason + arp_strings.TIP_JOIN + row_sentence(name)
+            self.assertEqual(both if len(both) <= arp_strings.TIP_LIMIT else reason,
+                             shown, name)
+            self.assertLessEqual(len(shown), arp_strings.TIP_LIMIT, name)
             self.assertLessEqual(len(row_sentence(name)), 80, name)
             self.assertEqual(reason, tab.row_widget(name).property("arpInert"), name)
             self.assertEqual(tab.gate_of(name), tab.row_widget(name).property("arpGate"), name)
@@ -1100,9 +1107,16 @@ class TestQuietRowsSayWhy(_PanelCase):
                                                   control.toolTip()[:60]))
             self.assertEqual(reason, control.accessibleDescription())
         label = self._row_text(tab, "dfao.resolution")
-        self.assertTrue(label.toolTip().startswith(reason + " -- "), label.toolTip())
-        self.assertEqual(reason + " -- " + row_sentence("dfao.resolution"), label.toolTip(),
+        own = row_sentence("dfao.resolution")
+        both = reason + arp_strings.TIP_JOIN + own
+        self.assertTrue(label.toolTip().startswith(reason), label.toolTip())
+        # The mark leads the row's own words, and the words follow only while the pair fits the
+        # ceiling.  This pair is 76 plus a 45-to-71 character sentence against 80, so the shipped
+        # row reads as the verdict alone; pinning the joined form here would pin the overflow.
+        self.assertEqual(both if len(both) <= arp_strings.TIP_LIMIT else reason,
+                         label.toolTip(),
                          "the mark is added to the row's own words, not swapped for them")
+        self.assertLessEqual(len(label.toolTip()), arp_strings.TIP_LIMIT, label.toolTip())
         self.assertNotIn(_single_line(params.description("dfao.resolution")), label.toolTip(),
                          "the model's documentation paragraph is back in the tooltip's seat")
         self.assertTrue(_single_line(params.hint("dfao.resolution")).isascii())
