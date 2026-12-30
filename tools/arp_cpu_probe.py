@@ -36,7 +36,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 os.environ.pop("QT_QPA_PLATFORM", None)
-os.environ.pop("QT_QPA_PLATFORM_OFFSCreen".replace("een", "EEN"), None)
+os.environ.pop("QT_QPA_PLATFORM_OFFSCREEN", None)
 
 import tools.window_frame_time as wft  # noqa: E402  (shares the framing, not the run)
 
