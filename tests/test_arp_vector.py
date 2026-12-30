@@ -8,7 +8,7 @@ Run directly, no pytest:
 The case this widget exists for is arithmetic, so most of what follows is measurement.  A
 buttoned ``QDoubleSpinBox`` on the committed sheet cannot be pushed under ~119 px -- the floor is
 ``QAbstractSpinBox``'s "seven m's" content assumption rather than the digits -- so three of them
-ask a 332 px viewport for 606..614, and three fields with their buttons switched off still ask
+ask a 437 px viewport (the panel refuses anything narrower than its own 432 px row floor), and three fields with their buttons switched off still ask
 237 once the 150 px label column is paid for.  The shape that fits is one stepper for all three
 fields instead of three, and the only proof that a shape that small is also a shape that works is
 a live widget: the widths below are read off laid-out widgets, the arrows are counted as pixels,
@@ -62,9 +62,16 @@ PRODUCT_FILE = arp_vector.__file__
 #: What a widget of this panel may never call, on itself or on a field it heads.
 BANNED_CALLS = ("setEnabled", "setDisabled", "setReadOnly")
 
-#: The panel's viewport, and the label column that is taken out of it.  Both are rulings rather
-#: than measurements: the label width is :data:`atreeviewer.ui.material_editor.ROW_LABEL_W`.
-VIEWPORT_W = 332
+#: The panel's viewport, and the label column that is taken out of it.  Neither is a bare number:
+#: the label width is :data:`atreeviewer.ui.material_editor.ROW_LABEL_W` (150 on this tree), and the
+#: viewport is what a panel handed ``W`` px paints into -- ``W - VIEWPORT_CHROME_W``, where the 36 px
+#: of chrome is the panel's own 24 px of layout margins plus the theme's 12 px vertical scrollbar
+#: (measured unmapped on the secondary screen at DPR 1.0: 473 -> 437, 500 -> 464, 650 -> 614).  The
+#: old triple 332/392/445 came from a *mapped* window whose frame leaked 8 px into the client area;
+#: CONTRACT.md 10.114 voided it, and once the panel states its own row floor (10.116) a ask below
+#: 468 is refused outright, so the delivered viewport never drops under 432 however narrow the dock.
+VIEWPORT_CHROME_W = 36
+VIEWPORT_W = 437
 ROW_LABEL_W = 150
 
 #: The ceiling the triple was commissioned against.  Three ``NoButtons`` boxes were measured at
@@ -269,7 +276,7 @@ class _Fixture(unittest.TestCase):
 
 # ------------------------------------------------------------------------ sizing
 class TestTripleFits(_Fixture):
-    """One line, three equal fields, and a width the 332 px viewport can actually pay for."""
+    """One line, three equal fields, and a width the 437 px viewport can actually pay for."""
 
     def test_the_triple_fits_the_viewport_it_is_built_for(self):
         """The commission: ``minimumSizeHint`` under 260 at a 150 px label column.
@@ -325,8 +332,8 @@ class TestTripleFits(_Fixture):
     def test_surplus_width_is_shared_and_never_lands_on_one_field(self):
         """A row wider than the triple is not a row with one wide box.
 
-        At the panel's 332 px viewport the triple is given more than it needs.  The surplus goes to
-        all three fields, so the only rounding the layout can do is the pixel that ``332`` cannot
+        At the panel's 437 px viewport the triple is given more than it needs.  The surplus goes to
+        all three fields, so the only rounding the layout can do is the pixel that ``437`` cannot
         divide by three -- never a field left at its minimum while its neighbour stretches.
         """
         triple = self._triple()
@@ -1144,22 +1151,27 @@ class TestVectorSourceRules(unittest.TestCase):
 class TestPanelDirectionRow(unittest.TestCase):
     """``light.dir`` in the panel it ships in, rather than the triple on its own.
 
-    The commission was a number about a row: on the shipped panel the direction line demanded
-    614 px -- the widest line on the panel, ahead of the three colour rows at 606 -- against a
-    324 px viewport, and it is that row which decides how wide the dock has to be.  So these
-    cases read the row the panel builds, not a widget built here.  Nothing is shown: a row's
-    ``minimumSizeHint`` is a layout answer and does not need a window, and a test that never
-    maps one cannot cover the user's screen (CONTRACT.md 10.114).
+    The commission was a number about a row: on the shipped panel before this fit the direction
+    line demanded 614 px -- the widest line on the panel, ahead of the three colour rows at 606 --
+    against a viewport the dock hands it (measured unmapped at DPR 1.0 on this tree: 437 px when the
+    panel is stood at 473, and never below 432 because the panel states its own row floor and the
+    dock refuses a narrower ask; CONTRACT.md 10.114 voided the old mapped 332/392/445 triple, and
+    10.116 is the floor).  So these cases read the row the panel builds, not a widget built here.
+    Nothing is shown: a row's ``minimumSizeHint`` is a layout answer and does not need a window, and
+    a test that never maps one cannot cover the user's screen (CONTRACT.md 10.114).
 
     The relative claim is the one that holds on every platform.  The absolute one -- that the row
-    lands under 380 px -- is a native-font figure and skips under ``offscreen`` for the reason
+    lands under 460 px -- is a native-font figure and skips under ``offscreen`` for the reason
     :func:`_require_metrics` gives.
     """
 
-    #: The row's own budget.  Measured natively at 354 px, this is the 148 px label column, two
-    #: 3 px gaps, the row's 3 px layout spacing, a 178 px triple and the 22 px reset mark, with
-    #: the slack a one-pixel label ruling (dev2's 150) or a font change would spend.
-    ROW_BUDGET_W = 380
+    #: The row's own budget.  Measured natively on this tree at 425 px, which is the 44 px row
+    #: indent, the 150 px label column (``advanced_render.ROW_LABEL_W``, the same measure
+    #: ``material_editor.ROW_LABEL_W`` ships -- dev2 / arp-ui-labels widened it from 148 to 150, two
+    #: pixels, not the "one-pixel" the earlier note claimed), the shared 3 px layout spacing, a
+    #: 178 px triple and the 22 px reset mark, with slack for a font change.  It sits above the
+    #: row's real demand so a wider range or a bigger face trips the case rather than the panel.
+    ROW_BUDGET_W = 460
 
     def setUp(self):
         self.app = _app()

@@ -3605,9 +3605,11 @@ class ArpPanelHygieneTest(unittest.TestCase):
                     if _normalise_hex(match.group(0)) not in allowed:
                         problems.append("%s:%d: colour %s is not a theme.PALETTE value"
                                         % (name, lineno, match.group(0)))
-        # Measured on 966f441: 35 sheet strings across 9 modules, of which 8 carry a
-        # border-radius -- all of them 0.  A sweep that saw none of those is a sweep whose
-        # detector broke, and silence is how a shape rule dies.
+        # Measured on this tree (arp-ui-truth): 31 sheet strings across 7 modules, of which 5
+        # carry a border-radius -- all 62 declarations read 0.  The older 966f441 note said 35/9/8;
+        # the sweep reads source literals, so it moves as files are added and restyled.  A sweep
+        # that saw none of those is a sweep whose detector broke, and silence is how a shape rule
+        # dies.
         self.assertGreaterEqual(swept, 20,
                                 "the sheet detector found only %d strings in the ui package"
                                 % swept)
