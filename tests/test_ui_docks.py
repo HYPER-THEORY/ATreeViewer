@@ -454,7 +454,7 @@ class TestTheme(unittest.TestCase):
         qss = theme_module.build_qss()
         self.assertIn(theme_module.ACCENT, qss)
         for selector in ("QScrollBar", "QPushButton", "QTabBar::tab", "QLineEdit",
-                         "QComboBox", "QMenu", "QToolTip", "QDockWidget"):
+                         "QComboBox", "QMenu", "QToolTip", "QDockWidget", "QSlider"):
             self.assertIn(selector, qss)
 
     def test_accent_override_propagates(self):
