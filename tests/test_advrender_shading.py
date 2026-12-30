@@ -680,6 +680,45 @@ class DefaultOnceTest(unittest.TestCase):
                          % (", ".join(sorted(hits)), ", ".join(sorted(known))))
 
 
+#: The nouns the table ships more than once, each one saved by the heading its row sits under.
+#: ``b868232`` took the section word off 23 labels -- "Distance Field Resolution" became
+#: "Resolution" -- and argued the five survivors with measured body distances in
+#: ``tests/test_advrender_params.py:LABEL_REPEATS``, the suite that owns this copy and that reads
+#: the panel's own ``ROW_H``/``theme.SPACING`` to know what a screenful is.  This list is the
+#: ratchet rather than the argument: a sixth shared noun fails here before anyone has measured
+#: how far apart its rows happen to sit, and a label that stops repeating fails here too, so the
+#: two files have to move together instead of one quietly contradicting the other.
+HEADING_SAVED_NOUNS = ("Power", "Radius", "Resolution", "Samples", "Steps")
+
+
+def section_anchor(group):
+    """One label in ``group`` that spells the section title the panel prints above the block.
+
+    ``advanced_render.py`` lays the table out as one heading per group, taken from
+    ``params.GROUP_TITLES``, and every algorithm block opens with an ``Enable <section>`` row.  A
+    bare noun is legible under that arrangement only because the block says which block it is, so
+    that anchor is what a repeat leans on -- and it is checkable from the table alone, with no
+    font, no widget and no pixel.
+
+    The match is on the stem and not the whole word, because "Light Colour" under "Lighting"
+    names its section exactly as loudly as "Enable DFAO" under "DFAO"; the helper
+    ``tests.test_advrender_params._echoing_words`` makes the same call for the same reason, and
+    the two files have to agree about what an echo is or one of them is wrong.  Words shorter
+    than three letters are left out, because "AO" is the name of the effect and no heading is
+    spelled that short.
+    """
+    title_words = [w for w in re.findall(r"[a-z]+",
+                        str(params.GROUP_TITLES.get(group, group)).lower()) if len(w) >= 3]
+    for name in params.names_in_group(group):
+        label_words = [w for w in re.findall(r"[a-z]+", params.spec(name).label.lower())
+                       if len(w) >= 3]
+        for word in label_words:
+            for top in title_words:
+                if word == top or word.startswith(top) or top.startswith(word):
+                    return params.spec(name).label
+    return ""
+
+
 class ParamModelTest(unittest.TestCase):
     """SPEC D3 hygiene for the owned model: pure, one control per field, none inert."""
 
@@ -712,13 +751,37 @@ class ParamModelTest(unittest.TestCase):
                               % (key, params.default(key), value))
 
     def test_every_key_is_described_and_grouped_exactly_once(self):
+        """One key per row, a sentence per key, and a name a reader can act on.
+
+        The name half used to demand that no two of the 50 rows print the same words anywhere on
+        the panel.  That was a rule, not a measurement, and the table stopped obeying it on
+        purpose: ``b868232`` took the section word off 23 labels so a row says what it moves
+        rather than restating the heading above it, and it recorded the five bare nouns that came
+        out the other side against the panel's real geometry.  A panel-wide ban contradicts that
+        work, so this suite pins the part of the rule no distance can excuse -- and no heading can
+        supply either.
+
+        * Two rows of *one* section may never share a label.  They sit 42 px apart under the same
+          heading, which is the separator the argument leans on, so a heading cannot tell them
+          apart and the pair is one control read twice.  ``LABEL_REPEATS``' own tolerance is
+          measured between sections and says nothing about this case.
+        * A section that lends its noun to another block has to say its own name inside itself.
+          That anchor is what makes a bare "Radius" readable, and a block without one would make
+          the repeat a guess -- which is the difference between "Power" under "GTAO" (a row
+          called "Enable GTAO" opens it) and a shared noun in a block that never names itself.
+        * The repeats are exactly :data:`HEADING_SAVED_NOUNS`, so the set can only be changed by
+          an edit that has to name the argued ledger it came from.
+
+        How far apart two carriers actually sit, and whether that clears one scroll viewport, is
+        the params suite's claim to make with numbers; it is asserted there, not duplicated here.
+        """
         seen = {}
         for name in params.ARP_PARAM_NAMES:
             seen[name] = seen.get(name, 0) + 1
         self.assertEqual([], sorted(n for n, c in seen.items() if c > 1),
                          "a parameter key is declared twice")
         self.assertEqual(len(params.ARP_PARAMS), len(seen))
-        labels = {}
+        carriers = {}
         for item in params.ARP_PARAMS:
             text = item.description
             self.assertGreaterEqual(len(text), 30, "%s has a stub description" % item.name)
@@ -728,9 +791,25 @@ class ParamModelTest(unittest.TestCase):
             self.assertNotIn("\n", text, "%s description is not single line" % item.name)
             self.assertIsNotNone(params.group_of(item.name),
                                  "%s belongs to no panel group" % item.name)
-            labels[item.label] = labels.get(item.label, 0) + 1
-        self.assertEqual([], sorted(l for l, c in labels.items() if c > 1),
-                         "two controls share a panel label")
+            carriers.setdefault(item.label, []).append(item)
+        shared = dict((label, rows) for label, rows in carriers.items() if len(rows) > 1)
+        for label, rows in sorted(shared.items()):
+            groups = [row.group for row in rows]
+            self.assertEqual(len(set(groups)), len(groups),
+                             "%r names %s inside one section, where the heading they share is "
+                             "the only thing that could tell them apart"
+                             % (label, ", ".join(row.name for row in rows)))
+            for row in rows:
+                self.assertTrue(section_anchor(row.group),
+                                "%r is repeated in %r, a block whose rows never spell their own "
+                                "heading, so nothing on the screen says which %s is meant"
+                                % (label, params.GROUP_TITLES.get(row.group, row.group), label))
+        self.assertEqual(sorted(HEADING_SAVED_NOUNS), sorted(shared),
+                         "the table repeats %s; %s is the set argued with measured distances in "
+                         "tests/test_advrender_params.py:LABEL_REPEATS, and a change here has to "
+                         "move that ledger with it"
+                         % (", ".join(sorted(shared)) or "nothing",
+                            ", ".join(HEADING_SAVED_NOUNS)))
         self.assertEqual(len(params.ARP_PARAMS), len(params.names()))
 
     def test_the_light_group_holds_the_five_rig_keys_and_nothing_else(self):
