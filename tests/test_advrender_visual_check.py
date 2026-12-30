@@ -618,12 +618,37 @@ class StateTest(unittest.TestCase):
             row["reason"].encode("ascii")
 
     def test_a_gated_key_under_arp_on_is_refused_with_the_tables_own_sentence(self) -> None:
-        """``shadow.blocker`` feeds the pcss penumbra search, which pcf never runs."""
+        """``shadow.blocker`` feeds the pcss penumbra search, which pcf never runs.
+
+        The line splits in two, and the split is the assertion.  The sentence is the one a person
+        reads -- the table's, key-free -- and the parenthetical after it is the part this report
+        exists to carry, because a defect line gets typed back into the CLI.  Asking the sentence
+        for a key, as this case used to, was a claim about a string the table no longer writes.
+        """
         params, _reason = TOOL.params_module()
         rows = TOOL.inert_requests(True, (("shadow.blocker", "2"),))
         self.assertEqual([row["key"] for row in rows], ["shadow.blocker"], rows)
-        self.assertTrue(rows[0]["reason"].startswith(params.GATE_PREFIX), rows[0]["reason"])
-        self.assertIn("shadow.mode", rows[0]["reason"], rows[0]["reason"])
+        sentence, bracket, keys = rows[0]["reason"].partition(" (")
+        self.assertTrue(bracket, "the report line lost its keys: " + rows[0]["reason"])
+        self.assertTrue(sentence.startswith(params.GATE_PREFIX), sentence)
+        self.assertEqual(params.gate_reason("shadow.blocker", TOOL.state_of(True, ())), sentence)
+        self.assertNotIn("shadow.mode", sentence, sentence)
+        self.assertNotIn(".", sentence, "the person-facing half carries a dotted key")
+        self.assertIn("shadow.mode", keys, rows[0]["reason"])
+        self.assertEqual(TOOL.gate_keys("shadow.blocker", TOOL.state_of(True, ())).strip("()"),
+                         keys.rstrip(")"))
+        # Two gates in the way is the case the parenthetical is worth its length for: the sentence
+        # names the filter, and the line still tells a caller both verbs to run.
+        both = TOOL.inert_requests(True, (("shadow.enable", "false"), ("shadow.blocker", "2")))
+        self.assertEqual(1, len(both), both)
+        self.assertEqual("(shadow.mode, shadow.enable)",
+                         TOOL.gate_keys("shadow.blocker",
+                                        TOOL.state_of(True, (("shadow.enable", "false"),))),
+                         "the keys come out nearest first, the order the caller has to move them")
+        self.assertTrue(both[0]["reason"].endswith("(shadow.mode, shadow.enable)"),
+                        both[0]["reason"])
+        self.assertEqual(TOOL.gate_keys("light.dir", TOOL.state_of(True, ())), "",
+                         "a live key has nothing to type")
         self.assertEqual([row["key"] for row in TOOL.inert_requests(True, (("ground.color",
                                                                             "0.1,0.2,0.3"),))],
                          ["ground.color"], "the plane is off by default, so its colour is unread")

@@ -10,7 +10,7 @@ controller stores its ``defaults()`` as session state, and ``abi.py`` packs it i
 ``ArpParams`` uniform.  That is four consumers on one table, so this suite pins the
 properties all four rely on rather than any individual value.
 
-Six families of assertion, one class each:
+Seven families of assertion, one class each:
 
 ``TableModelTest``
     The table is well formed: unique names, every group used, kinds from the declared
@@ -46,11 +46,19 @@ Six families of assertion, one class each:
 
 ``GateTableTest``
     ``ARP_GATES`` covers all 50 keys, every gate names a switch or a mode that can hold the
-    value it asks for, and each reason is one ASCII line under the tooltip's 200 characters that
-    names every switch it blames.  The families themselves are asserted by their exact sentence --
-    the ground behind ``ground.enable``, eleven shadow rows behind ``shadow.enable``, the filter
-    lanes behind ``shadow.mode``, the resolve rows one way and the SMAA threshold the other -- and
-    every claim is checked in both directions: inert while the parent holds, silent once it flips.
+    value it asks for, and each reason is one clause for the nearest gate: one ASCII line under
+    the tooltip's ``SENTENCE_LIMIT`` that names the switch it blames by its label and never by its
+    key.  The families themselves are asserted by their exact sentence -- the ground behind
+    ``ground.enable``, eleven shadow rows behind ``shadow.enable``, the filter lanes behind
+    ``shadow.mode``, the resolve rows one way and the SMAA threshold the other -- and every claim
+    is checked in both directions: inert while the parent holds, silent once it flips.
+
+``GateSentenceTest``
+    The same sentences counted from the other side: every combination of the eight keys a gate
+    asks about, times all 50 rows, and the twelve distinct lines that come out pinned as a table
+    with their measured widths.  No key, no backtick, no full stop, one ASCII line each, each one
+    a fixed point of ``arp_strings.tip`` -- and the dot ban shown to stop at the sentence, since
+    all 50 hints end in a period on purpose.
 
 ``PurityTest``
     ``params.py`` imports nothing but ``__future__``, ``abi.py`` and ``ids.py`` add only
@@ -927,6 +935,45 @@ class GateTableTest(unittest.TestCase):
         state.update(overrides)
         return state
 
+    # -------------------------------------------------------------------
+    # The sentences, composed rather than copied
+    # -------------------------------------------------------------------
+    # Every expectation below is built from ``params.label`` and the table's own prefix.  A
+    # rename of a row is then a rename in one place -- the table -- and these cases follow it,
+    # which is the whole reason the shipped wording was never "Ground is off".  The literal
+    # forms survive in :class:`GateSentenceTest`, where pinning the text against drift is the
+    # point rather than a nuisance.
+
+    @staticmethod
+    def _list(names):
+        # type: (list) -> str
+        """"A", "A or B", "A, B or C" -- the list grammar a disjunction reads with."""
+        if len(names) == 1:
+            return names[0]
+        return ", ".join(names[:-1]) + " or " + names[-1]
+
+    def _needs_on(self, *keys):
+        # type: (str) -> str
+        """The full reason for a row the switch ``keys`` has to see up."""
+        return (params.GATE_PREFIX + self._list([params.label(key) for key in keys])
+                + " is turned on")
+
+    def _needs_off(self, key):
+        # type: (str) -> str
+        """The full reason for a row that only runs while ``key`` is down."""
+        return params.GATE_PREFIX + params.label(key) + " is turned off"
+
+    def _needs_set(self, key, *tokens):
+        # type: (str, str) -> str
+        """The full reason for a row that waits on ``key`` holding one of ``tokens``."""
+        return params.GATE_PREFIX + params.label(key) + " is set to " + " or ".join(tokens)
+
+    def _bare(self, sentence):
+        # type: (str) -> str
+        """The same reason with its prefix trimmed off, which is what a clause is."""
+        self.assertTrue(sentence.startswith(params.GATE_PREFIX), sentence)
+        return sentence[len(params.GATE_PREFIX):]
+
     #: The five rows that describe a plane no pass draws while ``ground.enable`` is off.
     GROUND_ROWS = ("ground.color", "ground.size", "ground.offset", "ground.shadow", "ground.ao")
 
@@ -968,18 +1015,37 @@ class GateTableTest(unittest.TestCase):
                                       name + " asks " + key + " for a value it refuses")
 
     def test_the_master_switch_holds_back_every_other_row(self):
-        """With ARP off the shipped pipeline draws the viewport, so 49 rows say so."""
+        """With ARP off the shipped pipeline draws the viewport, so 49 rows say so.
+
+        Thirty nine of them are told about the master, because every algorithm ships switched on
+        and nothing nearer is down.  The other ten sit behind a switch the shipped state does
+        leave down -- five ground rows and the filter lanes -- and they hear about that one first,
+        which is what the nearest-gate rule is for.
+        """
         off = params.defaults()
         self.assertEqual(49, len(params.inert_names(off)))
         for name in params.ARP_PARAM_NAMES:
             self.assertEqual(name != params.MASTER_KEY, params.is_inert(name, off), name)
             reason = params.gate_reason(name, off)
-            if name != params.MASTER_KEY:
-                self.assertIn(" (enable) is off", reason, name)
-                self.assertIn(params.label(params.MASTER_KEY), reason, name)
+            if name == params.MASTER_KEY:
+                self.assertEqual("", reason, "the row that is asked for explains itself to nobody")
+                continue
+            gate = params.primary_gate(name, off)
+            self.assertEqual(params.GATE_PREFIX + params.gate_clause(gate, off), reason, name)
+            for key in gate.keys:
+                self.assertIn(params.label(key), reason, name + " blames a switch it never names")
+                self.assertNotIn(key, reason, name + " prints the key " + key)
+        named = [name for name in params.gated_names()
+                 if params.primary_gate(name, off).keys == (params.MASTER_KEY,)]
+        self.assertEqual(39, len(named))
+        for name in named:
+            self.assertEqual(self._needs_on(params.MASTER_KEY),
+                             params.gate_reason(name, off), name)
+        self.assertIn("ground.enable", named)
+        self.assertIn("vis.cells", named)
         live = self._state(enable=True)
         self.assertNotIn(params.MASTER_KEY, params.inert_names(live))
-        self.assertFalse(any(" (enable)" in params.gate_reason(name, live)
+        self.assertFalse(any(params.label(params.MASTER_KEY) in params.gate_reason(name, live)
                              for name in params.ARP_PARAM_NAMES),
                          "the master gate still shows once the pipeline is on")
 
@@ -1013,7 +1079,7 @@ class GateTableTest(unittest.TestCase):
         """Five rows describe a plane that no pass draws: the reason names that switch."""
         state = self._state(enable=True)
         for name in self.GROUND_ROWS:
-            self.assertEqual("no effect while Enable Ground (ground.enable) is off",
+            self.assertEqual(self._needs_on("ground.enable"),
                              params.gate_reason(name, state), name)
             self.assertEqual("ground.enable", params.primary_gate(name, state).keys[0], name)
         state["ground.enable"] = True
@@ -1027,29 +1093,43 @@ class GateTableTest(unittest.TestCase):
         rows are inert together, and one flip frees all of them at once."""
         self.assertEqual(12, len(self.SHADOW_ROWS))
         state = self._state(enable=True, **{"shadow.enable": False})
-        # Seven of the eleven only ever wait on the map; four also wait on the filter, and the
-        # reason says both, nearest switch first.
+        # Seven of the eleven only ever wait on the map; four also wait on the filter, which sits
+        # nearer, so those four name the filter alone and the map comes up on the next flip.
         single = ("shadow.resolution", "shadow.mode", "shadow.samples", "shadow.normal_bias",
                   "shadow.extent", "shadow.radius", "shadow.bias")
         both = ("shadow.blocker", "shadow.vsm_min_variance", "shadow.vsm_max_variance",
                 "shadow.vsm_blur")
         self.assertEqual(11, len(single) + len(both))
         for name in single + both:
+            blocking = params.blocking_gates(name, state)
+            self.assertEqual(1 if name in single else 2, len(blocking), name)
             reason = params.gate_reason(name, state)
-            self.assertIn("Enable Shadow (shadow.enable) is off", reason, name)
-            self.assertEqual(name in single, reason ==
-                             "no effect while Enable Shadow (shadow.enable) is off", name)
+            self.assertEqual(params.GATE_PREFIX + params.gate_clause(blocking[0], state),
+                             reason, name + " is one clause for the nearest gate")
+            self.assertNotIn(" and ", reason, name + " conjoined gates it no longer has to")
+        for name in single:
+            self.assertEqual(self._needs_on("shadow.enable"),
+                             params.gate_reason(name, state), name)
+        for name in both:
+            self.assertEqual(
+                self._needs_set("shadow.mode",
+                                "vsm" if name.startswith("shadow.vsm") else "pcss"),
+                params.gate_reason(name, state), name + " names the nearer filter, not the map")
+        self.assertIn("shadow.enable",
+                      [gate.keys[0] for gate in params.blocking_gates("shadow.vsm_blur", state)],
+                      "the map still blocks the row, it is just not the sentence's business yet")
         state["shadow.enable"] = True
         for name in single:
             self.assertFalse(params.is_inert(name, state), name)
             self.assertEqual("", params.gate_reason(name, state), name)
         for name in both:
-            self.assertEqual("no effect while Filter (shadow.mode) is pcf, not "
-                             + ("vsm" if name.startswith("shadow.vsm") else "pcss"),
-                             params.gate_reason(name, state), name)
+            self.assertEqual(
+                self._needs_set("shadow.mode",
+                                "vsm" if name.startswith("shadow.vsm") else "pcss"),
+                params.gate_reason(name, state), name)
 
     def test_the_filter_mode_gates_the_lanes_only_it_reads(self):
-        """Each mode's own set, and the exact wording of both directions.
+        """Each mode's own set, and the one sentence a row reads in each direction.
 
         The VSM lanes are the obvious half.  The half an audit of the switch list misses is
         ``shadow.radius`` and ``shadow.bias``: ``arp_shadow_visibility`` builds ``receiver`` as
@@ -1069,13 +1149,13 @@ class GateTableTest(unittest.TestCase):
             state["shadow.mode"] = mode
             shadow = set(name for name in params.inert_names(state) if name.startswith("shadow."))
             self.assertEqual(set(blocked), shadow, mode)
-        self.assertEqual("no effect while Filter (shadow.mode) is pcf, not vsm",
+        self.assertEqual(self._needs_set("shadow.mode", "vsm"),
                          params.gate_reason("shadow.vsm_blur", base))
-        self.assertEqual("no effect while Filter (shadow.mode) is pcf, not pcss",
+        self.assertEqual(self._needs_set("shadow.mode", "pcss"),
                          params.gate_reason("shadow.blocker", base))
         vsm = dict(base)
         vsm["shadow.mode"] = "vsm"
-        self.assertEqual("no effect while Filter (shadow.mode) is vsm, not pcf or pcss",
+        self.assertEqual(self._needs_set("shadow.mode", "pcf", "pcss"),
                          params.gate_reason("shadow.bias", vsm))
         # Two rows survive every filter: the tap count because the blur is compiled per count,
         # the normal offset because it moves the receiver before the modes part company.
@@ -1096,9 +1176,8 @@ class GateTableTest(unittest.TestCase):
         for switch, rows in families.items():
             state = self._state(enable=True, **{switch: False})
             for name in rows:
-                self.assertEqual(
-                    "no effect while %s (%s) is off" % (params.label(switch), switch),
-                    params.gate_reason(name, state), name)
+                self.assertEqual(self._needs_on(switch),
+                                 params.gate_reason(name, state), name)
             state[switch] = True
             for name in rows:
                 self.assertFalse(params.is_inert(name, state), name)
@@ -1115,7 +1194,7 @@ class GateTableTest(unittest.TestCase):
     def test_the_resolve_rows_wait_while_taa_is_off(self):
         state = self._state(enable=True, **{"taa.enable": False})
         for name in ("taa.history", "taa.clamp", "taa.jitter"):
-            self.assertEqual("no effect while Enable TAA (taa.enable) is off",
+            self.assertEqual(self._needs_on("taa.enable"),
                              params.gate_reason(name, state), name)
         state["taa.enable"] = True
         for name in ("taa.history", "taa.clamp", "taa.jitter"):
@@ -1131,7 +1210,7 @@ class GateTableTest(unittest.TestCase):
         """
         state = params.defaults()
         self.assertTrue(self._state(enable=True)["taa.enable"], "the table ships TAA on")
-        self.assertEqual("no effect while Enable TAA (taa.enable) is on",
+        self.assertEqual(self._needs_off("taa.enable"),
                          params.gate_reason("smaa.threshold", self._state(enable=True)))
         live = self._state(enable=True, **{"taa.enable": False})
         self.assertFalse(params.is_inert("smaa.threshold", live))
@@ -1141,18 +1220,20 @@ class GateTableTest(unittest.TestCase):
     def test_the_ground_needs_two_switches_for_a_shadow_and_any_term_for_ao(self):
         """Two compound gates the switch list cannot express, because they are AND and OR."""
         no_map = self._state(enable=True, **{"ground.enable": True, "shadow.enable": False})
-        self.assertEqual("no effect while Enable Shadow (shadow.enable) is off",
+        self.assertEqual(self._needs_on("shadow.enable"),
                          params.gate_reason("ground.shadow", no_map))
         self.assertEqual("shadow.enable", params.primary_gate("ground.shadow", no_map).keys[0])
         # The plane's own colour never needed the map, and saying so is as useful as the gate.
         self.assertFalse(params.is_inert("ground.color", no_map))
         no_terms = self._state(enable=True, **{"ground.enable": True, "gtao.enable": False,
                                                "dfao.enable": False, "contact.enable": False})
-        self.assertEqual(
-            "no effect while none of Enable GTAO (gtao.enable), Enable DFAO (dfao.enable) and"
-            " Enable Contact (contact.enable) is on",
-            params.gate_reason("ground.ao", no_terms))
+        self.assertEqual(self._needs_on(*params.GROUND_AO_TERMS),
+                         params.gate_reason("ground.ao", no_terms))
         self.assertEqual(params.GROUND_AO_TERMS, params.primary_gate("ground.ao", no_terms).keys)
+        for term in params.GROUND_AO_TERMS:
+            self.assertIn(params.label(term), params.gate_reason("ground.ao", no_terms), term)
+            self.assertNotIn(term, params.gate_reason("ground.ao", no_terms),
+                             term + " reaches the sentence as a key")
         for term in params.GROUND_AO_TERMS:
             state = dict(no_terms)
             state[term] = True
@@ -1172,7 +1253,14 @@ class GateTableTest(unittest.TestCase):
             self.assertEqual("", params.gate_reason(name, self._state(enable=True)), name)
             self.assertTrue(params.is_inert(name, params.defaults()), name)
 
-    def test_reasons_are_one_ascii_line_and_name_every_switch_they_blame(self):
+    def test_reasons_are_one_plain_line_and_name_only_the_nearest_switch(self):
+        """The shape contract, read over the states the panel can actually be opened in.
+
+        A reason is one clause for ``blocking_gates(...)[0]``, in labels and with no keys, so
+        half of these assertions run the opposite way from the ones they replaced: the labels of
+        the gate being blamed have to appear, every key of every gate in the chain has to stay
+        out, and the whole line has to fit the tooltip rather than merely stay on one line.
+        """
         states = (
             params.defaults(),
             self._state(enable=True),
@@ -1191,13 +1279,25 @@ class GateTableTest(unittest.TestCase):
                 self.assertTrue(reason.isascii(), repr(reason))
                 self.assertNotIn("\n", reason, name)
                 self.assertNotIn("\r", reason, name)
-                self.assertLessEqual(len(reason), 200, name + " will not fit a tooltip")
-                for gate in blocking:
-                    for key in gate.unmet(state):
-                        self.assertIn(key, reason, name + " does not name " + key)
-                        self.assertIn(params.label(key), reason, name)
+                self.assertLessEqual(len(reason), params.SENTENCE_LIMIT,
+                                     name + " will not fit one tooltip line")
                 primary = params.primary_gate(name, state)
                 self.assertIs(blocking[0] if blocking else None, primary, name)
+                if not blocking:
+                    continue
+                self.assertEqual(params.GATE_PREFIX + params.gate_clause(primary, state),
+                                 reason, name + " is its nearest gate and nothing else")
+                self.assertNotIn(" and ", reason, name + " still conjoins its gates")
+                self.assertNotIn("params", reason.lower(), name + " names the uniform block")
+                self.assertFalse(reason.endswith("."), name + " stops mid tooltip")
+                for key in primary.keys:
+                    self.assertIn(params.label(key), reason,
+                                  name + " blames a switch it never names")
+                for gate in blocking:
+                    for key in gate.keys:
+                        self.assertNotIn(key, reason,
+                                         name + " prints the key " + key + " for a person to read")
+                    self.assertNotIn("(", reason, name + " brackets a key")
 
     def test_the_marks_are_never_all_clear_because_two_switches_are_the_choice(self):
         """No state frees every row, and that is the pipeline's shape rather than the table's.
@@ -1227,14 +1327,14 @@ class GateTableTest(unittest.TestCase):
         self.assertEqual(set(), set.intersection(*[per_mode[m] for m in per_mode]))
 
     def test_a_partial_state_is_answered_from_the_table(self):
-        """A session that replies with three keys still gets a complete, honest sentence.
+        """A session that replies with one key still gets a complete, honest sentence.
 
         ``gate_reason`` is called on states nobody completed: a controller reply that carries one
         key, a test that names one, a panel row that cannot yet say a legal value.  A key the
         state omits is the table default -- the same reading ``changed`` uses -- and an unreadable
         object falls back the same way rather than reporting "live" for a state it never saw.
         """
-        self.assertEqual("no effect while Enable Ground (ground.enable) is off",
+        self.assertEqual(self._needs_on("ground.enable"),
                          params.gate_reason("ground.size", {"enable": True}))
         self.assertTrue(params.is_inert("ground.color", {}))
         self.assertEqual(49, len(params.inert_names({})))
@@ -1247,24 +1347,267 @@ class GateTableTest(unittest.TestCase):
         self.assertRaises(ValueError, params.gate_value, "shadow.not_a_key", {})
 
     def test_a_gate_clause_is_the_sentence_without_the_prefix(self):
-        """The panel composes one line per blocking switch, so it needs the bare clause."""
+        """A caller that has its own subject needs the bare clause, and never needs a key.
+
+        Three shapes and one rule between them: the clause says what to move, in the words the
+        row itself is called, and it never says what the row holds today -- which is why the
+        master switch's clause reads "is turned on" in the shipped state where it is off.
+        """
         state = self._state(enable=True)
         gate = params.primary_gate("ground.color", state)
-        self.assertEqual("Enable Ground (ground.enable) is off",
+        self.assertEqual(self._bare(self._needs_on("ground.enable")),
                          params.gate_clause(gate, state))
+        self.assertFalse(params.gate_clause(gate, state).startswith(params.GATE_PREFIX),
+                         "the clause is the tail, not a second whole sentence")
         self.assertTrue(params.gate_reason("ground.color", state).endswith(
-            params.gate_clause(gate, state)), "the clause is the head of the reason")
+            params.gate_clause(gate, state)), "the reason is the prefix and this clause")
         vsm = params.gates("shadow.vsm_blur")[0]
-        self.assertEqual("Filter (shadow.mode) is pcf, not vsm",
+        self.assertEqual(self._bare(self._needs_set("shadow.mode", "vsm")),
                          params.gate_clause(vsm, state))
         no_terms = self._state(enable=True, **{"gtao.enable": False, "dfao.enable": False,
                                                "contact.enable": False})
         ao_gate = params.gates("ground.ao")[1]
         self.assertEqual(params.GROUND_AO_TERMS, ao_gate.keys)
         self.assertEqual(
-            "none of Enable GTAO (gtao.enable), Enable DFAO (dfao.enable) and Enable"
-            " Contact (contact.enable) is on",
+            self._bare(self._needs_on(*params.GROUND_AO_TERMS)),
             params.gate_clause(ao_gate, no_terms))
+        self.assertIn(", ", params.gate_clause(ao_gate, no_terms),
+                      "three alternatives read as a list, not as a pair")
+        # The inverted gate is the one clause that asks for a switch to go the other way.
+        inverted = params.gates("smaa.threshold")[0]
+        self.assertEqual(self._bare(self._needs_off("taa.enable")),
+                         params.gate_clause(inverted, self._state(enable=True)))
+        for clause in (params.gate_clause(gate, state), params.gate_clause(vsm, state),
+                       params.gate_clause(ao_gate, no_terms),
+                       params.gate_clause(inverted, self._state(enable=True))):
+            for key in ("enable", "ground.enable", "shadow.mode", "taa.enable", "gtao.enable"):
+                self.assertNotIn(key, clause, clause)
+            self.assertNotIn("(", clause, clause)
+
+
+class GateSentenceTest(unittest.TestCase):
+    """The whole reachable sentence set, pinned as a table, so a thirteenth is a decision.
+
+    :class:`GateTableTest` checks each family's sentence where the family is the subject.  This
+    class asks the question nobody can answer from one family: how many sentences does the panel
+    ever show, all told?  Enumerating the real state product answers it -- every combination of the
+    eight keys the gate table asks about, times all 50 rows -- and the number is small enough to
+    read, which is the point.  A gate that only ever produced a sentence nobody had looked at is
+    how a 302-character tooltip reaches a panel, and twelve lines cannot hide one.
+
+    The literals here are the only place the shipped wording is copied on purpose.  Everything in
+    :class:`GateTableTest` is composed from ``params.label`` so that a rename moves the table and
+    the cases with it; this table exists to refuse a rename that changes the *sentences* silently.
+    """
+
+    #: Every sentence :func:`params.gate_reason` can print, with the length each one measures at
+    #: the time of writing.  Twelve gates in ``ARP_GATES``, twelve sentences, one per gate: a
+    #: clause is a function of the gate rather than of the state, which
+    #: :meth:`test_a_gate_writes_one_sentence_whatever_the_state` is what holds.  Sorted short to
+    #: long so the widest is the last thing a reader sees, and the widest is the disjunction --
+    #: the one sentence with three row labels in it, and the only one that has to be watched when
+    #: a label grows.
+    SENTENCES = (
+        (36, "Works only when Filter is set to vsm"),
+        (37, "Works only when Filter is set to pcss"),
+        (39, "Works only when Enable TAA is turned on"),
+        (40, "Works only when Enable DFAO is turned on"),
+        (40, "Works only when Enable GTAO is turned on"),
+        (40, "Works only when Enable TAA is turned off"),
+        (42, "Works only when Enable Ground is turned on"),
+        (42, "Works only when Enable Shadow is turned on"),
+        (43, "Works only when Enable Contact is turned on"),
+        (44, "Works only when Filter is set to pcf or pcss"),
+        (51, "Works only when Enable Advanced Render is turned on"),
+        (71, "Works only when Enable GTAO, Enable DFAO or Enable Contact is turned on"),
+    )
+
+    @classmethod
+    def _gate_keys(cls):
+        # type: () -> tuple
+        """The keys ``ARP_GATES`` asks about, in first-declaration order."""
+        keys = []
+        for name in params.ARP_PARAM_NAMES:
+            for gate in params.ARP_GATES[name]:
+                for key in gate.keys:
+                    if key not in keys:
+                        keys.append(key)
+        return tuple(keys)
+
+    @classmethod
+    def _states(cls):
+        # type: () -> tuple
+        """The full product of every gate key's answers -- every state, not a sample of them.
+
+        An odometer, because ``itertools`` is a reasonable thing for a test to import and an
+        unreasonable one for a module that measures what ``params.py`` may need.  Only these keys
+        vary: no other row can move a sentence, so a state is decided by them alone.
+        """
+        base = params.defaults()
+        rows = [{}]
+        for key in cls._gate_keys():
+            item = params.spec(key)
+            if item.kind in (params.MODE, params.COUNT):
+                domain = [str(choice) for choice in item.choices]
+            else:
+                domain = [False, True]
+            grown = []
+            for row in rows:
+                for value in domain:
+                    step = dict(row)
+                    step[key] = value
+                    grown.append(step)
+            rows = grown
+        return tuple(dict(list(base.items()) + sorted(step.items())) for step in rows)
+
+    @classmethod
+    def _reachable(cls):
+        # type: () -> set
+        """Every non-empty reason over the full state product and all 50 rows."""
+        found = set()
+        for state in cls._states():
+            for name in params.ARP_PARAM_NAMES:
+                text = params.gate_reason(name, state)
+                if text:
+                    found.add(text)
+        return found
+
+    def test_the_state_product_is_the_size_the_set_was_measured_over(self):
+        """384 states, 50 rows, 19200 readings -- and the table is what those readings came from.
+
+        Pinning the denominator is what makes the twelve mean anything: a ``_states`` that quietly
+        stopped covering a switch would shrink the product and still print a tidy set.
+        """
+        keys = self._gate_keys()
+        self.assertEqual({"contact.enable", "dfao.enable", "enable", "ground.enable",
+                          "gtao.enable", "shadow.enable", "shadow.mode", "taa.enable"}, set(keys))
+        self.assertEqual(8, len(keys), keys)
+        self.assertEqual(384, len(self._states()))
+        self.assertEqual(len(self.SENTENCES), len(set(text for _n, text in self.SENTENCES)),
+                         "the pinned table holds a duplicate")
+
+    def test_the_reachable_set_is_exactly_the_pinned_table(self):
+        """No new sentence, and none of the twelve left unreachable."""
+        reachable = self._reachable()
+        self.assertEqual(set(text for _number, text in self.SENTENCES), reachable)
+        self.assertEqual(12, len(reachable), sorted(reachable))
+        for number, text in self.SENTENCES:
+            self.assertIn(text, reachable, text + " is pinned but no row ever prints it")
+        self.assertNotIn("", reachable)
+        for text in reachable:
+            self.assertTrue(text.startswith(params.GATE_PREFIX), text)
+
+    def test_a_gate_writes_one_sentence_whatever_the_state(self):
+        """The reason twelve gates give twelve sentences rather than twelve times 384.
+
+        A clause names what the gate wants, never what the row holds today, so it cannot drift
+        with the state.  That is what lets a tooltip stay short: a clause that also reported the
+        current answer had to be joined per gate to be useful, and the join is what overflowed.
+
+        Walked through :func:`params.blocking_gates` rather than handed a gate cold, because a
+        disjunction only reaches a person's tooltip when all of its alternatives are down -- asked
+        about a gate the state already satisfies, :func:`params.gate_clause` is describing an
+        instruction nobody needs and is free to name a subset.
+        """
+        shapes = params._gate_shapes()
+        self.assertEqual(12, len(shapes), [gate.keys for gate in shapes])
+        by_shape = {}
+        for state in self._states():
+            for name in params.ARP_PARAM_NAMES:
+                blocking = params.blocking_gates(name, state)
+                if not blocking:
+                    continue
+                gate = blocking[0]
+                by_shape.setdefault((gate.keys, gate.values), set()).add(
+                    params.gate_clause(gate, state))
+        self.assertEqual(12, len(by_shape), sorted(by_shape))
+        for keys, texts in by_shape.items():
+            self.assertEqual(1, len(texts),
+                             "%s reads as %s" % (keys, sorted(texts)))
+        self.assertEqual(len(by_shape), len(self._reachable()),
+                         "two gates read alike, so a row cannot say which one to move")
+
+    def test_the_widest_sentence_fits_one_tooltip_line(self):
+        """The disjunction is the ceiling, and it is the row a label rename can push over."""
+        widest = max(len(text) for _number, text in self.SENTENCES)
+        self.assertEqual(widest, max(len(text) for text in self._reachable()))
+        self.assertLessEqual(widest, params.SENTENCE_LIMIT)
+        self.assertEqual(3, len(params.GROUND_AO_TERMS),
+                         "the disjunction gained an alternative; re-measure it here")
+        for number, text in self.SENTENCES:
+            self.assertEqual(number, len(text),
+                             "%s measures %d, not the pinned %d" % (text, len(text), number))
+
+    def test_no_sentence_carries_a_key_a_backtick_or_the_word_params(self):
+        """A tooltip is read by somebody looking at a row, not at a terminal."""
+        for text in self._reachable():
+            self.assertNotIn("`", text, text)
+            self.assertNotIn("params", text.lower(), text)
+            self.assertNotIn(" (", text, text + " still brackets a key the way the old one did")
+            for key in params.ARP_PARAM_NAMES:
+                if "." in key:
+                    self.assertNotIn(key, text, text + " prints " + key)
+
+    def test_no_sentence_ends_in_a_full_stop(self):
+        """The dot is banned because it is how a key arrives, and a gate clause is not prose.
+
+        This is the rule that must not reach a ``hint`` -- see
+        :meth:`test_the_period_rule_never_reaches_a_hint` -- and it holds on its own terms here
+        because a clause is joined to the row's own words by ``arp_strings.TIP_JOIN``, where a
+        period in the middle claims two endings for one line.
+        """
+        for text in self._reachable():
+            self.assertNotIn(".", text, text)
+            self.assertFalse(text.endswith("."), text)
+
+    def test_every_sentence_is_one_ascii_line(self):
+        for text in self._reachable():
+            self.assertTrue(text.isascii(), repr(text))
+            self.assertNotIn("\n", text, text)
+            self.assertNotIn("\r", text, text)
+
+    def test_every_sentence_survives_the_panel_tip_helper_untouched(self):
+        """``arp_strings.tip`` is the shipped ceiling, so a sentence has to pass it whole.
+
+        The panel's helper folds, escapes and then cuts at the last whole word that fits 80.  A
+        sentence it cuts is a sentence whose instruction arrived in pieces, so the fixed point is
+        the claim, not the length: ``tip(x) == x`` for all twelve.
+        """
+        from atreeviewer.ui import arp_strings
+        for text in self._reachable():
+            self.assertEqual(text, arp_strings.tip(text),
+                             "the tooltip helper shortens this sentence")
+            self.assertEqual(text, arp_strings.compose_tip(text, ""),
+                             "the tooltip helper's join loses the sentence on its own")
+
+    def test_the_period_rule_never_reaches_a_hint(self):
+        """The landmine, pinned: the dot ban is scoped to gate sentences, not to prose.
+
+        Every one of the 50 shipped hints ends in a full stop -- the convention the copy pass
+        settled and ``TableModelTest`` pins -- and :func:`params._check_gate_sentence` would
+        refuse each of them.  That is the correct answer for a clause and a wrong one for a hint,
+        so the import runs the ban over the sentences and not over the table's prose.  Asserting
+        the refusal here is the proof: were the check ever pointed at a hint, this import would
+        already have raised and no line of this file would run.
+        """
+        params._check_gate_sentence("gate", "Works only when nowhere is turned on")
+        self.assertRaises(ValueError, params._check_gate_sentence, "gate",
+                          "Works only when ground.enable is turned on")
+        for name in params.ARP_PARAM_NAMES:
+            hint = params.hint(name)
+            self.assertTrue(hint.endswith("."), name + " hint lost its full stop: " + hint)
+            self.assertLessEqual(len(hint), params.HINT_LIMIT, name)
+            self.assertRaises(ValueError, params._check_gate_sentence, name, hint)
+        self.assertGreaterEqual(len(params.ARP_PARAM_NAMES), 50)
+
+    def test_the_old_key_naming_words_are_gone(self):
+        """A silent revert would re-press the prefix the shipped panels were retargeted off."""
+        for text in self._reachable():
+            self.assertNotIn("no effect", text, text)
+            self.assertNotIn("none of", text, text)
+            self.assertNotIn(", not ", text, text)
+            self.assertTrue(text.startswith("Works only when "), text)
+
 
 class PurityTest(unittest.TestCase):
     """The three pure modules import nothing that could tie them to a GPU or a GUI."""
