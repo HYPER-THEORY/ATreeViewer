@@ -209,7 +209,7 @@ class MainWindow(QMainWindow):
         # A dock that keeps its rows instead of the share it was offered is a fact the person in
         # front of the window should hear, not only a field in a snapshot: the manager emits on the
         # empty-to-non-empty edge, so one change is announced once rather than on every replayed
-        # split (ruling 10.115).
+        # split (ruling 10.116).
         self.docks.balance_note_changed.connect(self._on_balance_note)
         # The manager unmounts panels; the shell releases what a panel holds.
         self.docks.set_close_handler(self._release_closed_tab)
@@ -1701,7 +1701,7 @@ class MainWindow(QMainWindow):
         The note is already in :meth:`MainWindow.snapshot`, which is where a test or a
         post-mortem looks; someone watching the screen only sees a panel whose rows were cut.  The
         line is the note verbatim under a source prefix -- the note names the dock whose rows took
-        the room, the pixels and the dock that paid them (ruling 10.115), so every number in the
+        the room, the pixels and the dock that paid them (ruling 10.116), so every number in the
         status bar here carries its own provenance and none of it is the window's minimum or a
         controller value in disguise.
         """
