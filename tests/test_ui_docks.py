@@ -1477,6 +1477,204 @@ class TestPanelWidthFloor(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# tabbed-group extents and the balance-note announcement (shell acceptance)
+# ---------------------------------------------------------------------------
+
+class TestTabbedGroupExtents(unittest.TestCase):
+    """A tab group's rectangle is what its raised member holds, and the bar says so as it moves.
+
+    Two shell bugs dev1's acceptance found inside the real ``QMainWindow``/``DockManager`` shell,
+    both reachable without any ARP panel gate of their own.  The moment a sibling tab is raised,
+    Qt parks a tab group's head dock at negative coordinates and stops updating its geometry, so
+    every extent the balance machinery read off the head was the width of a resize long gone: on
+    the shell, a 1280 -> 828 -> 1280 cycle drifted the viewport ratio from 1.704 to 1.066, and at
+    1600 the stale readback agreed with an equal split inside ``BALANCE_SLACK_PX``, so a 1.001
+    ratio went out with an empty note.  And ``_publish_balance_note`` announced only the
+    empty-to-non-empty edge, so a refusal whose sentence changed -- a different room, a different
+    floor -- was never announced and the status bar went on stating a room the window was no
+    longer in.
+
+    The right column here is a plain wide panel, not the Advanced Render one: offscreen the ARP
+    panel's note line pins its floor at 593 px, which is the width the head froze at, so a gate
+    built on it cannot tell the substitution from the raw read.  A panel that demands 456 px
+    varies its column across the cycle (473 fresh, 456 at the floor, 592 at 1600), which is what
+    makes the parked head's frozen width observable; the parking and the reads it feeds are all
+    this module's own code, none of it panel-specific.
+    """
+
+    #: What the wide right-column panel demands, chosen under the fresh ratio share so the 1280
+    #: split lands (1280 / (1 + VIEWPORT_RATIO) = 474) and the ratio is observable at all.
+    WIDE_MIN_W = 456
+
+    def setUp(self):
+        self.app = _app()
+        self.settings = _fresh_settings()
+        self.addCleanup(self.settings.clear)
+
+    def tearDown(self):
+        _pump()
+        _destroy(getattr(self, "window", None))
+        self.window = None
+        _pump()
+
+    def _wide_content(self):
+        label = _content("W")
+        label.setMinimumWidth(self.WIDE_MIN_W)
+        return label
+
+    def _shell(self):
+        """The certified shell shape: a viewport left, a tabbed right group headed by the outliner.
+
+        The wide panel is the third right-side tab and the one left raised (``add_tab`` selects it
+        after the rebuild), which is what parks the group's head and freezes its geometry.  Returns
+        ``(viewport, head, wide)``.
+        """
+        self.window = QMainWindow()
+        self.window.resize(1280, 800)
+        self.docks = DockManager(self.window, settings=self.settings)
+        self.window.show()
+        _pump()
+        self.docks.add_tab("viewport", "Viewport", _content("V"), tab_id="viewport:1")
+        self.docks.add_tab("hierarchy", "Head", _content("H"), tab_id="hierarchy:2")
+        self.docks.add_tab("advanced_render", "Wide", self._wide_content(),
+                           tab_id="advanced_render:3")
+        _pump(12)
+        _settle(SETTLE_MS + 40.0, 10)
+        return (self.docks.panel("viewport:1"), self.docks.panel("hierarchy:2"),
+                self.docks.panel("advanced_render:3"))
+
+    def _to(self, width, height):
+        self.window.resize(width, height)
+        _pump(10)
+        _settle(SETTLE_MS + 60.0, 10)
+
+    def test_extents_read_a_tabbed_group_through_its_raised_member(self):
+        viewport, head, wide = self._shell()
+        self._to(1600, 800)
+        self.assertLess(int(head.geometry().x()), 0,
+                        "premise: the raised sibling never parked the head off the frame")
+        self.assertNotEqual(int(head.width()), int(wide.width()),
+                            "premise: the parked head froze at the raised member's width, so "
+                            "this gate cannot tell the substitution from the raw read")
+        self.assertEqual(self.docks._extents([head], Qt.Horizontal), [int(wide.width())],
+                         "a parked member's extent is the raised member's, not the frozen "
+                         "geometry Qt stopped updating")
+        live = self.docks._competing([viewport, head], Qt.Horizontal)
+        self.assertEqual(self.docks._group_side(live, Qt.Horizontal),
+                         int(viewport.width()) + int(wide.width()),
+                         "the room the shares divide is the viewport plus the raised member's "
+                         "column, not a sum with a parked head's stale width in it")
+
+    def test_the_resize_cycle_holds_the_viewport_ratio(self):
+        viewport, head, wide = self._shell()
+
+        def pair_ratio():
+            return int(viewport.width()) / max(1, int(wide.width()))
+
+        self.assertAlmostEqual(pair_ratio(), VIEWPORT_RATIO, delta=0.05,
+                               msg="the fresh window already missed the shipped ratio")
+        # The floor-pinned window: both columns stand on their own minimum, so the ratio ask is
+        # not what lands here -- the squeeze is.
+        self._to(200, 800)
+        self.assertEqual(self.window.width(), int(viewport.minimumWidth()) + self.WIDE_MIN_W,
+                         "the window did not sit on its own minimum hint")
+        self.assertEqual(int(viewport.width()), int(viewport.minimumWidth()),
+                         "the viewport did not stand on its floor at the pinned window")
+        self.assertEqual(int(wide.width()), self.WIDE_MIN_W,
+                         "the wide column did not stand on its floor at the pinned window")
+        self._to(1280, 800)
+        self.assertAlmostEqual(pair_ratio(), VIEWPORT_RATIO, delta=0.05,
+                               msg="the cycle drifted the viewport ratio; the pair was read off "
+                               "a parked head dock")
+        self.assertEqual(self.docks.balance_note(), "",
+                         "a cycle that landed the shipped ratio still reported a refusal")
+        self._to(1600, 800)
+        self.assertAlmostEqual(pair_ratio(), VIEWPORT_RATIO, delta=0.05,
+                               msg="the drifted pair carried into 1600 as a near-equal split")
+        self.assertEqual(self.docks.balance_note(), "",
+                         "a landed split at 1600 was reported as a refusal")
+
+    def test_the_group_side_spans_the_room_the_layout_delivered(self):
+        viewport, head, wide = self._shell()
+        live = self.docks._competing([viewport, head], Qt.Horizontal)
+        for width, height in ((900, 700), (1280, 800), (1600, 800)):
+            self._to(width, height)
+            self.assertLess(int(head.geometry().x()), 0,
+                            "premise: the head dock came back on the frame at %d" % width)
+            side = self.docks._group_side(live, Qt.Horizontal)
+            self.assertEqual(side, int(viewport.width()) + int(wide.width()),
+                             "at %d the shares divided %d while the screen holds %d"
+                             % (width, side, int(viewport.width()) + int(wide.width())))
+            self.assertLessEqual(side, self.window.width() + BALANCE_SLACK_PX,
+                                 "at %d the group was handed a cardinal past its own window"
+                                 % width)
+
+    def test_a_changed_refusal_is_announced_again(self):
+        viewport, head, wide = self._shell()
+        seen = []
+        self.docks.balance_note_changed.connect(seen.append)
+        self._to(1100, 800)
+        first = self.docks.balance_note()
+        self.assertTrue(first, "no refusal was derived at 1100, so there was nothing to announce")
+        self.assertIn(first, seen, "the first refusal was never announced")
+        self.assertEqual(seen[-1], first,
+                         "the bar was left holding something other than the refusal")
+        self._to(900, 700)
+        second = self.docks.balance_note()
+        self.assertTrue(second, "no refusal was derived at 900, so the reason never changed")
+        self.assertNotEqual(second, first,
+                            "premise: both windows derived the same sentence, so nothing changed")
+        self.assertIn(second, seen,
+                      "a refusal whose sentence changed was never announced; the bar still "
+                      "holds: %s" % first)
+        self.assertEqual(seen[-1], second,
+                         "the bar was left holding the refusal the window had moved out of")
+
+    def test_an_identical_sentence_is_not_re_announced(self):
+        viewport, head, wide = self._shell()
+        seen = []
+        self.docks.balance_note_changed.connect(seen.append)
+        self._to(900, 700)
+        note = self.docks.balance_note()
+        self.assertTrue(note, "no refusal was derived at 900, so there was nothing to hold")
+        before = list(seen)
+        self.assertTrue(before, "the refusal was never announced in the first place")
+        # An identical relayout: the replay re-derives the same line, then one more publish.
+        self.docks._rebalance()
+        _pump(10)
+        _settle(SETTLE_MS + 60.0, 10)
+        self.assertEqual(self.docks.balance_note(), note,
+                         "premise: the replay derived a different sentence")
+        self.assertEqual(seen, before,
+                         "an unchanged sentence was announced again")
+        self.docks._publish_balance_note()
+        self.assertEqual(seen, before, "an identical publish announced again")
+        self.assertEqual(self.docks._balance_note_sent, note,
+                         "the remembered text stopped matching the note on the bar")
+
+    def test_a_cleared_note_keeps_the_next_refusal_an_announcement(self):
+        viewport, head, wide = self._shell()
+        seen = []
+        self.docks.balance_note_changed.connect(seen.append)
+        self._to(900, 700)
+        note = self.docks.balance_note()
+        self.assertTrue(note, "no refusal was derived at 900, so there was nothing to clear")
+        held = list(seen)
+        self.assertTrue(held, "the refusal was never announced in the first place")
+        self._to(1280, 800)
+        self.assertEqual(self.docks.balance_note(), "",
+                         "the refusal outlived the window that derived it")
+        self.assertEqual(seen, held, "an empty note was announced, not just cleared")
+        self.assertEqual(self.docks._balance_note_sent, "",
+                         "the empty note did not clear the remembered text")
+        self._to(900, 700)
+        self.assertEqual(self.docks.balance_note(), note,
+                         "premise: the same window derived a different sentence the second time")
+        self.assertEqual(seen[-1], note,
+                         "a refusal after a clear was never announced")
+
+
+# ---------------------------------------------------------------------------
 # main window
 # ---------------------------------------------------------------------------
 

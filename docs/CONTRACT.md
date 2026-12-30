@@ -9780,7 +9780,8 @@ holds, 108 px more than the arrangement offered it; 108 px of width was taken fr
 
 机制是 `_extent_floor_owner()` 连同数值一起返回"谁要的"，`_refusal_note` 在两者不同时把两个名字
 都写出来——组头仍然站在被分的那条线上，所以不能只写幕后那块。这句话通过
-`DockManager.balance_note_changed` 在空→非空的边上送到状态栏（`main_window._on_balance_note`），
+`DockManager.balance_note_changed` 在句子内容变化的边上送到状态栏——改写即重发、相同不重发、
+清空即静默不发（`main_window._on_balance_note`），
 所以它是给用窗口的人看的，不只是给 `snapshot()` 看的。
 
 **地板是推导出来的，不是缓存出来的。** 与可折叠分区合并之后暴露出两半同一个毛病（合并前的本树实测）：
