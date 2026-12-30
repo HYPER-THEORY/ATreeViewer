@@ -1033,7 +1033,7 @@ def _require_real_face(case):
     if families:
         return
     case.skipTest(
-        "BLOCKED(owner dev4 / arp-ui-tipshoot, contract 10.116): this platform loaded %d font "
+        "BLOCKED(owner dev4 / arp-ui-tipshoot, contract 10.115): this platform loaded %d font "
         "families and horizontalAdvance(%r) answers %s px for a 24-character string, so a byte "
         "count, an ink fraction or a label width taken here measures a stand-in face and not the "
         "one the panel ships.  The string half of the same claim -- the painted label is the "
