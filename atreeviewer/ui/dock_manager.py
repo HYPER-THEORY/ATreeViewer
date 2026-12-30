@@ -386,8 +386,9 @@ class DockManager(QObject):
         #: Whether the ``resizeDocks`` passing through that wrapper is this manager's own ask.  The
         #: arrangement re-asking itself is not a caller to disclose a refusal to.
         self._own_ask = False
-        #: The last line handed to :attr:`balance_note_changed`.  The signal carries an edge rather
-        #: than a value, so this is what keeps a re-asked refusal from being announced twice.
+        #: The last line handed to :attr:`balance_note_changed`.  The signal announces a change of
+        #: content rather than a value, so this is what keeps a re-asked refusal with an unchanged
+        #: sentence from being announced twice.
         self._balance_note_sent = ""
         #: Whether a replay is running right now.  A pass moves docks, moving docks sends the
         #: panels' own ``Resize`` events, and this filter is one of the things those events arm.
@@ -1785,22 +1786,30 @@ class DockManager(QObject):
         return "; ".join(self._balance_notes[key] for key in sorted(self._balance_notes))
 
     def _publish_balance_note(self) -> None:
-        """Emit :attr:`balance_note_changed` on the empty-to-non-empty edge of :meth:`balance_note`.
+        """Emit :attr:`balance_note_changed` whenever the line's content changes.
 
         Cheap and idempotent, which is why every site that can change a note calls it instead of
-        trying to remember which branch it is in: comparing the joined line is one string test, and
-        a note that went back to empty only clears the remembered text so the *next* refusal is
-        still an announcement.
+        trying to remember which branch it is in: comparing the joined line is one string test.
+        The edge the signal used to carry was the empty-to-non-empty one, and that made the
+        status bar a liar the moment a refusal's *reason* moved under it: at 1100 the bar took
+        the 61 px sentence, a resize to 900 then derived the 108 px sentence into
+        :meth:`balance_note`, and nobody was told -- the bar went on stating a room it was no
+        longer in.  So the comparison is on the content itself: a sentence that changed is
+        announced again, an identical sentence on every relayout is not (the replay a settle
+        runs re-derives the same line over and over, and re-announcing it is the spam this
+        method's string test exists to stop), and an empty line only clears the remembered
+        text -- which is what keeps the *next* refusal an announcement.
         """
         note = self.balance_note()
-        if note and not self._balance_note_sent:
-            self._balance_note_sent = note
-            try:
-                self.balance_note_changed.emit(note)
-            except Exception:  # pragma: no cover - shell disconnected mid-teardown
-                return
-        elif not note:
-            self._balance_note_sent = ""
+        if note == self._balance_note_sent:
+            return
+        self._balance_note_sent = note
+        if not note:
+            return
+        try:
+            self.balance_note_changed.emit(note)
+        except Exception:  # pragma: no cover - shell disconnected mid-teardown
+            return
 
     def _balance(self, panels: List[TabPanel], orientation: Qt.Orientation,
                  sizes: Optional[Callable] = None) -> None:
