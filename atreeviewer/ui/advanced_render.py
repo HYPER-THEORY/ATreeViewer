@@ -137,7 +137,9 @@ What the panel prints, and how far (CONTRACT.md 10.113, owner dev6's module, dev
     that module's ``TIP_LIMIT`` rather than a number this file keeps a copy of.  Three doors:
     :func:`_row_tip` for a row's own sentence, :func:`_marked_tip` for a verdict plus that sentence,
     and :func:`arp_strings.tip` / :func:`arp_strings.compose_tip` for the two lines the panel writes
-    for itself (a reset mark's target, an axis field's name).  Nothing else sets a tooltip.
+    for itself (a reset mark's target, an axis field's name).  A row's fallback for a control it
+    builds before the hint exists -- its name, its label, its range -- takes the same fold, so no
+    string reaches Qt with a tooltip that bypassed the ceiling.
 
     A row's sentence is ``params.ArpParam.hint``, not ``params.ArpParam.description``.  The table
     already splits the two and says why at ``params.py:112``: the hint is the UI string, bounded by
@@ -899,12 +901,15 @@ class AdvancedRenderTab(QWidget):
         row.host = host
 
         tip = _row_tip(spec)
+        # The fallbacks go through the same door: a row with no hint still shows its name, and a
+        # name is short today only because the label ceiling sits under the tooltip ceiling.
+        name_tip = arp_strings.tip(tip or spec.name)
         name_label = _GateNameLabel(self, spec.name, spec.label, host)
         name_label.setFixedWidth(ROW_LABEL_W)
-        name_label.setToolTip(tip or spec.name)
+        name_label.setToolTip(name_tip)
         layout.addWidget(name_label)
         row.name_label = name_label
-        row.tips.append((name_label, tip or spec.name))
+        row.tips.append((name_label, name_tip))
 
         if spec.kind == module.BOOL:
             # The words live in the name column, so the box carries none of its own: a
@@ -912,7 +917,7 @@ class AdvancedRenderTab(QWidget):
             # ``tests/test_ui_docks.py`` exists to refuse.
             check = QCheckBox(host)
             check.setAccessibleName(spec.label)
-            check.setToolTip(tip or spec.label)
+            check.setToolTip(arp_strings.tip(tip or spec.label))
             check.toggled.connect(lambda _on=False, n=spec.name: self._on_changed(n))
             row.check = check
             layout.addWidget(check, 0, Qt.AlignVCenter)
@@ -922,8 +927,8 @@ class AdvancedRenderTab(QWidget):
             slider = QSlider(Qt.Horizontal, host)
             slider.setRange(0, _steps_for(spec.minimum, spec.maximum, spec.step))
             slider.setAccessibleName(spec.label)
-            slider.setToolTip(tip or "{0} in {1}..{2}".format(
-                spec.label, spec.minimum, spec.maximum))
+            slider.setToolTip(arp_strings.tip(tip or "{0} in {1}..{2}".format(
+                spec.label, spec.minimum, spec.maximum)))
             row.spin = spin
             row.slider = slider
             layout.addWidget(slider, 1)
@@ -940,7 +945,7 @@ class AdvancedRenderTab(QWidget):
                 # data is what the panel reads back, so the caps lane can only ever touch the
                 # screen (10.113's fifth clause).
                 combo.addItem(arp_strings.display_value(spec.name, choice), int(choice))
-            combo.setToolTip(tip or spec.label)
+            combo.setToolTip(arp_strings.tip(tip or spec.label))
             combo.setAccessibleName(spec.label)
             combo.currentIndexChanged.connect(
                 lambda _index=0, n=spec.name: self._on_changed(n))
@@ -958,7 +963,7 @@ class AdvancedRenderTab(QWidget):
                 # that renames what it does not know would eat tomorrow's filter before the table
                 # has said anything about it.
                 combo.addItem(arp_strings.display_token(str(choice)), str(choice))
-            combo.setToolTip(tip or spec.label)
+            combo.setToolTip(arp_strings.tip(tip or spec.label))
             combo.setAccessibleName(spec.label)
             combo.currentIndexChanged.connect(
                 lambda _index=0, n=spec.name: self._on_changed(n))
