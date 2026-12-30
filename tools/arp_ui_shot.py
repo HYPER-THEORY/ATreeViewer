@@ -98,6 +98,10 @@ PUMP_SHOW = 14
 PUMP_SETTLE = 3
 PUMP_ADJUST = 4
 PUMP_POPUP = 8
+#: Global offset from the parked screen's origin.  A left-hand secondary has a negative x, and
+#: a window at exactly that origin loses its title bar off the top on some drivers, so the
+#: capture is dropped in by a margin instead of sitting flush on the corner.
+PARK_MARGIN = 24
 
 
 def parse_widths(text):
@@ -188,6 +192,38 @@ class Harness(object):
     def pump(self, count=PUMP_SETTLE):
         for _ in range(int(count)):
             self.app.processEvents()
+
+    def park(self, widget):
+        """Move a shown top-level onto a secondary monitor, so the capture never covers the desk.
+
+        A panel measured on top of the person's own editor is a panel nobody can trust: the
+        grab is fine either way, but the flash of a window over live work is not.  With one
+        screen there is nowhere to put it, so the run says ``primary`` and carries on rather
+        than refusing -- the geometry is screen-independent at this DPR, and the manifest
+        records which screen was chosen so a differing secondary DPR is not read as a change
+        in the panel.
+        """
+        try:
+            screens = list(self.QtGui.QGuiApplication.screens())
+            primary = self.QtGui.QGuiApplication.primaryScreen()
+            others = [s for s in screens if s is not primary]
+            chosen = others[0] if others else primary
+            if chosen is None:
+                return "none"
+            geo = chosen.geometry()
+            # The window is parked at the screen's own origin plus a margin, never at a
+            # negative global coordinate: a left-hand secondary has negative x and Qt
+            # happily honours that, but a margin keeps the title bar inside the screen.
+            widget.move(int(geo.x()) + PARK_MARGIN, int(geo.y()) + PARK_MARGIN)
+            self.pump(PUMP_SHOW)
+            if others:
+                self.screen_note = "secondary %s" % (chosen.name() or "?")
+                return self.screen_note
+            self.screen_note = "primary %s (no secondary screen)" % (chosen.name() or "?")
+            return self.screen_note
+        except Exception as exc:
+            self.skip("park on secondary", exc)
+            return "unknown"
 
     def clear_focus(self, tab):
         """Drop the focus ring so two runs of one layout save the same pixels.
@@ -311,6 +347,12 @@ class Harness(object):
             entry["visible"] = bool(host.isVisible())
         except Exception:
             pass
+        # A row inside a collapsed section is hidden, and a hidden widget keeps a valid
+        # minimumSizeHint while its geometry reads zero.  So the demand stays honest for the
+        # fit claims and the positional claims -- which need a real x and width -- are only
+        # made for a row the layout actually placed.  Without this a folded section reports
+        # fifty rows of width zero and the overflow table becomes a lie in the safe direction.
+        entry["laid_out"] = entry["visible"]
         try:
             entry["inert"] = str(host.property("arpInert") or "")
             entry["quiet"] = str(host.property("arpQuiet") or "")
@@ -322,7 +364,8 @@ class Harness(object):
         entry["overflow_px"] = max(0, entry["demand"] - int(viewport_width))
         # Rows start at x=0 of the body and the horizontal scrollbar is off, so the body's
         # own overhang past the viewport is what cuts a row's right hand side.
-        entry["clipped_right"] = entry["right"] > int(viewport_width)
+        entry["clipped_right"] = bool(entry["laid_out"] and
+                                      entry["right"] > int(viewport_width))
         for control in ROW_CONTROLS:
             self._control(entry, getattr(row, control, None), control)
         for index, widget in enumerate(list(getattr(row, "axes", None) or [])[:3]):
@@ -384,8 +427,11 @@ class Harness(object):
         worst = max(rows.values(), key=lambda r: r["demand"])
         over_panel = sorted(n for n, r in rows.items() if not r["fits"])
         over_view = sorted(n for n, r in rows.items() if not r["fits_viewport"])
+        hidden = sorted(n for n, r in rows.items() if not r["laid_out"])
         return {
             "rows": len(rows),
+            "rows_hidden": len(hidden),
+            "hidden_names": hidden,
             "panel_width": int(panel_width),
             "viewport_width": int(viewport_width),
             "max_demand": int(worst["demand"]),
@@ -427,6 +473,7 @@ class Harness(object):
         try:
             tab.resize(int(width), int(height))
             tab.show()
+            run["screen"] = self.park(tab)
             self.pump(PUMP_SHOW)
             dpr = float(tab.devicePixelRatio()) or 1.0
             run["device_pixel_ratio"] = round(dpr, 4)
@@ -543,6 +590,7 @@ class Harness(object):
                 info["taller_than_screen"] = bool(
                     tab.height() > int(tab.screen().geometry().height()))
             tab.show()
+            self.park(tab)
             self.pump(PUMP_SETTLE)
             return info
         except Exception as exc:
@@ -661,6 +709,7 @@ class Harness(object):
             tab = self.AdvancedRenderTab(controller=None)
             tab.resize(int(width), int(height))
             tab.show()
+            block["screen"] = self.park(tab)
             self.pump(10)
             block["device_pixel_ratio"] = round(float(tab.devicePixelRatio()) or 1.0, 4)
             for screen in self.QtGui.QGuiApplication.screens():
@@ -799,11 +848,12 @@ class Harness(object):
                 print("  w%-4d nothing measured (%s)" % (run["width"], run.get("error", "-")))
                 continue
             print("  w%-4d viewport %4d | max demand %4d (%s / %s) | over panel %d/%d"
-                  " | over viewport %d/%d | fits_all %s" % (
+                  " | over viewport %d/%d | fits_all %s | hidden %d | screen %s" % (
                       run["width"], over["viewport_width"], over["max_demand"],
                       over["worst_key"], over["worst_kind"], over["rows_over_panel"],
                       over["rows"], over["rows_over_viewport"], over["rows"],
-                      over["fits_all"]))
+                      over["fits_all"], over.get("rows_hidden", 0),
+                      run.get("screen", "-")))
             for item in over["widest_demands"][:6]:
                 print("        %-26s %-9s demand %4d given %4d" % (
                     item["key"], item["kind"], item["demand"], item["given"]))
