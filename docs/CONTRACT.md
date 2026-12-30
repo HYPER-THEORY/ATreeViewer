@@ -9447,6 +9447,108 @@ agent 跑它都算违规。
 
 ---
 
+## 10.116 面板的行宽是它的下限而不是愿望：地板按实测 demand 推导，被它挤掉的一边由 balance_note 点名
+
+**本节立的是一条下限的算法，不是一个数字。** 投诉是"控件一直延伸到窗口可见区域之外，右边被切掉
+了"。原因不是比例：`AdvancedRenderTab` 把 50 行参数装在一个**关掉了横向滚动条**的 `QScrollArea`
+里，所以一行要得比视口宽时不会滚出那条控件，而是当场被截断；而 `QScrollArea.minimumSizeHint()`
+报的是它自己的边框，从不报它装着什么。本机实测（`windows` 平台、副屏 DPR 1.0、`mapped False`）：
+面板整体答 `minimumSizeHint` **48 px**，同一时刻它最宽的一行要 **614 px**（`light.dir`）。于是任何
+问"这块面板至少要多宽"的东西——dock、splitter、截图工具——拿到的都是 48，缺陷对读者是隐形的。
+
+**地板从量出来的 demand 推出来，代码里不许出现 614 这个字面量。**
+`AdvancedRenderTab.row_floor_width()`（`atreeviewer/ui/advanced_render.py`）读的是
+`host.minimumSizeHint().width()`——面板此刻真正装着的行的宽度，含正在显示的那条 note——再加上
+滚动区自己吃掉的部分：`2 * frameWidth()`（本面板 `NoFrame` + `border: none`，实测 0）与
+`verticalScrollBar().sizeHint().width()`（主题给的是 12，实测 12）。写死的数字会在下一次改动里
+变成谎话：dev8 正在把 `light.dir` 那一行改成矢量控件，本节的地板必须跟着 demand 一起降下来，
+而不是把 614 留在原地继续占地方。方向也是单边安全的：宁可多留 12 px，少留 12 px 就又是裁剪。
+
+**地板写在滚动区上，不是写在 dock 上。** 这样帧、竖向滚动条、tab 自己的 24 px 留白都由 Qt 的布局
+加总，而不是在这里猜。实测链条：demand 614 → `scroll.minimumWidth()` 626 → 面板
+`minimumSizeHint()` 650 → dock 650。一个 top-level 的布局约束是 `SetMinimumSize`，所以对它
+`resize(300)` 的结果不是"300 px 里画一半"，而是**这次 resize 被拒绝**：面板停在 650，视口停在 614，
+一行都不掉。`DockManager._apply_content_floor` 保留为兜底——它管的是那些自己不写地板的面板，以及
+面板从内部看不见的 dock 边框；对已经自己写了地板的 ARP 面板，`_floor_base` 记回的就是同一个 626，
+`max` 之后这一遍什么都不改。
+
+**裸面板的实测（`py -3.11 tools/arp_ui_shot.py --widths 300,360,420,473 --height 780 --full
+--rows`，同一份参数跑两遍，差别只有本节的地板）：**
+
+| 请求宽度 | 地板前 viewport | 地板前 over viewport | 地板后 viewport | 地板后 over viewport | 地板后交付尺寸 |
+|---|---|---|---|---|---|
+| 300 | 264 | **32/50** | 614 | **0/50** | 650x780（拒绝） |
+| 360 | 324 | **4/50** | 614 | **0/50** | 650x780（拒绝） |
+| 420 | 384 | **4/50** | 614 | **0/50** | 650x780（拒绝） |
+| 473 | 437 | **4/50** | 614 | **0/50** | 650x780（拒绝） |
+
+`viewport = W - 36` 那条关系（10.114）仍然成立，只是它现在作用在被拒绝之后的 W 上。四张
+`view_w*.png` 字节相同（sha256 `19762fc71c3e702c...`），因为四个请求都被拒成了同一个尺寸；
+`body_w*.png` 的 sha256 仍是 `d728381b15aa70ed...`，与 10.114 表里那一串相同——地板没有重画 body
+一个像素，它改的是"这块面板被允许被站成多窄"。清单里 `over panel` 仍报 32 与 4，那是拿**请求宽度**
+比 demand 的旧口径，它现在读作"这个请求被拒了"，而不是"这些行被切了"；判裁剪的是
+`over viewport` 与 `clipped_right`，两者归零。
+
+**装进 dock 的四种布局（4 块面板真实挂载，`cache/floor_probe_dock.py` 与
+`cache/floor_probe_raised.py`，`mapped False`，副屏 DPR 1.0）：**
+
+| 窗口 | 布局 | 窗口实际宽 | viewport dock | ARP dock | ARP viewport | 行被切 |
+|---|---|---|---|---|---|---|
+| 1280x800 | tabs | 1280 | 629 | 650 | 614 | 0 |
+| 1280x800 | split_h | **1623** | 360 | 650 | 614 | 0 |
+| 1280x800 | split_v | **1623** | 972 | 650 | 614 | 0 |
+| 1280x800 | grid | **1623** | 634 | 650 | 614 | 0 |
+| 900x700 | tabs | **1010** | 360 | 650 | 614 | 0 |
+
+每一格里再对 ARP dock 显式 `resizeDocks(..., 300)`，交付仍是 650：dock 拒绝尺寸，而不是把行画到
+边框外面。代价写清楚——地板是真的地板，它会顶到窗口最小值：四块面板同开时
+`window.minimumSizeHint()` 是 `1010x240`，而三条链把地板排成一行的 `split_h` 会让 Qt 把窗口从
+1280 自己长到 1623。这是"安静地裁掉控件"换成的另一件事：**尺寸说不**。前者用户看不见，后者
+用户躲得开（收起一块 tab，10.42 的 `close_tab` 就是这条退路）。
+
+**被挤掉的那一边必须点名，所以 `balance_note` 归因到真正要房间的那块 dock。** 一个 tabbed group
+的地板是组内成员的最大值，而组头往往不是要房间的那块：`tabs` 模式里列头是层级面板，650 px 却是
+后面的 Advanced Render 行要的。本节之前那句话写作
+
+```
+'hierarchy:1' must keep 650 px of width for what it holds, 177 px more than the arrangement offered it
+```
+
+读它会让人去改错的面板。现在同一句是（实测输出，逐字）
+
+```
+'viewport:1', 'hierarchy:1' holds [629, 650] px of width instead of the [806, 473] this arrangement
+asked for; 'hierarchy:1' (the rows of 'advanced_render:1') must keep 650 px of width for what it
+holds, 177 px more than the arrangement offered it; 177 px of width was taken from 'viewport:1':
+806 -> 629
+```
+
+机制是 `_extent_floor_owner()` 连同数值一起返回"谁要的"，`_refusal_note` 在两者不同时把两个名字
+都写出来——组头仍然站在被分的那条线上，所以不能只写幕后那块。这句话通过
+`DockManager.balance_note_changed` 在空→非空的边上送到状态栏（`main_window._on_balance_note`），
+所以它是给用窗口的人看的，不只是给 `snapshot()` 看的。
+
+**没有覆盖到什么。**
+
+1. 只管**宽度**。竖向仍然是滚动面板：地板不保证一行在 158 px 高的 dock 里全部可见（`split_v` 实测
+   就是这个高度），那是高度轴的账，本节不动它，也不动"保留竖向滚动、横向条继续关着"这条既有约束。
+2. 不替任何一行**减宽**。614 是今天的测量值，不是本节批准的额度；dev8 把 `light.dir` 改小之后，
+   地板自动跟着降，`over viewport` 的判据不变。反过来，谁把某一行改宽，地板就替他涨，代价按上面
+   那张表落在窗口最小值上。
+3. 不解决**窗口装不下**的情况。四块面板在 1366x768 的笔记本上排不进一条 `split_h` 链，本节的答
+   案是"窗口长到 1623 / 状态栏说明谁要这 650"，不是"把控件裁掉"。要回到小窗口就收起 tab。
+4. 不覆盖**别人家的面板**。地板认的是"关掉横向条 + widgetResizable 的滚动区"这一组合；一块允许横向
+   条的面板已经自己报错了（那条条就是报告），本节不替它写地板，`_release_floor` 还会把它先前被
+   写进去的下限**退回**作者原来的值，而不是留在 626。
+5. 数字是**逻辑像素、副屏 DPR 1.0**（10.114）。同一块面板在主屏 DPR 1.75 上占 1138 设备像素，别把
+   两屏的数混着用。
+6. 本节不新增门禁文件；守住这条下限的三例在 `tests/test_ui_docks.py`
+   （`TestPanelWidthFloor`），断言的全是关系（地板 == demand + 边框、被拒的 resize 交付的是
+   `minimumSizeHint`、没有一行的 demand 超过它拿到的视口），所以改一行宽度不会误伤门禁。九缺陷的
+   总守卫套件与它的路由是 10.115 的事，量测窗口不许映射是 10.114 的事。
+
+---
+
 ## 附录 C. 文档清理，以及一个已退役指针的去向
 
 
